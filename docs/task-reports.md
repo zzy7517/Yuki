@@ -43,6 +43,8 @@ Worker 调用 `create_subtask` 或 `draft_task` 后可以继续自己的工作�
 
 ## 任务聊天里的汇报和答复
 
+[历史活动读取器](../packages/client-contracts/src/task-activity.ts)逐项校验评论附件，保留可识别的文件和提及。无法识别的产物类型留空，未知的取消归档原因按手动处理。这些规则只影响展示，不回写历史记录。
+
 [提交汇报](../apps/host/src/tasks/runner.ts)时，[任务聊天](../apps/host/src/tasks/chats.ts)把摘要记在原回复的 `text`，并标记 `data.taskReport`。活动记录和 Leader 继续读这份汇报。[会话引擎](../apps/host/src/conversations/engine.ts)把同一轮里不同的最终答复保存在 `data.process` 末尾。
 
 [聊天正文](../apps/client/src/pages/chat/conversation-policy.ts)在只有汇报时显示汇报。有后续答复时，保留内容不同的汇报，按顺序展示完整答复，回复上的复制按钮复制答复原文。相同文本只显示一次。旧记录沿用相同读法，无需改写。执行中的说明不触发审核。普通答复在本轮成功结束后自动送审，无需调用 `finish_task`，也不会作为正式汇报转发。各运行时如何显示说明见[会话引擎](subsystems/sessions.md#聊天里的说明和答复)。

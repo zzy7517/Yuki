@@ -5,16 +5,19 @@
  */
 import type {
   MachinePlaceOp,
-  PlaceEntry,
   PlaceFailure,
   PlaceListing,
   PlaceResolved,
 } from "@yuki/client-contracts";
-import type { PathRules } from "@yuki/places";
-import { posix } from "node:path";
-import { Refusal } from "../wire";
+import {
+  makePlaceListing,
+  type ListingEntry,
+  type PathRules,
+} from "@yuki/places";
+import { Refusal } from "@yuki/host-core/wire";
 import { Deployer, type Machine } from "./deploy";
 import { SshRefused, UNREADABLE } from "./failure";
+import { afterFence, FENCE, isReportedPath } from "./shell-output";
 import { shellQuote, type SshRun } from "./run";
 
 /** What a host said of itself, once connected. */
@@ -25,18 +28,11 @@ export interface RemoteFacts {
   git: boolean;
 }
 
-/** What the script prints first: an answer comes after it, a banner before it. */
-export const FENCE = "@@yuki@@";
-
-/** The most a directory may list, as `@yuki/places` lists of this machine. */
-const MAX_LISTED = 1000;
 /** The most folders, and the most files, a listing reads of a host, and the most entries it looks at for them. */
 const MAX_READ = 2001;
 const MAX_LOOKED = 20_000;
-/** The most a path a host reports of itself may be long: a longer one is not a path. */
-const MAX_REPORTED = 4096;
 /** What a host may call its system (`uname -s`, lower-cased); anything else was not said. */
-const OS_OK = /^[a-z0-9_.-]{1,32}$/;
+const OS_OK = /^[a-z0-9_.-]{1,32}$/u;
 
 /** What a machine's own failure of a place op is called here, as a page shows it (`PlaceProblem`). */
 const PLACE_SAID: Record<PlaceFailure["code"], string> = {
@@ -62,7 +58,9 @@ const PLACE_SAID: Record<PlaceFailure["code"], string> = {
 export function placeRefusal(failure: PlaceFailure): Refusal {
   return new Refusal(
     failure.code,
-    PLACE_SAID[failure.code] ?? PLACE_SAID.other!,
+    Object.hasOwn(PLACE_SAID, failure.code)
+      ? PLACE_SAID[failure.code]
+      : PLACE_SAID.other,
     failure.detail === undefined
       ? undefined
       : { detail: failure.detail.slice(0, 300) },
@@ -75,12 +73,7 @@ export function placeRefusal(failure: PlaceFailure): Refusal {
  * is anyone's, and a path is where a command is run.
  */
 export function reportedPath(raw: string | undefined): string | null {
-  return raw !== undefined &&
-    raw.length <= MAX_REPORTED &&
-    !/[\u0000-\u001f\u007f]/.test(raw) &&
-    posix.isAbsolute(raw)
-    ? raw
-    : null;
+  return raw !== undefined && isReportedPath(raw) ? raw : null;
 }
 
 /** The system a host said it has (`uname -s`), lower-cased; "" when it is not a name. */
@@ -89,19 +82,23 @@ export function reportedOs(raw: string | undefined): string {
   return OS_OK.test(os) ? os : "";
 }
 
-/** The lines after the fence: what the script said, a login banner left out. */
-export function afterFence(stdout: string): string[] {
-  const lines = stdout.split("\n");
-  const at = lines.indexOf(FENCE);
-  return at === -1 ? [] : lines.slice(at + 1).filter((line) => line !== "");
-}
-
-/** Whatever the case, the order a person reads; the raw name settles a tie (as `@yuki/places`). */
-function byName(left: { name: string }, right: { name: string }): number {
-  const a = left.name.toLowerCase();
-  const b = right.name.toLowerCase();
-  if (a !== b) return a < b ? -1 : 1;
-  return left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
+/** A login banner or a failed command is never evidence of an empty
+ * directory, missing path, or absent Git repository. */
+function placeReply(run: SshRun): string[] {
+  if (run.code === 3) {
+    throw placeRefusal({ code: "not_found" });
+  }
+  if (run.code === 4) {
+    throw placeRefusal({ code: "not_directory" });
+  }
+  if (run.code === 5) {
+    throw placeRefusal({ code: "denied" });
+  }
+  const lines = run.code === 0 ? afterFence(run.stdout) : null;
+  if (lines === null) {
+    throw placeRefusal({ code: "other" });
+  }
+  return lines;
 }
 
 /** Build the initial POSIX `sh -c` probe script querying `home`, `os`, `git`, and `Deployer.PROBE`. */
@@ -110,7 +107,7 @@ export function buildFactsProbeScript(): string {
     `printf '%s\\n' ${shellQuote(FENCE)}`,
     `printf 'home=%s\\n' "\${HOME:-$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)}"`,
     `printf 'os=%s\\n' "$(uname -s 2>/dev/null)"`,
-    "if command -v git >/dev/null 2>&1; then printf 'git=yes\\n'; else printf 'git=no\\n'; fi",
+    String.raw`if command -v git >/dev/null 2>&1; then printf 'git=yes\n'; else printf 'git=no\n'; fi`,
     ...Deployer.PROBE,
   ].join("\n");
 }
@@ -120,11 +117,13 @@ export function parseFactsProbeOutput(answered: SshRun): {
   facts: RemoteFacts;
   machine: Machine;
 } {
-  const lines = afterFence(answered.code === 0 ? answered.stdout : "");
+  const lines = afterFence(answered.code === 0 ? answered.stdout : "") ?? [];
   const home = reportedPath(
     lines.find((line) => line.startsWith("home="))?.slice(5),
   );
-  if (home === null) throw new SshRefused(UNREADABLE, false);
+  if (home === null) {
+    throw new SshRefused(UNREADABLE, false);
+  }
   const facts: RemoteFacts = {
     home,
     os: reportedOs(lines.find((line) => line.startsWith("os="))?.slice(3)),
@@ -143,16 +142,21 @@ export async function resolveShellPlace(
   run: (script: string) => Promise<SshRun>,
 ): Promise<PlaceResolved> {
   const resolved = rules.resolve(raw);
-  if (!resolved.ok)
+  if (!resolved.ok) {
     throw new Refusal(resolved.failure.code, "that is not a path on the host");
+  }
   const answered = await run(
     [
       `printf '%s\\n' ${shellQuote(FENCE)}`,
       `p=${shellQuote(resolved.path)}`,
-      'if [ -d "$p" ]; then printf "d\\n"; elif [ -e "$p" ] || [ -L "$p" ]; then printf "f\\n"; else printf "n\\n"; fi',
+      String.raw`if [ -d "$p" ]; then printf "d\n"; elif [ -e "$p" ] || [ -L "$p" ]; then printf "f\n"; else printf "n\n"; fi`,
     ].join("\n"),
   );
-  const there = afterFence(answered.stdout)[0];
+  const lines = placeReply(answered);
+  const [there] = lines;
+  if (lines.length !== 1 || (there !== "d" && there !== "f" && there !== "n")) {
+    throw placeRefusal({ code: "other" });
+  }
   return {
     path: resolved.path,
     display: rules.display(resolved.path),
@@ -160,6 +164,36 @@ export async function resolveShellPlace(
     directory: there === "d",
   };
 }
+
+/** Mirrors the marker checks in @yuki/reposcan on machines with no daemon.
+ * A file named .git can point at a linked worktree's private git directory. */
+const GIT_MARKERS = String.raw`
+common_git_dir() {
+  [ -f "$1/HEAD" ] && [ -d "$1/objects" ] && [ -d "$1/refs" ]
+}
+worktree_marker() {
+  gd="$1/.git"
+  if [ -f "$gd" ]; then
+    read -r key target < "$gd" || [ -n "$target" ] || return 1
+    [ "$key" = "gitdir:" ] && [ -n "$target" ] || return 1
+    case "$target" in /*) gd="$target";; *) gd="$1/$target";; esac
+  fi
+  common_git_dir "$gd" && return 0
+  [ -f "$gd/HEAD" ] && [ -f "$gd/commondir" ] || return 1
+  read -r common < "$gd/commondir" || [ -n "$common" ] || return 1
+  case "$common" in /*) common_git_dir "$common";; *) common_git_dir "$gd/$common";; esac
+}
+bare_marker() {
+  common_git_dir "$1" && [ -f "$1/config" ] || return 1
+  awk '
+    /^[[:space:]]*\[/ { core = tolower($0) ~ /^[[:space:]]*\[core\]/ }
+    core && tolower($0) ~ /^[[:space:]]*bare[[:space:]]*=/ {
+      sub(/^[^=]*=/, ""); sub(/[;#].*/, ""); gsub(/[[:space:]\042\047]/, "")
+      exit (tolower($0) ~ /^(false|off|0|no|)$/)
+    }
+  ' < "$1/config" 2>/dev/null
+}
+`;
 
 /** One level of a directory on the host walked with `sh -c` alone (`listing` without daemon). */
 export async function listShellPlace(
@@ -169,8 +203,9 @@ export async function listShellPlace(
   command: (script: string) => Promise<SshRun>,
 ): Promise<PlaceListing> {
   const resolved = rules.resolve(raw ?? "~");
-  if (!resolved.ok)
+  if (!resolved.ok) {
     throw new Refusal(resolved.failure.code, "that is not a path on the host");
+  }
   const path = resolved.path;
   const run = await command(
     [
@@ -180,66 +215,46 @@ export async function listShellPlace(
       'if [ ! -d "$d" ]; then exit 4; fi',
       'cd "$d" 2>/dev/null || exit 5',
       "[ -r . ] || exit 5",
+      GIT_MARKERS,
       `printf '%s\\n' ${shellQuote(FENCE)}`,
-      "command ls -1A 2>/dev/null | {",
+      // A slash cannot occur in a name. Require this trailer to detect a
+      // failed producer in POSIX shells where only the last exit status wins.
+      `{ command ls -1A 2>/dev/null && printf '/ok\\n'; } | {`,
+      "  complete=0",
       "  n=0; m=0; e=0; o=0",
       "  while IFS= read -r f; do",
-      `    e=$((e+1)); if [ "$e" -gt ${MAX_LOOKED} ]; then o=1; break; fi`,
+      '    if [ "$f" = /ok ]; then complete=1; break; fi',
+      `    e=$((e+1)); if [ "$e" -gt ${MAX_LOOKED} ]; then o=1; complete=1; break; fi`,
       '    if [ -d "$f" ]; then',
       `      n=$((n+1)); if [ "$n" -gt ${MAX_READ} ]; then o=1; continue; fi`,
-      '      if [ -e "$f/.git" ]; then printf "dg %s\\n" "$f"; else printf "d %s\\n" "$f"; fi',
+      String.raw`      if worktree_marker "$f" || bare_marker "$f"; then printf "dg %s\n" "$f"; else printf "d %s\n" "$f"; fi`,
       '    elif [ "$w" = 1 ] && { [ -e "$f" ] || [ -L "$f" ]; }; then',
       `      m=$((m+1)); if [ "$m" -gt ${MAX_READ} ]; then o=1; continue; fi`,
-      '      printf "f %s\\n" "$f"',
+      String.raw`      printf "f %s\n" "$f"`,
       "    fi",
       "  done",
-      "  if [ \"$o\" = 1 ]; then printf 'more\\n'; fi",
+      '  [ "$complete" = 1 ] || exit 1',
+      String.raw`  if [ "$o" = 1 ]; then printf 'more\n'; fi`,
       "}",
     ].join("\n"),
   );
-  const lines = afterFence(run.stdout);
+  const lines = placeReply(run);
   const more = lines.at(-1) === "more";
-  const found: { name: string; git: boolean; file: boolean }[] = [];
+  const entries: ListingEntry[] = [];
   for (const line of more ? lines.slice(0, -1) : lines) {
-    const git = line.startsWith("dg ");
-    const file = !git && line.startsWith("f ");
-    if (!git && !file && !line.startsWith("d ")) continue;
-    found.push({ name: line.slice(git ? 3 : 2), git, file });
+    const match = /^(dg|d|f) ([^/]+)$/u.exec(line);
+    const name = match?.[2];
+    if (name === undefined || name === "." || name === "..") {
+      throw placeRefusal({ code: "other" });
+    }
+    const type = match?.[1];
+    entries.push({
+      name,
+      kind: type === "f" ? "file" : "directory",
+      git: type === "dg",
+    });
   }
-  found.sort(
-    (left, right) =>
-      Number(left.file) - Number(right.file) ||
-      Number(left.name.startsWith(".")) - Number(right.name.startsWith(".")) ||
-      byName(left, right),
-  );
-  const entries: PlaceEntry[] = found.slice(0, MAX_LISTED).map((one) => {
-    const at = rules.join(path, one.name);
-    return {
-      path: at,
-      display: rules.display(at),
-      name: one.name,
-      ...(one.file ? { kind: "file" as const } : {}),
-      hidden: one.name.startsWith("."),
-      git: one.git,
-      projectId: null,
-    };
-  });
-  entries.sort(
-    (left, right) =>
-      Number(left.kind === "file") - Number(right.kind === "file") ||
-      byName(left, right),
-  );
-  const parent = rules.parent(path);
-  return {
-    path,
-    display: rules.display(path),
-    parent:
-      parent === null ? null : { path: parent, display: rules.display(parent) },
-    crumbs: rules.crumbs(path),
-    entries,
-    truncated: more || found.length > MAX_LISTED,
-    drives: [],
-  };
+  return makePlaceListing({ rules, path, entries, files, truncated: more });
 }
 
 /** Probe whether a remote directory is inside a git repository via `sh -c` when no daemon runs. */
@@ -249,8 +264,9 @@ export async function probeShellRepository(
   command: (script: string) => Promise<SshRun>,
 ): Promise<{ root: string; repository: boolean }> {
   const resolved = rules.resolve(raw);
-  if (!resolved.ok)
+  if (!resolved.ok) {
     throw new Refusal(resolved.failure.code, "that is not a path on the host");
+  }
   const run = await command(
     [
       `d=${shellQuote(resolved.path)}`,
@@ -260,6 +276,7 @@ export async function probeShellRepository(
       `printf '%s\\n' ${shellQuote(FENCE)}`,
       "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX",
       "export GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0",
+      GIT_MARKERS,
       'root="$d"; repo=no',
       "if command -v git >/dev/null 2>&1; then",
       '  if r=$(git rev-parse --show-toplevel 2>/dev/null); then root="$r"; repo=yes; fi',
@@ -267,20 +284,31 @@ export async function probeShellRepository(
       'if [ "$repo" = no ]; then',
       '  p="$d"',
       "  while :; do",
-      '    if [ -e "$p/.git" ]; then root="$p"; repo=yes; break; fi',
+      '    if [ -e "$p/.git" ]; then',
+      '      if worktree_marker "$p"; then root="$p"; repo=yes; fi',
+      "      break",
+      "    fi",
+      '    if bare_marker "$p"; then root="$p"; repo=yes; break; fi',
       '    [ "$p" = "/" ] && break',
-      '    p=$(dirname -- "$p")',
+      `    p="\${p%/*}"; [ -n "$p" ] || p=/`,
       "  done",
       "fi",
       `printf 'root=%s\\nrepo=%s\\n' "$root" "$repo"`,
     ].join("\n"),
   );
-  const lines = afterFence(run.stdout);
+  const lines = placeReply(run);
+  const [root, repository] = lines;
+  if (
+    lines.length !== 2 ||
+    root?.startsWith("root=") !== true ||
+    root.length === 5 ||
+    (repository !== "repo=yes" && repository !== "repo=no")
+  ) {
+    throw placeRefusal({ code: "other" });
+  }
   return {
-    root:
-      reportedPath(lines.find((line) => line.startsWith("root="))?.slice(5)) ??
-      resolved.path,
-    repository: lines.includes("repo=yes"),
+    root: reportedPath(root.slice(5)) ?? resolved.path,
+    repository: repository === "repo=yes",
   };
 }
 
@@ -291,7 +319,6 @@ export async function walkShellPlace(
     readonly facts: () => Promise<RemoteFacts>;
     readonly rules: () => Promise<PathRules>;
     readonly run: (script: string) => Promise<SshRun>;
-    readonly command: (script: string) => Promise<SshRun>;
     readonly onUnsupported: () => never;
   },
 ): Promise<unknown> {
@@ -307,13 +334,13 @@ export async function walkShellPlace(
       };
     }
     case "resolve":
-      return await resolveShellPlace(await deps.rules(), op.path, deps.run);
+      return resolveShellPlace(await deps.rules(), op.path, deps.run);
     case "list":
-      return await listShellPlace(
+      return listShellPlace(
         await deps.rules(),
         op.path,
         op.files === true,
-        deps.command,
+        deps.run,
       );
     default:
       return deps.onUnsupported();

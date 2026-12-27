@@ -1,9 +1,13 @@
+import { Mirror } from "../src/ssh/session-mirror";
+import { expectPresent } from "../../../test/expect-present";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { assert, describe, expect, it } from "vitest";
 import { RemoteRefusal, type RemoteProgram } from "../src/ssh/remote";
-import { ErrorCode } from "@yuki/remote/protocol";
-import { Mirror, RemoteRuntimes, ThinRuntime } from "../src/ssh/runtimes";
+import { ErrorCode } from "@yuki/remote-protocol";
+import type { ThinRuntime } from "../src/ssh/thin-runtime";
+import { RemoteRuntimes } from "../src/ssh/runtimes";
+
 import { Ring } from "../../remote/src/daemon/records";
 import { remoteError } from "../../remote/src/daemon/errors";
 import {
@@ -19,7 +23,7 @@ import {
 
 it("accepts a replay starting at the daemon's first retained seq", async () => {
   const ring = new Ring(1);
-  for (const seq of [0, 1])
+  for (const seq of [0, 1]) {
     ring.push({
       sessionId: "s",
       seq,
@@ -28,6 +32,7 @@ it("accepts a replay starting at the daemon's first retained seq", async () => {
       kind: "frame",
       body: { type: "demo", native: {}, events: [] },
     } as RawEvent);
+  }
   expect(ring.firstSeq).toBe(1);
   expect(ring.has(ring.firstSeq - 1)).toBe(true);
   const mirror = new Mirror("s", ring.firstSeq);
@@ -37,17 +42,22 @@ it("accepts a replay starting at the daemon's first retained seq", async () => {
   expect(mirror.lastSeq).toBe(1);
   expect(mirror.apply(frame)).toBe(false);
   const seen: number[] = [];
-  const off = mirror.kernel.rawEvents((event) => seen.push(event.seq), {
-    sessionId: "s",
-    afterSeq: 0,
-  });
+  const off = mirror.kernel.rawEvents(
+    (event) => {
+      seen.push(event.seq);
+    },
+    {
+      sessionId: "s",
+      afterSeq: 0,
+    },
+  );
   try {
     expect(mirror.apply({ ...frame, seq: 2 })).toBe(true);
     await mirror.until(2);
     expect(seen).toEqual([1, 2]);
     expect(mirror.kernel.records().map((event) => event.seq)).toEqual([1, 2]);
-    expect(() => mirror.apply({ ...frame, seq: 4 })).toThrow(/after seq 2/);
-    await expect(mirror.until(4)).rejects.toThrow(/after seq 2/);
+    expect(() => mirror.apply({ ...frame, seq: 4 })).toThrow(/after seq 2/u);
+    await expect(mirror.until(4)).rejects.toThrow(/after seq 2/u);
   } finally {
     off();
   }
@@ -69,13 +79,20 @@ it("replays shifted records accurately after Mirror.resync across a gap", () => 
   expect(mirror.apply({ ...base, seq: 11 })).toBe(true);
 
   const seenAfter0: number[] = [];
-  const off0 = mirror.kernel.rawEvents((event) => seenAfter0.push(event.seq), {
-    sessionId: "s",
-    afterSeq: 0,
-  });
+  const off0 = mirror.kernel.rawEvents(
+    (event) => {
+      seenAfter0.push(event.seq);
+    },
+    {
+      sessionId: "s",
+      afterSeq: 0,
+    },
+  );
   const seenAfter10: number[] = [];
   const off10 = mirror.kernel.rawEvents(
-    (event) => seenAfter10.push(event.seq),
+    (event) => {
+      seenAfter10.push(event.seq);
+    },
     {
       sessionId: "s",
       afterSeq: 10,
@@ -92,7 +109,7 @@ it("replays shifted records accurately after Mirror.resync across a gap", () => 
 
 it("does not expose an incomplete replay when the remote stream stalls", async () => {
   const mirror = new Mirror("s", 5);
-  await expect(mirror.until(5, 1)).rejects.toThrow(/timed out/);
+  await expect(mirror.until(5, 1)).rejects.toThrow(/timed out/u);
   mirror.markClosed("connection lost");
   await expect(mirror.until(5)).rejects.toThrow("connection lost");
 });
@@ -104,7 +121,9 @@ it("installs the retained cursor before the resume reply arrives", async () => {
   const program = {
     hello: { runtimes: [] },
     on: (name: string, fn: typeof emit) => {
-      if (name === "session.record") emit = fn;
+      if (name === "session.record") {
+        emit = fn;
+      }
       return () => undefined;
     },
     onEnd: () => () => undefined,
@@ -113,10 +132,11 @@ it("installs the retained cursor before the resume reply arrives", async () => {
     request: async (method: string, { afterSeq }: { afterSeq: number }) => {
       expect(method).toBe("session.attach");
       cursors.push(afterSeq);
-      if (afterSeq === -1)
+      if (afterSeq === -1) {
         throw new RemoteRefusal(ErrorCode.gap, "truncated", {
           earliestSeq: 17,
         });
+      }
       emit?.({
         sessionId: "s",
         record: {
@@ -160,7 +180,9 @@ function startStubMcpServer(label: string) {
   const calls: string[] = [];
   const server = createServer((req, res) => {
     const chunks: Buffer[] = [];
-    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("data", (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
     req.on("end", () => {
       const body = Buffer.concat(chunks).toString("utf8");
       calls.push(body);
@@ -188,7 +210,9 @@ function startStubMcpServer(label: string) {
         calls,
         close: () =>
           new Promise<void>((done) => {
-            server.close(() => done());
+            server.close(() => {
+              done();
+            });
           }),
       });
     });
@@ -215,7 +239,9 @@ describe("RemoteRuntimes.open", () => {
     const notifications: { method: string; params: Record<string, unknown> }[] =
       [];
     const emit = (method: string, params: Record<string, unknown>) => {
-      for (const fn of handlers.get(method) ?? []) fn(params);
+      for (const fn of handlers.get(method) ?? []) {
+        fn(params);
+      }
     };
     const program = {
       hello: { runtimes: [runtimeId] },
@@ -236,7 +262,9 @@ describe("RemoteRuntimes.open", () => {
         requests.push({ method, params });
         if (method === "session.start") {
           const failure = startFailures.shift();
-          if (failure) throw failure;
+          if (failure) {
+            throw failure;
+          }
           throw new RemoteRefusal(
             ErrorCode.already_exists,
             `a session for ${String(params.hostId)} is already open`,
@@ -554,7 +582,9 @@ describe("RemoteRuntimes.open", () => {
         bridgeId: "b-browser",
         data: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
       });
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 100);
+      });
 
       expect(yukiServer.calls).toHaveLength(1);
       expect(browserServer.calls).toHaveLength(0);
@@ -562,7 +592,8 @@ describe("RemoteRuntimes.open", () => {
         (n) => n.method === "mcp.write" && n.params.bridgeId === "b-yuki",
       );
       expect(yukiReply).toBeDefined();
-      expect(JSON.parse(String(yukiReply!.params.data))).toMatchObject({
+      const yukiData = expectPresent(yukiReply).params.data;
+      expect(JSON.parse(String(yukiData))).toMatchObject({
         id: 1,
         result: { from: "yuki" },
       });
@@ -570,7 +601,8 @@ describe("RemoteRuntimes.open", () => {
         (n) => n.method === "mcp.write" && n.params.bridgeId === "b-browser",
       );
       expect(browserReply).toBeDefined();
-      expect(JSON.parse(String(browserReply!.params.data))).toMatchObject({
+      const browserData = expectPresent(browserReply).params.data;
+      expect(JSON.parse(String(browserData))).toMatchObject({
         id: 2,
         error: { code: ErrorCode.unknown_bridge },
       });

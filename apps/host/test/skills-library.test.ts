@@ -3,6 +3,7 @@
  * placed for the agents it is ticked for, what is never touched, the copy made where no link can
  * be, taking one away, changing one here, and what the page is told after each of those.
  */
+import { expectPresent } from "../../../test/expect-present";
 import {
   existsSync,
   lstatSync,
@@ -18,7 +19,12 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { FolderHashes } from "@yuki/machine-library/skills/files";
 import { identityOf } from "@yuki/machine-library/skills/frontmatter";
-import { ensurePlaced, SKILL_ROOTS } from "@yuki/machine-library/skills/place";
+import {
+  ensurePlaced,
+  sameFolder,
+  SKILL_ROOTS,
+} from "@yuki/machine-library/skills/place";
+import { compareKey } from "@yuki/reposcan";
 import { until } from "./client";
 import {
   agent,
@@ -310,7 +316,9 @@ describe("a skill added from a folder", () => {
         path: skillFolder(join(w.dir, "of-mine", "one"), { name: "one" }),
       });
       expect(Object.keys(reply)).toEqual(["type", "requestId", "ok", "result"]);
-      if (!reply.ok) throw new Error("the adding was refused");
+      if (!reply.ok) {
+        throw new Error("the adding was refused");
+      }
       expect(Object.keys(reply.result as object)).toEqual(["skill"]);
       const id = "no-such-skill";
       for (const [action, args] of [
@@ -323,11 +331,12 @@ describe("a skill added from a folder", () => {
         ["applyUpdate", {}],
         ["addToProject", { projectId: "p" }],
         ["removeFromProject", { projectId: "p" }],
-      ] as const)
+      ] as const) {
         expect(
           (await refused(client.call(action, { id, ...args }))).code,
           action,
         ).toBe("notFound");
+      }
       // A call whose words are not the contract's is an error, with no code to translate.
       const bad = await client.raw("add", { source: "dropbox", path: "/x" });
       expect(bad).toMatchObject({
@@ -339,6 +348,16 @@ describe("a skill added from a folder", () => {
 });
 
 describe("where a skill is placed", () => {
+  it("keeps link ownership stricter than repository display deduplication", () => {
+    const composed = join("library", "café");
+    const decomposed = composed.normalize("NFD");
+    expect(compareKey(composed)).toBe(compareKey(decomposed));
+    expect(sameFolder(composed, decomposed)).toBe(false);
+    expect(sameFolder(composed, join("library", "nested", "..", "café"))).toBe(
+      true,
+    );
+  });
+
   it("is linked, under its name, in the skills folder of each runtime a ticked agent runs on", async () =>
     on(async (w) => {
       w.agents.push(agent("ada", "claude"));
@@ -570,7 +589,7 @@ describe("where a skill is placed", () => {
         conflict: null,
       });
       expect(realpathSync(aFile)).toBe(realpathSync(w.library(skill.id)));
-      const backups = w.dataDir + "/skill-backups/";
+      const backups = `${w.dataDir}/skill-backups/`;
       const [fileBackup] = w
         .backups()
         .filter((name) => name.endsWith("-codex-docx"));
@@ -652,15 +671,12 @@ describe("where a skill is placed", () => {
         expect(readFileSync(join(copy, "SKILL.md"), "utf8")).toContain(saved);
         expect(at(after, "user:claude")).toMatchObject({ state: "copied" });
         // What was there, the agent's writing included, went to the backups first.
-        expect(w.backups()).toEqual([expect.stringMatching(/-claude-docx$/)]);
+        const backups = w.backups();
+        expect(backups).toEqual([expect.stringMatching(/-claude-docx$/u)]);
+        const backup = expectPresent(backups[0]);
         expect(
           readFileSync(
-            join(
-              w.dataDir,
-              "skill-backups",
-              w.backups()[0]!,
-              "by-the-agent.md",
-            ),
+            join(w.dataDir, "skill-backups", backup, "by-the-agent.md"),
             "utf8",
           ),
         ).toBe("theirs\n");
@@ -686,15 +702,58 @@ describe("where a skill is placed", () => {
         await client.call("setAgents", { id: skill.id, agents: ["ada"] });
         await client.call("setAgents", { id: skill.id, agents: [] });
         expect(existsSync(join(w.root("claude"), "docx"))).toBe(false);
-        expect(w.backups()).toEqual([expect.stringMatching(/-claude-docx$/)]);
+        const backups = w.backups();
+        expect(backups).toEqual([expect.stringMatching(/-claude-docx$/u)]);
+        const backup = expectPresent(backups[0]);
         expect(
-          existsSync(
-            join(w.dataDir, "skill-backups", w.backups()[0]!, "SKILL.md"),
-          ),
+          existsSync(join(w.dataDir, "skill-backups", backup, "SKILL.md")),
         ).toBe(true);
       },
       { symlink: noLinks },
     ));
+
+  it.each(["file", "folder"])(
+    "preserves a user %s created while the link is being attempted",
+    async (kind) =>
+      on(async (w) => {
+        const library = skillFolder(join(w.dir, "source"), { name: "one" });
+        const target = join(w.dir, "placed");
+        const userFile = kind === "file" ? target : join(target, "SKILL.md");
+        const result = await ensurePlaced({
+          id: "one",
+          library,
+          target,
+          windows: false,
+          symlink: async () => {
+            file(userFile, "created by the user");
+            await noLinks();
+          },
+        });
+        expect.soft(result).toEqual({ state: "conflict", conflict: kind });
+        expect(readFileSync(userFile, "utf8")).toBe("created by the user");
+        expect(existsSync(join(target, ".yuki-skill.json"))).toBe(false);
+      }),
+  );
+
+  it("keeps the previous skill copy when its backup fails", async () =>
+    on(async (w) => {
+      const library = skillFolder(join(w.dir, "source"), { name: "one" });
+      const target = join(w.dir, "placed");
+      const input = { id: "one", library, target, symlink: noLinks };
+      expect(await ensurePlaced(input)).toEqual({ state: "copied" });
+      file(join(target, "SKILL.md"), "user edits");
+      const result = await ensurePlaced({
+        ...input,
+        rewrite: true,
+        aside: async () => {
+          throw new Error("backup unavailable");
+        },
+      });
+      expect
+        .soft(result)
+        .toEqual({ state: "error", detail: "backup unavailable" });
+      expect(readFileSync(join(target, "SKILL.md"), "utf8")).toBe("user edits");
+    }));
 
   it("is made as a junction where Windows refuses a link, which is a right not every account has", async () =>
     on(async (w) => {
@@ -710,8 +769,9 @@ describe("where a skill is placed", () => {
         windows: true,
         symlink: async (to, at, type) => {
           asked.push(type);
-          if (type === "dir")
+          if (type === "dir") {
             throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+          }
           // On POSIX a junction is a link; what is tried is that it is.
           await symlinkSync(to, at, "dir");
         },
@@ -841,8 +901,9 @@ describe("a skill removed", () => {
         join(site, ".claude", "skills", "docx"),
         join(site, ".agents", "skills", "docx"),
         w.library(skill.id),
-      ])
+      ]) {
         expect(existsSync(path), path).toBe(false);
+      }
       expect(readFileSync(theirs, "utf8")).toBe("theirs\n");
       expect((await refused(client.call("read", { id: skill.id }))).code).toBe(
         "notFound",
@@ -877,10 +938,10 @@ describe("a skill removed", () => {
       expect(backups.at(-1)).toBe("notes");
       const ours = backups.filter((name) => name !== "notes");
       expect(ours).toHaveLength(30);
-      expect(ours.at(-1)).toMatch(/-claude-number-31$/);
+      expect(ours.at(-1)).toMatch(/-claude-number-31$/u);
       // The two oldest went.
-      expect(ours[0]).toMatch(/-claude-number-2$/);
-      expect(ours.some((name) => /-claude-number-[01]$/.test(name))).toBe(
+      expect(ours[0]).toMatch(/-claude-number-2$/u);
+      expect(ours.some((name) => /-claude-number-[01]$/u.test(name))).toBe(
         false,
       );
     } finally {
@@ -904,12 +965,10 @@ describe("what the library shows", () => {
       await client.call("setAgents", { id: zebra.id, agents: ["ada"] });
       await client.call("addToProject", { projectId: "site", id: zebra.id });
       const again = w.client();
-      expect(Object.keys(again.hello.state.skills!.sections)).toEqual([
-        "list",
-        "roots",
-        "projects",
-      ]);
-      expect(again.hello.state.skills!.sections.list).toEqual(
+      expect(
+        Object.keys(expectPresent(again.hello.state.skills).sections),
+      ).toEqual(["list", "roots", "projects"]);
+      expect(expectPresent(again.hello.state.skills).sections.list).toEqual(
         w.section("list"),
       );
       expect(w.list().map((skill) => skill.name)).toEqual(["apple", "zebra"]);
@@ -1057,10 +1116,9 @@ describe("what the library shows", () => {
           agents: ["ada"],
         },
       );
-      expect(at(placed, "user:claude")).toMatchObject({
-        state: "error",
-        detail: expect.stringMatching(/ENOTDIR|not a directory/),
-      });
+      const placement = at(placed, "user:claude");
+      expect(placement?.state).toBe("error");
+      expect(placement?.detail).toMatch(/ENOTDIR|not a directory/u);
       await tick();
       await tick();
       expect(at(now(w, skill), "user:claude")).toMatchObject({
@@ -1078,7 +1136,9 @@ describe("what the library shows", () => {
       const first = hashes.of(library);
       expect(hashes.of(library)).toBe(first);
       // The same size, another time, another content: it is read again.
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 10);
+      });
       const skill = join(library, "SKILL.md");
       writeFileSync(skill, readFileSync(skill, "utf8").replace("How", "how"));
       expect(hashes.of(library)).not.toBe(first);

@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -5,7 +6,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, it, expect } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { Settings } from "../src/settings";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 import type { Machine } from "../src/machine-work";
 import { TaskWorkspace } from "../src/tasks/task-workspace";
 import {
@@ -95,10 +96,12 @@ afterEach(() => {
   db.close();
   rmSync(root, { recursive: true, force: true });
 });
-const status = async (refresh = false) =>
-  (await panel.status("task", "web", refresh)).comparison!;
+const status = async (refresh = false) => {
+  const snapshot = await panel.status("task", "web", refresh);
+  return expectPresent(snapshot.comparison);
+};
 function commit(dir: string, file: string, body: string) {
-  writeFileSync(join(dir, file), body + "\n");
+  writeFileSync(join(dir, file), `${body}\n`);
   git(dir, "add", ".");
   git(dir, "commit", "-qm", body);
 }
@@ -163,7 +166,7 @@ it("separates both diffs of one file, excludes target-only files and verifies a 
     staged: true,
     unstaged: true,
   });
-  const token = before.committed!.snapshot;
+  const token = expectPresent(before.committed).snapshot;
   expect(
     (await panel.diff("task", "renamed", undefined, "web", token)).change,
   ).toBe("renamed");
@@ -255,7 +258,9 @@ it("says of branches that merged each other's older tips that no one base is had
       path: work,
       local: true,
       base: null,
-      warn: (message: string) => said.push(message),
+      warn: (message: string) => {
+        said.push(message);
+      },
       machine: { git: gitHere("git").ask } as Machine,
     },
     "topic",
@@ -402,8 +407,12 @@ it("fetches remote refs before reading working status and coalesces concurrent r
   const first = panel.status("task", "web", true);
   const second = panel.status("task", "web", true);
   await fetchStarted;
-  await new Promise((done) => setTimeout(done, 50));
-  for (const done of releases) done();
+  await new Promise((resolve) => {
+    setTimeout(resolve, 50);
+  });
+  for (const done of releases) {
+    done();
+  }
   const [one, two] = await Promise.all([first, second]);
 
   expect(fetches).toBe(1);

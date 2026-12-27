@@ -3,6 +3,7 @@
  * kept out of the project's git by one block in the repository's `info/exclude`, taken away
  * again, and what is refused.
  */
+import { expectPresent } from "../../../test/expect-present";
 import {
   existsSync,
   readFileSync,
@@ -66,17 +67,19 @@ const at = (skill: Skill, where: string): PlacementOnWire | undefined =>
 /** What the block in a repository's `info/exclude` names. */
 function excluded(repo: string): string[] {
   const text = readFileSync(join(repo, ".git", "info", "exclude"), "utf8");
-  const block = /# yuki:skills:begin\n([\s\S]*?)# yuki:skills:end/.exec(text);
+  const block = /# yuki:skills:begin\n([\s\S]*?)# yuki:skills:end/u.exec(text);
   return block === null
     ? []
-    : block[1]!.split("\n").filter((line) => line !== "");
+    : expectPresent(block[1])
+        .split("\n")
+        .filter((line) => line !== "");
 }
 
 /** Everything a repository's `info/exclude` says outside the block. */
 function besideTheBlock(repo: string): string {
   return readFileSync(join(repo, ".git", "info", "exclude"), "utf8")
-    .replace(/\n?# yuki:skills:begin\n[\s\S]*?# yuki:skills:end\n?/, "")
-    .replace(/\n$/, "");
+    .replace(/\n?# yuki:skills:begin\n[\s\S]*?# yuki:skills:end\n?/u, "")
+    .replace(/\n$/u, "");
 }
 
 describe("a skill given to a project", () => {
@@ -296,7 +299,7 @@ describe("a skill given to a project", () => {
       expect(at(now(w, skill), "project:site:.agents/skills")).toMatchObject({
         state: "linked",
       });
-      expect(w.backups()).toEqual([expect.stringMatching(/-project-docx$/)]);
+      expect(w.backups()).toEqual([expect.stringMatching(/-project-docx$/u)]);
     }));
 
   it("follows the skill when it is renamed in the library, and goes when the skill is removed", async () =>
@@ -354,7 +357,9 @@ describe("a skill given to a project", () => {
         "error",
         "error",
       ]);
-      expect(after.placements[0]!.detail).toMatch(/not a folder/);
+      expect(expectPresent(after.placements[0]).detail).toMatch(
+        /not a folder/u,
+      );
       expect(existsSync(site)).toBe(false);
       await tick();
       expect(existsSync(site)).toBe(false);

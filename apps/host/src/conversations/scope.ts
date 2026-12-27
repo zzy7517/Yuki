@@ -7,7 +7,7 @@
  * `workspaceTaskId`, `project.kind` or participant counts.
  */
 import type { ProjectRecord } from "../projects";
-import type { ConversationRecord } from "./store";
+import type { ConversationSummary } from "@yuki/client-contracts";
 
 /**
  * - `task`: the execution conversation of a task, driven by the task scheduler.
@@ -72,7 +72,7 @@ export interface ConversationPolicyInput {
   workspaceTaskId?: string | null | undefined;
   workspaceDirectoryId?: string | null | undefined;
   directoryIds?: readonly string[] | undefined;
-  kind?: ConversationRecord["kind"] | undefined;
+  kind?: ConversationSummary["kind"] | undefined;
   main?: boolean | undefined;
   directAgentId?: string | null | undefined;
   ownContext?: boolean | undefined;
@@ -139,7 +139,11 @@ export function describeConversation(
 
   const listed = scope !== "task";
   const canUpdateMeta = scope !== "task";
-  const canEditDirectories = scope === "project" && !conversation.directAgentId;
+  const canEditDirectories =
+    scope === "project" &&
+    (conversation.directAgentId === undefined ||
+      conversation.directAgentId === null ||
+      conversation.directAgentId === "");
   const canBeGlobalLeader =
     scope === "free" && workspace.kind === "agent_home" && !archived && isGroup;
   const canBindChannel =
@@ -218,13 +222,17 @@ export function isSoloChat(
   return chatType(conversation, project) !== "task" || participants === 1;
 }
 
+interface RecipientBinding {
+  directAgentId?: string;
+  ownContext: boolean;
+  stewardId: string | null;
+}
+
 /**
  * The active recipient of a direct project chat. A switched or newly created direct chat
  * (`ownContext = true`) reads `stewardId` so a deleted steward never falls back to the contact.
  */
-export function directRecipient(
-  chat: Pick<ConversationRecord, "directAgentId" | "ownContext" | "stewardId">,
-): string | null {
+export function directRecipient(chat: RecipientBinding): string | null {
   return chat.ownContext ? chat.stewardId : (chat.directAgentId ?? null);
 }
 
@@ -233,22 +241,18 @@ export function directRecipient(
  * direct recipient require explicit `@` mentions; free and task chats use `stewardId`.
  */
 export function leaderOf(
-  conversation: Pick<
-    ConversationRecord,
-    | "scope"
-    | "taskId"
-    | "workspaceTaskId"
-    | "stewardId"
-    | "directAgentId"
-    | "ownContext"
-  >,
+  conversation: RecipientBinding &
+    Pick<ConversationPolicyInput, "scope" | "taskId" | "workspaceTaskId">,
   project?: Pick<ProjectRecord, "kind">,
 ): string | null {
   const type = chatType(conversation, project);
-  if (type === "project")
-    return conversation.directAgentId || conversation.ownContext
+  if (type === "project") {
+    return (conversation.directAgentId !== undefined &&
+      conversation.directAgentId !== "") ||
+      conversation.ownContext
       ? directRecipient(conversation)
       : null;
+  }
   return conversation.stewardId;
 }
 

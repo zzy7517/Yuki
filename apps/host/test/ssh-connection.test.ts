@@ -8,6 +8,7 @@
  * goes over it. What the real `ssh` makes of the arguments, and the real askpass, is
  * `ssh.lab.test.ts`'s.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type {
   PlaceListing,
   SshCredentialPrompt,
@@ -40,16 +41,18 @@ import { tsxChild } from "./tsx";
 import { refused, until, type World } from "./world";
 
 const sleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 
 /** The host's own directory under the data directory, where the sockets and the helper are. */
 const own = (world: World): string => join(world.dataDir, "ssh");
 
 /** The socket a master, or a command over it, was given. */
 const socketOf = (args: readonly string[]): string =>
-  args
-    .find((one) => one.startsWith("ControlPath="))!
-    .slice("ControlPath=".length);
+  expectPresent(args.find((one) => one.startsWith("ControlPath="))).slice(
+    "ControlPath=".length,
+  );
 
 /** The host of `child-host.ts` a test started, to be ended should the test not (a timeout leaves its promise pending). */
 let childToEnd: ChildProcess | undefined;
@@ -87,7 +90,7 @@ async function asked(
     found = prompt();
     return found !== null && found !== undefined;
   }, "a word to be asked of the user");
-  return found!;
+  return expectPresent(found);
 }
 
 describe("sorting what ssh asks", () => {
@@ -213,7 +216,7 @@ describe("what is said of a failure", () => {
 
   it("is orca's ladder, and a minute is stable", () => {
     expect([...LADDER]).toEqual([
-      1_000, 2_000, 5_000, 5_000, 10_000, 10_000, 10_000, 30_000, 30_000,
+      1000, 2000, 5000, 5000, 10_000, 10_000, 10_000, 30_000, 30_000,
     ]);
     expect(TIMINGS.stableMs).toBe(60_000);
     expect(TIMINGS.askMs).toBe(120_000);
@@ -252,22 +255,24 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
         failure: null,
         attempts: 0,
       });
-      expect(asking.host.connection!.at).toBeGreaterThanOrEqual(host.createdAt);
+      expect(expectPresent(asking.host.connection).at).toBeGreaterThanOrEqual(
+        host.createdAt,
+      );
       const up = await standing(host.id, "connected");
       // Connected, with Yuki's remote program joined there: said of by its build and its Node.
       expect(up).toMatchObject({
         stage: null,
         failure: null,
         remote: {
-          version: expect.stringMatching(/^[0-9a-f]{64}$/),
-          nodeVersion: expect.stringMatching(/^v\d+\.\d+/),
           platform: "linux",
         },
         attempts: 0,
       });
+      expect(up.remote?.version).toMatch(/^[0-9a-f]{64}$/u);
+      expect(up.remote?.nodeVersion).toMatch(/^v\d+\.\d+/u);
       // The master: no command, the connection its own, on a socket of its own; asked whether
       // it was up; and everything asked of the host and put on it went over it.
-      const master = ssh.masters()[0]!;
+      const master = expectPresent(ssh.masters()[0]);
       const said = master.join(" ");
       expect(master).toContain("-N");
       expect(said).toContain("-o ControlMaster=yes");
@@ -307,8 +312,9 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       expect(ssh.masterUp(socket)).toBe(true);
       // The master was told where to ask, and that on a socket of its own: all in the host's
       // own directory. (What each ssh was told is kept with its call, as they began in any order.)
-      const told =
-        ssh.told()[ssh.connections().findIndex((one) => one.includes("-N"))]!;
+      const told = expectPresent(
+        ssh.told()[ssh.connections().findIndex((one) => one.includes("-N"))],
+      );
       expect(told.askpass).toBe(join(own(world), "askpass"));
       expect(told.require).toBe("force");
       expect(told.socket).toMatch(
@@ -325,9 +331,8 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       expect(ssh.over()).toHaveLength(before);
       expect(ssh.alone()).toHaveLength(0);
       // Asking again leaves it as it is.
-      expect((await connect(host.id)).host.connection!.status).toBe(
-        "connected",
-      );
+      const reconnect = await connect(host.id);
+      expect(reconnect.host.connection?.status).toBe("connected");
       expect(ssh.masters()).toHaveLength(1);
       // Taken down: the master is gone and its socket with it, and a command is one ssh of its
       // own again.
@@ -345,7 +350,7 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       expect(ssh.masters()).toHaveLength(1);
       // What is kept of it for the Details, the oldest line first, and the host as it stands.
       const kept = await details(host.id);
-      expect(kept.host.connection!.status).toBe("disconnected");
+      expect(expectPresent(kept.host.connection).status).toBe("disconnected");
       expect(kept.log).toContain("asked for by the user");
       expect(kept.log.indexOf("asked for by the user")).toBeLessThan(
         kept.log.indexOf("connected in"),
@@ -369,7 +374,7 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       details,
       ssh,
       close,
-    } = await yard({ timings: { askMs: 5_000 } }, usual);
+    } = await yard({ timings: { askMs: 5000 } }, usual);
     try {
       const { host } = await lab();
       ssh.plan({ ask: { question: "lab@127.0.0.1's password: " } });
@@ -381,16 +386,18 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
         detail: "lab@127.0.0.1",
       });
       expect(first.expiresAt).toBeGreaterThan(Date.now());
-      expect(first.expiresAt).toBeLessThanOrEqual(Date.now() + 5_000);
+      expect(first.expiresAt).toBeLessThanOrEqual(Date.now() + 5000);
       // ssh asked the helper the host told it of, on a socket of that ssh's alone, and waits
       // there: no master is up yet.
-      const socket = socketOf(ssh.masters()[0]!);
-      const asking =
-        ssh.told()[ssh.connections().findIndex((one) => one.includes("-N"))]!
-          .socket!;
+      const socket = socketOf(expectPresent(ssh.masters()[0]));
+      const asking = expectPresent(
+        expectPresent(
+          ssh.told()[ssh.connections().findIndex((one) => one.includes("-N"))],
+        ).socket,
+      );
       expect(existsSync(asking)).toBe(true);
       expect(ssh.masterUp(socket)).toBe(false);
-      expect(world.sshHosts()[0]!.connection!.status).toBe("connecting");
+      expect(world.sshHosts()[0]?.connection?.status).toBe("connecting");
       // Only the word being waited for can be answered.
       await refused(submit("no-such-word", "x"), "unknown_prompt");
       expect(await submit(first.id, "lab-password")).toEqual({});
@@ -448,7 +455,7 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
         const testing = test(other.id);
         const word = await asked(prompt);
         expect(word).toMatchObject({ hostId: other.id, ...expected });
-        expect(world.sshHosts()[0]!.connection!.status).toBe("connected");
+        expect(world.sshHosts()[0]?.connection?.status).toBe("connected");
         await submit(word.id, "the word");
         expect((await testing).host.lastTest).toMatchObject({ ok: true });
         expect(ssh.asked().at(-1)).toMatchObject({
@@ -475,7 +482,7 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       details,
       ssh,
       close,
-    } = await yard({ timings: { askMs: 5_000 } });
+    } = await yard({ timings: { askMs: 5000 } });
     try {
       const { host } = await lab();
       ssh.plan({ ask: {} });
@@ -488,15 +495,18 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
         attempts: 1,
         failure: DECLINED,
       });
-      expect(reads(`${failed.failure!.text} ${failed.failure!.next}`)).toBe(
-        true,
-      );
+      expect(
+        reads(
+          `${expectPresent(failed.failure).text} ${expectPresent(failed.failure).next}`,
+        ),
+      ).toBe(true);
       expect(prompt()).toBeNull();
-      expect(ssh.masterUp(socketOf(ssh.masters()[0]!))).toBe(false);
+      const declinedSocket = socketOf(expectPresent(ssh.masters()[0]));
+      expect(ssh.masterUp(declinedSocket)).toBe(false);
       // Longer than the whole ladder: nothing more, and the socket gone with the master.
       await sleep(LADDER_MS + 200);
       expect(ssh.masters()).toHaveLength(1);
-      expect(existsSync(socketOf(ssh.masters()[0]!))).toBe(false);
+      expect(existsSync(declinedSocket)).toBe(false);
       expect(prompt()).toBeNull();
       // A command for the host is one ssh of its own, as nothing is kept: it asks as any does,
       // and a word declined is its end too.
@@ -512,12 +522,12 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       expect(ssh.alone()).toHaveLength(1);
       // Neither ssh had an answer to go on with: each was stopped as the word was declined.
       expect(ssh.asked()).toHaveLength(0);
-      expect(world.sshHosts()[0]!.connection!.status).toBe("auth-failed");
+      expect(world.sshHosts()[0]?.connection?.status).toBe("auth-failed");
       // The user's asking starts it over.
       ssh.plan({});
       await connect(host.id);
       await standing(host.id, "connected");
-      expect(world.sshHosts()[0]!.connection).toMatchObject({
+      expect(expectPresent(world.sshHosts()[0]).connection).toMatchObject({
         attempts: 0,
         failure: null,
       });
@@ -563,11 +573,12 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       const expired = await asked(prompt);
       const waited = Date.now();
       const gone = await standing(quiet.id, "auth-failed");
-      expect(Date.now() - waited).toBeLessThan(2_000);
+      expect(Date.now() - waited).toBeLessThan(2000);
       expect(gone.failure).toEqual(DECLINED);
       expect(prompt()).toBeNull();
       expect(expired.expiresAt).toBeLessThanOrEqual(Date.now());
-      expect(ssh.masterUp(socketOf(ssh.masters()[1]!))).toBe(false);
+      const expiredSocket = socketOf(expectPresent(ssh.masters()[1]));
+      expect(ssh.masterUp(expiredSocket)).toBe(false);
       expect(ssh.asked()).toHaveLength(1);
     } finally {
       await close();
@@ -586,18 +597,20 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
         attempts: 9,
         failure: { kind: "refused" },
       });
-      expect(reads(`${failed.failure!.text} ${failed.failure!.next}`)).toBe(
-        true,
-      );
+      expect(
+        reads(
+          `${expectPresent(failed.failure).text} ${expectPresent(failed.failure).next}`,
+        ),
+      ).toBe(true);
       expect(ssh.masters()).toHaveLength(9);
       // Each try is written of, and each wait, up the ladder.
       const { log } = await details(host.id);
-      expect(log.match(/try \d of 9/g)).toEqual(
+      expect(log.match(/try \d of 9/gu)).toEqual(
         Array.from({ length: 9 }, (_, at) => `try ${at + 1} of 9`),
       );
       expect(log).toContain("trying again in 0.02 s");
       expect(log).toContain("trying again in 0.08 s");
-      expect(log.match(/trying again in/g)).toHaveLength(8);
+      expect(log.match(/trying again in/gu)).toHaveLength(8);
       expect(log).toContain("given up: the tries in a row are spent");
       // Nothing more, past the whole ladder.
       await sleep(LADDER_MS + 200);
@@ -649,7 +662,7 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
         attempts: 1,
         failure: { kind: "host-key" },
       });
-      expect(failed.failure!.next).toBe(
+      expect(expectPresent(failed.failure).next).toBe(
         "If the host was rebuilt, run ssh-keygen -R on the host and forget the key Yuki kept as Settings › Logs says, then connect again.",
       );
       expect(ssh.masters()).toHaveLength(1);
@@ -671,7 +684,7 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       await connect(denied.id);
       const no = await standing(denied.id, "auth-failed");
       expect(no).toMatchObject({ attempts: 1, failure: { kind: "auth" } });
-      expect(no.failure!.text).toBe(AUTH_TEXT);
+      expect(expectPresent(no.failure).text).toBe(AUTH_TEXT);
       await sleep(LADDER_MS + 200);
       expect(ssh.masters()).toHaveLength(2);
 
@@ -698,7 +711,7 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       const { host } = await lab();
       await connect(host.id);
       await standing(host.id, "connected");
-      const first = socketOf(ssh.masters()[0]!);
+      const first = socketOf(expectPresent(ssh.masters()[0]));
       // It goes: told of at once, with what ssh said of it, and made again.
       ssh.drop();
       const again = await standing(host.id, "reconnecting");
@@ -710,7 +723,11 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
           text: "The connection to the host was closed from the other side.",
         },
       });
-      expect(reads(`${again.failure!.text} ${again.failure!.next}`)).toBe(true);
+      expect(
+        reads(
+          `${expectPresent(again.failure).text} ${expectPresent(again.failure).next}`,
+        ),
+      ).toBe(true);
       expect(ssh.masterUp(first)).toBe(false);
       expect(existsSync(first)).toBe(false);
       await standing(host.id, "connected");
@@ -735,20 +752,20 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       ssh.plan({ fail: { stderr: FAILURES.refused, code: 255, times: 2 } });
       await connect(flappy.id);
       await standing(flappy.id, "connected");
-      expect(connection(flappy.id)!.attempts).toBe(2);
+      expect(expectPresent(connection(flappy.id)).attempts).toBe(2);
       ssh.drop();
       await standing(flappy.id, "reconnecting");
       await standing(flappy.id, "connected");
-      expect(connection(flappy.id)!.attempts).toBe(2);
+      expect(expectPresent(connection(flappy.id)).attempts).toBe(2);
       await until(
         () => connection(flappy.id)?.attempts === 0,
         "the connection to be deemed stable",
       );
-      expect(connection(flappy.id)!.attempts).toBe(0);
+      expect(expectPresent(connection(flappy.id)).attempts).toBe(0);
       ssh.drop();
       await standing(flappy.id, "reconnecting");
       await standing(flappy.id, "connected");
-      expect(connection(flappy.id)!.attempts).toBe(0);
+      expect(expectPresent(connection(flappy.id)).attempts).toBe(0);
     } finally {
       await close();
     }
@@ -756,7 +773,7 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
 
   it("has a command wait while the connection is being made and go over it, and wait through a reconnecting", async () => {
     const { world, lab, connect, ssh, close, standing } = await yard(
-      { runMs: 10_000, timings: { readyMs: 5_000, ladder: rungs(400) } },
+      { runMs: 10_000, timings: { readyMs: 5000, ladder: rungs(400) } },
       usual,
     );
     try {
@@ -805,20 +822,17 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       await yard({ timings: { readyMs: 10_000 } }, usual);
     try {
       const { host } = await lab();
-      ssh.plan({ sleep: 5_000 });
+      ssh.plan({ sleep: 5000 });
       await connect(host.id);
       await until(() => ssh.masters().length === 1, "the master to start");
-      expect((await disconnect(host.id)).host.connection!.status).toBe(
-        "disconnected",
-      );
-      await until(
-        () => !ssh.masterUp(socketOf(ssh.masters()[0]!)),
-        "the master to be gone",
-      );
+      const firstSocket = socketOf(expectPresent(ssh.masters()[0]));
+      const disconnected = await disconnect(host.id);
+      expect(disconnected.host.connection?.status).toBe("disconnected");
+      await until(() => !ssh.masterUp(firstSocket), "the master to be gone");
       ssh.plan({});
       await sleep(200);
       expect(ssh.masters()).toHaveLength(1);
-      expect(world.sshHosts()[0]!.connection).toMatchObject({
+      expect(expectPresent(world.sshHosts()[0]).connection).toMatchObject({
         status: "disconnected",
         failure: null,
       });
@@ -826,9 +840,9 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       // Changed in how it is reached: the connection made the old way is nothing.
       await connect(host.id);
       await standing(host.id, "connected");
-      const socket = socketOf(ssh.masters()[1]!);
+      const socket = socketOf(expectPresent(ssh.masters()[1]));
       await world.call("sshHosts", "update", { hostId: host.id, port: 2223 });
-      expect(world.sshHosts()[0]!.connection!.status).toBe("disconnected");
+      expect(world.sshHosts()[0]?.connection?.status).toBe("disconnected");
       await until(() => !ssh.masterUp(socket), "the master to be gone");
       await sleep(200);
       expect(ssh.masters()).toHaveLength(2);
@@ -843,7 +857,7 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       // Up again on the new way; forgotten, it is gone with the host.
       await connect(host.id);
       await standing(host.id, "connected");
-      const last = socketOf(ssh.masters()[2]!);
+      const last = socketOf(expectPresent(ssh.masters()[2]));
       await world.call("sshHosts", "remove", { hostId: host.id });
       await until(() => !ssh.masterUp(last), "the master to be gone");
       expect(world.sshHosts()).toHaveLength(0);
@@ -870,7 +884,7 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       mkdirSync(join(world.dataDir, "ssh"), { mode: 0o755 });
       const { host } = await lab();
       await refused(connect(host.id), "unsupported");
-      expect(world.sshHosts()[0]!.connection!.status).toBe("disconnected");
+      expect(world.sshHosts()[0]?.connection?.status).toBe("disconnected");
       expect(ssh.masters()).toHaveLength(0);
       // A command still runs, in batch mode: nothing is asked, so a word needed is a sign-in
       // refused, as in the second phase.
@@ -879,7 +893,9 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
         ok: false,
         failure: { kind: "auth" },
       });
-      expect(ssh.alone()[0]!.join(" ")).toContain("-o BatchMode=yes");
+      expect(expectPresent(ssh.alone()[0]).join(" ")).toContain(
+        "-o BatchMode=yes",
+      );
       expect(ssh.told()[0]).toMatchObject({
         askpass: null,
         require: null,
@@ -894,7 +910,7 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
   });
 
   it("is gone with the host when the host stops, and how the last asking ended is kept for the next start", async () => {
-    const yarded = await yard({ timings: { askMs: 5_000 } }, usual);
+    const yarded = await yard({ timings: { askMs: 5000 } }, usual);
     const { world, lab, connect, standing, prompt, submit, ssh } = yarded;
     let next: World | undefined;
     try {
@@ -909,7 +925,7 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       ssh.plan({});
       await connect(host.id);
       await standing(host.id, "connected");
-      const socket = socketOf(ssh.masters()[1]!);
+      const socket = socketOf(expectPresent(ssh.masters()[1]));
       // The host stops: the master goes with it.
       await world.halt();
       await until(() => !ssh.masterUp(socket), "the master to be gone");
@@ -918,7 +934,9 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       // to keep up, is brought up again by the host itself (the fourth step).
       next = await yarded.again();
       const standingOf = (hostId: string) =>
-        next!.sshHosts().find((one) => one.id === hostId)?.connection;
+        expectPresent(next)
+          .sshHosts()
+          .find((one) => one.id === hostId)?.connection;
       expect(standingOf(denied.id)).toMatchObject({
         status: "auth-failed",
         stage: null,
@@ -967,7 +985,7 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       const { host } = await lab();
       await connect(host.id);
       await standing(host.id, "connected");
-      const socket = socketOf(ssh.masters()[0]!);
+      const socket = socketOf(expectPresent(ssh.masters()[0]));
       const pid = Number(readFileSync(socket, "utf8"));
       expect(ssh.masterUp(socket)).toBe(true);
       // The host stops: the master is gone before the stop's first wait, not after its runs and
@@ -1021,8 +1039,10 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       ).toBe(true);
       await until(
         () =>
-          next!.sshHosts().find((one) => one.id === host.id)?.connection
-            ?.status === "connected",
+          expectPresent(next)
+            .sshHosts()
+            .find((one) => one.id === host.id)?.connection?.status ===
+          "connected",
         "the kept connection to be connected again",
       );
     } finally {
@@ -1051,14 +1071,12 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       // when FORCE_COLOR and NO_COLOR are both set, so the line is looked for rather than
       // the start of the combined output.
       let said = "";
-      child.stdout!.on(
-        "data",
-        (chunk: Buffer) => (said += chunk.toString("utf8")),
-      );
-      child.stderr!.on(
-        "data",
-        (chunk: Buffer) => (said += chunk.toString("utf8")),
-      );
+      expectPresent(child.stdout).on("data", (chunk: Buffer) => {
+        said += chunk.toString("utf8");
+      });
+      expectPresent(child.stderr).on("data", (chunk: Buffer) => {
+        said += chunk.toString("utf8");
+      });
       await until(
         () => said.split("\n").some((line) => line.startsWith("connected")),
         `the child host to connect (${said.slice(0, 300)})`,
@@ -1071,10 +1089,12 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       );
       // Killed, as a crash or a kill -9: no stop runs, and the ssh it started is in sessions of
       // its own: the masters are there still, with their sockets.
-      const gone = new Promise<void>((resolve) =>
-        child!.once("close", () => resolve()),
-      );
-      process.kill(child.pid!, "SIGKILL");
+      const gone = new Promise<void>((resolve) => {
+        expectPresent(child).once("close", () => {
+          resolve();
+        });
+      });
+      process.kill(expectPresent(child.pid), "SIGKILL");
       await gone;
       expect(pids.every(living)).toBe(true);
       expect(masters.every((socket) => existsSync(socket))).toBe(true);

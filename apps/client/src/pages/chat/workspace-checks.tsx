@@ -1,6 +1,7 @@
 /** Branch checks in the workspace dock. Only the provider's page can change the hosted PR. */
+import { grow, SmoothScroll } from "../../ui";
 import type { JSX } from "nsh";
-import { grow, SmoothScroll } from "../../components";
+
 import { EmptyState, type EmptyStatus } from "../../components/empty-state";
 import { uiText } from "../../i18n";
 import { ReviewHeader } from "./workspace-checks-header";

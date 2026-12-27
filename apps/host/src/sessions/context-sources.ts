@@ -84,20 +84,28 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function sanitizeNames(values: readonly string[] | undefined): string[] {
-  if (!values?.length) return [];
+  if (values === undefined || values.length === 0) {
+    return [];
+  }
   const unique: string[] = [];
   const seen = new Set<string>();
   for (const raw of values) {
     const trimmed = raw.trim();
-    if (!trimmed) continue;
+    if (!trimmed) {
+      continue;
+    }
     const clipped =
       trimmed.length > MAX_ITEM_NAME_CHARS
         ? `${trimmed.slice(0, MAX_ITEM_NAME_CHARS - 1)}…`
         : trimmed;
-    if (seen.has(clipped)) continue;
+    if (seen.has(clipped)) {
+      continue;
+    }
     seen.add(clipped);
     unique.push(clipped);
-    if (unique.length >= MAX_DETAIL_ITEMS) break;
+    if (unique.length >= MAX_DETAIL_ITEMS) {
+      break;
+    }
   }
   return unique;
 }
@@ -105,11 +113,15 @@ function sanitizeNames(values: readonly string[] | undefined): string[] {
 export function sanitizeDetailItems(
   items: readonly HostContextSourceDetail[] | undefined,
 ): HostContextSourceDetail[] {
-  if (!items?.length) return [];
+  if (items === undefined || items.length === 0) {
+    return [];
+  }
   const out: HostContextSourceDetail[] = [];
   for (const entry of items) {
     const name = entry.name.trim();
-    if (!name) continue;
+    if (!name) {
+      continue;
+    }
     const clipped =
       name.length > MAX_ITEM_NAME_CHARS
         ? `${name.slice(0, MAX_ITEM_NAME_CHARS - 1)}…`
@@ -123,7 +135,9 @@ export function sanitizeDetailItems(
         ? { meta: entry.meta.trim().slice(0, 64) }
         : {}),
     });
-    if (out.length >= MAX_DETAIL_ITEMS) break;
+    if (out.length >= MAX_DETAIL_ITEMS) {
+      break;
+    }
   }
   return out;
 }
@@ -132,17 +146,23 @@ export function sanitizeDetailItems(
 export function parseStoredContextSources(
   raw: unknown,
 ): StoredSessionContextSources | null {
-  if (typeof raw !== "string" || raw.trim() === "") return null;
+  if (typeof raw !== "string" || raw.trim() === "") {
+    return null;
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
     return null;
   }
-  if (!isRecord(parsed)) return null;
+  if (!isRecord(parsed)) {
+    return null;
+  }
   const launch = parseLaunch(parsed.launch);
   const lastTurn = parseTurn(parsed.lastTurn);
-  if (launch === undefined && lastTurn === undefined) return null;
+  if (launch === undefined && lastTurn === undefined) {
+    return null;
+  }
   return {
     ...(launch === undefined ? {} : { launch }),
     ...(lastTurn === undefined ? {} : { lastTurn }),
@@ -150,9 +170,12 @@ export function parseStoredContextSources(
 }
 
 function parseLaunch(raw: unknown): StoredLaunchContextSources | undefined {
-  if (!isRecord(raw)) return undefined;
-  if (!isNonNegativeInt(raw.observedAt) || typeof raw.runtime !== "string")
+  if (!isRecord(raw)) {
     return undefined;
+  }
+  if (!isNonNegativeInt(raw.observedAt) || typeof raw.runtime !== "string") {
+    return undefined;
+  }
   const instr = isRecord(raw.instructions) ? raw.instructions : undefined;
   const instrMode =
     instr?.mode === "appendSystemPrompt" ||
@@ -216,7 +239,9 @@ function parseLaunch(raw: unknown): StoredLaunchContextSources | undefined {
 }
 
 function parseTurn(raw: unknown): StoredTurnContextSources | undefined {
-  if (!isRecord(raw) || !isNonNegativeInt(raw.observedAt)) return undefined;
+  if (!isRecord(raw) || !isNonNegativeInt(raw.observedAt)) {
+    return undefined;
+  }
   const memory =
     isRecord(raw.memory) && isNonNegativeInt(raw.memory.chars)
       ? { chars: raw.memory.chars }
@@ -296,14 +321,17 @@ function isBreakdownItem(value: unknown): boolean {
 export function isValidContextBreakdown(
   value: unknown,
 ): value is ContextBreakdown {
-  if (!isRecord(value)) return false;
+  if (!isRecord(value)) {
+    return false;
+  }
   if (
     !isNonNegativeInt(value.tokens) ||
     !isNonNegativeInt(value.contextWindow) ||
     value.contextWindow <= 0 ||
     !Array.isArray(value.categories)
-  )
+  ) {
     return false;
+  }
   return value.categories.every(
     (entry) =>
       isBreakdownItem(entry) &&
@@ -317,7 +345,9 @@ export function isValidContextBreakdown(
 
 /** Parse persisted runtime breakdown JSON; corrupt or invalid data returns null. */
 export function parseStoredBreakdown(raw: unknown): ContextBreakdown | null {
-  if (typeof raw !== "string" || raw.trim() === "") return null;
+  if (typeof raw !== "string" || raw.trim() === "") {
+    return null;
+  }
   try {
     const parsed: unknown = JSON.parse(raw);
     return isValidContextBreakdown(parsed) ? parsed : null;
@@ -360,15 +390,18 @@ export function buildHostContextSources(input: {
       status: launchStatus,
       chars,
       ...(launch?.instructions ? { mode: launch.instructions.mode } : {}),
-      ...(hasReplyStyle ? { items: [{ name: "Reply style (ADHD)" }] } : {}),
+      ...(hasReplyStyle === true
+        ? { items: [{ name: "Reply style (ADHD)" }] }
+        : {}),
     });
   }
-  if (launch?.rustAcceleration && launch.rustAcceleration.chars > 0)
+  if (launch?.rustAcceleration && launch.rustAcceleration.chars > 0) {
     sources.push({
       kind: "rust_acceleration",
       status: "injected",
       chars: launch.rustAcceleration.chars,
     });
+  }
 
   // Stored launch names are sanitized on read. Apply the same bounds to live configuration.
   const mcp = launch?.mcpServers ?? sanitizeNames(configured?.mcpServers);
@@ -379,13 +412,14 @@ export function buildHostContextSources(input: {
     ["mcp_servers", mcp],
     ["additional_directories", dirs],
   ] as const) {
-    if (names.length)
+    if (names.length > 0) {
       sources.push({
         kind,
         status: launchStatus,
         count: names.length,
         items: names.map((name) => ({ name })),
       });
+    }
   }
   const tools =
     launch?.disallowedTools ?? sanitizeNames(configured?.disallowedTools);
@@ -453,7 +487,9 @@ export function buildHostContextSources(input: {
 
   let totalChars = 0;
   for (const item of sources) {
-    if (item.chars !== undefined) totalChars += item.chars;
+    if (item.chars !== undefined) {
+      totalChars += item.chars;
+    }
   }
 
   const observedAt = Math.max(

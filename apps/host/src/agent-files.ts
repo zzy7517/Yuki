@@ -76,7 +76,9 @@ export class AgentFiles {
       images?: boolean | undefined;
     },
   ): Promise<Handing> {
-    if (agent === undefined) return { onThisMachine: true, images: false };
+    if (agent === undefined) {
+      return { onThisMachine: true, images: false };
+    }
     return {
       onThisMachine: onThisHost(this.#primary(), agent.machineId),
       images:

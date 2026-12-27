@@ -2,6 +2,7 @@
  * What a process offers, and how the two builds differ: one rule (pi), one vocabulary (the client's
  * ids), and a sentence for everything that is not on the list.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type { Runtime } from "@botiverse/oar";
 import { describe, expect, it } from "vitest";
 import { RUNTIME_UNNAMED, offered } from "../src/offer";
@@ -42,7 +43,9 @@ function listedRuntime(
       command: id,
     }),
     listModels: async () => {
-      if (wait !== undefined) await wait;
+      if (wait !== undefined) {
+        await wait;
+      }
       return {
         kind: "ok" as const,
         models: models.map((model) => ({
@@ -108,7 +111,7 @@ describe("what a process offers", () => {
     const host = offered();
     expect(host.seats.has("pi")).toBe(true);
     expect(host.withheld.has("pi")).toBe(false);
-    const hostPi = host.registry.get("pi")!;
+    const hostPi = expectPresent(host.registry.get("pi"));
     expect(hostPi.refusedSessionOptions?.userConfiguration).toContain("Pi RPC");
     expect(hostPi.refusedSessionOptions?.launchArgs).toContain("Pi's RPC");
     expect(await hostPi.installation?.()).toEqual({
@@ -160,7 +163,7 @@ describe("what a process offers", () => {
 
   it("refuses two runtimes under one id at start, not at the first session", () => {
     expect(() => offered({ extra: [runtime("cursor")] })).toThrow(
-      /duplicate runtime id: cursor/,
+      /duplicate runtime id: cursor/u,
     );
   });
 
@@ -177,7 +180,7 @@ describe("what a process offers", () => {
       asked += 1;
       return probe();
     };
-    let clock = 1_000;
+    let clock = 1000;
     const host = offered({
       registry: {
         get: (id) => (id === "claude" ? counted : undefined),
@@ -212,7 +215,7 @@ describe("what a process offers", () => {
       canLead: true,
       models: [],
     });
-    clock += 1_000;
+    clock += 1000;
     await host.rows();
     expect(asked).toBe(1);
     await host.rows(true);

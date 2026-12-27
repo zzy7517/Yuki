@@ -1,10 +1,19 @@
+import {
+  Button,
+  Label,
+  row,
+  Selectable,
+  control,
+  space,
+  weight,
+  Meter,
+} from "../../ui";
 import type { StoredTask, TaskStatus } from "@yuki/client-contracts";
-import { signal, View } from "nsh";
-import { Button, Label, row, Selectable } from "../../components";
-import { control, space, weight } from "../../components/tokens";
+import { signal, View, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { Meter } from "../../ui/meter";
+
 import { TaskGlyph } from "../tasks/status";
 
 const statuses = {
@@ -23,9 +32,9 @@ export function AgentPlan(props: {
   steps: StoredTask[];
   completed: number;
   archived: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const online = () => host.state().status === "open";
+  const online = (): boolean => host.state().status === "open";
   return (
     <View style={{ gap: space[4] }}>
       <Meter
@@ -49,15 +58,21 @@ export function AgentPlan(props: {
       <Each of={props.steps} key={(step) => step.id}>
         {(step) => {
           const status = () => statuses[step().status];
-          const active = () => step().status === "in_progress";
+          const active = (): boolean => step().status === "in_progress";
           const busy = signal(false);
-          function stop() {
-            if (busy() || !active()) return;
+          async function stop(): Promise<void> {
+            if (busy() || !active()) {
+              return;
+            }
             const args = { session: props.session, taskId: step().id };
             busy.set(true);
-            void host
-              .action(() => host.call("sessions", "stopTask", args))
-              .finally(() => busy.set(false));
+            try {
+              await host.action(async () => {
+                await host.call("sessions", "stopTask", args);
+              });
+            } finally {
+              busy.set(false);
+            }
           }
           return (
             <View style={{ ...row, minHeight: control.md, gap: space[8] }}>
@@ -91,7 +106,7 @@ export function AgentPlan(props: {
                   labelVariant="caption"
                   disabled={!online()}
                   busy={busy()}
-                  onPress={stop}
+                  onPress={() => void stop()}
                 />
               </If>
             </View>

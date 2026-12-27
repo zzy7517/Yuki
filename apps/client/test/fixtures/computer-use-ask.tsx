@@ -8,7 +8,7 @@ import type {
   TaskRunView,
 } from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
-import { Screen, sizes, type Layout } from "../../src/components";
+import { Screen, sizes, type Layout } from "../../src/ui";
 import { NotificationHost } from "../../src/components/notifications";
 import { Question } from "../../src/pages/chat/approvals";
 import { Conversation } from "../../src/pages/chat/conversation";

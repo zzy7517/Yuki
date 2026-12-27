@@ -36,7 +36,7 @@ export const isHostChoice = (
   value: string | undefined,
   choice: HostChoice,
   thisComputer: HostChoice,
-) =>
+): boolean =>
   value === choice.machineId ||
   (choice === thisComputer &&
     (value === undefined || value === thisComputer.machineId));

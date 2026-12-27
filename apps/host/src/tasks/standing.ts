@@ -8,8 +8,12 @@
  * queued behind another is not failed, and an open count is not a count of what needs the person
  * (that is the inbox's). Nothing here writes, wakes anybody or moves a mark.
  */
-import { isExecutingRunStatus } from "@yuki/client-contracts";
-import type { BoardTaskStatus, TaskRunStatus } from "@yuki/client-contracts";
+import {
+  isExecutingRunStatus,
+  type BoardTaskStatus,
+  type TaskRunStatus,
+} from "@yuki/client-contracts";
+
 import type { ProjectRecord } from "../projects";
 import { finished } from "./status";
 
@@ -66,27 +70,49 @@ export interface StandingOf {
  * under way, whatever its last run did.
  */
 export function standingOf(task: StandingOf): Standing | undefined {
-  if (finished(task.status)) return undefined;
-  if (isExecutingRunStatus(task.runStatus)) return "running";
-  if (task.status === "later") return "later";
-  if (task.runStatus === "queued") return "queued";
-  if (task.status === "blocked" || (task.waitingOn?.length ?? 0) > 0)
+  if (finished(task.status)) {
+    return undefined;
+  }
+  if (isExecutingRunStatus(task.runStatus)) {
+    return "running";
+  }
+  if (task.status === "later") {
+    return "later";
+  }
+  if (task.runStatus === "queued") {
+    return "queued";
+  }
+  if (task.status === "blocked" || (task.waitingOn?.length ?? 0) > 0) {
     return "waiting";
-  if (task.status === "in_review") return "review";
-  if (task.runStatus === "failed" || task.runStatus === "interrupted")
+  }
+  if (task.status === "in_review") {
+    return "review";
+  }
+  if (task.runStatus === "failed" || task.runStatus === "interrupted") {
     return "failed";
-  if (task.status === "in_progress") return "idle";
+  }
+  if (task.status === "in_progress") {
+    return "idle";
+  }
   return task.status === "backlog" ? "backlog" : "todo";
 }
 
 /** How long ago, as a model reads it at a glance. */
 export function ago(at: number | null | undefined, now: number): string {
-  if (at === null || at === undefined) return "never";
+  if (at === null || at === undefined) {
+    return "never";
+  }
   const minutes = Math.max(0, Math.round((now - at) / 60_000));
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 1) {
+    return "just now";
+  }
+  if (minutes < 60) {
+    return `${minutes}m ago`;
+  }
   const hours = Math.round(minutes / 60);
-  if (hours < 48) return `${hours}h ago`;
+  if (hours < 48) {
+    return `${hours}h ago`;
+  }
   return `${Math.round(hours / 24)}d ago`;
 }
 
@@ -105,8 +131,9 @@ export function leaderRole(who: Speaker, door: Door): "global" | undefined {
     door &&
     door.agentId === who.agentId &&
     door.conversationId === who.conversationId
-  )
+  ) {
     return "global";
+  }
   return undefined;
 }
 
@@ -120,7 +147,8 @@ export function projectsLedBy(
   door: Door,
   projects: readonly ProjectRecord[],
 ): ProjectRecord[] | undefined {
-  if (leaderRole(who, door) === "global")
+  if (leaderRole(who, door) === "global") {
     return projects.filter((one) => one.kind === "project" && !one.archived);
+  }
   return undefined;
 }

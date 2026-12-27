@@ -3,7 +3,7 @@ import type {
   WorkspaceDiffHunk,
   WorkspaceDiffView,
 } from "@yuki/client-contracts";
-import { Refusal } from "../../wire";
+import { Refusal } from "@yuki/host-core/wire";
 import type {
   HostPlugin,
   HostPluginContext,
@@ -31,7 +31,7 @@ export {
 export const MAX_DIFF_REF_HUNKS = 8;
 export const MAX_DIFF_REF_LINES = 240;
 
-const DIFF_REF_CACHE_TTL_MS = 2_000;
+const DIFF_REF_CACHE_TTL_MS = 2000;
 const SNAPSHOT_CACHE_MAX = 16;
 const FILE_DIFF_CACHE_MAX = 64;
 
@@ -78,7 +78,9 @@ function getOrLoadCached<T>(
   cache.set(key, entry);
   while (cache.size > maxEntries) {
     const oldest = cache.keys().next().value;
-    if (oldest === undefined) break;
+    if (oldest === undefined) {
+      break;
+    }
     cache.delete(oldest);
   }
   return promise;
@@ -317,6 +319,12 @@ export class GenerativeUiPlugin implements HostPlugin {
           taskId,
           directoryId,
         );
+        if (this.#ctx !== ctx || ctx.signal.aborted) {
+          throw new Refusal(
+            "plugin_disabled",
+            "Generative UI plugin is currently disabled.",
+          );
+        }
         const match = snapshot.changes.find((c) => c.path === file);
         const diff = await this.#readFileDiff(
           snapshot,

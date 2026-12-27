@@ -1,4 +1,5 @@
 import { context } from "nsh";
+import { isList, isRecord, parseJson } from "@yuki/json";
 import { createStoredSignal } from "./stored";
 
 // Settings › Notifications, and a chat's mute, kept on this device. The host's unread counts
@@ -14,14 +15,6 @@ interface NotificationState {
   muted: readonly string[];
 }
 
-interface Stored {
-  system?: boolean;
-  sound?: boolean;
-  badge?: boolean;
-  island?: boolean;
-  muted?: string[];
-}
-
 const defaults: NotificationState = {
   system: false,
   sound: false,
@@ -34,8 +27,10 @@ const defaults: NotificationState = {
 
 function parseNotifications(raw: string): NotificationState | undefined {
   try {
-    const saved = JSON.parse(raw) as Stored;
-    if (!saved || typeof saved !== "object") return undefined;
+    const saved = parseJson(raw);
+    if (!isRecord(saved)) {
+      return undefined;
+    }
     return {
       system:
         typeof saved.system === "boolean" ? saved.system : defaults.system,
@@ -43,7 +38,7 @@ function parseNotifications(raw: string): NotificationState | undefined {
       badge: typeof saved.badge === "boolean" ? saved.badge : defaults.badge,
       island:
         typeof saved.island === "boolean" ? saved.island : defaults.island,
-      muted: Array.isArray(saved.muted)
+      muted: isList(saved.muted)
         ? saved.muted.filter((id): id is string => typeof id === "string")
         : defaults.muted,
     };
@@ -59,8 +54,9 @@ export function createNotificationPreferences() {
     eager: true,
     parse: parseNotifications,
   });
-  const patch = (next: Partial<NotificationState>) =>
+  const patch = (next: Partial<NotificationState>): void => {
     stored.set({ ...stored.get(), ...next });
+  };
   return {
     system: () => stored.get().system,
     sound: () => stored.get().sound,
@@ -70,22 +66,24 @@ export function createNotificationPreferences() {
      * as the badge is: the host's counts are the same everywhere, whether the line is drawn is not.
      */
     island: () => stored.get().island,
-    setSystem(next: boolean) {
+    setSystem(next: boolean): void {
       patch({ system: next });
     },
-    setSound(next: boolean) {
+    setSound(next: boolean): void {
       patch({ sound: next });
     },
-    setBadge(next: boolean) {
+    setBadge(next: boolean): void {
       patch({ badge: next });
     },
-    setIsland(next: boolean) {
+    setIsland(next: boolean): void {
       patch({ island: next });
     },
     muted: (id: string) => stored.get().muted.includes(id),
-    setMuted(id: string, next: boolean) {
+    setMuted(id: string, next: boolean): void {
       const current = stored.get().muted;
-      if (next === current.includes(id)) return;
+      if (next === current.includes(id)) {
+        return;
+      }
       patch({
         muted: next ? [...current, id] : current.filter((one) => one !== id),
       });

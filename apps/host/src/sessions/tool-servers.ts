@@ -4,7 +4,7 @@ import type { McpServer } from "@botiverse/oar";
 import { bridgeLocalMcpServers, bridgeLocalTools } from "@yuki/mcp-bridge";
 import type { SessionMcp } from "@yuki/machine-library/mcp/session";
 import { YUKI_COMPUTER_MCP_NAME } from "@yuki/runtimes";
-import type { Store } from "../store";
+import type { Store } from "@yuki/host-core/store";
 import { unavailable } from "./launch";
 import { Unavailable, type SessionTools } from "./live";
 import type { SessionRecord } from "./store";
@@ -97,8 +97,11 @@ export class SessionToolServers {
     request: string | undefined,
   ): void {
     const key = turnKey(record);
-    if (chat === undefined && request === undefined) this.#turns.delete(key);
-    else this.#turns.set(key, { chat: chat ?? null, request: request ?? null });
+    if (chat === undefined && request === undefined) {
+      this.#turns.delete(key);
+    } else {
+      this.#turns.set(key, { chat: chat ?? null, request: request ?? null });
+    }
   }
   chatOf(record: SessionRecord): string | null {
     return this.#turns.get(turnKey(record))?.chat ?? null;
@@ -111,7 +114,9 @@ export class SessionToolServers {
       record.conversationId !== null &&
       record.taskId !== null &&
       !!this.store.value(
-        "SELECT 1 FROM conversation WHERE id=? AND bug_review_task_id IS NOT NULL",
+        `SELECT 1 FROM conversation c
+          LEFT JOIN task_bug_review b ON b.review_task_id = c.task_id
+         WHERE c.id = ? AND (c.bug_review_task_id IS NOT NULL OR b.task_id IS NOT NULL)`,
         record.conversationId,
       )
     );
@@ -123,11 +128,15 @@ export class SessionToolServers {
     agentId: string | undefined,
     restricted: boolean,
   ): string[] {
-    if (record.purpose !== "chat") return [];
+    if (record.purpose !== "chat") {
+      return [];
+    }
     const { conversationTools, browserTools } = this.providers();
     const names = conversationTools ? ["yuki"] : [];
     if (!restricted) {
-      if (browserTools) names.push("yuki-browser");
+      if (browserTools) {
+        names.push("yuki-browser");
+      }
       // Served only where the switch is on and a helper is to be had: the same is guessed here,
       // without starting one.
       if (this.providers().computerUseOffered?.() === true) {
@@ -135,8 +144,9 @@ export class SessionToolServers {
       }
       if (agentId !== undefined) {
         for (const server of this.mcp?.serversFor(agentId, record.runtime) ??
-          [])
+          []) {
           names.push(server.name);
+        }
       }
     }
     return names;
@@ -150,9 +160,15 @@ export class SessionToolServers {
   ): Promise<AcquiredTools> {
     const { agentId, conversationId, projectId } = record;
     const scope =
-      record.purpose === "chat" && (conversationId || projectId)
+      record.purpose === "chat" &&
+      ((conversationId !== null && conversationId !== "") ||
+        (projectId !== null && projectId !== ""))
         ? {
-            ...(conversationId || !projectId ? {} : { projectId }),
+            ...((conversationId !== null && conversationId !== "") ||
+            projectId === null ||
+            projectId === ""
+              ? {}
+              : { projectId }),
             chat: () => this.chatOf(record) ?? conversationId,
           }
         : undefined;
@@ -161,12 +177,12 @@ export class SessionToolServers {
     const builtin: TaskToolServer[] = [];
     let bridge: SessionTools | undefined;
     let catalog: { close(): Promise<void> } | undefined;
-    const closeHost = async () => {
+    const closeHost = async (): Promise<void> => {
       const server = yuki;
       yuki = undefined;
       await server?.close();
     };
-    const close = async () => {
+    const close = async (): Promise<void> => {
       // A bridge that completes after cancellation also owns the original HTTP
       // server. closeHost takes it once, regardless of which completes first.
       const acquired = [bridge ?? { close: closeHost }, ...builtin, catalog];
@@ -176,7 +192,9 @@ export class SessionToolServers {
       await Promise.allSettled(acquired.map(async (item) => item?.close()));
     };
     const cancel = () => void close();
-    const detach = () => signal.removeEventListener("abort", cancel);
+    const detach = (): void => {
+      signal.removeEventListener("abort", cancel);
+    };
     signal.addEventListener("abort", cancel, { once: true });
     try {
       yuki = await (scope
@@ -187,8 +205,9 @@ export class SessionToolServers {
         : undefined);
       signal.throwIfAborted();
       const leader = launch?.leader ?? this.isLeader(record);
-      if (launch && leader && record.purpose === "chat" && !yuki)
+      if (launch && leader && record.purpose === "chat" && !yuki) {
         throw new Unavailable("Leader sessions require the host tools.");
+      }
       if (scope && !leader && !this.bugReview(record)) {
         try {
           const browser = await this.providers().browserTools?.(
@@ -216,7 +235,9 @@ export class SessionToolServers {
             builtin.push(computer);
           }
         } catch (error) {
-          if (!launch) throw error;
+          if (!launch) {
+            throw error;
+          }
           throw unavailable(record, error);
         }
       }
@@ -228,13 +249,14 @@ export class SessionToolServers {
               ...builtin.map((one) => one.server),
               ...(this.mcp?.serversFor(launch.agentId, record.runtime) ?? []),
             ];
-      if (launch?.bridge) {
+      if (launch?.bridge === true) {
         try {
-          if (yuki)
+          if (yuki) {
             bridge = await bridgeLocalTools(
               { server: yuki.server, close: closeHost },
               this.warn,
             );
+          }
           signal.throwIfAborted();
           if (catalogServers.length) {
             const bridged = await bridgeLocalMcpServers(

@@ -90,7 +90,7 @@ test("keeps setup failures visible after inspection and retries on the same mach
     "Package verification failed. Ask the Yuki administrator to check the package",
     "Mount check failed. Settings are unchanged. Ask an administrator to check mount permissions",
   ]) {
-    await app.waitFor("text:" + reason);
+    await app.waitFor(`text:${reason}`);
     expect(app.shows("label:Disable LayerFS")).toBe(false);
     await app.press("label:Retry setup");
   }
@@ -98,94 +98,76 @@ test("keeps setup failures visible after inspection and retries on the same mach
   expect(app.texts().join(" ")).not.toContain("layerfs.install dev");
 });
 
-test("opens the returned installation task without interrupting a chat", async () => {
+test("rechecks when installation requirements change without opening a chat", async () => {
   const app = await open(fixture, {
     platform: "macos",
     width: 1024,
     height: 850,
     locale: "en-US",
-    urlScheme: "yuki://fixture/ask",
+    urlScheme: "yuki://fixture/ask-chat-recheck",
   });
-  await app.waitFor("label:Ask the agent to install");
-  expect(app.shows("label:Ask the agent to install >> nth=1")).toBe(false);
-  await app.press("label:Ask the agent to install");
-  await app.waitFor("text:opened:task-37");
-  const texts = app.texts().join(" ");
-  expect(texts).toContain("layerfs.installTask local");
-  expect(texts).not.toContain("conversations.");
-  expect(texts).toContain(
-    "https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/install/README.md",
-  );
-  for (const term of [
-    "Linux bundle",
-    "sudo",
-    "system package",
-    "image pull",
-    "Stop on refusal",
-    "/dev/fuse",
-    "fusermount3",
-    "PATH",
-    "layerfs --version",
-    "verify the mount",
-  ])
-    expect(texts).toContain(term);
-  expect(texts).not.toContain("layerfs.install local");
-  await app.press("id:layerfs-local >> label:Check again");
+  const ask = "id:layerfs-local >> label:Ask the agent to install";
+  await app.waitFor(ask);
+  await app.press(ask);
   await app.waitFor("label:Verify mount");
+  const texts = app.texts().join(" ");
+  expect(texts).toContain("layerfs.installChat local");
+  expect(texts).not.toContain("opened-chat:");
+  expect(texts).not.toContain("conversations.");
+  expect(texts).not.toContain("layerfs.install local");
   await app.press("label:Verify mount");
   await app.waitFor("label:Disable LayerFS");
   expect(app.texts().join(" ")).toContain("layerfs.install local");
 });
 
-test("keeps the project on a phone and recovers after a failed request", async () => {
+test("keeps the selected machine on a phone and recovers after a failed request", async () => {
   const app = await open(fixture, {
     platform: "ios",
     width: 390,
     height: 890,
     locale: "zh-CN",
-    urlScheme: "yuki://fixture/ask-project-fail",
+    urlScheme: "yuki://fixture/ask-chat-project-fail",
   });
   await app.waitFor("label:让智能体来安装");
-  await app.press("label:让智能体来安装");
-  await app.waitFor("text:没能打开安装任务，请检查连接");
-  await app.press("label:让智能体来安装");
-  await app.waitFor("text:opened:task-37");
+  await app.press("id:layerfs-local >> label:让智能体来安装");
+  await app.waitFor("text:没能打开安装会话，请检查连接");
+  await app.press("id:layerfs-local >> label:让智能体来安装");
+  await app.waitFor("text:opened-chat:chat-local");
   const texts = app.texts().join(" ");
-  expect(texts).toContain("layerfs.installTask local");
-  expect(texts).toContain("site 安装 LayerFS");
+  expect(texts).toContain("layerfs.installChat local");
+  expect(texts).toContain("local 安装 LayerFS · 本机 zh");
   expect(texts).not.toContain("conversations.");
 });
 
 for (const action of ["switch", "leave"]) {
-  test(
-    "ignores repeated clicks and late installation replies after " + action,
-    async () => {
-      const app = await open(fixture, {
-        platform: "macos",
-        width: 1024,
-        height: 900,
-        locale: "en-US",
-        urlScheme: "yuki://fixture/ask-slow",
-      });
-      const button = "label:Ask the agent to install";
-      await app.waitFor(button);
-      await app.press(button);
-      expect(app.accessibility(button)?.disabled).toBe(true);
-      await app.press("id:" + action);
-      await app.press("id:release");
-      await app.waitUntil(() => app.texts().join(" ").includes("Linux bundle"));
-      expect(app.texts().join(" ")).not.toContain("opened:");
-      expect(
-        app
-          .texts()
-          .join(" ")
-          .match(/layerfs\.installTask/g),
-      ).toHaveLength(1);
-    },
-  );
+  test(`ignores repeated clicks and late installation replies after ${action}`, async () => {
+    const app = await open(fixture, {
+      platform: "macos",
+      width: 1024,
+      height: 900,
+      locale: "en-US",
+      urlScheme: "yuki://fixture/ask-chat-slow",
+    });
+    const button = "id:layerfs-local >> label:Ask the agent to install";
+    await app.waitFor(button);
+    await app.press(button);
+    expect(app.accessibility(button)?.disabled).toBe(true);
+    await app.press(`id:${action}`);
+    await app.press("id:release");
+    await app.waitUntil(() =>
+      app.texts().join(" ").includes("local Install LayerFS"),
+    );
+    expect(app.texts().join(" ")).not.toContain("opened-chat:");
+    expect(
+      app
+        .texts()
+        .join(" ")
+        .match(/layerfs\.installChat/gu),
+    ).toHaveLength(1);
+  });
 }
 
-test("an older host keeps the package instructions without a chat fallback", async () => {
+test("a host without installChat keeps the package instructions", async () => {
   const app = await open(fixture, {
     platform: "ios",
     width: 390,
@@ -196,89 +178,71 @@ test("an older host keeps the package instructions without a chat fallback", asy
   await app.waitFor("text:暂无适用的安装包，请联系 Yuki 管理员提供离线包");
   expect(app.shows("label:让智能体来安装")).toBe(false);
 });
-test("offers the host's project choices before asking for a local Worker", async () => {
-  const app = await open(fixture, {
-    platform: "ios",
-    width: 390,
-    height: 890,
-    locale: "zh-CN",
-    urlScheme: "yuki://fixture/ask-choose-worker",
-  });
-  await app.waitFor("label:让智能体来安装");
-  await app.press("label:让智能体来安装");
-  await app.waitFor("label:Website");
-  await app.press("label:Website");
-  await app.waitFor("text:请选择本机可用的执行者，或在设置里配置运行方式");
-  expect(app.texts().join(" ")).not.toContain("opened:");
-});
-
 for (const width of [1440, 390]) {
-  test(
-    "opens the installation task over settings and returns with the original draft at " +
+  test(`opens the installation chat over settings and returns with the original draft at ${
+    width
+  }`, async () => {
+    const phone = width === 390;
+    const app = await open("./fixtures/inbox-navigation.tsx", {
+      platform: phone ? "ios" : "macos",
       width,
-    async () => {
-      const phone = width === 390;
-      const app = await open("./fixtures/inbox-navigation.tsx", {
-        platform: phone ? "ios" : "macos",
-        width,
-        height: 900,
-        locale: "en-US",
-        storage: { messages: "layer" },
-      });
-      await app.waitFor("text:Core team");
-      if (phone) await app.press("text:Core team");
-      await app.waitFor("id:editor");
-      await app.type("id:editor", "keep this draft");
-      if (phone) {
-        await app.press("label:Back");
-        await app.press("label:More");
-      }
-      await app.press("label:Settings");
-      await app.waitFor("label:Beta");
-      await app.press("label:Beta");
-      await app.waitFor("label:Ask the agent to install");
-      await app.press("label:Ask the agent to install");
-      await app.waitFor("id:task-chat");
-      expect(app.texts().join(" ")).toContain("#37 Install LayerFS");
-      expect(app.shows("id:settings-page")).toBe(false);
-      expect(app.storage().ensured).toBe(undefined);
-      expect(app.storage().sent).toBe(undefined);
-      await app.waitUntil(() => !app.shows("id:toast"));
+      height: 900,
+      locale: "en-US",
+      storage: { messages: "layer" },
+    });
+    await app.waitFor("text:Core team");
+    if (phone) {
+      await app.press("text:Core team");
+    }
+    await app.waitFor("id:editor");
+    await app.type("id:editor", "keep this draft");
+    if (phone) {
       await app.press("label:Back");
-      if (phone) {
-        await app.waitFor("label:Settings");
-        await app.press("label:Chat");
-        await app.press("text:Core team");
-      }
-      await app.waitUntil(() => app.value("id:editor") === "keep this draft");
-    },
-  );
+      await app.press("label:More");
+    }
+    await app.press("label:Settings");
+    await app.waitFor("label:Beta");
+    await app.press("label:Beta");
+    await app.waitFor("label:Ask the agent to install");
+    await app.press("label:Ask the agent to install");
+    await app.waitFor("text:Install LayerFS");
+    expect(app.storage().install).toContain('"machineId":"local"');
+    expect(app.shows("id:settings-page")).toBe(false);
+    expect(app.storage().ensured).toBe(undefined);
+    expect(app.storage().sent).toBe(undefined);
+    await app.waitUntil(() => !app.shows("id:toast"));
+    await app.press("label:Back");
+    if (phone) {
+      await app.waitFor("label:Settings");
+      await app.press("label:Chat");
+      await app.press("text:Core team");
+    }
+    await app.waitUntil(() => app.value("id:editor") === "keep this draft");
+  });
 }
 
 for (const width of [1440, 390]) {
-  test(
-    "installation from project overview returns to the project at " + width,
-    async () => {
-      const app = await open("./fixtures/inbox-navigation.tsx", {
-        platform: width === 390 ? "ios" : "macos",
-        width,
-        height: 900,
-        locale: "en-US",
-        storage: { messages: "layer" },
-      });
-      await app.waitFor("label:Projects");
-      await app.press("label:Projects");
-      await app.waitFor("text:Website");
-      await app.press("text:Website");
-      await app.waitFor("label:Ask the agent to install");
-      await app.press("label:Ask the agent to install");
-      await app.waitFor("id:task-chat");
-      expect(app.texts().join(" ")).toContain("#37 Install LayerFS");
-      expect(JSON.parse(app.storage().install ?? "{}").projectId).toBe("site");
-      await app.press("id:task-chat >> label:Back");
-      await app.waitFor("label:Ask the agent to install");
-    },
-  );
+  test(`installation from project overview returns to the project at ${width}`, async () => {
+    const app = await open("./fixtures/inbox-navigation.tsx", {
+      platform: width === 390 ? "ios" : "macos",
+      width,
+      height: 900,
+      locale: "en-US",
+      storage: { messages: "layer" },
+    });
+    await app.waitFor("label:Projects");
+    await app.press("label:Projects");
+    await app.waitFor("text:Website");
+    await app.press("text:Website");
+    await app.waitFor("label:Ask the agent to install");
+    await app.press("label:Ask the agent to install");
+    await app.waitFor("text:Install LayerFS");
+    expect(app.storage().install).toContain('"machineId":"local"');
+    expect(app.storage().install).not.toContain("projectId");
+    await app.waitUntil(() => !app.shows("id:toast"));
+    await app.press("label:Back");
+    await app.waitFor("label:Ask the agent to install");
+  });
 }
 
 test("returns to the open project when settings covered its overview", async () => {
@@ -297,8 +261,9 @@ test("returns to the open project when settings covered its overview", async () 
   await app.press("label:Beta");
   await app.waitFor("label:Ask the agent to install");
   await app.press("label:Ask the agent to install");
-  await app.waitFor("id:task-chat");
-  await app.press("id:task-chat >> label:Back");
+  await app.waitFor("text:Install LayerFS");
+  await app.waitUntil(() => !app.shows("id:toast"));
+  await app.press("label:Back");
   await app.waitFor("label:Ask the agent to install");
 });
 
@@ -332,6 +297,22 @@ test("opens a temporary install chat directly on local, SSH, and needsFuse machi
     app.texts().join(" ").includes("opened-chat:chat-blocked"),
   );
   expect(app.texts().join(" ")).toContain("layerfs.installChat blocked");
+});
+
+test("never offers project or task choices when an agent is missing", async () => {
+  const app = await open(fixture, {
+    platform: "ios",
+    width: 390,
+    height: 890,
+    locale: "zh-CN",
+    urlScheme: "yuki://fixture/ask-chat-project-need-agent",
+  });
+  const ask = "id:layerfs-local >> label:让智能体来安装";
+  await app.waitFor(ask);
+  await app.press(ask);
+  await app.waitFor("text:请选择这台机器上可用的智能体或运行方式");
+  expect(app.texts().join(" ")).not.toContain("tasks.create");
+  expect(app.texts().join(" ")).not.toContain("opened-chat:");
 });
 
 test("asks only for an agent on the machine when installChat reports no eligible agent", async () => {

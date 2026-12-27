@@ -17,7 +17,9 @@ type App = Awaited<ReturnType<typeof chat>>;
 function lineInView(app: App, line: string) {
   const row = app.layout(`text:${line}`);
   const box = app.layout("id:workspace-file");
-  if (!row || !box) return false;
+  if (!row || !box) {
+    return false;
+  }
   return row.y >= box.y - 1 && row.y + row.height <= box.y + box.height + 1;
 }
 
@@ -34,7 +36,7 @@ test("GitHub references keep their link targets, custom wording and code", async
       `[other#83](${pull})`,
       `[PR #84](${issue})`,
       `[#83](https://github.com.example.org/owner/project/pull/83)`,
-      "`" + pull + "`",
+      `\`${pull}\``,
     ].join("\n\n"),
   );
   // TextView represents the inline icon as one object in its paragraph.
@@ -49,8 +51,9 @@ test("GitHub references keep their link targets, custom wording and code", async
     "PR #84",
     "#83",
     pull,
-  ])
+  ]) {
     expect(app.shows(`text:${label}`)).toBe(true);
+  }
   await app.press(chip(83), { position: { x: 52, y: 10 } });
   await app.press(chip(84), { position: { x: 52, y: 10 } });
   expect(app.openedUrls()).toEqual([pull, issue]);
@@ -201,11 +204,13 @@ test("file references decode line numbers and match the closest whole workspace 
     path: "C:/Repo/a.ts",
     line: 4,
   });
-  expect(fileReference("C:\\Repo\\src\\file.ts:7")).toEqual({
+  expect(fileReference(String.raw`C:\Repo\src\file.ts:7`)).toEqual({
     path: "C:/Repo/src/file.ts",
     line: 7,
   });
-  expect(inWorkspace({ path: "C:/Repo/src/file.ts" }, ["c:\\repo"])).toEqual({
+  expect(
+    inWorkspace({ path: "C:/Repo/src/file.ts" }, [String.raw`c:\repo`]),
+  ).toEqual({
     index: 0,
     path: "src/file.ts",
   });
@@ -235,8 +240,9 @@ test("invalid references never become a workspace path", () => {
     "bad%00.md",
     "a.ts:0",
     "a.ts#L9999999999999999999999",
-  ])
+  ]) {
     expect(fileReference(value)).toBe(undefined);
+  }
 });
 
 test("auto-refresh keeps a reference in edit mode even before typing", async () => {

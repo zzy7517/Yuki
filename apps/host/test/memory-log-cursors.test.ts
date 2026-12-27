@@ -1,3 +1,4 @@
+import { MemoryLogSource } from "../src/memory/log-source";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +9,7 @@ import { HostPluginManager } from "../src/plugins";
 import { MemoryLogPlugin } from "../src/plugins/memory-log";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { MemoryLogStore } from "../src/plugins/memory-log/store";
+import type { HostSyncResolvers } from "../src/plugins/memory-log/types";
 
 const migrations = loadMigrations(
   fileURLToPath(new URL("../src/migrations/", import.meta.url)),
@@ -46,17 +48,19 @@ function fixture() {
         toolName: "run_cmd",
         content: [{ type: "text", text: output }],
       });
-      entry.run("s" + id, seq, output, message, seq);
+      entry.run(`s${id}`, seq, output, message, seq);
       activity.run(output, id, seq, output);
     },
-    sync() {
-      return log.syncFromHost(host, {
-        conversationScope: () => scope,
+    sync(
+      conversationScope: HostSyncResolvers["conversationScope"] = () => scope,
+    ) {
+      return log.syncFromHost(new MemoryLogSource(host), {
+        conversationScope,
         taskScope: () => scope,
       }).syncedEvents;
     },
     events(id: string) {
-      return log.readWindow([scope], id, 1, 10)?.events;
+      return log.history.readWindow([scope], id, 1, 10)?.events;
     },
     restart() {
       log.close();
@@ -94,6 +98,27 @@ function oldIndex(f: ReturnType<typeof fixture>) {
 }
 
 describe("memory log source cursors", () => {
+  it("passes the persisted conversation scope to the memory policy before backfill", () => {
+    const f = fixture();
+    try {
+      f.host.exec(
+        "UPDATE conversation SET scope = 'free', task_id = NULL WHERE id = 'ca'",
+      );
+      f.append("a", 1);
+      f.append("b", 1);
+      const projectOnly: HostSyncResolvers["conversationScope"] = (row) =>
+        row.scope === "free" ? undefined : scope;
+      f.sync(projectOnly);
+      expect(f.events("conv:ca") ?? []).toHaveLength(0);
+      expect(f.events("conv:cb")).toHaveLength(1);
+      f.host.exec("UPDATE conversation SET scope = 'project' WHERE id = 'ca'");
+      f.sync(projectOnly);
+      expect(f.events("conv:ca")).toHaveLength(1);
+    } finally {
+      f.close();
+    }
+  });
+
   it("rolls back events and both source cursors when the final index write fails", () => {
     const f = fixture();
     const raw = new DatabaseSync(f.index);
@@ -110,7 +135,7 @@ describe("memory log source cursors", () => {
         WHEN NEW.session_id = 'task:a'
         BEGIN SELECT RAISE(ABORT, 'index interrupted'); END;
       `);
-      expect(() => f.sync()).toThrow(/index interrupted/);
+      expect(() => f.sync()).toThrow(/index interrupted/u);
       expect(cursors.all()).toEqual(before);
       expect(f.events("conv:ca")).toHaveLength(1);
       expect(f.events("task:a")).toHaveLength(1);
@@ -136,7 +161,9 @@ describe("memory log source cursors", () => {
         );
         f.append("b", i + 1);
         f.sync();
-        if (i === 2) f.restart();
+        if (i === 2) {
+          f.restart();
+        }
       }
       expect(f.events("conv:ca")?.map((e) => e.content)).toEqual(["a1", "a2"]);
       expect(f.events("task:a")?.map((e) => e.content)).toEqual([
@@ -156,7 +183,7 @@ describe("memory log source cursors", () => {
     const manager = new HostPluginManager({ dataDir: f.dir, warn });
     const plugin = new MemoryLogPlugin({
       dataDir: f.dir,
-      hostDb: f.host,
+      source: new MemoryLogSource(f.host),
       warn,
       resolvers: {
         taskScope: () => scope,
@@ -232,7 +259,9 @@ describe("memory log source cursors", () => {
         f.append("b", 2);
         expect(f.sync()).toBe(6);
         f.host.exec("DELETE FROM task WHERE id='b'");
-        for (let seq = 2; seq <= batch + 1; seq++) f.append("a", seq);
+        for (let seq = 2; seq <= batch + 1; seq++) {
+          f.append("a", seq);
+        }
         expect(f.sync()).toBe(batch * 2);
         expect(f.sync()).toBe(0);
         f.append("a", batch + 2);
@@ -275,7 +304,7 @@ describe("memory log source cursors", () => {
           CREATE TRIGGER interrupt_repair BEFORE INSERT ON events WHEN NEW.content = '[run_failed] a2'
           BEGIN SELECT RAISE(ABORT,'repair interrupted'); END;
         `);
-        expect(() => f.sync()).toThrow(/repair interrupted/);
+        expect(() => f.sync()).toThrow(/repair interrupted/u);
         raw.exec("DROP TRIGGER interrupt_repair");
       } finally {
         raw.close();

@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { execFileSync } from "node:child_process";
 import {
   mkdirSync,
@@ -15,14 +16,14 @@ import {
   nodeProjectFilesFs,
   walkProjectFiles,
   workspaceFilesFs,
-} from "../src/project-files";
+} from "@yuki/reposcan/project-files";
 import {
   decodeAllFrames,
   encodeJson,
   FrameDecoder,
   FrameType,
   parseJson,
-} from "../src/protocol";
+} from "@yuki/remote-protocol";
 import { runProgram } from "../src/run";
 import { paths } from "../src/self";
 import {
@@ -33,7 +34,7 @@ import {
   workspaceDiffBatch,
   workspaceStatus,
   type WorkspaceOpsDeps,
-} from "../src/workspace-ops";
+} from "@yuki/reposcan/workspace-ops";
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync(
@@ -60,7 +61,9 @@ function makeDeps(seen?: string[]): WorkspaceOpsDeps {
         maxStdout: opts?.maxStdout ?? 1024 * 1024,
         maxStderr: 64 * 1024,
       });
-      if (run.code === 0) return { ok: true, stdout: run.stdout, said: "" };
+      if (run.code === 0) {
+        return { ok: true, stdout: run.stdout, said: "" };
+      }
       const said = run.stderr.trim();
       return {
         ok: false,
@@ -96,6 +99,105 @@ afterEach(() => {
 });
 
 describe("workspace-ops aggregated RPC helpers", () => {
+  it("bounds escaped diff text even for the first batch item and the single-file fallback", async () => {
+    writeFileSync(join(work, "a.ts"), `${"\u0001".repeat(800)}\n`.repeat(1000));
+    writeFileSync(join(work, "b.ts"), "small change\n");
+    const where = { root: work, scope: "s1" };
+    const single = await workspaceDiff({ ...where, path: "a.ts" }, makeDeps());
+    const batch = await workspaceDiffBatch(
+      { ...where, items: [{ path: "a.ts" }, { path: "b.ts" }] },
+      makeDeps(),
+    );
+    for (const reply of [single, batch]) {
+      expect
+        .soft(Buffer.byteLength(JSON.stringify(reply)))
+        .toBeLessThan(2 * 1024 * 1024);
+      expect
+        .soft(() => encodeJson({ jsonrpc: "2.0", id: 1, result: reply }, 1, 0))
+        .not.toThrow();
+    }
+    expect("diff" in single && single.diff.truncated).toBe(true);
+    expect(
+      "results" in batch && batch.results[diffBatchKey("a.ts")],
+    ).toMatchObject({ ok: true, diff: { truncated: true } });
+    expect(
+      "results" in batch && batch.results[diffBatchKey("b.ts")],
+    ).toMatchObject({ ok: true, diff: { plus: 1 } });
+  });
+
+  it("bounds a new file after JSON escaping without losing the visible line count", async () => {
+    const path = "new-file.txt";
+    writeFileSync(join(work, path), `${"\u0002".repeat(800)}\n`.repeat(600));
+    const answer = await workspaceDiff(
+      { root: work, scope: "s1", path },
+      makeDeps(),
+    );
+    if (!("diff" in answer)) {
+      throw new Error("expected a new file");
+    }
+    expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThan(
+      2 * 1024 * 1024,
+    );
+    expect(answer.diff.truncated).toBe(true);
+    expect(answer.diff.plus).toBe(answer.diff.hunks[0]?.lines.length);
+    expect(answer.diff.plus).toBeGreaterThan(0);
+  });
+
+  it("keeps a status failure distinct from an unchanged path", async () => {
+    const deps = makeDeps();
+    const faulty: WorkspaceOpsDeps = {
+      git: async (args, cwd, what, opts) =>
+        args.includes("status")
+          ? Promise.resolve({ ok: false, stdout: "", said: "status failed" })
+          : deps.git(args, cwd, what, opts),
+    };
+    const where = { root: work, scope: "s1" };
+    const single = await workspaceDiff({ ...where, path: "a.ts" }, faulty);
+    const batch = await workspaceDiffBatch(
+      { ...where, items: [{ path: "a.ts" }] },
+      faulty,
+    );
+    expect
+      .soft(single)
+      .toEqual({ error: "git_failed", detail: "status failed" });
+    expect("results" in batch && batch.results[diffBatchKey("a.ts")]).toEqual({
+      ok: false,
+      error: "git_failed",
+      detail: "status failed",
+    });
+  });
+
+  it.each(
+    process.platform === "win32"
+      ? ["a file.ts"]
+      : ["a file.ts", "a\tfile.ts", 'a "quoted" file.ts'],
+  )(
+    "preserves a tracked path %j in single and batch differences",
+    async (path) => {
+      writeFileSync(join(work, path), "before\n");
+      git(work, "add", path);
+      git(work, "commit", "-qm", "track spaced filename");
+      writeFileSync(join(work, path), "after\n");
+      const where = { root: work, scope: "s1" };
+      const single = await workspaceDiff({ ...where, path }, makeDeps());
+      const batch = await workspaceDiffBatch(
+        { ...where, items: [{ path }] },
+        makeDeps(),
+      );
+      const expected = {
+        change: "modified",
+        from: null,
+        path,
+        plus: 1,
+        minus: 1,
+      };
+      expect.soft(single).toMatchObject({ diff: expected });
+      expect(
+        "results" in batch && batch.results[diffBatchKey(path)],
+      ).toMatchObject({ ok: true, diff: expected });
+    },
+  );
+
   it("computes full status and branch comparison in one call without spawning git grep", async () => {
     writeFileSync(join(work, "a.ts"), "line1\nchanged\n");
     git(work, "add", "a.ts");
@@ -115,7 +217,9 @@ describe("workspace-ops aggregated RPC helpers", () => {
       makeDeps(cmds),
     );
     expect("status" in reply).toBe(true);
-    if (!("status" in reply)) return;
+    if (!("status" in reply)) {
+      return;
+    }
     expect(reply.status.isGit).toBe(true);
     expect(reply.status.branch).toBe("topic");
     expect(reply.status.changes).toEqual(
@@ -159,8 +263,12 @@ describe("workspace-ops aggregated RPC helpers", () => {
       makeDeps(),
     );
     expect("status" in statusReply).toBe(true);
-    if (!("status" in statusReply)) return;
-    const snapshot = statusReply.status.comparison!.committed!.snapshot;
+    if (!("status" in statusReply)) {
+      return;
+    }
+    const snapshot = expectPresent(
+      expectPresent(statusReply.status.comparison).committed,
+    ).snapshot;
 
     writeFileSync(join(work, "b.ts"), "new b\n");
     writeFileSync(join(work, "untracked.txt"), "hello\nworld\n");
@@ -206,8 +314,12 @@ describe("workspace-ops aggregated RPC helpers", () => {
       { root: work, scope: "s1" },
       makeDeps(),
     );
-    if (!("status" in statusReply)) throw new Error("expected status");
-    const snapshot = statusReply.status.comparison!.committed!.snapshot;
+    if (!("status" in statusReply)) {
+      throw new Error("expected status");
+    }
+    const snapshot = expectPresent(
+      expectPresent(statusReply.status.comparison).committed,
+    ).snapshot;
 
     writeFileSync(join(work, "a.ts"), "working-a\nline2\n");
     writeFileSync(join(work, "b.ts"), "working-b\n");
@@ -223,7 +335,9 @@ describe("workspace-ops aggregated RPC helpers", () => {
       makeDeps(workingCmds),
     );
     expect("results" in workingBatch).toBe(true);
-    if (!("results" in workingBatch)) return;
+    if (!("results" in workingBatch)) {
+      return;
+    }
     expect(workingBatch.results[diffBatchKey("a.ts")]).toMatchObject({
       ok: true,
       diff: { path: "a.ts", change: "modified", plus: 1, minus: 1 },
@@ -250,7 +364,9 @@ describe("workspace-ops aggregated RPC helpers", () => {
       makeDeps(committedCmds),
     );
     expect("results" in committedBatch).toBe(true);
-    if (!("results" in committedBatch)) return;
+    if (!("results" in committedBatch)) {
+      return;
+    }
     expect(committedBatch.results[diffBatchKey("a.ts")]).toMatchObject({
       ok: true,
       diff: { path: "a.ts", change: "modified", plus: 1, minus: 1 },
@@ -264,6 +380,31 @@ describe("workspace-ops aggregated RPC helpers", () => {
     // One `--raw` metadata call + one unified multi-file `git diff` call.
     expect(committedCmds.filter((c) => c.includes("--unified=3"))).toHaveLength(
       1,
+    );
+
+    // A patch too large for the multi-file read may be retried without resolving a new snapshot.
+    const retries: string[] = [];
+    const individual = makeDeps(retries);
+    const fallback = await workspaceDiffBatch(
+      {
+        root: work,
+        scope: "s1",
+        committed: snapshot,
+        items: [{ path: "a.ts" }, { path: "renamed.ts", from: "gone.ts" }],
+      },
+      {
+        git: async (args, cwd, what, options) =>
+          options?.maxStdout !== undefined && args.includes("--unified=3")
+            ? Promise.resolve({ ok: false, stdout: "", said: "too large" })
+            : individual.git(args, cwd, what, options),
+      },
+    );
+    expect(fallback).toEqual(committedBatch);
+    for (const command of ["for-each-ref", "merge-base", "--raw"]) {
+      expect(retries.filter((call) => call.includes(command))).toHaveLength(1);
+    }
+    expect(retries.filter((call) => call.includes("--unified=3"))).toHaveLength(
+      2,
     );
   });
 
@@ -283,8 +424,12 @@ describe("workspace-ops aggregated RPC helpers", () => {
       { root: work, scope: "s1" },
       makeDeps(),
     );
-    if (!("status" in statusReply)) throw new Error("expected status");
-    const snapshot = statusReply.status.comparison!.committed!.snapshot;
+    if (!("status" in statusReply)) {
+      throw new Error("expected status");
+    }
+    const snapshot = expectPresent(
+      expectPresent(statusReply.status.comparison).committed,
+    ).snapshot;
 
     const singleCmds: string[] = [];
     const singleCommitted = await workspaceDiff(
@@ -369,6 +514,32 @@ describe("workspace-ops aggregated RPC helpers", () => {
     });
   });
 
+  it("refreshes each remote when concurrent comparisons select different explicit bases", async () => {
+    git(work, "remote", "add", "fork", repo);
+    git(work, "fetch", "-q", "fork");
+    const calls: string[] = [];
+    const deps = makeDeps(calls);
+    await Promise.all(
+      ["origin/main", "fork/main"].map(async (base) =>
+        workspaceStatus(
+          {
+            root: work,
+            scope: "compare",
+            refreshRemote: true,
+            base,
+            explicitBase: true,
+          },
+          deps,
+        ),
+      ),
+    );
+    const fetches = calls.filter((call) => call.includes(" fetch "));
+    expect(fetches).toHaveLength(2);
+    for (const remote of ["origin", "fork"]) {
+      expect(fetches.some((call) => call.includes(`-- ${remote} `))).toBe(true);
+    }
+  });
+
   it("fetches remote refs before reading working status, coalesces concurrent refreshes, and raises fetch limitMs", async () => {
     const baseDeps = makeDeps();
     let fetches = 0;
@@ -409,15 +580,21 @@ describe("workspace-ops aggregated RPC helpers", () => {
       deps,
     );
     await fetchStarted;
-    await new Promise((done) => setTimeout(done, 50));
-    for (const done of releases) done();
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
+    for (const done of releases) {
+      done();
+    }
     const [one, two] = await Promise.all([first, second]);
 
     expect(fetches).toBe(1);
     expect(fetchLimitMs).toBe(60_000);
     for (const reply of [one, two]) {
       expect("status" in reply).toBe(true);
-      if (!("status" in reply)) continue;
+      if (!("status" in reply)) {
+        continue;
+      }
       expect(reply.status.changes).toEqual([]);
       expect(reply.status.comparison).toMatchObject({
         freshness: "fetched",
@@ -480,20 +657,26 @@ describe("daemon workspace RPC capabilities", () => {
       try {
         socket = await new Promise((resolve, reject) => {
           const s = createConnection(at.socket);
-          s.once("connect", () => resolve(s));
+          s.once("connect", () => {
+            resolve(s);
+          });
           s.once("error", reject);
         });
         break;
       } catch {
-        await new Promise((r) => setTimeout(r, 25));
+        await new Promise((resolve) => {
+          setTimeout(resolve, 25);
+        });
       }
     }
     expect(socket).toBeDefined();
     const decoder = new FrameDecoder();
     const pending = new Map<number, (result: unknown) => void>();
-    socket!.on("data", (chunk: Buffer) => {
+    expectPresent(socket).on("data", (chunk: Buffer) => {
       for (const frame of decodeAllFrames(decoder, chunk)) {
-        if (frame.type !== FrameType.Regular) continue;
+        if (frame.type !== FrameType.Regular) {
+          continue;
+        }
         const msg = parseJson(frame.payload);
         if (!("method" in msg) && typeof msg.id === "number") {
           pending.get(msg.id)?.(msg.result);
@@ -506,7 +689,7 @@ describe("daemon workspace RPC capabilities", () => {
       new Promise<unknown>((resolve) => {
         const id = nextId++;
         pending.set(id, resolve);
-        socket!.write(
+        expectPresent(socket).write(
           encodeJson({ jsonrpc: "2.0", id, method, params }, id, 0),
         );
       });
@@ -550,7 +733,7 @@ describe("daemon workspace RPC capabilities", () => {
 
       await call("daemon.stop", { force: true });
     } finally {
-      socket!.destroy();
+      expectPresent(socket).destroy();
       await daemonPromise;
     }
   });
@@ -578,7 +761,9 @@ describe("daemon workspace RPC capabilities", () => {
       makeDeps(),
     );
     expect("status" in status).toBe(true);
-    if (!("status" in status)) return;
+    if (!("status" in status)) {
+      return;
+    }
     expect(status.status.comparison).toMatchObject({
       target: "origin/main",
       state: "diverged",

@@ -2,10 +2,11 @@
  * Reusable compact artifact list panel used inside Task right panel, Chat right panel,
  * and Project page `artifacts` tab.
  */
-import { View } from "nsh";
-import { grow, SmoothScroll } from "../../components";
+import { grow, SmoothScroll, space } from "../../ui";
+import { View, type JSX } from "nsh";
+
 import { EmptyState } from "../../components/empty-state";
-import { space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import {
   artifactKindLabel,
@@ -23,7 +24,7 @@ export function ArtifactListPanel(props: {
   emptyKey?: "artifactEmptyTask" | "artifactEmptyChat" | "artifactEmptyTitle";
   selectedId?: () => string | undefined;
   onOpen?: ((input: OpenArtifactInput) => void) | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
   const list = useArtifactsList(host, {
     scope: () => ({
@@ -33,15 +34,17 @@ export function ArtifactListPanel(props: {
     }),
   });
 
-  const emptyMessage = () =>
-    uiText(
-      props.emptyKey ??
-        (props.taskId
-          ? "artifactEmptyTask"
-          : props.conversationId
-            ? "artifactEmptyChat"
-            : "artifactEmptyTitle"),
-    );
+  const emptyMessage = (): string => {
+    if (props.emptyKey !== undefined) {
+      return uiText(props.emptyKey);
+    }
+    if (props.taskId !== undefined && props.taskId !== "") {
+      return uiText("artifactEmptyTask");
+    }
+    return props.conversationId !== undefined && props.conversationId !== ""
+      ? uiText("artifactEmptyChat")
+      : uiText("artifactEmptyTitle");
+  };
 
   return (
     <View testID="artifact-list-panel" style={{ ...grow, minHeight: 0 }}>
@@ -61,8 +64,9 @@ export function ArtifactListPanel(props: {
         <SmoothScroll style={grow} scrollbar={false}>
           <Each of={list.items()} key={(item) => item.id}>
             {(item, index) => {
-              const selected = () => props.selectedId?.() === item().id;
-              const subLine = () =>
+              const selected = (): boolean =>
+                props.selectedId?.() === item().id;
+              const subLine = (): string =>
                 [
                   artifactKindLabel(item().kind),
                   item().size > 0 ? fileSize(item().size) : "",

@@ -1,17 +1,21 @@
-import type { CodeReviewFinding } from "@yuki/client-contracts";
-import { View } from "nsh";
-import { Button, colors, Label, row } from "../components";
 import {
+  Button,
+  colors,
+  Label,
+  row,
   border,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../components/tokens";
+  Badge,
+  CheckControl,
+} from "../ui";
+import type { CodeReviewFinding } from "@yuki/client-contracts";
+import { View, type JSX } from "nsh";
+
 import { uiText } from "../i18n";
-import { Badge } from "../ui/badge";
-import { CheckControl } from "../ui/selection-controls";
 
 function severityTone(
   severity: CodeReviewFinding["severity"],
@@ -50,9 +54,9 @@ export function ReviewFindingCard(props: {
   selected: boolean;
   onToggle: () => void;
   onDismiss: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const isApplied = () => props.finding.status === "applied";
+  const isApplied = (): boolean => props.finding.status === "applied";
   return (
     <View
       testID={`review-finding-card-${props.finding.id}`}
@@ -83,7 +87,9 @@ export function ReviewFindingCard(props: {
             label={uiText("reviewFindingSelect")}
             checked={props.selected}
             size={icon.md}
-            onChange={() => props.onToggle()}
+            onChange={() => {
+              props.onToggle();
+            }}
           />
         </If>
         <Badge

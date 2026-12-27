@@ -1,5 +1,6 @@
+import { expectPresent } from "../../../../test/expect-present";
 import type { ConversationSummary } from "@yuki/client-contracts";
-import { createHost } from "../../src/services/host";
+import type { createHost } from "../../src/services/host";
 
 // The sidebar's groups, three of them, each with its own last word: Launch said the newest
 // thing, then Pricing page, then Docs. Their names sort the other way round (Docs, Launch,
@@ -46,10 +47,12 @@ export function answerArchives(host: ReturnType<typeof createHost>) {
     action: string,
     args: { conversationId: string; archived?: boolean },
   ) => {
-    if (target !== "conversations" || action !== "update") return {};
-    const current = host
-      .conversations()
-      .find((item) => item.id === args.conversationId)!;
+    if (target !== "conversations" || action !== "update") {
+      return {};
+    }
+    const current = expectPresent(
+      host.conversations().find((item) => item.id === args.conversationId),
+    );
     const next = { ...current, archived: args.archived ?? current.archived };
     host.state.update((state) => ({
       ...state,

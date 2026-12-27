@@ -1,3 +1,5 @@
+import { type Layout, Fonts, Palette, Screen } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   AgentView,
   BoardTaskView,
@@ -5,10 +7,10 @@ import type {
   InteractionView,
   ProjectView,
 } from "@yuki/client-contracts";
-import type { Layout } from "../../src/components";
+import { palette } from "../../src/components";
 import { colorScheme, mount, signal, Storage, View } from "nsh";
 import { storedPalette } from "../../src/app/appearance-preferences";
-import { palette, Fonts, Palette, Screen } from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import { ChatList } from "../../src/navigation/chat-list";
 import { createHost, Host } from "../../src/services/host";
@@ -41,7 +43,7 @@ const agents: AgentView[] = [
     avatarSeeds: [],
   } as unknown as AgentView,
 ];
-agents.push({ ...agents[0]!, id: "bo", name: "Bo" });
+agents.push({ ...expectPresent(agents[0]), id: "bo", name: "Bo" });
 
 const projects: ProjectView[] = [
   {
@@ -188,10 +190,10 @@ void Promise.all([
   Storage.getItem("homes"),
   Storage.getItem("runs"),
 ]).then(([storedLayout, selected, unread, storedSkin, homes, runs]) => {
-  if (runs) {
+  if (runs !== null && runs !== "") {
     tasks.push(
       {
-        ...tasks[0]!,
+        ...expectPresent(tasks[0]),
         id: "t2",
         conversationId: "launch",
         status: "in_progress",
@@ -199,24 +201,24 @@ void Promise.all([
         runStartedAt: minutes(-2),
       },
       {
-        ...tasks[0]!,
+        ...expectPresent(tasks[0]),
         id: "t3",
         conversationId: "docs",
         runStartedAt: minutes(-1),
       },
     );
   }
-  if (homes) {
+  if (homes !== null && homes !== "") {
     for (const [index, name] of ["Notes", "Scratch"].entries()) {
-      const id = "home-" + index;
+      const id = `home-${index}`;
       projects.push({
-        ...projects[0]!,
+        ...expectPresent(projects[0]),
         id,
         kind: "agent_home",
         name: "private directory",
       });
       conversations.push(
-        group("chat-" + id, name, {
+        group(`chat-${id}`, name, {
           projectId: id,
           ...(homes === "running" && index === 0
             ? {
@@ -237,7 +239,7 @@ void Promise.all([
     }
   }
   const withUnread = (items: ConversationSummary[]) =>
-    unread
+    unread !== null && unread !== ""
       ? items.map((item) =>
           unread.split(",").includes(item.id) ? { ...item, unread: 2 } : item,
         )
@@ -278,10 +280,7 @@ void Promise.all([
                   selected={chosen()}
                   onConversation={chosen.set}
                   onCreate={(projectId) => {
-                    void Storage.setItem(
-                      "created",
-                      "topic:" + (projectId ?? ""),
-                    );
+                    void Storage.setItem("created", `topic:${projectId ?? ""}`);
                   }}
                   onArchived={noop}
                   onPalette={noop}

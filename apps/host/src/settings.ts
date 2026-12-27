@@ -5,7 +5,7 @@
  * (`places.ts`) are kept in the same table, the same way. Changed: several settings can be kept
  * as one write (`transaction`), which the task board's settings need.
  */
-import type { Row, Store } from "./store";
+import type { Store } from "@yuki/host-core/store";
 
 export class Settings {
   readonly #store: Store;
@@ -16,11 +16,10 @@ export class Settings {
 
   /** The value under `key`, or `undefined` when it was never set (or what is there is unreadable). */
   get(key: string): unknown {
-    const row = this.#store.get<Row>(
-      "SELECT value FROM setting WHERE key = ?",
-      key,
-    );
-    if (row === undefined) return undefined;
+    const row = this.#store.get("SELECT value FROM setting WHERE key = ?", key);
+    if (row === undefined) {
+      return undefined;
+    }
     try {
       return JSON.parse(String(row.value));
     } catch {

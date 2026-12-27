@@ -1,3 +1,5 @@
+import type { AvailableInstallation } from "@botiverse/oar";
+import { isRecord, isStringArray } from "@yuki/json";
 import { isAbsolute } from "node:path";
 import type {
   MethodName,
@@ -67,7 +69,9 @@ export function rpcGroup<K extends MethodName>(
 /** The directory asked of, absolute: a relative one is this process's, which is nobody's. */
 export function directory(raw: unknown, name: string): string {
   const path = typeof raw === "string" ? raw : "";
-  if (!isAbsolute(path)) throw badRequest(`${name} must be an absolute path`);
+  if (!isAbsolute(path)) {
+    throw badRequest(`${name} must be an absolute path`);
+  }
   return path;
 }
 
@@ -78,10 +82,6 @@ export const text = (params: Record<string, unknown>, name: string): string => {
   }
   return value;
 };
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 export function parseRemoteProfileRef(
   raw: unknown,
@@ -100,5 +100,32 @@ export function parseRemoteProfileRef(
     ...(typeof raw.sharedHostAssets === "boolean"
       ? { sharedHostAssets: raw.sharedHostAssets }
       : {}),
+  };
+}
+
+/** Older same-protocol clients can omit the "available" tag when returning a probe result. */
+export function availableInstallation(
+  raw: unknown,
+  action: string,
+): AvailableInstallation {
+  if (!isRecord(raw) || (raw.kind !== undefined && raw.kind !== "available")) {
+    throw badRequest(`${action} needs the installation`);
+  }
+  if (raw.via === "bundled") {
+    return { kind: "available", via: "bundled" };
+  }
+  if (
+    raw.via !== "executable" ||
+    typeof raw.command !== "string" ||
+    raw.command === ""
+  ) {
+    throw badRequest(`${action} needs an available installation`);
+  }
+  return {
+    kind: "available",
+    via: "executable",
+    command: raw.command,
+    ...(typeof raw.version === "string" ? { version: raw.version } : {}),
+    ...(isStringArray(raw.shadowed) ? { shadowed: raw.shadowed } : {}),
   };
 }

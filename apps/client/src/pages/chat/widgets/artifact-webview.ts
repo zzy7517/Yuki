@@ -260,7 +260,7 @@ const htmlRuntime = `(() => {
   parent.postMessage("yuki-artifact:ready", "*");
 })();`;
 
-const htmlInnerPage = (policy: string) => `<!doctype html>
+const htmlInnerPage = (policy: string): string => `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
@@ -274,8 +274,9 @@ const htmlInnerPage = (policy: string) => `<!doctype html>
 export function artifactHtmlDocument(token: string, offline = true): string {
   const policy = offline
     ? htmlPolicy
-    : htmlPolicy +
-      " https://cdnjs.cloudflare.com https://cdn.jsdelivr.net/npm/";
+    : `${
+        htmlPolicy
+      } https://cdnjs.cloudflare.com https://cdn.jsdelivr.net/npm/`;
   return `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -302,7 +303,7 @@ export function artifactHtmlDocument(token: string, offline = true): string {
     try { envelope = JSON.parse(event.data); } catch { return; }
     if (envelope?.token === token) port.postMessage(envelope.message);
   });
-  frame.srcdoc = ${JSON.stringify(htmlInnerPage(policy)).replaceAll("<", "\\u003c")};
+  frame.srcdoc = ${JSON.stringify(htmlInnerPage(policy)).replaceAll("<", String.raw`\u003c`)};
 })()</script>`;
 }
 

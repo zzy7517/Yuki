@@ -9,7 +9,9 @@ import type {
   ScheduleRunView,
   ScheduleStatus,
 } from "@yuki/client-contracts";
-import { newId, type Row, type Store } from "../store";
+import { newId, type Row, type Store, sqlNumber } from "@yuki/host-core/store";
+import { Settings } from "../settings";
+import { Refusal } from "@yuki/host-core/wire";
 
 export interface ScheduleRecord {
   id: string;
@@ -121,9 +123,50 @@ export class SchedulesStore {
     this.#store = store;
   }
 
+  /** Two different SSH roots can occupy the same machine row after a route edit.
+   * Only trust the one to which this host published the schedule. */
+  endpoint(machineId: string): string | undefined {
+    const key = `schedules.endpoint.${machineId}`;
+    const settings = new Settings(this.#store);
+    if (!settings.has(key)) {
+      return undefined;
+    }
+    const endpoint = settings.get(key);
+    if (typeof endpoint !== "string" || endpoint.trim() === "") {
+      throw new Refusal("bad_state", "Invalid stored SSH schedule endpoint", {
+        machineId,
+      });
+    }
+    return endpoint;
+  }
+
+  pinEndpoint(machineId: string, endpoint: string): void {
+    const expected = this.endpoint(machineId);
+    if (expected === undefined) {
+      new Settings(this.#store).set(
+        `schedules.endpoint.${machineId}`,
+        endpoint,
+      );
+    } else if (expected !== endpoint) {
+      throw new Refusal(
+        "machine_offline",
+        "Reconnect the original SSH machine to verify its scheduled work.",
+        { machineId },
+      );
+    }
+  }
+
+  forgetUnusedEndpoint(machineId: string): void {
+    this.#store.run(
+      "DELETE FROM setting WHERE key = ? AND NOT EXISTS (SELECT 1 FROM schedule WHERE machine_id = ?)",
+      `schedules.endpoint.${machineId}`,
+      machineId,
+    );
+  }
+
   list(): ScheduleRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${SCHEDULE_COLUMNS} FROM schedule ORDER BY created_at DESC, rowid DESC`,
       )
       .map(scheduleOf);
@@ -131,7 +174,7 @@ export class SchedulesStore {
 
   listByMachine(machineId: string): ScheduleRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${SCHEDULE_COLUMNS} FROM schedule WHERE machine_id = ? ORDER BY created_at ASC`,
         machineId,
       )
@@ -140,7 +183,7 @@ export class SchedulesStore {
 
   listActiveByMachine(machineId: string): ScheduleRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${SCHEDULE_COLUMNS} FROM schedule WHERE machine_id = ? AND status = 'active' ORDER BY created_at ASC`,
         machineId,
       )
@@ -148,7 +191,7 @@ export class SchedulesStore {
   }
 
   get(id: string): ScheduleRecord | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${SCHEDULE_COLUMNS} FROM schedule WHERE id = ?`,
       id,
     );
@@ -214,7 +257,9 @@ export class SchedulesStore {
     patch: Partial<Omit<ScheduleRecord, "id" | "createdAt">>,
   ): ScheduleRecord | undefined {
     const current = this.get(id);
-    if (!current) return undefined;
+    if (!current) {
+      return undefined;
+    }
     const next: ScheduleRecord = { ...current, ...patch };
     this.#store.run(
       `UPDATE schedule SET
@@ -259,7 +304,7 @@ export class SchedulesStore {
   }
 
   getRun(runId: string): ScheduleRunRecord | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${RUN_COLUMNS} FROM schedule_run WHERE id = ?`,
       runId,
     );
@@ -268,7 +313,7 @@ export class SchedulesStore {
 
   listRuns(scheduleId: string, limit = 50): ScheduleRunRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${RUN_COLUMNS} FROM schedule_run WHERE schedule_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ?`,
         scheduleId,
         limit,
@@ -312,7 +357,9 @@ export class SchedulesStore {
     patch: Partial<Omit<ScheduleRunRecord, "id" | "scheduleId">>,
   ): ScheduleRunRecord | undefined {
     const current = this.getRun(runId);
-    if (!current) return undefined;
+    if (!current) {
+      return undefined;
+    }
     const next: ScheduleRunRecord = { ...current, ...patch };
     this.#store.run(
       `UPDATE schedule_run SET
@@ -339,7 +386,8 @@ export class SchedulesStore {
 
   countCompletedRuns(scheduleId: string): number {
     return (
-      this.#store.value<number>(
+      this.#store.readValue(
+        sqlNumber,
         "SELECT COUNT(*) FROM schedule_run WHERE schedule_id = ? AND trigger = 'schedule' AND status != 'running'",
         scheduleId,
       ) ?? 0
@@ -348,7 +396,7 @@ export class SchedulesStore {
 
   statsBySchedule(): Map<string, ScheduleStats> {
     const out = new Map<string, ScheduleStats>();
-    for (const row of this.#store.all<Row>(
+    for (const row of this.#store.all(
       `SELECT schedule_id,
               SUM(CASE WHEN trigger = 'schedule' AND status != 'running' THEN 1 ELSE 0 END) AS completed_count
          FROM schedule_run
@@ -359,7 +407,7 @@ export class SchedulesStore {
         lastRunStatus: null,
       });
     }
-    for (const row of this.#store.all<Row>(
+    for (const row of this.#store.all(
       `SELECT schedule_id, status
          FROM (
            SELECT schedule_id,
@@ -386,7 +434,7 @@ export class SchedulesStore {
     message: string,
   ): ScheduleRunRecord[] {
     const running = this.#store
-      .all<Row>(
+      .all(
         `SELECT ${RUN_COLUMNS}
            FROM schedule_run
           WHERE status = 'running'
@@ -395,7 +443,9 @@ export class SchedulesStore {
         localMachineId,
       )
       .map(runOf);
-    if (running.length === 0) return [];
+    if (running.length === 0) {
+      return [];
+    }
     this.#store.transaction(() => {
       for (const run of running) {
         this.#store.run(

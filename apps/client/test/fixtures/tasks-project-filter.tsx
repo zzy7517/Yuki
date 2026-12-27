@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../../test/expect-present";
 import type { BoardTaskView, ProjectView } from "@yuki/client-contracts";
 import { mount, Text, View, windowSize } from "nsh";
 import { Tasks } from "../../src/pages/tasks/tasks";
@@ -100,7 +101,7 @@ function Fixture() {
   }));
   host.call = async <T,>() => undefined as T;
   const archiveTheSites = () => {
-    const target = host.state().targets.tasks!;
+    const target = expectPresent(host.state().targets.tasks);
     host.state.update((state) => ({
       ...state,
       targets: {

@@ -263,17 +263,17 @@ test("task mode keeps cross-project children under a completed parent without a 
   await app.waitFor("text:Leader ready.");
   await app.press("label:Add related");
   const side = "id:desktop-sidebar >> ";
-  await app.press(side + "role:tab[任务]");
+  await app.press(`${side}role:tab[任务]`);
   await app.waitFor("id:project-task-t331 >> text:hahaha · 已完成");
-  expect(app.shows(side + "text:全部项目")).toBe(false);
-  expect(app.shows(side + "label:按项目筛选")).toBe(false);
+  expect(app.shows(`${side}text:全部项目`)).toBe(false);
+  expect(app.shows(`${side}label:按项目筛选`)).toBe(false);
   expect(app.shows("id:project-task-t101 >> text:Setsuna")).toBe(true);
   expect(app.shows("id:project-task-t346 >> text:#346 切会话")).toBe(true);
   expect(
     app.shows("id:project-task-t346 >> text:来自 #331 会话 · Setsuna · 积压"),
   ).toBe(true);
   expect(app.shows("id:project-task-chat-task-chat-1")).toBe(false);
-  expect(app.shows(side + "text:架构讨论")).toBe(false);
+  expect(app.shows(`${side}text:架构讨论`)).toBe(false);
   await app.press("id:project-task-t331");
   await app.press("id:project-task-subagent-t101-child-explore-1");
   await app.waitFor("id:center-subagent-timeline");
@@ -281,11 +281,11 @@ test("task mode keeps cross-project children under a completed parent without a 
   await app.waitUntil(() => !app.shows("id:project-task-t101"));
   await app.press("label:Complete 101");
   expect(app.shows("id:project-task-t346")).toBe(false);
-  await app.press(side + "label:全部展开");
+  await app.press(`${side}label:全部展开`);
   await app.waitFor("id:project-task-t346");
-  await app.press(side + "role:tab[经典]");
+  await app.press(`${side}role:tab[经典]`);
   expect(app.shows("id:center-subagent-timeline")).toBe(true);
-  await app.waitFor(side + "text:架构讨论");
+  await app.waitFor(`${side}text:架构讨论`);
   // Cmd+K locates tasks by project name (alone or combined with title) across projects.
   await app.keyboard.press("mod+k");
   await app.waitFor("id:command-palette");

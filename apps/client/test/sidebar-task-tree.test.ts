@@ -168,3 +168,30 @@ test("pinned tasks and parents with pinned children float to top while ignoring 
   const azTree = taskTree(tasks, { ...defaults, sort: "az", history: true });
   expect(numbers(azTree)).toEqual([20, 30, 31, 10, 50, 40]);
 });
+
+test("Bug Review subtask stays visible under an open parent even after passing, and hides once parent closes", () => {
+  const openParent = [
+    row(477, { title: "Remove branch sync", status: "in_review" }),
+    row(478, {
+      title: "Bug Review #477",
+      parentId: "477",
+      bugReviewTargetId: "477",
+      status: "done",
+    }),
+  ];
+  expect(numbers(taskTree(openParent, defaults))).toEqual([477, 478]);
+
+  const closedParent = [
+    row(477, { title: "Remove branch sync", status: "done" }),
+    row(478, {
+      title: "Bug Review #477",
+      parentId: "477",
+      bugReviewTargetId: "477",
+      status: "done",
+    }),
+  ];
+  expect(numbers(taskTree(closedParent, defaults))).toEqual([]);
+  expect(
+    numbers(taskTree(closedParent, { ...defaults, history: true })),
+  ).toEqual([477, 478]);
+});

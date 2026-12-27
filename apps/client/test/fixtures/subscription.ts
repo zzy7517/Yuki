@@ -27,8 +27,8 @@ export function allowances(
       id: String(hours),
       label: name,
       usedRatio: percent / 100,
-      durationMs: hours * 3600000,
-      resetsAt: now + hours * 1800000,
+      durationMs: hours * 3_600_000,
+      resetsAt: now + hours * 1_800_000,
     })),
   });
   const common = { readAt: now, sampledAt: now, rateLimited: false };

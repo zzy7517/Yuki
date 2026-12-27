@@ -3,6 +3,7 @@
  * and sends an agent's reply back. The platform itself is a fake: the parsers are tested on
  * the payloads the real ones hand over.
  */
+import { expectPresent } from "../../../test/expect-present";
 import { getEventListeners } from "node:events";
 import {
   ChannelError,
@@ -10,15 +11,17 @@ import {
   dingtalkInbound,
   slackInbound,
   telegramInbound,
+  type Inbound,
+  type InboundFile,
 } from "../src/channels/parse";
 import { ChannelService } from "../src/channels/service";
 import { ChannelsStore } from "../src/channels/store";
-import type { Inbound, InboundFile } from "../src/channels/parse";
+
 import type { OutboundFile } from "../src/channels/outbound";
-import type { ChannelSession } from "../src/channels/telegram";
-import { openTelegram } from "../src/channels/telegram";
+import { type ChannelSession, openTelegram } from "../src/channels/telegram";
+
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { messageOf, Store } from "../src/store";
+import { messageOf, Store } from "@yuki/host-core/store";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { dirname, join } from "node:path";
@@ -56,7 +59,9 @@ function world() {
       new Promise((_resolve, reject) => {
         signal.addEventListener(
           "abort",
-          () => reject(new DOMException("aborted", "AbortError")),
+          () => {
+            reject(new DOMException("aborted", "AbortError"));
+          },
           { once: true },
         );
       }),
@@ -97,7 +102,9 @@ function world() {
         return { message: { id: "root" } as never };
       },
     },
-    warn: (message) => warnings.push(message),
+    warn: (message) => {
+      warnings.push(message);
+    },
     changed: () => undefined,
     open: () => session,
     send: async (_channel, outbound) => {
@@ -393,10 +400,14 @@ describe("channels", () => {
           }
           signal.addEventListener(
             "abort",
-            () => reject(new DOMException("aborted", "AbortError")),
+            () => {
+              reject(new DOMException("aborted", "AbortError"));
+            },
             { once: true },
           );
-          waiting = () => resolve({ messages: [], cursor: "2" });
+          waiting = () => {
+            resolve({ messages: [], cursor: "2" });
+          };
         }),
       close() {
         waiting?.();
@@ -430,7 +441,7 @@ describe("channels", () => {
         allowedSenders: [],
         enabled: true,
       }),
-    ).toThrow(/at least one sender/);
+    ).toThrow(/at least one sender/u);
   });
 
   it("does not leave a listener on the channel's signal behind every retry", async () => {
@@ -466,12 +477,16 @@ describe("channels", () => {
         enabled: true,
       });
       // Long enough for the back-off (2 s, 4 s, on up to 60 s) to let several tries through.
-      for (let n = 0; n < 4; n += 1) await vi.advanceTimersByTimeAsync(60_000);
+      for (let n = 0; n < 4; n += 1) {
+        await vi.advanceTimersByTimeAsync(60_000);
+      }
       expect(tries).toBeGreaterThan(5);
       // One for the wait that is under way, and not one more for each try before it.
-      expect(getEventListeners(signal!, "abort").length).toBeLessThanOrEqual(1);
+      expect(
+        getEventListeners(expectPresent(signal), "abort").length,
+      ).toBeLessThanOrEqual(1);
       service.stop();
-      expect(getEventListeners(signal!, "abort")).toEqual([]);
+      expect(getEventListeners(expectPresent(signal), "abort")).toEqual([]);
     } finally {
       vi.useRealTimers();
     }
@@ -675,12 +690,15 @@ describe("channels", () => {
       .mockImplementation(async (input, init) => {
         const url = String(input);
         calls.push(url);
-        if (url.endsWith("/getMe"))
+        if (url.endsWith("/getMe")) {
           return Response.json({ ok: true, result: { id: 42 } });
-        return await new Promise<Response>((_resolve, reject) => {
+        }
+        return new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener(
             "abort",
-            () => reject(new DOMException("aborted", "AbortError")),
+            () => {
+              reject(new DOMException("aborted", "AbortError"));
+            },
             { once: true },
           );
         });
@@ -714,28 +732,26 @@ describe("channels", () => {
       await expect(
         Promise.race([
           firstPoll,
-          new Promise((_, reject) =>
-            setTimeout(
-              () => reject(new Error("poll ignored per-call signal")),
-              150,
-            ),
-          ),
+          new Promise((_resolve, reject) => {
+            setTimeout(() => {
+              reject(new Error("poll ignored per-call signal"));
+            }, 150);
+          }),
         ]),
-      ).rejects.toThrow(/aborted/i);
+      ).rejects.toThrow(/aborted/iu);
 
       const secondPoll = session.poll("10", new AbortController().signal);
       session.close();
       await expect(
         Promise.race([
           secondPoll,
-          new Promise((_, reject) =>
-            setTimeout(
-              () => reject(new Error("poll ignored session.close")),
-              150,
-            ),
-          ),
+          new Promise((_resolve, reject) => {
+            setTimeout(() => {
+              reject(new Error("poll ignored session.close"));
+            }, 150);
+          }),
         ]),
-      ).rejects.toThrow(/aborted/i);
+      ).rejects.toThrow(/aborted/iu);
     } finally {
       fetchSpy.mockRestore();
     }
@@ -754,10 +770,14 @@ function once(inbound: Inbound[]): ChannelSession {
         }
         signal.addEventListener(
           "abort",
-          () => reject(new DOMException("aborted", "AbortError")),
+          () => {
+            reject(new DOMException("aborted", "AbortError"));
+          },
           { once: true },
         );
-        waiting = () => resolve({ messages: [], cursor: "" });
+        waiting = () => {
+          resolve({ messages: [], cursor: "" });
+        };
       }),
     close() {
       waiting?.();
@@ -769,10 +789,13 @@ function until(ready: () => boolean): Promise<void> {
   return new Promise((resolve, reject) => {
     const started = Date.now();
     const look = (): void => {
-      if (ready()) resolve();
-      else if (Date.now() - started > 1000)
+      if (ready()) {
+        resolve();
+      } else if (Date.now() - started > 1000) {
         reject(new Error(messageOf("timed out")));
-      else setTimeout(look, 10);
+      } else {
+        setTimeout(look, 10);
+      }
     };
     look();
   });

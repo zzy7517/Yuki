@@ -51,9 +51,9 @@ test("a wheel target stays inside the content", () => {
 
 test("a glide area scrolls to where mouse notches add up, within its end", () => {
   const calls: [number, boolean][] = [];
-  const glide = wheelScroll((offset, animated) =>
-    calls.push([offset, animated]),
-  );
+  const glide = wheelScroll((offset, animated) => {
+    calls.push([offset, animated]);
+  });
   glide.onScroll({
     offset: { y: 0 },
     contentSize: { height: 1000 },
@@ -72,18 +72,18 @@ test("a glide area scrolls to where mouse notches add up, within its end", () =>
 
 test("a glide area follows touchpad deltas without animating", () => {
   const calls: [number, boolean][] = [];
-  const glide = wheelScroll((offset, animated) =>
-    calls.push([offset, animated]),
-  );
+  const glide = wheelScroll((offset, animated) => {
+    calls.push([offset, animated]);
+  });
   glide.onWheel({ delta: { x: 0, y: 7.5 }, deltaMode: "points" } as never);
   expect(calls).toEqual([[7.5, false]]);
 });
 
 test("a glide area leaves sideways wheels alone", () => {
   const calls: [number, boolean][] = [];
-  const glide = wheelScroll((offset, animated) =>
-    calls.push([offset, animated]),
-  );
+  const glide = wheelScroll((offset, animated) => {
+    calls.push([offset, animated]);
+  });
   glide.onWheel({ delta: { x: 100, y: 0 }, deltaMode: "points" } as never);
   expect(calls).toEqual([]);
 });

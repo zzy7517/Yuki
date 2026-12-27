@@ -15,16 +15,16 @@ function gallery(
   } = {},
 ) {
   return open(fixture, {
-    width: options.phone ? 390 : 1440,
-    height: options.phone ? 844 : 900,
+    width: options.phone === true ? 390 : 1440,
+    height: options.phone === true ? 844 : 900,
     locale: "en-US",
-    platform: options.phone ? "ios" : "web",
+    platform: options.phone === true ? "ios" : "web",
     storage: {
-      phone: options.phone ? "1" : "0",
+      phone: options.phone === true ? "1" : "0",
       initial: options.initial ?? "",
       models: options.models === false ? "0" : "1",
-      create: options.fail ? "fail" : "ok",
-      chat: options.chatFail ? "fail" : "ok",
+      create: options.fail === true ? "fail" : "ok",
+      chat: options.chatFail === true ? "fail" : "ok",
     },
   });
 }

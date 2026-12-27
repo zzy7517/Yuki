@@ -15,7 +15,7 @@ export interface Said {
 
 /** The tool schemas describe their arguments. Only the turn boundary
  * and the available way to ask a question belong in the initial brief. */
-function reporting(native: boolean) {
+function reporting(native: boolean): string {
   const ask = native
     ? "Use the built-in question tool for decisions. The answer resumes this turn."
     : "For decisions, ask_user pauses the task until the user answers.";
@@ -40,7 +40,7 @@ export interface Where {
  * Where a run works, in the words it is told.
  */
 const workingIn = ({ cwd, branch, independent }: Where): string =>
-  independent
+  independent === true
     ? `You work in ${cwd}, an independent Git repository on branch ${branch}. Commit your work here. Local commits stay in this workspace. Push or open a pull request only when authorized.`
     : branch === null
       ? `You work in the project's directory, ${cwd}, itself: your changes are made in place.`
@@ -52,8 +52,12 @@ const workingIn = ({ cwd, branch, independent }: Where): string =>
  */
 const workingInAll = (where: readonly Where[]): string => {
   const first = where[0];
-  if (first === undefined) return "";
-  if (where.length === 1) return workingIn(first);
+  if (first === undefined) {
+    return "";
+  }
+  if (where.length === 1) {
+    return workingIn(first);
+  }
   const each = where.some((one) => one.independent)
     ? "each in a separate workspace"
     : first.branch === null
@@ -62,6 +66,8 @@ const workingInAll = (where: readonly Where[]): string => {
   const lines = where.map((one) => `- ${one.name} — ${workingIn(one)}`);
   return `This task works in ${where.length} directories, ${each}. Your session starts in the first; go into the others by these paths.\n\n${lines.join("\n")}`;
 };
+const line = (one: Where): string =>
+  `${one.cwd}${one.branch === null ? "" : ` (the branch ${one.branch})`}`;
 
 /**
  * Where the work is, as a reviewer is told: the one directory and its branch, or the
@@ -69,10 +75,12 @@ const workingInAll = (where: readonly Where[]): string => {
  */
 const workIsAt = (where: readonly Where[]): string => {
   const first = where[0];
-  if (first === undefined) return "";
-  const line = (one: Where) =>
-    `${one.cwd}${one.branch === null ? "" : ` (the branch ${one.branch})`}`;
-  if (where.length === 1) return line(first);
+  if (first === undefined) {
+    return "";
+  }
+  if (where.length === 1) {
+    return line(first);
+  }
   const paths = where.map((one) => `- ${one.name} — ${line(one)}`).join("\n");
   return `This task works in ${where.length} directories. Your session starts in the first; the others are reached by their paths.\n\n${paths}`;
 };
@@ -86,10 +94,13 @@ const aboutProject = (where: readonly Where[]): string | undefined => {
   const told = where.filter(
     (one) => one.description !== undefined && one.description.trim() !== "",
   );
-  if (told.length === 0) return undefined;
+  if (told.length === 0) {
+    return undefined;
+  }
   const one = told[0]!;
-  if (told.length === 1 && where.length === 1)
+  if (told.length === 1 && where.length === 1) {
     return `## The project\n\nThe user's own description of the project you are working in, written for the agents that take its tasks:\n\n${one.description!.trim()}`;
+  }
   const each = told.map(
     (project) => `### ${project.name}\n\n${project.description!.trim()}`,
   );
@@ -126,22 +137,25 @@ export class TaskBriefing {
       sessionId?: string | null | undefined;
       images?: boolean | undefined;
     },
-  ) {
+  ): Promise<{ prompt: string; images: InputImage[] }> {
     // A continuing session already has its task and worktree instructions.
     // After a restart the queue can outlive the in-memory message list.
     let prompt = "";
-    if (reviewing)
+    if (reviewing) {
       prompt = this.#reviewBrief(task, agent.name, where, carriesOn);
-    else if (!carriesOn) prompt = this.#promptOf(task, where, native);
-    else if (!words.length)
+    } else if (!carriesOn) {
+      prompt = this.#promptOf(task, where, native);
+    } else if (words.length === 0) {
       prompt =
         "Open get_task and answer the latest request on the task timeline.";
+    }
 
     let images: InputImage[] = [];
     if (!carriesOn && task.descriptionAttachments.length > 0) {
       const files = await this.#descriptionFiles(task, agent, options);
-      if (files.lines.length > 0)
+      if (files.lines.length > 0) {
         prompt = `${prompt}\n\n${files.lines.join("\n")}`;
+      }
       images = [...files.images];
     }
     // A later run can change the lockfile even if the initial checkout was current.
@@ -171,7 +185,9 @@ export class TaskBriefing {
     },
   ): Promise<{ lines: string[]; images: readonly InputImage[] }> {
     const files = task.descriptionAttachments;
-    if (files.length === 0) return { lines: [], images: [] };
+    if (files.length === 0) {
+      return { lines: [], images: [] };
+    }
     const handed = await this.#files.handedTo(agent, options);
     const told = await this.deps.attachments.tell(
       { kind: "task", id: task.id },
@@ -203,7 +219,7 @@ export class TaskBriefing {
         ? undefined
         : `Source chat: "${conversation.name}" (${conversation.id}).`,
       aboutProject(where),
-      task.layerMachineId
+      task.layerMachineId !== undefined && task.layerMachineId !== ""
         ? `## Where you work\n\n${workIsAt(where)} is a private task directory. Keep the build and permanent installation outside this directory and all project checkouts. Ask the user before choosing either location.`
         : `## Where you work\n\n${workingInAll(where)}`,
       `## Reporting\n\n${reporting(native)}\nDo not merge into main unless explicitly requested.`,

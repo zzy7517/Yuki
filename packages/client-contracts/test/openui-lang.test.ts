@@ -18,7 +18,7 @@ describe("OpenUI Lang core", () => {
       "// Top-level outline arrives first",
       'root = Walkthrough("Fix lock race", "Serialized rename", [sec1, actions], "Low Risk", "success")',
       'sec1 = Section("1. Store lock", [hunk1], "Keep same-ID writes serial")',
-      'hunk1 = DiffHunk("apps/host/src/store.ts", "@@ -10,2 +10,3 @@\\n-rename(a, b) // old\\n+withLock(() => rename(a, b))", [ann1], 10)',
+      String.raw`hunk1 = DiffHunk("apps/host/src/store.ts", "@@ -10,2 +10,3 @@\n-rename(a, b) // old\n+withLock(() => rename(a, b))", [ann1], 10)`,
       'ann1 = Annotation(11, "Why", "Avoids temp file overwrite #race", "warning")',
       'actions = ActionBar([Button("Open diff", @OpenDiff("apps/host/src/store.ts", 11), "primary")])',
       "```",
@@ -173,9 +173,9 @@ describe("OpenUI Lang core", () => {
 
   it("handles fast-path plain strings, escaped sequences, unicode escapes, and inline comments accurately", () => {
     const code = [
-      'root = Walkthrough("Plain title", "Line 1\\nLine 2\\t\\"quoted\\" \\u0041 https://example.com/#frag", [t1, t2]) // trailing comment',
+      String.raw`root = Walkthrough("Plain title", "Line 1\nLine 2\t\"quoted\" \u0041 https://example.com/#frag", [t1, t2]) // trailing comment`,
       't1 = Text("No escapes here") # hash comment',
-      "t2 = Text('Single \\'quoted\\' \\\\ slash')",
+      String.raw`t2 = Text('Single \'quoted\' \\ slash')`,
     ].join("\n");
 
     const evaluated = evaluateOpenUiProgram(
@@ -192,14 +192,16 @@ describe("OpenUI Lang core", () => {
       props: Record<string, unknown>;
     }[];
     expect(children[0]?.props.content).toBe("No escapes here");
-    expect(children[1]?.props.content).toBe("Single 'quoted' \\ slash");
+    expect(children[1]?.props.content).toBe(
+      String.raw`Single 'quoted' \ slash`,
+    );
 
     // Fast path without any comment introducers returns identical source.
     const noComments = 'root = Text("clean text")';
     expect(extractOpenUiSource(noComments)).toBe(noComments);
 
     // Unterminated streaming string with escapes parses cleanly.
-    const partial = 'root = Text("Hello\\nWorld';
+    const partial = String.raw`root = Text("Hello\nWorld`;
     const partialEval = evaluateOpenUiProgram(
       parseOpenUiLang(partial, { streaming: true }),
       YUKI_OPENUI_LIBRARY,

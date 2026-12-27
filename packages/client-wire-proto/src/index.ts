@@ -6,12 +6,13 @@
  * here — no `prompt`, no `session.pin`, no "built-in" anything. What can be called is
  * whatever the running server registered, and `hello` says exactly that.
  *
- * The whole protocol is five frames in and seven out:
+ * The whole protocol is six frames in and seven out:
  *
  * ```
- * in : call { target, action, args?, requestId? }   subscribe | unsubscribe { target }   native
+ * in : hello { protocolVersion }
+ *      call { target, action, args?, requestId? }   subscribe | unsubscribe { target }   native
  *      ping                                         (is anybody there?)
- * out: hello { ops, mounted, state, heartbeat? }    reply { requestId, ok, result|error }
+ * out: hello { protocolVersion, ops, mounted, state, heartbeat? }    reply { requestId, ok, result|error }
  *      state { target, version, snapshot|patch }    event { target, name, data }
  *      error { message }                            (a frame that cannot be read at all)
  *      pong                                         (the answer to a ping, at once)
@@ -30,7 +31,24 @@
  * `reply { ok: false, error: "unknown op: sessions.promt" }` instead of a compile error —
  * the price of a server that knows no feature names, paid with a published contract.
  */
+import { isRecord, parseJson } from "@yuki/json";
+
 // ------------------------------------------------------------------- the client's side
+
+/** Increment on incompatible changes to the client / host contract (ADR 0012). */
+export const PROTOCOL_VERSION = 1;
+
+export interface ClientHelloFrame {
+  op: "hello";
+  protocolVersion: number;
+}
+
+export function clientHello(): string {
+  return JSON.stringify({
+    op: "hello",
+    protocolVersion: PROTOCOL_VERSION,
+  } satisfies ClientHelloFrame);
+}
 
 /** One request. `requestId` is how the reply finds its way back; omitted means fire-and-forget. */
 export interface CallFrame {
@@ -80,6 +98,7 @@ export interface PingFrame {
 }
 
 export type ClientFrame =
+  | ClientHelloFrame
   | CallFrame
   | SubscribeFrame
   | UnsubscribeFrame
@@ -115,6 +134,7 @@ export interface StatePatch {
 
 export interface HelloFrame<Mounted = unknown, Diagnostics = unknown> {
   type: "hello";
+  protocolVersion: number;
   /** Everything callable right now, with the contract each owner declared. */
   ops: OpDescriptor[];
   /** Every plugin the server has, with its front-end descriptor or the error that stopped it. */
@@ -138,6 +158,19 @@ interface ReplyFrame {
 export interface ErrorProblem {
   code: string;
   params?: Record<string, string | number> | undefined;
+}
+
+export function isErrorProblem(value: unknown): value is ErrorProblem {
+  if (!isRecord(value) || typeof value.code !== "string") {
+    return false;
+  }
+  return (
+    value.params === undefined ||
+    (isRecord(value.params) &&
+      Object.values(value.params).every(
+        (param) => typeof param === "string" || typeof param === "number",
+      ))
+  );
 }
 
 interface ReplyErrorFrame {
@@ -185,6 +218,8 @@ export const TARGET_MISSING = "target:missing";
 interface ErrorFrame {
   type: "error";
   message: string;
+  code?: "protocol_mismatch";
+  protocolVersion?: number;
 }
 
 /** The answer to a `ping`, sent at once, ahead of anything the connection is still working on. */
@@ -229,18 +264,24 @@ export function stateDiff(
   previous: Record<string, string> | undefined,
   snapshot: StateSnapshot,
 ): StatePatch | "full" | undefined {
-  if (previous === undefined) return "full";
+  if (previous === undefined) {
+    return "full";
+  }
   const sections: Record<string, unknown> = {};
   let moved = false;
   for (const [name, revision] of Object.entries(snapshot.revisions)) {
-    if (previous[name] === revision) continue;
+    if (previous[name] === revision) {
+      continue;
+    }
     sections[name] = snapshot.sections[name];
     moved = true;
   }
   // A section that disappeared (a plugin unloaded) has no revision to compare: its
   // absence from the revisions is itself the change.
   for (const name of Object.keys(previous)) {
-    if (name in snapshot.revisions) continue;
+    if (name in snapshot.revisions) {
+      continue;
+    }
     delete sections[name];
     moved = true;
   }
@@ -253,16 +294,21 @@ export function encodeFrame(frame: ServerFrame): string {
   return JSON.stringify(frame);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 export function decodeClientFrame(raw: string): ClientFrame {
-  const parsed: unknown = JSON.parse(raw);
+  const parsed = parseJson(raw);
   if (!isRecord(parsed) || typeof parsed.op !== "string") {
     throw new Error("bad frame");
   }
   switch (parsed.op) {
+    case "hello": {
+      if (
+        typeof parsed.protocolVersion !== "number" ||
+        !Number.isSafeInteger(parsed.protocolVersion)
+      ) {
+        throw new TypeError("bad protocol version");
+      }
+      return { op: "hello", protocolVersion: parsed.protocolVersion };
+    }
     case "ping":
       return { op: "ping" };
     case "subscribe": {

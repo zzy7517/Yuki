@@ -73,7 +73,7 @@ const pathColumns = [
 
 function renamedPath(path) {
   return typeof path === "string"
-    ? path.replace(
+    ? path.replaceAll(
         /(^|[\\/])\.setsuna(?=-remote(?:[\\/]|$)|[\\/]|$)/gu,
         "$1.yuki",
       )
@@ -82,12 +82,18 @@ function renamedPath(path) {
 
 function recentPlaces(value) {
   const places = JSON.parse(value);
-  if (!Array.isArray(places)) return value;
+  if (!Array.isArray(places)) {
+    return value;
+  }
   let changed = false;
   for (const place of places) {
-    if (typeof place?.path !== "string") continue;
+    if (typeof place?.path !== "string") {
+      continue;
+    }
     const path = renamedPath(place.path);
-    if (path === place.path) continue;
+    if (path === place.path) {
+      continue;
+    }
     place.path = path;
     changed = true;
   }
@@ -107,37 +113,46 @@ function storeToRewrite() {
 
 /** Only rewrite known path fields. Messages and prompts can contain literal examples. */
 function rewritePaths(store) {
-  if (!existsSync(store)) return 0;
+  if (!existsSync(store)) {
+    return 0;
+  }
   const db = new DatabaseSync(store, { readOnly: dryRun });
   try {
     let cells = 0;
-    if (!dryRun) db.exec("BEGIN");
+    if (!dryRun) {
+      db.exec("BEGIN");
+    }
     db.function("renamed_path", renamedPath);
     db.function("recent_places", recentPlaces);
     for (const [table, column, filter] of pathColumns) {
       const columns = db.prepare(`PRAGMA table_info("${table}")`).all();
-      if (!columns.some((row) => row.name === column)) continue;
+      if (!columns.some((row) => row.name === column)) {
+        continue;
+      }
       const target = `"${table}"`;
       const field = `"${column}"`;
       const rewrite =
         table === "setting"
           ? `recent_places(${field})`
           : `renamed_path(${field})`;
-      const condition = `${filter ? filter + " AND " : ""}${field} LIKE '%.setsuna%' AND ${rewrite} <> ${field}`;
+      const condition = `${filter ? `${filter} AND ` : ""}${field} LIKE '%.setsuna%' AND ${rewrite} <> ${field}`;
       const found = Number(
         db
           .prepare(`SELECT count(*) AS n FROM ${target} WHERE ${condition}`)
           .get().n,
       );
-      if (!found) continue;
+      if (!found) {
+        continue;
+      }
       cells += found;
       console.log(
         `  ${table}.${column}: ${found} cell(s) name an old directory`,
       );
-      if (!dryRun)
+      if (!dryRun) {
         db.exec(
           `UPDATE ${target} SET ${field} = ${rewrite} WHERE ${condition}`,
         );
+      }
     }
     if (!dryRun) {
       db.exec("COMMIT");
@@ -155,7 +170,9 @@ function rewritePaths(store) {
 let moved = 0;
 let left = 0;
 for (const one of moves) {
-  if (!existsSync(one.from)) continue;
+  if (!existsSync(one.from)) {
+    continue;
+  }
   if (existsSync(one.to)) {
     console.log(
       `kept ${one.to}: it is already there, and ${one.from} is not merged into it`,
@@ -201,4 +218,6 @@ console.log(
     ? "nothing carried the old name: this machine is already under the new one"
     : `${dryRun ? "would move" : "moved"} ${moved}, ${dryRun ? "would rewrite" : "rewrote"} ${cells} cell(s), left alone ${left}`,
 );
-if (left > 0) process.exitCode = 1;
+if (left > 0) {
+  process.exitCode = 1;
+}

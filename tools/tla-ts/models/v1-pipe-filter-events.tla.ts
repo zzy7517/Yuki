@@ -6,8 +6,9 @@
 // is the client answered with an error frame and left able to work, or is the frame half-applied?
 //
 // Modeled rather than checked: the socket, serve.ts's sink (copied) and hello's op listing.
+import { clientHello } from "../../../packages/client-wire-proto/src/index.ts";
 import { createConnection } from "../../../apps/host/src/pipe/connection.ts";
-import { createWire } from "../../../apps/host/src/pipe/wire-service.ts";
+import { createWire } from "../../../packages/host-core/src/pipe/wire-service.ts";
 
 let outbox: string[] = [];
 /** How `handle()` settled for the odd frame: `null` while pending, "" when it resolved, else the error. */
@@ -30,8 +31,9 @@ wire.attachSink((addressed) => {
     sockets.get(addressed.socketId)?.send(addressed.frame as never);
     return;
   }
-  for (const connection of sockets.values())
+  for (const connection of sockets.values()) {
     connection.send(addressed.frame as never);
+  }
 });
 
 wire.stateOf("t", { project: () => ({ sections: {}, revisions: {} }) });
@@ -51,9 +53,12 @@ const connection = createConnection(socket as never, {
   wire: { ...wire, descriptors: () => [] },
   mounted: () => [],
 });
+void connection.handle(clientHello());
 
 export const clientSubscribes = () => {
-  if (steps >= 4) return;
+  if (steps >= 4) {
+    return;
+  }
   steps += 1;
   void connection.handle('{"op":"subscribe","target":"t"}');
 };
@@ -62,7 +67,9 @@ export const clientSubscribes = () => {
 export const clientSendsOddFilter = (
   filter: "5" | "{}" | "[]" | "true" | "null",
 ) => {
-  if (steps >= 4 || oddFrameSent) return;
+  if (steps >= 4 || oddFrameSent) {
+    return;
+  }
   oddFrameSent = true;
   steps += 1;
   handleSettled = null;
@@ -80,7 +87,9 @@ export const clientSendsOddFilter = (
 };
 
 export const hostEmits = () => {
-  if (steps >= 4) return;
+  if (steps >= 4) {
+    return;
+  }
   steps += 1;
   try {
     wire.event("t", "tool:start", null);

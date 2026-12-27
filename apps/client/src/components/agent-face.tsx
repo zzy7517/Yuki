@@ -1,4 +1,11 @@
-import { Image, View } from "nsh";
+import {
+  colors,
+  densityDefaults,
+  type TextVariant,
+  radius,
+  Label,
+} from "../ui";
+import { Image, View, type JSX, type ImageAsset } from "nsh";
 import { Host } from "../services/host";
 import { logoSource } from "./model-logos";
 import { runtimeLogo } from "./runtime-logos";
@@ -8,11 +15,8 @@ import {
   avatarInitial,
   avatarOf,
   patternSvg,
+  type Avatar,
 } from "./avatar-custom";
-import { colors, densityDefaults } from "./theme";
-import type { TextVariant } from "./theme";
-import { radius } from "./tokens";
-import { Label } from "../ui/text";
 
 /** The type scale's step a character takes in an avatar of `size`: each step reads in its own
  * range of sizes, so the glyph is never a size the scale does not have. */
@@ -38,51 +42,65 @@ export function AgentFace(props: {
   seed?: string;
   size?: number;
   testID?: string;
-}) {
+}): JSX.Element {
   const host = Host();
   const density = densityDefaults();
   const c = colors();
-  const size = () => props.size ?? density().avatar;
-  const seed = () => {
-    if (props.seed !== undefined && props.seed !== "") return props.seed;
+  const size = (): number => props.size ?? density().avatar;
+  const seed = (): string => {
+    if (props.seed !== undefined && props.seed !== "") {
+      return props.seed;
+    }
     return host?.agentDisplay(props.id)?.avatarSeed ?? "";
   };
-  const name = () => host?.agentDisplay(props.id)?.name ?? props.id ?? "";
-  const avatar = () => avatarOf(seed());
-  const box = () => ({
+  const name = (): string =>
+    host?.agentDisplay(props.id)?.name ?? props.id ?? "";
+  const avatar = (): Avatar => avatarOf(seed());
+  const box = (): {
+    width: number;
+    height: number;
+    borderRadius: 999;
+    flexShrink: number;
+  } => ({
     width: size(),
     height: size(),
     borderRadius: radius.pill,
     flexShrink: 0,
   });
-  const fill = () => avatarFill(name());
-  const text = () => {
+  const fill = (): string => avatarFill(name());
+  const text = (): string => {
     const one = avatar();
-    if (one.kind === "char") return one.text;
+    if (one.kind === "char") {
+      return one.text;
+    }
     return one.kind === "image" || one.kind === "pattern"
       ? ""
       : avatarInitial(name());
   };
-  const pattern = () => {
+  const pattern = (): number => {
     const one = avatar();
     return one.kind === "pattern" ? one.number : 1;
   };
-  const pictureSrc = () => {
+  const pictureSrc = (): string => {
     const one = avatar();
     return one.kind === "image" ? one.src : "";
   };
-  const runtimeSrc = () => {
-    if (avatar().kind !== "runtime" && avatar().kind !== "default") return "";
+  const runtimeSrc = (): string | ImageAsset => {
+    if (avatar().kind !== "runtime" && avatar().kind !== "default") {
+      return "";
+    }
     const runtime = host?.agentDisplay(props.id)?.runtime ?? "";
     const mark = runtime === "" ? undefined : runtimeLogo(runtime, runtime);
-    if (mark === undefined) return "";
+    if (mark === undefined) {
+      return "";
+    }
     return logoSource(mark, c().ink);
   };
-  const picture = (src: string) => (
+  const picture = (src: string): JSX.Element => (
     <Image src={src} fadeDuration={0} style={box()} />
   );
   // Match Orca's 14px glyph in a 16px chat avatar. Square marks keep their corners.
-  const markSide = () => Math.max(1, Math.round(size() * 0.875));
+  const markSide = (): number => Math.max(1, Math.round(size() * 0.875));
   const drawn = (
     <If
       when={avatar().kind === "image"}

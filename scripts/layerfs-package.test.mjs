@@ -17,8 +17,9 @@ test("packages the native layout and pins the exact archive for offline and HTTP
     const bin = join(source, "target/release");
     await mkdir(bin, { recursive: true });
     await writeFile(join(source, "LICENSE"), "test");
-    for (const name of ["layerfs", "layerfs-daemon"])
+    for (const name of ["layerfs", "layerfs-daemon"]) {
       await writeFile(join(bin, name), "test", { mode: 0o755 });
+    }
     const platform =
       process.arch === "arm64" ? "linux-aarch64" : "linux-x86_64";
     const bundle = join(source, "target/bundle", platform);
@@ -40,11 +41,11 @@ test("packages the native layout and pins the exact archive for offline and HTTP
     }
     const meta = {
       files,
-      version: "2.0.0",
+      version: "2.0.1",
       platform,
       profile: "release",
       source: {
-        head: "1a8d46c24de70d217fa95e510c85beb2575ecfc6",
+        head: "55f2f59f06e53a1b86b1828aaf352ad904d6f15e",
         dirty: false,
       },
     };
@@ -52,7 +53,9 @@ test("packages the native layout and pins the exact archive for offline and HTTP
     let previous;
     for (const base of ["", "https://packages.example.invalid"]) {
       const name = await pack(source, out, base);
-      if (previous) assert.equal(name, previous);
+      if (previous) {
+        assert.equal(name, previous);
+      }
       previous = name;
       const file = join(out, name);
       const sha256 = createHash("sha256")
@@ -61,23 +64,37 @@ test("packages the native layout and pins the exact archive for offline and HTTP
       const packages = JSON.parse(
         await readFile(join(out, "packages.json"), "utf8"),
       );
-      assert.deepEqual(packages[process.platform + "-" + process.arch], {
+      assert.deepEqual(packages[`${process.platform}-${process.arch}`], {
         sha256,
-        url: base ? base + "/" + name : "",
+        url: base ? `${base}/${name}` : "",
       });
       if (base) {
         assert.deepEqual(await catalog([out]), packages);
-        await assert.rejects(catalog([out, out]), /duplicate/);
-      } else await assert.rejects(catalog([out]));
+        await assert.rejects(catalog([out, out]), /duplicate/u);
+      } else {
+        await assert.rejects(catalog([out]));
+      }
       const entries = execFileSync("tar", ["-tzf", file], { encoding: "utf8" });
-      assert.match(entries, /bin\/layerfs\n/);
-      if (process.platform === "linux")
+      assert.match(entries, /bin\/layerfs\n/u);
+      if (process.platform === "linux") {
         assert.ok(entries.includes("bundle/" + platform + "/bundle.json"));
+      }
     }
     await assert.rejects(pack(source, out, "http://example.invalid"));
     await writeFile(join(out, previous), "changed");
-    await assert.rejects(catalog([out]), /Invalid release package/);
+    await assert.rejects(catalog([out]), /Invalid release package/u);
     if (process.platform === "linux") {
+      for (const mismatch of [
+        { version: "2.0.0" },
+        { source: { ...meta.source, head: "0".repeat(40) } },
+      ]) {
+        await writeFile(
+          join(bundle, "bundle.json"),
+          JSON.stringify({ ...meta, ...mismatch }),
+        );
+        await assert.rejects(pack(source, out), /matching LayerFS/u);
+      }
+      await writeFile(join(bundle, "bundle.json"), JSON.stringify(meta));
       await rm(join(bundle, "sandbox-image.tar"));
       await assert.rejects(pack(source, out));
     }
@@ -87,24 +104,24 @@ test("packages the native layout and pins the exact archive for offline and HTTP
 });
 
 test("stages native locked builds and seals Linux including corresponding sources", () => {
-  const id = "sha256:" + "1".repeat(64);
+  const id = `sha256:${"1".repeat(64)}`;
   assert.throws(() => buildSteps("linux", "/src", "latest", id));
   assert.throws(() => buildSteps("win32", "/src"));
   const mac = buildSteps("darwin", "/src");
   assert.equal(mac.length, 1);
   assert.ok(mac[0].includes("--locked"));
-  const linux = buildSteps("linux", "/src", id, id);
+  const sandbox = `sha256:${"2".repeat(64)}`;
+  const linux = buildSteps("linux", "/src", id, sandbox);
+  for (const [cargo] of [mac, linux]) {
+    assert.equal(cargo[cargo.indexOf("--features") + 1], "layerfs-cli/tls");
+  }
   assert.deepEqual(
     linux.slice(1).map((step) => step[2]),
-    [
-      "register",
-      "prepare",
-      "daemon",
-      "worker",
-      "helper",
-      "runtime",
-      "seal",
-      "sources",
-    ],
+    ["fetch", "daemon", "worker", "helper", "runtime", "seal", "sources"],
   );
+  for (const step of linux.slice(1)) {
+    assert.equal(step[1], "tools/linux_bundle.py");
+    assert.equal(step[step.indexOf("--build-image") + 1], id);
+    assert.equal(step[step.indexOf("--sandbox-image") + 1], sandbox);
+  }
 });

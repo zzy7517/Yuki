@@ -32,14 +32,24 @@ function remoteBaseFor(
 ): RemoteBase | undefined {
   // Reopening a worktree or a known branch needs no fetch. The machine itself
   // resolves an unspecified base, including its one fetch and offline fallback.
-  if (previous?.path != null || previous?.branch != null || base === null)
+  if (
+    (previous?.path !== null && previous?.path !== undefined) ||
+    (previous?.branch !== null && previous?.branch !== undefined) ||
+    base === null
+  ) {
     return undefined;
+  }
 
   const taskNumber = baseTaskNumber ?? taskNumberFromBranch(base) ?? 0;
   if (taskNumber > 0) {
     const upstream = upstreamMachine(String(taskNumber));
-    if (upstream != null && upstream !== directory.machineId)
+    if (
+      upstream !== null &&
+      upstream !== undefined &&
+      upstream !== directory.machineId
+    ) {
       return { kind: "upstream", branch: base };
+    }
     if (baseTaskNumber !== undefined) {
       return undefined;
     }
@@ -56,13 +66,14 @@ function fetchFailure(
   remoteName: string,
   error: unknown,
 ): string {
-  if (remote.kind === "explicit")
+  if (remote.kind === "explicit") {
     return error instanceof Error
       ? error.message
       : `Could not fetch requested base branch ${remoteName}/${remote.branch}.`;
+  }
 
   const detail = error instanceof Error ? error.message : String(error);
-  return /not found on remote|does not exist on remote|couldn't find remote ref/i.test(
+  return /not found on remote|does not exist on remote|couldn't find remote ref/iu.test(
     detail,
   )
     ? `Upstream task branch ${remote.branch} was created on another machine and is not pushed to remote ${remoteName}. Push it first, or run this task on that machine.`
@@ -97,7 +108,7 @@ export async function prepareRunWorktree(
   const repo = checkout
     ? project.repos.find((item) => item.id === checkout.repoId)
     : undefined;
-  const remoteName = checkout?.remoteName || "origin";
+  const remoteName = (checkout?.remoteName ?? "") || "origin";
   const defaultBranch = projectDefaultBranch(repo, directory);
   const remote = repo && remoteBaseFor(request, remoteName);
   let base = request.base;

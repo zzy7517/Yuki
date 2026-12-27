@@ -1,9 +1,8 @@
-import type { light } from "./theme";
-import { Image, View } from "nsh";
+import { type light, colors, avatar, opacity } from "../ui";
+
+import { Image, View, type JSX, type ImageAsset } from "nsh";
 import { logoSource } from "./model-logos";
 import { runtimeLogo } from "./runtime-logos";
-import { colors } from "./theme";
-import { avatar, opacity } from "./tokens";
 
 /** Whether this runtime has a bundled brand mark. Names and models are not used to guess. */
 export function runtimeHasMark(runtime: string): boolean {
@@ -13,7 +12,7 @@ export function runtimeHasMark(runtime: string): boolean {
 /** The model id as lists show it: the runtime prefix is not part of the name. */
 export function shownRuntimeModel(model?: string | null): string | undefined {
   const shown = model?.replace(/^[^:]+:/u, "").trim();
-  return shown ? shown : undefined;
+  return shown !== undefined && shown !== "" ? shown : undefined;
 }
 
 /**
@@ -29,22 +28,28 @@ export function codexLeaderCaption(agent: {
 }): { mark: "codex" | undefined; text: string } {
   if (
     agent.runtime !== "codex" ||
-    !agent.runtimeOnly ||
+    agent.runtimeOnly !== true ||
     !runtimeHasMark(agent.runtime)
-  )
+  ) {
     return { mark: undefined, text: agent.name };
+  }
   const structured = [
     shownRuntimeModel(agent.model),
-    agent.thinkingLevel?.trim() || undefined,
+    (agent.thinkingLevel?.trim() ?? "") || undefined,
   ]
     .filter(Boolean)
     .join(" · ");
-  if (structured) return { mark: "codex", text: structured };
+  if (structured) {
+    return { mark: "codex", text: structured };
+  }
   for (const word of ["codex", "Codex"]) {
-    if (agent.name === word) return { mark: "codex", text: "" };
-    const prefix = word + " · ";
-    if (agent.name.startsWith(prefix))
+    if (agent.name === word) {
+      return { mark: "codex", text: "" };
+    }
+    const prefix = `${word} · `;
+    if (agent.name.startsWith(prefix)) {
       return { mark: "codex", text: agent.name.slice(prefix.length) };
+    }
   }
   return { mark: undefined, text: agent.name };
 }
@@ -59,17 +64,20 @@ export function RuntimeMark(props: {
   monochrome?: boolean;
   tone?: keyof typeof light;
   testID?: string;
-}) {
+}): JSX.Element {
   const c = colors();
-  const size = () => props.size ?? avatar.sm;
-  const src = () => {
+  const size = (): number => props.size ?? avatar.sm;
+  const src = (): string | ImageAsset | undefined => {
     const mark = runtimeLogo(props.runtime, props.runtime);
-    if (mark === undefined) return undefined;
-    const tint = c()[props.tone ?? (props.monochrome ? "faint" : "ink")];
+    if (mark === undefined) {
+      return undefined;
+    }
+    const tint =
+      c()[props.tone ?? (props.monochrome === true ? "faint" : "ink")];
     return logoSource(mark, tint, { monochrome: props.monochrome });
   };
   // Match Orca's 14px glyph in a 16px chat avatar. Square marks keep their corners.
-  const markSide = () => Math.max(1, Math.round(size() * 0.875));
+  const markSide = (): number => Math.max(1, Math.round(size() * 0.875));
   return (
     <If when={src()}>
       {(logo) => (
@@ -82,7 +90,7 @@ export function RuntimeMark(props: {
             flexShrink: 0,
             alignItems: "center",
             justifyContent: "center",
-            opacity: props.monochrome ? opacity.muted : 1,
+            opacity: props.monochrome === true ? opacity.muted : 1,
           }}
         >
           <Image

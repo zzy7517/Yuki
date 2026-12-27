@@ -1,29 +1,35 @@
-import type { ConversationResults } from "@yuki/client-contracts";
-import { Scroll, signal, View } from "nsh";
-import { Button, colors, Icon, Label, row } from "../../components";
-import { AgentFace } from "../../components/agent-face";
-import { hint } from "../../ui/tooltip";
-import { shownWhile } from "../../ui/pending";
-import { Spinner } from "../../ui/spinner";
-import { StatusDot } from "../../components/status-dot";
 import {
+  Button,
+  colors,
+  Icon,
+  Label,
+  row,
+  hint,
+  StatusDot,
   avatar,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../../components/tokens";
+} from "../../ui";
+import type { ConversationResults } from "@yuki/client-contracts";
+import { Scroll, signal, View, type JSX } from "nsh";
+
+import { AgentFace } from "../../components/agent-face";
+
+import { shownWhile } from "../../ui/pending";
+import { Spinner } from "../../ui/spinner";
+
 import { uiText } from "../../i18n";
 import { openChat } from "../../services/chat-opener";
 import { useHost } from "../../services/host";
-import type { AddressableAgent } from "./composer";
 
 function StopMemberReply(props: {
   conversationId: string;
   messageId: string;
   name: string;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const pending = signal(false);
@@ -33,13 +39,17 @@ function StopMemberReply(props: {
     conversationId: props.conversationId,
     messageId: props.messageId,
   };
-  async function stop() {
-    if (pending()) return;
+  async function stop(): Promise<void> {
+    if (pending()) {
+      return;
+    }
     pending.set(true);
     const result = await host.action(() =>
       host.call<ConversationResults["stop"]>("conversations", "stop", target),
     );
-    if (result === undefined) pending.set(false);
+    if (result === undefined) {
+      pending.set(false);
+    }
   }
   return (
     <View
@@ -92,44 +102,53 @@ export function ComposerRecipients(props: {
   onChangeMentions: (mentions: string[] | null) => void;
   onToggleRecipient: (agentId: string) => void;
   conversationId: string;
-}) {
+}): JSX.Element {
   const c = colors();
   const expanded = signal(false);
-  const collapsed = () =>
+  const collapsed = (): boolean =>
     props.tablet && props.agents.length > 3 && !expanded();
   // With no scrollbar, a right-edge fade says the row goes on: it shows
   // while chips are hidden past the right edge.
   const viewport = signal(0);
   const content = signal(0);
   const offset = signal(0);
-  const more = () => content() - offset() - viewport() > 1;
-  const everyone = () =>
+  const more = (): boolean => content() - offset() - viewport() > 1;
+  const everyone = (): boolean =>
     props.everyone === true && props.mentions?.length === props.agents.length;
-  const waiting = () =>
+  const waiting = (): boolean | undefined =>
     !!props.waitsFor || !!props.occupied || props.unavailable;
-  const defaultRecipient = () =>
+  const defaultRecipient = (): boolean =>
     props.recipients.length === 1 && props.recipients[0] === props.leader;
-  const status = () => {
-    if (props.unavailable) return uiText("chooseWhoShouldReply");
+  const status = (): string => {
+    if (props.unavailable === true) {
+      return uiText("chooseWhoShouldReply");
+    }
     if (props.occupied) {
       const { name, chat } = props.occupied;
       return chat
         ? uiText("recipientBusyLine", { name, chat })
         : uiText("agentBusyOneTitle", { names: name });
     }
-    if (props.waitsFor)
+    if (props.waitsFor) {
       return props.sendMode === "queue"
         ? `${uiText("queueQueued")} · ${uiText("queueWaitsFor", { names: props.waitsFor })}`
         : uiText("waitsUntilFinishes", { names: props.waitsFor });
-    if (!props.names) return uiText("chooseWhoShouldReply");
-    if (!props.everyone) return uiText("sendingTo", { names: props.names });
+    }
+    if (!props.names) {
+      return uiText("chooseWhoShouldReply");
+    }
+    if (props.everyone !== true) {
+      return uiText("sendingTo", { names: props.names });
+    }
     return uiText(
       props.recipients.length > 1 ? "recipientsReply" : "recipientReplies",
       { names: props.names },
     );
   };
-  const chipHeight = () => (props.phone ? control.touch : control.md);
-  const runningIn = (id: string) =>
+  const chipHeight = (): 28 | 44 => (props.phone ? control.touch : control.md);
+  const runningIn = (
+    id: string,
+  ): { id: string; activeReplyId?: string | undefined } | undefined =>
     props.running.find((entry) => entry.id === id);
   return (
     <View
@@ -152,23 +171,29 @@ export function ComposerRecipients(props: {
           scrollbar={false}
           style={{ flex: 1 }}
           scrollEventThrottle={16}
-          onLayout={(event) => viewport.set(event.bounds.size.width)}
-          onScroll={(event) => offset.set(event.offset.x)}
+          onLayout={(event) => {
+            viewport.set(event.bounds.size.width);
+          }}
+          onScroll={(event) => {
+            offset.set(event.offset.x);
+          }}
         >
           <View
             style={{ ...row, gap: space[4] }}
-            onLayout={(event) => content.set(event.bounds.size.width)}
+            onLayout={(event) => {
+              content.set(event.bounds.size.width);
+            }}
           >
             <If when={props.everyone}>
               <View
                 role="button"
                 accessibilityLabel={uiText("everyone")}
                 accessibilityState={{ selected: everyone() }}
-                onPress={() =>
+                onPress={() => {
                   props.onChangeMentions(
                     everyone() ? null : props.agents.map((agent) => agent.id),
-                  )
-                }
+                  );
+                }}
                 hoverStyle={{ backgroundColor: c().selected }}
                 style={{
                   ...row,
@@ -210,16 +235,22 @@ export function ComposerRecipients(props: {
               key={(agent) => agent.id}
             >
               {(agent) => {
-                const id = () => agent().id;
-                const selected = () => props.recipients.includes(id());
-                const running = () => !!runningIn(id());
-                const name = () => agent().name || uiText("agent");
+                const id = (): string => agent().id;
+                const selected = (): boolean => props.recipients.includes(id());
+                const running = (): boolean => Boolean(runningIn(id()));
+                const name = (): string => agent().name || uiText("agent");
                 // Keep the name visible. The tooltip and the picker give the full location.
-                const busyIn = () => agent().busyIn;
+                const busyIn = (): string | undefined => agent().busyIn;
                 // The chip keeps only its border; the button fills it, padding inside, so its
                 // hover reaches the border, and the chip's corner cuts it. A running reply's
                 // stop button sits beside the button, past its right padding (the old gap),
                 // with its own hover.
+                const resolveTone = (): "ink" | "mutedInk" | "muted" => {
+                  if (selected()) {
+                    return "ink";
+                  }
+                  return (busyIn() ?? "") !== "" ? "muted" : "mutedInk";
+                };
                 return (
                   <View
                     style={{
@@ -239,17 +270,19 @@ export function ComposerRecipients(props: {
                     <View
                       role="button"
                       accessibilityLabel={
-                        busyIn()
+                        (busyIn() ?? "") !== ""
                           ? `${name()} ${uiText("busyElsewhere", { chat: busyIn() })}`
                           : name()
                       }
                       tooltip={
-                        busyIn()
+                        (busyIn() ?? "") !== ""
                           ? hint(uiText("busyElsewhere", { chat: busyIn() }), c)
                           : undefined
                       }
                       accessibilityState={{ selected: selected() }}
-                      onPress={() => props.onToggleRecipient(id())}
+                      onPress={() => {
+                        props.onToggleRecipient(id());
+                      }}
                       hoverStyle={{ backgroundColor: c().selected }}
                       style={{
                         ...row,
@@ -268,9 +301,7 @@ export function ComposerRecipients(props: {
                       <Label
                         variant="small"
                         lines={1}
-                        tone={
-                          selected() ? "ink" : busyIn() ? "muted" : "mutedInk"
-                        }
+                        tone={resolveTone()}
                         weight={selected() ? weight.strong : weight.regular}
                       >
                         {running()
@@ -308,7 +339,9 @@ export function ComposerRecipients(props: {
               <Button
                 label={`+${props.agents.length - 3}`}
                 size={control.md}
-                onPress={() => expanded.set(true)}
+                onPress={() => {
+                  expanded.set(true);
+                }}
               />
             </If>
           </View>
@@ -327,16 +360,22 @@ export function ComposerRecipients(props: {
           />
         </If>
       </View>
-      <If when={waiting() || props.everyone || !defaultRecipient()}>
+      <If
+        when={
+          (waiting() ?? false) ||
+          (props.everyone ?? false) ||
+          !defaultRecipient()
+        }
+      >
         <View style={{ ...row, gap: space[4], flexShrink: 1, minWidth: 0 }}>
-          <If when={waiting() || props.everyone}>
-            <StatusDot color={waiting() ? c().blue : c().green} />
+          <If when={(waiting() ?? false) || props.everyone}>
+            <StatusDot color={waiting() === true ? c().blue : c().green} />
           </If>
           <Label
             style={{ flexShrink: 1, minWidth: 0 }}
             lines={2}
             variant="small"
-            tone={waiting() ? "blue" : "mutedInk"}
+            tone={waiting() === true ? "blue" : "mutedInk"}
           >
             {status()}
           </Label>
@@ -346,7 +385,9 @@ export function ComposerRecipients(props: {
                 size={props.phone ? control.touch : control.sm}
                 tone="ghost"
                 label={uiText("openTopic")}
-                onPress={() => openChat(id())}
+                onPress={() => {
+                  openChat(id());
+                }}
               />
             )}
           </If>
@@ -354,4 +395,13 @@ export function ComposerRecipients(props: {
       </If>
     </View>
   );
+}
+
+/** An agent `@` can name in a chat, and where else it is working just now, if it is. */
+export interface AddressableAgent {
+  id: string;
+  name: string;
+  /** The name of the other chat of this project the agent is working in. */
+  busyIn?: string | undefined;
+  busyTopic?: string | undefined;
 }

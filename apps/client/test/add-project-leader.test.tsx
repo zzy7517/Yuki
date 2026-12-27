@@ -68,8 +68,9 @@ test("a folder added as it is: no Leader is picked or sent", async () => {
   await app.waitFor("text:Import repositories from folder");
   await app.press("label:Import separately");
   await app.waitUntil(() => calls(app, "projects.add").length === 3);
-  for (const call of calls(app, "projects.add"))
+  for (const call of calls(app, "projects.add")) {
     expect("leaderAgentId" in call).toBe(false);
+  }
 });
 
 test("a clone and a new repository are made with no Leader in the call", async () => {
@@ -161,8 +162,9 @@ test("on an older host there is no Leader to pick, and nothing of one is sent", 
   await app.waitFor("text:Import repositories from folder");
   await app.press("label:Import separately");
   await app.waitUntil(() => calls(app, "projects.add").length >= 2);
-  for (const call of calls(app, "projects.add"))
+  for (const call of calls(app, "projects.add")) {
     expect("leaderAgentId" in call).toBe(false);
+  }
 });
 
 test("single Leader imports each repository without a picker or an agent id", async () => {
@@ -174,6 +176,7 @@ test("single Leader imports each repository without a picker or an agent id", as
   await app.waitFor("text:Import repositories from folder");
   await app.press("label:Import separately");
   await app.waitUntil(() => calls(app, "projects.add").length === 3);
-  for (const call of calls(app, "projects.add"))
+  for (const call of calls(app, "projects.add")) {
     expect(call.leaderAgentId).toBe(undefined);
+  }
 });

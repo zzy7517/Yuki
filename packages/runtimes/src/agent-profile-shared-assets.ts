@@ -54,7 +54,7 @@ export interface SyncAgentProfileSharedAssetsOptions {
 
 const MARKERS_DIR_NAME = "shared-asset-markers";
 /** Cap recursive skill tree depth/count to guard against pathological host directories. */
-const MAX_SHARED_FILES = 2_000;
+const MAX_SHARED_FILES = 2000;
 const MAX_DIR_DEPTH = 12;
 
 interface SharedAssetAllowlistRule {
@@ -97,7 +97,9 @@ async function ifPresent<T>(operation: Promise<T>): Promise<T | undefined> {
     return await operation;
   } catch (error) {
     const code = errnoCode(error);
-    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return undefined;
+    }
     throw error;
   }
 }
@@ -168,7 +170,7 @@ async function resolveSafePath(targetPath: string): Promise<string> {
 
 async function ensureNotSymlinkDir(dirPath: string): Promise<void> {
   const existing = await ifPresent(lstat(dirPath));
-  if (existing?.isSymbolicLink()) {
+  if (existing?.isSymbolicLink() === true) {
     throw new Error(
       `Refusing symbolic link on isolated profile directory: ${dirPath}`,
     );
@@ -213,7 +215,11 @@ function hostConfigRoot(
 ): string {
   const rule = SHARED_ASSET_RULES[runtime];
   const fromEnv = hostEnv?.[rule.envVar]?.trim();
-  if (fromEnv && !isWithinDirectory(profileDir, resolve(fromEnv))) {
+  if (
+    fromEnv !== undefined &&
+    fromEnv !== "" &&
+    !isWithinDirectory(profileDir, resolve(fromEnv))
+  ) {
     return resolve(fromEnv);
   }
   return join(hostHomeDir, rule.hostSubdir);
@@ -226,27 +232,40 @@ async function walkRegularFiles(
   out: SharedFileSpec[],
   depth = 0,
 ): Promise<void> {
-  if (depth > MAX_DIR_DEPTH || out.length >= MAX_SHARED_FILES) return;
+  if (depth > MAX_DIR_DEPTH || out.length >= MAX_SHARED_FILES) {
+    return;
+  }
   const items = await ifPresent(readdir(sourceRoot, { withFileTypes: true }));
-  if (!items) return;
+  if (!items) {
+    return;
+  }
   for (const item of items) {
-    if (out.length >= MAX_SHARED_FILES) break;
-    if (item.name === "." || item.name === "..") continue;
+    if (out.length >= MAX_SHARED_FILES) {
+      break;
+    }
+    if (item.name === "." || item.name === "..") {
+      continue;
+    }
     const entryPath = join(sourceRoot, item.name);
     const entryRel = join(relPrefix, item.name);
     const linkInfo = await ifPresent(lstat(entryPath));
-    if (!linkInfo) continue;
+    if (!linkInfo) {
+      continue;
+    }
     // Reject symlinks escaping outside the host's trusted allowlist roots.
     if (linkInfo.isSymbolicLink()) {
       const targetReal = await ifPresent(realpath(entryPath));
       if (
-        !targetReal ||
+        targetReal === undefined ||
+        targetReal === "" ||
         !allowedRoots.some((root) => isWithinDirectory(root, targetReal))
       ) {
         continue;
       }
       const targetStat = await ifPresent(stat(targetReal));
-      if (!targetStat) continue;
+      if (!targetStat) {
+        continue;
+      }
       if (targetStat.isFile()) {
         out.push({
           targetRelPath: entryRel,
@@ -305,12 +324,14 @@ async function collectAllowedFiles(
   const instrLstat = await ifPresent(lstat(instrPath));
   if (instrLstat) {
     const resolvedInstr = await ifPresent(realpath(instrPath));
-    const instrStat = resolvedInstr
-      ? await ifPresent(stat(resolvedInstr))
-      : undefined;
+    const instrStat =
+      resolvedInstr !== undefined && resolvedInstr !== ""
+        ? await ifPresent(stat(resolvedInstr))
+        : undefined;
     if (
-      resolvedInstr &&
-      instrStat?.isFile() &&
+      resolvedInstr !== undefined &&
+      resolvedInstr !== "" &&
+      instrStat?.isFile() === true &&
       !isWithinDirectory(profileDir, resolvedInstr) &&
       !isWithinDirectory(resolvedProfileDir, resolvedInstr) &&
       (!instrLstat.isSymbolicLink() ||
@@ -328,10 +349,13 @@ async function collectAllowedFiles(
   // 2. Allowlisted `skills/` directory.
   const skillsRoot = join(agentHostRoot, "skills");
   const skillsLstat = await ifPresent(lstat(skillsRoot));
-  if (!skillsLstat) return files;
+  if (!skillsLstat) {
+    return files;
+  }
   const resolvedSkillsRoot = await ifPresent(realpath(skillsRoot));
   if (
-    !resolvedSkillsRoot ||
+    resolvedSkillsRoot === undefined ||
+    resolvedSkillsRoot === "" ||
     isWithinDirectory(profileDir, resolvedSkillsRoot) ||
     isWithinDirectory(resolvedProfileDir, resolvedSkillsRoot)
   ) {
@@ -344,18 +368,26 @@ async function collectAllowedFiles(
     return files;
   }
 
-  if (rule.skipDotTopSkills) {
+  if (rule.skipDotTopSkills === true) {
     const topItems = await ifPresent(
       readdir(resolvedSkillsRoot, { withFileTypes: true }),
     );
-    if (!topItems) return files;
+    if (!topItems) {
+      return files;
+    }
     for (const item of topItems) {
-      if (item.name === ".system" || item.name.startsWith(".")) continue;
+      if (item.name === ".system" || item.name.startsWith(".")) {
+        continue;
+      }
       const itemPath = join(resolvedSkillsRoot, item.name);
       const itemLstat = await ifPresent(lstat(itemPath));
-      if (!itemLstat) continue;
+      if (!itemLstat) {
+        continue;
+      }
       const itemReal = await ifPresent(realpath(itemPath));
-      if (!itemReal) continue;
+      if (itemReal === undefined || itemReal === "") {
+        continue;
+      }
       if (
         itemLstat.isSymbolicLink() &&
         !allowedRoots.some((root) => isWithinDirectory(root, itemReal))
@@ -363,7 +395,9 @@ async function collectAllowedFiles(
         continue;
       }
       const itemStat = await ifPresent(stat(itemReal));
-      if (!itemStat?.isDirectory()) continue;
+      if (itemStat?.isDirectory() !== true) {
+        continue;
+      }
       await walkRegularFiles(
         itemReal,
         join("skills", item.name),
@@ -383,7 +417,9 @@ async function matchesManagedCopy(
   existing: Stats,
   marker: SharedAssetMarker,
 ): Promise<boolean> {
-  if (!existing.isFile() || existing.isSymbolicLink()) return false;
+  if (!existing.isFile() || existing.isSymbolicLink()) {
+    return false;
+  }
   return (await sha256File(destination)) === marker.sha256;
 }
 
@@ -426,10 +462,14 @@ async function readAllMarkersStrict(
   markersDir: string,
 ): Promise<{ markerPath: string; marker: SharedAssetMarker }[]> {
   const entries = await ifPresent(readdir(markersDir, { withFileTypes: true }));
-  if (!entries) return [];
+  if (!entries) {
+    return [];
+  }
   const results: { markerPath: string; marker: SharedAssetMarker }[] = [];
   for (const entry of entries) {
-    if (!entry.name.endsWith(".json")) continue;
+    if (!entry.name.endsWith(".json")) {
+      continue;
+    }
     const markerPath = join(markersDir, entry.name);
     const marker = await readMarkerFileStrict(markerPath);
     results.push({ markerPath, marker });
@@ -517,7 +557,9 @@ export async function syncAgentProfileSharedAssets(
     }
   }
 
-  if (activeEntries.size === 0) return;
+  if (activeEntries.size === 0) {
+    return;
+  }
 
   await mkdir(profileHome, { recursive: true, mode: 0o700 });
   await mkdir(markersDir, { recursive: true, mode: 0o700 });

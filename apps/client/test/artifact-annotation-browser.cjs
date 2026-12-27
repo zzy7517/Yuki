@@ -8,7 +8,9 @@ const { chromium } = require("playwright-core");
 
 test("clicks and 12px drags select once without triggering the underlying page", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "yuki-art-picker-"));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+  });
   const browser = await chromium.launch({
     executablePath:
       process.env.CHROMIUM ||
@@ -46,7 +48,9 @@ test("clicks and 12px drags select once without triggering the underlying page",
   assert.ok(frame);
   await frame.waitForFunction(() => typeof window.mode === "function");
   assert.equal(await frame.evaluate(() => origin), "null");
-  await frame.evaluate(() => document.querySelector("button").click());
+  await frame.evaluate(() => {
+    document.querySelector("button").click();
+  });
   await page.mouse.click(20, 80);
   assert.deepEqual(await frame.evaluate(() => picks), []);
   await page.mouse.click(100, 30);

@@ -5,7 +5,15 @@ import {
   type RuntimeProfileView,
   type TaskTierRuntimeCandidate,
 } from "@yuki/client-contracts";
+
+import { AgentFace } from "../../../components/agent-face";
 import {
+  RuntimeMark,
+  runtimeHasMark,
+  shownRuntimeModel,
+} from "../../../components/runtime-mark";
+import {
+  SearchField,
   Button,
   colors,
   dialogWidth,
@@ -15,24 +23,16 @@ import {
   Modal,
   row,
   SmoothScroll,
-} from "../../../components";
-import { AgentFace } from "../../../components/agent-face";
-import {
-  RuntimeMark,
-  runtimeHasMark,
-  shownRuntimeModel,
-} from "../../../components/runtime-mark";
-import { SearchField } from "../../../ui";
-import { createRovingFocus } from "../../../ui/behaviors";
-import { agentAllowedOnMachine } from "../../../services/agent-machine";
-import { type JSX, signal, View } from "nsh";
-import {
   avatar,
   control,
   icon,
   radius,
   space,
-} from "../../../components/tokens";
+} from "../../../ui";
+import { createRovingFocus } from "../../../ui/behaviors";
+import { agentAllowedOnMachine } from "../../../services/agent-machine";
+import { type JSX, signal, View } from "nsh";
+
 import { localizedText, uiText, useText } from "../../../i18n";
 import { useFeatures } from "../../../services/features";
 import { follow, useHost } from "../../../services/host";
@@ -62,7 +62,7 @@ interface PickerProps {
   onSelect: (id: string) => void;
 }
 
-function pickerTitle(purpose: PickerProps["purpose"]) {
+function pickerTitle(purpose: PickerProps["purpose"]): string {
   switch (purpose) {
     case "leader":
       return uiText("switchLeaderAgent");
@@ -83,7 +83,13 @@ function profileLabelOf(
   agent: AgentView,
   host: ReturnType<typeof useHost>,
 ): string | undefined {
-  if (!agent.profileId) return undefined;
+  if (
+    agent.profileId === undefined ||
+    agent.profileId === null ||
+    agent.profileId === ""
+  ) {
+    return undefined;
+  }
   const found = host
     .list<RuntimeProfileView>("runtimeProfiles")
     .find((one) => one.id === agent.profileId);
@@ -97,55 +103,68 @@ function runtimeDetails(
   agent: AgentView,
   host: ReturnType<typeof useHost>,
   model = agent.model,
-) {
+): string {
   const machine = agent.machineId ?? host.primaryId();
   return [
     runtimeName(agent.runtime),
     profileLabelOf(agent, host),
     shownRuntimeModel(model),
     agent.thinkingLevel,
-    machine ? host.names.machine?.(machine) : undefined,
+    machine !== undefined && machine !== ""
+      ? host.names.machine?.(machine)
+      : undefined,
   ]
     .filter(Boolean)
     .join(" · ");
 }
 
-export function RuntimeButton(props: PickerProps) {
+export function RuntimeButton(props: PickerProps): JSX.Element {
   const host = useHost();
   const features = useFeatures();
   const c = colors();
   follow(() => (features.runtimeProfiles() ? "runtimeProfiles" : undefined));
   const open = signal(false);
-  const current = () => host.agent(props.current);
-  const marked = () => {
+  const current = (): AgentView | undefined => host.agent(props.current);
+  const marked = (): boolean => {
     const agent = current();
-    if (!props.markRuntime || !agent || !runtimeHasMark(agent.runtime))
+    if (
+      props.markRuntime !== true ||
+      !agent ||
+      !runtimeHasMark(agent.runtime)
+    ) {
       return false;
+    }
     return (
       props.markRuntimeId === undefined || agent.runtime === props.markRuntimeId
     );
   };
-  const label = () => {
+  const label = (): string => {
     const agent = current();
-    if (!agent) return pickerTitle(props.purpose);
+    if (!agent) {
+      return pickerTitle(props.purpose);
+    }
     return [
-      props.purpose && !agent.runtimeOnly ? agent.name : undefined,
+      props.purpose && agent.runtimeOnly !== true ? agent.name : undefined,
       runtimeDetails(agent, host, props.modelOverride ?? agent.model),
     ]
       .filter(Boolean)
       .join(" · ");
   };
-  const visible = () => {
+  const visible = (): string => {
     const agent = current();
-    if (!agent || !props.markRuntime) return label();
+    if (!agent || props.markRuntime !== true) {
+      return label();
+    }
     const machine = agent.machineId ?? host.primaryId();
     return [
-      props.purpose && !agent.runtimeOnly ? agent.name : undefined,
+      props.purpose && agent.runtimeOnly !== true ? agent.name : undefined,
       marked() ? undefined : runtimeName(agent.runtime),
       profileLabelOf(agent, host),
       shownRuntimeModel(props.modelOverride ?? agent.model),
       agent.thinkingLevel,
-      machine ? host.names.machine?.(machine) : undefined,
+      machine !== undefined && machine !== ""
+        ? host.names.machine?.(machine)
+        : undefined,
     ]
       .filter(Boolean)
       .join(" · ");
@@ -156,9 +175,11 @@ export function RuntimeButton(props: PickerProps) {
         testID="runtime-picker"
         role="button"
         accessibilityLabel={label()}
-        accessibilityState={{ disabled: !!props.disabled }}
+        accessibilityState={{ disabled: props.disabled === true }}
         onPress={() => {
-          if (props.disabled) return;
+          if (props.disabled === true) {
+            return;
+          }
           open.set(true);
         }}
         hoverStyle={{ backgroundColor: c().selected }}
@@ -168,7 +189,7 @@ export function RuntimeButton(props: PickerProps) {
           minWidth: 0,
           gap: space[4],
           paddingHorizontal: space[8],
-          height: props.phone ? control.touch : control.md,
+          height: props.phone === true ? control.touch : control.md,
           borderRadius: radius.md,
           cursor: "pointer",
         }}
@@ -186,7 +207,7 @@ export function RuntimeButton(props: PickerProps) {
           <Label
             lines={1}
             variant="small"
-            tone={props.disabled ? "muted" : "mutedInk"}
+            tone={props.disabled === true ? "muted" : "mutedInk"}
             style={{ flexShrink: 1 }}
           >
             {visible()}
@@ -195,7 +216,12 @@ export function RuntimeButton(props: PickerProps) {
         <Icon name="down" size={icon.sm} tone="muted" />
       </View>
       <If when={open()}>
-        <RuntimePicker {...props} onClose={() => open.set(false)} />
+        <RuntimePicker
+          {...props}
+          onClose={() => {
+            open.set(false);
+          }}
+        />
       </If>
     </View>
   );
@@ -208,7 +234,7 @@ export function RuntimePicker(
     initialRuntimeSpec?: TaskTierRuntimeCandidate | undefined;
     onSelectRuntime?: (choice: TaskTierRuntimeCandidate) => void;
   },
-) {
+): JSX.Element {
   const host = useHost();
   const c = colors();
   const text = useText();
@@ -217,21 +243,25 @@ export function RuntimePicker(
     supportsNamed ? "choose" : "runtime",
   );
   const query = signal("");
-  const select = (id: string) => {
-    if (props.disabled) return;
+  const select = (id: string): void => {
+    if (props.disabled === true) {
+      return;
+    }
     props.onSelect(id);
     props.onClose();
   };
-  const initial = () => {
+  const initial = (): AgentView | undefined => {
     const agent = host.agent(props.current);
-    return props.machineId &&
+    return props.machineId !== undefined &&
+      props.machineId !== "" &&
       props.machineId !== (agent?.machineId ?? host.primaryId())
       ? undefined
       : agent;
   };
-  const search = () => query().trim().toLowerCase();
-  const matches = (value: string) => value.toLowerCase().includes(search());
-  const offline = (agent: AgentView) =>
+  const search = (): string => query().trim().toLowerCase();
+  const matches = (value: string): boolean =>
+    value.toLowerCase().includes(search());
+  const offline = (agent: AgentView): boolean =>
     host
       .list<MachineView>("machines")
       .some(
@@ -240,16 +270,18 @@ export function RuntimePicker(
       );
   // Only a choice of the global Leader needs one that can lead; a project's runtime is a default
   // executor and recipient, not a Leader, and a Worker's or a chat's is not one either.
-  const forLeader = () => props.leader === true || props.purpose === "leader";
-  const noLeader = (agent: AgentView) => forLeader() && !canLead(agent);
-  const custom = () =>
+  const forLeader = (): boolean =>
+    props.leader === true || props.purpose === "leader";
+  const noLeader = (agent: AgentView): boolean =>
+    forLeader() && !canLead(agent);
+  const custom = (): AgentView[] =>
     host
       .people()
       .filter(
         (agent) =>
-          !agent.runtimeOnly &&
+          agent.runtimeOnly !== true &&
           agentAllowedOnMachine(agent, props.machineId, host.primaryId()) &&
-          matches(agent.name + " " + runtimeDetails(agent, host)),
+          matches(`${agent.name} ${runtimeDetails(agent, host)}`),
       );
   const roving = createRovingFocus({
     orientation: "vertical",
@@ -276,9 +308,9 @@ export function RuntimePicker(
         >
           <View style={{ padding: space[12], gap: space[8], flexShrink: 1 }}>
             {props.beforeChoices?.()}
-            <If when={!props.beforeChoices || !props.disabled}>
+            <If when={!props.beforeChoices || props.disabled !== true}>
               <SearchField
-                autoFocus={!props.phone}
+                autoFocus={props.phone !== true}
                 label={localizedText(
                   "Search agents and runtimes",
                   "搜索智能体和运行方式",
@@ -292,11 +324,13 @@ export function RuntimePicker(
                 </Label>
                 <If when={host.can("agents.create")}>
                   <Button
-                    size={props.phone ? control.touch : undefined}
+                    size={props.phone === true ? control.touch : undefined}
                     tone="ghost"
                     icon="plus"
                     label={uiText("newAgent")}
-                    onPress={() => page.set("named")}
+                    onPress={() => {
+                      page.set("named");
+                    }}
                   />
                 </If>
               </View>
@@ -317,11 +351,14 @@ export function RuntimePicker(
                           checked: item().id === props.current,
                           disabled: offline(item()) || noLeader(item()),
                         }}
-                        ref={(node) => roving.register(item().id, node)}
+                        ref={(node) => {
+                          roving.register(item().id, node);
+                        }}
                         focusable={roving.isTabStop(item().id)}
                         onPress={() => {
-                          if (!offline(item()) && !noLeader(item()))
+                          if (!offline(item()) && !noLeader(item())) {
                             select(item().id);
+                          }
                         }}
                         hoverStyle={{ backgroundColor: c().selectedSoft }}
                         focusVisibleStyle={focusRing(c(), "inset")}
@@ -385,7 +422,7 @@ export function RuntimePicker(
                 {text("runtimes")}
               </Label>
               <Button
-                size={props.phone ? control.touch : undefined}
+                size={props.phone === true ? control.touch : undefined}
                 label={
                   runtimeMatch()
                     ? runtimeName(runtimeMatch() ?? "")
@@ -395,7 +432,9 @@ export function RuntimePicker(
                       )
                 }
                 icon="cpu"
-                onPress={() => page.set("runtime")}
+                onPress={() => {
+                  page.set("runtime");
+                }}
               />
             </If>
           </View>
@@ -404,7 +443,7 @@ export function RuntimePicker(
       <If when={page() !== "choose"}>
         <AgentEditor
           mode={page() === "named" ? "named" : "runtime"}
-          phone={!!props.phone}
+          phone={props.phone === true}
           machineId={props.machineId}
           initial={
             page() === "runtime" && !runtimeMatch() && !props.initialRuntimeSpec
@@ -417,18 +456,22 @@ export function RuntimePicker(
               ? props.initialRuntimeSpec
               : undefined
           }
-          fixedMachine={!!props.machineId}
-          memory={!!props.memory}
+          fixedMachine={props.machineId !== undefined && props.machineId !== ""}
+          memory={props.memory === true}
           leader={forLeader()}
           onSelectRuntime={
             page() === "runtime" && props.onSelectRuntime
-              ? (choice) => {
-                  if (props.disabled) return;
+              ? (choice): void => {
+                  if (props.disabled === true) {
+                    return;
+                  }
                   props.onSelectRuntime?.(choice);
                 }
               : undefined
           }
-          onCreated={(agent) => select(agent.id)}
+          onCreated={(agent) => {
+            select(agent.id);
+          }}
           onClose={props.onClose}
         />
       </If>

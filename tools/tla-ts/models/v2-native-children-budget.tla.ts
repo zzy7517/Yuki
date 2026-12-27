@@ -43,7 +43,9 @@ let fed = 0;
 let said = "";
 
 export const start = () => {
-  if (started) return;
+  if (started) {
+    return;
+  }
   started = true;
   children.observe(
     {
@@ -63,7 +65,9 @@ export const start = () => {
 
 /** The child says one of the texts, in the same message as before or in a new one. */
 export const text = (which: 0 | 1 | 2, same: boolean) => {
-  if (!started || fed >= 4) return;
+  if (!started || fed >= 4) {
+    return;
+  }
   fed += 1;
   const body = TEXTS[which];
   said += body;
@@ -110,9 +114,13 @@ export const payloadWithinBudget = () => {
  */
 export const droppedTextIsDeclared = () => {
   const rec = record();
-  if (rec === undefined) return true;
+  if (rec === undefined) {
+    return true;
+  }
   const recorded = textSteps(rec.steps).join("");
-  if (recorded.length === said.length) return true;
+  if (recorded.length === said.length) {
+    return true;
+  }
   const last = rec.steps[rec.steps.length - 1];
   return (
     rec.truncated === true || (last?.kind === "text" && last.truncated === true)
@@ -122,7 +130,9 @@ export const droppedTextIsDeclared = () => {
 /** `size_limit` is declared only when text was left out. */
 export const sizeLimitMeansTextWasLeftOut = () => {
   const rec = record();
-  if (rec === undefined) return true;
+  if (rec === undefined) {
+    return true;
+  }
   const recorded = textSteps(rec.steps).join("");
   return (
     !rec.truncationReasons.includes("size_limit") ||

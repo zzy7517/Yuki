@@ -1,7 +1,7 @@
-import type { JSX, ViewStyle } from "nsh";
+import { type JSX, type ViewStyle, signal, View } from "nsh";
 import type { IconName } from "./icons";
-import type { light } from "./theme";
-import { signal, View } from "nsh";
+import { type light, colors, focusRing, grow, row, Screen } from "./theme";
+
 import { pickerTarget } from "./element-picker";
 import {
   inSheet,
@@ -11,7 +11,7 @@ import {
   MenuSub,
 } from "./menu-frame";
 import { canHover, touchRow, touchScreen, touchSlop } from "./pointer";
-import { colors, focusRing, grow, row, Screen } from "./theme";
+
 import { control, icon, opacity, radius, space, weight } from "./tokens";
 import { useText } from "../i18n";
 import { Button } from "./button";
@@ -59,25 +59,31 @@ export function ActionMenu(props: {
   /** What it says while it has no options: pass it only then. */
   empty?: string;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   const picker = pickerTarget("ActionMenu", "apps/client/src/ui/menu.tsx");
   const text = useText();
   const open = signal(false);
-  const value = () =>
+  const value = (): string | undefined =>
     typeof props.value === "function" ? props.value() : props.value;
-  const pressed = () =>
-    open() && !value() && props.triggerStyle?.borderWidth === undefined;
+  const pressed = (): boolean =>
+    open() &&
+    (value() ?? "") === "" &&
+    props.triggerStyle?.borderWidth === undefined;
   const layout = Screen();
-  const titled = () =>
-    menuPresentation(layout()) === "sheet" && !!props.sheetTitle;
+  const titled = (): boolean =>
+    menuPresentation(layout()) === "sheet" &&
+    props.sheetTitle !== undefined &&
+    props.sheetTitle !== "";
   return (
     <MenuFrame
       align={props.align ?? "end"}
       disabled={props.disabled}
       empty={props.empty}
       open={titled() ? open() : undefined}
-      onOpenChange={(next) => open.set(next)}
+      onOpenChange={(next) => {
+        open.set(next);
+      }}
       sheetStyle={{ minHeight: menuSheetMinHeight }}
       popupStyle={{
         width: props.popupWidth ?? menuWidth,
@@ -106,7 +112,9 @@ export function ActionMenu(props: {
               iconSize={icon.md}
               tone="ghost"
               size={control.lg}
-              onPress={() => open.set(false)}
+              onPress={() => {
+                open.set(false);
+              }}
             />
           </View>
         </If>
@@ -121,21 +129,21 @@ export function ActionMenu(props: {
           accessibilityState={{ disabled: props.disabled }}
           hitSlop={touchSlop(props.triggerStyle?.height ?? control.lg)}
           hoverStyle={
-            canHover && !props.disabled
+            canHover && props.disabled !== true
               ? (props.triggerHoverStyle ?? { backgroundColor: c().selected })
               : undefined
           }
           focusVisibleStyle={focusRing(c())}
           style={{
             ...row,
-            justifyContent: value() ? "space-between" : "center",
+            justifyContent: (value() ?? "") !== "" ? "space-between" : "center",
             minWidth: space[32],
             height: control.lg,
             paddingHorizontal: space[8],
             gap: space[8],
-            cursor: props.disabled ? "default" : "pointer",
-            opacity: props.disabled ? opacity.disabled : undefined,
-            borderWidth: value() ? 1 : 0,
+            cursor: props.disabled === true ? "default" : "pointer",
+            opacity: props.disabled === true ? opacity.disabled : undefined,
+            borderWidth: (value() ?? "") !== "" ? 1 : 0,
             borderColor: c().strong,
             borderRadius: radius.md,
             ...(pressed()
@@ -147,7 +155,9 @@ export function ActionMenu(props: {
                 }
               : {}),
             backgroundColor:
-              !props.disabled && open() && !value() ? c().selected : undefined,
+              props.disabled !== true && open() && (value() ?? "") === ""
+                ? c().selected
+                : undefined,
             ...props.triggerStyle,
           }}
         >
@@ -156,9 +166,9 @@ export function ActionMenu(props: {
             <Label
               variant="small"
               tone={props.valueTone}
-              lines={props.truncateValue ? 1 : undefined}
+              lines={props.truncateValue === true ? 1 : undefined}
               style={
-                props.truncateValue || props.leading
+                props.truncateValue === true || Boolean(props.leading)
                   ? { flex: 1, minWidth: 0 }
                   : undefined
               }
@@ -166,11 +176,11 @@ export function ActionMenu(props: {
               {value()}
             </Label>
           </If>
-          <If when={!props.noCaret}>
+          <If when={props.noCaret !== true}>
             <Icon
-              name={value() ? "down" : (props.icon ?? "more")}
+              name={(value() ?? "") !== "" ? "down" : (props.icon ?? "more")}
               size={
-                value()
+                (value() ?? "") !== ""
                   ? props.valueTone
                     ? icon.md
                     : icon.sm
@@ -226,24 +236,26 @@ export function ActionItem(props: {
   multiple?: boolean;
   tone?: "red";
   onSelect: () => void;
-}) {
-  const checked = () =>
+}): JSX.Element {
+  const checked = (): boolean | undefined =>
     typeof props.checked === "function" ? props.checked() : props.checked;
   return (
     <MenuRow
       label={props.label}
       disabled={props.disabled}
-      closeOnSelect={!props.multiple}
+      closeOnSelect={props.multiple !== true}
       role={
-        checked() === undefined || props.multiple ? "menuitem" : "menuitemradio"
+        checked() === undefined || props.multiple === true
+          ? "menuitem"
+          : "menuitemradio"
       }
       checked={checked()}
       style={itemStyle(props.roomy === true)}
       onSelect={props.onSelect}
     >
       <Label
-        variant={props.roomy ? "body" : "small"}
-        tone={props.disabled ? "muted" : props.tone}
+        variant={props.roomy === true ? "body" : "small"}
+        tone={props.disabled === true ? "muted" : props.tone}
         style={{ flex: 1 }}
       >
         {props.label}
@@ -269,8 +281,8 @@ export function ActionSub(props: {
   value?: string | (() => string);
   disabled?: boolean;
   children?: JSX.Element;
-}) {
-  const value = () =>
+}): JSX.Element {
+  const value = (): string | undefined =>
     typeof props.value === "function" ? props.value() : props.value;
   return (
     <MenuSub
@@ -289,14 +301,14 @@ export function ActionSub(props: {
             {props.label}
           </Label>
           <If when={value()}>
-            {(value) => (
+            {(inputValue) => (
               <Label
                 variant="small"
                 tone="muted"
                 lines={1}
                 style={{ flexShrink: 1 }}
               >
-                {value()}
+                {inputValue()}
               </Label>
             )}
           </If>

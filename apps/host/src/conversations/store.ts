@@ -20,14 +20,21 @@ import {
   type MessageKind,
   type MessageStatus,
   type MessageView,
-  type MemberStatus,
   type MemberView,
 } from "@yuki/client-contracts";
 import { bindParticipantSession } from "./participant-session";
 import type { AgentSnapshot } from "../agents";
 import type { DirectoryRecord, ProjectRecord } from "../projects";
-import { type Row, type Store, newId } from "../store";
-import { Refusal } from "../wire";
+import {
+  type Row,
+  type Store,
+  newId,
+  sqlText,
+  rowOf,
+  sqlNumber,
+  sqlLiteral,
+} from "@yuki/host-core/store";
+import { Refusal } from "@yuki/host-core/wire";
 import {
   clearsContext,
   describeConversation,
@@ -231,12 +238,14 @@ export class Conversations {
   }
 
   get(id: string): ConversationRecord | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE id = ? AND deleted_at IS NULL`,
       id,
     );
-    if (row === undefined) return undefined;
-    const links = this.#store.all<Row>(
+    if (row === undefined) {
+      return undefined;
+    }
+    const links = this.#store.all(
       "SELECT directory_id FROM effective_conversation_directory WHERE conversation_id = ? ORDER BY position",
       id,
     );
@@ -249,22 +258,25 @@ export class Conversations {
   /** A conversation; a refusal names what was asked for. */
   require(id: string): ConversationRecord {
     const record = this.get(id);
-    if (record === undefined)
+    if (record === undefined) {
       throw new Refusal("unknown_conversation", `no conversation is ${id}`, {
         id,
       });
+    }
     return record;
   }
 
   taskChatId(taskId: string): string | undefined {
-    return this.#store.value<string>(
+    return this.#store.readValue(
+      sqlText,
       "SELECT id FROM conversation WHERE task_id = ?",
       taskId,
     );
   }
 
   directOf(projectId: string, agentId: string): ConversationRecord | undefined {
-    const id = this.#store.value<string>(
+    const id = this.#store.readValue(
+      sqlText,
       `SELECT id FROM conversation WHERE project_id = ? AND direct_agent_id = ? AND ${LISTED_CHAT}`,
       projectId,
       agentId,
@@ -274,7 +286,8 @@ export class Conversations {
 
   /** The project's historical main chat, when it has one: no new one is made. */
   mainOf(projectId: string): ConversationRecord | undefined {
-    const id = this.#store.value<string>(
+    const id = this.#store.readValue(
+      sqlText,
       `SELECT id FROM conversation WHERE project_id = ? AND main = 1 AND ${LISTED_CHAT}`,
       projectId,
     );
@@ -286,7 +299,7 @@ export class Conversations {
     taskId: string,
     directoryId?: string,
   ): ConversationRecord[] {
-    const rows = this.#store.all<Row>(
+    const rows = this.#store.all(
       `SELECT ${CONVERSATION_COLUMNS} FROM conversation
         WHERE workspace_task_id = ? AND deleted_at IS NULL
         ORDER BY created_at, rowid`,
@@ -295,7 +308,7 @@ export class Conversations {
     const out: ConversationRecord[] = [];
     for (const row of rows) {
       const id = row.id as string;
-      const links = this.#store.all<Row>(
+      const links = this.#store.all(
         "SELECT directory_id FROM effective_conversation_directory WHERE conversation_id = ? ORDER BY position",
         id,
       );
@@ -304,7 +317,9 @@ export class Conversations {
         typeof row.workspace_directory_id === "string"
           ? row.workspace_directory_id
           : dirs[0];
-      if (directoryId !== undefined && boundDir !== directoryId) continue;
+      if (directoryId !== undefined && boundDir !== directoryId) {
+        continue;
+      }
       out.push(conversationOf(row, dirs));
     }
     return out;
@@ -312,14 +327,14 @@ export class Conversations {
 
   /** Every task-workspace free chat in the database (non-deleted). */
   allWorkspaceSessions(): ConversationRecord[] {
-    const rows = this.#store.all<Row>(
+    const rows = this.#store.all(
       `SELECT ${CONVERSATION_COLUMNS} FROM conversation
         WHERE workspace_task_id IS NOT NULL AND deleted_at IS NULL
         ORDER BY created_at, rowid`,
     );
     return rows.map((row) => {
       const id = row.id as string;
-      const links = this.#store.all<Row>(
+      const links = this.#store.all(
         "SELECT directory_id FROM effective_conversation_directory WHERE conversation_id = ? ORDER BY position",
         id,
       );
@@ -342,7 +357,7 @@ export class Conversations {
           : " AND archived = 0";
     const links = this.#directoriesOf(filter);
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE ${LISTED_CHAT}${filter} ORDER BY created_at`,
       )
       .map((row) => conversationOf(row, links.get(row.id as string) ?? []));
@@ -352,15 +367,16 @@ export class Conversations {
    * The two folded sidebar headings of an older client need counts, without reading any
    * preview. A chat is counted as one of several there when more than one agent took part in it.
    */
-  archiveCounts() {
+  archiveCounts(): { chat: number; group: number } {
     const counts = { chat: 0, group: 0 };
-    for (const row of this.#store.all<Row>(
+    for (const row of this.#store.all(
       `SELECT (SELECT count(*) FROM participant p WHERE p.conversation_id = c.id) >= 2 AS multi,
               count(*) AS total
        FROM conversation c WHERE ${LISTED_CHAT} AND archived = 1
        GROUP BY multi`,
-    ))
+    )) {
       counts[Number(row.multi) ? "group" : "chat"] = Number(row.total);
+    }
     return counts;
   }
 
@@ -370,7 +386,8 @@ export class Conversations {
   ): string[] {
     const selected = "ids" in selection;
     return this.#store
-      .all<{ id: string }>(
+      .readAll(
+        rowOf({ id: sqlText }),
         `UPDATE conversation SET deleted_at = ?
         WHERE ${LISTED_CHAT} AND archived = 1
           AND ${selected ? "id IN (SELECT value FROM json_each(?))" : "archived_at <= ?"}
@@ -387,14 +404,17 @@ export class Conversations {
   /** Every conversation's directories, in their order, from one read. */
   #directoriesOf(filter: string): Map<string, string[]> {
     const out = new Map<string, string[]>();
-    for (const link of this.#store.all<Row>(
+    for (const link of this.#store.all(
       `SELECT conversation_id, directory_id FROM effective_conversation_directory WHERE conversation_id IN (SELECT id FROM conversation WHERE ${LISTED_CHAT}${filter}) ORDER BY conversation_id, position`,
     )) {
       const id = link.conversation_id as string;
       const directoryId = link.directory_id as string;
       const known = out.get(id);
-      if (known === undefined) out.set(id, [directoryId]);
-      else known.push(directoryId);
+      if (known === undefined) {
+        out.set(id, [directoryId]);
+      } else {
+        known.push(directoryId);
+      }
     }
     return out;
   }
@@ -413,14 +433,14 @@ export class Conversations {
         "DELETE FROM conversation_directory WHERE conversation_id = ?",
         conversationId,
       );
-      directoryIds.forEach((directoryId, position) =>
+      directoryIds.forEach((directoryId, position) => {
         this.#store.run(
           "INSERT INTO conversation_directory (conversation_id, directory_id, position) VALUES (?, ?, ?)",
           conversationId,
           directoryId,
           position,
-        ),
-      );
+        );
+      });
     });
   }
 
@@ -467,16 +487,19 @@ export class Conversations {
 
   /** Persist an in-memory conversation draft (free, project, task-workspace, or fork) atomically. */
   insertDraft(chat: ConversationRecord, agents?: readonly string[]): void {
-    const members =
-      agents !== undefined
-        ? [...new Set(agents)]
-        : chat.stewardId
-          ? [chat.stewardId]
-          : chat.directAgentId
-            ? [chat.directAgentId]
-            : [];
-    if (chat.workspaceTaskId && members.length === 0)
+    const member =
+      chat.stewardId !== null && chat.stewardId !== ""
+        ? chat.stewardId
+        : chat.directAgentId;
+    const defaults = member !== undefined && member !== "" ? [member] : [];
+    const members = agents === undefined ? defaults : [...new Set(agents)];
+    if (
+      chat.workspaceTaskId !== undefined &&
+      chat.workspaceTaskId !== "" &&
+      members.length === 0
+    ) {
       throw new Refusal("no_workspace", "This workspace is unavailable");
+    }
     this.#insert(chat, members);
   }
 
@@ -522,35 +545,45 @@ export class Conversations {
   ): ConversationRecord {
     const project = deps.project;
     const directories =
-      input.directAgentId && project.mode !== "git"
+      input.directAgentId !== undefined &&
+      input.directAgentId !== "" &&
+      project.mode !== "git"
         ? project.directories
         : deps.directories;
     const known = [...new Set(input.agentIds)];
-    for (const id of known)
+    for (const id of known) {
       if (deps.agentOf(id) === undefined)
         throw new Refusal("unknown_agent", `no agent is ${id}`, { id });
+    }
     // A conversation nobody is in would be an empty room. A project's chats have no members to
     // need: whoever is addressed is recorded when the message is.
-    if (known.length === 0 && !deps.taskId && project.kind !== "project")
+    if (
+      known.length === 0 &&
+      (deps.taskId === undefined || deps.taskId === "") &&
+      project.kind !== "project"
+    ) {
       throw new Refusal(
         "no_members",
         "a conversation needs at least one member",
       );
+    }
     // An agent's own directory is its own: nobody else's sessions run there.
     if (
       project.kind === "agent_home" &&
       known.some((id) => id !== project.ownerAgentId)
-    )
+    ) {
       throw new Refusal(
         "not_your_home",
         "only the agent whose directory this is can be in a conversation here",
       );
+    }
     // Messages that name nobody go to the steward. One member is a bot, and its agent answers
     // whether a steward was named or not: a bot does not sit with no one to answer. Several may
     // name one of them, or none at all.
     const named = input.stewardId ?? null;
-    if (named !== null && !known.includes(named))
+    if (named !== null && !known.includes(named)) {
       throw new Refusal("steward_not_member", "the steward has to be a member");
+    }
     const stewardId = known.length === 1 ? (known[0] ?? null) : named;
     const given = input.name?.trim();
     // A conversation nobody named is called after the agent a direct chat is with — the same
@@ -581,8 +614,10 @@ export class Conversations {
     const record: ConversationRecord = {
       id: newId(),
       scope,
-      ...(deps.taskId ? { taskId: deps.taskId } : {}),
-      ...(deps.workspaceTaskId
+      ...(deps.taskId !== undefined && deps.taskId !== ""
+        ? { taskId: deps.taskId }
+        : {}),
+      ...(deps.workspaceTaskId !== undefined && deps.workspaceTaskId !== ""
         ? { workspaceTaskId: deps.workspaceTaskId }
         : {}),
       ...(workspaceDirectoryId !== undefined ? { workspaceDirectoryId } : {}),
@@ -598,7 +633,9 @@ export class Conversations {
       decided: "",
       stewardId,
       main: input.main === true,
-      ...(input.directAgentId ? { directAgentId: input.directAgentId } : {}),
+      ...(input.directAgentId !== undefined && input.directAgentId !== ""
+        ? { directAgentId: input.directAgentId }
+        : {}),
       // Every new project direct chat and task-workspace free chat owns its own context.
       ownContext:
         input.ownContext === true ||
@@ -634,7 +671,9 @@ export class Conversations {
         record.createdAt,
         record.updatedAt,
       );
-      for (const agentId of agents) this.#insertMember(record.id, agentId, now);
+      for (const agentId of agents) {
+        this.#insertMember(record.id, agentId, now);
+      }
       this.#store.run(
         "INSERT INTO conversation_project (conversation_id, project_id, position) VALUES (?, ?, 0)",
         record.id,
@@ -642,15 +681,20 @@ export class Conversations {
       );
       // Direct project chats follow `project_directory` via `effective_conversation_directory`;
       // task-workspace free chats bind via `workspace_directory_id` so they never block `projects.removeDirectory`.
-      if (record.directAgentId || record.workspaceTaskId) return;
-      record.directoryIds.forEach((directoryId, position) =>
+      if (
+        (record.directAgentId !== undefined && record.directAgentId !== "") ||
+        (record.workspaceTaskId !== undefined && record.workspaceTaskId !== "")
+      ) {
+        return;
+      }
+      record.directoryIds.forEach((directoryId, position) => {
         this.#store.run(
           "INSERT INTO conversation_directory (conversation_id, directory_id, position) VALUES (?, ?, ?)",
           record.id,
           directoryId,
           position,
-        ),
-      );
+        );
+      });
     });
   }
 
@@ -671,15 +715,17 @@ export class Conversations {
   ): ConversationRecord {
     const current = this.require(id);
     const name = change.name?.trim();
-    if (change.name !== undefined && name === "")
+    if (change.name !== undefined && name === "") {
       throw new Refusal("name_required", "a conversation needs a name");
+    }
     if (
       name === undefined &&
       change.goal === undefined &&
       change.decided === undefined &&
       change.archived === undefined
-    )
+    ) {
       return current;
+    }
     const now = this.#now();
     const archived = change.archived ?? current.archived;
     this.#store.run(
@@ -811,7 +857,7 @@ export class Conversations {
     agentId: string,
   ): ParticipantRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT p.conversation_id, p.agent_id, p.session_id, p.last_seq, p.invited_at
            FROM participant p
            JOIN conversation c ON c.id = p.conversation_id
@@ -827,7 +873,7 @@ export class Conversations {
     conversationId: string,
     agentId: string,
   ): ParticipantRecord | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       "SELECT conversation_id, agent_id, session_id, last_seq, invited_at FROM participant WHERE conversation_id = ? AND agent_id = ?",
       conversationId,
       agentId,
@@ -837,7 +883,7 @@ export class Conversations {
 
   participants(conversationId: string): ParticipantRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         // In the order they joined; two that joined in one instant keep the order they were written in.
         "SELECT conversation_id, agent_id, session_id, last_seq, invited_at FROM participant WHERE conversation_id = ? ORDER BY invited_at, rowid",
         conversationId,
@@ -849,7 +895,7 @@ export class Conversations {
   participantsByConversation(
     ids: readonly string[],
   ): Map<string, ParticipantRecord[]> {
-    const rows = this.#store.all<Row>(
+    const rows = this.#store.all(
       `SELECT conversation_id, agent_id, session_id, last_seq, invited_at FROM participant
        WHERE conversation_id IN (SELECT value FROM json_each(?))
        ORDER BY conversation_id, invited_at, rowid`,
@@ -899,26 +945,31 @@ export class Conversations {
   ): ParticipantRecord[] {
     const conversation = this.require(conversationId);
     const known = [...new Set(agentIds)];
-    if (known.length === 0) return this.participants(conversationId);
-    for (const id of known)
+    if (known.length === 0) {
+      return this.participants(conversationId);
+    }
+    for (const id of known) {
       if (deps.agentOf(id) === undefined)
         throw new Refusal("unknown_agent", `no agent is ${id}`, { id });
+    }
     if (
       deps.project.kind === "agent_home" &&
       known.some((id) => id !== deps.project.ownerAgentId)
-    )
+    ) {
       throw new Refusal(
         "not_your_home",
         "only the agent whose directory this is can be in a conversation here",
       );
+    }
     const present = this.participants(conversationId);
     const joining = known.filter(
       (id) => !present.some((member) => member.agentId === id),
     );
     const now = this.#now();
     this.#store.transaction(() => {
-      for (const agentId of joining)
+      for (const agentId of joining) {
         this.#insertMember(conversation.id, agentId, now);
+      }
       this.#store.run(
         "UPDATE conversation SET updated_at = ? WHERE id = ?",
         now,
@@ -932,8 +983,9 @@ export class Conversations {
   remove(conversationId: string, agentId: string): boolean {
     const conversation = this.require(conversationId);
     const present = this.participants(conversationId);
-    if (present.length === 1 && present[0]?.agentId === agentId)
+    if (present.length === 1 && present[0]?.agentId === agentId) {
       throw new Refusal("one_agent", "a chat keeps its last member");
+    }
     const now = this.#now();
     return this.#store.transaction(() => {
       const { changes } = this.#store.run(
@@ -978,12 +1030,13 @@ export class Conversations {
     const conversation = this.require(conversationId);
     const members = this.participants(conversationId);
     if (members.length > 1) {
-      if (agentId !== null && !members.some((one) => one.agentId === agentId))
+      if (agentId !== null && !members.some((one) => one.agentId === agentId)) {
         throw new Refusal(
           "steward_not_member",
           "the steward has to be a member",
           { agentId },
         );
+      }
       this.#store.run(
         "UPDATE conversation SET steward_id = ?, updated_at = ? WHERE id = ?",
         agentId,
@@ -995,23 +1048,27 @@ export class Conversations {
     // A bot: one agent answers, so its seat is never cleared. One already empty (its steward
     // left) stays as it is, and its member answers all the same.
     if (agentId === null) {
-      if (conversation.stewardId === null) return conversation;
+      if (conversation.stewardId === null) {
+        return conversation;
+      }
       throw new Refusal(
         "steward_required",
         "a bot answers as its one agent; there is nobody else to name",
       );
     }
     if (this.participant(conversationId, agentId) === undefined) {
-      if (swap === undefined)
+      if (swap === undefined) {
         throw new Refusal(
           "steward_not_member",
           "the steward has to be a member",
           { agentId },
         );
-      if (swap.agentOf(agentId) === undefined)
+      }
+      if (swap.agentOf(agentId) === undefined) {
         throw new Refusal("unknown_agent", `no agent is ${agentId}`, {
           id: agentId,
         });
+      }
       const migrateHome =
         swap.project.kind === "agent_home" &&
         agentId !== swap.project.ownerAgentId &&
@@ -1024,11 +1081,12 @@ export class Conversations {
         swap.project.kind === "agent_home" &&
         agentId !== swap.project.ownerAgentId &&
         migrateHome === undefined
-      )
+      ) {
         throw new Refusal(
           "not_your_home",
           "only the agent whose directory this is can be in a conversation here",
         );
+      }
       const now = this.#now();
       this.#store.transaction(() => {
         this.#store.run(
@@ -1039,7 +1097,7 @@ export class Conversations {
         if (migrateHome !== undefined) {
           // The chat moves to the incoming agent's own directory: its project, and that one
           // directory as what it works in.
-          const home = this.#store.get<Row>(
+          const home = this.#store.get(
             `SELECT directory_id FROM project_directory WHERE project_id = ? ORDER BY position LIMIT 1`,
             migrateHome.id,
           );
@@ -1056,12 +1114,13 @@ export class Conversations {
             conversation.id,
             migrateHome.id,
           );
-          if (home !== undefined)
+          if (home !== undefined) {
             this.#store.run(
               "INSERT INTO conversation_directory (conversation_id, directory_id, position) VALUES (?, ?, 0)",
               conversation.id,
               home.directory_id as string,
             );
+          }
           this.#store.run(
             "UPDATE conversation SET project_id = ?, steward_id = ?, updated_at = ? WHERE id = ?",
             migrateHome.id,
@@ -1179,7 +1238,7 @@ export class Timeline {
   }
 
   get(id: string): MessageRecord | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${MESSAGE_COLUMNS} FROM message WHERE id = ?`,
       id,
     );
@@ -1189,7 +1248,7 @@ export class Timeline {
   /** Everything past `seq` in a conversation, oldest first. */
   after(conversationId: string, seq: number): MessageRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${MESSAGE_COLUMNS} FROM message WHERE conversation_id = ? AND seq > ? ORDER BY seq`,
         conversationId,
         seq,
@@ -1283,15 +1342,21 @@ export class Timeline {
         now,
         input.conversationId,
       );
-      if (moved.changes === 0)
+      if (moved.changes === 0) {
         throw new Refusal(
           "unknown_conversation",
           `no conversation is ${input.conversationId}`,
         );
-      record.seq = this.#store.value<number>(
+      }
+      const seq = this.#store.readValue(
+        sqlNumber,
         "SELECT last_seq FROM conversation WHERE id = ?",
         input.conversationId,
-      )!;
+      );
+      if (seq === undefined) {
+        throw new Error("Missing conversation after advancing its sequence");
+      }
+      record.seq = seq;
       this.#store.run(
         "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
         record.id,
@@ -1394,7 +1459,8 @@ export class Timeline {
   /** The largest `seq` strictly before `beforeSeq` in a conversation, or 0 when none exists. */
   previousSeq(conversationId: string, beforeSeq: number): number {
     return (
-      this.#store.value<number>(
+      this.#store.readValue(
+        sqlNumber,
         "SELECT COALESCE(MAX(seq), 0) FROM message WHERE conversation_id = ? AND seq < ?",
         conversationId,
         beforeSeq,
@@ -1405,10 +1471,13 @@ export class Timeline {
   /** This row and its replies are the conversation's tail, so nothing later would be lost with them. */
   coversTail(id: string): boolean {
     const message = this.get(id);
-    if (message === undefined) return false;
+    if (message === undefined) {
+      return false;
+    }
     const replies = this.repliesTo(id);
     const top = Math.max(message.seq, ...replies.map((reply) => reply.seq));
-    const last = this.#store.value<number>(
+    const last = this.#store.readValue(
+      sqlNumber,
       "SELECT last_seq FROM conversation WHERE id = ?",
       message.conversationId,
     );
@@ -1421,8 +1490,12 @@ export class Timeline {
    */
   dropTail(id: string): boolean {
     const message = this.get(id);
-    if (message === undefined) return false;
-    if (!this.coversTail(id)) return false;
+    if (message === undefined) {
+      return false;
+    }
+    if (!this.coversTail(id)) {
+      return false;
+    }
     this.deleteAfter(
       message.conversationId,
       this.previousSeq(message.conversationId, message.seq),
@@ -1438,9 +1511,12 @@ export class Timeline {
         conversationId,
         id,
       );
-      if (changes === 0) return false;
+      if (changes === 0) {
+        return false;
+      }
       const top =
-        this.#store.value<number>(
+        this.#store.readValue(
+          sqlNumber,
           "SELECT COALESCE(MAX(seq), 0) FROM message WHERE conversation_id = ?",
           conversationId,
         ) ?? 0;
@@ -1511,7 +1587,9 @@ export class Timeline {
     },
   ): void {
     const current = this.get(id);
-    if (current === undefined) return;
+    if (current === undefined) {
+      return;
+    }
     this.#store.run(
       `UPDATE message SET status = ?, text = ?, thinking = ?, data = ?, revision = revision + 1, updated_at = ?
         WHERE id = ? AND status IN ${IN_FLIGHT_SQL}`,
@@ -1528,12 +1606,12 @@ export class Timeline {
   active(conversationId?: string): MessageRecord[] {
     return conversationId === undefined
       ? this.#store
-          .all<Row>(
+          .all(
             `SELECT ${MESSAGE_COLUMNS} FROM message WHERE status IN ${IN_FLIGHT_SQL} ORDER BY created_at`,
           )
           .map(messageOfRow)
       : this.#store
-          .all<Row>(
+          .all(
             `SELECT ${MESSAGE_COLUMNS} FROM message WHERE conversation_id = ? AND status IN ${IN_FLIGHT_SQL} ORDER BY created_at`,
             conversationId,
           )
@@ -1542,8 +1620,9 @@ export class Timeline {
 
   /** Whether any message in `conversationId` cites `artifactId` in `data.artifactRefs`. */
   hasArtifactCitation(conversationId: string, artifactId: string): boolean {
-    const escaped = artifactId.replace(/[\\%_]/g, "\\$&");
-    const rows = this.#store.all<{ data: string }>(
+    const escaped = artifactId.replaceAll(/[\\%_]/gu, String.raw`\$&`);
+    const rows = this.#store.readAll(
+      rowOf({ data: sqlText }),
       `SELECT data FROM message
         WHERE conversation_id = ?
           AND data LIKE '%"artifactRefs"%'
@@ -1571,7 +1650,7 @@ export class Timeline {
   /** The replies a row woke. */
   repliesTo(messageId: string): MessageRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${MESSAGE_COLUMNS} FROM message WHERE reply_to_id = ? ORDER BY seq`,
         messageId,
       )
@@ -1580,7 +1659,7 @@ export class Timeline {
 
   /** The first thing the user said in a conversation: what a chat is named after, when they spoke. */
   firstUserMessage(conversationId: string): MessageRecord | undefined {
-    const row = this.#store.get<Row>(
+    const row = this.#store.get(
       `SELECT ${MESSAGE_COLUMNS} FROM message WHERE conversation_id = ? AND author = 'user' ORDER BY seq LIMIT 1`,
       conversationId,
     );
@@ -1598,7 +1677,7 @@ export class Timeline {
     after = 0,
   ): MessageRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${MESSAGE_COLUMNS} FROM message WHERE conversation_id = ? AND seq <= ? AND seq > ? ORDER BY seq DESC LIMIT ?`,
         conversationId,
         seq,
@@ -1618,7 +1697,7 @@ export class Timeline {
     agentId: string,
   ): MessageRecord | undefined {
     return this.#store
-      .all<Row>(
+      .all(
         `SELECT ${MESSAGE_COLUMNS} FROM message
           WHERE conversation_id = ? AND kind = 'system' AND ${CONTEXT_CLEARED_SQL}
           ORDER BY seq`,
@@ -1632,7 +1711,8 @@ export class Timeline {
   /** How many agent-to-agent wakes descend from a user row: what one message may start is capped. */
   countWakes(conversationId: string, rootMessageId: string): number {
     return (
-      this.#store.value<number>(
+      this.#store.readValue(
+        sqlNumber,
         `SELECT COUNT(*) FROM message WHERE conversation_id = ? AND root_message_id = ? AND author = 'agent' AND ${MENTION_WAKE_SQL}`,
         conversationId,
         rootMessageId,
@@ -1692,12 +1772,19 @@ export class Timeline {
   /** Status needs neither the body nor the tool data of an in-flight reply. */
   memberActivities(ids: readonly string[]): Map<string, MemberActivity> {
     const activities = new Map<string, MemberActivity>();
-    const rows = this.#store.all<{
-      id: string;
-      conversation_id: string;
-      agent_id: string;
-      status: MemberStatus;
-    }>(
+    const rows = this.#store.readAll(
+      rowOf({
+        id: sqlText,
+        conversation_id: sqlText,
+        agent_id: sqlText,
+        status: sqlLiteral(
+          "idle",
+          "queued",
+          "working",
+          "waiting_for_input",
+          "stopping",
+        ),
+      }),
       `SELECT id, conversation_id, agent_id, status FROM message
        WHERE status IN ${IN_FLIGHT_SQL} AND agent_id IS NOT NULL
          AND conversation_id IN (SELECT value FROM json_each(?))
@@ -1734,14 +1821,17 @@ export class Timeline {
   agentStatuses(): Map<string, "working" | "waiting_for_input"> {
     const statuses = new Map<string, "working" | "waiting_for_input">();
     for (const row of this.active()) {
-      if (row.agentId === null) continue;
-      if (row.status === "waiting_for_input")
+      if (row.agentId === null) {
+        continue;
+      }
+      if (row.status === "waiting_for_input") {
         statuses.set(row.agentId, "waiting_for_input");
-      else if (
+      } else if (
         (row.status === "working" || row.status === "stopping") &&
         !statuses.has(row.agentId)
-      )
+      ) {
         statuses.set(row.agentId, "working");
+      }
     }
     return statuses;
   }
@@ -1759,7 +1849,9 @@ export class Timeline {
     const touched = new Set<string>();
     this.#store.transaction(() => {
       for (const row of this.active()) {
-        if (recoverable(row)) continue;
+        if (recoverable(row)) {
+          continue;
+        }
         const stopped = row.status === "stopping";
         this.#store.run(
           "UPDATE message SET status = ?, text = ?, data = ?, revision = revision + 1, updated_at = ? WHERE id = ?",

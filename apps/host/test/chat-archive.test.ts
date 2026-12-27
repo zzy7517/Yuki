@@ -1,10 +1,11 @@
+import { expectPresent } from "../../../test/expect-present";
 import type { ConversationSummary } from "@yuki/client-contracts";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 import { Conversations } from "../src/conversations/store";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 import { section } from "./client";
 import { projectRows } from "./project-rows";
 import { CLAUDE, refused, registryOf, World } from "./world";
@@ -39,10 +40,12 @@ it("hides selected archives in Yuki, keeps their data and opens a fresh project 
       text: "Keep this message",
       attachments: [file.id],
     });
-    await world.settled(id, replies[0]!.id, "done");
+    await world.settled(id, expectPresent(replies[0]).id, "done");
     const sessionId = await world.session(id, agent.id);
     await world.follow("archivedConversations");
-    for (const chat of [id, other, restored]) await archive(world, chat);
+    for (const chat of [id, other, restored]) {
+      await archive(world, chat);
+    }
     await archive(world, restored, false);
     expect(archived(world)).toContain(id);
     expect(await remove(world, id, restored, id, "unknown")).toEqual({
@@ -71,7 +74,7 @@ it("hides selected archives in Yuki, keeps their data and opens a fresh project 
     expect(engine.timeline.get(message.id)).toEqual(message);
     const kept = await attachments.read(file.id);
     expect(kept?.attachment).toEqual(file);
-    expect(await readFile(kept!.path)).toEqual(bytes);
+    expect(await readFile(expectPresent(kept).path)).toEqual(bytes);
     expect(engine.conversations.participant(id, agent.id)?.sessionId).toBe(
       sessionId,
     );
@@ -152,8 +155,8 @@ it("starts old archives at upgrade, includes task-workspace free chats in retent
     applyMigrations(db, migrations);
     const store = new Store(db);
     const chats = new Conversations(store);
-    const start = chats.require("old").archivedAt!;
-    const tmpStart = chats.require("tmp").archivedAt!;
+    const start = expectPresent(chats.require("old").archivedAt);
+    const tmpStart = expectPresent(chats.require("tmp").archivedAt);
     expect(start).toBeGreaterThan(1);
     expect(tmpStart).toBeGreaterThan(1);
     expect(

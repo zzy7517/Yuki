@@ -2,6 +2,7 @@
  * What the port answers that is not the socket: a built web client, served at every path of the
  * app, as the browser can take it, and nothing from outside its directory.
  */
+import { expectPresent } from "../../../test/expect-present";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -48,9 +49,9 @@ async function answer(
   body: string;
   headers: Headers;
 }> {
-  const response = (await site(
-    new Request(`http://127.0.0.1:8788${path}`, init),
-  ))!;
+  const response = expectPresent(
+    await site(new Request(`http://127.0.0.1:8788${path}`, init)),
+  );
   return {
     status: response.status,
     type: response.headers.get("content-type"),
@@ -154,12 +155,11 @@ describe("a built web client on the port", () => {
       expect(
         (await answer(served, "/assets/theme.css", takes("br"))).body,
       ).toBe("body{}");
-      const head = (await served(
-        new Request(`http://127.0.0.1:8788${app}`, {
-          method: "HEAD",
-          ...takes("br"),
-        }),
-      ))!;
+      const request = new Request(`http://127.0.0.1:8788${app}`, {
+        method: "HEAD",
+        ...takes("br"),
+      });
+      const head = expectPresent(await served(request));
       expect(head.headers.get("content-encoding")).toBe("br");
       expect(await head.text()).toBe("");
     } finally {
@@ -178,22 +178,25 @@ describe("a built web client on the port", () => {
         "/app.70e0c8c17b.js",
         "/browser.de8aa0f5a1/address.js",
         "/assets/fonts/Inter.693b77d4f3.woff2",
-      ])
+      ]) {
         expect(
           (await answer(served, path)).headers.get("cache-control"),
           path,
         ).toBe(kept);
+      }
       // The page and the manifest are asked about every time: nothing is an hour stale. The host
       // says when the copy a browser holds is still the one on disk, and sends nothing then.
       const page = await answer(served, "/");
       expect(page.headers.get("cache-control")).toBe("no-cache");
-      const etag = page.headers.get("etag")!;
-      expect(etag).toMatch(/^"\d+-\d+"$/);
-      const again = (await served(
-        new Request("http://127.0.0.1:8788/", {
-          headers: { "if-none-match": etag },
-        }),
-      ))!;
+      const etag = expectPresent(page.headers.get("etag"));
+      expect(etag).toMatch(/^"\d+-\d+"$/u);
+      const again = expectPresent(
+        await served(
+          new Request("http://127.0.0.1:8788/", {
+            headers: { "if-none-match": etag },
+          }),
+        ),
+      );
       expect(again.status).toBe(304);
       expect(await again.text()).toBe("");
       expect(
@@ -209,11 +212,12 @@ describe("a built web client on the port", () => {
       ).toBe("no-cache");
       // The page is asked about every time at every route of the app, whatever the route is named:
       // a route whose name looks like a hash is still the page, which a new build rewrites.
-      for (const path of ["/conversations/abc", "/conversations/0123456789"])
+      for (const path of ["/conversations/abc", "/conversations/0123456789"]) {
         expect(
           (await answer(served, path)).headers.get("cache-control"),
           path,
         ).toBe("no-cache");
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -233,8 +237,9 @@ describe("a built web client on the port", () => {
         "/..%2fsecret.txt",
         "/%2e%2e/secret.txt",
         "/assets/..%2f..%2fsecret.txt",
-      ])
+      ]) {
         expect([403, 404], path).toContain((await answer(served, path)).status);
+      }
       // Only reads are answered: the port says not found to the rest.
       expect(
         await served(new Request("http://127.0.0.1:8788/", { method: "POST" })),

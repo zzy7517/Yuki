@@ -1,8 +1,3 @@
-import type {
-  SshCredentialPrompt,
-  SshHostResults,
-} from "@yuki/client-contracts";
-import { effect, signal, View } from "nsh";
 import {
   Button,
   colors,
@@ -12,8 +7,17 @@ import {
   Label,
   Modal,
   row,
-} from "../../../components";
-import { control, icon, space, weight } from "../../../components/tokens";
+  control,
+  icon,
+  space,
+  weight,
+} from "../../../ui";
+import type {
+  SshCredentialPrompt,
+  SshHostResults,
+} from "@yuki/client-contracts";
+import { effect, signal, View, type JSX } from "nsh";
+
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import {
@@ -69,22 +73,22 @@ function confirmLabel(kind: SshCredentialPrompt["kind"]): string {
  * the server asked. It has no close of its own: the word is sent, or it is declined, which
  * ends that attempt as a refused sign-in. Drawn once, over everything.
  */
-export function SshPromptDialog(props: { phone: boolean }) {
+export function SshPromptDialog(props: { phone: boolean }): JSX.Element {
   const host = useHost();
   const c = colors();
   const prompt = useSshPrompt();
   const sshHosts = useSshHosts();
-  const phone = () => props.phone;
+  const phone = (): boolean => props.phone;
   const value = signal("");
   const busy = signal(false);
-  const failure = signal<string | undefined>(undefined);
+  const failure = signal<string | undefined>();
   /** The prompt answered already, until the host takes it away. */
-  const answered = signal<string | undefined>(undefined);
-  const shown = () => {
+  const answered = signal<string | undefined>();
+  const shown = (): SshCredentialPrompt | undefined => {
     const now = prompt();
     return now && now.id !== answered() ? now : undefined;
   };
-  const name = () =>
+  const name = (): string =>
     sshHosts().find((one) => one.id === prompt()?.hostId)?.name ??
     prompt()?.detail ??
     "";
@@ -100,12 +104,17 @@ export function SshPromptDialog(props: { phone: boolean }) {
    * sent empty (the host would take an empty word for declining, and the sign-in would fail),
    * while a question's answer may be empty (orca's rule).
    */
-  const waiting = () => value() === "" && prompt()?.kind !== "verification";
+  const waiting = (): boolean =>
+    value() === "" && prompt()?.kind !== "verification";
   /** The answer: the word itself, or nothing for declining it. */
-  async function submit(word: string | null) {
+  async function submit(word: string | null): Promise<void> {
     const now = prompt();
-    if (!now || busy() || !host.can("sshHosts.submit")) return;
-    if (word !== null && waiting()) return;
+    if (!now || busy() || !host.can("sshHosts.submit")) {
+      return;
+    }
+    if (word !== null && waiting()) {
+      return;
+    }
     busy.set(true);
     failure.set(undefined);
     try {
@@ -121,7 +130,7 @@ export function SshPromptDialog(props: { phone: boolean }) {
     }
   }
   type Asked = () => SshCredentialPrompt;
-  const body = (asked: Asked) => (
+  const body = (asked: Asked): JSX.Element => (
     <>
       <Label variant="small" tone="muted">
         {uiText(lineKey[asked().kind], { host: name() })}
@@ -153,7 +162,7 @@ export function SshPromptDialog(props: { phone: boolean }) {
       </If>
     </>
   );
-  const title = (asked: Asked) => (
+  const title = (asked: Asked): JSX.Element => (
     <View style={{ ...row, gap: space[8] }}>
       <Icon name="key" size={icon.md} tone="muted" />
       <Label weight={weight.strong} style={{ flex: 1 }}>
@@ -161,7 +170,7 @@ export function SshPromptDialog(props: { phone: boolean }) {
       </Label>
     </View>
   );
-  const buttons = (asked: Asked, size: number) => (
+  const buttons = (asked: Asked, size: number): JSX.Element => (
     <>
       <Button
         label={uiText("cancel")}

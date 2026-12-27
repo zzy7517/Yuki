@@ -93,7 +93,7 @@ class UnknownOpError extends Error {
   }
 }
 
-const NAME_PATTERN = /^[a-z0-9][\w.-]*$/i;
+const NAME_PATTERN = /^[a-z0-9][\w.-]*$/iu;
 
 export function createTargetRegistry(): TargetRegistry {
   const actions = new Map<
@@ -105,13 +105,16 @@ export function createTargetRegistry(): TargetRegistry {
   const key = (target: string, action: string): string =>
     `${target}\0${action}`;
   const claim = (target: string, action: string): string => {
-    if (!NAME_PATTERN.test(target))
+    if (!NAME_PATTERN.test(target)) {
       throw new Error(`invalid target name: ${JSON.stringify(target)}`);
-    if (!NAME_PATTERN.test(action))
+    }
+    if (!NAME_PATTERN.test(action)) {
       throw new Error(`invalid action name: ${JSON.stringify(action)}`);
+    }
     const name = key(target, action);
-    if (actions.has(name))
+    if (actions.has(name)) {
       throw new Error(`op already registered: ${target}.${action}`);
+    }
     return name;
   };
 
@@ -120,18 +123,24 @@ export function createTargetRegistry(): TargetRegistry {
       const name = claim(target, action);
       actions.set(name, { target, action, handler, meta });
       return () => {
-        if (actions.get(name)?.handler === handler) actions.delete(name);
+        if (actions.get(name)?.handler === handler) {
+          actions.delete(name);
+        }
       };
     },
 
     state(target, projector): () => void {
-      if (!NAME_PATTERN.test(target))
+      if (!NAME_PATTERN.test(target)) {
         throw new Error(`invalid target name: ${JSON.stringify(target)}`);
-      if (states.has(target))
+      }
+      if (states.has(target)) {
         throw new Error(`state already registered: ${target}`);
+      }
       states.set(target, projector);
       return () => {
-        if (states.get(target) === projector) states.delete(target);
+        if (states.get(target) === projector) {
+          states.delete(target);
+        }
       };
     },
 
@@ -149,8 +158,9 @@ export function createTargetRegistry(): TargetRegistry {
 
     async dispatch(call, context): Promise<DispatchOutcome> {
       const entry = actions.get(key(call.target, call.action));
-      if (entry === undefined)
+      if (entry === undefined) {
         throw new UnknownOpError(call.target, call.action);
+      }
       return (await entry.handler(call, context)) ?? {};
     },
 

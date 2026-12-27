@@ -133,7 +133,7 @@ dprint 和 `client:lint` 仍在。
 
 ### 客户端能力：有唯一入口，有守卫
 
-生产代码里，[Wire](../packages/client-contracts/src/wire.ts) 从主机的 `hello.ops` 初始化操作名单，并只在握手完成后接受同一主机发布的完整 `ops` 更新。`apps/client/src` 只读 `state.ops` / `host.can`。`apps/host/test/architecture-boundaries.test.ts` 扫 `apps/client/src`，出现赋给 `ops` 的数组字面量就失败。测试夹具在 `apps/client/test`，不在扫描范围内。
+生产代码里，[Wire](../packages/client-transport/src/index.ts) 从主机的 `hello.ops` 初始化操作名单，并只在握手完成后接受同一主机发布的完整 `ops` 更新。`apps/client/src` 只读 `state.ops` / `host.can`。`apps/host/test/architecture-boundaries.test.ts` 扫 `apps/client/src`，出现赋给 `ops` 的数组字面量就失败。测试夹具在 `apps/client/test`，不在扫描范围内。
 
 ## 不在这套门禁里的
 

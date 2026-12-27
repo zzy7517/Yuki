@@ -1,6 +1,8 @@
 /*
  * Agent MCP schedule tools (`list_schedules` + `manage_schedule`) backed directly by `HostSchedules`.
  */
+import { scheduleGuardReply } from "./schedule-guard-fixture";
+import { expectPresent } from "../../../test/expect-present";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +15,7 @@ import { Conversations, Timeline } from "../src/conversations/store";
 import { Engine } from "../src/conversations/engine";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { Machines } from "../src/machines";
-import { createWire } from "../src/pipe/wire-service";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
 import { Projects } from "../src/projects";
 import { RuntimeBindings } from "../src/runtime-bindings";
 import { HostSchedules, type LocalScheduleRunner } from "../src/schedules";
@@ -22,8 +24,7 @@ import {
   type ScheduleGuardrailLimits,
 } from "../src/schedules/tools";
 import { Settings } from "../src/settings";
-import { SshHosts } from "../src/ssh/hosts";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 import { TaskInbox } from "../src/tasks/inbox";
 import {
   GLOBAL_LEADER_SURVEY_TOOLS,
@@ -33,8 +34,9 @@ import { projectsLedBy } from "../src/tasks/standing";
 
 const dirs: string[] = [];
 afterEach(() => {
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 const SIGNAL = { signal: new AbortController().signal };
@@ -44,10 +46,12 @@ async function call(
   name: string,
   input: Record<string, unknown> = {},
 ): Promise<{ text: string; isError: boolean }> {
-  const result: HostToolResult = await tools
-    .find((t) => t.name === name)!
-    .handler(input, SIGNAL);
-  if (typeof result === "string") return { text: result, isError: false };
+  const result: HostToolResult = await expectPresent(
+    tools.find((t) => t.name === name),
+  ).handler(input, SIGNAL);
+  if (typeof result === "string") {
+    return { text: result, isError: false };
+  }
   return {
     text: result.content
       .map((p) => (p.type === "text" ? p.text : ""))
@@ -56,7 +60,8 @@ async function call(
   };
 }
 
-const idOf = (text: string) => /\(id:\s*([^)]+)\)/.exec(text)![1]!.trim();
+const idOf = (text: string) =>
+  expectPresent(expectPresent(/\(id:\s*([^)]+)\)/u.exec(text))[1]).trim();
 
 function setup(opts?: {
   runner?: LocalScheduleRunner | null;
@@ -122,10 +127,41 @@ function setup(opts?: {
     })) as never,
     () => undefined,
   );
-  const inbox = new TaskInbox(store, now, () => wire.pushNow("inbox"));
+  const inbox = new TaskInbox(store, now, () => {
+    wire.pushNow("inbox");
+  });
 
   const sshRequests: string[] = [];
   let sshConnected = opts?.sshOnline ?? false;
+  const program = {
+    hello: {
+      capabilities: [
+        "schedules.bind",
+        "schedules.guard",
+        "schedules.sync",
+        "schedules.upsert",
+        "schedules.delete",
+        "schedules.runNow",
+        "schedules.pullRuns",
+      ],
+    },
+    request: async (method: string, params: Record<string, unknown>) => {
+      sshRequests.push(method);
+      if (method === "schedules.bind") {
+        return { bound: true, endpoint: "prod" };
+      }
+      if (method === "schedules.sync" && Array.isArray(params.schedules)) {
+        return { synced: params.schedules.length };
+      }
+      if (method === "schedules.guard") {
+        sshRequests.push(`guard.${String(params.phase)}`);
+        return scheduleGuardReply(params);
+      }
+      return method === "schedules.pullRuns"
+        ? { runs: [], schedules: [] }
+        : { synced: true, deleted: true };
+    },
+  };
   const fakeSsh = {
     list: () => [{ machineId: sshMachineId, label: "prod-box", host: "prod" }],
     byMachine: (id: string) =>
@@ -133,28 +169,10 @@ function setup(opts?: {
         ? { machineId: sshMachineId, label: "prod-box", host: "prod" }
         : undefined,
     program: (id: string) =>
-      id === sshMachineId && sshConnected
-        ? {
-            hello: {
-              capabilities: [
-                "schedules.sync",
-                "schedules.upsert",
-                "schedules.delete",
-                "schedules.runNow",
-                "schedules.pullRuns",
-              ],
-            },
-            request: async (method: string) => {
-              sshRequests.push(method);
-              return method === "schedules.pullRuns"
-                ? { runs: [], schedules: [] }
-                : { synced: true, deleted: true };
-            },
-          }
-        : null,
+      id === sshMachineId && sshConnected ? program : null,
     onChange: () => () => undefined,
     watch: () => () => undefined,
-  } as unknown as SshHosts;
+  };
 
   const engine = new Engine({
     store,
@@ -209,27 +227,27 @@ function setup(opts?: {
   const alphaChat = engine.conversations.create(
     {
       name: "Alpha Chat",
-      directoryIds: [alpha.primary!.id],
+      directoryIds: [expectPresent(alpha.primary).id],
       agentIds: [ada.id],
       stewardId: ada.id,
     },
     {
       project: alpha,
-      directories: [alpha.primary!],
+      directories: [expectPresent(alpha.primary)],
       agentOf: (id) => agents.get(id),
     },
   );
-  const leaderHome = projects.homeOf(leader.id)!;
+  const leaderHome = expectPresent(projects.homeOf(leader.id));
   const leaderChat = engine.conversations.create(
     {
       name: "Global Leader",
-      directoryIds: [leaderHome.primary!.id],
+      directoryIds: [expectPresent(leaderHome.primary).id],
       agentIds: [leader.id],
       stewardId: leader.id,
     },
     {
       project: leaderHome,
-      directories: [leaderHome.primary!],
+      directories: [expectPresent(leaderHome.primary)],
       agentOf: (id) => agents.get(id),
     },
   );
@@ -380,13 +398,13 @@ describe("agent MCP schedule tools (list_schedules + manage_schedule)", () => {
       expect(
         (await call(tools, "manage_schedule", { action: "pause", id })).isError,
       ).toBe(false);
-      expect(h.schedules.getView(id)!.status).toBe("paused");
+      expect(expectPresent(h.schedules.getView(id)).status).toBe("paused");
 
       expect(
         (await call(tools, "manage_schedule", { action: "resume", id }))
           .isError,
       ).toBe(false);
-      expect(h.schedules.getView(id)!.status).toBe("active");
+      expect(expectPresent(h.schedules.getView(id)).status).toBe("active");
 
       expect(
         (await call(tools, "manage_schedule", { action: "delete", id }))
@@ -420,6 +438,11 @@ describe("agent MCP schedule tools (list_schedules + manage_schedule)", () => {
         remoteSyncedAt: null,
       });
 
+      for (const action of ["pause", "delete"]) {
+        const refused = await call(tools, "manage_schedule", { action, id });
+        expect(refused.isError).toBe(true);
+        expect(h.schedules.getView(id)?.status).toBe("active");
+      }
       h.setSsh(true);
       expect(
         (
@@ -435,7 +458,8 @@ describe("agent MCP schedule tools (list_schedules + manage_schedule)", () => {
         (await call(tools, "manage_schedule", { action: "delete", id }))
           .isError,
       ).toBe(false);
-      expect(h.sshRequests).toContain("schedules.delete");
+      expect(h.sshRequests).toContain("guard.apply");
+      expect(h.schedules.getView(id)).toBeUndefined();
     } finally {
       h.close();
     }
@@ -509,7 +533,9 @@ describe("agent MCP schedule tools (list_schedules + manage_schedule)", () => {
       });
       expect(resumed.isError).toBe(true);
       expect(resumed.text).toContain("5-minute minimum");
-      expect(h.schedules.getView(humanFast.id)!.status).toBe("paused");
+      expect(expectPresent(h.schedules.getView(humanFast.id)).status).toBe(
+        "paused",
+      );
     } finally {
       h.close();
     }
@@ -756,8 +782,8 @@ describe("agent MCP schedule tools (list_schedules + manage_schedule)", () => {
         name: "No MCP",
         prompt: "Check",
         projectId: h.alpha.id,
-        directoryId: h.alpha.primary!.id,
-        machineId: h.alpha.machineId!,
+        directoryId: expectPresent(h.alpha.primary).id,
+        machineId: expectPresent(h.alpha.machineId),
         agentId: h.ada.id,
         runtimeId: "claude",
         model: null,
@@ -779,8 +805,10 @@ describe("agent MCP schedule tools (list_schedules + manage_schedule)", () => {
       h.schedules.tick(due);
       await h.schedules.waitForIdle();
       expect(captured).toHaveLength(1);
-      expect(captured[0]!.mcpServers).toBeUndefined();
-      expect(h.schedules.store.listRuns(rec.id)[0]!.status).toBe("succeeded");
+      expect(expectPresent(captured[0]).mcpServers).toBeUndefined();
+      expect(expectPresent(h.schedules.store.listRuns(rec.id)[0]).status).toBe(
+        "succeeded",
+      );
     } finally {
       h.close();
     }

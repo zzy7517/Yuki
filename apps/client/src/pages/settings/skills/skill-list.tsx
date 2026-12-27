@@ -11,13 +11,12 @@ import type {
   SkillMarketView,
   SkillRootsView,
   SkillView,
+  AgentView,
 } from "@yuki/client-contracts";
-import type { JSX } from "nsh";
-import type { Layout } from "../../../components";
-import { computed, effect, signal, untracked, View } from "nsh";
-import { grow, row } from "../../../components";
+import { type JSX, computed, effect, signal, untracked, View } from "nsh";
+
 import { EmptyState } from "../../../components/empty-state";
-import { control, space } from "../../../components/tokens";
+
 import { uiText, useText } from "../../../i18n";
 import { runtimeName } from "../../../services/machine-refusal";
 import { follow, useHost } from "../../../services/host";
@@ -29,6 +28,11 @@ import {
   Label,
   SearchField,
   Selectable,
+  type Layout,
+  grow,
+  row,
+  control,
+  space,
 } from "../../../ui";
 import {
   assignedTo,
@@ -83,8 +87,12 @@ function runtimeOfTarget(
   target: ChipAgent,
   hostAgent: (id: string) => { runtime: string } | undefined,
 ): string | undefined {
-  if (target.id.startsWith("runtime:")) return target.id.slice(8);
-  if (target.runtime !== undefined) return target.runtime;
+  if (target.id.startsWith("runtime:")) {
+    return target.id.slice(8);
+  }
+  if (target.runtime !== undefined) {
+    return target.runtime;
+  }
   return hostAgent(target.id)?.runtime;
 }
 
@@ -104,20 +112,20 @@ export function SkillSettings(props: {
   runtimes?: readonly AgentRuntimeInfo[] | undefined;
   layout: Layout;
   onBack: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const { notify } = useLibraryEffects();
   const text = useText();
   follow(() => "skills");
   follow(() => "agents");
   follow(() => "machines");
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const { split, onLayout } = useSplitMode(() => props.layout);
 
   const adding = signal(false);
   const making = signal(false);
-  const editing = signal<string | undefined>(undefined);
-  const reading = signal<{ id: string; path: string } | undefined>(undefined);
+  const editing = signal<string | undefined>();
+  const reading = signal<{ id: string; path: string } | undefined>();
   const previewRevision = signal(0);
 
   const query = signal("");
@@ -126,14 +134,17 @@ export function SkillSettings(props: {
   const notUpdated = signal<{ id: string; why: string }[]>([]);
   const taking = signal<readonly string[]>([]);
   /** At most one row's on-demand runtime share popover is open at any time. */
-  const openShareId = signal<string | undefined>(undefined);
+  const openShareId = signal<string | undefined>();
 
-  const skills = () => host.list<SkillView>("skills");
+  const skills = (): SkillView[] => host.list<SkillView>("skills");
   const load = useLoadState({ targets: () => ["skills"] });
-  const agents = () => props.targets ?? host.people();
-  const roots = () => host.section<SkillRootsView>("skills", "roots");
-  const given = () => host.section<Given>("skills", "projects");
-  const primaryId = () =>
+  const agents = (): AgentView[] | LibraryTarget[] =>
+    props.targets ?? host.people();
+  const roots = (): SkillRootsView | undefined =>
+    host.section<SkillRootsView>("skills", "roots");
+  const given = (): Given | undefined =>
+    host.section<Given>("skills", "projects");
+  const primaryId = (): string | undefined =>
     host.list<MachineView>("machines").find((one) => one.kind === "primary")
       ?.id;
 
@@ -141,7 +152,7 @@ export function SkillSettings(props: {
     skills,
     (now, want) => sameStringSet(want, now.agents),
   );
-  holdHostWhile(() => !!editing() || making() || adding());
+  holdHostWhile(() => (editing() ?? "") !== "" || making() || adding());
   const tickedOf = (one: SkillView): readonly string[] =>
     pendingAgents.get(one.id) ?? one.agents;
 
@@ -166,14 +177,18 @@ export function SkillSettings(props: {
     const out = new Map<string, string>();
     for (const target of agents()) {
       const rt = runtimeOfTarget(target, host.agent);
-      if (rt !== undefined) out.set(target.id, rt);
+      if (rt !== undefined) {
+        out.set(target.id, rt);
+      }
     }
     return out;
   });
 
   const search = computed(() => query().trim().toLowerCase());
   const matches = (one: SkillView, needle: string): boolean => {
-    if (needle === "") return true;
+    if (needle === "") {
+      return true;
+    }
     return [
       one.name,
       one.description,
@@ -192,13 +207,16 @@ export function SkillSettings(props: {
   const waiting = computed(() =>
     skills().filter((one) => one.update?.state === "available"),
   );
-  const canWrite = () => host.can("skills.setAgents");
+  const canWrite = (): boolean => host.can("skills.setAgents");
 
-  const say = (problem: unknown): void =>
+  const say = (problem: unknown): void => {
     notify({ title: skillFailure(problem).text });
+  };
 
   async function checkAll(): Promise<void> {
-    if (looking() || updating()) return;
+    if (looking() || updating()) {
+      return;
+    }
     looking.set(true);
     notUpdated.set([]);
     try {
@@ -210,7 +228,9 @@ export function SkillSettings(props: {
     }
   }
   async function updateAll(): Promise<void> {
-    if (looking() || updating()) return;
+    if (looking() || updating()) {
+      return;
+    }
     updating.set(true);
     notUpdated.set([]);
     try {
@@ -223,7 +243,7 @@ export function SkillSettings(props: {
     }
   }
 
-  const whose = signal<string | undefined>(undefined);
+  const whose = signal<string | undefined>();
   const isLocalTarget = (target: LibraryTarget | undefined): boolean =>
     target !== undefined &&
     tickBlocked(target, roots(), primaryId()) !== "libraryAgentOtherMachine";
@@ -233,9 +253,15 @@ export function SkillSettings(props: {
     target: LibraryTarget | undefined,
     rt: string | undefined,
   ): boolean => {
-    if (target === undefined) return true;
-    if (assignedTo(target, one.agents)) return true;
-    if (rt === undefined || !isLocalTarget(target)) return false;
+    if (target === undefined) {
+      return true;
+    }
+    if (assignedTo(target, one.agents)) {
+      return true;
+    }
+    if (rt === undefined || !isLocalTarget(target)) {
+      return false;
+    }
     return (
       one.nativeRuntimes?.includes(rt) === true ||
       one.sharedRuntimes?.includes(rt) === true
@@ -244,22 +270,30 @@ export function SkillSettings(props: {
   const theirsList = computed<readonly SkillView[]>(() => {
     const id = whose();
     const all = skills();
-    if (id === undefined) return all;
+    if (id === undefined) {
+      return all;
+    }
     const target = targetById().get(id);
-    if (target === undefined) return all;
+    if (target === undefined) {
+      return all;
+    }
     const rt = runtimeByTargetId().get(id);
     return all.filter((one) => activeForTarget(one, target, rt));
   });
   const shown = computed<readonly SkillView[]>(() => {
     const needle = search();
     const list = theirsList();
-    if (needle === "") return list;
+    if (needle === "") {
+      return list;
+    }
     return list.filter((one) => matches(one, needle));
   });
 
   effect(() => {
     const id = untracked(() => whose());
-    if (id !== undefined && !targetById().has(id)) whose.set(undefined);
+    if (id !== undefined && !targetById().has(id)) {
+      whose.set(undefined);
+    }
   });
 
   const {
@@ -284,13 +318,17 @@ export function SkillSettings(props: {
 
   effect(() => {
     const openId = openShareId();
-    if (openId === undefined) return;
+    if (openId === undefined) {
+      return;
+    }
     if (
       batch.picking() ||
       mobileDetailOpen() ||
       !fold.visible().some((one) => one.id === openId)
     ) {
-      untracked(() => openShareId.set(undefined));
+      untracked(() => {
+        openShareId.set(undefined);
+      });
     }
   });
 
@@ -302,7 +340,9 @@ export function SkillSettings(props: {
       const rt = rts.get(target.id);
       let n = 0;
       for (const one of all) {
-        if (activeForTarget(one, target, rt)) n += 1;
+        if (activeForTarget(one, target, rt)) {
+          n += 1;
+        }
       }
       counts.set(target.id, n);
     }
@@ -323,7 +363,9 @@ export function SkillSettings(props: {
 
   const whyBlocked = (id: string): string | undefined => {
     const agent = targetById().get(id);
-    if (agent === undefined) return undefined;
+    if (agent === undefined) {
+      return undefined;
+    }
     const why = tickBlocked(agent, roots(), primaryId());
     return why === undefined ? undefined : uiText(why);
   };
@@ -380,7 +422,9 @@ export function SkillSettings(props: {
     target: ChipAgent,
     checked: boolean,
   ): void => {
-    if (!canWrite() || one.missing) return;
+    if (!canWrite() || one.missing) {
+      return;
+    }
     const current = tickedOf(one);
     const next = checked
       ? assignedTo(target, current)
@@ -406,13 +450,17 @@ export function SkillSettings(props: {
 
   const batchShare = async (target: ChipAgent, on: boolean): Promise<void> => {
     const selected = batch.selectedItems();
-    if (selected.length === 0 || !canWrite()) return;
+    if (selected.length === 0 || !canWrite()) {
+      return;
+    }
     batch.busy.set(true);
     let updated = 0;
     try {
       const rt = runtimeOfTarget(target, host.agent);
       for (const one of selected) {
-        if (one.missing) continue;
+        if (one.missing) {
+          continue;
+        }
         if (
           !on &&
           rt !== undefined &&
@@ -423,7 +471,9 @@ export function SkillSettings(props: {
         }
         const current = tickedOf(one);
         const already = assignedTo(target, current);
-        if (on === already) continue;
+        if (on === already) {
+          continue;
+        }
         const next = on
           ? [...current, target.id]
           : withoutTarget(target, current);
@@ -453,35 +503,63 @@ export function SkillSettings(props: {
       .call("skills", "market", words === "" ? {} : { query: words })
       .then((result) => {
         const cards = result.skills.map(cardOf);
-        if (words === "") featured.set(cards);
-        else if (result.error !== null) throw new Error(result.error);
+        if (words === "") {
+          featured.set(cards);
+        } else if (result.error !== null) {
+          throw new Error(result.error);
+        }
         return cards;
       });
   effect(() => {
-    if (host.can("skills.market"))
+    if (host.can("skills.market")) {
       untracked(() => void find("").catch(() => undefined));
+    }
   });
   const added = (one: MarketCard): boolean =>
     one.have !== null || skills().some((mine) => mine.name === one.name);
-  const take = (one: MarketCard): void => {
-    if (one.by === null || taking().includes(one.id)) return;
+  const take = async (one: MarketCard): Promise<void> => {
+    if (one.by === null || taking().includes(one.id)) {
+      return;
+    }
     taking.set([...taking(), one.id]);
-    void host
-      .call("skills", "install", {
+    try {
+      const result = await host.call("skills", "install", {
         from: { kind: "git", url: one.by, ref: null },
         keys: [one.name],
-      })
-      .then(
-        (result) => {
-          for (const miss of result.failed) notify({ title: miss.why });
-          if (result.skills[0]) {
-            selectedId.set(result.skills[0].id);
-            detailMode.set("item");
-          }
-        },
-        (problem: unknown) => say(problem),
-      )
-      .finally(() => taking.set(taking().filter((id) => id !== one.id)));
+      });
+      for (const miss of result.failed) {
+        notify({ title: miss.why });
+      }
+      const first = result.skills.at(0);
+      if (first !== undefined) {
+        selectedId.set(first.id);
+        detailMode.set("item");
+      }
+    } catch (error) {
+      say(error);
+    } finally {
+      taking.set(taking().filter((id) => id !== one.id));
+    }
+  };
+
+  const detailActions = (): JSX.Element | undefined => {
+    if (split() || detailMode() !== "item") {
+      return undefined;
+    }
+    const skill = activeSkill();
+    if (skill === undefined || skill.origin === "native") {
+      return undefined;
+    }
+    return (
+      <Button
+        label={uiText("edit")}
+        size={control.md}
+        disabled={skill.missing}
+        onPress={() => {
+          editing.set(skill.id);
+        }}
+      />
+    );
   };
 
   const checked = (): boolean =>
@@ -493,7 +571,9 @@ export function SkillSettings(props: {
     const urgent = marks.find(
       (m) => m.key === "missing" || m.key === "conflict" || m.key === "update",
     );
-    if (urgent) return <ProblemPill label={markLabel(urgent)} />;
+    if (urgent) {
+      return <ProblemPill label={markLabel(urgent)} />;
+    }
     return undefined;
   };
 
@@ -512,7 +592,7 @@ export function SkillSettings(props: {
     return sourceShort(one.source);
   };
 
-  const discoverView = () => (
+  const discoverView = (): JSX.Element => (
     <Discover<MarketCard>
       title={uiText("mcpDiscover")}
       searchLabel={uiText("librarySearchRegistry")}
@@ -535,7 +615,9 @@ export function SkillSettings(props: {
                 const mine = skills().find(
                   (it) => it.name === one.have || it.name === one.name,
                 );
-                if (mine) selectSkill(mine.id);
+                if (mine) {
+                  selectSkill(mine.id);
+                }
               }}
             />
           }
@@ -545,17 +627,19 @@ export function SkillSettings(props: {
             size={control.sm}
             busy={taking().includes(one.id)}
             disabled={!host.can("skills.install") || one.by === null}
-            onPress={() => take(one)}
+            onPress={() => {
+              void take(one);
+            }}
           />
         </If>
       )}
     />
   );
 
-  const hasToolbar = () =>
+  const hasToolbar = (): boolean =>
     skills().length > 0 || query().trim() !== "" || agents().length > 1;
 
-  const hasSubHeader = () =>
+  const hasSubHeader = (): boolean =>
     batch.picking() || (fromGit() && host.can("skills.checkUpdates"));
 
   return (
@@ -576,19 +660,7 @@ export function SkillSettings(props: {
             ? uiText("mcpDiscover")
             : activeSkill()?.name
         }
-        detailHeaderActions={
-          !split() &&
-          detailMode() === "item" &&
-          activeSkill() &&
-          activeSkill()!.origin !== "native" ? (
-            <Button
-              label={uiText("edit")}
-              size={control.md}
-              disabled={activeSkill()!.missing}
-              onPress={() => editing.set(activeSkill()!.id)}
-            />
-          ) : undefined
-        }
+        detailHeaderActions={detailActions()}
         onCloseDetail={closeMobileDetail}
         listActions={
           <>
@@ -600,7 +672,9 @@ export function SkillSettings(props: {
                     label={uiText("libraryPick")}
                     tone="ghost"
                     size={control.sm}
-                    onPress={() => batch.picking.set(true)}
+                    onPress={() => {
+                      batch.picking.set(true);
+                    }}
                   />
                 }
               >
@@ -630,7 +704,9 @@ export function SkillSettings(props: {
               icon="plus"
               size={control.sm}
               disabled={!host.can("skills.create")}
-              onPress={() => making.set(true)}
+              onPress={() => {
+                making.set(true);
+              }}
             />
             <Button
               label={uiText("libraryAdd")}
@@ -638,7 +714,9 @@ export function SkillSettings(props: {
               icon="plus"
               size={control.sm}
               disabled={!host.can("skills.add")}
-              onPress={() => adding.set(true)}
+              onPress={() => {
+                adding.set(true);
+              }}
             />
           </>
         }
@@ -657,7 +735,9 @@ export function SkillSettings(props: {
                     compact
                     label={uiText("librarySearch")}
                     value={query()}
-                    onChange={(value) => query.set(value)}
+                    onChange={(value) => {
+                      query.set(value);
+                    }}
                   />
                 </View>
               </If>
@@ -666,7 +746,9 @@ export function SkillSettings(props: {
                   agents={agents()}
                   count={rowsOf}
                   value={() => whose()}
-                  onChange={(id) => whose.set(id)}
+                  onChange={(id) => {
+                    whose.set(id);
+                  }}
                 />
               </If>
             </>
@@ -785,7 +867,7 @@ export function SkillSettings(props: {
             >
               <LibraryListGroup roving={roving}>
                 <Each of={fold.visible()} key={(item) => item.id}>
-                  {(item) => (
+                  {(item): JSX.Element => (
                     <LibraryListRow
                       id={item().id}
                       testID={`skill-row-${item().id}`}
@@ -805,24 +887,26 @@ export function SkillSettings(props: {
                       shareOptionTestID={(agentId) =>
                         `skill-row-share-opt-${item().id}-${agentId}`
                       }
-                      onShareOpenChange={(open) =>
+                      onShareOpenChange={(open) => {
                         openShareId.update((cur) =>
                           open
                             ? item().id
                             : cur === item().id
                               ? undefined
                               : cur,
-                        )
-                      }
-                      onShareToggle={(target, next) =>
-                        toggleTargetOnSkill(item(), target, next)
-                      }
+                        );
+                      }}
+                      onShareToggle={(target, next) => {
+                        toggleTargetOnSkill(item(), target, next);
+                      }}
                       onShareLocked={notifyLocked}
                       picking={
                         batch.picking()
                           ? {
                               checked: batch.picked().has(item().id),
-                              onToggle: () => batch.toggle(item().id),
+                              onToggle: () => {
+                                batch.toggle(item().id);
+                              },
                             }
                           : undefined
                       }
@@ -838,7 +922,9 @@ export function SkillSettings(props: {
                       }
                       narrow={!split()}
                       roving={roving}
-                      onSelect={() => selectSkill(item().id)}
+                      onSelect={() => {
+                        selectSkill(item().id);
+                      }}
                     />
                   )}
                 </Each>
@@ -909,9 +995,15 @@ export function SkillSettings(props: {
                       onWriteAgents={(nextAgents) =>
                         writeAgents(one().id, nextAgents)
                       }
-                      onEdit={() => editing.set(one().id)}
-                      onRead={(path) => reading.set({ id: one().id, path })}
-                      onRemoved={() => handleRemoved(one().id)}
+                      onEdit={() => {
+                        editing.set(one().id);
+                      }}
+                      onRead={(path) => {
+                        reading.set({ id: one().id, path });
+                      }}
+                      onRemoved={() => {
+                        handleRemoved(one().id);
+                      }}
                     />
                   )}
                 </Each>
@@ -927,9 +1019,14 @@ export function SkillSettings(props: {
           phone={phone()}
           onAdded={(addedSkills) => {
             adding.set(false);
-            if (addedSkills[0]) selectSkill(addedSkills[0].id);
+            const first = addedSkills.at(0);
+            if (first !== undefined) {
+              selectSkill(first.id);
+            }
           }}
-          onClose={() => adding.set(false)}
+          onClose={() => {
+            adding.set(false);
+          }}
         />
       </If>
       <If when={making()}>
@@ -939,7 +1036,9 @@ export function SkillSettings(props: {
             selectSkill(one.id);
             editing.set(one.id);
           }}
-          onClose={() => making.set(false)}
+          onClose={() => {
+            making.set(false);
+          }}
         />
       </If>
       <If when={editing()}>
@@ -947,8 +1046,12 @@ export function SkillSettings(props: {
           <SkillEditor
             skillId={id()}
             phone={phone()}
-            onSaved={() => previewRevision.set(previewRevision() + 1)}
-            onClose={() => editing.set(undefined)}
+            onSaved={() => {
+              previewRevision.set(previewRevision() + 1);
+            }}
+            onClose={() => {
+              editing.set(undefined);
+            }}
           />
         )}
       </If>
@@ -958,7 +1061,9 @@ export function SkillSettings(props: {
             skillId={file().id}
             path={file().path}
             phone={phone()}
-            onClose={() => reading.set(undefined)}
+            onClose={() => {
+              reading.set(undefined);
+            }}
           />
         )}
       </If>

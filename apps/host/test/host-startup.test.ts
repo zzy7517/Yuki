@@ -27,9 +27,10 @@ function fixture() {
   return {
     options,
     handle: () => opened.mock.results[0]?.value as database.DB,
-    cleanup() {
-      for (const { value } of opened.mock.results)
+    cleanup: () => {
+      for (const { value } of opened.mock.results) {
         if (value?.isOpen) value.close();
+      }
       rmSync(dataDir, { recursive: true, force: true });
     },
   };
@@ -41,7 +42,7 @@ it("closes a newly opened SQLite handle if the database cannot be configured", (
   const close = vi.spyOn(DatabaseSync.prototype, "close");
   try {
     writeFileSync(path, "invalid sqlite header".repeat(20));
-    expect(() => database.openDatabase(path)).toThrow(/not a database/);
+    expect(() => database.openDatabase(path)).toThrow(/not a database/u);
     expect(close).toHaveBeenCalledOnce();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -58,10 +59,46 @@ it("closes SQLite if a migration checksum is refused before the wire exists", as
     seed.close();
     vi.mocked(database.openDatabase).mockClear();
     await expect(startHost(options)).rejects.toThrow(
-      /changed after it was applied/,
+      /changed after it was applied/u,
     );
     expect(handle().isOpen).toBe(false);
   } finally {
+    cleanup();
+  }
+});
+
+it("keeps SQLite open until asynchronous plugin deactivation finishes", async () => {
+  const { options, handle, cleanup } = fixture();
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const host = await startHost(options);
+  const states: boolean[] = [];
+  try {
+    host.product.plugins.register({
+      manifest: {
+        id: "test.shutdown",
+        name: "Shutdown",
+        version: "1",
+        description: "Delayed release",
+        capabilities: [],
+      },
+      activate() {},
+      async deactivate() {
+        started.resolve();
+        await release.promise;
+        states.push(handle().isOpen);
+      },
+    });
+    await host.product.plugins.enable("test.shutdown");
+    const stopping = host.stop();
+    await started.promise;
+    release.resolve();
+    await stopping;
+    expect(states).toEqual([true]);
+    expect(handle().isOpen).toBe(false);
+  } finally {
+    release.resolve();
+    await host.stop();
     cleanup();
   }
 });
@@ -79,8 +116,9 @@ it("unwinds a failed port bind even when a separate disposer fails", async () =>
       blocker.listen(0, "127.0.0.1", resolve);
     });
     const address = blocker.address();
-    if (!address || typeof address === "string")
+    if (address === null || typeof address === "string") {
       throw new Error("Expected a TCP port");
+    }
     await expect(
       startHost({ ...options, port: address.port }),
     ).rejects.toMatchObject({ code: "EADDRINUSE" });
@@ -90,7 +128,11 @@ it("unwinds a failed port bind even when a separate disposer fails", async () =>
     );
     expect(handle().isOpen).toBe(false);
   } finally {
-    await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    await new Promise<void>((resolve) => {
+      blocker.close(() => {
+        resolve();
+      });
+    });
     cleanup();
   }
 });

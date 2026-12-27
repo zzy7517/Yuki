@@ -5,8 +5,7 @@
 import type { MachineView } from "@yuki/client-contracts";
 import { hostname, homedir } from "node:os";
 import process from "node:process";
-import type { Row, Store } from "./store";
-import { newId } from "./store";
+import { type Row, type Store, newId } from "@yuki/host-core/store";
 
 export interface MachineRecord {
   id: string;
@@ -44,7 +43,7 @@ export class Machines {
   seed(): MachineRecord {
     const store = this.store;
     return store.transaction(() => {
-      const existing = store.get<Row>(
+      const existing = store.get(
         `SELECT ${COLUMNS} FROM machine WHERE kind = 'primary'`,
       );
       if (existing !== undefined) {
@@ -83,7 +82,7 @@ export class Machines {
   }
 
   get(id: string): MachineRecord | undefined {
-    const row = this.store.get<Row>(
+    const row = this.store.get(
       `SELECT ${COLUMNS} FROM machine WHERE id = ?`,
       id,
     );
@@ -91,7 +90,7 @@ export class Machines {
   }
 
   primary(): MachineRecord | undefined {
-    const row = this.store.get<Row>(
+    const row = this.store.get(
       `SELECT ${COLUMNS} FROM machine WHERE kind = 'primary'`,
     );
     return row === undefined ? undefined : recordOf(row);
@@ -99,7 +98,7 @@ export class Machines {
 
   list(): MachineRecord[] {
     return this.store
-      .all<Row>(`SELECT ${COLUMNS} FROM machine ORDER BY created_at`)
+      .all(`SELECT ${COLUMNS} FROM machine ORDER BY created_at`)
       .map(recordOf);
   }
 

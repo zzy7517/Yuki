@@ -5,6 +5,7 @@
  * disk here: the answers a machine would have given are handed in, since what this decides is
  * what those answers mean.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type { GitReply } from "@yuki/reposcan";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -114,14 +115,16 @@ describe("the status", () => {
   it("reads the branch, every change, and the counts of each", async () => {
     const git = async (args: readonly string[]): Promise<GitReply> => {
       const question = asked(args);
-      if (question.startsWith("status --porcelain=v1 -z --branch"))
+      if (question.startsWith("status --porcelain=v1 -z --branch")) {
         return said(
           "## main...origin/main [ahead 1]\0 M a.txt\0D  gone.ts\0?? new.ts\0R  moved.ts\0old.ts\0",
         );
-      if (question.startsWith("diff --numstat"))
+      }
+      if (question.startsWith("diff --numstat")) {
         return said(
           "2\t1\ta.txt\n0\t3\tgone.ts\n4\t0\tmoved.ts\n0\t5\told.ts\n",
         );
+      }
       if (question.startsWith("grep")) {
         return said("new.ts\u00002\n");
       }
@@ -172,14 +175,17 @@ describe("the status", () => {
   it("counts a new file of bytes as none, and reads a repository with no commits yet", async () => {
     const git = async (args: readonly string[]): Promise<GitReply> => {
       const question = asked(args);
-      if (question.startsWith("status --porcelain=v1 -z --branch"))
+      if (question.startsWith("status --porcelain=v1 -z --branch")) {
         return said("## No commits yet on main\0?? img.png\0?? f.txt\0");
-      if (question.startsWith("diff --numstat"))
+      }
+      if (question.startsWith("diff --numstat")) {
         return refused("fatal: ambiguous argument 'HEAD'");
+      }
       // Asked of the failed count: a branch with nothing on it yet has no HEAD, which git says
       // its own quiet way.
-      if (question === "rev-parse --verify --quiet HEAD")
+      if (question === "rev-parse --verify --quiet HEAD") {
         return refused("checking what the counts are against (exit 1)");
+      }
       if (question.startsWith("grep")) {
         return said(
           args.includes("--files-with-matches")
@@ -220,11 +226,15 @@ describe("the status", () => {
     const countRefused = (head: GitReply) => {
       const git = async (args: readonly string[]): Promise<GitReply> => {
         const question = asked(args);
-        if (question.startsWith("status --porcelain=v1 -z --branch"))
+        if (question.startsWith("status --porcelain=v1 -z --branch")) {
           return said("## main\0 M a.txt\0A  added.ts\0");
-        if (question.startsWith("diff --numstat"))
+        }
+        if (question.startsWith("diff --numstat")) {
           return refused("fatal: bad object HEAD");
-        if (question === "rev-parse --verify --quiet HEAD") return head;
+        }
+        if (question === "rev-parse --verify --quiet HEAD") {
+          return head;
+        }
         return refused(`unexpected: ${question}`);
       };
       return git;
@@ -250,11 +260,16 @@ describe("the status", () => {
       what: string,
     ): Promise<GitReply> => {
       const question = asked(args);
-      if (question.startsWith("status --porcelain=v1 -z --branch"))
+      if (question.startsWith("status --porcelain=v1 -z --branch")) {
         return said("## HEAD (no branch)\0?? empty.ts\0");
+      }
       // A detached HEAD is a HEAD: nothing tracked changed against it.
-      if (question.startsWith("diff --numstat")) return said("");
-      if (question.startsWith("grep")) return refused(noMatch(what));
+      if (question.startsWith("diff --numstat")) {
+        return said("");
+      }
+      if (question.startsWith("grep")) {
+        return refused(noMatch(what));
+      }
       return refused(`unexpected: ${question}`);
     };
     const status = await panel({ git }).status("t1");
@@ -277,10 +292,15 @@ describe("the status", () => {
     );
     const git = async (args: readonly string[]): Promise<GitReply> => {
       const question = asked(args);
-      if (question.startsWith("status --porcelain=v1 -z --branch"))
+      if (question.startsWith("status --porcelain=v1 -z --branch")) {
         return said(`## main\0${many}\0`);
-      if (question.startsWith("diff --numstat")) return said("");
-      if (question.startsWith("grep")) return said("");
+      }
+      if (question.startsWith("diff --numstat")) {
+        return said("");
+      }
+      if (question.startsWith("grep")) {
+        return said("");
+      }
       return refused(`unexpected: ${question}`);
     };
     const status = await panel({ git }).status("t1");
@@ -294,9 +314,12 @@ describe("the status", () => {
     const batches: number[] = [];
     const git = async (args: readonly string[]): Promise<GitReply> => {
       const question = asked(args);
-      if (question.startsWith("status --porcelain=v1 -z --branch"))
+      if (question.startsWith("status --porcelain=v1 -z --branch")) {
         return said(`## main\0${files.map((one) => `?? ${one}`).join("\0")}\0`);
-      if (question.startsWith("diff --numstat")) return said("");
+      }
+      if (question.startsWith("diff --numstat")) {
+        return said("");
+      }
       if (question.startsWith("grep")) {
         const given = args.slice(args.indexOf("--") + 1);
         batches.push(given.length);
@@ -317,9 +340,12 @@ describe("the status", () => {
     const files = Array.from({ length: 45 }, (_, at) => `f${at}.txt`);
     const git = async (args: readonly string[]): Promise<GitReply> => {
       const question = asked(args);
-      if (question.startsWith("status --porcelain=v1 -z --branch"))
+      if (question.startsWith("status --porcelain=v1 -z --branch")) {
         return said(`## main\0${files.map((one) => `?? ${one}`).join("\0")}\0`);
-      if (question.startsWith("diff --numstat")) return said("");
+      }
+      if (question.startsWith("diff --numstat")) {
+        return said("");
+      }
       if (question.startsWith("grep")) {
         const given = args.slice(args.indexOf("--") + 1);
         return given[0] === "f0.txt"
@@ -341,24 +367,25 @@ describe("the status", () => {
 
 describe("one file's diff", () => {
   /** As git writes it: ended by a newline, and with its own note under the last line. */
-  const MODIFIED =
-    [
-      "diff --git a/a.txt b/a.txt",
-      "index c0d0fb4..8792505 100644",
-      "--- a/a.txt",
-      "+++ b/a.txt",
-      "@@ -1,2 +1,3 @@ the first lines",
-      " line1",
-      "-line2",
-      "+line2 changed",
-      "+line3",
-      "\\ No newline at end of file",
-    ].join("\n") + "\n";
+  const MODIFIED = `${[
+    "diff --git a/a.txt b/a.txt",
+    "index c0d0fb4..8792505 100644",
+    "--- a/a.txt",
+    "+++ b/a.txt",
+    "@@ -1,2 +1,3 @@ the first lines",
+    " line1",
+    "-line2",
+    "+line2 changed",
+    "+line3",
+    String.raw`\ No newline at end of file`,
+  ].join("\n")}\n`;
 
   it("reads the hunks of a modified file, with their heading and their counts", async () => {
     const git = async (args: readonly string[]): Promise<GitReply> => {
       const question = asked(args);
-      if (question.startsWith("diff --no-renames")) return said(MODIFIED);
+      if (question.startsWith("diff --no-renames")) {
+        return said(MODIFIED);
+      }
       return refused(`unexpected: ${question}`);
     };
     const diff = await panel({ git }).diff("t1", "a.txt");
@@ -388,8 +415,9 @@ describe("one file's diff", () => {
   it("reads a rename as the taking-away of where it came from with the adding of where it is", async () => {
     const git = async (args: readonly string[]): Promise<GitReply> => {
       const question = asked(args);
-      if (!question.startsWith("diff --no-renames"))
+      if (!question.startsWith("diff --no-renames")) {
         return refused(`unexpected: ${question}`);
+      }
       expect(question.endsWith("-- old.ts moved.ts")).toBe(true);
       return said(
         [
@@ -419,9 +447,12 @@ describe("one file's diff", () => {
   it("reads a file new to git as all-added, from its own words", async () => {
     const git = async (args: readonly string[]): Promise<GitReply> => {
       const question = asked(args);
-      if (question.startsWith("diff --no-renames")) return said("");
-      if (question.startsWith("status --porcelain=v1 -z --"))
+      if (question.startsWith("diff --no-renames")) {
+        return said("");
+      }
+      if (question.startsWith("status --porcelain=v1 -z --")) {
         return said("?? new.ts\0");
+      }
       return refused(`unexpected: ${question}`);
     };
     const diff = await panel({
@@ -448,7 +479,7 @@ describe("one file's diff", () => {
   it("says a file of bytes is one", async () => {
     const git = async (args: readonly string[]): Promise<GitReply> => {
       const question = asked(args);
-      if (question.startsWith("diff --no-renames"))
+      if (question.startsWith("diff --no-renames")) {
         return said(
           [
             "diff --git a/bin.dat b/bin.dat",
@@ -456,6 +487,7 @@ describe("one file's diff", () => {
             "Binary files a/bin.dat and b/bin.dat differ",
           ].join("\n"),
         );
+      }
       return refused(`unexpected: ${question}`);
     };
     const diff = await panel({ git }).diff("t1", "bin.dat");
@@ -508,9 +540,13 @@ describe("one file's words", () => {
       { code: "EACCES" },
     );
     const read = panel({
-      warn: (line) => said.push(line),
+      warn: (line) => {
+        said.push(line);
+      },
       read: async (path) => {
-        if (path === "/ws/locked.ts") throw denied;
+        if (path === "/ws/locked.ts") {
+          throw denied;
+        }
         return null;
       },
     });
@@ -573,12 +609,18 @@ describe("one file's words", () => {
       machineOf: machineOf(async (args, cwd, what) => {
         expect(cwd).toBe("/ws");
         const question = asked(args);
-        if (question.startsWith("grep")) return refused(noMatch(what));
-        if (question === "rev-parse --is-inside-work-tree")
+        if (question.startsWith("grep")) {
+          return refused(noMatch(what));
+        }
+        if (question === "rev-parse --is-inside-work-tree") {
           return said("true\n");
-        if (question.startsWith("status --porcelain=v1 -z --"))
+        }
+        if (question.startsWith("status --porcelain=v1 -z --")) {
           return said("?? empty.ts\0");
-        if (question.startsWith("ls-files")) return said("");
+        }
+        if (question.startsWith("ls-files")) {
+          return said("");
+        }
         return refused(`unexpected: ${question}`);
       }),
       primaryId: "m1",
@@ -699,7 +741,9 @@ describe("a folder that is no repository", () => {
         askedFor.push(asked(args));
         // Grep is git's own and no repository's: it reads the file, and says nothing of an
         // empty one.
-        if (asked(args).startsWith("grep")) return refused(noMatch(what));
+        if (asked(args).startsWith("grep")) {
+          return refused(noMatch(what));
+        }
         return noRepository(args, cwd, what);
       }),
       primaryId: "m1",
@@ -711,7 +755,7 @@ describe("a folder that is no repository", () => {
     });
     // The file, and then the one question of whether there is a repository to ask of the path.
     expect(askedFor).toHaveLength(2);
-    expect(askedFor[0]).toMatch(/^grep /);
+    expect(askedFor[0]).toMatch(/^grep /u);
     expect(askedFor[1]).toBe("rev-parse --is-inside-work-tree");
   });
 });
@@ -732,13 +776,21 @@ describe("the tree and the commit", () => {
     const git = async (args: readonly string[]): Promise<GitReply> => {
       askedFor.push(asked(args));
       const question = asked(args);
-      if (question === "rev-parse --is-inside-work-tree") return said("true\n");
-      if (question === "add -A") return said("");
-      if (question === "status --porcelain=v1 -z")
+      if (question === "rev-parse --is-inside-work-tree") {
+        return said("true\n");
+      }
+      if (question === "add -A") {
+        return said("");
+      }
+      if (question === "status --porcelain=v1 -z") {
         return said("M  a.txt\0A  new.ts\0");
-      if (question.startsWith("commit -m"))
+      }
+      if (question.startsWith("commit -m")) {
         return said("[main abc1234] the words\n");
-      if (question === "rev-parse --short HEAD") return said("abc1234\n");
+      }
+      if (question === "rev-parse --short HEAD") {
+        return said("abc1234\n");
+      }
       return refused(`unexpected: ${question}`);
     };
     const made = await panel({ git }).commit("t1", " the words ");
@@ -759,7 +811,9 @@ describe("the tree and the commit", () => {
     const git = async (args: readonly string[]): Promise<GitReply> => {
       askedFor.push(asked(args));
       const question = asked(args);
-      if (question === "rev-parse --is-inside-work-tree") return said("true\n");
+      if (question === "rev-parse --is-inside-work-tree") {
+        return said("true\n");
+      }
       return question === "add -A"
         ? said("")
         : said("## main\nnothing to commit, working tree clean\n");
@@ -781,12 +835,18 @@ describe("the tree and the commit", () => {
     const statuses = ["M  a.txt\0", "## main\0"];
     const git = async (args: readonly string[]): Promise<GitReply> => {
       const question = asked(args);
-      if (question === "rev-parse --is-inside-work-tree") return said("true\n");
-      if (question === "add -A") return said("");
-      if (question === "status --porcelain=v1 -z")
+      if (question === "rev-parse --is-inside-work-tree") {
+        return said("true\n");
+      }
+      if (question === "add -A") {
+        return said("");
+      }
+      if (question === "status --porcelain=v1 -z") {
         return said(statuses.shift() ?? "## main\0");
-      if (question.startsWith("commit -m"))
+      }
+      if (question.startsWith("commit -m")) {
         return refused("making the commit (exit 1)");
+      }
       return refused(`unexpected: ${question}`);
     };
     await expect(panel({ git }).commit("t1", "x")).rejects.toMatchObject({
@@ -795,11 +855,18 @@ describe("the tree and the commit", () => {
     // Where there still is something, the failure is git's.
     const still = async (args: readonly string[]): Promise<GitReply> => {
       const question = asked(args);
-      if (question === "rev-parse --is-inside-work-tree") return said("true\n");
-      if (question === "add -A") return said("");
-      if (question === "status --porcelain=v1 -z") return said("M  a.txt\0");
-      if (question.startsWith("commit -m"))
+      if (question === "rev-parse --is-inside-work-tree") {
+        return said("true\n");
+      }
+      if (question === "add -A") {
+        return said("");
+      }
+      if (question === "status --porcelain=v1 -z") {
+        return said("M  a.txt\0");
+      }
+      if (question.startsWith("commit -m")) {
         return refused("making the commit (exit 1)");
+      }
       return refused(`unexpected: ${question}`);
     };
     await expect(panel({ git: still }).commit("t1", "x")).rejects.toMatchObject(
@@ -831,9 +898,15 @@ describe("the tree and the commit", () => {
   it("says when git has no author", async () => {
     const noAuthor = async (args: readonly string[]): Promise<GitReply> => {
       const question = asked(args);
-      if (question === "rev-parse --is-inside-work-tree") return said("true\n");
-      if (question === "add -A") return said("");
-      if (question === "status --porcelain=v1 -z") return said("M  a.txt\0");
+      if (question === "rev-parse --is-inside-work-tree") {
+        return said("true\n");
+      }
+      if (question === "add -A") {
+        return said("");
+      }
+      if (question === "status --porcelain=v1 -z") {
+        return said("M  a.txt\0");
+      }
       return refused(
         "Author identity unknown\n*** Please tell me who you are.",
       );
@@ -893,9 +966,12 @@ describe("where a question is asked", () => {
       machineOf: machineOf(async (args, cwd) => {
         expect(cwd).toBe("/proj");
         const question = asked(args);
-        if (question.startsWith("status --porcelain=v1 -z --branch"))
+        if (question.startsWith("status --porcelain=v1 -z --branch")) {
           return said("## main\0");
-        if (question.startsWith("diff --numstat")) return said("");
+        }
+        if (question.startsWith("diff --numstat")) {
+          return said("");
+        }
         return refused(`unexpected: ${question}`);
       }),
       primaryId: "m1",
@@ -943,7 +1019,7 @@ describe("where a question is asked", () => {
       // Both directories are the task's own project's: a task works in directories of one.
       projects: () => [
         {
-          ...PROJECTS[0]!,
+          ...expectPresent(PROJECTS[0]),
           directories: [
             DIRECTORY,
             { ...DIRECTORY, id: "p2", path: "/proj-p2" },
@@ -952,9 +1028,12 @@ describe("where a question is asked", () => {
       ],
       machineOf: machineOf(async (args) => {
         const question = asked(args);
-        if (question.startsWith("status --porcelain=v1 -z --branch"))
+        if (question.startsWith("status --porcelain=v1 -z --branch")) {
           return said("## other\0");
-        if (question.startsWith("diff --numstat")) return said("");
+        }
+        if (question.startsWith("diff --numstat")) {
+          return said("");
+        }
         return refused(`unexpected: ${question}`);
       }),
       primaryId: "m1",

@@ -1,6 +1,6 @@
 import { type App, expect, open, type Platform } from "nsh/test";
 import { test } from "./async-test";
-import { control } from "../src/components/tokens";
+import { control } from "../src/ui";
 
 // Settings › Computer use, on hosts that say what they have of it (the fixture's scenarios). The
 // client draws only what the host declares, whichever device it runs on; loosening the rules asks

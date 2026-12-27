@@ -1,3 +1,4 @@
+import { Button, Fonts, Palette, Screen, layer, sizes } from "../../src/ui";
 import type {
   AgentView,
   ArtifactSummary,
@@ -16,9 +17,9 @@ import {
   UrlScheme,
   View,
 } from "nsh";
-import { Button, Fonts, Palette, palette, Screen } from "../../src/components";
+import { palette } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
-import { layer, sizes } from "../../src/components/tokens";
+
 import {
   ConversationPanel,
   type PanelTab,
@@ -143,7 +144,7 @@ function otherChatTasks(count: number): BoardTaskView[] {
 }
 
 function initialTasks(): BoardTaskView[] {
-  if (needs)
+  if (needs) {
     return [
       makeTask("live", 390, "同步搜索索引", {
         nextAction: "answer_question",
@@ -164,7 +165,10 @@ function initialTasks(): BoardTaskView[] {
       }),
       makeTask("queue", 388, "更新预览环境", { runStatus: "queued" }),
     ];
-  if (scenario === "empty") return otherChatTasks(20);
+  }
+  if (scenario === "empty") {
+    return otherChatTasks(20);
+  }
   if (scenario === "alignment") {
     return [
       makeTask("a-rev-now", 240, "验证审核中刚刚更新时的图标对齐", {
@@ -437,7 +441,9 @@ function initialTasks(): BoardTaskView[] {
 }
 
 function initialArchived(): BoardTaskView[] {
-  if (needs || scenario === "empty") return [];
+  if (needs || scenario === "empty") {
+    return [];
+  }
   return [
     makeTask("t-170", 170, "初始版 Leader 任务列表原型", {
       status: "done",
@@ -451,7 +457,7 @@ function initialArchived(): BoardTaskView[] {
 }
 
 function initialInboxItems(): InboxItemView[] {
-  if (needs)
+  if (needs) {
     return ["增量索引已就绪，旧数据已保留。", "回归测试通过，耗时 42 秒。"].map(
       (detail, i) => ({
         id: `report:r${i}`,
@@ -473,7 +479,10 @@ function initialInboxItems(): InboxItemView[] {
         at: now - i * minute,
       }),
     );
-  if (scenario !== "mixed") return [];
+  }
+  if (scenario !== "mixed") {
+    return [];
+  }
   return [
     {
       id: "t-195",
@@ -606,8 +615,10 @@ function Fixture() {
     );
   }
   if (query.get("draft") === "1") {
-    const template = inboxItems()[0];
-    if (!template) throw new Error("Expected a report row");
+    const template = inboxItems().at(0);
+    if (!template) {
+      throw new Error("Expected a report row");
+    }
     inboxItems.update((rows) => [
       ...rows,
       {
@@ -704,11 +715,15 @@ function Fixture() {
         waitingFailure.set(false);
         throw new Error("本次回复未送达。");
       }
-      if (method === "answer" || method === "answerAsk")
+      if (method === "answer" || method === "answerAsk") {
         pendingInteractions.set([]);
-      if (method === "confirmDraft" || method === "discardDraft")
+      }
+      if (method === "confirmDraft" || method === "discardDraft") {
         inboxItems.update((rows) => rows.filter((i) => i.kind !== "draft"));
-      if (method === "review") reviews.shift();
+      }
+      if (method === "review") {
+        reviews.shift();
+      }
       if (domain === "tasks" && method === "update") {
         const taskId = "taskId" in input ? String(input.taskId) : "";
         const status = "status" in input ? String(input.status) : "";
@@ -728,7 +743,9 @@ function Fixture() {
           rows.map((r) => (ids.includes(r.id) ? { ...r, unread } : r)),
         );
       }
-      if (domain === "channels") channels = [];
+      if (domain === "channels") {
+        channels = [];
+      }
       sync();
     }
     return { answered: true };
@@ -848,14 +865,18 @@ function Fixture() {
                   onToggleSteps={noop}
                   onInvite={noop}
                   onRemove={noop}
-                  onTask={(id) => openedTask.set(id)}
-                  onOpenOverview={() => openedOverview.update((n) => n + 1)}
+                  onTask={(id) => {
+                    openedTask.set(id);
+                  }}
+                  onOpenOverview={() => {
+                    openedOverview.update((n) => n + 1);
+                  }}
                   onRelatedTask={noop}
                   onCloseTask={noop}
                   onCloseDrawer={noop}
-                  onOpenArtifact={(input) =>
-                    openedArtifact.set(JSON.stringify(input))
-                  }
+                  onOpenArtifact={(input) => {
+                    openedArtifact.set(JSON.stringify(input));
+                  }}
                 />
               </View>
               <NotificationHost phone={layoutMode === "phone"} depth={0} />
@@ -880,12 +901,12 @@ function Fixture() {
                 <If when={query.get("reconnect") === "1"}>
                   <Button
                     label="Disconnect"
-                    onPress={() =>
+                    onPress={() => {
                       host.state.set({
                         ...host.state(),
                         status: "reconnecting",
-                      })
-                    }
+                      });
+                    }}
                   />
                   <Button
                     label="Reconnect after remote changes"

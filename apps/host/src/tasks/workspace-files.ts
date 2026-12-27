@@ -21,8 +21,8 @@ import type { TaskWorkspaceTreeResult } from "@yuki/client-contracts";
 import { LINE_CHARS_MAX, rowsOf } from "@yuki/reposcan/workspace-ops";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { messageOf } from "../store";
-import { Refusal } from "../wire";
+import { messageOf } from "@yuki/host-core/store";
+import { Refusal } from "@yuki/host-core/wire";
 import {
   gitFailed,
   isRepository,
@@ -51,7 +51,7 @@ const FILE_TYPE_SAMPLE_BYTES = 8192;
 export async function listFiles(
   checkout: Checkout,
 ): Promise<TaskWorkspaceTreeResult> {
-  return await checkout.machine.files(checkout.path, TREE_FILES_MAX, true);
+  return checkout.machine.files(checkout.path, TREE_FILES_MAX, true);
 }
 
 /**
@@ -69,7 +69,9 @@ export async function readWorkspaceFile(
     const bytes = await (checkout.read ?? readDisk)(
       join(checkout.path, path),
     ).catch((error: unknown) => {
-      if (noneThere(error)) return null;
+      if (noneThere(error)) {
+        return null;
+      }
       checkout.warn(`[taskWorkspace] reading ${path}: ${messageOf(error)}`);
       throw new Refusal("file_io", "the file is there and could not be read");
     });
@@ -107,15 +109,21 @@ export async function readWorkspaceFile(
     // Grep matched nothing: an empty file, or none at the path.
     const empty: ReadFile = { kind: "text", lines: [], truncated: false };
     // Where there is no repository git knows nothing of any path: the listing named this one.
-    if (!(await isRepository(checkout))) return empty;
+    if (!(await isRepository(checkout))) {
+      return empty;
+    }
     const entry = await readCheckoutEntry(checkout, path);
-    if (entry !== undefined) return empty;
+    if (entry !== undefined) {
+      return empty;
+    }
     return (await knownToGit(checkout, path)) ? empty : { kind: "missing" };
   }
   const raw: string[] = [];
   let truncated = false;
   for (const line of rowsOf(reply.stdout)) {
-    if (line === `Binary file ${path} matches`) return { kind: "binary" };
+    if (line === `Binary file ${path} matches`) {
+      return { kind: "binary" };
+    }
     if (raw.length >= READ_LINES_MAX) {
       truncated = true;
       break;
@@ -123,15 +131,17 @@ export async function readWorkspaceFile(
     const rest = line.startsWith(`${path}:`)
       ? line.slice(path.length + 1)
       : line;
-    const numbered = /^(\d+):/.exec(rest);
+    const numbered = /^(\d+):/u.exec(rest);
     // As the disk is read: a line of a file with Windows' endings has no `\r` of its own.
     const text = (
       numbered === null ? rest : rest.slice(numbered[0].length)
-    ).replace(/\r$/, "");
+    ).replace(/\r$/u, "");
     if (text.length > LINE_CHARS_MAX) {
       truncated = true;
       raw.push(text.slice(0, LINE_CHARS_MAX));
-    } else raw.push(text);
+    } else {
+      raw.push(text);
+    }
   }
   return { kind: "text", lines: raw, truncated };
 }
@@ -152,22 +162,32 @@ async function readDisk(path: string): Promise<Buffer | null> {
   try {
     return await readFile(path);
   } catch (error) {
-    if (noneThere(error)) return null;
+    if (noneThere(error)) {
+      return null;
+    }
     throw error;
   }
 }
 
 /** A file's bytes read to be read: cut at the byte limit, split to lines, each line held readable. Null is none at the path. */
 function readBytes(bytes: Buffer | null): ReadFile {
-  if (bytes === null) return { kind: "missing" };
-  if (bytes.length > 0 && bytes.subarray(0, FILE_TYPE_SAMPLE_BYTES).includes(0))
+  if (bytes === null) {
+    return { kind: "missing" };
+  }
+  if (
+    bytes.length > 0 &&
+    bytes.subarray(0, FILE_TYPE_SAMPLE_BYTES).includes(0)
+  ) {
     return { kind: "binary" };
+  }
   let truncated = bytes.length > READ_BYTES_MAX;
   const text = (truncated ? bytes.subarray(0, READ_BYTES_MAX) : bytes).toString(
     "utf8",
   );
   let split = text.split("\n");
-  if (split.at(-1) === "") split = split.slice(0, -1);
+  if (split.at(-1) === "") {
+    split = split.slice(0, -1);
+  }
   if (split.length > READ_LINES_MAX) {
     split = split.slice(0, READ_LINES_MAX);
     truncated = true;
@@ -177,7 +197,9 @@ function readBytes(bytes: Buffer | null): ReadFile {
     if (line.length > LINE_CHARS_MAX) {
       truncated = true;
       lines.push(line.slice(0, LINE_CHARS_MAX));
-    } else lines.push(line.replace(/\r$/, ""));
+    } else {
+      lines.push(line.replace(/\r$/u, ""));
+    }
   }
   return { kind: "text", lines, truncated };
 }

@@ -1,11 +1,18 @@
 import type { SkillView } from "@yuki/client-contracts";
-import type { JSX } from "nsh";
-import { signal, View } from "nsh";
-import { colors, row } from "../../../components";
-import { space } from "../../../components/tokens";
+import { type JSX, signal, View } from "nsh";
+
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
-import { Button, Field, FormField, Label, Modal } from "../../../ui";
+import {
+  Button,
+  Field,
+  FormField,
+  Label,
+  Modal,
+  colors,
+  row,
+  space,
+} from "../../../ui";
 import { LibraryOnline } from "../library/controller";
 import { Failure, skillFailure, type SkillFailure } from "./failure";
 
@@ -24,10 +31,12 @@ export function NewSkillDialog(props: {
   const name = signal("");
   const description = signal("");
   const making = signal(false);
-  const failure = signal<SkillFailure | undefined>(undefined);
+  const failure = signal<SkillFailure | undefined>();
 
   async function make(): Promise<void> {
-    if (!online() || making() || name().trim() === "") return;
+    if (!online() || making() || name().trim() === "") {
+      return;
+    }
     making.set(true);
     failure.set(undefined);
     try {
@@ -76,7 +85,9 @@ export function NewSkillDialog(props: {
                 : "libraryNewDescriptionPlaceholder",
             )}
             value={description()}
-            onChange={(value) => description.set(value)}
+            onChange={(value) => {
+              description.set(value);
+            }}
             onSubmit={() => void make()}
             style={{ borderColor: c().strong }}
           />

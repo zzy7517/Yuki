@@ -1,3 +1,4 @@
+import { Button } from "../../src/ui";
 import type {
   AgentView,
   MachineView,
@@ -6,7 +7,7 @@ import type {
   PromptShortcutView,
 } from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
-import { Button } from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import { Composer } from "../../src/pages/chat/composer";
 import { createHost, Host } from "../../src/services/host";

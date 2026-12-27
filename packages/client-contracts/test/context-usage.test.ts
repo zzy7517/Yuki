@@ -1,6 +1,6 @@
-import type { ContextReading } from "../src";
+import { type ContextReading, displayContext, displaySpend } from "../src";
 import { expect, it } from "vitest";
-import { displayContext, displaySpend } from "../src";
+
 const sample: ContextReading = {
   source: "acp",
   session: "a",
@@ -8,8 +8,8 @@ const sample: ContextReading = {
   runId: "r",
   observedAt: 1,
   compactedAt: null,
-  used: 64000,
-  window: 128000,
+  used: 64_000,
+  window: 128_000,
   reason: null,
 };
 
@@ -18,22 +18,24 @@ it("only displays a matched and internally consistent observation", () => {
     displayContext({ ...sample, ...patch }, "a", "en");
   expect(show({}).label).toBe("50%");
   expect(show({ used: 0 }).label).toBe("0%");
-  expect(show({ used: 128000 }).label).toBe("100%");
+  expect(show({ used: 128_000 }).label).toBe("100%");
   for (const patch of [
     { session: "other" },
     { window: 0 },
     { used: null },
-    { used: 152081 },
+    { used: 152_081 },
     { used: -1 },
     { window: Infinity },
     { used: NaN },
     { reason: "compacted" },
-  ] as const)
-    expect(show(patch)).toMatchObject({
+  ] as const) {
+    const displayed = show(patch);
+    expect(displayed).toMatchObject({
       label: "N/A",
       fraction: 0,
-      detail: expect.stringMatching(/N\/A · .+/),
     });
+    expect(displayed.detail).toMatch(/N\/A · .+/u);
+  }
   expect(show({ source: "harness" }).label).toBe("≈50%");
 });
 

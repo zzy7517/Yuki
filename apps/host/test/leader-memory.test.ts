@@ -1,3 +1,5 @@
+import { sqlText } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import {
   mkdirSync,
   mkdtempSync,
@@ -162,7 +164,8 @@ it.each(["claude", "codex"])(
       assert.isDefined(task);
       await until(
         () =>
-          world.host.store.value<string>(
+          world.host.store.readValue(
+            sqlText,
             "SELECT status FROM task_run WHERE task_id = ?",
             task.id,
           ) === "completed",
@@ -179,7 +182,7 @@ it.each(["claude", "codex"])(
         taskId: task.id,
         agentId: agent.id,
       });
-      await world.follow("conversations." + session.conversationId);
+      await world.follow(`conversations.${session.conversationId}`);
       const before = memory.view().pending;
       await ask(session.conversationId, "Temporary session preferences");
       expect(calls.at(-1)).not.toContain("A prefers squash");
@@ -633,7 +636,11 @@ it("pages through saved EverOS episodes without searching, writing, or mixing sc
 
 it("does not return a delayed personal memory page after the Leader chat changes", async () => {
   const world = await World.start({
-    runtimes: registryOf(runtimeOf("claude", (turn) => turn.say("done"))),
+    runtimes: registryOf(
+      runtimeOf("claude", (turn) => {
+        turn.say("done");
+      }),
+    ),
   });
   const started = Promise.withResolvers<void>();
   const response = Promise.withResolvers<Response>();
@@ -716,10 +723,12 @@ it("does not export old queued text with a new key after SQLite aborts the chang
   const mock = vi
     .spyOn(globalThis, "fetch")
     .mockImplementation(async (url, init) => {
-      if (String(url).endsWith("/add"))
+      const endpoint = url instanceof Request ? url.url : url.toString();
+      if (endpoint.endsWith("/add")) {
         requests.push(
           new Headers(init?.headers).get("Authorization") + " " + init?.body,
         );
+      }
       return Response.json({ data: {} });
     });
   try {
@@ -785,7 +794,10 @@ it.each(["archived", "restored", "archived during provider setup"])(
     const mock = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async (url, init) => {
-        if (String(url).endsWith("/add")) requests.push(String(init?.body));
+        const endpoint = url instanceof Request ? url.url : url.toString();
+        if (endpoint.endsWith("/add")) {
+          requests.push(await new Response(init?.body).text());
+        }
         return Response.json({ data: { episodes: [] } });
       });
     try {
@@ -818,11 +830,12 @@ it.each(["archived", "restored", "archived during provider setup"])(
           { projectId: project.id, archived: true },
         );
         expect(archived.project.archived).toBe(true);
-        if (state === "restored")
+        if (state === "restored") {
           await w.call("projects", "update", {
             projectId: project.id,
             archived: false,
           });
+        }
         await m.flush();
       }
       expect(requests).toEqual([]);
@@ -854,14 +867,18 @@ it("allows enabling SQLite raw log index independently with a stale missing agen
     changed: () => {
       changes += 1;
     },
-    warn: (line) => warnings.push(line),
+    warn: (line) => {
+      warnings.push(line);
+    },
     available: () => "missing",
     generate,
     entry: () => undefined,
     sqlite: {
       test: () => true,
       sync: () => {
-        if (failSync) throw new Error("sqlite disk locked");
+        if (failSync) {
+          throw new Error("sqlite disk locked");
+        }
       },
       inspect: () => ({ text: "", hasMore: false }),
       note: (_scopes, query) => `sqlite-note:${query}`,
@@ -1067,7 +1084,9 @@ it("runs long-term memory and SQLite raw log index in parallel without cross-int
       test: () => true,
       sync: () => {
         sqliteSyncCalls += 1;
-        if (sqliteFail) throw new Error("disk busy");
+        if (sqliteFail) {
+          throw new Error("disk busy");
+        }
       },
       inspect: (scope, page) => ({
         text: `sqlite-inspect:${scope}:p${page}`,
@@ -1184,9 +1203,9 @@ it("trims long memory observations on newline boundaries and forwards user query
     memory.enqueue("m1");
     await memory.flush();
     const note = await memory.note([PERSONAL], "hello");
-    const jsonLine = note.split("\n")[1]!;
+    const jsonLine = expectPresent(note.split("\n")[1]);
     const parsed = JSON.parse(jsonLine) as { scope: string; text: string }[];
-    const kept = parsed[0]!.text;
+    const kept = expectPresent(parsed[0]).text;
     expect(kept.length).toBeLessThanOrEqual(4000);
     // Must begin on a complete line boundary, never mid-line.
     expect(kept.startsWith("* line-") || kept.startsWith("Date:")).toBe(true);
@@ -1231,7 +1250,7 @@ it("trims long memory observations on newline boundaries and forwards user query
       conversationId: chat.id,
       text: "Check migration 0059 schema details",
     });
-    await world.settled(chat.id, sent.replies[0]!.id, "done");
+    await world.settled(chat.id, expectPresent(sent.replies[0]).id, "done");
     expect(queries).toContain("Check migration 0059 schema details");
   } finally {
     globalThis.fetch = originalFetch;
@@ -1278,7 +1297,9 @@ it("opens a cooldown circuit breaker after 3 consecutive 2.5s read timeouts, ski
     dir,
     settings,
     changed: () => {},
-    warn: (line) => warnings.push(line),
+    warn: (line) => {
+      warnings.push(line);
+    },
     available: () => "ready",
     generate: async () => "YUKI_OK",
     entry: () => undefined,

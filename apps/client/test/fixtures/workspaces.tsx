@@ -7,7 +7,7 @@ import type {
   WorkspacesUnmountFinishedInput,
   WorkspacesUnmountFinishedResult,
 } from "@yuki/client-contracts";
-import type { Wire } from "@yuki/client-contracts/wire";
+import type { Wire } from "@yuki/client-transport";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { WorkspaceSettings } from "../../src/pages/settings/workspaces";
 import { createHost, Host } from "../../src/services/host";
@@ -80,7 +80,7 @@ const secretRow = task({
     changes: clean,
     ahead: 0,
     atRisk: { count: 1, samplePaths: [".env"], complete: true },
-    sizeBytes: 4_000,
+    sizeBytes: 4000,
     layerfsOverlayBytes: null,
   },
   checkedAt: 1_800_000_000_000,
@@ -107,7 +107,7 @@ const deadRow: WorkspaceView = {
     changes: null,
     ahead: null,
     atRisk: null,
-    sizeBytes: 1_024,
+    sizeBytes: 1024,
   },
   checkedAt: 1_800_000_000_000,
   // The rules keep one git cannot read before they ask who claims it (`verdictOf`).
@@ -196,10 +196,12 @@ function Fixture() {
   host.subscriptionWire.set({
     subscribe: (target: string) => {
       watching.set([...watching(), target]);
-      return () => watching.set(watching().filter((one) => one !== target));
+      return () => {
+        watching.set(watching().filter((one) => one !== target));
+      };
     },
   } as Wire);
-  const publish = () =>
+  const publish = () => {
     host.state.update((state) => ({
       ...state,
       status: "open",
@@ -221,32 +223,33 @@ function Fixture() {
             report: {
               running: false,
               nextRunAt: null,
-              runs: UrlScheme.url()?.endsWith("/history")
-                ? [
-                    {
-                      id: "second",
-                      startedAt: 1800000000000,
-                      finishedAt: 1800000004000,
-                      trigger: "hourly",
-                      counts: { removed: 0, kept: 0, failed: 1 },
-                      rows: [
-                        {
-                          key: "task:2",
-                          outcome: "failed",
-                          error: "Directory busy",
-                        },
-                      ],
-                    },
-                    {
-                      id: "first",
-                      startedAt: 1799900000000,
-                      finishedAt: 1799900003000,
-                      trigger: "hourly",
-                      counts: { removed: 1, kept: 0, failed: 0 },
-                      rows: [{ key: "task:1", outcome: "removed" }],
-                    },
-                  ]
-                : [],
+              runs:
+                UrlScheme.url()?.endsWith("/history") === true
+                  ? [
+                      {
+                        id: "second",
+                        startedAt: 1_800_000_000_000,
+                        finishedAt: 1_800_000_004_000,
+                        trigger: "hourly",
+                        counts: { removed: 0, kept: 0, failed: 1 },
+                        rows: [
+                          {
+                            key: "task:2",
+                            outcome: "failed",
+                            error: "Directory busy",
+                          },
+                        ],
+                      },
+                      {
+                        id: "first",
+                        startedAt: 1_799_900_000_000,
+                        finishedAt: 1_799_900_003_000,
+                        trigger: "hourly",
+                        counts: { removed: 1, kept: 0, failed: 0 },
+                        rows: [{ key: "task:1", outcome: "removed" }],
+                      },
+                    ]
+                  : [],
               scan: { going: false, done: 0, total: 0, at: null },
               ...(layerMachines().length > 0
                 ? { layerfsMachines: [...layerMachines()] }
@@ -256,6 +259,7 @@ function Fixture() {
         },
       },
     }));
+  };
   publish();
   host.call = (async (target: string, action: string, args: unknown) => {
     sent.set([...sent(), `${target}.${action} ${JSON.stringify(args)}`]);
@@ -268,7 +272,9 @@ function Fixture() {
       const asked = args as WorkspacesUnmountFinishedInput;
       layerMachines.update((all) =>
         all.map((one) =>
-          !asked.machineId || one.machineId === asked.machineId
+          asked.machineId === undefined ||
+          asked.machineId === "" ||
+          one.machineId === asked.machineId
             ? { ...one, mountedCount: 2 }
             : one,
         ),
@@ -308,18 +314,22 @@ function Fixture() {
       const asked = args as WorkspacesRemoveInput;
       const rows = asked.keys.map((key) => {
         const view = list().find((one) => one.key === key);
-        if (view === undefined)
+        if (view === undefined) {
           return { key, outcome: "kept", cause: "missing" };
-        if (view === dirtyRow && asked.discardChanges !== true)
+        }
+        if (view === dirtyRow && asked.discardChanges !== true) {
           return { key, outcome: "kept", cause: "uncommitted" };
+        }
         if (
           view === secretRow &&
           settings().keepIgnoredFiles &&
           asked.discardIgnoredFiles !== true
-        )
+        ) {
           return { key, outcome: "kept", cause: "ignored-files" };
-        if (view === deadRow && asked.discardChanges !== true)
+        }
+        if (view === deadRow && asked.discardChanges !== true) {
           return { key, outcome: "kept", cause: "unreadable" };
+        }
         list.set(list().filter((one) => one.key !== key));
         publish();
         return { key, outcome: "removed", branch: "none" };
@@ -336,7 +346,9 @@ function Fixture() {
         <Text>{`Watching: ${watching().join(",") || "none"}`}</Text>
         <WorkspaceSettings
           machineId={filter()}
-          onViewAll={() => filter.set(undefined)}
+          onViewAll={() => {
+            filter.set(undefined);
+          }}
         />
       </View>
     </Host.Provider>

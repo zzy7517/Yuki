@@ -19,7 +19,7 @@ import {
 import { blockedBundle } from "../src/computer/blocked";
 import { helperPaths } from "../src/computer/helper-link";
 import { parseActionResult, type HelperTarget } from "../src/computer/protocol";
-import { createWire } from "../src/pipe/wire-service";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
 import {
   cleaned,
   computer,

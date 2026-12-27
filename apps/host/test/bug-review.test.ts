@@ -12,7 +12,7 @@ it("accepts every built-in reviewer runtime and restricts native writes where su
       runtime,
     });
     const options = bugReviewRuntimeOptions(runtime);
-    if (runtime === "claude")
+    if (runtime === "claude") {
       expect(options.disallowedTools).toEqual([
         "Write",
         "Edit",
@@ -21,9 +21,11 @@ it("accepts every built-in reviewer runtime and restricts native writes where su
         "Task",
         "AskUserQuestion",
       ]);
-    else if (runtime === "codex")
+    } else if (runtime === "codex") {
       expect(options.env).toMatchObject({ OAR_CODEX_SANDBOX: "read-only" });
-    else expect(options).toEqual({});
+    } else {
+      expect(options).toEqual({});
+    }
   }
 });
 it("rejects ambiguous routing, unknown tiers and excess rounds", () => {
@@ -68,5 +70,5 @@ it("requires evidence and accepts nits only as clean notes", () => {
       summary: "wrong",
       findings: [{ ...nit, severity: "blocker", evidence: " " }],
     }),
-  ).toThrow(/evidence/);
+  ).toThrow(/evidence/u);
 });

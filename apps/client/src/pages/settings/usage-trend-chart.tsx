@@ -6,11 +6,23 @@
  * - Hover hit columns over every bucket with `HintBox` breakdown tooltips.
  * - Clickable legend entries linked to dashboard cross-dimension filters.
  */
-import { Image, signal, View } from "nsh";
-import { colors, fill, focusRing, Label, row } from "../../components";
+import {
+  colors,
+  fill,
+  focusRing,
+  Label,
+  row,
+  hoverFade,
+  avatar,
+  border,
+  radius,
+  space,
+  weight,
+} from "../../ui";
+import { Image, signal, View, type JSX } from "nsh";
+
 import { AgentFace } from "../../components/agent-face";
-import { hoverFade } from "../../components/motion";
-import { avatar, border, radius, space, weight } from "../../components/tokens";
+
 import { formatLocale, uiText } from "../../i18n";
 import { HintBox } from "../../ui/hint-box";
 import {
@@ -33,7 +45,9 @@ function formatTrendVal(
   metric: UsageMetricKey,
   locale: string,
 ): string {
-  if (value <= 0) return "0";
+  if (value <= 0) {
+    return "0";
+  }
   return metric === "cost" ? formatUsd(value, { locale }) : tokens(value);
 }
 
@@ -43,7 +57,9 @@ function smoothLineSegment(
   reverse = false,
 ): string {
   const ordered = reverse ? [...pts].reverse() : pts;
-  if (ordered.length === 0) return "";
+  if (ordered.length === 0) {
+    return "";
+  }
   if (ordered.length === 1) {
     const p = ordered[0]!;
     return `${p.x.toFixed(1)} ${p.y.toFixed(1)}`;
@@ -92,7 +108,7 @@ function buildStackedAreaSvg(
     )}`;
   }
 
-  const xAt = (idx: number) =>
+  const xAt = (idx: number): number =>
     nBuckets === 1 ? w / 2 : (idx / (nBuckets - 1)) * w;
 
   // Compute cumulative y coordinates per series (bottom-up stack).
@@ -147,7 +163,9 @@ function buildStackedAreaSvg(
 
 function visibleTicks(count: number, compact: boolean): Set<number> {
   const out = new Set<number>();
-  if (count <= 0) return out;
+  if (count <= 0) {
+    return out;
+  }
   if (count === 1) {
     out.add(0);
     return out;
@@ -172,20 +190,20 @@ export function UsageStackedAreaCard(props: {
   kind: "model" | "agent";
   resolveLabel: (series: UsageTrendSeriesDef) => string;
   onSelectSeries?: (series: UsageTrendSeriesDef) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const locale = () => formatLocale();
   const plotWidth = signal(defaultPlotWidth);
-  const plotHeight = () =>
+  const plotHeight = (): 180 | 144 =>
     props.compact ? plotHeightPhone : plotHeightDesktop;
 
-  const hasData = () =>
+  const hasData = (): boolean =>
     props.trend.series.length > 0 && props.trend.maxBucketTotal > 0;
 
-  const seriesColors = () =>
+  const seriesColors = (): string[] =>
     props.trend.series.map((s, idx) => seriesColorOf(c(), idx, s.isOther));
 
-  const svgSrc = () =>
+  const svgSrc = (): string =>
     buildStackedAreaSvg(
       props.trend,
       plotWidth(),
@@ -194,11 +212,14 @@ export function UsageStackedAreaCard(props: {
       seriesColors(),
     );
 
-  const ticks = () => visibleTicks(props.trend.buckets.length, props.compact);
+  const ticks = (): Set<number> =>
+    visibleTicks(props.trend.buckets.length, props.compact);
 
-  const yLabels = () => {
+  const yLabels = (): string[] => {
     const peak = props.trend.maxBucketTotal;
-    if (peak <= 0) return ["0"];
+    if (peak <= 0) {
+      return ["0"];
+    }
     return [
       formatTrendVal(peak, props.metric, locale()),
       formatTrendVal(peak / 2, props.metric, locale()),
@@ -207,8 +228,13 @@ export function UsageStackedAreaCard(props: {
   };
 
   const bucketHint = (bucketIdx: number): string[] => {
-    const bucket = props.trend.buckets[bucketIdx];
-    if (!bucket) return [];
+    if (bucketIdx < 0) {
+      return [];
+    }
+    const bucket = props.trend.buckets.at(bucketIdx);
+    if (!bucket) {
+      return [];
+    }
     const lines = [
       `${bucket.label} · ${formatTrendVal(bucket.total, props.metric, locale())}`,
     ];
@@ -293,7 +319,9 @@ export function UsageStackedAreaCard(props: {
               {/* Stacked SVG plot + invisible hover hit slots */}
               <View
                 onLayout={({ bounds }) => {
-                  if (bounds.size.width > 0) plotWidth.set(bounds.size.width);
+                  if (bounds.size.width > 0) {
+                    plotWidth.set(bounds.size.width);
+                  }
                 }}
                 style={{
                   flex: 1,
@@ -326,9 +354,10 @@ export function UsageStackedAreaCard(props: {
             <View style={{ ...row, paddingLeft: yAxisWidth + space[8] }}>
               <Each of={[...props.trend.buckets]} key={(b) => b.key}>
                 {(bucket, idx) => {
-                  const show = () => ticks().has(idx());
-                  const first = () => idx() === 0;
-                  const last = () => idx() === props.trend.buckets.length - 1;
+                  const show = (): boolean => ticks().has(idx());
+                  const first = (): boolean => idx() === 0;
+                  const last = (): boolean =>
+                    idx() === props.trend.buckets.length - 1;
                   return (
                     <View
                       style={{
@@ -370,9 +399,10 @@ export function UsageStackedAreaCard(props: {
             >
               <Each of={[...props.trend.series]} key={(s) => s.id}>
                 {(series, idx) => {
-                  const clickable = () =>
+                  const clickable = (): boolean =>
                     !series().isOther && Boolean(props.onSelectSeries);
-                  const displayName = () => props.resolveLabel(series());
+                  const displayName = (): string =>
+                    props.resolveLabel(series());
                   return (
                     <View
                       role={clickable() ? "button" : undefined}
@@ -393,7 +423,7 @@ export function UsageStackedAreaCard(props: {
                       }
                       onPress={
                         clickable()
-                          ? () => props.onSelectSeries?.(series())
+                          ? (): void => props.onSelectSeries?.(series())
                           : undefined
                       }
                       style={{

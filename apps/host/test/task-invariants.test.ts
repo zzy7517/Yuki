@@ -2,6 +2,8 @@
  * Regression tests for TaskGraph, TaskBoard, TaskQuestions, TaskRunner, and draft confirmation
  * safety invariants (V-51..V-58).
  */
+import { sqlText, rowOf } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import {
   statusEntry,
@@ -81,7 +83,8 @@ const questionsInDb = (
   world: World,
   taskId: string,
 ): { id: string; status: string }[] =>
-  world.host.store.all<{ id: string; status: string }>(
+  world.host.store.readAll(
+    rowOf({ id: sqlText, status: sqlText }),
     "SELECT id, status FROM task_question WHERE task_id = ? ORDER BY rowid ASC",
     taskId,
   );
@@ -99,16 +102,17 @@ async function waitRun(
         current !== undefined &&
         status === "completed" &&
         current.status === "failed"
-      )
+      ) {
         throw new Error(
           `run #${index} of ${taskId} failed unexpectedly: ${current.error ?? "unknown error"}`,
         );
+      }
       return current?.status === status;
     },
     `run #${index} of ${taskId} to be ${status} (is ${taskRuns(world, taskId)[index]?.status ?? "none"})`,
     20_000,
   );
-  return taskRuns(world, taskId)[index]!;
+  return expectPresent(taskRuns(world, taskId)[index]);
 }
 
 describe("TaskGraph invariants (V-51, V-58)", () => {
@@ -130,17 +134,19 @@ describe("TaskGraph invariants (V-51, V-58)", () => {
       status: "cancelled",
     };
     const graph = new TaskGraph([task, target], []);
-    expect(() => graph.checkEdge("a", "b")).toThrow(
-      '#2 "B" is cancelled, so #1 "A" cannot wait for it',
-    );
-    expect(() => graph.checkParent("a", "missing")).toThrow(
-      "no such task: missing",
-    );
+    expect(() => {
+      graph.checkEdge("a", "b");
+    }).toThrow('#2 "B" is cancelled, so #1 "A" cannot wait for it');
+    expect(() => {
+      graph.checkParent("a", "missing");
+    }).toThrow("no such task: missing");
     const existing = new TaskGraph(
       [task, target],
       [{ taskId: "a", dependsOnId: "b", requireDone: false }],
     );
-    expect(() => existing.checkEdge("a", "b")).not.toThrow();
+    expect(() => {
+      existing.checkEdge("a", "b");
+    }).not.toThrow();
   });
 
   it("preserves ancestor requireDone=true when a descendant also has requireDone=false on the same dependency (V-51)", () => {
@@ -246,32 +252,32 @@ describe("TaskGraph invariants (V-51, V-58)", () => {
     ];
 
     // Child directly depends on parent
-    expect(() =>
+    expect(() => {
       new TaskGraph(baseTasks, [
         { taskId: "c", dependsOnId: "p", requireDone: false },
-      ]).checkParent("c", "p"),
-    ).toThrow(/cannot be a subtask of .*: that would close a cycle/);
+      ]).checkParent("c", "p");
+    }).toThrow(/cannot be a subtask of .*: that would close a cycle/u);
 
     // Parent directly depends on child
-    expect(() =>
+    expect(() => {
       new TaskGraph(baseTasks, [
         { taskId: "p", dependsOnId: "c", requireDone: false },
-      ]).checkParent("c", "p"),
-    ).toThrow(/cannot be a subtask of .*: that would close a cycle/);
+      ]).checkParent("c", "p");
+    }).toThrow(/cannot be a subtask of .*: that would close a cycle/u);
 
     // Child depends on ancestor of parent (gp)
-    expect(() =>
+    expect(() => {
       new TaskGraph(baseTasks, [
         { taskId: "c", dependsOnId: "gp", requireDone: false },
-      ]).checkParent("c", "p"),
-    ).toThrow(/cannot be a subtask of .*: that would close a cycle/);
+      ]).checkParent("c", "p");
+    }).toThrow(/cannot be a subtask of .*: that would close a cycle/u);
 
     // Ancestor of parent (gp) depends on descendant of child (gc)
-    expect(() =>
+    expect(() => {
       new TaskGraph(baseTasks, [
         { taskId: "gp", dependsOnId: "gc", requireDone: false },
-      ]).checkParent("c", "p"),
-    ).toThrow(/cannot be a subtask of .*: that would close a cycle/);
+      ]).checkParent("c", "p");
+    }).toThrow(/cannot be a subtask of .*: that would close a cycle/u);
   });
 });
 
@@ -468,12 +474,15 @@ describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-
       initGitRepo(repoDir);
       const { project } = await world.project(repoDir);
       const worker = await world.agent("Worker", "claude");
-      const created = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
+      const createdTasks = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
           projectId: project.id,
           tasks: [{ title: "Ask race", assignee: worker.id }],
-        })
-      ).tasks[0]!;
+        },
+      );
+      const created = expectPresent(createdTasks.tasks[0]);
       const board = world.host.product.tasks.board;
       board.update(
         created.id,
@@ -571,12 +580,15 @@ describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-
 
       // 1. Moving out of blocked to todo / backlog / in_review cancels the pending question.
       for (const nextStatus of ["todo", "backlog", "in_review"] as const) {
-        const t = (
-          await world.call<TaskResults["create"]>("tasks", "create", {
+        const createdTasks = await world.call<TaskResults["create"]>(
+          "tasks",
+          "create",
+          {
             projectId: project.id,
             tasks: [{ title: `Move to ${nextStatus}`, assignee: worker.id }],
-          })
-        ).tasks[0]!;
+          },
+        );
+        const t = expectPresent(createdTasks.tasks[0]);
         board.update(t.id, { status: "in_progress" }, USER);
         const run = runs.create(t.id, null, null, null, true);
         const view = await questions.ask({
@@ -599,18 +611,24 @@ describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-
       }
 
       // 2. Becoming a plan (even with a blocked child so derived status stays blocked) cancels the question.
-      const parent = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
+      const createdTasks2 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
           projectId: project.id,
           tasks: [{ title: "Becomes plan", assignee: worker.id }],
-        })
-      ).tasks[0]!;
-      const child = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
+        },
+      );
+      const parent = expectPresent(createdTasks2.tasks[0]);
+      const createdTasks3 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
           projectId: project.id,
           tasks: [{ title: "Blocked child", assignee: worker.id }],
-        })
-      ).tasks[0]!;
+        },
+      );
+      const child = expectPresent(createdTasks3.tasks[0]);
       board.update(parent.id, { status: "in_progress" }, USER);
       board.update(child.id, { status: "blocked" }, USER);
 
@@ -652,16 +670,21 @@ describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-
       const USER = { kind: "user" as const, agentId: null };
 
       // Shared cancelled dependency
-      const dep = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
+      const createdTasks = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
           projectId: project.id,
           tasks: [{ title: "Cancelled dep", assignee: worker.id }],
-        })
-      ).tasks[0]!;
+        },
+      );
+      const dep = expectPresent(createdTasks.tasks[0]);
 
       // V-55: task blocked by dependency_cancelled, then adopted as plan with a blocked child
-      const planTask = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
+      const createdTasks2 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
           projectId: project.id,
           tasks: [
             {
@@ -670,18 +693,24 @@ describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-
               dependsOn: [{ task: dep.id }],
             },
           ],
-        })
-      ).tasks[0]!;
-      const blockedChild = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
+        },
+      );
+      const planTask = expectPresent(createdTasks2.tasks[0]);
+      const createdTasks3 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
           projectId: project.id,
           tasks: [{ title: "Blocked subtask", assignee: worker.id }],
-        })
-      ).tasks[0]!;
+        },
+      );
+      const blockedChild = expectPresent(createdTasks3.tasks[0]);
 
       // V-56: task blocked by dependency_cancelled, then archived
-      const archivedTask = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
+      const createdTasks4 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
           projectId: project.id,
           tasks: [
             {
@@ -690,8 +719,9 @@ describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-
               dependsOn: [{ task: dep.id }],
             },
           ],
-        })
-      ).tasks[0]!;
+        },
+      );
+      const archivedTask = expectPresent(createdTasks4.tasks[0]);
 
       board.update(dep.id, { status: "cancelled" }, USER);
       board.blockOnCancelled(planTask.id);
@@ -727,14 +757,19 @@ describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-
 
       // V-56: archivedTask stays archived and blocked (not resurrected to todo)
       // Note: removeDependency itself records a dependency entry on archivedTask, so test un-cancelling dep instead on a second archived task!
-      const dep2 = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
+      const createdTasks5 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
           projectId: project.id,
           tasks: [{ title: "Cancelled dep 2", assignee: worker.id }],
-        })
-      ).tasks[0]!;
-      const archivedTask2 = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
+        },
+      );
+      const dep2 = expectPresent(createdTasks5.tasks[0]);
+      const createdTasks6 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
           projectId: project.id,
           tasks: [
             {
@@ -743,8 +778,9 @@ describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-
               dependsOn: [{ task: dep2.id }],
             },
           ],
-        })
-      ).tasks[0]!;
+        },
+      );
+      const archivedTask2 = expectPresent(createdTasks6.tasks[0]);
       board.update(dep2.id, { status: "cancelled" }, USER);
       board.blockOnCancelled(archivedTask2.id);
       board.archive(archivedTask2.id, USER);
@@ -925,7 +961,7 @@ describe("TaskRunner ask_user wake guard (V-53)", () => {
     let parentTurnCount = 0;
 
     const turn = async (said: ScriptedTurn) => {
-      const tools = (await toolsOf(said))!;
+      const tools = expectPresent(await toolsOf(said));
       if (said.input.includes("PARENT_TASK_V53")) {
         parentTurnCount += 1;
         if (parentTurnCount === 1) {
@@ -968,8 +1004,10 @@ describe("TaskRunner ask_user wake guard (V-53)", () => {
       const workerA = await world.agent("WorkerA", "claude");
       const workerB = await world.agent("WorkerB", "claude");
 
-      const parentTask = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
+      const createdTasks = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
           projectId: project.id,
           tasks: [
             {
@@ -978,10 +1016,13 @@ describe("TaskRunner ask_user wake guard (V-53)", () => {
               assignee: workerA.id,
             },
           ],
-        })
-      ).tasks[0]!;
-      const peerTask = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
+        },
+      );
+      const parentTask = expectPresent(createdTasks.tasks[0]);
+      const createdTasks2 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
           projectId: project.id,
           tasks: [
             {
@@ -990,8 +1031,9 @@ describe("TaskRunner ask_user wake guard (V-53)", () => {
               assignee: workerB.id,
             },
           ],
-        })
-      ).tasks[0]!;
+        },
+      );
+      const peerTask = expectPresent(createdTasks2.tasks[0]);
 
       await world.follow(`tasks.${parentTask.id}`);
       await world.follow(`tasks.${peerTask.id}`);
@@ -1005,7 +1047,9 @@ describe("TaskRunner ask_user wake guard (V-53)", () => {
       await waitRun(world, peerTask.id, "completed", 0);
 
       // Give pump/event loop a brief window to surface any spurious second run.
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 150);
+      });
 
       expect(parentTurnCount).toBe(1);
       expect(taskRuns(world, parentTask.id)).toHaveLength(1);

@@ -1,10 +1,3 @@
-import type { AgentView, MachineView } from "@yuki/client-contracts";
-import { mentionLabel } from "@yuki/client-contracts/composer-target";
-import type { ViewStyle } from "nsh";
-import type { SelectItem } from "nsh/base";
-import { Select } from "nsh/base";
-import { View } from "nsh";
-import { AgentFace } from "./agent-face";
 import {
   colors,
   focusRing,
@@ -14,10 +7,9 @@ import {
   Screen,
   textFaces,
   textStyle,
-} from "./theme";
-import { Button } from "../ui/button";
-import { Icon, Label } from "../ui/text";
-import {
+  Button,
+  Icon,
+  Label,
   avatar,
   control,
   icon,
@@ -25,7 +17,14 @@ import {
   radius,
   shadow,
   space,
-} from "./tokens";
+} from "../ui";
+import type { AgentView, MachineView } from "@yuki/client-contracts";
+import { mentionLabel } from "@yuki/client-contracts/composer-target";
+import { type ViewStyle, View, type JSX } from "nsh";
+import { type SelectItem, Select } from "nsh/base";
+
+import { AgentFace } from "./agent-face";
+
 import { uiText } from "../i18n";
 import { useHost } from "../services/host";
 import { canLead, leaderCandidates } from "../services/leader";
@@ -64,30 +63,35 @@ export function LeaderSelect(props: {
   accessibilityLabel?: string;
   /** The agents to list, where the caller already has them; else those on the machine. */
   candidates?: () => AgentView[];
-}) {
+}): JSX.Element {
   const c = colors();
   const type = textFaces();
   const fonts = Fonts();
   const layout = Screen();
   const host = useHost();
-  const phone = () => layout() === "phone";
+  const phone = (): boolean => layout() === "phone";
   const candidates =
     props.candidates ??
-    (() =>
+    ((): AgentView[] =>
       leaderCandidates(
         host.people(),
         props.machineId,
         host.list<MachineView>("machines").find((one) => one.kind === "primary")
           ?.id,
       ));
-  const chosen = () => candidates().find((agent) => agent.id === props.value);
+  const chosen = (): AgentView | undefined =>
+    candidates().find((agent) => agent.id === props.value);
   /** The rows in the order drawn: those that can be a Leader by name, then the rest. */
-  const rows = () => {
+  const rows = (): AgentView[] => {
     const all = candidates();
-    return [...all.filter(canLead), ...all.filter((agent) => !canLead(agent))];
+    return [
+      ...all.filter((agent) => canLead(agent)),
+      ...all.filter((agent) => !canLead(agent)),
+    ];
   };
   /** The machine has agents, and not one of them can be a Leader. */
-  const noneCanLead = () => rows().length > 0 && !rows().some(canLead);
+  const noneCanLead = (): boolean =>
+    rows().length > 0 && !rows().some((agent) => canLead(agent));
   // Two agents of one name are told apart as `@` tells them: by the start of their id.
   const items = () =>
     noneCanLead()
@@ -103,15 +107,17 @@ export function LeaderSelect(props: {
    * What the empty list says: the machine's name, as a person knows it, for "no agent on it yet";
    * a project with no folder yet is on no machine, and says to link one.
    */
-  const machine = () =>
-    props.machineId === ""
-      ? uiText("noFolderTitle")
-      : props.machineId
-        ? (host
-            .list<MachineView>("machines")
-            .find((one) => one.id === props.machineId)?.name ?? props.machineId)
-        : uiText("sshHostThisComputer");
-  const item = (id: string, title: string) => {
+  const machine = (): string => {
+    if (props.machineId === "") {
+      return uiText("noFolderTitle");
+    }
+    return props.machineId !== undefined && props.machineId !== ""
+      ? (host
+          .list<MachineView>("machines")
+          .find((one) => one.id === props.machineId)?.name ?? props.machineId)
+      : uiText("sshHostThisComputer");
+  };
+  const item = (id: string, title: string): JSX.Element => {
     // Dimmed and saying so: the agent is on the machine, and is no Leader.
     const noLeader = !canLead(candidates().find((agent) => agent.id === id));
     return (
@@ -246,8 +252,8 @@ export function LeaderSelect(props: {
             borderColor: c().border,
             borderRadius: radius.md,
             backgroundColor: c().input,
-            cursor: props.disabled ? "default" : "pointer",
-            opacity: props.disabled ? opacity.disabled : undefined,
+            cursor: props.disabled === true ? "default" : "pointer",
+            opacity: props.disabled === true ? opacity.disabled : undefined,
             ...props.triggerStyle,
           }}
         >
@@ -267,7 +273,9 @@ export function LeaderSelect(props: {
         </View>
       }
       onChange={({ value }) => {
-        if (value) props.onChange(value);
+        if (value !== null && value !== "") {
+          props.onChange(value);
+        }
       }}
     />
   );

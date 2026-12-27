@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   AgentRuntime,
   AgentRuntimeInfo,
@@ -195,7 +196,7 @@ function FixtureBody() {
         ids?: boolean;
       };
       const rows = runtimesByMachine[machineId ?? "m-local"] ?? [];
-      if (ids) {
+      if (ids === true) {
         return {
           ids: rows
             .filter((row) => row.status !== "missing")
@@ -203,7 +204,7 @@ function FixtureBody() {
           runtimes: [],
         };
       }
-      if (runtime) {
+      if (runtime !== undefined) {
         const found: AgentRuntimeInfo = rows.find(
           (row) => row.id === runtime,
         ) ?? {
@@ -230,7 +231,10 @@ function FixtureBody() {
           ...(kept.defaultBugReviewerByHost ?? {}),
           ...(change.defaultBugReviewerByHost ?? {}),
         },
-        draftTimeout: { ...kept.draftTimeout!, ...(change.draftTimeout ?? {}) },
+        draftTimeout: {
+          ...expectPresent(kept.draftTimeout),
+          ...change.draftTimeout,
+        },
       };
       Object.assign(kept, next);
       host.state.update((state) => ({
@@ -263,7 +267,7 @@ function FixtureBody() {
           <View
             role="button"
             accessibilityLabel="Remove Dev Linux"
-            onPress={() =>
+            onPress={() => {
               host.state.update((state) => ({
                 ...state,
                 targets: {
@@ -274,8 +278,8 @@ function FixtureBody() {
                     sections: { list: [localMachine] },
                   },
                 },
-              }))
-            }
+              }));
+            }}
           >
             <Text>Remove Dev Linux</Text>
           </View>

@@ -91,7 +91,7 @@ function appendDiffLines(
   fileKey: string,
   view: WorkspaceDiffView,
   deleted: boolean,
-) {
+): void {
   const { split, folded, expandedFolds } = input;
   const drawing = diffDrawingOf(view, split);
   if (!drawing.count && !deleted && !view.truncated && !drawing.rows.length) {
@@ -106,7 +106,11 @@ function appendDiffLines(
     const entry = drawing.rows[i]!;
     const hidden = folded ? drawing.folds.get(i) : undefined;
     const foldKey = `${fileKey}:fold-${entry.key}`;
-    if (hidden && !expandedFolds.has(foldKey)) {
+    if (
+      hidden !== undefined &&
+      Boolean(hidden) &&
+      !expandedFolds.has(foldKey)
+    ) {
       list.push({
         key: `fold:${foldKey}`,
         kind: "diff-fold",
@@ -145,7 +149,7 @@ function appendFileBody(
   input: ChangeRowsInput,
   item: WorkspaceChangeView,
   fileKey: string,
-) {
+): void {
   const error = input.errors.get(fileKey);
   if (error !== undefined) {
     list.push({
@@ -159,22 +163,31 @@ function appendFileBody(
   }
   const view = input.diffs.get(fileKey);
   if (!view) {
-    if (!input.stopped)
+    if (!input.stopped) {
       list.push({ key: `loading:${fileKey}`, kind: "file-loading", fileKey });
+    }
     return;
   }
   const deleted = view.change === "deleted" || item.change === "deleted";
-  const notice = (reason: string, text: string) =>
+  const notice = (reason: string, text: string): number =>
     list.push({
       key: `notice:${fileKey}:${reason}`,
       kind: "file-notice",
       fileKey,
       text,
     });
-  if (view.binary) notice("binary", uiText("workspaceFileBinary"));
-  if (deleted) notice("deleted", uiText("workspaceDeleted"));
-  if (view.truncated) notice("truncated", uiText("workspaceDiffTooBig"));
-  if (!view.binary) appendDiffLines(list, input, item, fileKey, view, deleted);
+  if (view.binary) {
+    notice("binary", uiText("workspaceFileBinary"));
+  }
+  if (deleted) {
+    notice("deleted", uiText("workspaceDeleted"));
+  }
+  if (view.truncated) {
+    notice("truncated", uiText("workspaceDiffTooBig"));
+  }
+  if (!view.binary) {
+    appendDiffLines(list, input, item, fileKey, view, deleted);
+  }
 }
 
 /** Stable row keys also drive jump-to-file and keep expanded folds across redraws. */

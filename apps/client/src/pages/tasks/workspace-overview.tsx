@@ -16,7 +16,18 @@ import {
   type ListRef,
   type Signal,
 } from "nsh";
+
+import { RollingNumber } from "../../ui/rolling-number";
+import { LinearStatusIcon } from "../../components/status-dot";
+
+import { uiText } from "../../i18n";
+import { justCompleted } from "../../services/completed";
+import { useHost } from "../../services/host";
+import { clock24 } from "../../services/time-format";
 import {
+  Empty,
+  hint,
+  SearchField,
   Button,
   colors,
   focusRing,
@@ -24,25 +35,18 @@ import {
   Label,
   row,
   type Layout,
-} from "../../components";
-import { hoverFade } from "../../components/motion";
-import { RollingNumber } from "../../ui/rolling-number";
-import { LinearStatusIcon } from "../../components/status-dot";
-import {
+  hoverFade,
   border,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { justCompleted } from "../../services/completed";
-import { useHost } from "../../services/host";
-import { clock24 } from "../../services/time-format";
-import { Empty, hint, SearchField } from "../../ui";
+  type ActiveFilter,
+  FilterBar,
+} from "../../ui";
 import { createRovingFocus } from "../../ui/behaviors";
-import { type ActiveFilter, FilterBar } from "../../ui/filter-bar";
+
 import {
   buildQuestionIndex,
   formatLeaderTaskTime,
@@ -91,7 +95,7 @@ const tones = {
   today: "green",
 } as const;
 
-function filterName(filter: OverviewFilter) {
+function filterName(filter: OverviewFilter): string {
   switch (filter) {
     case "all":
       return uiText("overviewAllStatuses");
@@ -106,7 +110,7 @@ function filterName(filter: OverviewFilter) {
 }
 
 /** The 24 marks share the local day's clock. Only hours with deliveries rise above the baseline. */
-function DeliveryHours(props: { hours: number[] }) {
+function DeliveryHours(props: { hours: number[] }): JSX.Element {
   const c = colors();
   const peak = computed(() => Math.max(1, ...props.hours));
   return (
@@ -144,7 +148,7 @@ function ActivityStrip(props: {
   compact: boolean;
   filter: OverviewFilter;
   onChange: (value: OverviewFilter) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const roving = createRovingFocus<Stage>({
     items: () => stages.map((id) => ({ id })),
@@ -162,14 +166,14 @@ function ActivityStrip(props: {
     >
       <Each of={stages}>
         {(stage) => {
-          const count = () => props.summary.counts[stage()];
-          const unavailable = () =>
+          const count = (): number => props.summary.counts[stage()];
+          const unavailable = (): boolean =>
             stage() === "today" && props.summary.missingTime && !count();
-          const clear = () => stage() === "attention" && !count();
-          const selected = () => props.filter === stage();
-          const label = () =>
+          const clear = (): boolean => stage() === "attention" && !count();
+          const selected = (): boolean => props.filter === stage();
+          const label = (): string =>
             clear() ? uiText("overviewClear") : filterName(stage());
-          const description = () =>
+          const description = (): string =>
             unavailable()
               ? uiText("overviewNoTime")
               : stage() === "today"
@@ -179,7 +183,9 @@ function ActivityStrip(props: {
             <View
               testID={`overview-${stage()}`}
               role="button"
-              ref={(node) => roving.register(stage(), node)}
+              ref={(node) => {
+                roving.register(stage(), node);
+              }}
               focusable={roving.isTabStop(stage())}
               accessibilityLabel={
                 unavailable()
@@ -289,37 +295,41 @@ function OverviewRow(props: {
   names: ReadonlyMap<string, string>;
   now: number;
   onOpen: (id: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const host = useHost();
-  const task = () => props.entry.task;
+  const task = (): BoardTaskView => props.entry.task;
   const state = computed(() =>
     describeOverviewTask(props.entry, {
       agent: host.agent,
       machineName: host.names.machine,
     }),
   );
-  const project = () =>
+  const project = (): string =>
     projectNames(task(), props.names) || uiText("dispatchUnassignedSector");
-  const executor = () => executorName(executorOf(task()), host.agentDisplay);
-  const number = () => `#${task().number}`;
-  const time = () => {
+  const executor = (): string =>
+    executorName(executorOf(task()), host.agentDisplay);
+  const number = (): string => `#${task().number}`;
+  const time = (): string => {
     const at = task().completedAt;
     return at !== undefined && localDay(at) === localDay(props.now)
       ? clock24(at)
       : formatLeaderTaskTime(props.entry, props.now).shortLabel;
   };
-  const status = () => {
-    if (props.entry.archived) return uiText("archivedTitle");
-    if (props.entry.kind === "waiting" || props.entry.kind === "running")
+  const status = (): string => {
+    if (props.entry.archived === true) {
+      return uiText("archivedTitle");
+    }
+    if (props.entry.kind === "waiting" || props.entry.kind === "running") {
       return state().meaning;
+    }
     return state().inlineLabel ?? state().meaning;
   };
-  const impact = () => {
+  const impact = (): string | undefined => {
     const count = task().downstreamBlockCount ?? 0;
     return count > 0 ? uiText("taskPriorityBlocks", { count }) : undefined;
   };
-  const full = () =>
+  const full = (): string =>
     [
       number(),
       task().title,
@@ -337,7 +347,9 @@ function OverviewRow(props: {
       role="button"
       accessibilityLabel={full()}
       tooltip={hint(full(), c)}
-      onPress={() => props.onOpen(task().id)}
+      onPress={() => {
+        props.onOpen(task().id);
+      }}
       hoverStyle={{ backgroundColor: c().selectedSoft }}
       activeStyle={{ backgroundColor: c().selected }}
       focusVisibleStyle={focusRing(c(), "inset")}
@@ -459,16 +471,22 @@ export function TaskWorkspaceOverview(props: {
   onQuery: (query: string) => void;
   onOpen: (id: string) => void;
   onCreate?: (() => void) | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const phone = () => props.layout === "phone";
-  const compact = () => props.layout !== "desktop";
+  const phone = (): boolean => props.layout === "phone";
+  const compact = (): boolean => props.layout !== "desktop";
   const now = signal(Date.now());
   effect(() => {
-    if (props.hidden || lifecycle() === "background") return;
+    if (props.hidden || lifecycle() === "background") {
+      return;
+    }
     now.set(Date.now());
-    const timer = setInterval(() => now.set(Date.now()), 60_000);
-    cleanup(() => clearInterval(timer));
+    const timer = setInterval(() => {
+      now.set(Date.now());
+    }, 60_000);
+    cleanup(() => {
+      clearInterval(timer);
+    });
   });
   const day = computed(() => localDay(now()));
   const questions = computed(() =>
@@ -492,17 +510,24 @@ export function TaskWorkspaceOverview(props: {
   const rows = computed(() =>
     summary().results(filter(), props.query, props.names),
   );
-  const searching = () => !!props.query.trim();
-  const narrowed = () => filter() !== "all" || !!props.activeFilters.length;
-  const seeToday = () =>
+  const searching = (): boolean => props.query.trim() !== "";
+  const narrowed = (): boolean =>
+    filter() !== "all" || props.activeFilters.length > 0;
+  const seeToday = (): boolean =>
     !searching() && filter() === "attention" && summary().counts.today > 0;
-  const emptyTitle = () => {
-    if (searching())
+  const emptyTitle = (): string => {
+    if (searching()) {
       return uiText("noTasksMatchQuery", { query: props.query.trim() });
-    if (filter() === "attention") return uiText("overviewNoActions");
-    if (filter() === "queued") return uiText("overviewQueueClear");
-    if (filter() === "today" && summary().missingTime)
+    }
+    if (filter() === "attention") {
+      return uiText("overviewNoActions");
+    }
+    if (filter() === "queued") {
+      return uiText("overviewQueueClear");
+    }
+    if (filter() === "today" && summary().missingTime) {
       return uiText("overviewNoTime");
+    }
     return uiText(narrowed() ? "noTasksMatchTheFilters" : "noTasksYet");
   };
   const scopeKey = computed(() =>
@@ -561,8 +586,10 @@ export function TaskWorkspaceOverview(props: {
           value={props.query}
           onChange={props.onQuery}
           onSubmit={() => {
-            const first = rows()[0];
-            if (searching() && first) props.onOpen(first.task.id);
+            const first = rows().at(0);
+            if (searching() && first) {
+              props.onOpen(first.task.id);
+            }
           }}
           style={{ flex: 1 }}
         />
@@ -580,7 +607,9 @@ export function TaskWorkspaceOverview(props: {
           testID="overview-statistics"
           tone="ghost"
           size={phone() ? control.touch : control.lg}
-          onPress={() => statistics.set(!statistics())}
+          onPress={() => {
+            statistics.set(!statistics());
+          }}
         />
         <TaskMenu
           width={statusMenuWidth}
@@ -598,7 +627,9 @@ export function TaskWorkspaceOverview(props: {
           <TaskMenuItem
             label={filterName("all")}
             checked={filter() === "all"}
-            onSelect={() => filter.set("all")}
+            onSelect={() => {
+              filter.set("all");
+            }}
           />
           <Each of={TASK_STATUSES}>
             {(status) => (
@@ -606,7 +637,9 @@ export function TaskWorkspaceOverview(props: {
                 label={statusName(status())}
                 checked={filter() === status()}
                 leading={<TaskGlyph status={status()} size={icon.sm} />}
-                onSelect={() => filter.set(status())}
+                onSelect={() => {
+                  filter.set(status());
+                }}
               />
             )}
           </Each>
@@ -636,11 +669,17 @@ export function TaskWorkspaceOverview(props: {
                           : "newTask",
                 )}
                 onPress={() => {
-                  if (seeToday()) filter.set("today");
-                  else if (searching()) props.onQuery("");
-                  else if (filter() !== "all") filter.set("all");
-                  else if (narrowed()) props.clearFilters();
-                  else props.onCreate?.();
+                  if (seeToday()) {
+                    filter.set("today");
+                  } else if (searching()) {
+                    props.onQuery("");
+                  } else if (filter() !== "all") {
+                    filter.set("all");
+                  } else if (narrowed()) {
+                    props.clearFilters();
+                  } else {
+                    props.onCreate?.();
+                  }
                 }}
               />
             </If>

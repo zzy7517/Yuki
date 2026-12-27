@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open } from "nsh/test";
 import { test } from "./async-test";
 import { palette } from "../src/components/theme";
@@ -22,7 +23,7 @@ test("a confirmed steward does not hide a later switch from another window", asy
   expect(app.shows("label:Steward >> text:Ada")).toBe(true);
 });
 
-for (const scheme of ["light", "dark"] as const)
+for (const scheme of ["light", "dark"] as const) {
   test(`steward picker hovers without fill and shifts label from muted to ink (${scheme})`, async () => {
     const c = palette(scheme);
     const app = await open(fixture, {
@@ -49,6 +50,7 @@ for (const scheme of ["light", "dark"] as const)
       rgba(c.muted),
     );
   });
+}
 
 test("steward picker opens, switches steward, stays visible with no steward, and omits saving/saved indicators", async () => {
   const c = palette("light", "default");
@@ -111,8 +113,10 @@ test("steward picker scrolls to an agent the window cannot show at once", async 
   const zed = app.layout("label:Zed");
   expect(menu).toBeTruthy();
   expect(zed).toBeTruthy();
-  expect(zed!.y).toBeGreaterThan(menu!.y + menu!.height);
-  await app.scroll("role:menu", 100000);
+  expect(expectPresent(zed).y).toBeGreaterThan(
+    expectPresent(menu).y + expectPresent(menu).height,
+  );
+  await app.scroll("role:menu", 100_000);
   await app.press("label:Zed");
   await app.waitFor("label:Steward >> text:Zed");
 });
@@ -239,17 +243,17 @@ test("on a phone the picker is a sheet whose rows a finger can hit", async () =>
   });
   await app.waitFor("label:Steward");
   // The chat's bar keeps its face and name inside a phone's width.
-  const trigger = app.layout("label:Steward")!;
+  const trigger = expectPresent(app.layout("label:Steward"));
   expect(trigger.x).toBeGreaterThanOrEqual(0);
   expect(trigger.x + trigger.width).toBeLessThanOrEqual(390);
   await app.press("label:Steward");
   await app.waitFor("label:No steward");
   // The sheet is the window's, and every row in it is a finger's.
-  const menu = app.layout("role:menu")!;
+  const menu = expectPresent(app.layout("role:menu"));
   expect(menu.x).toBeGreaterThanOrEqual(0);
   expect(menu.x + menu.width).toBeLessThanOrEqual(390);
   for (const name of ["Ada", "Ben", "No steward"]) {
-    const row = app.layout(`role:menu >> label:${name}`)!;
+    const row = expectPresent(app.layout(`role:menu >> label:${name}`));
     expect(row).toBeTruthy();
     expect(row.height).toBeGreaterThanOrEqual(44);
     expect(row.x).toBeGreaterThanOrEqual(0);

@@ -1,6 +1,6 @@
-import type { ViewStyle } from "nsh";
+import { type ViewStyle, View, type JSX } from "nsh";
 import type { IconName } from "./icons";
-import { View } from "nsh";
+
 import { uiText } from "../i18n";
 import { touchSlop } from "./pointer";
 import { colors, row } from "./theme";
@@ -22,16 +22,18 @@ export function Chip(props: {
   style?: ViewStyle;
   onPress?: () => void;
   onRemove?: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const tone = () => props.tone ?? "neutral";
+  const tone = (): "blue" | "warning" | "red" | "neutral" =>
+    props.tone ?? "neutral";
   const press = createPressable({
     label: () => props.accessibilityLabel ?? props.label,
     selected: () => props.selected,
-    hoverBackground: () => (props.selected ? c().selected : c().selectedSoft),
+    hoverBackground: () =>
+      props.selected === true ? c().selected : c().selectedSoft,
     onPress: props.onPress,
   });
-  const removeName = () =>
+  const removeName = (): string =>
     props.removeLabel ?? uiText("chipRemove", { name: props.label });
   const removePress = createPressable({
     label: removeName,
@@ -39,18 +41,22 @@ export function Chip(props: {
     hoverBackground: () => c().selected,
     onPress: props.onRemove,
   });
-  const bg = () => (props.selected ? c().selected : c().surface);
-  const borderColor = () => (props.selected ? c().ink : c().border);
-  const textTone = () =>
-    tone() === "blue"
-      ? "blue"
-      : tone() === "warning"
-        ? "warningInk"
-        : tone() === "red"
-          ? "red"
-          : props.selected
-            ? "ink"
-            : "mutedInk";
+  const bg = (): string =>
+    props.selected === true ? c().selected : c().surface;
+  const borderColor = (): string =>
+    props.selected === true ? c().ink : c().border;
+  const textTone = (): "ink" | "red" | "blue" | "mutedInk" | "warningInk" => {
+    if (tone() === "blue") {
+      return "blue";
+    }
+    if (tone() === "warning") {
+      return "warningInk";
+    }
+    if (tone() === "red") {
+      return "red";
+    }
+    return props.selected === true ? "ink" : "mutedInk";
+  };
   return (
     <View
       style={{
@@ -76,7 +82,7 @@ export function Chip(props: {
             </If>
             <Label
               variant="small"
-              weight={props.selected ? weight.strong : weight.regular}
+              weight={props.selected === true ? weight.strong : weight.regular}
               tone={textTone()}
               lines={1}
             >
@@ -100,7 +106,7 @@ export function Chip(props: {
           </If>
           <Label
             variant="small"
-            weight={props.selected ? weight.strong : weight.regular}
+            weight={props.selected === true ? weight.strong : weight.regular}
             tone={textTone()}
             lines={1}
           >

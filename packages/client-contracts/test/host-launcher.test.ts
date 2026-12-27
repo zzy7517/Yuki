@@ -32,7 +32,7 @@ describe("desktop host launcher", () => {
         "windows",
         "file:///C:/Program%20Files/Yuki/nsh/bundle.nshc",
       ),
-    ).toBe("C:\\Program Files\\Yuki\\yuki-bootstrap.exe");
+    ).toBe(String.raw`C:\Program Files\Yuki\yuki-bootstrap.exe`);
   });
 
   it("decodes non-ASCII install directories on every desktop", () => {
@@ -47,7 +47,7 @@ describe("desktop host launcher", () => {
         "windows",
         "file:///C:/Users/%E5%BA%94%E7%94%A8/Yuki/nsh/bundle.nshc",
       ),
-    ).toBe("C:\\Users\\应用\\Yuki\\yuki-bootstrap.exe");
+    ).toBe(String.raw`C:\Users\应用\Yuki\yuki-bootstrap.exe`);
   });
 
   it("keeps UNC shares on Windows", () => {
@@ -56,7 +56,7 @@ describe("desktop host launcher", () => {
         new URL("file://server/share/Yuki/nsh/bundle.nshc"),
         "windows",
       ),
-    ).toBe("\\\\server\\share\\Yuki\\nsh\\bundle.nshc");
+    ).toBe(String.raw`\\server\share\Yuki\nsh\bundle.nshc`);
   });
 
   it("does not claim a launcher in a page or development source URL", () => {
@@ -72,7 +72,7 @@ describe("desktop host launcher", () => {
     expect(
       desktopHostLauncherCommand(
         "windows",
-        "C:\\Apps\\R&D (test)\\yuki-bootstrap.exe",
+        String.raw`C:\Apps\R&D (test)\yuki-bootstrap.exe`,
         "1.2.3",
       ),
     ).toEqual({
@@ -81,7 +81,7 @@ describe("desktop host launcher", () => {
         "/d",
         "/c",
         "call",
-        "C:\\Apps\\R&D (test)\\yuki-bootstrap.exe",
+        String.raw`C:\Apps\R&D (test)\yuki-bootstrap.exe`,
         "1.2.3",
       ],
     });

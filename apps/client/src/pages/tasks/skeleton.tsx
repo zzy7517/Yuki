@@ -1,6 +1,6 @@
-import { View } from "nsh";
-import { grow, Revealed, row, SkeletonBar } from "../../components";
-import { space } from "../../components/tokens";
+import { grow, row, space } from "../../ui";
+import { View, type JSX } from "nsh";
+import { Revealed, SkeletonBar } from "../../components";
 
 /** The bars' sizes: a line of text, a title, a status glyph's square, the list's trailing bar and
  * the detail's title and meta lines; a list row. */
@@ -9,7 +9,7 @@ const barWidth = { glyph: 16, trailing: 40, title: 184, meta: 92 } as const;
 const listRowHeight = 36;
 
 /** "Loading · list": 36px rows of a square, a bar and a 40px trailing bar. */
-export function TaskListSkeleton(props: { label: string }) {
+export function TaskListSkeleton(props: { label: string }): JSX.Element {
   return (
     <Revealed>
       <View
@@ -41,7 +41,7 @@ export function TaskListSkeleton(props: { label: string }) {
 }
 
 /** "Loading · detail": a title bar, a meta bar and five lines of text. */
-export function TaskDetailSkeleton(props: { label: string }) {
+export function TaskDetailSkeleton(props: { label: string }): JSX.Element {
   return (
     <Revealed>
       <View

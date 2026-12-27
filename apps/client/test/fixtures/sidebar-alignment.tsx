@@ -1,3 +1,4 @@
+import { row } from "../../src/ui";
 import type {
   AgentView,
   BoardTaskView,
@@ -7,7 +8,7 @@ import type {
 } from "@yuki/client-contracts";
 import type { Page } from "../../src/navigation/routes";
 import { mount, signal, View } from "nsh";
-import { row } from "../../src/components";
+
 import { DesktopSidebar } from "../../src/navigation/sidebar";
 import { createHost, Host } from "../../src/services/host";
 
@@ -197,7 +198,9 @@ function Fixture() {
           onArchived={() => {}}
           onPalette={() => {}}
           collapsed={collapsed()}
-          onToggle={() => collapsed.set(!collapsed())}
+          onToggle={() => {
+            collapsed.set(!collapsed());
+          }}
           taskId=""
           onOpenInboxTask={() => {}}
         />

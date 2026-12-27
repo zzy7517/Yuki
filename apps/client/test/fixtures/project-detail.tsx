@@ -1,5 +1,9 @@
+import { scriptedCall } from "./scripted-call";
+import { fixtureList, fixtureRecord } from "../fixture-values";
+import { expectPresent } from "../../../../test/expect-present";
 import { layerMachine, layerOps } from "./layerfs-machine";
 import type {
+  TaskResults,
   BoardTaskDetail,
   BoardTaskView,
   ConversationSummary,
@@ -10,7 +14,7 @@ import type {
   SkillPlacementView,
   SkillView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { mount, signal, Storage, Text, UrlScheme, View, windowSize } from "nsh";
 import { NotificationHost } from "../../src/components/notifications";
 import { Projects } from "../../src/pages/projects/projects";
@@ -106,9 +110,9 @@ const detail = (number: number, note: string): BoardTaskDetail =>
   ({
     id: `t${number}`,
     number,
-    title: tasks[number - 1]!.title,
+    title: expectPresent(tasks[number - 1]).title,
     status: "todo",
-    projectId: tasks[number - 1]!.projectId,
+    projectId: expectPresent(tasks[number - 1]).projectId,
     createdBy: { kind: "user" },
     assigneeAgentId: "ada",
     conversationId: null,
@@ -132,7 +136,7 @@ const detail = (number: number, note: string): BoardTaskDetail =>
 /** A task without an execution conversation exposes its description as the first timeline row. */
 function taskSections(number: number, note: string) {
   const task = detail(number, note);
-  const id = task.id + "-0";
+  const id = `${task.id}-0`;
   return {
     task,
     activity: [],
@@ -335,7 +339,7 @@ function Fixture(props: {
   /** What the projects are given, by the project's id; a change is kept, as a host would. */
   let given = givenAtStart();
   /** The library as the host keeps it, for the page's section to read. */
-  const drawSkills = () =>
+  const drawSkills = () => {
     host.state.update((state) => ({
       ...state,
       targets: {
@@ -352,6 +356,7 @@ function Fixture(props: {
         },
       },
     }));
+  };
   const newTask = signal(false);
   /** A group opened from the page's Groups tab, and the project a group is made in from it. */
   const openConversation = signal("");
@@ -365,16 +370,23 @@ function Fixture(props: {
     opened.set(id);
   };
   const openRelatedTask = (id: string) => {
-    if (id === opened()) return;
-    if (opened()) openedBefore.push(opened());
+    if (id === opened()) {
+      return;
+    }
+    if (opened()) {
+      openedBefore.push(opened());
+    }
     opened.set(id);
   };
-  const closeTask = () => opened.set(openedBefore.pop() ?? "");
-  const log = (target: string, action: string, args: unknown) =>
+  const closeTask = () => {
+    opened.set(openedBefore.pop() ?? "");
+  };
+  const log = (target: string, action: string, args: unknown) => {
     calls.update((lines) => [
       ...lines,
       `${target}.${action} ${JSON.stringify(args ?? {})}`,
     ]);
+  };
   /** What the host lists now: a change is kept for the next one, as a host would. */
   let current = props.runs === "yes" ? [...projects, labProject] : projects;
   const variant = UrlScheme.url() ?? "";
@@ -382,12 +394,13 @@ function Fixture(props: {
   const layer = layerMachine(variant);
   const guide =
     variant.includes("layer-guide") || variant.includes("layer-ready");
-  if (guide)
+  if (guide) {
     current = current.map((item) =>
       item.id === "p-lab" ? { ...item, git: true } : item,
     );
+  }
   const directories = UrlScheme.url()?.includes("multi-dir");
-  if (directories)
+  if (directories === true) {
     current = current.map((p) => ({
       ...p,
       primaryDirectoryId: "dir-notes",
@@ -403,6 +416,7 @@ function Fixture(props: {
         updatedAt: now,
       })),
     }));
+  }
   const list = (entries: ProjectView[]) => {
     current = entries;
     host.state.update((state) => ({
@@ -418,7 +432,7 @@ function Fixture(props: {
     status: "open",
     ops: [
       ...(guide ? layerOps : []),
-      ...(directories
+      ...(directories === true
         ? [
             "projects.addDirectory",
             "projects.createEmpty",
@@ -515,36 +529,49 @@ function Fixture(props: {
   }));
   // A host that has said hello, and (with `board: "none"`) says nothing of tasks.
   host.everConnected.set(true);
-  if (props.board === "none")
+  if (props.board === "none") {
     host.state.update((state) => ({
       ...state,
       ops: state.ops.filter((op) => !op.startsWith("tasks.")),
     }));
-  host.call = async <T,>(target: string, action: string, args?: unknown) => {
+  }
+  async function replyToHost(
+    target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<unknown> {
     log(target, action, args);
     const input = (args ?? {}) as Record<string, unknown>;
-    if (target === "layerfs")
-      return (await layer(action, String(input.machineId))) as T;
+    if (target === "layerfs") {
+      const result = await layer(action, String(input.machineId));
+      return result;
+    }
     if (target === "projects" && action === "createEmpty") {
       const created = project("empty", String(input.name), "", {
         directories: [],
         primaryDirectoryId: null,
       });
       list([...current, created]);
-      return { project: created } as T;
+      return { project: created };
     }
     if (target === "projects" && action === "setDirectoryDefaultBranch") {
       list(
         current.map((project) => {
-          if (project.id !== input.projectId) return project;
+          if (project.id !== input.projectId) {
+            return project;
+          }
           return {
             ...project,
             directories: (project.directories ?? []).map((dir) => {
-              if (dir.id !== input.directoryId) return dir;
+              if (dir.id !== input.directoryId) {
+                return dir;
+              }
               const updated = { ...dir };
-              if (typeof input.defaultBranch === "string")
+              if (typeof input.defaultBranch === "string") {
                 updated.defaultBranch = input.defaultBranch;
-              else delete updated.defaultBranch;
+              } else {
+                delete updated.defaultBranch;
+              }
               return updated;
             }),
           };
@@ -552,7 +579,7 @@ function Fixture(props: {
       );
       return {
         project: current.find((one) => one.id === input.projectId),
-      } as T;
+      };
     }
     if (target === "projects" && action === "removeDirectory") {
       throw new WireError("server", "directory_in_use", {
@@ -567,20 +594,22 @@ function Fixture(props: {
         : [];
       const ids = [...new Set([...one, ...many])];
       list(current.filter((entry) => !ids.includes(entry.id)));
-      return { deleted: ids } as T;
+      return { deleted: ids };
     }
     if (target === "projects" && action === "update") {
       const id = input.projectId as string;
       if (
         typeof input.description === "string" &&
         input.description.includes("secret")
-      )
+      ) {
         throw new WireError("server", "description_too_long", {
           code: "description_too_long",
           params: { max: 10_000 },
         });
-      if (input.archived === false && props.restore === "fails")
+      }
+      if (input.archived === false && props.restore === "fails") {
         throw new Error("the disk is full");
+      }
       list(
         current.map((entry) =>
           entry.id === id
@@ -599,27 +628,46 @@ function Fixture(props: {
             : entry,
         ),
       );
-      return {} as T;
+      return {};
     }
     if (target === "tasks" && action === "create") {
-      const made = (input.tasks as { title: string }[])[0]!;
+      const made = fixtureRecord(fixtureList(input.tasks)[0]);
+      if (typeof made.title !== "string") {
+        throw new TypeError("Missing task title");
+      }
+      const projectId =
+        typeof input.projectId === "string" ? input.projectId : null;
       return {
         tasks: [
-          task(9, made.title, (input.projectId as string | null) ?? null),
+          {
+            ...task(9, made.title, projectId),
+            projectId,
+            originConversationId: null,
+            description: "",
+            artifacts: [],
+            workspace: {
+              mode: "local",
+              base: null,
+              path: null,
+              branch: null,
+            },
+            runs: [],
+          },
         ],
-      } as T;
+      } satisfies TaskResults["create"];
     }
     if (target === "skills") {
       const id = input.id as string;
-      const skill = library.find((one) => one.id === id)!;
+      const skill = expectPresent(library.find((one) => one.id === id));
       const projectId = input.projectId as string;
       if (action === "addToProject") {
         // Its skills are given on the machine it is on, not from here.
-        if (projectId === "p-lab")
+        if (projectId === "p-lab") {
           throw new WireError("server", "that project is on another machine", {
             code: "remoteProject",
             params: {},
           });
+        }
         given = {
           ...given,
           [projectId]: [
@@ -659,10 +707,11 @@ function Fixture(props: {
         );
       }
       drawSkills();
-      return { skill } as T;
+      return { skill };
     }
-    return {} as T;
-  };
+    return {};
+  }
+  host.call = scriptedCall(replyToHost);
   const layout = () =>
     windowSize().width < 600
       ? "phone"
@@ -682,13 +731,19 @@ function Fixture(props: {
             onOpenTask={openTask}
             onRelatedTask={openRelatedTask}
             onCloseTask={closeTask}
-            onLeaveTasks={() => openTask("")}
+            onLeaveTasks={() => {
+              openTask("");
+            }}
             onCreateTask={(projectId) => {
               newTaskProject.set(projectId);
               newTask.set(true);
             }}
-            onOpenConversation={(id) => openConversation.set(id)}
-            onNewTopic={(projectId) => newGroupIn.set(projectId)}
+            onOpenConversation={(id) => {
+              openConversation.set(id);
+            }}
+            onNewTopic={(projectId) => {
+              newGroupIn.set(projectId);
+            }}
           />
         </View>
         <If when={newTask()}>
@@ -696,7 +751,9 @@ function Fixture(props: {
             phone={layout() === "phone"}
             projectId={newTaskProject() || undefined}
             onOpen={() => {}}
-            onClose={() => newTask.set(false)}
+            onClose={() => {
+              newTask.set(false);
+            }}
           />
         </If>
       </View>

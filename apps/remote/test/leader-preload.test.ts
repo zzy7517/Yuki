@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { runDaemon } from "../src/daemon/daemon";
-import { encodeJson, ErrorCode } from "../src/protocol";
+import { encodeJson, ErrorCode } from "@yuki/remote-protocol";
 import { paths } from "../src/self";
 import { Client, installed, until } from "./yard";
 
@@ -19,6 +19,7 @@ it.each(["host", "remote"] as const)(
       turn: () => undefined,
     });
     let duringOpen = async () => {};
+    let failDispose = false;
     const opened: Session[] = [];
     const gated: Runtime = {
       ...runtime,
@@ -26,6 +27,15 @@ it.each(["host", "remote"] as const)(
         await duringOpen();
         const session = await runtime.session(...args);
         opened.push(session);
+        if (failDispose) {
+          return {
+            ...session,
+            async dispose() {
+              await session.dispose();
+              throw new Error("runtime did not confirm release");
+            },
+          };
+        }
         return session;
       },
     };
@@ -45,11 +55,13 @@ it.each(["host", "remote"] as const)(
       for (const mode of [
         "close",
         "disconnect",
+        "releaseFailed",
         "replacement",
         "probe",
         "worker",
       ]) {
-        const bridgeId = "yuki-" + mode;
+        const bridgeId = `yuki-${mode}`;
+        failDispose = mode === "releaseFailed";
         duringOpen = async () => {
           const shim = await Client.open(at.socket);
           clients.push(shim);
@@ -94,8 +106,11 @@ it.each(["host", "remote"] as const)(
               "probe answered",
             );
           }
-          if (mode === "disconnect") shim.end();
-          else send(shim, "mcp.close", 3);
+          if (mode === "disconnect") {
+            shim.end();
+          } else {
+            send(shim, "mcp.close", 3);
+          }
           await until(
             () =>
               host.notes.some(
@@ -139,7 +154,13 @@ it.each(["host", "remote"] as const)(
           },
           mcp: [{ name: "yuki", bridgeId }],
         });
-        if (mode === "close" || mode === "disconnect") {
+        if (mode === "releaseFailed") {
+          expect(result.error).toMatchObject({
+            code: ErrorCode.runtime_error,
+            message: "runtime did not confirm release",
+          });
+          expect(host.records).toHaveLength(0);
+        } else if (mode === "close" || mode === "disconnect") {
           expect(result.error).toMatchObject({
             code: ErrorCode.leader_mcp_preload,
           });
@@ -155,10 +176,14 @@ it.each(["host", "remote"] as const)(
                   record.body.kind === "dispose",
               ),
           ).toBe(true);
-        } else expect(result.error).toBeUndefined();
+        } else {
+          expect(result.error).toBeUndefined();
+        }
       }
     } finally {
-      for (const client of clients) client.end();
+      for (const client of clients) {
+        client.end();
+      }
       try {
         await connection?.request("daemon.stop", { force: true });
       } finally {

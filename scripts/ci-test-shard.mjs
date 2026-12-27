@@ -28,8 +28,12 @@ import { pathToFileURL } from "node:url";
 const CLIENT_TEST_FILE = /\.test\.tsx?$/u;
 
 function compareCodeUnits(a, b) {
-  if (a < b) return -1;
-  if (a > b) return 1;
+  if (a < b) {
+    return -1;
+  }
+  if (a > b) {
+    return 1;
+  }
   return 0;
 }
 
@@ -88,7 +92,9 @@ export function partitionShards(entries, totalShards) {
   });
 
   normalized.sort((a, b) => {
-    if (b.weight !== a.weight) return b.weight - a.weight;
+    if (b.weight !== a.weight) {
+      return b.weight - a.weight;
+    }
     return compareCodeUnits(a.file, b.file);
   });
 
@@ -98,7 +104,9 @@ export function partitionShards(entries, totalShards) {
   for (const item of normalized) {
     let target = 0;
     for (let i = 1; i < totalShards; i += 1) {
-      if (loads[i] < loads[target]) target = i;
+      if (loads[i] < loads[target]) {
+        target = i;
+      }
     }
     buckets[target].push(item.file);
     loads[target] += item.weight;
@@ -289,11 +297,7 @@ async function runHostShard(spec, repoRoot) {
   if (selected.length === 0) {
     return { code: 0, signal: null };
   }
-  return await runChild(
-    process.execPath,
-    [vitestBin, "run", ...selected],
-    repoRoot,
-  );
+  return runChild(process.execPath, [vitestBin, "run", ...selected], repoRoot);
 }
 
 async function runClientShard(spec, repoRoot) {
@@ -318,7 +322,7 @@ async function runClientShard(spec, repoRoot) {
     return { code: 0, signal: null };
   }
   const nshScript = join(repoRoot, "scripts", "nsh.mjs");
-  return await withExcludedFilesParked(
+  return withExcludedFilesParked(
     { baseDir: testDir, excludedFiles, parkParentDir: repoRoot },
     () => runChild(process.execPath, [nshScript, "test"], clientDir),
   );

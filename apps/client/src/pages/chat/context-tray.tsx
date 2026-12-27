@@ -1,7 +1,7 @@
+import { Button, Label, row, control, space } from "../../ui";
 import type { SessionLiveFactsView } from "@yuki/client-contracts";
 import { cleanup, effect, type JSX, signal, View } from "nsh";
-import { Button, Label, row } from "../../components";
-import { control, space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import {
@@ -18,7 +18,7 @@ export function ContextTray(props: {
   session?: string;
   agentId?: string;
   children: JSX.Element;
-}) {
+}): JSX.Element {
   const host = useHost();
   const state = signal<TrayState>("idle");
   const refreshing = signal(false);
@@ -37,8 +37,8 @@ export function ContextTray(props: {
     }
   });
 
-  const liveFacts = () =>
-    props.session
+  const liveFacts = (): SessionLiveFactsView | null | undefined =>
+    props.session !== undefined && props.session !== ""
       ? host.section<SessionLiveFactsView | null>(
           `sessions.${props.session}`,
           "liveFacts",
@@ -50,35 +50,51 @@ export function ContextTray(props: {
     return typeof current === "object" ? current : undefined;
   };
 
-  const canQueryRuntime = () => {
+  const canQueryRuntime = (): boolean => {
     const facts = liveFacts();
-    if (facts === null) return false;
-    if (facts?.contextBreakdown !== undefined) return facts.contextBreakdown;
+    if (facts === null) {
+      return false;
+    }
+    if (facts?.contextBreakdown !== undefined) {
+      return facts.contextBreakdown;
+    }
     const meta = data()?.runtimeBreakdown;
-    if (meta !== undefined) return meta.live && meta.supported;
+    if (meta !== undefined) {
+      return meta.live && meta.supported;
+    }
     return true;
   };
 
-  const runtimeLabel = () => {
+  const runtimeLabel = (): string => {
     const fromHost = data()?.hostSources?.runtime;
-    const fromAgent = props.agentId
-      ? host.agent(props.agentId)?.runtime
-      : undefined;
+    const fromAgent =
+      props.agentId !== undefined && props.agentId !== ""
+        ? host.agent(props.agentId)?.runtime
+        : undefined;
     return displayRuntimeLabel(fromHost ?? fromAgent);
   };
 
-  async function read() {
-    if (state() === "loading" || refreshing()) return;
+  async function read(): Promise<void> {
+    if (state() === "loading" || refreshing()) {
+      return;
+    }
     const session = props.session;
-    if (!session) return;
+    if (session === undefined || session === "") {
+      return;
+    }
     const hadData = data() !== undefined;
-    if (hadData) refreshing.set(true);
-    else state.set("loading");
+    if (hadData) {
+      refreshing.set(true);
+    } else {
+      state.set("loading");
+    }
     try {
       const response = await host.call("sessions", "breakdown", {
         session,
       });
-      if (disposed || session !== props.session) return;
+      if (disposed || session !== props.session) {
+        return;
+      }
       const parsed = parseContextBreakdownResponse(response);
       if (parsed.hasData) {
         state.set(parsed);
@@ -109,7 +125,9 @@ export function ContextTray(props: {
                 tone="ghost"
                 size={control.md}
                 icon="back"
-                onPress={() => state.set("idle")}
+                onPress={() => {
+                  state.set("idle");
+                }}
               />
             </If>
             <If when={!data() || canQueryRuntime()}>

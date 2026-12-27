@@ -5,28 +5,29 @@ import type {
   ComputerUseStatus,
 } from "@yuki/client-contracts";
 import { computed, effect, signal, untracked, View, type JSX } from "nsh";
-import {
-  Button,
-  colors,
-  grow,
-  Label,
-  row,
-  Screen as useScreen,
-  SmoothScroll,
-} from "../../components";
-import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { canLoosenComputerUse } from "../../services/computer-use";
 import { follow, relativeTime, useHost } from "../../services/host";
 import {
+  Button,
   Callout,
   CheckControl,
+  colors,
+  control,
+  grow,
+  icon,
+  Label,
   ProofCode,
+  row,
+  Screen as useScreen,
   SettingCell,
   SettingGroup,
   SettingRow,
+  SmoothScroll,
+  space,
   StatusDot,
   ToggleSwitch,
+  weight,
 } from "../../ui";
 import { FieldDialog } from "../../ui/dialogs";
 import { SettingsPageContainer } from "./layout";

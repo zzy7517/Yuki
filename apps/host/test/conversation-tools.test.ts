@@ -5,6 +5,7 @@
  * (`draft_task` making a task, a run starting, the card in the timeline) is `task-runs.test.ts`,
  * which reaches the same tools over MCP from a scripted model.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type {
   BoardTaskDetail,
   BoardTaskView,
@@ -33,11 +34,15 @@ async function call(
   args: Record<string, unknown> = {},
 ): Promise<{ text: string; refused: boolean }> {
   const tool = tools.find((one) => one.name === name);
-  if (tool === undefined) throw new Error(`no tool is ${name}`);
+  if (tool === undefined) {
+    throw new Error(`no tool is ${name}`);
+  }
   const result = await tool.handler(args, {
     signal: new AbortController().signal,
   });
-  if (typeof result === "string") return { text: result, refused: false };
+  if (typeof result === "string") {
+    return { text: result, refused: false };
+  }
   return {
     text: result.content
       .map((part) => (part.type === "text" ? part.text : ""))
@@ -233,7 +238,7 @@ function depsOf(options: {
     projectId?: string | undefined;
   }[] = [];
   const look = (idOrNumber: string) => {
-    const wanted = idOrNumber.trim().replace(/^#/, "");
+    const wanted = idOrNumber.trim().replace(/^#/u, "");
     return tasks.find(
       (task) => task.id === idOrNumber || String(task.number) === wanted,
     );
@@ -267,11 +272,12 @@ function depsOf(options: {
       }) as never,
       make: (() => [] as BoardTaskDetail[]) as never,
       whereTheyWork: (input) => {
-        if (input.projectId !== undefined)
+        if (input.projectId !== undefined) {
           return {
             projectId: input.projectId,
             directoryIds: [input.projectId],
           };
+        }
         return {
           projectId: currentConversation.projectId,
           directoryIds: [...currentConversation.directoryIds],
@@ -322,10 +328,12 @@ function depsOf(options: {
     },
     assigneeFits: (conversationId, agentId, parentId, projectId) => {
       fitsCalls.push({ conversationId, agentId, parentId, projectId });
-      if (conversationId !== currentConversation.id)
+      if (conversationId !== currentConversation.id) {
         throw new Error(`no such conversation: ${conversationId}`);
-      if (options.refuse !== undefined && options.refuse.agentId === agentId)
+      }
+      if (options.refuse !== undefined && options.refuse.agentId === agentId) {
         throw new Error(options.refuse.message);
+      }
     },
     turnOf: () => "row-0",
   };
@@ -397,8 +405,9 @@ describe("the tools of a chat session", () => {
       "ask_user",
       "update_task",
       "create_subtask",
-    ])
+    ]) {
       expect(tools.some((tool) => tool.name === name)).toBe(false);
+    }
   });
 
   it("list the agents with where they run, and whether they can work here", async () => {
@@ -467,15 +476,17 @@ describe("the tools of a chat session", () => {
     );
     expect(said.text).toContain("Nothing has started");
     expect(deps.written).toHaveLength(1);
-    expect(deps.written[0]!.agentId).toBe("ada");
-    expect(deps.written[0]!.turnMessageId).toBe("row-0");
-    expect(deps.written[0]!.data).toMatchObject({
+    expect(expectPresent(deps.written[0]).agentId).toBe("ada");
+    expect(expectPresent(deps.written[0]).turnMessageId).toBe("row-0");
+    expect(expectPresent(deps.written[0]).data).toMatchObject({
       title: "Wave",
       assignee: "lin",
       status: "todo",
     });
-    expect(deps.written[0]!.data.workspace).toBeUndefined();
-    expect(deps.written[0]!.data.description).toContain("**Done when**");
+    expect(expectPresent(deps.written[0]).data.workspace).toBeUndefined();
+    expect(expectPresent(deps.written[0]).data.description).toContain(
+      "**Done when**",
+    );
     // The board made no task: a draft waits for the user.
     expect(said.text).not.toContain("Created");
   });
@@ -576,6 +587,51 @@ describe("the tools of a chat session", () => {
     expect(make).not.toHaveBeenCalled();
   });
 
+  it.each(["turn", "budget", "checkout"])(
+    "refuses a late proposal after a change to the %s during workspace selection",
+    async (change) => {
+      const deps = depsOf({});
+      const make = vi.fn();
+      let turn = "reply";
+      let depth = 1;
+      let checkout = "first";
+      deps.turnOf = () => turn;
+      deps.turnChainDepth = () => depth;
+      deps.proposals = new TaskProposals({
+        board: {
+          ...deps.board,
+          make,
+          whereTheyWork: () => ({
+            projectId: conversation.projectId,
+            directoryIds: [checkout],
+          }),
+        },
+        directly: () => true,
+        workspaceFor: async () => {
+          if (change === "turn") {
+            turn = "next";
+          }
+          if (change === "budget") {
+            depth = 16;
+          }
+          if (change === "checkout") {
+            checkout = "second";
+          }
+          return "local";
+        },
+        drafts: { propose: vi.fn(), made: vi.fn() },
+      });
+      const result = await call(conversationTools(deps, who), "draft_task", {
+        title: "Wave",
+        goal: "Say hello.",
+        acceptance: "It says hello.",
+      });
+      expect(make).not.toHaveBeenCalled();
+      expect(result.refused).toBe(true);
+      expect(result.text).toMatch(/turn|depth limit|workspace changed/iu);
+    },
+  );
+
   it("comment on any task of the project, with how it reaches the agent", async () => {
     const tasks = [
       taskOf({ number: 5, title: "Labels", conversationId: null }),
@@ -600,7 +656,9 @@ describe("the tools of a chat session", () => {
       delivery: "queue",
     });
     expect(queued.text).toContain("(queue)");
-    expect(deps.comments[1]!.options).toMatchObject({ delivery: "queue" });
+    expect(expectPresent(deps.comments[1]).options).toMatchObject({
+      delivery: "queue",
+    });
     for (const [args, why] of [
       [{ task: "#5", body: "   " }, "a comment needs some text"],
       [{ body: "Hello." }, "no such task: "],
@@ -711,7 +769,7 @@ describe("the tools of a chat session", () => {
       goal: "Say hello.",
       acceptance: "It says hello.",
     });
-    expect(deps.written[0]!.data.status).toBe("todo");
+    expect(expectPresent(deps.written[0]).data.status).toBe("todo");
     // A proposal for a backlog task says so, and the board is told which.
     await call(tools, "draft_task", {
       title: "Later",
@@ -719,14 +777,15 @@ describe("the tools of a chat session", () => {
       acceptance: "It says hello, later.",
       status: "backlog",
     });
-    expect(deps.written[1]!.data).toMatchObject({
+    expect(expectPresent(deps.written[1]).data).toMatchObject({
       status: "backlog",
     });
-    expect(deps.written[1]!.data.workspace).toBeUndefined();
+    expect(expectPresent(deps.written[1]).data.workspace).toBeUndefined();
     // Schema no longer exposes `workspace`, and passing `"local"` or any value is refused.
-    const draftSchema = tools.find((tool) => tool.name === "draft_task")!
-      .inputSchema as { properties?: Record<string, unknown> };
-    expect(draftSchema.properties?.workspace).toBeUndefined();
+    const draftSchema = expectPresent(
+      tools.find((tool) => tool.name === "draft_task"),
+    ).inputSchema;
+    expect(draftSchema).not.toHaveProperty("properties.workspace");
     const localAttempt = await call(tools, "draft_task", {
       title: "Bypass",
       goal: "Say hello.",
@@ -834,8 +893,9 @@ describe("the tools of a chat session", () => {
               ? { conversationId, agentId }
               : { conversationId, agentId, parentId },
           );
-          if (parentId === parent.id && agentId === "lin")
+          if (parentId === parent.id && agentId === "lin") {
             throw new Error("Lin runs on gpu-box, not the parent's machine");
+          }
         },
       },
       who,
@@ -866,7 +926,7 @@ describe("the tools of a chat session", () => {
     });
     expect(ok.refused).toBe(false);
     expect(ok.text).toContain("It is a subtask of #4.");
-    expect(deps.written[0]!.data.dependsOn).toEqual([
+    expect(expectPresent(deps.written[0]).data.dependsOn).toEqual([
       { taskId: dep.id, requireDone: false },
     ]);
   });
@@ -1153,7 +1213,7 @@ describe("the tools of a chat session", () => {
     });
     expect(byName.refused).toBe(false);
     expect(deps.written).toHaveLength(1);
-    expect(deps.written[0]!.data.projectId).toBe("notes");
+    expect(expectPresent(deps.written[0]).data.projectId).toBe("notes");
     expect(deps.fitsCalls.at(-1)).toEqual({
       conversationId: "chat",
       agentId: "lin",
@@ -1170,7 +1230,7 @@ describe("the tools of a chat session", () => {
       assignee: "Bo",
     });
     expect(byNameAndHost.refused).toBe(false);
-    expect(deps.written[1]!.data.projectId).toBe("p-web-2");
+    expect(expectPresent(deps.written[1]).data.projectId).toBe("p-web-2");
     expect(deps.fitsCalls.at(-1)).toEqual({
       conversationId: "chat",
       agentId: "bo",
@@ -1187,7 +1247,7 @@ describe("the tools of a chat session", () => {
       assignee: "Lin",
     });
     expect(byId.refused).toBe(false);
-    expect(deps.written[2]!.data.projectId).toBe("p-web-1");
+    expect(expectPresent(deps.written[2]).data.projectId).toBe("p-web-1");
   });
 
   it("keeps concise cross-tool instructions without inspect_repository or stale mutex wording", () => {
@@ -1197,12 +1257,14 @@ describe("the tools of a chat session", () => {
     expect(DISPATCH_INSTRUCTIONS).not.toContain('scope "leading"');
     const tools = conversationTools(depsOf({}), who);
     expect(tools.some((one) => one.name === "inspect_repository")).toBe(false);
-    const draft = tools.find((one) => one.name === "draft_task")!;
+    const draft = expectPresent(tools.find((one) => one.name === "draft_task"));
     expect(draft.description).toContain("for a Worker to execute");
     expect(draft.description).toContain(
       "code changes, bug fixes, tests, deep investigation",
     );
-    const listAgents = tools.find((one) => one.name === "list_agents")!;
+    const listAgents = expectPresent(
+      tools.find((one) => one.name === "list_agents"),
+    );
     expect(listAgents.description).not.toContain(
       "takes nothing else in that project until free",
     );

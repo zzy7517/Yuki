@@ -1,6 +1,8 @@
+import { control } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open } from "nsh/test";
 import { test } from "./async-test";
-import { control } from "../src/components/tokens";
+
 import { settingsColumnWidth } from "../src/pages/settings/layout";
 import { settingsNavWidth } from "../src/pages/settings/navigation";
 
@@ -19,8 +21,8 @@ test("desktop settings fill the window and keep the section on resize", async ()
   await app.press("label:Settings");
   await app.waitFor(back);
   function checkPage(width: number, height: number) {
-    const settings = app.layout(page)!;
-    const bar = app.layout("id:subscription-bar")!;
+    const settings = expectPresent(app.layout(page));
+    const bar = expectPresent(app.layout("id:subscription-bar"));
     expect(settings.width).toBe(width);
     expect(settings.height).toBe(height - control.lg);
     expect(bar.y).toBe(height - control.lg);
@@ -29,7 +31,7 @@ test("desktop settings fill the window and keep the section on resize", async ()
     expect(
       app.accessibility("id:subscription-bar >> label:Settings")?.selected,
     ).toBe(true);
-    const button = app.layout(back)!;
+    const button = expectPresent(app.layout(back));
     expect(button.x).toBeLessThan(32);
     expect(button.y).toBeLessThan(32);
     expect(button.clipped).toBe(false);
@@ -38,13 +40,13 @@ test("desktop settings fill the window and keep the section on resize", async ()
   checkPage(1440, 900);
   // Navigation keeps a fixed width while the form/list reading column stays centered and bounded.
   const agent = `${page} >> label:Ada >> nth=0`;
-  const wideBox = app.layout(agent)!;
+  const wideBox = expectPresent(app.layout(agent));
   expect(wideBox.x).toBeGreaterThan(settingsNavWidth);
   expect(wideBox.width).toBeLessThanOrEqual(settingsColumnWidth);
   expect(wideBox.clipped).toBe(false);
   await app.setViewport(1280, 800);
   checkPage(1280, 800);
-  const mediumBox = app.layout(agent)!;
+  const mediumBox = expectPresent(app.layout(agent));
   expect(mediumBox.x).toBeGreaterThan(settingsNavWidth);
   expect(mediumBox.width).toBe(wideBox.width);
   expect(mediumBox.clipped).toBe(false);
@@ -52,15 +54,19 @@ test("desktop settings fill the window and keep the section on resize", async ()
   await app.waitFor("label:Light");
   expect(app.count("text:This device")).toBe(2);
   expect(app.shows("text:Agents and tools")).toBe(true);
-  expect(app.layout("label:Conversation rail")!.clipped).toBe(false);
+  expect(expectPresent(app.layout("label:Conversation rail")).clipped).toBe(
+    false,
+  );
 
   await app.setViewport(1280, 520);
   checkPage(1280, 520);
   expect(app.accessibility("label:Appearance")?.selected).toBe(true);
   await app.scroll(`${page} >> label:Agents`, 600);
-  expect(app.layout("label:Appearance")!.clipped).toBe(false);
+  expect(expectPresent(app.layout("label:Appearance")).clipped).toBe(false);
   await app.scroll("label:Light", 900);
-  expect(app.layout("label:Conversation rail")!.clipped).toBe(false);
+  expect(expectPresent(app.layout("label:Conversation rail")).clipped).toBe(
+    false,
+  );
   await app.press(back);
   await app.waitFor("label:Task draft");
   expect(app.shows(page)).toBe(false);
@@ -100,7 +106,7 @@ test("theme previews keep a compact window shape when settings resize", async ()
     await app.setViewport(width, 900);
     await app.press("label:Appearance");
     await app.waitFor(preview);
-    const box = app.layout(preview)!;
+    const box = expectPresent(app.layout(preview));
     expect(box.clipped).toBe(false);
     expect(Math.abs(box.height - (box.width * 10) / 16)).toBeLessThan(1);
     expect(box.width).toBeLessThanOrEqual(224);
@@ -190,7 +196,9 @@ for (const width of [1360, 834, 390]) {
         );
       };
       await app.waitFor("id:beta-host-chooser");
-      if (width === 390) await app.press(back);
+      if (width === 390) {
+        await app.press(back);
+      }
       check(width !== 390);
       await app.press(zh ? "label:工作区" : "label:Workspaces");
       await app.waitFor(zh ? "label:查看范围" : "label:View hosts");

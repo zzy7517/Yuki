@@ -12,9 +12,11 @@ export function useLibraryEffects() {
   cleanup(() => {
     mounted = false;
   });
-  const current = () => mounted && online();
-  const notify = (note: Parameters<typeof showToast>[0]) => {
-    if (current()) showToast(note);
+  const current = (): boolean => mounted && online();
+  const notify = (note: Parameters<typeof showToast>[0]): void => {
+    if (current()) {
+      showToast(note);
+    }
   };
   return { current, notify, online };
 }
@@ -45,7 +47,9 @@ export function createListFold<TItem extends { id: string }>(options: {
       total <= LIST_FOLD_THRESHOLD &&
       untracked(() => limit()) !== LIST_INITIAL_VISIBLE
     ) {
-      untracked(() => limit.set(LIST_INITIAL_VISIBLE));
+      untracked(() => {
+        limit.set(LIST_INITIAL_VISIBLE);
+      });
     }
   });
 
@@ -60,25 +64,35 @@ export function createListFold<TItem extends { id: string }>(options: {
       lastRevealedId = undefined;
       return;
     }
-    if (current === lastRevealedId) return;
-    if (options.bypass()) return;
+    if (current === lastRevealedId) {
+      return;
+    }
+    if (options.bypass()) {
+      return;
+    }
     const list = options.shown();
     if (list.length <= LIST_FOLD_THRESHOLD) {
       lastRevealedId = current;
       return;
     }
     const idx = list.findIndex((one) => one.id === current);
-    if (idx === -1) return;
+    if (idx === -1) {
+      return;
+    }
     lastRevealedId = current;
     const curLimit = untracked(() => limit());
     if (idx >= curLimit) {
-      untracked(() => limit.set(idx + 1));
+      untracked(() => {
+        limit.set(idx + 1);
+      });
     }
   });
 
   const visible = computed<readonly TItem[]>(() => {
     const list = options.shown();
-    if (options.bypass() || list.length <= LIST_FOLD_THRESHOLD) return list;
+    if (options.bypass() || list.length <= LIST_FOLD_THRESHOLD) {
+      return list;
+    }
     const cap = limit();
     return cap >= list.length ? list : list.slice(0, cap);
   });
@@ -154,7 +168,9 @@ export function createPendingReconciler<TItem extends { id: string }, TPending>(
   effect(() => {
     const map = pendingById();
     const keys = Object.keys(map);
-    if (keys.length === 0) return;
+    if (keys.length === 0) {
+      return;
+    }
     const byId = new Map(items().map((one) => [one.id, one]));
     let changed = false;
     const next: Record<string, TPending> = {};
@@ -166,15 +182,22 @@ export function createPendingReconciler<TItem extends { id: string }, TPending>(
         next[id] = wait;
       }
     }
-    if (changed) untracked(() => pendingById.set(next));
+    if (changed) {
+      untracked(() => {
+        pendingById.set(next);
+      });
+    }
   });
 
   return {
     get: (id: string): TPending | undefined => pendingById()[id],
     set: (id: string, next: TPending | undefined): void => {
       const copy = { ...pendingById() };
-      if (next === undefined) delete copy[id];
-      else copy[id] = next;
+      if (next === undefined) {
+        delete copy[id];
+      } else {
+        copy[id] = next;
+      }
       pendingById.set(copy);
     },
   };
@@ -190,13 +213,13 @@ export function createLibrarySelection<TItem extends { id: string }>(options: {
   split: () => boolean;
   foldBypass?: () => boolean;
 }) {
-  const selectedId = signal<string | undefined>(undefined);
+  const selectedId = signal<string | undefined>();
   const detailMode = signal<"item" | "discover">("item");
   const mobileDetailOpen = signal(false);
 
   const fold = createListFold({
     shown: options.shown,
-    bypass: options.foldBypass ?? (() => true),
+    bypass: options.foldBypass ?? ((): true => true),
     selectedId,
   });
 
@@ -214,15 +237,18 @@ export function createLibrarySelection<TItem extends { id: string }>(options: {
       previousShownIds = list.map((one) => one.id);
       untracked(() => {
         selectedId.set(nextId);
-        if (!options.split() && detailMode() === "item")
+        if (!options.split() && detailMode() === "item") {
           mobileDetailOpen.set(false);
+        }
       });
       return;
     }
     previousShownIds = list.map((one) => one.id);
     if (options.split() && detailMode() === "item" && list.length > 0) {
       if (current === undefined || !list.some((one) => one.id === current)) {
-        untracked(() => selectedId.set(list[0]?.id));
+        untracked(() => {
+          selectedId.set(list[0]?.id);
+        });
       }
     }
   });
@@ -236,7 +262,9 @@ export function createLibrarySelection<TItem extends { id: string }>(options: {
         (!options.split()
           ? options.all().find((one) => one.id === current)
           : undefined);
-      if (exact !== undefined) return exact;
+      if (exact !== undefined) {
+        return exact;
+      }
     }
     return options.split() ? list[0] : undefined;
   });
@@ -244,17 +272,23 @@ export function createLibrarySelection<TItem extends { id: string }>(options: {
   const selectItem = (id: string): void => {
     selectedId.set(id);
     detailMode.set("item");
-    if (!options.split()) mobileDetailOpen.set(true);
+    if (!options.split()) {
+      mobileDetailOpen.set(true);
+    }
   };
 
   const openDiscover = (): void => {
     detailMode.set("discover");
-    if (!options.split()) mobileDetailOpen.set(true);
+    if (!options.split()) {
+      mobileDetailOpen.set(true);
+    }
   };
 
   const closeMobileDetail = (): void => {
     mobileDetailOpen.set(false);
-    if (detailMode() === "discover") detailMode.set("item");
+    if (detailMode() === "discover") {
+      detailMode.set("item");
+    }
   };
 
   const handleRemoved = (removedId: string): void => {
@@ -263,7 +297,9 @@ export function createLibrarySelection<TItem extends { id: string }>(options: {
     const neighbor = list[index + 1]?.id ?? list[index - 1]?.id ?? undefined;
     if (selectedId() === removedId) {
       selectedId.set(neighbor);
-      if (!options.split()) mobileDetailOpen.set(false);
+      if (!options.split()) {
+        mobileDetailOpen.set(false);
+      }
     }
   };
 
@@ -280,7 +316,9 @@ export function createLibrarySelection<TItem extends { id: string }>(options: {
     items: () => fold.visible().map((one) => ({ id: one.id })),
     onFocusChange: (id) => {
       selectedId.set(id);
-      if (options.split()) detailMode.set("item");
+      if (options.split()) {
+        detailMode.set("item");
+      }
     },
   });
 

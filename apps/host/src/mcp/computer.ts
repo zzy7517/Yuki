@@ -44,7 +44,7 @@ import {
   type StateResult,
 } from "../computer/protocol";
 import type { Owner } from "../tasks/task-workspace";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 
 export { YUKI_COMPUTER_MCP_NAME as COMPUTER_MCP_SERVER } from "@yuki/runtimes";
 export { COMPUTER_TOOL_NAMES as COMPUTER_MCP_TOOL_NAMES } from "../computer";

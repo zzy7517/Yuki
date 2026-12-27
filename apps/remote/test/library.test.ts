@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import {
   existsSync,
   lstatSync,
@@ -13,7 +14,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
 import { loadLibraryMigrations } from "@yuki/machine-library/migrations";
-import { machineLibrary } from "../src/daemon/library";
+import { machineLibrary } from "@yuki/machine-library";
 import {
   Client,
   eventsOf,
@@ -34,7 +35,7 @@ it("rolls back the entire upgrade and retries on the same library after a schema
   setup.close();
   const lib = machineLibrary(root, () => {}, home, { HOME: home });
   try {
-    await expect(lib.servers("codex")).rejects.toThrow(/skill already exists/);
+    await expect(lib.servers("codex")).rejects.toThrow(/skill already exists/u);
     const db = new DatabaseSync(file);
     try {
       expect(
@@ -60,10 +61,10 @@ it("drains accepted library calls and refuses to reopen a database while closing
     const closing = library.stop();
     const repeated = library.stop();
     const late = library.request({ target: "mcp", machineId: "local" });
-    await expect(late).rejects.toThrow(/closed/);
+    await expect(late).rejects.toThrow(/closed/u);
     expect((await opening).sequence).toBe(1);
     await Promise.all([closing, repeated]);
-    await expect(library.servers("codex")).rejects.toThrow(/closed/);
+    await expect(library.servers("codex")).rejects.toThrow(/closed/u);
   } finally {
     await library.stop();
     rmSync(root, { recursive: true, force: true });
@@ -148,7 +149,9 @@ it("upgrades a legacy v1 remote catalog without losing records or secrets, and s
     "0026-skill-library",
     "0034-mcp-about",
   ]) {
-    legacyDb.exec(loadLibraryMigrations().find((m) => m.name === name)!.sql);
+    legacyDb.exec(
+      expectPresent(loadLibraryMigrations().find((m) => m.name === name)).sql,
+    );
   }
   legacyDb
     .prepare(
@@ -209,7 +212,7 @@ it("upgrades a legacy v1 remote catalog without losing records or secrets, and s
       origin?: string;
       sharedRuntimes?: string[];
     }[];
-    const found = skills.find((s) => s.name === "shared-skill")!;
+    const found = expectPresent(skills.find((s) => s.name === "shared-skill"));
     expect(found.origin).toBe("native");
     expect(found.sharedRuntimes).toContain("codex");
     await machine.request({

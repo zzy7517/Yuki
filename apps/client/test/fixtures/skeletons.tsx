@@ -1,17 +1,13 @@
+import { Button, Label, Palette, SafeArea, Screen, space } from "../../src/ui";
 import { mount, signal, View } from "nsh";
 import {
-  Button,
   DetailSkeleton,
-  Label,
   ListSkeleton,
   palette,
-  Palette,
-  SafeArea,
-  Screen,
   SkeletonReveal,
 } from "../../src/components";
 import { settled } from "../../src/ui/pending";
-import { space } from "../../src/components/tokens";
+
 import { Widget } from "../../src/pages/chat/widgets/widget";
 import { PersonaStep } from "../../src/pages/onboarding/persona-step";
 import { TaskDetail } from "../../src/pages/tasks/task-detail";
@@ -57,9 +53,15 @@ function Fixture() {
     watch: () => () => {},
     subscribe: () => () => {},
     follow: () => () => {},
-    wake: () => personaRetries.update((n) => n + 1),
-    retry: () => personaRetries.update((n) => n + 1),
-    reconnect: () => personaRetries.update((n) => n + 1),
+    wake: () => {
+      personaRetries.update((n) => n + 1);
+    },
+    retry: () => {
+      personaRetries.update((n) => n + 1);
+    },
+    reconnect: () => {
+      personaRetries.update((n) => n + 1);
+    },
     action: async <T,>(fn: () => Promise<T>) => fn(),
     call: async () => ({}),
     optimistic: async <T,>(
@@ -75,20 +77,39 @@ function Fixture() {
         <Screen.Provider value={() => "desktop"}>
           <SafeArea style={{ backgroundColor: c().canvas, padding: space[16] }}>
             <View style={{ flexDirection: "row", gap: space[8] }}>
-              <Button label="Tab list" onPress={() => mode.set("list")} />
+              <Button
+                label="Tab list"
+                onPress={() => {
+                  mode.set("list");
+                }}
+              />
               <Button
                 label="Tab onboarding"
-                onPress={() => mode.set("onboarding")}
+                onPress={() => {
+                  mode.set("onboarding");
+                }}
               />
-              <Button label="Tab widget" onPress={() => mode.set("widget")} />
-              <Button label="Tab task" onPress={() => mode.set("task")} />
+              <Button
+                label="Tab widget"
+                onPress={() => {
+                  mode.set("widget");
+                }}
+              />
+              <Button
+                label="Tab task"
+                onPress={() => {
+                  mode.set("task");
+                }}
+              />
             </View>
 
             <If when={mode() === "list"}>
               <View style={{ gap: space[8], paddingTop: space[12] }}>
                 <Button
                   label="Mark list ready"
-                  onPress={() => listReady.set(true)}
+                  onPress={() => {
+                    listReady.set(true);
+                  }}
                 />
                 <If
                   when={listSettled()}
@@ -132,7 +153,9 @@ function Fixture() {
                   installedHere={() => false}
                   selected={() => true}
                   onToggle={() => {}}
-                  onRetry={() => personaRetries.update((n) => n + 1)}
+                  onRetry={() => {
+                    personaRetries.update((n) => n + 1);
+                  }}
                 />
               </View>
             </If>
@@ -156,7 +179,9 @@ function Fixture() {
                 <TaskDetail
                   id="t-missing"
                   layout="desktop"
-                  onClose={() => taskClosed.update((n) => n + 1)}
+                  onClose={() => {
+                    taskClosed.update((n) => n + 1);
+                  }}
                   onTask={() => {}}
                 />
               </View>

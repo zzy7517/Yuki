@@ -14,7 +14,7 @@ import type {
   WorkspaceSessionInfo,
   WorkspaceTarget,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { batch, signal, type Signal } from "nsh";
 import { uiText } from "../../i18n";
 import type { OpenArtifactInput } from "../../services/artifacts";
@@ -211,9 +211,11 @@ export function joinDisplayPath(
   rootPath: string | undefined,
   relPath: string,
 ): string {
-  if (!rootPath) return relPath;
-  const cleanRoot = rootPath.replace(/[\\/]+$/, "");
-  const cleanRel = relPath.replace(/^[\\/]+/, "");
+  if (rootPath === undefined || rootPath === "") {
+    return relPath;
+  }
+  const cleanRoot = rootPath.replace(/[\\/]+$/u, "");
+  const cleanRel = relPath.replace(/^[\\/]+/u, "");
   return cleanRoot ? `${cleanRoot}/${cleanRel}` : cleanRel;
 }
 
@@ -223,7 +225,9 @@ export function neighborTabId(
   closingId: string,
 ): string {
   const index = tabs.findIndex((one) => one.id === closingId);
-  if (index < 0) return MAIN_TAB_ID;
+  if (index === -1) {
+    return MAIN_TAB_ID;
+  }
   return tabs[index + 1]?.id ?? tabs[index - 1]?.id ?? MAIN_TAB_ID;
 }
 
@@ -248,7 +252,9 @@ export function changesTabLabel(
   allTabs: readonly CenterTab[],
 ): string {
   const base = uiText(
-    tab.committed ? "workspaceBranchChanges" : "workspaceWorking",
+    tab.committed !== undefined && tab.committed !== ""
+      ? "workspaceBranchChanges"
+      : "workspaceWorking",
   );
   const duplicate = allTabs.some(
     (other) =>
@@ -256,7 +262,9 @@ export function changesTabLabel(
       other.id !== tab.id &&
       Boolean(other.committed) === Boolean(tab.committed),
   );
-  return duplicate && tab.repoLabel ? `${tab.repoLabel} · ${base}` : base;
+  return duplicate && tab.repoLabel !== undefined && tab.repoLabel !== ""
+    ? `${tab.repoLabel} · ${base}`
+    : base;
 }
 
 /** Label for a browser tab pill using its latest live state when available. */
@@ -273,14 +281,16 @@ export function subagentTabLabel(
   allTabs: readonly CenterTab[],
   nameOf?: (item: CenterSubagentTab) => string,
 ): string {
-  const resolve = (item: CenterSubagentTab) =>
+  const resolve = (item: CenterSubagentTab): string =>
     (nameOf ? nameOf(item) : item.name).trim() || item.childKey;
   const label = resolve(tab);
   const same = allTabs.filter(
     (other): other is CenterSubagentTab =>
       other.kind === "subagent" && resolve(other) === label,
   );
-  if (same.length <= 1) return label;
+  if (same.length <= 1) {
+    return label;
+  }
   const pos = same.findIndex((other) => other.id === tab.id);
   return uiText("centerSubagentDisambiguated", {
     name: label,
@@ -307,7 +317,9 @@ export function upsertFileTab(
   if (existing && existing.kind === "file") {
     const updated: CenterFileTab = {
       ...existing,
-      ...(input.rootPath ? { rootPath: input.rootPath } : {}),
+      ...(input.rootPath !== undefined && input.rootPath !== ""
+        ? { rootPath: input.rootPath }
+        : {}),
       ...(input.mode !== undefined ? { mode: input.mode } : {}),
       ...(input.from !== undefined ? { from: input.from } : {}),
       ...(input.committed !== undefined
@@ -335,7 +347,9 @@ export function upsertFileTab(
     id,
     target: input.target,
     path: input.path,
-    ...(input.rootPath ? { rootPath: input.rootPath } : {}),
+    ...(input.rootPath !== undefined && input.rootPath !== ""
+      ? { rootPath: input.rootPath }
+      : {}),
     ...(input.line !== undefined ? { line: input.line } : {}),
     ...(input.column !== undefined
       ? { column: input.column, editing: input.editing }
@@ -361,7 +375,9 @@ export function upsertChangesTab(
       committed: input.committed,
       baseline: input.baseline,
       filter: input.filter,
-      ...(input.rootPath ? { rootPath: input.rootPath } : {}),
+      ...(input.rootPath !== undefined && input.rootPath !== ""
+        ? { rootPath: input.rootPath }
+        : {}),
       ...(input.repoLabel !== undefined ? { repoLabel: input.repoLabel } : {}),
       refreshSeq: existing.refreshSeq + 1,
     };
@@ -376,10 +392,18 @@ export function upsertChangesTab(
     id,
     target: input.target,
     filter: input.filter,
-    ...(input.committed ? { committed: input.committed } : {}),
-    ...(input.baseline ? { baseline: input.baseline } : {}),
-    ...(input.rootPath ? { rootPath: input.rootPath } : {}),
-    ...(input.repoLabel ? { repoLabel: input.repoLabel } : {}),
+    ...(input.committed !== undefined && input.committed !== ""
+      ? { committed: input.committed }
+      : {}),
+    ...(input.baseline !== undefined && input.baseline !== ""
+      ? { baseline: input.baseline }
+      : {}),
+    ...(input.rootPath !== undefined && input.rootPath !== ""
+      ? { rootPath: input.rootPath }
+      : {}),
+    ...(input.repoLabel !== undefined && input.repoLabel !== ""
+      ? { repoLabel: input.repoLabel }
+      : {}),
     refreshSeq: 1,
   };
   return { tabs: [...tabs, next], activeId: id, existed: false };
@@ -399,7 +423,9 @@ export function upsertTerminalTab(
   const existing = tabs.find((one) => one.id === id);
   if (existing && existing.kind === "terminal") {
     const updated =
-      input.rootPath && !existing.rootPath
+      input.rootPath !== undefined &&
+      input.rootPath !== "" &&
+      (existing.rootPath === undefined || existing.rootPath === "")
         ? { ...existing, rootPath: input.rootPath }
         : existing;
     return {
@@ -413,7 +439,9 @@ export function upsertTerminalTab(
     id,
     target: input.target,
     terminalId: input.terminalId,
-    ...(input.rootPath ? { rootPath: input.rootPath } : {}),
+    ...(input.rootPath !== undefined && input.rootPath !== ""
+      ? { rootPath: input.rootPath }
+      : {}),
     number: input.number,
   };
   return { tabs: [...tabs, next], activeId: id, existed: false };
@@ -512,11 +540,11 @@ export function upsertSessionTab(
     createdAt: input.createdAt ?? 0,
     updatedAt: input.updatedAt ?? 0,
     ...(input.nameSource === undefined ? {} : { nameSource: input.nameSource }),
-    ...(input.draft ? { draft: true as const } : {}),
+    ...(input.draft === true ? { draft: true as const } : {}),
   };
   const next: CenterSessionTab = {
     kind: "session",
-    ...(input.draft
+    ...(input.draft === true
       ? { draft: { session: sessionInfo, accepted: false } }
       : {}),
     id,
@@ -582,7 +610,9 @@ export function upsertArtifactTab(
   if (existing && existing.kind === "artifact") {
     const updated: CenterArtifactTab = {
       ...existing,
-      ...(input.title ? { title: input.title } : {}),
+      ...(input.title !== undefined && input.title !== ""
+        ? { title: input.title }
+        : {}),
       ...(input.kind ? { artifactKind: input.kind } : {}),
       ...("version" in input ? { version: input.version } : {}),
       ...(input.mode !== undefined ? { mode: input.mode } : {}),
@@ -606,7 +636,7 @@ export function upsertArtifactTab(
     ...(input.diffFromVersion !== undefined
       ? { diffFromVersion: input.diffFromVersion }
       : {}),
-    title: input.title?.trim() || input.artifactId,
+    title: (input.title?.trim() ?? "") || input.artifactId,
     ...(input.kind ? { artifactKind: input.kind } : {}),
     jumpSeq: 1,
   };
@@ -619,7 +649,9 @@ export function closeCenterTab(
   activeId: string,
   closingId: string,
 ): { tabs: CenterTab[]; activeId: string } {
-  if (closingId === MAIN_TAB_ID) return { tabs: [...tabs], activeId };
+  if (closingId === MAIN_TAB_ID) {
+    return { tabs: [...tabs], activeId };
+  }
   const nextActive =
     activeId === closingId ? neighborTabId(tabs, closingId) : activeId;
   return {
@@ -668,7 +700,9 @@ export function numberForTerminal(
   terminalId: string,
 ): number {
   const existing = record.terminalNumbers.get(terminalId);
-  if (existing !== undefined) return existing;
+  if (existing !== undefined) {
+    return existing;
+  }
   record.everTerminals += 1;
   record.terminalNumbers.set(terminalId, record.everTerminals);
   return record.everTerminals;
@@ -679,7 +713,9 @@ export function numberForBrowser(
   browserId: string,
 ): number {
   const existing = record.browserNumbers.get(browserId);
-  if (existing !== undefined) return existing;
+  if (existing !== undefined) {
+    return existing;
+  }
   record.everBrowsers += 1;
   record.browserNumbers.set(browserId, record.everBrowsers);
   return record.everBrowsers;
@@ -690,7 +726,9 @@ export function numberForSession(
   conversationId: string,
 ): number {
   const existing = record.sessionNumbers.get(conversationId);
-  if (existing !== undefined) return existing;
+  if (existing !== undefined) {
+    return existing;
+  }
   record.everSessions += 1;
   record.sessionNumbers.set(conversationId, record.everSessions);
   return record.everSessions;
@@ -703,7 +741,9 @@ export function numberForSubagent(
 ): number {
   const key = subagentTabId(sessionId, childKey);
   const existing = record.subagentNumbers.get(key);
-  if (existing !== undefined) return existing;
+  if (existing !== undefined) {
+    return existing;
+  }
   record.everSubagents += 1;
   record.subagentNumbers.set(key, record.everSubagents);
   return record.everSubagents;
@@ -736,13 +776,19 @@ export function createCenterTabsController(
     browserClosed: new Map(),
   };
 
-  function rememberRootPath(target: WorkspaceTarget, path: string | undefined) {
-    if (!path) return;
+  function rememberRootPath(
+    target: WorkspaceTarget,
+    path: string | undefined,
+  ): void {
+    if (path === undefined || path === "") {
+      return;
+    }
     const key = targetKey(target);
     record.rootPaths.set(key, path);
     // Backfill rootPath onto any open tabs for this target that opened before status arrived.
     const current = record.tabs();
     let changed = false;
+    const hasChanged = (): boolean => changed;
     const updated = current.map((tab) => {
       if (
         (tab.kind === "file" ||
@@ -756,7 +802,9 @@ export function createCenterTabsController(
       }
       return tab;
     });
-    if (changed) record.tabs.set(updated);
+    if (hasChanged()) {
+      record.tabs.set(updated);
+    }
   }
 
   function knownRootPath(target: WorkspaceTarget): string | undefined {
@@ -778,7 +826,9 @@ export function createCenterTabsController(
       }
     }
     const rootPath = input.rootPath ?? knownRootPath(input.target);
-    if (rootPath) record.rootPaths.set(targetKey(input.target), rootPath);
+    if (rootPath !== undefined && rootPath !== "") {
+      record.rootPaths.set(targetKey(input.target), rootPath);
+    }
     const next = upsertFileTab(record.tabs(), { ...input, rootPath });
     // An existing editor must see its tab as active when it reveals and focuses the new position.
     batch(() => {
@@ -788,9 +838,11 @@ export function createCenterTabsController(
     return next.activeId;
   }
 
-  function openChanges(input: OpenChangesInput) {
+  function openChanges(input: OpenChangesInput): string {
     const rootPath = input.rootPath ?? knownRootPath(input.target);
-    if (rootPath) record.rootPaths.set(targetKey(input.target), rootPath);
+    if (rootPath !== undefined && rootPath !== "") {
+      record.rootPaths.set(targetKey(input.target), rootPath);
+    }
     const next = upsertChangesTab(record.tabs(), { ...input, rootPath });
     record.tabs.set(next.tabs);
     record.activeId.set(next.activeId);
@@ -804,9 +856,11 @@ export function createCenterTabsController(
       rootPath?: string | undefined;
     },
     replacing?: string,
-  ) {
+  ): string {
     const rootPath = input.rootPath ?? knownRootPath(input.target);
-    if (rootPath) record.rootPaths.set(targetKey(input.target), rootPath);
+    if (rootPath !== undefined && rootPath !== "") {
+      record.rootPaths.set(targetKey(input.target), rootPath);
+    }
     const number = numberForTerminal(record, input.terminalId);
     const next = upsertTerminalTab(record.tabs(), {
       ...input,
@@ -814,10 +868,17 @@ export function createCenterTabsController(
       number,
     });
     record.tabs.set(
-      replacing ? next.tabs.filter((one) => one.id !== replacing) : next.tabs,
+      replacing !== undefined && replacing !== ""
+        ? next.tabs.filter((one) => one.id !== replacing)
+        : next.tabs,
     );
-    if (!replacing || record.activeId() === replacing)
+    if (
+      replacing === undefined ||
+      replacing === "" ||
+      record.activeId() === replacing
+    ) {
       record.activeId.set(next.activeId);
+    }
     return next.activeId;
   }
 
@@ -829,9 +890,11 @@ export function createCenterTabsController(
       record.terminalActions.set(tab.id, "closeAfterReopen");
       return;
     }
-    if (pending) return;
+    if (pending) {
+      return;
+    }
     record.banner.set("");
-    if (hooks.terminalEnded.get(tab.id)?.()) {
+    if (hooks.terminalEnded.get(tab.id)?.() === true) {
       remove(tab.id);
       return;
     }
@@ -856,7 +919,7 @@ export function createCenterTabsController(
     return record.browserStates.get(tabId)?.();
   }
 
-  function setBrowserState(tabId: string, state: BrowserTabState) {
+  function setBrowserState(tabId: string, state: BrowserTabState): void {
     const existing = record.browserStates.get(tabId);
     if (existing) {
       existing.set(state);
@@ -876,7 +939,7 @@ export function createCenterTabsController(
       browser: WorkspaceBrowserInfo;
     },
     replacing?: string,
-  ) {
+  ): string {
     const number = numberForBrowser(record, input.browser.browserId);
     const next = upsertBrowserTab(record.tabs(), {
       target: input.target,
@@ -885,20 +948,33 @@ export function createCenterTabsController(
     });
     const initial = browserStateOf(input.browser);
     const existingState = record.browserStates.get(next.activeId);
-    if (existingState) existingState.set(initial);
-    else
+    if (existingState) {
+      existingState.set(initial);
+    } else {
       record.browserStates.set(
         next.activeId,
         signal<BrowserTabState | undefined>(initial),
       );
-    if (replacing && replacing !== next.activeId) {
+    }
+    if (
+      replacing !== undefined &&
+      replacing !== "" &&
+      replacing !== next.activeId
+    ) {
       record.browserStates.delete(replacing);
     }
     record.tabs.set(
-      replacing ? next.tabs.filter((one) => one.id !== replacing) : next.tabs,
+      replacing !== undefined && replacing !== ""
+        ? next.tabs.filter((one) => one.id !== replacing)
+        : next.tabs,
     );
-    if (!replacing || record.activeId() === replacing)
+    if (
+      replacing === undefined ||
+      replacing === "" ||
+      record.activeId() === replacing
+    ) {
       record.activeId.set(next.activeId);
+    }
     return next.activeId;
   }
 
@@ -908,9 +984,11 @@ export function createCenterTabsController(
       record.browserActions.set(tab.id, "closeAfterReopen");
       return;
     }
-    if (pending) return;
+    if (pending) {
+      return;
+    }
     record.banner.set("");
-    if (hooks.browserClosed.get(tab.id)?.()) {
+    if (hooks.browserClosed.get(tab.id)?.() === true) {
       remove(tab.id);
       return;
     }
@@ -936,7 +1014,7 @@ export function createCenterTabsController(
     }
   }
 
-  function openSession(info: CenterSessionInput) {
+  function openSession(info: CenterSessionInput): string {
     const number = numberForSession(record, info.conversationId);
     const next = upsertSessionTab(record.tabs(), { ...info, number });
     // An in-memory editor mounts synchronously and reads its initial focus once.
@@ -951,7 +1029,7 @@ export function createCenterTabsController(
     name: string;
     taskId?: string | undefined;
     conversationId?: string | undefined;
-  }) {
+  }): string {
     const number = numberForSubagent(record, input.sessionId, input.childKey);
     const next = upsertSubagentTab(record.tabs(), { ...input, number });
     record.tabs.set(next.tabs);
@@ -959,20 +1037,20 @@ export function createCenterTabsController(
     return next.activeId;
   }
 
-  function openArtifact(input: OpenArtifactInput) {
+  function openArtifact(input: OpenArtifactInput): string {
     const next = upsertArtifactTab(record.tabs(), input);
     record.tabs.set(next.tabs);
     record.activeId.set(next.activeId);
     return next.activeId;
   }
 
-  function select(id: string) {
+  function select(id: string): void {
     if (id === MAIN_TAB_ID || record.tabs().some((one) => one.id === id)) {
       record.activeId.set(id);
     }
   }
 
-  function remove(id: string) {
+  function remove(id: string): void {
     record.browserStates.delete(id);
     const next = closeCenterTab(record.tabs(), record.activeId(), id);
     record.tabs.set(next.tabs);
@@ -1004,22 +1082,24 @@ export function createCenterTabsController(
       openFile,
       openChanges,
       openArtifact,
-      refreshActive(target) {
+      refreshActive(target): void {
         const tab = record.tabs().find((item) => item.id === record.activeId());
         if (
           (tab?.kind === "file" || tab?.kind === "changes") &&
           targetKey(tab.target) === targetKey(target)
-        )
+        ) {
           hooks.refreshFile.get(tab.id)?.();
+        }
       },
-      refreshTarget(target) {
+      refreshTarget(target): void {
         const wanted = targetKey(target);
         for (const tab of record.tabs()) {
           if (
             (tab.kind === "file" || tab.kind === "changes") &&
             targetKey(tab.target) === wanted
-          )
+          ) {
             hooks.refreshFile.get(tab.id)?.();
+          }
         }
       },
       onRootPath: rememberRootPath,
@@ -1060,7 +1140,9 @@ export function sessionInputFromConversation(
   machineId?: string | undefined,
 ): CenterSessionInput | undefined {
   const wt = chat.workspaceTask;
-  if (!wt) return undefined;
+  if (!wt) {
+    return undefined;
+  }
   return {
     conversationId: chat.id,
     taskId: wt.taskId,

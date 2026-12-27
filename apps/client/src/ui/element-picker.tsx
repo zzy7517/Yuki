@@ -1,5 +1,5 @@
-import type { ViewRef } from "nsh";
 import {
+  type ViewRef,
   appInfo,
   cleanup,
   Clipboard,
@@ -13,7 +13,9 @@ import {
   Text,
   View,
   windowSize,
+  type JSX,
 } from "nsh";
+
 import { useText } from "../i18n";
 import { colors, textFaces } from "./theme";
 import { border, radius, space } from "./tokens";
@@ -33,51 +35,73 @@ export const ElementPicking = context<
 
 export function createElementPicker() {
   const enabled = signal(platform.os === "web" && appInfo().development);
-  const hovered = signal<Target | undefined>(undefined);
+  const hovered = signal<Target | undefined>();
   const bounds = signal<Awaited<ReturnType<ViewRef["measure"]>>>(null);
-  const notice = signal<"pickerCopied" | "pickerCopyFailed" | undefined>(
-    undefined,
-  );
+  const notice = signal<"pickerCopied" | "pickerCopyFailed" | undefined>();
   let timeout: number | undefined;
   let changed = false;
+  let copyGeneration = 0;
+  const invalidateCopy = (): void => {
+    ++copyGeneration;
+    clearTimeout(timeout);
+  };
 
   void readStored(storageKey)
     .then((value) => {
-      if (!changed && value !== null) enabled.set(value === "true");
+      if (!changed && value !== null) {
+        enabled.set(value === "true");
+      }
     })
     .catch(() => {});
 
-  async function copy(target: Target) {
+  async function copy(target: Target): Promise<void> {
+    if (!enabled()) {
+      return;
+    }
+    const generation = ++copyGeneration;
+    let result: "pickerCopied" | "pickerCopyFailed" = "pickerCopied";
     try {
       await Clipboard.writeText(
         `<${target.component}>\n${target.source}#${target.component}`,
       );
-      notice.set("pickerCopied");
     } catch {
-      notice.set("pickerCopyFailed");
+      result = "pickerCopyFailed";
     }
+    if (generation !== copyGeneration) {
+      return;
+    }
+    notice.set(result);
     clearTimeout(timeout);
-    timeout = setTimeout(() => notice.set(undefined), 1400);
+    timeout = setTimeout(() => {
+      notice.set(undefined);
+    }, 1400);
   }
 
   effect(() => {
     const target = enabled() ? hovered() : undefined;
     bounds.set(null);
-    if (!target) return;
+    if (!target) {
+      return;
+    }
     let stale = false;
     void target
       .measure()
       ?.then((value) => {
-        if (!stale) bounds.set(value);
+        if (!stale) {
+          bounds.set(value);
+        }
       })
       .catch(() => {});
     const unbind = keymap.bind("mod+c", () => void copy(target));
-    return () => {
+    cleanup((): void => {
       stale = true;
       unbind();
-    };
+    });
   });
-  cleanup(() => clearTimeout(timeout));
+  cleanup(() => {
+    changed = true;
+    invalidateCopy();
+  });
 
   return {
     enabled,
@@ -85,8 +109,9 @@ export function createElementPicker() {
     bounds,
     notice,
     copy,
-    set(value: boolean) {
+    set(value: boolean): void {
       changed = true;
+      invalidateCopy();
       enabled.set(value);
       hovered.set(undefined);
       notice.set(undefined);
@@ -100,32 +125,41 @@ export function pickerTarget(component: string, source: string, touch = true) {
   const picker = ElementPicking();
   let view: ViewRef | undefined;
   const target = { component, source, measure: () => view?.measure() };
-  const clear = () => {
-    if (picker?.hovered() === target) picker.hovered.set(undefined);
+  const clear = (): void => {
+    if (picker?.hovered() === target) {
+      picker.hovered.set(undefined);
+    }
   };
-  if (picker) cleanup(clear);
+  if (picker) {
+    cleanup(clear);
+  }
   return {
     ref: (ref: ViewRef) => {
       view = ref;
     },
     onMouseEnter: () => {
-      if (picker?.enabled()) picker.hovered.set(target);
+      if (picker?.enabled() === true) {
+        picker.hovered.set(target);
+      }
     },
     onMouseLeave: clear,
     get onLongPress() {
-      if (touch && picker?.enabled() && windowSize().width < 600)
+      if (touch && picker?.enabled() === true && windowSize().width < 600) {
         return () => void picker.copy(target);
+      }
       return undefined;
     },
   };
 }
 
-export function ElementPickerOverlay() {
+export function ElementPickerOverlay(): JSX.Element {
   const picker = ElementPicking();
   const type = textFaces();
   const color = colors();
   const text = useText();
-  if (!picker) return null;
+  if (!picker) {
+    return null;
+  }
   return (
     <If when={picker.enabled() && (picker.bounds() || picker.notice())}>
       <Overlay

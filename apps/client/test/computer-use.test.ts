@@ -2,7 +2,7 @@ import {
   COMPUTER_USE_DECISIONS,
   type InteractionView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { expect, test } from "nsh/test";
 import {
   computerUseDecisions,

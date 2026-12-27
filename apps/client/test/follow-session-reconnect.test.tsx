@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/follow-session-reconnect.tsx";
@@ -28,7 +29,7 @@ test("followSession re-sends sessions.resync across new Wire generations and in-
 
   // In-place Wire drop & reconnect after host restart: must resync sess-1 on generation 3 without target:missing.
   await app.press("label:Drop and restart server");
-  await app.clock!.runFor(600);
+  await expectPresent(app.clock).runFor(600);
   await app.press("label:Greet");
   await app.waitFor("text:used:3000");
   expect(app.shows("text:missing:false")).toBe(true);

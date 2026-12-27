@@ -1,7 +1,26 @@
-import type { TextViewDocument, TextViewSelectionEvent } from "nsh/base";
-import type { TextVariant } from "./theme";
-import { computed, Text } from "nsh";
-import { TextView } from "nsh/base";
+import {
+  type TextFace,
+  type TextVariant,
+  colors,
+  fontFamily,
+  Fonts,
+  inCompact,
+  monoFontFamily,
+  textFaces,
+  textSmoothing,
+  textStyle,
+  space,
+  weight,
+} from "../ui";
+
+import {
+  type TextViewDocument,
+  type TextViewSelectionEvent,
+  TextView,
+} from "nsh/base";
+
+import { computed, Text, type JSX } from "nsh";
+
 import { selectShown, takeShownCopies } from "../ui/shown-selection";
 import {
   documentHasMermaid,
@@ -11,17 +30,7 @@ import {
   MermaidBlock,
   transformMermaidDocument,
 } from "./mermaid";
-import {
-  colors,
-  fontFamily,
-  Fonts,
-  inCompact,
-  monoFontFamily,
-  textFaces,
-  textSmoothing,
-  textStyle,
-} from "./theme";
-import { space, weight } from "./tokens";
+
 import {
   githubMarker,
   mayHaveReference,
@@ -53,7 +62,7 @@ export function Markdown(props: {
     after?: number;
   };
   onSelectionChange?: (event: TextViewSelectionEvent) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const fonts = Fonts();
   const type = textFaces();
@@ -61,18 +70,21 @@ export function Markdown(props: {
   // Its selection, for an editor that keeps the focus meanwhile (editor/shown-selection).
   const self = {};
   takeShownCopies(self);
-  const code = () => ({ fontFamily: monoFontFamily(fonts()) });
+  const code = (): { fontFamily: string } => ({
+    fontFamily: monoFontFamily(fonts()),
+  });
   const base =
-    props.dense || props.compactHeadings
+    props.dense === true || props.compactHeadings === true
       ? { weight: weight.strong, space: 0, after: 0 }
       : { weight: compact() ? weight.strong : undefined, space: 16, after: 6 };
-  const variant = () =>
-    props.variant ?? (props.dense || compact() ? "small" : "body");
-  const body = () => type(variant());
-  const reading = () =>
-    (variant() === "body" || variant() === "reading") && !props.dense;
+  const variant = (): TextVariant =>
+    props.variant ?? (props.dense === true || compact() ? "small" : "body");
+  const body = (): TextFace => type(variant());
+  const reading = (): boolean =>
+    (variant() === "body" || variant() === "reading") && props.dense !== true;
   /** Where compact: a table's cells and a code block in the body's size, at its tight line. */
-  const fit = () => (compact() ? textStyle(body()) : {});
+  const fit = (): Partial<ReturnType<typeof textStyle>> =>
+    compact() ? textStyle(body()) : {};
   const heading = () => {
     const face = type(
       props.heading?.variant ?? (compact() ? variant() : "subtitle"),
@@ -86,15 +98,19 @@ export function Markdown(props: {
       marginBottom: props.heading?.after ?? base.after,
     };
   };
-  const headings = () => props.compactHeadings || props.dense || compact();
+  const headings = (): boolean =>
+    (props.compactHeadings ?? false) || (props.dense ?? false) || compact();
   const rendered = computed(() => {
     const value = props.value ?? "";
     const diagrams = props.document
       ? documentHasMermaid(props.document)
       : hasMermaidFence(value);
     const references =
-      !props.streaming && (Boolean(props.document) || mayHaveReference(value));
-    if (!diagrams && !references) return props.document;
+      props.streaming !== true &&
+      (Boolean(props.document) || mayHaveReference(value));
+    if (!diagrams && !references) {
+      return props.document;
+    }
     let doc =
       props.document ??
       TextView.parse(value, {
@@ -138,7 +154,7 @@ export function Markdown(props: {
         root: {
           fontFamily: fontFamily(fonts().interface),
           fontSize: body().size,
-          lineHeight: props.dense ? body().line : body().prose,
+          lineHeight: props.dense === true ? body().line : body().prose,
           fontSmoothing: textSmoothing(reading() ? "prose" : "ui"),
           color: c().ink,
         },

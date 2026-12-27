@@ -19,9 +19,11 @@ test("single global shown-selection copies while RichEditor holds focus and does
   await app.press("id:focus-terminal");
   await app.keyboard.press("ctrl+c");
   await app.waitUntil(() =>
-    app.texts().some((line) => line.includes("\\u0003")),
+    app.texts().some((line) => line.includes(String.raw`\u0003`)),
   );
-  expect(app.texts().some((line) => line.includes("\\u0003"))).toBe(true);
+  expect(app.texts().some((line) => line.includes(String.raw`\u0003`))).toBe(
+    true,
+  );
 
   // Unmounting the owner must clear shownSelection and release the shared mod+c binding.
   await app.press("id:unmount-selectable");

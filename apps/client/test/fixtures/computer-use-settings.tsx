@@ -1,6 +1,6 @@
 import type { ComputerUseApp, ComputerUseStatus } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
-import { Screen, type Layout } from "../../src/components";
+import { WireError } from "@yuki/client-transport";
+import { Screen, type Layout } from "../../src/ui";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { NotificationHost } from "../../src/components/notifications";
 import type { SettingsSection } from "../../src/pages/settings/overview";

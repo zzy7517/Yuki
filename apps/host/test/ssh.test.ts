@@ -12,6 +12,13 @@
  * waited writes when it comes back. What the real `ssh` does with the arguments, and the real
  * askpass, is `ssh.lab.test.ts`'s, on a server of the test's own.
  */
+import {
+  sqlText,
+  rowOf,
+  sqlNumber,
+  sqlNullableText,
+} from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import type {
   PlaceCapabilities,
   PlaceListing,
@@ -23,7 +30,7 @@ import type {
   SshHostView,
   TaskResults,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import type { WireError } from "@yuki/client-transport";
 import {
   chmodSync,
   existsSync,
@@ -43,8 +50,7 @@ import { remoteKey } from "../src/projects";
 import { configArgs, sshArgs } from "../src/ssh/run";
 import { reads } from "./sentence";
 import { escapeRegExp, FAILURES, FENCE, usual, yard } from "./sshyard";
-import { refused, until } from "./world";
-import { CLAUDE, registryOf, World } from "./world";
+import { refused, until, CLAUDE, registryOf, World } from "./world";
 
 /** The user's config, as a test writes it where the host reads it. */
 const CONFIG = `
@@ -88,7 +94,12 @@ function keyFile(): { path: string; drop: () => void } {
   const path = join(dir, "id_lab");
   writeFileSync(path, "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET\n");
   chmodSync(path, 0o000);
-  return { path, drop: () => rmSync(dir, { recursive: true, force: true }) };
+  return {
+    path,
+    drop: () => {
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
 }
 
 describe("adding an SSH host", () => {
@@ -117,7 +128,8 @@ describe("adding an SSH host", () => {
         | undefined;
       expect(typed.host.machineId).not.toBe(primary?.[0]?.id);
       expect(
-        world.host.store.get<{ kind: string }>(
+        world.host.store.readOne(
+          rowOf({ kind: sqlText }),
           "SELECT kind FROM machine WHERE id = ?",
           typed.host.machineId,
         ),
@@ -151,7 +163,8 @@ describe("adding an SSH host", () => {
       // Adding connects to nothing.
       expect(world.sshHosts().every((one) => one.lastTest === null)).toBe(true);
       expect(
-        world.host.store.value<number>(
+        world.host.store.readValue(
+          sqlNumber,
           "SELECT COUNT(*) FROM machine WHERE kind = 'ssh'",
         ),
       ).toBe(4);
@@ -224,7 +237,8 @@ describe("adding an SSH host", () => {
       ).toBe(false);
       expect(world.sshHosts()).toHaveLength(3);
       expect(
-        world.host.store.value<number>(
+        world.host.store.readValue(
+          sqlNumber,
           "SELECT COUNT(*) FROM machine WHERE kind = 'ssh'",
         ),
       ).toBe(3);
@@ -284,8 +298,9 @@ describe("adding an SSH host", () => {
           hostId: host.id,
           jumpHost: "jump@bastion",
         }),
-      ])
+      ]) {
         await refused(call, "host_invalid");
+      }
       expect(
         await why(
           world.call("sshHosts", "update", {
@@ -324,7 +339,7 @@ describe("adding an SSH host", () => {
         "importConfig",
         { aliases: ["bothways"] },
       );
-      const id = hosts[0]!.id;
+      const id = expectPresent(hosts[0]).id;
       expect(hosts[0]).toMatchObject({
         proxyCommand: "nc %h %p",
         jumpHost: "gateway",
@@ -335,12 +350,12 @@ describe("adding an SSH host", () => {
         await world.call<SshHostResults["update"]>("sshHosts", "update", {
           hostId: id,
           name: "Both ways",
-          host: hosts[0]!.host,
-          port: hosts[0]!.port,
-          username: hosts[0]!.username,
-          identityFile: hosts[0]!.identityFile,
-          proxyCommand: hosts[0]!.proxyCommand,
-          jumpHost: hosts[0]!.jumpHost,
+          host: expectPresent(hosts[0]).host,
+          port: expectPresent(hosts[0]).port,
+          username: expectPresent(hosts[0]).username,
+          identityFile: expectPresent(hosts[0]).identityFile,
+          proxyCommand: expectPresent(hosts[0]).proxyCommand,
+          jumpHost: expectPresent(hosts[0]).jumpHost,
         }),
       ).toMatchObject({ host: { name: "Both ways", source: "ssh-config" } });
       // Reached another way, it becomes a host described by hand: one way in then.
@@ -375,7 +390,7 @@ describe("adding an SSH host", () => {
         "importConfig",
         { aliases: ["lab"] },
       );
-      const host = hosts[0]!;
+      const host = expectPresent(hosts[0]);
       // A config shared among computers may name a key this one does not have.
       expect(host).toMatchObject({
         source: "ssh-config",
@@ -639,7 +654,7 @@ describe("the user's ssh config", () => {
       );
       expect(first.added).toBe(1);
       await world.call("sshHosts", "remove", {
-        hostId: first.hosts[0]!.id,
+        hostId: expectPresent(first.hosts[0]).id,
       });
       expect(world.sshHosts()).toEqual([]);
       // The config still names the alias: it remains listed (so the picker can re-fill it),
@@ -679,7 +694,7 @@ describe("the user's ssh config", () => {
       const back = await add({ host: "nas", port: 2222, username: "lab" });
       expect(back).toMatchObject({
         existed: false,
-        host: { id: first.hosts[0]!.id },
+        host: { id: expectPresent(first.hosts[0]).id },
       });
       const last = await world.call<SshHostResults["configHosts"]>(
         "sshHosts",
@@ -696,7 +711,7 @@ describe("the user's ssh config", () => {
       // Even if re-added on a different port/user (creating a new row while the old row remains
       // removed_at IS NOT NULL), the alias is reported as alreadyAdded without previouslyRemoved.
       await world.call("sshHosts", "remove", {
-        hostId: first.hosts[0]!.id,
+        hostId: expectPresent(first.hosts[0]).id,
       });
       await add({ host: "nas", port: 2223, username: "lab" });
       const readdedDifferentPort = await world.call<
@@ -776,7 +791,7 @@ describe("the user's ssh config", () => {
     });
     try {
       // `ssh -G` does not answer: as a config's `Match exec` waiting on something would keep it.
-      ssh.plan({ configSleep: 3_000 });
+      ssh.plan({ configSleep: 3000 });
       const started = Date.now();
       expect(
         await world.call("sshHosts", "importConfig", { aliases: many }),
@@ -784,7 +799,7 @@ describe("the user's ssh config", () => {
       const took = Date.now() - started;
       // Within the time the asking has together: not a round of it for every four aliases.
       expect(took).toBeGreaterThanOrEqual(280);
-      expect(took).toBeLessThan(1_500);
+      expect(took).toBeLessThan(1500);
       // No route was read, so each alias is a host of its own, as the alias says.
       expect(world.sshHosts().map((one) => one.host)).toEqual(many);
       // Four were asked at once, no more.
@@ -816,7 +831,7 @@ describe("the user's ssh config", () => {
           .map((at) => at.at(-1))
           .sort(),
       ).toEqual(["box1", "box2", "far"]);
-      expect(ssh.calls()[0]!.slice(0, 3)).toEqual([
+      expect(expectPresent(ssh.calls()[0]).slice(0, 3)).toEqual([
         "-F",
         join(ssh.configDir, "config"),
         "-G",
@@ -1100,11 +1115,12 @@ describe("the user's ssh config", () => {
 
       // At most 256 files to a pattern, the first by their bytes.
       mkdirSync(join(included, "many"));
-      for (let at = 0; at < 300; at += 1)
+      for (let at = 0; at < 300; at += 1) {
         writeFileSync(
           join(included, "many", `h${String(at).padStart(3, "0")}`),
           `Host many${at}\n  HostName m.example\n`,
         );
+      }
       writeFileSync(join(configDir, "config"), "Include conf.d/many/*\n");
       const listed = await aliases();
       expect(listed).toHaveLength(256);
@@ -1172,7 +1188,7 @@ describe("connecting to a host", () => {
         proxyCommand: "nc %h %p",
       });
       expect((await test(host.id)).host.lastTest).toMatchObject({ ok: true });
-      const at = ssh.alone()[0]!;
+      const at = expectPresent(ssh.alone()[0]);
       const own = join(world.dataDir, "ssh");
       // What a test puts first, so that nothing of the user's own is reached.
       expect(at.slice(0, 2)).toEqual(["-F", join(ssh.configDir, "config")]);
@@ -1198,8 +1214,9 @@ describe("connecting to a host", () => {
         "-o NumberOfPasswordPrompts=1",
         "-o ControlMaster=auto",
         "-o ControlPersist=60",
-      ])
+      ]) {
         expect(said).toContain(pair);
+      }
       expect(said).not.toContain("BatchMode");
       const socket = at.find((one) => one.startsWith("ControlPath="));
       expect(socket).toMatch(
@@ -1218,7 +1235,7 @@ describe("connecting to a host", () => {
         "ProxyCommand=nc %h %p",
       ]);
       expect(at.slice(end, -1)).toEqual(["--", "lab"]);
-      expect(at.at(-1)).toMatch(/^sh -c '/);
+      expect(at.at(-1)).toMatch(/^sh -c '/u);
       // What ssh was told of asking: the helper in the host's own directory, forced, a display
       // named for an ssh older than the forcing, and a socket of this one ssh's.
       expect(ssh.told()[0]).toEqual({
@@ -1243,11 +1260,14 @@ describe("connecting to a host", () => {
       );
       expect(statSync(join(own, "askpass")).mode & 0o777).toBe(0o700);
       expect(statSync(join(own, "known_hosts")).mode & 0o777).toBe(0o600);
-      expect(existsSync(ssh.told()[0]!.socket!)).toBe(false);
+      const promptSocket = expectPresent(ssh.told()[0]?.socket);
+      expect(existsSync(promptSocket)).toBe(false);
       // One helper, made once: the next command is told of the same, and of a socket of its own.
       await test(host.id);
       expect(ssh.told()[1]).toMatchObject({ askpass: join(own, "askpass") });
-      expect(ssh.told()[1]!.socket).not.toBe(ssh.told()[0]!.socket);
+      expect(expectPresent(ssh.told()[1]).socket).not.toBe(
+        expectPresent(ssh.told()[0]).socket,
+      );
       // A jump host instead, as another way in.
       await world.call("sshHosts", "update", {
         hostId: host.id,
@@ -1255,7 +1275,7 @@ describe("connecting to a host", () => {
         jumpHost: "jump@bastion",
       });
       await test(host.id);
-      const jumped = ssh.alone().at(-1)!;
+      const jumped = expectPresent(ssh.alone().at(-1));
       expect(
         jumped.slice(jumped.indexOf("--") - 2, jumped.indexOf("--")),
       ).toEqual(["-J", "jump@bastion"]);
@@ -1268,7 +1288,7 @@ describe("connecting to a host", () => {
       });
       const { host: strict } = await lab({ host: "strict.example" });
       expect((await test(strict.id)).host.lastTest).toMatchObject({ ok: true });
-      const asked = ssh.alone().at(-1)!.join(" ");
+      const asked = expectPresent(ssh.alone().at(-1)).join(" ");
       expect(asked).toContain(
         `-o UserKnownHostsFile=${own}/known_hosts /u/kh /u/kh2`,
       );
@@ -1280,7 +1300,7 @@ describe("connecting to a host", () => {
       });
       const { host: lax } = await lab({ host: "lax.example" });
       await test(lax.id);
-      const laxSaid = ssh.alone().at(-1)!.join(" ");
+      const laxSaid = expectPresent(ssh.alone().at(-1)).join(" ");
       expect(laxSaid).toContain(`-o UserKnownHostsFile=${own}/known_hosts `);
       expect(laxSaid).not.toContain("/u/kh");
       expect(laxSaid).toContain("-o StrictHostKeyChecking=no");
@@ -1289,7 +1309,7 @@ describe("connecting to a host", () => {
       ssh.plan({ configError: "ssh: bad config\n" });
       const { host: unsaid } = await lab({ host: "unsaid.example" });
       await test(unsaid.id);
-      const unsaidArgs = ssh.alone().at(-1)!.join(" ");
+      const unsaidArgs = expectPresent(ssh.alone().at(-1)).join(" ");
       expect(unsaidArgs).toContain(
         `-o UserKnownHostsFile=${own}/known_hosts ~/.ssh/known_hosts ~/.ssh/known_hosts2`,
       );
@@ -1304,7 +1324,7 @@ describe("connecting to a host", () => {
     const { world, lab, ssh, close } = await yard({ runMs: 10_000 });
     try {
       const { host } = await lab();
-      ssh.plan({ sleep: 3_000 });
+      ssh.plan({ sleep: 3000 });
       const testing = world.call<SshHostResults["test"]>("sshHosts", "test", {
         hostId: host.id,
       });
@@ -1313,7 +1333,7 @@ describe("connecting to a host", () => {
       expect(
         await world.call<TaskResults["list"]>("tasks", "list", {}),
       ).toEqual({ tasks: [] });
-      expect(Date.now() - started).toBeLessThan(2_500);
+      expect(Date.now() - started).toBeLessThan(2500);
       expect((await testing).host.lastTest).toMatchObject({ ok: true });
       expect(ssh.connections()).toHaveLength(1);
     } finally {
@@ -1352,7 +1372,8 @@ describe("connecting to a host", () => {
         lastTest: null,
       });
       expect(
-        world.host.store.get<{ home: string | null; os: string | null }>(
+        world.host.store.readOne(
+          rowOf({ home: sqlNullableText, os: sqlNullableText }),
           "SELECT home, os FROM machine WHERE id = ?",
           host.machineId,
         ),
@@ -1378,7 +1399,8 @@ describe("connecting to a host", () => {
       expect(reads(gone)).toBe(true);
       expect(world.sshHosts()).toHaveLength(1);
       expect(
-        world.host.store.get<{ home: string | null }>(
+        world.host.store.readOne(
+          rowOf({ home: sqlNullableText }),
           "SELECT home FROM machine WHERE id = ?",
           other.machineId,
         ),
@@ -1407,7 +1429,7 @@ describe("connecting to a host", () => {
         world.call<PlaceListing>("places", "list", {
           machineId: host.machineId,
         });
-      ssh.plan({ sleep: 5_000 });
+      ssh.plan({ sleep: 5000 });
       // The first folder asked for waits the whole time out.
       const started = Date.now();
       expect(await how(list())).toBe("ssh_failed:timeout");
@@ -1425,7 +1447,7 @@ describe("connecting to a host", () => {
       expect(await how(list())).toBe("ssh_failed:timeout");
       expect(ssh.connections()).toHaveLength(2);
       // Five seconds over, a folder is asked for again.
-      at += 5_001;
+      at += 5001;
       expect(await how(list())).toBe("ssh_failed:timeout");
       expect(ssh.connections()).toHaveLength(3);
       // And once the host answered, that is what is kept.
@@ -1443,7 +1465,9 @@ describe("connecting to a host", () => {
     const { lab, test, addProject, ssh, close } = await yard({}, usual);
     try {
       /** What the host says instead of running anything. */
-      const says = (text: string) => ssh.plan({ says: `${FENCE}\n${text}` });
+      const says = (text: string) => {
+        ssh.plan({ says: `${FENCE}\n${text}` });
+      };
       let made = 0;
       /** A host of its own, asked once: what a host said of itself is kept while it is as it is. */
       const asked = async (text: string): Promise<SshHostView> => {
@@ -1515,13 +1539,12 @@ describe("connecting to a host", () => {
       const { host } = await lab();
       const sockets = join(world.dataDir, "ssh");
       const shared = (): boolean =>
-        ssh
-          .connections()
-          .at(-1)!
-          .some((one) => one.startsWith("ControlPath="));
+        expectPresent(ssh.connections().at(-1)).some((one) =>
+          one.startsWith("ControlPath="),
+        );
       /** `-S none`: no connection shared, not over a socket of the user's config either (orca's rule). */
       const onItsOwn = (): boolean => {
-        const at = ssh.connections().at(-1)!;
+        const at = expectPresent(ssh.connections().at(-1));
         const s = at.indexOf("-S");
         return s !== -1 && at[s + 1] === "none";
       };
@@ -1584,14 +1607,15 @@ describe("connecting to a host", () => {
         "sshHosts",
         "test",
         {
-          hostId: world.sshHosts()[0]!.id,
+          hostId: expectPresent(world.sshHosts()[0]).id,
         },
       );
       expect(host.lastTest).toMatchObject({ ok: true });
-      const at = ssh.connections()[0]!;
+      const at = expectPresent(ssh.connections()[0]);
       expect(at.slice(at.indexOf("--"), -1)).toEqual(["--", "lab"]);
-      for (const flag of ["-p", "-l", "-i", "-J"])
+      for (const flag of ["-p", "-l", "-i", "-J"]) {
         expect(at).not.toContain(flag);
+      }
       expect(at.some((one) => one.startsWith("ProxyCommand="))).toBe(false);
     } finally {
       await close();
@@ -1613,7 +1637,7 @@ describe("connecting to a host", () => {
       });
       expect(ssh.connections()).toHaveLength(2);
       // The command is the shortest that says where home is.
-      expect(ssh.connections()[0]!.at(-1)).toContain("home=%s");
+      expect(expectPresent(ssh.connections()[0]).at(-1)).toContain("home=%s");
     } finally {
       await close();
     }
@@ -1648,7 +1672,7 @@ describe("connecting to a host", () => {
       ssh.plan({});
       expect(await how(folder())).toBe("not_found:undefined");
       expect(ssh.connections()).toHaveLength(4);
-      expect(ssh.connections().at(-1)!.at(-1)).toContain(
+      expect(expectPresent(ssh.connections().at(-1)).at(-1)).toContain(
         `d='\\''${elsewhere}'\\''\n`,
       );
       // Then the host cannot be reached: the test says so, whatever it heard before.
@@ -1657,7 +1681,7 @@ describe("connecting to a host", () => {
         ok: false,
         failure: { kind: "refused" },
       });
-      expect(world.sshHosts()[0]!.lastTest).toMatchObject({
+      expect(expectPresent(world.sshHosts()[0]).lastTest).toMatchObject({
         ok: false,
         failure: { kind: "refused" },
       });
@@ -1765,7 +1789,7 @@ describe("connecting to a host", () => {
   }, 15_000);
 
   it("keeps the result of the test begun last when two tests of one host answer out of order", async () => {
-    let clock = 1_000;
+    let clock = 1000;
     const { world, lab, test, ssh, close } = await yard({
       runMs: 10_000,
       now: () => clock,
@@ -1783,30 +1807,31 @@ describe("connecting to a host", () => {
         "the slow connection to begin",
       );
       // Another client's test begins later and answers first: it connects.
-      clock = 2_000;
+      clock = 2000;
       ssh.plan({});
       expect((await test(host.id)).host.lastTest).toMatchObject({
-        at: 2_000,
+        at: 2000,
         ok: true,
       });
       // The slow one answers last: begun earlier, its result is the older one, and is not kept
       // over the newer.
       ssh.plan({});
       expect((await slow).host.lastTest).toMatchObject({
-        at: 2_000,
+        at: 2000,
         ok: true,
         failure: null,
       });
-      expect(world.sshHosts()[0]!.lastTest).toMatchObject({
-        at: 2_000,
+      expect(expectPresent(world.sshHosts()[0]).lastTest).toMatchObject({
+        at: 2000,
         ok: true,
       });
       expect(
-        world.host.store.get<{ at: number; ok: number }>(
+        world.host.store.readOne(
+          rowOf({ at: sqlNumber, ok: sqlNumber }),
           "SELECT last_test_at AS at, last_test_ok AS ok FROM ssh_host WHERE id = ?",
           host.id,
         ),
-      ).toEqual({ at: 2_000, ok: 1 });
+      ).toEqual({ at: 2000, ok: 1 });
     } finally {
       await close();
     }
@@ -1826,11 +1851,15 @@ describe("connecting to a host", () => {
           ok: false,
           failure: { kind },
         });
-        const failure = after.host.lastTest!.failure!;
+        const failure = expectPresent(
+          expectPresent(after.host.lastTest).failure,
+        );
         // A page shows the sentence and the step: one line, no code, no path at the start.
         expect(reads(failure.text), kind).toBe(true);
         expect(reads(`${failure.text} ${failure.next}`), kind).toBe(true);
-        expect(world.sshHosts()[0]!.lastTest).toEqual(after.host.lastTest);
+        expect(expectPresent(world.sshHosts()[0]).lastTest).toEqual(
+          after.host.lastTest,
+        );
         expect(
           world.logs.some((line) =>
             line.includes(`[ssh] connection failed (${kind})`),
@@ -1859,16 +1888,16 @@ describe("connecting to a host", () => {
         ok: false,
         failure: { kind: "timeout" },
       });
-      expect(reads(slow.host.lastTest!.failure!.text)).toBe(true);
+      expect(reads(expectPresent(slow.host.lastTest?.failure).text)).toBe(true);
       ssh.plan({ flood: true });
       const loud = await test(host.id);
       expect(loud.host.lastTest).toMatchObject({
         ok: false,
         failure: { kind: "other" },
       });
-      expect(loud.host.lastTest!.failure!.text).toContain(
-        "more than could be read",
-      );
+      expect(
+        expectPresent(expectPresent(loud.host.lastTest).failure).text,
+      ).toContain("more than could be read");
     } finally {
       await close();
     }
@@ -1922,10 +1951,12 @@ describe("connecting to a host", () => {
         ok: false,
         failure: { kind: "other" },
       });
-      expect(after.host.lastTest!.failure!.text).toContain(
-        "ssh program is not on this machine",
+      expect(
+        expectPresent(expectPresent(after.host.lastTest).failure).text,
+      ).toContain("ssh program is not on this machine");
+      expect(reads(expectPresent(after.host.lastTest?.failure).text)).toBe(
+        true,
       );
-      expect(reads(after.host.lastTest!.failure!.text)).toBe(true);
     } finally {
       await world.stop();
       rmSync(dir, { recursive: true, force: true });
@@ -1977,7 +2008,7 @@ describe("on the host", () => {
         ["repo", true, false, "~/repo", null],
         ["srv", false, false, "~/srv", null],
       ]);
-      expect(root.entries[2]!.path).toBe(join(home, "repo"));
+      expect(expectPresent(root.entries[2]).path).toBe(join(home, "repo"));
       const inside = await world.call<PlaceListing>("places", "list", {
         machineId,
         path: "~/my docs",
@@ -1993,7 +2024,9 @@ describe("on the host", () => {
         entries: [],
       });
       // The folder is one quoted word in the command, whatever is in its name.
-      const command = ssh.connections().at(-1)!.at(-1)!;
+      const command = expectPresent(
+        expectPresent(ssh.connections().at(-1)).at(-1),
+      );
       expect(command).toContain(`'${join(home, "my docs")}'`);
       expect(command).not.toContain(`cd ${join(home, "my docs")} `);
       // What is not there, and what is not a folder.
@@ -2059,7 +2092,9 @@ describe("on the host", () => {
       expect(listed.truncated).toBe(false);
       // The script is told once that files are wanted, as a number, and asks of each entry
       // whether it is a folder before it asks what else it is.
-      const command = ssh.connections().at(-1)!.at(-1)!;
+      const command = expectPresent(
+        expectPresent(ssh.connections().at(-1)).at(-1),
+      );
       expect(command).toContain("w=1");
       expect(command).toContain(
         'elif [ "$w" = 1 ] && { [ -e "$f" ] || [ -L "$f" ]; }',
@@ -2074,7 +2109,7 @@ describe("on the host", () => {
         "repo",
         "srv",
       ]);
-      expect(ssh.connections().at(-1)!.at(-1)).toContain("w=0");
+      expect(expectPresent(ssh.connections().at(-1)).at(-1)).toContain("w=0");
       // Inside a folder, the same: a link to a folder is a folder, as it was before.
       writeFileSync(join(home, "my docs", "a.txt"), "");
       symlinkSync(
@@ -2118,10 +2153,12 @@ describe("on the host", () => {
         mkdirSync(join(home, `.hidden-${String(at).padStart(4, "0")}`));
         writeFileSync(join(home, `.secret-${String(at).padStart(4, "0")}`), "");
       }
-      for (let at = 200; at < 1100; at += 1)
+      for (let at = 200; at < 1100; at += 1) {
         writeFileSync(join(home, `file-${String(at).padStart(4, "0")}`), "");
-      for (let at = 100; at < 600; at += 1)
+      }
+      for (let at = 100; at < 600; at += 1) {
         writeFileSync(join(home, `.secret-${String(at).padStart(4, "0")}`), "");
+      }
     });
     try {
       const { host } = await lab();
@@ -2143,7 +2180,9 @@ describe("on the host", () => {
       expect(files.every((one) => one.name.startsWith("file-"))).toBe(true);
       // The host read both kinds apart, so the files kept no folder from being read, and said
       // there is more.
-      expect(ssh.connections().at(-1)!.at(-1)).toContain("m=$((m+1))");
+      expect(expectPresent(ssh.connections().at(-1)).at(-1)).toContain(
+        "m=$((m+1))",
+      );
       // Shown by name within each kind.
       expect(folders.map((one) => one.name)).toEqual(
         [...folders.map((one) => one.name)].sort(),
@@ -2163,8 +2202,9 @@ describe("on the host", () => {
         // Files sorted after every folder by their names, more than a listing reads: the folders
         // that come after them in `ls`'s order are read still.
         mkdirSync(join(home, "aaa"));
-        for (let at = 0; at < 2_050; at += 1)
+        for (let at = 0; at < 2050; at += 1) {
           writeFileSync(join(home, `fff-${String(at).padStart(6, "0")}`), "");
+        }
         mkdirSync(join(home, "zzz"));
       },
     );
@@ -2256,11 +2296,12 @@ describe("on the host", () => {
         ["mkdir", { parent: "~", name: "made" }],
         ["repos", { query: "" }],
         ["clone", { url: "https://example.com/a.git", parent: "~" }],
-      ] as const)
+      ] as const) {
         await refused(
           world.call("places", action, { machineId, ...args }),
           "not_connected",
         );
+      }
       expect(
         await world.call("places", "remember", { machineId, path: "~/srv" }),
       ).toEqual({});
@@ -2381,9 +2422,9 @@ describe("on the host", () => {
       await disconnect(host.id);
       await refused(make(far.agent.id), "machine_offline");
       await refused(chat([far.agent.id]), "machine_offline");
-      expect(world.host.store.value<number>("SELECT COUNT(*) FROM task")).toBe(
-        0,
-      );
+      expect(
+        world.host.store.readValue(sqlNumber, "SELECT COUNT(*) FROM task"),
+      ).toBe(0);
       expect(world.conversations()).toEqual([]);
     } finally {
       await close();
@@ -2457,13 +2498,15 @@ describe("on the host", () => {
       expect(world.sshHosts()).toEqual([]);
       // Recorded still, with its machine and its path; and nothing else is done with the machine.
       expect(
-        world.host.store.all<{ machine_id: string; path: string }>(
+        world.host.store.readAll(
+          rowOf({ machine_id: sqlText, path: sqlText }),
           "SELECT machine_id, path FROM directory WHERE id IN (SELECT directory_id FROM project_directory WHERE project_id = ?)",
           project.id,
         ),
       ).toEqual([{ machine_id: host.machineId, path: join(home, "srv") }]);
       expect(
-        world.host.store.get<{ removed_at: number }>(
+        world.host.store.readOne(
+          rowOf({ removed_at: sqlNumber }),
           "SELECT removed_at FROM ssh_host WHERE id = ?",
           host.id,
         )?.removed_at,
@@ -2520,7 +2563,9 @@ describe("on the host", () => {
         [...root.entries.map((one) => one.name)].sort(),
       );
       // The listing is the system's own `ls`, not an alias.
-      expect(ssh.connections().at(-1)!.at(-1)).toContain("command ls -1A");
+      expect(expectPresent(ssh.connections().at(-1)).at(-1)).toContain(
+        "command ls -1A",
+      );
     } finally {
       await close();
     }
@@ -2533,8 +2578,9 @@ describe("on the host", () => {
         mkdirSync(join(home, "one"));
         mkdirSync(join(home, "two"));
         // Files past the count a listing looks at, sorted after the folders by their names.
-        for (let at = 0; at < 20_050; at += 1)
+        for (let at = 0; at < 20_050; at += 1) {
           writeFileSync(join(home, `zfile-${String(at).padStart(6, "0")}`), "");
+        }
       },
     );
     try {
@@ -2567,18 +2613,20 @@ describe("on the host", () => {
     const { home, lab, test, addProject, ssh, close } = await yard(
       {},
       (home) => {
-        for (const name of ["Repo", "repo"])
+        for (const name of ["Repo", "repo"]) {
           try {
             mkdirSync(join(home, name));
           } catch {
             // A file system that does not tell the two apart already has it.
           }
+        }
       },
     );
     try {
       const { host } = await lab();
       ssh.plan({ says: `${FENCE}\nhome=${home}\nos=Darwin\ngit=no\n` });
       await test(host.id);
+      ssh.plan({});
       const first = await addProject(host.machineId, "~/Repo");
       const second = await addProject(host.machineId, "~/repo");
       expect(first.existed).toBe(false);
@@ -2594,7 +2642,7 @@ describe("on the host", () => {
   it("quotes whatever a folder is called, so that its path is one word of the remote command", async () => {
     const names = [
       "it's",
-      "back\\slash",
+      String.raw`back\slash`,
       "dollar$(id)",
       "tick`id`",
       "semi;colon",
@@ -2614,7 +2662,9 @@ describe("on the host", () => {
     const { home, lab, test, world, ssh, addProject, close } = await yard(
       {},
       (home) => {
-        for (const name of names) mkdirSync(join(home, name));
+        for (const name of names) {
+          mkdirSync(join(home, name));
+        }
         // Reached by a typed path, though a listing does not show it as itself.
         mkdirSync(join(home, "line\nbreak"));
       },
@@ -2622,11 +2672,13 @@ describe("on the host", () => {
     /** The script of a remote command, read back as the login shell reads it. */
     const scriptOf = (command: string): string => {
       expect(command.startsWith("sh -c '")).toBe(true);
-      return command.slice("sh -c '".length, -1).replaceAll("'\\''", "'");
+      return command
+        .slice("sh -c '".length, -1)
+        .replaceAll(String.raw`'\''`, "'");
     };
     /** One word for the shell of the host, as the test writes it itself (`'` by `'\''`). */
     const word = (value: string): string =>
-      `'${value.split("'").join("'\\''")}'`;
+      `'${value.split("'").join(String.raw`'\''`)}'`;
     try {
       const { host } = await lab();
       await test(host.id);
@@ -2655,7 +2707,9 @@ describe("on the host", () => {
           path: `~/${name}`,
         });
         expect(listing.path, name).toBe(join(home, name));
-        const command = ssh.connections().at(-1)!.at(-1)!;
+        const command = expectPresent(
+          expectPresent(ssh.connections().at(-1)).at(-1),
+        );
         // Read back as the login shell reads it, the command is the listing of that path, and
         // of nothing a name in it could have made: the path is one quoted word, a quote in the
         // name included, and no such quote is left loose in what ssh was given.
@@ -2672,21 +2726,22 @@ describe("on the host", () => {
           path: "~/line\nbreak",
         }),
       ).toMatchObject({ path: broken, exists: true, directory: true });
-      const resolving = ssh.connections().at(-1)!.at(-1)!;
+      const resolving = expectPresent(
+        expectPresent(ssh.connections().at(-1)).at(-1),
+      );
       expect(resolving).toContain(word(broken));
       expect(scriptOf(resolving)).toBe(
         [
           `printf '%s\\n' '${FENCE}'`,
           `p=${word(broken)}`,
-          'if [ -d "$p" ]; then printf "d\\n"; elif [ -e "$p" ] || [ -L "$p" ]; then printf "f\\n"; else printf "n\\n"; fi',
+          String.raw`if [ -d "$p" ]; then printf "d\n"; elif [ -e "$p" ] || [ -L "$p" ]; then printf "f\n"; else printf "n\n"; fi`,
         ].join("\n"),
       );
       // Adding a project asks the same way.
       const added = await addProject(machineId, "~/it's");
       expect(added.project.path).toBe(join(home, "it's"));
-      expect(scriptOf(ssh.connections().at(-1)!.at(-1)!)).toContain(
-        `d=${word(join(home, "it's"))}\n`,
-      );
+      const command = expectPresent(ssh.connections().at(-1)?.at(-1));
+      expect(scriptOf(command)).toContain(`d=${word(join(home, "it's"))}\n`);
     } finally {
       await close();
     }
@@ -2762,14 +2817,17 @@ describe("on the host", () => {
       const { project: onHost } = await addProject(host.machineId, "~/srv");
       const local = await world.project();
       const ada = await world.agent("Ada");
-      const parent = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
+      const parentResult = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
           projectId: local.project.id,
           // In the backlog, so that nothing starts running.
           status: "backlog",
           tasks: [{ title: "Parent", assignee: ada.id }],
-        })
-      ).tasks[0]!;
+        },
+      );
+      const parent = expectPresent(parentResult.tasks[0]);
       // Under a parent of this machine's project, with a project on a host named beside it:
       // the parent's is the project worked in, as `board.make` takes it.
       const made = await world.call<TaskResults["create"]>("tasks", "create", {
@@ -2804,7 +2862,8 @@ describe("on the host", () => {
         "agent_other_machine",
       );
       expect(
-        world.host.store.value<number>(
+        world.host.store.readValue(
+          sqlNumber,
           "SELECT COUNT(*) FROM task WHERE project_id = ?",
           onHost.id,
         ),
@@ -2900,7 +2959,7 @@ describe("changing a host", () => {
     const { world, ssh, close } = await yard({ config: CONFIG });
     try {
       await world.call("sshHosts", "importConfig", { aliases: ["lab"] });
-      const id = world.sshHosts()[0]!.id;
+      const id = expectPresent(world.sshHosts()[0]).id;
       const moved = await world.call<SshHostResults["update"]>(
         "sshHosts",
         "update",
@@ -2919,10 +2978,9 @@ describe("changing a host", () => {
         hostId: id,
       });
       // Described by hand now: what the record says is passed to ssh.
-      expect(ssh.connections()[0]).toContain("-l");
-      expect(
-        ssh.connections()[0]!.at(ssh.connections()[0]!.indexOf("-l") + 1),
-      ).toBe("root");
+      const args = expectPresent(ssh.connections()[0]);
+      expect(args).toContain("-l");
+      expect(args.at(args.indexOf("-l") + 1)).toBe("root");
     } finally {
       await close();
     }
@@ -2986,14 +3044,16 @@ describe("what is kept", () => {
         'Load key "/home/lab/.ssh/id_lab": invalid format\n',
         'Load key "/home/lab/.ssh/id_lab": Permission denied\n',
         "Too many authentication failures\n",
-      ])
+      ]) {
         expect(await kindOf(stderr), stderr).toBe("auth");
+      }
       // A proxy command runs on this computer, and may say anything: the same words are not a sign-in refused.
       for (const stderr of [
         "Permission denied\n",
         "nc: proxy.example 8080: Permission denied\nssh_exchange_identification: Connection closed by remote host\n",
-      ])
+      ]) {
         expect(await kindOf(stderr), stderr).toBe("other");
+      }
     } finally {
       await close();
     }

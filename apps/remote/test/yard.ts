@@ -21,7 +21,7 @@ import {
   parseJson,
   type JsonRpcMessage,
   type JsonRpcResponse,
-} from "../src/protocol";
+} from "@yuki/remote-protocol";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 export const app = join(here, "..");
@@ -57,9 +57,11 @@ export function built(): Promise<Built> {
         [join(root, "scripts", "remote.mjs"), "build"],
         { cwd: root, maxBuffer: 16 * 1024 * 1024 },
         (error, _stdout, stderr) => {
-          if (error !== null)
+          if (error !== null) {
             reject(new Error(`${error.message}\n${stderr.toString()}`));
-          else resolve();
+          } else {
+            resolve();
+          }
         },
       );
     });
@@ -160,8 +162,9 @@ export async function startDaemon(
   // As the host starts it: no SSH session's variables in what it was given (the test's own
   // terminal may be an SSH session), and one of its own, to see it reach a session.
   const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const name of Object.keys(env))
+  for (const name of Object.keys(env)) {
     if (name.startsWith("SSH_")) delete env[name];
+  }
   const child = spawn(process.execPath, args, {
     stdio: ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32",
@@ -172,16 +175,18 @@ export async function startDaemon(
     },
   });
   let output = "";
-  child.stdout?.on(
-    "data",
-    (chunk: Buffer) => (output += chunk.toString("utf8")),
-  );
-  child.stderr?.on(
-    "data",
-    (chunk: Buffer) => (output += chunk.toString("utf8")),
-  );
+  child.stdout.on("data", (chunk: Buffer) => {
+    output += chunk.toString("utf8");
+  });
+  child.stderr.on("data", (chunk: Buffer) => {
+    output += chunk.toString("utf8");
+  });
   const exited = new Promise<{ code: number | null; signal: string | null }>(
-    (resolve) => child.on("exit", (code, signal) => resolve({ code, signal })),
+    (resolve) => {
+      child.on("exit", (code, signal) => {
+        resolve({ code, signal });
+      });
+    },
   );
   const daemon: Daemon = {
     dir,
@@ -196,11 +201,15 @@ export async function startDaemon(
       }
     },
     async stop(signal = "SIGTERM") {
-      if (child.exitCode !== null || child.signalCode !== null) return;
+      if (child.exitCode !== null || child.signalCode !== null) {
+        return;
+      }
       kill();
       await exited;
       function kill(): void {
-        if (child.pid === undefined) return;
+        if (child.pid === undefined) {
+          return;
+        }
         try {
           process.kill(-child.pid, signal);
         } catch {
@@ -213,7 +222,9 @@ export async function startDaemon(
   // Verify the pid file names this child (unless the caller expects it to defer to an existing
   // listener), so a stale socket and pre-written pid file cannot satisfy the wait prematurely.
   const ownsPid = (): boolean => {
-    if (child.pid === undefined) return false;
+    if (child.pid === undefined) {
+      return false;
+    }
     try {
       return readFileSync(paths.pidFile, "utf8").startsWith(`${child.pid} `);
     } catch {
@@ -225,10 +236,11 @@ export async function startDaemon(
     (options.waitForTakeover === false ? existsSync(paths.pidFile) : ownsPid());
   const end = Date.now() + 10_000;
   while (!ready()) {
-    if (child.exitCode !== null)
+    if (child.exitCode !== null) {
       throw new Error(
         `the daemon went at once (${child.exitCode}):\n${daemon.log()}`,
       );
+    }
     if (Date.now() > end) {
       await daemon.stop("SIGKILL");
       throw new Error(`the daemon did not listen in time:\n${daemon.log()}`);
@@ -238,8 +250,9 @@ export async function startDaemon(
   return daemon;
 }
 
-export const remove = (daemon: Daemon): void =>
+export const remove = (daemon: Daemon): void => {
   rmSync(daemon.dir, { recursive: true, force: true });
+};
 
 export type Note = { method: string; params: Record<string, unknown> };
 
@@ -275,13 +288,17 @@ export class Client {
       let frames;
       try {
         frames = [...this.#decoder.feed(chunk)];
-        while (this.#decoder.hasPending) frames.push(...this.#decoder.flush());
+        while (this.#decoder.hasPending) {
+          frames.push(...this.#decoder.flush());
+        }
       } catch {
         socket.destroy();
         return;
       }
       for (const frame of frames) {
-        if (frame.type !== 1 && frame.type !== 2) continue;
+        if (frame.type !== 1 && frame.type !== 2) {
+          continue;
+        }
         let message: JsonRpcMessage;
         try {
           message = parseJson(frame.payload);
@@ -291,25 +308,30 @@ export class Client {
         if ("method" in message) {
           const params = (message.params ?? {}) as Record<string, unknown>;
           this.notes.push({ method: message.method, params });
-          if (message.method === "session.record")
+          if (message.method === "session.record") {
             this.records.push({
               sessionId: String(params.sessionId),
               seq: Number(params.seq),
               record: params.record as Record<string, unknown>,
             });
+          }
           continue;
         }
         // What has no method is the answer to a request of ours.
         this.#waiting.get(message.id)?.resolve(message as JsonRpcResponse);
       }
     });
-    socket.on("end", () => socket.end());
+    socket.on("end", () => {
+      socket.end();
+    });
   }
 
   static async open(socketPath: string): Promise<Client> {
     const socket = createConnection(socketPath);
     await new Promise<void>((resolve, reject) => {
-      socket.once("connect", () => resolve());
+      socket.once("connect", () => {
+        resolve();
+      });
       socket.once("error", reject);
     });
     return new Client(socket);
@@ -322,8 +344,9 @@ export class Client {
   /** The last seq of a session this client has been sent. */
   lastSeq(sessionId: string): number {
     let last = -1;
-    for (const one of this.records)
+    for (const one of this.records) {
       if (one.sessionId === sessionId && one.seq > last) last = one.seq;
+    }
     return last;
   }
 
@@ -332,8 +355,9 @@ export class Client {
     params: Record<string, unknown> = {},
     limitMs = 15_000,
   ): Promise<JsonRpcResponse> {
-    if (this.#closed)
+    if (this.#closed) {
       return Promise.reject(new Error("the connection is closed"));
+    }
     const id = ++this.#id;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -364,11 +388,12 @@ export class Client {
     limitMs?: number,
   ): Promise<T> {
     const message = await this.request(method, params, limitMs);
-    if (message.error !== undefined)
+    if (message.error !== undefined) {
       throw Object.assign(new Error(message.error.message), {
         code: message.error.code,
         data: message.error.data,
       });
+    }
     return message.result as T;
   }
 
@@ -379,14 +404,16 @@ export class Client {
     code?: number,
   ): Promise<{ code: number; message: string; data?: unknown }> {
     const message = await this.request(method, params);
-    if (message.error === undefined)
+    if (message.error === undefined) {
       throw new Error(
         `${method} was answered, not refused: ${JSON.stringify(message.result).slice(0, 200)}`,
       );
-    if (code !== undefined && message.error.code !== code)
+    }
+    if (code !== undefined && message.error.code !== code) {
       throw new Error(
         `${method} was refused with ${message.error.code} (${message.error.message}), not ${code}`,
       );
+    }
     return message.error;
   }
 
@@ -408,7 +435,9 @@ export async function until(
 ): Promise<void> {
   const end = Date.now() + ms;
   while (!(await ready())) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    if (Date.now() > end) {
+      throw new Error(`timed out waiting for ${what}`);
+    }
     await sleep(15);
   }
 }

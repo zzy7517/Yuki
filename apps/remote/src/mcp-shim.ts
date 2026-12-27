@@ -65,7 +65,9 @@ export async function runLocalSocketShim(
   let ended = false;
 
   const finish = (code: number): void => {
-    if (ended) return;
+    if (ended) {
+      return;
+    }
     ended = true;
     stdout.end(() => process.exit(code));
     setTimeout(() => process.exit(code), 200).unref();
@@ -136,7 +138,9 @@ export async function runMcpShim(options: ShimOptions): Promise<void> {
   try {
     socket = await new Promise<Socket>((resolve, reject) => {
       const attempt = createConnection(socketPath);
-      attempt.once("connect", () => resolve(attempt));
+      attempt.once("connect", () => {
+        resolve(attempt);
+      });
       attempt.once("error", reject);
     });
   } catch (error) {
@@ -147,7 +151,9 @@ export async function runMcpShim(options: ShimOptions): Promise<void> {
   }
   let ended = false;
   const finish = (code: number): void => {
-    if (ended) return;
+    if (ended) {
+      return;
+    }
     ended = true;
     // Let the last line out before going.
     stdout.end(() => process.exit(code));
@@ -163,14 +169,18 @@ export async function runMcpShim(options: ShimOptions): Promise<void> {
       return;
     }
     for (const frame of frames) {
-      if (!isJsonFrame(frame)) continue;
+      if (!isJsonFrame(frame)) {
+        continue;
+      }
       let message;
       try {
         message = parseJson(frame.payload);
       } catch {
         continue;
       }
-      if (!("method" in message)) continue;
+      if (!("method" in message)) {
+        continue;
+      }
       const params = (message.params ?? {}) as Record<string, unknown>;
       if (message.method === "mcp.write" && typeof params.data === "string") {
         const data = params.data;
@@ -227,7 +237,9 @@ export async function runMcpShim(options: ShimOptions): Promise<void> {
   });
   stdin.on("end", () => {
     reader.flush();
-    if (ended) return;
+    if (ended) {
+      return;
+    }
     try {
       send("mcp.close", {
         bridgeId,
@@ -240,6 +252,10 @@ export async function runMcpShim(options: ShimOptions): Promise<void> {
     socket.end();
     finish(0);
   });
-  stdin.on("error", () => finish(1));
-  stdout.on("error", () => finish(1));
+  stdin.on("error", () => {
+    finish(1);
+  });
+  stdout.on("error", () => {
+    finish(1);
+  });
 }

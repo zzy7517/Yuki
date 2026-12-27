@@ -1,18 +1,17 @@
+import { type Layout, Palette, Label, space } from "../../src/ui";
 import type {
   AgentView,
   ConversationSummary,
   ProjectView,
 } from "@yuki/client-contracts";
-import type { Layout } from "../../src/components";
+import { palette } from "../../src/components";
 import { colorScheme, mount, Storage, View } from "nsh";
-import { palette, Palette } from "../../src/components";
-import { space } from "../../src/components/tokens";
-import { NavItem } from "../../src/navigation/sidebar";
+
+import { NavItem } from "../../src/navigation/nav-item";
 import { ChatList } from "../../src/navigation/chat-list";
 import { PhoneNavigation } from "../../src/navigation/phone-tabs";
 import { createHost, Host } from "../../src/services/host";
 import { chatUnreadTotal } from "../../src/services/unread";
-import { Label } from "../../src/components";
 
 const agent: AgentView = {
   id: "ada",

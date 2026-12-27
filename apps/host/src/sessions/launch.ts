@@ -25,8 +25,8 @@ import { replyStyle } from "../reply-style";
 import type { Settings } from "../settings";
 import type { ProjectRustResolution } from "../rust-acceleration";
 import type { AgentSnapshot } from "../agents";
-import { ThinRuntime } from "../ssh/runtimes";
-import { messageOf } from "../store";
+import { ThinRuntime } from "../ssh/thin-runtime";
+import { messageOf } from "@yuki/host-core/store";
 import { modelForLaunch } from "./model-id";
 import type { SessionRecord } from "./store";
 import { Unavailable, type TurnOpen, type SessionTools } from "./live";
@@ -105,16 +105,17 @@ export function declaredImages(
 /**
  * Whether an opened session accepts image input. A runtime that declares `images: false` stays
  * false; otherwise the opened session's handshake (`session.capabilities.images`) is
- * authoritative, falling back to `declared === true` when the session reports no boolean.
+ * authoritative. A reattached session can lack that handshake, so fall back to the declaration.
  */
 export function sessionImages(
-  session: Session,
+  session: { readonly capabilities?: Session["capabilities"] | undefined },
   declared: boolean | undefined,
 ): boolean {
-  if (declared === false) return false;
-  if (typeof session.capabilities?.images === "boolean")
-    return session.capabilities.images;
-  return declared === true;
+  if (declared === false) {
+    return false;
+  }
+  const images = session.capabilities?.images;
+  return typeof images === "boolean" ? images : declared === true;
 }
 
 /** Claude's question tool requires an active host answer path. Groups,
@@ -124,9 +125,15 @@ export function disallowedToolsFor(
   refused: RefusedSessionOptions,
   hostQuestions = false,
 ): readonly string[] | undefined {
-  if (runtime !== "claude") return undefined;
-  if (refused.disallowedTools !== undefined) return undefined;
-  if (hostQuestions && refused.userQuestions === undefined) return undefined;
+  if (runtime !== "claude") {
+    return undefined;
+  }
+  if (refused.disallowedTools !== undefined) {
+    return undefined;
+  }
+  if (hostQuestions && refused.userQuestions === undefined) {
+    return undefined;
+  }
   return ["AskUserQuestion"];
 }
 
@@ -240,10 +247,11 @@ export class SessionLauncher {
     const bugReview = this.policy.bugReview(record);
     const style = replyStyle(this.policy.settings, record.purpose, bugReview);
     // A task's session that would be opened without its tools could never report: it is not opened.
-    if (record.taskId !== null && tools?.server === undefined)
+    if (record.taskId !== null && tools?.server === undefined) {
       throw new Unavailable(
         `a session on ${runtime.brand?.name ?? runtime.id} cannot be given the host's tools`,
       );
+    }
     // A naming turn asks for a title verbatim: the agent's own chat instructions must not steer it.
     const instructions =
       record.purpose === "naming" ? "" : sessionInstructions(agent, style);
@@ -278,7 +286,7 @@ export class SessionLauncher {
         this.policy.warn(
           `[sessions] ${record.runtime} does not support session env (${refused.env}); opening without Rust build acceleration`,
         );
-      } else if (!rust.local?.ok) {
+      } else if (rust.local?.ok !== true) {
         initialRustActivation = {
           status: "missing",
           reason:
@@ -373,9 +381,11 @@ export class SessionLauncher {
             ? {}
             : {
                 resume: request.forkFrom,
-                fork: request.forkThrough
-                  ? { through: request.forkThrough }
-                  : {},
+                fork:
+                  request.forkThrough !== undefined &&
+                  request.forkThrough !== ""
+                    ? { through: request.forkThrough }
+                    : {},
               }),
           ...(request?.outputSchema === undefined
             ? {}
@@ -445,25 +455,33 @@ export class SessionLauncher {
             },
           }
         : undefined;
-    const open =
-      runtime instanceof ThinRuntime
-        ? (built: SessionOptions) =>
-            runtime.runtimes.open(runtime, installation, built, record.id, {
-              ...remoteRust,
-              ...(remoteProfile === undefined
-                ? {}
-                : { profile: remoteProfile }),
-              ...(remoteProfile === undefined && localProfileId != null
-                ? { profileId: localProfileId }
-                : {}),
-              rustSignature: rust.signature,
-              runtimeLibrary:
-                isSsh &&
-                record.purpose !== "naming" &&
-                !this.policy.isLeader(record) &&
-                !this.policy.bugReview(record),
-            })
-        : (built: SessionOptions) => runtime.session(installation, built);
+    const open = async (built: SessionOptions): Promise<Session> => {
+      if (!(runtime instanceof ThinRuntime)) {
+        return runtime.session(installation, built);
+      }
+      const session = await runtime.runtimes.open(
+        runtime,
+        installation,
+        built,
+        record.id,
+        {
+          ...remoteRust,
+          ...(remoteProfile === undefined ? {} : { profile: remoteProfile }),
+          ...(remoteProfile === undefined &&
+          localProfileId !== null &&
+          localProfileId !== undefined
+            ? { profileId: localProfileId }
+            : {}),
+          rustSignature: rust.signature,
+          runtimeLibrary:
+            isSsh &&
+            record.purpose !== "naming" &&
+            !this.policy.isLeader(record) &&
+            !this.policy.bugReview(record),
+        },
+      );
+      return session;
+    };
     const kept: Kept = {
       effort: true,
       appendSystemPrompt: true,
@@ -587,7 +605,9 @@ export class SessionLauncher {
           options.instructed &&
           error instanceof UnsupportedOptionError &&
           error.option === "appendSystemPrompt";
-        if (!refusedInstructions) throw error;
+        if (!refusedInstructions) {
+          throw error;
+        }
         kept.appendSystemPrompt = false;
         this.policy.warn(
           record.nativeId === null
@@ -609,7 +629,9 @@ export class SessionLauncher {
     } catch (error) {
       throw unavailable(record, error);
     }
-    if (found?.kind === "available") return found;
+    if (found?.kind === "available") {
+      return found;
+    }
     const where = machineId === null ? "this machine" : "that SSH host";
     throw new Unavailable(
       found?.kind === "not_found"
@@ -626,18 +648,22 @@ function rustNoteLength(
   started: LaunchResult,
   options: LaunchOptions,
 ): number {
-  if (!started.kept.appendSystemPrompt) return 0;
-  if (started.kept.env && options.localRustNoteChars > 0)
+  if (!started.kept.appendSystemPrompt) {
+    return 0;
+  }
+  if (started.kept.env && options.localRustNoteChars > 0) {
     return options.localRustNoteChars;
+  }
   const activation = started.rustActivation;
   if (
     activation.status !== "active" ||
     record.purpose === "naming" ||
     typeof activation.binaryPath !== "string" ||
     !activation.binaryPath ||
-    !(activation.pathShadowed || record.runtime === "codex")
-  )
+    !(activation.pathShadowed === true || record.runtime === "codex")
+  ) {
     return 0;
+  }
   return rustAccelerationPromptNote(
     activation.binaryPath,
     activation.pathShadowed === true,

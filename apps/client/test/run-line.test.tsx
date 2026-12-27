@@ -19,14 +19,16 @@ test("a task in progress says its run is running only while it is; once stopped,
   expect(texts).toContain("Stopped");
   expect(texts).toContain("Failed");
   expect(texts).toContain("Done");
-  expect(texts.filter((text) => /^Running/.test(text ?? "")).length).toBe(2);
+  expect(texts.filter((text) => text.startsWith("Running")).length).toBe(2);
   // A dot before the line marks a run that is under way, and only such a run: not one stopped,
   // failed, done or waiting.
   const dot = (id: string) => app.viewStyle(`id:run-dot:${id}`) ?? null;
   expect(dot("t8")).toBeNull();
   expect(dot("t1")).not.toBeNull();
   expect(dot("t5")).not.toBeNull();
-  for (const id of ["t2", "t3", "t4", "t6", "t7"]) expect(dot(id)).toBeNull();
+  for (const id of ["t2", "t3", "t4", "t6", "t7"]) {
+    expect(dot(id)).toBeNull();
+  }
   for (const [title, result] of [
     ["Never ran", "In progress"],
     ["Stopped mid-way", "Stopped"],

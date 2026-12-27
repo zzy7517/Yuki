@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/task-chat-ordering.tsx";
@@ -42,7 +43,7 @@ test("Task #105 live sequence (same name & same agent ID): strict chronological 
     expect(app.shows("id:progress-report >> nth=0 >> text: · 执行者")).toBe(
       true,
     );
-    expect(app.shows("id:progress-report >> nth=0 >> text:" + REPORT_1)).toBe(
+    expect(app.shows(`id:progress-report >> nth=0 >> text:${REPORT_1}`)).toBe(
       true,
     );
     expect(app.shows("id:steered-insert-meta >> text:小万")).toBe(true);
@@ -56,16 +57,16 @@ test("Task #105 live sequence (same name & same agent ID): strict chronological 
     // Strict vertical chronological ordering from top to bottom:
     // 14:08 reply-meta < 14:09 progress #1 < 14:10 user insert < 14:10 Leader steer
     // < resumed executor header < 14:11 progress #2 < live process window (with Stop) < View more
-    const startHeaderY = app.layout("id:reply-meta")!.y;
-    const report1Box = app.layout("id:progress-report >> nth=0")!;
-    const report1TextY = app.layout(`text:${REPORT_1}`)!.y;
-    const userInsertY = app.layout(`text:${USER_FOLLOW}`)!.y;
-    const leaderHeaderY = app.layout("id:steered-insert-meta")!.y;
-    const leaderTextY = app.layout(`text:${LEADER_STEER}`)!.y;
-    const report2Box = app.layout("id:progress-report >> nth=1")!;
-    const report2TextY = app.layout(`text:${REPORT_2}`)!.y;
-    const liveWindow = app.layout("id:process-window")!;
-    const viewMoreY = app.layout("label:查看全部")!.y;
+    const startHeaderY = expectPresent(app.layout("id:reply-meta")).y;
+    const report1Box = expectPresent(app.layout("id:progress-report >> nth=0"));
+    const report1TextY = expectPresent(app.layout(`text:${REPORT_1}`)).y;
+    const userInsertY = expectPresent(app.layout(`text:${USER_FOLLOW}`)).y;
+    const leaderHeaderY = expectPresent(app.layout("id:steered-insert-meta")).y;
+    const leaderTextY = expectPresent(app.layout(`text:${LEADER_STEER}`)).y;
+    const report2Box = expectPresent(app.layout("id:progress-report >> nth=1"));
+    const report2TextY = expectPresent(app.layout(`text:${REPORT_2}`)).y;
+    const liveWindow = expectPresent(app.layout("id:process-window"));
+    const viewMoreY = expectPresent(app.layout("label:查看全部")).y;
 
     expect(startHeaderY).toBeLessThan(report1Box.y);
     expect(report1Box.y).toBeLessThan(report1TextY);
@@ -110,31 +111,31 @@ test("Task #105 live sequence (same name & same agent ID): strict chronological 
   expect(app.count(`text:${LEADER_STEER}`)).toBe(1);
   expect(app.count(`text:${REPORT_2}`)).toBe(1);
   expect(app.count(`text:${FINAL_REPORT}`)).toBe(1);
-  expect(app.layout(`text:${REPORT_1}`)!.y).toBeLessThan(
-    app.layout(`text:${USER_FOLLOW}`)!.y,
+  expect(expectPresent(app.layout(`text:${REPORT_1}`)).y).toBeLessThan(
+    expectPresent(app.layout(`text:${USER_FOLLOW}`)).y,
   );
-  expect(app.layout(`text:${USER_FOLLOW}`)!.y).toBeLessThan(
-    app.layout(`text:${LEADER_STEER}`)!.y,
+  expect(expectPresent(app.layout(`text:${USER_FOLLOW}`)).y).toBeLessThan(
+    expectPresent(app.layout(`text:${LEADER_STEER}`)).y,
   );
-  expect(app.layout(`text:${LEADER_STEER}`)!.y).toBeLessThan(
-    app.layout(`text:${REPORT_2}`)!.y,
+  expect(expectPresent(app.layout(`text:${LEADER_STEER}`)).y).toBeLessThan(
+    expectPresent(app.layout(`text:${REPORT_2}`)).y,
   );
-  expect(app.layout(`text:${REPORT_2}`)!.y).toBeLessThan(
-    app.layout(`text:${FINAL_REPORT}`)!.y,
+  expect(expectPresent(app.layout(`text:${REPORT_2}`)).y).toBeLessThan(
+    expectPresent(app.layout(`text:${FINAL_REPORT}`)).y,
   );
 
   // Starting a second run keeps r1 finished and points active running state + Stop to r2.
   await app.press("label:Start run 2");
   await app.waitFor(`text:${RUN_2_PROGRESS}`);
   expect(app.count("label:停止")).toBe(1);
-  expect(app.layout(`text:${FINAL_REPORT}`)!.y).toBeLessThan(
-    app.layout(`text:${POST_LEADER}`)!.y,
+  expect(expectPresent(app.layout(`text:${FINAL_REPORT}`)).y).toBeLessThan(
+    expectPresent(app.layout(`text:${POST_LEADER}`)).y,
   );
-  expect(app.layout(`text:${POST_LEADER}`)!.y).toBeLessThan(
-    app.layout(`text:${RUN_2_PROGRESS}`)!.y,
+  expect(expectPresent(app.layout(`text:${POST_LEADER}`)).y).toBeLessThan(
+    expectPresent(app.layout(`text:${RUN_2_PROGRESS}`)).y,
   );
-  expect(app.layout(`text:${RUN_2_PROGRESS}`)!.y).toBeLessThan(
-    app.layout("id:process-window")!.y,
+  expect(expectPresent(app.layout(`text:${RUN_2_PROGRESS}`)).y).toBeLessThan(
+    expectPresent(app.layout("id:process-window")).y,
   );
   await app.press("label:停止");
   await app.waitFor(
@@ -167,12 +168,12 @@ for (const scenario of [
     expect(app.count("label:停止")).toBe(0);
 
     // Order matches live execution identically.
-    const r1Y = app.layout(`text:${REPORT_1}`)!.y;
-    const u2Y = app.layout(`text:${USER_FOLLOW}`)!.y;
-    const l1Y = app.layout(`text:${LEADER_STEER}`)!.y;
-    const r2Y = app.layout(`text:${REPORT_2}`)!.y;
-    const finalY = app.layout(`text:${FINAL_REPORT}`)!.y;
-    const postY = app.layout(`text:${POST_LEADER}`)!.y;
+    const r1Y = expectPresent(app.layout(`text:${REPORT_1}`)).y;
+    const u2Y = expectPresent(app.layout(`text:${USER_FOLLOW}`)).y;
+    const l1Y = expectPresent(app.layout(`text:${LEADER_STEER}`)).y;
+    const r2Y = expectPresent(app.layout(`text:${REPORT_2}`)).y;
+    const finalY = expectPresent(app.layout(`text:${FINAL_REPORT}`)).y;
+    const postY = expectPresent(app.layout(`text:${POST_LEADER}`)).y;
     expect(r1Y).toBeLessThan(u2Y);
     expect(u2Y).toBeLessThan(l1Y);
     expect(l1Y).toBeLessThan(r2Y);
@@ -210,17 +211,17 @@ test("legacy live Task #105 DB rows without taskRole/joinedReplies/progressFor* 
   expect(app.shows(`id:steered-insert >> text:${REPORT_1}`)).toBe(false);
   expect(app.shows("id:steered-insert-meta >> text: · Leader")).toBe(true);
   expect(app.shows("id:progress-report >> nth=0 >> text: · 执行者")).toBe(true);
-  expect(app.layout(`text:${REPORT_1}`)!.y).toBeLessThan(
-    app.layout(`text:${USER_FOLLOW}`)!.y,
+  expect(expectPresent(app.layout(`text:${REPORT_1}`)).y).toBeLessThan(
+    expectPresent(app.layout(`text:${USER_FOLLOW}`)).y,
   );
-  expect(app.layout(`text:${USER_FOLLOW}`)!.y).toBeLessThan(
-    app.layout(`text:${LEADER_STEER}`)!.y,
+  expect(expectPresent(app.layout(`text:${USER_FOLLOW}`)).y).toBeLessThan(
+    expectPresent(app.layout(`text:${LEADER_STEER}`)).y,
   );
-  expect(app.layout(`text:${LEADER_STEER}`)!.y).toBeLessThan(
-    app.layout(`text:${REPORT_2}`)!.y,
+  expect(expectPresent(app.layout(`text:${LEADER_STEER}`)).y).toBeLessThan(
+    expectPresent(app.layout(`text:${REPORT_2}`)).y,
   );
-  expect(app.layout(`text:${REPORT_2}`)!.y).toBeLessThan(
-    app.layout("id:process-window")!.y,
+  expect(expectPresent(app.layout(`text:${REPORT_2}`)).y).toBeLessThan(
+    expectPresent(app.layout("id:process-window")).y,
   );
 });
 
@@ -246,17 +247,17 @@ for (const scenario of [
     expect(app.shows("id:reply-meta >> text: · Executor")).toBe(true);
     expect(app.shows("id:steered-insert-meta >> text:小万")).toBe(true);
     expect(app.shows("id:steered-insert-meta >> text: · Leader")).toBe(true);
-    expect(app.layout(`text:${REPORT_1}`)!.y).toBeLessThan(
-      app.layout(`text:${USER_FOLLOW}`)!.y,
+    expect(expectPresent(app.layout(`text:${REPORT_1}`)).y).toBeLessThan(
+      expectPresent(app.layout(`text:${USER_FOLLOW}`)).y,
     );
-    expect(app.layout(`text:${USER_FOLLOW}`)!.y).toBeLessThan(
-      app.layout(`text:${LEADER_STEER}`)!.y,
+    expect(expectPresent(app.layout(`text:${USER_FOLLOW}`)).y).toBeLessThan(
+      expectPresent(app.layout(`text:${LEADER_STEER}`)).y,
     );
-    expect(app.layout(`text:${LEADER_STEER}`)!.y).toBeLessThan(
-      app.layout(`text:${REPORT_2}`)!.y,
+    expect(expectPresent(app.layout(`text:${LEADER_STEER}`)).y).toBeLessThan(
+      expectPresent(app.layout(`text:${REPORT_2}`)).y,
     );
-    expect(app.layout(`text:${REPORT_2}`)!.y).toBeLessThan(
-      app.layout("id:process-window")!.y,
+    expect(expectPresent(app.layout(`text:${REPORT_2}`)).y).toBeLessThan(
+      expectPresent(app.layout("id:process-window")).y,
     );
   });
 }
@@ -293,7 +294,9 @@ for (const phase of ["waiting", "done"]) {
         return box?.y ?? -1;
       });
 
-      for (const selector of selectors) expect(app.count(selector)).toBe(1);
+      for (const selector of selectors) {
+        expect(app.count(selector)).toBe(1);
+      }
       expect(positions).toEqual([...new Set(positions)].sort((a, b) => a - b));
       expect(app.count("id:steered-insert")).toBe(2);
       expect(app.count("id:progress-report")).toBe(0);
@@ -315,7 +318,9 @@ for (const phase of ["waiting", "done"]) {
       await app.waitFor(second);
       order(true);
       for (const reconnect of [false, true]) {
-        if (reconnect) await app.press("label:Disconnect");
+        if (reconnect) {
+          await app.press("label:Disconnect");
+        }
         await app.press("label:Stream");
         await app.waitFor("id:process-window >> label:思考过程");
         await app.press("id:process-window >> label:思考过程");
@@ -352,8 +357,8 @@ test("new causal task timeline renders queued/starting tail indicator below mixe
   await app.waitFor("text:评审留言 5");
   expect(app.shows("id:pending-task-run >> text:排队中")).toBe(true);
   expect(app.count("id:process-window")).toBe(1);
-  expect(app.layout("text:评审留言 5")!.y).toBeLessThan(
-    app.layout("id:pending-task-run")!.y,
+  expect(expectPresent(app.layout("text:评审留言 5")).y).toBeLessThan(
+    expectPresent(app.layout("id:pending-task-run")).y,
   );
   await app.press("id:pending-task-run >> label:停止");
   await app.waitFor('text:tasks.interrupt {"taskId":"review","runId":"run"}');
@@ -361,8 +366,8 @@ test("new causal task timeline renders queued/starting tail indicator below mixe
   // Starting: switches indicator label to 启动中 while staying below pre-start messages.
   await app.press("label:Starting");
   await app.waitFor("id:pending-task-run >> text:启动中");
-  expect(app.layout("text:评审留言 5")!.y).toBeLessThan(
-    app.layout("id:pending-task-run")!.y,
+  expect(expectPresent(app.layout("text:评审留言 5")).y).toBeLessThan(
+    expectPresent(app.layout("id:pending-task-run")).y,
   );
 
   // Start: pending tail indicator is replaced cleanly by the real working reply row.
@@ -378,7 +383,7 @@ test("new causal task timeline renders queued/starting tail indicator below mixe
     "id:process-earlier >> nth=1",
     second,
     "id:process-window",
-  ].map((s) => app.layout(s)!.y);
+  ].map((s) => expectPresent(app.layout(s)).y);
   expect(livePositions).toEqual(
     [...new Set(livePositions)].sort((a, b) => a - b),
   );
@@ -400,7 +405,7 @@ test("new causal task timeline renders queued/starting tail indicator below mixe
     "label:这一轮做了什么 >> nth=2",
     "text:评审完成",
     "text:验收留言",
-  ].map((s) => app.layout(s)!.y);
+  ].map((s) => expectPresent(app.layout(s)).y);
   expect(donePositions).toEqual(
     [...new Set(donePositions)].sort((a, b) => a - b),
   );
@@ -426,7 +431,7 @@ test("reopening legacy #239 DB rows keeps pre-start steer, record, queue, and us
     "text:评审完成",
     "text:验收留言",
   ];
-  const positions = selectors.map((s) => app.layout(s)!.y);
+  const positions = selectors.map((s) => expectPresent(app.layout(s)).y);
   expect(positions).toEqual([...new Set(positions)].sort((a, b) => a - b));
   expect(app.count("id:steered-insert")).toBe(2);
 });

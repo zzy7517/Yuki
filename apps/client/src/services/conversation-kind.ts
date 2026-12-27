@@ -4,8 +4,9 @@ import type {
   MachineView,
   OccupancyView,
   ProjectView,
+  AgentView,
 } from "@yuki/client-contracts";
-import type { AgentView } from "@yuki/client-contracts";
+
 import type { useHost } from "./host";
 import { agentsOnMachine, compareByName } from "./agent-machine";
 import { projectsOf } from "./bindings";
@@ -25,7 +26,9 @@ export function isFreeChat(
   chat: Placed,
   projects: ReadonlyMap<string, ProjectView>,
 ): boolean {
-  if (chat.type !== undefined) return chat.type === "free";
+  if (chat.type !== undefined) {
+    return chat.type === "free";
+  }
   // legacy: a host that says nothing of `type` places a free chat in an `agent_home`.
   const id = projectsOf(chat)[0];
   return id === undefined || projects.get(id)?.kind === "agent_home";
@@ -79,8 +82,13 @@ export function mainChatOf(
   project: { id: string; mainConversationId?: string | null },
   chats: readonly ConversationSummary[],
 ): ConversationSummary | undefined {
-  if (project.mainConversationId)
+  if (
+    project.mainConversationId !== undefined &&
+    project.mainConversationId !== null &&
+    project.mainConversationId !== ""
+  ) {
     return chats.find((chat) => chat.id === project.mainConversationId);
+  }
   return chats.find(
     (chat) => chat.isMain && projectsOf(chat)[0] === project.id,
   );
@@ -107,7 +115,7 @@ export function occupiedElsewhere(
   host: ReturnType<typeof useHost>,
   projectId: string | undefined,
   current?: string,
-) {
+): Map<string, ConversationSummary | null> {
   return new Map(
     (host.section<OccupancyView[]>("conversations", "occupied") ?? [])
       .filter(
@@ -137,7 +145,9 @@ export function projectRecipients(
     primary,
   ).map(({ id, name }) => {
     const topic = busy.get(id);
-    if (topic === undefined) return { id, name };
+    if (topic === undefined) {
+      return { id, name };
+    }
     return { id, name, busyIn: topic?.name ?? "", busyTopic: topic?.id };
   });
 }
@@ -149,7 +159,10 @@ export function projectRecipients(
  * says it.
  */
 const pendingMain = "project:";
-export const pendingMainChat = (projectId: string) => pendingMain + projectId;
-export const isPendingMainChat = (id: string) => id.startsWith(pendingMain);
+export const pendingMainChat = (projectId: string): string =>
+  pendingMain + projectId;
+export const isPendingMainChat = (id: string): boolean =>
+  id.startsWith(pendingMain);
 /** The project a pending main chat's id names. */
-export const pendingProjectId = (id: string) => id.slice(pendingMain.length);
+export const pendingProjectId = (id: string): string =>
+  id.slice(pendingMain.length);

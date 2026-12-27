@@ -1,18 +1,17 @@
-import type {
-  DocNode,
-  SerializedDraft,
+import {
+  type DocNode,
+  type SerializedDraft,
+  DOC_NODES,
 } from "@yuki/client-contracts/composer-doc";
 import type { PasteRange } from "@yuki/client-contracts/composer-draft";
-import type { MentionRef } from "@yuki/client-contracts/composer-markdown";
-import type { RichNodeJSON, RichSchema } from "nsh/base";
-import { DOC_NODES } from "@yuki/client-contracts/composer-doc";
 import {
+  type MentionRef,
   docToMarkdown,
   markdownSource,
   restoreDoc,
   sameDoc,
 } from "@yuki/client-contracts/composer-markdown";
-import { starterSchema } from "nsh/base";
+import { type RichNodeJSON, type RichSchema, starterSchema } from "nsh/base";
 
 // Markdown in and out of the editor's document, with nsh's Markdown reader (CommonMark and
 // GitHub's) and the writer in `composer-markdown`. The wire format of mentions, pastes and files is
@@ -59,10 +58,13 @@ export function markdownToDoc(input: StoredText): DocNode {
 function mentionsOf(doc: DocNode, out: MentionRef[] = []): MentionRef[] {
   if (doc.type === DOC_NODES.mention) {
     const id = String(doc.attrs?.id ?? "");
-    if (!out.some((mention) => mention.id === id))
+    if (!out.some((mention) => mention.id === id)) {
       out.push({ id, label: String(doc.attrs?.label ?? id) });
+    }
   }
-  for (const child of doc.content ?? []) mentionsOf(child, out);
+  for (const child of doc.content ?? []) {
+    mentionsOf(child, out);
+  }
   return out;
 }
 
@@ -74,13 +76,15 @@ function mentionsOf(doc: DocNode, out: MentionRef[] = []): MentionRef[] {
  */
 export function docToStoredMarkdown(doc: DocNode): SerializedDraft {
   const mentions = mentionsOf(doc);
-  const reads = (out: SerializedDraft, written: DocNode) =>
+  const reads = (out: SerializedDraft, written: DocNode): boolean =>
     sameDoc(
       written,
       markdownToDoc({ text: out.text, blocks: out.blocks, mentions }),
     );
   const raw = docToMarkdown(doc);
-  if (reads(raw, doc)) return raw;
+  if (reads(raw, doc)) {
+    return raw;
+  }
   const blocks = doc.content ?? [];
   const escaping = blocks.map((block) => {
     const alone: DocNode = { type: DOC_NODES.doc, content: [block] };
@@ -89,12 +93,17 @@ export function docToStoredMarkdown(doc: DocNode): SerializedDraft {
       : ("escaped" as const);
   });
   const mixed = docToMarkdown(doc, (index) => escaping[index] ?? "escaped");
-  if (reads(mixed, doc)) return fewerEscapes(mixed, (out) => reads(out, doc));
+  if (reads(mixed, doc)) {
+    return fewerEscapes(mixed, (out) => reads(out, doc));
+  }
   return docToMarkdown(doc, () => "escaped");
 }
 
 /** Escapes tried one by one at most; past it a message keeps every escape. */
 const MAX_TRIED_ESCAPES = 120;
+
+const inPaste = (at: number, blocks: readonly PasteRange[]): boolean =>
+  blocks.some(([start, stop]) => at >= start && at < stop);
 
 /**
  * `out` with each backslash escape it can do without taken out, left to right: one taken out
@@ -105,15 +114,18 @@ function fewerEscapes(
   out: SerializedDraft,
   reads: (out: SerializedDraft) => boolean,
 ): SerializedDraft {
-  const inPaste = (at: number, blocks: readonly PasteRange[]) =>
-    blocks.some(([start, stop]) => at >= start && at < stop);
   let current = out;
   let tried = 0;
   for (let at = 0; at < current.text.length - 1; at++) {
-    if (current.text[at] !== "\\" || inPaste(at, current.blocks)) continue;
-    if (!/[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/.test(current.text[at + 1]!))
+    if (current.text[at] !== "\\" || inPaste(at, current.blocks)) {
       continue;
-    if (++tried > MAX_TRIED_ESCAPES) break;
+    }
+    if (!/[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/u.test(current.text[at + 1])) {
+      continue;
+    }
+    if (++tried > MAX_TRIED_ESCAPES) {
+      break;
+    }
     const candidate: SerializedDraft = {
       ...current,
       text: current.text.slice(0, at) + current.text.slice(at + 1),
@@ -122,12 +134,16 @@ function fewerEscapes(
           (start > at ? [start - 1, stop - 1] : [start, stop]) as PasteRange,
       ),
     };
-    if (reads(candidate)) current = candidate;
+    if (reads(candidate)) {
+      current = candidate;
+    }
     // Kept: an escaped backslash (`\\`) is two characters; the next one is its own.
-    else at++;
+    else {
+      at++;
+    }
   }
   return current;
 }
 
 /** A document for `RichEditorSession.setContent` / `insertContent`. */
-export const asRich = (doc: DocNode) => doc as RichNodeJSON;
+export const asRich = (doc: DocNode): RichNodeJSON => doc;

@@ -9,28 +9,14 @@ import {
   type PromptShortcutAvailability,
   type PromptShortcutView,
 } from "@yuki/client-contracts";
-import { computed, signal, View } from "nsh";
-import {
-  Button,
-  colors,
-  Field,
-  focusRing,
-  Fonts,
-  grow,
-  Icon,
-  Label,
-  Modal,
-  monoFontFamily,
-  row,
-  Screen,
-  SmoothScroll,
-} from "../../components";
+import { computed, signal, View, type JSX } from "nsh";
+
 import type { IconName } from "../../ui/icons";
 import { EmptyState } from "../../components/empty-state";
 import { canHover } from "../../ui/pointer";
-import { hoverFade } from "../../components/motion";
+
 import { showToast } from "../../components/toast";
-import { control, icon, radius, space, weight } from "../../components/tokens";
+
 import { uiText, useText } from "../../i18n";
 import { useFeatures } from "../../services/features";
 import { follow, useHost } from "../../services/host";
@@ -48,6 +34,25 @@ import {
   SearchField,
   SettingCell,
   SettingGroup,
+  Button,
+  colors,
+  Field,
+  focusRing,
+  Fonts,
+  grow,
+  Icon,
+  Label,
+  Modal,
+  monoFontFamily,
+  row,
+  Screen,
+  SmoothScroll,
+  hoverFade,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
 } from "../../ui";
 import { SettingsPageContainer, SettingsPageHeader } from "./layout";
 import { emptyStyle } from "./section";
@@ -62,7 +67,9 @@ const bodyMaxHeight = 280;
 
 function projectLabel(host: Host, id: string, annotate = false): string {
   const project = host.projectDisplay(id);
-  if (!project) return id;
+  if (!project) {
+    return id;
+  }
   return annotate && "archived" in project && project.archived
     ? uiText("promptsScopeArchivedProject", { name: project.name })
     : project.name;
@@ -72,7 +79,9 @@ function machineLabel(host: Host, id: string, annotate = false): string {
   const machine = host
     .list<MachineView>("machines")
     .find((entry) => entry.id === id);
-  if (!machine) return id;
+  if (!machine) {
+    return id;
+  }
   return annotate && machine.status !== "online"
     ? uiText("promptsScopeOfflineMachine", { name: machine.name })
     : machine.name;
@@ -83,7 +92,9 @@ export function formatPromptUnavailableReason(
   host: Host,
   availability: PromptShortcutAvailability,
 ): string | undefined {
-  if (availability.kind === "available") return undefined;
+  if (availability.kind === "available") {
+    return undefined;
+  }
   if (availability.axis === "project") {
     const project = host.projectDisplay(availability.expected);
     return project
@@ -135,7 +146,9 @@ function scopeOptionsOf(host: Host) {
     }));
   const ids = new Set<string>(AGENT_RUNTIMES);
   for (const agent of host.people()) {
-    if (agent.runtime) ids.add(agent.runtime);
+    if (agent.runtime) {
+      ids.add(agent.runtime);
+    }
   }
   const runtimes: ScopeOption[] = [...ids]
     .map((id) => ({ value: id, label: runtimeName(id) }))
@@ -150,10 +163,12 @@ export function filterPromptShortcuts(
 ): PromptShortcutView[] {
   const query = rawQuery
     .trim()
-    .replace(/^[/、]+/, "")
+    .replace(/^[/、]+/u, "")
     .toLowerCase();
   const sorted = [...items].sort((a, b) => a.slug.localeCompare(b.slug));
-  if (query === "") return sorted;
+  if (query === "") {
+    return sorted;
+  }
   return sorted.filter(
     (item) =>
       item.slug.toLowerCase().includes(query) ||
@@ -172,17 +187,19 @@ function ScopeSelect(props: {
   disabled?: boolean;
   phone: boolean;
   onChange: (next: string | null) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const entries = (): ScopeOption[] =>
-    props.value && !props.options.some((o) => o.value === props.value)
+    props.value !== null &&
+    props.value !== "" &&
+    !props.options.some((o) => o.value === props.value)
       ? [
           ...props.options,
           { value: props.value, label: props.fallback ?? props.value },
         ]
       : [...props.options];
-  const selectedLabel = () =>
-    !props.value
+  const selectedLabel = (): string =>
+    props.value === null || props.value === ""
       ? props.anyLabel
       : (entries().find((o) => o.value === props.value)?.label ??
         props.fallback ??
@@ -196,9 +213,9 @@ function ScopeSelect(props: {
         ...entries().map((o) => ({ value: o.value, title: o.label })),
       ]}
       disabled={props.disabled}
-      onChange={({ value }) =>
-        props.onChange(value === SCOPE_ANY ? null : value)
-      }
+      onChange={({ value }) => {
+        props.onChange(value === SCOPE_ANY ? null : value);
+      }}
       trigger={
         <View
           style={{
@@ -211,13 +228,13 @@ function ScopeSelect(props: {
             borderRadius: radius.md,
             backgroundColor: c().input,
             minWidth: 0,
-            cursor: props.disabled ? undefined : "pointer",
+            cursor: props.disabled === true ? undefined : "pointer",
           }}
         >
           <Icon name={props.axisIcon} size={icon.sm} tone="muted" />
           <Label
             variant="small"
-            tone={props.value ? "ink" : "muted"}
+            tone={props.value !== null && props.value !== "" ? "ink" : "muted"}
             lines={1}
             style={{ flex: 1, minWidth: 0 }}
           >
@@ -230,15 +247,21 @@ function ScopeSelect(props: {
   );
 }
 
+const fallbackLabel = (
+  id: string | null,
+  label: (id: string) => string,
+): string | undefined => (id === null || id === "" ? undefined : label(id));
+
 function PromptShortcutDialog(props: {
   initial?: PromptShortcutView | undefined;
   phone: boolean;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const fonts = Fonts();
-  const isNew = props.initial === undefined;
+  const initial = props.initial;
+  const isNew = initial === undefined;
 
   const name = signal(props.initial?.name ?? "");
   const slug = signal(props.initial?.slug ?? "");
@@ -249,12 +272,14 @@ function PromptShortcutDialog(props: {
   const runtime = signal<string | null>(props.initial?.runtime ?? null);
   const slugManual = signal(!isNew || (props.initial?.slug.length ?? 0) > 0);
   const saving = signal(false);
-  const serverError = signal<string | undefined>(undefined);
-  const serverSlugError = signal<string | undefined>(undefined);
+  const serverError = signal<string | undefined>();
+  const serverSlugError = signal<string | undefined>();
 
   const nameField = createFieldValidation(() => {
     const trimmed = name().trim();
-    if (trimmed === "") return uiText("promptErrorNameRequired");
+    if (trimmed === "") {
+      return uiText("promptErrorNameRequired");
+    }
     return trimmed.length > PROMPT_SHORTCUT_LIMITS.name
       ? uiText("promptErrorNameInvalid")
       : undefined;
@@ -263,20 +288,25 @@ function PromptShortcutDialog(props: {
     isValidPromptSlug(slug()) ? undefined : uiText("promptErrorSlugInvalid"),
   );
   const bodyField = createFieldValidation(() => {
-    if (body().trim() === "") return uiText("promptErrorBodyInvalid");
+    if (body().trim() === "") {
+      return uiText("promptErrorBodyInvalid");
+    }
     return promptShortcutByteLength(body()) > PROMPT_SHORTCUT_LIMITS.promptBytes
       ? uiText("promptErrorBodyTooLarge")
       : undefined;
   });
-  const slugError = () => serverSlugError() ?? slugField.error();
-  const descriptionError = () =>
+  const slugError = (): string | undefined =>
+    serverSlugError() ?? slugField.error();
+  const descriptionError = (): string | undefined =>
     description().trim().length > PROMPT_SHORTCUT_LIMITS.description
       ? uiText("promptErrorDescriptionInvalid")
       : undefined;
   const opts = () => scopeOptionsOf(host);
 
-  async function save() {
-    if (saving()) return;
+  async function save(): Promise<void> {
+    if (saving()) {
+      return;
+    }
     slugManual.set(true);
     nameField.reveal();
     slugField.reveal();
@@ -286,7 +316,7 @@ function PromptShortcutDialog(props: {
     if (
       !nameField.valid() ||
       !slugField.valid() ||
-      descriptionError() ||
+      (descriptionError() ?? "") !== "" ||
       !bodyField.valid()
     ) {
       return;
@@ -302,12 +332,9 @@ function PromptShortcutDialog(props: {
         machineId: machineId(),
         runtime: runtime(),
       };
-      if (isNew) await host.call("prompts", "create", payload);
-      else
-        await host.call("prompts", "update", {
-          id: props.initial!.id,
-          ...payload,
-        });
+      await (isNew
+        ? host.call("prompts", "create", payload)
+        : host.call("prompts", "update", { id: initial.id, ...payload }));
       props.onClose();
     } catch (problem) {
       const code = promptRefusalCode(problem);
@@ -322,7 +349,7 @@ function PromptShortcutDialog(props: {
     }
   }
 
-  const fields = () => (
+  const fields = (): JSX.Element => (
     <View style={{ gap: space[16], minWidth: 0 }}>
       <View
         style={{
@@ -427,13 +454,15 @@ function PromptShortcutDialog(props: {
               label={uiText("promptsScopeProject")}
               anyLabel={uiText("promptsScopeAnyProject")}
               value={projectId()}
-              fallback={
-                projectId() ? projectLabel(host, projectId()!, true) : undefined
-              }
+              fallback={fallbackLabel(projectId(), (id) =>
+                projectLabel(host, id, true),
+              )}
               options={opts().projects}
               disabled={saving()}
               phone={props.phone}
-              onChange={(next) => projectId.set(next)}
+              onChange={(next) => {
+                projectId.set(next);
+              }}
             />
           </View>
           <View style={{ flex: 1, minWidth: 0 }}>
@@ -442,13 +471,15 @@ function PromptShortcutDialog(props: {
               label={uiText("promptsScopeMachine")}
               anyLabel={uiText("promptsScopeAnyMachine")}
               value={machineId()}
-              fallback={
-                machineId() ? machineLabel(host, machineId()!, true) : undefined
-              }
+              fallback={fallbackLabel(machineId(), (id) =>
+                machineLabel(host, id, true),
+              )}
               options={opts().machines}
               disabled={saving()}
               phone={props.phone}
-              onChange={(next) => machineId.set(next)}
+              onChange={(next) => {
+                machineId.set(next);
+              }}
             />
           </View>
           <View style={{ flex: 1, minWidth: 0 }}>
@@ -457,11 +488,13 @@ function PromptShortcutDialog(props: {
               label={uiText("promptsScopeRuntime")}
               anyLabel={uiText("promptsScopeAnyRuntime")}
               value={runtime()}
-              fallback={runtime() ? runtimeName(runtime()!) : undefined}
+              fallback={fallbackLabel(runtime(), runtimeName)}
               options={opts().runtimes}
               disabled={saving()}
               phone={props.phone}
-              onChange={(next) => runtime.set(next)}
+              onChange={(next) => {
+                runtime.set(next);
+              }}
             />
           </View>
         </View>
@@ -493,8 +526,8 @@ function PromptShortcutDialog(props: {
     </View>
   );
 
-  const actionSize = () => (props.phone ? control.touch : control.md);
-  const actions = () => (
+  const actionSize = (): 28 | 44 => (props.phone ? control.touch : control.md);
+  const actions = (): JSX.Element => (
     <>
       <Button
         label={uiText("cancel")}
@@ -583,14 +616,18 @@ function PromptShortcutRow(props: {
   phone: boolean;
   onEdit: () => void;
   onDelete: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
-  const showName = () =>
+  const showName = (): boolean =>
     hasDistinctPromptName(props.item.name, props.item.slug);
-  const description = () => props.item.description?.trim() ?? "";
-  const hasScope = () =>
-    Boolean(props.item.projectId || props.item.machineId || props.item.runtime);
+  const description = (): string => props.item.description?.trim() ?? "";
+  const hasScope = (): boolean =>
+    Boolean(
+      (props.item.projectId ?? "") ||
+        (props.item.machineId ?? "") ||
+        props.item.runtime,
+    );
 
   return (
     <View
@@ -727,29 +764,34 @@ function PromptShortcutRow(props: {
  * Settings › Prompts: catalog of all workspace prompt shortcuts, including those bound to
  * offline SSH machines or archived projects so they remain inspectable and repairable.
  */
-export function PromptShortcutsSettings(props: { phone?: boolean } = {}) {
+export function PromptShortcutsSettings(
+  props: { phone?: boolean } = {},
+): JSX.Element {
   const host = useHost();
   const text = useText();
   const features = useFeatures();
   const layout = Screen();
-  const phone = () => props.phone ?? layout() === "phone";
-  const tall = () => phone() || layout() === "tablet";
+  const phone = (): boolean => props.phone ?? layout() === "phone";
+  const tall = (): boolean => phone() || layout() === "tablet";
 
-  const supported = () => features.prompts();
+  const supported = (): boolean => features.prompts();
   follow(() => (supported() ? "prompts" : undefined));
 
   const query = signal("");
-  const editor = signal<"new" | PromptShortcutView | undefined>(undefined);
-  const removing = signal<PromptShortcutView | undefined>(undefined);
+  const editor = signal<"new" | PromptShortcutView | undefined>();
+  const removing = signal<PromptShortcutView | undefined>();
   const deleting = signal(false);
-  const deleteError = signal<string | undefined>(undefined);
+  const deleteError = signal<string | undefined>();
 
-  const items = () => host.list<PromptShortcutView>("prompts");
+  const items = (): PromptShortcutView[] =>
+    host.list<PromptShortcutView>("prompts");
   const filtered = computed(() => filterPromptShortcuts(items(), query()));
 
-  async function confirmDelete() {
+  async function confirmDelete(): Promise<void> {
     const target = removing();
-    if (!target || deleting()) return;
+    if (!target || deleting()) {
+      return;
+    }
     deleting.set(true);
     deleteError.set(undefined);
     try {
@@ -785,7 +827,9 @@ export function PromptShortcutsSettings(props: { phone?: boolean } = {}) {
                     : undefined
                 }
                 icon="plus"
-                onPress={() => editor.set("new")}
+                onPress={() => {
+                  editor.set("new");
+                }}
               />
             </If>
           }
@@ -813,7 +857,9 @@ export function PromptShortcutsSettings(props: { phone?: boolean } = {}) {
               placeholder={uiText("promptsSearchPlaceholder")}
               value={query()}
               clearLabel={uiText("clearSearch")}
-              onChange={(next) => query.set(next)}
+              onChange={(next) => {
+                query.set(next);
+              }}
             />
           </View>
           <If
@@ -836,7 +882,9 @@ export function PromptShortcutsSettings(props: { phone?: boolean } = {}) {
                               {
                                 label: uiText("promptsNew"),
                                 icon: "plus",
-                                onPress: () => editor.set("new"),
+                                onPress: () => {
+                                  editor.set("new");
+                                },
                               },
                             ]
                           : [],
@@ -848,7 +896,9 @@ export function PromptShortcutsSettings(props: { phone?: boolean } = {}) {
                         actions: [
                           {
                             label: uiText("clearSearch"),
-                            onPress: () => query.set(""),
+                            onPress: () => {
+                              query.set("");
+                            },
                           },
                         ],
                       }
@@ -865,7 +915,9 @@ export function PromptShortcutsSettings(props: { phone?: boolean } = {}) {
                       canEdit={host.can("prompts.update")}
                       canDelete={host.can("prompts.delete")}
                       phone={phone()}
-                      onEdit={() => editor.set(item())}
+                      onEdit={() => {
+                        editor.set(item());
+                      }}
                       onDelete={() => {
                         deleteError.set(undefined);
                         removing.set(item());
@@ -886,7 +938,9 @@ export function PromptShortcutsSettings(props: { phone?: boolean } = {}) {
             <PromptShortcutDialog
               initial={current === "new" ? undefined : current}
               phone={phone()}
-              onClose={() => editor.set(undefined)}
+              onClose={() => {
+                editor.set(undefined);
+              }}
             />
           );
         }}

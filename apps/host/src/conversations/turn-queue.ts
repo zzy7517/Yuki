@@ -21,9 +21,13 @@ export class TurnQueue {
     );
     agents.set(agentId, tail);
     void tail.then(() => {
-      if (agents.get(agentId) !== tail) return;
+      if (agents.get(agentId) !== tail) {
+        return;
+      }
       agents.delete(agentId);
-      if (agents.size === 0) this.#tails.delete(scopeId);
+      if (agents.size === 0) {
+        this.#tails.delete(scopeId);
+      }
       this.onSettled?.(scopeId, agentId);
     });
     return result;

@@ -30,17 +30,26 @@ function instructionsFor(
 ): string {
   const parts: string[] = [];
   if (session.worker) {
-    if (session.artifacts) parts.push(ARTIFACT_TOOLS_INSTRUCTIONS);
+    if (session.artifacts) {
+      parts.push(ARTIFACT_TOOLS_INSTRUCTIONS);
+    }
   } else {
     parts.push(DISPATCH_INSTRUCTIONS);
-    if (names.has("manage_schedule")) parts.push(SCHEDULE_TOOLS_INSTRUCTIONS);
+    if (names.has("manage_schedule")) {
+      parts.push(SCHEDULE_TOOLS_INSTRUCTIONS);
+    }
   }
   if (tiers.length > 0 && names.has("draft_task")) {
     const guidance =
       "When the current tool schema offers tier, choose by task difficulty for automatic Worker selection.";
     parts.push(prompt ? `${guidance} Tier guidance: ${prompt}` : guidance);
   }
-  if (session.extra?.instructions) parts.push(session.extra.instructions);
+  if (
+    session.extra?.instructions !== undefined &&
+    session.extra.instructions !== ""
+  ) {
+    parts.push(session.extra.instructions);
+  }
   return parts.join("\n\n");
 }
 
@@ -55,14 +64,16 @@ export class SessionToolServers {
   ) {}
 
   refresh(): void {
-    for (const refresh of this.#listeners) refresh();
+    for (const refresh of this.#listeners) {
+      refresh();
+    }
   }
 
   async serve(session: SessionTools): Promise<TaskToolServer> {
     const { tools, extra, roundBudget } = session;
     const names = new Set(tools.map((tool) => tool.name));
     const plugins = extra?.tools.filter((tool) => !names.has(tool.name)) ?? [];
-    const toolsFor = ({ tiers, prompt }: DispatchSettings) => {
+    const toolsFor = ({ tiers, prompt }: DispatchSettings): HostTool[] => {
       const combined = [...dispatchToolsFor(tools, tiers, prompt), ...plugins];
       return roundBudget === undefined
         ? combined
@@ -76,16 +87,21 @@ export class SessionToolServers {
       tools: toolsFor(initial),
       ...(instructions ? { instructions } : {}),
     });
-    if (!names.has("draft_task")) return served;
+    if (!names.has("draft_task")) {
+      return served;
+    }
 
     // A settings update during the asynchronous open predates our subscription.
     const current = this.settings();
     if (
       initial.tiers.join(",") !== current.tiers.join(",") ||
       initial.prompt !== current.prompt
-    )
+    ) {
       served.setTools(toolsFor(current));
-    const refresh = () => served.setTools(toolsFor(this.settings()));
+    }
+    const refresh = (): void => {
+      served.setTools(toolsFor(this.settings()));
+    };
     this.#listeners.add(refresh);
     return {
       server: served.server,

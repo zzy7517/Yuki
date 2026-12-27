@@ -1,6 +1,7 @@
+import { Palette, Screen, type Layout } from "../../src/ui";
 import type { ChannelView } from "@yuki/client-contracts";
 import { colorScheme, mount, View, windowSize, signal, Text } from "nsh";
-import { Palette, palette, Screen, type Layout } from "../../src/components";
+import { palette } from "../../src/components";
 import { ChannelsSettings } from "../../src/pages/settings/channels/channels";
 import { createHost, Host } from "../../src/services/host";
 import { AgentEditor } from "../../src/pages/settings/agents/editor";
@@ -18,7 +19,7 @@ function Fixture() {
   const editor = signal("");
   let defaultId = "";
   let account: ChannelView | undefined;
-  const publish = () =>
+  const publish = () => {
     host.state.update((state) => ({
       ...state,
       status: "open",
@@ -76,6 +77,7 @@ function Fixture() {
         conversations: { version: 1, revisions: {}, sections: { list: [] } },
       },
     }));
+  };
   publish();
   host.call = async <T,>(_target: string, action: string, args?: unknown) => {
     const data = args as {
@@ -86,8 +88,10 @@ function Fixture() {
       ids: boolean;
       conversationId?: string;
     };
-    if (action === "setDefault") defaultId = data.agentId;
-    if (action === "runtimes")
+    if (action === "setDefault") {
+      defaultId = data.agentId;
+    }
+    if (action === "runtimes") {
       return {
         ids: ["claude", "codex"],
         runtimes: data.ids
@@ -101,7 +105,12 @@ function Fixture() {
               },
             ],
       } as T;
-    if (action === "add" && !data.conversationId && data.agentId === defaultId)
+    }
+    if (
+      action === "add" &&
+      (data.conversationId === undefined || data.conversationId === "") &&
+      data.agentId === defaultId
+    ) {
       account = {
         id: "a",
         agentId: defaultId,
@@ -119,10 +128,11 @@ function Fixture() {
         createdAt: 1,
         updatedAt: 1,
       };
+    }
     if (action === "pair" && account) {
       account = {
         ...account,
-        pairing: { code: "YUKI-01A2B3C4DE", expiresAt: Date.now() + 900000 },
+        pairing: { code: "YUKI-01A2B3C4DE", expiresAt: Date.now() + 900_000 },
       };
       setTimeout(() => {
         if (account?.pairing) {
@@ -146,8 +156,9 @@ function Fixture() {
         lastReplyAt: Date.now(),
       };
     }
-    if (action === "setEnabled" && account)
+    if (action === "setEnabled" && account) {
       account = { ...account, replyError: "missing_scope" };
+    }
     publish();
     return {} as T;
   };
@@ -185,7 +196,9 @@ function Fixture() {
                     id={id()}
                     phone={layout() === "phone"}
                     tablet={layout() === "tablet"}
-                    onClose={() => editor.set("")}
+                    onClose={() => {
+                      editor.set("");
+                    }}
                   />
                 )}
               </If>

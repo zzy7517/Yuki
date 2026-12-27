@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/phone-list-time.tsx";
@@ -55,14 +56,16 @@ async function assertPhoneTimestamps(
     mode === "groups"
       ? chatRows.map((name) => ({ rowLabel: name, titleText: name }))
       : [...pendingRows];
-  await app.waitFor(`label:${rows[0]!.rowLabel}`);
+  await app.waitFor(`label:${expectPresent(rows[0]).rowLabel}`);
 
   const stamps = expectedStamps(locale);
   for (const stamp of stamps) {
     expect(app.texts()).toContain(stamp);
   }
 
-  const singleLine = app.layout(`id:list-root >> text:${stamps[0]}`)!;
+  const singleLine = expectPresent(
+    app.layout(`id:list-root >> text:${stamps[0]}`),
+  );
   expect(singleLine).not.toBeNull();
   const firstRight = singleLine.x + singleLine.width;
 
@@ -71,10 +74,12 @@ async function assertPhoneTimestamps(
     { rowLabel, titleText }: { rowLabel: string; titleText: string },
     stamp: string,
   ) => {
-    const rowRect = app.layout(`label:${rowLabel}`)!;
-    const titleRect = app.layout(`id:list-root >> text:${titleText}`)!;
-    const rect = app.layout(`id:list-root >> text:${stamp}`)!;
-    const ref = app.layout(`id:time-refs >> text:${stamp}`)!;
+    const rowRect = expectPresent(app.layout(`label:${rowLabel}`));
+    const titleRect = expectPresent(
+      app.layout(`id:list-root >> text:${titleText}`),
+    );
+    const rect = expectPresent(app.layout(`id:list-root >> text:${stamp}`));
+    const ref = expectPresent(app.layout(`id:time-refs >> text:${stamp}`));
     expect(rowRect).not.toBeNull();
     expect(titleRect).not.toBeNull();
     expect(rect).not.toBeNull();
@@ -89,9 +94,9 @@ async function assertPhoneTimestamps(
   if (mode === "groups") {
     expect(app.shows("label:群聊")).toBe(false);
     expect(app.shows("label:Group chats")).toBe(false);
-    expect(app.count(`label:${rows[1]!.rowLabel}`)).toBe(1);
+    expect(app.count(`label:${expectPresent(rows[1]).rowLabel}`)).toBe(1);
   }
-  const measured = rows.map((row, i) => measure(row, stamps[i]!));
+  const measured = rows.map((row, i) => measure(row, expectPresent(stamps[i])));
 
   // Strictly one line (matches shortest timestamp height and unconstrained single-line reference).
   for (const { rect, ref } of measured) {
@@ -143,7 +148,7 @@ for (const locale of ["zh-CN", "en-US"] as const) {
       clock: { time: fixedNow },
       storage: { mode: "pending", refs: "1" },
     });
-    await app.waitFor(`label:${pendingRows[2]!.rowLabel}`);
+    await app.waitFor(`label:${expectPresent(pendingRows[2]).rowLabel}`);
     const texts = app.texts();
     const other = reviewDetail[locale === "zh-CN" ? "en-US" : "zh-CN"];
     expect(

@@ -1,4 +1,4 @@
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { uiText } from "../i18n";
 
 const REFUSAL_MESSAGES = {
@@ -19,7 +19,10 @@ export function promptRefusalCode(
   problem: unknown,
 ): PromptRefusalCode | undefined {
   const code = problem instanceof WireError ? problem.problem?.code : undefined;
-  if (code === "prompt_slug_conflict" || (code && code in REFUSAL_MESSAGES)) {
+  if (
+    code === "prompt_slug_conflict" ||
+    (code !== undefined && code !== "" && code in REFUSAL_MESSAGES)
+  ) {
     return code as PromptRefusalCode;
   }
   return undefined;
@@ -27,7 +30,9 @@ export function promptRefusalCode(
 
 export function promptRefusalText(problem: unknown): string | undefined {
   const code = promptRefusalCode(problem);
-  if (code === undefined) return undefined;
+  if (code === undefined) {
+    return undefined;
+  }
   if (code === "prompt_slug_conflict") {
     const slug =
       problem instanceof WireError ? problem.problem?.params?.slug : undefined;

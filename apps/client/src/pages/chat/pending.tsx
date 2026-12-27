@@ -1,16 +1,5 @@
 import {
-  isTaskPinnable,
-  TASK_STATUSES,
-  type BoardTaskStatus,
-  type BoardTaskView,
-  type CaptainOperationView,
-  type InboxItemView,
-  type InteractionView,
-  type RoutineSummary,
-} from "@yuki/client-contracts";
-import type { Layout } from "../../components";
-import { type JSX, type Point, signal, View } from "nsh";
-import {
+  type Layout,
   ActionItem,
   ActionMenu,
   Button,
@@ -24,26 +13,41 @@ import {
   Modal,
   row,
   SmoothScroll,
-} from "../../components";
-import { AgentFace } from "../../components/agent-face";
-import { EmptyState } from "../../components/empty-state";
-import { ListSkeleton } from "../../components/loading-skeleton";
-import { MenuFrame } from "../../ui/menu-frame";
-import { createFieldValidation, FormField } from "../../ui/input";
-import { CloseButton } from "../../ui/button";
-import { RowChevron } from "../../ui/text";
-import { StatusDot } from "../../components/status-dot";
-import { RollingNumber } from "../../ui/rolling-number";
-import { showToast, undoMs } from "../../components/toast";
-import {
+  createFieldValidation,
+  FormField,
+  CloseButton,
+  RowChevron,
+  StatusDot,
   avatar,
   control,
   icon,
   shadow,
   space,
   weight,
-} from "../../components/tokens";
-import { hoverFade, reflowSteps } from "../../components/motion";
+  hoverFade,
+  reflowSteps,
+} from "../../ui";
+import {
+  isTaskPinnable,
+  TASK_STATUSES,
+  type BoardTaskStatus,
+  type BoardTaskView,
+  type CaptainOperationView,
+  type InboxItemView,
+  type InteractionView,
+  type RoutineSummary,
+} from "@yuki/client-contracts";
+
+import { type JSX, type Point, signal, View } from "nsh";
+
+import { AgentFace } from "../../components/agent-face";
+import { EmptyState } from "../../components/empty-state";
+import { ListSkeleton } from "../../components/loading-skeleton";
+import { MenuFrame } from "../../ui/menu-frame";
+
+import { RollingNumber } from "../../ui/rolling-number";
+import { showToast, undoMs } from "../../components/toast";
+
 import { justCompleted } from "../../services/completed";
 import { uiText } from "../../i18n";
 import { follow, relativeTime, useHost } from "../../services/host";
@@ -90,9 +94,9 @@ export function QuestionDialog(props: {
   onClose: () => void;
   onConversation?: () => void;
   onSource?: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const name = () =>
+  const name = (): string =>
     host.agentDisplay(props.item.agentId)?.name ?? uiText("agent");
   return (
     <Modal
@@ -135,6 +139,20 @@ export function QuestionDialog(props: {
   );
 }
 
+const now = (): number => Date.now();
+
+function undo(title: string, run: () => void): void {
+  showToast({
+    title,
+    duration: undoMs,
+    action: { label: uiText("undo"), onPress: run },
+  });
+}
+
+function titleOf(item: InboxItemView): string {
+  return item.number === null ? item.title : `#${item.number} ${item.title}`;
+}
+
 /** The inbox: folded task rows and individual reports, newest first, plus Captain's proposals and routine reports. */
 export function Pending(props: {
   layout: Layout;
@@ -146,46 +164,44 @@ export function Pending(props: {
   listInSidebar?: boolean;
   /** The task open beside this list, so its row stays marked. */
   taskId?: string;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   /**
    * The rows are in the expanded desktop sidebar's section, so the page only asks which one to
    * open. Not while the section is folded: then the list is the page's.
    */
-  const rowsInSidebar = () =>
+  const rowsInSidebar = (): boolean =>
     Boolean(props.listInSidebar) && !inboxSectionFolded();
   const chosenId = signal("");
   const proposalId = signal("");
-  const menu = signal<{ id: string; at: Point } | undefined>(undefined);
+  const menu = signal<{ id: string; at: Point } | undefined>();
   const hovered = signal("");
   const customFor = signal("");
   follow(() => "routines");
   const load = useLoadState({ targets: () => ["inbox", "tasks"] });
-  const stored = () => host.list<InboxItemView>("inbox", "items");
-  const now = () => Date.now();
+  const stored = (): InboxItemView[] =>
+    host.list<InboxItemView>("inbox", "items");
   /** The rows of the inbox's one list: what is neither archived nor still snoozed, newest first. */
-  const rows = () => selectOpenRows(stored(), now());
-  const operations = () =>
+  const rows = (): InboxItemView[] => selectOpenRows(stored(), now());
+  const operations = (): CaptainOperationView[] =>
     host.list<CaptainOperationView>("captain", "operations");
-  const proposals = () =>
+  const proposals = (): CaptainOperationView[] =>
     operations().filter((op) => op.requiresApproval && op.status === "pending");
-  const proposal = () => operations().find((op) => op.id === proposalId());
-  const routines = () => host.list<RoutineSummary>("routines");
-  const reports = () =>
+  const proposal = (): CaptainOperationView | undefined =>
+    operations().find((op) => op.id === proposalId());
+  const routines = (): RoutineSummary[] =>
+    host.list<RoutineSummary>("routines");
+  const reports = (): RoutineSummary[] =>
     routines().filter((item) => item.unseenReports || item.unseenFailures);
-  const chosen = () => host.pending().find((entry) => entry.id === chosenId());
-  const waiting = () => inboxOpenUnread(stored());
-
-  function undo(title: string, run: () => void) {
-    showToast({
-      title,
-      duration: undoMs,
-      action: { label: uiText("undo"), onPress: run },
-    });
-  }
-  async function call(action: string, args: Record<string, unknown>) {
+  const chosen = (): InteractionView | undefined =>
+    host.pending().find((entry) => entry.id === chosenId());
+  const waiting = (): number => inboxOpenUnread(stored());
+  async function call(
+    action: string,
+    args: Record<string, unknown>,
+  ): Promise<string[]> {
     const result = await host.action(() =>
       host.call<InboxCall>("inbox", action, args),
     );
@@ -196,46 +212,62 @@ export function Pending(props: {
    * `motion.reflowStagger` after the one before, so an undo of five rows does not land as one
    * block (§12, the reference's own undo does this).
    */
-  function back(action: string, ids: string[]) {
+  function back(action: string, ids: string[]): void {
     void reflowSteps(ids.length, (index) => {
       void call(action, { ids: [ids[index]] });
     });
   }
-  async function mark(ids: string[], unread: boolean) {
+  async function mark(ids: string[], unread: boolean): Promise<void> {
     const changed = await call("markRead", { ids, unread });
-    if (changed.length === 0) return;
+    if (changed.length === 0) {
+      return;
+    }
     undo(uiText(unread ? "inboxUnreadToast" : "inboxReadToast"), () => {
       void call("markRead", { ids: changed, unread: !unread });
     });
   }
-  async function archive(ids: string[]) {
+  async function archive(ids: string[]): Promise<void> {
     const changed = await call("archive", { ids });
-    if (changed.length === 0) return;
-    undo(uiText("inboxArchivedToast"), () => back("unarchive", changed));
+    if (changed.length === 0) {
+      return;
+    }
+    undo(uiText("inboxArchivedToast"), () => {
+      back("unarchive", changed);
+    });
   }
-  async function snooze(ids: string[], until: number) {
+  async function snooze(ids: string[], until: number): Promise<void> {
     const changed = await call("snooze", { ids, until });
-    if (changed.length === 0) return;
-    undo(uiText("inboxSnoozeToast"), () => back("wake", changed));
+    if (changed.length === 0) {
+      return;
+    }
+    undo(uiText("inboxSnoozeToast"), () => {
+      back("wake", changed);
+    });
   }
-  function openRow(item: InboxItemView) {
-    if (item.unread) void mark([item.id], false);
-    if (openInboxRow(item, rows(), props.onTask, props.onConversation)) return;
+  function openRow(item: InboxItemView): void {
+    if (item.unread) {
+      void mark([item.id], false);
+    }
+    if (openInboxRow(item, rows(), props.onTask, props.onConversation)) {
+      return;
+    }
     // A question without a task still answers in place.
-    if (item.kind === "question" && item.messageId)
+    if (
+      item.kind === "question" &&
+      item.messageId !== null &&
+      item.messageId !== ""
+    ) {
       chosenId.set(item.messageId);
+    }
   }
-  function titleOf(item: InboxItemView) {
-    return item.number == null ? item.title : `#${item.number} ${item.title}`;
-  }
-  function detailOf(item: InboxItemView) {
+  function detailOf(item: InboxItemView): string {
     return inboxSecondLine(
       item,
       host.agentDisplay(item.actorAgentId)?.name ?? "",
       host.conversation(item.conversationId)?.name ?? "",
     ).text;
   }
-  function Nothing() {
+  function Nothing(): JSX.Element {
     return (
       <EmptyState
         size="page"
@@ -257,13 +289,19 @@ export function Pending(props: {
   }
   const canPinInboxItem = (item: InboxItemView): boolean => {
     const taskId = inboxTaskId(item);
-    if (!taskId || !host.can("tasks.update")) return false;
+    if (taskId === null || taskId === "" || !host.can("tasks.update")) {
+      return false;
+    }
     const active = host.tasks().find((entry) => entry.id === taskId);
-    if (active) return isTaskPinnable(active);
+    if (active) {
+      return isTaskPinnable(active);
+    }
     const archived = host
       .section<BoardTaskView[]>("tasks", "archived")
       ?.find((entry) => entry.id === taskId);
-    if (archived) return isTaskPinnable(archived);
+    if (archived) {
+      return isTaskPinnable(archived);
+    }
     return (
       item.status !== null &&
       (TASK_STATUSES as readonly string[]).includes(item.status) &&
@@ -273,9 +311,11 @@ export function Pending(props: {
       })
     );
   };
-  const held = () => stored().find((item) => item.id === menu()?.id);
+  const held = (): InboxItemView | undefined =>
+    stored().find((item) => item.id === menu()?.id);
   /** Everything the page's list would hold: the rows, then the list's tail. */
-  const listed = () => rows().length + proposals().length + reports().length;
+  const listed = (): number =>
+    rows().length + proposals().length + reports().length;
   /** The list's tail, which is not an inbox row: it ends the page's list, and is all of the list
    * the page keeps while the rows are the sidebar section's. */
   const proposalsAndReports = (
@@ -292,7 +332,9 @@ export function Pending(props: {
             title={String(op().payload.title ?? op().payload.name ?? op().kind)}
             detail={uiText("proposalFromCaptain")}
             when={op().createdAt}
-            onPress={() => proposalId.set(op().id)}
+            onPress={() => {
+              proposalId.set(op().id);
+            }}
           />
         )}
       </Each>
@@ -369,23 +411,41 @@ export function Pending(props: {
         <SmoothScroll style={grow}>
           <Each of={rows()} key={(item) => item.id}>
             {(item, index) => {
-              const current = () =>
+              const current = (): boolean =>
                 (props.taskId ?? "") !== "" &&
                 inboxTaskId(item()) === props.taskId;
+              const background = (): string | undefined => {
+                if (current()) {
+                  return c().selected;
+                }
+                if (
+                  (inboxTaskId(item()) ?? "") !== "" &&
+                  justCompleted(item().taskId ?? "")
+                ) {
+                  return c().greenFill; // design-value: momentary completion flash before inbox row leaves
+                }
+                return undefined;
+              };
               return (
                 <View
                   role="button"
                   accessibilityLabel={titleOf(item())}
                   accessibilityState={{ selected: current() }}
-                  onPress={() => openRow(item())}
-                  onContextMenu={(event) =>
-                    menu.set({ id: item().id, at: event.position })
-                  }
-                  onLongPress={(event) =>
-                    menu.set({ id: item().id, at: event.position })
-                  }
-                  onMouseEnter={() => hovered.set(item().id)}
-                  onMouseLeave={() => hovered.set("")}
+                  onPress={() => {
+                    openRow(item());
+                  }}
+                  onContextMenu={(event) => {
+                    menu.set({ id: item().id, at: event.position });
+                  }}
+                  onLongPress={(event) => {
+                    menu.set({ id: item().id, at: event.position });
+                  }}
+                  onMouseEnter={() => {
+                    hovered.set(item().id);
+                  }}
+                  onMouseLeave={() => {
+                    hovered.set("");
+                  }}
                   hoverStyle={{ backgroundColor: c().selected }}
                   style={{
                     ...row,
@@ -396,12 +456,7 @@ export function Pending(props: {
                     borderTopWidth: index() === 0 ? 1 : 0,
                     borderBottomWidth: 1,
                     borderColor: c().border,
-                    backgroundColor: current()
-                      ? c().selected
-                      : inboxTaskId(item()) &&
-                          justCompleted(item().taskId ?? "")
-                        ? c().greenFill // design-value: momentary completion flash before inbox row leaves
-                        : undefined,
+                    backgroundColor: background(),
                     cursor: "pointer",
                     ...hoverFade(),
                   }}
@@ -429,7 +484,7 @@ export function Pending(props: {
                     <If
                       when={
                         item().kind !== "schedule" &&
-                        !item().status &&
+                        (item().status ?? "") === "" &&
                         item().actorAgentId
                       }
                     >
@@ -438,8 +493,8 @@ export function Pending(props: {
                     <If
                       when={
                         item().kind !== "schedule" &&
-                        !item().status &&
-                        !item().actorAgentId
+                        (item().status ?? "") === "" &&
+                        (item().actorAgentId ?? "") === ""
                       }
                     >
                       <Icon name="tasks" size={icon.lg} />
@@ -478,7 +533,9 @@ export function Pending(props: {
                       iconOnly
                       tone="ghost"
                       size={control.touch}
-                      onPress={() => openRow(item())}
+                      onPress={() => {
+                        openRow(item());
+                      }}
                     />
                     <Button
                       label={uiText(
@@ -520,7 +577,9 @@ export function Pending(props: {
                       </Each>
                       <ActionItem
                         label={uiText("inboxSnoozeCustom")}
-                        onSelect={() => customFor.set(item().id)}
+                        onSelect={() => {
+                          customFor.set(item().id);
+                        }}
                       />
                     </ActionMenu>
                   </If>
@@ -550,19 +609,25 @@ export function Pending(props: {
           <InboxMenu
             item={item()}
             at={menu()!.at}
-            onClose={() => menu.set(undefined)}
-            onOpen={() => openRow(item())}
+            onClose={() => {
+              menu.set(undefined);
+            }}
+            onOpen={() => {
+              openRow(item());
+            }}
             onRead={() => void mark([item().id], !item().unread)}
             onArchive={() => void archive([item().id])}
             onSnooze={(choice) => void snooze([item().id], snoozeUntil(choice))}
-            onCustom={() => customFor.set(item().id)}
+            onCustom={() => {
+              customFor.set(item().id);
+            }}
             onTogglePin={
               canPinInboxItem(item())
                 ? () =>
                     void host.action(() =>
                       host.call("tasks", "update", {
                         taskId: inboxTaskId(item())!,
-                        pinned: !item().pinned,
+                        pinned: item().pinned !== true,
                       }),
                     )
                 : undefined
@@ -575,7 +640,9 @@ export function Pending(props: {
           title={uiText("inboxSnoozeCustom")}
           phone={phone()}
           sheet={phone()}
-          onClose={() => customFor.set("")}
+          onClose={() => {
+            customFor.set("");
+          }}
         >
           <CustomSnooze
             onSubmit={(at) => {
@@ -597,19 +664,36 @@ export function Pending(props: {
               <QuestionDialog
                 item={entry()}
                 phone
-                onClose={() => chosenId.set("")}
+                onClose={() => {
+                  chosenId.set("");
+                }}
                 onConversation={
-                  entry().conversationId && props.onConversation
-                    ? () => props.onConversation!(entry().conversationId!)
+                  (entry().conversationId ?? "") !== "" && props.onConversation
+                    ? (): void => {
+                        const { conversationId } = entry();
+                        if (
+                          typeof conversationId === "string" &&
+                          conversationId !== ""
+                        ) {
+                          props.onConversation?.(conversationId);
+                        }
+                      }
                     : undefined
                 }
                 onSource={
-                  rows().find((item) => item.messageId === entry().id)?.taskId
-                    ? () => {
+                  (rows().find((item) => item.messageId === entry().id)
+                    ?.taskId ?? "") !== ""
+                    ? (): void => {
                         const taskId = rows().find(
                           (item) => item.messageId === entry().id,
                         )?.taskId;
-                        if (taskId) props.onTask?.(taskId);
+                        if (
+                          taskId !== undefined &&
+                          taskId !== null &&
+                          taskId !== ""
+                        ) {
+                          props.onTask?.(taskId);
+                        }
                         chosenId.set("");
                       }
                     : undefined
@@ -641,7 +725,13 @@ export function Pending(props: {
                     const taskId = rows().find(
                       (item) => item.messageId === entry().id,
                     )?.taskId;
-                    if (taskId) props.onTask?.(taskId);
+                    if (
+                      taskId !== undefined &&
+                      taskId !== null &&
+                      taskId !== ""
+                    ) {
+                      props.onTask?.(taskId);
+                    }
                   }}
                 />
               </If>
@@ -658,7 +748,9 @@ export function Pending(props: {
             sheet={phone()}
             hideHeader
             overPhoneNavigation
-            onClose={() => proposalId.set("")}
+            onClose={() => {
+              proposalId.set("");
+            }}
           >
             <View
               style={{
@@ -676,7 +768,9 @@ export function Pending(props: {
               <CloseButton
                 size={control.lg}
                 iconSize={icon.md}
-                onPress={() => proposalId.set("")}
+                onPress={() => {
+                  proposalId.set("");
+                }}
               />
             </View>
             <Proposal operation={entry()} sheet />
@@ -727,7 +821,7 @@ function CustomSnooze(props: { onSubmit: (at: number) => void }): JSX.Element {
   );
 }
 
-function PhoneSection(props: { label: string; count: number }) {
+function PhoneSection(props: { label: string; count: number }): JSX.Element {
   return (
     <View
       style={{
@@ -753,7 +847,7 @@ function PlainRow(props: {
   routines?: boolean;
   attention?: boolean;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -773,7 +867,10 @@ function PlainRow(props: {
         ...hoverFade(),
       }}
     >
-      <Icon name={props.routines ? "routines" : "captain"} size={icon.lg} />
+      <Icon
+        name={props.routines === true ? "routines" : "captain"}
+        size={icon.lg}
+      />
       <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
         <Label lines={1}>{props.title}</Label>
         <Label variant="caption" tone="muted" lines={1}>
@@ -808,9 +905,9 @@ function InboxMenu(props: {
   onSnooze: (choice: "1h" | "3h" | "1d" | "3d" | "1w") => void;
   onCustom: () => void;
   onTogglePin?: (() => void) | undefined;
-}) {
+}): JSX.Element {
   const c = colors();
-  const choose = (run: () => void) => () => {
+  const choose = (run: () => void) => (): void => {
     props.onClose();
     run();
   };
@@ -828,7 +925,9 @@ function InboxMenu(props: {
         open
         offset={0}
         onOpenChange={(open) => {
-          if (!open) props.onClose();
+          if (!open) {
+            props.onClose();
+          }
         }}
         popupStyle={{
           width: menuWidth,
@@ -843,7 +942,9 @@ function InboxMenu(props: {
         <If when={props.onTogglePin !== undefined}>
           <ActionItem
             label={uiText(
-              props.item.pinned ? "taskPriorityUnpin" : "taskPriorityPin",
+              props.item.pinned === true
+                ? "taskPriorityUnpin"
+                : "taskPriorityPin",
             )}
             onSelect={choose(() => props.onTogglePin?.())}
           />
@@ -862,7 +963,9 @@ function InboxMenu(props: {
           {(choice) => (
             <ActionItem
               label={`${uiText("inboxSnooze")} ${uiText(choice()[1])}`}
-              onSelect={choose(() => props.onSnooze(choice()[0]))}
+              onSelect={choose(() => {
+                props.onSnooze(choice()[0]);
+              })}
             />
           )}
         </Each>

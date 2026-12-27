@@ -25,7 +25,7 @@ export function packagedBrowserAgentCommand(): DesktopHostCommand | undefined {
     }
   }
   const launcher = packagedHostBootstrap();
-  return launcher
+  return launcher !== undefined && launcher !== ""
     ? desktopBrowserAgentCommand(platform.os, launcher)
     : undefined;
 }

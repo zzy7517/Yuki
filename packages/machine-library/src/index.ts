@@ -4,8 +4,11 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { LibraryRequest, LibraryReply } from "@yuki/client-contracts";
 import { loadLibraryMigrations } from "./migrations";
-import { Store } from "@yuki/host-core/store";
-import { type Wire, createWire } from "@yuki/host-core/pipe/wire-service";
+import { Store, sqlNumber, sqlText, rowOf } from "@yuki/host-core/store";
+import {
+  type WireTransport,
+  createWire,
+} from "@yuki/host-core/pipe/wire-service";
 import { type McpService, startMcp } from "./mcp";
 import { type SkillsService, startSkills } from "./skills";
 
@@ -18,7 +21,7 @@ const LEGACY_V1_MIGRATIONS = [
 interface OpenedLibrary {
   mcp: McpService;
   skills: SkillsService;
-  wire: Wire;
+  wire: WireTransport;
   db: DatabaseSync;
 }
 
@@ -44,7 +47,7 @@ export function machineLibrary(
     const wire = createWire({ warn });
     try {
       store.transaction(() => {
-        const version = store.value<number>("PRAGMA user_version") ?? 0;
+        const version = store.readValue(sqlNumber, "PRAGMA user_version") ?? 0;
         db.exec(
           "CREATE TABLE IF NOT EXISTS library_migrations (name TEXT PRIMARY KEY)",
         );
@@ -58,11 +61,16 @@ export function machineLibrary(
         }
         const applied = new Set(
           store
-            .all<{ name: string }>("SELECT name FROM library_migrations")
+            .readAll(
+              rowOf({ name: sqlText }),
+              "SELECT name FROM library_migrations",
+            )
             .map((row) => row.name),
         );
         for (const migration of loadLibraryMigrations()) {
-          if (applied.has(migration.name)) continue;
+          if (applied.has(migration.name)) {
+            continue;
+          }
           db.exec(migration.sql);
           store.run(
             "INSERT INTO library_migrations (name) VALUES (?)",
@@ -110,27 +118,35 @@ export function machineLibrary(
     input,
     machineId,
   }: LibraryRequest): Promise<LibraryReply> {
-    if (target !== "skills" && target !== "mcp")
+    if (!["skills", "mcp"].includes(target)) {
       throw new Error("Unknown library");
+    }
     const { wire } = await ready();
-    const outcome = action
-      ? await wire.registry.dispatch(
-          { op: "call", target, action, args: input },
-          { reply: () => {} },
-        )
-      : {};
-    const snapshot = wire.registry.snapshot(target);
-    if (!snapshot) throw new Error("Library unavailable");
+    const outcome =
+      action !== undefined && action !== ""
+        ? await wire.dispatch(
+            { op: "call", target, action, args: input },
+            { reply: () => {} },
+          )
+        : {};
+    const snapshot = wire.snapshot(target);
+    if (!snapshot) {
+      throw new Error("Library unavailable");
+    }
     const { sections } = snapshot;
-    if (target === "skills")
+    if (target === "skills") {
       sections.roots = { ...Object(sections.roots), machineId };
+    }
     return { sequence: ++sequence, sections, result: outcome.result };
   }
   async function servers(
     runtime: string,
   ): Promise<ReturnType<McpService["serversFor"]>> {
-    if (!pending && !existsSync(file)) return [];
-    return (await ready()).mcp.serversFor("runtime:" + runtime, runtime);
+    if (!pending && !existsSync(file)) {
+      return [];
+    }
+    const { mcp } = await ready();
+    return mcp.serversFor(`runtime:${runtime}`, runtime);
   }
 
   // A daemon can still receive messages while its listener is being stopped.
@@ -152,7 +168,9 @@ export function machineLibrary(
   async function close(): Promise<void> {
     await Promise.allSettled(active);
     const opened = await pending;
-    if (!opened) return;
+    if (!opened) {
+      return;
+    }
     const { skills, mcp, wire, db } = opened;
     try {
       try {

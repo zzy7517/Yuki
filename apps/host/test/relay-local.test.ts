@@ -1,9 +1,10 @@
+import { expectPresent } from "../../../test/expect-present";
 import { mkdtempSync, rmSync } from "node:fs";
-import type { NetworkInterfaceInfo } from "node:os";
-import { tmpdir } from "node:os";
+import { type NetworkInterfaceInfo, tmpdir } from "node:os";
+
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { WebSocket } from "ws";
 import {
   buildDeviceAuthMessage,
@@ -23,7 +24,7 @@ import {
   type RelayClientAuthFrame,
   type RelayClientHelloFrame,
 } from "@yuki/relay-contract";
-import { startRelayServer, type RelayServer } from "@yuki/relay/server";
+import { type RelayServer, startRelayServer } from "@yuki/relay/server";
 import {
   applyMigrations,
   loadMigrations,
@@ -31,11 +32,12 @@ import {
   type DB,
 } from "../src/db";
 import { servePipe, type PipeServer } from "../src/pipe/serve";
-import { createWire } from "../src/pipe/wire-service";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
 import { PairedDevices } from "../src/relay/devices";
-import { pickLanIpv4, RelayBridge } from "../src/relay/bridge";
+import { RelayBridge } from "../src/relay/bridge";
+import { pickLanIpv4 } from "../src/relay/lan";
 import { Settings } from "../src/settings";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 
 const migrationsDir = fileURLToPath(
   new URL("../src/migrations", import.meta.url),
@@ -65,12 +67,16 @@ function iface(address: string, internal = false): NetworkInterfaceInfo {
 
 async function waitUntil(
   check: () => boolean,
-  timeoutMs = 5_000,
+  timeoutMs = 5000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (check()) return;
-    await new Promise((r) => setTimeout(r, 20));
+    if (check()) {
+      return;
+    }
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
   }
   throw new Error(`waitUntil timed out after ${timeoutMs}ms`);
 }
@@ -111,12 +117,39 @@ async function makeBridge(options: {
   return { dataDir, store, bridge };
 }
 
+async function pauseFirstBind() {
+  const relayServers = await import("@yuki/relay/server");
+  const bound = Promise.withResolvers<RelayServer>();
+  const release = Promise.withResolvers<void>();
+  const start = relayServers.startRelayServer;
+  const started = vi
+    .spyOn(relayServers, "startRelayServer")
+    .mockImplementationOnce(async (options) => {
+      const server = await start(options);
+      bound.resolve(server);
+      await release.promise;
+      return server;
+    });
+  return { started, bound: bound.promise, release: release.resolve };
+}
+
 afterEach(async () => {
-  for (const b of bridges.splice(0)) await b.stop();
-  for (const p of pipes.splice(0)) await p.stop();
-  for (const r of relays.splice(0)) await r.stop();
-  for (const db of dbs.splice(0)) db.close();
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  vi.restoreAllMocks();
+  for (const b of bridges.splice(0)) {
+    await b.stop();
+  }
+  for (const p of pipes.splice(0)) {
+    await p.stop();
+  }
+  for (const r of relays.splice(0)) {
+    await r.stop();
+  }
+  for (const db of dbs.splice(0)) {
+    db.close();
+  }
+  for (const d of dirs.splice(0)) {
+    rmSync(d, { recursive: true, force: true });
+  }
 });
 
 describe("pickLanIpv4", () => {
@@ -151,6 +184,77 @@ describe("pickLanIpv4", () => {
 });
 
 describe("RelayBridge built-in on-demand local relay", () => {
+  test("stop waits for a pending bind to release the listening server", async () => {
+    const { bridge } = await makeBridge({});
+    const { bound, release } = await pauseFirstBind();
+    const starting = bridge.startLocal();
+    const server = await bound;
+    const close = vi.spyOn(server, "stop");
+    let stopped = false;
+    const stop = async (): Promise<void> => {
+      await bridge.stop();
+      stopped = true;
+    };
+    const stopping = stop();
+    try {
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      expect(stopped).toBe(false);
+    } finally {
+      release();
+      await Promise.allSettled([starting, stopping]);
+    }
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(bridge.status().managedLocal).toBeUndefined();
+    expect(bridge.status().status).toBe("disabled");
+  });
+
+  test("a start after cancellation cannot reuse the cancelled bind", async () => {
+    const { bridge } = await makeBridge({});
+    const { bound, release } = await pauseFirstBind();
+    const starting = bridge.startLocal();
+    await bound;
+    bridge.configure(null);
+    const restarting = bridge.startLocal();
+    release();
+    await starting;
+    const restarted = await restarting;
+    expect(restarted.status).toBe("connected");
+    expect(restarted.managedLocal).toBe(true);
+  });
+
+  test("startLocal during control reconnect keeps its listening server and port", async () => {
+    const { bridge } = await makeBridge({});
+    const sent = vi.spyOn(WebSocket.prototype, "send");
+    const { started, bound, release } = await pauseFirstBind();
+    release();
+    const first = await bridge.startLocal();
+    const server = await bound;
+    const expectedUrl = `${server.wsUrl}/v1/host/control`;
+    const control = expectPresent(
+      sent.mock.contexts.find(
+        (socket): socket is WebSocket =>
+          socket instanceof WebSocket && socket.url === expectedUrl,
+      ),
+    );
+    const restarting = Promise.withResolvers<typeof first>();
+    control.once("close", () => {
+      restarting.resolve(bridge.startLocal());
+    });
+    control.terminate();
+    try {
+      const second = await restarting.promise;
+      expect(second.status).toBe("connected");
+      expect(second.url).toBe(first.url);
+      expect(started).toHaveBeenCalledTimes(1);
+    } finally {
+      if (started.mock.calls.length > 1) {
+        await server.stop();
+      }
+    }
+  });
+
   test("stays disabled on fresh start, starts on demand, pairs a real E2EE client, and shuts down on disconnect", async () => {
     const { bridge } = await makeBridge({
       pickLanIp: () => "192.168.50.10",
@@ -166,16 +270,16 @@ describe("RelayBridge built-in on-demand local relay", () => {
     expect(started.status).toBe("connected");
     expect(started.configured).toBe(true);
     expect(started.managedLocal).toBe(true);
-    expect(started.url).toMatch(/^ws:\/\/192\.168\.50\.10:\d+$/);
+    expect(started.url).toMatch(/^ws:\/\/192\.168\.50\.10:\d+$/u);
 
-    const port = Number(new URL(started.url!).port);
+    const port = Number(new URL(expectPresent(started.url)).port);
     expect(port).toBeGreaterThan(0);
 
     // Immediately generate a pairing QR code carrying the advertised LAN IP.
     const pairing = await bridge.createPairingCode({ mode: "relay-only" });
     const offer = parsePairingOffer(pairing.uri);
     expect(offer).toBeDefined();
-    expect(offer!.relay.url).toBe(started.url);
+    expect(expectPresent(offer).relay.url).toBe(started.url);
 
     // A rogue host without the ephemeral joinSecret is rejected by the built-in relay.
     const rogueClosed = await new Promise<number>((resolve, reject) => {
@@ -185,14 +289,16 @@ describe("RelayBridge built-in on-demand local relay", () => {
           JSON.stringify({
             type: "host-hello",
             v: RELAY_PROTOCOL_VERSION,
-            relayHostId: offer!.relayHostId,
+            relayHostId: expectPresent(offer).relayHostId,
             relayEpoch: 1,
-            hostX25519PubB64: offer!.hostX25519PubB64,
-            hostEd25519PubB64: offer!.hostEd25519PubB64,
+            hostX25519PubB64: expectPresent(offer).hostX25519PubB64,
+            hostEd25519PubB64: expectPresent(offer).hostEd25519PubB64,
           }),
         );
       });
-      ws.once("close", (code) => resolve(code));
+      ws.once("close", (code) => {
+        resolve(code);
+      });
       ws.once("error", reject);
     });
     expect(rogueClosed).toBe(4401);
@@ -212,14 +318,14 @@ describe("RelayBridge built-in on-demand local relay", () => {
     const authenticated = await new Promise<E2eeAuthenticated>(
       (resolve, reject) => {
         const ws = new WebSocket(
-          `ws://127.0.0.1:${port}/v1/connect/${encodeURIComponent(offer!.relayHostId)}`,
+          `ws://127.0.0.1:${port}/v1/connect/${encodeURIComponent(expectPresent(offer).relayHostId)}`,
         );
         let session: E2eeSession | undefined;
         ws.once("open", () => {
           const auth: RelayClientAuthFrame = {
             type: "relay-auth",
             v: RELAY_PROTOCOL_VERSION,
-            credential: offer!.relay.inviteToken,
+            credential: expectPresent(offer).relay.inviteToken,
             deviceId,
             e2eeHello,
           };
@@ -231,8 +337,8 @@ describe("RelayBridge built-in on-demand local relay", () => {
               const hello = JSON.parse(String(raw)) as RelayClientHelloFrame;
               expect(hello.ok).toBe(true);
               session = await E2eeSession.forClient({
-                relayHostId: offer!.relayHostId,
-                hostX25519PubB64: offer!.hostX25519PubB64,
+                relayHostId: expectPresent(offer).relayHostId,
+                hostX25519PubB64: expectPresent(offer).hostX25519PubB64,
                 clientEphemeralPrivateKey: ephPair.privateKey,
                 hello: e2eeHello,
                 ready: hello.e2eeReady,
@@ -241,14 +347,14 @@ describe("RelayBridge built-in on-demand local relay", () => {
                 session.transcriptHashB64,
                 deviceId,
                 "pair",
-                offer!.pairNonce,
+                expectPresent(offer).pairNonce,
               );
               const frame: E2eeAuth = {
                 type: "e2ee-auth",
                 v: E2EE_VERSION,
                 mode: "pair",
                 transcriptHashB64: session.transcriptHashB64,
-                pairNonce: offer!.pairNonce,
+                pairNonce: expectPresent(offer).pairNonce,
                 deviceId,
                 deviceName: "Test Phone",
                 devicePubKeyB64: devSer.publicKeyB64,
@@ -267,10 +373,10 @@ describe("RelayBridge built-in on-demand local relay", () => {
             const bytes = Buffer.isBuffer(raw)
               ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
               : new Uint8Array(raw as ArrayBuffer);
-            const dec = await session!.decrypt(bytes);
+            const dec = await expectPresent(session).decrypt(bytes);
             if (dec.payloadType === E2eePayloadType.AuthJson) {
               const reply = JSON.parse(
-                session!.decodeText(dec),
+                expectPresent(session).decodeText(dec),
               ) as E2eeAuthenticated;
               ws.close();
               resolve(reply);
@@ -299,7 +405,9 @@ describe("RelayBridge built-in on-demand local relay", () => {
       100,
     ).catch(() => {});
     // Confirm the server actually stopped listening.
-    await new Promise((r) => setTimeout(r, 80));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 80);
+    });
     await expect(
       fetch(`http://127.0.0.1:${port}/up`, {
         signal: AbortSignal.timeout(500),
@@ -309,7 +417,7 @@ describe("RelayBridge built-in on-demand local relay", () => {
 
   test("refuses startLocal cleanly when no LAN IPv4 is available", async () => {
     const { bridge } = await makeBridge({ pickLanIp: () => undefined });
-    await expect(bridge.startLocal()).rejects.toThrow(/No LAN IP address/);
+    await expect(bridge.startLocal()).rejects.toThrow(/No LAN IP address/u);
     expect(bridge.status().status).toBe("disabled");
     expect(bridge.status().managedLocal).toBeUndefined();
   });

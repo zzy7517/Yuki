@@ -1,13 +1,7 @@
+import { Button, Label, Palette, SafeArea, Screen, space } from "../../src/ui";
 import { mount, signal, View } from "nsh";
-import {
-  Button,
-  Label,
-  palette,
-  Palette,
-  SafeArea,
-  Screen,
-} from "../../src/components";
-import { space } from "../../src/components/tokens";
+import { palette } from "../../src/components";
+
 import { canSaveFiles, createFileSaver } from "../../src/services/file-saver";
 
 // Whether a saved file has somewhere to go, as the app asks it, and one save attempted: what it

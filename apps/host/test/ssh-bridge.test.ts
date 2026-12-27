@@ -4,14 +4,15 @@
  * (a probe as the session opens, then the one a turn speaks to) is served here again — with an
  * MCP session of its own, since the one its predecessor opened went with it.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type { McpServer } from "@botiverse/oar";
-import { ErrorCode } from "@yuki/remote/protocol";
+import { ErrorCode } from "@yuki/remote-protocol";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { SqliteMcpIdempotency } from "../src/mcp/idempotency";
-import { McpBridge } from "../src/ssh/runtimes";
-import { Store } from "../src/store";
+import { McpBridge } from "../src/ssh/mcp-bridge";
+import { Store } from "@yuki/host-core/store";
 
 const migrationsDir = fileURLToPath(
   new URL("../src/migrations/", import.meta.url),
@@ -58,7 +59,7 @@ describe("McpBridge", () => {
     };
     const served = bridge.served(SERVER);
     expect(served).not.toBeNull();
-    bridge.register("bridge-1", served!);
+    bridge.register("bridge-1", expectPresent(served));
     await bridge.fromRemote("bridge-1", line(1, "initialize"));
     expect(asked[0]).toMatchObject({ authorization: "Bearer token" });
     expect(asked[0]?.["mcp-session-id"]).toBeUndefined();
@@ -75,7 +76,7 @@ describe("McpBridge", () => {
     // What ends it is the host letting the session's bridge go.
     bridge.forget("bridge-1");
     await bridge.fromRemote("bridge-1", line(4, "tools/call"));
-    const last = sent.at(-1)!;
+    const last = expectPresent(sent.at(-1));
     expect(JSON.parse(String(last.params.data))).toMatchObject({
       id: 4,
       error: { code: ErrorCode.unknown_bridge },
@@ -109,7 +110,7 @@ describe("McpBridge", () => {
 
     // 2. Registered bridge with upstream empty 502 replies error for both ids 10 and "req-20".
     sent.length = 0;
-    bridge.register("bridge-batch", bridge.served(SERVER)!);
+    bridge.register("bridge-batch", expectPresent(bridge.served(SERVER)));
     await bridge.fromRemote("bridge-batch", batch);
     expect(
       sent.map((entry) => JSON.parse(String(entry.params.data))),
@@ -149,7 +150,7 @@ describe("McpBridge", () => {
       bridge.out = (_method, params) => {
         sent.push(JSON.parse(String(params.data)) as Record<string, unknown>);
       };
-      bridge.register("b-1", bridge.served(SERVER)!);
+      bridge.register("b-1", expectPresent(bridge.served(SERVER)));
 
       // 1. Shim 1 calls toolA with id=1.
       const callA = JSON.stringify({
@@ -184,7 +185,7 @@ describe("McpBridge", () => {
           JSON.parse(String(params.data)) as Record<string, unknown>,
         );
       };
-      restarted.register("b-1", restarted.served(SERVER)!);
+      restarted.register("b-1", expectPresent(restarted.served(SERVER)));
 
       const callAReordered = JSON.stringify({
         jsonrpc: "2.0",
@@ -220,7 +221,7 @@ describe("McpBridge", () => {
   });
 
   it("answers deduplicated in-flight waiters with the error response when the upstream tool call fails (V-40)", async () => {
-    const { db, idempotency } = makeIdempotencyStore(() => 1_000);
+    const { db, idempotency } = makeIdempotencyStore(() => 1000);
     try {
       let fetchCalls = 0;
       let releaseFetch!: () => void;
@@ -238,7 +239,7 @@ describe("McpBridge", () => {
       bridge.out = (_method, params) => {
         sent.push(JSON.parse(String(params.data)) as Record<string, unknown>);
       };
-      bridge.register("b-fail", bridge.served(SERVER)!);
+      bridge.register("b-fail", expectPresent(bridge.served(SERVER)));
 
       const payload = JSON.stringify({
         jsonrpc: "2.0",

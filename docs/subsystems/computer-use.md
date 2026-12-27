@@ -1,6 +1,6 @@
 # 电脑操作
 
-让智能体操作运行主机的那台 Mac 上的 App。Worker 会话和普通聊天拿到内置 MCP 服务器 `yuki-computer` 的八个工具，Leader 拿不到。helper 与主机之间的协议写在 [helper 的说明](../../native/computer-use/README.md)，打包和签名在 [Mac 应用和主机一起更新](../mac-updates.md#电脑操作助手)，界面在 [DESIGN.md §17](../DESIGN.md#17-决定记录)，约束在 [ADR-0012](../adr/0012-computer-use.md)。
+让智能体操作运行主机的那台 Mac 上的 App。Worker 会话和普通聊天拿到内置 MCP 服务器 `yuki-computer` 的八个工具，Leader 拿不到。helper 与主机之间的协议写在 [helper 的说明](../../native/computer-use/README.md)，打包和签名在 [Mac 应用和主机一起更新](../mac-updates.md#电脑操作助手)，界面在 [DESIGN.md §17](../DESIGN.md#17-决定记录)，约束在 [ADR-0014](../adr/0014-computer-use.md)。
 
 ## 职责与边界
 

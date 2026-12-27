@@ -1,10 +1,11 @@
-import type { WireState } from "@yuki/client-contracts/wire";
+import { isList, isRecord } from "@yuki/json";
+import type { WireState } from "@yuki/client-transport";
 
 /**
  * A target that is a collection of its own (`tasks`, `inbox`, `conversations`): what a screen
  * lists as rows. A name with a dot in it is one thing's own detail instead.
  */
-const collectionTarget = /^[^.]+$/;
+const collectionTarget = /^[^.]+$/u;
 
 /**
  * Whether the rows a screen lists changed between two states of the host: a list gained or lost
@@ -20,17 +21,27 @@ export function rowsMoved(previous: WireState, next: WireState): boolean {
   const before = previous.targets ?? {};
   const after = next.targets ?? {};
   for (const name of Object.keys(after)) {
-    if (!collectionTarget.test(name)) continue;
+    if (!collectionTarget.test(name)) {
+      continue;
+    }
     const was = before[name]?.sections ?? {};
     const now = after[name]?.sections ?? {};
     for (const key of Object.keys(now)) {
       const rows = now[key];
-      if (!Array.isArray(rows)) continue;
+      if (!isList(rows)) {
+        continue;
+      }
       const older = was[key];
-      if (older === rows) continue;
-      if (!Array.isArray(older) || older.length !== rows.length) return true;
+      if (older === rows) {
+        continue;
+      }
+      if (!isList(older) || older.length !== rows.length) {
+        return true;
+      }
       for (let index = 0; index < rows.length; index++) {
-        if (rowId(older[index]) !== rowId(rows[index])) return true;
+        if (rowId(older[index]) !== rowId(rows[index])) {
+          return true;
+        }
       }
     }
   }
@@ -39,7 +50,7 @@ export function rowsMoved(previous: WireState, next: WireState): boolean {
 
 /** What a listed row is called, for `rowsMoved`. */
 export function rowId(row: unknown): unknown {
-  return (row as { id?: unknown } | null)?.id;
+  return isRecord(row) ? row.id : undefined;
 }
 
 /** A patch to an unrelated target keeps the same task list reference. */
@@ -50,15 +61,26 @@ export function noteDone(
 ): void {
   const before = previous.targets?.tasks?.sections?.list;
   const after = next.targets?.tasks?.sections?.list;
-  if (before === after || !Array.isArray(before) || !Array.isArray(after))
+  if (before === after || !isList(before) || !isList(after)) {
     return;
+  }
   const done = new Set<string>();
   for (const task of before) {
-    if (task?.status === "done") done.add(task.id);
+    if (
+      isRecord(task) &&
+      task.status === "done" &&
+      typeof task.id === "string"
+    ) {
+      done.add(task.id);
+    }
   }
   for (const task of after) {
-    if (task?.status !== "done" || task.archivedAt) continue;
+    if (!isRecord(task) || task.status !== "done" || Boolean(task.archivedAt)) {
+      continue;
+    }
     const id = task.id;
-    if (typeof id === "string" && !done.has(id)) notify(id);
+    if (typeof id === "string" && !done.has(id)) {
+      notify(id);
+    }
   }
 }

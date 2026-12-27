@@ -7,7 +7,7 @@ import type { HostAddress } from "./host-storage-key";
  * - `attachment`: full binary file download saved to disk
  */
 export const AUTHED_GET_TIMEOUTS = {
-  probe: 3_500,
+  probe: 3500,
   picture: 60_000,
   attachment: 120_000,
 } as const;
@@ -27,9 +27,10 @@ export function authedGet(
     credentials: "same-origin",
     // The token must not follow a redirect away from the host.
     redirect: "error",
-    headers: address.token
-      ? { Authorization: `Bearer ${address.token}` }
-      : undefined,
+    headers:
+      address.token !== undefined && address.token !== ""
+        ? { Authorization: `Bearer ${address.token}` }
+        : undefined,
     signal: options.signal,
   });
 }

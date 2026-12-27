@@ -36,7 +36,7 @@ import type {
   InteractionView,
 } from "@yuki/client-contracts";
 import type { Settings } from "../settings";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 import {
   Approvals,
   type ApprovalTarget,

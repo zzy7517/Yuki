@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/host-selector.tsx";
@@ -39,7 +40,9 @@ const trigger = (zh = false) => (zh ? "label:主机" : "label:Host");
 
 /** Opens the list, unless it is open. */
 async function openList(app: App, zh = false) {
-  if (!(await app.shows("label:lab"))) await app.press(trigger(zh));
+  if (!app.shows("label:lab")) {
+    await app.press(trigger(zh));
+  }
   await app.waitFor("label:lab");
 }
 
@@ -62,8 +65,9 @@ test("the list names this computer first, then each SSH host with how its connec
     "Disconnected - SSH",
     "Add remote host",
     "Add SSH host · Use an existing machine over SSH",
-  ])
+  ]) {
     expect(shown).toContain(text);
+  }
   // This computer first; the config's hosts are not set apart here, every host is one of a kind.
   const order = [
     "This computer",
@@ -77,13 +81,17 @@ test("the list names this computer first, then each SSH host with how its connec
     "box",
   ].map((name) => shown.indexOf(`\n${name}\n`));
   expect(
-    order.every((at, at2) => at >= 0 && (at2 === 0 || at > order[at2 - 1]!)),
+    order.every(
+      (at, at2) => at >= 0 && (at2 === 0 || at > expectPresent(order[at2 - 1])),
+    ),
   ).toBe(true);
   // A host not up has Connect beside it; one being brought up says so instead.
-  for (const name of ["nas", "old-box", "broken", "box"])
+  for (const name of ["nas", "old-box", "broken", "box"]) {
     expect(app.shows(`label:${name} >> label:Connect`)).toBe(true);
-  for (const name of ["build", "edge", "relay"])
+  }
+  for (const name of ["build", "edge", "relay"]) {
     expect(app.shows(`label:${name} >> label:Connecting`)).toBe(true);
+  }
   expect(app.shows("label:lab >> label:Connect")).toBe(false);
   expect(app.shows("label:This computer >> label:Connect")).toBe(false);
 });
@@ -154,17 +162,17 @@ test("a connection that drops while the list is open is said to be coming back o
   expect(lab("Connected - SSH")).toBe(true);
   await app.waitUntil(() => count(app, "self.drop") === 1);
   // Dropped, but not said yet: the row is as it stood, with nothing new beside it.
-  await app.clock!.runFor(250);
+  await expectPresent(app.clock).runFor(250);
   expect(lab("Connected - SSH")).toBe(true);
   expect(lab("Reconnecting… - SSH")).toBe(false);
   expect(app.shows("label:lab >> label:Connect")).toBe(false);
   expect(app.shows("label:lab >> label:Connecting")).toBe(false);
   // Said once it has lasted a moment: how it stands, and the button that says so.
-  await app.clock!.runFor(100);
+  await expectPresent(app.clock).runFor(100);
   expect(lab("Reconnecting… - SSH")).toBe(true);
   expect(app.shows("label:lab >> label:Connecting")).toBe(true);
   // Back: said as soon as the host says it.
-  await app.clock!.runFor(700);
+  await expectPresent(app.clock).runFor(700);
   expect(lab("Connected - SSH")).toBe(true);
   expect(app.shows("label:lab >> label:Connecting")).toBe(false);
   expect(app.shows("label:lab >> label:Connect")).toBe(false);
@@ -292,8 +300,9 @@ test("in Chinese", async () => {
     "未连接 - SSH",
     "添加远程主机",
     "添加 SSH 主机 · 通过 SSH 使用一台现成的机器",
-  ])
+  ]) {
     expect(shown).toContain(text);
+  }
   expect(app.shows("label:box >> label:连接")).toBe(true);
   await app.press("label:box >> label:连接");
   await app.waitUntil(() => picks(app).length === 1);

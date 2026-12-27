@@ -2,14 +2,15 @@ import type {
   UpgradeCheckView,
   UpgradeStatusView,
 } from "@yuki/client-contracts";
-import type { AppUpdate } from "nsh/updater";
-import { appInfo, platform, signal, Storage } from "nsh";
 import {
+  type AppUpdate,
   checkForUpdate,
   downloadUpdate,
   installAndRestart,
   shellInfo,
 } from "nsh/updater";
+import { appInfo, platform, signal, Storage } from "nsh";
+
 import { uiText } from "../i18n";
 import { verifiedUpdate } from "./upgrade-watch";
 import { macCommit } from "./mac-release";
@@ -23,14 +24,30 @@ export interface MacInstaller {
 }
 
 function installer(): MacInstaller | undefined {
-  if (platform.os !== "macos" || !macCommit || appInfo().development) return;
+  if (
+    platform.os !== "macos" ||
+    macCommit === undefined ||
+    macCommit === "" ||
+    appInfo().development
+  ) {
+    return;
+  }
   const version = shellInfo().version;
-  if (!version || version !== appInfo().version) return;
+  if (
+    version === undefined ||
+    version === null ||
+    version === "" ||
+    version !== appInfo().version
+  ) {
+    return;
+  }
   return {
     commit: macCommit,
     version,
     check: () => checkForUpdate(),
-    download: (signal) => downloadUpdate(null, { signal }),
+    download: async (abortSignal) => {
+      await downloadUpdate(null, { signal: abortSignal });
+    },
     install: installAndRestart,
   };
 }
@@ -38,6 +55,7 @@ function installer(): MacInstaller | undefined {
 interface Connection {
   origin(): string | undefined;
   online(): boolean;
+  verifyRestart(id: string, commit: string): Promise<boolean>;
   status(): UpgradeStatusView | undefined;
   check(): Promise<UpgradeCheckView>;
   start(release: string): Promise<{ id: string }>;
@@ -49,7 +67,7 @@ interface Connection {
 function releaseOf(update: AppUpdate): string {
   const url = new URL(update.url);
   const match =
-    /\/v(\d+\.\d+\.\d+)-([0-9a-f]{40})\/Yuki-\1-macos-(aarch64|x86_64)\.tar\.gz$/.exec(
+    /\/v(\d+\.\d+\.\d+)-([0-9a-f]{40})\/Yuki-\1-macos-(aarch64|x86_64)\.tar\.gz$/u.exec(
       url.pathname,
     );
   if (
@@ -57,8 +75,9 @@ function releaseOf(update: AppUpdate): string {
     !match ||
     match[1] !== update.version ||
     !match[2]
-  )
+  ) {
     throw new Error(uiText("macReleaseMismatch"));
+  }
   return match[2];
 }
 
@@ -73,11 +92,11 @@ interface Receipt {
   commit: string;
 }
 
-function matches(view: UpgradeCheckView, commit: string) {
+function matches(view: UpgradeCheckView, commit: string): boolean {
   return (
     view.runningCommit === commit &&
     view.commit === commit &&
-    !view.error &&
+    (view.error === null || view.error === "") &&
     view.blocked !== "dirty" &&
     view.dirty.length === 0
   );
@@ -96,7 +115,7 @@ export function createMacUpdate(connection: Connection, runtime = installer()) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let guard: () => Promise<boolean> = async () => false;
 
-  function finish(text: string) {
+  function finish(text: string): void {
     clearTimeout(timer);
     waiting?.resolve(undefined);
     waiting = undefined;
@@ -106,11 +125,14 @@ export function createMacUpdate(connection: Connection, runtime = installer()) {
     message.set(text);
   }
 
-  function checked(view: UpgradeCheckView | undefined) {
-    if (!waiting) return;
-    const result = connection.status();
-    if (!result || result.state === "running" || result.id !== waiting.id)
+  function checked(view?: UpgradeCheckView): void {
+    if (!waiting) {
       return;
+    }
+    const result = connection.status();
+    if (!result || result.state === "running" || result.id !== waiting.id) {
+      return;
+    }
     if (result.state !== "done") {
       // Keep the host's detailed failure, rollback or recovery instructions.
       finish("");
@@ -119,37 +141,72 @@ export function createMacUpdate(connection: Connection, runtime = installer()) {
     waiting.resolve(verifiedUpdate(result) ? view : undefined);
   }
 
-  async function start() {
+  async function start(): Promise<void> {
     const origin = connection.origin();
-    if (!runtime || busy() || !origin) return;
+    if (!runtime || busy() || origin === undefined || origin === "") {
+      return;
+    }
     const job = new AbortController();
     current = job;
     busy.set(true);
-    const active = () => current === job && connection.origin() === origin;
-    const ready = async () => {
-      if (!active() || !(await guard())) throw new Error(uiText("macUnsaved"));
+    const active = (): boolean =>
+      current === job && connection.origin() === origin;
+    let transition: { id: string; commit: string } | null = null;
+    const hostReady = (): boolean => {
+      const status = connection.status();
+      if (!active() || status?.state === "running") {
+        return false;
+      }
+      if (!transition) {
+        return connection.online();
+      }
+      return (
+        status?.id === transition.id &&
+        status.to === transition.commit &&
+        verifiedUpdate(status)
+      );
+    };
+    const ready = async (): Promise<void> => {
       if (
-        !active() ||
-        !connection.online() ||
-        connection.status()?.state === "running"
-      )
+        !hostReady() ||
+        (transition &&
+          !(await connection.verifyRestart(
+            transition.id,
+            transition.commit,
+          ))) ||
+        !hostReady()
+      ) {
         throw new Error(uiText("macHostUnverified"));
+      }
+      // Saving and upload state can change while the restarted host answers.
+      // Keep the editor guard last, with no further asynchronous checks.
+      if (!(await guard())) {
+        throw new Error(uiText("macUnsaved"));
+      }
+      if (!hostReady()) {
+        throw new Error(uiText("macHostUnverified"));
+      }
     };
     let failure = uiText("macCheckFailed");
     try {
       message.set(uiText("macChecking"));
       await ready();
       const update = await runtime.check();
-      if (!active()) return;
-      if (update && (!update.canInstall || update.shell))
+      if (!active()) {
+        return;
+      }
+      if (update && (!update.canInstall || update.shell)) {
         throw new Error(uiText("macReadOnly"));
+      }
       const commit = update ? releaseOf(update) : runtime.commit;
       const version = update?.version ?? runtime.version;
       if (update) {
         failure = uiText("macDownloadFailed");
         message.set(uiText("macDownloading", { version }));
         await runtime.download(job.signal);
-        if (!active()) return;
+        if (!active()) {
+          return;
+        }
       }
       failure = uiText("macHostUnverified");
       message.set(uiText("macVerifying"));
@@ -157,35 +214,51 @@ export function createMacUpdate(connection: Connection, runtime = installer()) {
       await ready();
       if (!matches(view, commit)) {
         if (
-          !view.releasePin ||
+          view.releasePin !== true ||
           view.target !== commit ||
           !view.available ||
           view.blocked ||
-          view.error ||
-          !view.commit ||
+          (view.error !== null && view.error !== "") ||
+          view.commit === null ||
+          view.commit === "" ||
           view.runningCommit !== view.commit ||
           view.commit === commit
-        )
+        ) {
           throw new Error(uiText("macReleaseMismatch"));
+        }
         const { id } = await connection.start(commit);
-        if (!active()) return;
-        const answer = new Promise<UpgradeCheckView | undefined>((resolve) => {
+        if (!active()) {
+          return;
+        }
+        const answer = new Promise<UpgradeCheckView | void>((resolve) => {
           waiting = { id, resolve };
-          timer = setTimeout(() => resolve(undefined), verificationWindow);
+          timer = setTimeout(() => {
+            resolve();
+          }, verificationWindow);
         });
         connection.follow(id);
         const after = await answer;
-        if (!active()) return;
+        if (!active()) {
+          return;
+        }
         clearTimeout(timer);
         waiting = undefined;
+        const result = connection.status();
         if (
-          !after ||
-          connection.status()?.to !== commit ||
-          !matches(after, commit)
-        )
+          result?.id !== id ||
+          result.to !== commit ||
+          !verifiedUpdate(result)
+        ) {
           throw new Error(failure);
-        // The user could have edited a file while waiting for the host.
-        if (update) await ready();
+        }
+        if (after) {
+          if (!matches(after, commit)) {
+            throw new Error(failure);
+          }
+        } else {
+          transition = { id, commit };
+        }
+        await ready();
       }
       if (!update) {
         finish(uiText("macCurrent", { version, commit: commit.slice(0, 7) }));
@@ -202,9 +275,15 @@ export function createMacUpdate(connection: Connection, runtime = installer()) {
       // nsh quits on success. A resolved call in this process did not restart.
       throw new Error(failure);
     } catch (error) {
-      if (!active()) return;
-      if (installing()) await Storage.removeItem(receiptKey).catch(() => {});
-      if (!active()) return;
+      if (!active()) {
+        return;
+      }
+      if (installing()) {
+        await Storage.removeItem(receiptKey).catch(() => {});
+      }
+      if (!active()) {
+        return;
+      }
       const detail = error instanceof Error ? error.message : "";
       finish(detail && detail !== failure ? `${failure} ${detail}` : failure);
     } finally {
@@ -214,12 +293,17 @@ export function createMacUpdate(connection: Connection, runtime = installer()) {
     }
   }
 
+  const hasActiveJob = (): boolean => current !== undefined;
   let restored = false;
-  async function restore() {
-    if (!runtime || restored) return;
+  async function restore(): Promise<void> {
+    if (!runtime || restored) {
+      return;
+    }
     restored = true;
     const raw = await Storage.getItem(receiptKey).catch(() => null);
-    if (!raw || current) return;
+    if (raw === null || raw === "" || current) {
+      return;
+    }
     let result = uiText("macLaunchFailed");
     try {
       const receipt = JSON.parse(raw) as Receipt;
@@ -232,18 +316,23 @@ export function createMacUpdate(connection: Connection, runtime = installer()) {
         if (
           receipt.origin === connection.origin() &&
           matches(view, receipt.commit)
-        )
+        ) {
           result = uiText("macCurrent", {
             version: runtime.version,
             commit: runtime.commit.slice(0, 7),
           });
+        }
       }
     } catch {
       // An unreadable receipt or a failed check proves nothing.
     }
-    if (current) return;
+    if (hasActiveJob()) {
+      return;
+    }
     await Storage.removeItem(receiptKey).catch(() => {});
-    if (!current) message.set(result);
+    if (!hasActiveJob()) {
+      message.set(result);
+    }
   }
 
   return {
@@ -254,13 +343,15 @@ export function createMacUpdate(connection: Connection, runtime = installer()) {
     start,
     checked,
     restore,
-    setGuard(check: () => Promise<boolean>) {
+    setGuard(check: () => Promise<boolean>): void {
       guard = check;
     },
-    dismiss() {
-      if (!installing()) finish("");
+    dismiss(): void {
+      if (!installing()) {
+        finish("");
+      }
     },
-    reset() {
+    reset(): void {
       finish("");
     },
   };

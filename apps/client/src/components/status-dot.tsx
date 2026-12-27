@@ -1,10 +1,15 @@
-import type { light } from "./theme";
-import type { MotionSpec } from "nsh";
-import { cleanup, createMotion, effect, Image, reduceMotion, View } from "nsh";
-import { motion } from "./motion";
-import { icon } from "./tokens";
+import { type light, motion, icon } from "../ui";
 
-export { dotSize, StatusDot } from "../ui/status-dot";
+import {
+  type MotionSpec,
+  cleanup,
+  createMotion,
+  effect,
+  Image,
+  reduceMotion,
+  View,
+  type JSX,
+} from "nsh";
 
 const spinSpec: MotionSpec = {
   keyframes: { rotate: [0, 360] },
@@ -94,7 +99,10 @@ export function linearStatusSvg(kind: LinearStatusKind, color: string): string {
 }
 
 /** Keep failures, questions and decisions at their full semantic colour. */
-export function sidebarStatusColor(c: typeof light, tone: keyof typeof light) {
+export function sidebarStatusColor(
+  c: typeof light,
+  tone: keyof typeof light,
+): string {
   return tone === "blue"
     ? c.activityBlue
     : tone === "green"
@@ -111,8 +119,8 @@ export function LinearStatusIcon(props: {
   color: string;
   size?: number;
   testID?: string;
-}) {
-  const size = () => props.size ?? icon.md;
+}): JSX.Element {
+  const size = (): number => props.size ?? icon.md;
   const spin = createMotion();
   effect(() => {
     if (props.kind !== "running" || reduceMotion()) {
@@ -122,7 +130,9 @@ export function LinearStatusIcon(props: {
     }
     void spin.play({ ...spinSpec, iterations: "infinite" });
   });
-  cleanup(() => spin.stop());
+  cleanup(() => {
+    spin.stop();
+  });
 
   return (
     <View

@@ -2,6 +2,8 @@
  * SSH runs surviving connection drops, host stops/restarts, and remote program build handoffs.
  * Split out of `ssh-agents.test.ts` so Vitest schedules these long scenarios in parallel.
  */
+import { sqlText } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
@@ -46,12 +48,14 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
           { title: "Long", description: "Take your time.", assignee: far.id },
         ],
       });
-      const task = made.tasks[0]!;
+      const task = expectPresent(made.tasks[0]);
       await until(
         () => runOf(world, task.id)?.session_id != null,
         "the run's session",
       );
-      const sessionId = runOf(world, task.id)!.session_id!;
+      const sessionId = expectPresent(
+        expectPresent(runOf(world, task.id)).session_id,
+      );
       await world.follow(`sessions.${sessionId}`);
       await until(
         () => pieces(world, sessionId).length >= 3,
@@ -74,10 +78,20 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
       // user asked for is brought up again, the run is taken up from where the transcript stood,
       // and it ends as the run it was.
       const before = pieces(world, sessionId);
-      const chat = world.host.product.tasks.board.detail(task.id)!
-        .executionConversationId!;
+      const chat = expectPresent(
+        expectPresent(world.host.product.tasks.board.detail(task.id))
+          .executionConversationId,
+      );
       await world.follow(`conversations.${chat}`);
-      const reply = world.timeline(chat).find((row) => row.data.taskRunId)!;
+      const reply = expectPresent(
+        world
+          .timeline(chat)
+          .find(
+            (row) =>
+              typeof row.data.taskRunId === "string" &&
+              row.data.taskRunId.length > 0,
+          ),
+      );
       expect(reply.status).toBe("working");
       await world.halt();
       next = await lab.again();
@@ -91,7 +105,7 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
       });
       // The page's view of a session is paced: it has the whole turn a moment after the run ended.
       await until(
-        () => pieces(next!, sessionId).length === 100,
+        () => pieces(expectPresent(next), sessionId).length === 100,
         "the whole turn on the page",
         10_000,
       );
@@ -109,7 +123,7 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
         data: { runFrom: reply.data.runFrom },
       });
       // The folded page and the full log must both retain all public text.
-      expect(replies[0]!.data.processDeferred).toBe(true);
+      expect(expectPresent(replies[0]).data.processDeferred).toBe(true);
       const details = await next.call<HistoryResult>(
         "conversations",
         "history",
@@ -120,11 +134,13 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
           includeProcess: true,
         },
       );
-      const full = details.messages.find((one) => one.id === reply.id)!;
-      for (const row of [replies[0]!, full]) {
+      const full = expectPresent(
+        details.messages.find((one) => one.id === reply.id),
+      );
+      for (const row of [expectPresent(replies[0]), full]) {
         const transcript = JSON.stringify([row.data.process, row.text]);
         expect(
-          [...transcript.matchAll(/piece (\d+)\/100/g)].map((match) =>
+          [...transcript.matchAll(/piece (\d+)\/100/gu)].map((match) =>
             Number(match[1]),
           ),
         ).toEqual(read);
@@ -132,7 +148,8 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
 
       await until(
         () =>
-          next!.host.store.value<string>(
+          expectPresent(next).host.store.readValue(
+            sqlText,
             "SELECT status FROM task WHERE id = ?",
             task.id,
           ) === "in_review",
@@ -160,7 +177,7 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
 
   it("with the host stopped, lets a session that is only open go in time, keeps the run's session to its turn's end and what it said until the host is back, and the run ends as the run it was", async () => {
     const lab = await yard(
-      { runs: true, idleMs: 1_000, unattendedMs: 1_500 },
+      { runs: true, idleMs: 1000, unattendedMs: 1500 },
       usual,
     );
     const { world, addProject } = lab;
@@ -175,8 +192,9 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
         record: { body?: { native?: Record<string, unknown> } };
       }[] = [];
       ssh.watch(host.machineId, (method, params) => {
-        if (method === "session.record")
+        if (method === "session.record") {
           said.push(params as (typeof said)[number]);
+        }
       });
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
@@ -206,23 +224,33 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
           ),
         "the CLI of the session only open",
       );
-      const idleCli = said.find(
+      const ready = said.find(
         (one) =>
           one.sessionId === idle.sessionId &&
           one.record.body?.native?.pid !== undefined,
-      )!.record.body!.native!.pid as number;
+      );
+      const idleCli = ready?.record.body?.native?.pid;
+      if (
+        typeof idleCli !== "number" ||
+        !Number.isInteger(idleCli) ||
+        idleCli <= 0
+      ) {
+        throw new Error("Expected an idle CLI process id");
+      }
       const made = await world.call<TaskResults["create"]>("tasks", "create", {
         projectId: project.id,
         tasks: [
           { title: "Long", description: "Take your time.", assignee: far.id },
         ],
       });
-      const task = made.tasks[0]!;
+      const task = expectPresent(made.tasks[0]);
       await until(
         () => runOf(world, task.id)?.session_id != null,
         "the run's session",
       );
-      const sessionId = runOf(world, task.id)!.session_id!;
+      const sessionId = expectPresent(
+        expectPresent(runOf(world, task.id)).session_id,
+      );
       const native = nativeOf(world, sessionId);
       await world.follow(`sessions.${sessionId}`);
       await until(
@@ -260,7 +288,9 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
         "the run's session to be let go after its turn",
         60_000,
       );
-      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 1500);
+      });
       expect(existsSync(join(root, "run", "agent-1.pid"))).toBe(true);
       // The host starts again on the same directory: the connection comes up by itself, what the
       // turn said is read into the transcript, and the run ends as the run it was.
@@ -270,7 +300,7 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
       await expectMissedReport(next, task.id, sessionId);
       // The whole turn is in the transcript from its first piece, read from what the machine kept.
       await until(
-        () => pieces(next!, sessionId).length >= 100,
+        () => pieces(expectPresent(next), sessionId).length >= 100,
         "the whole turn on the page",
         10_000,
       );
@@ -300,12 +330,14 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
         projectId: project.id,
         tasks: [{ title: "Short", description: "Be quick.", assignee: far.id }],
       });
-      const task = made.tasks[0]!;
+      const task = expectPresent(made.tasks[0]);
       await until(
         () => runOf(world, task.id)?.session_id != null,
         "the run's session",
       );
-      const sessionId = runOf(world, task.id)!.session_id!;
+      const sessionId = expectPresent(
+        expectPresent(runOf(world, task.id)).session_id,
+      );
       await world.follow(`sessions.${sessionId}`);
       await until(
         () => pieces(world, sessionId).length >= 1,
@@ -315,7 +347,9 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
       // The host stops under the turn. It ends there with the session left open: nobody is away
       // for long, and a session with nothing under way stays.
       await world.halt();
-      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 3000);
+      });
       // The host starts again: the turn that went on there is read into the transcript, where
       // before it was passed over, and is the run's; its report could not reach the host that was
       // not there. The host must not start another turn to ask for it.
@@ -324,7 +358,7 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
       await next.follow(`sessions.${sessionId}`);
       await expectMissedReport(next, task.id, sessionId);
       await until(
-        () => pieces(next!, sessionId).length >= 8,
+        () => pieces(expectPresent(next), sessionId).length >= 8,
         "the recovered turn on the page",
         10_000,
       );
@@ -358,12 +392,14 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
           },
         ],
       });
-      const task = made.tasks[0]!;
+      const task = expectPresent(made.tasks[0]);
       await until(
         () => runOf(world, task.id)?.session_id != null,
         "the run's session",
       );
-      const sessionId = runOf(world, task.id)!.session_id!;
+      const sessionId = expectPresent(
+        expectPresent(runOf(world, task.id)).session_id,
+      );
       await world.follow(`sessions.${sessionId}`);
       await until(
         () => pieces(world, sessionId).length >= 1,
@@ -372,7 +408,9 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
       );
       // Host restarts for ~3s (well within the default 25s MCP hold window).
       await world.halt();
-      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 3000);
+      });
       next = await lab.again();
       await standing(next, host.id, "connected");
       await next.follow(`sessions.${sessionId}`);
@@ -384,14 +422,15 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
       });
       await until(
         () =>
-          next!.host.store.value<string>(
+          expectPresent(next).host.store.readValue(
+            sqlText,
             "SELECT status FROM task WHERE id = ?",
             task.id,
           ) === "in_review",
         "the task to reach in_review via held finish_task",
       );
       await until(
-        () => pieces(next!, sessionId).length >= 8,
+        () => pieces(expectPresent(next), sessionId).length >= 8,
         "the full recovered turn on the page",
         10_000,
       );
@@ -410,7 +449,7 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
         runs: true,
         bundle: builds.bundle,
         idleMs: 60_000,
-        unattendedMs: 1_500,
+        unattendedMs: 1500,
       },
       usual,
     );
@@ -429,12 +468,14 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
           { title: "Kept", description: "Take your time.", assignee: far.id },
         ],
       });
-      const task = made.tasks[0]!;
+      const task = expectPresent(made.tasks[0]);
       await until(
         () => runOf(world, task.id)?.session_id != null,
         "the run's session",
       );
-      const sessionId = runOf(world, task.id)!.session_id!;
+      const sessionId = expectPresent(
+        expectPresent(runOf(world, task.id)).session_id,
+      );
       await world.follow(`sessions.${sessionId}`);
       await until(
         () => pieces(world, sessionId).length >= 2,
@@ -460,7 +501,13 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
       next = await lab.again();
       await standing(next, host.id, "connected");
       const connection = () =>
-        next!.sshHosts().find((one) => one.id === host.id)!.connection!;
+        expectPresent(
+          expectPresent(
+            expectPresent(next)
+              .sshHosts()
+              .find((one) => one.id === host.id),
+          ).connection,
+        );
       expect(connection()).toMatchObject({
         remote: { version: builds.first.sha256 },
         program: { status: "update-pending", failure: null },
@@ -532,7 +579,7 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
       });
       const firstReply = await world.settled(
         globalLeader.conversationId,
-        firstSent.replies[0]!.id,
+        expectPresent(firstSent.replies[0]).id,
         "done",
       );
       expect(firstReply.text).toContain("The tool said:");
@@ -572,7 +619,7 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
       });
       const secondReply = await next.settled(
         globalLeader.conversationId,
-        secondSent.replies[0]!.id,
+        expectPresent(secondSent.replies[0]).id,
         "done",
       );
       expect(secondReply.text).toContain("The tool said:");
@@ -597,7 +644,7 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
       });
       const thirdReply = await next.settled(
         globalLeader.conversationId,
-        thirdSent.replies[0]!.id,
+        expectPresent(thirdSent.replies[0]).id,
         "done",
       );
       expect(thirdReply.text).toContain("The tool said:");

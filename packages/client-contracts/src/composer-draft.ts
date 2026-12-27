@@ -29,9 +29,11 @@ export type DraftPart =
 export type Draft = DraftPart[];
 type FilePart = Extract<DraftPart, { type: "file" }>;
 
-export function charCount(text: string) {
+export function charCount(text: string): number {
   let n = 0;
-  for (const _ of text) n++;
+  for (const _ of text) {
+    n++;
+  }
   return n;
 }
 
@@ -58,9 +60,12 @@ export function draftWithBlocks(draft: Draft): {
   let text = "";
   const blocks: PasteRange[] = [];
   for (const part of draft) {
-    if (part.type === "file") continue;
-    if (part.type === "paste")
+    if (part.type === "file") {
+      continue;
+    }
+    if (part.type === "paste") {
       blocks.push([text.length, text.length + part.text.length]);
+    }
     text += part.text;
   }
   const trimmed = text.trim();
@@ -83,7 +88,9 @@ export function pasteBlocksOf(
   text: string,
 ): PasteRange[] | undefined {
   const raw = data.blocks;
-  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return undefined;
+  }
   const blocks: PasteRange[] = [];
   let end = 0;
   for (const item of raw) {
@@ -91,10 +98,13 @@ export function pasteBlocksOf(
       !Array.isArray(item) ||
       item.length !== 2 ||
       !item.every((n) => Number.isInteger(n))
-    )
+    ) {
       return undefined;
+    }
     const [start, stop] = item as number[];
-    if (start < end || start >= stop || stop > text.length) return undefined;
+    if (start < end || start >= stop || stop > text.length) {
+      return undefined;
+    }
     blocks.push([start, stop]);
     end = stop;
   }
@@ -106,10 +116,15 @@ export function draftFiles(draft: Draft): FilePart[] {
   return draft.filter((p): p is FilePart => p.type === "file");
 }
 
-export function fileSize(bytes: number) {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024)
+export function fileSize(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  if (bytes < 1024 * 1024 * 1024) {
     return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  }
   return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`;
 }

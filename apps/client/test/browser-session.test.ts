@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import {
   BROWSER_MAX_DPR,
   BROWSER_MAX_VIEWPORT_DIMENSION,
@@ -6,7 +7,7 @@ import {
   BROWSER_MIN_VIEWPORT_DIMENSION,
   fitsBrowserViewport,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { expect, test } from "nsh/test";
 import { browserPlayerDocument } from "../src/pages/chat/browser-player-document";
 import {
@@ -62,7 +63,7 @@ test("normalizeBrowserUrl enforces EMBRACE URL allowlist and normalizes bare hos
 test("clampBrowserViewport keeps geometry and physical pixel budget within wire limits", () => {
   const normal = clampBrowserViewport({ width: 1280.4, height: 799.6, dpr: 2 });
   expect(normal).toEqual({ width: 1280, height: 800, dpr: 2 });
-  expect(fitsBrowserViewport(normal!)).toBe(true);
+  expect(fitsBrowserViewport(expectPresent(normal))).toBe(true);
 
   const clampedSmall = clampBrowserViewport({
     width: 10,
@@ -82,16 +83,18 @@ test("clampBrowserViewport keeps geometry and physical pixel budget within wire 
     dpr: 8,
   });
   expect(clampedHuge).not.toBeNull();
-  expect(clampedHuge!.width).toBe(BROWSER_MAX_VIEWPORT_DIMENSION);
-  expect(clampedHuge!.height).toBe(BROWSER_MAX_VIEWPORT_DIMENSION);
-  expect(clampedHuge!.dpr).toBeLessThanOrEqual(BROWSER_MAX_DPR);
+  expect(expectPresent(clampedHuge).width).toBe(BROWSER_MAX_VIEWPORT_DIMENSION);
+  expect(expectPresent(clampedHuge).height).toBe(
+    BROWSER_MAX_VIEWPORT_DIMENSION,
+  );
+  expect(expectPresent(clampedHuge).dpr).toBeLessThanOrEqual(BROWSER_MAX_DPR);
   expect(
-    clampedHuge!.width *
-      clampedHuge!.dpr *
-      clampedHuge!.height *
-      clampedHuge!.dpr,
+    expectPresent(clampedHuge).width *
+      expectPresent(clampedHuge).dpr *
+      expectPresent(clampedHuge).height *
+      expectPresent(clampedHuge).dpr,
   ).toBeLessThanOrEqual(BROWSER_MAX_VIEWPORT_PHYSICAL_PIXELS);
-  expect(fitsBrowserViewport(clampedHuge!)).toBe(true);
+  expect(fitsBrowserViewport(expectPresent(clampedHuge))).toBe(true);
 
   expect(clampBrowserViewport({ width: Number.NaN, height: 800 })).toBeNull();
   expect(

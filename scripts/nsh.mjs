@@ -102,11 +102,17 @@ export function resolveToolsDir({
   homeDir = homedir(),
 }) {
   const override = env.YUKI_NSH_CACHE_DIR?.trim();
-  if (override) return resolve(override);
+  if (override) {
+    return resolve(override);
+  }
   if (platform === "win32") {
     const localAppData = env.LOCALAPPDATA?.trim();
-    if (localAppData) return join(localAppData, "yuki-nsh");
-    if (homeDir) return join(homeDir, "AppData", "Local", "yuki-nsh");
+    if (localAppData) {
+      return join(localAppData, "yuki-nsh");
+    }
+    if (homeDir) {
+      return join(homeDir, "AppData", "Local", "yuki-nsh");
+    }
     return join(root, ".tools");
   }
   if (platform === "darwin") {
@@ -115,7 +121,9 @@ export function resolveToolsDir({
       : join(root, ".tools");
   }
   const xdgCache = env.XDG_CACHE_HOME?.trim();
-  if (xdgCache) return join(xdgCache, "yuki-nsh");
+  if (xdgCache) {
+    return join(xdgCache, "yuki-nsh");
+  }
   return homeDir ? join(homeDir, ".cache", "yuki-nsh") : join(root, ".tools");
 }
 
@@ -148,7 +156,9 @@ const sharedPinned = pinnedBinaryPath(sharedTools);
 const legacyPinned = pinnedBinaryPath(join(root, ".tools"));
 
 function runs(binary) {
-  if (!binary) return false;
+  if (!binary) {
+    return false;
+  }
   try {
     accessSync(binary, constants.X_OK);
   } catch {
@@ -200,12 +210,16 @@ export function installArchiveToCache({
     try {
       renameSync(stageDir, targetDir);
     } catch (error) {
-      if (!existsSync(targetBin)) throw error;
+      if (!existsSync(targetBin)) {
+        throw error;
+      }
     }
     return targetBin;
   } finally {
     rmSync(stageDir, { recursive: true, force: true });
-    if (removeArchive) rmSync(archivePath, { force: true });
+    if (removeArchive) {
+      rmSync(archivePath, { force: true });
+    }
   }
 }
 
@@ -219,9 +233,13 @@ export function installArchiveToCache({
  * is deleted afterwards so ~117 MB is not left sitting on disk.
  */
 function ensurePinned() {
-  if (existsSync(sharedPinned) || existsSync(legacyPinned)) return;
+  if (existsSync(sharedPinned) || existsSync(legacyPinned)) {
+    return;
+  }
   const release = RELEASES[`${process.platform}-${process.arch}`];
-  if (release === undefined) return;
+  if (release === undefined) {
+    return;
+  }
   mkdirSync(sharedTools, { recursive: true });
   const tempArchive = join(
     sharedTools,
@@ -259,9 +277,13 @@ function onPath(name) {
   for (const dir of (process.env.PATH ?? "").split(
     process.platform === "win32" ? ";" : ":",
   )) {
-    if (!dir) continue;
+    if (!dir) {
+      continue;
+    }
     const candidate = join(dir, name);
-    if (existsSync(candidate)) return candidate;
+    if (existsSync(candidate)) {
+      return candidate;
+    }
   }
   return undefined;
 }
@@ -320,26 +342,40 @@ const VALUE_FLAGS_BY_COMMAND = new Map([
 function findSubcommandIndex(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === undefined || arg === "--") return -1;
-    if (GLOBAL_FLAGS.has(arg)) continue;
-    if (arg.startsWith("-")) return -1;
+    if (arg === undefined || arg === "--") {
+      return -1;
+    }
+    if (GLOBAL_FLAGS.has(arg)) {
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      return -1;
+    }
     return i;
   }
   return -1;
 }
 
 function isHelpFlag(arg) {
-  return arg === "-h" || arg === "--help" || /^-[v]+h$/.test(arg);
+  return arg === "-h" || arg === "--help" || /^-[v]+h$/u.test(arg);
 }
 
 function isHelpInvocation(argv, subIdx) {
   const valueFlags = VALUE_FLAGS_BY_COMMAND.get(argv[subIdx] ?? "");
   for (let i = subIdx + 1; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === undefined) continue;
-    if (arg === "--") break;
-    if (isHelpFlag(arg)) return true;
-    if (valueFlags?.has(arg)) i += 1;
+    if (arg === undefined) {
+      continue;
+    }
+    if (arg === "--") {
+      break;
+    }
+    if (isHelpFlag(arg)) {
+      return true;
+    }
+    if (valueFlags?.has(arg)) {
+      i += 1;
+    }
   }
   return false;
 }
@@ -354,9 +390,11 @@ export function defaultTestJobs({
   env = process.env,
 } = {}) {
   const override = env.YUKI_NSH_TEST_JOBS?.trim();
-  if (override !== undefined && /^[1-9]\d*$/.test(override)) {
+  if (override !== undefined && /^[1-9]\d*$/u.test(override)) {
     const parsed = Number.parseInt(override, 10);
-    if (Number.isSafeInteger(parsed) && parsed >= 1) return parsed;
+    if (Number.isSafeInteger(parsed) && parsed >= 1) {
+      return parsed;
+    }
   }
   let memCap;
   if (!Number.isFinite(totalMemBytes) || totalMemBytes <= 8 * GIB) {
@@ -400,7 +438,9 @@ export function nshArgsFor(argv, platformOrOptions = process.platform) {
   let hasAttach = false;
   for (let i = subIdx + 1; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === undefined) continue;
+    if (arg === undefined) {
+      continue;
+    }
     if (arg === "--") {
       end = i;
       break;
@@ -419,14 +459,16 @@ export function nshArgsFor(argv, platformOrOptions = process.platform) {
     }
     if (arg === "--display" || arg.startsWith("--display=")) {
       skipHeadless = true;
-      if (arg === "--display") i += 1;
+      if (arg === "--display") {
+        i += 1;
+      }
       continue;
     }
     if (arg === "--trace") {
       hasTrace = true;
       continue;
     }
-    if (arg === "-j" || arg === "--jobs" || /^-[v]+j$/.test(arg)) {
+    if (arg === "-j" || arg === "--jobs" || /^-[v]+j$/u.test(arg)) {
       hasJobs = true;
       i += 1;
       continue;
@@ -434,7 +476,7 @@ export function nshArgsFor(argv, platformOrOptions = process.platform) {
     if (
       arg.startsWith("--jobs=") ||
       (arg.startsWith("-j") && arg.length > 2) ||
-      /^-[v]+j.+$/.test(arg)
+      /^-[v]+j.+$/u.test(arg)
     ) {
       hasJobs = true;
       continue;
@@ -485,17 +527,27 @@ export function nshLockPath(toolsDir) {
  * serialize across worktrees on the same host. Respects `YUKI_NSH_NO_LOCK=1` and skips `--help`.
  */
 export function needsNshLock(argv, env = process.env) {
-  if (env.YUKI_NSH_NO_LOCK?.trim() === "1") return false;
+  if (env.YUKI_NSH_NO_LOCK?.trim() === "1") {
+    return false;
+  }
   const subIdx = findSubcommandIndex(argv);
-  if (subIdx === -1) return false;
+  if (subIdx === -1) {
+    return false;
+  }
   const command = argv[subIdx];
-  if (command === undefined || !HEAVY_COMMANDS.has(command)) return false;
-  if (isHelpInvocation(argv, subIdx)) return false;
+  if (command === undefined || !HEAVY_COMMANDS.has(command)) {
+    return false;
+  }
+  if (isHelpInvocation(argv, subIdx)) {
+    return false;
+  }
   return true;
 }
 
 function isProcessAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
   try {
     process.kill(pid, 0);
     return true;
@@ -533,14 +585,18 @@ function inspectLockFile(lockPath) {
   try {
     raw = readFileSync(lockPath, "utf8");
   } catch (error) {
-    if (error?.code === "ENOENT") return { status: "missing" };
+    if (error?.code === "ENOENT") {
+      return { status: "missing" };
+    }
     return { status: "unreadable", mtimeMs: Date.now() };
   }
   let mtimeMs = Date.now();
   try {
     mtimeMs = statSync(lockPath).mtimeMs;
   } catch (error) {
-    if (error?.code === "ENOENT") return { status: "missing" };
+    if (error?.code === "ENOENT") {
+      return { status: "missing" };
+    }
   }
   const holder = parseLockHolder(raw);
   if (holder !== undefined) {
@@ -564,7 +620,9 @@ function createAbortError() {
 }
 
 function sleepAbortable(ms, signal) {
-  if (signal?.aborted) return Promise.reject(createAbortError());
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
   return new Promise((resolvePromise, rejectPromise) => {
     const onAbort = () => {
       clearTimeout(timer);
@@ -579,10 +637,16 @@ function sleepAbortable(ms, signal) {
 }
 
 function resolveFlockBinary(platform = process.platform, override) {
-  if (override !== undefined) return override;
-  if (platform !== "linux") return undefined;
+  if (override !== undefined) {
+    return override;
+  }
+  if (platform !== "linux") {
+    return;
+  }
   for (const candidate of ["/usr/bin/flock", "/bin/flock", onPath("flock")]) {
-    if (!candidate) continue;
+    if (!candidate) {
+      continue;
+    }
     try {
       accessSync(candidate, constants.X_OK);
       return candidate;
@@ -602,7 +666,9 @@ function writeMetadataToFd(fd, metadata) {
 function createFlockHandle(lockPath, fd, waited) {
   let released = false;
   const release = () => {
-    if (released) return;
+    if (released) {
+      return;
+    }
     released = true;
     process.off("exit", release);
     try {
@@ -628,7 +694,9 @@ async function tryAcquireFlock({
   signal,
   log,
 }) {
-  if (signal?.aborted) throw createAbortError();
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
   const fd = openSync(lockPath, constants.O_CREAT | constants.O_RDWR, 0o666);
   const metadata = {
     pid: process.pid,
@@ -690,11 +758,16 @@ async function tryAcquireFlock({
         stderr += String(chunk);
       });
       const finish = (err) => {
-        if (settled) return;
+        if (settled) {
+          return;
+        }
         settled = true;
         signal?.removeEventListener("abort", onAbort);
-        if (err) rejectPromise(err);
-        else resolvePromise();
+        if (err) {
+          rejectPromise(err);
+        } else {
+          resolvePromise();
+        }
       };
       const onAbort = () => {
         waiter.kill("SIGTERM");
@@ -708,7 +781,9 @@ async function tryAcquireFlock({
         });
       };
       signal?.addEventListener("abort", onAbort, { once: true });
-      waiter.once("error", (error) => finish(error));
+      waiter.once("error", (error) => {
+        finish(error);
+      });
       waiter.once("exit", (code, exitSignal) => {
         if (signal?.aborted) {
           finish(createAbortError());
@@ -724,7 +799,9 @@ async function tryAcquireFlock({
         }
       });
     });
-    if (signal?.aborted) throw createAbortError();
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
     writeMetadataToFd(fd, metadata);
     log(`nsh: lock acquired, running ${command}…`);
     acquired = true;
@@ -733,7 +810,9 @@ async function tryAcquireFlock({
       handle: createFlockHandle(lockPath, fd, true),
     };
   } finally {
-    if (!acquired) closeQuietly();
+    if (!acquired) {
+      closeQuietly();
+    }
   }
 }
 
@@ -745,7 +824,9 @@ function tryCreateLockFile(lockPath, payload) {
       linkSync(tmpPath, lockPath);
       return true;
     } catch (error) {
-      if (error?.code === "EEXIST") return false;
+      if (error?.code === "EEXIST") {
+        return false;
+      }
       if (
         error?.code !== "EPERM" &&
         error?.code !== "ENOTSUP" &&
@@ -772,7 +853,9 @@ function tryCreateLockFile(lockPath, payload) {
     }
     return true;
   } catch (error) {
-    if (error?.code === "EEXIST") return false;
+    if (error?.code === "EEXIST") {
+      return false;
+    }
     throw error;
   }
 }
@@ -792,7 +875,9 @@ function tryRemoveStaleLock(
       0o666,
     );
   } catch (error) {
-    if (error?.code !== "EEXIST") return false;
+    if (error?.code !== "EEXIST") {
+      return false;
+    }
     const cleanupInfo = inspectLockFile(cleanupPath);
     if (
       (cleanupInfo.status === "valid" &&
@@ -810,7 +895,9 @@ function tryRemoveStaleLock(
     closeSync(cleanupFd);
     cleanupFd = undefined;
     const current = inspectLockFile(lockPath);
-    if (current.status === "missing") return true;
+    if (current.status === "missing") {
+      return true;
+    }
     if (current.status === "valid") {
       const sameOwner =
         expectedToken === undefined || current.holder.token === expectedToken;
@@ -859,12 +946,18 @@ async function acquireLockfile({
   let waited = false;
   let loggedWait = false;
   for (;;) {
-    if (signal?.aborted) throw createAbortError();
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
     if (tryCreateLockFile(lockPath, payload)) {
-      if (loggedWait) log(`nsh: lock acquired, running ${command}…`);
+      if (loggedWait) {
+        log(`nsh: lock acquired, running ${command}…`);
+      }
       let released = false;
       const release = () => {
-        if (released) return;
+        if (released) {
+          return;
+        }
         released = true;
         process.off("exit", release);
         const current = inspectLockFile(lockPath);
@@ -877,7 +970,9 @@ async function acquireLockfile({
     }
 
     const existing = inspectLockFile(lockPath);
-    if (existing.status === "missing") continue;
+    if (existing.status === "missing") {
+      continue;
+    }
 
     if (existing.status === "valid" && !isProcessAlive(existing.holder.pid)) {
       const cleared = tryRemoveStaleLock(
@@ -886,7 +981,9 @@ async function acquireLockfile({
         existing.holder.token,
         corruptGraceMs,
       );
-      if (!cleared) await sleepAbortable(Math.min(pollIntervalMs, 25), signal);
+      if (!cleared) {
+        await sleepAbortable(Math.min(pollIntervalMs, 25), signal);
+      }
       continue;
     }
 
@@ -900,7 +997,9 @@ async function acquireLockfile({
         undefined,
         corruptGraceMs,
       );
-      if (!cleared) await sleepAbortable(Math.min(pollIntervalMs, 25), signal);
+      if (!cleared) {
+        await sleepAbortable(Math.min(pollIntervalMs, 25), signal);
+      }
       continue;
     }
 
@@ -934,7 +1033,9 @@ export async function acquireNshLock({
   pollIntervalMs = DEFAULT_LOCK_POLL_MS,
   corruptGraceMs = DEFAULT_CORRUPT_GRACE_MS,
   signal,
-  log = (message) => console.error(message),
+  log = (message) => {
+    console.error(message);
+  },
 }) {
   mkdirSync(toolsDir, { recursive: true });
   const lockPath = nshLockPath(toolsDir);
@@ -949,7 +1050,9 @@ export async function acquireNshLock({
         signal,
         log,
       });
-      if (attempt.status === "acquired") return attempt.handle;
+      if (attempt.status === "acquired") {
+        return attempt.handle;
+      }
       if (backend === "flock") {
         throw new Error(`flock unavailable on ${lockPath}: ${attempt.detail}`);
       }
@@ -973,11 +1076,13 @@ function portOf(argv) {
   const at = argv.findIndex(
     (arg) => arg === "--port" || arg.startsWith("--port="),
   );
-  if (at === -1) return undefined;
+  if (at === -1) {
+    return;
+  }
   const value = argv[at].startsWith("--port=")
     ? argv[at].slice("--port=".length)
     : argv[at + 1];
-  return /^\d+$/.test(value ?? "") ? value : undefined;
+  return /^\d+$/u.test(value ?? "") ? value : undefined;
 }
 
 /** Build docker run arguments, mounting `toolsDir` read-only when it sits outside `repoRoot`. */
@@ -1022,12 +1127,14 @@ function forwardSignals(child) {
     listeners.push([signal, listener]);
   }
   child.once("exit", () => {
-    for (const [signal, listener] of listeners) process.off(signal, listener);
+    for (const [signal, listener] of listeners) {
+      process.off(signal, listener);
+    }
   });
 }
 
 function unescapeMountInfoPath(raw) {
-  return raw.replace(/\\([0-7]{3})/g, (_, octal) =>
+  return raw.replaceAll(/\\([0-7]{3})/gu, (_, octal) =>
     String.fromCharCode(Number.parseInt(octal, 8)),
   );
 }
@@ -1040,35 +1147,48 @@ function unescapeMountInfoPath(raw) {
 export function findUserOnlyFuseMount(mountinfo, targetPath) {
   const target = resolve(targetPath);
   let best;
-  for (const line of mountinfo.split(/\r?\n/)) {
-    if (line === "") continue;
+  for (const line of mountinfo.split(/\r?\n/u)) {
+    if (line === "") {
+      continue;
+    }
     const sep = line.indexOf(" - ");
-    if (sep < 0) continue;
+    if (sep === -1) {
+      continue;
+    }
     const left = line.slice(0, sep).split(" ");
     const right = line.slice(sep + 3).split(" ");
     const rawMountPoint = left[4];
     const mountOptions = left[5] ?? "";
     const fsType = right[0] ?? "";
     const superOptions = right[2] ?? "";
-    if (!rawMountPoint || !fsType) continue;
+    if (!rawMountPoint || !fsType) {
+      continue;
+    }
     const mountPoint = unescapeMountInfoPath(rawMountPoint);
     const matches =
       mountPoint === "/"
         ? target.startsWith("/")
         : target === mountPoint || target.startsWith(`${mountPoint}/`);
-    if (!matches) continue;
+    if (!matches) {
+      continue;
+    }
     if (!best || mountPoint.length > best.mountPoint.length) {
       best = { mountPoint, fsType, mountOptions, superOptions };
     }
   }
-  if (!best) return undefined;
-  if (best.fsType !== "fuse" && !best.fsType.startsWith("fuse."))
-    return undefined;
+  if (!best) {
+    return;
+  }
+  if (best.fsType !== "fuse" && !best.fsType.startsWith("fuse.")) {
+    return;
+  }
   const options = new Set([
     ...best.mountOptions.split(","),
     ...best.superOptions.split(","),
   ]);
-  if (options.has("allow_other") || options.has("allow_root")) return undefined;
+  if (options.has("allow_other") || options.has("allow_root")) {
+    return;
+  }
   return { mountPoint: best.mountPoint, fsType: best.fsType };
 }
 
@@ -1090,16 +1210,21 @@ function run(command, argv, { lock, onNonZeroExit } = {}) {
   });
   child.once("exit", (code, signal) => {
     lock?.release();
-    if (signal) process.kill(process.pid, signal);
-    else {
-      if ((code ?? 1) !== 0 && onNonZeroExit) onNonZeroExit();
+    if (signal) {
+      process.kill(process.pid, signal);
+    } else {
+      if ((code ?? 1) !== 0 && onNonZeroExit) {
+        onNonZeroExit();
+      }
       process.exit(code ?? 1);
     }
   });
 }
 
 async function acquireLockForRun(rawArgs, subcommand) {
-  if (!needsNshLock(rawArgs)) return undefined;
+  if (!needsNshLock(rawArgs)) {
+    return;
+  }
   let pendingSignal;
   const controller = new AbortController();
   const onWaitSignal = (sig) => {
@@ -1137,15 +1262,18 @@ async function main() {
     APP_COMMANDS.has(subcommand) &&
     !isHelpInvocation(rawArgs, subIdx)
   ) {
-    if (!existsSync(join(app, "node_modules")))
+    if (!existsSync(join(app, "node_modules"))) {
       throw new Error(
         "apps/client has no node_modules: run `pnpm install` first.",
       );
+    }
     const { writeAssets } = await import("./client-assets.mjs");
     await writeAssets(root);
   }
 
-  if (process.env.NSH === undefined) ensurePinned();
+  if (process.env.NSH === undefined) {
+    ensurePinned();
+  }
   const activePinned = existsSync(sharedPinned) ? sharedPinned : legacyPinned;
   const activeToolsDir = existsSync(sharedPinned)
     ? sharedTools
@@ -1158,7 +1286,9 @@ async function main() {
   ].find(runs);
   if (native) {
     const lock = await acquireLockForRun(rawArgs, subcommand);
-    if (lock === "aborted") return;
+    if (lock === "aborted") {
+      return;
+    }
     run(native, argv, { lock });
     return;
   }
@@ -1166,11 +1296,12 @@ async function main() {
   if (
     !onPath("docker") ||
     spawnSync("docker", ["--version"], { stdio: "ignore" }).status !== 0
-  )
+  ) {
     throw new Error(
       `No nsh runs here: the pinned nsh ${VERSION} needs glibc 2.35 and there is no docker.\n` +
         "Install nsh on a machine that can run it and set NSH=<path to the nsh binary>.",
     );
+  }
   const home = join(sharedTools, "nsh-home");
   mkdirSync(home, { recursive: true });
   const docker = dockerArgsFor({
@@ -1182,11 +1313,15 @@ async function main() {
     argv,
   });
   const lock = await acquireLockForRun(rawArgs, subcommand);
-  if (lock === "aborted") return;
+  if (lock === "aborted") {
+    return;
+  }
   run("docker", docker, {
     lock,
     onNonZeroExit: () => {
-      if (process.platform !== "linux") return;
+      if (process.platform !== "linux") {
+        return;
+      }
       try {
         const target = realpathSync(root);
         const fuse = findUserOnlyFuseMount(

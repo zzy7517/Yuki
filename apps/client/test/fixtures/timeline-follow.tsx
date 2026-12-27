@@ -1,3 +1,5 @@
+import { Button } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   ConversationSummary,
   MessageView,
@@ -7,7 +9,7 @@ import type {
   ViewMessageRow,
 } from "@yuki/client-contracts";
 import { cleanup, mount, View } from "nsh";
-import { Button } from "../../src/components";
+
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
 
@@ -121,26 +123,28 @@ function Fixture() {
   }));
   host.address.set({ origin: "http://example.invalid" });
   const timeline = () =>
-    host.state().targets["conversations.group"]!.sections
-      .timeline as TimelineSection;
-  const put = (tl: TimelineSection) =>
+    expectPresent(
+      host.section<TimelineSection>("conversations.group", "timeline"),
+    );
+  const put = (tl: TimelineSection) => {
     host.state.update((s) => ({
       ...s,
       targets: {
         ...s.targets,
         "conversations.group": {
-          ...s.targets["conversations.group"]!,
+          ...expectPresent(s.targets["conversations.group"]),
           sections: {
-            ...s.targets["conversations.group"]!.sections,
+            ...expectPresent(s.targets["conversations.group"]).sections,
             timeline: tl,
           },
         },
       },
     }));
+  };
   const putSession = (
     rows: ViewMessageRow[],
     streaming?: ViewCore["streaming"],
-  ) =>
+  ) => {
     host.state.update((s) => ({
       ...s,
       targets: {
@@ -155,6 +159,7 @@ function Fixture() {
         },
       },
     }));
+  };
   let seq = 40;
   let sessionSeq = 1;
   let sessionRows: ViewMessageRow[] = [];
@@ -163,7 +168,9 @@ function Fixture() {
   const thoughtTimestamp = 1_700_000_000_000;
   const pendingTimers: ReturnType<typeof setTimeout>[] = [];
   cleanup(() => {
-    for (const timer of pendingTimers) clearTimeout(timer);
+    for (const timer of pendingTimers) {
+      clearTimeout(timer);
+    }
   });
   const startWorkingReply = (userMessage?: MessageView) => {
     const runFrom = sessionSeq;
@@ -208,7 +215,9 @@ function Fixture() {
       const userMessage = message(seq, "user", String(params.text ?? ""), {
         id: String(params.clientId ?? `m${seq}`),
       });
-      const timer = setTimeout(() => startWorkingReply(userMessage), 20);
+      const timer = setTimeout(() => {
+        startWorkingReply(userMessage);
+      }, 20);
       pendingTimers.push(timer);
       return { message: userMessage };
     }
@@ -224,7 +233,7 @@ function Fixture() {
             label="Grow last"
             onPress={() => {
               const current = timeline();
-              const last = current.messages[current.messages.length - 1]!;
+              const last = expectPresent(current.messages.at(-1));
               grown++;
               put({
                 ...current,
@@ -257,7 +266,12 @@ function Fixture() {
               });
             }}
           />
-          <Button label="Start thinking" onPress={() => startWorkingReply()} />
+          <Button
+            label="Start thinking"
+            onPress={() => {
+              startWorkingReply();
+            }}
+          />
           <Button
             label="Thinking step"
             onPress={() => {

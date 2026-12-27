@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import {
   addOf,
@@ -20,7 +21,7 @@ import {
 } from "../src/pages/settings/mcp/server-edit";
 import type { McpHealth, McpServerView, McpWhy } from "@yuki/client-contracts";
 import { detailOf, statusOf } from "../src/pages/settings/mcp/health";
-import { control } from "../src/components/tokens";
+
 import { testThemes, themeStorage } from "./theme-storage";
 
 // Settings › MCP servers: master-detail split view, selection switching, Definition & safe copy,
@@ -83,7 +84,7 @@ const sent = (app: App, prefix: string): Record<string, unknown>[] =>
     );
 
 test("a command line is cut the way a shell cuts it, and put on one line again", () => {
-  const line = '-y @scope/server "two words" "say \\"hi\\"" ""';
+  const line = String.raw`-y @scope/server "two words" "say \"hi\"" ""`;
   expect(joinArgs(["-y", "@scope/server", "two words", 'say "hi"', ""])).toBe(
     line,
   );
@@ -212,13 +213,13 @@ test("a saved value is sent as null, never as what was saved, and the JSON leave
       },
     },
   });
-  const back = draftOfLaunch(readServers(text)[0]!);
+  const back = draftOfLaunch(expectPresent(readServers(text)[0]));
   expect(launchOf(back).env).toEqual({ TOKEN: "" });
   expect(launchOf(keeping(back, draft)).env).toEqual({ TOKEN: null });
   const typedJson = text.replace('"TOKEN": ""', '"TOKEN": "typed"');
-  expect(
-    launchOf(keeping(draftOfLaunch(readServers(typedJson)[0]!), draft)).env,
-  ).toEqual({ TOKEN: "typed" });
+  const edited = draftOfLaunch(expectPresent(readServers(typedJson)[0]));
+  const kept = keeping(edited, draft);
+  expect(launchOf(kept).env).toEqual({ TOKEN: "typed" });
   expect(
     JSON.parse(
       jsonOf({ ...opened, name: "notes", env: [], args: '--x "a b"' }),
@@ -260,7 +261,7 @@ test("JSON edits keep catalog fields in the form and update only the first launc
       },
     }),
   );
-  const first = formFromLaunch(before, launches[0]!, existing);
+  const first = formFromLaunch(before, expectPresent(launches[0]), existing);
   expect(first).toMatchObject({
     name: "local",
     enabled: false,
@@ -269,6 +270,7 @@ test("JSON edits keep catalog fields in the form and update only the first launc
     about: "Local",
   });
   expect(first.env[0]?.saved).toBe(true);
+  const remote = draftOfLaunch(expectPresent(launches[1]));
   const writes = serverWrites(before, [], existing, launches);
   expect(writes).toEqual([
     {
@@ -285,7 +287,10 @@ test("JSON edits keep catalog fields in the form and update only the first launc
     },
     {
       action: "add",
-      args: { ...addOf(draftOfLaunch(launches[1]!)), name: "remote" },
+      args: {
+        ...addOf(remote),
+        name: "remote",
+      },
     },
   ]);
   expect(serverWrites(first, [], existing)).toEqual([
@@ -338,7 +343,7 @@ test("the MCP editor validates the full batch before any request", () => {
   const empty = emptyDraft();
   expect(editorJson(empty)).toBe("");
   expect(serverWrites(empty, [], undefined, [])).toBe("json");
-  const server = readServers("npx @playwright/mcp")[0]!;
+  const server = expectPresent(readServers("npx @playwright/mcp")[0]);
   expect(serverWrites(empty, [], undefined, [server, server])).toBe("taken");
   expect(serverWrites(empty, ["playwright"], undefined, [server])).toBe(
     "taken",
@@ -391,8 +396,8 @@ test("wide split view shows compact rows on the left (~30%) and selected server 
   const app = await page();
   await app.waitFor("text:resolve-library-id");
 
-  const master = app.layout("id:library-master-pane")!;
-  const detail = app.layout("id:library-detail-pane")!;
+  const master = expectPresent(app.layout("id:library-master-pane"));
+  const detail = expectPresent(app.layout("id:library-detail-pane"));
   expect(master.width).toBeGreaterThanOrEqual(360);
   expect(master.width).toBeLessThanOrEqual(420);
   expect(detail.x).toBeGreaterThanOrEqual(master.x + master.width);
@@ -740,8 +745,8 @@ test("same-name server with differing runtime config renders one row with diff b
   // Narrow tablet split (900px, ~270px master pane) keeps diff pill & row inside pane without overflow.
   const tablet = await page({ width: 900, variant: "diff", locale: "zh-CN" });
   await tablet.waitFor("id:mcp-diff-native:k-pg");
-  const masterBox = tablet.layout("id:library-master-pane")!;
-  const diffBox = tablet.layout("id:mcp-diff-native:k-pg")!;
+  const masterBox = expectPresent(tablet.layout("id:library-master-pane"));
+  const diffBox = expectPresent(tablet.layout("id:mcp-diff-native:k-pg"));
   expect(diffBox.x + diffBox.width).toBeLessThanOrEqual(
     masterBox.x + masterBox.width + 1,
   );
@@ -894,11 +899,11 @@ test("Discover opens in the detail pane, lays cards in columns without overflow,
   const app = await page();
   await app.press("label:Discover");
   await app.waitFor("id:discover-card-0");
-  const first = app.layout("id:discover-card-0")!;
-  const second = app.layout("id:discover-card-1")!;
+  const first = expectPresent(app.layout("id:discover-card-0"));
+  const second = expectPresent(app.layout("id:discover-card-1"));
   expect(second.y).toBe(first.y);
   expect(second.x).toBeGreaterThanOrEqual(first.x + first.width);
-  const search = app.layout("label:Search the MCP Registry")!;
+  const search = expectPresent(app.layout("label:Search the MCP Registry"));
   expect(second.x + second.width).toBeLessThanOrEqual(
     search.x + search.width + 1,
   );
@@ -951,8 +956,8 @@ test("JSON pasted into the editor adds each server in it, selects the first, and
   await app.waitUntil(() => app.count("role:dialog") === 0);
   expect(lit(app, "id:mcp-row-s-very-long-analytics-bridge-server")).toBe(true);
   // Long command wraps inside the detail pane without running past the viewport.
-  const detail = app.layout("id:library-detail-pane")!;
-  const copy = app.layout("label:Copy command")!;
+  const detail = expectPresent(app.layout("id:library-detail-pane"));
+  const copy = expectPresent(app.layout("label:Copy command"));
   expect(copy.x + copy.width).toBeLessThanOrEqual(detail.x + detail.width);
 
   await app.press("label:Add server");
@@ -1034,7 +1039,7 @@ test("empty, search, and load-error states render cleanly", async () => {
 
   const many = await page({ variant: "many" });
   const named = (app: App) =>
-    app.texts().filter((text) => /^server-\d+$/.test(text)).length;
+    app.texts().filter((text) => /^server-\d+$/u.test(text)).length;
   expect(named(many)).toBeGreaterThanOrEqual(10);
   await many.type("label:Search servers", "server-12");
   await many.waitUntil(() => many.shows("id:mcp-row-s-11"));
@@ -1055,14 +1060,15 @@ test("narrow screen navigates from list to detail and back, preserving selection
   await app.waitFor("id:mcp-row-s-24");
   await app.scroll("id:mcp-list-scroll", 400);
   const beforeOffset =
-    app.layout("id:mcp-row-s-15")!.y - app.layout("id:mcp-list-scroll")!.y;
+    expectPresent(app.layout("id:mcp-row-s-15")).y -
+    expectPresent(app.layout("id:mcp-list-scroll")).y;
   expect(beforeOffset).toBeLessThan(500);
 
   // Tap server-16 (`s-15`) to push detail view.
   await app.press("id:mcp-row-s-15");
   await app.waitFor("id:library-detail-pane");
   expect(app.texts()).toContain("Definition");
-  const cmdBox = app.layout("label:Copy command")!;
+  const cmdBox = expectPresent(app.layout("label:Copy command"));
   expect(cmdBox.x + cmdBox.width).toBeLessThanOrEqual(390);
 
   // Press Back to return to list: selection and scroll offset stay where they were.
@@ -1070,7 +1076,8 @@ test("narrow screen navigates from list to detail and back, preserving selection
   await app.waitUntil(() => !app.shows("id:library-detail-pane"));
   expect(lit(app, "id:mcp-row-s-15")).toBe(true);
   const afterOffset =
-    app.layout("id:mcp-row-s-15")!.y - app.layout("id:mcp-list-scroll")!.y;
+    expectPresent(app.layout("id:mcp-row-s-15")).y -
+    expectPresent(app.layout("id:mcp-list-scroll")).y;
   expect(Math.abs(afterOffset - beforeOffset)).toBe(0);
 
   // Search narrows list, opening detail and pressing Escape returns with search intact.
@@ -1085,10 +1092,12 @@ test("narrow screen navigates from list to detail and back, preserving selection
 
   // Chinese phone layout renders the single unified list cleanly with on-demand share popover and no Bring in copy.
   const zh = await page({ width: 390, locale: "zh-CN" });
-  for (const said of ["MCP 服务器", "有问题", "全部 Agent", "批量"])
+  for (const said of ["MCP 服务器", "有问题", "全部 Agent", "批量"]) {
     expect(zh.texts()).toContain(said);
-  for (const gone of ["带进来", "全部带进来", "智能体自己就有的"])
+  }
+  for (const gone of ["带进来", "全部带进来", "智能体自己就有的"]) {
     expect(zh.texts()).not.toContain(gone);
+  }
   // Tapping the row share trigger on a phone opens the popover and toggles sharing without pushing the detail screen!
   await zh.waitFor("id:mcp-row-share-native:k-browser");
   await zh.press("id:mcp-row-share-native:k-browser");
@@ -1103,8 +1112,8 @@ test("narrow screen navigates from list to detail and back, preserving selection
   await tablet.waitFor("id:library-detail-pane");
   expect(tablet.texts()).not.toContain("In your agents");
   expect(tablet.texts()).not.toContain("Bring in");
-  const listBox = tablet.layout("id:mcp-list-scroll")!;
-  const detailBox = tablet.layout("id:library-detail-pane")!;
+  const listBox = expectPresent(tablet.layout("id:mcp-list-scroll"));
+  const detailBox = expectPresent(tablet.layout("id:library-detail-pane"));
   expect(detailBox.x).toBeGreaterThanOrEqual(listBox.x + listBox.width - 2);
   expect(detailBox.x + detailBox.width).toBeLessThanOrEqual(900);
   await tablet.press("id:mcp-row-share-native:k-browser");
@@ -1148,15 +1157,16 @@ test("a configuration file the host could not read to the end is said under the 
     "Cursor CLI",
     "/home/ada/.cursor/mcp.json",
   ]);
-  for (const skin of testThemes)
+  for (const skin of testThemes) {
     expect(said[skin]).toEqual(said[testThemes[0]]);
+  }
   const phone = await page({ width: 390, locale: "zh-CN", variant: "unread" });
   await phone.waitFor("id:mcp-unread");
   expect(phone.texts()).toContain(
     "这些配置文件没读到头，里面的服务器可能没列全：",
   );
   await phone.waitUntil(() => phone.shows("id:mcp-unread-row-codex"));
-  const row = phone.layout("id:mcp-unread-row-codex")!;
-  expect(row.x).toBeGreaterThan(0);
-  expect(row.x + row.width).toBeLessThanOrEqual(390);
+  const entry = expectPresent(phone.layout("id:mcp-unread-row-codex"));
+  expect(entry.x).toBeGreaterThan(0);
+  expect(entry.x + entry.width).toBeLessThanOrEqual(390);
 });

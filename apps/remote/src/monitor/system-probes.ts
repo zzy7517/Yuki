@@ -14,7 +14,7 @@ import { readFile, statfs } from "node:fs/promises";
 import { cpus, freemem, loadavg, totalmem } from "node:os";
 import process from "node:process";
 
-const PROBE_TIMEOUT_MS = 1_500;
+const PROBE_TIMEOUT_MS = 1500;
 const MAX_PROBE_BUFFER_BYTES = 1024 * 1024;
 const HIGH_MEMORY_WARNING_PERCENT = 85;
 const HIGH_MEMORY_CRITICAL_PERCENT = 95;
@@ -70,10 +70,14 @@ export function toDeviceCpuCores(
   previous: DeviceCpuTimeSample | null,
   logicalCores: number,
 ): number | null {
-  if (previous === null) return null;
+  if (previous === null) {
+    return null;
+  }
   const busyDelta = current.busyMs - previous.busyMs;
   const totalDelta = current.totalMs - previous.totalMs;
-  if (busyDelta < 0 || totalDelta <= 0) return null;
+  if (busyDelta < 0 || totalDelta <= 0) {
+    return null;
+  }
   return (
     (Math.min(busyDelta, totalDelta) / totalDelta) * Math.max(1, logicalCores)
   );
@@ -82,7 +86,9 @@ export function toDeviceCpuCores(
 export function readLoadAvg1m(
   platform: NodeJS.Platform = process.platform,
 ): number | null {
-  if (platform === "win32") return null;
+  if (platform === "win32") {
+    return null;
+  }
   const value = loadavg()[0];
   return typeof value === "number" && Number.isFinite(value)
     ? Math.round(value * 100) / 100
@@ -91,15 +97,21 @@ export function readLoadAvg1m(
 
 export function parseLinuxMeminfoAvailableBytes(raw: string): number | null {
   const match = /MemAvailable:\s+(\d+)/u.exec(raw);
-  if (match?.[1] === undefined) return null;
+  if (match?.[1] === undefined) {
+    return null;
+  }
   const kib = Number.parseInt(match[1], 10);
   return Number.isFinite(kib) && kib >= 0 ? kib * 1024 : null;
 }
 
 export function parseCgroupLimit(raw: string | null): number | null {
-  if (raw === null) return null;
+  if (raw === null) {
+    return null;
+  }
   const trimmed = raw.trim();
-  if (trimmed === "" || trimmed === "max") return null;
+  if (trimmed === "" || trimmed === "max") {
+    return null;
+  }
   const value = Number.parseInt(trimmed, 10);
   return Number.isFinite(value) && value > 0 ? value : null;
 }
@@ -131,7 +143,9 @@ export function computeCgroupReclaimableBytes(stat: CgroupMemoryStat): number {
 
 export function parseCgroupPressureSomeAvg10(raw: string): number | null {
   const match = /^some\s+avg10=([\d.]+)/mu.exec(raw);
-  if (match?.[1] === undefined) return null;
+  if (match?.[1] === undefined) {
+    return null;
+  }
   const value = Number.parseFloat(match[1]);
   return Number.isFinite(value) ? value : null;
 }
@@ -165,9 +179,13 @@ export async function readCgroupMemoryState(options?: {
   const cgroupRoot = options?.cgroupRoot ?? "/sys/fs/cgroup";
 
   const selfRaw = await readText(procSelfCgroupPath);
-  if (selfRaw === null) return null;
+  if (selfRaw === null) {
+    return null;
+  }
   const cgroupPath = parseSelfCgroupV2Path(selfRaw);
-  if (cgroupPath === null) return null;
+  if (cgroupPath === null) {
+    return null;
+  }
 
   let tightest: { prefix: string; maxBytes: number } | null = null;
   let current = cgroupPath;
@@ -177,22 +195,32 @@ export async function readCgroupMemoryState(options?: {
     if (limit !== null && (tightest === null || limit < tightest.maxBytes)) {
       tightest = { prefix, maxBytes: limit };
     }
-    if (current === "/" || current === "") break;
+    if (current === "/" || current === "") {
+      break;
+    }
     const slash = current.lastIndexOf("/");
     const parent = slash <= 0 ? "/" : current.slice(0, slash);
-    if (parent === current) break;
+    if (parent === current) {
+      break;
+    }
     current = parent;
   }
-  if (tightest === null) return null;
+  if (tightest === null) {
+    return null;
+  }
 
   const [currentRaw, statRaw, pressureRaw] = await Promise.all([
     readText(`${tightest.prefix}/memory.current`),
     readText(`${tightest.prefix}/memory.stat`),
     readText(`${tightest.prefix}/memory.pressure`),
   ]);
-  if (currentRaw === null) return null;
+  if (currentRaw === null) {
+    return null;
+  }
   const currentBytes = Number.parseInt(currentRaw.trim(), 10);
-  if (!Number.isFinite(currentBytes) || currentBytes < 0) return null;
+  if (!Number.isFinite(currentBytes) || currentBytes < 0) {
+    return null;
+  }
 
   const stat = parseCgroupMemoryStat(statRaw ?? "");
   const psiSomeAvg10 = parseCgroupPressureSomeAvg10(pressureRaw ?? "");
@@ -211,11 +239,19 @@ export function parseDarwinPressureLevel(
   raw: string,
 ): MemoryPressureLevel | null {
   const trimmed = raw.trim();
-  if (!/^\d+$/u.test(trimmed)) return null;
+  if (!/^\d+$/u.test(trimmed)) {
+    return null;
+  }
   const value = Number.parseInt(trimmed, 10);
-  if (value === 1) return "normal";
-  if (value === 2) return "warning";
-  if (value === 4) return "critical";
+  if (value === 1) {
+    return "normal";
+  }
+  if (value === 2) {
+    return "warning";
+  }
+  if (value === 4) {
+    return "critical";
+  }
   return null;
 }
 
@@ -223,9 +259,13 @@ export function parseDarwinAvailableMemoryBytes(
   vmStatOutput: string,
 ): number | null {
   const pageSizeMatch = /page size of\s+(\d+)\s+bytes/iu.exec(vmStatOutput);
-  if (pageSizeMatch?.[1] === undefined) return null;
+  if (pageSizeMatch?.[1] === undefined) {
+    return null;
+  }
   const pageSize = Number.parseInt(pageSizeMatch[1], 10);
-  if (!Number.isFinite(pageSize) || pageSize <= 0) return null;
+  if (!Number.isFinite(pageSize) || pageSize <= 0) {
+    return null;
+  }
 
   const counters = new Map<string, number>();
   for (const rawLine of vmStatOutput.split("\n")) {

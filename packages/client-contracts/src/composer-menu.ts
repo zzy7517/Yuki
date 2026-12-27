@@ -101,7 +101,7 @@ function fuzzyScore(query: string, target: string): number {
     if (t[i] === q[qi]) {
       streak += 1;
       qi += 1;
-      const boundary = i === 0 || /[/.\-_\\]/.test(t[i - 1] ?? "/");
+      const boundary = i === 0 || /[/.\-_\\]/u.test(t[i - 1] ?? "/");
       score += 1 + streak * 2 + (boundary ? 3 : 0);
     } else {
       streak = 0;
@@ -117,8 +117,10 @@ function fuzzyScore(query: string, target: string): number {
  * and a rule that only knows about spaces would make the feature English-only.
  */
 function mentionAt(text: string): { query: string; start: number } | null {
-  const match = /(?:^|[\s，。！？、；：,.!?;:])@([^\s@]*)$/.exec(text);
-  if (match === null) return null;
+  const match = /(?:^|[\s，。！？、；：,.!?;:])@([^\s@]*)$/u.exec(text);
+  if (match === null) {
+    return null;
+  }
   const query = match[1] ?? "";
   return { query, start: text.length - query.length - 1 };
 }
@@ -131,8 +133,10 @@ function mentionAt(text: string): { query: string; start: number } | null {
  * instead of joining the first (`##` is nobody's task number, so it opens nothing).
  */
 function hashAt(text: string): { query: string; start: number } | null {
-  const match = /(?:^|[\s，。！？、；：,.!?;:])#([^\s#]*)$/.exec(text);
-  if (match === null) return null;
+  const match = /(?:^|[\s，。！？、；：,.!?;:])#([^\s#]*)$/u.exec(text);
+  if (match === null) {
+    return null;
+  }
   const query = match[1] ?? "";
   return { query, start: text.length - query.length - 1 };
 }
@@ -147,7 +151,7 @@ function groupFirst(
   b: MenuTask,
   groupId: string | undefined,
 ): number {
-  const near = (task: MenuTask) =>
+  const near = (task: MenuTask): 0 | 1 =>
     groupId !== undefined && task.conversationId === groupId ? 0 : 1;
   return near(a) - near(b);
 }
@@ -164,7 +168,9 @@ export function buildMenu(input: {
   groupId?: string;
   dismissed: boolean;
 }): MenuState | null {
-  if (input.dismissed) return null;
+  if (input.dismissed) {
+    return null;
+  }
 
   const mention = mentionAt(input.text);
   if (mention !== null) {
@@ -237,7 +243,7 @@ export function buildMenu(input: {
   const hash = hashAt(input.text);
   if (hash !== null) {
     const query = hash.query.toLowerCase();
-    const byNumber = /^\d+$/.test(query);
+    const byNumber = /^\d+$/u.test(query);
     const items: MenuItem[] = input.tasks
       .filter(
         (task) =>

@@ -10,7 +10,10 @@ const regular = (): DensityName => "regular";
  * Markdown take the compact defaults. With `when` false it keeps the
  * density around it (a list that is a sidebar on a computer and the page on a phone).
  */
-export function Compact(props: { when?: boolean; children?: JSX.Element }) {
+export function Compact(props: {
+  when?: boolean;
+  children?: JSX.Element;
+}): JSX.Element {
   const around = Density();
   const density = (): DensityName =>
     props.when === false ? around() : "compact";
@@ -18,6 +21,6 @@ export function Compact(props: { when?: boolean; children?: JSX.Element }) {
 }
 
 /** Back to regular inside a compact part, for what opens over the whole app from it (a dialog). */
-export function Regular(props: { children?: JSX.Element }) {
+export function Regular(props: { children?: JSX.Element }): JSX.Element {
   return <Density.Provider value={regular}>{props.children}</Density.Provider>;
 }

@@ -8,7 +8,17 @@ import {
   untracked,
   View,
 } from "nsh";
+
+import { EmptyState } from "../../components/empty-state";
+
+import { showToast } from "../../components/toast";
+
+import { uiText } from "../../i18n";
+import { countScopedArtifacts } from "../../services/artifacts";
+import { useHost } from "../../services/host";
 import {
+  Field,
+  StatusDot,
   Button,
   colors,
   focusRing,
@@ -16,24 +26,18 @@ import {
   Icon,
   Label,
   row,
-} from "../../components";
-import { EmptyState } from "../../components/empty-state";
-import { chosenFade, hoverFade } from "../../components/motion";
-import { showToast } from "../../components/toast";
-import {
+  chosenFade,
+  hoverFade,
   border,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { countScopedArtifacts } from "../../services/artifacts";
-import { useHost } from "../../services/host";
-import { Field, StatusDot } from "../../ui";
+  hint,
+} from "../../ui";
 import { createRovingFocus } from "../../ui/behaviors";
-import { hint } from "../../ui/tooltip";
+
 import type { CenterOpenActions } from "./center-tabs-state";
 import { ArtifactListPanel } from "../artifacts/artifact-list-panel";
 import { ChangesPane } from "./workspace-changes";
@@ -72,15 +76,16 @@ export function WorkspacePanel(props: {
   /** Suppresses the inner Artifacts tab when an outer panel (e.g. ConversationPanel) already hosts one. */
   hideArtifacts?: boolean | undefined;
   onDraft?: (() => void) | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const state = createWorkspaceState(props.target, props.repos ?? []);
-  const canArtifacts = () => !props.hideArtifacts && host.can("artifacts.list");
-  const canCheck = () =>
+  const canArtifacts = (): boolean =>
+    props.hideArtifacts !== true && host.can("artifacts.list");
+  const canCheck = (): boolean =>
     host.can("taskWorkspace.pullRequestDetails") &&
     state.status()?.isGit !== false &&
-    !!state.status()?.branch;
+    (state.status()?.branch ?? "") !== "";
   const artifactCount = computed(() =>
     countScopedArtifacts(host, {
       taskId: props.target.taskId,
@@ -92,8 +97,9 @@ export function WorkspacePanel(props: {
     if (
       (activeTab() === "artifacts" && !canArtifacts()) ||
       (activeTab() === "checks" && !canCheck())
-    )
+    ) {
       activeTab.set("files");
+    }
   });
   const checks = createWorkspaceChecks(
     props.target,
@@ -111,11 +117,15 @@ export function WorkspacePanel(props: {
   ];
   effect(() => {
     const resolved = state.status()?.path;
-    if (resolved) props.center?.onRootPath?.(props.target, resolved);
+    if (resolved !== undefined && resolved !== "") {
+      props.center?.onRootPath?.(props.target, resolved);
+    }
   });
   effect(() => {
     const file = props.pending();
-    if (!file || !state.status()) return;
+    if (!file || !state.status()) {
+      return;
+    }
     const sections = state.sections();
     const match = inWorkspace(
       file,
@@ -123,7 +133,11 @@ export function WorkspacePanel(props: {
     );
     const repo = match && sections[match.index];
     const id = repo?.repo.target.directoryId ?? repo?.repo.target.projectId;
-    if (id && id !== (props.target.directoryId ?? props.target.projectId)) {
+    if (
+      id !== undefined &&
+      id !== "" &&
+      id !== (props.target.directoryId ?? props.target.projectId)
+    ) {
       // The panel for that checkout will take the request once it has read its own status.
       props.select(id);
       return;
@@ -136,11 +150,13 @@ export function WorkspacePanel(props: {
       });
       return;
     }
-    untracked(() => state.openReference(match.path, file.line));
+    untracked(() => {
+      state.openReference(match.path, file.line);
+    });
   });
 
   /** Compact icon tab switcher at the top of the panel. */
-  function TabBar() {
+  function TabBar(): JSX.Element {
     const roving = createRovingFocus<WorkspacePanelTab>({
       orientation: "horizontal",
       activeId: () => activeTab(),
@@ -169,13 +185,13 @@ export function WorkspacePanel(props: {
         >
           <Each of={allTabs()} key={(one) => one.value}>
             {(one) => {
-              const active = () => activeTab() === one().value;
-              const label = () => uiText(one().label);
-              const count = () =>
+              const active = (): boolean => activeTab() === one().value;
+              const label = (): string => uiText(one().label);
+              const count = (): number =>
                 one().value === "artifacts" ? artifactCount() : 0;
-              const blocked = () =>
+              const blocked = (): boolean =>
                 one().value === "checks" && checks.blocked();
-              const tip = () =>
+              const tip = (): string =>
                 blocked()
                   ? uiText("workspaceChecksAttention")
                   : count() > 0
@@ -183,14 +199,18 @@ export function WorkspacePanel(props: {
                     : label();
               return (
                 <View
-                  ref={(node) => roving.register(one().value, node)}
+                  ref={(node) => {
+                    roving.register(one().value, node);
+                  }}
                   testID={`workspace-tab-${one().value}`}
                   role="tab"
                   focusable={roving.isTabStop(one().value)}
                   accessibilityLabel={blocked() ? tip() : label()}
                   accessibilityState={{ selected: active() }}
                   tooltip={hint(tip(), c)}
-                  onPress={() => activeTab.set(one().value)}
+                  onPress={() => {
+                    activeTab.set(one().value);
+                  }}
                   hoverStyle={
                     active() ? undefined : { backgroundColor: c().selectedSoft }
                   }
@@ -257,17 +277,20 @@ export function WorkspacePanel(props: {
    * The commit, at the panel's bottom: a line for its message, and the button once there is one.
    * Offered where the workspace is a repository with something in it to commit.
    */
-  function CommitLine() {
-    const offline = () => host.state().status !== "open";
+  function CommitLine(): JSX.Element {
+    const offline = (): boolean => host.state().status !== "open";
     const commitRepo = (): string | undefined => {
-      if (!state.many()) return;
+      if (!state.many()) {
+        return undefined;
+      }
       const title = props.repoTitle;
-      return title &&
+      return title !== undefined &&
+        title !== "" &&
         props.repos?.filter((repo) => repo.label === title).length === 1
         ? title
         : state.status()?.path;
     };
-    const filtered = () =>
+    const filtered = (): boolean =>
       !state.many() &&
       activeTab() === "changes" &&
       isFilteringChanges(state.changesFilter());
@@ -326,7 +349,8 @@ export function WorkspacePanel(props: {
     );
   }
 
-  const canOpenCenter = () => props.center && host.can("taskWorkspace.file");
+  const canOpenCenter = (): boolean | undefined =>
+    props.center && host.can("taskWorkspace.file");
   const openFile = (path: string, line?: number, column?: number): void =>
     props.center?.openFile({
       target: props.target,
@@ -338,7 +362,7 @@ export function WorkspacePanel(props: {
     });
 
   /** The workspace tabs and the file opened over them. */
-  function Body() {
+  function Body(): JSX.Element {
     return (
       <View style={{ ...grow, minHeight: 0 }}>
         <If when={state.listShown()}>
@@ -347,7 +371,9 @@ export function WorkspacePanel(props: {
             <View style={{ paddingHorizontal: space[8], flexShrink: 0 }}>
               <FailureLine
                 text={workspaceProblem(state.failure())}
-                retry={() => state.refresh()}
+                retry={() => {
+                  void state.refresh();
+                }}
               />
             </View>
           </If>
@@ -366,11 +392,13 @@ export function WorkspacePanel(props: {
                       label={uiText("workspaceResume", { path: path() })}
                       tone="plain"
                       size={control.md}
-                      onPress={() =>
-                        canOpenCenter()
-                          ? openFile(path())
-                          : void state.edit(path(), 1)
-                      }
+                      onPress={() => {
+                        if (canOpenCenter() === true) {
+                          openFile(path());
+                        } else {
+                          void state.edit(path(), 1);
+                        }
+                      }}
                     />
                   )}
                 </Each>
@@ -382,8 +410,8 @@ export function WorkspacePanel(props: {
           <ChangesPane
             state={state}
             onOpenCenter={
-              canOpenCenter()
-                ? (change) =>
+              canOpenCenter() === true
+                ? (change): void =>
                     props.center?.openFile({
                       target: change.target,
                       path: change.path,
@@ -402,8 +430,8 @@ export function WorkspacePanel(props: {
                 : undefined
             }
             onOpenAllCenter={
-              canOpenCenter()
-                ? ({ section, committed, filter }) =>
+              canOpenCenter() === true
+                ? ({ section, committed, filter }): void =>
                     props.center?.openChanges({
                       target: section.repo.target,
                       filter,
@@ -432,7 +460,7 @@ export function WorkspacePanel(props: {
             state={state}
             repoTitle={props.repoPicker ? undefined : props.repoTitle}
             repoPath={state.activeStatus()?.path ?? state.status()?.path}
-            onOpenCenter={canOpenCenter() ? openFile : undefined}
+            onOpenCenter={canOpenCenter() === true ? openFile : undefined}
           />
         </If>
         <If when={state.listShown() && activeTab() === "artifacts"}>
@@ -462,10 +490,12 @@ export function WorkspacePanel(props: {
           <OpenedFile
             state={state}
             onOpenCenter={
-              canOpenCenter()
-                ? () => {
+              canOpenCenter() === true
+                ? (): void => {
                     const at = state.opened();
-                    if (!at) return;
+                    if (!at) {
+                      return;
+                    }
                     props.center?.openFile({
                       target: state.openedTarget(),
                       path: at.path,
@@ -494,7 +524,8 @@ export function WorkspacePanel(props: {
       style={{
         ...grow,
         minWidth: 0,
-        backgroundColor: props.transparent ? "transparent" : c().surface,
+        backgroundColor:
+          props.transparent === true ? "transparent" : c().surface,
       }}
     >
       <If when={state.status() === undefined}>
@@ -506,7 +537,8 @@ export function WorkspacePanel(props: {
             title:
               codeOf(state.failure()) === "no_workspace"
                 ? uiText(
-                    props.target.taskId
+                    props.target.taskId !== undefined &&
+                      props.target.taskId !== ""
                       ? "workspaceUnavailable"
                       : "workspaceBind",
                   )

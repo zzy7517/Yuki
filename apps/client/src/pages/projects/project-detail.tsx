@@ -1,17 +1,28 @@
 import { ProjectDirectories } from "./directories";
 import { GitMachinesSection, GitReposSection } from "./git-project-sections";
-import type {
-  BoardTaskStatus,
-  ConversationSummary,
-  ProjectView,
-  RustAccelerationMode,
-  RustAccelerationResults,
-  RustHostStatusView,
-} from "@yuki/client-contracts";
-import type { Layout } from "../../components";
-import { MAX_PROJECT_DESCRIPTION, TASK_STATUSES } from "@yuki/client-contracts";
-import { cleanup, effect, signal, View } from "nsh";
 import {
+  type BoardTaskStatus,
+  type ConversationSummary,
+  type ProjectView,
+  type RustAccelerationMode,
+  type RustAccelerationResults,
+  type RustHostStatusView,
+  MAX_PROJECT_DESCRIPTION,
+  TASK_STATUSES,
+  type SshHostView,
+  type BoardTaskView,
+} from "@yuki/client-contracts";
+import { RailSection } from "../../components";
+
+import { cleanup, effect, signal, View, type JSX } from "nsh";
+
+import {
+  Callout,
+  ConfirmDialog,
+  FieldDialog,
+  Selectable,
+  Tabs,
+  type Layout,
   ActionItem,
   ActionMenu,
   Button,
@@ -22,19 +33,8 @@ import {
   Header,
   Icon,
   Label,
-  RailSection,
   row,
   SmoothScroll,
-} from "../../components";
-import {
-  Callout,
-  ConfirmDialog,
-  FieldDialog,
-  Selectable,
-  Tabs,
-} from "../../ui";
-import { showToast } from "../../components/toast";
-import {
   border,
   control,
   icon,
@@ -42,7 +42,10 @@ import {
   radius,
   space,
   weight,
-} from "../../components/tokens";
+  ToggleSwitch,
+} from "../../ui";
+import { showToast } from "../../components/toast";
+
 import { uiText } from "../../i18n";
 import { groupInProject, taskInProject } from "../../services/bindings";
 import { useFeatures } from "../../services/features";
@@ -54,7 +57,7 @@ import { TaskWorkspace } from "../tasks/task-workspace";
 import { projectFailure, type ProjectFailure } from "./project-failure";
 import { ProjectSkills } from "./project-skills";
 import { LayerPanel } from "../settings/layerfs-panel";
-import { ToggleSwitch } from "../../ui/selection-controls";
+
 import { CollaborationList } from "../chat/agent-request";
 import { ArtifactListPanel } from "../artifacts/artifact-list-panel";
 import { ArtifactViewer } from "../chat/center-artifact-tab";
@@ -63,6 +66,7 @@ import {
   singleLeader,
   projectContacts,
   projectHistory,
+  type ProjectContact,
 } from "../../services/project-chats";
 import { problemText } from "../../services/problem-text";
 
@@ -85,14 +89,16 @@ const propertyWidth = 64;
 const propertyHeight = 32;
 /** The Leader picker's width in the rail. */
 
-const activityOf = (project: ProjectView) =>
+const activityOf = (project: ProjectView): number =>
   project.lastActivityAt ?? project.updatedAt;
 
-function ShareReportsToggle(props: { project: ProjectView }) {
+function ShareReportsToggle(props: { project: ProjectView }): JSX.Element {
   const host = useHost();
   const saving = signal(false);
-  async function save(checked: boolean) {
-    if (saving() || props.project.archived) return;
+  async function save(checked: boolean): Promise<void> {
+    if (saving() || props.project.archived) {
+      return;
+    }
     const projectId = props.project.id;
     const patch = { shareReports: checked };
     saving.set(true);
@@ -163,17 +169,19 @@ export function ProjectDetail(props: {
   /** A topic made in this project, from its page. */
   onNewTopic: (projectId: string) => void;
   onOpenContact?: (projectId: string, agentId: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const features = useFeatures();
-  const phone = () => props.layout === "phone";
-  const isGitProject = () => project().mode === "git";
+  const phone = (): boolean => props.layout === "phone";
+  const isGitProject = (): boolean => project().mode === "git";
   const converting = signal(false);
   const convertOpen = signal(false);
-  const convertError = signal<string | undefined>(undefined);
-  async function convertToGit() {
-    if (converting()) return;
+  const convertError = signal<string | undefined>();
+  async function convertToGit(): Promise<void> {
+    if (converting()) {
+      return;
+    }
     converting.set(true);
     convertError.set(undefined);
     try {
@@ -190,13 +198,15 @@ export function ProjectDetail(props: {
   }
   /** Optional Rust cross-worktree build acceleration override for this project. */
   const savingRust = signal(false);
-  const rustHostLocal = signal<RustHostStatusView | undefined>(undefined);
-  const rustSupported = () =>
+  const rustHostLocal = signal<RustHostStatusView | undefined>();
+  const rustSupported = (): boolean =>
     !isGitProject() && host.can("rustAcceleration.status");
   follow(() => (rustSupported() ? "rustAcceleration" : undefined));
   const rustHost = (): RustHostStatusView | undefined => {
     const machineId = project().machineId;
-    if (!machineId) return undefined;
+    if (machineId === null || machineId === "") {
+      return undefined;
+    }
     const hosts = host.section<Record<string, RustHostStatusView>>(
       "rustAcceleration",
       "hosts",
@@ -209,7 +219,9 @@ export function ProjectDetail(props: {
   });
   effect(() => {
     const machineId = project().machineId;
-    if (!rustSupported() || !machineId) return;
+    if (!rustSupported() || machineId === null || machineId === "") {
+      return;
+    }
     let current = true;
     cleanup(() => {
       current = false;
@@ -221,7 +233,9 @@ export function ProjectDetail(props: {
       })
       .then(
         (result) => {
-          if (current && projectAlive) rustHostLocal.set(result.host);
+          if (current && projectAlive) {
+            rustHostLocal.set(result.host);
+          }
         },
         () => undefined,
       );
@@ -262,7 +276,7 @@ export function ProjectDetail(props: {
         tone: "muted",
       };
     }
-    if (!status.probe?.supported) {
+    if (status.probe?.supported !== true) {
       return {
         text: uiText("projectRustAccelEffectiveUnsupported"),
         tone: "warning",
@@ -274,7 +288,11 @@ export function ProjectDetail(props: {
         tone: "muted",
       };
     }
-    if (!status.probe.installed || !status.probe.activeVersion) {
+    if (
+      !status.probe.installed ||
+      status.probe.activeVersion === null ||
+      status.probe.activeVersion === ""
+    ) {
       return {
         text: uiText("projectRustAccelEffectiveNotInstalled"),
         tone: "warning",
@@ -287,65 +305,74 @@ export function ProjectDetail(props: {
       tone: "green",
     };
   };
-  function setRustAcceleration(rustAcceleration: RustAccelerationMode) {
+  async function setRustAcceleration(
+    rustAcceleration: RustAccelerationMode,
+  ): Promise<void> {
     const id = project().id;
-    if (savingRust() || rustAcceleration === rustMode()) return;
+    if (savingRust() || rustAcceleration === rustMode()) {
+      return;
+    }
     savingRust.set(true);
-    void host
-      .optimistic(id, { rustAcceleration }, () =>
-        host.call("projects", "update", { projectId: id, rustAcceleration }),
-      )
-      .catch((problem: unknown) => {
-        showToast({
-          title: uiText("saveFailed"),
-          body: problemText(problem, host.names),
-          tone: "red",
+    try {
+      await host.optimistic(id, { rustAcceleration }, async () => {
+        await host.call("projects", "update", {
+          projectId: id,
+          rustAcceleration,
         });
-      })
-      .finally(() => savingRust.set(false));
+      });
+    } catch (error) {
+      showToast({
+        title: uiText("saveFailed"),
+        body: problemText(error, host.names),
+        tone: "red",
+      });
+    } finally {
+      savingRust.set(false);
+    }
   }
   /** The SSH host the project is on, when it is not on this machine. */
   const sshHosts = useSshHosts();
-  const remote = () =>
-    props.project.machineId
+  const remote = (): SshHostView | undefined =>
+    props.project.machineId !== null && props.project.machineId !== ""
       ? sshHostOf(sshHosts(), props.project.machineId)
       : undefined;
   const link = () =>
-    props.project.machineId
+    props.project.machineId !== null && props.project.machineId !== ""
       ? machineLinkOf(sshHosts(), props.project.machineId)
       : undefined;
   /**
    * A host that keeps connections puts its program on the SSH host: groups and tasks run there
    * too, and what the project's description says is read by the agents that take its tasks.
    */
-  const runsThere = () => !remote() || host.can("sshHosts.connect");
+  const runsThere = (): boolean => !remote() || host.can("sshHosts.connect");
   /** An SSH host this host cannot run anything on: said as it is, not as if one did. */
-  const remoteIdle = () => Boolean(remote()) && !runsThere();
+  const remoteIdle = (): boolean => Boolean(remote()) && !runsThere();
   /** Whether groups can be made at all: the host has the op, and the machine can run them. */
-  const hasDirectory = () =>
+  const hasDirectory = (): boolean =>
     isGitProject()
       ? (props.project.checkouts?.length ?? 0) > 0
       : props.project.directories?.length !== 0;
-  const withGroups = () =>
+  const withGroups = (): boolean =>
     hasDirectory() && host.can("conversations.create") && runsThere();
-  const hasArtifacts = () => host.can("artifacts.list");
+  const hasArtifacts = (): boolean => host.can("artifacts.list");
   const tab = signal<"overview" | "tasks" | "groups" | "artifacts">(
     props.layout === "phone" ? "overview" : "tasks",
   );
-  const openedArtifactId = signal<string | undefined>(undefined);
+  const openedArtifactId = signal<string | undefined>();
   /** The rail stands beside the tasks instead of a tab of its own, so a wide page has no
    * Overview tab; a phone, which has no room for the rail, keeps it as one. */
-  const railBeside = () => props.layout !== "phone";
+  const railBeside = (): boolean => props.layout !== "phone";
   const dialog = signal<"" | "rename" | "remove" | "delete">("");
   /** The rail's sections that are folded away; one not named here is open. */
   const folded = signal<string[]>([]);
-  const fold = (key: string) =>
+  const fold = (key: string): void => {
     folded.set(
       folded().includes(key)
         ? folded().filter((one) => one !== key)
         : [...folded(), key],
     );
-  const isFolded = (key: string) => folded().includes(key);
+  };
+  const isFolded = (key: string): boolean => folded().includes(key);
   follow(() => "projects");
   follow(() => (host.can("collaboration.list") ? "collaboration" : undefined));
   // The overview counts the board, and the other tab is it; the groups tab counts the groups.
@@ -356,7 +383,7 @@ export function ProjectDetail(props: {
     withGroups() && host.archiveCounts() ? "archivedConversations" : undefined,
   );
   /** The groups that work in this project, in any position, the one that changed last first. */
-  const groups = () =>
+  const groups = (): ConversationSummary[] =>
     host
       .conversations()
       .filter((one) => groupInProject(one, props.project.id))
@@ -365,55 +392,69 @@ export function ProjectDetail(props: {
           Number(a.archived) - Number(b.archived) ||
           (b.lastMessageAt ?? b.updatedAt) - (a.lastMessageAt ?? a.updatedAt),
       );
-  const project = () => props.project;
+  const project = (): ProjectView => props.project;
   /** Count a task once under the project that owns it, regardless of its directories. */
-  const tasks = () =>
+  const tasks = (): BoardTaskView[] =>
     features.tasks()
       ? host
           .tasks()
           .filter(
-            (task) => taskInProject(task, project().id) && !task.archivedAt,
+            (task) =>
+              taskInProject(task, project().id) &&
+              (task.archivedAt === undefined ||
+                task.archivedAt === null ||
+                (task.archivedAt ?? 0) === 0),
           )
       : [];
   /**
    * How many of its tasks are on the board, counted as the host counts them (neither archived
    * nor cancelled): the host's count, else the list's. The tiles count the same tasks.
    */
-  const onTheBoard = () =>
+  const onTheBoard = (): BoardTaskView[] =>
     tasks().filter((task) => task.status !== "cancelled");
-  const onBoard = () => project().tasks?.total ?? onTheBoard().length;
+  const onBoard = (): number => project().tasks?.total ?? onTheBoard().length;
   const counts = () =>
     TASK_STATUSES.map((status) => ({
       status,
       count: onTheBoard().filter((task) => task.status === status).length,
     })).filter((entry) => entry.count > 0 || counted.includes(entry.status));
   /** The tabs: back to the Overview, the task open in the other one goes with it. */
-  const changeTab = (value: "overview" | "tasks" | "groups" | "artifacts") => {
-    if (value !== "tasks") props.onLeaveTasks();
-    if (value !== "artifacts") openedArtifactId.set(undefined);
+  const changeTab = (
+    value: "overview" | "tasks" | "groups" | "artifacts",
+  ): void => {
+    if (value !== "tasks") {
+      props.onLeaveTasks();
+    }
+    if (value !== "artifacts") {
+      openedArtifactId.set(undefined);
+    }
     tab.set(value);
   };
   /** Off the page, to the list: the task open in it closes, and the related ones under it. */
-  const leave = () => {
+  const leave = (): void => {
     props.onLeaveTasks();
     props.onBack();
   };
 
   /* ---------------------------------------------------------------- what can be changed */
-  const saved = () => project().description ?? "";
+  const saved = (): string => project().description ?? "";
   const draft = signal(saved());
   const saving = signal(false);
   /** Why the description was refused: said under it, where it was written. */
-  const draftFailure = signal<ProjectFailure | undefined>(undefined);
+  const draftFailure = signal<ProjectFailure | undefined>();
   /** Why anything else on the page was refused: in the dialog that asked, or else under the header. */
-  const failure = signal<ProjectFailure | undefined>(undefined);
-  const dirty = () => draft() !== saved();
+  const failure = signal<ProjectFailure | undefined>();
+  const dirty = (): boolean => draft() !== saved();
   // What is not being written follows what is saved, as another change of it comes in.
   effect(() => {
-    if (!dirty()) draft.set(saved());
+    if (!dirty()) {
+      draft.set(saved());
+    }
   });
-  async function saveDescription() {
-    if (!dirty() || saving()) return;
+  async function saveDescription(): Promise<void> {
+    if (!dirty() || saving()) {
+      return;
+    }
     saving.set(true);
     draftFailure.set(undefined);
     try {
@@ -433,10 +474,12 @@ export function ProjectDetail(props: {
   /** The name as the dialog has it, until it is saved. */
   const renamed = signal("");
   const renaming = signal(false);
-  const nameValid = () =>
+  const nameValid = (): boolean =>
     renamed().trim() !== "" && renamed().trim() !== project().name;
-  async function rename() {
-    if (!nameValid() || renaming()) return;
+  async function rename(): Promise<void> {
+    if (!nameValid() || renaming()) {
+      return;
+    }
     renaming.set(true);
     failure.set(undefined);
     try {
@@ -451,13 +494,13 @@ export function ProjectDetail(props: {
       renaming.set(false);
     }
   }
-  const askRename = () => {
+  const askRename = (): void => {
     renamed.set(project().name);
     failure.set(undefined);
     dialog.set("rename");
   };
   const removing = signal(false);
-  async function archive(archived: boolean) {
+  async function archive(archived: boolean): Promise<void> {
     removing.set(true);
     failure.set(undefined);
     try {
@@ -467,14 +510,16 @@ export function ProjectDetail(props: {
       });
       dialog.set("");
       // Taken out of the list: back to it, where it is under what was put away.
-      if (archived) leave();
+      if (archived) {
+        leave();
+      }
     } catch (problem) {
       failure.set(projectFailure(problem));
     } finally {
       removing.set(false);
     }
   }
-  async function deleteProject() {
+  async function deleteProject(): Promise<void> {
     removing.set(true);
     failure.set(undefined);
     try {
@@ -489,10 +534,11 @@ export function ProjectDetail(props: {
     }
   }
   /** A failure no dialog asks about (a restoration): said under the header, until it is put away. */
-  const notice = () => (dialog() === "" ? failure() : undefined);
+  const notice = (): ProjectFailure | undefined =>
+    dialog() === "" ? failure() : undefined;
 
   /** Which of the page's parts is shown: the tab, when that tab is one this page has. */
-  const shown = () =>
+  const shown = (): "artifacts" | "tasks" | "overview" | "groups" =>
     props.taskId && features.tasks()
       ? "tasks"
       : tab() === "tasks" && !features.tasks()
@@ -536,7 +582,7 @@ export function ProjectDetail(props: {
       : []),
   ];
   /** Its tasks' progress, as the rail draws it: a thin bar and the count. */
-  const progressBar = (height: number) => {
+  const progressBar = (height: number): JSX.Element => {
     const total = onBoard();
     const done = project().tasks?.done ?? 0;
     const percent = total === 0 ? 0 : Math.round((100 * done) / total);
@@ -566,7 +612,7 @@ export function ProjectDetail(props: {
    * What the project is: what the agents are told of it, how its tasks stand, where it is and
    * what it is — the sections of the rail beside the tasks, and a phone's Overview tab.
    */
-  const overview = (rail: boolean) => (
+  const overview = (rail: boolean): JSX.Element => (
     <SmoothScroll style={grow} scrollbar={false}>
       <View
         style={{
@@ -584,21 +630,27 @@ export function ProjectDetail(props: {
             project={project()}
             phone={phone()}
             folded={isFolded("repos")}
-            onToggle={() => fold("repos")}
+            onToggle={() => {
+              fold("repos");
+            }}
           />
           <GitMachinesSection
             project={project()}
             phone={phone()}
             folded={isFolded("machines")}
-            onToggle={() => fold("machines")}
-            onTask={props.taskId ? props.onRelatedTask : props.onOpenTask}
+            onToggle={() => {
+              fold("machines");
+            }}
+            onConversation={props.onOpenConversation}
           />
         </If>
         <If when={host.can("projects.update")}>
           <RailSection
             label={uiText("projectReportsSection")}
             folded={isFolded("reports")}
-            onToggle={() => fold("reports")}
+            onToggle={() => {
+              fold("reports");
+            }}
           >
             <ShareReportsToggle project={project()} />
           </RailSection>
@@ -610,7 +662,7 @@ export function ProjectDetail(props: {
             project().kind === "project" &&
             !project().archived &&
             hasDirectory() &&
-            !!project().machineId &&
+            (project().machineId ?? "") !== "" &&
             (project().git === true ||
               project().directories?.some((d) => d.git === true))
           }
@@ -618,12 +670,13 @@ export function ProjectDetail(props: {
           <RailSection
             label={uiText("layerTitle")}
             folded={isFolded("layerfs")}
-            onToggle={() => fold("layerfs")}
+            onToggle={() => {
+              fold("layerfs");
+            }}
           >
             <LayerPanel
               projectId={project().id}
               phone={phone()}
-              onTask={props.taskId ? props.onRelatedTask : props.onOpenTask}
               onConversation={props.onOpenConversation}
               machineId={project().machineId!}
               machineName={remote()?.name ?? uiText("projectThisMachine")}
@@ -635,7 +688,9 @@ export function ProjectDetail(props: {
           <RailSection
             label={uiText("projectRustAccelSection")}
             folded={isFolded("rustAcceleration")}
-            onToggle={() => fold("rustAcceleration")}
+            onToggle={() => {
+              fold("rustAcceleration");
+            }}
           >
             <View style={{ paddingTop: space[4], gap: space[8] }}>
               <View
@@ -658,17 +713,23 @@ export function ProjectDetail(props: {
                   <ActionItem
                     label={uiText("projectRustAccelInherit")}
                     checked={rustMode() === "inherit"}
-                    onSelect={() => setRustAcceleration("inherit")}
+                    onSelect={() => {
+                      void setRustAcceleration("inherit");
+                    }}
                   />
                   <ActionItem
                     label={uiText("projectRustAccelEnabled")}
                     checked={rustMode() === "enabled"}
-                    onSelect={() => setRustAcceleration("enabled")}
+                    onSelect={() => {
+                      void setRustAcceleration("enabled");
+                    }}
                   />
                   <ActionItem
                     label={uiText("projectRustAccelDisabled")}
                     checked={rustMode() === "disabled"}
-                    onSelect={() => setRustAcceleration("disabled")}
+                    onSelect={() => {
+                      void setRustAcceleration("disabled");
+                    }}
                   />
                 </ActionMenu>
               </View>
@@ -701,7 +762,9 @@ export function ProjectDetail(props: {
                 : "projectResources",
             )}
             folded={isFolded("resources")}
-            onToggle={() => fold("resources")}
+            onToggle={() => {
+              fold("resources");
+            }}
           >
             <If
               when={host.can("projects.addDirectory")}
@@ -734,7 +797,9 @@ export function ProjectDetail(props: {
           <RailSection
             label={uiText("collaboration")}
             folded={isFolded("collaboration")}
-            onToggle={() => fold("collaboration")}
+            onToggle={() => {
+              fold("collaboration");
+            }}
           >
             <CollaborationList projectId={project().id} layout={props.layout} />
           </RailSection>
@@ -744,7 +809,9 @@ export function ProjectDetail(props: {
           <RailSection
             label={uiText("projectProgressSection")}
             folded={isFolded("progress")}
-            onToggle={() => fold("progress")}
+            onToggle={() => {
+              fold("progress");
+            }}
           >
             <View style={{ gap: space[8], paddingTop: space[4] }}>
               {progressBar(space[8])}
@@ -768,7 +835,9 @@ export function ProjectDetail(props: {
                   size={control.sm}
                   labelTone="muted"
                   hoverTone="ink"
-                  onPress={() => changeTab("tasks")}
+                  onPress={() => {
+                    changeTab("tasks");
+                  }}
                 />
               </View>
               <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
@@ -777,7 +846,9 @@ export function ProjectDetail(props: {
                     <StatusTile
                       status={entry().status}
                       count={entry().count}
-                      onPress={() => changeTab("tasks")}
+                      onPress={() => {
+                        changeTab("tasks");
+                      }}
                     />
                   )}
                 </Each>
@@ -797,7 +868,9 @@ export function ProjectDetail(props: {
         <RailSection
           label={uiText("projectDescriptionLabel")}
           folded={isFolded("description")}
-          onToggle={() => fold("description")}
+          onToggle={() => {
+            fold("description");
+          }}
         >
           <View style={{ gap: space[8], paddingTop: space[4] }}>
             <Label variant="caption" tone="muted">
@@ -873,7 +946,9 @@ export function ProjectDetail(props: {
             project={project()}
             phone={phone()}
             folded={isFolded("skills")}
-            onToggle={() => fold("skills")}
+            onToggle={() => {
+              fold("skills");
+            }}
           />
         </If>
 
@@ -881,7 +956,9 @@ export function ProjectDetail(props: {
         <RailSection
           label={uiText("projectProperties")}
           folded={isFolded("properties")}
-          onToggle={() => fold("properties")}
+          onToggle={() => {
+            fold("properties");
+          }}
         >
           <If when={isGitProject() || hasDirectory()}>
             <PropertyRow
@@ -941,7 +1018,9 @@ export function ProjectDetail(props: {
             busy={converting()}
             error={convertError()}
             onConfirm={() => void convertToGit()}
-            onClose={() => convertOpen.set(false)}
+            onClose={() => {
+              convertOpen.set(false);
+            }}
           />
         </If>
       </View>
@@ -974,7 +1053,9 @@ export function ProjectDetail(props: {
               else={
                 <ActionItem
                   label={uiText("projectRemove")}
-                  onSelect={() => dialog.set("remove")}
+                  onSelect={() => {
+                    dialog.set("remove");
+                  }}
                 />
               }
             >
@@ -1022,7 +1103,9 @@ export function ProjectDetail(props: {
                   size={control.sm}
                   labelTone="muted"
                   hoverTone="ink"
-                  onPress={() => failure.set(undefined)}
+                  onPress={() => {
+                    failure.set(undefined);
+                  }}
                 />
               }
             />
@@ -1098,17 +1181,21 @@ export function ProjectDetail(props: {
                       else={
                         <ArtifactListPanel
                           projectId={project().id}
-                          onOpen={(input) =>
-                            openedArtifactId.set(input.artifactId)
-                          }
+                          onOpen={(input) => {
+                            openedArtifactId.set(input.artifactId);
+                          }}
                         />
                       }
                     >
                       {(artId) => (
                         <ArtifactViewer
                           artifactId={artId()}
-                          onBack={() => openedArtifactId.set(undefined)}
-                          onDeleted={() => openedArtifactId.set(undefined)}
+                          onBack={() => {
+                            openedArtifactId.set(undefined);
+                          }}
+                          onDeleted={() => {
+                            openedArtifactId.set(undefined);
+                          }}
                         />
                       )}
                     </If>
@@ -1121,7 +1208,9 @@ export function ProjectDetail(props: {
                   project={project()}
                   onOpenContact={props.onOpenContact}
                   onOpen={props.onOpenConversation}
-                  onNewGroup={() => props.onNewTopic(project().id)}
+                  onNewGroup={() => {
+                    props.onNewTopic(project().id);
+                  }}
                 />
               </If>
             }
@@ -1206,7 +1295,7 @@ export function ProjectDetail(props: {
 }
 
 /** A refusal as a line, with what the machine said under it. */
-function CalloutLine(props: { failure: ProjectFailure }) {
+function CalloutLine(props: { failure: ProjectFailure }): JSX.Element {
   return (
     <Callout
       tone="danger"
@@ -1218,7 +1307,7 @@ function CalloutLine(props: { failure: ProjectFailure }) {
 }
 
 /** What a section says it is: its name at one width, muted, then its value. */
-function PropertyRow(props: { label: string; value: string }) {
+function PropertyRow(props: { label: string; value: string }): JSX.Element {
   return (
     <View
       style={{
@@ -1253,11 +1342,11 @@ function ProjectGroups(props: {
   groups: ConversationSummary[];
   onOpen: (id: string) => void;
   onNewGroup: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const host = useHost();
-  const direct = () => hasProjectChats(host);
-  const available = () =>
+  const direct = (): boolean => hasProjectChats(host);
+  const available = (): ProjectContact[] =>
     projectContacts(host, props.project, props.groups).filter(
       (person) => !person.chat,
     );
@@ -1308,7 +1397,9 @@ function ProjectGroups(props: {
               accessibilityLabel={one().name}
               accessibilityDescription={one().preview}
               accessibilityState={{ disabled: one().archived }}
-              onPress={() => props.onOpen(one().id)}
+              onPress={() => {
+                props.onOpen(one().id);
+              }}
               hoverStyle={{ backgroundColor: c().selected }}
               focusVisibleStyle={focusRing(c(), "inset")}
               style={{
@@ -1336,7 +1427,7 @@ function ProjectGroups(props: {
               <Label variant="caption" tone="muted" lines={1}>
                 {projectHistory(host, one())
                   ? uiText("projectHistory")
-                  : one().isMain
+                  : one().isMain === true
                     ? uiText("mainChat")
                     : // Who took part in a topic is history, not a count of
                       // members; an older host's chats have members.
@@ -1362,9 +1453,9 @@ function StatusTile(props: {
   status: BoardTaskStatus;
   count: number;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const empty = () => props.count === 0;
+  const empty = (): boolean => props.count === 0;
   return (
     <View
       role="button"

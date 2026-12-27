@@ -1,6 +1,11 @@
+import {
+  ActionItem,
+  ActionMenu,
+  ActionSub,
+  type Layout,
+  Screen,
+} from "../../src/ui";
 import { mount, signal, Text, View, windowSize } from "nsh";
-import { ActionItem, ActionMenu, ActionSub } from "../../src/ui/menu";
-import { type Layout, Screen } from "../../src/ui/theme";
 
 function layoutOf(width: number): Layout {
   return width < 600 ? "phone" : width < 1200 ? "tablet" : "desktop";
@@ -16,7 +21,12 @@ function Fixture() {
         <Text>{`Chose ${chosen()}`}</Text>
         <View style={{ flexDirection: "row", gap: 16 }}>
           <ActionMenu label="Views" sheetTitle="View">
-            <ActionItem label="Rename" onSelect={() => chosen.set("Rename")} />
+            <ActionItem
+              label="Rename"
+              onSelect={() => {
+                chosen.set("Rename");
+              }}
+            />
             <ActionSub id="sort" label="Sort" value={sort}>
               <ActionItem
                 label="Newest"
@@ -36,9 +46,19 @@ function Fixture() {
               />
             </ActionSub>
             <ActionSub id="scope" label="Scope">
-              <ActionItem label="Mine" onSelect={() => chosen.set("Mine")} />
+              <ActionItem
+                label="Mine"
+                onSelect={() => {
+                  chosen.set("Mine");
+                }}
+              />
             </ActionSub>
-            <ActionItem label="Delete" onSelect={() => chosen.set("Delete")} />
+            <ActionItem
+              label="Delete"
+              onSelect={() => {
+                chosen.set("Delete");
+              }}
+            />
           </ActionMenu>
         </View>
       </View>

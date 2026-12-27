@@ -1,3 +1,4 @@
+import { Button, Palette, row } from "../../src/ui";
 import type {
   AgentView,
   BoardTaskView,
@@ -8,7 +9,7 @@ import type {
 } from "@yuki/client-contracts";
 import type { Page } from "../../src/navigation/routes";
 import { colorScheme, mount, signal, View } from "nsh";
-import { Button, palette, Palette, row } from "../../src/components";
+import { palette } from "../../src/components";
 import { createTaskLinks } from "../../src/app/task-links";
 import { DesktopSidebar } from "../../src/navigation/sidebar";
 import { createHost, Host } from "../../src/services/host";
@@ -35,7 +36,7 @@ const agent = (
   avatarSeed: null,
   avatarSeeds: [],
   home: `/home/${id}`,
-  homeProjectId: "home-" + id,
+  homeProjectId: `home-${id}`,
   status: "idle",
   createdAt: 0,
   updatedAt: 0,
@@ -253,7 +254,7 @@ function Fixture() {
   const selected = signal("main-yuki");
   const taskId = signal("");
 
-  const sync = () =>
+  const sync = () => {
     host.state.update((state) => ({
       ...state,
       status: status(),
@@ -279,11 +280,14 @@ function Fixture() {
         tasks: list(work()),
       },
     }));
+  };
   sync();
   host.address.set({ origin: "http://example.invalid" });
   host.call = async <T,>() => undefined as T;
 
-  const emit = (event: TaskOutputEvent) => host.receiveTaskOutput(event);
+  const emit = (event: TaskOutputEvent) => {
+    host.receiveTaskOutput(event);
+  };
   const patchTask = (id: string, patch: Partial<BoardTaskView>) => {
     work.update((items) =>
       items.map((item) => (item.id === id ? { ...item, ...patch } : item)),
@@ -318,15 +322,15 @@ function Fixture() {
           <View style={{ flex: 1, alignItems: "flex-start" }}>
             <Button
               label="219 active r1"
-              onPress={() =>
-                emit({ taskId: "t219", runId: "r219-1", state: "active" })
-              }
+              onPress={() => {
+                emit({ taskId: "t219", runId: "r219-1", state: "active" });
+              }}
             />
             <Button
               label="219 idle r1"
-              onPress={() =>
-                emit({ taskId: "t219", runId: "r219-1", state: "idle" })
-              }
+              onPress={() => {
+                emit({ taskId: "t219", runId: "r219-1", state: "idle" });
+              }}
             />
             <Button
               label="228 early question"
@@ -357,47 +361,49 @@ function Fixture() {
             />
             <Button
               label="219 complete run"
-              onPress={() => patchTask("t219", { runStatus: "completed" })}
+              onPress={() => {
+                patchTask("t219", { runStatus: "completed" });
+              }}
             />
             <Button
               label="219 rerun r2"
-              onPress={() =>
+              onPress={() => {
                 patchTask("t219", {
                   status: "in_progress",
                   runId: "r219-2",
                   runStatus: "running",
-                })
-              }
+                });
+              }}
             />
             <Button
               label="219 active r2"
-              onPress={() =>
-                emit({ taskId: "t219", runId: "r219-2", state: "active" })
-              }
+              onPress={() => {
+                emit({ taskId: "t219", runId: "r219-2", state: "active" });
+              }}
             />
             <Button
               label="219 idle r2"
-              onPress={() =>
-                emit({ taskId: "t219", runId: "r219-2", state: "idle" })
-              }
+              onPress={() => {
+                emit({ taskId: "t219", runId: "r219-2", state: "idle" });
+              }}
             />
             <Button
               label="188 active stale"
-              onPress={() =>
-                emit({ taskId: "t188", runId: "r188-1", state: "active" })
-              }
+              onPress={() => {
+                emit({ taskId: "t188", runId: "r188-1", state: "active" });
+              }}
             />
             <Button
               label="220 active r1"
-              onPress={() =>
-                emit({ taskId: "t220", runId: "r220-1", state: "active" })
-              }
+              onPress={() => {
+                emit({ taskId: "t220", runId: "r220-1", state: "active" });
+              }}
             />
             <Button
               label="220 idle r1"
-              onPress={() =>
-                emit({ taskId: "t220", runId: "r220-1", state: "idle" })
-              }
+              onPress={() => {
+                emit({ taskId: "t220", runId: "r220-1", state: "idle" });
+              }}
             />
             <Button
               label="Disconnect"

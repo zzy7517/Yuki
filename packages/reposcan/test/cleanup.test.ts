@@ -40,8 +40,9 @@ const WHO = ["-c", "user.name=Tests", "-c", "user.email=tests@example.invalid"];
 const dirs: string[] = [];
 
 afterEach(() => {
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 /** A scratch directory, gone after the test. */
@@ -108,7 +109,7 @@ function runnerOf(build: Build, program = "git"): GitRunner {
 const branchesOf = (project: string): string[] =>
   git(project, "branch", "--list", "yuki/*")
     .split("\n")
-    .map((line) => line.replace(/^[*+]?\s*/, "").trim())
+    .map((line) => line.replace(/^[*+]?\s*/u, "").trim())
     .filter((line) => line !== "");
 
 describe("what a worktree holds", () => {
@@ -542,7 +543,9 @@ describe("taking a worktree away", () => {
       ...runner,
       async ask(args, cwd, what) {
         const reply = await runner.ask(args, cwd, what);
-        if (args.includes("status")) writeFileSync(draft, "late\n");
+        if (args.includes("status")) {
+          writeFileSync(draft, "late\n");
+        }
         return reply;
       },
     };
@@ -724,7 +727,7 @@ describe("taking a worktree away", () => {
     expect(failure.message).toBe(
       "Git did not do what the worktree needed. Git's own words are in the SSH host's Details.",
     );
-    expect(failure.said).toMatch(/locked working tree/);
+    expect(failure.said).toMatch(/locked working tree/u);
     expect(existsSync(work)).toBe(true);
   });
 });
@@ -805,10 +808,10 @@ describe("the worktrees no task claims", () => {
     mkdirSync(join(dir, "elsewhere", "task-1"), { recursive: true });
     await expect(
       removeDeadWorktree(root, join(dir, "elsewhere", "task-1")),
-    ).rejects.toThrow(/not a worktree of/);
+    ).rejects.toThrow(/not a worktree of/u);
     await expect(
       removeDeadWorktree(root, join(root, "p1", "notes")),
-    ).rejects.toThrow(/not a worktree of/);
+    ).rejects.toThrow(/not a worktree of/u);
     expect(existsSync(join(dir, "elsewhere", "task-1"))).toBe(true);
     await removeDeadWorktree(root, work);
     expect(existsSync(work)).toBe(false);
@@ -827,9 +830,9 @@ it("preserves a branch with distinct whitespace inside a string", async () => {
     [project, "ab"],
     [work, "a b"],
   ] as const) {
-    writeFileSync(join(where, "data.json"), JSON.stringify({ value }) + "\n");
+    writeFileSync(join(where, "data.json"), `${JSON.stringify({ value })}\n`);
     git(where, "add", "data.json");
-    git(where, "commit", "-qm", "use " + value);
+    git(where, "commit", "-qm", `use ${value}`);
   }
   const input = {
     path: work,

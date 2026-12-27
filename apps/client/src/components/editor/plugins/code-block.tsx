@@ -1,12 +1,14 @@
-import type { DocNode } from "@yuki/client-contracts/composer-doc";
-import type { EditorHandle } from "../editor";
-import type { TextTheme } from "../look";
-import type { TextPlugin } from "../plugin";
+import { colors, row, textFaces, opacity, space } from "../../../ui";
 import {
+  type DocNode,
   lineCount,
   normalizeNewlines,
 } from "@yuki/client-contracts/composer-doc";
-import { Clipboard, keymap, Text, View } from "nsh";
+
+import type { TextTheme } from "../look";
+import type { TextPlugin, EditorHandle } from "../plugin";
+
+import { Clipboard, keymap, Text, View, type JSX } from "nsh";
 import {
   defineExtension,
   insertContent,
@@ -15,15 +17,20 @@ import {
 } from "nsh/base";
 import { uiText } from "../../../i18n";
 import { canHover } from "../../../ui/pointer";
-import { colors, row, textFaces } from "../../theme";
+
 import { showToast } from "../../toast";
-import { opacity, space } from "../../tokens";
+
 import { shortcuts } from "../../../ui/behaviors";
 import { blocksOf } from "../positions";
 import { oneStep } from "../step";
 
 /** A code block longer than this folds when it is pasted in. */
 const FOLD_LINES = 12;
+
+async function copyCode(text: string): Promise<void> {
+  await Clipboard.writeText(text);
+  showToast({ title: uiText("copied") });
+}
 
 interface Box {
   x: number;
@@ -32,11 +39,11 @@ interface Box {
   height: number;
 }
 
-const codeOf = (node: DocNode) =>
+const codeOf = (node: DocNode): string =>
   (node.content ?? []).map((child) => child.text ?? "").join("");
 
 /** The height of a code block's head row: its language, and the keys or Copy. */
-const headHeight = (theme: { face: TextTheme["face"] }) =>
+const headHeight = (theme: { face: TextTheme["face"] }): number =>
   theme.face("caption").line + 8;
 
 /**
@@ -72,8 +79,10 @@ export function codeBlock(): TextPlugin {
         }),
       ],
       paste(action, editor) {
-        if (action.kind !== "code") return false;
-        const text = normalizeNewlines(action.text).replace(/\n+$/, "");
+        if (action.kind !== "code") {
+          return false;
+        }
+        const text = normalizeNewlines(action.text).replace(/\n+$/u, "");
         const session = editor.session;
         const here = session.resolve(session.selection.head ?? 0) as {
           start: number;
@@ -126,7 +135,7 @@ function foldStyles(theme: TextTheme) {
 /** A code block where the text is shown: the editor's box, its language and Copy over the code. */
 /** Over each code block: its language and what the keys do (Copy where it is only shown), and the
  * fold's bar. Placed by the blocks' boxes, in the text's own layer, so it scrolls with them. */
-function CodeBlockChrome(props: { editor: EditorHandle }) {
+function CodeBlockChrome(props: { editor: EditorHandle }): JSX.Element {
   const c = colors();
   const type = textFaces();
   const editor = props.editor;
@@ -143,7 +152,7 @@ function CodeBlockChrome(props: { editor: EditorHandle }) {
       return box ? [{ pos, node, box }] : [];
     });
   };
-  const caption = (value: string, tone: string) => (
+  const caption = (value: string, tone: string): JSX.Element => (
     <Text
       style={{
         fontSize: type("caption").size,
@@ -158,9 +167,12 @@ function CodeBlockChrome(props: { editor: EditorHandle }) {
     <>
       <Each of={blocks()} key={(block) => String(block.pos)}>
         {(block) => {
-          const language = () => String(block().node.attrs?.language ?? "");
-          const folded = () => !!block().node.attrs?.folded;
-          const editable = () => editor.session.isEditable;
+          const language = (): string => {
+            const name = block().node.attrs?.language;
+            return typeof name === "string" ? name : "";
+          };
+          const folded = (): boolean => Boolean(block().node.attrs?.folded);
+          const editable = (): boolean => editor.session.isEditable;
           return (
             <>
               <View
@@ -192,11 +204,9 @@ function CodeBlockChrome(props: { editor: EditorHandle }) {
                   <View
                     role="button"
                     accessibilityLabel={uiText("copyCode")}
-                    onPress={() =>
-                      void Clipboard.writeText(codeOf(block().node)).then(() =>
-                        showToast({ title: uiText("copied") }),
-                      )
-                    }
+                    onPress={() => {
+                      void copyCode(codeOf(block().node));
+                    }}
                     hoverStyle={{ opacity: opacity.muted }}
                     style={{ cursor: "pointer" }}
                   >
@@ -210,11 +220,11 @@ function CodeBlockChrome(props: { editor: EditorHandle }) {
                   accessibilityLabel={uiText("codeShowAll", {
                     count: lineCount(codeOf(block().node)),
                   })}
-                  onPress={() =>
+                  onPress={() => {
                     editor.session.run(
                       oneStep(setNodeAttribute(block().pos, "folded", false)),
-                    )
-                  }
+                    );
+                  }}
                   hoverStyle={{ backgroundColor: c().selected }}
                   style={{
                     ...row,

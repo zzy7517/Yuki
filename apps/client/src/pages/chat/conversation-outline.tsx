@@ -1,9 +1,26 @@
+import {
+  colors,
+  focusRing,
+  Label,
+  SmoothScroll,
+  hoverFade,
+  border,
+  radius,
+  shadow,
+  space,
+  weight,
+} from "../../ui";
 import type { MessageView } from "@yuki/client-contracts";
-import type { ScrollRef } from "nsh";
-import { cleanup, computed, effect, signal, View } from "nsh";
-import { colors, focusRing, Label, SmoothScroll } from "../../components";
-import { hoverFade } from "../../components/motion";
-import { border, radius, shadow, space, weight } from "../../components/tokens";
+import {
+  type ScrollRef,
+  cleanup,
+  computed,
+  effect,
+  signal,
+  View,
+  type JSX,
+} from "nsh";
+
 import { uiText } from "../../i18n";
 import { indexTurns, tickWidth, turnExcerpt, type Turn } from "./turn-index";
 
@@ -21,12 +38,16 @@ export function createConversationOutline() {
   const visible = computed(() => index().visible);
   const active = computed(() => {
     const id = source()?.reading();
-    return id ? (index().byRow.get(id) ?? 0) : index().turns.length - 1;
+    return id !== undefined && id !== ""
+      ? (index().byRow.get(id) ?? 0)
+      : index().turns.length - 1;
   });
   return {
-    connect(transcript: Transcript) {
+    connect(transcript: Transcript): void {
       source.set(transcript);
-      cleanup(() => source.set(undefined));
+      cleanup(() => {
+        source.set(undefined);
+      });
     },
     visible,
     turns: () => index().turns,
@@ -44,7 +65,7 @@ const previewLimit = "75%";
 const previewHeight = 152;
 const tickOpacity = { current: 0.76, resting: 0.32 } as const;
 
-function turnLabel(turn: Turn) {
+function turnLabel(turn: Turn): string {
   return turn.number
     ? uiText("timelineJumpPrompt", { n: turn.number })
     : uiText("timelineJumpReply", { n: 1 });
@@ -52,7 +73,7 @@ function turnLabel(turn: Turn) {
 
 export function ConversationOutline(props: {
   outline: ReturnType<typeof createConversationOutline>;
-}) {
+}): JSX.Element {
   const c = colors();
   const { active, turns, jump } = props.outline;
   const height = signal(0);
@@ -61,32 +82,42 @@ export function ConversationOutline(props: {
   const preview = signal(false);
   const point = computed(() => {
     const id = hovered();
-    return id ? turns().findIndex((turn) => turn.id === id) : -1;
+    return id !== undefined && id !== ""
+      ? turns().findIndex((turn) => turn.id === id)
+      : -1;
   });
   let timer: ReturnType<typeof setTimeout> | undefined;
-  function inspect(id: string) {
+  function inspect(id: string): void {
     hovered.set(id);
-    if (timer !== undefined || preview()) return;
-    timer = setTimeout(() => preview.set(true), previewDelay);
+    if (timer !== undefined || preview()) {
+      return;
+    }
+    timer = setTimeout(() => {
+      preview.set(true);
+    }, previewDelay);
   }
-  function dismiss() {
+  function dismiss(): void {
     clearTimeout(timer);
     timer = undefined;
     hovered.set(undefined);
     preview.set(false);
   }
-  cleanup(() => clearTimeout(timer));
+  cleanup(() => {
+    clearTimeout(timer);
+  });
 
   let scroll: ScrollRef | undefined;
   const content = computed(() => turns().length * pitch);
   const size = computed(() => Math.min(content(), Math.floor(height() / 2)));
-  const top = () => (height() - size()) / 2;
+  const top = (): number => (height() - size()) / 2;
   // The strip scrolls independently. Moving the pointer or scrolling the
   // strip itself must not recenter it under the reader.
   effect(() => {
     const y = active() * pitch;
     const viewport = size();
-    if (!viewport || y < 0) return;
+    if (!viewport || y < 0) {
+      return;
+    }
     const target = Math.max(
       0,
       Math.min(content() - viewport, y - (viewport - pitch) / 2),
@@ -95,7 +126,9 @@ export function ConversationOutline(props: {
   });
   return (
     <View
-      onLayout={({ bounds }) => height.set(bounds.size.height)}
+      onLayout={({ bounds }) => {
+        height.set(bounds.size.height);
+      }}
       style={{
         position: "absolute",
         top: 0,
@@ -121,13 +154,15 @@ export function ConversationOutline(props: {
             scroll = node;
           }}
           scrollbar={false}
-          onScroll={({ offset: next }) => offset.set(next.y)}
+          onScroll={({ offset: next }) => {
+            offset.set(next.y);
+          }}
           style={{ flex: 1 }}
         >
           <Each of={turns()} key={(turn) => turn.id}>
             {(turn, at) => {
-              const selected = () => active() === at();
-              const distance = () =>
+              const selected = (): boolean => active() === at();
+              const distance = (): number =>
                 point() < 0 ? -1 : Math.abs(point() - at());
               return (
                 <View
@@ -135,8 +170,12 @@ export function ConversationOutline(props: {
                   accessibilityLabel={turnLabel(turn())}
                   accessibilityState={{ selected: selected() }}
                   focusVisibleStyle={focusRing(c())}
-                  onMouseEnter={() => inspect(turn().id)}
-                  onFocusIn={() => inspect(turn().id)}
+                  onMouseEnter={() => {
+                    inspect(turn().id);
+                  }}
+                  onFocusIn={() => {
+                    inspect(turn().id);
+                  }}
                   onFocusOut={dismiss}
                   onPress={() => {
                     dismiss();

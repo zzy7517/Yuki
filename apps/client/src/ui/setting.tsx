@@ -1,5 +1,5 @@
-import type { JSX, TextStyle, ViewStyle } from "nsh";
-import { View } from "nsh";
+import { type JSX, type TextStyle, type ViewStyle, View } from "nsh";
+
 import { colors, row, Screen, textFaces, textStyle } from "./theme";
 import { border, control, radius, space, weight } from "./tokens";
 import { Selectable } from "./selectable";
@@ -20,7 +20,7 @@ export function SettingTitle(props: {
   selectableTitle?: boolean;
   /** What the group offers at its title's right end. */
   actions?: JSX.Element;
-}) {
+}): JSX.Element {
   const layout = Screen();
   return (
     <View
@@ -87,7 +87,7 @@ export function SettingGroup(props: {
   /** The card's, for a test. */
   testID?: string;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <>
@@ -129,7 +129,7 @@ export function SettingCell(props: {
   style?: ViewStyle;
   testID?: string;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -165,16 +165,16 @@ export function SettingRow(props: {
   /** The cell's, for a test. */
   testID?: string;
   children: JSX.Element;
-}) {
+}): JSX.Element {
   const layout = Screen();
-  const stacked = () => props.wide === true && layout() === "phone";
-  const textContent = () => (
+  const stacked = (): boolean => props.wide === true && layout() === "phone";
+  const textContent = (): JSX.Element => (
     <>
       <Label>{props.name}</Label>
       <If when={props.error}>
         {(error) => (
           <If
-            when={!props.selectable}
+            when={props.selectable !== true}
             else={
               <Label variant="small" tone="red">
                 {error()}
@@ -189,7 +189,9 @@ export function SettingRow(props: {
           </If>
         )}
       </If>
-      <If when={!props.error && props.hint}>
+      <If
+        when={(props.error === undefined || props.error === "") && props.hint}
+      >
         {(hint) => (
           <Label variant="small" tone="muted">
             {hint()}

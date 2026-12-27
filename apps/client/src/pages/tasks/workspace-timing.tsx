@@ -1,4 +1,4 @@
-import { executorOf } from "@yuki/client-contracts";
+import { executorOf, type BoardTaskView } from "@yuki/client-contracts";
 import {
   computed,
   Image,
@@ -7,8 +7,16 @@ import {
   View,
   type ListRef,
   type TextStyle,
+  type JSX,
 } from "nsh";
+
+import { AgentFace } from "../../components/agent-face";
+import { LinearStatusIcon } from "../../components/status-dot";
+
+import { uiText } from "../../i18n";
+import { useHost } from "../../services/host";
 import {
+  hint,
   colors,
   focusRing,
   grow,
@@ -17,10 +25,6 @@ import {
   row,
   SmoothScroll,
   type Layout,
-} from "../../components";
-import { AgentFace } from "../../components/agent-face";
-import { LinearStatusIcon } from "../../components/status-dot";
-import {
   avatar,
   border,
   control,
@@ -28,11 +32,9 @@ import {
   radius,
   space,
   weight,
-} from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { useHost } from "../../services/host";
-import { hint } from "../../ui";
-import { Segmented } from "../../ui/tabs";
+  Segmented,
+} from "../../ui";
+
 import { formatDuration } from "../../usage/format";
 import type { ClassifiedLeaderTask } from "../chat/leader-tasks-model";
 import { NeedsYou } from "../chat/needs-you";
@@ -58,13 +60,19 @@ const tabular: TextStyle = { fontVariant: ["tabular-nums"] };
 const metricWidth = { narrow: "50%", wide: "25%" } as const;
 
 function elapsed(ms: number | undefined): string {
-  if (ms === undefined) return "—";
+  if (ms === undefined) {
+    return "—";
+  }
   const minutes = ms / 60_000;
-  if (minutes < 1) return uiText("taskUnderOneMinute");
-  if (minutes < 60)
+  if (minutes < 1) {
+    return uiText("taskUnderOneMinute");
+  }
+  if (minutes < 60) {
     return uiText("taskMinutes", { count: Math.floor(minutes) });
-  if (minutes < 1440)
+  }
+  if (minutes < 1440) {
     return uiText("taskHours", { count: Math.round(minutes / 6) / 10 });
+  }
   return uiText("subDays", { n: Math.round(minutes / 144) / 10 });
 }
 
@@ -73,12 +81,12 @@ export function TimingStrip(props: {
   compact: boolean;
   filter: OverviewFilter;
   onChange: (value: OverviewFilter) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const sample = (
     key: "timingWaitingCount" | "timingDeliveryRuns",
     count: number,
-  ) => (count ? uiText(key, { count }) : uiText("timingNoSamples"));
+  ): string => (count ? uiText(key, { count }) : uiText("timingNoSamples"));
   const metrics = computed(() => {
     const { pendingCount, runs, waiting, accepted, laterCount, laterTotal } =
       props.stats;
@@ -143,7 +151,7 @@ export function TimingStrip(props: {
       <Each of={metrics()} key={(item) => item.id}>
         {(item, index) => {
           const filter = item().filter;
-          const selected = () => props.filter === filter;
+          const selected = (): boolean => props.filter === filter;
           return (
             <View
               testID={`timing-${item().id}`}
@@ -155,7 +163,9 @@ export function TimingStrip(props: {
               }
               onPress={
                 filter
-                  ? () => props.onChange(selected() ? "all" : filter)
+                  ? (): void => {
+                      props.onChange(selected() ? "all" : filter);
+                    }
                   : undefined
               }
               accessibilityLabel={[
@@ -219,14 +229,14 @@ type Timeline = ReturnType<typeof timingRows>;
 function LongestRun(props: {
   run: NonNullable<Timeline["longestRun"]>;
   onOpen: (id: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const host = useHost();
-  const task = () => props.run.task;
-  const id = () => executorOf(task());
-  const name = () => executorName(id(), host.agentDisplay);
-  const title = () => `#${task().number} ${task().title}`;
-  const time = () => elapsed(props.run.duration);
+  const task = (): BoardTaskView => props.run.task;
+  const id = (): string | null => executorOf(task());
+  const name = (): string => executorName(id(), host.agentDisplay);
+  const title = (): string => `#${task().number} ${task().title}`;
+  const time = (): string => elapsed(props.run.duration);
   return (
     <View
       testID={`timing-longest-${task().id}`}
@@ -240,7 +250,9 @@ function LongestRun(props: {
       focusVisibleStyle={focusRing(c(), "inset")}
       hoverStyle={{ backgroundColor: c().selectedSoft }}
       activeStyle={{ backgroundColor: c().selected }}
-      onPress={() => props.onOpen(task().id)}
+      onPress={() => {
+        props.onOpen(task().id);
+      }}
       style={{
         cursor: "pointer",
         padding: space[12],
@@ -276,10 +288,10 @@ function LongestRun(props: {
   );
 }
 
-function ExecutorWaits(props: { ranking: Timeline["ranking"] }) {
+function ExecutorWaits(props: { ranking: Timeline["ranking"] }): JSX.Element {
   const c = colors();
   const host = useHost();
-  const max = () => props.ranking[0]?.mean || 1;
+  const max = (): number => props.ranking[0]?.mean || 1;
   return (
     <View style={{ padding: space[12], gap: space[12] }}>
       <View style={{ gap: space[2] }}>
@@ -349,9 +361,9 @@ type TimelineRow = Timeline["rows"][number];
 /** A clipped strip keeps the pitch of the hatching constant, even on very short waits. */
 const stripeWidth = 1120;
 const stripeHeight = space[8];
-function Mark(props: { part: Part }) {
+function Mark(props: { part: Part }): JSX.Element {
   const c = colors();
-  const stripe = () =>
+  const stripe = (): string =>
     `data:image/svg+xml,${encodeURIComponent(
       `<svg xmlns="http://www.w3.org/2000/svg" width="${stripeWidth}" height="${stripeHeight}"><defs><pattern id="h" width="8" height="8" patternUnits="userSpaceOnUse"><path stroke="${c().warning}" stroke-width="3" d="M-2 2L2 -2M0 8L8 0M6 10L10 6"/></pattern></defs><rect width="100%" height="100%" fill="url(#h)"/></svg>`,
     )}`;
@@ -382,7 +394,7 @@ function Mark(props: { part: Part }) {
 
 const divisions = [0, 1, 2, 3] as const;
 
-function TimelineKey(props: { stacked: boolean; span: number }) {
+function TimelineKey(props: { stacked: boolean; span: number }): JSX.Element {
   const c = colors();
   return (
     <View
@@ -444,7 +456,11 @@ function TimelineKey(props: { stacked: boolean; span: number }) {
   );
 }
 
-function Track(props: { item: TimelineRow; now: number; span: number }) {
+function Track(props: {
+  item: TimelineRow;
+  now: number;
+  span: number;
+}): JSX.Element {
   const c = colors();
   const periods = () => {
     const { run, waits } = props.item.timing;
@@ -505,11 +521,11 @@ function TimingRow(props: {
   span: number;
   now: number;
   onOpen: (id: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const host = useHost();
-  const entry = () => props.item.entry;
-  const task = () => entry().task;
+  const entry = (): ClassifiedLeaderTask => props.item.entry;
+  const task = (): BoardTaskView => entry().task;
   const timing = () => props.item.timing;
   const state = computed(() =>
     describeOverviewTask(entry(), {
@@ -517,16 +533,16 @@ function TimingRow(props: {
       machineName: host.names.machine,
     }),
   );
-  const meta = () =>
+  const meta = (): string =>
     [
       `#${task().number}`,
       executorName(executorOf(task()), host.agentDisplay),
       projectNames(task(), props.names),
-      entry().archived ? uiText("archivedTitle") : state().meaning,
+      entry().archived === true ? uiText("archivedTitle") : state().meaning,
     ]
       .filter(Boolean)
       .join(" · ");
-  const details = () => {
+  const details = (): string => {
     const { run, reviewMs, laterMs } = timing();
     return [
       task().title,
@@ -540,10 +556,12 @@ function TimingRow(props: {
       .filter(Boolean)
       .join(" · ");
   };
-  const later = () => props.item.group === "later";
-  const collapsible = () => later() && !!props.onToggleLater;
-  const showWait = () => timing().pending || timing().reviewMs !== undefined;
-  const values = () => (
+  const later = (): boolean => props.item.group === "later";
+  const collapsible = (): boolean =>
+    later() && props.onToggleLater !== undefined;
+  const showWait = (): boolean =>
+    timing().pending || timing().reviewMs !== undefined;
+  const values = (): JSX.Element => (
     <View style={{ width: elapsedWidth, alignItems: "flex-end" }}>
       <If when={timing().run}>
         {(run) => (
@@ -616,7 +634,9 @@ function TimingRow(props: {
           role="button"
           accessibilityLabel={details()}
           tooltip={hint(details(), c)}
-          onPress={() => props.onOpen(task().id)}
+          onPress={() => {
+            props.onOpen(task().id);
+          }}
           focusVisibleStyle={focusRing(c(), "inset")}
           hoverStyle={{ backgroundColor: c().selectedSoft }}
           activeStyle={{ backgroundColor: c().selected }}
@@ -682,27 +702,31 @@ export function TimingBoard(props: {
   layout: Layout;
   listRef: (node: ListRef) => void;
   onOpen: (id: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const host = useHost();
   const width = signal(0);
-  const split = () => width() >= splitWidth;
-  const stacked = () => width() < stackedWidth;
+  const split = (): boolean => width() >= splitWidth;
+  const stacked = (): boolean => width() < stackedWidth;
   const pane = signal<"timeline" | "reviews">("timeline");
   const folded = signal(true);
-  const selection = signal<string | undefined>(undefined);
+  const selection = signal<string | undefined>();
   const timeline = computed(() =>
     timingRows(props.entries, props.now, folded() && !props.narrowed),
   );
   // Keep the inbox delivery id and all its guards. A task id alone cannot approve a resubmission.
   const reviews = computed(() => {
-    if (!host.can("inbox.review")) return [];
+    if (!host.can("inbox.review")) {
+      return [];
+    }
     const pending = new Map(
       timeline()
         .rows.filter((row) => row.timing.pending)
         .map((row) => [row.entry.task.id, row.timing.reviewMs] as const),
     );
-    if (!pending.size) return [];
+    if (pending.size === 0) {
+      return [];
+    }
     return needsYou(host, props.now)
       .actions.flatMap((item) =>
         item.kind === "review" && pending.has(item.taskId)
@@ -714,21 +738,29 @@ export function TimingBoard(props: {
   const selected = computed(
     () => reviews().find((item) => item.id === selection()) ?? reviews()[0],
   );
-  const open = (id: string) => {
+  const open = (id: string): void => {
     const review = reviews().find((item) => item.taskId === id);
-    if (!review) return props.onOpen(id);
+    if (!review) {
+      props.onOpen(id);
+      return;
+    }
     selection.set(review.id);
-    if (!split()) pane.set("reviews");
+    if (!split()) {
+      pane.set("reviews");
+    }
   };
-  const showRail = () =>
+  const showRail = (): boolean =>
     !!reviews().length ||
     !!timeline().ranking.length ||
     (split() && !!timeline().longestRun);
-  const showTimeline = () => split() || !showRail() || pane() === "timeline";
+  const showTimeline = (): boolean =>
+    split() || !showRail() || pane() === "timeline";
   return (
     <View
       testID="timing-board"
-      onLayout={({ bounds }) => width.set(bounds.size.width)}
+      onLayout={({ bounds }) => {
+        width.set(bounds.size.width);
+      }}
       style={{ ...grow, gap: space[8], paddingBottom: space[12] }}
     >
       <If when={!split() && showRail()}>
@@ -776,7 +808,11 @@ export function TimingBoard(props: {
                   }
                   laterRunning={timeline().laterRunning}
                   onToggleLater={
-                    props.narrowed ? undefined : () => folded.set(!folded())
+                    props.narrowed
+                      ? undefined
+                      : (): void => {
+                          folded.set(!folded());
+                        }
                   }
                   names={props.names}
                   stacked={stacked()}

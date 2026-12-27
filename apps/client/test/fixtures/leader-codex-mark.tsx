@@ -1,11 +1,12 @@
+import { type Layout, Button, Palette, row, sizes } from "../../src/ui";
 import type {
   AgentView,
   ConversationSummary,
   MachineView,
 } from "@yuki/client-contracts";
-import type { Layout } from "../../src/components";
+import { palette } from "../../src/components";
 import { colorScheme, mount, signal, View, windowSize } from "nsh";
-import { Button, palette, Palette, row, sizes } from "../../src/components";
+
 import { createTaskLinks } from "../../src/app/task-links";
 import { ChatList } from "../../src/navigation/chat-list";
 import { RuntimeButton } from "../../src/pages/settings/agents/runtime";
@@ -33,7 +34,7 @@ const agent = (
   avatarSeed: null,
   avatarSeeds: [],
   home: `/home/${id}`,
-  homeProjectId: "home-" + id,
+  homeProjectId: `home-${id}`,
   status: "idle",
   createdAt: 0,
   updatedAt: 0,
@@ -66,7 +67,7 @@ const machines = [
 
 const conversation = (agentId: string): ConversationSummary => ({
   id: "global-leader",
-  projectId: "home-" + agentId,
+  projectId: `home-${agentId}`,
   kind: "group",
   name: "Leader",
   archived: false,
@@ -97,7 +98,7 @@ function Fixture() {
   const narrow = signal(false);
   const selected = signal("global-leader");
 
-  const sync = () =>
+  const sync = () => {
     host.state.update((state) => ({
       ...state,
       status: "open",
@@ -131,6 +132,7 @@ function Fixture() {
         tasks: list([]),
       },
     }));
+  };
   sync();
   host.address.set({ origin: "http://example.invalid" });
   host.everConnected.set(true);
@@ -191,7 +193,12 @@ function Fixture() {
                 sync();
               }}
             />
-            <Button label="Narrow sidebar" onPress={() => narrow.set(true)} />
+            <Button
+              label="Narrow sidebar"
+              onPress={() => {
+                narrow.set(true);
+              }}
+            />
           </View>
           <View testID="host-calls">
             <Button label={calls().join("\n") || "none"} onPress={() => {}} />

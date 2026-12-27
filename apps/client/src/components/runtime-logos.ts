@@ -30,19 +30,19 @@ const LOGOS: Readonly<Record<string, string | ImageAsset>> = {
 
 /** Words in an external agent's id or name, and the mark they mean; the first that matches wins. */
 const MATCHES: readonly (readonly [RegExp, string])[] = [
-  [/claude/, "claude"],
-  [/codex/, "codex"],
-  [/opencode/, "opencode"],
-  [/qwen/, "qwen"],
-  [/kimi/, "kimi"],
-  [/cursor/, "cursor"],
-  [/\bamp\b/, "amp"],
-  [/antigravity|\bagy\b/, "antigravity"],
-  [/grok/, "grok"],
-  [/^pi\s|\bpi coding agent\b/, "pi"],
-  [/\baider\b/, "aider"],
-  [/\bdroid\b/, "droid"],
-  [/^vibe(?:-acp)?\s|\bmistral[- ]vibe\b/, "vibe"],
+  [/claude/u, "claude"],
+  [/codex/u, "codex"],
+  [/opencode/u, "opencode"],
+  [/qwen/u, "qwen"],
+  [/kimi/u, "kimi"],
+  [/cursor/u, "cursor"],
+  [/\bamp\b/u, "amp"],
+  [/antigravity|\bagy\b/u, "antigravity"],
+  [/grok/u, "grok"],
+  [/^pi\s|\bpi coding agent\b/u, "pi"],
+  [/\baider\b/u, "aider"],
+  [/\bdroid\b/u, "droid"],
+  [/^vibe(?:-acp)?\s|\bmistral[- ]vibe\b/u, "vibe"],
 ];
 
 /** Built-in runtimes use their id. External agents can also identify themselves by name. */
@@ -50,8 +50,9 @@ export function runtimeLogo(
   id: string,
   label: string,
 ): string | ImageAsset | undefined {
-  if (!id.startsWith("acp."))
+  if (!id.startsWith("acp.")) {
     return Object.hasOwn(LOGOS, id) ? LOGOS[id] : undefined;
+  }
   const words = `${id.slice("acp.".length)} ${label}`.toLowerCase();
   const found = MATCHES.find(([pattern]) => pattern.test(words));
   return found === undefined ? undefined : LOGOS[found[1]];

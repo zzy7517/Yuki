@@ -1,10 +1,10 @@
-import { View } from "nsh";
+import { View, type JSX } from "nsh";
 import { colors } from "./theme";
 import { Label } from "./text";
 import { radius, space, weight } from "./tokens";
 
 /** A dark multi-line tooltip box shared by usage hover targets across Settings and Tasks. */
-export function HintBox(props: { lines: string[] }) {
+export function HintBox(props: { lines: string[] }): JSX.Element {
   const c = colors();
   return (
     <View

@@ -1,6 +1,8 @@
-import type { App } from "nsh/test";
-import { expect, open, test } from "nsh/test";
-import { opacity, space } from "../src/components/tokens";
+import { storedJson } from "./fixture-values";
+import { parseJson } from "@yuki/json";
+import { opacity, space } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
+import { type App, expect, open, test } from "nsh/test";
 
 // The sidebar's groups in the three orders raft gave its channels: manual (dragged into place),
 // recent (the last word first) and A to Z. Which one the list reads is kept on the device, so each
@@ -28,8 +30,12 @@ async function sidebar(storage: Record<string, string> = {}) {
 /** Whether the list reads down the screen in this order. */
 function reads(app: App, names: string[]): boolean {
   const at = names.map((name) => app.texts().indexOf(name));
-  if (at.some((place) => place < 0)) return false;
-  return at.every((place, index) => index === 0 || place > at[index - 1]!);
+  if (at.some((place) => place < 0)) {
+    return false;
+  }
+  return at.every(
+    (place, index) => index === 0 || place > expectPresent(at[index - 1]),
+  );
 }
 
 async function sortBy(app: App, order: string) {
@@ -78,7 +84,8 @@ test("the mode and the arrangement are kept on the device, and come back", async
   await app.drag("label:Launch", { y: 40 });
   const kept = app.storage();
   expect(kept[modeKey]).toBe("manual");
-  expect(JSON.parse(kept[orderKey]!)).toEqual(["pricing", "launch", "docs"]);
+  const order = parseJson(expectPresent(kept[orderKey]));
+  expect(order).toEqual(["pricing", "launch", "docs"]);
 
   // Storage answers after the first frame: the list reads as it was arranged once it has.
   const again = await sidebar(kept);
@@ -107,19 +114,11 @@ test("a group that is away keeps its place in the arrangement", async () => {
   // is first again when it comes back.
   await app.drag("label:Docs", { y: -80 });
   expect(reads(app, ["Docs", "Launch"])).toBe(true);
-  expect(JSON.parse(app.storage()[orderKey]!)).toEqual([
-    "pricing",
-    "docs",
-    "launch",
-  ]);
+  expect(storedJson(app, orderKey)).toEqual(["pricing", "docs", "launch"]);
   // Taken back from the toast, it is first again, where the arrangement kept it.
   await app.press("id:toast >> label:Undo");
   await app.waitUntil(() => reads(app, ["Pricing page", "Docs", "Launch"]));
-  expect(JSON.parse(app.storage()[orderKey]!)).toEqual([
-    "pricing",
-    "docs",
-    "launch",
-  ]);
+  expect(storedJson(app, orderKey)).toEqual(["pricing", "docs", "launch"]);
 });
 
 test("on a phone the sort control stands at the right of the heading, and opens a sheet", async () => {
@@ -129,10 +128,10 @@ test("on a phone the sort control stands at the right of the heading, and opens 
   // list is gone with them, so the control is a button of the page's heading: a `space[24]`
   // square on the title's line, after the title and before the new-chat button, which ends
   // `space[4]` short of the heading's edge.
-  const list = app.layout("label:Launch")!;
-  const title = app.layout("text:Chat")!;
-  const create = app.layout("label:New chat")!;
-  const control = app.layout("label:Sort chats")!;
+  const list = expectPresent(app.layout("label:Launch"));
+  const title = expectPresent(app.layout("text:Chat"));
+  const create = expectPresent(app.layout("label:New chat"));
+  const control = expectPresent(app.layout("label:Sort chats"));
   expect(title).not.toBeNull();
   expect(create).not.toBeNull();
   expect(control.width).toBe(space[24]);

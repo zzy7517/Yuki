@@ -22,7 +22,7 @@ interface RouteInput {
   steward: string | null;
 }
 
-const namedMembers = (input: RouteInput) =>
+const namedMembers = (input: RouteInput): string[] =>
   [...new Set(input.mentions)].filter((id) => input.members.includes(id));
 
 /**
@@ -32,10 +32,15 @@ const namedMembers = (input: RouteInput) =>
  */
 function routeUserMessage(input: RouteInput): Routing {
   const named = namedMembers(input);
-  if (named.length > 0) return { targets: named, named };
-  if (input.steward !== null && input.members.includes(input.steward))
+  if (named.length > 0) {
+    return { targets: named, named };
+  }
+  if (input.steward !== null && input.members.includes(input.steward)) {
     return { targets: [input.steward], named };
-  if (input.members.length === 1) return { targets: [...input.members], named };
+  }
+  if (input.members.length === 1) {
+    return { targets: [...input.members], named };
+  }
   return { targets: [], named };
 }
 
@@ -46,8 +51,12 @@ function routeCaptainMessage(input: RouteInput): Routing {
 
 /** The rule of a conversation's `kind`; a kind the client does not know wakes nobody it can tell. */
 export function routeMessage(kind: string, input: RouteInput): Routing {
-  if (kind === "captain") return routeCaptainMessage(input);
-  if (kind === "group") return routeUserMessage(input);
+  if (kind === "captain") {
+    return routeCaptainMessage(input);
+  }
+  if (kind === "group") {
+    return routeUserMessage(input);
+  }
   return { targets: [], named: [] };
 }
 

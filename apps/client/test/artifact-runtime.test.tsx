@@ -84,7 +84,7 @@ test("reads a companion file and edits stored data through declared operations",
     await app.press("text:Whiteboard");
     const viewer = "id:center-artifact-view-art-starter";
     await app.waitFor(viewer);
-    await app.press(viewer + " >> text:Source");
+    await app.press(`${viewer} >> text:Source`);
     await app.waitFor("text:styles.css");
     await app.press("text:styles.css");
     await app.waitFor("text:body{margin:0}");
@@ -95,7 +95,7 @@ test("reads a companion file and edits stored data through declared operations",
           line.includes('"path":"styles.css"'),
       ),
     ).toBe(true);
-    await app.press(viewer + " >> label:Artifact actions");
+    await app.press(`${viewer} >> label:Artifact actions`);
     await app.waitFor("text:Stored data");
     await app.press("text:Stored data");
     await app.waitFor("text:Version files");

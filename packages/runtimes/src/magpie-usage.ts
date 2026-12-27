@@ -40,13 +40,24 @@ const fields = (value: unknown): Fields =>
     ? (value as Fields)
     : {};
 
-function instant(value: unknown) {
+function instant(value: unknown): number {
   return typeof value === "string" ? Date.parse(value) : NaN;
 }
 
 // Keep the saved-file freshness check independent of the bar's polling interval.
 const cardMaxAgeMs = 5 * 60_000;
-const hour = 3600000;
+const hour = 3_600_000;
+// Go time.Duration in saved spans is in nanoseconds. resetSecs is time left.
+function quotaDuration(span: Fields, name: string): number | undefined {
+  if (typeof span.span === "number" && span.span > 0) {
+    return span.span / 1e6;
+  }
+  if (/^5 (hours|hrs)$/iu.test(name)) {
+    return 5 * hour;
+  }
+  return /^7 days$/iu.test(name) ? 168 * hour : undefined;
+}
+
 function quotaWindow(
   source: SubscriptionSource,
   entry: Fields,
@@ -63,46 +74,58 @@ function quotaWindow(
     entry.balance != null ||
     entry.notReadSince ||
     entry.lane
-  )
+  ) {
     return;
+  }
   const reset = instant(entry.resetsAt);
-  if (entry.resetsAt != null && !(reset > now)) return;
+  if (
+    entry.resetsAt !== null &&
+    entry.resetsAt !== undefined &&
+    !(reset > now)
+  ) {
+    return;
+  }
   const resetsAt = utcInstantFromDate(new Date(reset));
   const name = typeof entry.name === "string" ? entry.name : "";
-  // Go time.Duration in saved spans is in nanoseconds. resetSecs is time left.
-  const durationMs =
-    typeof span.span === "number" && span.span > 0
-      ? span.span / 1e6
-      : /^5 (hours|hrs)$/i.test(name)
-        ? 5 * hour
-        : /^7 days$/i.test(name)
-          ? 168 * hour
-          : undefined;
+  const durationMs = quotaDuration(span, name);
   let scope: AccountUsageWindow["scope"] = { kind: "account" };
   if (source === "cursor") {
-    if (name !== CURSOR_MODELS_POOL && name !== CURSOR_OTHER_MODELS_POOL)
+    if (name !== CURSOR_MODELS_POOL && name !== CURSOR_OTHER_MODELS_POOL) {
       return;
+    }
     scope = { kind: "models", name };
   } else if (source === "antigravity") {
-    if (span.model || !durationMs) return;
+    if (Boolean(span.model) || durationMs === undefined || durationMs === 0) {
+      return;
+    }
     const group = entry.pool;
-    if (group === "Gemini" || group === "Gemini Models")
+    if (group === "Gemini" || group === "Gemini Models") {
       scope = { kind: "models", name: "Gemini Models" };
-    else if (
+    } else if (
       group === "Claude & GPT" ||
       group === "Claude/GPT" ||
       group === "Claude and GPT models"
-    )
+    ) {
       scope = { kind: "models", name: "Claude and GPT models" };
-    else return;
+    } else {
+      return;
+    }
   } else {
-    if (entry.aside || span.aside || !durationMs) return;
+    if (
+      Boolean(entry.aside) ||
+      Boolean(span.aside) ||
+      durationMs === undefined ||
+      durationMs === 0
+    ) {
+      return;
+    }
     if (span.model) {
       if (
         typeof span.model !== "string" ||
-        !/^(?:opus|sonnet|fable|gpt-[a-z0-9.-]{1,24})$/i.test(span.model)
-      )
+        !/^(?:opus|sonnet|fable|gpt-[a-z0-9.-]{1,24})$/iu.test(span.model)
+      ) {
         return;
+      }
       scope = { kind: "model", name: span.model };
     }
   }
@@ -130,7 +153,9 @@ export function projectMagpie(cache: unknown, now: number): MagpieCards {
         (source === "antigravity" ? "agy-cli" : source),
     );
     const entry = matching[0];
-    if (matching.length !== 1 || !entry) continue;
+    if (matching.length !== 1 || !entry) {
+      continue;
+    }
     const q = fields(entry.quota);
     const sampledAt = instant(q.readAt ?? entry.at);
     if (
@@ -138,15 +163,20 @@ export function projectMagpie(cache: unknown, now: number): MagpieCards {
       q.error ||
       q.readError ||
       !Array.isArray(q.windows)
-    )
+    ) {
       continue;
+    }
     const spans = Array.isArray(entry.spans) ? entry.spans : [];
     const windows: AccountUsageWindow[] = [];
     for (const [i, value] of q.windows.entries()) {
       const window = quotaWindow(source, fields(value), fields(spans[i]), now);
-      if (window) windows.push(window);
+      if (window) {
+        windows.push(window);
+      }
     }
-    if (windows.length) result[source] = { sampledAt, windows };
+    if (windows.length > 0) {
+      result[source] = { sampledAt, windows };
+    }
   }
   return result;
 }
@@ -156,10 +186,10 @@ export async function magpieCards(
   enabled: boolean,
   env = process.env,
 ): Promise<MagpieCards | MagpieUnread | null> {
-  const home = env.HOME || env.USERPROFILE || homedir();
+  const home = (env.HOME ?? "") || (env.USERPROFILE ?? "") || homedir();
   const config =
-    env.XDG_CONFIG_HOME ||
-    (process.platform === "win32" ? env.APPDATA : undefined) ||
+    (env.XDG_CONFIG_HOME ?? "") ||
+    ((process.platform === "win32" ? env.APPDATA : undefined) ?? "") ||
     join(home, ".config");
   const file = join(config, "magpie", "quotas.json");
   const info = await stat(file).catch((error: unknown) => {
@@ -172,24 +202,31 @@ export async function magpieCards(
       ? undefined
       : Promise.reject(error);
   });
-  if (!info?.isFile()) {
+  if (info?.isFile() !== true) {
     const executable = process.platform === "win32" ? "magpie.exe" : "magpie";
     for (const dir of (env.PATH ?? "").split(delimiter)) {
-      if (!isAbsolute(dir)) continue;
+      if (!isAbsolute(dir)) {
+        continue;
+      }
       if (
         await access(join(dir, executable), constants.X_OK).then(
           () => true,
           () => false,
         )
-      )
+      ) {
         return {};
+      }
     }
     return null;
   }
   // Not asked for (the switch is off): nothing is read, which is not a reading that failed.
-  if (!enabled) return {};
+  if (!enabled) {
+    return {};
+  }
   const unread: MagpieUnread = { unread: true };
-  if (info.size > 4 * 1024 * 1024) return unread;
+  if (info.size > 4 * 1024 * 1024) {
+    return unread;
+  }
   try {
     return projectMagpie(JSON.parse(await readFile(file, "utf8")), Date.now());
   } catch {

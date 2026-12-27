@@ -20,7 +20,7 @@
  * was up and ended is told apart from one that never was (`failureOfDrop`).
  */
 import type { SshFailure, SshFailureKind } from "@yuki/client-contracts";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 
 /**
  * A host that could not be reached, as a call says it: the code a page knows (`ssh_failed`),
@@ -72,7 +72,7 @@ const TEXT: Record<SshFailureKind, string> = {
  * port), which is why it is kept for the details and not put in a page's sentence.
  */
 export function forgetKeyCommand(target: string, file: string): string {
-  const word = /[\s'[\]]/.test(target)
+  const word = /[\s'[\]]/u.test(target)
     ? `'${target.replaceAll("'", `'\\''`)}'`
     : target;
   return `ssh-keygen -R ${word} -f ${file}`;
@@ -168,10 +168,12 @@ export const failureOf = (kind: SshFailureKind): SshFailure => ({
  */
 export function classify(stderr: string, own?: string): SshFailure {
   const kind = classifyKind(stderr);
-  if (kind !== "host-key") return failureOf(kind);
+  if (kind !== "host-key") {
+    return failureOf(kind);
+  }
   const files = [
     ...new Set(
-      [...stderr.matchAll(/Offending \S+ key in (.+):\d+/g)].map(
+      [...stderr.matchAll(/Offending \S+ key in (.+):\d+/gu)].map(
         (match) => match[1]!,
       ),
     ),
@@ -184,7 +186,7 @@ export function classify(stderr: string, own?: string): SshFailure {
 /** The files OpenSSH's warning says have the old key of the host; empty when it said none. */
 export const offendingFiles = (stderr: string): string[] => [
   ...new Set(
-    [...stderr.matchAll(/Offending \S+ key in (.+):\d+/g)].map(
+    [...stderr.matchAll(/Offending \S+ key in (.+):\d+/gu)].map(
       (match) => match[1]!,
     ),
   ),
@@ -231,39 +233,46 @@ export function failureOfDrop(stderr: string): SshFailure {
 function classifyKind(stderr: string): SshFailureKind {
   const text = stderr.toLowerCase();
   if (
-    /host key verification failed|host key for .+ has changed|no \S+ host key is known|remote host identification has changed|offending \S+ key/.test(
+    /host key verification failed|host key for .+ has changed|no \S+ host key is known|remote host identification has changed|offending \S+ key/u.test(
       text,
     )
-  )
+  ) {
     return "host-key";
+  }
   if (
     // A key ssh could not load, or one it is not allowed to offer. "Permission denied" counts
     // only as ssh says it of a sign-in (orca's `isAuthError`): with the ways it offered in
     // brackets, or asking to try again; a proxy command of the user's may print the same words.
-    /permission denied(?:, please try again\.?| \([^)]*(?:publickey|password|keyboard-interactive|gssapi|hostbased)[^)]*\))|all configured authentication methods failed|authentication failed|too many authentication failures|no more authentication methods|no supported authentication methods|load key .*: (?:invalid format|permission denied)|sign_and_send_pubkey/.test(
+    /permission denied(?:, please try again\.?| \([^)]*(?:publickey|password|keyboard-interactive|gssapi|hostbased)[^)]*\))|all configured authentication methods failed|authentication failed|too many authentication failures|no more authentication methods|no supported authentication methods|load key .*: (?:invalid format|permission denied)|sign_and_send_pubkey/u.test(
       text,
     )
-  )
+  ) {
     return "auth";
-  if (/connection refused|econnrefused/.test(text)) return "refused";
+  }
+  if (/connection refused|econnrefused/u.test(text)) {
+    return "refused";
+  }
   if (
-    /could not resolve hostname|name or service not known|nodename nor servname|temporary failure in name resolution|no address associated with hostname|enotfound|eai_again/.test(
+    /could not resolve hostname|name or service not known|nodename nor servname|temporary failure in name resolution|no address associated with hostname|enotfound|eai_again/u.test(
       text,
     )
-  )
+  ) {
     return "host-name";
+  }
   if (
-    /no route to host|network is unreachable|ehostunreach|enetunreach|network is down|host is down/.test(
+    /no route to host|network is unreachable|ehostunreach|enetunreach|network is down|host is down/u.test(
       text,
     )
-  )
+  ) {
     return "unreachable";
+  }
   // The last is OpenSSH's own, as a master ends when the host has not answered its keepalives.
   if (
-    /connection timed out|operation timed out|timed out|timeout, server|etimedout/.test(
+    /connection timed out|operation timed out|timed out|timeout, server|etimedout/u.test(
       text,
     )
-  )
+  ) {
     return "timeout";
+  }
   return "other";
 }

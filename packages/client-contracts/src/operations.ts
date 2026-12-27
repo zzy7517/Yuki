@@ -2,7 +2,7 @@
  * The operations: every target the host registers and the client calls, declared once.
  *
  * One list of targets and their actions, with what each reads and what it answers. The host's
- * `op()` (`apps/host/src/wire.ts`) and the client's `host.call`
+ * `op()` (`packages/host-core/src/wire.ts`) and the client's `host.call`
  * (`apps/client/src/services/host.ts`) both take their words from here, so an action one of them
  * does not have, or an answer of a shape the other does not expect, is a compile error rather
  * than a call that fails at runtime. `test/operations.test.ts` holds this list to the host's own
@@ -17,453 +17,83 @@
  * - Arguments: every target is written down, so the host's reads and the client's calls are
  *   checked against this table.
  */
-import type { CallFrame } from "@yuki/client-wire-proto";
-import type { ArtifactArgs, ArtifactResults } from "./artifacts";
-import type { BrowserHostArgs, BrowserHostResults } from "./browser";
-import type { ChannelResults } from "./channels";
-import type { CollaborationArgs, CollaborationResults } from "./collaboration";
-import {
-  COMPUTER_USE_ACTIONS,
-  type ComputerUseArgs,
-  type ComputerUseResults,
-} from "./computer-use";
-import type { SessionBreakdownResult } from "./context-usage";
+import type { OperationTarget, OperationActions } from "./operation-catalog";
+import type { AgentResults, AgentArgs } from "./agent-requests";
+import type { ArtifactResults, ArtifactArgs } from "./artifacts";
 import type {
-  HostPluginsArgs,
+  AttachmentReadChunkResult,
+  AttachmentReadChunkArgs,
+} from "./attachments";
+import type { BrowserHostResults, BrowserHostArgs } from "./browser";
+import type { CollaborationResults, CollaborationArgs } from "./collaboration";
+import type { ComputerUseArgs, ComputerUseResults } from "./computer-use";
+import type { ChannelResults } from "./channels";
+import type {
+  ConversationResults,
+  ConversationArgs,
+} from "./conversation-requests";
+import type { InboxResults, InboxResponse } from "./inbox";
+import type { MachinesResults, MachinesArgs } from "./resources";
+import type {
+  MarketWatchResults,
   HostPluginsResults,
   MarketWatchArgs,
-  MarketWatchResults,
+  HostPluginsArgs,
 } from "./host-plugins";
-import type { McpArgs, McpResults } from "./mcp";
-import type { MemoryArgs, MemoryResults } from "./memory";
-import type { InboxResponse, InboxResults } from "./inbox";
-import type {
-  AgentArgs,
-  AgentResults,
-  AttachmentReadChunkArgs,
-  AttachmentReadChunkResult,
-  ConversationArgs,
-  ConversationResults,
-  ProjectArgs,
-  ProjectResults,
-  RelayArgs,
-  RelayResults,
-  SshHostResults,
-  UpgradeArgs,
-  UpgradeResults,
-} from "./product";
+import type { McpResults, McpArgs } from "./mcp";
+import type { MemoryResults, MemoryArgs } from "./memory";
 import type { PlacesResults } from "./places";
+import type { ProjectResults, ProjectArgs } from "./project-requests";
 import type {
-  PromptShortcutArgs,
   PromptShortcutResults,
+  PromptShortcutArgs,
 } from "./prompt-shortcuts";
-import type { MachinesArgs, MachinesResults } from "./resources";
 import type {
-  RustAccelerationArgs,
-  RustAccelerationResults,
-} from "./rust-acceleration";
+  LayerAction,
+  LayerStatus,
+  LayerGuide,
+  LayerUpdateLimitResult,
+  LayerChatResult,
+} from "./layerfs";
+import type { RelayResults, RelayArgs } from "./relay";
 import type {
-  RuntimeProfileArgs,
   RuntimeProfileResults,
+  RuntimeProfileArgs,
 } from "./runtime-profiles";
-import type { ScheduleArgs, ScheduleResults } from "./schedules";
-import type { SkillLibraryArgs, SkillLibraryResults } from "./skill-library";
-import type { TaskWorkspaceArgs, TaskWorkspaceResults } from "./task-workspace";
 import type {
-  BoardTaskStatus,
-  TaskArchivedFilter,
-  TaskBoardSettings,
-  TaskDraftEdits,
-  TaskBugReviewSpec,
-  TaskDraftTimeout,
-  TaskFields,
-  TaskResults,
-} from "./tasks";
+  RustAccelerationResults,
+  RustAccelerationArgs,
+} from "./rust-acceleration";
+import type { ScheduleResults, ScheduleArgs } from "./schedules";
+import type { SessionBreakdownResult } from "./context-usage";
 import type { SessionHistoryResult, SessionImage } from "./types";
 import type { NativeChildDetail } from "./runtime-inventory";
-import type { CustomModelPrice } from "./usage";
+import type { SkillLibraryResults, SkillLibraryArgs } from "./skill-library";
+import type { SshHostResults } from "./machine-requests";
 import type {
   SubscriptionMachine,
   SubscriptionSource,
 } from "./subscription-usage";
+import type { TaskResults, TaskDraftEdits, TaskFields } from "./task-requests";
 import type {
-  WorkspacesRemoveResult,
-  WorkspacesRunNowResult,
+  TaskBugReviewSpec,
+  BoardTaskStatus,
+  TaskArchivedFilter,
+  TaskBoardSettings,
+  TaskDraftTimeout,
+} from "./tasks";
+import type { TaskWorkspaceResults, TaskWorkspaceArgs } from "./task-workspace";
+import type { CustomModelPrice } from "./usage";
+import type { UpgradeResults, UpgradeArgs } from "./upgrade";
+import type {
   WorkspacesScanResult,
   WorkspacesSetSettingsResult,
-  WorkspacesUnmountFinishedInput,
+  WorkspacesRunNowResult,
+  WorkspacesRemoveResult,
   WorkspacesUnmountFinishedResult,
+  WorkspacesUnmountFinishedInput,
 } from "./workspaces";
-
-/**
- * Every action the client may call, by target. The wire itself takes any name a plugin brings;
- * this is what this host has.
- */
-export const OPERATION_ACTIONS = {
-  collaboration: ["list", "cancel"],
-  agents: [
-    "library",
-    "resolveRuntime",
-    "setDefault",
-    "create",
-    "update",
-    "delete",
-    "runtimes",
-    "runtimeAccount",
-    "runtimeAdmin",
-  ],
-  artifacts: [
-    "list",
-    "get",
-    "readText",
-    "readChunk",
-    "versions",
-    "create",
-    "createFromWidget",
-    "createFromMessage",
-    "updateMeta",
-    "restoreVersion",
-    "delete",
-    "restore",
-    "exportToWorkspace",
-    "diff",
-    "kvGet",
-    "kvSet",
-    "kvDelete",
-    "kvClear",
-    "kvList",
-    "createFromTemplate",
-    "readSource",
-    "resource",
-    "runtime",
-    "page",
-    "data",
-    "storage",
-    "comments",
-    "openBrowser",
-    "lan",
-  ],
-  attachments: ["readChunk"],
-  channels: [
-    "pair",
-    "confirmPair",
-    "rejectPair",
-    "add",
-    "update",
-    "remove",
-    "setEnabled",
-  ],
-  conversations: [
-    "create",
-    "openProjectChat",
-    "discardDraft",
-    "setSettings",
-    "setArchiveSettings",
-    "setReplySuggestions",
-    "suggestReply",
-    "deleteArchived",
-    "regenerateName",
-    "tryTitle",
-    "setMemory",
-    "testMemory",
-    "readMemory",
-    "readMemoryEvents",
-    "searchMemory",
-    "listMemoryCache",
-    "setMemoryCache",
-    "invalidateMemoryCache",
-    "restoreMemoryCache",
-    "update",
-    "invite",
-    "remove",
-    "setSteward",
-    "send",
-    "recall",
-    "editQueuedLock",
-    "editQueuedUnlock",
-    "editQueuedSave",
-    "deliverNow",
-    "stop",
-    "retract",
-    "commands",
-    "dictation",
-    "inventory",
-    "resetContext",
-    "ensureGlobalLeader",
-    "switchProjectAgent",
-    "setModelOverride",
-    "switchTaskAgent",
-    "setLeaderInstructions",
-    "switchGlobalLeader",
-    "answerAsk",
-    "retry",
-    "rewind",
-    "read",
-    "history",
-    "attach",
-    "unattach",
-    "attachment",
-  ],
-  inbox: [
-    "review",
-    "answer",
-    "markRead",
-    "archive",
-    "unarchive",
-    "snooze",
-    "wake",
-    "markAllRead",
-    "archiveRead",
-    "archiveCompleted",
-    "archiveAll",
-  ],
-  machines: ["resources"],
-  mcp: [
-    "add",
-    "update",
-    "remove",
-    "login",
-    "completeLogin",
-    "logout",
-    "check",
-    "tools",
-    "reconnect",
-    "market",
-  ],
-  memory: [
-    "overview",
-    "readScope",
-    "setNote",
-    "removeNote",
-    "restoreNote",
-    "readEvents",
-    "searchSessions",
-    "readSession",
-  ],
-  places: [
-    "capabilities",
-    "resolve",
-    "list",
-    "search",
-    "mkdir",
-    "repos",
-    "clone",
-    "cancelClone",
-    "remember",
-    "importRecent",
-  ],
-  plugins: ["list", "setEnabled", "invokeAction", "runSlash"],
-  projects: [
-    "create",
-    "add",
-    "createFresh",
-    "update",
-    "delete",
-    "createEmpty",
-    "addDirectory",
-    "removeDirectory",
-    "reorderDirectories",
-    "setPrimaryDirectory",
-    "setDirectoryDefaultBranch",
-    "files",
-    "scanNested",
-    "createGit",
-    "addRepo",
-    "updateRepo",
-    "removeRepo",
-    "listRemoteBranches",
-    "discoverCheckouts",
-    "bindCheckout",
-    "unbindCheckout",
-    "setMachineConfig",
-    "convertToGit",
-  ],
-  prompts: ["create", "update", "delete"],
-  layerfs: [
-    "status",
-    "guide",
-    "install",
-    "disable",
-    "setLimit",
-    "installTask",
-    "installChat",
-  ],
-  relay: [
-    "status",
-    "devices",
-    "configure",
-    "startLocal",
-    "createPairingCode",
-    "revokeDevice",
-  ],
-  computerUse: COMPUTER_USE_ACTIONS,
-  runtimeProfiles: ["create", "update", "delete"],
-  rustAcceleration: [
-    "status",
-    "setEnabled",
-    "install",
-    "update",
-    "rollback",
-    "uninstall",
-  ],
-  schedules: [
-    "create",
-    "update",
-    "pause",
-    "resume",
-    "delete",
-    "runNow",
-    "runs",
-  ],
-  skills: [
-    "add",
-    "remove",
-    "read",
-    "save",
-    "setAgents",
-    "resolve",
-    "checkUpdate",
-    "applyUpdate",
-    "addToProject",
-    "removeFromProject",
-    "probe",
-    "install",
-    "create",
-    "files",
-    "readFile",
-    "checkUpdates",
-    "updateAll",
-    "market",
-  ],
-  sessions: [
-    "subagent",
-    "exportVoyage",
-    "nativeActions",
-    "fork",
-    "structuredOutput",
-    "setGoal",
-    "clearGoal",
-    "resources",
-    "nativeFile",
-    "stopTask",
-    "breakdown",
-    "resync",
-    "history",
-    "image",
-    "nativeChildDetail",
-  ],
-  sshHosts: [
-    "add",
-    "update",
-    "remove",
-    "connect",
-    "disconnect",
-    "submit",
-    "details",
-    "sessions",
-    "stopSession",
-    "test",
-    "configHosts",
-    "resolveConfigHost",
-    "importConfig",
-  ],
-  /** Plan allowances a machine's own clients report; see `subscription-usage.ts`. */
-  subscription: ["refresh", "setMagpie"],
-  tasks: [
-    "usage",
-    "create",
-    "createSubtask",
-    "confirmDraft",
-    "discardDraft",
-    "update",
-    "attach",
-    "unattach",
-    "attachment",
-    "delete",
-    "link",
-    "setParent",
-    "list",
-    "archive",
-    "skipBugReview",
-    "interrupt",
-    "rerun",
-    "unarchive",
-    "addDependency",
-    "removeDependency",
-    "setSettings",
-    "workspaceFor",
-  ],
-  taskWorkspace: [
-    "status",
-    "pullRequest",
-    "pullRequestDetails",
-    "setComparison",
-    "diff",
-    "diffBatch",
-    "file",
-    "tree",
-    "search",
-    "save",
-    "commit",
-    "terminalOpen",
-    "terminalList",
-    "terminalAttach",
-    "terminalInput",
-    "terminalResize",
-    "terminalClose",
-    "sessionCreate",
-    "sessionDiscard",
-    "sessionList",
-    "sessionHistory",
-  ],
-  /** The checkout the host runs from (`product.ts`): checked, brought forward, and ended. */
-  upgrade: ["status", "check", "start", "cancel"],
-  usage: ["refreshPricing", "setCustomPrice", "deleteCustomPrice"],
-  workspaces: ["scan", "setSettings", "runNow", "remove", "unmountFinished"],
-} as const;
-
-export type OperationActions = typeof OPERATION_ACTIONS;
-/** A target this host registers. */
-export type OperationTarget = keyof OperationActions;
-
-/**
- * Embedded browser actions defined ahead of host registration (Wave 1 contract layer).
- *
- * `OperationArgs` and `OperationResults` already expose these actions so clients and host
- * implementations share compile-time contracts immediately. Once `apps/host` registers the
- * `op(wire, ...)` handlers, spread `BROWSER_WORKSPACE_ACTIONS` into
- * `OPERATION_ACTIONS.taskWorkspace` and add `browserHost: BROWSER_HOST_ACTIONS` to
- * `OPERATION_ACTIONS` so the host parity tests enforce them automatically.
- */
-export const BROWSER_WORKSPACE_ACTIONS = [
-  "browserNodes",
-  "browserList",
-  "browserOpen",
-  "browserClose",
-  "browserAttach",
-  "browserDetach",
-  "browserFrameAck",
-  "browserNavigate",
-  "browserInput",
-  "browserControl",
-  "browserConsole",
-] as const;
-
-export const BROWSER_HOST_ACTIONS = [
-  "register",
-  "unregister",
-  "reply",
-] as const;
-
-export const BROWSER_OPERATION_ACTIONS = {
-  taskWorkspace: BROWSER_WORKSPACE_ACTIONS,
-  browserHost: BROWSER_HOST_ACTIONS,
-} as const;
-
-export type BrowserWorkspaceAction = (typeof BROWSER_WORKSPACE_ACTIONS)[number];
-export type BrowserHostAction = (typeof BROWSER_HOST_ACTIONS)[number];
-export type BrowserOperationActions = typeof BROWSER_OPERATION_ACTIONS;
-export type BrowserOperationTarget = keyof BrowserOperationActions;
+import type { CallFrame } from "@yuki/client-wire-proto";
 
 /**
  * Every action of every target, answering `unknown`: what `OperationResults` builds on, so a
@@ -499,7 +129,6 @@ export interface OperationResults extends UnknownResults {
   layerfs: Record<LayerAction, LayerStatus> & {
     guide: LayerGuide;
     setLimit: LayerUpdateLimitResult;
-    installTask: LayerTaskResult;
     installChat: LayerChatResult;
   };
   relay: RelayResults;
@@ -604,13 +233,6 @@ export interface OperationArgs extends UnknownArgs {
       machineId: string;
       maxWorkspaces: number;
     };
-    installTask: {
-      machineId: string;
-      projectId?: string;
-      agentId?: string;
-      title: string;
-      description: string;
-    };
     installChat: {
       machineId: string;
       agentId?: string;
@@ -635,7 +257,7 @@ export interface OperationArgs extends UnknownArgs {
 
 /**
  * What `target.action`'s `args` are. `unknown` where the shape is not written down, which is a
- * call the host checks field by field (`Args` in `apps/host/src/wire.ts`).
+ * call the host checks field by field (`Args` in `packages/host-core/src/args.ts`).
  */
 export type OperationArgsOf<
   T extends string,
@@ -660,20 +282,6 @@ export type OperationCall<T extends OperationTarget = OperationTarget> = {
     args?: OperationArgsOf<T, A> | undefined;
   };
 }[OperationActions[T][number]];
-
-/** Typed call frame for embedded browser operations across `taskWorkspace` and `browserHost`. */
-export type BrowserOperationCall<
-  T extends BrowserOperationTarget = BrowserOperationTarget,
-> = {
-  [A in BrowserOperationActions[T][number]]: Omit<
-    CallFrame,
-    "target" | "action" | "args"
-  > & {
-    target: T;
-    action: A;
-    args: OperationArgsOf<T, A>;
-  };
-}[BrowserOperationActions[T][number]];
 
 /* ------------------------------------------------------------------ tasks */
 
@@ -853,23 +461,6 @@ export interface SubscriptionArgs {
     force?: boolean;
   };
 }
-
-/* ------------------------------------------------------------------ agents */
-
-/** Read one remote library, optionally applying a catalog operation before taking its snapshot. */
-export type LibraryRequest = {
-  machineId: string;
-  target: "mcp" | "skills";
-  action?: string;
-  input?: unknown;
-};
-export interface LibraryReply {
-  sequence: number;
-  sections: Record<string, unknown>;
-  result?: unknown;
-}
-
-export type { AgentArgs };
 
 /* ------------------------------------------------------------------ sessions */
 
@@ -1067,237 +658,4 @@ export interface SshHostArgs {
   resolveConfigHost: { alias: string };
   /** Take the named ones of `~/.ssh/config` as hosts of this one, all or none. */
   importConfig: { aliases: string[] };
-}
-
-/* ------------------------------------------------------------------ providers */
-
-/** One picture a prompt carries, by mime type, base64. */
-export interface PromptImage {
-  mime: string;
-  dataBase64: string;
-}
-
-/** The actions this target has. One list, so the wire and the plugin cannot disagree. */
-const PROVIDER_ACTIONS = [
-  "save",
-  "delete",
-  "setNetwork",
-  "setPrivateNetwork",
-  "reload",
-  "refresh",
-  "discover",
-  "check",
-  "logos",
-  "readBalance",
-] as const;
-
-type ProviderAction = (typeof PROVIDER_ACTIONS)[number];
-interface ProviderInput {
-  id: string;
-  name?: string;
-  kind?: import("./providers").ProviderKind;
-  baseUrl: string;
-  /** Write-only; provider summaries expose hasApiKey instead. */
-  apiKey?: string | null;
-  headers?: import("./types").ProviderHeaders | null;
-  models: import("./types").EtaModelConfig[];
-}
-interface BalanceLine {
-  currency: "CNY" | "USD";
-  available: string;
-}
-
-interface MonthlyUsage {
-  usedPercent: number;
-  resetsAt?: string;
-}
-
-type SourceSummary =
-  | {
-      source: "provider";
-      id: string;
-      balanceRevision: string;
-      value: { balance: { lines: BalanceLine[] } } | null;
-    }
-  | {
-      source: "account";
-      id: string;
-      quotaRevision: string | null;
-      value: { monthly: MonthlyUsage } | null;
-    };
-
-export interface SourceQuota extends MonthlyUsage {
-  period: "weekly" | "monthly";
-}
-
-export type SourceSummaryUpdate =
-  | Extract<SourceSummary, { source: "provider" }>
-  | (Omit<Extract<SourceSummary, { source: "account" }>, "value"> & {
-      value: { quota: SourceQuota } | null;
-    });
-
-export interface SourceSummariesVisit {
-  visitId: string;
-}
-
-export type SourceSummaryEvent = SourceSummariesVisit & SourceSummaryUpdate;
-
-interface ProviderArgs {
-  readBalance: { id: string; refresh?: boolean };
-  save: { revision: string; provider: ProviderInput };
-  delete: { revision: string; id: string };
-  setNetwork: { revision: string } & import("./types").NetworkConfig;
-  /**
-   * Replace the private-network list and switch. A new entry that is not valid refuses the whole
-   * save (`invalid_private_network: <reason> <entry>`); one already in the file is kept as it is.
-   */
-  setPrivateNetwork: { revision: string; allow: string[]; loopback: boolean };
-  reload: Record<string, never>;
-  /**
-   * List the models a saved provider serves now, with models.dev's facts where its endpoint is an
-   * official one. The facts of configured models are brought up to date; nothing is added.
-   */
-  refresh: { id: string };
-  /** Check saved providers (one, or all when `id` is absent): their model list is the probe. */
-  check: { id?: string };
-  /** The models.dev logo of each source asked about, by the key the caller gave it. */
-  logos: { sources: ProviderLogoRequest[] };
-  /**
-   * Preview unsaved connection values: the model list, with models.dev's facts where the endpoint
-   * is an official one. Never writes configuration.
-   */
-  discover: {
-    id?: string;
-    revision?: string;
-    kind: import("./providers").ProviderKind;
-    baseUrl: string;
-    apiKey?: string | null;
-    headers?: import("./types").ProviderHeaders | null;
-  };
-}
-/** What `providers.discover` answers: the models to offer, and the ones listed but not usable. */
-export interface ProviderDiscoverResult {
-  models: import("./types").EtaModelConfig[];
-  unsupported?: import("./types").UnsupportedModel[];
-}
-/**
- * What `providers.refresh` answers: every model the provider lists now (configured or not), the
- * ones listed but not usable, and the configured ids its catalog stopped listing (models.dev only).
- */
-export interface ProviderRefreshResult extends ProviderDiscoverResult {
-  revision: string;
-  delisted?: string[];
-}
-/**
- * One source whose logo is wanted: a models.dev provider id when the caller knows it (a gateway
- * connector), else the base URL, which is matched against the `api` of each models.dev entry.
- */
-export interface ProviderLogoRequest {
-  key: string;
-  id?: string;
-  baseUrl?: string;
-}
-/** What `providers.logos` answers: the SVG of every source that has one, by its key. */
-export interface ProviderLogosResult {
-  logos: Record<string, string>;
-}
-/** What `providers.check` answers: the check of every provider it looked at, by id. */
-export interface ProviderCheckResult {
-  checks: Record<string, import("./types").ProviderCheck>;
-}
-export type ProviderCall = {
-  [A in ProviderAction]: Omit<CallFrame, "target" | "action" | "args"> & {
-    target: "providers";
-    action: A;
-    args: ProviderArgs[A];
-  };
-}[ProviderAction];
-
-/** An existing or newly queued installation, a missing choice, or a request to recheck status. */
-export type LayerTaskResult =
-  | { kind: "task"; taskId: string; created: boolean }
-  | { kind: "project"; choices: { id: string; name: string }[] }
-  | { kind: "worker"; projectId: string }
-  | { kind: "changed" };
-
-/** An existing or newly started installation chat, a missing agent choice, or a status change. */
-export type LayerChatResult =
-  | { kind: "chat"; conversationId: string; created: boolean }
-  | { kind: "agent" }
-  | { kind: "changed" };
-
-/** Per execution machine. Only future workspace allocation follows this setting. */
-export type LayerAction = "status" | "install" | "disable";
-export type LayerStatus =
-  | "automatic"
-  | "enabled"
-  | "disabled"
-  | "available"
-  | "installable"
-  | "installing"
-  | "unsupported"
-  | "needsFuse"
-  | "noPackage"
-  | "locked"
-  | "verifyFailed"
-  | "checksumFailed"
-  | "downloadFailed"
-  | "offline"
-  | "upgrade"
-  | "failed";
-
-/** Read-only checks on the Worker machine. The client owns all copyable commands. */
-export interface LayerChecks {
-  system: string;
-  manager?: "apt" | "dnf";
-  block?: "platform" | "user" | "disk";
-  device?: boolean;
-  helper?: "ready" | "permissions" | "missing";
-}
-/** Supported per-daemon workspace mount capacity bounds for LayerFS v2. */
-export const LAYERFS_MIN_WORKSPACES = 1;
-export const LAYERFS_MAX_WORKSPACES = 256;
-export const LAYERFS_DEFAULT_WORKSPACES = 16;
-
-/** Live host-sandbox LayerFS mount slot usage and limit on one machine. */
-export interface LayerMountSlots {
-  mountedCount: number;
-  maxWorkspaces: number;
-  daemonRunning: boolean;
-}
-
-/** Result of updating a machine's LayerFS max workspaces limit. */
-export type LayerUpdateLimitResult =
-  | {
-      ok: true;
-      maxWorkspaces: number;
-      slots?: LayerMountSlots;
-    }
-  | {
-      ok: false;
-      reason:
-        | "invalid"
-        | "inUse"
-        | "unavailable"
-        | "offline"
-        | "upgrade"
-        | "failed";
-      detail?: string;
-      slots?: LayerMountSlots;
-    };
-
-/** Allocated SQLite file blocks on one machine, across all its projects. */
-export interface LayerStorage {
-  sharedBytes: number;
-  overlays?: { count: number; bytes: number };
-}
-export interface LayerGuide {
-  status: LayerStatus;
-  checks?: LayerChecks & {
-    installed: boolean;
-    storage?: LayerStorage;
-    slots?: LayerMountSlots;
-  };
-  installDir?: string;
-  buildDir?: string;
 }

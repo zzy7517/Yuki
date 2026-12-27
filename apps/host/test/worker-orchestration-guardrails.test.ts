@@ -15,6 +15,7 @@
  *      still allowing `finish_task` and `report_to_leader`.
  *    - Resets to 0 when the human sends a new message.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type {
   BoardTaskDetail,
@@ -79,7 +80,7 @@ async function waitRun(
     `run #${index} of ${taskId} to be ${status} (is ${taskRuns(world, taskId)[index]?.status ?? "none"})`,
     20_000,
   );
-  return taskRuns(world, taskId)[index]!;
+  return expectPresent(taskRuns(world, taskId)[index]);
 }
 
 describe("Worker orchestration guardrails unit tests", () => {
@@ -103,12 +104,12 @@ describe("Worker orchestration guardrails unit tests", () => {
       },
     ]);
     expect(fromWorkerMsg.chainDepth).toBe(7);
-    expect(() =>
-      assertNoReverseMessageWorker(fromWorkerMsg, "task-a", 1),
-    ).toThrow(/Reverse message_worker to #1 is forbidden in this turn/);
-    expect(() =>
-      assertNoReverseMessageWorker(fromWorkerMsg, "task-c", 3),
-    ).not.toThrow();
+    expect(() => {
+      assertNoReverseMessageWorker(fromWorkerMsg, "task-a", 1);
+    }).toThrow(/Reverse message_worker to #1 is forbidden in this turn/u);
+    expect(() => {
+      assertNoReverseMessageWorker(fromWorkerMsg, "task-c", 3);
+    }).not.toThrow();
 
     // 3. Driven by ask_leader / report_to_leader -> carries chainDepth, does NOT block parent replying via message_worker.
     const fromSubtaskQuestion = deriveTurnOrchestrationState(0, [
@@ -125,9 +126,9 @@ describe("Worker orchestration guardrails unit tests", () => {
     ]);
     expect(fromSubtaskQuestion.chainDepth).toBe(4);
     expect(fromSubtaskQuestion.messageWorkerSenders.size).toBe(0);
-    expect(() =>
-      assertNoReverseMessageWorker(fromSubtaskQuestion, "task-child", 2),
-    ).not.toThrow();
+    expect(() => {
+      assertNoReverseMessageWorker(fromSubtaskQuestion, "task-child", 2);
+    }).not.toThrow();
 
     // 4. Human message arriving after a Worker message resets depth to 0 and clears reverse block.
     const resetByHuman = deriveTurnOrchestrationState(0, [
@@ -145,9 +146,9 @@ describe("Worker orchestration guardrails unit tests", () => {
     ]);
     expect(resetByHuman.chainDepth).toBe(0);
     expect(resetByHuman.messageWorkerSenders.size).toBe(0);
-    expect(() =>
-      assertNoReverseMessageWorker(resetByHuman, "task-a", 1),
-    ).not.toThrow();
+    expect(() => {
+      assertNoReverseMessageWorker(resetByHuman, "task-a", 1);
+    }).not.toThrow();
   });
 
   it("enforces soft reminder at hop 8 and hard refusal past hop 16", () => {
@@ -172,7 +173,7 @@ describe("Worker orchestration guardrails unit tests", () => {
     expect(hop16.reminder).toContain("0 remaining");
 
     expect(() => checkChainDepthBudget(16)).toThrow(
-      /Delegation chain depth limit \(16\/16\) reached/,
+      /Delegation chain depth limit \(16\/16\) reached/u,
     );
   });
 });
@@ -299,8 +300,8 @@ describe("Worker orchestration guardrails host integration", () => {
         { title: "Worker C", description: "WORKER_C_START", assignee: ada.id },
       ],
     });
-    const taskB = created.tasks[0]!;
-    const taskC = created.tasks[1]!;
+    const taskB = expectPresent(created.tasks[0]);
+    const taskC = expectPresent(created.tasks[1]);
     taskBNum = taskB.number;
     taskCNum = taskC.number;
     await world.follow(`tasks.${taskB.id}`);
@@ -322,7 +323,7 @@ describe("Worker orchestration guardrails host integration", () => {
         ],
       },
     );
-    const taskA = createdA.tasks[0]!;
+    const taskA = expectPresent(createdA.tasks[0]);
     taskANum = taskA.number;
     await world.follow(`tasks.${taskA.id}`);
     await waitRun(world, taskA.id, "completed", 0);
@@ -331,7 +332,7 @@ describe("Worker orchestration guardrails host integration", () => {
 
     expect(results.aToB?.refused).toBe(false);
     expect(results.bReverseToA?.refused).toBe(true);
-    expect(results.bReverseToA?.text).toMatch(/Reverse message_worker/);
+    expect(results.bReverseToA?.text).toMatch(/Reverse message_worker/u);
     expect(results.bForwardToC?.refused).toBe(false);
 
     // Human message resets reverse block on B -> B can now message A.
@@ -340,7 +341,9 @@ describe("Worker orchestration guardrails host integration", () => {
       status: "in_progress",
     });
     await world.send({
-      conversationId: taskDetail(world, taskB.id)!.executionConversationId!,
+      conversationId: expectPresent(
+        taskDetail(world, taskB.id)?.executionConversationId,
+      ),
       text: "HUMAN_UNBLOCK_B",
     });
     await waitRun(world, taskB.id, "completed", 2);
@@ -361,15 +364,17 @@ describe("Worker orchestration guardrails host integration", () => {
         ],
       },
     );
-    const parentTask = parentMade.tasks[0]!;
+    const parentTask = expectPresent(parentMade.tasks[0]);
     taskANum = parentTask.number;
     await world.follow(`tasks.${parentTask.id}`);
     await waitRun(world, parentTask.id, "completed", 0);
     expect(results.parentCreateChild?.refused).toBe(false);
 
-    const childTask = world.host.product.tasks.board
-      .list()
-      .find((t) => t.parentId === parentTask.id)!;
+    const childTask = expectPresent(
+      world.host.product.tasks.board
+        .list()
+        .find((t) => t.parentId === parentTask.id),
+    );
     expect(childTask).toBeDefined();
     childNum = childTask.number;
     await world.follow(`tasks.${childTask.id}`);
@@ -380,7 +385,7 @@ describe("Worker orchestration guardrails host integration", () => {
     expect(results.parentAnswerChild?.refused).toBe(false);
     expect(results.childReverseMsgToParent?.refused).toBe(true);
     expect(results.childReverseMsgToParent?.text).toMatch(
-      /Reverse message_worker/,
+      /Reverse message_worker/u,
     );
     expect(results.childReportToParent?.refused).toBe(false);
   }, 30_000);
@@ -434,7 +439,7 @@ describe("Worker orchestration guardrails host integration", () => {
         return;
       }
 
-      const hopMatch = /CHAIN_STEP_(\d+)/.exec(said.input);
+      const hopMatch = /CHAIN_STEP_(\d+)/u.exec(said.input);
       if (hopMatch !== null && !said.input.includes("HUMAN_RESET_WORKER")) {
         const currentHop = Number(hopMatch[1]);
         if (currentHop < CHAIN_DEPTH_HARD_LIMIT - 1) {
@@ -498,7 +503,7 @@ describe("Worker orchestration guardrails host integration", () => {
       runtimes: registryOf(runtimeOf("claude", turn)),
       leaderReportBatch: {
         batchWindowMs: 50,
-        rateLimitWindowMs: 1_000,
+        rateLimitWindowMs: 1000,
         rateLimitMax: 5,
       },
     });
@@ -525,8 +530,8 @@ describe("Worker orchestration guardrails host integration", () => {
         },
       ],
     });
-    const sideTask = side.tasks[0]!;
-    const thirdTask = side.tasks[1]!;
+    const sideTask = expectPresent(side.tasks[0]);
+    const thirdTask = expectPresent(side.tasks[1]);
     sideTargetNum = sideTask.number;
     thirdTargetNum = thirdTask.number;
     depth16TaskId = sideTask.id;
@@ -536,21 +541,23 @@ describe("Worker orchestration guardrails host integration", () => {
     await waitRun(world, thirdTask.id, "completed", 0);
 
     // Seed a task directly at hop 6 (so the next hops cleanly test hop 7 -> hop 8 soft threshold -> ... -> hop 16 -> hop 17 hard cap quickly without spawning 16 git worktrees).
-    const seedTask = world.host.product.tasks.board.make(
-      {
-        projectId: project.id,
-        tasks: [
-          {
-            title: "Chain hop 6",
-            description: "CHAIN_STEP_6",
-            assignee: worker.id,
-          },
-        ],
-        workspace: "local",
-        chainDepth: 6,
-      },
-      { kind: "user", agentId: null },
-    )[0]!;
+    const seedTask = expectPresent(
+      world.host.product.tasks.board.make(
+        {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Chain hop 6",
+              description: "CHAIN_STEP_6",
+              assignee: worker.id,
+            },
+          ],
+          workspace: "local",
+          chainDepth: 6,
+        },
+        { kind: "user", agentId: null },
+      )[0],
+    );
     await world.follow(`tasks.${seedTask.id}`);
 
     // Wait for the chain to reach depth 16, hit refusal on hop 17, and wake Leader with DEPTH_16_REPORT.
@@ -579,18 +586,18 @@ describe("Worker orchestration guardrails host integration", () => {
     // At depth 16: both create_subtask and message_worker are refused, while report_to_leader succeeded!
     expect(depth16SubtaskBlocked?.refused).toBe(true);
     expect(depth16SubtaskBlocked?.text).toMatch(
-      /Delegation chain depth limit \(16\/16\) reached/,
+      /Delegation chain depth limit \(16\/16\) reached/u,
     );
     expect(depth16MsgBlocked?.refused).toBe(true);
     expect(depth16MsgBlocked?.text).toMatch(
-      /Delegation chain depth limit \(16\/16\) reached/,
+      /Delegation chain depth limit \(16\/16\) reached/u,
     );
     expect(depth16ReportToLeader?.refused).toBe(false);
 
     // Global Leader woken by depth-16 report inherited depth 16 -> cannot auto-dispatch hop 17!
     expect(leaderBlockedDispatch?.refused).toBe(true);
     expect(leaderBlockedDispatch?.text).toMatch(
-      /Delegation chain depth limit \(16\/16\) reached/,
+      /Delegation chain depth limit \(16\/16\) reached/u,
     );
 
     // Human sends a new message to Leader -> resets Leader's chain depth to 0 -> dispatch succeeds with no budget warning!
@@ -598,15 +605,20 @@ describe("Worker orchestration guardrails host integration", () => {
       conversationId: doorId,
       text: "HUMAN_RESET_LEADER",
     });
-    await world.settled(doorId, sentLeader.replies.at(-1)!.id, "done");
+    await world.settled(
+      doorId,
+      expectPresent(sentLeader.replies.at(-1)).id,
+      "done",
+    );
     expect(leaderAfterHumanDispatch?.refused).toBe(false);
     expect(leaderAfterHumanDispatch?.text).not.toContain("[Chain budget:");
 
     // Human sends a new message to the depth-16 Worker -> resets Worker's chain depth to 0 -> create_subtask succeeds!
     await waitRun(world, depth16TaskId, "completed", 1);
     await world.send({
-      conversationId: taskDetail(world, depth16TaskId)!
-        .executionConversationId!,
+      conversationId: expectPresent(
+        taskDetail(world, depth16TaskId)?.executionConversationId,
+      ),
       text: "HUMAN_RESET_WORKER",
     });
     await waitRun(world, depth16TaskId, "completed", 2);

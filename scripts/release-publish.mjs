@@ -36,7 +36,7 @@ export const PLATFORMS = {
 };
 
 function escapeRegExp(text) {
-  return text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  return text.replaceAll(/[.*+?^${}()|[\]\\]/gu, String.raw`\$&`);
 }
 
 function blockPattern(startMarker, endMarker) {
@@ -115,7 +115,7 @@ export function mergeReleaseNotes({
   if (!spec) {
     throw new Error(`Unsupported release platform: ${platform}`);
   }
-  const normalized = (existingBody ?? "").replace(/\r\n/gu, "\n");
+  const normalized = (existingBody ?? "").replaceAll("\r\n", "\n");
   const blocks = new Map();
   let remainder = normalized.replace(blockPattern(META_START, META_END), "");
 
@@ -142,7 +142,7 @@ export function mergeReleaseNotes({
     .filter((line) => line.trim() !== spec.legacyNote);
   const customNotes = customLines
     .join("\n")
-    .replace(/\n{3,}/gu, "\n\n")
+    .replaceAll(/\n{3,}/gu, "\n\n")
     .trim();
 
   const sections = [renderMetaBlock({ tag, commit })];
@@ -191,7 +191,9 @@ export async function publishRelease(env, request = fetch) {
   const platform = env.RELEASE_PLATFORM?.trim();
   const assetPath = env.RELEASE_ASSET_PATH?.trim();
 
-  if (!token) throw new Error("Missing GITHUB_TOKEN");
+  if (!token) {
+    throw new Error("Missing GITHUB_TOKEN");
+  }
   if (!repository || !REPOSITORY_RE.test(repository)) {
     throw new Error(`Invalid GITHUB_REPOSITORY: ${repository}`);
   }

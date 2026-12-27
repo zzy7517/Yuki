@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 // The setting rows of Settings (ui/setting.tsx): a group is one card with a hairline between
@@ -24,7 +25,7 @@ type App = Awaited<ReturnType<typeof page>>;
 const box = (app: App, selector: string): Box => {
   const found = app.layout(selector);
   expect(found).not.toBeNull();
-  return found!;
+  return expectPresent(found);
 };
 /** The middle of `a` is at the height of the middle of `b`. */
 const midway = (a: Box, b: Box) =>

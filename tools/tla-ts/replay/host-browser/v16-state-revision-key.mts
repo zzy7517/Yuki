@@ -51,7 +51,9 @@ const held: {
 const live = { state: undefined as AnyRecord | undefined };
 const log: string[] = [];
 h.wire.attachSink((addressed) => {
-  if (addressed.socketId !== 1) return;
+  if (addressed.socketId !== 1) {
+    return;
+  }
   const frame = addressed.frame as AnyRecord;
   if (frame.type === "state" && frame.snapshot !== undefined) {
     held.sections = frame.snapshot.sections;
@@ -86,8 +88,9 @@ const clientShows = (): string => {
   if (
     sec !== undefined &&
     (live.state === undefined || sec.updatedAt >= live.state.updatedAt)
-  )
+  ) {
     return `section -> title=${String(sec.title)} loading=${String(sec.loading)}`;
+  }
   return live.state === undefined
     ? "initial"
     : `live -> title=${String(live.state.title)} loading=${String(live.state.loading)}`;
@@ -147,8 +150,9 @@ await step('(5) tick T2 again: title -> "Title 5"', T2, {
 console.log("\n(6) a client that connects NOW gets a fresh snapshot:");
 let toSocket2: AnyRecord | undefined;
 h.wire.attachSink((addressed) => {
-  if (addressed.socketId === 2 && toSocket2 === undefined)
+  if (addressed.socketId === 2 && toSocket2 === undefined) {
     toSocket2 = addressed.frame as AnyRecord;
+  }
 });
 h.wire.subscribe(2, target);
 console.log(

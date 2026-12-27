@@ -8,9 +8,10 @@
 import type {
   BoardTaskDetail,
   WorkspacePullRequestState,
+  WorkspacePullRequestView,
   WorkspaceStatusView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { uiText } from "../../i18n";
 import { problemText } from "../../services/problem-text";
 
@@ -23,10 +24,13 @@ import { problemText } from "../../services/problem-text";
 export function workspaceOf(
   task: Pick<BoardTaskDetail, "projectId" | "workspace" | "workspaces">,
 ): { projectId: string } | undefined {
-  if (task.workspace.mode === "local" && task.projectId !== null)
+  if (task.workspace.mode === "local" && task.projectId !== null) {
     return { projectId: task.projectId };
+  }
   const made = (task.workspaces ?? []).find((one) => one.path !== null);
-  if (made !== undefined) return { projectId: made.projectId };
+  if (made !== undefined) {
+    return { projectId: made.projectId };
+  }
   // A host older than `workspaces` tells of the one there is: the task's own project's.
   return task.workspaces === undefined &&
     task.workspace.path !== null &&
@@ -50,8 +54,12 @@ export function notGit(status: WorkspaceStatusView | undefined): boolean {
  * not.
  */
 export function branchWords(status: WorkspaceStatusView | undefined): string {
-  if (status === undefined) return "";
-  if (notGit(status)) return uiText("workspaceNotRepository");
+  if (status === undefined) {
+    return "";
+  }
+  if (notGit(status)) {
+    return uiText("workspaceNotRepository");
+  }
   return status.branch ?? uiText("workspaceBranchUnknown");
 }
 
@@ -66,6 +74,52 @@ const reviewStates = {
 export function pullRequestState(state: WorkspacePullRequestState) {
   const { icon, tone, label } = reviewStates[state];
   return { icon, tone, stateText: uiText(label) };
+}
+
+/** Shared presentation for both the workspace branch PR link and the composer status badge. */
+export interface PullRequestBadgePresentation {
+  icon: "gitPullRequest" | "gitMerge";
+  tone: "green" | "muted" | "purple";
+  stateText: string;
+  url: string;
+  label: string;
+  fullLabel: string;
+  iconTestID: string;
+}
+
+export function pullRequestBadge(
+  pr: WorkspacePullRequestView | null,
+  testIdPrefix: string,
+): PullRequestBadgePresentation | null {
+  if (pr === null) {
+    return null;
+  }
+  const meta = pullRequestState(pr.state);
+  const label =
+    pr.state === "open"
+      ? uiText("workspacePrNumber", { number: pr.number })
+      : uiText("workspacePrBadgeLabel", {
+          number: pr.number,
+          state: meta.stateText,
+        });
+  const fullLabel =
+    pr.title !== undefined && pr.title !== ""
+      ? uiText("workspacePrBadgeTitle", {
+          number: pr.number,
+          state: meta.stateText,
+          title: pr.title,
+        })
+      : uiText("workspacePrBadgeLabel", {
+          number: pr.number,
+          state: meta.stateText,
+        });
+  return {
+    ...meta,
+    url: pr.url,
+    label,
+    fullLabel,
+    iconTestID: `${testIdPrefix}-${pr.state}`,
+  };
 }
 
 /** Whether a file opens on its diff: where git listed it as changed. Any other opens on its words. */
@@ -111,13 +165,15 @@ export function commitFailure(problem: unknown): string {
  * none; else what went wrong.
  */
 export function openedFailure(problem: unknown): string {
-  if (codeOf(problem) === "stale_comparison") return uiText("workspaceStale");
+  if (codeOf(problem) === "stale_comparison") {
+    return uiText("workspaceStale");
+  }
   return codeOf(problem) === "no_such_change"
     ? uiText("workspaceNoChange")
     : workspaceProblem(problem);
 }
 
-export function workspaceProblem(problem: unknown) {
+export function workspaceProblem(problem: unknown): string {
   switch (codeOf(problem)) {
     case "file_changed":
       return uiText("workspaceChanged");

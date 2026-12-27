@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/member-rate.tsx";
@@ -29,7 +30,7 @@ test("steps pill beside the speed never squeezes or clips the output rate in the
     height: 900,
     locale: "en-US",
   });
-  const shown = app.layout(rate)!;
+  const shown = expectPresent(app.layout(rate));
   expect(app.texts()).toContain("Steps 39/39");
   expect(shown.hidden).toBe(false);
   expect(shown.clipped).toBe(false);

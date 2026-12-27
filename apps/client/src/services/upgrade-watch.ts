@@ -3,6 +3,13 @@ import {
   UPGRADE_STATES,
   type UpgradeStatusView,
 } from "@yuki/client-contracts";
+import {
+  isRecord,
+  isList,
+  isStringArray,
+  isOneOf,
+  parseJson,
+} from "@yuki/json";
 import { AUTHED_GET_TIMEOUTS, authedGet } from "./authed-fetch";
 import { hostStorageKey, type HostAddress } from "./host-storage-key";
 import { signal, Storage, untracked } from "nsh";
@@ -13,11 +20,42 @@ export function verifiedUpdate(status: UpgradeStatusView): boolean {
     status.state === "done" &&
     status.phase === "verifying" &&
     !status.failedPhase &&
-    !status.error &&
+    (status.error === undefined || status.error === "") &&
     !!status.from.trim() &&
-    !!status.to?.trim() &&
+    (status.to?.trim() ?? "") !== "" &&
     status.to !== status.from
   );
+}
+
+/** Only the host on the freshly installed, clean checkout can confirm a mismatched desktop upgrade. */
+export async function verifyRestart(
+  address: HostAddress,
+  id: string,
+  commit: string,
+): Promise<boolean> {
+  if (address.relay) {
+    return false;
+  }
+  try {
+    const response = await authedGet(address, "/upgrade/verification", {
+      signal: AbortSignal.timeout(AUTHED_GET_TIMEOUTS.probe),
+      cache: "no-store",
+    });
+    if (response.status !== 200) {
+      return false;
+    }
+    const proof: unknown = await response.json();
+    return (
+      typeof proof === "object" &&
+      proof !== null &&
+      "id" in proof &&
+      proof.id === id &&
+      "commit" in proof &&
+      proof.commit === commit
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** An upgrade ended without succeeding (`failed`, `rolled-back`, `broken`, `cancelled`, `lost`). */
@@ -37,21 +75,32 @@ const idleInterval = 20_000;
 // Host away for five minutes is not normal: the update screen says so then. The upgrade is only
 // given up on (and the app goes back to reconnecting as usual) well after that.
 const restartWindow = 30 * 60_000;
-const phases: readonly string[] = UPGRADE_PHASES;
-const states: readonly string[] = UPGRADE_STATES;
 
-function isUpgradeStatus(value: unknown): value is UpgradeStatusView {
-  if (!value || typeof value !== "object") return false;
-  const state = value as Partial<UpgradeStatusView>;
+function isBusyItem(item: unknown): boolean {
   return (
+    isRecord(item) &&
+    isOneOf(item.kind, ["task", "reply"]) &&
+    typeof item.name === "string" &&
+    (item.number === undefined || typeof item.number === "number")
+  );
+}
+
+function isUpgradeStatus(state: unknown): state is UpgradeStatusView {
+  return (
+    isRecord(state) &&
     typeof state.id === "string" &&
     typeof state.from === "string" &&
     (state.to === undefined || typeof state.to === "string") &&
     typeof state.startedAt === "number" &&
-    states.includes(state.state ?? "") &&
-    phases.includes(state.phase ?? "") &&
-    (state.failedPhase === undefined || phases.includes(state.failedPhase)) &&
-    Array.isArray(state.log)
+    (state.finishedAt === undefined || typeof state.finishedAt === "number") &&
+    (state.error === undefined || typeof state.error === "string") &&
+    isOneOf(state.state, UPGRADE_STATES) &&
+    isOneOf(state.phase, UPGRADE_PHASES) &&
+    (state.failedPhase === undefined ||
+      isOneOf(state.failedPhase, UPGRADE_PHASES)) &&
+    (state.busy === undefined ||
+      (isList(state.busy) && state.busy.every(isBusyItem))) &&
+    isStringArray(state.log)
   );
 }
 
@@ -67,10 +116,18 @@ async function readUpgradeStatus(
       signal,
       cache: "no-store",
     });
-    if (response.status === 204) return { status: null };
-    if (!response.ok) return response.status >= 500 ? "unavailable" : "unknown";
-    if (!response.headers.get("content-type")?.includes("application/json"))
+    if (response.status === 204) {
+      return { status: null };
+    }
+    if (!response.ok) {
+      return response.status >= 500 ? "unavailable" : "unknown";
+    }
+    if (
+      response.headers.get("content-type")?.includes("application/json") !==
+      true
+    ) {
       return "unknown";
+    }
     const status: unknown = await response.json();
     return status === null || isUpgradeStatus(status) ? { status } : "unknown";
   } catch {
@@ -103,7 +160,9 @@ function sameUpgradeAddress(
   a: HostAddress | undefined,
   b: HostAddress,
 ): boolean {
-  if (!a) return false;
+  if (!a) {
+    return false;
+  }
   return (
     a.origin === b.origin &&
     a.token === b.token &&
@@ -116,6 +175,23 @@ function sameUpgradeAddress(
 export type WireUpgradeStatusReader = (
   signal: AbortSignal,
 ) => Promise<{ status: unknown } | "unavailable" | "unknown">;
+
+async function storeHint(key: string, hint?: UpgradeHint): Promise<void> {
+  try {
+    await (hint
+      ? Storage.setItem(key, JSON.stringify(hint))
+      : Storage.removeItem(key));
+  } catch {
+    // A failed restart hint must not interrupt a live upgrade.
+  }
+}
+
+function forget(probe: Probe): void {
+  if (probe.key !== undefined && probe.key !== "") {
+    void storeHint(probe.key);
+  }
+  probe.savedAt = 0;
+}
 
 export function createUpgradeWatch(
   onFinished: () => void,
@@ -134,9 +210,13 @@ export function createUpgradeWatch(
 
   function taken(next: UpgradeStatusView | undefined): void {
     status.set(next);
-    if (next === undefined) return;
+    if (next === undefined) {
+      return;
+    }
     if (next.state === "running") {
-      if (followed !== next.id) outcome.set(undefined);
+      if (followed !== next.id) {
+        outcome.set(undefined);
+      }
       followed = next.id;
     } else if (followed === next.id && followed !== undefined) {
       // Consume this run once. Idle polls still update Settings, but must not
@@ -147,20 +227,26 @@ export function createUpgradeWatch(
     }
   }
 
-  function forget(probe: Probe) {
-    if (probe.key) void Storage.removeItem(probe.key).catch(() => {});
-    probe.savedAt = 0;
-  }
-
-  async function restore(probe: Probe) {
-    if (!probe.key) return;
+  async function restore(probe: Probe): Promise<void> {
+    if (probe.key === undefined || probe.key === "") {
+      return;
+    }
     try {
       const saved = await Storage.getItem(probe.key);
-      if (!saved || current !== probe || probe.answered) return;
-      const hint = JSON.parse(saved) as UpgradeHint;
       if (
+        saved === null ||
+        saved === "" ||
+        current !== probe ||
+        probe.answered
+      ) {
+        return;
+      }
+      const hint = parseJson(saved);
+      if (
+        !isRecord(hint) ||
         !isUpgradeStatus(hint.status) ||
         hint.status.state !== "running" ||
+        typeof hint.seenAt !== "number" ||
         !Number.isFinite(hint.seenAt) ||
         hint.seenAt > Date.now() ||
         Date.now() - hint.seenAt >= restartWindow
@@ -181,14 +267,17 @@ export function createUpgradeWatch(
     probe: Probe,
     next: UpgradeStatusView,
     previous?: UpgradeStatusView,
-  ) {
-    if (!probe.key) return;
+  ): void {
+    if (probe.key === undefined || probe.key === "") {
+      return;
+    }
     if (
       next.id === previous?.id &&
       next.phase === previous.phase &&
       Date.now() - probe.savedAt < idleInterval
-    )
+    ) {
       return;
+    }
     // Persist only the identifying phase and versions, never logs or credentials.
     const { id, state, phase, from, to, startedAt } = next;
     const hint: UpgradeHint = {
@@ -196,10 +285,10 @@ export function createUpgradeWatch(
       seenAt: probe.seenAt,
     };
     probe.savedAt = probe.seenAt;
-    void Storage.setItem(probe.key, JSON.stringify(hint)).catch(() => {});
+    void storeHint(probe.key, hint);
   }
 
-  async function read(probe: Probe) {
+  async function read(probe: Probe): Promise<void> {
     // Relayed hosts have no direct HTTP origin reachable from the client; query over Wire when wired up.
     if (probe.address.relay && !readOverWire) {
       unreachable.set(false);
@@ -207,10 +296,9 @@ export function createUpgradeWatch(
     }
     const request = new AbortController();
     probe.request = request;
-    const timeout = setTimeout(
-      () => request.abort(),
-      AUTHED_GET_TIMEOUTS.probe,
-    );
+    const timeout = setTimeout(() => {
+      request.abort();
+    }, AUTHED_GET_TIMEOUTS.probe);
     let reply: { status: UpgradeStatusView | null } | "unavailable" | "unknown";
     if (probe.address.relay) {
       try {
@@ -230,7 +318,9 @@ export function createUpgradeWatch(
       reply = await readUpgradeStatus(probe.address, request.signal);
     }
     clearTimeout(timeout);
-    if (current !== probe) return;
+    if (current !== probe) {
+      return;
+    }
     probe.request = undefined;
     unreachable.set(reply === "unavailable");
     const previous = untracked(status);
@@ -260,10 +350,14 @@ export function createUpgradeWatch(
         probe.supported = true;
         probe.seenAt = Date.now();
         taken(result ?? undefined);
-        if (ended) onFinished();
-        if (reply.status?.state === "running")
+        if (ended === true) {
+          onFinished();
+        }
+        if (reply.status?.state === "running") {
           remember(probe, reply.status, previous);
-        else if (probe.savedAt || !previous) forget(probe);
+        } else if (probe.savedAt || !previous) {
+          forget(probe);
+        }
       }
     }
     if (probe.rerun) {
@@ -276,8 +370,10 @@ export function createUpgradeWatch(
     }
   }
 
-  function refresh() {
-    if (!current) return;
+  function refresh(): void {
+    if (!current) {
+      return;
+    }
     clearTimeout(current.timer);
     if (current.request) {
       current.rerun = true;
@@ -286,8 +382,10 @@ export function createUpgradeWatch(
     }
   }
 
-  function start(address: HostAddress | null) {
-    if (address && sameUpgradeAddress(current?.address, address)) return;
+  function start(address: HostAddress | null): void {
+    if (address && sameUpgradeAddress(current?.address, address)) {
+      return;
+    }
     current?.request?.abort();
     clearTimeout(current?.timer);
     current = address
@@ -318,13 +416,17 @@ export function createUpgradeWatch(
     start,
     refresh,
     // A short run may already have ended by the first poll after upgrade.start.
-    follow(id: string) {
-      if (!current || consumed === id) return;
+    follow(id: string): void {
+      if (!current || consumed === id) {
+        return;
+      }
       followed = id;
       refresh();
     },
     outcome,
     /** The user has seen how the followed upgrade ended. */
-    acknowledge: () => outcome.set(undefined),
+    acknowledge(): void {
+      outcome.set(undefined);
+    },
   };
 }

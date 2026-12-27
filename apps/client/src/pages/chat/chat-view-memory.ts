@@ -34,7 +34,9 @@ const memory = new Map<string, ChatViewMemoryEntry>();
 
 function ensureEntry(scope: string): ChatViewMemoryEntry {
   const existing = getLru(memory, scope);
-  if (existing) return existing;
+  if (existing) {
+    return existing;
+  }
   const created: ChatViewMemoryEntry = { processFolds: new Map() };
   setLru(memory, scope, created, MAX_VIEW_MEMORY_CHATS);
   return created;
@@ -62,9 +64,13 @@ export function setChatScrollMemory(
 
 export function clearChatScrollMemory(scope: string): void {
   const entry = memory.get(scope);
-  if (!entry) return;
+  if (!entry) {
+    return;
+  }
   entry.scroll = undefined;
-  if (entry.processFolds.size === 0) memory.delete(scope);
+  if (entry.processFolds.size === 0) {
+    memory.delete(scope);
+  }
 }
 
 export function getProcessFolds(
@@ -72,7 +78,9 @@ export function getProcessFolds(
   messageId: string,
 ): Record<number, boolean> | undefined {
   const entry = getLru(memory, scope);
-  if (!entry) return undefined;
+  if (!entry) {
+    return undefined;
+  }
   const folds = getLru(entry.processFolds, messageId);
   return folds ? { ...folds } : undefined;
 }
@@ -86,7 +94,9 @@ export function setProcessFold(
   const entry = ensureEntry(scope);
   const existing = getLru(entry.processFolds, messageId);
   const next = { ...existing };
-  for (const ordinal of ordinals) next[ordinal] = open;
+  for (const ordinal of ordinals) {
+    next[ordinal] = open;
+  }
   setLru(entry.processFolds, messageId, next, MAX_PROCESS_FOLD_MESSAGES);
   return next;
 }

@@ -19,12 +19,11 @@ import {
 } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Artifacts } from "../src/artifacts";
 import { ArtifactSharing, privateIPv4 } from "../src/artifacts/lan";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { Store } from "../src/store";
+import { Store, sqlNumber } from "@yuki/host-core/store";
 
 // Simulate the NIC and transport only. No test binds or connects beyond loopback.
 const nic = vi.hoisted(() => ({
@@ -49,12 +48,13 @@ vi.mock("node:http", async (original) => {
       Object.defineProperty(server, "listen", {
         value: (port: number, host: string) => {
           nic.binds.push(host);
-          if (host !== "127.0.0.1")
-            server.prependListener("connection", (socket) =>
+          if (host !== "127.0.0.1") {
+            server.prependListener("connection", (socket) => {
               Object.defineProperty(socket, "remoteAddress", {
                 get: () => nic.peer,
-              }),
-            );
+              });
+            });
+          }
           return listen(port, "127.0.0.1");
         },
       });
@@ -92,9 +92,7 @@ beforeEach(async () => {
   const db = openDatabase(join(root, "host.db"));
   applyMigrations(
     db,
-    loadMigrations(
-      fileURLToPath(new URL("../src/migrations/", import.meta.url)),
-    ),
+    loadMigrations(join(import.meta.dirname, "../src/migrations/")),
   );
   store = new Store(db);
   art = new Artifacts(store, { dir: join(root, "artifacts") });
@@ -130,7 +128,9 @@ async function get(
       },
       (res) => {
         const parts: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => parts.push(chunk));
+        res.on("data", (chunk: Buffer) => {
+          parts.push(chunk);
+        });
         res.on("end", () => {
           const bytes = Buffer.concat(parts);
           resolve({
@@ -148,8 +148,10 @@ async function get(
   });
 }
 function pageUrl(html: string): string {
-  const url = /<iframe [^>]*src="([^"]+)"/.exec(html)?.[1];
-  if (!url) throw new Error("No iframe");
+  const url = /<iframe [^>]*src="([^"]+)"/u.exec(html)?.[1];
+  if (url === undefined || url === "") {
+    throw new Error("No iframe");
+  }
   return url;
 }
 function key(address: string) {
@@ -157,7 +159,9 @@ function key(address: string) {
 }
 async function start(artifact = id) {
   const { url } = await share.lan(artifact, "start");
-  if (!url) throw new Error("Share did not start");
+  if (url === null || url === "") {
+    throw new Error("Share did not start");
+  }
   return url;
 }
 
@@ -172,10 +176,17 @@ it("binds only a real private IPv4 interface and never opens a port for status",
     "100.65.1.2",
     "192.168.888.1",
     "8.8.8.8",
-  ])
+  ]) {
     expect(privateIPv4(ip)).toBe(false);
-  for (const ip of ["10.0.0.1", "192.168.1.1", "172.16.0.2", "172.31.255.254"])
+  }
+  for (const ip of [
+    "10.0.0.1",
+    "192.168.1.1",
+    "172.16.0.2",
+    "172.31.255.254",
+  ]) {
     expect(privateIPv4(ip)).toBe(true);
+  }
   expect(await share.lan(id, "status")).toEqual({ url: null });
   nic.address = "203.0.113.1";
   await expect(start()).rejects.toThrow("No private IPv4");
@@ -197,23 +208,23 @@ it("separates shell and page credentials, serves local libraries and blocks othe
   const page = pageUrl(shell.text);
   const entry = await get(page);
   expect(entry.text).toContain("Version one");
-  expect(entry.text).toContain(page + "_libs/react.js");
+  expect(entry.text).toContain(`${page}_libs/react.js`);
   expect(entry.headers["content-security-policy"]).toContain(
     "sandbox allow-scripts allow-forms",
   );
   expect(entry.headers["referrer-policy"]).toBe("no-referrer");
   expect(entry.text).not.toContain(key(url));
-  expect(entry.text).not.toMatch(/yuki_session|access-token|ShellToken/);
-  expect((await get(page + "_libs/react.js", { origin: "null" })).status).toBe(
-    200,
-  );
-  expect((await get(page + "inside.js")).text).toContain("document.referrer");
-  expect((await get(page + "../state.json")).status).toBe(404);
+  expect(entry.text).not.toMatch(/yuki_session|access-token|ShellToken/u);
+  const library = await get(`${page}_libs/react.js`, { origin: "null" });
+  expect(library.status).toBe(200);
+  const insideScript = await get(`${page}inside.js`);
+  expect(insideScript.text).toContain("document.referrer");
+  const parentState = await get(`${page}../state.json`);
+  expect(parentState.status).toBe(404);
   expect((await get(page.replace(key(page), key(url)))).status).toBe(404);
   expect((await get(url.replace(key(url), key(page)))).status).toBe(404);
-  expect((await get(page.replace(/1\/$/, "app.webmanifest?v=1"))).status).toBe(
-    404,
-  );
+  const manifest = await get(page.replace(/1\/$/u, "app.webmanifest?v=1"));
+  expect(manifest.status).toBe(404);
   for (const headers of [
     { host: "rebound.test" },
     { origin: "null" },
@@ -223,7 +234,8 @@ it("separates shell and page credentials, serves local libraries and blocks othe
   ]) {
     expect((await get(url, headers)).status).toBe(404);
   }
-  expect((await get(url + "comments")).status).toBe(404);
+  const comments = await get(`${url}comments`);
+  expect(comments.status).toBe(404);
   expect((await get(url, {}, "{}")).status).toBe(404);
 });
 
@@ -232,26 +244,27 @@ it("keeps PWA scope and install address across restart without restoring network
     share.open(id),
     share.open(id, 1),
   ]);
-  expect(other.url).toBe(url + "?v=1");
+  expect(other.url).toBe(`${url}?v=1`);
   const home = new URL(url).pathname;
-  const manifest = await get(url + "app.webmanifest");
+  const manifest = await get(`${url}app.webmanifest`);
   expect(JSON.parse(manifest.text)).toMatchObject({
     scope: home,
     start_url: home,
     id: home,
     display: "standalone",
   });
-  const worker = await get(url + "app-sw.js");
+  const worker = await get(`${url}app-sw.js`);
   expect(worker.headers["service-worker-allowed"]).toBe(home);
   expect(worker.text).not.toContain("caches.");
   for (const size of [192, 512]) {
-    const icon = await get(url + "icon-" + size + ".png");
+    const icon = await get(`${url}icon-${size}.png`);
     expect(icon.headers["content-type"]).toBe("image/png");
     expect(icon.bytes.readUInt32BE(16)).toBe(size);
     expect(icon.bytes.readUInt32BE(20)).toBe(size);
   }
   const lan = await start();
-  expect((await get(lan + "app.webmanifest")).status).toBe(404);
+  const lanManifest = await get(`${lan}app.webmanifest`);
+  expect(lanManifest.status).toBe(404);
   expect(
     readFileSync(join(art.directory, ".browser.json"), "utf8"),
   ).not.toContain(key(lan));
@@ -279,7 +292,7 @@ it("allows same-origin LAN comments only, isolated by invitation and version, ne
   expect(url).not.toContain(id);
   expect(await start()).toBe(url);
   const page = pageUrl((await get(url)).text);
-  const endpoint = url + "comments";
+  const endpoint = `${url}comments`;
   const headers = {
     origin: new URL(url).origin,
     "content-type": "application/json",
@@ -300,7 +313,8 @@ it("allows same-origin LAN comments only, isolated by invitation and version, ne
   nic.peer = "203.0.113.2";
   expect((await get(url)).status).toBe(404);
   nic.peer = "10.1.1.1";
-  expect((await get(page + "comments", headers, message)).status).toBe(404);
+  const sentComment = await get(`${page}comments`, headers, message);
+  expect(sentComment.status).toBe(404);
   expect(
     (
       await get(
@@ -322,8 +336,11 @@ it("allows same-origin LAN comments only, isolated by invitation and version, ne
     { body: prompt },
   ]);
   expect(readFileSync(disk, "utf8")).toContain(prompt);
-  expect(store.value<number>("SELECT count(*) FROM artifact_comment")).toBe(0);
-  expect((await get(page + "visitors.json")).status).toBe(404);
+  expect(
+    store.readValue(sqlNumber, "SELECT count(*) FROM artifact_comment"),
+  ).toBe(0);
+  const visitors = await get(`${page}visitors.json`);
+  expect(visitors.status).toBe(404);
   await expect(art.readSource(id, 1, "visitors.json")).rejects.toThrow();
   await art.write({
     artifactId: id,
@@ -337,12 +354,13 @@ it("allows same-origin LAN comments only, isolated by invitation and version, ne
   await expect(get(url)).rejects.toThrow();
   const next = await start();
   expect(key(next)).not.toBe(key(url));
-  expect((await get(next + "comments")).text).toBe("[]");
+  const nextComments = await get(`${next}comments`);
+  expect(nextComments.text).toBe("[]");
   writeFileSync(disk, "broken");
   expect(
     (
       await get(
-        next + "comments",
+        `${next}comments`,
         headers,
         JSON.stringify({ version: 2, body: "late" }),
       )
@@ -383,7 +401,7 @@ it("does not overwrite damaged PWA state or create a listener on failed recovery
 const chrome = discoverChromeExecutable({
   dataDir: join(tmpdir(), "unused-browser-probe"),
 });
-it.skipIf(!chrome.executablePath)(
+it.skipIf(chrome.executablePath === null || chrome.executablePath === "")(
   "loads the opaque frame and registers a scoped PWA worker in offline Chromium",
   { timeout: 30_000 },
   async () => {
@@ -391,7 +409,9 @@ it.skipIf(!chrome.executablePath)(
     let socket = "";
     const engine = new BrowserEngine({
       onEvent: (event) => {
-        if (event.type === "browserStarted") socket = event.wsUrl;
+        if (event.type === "browserStarted") {
+          socket = event.wsUrl;
+        }
       },
       managed: {
         headless: true,
@@ -435,11 +455,13 @@ it.skipIf(!chrome.executablePath)(
           targetId,
           flatten: true,
         });
-        if (typeof sessionId !== "string") throw new Error("Missing session");
+        if (typeof sessionId !== "string") {
+          throw new TypeError("Missing session");
+        }
         const session = new CdpSession(cdp, sessionId);
         try {
           const metadata = await session.send("Page.getAppManifest");
-          expect(metadata.url).toBe(url + "app.webmanifest");
+          expect(metadata.url).toBe(`${url}app.webmanifest`);
           expect(metadata.errors).toEqual([]);
           const install = await session.send("Page.getInstallabilityErrors");
           expect(install.installabilityErrors).toEqual([]);

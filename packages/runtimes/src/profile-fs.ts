@@ -24,7 +24,9 @@ export async function enforcePrivateDirMode(
   onFailure: (message: string) => Error,
   platform: NodeJS.Platform = process.platform,
 ): Promise<void> {
-  if (platform === "win32") return;
+  if (platform === "win32") {
+    return;
+  }
   try {
     await chmod(dirPath, 0o700);
   } catch (error) {

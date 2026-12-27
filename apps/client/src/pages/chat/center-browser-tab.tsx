@@ -30,7 +30,7 @@ import {
   type WorkspaceBrowserDownloadEvent,
   type WorkspaceBrowserSelectPopupEvent,
 } from "@yuki/client-contracts";
-import { WireError, type Wire } from "@yuki/client-contracts/wire";
+import { WireError, type Wire } from "@yuki/client-transport";
 import {
   cleanup,
   Clipboard,
@@ -44,16 +44,17 @@ import {
   WebView,
   type WebViewRef,
   type InputRef,
+  type JSX,
 } from "nsh";
-import { colors, grow, Label } from "../../components";
+
 import { EmptyState } from "../../components/empty-state";
-import { radius, space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { AttachmentFiles } from "../../services/attachment-files";
 import { follow, useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
 import { logProblem } from "../../services/problem-text";
-import { FieldDialog } from "../../ui";
+import { FieldDialog, colors, grow, Label, radius, space } from "../../ui";
 import {
   BrowserConsoleDialog,
   BrowserDialogBar,
@@ -109,7 +110,7 @@ export function CenterBrowserTabView(props: {
   tab: CenterBrowserTab;
   controller: CenterTabsController;
   active: () => boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   const attachmentFiles = AttachmentFiles();
   const playerDriver = BrowserPlayerDriverContext();
@@ -123,7 +124,7 @@ export function CenterBrowserTabView(props: {
   const addressFocused = signal(false);
   const addressError = signal("");
   const problem = signal("");
-  const ended = signal<BrowserEnded | undefined>(undefined);
+  const ended = signal<BrowserEnded | undefined>();
   const reopening = signal(false);
   const controlling = signal(false);
   const consoleOpen = signal(false);
@@ -132,13 +133,11 @@ export function CenterBrowserTabView(props: {
   const playerReady = signal(false);
   const playerFailed = signal(false);
   const playerAttempt = signal(0);
-  const pendingDialog = signal<WorkspaceBrowserDialogEvent | undefined>(
-    undefined,
-  );
+  const pendingDialog = signal<WorkspaceBrowserDialogEvent | undefined>();
   const dialogPrompt = signal("");
   const pendingSelectPopup = signal<
     WorkspaceBrowserSelectPopupEvent | undefined
-  >(undefined);
+  >();
   const multiSelectIndices = signal<readonly number[]>([]);
   const downloads = signal<readonly WorkspaceBrowserDownloadEvent[]>([]);
   const newProfileOpen = signal(false);
@@ -160,6 +159,7 @@ export function CenterBrowserTabView(props: {
     | { postMessage: (raw: string) => void; dispose: () => void }
     | undefined;
   let disposed = false;
+  const isDisposed = (): boolean => disposed;
   let currentViewerId: string | undefined;
   let lastFrameViewerId: string | undefined;
   let attachSeq = 0;
@@ -172,7 +172,8 @@ export function CenterBrowserTabView(props: {
   let inputQueue: Promise<void> = Promise.resolve();
 
   // Single source of truth: prefer fresher `host.section` snapshot, fall back to controller state.
-  const sectionState = () => host.section<BrowserTabState>(targetName, "state");
+  const sectionState = (): BrowserTabState | undefined =>
+    host.section<BrowserTabState>(targetName, "state");
   const tabState = (): BrowserTabState => {
     const live = props.controller.browserState(props.tab.id);
     const sec = sectionState();
@@ -180,33 +181,39 @@ export function CenterBrowserTabView(props: {
       ? sec
       : (live ?? props.tab.initialState);
   };
-  const applyState = (next: BrowserTabState) =>
+  const applyState = (next: BrowserTabState): void => {
     props.controller.setBrowserState(props.tab.id, next);
+  };
 
   effect(() => {
     const state = tabState();
-    if (!untracked(addressFocused)) addressDraft.set(state.url);
+    if (!untracked(addressFocused)) {
+      addressDraft.set(state.url);
+    }
     const sec = sectionState();
     if (sec) {
       const cur = untracked(() => props.controller.browserState(props.tab.id));
-      if (!cur || sec.updatedAt > cur.updatedAt) applyState(sec);
+      if (!cur || sec.updatedAt > cur.updatedAt) {
+        applyState(sec);
+      }
     }
   });
 
   effect(() => {
-    if (!props.active() || ended() || tabState().secretTaint)
+    if (!props.active() || ended() || tabState().secretTaint) {
       consoleOpen.set(false);
+    }
   });
 
-  const viewOnline = () => !host.disconnected() && !host.paused();
-  const streamOnline = () => host.state().status === "open";
-  const supported = () => host.can("taskWorkspace.browserAttach");
-  const canNavigate = () =>
+  const viewOnline = (): boolean => !host.disconnected() && !host.paused();
+  const streamOnline = (): boolean => host.state().status === "open";
+  const supported = (): boolean => host.can("taskWorkspace.browserAttach");
+  const canNavigate = (): boolean =>
     streamOnline() &&
     supported() &&
     host.can("taskWorkspace.browserNavigate") &&
     ended() === undefined;
-  const canControl = () =>
+  const canControl = (): boolean =>
     streamOnline() &&
     supported() &&
     host.can("taskWorkspace.browserControl") &&
@@ -224,22 +231,25 @@ export function CenterBrowserTabView(props: {
   );
   effect(() => {
     readyNodes.set([]);
-    if (!canListNodes()) return;
+    if (!canListNodes()) {
+      return;
+    }
     host.subscriptionWire();
     let stale = false;
     void untracked(() =>
       host.call("taskWorkspace", "browserNodes", props.tab.target),
     )
       .then(({ nodes }) => {
-        if (!stale)
+        if (!stale) {
           readyNodes.set(nodes.filter((node) => node.status === "ready"));
+        }
       })
       .catch(() => {
         // A host without discovery still shows the current node.
       });
-    return () => {
+    cleanup((): void => {
       stale = true;
-    };
+    });
   });
 
   const blockingState = () => {
@@ -263,13 +273,15 @@ export function CenterBrowserTabView(props: {
         status: "error" as const,
         title: uiText("browserFailed"),
         description: err,
-        retry: () => problem.set(""),
+        retry: (): void => {
+          problem.set("");
+        },
       };
     }
     return undefined;
   };
 
-  const postToPlayer = (message: object) => {
+  const postToPlayer = (message: object): void => {
     const raw = JSON.stringify({ token: bridgeToken, message });
     if (playerHandle) {
       playerHandle.postMessage(raw);
@@ -278,7 +290,7 @@ export function CenterBrowserTabView(props: {
     webView?.postMessage(raw);
   };
 
-  function focusPlayer() {
+  function focusPlayer(): void {
     if (
       disposed ||
       !props.active() ||
@@ -287,24 +299,31 @@ export function CenterBrowserTabView(props: {
       newProfileOpen() ||
       pendingDialog() ||
       pendingSelectPopup()
-    )
+    ) {
       return;
-    if (addressFocused()) addressInput?.blur();
+    }
+    if (addressFocused()) {
+      addressInput?.blur();
+    }
     webView?.focus();
     postToPlayer({ kind: "focus" });
   }
 
-  function syncPlayerTheme() {
-    if (!untracked(playerReady)) return;
+  function syncPlayerTheme(): void {
+    if (!untracked(playerReady)) {
+      return;
+    }
     const mode = colorScheme() === "dark" ? "dark" : "light";
     const background = c().canvas;
     const key = `${mode}:${background}`;
-    if (key === themeSent) return;
+    if (key === themeSent) {
+      return;
+    }
     themeSent = key;
     postToPlayer({ kind: "theme", mode, background });
   }
 
-  function sendDetach(viewerId: string) {
+  function sendDetach(viewerId: string): void {
     if (
       !untracked(streamOnline) ||
       !untracked(() => host.can("taskWorkspace.browserDetach"))
@@ -320,7 +339,7 @@ export function CenterBrowserTabView(props: {
       .catch(() => {});
   }
 
-  function ackFrame(seq: number, viewerId: string) {
+  function ackFrame(seq: number, viewerId: string): void {
     if (
       disposed ||
       viewerId !== currentViewerId ||
@@ -339,17 +358,21 @@ export function CenterBrowserTabView(props: {
       .catch(() => {});
   }
 
-  function detach(notifyHost: boolean) {
+  function detach(notifyHost: boolean): void {
     const prev = currentViewerId;
-    if (!prev) return;
+    if (prev === undefined || prev === "") {
+      return;
+    }
     currentViewerId = undefined;
     lastFrameViewerId = undefined;
     attachSeq += 1;
     pendingSelectPopup.set(undefined);
-    if (notifyHost) sendDetach(prev);
+    if (notifyHost) {
+      sendDetach(prev);
+    }
   }
 
-  function attach(nextViewport?: BrowserViewport) {
+  function attach(nextViewport?: BrowserViewport): void {
     if (
       disposed ||
       !untracked(streamOnline) ||
@@ -380,10 +403,14 @@ export function CenterBrowserTabView(props: {
       })
       .then((reply) => {
         if (disposed || currentViewerId !== mineViewerId) {
-          if (reply.browser.open) sendDetach(mineViewerId);
+          if (reply.browser.open) {
+            sendDetach(mineViewerId);
+          }
           return;
         }
-        if (mine !== attachSeq) return;
+        if (mine !== attachSeq) {
+          return;
+        }
         maxFrameBytes = Math.min(BROWSER_MAX_FRAME_BYTES, reply.maxFrameBytes);
         lastSeq = Math.max(lastSeq, reply.lastSeq);
         applyState(reply.browser);
@@ -393,8 +420,13 @@ export function CenterBrowserTabView(props: {
         }
       })
       .catch((error: unknown) => {
-        if (disposed || currentViewerId !== mineViewerId || mine !== attachSeq)
+        if (
+          disposed ||
+          currentViewerId !== mineViewerId ||
+          mine !== attachSeq
+        ) {
           return;
+        }
         currentViewerId = undefined;
         if (
           error instanceof WireError &&
@@ -411,13 +443,18 @@ export function CenterBrowserTabView(props: {
   // Register wire event listener before subscribing via `follow`.
   effect(() =>
     host.onEvent(targetName, (event) => {
-      if (disposed) return;
+      if (disposed) {
+        return;
+      }
       if (event.name === "frame") {
-        if (!isWorkspaceBrowserFrameEvent(event.data)) return;
+        if (!isWorkspaceBrowserFrameEvent(event.data)) {
+          return;
+        }
         const activeViewer = currentViewerId;
         if (
           event.data.browserId !== browserId ||
-          !activeViewer ||
+          activeViewer === undefined ||
+          activeViewer === "" ||
           event.data.viewerId !== activeViewer ||
           !untracked(props.active) ||
           !untracked(playerReady) ||
@@ -453,7 +490,7 @@ export function CenterBrowserTabView(props: {
         if (
           !isWorkspaceBrowserDialogEvent(event.data) ||
           event.data.browserId !== browserId ||
-          event.data.autoHandled
+          event.data.autoHandled === true
         ) {
           return;
         }
@@ -515,7 +552,9 @@ export function CenterBrowserTabView(props: {
   let wasWantingStream = false;
   let attachedWire: Wire | undefined;
   effect(() => {
-    if (!props.active()) focusOnActivation = true;
+    if (!props.active()) {
+      focusOnActivation = true;
+    }
     const isOnline = streamOnline();
     const currentWire = host.subscriptionWire();
     const wantStream =
@@ -528,17 +567,23 @@ export function CenterBrowserTabView(props: {
       problem() === "";
     if (wantStream && (!wasWantingStream || attachedWire !== currentWire)) {
       if (wasWantingStream && attachedWire !== currentWire) {
-        untracked(() => detach(false));
+        untracked(() => {
+          detach(false);
+        });
       }
       attachedWire = currentWire;
       untracked(() => {
         attach();
-        if (focusOnActivation && !addressFocused()) focusPlayer();
+        if (focusOnActivation && !addressFocused()) {
+          focusPlayer();
+        }
         focusOnActivation = false;
       });
     } else if (!wantStream && wasWantingStream) {
       attachedWire = undefined;
-      untracked(() => detach(isOnline));
+      untracked(() => {
+        detach(isOnline);
+      });
     }
     wasWantingStream = wantStream;
   });
@@ -566,7 +611,9 @@ export function CenterBrowserTabView(props: {
         playerHandle = playerDriver.mount({
           browserId,
           token: bridgeToken,
-          onMessage: (data) => handlePlayerMessage({ data }),
+          onMessage: (data) => {
+            handlePlayerMessage({ data });
+          },
         });
       }
       mountedAttempt = attempt;
@@ -574,7 +621,9 @@ export function CenterBrowserTabView(props: {
         clearTimeout(startupTimer);
         startupTimer = setTimeout(() => {
           startupTimer = undefined;
-          if (!disposed && !untracked(playerReady)) playerFailed.set(true);
+          if (!disposed && !untracked(playerReady)) {
+            playerFailed.set(true);
+          }
         }, 10_000);
       }
     }
@@ -582,16 +631,20 @@ export function CenterBrowserTabView(props: {
   });
 
   effect(() => {
-    if (!playerReady()) return;
+    if (!playerReady()) {
+      return;
+    }
     void colorScheme();
     void c().canvas;
     untracked(syncPlayerTheme);
   });
 
-  async function sendNavigation(action: BrowserNavigateAction) {
-    if (!canNavigate()) return;
+  async function sendNavigation(action: BrowserNavigateAction): Promise<void> {
+    if (!canNavigate()) {
+      return;
+    }
     const viewer = currentViewerId;
-    const sameDraft = () =>
+    const sameDraft = (): boolean =>
       action.kind === "url" &&
       viewer === currentViewerId &&
       addressDraft() === action.url;
@@ -604,24 +657,36 @@ export function CenterBrowserTabView(props: {
         browserId,
         action,
       });
-      if (disposed) return;
+      if (disposed) {
+        return;
+      }
       applyState(reply.state);
-      if (sameDraft() && addressFocused()) focusPlayer();
+      if (sameDraft() && addressFocused()) {
+        focusPlayer();
+      }
     } catch (error) {
       logProblem(error);
-      if (disposed) return;
-      if (sameDraft()) addressError.set(browserProblem(error));
-      else if (action.kind !== "url")
+      if (disposed) {
+        return;
+      }
+      if (sameDraft()) {
+        addressError.set(browserProblem(error));
+      } else if (action.kind !== "url") {
         props.controller.banner.set(browserProblem(error));
+      }
     } finally {
-      if (!disposed) navigating.set(false);
+      if (!disposed) {
+        navigating.set(false);
+      }
     }
   }
 
-  function submitAddress() {
-    if (!canNavigate()) return;
+  function submitAddress(): void {
+    if (!canNavigate()) {
+      return;
+    }
     const normalized = normalizeBrowserUrl(addressDraft());
-    if (!normalized) {
+    if (normalized === null || normalized === "") {
       addressError.set(uiText("browserAddressInvalid"));
       return;
     }
@@ -629,8 +694,10 @@ export function CenterBrowserTabView(props: {
     void sendNavigation({ kind: "url", url: normalized });
   }
 
-  async function sendControl(action: BrowserControlAction) {
-    if (!canControl()) return;
+  async function sendControl(action: BrowserControlAction): Promise<void> {
+    if (!canControl()) {
+      return;
+    }
     const viewer = currentViewerId;
     controlling.set(true);
     try {
@@ -639,19 +706,24 @@ export function CenterBrowserTabView(props: {
         browserId,
         action,
       });
-      if (disposed) return;
+      if (disposed) {
+        return;
+      }
       applyState(reply.state);
       if (
         viewer === currentViewerId &&
         action.kind !== "release" &&
         !addressFocused()
-      )
+      ) {
         focusPlayer();
+      }
     } catch (error) {
       logProblem(error);
       props.controller.banner.set(browserProblem(error));
     } finally {
-      if (!disposed) controlling.set(false);
+      if (!disposed) {
+        controlling.set(false);
+      }
     }
   }
 
@@ -670,12 +742,14 @@ export function CenterBrowserTabView(props: {
       if (
         outbound.kind === "clipboard" &&
         outbound.action === "paste" &&
-        !outbound.text
+        (outbound.text === undefined || outbound.text === "")
       ) {
         try {
           if (await Clipboard.hasText()) {
             const text = await Clipboard.readText();
-            if (text) outbound = { kind: "clipboard", action: "paste", text };
+            if (text) {
+              outbound = { kind: "clipboard", action: "paste", text };
+            }
           }
         } catch {}
       }
@@ -695,22 +769,31 @@ export function CenterBrowserTabView(props: {
         }
       } catch (error) {
         logProblem(error);
-        if (!disposed && (event.kind !== "mouse" || event.action === "down"))
+        if (
+          !isDisposed() &&
+          (event.kind !== "mouse" || event.action === "down")
+        ) {
           props.controller.banner.set(browserProblem(error));
+        }
       }
     });
     inputQueue = queued.catch(() => {});
     return queued;
   }
 
-  const canOpenBrowser = () =>
+  const canOpenBrowser = (): boolean =>
     streamOnline() &&
     !openingBrowser() &&
     host.can("taskWorkspace.browserOpen");
 
-  async function openBrowser(profile: BrowserProfileSpec, node?: string) {
+  async function openBrowser(
+    profile: BrowserProfileSpec,
+    node?: string,
+  ): Promise<void> {
     const { tab, controller } = props;
-    if (!canOpenBrowser() || node === tab.nodeId) return;
+    if (!canOpenBrowser() || node === tab.nodeId) {
+      return;
+    }
     const origin = hostIdentity(host.address());
     openingBrowser.set(true);
     const state = tabState();
@@ -718,14 +801,18 @@ export function CenterBrowserTabView(props: {
       const { browser } = await host.call("taskWorkspace", "browserOpen", {
         ...tab.target,
         // A different node chooses its own backend mode.
-        ...(node ? { node } : { node: tab.nodeId, mode: tab.mode }),
+        ...(node !== undefined && node !== ""
+          ? { node }
+          : { node: tab.nodeId, mode: tab.mode }),
         profile,
         viewport,
         ...(!state.secretTaint && isExternalOpenableUrl(state.url)
           ? { url: state.url }
           : {}),
       });
-      if (hostIdentity(host.address()) !== origin) return;
+      if (hostIdentity(host.address()) !== origin) {
+        return;
+      }
       if (disposed || !props.active()) {
         if (host.can("taskWorkspace.browserClose")) {
           await host.call("taskWorkspace", "browserClose", {
@@ -738,17 +825,24 @@ export function CenterBrowserTabView(props: {
       controller.openBrowser({ target: tab.target, browser });
     } catch (error) {
       logProblem(error);
-      if (!disposed && hostIdentity(host.address()) === origin)
+      if (!disposed && hostIdentity(host.address()) === origin) {
         controller.banner.set(browserProblem(error));
+      }
     } finally {
-      if (!disposed) openingBrowser.set(false);
+      if (!disposed) {
+        openingBrowser.set(false);
+      }
     }
   }
 
-  function handlePlayerMessage({ data }: { data: string }) {
-    if (disposed) return;
+  function handlePlayerMessage({ data }: { data: string }): void {
+    if (disposed) {
+      return;
+    }
     const message = parseBrowserPlayerMessage(data, bridgeToken);
-    if (!message) return;
+    if (!message) {
+      return;
+    }
     if (message.kind === "ready") {
       clearTimeout(startupTimer);
       startupTimer = undefined;
@@ -758,21 +852,35 @@ export function CenterBrowserTabView(props: {
       themeSent = "";
       syncPlayerTheme();
     } else if (message.kind === "ack") {
-      if (lastFrameViewerId && lastFrameViewerId === currentViewerId) {
+      if (
+        lastFrameViewerId !== undefined &&
+        lastFrameViewerId !== "" &&
+        lastFrameViewerId === currentViewerId
+      ) {
         ackFrame(message.seq, lastFrameViewerId);
       }
     } else if (message.kind === "resize") {
       if (!sameBrowserViewport(viewport, message.viewport)) {
         viewport = message.viewport;
-        if (currentViewerId) attach(viewport);
+        if (currentViewerId !== undefined && currentViewerId !== "") {
+          attach(viewport);
+        }
       }
     } else if (message.kind === "input") {
       const release =
         (message.event.kind === "key" || message.event.kind === "mouse") &&
         message.event.action === "up";
-      if (!release && (!props.active() || !currentViewerId)) return;
-      if (message.event.kind === "mouse" && message.event.action === "down")
+      if (
+        !release &&
+        (!props.active() ||
+          currentViewerId === undefined ||
+          currentViewerId === "")
+      ) {
+        return;
+      }
+      if (message.event.kind === "mouse" && message.event.action === "down") {
         focusPlayer();
+      }
       void sendInput(message.event);
     }
   }
@@ -797,21 +905,24 @@ export function CenterBrowserTabView(props: {
           ) ??
           nodes.find((n) => n.isWorkspaceDefault && n.status === "ready") ??
           nodes.find((n) => n.status === "ready");
-        if (fallback)
+        if (fallback) {
           return { node: fallback.nodeId, mode: fallback.defaultMode };
+        }
       } catch {}
     }
     return {};
   }
 
-  async function reopen() {
+  async function reopen(): Promise<void> {
     const { controller, tab } = props;
     const { browserActions } = controller.record;
-    if (browserActions.has(tab.id)) return;
+    if (browserActions.has(tab.id)) {
+      return;
+    }
     browserActions.set(tab.id, "reopening");
     reopening.set(true);
     problem.set("");
-    const closeRequested = () =>
+    const closeRequested = (): boolean =>
       browserActions.get(tab.id) === "closeAfterReopen";
     const lastUrl = tabState().url;
     try {
@@ -828,12 +939,17 @@ export function CenterBrowserTabView(props: {
       );
       if (closeRequested()) {
         const next = controller.tabs().find((one) => one.id === id);
-        if (next?.kind === "browser") void controller.closeBrowser(next);
+        if (next?.kind === "browser") {
+          void controller.closeBrowser(next);
+        }
       }
     } catch (error) {
       logProblem(error);
-      if (closeRequested()) controller.remove(tab.id);
-      else problem.set(browserProblem(error));
+      if (closeRequested()) {
+        controller.remove(tab.id);
+      } else {
+        problem.set(browserProblem(error));
+      }
     } finally {
       browserActions.delete(tab.id);
       reopening.set(false);
@@ -878,7 +994,9 @@ export function CenterBrowserTabView(props: {
                 !ended() &&
                 host.can("taskWorkspace.browserConsole")
               }
-              onViewConsole={() => consoleOpen.set(true)}
+              onViewConsole={() => {
+                consoleOpen.set(true);
+              }}
               addressDraft={addressDraft}
               addressError={addressError}
               canNavigate={canNavigate}
@@ -889,15 +1007,23 @@ export function CenterBrowserTabView(props: {
               ended={() => ended() !== undefined}
               onAddressChange={(value) => {
                 addressDraft.set(value);
-                if (addressError()) addressError.set("");
+                if (addressError()) {
+                  addressError.set("");
+                }
               }}
-              onAddressFocus={() => addressFocused.set(true)}
+              onAddressFocus={() => {
+                addressFocused.set(true);
+              }}
               onAddressBlur={() => {
                 addressFocused.set(false);
-                if (!addressError()) addressDraft.set(tabState().url);
+                if (!addressError()) {
+                  addressDraft.set(tabState().url);
+                }
               }}
               onAddressSubmit={submitAddress}
-              onDismissAddressError={() => addressError.set("")}
+              onDismissAddressError={() => {
+                addressError.set("");
+              }}
               onNavigate={(action) => void sendNavigation(action)}
               onControl={(action) => void sendControl(action)}
               onSelectNode={(node) => void openBrowser(props.tab.profile, node)}
@@ -917,7 +1043,9 @@ export function CenterBrowserTabView(props: {
                   onPromptChange={dialogPrompt.set}
                   onRespond={(accept) => {
                     const activeDialog = pendingDialog();
-                    if (!activeDialog) return;
+                    if (!activeDialog) {
+                      return;
+                    }
                     pendingDialog.set(undefined);
                     void sendInput({
                       kind: "dialogResponse",
@@ -938,13 +1066,15 @@ export function CenterBrowserTabView(props: {
                 canSave={Boolean(attachmentFiles)}
                 savingId={() => attachmentFiles?.busy()}
                 onSave={(file) => {
-                  if (attachmentFiles) void attachmentFiles.save(file);
+                  if (attachmentFiles) {
+                    void attachmentFiles.save(file);
+                  }
                 }}
-                onDismiss={(downloadId) =>
+                onDismiss={(downloadId) => {
                   downloads.update((list) =>
                     list.filter((item) => item.downloadId !== downloadId),
-                  )
-                }
+                  );
+                }}
               />
             </If>
 
@@ -996,7 +1126,9 @@ export function CenterBrowserTabView(props: {
                             webView = node;
                           }}
                           onMessage={handlePlayerMessage}
-                          onError={() => playerFailed.set(true)}
+                          onError={() => {
+                            playerFailed.set(true);
+                          }}
                         />
                       )}
                     </Each>
@@ -1026,16 +1158,18 @@ export function CenterBrowserTabView(props: {
                           popup={popup}
                           viewport={() => viewport}
                           multiIndices={multiSelectIndices}
-                          onToggleMulti={(index) =>
+                          onToggleMulti={(index) => {
                             multiSelectIndices.update((cur) =>
                               cur.includes(index)
                                 ? cur.filter((item) => item !== index)
                                 : [...cur, index],
-                            )
-                          }
+                            );
+                          }}
                           onRespond={(selectedIndices) => {
                             const activePopup = pendingSelectPopup();
-                            if (!activePopup) return;
+                            if (!activePopup) {
+                              return;
+                            }
                             pendingSelectPopup.set(undefined);
                             void sendInput({
                               kind: "selectPopupResponse",
@@ -1095,7 +1229,9 @@ export function CenterBrowserTabView(props: {
               browserId,
             })
           }
-          onClose={() => consoleOpen.set(false)}
+          onClose={() => {
+            consoleOpen.set(false);
+          }}
         />
       </If>
 
@@ -1116,7 +1252,9 @@ export function CenterBrowserTabView(props: {
           error={newProfileError() || undefined}
           onChange={(value) => {
             newProfileDraft.set(value);
-            if (newProfileError()) newProfileError.set("");
+            if (newProfileError()) {
+              newProfileError.set("");
+            }
           }}
           onSave={() => {
             const trimmed = newProfileDraft().trim();
@@ -1130,7 +1268,9 @@ export function CenterBrowserTabView(props: {
             newProfileError.set("");
             void openBrowser({ kind: "named", name: trimmed });
           }}
-          onClose={() => newProfileOpen.set(false)}
+          onClose={() => {
+            newProfileOpen.set(false);
+          }}
         />
       </If>
     </View>

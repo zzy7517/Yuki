@@ -105,7 +105,9 @@ afterEach(() => {
     // A failed mount may still be serving files. Never recurse into a native test root.
     native = false;
     console.info("Retained native LayerFS test directory", dir);
-  } else rmSync(dir, { recursive: true, force: true });
+  } else {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 it.skipIf(process.platform === "win32")(
@@ -233,7 +235,7 @@ it.skipIf(process.platform === "win32")(
     expect((await make(2)).created).toBe(false);
     expect(git(b.path, "show", ":f")).toBe(b.branch);
   },
-  30000,
+  30_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -248,7 +250,7 @@ it.skipIf(process.platform === "win32")(
     }
     expect((await take(a.path)).result).toBe("removed");
   },
-  20000,
+  20_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -285,7 +287,7 @@ it.skipIf(process.platform === "win32")(
     await expect(make(4, "no-base")).rejects.toThrow();
     expect(existsSync(join(root(), "task-4"))).toBe(false);
   },
-  20000,
+  20_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -330,7 +332,7 @@ it.skipIf(process.platform === "win32")(
     expect(existsSync(join(third.path, "node_modules"))).toBe(false);
     expect(readdirSync(join(home(), "tasks"))).toHaveLength(2);
   },
-  20000,
+  20_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -385,7 +387,7 @@ it.skipIf(process.platform === "win32")(
       ),
     ).toBe("client-v1");
   },
-  20000,
+  20_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -433,8 +435,7 @@ it.skipIf(process.platform === "win32")(
     const legacyDepsKey = hash32(
       JSON.stringify([[".", "pnpm-lock.yaml", oids, "cached"]]),
     );
-    const legacyProject =
-      "p" + hash32("v2", "alpha", project(), "sha1", legacyDepsKey);
+    const legacyProject = `p${hash32("v2", "alpha", project(), "sha1", legacyDepsKey)}`;
     const legacyMain = join(home(), "tasks", legacyProject, "branches", "main");
     mkdirSync(join(legacyMain, "node_modules"), { recursive: true });
     writeFileSync(join(legacyMain, "node_modules", "library"), "stale-v2-root");
@@ -472,7 +473,7 @@ it.skipIf(process.platform === "win32")(
       ),
     ).toBe("fresh-v3-client");
   },
-  20000,
+  20_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -502,7 +503,7 @@ it.skipIf(process.platform === "win32")(
     // Regular Git repository or non-LayerFS worktree gets no guard env.
     expect(layerfsSessionEnv(project(), {})).toBeUndefined();
   },
-  20000,
+  20_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -512,7 +513,9 @@ it.skipIf(process.platform === "win32")(
     const spyingRunner: GitRunner = {
       build: "host",
       async ask(args, cwd, what) {
-        if (args[0] === "fetch") fetchCalls.push([...args]);
+        if (args[0] === "fetch") {
+          fetchCalls.push([...args]);
+        }
         return runner.ask(args, cwd, what);
       },
     };
@@ -553,7 +556,7 @@ it.skipIf(process.platform === "win32")(
       expect(args).toContain("--quiet");
     }
   },
-  20000,
+  20_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -580,7 +583,7 @@ it.skipIf(process.platform === "win32")(
     ).toBe("kept");
     expect(existsSync(join(first.path, ".env"))).toBe(false);
   },
-  15000,
+  15_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -593,7 +596,7 @@ it.skipIf(process.platform === "win32")(
     expect(await checkpointWorkspace(first.path, root())).toBe(true);
     const id = readFileSync(join(first.path, ".git/yuki-layerfs"), "utf8");
     rmSync(first.path, { recursive: true });
-    rmSync(join(home(), id + ".json"));
+    rmSync(join(home(), `${id}.json`));
     vi.stubEnv("YUKI_LAYERFS_BIN", "");
     await expect(make(1)).rejects.toThrow();
     expect(existsSync(first.path)).toBe(false);
@@ -609,7 +612,7 @@ it.skipIf(process.platform === "win32")(
     expect(git(reopened.path, "show", ":f")).toBe("staged");
     expect(readFileSync(join(reopened.path, "f"), "utf8")).toBe("dirty");
   },
-  15000,
+  15_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -622,7 +625,9 @@ it.skipIf(process.platform === "win32")(
       ...runner,
       async ask(args, cwd, what) {
         // The task is clean at first. Write between the two checks around the checkpoint.
-        if (args.includes("for-each-ref")) writeFileSync(draft, "draft\n");
+        if (args.includes("for-each-ref")) {
+          writeFileSync(draft, "draft\n");
+        }
         return runner.ask(args, cwd, what);
       },
     };
@@ -669,7 +674,7 @@ it.skipIf(process.platform === "win32")(
     ).toEqual({ result: "removed", branch: "deleted" });
     expect(existsSync(join(root(), ".layerfs/task-1.json"))).toBe(false);
   },
-  20000,
+  20_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -748,7 +753,7 @@ it.skipIf(process.platform === "win32")(
     });
     expect(git(offline.path, "rev-parse", "HEAD")).toBe(remoteTip);
   },
-  20000,
+  20_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -774,7 +779,7 @@ it.skipIf(process.platform === "win32")(
       "feature",
     );
     git(project(), "fetch", "origin");
-    git(project(), "merge", "--ff-only", "origin/" + first.branch);
+    git(project(), "merge", "--ff-only", `origin/${first.branch}`);
     git(project(), "push", "-q", "origin", "main");
     expect(git((await make(2)).path, "rev-parse", "HEAD")).toBe(tip);
     git(project(), "commit", "--allow-empty", "-qm", "later");
@@ -785,7 +790,7 @@ it.skipIf(process.platform === "win32")(
     expect(facts.ahead).toBe(0);
     expect(git(first.path, "rev-parse", "HEAD")).toBe(tip);
   },
-  20000,
+  20_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -812,9 +817,10 @@ it.skipIf(process.platform === "win32")(
       "backup",
       "https://alice:topsecret@example.invalid/backup.git",
     );
-    await expect(make(1)).rejects.toMatchObject({
-      said: expect.stringMatching(/credential helper/),
-    });
+    await expect(make(1)).rejects.toHaveProperty(
+      "said",
+      expect.stringMatching(/credential helper/u),
+    );
     expect(existsSync(home())).toBe(false);
     git(project(), "remote", "remove", "backup");
 
@@ -835,7 +841,7 @@ it.skipIf(process.platform === "win32")(
     git(project(), "remote", "set-head", "upstream", "main");
 
     const first = await make(1);
-    expect(git(first.path, "remote").split(/\r?\n/).sort()).toEqual([
+    expect(git(first.path, "remote").split(/\r?\n/u).toSorted()).toEqual([
       "mirror",
       "upstream",
     ]);
@@ -847,7 +853,7 @@ it.skipIf(process.platform === "win32")(
       "refs/remotes/upstream/main",
     );
   },
-  20000,
+  20_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -898,9 +904,10 @@ exec "${realGit}" "$@"
         projectId: "alpha",
         number: 1,
       }),
-    ).rejects.toMatchObject({
-      said: expect.stringMatching(/timed out after 120 ms/),
-    });
+    ).rejects.toHaveProperty(
+      "said",
+      expect.stringMatching(/timed out after 120 ms/u),
+    );
 
     // Lock is released cleanly: normal creation immediately succeeds.
     const recovered = await make(1);
@@ -908,7 +915,7 @@ exec "${realGit}" "$@"
       readFileSync(join(recovered.path, "node_modules", "library"), "utf8"),
     ).toBe("cached");
   },
-  15000,
+  15_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -985,7 +992,7 @@ it.skipIf(process.platform === "win32")(
     await pruneLayerProjects(root(), { maxBaselinesPerProject: 0 });
     expect(readdirSync(join(home(), "tasks"))).toHaveLength(0);
   },
-  30000,
+  30_000,
 );
 
 // Run explicitly on a prepared host. Keep even a successful Store until its daemon exits.
@@ -1019,5 +1026,5 @@ it.skipIf(process.env.YUKI_TEST_LAYERFS_NATIVE !== "1")(
       expect((await take(task.path)).result).toBe("removed");
     }
   },
-  180000,
+  180_000,
 );

@@ -41,7 +41,9 @@ test("ad hoc packages stage the requested version without enabling updates", asy
   const { config, zip } = adhocConfig("0.0.1", build);
   assert.equal(zip, "Yuki-0.0.1-universal-adhoc.zip");
   const dir = mkdtempSync(join(root, "apps/client/.adhoc-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
   const app = await stage(dir, commit, config);
   const staged = JSON.parse(readFileSync(join(app, "nsh.json"), "utf8"));
   assert.equal(staged.version, "0.0.1");
@@ -76,7 +78,9 @@ test("ad hoc options provide a valid temp dir for the Node runtime cache", () =>
 
 test("ad hoc re-signing signs embedded Mach-O binaries inside-out before sealing Yuki.app", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "yuki-adhoc-sign-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
   const bundle = join(dir, "Yuki.app");
   const layout = hostLayout(join(bundle, "Contents", "Resources"));
   const armNode = layout.node("arm64");
@@ -107,7 +111,9 @@ test("ad hoc re-signing signs embedded Mach-O binaries inside-out before sealing
   resignBundle({
     bundle,
     identity: undefined,
-    exec: (cmd, ...args) => calls.push([cmd, ...args]),
+    exec: (cmd, ...args) => {
+      calls.push([cmd, ...args]);
+    },
   });
 
   assert.notEqual(lstatSync(addon).mode & 0o200, 0);

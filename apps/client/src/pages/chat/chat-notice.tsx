@@ -1,5 +1,5 @@
+import { Banner } from "../../ui";
 import type { JSX } from "nsh";
-import { Banner } from "../../ui/banner";
 
 /**
  * One line of warning above a chat: what stops it or is wrong with it, and the control that
@@ -9,7 +9,7 @@ export function Notice(props: {
   phone: boolean;
   testID: string;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   return (
     <Banner tone="warning" phone={props.phone} testID={props.testID}>
       {props.children}

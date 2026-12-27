@@ -1,5 +1,5 @@
-import type { JSX } from "nsh";
-import { View } from "nsh";
+import { type JSX, View } from "nsh";
+
 import { colors, row, textFaces, textStyle } from "./theme";
 import { control, space, weight } from "./tokens";
 import { uiText } from "../i18n";
@@ -28,8 +28,8 @@ export function ConfirmDialog(props: {
   children?: JSX.Element;
   onConfirm: () => void;
   onClose: () => void;
-}) {
-  const body = () => (
+}): JSX.Element {
+  const body = (): JSX.Element => (
     <>
       <If when={props.description}>
         <Label variant="small" tone="muted">
@@ -57,7 +57,7 @@ export function ConfirmDialog(props: {
       compact={!props.phone}
       titleWeight={weight.regular}
       modalFocus={props.modalFocus}
-      dismissible={!props.busy}
+      dismissible={props.busy !== true}
       onClose={props.onClose}
     >
       <If
@@ -159,30 +159,35 @@ export function FieldDialog(props: {
   onChange: (value: string) => void;
   onSave: () => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const type = textFaces();
-  const field = () => (
+  const field = (): JSX.Element => (
     <Field
       label={props.label}
       value={props.value}
       onChange={props.onChange}
       onSubmit={props.onSave}
-      inputRef={(node) =>
+      inputRef={(node) => {
         setTimeout(() => {
           node.focus();
-          if (props.selectAll) node.setSelection(0, props.value.length);
-        }, 50)
-      }
+          if (props.selectAll === true) {
+            node.setSelection(0, props.value.length);
+          }
+        }, 50);
+      }}
       style={{
         height: props.phone ? control.touch : control.lg,
         ...textStyle(type("small")),
         paddingHorizontal: space[12],
-        borderColor: props.error ? c().red : c().strong,
+        borderColor:
+          props.error !== undefined && props.error !== ""
+            ? c().red
+            : c().strong,
       }}
     />
   );
-  const error = () => (
+  const error = (): JSX.Element => (
     <If when={props.error}>
       <Label variant="small" tone="red">
         {props.error}

@@ -1,9 +1,13 @@
-import { Image } from "nsh";
-import { radius } from "../components/tokens";
+import { radius } from "../ui";
+import { Image, type JSX } from "nsh";
+
 import logo from "../../assets/Yuki-Logo.png";
 
 /** The same picture as the application icon (`assets/Yuki-Logo.png`), clipped to a circle. */
-export function YukiMark(props: { size: number; testID?: string }) {
+export function YukiMark(props: {
+  size: number;
+  testID?: string;
+}): JSX.Element {
   return (
     <Image
       testID={props.testID}

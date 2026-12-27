@@ -36,15 +36,13 @@ import type {
   GlobalLeaderView,
   MachineView,
   MemberView,
-  MemorySettings,
   OccupancyView,
   ProjectView,
-  RelayDeviceView,
-  RelayStatusView,
-  SshCredentialPrompt,
-  SshHostView,
   TimelineSection,
 } from "./product";
+import type { MemorySettings } from "./memory-settings";
+import type { RelayDeviceView, RelayStatusView } from "./relay";
+import type { SshCredentialPrompt, SshHostView } from "./machine-requests";
 import type { PromptShortcutSections } from "./prompt-shortcuts";
 import type {
   ChildView,
@@ -64,10 +62,10 @@ import type { SubscriptionMachine } from "./subscription-usage";
 import type {
   BoardTaskDetail,
   BoardTaskView,
-  TaskActivityView,
   TaskBoardSettings,
-  TaskUsageView,
 } from "./tasks";
+import type { TaskActivityView } from "./task-activity";
+import type { TaskUsageView } from "./task-requests";
 import type { SessionViewSections, TranscriptSection, ViewCore } from "./types";
 import type {
   AgentUsage,

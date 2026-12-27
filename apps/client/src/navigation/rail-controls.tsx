@@ -1,13 +1,22 @@
-import type { JSX, Point, ViewRef, ViewStyle } from "nsh";
+import { type JSX, type Point, type ViewRef, type ViewStyle, View } from "nsh";
 import type { IconName } from "../ui/icons";
-import { View } from "nsh";
-import { colors, focusRing, Icon } from "../components";
-import { hoverFade } from "../components/motion";
+
 import { CornerMark } from "../components/corner-mark";
 import { uiText } from "../i18n";
-import { control, icon, radius, space } from "../components/tokens";
+
 import { formatUnread } from "../services/unread";
-import { hint, UnreadPill } from "../ui";
+import {
+  hint,
+  UnreadPill,
+  colors,
+  focusRing,
+  Icon,
+  hoverFade,
+  control,
+  icon,
+  radius,
+  space,
+} from "../ui";
 
 export function RailButton(props: {
   label: string;
@@ -26,14 +35,16 @@ export function RailButton(props: {
   attach?: (node: ViewRef | null) => void;
   onPress: () => void;
   onContextMenu?: (event: { position: Point }) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
       testID={props.testID}
       role="button"
       accessibilityLabel={
-        props.dot ? `${props.label}, ${uiText("updateAvailable")}` : props.label
+        props.dot === true
+          ? `${props.label}, ${uiText("updateAvailable")}`
+          : props.label
       }
       accessibilityHint={formatUnread(props.count ?? 0)}
       accessibilityState={{
@@ -44,7 +55,8 @@ export function RailButton(props: {
       onPress={props.onPress}
       onContextMenu={props.onContextMenu}
       hoverStyle={{
-        backgroundColor: props.selected ? c().selected : c().selectedSoft,
+        backgroundColor:
+          props.selected === true ? c().selected : c().selectedSoft,
       }}
       focusVisibleStyle={focusRing(c())}
       style={{
@@ -54,7 +66,7 @@ export function RailButton(props: {
         justifyContent: "center",
         flexShrink: 0,
         borderRadius: radius.md,
-        backgroundColor: props.selected ? c().selected : "transparent",
+        backgroundColor: props.selected === true ? c().selected : "transparent",
         cursor: "pointer",
         ...hoverFade(),
         ...props.style,
@@ -70,13 +82,15 @@ export function RailButton(props: {
         <Icon
           name={props.icon}
           size={props.iconSize ?? icon.md}
-          tone={props.selected ? "ink" : "muted"}
+          tone={props.selected === true ? "ink" : "muted"}
           testID={props.iconTestID}
         />
         <If when={props.dot}>
           <CornerMark
             color={c().warning}
-            {...(props.testID ? { testID: `${props.testID}-dot` } : {})}
+            {...(props.testID !== undefined && props.testID !== ""
+              ? { testID: `${props.testID}-dot` }
+              : {})}
           />
         </If>
         <If when={(props.count ?? 0) > 0}>
@@ -103,7 +117,7 @@ export function RailEntry(props: {
   selected: boolean;
   onPress?: () => void;
   children: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View

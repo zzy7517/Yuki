@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, test } from "nsh/test";
 import {
   indexTurns,
@@ -38,10 +39,10 @@ test("the first visible answer or notice stays in its turn when older rows arriv
       kind: "system" as const,
     },
   ];
-  for (const prefix of [[], [{ ...prompts[0]!, id: "older" }]]) {
+  for (const prefix of [[], [{ ...expectPresent(prompts[0]), id: "older" }]]) {
     const { turns, byRow } = indexTurns([...prefix, ...rows]);
     for (const id of ["fourth", "a", "b", "notice"]) {
-      expect(turns[byRow.get(id)!]?.id).toBe("fourth");
+      expect(turns[expectPresent(byRow.get(id))]?.id).toBe("fourth");
     }
     expect(turns.at(-1)?.reply).toBe(reply.text);
     expect(turns.at(-1)?.length).toBe("fourth## A replyalso here".length);

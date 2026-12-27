@@ -1,3 +1,4 @@
+import { Button, Palette, row } from "../../src/ui";
 import type {
   AgentView,
   BoardTaskView,
@@ -6,7 +7,7 @@ import type {
 } from "@yuki/client-contracts";
 import type { Page } from "../../src/navigation/routes";
 import { colorScheme, mount, signal, View } from "nsh";
-import { Button, palette, Palette, row } from "../../src/components";
+import { palette } from "../../src/components";
 import { sidebarMode } from "../../src/navigation/group-sort-preference";
 import { createTaskLinks } from "../../src/app/task-links";
 import { DesktopSidebar } from "../../src/navigation/sidebar";
@@ -34,7 +35,7 @@ const agent = (
   avatarSeed: null,
   avatarSeeds: [],
   home: `/home/${id}`,
-  homeProjectId: "home-" + id,
+  homeProjectId: `home-${id}`,
   status: "idle",
   createdAt: 0,
   updatedAt: 0,
@@ -209,11 +210,15 @@ function Fixture() {
           <View style={{ flex: 1, alignItems: "flex-start" }}>
             <Button
               label="Classic mode"
-              onPress={() => sidebarMode.set("classic")}
+              onPress={() => {
+                sidebarMode.set("classic");
+              }}
             />
             <Button
               label="Tasks mode"
-              onPress={() => sidebarMode.set("tasks")}
+              onPress={() => {
+                sidebarMode.set("tasks");
+              }}
             />
             <Button
               label="Open later file tab"

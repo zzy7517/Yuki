@@ -1,6 +1,7 @@
+import { Screen, type Layout } from "../../src/ui";
 import { mount, signal, Text, View, windowSize } from "nsh";
 import { createHost, Host } from "../../src/services/host";
-import { Screen, type Layout } from "../../src/components";
+
 import { Conversation } from "../../src/pages/chat/conversation";
 
 function Fixture() {
@@ -92,17 +93,25 @@ function Fixture() {
     };
     calls.update((list) => [
       ...list,
-      [target + "." + action, args?.session, args?.messageId, args?.status]
+      [`${target}.${action}`, args.session, args.messageId, args.status]
         .filter(Boolean)
         .join(" "),
     ]);
-    if (action === "exportVoyage" && args.confirmed)
+    if (action === "exportVoyage" && args.confirmed === true) {
       return { path: "/host/session.jsonl", count: 3 };
-    if (action === "nativeActions")
+    }
+    if (action === "nativeActions") {
       return { fork: true, structuredOutput: true };
-    if (action === "fork") return { conversationId: "copy", name: args.name };
-    if (action === "setGoal") return { set: true };
-    if (action === "commands") return { commands: [], status: "ok" };
+    }
+    if (action === "fork") {
+      return { conversationId: "copy", name: args.name };
+    }
+    if (action === "setGoal") {
+      return { set: true };
+    }
+    if (action === "commands") {
+      return { commands: [], status: "ok" };
+    }
     return undefined;
   }) as typeof host.call;
   const layout = (): Layout => (windowSize().width < 600 ? "phone" : "desktop");

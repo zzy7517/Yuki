@@ -158,7 +158,9 @@ function Fixture() {
           noCachedMessages={false}
           phone={windowSize().width < 600}
           onAccessLost={noop}
-          onTask={(id) => opened.update((list) => [...list, id])}
+          onTask={(id) => {
+            opened.update((list) => [...list, id]);
+          }}
           onWidgetDraft={noop}
           onQuote={noop}
         />

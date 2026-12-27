@@ -1,5 +1,6 @@
+import type { Layout } from "../../ui";
 import type { JSX } from "nsh";
-import type { Layout } from "../../components";
+
 import type { OpenArtifactInput } from "../../services/artifacts";
 import { uiText } from "../../i18n";
 import { Conversation, type ConversationCenter } from "../chat/conversation";
@@ -25,9 +26,9 @@ interface TaskDetailProps {
 
 /** Use the same page from the board, a report, the inbox or a docked task.
  * The conversation owns a draft and a history cursor, both keyed to its id. */
-export function TaskDetail(props: TaskDetailProps) {
+export function TaskDetail(props: TaskDetailProps): JSX.Element {
   const state = createTaskDetailState(props);
-  const chat = () =>
+  const chat = (): string | undefined =>
     !state.gone()
       ? (state.task()?.executionConversationId ?? state.task()?.id)
       : undefined;
@@ -35,7 +36,9 @@ export function TaskDetail(props: TaskDetailProps) {
     center: TaskCenterSlot | undefined,
     open: () => OpenReference | undefined,
   ): ConversationCenter | undefined {
-    if (!center) return undefined;
+    if (!center) {
+      return undefined;
+    }
     return {
       tabBar: center.tabBar,
       active: center.active,
@@ -96,12 +99,13 @@ export function TaskDetail(props: TaskDetailProps) {
               id={props.id}
               layout={props.layout}
               state={state}
+              onTask={props.onTask}
               onBack={props.onClose}
               unread={props.unread}
               docked={props.docked}
               onOpenArtifact={props.onOpenArtifact}
             >
-              {(header, open, center) => (
+              {(header, open, center, slots) => (
                 <>
                   <Conversation
                     id={id().chatId}
@@ -120,6 +124,8 @@ export function TaskDetail(props: TaskDetailProps) {
                       pendingRun: state.pendingRun,
                       questionRuns: () => state.task()?.runs ?? [],
                       modelOverride: () => state.task()?.modelOverride,
+                      composerStatusStrip: slots.composerStatusStrip,
+                      readOnlyFooter: slots.readOnlyFooter,
                     }}
                     center={conversationCenter(center, open)}
                     fileOpener={open}
@@ -128,7 +134,9 @@ export function TaskDetail(props: TaskDetailProps) {
                       center?.openArtifact ?? props.onOpenArtifact
                     }
                     access={state.access()}
-                    focusComposer={props.layout === "desktop" && !props.docked}
+                    focusComposer={
+                      props.layout === "desktop" && props.docked !== true
+                    }
                   />
                   <TaskDetailDialogs
                     id={props.id}

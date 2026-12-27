@@ -41,8 +41,9 @@ function bundled(name: string): Promise<Buffer> {
 }
 
 async function load(name: string): Promise<Library> {
-  if (fonts.includes(name))
+  if (fonts.includes(name)) {
     return { bytes: await bundled(name), contentType: "font/woff2" };
+  }
   const contentType = name.endsWith(".css")
     ? "text/css; charset=utf-8"
     : "text/javascript; charset=utf-8";
@@ -58,15 +59,16 @@ async function load(name: string): Promise<Library> {
     }
     return { bytes: Buffer.from(css), contentType };
   }
-  let bytes = await unzip(await bundled(name + ".gz"));
+  let bytes = await unzip(await bundled(`${name}.gz`));
   const helper =
     name === "marked.js"
       ? "marked_safe.js"
       : name === "jsx.js"
         ? "jsx_runner.js"
         : undefined;
-  if (helper !== undefined)
+  if (helper !== undefined) {
     bytes = Buffer.concat([bytes, Buffer.from("\n"), await bundled(helper)]);
+  }
   if (name === "tailwind.js") {
     // Twind's auto-installer waits for <body> to be parsed. In the WebView it already exists.
     bytes = Buffer.concat([
@@ -81,9 +83,13 @@ async function load(name: string): Promise<Library> {
 export async function artifactLibrary(
   name: string,
 ): Promise<Library | undefined> {
-  if (!artifactLibraryNames.includes(name)) return undefined;
+  if (!artifactLibraryNames.includes(name)) {
+    return undefined;
+  }
   const hit = cache.get(name);
-  if (hit !== undefined) return hit;
+  if (hit !== undefined) {
+    return hit;
+  }
   const entry = load(name).catch((error: unknown) => {
     cache.delete(name);
     throw error;

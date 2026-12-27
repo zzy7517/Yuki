@@ -1,16 +1,30 @@
-import type { MermaidRenderer, PreparedMermaidDiagram } from "./renderer";
-import { computed, Scroll, signal, View } from "nsh";
+import {
+  Button,
+  CloseButton,
+  CopyButton,
+  NativeDialog,
+  Segmented,
+  Selectable,
+  Label,
+  screenInsets,
+  colors,
+  fill,
+  row,
+  border,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../ui";
+import {
+  type MermaidRenderer,
+  type PreparedMermaidDiagram,
+  resolveMermaidDiagram,
+} from "./renderer";
+import { computed, Scroll, signal, View, type JSX } from "nsh";
 import { uiText } from "../../i18n";
-import { Button, CloseButton } from "../../ui/button";
-import { CopyButton } from "../../ui/copy-button";
-import { NativeDialog } from "../../ui/dialog";
-import { Segmented } from "../../ui/tabs";
-import { Selectable } from "../../ui/selectable";
-import { Label } from "../../ui/text";
-import { screenInsets } from "../../ui/safe-area";
-import { colors, fill, row } from "../theme";
-import { border, control, icon, radius, space, weight } from "../tokens";
-import { resolveMermaidDiagram } from "./renderer";
+
 import { sequenceDiagramRenderer } from "./sequence-view";
 
 type ViewMode = "diagram" | "source";
@@ -35,7 +49,7 @@ function diagramHeading(kind: PreparedMermaidDiagram["kind"]): string {
 }
 
 /** Monospace selectable source view shared by fallback cards, source toggle, and fullscreen dialog. */
-function MermaidSourceBody(props: { code: string }) {
+function MermaidSourceBody(props: { code: string }): JSX.Element {
   return (
     <Scroll
       horizontal
@@ -57,7 +71,7 @@ function MermaidFullscreenDialog(props: {
   diagram: PreparedMermaidDiagram;
   open: () => boolean;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const insets = screenInsets();
   const mode = signal<ViewMode>("diagram");
@@ -65,10 +79,14 @@ function MermaidFullscreenDialog(props: {
   const manualScale = signal(1);
   const stage = signal({ width: 0, height: 0 });
 
-  const effectiveScale = () => {
-    if (!fitMode()) return manualScale();
+  const effectiveScale = (): number => {
+    if (!fitMode()) {
+      return manualScale();
+    }
     const { width, height } = stage();
-    if (width <= 0 || height <= 0) return 1;
+    if (width <= 0 || height <= 0) {
+      return 1;
+    }
     const availW = Math.max(1, width - space[32]);
     const availH = Math.max(1, height - space[32]);
     return Math.max(
@@ -77,7 +95,7 @@ function MermaidFullscreenDialog(props: {
     );
   };
 
-  const stepZoom = (delta: 1 | -1) => {
+  const stepZoom = (delta: 1 | -1): void => {
     const current = effectiveScale();
     fitMode.set(false);
     if (delta > 0) {
@@ -93,7 +111,7 @@ function MermaidFullscreenDialog(props: {
     }
   };
 
-  const toggleFit = () => {
+  const toggleFit = (): void => {
     if (fitMode()) {
       fitMode.set(false);
       manualScale.set(1);
@@ -102,9 +120,9 @@ function MermaidFullscreenDialog(props: {
     }
   };
 
-  const scaledWidth = () =>
+  const scaledWidth = (): number =>
     Math.max(1, Math.ceil(props.diagram.width * effectiveScale()));
-  const scaledHeight = () =>
+  const scaledHeight = (): number =>
     Math.max(1, Math.ceil(props.diagram.height * effectiveScale()));
 
   return (
@@ -115,7 +133,9 @@ function MermaidFullscreenDialog(props: {
         accessibilityDescription={uiText("mermaidDialogHint")}
         style={{ ...fill, backgroundColor: c().canvas }}
         onOpenChange={({ open }) => {
-          if (!open) props.onClose();
+          if (!open) {
+            props.onClose();
+          }
         }}
       >
         <View
@@ -154,7 +174,9 @@ function MermaidFullscreenDialog(props: {
                   { value: "diagram", label: uiText("mermaidViewDiagram") },
                   { value: "source", label: uiText("mermaidViewSource") },
                 ]}
-                onChange={(next) => mode.set(next)}
+                onChange={(next) => {
+                  mode.set(next);
+                }}
               />
               <If when={mode() === "diagram"}>
                 <View style={{ ...row, gap: space[4] }}>
@@ -164,7 +186,9 @@ function MermaidFullscreenDialog(props: {
                     size={control.sm}
                     labelVariant="caption"
                     disabled={!fitMode() && manualScale() <= ZOOM_STEPS[0]}
-                    onPress={() => stepZoom(-1)}
+                    onPress={() => {
+                      stepZoom(-1);
+                    }}
                   />
                   <Button
                     label={
@@ -191,7 +215,9 @@ function MermaidFullscreenDialog(props: {
                       !fitMode() &&
                       manualScale() >= ZOOM_STEPS[ZOOM_STEPS.length - 1]!
                     }
-                    onPress={() => stepZoom(1)}
+                    onPress={() => {
+                      stepZoom(1);
+                    }}
                   />
                 </View>
               </If>
@@ -212,12 +238,12 @@ function MermaidFullscreenDialog(props: {
               paddingBottom: insets().bottom,
               backgroundColor: c().surface,
             }}
-            onLayout={({ bounds }) =>
+            onLayout={({ bounds }) => {
               stage.set({
                 width: bounds.size.width,
                 height: bounds.size.height,
-              })
-            }
+              });
+            }}
           >
             <If
               when={mode() === "diagram"}
@@ -280,13 +306,15 @@ export function MermaidBlock(props: {
   code: string;
   incomplete?: boolean;
   renderers?: readonly MermaidRenderer[];
-}) {
+}): JSX.Element {
   const c = colors();
   const mode = signal<ViewMode>("diagram");
   const expanded = signal(false);
 
   const prepared = computed(() => {
-    if (props.incomplete) return undefined;
+    if (props.incomplete === true) {
+      return;
+    }
     return resolveMermaidDiagram(
       props.code,
       props.renderers ?? defaultMermaidRenderers,
@@ -327,7 +355,7 @@ export function MermaidBlock(props: {
                 {uiText("mermaidSourceTitle")}
               </Label>
               <Label variant="caption" tone="faint" lines={1}>
-                {props.incomplete
+                {props.incomplete === true
                   ? uiText("mermaidStreaming")
                   : uiText("mermaidFallbackHint")}
               </Label>
@@ -383,7 +411,9 @@ export function MermaidBlock(props: {
                   { value: "diagram", label: uiText("mermaidViewDiagram") },
                   { value: "source", label: uiText("mermaidViewSource") },
                 ]}
-                onChange={(next) => mode.set(next)}
+                onChange={(next) => {
+                  mode.set(next);
+                }}
               />
               <Button
                 label={uiText("mermaidExpand")}
@@ -394,7 +424,9 @@ export function MermaidBlock(props: {
                 iconSize={icon.sm}
                 labelVariant="caption"
                 labelTone="muted"
-                onPress={() => expanded.set(true)}
+                onPress={() => {
+                  expanded.set(true);
+                }}
               />
               <CopyButton
                 value={props.code}
@@ -424,7 +456,9 @@ export function MermaidBlock(props: {
             code={props.code}
             diagram={diagram()}
             open={expanded}
-            onClose={() => expanded.set(false)}
+            onClose={() => {
+              expanded.set(false);
+            }}
           />
         </View>
       )}

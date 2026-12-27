@@ -11,10 +11,12 @@ function App() {
           <Chip
             label={tag()}
             selected={active() === tag()}
-            onPress={() => active.set(tag())}
-            onRemove={() =>
-              tags.update((all) => all.filter((item) => item !== tag()))
-            }
+            onPress={() => {
+              active.set(tag());
+            }}
+            onRemove={() => {
+              tags.update((all) => all.filter((item) => item !== tag()));
+            }}
           />
         )}
       </Each>

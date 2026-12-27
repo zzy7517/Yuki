@@ -1,144 +1,56 @@
 /** One panel for task checkouts and the directories of ordinary conversations.
  * Resolve the binding on every call. The wire never supplies a machine or a root. */
-import { branchPrefix } from "./branch-name";
-import { projectDefaultBranch } from "../git-remotes";
+import { validWorkspacePath } from "@yuki/reposcan/workspace-file";
+import { Refusal } from "@yuki/host-core/wire";
 import {
-  validWorkspacePath,
-  type WorkspaceReply,
-} from "@yuki/reposcan/workspace-file";
-import {
-  diffBatchKey,
   type WorkspaceOpError,
+  diffBatchKey,
 } from "@yuki/reposcan/workspace-ops";
+import { sanitizeSecretText } from "../redact";
 import {
-  executorOf,
-  validWorkspaceSearch,
-  type TaskWorkspaceCommitResult,
-  type TaskWorkspaceDiffBatchEntry,
+  type BoundCheckout,
+  type TaskWorkspaceDeps,
+  WorkspaceBindings,
+  type Owner,
+  checked,
+} from "./workspace-bindings";
+import {
+  type TaskWorkspacePullRequestResult,
+  type WorkspaceStatusView,
+  type TaskWorkspacePullRequestDetailsResult,
+  type WorkspaceDiffView,
   type TaskWorkspaceDiffBatchItem,
   type TaskWorkspaceDiffBatchResult,
-  type TaskWorkspacePullRequestDetailsResult,
-  type TaskWorkspacePullRequestResult,
-  type TaskWorkspaceTreeResult,
+  type TaskWorkspaceDiffBatchEntry,
   type WorkspaceDiffLine,
-  type WorkspaceDiffView,
   type WorkspaceFileView,
+  type TaskWorkspaceTreeResult,
   type WorkspaceSearch,
   type WorkspaceSearchResult,
-  type WorkspaceStatusView,
+  validWorkspaceSearch,
+  type TaskWorkspaceCommitResult,
 } from "@yuki/client-contracts";
-import { describeConversation } from "../conversations/scope";
-import type { Settings } from "../settings";
 import {
+  remoteRefs,
+  refreshComparisonRemote,
   compareCheckout,
   committedDiff,
-  refreshComparisonRemote,
-  remoteRefs,
 } from "./workspace-comparison";
-import type { MachineOf } from "../machine-work";
-import { sanitizeSecretText } from "../redact";
-import { Refusal } from "../wire";
-import { layerTaskDirectory } from "./layerfs";
-import { listFiles, readWorkspaceFile } from "./workspace-files";
 import {
-  commitAll,
   isRepository,
+  readCheckoutStatus,
   readCheckoutDiff,
   readCheckoutEntry,
-  readCheckoutStatus,
   requireRepository,
   type Checkout,
+  commitAll,
 } from "./workspace-git";
-
-/** A task as this module reads it: where it works, nothing else of it. */
-interface TaskWithWorkspaces {
-  layerMachineId?: string;
-  id: string;
-  assigneeAgentId?: string | null;
-  createdBy?: { agentId: string | null };
-  projectId: string | null;
-  baseBranch?: string | null;
-  baseTaskNumber?: number;
-  workspaceMode: "worktree" | "local";
-  workspaces: readonly {
-    directoryId: string;
-    path: string | null;
-    baseRef?: string | null;
-    baseCommit?: string | null;
-    baseSync?: {
-      upstream?: string | undefined;
-    } | null;
-  }[];
-}
-
-/** A project as this module reads it: which machine it is on and the directories it works in. */
-interface WorkspaceDirectory {
-  id: string;
-  machineId: string;
-  path: string;
-  defaultBranch?: string | null;
-}
-
-interface ProjectOnMachine {
-  mode?: "local" | "git";
-  id: string;
-  machineId: string | null;
-  kind?: string;
-  ownerAgentId?: string | null;
-  directories: readonly WorkspaceDirectory[];
-  repos?: readonly {
-    canonicalKey?: string;
-    id: string;
-    defaultBranch?: string | null;
-  }[];
-  checkouts?: readonly {
-    repoId?: string;
-    remoteName?: string;
-    directory: WorkspaceDirectory;
-  }[];
-}
-
-export type BoundCheckout = Checkout & {
-  canonicalKey?: string;
-  remoteName?: string;
-  key: string;
-  base: string | null;
-  /** Project/directory configured default branch name, if any. */
-  defaultBranch?: string | null;
-  /** Only an explicit Git ref takes priority over the project's comparison branch. */
-  explicitBase?: boolean;
-  taskBranchPrefix?: string;
-  /** The binding's own key: what its terminals are listed and reached by. */
-  scope: string;
-  /** The directory id this checkout resolved to. */
-  directoryId: string;
-  /** The machine the directory is on, as the machines list names it. */
-  machineId: string;
-};
-
-export type Owner = string | { conversationId: string };
-
-interface Chat {
-  kind: string;
-  taskId?: string;
-  workspaceTaskId?: string;
-  projectId: string;
-  directoryIds: string[];
-  members: string[];
-}
+import { readWorkspaceFile, listFiles } from "./workspace-files";
 
 function insidePath(path: string): void {
-  if (!validWorkspacePath(path))
+  if (!validWorkspacePath(path)) {
     throw new Refusal("bad_path", "Invalid workspace path");
-}
-
-function checked(reply: WorkspaceReply) {
-  if ("error" in reply)
-    throw new Refusal(
-      reply.error,
-      "Workspace operation failed: " + reply.error,
-    );
-  return reply;
+  }
 }
 
 function opRefusal(
@@ -147,53 +59,39 @@ function opRefusal(
   path?: string,
   warn?: (message: string) => void,
 ): Refusal {
-  if (code === "no_workspace")
+  if (code === "no_workspace") {
     return new Refusal("no_workspace", "This workspace is unavailable");
-  if (code === "not_a_repository")
+  }
+  if (code === "not_a_repository") {
     return new Refusal("not_a_repository", "No repository here");
-  if (code === "bad_path")
+  }
+  if (code === "bad_path") {
     return new Refusal("bad_path", "Invalid workspace path");
-  if (code === "stale_comparison")
+  }
+  if (code === "stale_comparison") {
     return new Refusal("stale_comparison", "Refresh the comparison");
-  if (code === "no_such_change")
+  }
+  if (code === "no_such_change") {
     return new Refusal(
       "no_such_change",
       "that file has no change to read in the task's workspace",
-      path ? { path } : undefined,
+      path !== undefined && path !== "" ? { path } : undefined,
     );
+  }
   if (code === "git_failed") {
-    if (detail) {
+    if (detail !== undefined && detail !== "") {
       warn?.(`[taskWorkspace] git_failed: ${sanitizeSecretText(detail)}`);
     }
     return new Refusal("git_failed", "Could not read git status.");
   }
-  return new Refusal(code, "Workspace operation failed: " + code);
-}
-
-export interface TaskWorkspaceDeps {
-  dataDir?: string;
-  settings?: Pick<Settings, "get" | "set">;
-  chat?: (id: string) => Chat | undefined;
-  machineForAgent?: (id: string) => string | undefined;
-  tasks: () => TaskWithWorkspaces[];
-  projects: () => ProjectOnMachine[];
-  /** The machine a workspace is on, as every rule asks of it. */
-  machineOf: MachineOf;
-  /** This host's own machine: whose files are read from the disk as they are. */
-  primaryId: string;
-  warn: (message: string) => void;
-  /**
-   * This machine's own read of a file, as bytes; null where there is none, and the system's error
-   * thrown where there may be one and it could not be read. A test hands in its own.
-   */
-  read?: (path: string) => Promise<Buffer | null>;
+  return new Refusal(code, `Workspace operation failed: ${code}`);
 }
 
 /** A task's workspace, as the panel asks of it. */
 const PR_CACHE_TTL_MS = 60_000;
 const PR_CACHE_EMPTY_TTL_MS = 15_000;
 const PR_CACHE_MAX = 64;
-const prCacheKey = (where: BoundCheckout, branch: string) =>
+const prCacheKey = (where: BoundCheckout, branch: string): string =>
   JSON.stringify([
     where.machineId,
     where.path,
@@ -202,15 +100,27 @@ const prCacheKey = (where: BoundCheckout, branch: string) =>
     branch,
   ]);
 
-const prBinding = (where: BoundCheckout) => ({
+const prBinding = (
+  where: BoundCheckout,
+): {
+  canonicalKey?: string;
+  remoteName?: string;
+  root: string;
+  scope: string;
+} => ({
   root: where.path,
   scope: where.scope,
-  ...(where.remoteName ? { remoteName: where.remoteName } : {}),
-  ...(where.canonicalKey ? { canonicalKey: where.canonicalKey } : {}),
+  ...(where.remoteName !== undefined && where.remoteName !== ""
+    ? { remoteName: where.remoteName }
+    : {}),
+  ...(where.canonicalKey !== undefined && where.canonicalKey !== ""
+    ? { canonicalKey: where.canonicalKey }
+    : {}),
 });
 
 export class TaskWorkspace {
   readonly #deps: TaskWorkspaceDeps;
+  readonly #bindings: WorkspaceBindings;
   readonly #warn: (message: string) => void;
   readonly #busyWorkspaces = new Set<string>();
   readonly #prCache = new Map<
@@ -220,6 +130,7 @@ export class TaskWorkspace {
 
   constructor(deps: TaskWorkspaceDeps) {
     this.#deps = deps;
+    this.#bindings = new WorkspaceBindings(deps);
     this.#warn = deps.warn ?? (() => undefined);
   }
 
@@ -232,32 +143,40 @@ export class TaskWorkspace {
     directoryId?: string,
     refreshRemote = false,
   ): Promise<WorkspaceStatusView> {
-    const where = await this.#where(taskId, directoryId, { probe: false });
+    const where = await this.#bindings.resolve(taskId, directoryId, {
+      probe: false,
+    });
     return this.#statusFast(where, refreshRemote);
   }
 
   // One entry serves all readers, both while the CLI is running and during its TTL.
-  #rememberPr(key: string, read: Promise<TaskWorkspacePullRequestResult>) {
-    const result: Promise<TaskWorkspacePullRequestResult> = read.then(
-      (reply) => {
-        const latest = this.#prCache.get(key);
-        // A refresh or creation supersedes this lookup, including an explicit null.
-        if (latest?.result !== result)
-          return latest?.result ?? { pullRequest: null };
-        latest.expiresAt =
-          Date.now() +
-          (reply.pullRequest ? PR_CACHE_TTL_MS : PR_CACHE_EMPTY_TTL_MS);
-        return reply;
-      },
-    );
+  #rememberPr(
+    key: string,
+    read: Promise<TaskWorkspacePullRequestResult>,
+  ): { result: Promise<TaskWorkspacePullRequestResult>; expiresAt: number } {
+    const settle = async (): Promise<TaskWorkspacePullRequestResult> => {
+      const reply = await read;
+      const latest = this.#prCache.get(key);
+      // A refresh or creation supersedes this lookup, including an explicit null.
+      if (latest !== entry) {
+        return latest?.result ?? { pullRequest: null };
+      }
+      latest.expiresAt =
+        Date.now() +
+        (reply.pullRequest ? PR_CACHE_TTL_MS : PR_CACHE_EMPTY_TTL_MS);
+      return reply;
+    };
+    const entry = { result: settle(), expiresAt: Infinity };
     this.#prCache.delete(key);
-    this.#prCache.set(key, { result, expiresAt: Infinity });
+    this.#prCache.set(key, entry);
     while (this.#prCache.size > PR_CACHE_MAX) {
       const oldest = this.#prCache.keys().next().value;
-      if (oldest === undefined) break;
+      if (oldest === undefined) {
+        break;
+      }
       this.#prCache.delete(oldest);
     }
-    return result;
+    return entry;
   }
 
   /**
@@ -269,15 +188,18 @@ export class TaskWorkspace {
     directoryId?: string,
     options: { branch?: string; refresh?: boolean } = {},
   ): Promise<TaskWorkspacePullRequestResult> {
-    const where = await this.#where(owner, directoryId, { probe: false });
+    const where = await this.#bindings.resolve(owner, directoryId, {
+      probe: false,
+    });
     if (where.repository === false || !where.machine.workspacePullRequest) {
       return { pullRequest: null };
     }
-    const branch = options.branch?.trim() || "";
+    const branch = (options.branch?.trim() ?? "") || "";
     const cacheKey = prCacheKey(where, branch);
     const cached = this.#prCache.get(cacheKey);
-    if (!options.refresh && cached && cached.expiresAt > Date.now())
+    if (options.refresh !== true && cached && cached.expiresAt > Date.now()) {
       return cached.result;
+    }
     const lookup = where.machine
       .workspacePullRequest({
         ...prBinding(where),
@@ -285,7 +207,7 @@ export class TaskWorkspace {
       })
       .then((reply) => reply ?? { pullRequest: null })
       .catch(() => ({ pullRequest: null }));
-    return this.#rememberPr(cacheKey, lookup);
+    return this.#rememberPr(cacheKey, lookup).result;
   }
 
   /** The open checks panel needs a fresh read and distinguishes failure from a missing PR. */
@@ -294,9 +216,13 @@ export class TaskWorkspace {
     branch: string,
     directoryId?: string,
   ): Promise<TaskWorkspacePullRequestDetailsResult> {
-    const where = await this.#where(owner, directoryId, { probe: false });
+    const where = await this.#bindings.resolve(owner, directoryId, {
+      probe: false,
+    });
     const unavailable = { details: null, error: "unavailable" } as const;
-    if (where.repository === false) return { details: null };
+    if (where.repository === false) {
+      return { details: null };
+    }
     try {
       const reply = await where.machine.workspacePullRequestDetails?.({
         ...prBinding(where),
@@ -308,13 +234,17 @@ export class TaskWorkspace {
     }
   }
 
-  async #exclusive<T>(where: BoundCheckout, work: () => Promise<T>) {
+  async #exclusive<T>(
+    where: BoundCheckout,
+    work: () => Promise<T>,
+  ): Promise<T> {
     const key = JSON.stringify([where.machineId, where.path]);
-    if (this.#busyWorkspaces.has(key))
+    if (this.#busyWorkspaces.has(key)) {
       throw new Refusal(
         "git_in_progress",
         "Workspace Git operation in progress",
       );
+    }
     this.#busyWorkspaces.add(key);
     try {
       return await work();
@@ -323,13 +253,22 @@ export class TaskWorkspace {
     }
   }
 
-  async setComparison(owner: Owner, directoryId?: string, branch?: string) {
-    const where = await this.#where(owner, directoryId);
+  async setComparison(
+    owner: Owner,
+    directoryId?: string,
+    branch?: string,
+  ): Promise<WorkspaceStatusView> {
+    const where = await this.#bindings.resolve(owner, directoryId);
     const settings = this.#deps.settings;
-    if (!settings || where.repository === false)
+    if (!settings || where.repository === false) {
       throw new Refusal("not_a_repository", "No repository here");
-    if (branch !== undefined && !(await remoteRefs(where)).refs.has(branch))
-      throw new Refusal("bad_args", "Unknown remote branch");
+    }
+    if (branch !== undefined) {
+      const remote = await remoteRefs(where);
+      if (!remote.refs.has(branch)) {
+        throw new Refusal("bad_args", "Unknown remote branch");
+      }
+    }
     settings.set(where.key, branch ?? null);
     return this.#statusFast(where, false);
   }
@@ -340,9 +279,11 @@ export class TaskWorkspace {
       root: where.path,
       scope: where.scope,
       base: where.base,
-      ...(where.remoteName ? { remoteName: where.remoteName } : {}),
+      ...(where.remoteName !== undefined && where.remoteName !== ""
+        ? { remoteName: where.remoteName }
+        : {}),
       defaultBranch: where.defaultBranch ?? null,
-      ...(where.explicitBase ? { explicitBase: true } : {}),
+      ...(where.explicitBase === true ? { explicitBase: true } : {}),
       ...(where.taskBranchPrefix !== undefined
         ? { taskBranchPrefix: where.taskBranchPrefix }
         : {}),
@@ -360,12 +301,13 @@ export class TaskWorkspace {
         ...(refreshRemote ? { refreshRemote: true } : {}),
       });
       if (reply !== undefined) {
-        if ("error" in reply)
+        if ("error" in reply) {
           throw opRefusal(reply.error, reply.detail, undefined, this.#warn);
+        }
         return reply.status;
       }
     }
-    await this.#probe(where);
+    await this.#bindings.probe(where);
     return this.#status(where, refreshRemote);
   }
 
@@ -373,7 +315,7 @@ export class TaskWorkspace {
     where: BoundCheckout,
     refreshRemote: boolean,
   ): Promise<WorkspaceStatusView> {
-    if (where.repository === false)
+    if (where.repository === false) {
       return {
         path: where.path,
         isGit: false,
@@ -383,6 +325,7 @@ export class TaskWorkspace {
         minus: 0,
         truncated: false,
       };
+    }
     const saved = this.#deps.settings?.get(where.key);
     let prefetched: "fetched" | "failed" | undefined;
     if (
@@ -392,7 +335,7 @@ export class TaskWorkspace {
       prefetched = await refreshComparisonRemote(where, saved);
     }
     const status = await readCheckoutStatus(where);
-    if (status.isGit) {
+    if (status.isGit === true) {
       status.comparison = await compareCheckout(
         where,
         status.branch,
@@ -415,8 +358,12 @@ export class TaskWorkspace {
     committed?: string,
   ): Promise<WorkspaceDiffView> {
     insidePath(path);
-    if (from !== undefined) insidePath(from);
-    const where = await this.#where(taskId, directoryId, { probe: false });
+    if (from !== undefined) {
+      insidePath(from);
+    }
+    const where = await this.#bindings.resolve(taskId, directoryId, {
+      probe: false,
+    });
     if (where.machine.workspaceDiff && !this.#deps.read) {
       const reply = await where.machine.workspaceDiff({
         ...this.#comparisonOptions(where),
@@ -425,12 +372,13 @@ export class TaskWorkspace {
         ...(committed !== undefined ? { committed } : {}),
       });
       if (reply !== undefined) {
-        if ("error" in reply)
+        if ("error" in reply) {
           throw opRefusal(reply.error, reply.detail, path, this.#warn);
+        }
         return reply.diff;
       }
     }
-    await this.#probe(where);
+    await this.#bindings.probe(where);
     return this.#diffFallback(where, path, from, committed);
   }
 
@@ -441,8 +389,12 @@ export class TaskWorkspace {
     directoryId?: string,
     committed?: string,
   ): Promise<TaskWorkspaceDiffBatchResult> {
-    const where = await this.#where(owner, directoryId, { probe: false });
-    if (items.length === 0) return { results: {} };
+    const where = await this.#bindings.resolve(owner, directoryId, {
+      probe: false,
+    });
+    if (items.length === 0) {
+      return { results: {} };
+    }
     if (where.machine.workspaceDiffBatch && !this.#deps.read) {
       const reply = await where.machine.workspaceDiffBatch({
         ...this.#comparisonOptions(where),
@@ -450,8 +402,9 @@ export class TaskWorkspace {
         ...(committed !== undefined ? { committed } : {}),
       });
       if (reply !== undefined) {
-        if ("error" in reply)
+        if ("error" in reply) {
           throw opRefusal(reply.error, reply.detail, undefined, this.#warn);
+        }
         const mapped: Record<string, TaskWorkspaceDiffBatchEntry> = {};
         for (const [key, entry] of Object.entries(reply.results)) {
           if (entry.ok) {
@@ -472,13 +425,14 @@ export class TaskWorkspace {
         }
         return {
           results: mapped,
-          ...(reply.truncated ? { truncated: true } : {}),
+          ...(reply.truncated === true ? { truncated: true } : {}),
         };
       }
     }
-    await this.#probe(where);
-    if (where.repository === false)
+    await this.#bindings.probe(where);
+    if (where.repository === false) {
       throw new Refusal("not_a_repository", "No repository here");
+    }
     const results: Record<string, TaskWorkspaceDiffBatchEntry> = {};
     const limit = 4;
     for (let at = 0; at < items.length; at += limit) {
@@ -488,7 +442,9 @@ export class TaskWorkspace {
           const key = diffBatchKey(item.path, item.from);
           try {
             insidePath(item.path);
-            if (item.from !== undefined) insidePath(item.from);
+            if (item.from !== undefined) {
+              insidePath(item.from);
+            }
             const diff = await this.#diffFallback(
               where,
               item.path,
@@ -500,8 +456,9 @@ export class TaskWorkspace {
             if (
               error instanceof Refusal &&
               error.problem.code === "stale_comparison"
-            )
+            ) {
               throw error;
+            }
             results[key] = {
               ok: false,
               code:
@@ -521,9 +478,10 @@ export class TaskWorkspace {
     from?: string,
     committed?: string,
   ): Promise<WorkspaceDiffView> {
-    if (where.repository === false)
+    if (where.repository === false) {
       throw new Refusal("not_a_repository", "No repository here");
-    if (committed !== undefined)
+    }
+    if (committed !== undefined) {
       return committedDiff(
         where,
         this.#deps.settings?.get(where.key),
@@ -531,8 +489,11 @@ export class TaskWorkspace {
         path,
         from,
       );
+    }
     const head = await readCheckoutDiff(where, path, from);
-    if (head !== undefined) return head;
+    if (head !== undefined) {
+      return head;
+    }
     // Nothing against HEAD: either the file is new to git, or nothing changed. The one path's
     // status says which, and a new file reads as all-added below.
     const entry = await readCheckoutEntry(where, path);
@@ -557,13 +518,14 @@ export class TaskWorkspace {
       };
     }
     const read = await this.#file(where, path);
-    if (read.kind === "missing")
+    if (read.kind === "missing") {
       throw new Refusal(
         "no_such_change",
         "that file is not in the task's workspace",
         { path },
       );
-    if (read.kind === "binary")
+    }
+    if (read.kind === "binary") {
       return {
         path,
         from: entry.from,
@@ -574,6 +536,7 @@ export class TaskWorkspace {
         plus: -1,
         minus: -1,
       };
+    }
     return {
       path,
       from: entry.from,
@@ -610,7 +573,7 @@ export class TaskWorkspace {
     insidePath(path);
     // `workspaceFile` validates the root directory and permissions directly, saving a round-trip.
     return this.#file(
-      await this.#where(taskId, directoryId, { probe: false }),
+      await this.#bindings.resolve(taskId, directoryId, { probe: false }),
       path,
       { image },
     );
@@ -624,13 +587,13 @@ export class TaskWorkspace {
     directoryId?: string,
   ): Promise<WorkspaceFileView> {
     insidePath(path);
-    return this.#file(
-      await this.#where(owner, directoryId, { probe: false }),
-      path,
-      {
-        save: { version, text },
-      },
-    );
+    const where = await this.#bindings.resolve(owner, directoryId, {
+      probe: false,
+    });
+    if (where.readOnly === true) {
+      throw new Refusal("read_only", "Bug Review workspace is read-only");
+    }
+    return this.#file(where, path, { save: { version, text } });
   }
 
   async #file(
@@ -648,11 +611,14 @@ export class TaskWorkspace {
           ...options,
         }),
       );
-      if ("file" in answer) return answer.file;
+      if ("file" in answer) {
+        return answer.file;
+      }
       throw new Refusal("file_io", "No file returned");
     }
-    if (options.save)
+    if (options.save) {
       throw new Refusal("read_only", "Upgrade the remote program to save");
+    }
     const read = await readWorkspaceFile(where, path);
     return {
       path,
@@ -667,7 +633,7 @@ export class TaskWorkspace {
     taskId: Owner,
     directoryId?: string,
   ): Promise<TaskWorkspaceTreeResult> {
-    return listFiles(await this.#where(taskId, directoryId));
+    return listFiles(await this.#bindings.resolve(taskId, directoryId));
   }
 
   async search(
@@ -678,7 +644,9 @@ export class TaskWorkspace {
     if (!validWorkspaceSearch(search)) {
       throw new Refusal("bad_args", "Invalid workspace search");
     }
-    const where = await this.#where(owner, directoryId, { probe: false });
+    const where = await this.#bindings.resolve(owner, directoryId, {
+      probe: false,
+    });
     if (where.machine.workspace) {
       const reply = checked(
         await where.machine.workspace({
@@ -706,25 +674,35 @@ export class TaskWorkspace {
     directoryId?: string,
   ): Promise<TaskWorkspaceCommitResult> {
     const words = message.trim();
-    if (words === "")
+    if (words === "") {
       throw new Refusal("empty_message", "a commit needs its message");
-    if (words.length > 10_000)
+    }
+    if (words.length > 10_000) {
       throw new Refusal(
         "message_too_long",
         "that commit message is too long to send",
       );
-    const where = await this.#where(taskId, directoryId);
-    if (where.repository === false)
+    }
+    const where = await this.#bindings.resolve(taskId, directoryId);
+    if (where.readOnly === true) {
+      throw new Refusal("read_only", "Bug Review workspace is read-only");
+    }
+    if (where.repository === false) {
       throw new Refusal("not_a_repository", "No repository here");
+    }
     return this.#exclusive(where, () => this.#commit(where, taskId, words));
   }
 
-  async #commit(where: BoundCheckout, taskId: string, words: string) {
+  async #commit(
+    where: BoundCheckout,
+    taskId: string,
+    words: string,
+  ): Promise<{ commit: string }> {
     const commit = await commitAll(where, words);
     if (
       this.#deps.tasks().find((one) => one.id === taskId)?.workspaceMode ===
       "worktree"
-    )
+    ) {
       await where.machine.checkpoint?.(where.path).catch((error) => {
         // A failed checkpoint cannot undo a Git commit or justify committing it twice.
         this.#warn(
@@ -732,192 +710,17 @@ export class TaskWorkspace {
             String(error),
         );
       });
+    }
     return { commit };
   }
 
   /** The binding of a task or conversation, resolved as every call resolves it. */
   async where(owner: Owner, directoryId?: string): Promise<BoundCheckout> {
-    return this.#where(owner, directoryId);
-  }
-
-  async #probe(where: BoundCheckout): Promise<void> {
-    if (!where.machine.workspace || where.repository !== undefined) return;
-    const reply = checked(
-      await where.machine.workspace({
-        op: "workspace",
-        root: where.path,
-        scope: where.scope,
-      }),
-    );
-    if (!("root" in reply))
-      throw new Refusal("no_workspace", "This workspace is unavailable");
-    where.repository = reply.git;
-  }
-
-  async #where(
-    owner: Owner,
-    directoryId?: string,
-    options: { probe?: boolean } = {},
-  ): Promise<BoundCheckout> {
-    const projects = this.#deps.projects();
-    const projectOf = (id: string | null | undefined) =>
-      id === null || id === undefined
-        ? undefined
-        : projects.find((one) => one.id === id);
-    const dirsOf = (one: ProjectOnMachine | undefined) =>
-      one === undefined
-        ? []
-        : one.mode === "git"
-          ? (one.checkouts?.map((c) => c.directory) ?? [])
-          : one.directories;
-    const directoryOf = (project: ProjectOnMachine | undefined, id: string) =>
-      dirsOf(project).find((one) => one.id === id) ??
-      projects.flatMap((one) => dirsOf(one)).find((one) => one.id === id);
-    const unavailable = () =>
-      new Refusal("no_workspace", "This workspace is unavailable");
-    let project: ProjectOnMachine;
-    let directory: WorkspaceDirectory;
-    let path: string;
-    let agents: string[];
-    let base: string | null = null;
-    let explicitBase = false;
-    if (typeof owner === "string") {
-      const task = this.#deps.tasks().find((one) => one.id === owner);
-      if (!task) throw new Refusal("no_task", "No such task");
-      const holder = projectOf(task.projectId);
-      const first = task.workspaces[0]?.directoryId;
-      // A task with no workspace row (a note with a project, before a run wrote one) works in the
-      // first directory its project lists.
-      const id = directoryId ?? first ?? dirsOf(holder)[0]?.id;
-      if (id === undefined) throw unavailable();
-      const bound = task.workspaces.find((one) => one.directoryId === id);
-      const found = dirsOf(holder).find((one) => one.id === id);
-      const listed =
-        bound !== undefined || id === first || task.workspaces.length === 0;
-      if (holder === undefined || found === undefined || !listed)
-        throw unavailable();
-      if (id === first && task.baseBranch) {
-        base = task.baseBranch;
-        explicitBase = task.baseTaskNumber === undefined;
-      } else if (bound?.baseSync?.upstream) {
-        base = bound.baseSync.upstream;
-      } else if (bound?.baseRef) {
-        base = bound.baseRef;
-      }
-      project = holder;
-      directory = found;
-      const agent = executorOf(task);
-      agents = agent ? [agent] : [];
-      if (task.layerMachineId) {
-        if (
-          !this.#deps.dataDir ||
-          task.layerMachineId !== this.#deps.primaryId ||
-          directory.machineId !== task.layerMachineId
-        )
-          throw unavailable();
-        path = layerTaskDirectory(this.#deps.dataDir, task.id);
-      } else if (task.workspaceMode === "local") {
-        if (bound?.path && bound.path !== directory.path) throw unavailable();
-        path = directory.path;
-      } else {
-        if (!bound?.path) throw unavailable();
-        path = bound.path;
-      }
-    } else {
-      const chat = this.#deps.chat?.(owner.conversationId);
-      const bound = chat ? projectOf(chat.projectId) : undefined;
-      const policy = chat
-        ? describeConversation(
-            {
-              taskId: chat.taskId,
-              workspaceTaskId: chat.workspaceTaskId,
-              directoryIds: chat.directoryIds,
-              kind:
-                chat.kind === "group" || chat.kind === "captain"
-                  ? chat.kind
-                  : undefined,
-            },
-            bound === undefined
-              ? undefined
-              : {
-                  kind: bound.kind === "agent_home" ? "agent_home" : "project",
-                },
-          )
-        : undefined;
-      if (
-        !chat ||
-        policy === undefined ||
-        policy.workspace.kind === "task_execution" ||
-        policy.workspace.kind === "task_workspace" ||
-        chat.kind !== "group" ||
-        chat.members.length === 0
-      )
-        throw unavailable();
-      const id = directoryId ?? chat.directoryIds[0];
-      const found = id === undefined ? undefined : directoryOf(bound, id);
-      if (
-        bound === undefined ||
-        found === undefined ||
-        !chat.directoryIds.includes(found.id)
-      )
-        throw unavailable();
-      project = bound;
-      directory = found;
-      agents = chat.members;
-      path = directory.path;
-    }
-    if (
-      project.kind === "agent_home" &&
-      (agents.length !== 1 || agents[0] !== project.ownerAgentId)
-    )
-      throw unavailable();
-    const machineFor = this.#deps.machineForAgent;
-    if (
-      machineFor &&
-      agents.some((id) => machineFor(id) !== directory.machineId)
-    )
-      throw unavailable();
-    const matchedCheckout = project.checkouts?.find(
-      (one) => one.directory.id === directory.id,
-    );
-    const matchedRepo = matchedCheckout?.repoId
-      ? project.repos?.find((one) => one.id === matchedCheckout.repoId)
-      : undefined;
-    if (project.mode === "git" && !matchedRepo) throw unavailable();
-    const checkoutRemote = matchedCheckout?.remoteName || "origin";
-    const defaultBranch = projectDefaultBranch(matchedRepo, directory);
-    const machine = this.#deps.machineOf(directory.machineId);
-    const scope = JSON.stringify([owner, directory.id, directory.machineId]);
-    const prefix = this.#deps.settings && branchPrefix(this.#deps.settings);
-    const where: BoundCheckout = {
-      ...(prefix !== undefined && prefix !== "yuki"
-        ? { taskBranchPrefix: prefix }
-        : {}),
-      ...(matchedRepo?.canonicalKey
-        ? { canonicalKey: matchedRepo.canonicalKey }
-        : {}),
-      ...(matchedCheckout ? { remoteName: checkoutRemote } : {}),
-      key: "workspace.compare." + JSON.stringify([project.id, directory.id]),
-      base,
-      defaultBranch,
-      explicitBase,
-      scope,
-      directoryId: directory.id,
-      path,
-      machine,
-      machineId: directory.machineId,
-      local: directory.machineId === this.#deps.primaryId,
-      warn: this.#warn,
-      ...(this.#deps.read ? { read: this.#deps.read } : {}),
-    };
-    if (machine.workspace) {
-      where.machine = {
-        ...machine,
-        git: (args, cwd, what, limitMs) =>
-          machine.git(["--literal-pathspecs", ...args], cwd, what, limitMs),
-      };
-      if (options.probe !== false) await this.#probe(where);
-    }
-    return where;
+    return this.#bindings.resolve(owner, directoryId);
   }
 }
+export type {
+  BoundCheckout,
+  Owner,
+  TaskWorkspaceDeps,
+} from "./workspace-bindings";

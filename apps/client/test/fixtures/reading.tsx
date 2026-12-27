@@ -1,8 +1,8 @@
+import { Palette, Label } from "../../src/ui";
 import { colorScheme, mount, View } from "nsh";
 import { chatText } from "../../src/components/editor";
-import { palette, Palette } from "../../src/components/theme";
+import { palette } from "../../src/components/theme";
 import { Markdown } from "../../src/components/text";
-import { Label } from "../../src/ui/text";
 
 function Reading() {
   const colors = () => palette(colorScheme());

@@ -1,17 +1,32 @@
+import {
+  colors,
+  Label,
+  row,
+  StatusDot,
+  border,
+  control,
+  icon,
+  opacity,
+  space,
+} from "../../ui";
 import type { MemberView } from "@yuki/client-contracts";
-import { View } from "nsh";
-import { colors, Label, row } from "../../components";
-import { LinearStatusIcon, StatusDot } from "../../components/status-dot";
-import { border, control, icon, opacity, space } from "../../components/tokens";
+import { View, type JSX } from "nsh";
+
+import { LinearStatusIcon } from "../../components/status-dot";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { activeReply } from "./member-status";
 
 /** Names in a row, as a sentence joins them: "Lin and Ada", "Lin, Ada and Grace", "Lin、Ada". */
 export function joinNames(names: string[]): string {
-  if (names.length < 2) return names.join("");
+  if (names.length < 2) {
+    return names.join("");
+  }
   const and = uiText("groupNameAnd");
-  if (names.length === 2) return names.join(and);
+  if (names.length === 2) {
+    return names.join(and);
+  }
   const comma = uiText("queueSeparator");
   return `${names.slice(0, -1).join(comma)}${and}${names.at(-1)!}`;
 }
@@ -25,20 +40,20 @@ export function GroupStatus(props: {
   /** How many things in the group wait for the user (the panel's attention count). */
   waiting: number;
   members: MemberView[];
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
-  const working = () =>
+  const working = (): string[] =>
     props.members
       .filter((member) => activeReply(member.status))
       .map((member) => host.agent(member.agentId)?.name ?? uiText("agent"));
-  const text = () =>
+  const text = (): string =>
     props.waiting > 0
       ? uiText("waitingForYou", { value1: props.waiting })
       : working().length
         ? uiText("groupStatusWorking", { names: joinNames(working()) })
         : uiText("groupStatusQuiet");
-  const color = () =>
+  const color = (): string =>
     props.waiting > 0 ? c().warning : working().length ? c().blue : c().muted;
   return (
     <View
@@ -63,6 +78,10 @@ export function GroupStatus(props: {
   );
 }
 
+const quietText = (): string => uiText("groupStatusQuiet");
+
+const scopeText = (): string => uiText("leaderScopeThisChat");
+
 /**
  * Unified live summary strip for the global Leader right rail, sitting directly under the
  * Tasks / Files tabs. Aggregates genuinely executing tasks, tasks + chat items needing attention,
@@ -73,34 +92,33 @@ export function LeaderStatusStrip(props: {
   attentionTasks: number;
   waitingChat: number;
   members: MemberView[];
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
-  const workingMembers = () =>
+  const workingMembers = (): string[] =>
     props.members
       .filter((member) => activeReply(member.status))
       .map((member) => host.agent(member.agentId)?.name ?? uiText("agent"));
-  const totalAttention = () => props.attentionTasks + props.waitingChat;
-  const hasRunning = () => props.runningTasks > 0;
-  const hasMemberWorking = () => !hasRunning() && workingMembers().length > 0;
-  const hasAttention = () => totalAttention() > 0;
-  const hasAnySignal = () =>
+  const totalAttention = (): number => props.attentionTasks + props.waitingChat;
+  const hasRunning = (): boolean => props.runningTasks > 0;
+  const hasMemberWorking = (): boolean =>
+    !hasRunning() && workingMembers().length > 0;
+  const hasAttention = (): boolean => totalAttention() > 0;
+  const hasAnySignal = (): boolean =>
     hasRunning() || hasMemberWorking() || hasAttention();
 
-  const runningText = () =>
+  const runningText = (): string =>
     hasRunning()
       ? uiText("leaderStatusRunning", { count: props.runningTasks })
       : hasMemberWorking()
         ? uiText("groupStatusWorking", { names: joinNames(workingMembers()) })
         : "";
-  const attentionText = () =>
+  const attentionText = (): string =>
     hasAttention()
       ? uiText("leaderStatusAttention", { count: totalAttention() })
       : "";
-  const quietText = () => uiText("groupStatusQuiet");
-  const scopeText = () => uiText("leaderScopeThisChat");
 
-  const summaryLabel = () =>
+  const summaryLabel = (): string =>
     [hasAnySignal() ? runningText() : quietText(), attentionText(), scopeText()]
       .filter(Boolean)
       .join(" · ");

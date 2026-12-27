@@ -4,6 +4,7 @@
  * found and taken over; making a new one; a skill's other files; every repository at once; and
  * what skills.sh lists.
  */
+import { expectPresent } from "../../../test/expect-present";
 import {
   existsSync,
   lstatSync,
@@ -100,7 +101,7 @@ function redescribe(repo: string, description: string, subPath = ""): void {
   writeFileSync(
     path,
     readFileSync(path, "utf8").replace(
-      /^description: .*$/m,
+      /^description: .*$/mu,
       `description: ${description}`,
     ),
   );
@@ -130,14 +131,16 @@ describe("looking for skills", () => {
       );
       expect(refusal.code).toBe("noSkill");
       expect(refusal.detail).toContain(".hidden/kit, src/kit");
-      expect(refusal.detail).not.toMatch(/\.git|venv|node_modules/);
+      expect(refusal.detail).not.toMatch(/\.git|venv|node_modules/u);
     }));
 
   it("keeps sibling skills selectable when a single folder exceeds the descent threshold", async () =>
     on(async (w) => {
       const pack = join(w.dir, "pack");
       const names = Array.from({ length: 201 }, (_, i) => `skill-${i}`);
-      for (const name of names) skillFolder(join(pack, name), { name });
+      for (const name of names) {
+        skillFolder(join(pack, name), { name });
+      }
       const { candidates } = await w
         .client()
         .call<Probe>("probe", { where: pack });
@@ -356,7 +359,7 @@ describe("native cross-runtime skills sharing and ~/.agents/skills deduplication
       const listed = w.list() as unknown as Skill[];
       expect(listed.map((s) => s.name)).toEqual(["deploy", "notes", "pdf"]);
 
-      const pdf = listed.find((s) => s.name === "pdf")!;
+      const pdf = expectPresent(listed.find((s) => s.name === "pdf"));
       expect(pdf).toMatchObject({
         origin: "native",
         name: "pdf",
@@ -431,7 +434,7 @@ describe("native cross-runtime skills sharing and ~/.agents/skills deduplication
         },
       );
       const listed = w.list() as unknown as Skill[];
-      const lint = listed.find((s) => s.name === "lint")!;
+      const lint = expectPresent(listed.find((s) => s.name === "lint"));
       expect(lint.origin).toBe("native");
       // Codex reads ~/.agents/skills natively; Claude does not.
       expect(lint.sharedRuntimes).toContain("codex");
@@ -522,8 +525,9 @@ describe("a skill's other files", () => {
         "package-lock.json",
       ];
       const source = skillFolder(join(w.dir, "kit"), { name: "kit" });
-      for (const path of [...generated, ".hidden/config", "sub/.git/HEAD"])
+      for (const path of [...generated, ".hidden/config", "sub/.git/HEAD"]) {
         file(join(source, path));
+      }
       const client = w.client();
       const { skill } = await client.call<{ skill: Skill }>("add", {
         source: "folder",
@@ -538,8 +542,9 @@ describe("a skill's other files", () => {
       expect(files.map(({ path }) => path).sort()).toEqual(
         ["SKILL.md", ".hidden/config", ...generated].sort(),
       );
-      for (const path of generated)
+      for (const path of generated) {
         writeFileSync(join(folder, path), "changed");
+      }
       expect(now(w, skill).edited).toBe(false);
       writeFileSync(join(folder, ".hidden/config"), "changed");
       expect(now(w, skill).edited).toBe(true);
@@ -562,6 +567,7 @@ describe("a skill's other files", () => {
         file(join(w.dir, "secret.txt"), "a secret\n"),
         join(inside, "secret.txt"),
       );
+      symlinkSync(w.dir, join(inside, "scripts", "elsewhere"), "dir");
       const client = w.client();
       const { files } = await client.call<{
         files: { path: string; size: number }[];
@@ -592,6 +598,7 @@ describe("a skill's other files", () => {
         ["../yuki.sqlite", "badPath"],
         ["/etc/passwd", "badPath"],
         ["secret.txt", "notAFile"],
+        ["scripts/elsewhere/secret.txt", "notAFile"],
         ["logo.png", "notText"],
         ["nope.md", "notAFile"],
         ["reference", "notAFile"],
@@ -625,14 +632,18 @@ describe("every repository at once", () => {
           peak = Math.max(peak, active);
           await Promise.resolve();
           active -= 1;
-          if (id === "b") throw new Error("unavailable");
+          if (id === "b") {
+            throw new Error("unavailable");
+          }
         },
         changed: () => {
           published += 1;
         },
         views: () => [],
       },
-      (message) => warnings.push(message),
+      (message) => {
+        warnings.push(message);
+      },
     );
     expect(peak).toBe(3);
     expect(checked.sort()).toEqual(ids);
@@ -689,7 +700,7 @@ describe("every repository at once", () => {
         edited: false,
         update: { state: "current", note: null },
       });
-      expect(w.backups()).toEqual([expect.stringMatching(/-library-two$/)]);
+      expect(w.backups()).toEqual([expect.stringMatching(/-library-two$/u)]);
     }));
 
   it("is looked at for a skill that was never looked at before it is updated", async () =>
@@ -714,7 +725,7 @@ describe("what skills.sh lists", () => {
   /** skills.sh's front page, as far as its list of the most installed is in it. */
   const page = [
     '<script>self.__next_f.push([1,"3:T2bc,',
-    '\\"initialSkills\\":[{\\"source\\":\\"acme/tools\\",\\"skillId\\":\\"pdf\\",\\"name\\":\\"pdf\\",\\"installs\\":123456,\\"weeklyInstalls\\":[1,2],\\"isOfficial\\":true},{\\"source\\":\\"acme/tools\\",\\"skillId\\":\\"docx\\",\\"name\\":\\"docx\\",\\"installs\\":900},{\\"source\\":7}]',
+    String.raw`\"initialSkills\":[{\"source\":\"acme/tools\",\"skillId\":\"pdf\",\"name\":\"pdf\",\"installs\":123456,\"weeklyInstalls\":[1,2],\"isOfficial\":true},{\"source\":\"acme/tools\",\"skillId\":\"docx\",\"name\":\"docx\",\"installs\":900},{\"source\":7}]`,
     '"]);</script>',
   ].join("");
 
@@ -726,8 +737,12 @@ describe("what skills.sh lists", () => {
     const fetch: typeof globalThis.fetch = async (input) => {
       const url = String(input);
       asked.push(url);
-      if (with_.fail) return new Response("nope", { status: 500 });
-      if (url.endsWith("/")) return new Response(page);
+      if (with_.fail === true) {
+        return new Response("nope", { status: 500 });
+      }
+      if (url.endsWith("/")) {
+        return new Response(page);
+      }
       return Response.json(with_.search ?? { skills: [] });
     };
     return { fetch, asked };
@@ -742,7 +757,7 @@ describe("what skills.sh lists", () => {
             source: "acme/tools",
             skillId: "pdf",
             name: "pdf",
-            installs: 251956,
+            installs: 251_956,
           },
           { nothing: true },
           { source: "other/repo", skillId: "docx", name: "docx" },
@@ -764,7 +779,7 @@ describe("what skills.sh lists", () => {
               id: "acme/tools/pdf",
               name: "pdf",
               by: "acme/tools",
-              installs: 123456,
+              installs: 123_456,
               have: null,
               featured: true,
             },
@@ -787,7 +802,7 @@ describe("what skills.sh lists", () => {
             id: "acme/tools/pdf",
             name: "pdf",
             by: "acme/tools",
-            installs: 251956,
+            installs: 251_956,
             have: null,
             featured: false,
           },

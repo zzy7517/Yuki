@@ -20,6 +20,7 @@
  * It owns nothing on the machine: when the ssh under it ends, the daemon and every session stay.
  */
 import type { Socket } from "node:net";
+import { isRecord } from "@yuki/json";
 import type { SshRemoteInfo } from "@yuki/client-contracts";
 import {
   decodeAllFrames,
@@ -47,8 +48,9 @@ import {
   type ReplyOf,
   type Started,
 } from "@yuki/remote-protocol";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 import type { SshStream } from "./run";
+import { isSessionRecord } from "./session-record";
 
 /** A refusal as the daemon made it: its code, its sentence, what it kept of the matter. */
 export class RemoteRefusal extends Refusal {
@@ -115,7 +117,7 @@ export interface SocketRemoteOptions {
 function lastLines(text: string): string {
   const said = text
     .trim()
-    .split(/\r?\n/)
+    .split(/\r?\n/u)
     .filter(Boolean)
     .slice(-3)
     .join(" | ")
@@ -134,6 +136,12 @@ type DaemonTransport = Pick<SshStream, "stdin" | "stdout" | "done" | "kill">;
 
 /** The client of one daemon over one connection. */
 export class RemoteProgram {
+  /** Reconnected clients reuse a session map. Only a successful handshake
+   * transfers its ownership, so stale frames cannot modify the new cursor. */
+  static readonly #owners = new WeakMap<
+    Map<string, RemoteSession>,
+    RemoteProgram
+  >();
   #hello: Hello | null = null;
   readonly #stream: DaemonTransport;
   readonly #timings: {
@@ -181,10 +189,20 @@ export class RemoteProgram {
     this.ended = new Promise((resolve) => {
       this.#endHandlers.add(resolve);
     });
-    this.on("session.record", (params) =>
-      this.#took(String(params.sessionId), Number(params.seq)),
-    );
+    this.on("session.record", (params) => {
+      this.#applied += 1;
+      if (
+        typeof params.sessionId === "string" &&
+        isSessionRecord(params.record) &&
+        params.seq === params.record.seq
+      ) {
+        this.#took(params.sessionId, params.record.seq);
+      }
+    });
     this.on("session.closed", (params) => {
+      if (!this.#current()) {
+        return;
+      }
       const sessionId = String(params.sessionId);
       this.attached.delete(sessionId);
       const session = this.#sessions.get(sessionId);
@@ -200,33 +218,50 @@ export class RemoteProgram {
       this.#note(
         `a record of a session there (${String(params.kind)}) was too large to come over the connection${
           Number.isFinite(bytes) && bytes > 0
-            ? ` (${(bytes / 1048576).toFixed(1)} MiB)`
+            ? ` (${(bytes / 1_048_576).toFixed(1)} MiB)`
             : ""
         }: it was left out on the machine`,
       );
     });
     this.on("session.gap", (params) => {
+      if (!this.#current()) {
+        return;
+      }
       // What the host asks for is no longer kept: it is detached, and attaches again from what is.
       const sessionId = String(params.sessionId);
       this.attached.delete(sessionId);
       const session = this.#sessions.get(sessionId);
-      if (session !== undefined)
-        session.lastSeq = Number(params.earliestSeq ?? -1) - 1;
+      const { earliestSeq } = params;
+      if (
+        session !== undefined &&
+        typeof earliestSeq === "number" &&
+        Number.isSafeInteger(earliestSeq) &&
+        earliestSeq > 0
+      ) {
+        session.lastSeq = Math.max(session.lastSeq, earliestSeq - 1);
+      }
     });
-    this.on("daemon.stopping", (params) =>
+    this.on("daemon.stopping", (params) => {
       this.#end({
         why: `the remote program is stopping (${String(params.why ?? "asked to")})`,
         code: null,
         stderr: "",
-      }),
+      });
+    });
+  }
+
+  #current(): boolean {
+    return (
+      this.#ended === null && RemoteProgram.#owners.get(this.#sessions) === this
     );
   }
 
   /** What the daemon said of itself; before the hello was answered there is none. */
   get hello(): Hello {
     const hello = this.#hello;
-    if (hello === null)
+    if (hello === null) {
       throw new Error("the remote program has not said hello yet");
+    }
     return hello;
   }
 
@@ -302,7 +337,9 @@ export class RemoteProgram {
         stderr: "",
       });
     });
-    stream.stdout.on("data", (chunk: Buffer) => client.#read(chunk));
+    stream.stdout.on("data", (chunk: Buffer) => {
+      client.#read(chunk);
+    });
     stream.stdout.on("end", () => {
       client.#ready.reject(
         new RemoteRefusal(
@@ -357,7 +394,7 @@ export class RemoteProgram {
     if (
       hello.protocol !== PROTOCOL ||
       typeof hello.sha256 !== "string" ||
-      !/^[0-9a-f]{64}$/.test(hello.sha256)
+      !/^[0-9a-f]{64}$/u.test(hello.sha256)
     ) {
       client.close();
       throw new RemoteRefusal(
@@ -377,10 +414,10 @@ export class RemoteProgram {
       );
     }
     client.#hello = hello;
-    client.#keepalive = setInterval(
-      () => client.#tick(),
-      client.#timings.keepaliveMs,
-    );
+    RemoteProgram.#owners.set(sessions, client);
+    client.#keepalive = setInterval(() => {
+      client.#tick();
+    }, client.#timings.keepaliveMs);
     client.#keepalive.unref?.();
     return client;
   }
@@ -398,12 +435,18 @@ export class RemoteProgram {
       (resolve) => {
         let settled = false;
         const finish = (stderr = ""): void => {
-          if (settled) return;
+          if (settled) {
+            return;
+          }
           settled = true;
           resolve({ code: 0, stdout: "", stderr });
         };
-        socket.once("close", () => finish());
-        socket.once("error", (error) => finish(error.message));
+        socket.once("close", () => {
+          finish();
+        });
+        socket.once("error", (error) => {
+          finish(error.message);
+        });
       },
     );
     const stream: DaemonTransport = {
@@ -416,7 +459,9 @@ export class RemoteProgram {
     };
     const client = new RemoteProgram(stream, options, sessions, true);
     client.#ready.resolve();
-    socket.on("data", (chunk: Buffer) => client.#read(chunk));
+    socket.on("data", (chunk: Buffer) => {
+      client.#read(chunk);
+    });
     socket.on("end", () => {
       client.#end({
         why: "the local session broker closed the socket",
@@ -464,10 +509,10 @@ export class RemoteProgram {
       );
     }
     client.#hello = hello;
-    client.#keepalive = setInterval(
-      () => client.#tick(),
-      client.#timings.keepaliveMs,
-    );
+    RemoteProgram.#owners.set(sessions, client);
+    client.#keepalive = setInterval(() => {
+      client.#tick();
+    }, client.#timings.keepaliveMs);
     client.#keepalive.unref?.();
     return client;
   }
@@ -499,14 +544,15 @@ export class RemoteProgram {
 
   async #ask(
     method: string,
-    params: Record<string, unknown>,
+    params: object,
     limitMs?: number,
   ): Promise<unknown> {
-    if (this.#ended !== null)
+    if (this.#ended !== null) {
       throw new RemoteRefusal(
         -1,
         `the remote program is not connected: ${this.#ended.why}`,
       );
+    }
     const id = ++this.#id;
     const limit = limitMs ?? this.#timings.requestMs;
     const message = await new Promise<JsonRpcResponse>((resolve, reject) => {
@@ -518,21 +564,28 @@ export class RemoteProgram {
       }, limit);
       this.#waiting.set(id, { timer, resolve, reject });
       this.#write(
-        encodeJson({ jsonrpc: "2.0", id, method, params }, id, this.#applied),
+        encodeJson(
+          { jsonrpc: "2.0", id, method, params: { ...params } },
+          id,
+          this.#applied,
+        ),
       );
     });
-    if (message.error !== undefined)
+    if (message.error !== undefined) {
       throw new RemoteRefusal(
         message.error.code,
         message.error.message,
         message.error.data,
       );
+    }
     return message.result;
   }
 
   /** A notification: nothing is answered. */
   notify(method: string, params: Record<string, unknown> = {}): void {
-    if (this.#ended !== null) return;
+    if (this.#ended !== null) {
+      return;
+    }
     this.#write(
       encodeJson({ jsonrpc: "2.0", method, params }, ++this.#id, this.#applied),
     );
@@ -554,7 +607,9 @@ export class RemoteProgram {
   /** Told when the client ends, however it does. */
   onEnd(handler: (end: RemoteEnd) => void): () => void {
     this.#endHandlers.add(handler);
-    return () => this.#endHandlers.delete(handler);
+    return () => {
+      this.#endHandlers.delete(handler);
+    };
   }
 
   /** Open a session on the machine, reading its stream from the first record. */
@@ -563,6 +618,9 @@ export class RemoteProgram {
     limitMs?: number,
   ): Promise<Started> {
     const opened = await this.request("session.start", params, limitMs);
+    if (!this.#current()) {
+      throw new RemoteRefusal(-1, "The session connection was replaced.");
+    }
     // The records the start produced came before its answer: the stream was read to the last of them.
     const last = this.#seen.get(opened.sessionId) ?? -1;
     this.attached.set(opened.sessionId, last);
@@ -585,8 +643,13 @@ export class RemoteProgram {
       { sessionId, afterSeq },
       limitMs,
     );
-    this.attached.set(sessionId, afterSeq);
-    if (session !== undefined) session.dead = attached.dead === true;
+    if (!this.#current() || this.#sessions.get(sessionId) !== session) {
+      throw new RemoteRefusal(-1, "The session connection was replaced.");
+    }
+    this.attached.set(sessionId, this.#cursor(sessionId));
+    if (session !== undefined) {
+      session.dead = attached.dead;
+    }
     return attached;
   }
 
@@ -601,7 +664,10 @@ export class RemoteProgram {
     dead = false,
     reason: string | null = null,
   ): void {
-    const last = this.#seen.get(sessionId) ?? -1;
+    if (!this.#current()) {
+      return;
+    }
+    const last = this.#cursor(sessionId);
     this.attached.set(sessionId, last);
     this.#sessions.set(sessionId, {
       sessionId,
@@ -620,7 +686,9 @@ export class RemoteProgram {
   forget(sessionId: string): void {
     this.#seen.delete(sessionId);
     this.attached.delete(sessionId);
-    this.#sessions.delete(sessionId);
+    if (this.#current()) {
+      this.#sessions.delete(sessionId);
+    }
   }
 
   /** Whether anything is kept here of a session of the machine: where its stream was read to, or that it is over. */
@@ -632,34 +700,53 @@ export class RemoteProgram {
     );
   }
 
+  /** A known replay boundary lets the mirror recover instead of marking the session dead. */
+  #reportGap(sessionId: string, error: unknown): boolean {
+    if (
+      !(error instanceof RemoteRefusal) ||
+      error.remoteCode !== ErrorCode.gap ||
+      !isRecord(error.data)
+    ) {
+      return false;
+    }
+    const { earliestSeq, lastSeq } = error.data;
+    if (
+      typeof earliestSeq !== "number" ||
+      !Number.isSafeInteger(earliestSeq) ||
+      earliestSeq <= 0
+    ) {
+      return false;
+    }
+    for (const handler of this.#handlers.get("session.gap") ?? []) {
+      handler({ sessionId, earliestSeq, lastSeq });
+    }
+    return true;
+  }
+
   /** Attach again every session of this machine that is not closed, as a new client does after the connection went. */
   async reattach(limitMs?: number): Promise<void> {
-    for (const session of this.#sessions.values()) {
-      if (session.dead) continue;
+    const sessions = [...this.#sessions.values()];
+    for (const session of sessions) {
+      if (!this.#current()) {
+        return;
+      }
+      if (this.#sessions.get(session.sessionId) !== session) {
+        continue;
+      }
+      if (session.dead) {
+        continue;
+      }
       try {
         await this.attach(session.sessionId, limitMs);
       } catch (error) {
-        if (
-          error instanceof RemoteRefusal &&
-          error.remoteCode === ErrorCode.gap
-        ) {
-          const earliest = (error.data as { earliestSeq?: number } | undefined)
-            ?.earliestSeq;
-          if (
-            earliest !== undefined &&
-            Number.isSafeInteger(earliest) &&
-            earliest > 0
-          ) {
-            session.lastSeq = earliest - 1;
-            for (const handler of this.#handlers.get("session.gap") ?? [])
-              handler({
-                sessionId: session.sessionId,
-                earliestSeq: earliest,
-                lastSeq: (error.data as { lastSeq?: number } | undefined)
-                  ?.lastSeq,
-              });
-            continue;
-          }
+        if (!this.#current()) {
+          return;
+        }
+        if (this.#sessions.get(session.sessionId) !== session) {
+          continue;
+        }
+        if (this.#reportGap(session.sessionId, error)) {
+          continue;
         }
         // Not known there any more (the daemon restarted, or forgot it), or what it kept is gone:
         // the host's record of the session is nothing now either way, and the consumer is told by the closed one.
@@ -673,12 +760,13 @@ export class RemoteProgram {
             error.remoteCode === ErrorCode.gap
               ? "what the daemon kept of it was lost"
               : "not known on the machine any more";
-          for (const handler of this.#handlers.get("session.closed") ?? [])
+          for (const handler of this.#handlers.get("session.closed") ?? []) {
             handler({
               sessionId: session.sessionId,
               reason: session.reason,
               lastSeq: session.lastSeq,
             });
+          }
           continue;
         }
         throw error;
@@ -694,30 +782,52 @@ export class RemoteProgram {
 
   /* ---------------------------------------------------------------- inside */
 
+  #cursor(sessionId: string): number {
+    return Math.max(
+      this.#seen.get(sessionId) ?? -1,
+      this.#sessions.get(sessionId)?.lastSeq ?? -1,
+    );
+  }
+
   #took(sessionId: string, seq: number): void {
-    this.#applied += 1;
-    this.#seen.set(sessionId, Math.max(this.#seen.get(sessionId) ?? -1, seq));
-    if (this.attached.has(sessionId)) this.attached.set(sessionId, seq);
+    if (!this.#current() || !Number.isSafeInteger(seq) || seq < 0) {
+      return;
+    }
+    const current = Math.max(this.#cursor(sessionId), seq);
+    this.#seen.set(sessionId, current);
+    if (this.attached.has(sessionId)) {
+      this.attached.set(sessionId, current);
+    }
     const session = this.#sessions.get(sessionId);
-    if (session !== undefined) session.lastSeq = seq;
+    if (session !== undefined) {
+      session.lastSeq = current;
+    }
   }
 
   #write(frame: Buffer): void {
     const { stdin, stdout } = this.#stream;
-    if (stdin.writableEnded || stdin.destroyed) return;
+    if (stdin.writableEnded || stdin.destroyed) {
+      return;
+    }
     // Backpressure: while a write is waited for, nothing more is read of the daemon.
     if (!stdin.write(frame)) {
       stdout.pause();
-      stdin.once("drain", () => stdout.resume());
+      stdin.once("drain", () => {
+        stdout.resume();
+      });
     }
   }
 
   /** What came from the daemon: the sentinel first (unless direct socket), then frames. */
   #read(chunk: Buffer): void {
-    if (this.#ended !== null) return;
+    if (this.#ended !== null) {
+      return;
+    }
     if (!this.#skipSentinel && !this.#sentinel.done) {
       const read = this.#sentinel.feed(chunk);
-      if (read.kind === "waiting") return;
+      if (read.kind === "waiting") {
+        return;
+      }
       if (read.kind === "refused") {
         const said =
           read.line === "" ? read.preamble.trim().slice(0, 200) : read.line;
@@ -735,13 +845,16 @@ export class RemoteProgram {
         });
         return;
       }
-      if (read.preamble !== "")
+      if (read.preamble !== "") {
         this.#note(
           `before the remote program spoke, the host printed: ${read.preamble.trim().slice(0, 200)}`,
         );
+      }
       this.#ready.resolve();
       chunk = read.rest;
-      if (chunk.length === 0) return;
+      if (chunk.length === 0) {
+        return;
+      }
     }
     this.#feed(chunk);
   }
@@ -761,8 +874,12 @@ export class RemoteProgram {
     }
     this.#lastSeen = Date.now();
     for (const frame of frames) {
-      if (frame.type === FrameType.KeepAlive) continue;
-      if (!isJsonFrame(frame)) continue;
+      if (frame.type === FrameType.KeepAlive) {
+        continue;
+      }
+      if (!isJsonFrame(frame)) {
+        continue;
+      }
       let message: JsonRpcMessage;
       try {
         message = parseJson(frame.payload);
@@ -771,7 +888,9 @@ export class RemoteProgram {
       }
       if (!("method" in message)) {
         const waiting = this.#waiting.get(message.id);
-        if (waiting === undefined) continue;
+        if (waiting === undefined) {
+          continue;
+        }
         clearTimeout(waiting.timer);
         this.#waiting.delete(message.id);
         waiting.resolve(message as JsonRpcResponse);
@@ -792,7 +911,9 @@ export class RemoteProgram {
 
   /** The daemon's keepalive answered by its own; nothing heard for too long, the client is over. */
   #tick(): void {
-    if (this.#ended !== null) return;
+    if (this.#ended !== null) {
+      return;
+    }
     const silent = Date.now() - this.#lastSeen;
     if (silent > this.#timings.timeoutMs) {
       this.#note(
@@ -813,12 +934,18 @@ export class RemoteProgram {
 
   /** A line for the Details of the host, as `host.note` tells it. */
   #note(line: string): void {
-    for (const handler of this.#handlers.get("host.note") ?? [])
+    for (const handler of this.#handlers.get("host.note") ?? []) {
       handler({ line });
+    }
   }
 
   #end(end: RemoteEnd): void {
-    if (this.#ended !== null) return;
+    if (this.#ended !== null) {
+      return;
+    }
+    if (this.#current()) {
+      RemoteProgram.#owners.delete(this.#sessions);
+    }
     this.#ended = end;
     clearInterval(this.#keepalive);
     for (const { timer, reject } of this.#waiting.values()) {
@@ -833,6 +960,8 @@ export class RemoteProgram {
     this.#waiting.clear();
     this.attached.clear();
     const told = [...this.#endHandlers];
-    for (const handler of told) handler(end);
+    for (const handler of told) {
+      handler(end);
+    }
   }
 }

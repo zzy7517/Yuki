@@ -2,7 +2,7 @@
 // REAL:  TaskBrowsers, BrowserNodeRegistry, createSshBrowserNode, attachSshBrowserNodes, createWire.
 // FAKE:  the wire's clock and timers (injected through createWire options), the SSH daemon's
 //        JSON-RPC answers, the workspace lookup. No socket, no database, no file, no timer.
-import { createWire } from "../../../../apps/host/src/pipe/wire-service.ts";
+import { createWire } from "../../../../packages/host-core/src/pipe/wire-service.ts";
 import { TaskBrowsers } from "../../../../apps/host/src/tasks/browser.ts";
 import {
   BROWSER_DEFAULT_VIEWPORT,
@@ -47,11 +47,11 @@ export function makeRealWire(clock: { now: () => number }): {
       if (frame.name === "state") {
         const s = data.state as AnyRecord;
         trace.push(
-          `event "state" -> socket ${String(addressed.socketId)}: control=${s.control}` +
-            (s.activeAgentLabel !== undefined
+          `event "state" -> socket ${String(addressed.socketId)}: control=${s.control}${
+            s.activeAgentLabel !== undefined
               ? ` label=${s.activeAgentLabel}`
-              : "") +
-            ` title=${s.title} loading=${s.loading} updatedAt=${s.updatedAt}`,
+              : ""
+          } title=${s.title} loading=${s.loading} updatedAt=${s.updatedAt}`,
         );
       } else if (frame.name === "closed") {
         trace.push(
@@ -69,10 +69,11 @@ export function makeRealWire(clock: { now: () => number }): {
       const sections = body.sections as Record<string, AnyRecord>;
       stateFrames.push({ socketId: addressed.socketId, frame });
       trace.push(
-        `state ${frame.snapshot !== undefined ? "snapshot" : "patch"} -> socket ${String(addressed.socketId)}: sections=${Object.keys(sections).join(",")}` +
-          (sections.state !== undefined
+        `state ${frame.snapshot !== undefined ? "snapshot" : "patch"} -> socket ${String(addressed.socketId)}: sections=${Object.keys(sections).join(",")}${
+          sections.state !== undefined
             ? ` state.title=${sections.state.title} state.loading=${sections.state.loading} state.updatedAt=${sections.state.updatedAt}`
-            : ""),
+            : ""
+        }`,
       );
       return;
     }
@@ -109,10 +110,12 @@ export function makeState(
     viewerCount: options.viewerCount ?? 0,
     updatedAt: options.updatedAt ?? 1000,
   };
-  if (options.control === "secretTaint")
+  if (options.control === "secretTaint") {
     return { ...common, control: "secretTaint", secretTaint: true };
-  if (options.control === "human")
+  }
+  if (options.control === "human") {
     return { ...common, control: "human", secretTaint: false };
+  }
   if (options.control === "agent") {
     return {
       ...common,
@@ -246,7 +249,9 @@ export function makeFakeDaemon(options: {
     },
     "browser.close": (params) => {
       const held = daemonTabs.get(params.browserId);
-      if (held !== undefined) held.closed = true;
+      if (held !== undefined) {
+        held.closed = true;
+      }
       daemonTabs.delete(params.browserId);
       return { closed: true };
     },
@@ -278,8 +283,9 @@ export function makeFakeDaemon(options: {
               : "";
       requests.push(`${method}${detail}#${String(n)}`);
       const run = options.handlers?.[method] ?? defaults[method];
-      if (run === undefined)
+      if (run === undefined) {
         throw new Error(`fake daemon: no handler for ${method}`);
+      }
       return run(params, n);
     },
     onNotification(
@@ -302,7 +308,9 @@ export function makeFakeDaemon(options: {
 
 /** Let every pending microtask (and nothing else) run. */
 export function flush(): Promise<void> {
-  return new Promise<void>((resolve) => setImmediate(resolve));
+  return new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
 }
 
 export async function tabsOf(

@@ -44,9 +44,9 @@ import {
   type MessageStatus,
 } from "@yuki/client-contracts";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
-import { newId } from "../store";
+import { newId } from "@yuki/host-core/store";
 import type { TaskQuestions } from "../tasks/questions";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 import { parseJson } from "./protocol";
 
 /** Whether an answer loosens a rule, which is why it carries the proof. */

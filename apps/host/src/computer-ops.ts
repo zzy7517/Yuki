@@ -12,8 +12,8 @@
  * state pushes: a client holding it is never retired by another's refresh.
  */
 import type { ComputerUseStatus } from "@yuki/client-contracts";
-import { op, publish, Refusal } from "./wire";
-import type { Wire } from "./pipe/wire-service";
+import { op, publish, Refusal } from "@yuki/host-core/wire";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
 import type { ComputerUse } from "./computer";
 
 interface ComputerUseOpsDeps {

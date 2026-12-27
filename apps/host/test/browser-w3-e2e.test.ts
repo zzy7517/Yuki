@@ -14,6 +14,7 @@
  *    <-> `yuki-browser` MCP: managed & loopback attach Chrome, ack-gated frames, EMBRACE guardrails,
  *    and automatic node eviction + managed Chromium teardown on toggle-off or socket drop.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type { HostTool, HostToolResult } from "@botiverse/oar";
 import {
   BrowserEngine,
@@ -39,7 +40,7 @@ import type {
   MethodName,
   ParamsOf,
   ReplyOf,
-} from "@yuki/remote/protocol";
+} from "@yuki/remote-protocol";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -55,7 +56,7 @@ import {
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { browserMcpTools } from "../src/mcp/browser";
 import { registerBrowserOps } from "../src/pipe/browser-ops";
-import { createWire } from "../src/pipe/wire-service";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
 import {
   attachSshBrowserNodes,
   REQUIRED_REMOTE_BROWSER_CAPABILITIES,
@@ -63,10 +64,11 @@ import {
 } from "../src/ssh/browsers";
 import type { SshHostRecord } from "../src/ssh/hosts";
 import type { RemoteProgram } from "../src/ssh/remote";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 import { TaskBrowsers } from "../src/tasks/browser";
 import type { BoundCheckout, Owner } from "../src/tasks/task-workspace";
-import { Refusal } from "../src/wire";
+import { Refusal } from "@yuki/host-core/wire";
+import { FakeCdpSocket } from "./browser-fake-socket";
 
 /* --------------------------------------------------- Rich mock CDP server */
 
@@ -91,7 +93,7 @@ class RichFakeCdpServer {
       select: MockSelectState;
     }
   >();
-  readonly #sockets = new Set<RichFakeCdpSocket>();
+  readonly #sockets = new Set<FakeCdpSocket>();
   public launchedManaged = 0;
   public closedManaged = 0;
   public downloadDir: string | null = null;
@@ -99,7 +101,7 @@ class RichFakeCdpServer {
   public pastedTexts: string[] = [];
 
   public connect = async (_wsUrl: string): Promise<CdpSocket> => {
-    const socket = new RichFakeCdpSocket(this);
+    const socket = new FakeCdpSocket(this);
     this.#sockets.add(socket);
     return socket;
   };
@@ -114,10 +116,15 @@ class RichFakeCdpServer {
       userDataDir: "/tmp/fake-profile",
       onExit: () => () => undefined,
       close: async () => {
-        if (closed) return;
+        if (closed) {
+          return;
+        }
         closed = true;
         this.closedManaged += 1;
-        for (const s of [...this.#sockets]) s.close();
+        const sockets = [...this.#sockets];
+        for (const socket of sockets) {
+          socket.close();
+        }
       },
     };
   };
@@ -132,7 +139,9 @@ class RichFakeCdpServer {
 
   public emitBrowserEvent(method: string, params: Record<string, unknown>) {
     const msg = JSON.stringify({ method, params });
-    for (const sock of this.#sockets) sock.deliver(msg);
+    for (const sock of this.#sockets) {
+      sock.deliver(msg);
+    }
   }
 
   public emitSessionEvent(
@@ -141,10 +150,12 @@ class RichFakeCdpServer {
     params: Record<string, unknown>,
   ) {
     const msg = JSON.stringify({ method, sessionId, params });
-    for (const sock of this.#sockets) sock.deliver(msg);
+    for (const sock of this.#sockets) {
+      sock.deliver(msg);
+    }
   }
 
-  public handleCommand(socket: RichFakeCdpSocket, raw: string): void {
+  public handleCommand(socket: FakeCdpSocket, raw: string): void {
     const req = JSON.parse(raw) as {
       id: number;
       method: string;
@@ -154,7 +165,10 @@ class RichFakeCdpServer {
     const reply = (result: Record<string, unknown>) => {
       socket.deliver(JSON.stringify({ id: req.id, result }));
     };
-    const sess = req.sessionId ? this.#sessions.get(req.sessionId) : undefined;
+    const sess =
+      req.sessionId !== undefined && req.sessionId !== ""
+        ? this.#sessions.get(req.sessionId)
+        : undefined;
     switch (req.method) {
       case "Browser.setDownloadBehavior": {
         this.downloadDir =
@@ -212,7 +226,9 @@ class RichFakeCdpServer {
       case "Target.closeTarget": {
         const targetId = String(req.params?.targetId ?? "");
         for (const [sid, s] of this.#sessions) {
-          if (s.targetId === targetId) this.#sessions.delete(sid);
+          if (s.targetId === targetId) {
+            this.#sessions.delete(sid);
+          }
         }
         reply({ success: true });
         return;
@@ -352,7 +368,7 @@ class RichFakeCdpServer {
               typeof picked === "number" &&
               picked >= 0 &&
               picked < sess.select.options.length &&
-              !sess.select.options[picked]?.disabled
+              sess.select.options[picked]?.disabled !== true
             ) {
               sess.select.selectedIndex = picked;
               sess.select.changeEvents += 1;
@@ -367,51 +383,6 @@ class RichFakeCdpServer {
       default:
         reply({});
     }
-  }
-}
-
-class RichFakeCdpSocket implements CdpSocket {
-  readonly #server: RichFakeCdpServer;
-  readonly #onMsg = new Set<(data: string) => void>();
-  readonly #onClose = new Set<(code: number, reason: string) => void>();
-  readonly #onErr = new Set<(error: Error) => void>();
-  #closed = false;
-
-  public constructor(server: RichFakeCdpServer) {
-    this.#server = server;
-  }
-
-  public send(data: string): void {
-    if (this.#closed) return;
-    queueMicrotask(() => {
-      if (!this.#closed) this.#server.handleCommand(this, data);
-    });
-  }
-
-  public deliver(data: string): void {
-    if (this.#closed) return;
-    for (const fn of [...this.#onMsg]) fn(data);
-  }
-
-  public close(code = 1000, reason = ""): void {
-    if (this.#closed) return;
-    this.#closed = true;
-    for (const fn of [...this.#onClose]) fn(code, reason);
-  }
-
-  public onMessage(handler: (data: string) => void): () => void {
-    this.#onMsg.add(handler);
-    return () => this.#onMsg.delete(handler);
-  }
-
-  public onClose(handler: (code: number, reason: string) => void): () => void {
-    this.#onClose.add(handler);
-    return () => this.#onClose.delete(handler);
-  }
-
-  public onError(handler: (error: Error) => void): () => void {
-    this.#onErr.add(handler);
-    return () => this.#onErr.delete(handler);
   }
 }
 
@@ -443,13 +414,17 @@ function makeBoundCheckout(input: {
 
 async function waitFor<T>(
   fn: () => T | undefined,
-  timeoutMs = 3_000,
+  timeoutMs = 3000,
 ): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const val = fn();
-    if (val !== undefined) return val;
-    await new Promise((r) => setTimeout(r, 10));
+    if (val !== undefined) {
+      return val;
+    }
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
   }
   throw new Error("Timed out waiting for condition");
 }
@@ -517,7 +492,9 @@ describe("Chain 1 — Linux Host Scenario A UX & security E2E", () => {
     const wire = createWire();
     const events: EventFrame[] = [];
     wire.attachSink(({ frame }) => {
-      if (frame.type === "event") events.push(frame);
+      if (frame.type === "event") {
+        events.push(frame);
+      }
     });
 
     const cdp = new RichFakeCdpServer();
@@ -551,7 +528,9 @@ describe("Chain 1 — Linux Host Scenario A UX & security E2E", () => {
             : { managed: { dataDir: tempDir } }),
           socketFactory: cdp.connect,
           launchManaged: cdp.launchManaged,
-          onEvent: (ev: EngineEvent) => onEvent(ev),
+          onEvent: (ev: EngineEvent) => {
+            onEvent(ev);
+          },
         }),
     });
     const offOps = registerBrowserOps(wire, browsers);
@@ -585,7 +564,7 @@ describe("Chain 1 — Linux Host Scenario A UX & security E2E", () => {
     expect(incogTab.browser.profile).toEqual({ kind: "incognito" });
 
     wire.subscribe(1, browserEventTarget(browserId));
-    const mainSessionId = cdp.sessionIds()[0]!;
+    const mainSessionId = expectPresent(cdp.sessionIds()[0]);
 
     // 2) Native <select> popup extraction + response -> updates DOM value & fires change!
     await browsers.input("task-a", undefined, browserId, {
@@ -640,18 +619,18 @@ describe("Chain 1 — Linux Host Scenario A UX & security E2E", () => {
     expect(cdp.pastedTexts).toContain("yuki-paste");
 
     // Password input never exposes clipboard text
-    cdp.sessionState(mainSessionId)!.inputType = "password";
+    expectPresent(cdp.sessionState(mainSessionId)).inputType = "password";
     const pwdCopy = await browsers.input("task-a", undefined, browserId, {
       kind: "clipboard",
       action: "copy",
     });
     expect(pwdCopy.clipboardText).toBe("");
-    cdp.sessionState(mainSessionId)!.inputType = "text";
+    expectPresent(cdp.sessionState(mainSessionId)).inputType = "text";
 
     // 4) Isolated download staging -> chunked relay into Yuki Attachments store
     const dlGuid = "dl-guid-1";
     const dlBytes = Buffer.from("report,ok\n1,2\n", "utf8");
-    writeFileSync(join(cdp.downloadDir!, dlGuid), dlBytes);
+    writeFileSync(join(expectPresent(cdp.downloadDir), dlGuid), dlBytes);
     cdp.emitBrowserEvent("Browser.downloadWillBegin", {
       frameId: "frame-main",
       guid: dlGuid,
@@ -677,9 +656,11 @@ describe("Chain 1 — Linux Host Scenario A UX & security E2E", () => {
     expect(completedDl.attachment).toBeDefined();
     expect(completedDl.attachment?.name).toBe("report.csv");
     expect(completedDl.attachment?.size).toBe(dlBytes.byteLength);
-    const savedOnDisk = await attachments.read(completedDl.attachment!.id);
+    const savedOnDisk = await attachments.read(
+      expectPresent(completedDl.attachment).id,
+    );
     expect(savedOnDisk).toBeDefined();
-    expect(await readFile(savedOnDisk!.path)).toEqual(dlBytes);
+    expect(await readFile(expectPresent(savedOnDisk).path)).toEqual(dlBytes);
 
     // 5) secretTaint login handoff via yuki-browser MCP: hard-blocks evaluate/console/network body
     const tools = new Map(
@@ -810,7 +791,9 @@ describe("Chain 1 — Linux Host Scenario A UX & security E2E", () => {
     const wire = createWire();
     const events: EventFrame[] = [];
     wire.attachSink(({ frame }) => {
-      if (frame.type === "event") events.push(frame);
+      if (frame.type === "event") {
+        events.push(frame);
+      }
     });
 
     const browsers = new TaskBrowsers({
@@ -941,7 +924,7 @@ describe("Chain 1 — Linux Host Scenario A UX & security E2E", () => {
             (ev.data as WorkspaceBrowserDownloadEvent).state === "failed",
         )?.data as WorkspaceBrowserDownloadEvent | undefined,
     );
-    expect(failedEv.message).toMatch(/exceeds maximum relay size/i);
+    expect(failedEv.message).toMatch(/exceeds maximum relay size/iu);
     expect(discarded).toBe(true);
   });
 });
@@ -954,7 +937,9 @@ describe("Chain 2 — SshBrowsers <-> BrowserNodeRegistry <-> TaskBrowsers <-> y
     const wire = createWire();
     const events: EventFrame[] = [];
     wire.attachSink(({ frame }) => {
-      if (frame.type === "event") events.push(frame);
+      if (frame.type === "event") {
+        events.push(frame);
+      }
     });
 
     const sshRecords: SshHostRecord[] = [
@@ -1139,16 +1124,23 @@ describe("Chain 2 — SshBrowsers <-> BrowserNodeRegistry <-> TaskBrowsers <-> y
           watchers.set(machineId, set);
         }
         set.add(handler);
-        return () => set?.delete(handler);
+        return () => {
+          set.delete(handler);
+        };
       },
       onChange: (handler) => {
         changeListeners.add(handler);
-        return () => changeListeners.delete(handler);
+        return () => {
+          changeListeners.delete(handler);
+        };
       },
     };
 
     const emitSshChange = (machineId: string) => {
-      for (const fn of [...changeListeners]) fn(machineId);
+      const handlers = [...changeListeners];
+      for (const fn of handlers) {
+        fn(machineId);
+      }
     };
 
     // Start with both SSH hosts online.
@@ -1323,12 +1315,16 @@ describe("Chain 3 — Desktop client /ws reverse registration (NAT traversal Sce
     let registeredNodeId: string | undefined;
 
     wire.attachSink(({ frame, socketId }) => {
-      if (frame.type !== "event") return;
+      if (frame.type !== "event") {
+        return;
+      }
       if (
         socketId === clientSocketId &&
         frame.name === BROWSER_HOST_COMMAND_EVENT_NAME
       ) {
-        if (companionStdin.writableEnded || companionStdin.destroyed) return;
+        if (companionStdin.writableEnded || companionStdin.destroyed) {
+          return;
+        }
         const payload = frame.data as BrowserHostCommandEvent;
         companionStdin.write(
           `${JSON.stringify({
@@ -1374,7 +1370,9 @@ describe("Chain 3 — Desktop client /ws reverse registration (NAT traversal Sce
             : { managed: { dataDir: tempDir } }),
           socketFactory: cdp.connect,
           launchManaged: cdp.launchManaged,
-          onEvent: (ev: EngineEvent) => onEvent(ev),
+          onEvent: (ev: EngineEvent) => {
+            onEvent(ev);
+          },
         }),
     });
 
@@ -1385,7 +1383,9 @@ describe("Chain 3 — Desktop client /ws reverse registration (NAT traversal Sce
         const lines = stdoutBuffer.split("\n");
         stdoutBuffer = lines.pop() ?? "";
         for (const line of lines) {
-          if (!line.trim()) continue;
+          if (!line.trim()) {
+            continue;
+          }
           const msg = JSON.parse(line) as CompanionOutboundFrame;
           if (msg.type === "ready") {
             resolve(msg.registration);
@@ -1510,7 +1510,7 @@ describe("Chain 3 — Desktop client /ws reverse registration (NAT traversal Sce
     expect(attached.ackWindow).toBe(1);
     expect(attached.maxFrameBytes).toBeLessThanOrEqual(BROWSER_MAX_FRAME_BYTES);
 
-    const clientSessionId = cdp.sessionIds()[0]!;
+    const clientSessionId = expectPresent(cdp.sessionIds()[0]);
     cdp.emitSessionEvent(clientSessionId, "Page.screencastFrame", {
       data: makeJpegBase64(64),
       sessionId: 1,

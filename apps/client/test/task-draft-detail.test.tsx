@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { test as asyncTest } from "./async-test";
 
@@ -20,10 +21,12 @@ for (const width of [1440, 834, 390]) {
       // The description shows formatted in its editor.
       expect(app.texts()).toContain("Keep the order.");
       const text = app.texts().join(" ");
-      for (const part of ["For Ada", "Executor", "starts when ready"])
+      for (const part of ["For Ada", "Executor", "starts when ready"]) {
         expect(text).toContain(part);
-      for (const field of ["Dependencies", "Base", "Parent task"])
+      }
+      for (const field of ["Dependencies", "Base", "Parent task"]) {
         expect(app.texts()).not.toContain(field);
+      }
       await app.press(leave);
       // The form goes out before it is gone.
       await app.waitUntil(() => !app.shows("label:Confirm and start"));
@@ -47,7 +50,7 @@ test("confirming takes the form's own button and sends what was edited", async (
   await app.press("label:Create");
   await app.waitFor("text:Calls: 1");
   expect(app.texts()).toContain(
-    'tasks.confirmDraft {"conversationId":"group","messageId":"draft-1","edits":{"title":"Legacy title (edited)","description":"## Scope\\n\\nKeep the order.\\n\\n## Acceptance criteria\\n\\nRead the last item.","status":"backlog","assignee":"Ada"}}',
+    String.raw`tasks.confirmDraft {"conversationId":"group","messageId":"draft-1","edits":{"title":"Legacy title (edited)","description":"## Scope\n\nKeep the order.\n\n## Acceptance criteria\n\nRead the last item.","status":"backlog","assignee":"Ada"}}`,
   );
 });
 
@@ -108,8 +111,9 @@ test("an empty title cannot be confirmed", async () => {
   await app.press("label:Edit and confirm");
   expect(app.value("label:Title")).toBe("");
   expect(app.enabled("label:Confirm and start")).toBe(false);
-  for (const field of ["Execution details", "Dependencies", "Parent task"])
+  for (const field of ["Execution details", "Dependencies", "Parent task"]) {
     expect(app.texts()).not.toContain(field);
+  }
 });
 
 test("shows the relationships already in the draft", async () => {
@@ -128,8 +132,9 @@ test("shows the relationships already in the draft", async () => {
     "second · In review or done",
     "parent",
     "Goes to Backlog",
-  ])
+  ]) {
     expect(text).toContain(part);
+  }
   expect(app.shows("label:Create")).toBe(true);
 });
 
@@ -153,9 +158,9 @@ test("the folded card names who the draft is for, and the form hands it to anoth
   expect(app.texts()).not.toContain("Workspace");
   await app.press("label:Confirm and start");
   await app.waitFor("text:Calls: 1");
-  const sent = app
-    .texts()
-    .find((text) => text.startsWith("tasks.confirmDraft"))!;
+  const sent = expectPresent(
+    app.texts().find((text) => text.startsWith("tasks.confirmDraft")),
+  );
   expect(sent).toContain('"assignee":"Ada"');
   expect(sent).not.toContain('"workspace"');
 });
@@ -170,9 +175,9 @@ test("a draft for another agent keeps that agent without sending a workspace ove
   expect(app.shows("label:Executor >> text:Lin")).toBe(true);
   await app.press("label:Confirm and start");
   await app.waitFor("text:Calls: 1");
-  const sent = app
-    .texts()
-    .find((text) => text.startsWith("tasks.confirmDraft"))!;
+  const sent = expectPresent(
+    app.texts().find((text) => text.startsWith("tasks.confirmDraft")),
+  );
   expect(sent).toContain('"assignee":"Lin"');
   expect(sent).not.toContain('"workspace"');
 });
@@ -209,14 +214,15 @@ test("a description written before opens as its text and, untouched, is confirme
   });
   await app.press("label:Edit and confirm");
   // Formatted: the heading and the list items are text of their own, not Markdown source.
-  for (const text of ["Steps", "reproduce on Safari 18", "ship"])
+  for (const text of ["Steps", "reproduce on Safari 18", "ship"]) {
     expect(app.texts()).toContain(text);
+  }
   expect(app.texts().join(" ")).not.toContain("### Steps");
   await app.press("label:Confirm and start");
   await app.waitFor("text:Calls: 1");
-  const call = app
-    .texts()
-    .find((text) => text.startsWith("tasks.confirmDraft"))!;
+  const call = expectPresent(
+    app.texts().find((text) => text.startsWith("tasks.confirmDraft")),
+  );
   expect(
     JSON.parse(call.slice("tasks.confirmDraft ".length)).edits.description,
   ).toBe(legacy);
@@ -234,9 +240,9 @@ test("a description written before and edited is kept as Markdown that reads the
   expect(app.texts()).toContain("Calls: 0");
   await app.keyboard.press("mod+enter");
   await app.waitFor("text:Calls: 1");
-  const call = app
-    .texts()
-    .find((text) => text.startsWith("tasks.confirmDraft"))!;
+  const call = expectPresent(
+    app.texts().find((text) => text.startsWith("tasks.confirmDraft")),
+  );
   const description = JSON.parse(call.slice("tasks.confirmDraft ".length)).edits
     .description as string;
   expect(description.startsWith("Done when it is reviewed\nGoal:")).toBe(true);
@@ -248,8 +254,9 @@ test("a description written before and edited is kept as Markdown that reads the
     "| browser | ok |\n| --- | --- |\n| Safari | no |",
     "snake_case",
     "Done when it is reviewed",
-  ])
+  ]) {
     expect(description).toContain(part);
+  }
 });
 
 for (const width of [1440, 390]) {
@@ -273,9 +280,9 @@ for (const width of [1440, 390]) {
     // What is sent is what was sent for the first alone.
     await app.press("label:Confirm and start");
     await app.waitFor("text:Calls: 1");
-    const sent = app
-      .texts()
-      .find((text) => text.startsWith("tasks.confirmDraft"))!;
+    const sent = expectPresent(
+      app.texts().find((text) => text.startsWith("tasks.confirmDraft")),
+    );
     expect(sent).toContain(
       '{"conversationId":"group","messageId":"draft-1","edits":{',
     );
@@ -316,9 +323,9 @@ test("a cross-project draft shows its target project, filters executors to that 
   await app.press("label:Bo");
   await app.press("label:Confirm and start");
   await app.waitFor("text:Calls: 1");
-  const sent = app
-    .texts()
-    .find((text) => text.startsWith("tasks.confirmDraft"))!;
+  const sent = expectPresent(
+    app.texts().find((text) => text.startsWith("tasks.confirmDraft")),
+  );
   expect(sent).toContain('"projectId":"gpu-repo"');
   expect(sent).toContain('"assignee":"Bo"');
   expect(sent).not.toContain("branchSlug");

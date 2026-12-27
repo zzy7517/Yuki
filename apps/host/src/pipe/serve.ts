@@ -23,6 +23,14 @@ import {
 /** One frame a client sends is at most this; a bigger one closes the socket. */
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 
+async function closeServer(server: Server): Promise<void> {
+  await new Promise<void>((resolve) => {
+    server.close(() => {
+      resolve();
+    });
+  });
+}
+
 interface ServeOptions {
   port: number;
   /** The interface to listen on. Defaults to loopback: the pipe runs commands and reads files. */
@@ -52,11 +60,12 @@ export interface PipeServer {
 /** The request a Node request is, in the shape the code answering it reads (`Request`). */
 function requestOf(incoming: IncomingMessage): Request {
   const headers = new Headers();
-  for (let at = 0; at < incoming.rawHeaders.length; at += 2)
+  for (let at = 0; at < incoming.rawHeaders.length; at += 2) {
     headers.append(
       incoming.rawHeaders[at] ?? "",
       incoming.rawHeaders[at + 1] ?? "",
     );
+  }
   const method = incoming.method;
   return new Request(
     `http://${headers.get("host") ?? "localhost"}${incoming.url ?? "/"}`,
@@ -108,8 +117,9 @@ export function servePipe(
         connection.send(addressed.frame);
         continue;
       }
-      if (deps.wire.state.subscriptions(id).includes(addressed.target))
+      if (deps.wire.watches(id, addressed.target)) {
         connection.send(addressed.frame);
+      }
     }
   });
 
@@ -122,12 +132,17 @@ export function servePipe(
     const connection = createConnection(
       {
         id,
+        disconnect: () => {
+          connections.delete(id);
+          socket.close(1002, "protocol_mismatch");
+        },
         defer: new URL(request.url ?? "/", "http://localhost").searchParams.get(
           "defer",
         ),
         send: (frame: ServerFrame) => {
-          if (socket.readyState === WebSocket.OPEN)
+          if (socket.readyState === WebSocket.OPEN) {
             socket.send(JSON.stringify(frame));
+          }
         },
       },
       deps,
@@ -144,7 +159,9 @@ export function servePipe(
       });
     });
     const gone = (): void => {
-      if (connections.delete(id)) connection.close();
+      if (connections.delete(id)) {
+        connection.close();
+      }
     };
     socket.on("close", gone);
     socket.on("error", gone);
@@ -176,11 +193,17 @@ export function servePipe(
         );
         peer.destroy();
       };
-      if (pathname !== "/ws") return refuse(404, "Not Found");
+      if (pathname !== "/ws") {
+        refuse(404, "Not Found");
+        return;
+      }
       // Only the transport sees the upgrade: a host that guarded only its own routes would leave
       // the pipe open.
       const refused = options.authorize(requestOf(incoming));
-      if (refused !== undefined) return refuse(refused.status, "Unauthorized");
+      if (refused !== undefined) {
+        refuse(refused.status, "Unauthorized");
+        return;
+      }
       sockets.handleUpgrade(incoming, peer, head, (socket) => {
         sockets.emit("connection", socket, incoming);
       });
@@ -202,22 +225,40 @@ export function servePipe(
         },
         attach(socket: Omit<Socket, "id">): Connection {
           const id = nextId++;
-          const connection = createConnection({ ...socket, id }, deps);
+          const connection = createConnection(
+            {
+              ...socket,
+              id,
+              disconnect: () => {
+                connections.delete(id);
+                socket.disconnect?.();
+              },
+            },
+            deps,
+          );
           connections.set(id, connection);
           return {
             handle: (raw) => connection.handle(raw),
-            send: (frame) => connection.send(frame),
+            send: (frame) => {
+              connection.send(frame);
+            },
             close: () => {
-              if (connections.delete(id)) connection.close();
+              if (connections.delete(id)) {
+                connection.close();
+              }
             },
           };
         },
         async stop(): Promise<void> {
-          for (const connection of connections.values()) connection.close();
+          for (const connection of connections.values()) {
+            connection.close();
+          }
           connections.clear();
-          for (const socket of sockets.clients) socket.close(1001);
+          for (const socket of sockets.clients) {
+            socket.close(1001);
+          }
           sockets.close();
-          await new Promise<void>((done) => server.close(() => done()));
+          await closeServer(server);
         },
       });
     });

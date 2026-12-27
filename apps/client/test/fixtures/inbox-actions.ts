@@ -1,6 +1,6 @@
 import type { App } from "nsh/test";
 import type { InboxItemView } from "@yuki/client-contracts";
-import { createHost } from "../../src/services/host";
+import type { createHost } from "../../src/services/host";
 
 /**
  * Answers the inbox's actions on the rows the state holds, as the host does on its own: an
@@ -9,7 +9,7 @@ import { createHost } from "../../src/services/host";
  */
 export function answerInbox(host: ReturnType<typeof createHost>) {
   const rows = () => host.list<InboxItemView>("inbox", "items");
-  const put = (items: InboxItemView[]) =>
+  const put = (items: InboxItemView[]) => {
     host.state.update((state) => ({
       ...state,
       targets: {
@@ -17,6 +17,7 @@ export function answerInbox(host: ReturnType<typeof createHost>) {
         inbox: { sections: { items }, revisions: {}, version: 0 },
       },
     }));
+  };
   /** Changes the rows `ids` names and answers those it found. */
   const change = (ids: string[], patch: Partial<InboxItemView>) => {
     const found = rows().filter((item) => ids.includes(item.id));
@@ -28,7 +29,9 @@ export function answerInbox(host: ReturnType<typeof createHost>) {
     return found.map((item) => item.id);
   };
   host.call = (async (target: string, action: string, args?: unknown) => {
-    if (target !== "inbox") return undefined;
+    if (target !== "inbox") {
+      return undefined;
+    }
     const {
       ids = [],
       unread,
@@ -77,7 +80,9 @@ export function buttons(app: App): Rect[] {
   const out: Rect[] = [];
   for (let at = 0; ; at++) {
     const rect = app.layout(`role:button >> nth=${at}`);
-    if (!rect) return out;
+    if (!rect) {
+      return out;
+    }
     out.push(rect);
   }
 }

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 import { TaskInbox } from "../src/tasks/inbox";
 import {
   eventFromTask,
@@ -18,7 +18,9 @@ function open(
   clock = () => 1_700_000_000_000,
 ): TaskInbox {
   const db = openDatabase(":memory:");
-  onTestFinished(() => db.close());
+  onTestFinished(() => {
+    db.close();
+  });
   applyMigrations(
     db,
     loadMigrations(
@@ -754,7 +756,9 @@ describe("the inbox table", () => {
 
   it("is still there after the inbox is opened again", () => {
     const dir = mkdtempSync(join(tmpdir(), "yuki-inbox-"));
-    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    onTestFinished(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
     const path = join(dir, "yuki.sqlite");
     const db = openDatabase(path);
     applyMigrations(
@@ -773,7 +777,9 @@ describe("the inbox table", () => {
     first.markRead(["t1"], false, now);
     db.close();
     const again = openDatabase(path);
-    onTestFinished(() => again.close());
+    onTestFinished(() => {
+      again.close();
+    });
     const second = new TaskInbox(new Store(again), () => now);
     expect(second.get("t1")?.unread).toBe(false);
     expect(second.list("open", undefined, now)).toHaveLength(1);

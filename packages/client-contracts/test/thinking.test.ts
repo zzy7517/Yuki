@@ -1,11 +1,11 @@
-import type { ThinkingCatalog } from "../src";
-import { describe, expect, it } from "vitest";
 import {
+  type ThinkingCatalog,
   agentThinking,
   FALLBACK_LEVELS,
   keptLevel,
   levelSupport,
 } from "../src";
+import { describe, expect, it } from "vitest";
 
 const catalog: ThinkingCatalog = {
   runtimes: [

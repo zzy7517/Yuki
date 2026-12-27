@@ -63,7 +63,7 @@ function Fixture() {
     ops: ["tasks.create", ...(review === true ? ["tasks.skipBugReview"] : [])],
     targets: {
       ...state.targets,
-      ...(review
+      ...(review === true
         ? {
             machines: {
               version: 1,
@@ -87,7 +87,7 @@ function Fixture() {
         revisions: {},
         sections: {
           list: [
-            ...(multi
+            ...(multi === true
               ? [
                   {
                     id: "proj-1",
@@ -96,7 +96,7 @@ function Fixture() {
                     directories: ["web", "sdk", "ops"].map((id) => ({
                       id,
                       name: id,
-                      display: "~/" + id,
+                      display: `~/${id}`,
                       git: id === "sdk",
                     })),
                   },
@@ -107,7 +107,7 @@ function Fixture() {
               id: "repo",
               name: "Code",
               kind: "project",
-              machineId: review ? "here" : undefined,
+              machineId: review === true ? "here" : undefined,
             },
           ],
         },
@@ -117,7 +117,7 @@ function Fixture() {
         revisions: {},
         sections: {
           list: [
-            multi
+            multi === true
               ? { ...designGroup, directoryIds: ["web", "sdk"] }
               : designGroup,
             soloChat,
@@ -149,21 +149,18 @@ function Fixture() {
     ]);
     return undefined as T;
   };
+  const url = UrlScheme.url();
+  const freeChat = url?.includes("free") === true ? "dm" : undefined;
+  const conversation = url?.includes("from-solo") === true ? "solo" : freeChat;
   return (
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
         <Text>{`Calls: ${calls().join(", ")}`}</Text>
         <NewTask
           phone={UrlScheme.url()?.includes("phone") ?? false}
-          conversation={
-            UrlScheme.url()?.includes("from-solo")
-              ? "solo"
-              : UrlScheme.url()?.includes("free")
-                ? "dm"
-                : undefined
-          }
+          conversation={conversation}
           projectId={
-            UrlScheme.url()?.includes("project") ? "proj-1" : undefined
+            UrlScheme.url()?.includes("project") === true ? "proj-1" : undefined
           }
           onOpen={() => {}}
           onClose={() => {}}

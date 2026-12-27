@@ -1,4 +1,4 @@
-import type { WireState } from "@yuki/client-contracts/wire";
+import type { WireState } from "@yuki/client-transport";
 import { expect, test } from "nsh/test";
 import { noteDone, rowsMoved } from "../src/services/rows-moved";
 

@@ -23,7 +23,9 @@ function fixture(
   { visibility = "public", previous = "1.9.9", failure } = {},
 ) {
   const output = mkdtempSync(join(tmpdir(), "mac-publish-"));
-  t.after(() => rmSync(output, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(output, { recursive: true, force: true });
+  });
   const dir = join(output, tag);
   mkdirSync(dir);
   const platforms = {};

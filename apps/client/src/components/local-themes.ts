@@ -1,4 +1,5 @@
 import type { ThemeColors } from "@yuki/client-contracts/themes";
+import { isRecord, isList, parseJson } from "@yuki/json";
 import { signal, Storage } from "nsh";
 import { readStored } from "../services/stored";
 
@@ -41,12 +42,14 @@ const roles = [
   "pink",
 ] as const satisfies readonly (keyof ThemeColors)[];
 
-const hex = /^#[0-9a-f]{6}$/i;
+const hex = /^#[0-9a-f]{6}$/iu;
 
 /** A set as a file gives it: each role a `#rrggbb`. What is wrong with it, or the set. */
 function readSet(value: unknown): [string, ThemeColors?] {
-  if (!value || typeof value !== "object") return ["a set is missing"];
-  const held = value as Record<string, unknown>;
+  if (!isRecord(value)) {
+    return ["a set is missing"];
+  }
+  const held = value;
   const set = {} as Record<keyof ThemeColors, string>;
   for (const role of roles) {
     const color = held[role];
@@ -75,24 +78,29 @@ export function parseThemeFile(
 ): { theme: Omit<LocalTheme, "id"> } | { problem: string } {
   let saved: unknown;
   try {
-    saved = JSON.parse(text);
+    saved = parseJson(text);
   } catch {
     return { problem: "the file is not JSON" };
   }
-  if (!saved || typeof saved !== "object" || Array.isArray(saved))
+  if (!isRecord(saved)) {
     return { problem: "the file does not hold a theme" };
-  const held = saved as Record<string, unknown>;
+  }
+  const held = saved;
   const name =
     typeof held.name === "string" && held.name.trim()
       ? held.name.trim().slice(0, themeNameMax)
       : "";
   const [lightProblem, light] = readSet(held.light);
-  if (lightProblem && held.light !== undefined)
+  if (lightProblem && held.light !== undefined) {
     return { problem: `light: ${lightProblem}` };
+  }
   const [darkProblem, dark] = readSet(held.dark);
-  if (darkProblem && held.dark !== undefined)
+  if (darkProblem && held.dark !== undefined) {
     return { problem: `dark: ${darkProblem}` };
-  if (!light && !dark) return { problem: "neither a light nor a dark set" };
+  }
+  if (!light && !dark) {
+    return { problem: "neither a light nor a dark set" };
+  }
   return { theme: { name, light, dark } };
 }
 
@@ -110,20 +118,28 @@ const themes = signal<readonly LocalTheme[]>([]);
 let loaded = false;
 let chosen = false;
 
-function load() {
-  if (loaded) return;
+function load(): void {
+  if (loaded) {
+    return;
+  }
   loaded = true;
   void readStored(key)
     .then((raw) => {
       // A change made before storage answered is newer than what it held.
-      if (chosen || !raw) return;
-      const saved: unknown = JSON.parse(raw);
-      if (!Array.isArray(saved)) return;
+      if (chosen || raw === null || raw === "") {
+        return;
+      }
+      const saved: unknown = parseJson(raw);
+      if (!isList(saved)) {
+        return;
+      }
       themes.set(
         saved.flatMap((item) => {
-          if (!item || typeof item !== "object") return [];
+          if (!isRecord(item)) {
+            return [];
+          }
           const read = parseThemeFile(JSON.stringify(item));
-          const id = (item as { id?: unknown }).id;
+          const { id } = item;
           return "theme" in read &&
             read.theme &&
             typeof id === "string" &&
@@ -136,7 +152,7 @@ function load() {
     .catch(() => {});
 }
 
-function keep(next: readonly LocalTheme[]) {
+function keep(next: readonly LocalTheme[]): void {
   themes.set(next);
   void Storage.setItem(key, JSON.stringify(next)).catch(() => {});
 }
@@ -171,6 +187,8 @@ export function removeLocalTheme(id: string): void {
 
 /** The theme `local:<id>` names, or undefined for any other id. */
 export function localTheme(id: string): LocalTheme | undefined {
-  if (!isLocalId(id)) return undefined;
+  if (!isLocalId(id)) {
+    return undefined;
+  }
   return localThemes().find((one) => localId(one) === id);
 }

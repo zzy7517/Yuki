@@ -228,17 +228,27 @@ export function createHeatScale(
   const referenceValue = pctVal > 0 ? pctVal : maxVal;
 
   const intensity = (value: number): number => {
-    if (!Number.isFinite(value) || value <= 0 || referenceValue <= 0) return 0;
+    if (!Number.isFinite(value) || value <= 0 || referenceValue <= 0) {
+      return 0;
+    }
     const normalized = Math.min(1, value / referenceValue);
     return HEAT_MIN_INTENSITY + (1 - HEAT_MIN_INTENSITY) * normalized ** 0.6;
   };
 
   const level = (value: number): UsageHeatLevel => {
     const t = intensity(value);
-    if (t <= 0) return 0;
-    if (t <= 0.34) return 1;
-    if (t <= 0.58) return 2;
-    if (t <= 0.82) return 3;
+    if (t <= 0) {
+      return 0;
+    }
+    if (t <= 0.34) {
+      return 1;
+    }
+    if (t <= 0.58) {
+      return 2;
+    }
+    if (t <= 0.82) {
+      return 3;
+    }
     return 4;
   };
 
@@ -542,7 +552,9 @@ function sortByMetric<T extends UsageSummaryMetrics>(
     if (metric === "cost") {
       const ca = a.cost ?? -1;
       const cb = b.cost ?? -1;
-      if (cb !== ca) return cb - ca;
+      if (cb !== ca) {
+        return cb - ca;
+      }
     }
     return b.displayTokens - a.displayTokens;
   });
@@ -553,7 +565,9 @@ function collectUnpriced(
 ): UnpricedModelRow[] {
   const map = new Map<string, UnpricedModelRow>();
   for (const b of buckets) {
-    if (b.unpriced <= 0) continue;
+    if (b.unpriced <= 0) {
+      continue;
+    }
     const key = modelFilterKey(b.provider, b.model);
     const prev = map.get(key);
     if (prev === undefined) {
@@ -578,7 +592,9 @@ function collectUnpriced(
 }
 
 function metricOf(m: UsageSummaryMetrics, metric: UsageMetricKey): number {
-  if (m.noData) return 0;
+  if (m.noData) {
+    return 0;
+  }
   return metric === "cost" ? (m.cost ?? 0) : m.displayTokens;
 }
 
@@ -600,7 +616,9 @@ function buildCompositionSegments(
   const positive = items.filter(
     (item) => Number.isFinite(item.value) && item.value > 0,
   );
-  if (positive.length === 0) return [];
+  if (positive.length === 0) {
+    return [];
+  }
   const visible = positive.slice(0, limit);
   const hidden = positive.slice(limit);
   const total = positive.reduce((sum, item) => sum + item.value, 0);
@@ -688,7 +706,9 @@ function buildCalendarGrid(
   let prevMonth = -1;
   for (let col = 0; col < weeks.length; col++) {
     const first = weeks[col]![0]!;
-    if (first.month === prevMonth) continue;
+    if (first.month === prevMonth) {
+      continue;
+    }
     prevMonth = first.month;
     candidates.push({ column: col, month: first.month, year: first.year });
   }
@@ -696,7 +716,9 @@ function buildCalendarGrid(
   let nextCol = CALENDAR_WEEKS;
   for (let i = candidates.length - 1; i >= 0; i--) {
     const cand = candidates[i]!;
-    if (nextCol - cand.column < 2 && monthLabels.length > 0) continue;
+    if (nextCol - cand.column < 2 && monthLabels.length > 0) {
+      continue;
+    }
     nextCol = cand.column;
     monthLabels.unshift(cand);
   }
@@ -744,10 +766,14 @@ function buildStackedTrend(
   >();
 
   for (const { bucket, day, hour } of tagged) {
-    if (!matchesFilter(bucket, filter)) continue;
+    if (!matchesFilter(bucket, filter)) {
+      continue;
+    }
     const sk = hourlyMode ? hourCellKey(day, hour) : day;
     const idx = slotIndex.get(sk);
-    if (idx === undefined) continue;
+    if (idx === undefined) {
+      continue;
+    }
 
     const id =
       dimension === "model"
@@ -823,14 +849,18 @@ function buildStackedTrend(
   const buckets: UsageTrendBucket[] = slotKeys.map((slot, idx) => {
     const values = visible.map((entry) => {
       const slotAcc = entry.bySlot.get(idx);
-      if (!slotAcc) return 0;
+      if (!slotAcc) {
+        return 0;
+      }
       return metricOf(finalizeMetrics(slotAcc, includeCacheReads), metric);
     });
     if (hidden.length > 0) {
       let otherVal = 0;
       for (const entry of hidden) {
         const slotAcc = entry.bySlot.get(idx);
-        if (!slotAcc) continue;
+        if (!slotAcc) {
+          continue;
+        }
         otherVal += metricOf(
           finalizeMetrics(slotAcc, includeCacheReads),
           metric,
@@ -839,7 +869,9 @@ function buildStackedTrend(
       values.push(otherVal);
     }
     const total = values.reduce((sum, v) => sum + v, 0);
-    if (total > maxBucketTotal) maxBucketTotal = total;
+    if (total > maxBucketTotal) {
+      maxBucketTotal = total;
+    }
     return {
       key: slot.key,
       label: slot.label,
@@ -870,7 +902,9 @@ export function buildUsageDayDetail(
   if (input.hourly === undefined && input.legacy !== undefined) {
     const match = input.legacy.days.find((d) => d.day === input.day);
     const acc = emptyAcc();
-    if (match) addLegacyTotals(acc, match);
+    if (match) {
+      addLegacyTotals(acc, match);
+    }
     return {
       day: input.day,
       weekday,
@@ -892,8 +926,12 @@ export function buildUsageDayDetail(
   >();
 
   for (const bucket of hourly) {
-    if (localDayKey(bucket.hour, input.tzOffsetMinutes) !== input.day) continue;
-    if (!matchesFilter(bucket, input.filter)) continue;
+    if (localDayKey(bucket.hour, input.tzOffsetMinutes) !== input.day) {
+      continue;
+    }
+    if (!matchesFilter(bucket, input.filter)) {
+      continue;
+    }
     addBucket(summaryAcc, bucket);
 
     const mk = modelFilterKey(bucket.provider, bucket.model);
@@ -997,7 +1035,9 @@ export function buildUsageDashboard(
   const byDay = new Map<string, BucketAcc>();
   const byHour = new Map<string, BucketAcc>();
   for (const { bucket, day, hour } of tagged) {
-    if (!matchesFilter(bucket, input.filter)) continue;
+    if (!matchesFilter(bucket, input.filter)) {
+      continue;
+    }
     let acc = byDay.get(day);
     if (acc === undefined) {
       acc = emptyAcc();
@@ -1032,8 +1072,12 @@ export function buildUsageDashboard(
   const summaryAcc = emptyAcc();
   const activeBuckets: UsageHourBucket[] = [];
   for (const { bucket, day } of tagged) {
-    if (!activeDaySet.has(day)) continue;
-    if (!matchesFilter(bucket, input.filter)) continue;
+    if (!activeDaySet.has(day)) {
+      continue;
+    }
+    if (!matchesFilter(bucket, input.filter)) {
+      continue;
+    }
     addBucket(summaryAcc, bucket);
     activeBuckets.push(bucket);
   }
@@ -1069,7 +1113,9 @@ export function buildUsageDashboard(
   const providerMap = new Map<string, BucketAcc>();
 
   for (const { bucket, day } of tagged) {
-    if (!activeDaySet.has(day)) continue;
+    if (!activeDaySet.has(day)) {
+      continue;
+    }
 
     if (matchesFilter(bucket, input.filter, "agent")) {
       const ak = bucket.agentId === null ? "\u0000null" : bucket.agentId;
@@ -1353,7 +1399,9 @@ function computeComparison(
     comparedDays: 0,
     baseDay: null,
   };
-  if (sinceDay === null) return none;
+  if (sinceDay === null) {
+    return none;
+  }
 
   const sumDays = (days: readonly string[]): UsageSummaryMetrics => {
     const acc = emptyAcc();
@@ -1385,9 +1433,13 @@ function computeComparison(
 
   // Single clicked day: compare a past day to the same weekday 7 days earlier; never compare today.
   if (activeDay !== null) {
-    if (activeDay === today) return none;
+    if (activeDay === today) {
+      return none;
+    }
     const baseDay = addLocalDays(activeDay, -7);
-    if (baseDay < sinceDay) return none;
+    if (baseDay < sinceDay) {
+      return none;
+    }
     const cur = sumDays([activeDay]);
     const prev = sumDays([baseDay]);
     return {
@@ -1400,14 +1452,18 @@ function computeComparison(
 
   // Multi-day range: exclude in-progress today so both periods have equal completed days.
   const completed = rangeDays.filter((d) => d < today);
-  if (completed.length === 0) return none;
+  if (completed.length === 0) {
+    return none;
+  }
   const firstCompleted = completed[0]!;
   const priorDays = Array.from({ length: completed.length }, (_, idx) =>
     addLocalDays(firstCompleted, idx - completed.length),
   );
   const priorStart = priorDays[0]!;
   // Do not fabricate a huge growth rate when tracking only began partway through the prior window.
-  if (sinceDay > priorStart) return none;
+  if (sinceDay > priorStart) {
+    return none;
+  }
 
   const cur = sumDays(completed);
   const prev = sumDays(priorDays);
@@ -1451,7 +1507,9 @@ function buildLegacyDashboard(
   const sumAcc = emptyAcc();
   for (const day of activeDays) {
     const d = legacy.days.find((entry) => entry.day === day);
-    if (d !== undefined) addLegacyTotals(sumAcc, d);
+    if (d !== undefined) {
+      addLegacyTotals(sumAcc, d);
+    }
   }
   const winKey =
     input.range === "today" ? "24h" : input.range === "7d" ? "7d" : "30d";

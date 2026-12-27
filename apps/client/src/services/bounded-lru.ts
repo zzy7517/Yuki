@@ -3,7 +3,9 @@
 /** Read `key` and refresh its recency in an insertion-order `Map`. */
 export function getLru<K, V>(map: Map<K, V>, key: K): V | undefined {
   const value = map.get(key);
-  if (value === undefined) return undefined;
+  if (value === undefined) {
+    return undefined;
+  }
   map.delete(key);
   map.set(key, value);
   return value;
@@ -31,7 +33,9 @@ export function setLru<K, V>(
   map.set(key, value);
   while (map.size > max) {
     const first = map.entries().next();
-    if (first.done) break;
+    if (first.done === true) {
+      break;
+    }
     const [evictedKey, evicted] = first.value;
     map.delete(evictedKey);
     onEvict?.(evicted, evictedKey);

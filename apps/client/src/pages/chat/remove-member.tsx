@@ -1,5 +1,5 @@
 import type { ConversationInfo, MemberView } from "@yuki/client-contracts";
-import { signal } from "nsh";
+import { signal, type JSX } from "nsh";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
@@ -12,12 +12,14 @@ export function RemoveMember(props: {
   phone: boolean;
   agentId: string;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const busy = signal(false);
   const error = signal("");
-  async function remove() {
-    if (busy()) return;
+  async function remove(): Promise<void> {
+    if (busy()) {
+      return;
+    }
     busy.set(true);
     error.set("");
     try {

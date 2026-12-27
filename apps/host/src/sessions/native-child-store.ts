@@ -4,7 +4,13 @@ import type {
   NativeChildTruncationReason,
   NativeChildView,
 } from "@yuki/client-contracts";
-import { messageOf, type Row, type Store } from "../store";
+import {
+  messageOf,
+  type Row,
+  type Store,
+  sqlText,
+  rowOf,
+} from "@yuki/host-core/store";
 import type { Live } from "./live";
 import type { SessionStore } from "./store";
 import {
@@ -21,10 +27,14 @@ const SUMMARY_COLUMNS = `child_key, parent_key, depth, name, status, background,
 const RECORD_COLUMNS = `${SUMMARY_COLUMNS}, seq, source_seq, steps_json, address, call_address`;
 
 function parseReasons(raw: unknown): NativeChildTruncationReason[] {
-  if (typeof raw !== "string") return [];
+  if (typeof raw !== "string") {
+    return [];
+  }
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
     return parsed.filter(
       (item): item is NativeChildTruncationReason =>
         item === "prefix_evicted" ||
@@ -38,7 +48,9 @@ function parseReasons(raw: unknown): NativeChildTruncationReason[] {
 }
 
 function parseSteps(raw: unknown): NativeChildStep[] {
-  if (typeof raw !== "string") return [];
+  if (typeof raw !== "string") {
+    return [];
+  }
   try {
     const parsed: unknown = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as NativeChildStep[]) : [];
@@ -123,7 +135,7 @@ export function loadNativeChildViews(
   store: Store,
   sessionId: string,
 ): NativeChildView[] {
-  const rows = store.all<Row>(
+  const rows = store.all(
     `SELECT ${SUMMARY_COLUMNS}
        FROM session_native_child
       WHERE session_id = ?
@@ -138,7 +150,7 @@ export function loadNativeChildRecords(
   store: Store,
   sessionId: string,
 ): PersistedNativeChild[] {
-  const rows = store.all<Row>(
+  const rows = store.all(
     `SELECT ${RECORD_COLUMNS}
        FROM session_native_child
       WHERE session_id = ?
@@ -154,7 +166,7 @@ export function loadNativeChildRecord(
   sessionId: string,
   childKey: string,
 ): PersistedNativeChild | undefined {
-  const row = store.get<Row>(
+  const row = store.get(
     `SELECT ${RECORD_COLUMNS}
        FROM session_native_child
       WHERE session_id = ? AND child_key = ?`,
@@ -227,7 +239,8 @@ export function saveNativeChildRecord(
       record.startedAt,
       record.updatedAt,
     );
-    const excess = store.all<{ child_key: string }>(
+    const excess = store.readAll(
+      rowOf({ child_key: sqlText }),
       `SELECT child_key
          FROM session_native_child
         WHERE session_id = ?
@@ -263,7 +276,7 @@ export function settlePersistedNativeChildren(
 ): string[] {
   const whereExtra =
     options.scope === "no_terminal_event" ? " AND no_terminal_event = 1" : "";
-  const rows = store.all<Row>(
+  const rows = store.all(
     `SELECT ${RECORD_COLUMNS}
        FROM session_native_child
       WHERE session_id = ?
@@ -271,7 +284,9 @@ export function settlePersistedNativeChildren(
       ORDER BY started_at ASC, rowid ASC`,
     sessionId,
   );
-  if (rows.length === 0) return [];
+  if (rows.length === 0) {
+    return [];
+  }
   const maxChildren = Math.max(MAX_NATIVE_CHILDREN, rows.length);
   const tracker = new NativeChildren("", {
     reattaching: true,
@@ -282,7 +297,9 @@ export function settlePersistedNativeChildren(
     scope: options.scope,
     at: options.at,
   });
-  if (changes.length === 0) return [];
+  if (changes.length === 0) {
+    return [];
+  }
   store.transaction(() => {
     for (const change of changes) {
       const record = tracker.persisted(change.childKey);
@@ -320,8 +337,11 @@ export class NativeChildWrites {
     if (!pending) {
       const timer = setTimeout(() => {
         const current = this.active.get(id);
-        if (current) this.flush(current);
-        else this.forget(id);
+        if (current) {
+          this.flush(current);
+        } else {
+          this.forget(id);
+        }
       }, 250);
       timer.unref();
       pending = { keys: new Set(), timer };
@@ -332,7 +352,9 @@ export class NativeChildWrites {
 
   #persist(live: Live, key: string): void {
     const child = live.nativeChildren.persisted(key);
-    if (!child || !this.records.get(live.record.id)) return;
+    if (!child || !this.records.get(live.record.id)) {
+      return;
+    }
     try {
       saveNativeChildRecord(this.store, live.record.id, child);
     } catch (error) {
@@ -342,7 +364,9 @@ export class NativeChildWrites {
 
   forget(id: string): void {
     const pending = this.#pending.get(id);
-    if (!pending) return;
+    if (!pending) {
+      return;
+    }
     clearTimeout(pending.timer);
     this.#pending.delete(id);
   }
@@ -350,16 +374,23 @@ export class NativeChildWrites {
   flush(live: Live): void {
     const id = live.record.id;
     const pending = this.#pending.get(id);
-    if (!pending) return;
+    if (!pending) {
+      return;
+    }
     this.forget(id);
-    for (const key of pending.keys) this.#persist(live, key);
+    for (const key of pending.keys) {
+      this.#persist(live, key);
+    }
   }
 
   flushAll(): void {
     for (const id of [...this.#pending.keys()]) {
       const current = this.active.get(id);
-      if (current) this.flush(current);
-      else this.forget(id);
+      if (current) {
+        this.flush(current);
+      } else {
+        this.forget(id);
+      }
     }
   }
 }

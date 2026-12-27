@@ -1,11 +1,10 @@
+import { type Layout, Screen } from "../../src/ui";
 import type {
   CustomModelPrice,
   UsageHourBucket,
   UsagePricingStatus,
 } from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
-import type { Layout } from "../../src/components";
-import { Screen } from "../../src/components";
 
 function layoutOf(width: number): Layout {
   return width >= 1200 ? "desktop" : width >= 600 ? "tablet" : "phone";
@@ -31,10 +30,10 @@ function bucket(
     requests: 2,
     failed: 0,
     input: 20_000,
-    output: 5_000,
+    output: 5000,
     cacheRead: 75_000,
     cacheWrite: 10_000,
-    cacheWrite1h: 4_000,
+    cacheWrite1h: 4000,
     reasoning: 0,
     total: 110_000,
     cacheReportedRequests: 2,
@@ -76,8 +75,8 @@ function makeInitialHourly(now: number): UsageHourBucket[] {
       provider: "custom",
       model: "local-ft-model",
       requests: 1,
-      input: 8_000,
-      output: 2_000,
+      input: 8000,
+      output: 2000,
       cacheRead: 0,
       cacheWrite: 0,
       cacheWrite1h: 0,
@@ -245,7 +244,9 @@ function Fixture() {
       ...prev,
       `${target}.${action} ${JSON.stringify(args)}`,
     ]);
-    if (target === "agents" && action === "create") return { agent: args };
+    if (target === "agents" && action === "create") {
+      return { agent: args };
+    }
     if (target === "usage" && action === "refreshPricing") {
       return { ok: true, models: 425, updatedAt: now };
     }

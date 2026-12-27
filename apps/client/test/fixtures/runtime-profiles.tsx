@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   AgentRuntimeAccount,
   AgentRuntimeInfo,
@@ -119,7 +120,7 @@ const subMachine: SubscriptionMachine = {
   profileReadings: [
     {
       source: "claude",
-      profileId: initialProfiles[0]!.id,
+      profileId: expectPresent(initialProfiles[0]).id,
       profileLabel: "Work",
       status: "ok",
       rateLimited: false,
@@ -217,8 +218,9 @@ function Fixture() {
     calls.set([...log]);
     const given = (args ?? {}) as Record<string, unknown>;
     if (target === "agents" && action === "runtimes") {
-      if (given.ids)
+      if (given.ids === true) {
         return { runtimes: [], ids: runtimes.map((r) => r.id) } as T;
+      }
       return {
         runtimes: given.runtime
           ? runtimes.filter((r) => r.id === given.runtime)
@@ -226,7 +228,7 @@ function Fixture() {
       } as T;
     }
     if (target === "agents" && action === "runtimeAccount") {
-      if (given.profileId === initialProfiles[0]!.id) {
+      if (given.profileId === expectPresent(initialProfiles[0]).id) {
         return { account: workAccount } as T;
       }
       if (given.profileId) {
@@ -272,7 +274,9 @@ function Fixture() {
       const id = String(given.profileId);
       let updated!: RuntimeProfileView;
       const next = profilesState().map((p) => {
-        if (p.id !== id) return p;
+        if (p.id !== id) {
+          return p;
+        }
         updated = {
           ...p,
           ...(typeof given.label === "string" ? { label: given.label } : {}),

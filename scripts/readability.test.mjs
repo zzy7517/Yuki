@@ -3,8 +3,8 @@ import test from "node:test";
 import { additions, analyze } from "./readability.mjs";
 
 test("counts independent callbacks, branches and else-if nesting separately", () => {
-  const chain = "if (x) return; " + "else if (y) return; ".repeat(39);
-  const nested = "if (x) {".repeat(6) + "return;" + "}".repeat(6);
+  const chain = `if (x) return; ${"else if (y) return; ".repeat(39)}`;
+  const nested = `${"if (x) {".repeat(6)}return;${"}".repeat(6)}`;
   const { findings } = analyze([
     [
       "f.tsx",
@@ -26,7 +26,7 @@ test("counts independent callbacks, branches and else-if nesting separately", ()
 });
 
 test("line thresholds include both ends and ignore a final newline", () => {
-  const body = "function f(){\n" + "\n".repeat(298) + "}\n";
+  const body = `function f(){\n${"\n".repeat(298)}}\n`;
   const { findings } = analyze([["f.ts", body + "\n".repeat(700)]]);
   assert.deepEqual(
     findings.map((f) => [f.rule, f.value]),

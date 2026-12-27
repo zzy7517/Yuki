@@ -6,6 +6,7 @@
  * is what `deps.ts` makes of an install that finished, of one that did not, and of a lockfile that
  * changed under a tree that was kept from the old one.
  */
+import { expectPresent } from "../../../test/expect-present";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
@@ -20,8 +21,9 @@ import {
   statSync,
   symlinkSync,
   writeFileSync,
+  utimesSync,
 } from "node:fs";
-import { utimesSync } from "node:fs";
+
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -111,8 +113,9 @@ beforeEach(() => {
 
 afterEach(() => {
   process.env.PATH = savedPath;
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 const warnings: string[] = [];
@@ -317,8 +320,9 @@ describe("giving a worktree its dependencies", () => {
         kind: "none",
       });
       const second = project("after-upgrade");
-      if (lockfile === "changed")
+      if (lockfile === "changed") {
         writeFileSync(join(second, "pnpm-lock.yaml"), "changed");
+      }
       const next = { ...input, worktreePath: second };
       // LayerFS can only use a completed snapshot. A cold worktree must start clean.
       expect(await prepareDeps({ ...next, cachedOnly: true })).toEqual({
@@ -333,8 +337,9 @@ describe("giving a worktree its dependencies", () => {
         directories: 1,
       });
       const third = project("after-rebuild");
-      if (lockfile === "changed")
+      if (lockfile === "changed") {
         writeFileSync(join(third, "pnpm-lock.yaml"), "changed");
+      }
       expect(await prepareDeps({ ...input, worktreePath: third })).toEqual({
         kind: "cloned",
         directories: 1,
@@ -513,8 +518,9 @@ fi`);
           pkg,
           join(kept, "node_modules/pkg"),
           join(kept, "node_modules/node_modules/pkg"),
-        ])
+        ]) {
           if (existsSync(path)) chmodSync(path, 0o755);
+        }
       }
     },
   );
@@ -537,8 +543,9 @@ fi`);
       const first = project("race-first");
       const second = project("race-second");
       const input = await warmCache(first);
-      if (mode === "seed")
+      if (mode === "seed") {
         writeFileSync(join(second, "pnpm-lock.yaml"), "changed");
+      }
       const target = join(second, "node_modules");
       scriptPnpm("printf ran > installer");
       // A different installer wins the destination while the copy is in flight.
@@ -596,7 +603,9 @@ exit 1`);
       chmodSync(outside, 0o755);
       for (const name of readdirSync(second)) {
         const dir = join(second, name, "pkg");
-        if (existsSync(dir)) chmodSync(dir, 0o755);
+        if (existsSync(dir)) {
+          chmodSync(dir, 0o755);
+        }
       }
     }
   });
@@ -616,8 +625,9 @@ exit 1`);
       expect(existsSync(target)).toBe(false);
       expect(await evictStale(input.cacheRoot, 0)).toBe(1);
     } finally {
-      for (const dir of [kept, target])
+      for (const dir of [kept, target]) {
         if (existsSync(dir)) chmodSync(dir, 0o755);
+      }
     }
   });
 
@@ -772,7 +782,9 @@ exit 1`);
         readFileSync(join(at, "node_modules", "by-the-manager.txt"), "utf8"),
       ).toBe("installed");
     }
-    expect(existsSync(await keptLock(cache, trees[0]!))).toBe(false);
+    const firstTree = expectPresent(trees[0]);
+    const lock = await keptLock(cache, firstTree);
+    expect(existsSync(lock)).toBe(false);
   });
 
   it("keeps a tree of its own for each directory that installs the same lockfile", async () => {
@@ -1055,7 +1067,7 @@ describe("incremental sibling seeding and per-directory pruning", () => {
     const entries: string[] = [];
 
     for (let i = 0; i < MAX_KEPT_PER_DIRECTORY; i++) {
-      const wt = wts[i]!;
+      const wt = expectPresent(wts[i]);
       await prepareDeps({
         projectPath: wt,
         worktreePath: wt,
@@ -1083,7 +1095,7 @@ describe("incremental sibling seeding and per-directory pruning", () => {
     ).toEqual({ kind: "cloned", directories: 1 });
 
     // Installing v4 pushes the directory over MAX_KEPT_PER_DIRECTORY and immediately prunes v2.
-    const wt4 = wts[MAX_KEPT_PER_DIRECTORY]!;
+    const wt4 = expectPresent(wts[MAX_KEPT_PER_DIRECTORY]);
     await prepareDeps({
       projectPath: wt4,
       worktreePath: wt4,
@@ -1097,9 +1109,9 @@ describe("incremental sibling seeding and per-directory pruning", () => {
       (name) => !name.endsWith(".lock"),
     );
     expect(remaining).toHaveLength(MAX_KEPT_PER_DIRECTORY);
-    expect(existsSync(entries[0]!)).toBe(true); // v1 survived because clone refreshed its LRU!
-    expect(existsSync(entries[1]!)).toBe(false); // v2 was least recently used -> pruned!
-    expect(existsSync(entries[2]!)).toBe(true);
+    expect(existsSync(expectPresent(entries[0]))).toBe(true); // v1 survived because clone refreshed its LRU!
+    expect(existsSync(expectPresent(entries[1]))).toBe(false); // v2 was least recently used -> pruned!
+    expect(existsSync(expectPresent(entries[2]))).toBe(true);
     expect(existsSync(entry4)).toBe(true);
   });
 });

@@ -1,3 +1,6 @@
+import type { OperationResults } from "@yuki/client-contracts";
+import { scriptedCall } from "./scripted-call";
+import { Palette, Screen } from "../../src/ui";
 import {
   colorScheme,
   mount,
@@ -7,7 +10,7 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { Palette, palette, Screen } from "../../src/components";
+import { palette } from "../../src/components";
 import { AgentEditor } from "../../src/pages/settings/agents/editor";
 import { createHost, Host } from "../../src/services/host";
 
@@ -55,10 +58,14 @@ function Fixture() {
     status: "available",
     models: [{ id: "gpt", name: "GPT", default: true, efforts: [] }],
   };
-  host.call = async <T,>(target: string, action: string, args?: unknown) => {
+  async function replyToHost(
+    target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<unknown> {
     if (action === "create") {
       saved.set(JSON.stringify(args));
-      return {} as T;
+      return {};
     }
     const { machineId, fresh, runtime, ids } = (args ?? {}) as {
       machineId?: string;
@@ -67,16 +74,25 @@ function Fixture() {
       ids?: boolean;
     };
     // Names only: the form asks each runtime on its own after this.
-    if (ids) return { runtimes: [], ids: ["claude", "codex"] } as T;
+    if (ids === true) {
+      return {
+        runtimes: [],
+        ids: ["claude", "codex"],
+      } satisfies OperationResults["agents"]["runtimes"];
+    }
     const pack = () => {
-      if (machineId === "lab" || variant.includes("empty"))
+      if (machineId === "lab" || variant.includes("empty")) {
         return [{ ...claude, models: [] }];
-      if (variant.includes("retry") && !fresh)
+      }
+      if (variant.includes("retry") && fresh !== true) {
         return [{ ...claude, status: "error" }];
+      }
       return [...(variant.includes("codex-only") ? [] : [claude]), codex];
     };
     const oneOf = (list: { id: string }[]) => {
-      if (!runtime) return { runtimes: list };
+      if (runtime === undefined || runtime === "") {
+        return { runtimes: list };
+      }
       const one = list.find((item) => item.id === runtime);
       return {
         runtimes: [
@@ -93,19 +109,28 @@ function Fixture() {
     // still asks for the whole machine at once (that call waits for both).
     if (variant.includes("partial")) {
       if (runtime === "codex") {
-        await new Promise((done) => setTimeout(done, 10_000));
-        return { runtimes: [codex] } as T;
+        await new Promise((resolve) => {
+          setTimeout(resolve, 10_000);
+        });
+        return { runtimes: [codex] };
       }
-      await new Promise((done) => setTimeout(done, runtime ? 200 : 10_000));
-      return oneOf([claude, codex]) as T;
+      await new Promise((resolve) => {
+        setTimeout(
+          resolve,
+          runtime !== undefined && runtime !== "" ? 200 : 10_000,
+        );
+      });
+      return oneOf([claude, codex]);
     }
-    await new Promise((done) =>
-      setTimeout(done, machineId === "lab" ? 1000 : 3000),
-    );
-    if (variant.includes("fail") && machineId !== "lab")
+    await new Promise((resolve) => {
+      setTimeout(resolve, machineId === "lab" ? 1000 : 3000);
+    });
+    if (variant.includes("fail") && machineId !== "lab") {
       throw new Error("Probe failed");
-    return oneOf(pack()) as T;
-  };
+    }
+    return oneOf(pack());
+  }
+  host.call = scriptedCall(replyToHost);
   return (
     <Host.Provider value={host}>
       <Screen.Provider value={() => (phone ? "phone" : "desktop")}>

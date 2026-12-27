@@ -5,22 +5,20 @@
  * cards. A column that was written as JSON and does not read back is shown as empty, with a
  * line in the log (`warn`).
  */
-import type {
-  AttachmentView,
-  BoardTaskStatus,
-  BoardTaskView,
-  TaskActivityKind,
-  TaskActivityView,
-  TaskActor,
-  TaskBaseSyncStatus,
-  TaskBaseSyncView,
-  TaskCommentKind,
-  TaskQueueReason,
-  TaskRunStatus,
-  TaskWaitPeriod,
-  TaskWorkspaceMode,
-} from "@yuki/client-contracts";
 import {
+  type AttachmentView,
+  type BoardTaskStatus,
+  type BoardTaskView,
+  type TaskActivityKind,
+  type TaskActivityView,
+  type TaskActor,
+  type TaskBaseSyncStatus,
+  type TaskBaseSyncView,
+  type TaskCommentKind,
+  type TaskQueueReason,
+  type TaskRunStatus,
+  type TaskWaitPeriod,
+  type TaskWorkspaceMode,
   commentEntry,
   isTaskDispatch,
   isTaskPinnable,
@@ -32,6 +30,7 @@ import {
   taskMessageMeta,
   titleData,
 } from "@yuki/client-contracts";
+
 /**
  * The task board's rows.
  *
@@ -40,9 +39,18 @@ import {
  * this" is a read and not a reconstruction, and a card can show the last thing that happened
  * without asking anyone.
  */
-import type { Row, Store } from "../store";
+import {
+  type Row,
+  type Store,
+  newId,
+  sqlNumber,
+  sqlNullableText,
+  sqlNullableNumber,
+  sqlText,
+  rowOf,
+} from "@yuki/host-core/store";
 import { DEFAULT_TASK_STATUS, FINISHED_SQL } from "./status";
-import { newId } from "../store";
+
 import { branchSlug } from "./branch-name";
 
 /**
@@ -118,7 +126,6 @@ export interface NewTask {
   machineId?: string | null | undefined;
   /** Every directory it works in, the first one first; absent is none. */
   directoryIds?: string[] | undefined;
-  layerMachineId?: string | undefined;
   workspaceMode?: TaskWorkspaceMode | undefined;
   /** More for the `created` entry. */
   origin?: Record<string, unknown> | undefined;
@@ -151,12 +158,13 @@ interface DependencyRecord {
   createdAt: number;
 }
 
-interface DependencyRow extends Row {
-  task_id: string;
-  depends_on_id: string;
-  require_done: number;
-  created_at: number;
-}
+const readDependencyRow = rowOf({
+  task_id: sqlText,
+  depends_on_id: sqlText,
+  require_done: sqlNumber,
+  created_at: sqlNumber,
+});
+type DependencyRow = ReturnType<typeof readDependencyRow>;
 
 const dependencyOf = (row: DependencyRow): DependencyRecord => ({
   taskId: row.task_id,
@@ -165,46 +173,47 @@ const dependencyOf = (row: DependencyRow): DependencyRecord => ({
   createdAt: row.created_at,
 });
 
-interface TaskRow extends Row {
-  number: number;
-  run_id: string | null;
-  run_status: string | null;
-  run_started_at: number | null;
-  run_finished_at: number | null;
-  run_queue_reason: string | null;
-  id: string;
-  title: string;
-  description: string;
-  description_attachments: string | null;
-  status: string;
-  created_by_agent: string | null;
-  conversation_id: string | null;
-  project_id: string | null;
-  machine_id: string | null;
-  layerfs_machine_id: string | null;
-  workspace_mode: string;
-  base_branch: string | null;
-  branch_slug: string | null;
-  base_task_number: number | null;
-  upstream_branch: string | null;
-  parent_id: string | null;
-  runs_with_children: number;
-  assignee_agent: string | null;
-  model_override: string | null;
-  dispatch: string | null;
-  worktree_path: string | null;
-  worktree_branch: string | null;
-  origin_task_id: string | null;
-  origin_conversation_id: string | null;
-  created_at: number;
-  updated_at: number;
-  pinned: number;
-  archived_at: number | null;
-  archived_by: string | null;
-  comments: number;
-  completed_at: number | null;
-  last_activity_at: number | null;
-}
+const readTaskRow = rowOf({
+  number: sqlNumber,
+  run_id: sqlNullableText,
+  run_status: sqlNullableText,
+  run_started_at: sqlNullableNumber,
+  run_finished_at: sqlNullableNumber,
+  run_queue_reason: sqlNullableText,
+  id: sqlText,
+  title: sqlText,
+  description: sqlText,
+  description_attachments: sqlNullableText,
+  status: sqlText,
+  created_by_agent: sqlNullableText,
+  conversation_id: sqlNullableText,
+  project_id: sqlNullableText,
+  machine_id: sqlNullableText,
+  layerfs_machine_id: sqlNullableText,
+  workspace_mode: sqlText,
+  base_branch: sqlNullableText,
+  branch_slug: sqlNullableText,
+  base_task_number: sqlNullableNumber,
+  upstream_branch: sqlNullableText,
+  parent_id: sqlNullableText,
+  runs_with_children: sqlNumber,
+  assignee_agent: sqlNullableText,
+  model_override: sqlNullableText,
+  dispatch: sqlNullableText,
+  worktree_path: sqlNullableText,
+  worktree_branch: sqlNullableText,
+  origin_task_id: sqlNullableText,
+  origin_conversation_id: sqlNullableText,
+  created_at: sqlNumber,
+  updated_at: sqlNumber,
+  pinned: sqlNumber,
+  archived_at: sqlNullableNumber,
+  archived_by: sqlNullableText,
+  comments: sqlNumber,
+  completed_at: sqlNullableNumber,
+  last_activity_at: sqlNullableNumber,
+});
+type TaskRow = ReturnType<typeof readTaskRow>;
 
 interface ActivityDetail {
   keepArchived?: boolean;
@@ -214,31 +223,32 @@ interface ActivityDetail {
   runId?: string | undefined;
 }
 
-interface ActivityRow extends Row {
-  id: string;
-  task_id: string;
-  run_id: string | null;
-  kind: string;
-  actor: string;
-  actor_agent: string | null;
-  body: string | null;
-  data: string;
-  created_at: number;
-}
+const readActivityRow = rowOf({
+  id: sqlText,
+  task_id: sqlText,
+  run_id: sqlNullableText,
+  kind: sqlText,
+  actor: sqlText,
+  actor_agent: sqlNullableText,
+  body: sqlNullableText,
+  data: sqlText,
+  created_at: sqlNumber,
+});
+type ActivityRow = ReturnType<typeof readActivityRow>;
 
-interface JoinedActivityRow extends Row {
-  id: string;
-  task_id: string;
-  message_id: string | null;
-  run_id: string | null;
-  kind: string;
-  actor: string;
-  actor_agent: string | null;
-  body: string | null;
-  activity_data: string;
-  message_data: string | null;
-  created_at: number;
-}
+const readJoinedActivityRow = rowOf({
+  id: sqlText,
+  task_id: sqlText,
+  message_id: sqlNullableText,
+  run_id: sqlNullableText,
+  kind: sqlText,
+  actor: sqlText,
+  actor_agent: sqlNullableText,
+  body: sqlNullableText,
+  activity_data: sqlText,
+  message_data: sqlNullableText,
+  created_at: sqlNumber,
+});
 
 /** A timeline entry plus its typed comment classification read by `TaskInbox`. */
 export interface TaskInboxActivity extends TaskActivityView {
@@ -253,7 +263,9 @@ function attachmentsOf(
   raw: string | null | undefined,
   unreadable: (how: string) => void = () => undefined,
 ): AttachmentView[] {
-  if (raw === null || raw === undefined || raw === "") return [];
+  if (raw === null || raw === undefined || raw === "") {
+    return [];
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw) as unknown;
@@ -274,10 +286,11 @@ function attachmentsOf(
       typeof (file as AttachmentView).contentType === "string" &&
       typeof (file as AttachmentView).size === "number",
   );
-  if (files.length !== parsed.length)
+  if (files.length !== parsed.length) {
     unreadable(
       `${parsed.length - files.length} of ${parsed.length} entries are not whole files`,
     );
+  }
   return files;
 }
 
@@ -295,7 +308,9 @@ function baseSyncOf(
   raw: unknown,
   unreadable: (how: string) => void = () => undefined,
 ): TaskBaseSyncView | undefined {
-  if (raw === null || raw === undefined || raw === "") return undefined;
+  if (raw === null || raw === undefined || raw === "") {
+    return undefined;
+  }
   if (typeof raw !== "string") {
     unreadable("not a string");
     return undefined;
@@ -343,7 +358,7 @@ type Unreadable = (what: string) => void;
 const sameAttachments = (
   left: readonly AttachmentView[],
   right: readonly AttachmentView[],
-) =>
+): boolean =>
   left.length === right.length &&
   left.every((file, index) => file.id === right[index]?.id);
 
@@ -375,12 +390,14 @@ const recordOf = (
   number: row.number,
   title: row.title,
   description: row.description,
-  descriptionAttachments: attachmentsOf(row.description_attachments, (how) =>
-    unreadable(`the files of task ${row.id}'s description (${how})`),
-  ),
+  descriptionAttachments: attachmentsOf(row.description_attachments, (how) => {
+    unreadable(`the files of task ${row.id}'s description (${how})`);
+  }),
   status: row.status as BoardTaskStatus,
   projectId: row.project_id,
-  ...(row.machine_id ? { machineId: row.machine_id } : {}),
+  ...(row.machine_id !== null && row.machine_id !== ""
+    ? { machineId: row.machine_id }
+    : {}),
   // A task with a project always has a row for it, written with the task; one that predates them
   // is read as the project its own column names.
   workspaces:
@@ -397,7 +414,9 @@ const recordOf = (
               branch: row.worktree_branch,
             },
           ],
-  ...(row.layerfs_machine_id ? { layerMachineId: row.layerfs_machine_id } : {}),
+  ...(row.layerfs_machine_id !== null && row.layerfs_machine_id !== ""
+    ? { layerMachineId: row.layerfs_machine_id }
+    : {}),
   workspaceMode: row.workspace_mode as TaskWorkspaceMode,
   baseBranch: row.upstream_branch ?? row.base_branch,
   ...(row.base_task_number === null
@@ -408,10 +427,14 @@ const recordOf = (
   ...(row.runs_with_children === 1 ? { runsWithChildren: true } : {}),
   assigneeAgentId: row.assignee_agent,
   ...dispatchOf(row, unreadable),
-  ...(row.model_override ? { modelOverride: row.model_override } : {}),
+  ...(row.model_override !== null && row.model_override !== ""
+    ? { modelOverride: row.model_override }
+    : {}),
   worktreePath: row.worktree_path,
   worktreeBranch: row.worktree_branch,
-  ...(row.origin_task_id ? { originTaskId: row.origin_task_id } : {}),
+  ...(row.origin_task_id !== null && row.origin_task_id !== ""
+    ? { originTaskId: row.origin_task_id }
+    : {}),
   originConversationId: row.origin_conversation_id,
   runId: row.run_id ?? null,
   runStatus: (row.run_status as TaskRunStatus | null) ?? null,
@@ -577,7 +600,9 @@ export class TaskStore {
   /** To hand wherever a row is read: says of that row's own column, once, what it could not be read as. */
   #unreadableOf(key: string): Unreadable {
     return (what) => {
-      if (this.#said.has(key)) return;
+      if (this.#said.has(key)) {
+        return;
+      }
       this.#said.add(key);
       this.#warn(
         `[tasks] ${what} could not be read as it was written, and is shown as empty`,
@@ -601,8 +626,8 @@ export class TaskStore {
       this.#store.run(
         `INSERT INTO task
            (id, title, description, description_attachments, status, created_by_agent, assignee_agent, model_override, dispatch, conversation_id, origin_conversation_id,
-            project_id, machine_id, layerfs_machine_id, workspace_mode, base_branch, base_task_number, branch_slug, parent_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            project_id, machine_id, workspace_mode, base_branch, base_task_number, branch_slug, parent_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id,
         input.title,
         input.description ?? "",
@@ -616,7 +641,6 @@ export class TaskStore {
         input.conversationId ?? null,
         projectId,
         input.machineId ?? null,
-        input.layerMachineId ?? null,
         input.workspaceMode ?? "local",
         typeof input.baseBranch === "string" ? input.baseBranch : null,
         typeof input.baseBranch === "number" ? input.baseBranch : null,
@@ -625,14 +649,14 @@ export class TaskStore {
         now,
         now,
       );
-      directoryIds.forEach((one, position) =>
+      directoryIds.forEach((one, position) => {
         this.#store.run(
           "INSERT INTO task_workspace (task_id, directory_id, position) VALUES (?, ?, ?)",
           id,
           one,
           position,
-        ),
-      );
+        );
+      });
       this.#log(
         id,
         "created",
@@ -646,21 +670,34 @@ export class TaskStore {
   }
 
   get(id: string): TaskRecord | undefined {
-    const row = this.#store.get<TaskRow>(`${SELECT_TASK} WHERE t.id = ?`, id);
-    if (row === undefined) return undefined;
+    const row = this.#store.readOne(
+      readTaskRow,
+      `${SELECT_TASK} WHERE t.id = ?`,
+      id,
+    );
+    if (row === undefined) {
+      return undefined;
+    }
     return recordOf(row, this.#workspacesOf(id), this.#unreadableOf(row.id));
   }
 
   /** A task by id or by number: the board says `12`, the wire says an id, and both are one task. */
   find(idOrNumber: string): TaskRecord | undefined {
     const byId = this.get(idOrNumber);
-    if (byId !== undefined) return byId;
-    if (!/^#?\d+$/.test(idOrNumber)) return undefined;
-    const row = this.#store.get<TaskRow>(
+    if (byId !== undefined) {
+      return byId;
+    }
+    if (!/^#?\d+$/u.test(idOrNumber)) {
+      return undefined;
+    }
+    const row = this.#store.readOne(
+      readTaskRow,
       `${SELECT_TASK} WHERE t.number = ?`,
       Number(idOrNumber.replace("#", "")),
     );
-    if (row === undefined) return undefined;
+    if (row === undefined) {
+      return undefined;
+    }
     return recordOf(
       row,
       this.#workspacesOf(row.id),
@@ -674,7 +711,10 @@ export class TaskStore {
     // each task would be a query for each row of the list.
     const workspaces = this.#workspacesByTask();
     return this.#store
-      .all<TaskRow>(`${SELECT_TASK} ORDER BY t.updated_at DESC, t.number DESC`)
+      .readAll(
+        readTaskRow,
+        `${SELECT_TASK} ORDER BY t.updated_at DESC, t.number DESC`,
+      )
       .map((row) =>
         recordOf(row, workspaces.get(row.id) ?? [], this.#unreadableOf(row.id)),
       );
@@ -683,13 +723,16 @@ export class TaskStore {
   /** One indexed read for the client list. Edits and background runs never move a status boundary. */
   waitPeriods(ids: string[]): Map<string, TaskWaitPeriod[]> {
     const periods = new Map<string, TaskWaitPeriod[]>();
-    if (!ids.length) return periods;
-    const rows = this.#store.all<{
-      id: string;
-      task_id: string;
-      created_at: number;
-      data: string;
-    }>(
+    if (ids.length === 0) {
+      return periods;
+    }
+    const rows = this.#store.readAll(
+      rowOf({
+        id: sqlText,
+        task_id: sqlText,
+        created_at: sqlNumber,
+        data: sqlText,
+      }),
       `SELECT id, task_id, created_at, data FROM task_activity
         WHERE task_id IN (SELECT value FROM json_each(?)) AND kind = 'status'
         ORDER BY task_id, rowid`,
@@ -708,8 +751,11 @@ export class TaskStore {
       if (!move || move.from === "done" || move.from === "cancelled") {
         periods.delete(id);
       } else if (open && open.end === undefined) {
-        if (move.from === open.status) open.end = row.created_at;
-        else periods.delete(id);
+        if (move.from === open.status) {
+          open.end = row.created_at;
+        } else {
+          periods.delete(id);
+        }
       }
       if (move?.to === "in_review" || move?.to === "later") {
         const list = periods.get(id) ?? [];
@@ -723,7 +769,8 @@ export class TaskStore {
   /** A cleaned worktree (or an unmounted layer) still holds its name for a future run. */
   reservedBranches(directoryId: string, taskId: string): string[] {
     return this.#store
-      .all<{ branch: string }>(
+      .readAll(
+        rowOf({ branch: sqlText }),
         `SELECT DISTINCT COALESCE(branch, allocated_branch) AS branch FROM task_workspace
        WHERE task_id <> ? AND (branch IS NOT NULL OR allocated_branch IS NOT NULL) AND directory_id IN (
          SELECT ? UNION
@@ -743,14 +790,17 @@ export class TaskStore {
   /** Every task's workspaces, in their order, from one read. */
   #workspacesByTask(): Map<string, TaskWorkspaceRecord[]> {
     const out = new Map<string, TaskWorkspaceRecord[]>();
-    for (const row of this.#store.all<Row>(
+    for (const row of this.#store.all(
       "SELECT task_id, directory_id, path, branch, allocated_branch, branch_changed, base_ref, base_commit, base_sync FROM task_workspace ORDER BY task_id, position",
     )) {
       const taskId = row.task_id as string;
       const one = this.#workspaceRow(taskId, row);
       const known = out.get(taskId);
-      if (known === undefined) out.set(taskId, [one]);
-      else known.push(one);
+      if (known === undefined) {
+        out.set(taskId, [one]);
+      } else {
+        known.push(one);
+      }
     }
     return out;
   }
@@ -758,7 +808,7 @@ export class TaskStore {
   /** One task's workspaces, in their order. */
   #workspacesOf(taskId: string): TaskWorkspaceRecord[] {
     return this.#store
-      .all<Row>(
+      .all(
         "SELECT directory_id, path, branch, allocated_branch, branch_changed, base_ref, base_commit, base_sync FROM task_workspace WHERE task_id = ? ORDER BY position",
         taskId,
       )
@@ -769,11 +819,11 @@ export class TaskStore {
     const directoryId = row.directory_id as string;
     const baseRef = (row.base_ref as string | null) ?? null;
     const baseCommit = (row.base_commit as string | null) ?? null;
-    const baseSync = baseSyncOf(row.base_sync, (how) =>
+    const baseSync = baseSyncOf(row.base_sync, (how) => {
       this.#unreadableOf(`ws:${taskId}:${directoryId}`)(
         `the base sync record of task ${taskId}'s workspace ${directoryId} (${how})`,
-      ),
-    );
+      );
+    });
     return {
       directoryId,
       path: (row.path as string | null) ?? null,
@@ -799,7 +849,9 @@ export class TaskStore {
     actor: TaskActor,
   ): TaskRecord | undefined {
     const before = this.get(id);
-    if (before === undefined) return undefined;
+    if (before === undefined) {
+      return undefined;
+    }
     const next = {
       title: changes.title ?? before.title,
       description: changes.description ?? before.description,
@@ -815,20 +867,22 @@ export class TaskStore {
       pinned: false,
     };
     const entries: [TaskActivityKind, Record<string, unknown>][] = [];
-    if (next.title !== before.title)
+    if (next.title !== before.title) {
       entries.push([
         "title",
         titleData({ from: before.title, to: next.title }),
       ]);
+    }
     if (
       next.description !== before.description ||
       !sameAttachments(
         next.descriptionAttachments,
         before.descriptionAttachments,
       )
-    )
+    ) {
       entries.push(["description", {}]);
-    if (next.status !== before.status)
+    }
+    if (next.status !== before.status) {
       entries.push([
         "status",
         statusData({
@@ -839,7 +893,8 @@ export class TaskStore {
             : { reason: changes.statusReason }),
         }),
       ]);
-    if (next.conversationId !== before.conversationId)
+    }
+    if (next.conversationId !== before.conversationId) {
       entries.push([
         "conversation",
         conversationData({
@@ -847,6 +902,7 @@ export class TaskStore {
           to: next.conversationId,
         }),
       ]);
+    }
     const willRevive = before.archivedAt != null && entries.length > 0;
     const requestedPinned =
       changes.pinned === undefined ? before.pinned === true : changes.pinned;
@@ -857,7 +913,9 @@ export class TaskStore {
         archivedAt: willRevive ? null : before.archivedAt,
       });
     const pinnedChanged = next.pinned !== (before.pinned === true);
-    if (entries.length === 0 && !pinnedChanged) return before;
+    if (entries.length === 0 && !pinnedChanged) {
+      return before;
+    }
     const preserveUpdatedAt =
       entries.length === 0 ||
       (entries.length === 1 &&
@@ -895,7 +953,9 @@ export class TaskStore {
     actor: TaskActor,
     detail: ActivityDetail = {},
   ): TaskActivityView | undefined {
-    if (this.get(taskId) === undefined) return undefined;
+    if (this.get(taskId) === undefined) {
+      return undefined;
+    }
     return this.#store.transaction(() => {
       this.#store.run(
         "UPDATE task SET updated_at = ? WHERE id = ?",
@@ -911,7 +971,8 @@ export class TaskStore {
   /** Every edge, oldest first: the graph is read whole, since a rule can reach across it. */
   dependencies(): DependencyRecord[] {
     return this.#store
-      .all<DependencyRow>(
+      .readAll(
+        readDependencyRow,
         "SELECT * FROM task_dependency ORDER BY created_at, rowid",
       )
       .map(dependencyOf);
@@ -926,7 +987,8 @@ export class TaskStore {
     dependsOnId: string,
     requireDone: boolean,
   ): DependencyRecord | undefined {
-    const before = this.#store.get<DependencyRow>(
+    const before = this.#store.readOne(
+      readDependencyRow,
       "SELECT * FROM task_dependency WHERE task_id = ? AND depends_on_id = ?",
       taskId,
       dependsOnId,
@@ -1011,7 +1073,8 @@ export class TaskStore {
     branch: string | null = previous.branch,
   ): boolean {
     return this.#store.transaction(() => {
-      const position = this.#store.value<number>(
+      const position = this.#store.readValue(
+        sqlNumber,
         `UPDATE task_workspace
             SET path = NULL, branch_changed = branch_changed OR (branch IS NOT ?), branch = ?
           WHERE task_id = ? AND directory_id = ? AND path = ? AND branch IS ?
@@ -1036,13 +1099,19 @@ export class TaskStore {
   }
 
   /**
-   * Whether anything is a subtask of this one: a task done because its subtasks are waits for its
-   * archive before its worktree goes (`tasks/cleanup.ts`).
+   * Whether anything is a regular subtask of this one: a task done because its subtasks are waits
+   * for its archive before its worktree goes (`tasks/cleanup.ts`). Excludes system-managed Bug
+   * Review subtasks, which share the parent's worktree rather than owning work of their own.
    */
   hasChildren(taskId: string): boolean {
     return (
-      this.#store.get<Row>(
-        "SELECT 1 AS one FROM task WHERE parent_id = ? LIMIT 1",
+      this.#store.get(
+        `SELECT 1 AS one FROM task t
+          WHERE t.parent_id = ?
+            AND NOT EXISTS (
+              SELECT 1 FROM task_bug_review b WHERE b.review_task_id = t.id
+            )
+          LIMIT 1`,
         taskId,
       ) !== undefined
     );
@@ -1056,7 +1125,8 @@ export class TaskStore {
   withWorktrees(): TaskRecord[] {
     const workspaces = this.#workspacesByTask();
     return this.#store
-      .all<TaskRow>(
+      .readAll(
+        readTaskRow,
         `${SELECT_TASK} WHERE (t.status IN (${FINISHED_SQL}) OR t.archived_at IS NOT NULL)
            AND EXISTS (SELECT 1 FROM task_workspace w WHERE w.task_id = t.id AND w.path IS NOT NULL)`,
       )
@@ -1067,7 +1137,8 @@ export class TaskStore {
 
   /** The newest `status` entry of a task: who moved it last, and why. */
   lastStatusEntry(taskId: string): TaskActivityView | undefined {
-    const row = this.#store.get<ActivityRow>(
+    const row = this.#store.readOne(
+      readActivityRow,
       `SELECT * FROM task_activity WHERE task_id = ? AND kind = 'status'
         ORDER BY rowid DESC LIMIT 1`,
       taskId,
@@ -1133,7 +1204,8 @@ export class TaskStore {
   lastActivity(): Map<string, number> {
     return new Map(
       this.#store
-        .all<{ task_id: string; at: number }>(
+        .readAll(
+          rowOf({ task_id: sqlText, at: sqlNumber }),
           "SELECT task_id, MAX(created_at) AS at FROM task_activity GROUP BY task_id",
         )
         .map((row) => [row.task_id, Number(row.at)]),
@@ -1152,14 +1224,20 @@ export class TaskStore {
     kind: TaskActivityKind,
     runId: string | undefined,
   ): void {
-    if (ARCHIVE_KINDS.includes(kind)) return;
-    const row = this.#store.get<{ archived_at: number | null }>(
+    if (ARCHIVE_KINDS.includes(kind)) {
+      return;
+    }
+    const row = this.#store.readOne(
+      rowOf({ archived_at: sqlNullableNumber }),
       "SELECT archived_at FROM task WHERE id = ?",
       taskId,
     );
-    if (row?.archived_at === null || row?.archived_at === undefined) return;
+    if (row?.archived_at === null || row?.archived_at === undefined) {
+      return;
+    }
     if (runId !== undefined && RUN_ENDS.includes(kind)) {
-      const archived = this.#store.get<{ data: string }>(
+      const archived = this.#store.readOne(
+        rowOf({ data: sqlText }),
         `SELECT data FROM task_activity WHERE task_id = ? AND kind = 'archived'
           ORDER BY rowid DESC LIMIT 1`,
         taskId,
@@ -1167,7 +1245,9 @@ export class TaskStore {
       const stopped = (
         JSON.parse(archived?.data ?? "{}") as { stoppedRuns?: unknown }
       ).stoppedRuns;
-      if (Array.isArray(stopped) && stopped.includes(runId)) return;
+      if (Array.isArray(stopped) && stopped.includes(runId)) {
+        return;
+      }
     }
     this.#store.run(
       "UPDATE task SET archived_at = NULL, archived_by = NULL, pinned = 0 WHERE id = ?",
@@ -1195,7 +1275,8 @@ export class TaskStore {
     messageId: string | null;
   }[] {
     return this.#store
-      .all<JoinedActivityRow>(
+      .readAll(
+        readJoinedActivityRow,
         `SELECT a.id, a.task_id, a.run_id, a.kind, a.actor, a.actor_agent, a.created_at,
           a.message_id, COALESCE(m.text, a.body) AS body,
           a.data AS activity_data, m.data AS message_data
@@ -1244,7 +1325,8 @@ export class TaskStore {
 
   /** started_at marks preparation. Only run_started records when execution began. */
   runStarts(taskId: string): Record<string, number> {
-    const starts = this.#store.all<{ run_id: string; created_at: number }>(
+    const starts = this.#store.readAll(
+      rowOf({ run_id: sqlText, created_at: sqlNumber }),
       `SELECT run_id, created_at FROM task_activity
        WHERE task_id = ? AND kind = 'run_started' AND run_id IS NOT NULL ORDER BY rowid`,
       taskId,
@@ -1269,7 +1351,8 @@ export class TaskStore {
     const move = rows.findLast(({ view }) => view.kind === "status");
     if (move !== undefined && move.messageId !== null) {
       move.view.body =
-        this.#store.value<string>(
+        this.#store.readValue(
+          sqlText,
           "SELECT text FROM message WHERE id = ?",
           move.messageId,
         ) ?? null;
@@ -1293,7 +1376,9 @@ export class TaskStore {
     detail: ActivityDetail,
   ): TaskActivityView {
     const id = newId();
-    if (!detail.keepArchived) this.#revive(taskId, kind, detail.runId);
+    if (detail.keepArchived !== true) {
+      this.#revive(taskId, kind, detail.runId);
+    }
     this.#store.run(
       `INSERT INTO task_activity (id, task_id, run_id, kind, actor, actor_agent, body, data, created_at, message_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1308,11 +1393,14 @@ export class TaskStore {
       Date.now(),
       detail.messageId ?? null,
     );
-    return activityOf(
-      this.#store.get<ActivityRow>(
-        "SELECT * FROM task_activity WHERE id = ?",
-        id,
-      )!,
+    const row = this.#store.readOne(
+      readActivityRow,
+      "SELECT * FROM task_activity WHERE id = ?",
+      id,
     );
+    if (!row) {
+      throw new Error("Missing activity after insert");
+    }
+    return activityOf(row);
   }
 }

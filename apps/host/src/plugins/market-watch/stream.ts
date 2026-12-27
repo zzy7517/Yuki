@@ -120,9 +120,13 @@ export class MarketStream {
         return;
       }
       const event = tickerEvent(data);
-      if (!event) return;
+      if (!event) {
+        return;
+      }
       const sub = this.#subscriptions.get(event.quote.symbol);
-      if (!sub || event.updatedAt <= sub.updatedAt) return;
+      if (!sub || event.updatedAt <= sub.updatedAt) {
+        return;
+      }
       sub.activity = seconds;
       sub.updatedAt = event.updatedAt;
       sub.pending = event;
@@ -158,9 +162,13 @@ export class MarketStream {
         this.#retryQuiet(socket, seconds);
       }
       for (const sub of this.#subscriptions.values()) {
-        if (!sub.pending) continue;
+        if (!sub.pending) {
+          continue;
+        }
         for (const { peer, symbols } of this.#watchers.values()) {
-          if (symbols.has(sub.symbol)) peer.emit("quote", sub.pending);
+          if (symbols.has(sub.symbol)) {
+            peer.emit("quote", sub.pending);
+          }
         }
         sub.pending = undefined;
       }
@@ -173,7 +181,9 @@ export class MarketStream {
     const oldest = [...this.#subscriptions.values()].sort(
       (a, b) => a.activity - b.activity || a.updatedAt - b.updatedAt,
     )[0];
-    if (!oldest || seconds - oldest.activity < retrySeconds) return;
+    if (!oldest || seconds - oldest.activity < retrySeconds) {
+      return;
+    }
     send(socket, "subscribe", [oldest.symbol]);
     oldest.activity = seconds;
   }

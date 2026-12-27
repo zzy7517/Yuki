@@ -1,5 +1,3 @@
-import type { BoardTaskStatus, InboxItemView } from "@yuki/client-contracts";
-import { signal, View } from "nsh";
 import {
   Button,
   SmoothScroll,
@@ -8,12 +6,19 @@ import {
   Icon,
   Label,
   row,
-} from "../components";
+  hoverFade,
+  StatusDot,
+  icon,
+  radius,
+  space,
+  weight,
+  DisclosureMark,
+} from "../ui";
+import type { BoardTaskStatus, InboxItemView } from "@yuki/client-contracts";
+import { signal, View, type JSX } from "nsh";
+
 import { AgentFace } from "../components/agent-face";
-import { hoverFade } from "../components/motion";
-import { StatusDot } from "../components/status-dot";
-import { icon, radius, space, weight } from "../components/tokens";
-import { DisclosureMark } from "../ui/disclosure";
+
 import { uiText, useText } from "../i18n";
 import { TaskGlyph } from "../components/task-marks";
 import { openInboxRow, inboxTaskId } from "../services/inbox-trail";
@@ -29,6 +34,10 @@ const previewCount = 2;
 const rowHeight = space[40];
 /** The section's header, and the row of "show more" under its rows. */
 const headerHeight = space[32];
+
+const now = (): number => Date.now();
+
+const folded = (): boolean => inboxSectionFolded();
 
 /**
  * The inbox section in the expanded desktop sidebar: the rows of the inbox's open list. A row
@@ -49,41 +58,46 @@ export function InboxSection(props: {
   onLocate?: (id: string) => void;
   onOpenTask: (id: string) => void;
   onConversation: (id: string) => void;
-}) {
-  const titleHeight = () => props.height ?? headerHeight;
+}): JSX.Element {
+  const titleHeight = (): number => props.height ?? headerHeight;
   const host = useHost();
   const c = colors();
   const text = useText();
   const expanded = signal(false);
   const load = useLoadState({ targets: () => ["inbox"] });
-  const items = () => host.list<InboxItemView>("inbox", "items");
-  const now = () => Date.now();
+  const items = (): InboxItemView[] =>
+    host.list<InboxItemView>("inbox", "items");
   /** The rows of the open list, newest first. The count beside the title is of these. */
-  const rows = () => selectOpenRows(items(), now());
-  const unread = () => rows().filter((item) => item.unread).length;
+  const rows = (): InboxItemView[] => selectOpenRows(items(), now());
+  const unread = (): number => rows().filter((item) => item.unread).length;
   const label = (item: InboxItemView): string => {
-    const title = item.report ? item.detail : item.title;
+    const title = item.report === true ? item.detail : item.title;
     return item.number === null ? title : `#${item.number} ${title}`;
   };
-  const visible = () => {
+  const visible = (): InboxItemView[] => {
     const all = rows();
-    if (expanded() || all.length <= previewCount) return all;
+    if (expanded() || all.length <= previewCount) {
+      return all;
+    }
     const head = all.slice(0, previewCount);
     // The task being looked at stays in view when new rows push it past the count.
     const current = all.find((item) => inboxTaskId(item) === props.taskId);
-    if (current && !head.some((item) => item.id === current.id))
+    if (current && !head.some((item) => item.id === current.id)) {
       return [...head.slice(0, previewCount - 1), current];
+    }
     return head;
   };
-  const hidden = () => rows().length - visible().length;
-  const folded = () => inboxSectionFolded();
+  const hidden = (): number => rows().length - visible().length;
 
-  function openRow(item: InboxItemView) {
-    if (item.conversationId) props.onLocate?.(item.conversationId);
-    if (item.unread && !item.archived)
+  function openRow(item: InboxItemView): void {
+    if (item.conversationId !== null && item.conversationId !== "") {
+      props.onLocate?.(item.conversationId);
+    }
+    if (item.unread && !item.archived) {
       void host
         .call("inbox", "markRead", { ids: [item.id], unread: false })
         .catch(() => {});
+    }
     openInboxRow(item, rows(), props.onOpenTask, props.onConversation);
   }
 
@@ -113,7 +127,9 @@ export function InboxSection(props: {
           role="button"
           accessibilityLabel={text("pending")}
           accessibilityState={{ expanded: !folded() }}
-          onPress={() => inboxSectionFolded.set(!folded())}
+          onPress={() => {
+            inboxSectionFolded.set(!folded());
+          }}
           hoverStyle={{
             backgroundColor: props.selected ? c().selected : c().selectedSoft,
           }}
@@ -153,7 +169,9 @@ export function InboxSection(props: {
           accessibilityLabel={uiText(folded() ? "inboxExpand" : "inboxFold")}
           accessibilityState={{ expanded: !folded() }}
           focusVisibleStyle={focusRing(c())}
-          onPress={() => inboxSectionFolded.set(!folded())}
+          onPress={() => {
+            inboxSectionFolded.set(!folded());
+          }}
           style={{
             width: icon.lg,
             height: icon.lg,
@@ -188,7 +206,7 @@ export function InboxSection(props: {
               <SmoothScroll style={{ flexShrink: 1, minHeight: rowHeight }}>
                 <Each of={visible()} key={(item) => item.id}>
                   {(item) => {
-                    const current = () =>
+                    const current = (): boolean =>
                       props.taskId !== "" &&
                       inboxTaskId(item()) === props.taskId;
                     return (
@@ -196,7 +214,9 @@ export function InboxSection(props: {
                         role="button"
                         accessibilityLabel={label(item())}
                         accessibilityState={{ selected: current() }}
-                        onPress={() => openRow(item())}
+                        onPress={() => {
+                          openRow(item());
+                        }}
                         hoverStyle={{
                           backgroundColor: current()
                             ? c().selected
@@ -246,7 +266,7 @@ export function InboxSection(props: {
                           <If
                             when={
                               item().kind !== "schedule" &&
-                              !item().status &&
+                              (item().status ?? "") === "" &&
                               item().actorAgentId
                             }
                           >
@@ -288,7 +308,9 @@ export function InboxSection(props: {
                       ? uiText("inboxShowLess")
                       : uiText("inboxShowMore", { count: hidden() })
                   }
-                  onPress={() => expanded.set(!expanded())}
+                  onPress={() => {
+                    expanded.set(!expanded());
+                  }}
                 />
               </If>
             </If>
@@ -320,7 +342,10 @@ export function InboxSection(props: {
   );
 }
 
-function InboxAction(props: { label: string; onPress: () => void }) {
+function InboxAction(props: {
+  label: string;
+  onPress: () => void;
+}): JSX.Element {
   return (
     <Button
       label={props.label}

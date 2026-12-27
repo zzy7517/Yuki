@@ -1,8 +1,8 @@
 import type { JSX } from "nsh";
-import { grow, SmoothScroll } from "../../components";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { SettingCell, SettingGroup } from "../../ui";
+import { SettingCell, SettingGroup, grow, SmoothScroll } from "../../ui";
 import { LayerPanel } from "./layerfs-panel";
 import { SettingsPageContainer } from "./layout";
 import type { useSettingsOverview } from "./overview";
@@ -13,13 +13,12 @@ export function BetaSettings(props: {
   scope: ReturnType<typeof useSettingsOverview>["scope"];
   phone: boolean;
   header?: JSX.Element;
-  onTask: (id: string, returnToPage?: boolean) => void;
   onConversation?: (id: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
 
-  const hasLayerFs = () => host.can("layerfs.status");
-  const hasRustAccel = () => host.can("rustAcceleration.status");
+  const hasLayerFs = (): boolean => host.can("layerfs.status");
+  const hasRustAccel = (): boolean => host.can("rustAcceleration.status");
   return (
     <SmoothScroll style={grow} scrollbar={false} testID="beta-settings-scroll">
       <SettingsPageContainer phone={props.phone}>
@@ -38,7 +37,6 @@ export function BetaSettings(props: {
                         <LayerPanel
                           grouped
                           phone={props.phone}
-                          onTask={(id) => props.onTask(id, true)}
                           onConversation={props.onConversation}
                           machineName={machine().name}
                           machineId={machine().id}

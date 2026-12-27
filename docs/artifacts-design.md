@@ -329,7 +329,7 @@ SSH 远端 Agent ──(MCP tools/call)──▶ apps/remote (mcp.write + 25s ho
 当远端 Agent 在 worktree 中生成了截图（`.png`）、浏览器验证图、大 SVG、编译出的 HTML 报告或 `.csv`/`.pdf` 时，不要求模型把几 MB 二进制 Base64 塞进 LLM 上下文，而是传 `source_path`（相对于工作区根目录，或任务工作区内路径）：
 
 1. **远端安全校验与分片拉取（新增 `apps/remote` RPC：`artifact.pullChunk`）**：
-   - 在 `apps/remote` 三处协同注册：[`apps/remote/src/protocol.ts`](../apps/remote/src/protocol.ts)（`Methods` 类型定义）、[`apps/remote/src/daemon/daemon.ts`](../apps/remote/src/daemon/daemon.ts)（`handling` 分发注册，自动反映到 `hello.capabilities = Object.keys(handling)`）与 [`apps/remote/src/daemon/services.ts`](../apps/remote/src/daemon/services.ts)（实现 `artifact.pullChunk({ root, path, offset, limit, expectedStat? })`）；
+   - 在 `apps/remote` 三处协同注册：[`packages/remote-protocol/src/index.ts`](../packages/remote-protocol/src/index.ts)（`Methods` 类型定义）、[`apps/remote/src/daemon/daemon.ts`](../apps/remote/src/daemon/daemon.ts)（`handling` 分发注册，自动反映到 `hello.capabilities = Object.keys(handling)`）与 [`apps/remote/src/daemon/services.ts`](../apps/remote/src/daemon/services.ts)（实现 `artifact.pullChunk({ root, path, offset, limit, expectedStat? })`）；
    - **路径防逃逸**（借鉴 `packages/reposcan/src/workspace-file.ts` 与 `open-artifacts`）：
      - 复用 `validWorkspacePath` 检查（或当允许任务临时输出目录时先做 `realpath` 前缀白名单校验，严禁越界读 `/etc/passwd` 或 `~/.ssh/`）；
      - 逐段 `lstat` 拒绝符号链接，打开文件携带 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`；
@@ -562,7 +562,7 @@ SSH 远端 Agent ──(MCP tools/call)──▶ apps/remote (mcp.write + 25s ho
 
 ### 4.2 对话流 Artifact 卡片形态（`ArtifactCard`）
 
-位置：[`apps/client/src/pages/chat/message.tsx`](../apps/client/src/pages/chat/message.tsx)（与 `Widget` 渲染位置并列，读取 `message.data.artifacts` 渲染）。
+位置：[`apps/client/src/pages/chat/message/outputs.tsx`](../apps/client/src/pages/chat/message/outputs.tsx)（与 `Widget` 渲染位置并列，读取 `message.data.artifacts` 渲染）。
 
 - **视觉结构与 `DESIGN.md` / `lint:client` 硬约束**：
   - 复用 `ui/surface.tsx` `Card`（注意避免 `Card` 嵌套 `Card`，对话气泡外独立成行渲染）、[`ui/icons.ts`](../apps/client/src/ui/icons.ts) 已内置的 `"artifact"` 线性图标、`ui/badge.tsx` `Badge`、`ui/button.tsx` `Button`（一律使用 `ghost` 或 `plain`，**绝不用 `primary`**，遵守每屏唯一主按钮规矩）、`ui/text.tsx` `Label`；

@@ -1,3 +1,5 @@
+import { isRecord, isList, parseJson } from "@yuki/json";
+
 const MAX_FILE_PATH_CHARS = 1024;
 const TOOL_FILE_PATH_KEYS = [
   "file_path",
@@ -16,12 +18,14 @@ const TOOL_ERROR_TEXT_PATTERN =
   /^(?:Error:|Command failed\b|Exit code [1-9]\d*\b|Process exited with code [1-9]\d*\b)|\b(?:Command|Process) exited with (?:exit )?code[:\s]+[1-9]\d*\b/iu;
 
 export function normalizeFilePath(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
+  if (typeof raw !== "string") {
+    return null;
+  }
   let value = raw.trim();
   if (!value || value.length > MAX_FILE_PATH_CHARS || /[\r\n\0]/u.test(value)) {
     return null;
   }
-  value = value.replace(/\\/gu, "/").replace(/\/{2,}/gu, "/");
+  value = value.replaceAll("\\", "/").replaceAll(/\/{2,}/gu, "/");
   while (value.startsWith("./") && value.length > 2) {
     value = value.slice(2);
   }
@@ -35,38 +39,34 @@ function extractToolFilePath(args: unknown): string | null {
   let obj: Record<string, unknown> | null = null;
   if (typeof args === "string") {
     try {
-      const parsed: unknown = JSON.parse(args);
-      if (
-        typeof parsed === "object" &&
-        parsed !== null &&
-        !Array.isArray(parsed)
-      ) {
-        obj = parsed as Record<string, unknown>;
+      const parsed: unknown = parseJson(args);
+      if (isRecord(parsed)) {
+        obj = parsed;
       }
     } catch {
       const patchMatch = PATCH_FILE_PATTERN.exec(args);
-      if (patchMatch?.[1]) {
+      if (patchMatch?.[1] !== undefined && patchMatch[1] !== "") {
         return normalizeFilePath(patchMatch[1]);
       }
       return null;
     }
-  } else if (
-    typeof args === "object" &&
-    args !== null &&
-    !Array.isArray(args)
-  ) {
-    obj = args as Record<string, unknown>;
+  } else if (isRecord(args)) {
+    obj = args;
   }
-  if (!obj) return null;
+  if (!obj) {
+    return null;
+  }
   for (const key of TOOL_FILE_PATH_KEYS) {
     const normalized = normalizeFilePath(obj[key]);
-    if (normalized) return normalized;
+    if (normalized !== null && normalized !== "") {
+      return normalized;
+    }
   }
   for (const patchKey of ["patch", "input"] as const) {
     const patchText = obj[patchKey];
     if (typeof patchText === "string") {
       const patchMatch = PATCH_FILE_PATTERN.exec(patchText);
-      if (patchMatch?.[1]) {
+      if (patchMatch?.[1] !== undefined && patchMatch[1] !== "") {
         return normalizeFilePath(patchMatch[1]);
       }
     }
@@ -97,12 +97,14 @@ export function extractSessionEntryEvents(rawJson: string): {
 }[] {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawJson);
+    parsed = parseJson(rawJson);
   } catch {
     return [];
   }
-  if (typeof parsed !== "object" || parsed === null) return [];
-  const msg = parsed as Record<string, unknown>;
+  if (!isRecord(parsed)) {
+    return [];
+  }
+  const msg = parsed;
   const role = msg.role;
   const out: {
     role: "assistant" | "tool";
@@ -113,14 +115,18 @@ export function extractSessionEntryEvents(rawJson: string): {
     content: string;
   }[] = [];
 
-  if (role === "assistant" && Array.isArray(msg.content)) {
+  if (role === "assistant" && isList(msg.content)) {
     const textParts: string[] = [];
     for (const part of msg.content) {
-      if (typeof part !== "object" || part === null) continue;
-      const item = part as Record<string, unknown>;
+      if (!isRecord(part)) {
+        continue;
+      }
+      const item = part;
       if (item.type === "text" && typeof item.text === "string") {
         const trimmed = item.text.trim();
-        if (trimmed) textParts.push(trimmed);
+        if (trimmed) {
+          textParts.push(trimmed);
+        }
       } else if (item.type === "toolCall" && typeof item.name === "string") {
         const args =
           item.arguments !== undefined
@@ -152,13 +158,17 @@ export function extractSessionEntryEvents(rawJson: string): {
     const toolName =
       typeof msg.toolName === "string" ? msg.toolName : "tool_result";
     const parts: string[] = [];
-    if (Array.isArray(msg.content)) {
+    if (isList(msg.content)) {
       for (const part of msg.content) {
-        if (typeof part !== "object" || part === null) continue;
-        const item = part as Record<string, unknown>;
-        if (item.type === "text" && typeof item.text === "string") {
-          const trimmed = item.text.trim();
-          if (trimmed) parts.push(trimmed);
+        if (!isRecord(part)) {
+          continue;
+        }
+        if (part.type !== "text" || typeof part.text !== "string") {
+          continue;
+        }
+        const trimmed = part.text.trim();
+        if (trimmed !== "") {
+          parts.push(trimmed);
         }
       }
     }

@@ -18,7 +18,10 @@ export class Writer {
     socket.on("drain", () => {
       this.#waiting = false;
       this.#flush();
-      for (const listener of [...this.onWritable]) listener();
+      const listeners = [...this.onWritable];
+      for (const listener of listeners) {
+        listener();
+      }
     });
     socket.on("close", () => {
       this.#ended = true;
@@ -37,7 +40,9 @@ export class Writer {
   }
 
   #flush(): void {
-    if (this.#waiting || this.#ended) return;
+    if (this.#waiting || this.#ended) {
+      return;
+    }
     while (this.#queue.length > 0) {
       const frame = this.#queue.shift() as Buffer;
       this.#queued -= frame.length;
@@ -52,7 +57,9 @@ export class Writer {
 
   /** Write one frame; true when the socket took it and can take the next at once. */
   write(frame: Buffer): boolean {
-    if (this.#ended) return false;
+    if (this.#ended) {
+      return false;
+    }
     if (this.#waiting || this.#queue.length > 0) {
       this.#queue.push(frame);
       this.#queued += frame.length;

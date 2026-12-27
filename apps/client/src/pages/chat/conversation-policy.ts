@@ -46,36 +46,34 @@ export function conversationCapabilities(input: {
   const legacyGroup = (!access || temp) && input.kind === "group";
   const snapshot = access?.kind === "snapshot";
   const compose =
-    !input.readOnly &&
+    input.readOnly !== true &&
     (!access ||
       (temp && !archived) ||
       (access.kind === "task" && access.writable && members > 0 && !archived));
   const writable = compose && !archived && members > 0;
   const rewrite =
-    !input.readOnly &&
+    input.readOnly !== true &&
     (given
       ? (!access || temp) && given.edit
-      : (!access || temp) && !input.direct);
-  const resetScope: ChatAbilities["reset"] = temp
+      : (!access || temp) && input.direct !== true);
+  // A legacy ordinary group can reset its context, except in Captain's chat.
+  const legacyReset = legacyGroup && captain !== true ? "chat" : "none";
+  const resetScope: ChatAbilities["reset"] = access
     ? "none"
-    : given
-      ? !access
-        ? given.reset
-        : "none"
-      : // legacy: clearing the context belongs to an ordinary chat that is not Captain's.
-        legacyGroup && !captain
-        ? "chat"
-        : "none";
+    : (given?.reset ?? legacyReset);
   return {
     /** Other agents can be addressed in this chat (and so several may answer). */
     group: given
       ? !access && given.address
-      : !access && !input.direct && legacyGroup,
+      : !access && input.direct !== true && legacyGroup,
     panel: !access,
     chooseAgent: given
-      ? (!access || temp) && !input.readOnly && given.switchAgent
+      ? (!access || temp) && input.readOnly !== true && given.switchAgent
       : // legacy
-        (!access || temp) && !input.direct && !captain && members === 1,
+        (!access || temp) &&
+        input.direct !== true &&
+        captain !== true &&
+        members === 1,
     history: !snapshot,
     compose,
     writable,
@@ -83,21 +81,21 @@ export function conversationCapabilities(input: {
     edit: rewrite && connected && !archived,
     reset:
       !temp &&
-      !input.readOnly &&
+      input.readOnly !== true &&
       (given
         ? !access && resetScope !== "none" && input.reset
-        : !input.direct && resetScope === "chat" && input.reset),
+        : input.direct !== true && resetScope === "chat" && input.reset),
     /** What clearing the context reaches: this chat, or every chat its agent shares it with. */
     resetScope,
     commands:
-      !input.readOnly &&
+      input.readOnly !== true &&
       (given
         ? (!access || temp) && !archived && given.slash
         : // legacy
-          !input.direct &&
+          input.direct !== true &&
           legacyGroup &&
           members === 1 &&
-          !captain &&
+          captain !== true &&
           !archived &&
           input.reset),
     retry:
@@ -110,7 +108,7 @@ export function conversationCapabilities(input: {
               ? "rewind"
               : "none"
           : // legacy
-            members === 1 && !captain && input.retry
+            members === 1 && captain !== true && input.retry
             ? "turn"
             : rewrite
               ? "rewind"
@@ -141,8 +139,9 @@ export function retryAction(
     reply.author !== "agent" ||
     reply.data.event === "task_result" ||
     reply.conversationId !== conversationId
-  )
+  ) {
     return;
+  }
   const replyMeta = taskMessageMeta(reply.data);
   if (
     capabilities.retry === "turn" &&
@@ -150,8 +149,9 @@ export function retryAction(
       running ||
       (capabilities.task &&
         (replyMeta.taskRunId === null || replyMeta.taskReport)))
-  )
+  ) {
     return;
+  }
   for (const id of [reply.replyToId, reply.rootMessageId]) {
     const source = id && byId.get(id);
     if (
@@ -160,12 +160,15 @@ export function retryAction(
       source.author !== "user" ||
       source.kind !== "message" ||
       source.seq >= reply.seq
-    )
+    ) {
       continue;
-    if (capabilities.retry === "rewind")
+    }
+    if (capabilities.retry === "rewind") {
       return { kind: "rewind", source } as const;
-    if (id === reply.replyToId)
+    }
+    if (id === reply.replyToId) {
       return { kind: "turn", messageId: reply.id } as const;
+    }
   }
 }
 
@@ -214,7 +217,9 @@ export function replyContent(
     .join("\n\n");
   const tail = joined.trim() ? joined : "";
   const text = message.text;
-  if (message.status === "failed") return { steps };
+  if (message.status === "failed") {
+    return { steps };
+  }
   if (taskMessageMeta(message.data).taskReport) {
     const finish = steps.findLastIndex(
       (step) =>
@@ -227,11 +232,14 @@ export function replyContent(
     // The executor may have said the report immediately before submitting it.
     // Only coalesce that adjacent copy, never a note across a steer or other call.
     if (before?.type === "text" && before.text.trim() === summary) {
-      if (tail && tail.trim() !== summary)
+      if (tail && tail.trim() !== summary) {
         return { steps, answer: tail, reportStep: before };
+      }
       steps.splice(finish - 1, 1);
     }
-    if (!tail) return { steps, answer: text };
+    if (!tail) {
+      return { steps, answer: text };
+    }
     // Keep a distinct report at submission, even when the final words are just
     // a short sign-off. Older transcripts may not have a finish_task call.
     if (
@@ -247,7 +255,9 @@ export function replyContent(
     }
     return { steps, answer: tail };
   }
-  if (active || !text) return { steps, answer: tail };
+  if (active || !text) {
+    return { steps, answer: tail };
+  }
   // Some older rows also kept the answer in process. Preserve any other
   // trailing notes, including those left when a tool is missing from activity.
   if (tail && tail.trim() !== text.trim()) {
@@ -266,7 +276,7 @@ export function replyContent(
 export function lastUnreadReply(
   messages: readonly MessageView[],
   readSeq: number,
-) {
+): number | undefined {
   return messages.findLast(
     (message) =>
       message.author === "agent" &&

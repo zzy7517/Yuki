@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, test } from "nsh/test";
 import { faceColor, nameHue, readableHue } from "../src/components/face-color";
 import { palette } from "../src/components/theme";
@@ -30,7 +31,9 @@ const hue = (hex: string) => {
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
   const spread = max - min;
-  if (spread === 0) return 0;
+  if (spread === 0) {
+    return 0;
+  }
   const h =
     max === r
       ? ((g - b) / spread) % 6
@@ -56,7 +59,7 @@ const seeds = [
 test("a name's colour is set by its seed alone, and is a colour", () => {
   for (const seed of seeds) {
     const once = faceColor(seed, light);
-    expect(once).toMatch(/^#[0-9a-f]{6}$/);
+    expect(once).toMatch(/^#[0-9a-f]{6}$/u);
     expect(faceColor(seed, light)).toBe(once);
   }
   // A seed that is the same to a reader is the same to the hash.
@@ -67,16 +70,16 @@ test("a name's colour is set by its seed alone, and is a colour", () => {
 
 test("a name reads on the canvas of either theme", () => {
   for (const seed of seeds) {
-    expect(contrast(faceColor(seed, light)!, light)).toBeGreaterThanOrEqual(
-      4.5,
-    );
-    expect(contrast(faceColor(seed, dark)!, dark)).toBeGreaterThanOrEqual(4.5);
+    const onLight = expectPresent(faceColor(seed, light));
+    const onDark = expectPresent(faceColor(seed, dark));
+    expect(contrast(onLight, light)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(onDark, dark)).toBeGreaterThanOrEqual(4.5);
   }
 });
 
 test("a name keeps the one hue, at whatever lightness reads", () => {
   for (const seed of seeds) {
-    const name = faceColor(seed, light)!;
+    const name = expectPresent(faceColor(seed, light));
     // The walk changes lightness only, so the hue stays, give or take rounding.
     expect(Math.abs(hue(name) - hue(nameHue))).toBeLessThanOrEqual(2);
   }
@@ -94,9 +97,10 @@ test("a hue is walked toward ink on a light canvas and toward white on a dark on
   expect(luminance(channels(readableHue("#0000ff", dark)))).toBeGreaterThan(
     0.2,
   );
-  for (const canvas of [light, dark])
+  for (const canvas of [light, dark]) {
     for (const hue of ["#ff0000", "#00ff00", "#00ffff", "#ff00ff", "#808080"])
       expect(contrast(readableHue(hue, canvas), canvas)).toBeGreaterThanOrEqual(
         4.5,
       );
+  }
 });

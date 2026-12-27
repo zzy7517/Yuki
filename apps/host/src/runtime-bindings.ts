@@ -2,8 +2,8 @@ import type { AgentFields, AgentView } from "@yuki/client-contracts";
 import type { Agents } from "./agents";
 import type { MachineOf } from "./machine-work";
 import type { Settings } from "./settings";
-import { newId } from "./store";
-import { Refusal } from "./wire";
+import { newId } from "@yuki/host-core/store";
+import { Refusal } from "@yuki/host-core/wire";
 
 const key = "runtime.bindings";
 
@@ -26,15 +26,16 @@ export class RuntimeBindings {
     );
   }
 
-  has(id: string) {
+  has(id: string): boolean {
     return this.#ids.has(id);
   }
-  checkEditable(id: string) {
-    if (this.has(id))
+  checkEditable(id: string): void {
+    if (this.has(id)) {
       throw new Refusal(
         "runtime_fixed",
         "Choose another runtime configuration instead.",
       );
+    }
   }
 
   async resolve(input: Partial<AgentFields>): Promise<AgentView> {
@@ -45,10 +46,13 @@ export class RuntimeBindings {
       thinkingLevel = null,
       profileId = null,
     } = input;
-    if (!runtime) throw new Refusal("unknown_runtime", "Choose a runtime.");
-    const profileLabel = profileId
-      ? this.profileLabelOf?.(profileId)
-      : undefined;
+    if (runtime === undefined) {
+      throw new Refusal("unknown_runtime", "Choose a runtime.");
+    }
+    const profileLabel =
+      profileId !== null && profileId !== ""
+        ? this.profileLabelOf?.(profileId)
+        : undefined;
     const base = [
       runtime,
       profileLabel,
@@ -63,8 +67,9 @@ export class RuntimeBindings {
         this.agents.list().map((one) => one.name.toLowerCase()),
       );
       let name = base;
-      for (let n = 2; taken.has(name.toLowerCase()); n++)
+      for (let n = 2; taken.has(name.toLowerCase()); n++) {
         name = base + " · " + n;
+      }
       return { name, runtime, machineId, model, thinkingLevel, profileId };
     };
     // Revalidate installation and connectivity on reuse, too.
@@ -77,7 +82,9 @@ export class RuntimeBindings {
       draft.thinkingLevel,
     ]);
     const pending = this.#pending.get(tuple);
-    if (pending) return pending;
+    if (pending) {
+      return pending;
+    }
     for (const id of this.#ids) {
       const record = this.agents.get(id);
       if (
@@ -87,8 +94,9 @@ export class RuntimeBindings {
         (record.profileId ?? null) === draft.profileId &&
         record.model === draft.model &&
         record.thinkingLevel === draft.thinkingLevel
-      )
+      ) {
         return { ...this.agents.view(record), runtimeOnly: true };
+      }
     }
     const create = async () => {
       const placed = await this.machine(draft.machineId).agentHome(newId());

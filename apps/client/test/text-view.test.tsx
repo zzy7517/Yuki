@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { palette } from "../src/components/theme";
 
@@ -43,9 +44,10 @@ test("controls, headings and both prose paths use their dark reading roles", asy
   });
   const c = palette("dark");
   await app.waitFor("text:Heading");
-  expect(app.spanStyle("text:Reading").color).toBe(c.foreground + "ff");
-  for (const title of ["Heading", "强调", "重点"])
+  expect(app.spanStyle("text:Reading").color).toBe(`${c.foreground}ff`);
+  for (const title of ["Heading", "强调", "重点"]) {
     expect(app.spanStyle(`text:${title}`).color).toBe(c.strongInk + "ff");
+  }
   for (const title of ["一级", "二级", "三级"]) {
     const style = app.spanStyle(`text:${title}`);
     expect([style.fontSize, style.lineHeight]).toEqual([16, 24]);
@@ -53,7 +55,7 @@ test("controls, headings and both prose paths use their dark reading roles", asy
   expect(app.spanStyle("text:Heading").fontSize).toBe(20);
   for (const code of ["inline", "example"]) {
     const style = app.spanStyle(`text:${code}`);
-    expect(style.color).toBe(c.ink + "ff");
+    expect(style.color).toBe(`${c.ink}ff`);
     expect(style.backgroundColor).toBe(c.inlineCode);
     expect(style.fontSize).toBe(13);
   }
@@ -69,7 +71,8 @@ test("chat paragraphs have breathing room without padding single breaks or compa
     locale: "zh-CN",
   });
   await app.waitFor("label:List");
-  const height = (label: string) => app.layout(`label:${label}`)!.height;
+  const height = (label: string) =>
+    expectPresent(app.layout(`label:${label}`)).height;
   expect(height("Lines")).toBe(48);
   expect(height("Paragraphs") - height("Lines")).toBe(12);
   expect(height("Streaming")).toBe(height("Paragraphs"));

@@ -1,4 +1,10 @@
-import type { Stand } from "@yuki/client-contracts/composer-markdown";
+import {
+  type Stand,
+  markdownSource,
+  standText,
+  TOKEN_BASE,
+  TOKEN_END,
+} from "@yuki/client-contracts/composer-markdown";
 import type {
   MarkdownExtension,
   TextViewBlock,
@@ -8,12 +14,6 @@ import type {
 } from "nsh/base";
 import type { StoredText } from "./markdown";
 import { DOC_NODES } from "@yuki/client-contracts/composer-doc";
-import {
-  markdownSource,
-  standText,
-  TOKEN_BASE,
-  TOKEN_END,
-} from "@yuki/client-contracts/composer-markdown";
 
 // Text as kept, ready for nsh's TextView. The kept Markdown is read as the editor reads it
 // (`markdownToDoc`), so what is shown is what was written:
@@ -39,18 +39,18 @@ export interface ShownText extends StoredText {
 }
 
 /** The marks of the kinds of block, in the private use plane (one each, as the kinds are named). */
-const KIND_BASE = 0xf0000;
+const KIND_BASE = 983_040; // U+F0000, start of Supplementary Private Use Area-A.
 const kinds = new Map<string, string>();
 function markOf(kind: string): string {
   let mark = kinds.get(kind);
-  if (!mark) {
+  if (mark === undefined || mark === "") {
     mark = String.fromCodePoint(KIND_BASE + 1 + kinds.size);
     kinds.set(kind, mark);
   }
   return mark;
 }
 
-const TOKENS = `[${String.fromCharCode(TOKEN_BASE)}-${String.fromCharCode(TOKEN_END)}]`;
+const TOKENS = `[${String.fromCodePoint(TOKEN_BASE)}-${String.fromCodePoint(TOKEN_END)}]`;
 
 const standIns = new WeakSet<MarkdownExtension>();
 
@@ -79,7 +79,9 @@ export function neededExtensions(
 const PRIVATE_USE = /[\uE000-\uF8FF\u{F0000}-\u{FFFFD}]/u;
 
 const standAt = (token: string | undefined, stands: readonly Stand[]) =>
-  token ? stands[token.charCodeAt(0) - TOKEN_BASE] : undefined;
+  token !== undefined && token !== ""
+    ? stands[(token.codePointAt(0) ?? 0) - TOKEN_BASE]
+    : undefined;
 
 /** `text` as the Markdown the view reads, and what its blocks stand for. */
 export function viewSource(text: ShownText): {
@@ -88,30 +90,37 @@ export function viewSource(text: ShownText): {
 } {
   // Most texts have nothing to stand in for: pass raw Markdown straight through to nsh TextView.
   if (
-    !text.files?.length &&
-    !text.blocks?.length &&
-    !(text.mentions?.length && text.text.includes("@")) &&
+    (text.files?.length ?? 0) === 0 &&
+    (text.blocks?.length ?? 0) === 0 &&
+    ((text.mentions?.length ?? 0) === 0 || !text.text.includes("@")) &&
     !PRIVATE_USE.test(text.text)
-  )
+  ) {
     return { markdown: text.text, stands: [] };
+  }
   const { source, stands } = markdownSource(text);
   const tokens: string[] = [];
   for (const file of text.files ?? []) {
-    if (TOKEN_BASE + stands.length > TOKEN_END) break;
+    if (TOKEN_BASE + stands.length > TOKEN_END) {
+      break;
+    }
     stands.push({ type: DOC_NODES.file, attrs: { ...file } });
-    tokens.push(String.fromCharCode(TOKEN_BASE + stands.length - 1));
+    tokens.push(String.fromCodePoint(TOKEN_BASE + stands.length - 1));
   }
   let markdown = "";
   for (const char of source +
-    (tokens.length ? `\n\n${tokens.join(" ")}` : "")) {
-    const code = char.charCodeAt(0);
+    (tokens.length > 0 ? `\n\n${tokens.join(" ")}` : "")) {
+    const code = char.codePointAt(0) ?? 0;
     const stand =
       char.length === 1 && code >= TOKEN_BASE && code <= TOKEN_END
-        ? stands[code - TOKEN_BASE]
+        ? stands.at(code - TOKEN_BASE)
         : undefined;
-    if (!stand) markdown += char;
-    else if (stand.type === DOC_NODES.text) markdown += stand.text ?? "";
-    else markdown += markOf(stand.type) + char;
+    if (!stand) {
+      markdown += char;
+    } else if (stand.type === DOC_NODES.text) {
+      markdown += stand.text ?? "";
+    } else {
+      markdown += markOf(stand.type) + char;
+    }
   }
   return { markdown, stands };
 }
@@ -177,18 +186,23 @@ function inline(
       default:
         next = node;
     }
-    if (next) out.push(next);
+    if (next) {
+      out.push(next);
+    }
   }
   return out;
 }
 
 /** Where the parser could read a block's stand-in as code: the view cannot read such Markdown
  * itself (`viewDocument` puts them right). */
-const CODE_LIKE = /`|~~~|\]\(|<|(?:^|\n)(?: {4}|\t)/;
+const CODE_LIKE = /`|~~~|\]\(|<|(?:^|\n)(?: {4}|\t)/u;
 
 /** Whether the view can read `markdown` itself, its blocks' custom nodes taken back one by one
  * as they are drawn (`standNode`): no block where code is. */
-export function readsDirectly(markdown: string, stands: readonly Stand[]) {
+export function readsDirectly(
+  markdown: string,
+  stands: readonly Stand[],
+): boolean {
   return (
     !stands.some((stand) => stand.type !== DOC_NODES.text) ||
     !CODE_LIKE.test(markdown)
@@ -210,16 +224,18 @@ function custom(
   stands: readonly Stand[],
 ): TextViewInline {
   const stand = standAt(node.attributes?.["1"], stands);
-  if (!stand || stand.type !== node.name)
+  if (!stand || stand.type !== node.name) {
     return {
       type: "custom",
       ...node,
       ...(node.content ? { content: inline(node.content, stands) } : {}),
       ...(node.children ? { children: blocks(node.children, stands) } : {}),
     };
+  }
   const attributes: Record<string, string> = {};
-  for (const [key, value] of Object.entries(stand.attrs ?? {}))
+  for (const [key, value] of Object.entries(stand.attrs ?? {})) {
     attributes[key] = String(value);
+  }
   return {
     type: "custom",
     name: node.name,
@@ -251,8 +267,12 @@ function blocks(
         return {
           ...node,
           code: plain(node.code, stands),
-          ...(node.language ? { language: plain(node.language, stands) } : {}),
-          ...(node.meta ? { meta: plain(node.meta, stands) } : {}),
+          ...(node.language !== undefined && node.language !== ""
+            ? { language: plain(node.language, stands) }
+            : {}),
+          ...(node.meta !== undefined && node.meta !== ""
+            ? { meta: plain(node.meta, stands) }
+            : {}),
         };
       case "table":
         return {
@@ -302,6 +322,12 @@ export function viewDocument(
   };
 }
 
+const blank = (list: readonly TextViewInline[]): boolean =>
+  list.every(
+    (node) =>
+      node.type === "break" || (node.type === "text" && !node.text.trim()),
+  );
+
 /** A document with each inline node `swap` returns something for put in place of it (nothing: it
  * goes; `undefined`: it stays). A paragraph left with only spaces goes. */
 export function swapInline(
@@ -311,7 +337,9 @@ export function swapInline(
   const nodes = (list: readonly TextViewInline[]): TextViewInline[] =>
     list.flatMap((node) => {
       const swapped = swap(node);
-      if (swapped) return swapped;
+      if (swapped) {
+        return swapped;
+      }
       switch (node.type) {
         case "link":
         case "strong":
@@ -327,11 +355,6 @@ export function swapInline(
           return [node];
       }
     });
-  const blank = (list: readonly TextViewInline[]) =>
-    list.every(
-      (node) =>
-        node.type === "break" || (node.type === "text" && !node.text.trim()),
-    );
   const walk = (list: readonly TextViewBlock[]): TextViewBlock[] =>
     list.flatMap((node): TextViewBlock[] => {
       switch (node.type) {
@@ -392,7 +415,9 @@ export function someInline(
 ): boolean {
   const nodes = (list: readonly TextViewInline[]): boolean =>
     list.some((node) => {
-      if (visit(node)) return true;
+      if (visit(node) === true) {
+        return true;
+      }
       return "content" in node && Array.isArray(node.content)
         ? nodes(node.content)
         : false;

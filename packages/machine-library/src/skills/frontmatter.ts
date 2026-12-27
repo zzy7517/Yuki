@@ -61,15 +61,17 @@ interface Place {
 
 /** The block's lines, with the byte order mark off the first. */
 const linesOf = (text: string): string[] =>
-  text.replace(/^\uFEFF/, "").split(/\r?\n/);
+  text.replace(/^\uFEFF/u, "").split(/\r?\n/u);
 
 /** The next lines that are blank or indented: what is nested under a key with no value of its own. */
 function skipNested(lines: string[], at: Place): void {
-  while (
-    at.line < lines.length &&
-    (lines[at.line]!.trim() === "" || /^[ \t]/.test(lines[at.line]!))
-  )
+  while (at.line < lines.length) {
+    const line = lines[at.line];
+    if (line === undefined || (line.trim() !== "" && !/^[ \t]/u.test(line))) {
+      break;
+    }
     at.line += 1;
+  }
 }
 
 /**
@@ -78,11 +80,13 @@ function skipNested(lines: string[], at: Place): void {
  * empty value.
  */
 function plain(line: string): string | typeof NOT_READ {
-  const comment = /[ \t]#/.exec(line);
+  const comment = /[ \t]#/u.exec(line);
   const value = (
     comment === null ? line : line.slice(0, comment.index)
   ).trimEnd();
-  if (value.includes(": ") || value.endsWith(":")) return NOT_READ;
+  if (value.includes(": ") || value.endsWith(":")) {
+    return NOT_READ;
+  }
   return value;
 }
 
@@ -117,7 +121,9 @@ function unescaped(inner: string): string | typeof NOT_READ {
       continue;
     }
     const next = inner[index + 1];
-    if (next === undefined) return NOT_READ;
+    if (next === undefined) {
+      return NOT_READ;
+    }
     if (next in ESCAPED) {
       out += ESCAPED[next];
       index += 1;
@@ -125,7 +131,9 @@ function unescaped(inner: string): string | typeof NOT_READ {
     }
     const width = next === "x" ? 2 : next === "u" ? 4 : next === "U" ? 8 : 0;
     const digits = inner.slice(index + 2, index + 2 + width);
-    if (!/^[0-9a-fA-F]+$/.test(digits)) return NOT_READ;
+    if (!/^[0-9a-fA-F]+$/u.test(digits)) {
+      return NOT_READ;
+    }
     out += String.fromCodePoint(parseInt(digits, 16));
     index += 1 + width;
   }
@@ -136,10 +144,13 @@ function unescaped(inner: string): string | typeof NOT_READ {
 function quoted(value: string, quote: "'" | '"'): string | typeof NOT_READ {
   const body =
     quote === "'"
-      ? /^'((?:[^']|'')*)'[ \t]*(?:#.*)?$/.exec(value)
-      : /^"((?:[^"\\]|\\.)*)"[ \t]*(?:#.*)?$/.exec(value);
-  if (body === null) return NOT_READ;
-  return quote === "'" ? body[1]!.replace(/''/g, "'") : unescaped(body[1]!);
+      ? /^'((?:[^']|'')*)'[ \t]*(?:#.*)?$/u.exec(value)
+      : /^"((?:[^"\\]|\\.)*)"[ \t]*(?:#.*)?$/u.exec(value);
+  const text = body?.[1];
+  if (text === undefined) {
+    return NOT_READ;
+  }
+  return quote === "'" ? text.replaceAll("''", "'") : unescaped(text);
 }
 
 /** The lines of a block scalar, each without the indentation it shares. */
@@ -152,17 +163,21 @@ function blockLines(lines: string[], at: Place): string[] | typeof NOT_READ {
       at.line += 1;
       continue;
     }
-    if (!/^[ \t]/.test(line)) break;
+    if (!/^[ \t]/u.test(line)) {
+      break;
+    }
     body.push(line);
     at.line += 1;
   }
   const first = body.find((line) => line !== "") ?? "";
-  const indent = /^[ \t]*/.exec(first)![0].length;
+  const indent = /^[ \t]*/u.exec(first)?.[0].length ?? 0;
   const kept: string[] = [];
   for (const line of body) {
-    const lead = /^[ \t]*/.exec(line)![0];
+    const lead = /^[ \t]*/u.exec(line)?.[0] ?? "";
     // The indentation of a block scalar is spaces; a tab there is one the reader cannot place.
-    if (lead.startsWith("\t")) return NOT_READ;
+    if (lead.startsWith("\t")) {
+      return NOT_READ;
+    }
     kept.push(line.slice(Math.min(indent, lead.length)));
   }
   return kept;
@@ -210,24 +225,37 @@ function valueOf(
   const first = value[0]!;
   if (first === "|" || first === ">") {
     // `|` or `>`, a chomping or an indentation indicator, and a comment: nothing else on the line.
-    if (!/^[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#.*)?$/.test(value))
+    if (!/^[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#.*)?$/u.test(value)) {
       return NOT_READ;
+    }
     const body = blockLines(lines, at);
-    if (body === NOT_READ) return NOT_READ;
+    if (body === NOT_READ) {
+      return NOT_READ;
+    }
     return first === "|" ? body.join("\n") : folded(body);
   }
-  if (first === "'" || first === '"') return quoted(value, first);
+  if (first === "'" || first === '"') {
+    return quoted(value, first);
+  }
   // A flow collection, an anchor, an alias, a tag, a reserved sign: YAML reads more than a scalar there.
-  if ("{[*&!|%@`".includes(first)) return NOT_READ;
+  if ("{[*&!|%@`".includes(first)) {
+    return NOT_READ;
+  }
   const firstLine = plain(value);
-  if (firstLine === NOT_READ) return NOT_READ;
+  if (firstLine === NOT_READ) {
+    return NOT_READ;
+  }
   const parts = [firstLine];
   while (at.line < lines.length) {
     const line = lines[at.line]!;
     // A plain scalar runs on over indented lines; a blank one ends it.
-    if (line.trim() === "" || !/^[ \t]/.test(line)) break;
+    if (line.trim() === "" || !/^[ \t]/u.test(line)) {
+      break;
+    }
     const part = plain(line.trim());
-    if (part === NOT_READ) return NOT_READ;
+    if (part === NOT_READ) {
+      return NOT_READ;
+    }
     parts.push(part);
     at.line += 1;
   }
@@ -241,19 +269,22 @@ function valueOf(
  */
 export function readFrontMatter(text: string): FrontMatter {
   const lines = linesOf(text);
-  if (lines[0]?.trimEnd() !== "---") return NOTHING;
+  if (lines[0]?.trimEnd() !== "---") {
+    return NOTHING;
+  }
   const values = new Map<string, string>();
   const at: Place = { line: 1 };
   while (at.line < lines.length) {
     const line = lines[at.line]!;
     // `---` at the margin ends the block. One indented never comes this far: it is a line of a
     // block scalar, or under a key, and those took it.
-    if (/^---[ \t]*$/.test(line))
+    if (/^---[ \t]*$/u.test(line)) {
       return {
         readable: true,
         name: values.get("name"),
         description: values.get("description"),
       };
+    }
     if (line.trim() === "" || line.trimStart().startsWith("#")) {
       at.line += 1;
       continue;
@@ -262,12 +293,16 @@ export function readFrontMatter(text: string): FrontMatter {
     // line (a tab for indentation among them), a list item, a line with no colon: a block that is
     // not a mapping of scalars.
     // The space after a key's colon is a space. A tab there is one YAML does not take as a space.
-    const entry = /^([^\s#][^:]*?) *:(?: +(.*))?$/.exec(line);
-    if (entry === null) return UNREADABLE;
+    const entry = /^([^\s#][^:]*?) *:(?: +(.*))?$/u.exec(line);
+    if (entry === null) {
+      return UNREADABLE;
+    }
     const [, key, rest = ""] = entry;
     at.line += 1;
     const value = valueOf(rest, lines, at);
-    if (value === NOT_READ) return UNREADABLE;
+    if (value === NOT_READ) {
+      return UNREADABLE;
+    }
     values.set(key!, value.trim());
   }
   return UNREADABLE;
@@ -275,14 +310,14 @@ export function readFrontMatter(text: string): FrontMatter {
 
 /** A name as a folder's name: every character a folder's name does not take here is a `-`. */
 export const asFolderName = (name: string): string =>
-  name.replace(/[^A-Za-z0-9_-]/g, "-");
+  name.replaceAll(/[^A-Za-z0-9_-]/gu, "-");
 
 /** Whether turning a name into a folder's name would lose a letter or a digit of it. */
 const losesLetterOrDigit = (name: string): boolean =>
-  /[\p{L}\p{N}]/u.test(name.replace(/[A-Za-z0-9]/g, ""));
+  /[\p{L}\p{N}]/u.test(name.replaceAll(/[A-Za-z0-9]/gu, ""));
 
 /** Whether a name has in it anything but what a folder's name replaces: a letter, a digit or an underscore. */
-const keepsSomething = (name: string): boolean => /[A-Za-z0-9_]/.test(name);
+const keepsSomething = (name: string): boolean => /[A-Za-z0-9_]/u.test(name);
 
 /**
  * What a skill is called and says of itself, from its `SKILL.md` and its folder's name: the
@@ -301,7 +336,9 @@ export function identityOf(text: string, folder: string): Identity | undefined {
     keepsSomething(asked);
   const name = asFolderName(named ? asked! : folder);
   // Nothing a folder can be called.
-  if (name === "" || name === "." || name === "..") return undefined;
+  if (name === "" || name === "." || name === "..") {
+    return undefined;
+  }
   return front.readable
     ? { name, description: front.description?.trim() ?? "", frontmatter: "ok" }
     : { name, description: "", frontmatter: "unreadable" };

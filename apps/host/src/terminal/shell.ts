@@ -38,8 +38,12 @@ export interface ShellProbe {
 
 function executable(path: string): boolean {
   try {
-    if (!statSync(path).isFile()) return false;
-    if (process.platform === "win32") return true;
+    if (!statSync(path).isFile()) {
+      return false;
+    }
+    if (process.platform === "win32") {
+      return true;
+    }
     accessSync(path, constants.X_OK);
     return true;
   } catch {
@@ -57,10 +61,12 @@ function executable(path: string): boolean {
 export function accountShell(
   platform: NodeJS.Platform = process.platform,
   run: (file: string, args: string[]) => string = (file, args) =>
-    execFileSync(file, args, { encoding: "utf8", timeout: 3_000 }),
+    execFileSync(file, args, { encoding: "utf8", timeout: 3000 }),
   passwd: () => string = () => readFileSync("/etc/passwd", "utf8"),
 ): string | undefined {
-  if (platform === "win32") return undefined;
+  if (platform === "win32") {
+    return undefined;
+  }
   const { uid, username } = userInfo();
   const shellIn = (line: string | undefined): string | undefined => {
     const shell = line?.trim().split(":")[6];
@@ -74,8 +80,10 @@ export function accountShell(
         `/Users/${username}`,
         "UserShell",
       ]);
-      const found = /UserShell:\s*(\S+)/.exec(answer);
-      if (found?.[1] !== undefined) return found[1];
+      const found = /UserShell:\s*(\S+)/u.exec(answer);
+      if (found?.[1] !== undefined) {
+        return found[1];
+      }
     } catch {
       // No directory service to ask: the fallbacks below decide.
     }
@@ -83,7 +91,9 @@ export function accountShell(
   }
   try {
     const shell = shellIn(run("getent", ["passwd", String(uid)]));
-    if (shell !== undefined) return shell;
+    if (shell !== undefined) {
+      return shell;
+    }
   } catch {
     // No getent on a minimal image: read the file.
   }
@@ -135,7 +145,9 @@ export function keptEnvironment(
 ): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(source)) {
-    if (typeof value !== "string") continue;
+    if (typeof value !== "string") {
+      continue;
+    }
     if (
       LOGIN_KEEPS.includes(key) ||
       LOGIN_PREFIXES.some((prefix) => key.startsWith(prefix))
@@ -190,9 +202,13 @@ export function findShell(probe: ShellProbe = localShellProbe): TerminalShell {
 
 /** How each known shell is started as a login shell, by the name it is called. */
 function loginArgs(file: string): string[] {
-  const name = (file.split(/[\\/]/).at(-1) ?? file).toLowerCase();
-  if (name === "pwsh" || name === "powershell") return ["-NoLogo"];
-  if (name === "cmd") return [];
+  const name = (file.split(/[\\/]/u).at(-1) ?? file).toLowerCase();
+  if (name === "pwsh" || name === "powershell") {
+    return ["-NoLogo"];
+  }
+  if (name === "cmd") {
+    return [];
+  }
   // zsh, bash, dash, fish and ksh all take `-l` for a login shell.
   return ["-l"];
 }

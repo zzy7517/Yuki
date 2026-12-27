@@ -1,4 +1,4 @@
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { expect, test } from "nsh/test";
 import {
   machineRefusal,

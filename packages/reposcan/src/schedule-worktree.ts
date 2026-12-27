@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { runCommand } from "./commands";
 import { lstat, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { gitEnv } from "./git";
@@ -21,25 +21,25 @@ export async function createScheduleWorktree({
 }): Promise<{ cwd: string; cleanup: () => Promise<void> }> {
   const options = { env: gitEnv(env), timeout: 60_000 };
   async function git(directory: string, ...args: string[]): Promise<string> {
-    const output = await new Promise<string>((resolve, reject) => {
-      execFile(
+    try {
+      const { stdout } = await runCommand(
         "git",
         ["-C", directory, ...args],
         options,
-        (error, stdout, stderr) => {
-          if (error) {
-            reject(
-              remote && stderr.trim()
-                ? new Error(stderr.trim(), { cause: error })
-                : error,
-            );
-          } else {
-            resolve(stdout);
-          }
-        },
       );
-    });
-    return output.trim();
+      return stdout.trim();
+    } catch (error) {
+      if (
+        remote &&
+        error instanceof Error &&
+        "stderr" in error &&
+        typeof error.stderr === "string" &&
+        error.stderr.trim()
+      ) {
+        throw new Error(error.stderr.trim(), { cause: error });
+      }
+      throw error;
+    }
   }
 
   let repoRoot = "";

@@ -1,8 +1,15 @@
-import type { JSX } from "nsh";
-import { View } from "nsh";
-import { colors, focusRing, row } from "./theme";
-import { Icon, Label } from "../ui/text";
-import { icon, radius, space, weight } from "./tokens";
+import {
+  colors,
+  focusRing,
+  row,
+  Icon,
+  Label,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../ui";
+import { type JSX, View } from "nsh";
 
 /** The height of a section's name, and of a row that says one thing about what the page is of. */
 const railHeadHeight = 24;
@@ -19,7 +26,7 @@ export function RailSection(props: {
   folded: boolean;
   onToggle: () => void;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View style={{ paddingTop: space[4] }}>

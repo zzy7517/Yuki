@@ -9,20 +9,25 @@ import type {
   MemorySource,
 } from "@yuki/client-contracts";
 import { cleanup, type JSX, signal, View } from "nsh";
+
+import { EmptyState, type EmptyStatus } from "../../components/empty-state";
+
+import { uiText } from "../../i18n";
+import { useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import {
+  Disclosure,
+  Segmented,
   Button,
   colors,
   Field,
   Label,
   row,
   Selectable,
-} from "../../components";
-import { EmptyState, type EmptyStatus } from "../../components/empty-state";
-import { control, space, weight } from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { useHost } from "../../services/host";
-import { hostIdentity } from "../../services/host-storage-key";
-import { Disclosure, Segmented } from "../../ui";
+  control,
+  space,
+  weight,
+} from "../../ui";
 
 type Page = ConversationResults["readMemory"];
 
@@ -93,7 +98,9 @@ export function MemoryPanel(props: {
     settings()?.enabled === true &&
     settings()?.logIndex?.enabled === true;
   const defaultSource = (): MemorySource => {
-    if (props.source !== undefined) return props.source;
+    if (props.source !== undefined) {
+      return props.source;
+    }
     const legacySqlite =
       settings()?.logIndex === undefined &&
       String(settings()?.provider ?? "") === "sqlite";
@@ -163,7 +170,9 @@ export function MemoryPanel(props: {
                       label: uiText("memorySourceLogIndex"),
                     },
                   ]}
-                  onChange={(next) => chosen.set(next)}
+                  onChange={(next) => {
+                    chosen.set(next);
+                  }}
                 />
               </If>
               <Each of={[activeSource()]} key={(source) => source}>
@@ -222,7 +231,7 @@ function MemoryReader(props: {
     closed = true;
   });
 
-  const activeProvider = () =>
+  const activeProvider = (): "mastra" | "everos" | "sqlite" =>
     result()?.provider ??
     (props.source === "log_index"
       ? "sqlite"
@@ -423,7 +432,9 @@ function MemoryReader(props: {
         offset: 0,
         limit: 1200,
       });
-      if (isClosed() || requestEpoch !== evidenceEpoch) return;
+      if (isClosed() || requestEpoch !== evidenceEpoch) {
+        return;
+      }
       const current = evidence()[id];
       evidence.set({
         ...evidence(),
@@ -436,7 +447,9 @@ function MemoryReader(props: {
         },
       });
     } catch {
-      if (isClosed() || requestEpoch !== evidenceEpoch) return;
+      if (isClosed() || requestEpoch !== evidenceEpoch) {
+        return;
+      }
       const current = evidence()[id];
       evidence.set({
         ...evidence(),
@@ -731,7 +744,9 @@ function MemoryReader(props: {
                 label={uiText("memorySearchRun")}
                 placeholder={uiText("memorySearchPlaceholder")}
                 value={query()}
-                onChange={(value) => query.set(value)}
+                onChange={(value) => {
+                  query.set(value);
+                }}
               />
             </View>
             <Button

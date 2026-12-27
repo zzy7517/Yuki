@@ -7,6 +7,7 @@
  *
  * Everything runs in temporary directories; nothing reads or writes the live data directory.
  */
+import { expectPresent } from "../../../test/expect-present";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,7 +25,11 @@ beforeEach(async () => {
     dataDir: join(root, "data"),
     timer: false,
     // A scripted runtime: the test needs no real one, and stays hermetic.
-    runtimes: registryOf(runtimeOf("claude", (turn) => turn.say("ok"))),
+    runtimes: registryOf(
+      runtimeOf("claude", (turn) => {
+        turn.say("ok");
+      }),
+    ),
   });
 }, 60_000);
 
@@ -39,8 +44,9 @@ async function boundChat(work: string, agentName: string) {
   const { project } = await world.project(work);
   const agent = await world.agent(agentName);
   const directoryId = project.directories?.[0]?.id;
-  if (directoryId === undefined)
+  if (directoryId === undefined) {
     throw new Error("the project has no directory");
+  }
   const chat = await world.legacyTopic(
     project.id,
     "Terminal",
@@ -105,7 +111,7 @@ describe("the terminal ops over the wire", () => {
       target,
     );
     expect(list.terminals.map((t) => t.terminalId)).toContain(terminalId);
-    expect(list.terminals[0]!.kind).toBe("local");
+    expect(expectPresent(list.terminals[0]).kind).toBe("local");
     const replay = await world.call<{
       text: string;
       end: number;

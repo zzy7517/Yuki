@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { assert, describe, expect, it, vi } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 import { BranchAllocations } from "../src/tasks/branch-name";
 import type { AskGit } from "../src/git";
 import { prepareRunWorktree } from "../src/tasks/run-worktree";

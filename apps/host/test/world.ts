@@ -4,6 +4,7 @@
  * `scriptedRuntime`: the same records and control semantics as a vendor's, with no binary and no
  * login). What a page reads from the host is what the tests read through this.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type {
   Event,
   EventObserver,
@@ -16,6 +17,8 @@ import { type ScriptedTurn, scriptedRuntime } from "@botiverse/oar/testing";
 import type {
   AgentResults,
   AgentView,
+  BoardTaskDetail,
+  TaskArgs,
   ConversationArgs,
   ConversationResults,
   ConversationSections,
@@ -57,7 +60,9 @@ export const registryOf = (...runtimes: readonly Runtime[]): Registry => ({
 /** A turn that says something, then waits to be told to go on (`release`). */
 export function gated(said = "Working"): { turn: Turn; release: () => void } {
   let release!: () => void;
-  const gate = new Promise<void>((resolve) => (release = resolve));
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
   return {
     turn: async (turn) => {
       turn.say(said);
@@ -71,9 +76,11 @@ export function gated(said = "Working"): { turn: Turn; release: () => void } {
 /** A turn that says something and then waits to be stopped. */
 export const WAITING: Turn = async (turn) => {
   turn.say("so far");
-  await new Promise<void>((resolve) =>
-    turn.signal.addEventListener("abort", () => resolve()),
-  );
+  await new Promise<void>((resolve) => {
+    turn.signal.addEventListener("abort", () => {
+      resolve();
+    });
+  });
 };
 
 /** A turn that thinks, runs a tool, and answers. */
@@ -112,15 +119,17 @@ export function puppet(runtime = "pi") {
     receivedAt: Date.now(),
   });
   /** One event oar read out of a frame. */
-  const emit = (event: Say, record?: number) =>
+  const emit = (event: Say, record?: number) => {
     observer({ ...envelope(record), ...event } as unknown as Event);
+  };
   /** One of the runtime's own frames, with the events oar read out of it. */
-  const frame = (native: Say, events: Say[] = [], record?: number) =>
+  const frame = (native: Say, events: Say[] = [], record?: number) => {
     watcher({
       kind: "frame",
       ...envelope(record),
       body: { type: String(native.type), native, events },
     } as unknown as RawEvent);
+  };
   const session = {
     id: "native-1",
     capabilities: { attribution: "opaque" },
@@ -218,7 +227,9 @@ export class World {
       dataDir,
       port: 0,
       runtimes: options.runtimes,
-      warn: (message) => logs.push(message),
+      warn: (message) => {
+        logs.push(message);
+      },
       ...(options.isRepository === undefined
         ? {}
         : { isRepository: options.isRepository }),
@@ -251,8 +262,9 @@ export class World {
       "machines",
       "places",
       "tasks",
-    ])
+    ]) {
       client.wire.subscribe(target);
+    }
     await until(
       () => (client.state().targets.agents?.version ?? 0) > 0,
       "the lists to be followed",
@@ -260,8 +272,15 @@ export class World {
     return new World(host, client, dataDir, logs);
   }
 
-  call<T>(target: string, action: string, args?: unknown): Promise<T> {
-    return this.client.wire.call<T>(target, action, args);
+  get call(): Client["call"] {
+    return this.client.call;
+  }
+
+  /** Create one task and fail at setup if the host did not return it. */
+  async createTask(input: TaskArgs["create"]): Promise<BoardTaskDetail> {
+    const { tasks } = await this.call("tasks", "create", input);
+    expect(tasks).toHaveLength(1);
+    return expectPresent(tasks[0], "created task");
   }
 
   /** An agent on the `claude` runtime (unless named otherwise). */
@@ -278,7 +297,7 @@ export class World {
   async project(
     path: string = this.dataDir,
   ): Promise<ProjectResults["create"]> {
-    return await this.call<ProjectResults["create"]>("projects", "create", {
+    return this.call<ProjectResults["create"]>("projects", "create", {
       path,
     });
   }
@@ -309,7 +328,9 @@ export class World {
         agentOf: (id) => this.agents().find((one) => one.id === id),
       },
     );
-    for (const id of participants) engine.conversations.touch(chat.id, id);
+    for (const id of participants) {
+      engine.conversations.touch(chat.id, id);
+    }
     engine.publishConversation(chat.id);
     this.client.wire.subscribe(`conversations.${chat.id}`);
     await until(
@@ -391,7 +412,9 @@ export class World {
   sendTask(taskId: string, input: Omit<Send, "conversationId">) {
     const conversationId =
       this.host.product.tasks.board.detail(taskId)?.executionConversationId;
-    if (!conversationId) throw new Error("Missing task conversation");
+    if (conversationId === undefined || conversationId === "") {
+      throw new Error("Missing task conversation");
+    }
     return this.send({ ...input, conversationId });
   }
 
@@ -413,7 +436,7 @@ export class World {
       () => this.row(conversationId, messageId)?.status === status,
       `reply to be ${status} (it reads ${this.row(conversationId, messageId)?.status})`,
     );
-    return this.row(conversationId, messageId)!;
+    return expectPresent(this.row(conversationId, messageId));
   }
 
   /** Wait until the member points at a session, follow it, and name it. */
@@ -426,8 +449,11 @@ export class World {
       return id != null;
     }, "the member's session");
     this.client.wire.subscribe(`sessions.${id}`);
-    await until(() => this.core(id!) !== undefined, "the session's state");
-    return id!;
+    await until(
+      () => this.core(expectPresent(id)) !== undefined,
+      "the session's state",
+    );
+    return expectPresent(id);
   }
 
   /* ---------------------------------------------------------------- what the client holds */
@@ -509,7 +535,9 @@ export class World {
 
   /** Close the client and the host, once: a yard's close asks again of a host a test halted to start another on its directory. The directory stays. */
   async halt(): Promise<void> {
-    if (this.#halted) return;
+    if (this.#halted) {
+      return;
+    }
     this.#halted = true;
     this.client.close();
     await this.host.stop();

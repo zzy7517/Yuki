@@ -1,3 +1,5 @@
+import { Button, Palette, Screen } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import type { MessageView } from "@yuki/client-contracts";
 import {
   colorScheme,
@@ -8,7 +10,7 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { Button, Palette, palette, Screen } from "../../src/components";
+import { palette } from "../../src/components";
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createChatCache } from "../../src/services/chat-cache";
 import { createHost, Host } from "../../src/services/host";
@@ -30,8 +32,8 @@ function row(seq: number, text: string, report = false): MessageView {
     mentions: [],
     rootMessageId: agent ? `m${seq - 1}` : null,
     replyToId: agent ? `m${seq - 1}` : null,
-    createdAt: seq * 60000,
-    updatedAt: seq * 60000,
+    createdAt: seq * 60_000,
+    updatedAt: seq * 60_000,
     data: agent
       ? {
           taskRole: "executor",
@@ -64,19 +66,19 @@ function Fixture() {
   const layout = () => (windowSize().width < 600 ? "phone" : "desktop");
   const host = createHost();
   host.address.set({ origin: "http://example.invalid" });
-  const cache = createChatCache(host.address()!);
+  const cache = createChatCache(expectPresent(host.address()));
   const deferred = url.includes("deferred");
   const runtime =
     ["pi", "grok", "claude", "codex", "vibe"].find((id) =>
-      url.includes(id + "-notes"),
+      url.includes(`${id}-notes`),
     ) ?? "claude";
   const notes = url.includes("-notes");
   const prompts = url.includes("grok-answer");
   const markdown =
     "## Shared constraints\n\n```text\nKeep existing records.\n```\n\nCheck the result.";
   if (prompts) {
-    rows[1]!.text = "Prepared the prompts.";
-    rows[1]!.data = {
+    expectPresent(rows[1]).text = "Prepared the prompts.";
+    expectPresent(rows[1]).data = {
       taskRunId: "run2",
       taskReport: true,
       taskRole: "executor",
@@ -85,7 +87,7 @@ function Fixture() {
         {
           id: "post",
           name: "mcp__yuki__finish_task",
-          input: { summary: rows[1]!.text },
+          input: { summary: expectPresent(rows[1]).text },
           status: "completed",
         },
       ],
@@ -97,33 +99,40 @@ function Fixture() {
     };
   }
   if (url.includes("pi-no-answer")) {
-    rows[1]!.status = "failed";
-    rows[1]!.text = "Pi returned no answer after one follow-up.";
-    rows[1]!.data = {
+    expectPresent(rows[1]).status = "failed";
+    expectPresent(rows[1]).text = "Pi returned no answer after one follow-up.";
+    expectPresent(rows[1]).data = {
       taskRunId: "run2",
       code: "pi_no_answer",
       taskRole: "executor",
     };
   }
-  if (notes)
-    rows[1]!.data.process = [
+  if (notes) {
+    expectPresent(rows[1]).data.process = [
       { type: "text", text: "Checking the configuration." },
       { type: "tool", id: "call" },
       { type: "text", text: "The check ran." },
       { type: "thinking", text: "Private task detail." },
     ];
+  }
   const requests = signal(0);
   const review = url.includes("plugin-review");
   const calls = signal<string[]>([]);
   const offline = url.includes("offline");
   const saved = signal(false);
+  async function save() {
+    await cache.flush();
+    saved.set(true);
+  }
   const open = signal(!offline);
   if (offline) {
     void cache.load().then(() => {
       cache.identify("fixture");
       open.set(true);
     });
-  } else cache.identify("fixture");
+  } else {
+    cache.identify("fixture");
+  }
   host.chatCache = () => cache;
 
   // Model both old pages that shrink on settlement and new pages with a folded process.
@@ -134,11 +143,11 @@ function Fixture() {
         ? 2
         : 0;
     const messages = rows.slice(first, end);
-    if (deferred)
+    if (deferred) {
       messages[1] = {
-        ...rows[1]!,
+        ...expectPresent(rows[1]),
         data: {
-          ...rows[1]!.data,
+          ...expectPresent(rows[1]).data,
           processDeferred: true,
           process: notes
             ? [
@@ -147,12 +156,13 @@ function Fixture() {
                 { type: "text", text: "The check ran." },
                 { type: "thinking", text: "" },
               ]
-            : rows[1]!.data.process,
+            : expectPresent(rows[1]).data.process,
         },
       };
+    }
     if (stream !== undefined) {
       messages[1] = {
-        ...rows[1]!,
+        ...expectPresent(rows[1]),
         revision: 2,
         status: "working",
         data: {
@@ -163,14 +173,15 @@ function Fixture() {
         },
       };
     }
-    if (working)
+    if (working) {
       messages[messages.length - 1] = {
-        ...rows[3]!,
+        ...expectPresent(rows[3]),
         status: "working",
         revision: 2,
         text: "",
         data: { taskRunId: "run4" },
       };
+    }
     host.state.update((s) => ({
       ...s,
       status: "open",
@@ -241,7 +252,9 @@ function Fixture() {
                               type: "toolCall",
                               name: "mcp__yuki__finish_task",
                               id: "post",
-                              arguments: { summary: rows[1]!.text },
+                              arguments: {
+                                summary: expectPresent(rows[1]).text,
+                              },
                             },
                           ],
                         },
@@ -332,9 +345,9 @@ function Fixture() {
         limit?: number;
         includeProcess?: boolean;
       };
-      if (includeProcess && aroundMessageId === "m2" && limit === 1) {
+      if (includeProcess === true && aroundMessageId === "m2" && limit === 1) {
         requests.set(requests() + 1);
-        const full = rows[1]!;
+        const full = expectPresent(rows[1]);
         return {
           conversationId: chat,
           hasMore: true,
@@ -370,7 +383,9 @@ function Fixture() {
   if (url.includes("reopen")) {
     // Four individually valid pages can exceed the disk preview budget together.
     for (const message of rows) {
-      if (message.author !== "agent") continue;
+      if (message.author !== "agent") {
+        continue;
+      }
       const activity = Array.from({ length: 64 }, (_, i) => ({
         id: String(i),
         name: "inspect",
@@ -386,8 +401,11 @@ function Fixture() {
       ];
     }
   }
-  if (prompts) publish(2, false, "");
-  else if (!offline) publish(url.includes("reopen") ? 8 : 2);
+  if (prompts) {
+    publish(2, false, "");
+  } else if (!offline) {
+    publish(url.includes("reopen") ? 8 : 2);
+  }
   return (
     <Host.Provider value={host}>
       <Palette.Provider value={() => palette(colorScheme())}>
@@ -397,19 +415,51 @@ function Fixture() {
               <If when={prompts}>
                 <Button
                   label="Stream"
-                  onPress={() => publish(2, false, markdown)}
+                  onPress={() => {
+                    publish(2, false, markdown);
+                  }}
                 />
-                <Button label="Settle" onPress={() => publish(2)} />
+                <Button
+                  label="Settle"
+                  onPress={() => {
+                    publish(2);
+                  }}
+                />
               </If>
-              <Button label="Ask" onPress={() => publish(4, true)} />
-              <Button label="Finish" onPress={() => publish(4)} />
-              <Button label="Next" onPress={() => publish(6)} />
-              <Button label="Report" onPress={() => publish(8)} />
+              <Button
+                label="Ask"
+                onPress={() => {
+                  publish(4, true);
+                }}
+              />
+              <Button
+                label="Finish"
+                onPress={() => {
+                  publish(4);
+                }}
+              />
+              <Button
+                label="Next"
+                onPress={() => {
+                  publish(6);
+                }}
+              />
+              <Button
+                label="Report"
+                onPress={() => {
+                  publish(8);
+                }}
+              />
               <Button
                 label={saved() ? "Saved" : "Save"}
-                onPress={() => void cache.flush().then(() => saved.set(true))}
+                onPress={() => void save()}
               />
-              <Button label="Switch" onPress={() => open.set(!open())} />
+              <Button
+                label="Switch"
+                onPress={() => {
+                  open.set(!open());
+                }}
+              />
             </View>
             <If when={review}>
               <Text>{calls().join("\n")}</Text>

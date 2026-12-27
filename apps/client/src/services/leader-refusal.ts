@@ -1,4 +1,4 @@
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { localizedText, uiText } from "../i18n";
 import type { RefusalNames } from "./machine-refusal";
 
@@ -36,7 +36,10 @@ const joined = (params: Record<string, unknown>, key: string): string[] => {
         .filter(Boolean)
     : [];
 };
-const named = (params: Record<string, unknown>, key: string) => {
+const named = (
+  params: Record<string, unknown>,
+  key: string,
+): string | undefined => {
   const value = params[key];
   return typeof value === "string" && value !== "" ? value : undefined;
 };
@@ -120,8 +123,12 @@ export function leaderRefusal(problem: unknown): LeaderRefusal | undefined {
 /** The agents a refusal for busy agents names: `busy` when it says them, else the one it names. */
 export function busyAgents(problem: unknown): string[] {
   const refused = leaderRefusal(problem);
-  if (refused?.code !== "agent_busy") return [];
-  if (refused.agentIds.length) return refused.agentIds;
+  if (refused?.code !== "agent_busy") {
+    return [];
+  }
+  if (refused.agentIds.length > 0) {
+    return refused.agentIds;
+  }
   const params =
     (problem instanceof WireError ? problem.problem?.params : undefined) ?? {};
   return typeof params.agentId === "string" ? [params.agentId] : [];
@@ -151,7 +158,9 @@ export function leaderRefusalText(
   names: RefusalNames = {},
 ): string | undefined {
   const refused = leaderRefusal(problem);
-  if (!refused) return undefined;
+  if (!refused) {
+    return undefined;
+  }
   switch (refused.code) {
     case "leader_required":
       return uiText("leaderRequiredTitle");
@@ -170,11 +179,12 @@ export function leaderRefusalText(
     case "global_leader_chat":
       return uiText("globalLeaderChatRefused");
     case "agent_in_use": {
-      if (refused.reason === "busy")
+      if (refused.reason === "busy") {
         return localizedText(
           "This agent is currently working on a chat or task. Wait for it to finish or stop its work first.",
           "该智能体正在处理聊天或任务，请等待完成或先停止后再删除。",
         );
+      }
       if (refused.reason === "settings") {
         const labels = (refused.settings ?? []).map((one) =>
           one === "default"
@@ -185,11 +195,12 @@ export function leaderRefusalText(
                 ? localizedText("memory", "长期记忆")
                 : one,
         );
-        if (labels.length > 0)
+        if (labels.length > 0) {
           return localizedText(
             `This agent is still selected in settings (${labels.join(", ")}). Choose another agent there first.`,
             `该智能体仍在设置中被选用（${labels.join("、")}），请先在设置中更换。`,
           );
+        }
         return localizedText(
           "This agent is still selected in settings. Choose another agent there first.",
           "该智能体仍在设置中被选用，请先在设置中更换。",
@@ -197,21 +208,23 @@ export function leaderRefusalText(
       }
       if (refused.reason === "channel") {
         const channels = refused.channels ?? [];
-        if (channels.length > 0)
+        if (channels.length > 0) {
           return localizedText(
             `This agent is still assigned to ${channels.join(", ")}. Reassign or remove ${channels.length === 1 ? "the channel" : "those channels"} first.`,
             `该智能体仍绑定到渠道 ${channels.join("、")}，请先更换渠道智能体或移除该渠道。`,
           );
+        }
         return localizedText(
           "This agent is still assigned to a chat channel. Reassign or remove the channel first.",
           "该智能体仍绑定着外部聊天渠道，请先更换渠道智能体或移除该渠道。",
         );
       }
-      if (refused.reason === "system")
+      if (refused.reason === "system") {
         return localizedText(
           "Built-in system agents cannot be deleted.",
           "系统内置智能体无法删除。",
         );
+      }
       return localizedText(
         "This agent is still in use. Its settings and history are unchanged.",
         "智能体仍在使用中，设置和历史记录已保留。",

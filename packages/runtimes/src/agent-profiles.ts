@@ -61,7 +61,7 @@ export class ProfileRemovedError extends Error {
 }
 
 const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
 export function isValidProfileId(value: unknown): value is string {
   return typeof value === "string" && UUID_RE.test(value);
@@ -104,7 +104,7 @@ const PROFILE_ENV_POLICIES: Record<
 > = {
   claude: {
     envVar: "CLAUDE_CONFIG_DIR",
-    prefixPattern: /^(CLAUDE_|ANTHROPIC_)/i,
+    prefixPattern: /^(CLAUDE_|ANTHROPIC_)/iu,
     preservedLocators: new Set(["CLAUDE_CODE_EXECUTABLE"]),
     explicitScrubKeys: [
       "CLAUDE_SECURESTORAGE_CONFIG_DIR",
@@ -126,7 +126,7 @@ const PROFILE_ENV_POLICIES: Record<
   },
   codex: {
     envVar: "CODEX_HOME",
-    prefixPattern: /^(CODEX_|OPENAI_)/i,
+    prefixPattern: /^(CODEX_|OPENAI_)/iu,
     preservedLocators: new Set(["CODEX_PATH"]),
     explicitScrubKeys: [
       "CODEX_API_KEY",
@@ -143,7 +143,7 @@ const PROFILE_ENV_POLICIES: Record<
   },
   grok: {
     envVar: "GROK_HOME",
-    prefixPattern: /^(GROK_|XAI_)/i,
+    prefixPattern: /^(GROK_|XAI_)/iu,
     preservedLocators: new Set(["GROK_PATH", "GROK_DISABLE_AUTOUPDATER"]),
     explicitScrubKeys: ["XAI_API_KEY", "XAI_BASE_URL"],
   },
@@ -172,7 +172,7 @@ export function buildProfileEnvOverlay(
 
   if (options.scrubProcessInjection === true) {
     for (const key of Object.keys(inherited)) {
-      if (/^(DYLD_|NODE_OPTIONS$|LD_PRELOAD$|LD_LIBRARY_PATH$)/i.test(key)) {
+      if (/^(DYLD_|NODE_OPTIONS$|LD_PRELOAD$|LD_LIBRARY_PATH$)/iu.test(key)) {
         overlay[key] = null;
       }
     }
@@ -180,7 +180,9 @@ export function buildProfileEnvOverlay(
 
   const policy = PROFILE_ENV_POLICIES[runtime];
   const targetUpper = policy.envVar.toUpperCase();
-  for (const key of policy.explicitScrubKeys) overlay[key] = null;
+  for (const key of policy.explicitScrubKeys) {
+    overlay[key] = null;
+  }
   for (const key of Object.keys(inherited)) {
     if (
       policy.prefixPattern.test(key) &&
@@ -190,7 +192,9 @@ export function buildProfileEnvOverlay(
         // OAR's win32 merger deletes every case-variant before setting `policy.envVar` below.
         continue;
       }
-      if (key === policy.envVar) continue;
+      if (key === policy.envVar) {
+        continue;
+      }
       overlay[key] = null;
     }
   }
@@ -217,7 +221,9 @@ export function applyProfileEnvOverlay(
         : new Set(Object.keys(profileOverlay));
     for (const [key, value] of Object.entries(base)) {
       const normalized = platform === "win32" ? key.toUpperCase() : key;
-      if (overrideKeys.has(normalized)) continue;
+      if (overrideKeys.has(normalized)) {
+        continue;
+      }
       merged[key] = value;
     }
   }
@@ -258,7 +264,9 @@ async function pathExists(targetPath: string): Promise<boolean> {
     await lstat(targetPath);
     return true;
   } catch (error) {
-    if (errnoCode(error) === "ENOENT") return false;
+    if (errnoCode(error) === "ENOENT") {
+      return false;
+    }
     throw error;
   }
 }
@@ -268,7 +276,9 @@ async function ensurePrivateRoot(
   platform: NodeJS.Platform,
 ): Promise<string> {
   const existing = await lstat(rootDir).catch((error: unknown) => {
-    if (errnoCode(error) === "ENOENT") return undefined;
+    if (errnoCode(error) === "ENOENT") {
+      return;
+    }
     throw error;
   });
   if (!existing) {
@@ -296,7 +306,9 @@ async function ensurePrivateChildDir(
 ): Promise<string> {
   const dirPath = path.join(canonicalParent, childName);
   await mkdir(dirPath, { mode: 0o700 }).catch((error: unknown) => {
-    if (errnoCode(error) !== "EEXIST") throw error;
+    if (errnoCode(error) !== "EEXIST") {
+      throw error;
+    }
   });
   const statInfo = await lstat(dirPath);
   if (statInfo.isSymbolicLink() || !statInfo.isDirectory()) {
@@ -321,7 +333,9 @@ async function readProfileRecord(
   try {
     info = await lstat(filePath);
   } catch (error) {
-    if (errnoCode(error) === "ENOENT") return undefined;
+    if (errnoCode(error) === "ENOENT") {
+      return undefined;
+    }
     throw error;
   }
   if (info.isSymbolicLink() || !info.isFile()) {
@@ -350,7 +364,9 @@ async function readProfileRecord(
         : {}),
     };
   } catch (error) {
-    if (error instanceof ProfileStorageError) throw error;
+    if (error instanceof ProfileStorageError) {
+      throw error;
+    }
     throw new ProfileStorageError("Agent profile metadata could not be read");
   }
 }
@@ -376,7 +392,8 @@ export class AgentProfileStore {
     this.#root = rootDir;
     this.#hostHomeDir = options.hostHomeDir;
     this.#platform = options.platform ?? process.platform;
-    this.#inheritedEnv = options.inheritedEnv ?? (() => process.env);
+    this.#inheritedEnv =
+      options.inheritedEnv ?? ((): NodeJS.ProcessEnv => process.env);
   }
 
   /**
@@ -390,14 +407,20 @@ export class AgentProfileStore {
     if (!isIsolatedProfileRuntime(runtime) || !isValidProfileId(profileId)) {
       return undefined;
     }
-    if (!(await pathExists(this.#root))) return undefined;
+    if (!(await pathExists(this.#root))) {
+      return undefined;
+    }
     const root = await ensurePrivateRoot(this.#root, this.#platform);
     const homePath = path.join(root, runtime, profileId, "home");
     const info = await lstat(homePath).catch((error: unknown) => {
-      if (errnoCode(error) === "ENOENT") return undefined;
+      if (errnoCode(error) === "ENOENT") {
+        return;
+      }
       throw error;
     });
-    if (!info || info.isSymbolicLink() || !info.isDirectory()) return undefined;
+    if (!info || info.isSymbolicLink() || !info.isDirectory()) {
+      return undefined;
+    }
     return canonicalizeProfileHomePath(await realpath(homePath));
   }
 
@@ -420,7 +443,7 @@ export class AgentProfileStore {
       "Agent profile runtime directory is not a private directory",
       this.#platform,
     );
-    return await ensurePrivateChildDir(
+    return ensurePrivateChildDir(
       runtimeRoot,
       profileId,
       "Agent profile directory is not a private directory",
@@ -441,7 +464,7 @@ export class AgentProfileStore {
       readonly scrubProcessInjection?: boolean;
     } = {},
   ): Promise<PreparedAgentProfile> {
-    return await this.#lock.exclusive(`${runtime}:${profileId}`, async () => {
+    return this.#lock.exclusive(`${runtime}:${profileId}`, async () => {
       const profileDir = await this.#profileDir(runtime, profileId);
       const recordPath = path.join(profileDir, "profile.json");
       const existing = await readProfileRecord(recordPath);
@@ -482,7 +505,9 @@ export class AgentProfileStore {
               : { hostHomeDir: this.#hostHomeDir }),
           });
         } catch (error) {
-          if (error instanceof ProfileStorageError) throw error;
+          if (error instanceof ProfileStorageError) {
+            throw error;
+          }
           throw new ProfileStorageError(
             error instanceof Error ? error.message : String(error),
           );
@@ -527,7 +552,7 @@ export class AgentProfileStore {
     if (!isValidProfileId(profileId)) {
       throw new ProfileStorageError("Invalid agent profile identifier");
     }
-    return await this.#lock.exclusive(`${runtime}:${profileId}`, async () => {
+    return this.#lock.exclusive(`${runtime}:${profileId}`, async () => {
       if (!(await pathExists(this.#root))) {
         return {
           removed: options.force === true,

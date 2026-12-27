@@ -43,14 +43,18 @@ export function projectNames(
 
 /** A standalone #number is an identity, including when combined with project and title words. */
 export function taskMatcher(query: string, names: ReadonlyMap<string, string>) {
-  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const words = query.trim().toLowerCase().split(/\s+/u).filter(Boolean);
   const exact = words
-    .filter((word) => /^#\d+$/.test(word))
+    .filter((word) => /^#\d+$/u.test(word))
     .map((word) => Number(word.slice(1)));
-  const terms = words.filter((word) => !/^#\d+$/.test(word));
-  return (task: BoardTaskView) => {
-    if (exact.some((number) => number !== task.number)) return false;
-    if (!terms.length) return true;
+  const terms = words.filter((word) => !/^#\d+$/u.test(word));
+  return (task: BoardTaskView): boolean => {
+    if (exact.some((number) => number !== task.number)) {
+      return false;
+    }
+    if (terms.length === 0) {
+      return true;
+    }
     const text =
       `${task.title} ${projectNames(task, names)} #${task.number}`.toLowerCase();
     return terms.every((word) => text.includes(word));
@@ -91,27 +95,41 @@ export function overviewOf(
   let missingTime = false;
   const board: ClassifiedLeaderTask[] = [];
   const archived: BoardTaskView[] = [];
-  function record(task: BoardTaskView, stored: boolean) {
-    if (seen.has(task.id)) return;
+  function record(task: BoardTaskView, stored: boolean): void {
+    if (seen.has(task.id)) {
+      return;
+    }
     seen.add(task.id);
     const entry = stored ? undefined : classifyLeaderTask(task, questions);
     if (entry) {
       board.push(entry);
-      if (entry.group !== "history") counts[entry.group]++;
-    } else archived.push(task);
-    if (task.status !== "done") return;
+      if (entry.group !== "history") {
+        counts[entry.group]++;
+      }
+    } else {
+      archived.push(task);
+    }
+    if (task.status !== "done") {
+      return;
+    }
     if (task.completedAt === undefined) {
       missingTime = true;
       return;
     }
-    if (task.completedAt < day || task.completedAt >= end) return;
+    if (task.completedAt < day || task.completedAt >= end) {
+      return;
+    }
     counts.today++;
     const hour = new Date(task.completedAt).getHours();
     hours[hour] = (hours[hour] ?? 0) + 1;
     today.push(entry ?? classifyLeaderTask(task, questions, true));
   }
-  for (const task of items) record(task, false);
-  for (const task of archive) record(task, true);
+  for (const task of items) {
+    record(task, false);
+  }
+  for (const task of archive) {
+    record(task, true);
+  }
   board.sort(compare);
   today.sort(
     (a, b) =>
@@ -123,9 +141,11 @@ export function overviewOf(
     filter: OverviewFilter,
     query: string,
     names: ReadonlyMap<string, string>,
-  ) {
+  ): ClassifiedLeaderTask[] {
     const matches = taskMatcher(query, names);
-    if (filter === "today") return today.filter((entry) => matches(entry.task));
+    if (filter === "today") {
+      return today.filter((entry) => matches(entry.task));
+    }
     const rows = board.filter(
       (entry) =>
         (filter === "all" ||
@@ -135,8 +155,9 @@ export function overviewOf(
     );
     if (query.trim()) {
       for (const task of archived) {
-        if ((filter === "all" || filter === task.status) && matches(task))
+        if ((filter === "all" || filter === task.status) && matches(task)) {
           rows.push(classifyLeaderTask(task, questions, true));
+        }
       }
     }
     return rows;

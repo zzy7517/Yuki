@@ -9,9 +9,9 @@ import type {
   ViewCore,
 } from "@yuki/client-contracts";
 import type { AgentSnapshot } from "../agents";
-import type { Wire } from "../pipe/wire-service";
-import { newId, type Store } from "../store";
-import { publish } from "../wire";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
+import { newId, type Store } from "@yuki/host-core/store";
+import { publish } from "@yuki/host-core/wire";
 import { restored } from "./context";
 import type { Live } from "./live";
 import { detailFromPersisted } from "./native-children";
@@ -26,7 +26,9 @@ export const MAX_CHILD_STREAMS = 64;
 
 /** Revision token covering every step's `seq` so non-trailing updates are never missed. */
 export function childStepsRevision(steps: readonly NativeChildStep[]): string {
-  if (steps.length === 0) return "0";
+  if (steps.length === 0) {
+    return "0";
+  }
   return `${steps.length}:${steps.map((step) => step.seq).join(",")}`;
 }
 
@@ -36,8 +38,9 @@ function splitNativeChildSteps(
   live: boolean,
   status: NativeChildView["status"],
 ): { committed: NativeChildStep[]; tail: NativeChildStep[] } {
-  if (!live || status !== "running" || steps.length === 0)
+  if (!live || status !== "running" || steps.length === 0) {
     return { committed: [...steps], tail: [] };
+  }
   const running = steps.findIndex(
     (step) => step.kind === "tool" && step.status === "running",
   );
@@ -50,7 +53,7 @@ function splitNativeChildSteps(
   return { committed: steps.slice(0, splitAt), tail: steps.slice(splitAt) };
 }
 
-const streamKey = (sessionId: string, childKey: string) =>
+const streamKey = (sessionId: string, childKey: string): string =>
   `${sessionId}\u0000${childKey}`;
 
 export class SessionViews {
@@ -74,9 +77,11 @@ export class SessionViews {
 
   show(record: SessionRecord): void {
     const { id, taskId } = record;
-    if (this.#shown.has(id)) return;
-    const current = () => this.records.get(id) ?? record;
-    const live = () => this.active.get(id);
+    if (this.#shown.has(id)) {
+      return;
+    }
+    const current = (): SessionRecord => this.records.get(id) ?? record;
+    const live = (): Live | undefined => this.active.get(id);
     const off = publish(this.wire, `sessions.${id}`, {
       core: () => this.#core(current()),
       transcript: () => this.records.transcript(current()),
@@ -94,7 +99,9 @@ export class SessionViews {
       ledger: () => live()?.ledger() ?? null,
       liveFacts: () => {
         const session = live()?.session;
-        if (!session) return null;
+        if (!session) {
+          return null;
+        }
         return {
           effort: session.effort().value,
           serviceTier: session.serviceTier().value,
@@ -109,14 +116,17 @@ export class SessionViews {
 
   sessionsForTask(taskId: string): string[] {
     const ids: string[] = [];
-    for (const [id, view] of this.#shown)
+    for (const [id, view] of this.#shown) {
       if (view.taskId === taskId) ids.push(id);
+    }
     return ids;
   }
 
   hide(sessionId: string): void {
     for (const [key, stream] of this.#childStreams) {
-      if (stream.sessionId !== sessionId) continue;
+      if (stream.sessionId !== sessionId) {
+        continue;
+      }
       stream.off();
       this.#childStreams.delete(key);
     }
@@ -129,7 +139,9 @@ export class SessionViews {
   }
 
   pushAllUsage(): void {
-    for (const id of this.#shown.keys()) this.push(id);
+    for (const id of this.#shown.keys()) {
+      this.push(id);
+    }
   }
 
   #core(record: SessionRecord): ViewCore {
@@ -164,7 +176,9 @@ export class SessionViews {
   /** How full the model's context is (`context.ts`); between runs, and after a restart, the last reading. */
   #context(record: SessionRecord): ContextReading {
     const live = this.active.get(record.id);
-    if (live !== undefined) return live.context();
+    if (live !== undefined) {
+      return live.context();
+    }
     const saved = restored(
       record.context,
       `${record.runtime}:${record.model ?? "default"}`,
@@ -188,7 +202,7 @@ export class SessionViews {
     streamTarget?: string,
   ): NativeChildDetail | undefined {
     const live = this.active.get(sessionId);
-    if (live?.nativeChildren.has(childKey)) {
+    if (live?.nativeChildren.has(childKey) === true) {
       return live.nativeChildren.detail(
         sessionId,
         childKey,
@@ -198,7 +212,9 @@ export class SessionViews {
       );
     }
     const persisted = loadNativeChildRecord(this.store, sessionId, childKey);
-    if (!persisted) return undefined;
+    if (!persisted) {
+      return undefined;
+    }
     return detailFromPersisted(
       sessionId,
       persisted,
@@ -209,8 +225,12 @@ export class SessionViews {
 
   #evictChildStreams(): void {
     for (const [key, stream] of this.#childStreams) {
-      if (this.#childStreams.size < MAX_CHILD_STREAMS) break;
-      if (this.wire.state.watcherCount(stream.target) > 0) continue;
+      if (this.#childStreams.size < MAX_CHILD_STREAMS) {
+        break;
+      }
+      if (this.wire.watcherCount(stream.target) > 0) {
+        continue;
+      }
       stream.off();
       this.#childStreams.delete(key);
     }
@@ -233,7 +253,9 @@ export class SessionViews {
           undefined,
           target,
         );
-        if (!detail) return { sections: {}, revisions: {} };
+        if (!detail) {
+          return { sections: {}, revisions: {} };
+        }
         const meta = {
           sessionId: detail.sessionId,
           childKey: detail.childKey,
@@ -267,16 +289,22 @@ export class SessionViews {
 
   pushChildStreams(sessionId: string): void {
     for (const stream of this.#childStreams.values()) {
-      if (stream.sessionId === sessionId) this.wire.push(stream.target);
+      if (stream.sessionId === sessionId) {
+        this.wire.push(stream.target);
+      }
     }
   }
 
   pushChild(sessionId: string, childKey: string): void {
     const stream = this.#childStreams.get(streamKey(sessionId, childKey));
-    if (stream) this.wire.push(stream.target);
+    if (stream) {
+      this.wire.push(stream.target);
+    }
   }
   closeChildStreams(): void {
-    for (const stream of this.#childStreams.values()) stream.off();
+    for (const stream of this.#childStreams.values()) {
+      stream.off();
+    }
     this.#childStreams.clear();
   }
 }

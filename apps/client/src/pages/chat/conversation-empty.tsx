@@ -1,8 +1,8 @@
-import type { ViewRef } from "nsh";
-import { View } from "nsh";
-import { colors, grow, Header } from "../../components";
+import { colors, grow, Header, control, icon, space } from "../../ui";
+import { type ViewRef, View, type JSX } from "nsh";
+
 import { EmptyState } from "../../components/empty-state";
-import { control, icon, space } from "../../components/tokens";
+
 import { uiText, useText } from "../../i18n";
 import { RailButton } from "../../navigation/rail-controls";
 import { useHost } from "../../services/host";
@@ -21,13 +21,13 @@ export function ConversationEmpty(props: {
    * one, with the button that brings the list back. */
   onExpandList?: () => void;
   attachExpandList?: (node: ViewRef | null) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const text = useText();
   const c = colors();
-  const noCaptain = () =>
+  const noCaptain = (): boolean =>
     host.state().ops.length > 0 && !host.can("captain.direct");
-  const page = () => (
+  const page = (): JSX.Element => (
     <EmptyState
       size="page"
       width="wide"

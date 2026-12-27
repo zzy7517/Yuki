@@ -1,6 +1,9 @@
-import type { DocNode } from "@yuki/client-contracts/composer-doc";
+import {
+  type DocNode,
+  serializeDoc,
+} from "@yuki/client-contracts/composer-doc";
 import type { RichNodeJSON } from "nsh/base";
-import { serializeDoc } from "@yuki/client-contracts/composer-doc";
+
 import { sameDoc } from "@yuki/client-contracts/composer-markdown";
 import { expect, test } from "nsh/test";
 import {
@@ -93,7 +96,7 @@ test("what is edited reads back the same from its Markdown", () => {
     ),
   ).toBe(true);
   // The line that would read as a list is escaped; the rest is as typed.
-  expect(written.text).toContain("\\- not a list");
+  expect(written.text).toContain(String.raw`\- not a list`);
   expect(written.text).toContain("snake_case * and # stay as typed");
 });
 
@@ -159,7 +162,7 @@ test("a plain message goes out as it did before formatting", () => {
 test("only what would read as formatting is escaped", () => {
   const typed = held(doc(p(t("2*3*4 in src/a_b.ts"))));
   // `*3*` would be emphasis; one escape is enough, the rest stays as typed.
-  expect(chatText.write(typed).text).toBe("2*3\\*4 in src/a_b.ts");
+  expect(chatText.write(typed).text).toBe(String.raw`2*3\*4 in src/a_b.ts`);
 });
 
 test("a list in an item that starts past 1 keeps its place, and the rest stays unescaped", () => {

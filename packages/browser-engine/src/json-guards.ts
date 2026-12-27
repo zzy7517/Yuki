@@ -2,9 +2,9 @@
  * Narrow runtime type guards for decoding CDP JSON payloads without `as` assertions.
  */
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+import { isList, isRecord } from "@yuki/json";
+
+export { isRecord } from "@yuki/json";
 
 export function readString(
   obj: Readonly<Record<string, unknown>>,
@@ -45,5 +45,5 @@ export function readArray(
   key: string,
 ): unknown[] | undefined {
   const value = obj[key];
-  return Array.isArray(value) ? value : undefined;
+  return isList(value) ? value : undefined;
 }

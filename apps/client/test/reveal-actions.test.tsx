@@ -1,7 +1,9 @@
+import { weight } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { faceColor } from "../src/components/face-color";
 import { palette } from "../src/components/theme";
-import { weight } from "../src/components/tokens";
+
 import { revealed } from "../src/pages/chat/reveal";
 
 // A reply's actions (copy, insert) show on hover where the pointer can hover, always on a
@@ -13,7 +15,7 @@ const actions = "id:reply-actions";
 const insert = "id:message-actions";
 /** How visible a view is: its own opacity times that of every view around it. */
 const opacity = (app: Awaited<ReturnType<typeof open>>, selector: string) =>
-  app.viewStyle(selector)!.effectiveOpacity;
+  expectPresent(app.viewStyle(selector)).effectiveOpacity;
 
 test("a thing shown on hover is shown always where the pointer cannot hover or the layout is narrow", () => {
   const state = {

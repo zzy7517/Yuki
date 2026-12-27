@@ -25,13 +25,14 @@ export const templateCategories: Record<string, string> = {
   Orchestration: "协作编排",
 };
 
-const placeholder = /\{([^{}\n]+)\}/g;
+const placeholder = /\{([^{}\n]+)\}/gu;
 
 /** The placeholders in `text` besides `{NAME}`, which is the agent's name, in first-use order. */
 export function placeholdersOf(text: string): string[] {
   const seen = new Set<string>();
-  for (const match of text.matchAll(placeholder))
+  for (const match of text.matchAll(placeholder)) {
     if (match[1] !== "NAME") seen.add(match[1]!);
+  }
   return [...seen];
 }
 
@@ -42,7 +43,9 @@ export function fillTemplate(
   values: Record<string, string>,
 ): string {
   return text.replace(placeholder, (whole, key: string) => {
-    if (key === "NAME") return name.trim() || whole;
+    if (key === "NAME") {
+      return name.trim() || whole;
+    }
     return values[key]?.trim() || whole;
   });
 }
@@ -53,9 +56,15 @@ export function findTemplates(
   query: string,
   category?: string,
 ): AgentTemplate[] {
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const words = query.toLowerCase().split(/\s+/u).filter(Boolean);
   return list.filter((template) => {
-    if (category && template.category !== category) return false;
+    if (
+      category !== undefined &&
+      category !== "" &&
+      template.category !== category
+    ) {
+      return false;
+    }
     const haystack = [
       template.name,
       template.summary,

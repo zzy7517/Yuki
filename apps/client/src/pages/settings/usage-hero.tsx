@@ -8,6 +8,17 @@
  * - Subtle bottom-right watermark glyphs derive purely from theme tokens (no hardcoded colors).
  */
 import {
+  colors,
+  Label,
+  row,
+  motion,
+  border,
+  radius,
+  space,
+  weight,
+} from "../../ui";
+import type { UsageSummaryMetrics } from "../../usage/model";
+import {
   cleanup,
   colorScheme,
   createMotion,
@@ -15,11 +26,11 @@ import {
   Image,
   reduceMotion,
   View,
+  type JSX,
 } from "nsh";
-import { colors, Label, row } from "../../components";
+
 import { iconPaths, type IconName } from "../../ui/icons";
-import { motion } from "../../components/motion";
-import { border, radius, space, weight } from "../../components/tokens";
+
 import { formatLocale, uiText } from "../../i18n";
 import { HintBox } from "../../ui/hint-box";
 import {
@@ -43,9 +54,13 @@ const heroCompactBreakpoint = 520;
  * Large tabular hero figure with a smooth engine-driven counter glide on value changes.
  * Renders a single `<Label>` (no timers, no split-digit layout shift) and respects `reduceMotion()`.
  */
-function AnimatedMetricText(props: { text: string; compact?: boolean }) {
+function AnimatedMetricText(props: {
+  text: string;
+  compact?: boolean;
+}): JSX.Element {
   const anim = createMotion();
-  const variant = () => (props.compact ? "title" : "display");
+  const variant = (): "title" | "display" =>
+    props.compact === true ? "title" : "display";
   let previous: string | undefined;
 
   effect(() => {
@@ -54,9 +69,13 @@ function AnimatedMetricText(props: { text: string; compact?: boolean }) {
       previous = next;
       return;
     }
-    if (next === previous) return;
+    if (next === previous) {
+      return;
+    }
     previous = next;
-    if (reduceMotion()) return;
+    if (reduceMotion()) {
+      return;
+    }
     void anim.play({
       keyframes: {
         opacity: [0.45, 1],
@@ -67,12 +86,15 @@ function AnimatedMetricText(props: { text: string; compact?: boolean }) {
     });
   });
 
-  cleanup(() => anim.stop());
+  cleanup(() => {
+    anim.stop();
+  });
 
   return (
     <View
       style={{
-        minHeight: props.compact ? heroValueCompactHeight : heroValueHeight,
+        minHeight:
+          props.compact === true ? heroValueCompactHeight : heroValueHeight,
         justifyContent: "center",
         opacity: anim.opacity,
         transform: [{ translateY: anim.translateY }],
@@ -81,7 +103,7 @@ function AnimatedMetricText(props: { text: string; compact?: boolean }) {
       <Label
         variant={variant()}
         mono
-        tracking={props.compact ? undefined : "tight"}
+        tracking={props.compact === true ? undefined : "tight"}
         weight={weight.medium}
         lines={1}
       >
@@ -95,10 +117,11 @@ function WatermarkGlyph(props: {
   icon: IconName;
   rotate?: number | undefined;
   compact?: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
-  const size = () => (props.compact ? watermarkCompactSize : watermarkSize);
-  const src = () => {
+  const size = (): 96 | 144 =>
+    props.compact === true ? watermarkCompactSize : watermarkSize;
+  const src = (): string => {
     const fillOpacity = colorScheme() === "dark" ? "0.05" : "0.06";
     const transform =
       props.rotate !== undefined
@@ -138,7 +161,7 @@ function HeroTile(props: {
   watermarkRotate?: number | undefined;
   compact?: boolean;
   hint?: string[] | undefined;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -152,7 +175,7 @@ function HeroTile(props: {
         borderColor: c().border,
         borderRadius: radius.lg,
         backgroundColor: c().surface,
-        padding: props.compact ? space[12] : space[16],
+        padding: props.compact === true ? space[12] : space[16],
         gap: space[8],
       }}
     >
@@ -181,7 +204,11 @@ function HeroTile(props: {
         </If>
       </View>
       <AnimatedMetricText text={props.value} compact={props.compact} />
-      <Label variant="caption" tone="muted" lines={props.compact ? 2 : 1}>
+      <Label
+        variant="caption"
+        tone="muted"
+        lines={props.compact === true ? 2 : 1}
+      >
         {props.sub}
       </Label>
     </View>
@@ -191,12 +218,15 @@ function HeroTile(props: {
 export function UsageHeroCards(props: {
   dashboard: UsageDashboard;
   width: number;
-}) {
+}): JSX.Element {
   const locale = () => formatLocale();
-  const compact = () => props.width > 0 && props.width < heroCompactBreakpoint;
+  const compact = (): boolean =>
+    props.width > 0 && props.width < heroCompactBreakpoint;
 
   const deltaLabel = (change: number | null): string | undefined => {
-    if (change === null) return undefined;
+    if (change === null) {
+      return undefined;
+    }
     const cmp = props.dashboard.comparison;
     const suffix =
       cmp.baseDay !== null
@@ -205,14 +235,16 @@ export function UsageHeroCards(props: {
     return `${formatDelta(change)} ${suffix}`;
   };
 
-  const summary = () => props.dashboard.summary;
+  const summary = (): UsageSummaryMetrics => props.dashboard.summary;
 
-  const tokenValue = () =>
+  const tokenValue = (): string =>
     summary().noData ? "—" : tokens(summary().displayTokens);
 
-  const tokenSub = () => {
+  const tokenSub = (): string => {
     const s = summary();
-    if (s.noData) return uiText("usageEmpty");
+    if (s.noData) {
+      return uiText("usageEmpty");
+    }
     const parts = [
       uiText("usageRequests", { count: s.requests }),
       ...(s.failed > 0
@@ -229,9 +261,11 @@ export function UsageHeroCards(props: {
     return parts.join(" · ");
   };
 
-  const tokenHint = () => {
+  const tokenHint = (): string[] | undefined => {
     const s = summary();
-    if (s.requests <= 0) return undefined;
+    if (s.requests <= 0) {
+      return undefined;
+    }
     return [
       uiText("usageExact", {
         count: exactTokens(s.displayTokens, locale()),
@@ -244,12 +278,12 @@ export function UsageHeroCards(props: {
     ];
   };
 
-  const costValue = () => {
+  const costValue = (): string => {
     const s = summary();
     return s.noData ? "—" : formatCost(s.cost, s.unpriced, locale());
   };
 
-  const costSub = () => {
+  const costSub = (): string => {
     const s = summary();
     const parts: string[] = [];
     if (s.unpriced > 0) {
@@ -271,7 +305,7 @@ export function UsageHeroCards(props: {
     return parts.join(" · ");
   };
 
-  const costHint = () => {
+  const costHint = (): string[] | undefined => {
     const s = summary();
     const lines: string[] = [];
     if (s.unpriced > 0) {

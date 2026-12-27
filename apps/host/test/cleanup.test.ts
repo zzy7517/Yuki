@@ -7,12 +7,14 @@
  * `packages/reposcan/test/cleanup.test.ts`; what a run does with the answer is
  * `task-8`'s own end-to-end test.
  */
-import type {
-  WorkspaceChanges,
-  WorkspaceCleanupSettings,
-  WorkspaceFactsView,
+import { expectPresent } from "../../../test/expect-present";
+import {
+  type WorkspaceChanges,
+  type WorkspaceCleanupSettings,
+  type WorkspaceFactsView,
+  DEFAULT_WORKSPACE_CLEANUP_SETTINGS,
 } from "@yuki/client-contracts";
-import { DEFAULT_WORKSPACE_CLEANUP_SETTINGS } from "@yuki/client-contracts";
+
 import { describe, expect, it } from "vitest";
 import { anyRuleOn, type VerdictInput, verdictOf } from "../src/tasks/cleanup";
 
@@ -28,7 +30,7 @@ function facts(over: Partial<WorkspaceFactsView> = {}): WorkspaceFactsView {
     changes: clean,
     ahead: 0,
     atRisk: { count: 0, samplePaths: [], complete: true },
-    sizeBytes: 1_024,
+    sizeBytes: 1024,
     ...over,
   };
 }
@@ -100,7 +102,10 @@ describe("what is not the rules' to decide", () => {
   it("keeps one a run is going in, whatever the rules say", () => {
     const at = input();
     expect(
-      verdictOf({ ...at, task: { ...at.task!, running: true } }, NOW),
+      verdictOf(
+        { ...at, task: { ...expectPresent(at.task), running: true } },
+        NOW,
+      ),
     ).toEqual({ action: "keep", cause: "run-going" });
   });
 
@@ -148,11 +153,21 @@ describe("the finished rule", () => {
   it("takes a cancelled task's and an archived one's", () => {
     const at = input();
     expect(
-      verdictOf({ ...at, task: { ...at.task!, status: "cancelled" } }, NOW),
+      verdictOf(
+        { ...at, task: { ...expectPresent(at.task), status: "cancelled" } },
+        NOW,
+      ),
     ).toEqual({ action: "remove", rule: "finished" });
     expect(
       verdictOf(
-        { ...at, task: { ...at.task!, status: "in_review", archived: true } },
+        {
+          ...at,
+          task: {
+            ...expectPresent(at.task),
+            status: "in_review",
+            archived: true,
+          },
+        },
         NOW,
       ),
     ).toEqual({ action: "remove", rule: "finished" });
@@ -160,7 +175,7 @@ describe("the finished rule", () => {
 
   it("leaves a task that is done only because its subtasks are, until it is archived", () => {
     const at = input();
-    const parent = { ...at.task!, hasChildren: true };
+    const parent = { ...expectPresent(at.task), hasChildren: true };
     expect(verdictOf({ ...at, task: parent }, NOW)).toEqual({
       action: "keep",
       cause: "no-rule-matched",
@@ -237,12 +252,13 @@ describe("what a rule never does", () => {
 
   it("leaves one git could not measure against any base, for the merged rule", () => {
     const only = settings({ finished: false, merged: 1, idle: null });
+    const task = expectPresent(input().task);
     expect(
       verdictOf(
         input({
           settings: only,
           facts: facts({ ahead: null }),
-          task: { ...input().task!, status: "in_progress" },
+          task: { ...task, status: "in_progress" },
         }),
         NOW,
       ),
@@ -256,7 +272,10 @@ describe("the merged rule", () => {
   it("takes a worktree whose work has landed, once the task is quiet for its days", () => {
     const at = input({ settings: only });
     expect(
-      verdictOf({ ...at, task: { ...at.task!, status: "in_review" } }, NOW),
+      verdictOf(
+        { ...at, task: { ...expectPresent(at.task), status: "in_review" } },
+        NOW,
+      ),
     ).toEqual({ action: "remove", rule: "merged" });
   });
 
@@ -266,7 +285,11 @@ describe("the merged rule", () => {
       verdictOf(
         {
           ...at,
-          task: { ...at.task!, status: "in_review", updatedAt: NOW - DAY / 2 },
+          task: {
+            ...expectPresent(at.task),
+            status: "in_review",
+            updatedAt: NOW - DAY / 2,
+          },
         },
         NOW,
       ),
@@ -281,7 +304,10 @@ describe("the merged rule", () => {
   it("leaves a worktree whose branch still has commits of its own", () => {
     const at = input({ settings: only, facts: facts({ ahead: 2 }) });
     expect(
-      verdictOf({ ...at, task: { ...at.task!, status: "in_review" } }, NOW),
+      verdictOf(
+        { ...at, task: { ...expectPresent(at.task), status: "in_review" } },
+        NOW,
+      ),
     ).toEqual({ action: "keep", cause: "no-rule-matched" });
   });
 });
@@ -295,7 +321,11 @@ describe("the idle rule", () => {
       verdictOf(
         {
           ...at,
-          task: { ...at.task!, status: "in_review", updatedAt: NOW - 40 * DAY },
+          task: {
+            ...expectPresent(at.task),
+            status: "in_review",
+            updatedAt: NOW - 40 * DAY,
+          },
         },
         NOW,
       ),
@@ -309,7 +339,7 @@ describe("the idle rule", () => {
         {
           ...at,
           task: {
-            ...at.task!,
+            ...expectPresent(at.task),
             status: "in_progress",
             updatedAt: NOW - 10 * DAY,
           },
@@ -331,7 +361,10 @@ describe("the idle rule", () => {
     });
     expect(
       verdictOf(
-        { ...at, task: { ...at.task!, updatedAt: NOW - 40 * DAY } },
+        {
+          ...at,
+          task: { ...expectPresent(at.task), updatedAt: NOW - 40 * DAY },
+        },
         NOW,
       ),
     ).toEqual({ action: "keep", cause: "uncommitted", rule: "idle" });
@@ -344,7 +377,10 @@ describe("the order the rules are looked for", () => {
     const at = input({ settings: all });
     expect(
       verdictOf(
-        { ...at, task: { ...at.task!, updatedAt: NOW - 40 * DAY } },
+        {
+          ...at,
+          task: { ...expectPresent(at.task), updatedAt: NOW - 40 * DAY },
+        },
         NOW,
       ),
     ).toEqual({ action: "remove", rule: "finished" });
@@ -357,7 +393,11 @@ describe("the order the rules are looked for", () => {
       verdictOf(
         {
           ...at,
-          task: { ...at.task!, status: "in_review", updatedAt: NOW - 40 * DAY },
+          task: {
+            ...expectPresent(at.task),
+            status: "in_review",
+            updatedAt: NOW - 40 * DAY,
+          },
         },
         NOW,
       ),

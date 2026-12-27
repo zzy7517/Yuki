@@ -3,8 +3,8 @@
  * which of the usual troubles it was. `simple-git` runs a scripted git program for the troubles,
  * and a real git against a local repository for the clone itself.
  */
-import type { PlaceRunner, RunResult } from "../src";
-import { execFile } from "node:child_process";
+import { type PlaceRunner, type RunResult, nodeFs, Places } from "../src";
+import { execa } from "execa";
 import { existsSync } from "node:fs";
 import {
   chmod,
@@ -18,23 +18,22 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
-import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { classifyCloneFailure } from "../src/clone";
-import { nodeFs, Places } from "../src";
-import { fakeFs } from "./fake-fs";
 
-const exec = promisify(execFile);
+import { fakeFs } from "./fake-fs";
 
 const made: string[] = [];
 afterEach(async () => {
   delete process.env.FAKE_GIT_MODE;
-  for (const dir of made.splice(0))
+  for (const dir of made.splice(0)) {
     await rm(dir, { recursive: true, force: true });
+  }
 });
 
 async function home(): Promise<string> {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), "eta-clone-")));
+  const temporary = await mkdtemp(join(tmpdir(), "eta-clone-"));
+  const dir = await realpath(temporary);
   made.push(dir);
   return dir;
 }
@@ -71,12 +70,15 @@ esac
 /** gh as asked: signed in and set to clone over `protocol`, or not there. */
 function gh(protocol?: "ssh" | "https"): PlaceRunner {
   return async (command, args): Promise<RunResult> => {
-    if (command === "git")
+    if (command === "git") {
       return { code: 0, stdout: "git version 2", stderr: "" };
-    if (protocol === undefined)
+    }
+    if (protocol === undefined) {
       return { code: 127, stdout: "", stderr: "", missing: true };
-    if (args[0] === "config")
+    }
+    if (args[0] === "config") {
       return { code: 0, stdout: `${protocol}\n`, stderr: "" };
+    }
     return { code: 0, stdout: "", stderr: "" };
   };
 }
@@ -98,7 +100,11 @@ describe("git's progress", () => {
         url: "https://github.com/octocat/Hello-World.git",
         target: "~/Hello-World",
       },
-      { onProgress: (event) => events.push(event) },
+      {
+        onProgress: (event) => {
+          events.push(event);
+        },
+      },
     );
     expect(done).toEqual({
       path: join(at, "Hello-World"),
@@ -176,14 +182,21 @@ describe("what is cloned, and how", () => {
       run: gh(),
       git: binary,
     });
-    for (const url of ["--upload-pack=evil", "not a repo"])
+    for (const url of ["--upload-pack=evil", "not a repo"]) {
       await expect(
         places.clone({ op: "clone", url, target: "~/x" }),
       ).rejects.toMatchObject({ failure: { code: "invalid" } });
-    for (const branch of ["--upload-pack=evil", "main:evil", "a..b", "bad ref"])
+    }
+    for (const branch of [
+      "--upload-pack=evil",
+      "main:evil",
+      "a..b",
+      "bad ref",
+    ]) {
       await expect(
         places.clone({ op: "clone", url: "a/b", branch, target: "~/x" }),
       ).rejects.toMatchObject({ failure: { code: "invalid" } });
+    }
     await expect(
       places.clone({ op: "clone", url: "a/b", target: "~/taken" }),
     ).rejects.toMatchObject({ failure: { code: "exists" } });
@@ -194,8 +207,8 @@ describe("what is cloned, and how", () => {
 
   it("checks where a clone goes by Windows rules on a Windows machine", async () => {
     const fs = fakeFs("win32", [
-      "C:\\Users\\Ada\\Developer\\Hello-World",
-      "D:\\work",
+      String.raw`C:\Users\Ada\Developer\Hello-World`,
+      String.raw`D:\work`,
     ]);
     const places = new Places({
       home: "C:\\Users\\Ada",
@@ -237,9 +250,16 @@ describe("a clone that does not finish", () => {
     const events: unknown[] = [];
     const cloning = places.clone(
       { op: "clone", url: "a/b", protocol: "https", target: "~/b" },
-      { signal: stop.signal, onProgress: (event) => events.push(event) },
+      {
+        signal: stop.signal,
+        onProgress: (event) => {
+          events.push(event);
+        },
+      },
     );
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 500);
+    });
     stop.abort();
     await expect(cloning).rejects.toMatchObject({
       failure: { code: "cancelled" },
@@ -324,8 +344,9 @@ describe("a clone that does not finish", () => {
       ],
       ["fatal: something new", "other"],
     ];
-    for (const [stderr, code] of cases)
+    for (const [stderr, code] of cases) {
       expect(classifyCloneFailure(stderr).failure.code, stderr).toBe(code);
+    }
     expect(
       classifyCloneFailure(
         "fatal: Authentication failed for 'https://alice:secret123@github.com/a/b.git/'",
@@ -374,10 +395,10 @@ describe("a real git", () => {
     const at = await home();
     const origin = join(at, "origin");
     await mkdir(origin);
-    await exec("git", ["init", "-q", "-b", "main", origin]);
+    await execa("git", ["init", "-q", "-b", "main", origin]);
     await writeFile(join(origin, "README.md"), "hello");
-    await exec("git", ["-C", origin, "add", "."]);
-    await exec("git", [
+    await execa("git", ["-C", origin, "add", "."]);
+    await execa("git", [
       "-C",
       origin,
       "-c",
@@ -398,9 +419,8 @@ describe("a real git", () => {
     });
     expect(done.display).toBe("~/Developer/copy");
     expect(existsSync(join(at, "Developer/copy/README.md"))).toBe(true);
-    expect((await places.list("~/Developer")).entries).toMatchObject([
-      { name: "copy", git: true },
-    ]);
+    const listing = await places.list("~/Developer");
+    expect(listing.entries).toMatchObject([{ name: "copy", git: true }]);
     const failed = await places.serve({
       op: "clone",
       url: `file://${join(at, "nope")}`,
@@ -417,7 +437,7 @@ describe("a real git", () => {
 it("leaves a concurrent writer’s clone destination alone", async () => {
   const root = await home();
   const origin = join(root, "source");
-  await exec("git", ["init", "-q", "-b", "main", origin]);
+  await execa("git", ["init", "-q", "-b", "main", origin]);
   const target = join(root, "checkout");
   const marker = join(target, "work.txt");
   const places = new Places({
@@ -434,7 +454,7 @@ it("leaves a concurrent writer’s clone destination alone", async () => {
   });
   const result = await places.serve({
     op: "clone",
-    url: "file://" + origin,
+    url: `file://${origin}`,
     target,
   });
   expect(result).toMatchObject({ ok: false, failure: { code: "exists" } });

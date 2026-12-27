@@ -24,17 +24,17 @@
 
 ### 状态
 
-`packages/client-contracts/src/wire.ts:66` 声明了唯一一个状态并集：
+[客户端传输层](../packages/client-transport/src/index.ts) 声明了唯一一个状态并集：
 
 ```ts
-type WireStatus = "connecting" | "open" | "reconnecting";
+type WireStatus = "connecting" | "open" | "reconnecting" | "incompatible";
 ```
 
 [createHost](../apps/client/src/services/host.ts) 还记录连续失败次数和三个标记。
 
 | 名字            | 含义                                         | 位置                 |
 | --------------- | -------------------------------------------- | -------------------- |
-| `status`        | 上面三个值；`paused` 时留在 `"reconnecting"` | wire.ts:66           |
+| `status`        | 上面四个值；`paused` 时留在 `"reconnecting"` | wire.ts:66           |
 | `failures`      | 连续几次尝试没拿到 hello                     | host.ts:315-330      |
 | `everConnected` | 本次运行连上过至少一次                       | host.ts:203          |
 | `paused`        | 已暂停自动重试，唤醒条件取决于连接方式       | host.ts `createHost` |
@@ -47,7 +47,7 @@ type WireStatus = "connecting" | "open" | "reconnecting";
 | 从                          | 事件                    | 守卫                      | 到                                | 代码              |
 | --------------------------- | ----------------------- | ------------------------- | --------------------------------- | ----------------- |
 | 任意                        | `start(address)`        | —                         | `connecting`，计数清零            | host.ts:269-330   |
-| `connecting`/`reconnecting` | `hello`                 | 收到第一帧                | `open`，`attempts=0`，`ever=TRUE` | host.ts:307-314   |
+| `connecting`/`reconnecting` | `hello`                 | 版本相同且结构有效        | `open`，`attempts=0`，`ever=TRUE` | host.ts:307-314   |
 | `connecting`/`reconnecting` | `lost()` 且从未 hello   | 计数 +1；≥5 **且** `ever` | `givenUp`，否则 `reconnecting`    | host.ts:315-330   |
 | `open`                      | `lost()`                | —                         | `reconnecting`                    | wire.ts `dropped` |
 | `reconnecting`              | `retryNow` / 退避计时器 | 有 socket 时不可重入      | `connecting`                      | wire.ts:283-291   |
@@ -55,15 +55,17 @@ type WireStatus = "connecting" | "open" | "reconnecting";
 | `reconnecting`              | 2 s 宽限到期            | —                         | 显示「已断开」                    | host.ts:220-228   |
 | 任意                        | `close()`               | —                         | `closed`，等待中的调用全部拒绝    | wire.ts:296-306   |
 
+[协议版本](adr/0012-client-protocol.md)不一致或握手损坏时，传输层会清空旧操作和状态，进入 `incompatible`。自动退避、定时唤醒和手机网络变化都不能恢复业务连接。用户更新后可显式重连。下方的 TLC 模型只描述版本匹配时的网络故障。
+
 ### 手机中转
 
-[createHost](../apps/client/src/services/host.ts) 对原生端的中转连接监听 nsh 的 `network` 和 `lifecycle`。前台恢复联网、网络类型改变、蜂窝数据限制解除或应用回到前台时，会调用 [Wire.wake](../packages/client-contracts/src/wire.ts)。等待重试时立即连接。已配对的连接若在握手，最多再等 5 秒。已经收到 `hello` 且主机支持心跳时，立即通过加密连接检查主机，5 秒内收到任何主机帧就保留连接。已有心跳的期限只能缩短。首次配对仍有完整的握手时间。
+[createHost](../apps/client/src/services/host.ts) 对原生端的中转连接监听 nsh 的 `network` 和 `lifecycle`。前台恢复联网、网络类型改变、蜂窝数据限制解除或应用回到前台时，会调用 [Wire.wake](../packages/client-transport/src/index.ts)。等待重试时立即连接。已配对的连接若在握手，最多再等 5 秒。已经收到 `hello` 且主机支持心跳时，立即通过加密连接检查主机，5 秒内收到任何主机帧就保留连接。已有心跳的期限只能缩短。首次配对仍有完整的握手时间。
 
 - 前台短暂断开后，重试间隔从 500 毫秒逐步增加到 10 秒，连上后重置。使用邀请码时自动重试至少等到中转规定的冷却间隔。
 - 系统明确离线时暂停重试。后台连续失败 5 次也暂停，主机更新进行中除外。等前台联网后继续，期间不启动 60 秒定时器。
 - 暂停只取消排队的重试，保留当前工作区、聊天列表和订阅。恢复时重新订阅，断线时未收到答复的调用仍会失败，不自动重发。
 
-验证见[手机唤醒测试](../apps/client/test/mobile-wake.test.tsx)和 [Wire 测试](../packages/client-contracts/test/wire.test.ts)。下方 TLC 结论只覆盖默认策略。
+验证见[手机唤醒测试](../apps/client/test/mobile-wake.test.tsx)和 [Wire 测试](../packages/client-transport/test/wire.test.ts)。下方 TLC 结论只覆盖默认策略。
 
 ### TLC 结论
 
@@ -458,7 +460,7 @@ disabled | connecting | connected | needs_reauth | error | target_unavailable
 
 ### 附属 Bug Review
 
-[有界模型](../tools/tla-ts/models/bug-review-gate.tla.ts)与[任务执行器](../apps/host/src/tasks/bug-review-gate.ts)共用工作区互斥、轮次和结论判断。单任务两轮范围内检查工作区互斥、轮次上限、工具出口、恢复前禁止交接、人类抢占和终止后无孤儿评审六条不变量。模型将文件恢复抽象成一步，实际字节与索引由 Reposcan 测试覆盖。
+[有界模型](../tools/tla-ts/models/bug-review-gate.tla.ts)与[任务执行器](../apps/host/src/tasks/bug-review-gate.ts)共用工作区互斥、轮次和结论判断。Bug 评审以真实子任务挂在父任务下并与父任务共享同一工作区互斥域（不新建 worktree）。单任务两轮范围内检查工作区互斥、轮次上限、工具出口、恢复前禁止交接、人类抢占和终止后无孤儿评审六条不变量。模型将文件恢复抽象成一步，实际字节与索引由 Reposcan 测试覆盖。
 
 运行 `pnpm tla:ts models bug-review-gate --verbose --expect-clean`。
 
@@ -681,7 +683,7 @@ node tools/tla/run.mjs --only TaskBoard --verbose
 | 18 | `apps/client/src/components/machine-link.tsx` 的 `machineLinkWhat`                                                             | 只有旧的机器链接语用；`MachineLinkWhat` 这个类型仍被 `machineLinkText` 用，函数本身没人调            | 全仓 1 次出现                                                  |
 | 19 | `apps/client/src/components/agent-face-motion.tsx`（整文件 + 它的 fixture 与用例）                                             | 文件自己写着「Not used on any screen yet」；除了那条 fixture，没有任何入口引用它                     | `reach.mjs` 从 `App.tsx` 到不了；全仓只有 test 引用            |
 | 20 | `emptyTotals`（`apps/host/src/usage/index.ts`）                                                                                | 只是 `emptyUsageTotals()` 的一层包装，没有调用者                                                     | 全仓 1 次出现                                                  |
-| 21 | `ErrorsOf`（`apps/remote/src/protocol.ts`）                                                                                    | 给方法的错误码起的泛型别名，没有用上                                                                 | 全仓 1 次出现                                                  |
+| 21 | `ErrorsOf`（`packages/remote-protocol/src/index.ts`）                                                                          | 给方法的错误码起的泛型别名，没有用上                                                                 | 全仓 1 次出现                                                  |
 | 22 | `LLM_PROVIDER_ID`（`client-contracts/src/llm.ts`）、`OperationAction`（`operations.ts`）、`MachineInstallView`（`product.ts`） | 三个都属于这台主机从不注册的家族（`llm.*`、`machines.install`，见 §2 的注册表实测）                  | 各 1 次出现；`machines.install` 从不在 `hello.ops` 里          |
 | 23 | i18n `taskOwnWorktree`、`taskOwnWorktrees`、`taskProjectDirectory`、`taskToday`、`taskYesterday`                               | 读者正是 17 里删掉的那几个函数                                                                       | grep 每条 key 在 `apps/client` 为 0                            |
 
@@ -917,7 +919,7 @@ TLC：**39 个可达状态，6 条不变量、1 条时序性质通过**（`Termi
 
 ## 18. 电脑操作：helper 的状态、审批提问和动作意向
 
-这一块没有 TLA+ 模型，`pnpm tla` 不跑它。三张表都照代码写（[电脑操作](subsystems/computer-use.md)），最后一列是证明它的主机测试（`apps/host/test/computer-*.test.ts`）。决定见 [ADR-0012](adr/0012-computer-use.md)。
+这一块没有 TLA+ 模型，`pnpm tla` 不跑它。三张表都照代码写（[电脑操作](subsystems/computer-use.md)），最后一列是证明它的主机测试（`apps/host/test/computer-*.test.ts`）。决定见 [ADR-0014](adr/0014-computer-use.md)。
 
 ### 18.1 helper 的状态（`HelperStanding`）
 

@@ -154,7 +154,7 @@ async function ensureNoSymlinkFile(
   relPath: string,
 ): Promise<string> {
   const realRoot = await resolveVerifiedRoot(root);
-  const parts = relPath.split(/[\\/]/);
+  const parts = relPath.split(/[\\/]/u);
   let cursor = realRoot;
   for (let i = 0; i < parts.length; i += 1) {
     cursor = join(cursor, parts[i]!);
@@ -210,7 +210,7 @@ async function ensureNoSymlinkParents(
   relPath: string,
 ): Promise<{ realRoot: string; full: string }> {
   const realRoot = await resolveVerifiedRoot(root);
-  const parts = relPath.split(/[\\/]/);
+  const parts = relPath.split(/[\\/]/u);
   let cursor = realRoot;
   for (let i = 0; i < parts.length - 1; i += 1) {
     cursor = join(cursor, parts[i]!);
@@ -319,7 +319,9 @@ export async function readWorkspaceArtifactLocal(
         total - readTotal,
         readTotal,
       );
-      if (bytesRead <= 0) break;
+      if (bytesRead <= 0) {
+        break;
+      }
       readTotal += bytesRead;
     }
     const after = statSnapshot(await handle.stat({ bigint: true }));
@@ -331,7 +333,9 @@ export async function readWorkspaceArtifactLocal(
     }
     return { bytes: buf, stat: snap };
   } catch (error) {
-    if (error instanceof WorkspaceArtifactError) throw error;
+    if (error instanceof WorkspaceArtifactError) {
+      throw error;
+    }
     throw new WorkspaceArtifactError(
       "file_io",
       `Could not read file: ${relPath}`,
@@ -418,7 +422,9 @@ export async function pullWorkspaceArtifactChunk(
         toRead - readTotal,
         offset + readTotal,
       );
-      if (bytesRead <= 0) break;
+      if (bytesRead <= 0) {
+        break;
+      }
       readTotal += bytesRead;
     }
     const after = statSnapshot(await handle.stat({ bigint: true }));
@@ -438,7 +444,9 @@ export async function pullWorkspaceArtifactChunk(
       stat: snap,
     };
   } catch (error) {
-    if (error instanceof WorkspaceArtifactError) throw error;
+    if (error instanceof WorkspaceArtifactError) {
+      throw error;
+    }
     throw new WorkspaceArtifactError(
       "file_io",
       `Could not read file: ${req.path}`,
@@ -486,7 +494,7 @@ export async function writeWorkspaceArtifact(
       `Artifact exceeds maximum export size (${maxBytes} bytes)`,
     );
   }
-  return await writeWorkspaceArtifactBytes({
+  return writeWorkspaceArtifactBytes({
     root: req.root,
     path: req.path,
     bytes,
@@ -527,7 +535,9 @@ export async function writeWorkspaceArtifactBytes(input: {
       );
     }
   } catch (error) {
-    if (error instanceof WorkspaceArtifactError) throw error;
+    if (error instanceof WorkspaceArtifactError) {
+      throw error;
+    }
     if (!isMissing(error)) {
       throw new WorkspaceArtifactError(
         "file_io",
@@ -565,7 +575,9 @@ export async function writeWorkspaceArtifactBytes(input: {
           );
         }
       } catch (error) {
-        if (error instanceof WorkspaceArtifactError) throw error;
+        if (error instanceof WorkspaceArtifactError) {
+          throw error;
+        }
         if (!isMissing(error)) {
           throw new WorkspaceArtifactError(
             "file_io",
@@ -614,7 +626,9 @@ export async function writeWorkspaceArtifactBytes(input: {
     if (created) {
       await rm(temp, { force: true }).catch(() => undefined);
     }
-    if (error instanceof WorkspaceArtifactError) throw error;
+    if (error instanceof WorkspaceArtifactError) {
+      throw error;
+    }
     if (errnoCode(error) === "EEXIST") {
       throw new WorkspaceArtifactError(
         "file_exists",

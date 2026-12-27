@@ -14,21 +14,13 @@
  * `draftTimeout` are read where they act, by runs, agents' questions and proposals
  * (`runner.ts`, `questions.ts`, `proposals.ts`).
  */
-import type {
-  DefaultBugReviewer,
-  DefaultBugReviewerByHost,
-  TaskBoardSettings,
-  TaskDraftTimeout,
-  TaskDispatchTiersByHost,
-  TaskDispatchTiersConfig,
-} from "@yuki/client-contracts";
-import { branchPrefix, BRANCH_PREFIX_SETTING } from "./branch-name";
-import type { Agents } from "../agents";
-import type { Settings } from "../settings";
-import type { DepsTidy } from "@yuki/reposcan";
-import type { TaskBoard } from "./board";
-import type { TaskQuestions } from "./questions";
 import {
+  type DefaultBugReviewer,
+  type DefaultBugReviewerByHost,
+  type TaskBoardSettings,
+  type TaskDraftTimeout,
+  type TaskDispatchTiersByHost,
+  type TaskDispatchTiersConfig,
   DEFAULT_TASK_ARCHIVE_DAYS,
   defaultBugReviewerForMachine,
   dispatchTiersForMachine,
@@ -43,6 +35,12 @@ import {
   TASK_DRAFT_TIMEOUT_ACTIONS,
   TASK_DRAFT_TIMEOUT_MINUTES,
 } from "@yuki/client-contracts";
+import { branchPrefix, BRANCH_PREFIX_SETTING } from "./branch-name";
+import type { Agents } from "../agents";
+import type { Settings } from "../settings";
+import type { DepsTidy } from "@yuki/reposcan";
+import type { TaskBoard } from "./board";
+import type { TaskQuestions } from "./questions";
 
 /** The setting's key: a number of days from `TASK_ARCHIVE_DAYS`, or null for never. */
 const ARCHIVE_AFTER_SETTING = "tasks.archiveAfterDays";
@@ -176,21 +174,25 @@ function checkedDraftTimeout(
   current: TaskDraftTimeout,
   input: unknown,
 ): TaskDraftTimeout {
-  if (typeof input !== "object" || input === null || Array.isArray(input))
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
     throw new Error("draftTimeout is an object of enabled, minutes and action");
+  }
   const raw = input as Record<string, unknown>;
-  if (raw.enabled !== undefined && typeof raw.enabled !== "boolean")
+  if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") {
     throw new Error(
       `draftTimeout.enabled is true or false, not ${JSON.stringify(raw.enabled)}`,
     );
-  if (raw.minutes !== undefined && !isMinutes(raw.minutes))
+  }
+  if (raw.minutes !== undefined && !isMinutes(raw.minutes)) {
     throw new Error(
       `draftTimeout.minutes is a whole number from ${TASK_DRAFT_TIMEOUT_MINUTES.min} to ${TASK_DRAFT_TIMEOUT_MINUTES.max}, not ${JSON.stringify(raw.minutes)}`,
     );
-  if (raw.action !== undefined && !isAction(raw.action))
+  }
+  if (raw.action !== undefined && !isAction(raw.action)) {
     throw new Error(
       `draftTimeout.action is one of ${TASK_DRAFT_TIMEOUT_ACTIONS.join(", ")}, not ${JSON.stringify(raw.action)}`,
     );
+  }
   return {
     enabled: raw.enabled ?? current.enabled,
     minutes: raw.minutes ?? current.minutes,
@@ -273,24 +275,27 @@ export function saveBoardSettings(
   if (
     input.reactToResults !== undefined &&
     typeof input.reactToResults !== "boolean"
-  )
+  ) {
     throw new Error(
       `reactToResults is true or false, not ${JSON.stringify(input.reactToResults)}`,
     );
+  }
   if (
     input.autoAnswerAsks !== undefined &&
     typeof input.autoAnswerAsks !== "boolean"
-  )
+  ) {
     throw new Error(
       `autoAnswerAsks is true or false, not ${JSON.stringify(input.autoAnswerAsks)}`,
     );
+  }
   if (
     input.createTasksDirectly !== undefined &&
     typeof input.createTasksDirectly !== "boolean"
-  )
+  ) {
     throw new Error(
       `createTasksDirectly is true or false, not ${JSON.stringify(input.createTasksDirectly)}`,
     );
+  }
   const currentGlobalTiers = dispatchTiers(settings);
   const currentByHostTiers = dispatchTiersByHost(settings);
   const tiers = input.dispatchTiers;
@@ -302,7 +307,9 @@ export function saveBoardSettings(
     }
     const kept = tierAgentIds(currentGlobalTiers);
     for (const id of tierAgentIds(tiers)) {
-      if (kept.has(id)) continue;
+      if (kept.has(id)) {
+        continue;
+      }
       requireOrdinaryMachineAgent(
         agents,
         id,
@@ -330,7 +337,9 @@ export function saveBoardSettings(
         ),
       );
       for (const id of tierAgentIds(hostTiers)) {
-        if (kept.has(id)) continue;
+        if (kept.has(id)) {
+          continue;
+        }
         requireOrdinaryMachineAgent(
           agents,
           id,
@@ -348,8 +357,9 @@ export function saveBoardSettings(
       : currentByHostTiers;
   const reviewer = input.defaultBugReviewer;
   if (reviewer != null) {
-    if (!isDefaultBugReviewer(reviewer))
+    if (!isDefaultBugReviewer(reviewer)) {
       throw new Error("Choose one default bug reviewer");
+    }
     if ("agentId" in reviewer) {
       requireOrdinaryMachineAgent(
         agents,
@@ -359,8 +369,12 @@ export function saveBoardSettings(
         "reviewer",
       );
     }
-    if ("tier" in reviewer && !nextGlobalTiers[reviewer.tier]?.length)
+    if (
+      "tier" in reviewer &&
+      (nextGlobalTiers[reviewer.tier]?.length ?? 0) === 0
+    ) {
       throw new Error("Choose a configured review tier");
+    }
   }
   const reviewerByHost = input.defaultBugReviewerByHost;
   if (reviewerByHost !== undefined) {
@@ -370,7 +384,9 @@ export function saveBoardSettings(
       );
     }
     for (const [machineId, hostReviewer] of Object.entries(reviewerByHost)) {
-      if (hostReviewer === null) continue;
+      if (hostReviewer === null) {
+        continue;
+      }
       if ("agentId" in hostReviewer) {
         requireOrdinaryMachineAgent(
           agents,
@@ -387,7 +403,7 @@ export function saveBoardSettings(
           },
           machineId,
         );
-        if (!effective[hostReviewer.tier]?.length) {
+        if ((effective[hostReviewer.tier]?.length ?? 0) === 0) {
           throw new Error("Choose a configured review tier");
         }
       }
@@ -414,13 +430,16 @@ export function saveBoardSettings(
     days !== undefined &&
     days !== null &&
     !(TASK_ARCHIVE_DAYS as readonly unknown[]).includes(days)
-  )
+  ) {
     throw new Error(
       `archiveAfterDays is one of ${TASK_ARCHIVE_DAYS.join(", ")} or null, not ${JSON.stringify(days)}`,
     );
+  }
   const agentMachineOf = (agentId: string): string | undefined => {
     const agent = agents.get(agentId);
-    if (!agent || agent.systemRole) return undefined;
+    if (!agent || agent.systemRole) {
+      return undefined;
+    }
     return agent.machineId ?? primaryMachineId;
   };
   return settings.transaction(() => {
@@ -433,8 +452,13 @@ export function saveBoardSettings(
     if (tiers !== undefined) {
       settings.set(DISPATCH_TIERS_SETTING, tiers);
       const previous = defaultBugReviewer(settings);
-      if (previous && "tier" in previous && !tiers[previous.tier]?.length)
+      if (
+        previous &&
+        "tier" in previous &&
+        (tiers[previous.tier]?.length ?? 0) === 0
+      ) {
         settings.set(DEFAULT_REVIEWER_SETTING, null);
+      }
       for (const [machineId, hostReviewer] of Object.entries(
         nextReviewerByHost,
       )) {
@@ -442,7 +466,7 @@ export function saveBoardSettings(
           !Object.hasOwn(nextByHostTiers, machineId) &&
           hostReviewer &&
           "tier" in hostReviewer &&
-          !tiers[hostReviewer.tier]?.length
+          (tiers[hostReviewer.tier]?.length ?? 0) === 0
         ) {
           nextReviewerByHost[machineId] = null;
           writeReviewerByHost = true;
@@ -468,31 +492,40 @@ export function saveBoardSettings(
         if (
           previous &&
           "tier" in previous &&
-          !hostTiers[previous.tier]?.length
+          (hostTiers[previous.tier]?.length ?? 0) === 0
         ) {
           nextReviewerByHost[machineId] = null;
           writeReviewerByHost = true;
         }
       }
     }
-    if (reviewer !== undefined)
+    if (reviewer !== undefined) {
       settings.set(DEFAULT_REVIEWER_SETTING, reviewer);
-    if (writeReviewerByHost)
+    }
+    if (writeReviewerByHost) {
       settings.set(DEFAULT_REVIEWER_BY_HOST_SETTING, nextReviewerByHost);
+    }
     if (prefix !== undefined) {
       settings.set(BRANCH_PREFIX_SETTING, prefix);
     }
-    if (nextDispatchPrompt !== undefined)
+    if (nextDispatchPrompt !== undefined) {
       settings.set(DISPATCH_PROMPT_SETTING, nextDispatchPrompt);
-    if (days !== undefined) settings.set(ARCHIVE_AFTER_SETTING, days);
-    if (input.reactToResults !== undefined)
+    }
+    if (days !== undefined) {
+      settings.set(ARCHIVE_AFTER_SETTING, days);
+    }
+    if (input.reactToResults !== undefined) {
       settings.set(REACT_TO_RESULTS_SETTING, input.reactToResults);
-    if (input.autoAnswerAsks !== undefined)
+    }
+    if (input.autoAnswerAsks !== undefined) {
       settings.set(AUTO_ANSWER_ASKS_SETTING, input.autoAnswerAsks);
-    if (input.createTasksDirectly !== undefined)
+    }
+    if (input.createTasksDirectly !== undefined) {
       settings.set(CREATE_TASKS_DIRECTLY_SETTING, input.createTasksDirectly);
-    if (draftTimeout !== undefined)
+    }
+    if (draftTimeout !== undefined) {
       settings.set(DRAFT_TIMEOUT_SETTING, draftTimeout);
+    }
     return boardSettings(settings);
   });
 }
@@ -525,15 +558,21 @@ export class TaskArchiver {
 
   /** Look now, and every hour until `stop`; a clock left off (`timer: false`) looks never here. */
   start(): void {
-    if (this.#deps.timer === false || this.#interval !== undefined) return;
+    if (this.#deps.timer === false || this.#interval !== undefined) {
+      return;
+    }
     this.sweep();
-    this.#interval = setInterval(() => this.sweep(), HOUR);
+    this.#interval = setInterval(() => {
+      this.sweep();
+    }, HOUR);
     // An hourly tidy is no reason for a process to stay up.
     (this.#interval as { unref?: () => void }).unref?.();
   }
 
   stop(): void {
-    if (this.#interval !== undefined) clearInterval(this.#interval);
+    if (this.#interval !== undefined) {
+      clearInterval(this.#interval);
+    }
     this.#interval = undefined;
   }
 
@@ -566,7 +605,9 @@ export class TaskArchiver {
         );
     }
     const { archiveAfterDays } = boardSettings(this.#deps.settings);
-    if (archiveAfterDays === null) return [];
+    if (archiveAfterDays === null) {
+      return [];
+    }
     try {
       return this.#deps.board.archiveStale(archiveAfterDays, now);
     } catch (error) {

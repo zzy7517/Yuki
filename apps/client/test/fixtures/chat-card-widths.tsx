@@ -1,3 +1,4 @@
+import { type Layout, Fonts, Palette, SafeArea, Screen } from "../../src/ui";
 import type {
   AgentView,
   BoardTaskView,
@@ -6,19 +7,13 @@ import type {
   ProjectView,
   TimelineSection,
 } from "@yuki/client-contracts";
-import type { Layout } from "../../src/components";
+import { palette } from "../../src/components";
 import { createAppearancePreferences } from "../../src/app/appearance-preferences";
 import type { ChatWidth } from "../../src/pages/settings/appearance";
 import { colorScheme, mount, signal, UrlScheme, windowSize } from "nsh";
 import { currentWindow } from "nsh/desktop";
 import { Workspace } from "../../src/app/workspace";
-import {
-  palette,
-  Fonts,
-  Palette,
-  SafeArea,
-  Screen,
-} from "../../src/components";
+
 import {
   AttachmentFiles,
   createAttachmentFiles,
@@ -77,8 +72,8 @@ const base = {
   rootMessageId: null,
   replyToId: null,
   mentions: [] as string[],
-  createdAt: 1732500000000,
-  updatedAt: 1732500000000,
+  createdAt: 1_732_500_000_000,
+  updatedAt: 1_732_500_000_000,
 };
 
 const task: BoardTaskView = {
@@ -91,8 +86,8 @@ const task: BoardTaskView = {
   conversationId: "group",
   runStatus: "running",
   comments: 0,
-  createdAt: 1732500000000,
-  updatedAt: 1732500000000,
+  createdAt: 1_732_500_000_000,
+  updatedAt: 1_732_500_000_000,
 };
 
 const messages: MessageView[] = [
@@ -168,10 +163,11 @@ function Fixture() {
     parsed.searchParams.get("theme") === "dark" ? "dark" : "light";
   const { theme, paletteId, changePalette, changeTheme } =
     createAppearancePreferences();
-  theme.set(initialTheme);
+  changeTheme(initialTheme);
   const mode = parsed.searchParams.get("mode");
-  if (mode === "fullScreen" || mode === "maximized")
+  if (mode === "fullScreen" || mode === "maximized") {
     currentWindow().setMode(mode);
+  }
 
   const host = createHost();
   const folders = parsed.searchParams.has("folders");

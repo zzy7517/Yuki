@@ -1,4 +1,4 @@
-import { computed, View } from "nsh";
+import { computed, View, type JSX } from "nsh";
 import { row } from "./theme";
 import { control, space } from "./tokens";
 import { uiText } from "../i18n";
@@ -10,13 +10,17 @@ export function MasterDetailNav(props: {
   ids: string[];
   selectedId: string;
   onSelect: (id: string) => void;
-}) {
+}): JSX.Element {
   const position = computed(() => props.ids.indexOf(props.selectedId));
-  function move(by: -1 | 1) {
+  function move(by: -1 | 1): void {
     const index = position();
-    if (index < 0) return;
+    if (index < 0) {
+      return;
+    }
     const id = props.ids[index + by];
-    if (id) props.onSelect(id);
+    if (id) {
+      props.onSelect(id);
+    }
   }
   return (
     <If when={props.ids.length > 1 && position() >= 0}>
@@ -29,7 +33,9 @@ export function MasterDetailNav(props: {
           tooltip={uiText("detailPrevious")}
           size={control.md}
           disabled={position() === 0}
-          onPress={() => move(-1)}
+          onPress={() => {
+            move(-1);
+          }}
         />
         <Label
           variant="caption"
@@ -43,7 +49,9 @@ export function MasterDetailNav(props: {
           tooltip={uiText("detailNext")}
           size={control.md}
           disabled={position() === props.ids.length - 1}
-          onPress={() => move(1)}
+          onPress={() => {
+            move(1);
+          }}
         />
       </View>
     </If>

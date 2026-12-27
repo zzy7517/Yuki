@@ -1,3 +1,4 @@
+import { isRecord, parseJson } from "@yuki/json";
 import type { GroupSectionName } from "./group-sections";
 import { createStoredSignal } from "../services/stored";
 
@@ -17,14 +18,18 @@ const names: readonly GroupSectionName[] = ["working", "archived"];
 /** The sections a stored choice names, or none when what was stored is not one. */
 function entriesIn(raw: string): Record<string, boolean> {
   try {
-    const saved: unknown = JSON.parse(raw);
-    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return {};
-    const held = saved as Record<string, unknown>;
-    return Object.fromEntries(
-      names
-        .filter((name) => typeof held[name] === "boolean")
-        .map((name) => [name, held[name] as boolean]),
-    );
+    const saved = parseJson(raw);
+    if (!isRecord(saved)) {
+      return {};
+    }
+    const entries: Record<string, boolean> = {};
+    for (const name of names) {
+      const value = saved[name];
+      if (typeof value === "boolean") {
+        entries[name] = value;
+      }
+    }
+    return entries;
   } catch {
     return {};
   }

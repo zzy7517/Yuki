@@ -43,7 +43,7 @@ it("uses the selected remote workspace for discovery and dictation without openi
       );
       for (const kind of ["commands", "skills", "mcpServers", "tools"]) {
         expect(
-          await client.ask("runtime." + kind, {
+          await client.ask(`runtime.${kind}`, {
             runtimeId,
             installation: remote.installation,
             cwd: dir,
@@ -88,4 +88,4 @@ it("uses the selected remote workspace for discovery and dictation without openi
     remove(daemon);
     rmSync(dir, { recursive: true, force: true });
   }
-}, 30000);
+}, 30_000);

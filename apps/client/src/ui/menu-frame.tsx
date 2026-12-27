@@ -1,6 +1,7 @@
-import type { JSX, ViewRef, ViewStyle } from "nsh";
-import type { Layout } from "./theme";
 import {
+  type JSX,
+  type ViewRef,
+  type ViewStyle,
   context,
   effect,
   platform,
@@ -9,6 +10,8 @@ import {
   signal,
   View,
 } from "nsh";
+import { type Layout, colors, focusRing, Screen } from "./theme";
+
 import {
   Menu,
   MenuItem,
@@ -24,7 +27,7 @@ import { EmptyMenu } from "./empty";
 import { hoverFade, menuMotion, pressFade } from "./motion";
 import { screenInsets } from "./safe-area";
 import { SmoothScroll } from "./smooth-scroll";
-import { colors, focusRing, Screen } from "./theme";
+
 import { icon, radius, shadow, space, weight } from "./tokens";
 import { Icon, Label } from "./text";
 import { canHover, touchScreen, touchRow } from "./pointer";
@@ -49,7 +52,9 @@ export function menuEngine(
   presentation: MenuPresentation,
   desktop: boolean = platform.desktop,
 ): MenuEngine {
-  if (presentation === "popup") return desktop ? "menu" : "popover";
+  if (presentation === "popup") {
+    return desktop ? "menu" : "popover";
+  }
   return "sheet";
 }
 
@@ -72,12 +77,12 @@ const MenuHost = context<{
 });
 
 /** Whether the menu around it is a sheet: rows take the sheet's padding. */
-export function inSheet() {
+export function inSheet(): boolean {
   return MenuHost().sheet;
 }
 
 /** The grabber at the top of a sheet. */
-function Grabber() {
+function Grabber(): JSX.Element {
   const c = colors();
   return (
     <View
@@ -135,37 +140,52 @@ export function MenuFrame(props: {
    */
   scroll?: boolean;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   const layout = Screen();
-  const sheet = () => menuPresentation(layout()) === "sheet";
-  const engine = () => {
-    if (props.sideMenu && !sheet()) return "menu";
+  const sheet = (): boolean => menuPresentation(layout()) === "sheet";
+  const engine = (): MenuEngine => {
+    if (props.sideMenu === true && !sheet()) {
+      return "menu";
+    }
     const drawn = menuEngine(menuPresentation(layout()));
-    return props.scroll && drawn === "menu" ? "popover" : drawn;
+    return props.scroll === true && drawn === "menu" ? "popover" : drawn;
   };
   const own = signal(false);
-  const opened = () => !props.disabled && (props.open ?? own());
-  const change = (next: boolean) => {
-    if (next && props.disabled) return;
+  const opened = (): boolean =>
+    props.disabled !== true && (props.open ?? own());
+  const change = (next: boolean): void => {
+    if (next && props.disabled === true) {
+      return;
+    }
     own.set(next);
     props.onOpenChange?.(next);
   };
-  const close = () => change(false);
+  const close = (): void => {
+    change(false);
+  };
   // Sheets and popovers show one submenu in place. Native menus open their own flyouts.
-  const page = signal<MenuPage | undefined>(undefined);
-  const back = () => page.set(undefined);
+  const page = signal<MenuPage | undefined>();
+  const back = (): void => {
+    page.set(undefined);
+  };
   trackPopup(opened);
   effect(() => {
-    if (!opened()) back();
+    if (!opened()) {
+      back();
+    }
   });
   // Backdrop and Escape dismiss the active page before closing the menu.
-  const asked = (next: boolean) => {
-    if (!next && page()) back();
-    else change(next);
+  const asked = (next: boolean): void => {
+    if (!next && page()) {
+      back();
+    } else {
+      change(next);
+    }
   };
   const surfaceInsets = screenInsets();
-  const bottomInset = () => Math.max(safeArea().bottom, surfaceInsets().bottom);
+  const bottomInset = (): number =>
+    Math.max(safeArea().bottom, surfaceInsets().bottom);
   const rise = () => menuMotion(props.align ?? "start", reduceMotion());
   const popupStyle = (): ViewStyle => ({
     borderRadius: radius.md,
@@ -177,14 +197,15 @@ export function MenuFrame(props: {
     ...props.popupStyle,
     ...rise().style,
   });
-  const popupMaxHeight = () => {
+  const popupMaxHeight = (): number | undefined => {
     const available = room();
     const explicit =
       typeof props.popupStyle?.maxHeight === "number"
         ? props.popupStyle.maxHeight
         : undefined;
-    if (available !== undefined && explicit !== undefined)
+    if (available !== undefined && explicit !== undefined) {
       return Math.min(available, explicit);
+    }
     return available ?? explicit;
   };
   const sheetStyle = (): ViewStyle => {
@@ -202,8 +223,8 @@ export function MenuFrame(props: {
     };
   };
   // The popover's rows scroll within the room on its side, as a menu's do.
-  const room = signal<number | undefined>(undefined);
-  const contentBody = (native: boolean) => (
+  const room = signal<number | undefined>();
+  const contentBody = (native: boolean): JSX.Element => (
     <Compact>
       {/* Keep the root mounted so Back preserves the rows' local state. */}
       <View testID="menu-root" style={{ display: page() ? "none" : undefined }}>
@@ -229,17 +250,21 @@ export function MenuFrame(props: {
     sheet: sheet(),
     close,
     openPage: (next: MenuPage) => {
-      if (!native) page.set(next);
+      if (!native) {
+        page.set(next);
+      }
     },
   });
-  const viaMenu = () => (
+  const viaMenu = (): JSX.Element => (
     <Menu
-      placement={props.sideMenu ? "right" : "bottom"}
+      placement={props.sideMenu === true ? "right" : "bottom"}
       align={props.align ?? "start"}
       offset={props.offset ?? space[4]}
       margin={props.margin ?? space[8]}
-      open={props.disabled ? false : props.open}
-      onOpenChange={(event) => asked(event.open)}
+      open={props.disabled === true ? false : props.open}
+      onOpenChange={(event) => {
+        asked(event.open);
+      }}
       popupStyle={sheet() ? sheetStyle() : popupStyle()}
       popupStartingStyle={sheet() ? undefined : rise().starting}
       popupEndingStyle={sheet() ? undefined : rise().ending}
@@ -251,7 +276,7 @@ export function MenuFrame(props: {
       </MenuHost.Provider>
     </Menu>
   );
-  const viaPopover = () => (
+  const viaPopover = (): JSX.Element => (
     <MenuHost.Provider value={host(false)}>
       <Popover
         placement="bottom"
@@ -259,8 +284,12 @@ export function MenuFrame(props: {
         offset={props.offset ?? space[4]}
         margin={props.margin ?? space[8]}
         open={opened()}
-        onOpenChange={(event) => asked(event.open)}
-        onPosition={(event) => room.set(event.available.height)}
+        onOpenChange={(event) => {
+          asked(event.open);
+        }}
+        onPosition={(event) => {
+          room.set(event.available.height);
+        }}
         popupStyle={{ ...popupStyle(), maxHeight: popupMaxHeight() }}
         popupStartingStyle={rise().starting}
         popupEndingStyle={rise().ending}
@@ -285,12 +314,17 @@ export function MenuFrame(props: {
   );
   // One node. A phone sheet is the trigger and a closed sheet; in a row that spaces its
   // children out, those two shared the gap and the trigger stood in the middle.
-  const viaSheet = () => (
+  const viaSheet = (): JSX.Element => (
     <View style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}>
       <If
         when={props.label}
         else={
-          <View onPress={() => change(!opened())} style={{ minWidth: 0 }}>
+          <View
+            onPress={() => {
+              change(!opened());
+            }}
+            style={{ minWidth: 0 }}
+          >
             {props.trigger}
           </View>
         }
@@ -300,7 +334,9 @@ export function MenuFrame(props: {
             role="button"
             accessibilityLabel={label()}
             accessibilityState={{ expanded: opened() }}
-            onPress={() => change(!opened())}
+            onPress={() => {
+              change(!opened());
+            }}
             focusVisibleStyle={focusRing(c())}
             style={{ minWidth: 0 }}
           >
@@ -313,7 +349,9 @@ export function MenuFrame(props: {
         <Sheet
           side="bottom"
           open={opened()}
-          onOpenChange={(event) => asked(event.open)}
+          onOpenChange={(event) => {
+            asked(event.open);
+          }}
           popupStyle={{ ...sheetStyle(), maxHeight: sheetMaxHeight }}
           backdropStyle={{ backgroundColor: c().sheetScrim }}
         >
@@ -353,7 +391,7 @@ export function MenuFrame(props: {
  * The row above a submenu's page: Back, and the page's name. In a sheet it stands where the
  * menu's own title row does, under the grabber; in a popover it is the first row.
  */
-function MenuBack(props: { title: string; onBack: () => void }) {
+function MenuBack(props: { title: string; onBack: () => void }): JSX.Element {
   const c = colors();
   return (
     <View
@@ -396,7 +434,7 @@ function MenuBack(props: { title: string; onBack: () => void }) {
 
 /** A menu with nothing to choose: one muted line, no art, no button. In a menu the platform
  * draws, a disabled item holds it. */
-function NoMenuChoices(props: { text: string; native: boolean }) {
+function NoMenuChoices(props: { text: string; native: boolean }): JSX.Element {
   const line = (
     <EmptyMenu
       title={props.text}
@@ -432,7 +470,7 @@ export function MenuRow(props: {
   style: ViewStyle;
   onSelect: () => void;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   const host = MenuHost();
   const hover = canHover ? { backgroundColor: c().selected } : undefined;
@@ -461,7 +499,9 @@ export function MenuRow(props: {
           }}
           disabled={props.disabled}
           onPress={() => {
-            if (props.closeOnSelect !== false) host.close();
+            if (props.closeOnSelect !== false) {
+              host.close();
+            }
             props.onSelect();
           }}
           hoverStyle={host.sheet ? hover : canHover ? fill : undefined}
@@ -492,7 +532,7 @@ export function MenuRow(props: {
 }
 
 /** A rule between a `MenuFrame`'s groups. */
-export function MenuRule(props: { style: ViewStyle }) {
+export function MenuRule(props: { style: ViewStyle }): JSX.Element {
   return (
     <If when={MenuHost().native} else={<View style={props.style} />}>
       <MenuSeparator style={props.style} />
@@ -506,15 +546,17 @@ export function MenuSub(props: {
   title: string;
   trigger: (open: () => void) => JSX.Element;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const host = MenuHost();
-  const open = () =>
+  const open = (): void => {
     host.openPage({
       id: props.id,
       title: props.title,
       content: () => props.children,
     });
-  if (host.native)
+  };
+  if (host.native) {
     return <Submenu trigger={props.trigger(open)}>{props.children}</Submenu>;
+  }
   return props.trigger(open);
 }

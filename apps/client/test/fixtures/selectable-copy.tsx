@@ -1,3 +1,4 @@
+import { SettingGroup, Selectable } from "../../src/ui";
 import { mount, signal, Text, View } from "nsh";
 import { Terminal, type TerminalRef } from "nsh/base";
 import { chatText } from "../../src/components/editor";
@@ -6,15 +7,13 @@ import {
   shownSelection,
   takeShownCopies,
 } from "../../src/ui/shown-selection";
-import { SettingGroup } from "../../src/ui/setting";
-import { Selectable } from "../../src/ui/selectable";
 
 function MountedShownOwner(props: { onSelect: (fn: () => void) => void }) {
   const owner = {};
   takeShownCopies(owner);
-  props.onSelect(() =>
-    selectShown(owner, "ToolOutputLine", () => "ToolOutputLine"),
-  );
+  props.onSelect(() => {
+    selectShown(owner, "ToolOutputLine", () => "ToolOutputLine");
+  });
   return (
     <Selectable testID="selectable-box">
       <Text>Selectable tool output</Text>
@@ -50,7 +49,9 @@ function SelectableCopyFixture() {
       </View>
       <View
         testID="unmount-selectable"
-        onPress={() => showSelectable.set(false)}
+        onPress={() => {
+          showSelectable.set(false);
+        }}
       >
         <Text>UnmountSelectable</Text>
       </View>
@@ -64,9 +65,9 @@ function SelectableCopyFixture() {
           termRef = node ?? undefined;
         }}
         testID="terminal"
-        onData={({ data }) =>
-          termBytes.set([...termBytes(), JSON.stringify(data)])
-        }
+        onData={({ data }) => {
+          termBytes.set([...termBytes(), JSON.stringify(data)]);
+        }}
         style={{ height: 48 }}
       />
 

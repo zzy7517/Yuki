@@ -10,6 +10,7 @@
  *   stay cached_unverified without waking the CLI, returns id_only without guessing paths for
  *   runtimes lacking nativeSessionFile, and enforces remote machine scoping + offline fallbacks.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type { Runtime, Session } from "@botiverse/oar";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type {
@@ -66,11 +67,11 @@ function makeBrain(
   const createdFiles = new Map<string, string>();
   let fileDir = "";
   const base = runtimeOf(id, async (said: ScriptedTurn) => {
-    const tools = (await toolsOf(said))!;
+    const tools = expectPresent(await toolsOf(said));
     const names = (await tools.names()).sort();
     if (names.includes("finish_task")) {
       options.workerTools?.push(...names);
-      const asked = /REPORT (in_review|blocked) (.+)/.exec(said.input);
+      const asked = /REPORT (in_review|blocked) (.+)/u.exec(said.input);
       const reply = await tools.call("finish_task", {
         summary: asked?.[2] ?? `${SECRET_TRANSCRIPT} done`,
         status: asked?.[1] ?? "in_review",
@@ -79,10 +80,10 @@ function makeBrain(
       return;
     }
     const last = said.input.trimEnd().split("\n").at(-1) ?? "";
-    const call = /^CALL (\S+)(?: (.*))?$/.exec(last);
+    const call = /^CALL (\S+)(?: (.*))?$/u.exec(last);
     if (call !== null) {
       const reply = await tools.call(
-        call[1]!,
+        expectPresent(call[1]),
         call[2] === undefined ? {} : JSON.parse(call[2]),
       );
       said.say(reply.text);
@@ -103,7 +104,9 @@ function makeBrain(
     session: async (installation, sessionOptions, context) => {
       options.onOpen?.();
       const session = await base.session(installation, sessionOptions, context);
-      if (options.nativeFileOnTurn === undefined) return session;
+      if (options.nativeFileOnTurn === undefined) {
+        return session;
+      }
       const wrapped: Session = {
         ...session,
         prompt: async (input, promptOptions) => {
@@ -112,7 +115,7 @@ function makeBrain(
             writeFileSync(filePath, `{"secret":"${SECRET_TRANSCRIPT}"}\n`);
             createdFiles.set(session.id, filePath);
           }
-          return await session.prompt(input, promptOptions);
+          return session.prompt(input, promptOptions);
         },
         nativeSessionFile() {
           return Promise.resolve(createdFiles.get(this.id) ?? null);
@@ -135,7 +138,7 @@ async function askIn(
   text: string,
 ): Promise<string> {
   const sent = await world.send({ conversationId, text });
-  const reply = sent.replies.at(-1)!;
+  const reply = expectPresent(sent.replies.at(-1));
   await world.settled(conversationId, reply.id, "done");
   return (
     world.timeline(conversationId).find((row) => row.id === reply.id)?.text ??
@@ -221,10 +224,12 @@ describe("on-demand task session location and progressive disclosure", () => {
         ],
       },
     );
-    const codexTask = created[0]!;
-    const claudeTask = created[1]!;
-    const backlogTask = (
-      await world.call<TaskResults["create"]>("tasks", "create", {
+    const codexTask = expectPresent(created[0]);
+    const claudeTask = expectPresent(created[1]);
+    const createdTasks = await world.call<TaskResults["create"]>(
+      "tasks",
+      "create",
+      {
         projectId: project.id,
         status: "backlog",
         tasks: [
@@ -234,8 +239,9 @@ describe("on-demand task session location and progressive disclosure", () => {
             description: "Still in backlog",
           },
         ],
-      })
-    ).tasks[0]!;
+      },
+    );
+    const backlogTask = expectPresent(createdTasks.tasks[0]);
 
     await until(
       () => board.find(codexTask.id)?.status === "in_review",
@@ -398,8 +404,10 @@ describe("on-demand task session location and progressive disclosure", () => {
     expect(codexCached.nativeLocation.verifiedAt).toBeTruthy();
 
     // Multi-run: switch executor + rerun creates a second session while preserving run #1's metadata.
-    const execChatId = world.host.product.tasks.board.detail(codexTask.id)!
-      .executionConversationId!;
+    const execChatId = expectPresent(
+      expectPresent(world.host.product.tasks.board.detail(codexTask.id))
+        .executionConversationId,
+    );
     await world.call("conversations", "switchTaskAgent", {
       conversationId: execChatId,
       previousAgentId: codexWorkerId,
@@ -408,8 +416,9 @@ describe("on-demand task session location and progressive disclosure", () => {
     await world.call("tasks", "rerun", { taskId: codexTask.id });
     await until(
       () =>
-        world.host.product.tasks.board.detail(codexTask.id)!.runs.at(-1)
-          ?.status === "completed",
+        expectPresent(
+          world.host.product.tasks.board.detail(codexTask.id),
+        ).runs.at(-1)?.status === "completed",
       "rerun on switched executor to finish",
     );
 
@@ -466,7 +475,7 @@ describe("on-demand task session location and progressive disclosure", () => {
     );
     expect(forbidden.nativeLocation.locationStatus).toBe("forbidden");
     expect(forbidden.nativeLocation.reason).toBe("outside_managed_projects");
-  }, 60000);
+  }, 60_000);
 
   it("handles SSH remote scope, offline fallback, queued/plan/missing states, reviewer lanes, and antigravity id_only accurately", async () => {
     const project: ProjectView = {
@@ -630,12 +639,13 @@ describe("on-demand task session location and progressive disclosure", () => {
             : undefined,
       probeNativeFile: async (sessionId) => {
         probeCalls++;
-        if (sessionId === "sess-codex")
+        if (sessionId === "sess-codex") {
           return {
             kind: "verified",
             path: "/home/dev/.codex/sessions/2026/12/21/rollout-9999.jsonl",
             verifiedAt: 5000,
           };
+        }
         return { kind: "not_live" };
       },
       tempSessionCount: (id) => (id === "task-198" ? 2 : 0),
@@ -643,12 +653,15 @@ describe("on-demand task session location and progressive disclosure", () => {
 
     let authorized = true;
     const tool = locateTaskSessionTool(deps, () => {
-      if (!authorized) throw new Error("Not a managed project");
+      if (!authorized) {
+        throw new Error("Not a managed project");
+      }
     });
     const invoke = async (args: Record<string, unknown>) => {
       const res = await tool.handler(args, {} as never);
-      if (typeof res === "string")
+      if (typeof res === "string") {
         return { body: JSON.parse(res), isError: false };
+      }
       const first = res.content[0];
       const text =
         first !== undefined && first.type === "text" ? first.text : "";

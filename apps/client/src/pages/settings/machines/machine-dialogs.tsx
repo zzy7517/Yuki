@@ -1,5 +1,3 @@
-import type { MachineResults, MachineView } from "@yuki/client-contracts";
-import { cleanup, signal, View } from "nsh";
 import {
   Button,
   colors,
@@ -8,8 +6,12 @@ import {
   Modal,
   row,
   SmoothScroll,
-} from "../../../components";
-import { space, weight } from "../../../components/tokens";
+  space,
+  weight,
+} from "../../../ui";
+import type { MachineResults, MachineView } from "@yuki/client-contracts";
+import { cleanup, signal, View, type JSX } from "nsh";
+
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
@@ -23,15 +25,13 @@ export function RemoveMachine(props: {
   phone: boolean;
   onClose: () => void;
   onRemoved?: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const busy = signal(false);
   const loading = signal(true);
-  const error = signal<string | undefined>(undefined);
-  const preview = signal<MachineResults["removePreview"] | undefined>(
-    undefined,
-  );
+  const error = signal<string | undefined>();
+  const preview = signal<MachineResults["removePreview"] | undefined>();
 
   let alive = true;
   cleanup(() => {
@@ -44,20 +44,26 @@ export function RemoveMachine(props: {
     })
     .then(
       (result) => {
-        if (!alive) return;
+        if (!alive) {
+          return;
+        }
         preview.set(result);
         loading.set(false);
       },
       (failure: unknown) => {
-        if (!alive) return;
+        if (!alive) {
+          return;
+        }
         error.set(problemText(failure));
         loading.set(false);
       },
     );
 
-  const hasDependents = () => {
+  const hasDependents = (): boolean => {
     const p = preview();
-    if (!p) return false;
+    if (!p) {
+      return false;
+    }
     return (
       p.agents.length > 0 ||
       p.projects.length > 0 ||
@@ -67,8 +73,10 @@ export function RemoveMachine(props: {
     );
   };
 
-  async function remove() {
-    if (busy() || loading() || error()) return;
+  async function remove(): Promise<void> {
+    if (busy() || loading() || (error() ?? "") !== "") {
+      return;
+    }
     busy.set(true);
     const result = await host.action(() =>
       host.call("machines", "remove", { machineId: props.item.id }),
@@ -89,7 +97,9 @@ export function RemoveMachine(props: {
       modalFocus
       overPhoneNavigation
       onClose={() => {
-        if (!busy()) props.onClose();
+        if (!busy()) {
+          props.onClose();
+        }
       }}
     >
       <View style={{ padding: space[16], gap: space[12] }}>
@@ -108,7 +118,7 @@ export function RemoveMachine(props: {
             </Label>
           )}
         </If>
-        <If when={!loading() && !error()}>
+        <If when={!loading() && (error() ?? "") === ""}>
           <If when={preview()}>
             {(data) => (
               <If
@@ -228,7 +238,7 @@ export function RemoveMachine(props: {
             label={busy() ? uiText("removing") : uiText("removeMachine")}
             tone="danger"
             busy={busy()}
-            disabled={busy() || loading() || !!error()}
+            disabled={busy() || loading() || (error() ?? "") !== ""}
             onPress={() => void remove()}
           />
         </View>

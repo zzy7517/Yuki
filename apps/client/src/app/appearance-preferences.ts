@@ -1,14 +1,16 @@
-import type { PaletteId } from "../components/palettes";
+import { type PaletteId, onlyMode } from "../components/palettes";
 import {
   chatWidths,
   defaultChatWidth,
   type ChatWidth,
 } from "../pages/tasks/reading-column";
 import type { Theme } from "../pages/settings/appearance";
-import { effect, setColorScheme, signal, Storage } from "nsh";
-import { onlyMode } from "../components/palettes";
+import { effect, setColorScheme } from "nsh";
+import { isRecord, parseJson } from "@yuki/json";
+
 import { isLocalId } from "../components/local-themes";
-import { readStored } from "../services/stored";
+import { createStoredSignal } from "../services/stored";
+
 const themeKey = "yuki.appearance";
 
 const chatWidthKey = "yuki.chat.width";
@@ -21,88 +23,99 @@ const paletteKey = "yuki.appearance.palette";
 
 /** Resolve retired candidates on read, without rewriting the user's original preference. */
 export function storedPalette(stored: string | null): PaletteId {
-  return stored && isLocalId(stored) ? stored : "default";
+  return stored !== null && stored !== "" && isLocalId(stored)
+    ? stored
+    : "default";
 }
 
-export function createAppearancePreferences() {
-  const theme = signal<Theme>("system");
-  const chatRail = signal(true);
-  let railChosen = false;
-  const paletteId = signal<PaletteId>("default");
-  // Apply single-mode themes to native controls too, without replacing the saved preference.
-  effect(() => setColorScheme(onlyMode(paletteId()) ?? theme()));
-  void readStored(paletteKey)
-    .then((stored) => paletteId.set(storedPalette(stored)))
-    .catch(() => {});
-  function changePalette(next: PaletteId) {
-    paletteId.set(next);
-    void Storage.setItem(paletteKey, next).catch(() => {});
-  }
-  const fonts = signal({ interface: "", mono: "" });
-  void readStored(chatRailKey)
-    .then((value) => {
-      if (!railChosen && value === "false") chatRail.set(false);
-    })
-    .catch(() => {});
-  void readStored(fontsKey)
-    .then((value) => {
-      if (!value) return;
-      const saved = JSON.parse(value);
-      if (typeof saved.interface === "string" && typeof saved.mono === "string")
-        fonts.set({
-          interface: saved.interface.slice(0, 100),
-          mono: saved.mono.slice(0, 100),
-        });
-    })
-    .catch(() => {});
-  function changeChatRail(next: boolean) {
-    railChosen = true;
-    chatRail.set(next);
-    void Storage.setItem(chatRailKey, String(next)).catch(() => {});
-  }
-  function changeFonts(next: { interface: string; mono: string }) {
-    const normalized = {
-      interface: next.interface.slice(0, 100),
-      mono: next.mono.slice(0, 100),
-    };
-    fonts.set(normalized);
-    void Storage.setItem(fontsKey, JSON.stringify(normalized)).catch(() => {});
-  }
-  const chatWidth = signal<ChatWidth>(defaultChatWidth);
-  let widthChosen = false;
-  void readStored(chatWidthKey)
-    .then((stored) => {
-      const width =
-        stored === "extra-narrow"
-          ? "compact"
-          : chatWidths.find((choice) => choice === stored);
-      if (width && !widthChosen) chatWidth.set(width);
-    })
-    .catch(() => {});
-  function changeChatWidth(width: ChatWidth) {
-    widthChosen = true;
-    chatWidth.set(width);
-    void Storage.setItem(chatWidthKey, width).catch(() => {});
-  }
-  void readStored(themeKey)
-    .then((stored) => {
-      if (stored === "dark" || stored === "light") theme.set(stored);
-    })
-    .catch(() => {});
-  function changeTheme(next: Theme) {
-    theme.set(next);
-    void Storage.setItem(themeKey, next).catch(() => {});
-  }
+interface FontChoice {
+  interface: string;
+  mono: string;
+}
+
+function normalizedFonts(choice: FontChoice): FontChoice {
   return {
-    theme,
-    fonts,
-    chatWidth,
-    chatRail,
-    paletteId,
-    changeTheme,
-    changePalette,
-    changeFonts,
-    changeChatWidth,
-    changeChatRail,
+    interface: choice.interface.slice(0, 100),
+    mono: choice.mono.slice(0, 100),
+  };
+}
+
+function readFonts(raw: string): FontChoice | undefined {
+  const value = parseJson(raw);
+  if (
+    !isRecord(value) ||
+    typeof value.interface !== "string" ||
+    typeof value.mono !== "string"
+  ) {
+    return undefined;
+  }
+  return normalizedFonts({ interface: value.interface, mono: value.mono });
+}
+
+export interface AppearancePreferences {
+  theme: () => Theme;
+  fonts: () => FontChoice;
+  chatWidth: () => ChatWidth;
+  chatRail: () => boolean;
+  paletteId: () => PaletteId;
+  changeTheme: (value: Theme) => void;
+  changeFonts: (value: FontChoice) => void;
+  changeChatWidth: (value: ChatWidth) => void;
+  changeChatRail: (value: boolean) => void;
+  changePalette: (value: PaletteId) => void;
+}
+
+export function createAppearancePreferences(): AppearancePreferences {
+  const theme = createStoredSignal<Theme>({
+    key: themeKey,
+    initial: "system",
+    eager: true,
+    parse: (value) =>
+      value === "dark" || value === "light" ? value : "system",
+  });
+  const paletteId = createStoredSignal<PaletteId>({
+    key: paletteKey,
+    initial: "default",
+    eager: true,
+    parse: storedPalette,
+  });
+  const fonts = createStoredSignal<FontChoice>({
+    key: fontsKey,
+    initial: { interface: "", mono: "" },
+    eager: true,
+    parse: readFonts,
+  });
+  const chatRail = createStoredSignal({
+    key: chatRailKey,
+    initial: true,
+    eager: true,
+    parse: (value) => value !== "false",
+  });
+  const chatWidth = createStoredSignal<ChatWidth>({
+    key: chatWidthKey,
+    initial: defaultChatWidth,
+    eager: true,
+    parse: (value) =>
+      value === "extra-narrow"
+        ? "compact"
+        : chatWidths.find((choice) => choice === value),
+  });
+  // A single-mode theme overrides the native controls, leaving the saved mode intact.
+  effect(() => {
+    setColorScheme(onlyMode(paletteId.get()) ?? theme.get());
+  });
+  return {
+    theme: theme.get,
+    fonts: fonts.get,
+    chatWidth: chatWidth.get,
+    chatRail: chatRail.get,
+    paletteId: paletteId.get,
+    changeTheme: theme.set,
+    changePalette: paletteId.set,
+    changeFonts(next) {
+      fonts.set(normalizedFonts(next));
+    },
+    changeChatWidth: chatWidth.set,
+    changeChatRail: chatRail.set,
   };
 }

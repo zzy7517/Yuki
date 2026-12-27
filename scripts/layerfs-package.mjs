@@ -16,18 +16,24 @@ import {
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { cleanCheckoutHead } from "./release-checkout.mjs";
+import release from "../packages/reposcan/src/layerfs/release.json" with {
+  type: "json",
+};
 
-export const revision = "1a8d46c24de70d217fa95e510c85beb2575ecfc6";
+export const { revision } = release;
 
 export async function digest(path) {
   const hash = createHash("sha256");
-  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  for await (const chunk of createReadStream(path)) {
+    hash.update(chunk);
+  }
   return hash.digest("hex");
 }
 
 export function checkSource(source) {
-  if (cleanCheckoutHead(source) !== revision)
-    throw new Error("Use a clean LayerFS v2.0.0 checkout");
+  if (cleanCheckoutHead(source) !== revision) {
+    throw new Error(`Use a clean LayerFS v${release.version} checkout`);
+  }
 }
 
 async function checkBundle(bundle, meta) {
@@ -41,15 +47,18 @@ async function checkBundle(bundle, meta) {
     "runtime/bin/bash",
     "runtime/bin/busybox",
   ]) {
-    if (!files[name]) throw new Error("Incomplete Linux bundle: " + name);
+    if (!files[name]) {
+      throw new Error(`Incomplete Linux bundle: ${name}`);
+    }
   }
   for (const [name, hash] of Object.entries(files)) {
     if (
       name.startsWith("/") ||
       name.split("/").includes("..") ||
       (await digest(join(bundle, name))) !== hash
-    )
+    ) {
       throw new Error("Invalid Linux bundle entry: " + name);
+    }
   }
 }
 
@@ -57,10 +66,12 @@ export async function pack(source, out, base = "", profile = "release") {
   if (
     !["darwin", "linux"].includes(process.platform) ||
     !["arm64", "x64"].includes(process.arch)
-  )
+  ) {
     throw new Error("Unsupported build platform");
-  if (!["debug", "release"].includes(profile))
+  }
+  if (!["debug", "release"].includes(profile)) {
     throw new Error("Expected debug or release");
+  }
   if (base) {
     const url = new URL(base);
     if (
@@ -69,19 +80,21 @@ export async function pack(source, out, base = "", profile = "release") {
       url.password ||
       url.hash ||
       url.search
-    )
+    ) {
       throw new Error("Expected an HTTPS distribution directory");
+    }
   }
   out = resolve(out);
-  const target = process.platform + "-" + process.arch;
+  const target = `${process.platform}-${process.arch}`;
   const cli = join(source, "target", profile);
   await mkdir(out, { recursive: true });
   const temp = await mkdtemp(join(out, "package-"));
   const archive = join(temp, "package.tar.gz");
   try {
     await mkdir(join(temp, "bin"));
-    for (const name of ["layerfs", "layerfs-daemon"])
+    for (const name of ["layerfs", "layerfs-daemon"]) {
       await copyFile(join(cli, name), join(temp, "bin", name));
+    }
     await copyFile(join(source, "LICENSE"), join(temp, "LICENSE"));
     const entries = ["bin", "LICENSE"];
     if (process.platform === "linux") {
@@ -92,13 +105,16 @@ export async function pack(source, out, base = "", profile = "release") {
         await readFile(join(bundle, "bundle.json"), "utf8"),
       );
       if (
-        meta.version !== "2.0.0" ||
+        meta.version !== release.version ||
         meta.platform !== platform ||
         meta.profile !== profile ||
         meta.source?.head !== revision ||
         meta.source?.dirty !== false
-      )
-        throw new Error("Use a clean, matching LayerFS 2.0.0 Linux bundle");
+      ) {
+        throw new Error(
+          `Use a clean, matching LayerFS ${release.version} Linux bundle`,
+        );
+      }
       await checkBundle(bundle, meta);
       await cp(bundle, join(temp, "bundle", platform), {
         recursive: true,
@@ -130,24 +146,28 @@ with open(sys.argv[1], "xb") as file, gzip.GzipFile(filename="", mode="wb", file
       ],
       { cwd: temp },
     );
-    if ((await stat(archive)).size > 2 * 1024 ** 3)
+    const archiveInfo = await stat(archive);
+    if (archiveInfo.size > 2 * 1024 ** 3) {
       throw new Error("Oversized LayerFS archive");
+    }
     const sha256 = await digest(archive);
-    const name = sha256 + ".tar.gz";
+    const name = `${sha256}.tar.gz`;
     const catalog = join(out, "packages.json");
     const packages = JSON.parse(
       await readFile(catalog, "utf8").catch((error) => {
-        if (error.code === "ENOENT") return "{}";
+        if (error.code === "ENOENT") {
+          return "{}";
+        }
         throw error;
       }),
     );
     packages[target] = {
       sha256,
-      url: base ? base.replace(/\/$/, "") + "/" + name : "",
+      url: base ? `${base.replace(/\/$/u, "")}/${name}` : "",
     };
     await rename(archive, join(out, name));
-    const next = catalog + "." + randomUUID();
-    await writeFile(next, JSON.stringify(packages, null, 2) + "\n", {
+    const next = `${catalog}.${randomUUID()}`;
+    await writeFile(next, `${JSON.stringify(packages, null, 2)}\n`, {
       flag: "wx",
     });
     await rename(next, catalog);
@@ -162,10 +182,11 @@ if (
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   const [source, out, base, profile] = process.argv.slice(2);
-  if (!source || !out)
+  if (!source || !out) {
     throw new Error(
       "Usage: node scripts/layerfs-package.mjs <checkout> <output> [https-base] [profile]",
     );
+  }
   checkSource(source);
   console.log(await pack(resolve(source), resolve(out), base, profile));
 }

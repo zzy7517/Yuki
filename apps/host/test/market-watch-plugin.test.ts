@@ -398,7 +398,9 @@ function heartbeatFeed(symbols: string[]) {
   const advance = (seconds: number) => {
     for (let i = 0; i < seconds; i++) {
       vi.advanceTimersByTime(1000);
-      if (++elapsed % 25 === 0) socket.receive("pong");
+      if (++elapsed % 25 === 0) {
+        socket.receive("pong");
+      }
     }
   };
   const retries = () =>

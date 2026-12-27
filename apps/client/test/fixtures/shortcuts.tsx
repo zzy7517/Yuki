@@ -8,9 +8,15 @@ function App() {
   const pressed = signal("");
   keymap.bind(
     {
-      [shortcuts.palette]: () => pressed.set("palette"),
-      [shortcuts.save]: () => pressed.set("save"),
-      [shortcuts.modEnter]: () => pressed.set("send"),
+      [shortcuts.palette]: () => {
+        pressed.set("palette");
+      },
+      [shortcuts.save]: () => {
+        pressed.set("save");
+      },
+      [shortcuts.modEnter]: () => {
+        pressed.set("send");
+      },
     },
     { when: "always" },
   );
@@ -19,12 +25,16 @@ function App() {
       <Button
         label="Send"
         shortcut={shortcuts.modEnter}
-        onPress={() => pressed.set("pressed send")}
+        onPress={() => {
+          pressed.set("pressed send");
+        }}
       />
       <Button
         label="Save"
         shortcut={shortcuts.save}
-        onPress={() => pressed.set("pressed save")}
+        onPress={() => {
+          pressed.set("pressed save");
+        }}
       />
       <Text testID="pressed">{pressed()}</Text>
     </View>

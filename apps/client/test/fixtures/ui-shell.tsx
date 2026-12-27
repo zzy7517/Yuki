@@ -12,7 +12,9 @@ function App() {
         subtitle="Ready"
         subtitleTone="green"
         count={3}
-        onBack={() => backs.set(backs() + 1)}
+        onBack={() => {
+          backs.set(backs() + 1);
+        }}
       />
       <Text>{`backs:${backs()} width:${paneWidth("sidebar")}`}</Text>
       <View style={{ position: "relative", width: 320, height: 120 }}>

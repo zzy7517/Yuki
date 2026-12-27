@@ -10,21 +10,23 @@ import {
   browserHostCommandTarget,
   type BrowserHostCommandEvent,
 } from "@yuki/client-contracts";
-import { initialWireState } from "@yuki/client-contracts/wire";
+import { initialWireState } from "@yuki/client-transport";
 import { colorScheme, mount, signal, Text, View } from "nsh";
-import { colors, grow, Palette, palette, Screen } from "../../src/components";
+import { palette } from "../../src/components";
 import { DesktopBrowserNodeCard } from "../../src/pages/settings/machines/desktop-browser-node";
 import {
   BrowserHostBridge,
   createBrowserHostBridge,
 } from "../../src/services/browser-host-bridge";
 import { createHost, Host } from "../../src/services/host";
-import { Button } from "../../src/ui";
+import { Button, colors, grow, Palette, Screen } from "../../src/ui";
 
 function Fixture() {
   const host = createHost();
   const log = signal<string[]>([]);
-  const record = (entry: string) => log.update((list) => [...list, entry]);
+  const record = (entry: string) => {
+    log.update((list) => [...list, entry]);
+  };
 
   const listeners = new Map<
     string,
@@ -46,7 +48,9 @@ function Fixture() {
   const fakeWire = {
     subscribe: (target: string) => {
       record(`wire.subscribe:${target}`);
-      return () => record(`wire.unsubscribe:${target}`);
+      return () => {
+        record(`wire.unsubscribe:${target}`);
+      };
     },
   };
   (host as { subscriptionWire: () => unknown }).subscriptionWire = () =>
@@ -103,10 +107,14 @@ function Fixture() {
     let exited = false;
     const emitOut = (obj: unknown) => {
       const line = JSON.stringify(obj);
-      for (const fn of stdoutHandlers) fn(line);
+      for (const fn of stdoutHandlers) {
+        fn(line);
+      }
     };
     setTimeout(() => {
-      if (exited) return;
+      if (exited) {
+        return;
+      }
       const modeArg = args[args.indexOf("--mode") + 1] ?? "managed";
       const labelArg =
         args.indexOf("--label") >= 0
@@ -136,10 +144,12 @@ function Fixture() {
     const proc = {
       pid: 9000 + id,
       on(event: string, handler: (...a: unknown[]) => void) {
-        if (event === "stdout")
+        if (event === "stdout") {
           stdoutHandlers.push(handler as (line: string) => void);
-        if (event === "exit")
+        }
+        if (event === "exit") {
           exitHandlers.push(handler as (res: ExitResult) => void);
+        }
         return proc;
       },
       write(text: string) {
@@ -148,7 +158,11 @@ function Fixture() {
           commandId?: string;
         };
         record(`stdin#${id}:${parsed.type}:${parsed.commandId ?? ""}`);
-        if (parsed.type === "command" && parsed.commandId) {
+        if (
+          parsed.type === "command" &&
+          parsed.commandId !== undefined &&
+          parsed.commandId !== ""
+        ) {
           emitOut({
             type: "result",
             commandId: parsed.commandId,
@@ -161,10 +175,14 @@ function Fixture() {
         record(`end#${id}`);
       },
       kill() {
-        if (exited) return;
+        if (exited) {
+          return;
+        }
         exited = true;
         record(`kill#${id}`);
-        for (const fn of exitHandlers) fn({ code: 0, signal: null });
+        for (const fn of exitHandlers) {
+          fn({ code: 0, signal: null });
+        }
       },
       dispose() {},
     };
@@ -195,7 +213,9 @@ function Fixture() {
   }
 
   function sendReverseCommand() {
-    if (!registeredNodeId) return;
+    if (!registeredNodeId) {
+      return;
+    }
     const target = browserHostCommandTarget(registeredNodeId);
     const payload: BrowserHostCommandEvent = {
       nodeId: registeredNodeId,

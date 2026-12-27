@@ -11,6 +11,7 @@
  * The checkout is a directory of the test's (`upgrade-lab.ts`), which the host is told by
  * `--checkout` to keep its eye on.
  */
+import { expectPresent } from "../../../test/expect-present";
 import {
   type ChildProcess,
   execFileSync,
@@ -60,7 +61,9 @@ function under(pid: number): number[] {
   };
   if (hasProc) {
     for (const name of readdirSync("/proc")) {
-      if (!/^\d+$/.test(name)) continue;
+      if (!/^\d+$/u.test(name)) {
+        continue;
+      }
       try {
         const stat = readFileSync(`/proc/${name}/stat`, "utf8");
         add(
@@ -77,8 +80,10 @@ function under(pid: number): number[] {
       encoding: "utf8",
     });
     for (const row of rows.split("\n")) {
-      const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(row);
-      if (match) add(Number(match[1]), Number(match[2]));
+      const match = /^\s*(\d+)\s+(\d+)\s*$/u.exec(row);
+      if (match) {
+        add(Number(match[1]), Number(match[2]));
+      }
     }
   }
   const out: number[] = [];
@@ -97,19 +102,29 @@ function commandLine(pid: number): string {
     try {
       return readFileSync(`/proc/${pid}/cmdline`, "utf8").replaceAll("\0", " ");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+      if (
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "ENOENT"
+      ) {
+        return "";
+      }
       throw error;
     }
   }
   const result = spawnSync("ps", ["-ww", "-p", String(pid), "-o", "command="], {
     encoding: "utf8",
   });
-  if (result.error) throw result.error;
+  if (result.error) {
+    throw result.error;
+  }
   // ps exits with 1 and no rows when the process has already exited.
-  if (result.status === 1 && !result.stdout.trim() && !result.stderr.trim())
+  if (result.status === 1 && !result.stdout.trim() && !result.stderr.trim()) {
     return "";
-  if (result.status !== 0)
+  }
+  if (result.status !== 0) {
     throw new Error(`ps failed for pid ${pid}: ${result.stderr}`);
+  }
   return result.stdout;
 }
 
@@ -136,33 +151,41 @@ afterEach(async () => {
       run.supervisor.kill("SIGINT");
       await Promise.race([
         run.ended,
-        new Promise((resolve) => setTimeout(resolve, 20_000)),
+        new Promise((resolve) => {
+          setTimeout(resolve, 20_000);
+        }),
       ]);
       if (
         run.supervisor.exitCode !== null ||
         run.supervisor.signalCode !== null
-      )
+      ) {
         continue;
+      }
       // Whatever is left (a host under a stand-in that did not hear): ended, not asked.
-      for (const pid of under(run.supervisor.pid!))
+      for (const pid of under(expectPresent(run.supervisor.pid))) {
         try {
           process.kill(pid, "SIGKILL");
         } catch {
           // Already gone.
         }
+      }
       run.supervisor.kill("SIGKILL");
     }
   }
-  for (const one of labs)
+  for (const one of labs) {
     for (const pid of leftBehind(one))
       try {
         process.kill(pid, "SIGKILL");
       } catch {
         // Already gone.
       }
-  for (const dir of gone.splice(0))
+  }
+  for (const dir of gone.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
-  for (const one of labs.splice(0)) one.remove();
+  }
+  for (const one of labs.splice(0)) {
+    one.remove();
+  }
 }, 90_000);
 
 const short = (commit: string): string => commit.slice(0, 7);
@@ -173,9 +196,15 @@ async function supervised(one: Lab): Promise<Run> {
   // A port of the test's own: the host after the update is on the port the one before had (as
   // it is for a person, where `--port 0` would take another).
   const free = createServer();
-  await new Promise<void>((resolve) => free.listen(0, "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => {
+    free.listen(0, "127.0.0.1", resolve);
+  });
   const port = (free.address() as AddressInfo).port;
-  await new Promise<void>((resolve) => free.close(() => resolve()));
+  await new Promise<void>((resolve) => {
+    free.close(() => {
+      resolve();
+    });
+  });
   const supervisor = spawn(
     process.execPath,
     [
@@ -190,25 +219,25 @@ async function supervised(one: Lab): Promise<Run> {
     { env: one.env, stdio: ["ignore", "pipe", "pipe"] },
   );
   let said = "";
-  supervisor.stdout!.on(
-    "data",
-    (chunk: Buffer) => (said += chunk.toString("utf8")),
-  );
-  supervisor.stderr!.on(
-    "data",
-    (chunk: Buffer) => (said += chunk.toString("utf8")),
-  );
+  expectPresent(supervisor.stdout).on("data", (chunk: Buffer) => {
+    said += chunk.toString("utf8");
+  });
+  expectPresent(supervisor.stderr).on("data", (chunk: Buffer) => {
+    said += chunk.toString("utf8");
+  });
   const run: Run = {
     supervisor,
     dataDir,
     said: () => said,
     port: () =>
       Number(
-        [...said.matchAll(/is on http:\/\/[\d.]+:(\d+)/g)].at(-1)?.[1] ?? 0,
+        [...said.matchAll(/is on http:\/\/[\d.]+:(\d+)/gu)].at(-1)?.[1] ?? 0,
       ),
-    ended: new Promise((resolve) =>
-      supervisor.once("exit", (code, signal) => resolve({ code, signal })),
-    ),
+    ended: new Promise((resolve) => {
+      supervisor.once("exit", (code, signal) => {
+        resolve({ code, signal });
+      });
+    }),
     client: async () => {
       const client = connect(`ws://127.0.0.1:${run.port()}/ws`);
       await client.greeted;
@@ -245,8 +274,12 @@ const version = async (port: number): Promise<{ commit: string }> =>
 /** The second host's port, when it is not the first's. */
 async function nextPort(was: number): Promise<number> {
   for (const end = Date.now() + 60_000; (await up(was)) !== 200; ) {
-    if (Date.now() > end) throw new Error("the host did not come up again");
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (Date.now() > end) {
+      throw new Error("the host did not come up again");
+    }
+    await new Promise((resolve) => {
+      setTimeout(resolve, 100);
+    });
   }
   return was;
 }
@@ -271,7 +304,7 @@ async function settled(run: Run): Promise<UpgradeStatusView> {
     `the update to end (${run.said().slice(-600)})`,
     150_000,
   );
-  return statusOf(run)!;
+  return expectPresent(statusOf(run));
 }
 
 const built = (one: Lab): { page: string; program: string } => ({
@@ -298,7 +331,7 @@ describe("an update through the supervisor", () => {
       version: "0.1.0",
       commit: first,
     });
-    const check = await client.wire.call<
+    const check = await client.call<
       UpgradeStatusView & { available: boolean; behind: number }
     >("upgrade", "check", {});
     expect(check).toMatchObject({
@@ -307,7 +340,7 @@ describe("an update through the supervisor", () => {
       blocked: null,
       supervised: true,
     });
-    const { id } = await client.wire.call<{ id: string }>("upgrade", "start", {
+    const { id } = await client.call<{ id: string }>("upgrade", "start", {
       force: true,
     });
     const end = await settled(run);
@@ -341,9 +374,10 @@ describe("an update through the supervisor", () => {
       `built for ${short(second)}`,
     );
     expect(readFileSync(built(one).program, "utf8")).toContain(short(second));
-    for (const dir of ["apps/client/dist", "apps/remote/dist"])
+    for (const dir of ["apps/client/dist", "apps/remote/dist"]) {
       for (const left of [".upgrade-next", ".upgrade-prev"])
         expect(existsSync(join(one.checkout, dir, left))).toBe(false);
+    }
     // The old host's own is still there, and its socket takes a client.
     expect(await agentsOf(run.dataDir)).toEqual(["Kept"]);
     const again = await run.client();
@@ -370,7 +404,7 @@ describe("an update through the supervisor", () => {
     });
     // The builds as the first commit left them: none, which the way back puts back (none).
     expect(existsSync(built(one).page)).toBe(false);
-    const { id } = await client.wire.call<{ id: string }>("upgrade", "start", {
+    const { id } = await client.call<{ id: string }>("upgrade", "start", {
       force: true,
     });
     const end = await settled(run);
@@ -431,7 +465,7 @@ describe("an update through the supervisor", () => {
       name: "Kept",
       runtime: "claude",
     });
-    const { id } = await client.wire.call<{ id: string }>("upgrade", "start", {
+    const { id } = await client.call<{ id: string }>("upgrade", "start", {
       force: true,
     });
     const end = await settled(run);
@@ -480,8 +514,10 @@ describe("an update through the supervisor", () => {
     // An empty result after shutdown is only meaningful if both lookups saw the live host.
     const hosts = one.hosts();
     expect(hosts).toHaveLength(1);
-    expect(under(run.supervisor.pid!)).toContain(hosts[0]!.pid);
-    expect(leftBehind(one)).toEqual([hosts[0]!.pid]);
+    expect(under(expectPresent(run.supervisor.pid))).toContain(
+      expectPresent(hosts[0]).pid,
+    );
+    expect(leftBehind(one)).toEqual([expectPresent(hosts[0]).pid]);
     // A signal to the supervisor alone (a `kill`, a process manager), which that pnpm would
     // hear as nothing: the host is asked itself.
     run.supervisor.kill("SIGINT");

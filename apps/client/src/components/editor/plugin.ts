@@ -1,7 +1,13 @@
-import type { ClipboardAction } from "@yuki/client-contracts/composer-doc";
+import type {
+  DocNode,
+  ClipboardAction,
+} from "@yuki/client-contracts/composer-doc";
+
 import type { Stand } from "@yuki/client-contracts/composer-markdown";
 import type { JSX } from "nsh";
 import type {
+  RichEditorSession,
+  RichEditorFile,
   MarkdownExtension,
   RichEditorPlugin,
   RichExtension,
@@ -11,7 +17,7 @@ import type {
   TextViewCustomNode,
   TextViewDocument,
 } from "nsh/base";
-import type { EditorHandle } from "./editor";
+
 import type { TextParts, TextStyles, TextTheme } from "./look";
 import type { ShownText } from "./view-source";
 
@@ -98,4 +104,44 @@ export interface TextPlugin {
   editor?: EditorPart;
   view?: ViewPart;
   styles?: TextStyles;
+}
+
+/** The editor the composer, description field and popover hold: the session and its signals. */
+export interface EditorHandle {
+  session: RichEditorSession;
+  /** Moves with every change of the document. */
+  revision: () => number;
+  /** An input method is composing (its text is not in the document yet). */
+  composing: () => boolean;
+  focused: () => boolean;
+  /** The editor box's width, for overlays that must stay inside it. */
+  width: () => number;
+  /** Moves each time the text is laid out again (blocks' boxes, `nodeRect`, are new). */
+  laidOut: () => number;
+  has: (name: string) => boolean;
+  /** Formatted text (a `rich` plugin is on). */
+  rich: boolean;
+  /** Sends files where a plugin takes them (the attachment plugin); false where none does. */
+  addFiles: (files: File[]) => boolean;
+  /** The document, as JSON. */
+  doc: () => DocNode;
+  /** Empties the document (after sending: one undoable change). */
+  clear: () => void;
+  /** Puts `doc` in place of the document. */
+  setDoc: (doc: DocNode) => void;
+  /** Puts blocks in where the caret is (`at` omitted) or at a position (0: before everything). */
+  insert: (blocks: DocNode[], at?: number) => void;
+  /** Calls `listener` on each change of the document; returns what stops it. */
+  onChange: (listener: () => void) => () => void;
+  focus: () => void;
+  /** Called by `Editor`. */
+  view: {
+    composing: (value: boolean) => void;
+    focused: (value: boolean) => void;
+    width: (value: number) => void;
+    laidOut: () => void;
+    pasteFiles: (files: RichEditorFile[], uris: string[]) => void;
+    dropFiles: (uris: string[]) => void;
+  };
+  plugins: TextPlugin[];
 }

@@ -48,7 +48,7 @@ export class TaskOutputTracker {
 
   constructor(deps: TaskOutputTrackerDeps) {
     this.#deps = deps;
-    this.#now = deps.now ?? (() => Date.now());
+    this.#now = deps.now ?? ((): number => Date.now());
     this.#refreshMs = deps.refreshMs ?? TASK_OUTPUT_REFRESH_MS;
   }
 
@@ -56,15 +56,20 @@ export class TaskOutputTracker {
   note(signal: SessionTaskOutputSignal): void {
     const existing = this.#runs.get(signal.taskId);
     if (signal.state === "idle") {
-      if (existing !== undefined && existing.runId !== signal.runId) return;
+      if (existing !== undefined && existing.runId !== signal.runId) {
+        return;
+      }
       if (
         existing !== undefined &&
         existing.runId === signal.runId &&
         existing.state === "idle"
-      )
+      ) {
         return;
+      }
       const executing = this.#deps.isExecutorRun(signal.taskId, signal.runId);
-      if (existing === undefined && !executing) return;
+      if (existing === undefined && !executing) {
+        return;
+      }
       if (executing) {
         this.#runs.set(signal.taskId, {
           runId: signal.runId,
@@ -136,10 +141,13 @@ export class TaskOutputTracker {
   /** Clear tracked state for a task when it leaves `in_progress`, stops executing, or is removed. */
   clearTask(taskId: string): void {
     const existing = this.#runs.get(taskId);
-    if (existing === undefined) return;
+    if (existing === undefined) {
+      return;
+    }
     this.#runs.delete(taskId);
-    if (existing.state === "active")
+    if (existing.state === "active") {
       this.#deps.emit({ taskId, runId: existing.runId, state: "idle" });
+    }
   }
 
   /** Clear all tracked state (host shutdown or test cleanup). */

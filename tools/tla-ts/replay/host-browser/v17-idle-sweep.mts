@@ -18,10 +18,11 @@ h.wire.subscribe(1, browserEventTarget(id));
 const events: string[] = [];
 h.wire.attachSink((addressed) => {
   const frame = addressed.frame as Record<string, any>;
-  if (frame.type === "event")
+  if (frame.type === "event") {
     events.push(
       `${String(frame.name)}${frame.name === "closed" ? ` reason=${String(frame.data.reason)}` : ""}`,
     );
+  }
 });
 
 const timers = (): string =>
@@ -38,7 +39,9 @@ console.log(
   `    timers held by this process: ${timers()}   (TaskBrowsers owns none; the only sweep interval it passes goes to the local engine)`,
 );
 h.clock.set(h.clock.now() + 46 * 60_000);
-for (let i = 0; i < 5; i += 1) await flush();
+for (let i = 0; i < 5; i += 1) {
+  await flush();
+}
 console.log(
   `(2) 46 minutes later on the clock (tab idle timeout is 45): list() -> ${JSON.stringify((await h.browsers.list(OWNER, undefined)).browsers.map((b) => b.browserId))}; daemon was asked ${JSON.stringify(daemon.requests)}; wire ${JSON.stringify(events.splice(0))}`,
 );

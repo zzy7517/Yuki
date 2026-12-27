@@ -24,6 +24,7 @@
  * the test's own, and every ssh is given that copy (`-F`). Run it with no agent of the user's
  * in reach: `env -u SSH_AUTH_SOCK YUKI_SSH_LAB=<dir> pnpm exec vitest run apps/host/test/ssh.lab.test.ts`.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type {
   PlaceListing,
   SshConnection,
@@ -70,7 +71,7 @@ const lab: Lab | undefined =
 
 /** How long the connections wait: the real ladder is minutes, and a test of the real programs needs only to see the first rungs. */
 const TIMINGS = {
-  ladder: [500, 1_000, 2_000, 2_000, 3_000, 3_000, 3_000, 5_000, 5_000],
+  ladder: [500, 1000, 2000, 2000, 3000, 3000, 3000, 5000, 5000],
   stableMs: 60_000,
   askMs: 60_000,
   pollMs: 100,
@@ -82,10 +83,10 @@ const UP_MS = 30_000;
 
 /** The lab's config, turned to look for the host's key in `theirs` instead of the user's own file. */
 function configLookingAt(theirs: string): string {
-  return readFileSync(join(LAB!, "ssh", "config"), "utf8").replace(
-    /^(\s*UserKnownHostsFile\s).*/m,
-    `$1${theirs}`,
-  );
+  return readFileSync(
+    join(expectPresent(LAB), "ssh", "config"),
+    "utf8",
+  ).replace(/^(\s*UserKnownHostsFile\s).*/mu, `$1${theirs}`);
 }
 
 /** The key the lab's sshd has, as a line of `known_hosts` begins: asked of ssh itself. */
@@ -93,8 +94,8 @@ function targetOf(config: string, alias: string): string {
   const said = execFileSync("ssh", ["-F", config, "-G", "--", alias], {
     encoding: "utf8",
   });
-  const hostname = /^hostname (.*)$/m.exec(said)?.[1]?.trim() ?? "";
-  const port = Number(/^port (\d+)$/m.exec(said)?.[1] ?? "22");
+  const hostname = /^hostname (.*)$/mu.exec(said)?.[1]?.trim() ?? "";
+  const port = Number(/^port (\d+)$/mu.exec(said)?.[1] ?? "22");
   return KnownHosts.target(hostname, port);
 }
 
@@ -133,7 +134,7 @@ async function asked(
     "a word to be asked of the user",
     UP_MS,
   );
-  return found!;
+  return expectPresent(found);
 }
 
 /** Whether a master is up on `socket`, as the host asks it: `ssh -O check`. */
@@ -203,7 +204,7 @@ async function station(kept: { ours?: string; theirs?: string } = {}): Promise<{
       // official archive in it, so that no connection of these fetches 58 MB to put a program on a
       // machine these tests only talk ssh to.
       remote: {
-        node: { dir: join(LAB!, "node") },
+        node: { dir: join(expectPresent(LAB), "node") },
         // A daemon left by a host that stops (as these do at their end) ends a minute after, not
         // a quarter of an hour later.
         daemonArgs: ["--idle-ms", "60000"],
@@ -219,12 +220,15 @@ async function station(kept: { ours?: string; theirs?: string } = {}): Promise<{
     config,
     own,
     theirs,
-    imported: async (name) =>
-      (
-        await call<SshHostResults["importConfig"]>("importConfig", {
-          aliases: [lab!.aliases[name]],
-        })
-      ).hosts[0]!,
+    imported: async (name) => {
+      const imported = await call<SshHostResults["importConfig"]>(
+        "importConfig",
+        {
+          aliases: [expectPresent(lab).aliases[name]],
+        },
+      );
+      return expectPresent(imported.hosts[0]);
+    },
     socket: (host) =>
       controlSocket(
         {
@@ -238,7 +242,8 @@ async function station(kept: { ours?: string; theirs?: string } = {}): Promise<{
         join(dataDir, "ssh"),
         "m-",
       ),
-    seen: (host) => world.sshHosts().find((one) => one.id === host.id)!,
+    seen: (host) =>
+      expectPresent(world.sshHosts().find((one) => one.id === host.id)),
     connect: (hostId) => call("connect", { hostId }),
     disconnect: (hostId) => call("disconnect", { hostId }),
     submit: (promptId, value) => call("submit", { promptId, value }),
@@ -260,10 +265,12 @@ async function station(kept: { ours?: string; theirs?: string } = {}): Promise<{
         `the connection to be ${status} (it reads ${found?.status})`,
         UP_MS,
       );
-      return found!;
+      return expectPresent(found);
     },
     halt: async () => {
-      if (halted) return;
+      if (halted) {
+        return;
+      }
       halted = true;
       await world.halt();
       rmSync(dir, { recursive: true, force: true });
@@ -285,7 +292,7 @@ describe.skipIf(lab === undefined)(
       try {
         const config = join(dir, "config");
         writeFileSync(config, configLookingAt(join(dir, "none")));
-        target = targetOf(config, lab!.aliases.key);
+        target = targetOf(config, expectPresent(lab).aliases.key);
         bogus = otherKey();
       } finally {
         rmSync(dir, { recursive: true, force: true });
@@ -296,9 +303,8 @@ describe.skipIf(lab === undefined)(
       const s = await station();
       try {
         const host = await s.imported("key");
-        expect((await s.connect(host.id)).host.connection!.status).toBe(
-          "connecting",
-        );
+        const firstConnection = await s.connect(host.id);
+        expect(firstConnection.host.connection?.status).toBe("connecting");
         const up = await s.standing(host.id, "connected");
         expect(up).toMatchObject({ stage: null, failure: null, attempts: 0 });
         // The key, as ssh wrote it: one line, in the host's own file; nothing in the user's.
@@ -308,17 +314,16 @@ describe.skipIf(lab === undefined)(
         expect(readFileSync(s.theirs, "utf8")).toBe("");
         // The master is up, on the socket of its own; what the host asks of the host goes over
         // it: where its home is, and what is there.
-        const socket = s.socket(host)!;
+        const socket = expectPresent(s.socket(host));
         expect(masterUp(s.config, socket, host.host)).toBe(true);
-        expect(s.seen(host).home).toMatch(/^\//);
+        expect(s.seen(host).home).toMatch(/^\//u);
         expect((await s.list(host.machineId)).entries.length).toBeGreaterThan(
           0,
         );
         // Asked for again, it is left as it is; taken down, the master and its socket are gone,
         // and a command is one ssh of its own again, let in by the key ssh kept.
-        expect((await s.connect(host.id)).host.connection!.status).toBe(
-          "connected",
-        );
+        const nextConnection = await s.connect(host.id);
+        expect(nextConnection.host.connection?.status).toBe("connected");
         expect((await s.disconnect(host.id)).host.connection).toMatchObject({
           status: "disconnected",
           failure: null,
@@ -343,17 +348,19 @@ describe.skipIf(lab === undefined)(
         await s.connect(host.id);
         const word = await asked(s.prompt);
         expect(word).toMatchObject({ hostId: host.id, kind: "password" });
-        expect(word.detail).toMatch(/^\S+@\S+$/);
+        expect(word.detail).toMatch(/^\S+@\S+$/u);
         expect(word.expiresAt).toBeGreaterThan(Date.now());
-        await s.submit(word.id, lab!.password);
+        await s.submit(word.id, expectPresent(lab).password);
         expect(s.prompt()).toBeNull();
         await s.standing(host.id, "connected");
         // The word is in nothing kept.
         const { log } = await s.details(host.id);
         expect(log).toContain(`ssh asked for a password (${word.detail})`);
         expect(log).toContain("answered");
-        expect(log).not.toContain(lab!.password);
-        expect(s.world.logs.join("\n")).not.toContain(lab!.password);
+        expect(log).not.toContain(expectPresent(lab).password);
+        expect(s.world.logs.join("\n")).not.toContain(
+          expectPresent(lab).password,
+        );
         // The key was taken the first time here too, into the host's own file.
         expect(
           readFileSync(s.own, "utf8").startsWith(`${target} ssh-ed25519 `),
@@ -371,7 +378,7 @@ describe.skipIf(lab === undefined)(
         );
         const again = await asked(s.prompt);
         expect(again.kind).toBe("password");
-        await s.submit(again.id, lab!.password);
+        await s.submit(again.id, expectPresent(lab).password);
         expect((await testing).host.lastTest).toMatchObject({ ok: true });
 
         // A wrong word: asked once (`NumberOfPasswordPrompts=1`), the sign-in refused, and
@@ -385,12 +392,17 @@ describe.skipIf(lab === undefined)(
           attempts: 1,
           failure: { kind: "auth" },
         });
-        expect(reads(`${failed.failure!.text} ${failed.failure!.next}`)).toBe(
-          true,
+        expect(
+          reads(
+            `${expectPresent(failed.failure).text} ${expectPresent(failed.failure).next}`,
+          ),
+        ).toBe(true);
+        expect(expectPresent(failed.failure).text).toContain(
+          "did not accept the sign-in",
         );
-        expect(failed.failure!.text).toContain("did not accept the sign-in");
         expect(s.prompt()).toBeNull();
-        expect(masterUp(s.config, s.socket(host)!, host.host)).toBe(false);
+        const failedSocket = expectPresent(s.socket(host));
+        expect(masterUp(s.config, failedSocket, host.host)).toBe(false);
 
         // No word: declined, the same end in the host's words.
         await s.connect(host.id);
@@ -399,7 +411,8 @@ describe.skipIf(lab === undefined)(
         const declined = await s.standing(host.id, "auth-failed");
         expect(declined.failure).toEqual(DECLINED);
         expect(s.prompt()).toBeNull();
-        expect(existsSync(s.socket(host)!)).toBe(false);
+        const declinedSocket = expectPresent(s.socket(host));
+        expect(existsSync(declinedSocket)).toBe(false);
       } finally {
         await s.halt();
       }
@@ -417,14 +430,16 @@ describe.skipIf(lab === undefined)(
           kind: "passphrase",
           detail: host.identityFile,
         });
-        await s.submit(word.id, lab!.passphrase);
+        await s.submit(word.id, expectPresent(lab).passphrase);
         await s.standing(host.id, "connected");
         const { log } = await s.details(host.id);
         expect(log).toContain(
           `ssh asked for a passphrase (${host.identityFile})`,
         );
-        expect(log).not.toContain(lab!.passphrase);
-        expect(s.world.logs.join("\n")).not.toContain(lab!.passphrase);
+        expect(log).not.toContain(expectPresent(lab).passphrase);
+        expect(s.world.logs.join("\n")).not.toContain(
+          expectPresent(lab).passphrase,
+        );
       } finally {
         await s.halt();
       }
@@ -451,7 +466,7 @@ describe.skipIf(lab === undefined)(
     });
 
     it("refuses a host's key that changed, saying whose file has the old one; and ssh-keygen -R as the Details say mends it", async () => {
-      const quoted = /[\s'[\]]/.test(target) ? `'${target}'` : target;
+      const quoted = /[\s'[\]]/u.test(target) ? `'${target}'` : target;
       // The old key in the host's own file.
       const mine = await station({ ours: `${target} ${bogus}\n` });
       try {
@@ -463,12 +478,14 @@ describe.skipIf(lab === undefined)(
           attempts: 1,
           failure: { kind: "host-key" },
         });
-        expect(failed.failure!.next).toBe(
+        expect(expectPresent(failed.failure).next).toBe(
           "If the host was rebuilt, forget its old key with ssh-keygen -R as Settings › Logs says, then connect again.",
         );
-        expect(reads(`${failed.failure!.text} ${failed.failure!.next}`)).toBe(
-          true,
-        );
+        expect(
+          reads(
+            `${expectPresent(failed.failure).text} ${expectPresent(failed.failure).next}`,
+          ),
+        ).toBe(true);
         const { log } = await mine.details(host.id);
         expect(log).toContain(`ssh-keygen -R ${quoted} -f ${mine.own}`);
         expect(log).not.toContain(`-f ${mine.theirs}`);
@@ -478,7 +495,7 @@ describe.skipIf(lab === undefined)(
           stdio: "pipe",
         });
         expect(readFileSync(mine.own, "utf8")).not.toContain(
-          bogus.split(" ")[1]!,
+          expectPresent(bogus.split(" ")[1]),
         );
         await mine.connect(host.id);
         await mine.standing(host.id, "connected");
@@ -501,7 +518,7 @@ describe.skipIf(lab === undefined)(
           attempts: 1,
           failure: { kind: "host-key" },
         });
-        expect(failed.failure!.next).toBe(
+        expect(expectPresent(failed.failure).next).toBe(
           "If the host was rebuilt, run ssh-keygen -R on the host to forget its old key, then connect again.",
         );
         const { log } = await theirs.details(host.id);
@@ -521,21 +538,30 @@ describe.skipIf(lab === undefined)(
         const s = await station();
         try {
           const host = await s.imported("key");
-          const socket = s.socket(host)!;
+          const socket = expectPresent(s.socket(host));
           await s.connect(host.id);
           await s.standing(host.id, "connected");
           // The server ends the sessions of the lab's account: the master's among them.
           execFileSync(
             "docker",
-            ["exec", lab!.container!, "pkill", "-u", host.username, "sshd"],
+            [
+              "exec",
+              expectPresent(expectPresent(lab).container),
+              "pkill",
+              "-u",
+              host.username,
+              "sshd",
+            ],
             { stdio: "pipe" },
           );
           const again = await s.standing(host.id, "reconnecting");
           expect(again).toMatchObject({ stage: null, attempts: 0 });
-          expect(again.failure!.kind).toBe("other");
-          expect(reads(`${again.failure!.text} ${again.failure!.next}`)).toBe(
-            true,
-          );
+          expect(expectPresent(again.failure).kind).toBe("other");
+          expect(
+            reads(
+              `${expectPresent(again.failure).text} ${expectPresent(again.failure).next}`,
+            ),
+          ).toBe(true);
           await s.standing(host.id, "connected");
           expect(s.seen(host).connection).toMatchObject({
             attempts: 0,

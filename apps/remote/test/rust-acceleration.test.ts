@@ -76,7 +76,7 @@ function makeFakeCargoArchive(
   );
   const asset = `cargo-${options.version}-${options.triple}.tar.gz`;
   const tarPath = join(workDir, asset);
-  if (options.badEntry) {
+  if (options.badEntry === true) {
     // Archive containing a `../escape` member to test path traversal rejection (`-P` keeps `../`).
     const nested = join(stage, "sub");
     mkdirSync(nested, { recursive: true });

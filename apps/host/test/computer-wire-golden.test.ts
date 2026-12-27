@@ -33,7 +33,7 @@ import {
   computerMcpTools,
   type ComputerMcpToolDeps,
 } from "../src/mcp/computer";
-import { createWire } from "../src/pipe/wire-service";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
 import {
   cleaned,
   FAKE_HELPER,

@@ -11,8 +11,8 @@
  * (`deriveFromFiles`: the name of the first file that is not a picture), or only pictures and
  * space (no title at all, which leaves the chat with the name it has).
  */
-import { isPictureType } from "@yuki/client-contracts";
-import type { AttachmentView } from "@yuki/client-contracts";
+import { isPictureType, type AttachmentView } from "@yuki/client-contracts";
+
 import { stripChannelMark } from "../channels/mark";
 
 /** How many code points a title taken from the first message keeps before one `…` (Multica's 30). */
@@ -25,16 +25,16 @@ export const DERIVED_TITLE_MAX = 30;
 export const REFINED_TITLE_MAX = 60;
 
 /** The longest first message a model is shown: a paste of a whole file is not a title. */
-const PROMPT_MESSAGE_MAX = 4_000;
+const PROMPT_MESSAGE_MAX = 4000;
 
 /** A fenced code block starts or ends: what is inside it is code, not words to name a chat by. */
-const FENCE = /^\s*(?:```|~~~)/;
+const FENCE = /^\s*(?:```|~~~)/u;
 
 /** A line that is nothing but mentions: it names who should read it, not what it is about. */
-const MENTION_ONLY = /^(?:\s*@\S+)+$/;
+const MENTION_ONLY = /^(?:\s*@\S+)+$/u;
 
 /** What stands in front of the words: a quote, a heading, a bullet, a number. */
-const LINE_PREFIX = /^(?:>\s*|#{1,6}\s+|[-*+]\s+|\d{1,3}[.)]\s+)/;
+const LINE_PREFIX = /^(?:>\s*|#{1,6}\s+|[-*+]\s+|\d{1,3}[.)]\s+)/u;
 
 /** The label a model may put before its title, which is not part of it. */
 const TITLE_LABEL = /^(?:title|name|chat title|标题|名字|名称)\s*[:：]\s*/iu;
@@ -65,7 +65,7 @@ const HAS_WORD = /[\p{L}\p{N}]/u;
  * angle-bracketed type (`Array<string>`) or a component (`<Card>`) is words, and stays.
  */
 const HTML_TAG =
-  /<\/?(?:a|abbr|b|bdi|bdo|blockquote|br|caption|code|col|dd|del|details|div|dl|dt|em|figcaption|figure|h[1-6]|hr|i|img|ins|kbd|li|mark|ol|p|pre|q|rp|rt|ruby|s|samp|small|span|strike|strong|sub|summary|sup|table|tbody|td|tfoot|th|thead|tr|u|ul|var|wbr)\b[^>]*>/g;
+  /<\/?(?:a|abbr|b|bdi|bdo|blockquote|br|caption|code|col|dd|del|details|div|dl|dt|em|figcaption|figure|h[1-6]|hr|i|img|ins|kbd|li|mark|ol|p|pre|q|rp|rt|ruby|s|samp|small|span|strike|strong|sub|summary|sup|table|tbody|td|tfoot|th|thead|tr|u|ul|var|wbr)\b[^>]*>/gu;
 
 /**
  * The title the first message gives a chat: its first line that says something, without the
@@ -76,18 +76,23 @@ const HTML_TAG =
  */
 export function deriveTitle(text: string): string | undefined {
   let fenced = false;
-  for (const raw of text.split(/\r?\n/)) {
+  for (const raw of text.split(/\r?\n/u)) {
     const line = raw.trim();
     if (FENCE.test(line)) {
       fenced = !fenced;
       continue;
     }
-    if (fenced || line === "" || MENTION_ONLY.test(line)) continue;
+    if (fenced || line === "" || MENTION_ONLY.test(line)) {
+      continue;
+    }
     // A command is not markdown: what was typed is the title.
-    if (line.startsWith("/"))
+    if (line.startsWith("/")) {
       return capped(line, DERIVED_TITLE_MAX) || undefined;
+    }
     const plain = unmarkdown(line);
-    if (plain !== "") return capped(plain, DERIVED_TITLE_MAX) || undefined;
+    if (plain !== "") {
+      return capped(plain, DERIVED_TITLE_MAX) || undefined;
+    }
   }
   return undefined;
 }
@@ -101,9 +106,13 @@ export function deriveFromFiles(
   files: readonly Pick<AttachmentView, "name" | "contentType">[],
 ): string | undefined {
   for (const file of files) {
-    if (isPictureType(file.contentType)) continue;
+    if (isPictureType(file.contentType)) {
+      continue;
+    }
     const name = file.name.trim();
-    if (name === "") continue;
+    if (name === "") {
+      continue;
+    }
     return capped(name, DERIVED_TITLE_MAX) || undefined;
   }
   return undefined;
@@ -117,7 +126,9 @@ export function messageWords(message: {
   text: string;
   data: Record<string, unknown>;
 }): string {
-  if (message.data.channel === undefined) return message.text;
+  if (message.data.channel === undefined) {
+    return message.text;
+  }
   return stripChannelMark(message.text);
 }
 
@@ -127,7 +138,9 @@ export function deriveFromMessage(message: {
   data: Record<string, unknown>;
 }): string | undefined {
   const said = deriveTitle(messageWords(message));
-  if (said !== undefined) return said;
+  if (said !== undefined) {
+    return said;
+  }
   const files = Array.isArray(message.data.attachments)
     ? (message.data.attachments as Pick<
         AttachmentView,
@@ -140,10 +153,12 @@ export function deriveFromMessage(message: {
 /** A runtime name is already a title. Keep its punctuation and strip control characters. */
 export function cleanSessionTitle(raw: string): string | undefined {
   const title = raw
-    .replace(/\p{Cc}/gu, " ")
-    .replace(/\s+/gu, " ")
+    .replaceAll(/\p{Cc}/gu, " ")
+    .replaceAll(/\s+/gu, " ")
     .trim();
-  if (!HAS_WORD.test(title)) return;
+  if (!HAS_WORD.test(title)) {
+    return;
+  }
   return capped(title, REFINED_TITLE_MAX) || undefined;
 }
 
@@ -155,10 +170,12 @@ export function cleanSessionTitle(raw: string): string | undefined {
  */
 export function tidyTitle(raw: string): string | undefined {
   const line = raw
-    .split(/\r?\n/)
+    .split(/\r?\n/u)
     .map((one) => one.trim())
     .find((one) => one !== "");
-  if (line === undefined) return undefined;
+  if (line === undefined) {
+    return undefined;
+  }
   let text = line;
   // A model may wrap the label and the title together (`"Title: ..."` or `**标题：...**`): peel
   // markdown, wrappers and labels until none remain.
@@ -171,13 +188,18 @@ export function tidyTitle(raw: string): string | undefined {
         text.startsWith(open) &&
         text.endsWith(close),
     );
-    if (pair !== undefined)
+    if (pair !== undefined) {
       text = text.slice(pair[0].length, text.length - pair[1].length).trim();
+    }
     text = text.replace(TITLE_LABEL, "").trim();
-    if (text === before) break;
+    if (text === before) {
+      break;
+    }
   }
   text = text.replace(TRAILING_MARK, "").trim();
-  if (text === "" || !HAS_WORD.test(text)) return undefined;
+  if (text === "" || !HAS_WORD.test(text)) {
+    return undefined;
+  }
   return capped(text, REFINED_TITLE_MAX) || undefined;
 }
 
@@ -201,25 +223,26 @@ export function namingPrompt(text: string): string {
 function unmarkdown(line: string): string {
   let text = line;
   // A quote, a heading, a bullet or a number in front is the shape, not the words.
-  for (let round = 0; round < 4 && LINE_PREFIX.test(text); round++)
+  for (let round = 0; round < 4 && LINE_PREFIX.test(text); round++) {
     text = text.replace(LINE_PREFIX, "");
+  }
   return (
     text
       // An image is its alt text, if it has one; a link is the words that were linked.
-      .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-      .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replaceAll(/!\[([^\]]*)\]\([^)]*\)/gu, "$1")
+      .replaceAll(/\[([^\]]*)\]\([^)]*\)/gu, "$1")
       // Inline code is what it holds.
-      .replace(/`+([^`]*)`+/g, "$1")
+      .replaceAll(/`+([^`]*)`+/gu, "$1")
       // Emphasis and strikeout are pairs; a marker that is not one of a pair is kept, so that
       // `snake_case` stays what it is.
-      .replace(/\*{1,3}([^*\n]+)\*{1,3}/g, "$1")
-      .replace(/~~([^~\n]+)~~/g, "$1")
-      .replace(/(?:^|\s)_{1,2}([^_\n]+)_{1,2}(?=\s|$)/g, " $1")
+      .replaceAll(/\*{1,3}([^*\n]+)\*{1,3}/gu, "$1")
+      .replaceAll(/~~([^~\n]+)~~/gu, "$1")
+      .replaceAll(/(?:^|\s)_{1,2}([^_\n]+)_{1,2}(?=\s|$)/gu, " $1")
       // An HTML tag is not words; `Array<string>` is.
       .replace(HTML_TAG, "")
       // What is left of a marker that had no pair.
-      .replace(/[*`]+/g, "")
-      .replace(/\s+/gu, " ")
+      .replaceAll(/[*`]+/gu, "")
+      .replaceAll(/\s+/gu, " ")
       .trim()
   );
 }
@@ -228,7 +251,9 @@ function unmarkdown(line: string): string {
 function capped(text: string, max: number): string {
   const trimmed = text.trim();
   const points = [...trimmed];
-  if (points.length <= max) return trimmed;
+  if (points.length <= max) {
+    return trimmed;
+  }
   const head = points.slice(0, max).join("").replace(TRAILING_MARK, "");
   return head === "" ? "" : `${head}…`;
 }

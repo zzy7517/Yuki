@@ -33,10 +33,10 @@ import {
   workspaceStatusArgs,
 } from "@yuki/reposcan/workspace-ops";
 import { validWorkspacePath } from "@yuki/reposcan/workspace-file";
-import { NO_AUTHOR } from "../git";
+import { isMissingGitIdentity } from "@yuki/reposcan";
 import type { Machine } from "../machine-work";
 import { sanitizeSecretText } from "../redact";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 
 /**
  * A directory on a machine, as everything here is asked of it: a task's workspace, wherever a
@@ -82,7 +82,9 @@ async function askGit(
   what: string,
 ): Promise<string> {
   const reply = await checkout.machine.git(args, checkout.path, what);
-  if (reply.ok) return reply.stdout;
+  if (reply.ok) {
+    return reply.stdout;
+  }
   throw gitFailed(checkout, what, reply.said);
 }
 
@@ -97,7 +99,9 @@ async function askedGit(
   what: string,
 ): Promise<string | undefined> {
   const reply = await checkout.machine.git(args, checkout.path, what);
-  if (reply.ok) return reply.stdout;
+  if (reply.ok) {
+    return reply.stdout;
+  }
   checkout.warn(`[taskWorkspace] ${what}: ${reply.said}`);
   return undefined;
 }
@@ -121,7 +125,7 @@ export async function isRepository(checkout: Checkout): Promise<boolean> {
  * (`not_a_repository`), before git is asked for anything it could not answer.
  */
 export async function requireRepository(checkout: Checkout): Promise<void> {
-  if (!(await isRepository(checkout)))
+  if (!(await isRepository(checkout))) {
     throw new Refusal(
       "not_a_repository",
       "the workspace is not a Git repository",
@@ -129,6 +133,7 @@ export async function requireRepository(checkout: Checkout): Promise<void> {
         path: checkout.path,
       },
     );
+  }
 }
 
 /* ---------------------------------------------------------------- the status */
@@ -171,7 +176,7 @@ export async function readCheckoutStatus(
   if (!statusReply.ok) {
     // Git would not say. That the directory is no repository is one of its answers, and not a
     // failure; anything else is.
-    if (!(await isRepository(checkout)))
+    if (!(await isRepository(checkout))) {
       return {
         isGit: false,
         branch: null,
@@ -181,6 +186,7 @@ export async function readCheckoutStatus(
         minus: 0,
         truncated: false,
       };
+    }
     throw gitFailed(
       checkout,
       "reading workspace status",
@@ -213,7 +219,9 @@ export async function readCheckoutEntry(
     workspaceStatusArgs([path]),
     "reading the file's status",
   );
-  if (asked === undefined) return undefined;
+  if (asked === undefined) {
+    return undefined;
+  }
   return readStatusOutput(asked).entries.find((one) => one.path === path);
 }
 
@@ -237,11 +245,13 @@ async function countedChanges(
 ): Promise<Map<string, { plus: number; minus: number }>> {
   let out: string | undefined;
   if (prefetched !== undefined) {
-    if (prefetched.ok) out = prefetched.stdout;
-    else
+    if (prefetched.ok) {
+      out = prefetched.stdout;
+    } else {
       checkout.warn(
         `[taskWorkspace] counting what changed: ${prefetched.said}`,
       );
+    }
   } else {
     out = await askedGit(
       checkout,
@@ -270,13 +280,14 @@ async function countedChanges(
       checkout.path,
       what,
     );
-    if (head.ok || head.said !== `${what} (exit 1)`)
+    if (head.ok || head.said !== `${what} (exit 1)`) {
       throw gitFailed(
         checkout,
         what,
         head.ok ? "" : head.said,
         "Could not count what changed.",
       );
+    }
     return new Map();
   }
   return parseNumstat(out);
@@ -299,7 +310,9 @@ async function newLinesOf(
   const worker = async (): Promise<void> => {
     while (cursor < batches.length) {
       const batch = batches[cursor++];
-      if (batch !== undefined) await countLines(checkout, batch, counts);
+      if (batch !== undefined) {
+        await countLines(checkout, batch, counts);
+      }
     }
   };
   await Promise.all(
@@ -409,17 +422,20 @@ export async function readCheckoutDiff(
     ],
     "reading the file's diff",
   );
-  if (out !== undefined) return readDiffOutput(path, out);
+  if (out !== undefined) {
+    return readDiffOutput(path, out);
+  }
   // An unborn branch has no HEAD. On a populated checkout, a failed diff is
   // an error, never evidence that all lines are new.
   if (
-    await askedGit(
+    ((await askedGit(
       checkout,
       ["rev-parse", "--verify", "HEAD"],
       "checking the diff base",
-    )
-  )
+    )) ?? "") !== ""
+  ) {
     throw new Refusal("git_failed", "Could not read this diff");
+  }
   return undefined;
 }
 
@@ -452,7 +468,9 @@ export async function commitAll(
   // Git says "nothing to commit" on its standard output, which a question that failed does
   // not carry back — least of all from a machine reached over SSH. So it is asked of the
   // status first, and of the status again where the commit failed without a word of its own.
-  if (!(await anythingToCommit(checkout))) throw nothing();
+  if (!(await anythingToCommit(checkout))) {
+    throw nothing();
+  }
   const made = await checkout.machine.git(
     ["commit", "-m", message],
     checkout.path,
@@ -464,11 +482,12 @@ export async function commitAll(
     if (wordless && !(await anythingToCommit(checkout))) {
       throw nothing();
     }
-    if (NO_AUTHOR.test(made.said))
+    if (made.why === "refused" && isMissingGitIdentity(made.said)) {
       throw new Refusal(
         "git_identity_missing",
         'Git has no author configured on that machine. Run `git config --global user.name "Your Name"` and `git config --global user.email "you@example.com"` there, then try again.',
       );
+    }
     throw gitFailed(
       checkout,
       "making the commit",

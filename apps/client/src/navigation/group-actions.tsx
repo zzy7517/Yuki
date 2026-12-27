@@ -3,16 +3,25 @@
  * archiving it. The menu opens where it was asked for, as the layout shows menus (a popup off
  * phones, the bottom sheet on a phone); each choice opens its dialog.
  */
+import {
+  ActionItem,
+  Button,
+  Label,
+  Modal,
+  row,
+  FieldDialog,
+  control,
+  space,
+  weight,
+} from "../ui";
 import type { ConversationSummary } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
-import type { JSX, Point } from "nsh";
-import { signal, View } from "nsh";
-import { ActionItem, Button, Label, Modal, row } from "../components";
-import { FieldDialog } from "../ui/dialogs";
+import { WireError } from "@yuki/client-transport";
+import { type JSX, type Point, signal, View } from "nsh";
+
 import { MenuFrame } from "../ui/menu-frame";
-import { colors } from "../components/theme";
+
 import { showToast, undoMs } from "../components/toast";
-import { control, shadow, space, weight } from "../components/tokens";
+
 import { uiText } from "../i18n";
 import { useHost } from "../services/host";
 import { NotificationPreferences } from "../services/notification-preferences";
@@ -32,7 +41,7 @@ const sheetHeaderHeight = 36;
 /** Renaming and archiving go through `conversations.update`; a connection without it sees both dimmed. */
 function useGroupsEditable() {
   const host = useHost();
-  return () => host.can("conversations.update");
+  return (): boolean => host.can("conversations.update");
 }
 
 export function GroupMenu(props: {
@@ -49,31 +58,28 @@ export function GroupMenu(props: {
   onResetContext: () => void;
   /** The chat works in folders of its own (a project's chat on this host): the way to change them. */
   onDirectories?: () => void;
-  /** What stands first in the menu: a project's own choices, for its row in the rail. */
-  project?: JSX.Element;
-}) {
-  const c = colors();
+}): JSX.Element {
   const host = useHost();
   const editable = useGroupsEditable();
   const notes = NotificationPreferences();
-  const muted = () => notes.muted(props.group.id);
+  const muted = (): boolean => notes.muted(props.group.id);
   /**
    * Whether the chat's name can be taken from what was said in it again: a chat of one, where
    * the host names chats at all. A group is named by its user, and Captain's chat is not here.
    */
-  const renamable = () =>
+  const renamable = (): boolean =>
     host.can("conversations.regenerateName") &&
     props.group.kind === "group" &&
     // An older host named a chat of one by what was said in it. This one names any
     // non-main free/direct chat (unbound, project-scoped, task-workspace, or forked).
     (props.group.type === undefined
       ? props.group.participants.length === 1
-      : !props.group.isMain &&
+      : props.group.isMain !== true &&
         (props.group.type === "free" ||
           props.group.ownContext === true ||
           Boolean(props.group.directAgentId)));
   /** Takes the chat's name from its content again: the host derives a title and tidies it once. */
-  function regenerate() {
+  function regenerate(): void {
     props.onClose();
     void host
       .call("conversations", "regenerateName", {
@@ -93,7 +99,7 @@ export function GroupMenu(props: {
       });
   }
   // The ellipsis says a dialog follows, which is only so while a reply stands open.
-  const archiveLabel = () =>
+  const archiveLabel = (): string =>
     uiText(openReplies(props.group) > 0 ? "archiveGroupMenu" : "archive");
   return (
     <View
@@ -109,7 +115,9 @@ export function GroupMenu(props: {
         open
         offset={0}
         onOpenChange={(open) => {
-          if (!open) props.onClose();
+          if (!open) {
+            props.onClose();
+          }
         }}
         popupStyle={{
           width: menuWidth,
@@ -130,8 +138,7 @@ export function GroupMenu(props: {
         }
         trigger={<View style={{ width: 1, height: 1 }} />}
       >
-        {props.project}
-        <If when={!props.pinned && !props.history}>
+        <If when={props.pinned !== true && props.history !== true}>
           <ActionItem
             label={uiText("renameGroupMenu")}
             disabled={!editable()}
@@ -144,7 +151,7 @@ export function GroupMenu(props: {
             />
           </If>
         </If>
-        <If when={!props.history}>
+        <If when={props.history !== true}>
           <ActionItem
             label={uiText("resetContextMenu")}
             disabled={!editable()}
@@ -159,9 +166,11 @@ export function GroupMenu(props: {
         </If>
         <ActionItem
           label={uiText(muted() ? "unmuteChat" : "muteChat")}
-          onSelect={() => notes.setMuted(props.group.id, !muted())}
+          onSelect={() => {
+            notes.setMuted(props.group.id, !muted());
+          }}
         />
-        <If when={!props.pinned}>
+        <If when={props.pinned !== true}>
           <ActionItem
             label={archiveLabel()}
             disabled={!editable()}
@@ -186,14 +195,17 @@ export function RenameGroup(props: {
   group: ConversationSummary;
   phone: boolean;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const name = signal(props.group.name);
   const busy = signal(false);
   const error = signal("");
-  const valid = () => !!name().trim() && name().trim() !== props.group.name;
-  async function save() {
-    if (busy() || !valid()) return;
+  const valid = (): boolean =>
+    name().trim() !== "" && name().trim() !== props.group.name;
+  async function save(): Promise<void> {
+    if (busy() || !valid()) {
+      return;
+    }
     busy.set(true);
     try {
       await host.call("conversations", "update", {
@@ -206,7 +218,7 @@ export function RenameGroup(props: {
         problem instanceof Error ? problem.message : String(problem);
       // The host refuses a live group's name in the same project.
       error.set(
-        /already exists/.test(message)
+        /already exists/u.test(message)
           ? uiText("groupNameTaken")
           : problemText(problem),
       );
@@ -241,14 +253,16 @@ export function ArchiveGroup(props: {
   phone: boolean;
   onClose: () => void;
   onArchived: (id: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const busy = signal(false);
   // Closing ends the dialog's group: hold on to which one it was.
   const id = props.group.id;
-  const running = () => openReplies(props.group);
-  async function archive() {
-    if (busy()) return;
+  const running = (): number => openReplies(props.group);
+  async function archive(): Promise<void> {
+    if (busy()) {
+      return;
+    }
     // A group with no reply running is archived ahead of the host (#380), with a toast to take it
     // back; stopping replies cannot be taken back quietly, so that one waits for the host.
     if (!running()) {
@@ -265,12 +279,15 @@ export function ArchiveGroup(props: {
       }),
     );
     busy.set(false);
-    if (result === undefined) return;
+    if (result === undefined) {
+      return;
+    }
     props.onArchived(id);
     props.onClose();
   }
-  const title = () => uiText("archiveGroupTitle", { name: props.group.name });
-  const body = () => (
+  const title = (): string =>
+    uiText("archiveGroupTitle", { name: props.group.name });
+  const body = (): JSX.Element => (
     <>
       <Label variant="small" tone="muted">
         {uiText("archiveGroupBody")}
@@ -378,28 +395,39 @@ export function ResetGroupContext(props: {
   group: ConversationSummary;
   phone?: boolean;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const busy = signal(false);
   const failure = signal("");
-  const running = () => openReplies(props.group);
+  const running = (): number => openReplies(props.group);
   /**
    * The other topics of the project the agents' context is shared with, when the host asks for
    * them to be agreed to first: named in the dialog, and the clear goes out again for the project.
    */
-  const shared = signal<string[] | undefined>(undefined);
+  const shared = signal<string[] | undefined>();
   /** A project's chat: what its agents learned is one context across the chats. */
-  const projectChat = () => props.group.type === "project";
+  const projectChat = (): boolean => props.group.type === "project";
   /** Every agent whose context the clearing reaches: each that took part in the chat. */
-  const agents = () => {
-    if (props.group.directAgentId) return [props.group.directAgentId];
+  const agents = (): string[] => {
+    if (
+      props.group.directAgentId !== undefined &&
+      props.group.directAgentId !== ""
+    ) {
+      return [props.group.directAgentId];
+    }
     const tookPart = props.group.participants.map((one) => one.agentId);
     const leader = leaderOf(props.group);
-    return tookPart.length ? tookPart : leader ? [leader] : [];
+    if (tookPart.length > 0) {
+      return tookPart;
+    }
+    return leader !== null && leader !== "" ? [leader] : [];
   };
-  const agentNames = () => agents().map((id) => host.agent(id)?.name ?? id);
-  async function reset(scope?: "project") {
-    if (busy() || running() > 0) return;
+  const agentNames = (): string[] =>
+    agents().map((id) => host.agent(id)?.name ?? id);
+  async function reset(scope?: "project"): Promise<void> {
+    if (busy() || running() > 0) {
+      return;
+    }
     busy.set(true);
     failure.set("");
     let cleared = false;
@@ -412,24 +440,34 @@ export function ResetGroupContext(props: {
     } catch (problem) {
       logProblem(problem);
       const refused = leaderRefusal(problem);
-      if (refused?.code === "shared_context_confirm")
+      if (refused?.code === "shared_context_confirm") {
         shared.set(refused.conversations);
-      else failure.set(resetRefusalText(problem, host.names));
+      } else {
+        failure.set(resetRefusalText(problem, host.names));
+      }
     } finally {
       busy.set(false);
     }
-    if (!cleared) return;
+    if (!cleared) {
+      return;
+    }
     showToast({ title: uiText("contextClearedToast") });
     props.onClose();
   }
   /** The first question: this chat's context, and that in a project's chat it is shared. */
-  const ask = () => {
-    const body = () => (
+  const ask = (): JSX.Element => {
+    const body = (): JSX.Element => (
       <>
         <Label variant="small" tone="muted">
           {uiText("resetContextBody")}
         </Label>
-        <If when={projectChat() && !props.group.directAgentId}>
+        <If
+          when={
+            projectChat() &&
+            (props.group.directAgentId === undefined ||
+              props.group.directAgentId === "")
+          }
+        >
           <Label variant="small">
             {uiText(
               agents().length > 1 ? "resetSharedFirstMany" : "resetSharedFirst",
@@ -459,7 +497,7 @@ export function ResetGroupContext(props: {
         plainSheetHeader={props.phone}
         overPhoneNavigation
         hideHeader={props.phone}
-        compact={!props.phone}
+        compact={props.phone !== true}
         titleWeight={weight.regular}
         dismissible={!busy()}
         onClose={props.onClose}
@@ -477,14 +515,14 @@ export function ResetGroupContext(props: {
             <Button
               label={uiText("cancel")}
               exit
-              size={props.phone ? control.touch : control.md}
+              size={props.phone === true ? control.touch : control.md}
               disabled={busy()}
               onPress={props.onClose}
             />
             <Button
               label={uiText("resetContextConfirm")}
               tone="danger"
-              size={props.phone ? control.touch : control.md}
+              size={props.phone === true ? control.touch : control.md}
               busy={busy()}
               disabled={running() > 0}
               onPress={() => void reset()}
@@ -498,10 +536,13 @@ export function ResetGroupContext(props: {
     <If when={shared() ? { topics: shared()! } : undefined} else={ask()}>
       {(asked) => (
         <ResetProjectDialog
-          direct={!!props.group.directAgentId}
+          direct={
+            props.group.directAgentId !== undefined &&
+            props.group.directAgentId !== ""
+          }
           agents={agents()}
           topics={asked().topics}
-          phone={!!props.phone}
+          phone={props.phone === true}
           busy={busy()}
           error={failure()}
           onConfirm={() => void reset("project")}
@@ -514,16 +555,52 @@ export function ResetGroupContext(props: {
 
 type Host = ReturnType<typeof useHost>;
 
+const problemBody = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
 /** Marks a group archived or live ahead of the host: it moves in the list at once, and the host's
  * copy says the same a moment later (`optimistic`). */
-function markArchived(host: Host, id: string, archived: boolean) {
-  return host.optimistic(id, { archived }, () =>
-    host.call("conversations", "update", { conversationId: id, archived }),
-  );
+async function markArchived(
+  host: Host,
+  id: string,
+  archived: boolean,
+): Promise<void> {
+  await host.optimistic(id, { archived }, async () => {
+    await host.call("conversations", "update", {
+      conversationId: id,
+      archived,
+    });
+  });
 }
 
-const problemBody = (problem: unknown) =>
-  problem instanceof Error ? problem.message : String(problem);
+/** The archive toast appears immediately. A failed write rolls back on the host and can be retried. */
+async function confirmArchiveChange(
+  host: Host,
+  group: ConversationSummary,
+  archived: boolean,
+): Promise<boolean> {
+  try {
+    await markArchived(host, group.id, archived);
+    return true;
+  } catch (error) {
+    showToast({
+      title: uiText(archived ? "groupArchiveFailed" : "groupRestoreFailed"),
+      body: problemBody(error),
+      tone: "red",
+      action: {
+        label: uiText("retry"),
+        onPress: () => {
+          if (archived) {
+            archiveGroupAhead(host, group);
+          } else {
+            restoreGroup(host, group);
+          }
+        },
+      },
+    });
+    return false;
+  }
+}
 
 /**
  * Archives a group ahead of the host: it leaves the sidebar at once, and a toast can bring it
@@ -531,28 +608,28 @@ const problemBody = (problem: unknown) =>
  * where it did before, as the arrangement (`groupsOrder`) kept its place while it was away, as
  * it does for any group that is archived.
  */
-export function archiveGroupAhead(host: Host, group: ConversationSummary) {
-  const archived = markArchived(host, group.id, true);
-  archived.catch((problem: unknown) =>
-    showToast({
-      title: uiText("groupArchiveFailed"),
-      body: problemBody(problem),
-      tone: "red",
-      action: {
-        label: uiText("retry"),
-        onPress: () => archiveGroupAhead(host, group),
-      },
-    }),
-  );
+export function archiveGroupAhead(
+  host: Host,
+  group: ConversationSummary,
+): void {
+  const archived = confirmArchiveChange(host, group, true);
+  async function undo(): Promise<void> {
+    if (await archived) {
+      try {
+        await markArchived(host, group.id, false);
+      } catch {
+        // The host drops its optimistic change on failure, leaving the row archived.
+      }
+    }
+  }
   showToast({
     title: uiText("groupArchivedToast", { name: group.name }),
     duration: undoMs,
     action: {
       label: uiText("undo"),
-      onPress: () =>
-        void archived
-          .then(() => markArchived(host, group.id, false))
-          .catch(() => {}),
+      onPress: () => {
+        void undo();
+      },
     },
   });
 }
@@ -561,17 +638,7 @@ export function archiveGroupAhead(host: Host, group: ConversationSummary) {
  * Brings an archived group back ahead of the host (its row in the archived section). It says so:
  * the group goes back into a section that may be folded, where its row may not show.
  */
-export function restoreGroup(host: Host, group: ConversationSummary) {
-  markArchived(host, group.id, false).catch((problem: unknown) =>
-    showToast({
-      title: uiText("groupRestoreFailed"),
-      body: problemBody(problem),
-      tone: "red",
-      action: {
-        label: uiText("retry"),
-        onPress: () => restoreGroup(host, group),
-      },
-    }),
-  );
+export function restoreGroup(host: Host, group: ConversationSummary): void {
+  void confirmArchiveChange(host, group, false);
   showToast({ title: uiText("groupRestoredToast", { name: group.name }) });
 }

@@ -6,7 +6,7 @@
  */
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Refusal } from "../src/wire";
+import { Refusal } from "@yuki/host-core/wire";
 import {
   COMPUTER_MCP_INSTRUCTIONS,
   COMPUTER_MCP_SERVER,

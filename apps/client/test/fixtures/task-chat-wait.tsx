@@ -1,6 +1,7 @@
+import { Button, Label } from "../../src/ui";
 import type { MessageView, ViewMessageRow } from "@yuki/client-contracts";
 import { mount, signal, UrlScheme, View } from "nsh";
-import { Button, Label } from "../../src/components";
+
 import { TaskDetail } from "../../src/pages/tasks/task-detail";
 import { createHost, Host } from "../../src/services/host";
 
@@ -37,7 +38,7 @@ function message(
     id,
     conversationId: "review-chat",
     kind: "message",
-    author: agentId ? "agent" : "user",
+    author: agentId !== null && agentId !== "" ? "agent" : "user",
     agentId,
     text,
     data,
@@ -68,7 +69,9 @@ function transcript(stream: boolean): ViewMessageRow[] {
   }
   append({ role: "user", content: "briefing", timestamp: started });
   for (const [i, call] of calls.entries()) {
-    if (i === 2 && !stream) break;
+    if (i === 2 && !stream) {
+      break;
+    }
     const time = at(["19:03:00", "19:03:25", "19:03:45"][i]);
     append({
       role: "assistant",
@@ -95,7 +98,9 @@ function transcript(stream: boolean): ViewMessageRow[] {
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
       },
     });
-    if (i === 2) break;
+    if (i === 2) {
+      break;
+    }
     append({
       role: "toolResult",
       timestamp: time + 1,
@@ -118,8 +123,9 @@ function Fixture() {
   host.address.set({ origin: "http://example.invalid" });
   const stopped = signal("");
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
-    if (action === "stop" || action === "interrupt")
+    if (action === "stop" || action === "interrupt") {
       stopped.set(`${target}.${action} ${JSON.stringify(args)}`);
+    }
     return { stopped: [] } as T;
   };
   const mode = UrlScheme.url()?.split("/").at(-1) ?? "waiting";
@@ -204,15 +210,17 @@ function Fixture() {
           reply,
           ...preNotes,
         ];
-    if (working || done)
+    if (working || done) {
       messages.push(
         message(8, "first", at("19:03:20"), first, null, join),
         message(9, "second", at("19:03:40"), second, null, join),
       );
-    if (done)
+    }
+    if (done) {
       messages.push(
         message(10, "after", at("19:06:00"), "验收留言", "codex", record),
       );
+    }
     const activity = [
       { kind: "run_queued", runId: "run", createdAt: queued },
       ...(pending
@@ -325,20 +333,40 @@ function Fixture() {
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
         <View style={{ flexDirection: "row" }}>
-          <Button label="Starting" onPress={() => show("starting")} />
-          <Button label="Start" onPress={() => show("live")} />
-          <Button label="Stream" onPress={() => show("stream")} />
+          <Button
+            label="Starting"
+            onPress={() => {
+              show("starting");
+            }}
+          />
+          <Button
+            label="Start"
+            onPress={() => {
+              show("live");
+            }}
+          />
+          <Button
+            label="Stream"
+            onPress={() => {
+              show("stream");
+            }}
+          />
           <Button
             label="Disconnect"
-            onPress={() =>
+            onPress={() => {
               host.state.update((s) => ({
                 ...s,
                 status: "reconnecting",
                 targets: {},
-              }))
-            }
+              }));
+            }}
           />
-          <Button label="Finish" onPress={() => show("done")} />
+          <Button
+            label="Finish"
+            onPress={() => {
+              show("done");
+            }}
+          />
           <Label>{stopped()}</Label>
         </View>
         <TaskDetail

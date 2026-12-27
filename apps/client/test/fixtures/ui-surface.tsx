@@ -1,6 +1,6 @@
 import { mount, signal, Text, View } from "nsh";
-import { space } from "../../src/components/tokens";
-import { Card, Separator } from "../../src/ui";
+
+import { Card, Separator, space } from "../../src/ui";
 
 function App() {
   const picked = signal(false);
@@ -14,7 +14,9 @@ function App() {
         accessibilityLabel="Pick me"
         selected={picked()}
         padding={space[12]}
-        onPress={() => picked.set(!picked())}
+        onPress={() => {
+          picked.set(!picked());
+        }}
       >
         <Text>{picked() ? "Picked" : "Unpicked"}</Text>
       </Card>

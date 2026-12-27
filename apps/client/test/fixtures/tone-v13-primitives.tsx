@@ -1,5 +1,5 @@
 import { mount, signal, Text, View } from "nsh";
-import { Palette, palette } from "../../src/components/theme";
+import { palette } from "../../src/components/theme";
 import {
   Banner,
   Button,
@@ -9,8 +9,10 @@ import {
   KpiCard,
   Progress,
   ThinkingShimmer,
+  Palette,
+  control,
+  space,
 } from "../../src/ui";
-import { control, space } from "../../src/components/tokens";
 
 function ToneV13PrimitivesFixture() {
   const count = signal(2);
@@ -36,7 +38,9 @@ function ToneV13PrimitivesFixture() {
             <Button
               label="Reconnect"
               size={control.sm}
-              onPress={() => bannerActed.set(true)}
+              onPress={() => {
+                bannerActed.set(true);
+              }}
             />
           }
         />
@@ -60,15 +64,24 @@ function ToneV13PrimitivesFixture() {
           copyLabel="Copy code"
         />
         <ThinkingShimmer text="Analyzing workspace" />
-        <Button label="Open confirm" onPress={() => confirmOpen.set(true)} />
+        <Button
+          label="Open confirm"
+          onPress={() => {
+            confirmOpen.set(true);
+          }}
+        />
         <If when={confirmOpen()}>
           <ConfirmDialog
             title="Remove item?"
             confirmLabel="Remove"
             tone="danger"
             phone={false}
-            onConfirm={() => confirmOpen.set(false)}
-            onClose={() => confirmOpen.set(false)}
+            onConfirm={() => {
+              confirmOpen.set(false);
+            }}
+            onClose={() => {
+              confirmOpen.set(false);
+            }}
           />
         </If>
         <If when={count() > 0}>
@@ -76,13 +89,17 @@ function ToneV13PrimitivesFixture() {
             count={count()}
             label={`${count()} selected`}
             clearLabel="Clear selection"
-            onClear={() => count.set(0)}
+            onClear={() => {
+              count.set(0);
+            }}
           >
             <Button
               label="Archive selected"
               tone="ghost"
               size={control.sm}
-              onPress={() => barActed.set(true)}
+              onPress={() => {
+                barActed.set(true);
+              }}
             />
           </FloatingBar>
         </If>

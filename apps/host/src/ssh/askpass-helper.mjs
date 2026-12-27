@@ -30,7 +30,9 @@ let done = false;
 
 /** End, having said the word (which ssh reads up to its end of line) or nothing. */
 const finish = (status, word) => {
-  if (done) return;
+  if (done) {
+    return;
+  }
   done = true;
   connection.destroy();
   if (word === undefined) {
@@ -41,14 +43,18 @@ const finish = (status, word) => {
   process.stdout.write(`${word}\n`, () => process.exit(status));
 };
 
-connection.on("error", () => finish(1));
+connection.on("error", () => {
+  finish(1);
+});
 connection.on("connect", () => {
   connection.write(`${JSON.stringify({ question })}\n`);
 });
 connection.on("data", (chunk) => {
   heard += chunk.toString("utf8");
   const end = heard.indexOf("\n");
-  if (end === -1) return;
+  if (end === -1) {
+    return;
+  }
   let answer = null;
   try {
     answer = JSON.parse(heard.slice(0, end));
@@ -61,8 +67,14 @@ connection.on("data", (chunk) => {
       : undefined;
   finish(word === undefined ? 1 : 0, word);
 });
-connection.on("end", () => finish(1));
-connection.on("close", () => finish(1));
+connection.on("end", () => {
+  finish(1);
+});
+connection.on("close", () => {
+  finish(1);
+});
 // The host gives a word two minutes and then declines it itself; past well after that, nothing
 // answers, and neither does this.
-setTimeout(() => finish(1), 180_000);
+setTimeout(() => {
+  finish(1);
+}, 180_000);

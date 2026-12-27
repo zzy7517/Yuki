@@ -1,6 +1,6 @@
-import type { App } from "nsh/test";
-import { expect, open, test } from "nsh/test";
-import { border, sizes, space } from "../src/components/tokens";
+import { border, sizes, space } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
+import { type App, expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/context-empty-padding.tsx";
 
@@ -9,8 +9,10 @@ function expectSymmetricEmptyRow(
   sectionId: string,
   contentSelector: string,
 ) {
-  const section = app.layout(`id:${sectionId}`)!;
-  const content = app.layout(`id:${sectionId} >> ${contentSelector}`)!;
+  const section = expectPresent(app.layout(`id:${sectionId}`));
+  const content = expectPresent(
+    app.layout(`id:${sectionId} >> ${contentSelector}`),
+  );
 
   expect(section).toBeTruthy();
   expect(content).toBeTruthy();

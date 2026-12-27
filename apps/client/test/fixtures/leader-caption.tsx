@@ -5,14 +5,14 @@ import type {
   MachineView,
   ProjectView,
 } from "@yuki/client-contracts";
-import type { Layout } from "../../src/components";
+import { palette } from "../../src/components";
 import { colorScheme, mount, signal, View, windowSize } from "nsh";
-import { Button, palette, Palette, row, sizes } from "../../src/components";
+
 import { createTaskLinks } from "../../src/app/task-links";
 import { ChatList } from "../../src/navigation/chat-list";
 import { RuntimeButton } from "../../src/pages/settings/agents/runtime";
 import { createHost, Host } from "../../src/services/host";
-import { Field } from "../../src/ui";
+import { Field, type Layout, Button, Palette, row, sizes } from "../../src/ui";
 
 const now = Date.now();
 
@@ -35,7 +35,7 @@ const agent = (
   avatarSeed: null,
   avatarSeeds: [],
   home: `/home/${id}`,
-  homeProjectId: "home-" + id,
+  homeProjectId: `home-${id}`,
   status: "idle",
   createdAt: 0,
   updatedAt: 0,
@@ -110,24 +110,27 @@ const chat = (
   projectId: string,
   leaderId: string | null | undefined,
 ): ConversationSummary => ({
-  id: "main-" + projectId,
+  id: `main-${projectId}`,
   projectId,
   kind: "group",
   // An unnamed chat is called after the agent a direct chat is with (`store.ts`'s fallback),
   // any other chat after its project.
   name:
     (leaderId && agents.find((one) => one.id === leaderId)?.name) ||
-    projects.find((one) => one.id === projectId)?.name ||
+    (projects.find((one) => one.id === projectId)?.name ?? "") ||
     projectId,
   archived: false,
   stewardId: leaderId ?? null,
   type: "project",
   isMain: true,
   leaderId: leaderId ?? null,
-  ...(leaderId ? { directAgentId: leaderId } : {}),
-  participants: leaderId
-    ? [{ agentId: leaderId, sessionId: null, lastSeq: 1, status: "idle" }]
-    : [],
+  ...(leaderId !== undefined && leaderId !== null && leaderId !== ""
+    ? { directAgentId: leaderId }
+    : {}),
+  participants:
+    leaderId !== undefined && leaderId !== null && leaderId !== ""
+      ? [{ agentId: leaderId, sessionId: null, lastSeq: 1, status: "idle" }]
+      : [],
   lastSeq: 1,
   readSeq: 1,
   unread: 0,
@@ -177,7 +180,7 @@ function Fixture() {
   const opened = signal("");
   const selected = signal("main-setsuna");
 
-  const sync = () =>
+  const sync = () => {
     host.state.update((state) => ({
       ...state,
       status: "open",
@@ -208,6 +211,7 @@ function Fixture() {
         tasks: list([task]),
       },
     }));
+  };
   sync();
   host.address.set({ origin: "http://example.invalid" });
   host.call = async <T,>() => undefined as T;
@@ -226,7 +230,9 @@ function Fixture() {
           <View style={{ ...row, gap: 8, padding: 8, flexShrink: 0 }}>
             <Button
               label="Use Vibe runtime"
-              onPress={() => composer.set("vibe-lead")}
+              onPress={() => {
+                composer.set("vibe-lead");
+              }}
             />
             <Button
               label="Drop agents"
@@ -244,14 +250,18 @@ function Fixture() {
               markRuntime
               current={composer()}
               machineId="m-dev"
-              onSelect={(id) => composer.set(id)}
+              onSelect={(id) => {
+                composer.set(id);
+              }}
             />
           </View>
           <View testID="settings-runtime">
             <RuntimeButton
               current={composer()}
               machineId="m-dev"
-              onSelect={(id) => composer.set(id)}
+              onSelect={(id) => {
+                composer.set(id);
+              }}
             />
           </View>
           <Field label="Draft" value={draft()} onChange={draft.set} />

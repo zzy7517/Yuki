@@ -22,21 +22,17 @@
  * `TaskStatus` already mean the session's todo items.
  */
 import type {
+  TaskDispatch,
+  TaskDispatchTiersConfig,
+  TaskDispatchTiersByHost,
   DefaultBugReviewer,
   DefaultBugReviewerByHost,
-  TaskDispatch,
   TaskDispatchTier,
-  TaskDispatchTiersByHost,
-  TaskDispatchTiersConfig,
 } from "./dispatch-tiers";
-import type { ThinkingLevel, TaskStatus } from "./data";
-import type {
-  AgentRuntime,
-  AttachmentView,
-  MessageView,
-  TimelineSection,
-} from "./product";
-import type { CacheReportMetrics, TokenBreakdownWithRetention } from "./usage";
+import type { TaskTokenTotals } from "./task-usage";
+import type { AgentRuntime } from "./agent-runtime";
+import type { ThinkingLevel } from "./data";
+import type { AttachmentView } from "./attachments";
 
 /* ------------------------------------------------------------------ views */
 
@@ -65,19 +61,33 @@ export function deriveTaskNextAction(input: {
   hasQuestion?: boolean | undefined;
   waitingOnCount?: number | undefined;
 }): TaskNextAction {
-  if (input.status === "done" || input.status === "cancelled") return "done";
-  if (input.status === "later") return "later";
-  if (input.hasQuestion) return "answer_question";
-  if (input.runStatus === "failed" || input.runStatus === "interrupted")
+  if (input.status === "done" || input.status === "cancelled") {
+    return "done";
+  }
+  if (input.status === "later") {
+    return "later";
+  }
+  if (input.hasQuestion === true) {
+    return "answer_question";
+  }
+  if (input.runStatus === "failed" || input.runStatus === "interrupted") {
     return "fix_failure";
-  if (input.status === "blocked") return "unblock";
-  if (input.status === "in_review") return "review";
-  if (input.status === "backlog") return "backlog";
+  }
+  if (input.status === "blocked") {
+    return "unblock";
+  }
+  if (input.status === "in_review") {
+    return "review";
+  }
+  if (input.status === "backlog") {
+    return "backlog";
+  }
   if (
     input.runStatus === "queued" ||
     (input.waitingOnCount !== undefined && input.waitingOnCount > 0)
-  )
+  ) {
     return "queued";
+  }
   return "in_progress";
 }
 
@@ -89,7 +99,7 @@ export function computeTaskPriorityScore(input: {
   pinned?: boolean | undefined;
   downstreamBlockCount?: number | undefined;
 }): number {
-  const pinnedBonus = input.pinned === true ? 1_000 : 0;
+  const pinnedBonus = input.pinned === true ? 1000 : 0;
   const downstream = Math.max(0, input.downstreamBlockCount ?? 0);
   return pinnedBonus + downstream;
 }
@@ -260,10 +270,10 @@ export const TASK_OUTPUT_EVENT = "output" as const;
 export const TASK_OUTPUT_REFRESH_MS = 250;
 
 /** Legacy silence window constant retained for older protocol consumers. */
-export const TASK_OUTPUT_IDLE_MS = 1_000;
+export const TASK_OUTPUT_IDLE_MS = 1000;
 
 /** Legacy client silence window constant retained for older protocol consumers. */
-export const TASK_OUTPUT_CLIENT_IDLE_MS = 1_300;
+export const TASK_OUTPUT_CLIENT_IDLE_MS = 1300;
 
 export interface TaskOutputEvent {
   taskId: string;
@@ -364,6 +374,8 @@ export interface BoardTaskView {
   waitingOn?: TaskWaitView[];
   /** The task it is a subtask of. */
   parentId?: string | null;
+  /** Set on a Bug Review subtask: identifies the parent task whose worktree it reviews read-only. */
+  bugReviewTargetId?: string | null;
   /** The executor delegated work and retains its own run and status. Older parents summarize a plan. */
   runsWithChildren?: boolean;
   /** Subtask progress excludes cancelled work, including for independently running parents. */
@@ -608,6 +620,10 @@ export interface TaskBugReviewView {
   spec: TaskBugReviewSpec;
   agentId: string;
   conversationId: string | null;
+  /** Real subtask backing this review; null/absent on legacy attached-run records. */
+  reviewTaskId?: string | null;
+  /** Display number (#N) of the Bug Review subtask when backed by a real subtask. */
+  reviewTaskNumber?: number | null;
   phase: BugReviewPhase;
   round: number;
   maxRounds: number;
@@ -618,9 +634,19 @@ export interface TaskBugReviewView {
   warning: string | null;
 }
 
+/** Parent review state projected onto a Bug Review subtask's own detail page. */
+export interface TaskBugReviewTargetView {
+  taskId: string;
+  number: number;
+  title: string;
+  review: TaskBugReviewView;
+}
+
 /** A task with what only its own page needs. */
 export interface BoardTaskDetail extends BoardTaskView {
   bugReview?: TaskBugReviewView | undefined;
+  /** Present on a Bug Review subtask: points back to the parent task and exposes review state/findings. */
+  bugReviewTarget?: TaskBugReviewTargetView | undefined;
   /** Private execution chat, separate from the conversation that requested the work. */
   executionConversationId?: string;
   description: string;
@@ -678,28 +704,30 @@ export interface BoardTaskDetail extends BoardTaskView {
  * `archived` and `unarchived` are the task put away and brought back (`archivedEntry`,
  * `unarchivedEntry`); like the graph's kinds they have no `body`.
  */
-export type TaskActivityKind =
-  | "created"
-  | "comment"
-  | "status"
-  | "title"
-  | "description"
-  | "conversation"
-  | "artifact"
-  | "run_queued"
-  | "run_started"
-  | "run_completed"
-  | "run_failed"
-  | "run_interrupted"
-  | "run_nudged"
-  | "dependency"
-  | "parent"
-  | "subtask"
-  | "archived"
-  | "unarchived";
+export const TASK_ACTIVITY_KINDS = [
+  "created",
+  "comment",
+  "status",
+  "title",
+  "description",
+  "conversation",
+  "artifact",
+  "run_queued",
+  "run_started",
+  "run_completed",
+  "run_failed",
+  "run_interrupted",
+  "run_nudged",
+  "dependency",
+  "parent",
+  "subtask",
+  "archived",
+  "unarchived",
+] as const;
+export type TaskActivityKind = (typeof TASK_ACTIVITY_KINDS)[number];
 
 /** What a `dependency` entry's `data` says, when it says it (see `TaskActivityKind`). */
-interface TaskDependencyEntry {
+export interface TaskDependencyEntry {
   action:
     | "added"
     | "removed"
@@ -715,887 +743,8 @@ interface TaskDependencyEntry {
   requireDone: boolean;
 }
 
-const DEPENDENCY_ACTIONS: readonly string[] = [
-  "added",
-  "removed",
-  "required",
-  "deleted",
-  "blocked",
-  "unblocked",
-];
-
-/** A `dependency` entry's `data` read, or undefined when it is not one this reader knows. */
-export function dependencyEntry(
-  data: Record<string, unknown>,
-): TaskDependencyEntry | undefined {
-  const action = data.action;
-  if (typeof action !== "string" || !DEPENDENCY_ACTIONS.includes(action))
-    return undefined;
-  const number = typeof data.number === "number" ? data.number : null;
-  if (number === null && action !== "unblocked") return undefined;
-  return {
-    action: action as TaskDependencyEntry["action"],
-    number,
-    taskId: typeof data.taskId === "string" ? data.taskId : null,
-    title: typeof data.title === "string" ? data.title : "",
-    requireDone: data.requireDone === true,
-  };
-}
-
-/** A task at the other end of a graph entry, as the entry names it. */
-interface TaskEntryRef {
-  number: number;
-  /** Its id; null for an entry written before the host kept it, which only names the number. */
-  taskId: string | null;
-  title: string;
-}
-
-const entryRef = (value: unknown): TaskEntryRef | null => {
-  if (typeof value !== "object" || value === null) return null;
-  const { number, taskId, title } = value as Record<string, unknown>;
-  return typeof number === "number"
-    ? {
-        number,
-        taskId: typeof taskId === "string" ? taskId : null,
-        title: typeof title === "string" ? title : "",
-      }
-    : null;
-};
-
-/** What a `parent` entry's `data` says: the parent it left, the one it went under, and why. */
-interface TaskParentEntry {
-  from: TaskEntryRef | null;
-  to: TaskEntryRef | null;
-  /** It left `from` because `from` was deleted. */
-  deleted: boolean;
-}
-
-/** A `parent` entry's `data` read, or undefined when it names no parent at all. */
-export function parentEntry(
-  data: Record<string, unknown>,
-): TaskParentEntry | undefined {
-  const from = entryRef(data.from);
-  const to = entryRef(data.to);
-  if (from === null && to === null) return undefined;
-  return { from, to, deleted: data.deleted === true };
-}
-
-/** What a `subtask` entry's `data` says (see `TaskActivityKind`). */
-type TaskSubtaskEntry =
-  | { action: "added" | "removed" | "deleted"; task: TaskEntryRef }
-  | { action: "all_cancelled" };
-
-/** A `subtask` entry's `data` read, or undefined when it is not one this reader knows. */
-export function subtaskEntry(
-  data: Record<string, unknown>,
-): TaskSubtaskEntry | undefined {
-  if (data.action === "all_cancelled") return { action: "all_cancelled" };
-  const task = entryRef(data);
-  if (
-    task === null ||
-    (data.action !== "added" &&
-      data.action !== "removed" &&
-      data.action !== "deleted")
-  )
-    return undefined;
-  return { action: data.action, task };
-}
-
-/**
- * What an `archived` entry's `data` says: who (`by`: `auto`, `user` or an agent's id), why
- * (`reason`: `stale` when the host did it after `days` quiet days, `manual` otherwise), the runs it
- * stopped to do it (`stoppedRuns`), and, for a subtask put away with its parent, that parent
- * (`with`).
- */
-interface TaskArchivedEntry {
-  by: string;
-  reason: "stale" | "manual";
-  days: number | null;
-  stoppedRuns: string[];
-  with: TaskEntryRef | null;
-}
-
-/** An `archived` entry's `data` read. */
-export function archivedEntry(
-  data: Record<string, unknown>,
-): TaskArchivedEntry {
-  return {
-    by: typeof data.by === "string" ? data.by : "user",
-    reason: data.reason === "stale" ? "stale" : "manual",
-    days: typeof data.days === "number" ? data.days : null,
-    stoppedRuns: Array.isArray(data.stoppedRuns)
-      ? data.stoppedRuns.filter((id): id is string => typeof id === "string")
-      : [],
-    with: entryRef(data.with),
-  };
-}
-
-/**
- * What an `unarchived` entry's `data` says: the kind of entry that brought the task back
- * (`cause`: `comment`, `status`, `run_started`, …), or `manual` when someone restored it, and the
- * parent it came back with (`with`).
- */
-interface TaskUnarchivedEntry {
-  cause: TaskActivityKind | "manual";
-  with: TaskEntryRef | null;
-}
-
-export function unarchivedEntry(
-  data: Record<string, unknown>,
-): TaskUnarchivedEntry {
-  return {
-    cause:
-      typeof data.cause === "string"
-        ? (data.cause as TaskActivityKind | "manual")
-        : "manual",
-    with: entryRef(data.with),
-  };
-}
-
-const entryStatus = (value: unknown): BoardTaskStatus | null =>
-  typeof value === "string" &&
-  (TASK_STATUSES as readonly string[]).includes(value)
-    ? (value as BoardTaskStatus)
-    : null;
-
-/**
- * What a `status` entry's `data` says: the status the task left and the one it moved to, and, for a
- * move the host made by itself, why (`dependency_cancelled`, `subtasks`, `all_cancelled`,
- * `recomputed`).
- */
-interface TaskStatusEntry {
-  from: BoardTaskStatus | null;
-  to: BoardTaskStatus;
-  reason: string | null;
-}
-
-/** A `status` entry's `data` read, or undefined when it names no status this reader knows. */
-export function statusEntry(
-  data: Record<string, unknown>,
-): TaskStatusEntry | undefined {
-  const to = entryStatus(data.to);
-  if (to === null) return undefined;
-  return {
-    from: entryStatus(data.from),
-    to,
-    reason: typeof data.reason === "string" ? data.reason : null,
-  };
-}
-
-/**
- * A `status` entry's `data`, as the host writes it. Written here because read here: the task's
- * timeline, its inbox row and its tools all read the move through `statusEntry`.
- */
-export function statusData(entry: {
-  from: BoardTaskStatus;
-  to: BoardTaskStatus;
-  reason?: string | undefined;
-}): Record<string, unknown> {
-  return {
-    from: entry.from,
-    to: entry.to,
-    ...(entry.reason === undefined ? {} : { reason: entry.reason }),
-  };
-}
-
-/** What a `title` entry's `data` says: the title the task had, and the one it has. */
-interface TaskTitleEntry {
-  from: string | null;
-  to: string;
-}
-
-/** A `title` entry's `data` read, or undefined when it names no title. */
-export function titleEntry(
-  data: Record<string, unknown>,
-): TaskTitleEntry | undefined {
-  const to = data.to;
-  return typeof to === "string"
-    ? { from: typeof data.from === "string" ? data.from : null, to }
-    : undefined;
-}
-
-/** A `title` entry's `data`, as the host writes it. */
-export function titleData(entry: {
-  from: string;
-  to: string;
-}): Record<string, unknown> {
-  return { from: entry.from, to: entry.to };
-}
-
-/**
- * What a `conversation` entry's `data` says: the chat the task was linked to, and the one it is
- * linked to (`null`: none).
- */
-interface TaskConversationEntry {
-  from: string | null;
-  to: string | null;
-}
-
-/** A `conversation` entry's `data` read, or undefined when it links the task to nothing. */
-export function conversationEntry(
-  data: Record<string, unknown>,
-): TaskConversationEntry | undefined {
-  const from = typeof data.from === "string" ? data.from : null;
-  const to = typeof data.to === "string" ? data.to : null;
-  if (from === null && to === null) return undefined;
-  return { from, to };
-}
-
-/** A `conversation` entry's `data`, as the host writes it. */
-export function conversationData(entry: {
-  from: string | null;
-  to: string | null;
-}): Record<string, unknown> {
-  return { from: entry.from, to: entry.to };
-}
-
-/** What an `artifact` timeline entry's `data` says. */
-export interface TaskArtifactEntry {
-  artifactId: string;
-  title: string;
-  version: number;
-  kind?: import("./artifacts").ArtifactKind | undefined;
-  summary?: string | undefined;
-}
-
-/** An `artifact` entry's `data` read, or undefined when required fields are missing. */
-export function artifactEntry(
-  data: Record<string, unknown>,
-): TaskArtifactEntry | undefined {
-  if (
-    typeof data.artifactId !== "string" ||
-    typeof data.title !== "string" ||
-    typeof data.version !== "number"
-  ) {
-    return undefined;
-  }
-  const kind =
-    typeof data.kind === "string"
-      ? (data.kind as import("./artifacts").ArtifactKind)
-      : undefined;
-  return {
-    artifactId: data.artifactId,
-    title: data.title,
-    version: data.version,
-    ...(kind !== undefined ? { kind } : {}),
-    ...(typeof data.summary === "string" ? { summary: data.summary } : {}),
-  };
-}
-
-/** An `artifact` entry's `data`, as the host writes it. */
-export function artifactData(
-  entry: TaskArtifactEntry,
-): Record<string, unknown> {
-  return {
-    artifactId: entry.artifactId,
-    title: entry.title,
-    version: entry.version,
-    ...(entry.kind !== undefined ? { kind: entry.kind } : {}),
-    ...(entry.summary !== undefined && entry.summary !== ""
-      ? { summary: entry.summary }
-      : {}),
-  };
-}
-
-/**
- * What a `comment` entry's `data` says: how it asks to be handed over (`delivery`, a steer when it
- * does not say), historical recipients (`mentions`), the files it carries, and the id a
- * retry repeats it under (`clientId`).
- */
-interface TaskCommentEntry {
-  delivery: CommentDelivery;
-  mentions: string[];
-  files: AttachmentView[];
-  clientId: string | null;
-}
-
-/** A `comment` entry's `data` read. */
-export function commentEntry(data: Record<string, unknown>): TaskCommentEntry {
-  const delivery = data.delivery;
-  const files = data.attachments;
-  return {
-    delivery: (COMMENT_DELIVERIES as readonly unknown[]).includes(delivery)
-      ? (delivery as CommentDelivery)
-      : "steer",
-    mentions: Array.isArray(data.mentions)
-      ? data.mentions.filter((id): id is string => typeof id === "string")
-      : [],
-    files: Array.isArray(files) ? (files as AttachmentView[]) : [],
-    clientId: typeof data.clientId === "string" ? data.clientId : null,
-  };
-}
-
-/** Pending questions can predate execution chats. Ignore notes and historical
- * messages that were addressed solely to another agent. */
-export function commentForExecutor(
-  comment: TaskCommentEntry,
-  executorId: string | null,
-): boolean {
-  return (
-    comment.delivery !== "record" &&
-    (comment.mentions.length === 0 ||
-      (executorId !== null && comment.mentions.includes(executorId)))
-  );
-}
-
-/**
- * How a comment asks to be handed over, as a call's arguments or a tool's input says it: absent is
- * a steer, and a word that is not one of `COMMENT_DELIVERIES` is not a way to hand one over.
- */
-export function askedDelivery(value: unknown): CommentDelivery {
-  if (value === undefined) return "steer";
-  if (!(COMMENT_DELIVERIES as readonly unknown[]).includes(value))
-    throw new TypeError(
-      `delivery is ${COMMENT_DELIVERIES.join(", ")}, not ${String(value)}`,
-    );
-  return value as CommentDelivery;
-}
-
-/* ------------------------------------------------------------------ task message metadata */
-
-/**
- * Author roles written by the host onto task execution chat messages (`MessageView.data.taskRole`).
- * Kept in one contract so host writers, host inbox sync, and client timeline renderers share the
- * exact same vocabulary instead of duplicating string keys across `Record<string, unknown>`.
- */
-export const TASK_ROLES = ["executor", "leader", "worker", "reviewer"] as const;
-export type TaskRole = (typeof TASK_ROLES)[number];
-
-/**
- * Semantic classification of a task timeline comment, derived from its linked message metadata and
- * delivery mode. Consumers (such as the host inbox) switch exhaustively on this union so adding a
- * new comment kind forces an explicit user-notification decision at compile time.
- */
-export const TASK_COMMENT_KINDS = [
-  "report",
-  "executor_progress",
-  "worker_message",
-  "leader_directive",
-  "leader_note",
-  "reviewer",
-  "general",
-] as const;
-export type TaskCommentKind = (typeof TASK_COMMENT_KINDS)[number];
-
-/** Typed task-owned metadata read from `MessageView.data`. */
-export interface TaskMessageMeta {
-  taskRole: TaskRole | null;
-  taskRunId: string | null;
-  taskReport: boolean;
-  taskQuestion: boolean;
-  progressForRunId: string | null;
-  progressForReplyId: string | null;
-  inputIds: string[];
-  sourceTaskId: string | null;
-  sourceTaskNumber: number | null;
-}
-
-export type WorkerMessageKind = "message" | "report" | "question";
-
-/** Serializable task-owned fields written into `MessageView.data`. */
-export type TaskMessageData = {
-  taskRole?: TaskRole;
-  taskRunId?: string;
-  taskReport?: true;
-  taskQuestion?: true;
-  progressForRunId?: string;
-  progressForReplyId?: string;
-  inputIds?: string[];
-  sourceTaskId?: string;
-  sourceTaskNumber?: number;
-  sourceProjectId?: string;
-  sourceProjectName?: string;
-  sourceMachineId?: string;
-  workerMessageKind?: WorkerMessageKind;
-  chainDepth?: number;
-};
-
-const nonEmptyString = (value: unknown): string | null =>
-  typeof value === "string" && value.length > 0 ? value : null;
-
-/** Parse task-owned metadata from a `MessageView.data` bag. */
-export function taskMessageMeta(
-  data: Record<string, unknown>,
-): TaskMessageMeta {
-  const role = data.taskRole;
-  return {
-    taskRole: (TASK_ROLES as readonly unknown[]).includes(role)
-      ? (role as TaskRole)
-      : null,
-    taskRunId: nonEmptyString(data.taskRunId),
-    taskReport: data.taskReport === true || data.taskReport === 1,
-    taskQuestion: data.taskQuestion === true || data.taskQuestion === 1,
-    progressForRunId: nonEmptyString(data.progressForRunId),
-    progressForReplyId: nonEmptyString(data.progressForReplyId),
-    inputIds: Array.isArray(data.inputIds)
-      ? data.inputIds.filter(
-          (id): id is string => typeof id === "string" && id.length > 0,
-        )
-      : [],
-    sourceTaskId: nonEmptyString(data.sourceTaskId),
-    sourceTaskNumber:
-      typeof data.sourceTaskNumber === "number" &&
-      Number.isFinite(data.sourceTaskNumber)
-        ? data.sourceTaskNumber
-        : null,
-  };
-}
-
-/** Classify a task comment from its typed message metadata and delivery mode. */
-export function taskCommentKind(
-  meta: Pick<TaskMessageMeta, "taskRole" | "progressForRunId" | "taskReport">,
-  comment: Pick<TaskCommentEntry, "delivery">,
-): TaskCommentKind {
-  if (meta.taskReport) return "report";
-  if (meta.taskRole === "executor" && meta.progressForRunId !== null)
-    return "executor_progress";
-  if (meta.taskRole === "worker") return "worker_message";
-  if (meta.taskRole === "leader")
-    return comment.delivery === "record" ? "leader_note" : "leader_directive";
-  if (meta.taskRole === "reviewer") return "reviewer";
-  return "general";
-}
-
-/** Data written for an executor's in-run progress comment (`comment_task`). */
-export function executorProgressData(runId: string): TaskMessageData {
-  return { taskRole: "executor", progressForRunId: runId };
-}
-
-/** Data written for a Worker-to-Worker coordination message (`message_worker`, `report_to_leader`, `ask_leader`). */
-export function workerMessageData(input: {
-  sourceTaskId: string;
-  sourceTaskNumber: number;
-  sourceProjectId?: string | undefined;
-  sourceProjectName?: string | undefined;
-  sourceMachineId?: string | undefined;
-  workerMessageKind?: WorkerMessageKind | undefined;
-  chainDepth?: number | undefined;
-}): TaskMessageData {
-  return {
-    taskRole: "worker",
-    sourceTaskId: input.sourceTaskId,
-    sourceTaskNumber: input.sourceTaskNumber,
-    ...(input.sourceProjectId === undefined
-      ? {}
-      : { sourceProjectId: input.sourceProjectId }),
-    ...(input.sourceProjectName === undefined
-      ? {}
-      : { sourceProjectName: input.sourceProjectName }),
-    ...(input.sourceMachineId === undefined
-      ? {}
-      : { sourceMachineId: input.sourceMachineId }),
-    ...(input.workerMessageKind === undefined
-      ? {}
-      : { workerMessageKind: input.workerMessageKind }),
-    ...(input.chainDepth !== undefined && input.chainDepth > 0
-      ? { chainDepth: input.chainDepth }
-      : {}),
-  };
-}
-
-/** Data written for a Global Leader comment on a task (`comment_task`). */
-export function leaderCommentData(chainDepth?: number): TaskMessageData {
-  return {
-    taskRole: "leader",
-    ...(chainDepth !== undefined && chainDepth > 0 ? { chainDepth } : {}),
-  };
-}
-
-/** Data written for a task reviewer's comment. */
-export function reviewerCommentData(): TaskMessageData {
-  return { taskRole: "reviewer" };
-}
-
-/** Data written when `ask_user` posts a question onto the task timeline. */
-export function taskQuestionData(): TaskMessageData {
-  return { taskRole: "executor", taskQuestion: true };
-}
-
-/** Data written when `finish_task` records a task report on a reply or fallback comment. */
-export function taskReportData(runId?: string): TaskMessageData {
-  return {
-    taskRole: "executor",
-    taskReport: true,
-    ...(runId === undefined ? {} : { progressForRunId: runId }),
-  };
-}
-
-/** Data written on an executor run's reserved/failed reply row. */
-export function taskRunReplyData(
-  runId: string,
-  inputIds?: readonly string[],
-): TaskMessageData {
-  return {
-    taskRunId: runId,
-    taskRole: "executor",
-    ...(inputIds !== undefined && inputIds.length > 0
-      ? { inputIds: [...inputIds] }
-      : {}),
-  };
-}
-
-/**
- * Keys on a linked chat message that belong to chat rendering/delivery rather than the public
- * `TaskActivityView.data` payload.
- */
-const INTERNAL_ACTIVITY_MESSAGE_KEYS: ReadonlySet<string> = new Set([
-  "joined",
-  "joinedReplies",
-  "blocks",
-  "woke",
-  "taskRole",
-  "taskQuestion",
-  "progressForRunId",
-  "progressForReplyId",
-  "sourceTaskNumber",
-  "workerMessageKind",
-  "chainDepth",
-]);
-
-/**
- * Project a linked chat message's `data` onto the public `TaskActivityView.data` wire shape.
- * Report rows collapse to `{}`; internal execution/delivery keys are omitted without mutating
- * the source object.
- */
-export function stripTaskActivityMessageData(
-  data: Record<string, unknown>,
-): Record<string, unknown> {
-  if (data.taskReport === true || data.taskReport === 1) return {};
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(data)) {
-    if (!INTERNAL_ACTIVITY_MESSAGE_KEYS.has(key)) out[key] = value;
-  }
-  return out;
-}
-
-export interface TaskActivityView {
-  id: string;
-  kind: TaskActivityKind;
-  /** The run the entry is about, for the `run_*` kinds. */
-  runId: string | null;
-  actor: TaskActor;
-  body: string | null;
-  data: Record<string, unknown>;
-  createdAt: number;
-}
-
 /* ------------------------------------------------------------------ timeline rows */
 
 /** The statuses a draft may propose: made and started, or made and kept for later. */
 const TASK_DRAFT_STATUSES = ["todo", "backlog"] as const;
 export type TaskDraftStatus = (typeof TASK_DRAFT_STATUSES)[number];
-
-/** What a draft proposes, reading a draft written before it could say as `todo`. */
-export function draftStatus(
-  draft: Pick<TaskDraftData, "status">,
-): TaskDraftStatus {
-  return draft.status === "backlog" ? "backlog" : "todo";
-}
-
-/** `MessageView.data` of a `task_draft` row: what the user is asked to confirm. */
-export interface TaskDraftData {
-  bugReview?: TaskBugReviewSpec;
-  bugReviewDispatch?: TaskDispatch;
-  title: string;
-  /** Suggested short branch name without its namespace. */
-  branchSlug?: string;
-  /** Markdown: goal, what was decided, acceptance, and where it came from. */
-  description: string;
-  /**
-   * Historical drafts written before the host chose workspaces automatically may still carry this
-   * field. New drafts omit it and the host resolves the workspace mode from the target directory.
-   */
-  workspace?: TaskWorkspaceMode | undefined;
-  /**
-   * Where the task goes on the board once confirmed, as the agent proposed it: `todo` starts its
-   * first run at once, `backlog` only puts it on the board, to start when the user moves it to
-   * todo. Absent on drafts written before a draft could say so, which are `todo` (`draftStatus`).
-   */
-  status?: TaskDraftStatus | undefined;
-  /**
-   * Branch, commit or `#number` of another task to start from. Omit for the default base.
-   */
-  base?: string | undefined;
-  /**
-   * The agent the work is for, when it is not the one proposing: an agent id. Absent is the
-   * proposing agent, which executes it itself, as it always was.
-   */
-  assignee?: string | undefined;
-  modelOverride?: string;
-  dispatch?: TaskDispatch;
-  /**
-   * The tasks it will wait for, checked and resolved to ids when it was drafted and checked again
-   * when it is confirmed. Absent is none, as it always was.
-   */
-  dependsOn?: { taskId: string; requireDone: boolean }[] | undefined;
-  /** The task it will be a subtask of, checked like `dependsOn`. Absent is none. */
-  parentId?: string | undefined;
-  /** Set by create_subtask on the executor's own task, including drafts confirmed later. */
-  delegated?: boolean;
-  /**
-   * The target project for this draft when explicitly chosen (for example from a general chat
-   * bound to an `agent_home`, or across projects). Absent means the conversation's own projects.
-   */
-  projectId?: string | undefined;
-  /** The user discarded it: it waits for nothing and makes no task. Absent is still waiting. */
-  discarded?: boolean | undefined;
-  /**
-   * The host decided it, not the user: the draft waited past the `draftTimeout` setting. Set on a
-   * draft the host discarded; a draft it confirmed says so on its task's timeline.
-   */
-  autoHandled?: "timeout" | undefined;
-  /** Why the host's own confirmation failed; it keeps the draft waiting and does not try again. */
-  autoFailure?: string | undefined;
-  /** The Captain instruction that authorized this draft, when it came from one. */
-  captainAssignmentId?: string | undefined;
-  captainMessageId?: string | undefined;
-  /**
-   * The reply row this draft came out of — the row the agent was writing when it proposed the
-   * work. The page draws the draft inside that turn rather than as a block of its own on the
-   * timeline, because that is what it is: a request the turn is making of the reader. Absent on
-   * rows written before a draft belonged to a turn (and on any row whose turn is not known);
-   * those are drawn on their own, as they always were.
-   */
-  turnMessageId?: string | undefined;
-}
-
-/**
- * `MessageView.data` of a `task_card` row: the task's facts, refreshed (and the row's `revision`
- * bumped) whenever the task changes. A deleted task leaves its card behind with `deleted: true`
- * and the facts it had.
- */
-export interface TaskCardData {
-  dispatch?: TaskDispatch;
-  taskId: string;
-  number: number;
-  title: string;
-  status: BoardTaskStatus;
-  runStatus: TaskRunStatus | null;
-  /** Where the task is linked now, which is not always the conversation the card is in. */
-  conversationId: string | null;
-  comments: number;
-  /** The latest comment, or empty. */
-  summary: string;
-  artifacts: TaskArtifactRef[];
-  /**
-   * The reply row that proposed the task, carried over from the draft so the card stays in the
-   * turn that wrote it once the draft has become a card. Absent the same way it is absent on a
-   * draft, with the same meaning.
-   */
-  turnMessageId?: string | undefined;
-  /** Captain dispatch provenance, preserved across `TaskCards.sync()` refreshes. */
-  captainAssignmentId?: string | undefined;
-  captainRound?: number | undefined;
-  captainNote?: string | undefined;
-  taskNumber?: number | undefined;
-  deleted?: true;
-}
-
-/* ------------------------------------------------------------------ sections */
-
-/** `tasks`: eager. `list` is the board, without the archived tasks, which are `archived`. */
-export interface TaskListSections {
-  list: BoardTaskView[];
-  /** Archived tasks, the one archived last first. Absent from an older host. */
-  archived?: BoardTaskView[];
-  /** Absent from an older host. */
-  settings?: TaskBoardSettings;
-}
-/** `tasks.<id>`: registered for every task, from startup or from its creation, until it is deleted. */
-export interface TaskDetailSections {
-  /** Read-only transcript for historic tasks with no project to host a conversation. */
-  timeline?: TimelineSection;
-  task: BoardTaskDetail;
-  /** Full subscriptions receive the activity log in insertion order. */
-  activity?: TaskActivityView[];
-  /** Compact subscriptions receive the actual run_started times instead. */
-  runStarts?: Record<string, number>;
-  /**
-   * The tokens its runs used, its subtasks' included (`tasks.usage` with `includeSubtasks`). Pushed
-   * again when a run ends or a generation of one is counted, here and on every task above it.
-   * Absent from an older host.
-   */
-  usage?: TaskUsageView;
-  /**
-   * The plan its executor keeps with `create_step` / `update_step`, as it stood in the session of
-   * the executor's latest run: the last known state once the run is over. Empty when the task has
-   * not run, or its run made no steps. Read only. Absent from an older host.
-   */
-  steps?: TaskStepView[];
-}
-
-/* ------------------------------------------------------------------ steps */
-
-export type TaskStepStatus = TaskStatus;
-
-/** One step of an executor's plan, in the order it made them. */
-export interface TaskStepView {
-  /** The session's own id for it (`t1`, `t2`…), never reused in that session. */
-  id: string;
-  content: string;
-  status: TaskStepStatus;
-}
-
-/* ------------------------------------------------------------------ usage */
-
-/**
- * Tokens and costs summed over the messages of a task, model bucket, or run that reported token
- * data (`TaskUsageBrief.tokens` / `TaskUsageGroup.tokens` is `null` as a whole when no message
- * reported tokens).
- *
- * Composes `TokenBreakdownWithRetention` and `CacheReportMetrics` with `usage.ts`: `reasoning`
- * and `cost` use `null` when unreported or unpriced, while `requests`, `cost`, and `unpriced`
- * remain optional so older hosts that emitted token-only task totals still satisfy the contract.
- */
-export interface TaskTokenTotals
-  extends TokenBreakdownWithRetention,
-    CacheReportMetrics {
-  /** Deltas and legacy rows can each cover more than one request. */
-  requests?: number;
-  estimatedRequests?: number;
-  /** Included in the total. These are runtime subagents, separate from subtasks. */
-  childRequests?: number;
-  childTokens?: number;
-  childCost?: number | null;
-  childUnpriced?: number;
-  /** A subset of `output`. Null when none of the messages broke reasoning out. */
-  reasoning: number | null;
-  total: number;
-  /** USD cost summed from priced rows; null when no row was priced. Absent from older hosts. */
-  cost?: number | null;
-  /** Requests whose model had no known price. Absent from older hosts. */
-  unpriced?: number;
-}
-
-/**
- * A group of runs' tokens. `tokens` is null when not one of its messages reported any: that is "no
- * data", never "used nothing". `runsWithoutData` of the `runs` reported nothing at all.
- */
-export interface TaskUsageGroup {
-  tokens: TaskTokenTotals | null;
-  runs: number;
-  runsWithoutData: number;
-}
-
-/** One model's share: the model that answered, as the provider or runtime reported it. */
-export interface TaskModelUsage extends TaskUsageGroup {
-  provider: string;
-  model: string;
-}
-
-/** One run's tokens. Only a run that got a session is here: a run that never started used nothing. */
-export interface TaskRunUsage {
-  runId: string;
-  taskId: string;
-  /** The agent that worked in it: the task's executor, or the reviewer. */
-  agentId: string | null;
-  /** A review or a historical mention. */
-  mentioned: boolean;
-  status: TaskRunStatus;
-  startedAt: number | null;
-  finishedAt: number | null;
-  /** Null: the run has no token data (its runtime said nothing, or it ran before counting began). */
-  tokens: TaskTokenTotals | null;
-  /** The models that answered in it, the most tokens first. */
-  models: { provider: string; model: string; tokens: TaskTokenTotals | null }[];
-}
-
-/**
- * `tasks.usage`: what a task's runs used, in tokens. Every run of the task is counted (the
- * executor's and any separate reviews), and with `includesSubtasks` those of every task
- * under it, at any depth. Each run belongs to exactly one task, so the sums are of distinct runs and
- * nothing is counted twice; `taskIds` says which tasks went in.
- */
-export interface TaskUsageView {
-  taskId: string;
-  includesSubtasks: boolean;
-  taskIds: string[];
-  /** Everything together. `totals.runsWithoutData` is the runs with no token data. */
-  totals: TaskUsageGroup;
-  /** By the model that answered, the most tokens first. */
-  models: TaskModelUsage[];
-  /** Oldest first. */
-  runs: TaskRunUsage[];
-}
-
-/* ------------------------------------------------------------------ actions */
-
-/** What may be changed about a task, and what a draft may be edited to on its way to the board. */
-export interface TaskFields {
-  title?: string;
-  description?: string;
-  /**
-   * Files the description carries (`tasks.attach`), by id: claimed (or kept, when an earlier
-   * description already named them) in the write that records the description. Absent leaves the
-   * files as they are; `[]` clears them from the description (their bytes stay until the task goes).
-   * Only read when `description` is set.
-   */
-  attachments?: string[];
-  /** Claim a new task's files only if its backlog description is still untouched. */
-  initialAttachments?: boolean;
-  status?: BoardTaskStatus;
-  /** Manually pin or unpin this task for priority triage. */
-  pinned?: boolean;
-}
-
-/**
- * What the user may change about a draft on its way to the board: the fields a task has
- * (`TaskFields`), and who does the work and which project it targets, which only a draft's
- * confirmation names (a task keeps its executor).
- */
-export interface TaskDraftEdits extends TaskFields {
-  bugReview?: TaskBugReviewSpec | null;
-  /** A replacement for the proposed branch slug. An empty string clears it. */
-  branchSlug?: string;
-  /** The agent that does it: an id, or the name as the user typed it. Absent is the draft's own. */
-  assignee?: string;
-  modelOverride?: string | null;
-  /** Target project id override; absent keeps the draft's or conversation's own project. */
-  projectId?: string;
-}
-
-export interface TaskResults {
-  create: { tasks: BoardTaskDetail[] };
-  createSubtask: { task: BoardTaskDetail };
-  update: { task: BoardTaskDetail };
-  delete: { taskId: string };
-  link: { task: BoardTaskDetail };
-  confirmDraft: { task: BoardTaskDetail; message: MessageView };
-  discardDraft: { message: MessageView };
-  skipBugReview: { task: BoardTaskDetail };
-  interrupt: { task: BoardTaskDetail };
-  rerun: { task: BoardTaskDetail; run: TaskRunView };
-  addDependency: { task: BoardTaskDetail };
-  removeDependency: { task: BoardTaskDetail };
-  setParent: { task: BoardTaskDetail };
-  list: { tasks: BoardTaskView[] };
-  archive: { task: BoardTaskDetail };
-  unarchive: { tasks: BoardTaskDetail[] };
-  setSettings: { settings: TaskBoardSettings };
-  workspaceFor: { mode: TaskWorkspaceMode };
-  usage: { usage: TaskUsageView };
-  attach: { attachment: AttachmentView | null };
-  unattach: { removed: boolean };
-  attachment: { contentType: string; data: string };
-}
-
-/** A task branch is public once pushed. Accept only a short, deliberately supplied label. */
-export function isTaskBranchSlug(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    value.length <= 64 &&
-    /^[a-z][a-z0-9]*(?:-[a-z0-9]+){1,4}$/u.test(value) &&
-    !/^(?:task-\d|sk-|gh[opusr]-|github-pat-|glpat-|xox[baprs]-)/u.test(value)
-  );
-}
-
-/** A namespace, without a trailing slash. */
-export function isTaskBranchPrefix(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    value.length <= 48 &&
-    /^[a-z0-9]+(?:[-/][a-z0-9]+)*$/u.test(value) &&
-    !/(?:^|\/)task-\d/u.test(value) &&
-    !/^(?:refs|head|main|master|dev|origin)(?:\/|$)/u.test(value)
-  );
-}

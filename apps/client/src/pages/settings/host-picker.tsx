@@ -1,16 +1,28 @@
-import { computed, Scroll, View, type ViewRef, type ViewStyle } from "nsh";
-import { colors, focusRing, Label, row } from "../../components";
-import { EmptyState } from "../../components/empty-state";
-import { ListSkeleton } from "../../components/loading-skeleton";
-import { StatusDot } from "../../components/status-dot";
 import {
+  colors,
+  focusRing,
+  Label,
+  row,
+  StatusDot,
   border,
   control,
   opacity,
   radius,
   space,
   weight,
-} from "../../components/tokens";
+} from "../../ui";
+import {
+  computed,
+  Scroll,
+  View,
+  type ViewRef,
+  type ViewStyle,
+  type JSX,
+} from "nsh";
+
+import { EmptyState } from "../../components/empty-state";
+import { ListSkeleton } from "../../components/loading-skeleton";
+
 import { uiText } from "../../i18n";
 import { useLoadState } from "../../services/load-status";
 import {
@@ -48,23 +60,27 @@ export function HostTabs(props: {
   disabled?: boolean;
   style?: ViewStyle;
   onSelect: (id: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const height = () =>
+  const height = (): number =>
     props.phone || touchScreen ? control.touch : space[32] + space[4];
   // The underline spans exactly the selected tab. Reveal it both when the
   // selection changes and when the scroll viewport shrinks around it.
   let underline: ViewRef | undefined;
-  const reveal = () =>
+  const reveal = (): void =>
     underline?.reveal({ vertical: "nearest", animated: false });
-  const select = (id: string) => {
-    if (!props.disabled && id !== props.selected) props.onSelect(id);
+  const select = (id: string): void => {
+    if (props.disabled !== true && id !== props.selected) {
+      props.onSelect(id);
+    }
   };
   const roving = createRovingFocus({
     activeId: () => props.selected,
-    items: () => (props.disabled ? [] : props.items),
+    items: () => (props.disabled === true ? [] : props.items),
     onFocusChange: (id) => {
-      if (props.editTabFocus) props.editTabFocus.restore = true;
+      if (props.editTabFocus) {
+        props.editTabFocus.restore = true;
+      }
       select(id);
     },
   });
@@ -76,13 +92,15 @@ export function HostTabs(props: {
       captureKeys={roving.captureKeys}
       onKeyDown={roving.onKeyDown}
       onFocusOut={() => {
-        if (props.editTabFocus) props.editTabFocus.restore = false;
+        if (props.editTabFocus) {
+          props.editTabFocus.restore = false;
+        }
       }}
       style={{
         marginHorizontal: space[16],
         marginBottom: space[16],
         flexShrink: 0,
-        opacity: props.disabled ? opacity.disabled : 1,
+        opacity: props.disabled === true ? opacity.disabled : 1,
         ...props.style,
       }}
     >
@@ -106,9 +124,10 @@ export function HostTabs(props: {
         <Each of={props.items} key={(item) => item.id}>
           {(item) => {
             const active = computed(() => props.selected === item().id);
-            const name = () => {
+            const name = (): string => {
               const tab = item();
-              return tab.address &&
+              return tab.address !== undefined &&
+                tab.address !== "" &&
                 props.items.some(
                   (other) => other.name === tab.name && other.id !== tab.id,
                 )
@@ -119,17 +138,23 @@ export function HostTabs(props: {
               <View
                 ref={(node) => {
                   roving.register(item().id, node);
-                  if (active() && props.editTabFocus?.restore) node.focus();
+                  if (active() && props.editTabFocus?.restore === true) {
+                    node.focus();
+                  }
                 }}
                 role="tab"
-                focusable={!props.disabled && roving.isTabStop(item().id)}
+                focusable={
+                  props.disabled !== true && roving.isTabStop(item().id)
+                }
                 accessibilityLabel={item().name}
                 accessibilityDescription={item().detail}
                 accessibilityState={{
                   selected: active(),
                   disabled: props.disabled,
                 }}
-                onPress={() => select(item().id)}
+                onPress={() => {
+                  select(item().id);
+                }}
                 focusVisibleStyle={focusRing(c(), "inset")}
                 style={{
                   ...row,
@@ -137,7 +162,7 @@ export function HostTabs(props: {
                   minWidth: touchScreen ? control.touch : undefined,
                   gap: props.phone ? space[4] : space[4] + space[2],
                   flexShrink: 0,
-                  cursor: props.disabled ? "default" : "pointer",
+                  cursor: props.disabled === true ? "default" : "pointer",
                 }}
               >
                 <If when={item().color}>
@@ -145,7 +170,7 @@ export function HostTabs(props: {
                     <StatusDot
                       color={color()}
                       size={
-                        item().failed || item().running
+                        item().failed === true || item().running === true
                           ? space[8]
                           : space[4] + space[2]
                       }
@@ -199,17 +224,19 @@ export function SettingsHostTabs(props: {
   phone: boolean;
   edit: boolean;
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   const keeps = useSshConnections();
   const c = colors();
   const locks = HostSwitchLocks();
   const items = computed(() => {
     const tabs: HostTab[] = [];
-    if (!props.edit) tabs.push({ id: "", name: uiText("settingsAllHosts") });
+    if (!props.edit) {
+      tabs.push({ id: "", name: uiText("settingsAllHosts") });
+    }
     for (const machine of props.scope.choices()) {
       const { ssh, online } = props.scope.machineState(machine);
       const link = ssh && sshStatus(ssh, keeps());
-      const status = !online && link?.ready ? undefined : link;
+      const status = !online && link?.ready === true ? undefined : link;
       const failed =
         status?.tone === "red" || ssh?.connection?.program?.status === "failed";
       const tone = status?.tone ?? (online ? "green" : "strong");
@@ -244,12 +271,15 @@ export function SettingsHostTabs(props: {
       selected={
         props.edit ? props.scope.target()?.id : (props.scope.viewId() ?? "")
       }
-      disabled={!!locks?.()}
+      disabled={Boolean(locks?.())}
       phone={props.phone}
       style={props.style}
       onSelect={(id) => {
-        if (props.edit) props.scope.editId.set(id);
-        else props.scope.viewId.set(id || undefined);
+        if (props.edit) {
+          props.scope.editId.set(id);
+        } else {
+          props.scope.viewId.set(id || undefined);
+        }
       }}
     />
   );
@@ -260,7 +290,7 @@ export function HostChoices(props: {
   scope: Scope;
   phone: boolean;
   testID?: string;
-}) {
+}): JSX.Element {
   const load = useLoadState({ targets: () => ["machines"] });
   return (
     <If

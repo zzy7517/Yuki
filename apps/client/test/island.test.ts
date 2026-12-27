@@ -32,9 +32,9 @@ function chat(
     readSeq: 0,
     unread,
     preview: "",
-    lastMessageAt: now - 1_000,
+    lastMessageAt: now - 1000,
     createdAt: 0,
-    updatedAt: now - 1_000,
+    updatedAt: now - 1000,
     ...extra,
   };
 }
@@ -56,7 +56,7 @@ function row(id: string, extra: Partial<InboxItemView> = {}): InboxItemView {
     actorAgentId: "ada",
     conversationId: "chat-1",
     messageId: null,
-    at: now - 1_000,
+    at: now - 1000,
     ...extra,
   };
 }
@@ -93,8 +93,8 @@ test("one task is said once, and a snoozed or archived row is not unread", () =>
     ...idle,
     inbox: [
       row("new", { taskId: "task-1", title: "Newer", at: now }),
-      row("old", { taskId: "task-1", title: "Older", at: now - 5_000 }),
-      row("later", { snoozeUntil: now + 1_000 }),
+      row("old", { taskId: "task-1", title: "Older", at: now - 5000 }),
+      row("later", { snoozeUntil: now + 1000 }),
       row("away", { archived: true }),
     ],
   });
@@ -121,7 +121,7 @@ test("an unread group is the one that spoke most recently, and a running chat wi
   const view = islandView({
     ...idle,
     conversations: [
-      chat("old", 1, { lastMessageAt: now - 9_000, name: "Old" }),
+      chat("old", 1, { lastMessageAt: now - 9000, name: "Old" }),
       chat("new", 2, { lastMessageAt: now, name: "New" }),
       chat("quiet", 0),
       chat("filed", 5, { archived: true }),

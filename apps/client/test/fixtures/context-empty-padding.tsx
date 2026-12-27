@@ -1,6 +1,7 @@
+import { Compact } from "../../src/ui";
 import type { BoardTaskView } from "@yuki/client-contracts";
 import { mount, View } from "nsh";
-import { Compact } from "../../src/components";
+
 import { ContextTasks } from "../../src/pages/chat/panel-tasks";
 import { createHost, Host } from "../../src/services/host";
 

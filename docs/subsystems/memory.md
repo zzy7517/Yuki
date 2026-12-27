@@ -24,6 +24,10 @@
 
 ## SQLite 日志增量同步
 
+[日志写入](../../apps/host/src/plugins/memory-log/journal.ts)在同一数据库更新原始事件与对应的会话索引。[目录查询](../../apps/host/src/plugins/memory-log/directory.ts)负责按范围读取会话、主题和缓存。[SQLite 探测](../../apps/host/src/plugins/memory-log/sqlite-probe.ts)独立判断当前环境的数据库能力。
+
+[主库读取器](../../apps/host/src/memory/log-source.ts)负责主库事件、修订和归档语义，[同步器](../../apps/host/src/plugins/memory-log/host-sync.ts)只编排索引写入和游标。首次同步和历史补扫使用相同的会话范围，恢复旧数据库时也保留已保存的范围。见[补扫回归](../../apps/host/test/memory-log-cursors.test.ts)。
+
 已运行预览版 `0074-message-history-revisions` 的主机按[完整旧名和 SQL 摘要](../../apps/host/src/db.ts)识别此次迁移，保留已有修订号。主线的 `0074-interactive-artifacts` 独立执行。见[两种升级路径的测试](../../apps/host/test/db.test.ts)。
 
 [MemoryLogStore.syncFromHost](../../apps/host/src/plugins/memory-log/store.ts) 把主库读取和日志写入交给 [HostLogSync](../../apps/host/src/plugins/memory-log/host-sync.ts)。它在同一连接上合并消息与工具事件、补录任务活动并刷新 [L1 会话索引](../../apps/host/src/plugins/memory-log/session-index.ts)，全部成功后才提交。查询侧分别提供 [全文检索](../../apps/host/src/plugins/memory-log/search.ts)、[只读 SQL](../../apps/host/src/plugins/memory-log/readonly-query.ts) 和 [L0 缓存](../../apps/host/src/plugins/memory-log/hot-cache.ts)。

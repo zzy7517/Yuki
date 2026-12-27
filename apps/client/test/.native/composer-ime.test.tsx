@@ -15,8 +15,13 @@ for (const prefix of ["你", "你好"]) {
       await app.press("label:#481 Row A");
       await app.type(editor, prefix);
       expect(app.texts()).toContain(prefix);
-      if (clear === "send") await app.keyboard.press("enter");
-      else for (const _ of prefix) await app.keyboard.press("backspace");
+      if (clear === "send") {
+        await app.keyboard.press("enter");
+      } else {
+        for (let remaining = prefix.length; remaining > 0; remaining--) {
+          await app.keyboard.press("backspace");
+        }
+      }
 
       await app.compose(editor, "你好啊");
       await app.keyboard.press("enter");

@@ -42,7 +42,7 @@ import type {
   SshRemoteInfo,
 } from "@yuki/client-contracts";
 import { rmSync } from "node:fs";
-import { messageOf, type Row, type Store } from "../store";
+import { messageOf, type Row, type Store } from "@yuki/host-core/store";
 import type { Channel } from "./askpass";
 import {
   classify,
@@ -55,7 +55,8 @@ import {
   SshRefused,
   TOO_SLOW,
 } from "./failure";
-import { type Deployed, type Machine, putBytes } from "./deploy";
+import type { Deployed, Machine } from "./deploy";
+import { putBytes } from "./transfer";
 import type { SshHostRecord } from "./record";
 import { KnownHosts } from "./knownhosts";
 import type { RemoteProgram } from "./remote";
@@ -70,7 +71,7 @@ import {
   type SshOptions,
   type SshRoute,
   type SshRun,
-  type SshRunError,
+  isSshRunError,
   slaveArgs,
   spawnSsh,
   spawnSshStream,
@@ -82,7 +83,7 @@ import {
  * follow (orca's `RECONNECT_BACKOFF_MS`); there are nine, and nine in a row is giving up.
  */
 export const LADDER = [
-  1_000, 2_000, 5_000, 5_000, 10_000, 10_000, 10_000, 30_000, 30_000,
+  1000, 2000, 5000, 5000, 10_000, 10_000, 10_000, 30_000, 30_000,
 ] as const;
 
 export interface Timings {
@@ -177,12 +178,16 @@ class Clock {
     this.#left = ms;
   }
   stop(): void {
-    if (!this.#running) return;
+    if (!this.#running) {
+      return;
+    }
     this.#running = false;
     this.#left -= Date.now() - this.#since;
   }
   start(): void {
-    if (this.#running) return;
+    if (this.#running) {
+      return;
+    }
     this.#running = true;
     this.#since = Date.now();
   }
@@ -203,7 +208,7 @@ const sleep = (ms: number): Promise<void> =>
 function lastLines(text: string): string {
   const said = text
     .trim()
-    .split(/\r?\n/)
+    .split(/\r?\n/u)
     .filter(Boolean)
     .slice(-3)
     .join(" | ")
@@ -369,16 +374,21 @@ export class Link {
    * walked; `update-pending` while a program of an older build is kept for the sessions it has.
    */
   #standing(): { program: SshProgram } | Record<string, never> {
-    if (this.status !== "connected") return {};
+    if (this.status !== "connected") {
+      return {};
+    }
     const deployed = this.deployed;
-    if (deployed === null) return {};
-    if (deployed.program !== null)
+    if (deployed === null) {
+      return {};
+    }
+    if (deployed.program !== null) {
       return {
         program: {
           status: deployed.update ? "update-pending" : "running",
           failure: null,
         },
       };
+    }
     // No program runs: said why, in a sentence of the host's own when none was kept.
     const failure = deployed.failure ?? {
       kind: "other" as const,
@@ -390,7 +400,9 @@ export class Link {
 
   /** Bring it up and keep it up, through the host's own stops. One asked for already is left as it is. */
   connect(): void {
-    if (this.#want) return;
+    if (this.#want) {
+      return;
+    }
     this.#want = true;
     this.#kept = true;
     this.#generation += 1;
@@ -413,7 +425,9 @@ export class Link {
     await (this.deps.stopping?.(this.#record, this.program) ??
       Promise.resolve());
     // The host was forgotten, or asked to connect again, while that ran: this one is nothing now.
-    if (generation !== this.#generation) return;
+    if (generation !== this.#generation) {
+      return;
+    }
     this.#takeDown();
     this.stage = null;
     this.failure = null;
@@ -431,19 +445,27 @@ export class Link {
    * is not said of the host then, by the caller).
    */
   async run<T>(ways: { over(): Promise<T>; once(): Promise<T> }): Promise<T> {
-    while (BEING_MADE.has(this.status) && this.#want)
-      await new Promise<void>((resolve) => this.#waiting.add(resolve));
-    if (this.#resting) throw new SshRefused(INTERNAL, false);
-    if (this.status === "connected" && this.#master !== null)
-      return await ways.over();
-    return await ways.once();
+    while (BEING_MADE.has(this.status) && this.#want) {
+      await new Promise<void>((resolve) => {
+        this.#waiting.add(resolve);
+      });
+    }
+    if (this.#resting) {
+      throw new SshRefused(INTERNAL, false);
+    }
+    if (this.status === "connected" && this.#master !== null) {
+      return ways.over();
+    }
+    return ways.once();
   }
 
   /** The arguments of a command over the master, as `slaveArgs` writes them. */
   async #slave(script: string): Promise<string[]> {
     const { deps } = this;
     const master = this.#master;
-    if (master === null) throw new SshRefused(this.failure ?? INTERNAL, false);
+    if (master === null) {
+      throw new SshRefused(this.failure ?? INTERNAL, false);
+    }
     const keys = await deps.known.keys(this.#route, this.#byAlias);
     return slaveArgs(
       this.#route,
@@ -472,14 +494,19 @@ export class Link {
           this.#slaves.set(spawned, false);
         },
       );
-      if (went() || generation !== this.#generation)
+      if (went() || generation !== this.#generation) {
         throw new SshRefused(this.failure ?? INTERNAL, false);
+      }
       return run;
     } catch (error) {
-      if (went()) throw new SshRefused(this.failure ?? INTERNAL, false);
+      if (went()) {
+        throw new SshRefused(this.failure ?? INTERNAL, false);
+      }
       throw error;
     } finally {
-      if (child !== undefined) this.#slaves.delete(child);
+      if (child !== undefined) {
+        this.#slaves.delete(child);
+      }
     }
   }
 
@@ -570,7 +597,9 @@ export class Link {
   #begin(status: "connecting" | "reconnecting"): void {
     this.#clear();
     this.stage = "connecting";
-    if (status === "connecting") this.failure = null;
+    if (status === "connecting") {
+      this.failure = null;
+    }
     this.#set(status);
     void this.#attempt(this.#generation);
   }
@@ -590,7 +619,9 @@ export class Link {
     const clock = new Clock(deps.timings.readyMs);
     const started = Date.now();
     try {
-      if (socket === null) throw new SshRefused(INTERNAL, false);
+      if (socket === null) {
+        throw new SshRefused(INTERNAL, false);
+      }
       // The third step puts its deploying here, stage by stage, before the master is made.
       const keys = await deps.known.keys(this.#route, this.#byAlias);
       channel = await deps.open(record);
@@ -603,11 +634,17 @@ export class Link {
       // its own already (its own words stand).
       if (channel !== undefined) {
         channel.clock = {
-          stop: () => clock.stop(),
-          start: () => clock.start(),
+          stop: (): void => {
+            clock.stop();
+          },
+          start: (): void => {
+            clock.start();
+          },
         };
-        channel.declined = () => {
-          if (master === undefined || master.ended()) return;
+        channel.declined = (): void => {
+          if (master === undefined || master.ended()) {
+            return;
+          }
           declined = true;
           master.kill();
         };
@@ -635,14 +672,18 @@ export class Link {
         `making the connection as ${this.#dialed()} (try ${this.attempts + 1} of ${deps.timings.ladder.length})`,
       );
       await this.#ready(master, clock, socket, () => declined, generation);
-      if (generation !== this.#generation) return;
+      if (generation !== this.#generation) {
+        return;
+      }
       // The machine is asked what it has, and the program is put on it and joined, as the stages say.
       this.stage = "probing";
       this.#set("deploying");
       const machine = await deps.probe(record, (script) =>
         this.command(script),
       );
-      if (generation !== this.#generation) return;
+      if (generation !== this.#generation) {
+        return;
+      }
       const deployed = await deps.deploy(record, this, machine);
       if (generation !== this.#generation) {
         deployed.program?.close();
@@ -658,24 +699,15 @@ export class Link {
         `connected in ${((Date.now() - started) / 1000).toFixed(1)} s`,
       );
       this.#set("connected");
-      master.done.then((run) => this.#dropped(generation, run));
-      // The program's client ending is the connection going: the daemon died, or its ssh did.
-      deployed.program?.ended.then((end) => {
-        if (
-          generation !== this.#generation ||
-          this.program !== deployed.program
-        )
-          return;
-        this.#note(`the remote program's connection ended: ${end.why}`);
-        this.#dropped(generation, {
-          code: end.code ?? -1,
-          stdout: "",
-          stderr: end.stderr,
-        });
-      });
+      void this.#watchMaster(generation, master);
+      if (deployed.program) {
+        void this.#watchProgram(generation, deployed.program);
+      }
       // Held this long, the next drop counts from the start of the ladder.
       this.#stable = setTimeout(() => {
-        if (this.status !== "connected") return;
+        if (this.status !== "connected") {
+          return;
+        }
         this.attempts = 0;
         this.#delay = 0;
         this.#save();
@@ -691,9 +723,33 @@ export class Link {
         // Stopped, it could not take its socket away: gone with it, so that the next try's is its own.
         rmSync(socket!, { force: true });
       }
-      if (generation !== this.#generation) return;
+      if (generation !== this.#generation) {
+        return;
+      }
       this.#failed(error);
     }
+  }
+
+  async #watchMaster(generation: number, master: SshChild): Promise<void> {
+    const run = await master.done;
+    this.#dropped(generation, run);
+  }
+
+  /** A closed relay is a lost connection, unless another generation has replaced it. */
+  async #watchProgram(
+    generation: number,
+    program: RemoteProgram,
+  ): Promise<void> {
+    const end = await program.ended;
+    if (generation !== this.#generation || this.program !== program) {
+      return;
+    }
+    this.#note(`the remote program's connection ended: ${end.why}`);
+    this.#dropped(generation, {
+      code: end.code ?? -1,
+      stdout: "",
+      stderr: end.stderr,
+    });
   }
 
   /** Until the master is up, by its socket answering; ended, by what it said; or out of time. A word waited for is no time, and a word declined is ssh's end, said as that. */
@@ -707,22 +763,37 @@ export class Link {
     const { deps } = this;
     clock.start();
     for (;;) {
-      if (declined()) throw new SshRefused(DECLINED, false);
-      if (master.ended()) throw await this.#trouble(await master.done);
+      if (declined()) {
+        throw new SshRefused(DECLINED, false);
+      }
+      if (master.ended()) {
+        throw await this.#trouble(await master.done);
+      }
       const check = await runSsh(
         deps.program(),
         checkArgs(this.#route, deps.options, socket),
         CHECK_MS,
       ).catch((error: unknown) => {
-        if ((error as SshRunError).kind === "no_ssh")
+        if (isSshRunError(error) && error.kind === "no_ssh") {
           throw new SshRefused(NO_SSH, false);
+        }
         return undefined;
       });
-      if (generation !== this.#generation) return;
-      if (check?.code === 0) return;
-      if (declined()) throw new SshRefused(DECLINED, false);
-      if (master.ended()) throw await this.#trouble(await master.done);
-      if (clock.expired()) throw new SshRefused(TOO_SLOW);
+      if (generation !== this.#generation) {
+        return;
+      }
+      if (check?.code === 0) {
+        return;
+      }
+      if (declined()) {
+        throw new SshRefused(DECLINED, false);
+      }
+      if (master.ended()) {
+        throw await this.#trouble(await master.done);
+      }
+      if (clock.expired()) {
+        throw new SshRefused(TOO_SLOW);
+      }
       await sleep(deps.timings.pollMs);
     }
   }
@@ -730,7 +801,9 @@ export class Link {
   /** How ssh ended before it was up: a failure, and whether trying again may mend it. */
   async #trouble(run: SshRun): Promise<SshRefused> {
     const failure = classify(run.stderr, this.deps.known.own);
-    if (failure.kind === "host-key") await this.#noteKey(run.stderr);
+    if (failure.kind === "host-key") {
+      await this.#noteKey(run.stderr);
+    }
     this.#note(`ssh ended (${failure.kind})${lastLines(run.stderr)}`);
     return new SshRefused(
       failure,
@@ -741,7 +814,9 @@ export class Link {
   /** The commands that forget the old key of the host, for the Details, as OpenSSH names the files that have it. */
   async #noteKey(stderr: string): Promise<void> {
     const files = offendingFiles(stderr);
-    if (files.length === 0) return;
+    if (files.length === 0) {
+      return;
+    }
     const route = this.#route;
     const resolved = await this.deps.known
       .resolved(route, this.#byAlias)
@@ -753,7 +828,9 @@ export class Link {
       resolved?.port ?? route.port,
     );
     this.#note("the host's key changed; to forget the old key, run");
-    for (const file of files) this.#note(`  ${forgetKeyCommand(target, file)}`);
+    for (const file of files) {
+      this.#note(`  ${forgetKeyCommand(target, file)}`);
+    }
   }
 
   /** A try failed: told of it, and tried again if trying again may mend it. */
@@ -761,8 +838,9 @@ export class Link {
     const { deps } = this;
     const refusal = error instanceof SshRefused ? error : undefined;
     const failure = refusal?.failure ?? INTERNAL;
-    if (refusal === undefined)
+    if (refusal === undefined) {
       deps.warn(`[ssh] bringing up ${this.#record.host}: ${messageOf(error)}`);
+    }
     this.attempts += 1;
     this.failure = failure;
     this.stage = null;
@@ -792,14 +870,18 @@ export class Link {
 
   /** The master ended while it was kept: the connection is gone, and is made again. */
   #dropped(generation: number, run: SshRun): void {
-    if (generation !== this.#generation) return;
+    if (generation !== this.#generation) {
+      return;
+    }
     // The try that was under way is over with it, whatever it was doing.
     this.#generation += 1;
     this.#takeDown();
     this.stage = null;
     this.failure = failureOfDrop(run.stderr);
     this.#note(`the connection went${lastLines(run.stderr)}`);
-    if (!this.#want) return;
+    if (!this.#want) {
+      return;
+    }
     this.#set("reconnecting");
     this.#again();
   }
@@ -816,7 +898,9 @@ export class Link {
     this.#note(`trying again in ${wait / 1000} s`);
     this.#timer = setTimeout(() => {
       this.#timer = null;
-      if (generation !== this.#generation || !this.#want) return;
+      if (generation !== this.#generation || !this.#want) {
+        return;
+      }
       this.#begin("reconnecting");
     }, wait);
     this.#timer.unref?.();
@@ -834,7 +918,9 @@ export class Link {
 
   /** The commands waiting for how the connection stands are let look again. */
   #wake(): void {
-    for (const tell of this.#waiting) tell();
+    for (const tell of this.#waiting) {
+      tell();
+    }
     this.#waiting.clear();
   }
 
@@ -882,12 +968,18 @@ export class Link {
     master?.channel.close();
     master?.child.kill();
     // Stopped, it could not take its socket away: gone with it, so that the next try's is its own.
-    if (master !== null) rmSync(master.socket, { force: true });
+    if (master !== null) {
+      rmSync(master.socket, { force: true });
+    }
   }
 
   #clear(): void {
-    if (this.#timer !== null) clearTimeout(this.#timer);
-    if (this.#stable !== null) clearTimeout(this.#stable);
+    if (this.#timer !== null) {
+      clearTimeout(this.#timer);
+    }
+    if (this.#stable !== null) {
+      clearTimeout(this.#stable);
+    }
     this.#timer = null;
     this.#stable = null;
   }
@@ -917,7 +1009,7 @@ export class Links {
     // ended is kept, for a page opened since. What was up is remembered only as a name, to be
     // made again.
     this.keptAtStart = deps.store
-      .all<Row>(
+      .all(
         "SELECT host_id FROM ssh_connection WHERE kept = 1 AND status NOT IN ('auth-failed', 'reconnection-failed', 'error')",
       )
       .map((row) => String(row.host_id));
@@ -930,7 +1022,7 @@ export class Links {
   get(record: SshHostRecord): Link {
     let link = this.#links.get(record.id);
     if (link === undefined) {
-      const row = this.deps.store.get<Row>(
+      const row = this.deps.store.get(
         `SELECT ${COLUMNS} FROM ssh_connection WHERE host_id = ?`,
         record.id,
       );
@@ -950,7 +1042,9 @@ export class Links {
   /** The host was forgotten or changed in how it is reached: its connection is nothing now. */
   forget(hostId: string): void {
     const link = this.#links.get(hostId);
-    if (link === undefined) return;
+    if (link === undefined) {
+      return;
+    }
     this.#links.delete(hostId);
     link.forget();
     this.deps.store.run("DELETE FROM ssh_connection WHERE host_id = ?", hostId);
@@ -958,11 +1052,15 @@ export class Links {
 
   /** The host is going: every connection is taken down now, its master with it, and nothing is started again. */
   halt(): void {
-    for (const link of this.#links.values()) link.halt();
+    for (const link of this.#links.values()) {
+      link.halt();
+    }
   }
 
   /** The host is stopping: every connection is taken down, and what is kept of them says how they stood. */
   dispose(): void {
-    for (const link of this.#links.values()) link.resting();
+    for (const link of this.#links.values()) {
+      link.resting();
+    }
   }
 }

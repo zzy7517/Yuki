@@ -1,6 +1,7 @@
+import { Button, Label } from "../../src/ui";
 import type { MessageView } from "@yuki/client-contracts";
 import { mount, signal, Text, View, windowSize } from "nsh";
-import { Button, Label } from "../../src/components";
+
 import { Message } from "../../src/pages/chat/message";
 import { createHost, Host } from "../../src/services/host";
 
@@ -108,7 +109,9 @@ function Fixture() {
           ]}
           onWidgetDraft={() => {}}
           onTask={() => {}}
-          onRetry={() => retried.update((n) => n + 1)}
+          onRetry={() => {
+            retried.update((n) => n + 1);
+          }}
           onReadDraft={() => {}}
           registerAction={() => () => {}}
         />

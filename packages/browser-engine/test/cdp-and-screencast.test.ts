@@ -395,7 +395,9 @@ describe("Ack-gated ScreencastController", () => {
     const conn = new CdpConnection(server.createSocket());
     const session = new CdpSession(conn, "restore");
     server.onCommand("Page.startScreencast", ({ params }) => {
-      if (params?.quality === 55) throw new Error("quality switch failed");
+      if (params?.quality === 55) {
+        throw new Error("quality switch failed");
+      }
       return {};
     });
     const sc = new ScreencastController(session);
@@ -424,12 +426,13 @@ describe("Ack-gated ScreencastController", () => {
       viewport: { width: 800, height: 600, dpr: 2 },
       onFrame: () => {},
     });
-    for (let i = 0; i < 6; i++)
+    for (let i = 0; i < 6; i++) {
       server.emitEvent(
         "Page.screencastFrame",
         { data: "A".repeat(32), sessionId: i },
         "burst",
       );
+    }
     await vi.advanceTimersByTimeAsync(1);
     expect(
       server.calls.filter((c) => c.method === "Page.screencastFrameAck"),
@@ -461,20 +464,22 @@ describe("Ack-gated ScreencastController", () => {
     try {
       await sc.attachViewer("viewer", {
         viewport: { width: 800, height: 600, dpr: 2 },
-        onFrame: (frame) => frames.push(frame),
+        onFrame: (frame) => {
+          frames.push(frame);
+        },
       });
       server.emitEvent(
         "Page.screencastFrame",
         { data: "A".repeat(32), sessionId: 1 },
         "retina",
       );
-      await vi.waitFor(() =>
+      await vi.waitFor(() => {
         expect(
           server.calls.findLast(
             (call) => call.method === "Page.startScreencast",
           )?.params,
-        ).toMatchObject({ maxWidth: 800, maxHeight: 600 }),
-      );
+        ).toMatchObject({ maxWidth: 800, maxHeight: 600 });
+      });
       server.emitEvent(
         "Page.screencastFrame",
         { data: "ok", sessionId: 2 },

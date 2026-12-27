@@ -15,6 +15,7 @@
 | 同仓内部能力只留唯一入口。                     | 内部接口或结构重构直接一次性迁移所有调用方，不留双轨兼容别名或透传包装；仅跨版本 wire protocol（`hello.ops`）、SQLite 迁移与持久化配置在明确边界内隔离兼容层。                                                                                                                                                                                                     |
 | 改了依据的东西要重算所有派生。                 | 公式、列表、布局断点或异步步骤的时序变了，就找出每一个调用方、存下来的副本、以及还按旧含义写的测试，并跑它们。                                                                                                                                                                                                                                                     |
 | 读失败、解析失败、哈希失败表示未知。           | 它从来不是「空」「没有」或「相等」。保留上次读到的；写覆盖之前把解析不了的文件先拷到一边；修共享的读取，而不是在旁边再写一个更严的。守访问的名单（允许名单、密钥上限）在文件读不出时失败关闭。用「文件不可读」来测。集合解析禁止静默过滤坏条目（如 `catch` 返回 `null` 后 `.filter(Boolean)`），应逐条带定位信息报错或显式保留未知态，避免空集合绕过下游遍历守卫。 |
+| 每个草稿入口都要等到读取成功才允许编辑。       | 主输入框、工具栏和弹窗共用文档校验。待读取、读取失败或结构损坏时禁止写入，重试要重新读取。注入读取和解析故障，核对原始存储字节、重试恢复的正文和待发消息。见[草稿读取复盘](../postmortem/102-insert-draft-overwrite.md)。                                                                                                                                          |
 | 别的程序的值从那个程序自己的数据来。           | 当 Setsuna 写另一个程序的文件或替它说话时，每个字段的类型和值取自那个程序自己的数据、二进制、合并代码或文档，不只是字段名。                                                                                                                                                                                                                                        |
 | 会堵住的事不要拿着读者需要的锁。               | 不要在持有一把锁的时候发送、等待或调用会堵住的东西，而读者得先拿到这把锁。把共享状态在交接之前设好。按值拷贝、里面却带着会被共享修改的结构，那不是一份拷贝。假服务器的处理函数会并发跑：它记下的东西要自己保护，并且只数测试自己发出的调用，因为后台读也会打到它。会并发的改动用下面验收里的命令跑，并把竞态和过期状态写进测试。                                   |
 | 默认值不覆盖用户已经设过的值。                 | 写一个键之前，列出智能体或 Setsuna 会从哪里读这项设置，并用「用户已经设了值」来测。重写设置的迁移要指出哪些用户是自己设的，留下他们的值，或者在发布说明里写为什么不留。                                                                                                                                                                                            |
@@ -80,6 +81,8 @@ PR 只有在维护者把它拉下来、合进当前的 `main`、并在结果上�
 - **PR 守住它的目标。** 无关的测试和重构各自开 PR。评论点函数的名，不点行号。夹具的名字和它代表的东西一致。
 
 ## TypeScript
+
+nsh 按文件执行测试时固定加载 `apps/client/App.tsx`。这个入口按 PascalCase 检查，其余文件沿用仓库默认命名规则。主机测试同时核对入口的精确大小写和 TypeScript 编译范围。
 
 - 继承 `tsconfig.base.json` 的工程使用：`strict`、`noUncheckedIndexedAccess`、`exactOptionalPropertyTypes`、`noImplicitOverride`、`noImplicitReturns`、`noFallthroughCasesInSwitch`、`noUnusedLocals`、`noUnusedParameters`、`useUnknownInCatchVariables`、`verbatimModuleSyntax`、`isolatedModules`。客户端的类型检查是 `nsh check`，不继承这份基座。
 - oxlint 的类别 `correctness`、`suspicious`、`pedantic`、`perf`、`style` 都是 error。禁止 `any`（`typescript/no-explicit-any`），禁止非空断言（`typescript/no-non-null-assertion`），类型断言 `assertionStyle: never`（`typescript/consistent-type-assertions`），全部 `no-unsafe-*`，显式返回类型，switch 穷尽（`typescript/switch-exhaustiveness-check`），`typescript/strict-boolean-expressions`。全量命令是 `pnpm lint`（`oxlint --type-aware --deny-warnings`），存量树清零前由 `pnpm lint:changed` 在提交门拦截新增与改动文件的新违规。

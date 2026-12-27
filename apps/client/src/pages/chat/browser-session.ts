@@ -36,13 +36,13 @@ export type BrowserPlayerOutbound =
   | { kind: "resize"; viewport: BrowserViewport }
   | { kind: "input"; event: BrowserInputEvent };
 
-const EXPLICIT_HTTP_RE = /^https?:\/\//i;
-const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const EXPLICIT_HTTP_RE = /^https?:\/\//iu;
+const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
 const SINGLE_HOST_PORT_RE =
-  /^([a-zA-Z0-9][a-zA-Z0-9-]*):(\d{1,5})(?:[/?#].*)?$/;
+  /^([a-zA-Z0-9][a-zA-Z0-9-]*):(\d{1,5})(?:[/?#].*)?$/u;
 const DOTTED_HOST_PORT_RE =
-  /^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+:\d{1,5}(?:[/?#].*)?$/;
-const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+  /^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+:\d{1,5}(?:[/?#].*)?$/u;
+const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u;
 
 const NON_HOST_SCHEMES = new Set([
   "about",
@@ -97,7 +97,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isLocalOrPrivateHost(raw: string): boolean {
-  const authority = raw.split(/[/?#]/, 1)[0] ?? "";
+  const authority = raw.split(/[/?#]/u, 1)[0] ?? "";
   let host = "";
   if (authority.startsWith("[")) {
     const close = authority.indexOf("]");
@@ -106,7 +106,9 @@ function isLocalOrPrivateHost(raw: string): boolean {
     const colon = authority.indexOf(":");
     host = (colon >= 0 ? authority.slice(0, colon) : authority).toLowerCase();
   }
-  if (!host) return false;
+  if (!host) {
+    return false;
+  }
   if (
     host === "localhost" ||
     host.endsWith(".local") ||
@@ -118,9 +120,13 @@ function isLocalOrPrivateHost(raw: string): boolean {
     return true;
   }
   const m = IPV4_RE.exec(host);
-  if (!m) return false;
+  if (!m) {
+    return false;
+  }
   const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
-  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+  if (a > 255 || b > 255 || c > 255 || d > 255) {
+    return false;
+  }
   return (
     a === 127 ||
     a === 10 ||
@@ -139,8 +145,12 @@ function isLocalOrPrivateHost(raw: string): boolean {
  */
 export function normalizeBrowserUrl(raw: string): string | null {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (trimmed === "about:blank") return trimmed;
+  if (!trimmed) {
+    return null;
+  }
+  if (trimmed === "about:blank") {
+    return trimmed;
+  }
   if (EXPLICIT_HTTP_RE.test(trimmed)) {
     return isAllowedBrowserUrl(trimmed) ? trimmed : null;
   }
@@ -154,7 +164,7 @@ export function normalizeBrowserUrl(raw: string): string | null {
     if (
       NON_HOST_SCHEMES.has(single[1]!.toLowerCase()) ||
       port < 1 ||
-      port > 65535
+      port > 65_535
     ) {
       return null;
     }
@@ -228,12 +238,21 @@ export function browserTabDisplayTitle(
   fallbackNumber: number,
 ): string {
   const title = state?.title?.trim();
-  if (title) return title;
+  if (title !== undefined && title !== "") {
+    return title;
+  }
   const url = state?.url?.trim();
-  if (url && url !== "about:blank" && isAllowedBrowserUrl(url)) {
+  if (
+    url !== undefined &&
+    url !== "" &&
+    url !== "about:blank" &&
+    isAllowedBrowserUrl(url)
+  ) {
     try {
       const host = new URL(url).host;
-      if (host) return host;
+      if (host) {
+        return host;
+      }
     } catch {}
   }
   return uiText("centerBrowserName", { index: fallbackNumber });
@@ -250,7 +269,9 @@ export function browserNodeBadgeText(input: {
     const suffix = uiText("browserNodeAttach");
     return label ? `${label} · ${suffix}` : suffix;
   }
-  if (input.nodeKind === "client") return label || uiText("browserNodeClient");
+  if (input.nodeKind === "client") {
+    return label || uiText("browserNodeClient");
+  }
   const suffix = uiText("browserNodeHeadless");
   return label ? `${label} · ${suffix}` : suffix;
 }
@@ -267,7 +288,7 @@ const PROBLEM_KEY = {
 export function browserProblem(error: unknown): string {
   const code = codeOf(error);
   const key =
-    code && code in PROBLEM_KEY
+    code !== undefined && code !== "" && code in PROBLEM_KEY
       ? PROBLEM_KEY[code as keyof typeof PROBLEM_KEY]
       : undefined;
   return key ? uiText(key) : workspaceProblem(error);
@@ -284,7 +305,7 @@ const ENDED_KEY = {
 
 export function browserEndedText(ended: BrowserEnded): string {
   if (ended.reason === "error") {
-    return ended.message?.trim() || uiText("browserClosedGeneric");
+    return (ended.message?.trim() ?? "") || uiText("browserClosedGeneric");
   }
   const key =
     ended.reason in ENDED_KEY
@@ -294,9 +315,12 @@ export function browserEndedText(ended: BrowserEnded): string {
 }
 
 export function formatBrowserDownloadSize(bytes: number | undefined): string {
-  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0)
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) {
     return "";
-  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  }
+  if (bytes < 1024) {
+    return `${Math.round(bytes)} B`;
+  }
   const units = ["KB", "MB", "GB"];
   let value = bytes / 1024;
   let unit = 0;
@@ -304,7 +328,7 @@ export function formatBrowserDownloadSize(bytes: number | undefined): string {
     value /= 1024;
     unit += 1;
   }
-  return `${value < 10 ? value.toFixed(1).replace(/\.0$/, "") : Math.round(value)} ${units[unit]}`;
+  return `${value < 10 ? value.toFixed(1).replace(/\.0$/u, "") : Math.round(value)} ${units[unit]}`;
 }
 
 /* --------------------------------------------------- wire event type guards */
@@ -397,9 +421,13 @@ export function isWorkspaceBrowserClosedEvent(
 /* ------------------------------------------- WebView player bridge decoder */
 
 function normalizePlayerInput(raw: unknown): BrowserInputEvent | null {
-  if (!isRecord(raw) || typeof raw.kind !== "string") return null;
+  if (!isRecord(raw) || typeof raw.kind !== "string") {
+    return null;
+  }
   if (raw.kind === "mouse") {
-    if (typeof raw.x !== "number" || typeof raw.y !== "number") return null;
+    if (typeof raw.x !== "number" || typeof raw.y !== "number") {
+      return null;
+    }
     return {
       ...(raw as Extract<BrowserInputEvent, { kind: "mouse" }>),
       x: Math.round(raw.x),
@@ -454,14 +482,18 @@ export function parseBrowserPlayerMessage(
   raw: string,
   expectedToken: string,
 ): BrowserPlayerOutbound | null {
-  if (!raw || raw.length > MAX_PLAYER_MESSAGE_BYTES) return null;
+  if (!raw || raw.length > MAX_PLAYER_MESSAGE_BYTES) {
+    return null;
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
     return null;
   }
-  if (!isRecord(parsed) || parsed.token !== expectedToken) return null;
+  if (!isRecord(parsed) || parsed.token !== expectedToken) {
+    return null;
+  }
   if (parsed.kind === "ready" || parsed.kind === "resize") {
     const viewport = clampBrowserViewport({
       width: parsed.width,

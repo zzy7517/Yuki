@@ -1,32 +1,33 @@
 import type { ArtifactSummary } from "@yuki/client-contracts";
 import { computed, effect, keymap, signal, type JSX, View } from "nsh";
+import { Markdown } from "../../components";
+import { canHover } from "../../ui/pointer";
+
+import { uiText } from "../../i18n";
+import { computerUseDecisions } from "../../services/computer-use";
+import type { OpenArtifactInput } from "../../services/artifacts";
+import { useHost } from "../../services/host";
 import {
+  CopyButton,
+  dialogWidth,
+  Modal,
   Button,
   colors,
   Field,
   grow,
   Icon,
   Label,
-  Markdown,
   row,
   Selectable,
   SmoothScroll,
-} from "../../components";
-import { canHover } from "../../ui/pointer";
-import { hoverFade } from "../../components/motion";
-import {
+  hoverFade,
   border,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { computerUseDecisions } from "../../services/computer-use";
-import type { OpenArtifactInput } from "../../services/artifacts";
-import { useHost } from "../../services/host";
-import { CopyButton, dialogWidth, Modal } from "../../ui";
+} from "../../ui";
 import {
   createPressable,
   dismissStackSize,
@@ -44,6 +45,7 @@ import {
   describeNeed,
   formatNeedTime,
   needKindLabel,
+  type NeedPresentation,
 } from "./needs-you-preview";
 
 /** Phone bottom-sheet height for the reading & decision drawer. */
@@ -101,16 +103,24 @@ function DrawerKeymap(props: {
   keymap.bind(
     {
       "[": () => {
-        if (canStep()) props.onPrev();
+        if (canStep()) {
+          props.onPrev();
+        }
       },
       "]": () => {
-        if (canStep()) props.onNext();
+        if (canStep()) {
+          props.onNext();
+        }
       },
       "alt+up": () => {
-        if (canStep()) props.onPrev();
+        if (canStep()) {
+          props.onPrev();
+        }
       },
       "alt+down": () => {
-        if (canStep()) props.onNext();
+        if (canStep()) {
+          props.onNext();
+        }
       },
     },
     { when: "notEditing" },
@@ -123,9 +133,9 @@ function ArtifactChip(props: {
   onPress: () => void;
 }): JSX.Element {
   const c = colors();
-  const versionLabel = () =>
+  const versionLabel = (): string =>
     uiText("artifactVersionTag", { version: props.artifact.currentVersion });
-  const a11yLabel = () => `${props.artifact.title} ${versionLabel()}`;
+  const a11yLabel = (): string => `${props.artifact.title} ${versionLabel()}`;
   const press = createPressable({
     label: a11yLabel,
     hoverBackground: () => c().selected,
@@ -188,11 +198,11 @@ function ArtifactChip(props: {
  */
 export function NeedsYouDrawer(props: NeedsYouDrawerProps): JSX.Element {
   const host = useHost();
-  const current = () => props.item();
-  const info = () => describeNeed(current());
-  const title = () =>
+  const current = (): Need => props.item();
+  const info = (): NeedPresentation => describeNeed(current());
+  const title = (): string =>
     current().kind === "permission" ? uiText("needsPermission") : info().title;
-  const subtitle = () =>
+  const subtitle = (): string =>
     [
       uiText(needKindLabel[current().kind]),
       info().eyebrowOrigin,
@@ -310,12 +320,12 @@ export function NeedsYouDrawer(props: NeedsYouDrawerProps): JSX.Element {
             phone={props.phone}
             feedback={() => props.feedbackFor(entry().id)}
             returning={() => props.returningFor(entry().id)}
-            onFeedbackChange={(value) =>
-              props.onFeedbackChange(entry().id, value)
-            }
-            onReturningChange={(open) =>
-              props.onReturningChange(entry().id, open)
-            }
+            onFeedbackChange={(value) => {
+              props.onFeedbackChange(entry().id, value);
+            }}
+            onReturningChange={(open) => {
+              props.onReturningChange(entry().id, open);
+            }}
             onOpenArtifact={props.onOpenArtifact}
             onClose={props.onClose}
             onResolved={props.onResolved}
@@ -349,12 +359,16 @@ function DrawerContent(props: {
     () => item,
     props.onResolved,
   );
-  const padX = () => (props.phone() ? space[16] : space[20]);
+  const padX = (): 16 | 20 => (props.phone() ? space[16] : space[20]);
   const composing = signal(false);
 
   const relatedArtifacts = computed<ArtifactSummary[]>(() => {
-    if (item.kind !== "review" || !item.taskId) return [];
-    if (!host.can("artifacts.list") || !props.onOpenArtifact) return [];
+    if (item.kind !== "review" || !item.taskId) {
+      return [];
+    }
+    if (!host.can("artifacts.list") || !props.onOpenArtifact) {
+      return [];
+    }
     return host
       .list<ArtifactSummary>("artifacts", "list")
       .filter(
@@ -368,9 +382,13 @@ function DrawerContent(props: {
   });
 
   function submitReturn(): void {
-    if (item.kind !== "review") return;
+    if (item.kind !== "review") {
+      return;
+    }
     const text = props.feedback().trim();
-    if (!text || disabled()) return;
+    if (!text || disabled()) {
+      return;
+    }
     void run("needsReturn", "needsToastReturned", () =>
       host.call("inbox", "review", {
         taskId: item.taskId,
@@ -389,7 +407,9 @@ function DrawerContent(props: {
     return keymap.bind(
       shortcuts.modEnter,
       () => {
-        if (composing()) return;
+        if (composing()) {
+          return;
+        }
         submitReturn();
       },
       { when: "always", overFocused: true },
@@ -411,7 +431,7 @@ function DrawerContent(props: {
           paddingHorizontal: padX(),
           paddingVertical: space[12],
           gap: space[8],
-          ...(footerProps.stacked ? {} : row),
+          ...(footerProps.stacked === true ? {} : row),
         }}
       >
         {footerProps.children}
@@ -494,7 +514,11 @@ function DrawerContent(props: {
         if (request) {
           return <Question item={q} inline onDone={answered} />;
         }
-        return q.ask && q.conversationId && q.replyId ? (
+        return q.ask &&
+          q.conversationId !== null &&
+          q.conversationId !== "" &&
+          q.replyId !== null &&
+          q.replyId !== "" ? (
           <AskCard
             inline
             ask={q.ask}
@@ -538,8 +562,12 @@ function DrawerContent(props: {
                 placeholder={uiText("needsFeedback")}
                 value={props.feedback()}
                 onChange={props.onFeedbackChange}
-                onCompositionChange={(event) => composing.set(event.composing)}
-                onBlur={() => composing.set(false)}
+                onCompositionChange={(event) => {
+                  composing.set(event.composing);
+                }}
+                onBlur={() => {
+                  composing.set(false);
+                }}
                 onSubmit={submitReturn}
               />
             </If>
@@ -583,7 +611,9 @@ function DrawerContent(props: {
                     size={control.md}
                     label={uiText("needsReturn")}
                     disabled={disabled()}
-                    onPress={() => props.onReturningChange(true)}
+                    onPress={() => {
+                      props.onReturningChange(true);
+                    }}
                   />
                   <Button
                     testID="needs-drawer-approve"
@@ -613,7 +643,9 @@ function DrawerContent(props: {
                   size={control.md}
                   label={uiText("cancel")}
                   disabled={busy()}
-                  onPress={() => props.onReturningChange(false)}
+                  onPress={() => {
+                    props.onReturningChange(false);
+                  }}
                 />
                 <View style={{ flex: 1 }} />
                 <Button
@@ -683,7 +715,9 @@ function DrawerContent(props: {
               disabled={disabled() || !valid()}
               busy={key() === "needsDeny"}
               onPress={() => {
-                if (!valid()) return;
+                if (!valid()) {
+                  return;
+                }
                 void run("needsDeny", "needsToastDenied", () =>
                   host.call("channels", "rejectPair", item.request),
                 );
@@ -698,7 +732,9 @@ function DrawerContent(props: {
               disabled={disabled() || !valid()}
               busy={key() === "needsAllow"}
               onPress={() => {
-                if (!valid()) return;
+                if (!valid()) {
+                  return;
+                }
                 void run("needsAllow", "needsToastAllowed", () =>
                   host.call("channels", "confirmPair", item.request),
                 );

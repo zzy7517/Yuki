@@ -2,7 +2,7 @@ import { MAX_TEXT_ARTIFACT_BYTES } from "@yuki/client-contracts";
 import { transform, type Loader } from "esbuild";
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 
 const libraries = new Map([
   ["react", "React"],
@@ -34,10 +34,18 @@ const waiting: (() => void)[] = [];
 
 function loaderFor(path: string): Loader {
   const ext = posix.extname(path).toLowerCase();
-  if (ext === ".ts") return "ts";
-  if (ext === ".tsx") return "tsx";
-  if (ext === ".jsx") return "jsx";
-  if (ext === ".json") return "json";
+  if (ext === ".ts") {
+    return "ts";
+  }
+  if (ext === ".tsx") {
+    return "tsx";
+  }
+  if (ext === ".jsx") {
+    return "jsx";
+  }
+  if (ext === ".json") {
+    return "json";
+  }
   return "js";
 }
 
@@ -92,8 +100,13 @@ async function compile(
   path: string,
   files: ReadonlyMap<string, string>,
 ): Promise<string> {
-  if (running < 2) running++;
-  else await new Promise<void>((resolve) => waiting.push(resolve));
+  if (running < 2) {
+    running++;
+  } else {
+    await new Promise<void>((resolve) => {
+      waiting.push(resolve);
+    });
+  }
   try {
     const scripts = [
       "(() => {",
@@ -115,25 +128,30 @@ async function compile(
       });
       scripts.push(`modules[${JSON.stringify(name)}] = function(module, exports, require) {
 ${result.code}`);
-      if (name === path && /\.[jt]sx$/i.test(path))
+      if (name === path && /\.[jt]sx$/iu.test(path)) {
         scripts.push(
           "if(typeof App!=='undefined')globalThis.__yukiArtifactApp=App;",
         );
+      }
       scripts.push("};");
       total += Buffer.byteLength(result.code);
-      if (total > maxOutput)
+      if (total > maxOutput) {
         throw new Refusal(
           "artifact_too_large",
           "Compiled script must fit within 8 MiB",
         );
+      }
     }
     scripts.push(`globalThis.__yukiArtifactModule = load(${JSON.stringify(path)});
 })();`);
     return scripts.join("\n");
   } finally {
     const next = waiting.shift();
-    if (next) next();
-    else running--;
+    if (next) {
+      next();
+    } else {
+      running--;
+    }
   }
 }
 
@@ -142,13 +160,15 @@ export async function compileArtifactScript(
   source: string,
   companions?: ReadonlyMap<string, string>,
 ): Promise<string> {
-  if (!/\.(?:m?js|jsx|tsx|ts)$/i.test(path) || /\.d\.ts$/i.test(path))
+  if (!/\.(?:m?js|jsx|tsx|ts)$/iu.test(path) || /\.d\.ts$/iu.test(path)) {
     throw new Refusal(
       "bad_path",
       "Expected a JavaScript, JSX, TSX or TypeScript source file",
     );
-  if ((companions?.size ?? 0) > 256)
+  }
+  if ((companions?.size ?? 0) > 256) {
     throw new Refusal("artifact_too_large", "Too many companion files");
+  }
   const files = new Map(companions);
   files.set(path, source);
   const hash = createHash("sha256").update(JSON.stringify(path));
@@ -156,27 +176,35 @@ export async function compileArtifactScript(
   for (const [name, text] of files) {
     const size = Buffer.byteLength(text);
     total += size;
-    if (size > MAX_TEXT_ARTIFACT_BYTES || total > maxInput)
+    if (size > MAX_TEXT_ARTIFACT_BYTES || total > maxInput) {
       throw new Refusal(
         "artifact_too_large",
         "Scripts are limited to 2 MiB each and 32 MiB per build",
       );
+    }
     hash.update(JSON.stringify([name, size])).update(text);
   }
   const key = hash.digest("hex");
   const hit = cache.get(key);
-  if (hit) return hit.code;
+  if (hit) {
+    return hit.code;
+  }
   const active = pending.get(key);
-  if (active) return active;
-  if (pending.size >= 16)
+  if (active) {
+    return active;
+  }
+  if (pending.size >= 16) {
     throw new Refusal("busy", "Too many artifact scripts awaiting compilation");
+  }
   const task = compile(path, files);
   pending.set(key, task);
   try {
     const code = await task;
     const size = Buffer.byteLength(code);
     for (const [old, entry] of cache) {
-      if (cache.size < 256 && cacheSize + size <= maxCache) break;
+      if (cache.size < 256 && cacheSize + size <= maxCache) {
+        break;
+      }
       cache.delete(old);
       cacheSize -= entry.size;
     }
@@ -189,16 +217,16 @@ export async function compileArtifactScript(
 }
 
 const extras = [
-  ["d3.js", /["']d3["']|\bd3\./],
-  ["three-188.js", /["']three["']|\bTHREE\./],
-  ["chart.js", /["']chart\.js(?:\/auto)?["']|\bnew Chart\(/],
-  ["katex.js", /["']katex["']|\bkatex\./],
-  ["marked.js", /["']marked["']/],
-  ["mermaid.js", /["']mermaid["']/],
-  ["papaparse.js", /["']papaparse["']/],
-  ["recharts.js", /["']recharts["']/],
-  ["lodash.js", /["']lodash["']/],
-  ["pele.js", /["']pele["']/],
+  ["d3.js", /["']d3["']|\bd3\./u],
+  ["three-188.js", /["']three["']|\bTHREE\./u],
+  ["chart.js", /["']chart\.js(?:\/auto)?["']|\bnew Chart\(/u],
+  ["katex.js", /["']katex["']|\bkatex\./u],
+  ["marked.js", /["']marked["']/u],
+  ["mermaid.js", /["']mermaid["']/u],
+  ["papaparse.js", /["']papaparse["']/u],
+  ["recharts.js", /["']recharts["']/u],
+  ["lodash.js", /["']lodash["']/u],
+  ["pele.js", /["']pele["']/u],
 ] as const;
 
 export function componentLibraries(

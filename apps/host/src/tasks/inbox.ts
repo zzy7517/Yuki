@@ -4,7 +4,14 @@ import type {
   InboxReview,
   InboxItemView,
 } from "@yuki/client-contracts";
-import type { Row, Store } from "../store";
+import {
+  type Store,
+  sqlText,
+  rowOf,
+  sqlNumber,
+  sqlNullableText,
+  sqlNullableNumber,
+} from "@yuki/host-core/store";
 import type { TaskBoard } from "./board";
 import {
   eventFromTask,
@@ -21,26 +28,27 @@ import { executorOf } from "./store";
 export type InboxKind = InboxItemKind;
 type InboxView = "open" | "unread" | "archived" | "snoozed" | "all";
 
-interface InboxRecord extends Row {
-  id: string;
-  task_id: string | null;
-  kind: string;
-  unread: number;
-  archived: number;
-  snooze_until: number | null;
-  held: number;
-  woke: string | null;
-  title: string;
-  number: number | null;
-  detail: string;
-  status: string | null;
-  actor_agent: string | null;
-  conversation_id: string | null;
-  message_id: string | null;
-  source_id: string | null;
-  at: number;
-  surfaced_at: number;
-}
+const readInboxRecord = rowOf({
+  id: sqlText,
+  task_id: sqlNullableText,
+  kind: sqlText,
+  unread: sqlNumber,
+  archived: sqlNumber,
+  snooze_until: sqlNullableNumber,
+  held: sqlNumber,
+  woke: sqlNullableText,
+  title: sqlText,
+  number: sqlNullableNumber,
+  detail: sqlText,
+  status: sqlNullableText,
+  actor_agent: sqlNullableText,
+  conversation_id: sqlNullableText,
+  message_id: sqlNullableText,
+  source_id: sqlNullableText,
+  at: sqlNumber,
+  surfaced_at: sqlNumber,
+});
+type InboxRecord = ReturnType<typeof readInboxRecord>;
 
 const reminderOf = (row: InboxRecord): InboxReminder => ({
   unread: row.unread === 1,
@@ -92,12 +100,15 @@ export class TaskInbox {
 
   /** Bring back rows whose snooze has run out. The ids that came back. */
   wakeDue(now = this.#now()): string[] {
-    const due = this.#store.all<{ id: string }>(
+    const due = this.#store.readAll(
+      rowOf({ id: sqlText }),
       `SELECT id FROM inbox_item
         WHERE archived = 0 AND snooze_until IS NOT NULL AND snooze_until <= ?`,
       now,
     );
-    if (due.length === 0) return [];
+    if (due.length === 0) {
+      return [];
+    }
     this.#store.run(
       `UPDATE inbox_item
           SET snooze_until = NULL, unread = 1, woke = 'due', surfaced_at = ?
@@ -112,7 +123,8 @@ export class TaskInbox {
   unreadCount(now = this.#now()): number {
     this.wakeDue(now);
     return (
-      this.#store.get<{ n: number }>(
+      this.#store.readOne(
+        rowOf({ n: sqlNumber }),
         `SELECT COUNT(*) AS n FROM inbox_item
           WHERE archived = 0 AND unread = 1
             AND (snooze_until IS NULL OR snooze_until <= ?)`,
@@ -130,19 +142,26 @@ export class TaskInbox {
     const kindSql = kind ? " AND kind = ?" : "";
     const params: (string | number)[] = [];
     let where: string;
-    if (view === "all") where = "1 = 1";
-    else if (view === "archived") where = "archived = 1";
-    else if (view === "snoozed") {
+    if (view === "all") {
+      where = "1 = 1";
+    } else if (view === "archived") {
+      where = "archived = 1";
+    } else if (view === "snoozed") {
       where = "archived = 0 AND snooze_until > ?";
       params.push(now);
     } else {
       where = "archived = 0 AND (snooze_until IS NULL OR snooze_until <= ?)";
       params.push(now);
-      if (view === "unread") where += " AND unread = 1";
+      if (view === "unread") {
+        where += " AND unread = 1";
+      }
     }
-    if (kind) params.push(kind);
+    if (kind) {
+      params.push(kind);
+    }
     return this.#store
-      .all<InboxRecord>(
+      .readAll(
+        readInboxRecord,
         `SELECT * FROM inbox_item WHERE ${where}${kindSql} ORDER BY surfaced_at DESC, rowid DESC`,
         ...params,
       )
@@ -150,7 +169,8 @@ export class TaskInbox {
   }
 
   get(id: string): InboxItemView | undefined {
-    const row = this.#store.get<InboxRecord>(
+    const row = this.#store.readOne(
+      readInboxRecord,
       "SELECT * FROM inbox_item WHERE id = ?",
       id,
     );
@@ -164,7 +184,10 @@ export class TaskInbox {
     questions: Pick<TaskQuestions, "waiting">,
   ): void {
     const task = board.detail(taskId);
-    if (task === undefined) {
+    if (
+      task === undefined ||
+      (task.bugReviewTargetId !== undefined && task.bugReviewTargetId !== null)
+    ) {
       this.forget(taskId);
       return;
     }
@@ -184,7 +207,12 @@ export class TaskInbox {
       question: waiting,
       activities: board
         .inboxActivities(taskId)
-        .filter((entry) => !entry.runId || !reviewRuns.has(entry.runId))
+        .filter(
+          (entry) =>
+            entry.runId === null ||
+            entry.runId === "" ||
+            !reviewRuns.has(entry.runId),
+        )
         .map((entry) => ({
           id: entry.id,
           kind: entry.kind,
@@ -201,14 +229,15 @@ export class TaskInbox {
 
   /** Drafts already waiting when the host starts. Later ones arrive through `drafts.listen`. */
   scanDrafts(): void {
-    const rows = this.#store.all<{
-      id: string;
-      conversation_id: string;
-      text: string;
-      data: string;
-      created_at: number;
-      deleted_at: number | null;
-    }>(
+    const rows = this.#store.readAll(
+      rowOf({
+        id: sqlText,
+        conversation_id: sqlText,
+        text: sqlText,
+        data: sqlText,
+        created_at: sqlNumber,
+        deleted_at: sqlNullableNumber,
+      }),
       `SELECT m.id, m.conversation_id, m.text, m.data, m.created_at, c.deleted_at
          FROM message m
          LEFT JOIN conversation c ON c.id = m.conversation_id
@@ -222,8 +251,9 @@ export class TaskInbox {
           title?: string;
           discarded?: boolean;
         };
-        if (typeof data.title === "string" && data.title !== "")
+        if (typeof data.title === "string" && data.title !== "") {
           title = data.title;
+        }
         discarded = discarded || data.discarded === true;
       } catch {
         // A draft whose data is not JSON still takes a row, under its text.
@@ -237,7 +267,8 @@ export class TaskInbox {
       });
     }
     // Reconcile open non-task / report rows whose source draft or conversation is no longer live.
-    const stale = this.#store.all<{ id: string }>(
+    const stale = this.#store.readAll(
+      rowOf({ id: sqlText }),
       `SELECT i.id
          FROM inbox_item i
          LEFT JOIN message m ON m.id = i.message_id
@@ -248,17 +279,22 @@ export class TaskInbox {
             OR (i.conversation_id IS NOT NULL AND (i.task_id IS NULL OR i.id GLOB 'report:*') AND (c.id IS NULL OR c.deleted_at IS NOT NULL))
           )`,
     );
-    if (stale.length > 0) this.archive(stale.map((row) => row.id));
+    if (stale.length > 0) {
+      this.archive(stale.map((row) => row.id));
+    }
   }
 
   /** Archive open conversation-scoped rows (drafts, schedules, reports) when their chats are hidden. */
   archiveForConversations(conversationIds: readonly string[]): string[] {
     const ids = [...new Set(conversationIds)];
-    if (ids.length === 0) return [];
+    if (ids.length === 0) {
+      return [];
+    }
     const matched: string[] = [];
     for (let at = 0; at < ids.length; at += 400) {
       const page = ids.slice(at, at + 400);
-      const rows = this.#store.all<{ id: string }>(
+      const rows = this.#store.readAll(
+        rowOf({ id: sqlText }),
         `SELECT id
            FROM inbox_item
           WHERE archived = 0
@@ -266,7 +302,9 @@ export class TaskInbox {
             AND conversation_id IN (${page.map(() => "?").join(", ")})`,
         ...page,
       );
-      for (const row of rows) matched.push(row.id);
+      for (const row of rows) {
+        matched.push(row.id);
+      }
     }
     return matched.length > 0 ? this.archive(matched) : [];
   }
@@ -285,11 +323,8 @@ export class TaskInbox {
     // A list's page is small; the join is still written for any number of ids.
     for (let at = 0; at < ids.length; at += 400) {
       const page = ids.slice(at, at + 400);
-      const rows = this.#store.all<{
-        task_id: string;
-        kind: string;
-        detail: string;
-      }>(
+      const rows = this.#store.readAll(
+        rowOf({ task_id: sqlText, kind: sqlText, detail: sqlText }),
         `SELECT i.task_id, i.kind, i.detail
            FROM inbox_item i
           WHERE i.archived = 0
@@ -343,7 +378,8 @@ export class TaskInbox {
   }
 
   #archiveReports(taskId: string): void {
-    const rows = this.#store.all<{ id: string }>(
+    const rows = this.#store.readAll(
+      rowOf({ id: sqlText }),
       "SELECT id FROM inbox_item WHERE id GLOB ? AND task_id = ? AND archived = 0",
       `report:${taskId}:*`,
       taskId,
@@ -354,10 +390,14 @@ export class TaskInbox {
   /** What a task's timeline means now. */
   sync(task: InboxTaskFacts, now = this.#now()): void {
     const review = reviewFromTask(task);
-    if (review) this.#reviews.set(task.id, review);
-    else this.#reviews.delete(task.id);
-    if (task.archived || task.status === "cancelled")
+    if (review) {
+      this.#reviews.set(task.id, review);
+    } else {
+      this.#reviews.delete(task.id);
+    }
+    if (task.archived || task.status === "cancelled") {
       this.#archiveReports(task.id);
+    }
     const decision = eventFromTask(task);
     if (decision.type === "archive") {
       this.archive([task.id]);
@@ -368,15 +408,18 @@ export class TaskInbox {
       return;
     }
     const row = this.#row(task.id);
-    if (row) this.#refreshFacts(row, task);
+    if (row) {
+      this.#refreshFacts(row, task);
+    }
     if (
       row &&
       row.archived === 0 &&
       ((row.kind === "question" && task.question === null) ||
         row.kind === "created" ||
         row.kind === "comment")
-    )
+    ) {
       this.archive([task.id]);
+    }
   }
 
   /** A draft waiting in a chat. Confirming or discarding it archives the row. */
@@ -391,7 +434,7 @@ export class TaskInbox {
     now = this.#now(),
   ): void {
     const id = `draft:${input.messageId}`;
-    if (input.discarded) {
+    if (input.discarded === true) {
       this.archive([id]);
       return;
     }
@@ -454,7 +497,9 @@ export class TaskInbox {
     update: (id: string) => { changes: number },
   ): string[] {
     const changed = ids.filter((id) => update(id).changes > 0);
-    if (changed.length > 0) this.#changed();
+    if (changed.length > 0) {
+      this.#changed();
+    }
     return changed;
   }
 
@@ -481,14 +526,17 @@ export class TaskInbox {
   markAllRead(now = this.#now()): string[] {
     this.wakeDue(now);
     const ids = this.#store
-      .all<{ id: string }>(
+      .readAll(
+        rowOf({ id: sqlText }),
         `SELECT id FROM inbox_item
           WHERE archived = 0 AND unread = 1
             AND (snooze_until IS NULL OR snooze_until <= ?)`,
         now,
       )
       .map((row) => row.id);
-    if (ids.length === 0) return [];
+    if (ids.length === 0) {
+      return [];
+    }
     this.#store.run(
       `UPDATE inbox_item SET unread = 0
         WHERE archived = 0 AND unread = 1
@@ -528,7 +576,8 @@ export class TaskInbox {
   archiveCompleted(now = this.#now()): string[] {
     this.wakeDue(now);
     const ids = this.#store
-      .all<{ id: string }>(
+      .readAll(
+        rowOf({ id: sqlText }),
         `SELECT i.id FROM inbox_item i
           JOIN task t ON t.id = i.task_id
           WHERE i.archived = 0
@@ -548,7 +597,9 @@ export class TaskInbox {
   snooze(ids: readonly string[], until: number, now = this.#now()): string[] {
     // A time that has already passed is not a snooze: the next read would wake the row
     // at once and put it back unread at the top.
-    if (!(until > now)) return [];
+    if (!(until > now)) {
+      return [];
+    }
     return this.#updateItems(ids, (id) =>
       this.#store.run(
         `UPDATE inbox_item SET snooze_until = ?, held = 0, woke = NULL
@@ -574,7 +625,8 @@ export class TaskInbox {
 
   #openIds(extra: string, now: number): string[] {
     return this.#store
-      .all<{ id: string }>(
+      .readAll(
+        rowOf({ id: sqlText }),
         `SELECT id FROM inbox_item
           WHERE archived = 0 AND (snooze_until IS NULL OR snooze_until <= ?) ${extra}`,
         now,
@@ -583,7 +635,8 @@ export class TaskInbox {
   }
 
   #row(id: string): InboxRecord | undefined {
-    return this.#store.get<InboxRecord>(
+    return this.#store.readOne(
+      readInboxRecord,
       "SELECT * FROM inbox_item WHERE id = ?",
       id,
     );
@@ -602,8 +655,9 @@ export class TaskInbox {
       row.number === facts.number &&
       row.status === facts.status &&
       row.conversation_id === facts.conversationId
-    )
+    ) {
       return;
+    }
     this.#store.run(
       `UPDATE inbox_item
           SET title = ?, number = ?, status = ?, conversation_id = ?

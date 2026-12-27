@@ -1,7 +1,7 @@
+import { Banner, Button, control } from "../ui";
+import type { JSX } from "nsh";
 import type { SshHostView } from "@yuki/client-contracts";
-import { Banner } from "../ui/banner";
-import { Button } from "../ui/button";
-import { control } from "./tokens";
+
 import { uiText } from "../i18n";
 import { useHost } from "../services/host";
 import { sshNeverUp, sshUp, useSshHosts } from "../services/ssh-hosts";
@@ -22,10 +22,13 @@ export function machineLinkOf(
   hosts: readonly SshHostView[],
   machineId: string | null | undefined,
 ): MachineLink | undefined {
-  const one = machineId
-    ? hosts.find((host) => host.machineId === machineId)
-    : undefined;
-  if (!one || sshUp(one)) return undefined;
+  const one =
+    machineId !== undefined && machineId !== null && machineId !== ""
+      ? hosts.find((host) => host.machineId === machineId)
+      : undefined;
+  if (!one || sshUp(one)) {
+    return undefined;
+  }
   // A first connection being tried again is not a link that dropped and is coming back: the way
   // to connect it is offered, as for one that is not connected.
   return {
@@ -40,22 +43,26 @@ type MachineLinkWhat = "run" | "wait" | "talk" | "work" | "form";
 /** What is said of the link, by what goes on there: a task's run, one waiting to begin, or a conversation's agents. */
 function machineLinkText(link: MachineLink, what: MachineLinkWhat): string {
   const machine = link.host.name;
-  if (what === "wait")
+  if (what === "wait") {
     return link.reconnecting
       ? uiText("linkReconnectingWait", { machine })
       : uiText("linkDownWait", { machine });
-  if (what === "work")
+  }
+  if (what === "work") {
     return link.reconnecting
       ? uiText("linkReconnectingWork", { machine })
       : uiText("linkDownWork", { machine });
-  if (what === "form")
+  }
+  if (what === "form") {
     return link.reconnecting
       ? uiText("linkReconnectingForm", { machine })
       : uiText("linkDownForm", { machine });
-  if (link.reconnecting)
+  }
+  if (link.reconnecting) {
     return what === "run"
       ? uiText("linkReconnectingRun", { machine })
       : uiText("linkReconnectingTalk", { machine });
+  }
   return what === "run"
     ? uiText("linkDownRun", { machine })
     : uiText("linkDownTalk", { machine });
@@ -69,9 +76,9 @@ function machineLinkText(link: MachineLink, what: MachineLinkWhat): string {
 export function MachineLinkNote(props: {
   link: MachineLink;
   what: MachineLinkWhat;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const link = () => props.link;
+  const link = (): MachineLink => props.link;
   return (
     <Banner
       tone="warning"
@@ -103,11 +110,17 @@ export function ConnectMachineButton(props: {
   machineId: string | null | undefined;
   /** The failure it answered is put away, as connecting answers it. */
   onConnect?: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const sshHosts = useSshHosts();
-  const link = () => {
-    if (!props.machineId) return undefined;
+  const link = (): MachineLink | undefined => {
+    if (
+      props.machineId === undefined ||
+      props.machineId === null ||
+      props.machineId === ""
+    ) {
+      return undefined;
+    }
     const one = machineLinkOf(sshHosts(), props.machineId);
     return one && !one.reconnecting && host.can("sshHosts.connect")
       ? one

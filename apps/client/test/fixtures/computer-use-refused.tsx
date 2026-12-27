@@ -1,7 +1,7 @@
 import type { InteractionView } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { mount, signal, Text, View } from "nsh";
-import { Screen, sizes } from "../../src/components";
+import { Screen, sizes } from "../../src/ui";
 import { NotificationHost } from "../../src/components/notifications";
 import { Question } from "../../src/pages/chat/approvals";
 import { createHost, Host } from "../../src/services/host";

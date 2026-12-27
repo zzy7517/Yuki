@@ -8,7 +8,9 @@ function indexByName(
 ): Map<string, SymbolName> {
   const index = new Map<string, SymbolName>();
   for (const [symbol, ...names] of groups) {
-    for (const name of names) index.set(name, symbol);
+    for (const name of names) {
+      index.set(name, symbol);
+    }
   }
   return index;
 }
@@ -95,13 +97,19 @@ const extensions = indexByName([
 
 function fileSymbol(name: string): SymbolName {
   const exact = files.get(name);
-  if (exact) return exact;
+  if (exact) {
+    return exact;
+  }
   const dot = name.lastIndexOf(".");
-  if (dot < 0 || dot === name.length - 1) return "document";
+  if (dot === -1 || dot === name.length - 1) {
+    return "document";
+  }
   const previous = name.lastIndexOf(".", dot - 1);
   if (previous >= 0) {
     const compound = extensions.get(name.slice(previous + 1));
-    if (compound) return compound;
+    if (compound) {
+      return compound;
+    }
   }
   return extensions.get(name.slice(dot + 1)) ?? "document";
 }
@@ -118,7 +126,9 @@ export function workspaceIconSource(
   const symbol =
     kind === "folder" ? (folders.get(name) ?? "folder") : fileSymbol(name);
   const cached = sources.get(symbol);
-  if (cached) return cached;
+  if (cached !== undefined && cached !== "") {
+    return cached;
+  }
   const src = `data:image/svg+xml,${encodeURIComponent(workspaceSymbols[symbol])}`;
   sources.set(symbol, src);
   return src;

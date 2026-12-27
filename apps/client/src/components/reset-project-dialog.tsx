@@ -1,8 +1,8 @@
+import { Button, Label, Modal, row, SmoothScroll, control, space } from "../ui";
 import type { RefusalNames } from "../services/machine-refusal";
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { View, type JSX } from "nsh";
-import { Button, Label, Modal, row, SmoothScroll } from "./index";
-import { control, space } from "./tokens";
+
 import { formatLocale, uiText } from "../i18n";
 import { refusalCode } from "../services/leader-refusal";
 import { problemText } from "../services/problem-text";

@@ -20,11 +20,11 @@
  *   request holds the agent as any turn does, until it has ended.
  */
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
-import type { Agents } from "../agents";
+import type { Agents, AgentRecord } from "../agents";
 import type { ConversationRecord } from "../conversations/store";
 import type { ProjectRecord } from "../projects";
 import { leaderRole } from "../tasks/standing";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 import {
   type AgentRequest,
   type AgentRequests,
@@ -105,7 +105,7 @@ const stringOf = (
 };
 
 /** The most of a request kept whole. */
-const MOST_TEXT = 8_000;
+const MOST_TEXT = 8000;
 
 export function collaborationTools(
   deps: CollaborationDeps,
@@ -123,15 +123,19 @@ export function collaborationTools(
     deps.agents.get(agentId)?.name ?? "a deleted agent";
 
   /** The agent a model named: by id, or by a name only one agent goes by. */
-  const agentNamed = (asked: string) => {
+  const agentNamed = (asked: string): AgentRecord => {
     const byId = deps.agents.get(asked);
-    if (byId !== undefined) return byId;
+    if (byId !== undefined) {
+      return byId;
+    }
     const lower = asked.toLowerCase();
     const matches = deps.agents
       .list()
       .filter((one) => one.name.toLowerCase() === lower);
-    if (matches.length === 1) return matches[0]!;
-    if (matches.length > 1)
+    if (matches.length === 1 && matches[0] !== undefined) {
+      return matches[0];
+    }
+    if (matches.length > 1) {
       throw new Refusal(
         "ambiguous_agent",
         `"${asked}" is the name of ${matches.length} agents: name one by id (${matches
@@ -139,6 +143,7 @@ export function collaborationTools(
           .join(", ")})`,
         { asked },
       );
+    }
     throw new Refusal(
       "unknown_agent",
       `no agent is named ${asked}: list_agents says who there is`,
@@ -152,7 +157,9 @@ export function collaborationTools(
   const projectNamed = (asked: string): ProjectRecord => {
     const trimmed = asked.trim();
     const byId = deps.projects.get(trimmed);
-    if (byId !== undefined && byId.kind === "project") return byId;
+    if (byId !== undefined && byId.kind === "project") {
+      return byId;
+    }
     const codeProjects = deps.projects
       .list()
       .filter((one) => one.kind === "project");
@@ -161,7 +168,9 @@ export function collaborationTools(
         ? one.checkouts.some((c) => c.directory.path === trimmed)
         : one.primary?.path === trimmed,
     );
-    if (byPath.length === 1) return byPath[0]!;
+    if (byPath.length === 1 && byPath[0] !== undefined) {
+      return byPath[0];
+    }
     const atIndex = trimmed.lastIndexOf("@");
     if (atIndex > 0 && atIndex < trimmed.length - 1) {
       const projectPart = trimmed.slice(0, atIndex).trim().toLowerCase();
@@ -181,8 +190,10 @@ export function collaborationTools(
             ? one.checkouts.some((c) => matchesHost(c.machineId))
             : matchesHost(one.machineId)),
       );
-      if (byNameAndHost.length === 1) return byNameAndHost[0]!;
-      if (byNameAndHost.length > 1)
+      if (byNameAndHost.length === 1 && byNameAndHost[0] !== undefined) {
+        return byNameAndHost[0];
+      }
+      if (byNameAndHost.length > 1) {
         throw new Refusal(
           "ambiguous_project",
           `"${asked}" is the name of ${byNameAndHost.length} projects: pass its path or id (${byNameAndHost
@@ -190,24 +201,31 @@ export function collaborationTools(
             .join(", ")})`,
           { asked },
         );
+      }
     }
     const lower = trimmed.toLowerCase();
     const matches = codeProjects.filter(
       (one) => one.name.toLowerCase() === lower,
     );
-    if (matches.length === 1) return matches[0]!;
-    if (matches.length > 1)
+    if (matches.length === 1 && matches[0] !== undefined) {
+      return matches[0];
+    }
+    if (matches.length > 1) {
       throw new Refusal(
         "ambiguous_project",
         `"${asked}" is the name of ${matches.length} projects: pass "name@host", its path, or id (${matches
           .map((one) => {
             const host = deps.machineName?.(one.machineId);
-            const label = host ? `${one.name}@${host}` : one.name;
+            const label =
+              host !== undefined && host !== ""
+                ? `${one.name}@${host}`
+                : one.name;
             return `${label} (${one.primary?.path ?? one.id})`;
           })
           .join(", ")})`,
         { asked },
       );
+    }
     throw new Refusal(
       "unknown_project",
       `no project is named ${asked}: list_projects says which there are`,
@@ -262,40 +280,46 @@ export function collaborationTools(
         const target = agentNamed(stringOf(input, "agent") ?? "");
         const kind = stringOf(input, "kind");
         const text = stringOf(input, "text");
-        if (kind !== "consult" && kind !== "delegate")
+        if (kind !== "consult" && kind !== "delegate") {
           return said("kind is consult or delegate");
-        if (text === undefined || text.length > MOST_TEXT)
+        }
+        if (text === undefined || text.length > MOST_TEXT) {
           return said(
             `text is what you ask, in at most ${MOST_TEXT} characters`,
           );
-        if (target.id === me)
+        }
+        if (target.id === me) {
           return said("that is you: there is nobody else to ask there");
+        }
         // A turn that answers a request in a project where it has no direct chat speaks as no
         // chat: an answer to what it asked would have no chat to come back to (`AgentCollaboration
         // .#deliver`), and nothing it asked would be counted against its turn. It asks nobody.
-        if (chat === undefined)
+        if (chat === undefined) {
           return said(
             "you are answering as no chat of this project, so an answer to you would have nowhere to go: answer with what you have, and say what you could not check",
           );
+        }
 
         // How deep in a chain of answers this stands, and how much this turn has asked already.
         const answering = who.request();
         const depth =
           answering === null ? 0 : deps.requests.require(answering).depth + 1;
-        if (depth > DEEPEST)
+        if (depth > DEEPEST) {
           return said(
             "this answer would ask a third agent in a chain of answers, and a chain is cut at the third: answer with what you have, and say what you could not check",
           );
+        }
         // What the turn's asks are counted by: the reply it writes, or — for a turn that answers
         // a request, which writes no reply in any chat — the request it answers. It is a turn like
         // any other, and asks no more than any other.
         const replyId =
           deps.turnOf === undefined ? undefined : deps.turnOf(me, chat.id);
         const turn = replyId ?? answering;
-        if (turn !== null && deps.requests.askedBy(turn) >= MOST_PER_TURN)
+        if (turn !== null && deps.requests.askedBy(turn) >= MOST_PER_TURN) {
           return said(
             `this turn has already asked other agents ${MOST_PER_TURN} times: finish with what you have, or ask again in your next reply`,
           );
+        }
 
         // Who may be asked where.
         let to: ProjectRecord;
@@ -307,25 +331,29 @@ export function collaborationTools(
             { agentId: me, project: mine, conversationId: chat.id },
             deps.globalLeader(),
           );
-          if (role !== "global")
+          if (role !== "global") {
             return said(
               "only the global Leader asks, and you are not it in this chat: there is nobody you may ask from here. Ask the user, or have them ask the global Leader",
             );
-          if (to.archived)
+          }
+          if (to.archived) {
             return said(`"${to.name}" is put away: nobody works in it`);
+          }
           where = "another project's";
         } else if (mine?.kind === "project") {
           return said(
             "nothing is asked from a project's chat: coordination belongs to the global Leader. Answer with what you have, ask the user, or have the global Leader ask from its own chat",
           );
-        } else
+        } else {
           return said(
             "name the project whose agent to ask (`project`, as list_projects names them)",
           );
-        if (!deps.runsIn(target.id, to.id))
+        }
+        if (!deps.runsIn(target.id, to.id)) {
           return said(
             `${target.name} does not run on the machine of "${to.name}", so cannot answer for it there`,
           );
+        }
 
         // Busy: nothing is queued behind a turn the one asking cannot see. Asked before anything
         // is kept, so the request is not taken for one already waiting.
@@ -404,42 +432,50 @@ export function collaborationTools(
     handler(input) {
       try {
         const id = who.request();
-        if (id === null)
+        if (id === null) {
           return said(
             "no request from another agent is waiting for your answer in this turn: this is only for a turn the host woke for one",
           );
+        }
         const open = deps.requests.open(id);
-        if (open === undefined)
+        if (open === undefined) {
           return said(
             "that request is finished already: nothing more is sent for it",
           );
+        }
         if (
           open.toAgentId !== who.agentId ||
           open.toProjectId !== who.project()?.id
-        )
+        ) {
           return said("that request was not put to you");
+        }
         const answer = stringOf(input, "answer");
-        if (answer === undefined || answer.length > MOST_TEXT)
+        if (answer === undefined || answer.length > MOST_TEXT) {
           return said(
             `answer is what you answer, in at most ${MOST_TEXT} characters`,
           );
+        }
         let task: { id: string; number: number } | undefined;
         const named = stringOf(input, "task");
         if (named !== undefined) {
-          const found = deps.board.find(named.replace(/^#/, ""));
-          if (found === undefined) return said(`no task is ${named}`);
+          const found = deps.board.find(named.replace(/^#/u, ""));
+          if (found === undefined) {
+            return said(`no task is ${named}`);
+          }
           // It stands in the answer as the task made for the request, where the one who asked
           // reads it: so it is a task of the project answered for, and no other.
-          if (found.projectId !== open.toProjectId)
+          if (found.projectId !== open.toProjectId) {
             return said(
               `task #${found.number} is not a task of the project you answer for, so it is not made for this request: name a task made here, or omit \'task\'`,
             );
+          }
           task = found;
         }
-        if (!deps.requests.answer(id, answer, task))
+        if (!deps.requests.answer(id, answer, task)) {
           return said(
             "that request is finished already: nothing more is sent for it",
           );
+        }
         return answered(
           `Sent to ${nameOf(open.fromAgentId)}${task === undefined ? "" : `, with task #${task.number}`}.${
             open.kind === "delegate" ? " The work is yours from here." : ""
@@ -468,17 +504,21 @@ export function collaborationTools(
     handler(input) {
       try {
         const id = stringOf(input, "request");
-        if (id === undefined) return said("name the request's id");
+        if (id === undefined) {
+          return said("name the request's id");
+        }
         const open = deps.requests.open(id);
-        if (open === undefined)
+        if (open === undefined) {
           return said(
             "that request is finished already: there is nothing to take back",
           );
+        }
         if (
           open.fromAgentId !== who.agentId ||
           open.fromConversationId !== who.conversation()?.id
-        )
+        ) {
           return said("that request is not yours to take back");
+        }
         deps.cancel(open);
         return answered(
           `Taken back. ${nameOf(open.toAgentId)} will not answer it.`,

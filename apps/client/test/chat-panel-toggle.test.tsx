@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 // Desktop chat: one panel switch beside refresh, files inside the panel, and the
@@ -26,14 +27,14 @@ test("desktop chat keeps one header switch while opening files directly, collaps
   expect(app.shows("id:workspace-tab-files")).toBe(true);
   expect(app.shows("id:workspace-tab-artifacts")).toBe(false);
   expect(app.shows("id:group-status")).toBe(false);
-  const toggle = app.layout("id:panel-header-toggle")!;
+  const toggle = expectPresent(app.layout("id:panel-header-toggle"));
   expect(app.count("label:Hide panel")).toBe(1);
-  expect(app.layout("id:panel-header-toggle")!.x).toBe(toggle.x);
-  expect(app.layout("id:panel-header-toggle")!.y).toBe(toggle.y);
+  expect(expectPresent(app.layout("id:panel-header-toggle")).x).toBe(toggle.x);
+  expect(expectPresent(app.layout("id:panel-header-toggle")).y).toBe(toggle.y);
   await app.press("label:Hide panel");
   await app.waitFor("label:Show panel");
   expect(app.shows("text:Agent directory")).toBe(false);
-  expect(app.layout("id:panel-header-toggle")!.y).toBe(toggle.y);
+  expect(expectPresent(app.layout("id:panel-header-toggle")).y).toBe(toggle.y);
   expect(app.accessibility("label:Show panel")?.expanded).toBe(false);
   await app.press("label:Show panel");
   await app.waitFor("text:Agent directory");
@@ -57,10 +58,12 @@ test("a task chat keeps its workspace switch and does not grow a second panel sw
   expect(app.shows("id:chat-workspace-toggle")).toBe(false);
   expect(app.shows("id:panel-header-toggle")).toBe(false);
   expect(app.shows("id:workspace-panel")).toBe(true);
-  const toggle = app.layout("id:task-workspace-toggle")!;
+  const toggle = expectPresent(app.layout("id:task-workspace-toggle"));
   await app.press("id:task-workspace-toggle");
   await app.waitUntil(() => !app.shows("id:workspace-panel"));
-  expect(app.layout("id:task-workspace-toggle")!.y).toBe(toggle.y);
+  expect(expectPresent(app.layout("id:task-workspace-toggle")).y).toBe(
+    toggle.y,
+  );
   expect(app.shows("id:panel-header-toggle")).toBe(false);
   await app.press("id:task-workspace-toggle");
   await app.waitFor("id:workspace-panel");
@@ -79,10 +82,10 @@ test("the global Leader opens files from the Files tab without a folder button",
   await app.waitFor("label:Files");
   expect(app.shows("id:chat-workspace-toggle")).toBe(false);
   expect(app.count("label:Hide panel")).toBe(1);
-  const toggle = app.layout("id:panel-header-toggle")!;
+  const toggle = expectPresent(app.layout("id:panel-header-toggle"));
   await app.press("label:Files");
   await app.waitFor("label:README.md");
-  expect(app.layout("id:panel-header-toggle")!.x).toBe(toggle.x);
+  expect(expectPresent(app.layout("id:panel-header-toggle")).x).toBe(toggle.x);
   await app.press("label:Hide panel");
   await app.waitFor("label:Show panel");
   await app.press("label:Show panel");

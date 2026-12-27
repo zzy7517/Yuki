@@ -1,9 +1,9 @@
-import type { JSX } from "nsh";
+import { type JSX, context, View } from "nsh";
 import type { IconName } from "./icons";
-import type { Layout, TextVariant } from "./theme";
-import { context, View } from "nsh";
+import { type Layout, type TextVariant, colors, row } from "./theme";
+
 import { pickerTarget } from "./element-picker";
-import { colors, row } from "./theme";
+
 import { control, icon, sizes, space, weight } from "./tokens";
 import { StatusDot } from "./status-dot";
 import { BackButton } from "./button";
@@ -49,34 +49,56 @@ export function Header(props: {
   backIconSize?: number;
   children?: JSX.Element;
   onBack?: () => void;
-}) {
+}): JSX.Element {
   const color = colors();
   const chrome = WindowChrome();
   const zenLeading = ZenHeaderLeading();
   const picker = pickerTarget("Header", "apps/client/src/ui/header.tsx");
-  const phone = () => props.layout === "phone";
-  const drag = () => !phone() && !props.dialog && chrome().drag;
-  const extraLeft = () =>
-    !phone() && !props.dialog ? chrome().headerLeftInset : 0;
-  const back = () => props.onBack !== undefined;
+  const phone = (): boolean => props.layout === "phone";
+  const drag = (): boolean =>
+    !phone() && props.dialog !== true && chrome().drag;
+  const extraLeft = (): number =>
+    !phone() && props.dialog !== true ? chrome().headerLeftInset : 0;
+  const back = (): boolean => props.onBack !== undefined;
   // A phone top bar: 8pt insets around 40pt buttons, a `body` semibold title.
-  const phoneBar = () => phone() && !props.compact && !props.dialog;
-  const fallbackInset = () =>
+  const phoneBar = (): boolean =>
+    phone() && props.compact !== true && props.dialog !== true;
+  const fallbackInset = (): 16 | 8 | 24 =>
     phone() ? (back() ? space[8] : space[16]) : space[24];
-  const paddingLeft = () => {
-    if (phone() && back()) return props.compact ? 0 : space[8];
+  const paddingLeft = (): number => {
+    if (phone() && back()) {
+      return props.compact === true ? 0 : space[8];
+    }
     const base = props.inset ?? fallbackInset();
     return extraLeft() > 0 ? Math.max(base, extraLeft()) : base;
   };
-  const titleVariant = (): TextVariant =>
-    props.titleVariant ??
-    (phone() && props.compact
-      ? "body"
-      : phoneBar()
-        ? "body"
-        : phone() || props.dialog
-          ? "subtitle"
-          : "body");
+  const titleVariant = (): TextVariant => {
+    if (props.titleVariant !== undefined) {
+      return props.titleVariant;
+    }
+    if ((phone() && props.compact === true) || phoneBar()) {
+      return "body";
+    }
+    return phone() || props.dialog === true ? "subtitle" : "body";
+  };
+  const resolveHeight = (): number => {
+    if (phone()) {
+      return props.compact === true ? control.touch : space[48];
+    }
+    return sizes.header;
+  };
+  const resolveBackgroundColor = (): string | undefined => {
+    if (props.background === "none") {
+      return undefined;
+    }
+    if (props.background === "canvas") {
+      return color().canvas;
+    }
+    if (props.background === "surface") {
+      return color().surface;
+    }
+    return phone() || props.dialog === true ? color().canvas : color().surface;
+  };
   return (
     <View
       {...picker}
@@ -85,27 +107,12 @@ export function Header(props: {
       style={{
         ...row,
         flexShrink: 0,
-        height:
-          props.height ??
-          (phone()
-            ? props.compact
-              ? control.touch
-              : space[48]
-            : sizes.header),
+        height: props.height ?? resolveHeight(),
         paddingLeft: paddingLeft(),
         paddingRight: props.end ?? props.inset ?? fallbackInset(),
         borderBottomWidth: props.divider === false ? 0 : 1,
         borderColor: color().border,
-        backgroundColor:
-          props.background === "none"
-            ? undefined
-            : props.background === "canvas"
-              ? color().canvas
-              : props.background === "surface"
-                ? color().surface
-                : phone() || props.dialog
-                  ? color().canvas
-                  : color().surface,
+        backgroundColor: resolveBackgroundColor(),
         gap: props.gap ?? (phoneBar() ? space[4] : space[8]),
         zIndex: 1,
       }}
@@ -116,16 +123,18 @@ export function Header(props: {
           size={phone() ? control.touch : undefined}
           iconSize={
             props.backIconSize ??
-            (phone() ? (props.compact ? icon.md : icon.lg) : undefined)
+            (phone() ? (props.compact === true ? icon.md : icon.lg) : undefined)
           }
           style={
-            phone() && props.compact ? { marginRight: -space[8] } : undefined
+            phone() && props.compact === true
+              ? { marginRight: -space[8] }
+              : undefined
           }
           onPress={() => props.onBack?.()}
         />
       </If>
       {props.leading ??
-        (!props.dialog && props.layout === "desktop"
+        (props.dialog !== true && props.layout === "desktop"
           ? zenLeading()
           : undefined)}
       <View
@@ -138,7 +147,7 @@ export function Header(props: {
             <Label
               weight={
                 props.titleWeight ??
-                (props.dialog ? weight.regular : weight.strong)
+                (props.dialog === true ? weight.regular : weight.strong)
               }
               variant={titleVariant()}
               lines={1}

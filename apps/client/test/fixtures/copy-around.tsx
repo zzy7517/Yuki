@@ -11,7 +11,9 @@ const second = "Keep the *old* flag until week 3.";
 function CopyAround() {
   const editor = chatText.createEditor({});
   const selected = signal("");
-  const pick = (event: { text: string }) => selected.set(event.text);
+  const pick = (event: { text: string }) => {
+    selected.set(event.text);
+  };
   return (
     <View style={{ flex: 1, padding: 16, gap: 16 }}>
       <chatText.View

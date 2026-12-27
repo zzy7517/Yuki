@@ -1,25 +1,23 @@
+import { Caption, colors, Label, row, Selectable, space } from "../../../ui";
 import type {
   AttachmentView,
   LogBlock,
   RunImage,
   SessionImage,
 } from "@yuki/client-contracts";
-import type { Signal } from "nsh";
-import type { ShownPicture } from "../../../components/picture-cards";
-import { fileSize } from "@yuki/client-contracts/composer-draft";
-import { computed, signal, View } from "nsh";
+import { type Signal, computed, signal, View, type JSX } from "nsh";
 import {
-  Caption,
-  colors,
-  Label,
-  Markdown,
-  row,
-  Selectable,
-} from "../../../components";
+  type ShownPicture,
+  PictureCards,
+  PictureChip,
+} from "../../../components/picture-cards";
+import { fileSize } from "@yuki/client-contracts/composer-draft";
+
+import { Markdown } from "../../../components";
 import { SavedFileChip } from "../../../components/editor/plugins/attachment";
-import { PictureCards, PictureChip } from "../../../components/picture-cards";
+
 import { Lightbox } from "../../../components/picture-viewer";
-import { space } from "../../../components/tokens";
+
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { PictureModes } from "../../../services/picture-mode";
@@ -38,10 +36,10 @@ export function TranscriptLine(props: {
   selected: boolean;
   opened: boolean;
   onToggle: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const tool = () => (props.block.type === "tool" ? props.block : undefined);
-  const images = () =>
+  const images = (): RunImage[] =>
     props.block.type === "tool" || props.block.type === "user"
       ? (props.block.images ?? [])
       : [];
@@ -137,7 +135,10 @@ type RunPictureState = Signal<{ src?: string; failed?: boolean }>;
 // are fetched once (`sessions.image`) and kept, so the preview and the lightbox show them at once.
 const runPictures = new Map<string, RunPictureState>();
 
-function runPicture(session: string, image: RunImage) {
+function runPicture(
+  session: string,
+  image: RunImage,
+): { key: string; state: RunPictureState } {
   const key = `${session}:${image.entryId}:${image.index}`;
   let state = runPictures.get(key);
   if (!state) {
@@ -151,9 +152,11 @@ function runPicture(session: string, image: RunImage) {
 
 /** The kind and size of a picture, as a caption: "PNG · 84 KB". */
 function sizeLabel(image: RunImage): string {
-  const kind = image.mimeType.replace(/^image\//, "").toUpperCase();
+  const kind = image.mimeType.replace(/^image\//u, "").toUpperCase();
   const bytes = image.bytes ?? Math.floor((image.data.length * 3) / 4);
-  if (bytes <= 0) return kind;
+  if (bytes <= 0) {
+    return kind;
+  }
   const size =
     bytes >= 1024 * 1024
       ? `${(bytes / 1024 / 1024).toFixed(1)} MB`
@@ -170,7 +173,7 @@ function sizeLabel(image: RunImage): string {
 function TranscriptImages(props: {
   session: string;
   images: () => RunImage[];
-}) {
+}): JSX.Element {
   const host = useHost();
   const modes = PictureModes();
   const open = signal<number>();
@@ -187,8 +190,13 @@ function TranscriptImages(props: {
         failed: () => state().failed === true,
         // Asked for once it is drawn, once each.
         load() {
-          if (state().src || asked.has(key) || host.state().status !== "open")
+          if (
+            (state().src ?? "") !== "" ||
+            asked.has(key) ||
+            host.state().status !== "open"
+          ) {
             return;
+          }
           asked.add(key);
           void host
             .call<SessionImage>("sessions", "image", {
@@ -198,11 +206,13 @@ function TranscriptImages(props: {
             })
             .then(
               (found) => {
-                if (found.data)
+                if (found.data) {
                   state.set({
                     src: `data:${image.mimeType};base64,${found.data}`,
                   });
-                else state.set({ failed: true });
+                } else {
+                  state.set({ failed: true });
+                }
               },
               () => {
                 asked.delete(key);
@@ -213,8 +223,9 @@ function TranscriptImages(props: {
       };
     }),
   );
-  const openAt = (key: string) =>
+  const openAt = (key: string): void => {
     open.set(pictures().findIndex((other) => other.key === key));
+  };
   return (
     <>
       <If
@@ -230,7 +241,9 @@ function TranscriptImages(props: {
                     index: pictures().indexOf(picture()) + 1,
                     count: pictures().length,
                   })}
-                  onOpen={() => openAt(picture().key)}
+                  onOpen={() => {
+                    openAt(picture().key);
+                  }}
                 />
               )}
             </Each>
@@ -245,7 +258,9 @@ function TranscriptImages(props: {
 }
 
 /** Attachments carried by a saved steered insert when the live session transcript is no longer held. */
-function TranscriptAttachments(props: { attachments: () => AttachmentView[] }) {
+function TranscriptAttachments(props: {
+  attachments: () => AttachmentView[];
+}): JSX.Element {
   const modes = PictureModes();
   const pictureOf = useAttachmentPictures();
   const open = signal<number>();
@@ -264,8 +279,9 @@ function TranscriptAttachments(props: { attachments: () => AttachmentView[] }) {
   const others = computed(() =>
     props.attachments().filter((file) => !isPicture(file)),
   );
-  const openAt = (key: string) =>
+  const openAt = (key: string): void => {
     open.set(pictures().findIndex((other) => other.key === key));
+  };
   return (
     <>
       <If when={modes.mode() === "expanded" && pictures().length > 0}>
@@ -290,7 +306,9 @@ function TranscriptAttachments(props: { attachments: () => AttachmentView[] }) {
               {(picture) => (
                 <PictureChip
                   picture={picture()}
-                  onOpen={() => openAt(picture().key)}
+                  onOpen={() => {
+                    openAt(picture().key);
+                  }}
                 />
               )}
             </Each>

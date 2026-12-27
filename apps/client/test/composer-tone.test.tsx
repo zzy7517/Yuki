@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/composer-tone.tsx";
@@ -34,7 +35,7 @@ test("desktop with right sidebar closed shows agent switcher, speed, current-age
   expect(app.shows("id:composer-status-bar")).toBe(true);
   expect(app.shows("id:participant-ada")).toBe(false);
   expect(app.texts()).not.toContain("聊天累计");
-  const openBox = app.layout(composer)!;
+  const openBox = expectPresent(app.layout(composer));
   expect(openBox.x + openBox.width).toBeLessThanOrEqual(1280);
 
   await app.press("label:收起面板");
@@ -215,10 +216,10 @@ test("narrow phone viewport folds secondary cache and cost details and keeps all
     expect(app.shows("id:composer-metric-context")).toBe(true);
     expect(app.shows("id:composer-metric-context >> text:64%")).toBe(false);
 
-    const actionsBox = app.layout("id:composer-actions")!;
-    const statusBox = app.layout("id:composer-status-bar")!;
-    const switchBox = app.layout("id:composer-agent-picker")!;
-    const sendBox = app.layout(`${composer} >> label:发送`)!;
+    const actionsBox = expectPresent(app.layout("id:composer-actions"));
+    const statusBox = expectPresent(app.layout("id:composer-status-bar"));
+    const switchBox = expectPresent(app.layout("id:composer-agent-picker"));
+    const sendBox = expectPresent(app.layout(`${composer} >> label:发送`));
     for (const box of [actionsBox, statusBox, switchBox, sendBox]) {
       expect(box.x).toBeGreaterThanOrEqual(0);
       expect(box.x + box.width).toBeLessThanOrEqual(390);
@@ -255,7 +256,7 @@ test("slash commands, IME composition guard, and multi-line drafts continue work
   await app.type(input, "第二行");
   await app.keyboard.press("enter");
   await app.waitUntil(() =>
-    app.texts().join("\n").includes('"text":"第一行中文\\n第二行"'),
+    app.texts().join("\n").includes(String.raw`"text":"第一行中文\n第二行"`),
   );
 });
 
@@ -404,7 +405,7 @@ test("touch toggles the same usage tray and switching chats clears it", async ()
   await app.waitFor(meter);
   await app.press(meter);
   await app.waitFor(tray);
-  const box = app.layout(tray)!;
+  const box = expectPresent(app.layout(tray));
   expect(box.x).toBeGreaterThanOrEqual(0);
   expect(box.x + box.width).toBeLessThanOrEqual(390);
   await app.press(meter);

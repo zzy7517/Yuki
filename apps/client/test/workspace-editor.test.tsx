@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 // A file in the workspace panel's editor, nsh's `Editor` (docs/workspace/README.md): read-only
@@ -24,7 +25,7 @@ const appLine = (at: number) =>
   `export const value${at} = ${at} * 2; // line ${at}`;
 const appLines = 240;
 const appText = () =>
-  Array.from({ length: appLines }, (_, at) => appLine(at)).join("\n") + "\n";
+  `${Array.from({ length: appLines }, (_, at) => appLine(at)).join("\n")}\n`;
 
 const openAt = (width = 1000, height = 800, pane = 0) =>
   open(fixture, {
@@ -56,14 +57,19 @@ async function focusEditor(app: App) {
 /** Whether a line of the open file is drawn in the editor's viewport. */
 function inView(app: App, line: string) {
   const row = app.layout(`text:${line}`);
-  if (!row) return false;
-  const box = app.layout(file)!;
+  if (!row) {
+    return false;
+  }
+  const box = expectPresent(app.layout(file));
   return row.y >= box.y - 1 && row.y + row.height <= box.y + box.height + 1;
 }
 
 /** A line's top edge, from the top of the editor's viewport. */
 function fromTop(app: App, line: string) {
-  return app.layout(`text:${line}`)!.y - app.layout(file)!.y;
+  return (
+    expectPresent(app.layout(`text:${line}`)).y -
+    expectPresent(app.layout(file)).y
+  );
 }
 
 test("a file the host will not write shows with its line numbers, and nothing changes it", async () => {
@@ -82,7 +88,9 @@ test("a file the host will not write shows with its line numbers, and nothing ch
   expect(app.shows(`${panel} >> label:Save`)).toBe(false);
   // Typing, keys, pasting and undo leave the file as it is on disk.
   await focusEditor(app);
-  for (const key of "typed") await app.keyboard.press(key);
+  for (const key of "typed") {
+    await app.keyboard.press(key);
+  }
   await app.keyboard.press("enter");
   await app.keyboard.press("backspace");
   await expect(app.paste(file, { text: "pasted" })).rejects.toThrow(
@@ -106,7 +114,9 @@ test("a file a chat cited is a preview until the reader presses Edit, and then t
   expect(app.value(file)).toBe(appText());
   // Writable on disk, but a preview: nothing typed goes in, and nothing is unsaved.
   await focusEditor(app);
-  for (const key of "notyet") await app.keyboard.press(key);
+  for (const key of "notyet") {
+    await app.keyboard.press(key);
+  }
   await app.keyboard.press("enter");
   expect(app.value(file)).toBe(appText());
   expect(app.texts()).not.toContain("Unsaved");
@@ -116,7 +126,7 @@ test("a file a chat cited is a preview until the reader presses Edit, and then t
   await app.waitFor(contents);
   expect(app.value(contents)).toBe(appText());
   await app.type(contents, "now ");
-  expect(app.value(contents)).toBe("now " + appText());
+  expect(app.value(contents)).toBe(`now ${appText()}`);
   await app.waitFor("text:Unsaved");
 });
 
@@ -130,25 +140,25 @@ test("editing marks the file unsaved; Save and Mod+S send the whole text, and th
   // The caret is at the top of the file: that is where the first words go.
   await app.type(contents, "draft ");
   await app.waitFor("text:Unsaved");
-  expect(app.value(contents)).toBe("draft " + notes);
+  expect(app.value(contents)).toBe(`draft ${notes}`);
   await app.press(`${panel} >> label:Save`);
   await app.waitUntil(() => sent(app).includes("saved src/notes.md"));
   // The whole text as it was typed, with no line break at its end: the file had none.
   expect(sent(app)).toContain(
-    `saved src/notes.md ${JSON.stringify("draft " + notes)}`,
+    `saved src/notes.md ${JSON.stringify(`draft ${notes}`)}`,
   );
   await app.waitUntil(() => !app.shows("text:Unsaved"));
-  expect(app.value(contents)).toBe("draft " + notes);
+  expect(app.value(contents)).toBe(`draft ${notes}`);
   // Saving did not move the caret: the next words go where the last ones did.
   await app.type(contents, "more");
-  await app.waitUntil(() => app.value(contents) === "draft more" + notes);
+  await app.waitUntil(() => app.value(contents) === `draft more${notes}`);
   // The keyboard saves too, with the editor's own keys about (undo, select all). The Save
   // button names that key, as the web on a PC writes it.
   expect(app.shows("text:Ctrl+S")).toBe(true);
   await app.keyboard.press("mod+s");
   await app.waitUntil(() =>
     sent(app).includes(
-      `saved src/notes.md ${JSON.stringify("draft more" + notes)}`,
+      `saved src/notes.md ${JSON.stringify(`draft more${notes}`)}`,
     ),
   );
   // Undo takes back an edit that was saved as one that was not: the file is unsaved again.
@@ -157,7 +167,7 @@ test("editing marks the file unsaved; Save and Mod+S send the whole text, and th
   await app.waitUntil(() => sent(app).includes('"draft more and more'));
   await app.keyboard.press("mod+z");
   await app.waitFor("text:Unsaved");
-  expect(app.value(contents)).toBe("draft more" + notes);
+  expect(app.value(contents)).toBe(`draft more${notes}`);
 });
 
 test("a cited line opens in view, and another citation of the open file moves there", async () => {
@@ -189,7 +199,7 @@ test("pressing Edit keeps the reader where the preview had them", async () => {
   expect(fromTop(app, appLine(199))).toBe(cited);
   expect(fromTop(app, appLine(190))).toBe(first);
   await app.type(contents, "X");
-  expect(app.value(contents)).toContain("X" + appLine(199));
+  expect(app.value(contents)).toContain(`X${appLine(199)}`);
 });
 
 test("each file keeps its own draft, and undo does not reach into another file's", async () => {
@@ -217,7 +227,7 @@ test("each file keeps its own draft, and undo does not reach into another file's
   await app.press("id:workspace-back");
   await app.press("label:Unsaved · src/notes.md");
   await app.waitFor(contents);
-  expect(app.value(contents)).toBe("notes draft " + notes);
+  expect(app.value(contents)).toBe(`notes draft ${notes}`);
 });
 
 test("a refused save keeps the draft beside the disk's version, and reloading gives the draft up for good", async () => {
@@ -231,12 +241,12 @@ test("a refused save keeps the draft beside the disk's version, and reloading gi
   await app.press(`${panel} >> label:Save`);
   await app.waitFor("text:Draft kept. The file changed on disk.");
   expect(sent(app)).toContain("refused src/notes.md");
-  expect(app.value(contents)).toBe("mine" + notes);
+  expect(app.value(contents)).toBe(`mine${notes}`);
   expect(app.texts()).toContain("Unsaved");
   await app.press("label:Compare with disk");
   await app.waitFor("text:- changed by the agent");
   // The draft is still the editor's, above the disk's copy.
-  expect(app.value(contents)).toBe("mine" + notes);
+  expect(app.value(contents)).toBe(`mine${notes}`);
   expect(app.texts()).toContain("On disk");
   // Reload: the reader gives the draft up, saying so.
   await app.press(`${panel} >> label:Reload`);
@@ -256,7 +266,7 @@ test("a refused save keeps the draft beside the disk's version, and reloading gi
   await app.type(contents, "again");
   await app.keyboard.press("mod+s");
   await app.waitUntil(() =>
-    sent(app).includes(`saved src/notes.md ${JSON.stringify("again" + disk)}`),
+    sent(app).includes(`saved src/notes.md ${JSON.stringify(`again${disk}`)}`),
   );
 });
 
@@ -288,8 +298,8 @@ test("a file ends at the bottom of the editor: its last line is the last row, wi
   await app.keyboard.press("ctrl+end");
   const last = appLine(appLines - 1);
   await app.waitUntil(() => inView(app, last));
-  const box = app.layout(file)!;
-  const row = app.layout(`text:${last}`)!;
+  const box = expectPresent(app.layout(file));
+  const row = expectPresent(app.layout(`text:${last}`));
   // One row under the file's last line of words: its empty last line, after its final line
   // break. The editor's own way leaves a blank row more, and lets the reader scroll on into
   // a whole screen of nothing, a short file clean out of the panel.
@@ -348,7 +358,7 @@ test("with the editor's focus, Enter is a newline in the file and not a card's a
   await focusEditor(app);
   await app.keyboard.press("enter");
   // A newline in the file, and the Enter a card would have taken is not taken.
-  await app.waitUntil(() => app.value(contents) === "\n" + notes);
+  await app.waitUntil(() => app.value(contents) === `\n${notes}`);
   expect(sent(app)).not.toContain("enter taken");
   // Somewhere else on the page, the same key is the card's.
   await app.press("id:workspace-back");
@@ -361,8 +371,8 @@ test("the editor fills the panel and stays inside it, on a phone and beside a ch
   // A phone: the panel is the page.
   const phone = await openAt(390, 844);
   await openFile(phone, "src/app.ts");
-  const page = phone.layout(panel)!;
-  const small = phone.layout(file)!;
+  const page = expectPresent(phone.layout(panel));
+  const small = expectPresent(phone.layout(file));
   expect(small.x).toBeGreaterThanOrEqual(page.x);
   expect(small.x + small.width).toBeLessThanOrEqual(page.x + page.width);
   expect(small.height).toBeGreaterThan(300);
@@ -372,8 +382,8 @@ test("the editor fills the panel and stays inside it, on a phone and beside a ch
   // A desktop: the panel is a pane 400 points wide at the right of the chat.
   const desktop = await openAt(1440, 900, 400);
   await openFile(desktop, "src/app.ts");
-  const pane = desktop.layout(panel)!;
-  const wide = desktop.layout(file)!;
+  const pane = expectPresent(desktop.layout(panel));
+  const wide = expectPresent(desktop.layout(file));
   expect(pane.width).toBe(400);
   expect(wide.x).toBe(pane.x);
   expect(wide.x + wide.width).toBe(pane.x + pane.width);

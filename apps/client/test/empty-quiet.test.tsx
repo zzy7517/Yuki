@@ -1,5 +1,6 @@
+import { light } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
-import { light } from "../src/components/theme";
 
 // The empty state's look (DESIGN §10, §13), the only one since 2026-12-02: a page is grey text in
 // the regular weight with one button under it; a card and a row are a quiet card with a hairline;
@@ -24,7 +25,7 @@ type App = Awaited<ReturnType<typeof page>>;
 const box = (app: App, selector: string): Box => {
   const found = app.layout(selector);
   expect(found).not.toBeNull();
-  return found!;
+  return expectPresent(found);
 };
 
 test("a page is grey text in the regular weight, with no art and one button", async () => {
@@ -64,7 +65,9 @@ test("a card and a row are quiet cards with a hairline, their one button at the 
       `id:${which} >> text:${which === "card" ? "No sources yet" : "No hosts yet"}`,
     );
     expect(first.x - card.x).toBe(13);
-    if (which === "row") expect(card.height).toBe(54);
+    if (which === "row") {
+      expect(card.height).toBe(54);
+    }
     expect(app.count(`id:${which} >> label:Second way out`)).toBe(0);
     // A ghost button: no background of its own, and it does not take the primary's.
     expect(

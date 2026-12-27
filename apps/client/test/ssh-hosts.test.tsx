@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { forgetKeyCommand } from "../src/pages/settings/ssh/forget-key";
 import { FIXED_SSH_NOW } from "./fixtures/ssh-fake";
@@ -59,7 +60,9 @@ async function pane(
 
 /** The row's menu, open alone: one open already is dismissed first. */
 async function menu(app: App, name: string) {
-  if (await app.shows("label:Edit…")) await app.keyboard.press("escape");
+  if (app.shows("label:Edit…")) {
+    await app.keyboard.press("escape");
+  }
   await app.waitUntil(() => !app.shows("label:Edit…"));
   await app.press(`label:Actions for ${name}`);
   await app.waitFor("label:Edit…");
@@ -164,8 +167,9 @@ test("each host is listed in its group with how it is reached, its key, and how 
     "The host did not accept a key: the user name may be wrong, the key may not be allowed there, or it is not loaded in the ssh agent.",
     "Check the user name and the key; load an encrypted key with ssh-add, then try again.",
     "Free up space on the host, then connect again.",
-  ])
+  ]) {
     expect(shown).toContain(text);
+  }
   // The order: the config's two, then the six added by hand.
   const order = [
     "lab",
@@ -179,7 +183,9 @@ test("each host is listed in its group with how it is reached, its key, and how 
     "box",
   ].map((name) => shown.indexOf(`\n${name}\n`));
   expect(
-    order.every((at, at2) => at >= 0 && (at2 === 0 || at > order[at2 - 1]!)),
+    order.every(
+      (at, at2) => at >= 0 && (at2 === 0 || at > expectPresent(order[at2 - 1])),
+    ),
   ).toBe(true);
   // The whole identity path is not the list's to show, only the file's name.
   expect(texts).not.toContain("/home/dev/.ssh/id_lab");
@@ -191,8 +197,9 @@ test("each host is listed in its group with how it is reached, its key, and how 
   expect(app.shows("label:Retry")).toBe(true);
   expect(app.enabled("label:Connecting >> nth=0")).toBe(false);
   // Each row has its actions; other ways of adding a machine are not this page's.
-  for (const name of ["lab", "box", "broken"])
+  for (const name of ["lab", "box", "broken"]) {
     expect(app.shows(`label:Actions for ${name}`)).toBe(true);
+  }
   expect(app.shows("label:Add machine")).toBe(false);
 });
 
@@ -289,11 +296,11 @@ test("a connection that comes up at once never says it is being brought up; the 
   await app.press(connect);
   await app.waitUntil(() => count(app, "sshHosts.connect") === 1);
   // From the press: nothing more to press, and nothing new said.
-  await app.clock!.runFor(20);
+  await expectPresent(app.clock).runFor(20);
   expect(app.enabled(connect)).toBe(false);
   expect(times(app, "Connecting…")).toBe(1);
   // Up within the moment: the row goes from not connected to connected, saying nothing between.
-  await app.clock!.runFor(100);
+  await expectPresent(app.clock).runFor(100);
   expect(times(app, "Connected")).toBe(2);
   expect(times(app, "Connecting…")).toBe(1);
   expect(app.texts().some((text) => text.startsWith("Checking box"))).toBe(
@@ -320,11 +327,11 @@ test("a connection that lasts is said to be only once it has lasted a moment; un
   await app.press(again);
   await app.waitUntil(() => count(app, "sshHosts.connect") === 1);
   // From the press: nothing more to press, and nothing new said.
-  await app.clock!.runFor(20);
+  await expectPresent(app.clock).runFor(20);
   expect(app.enabled(again)).toBe(false);
   expect(said("Auth failed")).toBe(true);
   expect(said("Connecting…")).toBe(false);
-  await app.clock!.runFor(250);
+  await expectPresent(app.clock).runFor(250);
   expect(said("Auth failed")).toBe(true);
   expect(said("Connecting…")).toBe(false);
   expect(app.texts().some((text) => text.startsWith("Checking nas"))).toBe(
@@ -332,7 +339,7 @@ test("a connection that lasts is said to be only once it has lasted a moment; un
   );
   // Once it has lasted a moment: what is being done, as the SSH hosts page says it, and the
   // button says so too; the failure is not said meanwhile.
-  await app.clock!.runFor(100);
+  await expectPresent(app.clock).runFor(100);
   expect(said("Connecting…")).toBe(true);
   expect(app.shows("id:ssh-host-action-s-nas >> label:Connecting")).toBe(true);
   expect(app.enabled("id:ssh-host-action-s-nas >> label:Connecting")).toBe(
@@ -343,7 +350,7 @@ test("a connection that lasts is said to be only once it has lasted a moment; un
   );
   expect(said("Auth failed")).toBe(false);
   // Refused as before: said as soon as the host says it, and the way to try again is back.
-  await app.clock!.runFor(1300);
+  await expectPresent(app.clock).runFor(1300);
   expect(said("Auth failed")).toBe(true);
   expect(said("Connecting…")).toBe(false);
   expect(app.enabled(again)).toBe(true);
@@ -358,13 +365,13 @@ test("a test is said to be under way only once it has lasted a moment; the menu 
   await settled(app, "label:Test connection");
   await app.press("label:Test connection");
   await app.waitUntil(() => count(app, "sshHosts.test") === 1);
-  await app.clock!.runFor(20);
+  await expectPresent(app.clock).runFor(20);
   expect(app.enabled("label:Actions for box")).toBe(false);
   expect(app.shows("text:Testing…")).toBe(false);
-  await app.clock!.runFor(350);
+  await expectPresent(app.clock).runFor(350);
   expect(app.shows("text:Testing…")).toBe(true);
   expect(app.enabled("label:Actions for box")).toBe(false);
-  await app.clock!.runFor(1200);
+  await expectPresent(app.clock).runFor(1200);
   expect(app.shows("text:Testing…")).toBe(false);
   expect(app.enabled("label:Actions for box")).toBe(true);
 });
@@ -447,7 +454,7 @@ test("Details show what the program on the computer said of itself, without a du
   await app.waitFor("text:lab: details");
   await settled(app, "text:9f2c71e");
   // The dialog stays compact and centred.
-  expect(app.layout("text:lab: details")!.y).toBeGreaterThan(200);
+  expect(expectPresent(app.layout("text:lab: details")).y).toBeGreaterThan(200);
   const shown = app.texts().join("\n");
   for (const text of [
     "Program",
@@ -456,8 +463,9 @@ test("Details show what the program on the computer said of itself, without a du
     "Linux · x64 · glibc",
     "Linux",
     "/home/lab",
-  ])
+  ]) {
     expect(shown).toContain(text);
+  }
   // Host logs moved to Settings › Logs and remote sessions are removed from SSH Details.
   expect(shown).not.toContain("program 9f2c71e started (pid 4821)");
   expect(app.shows("label:Copy log")).toBe(false);
@@ -506,8 +514,8 @@ test("SSH details stay compact without LayerFS or logs and keep Machines fixed o
   expect(app.shows("id:rust-accel-panel-m-lab")).toBe(false);
   expect(count(app, "sshHosts.sessions")).toBe(0);
   expect(count(app, "layerfs.status")).toBe(0);
-  const behind = app.layout(background)!.y;
-  const header = app.layout(title)!.y;
+  const behind = expectPresent(app.layout(background)).y;
+  const header = expectPresent(app.layout(title)).y;
 
   await app.wheel("text:Home", { x: 0, y: 1200 });
   expect(app.layout(last)?.clipped).toBe(false);
@@ -528,8 +536,9 @@ test("Details omit remote sessions, LayerFS, and Rust acceleration panels even w
     "Linux · x64 · glibc",
     "Linux",
     "/home/lab",
-  ])
+  ]) {
     expect(shown).toContain(text);
+  }
   expect(app.shows("id:layerfs-m-lab")).toBe(false);
   expect(app.shows("id:rust-accel-panel-m-lab")).toBe(false);
   expect(app.shows("text:LayerFS workspaces")).toBe(false);
@@ -1099,16 +1108,18 @@ test("in Chinese", async () => {
     "认证失败",
     "连接失败",
     "出错",
-  ])
+  ]) {
     expect(shown).toContain(text);
+  }
   expect(app.shows("label:断开")).toBe(true);
   expect(app.shows("label:重新连接")).toBe(true);
   expect(app.shows("label:重试")).toBe(true);
   expect(app.shows("label:连接")).toBe(true);
   await app.press("label:box 的操作");
   await app.waitFor("label:测试连接");
-  for (const text of ["编辑…", "详情…", "移除…"])
+  for (const text of ["编辑…", "详情…", "移除…"]) {
     expect(app.texts()).toContain(text);
+  }
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("label:移除…"));
 

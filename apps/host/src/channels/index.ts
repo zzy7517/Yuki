@@ -3,11 +3,11 @@
  * Reading them is the service (`service.ts`), not an action.
  */
 import type { PairRequest } from "@yuki/client-contracts";
+import type { ConversationRecord } from "../conversations/store";
 import type { Engine } from "../conversations/engine";
-import type { ConversationRecord, MessageRecord } from "../conversations/store";
-import type { Store } from "../store";
-import type { Wire } from "../pipe/wire-service";
-import { type Args, op, publish } from "../wire";
+import type { Store } from "@yuki/host-core/store";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
+import { type Args, op, publish } from "@yuki/host-core/wire";
 import type { OutboundFile } from "./outbound";
 import { ChannelService } from "./service";
 import { ChannelsStore } from "./store";
@@ -56,7 +56,9 @@ export function registerChannels(deps: {
       conversation: (id) => deps.engine.conversations.get(id),
     },
     warn: deps.warn,
-    changed: () => deps.wire.pushNow("channels"),
+    changed: (): void => {
+      deps.wire.pushNow("channels");
+    },
     ...(deps.files === undefined ? {} : { files: deps.files }),
   });
   const offs = [
@@ -111,8 +113,9 @@ export function registerChannels(deps: {
     }),
     op(deps.wire, "channels", "setEnabled", (args) => {
       const enabled = args.optionalBoolean("enabled");
-      if (enabled === undefined)
+      if (enabled === undefined) {
         throw new Error("channels.setEnabled needs enabled");
+      }
       return {
         channel: channels.setEnabled(args.string("channelId"), enabled),
       };
@@ -120,15 +123,15 @@ export function registerChannels(deps: {
   ];
   channels.start();
   return {
-    stop: () => channels.stop(),
-    deliver: (reply: MessageRecord, conversation: ConversationRecord) =>
-      channels.deliver(reply, conversation),
-    working: (reply: MessageRecord, conversation: ConversationRecord) =>
-      channels.working(reply, conversation),
-    done: (reply: MessageRecord) => channels.done(reply),
-    dispose: () => {
+    stop: channels.stop.bind(channels),
+    deliver: channels.deliver.bind(channels),
+    working: channels.working.bind(channels),
+    done: channels.done.bind(channels),
+    dispose: (): void => {
       channels.stop();
-      for (const off of offs.reverse()) off();
+      for (const off of offs.toReversed()) {
+        off();
+      }
     },
   };
 }

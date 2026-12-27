@@ -1,8 +1,3 @@
-import type {
-  ConversationWorkspaceTask,
-  MemberView,
-} from "@yuki/client-contracts";
-import { signal, View } from "nsh";
 import {
   ActionItem,
   ActionMenu,
@@ -12,8 +7,16 @@ import {
   Modal,
   Selectable,
   SmoothScroll,
-} from "../../components";
-import { control, icon, space } from "../../components/tokens";
+  control,
+  icon,
+  space,
+} from "../../ui";
+import type {
+  ConversationWorkspaceTask,
+  MemberView,
+} from "@yuki/client-contracts";
+import { signal, View, type JSX } from "nsh";
+
 import { localizedText as t, uiText } from "../../i18n";
 import { openChat } from "../../services/chat-opener";
 import { registerConversationDraft } from "../../services/conversation-drafts";
@@ -32,9 +35,11 @@ type Action =
     }
   | { kind: "exportVoyage" };
 
-function title(action: Action["kind"]) {
+function title(action: Action["kind"]): string {
   return uiText(action === "fork" ? "branchChat" : action);
 }
+
+const label = (): string => t("Chat actions", "对话操作");
 
 /** Commands that act on one member, even when opened from the whole chat. */
 export function SessionMenu(props: {
@@ -42,11 +47,15 @@ export function SessionMenu(props: {
   members: MemberView[];
   phone: boolean;
   disabled?: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   const selected = signal<string>();
-  const label = () => t("Chat actions", "对话操作");
-  const targets = () => props.members.filter((m) => !!m.sessionId);
+  type SessionMember = MemberView & { sessionId: string };
+  const targets = (): SessionMember[] =>
+    props.members.filter(
+      (member): member is SessionMember =>
+        typeof member.sessionId === "string" && member.sessionId !== "",
+    );
   return (
     <>
       <ActionMenu
@@ -60,7 +69,7 @@ export function SessionMenu(props: {
           paddingHorizontal: 0,
         }}
       >
-        <Each of={targets()} key={(entry) => entry.sessionId!}>
+        <Each of={targets()} key={(entry) => entry.sessionId}>
           {(member) => (
             <ActionItem
               label={title(props.kind)}
@@ -69,14 +78,17 @@ export function SessionMenu(props: {
                   ? (host.agent(member().agentId)?.name ?? member().agentId)
                   : undefined
               }
-              onSelect={() => selected.set(member().sessionId!)}
+              onSelect={() => {
+                selected.set(member().sessionId);
+              }}
             />
           )}
         </Each>
       </ActionMenu>
       <If
         when={
-          selected() && targets().some((m) => m.sessionId === selected())
+          (selected() ?? "") !== "" &&
+          targets().some((m) => m.sessionId === selected())
             ? selected()
             : undefined
         }
@@ -86,7 +98,9 @@ export function SessionMenu(props: {
             action={{ kind: props.kind }}
             session={session()}
             phone={props.phone}
-            onClose={() => selected.set(undefined)}
+            onClose={() => {
+              selected.set(undefined);
+            }}
           />
         )}
       </If>
@@ -102,7 +116,7 @@ export function ForkReply(props: {
   agentId?: string | null | undefined;
   phone: boolean;
   busy: boolean;
-}) {
+}): JSX.Element {
   const open = signal(false);
   return (
     <>
@@ -116,7 +130,9 @@ export function ForkReply(props: {
         iconSize={icon.sm}
         labelTone="muted"
         disabled={props.busy}
-        onPress={() => open.set(true)}
+        onPress={() => {
+          open.set(true);
+        }}
       />
       <If when={open()}>
         <SessionDialog
@@ -129,7 +145,9 @@ export function ForkReply(props: {
           }}
           session={props.session}
           phone={props.phone}
-          onClose={() => open.set(false)}
+          onClose={() => {
+            open.set(false);
+          }}
         />
       </If>
     </>
@@ -141,7 +159,7 @@ function SessionDialog(props: {
   session: string;
   phone: boolean;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const session = props.session;
   const action = props.action;
@@ -153,9 +171,11 @@ function SessionDialog(props: {
   const working = signal(false);
   const answer = signal("");
   const error = signal("");
-  const locked = () => working() || (!exporting && !value().trim());
-  async function submit() {
-    if (locked()) return;
+  const locked = (): boolean => working() || (!exporting && !value().trim());
+  async function submit(): Promise<void> {
+    if (locked()) {
+      return;
+    }
     working.set(true);
     error.set("");
     try {
@@ -165,16 +185,19 @@ function SessionDialog(props: {
           "sessions",
           "fork",
           { session, name: value().trim(), messageId: action.messageId },
-          { timeoutMs: 240000 },
+          { timeoutMs: 240_000 },
         );
         const wt = action.workspaceTask;
-        if (result.draft && origin) {
+        if (result.draft && origin !== undefined && origin !== "") {
           const task = wt
             ? host.tasks().find((one) => one.id === wt.taskId)
             : undefined;
-          const project = task?.projectId
-            ? host.projects().find((one) => one.id === task.projectId)
-            : undefined;
+          const project =
+            task?.projectId !== undefined &&
+            task.projectId !== null &&
+            task.projectId !== ""
+              ? host.projects().find((one) => one.id === task.projectId)
+              : undefined;
           registerConversationDraft(origin, {
             id: result.conversationId,
             workspaceTask: wt
@@ -189,9 +212,12 @@ function SessionDialog(props: {
         }
         if (wt) {
           const task = host.tasks().find((one) => one.id === wt.taskId);
-          const project = task?.projectId
-            ? host.projects().find((one) => one.id === task.projectId)
-            : undefined;
+          const project =
+            task?.projectId !== undefined &&
+            task.projectId !== null &&
+            task.projectId !== ""
+              ? host.projects().find((one) => one.id === task.projectId)
+              : undefined;
           taskTabs(host, wt.taskId).openSession({
             conversationId: result.conversationId,
             taskId: wt.taskId,
@@ -215,12 +241,12 @@ function SessionDialog(props: {
           "sessions",
           "exportVoyage",
           { session, confirmed: true },
-          { timeoutMs: 120000 },
+          { timeoutMs: 120_000 },
         );
         answer.set(
-          uiText("voyageSaved", { count: String(result.count) }) +
-            "\n" +
-            result.path,
+          `${uiText("voyageSaved", { count: String(result.count) })}\n${
+            result.path
+          }`,
         );
       }
     } catch (cause) {

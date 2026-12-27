@@ -29,21 +29,20 @@ import {
  * in it (the host starts it with a clean environment, and the login shell is asked from there),
  * so no CLI inherits that session's variables.
  */
-import type {
-  IsolatedProfileRuntime,
-  MachinePlaceOp,
-  MachinePlaceReply,
-  NestedScan,
-  RustHostProbe,
-} from "@yuki/client-contracts";
 import {
+  type IsolatedProfileRuntime,
+  type MachinePlaceOp,
+  type MachinePlaceReply,
+  type NestedScan,
+  type RustHostProbe,
   isIsolatedProfileRuntime,
   isSubscriptionSource,
 } from "@yuki/client-contracts";
+
 import { Places } from "@yuki/places";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { directory } from "./rpc";
+import { availableInstallation, directory } from "./rpc";
 import type { WorktreeDeps } from "./worktree-rpc";
 import {
   type AvailableInstallation,
@@ -253,7 +252,10 @@ export interface ServiceOptions {
 export async function makeServices(options: ServiceOptions): Promise<Services> {
   const { paths, login } = options;
   const warn =
-    options.warn ?? ((message: string) => console.warn(`[remote] ${message}`));
+    options.warn ??
+    ((message: string): void => {
+      console.warn(`[remote] ${message}`);
+    });
   // Combine base environment and login-shell overlay into an explicit snapshot without mutating process.env.
   const daemonEnv: NodeJS.ProcessEnv = {
     ...(options.env ?? process.env),
@@ -265,10 +267,11 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     try {
       return await run();
     } catch (error) {
-      if (error instanceof RustAccelerationError)
+      if (error instanceof RustAccelerationError) {
         throw new Refused(ErrorCode.runtime_error, error.message, {
           code: error.code,
         });
+      }
       throw error;
     }
   }
@@ -339,21 +342,24 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
         env: gitEnvironment(),
         limitMs: WORKTREE_MS,
       });
-      if (run.missing)
+      if (run.missing) {
         return { ok: false, why: "missing", said: "git could not be run" };
-      if (run.timedOut)
+      }
+      if (run.timedOut) {
         return {
           ok: false,
           why: "timeout",
           said: `git ${args.join(" ")} in ${cwd} did not answer in ${WORKTREE_MS} ms`,
         };
-      if (run.tooMuch)
+      }
+      if (run.tooMuch) {
         return {
           ok: false,
           why: "refused",
           said: `git ${args.join(" ")} in ${cwd} exceeded output limit`,
         };
-      if (run.code !== 0)
+      }
+      if (run.code !== 0) {
         return {
           ok: false,
           why: "refused",
@@ -362,6 +368,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
             run.stderr.trim() ||
             `git ${args.join(" ")} in ${cwd} answered ${run.code}`,
         };
+      }
       return { ok: true, stdout: run.stdout };
     },
   };
@@ -369,13 +376,14 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     const runtime = registry.get(
       typeof runtimeId === "string" ? runtimeId : "",
     );
-    if (runtime === undefined)
+    if (runtime === undefined) {
       throw new Refused(
         ErrorCode.unknown_runtime,
         offer.withheld.get(String(runtimeId))?.say ??
           `no runtime ${String(runtimeId)} on this machine`,
         { runtimes: registry.list().map((each) => each.id) },
       );
+    }
     return runtime;
   };
 
@@ -386,8 +394,9 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     cwd: unknown,
   ) => {
     const runtime = runtimeOf(runtimeId);
-    if (installation === null || typeof installation !== "object")
+    if (installation === null || typeof installation !== "object") {
       throw badRequest(`${kind} needs the installation`);
+    }
     const where = typeof cwd === "string" && cwd !== "" ? cwd : undefined;
     return {
       runtime,
@@ -411,19 +420,23 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
         maxStdout: opts?.maxStdout ?? GIT_STDOUT,
         maxStderr: GIT_STDERR,
       });
-      if (run.tooMuch)
+      if (run.tooMuch) {
         return {
           ok: false,
           stdout: "",
           said: `${what}: Git output exceeds the remote limit`,
         };
-      if (run.missing)
+      }
+      if (run.missing) {
         return {
           ok: false,
           stdout: "",
           said: `${what}: git is not installed on the host`,
         };
-      if (run.code === 0) return { ok: true, stdout: run.stdout, said: "" };
+      }
+      if (run.code === 0) {
+        return { ok: true, stdout: run.stdout, said: "" };
+      }
       const said = run.stderr.trim();
       return {
         ok: false,
@@ -449,17 +462,19 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
       try {
         // A project's files, walked here as the host walks its own (`project-files.ts`): an op of
         // the host's own over `places.serve`, which `@yuki/places` has not.
-        if (op.op === "workspace")
+        if (op.op === "workspace") {
           return { ok: true, value: await workspaceFile(op) };
+        }
         if (op.op === "files") {
-          if (op.limit !== undefined && !Number.isInteger(op.limit))
+          if (op.limit !== undefined && !Number.isInteger(op.limit)) {
             throw badRequest(
               "files needs a whole number for its limit, or none",
             );
+          }
           return {
             ok: true,
             value: await walkProjectFiles(
-              op.confined ? workspaceFilesFs : nodeProjectFilesFs,
+              op.confined === true ? workspaceFilesFs : nodeProjectFilesFs,
               directory(op.path, "path"),
               op.limit,
             ),
@@ -475,13 +490,16 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     },
     cancelPlace(callId) {
       const controller = running.get(callId);
-      if (controller === undefined) return false;
+      if (controller === undefined) {
+        return false;
+      }
       controller.abort();
       return true;
     },
     async projectWorkspace(projectId, raw) {
-      if (!Array.isArray(raw) || new Set(raw).size < 2)
+      if (!Array.isArray(raw) || new Set(raw).size < 2) {
         throw badRequest("project.workspace requires at least two directories");
+      }
       const directories = raw.map((path) => directory(path, "directory"));
       try {
         return await prepareProjectWorkspace(
@@ -512,8 +530,9 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
       const args = Array.isArray(ask.args)
         ? ask.args.filter((one): one is string => typeof one === "string")
         : [];
-      if (args.length === 0 || args.length !== ask.args.length)
+      if (args.length === 0 || args.length !== ask.args.length) {
         throw badRequest("git.run needs arguments, all strings");
+      }
       const limit =
         ask.limitMs === undefined
           ? GIT_MS
@@ -617,11 +636,12 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     },
     async models(runtimeId, installation) {
       const runtime = runtimeOf(runtimeId);
-      if (runtime.listModels === undefined)
+      if (runtime.listModels === undefined) {
         throw new Refused(
           ErrorCode.unknown_runtime,
           `no models for ${runtime.id}`,
         );
+      }
       return (await runtime.listModels(
         installation as AvailableInstallation,
         {},
@@ -629,7 +649,9 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     },
     admin: async (runtimeId, request, profile) => {
       const runtime = runtimeOf(runtimeId);
-      if (profile === undefined) return admin.run(runtime, request);
+      if (profile === undefined) {
+        return admin.run(runtime, request);
+      }
       const iso = parseProfileTarget(runtimeId, profile.id);
       const action =
         typeof request === "object" && request !== null && "action" in request
@@ -663,19 +685,22 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
       const iso = parseProfileTarget(runtimeId, profileId);
       await admin.cancelProfile(iso, profileId);
       const runtimeImpl = registry.get(iso);
-      return await profiles
+      return profiles
         .remove(iso, profileId, {
           ...(runtimeImpl === undefined ? {} : { runtimeImpl }),
           ...(force === true ? { force: true } : {}),
         })
         .catch(wrapProfileError);
     },
-    closeAdmin: () => admin.dispose(),
+    closeAdmin: () => {
+      admin.dispose();
+    },
     evictKeptDeps: (now) => depsTidy.evict(now),
     magpieCards,
     accountUsage: async (runtimeId, timeoutMs, profile) => {
-      if (!isSubscriptionSource(runtimeId))
+      if (!isSubscriptionSource(runtimeId)) {
         throw badRequest("Unknown subscription source");
+      }
       const boundedTimeout =
         typeof timeoutMs === "number" && Number.isFinite(timeoutMs)
           ? Math.max(1, Math.min(30_000, timeoutMs))
@@ -700,13 +725,14 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     },
     async authStatus(runtimeId, installation) {
       const runtime = runtimeOf(runtimeId);
-      if (runtime.authStatus === undefined)
+      if (runtime.authStatus === undefined) {
         throw new Refused(
           ErrorCode.unknown_runtime,
           `no auth status for ${runtime.id}`,
         );
-      return await runtime.authStatus(
-        installation as AvailableInstallation,
+      }
+      return runtime.authStatus(
+        availableInstallation(installation, "authStatus"),
         {},
       );
     },

@@ -40,7 +40,7 @@ describe("shared remote Git safety rules", () => {
       "main*",
       "main?x",
       "main[0]",
-      "main\\x",
+      String.raw`main\x`,
       "main~1",
       "main^2",
       "main branch",

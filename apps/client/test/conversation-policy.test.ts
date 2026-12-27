@@ -231,7 +231,7 @@ test("a stored task report and final answer share one row without losing distinc
   expect(saved(report)).toEqual({ steps: [], answer: report });
   expect(saved(report, "Done.")).toEqual({
     steps: [],
-    answer: report + "\n\nDone.",
+    answer: `${report}\n\nDone.`,
   });
   expect(saved("Tests passed.")).toMatchObject({
     steps: [{ type: "text", text: report }],

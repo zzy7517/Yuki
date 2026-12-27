@@ -1,3 +1,5 @@
+import { expectPresent } from "../../../test/expect-present";
+import { clientHello } from "@yuki/client-wire-proto";
 /*
  * Who may reach the host: the origin check and the token gate (`access.ts`), read as rules with
  * no port, and then over the port a client really opens.
@@ -114,10 +116,12 @@ describe("the origin check", () => {
       "LOCALHOST",
       "[::1]",
       "::1",
-    ])
+    ]) {
       expect(isLoopback(name), name).toBe(true);
-    for (const name of ["0.0.0.0", "192.168.1.8", "example.com", "::"])
+    }
+    for (const name of ["0.0.0.0", "192.168.1.8", "example.com", "::"]) {
       expect(isLoopback(name), name).toBe(false);
+    }
   });
 });
 
@@ -127,7 +131,9 @@ describe("the token gate", () => {
       const access = createAccess({ hostname: "0.0.0.0", dataDir });
       expect(access.tokenFile).toBe(join(dataDir, "access-token"));
       expect(access.token).toEqual(expect.any(String));
-      expect(statSync(access.tokenFile!).mode & 0o777).toBe(0o600);
+      expect(statSync(expectPresent(access.tokenFile)).mode & 0o777).toBe(
+        0o600,
+      );
       expect(ask(access, "/version")?.status).toBe(401);
     });
   });
@@ -139,7 +145,7 @@ describe("the token gate", () => {
         dataDir,
         tokenFile: join(dataDir, "token"),
       });
-      const token = access.token!;
+      const token = expectPresent(access.token);
       // Always answered, token or not: a process manager asks this.
       expect(ask(access, "/up")).toBeUndefined();
       // A browser reads this without the session cookie.
@@ -155,12 +161,12 @@ describe("the token gate", () => {
       ).toBe(401);
       // A browser is let in by opening the token link once: the token is traded for a cookie
       // that holds a hash of it, never the token, and the address is left without it.
-      const page = ask(access, `/some/path?x=1&token=${token}`)!;
+      const page = expectPresent(ask(access, `/some/path?x=1&token=${token}`));
       expect(page.status).toBe(303);
       expect(page.headers.get("location")).toBe("/some/path?x=1");
       const set = page.headers.get("set-cookie") ?? "";
       const cookie = cookieOf(page);
-      expect(cookie).toMatch(/^yuki_session=/);
+      expect(cookie).toMatch(/^yuki_session=/u);
       expect(cookie).not.toContain(token);
       expect(set).toContain("HttpOnly");
       expect(set).toContain("SameSite=Strict");
@@ -185,7 +191,7 @@ describe("the token gate", () => {
       writeFileSync(tokenFile, "short\n");
       expect(() =>
         createAccess({ hostname: "127.0.0.1", dataDir, tokenFile }),
-      ).toThrow(/shorter/);
+      ).toThrow(/shorter/u);
     });
   });
 });
@@ -196,7 +202,10 @@ function open(
   headers: Record<string, string> = {},
 ): Promise<{ frame: { type: string } } | { status: number }> {
   return new Promise((resolve, reject) => {
-    const socket = new WebSocket(url, { headers, handshakeTimeout: 4_000 });
+    const socket = new WebSocket(url, { headers, handshakeTimeout: 4000 });
+    socket.once("open", () => {
+      socket.send(clientHello());
+    });
     socket.once("message", (data) => {
       const frame = JSON.parse(String(data)) as { type: string };
       socket.close();
@@ -225,7 +234,7 @@ describe("the host's port, as a stranger and as someone let in", () => {
     try {
       const { url } = host;
       const ws = `${url.replace("http://", "ws://")}/ws`;
-      const token = host.token!;
+      const token = expectPresent(host.token);
       expect(token).toEqual(expect.any(String));
 
       // Always answered, token or not.
@@ -247,11 +256,13 @@ describe("the host's port, as a stranger and as someone let in", () => {
       const version = await fetch(`${url}/version`, {
         headers: { authorization: `Bearer ${token}` },
       });
-      expect(await version.json()).toEqual({
+      const info: unknown = await version.json();
+      const versionText: unknown = expect.any(String);
+      const checkoutCommit: unknown = expect.stringMatching(/^[0-9a-f]{40}$/u);
+      expect(info).toEqual({
         name: "yuki",
-        version: expect.any(String),
-        // The commit of the checkout this host runs from (the tests run in the working tree).
-        commit: expect.stringMatching(/^[0-9a-f]{40}$/),
+        version: versionText,
+        commit: checkoutCommit,
       });
 
       // A socket with no token is refused before it is opened.

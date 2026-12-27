@@ -20,6 +20,8 @@
   "dependencies": {
     "@botiverse/oar": "0.159.1",
     "@yuki/client-contracts": "*",
+    "@yuki/client-transport": "*",
+    "@yuki/json": "*",
     "@yuki/relay-contract": "*",
     "diff": "^9.0.0",
     "es-module-lexer": "2.3.2",
@@ -29,6 +31,7 @@
   },
   "description": "The Yuki client: one nsh (TSX) app for web, desktop and phone.",
   "devDependencies": {
+    "@yuki/client-wire-proto": "*",
     "@ast-grep/cli": "0.51.3",
     "playwright-core": "1.66.1"
   }

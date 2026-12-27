@@ -126,3 +126,33 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 071  | 2026-12-27 | [项目检出不可用时误判工作树已合入](071-worktree-compared-to-itself.md)                                                | 本地排查          |
 | 072  | 2026-12-27 | [同一会话在重连时重复同步](072-duplicate-session-resync.md)                                                           | 本地排查          |
 | 073  | 2026-12-27 | [回退到调用处后，后台刷新把光标移回旧位置](073-refresh-reset-code-position.md)                                        | 开发验证          |
+| 074  | 2026-12-27 | [点击结果遗漏了页面同步输出的控制台错误](074-click-missed-console-error.md)                                           | PR #425           |
+| 075  | 2026-12-27 | [切换配置目录后 MCP 误认同名条目](075-mcp-config-ownership.md)                                                        | 本地排查          |
+| 076  | 2026-12-27 | [工作区差异转义后超出远端帧上限](076-workspace-diff-frame.md)                                                         | 本地排查          |
+| 077  | 2026-12-27 | [任务汇报回滚后客户端仍收到审核通知](077-task-report-before-commit.md)                                                | 本地排查          |
+| 078  | 2026-12-27 | [工作区检查结束后，已结束的 Worker 还能委派任务](078-delegation-after-probe.md)                                       | 本地排查          |
+| 079  | 2026-12-27 | [先发的附件被后发的文字越过](079-steer-order-and-receipts.md)                                                         | 本地排查          |
+| 080  | 2026-12-27 | [插件停用后旧回调仍能访问资源](080-plugin-lifetime.md)                                                                | 本地排查          |
+| 081  | 2026-12-27 | [断线后误把远端计划当作空闲](081-ssh-schedule-offline-deletion.md)                                                    | 本地排查          |
+| 082  | 2026-12-27 | [并发部署会清掉另一条 SSH 连接的临时文件](082-ssh-deployment-temp-collision.md)                                       | 本地排查          |
+| 083  | 2026-12-27 | [重连前的回放请求会抹掉新连接的会话](083-stale-ssh-session-replay.md)                                                 | 本地排查          |
+| 084  | 2026-12-27 | [旧安装会话验证完成后覆盖新会话](084-layerfs-install-chat.md)                                                         | 本地排查          |
+| 085  | 2026-12-27 | [工作树错误在 SSH 和任务消息之间丢了来源](085-worktree-failure-source.md)                                             | 本地排查          |
+| 086  | 2026-12-27 | [技能预览沿父目录软链接越界](086-skill-preview-directory-link.md)                                                     | 本地排查          |
+| 087  | 2026-12-27 | [Cursor 清理临时目录误删同名前缀的数据](087-cursor-home-ownership.md)                                                 | 本地排查          |
+| 088  | 2026-12-27 | [Cursor 模型旧探测覆盖新结果](088-cursor-model-refresh.md)                                                            | 本地排查          |
+| 089  | 2026-12-27 | [客户端把不完整的下载当作成功](089-incomplete-client-download.md)                                                     | 本地排查          |
+| 090  | 2026-12-27 | [从安装会话返回时丢失来源页](090-install-chat-return.md)                                                              | 本地排查          |
+| 091  | 2026-12-27 | [MCP 连接池漏掉初始化中的服务](091-mcp-backend-lifetime.md)                                                           | 本地排查          |
+| 092  | 2026-12-27 | [MCP 按块读取时误拒绝长度合规的消息](092-mcp-crlf-boundary.md)                                                        | 本地排查          |
+| 093  | 2026-12-27 | [历史日志补扫漏读保存的会话范围](093-memory-log-conversation-scope.md)                                                | 本地排查          |
+| 094  | 2026-12-27 | [第二个守护进程启动时删除了在用日志](094-daemon-startup-ownership.md)                                                 | 本地排查          |
+| 095  | 2026-12-27 | [守护进程发布会话失败后遗留运行时进程](095-daemon-session-publication.md)                                             | 本地排查          |
+| 096  | 2026-12-27 | [升级核验期间新写的草稿未能阻止重启](096-draft-during-upgrade-verification.md)                                        | 本地排查          |
+| 097  | 2026-12-27 | [远端包把 dirname 改成了未定义的变量](097-remote-import-meta.md)                                                      | PR #424           |
+| 098  | 2026-12-27 | [损坏的收件人列表仍使待发消息进入可写草稿](098-malformed-outbox-recipients.md)                                        | PR #424           |
+| 099  | 2026-12-27 | [本地会话代理在主机停止后重新接入，旧代断线时误删目录](099-local-daemon-lifetime.md)                                  | PR #424           |
+| 100  | 2026-12-27 | [本地中继重连时重复监听，停止早于端口释放](100-local-relay-stop.md)                                                   | PR #424           |
+| 101  | 2026-12-28 | [打开应用时更改外观会被旧的存储值覆盖](101-appearance-restore-race.md)                                                | PR #424           |
+| 102  | 2026-12-28 | [插入消息弹窗读取失败后覆盖了原草稿](102-insert-draft-overwrite.md)                                                   | PR #424           |
+| 103  | 2026-12-27 | [技能复制回退误写用户目录](103-skill-copy-conflict.md)                                                                | PR #424           |

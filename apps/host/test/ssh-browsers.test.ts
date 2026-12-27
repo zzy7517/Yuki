@@ -32,8 +32,8 @@ import {
   type Hello,
   type ParamsOf,
   type ReplyOf,
-} from "@yuki/remote/protocol";
-import { createWire } from "../src/pipe/wire-service";
+} from "@yuki/remote-protocol";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
 import {
   attachSshBrowserNodes,
   daemonSupportsBrowser,
@@ -48,7 +48,7 @@ import { fixed } from "../src/ssh/run";
 import { TaskBrowsers } from "../src/tasks/browser";
 import type { BrowserWorkspaceBinding } from "../src/tasks/browser-registry";
 import type { Owner } from "../src/tasks/task-workspace";
-import { Refusal } from "../src/wire";
+import { Refusal } from "@yuki/host-core/wire";
 import {
   remove,
   startDaemon,

@@ -2,6 +2,8 @@
  * Unified free chats, persist-on-first-send drafts, abolished single-chat uniqueness,
  * safe fork matrix, migration 0059, and security isolation boundaries (#247).
  */
+import { sqlText, rowOf, sqlNullableText } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import type { Runtime } from "@botiverse/oar";
 import type {
   ChannelResults,
@@ -74,8 +76,9 @@ describe("migration 0059-unified-free-chats", () => {
   afterEach(async () => {
     await world?.stop();
     world = undefined;
-    for (const dir of dirs.splice(0))
+    for (const dir of dirs.splice(0)) {
       rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("backfills scope and workspace_directory_id, unblocks removeDirectory, re-attaches legacy sessions, preserves messages/attachments, and archives 0-message ghost rows", async () => {
@@ -282,7 +285,7 @@ describe("migration 0059-unified-free-chats", () => {
     await world.follow("archivedConversations");
     const archivedList = () =>
       section<ConversationSummary[]>(
-        world!.client,
+        expectPresent(world).client,
         "archivedConversations",
         "list",
       ) ?? [];
@@ -387,7 +390,7 @@ describe("unified persist-on-first-send drafts", () => {
     await until(
       () =>
         section<ConversationInfo>(
-          world!.client,
+          expectPresent(world).client,
           `conversations.${freeId}`,
           "info",
         )?.stewardId === bob.id,
@@ -472,7 +475,7 @@ describe("unified persist-on-first-send drafts", () => {
         attachments: ["proj-up-1"],
       },
     );
-    await world.settled(projId, sent.replies[0]!.id, "done");
+    await world.settled(projId, expectPresent(sent.replies[0]).id, "done");
     expect(sent.replies[0]?.agentId).toBe(bob.id);
     expect(
       await world.call<ConversationResults["discardDraft"]>(
@@ -482,13 +485,15 @@ describe("unified persist-on-first-send drafts", () => {
       ),
     ).toEqual({ discarded: false });
     expect(
-      world.host.store.get<{ scope: string; steward_id: string }>(
+      world.host.store.readOne(
+        rowOf({ scope: sqlText, steward_id: sqlText }),
         "SELECT scope, steward_id FROM conversation WHERE id = ?",
         projId,
       ),
     ).toEqual({ scope: "project", steward_id: bob.id });
     expect(
-      world.host.store.get<{ id: string }>(
+      world.host.store.readOne(
+        rowOf({ id: sqlText }),
         "SELECT id FROM attachment WHERE id = ? AND conversation_id = ?",
         "proj-up-1",
         projId,
@@ -529,8 +534,9 @@ describe("safe fork matrix and task-workspace security isolation", () => {
   afterEach(async () => {
     await world?.stop();
     world = undefined;
-    for (const dir of dirs.splice(0))
+    for (const dir of dirs.splice(0)) {
       rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("enforces the fork matrix across all conversation types without cross-class escape", async () => {
@@ -573,7 +579,7 @@ describe("safe fork matrix and task-workspace security isolation", () => {
     });
     await world.settled(
       globalLeader.conversationId,
-      doorSend.replies[0]!.id,
+      expectPresent(doorSend.replies[0]).id,
       "done",
     );
     const doorSession = await world.session(
@@ -594,10 +600,10 @@ describe("safe fork matrix and task-workspace security isolation", () => {
         tasks: [{ title: "Fork guard task", assignee: ada.id }],
       },
     );
-    const taskId = tasks[0]!.id;
+    const taskId = expectPresent(tasks[0]).id;
     await until(
       () => {
-        const d = world!.host.product.tasks.board.detail(taskId);
+        const d = expectPresent(world).host.product.tasks.board.detail(taskId);
         return (
           d?.workspace.mode === "worktree" &&
           typeof d.workspace.path === "string" &&
@@ -608,8 +614,8 @@ describe("safe fork matrix and task-workspace security isolation", () => {
       "task worktree and execution run created",
       15_000,
     );
-    const detail = world.host.product.tasks.board.detail(taskId)!;
-    const taskExecSessionId = detail.runs.at(-1)!.sessionId;
+    const detail = expectPresent(world.host.product.tasks.board.detail(taskId));
+    const taskExecSessionId = expectPresent(detail.runs.at(-1)).sessionId;
     await refused(
       world.call("sessions", "fork", {
         session: taskExecSessionId,
@@ -622,18 +628,16 @@ describe("safe fork matrix and task-workspace security isolation", () => {
       `INSERT INTO session (id, agent_id, conversation_id, task_id, purpose, runtime, native_id, cwd, retired, created_at, updated_at)
        VALUES ('s-exec-chat', ?, ?, ?, 'chat', 'claude', 'native-exec', ?, 0, 1, 1)`,
       ada.id,
-      detail.executionConversationId!,
+      expectPresent(detail.executionConversationId),
       taskId,
-      detail.workspace.path!,
+      expectPresent(detail.workspace.path),
     );
-    expect(
-      describeConversation(
-        world.host.product.engine.conversations.require(
-          detail.executionConversationId!,
-        ),
-        { kind: "project" },
-      ).canFork,
-    ).toBe(false);
+    const execution = world.host.product.engine.conversations.require(
+      expectPresent(detail.executionConversationId),
+    );
+    expect(describeConversation(execution, { kind: "project" }).canFork).toBe(
+      false,
+    );
     await refused(
       world.call("sessions", "fork", {
         session: "s-exec-chat",
@@ -669,7 +673,11 @@ describe("safe fork matrix and task-workspace security isolation", () => {
       conversationId: free.conversation.id,
       text: "free origin",
     });
-    await world.settled(free.conversation.id, freeSend.replies[0]!.id, "done");
+    await world.settled(
+      free.conversation.id,
+      expectPresent(freeSend.replies[0]).id,
+      "done",
+    );
     const freeSession = await world.session(
       free.conversation.id,
       free.agent.id,
@@ -699,11 +707,12 @@ describe("safe fork matrix and task-workspace security isolation", () => {
     });
     await world.settled(
       freeFork.conversationId,
-      freeForkSend.replies[0]!.id,
+      expectPresent(freeForkSend.replies[0]).id,
       "done",
     );
     expect(
-      world.host.store.get<{ scope: string; workspace_task_id: string | null }>(
+      world.host.store.readOne(
+        rowOf({ scope: sqlText, workspace_task_id: sqlNullableText }),
         "SELECT scope, workspace_task_id FROM conversation WHERE id = ?",
         freeFork.conversationId,
       ),
@@ -715,7 +724,11 @@ describe("safe fork matrix and task-workspace security isolation", () => {
       conversationId: projChat.id,
       text: "project origin",
     });
-    await world.settled(projChat.id, projSend.replies[0]!.id, "done");
+    await world.settled(
+      projChat.id,
+      expectPresent(projSend.replies[0]).id,
+      "done",
+    );
     const projSession = await world.session(projChat.id, ada.id);
     const projFork = await world.call<{
       conversationId: string;
@@ -737,15 +750,16 @@ describe("safe fork matrix and task-workspace security isolation", () => {
     });
     await world.settled(
       projFork.conversationId,
-      projForkSend.replies[0]!.id,
+      expectPresent(projForkSend.replies[0]).id,
       "done",
     );
     expect(
-      world.host.store.get<{
-        scope: string;
-        project_id: string;
-        direct_agent_id: string;
-      }>(
+      world.host.store.readOne(
+        rowOf({
+          scope: sqlText,
+          project_id: sqlText,
+          direct_agent_id: sqlText,
+        }),
         "SELECT scope, project_id, direct_agent_id FROM conversation WHERE id = ?",
         projFork.conversationId,
       ),
@@ -771,7 +785,7 @@ describe("safe fork matrix and task-workspace security isolation", () => {
       conversationId: twId,
       text: "task workspace origin",
     });
-    await world.settled(twId, twSend.replies[0]!.id, "done");
+    await world.settled(twId, expectPresent(twSend.replies[0]).id, "done");
     expect(observed.at(-1)).toMatchObject({
       cwd: detail.workspace.path,
       mcpCount: 0,
@@ -803,7 +817,7 @@ describe("safe fork matrix and task-workspace security isolation", () => {
     });
     await world.settled(
       twFork.conversationId,
-      twForkSend.replies[0]!.id,
+      expectPresent(twForkSend.replies[0]).id,
       "done",
     );
     // Strict inheritance: stays in task worktree with 0 MCP tools, no conversation_directory row,
@@ -812,11 +826,12 @@ describe("safe fork matrix and task-workspace security isolation", () => {
       cwd: detail.workspace.path,
       mcpCount: 0,
     });
-    const twForkRow = world.host.store.get<{
-      scope: string;
-      workspace_task_id: string | null;
-      workspace_directory_id: string | null;
-    }>(
+    const twForkRow = world.host.store.readOne(
+      rowOf({
+        scope: sqlText,
+        workspace_task_id: sqlNullableText,
+        workspace_directory_id: sqlNullableText,
+      }),
       "SELECT scope, workspace_task_id, workspace_directory_id FROM conversation WHERE id = ?",
       twFork.conversationId,
     );
@@ -860,7 +875,7 @@ describe("safe fork matrix and task-workspace security isolation", () => {
       await refused(
         world.call("conversations", "update", {
           conversationId: id,
-          directoryIds: [project.primaryDirectoryId!],
+          directoryIds: [expectPresent(project.primaryDirectoryId)],
         }),
         "directory_not_in_project",
       );
@@ -877,8 +892,11 @@ describe("safe fork matrix and task-workspace security isolation", () => {
     );
 
     // Real-time workspaceLocation check: removing the worktree hard-refuses send, setSteward, commands, fork.
-    rmSync(detail.workspace.path!, { recursive: true, force: true });
-    expect(existsSync(detail.workspace.path!)).toBe(false);
+    rmSync(expectPresent(detail.workspace.path), {
+      recursive: true,
+      force: true,
+    });
+    expect(existsSync(expectPresent(detail.workspace.path))).toBe(false);
     await refused(
       world.send({ conversationId: twId, text: "after cleanup" }),
       "no_workspace",
@@ -950,12 +968,12 @@ describe("safe fork matrix and task-workspace security isolation", () => {
     world.client.wire.subscribe(`conversations.${first.id}`);
     world.client.wire.subscribe(`conversations.${second.id}`);
     const s1 = await world.send({ conversationId: first.id, text: "one" });
-    await world.settled(first.id, s1.replies[0]!.id, "working");
+    await world.settled(first.id, expectPresent(s1.replies[0]).id, "working");
     // Second chat for the same (project, agent) runs concurrently with zero busyElsewhere lock!
     const s2 = await world.send({ conversationId: second.id, text: "two" });
-    await world.settled(second.id, s2.replies[0]!.id, "working");
+    await world.settled(second.id, expectPresent(s2.replies[0]).id, "working");
     hold.release();
-    await world.settled(first.id, s1.replies[0]!.id, "done");
-    await world.settled(second.id, s2.replies[0]!.id, "done");
+    await world.settled(first.id, expectPresent(s1.replies[0]).id, "done");
+    await world.settled(second.id, expectPresent(s2.replies[0]).id, "done");
   });
 });

@@ -1,10 +1,20 @@
+import {
+  Button,
+  colors,
+  Label,
+  row,
+  border,
+  control,
+  space,
+  weight,
+  Disclosure,
+  ThinkingShimmer,
+} from "../../ui";
 import type { RunBlock } from "@yuki/client-contracts";
-import { computed, View } from "nsh";
-import { Button, colors, Label, row } from "../../components";
-import { border, control, space, weight } from "../../components/tokens";
+import { computed, View, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
-import { Disclosure } from "../../ui/disclosure";
-import { ThinkingShimmer } from "../../ui/thinking-shimmer";
+
 import { processRowHeight } from "./process-segments";
 import { ProcessStep, ProcessWindow } from "./process-step";
 import { processFailureCount, processSummary } from "./run/tool-line";
@@ -29,7 +39,7 @@ export function ReasoningPanel(props: {
   /** A one-seat chat can deliver this queued input now. Absent on any other reply. */
   onSendNow?: () => void;
   sendNowBusy?: () => boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   const failures = computed(() => processFailureCount(props.steps()));
   const title = computed(() =>

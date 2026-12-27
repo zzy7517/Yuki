@@ -169,7 +169,9 @@ describe("cursor's sign-in", () => {
   const dirs: string[] = [];
 
   afterEach(() => {
-    for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+    for (const dir of dirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
     dirs.length = 0;
   });
 
@@ -200,7 +202,7 @@ describe("cursor's sign-in", () => {
     const fresh = readCursorSignIn({ HOME: home({ accessToken: token() }) });
     expect(fresh).toMatchObject({ expired: false });
     const stale = readCursorSignIn(
-      { HOME: home({ access_token: token(1_000) }) },
+      { HOME: home({ access_token: token(1000) }) },
       Date.now(),
     );
     expect(stale).toMatchObject({ expired: true });
@@ -217,10 +219,11 @@ describe("cursor's sign-in", () => {
         env: { HOME: home(), APPDATA: null, XDG_CONFIG_HOME: null },
       }),
     ).toEqual({ kind: "reauth_required", reason: "credentials_missing" });
+    const expiredHome = home({ accessToken: token(1000) });
     expect(
       await cursorAccountUsage(INSTALLATION, {
         env: {
-          HOME: home({ accessToken: token(1_000) }),
+          HOME: expiredHome,
           APPDATA: null,
           XDG_CONFIG_HOME: null,
         },

@@ -64,7 +64,7 @@ export interface StickToBottomSnapshot {
 }
 
 export function createStickToBottom(options: StickToBottomOptions = {}) {
-  const now = options.now ?? (() => Date.now());
+  const now = options.now ?? ((): number => Date.now());
   const callbacks = options.callbacks ?? {};
 
   let sticking = options.initialSticking ?? true;
@@ -104,7 +104,7 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
     return vh === 0 || ch > vh;
   }
 
-  function emitEdges() {
+  function emitEdges(): void {
     const effectiveSticking = sticking && !detached;
     if (effectiveSticking !== lastSticking) {
       lastSticking = effectiveSticking;
@@ -338,7 +338,9 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
   }
 
   function onScrollEnd(): ScrollAction {
-    if (!chasingEnd) return { type: "none" };
+    if (!chasingEnd) {
+      return { type: "none" };
+    }
     chasingEnd = false;
     if (canAutoFollow() && distanceFromEnd > BOTTOM_SLACK_PX) {
       emitEdges();
@@ -375,8 +377,12 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
       const animated = pendingFollow ? pendingAnimated : false;
       // Preserve `pendingFollow` across viewport layout (e.g. composer shrinking when cleared)
       // so the newly sent row's `onContentSizeChange` still gets its follow-up jump.
-      if (!pendingFollow) recoverAfterTap = false;
-      if (pendingFollow && hasOverflow()) chasingEnd = true;
+      if (!pendingFollow) {
+        recoverAfterTap = false;
+      }
+      if (pendingFollow && hasOverflow()) {
+        chasingEnd = true;
+      }
       emitEdges();
       return { type: "scrollToEnd", animated };
     }
@@ -417,14 +423,18 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
   }
 
   function setDetached(next: boolean): void {
-    if (detached === next) return;
+    if (detached === next) {
+      return;
+    }
     detached = next;
     // Do NOT consume pendingFollow here: wait for the live rows to lay out in onContentSizeChange.
     emitEdges();
   }
 
   function setSuppressed(next: boolean): void {
-    if (suppressed === next) return;
+    if (suppressed === next) {
+      return;
+    }
     suppressed = next;
     emitEdges();
   }

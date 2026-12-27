@@ -1,11 +1,30 @@
-import type { Accessor, MotionSpec } from "nsh";
-import { effect, reduceMotion, signal, untracked, View } from "nsh";
+import {
+  hoverFade,
+  motion,
+  passing,
+  StatusDot,
+  Label,
+  colors,
+  focusRing,
+  row,
+  textFaces,
+  radius,
+  shadow,
+  space,
+  weight,
+} from "../ui";
+import {
+  type Accessor,
+  type MotionSpec,
+  effect,
+  reduceMotion,
+  signal,
+  untracked,
+  View,
+  type JSX,
+} from "nsh";
+
 import { uiText } from "../i18n";
-import { hoverFade, motion, passing } from "./motion";
-import { StatusDot } from "./status-dot";
-import { Label } from "../ui/text";
-import { colors, focusRing, row, textFaces } from "./theme";
-import { radius, shadow, space, weight } from "./tokens";
 
 const toastWidth = 356;
 
@@ -61,10 +80,12 @@ const toasts = signal<Shown[]>([]);
 const going = signal<ReadonlySet<number>>(new Set());
 let nextId = 0;
 
-function dismiss(id: number) {
+function dismiss(id: number): void {
   toasts.update((all) => all.filter((toast) => toast.id !== id));
   going.update((all) => {
-    if (!all.has(id)) return all;
+    if (!all.has(id)) {
+      return all;
+    }
     const next = new Set(all);
     next.delete(id);
     return next;
@@ -72,37 +93,43 @@ function dismiss(id: number) {
 }
 
 /** It has had its time: it goes over `motion.toastOut` before it is taken away. */
-function timeUp(id: number) {
+function timeUp(id: number): void {
   going.update((all) => new Set(all).add(id));
 }
 
 /** Shows a toast over whatever is open; it goes after its duration or on a press. */
-export function showToast(note: ToastNote) {
+export function showToast(note: ToastNote): void {
   const id = ++nextId;
   const duration =
     note.duration ??
-    (note.action || note.body ? TOAST_LONG_MS : TOAST_SHORT_MS);
+    (note.action || (note.body !== undefined && note.body !== "")
+      ? TOAST_LONG_MS
+      : TOAST_SHORT_MS);
   // At most three: the newest last, nearest the edge.
   toasts.update((all) => [...all.slice(-2), { ...note, id }]);
   // Its time is the time it says; its way out is after that (`motion.toastOut`), so it is whole
   // for as long as it promised and then leaves over that. With less motion asked for it is there
   // its whole time and then gone.
   // eslint-disable-next-line e18e/prefer-timer-args -- NSH's test clock drops setTimeout's extra arguments.
-  setTimeout(() => timeUp(id), duration);
+  setTimeout(() => {
+    timeUp(id);
+  }, duration);
   // eslint-disable-next-line e18e/prefer-timer-args -- NSH's test clock drops setTimeout's extra arguments.
   setTimeout(
-    () => dismiss(id),
+    () => {
+      dismiss(id);
+    },
     duration + (reduceMotion() ? 0 : motion.toastOut),
   );
 }
 
 /** Whether any toast is currently visible. */
-export function hasToasts() {
+export function hasToasts(): boolean {
   return toasts().length > 0;
 }
 
 /** Pure presentational stack of active toasts, positioned by `NotificationHost`. */
-export function ToastStack(props: { phone: () => boolean }) {
+export function ToastStack(props: { phone: () => boolean }): JSX.Element {
   return (
     <If when={toasts().length > 0}>
       <View
@@ -130,20 +157,26 @@ function ToastRow(props: {
   toast: Accessor<Shown>;
   phone: () => boolean;
   going: Accessor<ReadonlySet<number>>;
-}) {
+}): JSX.Element {
   const c = colors();
   const type = textFaces();
   const moving = passing();
   // It comes in as it is made, its first frame before the mount is drawn.
   effect(() => {
-    if (untracked(() => reduceMotion())) return;
+    if (untracked(() => reduceMotion())) {
+      return;
+    }
     void moving.play(arriving, true);
   });
   // Its time is up: it goes over `motion.toastOut`, and the timer that gave it its time takes it
   // away as that ends.
   effect(() => {
-    if (!props.going().has(props.toast().id)) return;
-    if (untracked(() => reduceMotion())) return;
+    if (!props.going().has(props.toast().id)) {
+      return;
+    }
+    if (untracked(() => reduceMotion())) {
+      return;
+    }
     void moving.play(departing);
   });
   return (
@@ -154,7 +187,9 @@ function ToastRow(props: {
         .filter(Boolean)
         .join(". ")}
       accessibilityHint={uiText("dismiss")}
-      onPress={() => dismiss(props.toast().id)}
+      onPress={() => {
+        dismiss(props.toast().id);
+      }}
       style={{
         ...row,
         alignItems: "flex-start",

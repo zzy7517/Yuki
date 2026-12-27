@@ -1,3 +1,6 @@
+import { MemoryLogSource } from "../src/memory/log-source";
+import { sqlNumber } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -110,7 +113,9 @@ describe("HostPluginManager", () => {
       const warnings: string[] = [];
       const manager = new HostPluginManager({
         dataDir: dir,
-        warn: (line) => warnings.push(line),
+        warn: (line) => {
+          warnings.push(line);
+        },
       });
       let activateCount = 0;
       let deactivateCount = 0;
@@ -210,7 +215,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(store.selfTest()).toBe(true);
 
       const now = 1_700_000_000_000;
-      store.upsertSession({
+      store.journal.upsertSession({
         id: "conv:leak",
         scope: "project-alpha",
         projectId: "alpha",
@@ -218,7 +223,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         title: "内存泄漏排查",
         startedAt: now,
       });
-      store.upsertSession({
+      store.journal.upsertSession({
         id: "conv:other",
         scope: "project-beta",
         projectId: "beta",
@@ -227,7 +232,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         startedAt: now,
       });
 
-      const e1 = store.appendEvent({
+      const e1 = store.journal.appendEvent({
         sessionId: "conv:leak",
         ts: now + 1,
         role: "user",
@@ -235,7 +240,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         content:
           "帮我排查内存泄漏，密钥是 sk-live-secret1234567890abcd 不要泄露",
       });
-      const e2 = store.appendEvent({
+      const e2 = store.journal.appendEvent({
         sessionId: "conv:leak",
         ts: now + 2,
         role: "tool",
@@ -244,14 +249,14 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         content:
           "run_command: cargo test --release --test leak_repro -- --nocapture",
       });
-      const e3 = store.appendEvent({
+      const e3 = store.journal.appendEvent({
         sessionId: "conv:leak",
         ts: now + 3,
         role: "assistant",
         kind: "assistant_msg",
         content: "已定位原因并修复缓存未释放的问题。",
       });
-      store.appendEvent({
+      store.journal.appendEvent({
         sessionId: "conv:other",
         ts: now + 4,
         role: "user",
@@ -263,7 +268,12 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       assert.isNotNull(e3);
 
       // Secret redaction check
-      const rawWindow = store.readWindow(["project-alpha"], "conv:leak", 1, 10);
+      const rawWindow = store.history.readWindow(
+        ["project-alpha"],
+        "conv:leak",
+        1,
+        10,
+      );
       assert.isNotNull(rawWindow);
       expect(rawWindow.events[0]?.content).toContain("[REDACTED_KEY]");
       expect(rawWindow.events[0]?.content).not.toContain(
@@ -272,25 +282,27 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(rawWindow.events[0]?.redacted).toBe(true);
 
       // English code/command FTS5 search
-      const cmdHits = store.search(["project-alpha"], "leak_repro");
+      const cmdHits = store.history.search(["project-alpha"], "leak_repro");
       expect(cmdHits).toHaveLength(1);
       expect(cmdHits[0]?.eventId).toBe(e2);
       expect(cmdHits[0]?.toolName).toBe("run_command");
 
       // Chinese trigram (>=3 chars) and short Chinese (2 chars) search
-      const zhHits = store.search(["project-alpha"], "内存泄漏");
+      const zhHits = store.history.search(["project-alpha"], "内存泄漏");
       expect(zhHits.some((h) => h.eventId === e1)).toBe(true);
-      const shortZhHits = store.search(["project-alpha"], "内存");
+      const shortZhHits = store.history.search(["project-alpha"], "内存");
       expect(shortZhHits.some((h) => h.eventId === e1)).toBe(true);
 
       // Cross-project scope isolation
-      expect(store.search(["project-alpha"], "deploy:beta")).toHaveLength(0);
       expect(
-        store.readWindow(["project-alpha"], "conv:other", 1, 10),
+        store.history.search(["project-alpha"], "deploy:beta"),
+      ).toHaveLength(0);
+      expect(
+        store.history.readWindow(["project-alpha"], "conv:other", 1, 10),
       ).toBeNull();
 
       // L1 deterministic directory index with seq pointers
-      const index = store.rebuildSessionIndex("conv:leak");
+      const index = store.journal.rebuildSessionIndex("conv:leak");
       assert.isNotNull(index);
       expect(index.startSeq).toBe(1);
       expect(index.endSeq).toBe(3);
@@ -299,31 +311,31 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
 
       // Optional LLM refinement preserves seq pointers
       expect(
-        store.refineSessionIndex(
+        store.journal.refineSessionIndex(
           "conv:leak",
           "Fixed memory leak; repro uses cargo test --release --test leak_repro",
           ["leak_repro", "memory_leak"],
         ),
       ).toBe(true);
-      const refinedList = store.listSessionIndex(["project-alpha"]);
+      const refinedList = store.directory.listSessionIndex(["project-alpha"]);
       expect(refinedList[0]?.source).toBe("llm");
       expect(refinedList[0]?.startSeq).toBe(1);
       expect(refinedList[0]?.endSeq).toBe(3);
 
       // L0 hot cache: write, supersede, TTL expiry, hit count, invalidation
-      const first = store.setHotCache("project-alpha", {
+      const first = store.cache.setHotCache("project-alpha", {
         key: "repro_cmd",
         value: "cargo test leak",
         sourceEventIds: [e2],
         now: 1000,
       });
-      const second = store.setHotCache("project-alpha", {
+      const second = store.cache.setHotCache("project-alpha", {
         key: "repro_cmd",
         value: "cargo test --release --test leak_repro",
         sourceEventIds: [e2],
         now: 2000,
       });
-      const all = store.listHotCache(["project-alpha"], {
+      const all = store.cache.listHotCache(["project-alpha"], {
         includeInactive: true,
         now: 2500,
       });
@@ -331,36 +343,44 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(prev?.status).toBe("superseded");
       expect(prev?.supersededBy).toBe(second.id);
 
-      const expired = store.setHotCache("project-alpha", {
+      const expired = store.cache.setHotCache("project-alpha", {
         key: "temp_note",
         value: "expires soon",
         expiresAt: 1500,
         now: 1000,
       });
-      const activeOnly = store.listHotCache(["project-alpha"], { now: 2500 });
+      const activeOnly = store.cache.listHotCache(["project-alpha"], {
+        now: 2500,
+      });
       expect(activeOnly.map((e) => e.id)).toEqual([second.id]);
       expect(activeOnly.some((e) => e.id === expired.id)).toBe(false);
 
-      const note = store.formatPromptNote(["project-alpha"]);
+      const note = store.directory.formatPromptNote(["project-alpha"]);
       expect(note).toContain("repro_cmd");
       expect(note).toContain("conv:leak [seq 1..3]");
       // formatPromptNote must not auto-increment hitCount (which would starve newer cache entries).
-      const afterHit = store.listHotCache(["project-alpha"], { now: 2500 });
+      const afterHit = store.cache.listHotCache(["project-alpha"], {
+        now: 2500,
+      });
       expect(afterHit[0]?.hitCount).toBe(0);
 
       // Excluding the active conversation omits its own L1 summary while keeping L0 cache.
-      const selfExcluded = store.formatPromptNote(["project-alpha"], {
+      const selfExcluded = store.directory.formatPromptNote(["project-alpha"], {
         excludeSessionId: "conv:leak",
       });
       expect(selfExcluded).toContain("repro_cmd");
       expect(selfExcluded).not.toContain("conv:leak [seq 1..3]");
 
       // Cross-scope invalidate must fail; same-scope invalidate succeeds
-      expect(store.invalidateHotCache(["project-beta"], second.id)).toBe(false);
-      expect(store.invalidateHotCache(["project-alpha"], second.id)).toBe(true);
-      expect(store.listHotCache(["project-alpha"], { now: 2500 })).toHaveLength(
-        0,
+      expect(store.cache.invalidateHotCache(["project-beta"], second.id)).toBe(
+        false,
       );
+      expect(store.cache.invalidateHotCache(["project-alpha"], second.id)).toBe(
+        true,
+      );
+      expect(
+        store.cache.listHotCache(["project-alpha"], { now: 2500 }),
+      ).toHaveLength(0);
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
@@ -372,26 +392,26 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
     const store = new MemoryLogStore(join(dir, "memory-log.db"));
     try {
       const now = 1_700_000_000_000;
-      store.upsertSession({
+      store.journal.upsertSession({
         id: "conv:a",
         scope: "project-a",
         title: "Project A",
         startedAt: now,
       });
-      store.upsertSession({
+      store.journal.upsertSession({
         id: "conv:b",
         scope: "project-b",
         title: "Project B",
         startedAt: now,
       });
-      store.appendEvent({
+      store.journal.appendEvent({
         sessionId: "conv:a",
         ts: now + 1,
         role: "user",
         kind: "user_msg",
         content: "alpha-value-42",
       });
-      store.appendEvent({
+      store.journal.appendEvent({
         sessionId: "conv:b",
         ts: now + 2,
         role: "user",
@@ -399,7 +419,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         content: "beta-secret-99",
       });
 
-      const ok = store.queryReadOnly(
+      const ok = store.history.queryReadOnly(
         ["project-a"],
         "SELECT session_id, content FROM v_events ORDER BY seq",
       );
@@ -410,36 +430,36 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
 
       // Direct base table access must be denied by SQLite authorizer
       expect(() =>
-        store.queryReadOnly(["project-a"], "SELECT * FROM events"),
+        store.history.queryReadOnly(["project-a"], "SELECT * FROM events"),
       ).toThrow(/prohibited|not authorized/u);
       expect(() =>
-        store.queryReadOnly(["project-a"], "SELECT * FROM main.events"),
+        store.history.queryReadOnly(["project-a"], "SELECT * FROM main.events"),
       ).toThrow(/prohibited|not authorized/u);
       expect(() =>
-        store.queryReadOnly(["project-a"], "SELECT * FROM sessions"),
+        store.history.queryReadOnly(["project-a"], "SELECT * FROM sessions"),
       ).toThrow(/prohibited|not authorized/u);
       // Writes, pragmas, attaches, and multi-statements must be denied
       expect(() =>
-        store.queryReadOnly(["project-a"], "DELETE FROM v_events"),
+        store.history.queryReadOnly(["project-a"], "DELETE FROM v_events"),
       ).toThrow();
       expect(() =>
-        store.queryReadOnly(["project-a"], "PRAGMA table_info(events)"),
+        store.history.queryReadOnly(["project-a"], "PRAGMA table_info(events)"),
       ).toThrow();
       expect(() =>
-        store.queryReadOnly(
+        store.history.queryReadOnly(
           ["project-a"],
           "SELECT 1 FROM v_events; SELECT 2 FROM v_events",
         ),
       ).toThrow(/single SELECT/u);
       // Recursive CTEs and printf() must be denied by SQLite authorizer
       expect(() =>
-        store.queryReadOnly(
+        store.history.queryReadOnly(
           ["project-a"],
           "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt WHERE x < 10) SELECT x FROM cnt",
         ),
       ).toThrow(/prohibited|not authorized/u);
       expect(() =>
-        store.queryReadOnly(
+        store.history.queryReadOnly(
           ["project-a"],
           "SELECT printf('%s', content) FROM v_events",
         ),
@@ -520,7 +540,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
     expect(cloudTokens.text).not.toContain("123456789012");
 
     // Truncation count must reflect normalized/redacted text length, not raw CRLF length
-    const withCrlf = "a\r\n".repeat(8_500); // raw.length = 25500, normalized text.length = 17000
+    const withCrlf = "a\r\n".repeat(8500); // raw.length = 25500, normalized text.length = 17000
     const clipped = redactEventText(withCrlf);
     expect(clipped.redacted).toBe(true);
     expect(clipped.text).toContain("[truncated 1000 chars]");
@@ -533,32 +553,32 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
     const store = new MemoryLogStore(dbPath);
     try {
       const now = 1_700_000_000_000;
-      store.upsertSession({
+      store.journal.upsertSession({
         id: "conv:p1",
         scope: "project-1",
         title: "100% done foo_bar",
         startedAt: now,
       });
-      store.upsertSession({
+      store.journal.upsertSession({
         id: "conv:p2",
         scope: "project-1",
         title: "1000 done fooXbar",
         startedAt: now + 1,
       });
-      store.upsertSession({
+      store.journal.upsertSession({
         id: "conv:other",
         scope: "project-2",
         title: "Other project",
         startedAt: now + 2,
       });
-      store.appendEvent({
+      store.journal.appendEvent({
         sessionId: "conv:p1",
         ts: now + 10,
         role: "user",
         kind: "user_msg",
         content: "hello p1",
       });
-      store.appendEvent({
+      store.journal.appendEvent({
         sessionId: "conv:p2",
         ts: now + 11,
         role: "user",
@@ -568,20 +588,22 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
 
       // listSessions escapes LIKE % and _ wildcards
       expect(
-        store.listSessions(["project-1"], { query: "100%" }).map((s) => s.id),
+        store.history
+          .listSessions(["project-1"], { query: "100%" })
+          .map((s) => s.id),
       ).toEqual(["conv:p1"]);
       expect(
-        store
+        store.history
           .listSessions(["project-1"], { query: "foo_bar" })
           .map((s) => s.id),
       ).toEqual(["conv:p1"]);
 
       // memory_cache_invalidate must only invalidate entries in scope.writeScope
-      const personalCache = store.setHotCache(PERSONAL, {
+      const personalCache = store.cache.setHotCache(PERSONAL, {
         key: "global_pref",
         value: "concise",
       });
-      const projCache = store.setHotCache("project-1", {
+      const projCache = store.cache.setHotCache("project-1", {
         key: "proj_pref",
         value: "squash",
       });
@@ -605,7 +627,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         ),
       ) as { invalidated: boolean };
       expect(crossResult.invalidated).toBe(false);
-      expect(store.listHotCache([PERSONAL])).toHaveLength(1);
+      expect(store.cache.listHotCache([PERSONAL])).toHaveLength(1);
 
       const ownResult = JSON.parse(
         String(
@@ -619,7 +641,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
 
       // upsertTopicPointer validates session ownership, endSeq >= startSeq, and true upsert
       expect(() =>
-        store.upsertTopicPointer(
+        store.directory.upsertTopicPointer(
           "project-1",
           {
             topic: "cross",
@@ -632,7 +654,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         ),
       ).toThrow(/outside authorized scope/u);
       expect(() =>
-        store.upsertTopicPointer(
+        store.directory.upsertTopicPointer(
           "project-1",
           {
             topic: "bad_range",
@@ -645,7 +667,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         ),
       ).toThrow(/Invalid seq range/u);
 
-      const tp1 = store.upsertTopicPointer(
+      const tp1 = store.directory.upsertTopicPointer(
         "project-1",
         {
           topic: "build_cmd",
@@ -656,7 +678,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         },
         ["project-1"],
       );
-      const tp2 = store.upsertTopicPointer(
+      const tp2 = store.directory.upsertTopicPointer(
         "project-1",
         {
           topic: "build_cmd",
@@ -671,7 +693,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(tp2.hint).toBe("updated hint");
       expect(tp2.startSeq).toBe(2);
       expect(tp2.endSeq).toBe(6);
-      expect(store.listTopicPointers(["project-1"])).toHaveLength(1);
+      expect(store.directory.listTopicPointers(["project-1"])).toHaveLength(1);
 
       // appendEvent rolls back atomically on partial failure
       const rawDb = new DatabaseSync(dbPath);
@@ -680,7 +702,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
           "CREATE TRIGGER fail_session_update BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'session update blocked'); END",
         );
         expect(() =>
-          store.appendEvent({
+          store.journal.appendEvent({
             sessionId: "conv:p1",
             ts: now + 99,
             role: "user",
@@ -874,11 +896,11 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         taskScope: () => "project-p1",
       };
 
-      const first = store.syncFromHost(hostDb, resolvers);
+      const first = store.syncFromHost(new MemoryLogSource(hostDb), resolvers);
       expect(first.syncedEvents).toBe(6); // m1, tool_call, tool_result, m4, task desc, act1
 
       // Verify message & session_entry are merge-sorted by timestamp within conv:c1
-      const win = store.readWindow(["project-p1"], "conv:c1", 1, 10);
+      const win = store.history.readWindow(["project-p1"], "conv:c1", 1, 10);
       assert.isNotNull(win);
       expect(win.events.map((e) => [e.seq, e.kind, e.ts])).toEqual([
         [1, "user_msg", 1000],
@@ -888,13 +910,16 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       ]);
       // Malformed m.data must fail closed (skipped)
       expect(
-        store.search(["project-p1"], "corrupted-meta-secret"),
+        store.history.search(["project-p1"], "corrupted-meta-secret"),
       ).toHaveLength(0);
 
       // Verify second sync with no new rows does NOT re-parse old session_entry rows
       const parseSpy = vi.spyOn(JSON, "parse");
       try {
-        const second = store.syncFromHost(hostDb, resolvers);
+        const second = store.syncFromHost(
+          new MemoryLogSource(hostDb),
+          resolvers,
+        );
         expect(second.syncedEvents).toBe(0);
         // Only the meta pending_rowids JSON array is parsed (never old session_entry payloads)
         const parsedSessionEntries = parseSpy.mock.calls.filter(
@@ -909,31 +934,41 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       hostDb
         .prepare("UPDATE message SET status = 'done', text = ? WHERE id = ?")
         .run("delayed-finalized-reply", "m2_delayed");
-      const third = store.syncFromHost(hostDb, resolvers);
+      const third = store.syncFromHost(new MemoryLogSource(hostDb), resolvers);
       expect(third.syncedEvents).toBe(1);
       expect(
-        store.search(["project-p1"], "delayed-finalized-reply"),
+        store.history.search(["project-p1"], "delayed-finalized-reply"),
       ).toHaveLength(1);
 
       // Revoking scope on an unarchived/undeleted conversation marks deleted = 1
       allowConv = false;
-      store.syncFromHost(hostDb, resolvers);
-      expect(store.readWindow(["project-p1"], "conv:c1", 1, 10)).toBeNull();
-      expect(store.search(["project-p1"], "first user question")).toHaveLength(
-        0,
-      );
+      store.syncFromHost(new MemoryLogSource(hostDb), resolvers);
+      expect(
+        store.history.readWindow(["project-p1"], "conv:c1", 1, 10),
+      ).toBeNull();
+      expect(
+        store.history.search(["project-p1"], "first user question"),
+      ).toHaveLength(0);
 
       // Restoring scope makes it visible again, then hard-deleting conv & task marks deleted = 1
       allowConv = true;
-      store.syncFromHost(hostDb, resolvers);
-      expect(store.readWindow(["project-p1"], "conv:c1", 1, 10)).not.toBeNull();
-      expect(store.readWindow(["project-p1"], "task:t1", 1, 10)).not.toBeNull();
+      store.syncFromHost(new MemoryLogSource(hostDb), resolvers);
+      expect(
+        store.history.readWindow(["project-p1"], "conv:c1", 1, 10),
+      ).not.toBeNull();
+      expect(
+        store.history.readWindow(["project-p1"], "task:t1", 1, 10),
+      ).not.toBeNull();
 
       hostDb.prepare("DELETE FROM conversation WHERE id = ?").run("c1");
       hostDb.prepare("DELETE FROM task WHERE id = ?").run("t1");
-      store.syncFromHost(hostDb, resolvers);
-      expect(store.readWindow(["project-p1"], "conv:c1", 1, 10)).toBeNull();
-      expect(store.readWindow(["project-p1"], "task:t1", 1, 10)).toBeNull();
+      store.syncFromHost(new MemoryLogSource(hostDb), resolvers);
+      expect(
+        store.history.readWindow(["project-p1"], "conv:c1", 1, 10),
+      ).toBeNull();
+      expect(
+        store.history.readWindow(["project-p1"], "task:t1", 1, 10),
+      ).toBeNull();
     } finally {
       store.close();
       hostDb.close();
@@ -975,7 +1010,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       const manager = new HostPluginManager({ dataDir: dir, warn: () => {} });
       const plugin = new MemoryLogPlugin({
         dataDir: dir,
-        hostDb,
+        source: new MemoryLogSource(hostDb),
         warn: () => {},
         resolvers: {
           conversationScope: () => "project-p1",
@@ -1072,7 +1107,12 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
     const store = new MemoryLogStore(dbPath);
     try {
       expect(store.selfTest()).toBe(true);
-      const migrated = store.readWindow(["project-a"], "conv:legacy", 1, 10);
+      const migrated = store.history.readWindow(
+        ["project-a"],
+        "conv:legacy",
+        1,
+        10,
+      );
       assert.isNotNull(migrated);
       expect(migrated.events).toHaveLength(1);
       expect(migrated.events[0]?.content).toBe("legacy message intact");
@@ -1084,7 +1124,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       const secret = "sk-live-supersecret9876543210";
       const tailMarker = "UNTRUNCATED_TAIL_EVIDENCE_25K";
       const longPayload = `${"L".repeat(18_000)}\nsecret=${secret}\n${tailMarker}`;
-      const longEventId = store.appendEvent({
+      const longEventId = store.journal.appendEvent({
         sessionId: "conv:legacy",
         ts: 200,
         role: "tool",
@@ -1096,7 +1136,12 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       assert.isNotNull(longEventId);
 
       // Hot table is clipped, redacted, and flagged hasFullText = true.
-      const hotWindow = store.readWindow(["project-a"], "conv:legacy", 2, 2);
+      const hotWindow = store.history.readWindow(
+        ["project-a"],
+        "conv:legacy",
+        2,
+        2,
+      );
       assert.isNotNull(hotWindow);
       const hotRow = hotWindow.events[0];
       assert.isDefined(hotRow);
@@ -1141,9 +1186,11 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(reconstructed).toContain("[REDACTED");
 
       // Cross-scope reads and direct SQL reads against event_blobs must fail closed.
-      expect(store.readEventFull(["project-b"], longEventId)).toBeNull();
+      expect(
+        store.history.readEventFull(["project-b"], longEventId),
+      ).toBeNull();
       expect(() =>
-        store.queryReadOnly(["project-a"], "SELECT * FROM event_blobs"),
+        store.history.queryReadOnly(["project-a"], "SELECT * FROM event_blobs"),
       ).toThrow();
 
       // Missing/corrupt archived blob must fail closed rather than silently returning truncated hot text.
@@ -1155,7 +1202,9 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       } finally {
         tamperDb.close();
       }
-      expect(() => store.readEventFull(["project-a"], longEventId)).toThrow();
+      expect(() =>
+        store.history.readEventFull(["project-a"], longEventId),
+      ).toThrow();
 
       const deleteBlobDb = new DatabaseSync(dbPath);
       try {
@@ -1165,13 +1214,13 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       } finally {
         deleteBlobDb.close();
       }
-      expect(() => store.readEventFull(["project-a"], longEventId)).toThrow(
-        /missing or uses unsupported codec/iu,
-      );
+      expect(() =>
+        store.history.readEventFull(["project-a"], longEventId),
+      ).toThrow(/missing or uses unsupported codec/iu);
 
       // Legacy source IDs are revision zero; adding a text edit must not overwrite that event.
       const appendRevision = (sourceRevision: number) =>
-        store.appendEvent({
+        store.journal.appendEvent({
           sessionId: "conv:legacy",
           ts: 250,
           role: "user",
@@ -1188,14 +1237,16 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(appendRevision(1)).toBe(editId);
 
       // Archiving the session immediately blocks full-event reads.
-      store.upsertSession({
+      store.journal.upsertSession({
         id: "conv:legacy",
         scope: "project-a",
         startedAt: 100,
         updatedAt: 300,
         archived: true,
       });
-      expect(store.readEventFull(["project-a"], longEventId)).toBeNull();
+      expect(
+        store.history.readEventFull(["project-a"], longEventId),
+      ).toBeNull();
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
@@ -1410,7 +1461,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         )
         .run();
 
-      store.syncFromHost(hostDb, {
+      store.syncFromHost(new MemoryLogSource(hostDb), {
         conversationScope: (r) => `project-${r.projectId}`,
         taskScope: (r) => `project-${r.projectId}`,
       });
@@ -1463,7 +1514,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       ).toBeUndefined();
 
       // Pin a topic pointer on conv:ca2 to verify memory_overview marks topicPointers too.
-      store.upsertTopicPointer(
+      store.directory.upsertTopicPointer(
         "project-pa",
         {
           topic: "auth_refactor",
@@ -1612,30 +1663,30 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(badLimit.isError).toBe(true);
 
       // Engine-level sourceSQL single-statement validation & new v_events columns.
-      const literalSemicolon = store.queryReadOnly(
+      const literalSemicolon = store.history.queryReadOnly(
         ["project-pa"],
         "SELECT 'a; b' AS lit, file_path, is_error, has_full_text FROM v_events WHERE file_path IS NOT NULL -- ; trailing comment",
       );
       expect(literalSemicolon.rows).toHaveLength(3);
       expect(literalSemicolon.rows[0]?.lit).toBe("a; b");
 
-      const singleWithSemicolon = store.queryReadOnly(
+      const singleWithSemicolon = store.history.queryReadOnly(
         ["project-pa"],
         "SELECT COUNT(*) AS n FROM v_events WHERE is_error = 1;",
       );
       expect(singleWithSemicolon.rows[0]?.n).toBe(3);
 
       expect(() =>
-        store.queryReadOnly(
+        store.history.queryReadOnly(
           ["project-pa"],
           "SELECT 1 FROM v_events; SELECT 2 FROM v_events",
         ),
       ).toThrow(/single SELECT/iu);
       expect(() =>
-        store.queryReadOnly(["project-pa"], "SELECT 1 FROM v_events;;"),
+        store.history.queryReadOnly(["project-pa"], "SELECT 1 FROM v_events;;"),
       ).toThrow(/single SELECT/iu);
       expect(() =>
-        store.queryReadOnly(
+        store.history.queryReadOnly(
           ["project-pa"],
           "SELECT 1 FROM v_events; /* unclosed trailing comment",
         ),
@@ -1655,14 +1706,14 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       const scope = "project-a";
       const sessionId = "conv:older";
       const ts = Date.UTC(2026, 11, 21);
-      store.upsertSession({
+      store.journal.upsertSession({
         id: sessionId,
         scope,
         title: "Earlier",
         startedAt: ts,
       });
       const append = (content: string) =>
-        store.appendEvent({
+        store.journal.appendEvent({
           sessionId,
           ts,
           role: "assistant",
@@ -1674,37 +1725,47 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       append("p1 cn are two separate tokens");
       append("operation bot old-p1.cn");
       append("operation bot p1.cn.example.org");
-      expect(store.precheck([scope], query).clues.length).toBeGreaterThan(0);
       expect(
-        store.precheck(["personal", scope], "以前 operation bot 12:30 的情况")
-          .clues.length,
+        store.directory.precheck([scope], query).clues.length,
       ).toBeGreaterThan(0);
-      expect(store.precheck(["personal", scope], query).clues).toHaveLength(0);
-      append(
-        "operation bot " + "其他讨论。".repeat(100) + "修复 p1.cn 的旧链接",
-      );
-      const matched = store.precheck(["personal", scope], query);
+      expect(
+        store.directory.precheck(
+          ["personal", scope],
+          "以前 operation bot 12:30 的情况",
+        ).clues.length,
+      ).toBeGreaterThan(0);
+      expect(
+        store.directory.precheck(["personal", scope], query).clues,
+      ).toHaveLength(0);
+      append(`operation bot ${"其他讨论。".repeat(100)}修复 p1.cn 的旧链接`);
+      const matched = store.directory.precheck(["personal", scope], query);
       expect(matched.clues).toHaveLength(1);
       expect(matched.clues[0]?.snippet).toContain("p1.cn");
       expect(matched.text).not.toContain("项目文件夹");
       expect(
-        store.precheck(["personal", scope], "以前 https://p1.cn").clues[0]
-          ?.snippet,
+        store.directory.precheck(["personal", scope], "以前 https://p1.cn")
+          .clues[0]?.snippet,
       ).toContain("p1.cn 的旧链接");
       expect(
-        store.precheck(["personal", scope], "上次聊的 operation bot").clues,
+        store.directory.precheck(["personal", scope], "上次聊的 operation bot")
+          .clues,
       ).toHaveLength(3);
 
       // A common identifier can confirm a candidate found through a rarer term.
-      for (let i = 0; i < 6; i++) append("p1.cn release " + i);
+      for (let i = 0; i < 6; i++) {
+        append(`p1.cn release ${i}`);
+      }
       append("operation bot discussed p1.cn2");
-      const frequent = store.precheck(["personal", scope], query);
+      const frequent = store.directory.precheck(["personal", scope], query);
       expect(frequent.clues).toHaveLength(1);
       expect(frequent.clues[0]?.snippet).toContain("p1.cn 的旧链接");
       for (const target of ["#1", "#450", "TASK-450", "src/file.ts"]) {
-        append("review " + target + "0");
+        append(`review ${target}0`);
         const lookup = () =>
-          store.precheck(["personal", scope], "以前 operation bot " + target);
+          store.directory.precheck(
+            ["personal", scope],
+            `以前 operation bot ${target}`,
+          );
         expect(lookup().clues, target).toHaveLength(0);
         append((target.startsWith("#") ? "repo" : "review ") + target);
         expect(lookup().clues[0]?.snippet, target).toContain(target);
@@ -1720,26 +1781,26 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
     const store = new MemoryLogStore(dbPath);
     try {
       const baseTs = Date.UTC(2026, 11, 20, 14, 30, 0);
-      store.upsertSession({
+      store.journal.upsertSession({
         id: "conv:hist-a",
         scope: "project-a",
         title: "Alpha history",
         startedAt: baseTs,
       });
-      store.upsertSession({
+      store.journal.upsertSession({
         id: "conv:hist-b",
         scope: "project-b",
         title: "Beta history",
         startedAt: baseTs,
       });
-      store.upsertSession({
+      store.journal.upsertSession({
         id: "conv:archived-a",
         scope: "project-a",
         title: "Archived Alpha",
         startedAt: baseTs,
         archived: true,
       });
-      store.upsertSession({
+      store.journal.upsertSession({
         id: "conv:current",
         scope: "project-a",
         title: "Active Alpha Chat",
@@ -1747,25 +1808,25 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       });
 
       // 1. Ultra-rare entity (df <= 2): CamelCase, snake_case, issue #id, quoted Chinese, mixed CJK proper noun
-      store.appendEvent({
+      store.journal.appendEvent({
         sessionId: "conv:hist-a",
-        ts: baseTs + 1_000,
+        ts: baseTs + 1000,
         role: "assistant",
         kind: "assistant_msg",
         content:
           "Confirmed ZephyrEngine uses leak_repro flag on PR #399 for Tailscale mesh and 奇点引擎 fallback.",
       });
       // Cross-project & archived records that must stay isolated
-      store.appendEvent({
+      store.journal.appendEvent({
         sessionId: "conv:hist-b",
-        ts: baseTs + 2_000,
+        ts: baseTs + 2000,
         role: "user",
         kind: "user_msg",
         content: "BetaOnlyMarker_777 belongs strictly to project-b.",
       });
-      store.appendEvent({
+      store.journal.appendEvent({
         sessionId: "conv:archived-a",
-        ts: baseTs + 2_500,
+        ts: baseTs + 2500,
         role: "user",
         kind: "user_msg",
         content: "ArchivedMarker_888 must never surface in precheck.",
@@ -1774,9 +1835,9 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       // 2. Moderately rare term (df = 3, within 3..5): should NOT fire alone without recall cue,
       //    SHOULD fire with recall cue OR when paired with a 2nd independent rare term.
       for (let i = 0; i < 3; i += 1) {
-        store.appendEvent({
+        store.journal.appendEvent({
           sessionId: "conv:hist-a",
-          ts: baseTs + 3_000 + i * 1_000,
+          ts: baseTs + 3000 + i * 1000,
           role: "user",
           kind: "user_msg",
           content:
@@ -1789,9 +1850,9 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       // 3. Moderately rare entity (df = 3): NebulaCache appears 3 times (> 2, <= 5),
       //    so alone without recall cue it does NOT pass the ultra-rare (<= 2) gate.
       for (let i = 0; i < 3; i += 1) {
-        store.appendEvent({
+        store.journal.appendEvent({
           sessionId: "conv:hist-a",
-          ts: baseTs + 7_000 + i * 1_000,
+          ts: baseTs + 7000 + i * 1000,
           role: "assistant",
           kind: "assistant_msg",
           content:
@@ -1803,9 +1864,9 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
 
       // 4. High-frequency word (df = 6 > 5): must be filtered out completely even with recall cue
       for (let i = 0; i < 6; i += 1) {
-        store.appendEvent({
+        store.journal.appendEvent({
           sessionId: "conv:hist-a",
-          ts: baseTs + 12_000 + i * 1_000,
+          ts: baseTs + 12_000 + i * 1000,
           role: "user",
           kind: "user_msg",
           content: `HighFreqToken_XYZ observation number ${i}`,
@@ -1813,7 +1874,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       }
 
       // 5. Ordinary English sentence-initial word ("Deploy") occurring once: NOT an entity
-      store.appendEvent({
+      store.journal.appendEvent({
         sessionId: "conv:hist-a",
         ts: baseTs + 20_000,
         role: "user",
@@ -1823,7 +1884,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
 
       // 6. Long message & >16KB archived blob for truncation hint & token budget tests
       const longBody = `${"前置说明文字".repeat(40)} 关键标记 ObsidianShard_42 ${"后续详细排查日志".repeat(60)}`;
-      store.appendEvent({
+      store.journal.appendEvent({
         sessionId: "conv:hist-a",
         ts: baseTs + 25_000,
         role: "assistant",
@@ -1831,7 +1892,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         content: longBody,
       });
       const hugeBody = `${"A".repeat(120)} HugeBlobEntity_91 ${"B".repeat(18_500)}`;
-      store.appendEvent({
+      store.journal.appendEvent({
         sessionId: "conv:hist-a",
         ts: baseTs + 26_000,
         role: "tool",
@@ -1841,16 +1902,16 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       });
 
       // 7. Three distinct ultra-rare events matching QuorumSig_55 to verify maxClues <= 3 cap
-      store.upsertSession({
+      store.journal.upsertSession({
         id: "conv:hist-c",
         scope: "project-a",
         title: "Extra history",
         startedAt: baseTs + 30_000,
       });
       for (let i = 0; i < 4; i += 1) {
-        store.appendEvent({
+        store.journal.appendEvent({
           sessionId: "conv:hist-c",
-          ts: baseTs + 31_000 + i * 1_000,
+          ts: baseTs + 31_000 + i * 1000,
           role: "user",
           kind: "user_msg",
           content: `QuorumSig_55 and BeaconNode_66 record ${i} with extra context ${"detail ".repeat(35)}`,
@@ -1858,7 +1919,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       }
 
       // 8. Current session with 1 old historical message + 10 recent chat messages (with interleaved tool calls) + trigger message
-      store.appendEvent({
+      store.journal.appendEvent({
         sessionId: "conv:current",
         ts: baseTs + 40_000,
         role: "user",
@@ -1868,9 +1929,9 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         sourceId: "m-old",
       });
       for (let i = 1; i <= 10; i += 1) {
-        store.appendEvent({
+        store.journal.appendEvent({
           sessionId: "conv:current",
-          ts: baseTs + 41_000 + i * 1_000,
+          ts: baseTs + 41_000 + i * 1000,
           role: i % 2 === 1 ? "user" : "assistant",
           kind: i % 2 === 1 ? "user_msg" : "assistant_msg",
           content:
@@ -1883,9 +1944,9 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         // Interleave tool events inside recent turns; must NOT push RecentWindowEntity_02 out of the 10-message window.
         if (i === 5) {
           for (let t = 0; t < 6; t += 1) {
-            store.appendEvent({
+            store.journal.appendEvent({
               sessionId: "conv:current",
-              ts: baseTs + 41_500 + i * 1_000 + t,
+              ts: baseTs + 41_500 + i * 1000 + t,
               role: "tool",
               kind: "tool_result",
               toolName: "bash",
@@ -1894,7 +1955,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
           }
         }
       }
-      store.appendEvent({
+      store.journal.appendEvent({
         sessionId: "conv:current",
         ts: baseTs + 60_000,
         role: "user",
@@ -1922,7 +1983,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         "「奇点引擎」怎么工作的",
         "Tailscale 怎么配置的",
       ]) {
-        const res = store.precheck(["project-a"], query);
+        const res = store.directory.precheck(["project-a"], query);
         expect(res.clues).toHaveLength(1);
         expect(res.clues[0]?.sessionId).toBe("conv:hist-a");
         expect(res.clues[0]?.seq).toBe(1);
@@ -1935,23 +1996,28 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
 
       // B. Single non-ultra-rare term (df = 3..5) without recall cue does NOT fire
       expect(
-        store.precheck(["project-a"], "苍穹网关怎么回事").clues,
+        store.directory.precheck(["project-a"], "苍穹网关怎么回事").clues,
       ).toHaveLength(0);
       expect(
-        store.precheck(["project-a"], "NebulaCache status check").clues,
+        store.directory.precheck(["project-a"], "NebulaCache status check")
+          .clues,
       ).toHaveLength(0);
       // Ordinary English sentence-initial word does NOT fire alone
       expect(
-        store.precheck(["project-a"], "Deploy the latest release").clues,
+        store.directory.precheck(["project-a"], "Deploy the latest release")
+          .clues,
       ).toHaveLength(0);
 
       // C. Recall cue relaxes threshold to 1 rare term (df <= 5)
-      const recallZh = store.precheck(["project-a"], "上次聊的苍穹网关");
+      const recallZh = store.directory.precheck(
+        ["project-a"],
+        "上次聊的苍穹网关",
+      );
       expect(recallZh.recallCueDetected).toBe(true);
       expect(recallZh.clues.length).toBeGreaterThanOrEqual(1);
       expect(recallZh.clues.length).toBeLessThanOrEqual(3);
 
-      const recallEn = store.precheck(
+      const recallEn = store.directory.precheck(
         ["project-a"],
         "Do you remember NebulaCache?",
       );
@@ -1959,14 +2025,14 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(recallEn.clues.length).toBeGreaterThanOrEqual(1);
 
       // D. >= 2 independent rare terms fire without recall cue
-      const multiZh = store.precheck(
+      const multiZh = store.directory.precheck(
         ["project-a"],
         "苍穹网关和玄武队列怎么联动",
       );
       expect(multiZh.clues).toHaveLength(1);
       expect(multiZh.clues[0]?.snippet).toContain("玄武队列");
 
-      const multiEn = store.precheck(
+      const multiEn = store.directory.precheck(
         ["project-a"],
         "NebulaCache and VortexPool",
       );
@@ -1974,7 +2040,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(multiEn.clues[0]?.snippet).toContain("VortexPool");
 
       // E. High-frequency word (df > 5) is filtered out even WITH recall cue
-      const highFreq = store.precheck(
+      const highFreq = store.directory.precheck(
         ["project-a"],
         "上次提到的 HighFreqToken_XYZ",
       );
@@ -1982,45 +2048,46 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(highFreq.text).toBe("");
 
       // Slash commands and stopwords return empty
-      expect(store.precheck(["project-a"], "/compact ZephyrEngine").text).toBe(
-        "",
-      );
       expect(
-        store.precheck(["project-a"], "Second turn in same session").text,
+        store.directory.precheck(["project-a"], "/compact ZephyrEngine").text,
+      ).toBe("");
+      expect(
+        store.directory.precheck(["project-a"], "Second turn in same session")
+          .text,
       ).toBe("");
 
       // F. Scope & archive isolation
       expect(
-        store.precheck(["project-a"], "BetaOnlyMarker_777").clues,
+        store.directory.precheck(["project-a"], "BetaOnlyMarker_777").clues,
       ).toHaveLength(0);
       expect(
-        store.precheck(["project-a"], "ArchivedMarker_888").clues,
+        store.directory.precheck(["project-a"], "ArchivedMarker_888").clues,
       ).toHaveLength(0);
       expect(
-        store.precheck(["project-b"], "BetaOnlyMarker_777").clues,
+        store.directory.precheck(["project-b"], "BetaOnlyMarker_777").clues,
       ).toHaveLength(1);
 
       // G. Exclude current trigger message & recent 10 messages (including interleaved tool events),
       //    while allowing older messages (> 10 messages ago) in the same session.
       expect(
-        store.precheck(["project-a"], "CurrentTriggerEntity_04", {
+        store.directory.precheck(["project-a"], "CurrentTriggerEntity_04", {
           currentSessionId: "conv:current",
           excludeMessageId: "m-trigger",
         }).clues,
       ).toHaveLength(0);
       expect(
-        store.precheck(["project-a"], "RecentWindowEntity_02", {
+        store.directory.precheck(["project-a"], "RecentWindowEntity_02", {
           currentSessionId: "conv:current",
           excludeMessageId: "m-trigger",
         }).clues,
       ).toHaveLength(0);
       expect(
-        store.precheck(["project-a"], "RecentToolEntity_03", {
+        store.directory.precheck(["project-a"], "RecentToolEntity_03", {
           currentSessionId: "conv:current",
           excludeMessageId: "m-trigger",
         }).clues,
       ).toHaveLength(0);
-      const ancientHit = store.precheck(
+      const ancientHit = store.directory.precheck(
         ["project-a"],
         "AncientSessionEntity_01",
         {
@@ -2033,19 +2100,25 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(ancientHit.clues[0]?.seq).toBe(1);
 
       // H. Truncation hint (`原文 N 字`) for long content & archived >16KB blob
-      const longHit = store.precheck(["project-a"], "ObsidianShard_42");
+      const longHit = store.directory.precheck(
+        ["project-a"],
+        "ObsidianShard_42",
+      );
       expect(longHit.clues).toHaveLength(1);
       expect(longHit.clues[0]?.truncated).toBe(true);
       expect(longHit.text).toContain(`（原文 ${longBody.length} 字）`);
 
-      const blobHit = store.precheck(["project-a"], "HugeBlobEntity_91");
+      const blobHit = store.directory.precheck(
+        ["project-a"],
+        "HugeBlobEntity_91",
+      );
       expect(blobHit.clues).toHaveLength(1);
       expect(blobHit.clues[0]?.truncated).toBe(true);
       expect(blobHit.clues[0]?.originalLength).toBe(hugeBody.length);
       expect(blobHit.text).toContain(`（原文 ${hugeBody.length} 字）`);
 
       // I. Max 3 clues cap and <= 400 tokens budget (plus strict tighter budget enforcement)
-      const capped = store.precheck(
+      const capped = store.directory.precheck(
         ["project-a"],
         "QuorumSig_55 and BeaconNode_66",
       );
@@ -2054,7 +2127,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(capped.estimatedTokens).toBeLessThanOrEqual(400);
       expect(estimateTokens(capped.text)).toBeLessThanOrEqual(400);
 
-      const tightBudget = store.precheck(
+      const tightBudget = store.directory.precheck(
         ["project-a"],
         "QuorumSig_55 and BeaconNode_66",
         { maxTokens: 130 },
@@ -2063,14 +2136,14 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(estimateTokens(tightBudget.text)).toBeLessThanOrEqual(130);
 
       // J. formatPromptNote appends clues at end on hit, appends nothing on miss, and omits L0/L1 when includeDirectory=false
-      store.setHotCache("project-a", {
+      store.cache.setHotCache("project-a", {
         key: "build_tool",
         value: "pnpm",
       });
-      const baseNote = store.formatPromptNote(["project-a"], {
+      const baseNote = store.directory.formatPromptNote(["project-a"], {
         excludeSessionId: "conv:current",
       });
-      const missNote = store.formatPromptNote(["project-a"], {
+      const missNote = store.directory.formatPromptNote(["project-a"], {
         excludeSessionId: "conv:current",
         precheck: {
           query: "普通日常问候",
@@ -2080,7 +2153,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       });
       expect(missNote).toBe(baseNote);
 
-      const hitNote = store.formatPromptNote(["project-a"], {
+      const hitNote = store.directory.formatPromptNote(["project-a"], {
         excludeSessionId: "conv:current",
         precheck: {
           query: "帮我查下 ZephyrEngine",
@@ -2092,7 +2165,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(hitNote.slice(baseNote.length)).toContain("Historical clues");
       expect(hitNote.slice(baseNote.length)).toContain("ZephyrEngine");
 
-      const followUpOnly = store.formatPromptNote(["project-a"], {
+      const followUpOnly = store.directory.formatPromptNote(["project-a"], {
         excludeSessionId: "conv:current",
         includeDirectory: false,
         precheck: {
@@ -2113,15 +2186,19 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       } finally {
         rawDb.close();
       }
-      expect(store.precheck(["project-a"], "ZephyrEngine").text).toBe("");
-      const degradedNote = store.formatPromptNote(["project-a"], {
+      expect(store.directory.precheck(["project-a"], "ZephyrEngine").text).toBe(
+        "",
+      );
+      const degradedNote = store.directory.formatPromptNote(["project-a"], {
         excludeSessionId: "conv:current",
         precheck: { query: "ZephyrEngine" },
       });
       expect(degradedNote).toBe(baseNote);
 
       store.close();
-      expect(store.precheck(["project-a"], "ZephyrEngine").text).toBe("");
+      expect(store.directory.precheck(["project-a"], "ZephyrEngine").text).toBe(
+        "",
+      );
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
@@ -2198,7 +2275,11 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
 
   it("retries a failed history sync and tracks a queued reply with a reused rowid until completion", async () => {
     const world = await World.start({
-      runtimes: registryOf(runtimeOf("claude", (turn) => turn.say("ok"))),
+      runtimes: registryOf(
+        runtimeOf("claude", (turn) => {
+          turn.say("ok");
+        }),
+      ),
     });
     try {
       const agent = await world.agent("Ada");
@@ -2227,7 +2308,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         return timeline.reply(conversationId, agent.id, question);
       });
       const fail = vi
-        .spyOn(memoryLog.store(), "rebuildSessionIndex")
+        .spyOn(memoryLog.store().journal, "rebuildSessionIndex")
         .mockImplementationOnce(() => {
           throw new Error("index failed");
         });
@@ -2256,7 +2337,11 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
 
   it("indexes a different chat reusing rowids released by a rewind", async () => {
     const world = await World.start({
-      runtimes: registryOf(runtimeOf("claude", (turn) => turn.say("ok"))),
+      runtimes: registryOf(
+        runtimeOf("claude", (turn) => {
+          turn.say("ok");
+        }),
+      ),
     });
     try {
       const { project } = await world.call<ProjectResults["create"]>(
@@ -2294,7 +2379,8 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       // A second append into the freed tail is already above the new cursor. It must
       // not invalidate this chat's entire history a second time.
       const revision = () =>
-        world.host.store.value<number>(
+        world.host.store.readValue(
+          sqlNumber,
           "SELECT history_revision FROM conversation WHERE id = ?",
           second.id,
         );
@@ -2318,7 +2404,11 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
 
   it("refreshes the log only once per memory.readScope and checks project visibility on the next read", async () => {
     const world = await World.start({
-      runtimes: registryOf(runtimeOf("claude", (turn) => turn.say("ok"))),
+      runtimes: registryOf(
+        runtimeOf("claude", (turn) => {
+          turn.say("ok");
+        }),
+      ),
     });
     try {
       const { project } = await world.call<ProjectResults["create"]>(
@@ -2944,8 +3034,10 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       );
 
       // Create task in projA: R1 finish_task + R2 ordinary follow-up reply (omitted from task_activity)
-      const taskA = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
+      const createdTasks = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
           conversationId: home.id,
           projectId: projA.id,
           tasks: [
@@ -2955,8 +3047,9 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
               assignee: agent.id,
             },
           ],
-        })
-      ).tasks[0]!;
+        },
+      );
+      const taskA = expectPresent(createdTasks.tasks[0]);
       await until(
         () =>
           world.host.product.tasks.board.detail(taskA.id)?.runs[0]?.status ===
@@ -2972,8 +3065,10 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       );
 
       // Create a second task in projB to verify Worker cross-project scope isolation
-      const taskB = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
+      const createdTasks2 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
           conversationId: home.id,
           projectId: projB.id,
           tasks: [
@@ -2983,8 +3078,9 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
               assignee: agent.id,
             },
           ],
-        })
-      ).tasks[0]!;
+        },
+      );
+      const taskB = expectPresent(createdTasks2.tasks[0]);
       await until(
         () =>
           world.host.product.tasks.board.detail(taskB.id)?.runs[0]?.status ===
@@ -3025,11 +3121,11 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
           detail: "summary",
         });
         expect(summaryRes.isError).toBe(false);
-        const match = /memory_read\(session_id="(conv:[^"]+)"\)/.exec(
+        const match = /memory_read\(session_id="(conv:[^"]+)"\)/u.exec(
           summaryRes.text,
         );
         assert.isNotNull(match);
-        const sessionId = match[1]!;
+        const sessionId = expectPresent(match[1]);
 
         const fullRes = await callMcp(leaderOn.server, "get_task", {
           task: `#${taskA.number}`,
@@ -3184,7 +3280,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       const refineGate = Promise.withResolvers<string | null>();
       const plugin = new MemoryLogPlugin({
         dataDir: dir,
-        hostDb,
+        source: new MemoryLogSource(hostDb),
         warn: () => {},
         resolvers: {
           conversationScope: () => projectScope("p1"),
@@ -3208,7 +3304,9 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       refineGate.resolve("stale summary covering only seq 1");
       expect(await refining).toBe(false);
 
-      const index = plugin.store().listSessionIndex([projectScope("p1")])[0];
+      const index = plugin
+        .store()
+        .directory.listSessionIndex([projectScope("p1")])[0];
       assert.isDefined(index);
       expect(index.endSeq).toBe(2);
       expect(index.source).toBe("auto");
@@ -3245,7 +3343,9 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         "OFF->ON->OFF converges to disabled",
       );
       // Let any queued microtasks drain and confirm no late inversion.
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 40);
+      });
       expect(plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)).toBe(false);
 
       // ON -> OFF -> ON synchronously
@@ -3262,7 +3362,9 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
           memory.view().logIndex?.enabled === true,
         "ON->OFF->ON converges to enabled",
       );
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 40);
+      });
       expect(plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)).toBe(true);
     } finally {
       await world.stop();
@@ -3360,9 +3462,11 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       const freshLeaderPrompt = prompts.at(-1) ?? "";
       expect(freshLeaderPrompt).toContain("User prefers short Chinese replies");
       expect(freshLeaderPrompt).toContain("editor_choice: Use Neovim");
-      expect(freshLeaderPrompt.match(/Past preferences/g)?.length ?? 0).toBe(1);
+      expect(freshLeaderPrompt.match(/Past preferences/gu)?.length ?? 0).toBe(
+        1,
+      );
       expect(
-        freshLeaderPrompt.match(/SQLite three-tier log/g)?.length ?? 0,
+        freshLeaderPrompt.match(/SQLite three-tier log/gu)?.length ?? 0,
       ).toBe(1);
 
       // Follow-up turn on the same live session skips both local injections
@@ -3448,7 +3552,11 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
           const body = JSON.parse(String(init?.body ?? "{}")) as {
             query?: string;
           };
-          if (targetUrl.endsWith("/search") && body.query) {
+          if (
+            targetUrl.endsWith("/search") &&
+            body.query !== undefined &&
+            body.query !== ""
+          ) {
             everosQueries.push(body.query);
           }
           return Response.json({
@@ -3735,9 +3843,9 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
     const baseTs = Date.UTC(2026, 11, 20, 9, 0, 0);
     const addSession = (
       id: string,
-      extra: Partial<Parameters<typeof store.upsertSession>[0]> = {},
-    ) =>
-      store.upsertSession({
+      extra: Partial<Parameters<typeof store.journal.upsertSession>[0]> = {},
+    ) => {
+      store.journal.upsertSession({
         id,
         scope: "project-setsuna",
         projectId: "setsuna",
@@ -3745,10 +3853,11 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         startedAt: baseTs,
         ...extra,
       });
+    };
     const addEvent = (
-      input: Parameters<typeof store.appendEvent>[0],
+      input: Parameters<typeof store.journal.appendEvent>[0],
     ): number => {
-      const id = store.appendEvent(input);
+      const id = store.journal.appendEvent(input);
       assert.isNotNull(id);
       return id;
     };
@@ -3767,7 +3876,10 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       });
 
     try {
-      const migratedIndex = store.listSessionIndex(["project-setsuna"], 10);
+      const migratedIndex = store.directory.listSessionIndex(
+        ["project-setsuna"],
+        10,
+      );
       const migratedAuto = migratedIndex.find(
         (r) => r.sessionId === "conv:legacy",
       );
@@ -3791,7 +3903,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         "user",
       );
       expect(
-        store.queryReadOnly(
+        store.history.queryReadOnly(
           ["project-setsuna"],
           "SELECT id, project_name FROM v_sessions WHERE id = 'conv:legacy'",
         ).rows,
@@ -3826,7 +3938,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         toolName: "call_mcp_tool",
         content: '{"ok":true}',
       });
-      const purified = store.rebuildSessionIndex("conv:tool-tail");
+      const purified = store.journal.rebuildSessionIndex("conv:tool-tail");
       assert.isNotNull(purified);
       expect(purified.projectName).toBe("Setsuna");
       expect(purified.summary).toContain("Latest: 已定位根因并完成修复提交。");
@@ -3852,7 +3964,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         content: "[run_completed] Probe passed cleanly",
       });
       expect(
-        store.rebuildSessionIndex("task:only-activity")?.summary,
+        store.journal.rebuildSessionIndex("task:only-activity")?.summary,
       ).toContain("Latest: [run_completed] Probe passed cleanly");
 
       // 3. L0 source_event_ids -> events.ts date join + cross-scope timestamp isolation
@@ -3868,13 +3980,13 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         "secret event on 2025-01-02",
         "user",
       );
-      store.setHotCache("project-setsuna", {
+      store.cache.setHotCache("project-setsuna", {
         key: "design_lint",
         value: "Always run pnpm lint:client",
         sourceEventIds: [legacyEv, secretEv],
         now: Date.UTC(2026, 11, 25, 12, 0, 0),
       });
-      const overview = store.overview(["project-setsuna"]);
+      const overview = store.directory.overview(["project-setsuna"]);
       expect(overview.hotCache[0]?.projectName).toBe("Setsuna");
       expect(overview.hotCache[0]?.sourceDate).toBe("2026-11-05");
 
@@ -3892,7 +4004,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         });
         say(`conv:exec-${i}`, ts + 1000, `Execute task ${i}`, "user");
         say(`conv:exec-${i}`, ts + 2000, `Completed task ${i} cleanly`);
-        store.rebuildSessionIndex(`conv:exec-${i}`);
+        store.journal.rebuildSessionIndex(`conv:exec-${i}`);
 
         addSession(`task:${taskId}`, {
           taskId,
@@ -3916,10 +4028,10 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
             content: "[comment] Extra review note on task 8",
           });
         }
-        store.rebuildSessionIndex(`task:${taskId}`);
+        store.journal.rebuildSessionIndex(`task:${taskId}`);
       }
 
-      const promptNote = store.formatPromptNote([
+      const promptNote = store.directory.formatPromptNote([
         "personal",
         "project-setsuna",
       ]);
@@ -3938,25 +4050,33 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       expect(promptNote).not.toContain("task:dedup-t1 [seq 1..1]");
       expect(promptNote).toContain("(+ task:dedup-t8 [seq 1..2])");
 
-      const insideTask1Note = store.formatPromptNote(["project-setsuna"], {
-        excludeSessionId: "conv:exec-1",
-      });
+      const insideTask1Note = store.directory.formatPromptNote(
+        ["project-setsuna"],
+        {
+          excludeSessionId: "conv:exec-1",
+        },
+      );
       expect(insideTask1Note).not.toContain("conv:exec-1");
       expect(insideTask1Note).not.toContain("task:dedup-t1");
-      const insideTask8Note = store.formatPromptNote(["project-setsuna"], {
-        excludeSessionId: "conv:exec-8",
-      });
+      const insideTask8Note = store.directory.formatPromptNote(
+        ["project-setsuna"],
+        {
+          excludeSessionId: "conv:exec-8",
+        },
+      );
       expect(insideTask8Note).not.toContain("conv:exec-8");
       expect(insideTask8Note).toContain("task:dedup-t8 [seq 1..2]");
 
       for (let i = 1; i <= 10; i += 1) {
-        store.setHotCache("project-setsuna", {
+        store.cache.setHotCache("project-setsuna", {
           key: `bulky_key_${i}`,
           value: `${"segment_".repeat(45)}LINE_TAIL_OK_${i}`,
           now: dec25 + i,
         });
       }
-      const budgetedNote = store.formatPromptNote(["project-setsuna"]);
+      const budgetedNote = store.directory.formatPromptNote([
+        "project-setsuna",
+      ]);
       expect(budgetedNote.length).toBeLessThanOrEqual(4000);
       const noteLines = budgetedNote.split("\n");
       for (const line of noteLines) {
@@ -3990,14 +4110,14 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         "zephyr retry loop tuned throttle window",
       );
       const searchIds = (q: string) =>
-        store
+        store.history
           .search(["project-setsuna"], q, {
             sessionId: "conv:fts-or",
             limit: 5,
           })
           .map((h) => h.eventId);
 
-      const orHits = store.search(
+      const orHits = store.history.search(
         ["project-setsuna"],
         "how to inspect zephyr throttle nonexistent_token_xyz",
         { sessionId: "conv:fts-or", limit: 5 },
@@ -4062,7 +4182,9 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
   });
 
   it("restores invalidated and superseded L0 hot cache entries within authorized scope while preserving unique active key", async () => {
-    const runtime = runtimeOf("claude", (turn) => turn.say("ok"));
+    const runtime = runtimeOf("claude", (turn) => {
+      turn.say("ok");
+    });
     const world = await World.start({ runtimes: registryOf(runtime) });
     const dirA = tempDir("yuki-restore-a-");
     const dirB = tempDir("yuki-restore-b-");
@@ -4100,7 +4222,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         conversationId: chatA,
         text: "Project A unique marker orion_pipeline_77",
       });
-      await world.settled(chatA, sent.replies[0]!.id, "done");
+      await world.settled(chatA, expectPresent(sent.replies[0]).id, "done");
 
       const leaderHits = await call("searchMemory", {
         conversationId: home.id,
@@ -4121,7 +4243,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         conversationId: chatA,
         key: "merge_policy",
         value: "Use squash merge",
-        sourceEventIds: [leaderHits.hits[0]!.eventId],
+        sourceEventIds: [expectPresent(leaderHits.hits[0]).eventId],
       });
       const { entry: v2 } = await call("setMemoryCache", {
         conversationId: chatA,
@@ -4218,7 +4340,11 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       ) => world.call<MemoryResults[A]>("memory", action, args);
       const sendDone = async (conversationId: string, text: string) => {
         const sent = await world.send({ conversationId, text });
-        await world.settled(conversationId, sent.replies[0]!.id, "done");
+        await world.settled(
+          conversationId,
+          expectPresent(sent.replies[0]).id,
+          "done",
+        );
       };
 
       expect(world.ops()).toEqual(
@@ -4352,7 +4478,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         ).hits,
       ).toEqual([]);
 
-      const alphaEvId = alphaHits.hits[0]!.eventId;
+      const alphaEvId = expectPresent(alphaHits.hits[0]).eventId;
       const { entry: alphaNote } = await mem("setNote", {
         scope: scopeA,
         key: "Deploy rule",
@@ -4399,8 +4525,8 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       ).toBe("active");
 
       // Paginated transcript + >16KB event_blobs slice reading + cross-scope refusal
-      const sid = alphaData.sessions[0]!.id;
-      const hugeId = world.host.product.memoryLog.store().appendEvent({
+      const sid = expectPresent(alphaData.sessions[0]).id;
+      const hugeId = world.host.product.memoryLog.store().journal.appendEvent({
         sessionId: sid,
         ts: Date.now(),
         role: "tool",
@@ -4452,7 +4578,9 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       expect(ov.scopes.find((s) => s.scope === scopeA)?.notesCount).toBe(1);
     } finally {
       await world.stop();
-      for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+      for (const dir of dirs) {
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   }, 30_000);
 });

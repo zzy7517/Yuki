@@ -5,17 +5,19 @@ import {
   gitTarget,
 } from "../tasks/branch-name";
 import { RuntimeButton } from "../settings/agents/runtime";
-import type {
-  BoardTaskView,
-  MessageView,
-  TaskDraftData,
-  TaskDraftStatus,
-  TaskResults,
-} from "@yuki/client-contracts";
-import { Banner, Descriptions, FormField } from "../../ui";
-import { draftStatus } from "@yuki/client-contracts";
-import { cleanup, signal, View, windowSize } from "nsh";
 import {
+  type BoardTaskView,
+  type MessageView,
+  type TaskDraftData,
+  type TaskDraftStatus,
+  type TaskResults,
+  draftStatus,
+  type AgentView,
+} from "@yuki/client-contracts";
+import {
+  Banner,
+  Descriptions,
+  FormField,
   ActionItem,
   ActionMenu,
   Button,
@@ -30,9 +32,16 @@ import {
   SmoothScroll,
   textFaces,
   textStyle,
-} from "../../components";
+  border,
+  control,
+  space,
+  Segmented,
+} from "../../ui";
+
+import { cleanup, signal, View, windowSize, type JSX } from "nsh";
+
 import { showToast } from "../../components/toast";
-import { border, control, space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { shortcuts } from "../../ui/behaviors";
 import { agentAllowedOnMachine } from "../../services/agent-machine";
@@ -41,7 +50,6 @@ import { problemText } from "../../services/problem-text";
 import { prepareTaskSubmission } from "../../services/upload-queue";
 import { dispatchLabel } from "../tasks/dispatch";
 import { createDescription, DescriptionBox } from "../tasks/description-box";
-import { Segmented } from "../../ui/tabs";
 
 import { draftTitle } from "./draft-title";
 
@@ -53,8 +61,8 @@ const dialogHeight = "85%";
 
 /** A task's title as a toast's second line: long ones are cut. */
 const TOAST_TITLE_MAX = 80;
-function toastTitle(title: string) {
-  const line = title.replace(/\s+/g, " ").trim();
+function toastTitle(title: string): string {
+  const line = title.replaceAll(/\s+/gu, " ").trim();
   return line.length > TOAST_TITLE_MAX
     ? `${line.slice(0, TOAST_TITLE_MAX - 1).trimEnd()}…`
     : line;
@@ -76,11 +84,11 @@ export function TaskDraftDetail(props: {
   projectNames?: string[];
   phone: boolean;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const color = colors();
   const type = textFaces();
-  const data = () => props.message.data as unknown as Partial<TaskDraftData>;
+  const data = (): Partial<TaskDraftData> => props.message.data;
   const initialTitle =
     typeof props.message.data.title === "string"
       ? props.message.data.title
@@ -112,30 +120,49 @@ export function TaskDraftDetail(props: {
   >(data().bugReview);
   const override = signal<string | null>(data().modelOverride ?? null);
   /** The machines the draft's projects are on: who can run the task has to run on every one of them. */
-  const projectMachineIds = () => {
+  const projectMachineIds = (): string[] => {
     const machine = data().dispatch && host.agent(data().assignee)?.machineId;
     if (typeof machine === "string") {
       return [machine];
     }
     const projects = host.projects();
     const parent = host.tasks().find((one) => one.id === data().parentId);
-    if (!data().projectId && parent?.machineId) return [parent.machineId];
+    if (
+      (data().projectId ?? "") === "" &&
+      parent?.machineId !== undefined &&
+      parent.machineId !== null &&
+      parent.machineId !== ""
+    ) {
+      return [parent.machineId];
+    }
     const explicit = data().projectId ?? parent?.projectId;
     if (typeof explicit === "string" && explicit !== "") {
       const target = projects.find(
         (entry) => entry.id === explicit && entry.kind !== "agent_home",
       );
-      return target?.machineId ? [target.machineId] : [];
+      return target?.machineId !== undefined &&
+        target.machineId !== null &&
+        target.machineId !== ""
+        ? [target.machineId]
+        : [];
     }
     const conversation = host.conversation(props.message.conversationId);
-    if (conversation === undefined) return [];
+    if (conversation === undefined) {
+      return [];
+    }
     const ids = conversation.projectIds ?? [conversation.projectId];
     const machines = new Set<string>();
     for (const id of ids) {
       const project = projects.find(
         (entry) => entry.id === id && entry.kind !== "agent_home",
       );
-      if (project?.machineId) machines.add(project.machineId);
+      if (
+        project?.machineId !== undefined &&
+        project.machineId !== null &&
+        project.machineId !== ""
+      ) {
+        machines.add(project.machineId);
+      }
     }
     return [...machines];
   };
@@ -144,7 +171,7 @@ export function TaskDraftDetail(props: {
    * in this chat or not. The one the draft names stays in the list even when the page cannot vouch
    * for it, so a choice is never silently swapped for another.
    */
-  const candidates = () => {
+  const candidates = (): AgentView[] => {
     const machines = projectMachineIds();
     const people = host
       .people()
@@ -156,14 +183,17 @@ export function TaskDraftDetail(props: {
             ),
       );
     const chosen = assignee();
-    if (chosen === "" || people.some((entry) => entry.id === chosen))
+    if (chosen === "" || people.some((entry) => entry.id === chosen)) {
       return people;
+    }
     const named = host.agent(chosen);
     return named === undefined ? people : [named, ...people];
   };
-  const assigneeName = () => {
+  const assigneeName = (): string => {
     const id = assignee();
-    if (id === "") return uiText("unassigned");
+    if (id === "") {
+      return uiText("unassigned");
+    }
     return host.state().missing.agents
       ? id
       : (host.agentDisplay(id)?.name ?? id);
@@ -177,17 +207,17 @@ export function TaskDraftDetail(props: {
   cleanup(() => {
     open = false;
   });
-  const discarded = () => data().discarded === true;
-  const pending = () => !discarded();
+  const discarded = (): boolean => data().discarded === true;
+  const pending = (): boolean => !discarded();
   const description = createDescription({
     text: data().description ?? "",
     agents: () =>
       [data().assignee, props.message.agentId].filter(
-        (id): id is string => !!id,
+        (id): id is string => id !== undefined && id !== null && id !== "",
       ),
     onSubmit: () => void confirm(),
   });
-  const canConfirm = () =>
+  const canConfirm = (): boolean =>
     pending() &&
     Boolean(title().trim()) &&
     branch.valid() &&
@@ -196,9 +226,11 @@ export function TaskDraftDetail(props: {
     // A host that cannot decide a draft has nothing to confirm it with.
     host.can("tasks.confirmDraft") &&
     host.state().status === "open";
-  async function confirm() {
+  async function confirm(): Promise<void> {
     branch.reveal();
-    if (!canConfirm()) return;
+    if (!canConfirm()) {
+      return;
+    }
     busy.set(true);
     failure.set("");
     const text = description.read();
@@ -228,10 +260,12 @@ export function TaskDraftDetail(props: {
               : {}),
             // Who does it, as the form now shows it: the draft's own is kept when untouched.
             ...(assignee() === "" ? {} : { assignee: assignee() }),
-            ...(override() || data().modelOverride
+            ...((override() ?? "") !== "" || (data().modelOverride ?? "") !== ""
               ? { modelOverride: override() }
               : {}),
-            ...(data().projectId ? { projectId: data().projectId } : {}),
+            ...((data().projectId ?? "") !== ""
+              ? { projectId: data().projectId }
+              : {}),
           },
         },
       );
@@ -252,7 +286,7 @@ export function TaskDraftDetail(props: {
       ),
       body: toastTitle(task.title),
     });
-    if (missing > 0)
+    if (missing > 0) {
       showToast({
         title: uiText(
           missing === 1 ? "taskPictureNotSent" : "taskPicturesNotSent",
@@ -260,10 +294,13 @@ export function TaskDraftDetail(props: {
         ),
         tone: "warning",
       });
-    if (open) props.onClose();
+    }
+    if (open) {
+      props.onClose();
+    }
   }
   /** A row of a project the task targets: explicit cross-project target when set, else the group's. */
-  const execution = () => {
+  const execution = (): { label: string; value: string }[] => {
     const explicit = data().projectId;
     const names =
       typeof explicit === "string" && explicit !== ""
@@ -279,17 +316,22 @@ export function TaskDraftDetail(props: {
       items.push({ label: uiText("executor"), value: dispatchLabel(dispatch) });
     }
     const reviewer = data().bugReviewDispatch;
-    if (reviewer && review()?.tier === reviewer.tier)
+    if (reviewer && review()?.tier === reviewer.tier) {
       items.push({
         label: uiText("bugReview"),
         value: dispatchLabel(reviewer),
       });
+    }
     const base = data().base;
-    if (base) items.push({ label: uiText("draftBase"), value: base });
+    if (base !== undefined && base !== "") {
+      items.push({ label: uiText("draftBase"), value: base });
+    }
     return items;
   };
-  const taskName = (id: string) => {
-    if (host.state().missing.tasks) return id;
+  const taskName = (id: string): string => {
+    if (host.missing("tasks")) {
+      return id;
+    }
     const task =
       host.tasks().find((task) => task.id === id) ??
       host
@@ -317,7 +359,11 @@ export function TaskDraftDetail(props: {
         <Banner tone="warning" text={uiText("connectionLostReconnecting")} />
       </If>
       <SmoothScroll
-        ref={(node) => queueMicrotask(() => node.focus())}
+        ref={(node) => {
+          queueMicrotask(() => {
+            node.focus();
+          });
+        }}
         role="region"
         focusable
         accessibilityLabel={draftTitle(props.message)}
@@ -408,7 +454,9 @@ export function TaskDraftDetail(props: {
                           <ActionItem
                             label={entry().name}
                             checked={assignee() === entry().id}
-                            onSelect={() => assignee.set(entry().id)}
+                            onSelect={() => {
+                              assignee.set(entry().id);
+                            }}
                           />
                         )}
                       </Each>

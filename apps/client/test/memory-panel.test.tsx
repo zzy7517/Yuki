@@ -102,7 +102,7 @@ test("an empty scope has no fake memories or page controls", async () => {
 });
 
 for (const mode of ["legacy", "worker", "archived"]) {
-  test(mode + " conversations do not offer memory", async () => {
+  test(`${mode} conversations do not offer memory`, async () => {
     const app = await show(mode);
     await app.waitFor("text:No memory offered");
     expect(app.shows("label:Project memory")).toBe(false);

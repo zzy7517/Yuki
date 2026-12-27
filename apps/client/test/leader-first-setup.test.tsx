@@ -1,5 +1,4 @@
-import type { App } from "nsh/test";
-import { expect, open, test } from "nsh/test";
+import { type App, expect, open, test } from "nsh/test";
 
 // The first Leader. Asked for one unasked, the host seats this computer's one agent or its
 // default; where that one cannot be a Leader (the host's `canLead` false, as with Mistral Vibe),

@@ -1,10 +1,14 @@
-import type { JSX } from "nsh";
-import { Notifications } from "nsh";
-import { grow, SmoothScroll } from "../../components";
-import { ToggleSwitch } from "../../ui/selection-controls";
+import { type JSX, Notifications } from "nsh";
+
 import { uiText } from "../../i18n";
 import { NotificationPreferences } from "../../services/notification-preferences";
-import { SettingGroup, SettingRow } from "../../ui";
+import {
+  SettingGroup,
+  SettingRow,
+  grow,
+  SmoothScroll,
+  ToggleSwitch,
+} from "../../ui";
 import { SettingsPageContainer } from "./layout";
 
 /**
@@ -14,9 +18,9 @@ import { SettingsPageContainer } from "./layout";
  */
 export function NotificationSettings(
   props: { phone?: boolean; header?: JSX.Element } = {},
-) {
+): JSX.Element {
   const notes = NotificationPreferences();
-  async function setSystem(next: boolean) {
+  async function setSystem(next: boolean): Promise<void> {
     if (!next) {
       notes.setSystem(false);
       return;

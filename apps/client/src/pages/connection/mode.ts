@@ -4,7 +4,9 @@ import { localHostDetail, LocalHostError } from "./local-host";
 export type ConnectionMode = "desktop-local" | "mobile-pair" | "web";
 
 export function connectionMode(os: string): ConnectionMode {
-  if (os === "web") return "web";
+  if (os === "web") {
+    return "web";
+  }
   return ["macos", "linux", "windows"].includes(os)
     ? "desktop-local"
     : "mobile-pair";
@@ -19,9 +21,12 @@ export interface LocalHostFailure {
 export function localHostFailure(cause: unknown): LocalHostFailure {
   const kind = cause instanceof LocalHostError ? cause.kind : "start";
   const detail = localHostDetail(cause);
-  if (kind === "checksum") return { kind, detail };
-  if (kind === "offline" || kind === "interrupted")
+  if (kind === "checksum") {
+    return { kind, detail };
+  }
+  if (kind === "offline" || kind === "interrupted") {
     return { kind: "offline", detail };
+  }
   return { kind: "local", detail };
 }
 
@@ -43,8 +48,14 @@ export interface LoadingSkeletonState {
 export function shouldShowLoadingSkeleton(
   state: LoadingSkeletonState,
 ): boolean {
-  if (state.hasConnected) return false;
-  if (state.startingLocal || state.resolvingOffer) return true;
-  if (state.hasLocalStartFailure || state.userConnecting) return false;
+  if (state.hasConnected) {
+    return false;
+  }
+  if (state.startingLocal || state.resolvingOffer) {
+    return true;
+  }
+  if (state.hasLocalStartFailure || state.userConnecting) {
+    return false;
+  }
   return state.hasAddress && state.failures === 0;
 }

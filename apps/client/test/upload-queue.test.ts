@@ -23,8 +23,10 @@ function hostWith(
       args: Record<string, unknown>,
     ) => {
       calls.push([target, action, args]);
-      if (refuse(action, args)) throw new Error("the link dropped");
-      if (action === "attach")
+      if (refuse(action, args)) {
+        throw new Error("the link dropped");
+      }
+      if (action === "attach") {
         return {
           attachment: {
             id: args.uploadId,
@@ -33,6 +35,7 @@ function hostWith(
             size: 3,
           },
         };
+      }
       return {};
     },
   };

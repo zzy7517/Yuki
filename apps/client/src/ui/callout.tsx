@@ -1,8 +1,7 @@
-import type { JSX, ViewStyle } from "nsh";
+import { type JSX, type ViewStyle, View } from "nsh";
 import type { IconName } from "./icons";
-import type { light } from "./theme";
-import { View } from "nsh";
-import { colors, row } from "./theme";
+import { type light, colors, row } from "./theme";
+
 import { icon, radius, space, weight } from "./tokens";
 import { Selectable } from "./selectable";
 import { Icon, Label } from "./text";
@@ -39,12 +38,12 @@ export function Callout(props: {
   inline?: boolean;
   actions?: JSX.Element;
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   const c = colors();
-  const tone = () => props.tone ?? "neutral";
+  const tone = (): CalloutTone => props.tone ?? "neutral";
   const palette = () => toneStyles[tone()];
   const glyph = () => props.icon ?? palette().defaultIcon;
-  const isAlert = () =>
+  const isAlert = (): boolean =>
     props.alert ?? (tone() === "danger" || tone() === "warning");
   return (
     <View
@@ -54,10 +53,10 @@ export function Callout(props: {
         ...row,
         alignItems: "flex-start",
         gap: space[8],
-        paddingHorizontal: props.inline ? space[16] : space[12],
-        paddingVertical: props.inline ? space[16] : space[8],
-        backgroundColor: props.inline ? undefined : c().surface,
-        borderWidth: props.inline ? 0 : 1,
+        paddingHorizontal: props.inline === true ? space[16] : space[12],
+        paddingVertical: props.inline === true ? space[16] : space[8],
+        backgroundColor: props.inline === true ? undefined : c().surface,
+        borderWidth: props.inline === true ? 0 : 1,
         borderColor: c().border,
         borderRadius: radius.lg,
         ...props.style,
@@ -73,8 +72,12 @@ export function Callout(props: {
         else={
           <View style={{ flex: 1, minWidth: 0, gap: space[4] }}>
             <Label
-              variant={props.inline ? "body" : "small"}
-              weight={props.description ? weight.strong : weight.regular}
+              variant={props.inline === true ? "body" : "small"}
+              weight={
+                props.description !== undefined && props.description !== ""
+                  ? weight.strong
+                  : weight.regular
+              }
               tone={palette().text}
             >
               {props.title}
@@ -89,8 +92,12 @@ export function Callout(props: {
       >
         <Selectable style={{ flex: 1, minWidth: 0, gap: space[4] }}>
           <Label
-            variant={props.inline ? "body" : "small"}
-            weight={props.description ? weight.strong : weight.regular}
+            variant={props.inline === true ? "body" : "small"}
+            weight={
+              props.description !== undefined && props.description !== ""
+                ? weight.strong
+                : weight.regular
+            }
             tone={palette().text}
           >
             {props.title}
@@ -111,7 +118,10 @@ export function Callout(props: {
  * A compact single-line warning callout with the design's 12px Warning mark before it:
  * solid in list rows, or outline where the design draws one.
  */
-export function WarningLine(props: { text: string; outline?: boolean }) {
+export function WarningLine(props: {
+  text: string;
+  outline?: boolean;
+}): JSX.Element {
   return (
     <View
       style={{
@@ -123,7 +133,7 @@ export function WarningLine(props: { text: string; outline?: boolean }) {
     >
       <View style={{ height: space[16], justifyContent: "center" }}>
         <Icon
-          name={props.outline ? "warning" : "warningFill"}
+          name={props.outline === true ? "warning" : "warningFill"}
           size={icon.sm}
           tone="warning"
         />

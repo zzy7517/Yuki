@@ -1,5 +1,5 @@
 /*
- * A client for the tests: the real one. `@yuki/client-contracts/wire` is the Wire class the
+ * A client for the tests: the real one. `@yuki/client-transport` is the Wire class the
  * clients hold (web, desktop, phone), over a real WebSocket; a test that goes through it goes
  * through what a user's client goes through.
  */
@@ -9,11 +9,23 @@ import {
   initialWireState,
   type WebSocketLike,
   type WireState,
-} from "@yuki/client-contracts/wire";
+} from "@yuki/client-transport";
+import type { OperationResultOf } from "@yuki/client-contracts";
 import WebSocket from "ws";
+
+/** Test cases also send deliberately invalid payloads, which the host must refuse. */
+interface Call {
+  <Target extends string, Action extends string>(
+    target: Target,
+    action: Action,
+    args?: unknown,
+  ): Promise<OperationResultOf<Target, Action>>;
+  <Given>(target: string, action: string, args?: unknown): Promise<Given>;
+}
 
 export interface Client {
   readonly wire: Wire;
+  readonly call: Call;
   /** What the client holds, as its pages read it. */
   state(): WireState;
   /** Resolves when the host said hello. */
@@ -40,7 +52,9 @@ export function connect(
     },
   };
   let saidHello: () => void = () => undefined;
-  const greeted = new Promise<void>((resolve) => (saidHello = resolve));
+  const greeted = new Promise<void>((resolve) => {
+    saidHello = resolve;
+  });
   const wire = new Wire({
     open: (events) =>
       fromWebSocket(
@@ -52,19 +66,50 @@ export function connect(
     observer: { hello: saidHello },
   });
   wire.connect();
-  return { wire, state: () => state, greeted, close: () => wire.close() };
+
+  function call<Target extends string, Action extends string>(
+    target: Target,
+    action: Action,
+    args?: unknown,
+  ): Promise<OperationResultOf<Target, Action>>;
+  function call<Given>(
+    target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<Given>;
+  async function call(
+    target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<unknown> {
+    const reply = await wire.call(target, action, args);
+    return reply;
+  }
+  return {
+    call,
+    wire,
+    state: () => state,
+    greeted,
+    close: () => {
+      wire.close();
+    },
+  };
 }
 
 /** Wait until `ready` holds, checking often; a test fails instead of hanging. */
 export async function until(
   ready: () => boolean,
   what: string,
-  ms = 8_000,
+  ms = 8000,
 ): Promise<void> {
   const end = Date.now() + ms;
   while (!ready()) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    if (Date.now() > end) {
+      throw new Error(`timed out waiting for ${what}`);
+    }
+    await new Promise((resolve) => {
+      setTimeout(resolve, 15);
+    });
   }
 }
 

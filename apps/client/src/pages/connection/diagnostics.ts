@@ -4,6 +4,7 @@ export type ConnectionFailure =
   | "token"
   | "address"
   | "not-yuki"
+  | "protocol"
   | "local"
   | "offline"
   | "checksum"
@@ -13,32 +14,29 @@ export async function diagnose(
   address: HostAddress,
 ): Promise<ConnectionFailure> {
   const timeout = AbortSignal.timeout(3500);
-  if (address.relay) {
-    try {
-      const relayUp = new URL(
-        "/up",
-        address.relay.url.replace(/^ws/i, "http"),
-      ).toString();
-      const up = await fetch(relayUp, {
-        signal: timeout,
-        redirect: "error",
-      });
-      if (!up.ok || (await up.text()).trim() !== "ok") return "not-yuki";
-      return "lost";
-    } catch {
-      return "address";
-    }
-  }
   try {
-    const up = await fetch(`${address.origin}/up`, {
+    const url = address.relay
+      ? new URL("/up", address.relay.url.replace(/^ws/iu, "http")).toString()
+      : `${address.origin}/up`;
+    const up = await fetch(url, {
       signal: timeout,
       redirect: "error",
     });
-    if (!up.ok || (await up.text()).trim() !== "ok") return "not-yuki";
+    if (!up.ok) {
+      return "not-yuki";
+    }
+    const body = await up.text();
+    if (body.trim() !== "ok") {
+      return "not-yuki";
+    }
+    if (address.relay) {
+      return "lost";
+    }
     const reply = await fetch(`${address.origin}/ws`, {
-      headers: address.token
-        ? { Authorization: `Bearer ${address.token}` }
-        : {},
+      headers:
+        address.token !== undefined && address.token !== ""
+          ? { Authorization: `Bearer ${address.token}` }
+          : {},
       signal: timeout,
       redirect: "error",
     });

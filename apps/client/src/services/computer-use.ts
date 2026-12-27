@@ -5,8 +5,8 @@ import {
   type ComputerUseStatus,
   type InteractionView,
 } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
-import type { Layout } from "../components";
+import { WireError } from "@yuki/client-transport";
+import type { Layout } from "../ui";
 import { platform } from "nsh";
 import { uiText } from "../i18n";
 

@@ -9,7 +9,7 @@ describe("runProgram", () => {
         "-e",
         [
           "for (let i = 0; i < 400; i++) process.stderr.write(`ref-line-${String(i).padStart(4, '0')}-` + 'x'.repeat(80) + '\\n');",
-          "process.stderr.write('TAIL_MARKER\\n');",
+          String.raw`process.stderr.write('TAIL_MARKER\n');`,
           "process.stdout.write('ok');",
         ].join(" "),
       ],
@@ -28,8 +28,8 @@ describe("runProgram", () => {
       [
         "-e",
         [
-          "process.stderr.write('noise\\n'.repeat(500));",
-          "process.stderr.write('fatal: final error reason\\n');",
+          String.raw`process.stderr.write('noise\n'.repeat(500));`,
+          String.raw`process.stderr.write('fatal: final error reason\n');`,
           "process.exit(128);",
         ].join(" "),
       ],

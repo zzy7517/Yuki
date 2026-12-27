@@ -1,17 +1,19 @@
-import type { PlaceFailure } from "@yuki/client-contracts";
-import { PLACE_PROBLEMS } from "@yuki/client-contracts";
-import { WireError } from "@yuki/client-contracts/wire";
+import { type PlaceFailure, PLACE_PROBLEMS } from "@yuki/client-contracts";
+
+import { WireError } from "@yuki/client-transport";
 import { localizedText, uiText } from "../../i18n";
 
 export function placeFailure(error: unknown): PlaceFailure {
   const problem = error instanceof WireError ? error.problem : undefined;
   const code = PLACE_PROBLEMS.find((code) => code === problem?.code) ?? "other";
   const detail = problem?.params?.detail;
-  if (typeof detail === "string" && detail) return { code, detail };
+  if (typeof detail === "string" && detail) {
+    return { code, detail };
+  }
   return code === "other" ? { code, detail: String(error) } : { code };
 }
 
-export function failureText(failure: PlaceFailure) {
+export function failureText(failure: PlaceFailure): string {
   switch (failure.code) {
     case "offline":
       return localizedText("This machine is offline.", "这台机器已离线。");
@@ -78,7 +80,7 @@ export function failureText(failure: PlaceFailure) {
       );
     default:
       return (
-        failure.detail ||
+        (failure.detail ?? "") ||
         localizedText(
           "The machine could not complete this action.",
           "机器无法完成该操作。",
@@ -89,13 +91,16 @@ export function failureText(failure: PlaceFailure) {
 
 export function cloneFailureText(failure: PlaceFailure): string {
   const detail = failure.detail ?? "";
-  if (failure.code === "exists")
+  if (failure.code === "exists") {
     return uiText("apCloneExists", { path: detail });
+  }
   if (failure.code === "auth") {
-    if (/host key verification failed/i.test(detail))
+    if (/host key verification failed/iu.test(detail)) {
       return uiText("apCloneHostKey");
-    if (/permission denied \(publickey/i.test(detail))
+    }
+    if (/permission denied \(publickey/iu.test(detail)) {
       return `${uiText("apCloneKeyPassphrase")}\n${detail}`;
+    }
   }
   const words = failureText(failure);
   return detail && failure.code !== "other" ? `${words}\n${detail}` : words;

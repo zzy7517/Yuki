@@ -1,3 +1,4 @@
+import { sqlText, sqlNullableText, rowOf } from "@yuki/host-core/store";
 import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -113,12 +114,13 @@ describe("durable conversation steers", () => {
         "steer in flight",
       );
       expect(steer).toHaveBeenCalledTimes(preparing ? 0 : 1);
-      const intent = src.host.store.get<{
-        agent_id: string;
-        reply_id: string;
-        input_id: string | null;
-        outcome: string | null;
-      }>(
+      const intent = src.host.store.readOne(
+        rowOf({
+          agent_id: sqlText,
+          reply_id: sqlText,
+          input_id: sqlNullableText,
+          outcome: sqlNullableText,
+        }),
         "SELECT agent_id,reply_id,input_id,outcome FROM steer_intent WHERE message_id=?",
         input.clientId,
       );

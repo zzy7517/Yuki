@@ -23,7 +23,7 @@ import {
   type DB,
 } from "../src/db";
 import { Settings } from "../src/settings";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 
 export const FAKE_HELPER = fileURLToPath(
   new URL("fixtures/fake-computer-helper.mjs", import.meta.url),

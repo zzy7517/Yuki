@@ -6,6 +6,13 @@
  * The migration that gets an old database here is `project-directories-migration.test.ts`; this is
  * what a client calls afterwards.
  */
+import {
+  sqlText,
+  sqlNumber,
+  sqlNullableText,
+  rowOf,
+} from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import type {
   ConversationResults,
   ConversationSummary,
@@ -53,8 +60,8 @@ function worktrees(repo: string): { path: string; branch: string | null }[] {
   return git(repo, "worktree", "list", "--porcelain")
     .split("\n\n")
     .map((block) => ({
-      path: /^worktree (.+)$/m.exec(block)![1]!,
-      branch: /^branch refs\/heads\/(.+)$/m.exec(block)?.[1] ?? null,
+      path: expectPresent(expectPresent(/^worktree (.+)$/mu.exec(block))[1]),
+      branch: /^branch refs\/heads\/(.+)$/mu.exec(block)?.[1] ?? null,
     }));
 }
 
@@ -69,14 +76,20 @@ const conversationsOf = (world: World): ConversationSummary[] =>
 const projectOf = (world: World, id: string): ProjectView | undefined =>
   projectsOf(world).find((one) => one.id === id);
 
+function projectDirectoryIds(world: World, projectId: string): string[] {
+  const project = expectPresent(projectOf(world, projectId));
+  return expectPresent(project.directories).map((directory) => directory.id);
+}
+
 /** The rows a task's worktrees are kept in, in the project's order. */
 const workspacesOf = (world: World, taskId: string) =>
-  world.host.store.all<{
-    directory_id: string;
-    position: number;
-    path: string | null;
-    branch: string | null;
-  }>(
+  world.host.store.readAll(
+    rowOf({
+      directory_id: sqlText,
+      position: sqlNumber,
+      path: sqlNullableText,
+      branch: sqlNullableText,
+    }),
     "SELECT directory_id, position, path, branch FROM task_workspace WHERE task_id = ? ORDER BY position",
     taskId,
   );
@@ -120,15 +133,14 @@ async function twoDirectories(world: World): Promise<{
   // says the project worked there before, which it did not.)
   expect(added.existed).toBe(false);
   expect(added.directory.id).toBe(sdkProject.primaryDirectoryId);
-  expect(added.project.directories!.map((one) => one.id)).toEqual([
-    app.primaryDirectoryId,
-    sdkProject.primaryDirectoryId,
-  ]);
+  expect(expectPresent(added.project.directories).map((one) => one.id)).toEqual(
+    [app.primaryDirectoryId, sdkProject.primaryDirectoryId],
+  );
   return {
     app,
     sdkProject,
     sdk: added.directory,
-    appDirectoryId: app.primaryDirectoryId!,
+    appDirectoryId: expectPresent(app.primaryDirectoryId),
   };
 }
 
@@ -160,12 +172,13 @@ describe("a project's directories", () => {
         });
       const links = await Promise.all([link(), link()]);
       expect(links.map((one) => one.existed).sort()).toEqual([false, true]);
-      for (const result of links)
+      for (const result of links) {
         expect(result.project).toMatchObject({
           id: project.id,
           primaryDirectoryId: sdk.id,
           directories: [{ id: sdk.id }],
         });
+      }
       const ada = await world.agent("Ada");
       const { tasks } = await world.call<TaskResults["create"]>(
         "tasks",
@@ -238,14 +251,13 @@ describe("a project's directories", () => {
         "removeDirectory",
         { projectId: app.id, directoryId: sdk.id },
       );
-      expect(gone.project.directories!.map((one) => one.id)).toEqual([
-        appDirectoryId,
-      ]);
       expect(
-        projectOf(world, sdkProject.id)!.directories!.map((one) => one.id),
-      ).toEqual([sdk.id]);
+        expectPresent(gone.project.directories).map((one) => one.id),
+      ).toEqual([appDirectoryId]);
+      expect(projectDirectoryIds(world, sdkProject.id)).toEqual([sdk.id]);
       expect(
-        world.host.store.value<number>(
+        world.host.store.readValue(
+          sqlNumber,
           "SELECT COUNT(*) FROM directory WHERE id = ?",
           sdk.id,
         ),
@@ -284,7 +296,7 @@ describe("a project's directories", () => {
         directoryIds: [sdk.id],
         tasks: [{ title: "In the sdk", assignee: ada.id }],
       });
-      const task = made.tasks[0]!;
+      const task = expectPresent(made.tasks[0]);
       expect(task.projectId).toBe(app.id);
       expect(task.projectIds).toEqual([app.id]);
       expect(task.directoryIds).toEqual([sdk.id]);
@@ -304,8 +316,11 @@ describe("a project's directories", () => {
         () => projectOf(world, app.id)?.tasks?.total === 1,
         "the project's count of tasks",
       );
-      expect(projectOf(world, app.id)!.tasks).toEqual({ total: 1, done: 0 });
-      expect(projectOf(world, sdkProject.id)!.tasks).toEqual({
+      expect(expectPresent(projectOf(world, app.id)).tasks).toEqual({
+        total: 1,
+        done: 0,
+      });
+      expect(expectPresent(projectOf(world, sdkProject.id)).tasks).toEqual({
         total: 0,
         done: 0,
       });
@@ -336,12 +351,11 @@ describe("a project's directories", () => {
         () => projectOf(world, sdkProject.id)?.archived === true,
         "the project to read as archived",
       );
-      expect(
-        projectOf(world, sdkProject.id)!.directories!.map((one) => one.id),
-      ).toEqual([sdk.id]);
-      expect(
-        projectOf(world, app.id)!.directories!.map((one) => one.id),
-      ).toEqual([appDirectoryId, sdk.id]);
+      expect(projectDirectoryIds(world, sdkProject.id)).toEqual([sdk.id]);
+      expect(projectDirectoryIds(world, app.id)).toEqual([
+        appDirectoryId,
+        sdk.id,
+      ]);
       expect(existsSync(join(world.dataDir, "sdk"))).toBe(true);
       // A directory the chat works in is refused while it does, with what uses it.
       await expect(
@@ -372,7 +386,8 @@ describe("a project's directories", () => {
         { directory_id: sdk.id, position: 0, path: null, branch: null },
       ]);
       expect(
-        world.host.store.value<number>(
+        world.host.store.readValue(
+          sqlNumber,
           "SELECT COUNT(*) FROM project_directory WHERE project_id = ? AND directory_id = ?",
           sdkProject.id,
           sdk.id,
@@ -408,7 +423,7 @@ describe("a project's directories", () => {
         conversationId: leader,
         text: "Where do you work?",
       });
-      await world.settled(leader, sent.replies[0]!.id, "done");
+      await world.settled(leader, expectPresent(sent.replies[0]).id, "done");
       const { conversation: worker } = await world.call<
         ConversationResults["openProjectChat"]
       >("conversations", "openProjectChat", {
@@ -421,19 +436,24 @@ describe("a project's directories", () => {
           conversationId,
           text: "Where do you work?",
         });
-        await world.settled(conversationId, next.replies[0]!.id, "done");
+        await world.settled(
+          conversationId,
+          expectPresent(next.replies[0]).id,
+          "done",
+        );
       };
       await ask(worker.id);
       expect(worker.directoryIds).toEqual([appDirectoryId, sdk.id]);
       expect(told).toHaveLength(2);
-      const workspace = told[0]!.cwd!;
-      expect(workspace.startsWith(join(world.dataDir, "projects") + "/")).toBe(
+      const workspace = expectPresent(expectPresent(told[0]).cwd);
+      expect(workspace.startsWith(`${join(world.dataDir, "projects")}/`)).toBe(
         true,
       );
-      for (const name of ["app", "sdk"])
+      for (const name of ["app", "sdk"]) {
         expect(realpathSync(join(workspace, name))).toBe(
           realpathSync(join(world.dataDir, name)),
         );
+      }
       for (const turn of told) {
         expect(turn.cwd).toBe(workspace);
         expect(turn.extra).toEqual([appPath, sdkPath]);
@@ -449,13 +469,13 @@ describe("a project's directories", () => {
           agent.id,
           { project },
           "Inspect the project",
-          { id: "request-" + agent.id, go: () => true },
+          { id: `request-${agent.id}`, go: () => true },
         );
         expect(told.at(-1)).toMatchObject({
           cwd: workspace,
           extra: [appPath, sdkPath],
         });
-        expect(told.at(-1)!.text).toContain(`- sdk — ${sdkPath}`);
+        expect(expectPresent(told.at(-1)).text).toContain(`- sdk — ${sdkPath}`);
       }
       expect(told).toHaveLength(4);
       await refused(
@@ -480,7 +500,9 @@ describe("a project's directories", () => {
       });
       await ask(worker.id);
       expect(told.at(-1)).toMatchObject({ cwd: sdkPath, extra: [] });
-      expect(told.at(-1)!.text).not.toContain("[Project workspace:");
+      expect(expectPresent(told.at(-1)).text).not.toContain(
+        "[Project workspace:",
+      );
       await world.call("projects", "addDirectory", {
         projectId: app.id,
         path: appPath,
@@ -490,14 +512,15 @@ describe("a project's directories", () => {
         cwd: workspace,
         extra: [appPath, sdkPath],
       });
-      for (const id of [leader, worker.id])
+      for (const id of [leader, worker.id]) {
         expect(
           conversationsOf(world).find((one) => one.id === id)?.directoryIds,
         ).toEqual([sdk.id, appDirectoryId]);
+      }
     } finally {
       await world.stop();
     }
-  }, 30000);
+  }, 30_000);
 
   it("runs a task in the second directory alone, keeps it across a restart, and tidies it when it is done", {
     timeout: 60_000,
@@ -534,14 +557,15 @@ describe("a project's directories", () => {
           { title: "Only the sdk", branchSlug: "update-sdk", assignee: ada.id },
         ],
       });
-      const task = made.tasks[0]!;
+      const task = expectPresent(made.tasks[0]);
       taskId = task.id;
       // The one directory it works in is the second one's of the project, and the first one of
       // the task: its worktree is made there, under the plain name.
       worktree = join(world.dataDir, "worktrees", "task-1");
       await until(
         () =>
-          world.host.store.value<string | null>(
+          world.host.store.readValue(
+            sqlNullableText,
             "SELECT workspace FROM task_run WHERE task_id = ?",
             task.id,
           ) === worktree,
@@ -567,7 +591,11 @@ describe("a project's directories", () => {
         conversationId: conversation.id,
         text: "How is it going?",
       });
-      await world.settled(conversation.id, asked.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(asked.replies[0]).id,
+        "done",
+      );
     } finally {
       // As a restart leaves it: the host and its client gone, and the disk as it was.
       await world.halt();
@@ -577,11 +605,14 @@ describe("a project's directories", () => {
       await world.follow("projects");
       // The project, its order and its directories are as they were; the task still works where
       // it did, and the chat still works in both.
-      const project = projectOf(world, appId);
-      expect(project!.directories!.map((one) => one.position)).toEqual([0, 1]);
-      const sdk = project!.directories![1]!;
-      expect(project!.primaryDirectoryId).toBe(project!.directories![0]!.id);
-      expect(taskOf(world, taskId)!.directoryIds).toEqual([sdk.id]);
+      const project = expectPresent(projectOf(world, appId));
+      const directories = expectPresent(project.directories);
+      expect(directories.map((one) => one.position)).toEqual([0, 1]);
+      const sdk = expectPresent(directories[1]);
+      expect(project.primaryDirectoryId).toBe(expectPresent(directories[0]).id);
+      expect(expectPresent(taskOf(world, taskId)).directoryIds).toEqual([
+        sdk.id,
+      ]);
       expect(workspacesOf(world, taskId)).toEqual([
         {
           directory_id: sdk.id,
@@ -594,7 +625,9 @@ describe("a project's directories", () => {
       // Finished, the clean worktree goes, and its row says it has none.
       await until(
         () =>
-          !taskOf(world, taskId)!.runs.some((one) => one.status === "running"),
+          !expectPresent(taskOf(world, taskId)).runs.some(
+            (one) => one.status === "running",
+          ),
         "the run to wind down",
         10_000,
       );
@@ -605,7 +638,7 @@ describe("a project's directories", () => {
         10_000,
       );
       await until(
-        () => workspacesOf(world, taskId)[0]!.path === null,
+        () => expectPresent(workspacesOf(world, taskId)[0]).path === null,
         "the task's row to say it has no worktree",
       );
       expect(worktrees(sdk.path)).toEqual([{ path: sdk.path, branch: "main" }]);
@@ -647,7 +680,7 @@ describe("a project's directories", () => {
       await refused(
         world.call("conversations", "create", {
           projectId: app.id,
-          directoryIds: [documents.primaryDirectoryId!],
+          directoryIds: [expectPresent(documents.primaryDirectoryId)],
         }),
         "directory_not_in_project",
       );
@@ -661,7 +694,7 @@ describe("a project's directories", () => {
       await refused(
         world.call("projects", "setPrimaryDirectory", {
           projectId: app.id,
-          directoryId: documents.primaryDirectoryId!,
+          directoryId: expectPresent(documents.primaryDirectoryId),
         }),
         "directory_not_in_project",
       );
@@ -695,7 +728,7 @@ describe("a project's directories", () => {
       // A project with no directory cannot start a chat or a task until it has one.
       await world.call("projects", "removeDirectory", {
         projectId: documents.id,
-        directoryId: documents.primaryDirectoryId!,
+        directoryId: expectPresent(documents.primaryDirectoryId),
       });
       await refused(
         world.call("conversations", "create", { projectId: documents.id }),
@@ -722,9 +755,10 @@ describe("a project's directories", () => {
         ).directory.name,
       ).toBe("elsewhere");
       // Nothing of all this is a row of the project's.
-      expect(
-        projectOf(world, app.id)!.directories!.map((one) => one.id),
-      ).toEqual([appDirectoryId, sdk.id]);
+      expect(projectDirectoryIds(world, app.id)).toEqual([
+        appDirectoryId,
+        sdk.id,
+      ]);
     } finally {
       await world.stop();
     }
@@ -767,14 +801,17 @@ describe("a project's directories", () => {
       });
       // The second project's directory is one of the first project's now, so the chat's own list
       // stays a selection of its project's directories; the second project is a project still.
-      expect(
-        projectOf(world, first.id)!.directories!.map((one) => one.id),
-      ).toEqual([first.primaryDirectoryId, second.primaryDirectoryId]);
-      expect(second.primaryDirectoryId).toBeDefined();
-      const documents = projectsOf(world).find((one) => one.id === second.id)!;
-      expect(documents.directories!.map((one) => one.id)).toEqual([
+      expect(projectDirectoryIds(world, first.id)).toEqual([
+        first.primaryDirectoryId,
         second.primaryDirectoryId,
       ]);
+      expect(second.primaryDirectoryId).toBeDefined();
+      const documents = expectPresent(
+        projectsOf(world).find((one) => one.id === second.id),
+      );
+      expect(expectPresent(documents.directories).map((one) => one.id)).toEqual(
+        [second.primaryDirectoryId],
+      );
       // A task of that chat: the projects it names stand for their own directories.
       const made = await world.call<TaskResults["create"]>("tasks", "create", {
         conversationId: conversation.id,
@@ -798,7 +835,9 @@ describe("a project's directories", () => {
         projectIds: [ada.homeProjectId],
       });
       expect(free.conversation.directoryIds).toHaveLength(1);
-      const home = projectsOf(world).find((p) => p.id === ada.homeProjectId)!;
+      const home = expectPresent(
+        projectsOf(world).find((p) => p.id === ada.homeProjectId),
+      );
       await refused(
         world.call("projects", "addDirectory", {
           projectId: first.id,
@@ -836,7 +875,10 @@ describe("a project's directories", () => {
       const empty = await world.call<ProjectResults["removeDirectory"]>(
         "projects",
         "removeDirectory",
-        { projectId: project.id, directoryId: project.primaryDirectoryId! },
+        {
+          projectId: project.id,
+          directoryId: expectPresent(project.primaryDirectoryId),
+        },
       );
       // The project is there, with no directory: its `path` is empty, and it says so.
       expect(empty.project).toMatchObject({
@@ -963,4 +1005,4 @@ it("retains comparison branches across host restart and isolates a shared checko
   } finally {
     await world.stop();
   }
-}, 15000);
+}, 15_000);

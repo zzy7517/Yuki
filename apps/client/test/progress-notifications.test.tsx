@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/progress-notifications.tsx";
@@ -19,11 +20,11 @@ test("progress notification reveals after 300ms, survives page navigation, shows
 
   await app.press("label:Start export");
   // Hidden before 300ms reveal threshold.
-  await app.clock!.runFor(200);
+  await expectPresent(app.clock).runFor(200);
   expect(app.shows("id:progress-notification-export-pdf")).toBe(false);
 
   // Visible after 300ms with initial "Estimating…" warmup.
-  await app.clock!.runFor(150);
+  await expectPresent(app.clock).runFor(150);
   expect(app.shows("id:progress-notification-export-pdf")).toBe(true);
   expect(app.texts().some((t) => t.includes("Estimating…"))).toBe(true);
 
@@ -32,7 +33,7 @@ test("progress notification reveals after 300ms, survives page navigation, shows
   expect(app.texts()).toContain("Active page: page-b");
   expect(app.shows("id:progress-notification-export-pdf")).toBe(true);
 
-  await app.clock!.runFor(1100);
+  await expectPresent(app.clock).runFor(1100);
   await app.press("label:Advance export");
   expect(app.texts().some((t) => t.includes("50%"))).toBe(true);
   expect(app.texts().some((t) => t.includes("left"))).toBe(true);

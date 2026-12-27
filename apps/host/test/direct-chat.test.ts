@@ -2,6 +2,7 @@
  * A direct chat: a slash command reaches the runtime as itself, switching agents hands the new
  * one every message, and a runtime that can ask the person does so through `userQuestions`.
  */
+import { expectPresent } from "../../../test/expect-present";
 import { SHIP, hostQuestions } from "./fixtures/user-question";
 import type {
   GoalSetOptions,
@@ -33,7 +34,7 @@ import {
   section,
   until,
   type Turn,
-  WAITING,
+  WAITING as waitForAbort,
   World,
 } from "./world";
 
@@ -125,10 +126,14 @@ function claude(options: { turn: Turn; compact?: () => void }): {
           ? sessionOptions
           : withoutFork(sessionOptions);
       const session = await inner.session(installation, built, context);
-      if (options.compact === undefined) return session;
+      if (options.compact === undefined) {
+        return session;
+      }
       return new Proxy(session, {
         get(target, prop, receiver) {
-          if (prop === "compact") return compact;
+          if (prop === "compact") {
+            return compact;
+          }
           const value = Reflect.get(target, prop, receiver);
           return typeof value === "function"
             ? (value as (...args: unknown[]) => unknown).bind(target)
@@ -166,15 +171,27 @@ describe("a direct chat", () => {
         conversationId: conversation.id,
         text: "hello",
       });
-      await world.settled(conversation.id, first.replies[0]!.id, "working");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "working",
+      );
       const compact = await world.send({
         conversationId: conversation.id,
         text: "/compact",
       });
       expect(compact.replies).toHaveLength(1);
       release();
-      await world.settled(conversation.id, first.replies[0]!.id, "done");
-      await world.settled(conversation.id, compact.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
+      await world.settled(
+        conversation.id,
+        expectPresent(compact.replies[0]).id,
+        "done",
+      );
       expect(inputs[0]).toContain("hello");
       expect(inputs[1]).toBe("/compact");
       expect(steered[0]).toEqual([]);
@@ -183,7 +200,11 @@ describe("a direct chat", () => {
         conversationId: conversation.id,
         text: "/review the diff",
       });
-      await world.settled(conversation.id, review.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(review.replies[0]).id,
+        "done",
+      );
       expect(inputs[2]).toBe("/review the diff");
 
       // /clear that reaches the host is a message: the client is what turns it into a new session.
@@ -191,7 +212,11 @@ describe("a direct chat", () => {
         conversationId: conversation.id,
         text: "/clear",
       });
-      await world.settled(conversation.id, cleared.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(cleared.replies[0]).id,
+        "done",
+      );
       expect(inputs[3]).toContain("the user says:");
       expect(inputs[3]).toContain("/clear");
       expect(inputs[3]).not.toBe("/clear");
@@ -219,7 +244,7 @@ describe("a direct chat", () => {
         const events = session.events.bind(session);
         let emit = () => {};
         session.events = (observer) => {
-          emit = () =>
+          emit = () => {
             observer({
               kind: "goal_changed",
               goal: current
@@ -230,6 +255,7 @@ describe("a direct chat", () => {
               receivedAt: Date.now(),
               agentPath: [],
             });
+          };
           return events(observer);
         };
         const accepted = () => {
@@ -260,7 +286,11 @@ describe("a direct chat", () => {
           conversationId: conversation.id,
           text,
         });
-        return world.settled(conversation.id, result.replies[0]!.id, "done");
+        return world.settled(
+          conversation.id,
+          expectPresent(result.replies[0]).id,
+          "done",
+        );
       };
       await send("/goal --tokens 5000 Fix flaky tests");
       expect(changes[0]).toEqual({
@@ -303,7 +333,11 @@ describe("a direct chat", () => {
           conversationId: conversation.id,
           text,
         });
-        await world.settled(conversation.id, sent.replies[0]!.id, "done");
+        await world.settled(
+          conversation.id,
+          expectPresent(sent.replies[0]).id,
+          "done",
+        );
       }
       expect(inputs).toEqual(commands);
     } finally {
@@ -330,12 +364,20 @@ describe("a direct chat", () => {
         conversationId: conversation.id,
         text: "hello",
       });
-      await world.settled(conversation.id, first.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
       const compact = await world.send({
         conversationId: conversation.id,
         text: "/compact",
       });
-      await world.settled(conversation.id, compact.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(compact.replies[0]).id,
+        "done",
+      );
       expect(compacts).toBe(1);
       expect(inputs).toEqual([expect.stringContaining("hello")]);
     } finally {
@@ -345,7 +387,7 @@ describe("a direct chat", () => {
 
   it("gives the new agent every message when the seat changes", async () => {
     const inputs: string[] = [];
-    const long = "x".repeat(2_500);
+    const long = "x".repeat(2500);
     const { runtime } = claude({
       turn: (turn) => {
         inputs.push(turn.input);
@@ -360,7 +402,11 @@ describe("a direct chat", () => {
         conversationId: conversation.id,
         text: long,
       });
-      await world.settled(conversation.id, first.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
       await world.call("conversations", "setSteward", {
         conversationId: conversation.id,
         agentId: bob.id,
@@ -369,7 +415,11 @@ describe("a direct chat", () => {
         conversationId: conversation.id,
         text: "Continue with Bob",
       });
-      await world.settled(conversation.id, second.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(second.replies[0]).id,
+        "done",
+      );
       expect(inputs[1]).toContain(long);
       expect(inputs[1]).toContain("ok");
       expect(inputs[1]).toContain("Continue with Bob");
@@ -383,7 +433,9 @@ describe("a direct chat", () => {
     const inputs: string[] = [];
     const world = await World.start({
       runtimes: registryOf(
-        runtimeOf("claude", (turn) => turn.say("Implementation ready")),
+        runtimeOf("claude", (turn) => {
+          turn.say("Implementation ready");
+        }),
         runtimeOf("codex", (turn) => {
           inputs.push(turn.input);
           turn.say("Reviewed");
@@ -398,7 +450,11 @@ describe("a direct chat", () => {
         conversationId,
         text: "Implement feature A",
       });
-      await world.settled(conversationId, first.replies[0]!.id, "done");
+      await world.settled(
+        conversationId,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
       const original = await world.session(conversationId, agent.id);
       await world.call("conversations", "setSteward", {
         conversationId,
@@ -408,7 +464,11 @@ describe("a direct chat", () => {
         conversationId,
         text: "Review feature A",
       });
-      await world.settled(conversationId, second.replies[0]!.id, "done");
+      await world.settled(
+        conversationId,
+        expectPresent(second.replies[0]).id,
+        "done",
+      );
       const current = await world.session(conversationId, reviewer.id);
       expect(current).not.toBe(original);
       expect(world.host.product.sessions.require(current).runtime).toBe(
@@ -445,7 +505,7 @@ describe("a direct chat", () => {
         conversationId,
         text: "look at this",
       });
-      const reply = sent.replies[0]!;
+      const reply = expectPresent(sent.replies[0]);
       const waiting = await world.settled(
         conversationId,
         reply.id,
@@ -540,7 +600,11 @@ describe("a direct chat", () => {
         text: "hello",
         mentions: [ada.id],
       });
-      await world.settled(conversation.id, sent.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(sent.replies[0]).id,
+        "done",
+      );
       expect(opened[0]?.userQuestions).toBe("host");
       expect(opened[0]?.disallowedTools).toBeUndefined();
       // Bob was named by nobody, and was not woken.
@@ -573,7 +637,11 @@ describe("a direct chat", () => {
         conversationId: conversation.id,
         text: "hello",
       });
-      await world.settled(conversation.id, first.replies[0]!.id, "working");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "working",
+      );
       const queued = await world.send({
         conversationId: conversation.id,
         text: "later please",
@@ -582,8 +650,16 @@ describe("a direct chat", () => {
       expect(inputs).toHaveLength(1);
       expect(queued.replies).toHaveLength(1);
       release();
-      await world.settled(conversation.id, first.replies[0]!.id, "done");
-      await world.settled(conversation.id, queued.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
+      await world.settled(
+        conversation.id,
+        expectPresent(queued.replies[0]).id,
+        "done",
+      );
       expect(inputs[1]).toBe("later please");
     } finally {
       await world.stop();
@@ -594,7 +670,9 @@ describe("a direct chat", () => {
     const inputs: string[] = [];
     const runtime = runtimeOf("claude", async (turn) => {
       inputs.push(turn.input);
-      if (inputs.length === 1) throw new Error("temporary failure");
+      if (inputs.length === 1) {
+        throw new Error("temporary failure");
+      }
       turn.say("Recovered.");
     });
     const world = await World.start({ runtimes: registryOf(runtime) });
@@ -603,14 +681,18 @@ describe("a direct chat", () => {
         conversation: { id: conversationId },
       } = await world.chat();
       const sent = await world.send({ conversationId, text: "Try me" });
-      const messageId = sent.replies[0]!.id;
+      const messageId = expectPresent(sent.replies[0]).id;
       await world.settled(conversationId, messageId, "failed");
       const retried = await world.call<ConversationResults["retry"]>(
         "conversations",
         "retry",
         { conversationId, messageId },
       );
-      await world.settled(conversationId, retried.replies.at(-1)!.id, "done");
+      await world.settled(
+        conversationId,
+        expectPresent(retried.replies.at(-1)).id,
+        "done",
+      );
       await world.call("conversations", "retry", { conversationId, messageId });
       expect(inputs).toHaveLength(2);
       expect(inputs[1]).toContain("Try me");
@@ -629,7 +711,9 @@ describe("a direct chat", () => {
     const inputs: string[] = [];
     const runtime = runtimeOf("claude", async (turn) => {
       inputs.push(turn.input);
-      if (inputs.length === 1) return WAITING(turn);
+      if (inputs.length === 1) {
+        return waitForAbort(turn);
+      }
       turn.say("done");
     });
     const before = await World.start({ runtimes: registryOf(runtime) });
@@ -637,7 +721,11 @@ describe("a direct chat", () => {
       const { conversation } = await before.chat();
       const conversationId = conversation.id;
       const first = await before.send({ conversationId, text: "hello" });
-      await before.settled(conversationId, first.replies[0]!.id, "working");
+      await before.settled(
+        conversationId,
+        expectPresent(first.replies[0]).id,
+        "working",
+      );
       await until(() => inputs.length === 1, "the first prompt");
       const input = {
         conversationId,
@@ -653,9 +741,15 @@ describe("a direct chat", () => {
       });
       try {
         await after.follow(`conversations.${conversationId}`);
-        await after.settled(conversationId, queued.replies[0]!.id, "done");
+        await after.settled(
+          conversationId,
+          expectPresent(queued.replies[0]).id,
+          "done",
+        );
         const retry = await after.send(input);
-        expect(retry.replies[0]!.id).toBe(queued.replies[0]!.id);
+        expect(expectPresent(retry.replies[0]).id).toBe(
+          expectPresent(queued.replies[0]).id,
+        );
         // The held input was not begun by the host that was going away (a runtime delivers what
         // it holds as soon as the turn under it is stopped, and none of that runs on a host
         // that stops): the host that started after ran it, once, as a turn of its own.
@@ -683,8 +777,10 @@ describe("a direct chat", () => {
     const runtime = runtimeOf("claude", async (turn) => {
       turn.say("working");
       const started = Date.now();
-      while (turn.steered.length === 0 && Date.now() - started < 4_000) {
-        await new Promise((done) => setTimeout(done, 15));
+      while (turn.steered.length === 0 && Date.now() - started < 4000) {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 15);
+        });
       }
       steered = turn.steered.join("\n");
       await gate;
@@ -698,7 +794,11 @@ describe("a direct chat", () => {
         conversationId: conversation.id,
         text: "hello",
       });
-      await world.settled(conversation.id, first.replies[0]!.id, "working");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "working",
+      );
       const queued = await world.send({
         conversationId: conversation.id,
         text: "later please",
@@ -720,7 +820,7 @@ describe("a direct chat", () => {
       await until(
         () =>
           section<{ canWithdraw: boolean; children: number }>(
-            world!.client,
+            expectPresent(world).client,
             `sessions.${sessionId}`,
             "ledger",
           )?.canWithdraw === true,
@@ -748,7 +848,11 @@ describe("a direct chat", () => {
       expect(refused.landed).toBe("rejected");
       expect(refused.delivered).toBe(false);
       release();
-      await world.settled(conversation.id, first.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
     } finally {
       release();
       await world?.stop();
@@ -793,7 +897,11 @@ describe("a direct chat", () => {
         conversationId: conversation.id,
         text: "hello",
       });
-      await world.settled(conversation.id, alone.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(alone.replies[0]).id,
+        "done",
+      );
       const bob = await world.agent("Bob");
       const group = await world.legacyTopic(
         project.project.id,
@@ -806,7 +914,7 @@ describe("a direct chat", () => {
         text: "hello group",
         mentions: [agent.id],
       });
-      await world.settled(group.id, sent.replies[0]!.id, "done");
+      await world.settled(group.id, expectPresent(sent.replies[0]).id, "done");
       // Both turns are one agent's own: the second is marked as the person's words all the same,
       // even though Bob took part in that chat too.
       expect(seen[0]).toBe("user");

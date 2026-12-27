@@ -1,12 +1,6 @@
+import { Button, Fonts, Palette, SafeArea, Screen } from "../../src/ui";
 import { colorScheme, mount, Text, windowSize } from "nsh";
-import {
-  Button,
-  Fonts,
-  palette,
-  Palette,
-  SafeArea,
-  Screen,
-} from "../../src/components";
+import { palette } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
 import { Host } from "../../src/services/host";
 import { placesFakeHost } from "./places-fake";

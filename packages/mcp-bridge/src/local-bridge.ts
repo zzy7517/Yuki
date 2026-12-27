@@ -18,8 +18,7 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import {
   BRIDGE_JSONRPC_ERROR_CODE,
   createBoundedLineReader,
@@ -39,7 +38,7 @@ export interface LocalHttpToolServer {
 
 export interface LocalBridgedToolServer {
   readonly server: LocalStdioMcpServer;
-  close(): Promise<void>;
+  close(this: void): Promise<void>;
 }
 
 export interface LocalBridgeOptions {
@@ -75,18 +74,15 @@ export type NamedLocalMcpServerConfig = LocalMcpServerConfig & {
 
 export interface LocalBridgedMcpServerMap {
   readonly servers: Record<string, LocalMcpServerConfig>;
-  close(): Promise<void>;
+  close(this: void): Promise<void>;
 }
 
 export interface LocalBridgedMcpServerList {
   readonly servers: McpServer[];
-  close(): Promise<void>;
+  close(this: void): Promise<void>;
 }
 
-const DEFAULT_SHIM_PATH = join(
-  dirname(fileURLToPath(import.meta.url)),
-  "local-shim.mjs",
-);
+const DEFAULT_SHIM_PATH = join(import.meta.dirname, "local-shim.mjs");
 
 function hasNonEmptyRecord(
   record: Readonly<Record<string, string>> | undefined,
@@ -106,14 +102,26 @@ function shimLaunchOf(
   return { command, args };
 }
 
+/** Every caller waits for the same shutdown, including the socket and tool server. */
+function closeOnce(stop: () => Promise<void>): () => Promise<void> {
+  let closing: Promise<void> | undefined = undefined;
+  return async () => {
+    closing ??= stop();
+    await closing;
+  };
+}
+
 interface SocketListenerHandle {
   readonly endpoint: string;
-  close(): Promise<void>;
+  close(this: void): Promise<void>;
 }
 
 async function listenPrivateSocket(
   onConnection: (socket: Socket, isClosed: () => boolean) => void,
-  options: { endpoint?: string | undefined; onClose?: () => Promise<void> },
+  options: {
+    endpoint?: string | undefined;
+    onClose?: () => void | Promise<void>;
+  },
 ): Promise<SocketListenerHandle> {
   const dir =
     options.endpoint === undefined && process.platform !== "win32"
@@ -152,26 +160,32 @@ async function listenPrivateSocket(
       chmodSync(endpoint, 0o600);
     }
   } catch (error) {
-    if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true });
+    }
     throw error;
   }
 
-  let closing: Promise<void> | undefined;
-  const close = (): Promise<void> =>
-    (closing ??= (async () => {
-      closed = true;
-      for (const socket of sockets) socket.destroy();
-      sockets.clear();
-      await new Promise<void>((resolve) => {
-        if (!server.listening) {
-          resolve();
-          return;
-        }
-        server.close(() => resolve());
+  const close = closeOnce(async () => {
+    closed = true;
+    for (const socket of sockets) {
+      socket.destroy();
+    }
+    sockets.clear();
+    await new Promise<void>((resolve) => {
+      if (!server.listening) {
+        resolve();
+        return;
+      }
+      server.close(() => {
+        resolve();
       });
-      if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
-      await options.onClose?.();
-    })());
+    });
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    await options.onClose?.();
+  });
 
   return { endpoint, close };
 }
@@ -229,7 +243,9 @@ async function bridgeHttpServerConfig(
       };
 
       const dispatch = (line: string): void => {
-        if (line.trim() === "" || isClosed()) return;
+        if (line.trim() === "" || isClosed()) {
+          return;
+        }
         inFlight += 1;
         void forward(line).finally(() => {
           inFlight -= 1;
@@ -258,7 +274,7 @@ async function bridgeHttpServerConfig(
         maybeEnd();
       });
 
-      socket.on("error", () => undefined);
+      socket.on("error", () => {});
     },
     {
       endpoint: options.endpoint,
@@ -296,7 +312,9 @@ async function bridgeStdioServerConfig(
 
   const terminateChild = (child: ChildProcess): void => {
     children.delete(child);
-    if (child.exitCode !== null || child.signalCode !== null) return;
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
     try {
       child.kill("SIGTERM");
     } catch {
@@ -310,18 +328,18 @@ async function bridgeStdioServerConfig(
           // Already exited.
         }
       }
-    }, 250).unref?.();
+    }, 250).unref();
   };
 
   const listener = await listenPrivateSocket(
     (socket, isClosed) => {
-      let child: ChildProcess;
+      let spawned: ChildProcess | null = null;
       try {
-        child = spawn(target.command, [...(target.args ?? [])], {
+        spawned = spawn(target.command, [...(target.args ?? [])], {
           ...(target.cwd === undefined ? {} : { cwd: target.cwd }),
           env: {
             ...process.env,
-            ...(target.env ?? {}),
+            ...target.env,
           },
           stdio: ["pipe", "pipe", "pipe"],
         });
@@ -331,6 +349,7 @@ async function bridgeStdioServerConfig(
         socket.destroy();
         return;
       }
+      const child = spawned;
       children.add(child);
       const pendingIds = new Set<number | string>();
       let spawnFailed: string | null = null;
@@ -338,7 +357,9 @@ async function bridgeStdioServerConfig(
       const reader = createBoundedLineReader({
         maxLineBytes,
         onLine: (line) => {
-          if (isClosed()) return;
+          if (isClosed()) {
+            return;
+          }
           const ids = jsonRpcIdsOf(line);
           if (spawnFailed !== null) {
             const errors = jsonRpcErrorLines(
@@ -346,11 +367,18 @@ async function bridgeStdioServerConfig(
               BRIDGE_JSONRPC_ERROR_CODE,
               spawnFailed,
             );
-            if (errors.length > 0 && !socket.destroyed && !socket.writableEnded)
+            if (
+              errors.length > 0 &&
+              !socket.destroyed &&
+              !socket.writableEnded
+            ) {
               socket.write(`${errors.join("\n")}\n`);
+            }
             return;
           }
-          for (const id of ids) pendingIds.add(id);
+          for (const id of ids) {
+            pendingIds.add(id);
+          }
           if (
             child.stdin !== null &&
             !child.stdin.destroyed &&
@@ -371,7 +399,9 @@ async function bridgeStdioServerConfig(
       const outReader = createBoundedLineReader({
         maxLineBytes,
         onLine: (line) => {
-          for (const id of jsonRpcIdsOf(line)) pendingIds.delete(id);
+          for (const id of jsonRpcIdsOf(line)) {
+            pendingIds.delete(id);
+          }
           if (!socket.destroyed && !socket.writableEnded) {
             socket.write(`${line}\n`);
           }
@@ -388,7 +418,7 @@ async function bridgeStdioServerConfig(
       child.stdout?.on("data", (chunk: Buffer) => {
         outReader.push(chunk);
       });
-      child.stderr?.on("data", () => undefined);
+      child.stderr?.on("data", () => {});
       child.on("error", (error) => {
         spawnFailed = `MCP server ${name} failed to start: ${error.message}`;
         warn(`[mcp] local bridge (${name}): ${spawnFailed}`);
@@ -434,11 +464,13 @@ async function bridgeStdioServerConfig(
       socket.on("close", () => {
         terminateChild(child);
       });
-      socket.on("error", () => undefined);
+      socket.on("error", () => {});
     },
     {
-      onClose: async () => {
-        for (const child of [...children]) terminateChild(child);
+      onClose: () => {
+        for (const child of children) {
+          terminateChild(child);
+        }
       },
     },
   );
@@ -463,13 +495,26 @@ export async function bridgeLocalTools(
   warn: (message: string) => void,
   options: LocalBridgeOptions = {},
 ): Promise<LocalBridgedToolServer> {
-  return await bridgeHttpServerConfig(
+  const bridged = await bridgeHttpServerConfig(
     served.server.name,
     served.server,
     warn,
     options,
-    () => served.close(),
+    async () => {
+      await served.close();
+    },
   );
+  return bridged;
+}
+
+type LocalServers =
+  | readonly (McpServer | NamedLocalMcpServerConfig)[]
+  | Readonly<Record<string, LocalMcpServerConfig>>;
+
+function namedList(
+  servers: LocalServers,
+): servers is readonly (McpServer | NamedLocalMcpServerConfig)[] {
+  return Array.isArray(servers);
 }
 
 /**
@@ -494,18 +539,18 @@ export function bridgeLocalMcpServers(
   options?: LocalBridgeOptions,
 ): Promise<LocalBridgedMcpServerMap>;
 export async function bridgeLocalMcpServers(
-  servers:
-    | readonly (McpServer | NamedLocalMcpServerConfig)[]
-    | Readonly<Record<string, LocalMcpServerConfig>>,
+  servers: LocalServers,
   warn: (message: string) => void,
   options: LocalBridgeOptions = {},
 ): Promise<LocalBridgedMcpServerList | LocalBridgedMcpServerMap> {
   const closers: (() => Promise<void>)[] = [];
-  let closing: Promise<void> | undefined;
-  const closeAll = (): Promise<void> =>
-    (closing ??= Promise.allSettled(
-      closers.splice(0).map((close) => close()),
-    ).then(() => undefined));
+  const closeAll = closeOnce(async () => {
+    await Promise.allSettled(
+      closers.splice(0).map(async (close) => {
+        await close();
+      }),
+    );
+  });
 
   const perServerOptions: LocalBridgeOptions = {
     ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
@@ -522,115 +567,78 @@ export async function bridgeLocalMcpServers(
       : { maxLineBytes: options.maxLineBytes }),
   };
 
+  async function prepare(
+    name: string,
+    entry: LocalMcpServerConfig,
+  ): Promise<McpServer> {
+    if ("url" in entry) {
+      if (entry.type === "http" && !hasNonEmptyRecord(entry.headers)) {
+        return {
+          name,
+          type: "http",
+          url: entry.url,
+          ...(entry.origin === undefined ? {} : { origin: entry.origin }),
+        };
+      }
+      const http = await bridgeHttpServerConfig(
+        name,
+        entry,
+        warn,
+        perServerOptions,
+      );
+      closers.push(http.close);
+      return http.server;
+    }
+    if (!hasNonEmptyRecord(entry.env)) {
+      // OAR's list form omits the stdio tag and empty environment.
+      return {
+        name,
+        command: entry.command,
+        ...(entry.args === undefined ? {} : { args: [...entry.args] }),
+      };
+    }
+    const stdio = await bridgeStdioServerConfig(
+      name,
+      entry,
+      warn,
+      perServerOptions,
+    );
+    closers.push(stdio.close);
+    return stdio.server;
+  }
+
   try {
-    if (Array.isArray(servers)) {
+    if (namedList(servers)) {
       const out: McpServer[] = [];
-      for (const entry of servers as readonly (
-        | McpServer
-        | NamedLocalMcpServerConfig
-      )[]) {
-        if ("url" in entry && (entry.type === "http" || entry.type === "sse")) {
-          if (entry.type === "sse" || hasNonEmptyRecord(entry.headers)) {
-            const bridged = await bridgeHttpServerConfig(
-              entry.name,
-              entry,
-              warn,
-              perServerOptions,
-            );
-            closers.push(bridged.close);
-            out.push(bridged.server);
-          } else {
-            out.push({
-              name: entry.name,
-              type: "http",
-              url: entry.url,
-              ...(entry.origin === undefined ? {} : { origin: entry.origin }),
-            });
-          }
-          continue;
-        }
-        const stdioEntry = entry as Extract<
-          NamedLocalMcpServerConfig,
-          { command: string }
-        >;
-        if (hasNonEmptyRecord(stdioEntry.env)) {
-          const bridged = await bridgeStdioServerConfig(
-            stdioEntry.name,
-            stdioEntry,
-            warn,
-            perServerOptions,
-          );
-          closers.push(bridged.close);
-          out.push(bridged.server);
-        } else {
-          // Strip `type` and empty `env` so OAR recognizes it as a credential-free stdio server.
-          out.push({
-            name: stdioEntry.name,
-            command: stdioEntry.command,
-            ...(stdioEntry.args === undefined
-              ? {}
-              : { args: [...stdioEntry.args] }),
-          });
-        }
+      for (const entry of servers) {
+        out.push(await prepare(entry.name, entry));
       }
       return { servers: out, close: closeAll };
     }
 
-    const recordInput = servers as Readonly<
-      Record<string, LocalMcpServerConfig>
-    >;
     const outRecord: Record<string, LocalMcpServerConfig> = {};
-    for (const [name, entry] of Object.entries(recordInput)) {
-      if ("url" in entry) {
-        if (entry.type === "sse" || hasNonEmptyRecord(entry.headers)) {
-          const bridged = await bridgeHttpServerConfig(
-            name,
-            entry,
-            warn,
-            perServerOptions,
-          );
-          closers.push(bridged.close);
-          outRecord[name] = {
-            command: bridged.server.command,
-            ...(bridged.server.args === undefined
-              ? {}
-              : { args: bridged.server.args }),
-          };
-        } else {
-          outRecord[name] = {
-            type: "http",
-            url: entry.url,
-            ...(entry.origin === undefined ? {} : { origin: entry.origin }),
-          };
-        }
+    for (const [name, entry] of Object.entries(servers)) {
+      const ready = await prepare(name, entry);
+      if ("url" in ready) {
+        outRecord[name] = {
+          type: "http",
+          url: ready.url,
+          ...(ready.origin === undefined ? {} : { origin: ready.origin }),
+        };
         continue;
       }
-      if (hasNonEmptyRecord(entry.env)) {
-        const bridged = await bridgeStdioServerConfig(
-          name,
-          entry,
-          warn,
-          perServerOptions,
-        );
-        closers.push(bridged.close);
-        outRecord[name] = {
-          command: bridged.server.command,
-          ...(bridged.server.args === undefined
-            ? {}
-            : { args: bridged.server.args }),
-        };
-      } else {
-        outRecord[name] = {
-          ...(entry.type === "stdio" ? { type: "stdio" } : {}),
-          command: entry.command,
-          ...(entry.args === undefined ? {} : { args: [...entry.args] }),
-          ...(entry.cwd === undefined ? {} : { cwd: entry.cwd }),
-        };
-      }
+      // Only a direct command keeps the caller's cwd and optional stdio tag.
+      const direct = "command" in entry && !hasNonEmptyRecord(entry.env);
+      outRecord[name] = {
+        ...(direct && entry.type === "stdio" ? { type: "stdio" } : {}),
+        command: ready.command,
+        ...(ready.args === undefined ? {} : { args: ready.args }),
+        ...(direct && entry.cwd !== undefined ? { cwd: entry.cwd } : {}),
+      };
     }
     return { servers: outRecord, close: closeAll };
   } catch (error) {
-    await closeAll().catch(() => undefined);
+    await closeAll();
     throw error;
   }
 }

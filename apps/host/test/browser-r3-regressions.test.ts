@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { browserMcpTools } from "../src/mcp/browser";
 import { registerBrowserOps } from "../src/pipe/browser-ops";
-import { createWire } from "../src/pipe/wire-service";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
 import {
   TaskBrowsers,
   type BrowserNodeAdapter,

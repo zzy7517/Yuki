@@ -1,7 +1,7 @@
+import { monospaceFont, systemFont, control, space } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open } from "nsh/test";
 import { test } from "./async-test";
-import { monospaceFont, systemFont } from "../src/components/theme";
-import { control, space } from "../src/components/tokens";
 
 // The workspace panel of a task's chat (docs/DESIGN.md §2, the conversation page): beside the
 // chat on a desktop, the branch and the files that changed in the task's workspace; a file
@@ -49,14 +49,16 @@ async function inView(app: Awaited<ReturnType<typeof openAt>>, id: string) {
 
 /** The editor's box: from its top edge to its bottom one. */
 function viewport(app: Awaited<ReturnType<typeof openAt>>) {
-  const box = app.layout("id:workspace-file")!;
+  const box = expectPresent(app.layout("id:workspace-file"));
   return { top: box.y, bottom: box.y + box.height };
 }
 
 /** Whether a line of the open file is drawn in the editor's viewport. */
 function lineInView(app: Awaited<ReturnType<typeof openAt>>, line: string) {
   const row = app.layout(`text:${line}`);
-  if (!row) return false;
+  if (!row) {
+    return false;
+  }
   const { top, bottom } = viewport(app);
   return row.y >= top - 1 && row.y + row.height <= bottom + 1;
 }
@@ -65,7 +67,7 @@ function lineInView(app: Awaited<ReturnType<typeof openAt>>, line: string) {
 function transcriptHasRoom(app: Awaited<ReturnType<typeof openAt>>) {
   const transcript = app.layout("id:conversation-messages");
   expect(transcript).not.toBeNull();
-  expect(transcript!.height).toBeGreaterThan(100);
+  expect(expectPresent(transcript).height).toBeGreaterThan(100);
 }
 
 test("on a desktop the workspace is beside the chat: defaults to project Files with collapsible search and icon tabs, and Changes lists each changed file on one row", async () => {
@@ -91,8 +93,9 @@ test("on a desktop the workspace is beside the chat: defaults to project Files w
     "src/login.ts",
     "src/policy.ts",
     "src/new.ts",
-  ])
+  ]) {
     expect(app.shows(`label:${path}`)).toBe(true);
+  }
   // A file is one row: its name, then the directory, and no folder row to fold.
   expect(app.texts()).toContain("login.ts");
   expect(app.texts()).toContain("src");
@@ -100,8 +103,8 @@ test("on a desktop the workspace is beside the chat: defaults to project Files w
   expect(app.texts()).toContain("+2");
   expect(app.texts()).toContain("−1");
   // On the right of the chat, not under it: the chat's own bar ends where the panel starts.
-  const chatBar = app.layout("id:task-chat-context")!;
-  const at = app.layout(panel)!;
+  const chatBar = expectPresent(app.layout("id:task-chat-context"));
+  const at = expectPresent(app.layout(panel));
   expect(at.x).toBeGreaterThanOrEqual(chatBar.x + chatBar.width);
   expect(at.width).toBeGreaterThanOrEqual(320);
   expect(at.x + at.width).toBeLessThanOrEqual(1440);
@@ -116,11 +119,11 @@ test("desktop Files aligns compact folder and file names in the interface font a
   const nameX = (path: string, name: string) => {
     const row = `label:${path}`;
     const label = `${row} >> text:${name}`;
-    expect(app.layout(row)!.height).toBe(control.sm);
+    expect(expectPresent(app.layout(row)).height).toBe(control.sm);
     const style = app.spanStyle(label);
     expect(style.fontFamily).toBe(systemFont);
     expect(style.fontSize).toBe(13);
-    return app.layout(label)!.x;
+    return expectPresent(app.layout(label)).x;
   };
   const root = nameX("src/", "src");
   expect(nameX("README.md", "README.md")).toBe(root);
@@ -136,7 +139,7 @@ test("the button in the chat's bar closes the workspace and brings it back", asy
   await app.press("id:task-workspace-toggle");
   await app.waitUntil(() => !app.shows(panel));
   // The chat has the room back.
-  const chatBar = app.layout("id:task-chat-context")!;
+  const chatBar = expectPresent(app.layout("id:task-chat-context"));
   expect(chatBar.x + chatBar.width).toBe(1440);
   transcriptHasRoom(app);
   await app.press("id:task-workspace-toggle");
@@ -176,8 +179,8 @@ test("a long line stays on one line, as wide as its words", async () => {
   await app.waitFor("label:src/policy.ts");
   await app.press("label:src/policy.ts");
   await app.waitFor("id:workspace-line-1");
-  const kept = app.layout("id:workspace-line-1")!;
-  const above = app.layout("id:workspace-line-0")!;
+  const kept = expectPresent(app.layout("id:workspace-line-1"));
+  const above = expectPresent(app.layout("id:workspace-line-0"));
   // The line above is a short one; the long one is no taller than it, so it did not fold.
   expect(kept.height).toBe(above.height);
   // It runs on past the widest the panel can be dragged to.
@@ -186,9 +189,9 @@ test("a long line stays on one line, as wide as its words", async () => {
   await app.waitUntil(
     () => (app.layout("id:workspace-line-1")?.height ?? 0) > above.height,
   );
-  expect(app.layout("id:workspace-line-1")!.width).toBeLessThanOrEqual(
-    app.layout(panel)!.width,
-  );
+  expect(
+    expectPresent(app.layout("id:workspace-line-1")).width,
+  ).toBeLessThanOrEqual(expectPresent(app.layout(panel)).width);
 });
 
 test("the Files tab lists every file, expands search on demand, filters, and collapses on Escape", async () => {
@@ -279,7 +282,7 @@ test("a task that has not started has no workspace to read: no panel, no button,
   // The page is as it was without the panel: the chat has the whole width.
   expect(app.shows(panel)).toBe(false);
   expect(app.shows("id:task-workspace-toggle")).toBe(false);
-  const chatBar = app.layout("id:task-chat-context")!;
+  const chatBar = expectPresent(app.layout("id:task-chat-context"));
   expect(chatBar.x + chatBar.width).toBe(1440);
   transcriptHasRoom(app);
   // Nothing is asked of the host.
@@ -375,24 +378,26 @@ for (const [layout, width] of [
     await app.waitFor("id:task-workspace-toggle");
     // The chat has the whole width until the workspace is asked for.
     expect(app.shows(panel)).toBe(false);
-    const chatBar = app.layout("id:task-chat-context")!;
+    const chatBar = expectPresent(app.layout("id:task-chat-context"));
     expect(chatBar.x + chatBar.width).toBe(width);
     await app.press("id:task-workspace-toggle");
     await app.waitFor("label:src/login.ts");
-    const at = app.layout(panel)!;
+    const at = expectPresent(app.layout(panel));
     expect(at.width).toBeLessThanOrEqual(width);
     // The list has room of its own in what is opened: most of the window, with the files drawn
     // between the tabs and the commit line, not squeezed out from between them.
     expect(at.height).toBeGreaterThan(450);
-    const last = app.layout("label:src/new.ts")!;
-    const commit = app.layout("label:Commit message")!;
+    const last = expectPresent(app.layout("label:src/new.ts"));
+    const commit = expectPresent(app.layout("label:Commit message"));
     expect(last.y).toBeGreaterThanOrEqual(at.y);
     expect(last.y + last.height).toBeLessThanOrEqual(commit.y);
     expect(commit.y + commit.height).toBeLessThanOrEqual(at.y + at.height);
     await app.press("label:Files");
     await app.waitFor("label:src/util.ts");
-    expect(app.layout("label:src/")!.height).toBe(control.md);
-    expect(app.layout("label:src/util.ts")!.height).toBe(control.md);
+    expect(expectPresent(app.layout("label:src/")).height).toBe(control.md);
+    expect(expectPresent(app.layout("label:src/util.ts")).height).toBe(
+      control.md,
+    );
   });
 }
 
@@ -492,7 +497,7 @@ test("scroll all the way down a long file", async () => {
   await app.waitUntil(() => lineInView(app, "file line 179"));
   expect(app.layout("text:file line 0")).toBeNull();
   expect(app.value("id:workspace-file")).toBe(
-    Array.from({ length: 180 }, (_, i) => "file line " + i).join("\n"),
+    Array.from({ length: 180 }, (_, i) => `file line ${i}`).join("\n"),
   );
 });
 
@@ -506,7 +511,7 @@ test("scroll all the way down a long diff", async () => {
   // 180 rows of diff, of which the list draws the ones near the viewport: the last row, the
   // change at the end of the file, is not drawn until the reader gets to it.
   expect(app.shows("id:workspace-line-179")).toBe(false);
-  await app.scroll("id:workspace-diff", 10000);
+  await app.scroll("id:workspace-diff", 10_000);
   // Scrolling alone reaches the end of the diff with recycled cells showing the real last row.
   await inView(app, "id:workspace-line-179");
   expect(app.texts()).toContain("diff row 179");
@@ -598,8 +603,10 @@ test("returning from a file keeps the directory and the list position", async ()
   await app.waitFor("label:Files");
   await app.press("label:Files");
   await app.waitFor("label:src/file-0");
-  await app.scroll("label:src/file-0", 10000);
-  await app.waitUntil(() => app.layout("label:src/file-79")!.y < 900);
+  await app.scroll("label:src/file-0", 10_000);
+  await app.waitUntil(
+    () => expectPresent(app.layout("label:src/file-79")).y < 900,
+  );
   await app.press("label:src/file-79");
   await app.waitFor("id:workspace-file");
   await app.press("id:workspace-back");
@@ -700,7 +707,7 @@ test("comparison branch selection, fetch and reset affect only one checkout", as
       .split(", ")
       .filter(
         (entry) =>
-          entry.replace(/^Sent:\s*/, "") === "taskWorkspace.status web",
+          entry.replace(/^Sent:\s*/u, "") === "taskWorkspace.status web",
       ).length;
   const beforeFetch = countWebStatus();
   await app.press("label:Fetch remote >> nth=0");
@@ -946,7 +953,9 @@ test("a closed workspace with an unsaved draft prevents app restart until saved"
 test("the task agent picker hands off to a same-machine agent without starting a run", async () => {
   for (const scenario of ["handoff", "cancelled"]) {
     const app = await openAt(scenario, scenario === "handoff" ? 1440 : 390);
-    if (scenario === "cancelled") await app.press("label:Task details");
+    if (scenario === "cancelled") {
+      await app.press("label:Task details");
+    }
     await app.waitFor("id:composer-agent-picker");
     await app.press("id:composer-agent-picker");
     await app.waitFor("label:Ben");
@@ -1035,7 +1044,7 @@ test("shows no built-in PR creation action when no PR exists for the branch", as
   const app = await openAt("pr-none");
   await app.waitFor("label:src/util.ts");
   await app.press("label:Changes");
-  await app.waitUntil(() => /taskWorkspace\.pullRequest\b/.test(sent(app)));
+  await app.waitUntil(() => /taskWorkspace\.pullRequest\b/u.test(sent(app)));
   expect(app.shows("label:Create PR")).toBe(false);
   expect(app.shows("label:Ask agent to create PR")).toBe(false);
   expect(app.shows("label:Edit PR or create draft")).toBe(false);
@@ -1050,13 +1059,17 @@ test("distinguishes Open, Draft, and Merged PR badges with distinct icons and op
   // Open PR
   const openPr = await openAt("pr-open");
   await openPr.waitFor("label:src/util.ts");
-  // Lazy: PR lookup does not fire on the Files tab.
-  expect(sent(openPr)).not.toContain("taskWorkspace.pullRequest");
+  // Composer status strip loads the shared PR state even while the right panel is on Files.
+  await openPr.waitFor("id:composer-pr-open");
   await openPr.press("label:Changes");
   await openPr.waitFor("id:workspace-pr-open");
+  // Switching to Changes reuses the shared PR cache without issuing a duplicate RPC.
+  expect(
+    (sent(openPr).match(/taskWorkspace\.pullRequest/gu) ?? []).length,
+  ).toBe(1);
   expect(openPr.shows("id:workspace-pr-merged")).toBe(false);
   expect(openPr.texts()).toContain("PR #2591");
-  await openPr.press("text:PR #2591");
+  await openPr.press("id:workspace-pr-link >> text:PR #2591");
   expect(openPr.openedUrls()).toEqual([
     "https://github.com/acme/portal/pull/2591",
   ]);
@@ -1079,7 +1092,7 @@ test("distinguishes Open, Draft, and Merged PR badges with distinct icons and op
   await mergedPr.waitFor("id:workspace-pr-merged");
   expect(mergedPr.shows("id:workspace-pr-open")).toBe(false);
   expect(mergedPr.texts()).toContain("PR #2590 · Merged");
-  await mergedPr.press("text:PR #2590 · Merged");
+  await mergedPr.press("id:workspace-pr-link >> text:PR #2590 · Merged");
   expect(mergedPr.openedUrls()).toEqual([
     "https://github.com/acme/portal/pull/2590",
   ]);
@@ -1135,17 +1148,21 @@ test("sidebar layout stays aligned and unclipped across light and dark modes wit
       storage: { scenario: "pr-open" },
     });
     await app.waitFor("label:src/util.ts");
-    const panelBox = app.layout(panel)!;
-    const filesTab = app.layout("id:workspace-panel >> label:Files")!;
-    const changesTab = app.layout("id:workspace-panel >> label:Changes")!;
+    const panelBox = expectPresent(app.layout(panel));
+    const filesTab = expectPresent(
+      app.layout("id:workspace-panel >> label:Files"),
+    );
+    const changesTab = expectPresent(
+      app.layout("id:workspace-panel >> label:Changes"),
+    );
     // Icon tabs sit side by side without overlap inside the panel top bar.
     expect(filesTab.y).toBe(changesTab.y);
     expect(filesTab.x + filesTab.width).toBeLessThanOrEqual(changesTab.x);
     expect(filesTab.clipped).toBe(false);
     expect(changesTab.clipped).toBe(false);
     // Files header search and refresh buttons sit on the same row within panel bounds.
-    const searchBtn = app.layout("label:Search files")!;
-    const refreshBtn = app.layout("label:Refresh workspace")!;
+    const searchBtn = expectPresent(app.layout("label:Search files"));
+    const refreshBtn = expectPresent(app.layout("label:Refresh workspace"));
     expect(searchBtn.y).toBe(refreshBtn.y);
     expect(searchBtn.x + searchBtn.width).toBeLessThanOrEqual(refreshBtn.x);
     expect(refreshBtn.x + refreshBtn.width).toBeLessThanOrEqual(
@@ -1155,9 +1172,9 @@ test("sidebar layout stays aligned and unclipped across light and dark modes wit
     await app.press("label:Changes");
     await app.waitFor("id:workspace-pr-open");
     expect(app.texts()).not.toContain("All changes");
-    const branchBox = app.layout("text:yuki/task-2")!;
-    const openPrBox = app.layout("id:workspace-pr-link")!;
-    const changesSearchBtn = app.layout("label:Search changes")!;
+    const branchBox = expectPresent(app.layout("text:yuki/task-2"));
+    const openPrBox = expectPresent(app.layout("id:workspace-pr-link"));
+    const changesSearchBtn = expectPresent(app.layout("label:Search changes"));
     // Branch name, PR badge, and search icon stay on the same row without overlapping or clipping.
     expect(branchBox.x + branchBox.width).toBeLessThanOrEqual(openPrBox.x);
     expect(openPrBox.x + openPrBox.width).toBeLessThanOrEqual(
@@ -1169,7 +1186,9 @@ test("sidebar layout stays aligned and unclipped across light and dark modes wit
     );
     expect(openPrBox.clipped).toBe(false);
     expect(changesSearchBtn.clipped).toBe(false);
-    const openColor = app.spanStyle("text:PR #2591").color;
+    const openColor = app.spanStyle(
+      "id:workspace-pr-link >> text:PR #2591",
+    ).color;
     await app.dispose();
 
     const merged = await open(fixture, {
@@ -1183,9 +1202,11 @@ test("sidebar layout stays aligned and unclipped across light and dark modes wit
     await merged.waitFor("label:Changes");
     await merged.press("label:Changes");
     await merged.waitFor("id:workspace-pr-merged");
-    const mergedPrBox = merged.layout("id:workspace-pr-link")!;
+    const mergedPrBox = expectPresent(merged.layout("id:workspace-pr-link"));
     expect(mergedPrBox.clipped).toBe(false);
-    const mergedColor = merged.spanStyle("text:PR #2590 · Merged").color;
+    const mergedColor = merged.spanStyle(
+      "id:workspace-pr-link >> text:PR #2590 · Merged",
+    ).color;
     // Open (green) and Merged (purple) render with distinct theme colors in both light and dark modes.
     expect(openColor).toBeTruthy();
     expect(mergedColor).toBeTruthy();
@@ -1196,7 +1217,9 @@ test("sidebar layout stays aligned and unclipped across light and dark modes wit
 
 test("Bug Review keeps findings and its own timeline collapsed until opened", async () => {
   const app = await openAt("bug-review");
+  await app.waitFor("id:composer-status-strip");
   await app.waitFor("id:bug-review-badge");
+  expect(app.shows("id:composer-pr-badge")).toBe(false);
   expect(app.texts().join(" ")).not.toContain("Empty input crashes");
   await app.press("id:bug-review-badge");
   await app.waitFor("text:Empty input crashes");
@@ -1206,4 +1229,54 @@ test("Bug Review keeps findings and its own timeline collapsed until opened", as
   expect(app.shows("label:Load earlier messages…")).toBe(false);
   await app.press("label:Skip Bug Review");
   await app.waitUntil(() => sent(app).includes("tasks.skipBugReview"));
+});
+
+test("Composer top-right shows PR status and Bug Review subtask capsule without duplicate PR fetches", async () => {
+  const app = await openAt("bug-review-child");
+  await app.waitFor("id:composer-status-strip");
+  await app.waitFor("id:composer-pr-badge");
+  await app.waitFor("id:bug-review-badge");
+  // Status strip sits above the composer rather than inside the top header.
+  const headerBox = app.layout("id:task-chat-context");
+  const stripBox = app.layout("id:composer-status-strip");
+  expect(headerBox).not.toBeNull();
+  expect(stripBox).not.toBeNull();
+  if (headerBox !== null && stripBox !== null) {
+    expect(stripBox.y).toBeGreaterThan(headerBox.y + headerBox.height);
+    expect(stripBox.clipped).toBe(false);
+  }
+  // Shared PR cache avoids issuing duplicate pullRequest RPCs alongside WorkspacePanel.
+  expect((sent(app).match(/taskWorkspace\.pullRequest/gu) ?? []).length).toBe(
+    1,
+  );
+  // Clicking the composer PR badge opens the external PR URL directly.
+  await app.press("id:composer-pr-badge");
+  expect(app.openedUrls()).toEqual([
+    "https://github.com/acme/portal/pull/2591",
+  ]);
+  // Clicking the Bug Review subtask capsule opens the subtask's standard task page directly.
+  await app.press("id:bug-review-badge");
+  await app.waitFor("id:bug-review-subtask-bar");
+  await app.waitFor("text:Inspecting the parser");
+  await app.waitFor("text:Empty input crashes");
+  // The Bug Review subtask page is read-only (no text composer), omits the parent status strip,
+  // avoids issuing extra PR lookups for the subtask id, and offers Skip + parent navigation.
+  expect(app.shows("id:conversation-composer")).toBe(false);
+  expect(app.shows("id:composer-status-strip")).toBe(false);
+  expect((sent(app).match(/taskWorkspace\.pullRequest/gu) ?? []).length).toBe(
+    1,
+  );
+  await app.press("id:bug-review-skip-button");
+  await app.waitUntil(() => sent(app).includes("tasks.skipBugReview"));
+  await app.press("id:bug-review-parent-link");
+  await app.waitFor("id:conversation-composer");
+  await app.waitFor("id:composer-status-strip");
+});
+
+test("Composer status strip stays completely hidden when neither PR nor Bug Review exists", async () => {
+  const app = await openAt("changes");
+  await app.waitFor("id:conversation-composer");
+  expect(app.shows("id:composer-status-strip")).toBe(false);
+  expect(app.shows("id:composer-pr-badge")).toBe(false);
+  expect(app.shows("id:bug-review-badge")).toBe(false);
 });

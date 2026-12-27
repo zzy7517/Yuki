@@ -16,8 +16,10 @@ export function clipTrimmed(text: string, max: number): string {
 
 /** Collapse whitespace to single spaces, trim, and cut at a word boundary past `max / 2`. */
 export function clipWords(text: string, max: number): string {
-  const line = text.replace(/\s+/g, " ").trim();
-  if (line.length <= max) return line;
+  const line = text.replaceAll(/\s+/gu, " ").trim();
+  if (line.length <= max) {
+    return line;
+  }
   const head = line.slice(0, max);
   const space = head.lastIndexOf(" ");
   return `${space > max / 2 ? head.slice(0, space) : head}…`;

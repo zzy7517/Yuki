@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { execFileSync } from "node:child_process";
 import {
   mkdirSync,
@@ -102,7 +103,7 @@ describe("Phase 1: HostPluginManager capabilities, actions, wire ops, events, an
         },
       });
       await expect(isolated.enable("test.no-caps")).rejects.toThrow(
-        /lacks required capability: ui:actions/,
+        /lacks required capability: ui:actions/u,
       );
 
       // All built-in plugins are registered at top-level product
@@ -127,13 +128,15 @@ describe("Phase 1: HostPluginManager capabilities, actions, wire ops, events, an
         projectId: project.id,
         tasks: [{ title: "Slash test task", assignee: worker.id }],
       })) as { tasks: BoardTaskDetail[] };
-      const taskChatId = created.tasks[0]!.executionConversationId!;
+      const taskChatId = expectPresent(
+        expectPresent(created.tasks[0]).executionConversationId,
+      );
       await expect(
         world.call("conversations", "send", {
           conversationId: taskChatId,
           text: "/review",
         }),
-      ).rejects.toThrow(/plugins\.runSlash/);
+      ).rejects.toThrow(/plugins\.runSlash/u);
 
       // Disabling a plugin recycles its actions, wire ops, and domain event listeners cleanly
       let eventsReceived = 0;
@@ -187,10 +190,10 @@ describe("Phase 1: HostPluginManager capabilities, actions, wire ops, events, an
         world.call("plugins", "invokeAction", {
           actionId: "test.observer:ping",
         }),
-      ).rejects.toThrow(/not available/);
+      ).rejects.toThrow(/not available/u);
       await expect(
         world.call("plugins", "runSlash", { command: "/pingtest" }),
-      ).rejects.toThrow(/not enabled/);
+      ).rejects.toThrow(/not enabled/u);
       world.host.product.plugins.emitDomainEvent({
         kind: "workspace:changed",
         at: Date.now(),
@@ -369,7 +372,7 @@ describe("Phase 2 & 3: Code Review and Priority/NextAction", () => {
           },
         ],
       })) as { tasks: BoardTaskDetail[] };
-      const task = created.tasks[0]!;
+      const task = expectPresent(created.tasks[0]);
       assert.isDefined(task);
 
       // Create a real local task worktree change on disk for the task
@@ -401,7 +404,10 @@ describe("Phase 2 & 3: Code Review and Priority/NextAction", () => {
       );
 
       const execConvId = task.executionConversationId;
-      const beforeTimeline = execConvId ? world.timeline(execConvId).length : 0;
+      const beforeTimeline =
+        execConvId !== undefined && execConvId !== ""
+          ? world.timeline(execConvId).length
+          : 0;
 
       await expect(
         world.call("codeReview", "run", {
@@ -442,7 +448,10 @@ describe("Phase 2 & 3: Code Review and Priority/NextAction", () => {
       expect(report.findings[0]?.lineStart).toBe(4);
 
       // Worker conversation timeline must remain completely unpolluted
-      const afterTimeline = execConvId ? world.timeline(execConvId).length : 0;
+      const afterTimeline =
+        execConvId !== undefined && execConvId !== ""
+          ? world.timeline(execConvId).length
+          : 0;
       expect(afterTimeline).toBe(beforeTimeline);
 
       // Second invocation hits SQLite cache without invoking reviewer model again
@@ -453,7 +462,7 @@ describe("Phase 2 & 3: Code Review and Priority/NextAction", () => {
       expect(reviewerPrompts).toHaveLength(2);
 
       // Finding status update persists in SQLite
-      const findingId = report.findings[0]!.id;
+      const findingId = expectPresent(report.findings[0]).id;
       await world.call("codeReview", "setFindingStatus", {
         findingId,
         status: "dismissed",
@@ -557,7 +566,9 @@ describe("Phase 2 & 3: Code Review and Priority/NextAction", () => {
     const repoDir = tempDir("yuki-priority-repo-");
     initRepoWithStandards(repoDir);
 
-    const runtime = runtimeOf("claude", (turn) => turn.say("ok"));
+    const runtime = runtimeOf("claude", (turn) => {
+      turn.say("ok");
+    });
     const world = await World.start({
       dataDir: dir,
       runtimes: registryOf(runtime),
@@ -581,8 +592,8 @@ describe("Phase 2 & 3: Code Review and Priority/NextAction", () => {
           },
         ],
       })) as { tasks: BoardTaskDetail[] };
-      const upstream = created.tasks[0]!;
-      const downstream = created.tasks[1]!;
+      const upstream = expectPresent(created.tasks[0]);
+      const downstream = expectPresent(created.tasks[1]);
 
       // Agent moves upstream to in_review (opening an inbox row), then user pins its priority
       world.host.product.tasks.board.update(

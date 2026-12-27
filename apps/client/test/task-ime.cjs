@@ -10,7 +10,9 @@ const { test } = require("node:test");
 
 test("desktop task input preserves rapid keys and complete IME commits", async (t) => {
   const output = mkdtempSync(join(tmpdir(), "composer-ime-"));
-  t.after(() => rmSync(output, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(output, { recursive: true, force: true });
+  });
   // Only an entry beside nsh.json includes the application's web-host.js.
   const client = join(__dirname, "..");
   const entry = `Ime${randomUUID()}.tsx`;
@@ -18,7 +20,9 @@ test("desktop task input preserves rapid keys and complete IME commits", async (
   writeFileSync(file, 'import "./test/fixtures/inbox-navigation";\n', {
     flag: "wx",
   });
-  t.after(() => rmSync(file, { force: true }));
+  t.after(() => {
+    rmSync(file, { force: true });
+  });
   execFileSync(
     process.execPath,
     [
@@ -45,7 +49,9 @@ test("desktop task input preserves rapid keys and complete IME commits", async (
   const origin = "http://127.0.0.1";
   await page.route("**/*", (route) => {
     const url = new URL(route.request().url());
-    if (url.origin !== origin) return route.abort();
+    if (url.origin !== origin) {
+      return route.abort();
+    }
     const path = join(
       root,
       route.request().isNavigationRequest() ? "index.html" : url.pathname,
@@ -72,7 +78,7 @@ test("desktop task input preserves rapid keys and complete IME commits", async (
       ({ id, text }) => {
         const key = Object.keys(localStorage).find(
           (k) =>
-            k.includes("yuki.composer.v2.") && k.includes("chat-task-" + id),
+            k.includes("yuki.composer.v2.") && k.includes(`chat-task-${id}`),
         );
         const draft = key && JSON.parse(localStorage.getItem(key));
         const saved = draft?.doc?.content
@@ -104,9 +110,9 @@ test("desktop task input preserves rapid keys and complete IME commits", async (
   await open(a);
   await compose("ni");
   await commit("你");
-  await check(drafts.a + "你");
+  await check(`${drafts.a}你`);
   await press("Enter");
-  const sent = [drafts.a + "你"];
+  const sent = [`${drafts.a}你`];
   await commit("你");
   await press("Backspace");
   await compose("你h");
@@ -144,5 +150,5 @@ test("desktop task input preserves rapid keys and complete IME commits", async (
   await check("你好x", "a", sent);
   await open(b);
   await press("y");
-  await check(drafts.b + "y", "b");
+  await check(`${drafts.b}y`, "b");
 });

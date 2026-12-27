@@ -1,3 +1,4 @@
+import { isRecord } from "@yuki/json";
 /**
  * Zero-dependency OpenUI Lang 1.0/1.1 streaming parser, reactive evaluator,
  * and Yuki ADE component catalog shared between Host validation/prompting
@@ -190,10 +191,6 @@ export interface OpenUiEvalResult {
 
 const STATEMENT_START = /^(?:\$?[a-zA-Z_][a-zA-Z0-9_]*)\s*=/u;
 const HEX_FOUR = /^[0-9a-fA-F]{4}$/u;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /**
  * Prepare raw model output: strip `]]>openui:` wrappers, extract fenced
@@ -836,7 +833,7 @@ class Parser {
         kind: "literal",
         value: tok.value,
         line: tok.line,
-        ...(tok.unterminated ? { partial: true } : {}),
+        ...(tok.unterminated === true ? { partial: true } : {}),
       };
     }
     if (tok.kind === "number") {
@@ -1360,7 +1357,11 @@ export function evaluateOpenUiProgram(
             props[propSpec.name] = argVal;
           } else if (propSpec.defaultValue !== undefined) {
             props[propSpec.name] = propSpec.defaultValue;
-          } else if (propSpec.required && !streaming && !expr.partial) {
+          } else if (
+            propSpec.required === true &&
+            !streaming &&
+            expr.partial !== true
+          ) {
             diagnostics.push({
               line: expr.line,
               code: "missing-prop",
@@ -1373,7 +1374,7 @@ export function evaluateOpenUiProgram(
           type: spec.name,
           props,
           line: expr.line,
-          ...(expr.partial ? { partial: true } : {}),
+          ...(expr.partial === true ? { partial: true } : {}),
         } satisfies OpenUiElement;
       }
     }
@@ -1692,7 +1693,7 @@ export const YUKI_OPENUI_LIBRARY: OpenUiLibrarySpec = {
 
 function formatComponentSignature(spec: OpenUiComponentSpec): string {
   const params = spec.props
-    .map((p) => `${p.name}${p.required ? "" : "?"}: ${p.type}`)
+    .map((p) => `${p.name}${p.required === true ? "" : "?"}: ${p.type}`)
     .join(", ");
   return `${spec.name}(${params})`;
 }

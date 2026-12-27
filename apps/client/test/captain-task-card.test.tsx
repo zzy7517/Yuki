@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/captain-task-card.tsx";
@@ -36,12 +37,18 @@ for (const [width, prefix] of [
     expect(texts).toContain("Please review the release notes.");
 
     // (f) Captain task cards and legacy dispatch cards match regular agent task_card width/alignment.
-    const capNewHead = app.layout(
-      `label:${prefix} #101 Ship the Captain patch`,
-    )!;
-    const capNoteHead = app.layout(`label:${prefix} #102 Verify deployment`)!;
-    const legacyHead = app.layout(`label:${prefix} #103 Migrate old timeline`)!;
-    const agentHead = app.layout(`label:${prefix} #107 Write unit tests`)!;
+    const capNewHead = expectPresent(
+      app.layout(`label:${prefix} #101 Ship the Captain patch`),
+    );
+    const capNoteHead = expectPresent(
+      app.layout(`label:${prefix} #102 Verify deployment`),
+    );
+    const legacyHead = expectPresent(
+      app.layout(`label:${prefix} #103 Migrate old timeline`),
+    );
+    const agentHead = expectPresent(
+      app.layout(`label:${prefix} #107 Write unit tests`),
+    );
     expect(capNewHead.x).toBe(agentHead.x);
     expect(capNewHead.width).toBe(agentHead.width);
     expect(capNoteHead.x).toBe(agentHead.x);

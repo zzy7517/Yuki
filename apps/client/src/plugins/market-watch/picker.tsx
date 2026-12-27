@@ -1,9 +1,16 @@
-import { computed, List, type ListRef, signal, View } from "nsh";
-import { Button, grow, Label, Modal } from "../../components";
-import { control, space } from "../../components/tokens";
+import { computed, List, type ListRef, signal, View, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { SearchField } from "../../ui";
+import {
+  SearchField,
+  Button,
+  grow,
+  Label,
+  Modal,
+  control,
+  space,
+} from "../../ui";
 import { useMarketWatch } from "./feed";
 import { marketRead } from "./read";
 import { matchingSymbols } from "./watchlist";
@@ -14,20 +21,22 @@ export function SymbolPicker(props: {
   phone: boolean;
   onSelect: (symbol: string) => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const market = useMarketWatch();
   const contracts = signal<string[]>([]);
   const read = marketRead();
   const query = signal("");
-  const rowHeight = () => (props.phone ? control.touch : control.lg);
+  const rowHeight = (): 32 | 44 => (props.phone ? control.touch : control.lg);
   let list: ListRef | undefined;
   read.start(
     () => host.call("marketWatch", "symbols", {}),
-    ({ symbols }) => contracts.set(symbols),
+    ({ symbols }) => {
+      contracts.set(symbols);
+    },
   );
   const matches = computed(() => matchingSymbols(contracts(), query()));
-  function select(symbol: string) {
+  function select(symbol: string): void {
     props.onSelect(symbol);
     props.onClose();
   }
@@ -52,8 +61,9 @@ export function SymbolPicker(props: {
           onSubmit={() => {
             const term = query().trim().toUpperCase();
             const symbol = matches()[0];
-            if (symbol && (term === symbol || term + "USDT" === symbol))
+            if (symbol && (term === symbol || `${term}USDT` === symbol)) {
               select(symbol);
+            }
           }}
         />
         <If when={matches().length === 0}>
@@ -89,7 +99,9 @@ export function SymbolPicker(props: {
               size={rowHeight()}
               tone="ghost"
               style={{ justifyContent: "flex-start" }}
-              onPress={() => select(symbol())}
+              onPress={() => {
+                select(symbol());
+              }}
             />
           )}
         </List>

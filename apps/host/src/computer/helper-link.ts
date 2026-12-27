@@ -36,7 +36,7 @@ import {
 import { connect, type Socket } from "node:net";
 import { join, resolve } from "node:path";
 import { guardProcessGroup, type ProcessGuard } from "@yuki/runtimes/process";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 import {
   authLine,
   HELPER_MAX_LINE_BYTES,

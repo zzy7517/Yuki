@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import type {
   AgentResults,
   ConversationResults,
@@ -59,7 +60,7 @@ it("projects carry no default runtime and switching the home Leader leaves proje
   const bChat = await world.workerChat(project.id, b.id);
   const say = async (chat: string, agent: string, text: string) => {
     const sent = await world.send({ conversationId: chat, text });
-    await world.settled(chat, sent.replies[0]!.id, "done");
+    await world.settled(chat, expectPresent(sent.replies[0]).id, "done");
     expect(sent.replies[0]?.agentId).toBe(agent);
   };
   const home = (previousAgentId: string, agentId: string) =>
@@ -102,7 +103,7 @@ it("keeps an earlier participant of the project's chats protected from deletion"
   );
   const chat = await world.workerChat(project.id, a.id);
   const first = await world.send({ conversationId: chat.id, text: "first" });
-  await world.settled(chat.id, first.replies[0]!.id, "done");
+  await world.settled(chat.id, expectPresent(first.replies[0]).id, "done");
   const backup = await world.agent("Backup");
   await world.call("conversations", "switchGlobalLeader", {
     conversationId: globalLeader.conversationId,

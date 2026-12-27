@@ -1,12 +1,20 @@
-import type { Layout } from "../../components";
-import type { AppearanceProps } from "./appearance";
+import { type AppearanceProps, Appearance } from "./appearance";
 import {
   sectionDescriptor,
   useSettingsOverview,
   type SettingsSection,
 } from "./overview";
-import { computed, effect, signal, View } from "nsh";
+import { computed, effect, signal, View, type JSX } from "nsh";
+
+import { onlyMode } from "../../components/palettes";
+import { EmptyState } from "../../components/empty-state";
+import { ListSkeleton } from "../../components/loading-skeleton";
+import { createDismissable } from "../../ui/behaviors";
+import { noWindowChrome, WindowChrome } from "../../ui/desktop-frame";
 import {
+  SettingCell,
+  SettingGroup,
+  type Layout,
   Button,
   colors,
   grow,
@@ -16,21 +24,18 @@ import {
   Modal,
   row,
   SmoothScroll,
-} from "../../components";
-import { onlyMode } from "../../components/palettes";
-import { EmptyState } from "../../components/empty-state";
-import { ListSkeleton } from "../../components/loading-skeleton";
-import { createDismissable } from "../../ui/behaviors";
-import { noWindowChrome, WindowChrome } from "../../ui/desktop-frame";
-import { SettingCell, SettingGroup } from "../../ui";
-import { control, icon, space } from "../../components/tokens";
+  control,
+  icon,
+  space,
+} from "../../ui";
+
 import { uiText, useText } from "../../i18n";
 import { sameHostIdentity } from "../../services/host-storage-key";
 import { useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
 import { LeaderSettings } from "./leader-settings";
 import { AgentEditor } from "./agents/editor";
-import { Appearance } from "./appearance";
+
 import { ArchiveSettings } from "./archive";
 import { BetaSettings } from "./beta";
 import { ComputerUseSettings } from "./computer-use";
@@ -65,7 +70,7 @@ import { checkForUpdates, UpdateSettings } from "./updates/update";
 type SettingsProps = AppearanceProps & {
   initial: SettingsSection;
   layout: Layout;
-  onTask: (id: string, returnToPage?: boolean) => void;
+  onTask: (id: string) => void;
   onConversation?: (id: string) => void;
   /** Start from a template instead: the workspace opens the template gallery; no link without it. */
   onTemplates?: () => void;
@@ -74,7 +79,7 @@ type SettingsProps = AppearanceProps & {
 
 // Recreate the whole session (including forms, SSH logs and runtime caches)
 // when switching services. A refreshed relay credential keeps its identity.
-export function Settings(props: SettingsProps) {
+export function Settings(props: SettingsProps): JSX.Element {
   const host = useHost();
   const service = computed(host.address, { equals: sameHostIdentity });
   return (
@@ -91,12 +96,16 @@ export function Settings(props: SettingsProps) {
   );
 }
 
-function SettingsSession(props: SettingsProps) {
+const ownPhoneHeader = (name: SettingsSection): boolean =>
+  sectionDescriptor(name).ownPhoneHeader === true;
+
+function SettingsSession(props: SettingsProps): JSX.Element {
   const host = useHost();
   const c = colors();
   const chrome = WindowChrome();
-  if (props.layout === "desktop")
+  if (props.layout === "desktop") {
     createDismissable({ onDismiss: props.onClose });
+  }
   const text = useText();
   const sectionTitle = useSectionTitle();
   const section = signal<SettingsSection | undefined>(
@@ -105,14 +114,18 @@ function SettingsSession(props: SettingsProps) {
       : props.initial,
   );
   const logHostId = signal<string>();
-  const agent = signal<string | undefined>(undefined);
-  const phone = () => props.layout === "phone";
+  const agent = signal<string | undefined>();
+  const phone = (): boolean => props.layout === "phone";
   const { available, machines, runtimes, summary, scope, people } =
     useSettingsOverview(() => onlyMode(props.paletteId) ?? props.theme);
   effect(() => {
     const current = section();
-    if (!current) return;
-    if (host.state().status !== "open" && host.state().ops.length === 0) return;
+    if (!current) {
+      return;
+    }
+    if (host.state().status !== "open" && host.state().ops.length === 0) {
+      return;
+    }
     const allowed = available();
     if (!allowed.some(({ name }) => name === current)) {
       section.set(allowed[0]?.name);
@@ -125,20 +138,21 @@ function SettingsSession(props: SettingsProps) {
     if (
       name &&
       scope.edits(name) &&
-      !scope.editId() &&
+      (scope.editId() ?? "") === "" &&
       scope.choices().length === 1
-    )
+    ) {
       scope.editId.set(scope.choices()[0]?.id);
+    }
   });
-  const chooseTarget = (name: SettingsSection) =>
+  const chooseTarget = (name: SettingsSection): boolean =>
     scope.edits(name) && !scope.target();
-  const missingView = (name: SettingsSection) =>
+  const missingView = (name: SettingsSection): boolean =>
     scope.filters(name) && scope.missingView();
   const suspended = computed(() => {
     const name = section();
     return name && (chooseTarget(name) || missingView(name)) ? name : undefined;
   });
-  const hostTabs = (name: SettingsSection) => (
+  const hostTabs = (name: SettingsSection): JSX.Element => (
     <If
       when={
         scope.choices().length > 1 &&
@@ -158,30 +172,29 @@ function SettingsSession(props: SettingsProps) {
     </If>
   );
   const agentsLoad = useLoadState({ targets: () => ["agents"] });
-  const roster = (name: SettingsSection) =>
+  const roster = (name: SettingsSection): boolean =>
     name === "Custom agents" ||
     (name === "Agents" && !host.can("agents.resolveRuntime"));
-  const sectionCount = (name: SettingsSection) => {
+  const sectionCount = (name: SettingsSection): number | undefined => {
     if (name === "Runtimes") {
       const machine = scope.viewed();
       return machine ? runtimes.installed(machine)?.length : undefined;
     }
-    return (roster(name) ? people().length : undefined) || undefined;
+    return ((roster(name) ? people().length : undefined) ?? 0) || undefined;
   };
-  const sectionHint = (name: SettingsSection) => {
-    if (name === "Agents" && !host.can("agents.resolveRuntime"))
+  const sectionHint = (name: SettingsSection): string | undefined => {
+    if (name === "Agents" && !host.can("agents.resolveRuntime")) {
       return undefined;
+    }
     const { hint } = sectionDescriptor(name);
     return hint ? uiText(hint) : undefined;
   };
-  const ownPhoneHeader = (name: SettingsSection) =>
-    !!sectionDescriptor(name).ownPhoneHeader;
   /** The phone and the tablet page draw the header buttons 28px tall. */
-  const tall = () => phone() || props.layout === "tablet";
-  const actionSize = () => (tall() ? 28 : undefined);
-  const actionStyle = () =>
+  const tall = (): boolean => phone() || props.layout === "tablet";
+  const actionSize = (): 28 | undefined => (tall() ? 28 : undefined);
+  const actionStyle = (): { paddingHorizontal: 12; gap: 4 } | undefined =>
     tall() ? { paddingHorizontal: space[12], gap: space[4] } : undefined;
-  const actions = (name: SettingsSection) => (
+  const actions = (name: SettingsSection): JSX.Element => (
     <>
       <If
         when={roster(name) && (name === "Agents" || host.can("agents.create"))}
@@ -191,7 +204,9 @@ function SettingsSession(props: SettingsProps) {
           size={actionSize()}
           style={actionStyle()}
           icon="plus"
-          onPress={() => agent.set("new")}
+          onPress={() => {
+            agent.set("new");
+          }}
         />
       </If>
       <If when={name === "Runtimes" ? scope.viewed() : undefined}>
@@ -221,7 +236,7 @@ function SettingsSession(props: SettingsProps) {
       </If>
     </>
   );
-  const pageHeader = (name: SettingsSection) => (
+  const pageHeader = (name: SettingsSection): JSX.Element => (
     <>
       <SettingsPageHeader
         title={sectionTitle(name)}
@@ -233,7 +248,7 @@ function SettingsSession(props: SettingsProps) {
       {hostTabs(name)}
     </>
   );
-  const content = () => (
+  const content = (): JSX.Element => (
     <WindowChrome.Provider value={() => noWindowChrome}>
       <View style={{ ...row, ...grow, alignItems: "stretch" }}>
         <If when={!phone() || !section()}>
@@ -242,17 +257,21 @@ function SettingsSession(props: SettingsProps) {
             phone={phone()}
             available={available}
             summary={summary}
-            onSelect={(next) => section.set(next)}
+            onSelect={(next) => {
+              section.set(next);
+            }}
           />
         </If>
         <If when={suspended()}>
-          {(name) => (
+          {(name): JSX.Element => (
             <View style={grow}>
               <If when={phone()}>
                 <Header
                   title={text("settings")}
                   layout="phone"
-                  onBack={() => section.set(undefined)}
+                  onBack={() => {
+                    section.set(undefined);
+                  }}
                   backIconSize={icon.md}
                 />
               </If>
@@ -278,7 +297,9 @@ function SettingsSession(props: SettingsProps) {
                           actions: [
                             {
                               label: uiText("settingsViewAll"),
-                              onPress: () => scope.viewId.set(undefined),
+                              onPress: () => {
+                                scope.viewId.set(undefined);
+                              },
                             },
                           ],
                         }}
@@ -301,13 +322,15 @@ function SettingsSession(props: SettingsProps) {
           )}
         </If>
         <If when={suspended() ? undefined : section()}>
-          {(current) => (
+          {(current): JSX.Element => (
             <View style={grow}>
               <If when={phone() && !ownPhoneHeader(current())}>
                 <Header
                   title={text("settings")}
                   layout={props.layout}
-                  onBack={() => section.set(undefined)}
+                  onBack={() => {
+                    section.set(undefined);
+                  }}
                   backIconSize={icon.md}
                 />
               </If>
@@ -355,7 +378,9 @@ function SettingsSession(props: SettingsProps) {
                                     {
                                       label: uiText("newAgent"),
                                       icon: "plus",
-                                      onPress: () => agent.set("new"),
+                                      onPress: () => {
+                                        agent.set("new");
+                                      },
                                     },
                                   ],
                           }}
@@ -374,7 +399,9 @@ function SettingsSession(props: SettingsProps) {
                                 }
                                 phone={phone()}
                                 listing={runtimes}
-                                onPress={() => agent.set(item().id)}
+                                onPress={() => {
+                                  agent.set(item().id);
+                                }}
                               />
                             </SettingCell>
                           )}
@@ -395,23 +422,33 @@ function SettingsSession(props: SettingsProps) {
                   machines={machines()}
                   layout={props.layout}
                   onTask={props.onTask}
-                  onBack={() => section.set(undefined)}
+                  onBack={() => {
+                    section.set(undefined);
+                  }}
                 />
               </If>
               <If when={current() === "Logs"}>
                 <LogsSettings
                   hostId={logHostId}
                   layout={props.layout}
-                  onMachines={() => section.set("Machines")}
-                  onBack={() => section.set(undefined)}
+                  onMachines={() => {
+                    section.set("Machines");
+                  }}
+                  onBack={() => {
+                    section.set(undefined);
+                  }}
                 />
               </If>
               <If when={current() === "Messaging"}>
                 <ChannelsSettings
-                  onAgent={(id) => agent.set(id)}
+                  onAgent={(id) => {
+                    agent.set(id);
+                  }}
                   onConversation={props.onConversation}
                   phone={phone()}
-                  onBack={() => section.set(undefined)}
+                  onBack={() => {
+                    section.set(undefined);
+                  }}
                 />
               </If>
               <If when={current() === "Remote access"}>
@@ -426,7 +463,9 @@ function SettingsSession(props: SettingsProps) {
                   scope={scope}
                   listing={runtimes}
                   layout={props.layout}
-                  onBack={() => section.set(undefined)}
+                  onBack={() => {
+                    section.set(undefined);
+                  }}
                 />
               </If>
               <If when={current() === "Skills"}>
@@ -435,13 +474,17 @@ function SettingsSession(props: SettingsProps) {
                   scope={scope}
                   listing={runtimes}
                   layout={props.layout}
-                  onBack={() => section.set(undefined)}
+                  onBack={() => {
+                    section.set(undefined);
+                  }}
                 />
               </If>
               <If when={current() === "Plugins"}>
                 <PluginsSettings
                   phone={phone()}
-                  onOpenSection={(next) => section.set(next)}
+                  onOpenSection={(next) => {
+                    section.set(next);
+                  }}
                 />
               </If>
               <If when={current() === "Runtimes"}>
@@ -472,7 +515,9 @@ function SettingsSession(props: SettingsProps) {
               </If>
               <If when={current() === "Workspaces"}>
                 <WorkspaceSettings
-                  onViewAll={() => scope.viewId.set(undefined)}
+                  onViewAll={() => {
+                    scope.viewId.set(undefined);
+                  }}
                   machineId={scope.viewId()}
                   phone={phone()}
                   header={pageHeader(current())}
@@ -523,7 +568,6 @@ function SettingsSession(props: SettingsProps) {
                   scope={scope}
                   phone={phone()}
                   header={pageHeader(current())}
-                  onTask={props.onTask}
                   onConversation={props.onConversation}
                 />
               </If>
@@ -549,7 +593,9 @@ function SettingsSession(props: SettingsProps) {
             }
             phone={phone()}
             tablet={props.layout === "tablet"}
-            onClose={() => agent.set(undefined)}
+            onClose={() => {
+              agent.set(undefined);
+            }}
             onRuntimes={() => {
               agent.set(undefined);
               section.set("Runtimes");
@@ -558,7 +604,7 @@ function SettingsSession(props: SettingsProps) {
               host.can("agents.resolveRuntime")
                 ? undefined
                 : props.onTemplates &&
-                  (() => {
+                  ((): void => {
                     agent.set(undefined);
                     props.onTemplates?.();
                   })

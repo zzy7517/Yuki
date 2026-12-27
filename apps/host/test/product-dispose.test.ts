@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,8 +33,8 @@ it("releases product operations before the host closes its wire", async () => {
       onEnd: vi.fn(),
       onUserMessage: vi.fn(),
     };
-    expect(() => engine.connectProduct(events)).toThrow(/already connected/);
-    world.host.product.dispose();
+    expect(() => engine.connectProduct(events)).toThrow(/already connected/u);
+    await world.host.product.dispose();
     const disconnect = engine.connectProduct(events);
     disconnect();
     for (const [target, action] of operations) {
@@ -63,13 +64,13 @@ it("does not route a task chat through a disconnected product", async () => {
       },
     );
     const { engine } = world.host.product;
-    const taskId = tasks[0]!.id;
+    const taskId = expectPresent(tasks[0]).id;
     const chat = engine.conversations.require(
-      engine.conversations.taskChatId(taskId)!,
+      expectPresent(engine.conversations.taskChatId(taskId)),
     );
     expect(engine.attachmentOwner(chat)).toEqual({ kind: "task", id: taskId });
-    world.host.product.dispose();
-    expect(() => engine.attachmentOwner(chat)).toThrow(/not connected/);
+    await world.host.product.dispose();
+    expect(() => engine.attachmentOwner(chat)).toThrow(/not connected/u);
   } finally {
     await world.stop();
   }

@@ -18,8 +18,8 @@
  * when the host dies might as well not exist. One that cannot be written stops the action.
  */
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
-import { messageOf } from "../store";
-import { Refusal } from "../wire";
+import { messageOf } from "@yuki/host-core/store";
+import { Refusal } from "@yuki/host-core/wire";
 import { parseJson } from "./protocol";
 
 /** How long after it began a call with the same key counts as a replay of it. */

@@ -2,11 +2,13 @@ import {
   compareTaskPinned,
   isExecutingRunStatus,
   type BoardTaskView,
+  type TaskUsageBrief,
 } from "@yuki/client-contracts";
-import type { Layout } from "../../components";
-import { computed, signal, View } from "nsh";
-import { Disclosure } from "../../ui";
+
+import { computed, signal, View, type JSX } from "nsh";
 import {
+  Disclosure,
+  type Layout,
   colors,
   focusRing,
   grow,
@@ -14,10 +16,16 @@ import {
   Label,
   row,
   SmoothScroll,
-} from "../../components";
-import { hoverFade, pressFade } from "../../components/motion";
+  hoverFade,
+  pressFade,
+  control,
+  icon,
+  space,
+  weight,
+} from "../../ui";
+
 import { justCompleted } from "../../services/completed";
-import { control, icon, space, weight } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { relativeTime, useHost } from "../../services/host";
 import { ownerLine } from "./creator";
@@ -87,11 +95,11 @@ function phoneTaskGroup(task: BoardTaskView) {
       return "Cancelled";
     case "in_progress":
       return task.runStatus === "queued" &&
-        (!task.subtasks?.total || task.runsWithChildren)
+        ((task.subtasks?.total ?? 0) === 0 || task.runsWithChildren === true)
         ? "Waiting for others"
         : "Running";
     case "todo":
-      return task.subtasks?.total && !task.runsWithChildren
+      return (task.subtasks?.total ?? 0) !== 0 && task.runsWithChildren !== true
         ? "Running"
         : "Waiting for others";
   }
@@ -100,7 +108,7 @@ function phoneTaskGroup(task: BoardTaskView) {
 export function PhoneTaskList(props: {
   tasks: BoardTaskView[];
   onOpen: (id: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const expanded = signal<string[]>([]);
@@ -108,12 +116,13 @@ export function PhoneTaskList(props: {
     <SmoothScroll style={grow} scrollbar={false}>
       <Each of={phoneGroups}>
         {(group) => {
-          const entries = () =>
+          const entries = (): BoardTaskView[] =>
             props.tasks
               .filter((task) => phoneTaskGroup(task) === group().name)
               .sort(compareTaskPinned);
-          const open = () => !group().fold || expanded().includes(group().name);
-          const heading = () => (
+          const open = (): boolean =>
+            !group().fold || expanded().includes(group().name);
+          const heading = (): JSX.Element => (
             <>
               <Label
                 variant="caption"
@@ -138,33 +147,45 @@ export function PhoneTaskList(props: {
             borderColor: c().border,
             backgroundColor: fold ? c().canvas : c().surface,
           });
-          const body = () => (
+          const body = (): JSX.Element => (
             <>
               <Each of={entries()} key={(entry) => entry.id}>
                 {(entry) => {
-                  const owner = () => ownerLine(entry(), host.agentDisplay);
-                  const state = () =>
+                  const owner = (): string =>
+                    ownerLine(entry(), host.agentDisplay);
+                  const state = (): string =>
                     taskRowStateText(entry(), host, {
                       includeParentProgress: true,
                     });
                   /** Only the state is toned, after the muted number and owner; a blocked row is muted ink throughout. */
-                  const stateTone = () => {
+                  const stateTone = ():
+                    | "red"
+                    | "blue"
+                    | "warning"
+                    | "muted"
+                    | undefined => {
                     const task = entry();
-                    if (task.subtasks?.total) return undefined;
-                    if (task.status === "in_review") return "warning";
+                    if ((task.subtasks?.total ?? 0) !== 0) {
+                      return undefined;
+                    }
+                    if (task.status === "in_review") {
+                      return "warning";
+                    }
                     if (
                       (task.status === "in_progress" &&
-                        !task.waitingOn?.length) ||
+                        (task.waitingOn?.length ?? 0) === 0) ||
                       (task.status === "later" &&
                         isExecutingRunStatus(task.runStatus))
-                    )
+                    ) {
                       return runTone(task);
+                    }
                     return undefined;
                   };
-                  const lead = () =>
+                  const lead = (): string =>
                     `${[
                       `#${entry().number}`,
-                      entry().subtasks?.total && !entry().runsWithChildren
+                      Boolean(entry().subtasks?.total) &&
+                      entry().runsWithChildren !== true
                         ? undefined
                         : owner(),
                     ]
@@ -174,7 +195,9 @@ export function PhoneTaskList(props: {
                     <View
                       role="button"
                       accessibilityLabel={entry().title}
-                      onPress={() => props.onOpen(entry().id)}
+                      onPress={() => {
+                        props.onOpen(entry().id);
+                      }}
                       focusVisibleStyle={focusRing(c(), "inset")}
                       hoverStyle={{ backgroundColor: c().selectedSoft }}
                       activeStyle={{ backgroundColor: c().selected }}
@@ -279,17 +302,17 @@ export function PhoneTaskList(props: {
             </>
           );
           // A group that folds is a disclosure, its arrow before its name (docs/DESIGN.md §12); the others have a plain heading.
-          const section = () =>
+          const section = (): JSX.Element =>
             group().fold ? (
               <Disclosure.Root
                 open={open}
-                onOpenChange={(next) =>
+                onOpenChange={(next) => {
                   expanded.update((names) =>
                     next
                       ? [...names, group().name]
                       : names.filter((name) => name !== group().name),
-                  )
-                }
+                  );
+                }}
               >
                 <Disclosure.Trigger
                   label={`${uiText(group().label)} ${entries().length}`}
@@ -320,8 +343,13 @@ export function PhoneTaskList(props: {
  * The end of a phone's (or a narrow tablet list's) row: its time, and under it what it used while
  * the setting is on. A run that is going says tokens over its live rate instead.
  */
-export function PhoneRowEnd(props: { task: BoardTaskView; time: string }) {
-  const usage = () => (usageShown() ? cardUsage(props.task) : undefined);
+export function PhoneRowEnd(props: {
+  task: BoardTaskView;
+  time: string;
+}): JSX.Element {
+  const usage = ():
+    | { brief: TaskUsageBrief; withSubtasks: boolean }
+    | undefined => (usageShown() ? cardUsage(props.task) : undefined);
   const rate = useLiveRate(() =>
     usage() && !usage()!.withSubtasks
       ? usage()!.brief.liveSessionId
@@ -379,61 +407,82 @@ function taskRowStateText(
   if (task.status === "in_review") {
     return statusName(task.status);
   }
-  if (task.status === "blocked") return uiText("taskNeedsDecision");
-  if (options.includeParentProgress && task.subtasks?.total)
+  if (task.status === "blocked") {
+    return uiText("taskNeedsDecision");
+  }
+  if (
+    options.includeParentProgress === true &&
+    task.subtasks?.total !== undefined &&
+    Boolean(task.subtasks.total)
+  ) {
     return uiText("parentTaskProgress", task.subtasks);
-  if (options.doneStep && task.status === "done") {
+  }
+  if (options.doneStep === true && task.status === "done") {
     const step = stepOf(task, host.tasks());
-    return step ? uiText("step", { value1: step }) : statusName("done");
+    return step !== undefined && Boolean(step)
+      ? uiText("step", { value1: step })
+      : statusName("done");
   }
   const wait = task.waitingOn?.[0];
-  if (wait)
+  if (wait) {
     return uiText("waitsForTask", {
       title: wait.title || `#${wait.number}`,
     });
+  }
   if (
     task.status === "in_progress" ||
     (task.status === "later" && isExecutingRunStatus(task.runStatus))
-  )
+  ) {
     return runLine(task, host);
+  }
   return statusName(task.status);
 }
+
+const tone = (
+  task: BoardTaskView,
+): "red" | "blue" | "mutedInk" | "warning" | "muted" => {
+  if ((task.subtasks?.total ?? 0) !== 0) {
+    return "muted";
+  }
+  if (task.status === "in_review") {
+    return "warning";
+  }
+  if (
+    task.status === "in_progress" ||
+    (task.status === "later" && isExecutingRunStatus(task.runStatus))
+  ) {
+    return runTone(task);
+  }
+  return task.status === "blocked" ? "mutedInk" : "muted";
+};
+
+const time = (task: BoardTaskView): string =>
+  task.status === "done" ||
+  task.status === "cancelled" ||
+  Date.now() - task.updatedAt >= 86_400_000
+    ? taskDay(task.updatedAt)
+    : relativeTime(task.updatedAt);
 
 /** The narrow list beside an open task on tablet: one flat row per task. */
 export function TabletTaskList(props: {
   tasks: BoardTaskView[];
   selected?: string;
   onOpen: (id: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
-  const meta = (task: BoardTaskView) => {
+  const meta = (task: BoardTaskView): string => {
     const owner = ownerLine(task, host.agentDisplay);
-    if (task.subtasks?.total)
+    if (task.subtasks && task.subtasks.total > 0) {
       return [
         `#${task.number}`,
         uiText("parentTaskProgress", task.subtasks),
       ].join(" · ");
-    const state = () => taskRowStateText(task, host, { doneStep: true });
+    }
+    const state = (): string =>
+      taskRowStateText(task, host, { doneStep: true });
     return [`#${task.number}`, owner, state()].filter(Boolean).join(" · ");
   };
-  const tone = (task: BoardTaskView) =>
-    task.subtasks?.total
-      ? "muted"
-      : task.status === "in_review"
-        ? "warning"
-        : task.status === "in_progress" ||
-            (task.status === "later" && isExecutingRunStatus(task.runStatus))
-          ? runTone(task)
-          : task.status === "blocked"
-            ? "mutedInk"
-            : "muted";
-  const time = (task: BoardTaskView) =>
-    task.status === "done" ||
-    task.status === "cancelled" ||
-    Date.now() - task.updatedAt >= 86_400_000
-      ? taskDay(task.updatedAt)
-      : relativeTime(task.updatedAt);
   const ordered = computed(() => [...props.tasks].sort(compareTaskPinned));
   return (
     <SmoothScroll style={grow} scrollbar={false}>
@@ -443,7 +492,9 @@ export function TabletTaskList(props: {
             role="button"
             accessibilityLabel={task().title}
             accessibilityState={{ selected: task().id === props.selected }}
-            onPress={() => props.onOpen(task().id)}
+            onPress={() => {
+              props.onOpen(task().id);
+            }}
             focusVisibleStyle={focusRing(c(), "inset")}
             hoverStyle={{
               backgroundColor:
@@ -504,25 +555,31 @@ export function TaskTableRow(props: {
   /** How far under its parent it sits: 0 is a task at the top of the list, 1 a child, and so on. */
   depth?: number;
   onOpen: () => void;
-}) {
-  const depth = () => props.depth ?? 0;
+}): JSX.Element {
+  const depth = (): number => props.depth ?? 0;
   const c = colors();
   const host = useHost();
-  const desktop = () => props.layout === "desktop";
-  const phone = () => props.layout === "phone";
-  const hint = () => {
+  const desktop = (): boolean => props.layout === "desktop";
+  const phone = (): boolean => props.layout === "phone";
+  const hint = (): string => {
     const task = props.item;
     if (task.status === "done") {
       const step = stepOf(task, host.tasks());
-      return step ? uiText("step", { value1: step }) : statusName(task.status);
+      return step !== undefined && Boolean(step)
+        ? uiText("step", { value1: step })
+        : statusName(task.status);
     }
     return taskHint(task, host.tasks()) ?? statusName(task.status);
   };
-  const hintTone = () => {
+  const hintTone = (): "ink" | "red" | "mutedInk" | "warning" => {
     const status = props.item.status;
-    if (status === "in_review") return "warning";
-    if (status === "todo" && !props.item.waitingOn?.length) return "ink";
-    return status === "blocked" && !props.item.waitingOn?.length
+    if (status === "in_review") {
+      return "warning";
+    }
+    if (status === "todo" && (props.item.waitingOn?.length ?? 0) === 0) {
+      return "ink";
+    }
+    return status === "blocked" && (props.item.waitingOn?.length ?? 0) === 0
       ? "red"
       : "mutedInk";
   };
@@ -616,7 +673,8 @@ export function TaskTableRow(props: {
             (props.item.status === "in_progress" ||
               (props.item.status === "later" &&
                 isExecutingRunStatus(props.item.runStatus))) &&
-            (!props.item.subtasks?.total || props.item.runsWithChildren)
+            ((props.item.subtasks?.total ?? 0) === 0 ||
+              props.item.runsWithChildren)
           }
           else={
             <>

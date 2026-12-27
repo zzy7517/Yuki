@@ -1,33 +1,40 @@
+import { colors, Label, SmoothScroll, textFaces } from "../../../ui";
 import { uiText } from "../../../i18n";
-import { View } from "nsh";
-import { colors, Label, SmoothScroll, textFaces } from "../../../components";
+import { View, type JSX } from "nsh";
+
 import { codeText } from "../../../components/editor";
 
 /** Tools whose input, given as a string, is a shell command line. */
 const SHELL_TOOLS =
-  /^(?:\$|bash|sh|zsh|shell|terminal|exec|exec_command|command|command_execution|commandexecution|run_command|local_shell)$/i;
+  /^(?:\$|bash|sh|zsh|shell|terminal|exec|exec_command|command|command_execution|commandexecution|run_command|local_shell)$/iu;
 
 /** The language a tool call's input is shown in: JSON for an object, a shell's for a shell tool's
  * command line (by the tool's name: a string has no `command` field for `commandOf` to read), none
  * for other text. */
 function languageOf(name: string, input: unknown): string {
-  if (typeof input !== "string") return "json";
+  if (typeof input !== "string") {
+    return "json";
+  }
   return SHELL_TOOLS.test(name) ? "bash" : "";
 }
 
-export function serialize(value: unknown) {
+export function serialize(value: unknown): string {
   const seen = new WeakSet<object>();
   try {
     return (
       JSON.stringify(
         value,
-        (_key, value: unknown) => {
-          if (typeof value === "bigint") return String(value) + "n";
-          if (value && typeof value === "object") {
-            if (seen.has(value)) return "[Circular]";
-            seen.add(value);
+        (_key, inputValue: unknown) => {
+          if (typeof inputValue === "bigint") {
+            return `${inputValue}n`;
           }
-          return value;
+          if (inputValue !== null && typeof inputValue === "object") {
+            if (seen.has(inputValue)) {
+              return "[Circular]";
+            }
+            seen.add(inputValue);
+          }
+          return inputValue;
         },
         2,
       ) ?? uiText("noRunDetails")
@@ -45,10 +52,11 @@ function inputText(input: unknown): string {
 /** `code` as one fenced code block in `language`: the fence longer than any run of backticks in it. */
 function fenced(code: string, language: string): string {
   let longest = 0;
-  for (const run of code.matchAll(/`+/g))
+  for (const run of code.matchAll(/`+/gu)) {
     longest = Math.max(longest, run[0].length);
+  }
   const fence = "`".repeat(Math.max(3, longest + 1));
-  return `${fence}${language}\n${code.replace(/\n+$/, "")}\n${fence}`;
+  return `${fence}${language}\n${code.replace(/\n+$/u, "")}\n${fence}`;
 }
 
 /**
@@ -57,11 +65,14 @@ function fenced(code: string, language: string): string {
  * colours and its Copy, which copies the text as shown), at most 13 lines tall and scrolling past
  * that, unwrapped and scrolling sideways.
  */
-export function ToolInput(props: { name: string; input: unknown }) {
+export function ToolInput(props: {
+  name: string;
+  input: unknown;
+}): JSX.Element {
   const c = colors();
   const type = textFaces();
   // 13 lines and the code block's padding.
-  const height = () => type("small").prose * 13 + 16;
+  const height = (): number => type("small").prose * 13 + 16;
   return (
     <View
       testID="tool-input"
@@ -88,7 +99,10 @@ export function ToolInput(props: { name: string; input: unknown }) {
 
 /** A tool call's output: in the monospace face, wrapped as it was, not highlighted (it is often
  * prose). */
-export function ToolOutput(props: { text: string; tone?: "ink" | "muted" }) {
+export function ToolOutput(props: {
+  text: string;
+  tone?: "ink" | "muted";
+}): JSX.Element {
   const type = textFaces();
   return (
     <Label

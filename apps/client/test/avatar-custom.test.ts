@@ -21,8 +21,9 @@ test("a seed with no marker is the default: the faces once drawn at random are g
     undefined,
     "char:",
     "char:   ",
-  ])
+  ]) {
     expect(avatarOf(seed)).toEqual({ kind: "default" });
+  }
 });
 
 test("runtime: is the mark of whatever runtime the agent has now", () => {
@@ -37,16 +38,18 @@ test("legacy characters are trimmed and limited to four code points", () => {
 });
 
 test("a pattern is one of the built-in numbers; any other draws the initial", () => {
-  for (let number = 1; number <= patternCount; number++)
+  for (let number = 1; number <= patternCount; number++) {
     expect(avatarOf(`pattern:${number}`)).toEqual({ kind: "pattern", number });
+  }
   for (const seed of [
     "pattern:0",
     `pattern:${patternCount + 1}`,
     "pattern:abc",
     "pattern:2.5",
     "pattern:-1",
-  ])
+  ]) {
     expect(avatarOf(seed)).toEqual({ kind: "initial" });
+  }
 });
 
 test("a picture is a data URL only; an address is not a picture here", () => {
@@ -57,8 +60,9 @@ test("a picture is a data URL only; an address is not a picture here", () => {
     "image:/home/dev/a.png",
     "image:data:text/plain;base64,AA",
     "image:",
-  ])
+  ]) {
     expect(avatarOf(seed)).toEqual({ kind: "default" });
+  }
 });
 
 test("each pattern is a picture in the fill with its own shape", () => {

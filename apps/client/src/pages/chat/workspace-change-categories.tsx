@@ -1,9 +1,10 @@
+import { control, space, Segmented } from "../../ui";
 import { type JSX, Scroll } from "nsh";
 import { EmptyState } from "../../components/empty-state";
 import { touchScreen } from "../../ui/pointer";
-import { control, space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
-import { Segmented } from "../../ui/tabs";
+
 import {
   changeCategories,
   type ChangeCategory,
@@ -40,10 +41,13 @@ export function categoryOptions(
   for (const value of changeCategories) {
     const count = groups.reduce((sum, group) => sum + group[value].length, 0);
     total += count;
-    if (count || selected === value)
+    if (count || selected === value) {
       options.push({ value, label: `${categoryLabel(value)} ${count}` });
+    }
   }
-  if (selected === "all" && options.length < 2) return [];
+  if (selected === "all" && options.length < 2) {
+    return [];
+  }
   return [
     {
       value: "all",

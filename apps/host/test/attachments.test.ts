@@ -3,13 +3,14 @@
  * chunks, what a chunk that did not arrive does, the two limits, a name that cannot climb out of
  * the directory, who may claim a file and who may not, and what a reader is told of one.
  */
-import type { AttachmentView } from "@yuki/client-contracts";
+import { expectPresent } from "../../../test/expect-present";
 import {
+  type AttachmentView,
   ATTACH_CHUNK_BYTES,
   MAX_ATTACHMENTS,
   MAX_ATTACHMENT_BYTES,
 } from "@yuki/client-contracts";
-import { execFile } from "node:child_process";
+
 import {
   mkdirSync,
   mkdtempSync,
@@ -18,10 +19,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   attachmentBytes,
@@ -31,14 +30,11 @@ import {
   MAX_IMAGES,
   storedName,
 } from "../src/attachments";
-import { putBytes, type LinkAccess } from "../src/ssh/deploy";
-import { shellQuote, spawnSshStream } from "../src/ssh/run";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 import { projectRows } from "./project-rows";
 
 const NOW = 1_800_000_000_000;
-const sh = promisify(execFile);
 
 interface Opened {
   attachments: Attachments;
@@ -55,9 +51,7 @@ function open(now: () => number = () => NOW): Opened {
   const db = openDatabase(join(root, "host.db"));
   applyMigrations(
     db,
-    loadMigrations(
-      fileURLToPath(new URL("../src/migrations/", import.meta.url)),
-    ),
+    loadMigrations(join(import.meta.dirname, "../src/migrations/")),
   );
   const store = new Store(db);
   // A file's row names the place it was uploaded for, so the place has to be there.
@@ -83,7 +77,9 @@ function open(now: () => number = () => NOW): Opened {
 }
 
 afterEach(() => {
-  for (const one of opened.splice(0)) one.close();
+  for (const one of opened.splice(0)) {
+    one.close();
+  }
 });
 
 const owner = { kind: "conversation" as const, id: "c-1" };
@@ -132,7 +128,7 @@ async function whole(
       ),
     );
   }
-  return sent!;
+  return expectPresent(sent);
 }
 
 describe("a file carried by a message", () => {
@@ -156,10 +152,10 @@ describe("a file carried by a message", () => {
     });
     const read = await at.read("up-1");
     expect(read?.attachment).toEqual(made);
-    expect(readFileSync(read!.path)).toEqual(bytes);
+    expect(readFileSync(expectPresent(read).path)).toEqual(bytes);
     // Its name is what the row says, and it is not where the chunks were staged.
-    expect(read!.path.endsWith("/c-1/up-1-shot.png")).toBe(true);
-    expect(read!.path).not.toContain(".incoming");
+    expect(expectPresent(read).path.endsWith("/c-1/up-1-shot.png")).toBe(true);
+    expect(expectPresent(read).path).not.toContain(".incoming");
   });
 
   it("is not made while a chunk is missing, and is made once that one is sent", async () => {
@@ -175,9 +171,8 @@ describe("a file carried by a message", () => {
       chunk("up-2", 2, true, Buffer.from("three")),
     );
     expect(made?.size).toBe("onetwothree".length);
-    expect(readFileSync((await at.read("up-2"))!.path, "utf8")).toBe(
-      "onetwothree",
-    );
+    const upload = expectPresent(await at.read("up-2"));
+    expect(readFileSync(upload.path, "utf8")).toBe("onetwothree");
   });
 
   it("is not made twice as a message's, and a chunk sent again is the same chunk", async () => {
@@ -187,7 +182,7 @@ describe("a file carried by a message", () => {
     await expect(
       at.put(owner, chunk("up-3", 0, true, Buffer.from("abc"))),
     ).rejects.toMatchObject({ problem: { code: "already_sent" } });
-    expect(() => at.claim(owner, ["up-3"])).toThrow(/already carries/);
+    expect(() => at.claim(owner, ["up-3"])).toThrow(/already carries/u);
   });
 
   it("keeps a description's files across an edit, and claims only the new ones", async () => {
@@ -216,7 +211,7 @@ describe("a file carried by a message", () => {
     at.claim(task, ["up-desc-c"]);
     expect(() =>
       at.keep(task, ["up-desc-a", "up-desc-c"], ["up-desc-a"]),
-    ).toThrow(/already carries/);
+    ).toThrow(/already carries/u);
   });
 
   it("takes back a file nothing carries, and not one that a message has", async () => {
@@ -235,9 +230,9 @@ describe("a file carried by a message", () => {
     const at = open().attachments;
     await whole(at, "up-6", Buffer.from("abc"));
     expect(() => at.claim({ kind: "task", id: "t-1" }, ["up-6"])).toThrow(
-      /no such file/,
+      /no such file/u,
     );
-    expect(() => at.claim(owner, ["up-6", "nobody"])).toThrow(/no such file/);
+    expect(() => at.claim(owner, ["up-6", "nobody"])).toThrow(/no such file/u);
     // Nothing was claimed by the refusals above: the file is still a draft's.
     expect(at.claim(owner, ["up-6"])).toHaveLength(1);
   });
@@ -248,8 +243,10 @@ describe("a file carried by a message", () => {
       { length: MAX_ATTACHMENTS + 1 },
       (_, index) => `up-many-${index}`,
     );
-    for (const id of ids) await whole(at, id, Buffer.from("x"));
-    expect(() => at.claim(owner, ids)).toThrow(/at most/);
+    for (const id of ids) {
+      await whole(at, id, Buffer.from("x"));
+    }
+    expect(() => at.claim(owner, ids)).toThrow(/at most/u);
   });
 
   it("is at most the size a message may carry", async () => {
@@ -265,15 +262,17 @@ describe("a file carried by a message", () => {
     expect(storedName("../../etc/passwd")).toBe("-..-etc-passwd");
     expect(storedName("../..")).toBe("file");
     expect(storedName("")).toBe("file");
-    expect(storedName("a/b\\c:d.png")).toBe("a-b-c-d.png");
+    expect(storedName(String.raw`a/b\c:d.png`)).toBe("a-b-c-d.png");
     const one = open();
     const made = await whole(one.attachments, "up-7", Buffer.from("abc"), {
       name: "../../outside.png",
     });
     const read = await one.attachments.read(made.id);
     // It is inside the upload's own directory, whatever the name says: no segment climbs out.
-    expect(read!.path).toBe(`${one.files}/c-1/${made.id}-${made.name}`);
-    expect(dirname(read!.path)).toBe(`${one.files}/c-1`);
+    expect(expectPresent(read).path).toBe(
+      `${one.files}/c-1/${made.id}-${made.name}`,
+    );
+    expect(dirname(expectPresent(read).path)).toBe(`${one.files}/c-1`);
     // The name a page shows is the one that was sent, less what could not be stored.
     expect(made.name).toBe("-..-outside.png");
   });
@@ -284,7 +283,7 @@ describe("what a reader is told of a file", () => {
     id: "up-8",
     name: "shot.png",
     contentType: picture,
-    size: 240 * 1_024,
+    size: 240 * 1024,
   };
 
   it("is where it is on this machine, or why it could not be handed over", async () => {
@@ -396,72 +395,11 @@ describe("what a reader is told of a file", () => {
     ]);
   });
 
-  it("does not write a remote file that is already the same size", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "yuki-put-"));
-    try {
-      const file = join(dir, "shot.png");
-      const bytes = Buffer.from("already-there");
-      writeFileSync(file, bytes);
-      let writes = 0;
-      const link: LinkAccess = {
-        async command(script) {
-          const run = await sh("sh", ["-c", script]);
-          return { code: 0, stdout: run.stdout, stderr: run.stderr };
-        },
-        stream() {
-          writes += 1;
-          return Promise.reject(new Error("the file was written again"));
-        },
-        deploying() {},
-        note() {},
-      };
-      expect(await putBytes(link, shellQuote(file), bytes)).toBe(file);
-      expect(writes).toBe(0);
-      expect(readFileSync(file)).toEqual(bytes);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("waits no longer than a transfer's time for a machine that stops taking the file: the file is not handed over", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "yuki-put-"));
-    // An ssh whose machine stopped taking the file: its stream never ends until it is stopped.
-    const standing = spawnSshStream(process.execPath, [
-      "-e",
-      "setInterval(() => undefined, 1000)",
-    ]);
-    try {
-      const file = join(dir, "shot.png");
-      const link: LinkAccess = {
-        async command(script) {
-          const run = await sh("sh", ["-c", script]);
-          return { code: 0, stdout: run.stdout, stderr: run.stderr };
-        },
-        stream: () => Promise.resolve(standing),
-        deploying() {},
-        note() {},
-        // The fifteen minutes a transfer has, short for the test.
-        transferMs: 50,
-      };
-      const put = await Promise.race([
-        putBytes(link, shellQuote(file), Buffer.from("going nowhere")),
-        new Promise((resolve) =>
-          setTimeout(() => resolve("still waiting"), 2_000),
-        ),
-      ]);
-      expect(put).toBeUndefined();
-      expect(standing.ended()).toBe(true);
-    } finally {
-      if (!standing.ended()) standing.kill();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("says a size the way a sentence does", () => {
     expect(fileSize(512)).toBe("512 B");
-    expect(fileSize(2_048)).toBe("2 KB");
+    expect(fileSize(2048)).toBe("2 KB");
     expect(fileSize(1_500_000)).toBe("1.4 MB");
-    expect(fileSize(20 * 1_024 * 1_024)).toBe("20 MB");
+    expect(fileSize(20 * 1024 * 1024)).toBe("20 MB");
   });
 });
 

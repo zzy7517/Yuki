@@ -1,10 +1,12 @@
+import type { Layout } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import type { AgentView, ConversationSummary } from "@yuki/client-contracts";
 import {
   memberReadings,
   memberSnapshot,
   type Replay,
 } from "../../../../test/fixtures/member-context";
-import type { Layout } from "../../src/components";
+
 import { mount, Text, View, windowSize } from "nsh";
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
@@ -80,7 +82,7 @@ function Fixture() {
   let step = 0;
   const replays = Object.keys(memberReadings) as Replay[];
   function advance() {
-    const replay = replays[++step % replays.length]!;
+    const replay = expectPresent(replays[++step % replays.length]);
     host.state.update((s) => ({
       ...s,
       targets: { ...s.targets, "sessions.s-ada": session("s-ada", replay) },

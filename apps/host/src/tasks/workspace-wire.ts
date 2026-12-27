@@ -1,26 +1,30 @@
-import type {
-  TaskResults,
-  TaskWorkspaceResults,
-  WorkspaceCleanupSettings,
-  WorkspaceSessionInfo,
-  WorkspaceSections,
-  WorkspacesRemoveResult,
-  WorkspacesRunNowResult,
-  WorkspacesScanResult,
-  WorkspacesSetSettingsResult,
-  WorkspacesUnmountFinishedResult,
+import { type Args, op, publish, Refusal } from "@yuki/host-core/wire";
+import {
+  type WorkspaceCleanupSettings,
+  MERGED_DAYS,
+  IDLE_DAYS,
+  type TaskResults,
+  type WorkspaceSections,
+  type WorkspacesScanResult,
+  type WorkspacesSetSettingsResult,
+  type WorkspacesRunNowResult,
+  type WorkspacesRemoveResult,
+  type WorkspacesUnmountFinishedResult,
+  type TaskWorkspaceResults,
 } from "@yuki/client-contracts";
-import type { Row } from "../store";
-import { type Args, op, publish, Refusal } from "../wire";
-import type { TaskBoard } from "./board";
-import type { WorkspaceCleanup } from "./cleanup";
-import type { TaskBrowsers } from "./browser";
-import type { TaskWorkspace } from "./task-workspace";
-import type { TaskTerminals } from "./terminal";
-import { registerBrowserOps } from "../pipe/browser-ops";
-import type { Tasks, TasksDeps } from "./index";
-import { workspaceOwner, directoryFor } from "./workspace-owner";
+import { isOneOf } from "@yuki/json";
+import type { TasksDeps } from "./dependencies";
+import type { WorkspaceServices } from "./workspace-services";
+import { directoryFor, workspaceOwner } from "./workspace-owner";
 import { registerTerminalOps } from "./terminal-wire";
+import { registerBrowserOps } from "../pipe/browser-ops";
+import {
+  rowOf,
+  sqlLiteral,
+  sqlText,
+  sqlNullableText,
+  sqlNumber,
+} from "@yuki/host-core/store";
 
 /**
  * What a `workspaces.setSettings` call changes, as sent: a field left out is one left as it is.
@@ -30,39 +34,37 @@ import { registerTerminalOps } from "./terminal-wire";
 const workspaceSettingsOf = (args: Args): Partial<WorkspaceCleanupSettings> => {
   const patch: Partial<WorkspaceCleanupSettings> = {};
   const finished = args.optionalBoolean("finished");
-  if (finished !== undefined) patch.finished = finished;
+  if (finished !== undefined) {
+    patch.finished = finished;
+  }
   const merged = args.nullableInteger("merged");
-  if (merged !== undefined)
-    patch.merged = merged as WorkspaceCleanupSettings["merged"];
+  if (merged !== undefined) {
+    if (merged !== null && !isOneOf(merged, MERGED_DAYS)) {
+      throw new TypeError(
+        `workspaces.setSettings: merged is one of ${MERGED_DAYS.join(", ")} or null`,
+      );
+    }
+    patch.merged = merged;
+  }
   const idle = args.nullableInteger("idle");
-  if (idle !== undefined) patch.idle = idle as WorkspaceCleanupSettings["idle"];
+  if (idle !== undefined) {
+    if (idle !== null && !isOneOf(idle, IDLE_DAYS)) {
+      throw new TypeError(
+        `workspaces.setSettings: idle is one of ${IDLE_DAYS.join(", ")} or null`,
+      );
+    }
+    patch.idle = idle;
+  }
   const keepIgnoredFiles = args.optionalBoolean("keepIgnoredFiles");
-  if (keepIgnoredFiles !== undefined) patch.keepIgnoredFiles = keepIgnoredFiles;
+  if (keepIgnoredFiles !== undefined) {
+    patch.keepIgnoredFiles = keepIgnoredFiles;
+  }
   const deleteMergedBranch = args.optionalBoolean("deleteMergedBranch");
-  if (deleteMergedBranch !== undefined)
+  if (deleteMergedBranch !== undefined) {
     patch.deleteMergedBranch = deleteMergedBranch;
+  }
   return patch;
 };
-
-interface WorkspaceServices {
-  board: Pick<TaskBoard, "find" | "workspaceOf">;
-  cleanup: WorkspaceCleanup;
-  workspacePanel: TaskWorkspace;
-  workspaceFor: Tasks["workspaceFor"];
-  browsers: TaskBrowsers;
-  terminals: TaskTerminals;
-  createWorkspaceSession(
-    taskId: string,
-    directoryId: string | undefined,
-    requestedAgentId: string | undefined,
-    requestedName: string | undefined,
-    resumeId: string | undefined,
-  ): Promise<WorkspaceSessionInfo>;
-  listWorkspaceSessions(
-    taskId: string,
-    directoryId: string | undefined,
-  ): WorkspaceSessionInfo[];
-}
 
 export function registerWorkspaceOps(
   offs: (() => void)[],
@@ -84,7 +86,12 @@ export function registerWorkspaceOps(
         const parent = args.optionalString("parent");
         if (parent !== undefined && parent.trim() !== "") {
           const task = board.find(parent);
-          if (task?.projectId && task.workspaces.length > 0) {
+          if (
+            task?.projectId !== undefined &&
+            task.projectId !== null &&
+            task.projectId !== "" &&
+            task.workspaces.length > 0
+          ) {
             return {
               mode: await services.workspaceFor(
                 task.projectId,
@@ -95,13 +102,15 @@ export function registerWorkspaceOps(
           return { mode: board.workspaceOf(parent) };
         }
         const conversationId = args.optionalString("conversationId");
-        if (conversationId === undefined)
+        if (conversationId === undefined) {
           throw new TypeError(
             "tasks.workspaceFor needs a parent or a conversationId",
           );
+        }
         const conversation = deps.conversations.get(conversationId);
-        if (conversation === undefined)
+        if (conversation === undefined) {
           throw new Error("this conversation is gone");
+        }
         return {
           mode: await services.workspaceFor(
             conversation.projectId,
@@ -283,12 +292,17 @@ export function registerWorkspaceOps(
       "diffBatch",
       (args): Promise<TaskWorkspaceResults["diffBatch"]> => {
         const rawValue = args.raw("items");
-        if (!Array.isArray(rawValue))
+        if (!Array.isArray(rawValue)) {
           throw new Refusal("bad_args", "items must be an array");
+        }
         const items = rawValue.flatMap((one: unknown) => {
-          if (typeof one !== "object" || one === null) return [];
+          if (typeof one !== "object" || one === null) {
+            return [];
+          }
           const record = one as Record<string, unknown>;
-          if (typeof record.path !== "string") return [];
+          if (typeof record.path !== "string") {
+            return [];
+          }
           return [
             {
               path: record.path,
@@ -357,7 +371,9 @@ export function registerWorkspaceOps(
   offs.push(
     op(wire, "taskWorkspace", "save", (args) => {
       const text = args.optionalString("text");
-      if (text === undefined) throw new Refusal("bad_args", "Missing text");
+      if (text === undefined) {
+        throw new Refusal("bad_args", "Missing text");
+      }
       return services.workspacePanel.save(
         workspaceOwner(args),
         args.string("path"),
@@ -418,7 +434,24 @@ export function registerWorkspaceOps(
       "taskWorkspace",
       "sessionHistory",
       (): TaskWorkspaceResults["sessionHistory"] => ({
-        sessions: deps.store.all<WorkspaceSessionInfo & Row>(
+        sessions: deps.store.readAll(
+          rowOf({
+            nameSource: sqlLiteral(
+              "agent",
+              "derived",
+              "session",
+              "model",
+              "user",
+            ),
+            conversationId: sqlText,
+            taskId: sqlText,
+            directoryId: sqlText,
+            machineId: sqlText,
+            agentId: sqlNullableText,
+            name: sqlText,
+            createdAt: sqlNumber,
+            updatedAt: sqlNumber,
+          }),
           `SELECT c.id AS conversationId, c.workspace_task_id AS taskId,
                   d.id AS directoryId, d.machine_id AS machineId, c.steward_id AS agentId,
                   c.name, c.name_source AS nameSource, c.created_at AS createdAt,

@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { describe, expect, it } from "vitest";
 import {
   aggregateProcessTreeUsage,
@@ -25,21 +26,23 @@ const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
 
 const flushAsync = async (): Promise<void> => {
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
 };
 
 describe("MachinePresenceResourceSampler", () => {
   it("throttles memory (30s) and disk (60s) probes, dedupes in-flight reads, and computes CPU delta", async () => {
-    let nowMs = 1_000;
+    let nowMs = 1000;
     let cpuTick = 0;
     const cpuSamples = [
-      { sample: { busyMs: 1_000, totalMs: 4_000 }, logicalCores: 4 },
-      { sample: { busyMs: 2_000, totalMs: 6_000 }, logicalCores: 4 }, // 1000/2000 = 50% -> 2.0 cores
-      { sample: { busyMs: 2_500, totalMs: 8_000 }, logicalCores: 4 }, // 500/2000 = 25% -> 1.0 cores
+      { sample: { busyMs: 1000, totalMs: 4000 }, logicalCores: 4 },
+      { sample: { busyMs: 2000, totalMs: 6000 }, logicalCores: 4 }, // 1000/2000 = 50% -> 2.0 cores
+      { sample: { busyMs: 2500, totalMs: 8000 }, logicalCores: 4 }, // 500/2000 = 25% -> 1.0 cores
     ];
     let memCalls = 0;
     let diskCalls = 0;
-    let memResolve: (() => void) | null = null;
+    const memoryProbe = Promise.withResolvers<void>();
 
     const sampler = new MachinePresenceResourceSampler({
       now: () => nowMs,
@@ -47,7 +50,8 @@ describe("MachinePresenceResourceSampler", () => {
       diskPath: "/var/yuki",
       memoryRefreshMs: 30_000,
       diskRefreshMs: 60_000,
-      readCpu: () => cpuSamples[Math.min(cpuTick++, cpuSamples.length - 1)]!,
+      readCpu: () =>
+        expectPresent(cpuSamples[Math.min(cpuTick++, cpuSamples.length - 1)]),
       readLoadAvg1m: () => 1.25,
       readFallbackMemory: () => ({
         totalBytes: 16 * GIB,
@@ -56,9 +60,7 @@ describe("MachinePresenceResourceSampler", () => {
       readMemoryPressure: async () => {
         memCalls += 1;
         if (memCalls === 1) {
-          await new Promise<void>((resolve) => {
-            memResolve = resolve;
-          });
+          await memoryProbe.promise;
         }
         return {
           effectiveTotalBytes: 16 * GIB,
@@ -87,7 +89,7 @@ describe("MachinePresenceResourceSampler", () => {
     expect(diskCalls).toBe(1);
 
     // Concurrent read while memory probe is still in-flight must not start a second memory probe.
-    nowMs += 5_000;
+    nowMs += 5000;
     const second = sampler.read();
     expect(second.cpu.percent).toBe(50);
     expect(second.cpu.usedCores).toBe(2);
@@ -95,7 +97,7 @@ describe("MachinePresenceResourceSampler", () => {
     expect(diskCalls).toBe(1);
 
     // Resolve first memory probe and let disk settle.
-    memResolve!();
+    memoryProbe.resolve();
     await flushAsync();
 
     // Still within 30s memory TTL and 60s disk TTL: cached values are served with zero new probes.
@@ -130,7 +132,7 @@ describe("MachinePresenceResourceSampler", () => {
   });
 
   it("preserves last valid cached readings when subsequent memory/disk probes fail", async () => {
-    let nowMs = 1_000;
+    let nowMs = 1000;
     let shouldFail = false;
 
     const sampler = new MachinePresenceResourceSampler({
@@ -139,11 +141,13 @@ describe("MachinePresenceResourceSampler", () => {
       memoryRefreshMs: 10_000,
       diskRefreshMs: 10_000,
       readCpu: () => ({
-        sample: { busyMs: 100, totalMs: 1_000 },
+        sample: { busyMs: 100, totalMs: 1000 },
         logicalCores: 2,
       }),
       readMemoryPressure: async () => {
-        if (shouldFail) throw new Error("probe boom");
+        if (shouldFail) {
+          throw new Error("probe boom");
+        }
         return {
           effectiveTotalBytes: 8 * GIB,
           availableBytes: 5 * GIB,
@@ -151,7 +155,9 @@ describe("MachinePresenceResourceSampler", () => {
         };
       },
       readDisk: async () => {
-        if (shouldFail) throw new Error("statfs failed");
+        if (shouldFail) {
+          throw new Error("statfs failed");
+        }
         return { freeBytes: 50 * GIB, totalBytes: 100 * GIB, usedPercent: 50 };
       },
     });
@@ -168,12 +174,12 @@ describe("MachinePresenceResourceSampler", () => {
   });
 
   it("ignores rapid burst reads shorter than minCpuWindowMs to avoid CPU jiffy quantization spikes", () => {
-    let nowMs = 1_000;
-    let busyMs = 1_000;
-    let totalMs = 4_000;
+    let nowMs = 1000;
+    let busyMs = 1000;
+    let totalMs = 4000;
     const sampler = new MachinePresenceResourceSampler({
       now: () => nowMs,
-      minCpuWindowMs: 1_000,
+      minCpuWindowMs: 1000,
       readCpu: () => ({ sample: { busyMs, totalMs }, logicalCores: 4 }),
       readMemoryPressure: async () => ({
         effectiveTotalBytes: 16 * GIB,
@@ -191,9 +197,9 @@ describe("MachinePresenceResourceSampler", () => {
 
     // Once >= 1000ms elapses from original baseline, full window computes accurately:
     // busyDelta = 500, totalDelta = 2000 -> 25% (1.0 core).
-    nowMs += 1_000;
+    nowMs += 1000;
     busyMs += 490;
-    totalMs += 1_990;
+    totalMs += 1990;
     const settled = sampler.read();
     expect(settled.cpu.percent).toBe(25);
     expect(settled.cpu.usedCores).toBe(1);
@@ -312,7 +318,7 @@ describe("OS parsers and platform probes", () => {
   it("parses POSIX ps output, macOS top memory, and degrades cleanly when macOS top fails", async () => {
     expect(parseCpuTimeMicros("01:30")).toBe(90 * 1_000_000);
     expect(parseCpuTimeMicros("02:01:05")).toBe((2 * 3600 + 65) * 1_000_000);
-    expect(parseCpuTimeMicros("1-00:00:10")).toBe((86400 + 10) * 1_000_000);
+    expect(parseCpuTimeMicros("1-00:00:10")).toBe((86_400 + 10) * 1_000_000);
 
     const psOut = [
       "  100     1   100  40960 00:01:00 Mon Dec 25 10:00:00 2026",
@@ -335,7 +341,7 @@ describe("OS parsers and platform probes", () => {
 
     // macOS happy path upgrades RSS to physical footprint.
     const darwinOk = await readProcessTable("darwin", {
-      now: () => 5_000,
+      now: () => 5000,
       ownPid: 100,
       runProbe: async (cmd) => (cmd === "ps" ? psOut : topOut),
     });
@@ -347,10 +353,12 @@ describe("OS parsers and platform probes", () => {
 
     // macOS fallback to RSS when `top` fails.
     const darwinFallback = await readProcessTable("darwin", {
-      now: () => 5_000,
+      now: () => 5000,
       ownPid: 100,
       runProbe: async (cmd) => {
-        if (cmd === "ps") return psOut;
+        if (cmd === "ps") {
+          return psOut;
+        }
         throw new Error("top timed out");
       },
     });
@@ -362,7 +370,7 @@ describe("OS parsers and platform probes", () => {
 
     // Windows gracefully returns unsupported without running probes.
     const win = await readProcessTable("win32", {
-      now: () => 5_000,
+      now: () => 5000,
       runProbe: async () => {
         throw new Error("must not run on win32");
       },
@@ -379,7 +387,7 @@ describe("Process tree attribution and cgroup v2 per-session accounting", () => 
       pid: 100,
       parentPid: 1,
       processGroupId: 100,
-      startedAtMs: 1_000,
+      startedAtMs: 1000,
       cpuTimeMicros: 500_000,
       memoryBytes: 80 * MIB,
     },
@@ -388,7 +396,7 @@ describe("Process tree attribution and cgroup v2 per-session accounting", () => 
       pid: 200,
       parentPid: 100,
       processGroupId: 200,
-      startedAtMs: 2_000,
+      startedAtMs: 2000,
       cpuTimeMicros: 1_000_000,
       memoryBytes: 200 * MIB,
     },
@@ -397,7 +405,7 @@ describe("Process tree attribution and cgroup v2 per-session accounting", () => 
       pid: 201,
       parentPid: 200,
       processGroupId: 200,
-      startedAtMs: 2_100,
+      startedAtMs: 2100,
       cpuTimeMicros: 3_000_000,
       memoryBytes: 300 * MIB,
     },
@@ -406,7 +414,7 @@ describe("Process tree attribution and cgroup v2 per-session accounting", () => 
       pid: 202,
       parentPid: 200,
       processGroupId: 200,
-      startedAtMs: 2_150,
+      startedAtMs: 2150,
       cpuTimeMicros: 100_000,
       memoryBytes: 20 * MIB,
     },
@@ -415,7 +423,7 @@ describe("Process tree attribution and cgroup v2 per-session accounting", () => 
       pid: 250,
       parentPid: 200,
       processGroupId: 250,
-      startedAtMs: 1_500,
+      startedAtMs: 1500,
       cpuTimeMicros: 9_000_000,
       memoryBytes: 999 * MIB,
     },
@@ -424,7 +432,7 @@ describe("Process tree attribution and cgroup v2 per-session accounting", () => 
       pid: 300,
       parentPid: 1,
       processGroupId: 300,
-      startedAtMs: 2_000,
+      startedAtMs: 2000,
       cpuTimeMicros: 2_000_000,
       memoryBytes: 400 * MIB,
     },
@@ -513,7 +521,7 @@ describe("SessionResourceMonitor", () => {
               pid: 200,
               parentPid: 100,
               processGroupId: 200,
-              startedAtMs: 1_000,
+              startedAtMs: 1000,
               // +4_000_000 us over 2_000 ms window = 2.0 cores (50% of 4-core machine)
               cpuTimeMicros: sampleCount === 1 ? 1_000_000 : 5_000_000,
               memoryBytes: 600 * MIB,
@@ -522,7 +530,7 @@ describe("SessionResourceMonitor", () => {
               pid: 201,
               parentPid: 200,
               processGroupId: 200,
-              startedAtMs: 1_100,
+              startedAtMs: 1100,
               cpuTimeMicros: 0,
               memoryBytes: 100 * MIB,
             },
@@ -545,7 +553,7 @@ describe("SessionResourceMonitor", () => {
           runtimeId: "codex",
           cwd: "/repo",
           running: false,
-          startedAt: 1_000,
+          startedAt: 1000,
           readOarResources: async () => ({
             rss: 1200 * MIB,
             processes: 2,
@@ -558,7 +566,7 @@ describe("SessionResourceMonitor", () => {
           runtimeId: "claude",
           cwd: "/repo",
           running: true,
-          startedAt: 2_000,
+          startedAt: 2000,
           rootPids: [300],
         },
         // Running process-tree session (traced via shim ppid)
@@ -568,7 +576,7 @@ describe("SessionResourceMonitor", () => {
           runtimeId: "codex",
           cwd: "/repo",
           running: true,
-          startedAt: 3_000,
+          startedAt: 3000,
           shimPid: 201,
           shimPpid: 200,
         },
@@ -579,7 +587,7 @@ describe("SessionResourceMonitor", () => {
           runtimeId: "pi",
           cwd: "/repo",
           running: true,
-          startedAt: 4_000,
+          startedAt: 4000,
           readOarResources: async () => {
             throw new Error("no resources");
           },
@@ -607,7 +615,7 @@ describe("SessionResourceMonitor", () => {
     expect(first.sessions[2]?.memoryBytes).toBeNull();
 
     // Sample #2 after 2000ms: CPU deltas populate accurately.
-    nowMs += 2_000;
+    nowMs += 2000;
     const second = await monitor.sample();
     expect(second.sessions[0]?.cpuCores).toBe(1);
     expect(second.sessions[0]?.cpuPercentOfMachine).toBe(25);
@@ -618,7 +626,7 @@ describe("SessionResourceMonitor", () => {
   it("falls back cleanly to OAR RSS when process table probe throws", async () => {
     const sampler = new MachinePresenceResourceSampler({
       readCpu: () => ({
-        sample: { busyMs: 100, totalMs: 1_000 },
+        sample: { busyMs: 100, totalMs: 1000 },
         logicalCores: 2,
       }),
       readMemoryPressure: async () => ({
@@ -641,7 +649,7 @@ describe("SessionResourceMonitor", () => {
           runtimeId: "codex",
           cwd: "/repo",
           running: true,
-          startedAt: 1_000,
+          startedAt: 1000,
           rootPids: [444],
           readOarResources: async () => ({
             rss: 256 * MIB,

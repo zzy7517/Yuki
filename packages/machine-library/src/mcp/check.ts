@@ -15,11 +15,12 @@
 import type { McpHealth, McpToolView } from "@yuki/client-contracts";
 import { clipWords } from "@yuki/host-core/text";
 import {
-  BackendPool,
+  type BackendPool,
   type Hello,
   McpFailure,
   type RemoteTool,
 } from "./backend";
+
 import {
   backendKey,
   type Catalog,
@@ -84,17 +85,21 @@ const described = (tools: readonly RemoteTool[]): Held["tools"] =>
   tools.map((tool) => ({
     name: tool.name,
     description: clipWords(
-      tool.description.split(/\n\s*\n/)[0] ?? "",
+      tool.description.split(/\n\s*\n/u)[0] ?? "",
       DESCRIBED,
     ),
   }));
 
 /** The first sentence of what a server says of itself, if it says anything. */
 function sentence(instructions: string | null | undefined): string | null {
-  if (instructions === null || instructions === undefined) return null;
-  const line = instructions.replace(/\s+/g, " ").trim();
-  if (line === "") return null;
-  const end = line.match(/[.!?。！？](?=\s|$)/)?.index;
+  if (instructions === null || instructions === undefined) {
+    return null;
+  }
+  const line = instructions.replaceAll(/\s+/gu, " ").trim();
+  if (line === "") {
+    return null;
+  }
+  const end = /[.!?。！？](?=\s|$)/u.exec(line)?.index;
   return clipWords(end === undefined ? line : line.slice(0, end + 1), SAID);
 }
 
@@ -105,14 +110,20 @@ function failureOf(
   at: number,
 ): McpHealth {
   const said = (text: string): string => scrubSecrets(text, secrets);
-  if (!(error instanceof McpFailure))
+  if (!(error instanceof McpFailure)) {
     return { state: "error", why: "stopped", detail: said(String(error)), at };
+  }
   const { why, extra } = error;
-  if (why === "auth") return { state: "auth", detail: said(error.message), at };
+  if (why === "auth") {
+    return { state: "auth", detail: said(error.message), at };
+  }
   const parts = [error.message];
-  if (extra.tail !== undefined) parts.push(extra.tail);
-  if (why === "exited" && extra.code !== undefined)
+  if (extra.tail !== undefined) {
+    parts.push(extra.tail);
+  }
+  if (why === "exited" && extra.code !== undefined) {
     parts[0] = `${error.message} (code ${extra.code})`;
+  }
   return {
     state: "error",
     why,
@@ -147,8 +158,9 @@ export class Checks {
     retryAt: number | null;
   } {
     const held = this.#held.get(row.id);
-    if (held === undefined || held.key !== keyOf(row))
+    if (held === undefined || held.key !== keyOf(row)) {
       return { ...UNCHECKED, running: this.deps.pool.held(row) };
+    }
     const well = held.health?.state === "ok";
     return {
       health: held.health,
@@ -193,12 +205,16 @@ export class Checks {
       }
       held.asking = true;
       const done = this.#one(row, held).finally(() => {
-        if (this.#pending.get(row.id) === done) this.#pending.delete(row.id);
+        if (this.#pending.get(row.id) === done) {
+          this.#pending.delete(row.id);
+        }
       });
       this.#pending.set(row.id, done);
       waiting.push(done);
     }
-    if (waiting.length > 0) this.moved();
+    if (waiting.length > 0) {
+      this.moved();
+    }
     await Promise.all(waiting);
     return rows;
   }
@@ -216,7 +232,9 @@ export class Checks {
       known !== undefined && known.key === keyOf(row)
         ? known
         : blank(keyOf(row));
-    if (held.asking) return;
+    if (held.asking) {
+      return;
+    }
     this.#held.set(row.id, held);
     const same =
       held.health?.state === "ok" &&
@@ -236,7 +254,9 @@ export class Checks {
     held.tools = described(tools);
     held.said = sentence(hello?.instructions) ?? held.said;
     held.fails = 0;
-    if (!same) this.moved();
+    if (!same) {
+      this.moved();
+    }
   }
 
   /**
@@ -253,18 +273,21 @@ export class Checks {
       known.key === keyOf(row) &&
       known.health?.state === "ok" &&
       known.tools !== null;
-    if (!listed) await this.check([row.id]);
+    if (!listed) {
+      await this.check([row.id]);
+    }
     const held = this.#held.get(row.id);
     if (
       held === undefined ||
       held.key !== keyOf(row) ||
       held.health?.state !== "ok" ||
       held.tools === null
-    )
+    ) {
       return {
         tools: [],
         health: held?.key === keyOf(row) ? held.health : null,
       };
+    }
     const off = new Set(row.disabledTools);
     return {
       tools: held.tools.map((tool) => ({
@@ -286,7 +309,9 @@ export class Checks {
   /** The host is stopping: what waits its turn does not take it, and nothing starts a server. */
   close(): void {
     this.#closed = true;
-    this.#queue.splice(0).forEach((next) => next());
+    this.#queue.splice(0).forEach((next) => {
+      next();
+    });
   }
 
   /** A server left the catalog: nothing is kept of it. */
@@ -295,7 +320,9 @@ export class Checks {
   }
 
   async #one(row: McpRow, held: Held): Promise<void> {
-    if (!(await this.#turn())) return;
+    if (!(await this.#turn())) {
+      return;
+    }
     try {
       await this.#ask(row, held);
     } finally {
@@ -332,17 +359,19 @@ export class Checks {
           error.why === "stopped" &&
           try_ === 0 &&
           this.#held.get(row.id) === held
-        )
+        ) {
           continue;
+        }
         this.#land(row, held, {
           health: failureOf(error, secrets, this.deps.now()),
           tools: null,
           said: null,
         });
-        if (!(error instanceof McpFailure))
+        if (!(error instanceof McpFailure)) {
           this.deps.warn(
             `[mcp] ${row.name} could not be checked: ${String(error)}`,
           );
+        }
         return;
       }
     }
@@ -355,7 +384,9 @@ export class Checks {
         this.#queue.push(resolve);
       });
     }
-    if (this.#closed) return false;
+    if (this.#closed) {
+      return false;
+    }
     this.#busy += 1;
     return true;
   }
@@ -376,7 +407,9 @@ export class Checks {
     found: { health: McpHealth; tools: Held["tools"]; said: string | null },
   ): void {
     // Another server took its place under the id while it was asked: what was found is not said of that one.
-    if (this.#held.get(row.id) !== held || held.key !== keyOf(row)) return;
+    if (this.#held.get(row.id) !== held || held.key !== keyOf(row)) {
+      return;
+    }
     held.health = found.health;
     held.tools = found.tools;
     held.said = found.said;

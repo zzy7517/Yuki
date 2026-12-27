@@ -1,6 +1,7 @@
+import { opacity, space } from "../src/ui";
+import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { palette } from "../src/components/theme";
-import { opacity, space } from "../src/components/tokens";
 
 const fixture = "./fixtures/project-task-later.tsx";
 const side = "id:desktop-sidebar >> ";
@@ -30,10 +31,14 @@ for (const scheme of ["light", "dark"] as const) {
     const app = await sidebar({ scheme, locale: "zh-CN" });
 
     // Original chronological order is preserved (later #409 stays above in_review #407 and todo #406).
-    const topLater = app.layout("id:project-task-task-later-top")!;
-    const review = app.layout("id:project-task-task-review")!;
-    const runningLater = app.layout("id:project-task-task-later-running")!;
-    const todo = app.layout("id:project-task-task-todo")!;
+    const topLater = expectPresent(
+      app.layout("id:project-task-task-later-top"),
+    );
+    const review = expectPresent(app.layout("id:project-task-task-review"));
+    const runningLater = expectPresent(
+      app.layout("id:project-task-task-later-running"),
+    );
+    const todo = expectPresent(app.layout("id:project-task-task-todo"));
     expect(topLater.y).toBeLessThan(review.y);
     expect(review.y).toBeLessThan(runningLater.y);
     expect(runningLater.y).toBeLessThan(todo.y);
@@ -215,9 +220,11 @@ for (const scheme of ["light", "dark"] as const) {
     const app = await sidebar({ scheme });
     await app.drag("label:Resize sidebar", { x: -80 });
 
-    const row = app.layout("id:project-task-task-later-long")!;
-    const title = app.layout("id:task-title-task-later-long")!;
-    const laterLabel = app.layout("id:task-later-task-later-long")!;
+    const row = expectPresent(app.layout("id:project-task-task-later-long"));
+    const title = expectPresent(app.layout("id:task-title-task-later-long"));
+    const laterLabel = expectPresent(
+      app.layout("id:task-later-task-later-long"),
+    );
     expect(row.height).toBe(space[32]);
     expect(laterLabel.clipped).toBe(false);
     expect(title.x + title.width).toBeLessThanOrEqual(laterLabel.x + 1);

@@ -1,5 +1,4 @@
-import type { KeyEvent } from "nsh";
-import { cleanup } from "nsh";
+import { type KeyEvent, cleanup } from "nsh";
 
 interface TypeaheadItem<T extends string = string> {
   id: T;
@@ -24,7 +23,7 @@ export function createTypeahead<T extends string = string>(
   let buffer = "";
   let timer: ReturnType<typeof setTimeout> | undefined;
 
-  function reset() {
+  function reset(): void {
     buffer = "";
     clearTimeout(timer);
     timer = undefined;
@@ -38,8 +37,10 @@ export function createTypeahead<T extends string = string>(
     clearTimeout(timer);
     timer = setTimeout(reset, timeoutMs);
 
-    const enabled = options.items().filter((item) => !item.disabled);
-    if (enabled.length === 0) return undefined;
+    const enabled = options.items().filter((item) => item.disabled !== true);
+    if (enabled.length === 0) {
+      return undefined;
+    }
 
     const current = options.activeId?.();
     const currentIndex = enabled.findIndex((item) => item.id === current);
@@ -66,8 +67,9 @@ export function createTypeahead<T extends string = string>(
       event.modifiers.alt ||
       event.key.length !== 1 ||
       event.key === " "
-    )
+    ) {
       return false;
+    }
     return match(event.key) !== undefined;
   }
 

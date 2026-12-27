@@ -1,8 +1,33 @@
+import {
+  sqlText,
+  rowOf,
+  sqlNumber,
+  sqlNullableText,
+  sqlNullableNumber,
+  requiredRow,
+  optionalRow,
+} from "@yuki/host-core/store";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { MemoryCacheEntry } from "@yuki/client-contracts";
 import { formatIsoDate, parseJsonNumberArray } from "./values";
 import { redactEventText } from "./redact";
+
+const readScope = rowOf({ scope: sqlText, project_name: sqlText });
+const readEvidence = rowOf({ id: sqlNumber, ts: sqlNumber });
+const readCache = rowOf({
+  id: sqlText,
+  scope: sqlText,
+  cache_key: sqlText,
+  value: sqlText,
+  source_event_ids: sqlText,
+  hit_count: sqlNumber,
+  status: sqlText,
+  superseded_by: sqlNullableText,
+  created_at: sqlNumber,
+  updated_at: sqlNumber,
+  expires_at: sqlNullableNumber,
+});
 
 export interface HotCacheInput {
   key: string;
@@ -12,19 +37,7 @@ export interface HotCacheInput {
   now?: number;
 }
 
-interface RawCacheSelect {
-  id: string;
-  scope: string;
-  cache_key: string;
-  value: string;
-  source_event_ids: string;
-  hit_count: number;
-  status: string;
-  superseded_by: string | null;
-  created_at: number;
-  updated_at: number;
-  expires_at: number | null;
-}
+type RawCacheSelect = ReturnType<typeof readCache>;
 
 function parseCacheRow(row: RawCacheSelect): MemoryCacheEntry {
   const status =
@@ -57,7 +70,9 @@ export class HotCache {
     entries: readonly MemoryCacheEntry[],
     scopes: readonly string[],
   ): MemoryCacheEntry[] {
-    if (entries.length === 0) return [];
+    if (entries.length === 0) {
+      return [];
+    }
     const projectNames = new Map<string, string>();
     const nonPersonal = scopes.filter((s) => s !== "personal");
     if (nonPersonal.length > 0) {
@@ -73,7 +88,8 @@ export class HotCache {
              AND project_name <> ''
            ORDER BY updated_at DESC`,
         )
-        .all(...nonPersonal) as { scope: string; project_name: string }[];
+        .all(...nonPersonal)
+        .map((row) => readScope(row));
       for (const row of rows) {
         if (!projectNames.has(row.scope) && row.project_name.trim()) {
           projectNames.set(row.scope, row.project_name.trim());
@@ -103,7 +119,8 @@ export class HotCache {
              AND s.archived = 0
              AND s.deleted = 0`,
         )
-        .all(...uniqueEventIds, ...scopes) as { id: number; ts: number }[];
+        .all(...uniqueEventIds, ...scopes)
+        .map((row) => readEvidence(row));
       for (const row of rows) {
         eventTsById.set(row.id, row.ts);
       }
@@ -123,13 +140,20 @@ export class HotCache {
           : uniqueDates.length > 1
             ? `${uniqueDates[0]}..${uniqueDates[uniqueDates.length - 1]}`
             : undefined;
-      if (!projectName && !sourceDate) {
+      if (
+        (projectName === undefined || projectName === "") &&
+        (sourceDate === undefined || sourceDate === "")
+      ) {
         return entry;
       }
       return {
         ...entry,
-        ...(projectName ? { projectName } : {}),
-        ...(sourceDate ? { sourceDate } : {}),
+        ...(projectName !== undefined && projectName !== ""
+          ? { projectName }
+          : {}),
+        ...(sourceDate !== undefined && sourceDate !== ""
+          ? { sourceDate }
+          : {}),
       };
     });
   }
@@ -138,15 +162,17 @@ export class HotCache {
     scopes: readonly string[],
     options?: { includeInactive?: boolean; now?: number },
   ): MemoryCacheEntry[] {
-    if (scopes.length === 0) return [];
+    if (scopes.length === 0) {
+      return [];
+    }
     const now = options?.now ?? Date.now();
     const placeholders = scopes.map(() => "?").join(", ");
-    const statusClause = options?.includeInactive
-      ? ""
-      : " AND status = 'active' AND (expires_at IS NULL OR expires_at > ?)";
-    const params: SQLInputValue[] = options?.includeInactive
-      ? [...scopes]
-      : [...scopes, now];
+    const statusClause =
+      options?.includeInactive === true
+        ? ""
+        : " AND status = 'active' AND (expires_at IS NULL OR expires_at > ?)";
+    const params: SQLInputValue[] =
+      options?.includeInactive === true ? [...scopes] : [...scopes, now];
     const rows = this.#db
       .prepare(
         `SELECT id, scope, cache_key, value, source_event_ids, hit_count,
@@ -155,15 +181,20 @@ export class HotCache {
          WHERE scope IN (${placeholders})${statusClause}
          ORDER BY hit_count DESC, updated_at DESC`,
       )
-      .all(...params) as unknown as RawCacheSelect[];
+      .all(...params)
+      .map((row) => readCache(row));
     return this.#enrichHotCache(rows.map(parseCacheRow), scopes);
   }
 
   setHotCache(scope: string, input: HotCacheInput): MemoryCacheEntry {
     const key = input.key.trim().slice(0, 120);
     const { text: value } = redactEventText(input.value.trim());
-    if (!key) throw new Error("Cache key is required");
-    if (!value) throw new Error("Cache value is required");
+    if (!key) {
+      throw new Error("Cache key is required");
+    }
+    if (!value) {
+      throw new Error("Cache value is required");
+    }
     const now = input.now ?? Date.now();
     const id = `hc_${randomUUID().slice(0, 12)}`;
     const sourceIds = (input.sourceEventIds ?? []).filter(
@@ -203,19 +234,24 @@ export class HotCache {
       throw error;
     }
 
-    const row = this.#db
-      .prepare(
-        `SELECT id, scope, cache_key, value, source_event_ids, hit_count,
+    const row = requiredRow(
+      this.#db
+        .prepare(
+          `SELECT id, scope, cache_key, value, source_event_ids, hit_count,
                 status, superseded_by, created_at, updated_at, expires_at
          FROM hot_cache WHERE id = ?`,
-      )
-      .get(id) as unknown as RawCacheSelect;
+        )
+        .get(id),
+      readCache,
+    );
     const parsed = parseCacheRow(row);
     return this.#enrichHotCache([parsed], [scope])[0] ?? parsed;
   }
 
   invalidateHotCache(scopes: readonly string[], id: string): boolean {
-    if (scopes.length === 0) return false;
+    if (scopes.length === 0) {
+      return false;
+    }
     const placeholders = scopes.map(() => "?").join(", ");
     const result = this.#db
       .prepare(
@@ -233,20 +269,25 @@ export class HotCache {
     options?: { now?: number },
   ): MemoryCacheEntry | null {
     const cleanId = id.trim();
-    if (scopes.length === 0 || !cleanId) return null;
+    if (scopes.length === 0 || !cleanId) {
+      return null;
+    }
     const now = options?.now ?? Date.now();
     const placeholders = scopes.map(() => "?").join(", ");
 
     this.#db.exec("BEGIN");
     try {
-      const target = this.#db
-        .prepare(
-          `SELECT id, scope, cache_key, value, source_event_ids, hit_count,
+      const target = optionalRow(
+        this.#db
+          .prepare(
+            `SELECT id, scope, cache_key, value, source_event_ids, hit_count,
                   status, superseded_by, created_at, updated_at, expires_at
            FROM hot_cache
            WHERE id = ? AND scope IN (${placeholders})`,
-        )
-        .get(cleanId, ...scopes) as unknown as RawCacheSelect | undefined;
+          )
+          .get(cleanId, ...scopes),
+        readCache,
+      );
 
       if (
         !target ||
@@ -279,13 +320,16 @@ export class HotCache {
         .run(now, now, target.id);
 
       this.#db.exec("COMMIT");
-      const updated = this.#db
-        .prepare(
-          `SELECT id, scope, cache_key, value, source_event_ids, hit_count,
+      const updated = requiredRow(
+        this.#db
+          .prepare(
+            `SELECT id, scope, cache_key, value, source_event_ids, hit_count,
                   status, superseded_by, created_at, updated_at, expires_at
            FROM hot_cache WHERE id = ?`,
-        )
-        .get(target.id) as unknown as RawCacheSelect;
+          )
+          .get(target.id),
+        readCache,
+      );
       return this.#enrichHotCache([parseCacheRow(updated)], scopes)[0] ?? null;
     } catch (error) {
       this.#db.exec("ROLLBACK");
@@ -294,7 +338,9 @@ export class HotCache {
   }
 
   recordHotCacheHits(ids: readonly string[]): void {
-    if (ids.length === 0) return;
+    if (ids.length === 0) {
+      return;
+    }
     const stmt = this.#db.prepare(
       "UPDATE hot_cache SET hit_count = hit_count + 1 WHERE id = ?",
     );

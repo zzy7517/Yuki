@@ -2,6 +2,7 @@
  * The framing of the host's connection to the remote program: a 13-byte header and a payload,
  * read as it comes, and the sentinel the relay prints first.
  */
+import { expectPresent } from "../../../test/expect-present";
 import {
   base64EncodedLength,
   BROWSER_ERROR_CODES,
@@ -33,11 +34,13 @@ import {
   type DaemonNotificationParamsOf,
   type ExtendedDaemonNotificationName,
   type ExtendedDaemonNotificationParamsOf,
-  type JsonRpcMessage,
   type ParamsOf,
   type ReplyOf,
 } from "@yuki/remote-protocol";
-import * as legacy from "../src/protocol";
+import {
+  FrameDecoder as LegacyFrameDecoder,
+  PROTOCOL as legacyProtocol,
+} from "@yuki/remote/protocol";
 
 const frame = (type: number, id: number, ack: number, text: string): Buffer =>
   encodeFrame(type, id, ack, text);
@@ -57,8 +60,10 @@ describe("session.control", () => {
         method: "session.control",
         params,
       } as const;
-      const frame = new FrameDecoder().feed(encodeJson(message, 1, 0))[0]!;
-      expect(parseJson(frame.payload)).toEqual(message);
+      const encoded = expectPresent(
+        new FrameDecoder().feed(encodeJson(message, 1, 0))[0],
+      );
+      expect(parseJson(encoded.payload)).toEqual(message);
     }
     expectTypeOf<{
       sessionId: string;
@@ -74,9 +79,9 @@ describe("session.control", () => {
 
 describe("frames", () => {
   it("keeps the original daemon entry point on the shared wire format", () => {
-    expect(legacy.PROTOCOL).toBe(PROTOCOL);
+    expect(legacyProtocol).toBe(PROTOCOL);
     expect(
-      new legacy.FrameDecoder().feed(
+      new LegacyFrameDecoder().feed(
         encodeFrame(FrameType.Regular, 1, 0, "hello"),
       ),
     ).toEqual([
@@ -116,7 +121,7 @@ describe("frames", () => {
       [FrameType.Regular, 3, 1],
     ]);
     expect(got[2]?.payload.toString()).toContain('"ok":true');
-    expect((parseJson(got[2]!.payload) as JsonRpcMessage).jsonrpc).toBe("2.0");
+    expect(parseJson(expectPresent(got[2]).payload).jsonrpc).toBe("2.0");
     expect(decoder.hasPending).toBe(false);
     expect(decoder.buffered).toBe(0);
   });
@@ -124,12 +129,12 @@ describe("frames", () => {
   it("are too large past the cap, on both ends", () => {
     expect(() =>
       encodeFrame(FrameType.Regular, 1, 0, "x".repeat(MAX_FRAME + 1)),
-    ).toThrow(/too large/);
+    ).toThrow(/too large/u);
     const decoder = new FrameDecoder();
     const lying = Buffer.alloc(HEADER);
     lying[0] = 1;
     lying.writeUInt32BE(MAX_FRAME + 1, 9);
-    expect(() => decoder.feed(lying)).toThrow(/too large/);
+    expect(() => decoder.feed(lying)).toThrow(/too large/u);
     // And what is held back for a paused reader is bounded: past what may be retained, the connection is bad.
     const held = new FrameDecoder({ maxFramesPerTurn: 1 });
     const first = frame(FrameType.Regular, 1, 0, "first");
@@ -139,7 +144,9 @@ describe("frames", () => {
       ),
     ).toHaveLength(1);
     expect(held.buffered).toBe(MAX_RETAINED - first.length);
-    expect(() => held.feed(Buffer.alloc(first.length + 1))).toThrow(/retained/);
+    expect(() => held.feed(Buffer.alloc(first.length + 1))).toThrow(
+      /retained/u,
+    );
   });
 
   it("are handed out a turn at a time, with a pause and a resume", () => {
@@ -147,8 +154,12 @@ describe("frames", () => {
     let resumed = 0;
     const decoder = new FrameDecoder({
       maxFramesPerTurn: 2,
-      pause: () => (paused += 1),
-      resume: () => (resumed += 1),
+      pause: () => {
+        paused += 1;
+      },
+      resume: () => {
+        resumed += 1;
+      },
     });
     const many = Buffer.concat([
       frame(1, 1, 0, "a"),
@@ -173,19 +184,30 @@ describe("frames", () => {
       0,
     );
     const [one] = new FrameDecoder().feed(bytes);
-    expect(parseJson(one!.payload)).toEqual({
+    expect(parseJson(expectPresent(one).payload)).toEqual({
       jsonrpc: "2.0",
       id: 3,
       method: "ping",
       params: {},
     });
     expect(() => parseJson(Buffer.from('{"jsonrpc":"1.0"}'))).toThrow(
-      /not JSON-RPC/,
+      /not JSON-RPC/u,
     );
   });
 
+  it("rejects envelopes with invalid method, response id or refusal fields", () => {
+    for (const invalid of [
+      { method: 42 },
+      { id: "not-a-number" },
+      { id: 1, error: { message: "missing code" } },
+    ]) {
+      const bytes = Buffer.from(JSON.stringify({ jsonrpc: "2.0", ...invalid }));
+      expect(() => parseJson(bytes)).toThrow(/not JSON-RPC/u);
+    }
+  });
+
   it("have codes of their own from -32001", () => {
-    expect(ErrorCode.gap).toBeLessThan(-32000);
+    expect(ErrorCode.gap).toBeLessThan(-32_000);
     expect(Object.keys(ErrorCode)).toContain("busy");
   });
 });

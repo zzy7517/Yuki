@@ -1,5 +1,6 @@
+import { expectPresent } from "../../../test/expect-present";
 import type { MachineResourcesView } from "@yuki/client-contracts";
-import type { RemoteMachineResourceSnapshot } from "@yuki/remote/protocol";
+import type { RemoteMachineResourceSnapshot } from "@yuki/remote-protocol";
 import { runDaemon } from "@yuki/remote/daemon";
 import { paths as remotePaths } from "@yuki/remote/self";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -14,7 +15,7 @@ import {
 } from "../src/machine-resources";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { RemoteProgram } from "../src/ssh/remote";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 
 const migrationsDir = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -48,7 +49,12 @@ function makeTestStore(): { store: Store; close: () => void } {
   const db = openDatabase(join(dir, "yuki.db"));
   applyMigrations(db, loadMigrations(migrationsDir));
   const store = new Store(db);
-  return { store, close: () => db.close() };
+  return {
+    store,
+    close: () => {
+      db.close();
+    },
+  };
 }
 
 afterEach(() => {
@@ -121,7 +127,7 @@ describe("MachineResourceService", () => {
             runtimeId: "codex",
             cwd: "/srv/repo",
             running: true,
-            startedAt: now - 5_000,
+            startedAt: now - 5000,
             memoryBytes: 512 * MIB,
             cpuCores: 1.2,
             cpuPercentOfMachine: 15,
@@ -322,7 +328,7 @@ describe("MachineResourceService", () => {
               runtimeId: "claude",
               cwd: "/work",
               running: true,
-              startedAt: now - 2_000,
+              startedAt: now - 2000,
               readOarResources: async () => ({ rss: 300 * MIB, processes: 2 }),
             },
           ],
@@ -336,7 +342,9 @@ describe("MachineResourceService", () => {
       expect(result.machineId).toBe("m-primary");
       expect(result.sessionsSupported).toBe(true);
       expect(result.machine).not.toBeNull();
-      expect(result.machine!.cpu.logicalCores).toBeGreaterThanOrEqual(1);
+      expect(
+        expectPresent(result.machine).cpu.logicalCores,
+      ).toBeGreaterThanOrEqual(1);
       expect(result.sessions).toHaveLength(1);
       expect(result.sessions[0]).toMatchObject({
         sessionId: "native-1",
@@ -367,10 +375,12 @@ describe("MachineResourceService", () => {
     // Wait for the daemon socket to accept connections.
     const socket = await new Promise<ReturnType<typeof createConnection>>(
       (resolve, reject) => {
-        const deadline = Date.now() + 5_000;
+        const deadline = Date.now() + 5000;
         const attempt = (): void => {
           const conn = createConnection(at.socket);
-          conn.once("connect", () => resolve(conn));
+          conn.once("connect", () => {
+            resolve(conn);
+          });
           conn.once("error", () => {
             conn.destroy();
             if (Date.now() > deadline) {
@@ -385,9 +395,9 @@ describe("MachineResourceService", () => {
     );
 
     const program = await RemoteProgram.openSocket(socket, {
-      keepaliveMs: 5_000,
+      keepaliveMs: 5000,
       timeoutMs: 10_000,
-      helloMs: 5_000,
+      helloMs: 5000,
     });
     try {
       expect(program.hello.capabilities).toContain("machine.resources");
@@ -397,14 +407,14 @@ describe("MachineResourceService", () => {
       );
       expect(program.hello.resources?.memory.totalBytes).toBeGreaterThan(0);
 
-      const snapshot = await program.request("machine.resources", {}, 5_000);
+      const snapshot = await program.request("machine.resources", {}, 5000);
       expect(snapshot.machine.cpu.logicalCores).toBeGreaterThanOrEqual(1);
       expect(snapshot.machine.memory.totalBytes).toBeGreaterThan(0);
       expect(snapshot.sessions).toEqual([]);
       expect(snapshot.totalLiveSessions).toBe(0);
       expect(snapshot.sessionsTruncated).toBe(false);
 
-      await program.request("daemon.stop", { force: true }, 5_000);
+      await program.request("daemon.stop", { force: true }, 5000);
     } finally {
       program.close();
       await daemonPromise;

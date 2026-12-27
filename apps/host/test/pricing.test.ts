@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -19,12 +20,15 @@ describe("model pricing catalog", () => {
     // Runtime alias `claude` maps to `anthropic`.
     const opus = catalog.lookup("claude", "claude-opus-5");
     expect(opus).toBeDefined();
-    expect(opus!.input).toBeGreaterThan(0);
-    expect(opus!.output).toBeGreaterThan(0);
-    expect(opus!.cacheRead).toBeGreaterThan(0);
-    expect(opus!.cacheWrite).toBeGreaterThan(0);
+    expect(expectPresent(opus).input).toBeGreaterThan(0);
+    expect(expectPresent(opus).output).toBeGreaterThan(0);
+    expect(expectPresent(opus).cacheRead).toBeGreaterThan(0);
+    expect(expectPresent(opus).cacheWrite).toBeGreaterThan(0);
     // Anthropic 1-hour cache write defaults to 2× input.
-    expect(opus!.cacheWrite1h).toBeCloseTo(2 * opus!.input, 9);
+    expect(expectPresent(opus).cacheWrite1h).toBeCloseTo(
+      2 * expectPresent(opus).input,
+      9,
+    );
   });
 
   it("retains models added to the bundled catalog after a cached refresh", () => {
@@ -42,7 +46,7 @@ describe("model pricing catalog", () => {
       const catalog = new PriceCatalog({ cachePath });
       expect(catalog.lookup("custom", "private")?.input).toBe(2);
       expect(catalog.lookup("codex", "gpt-6.3-astra")?.tiers?.[0]?.above).toBe(
-        272000,
+        272_000,
       );
       expect(catalog.lookup("claude", "zhipu/glm-5.4:high[1m]")).toEqual(
         catalog.lookup("zhipuai", "glm-5.4"),
@@ -58,33 +62,36 @@ describe("model pricing catalog", () => {
     // Real bundled models with routing prefix, `:high` variant, and `[1m]` context mark
     const glm = catalog.lookup("claude", "zhipu/glm-5.4:high[1m]");
     expect(glm).toBeDefined();
-    expect(glm!.input).toBeGreaterThan(0);
+    expect(expectPresent(glm).input).toBeGreaterThan(0);
 
     // Date-suffixed Anthropic snapshot
     const sonnetSnap = catalog.lookup("claude", "claude-sonnet-4-5-20250929");
     expect(sonnetSnap).toBeDefined();
-    expect(sonnetSnap!.input).toBeCloseTo(3, 6);
-    expect(sonnetSnap!.output).toBeCloseTo(15, 6);
+    expect(expectPresent(sonnetSnap).input).toBeCloseTo(3, 6);
+    expect(expectPresent(sonnetSnap).output).toBeCloseTo(15, 6);
 
     // Dot-dash equivalence + MMDD snapshot date
     const deepseek = catalog.lookup("deepseek", "deepseek-v4-1-flash-1017");
     expect(deepseek).toBeDefined();
-    expect(deepseek!.input).toBeGreaterThan(0);
+    expect(expectPresent(deepseek).input).toBeGreaterThan(0);
 
     // Dot-dash equivalence: 4.6 <-> 4-6
     const opusDot = catalog.lookup("anthropic", "claude-opus-4.6");
     const opusDash = catalog.lookup("anthropic", "claude-opus-4-6");
     expect(opusDot).toBeDefined();
     expect(opusDash).toBeDefined();
-    expect(opusDot!.input).toBeCloseTo(opusDash!.input, 9);
+    expect(expectPresent(opusDot).input).toBeCloseTo(
+      expectPresent(opusDash).input,
+      9,
+    );
 
     // Parenthetical variant and `-latest` suffix
     expect(
       catalog.lookup("claude", "claude-opus-4-6(high)")?.input,
-    ).toBeCloseTo(opusDash!.input, 9);
+    ).toBeCloseTo(expectPresent(opusDash).input, 9);
     expect(
       catalog.lookup("claude", "claude-opus-4-6-latest")?.input,
-    ).toBeCloseTo(opusDash!.input, 9);
+    ).toBeCloseTo(expectPresent(opusDash).input, 9);
 
     // Bedrock geo + maker + version framing
     const bedrock = catalog.lookup(
@@ -92,7 +99,7 @@ describe("model pricing catalog", () => {
       "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
     );
     expect(bedrock).toBeDefined();
-    expect(bedrock!.input).toBeGreaterThan(0);
+    expect(expectPresent(bedrock).input).toBeGreaterThan(0);
 
     // Cross-provider routing prefix
     const routed = catalog.lookup(
@@ -100,7 +107,10 @@ describe("model pricing catalog", () => {
       "openrouter/anthropic/claude-opus-4.6:thinking[1m]",
     );
     expect(routed).toBeDefined();
-    expect(routed!.input).toBeCloseTo(opusDash!.input, 9);
+    expect(expectPresent(routed).input).toBeCloseTo(
+      expectPresent(opusDash).input,
+      9,
+    );
 
     // Vertex `@YYYYMMDD` snapshot
     const synthetic = new PriceCatalog({
@@ -175,23 +185,23 @@ describe("model pricing catalog", () => {
     });
     const withoutReasoning = catalog.price("openai", "o3-test", {
       input: 10_000,
-      output: 5_000,
+      output: 5000,
       cacheRead: 0,
       cacheWrite: 0,
     });
     const withReasoning = catalog.price("openai", "o3-test", {
       input: 10_000,
-      output: 5_000,
+      output: 5000,
       cacheRead: 0,
       cacheWrite: 0,
-      reasoning: 3_000,
+      reasoning: 3000,
     });
     expect(withReasoning.priceKnown).toBe(true);
     expect(Math.abs(withReasoning.cost - withoutReasoning.cost)).toBeLessThan(
       1e-9,
     );
     expect(
-      Math.abs(withReasoning.cost - (10_000 * 2 + 5_000 * 8) / 1e6),
+      Math.abs(withReasoning.cost - (10_000 * 2 + 5000 * 8) / 1e6),
     ).toBeLessThan(1e-9);
   });
 

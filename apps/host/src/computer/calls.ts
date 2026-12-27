@@ -17,7 +17,7 @@ import {
   type HelperMethod,
   type HelperTarget,
 } from "./protocol";
-import { Refusal } from "../wire";
+import { Refusal } from "@yuki/host-core/wire";
 
 /** The tools of the `yuki-computer` server, by name. */
 export const COMPUTER_TOOL_NAMES = [

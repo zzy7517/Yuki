@@ -11,7 +11,7 @@ import {
   type SshBrowserProgram,
 } from "../../../../apps/host/src/ssh/browsers.ts";
 import { browserEventTarget } from "../../../../packages/client-contracts/src/index.ts";
-import { PROTOCOL } from "../../../../apps/remote/src/protocol.ts";
+import { PROTOCOL } from "../../../../packages/remote-protocol/src/index.ts";
 import { flush, makeHarness, makeState, type AnyRecord } from "./_fakes.mts";
 
 const OWNER = "task-a";
@@ -41,18 +41,23 @@ class FakeHostsPort implements SshBrowserHostsPort {
   /** What `sshHosts.update` writes to the store. `emit` false = the rename alone (it fires no onChange). */
   rename(machineId: string, change: Partial<Record_>, emit: boolean): void {
     Object.assign(this.#records.get(machineId)!, change);
-    if (emit) this.emitChange(machineId);
+    if (emit) {
+      this.emitChange(machineId);
+    }
   }
   emitChange(machineId: string): void {
-    for (const handler of this.#changeHandlers) handler(machineId);
+    for (const handler of this.#changeHandlers) {
+      handler(machineId);
+    }
   }
   emitNotification(
     machineId: string,
     method: string,
     params: Record<string, unknown>,
   ): void {
-    for (const handler of this.#watchers.get(machineId) ?? [])
+    for (const handler of this.#watchers.get(machineId) ?? []) {
       handler(method, params);
+    }
   }
   list(): readonly Record_[] {
     return [...this.#records.values()];
@@ -81,7 +86,9 @@ class FakeHostsPort implements SshBrowserHostsPort {
     handler: (method: string, params: Record<string, unknown>) => void,
   ): () => void {
     let set = this.#watchers.get(machineId);
-    if (set === undefined) this.#watchers.set(machineId, (set = new Set()));
+    if (set === undefined) {
+      this.#watchers.set(machineId, (set = new Set()));
+    }
     set.add(handler);
     return () => void set!.delete(handler);
   }
@@ -161,8 +168,9 @@ function makeProgram(
     } as never,
     async request(method: string, params: AnyRecord): Promise<unknown> {
       const run = handlers[method];
-      if (run === undefined)
+      if (run === undefined) {
         throw new Error(`fake daemon: unexpected ${method}`);
+      }
       log.push(
         method === "browser.open"
           ? "browser.open"
@@ -201,10 +209,11 @@ async function scene(): Promise<{
   const events: string[] = [];
   h.wire.attachSink((addressed) => {
     const frame = addressed.frame as AnyRecord;
-    if (frame.type === "event")
+    if (frame.type === "event") {
       events.push(
         `${String(frame.name)}${frame.name === "closed" ? ` reason=${String(frame.data.reason)} message="${String(frame.data.message)}"` : ""}`,
       );
+    }
   });
   const off = attachSshBrowserNodes(hosts, h.browsers);
   for (const url of ["https://a.test", "https://b.test"]) {

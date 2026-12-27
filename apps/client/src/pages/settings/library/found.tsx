@@ -1,5 +1,5 @@
-import { effect, signal, untracked, View } from "nsh";
-import { control, space, weight } from "../../../components/tokens";
+import { effect, signal, untracked, View, type JSX } from "nsh";
+
 import { uiText } from "../../../i18n";
 import {
   ActionItem,
@@ -7,6 +7,9 @@ import {
   CheckControl,
   FloatingBar,
   Label,
+  control,
+  space,
+  weight,
 } from "../../../ui";
 import { type ChipAgent, TargetFace } from "./agent-chips";
 
@@ -26,13 +29,17 @@ export function createBatchSelection<T extends { id: string }>(
   const picked = signal(new Set<string>());
   const busy = signal(false);
 
-  const toggle = (id: string): void =>
+  const toggle = (id: string): void => {
     picked.update((now) => {
       const next = new Set(now);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
       return next;
     });
+  };
 
   const allShownPicked = (): boolean => {
     const list = shown();
@@ -42,8 +49,11 @@ export function createBatchSelection<T extends { id: string }>(
   const pickAll = (on: boolean): void => {
     const next = new Set(picked());
     for (const one of shown()) {
-      if (on) next.add(one.id);
-      else next.delete(one.id);
+      if (on) {
+        next.add(one.id);
+      } else {
+        next.delete(one.id);
+      }
     }
     picked.set(next);
   };
@@ -59,7 +69,11 @@ export function createBatchSelection<T extends { id: string }>(
     const ids = new Set(all().map((one) => one.id));
     const now = picked();
     const left = [...now].filter((id) => ids.has(id));
-    if (left.length !== now.size) untracked(() => picked.set(new Set(left)));
+    if (left.length !== now.size) {
+      untracked(() => {
+        picked.set(new Set(left));
+      });
+    }
     if (picking() && shown().length === 0) {
       untracked(endPicking);
     }
@@ -89,9 +103,9 @@ export function BatchShareBar(props: {
   disabled?: boolean;
   onAll: (on: boolean) => void;
   onShare: (target: ChipAgent, on: boolean) => void;
-}) {
+}): JSX.Element {
   const all = uiText("libraryPickAll");
-  const usable = () =>
+  const usable = (): ChipAgent[] =>
     props.agents.filter((one) => props.blocked?.(one.id) === undefined);
   return (
     <FloatingBar
@@ -120,8 +134,8 @@ export function BatchShareBar(props: {
           label={uiText("libraryBatchShareTo")}
           value={uiText("libraryBatchShareTo")}
           disabled={
-            props.disabled ||
-            props.busy ||
+            (props.disabled ?? false) ||
+            (props.busy ?? false) ||
             props.picked === 0 ||
             usable().length === 0
           }
@@ -136,7 +150,9 @@ export function BatchShareBar(props: {
             {(one) => (
               <ActionItem
                 label={one().name}
-                onSelect={() => props.onShare(one(), true)}
+                onSelect={() => {
+                  props.onShare(one(), true);
+                }}
               />
             )}
           </Each>
@@ -145,8 +161,8 @@ export function BatchShareBar(props: {
           label={uiText("libraryBatchUnshareFrom")}
           value={uiText("libraryBatchUnshareFrom")}
           disabled={
-            props.disabled ||
-            props.busy ||
+            (props.disabled ?? false) ||
+            (props.busy ?? false) ||
             props.picked === 0 ||
             usable().length === 0
           }
@@ -161,7 +177,9 @@ export function BatchShareBar(props: {
             {(one) => (
               <ActionItem
                 label={one().name}
-                onSelect={() => props.onShare(one(), false)}
+                onSelect={() => {
+                  props.onShare(one(), false);
+                }}
               />
             )}
           </Each>
@@ -180,9 +198,10 @@ export function AgentFilter(props: {
   /** How many rows the page has for a target, or for every target (`undefined`). */
   count: (id: string | undefined) => number;
   value: () => string | undefined;
-  onChange: (id: string | undefined) => void;
-}) {
-  const chosen = () => props.agents.find((one) => one.id === props.value());
+  onChange: (id?: string) => void;
+}): JSX.Element {
+  const chosen = (): ChipAgent | undefined =>
+    props.agents.find((one) => one.id === props.value());
   const every = uiText(
     props.agents.some((one) => one.id.startsWith("runtime:"))
       ? "libraryAgentFilterRuntime"
@@ -213,7 +232,9 @@ export function AgentFilter(props: {
         label={every}
         detail={String(props.count(undefined))}
         checked={chosen() === undefined}
-        onSelect={() => props.onChange(undefined)}
+        onSelect={() => {
+          props.onChange();
+        }}
       />
       <Each of={props.agents} key={(one) => one.id}>
         {(one) => (
@@ -221,7 +242,9 @@ export function AgentFilter(props: {
             label={one().name}
             detail={String(props.count(one().id))}
             checked={chosen()?.id === one().id}
-            onSelect={() => props.onChange(one().id)}
+            onSelect={() => {
+              props.onChange(one().id);
+            }}
           />
         )}
       </Each>

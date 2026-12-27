@@ -1,9 +1,19 @@
-import type { Layout } from "../../components";
-import { View } from "nsh";
+import {
+  type Layout,
+  colors,
+  fill,
+  grow,
+  row,
+  sizes,
+  avatar,
+  icon,
+  space,
+} from "../../ui";
+
+import { View, type JSX } from "nsh";
 import { useDesktopPanel } from "../../app/desktop-panel";
 import { paneWidth } from "../../app/pane-width";
-import { colors, fill, grow, row, sizes } from "../../components";
-import { avatar, icon, space } from "../../components/tokens";
+
 import { uiText } from "../../i18n";
 import { PhoneTabItem, phoneTabs } from "../../navigation/phone-tabs";
 
@@ -13,7 +23,7 @@ function SkeletonBlock(props: {
   round?: boolean;
   /** A phone draws its blocks in the lighter muted fill. */
   light?: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -21,8 +31,8 @@ function SkeletonBlock(props: {
         width: props.width,
         height: props.height,
         flexShrink: 0,
-        borderRadius: props.round ? props.height / 2 : 0,
-        backgroundColor: props.light ? c().selected : c().border,
+        borderRadius: props.round === true ? props.height / 2 : 0,
+        backgroundColor: props.light === true ? c().selected : c().border,
       }}
     />
   );
@@ -67,7 +77,10 @@ const tabletRows = [
 /** Tablet rail: the Captain circle, then five page glyphs over their labels. */
 const railLabelWidth = [32, 24, 28, 36, 32];
 
-function SkeletonRows(props: { widths: readonly number[]; height: number }) {
+function SkeletonRows(props: {
+  widths: readonly number[];
+  height: number;
+}): JSX.Element {
   return (
     <Each of={props.widths}>
       {(width) => (
@@ -90,12 +103,12 @@ function SkeletonRows(props: { widths: readonly number[]; height: number }) {
 export function WorkspaceSkeleton(props: {
   layout: Layout;
   backdrop?: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
-  const desktop = () => props.layout === "desktop";
+  const desktop = (): boolean => props.layout === "desktop";
   const panel = useDesktopPanel();
-  const phone = () => props.layout === "phone";
-  const tablet = () => props.layout === "tablet";
+  const phone = (): boolean => props.layout === "phone";
+  const tablet = (): boolean => props.layout === "tablet";
   const bar = () => ({
     ...row,
     borderBottomWidth: 1,
@@ -104,8 +117,10 @@ export function WorkspaceSkeleton(props: {
   });
   return (
     <View
-      role={props.backdrop ? undefined : "progressbar"}
-      accessibilityLabel={props.backdrop ? undefined : uiText("loadingYuki")}
+      role={props.backdrop === true ? undefined : "progressbar"}
+      accessibilityLabel={
+        props.backdrop === true ? undefined : uiText("loadingYuki")
+      }
       style={{
         ...fill,
         flexDirection: "row",

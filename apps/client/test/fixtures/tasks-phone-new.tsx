@@ -48,7 +48,9 @@ function Fixture() {
           layout="phone"
           onOpen={() => {}}
           canCreate={!variant.includes("cant")}
-          onCreate={() => made.update((count) => count + 1)}
+          onCreate={() => {
+            made.update((count) => count + 1);
+          }}
         />
       </View>
     </Host.Provider>

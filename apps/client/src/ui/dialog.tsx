@@ -1,7 +1,7 @@
 import { trackPopup } from "./behaviors/dismissable";
-import type { JSX, ViewStyle } from "nsh";
-import type { DialogProps } from "nsh/base";
 import {
+  type JSX,
+  type ViewStyle,
   cleanup,
   computed,
   context,
@@ -10,7 +10,8 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { Dialog } from "nsh/base";
+import { type DialogProps, Dialog } from "nsh/base";
+
 import { Regular } from "./density";
 import { fade, fadeIn, fadeOut, motion, passing } from "./motion";
 import { screenInsets } from "./safe-area";
@@ -40,11 +41,11 @@ const DialogDepth = context<() => number>(() => 0);
 
 export function NativeDialog(
   props: DialogProps & { leaving?: boolean; phone?: boolean },
-) {
+): JSX.Element {
   trackPopup(() => props.open !== false);
   const Notices = DialogOverlay();
   const parentDepth = DialogDepth();
-  const depth = () => parentDepth() + 1;
+  const depth = (): number => parentDepth() + 1;
   // Overlay updates must not remount the dialog body.
   const content = computed(() => props.children);
   return (
@@ -81,7 +82,7 @@ export function NativeDialog(
     >
       <DialogDepth.Provider value={depth}>{content()}</DialogDepth.Provider>
       <Notices
-        active={props.open !== false && !props.leaving}
+        active={props.open !== false && props.leaving !== true}
         phone={props.phone}
         depth={depth()}
       />
@@ -118,32 +119,43 @@ export function Modal(props: {
   /** Runs before the exit motion; returning `false` handles the dismissal in place without leaving. */
   beforeClose?: () => boolean;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const color = colors();
   trackPopup(() => true);
   const from =
-    props.phonePage || (props.side && !props.phone) ? "end" : "below";
-  const pace = props.phone ? "phone" : "window";
+    props.phonePage === true || (props.side === true && props.phone !== true)
+      ? "end"
+      : "below";
+  const pace = props.phone === true ? "phone" : "window";
   const shade = passing();
   const lift = passing();
   void shade.play(fade(1, motion.dialogIn[pace]));
   void lift.play(fadeIn(from, motion.dialogIn[pace]));
   const leaving = signal(false);
   let gone = false;
+  const isGone = (): boolean => gone;
   cleanup(() => {
     gone = true;
   });
-  const close = () => {
-    if (props.dismissible === false || leaving()) return;
-    if (props.beforeClose?.() === false) return;
+  const close = (): void => {
+    if (props.dismissible === false || leaving()) {
+      return;
+    }
+    if (props.beforeClose?.() === false) {
+      return;
+    }
     leaving.set(true);
     void Promise.all([
       shade.play(fade(0, motion.dialogOut[pace])),
       lift.play(fadeOut(from, motion.dialogOut[pace])),
     ]).then(() => {
-      if (gone) return;
+      if (gone) {
+        return;
+      }
       props.onClose();
-      if (!gone) leaving.set(false);
+      if (!isGone()) {
+        leaving.set(false);
+      }
     });
   };
   createDismissable({
@@ -151,37 +163,49 @@ export function Modal(props: {
     enabled: () => props.dismissible !== false && !leaving(),
   });
   const insets = screenInsets();
-  const focused = props.modalFocus && !props.phone;
-  const tablet = () => !props.phone && windowSize().width < 1200;
-  const sheetChrome = () => Boolean(props.phone) && !props.phonePage;
-  const sideDrawer = () => Boolean(props.side) && !props.phone;
-  const centred = () => !props.phone && !props.side;
-  const stepHeader = () => Boolean(props.stepHeader) && centred();
+  const focused = props.modalFocus === true && props.phone !== true;
+  const tablet = (): boolean =>
+    props.phone !== true && windowSize().width < 1200;
+  const sheetChrome = (): boolean =>
+    Boolean(props.phone) && props.phonePage !== true;
+  const sideDrawer = (): boolean => Boolean(props.side) && props.phone !== true;
+  const centred = (): boolean => props.phone !== true && props.side !== true;
+  const stepHeader = (): boolean => Boolean(props.stepHeader) && centred();
+  const titleHeight = (): number | undefined => {
+    if (sheetChrome()) {
+      return props.plainSheetHeader === true
+        ? headerHeight.plainSheet
+        : headerHeight.sheet;
+    }
+    return stepHeader() ? headerHeight.step : undefined;
+  };
   const popupStyle = (): ViewStyle => ({
-    width: props.phone ? "100%" : (props.width ?? dialogWidth.md),
+    width: props.phone === true ? "100%" : (props.width ?? dialogWidth.md),
     maxWidth: "100%",
     maxHeight: "100%",
     height: props.height,
     backgroundColor: color().canvas,
-    borderWidth: props.phonePage || sideDrawer() ? 0 : 1,
-    borderLeftWidth: props.phonePage ? 0 : 1,
+    borderWidth: props.phonePage === true || sideDrawer() ? 0 : 1,
+    borderLeftWidth: props.phonePage === true ? 0 : 1,
     borderColor: centred() ? color().border : color().strong,
     borderRadius: centred() ? radius.xl : undefined,
     overflow: "hidden",
     boxShadow: centred() ? shadow().modal : undefined,
-    ...(props.compact ? { padding: space[16] } : {}),
+    ...(props.compact === true ? { padding: space[16] } : {}),
     ...props.panelStyle,
     ...lift.style(),
     pointerEvents: leaving() ? "none" : "auto",
   });
   // A single scrim keeps the surrounding workspace still, including under a nested dialog.
-  const backdropColor = () =>
-    props.phonePage
-      ? color().canvas
-      : props.phone || props.side || tablet()
-        ? color().sheetScrim
-        : color().scrim;
-  const panel = () => (
+  const backdropColor = (): string => {
+    if (props.phonePage === true) {
+      return color().canvas;
+    }
+    return props.phone === true || props.side === true || tablet()
+      ? color().sheetScrim
+      : color().scrim;
+  };
+  const panel = (): JSX.Element => (
     <WindowChrome.Provider value={() => noWindowChrome}>
       <Regular>
         <View
@@ -202,12 +226,11 @@ export function Modal(props: {
           <If when={props.sheet}>
             <View
               style={{
-                height: props.plainSheetHeader ? space[16] : space[20],
-                paddingTop: props.plainSheetHeader ? space[8] : 0,
+                height: props.plainSheetHeader === true ? space[16] : space[20],
+                paddingTop: props.plainSheetHeader === true ? space[8] : 0,
                 alignItems: "center",
-                justifyContent: props.plainSheetHeader
-                  ? "flex-start"
-                  : "center",
+                justifyContent:
+                  props.plainSheetHeader === true ? "flex-start" : "center",
                 flexShrink: 0,
               }}
             >
@@ -220,7 +243,7 @@ export function Modal(props: {
               />
             </View>
           </If>
-          <If when={!props.hideHeader && props.compact}>
+          <If when={props.hideHeader !== true && props.compact}>
             <View style={{ ...row, gap: space[12], flexShrink: 0 }}>
               <Label
                 weight={props.titleWeight ?? weight.strong}
@@ -238,12 +261,12 @@ export function Modal(props: {
               </If>
             </View>
           </If>
-          <If when={!props.hideHeader && !props.compact}>
+          <If when={props.hideHeader !== true && props.compact !== true}>
             <Header
               title={props.title}
               subtitle={props.subtitle}
               subtitleTone={props.subtitleTone}
-              layout={props.phone ? "phone" : "desktop"}
+              layout={props.phone === true ? "phone" : "desktop"}
               inset={
                 sheetChrome()
                   ? space[16]
@@ -254,22 +277,14 @@ export function Modal(props: {
                       : space[16]
               }
               end={
-                sheetChrome() || sideDrawer() || props.phonePage
+                sheetChrome() || sideDrawer() || props.phonePage === true
                   ? space[8]
                   : stepHeader()
                     ? space[16]
                     : space[8]
               }
-              height={
-                sheetChrome()
-                  ? props.plainSheetHeader
-                    ? headerHeight.plainSheet
-                    : headerHeight.sheet
-                  : stepHeader()
-                    ? headerHeight.step
-                    : undefined
-              }
-              divider={!(sheetChrome() && props.plainSheetHeader)}
+              height={titleHeight()}
+              divider={!(sheetChrome() && props.plainSheetHeader === true)}
               background={sideDrawer() ? "surface" : undefined}
               titleVariant={
                 sheetChrome() || sideDrawer() || stepHeader()
@@ -281,12 +296,14 @@ export function Modal(props: {
                   ? weight.strong
                   : undefined
               }
-              dialog={!props.phonePage}
-              onBack={props.phonePage ? close : undefined}
+              dialog={props.phonePage !== true}
+              onBack={props.phonePage === true ? close : undefined}
             >
               <View style={{ flex: 1 }} />
               {props.headerActions}
-              <If when={props.dismissible !== false && !props.phonePage}>
+              <If
+                when={props.dismissible !== false && props.phonePage !== true}
+              >
                 <CloseButton
                   onPress={close}
                   size={sheetChrome() ? control.lg : undefined}
@@ -300,7 +317,7 @@ export function Modal(props: {
       </Regular>
     </WindowChrome.Provider>
   );
-  if (focused)
+  if (focused) {
     return (
       <NativeDialog
         accessibilityLabel={props.title}
@@ -317,7 +334,8 @@ export function Modal(props: {
         {panel()}
       </NativeDialog>
     );
-  const dialog = (overlay: boolean) => (
+  }
+  const dialog = (overlay: boolean): JSX.Element => (
     <View
       style={{
         ...fill,
@@ -326,8 +344,8 @@ export function Modal(props: {
         paddingLeft: overlay ? insets().left : 0,
         paddingRight: overlay ? insets().right : 0,
         zIndex: layer.modal,
-        alignItems: props.side ? "flex-end" : "center",
-        justifyContent: props.phone ? "flex-end" : "center",
+        alignItems: props.side === true ? "flex-end" : "center",
+        justifyContent: props.phone === true ? "flex-end" : "center",
       }}
     >
       {panel()}
@@ -335,9 +353,9 @@ export function Modal(props: {
   );
   const Notices = DialogOverlay();
   const parentDepth = DialogDepth();
-  const modalDepth = () => parentDepth() + 1;
+  const modalDepth = (): number => parentDepth() + 1;
   return (
-    <Each of={[Boolean(props.overPhoneNavigation) || !props.phone]}>
+    <Each of={[Boolean(props.overPhoneNavigation) || props.phone !== true]}>
       {(overlay) =>
         overlay() ? (
           <>

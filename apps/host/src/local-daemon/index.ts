@@ -32,11 +32,11 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { createConnection, type Socket } from "node:net";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { SqliteMcpIdempotency } from "../mcp/idempotency";
-import type { Store } from "../store";
+import type { Store } from "@yuki/host-core/store";
 import {
   RemoteProgram,
   type RemoteSession,
@@ -100,9 +100,9 @@ interface LegacyGeneration {
 }
 
 const hereDir = dirname(fileURLToPath(import.meta.url));
-const hostRootDir = resolve(hereDir, "..", "..");
+const hostRootDir = resolvePath(hereDir, "..", "..");
 const brokerEntry = join(hereDir, "broker-main.ts");
-const tsxLoader = (() => {
+const tsxLoader = ((): string => {
   try {
     return pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
   } catch {
@@ -114,35 +114,45 @@ const GENERATIONS_FILE = "generations.json";
 const DRAIN_POLL_MS = 500;
 
 function sanitizeFingerprint(raw: string): string {
-  const clean = raw.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 48);
+  const clean = raw.replaceAll(/[^a-zA-Z0-9._-]/gu, "_").slice(0, 48);
   return clean.length > 0 ? clean : "default";
 }
 
-function dialSocket(socketPath: string, timeoutMs = 2_000): Promise<Socket> {
-  return new Promise<Socket>((resolveSocket, reject) => {
+async function dialSocket(
+  socketPath: string,
+  timeoutMs = 2000,
+): Promise<Socket> {
+  const connected = await new Promise<Socket>((resolve, reject) => {
     const socket = createConnection(socketPath);
     let settled = false;
     const timer = setTimeout(() => {
-      if (settled) return;
+      if (settled) {
+        return;
+      }
       settled = true;
       socket.destroy();
       reject(new Error(`timed out connecting to ${socketPath}`));
     }, timeoutMs);
     timer.unref?.();
     socket.once("connect", () => {
-      if (settled) return;
+      if (settled) {
+        return;
+      }
       settled = true;
       clearTimeout(timer);
-      resolveSocket(socket);
+      resolve(socket);
     });
     socket.once("error", (error) => {
-      if (settled) return;
+      if (settled) {
+        return;
+      }
       settled = true;
       clearTimeout(timer);
       socket.destroy();
       reject(error);
     });
   });
+  return connected;
 }
 
 function hasRemainingWork(
@@ -172,6 +182,7 @@ export class LocalDaemon {
   readonly #legacy = new Map<string, LegacyGeneration>();
   readonly #listeners = new Set<() => void>();
   #program: RemoteProgram | null = null;
+  #dialing: Promise<RemoteProgram> | null = null;
   #connecting: Promise<RemoteProgram> | null = null;
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   #needsReattach = false;
@@ -182,7 +193,7 @@ export class LocalDaemon {
     this.#options = deps.options ?? {};
     this.#warn = deps.warn;
     this.#now = deps.now;
-    this.baseRoot = resolve(
+    this.baseRoot = resolvePath(
       this.#options.root ?? join(deps.dataDir, "local-daemon"),
     );
     this.fingerprint = sanitizeFingerprint(
@@ -229,9 +240,13 @@ export class LocalDaemon {
 
   /** Whether `remote` belongs to an older draining broker generation. */
   isDrainingRuntimes(remote: RemoteRuntimes | null | undefined): boolean {
-    if (remote === null || remote === undefined) return false;
+    if (remote === null || remote === undefined) {
+      return false;
+    }
     for (const slot of this.#legacy.values()) {
-      if (slot.runtimes === remote) return true;
+      if (slot.runtimes === remote) {
+        return true;
+      }
     }
     return false;
   }
@@ -239,16 +254,24 @@ export class LocalDaemon {
   /** All connected `RemoteRuntimes` across current and draining legacy generations. */
   allRuntimes(): readonly RemoteRuntimes[] {
     const out: RemoteRuntimes[] = [];
-    if (this.#program !== null) out.push(this.runtimes);
-    for (const slot of this.#legacy.values()) out.push(slot.runtimes);
+    if (this.#program !== null) {
+      out.push(this.runtimes);
+    }
+    for (const slot of this.#legacy.values()) {
+      out.push(slot.runtimes);
+    }
     return out;
   }
 
   /** All connected `RemoteProgram` clients across current and draining legacy generations. */
   allPrograms(): readonly RemoteProgram[] {
     const out: RemoteProgram[] = [];
-    if (this.#program !== null) out.push(this.#program);
-    for (const slot of this.#legacy.values()) out.push(slot.program);
+    if (this.#program !== null) {
+      out.push(this.#program);
+    }
+    for (const slot of this.#legacy.values()) {
+      out.push(slot.program);
+    }
     return out;
   }
 
@@ -257,7 +280,7 @@ export class LocalDaemon {
    * Checks live mirrors and discovered session IDs across current and draining legacy brokers.
    */
   runtimesForSession(nativeId: string | null | undefined): RemoteRuntimes {
-    if (nativeId) {
+    if (nativeId !== undefined && nativeId !== null && nativeId !== "") {
       if (
         this.#program !== null &&
         (this.runtimes.mirrorOf(nativeId) !== undefined ||
@@ -283,8 +306,12 @@ export class LocalDaemon {
 
   /** Standing for recovery/rejoin: `"online"` if any broker (current or legacy) is connected. */
   standing(): "online" | "trying" | "down" {
-    if (this.#program !== null || this.#legacy.size > 0) return "online";
-    if (this.#connecting !== null) return "trying";
+    if (this.#program !== null || this.#legacy.size > 0) {
+      return "online";
+    }
+    if (this.#connecting !== null) {
+      return "trying";
+    }
     return "down";
   }
 
@@ -305,10 +332,11 @@ export class LocalDaemon {
    * Returns true if at least one existing broker (current or legacy) was joined.
    */
   async tryConnectExisting(): Promise<boolean> {
-    let joined = this.#program !== null || this.#legacy.size > 0;
     const candidates = this.#discoverCandidates();
     for (const candidate of candidates) {
-      if (this.#closing) break;
+      if (this.#closing) {
+        break;
+      }
       if (
         candidate.fingerprint === this.fingerprint &&
         this.#program !== null
@@ -323,34 +351,28 @@ export class LocalDaemon {
         continue;
       }
       if (process.platform !== "win32" && !existsSync(candidate.socketPath)) {
-        if (
-          !candidate.isLegacySingleRoot &&
-          candidate.fingerprint !== this.fingerprint
-        ) {
-          this.#removeStaleDir(candidate.root);
-        }
         continue;
       }
-      const sessions =
-        candidate.fingerprint === this.fingerprint
-          ? this.#sessions
-          : new Map<string, RemoteSession>();
+      const sessions = new Map<string, RemoteSession>();
       let program: RemoteProgram;
       try {
-        const socket = await dialSocket(candidate.socketPath, 1_500);
-        program = await RemoteProgram.openSocket(
-          socket,
-          this.#options.remote,
-          sessions,
-        );
-      } catch {
-        if (
-          !candidate.isLegacySingleRoot &&
-          candidate.fingerprint !== this.fingerprint
-        ) {
-          this.#removeStaleDir(candidate.root);
+        if (candidate.socketPath === this.socketPath) {
+          program = await this.#openCurrent();
+        } else {
+          const socket = await dialSocket(candidate.socketPath, 1500);
+          program = await RemoteProgram.openSocket(
+            socket,
+            this.#options.remote,
+            sessions,
+          );
         }
+      } catch {
+        // Failure to connect does not establish that a broker can be discarded.
         continue;
+      }
+      if (this.#cancelled()) {
+        program.close();
+        return false;
       }
       const actualFp = sanitizeFingerprint(
         program.hello.sha256 || candidate.fingerprint,
@@ -359,20 +381,10 @@ export class LocalDaemon {
         candidate.fingerprint === this.fingerprint ||
         (!candidate.isLegacySingleRoot && actualFp === this.fingerprint)
       ) {
-        if (this.#program !== null) {
-          program.close();
-          joined = true;
-          continue;
+        if (candidate.socketPath !== this.socketPath) {
+          program = this.#adoptCurrent(program);
         }
-        this.#bindCurrent(program);
-        try {
-          const status = await this.runtimes.sessionsOf();
-          for (const one of status)
-            this.#knownCurrentSessionIds.add(one.sessionId);
-        } catch {
-          // Non-fatal: mirrors still resolve on resume.
-        }
-        joined = true;
+        await this.#rememberCurrentSessions(program);
         continue;
       }
       // Older generation broker: inspect whether it still holds any active or unread work.
@@ -393,14 +405,24 @@ export class LocalDaemon {
         program.close();
         continue;
       }
-      if (!hasRemainingWork(status)) {
-        // Already idle & read: gracefully retire this older generation immediately.
-        await program
-          .request("daemon.stop", { ifIdle: true }, 5_000)
-          .catch(() => undefined);
+      if (this.#cancelled()) {
         program.close();
-        if (!candidate.isLegacySingleRoot) {
-          this.#removeStaleDir(candidate.root);
+        return false;
+      }
+      if (!hasRemainingWork(status)) {
+        try {
+          await program.request("daemon.stop", { ifIdle: true }, 5000);
+          if (
+            !this.#cancelled() &&
+            !candidate.isLegacySingleRoot &&
+            !this.#hasLegacyRoot(candidate.root)
+          ) {
+            this.#removeStaleDir(candidate.root);
+          }
+        } catch {
+          // A busy rejection or dropped connection is not permission to remove the broker.
+        } finally {
+          program.close();
         }
         continue;
       }
@@ -409,7 +431,6 @@ export class LocalDaemon {
         : candidate.fingerprint;
       if (this.#legacy.has(key) || this.#hasLegacyRoot(candidate.root)) {
         program.close();
-        joined = true;
         continue;
       }
       const knownSessionIds = new Set(status.map((one) => one.sessionId));
@@ -433,27 +454,37 @@ export class LocalDaemon {
       }, DRAIN_POLL_MS);
       slot.drainTimer.unref?.();
       program.onEnd(() => {
-        this.#dropLegacy(key, true);
+        this.#dropLegacy(key, slot, false);
       });
       this.#legacy.set(key, slot);
-      joined = true;
     }
+    if (this.#closing) {
+      return false;
+    }
+    const joined = this.connected;
     this.#writeGenerationsFile();
-    if (joined) this.#notify();
+    if (joined) {
+      this.#notify();
+    }
     return joined;
   }
 
   /** Ensure the current generation's SessionBroker is running and connected, spawning it detached if needed. */
   async ensureConnected(): Promise<RemoteProgram> {
-    if (this.#program !== null) return this.#program;
-    if (this.#connecting !== null) return await this.#connecting;
+    this.#requireOpen();
+    if (this.#program !== null) {
+      return this.#program;
+    }
+    if (this.#connecting !== null) {
+      return this.#connecting;
+    }
     this.#connecting = this.#connectOrSpawn().finally(() => {
       this.#connecting = null;
-      if (this.#program === null && this.#legacy.size === 0) {
+      if (!this.#closing && !this.connected) {
         this.#notify();
       }
     });
-    return await this.#connecting;
+    return this.#connecting;
   }
 
   /** Close only the host's client sockets (current + legacy), leaving all brokers and sessions alive. */
@@ -513,7 +544,7 @@ export class LocalDaemon {
             this.#options.remote,
           );
           await program
-            .request("daemon.stop", { force }, 5_000)
+            .request("daemon.stop", { force }, 5000)
             .catch(() => undefined);
           program.close();
         } catch {
@@ -536,40 +567,84 @@ export class LocalDaemon {
   }
 
   async #dialCurrent(): Promise<RemoteProgram> {
-    const socket = await dialSocket(this.socketPath, 1_000);
-    return await RemoteProgram.openSocket(
+    const socket = await dialSocket(this.socketPath, 1000);
+    return RemoteProgram.openSocket(
       socket,
       this.#options.remote,
       this.#sessions,
     );
   }
 
+  async #rememberCurrentSessions(program: RemoteProgram): Promise<void> {
+    try {
+      const status = await this.runtimes.sessionsOf();
+      if (this.#ownsCurrent(program)) {
+        for (const one of status) {
+          this.#knownCurrentSessionIds.add(one.sessionId);
+        }
+      }
+    } catch {
+      // Non-fatal: mirrors still resolve on resume.
+    }
+  }
+
+  #cancelled(): boolean {
+    return this.#closing;
+  }
+
+  #requireOpen(): void {
+    if (this.#closing) {
+      throw new Error("local session broker connection cancelled during stop");
+    }
+  }
+
+  #ownsCurrent(program: RemoteProgram): boolean {
+    return !this.#closing && this.#program === program;
+  }
+
+  async #dialAndAdopt(): Promise<RemoteProgram> {
+    return this.#adoptCurrent(await this.#dialCurrent());
+  }
+
+  async #openCurrent(): Promise<RemoteProgram> {
+    this.#requireOpen();
+    if (this.#program !== null) {
+      return this.#program;
+    }
+    // Startup discovery and the first session may need the same socket concurrently.
+    this.#dialing ??= this.#dialAndAdopt();
+    const attempt = this.#dialing;
+    try {
+      const program = await attempt;
+      this.#requireOpen();
+      return program;
+    } finally {
+      if (this.#dialing === attempt) {
+        this.#dialing = null;
+      }
+    }
+  }
+
   async #connectOrSpawn(): Promise<RemoteProgram> {
     try {
-      const program = await this.#dialCurrent();
-      this.#bindCurrent(program);
-      this.#writeGenerationsFile();
-      return program;
+      return await this.#openCurrent();
     } catch {
       // Current generation broker not listening yet; spawn a detached one.
+      this.#requireOpen();
     }
     this.#spawnBroker();
     const deadline = Date.now() + 20_000;
     let lastError: unknown;
     while (Date.now() < deadline) {
-      if (this.#closing) {
-        throw new Error(
-          "local session broker connection cancelled during stop",
-        );
-      }
+      this.#requireOpen();
       try {
-        const program = await this.#dialCurrent();
-        this.#bindCurrent(program);
-        this.#writeGenerationsFile();
-        return program;
+        return await this.#openCurrent();
       } catch (error) {
+        this.#requireOpen();
         lastError = error;
-        await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
+        await new Promise((resolve) => {
+          setTimeout(resolve, 100);
+        });
       }
     }
     throw new Error(
@@ -622,14 +697,26 @@ export class LocalDaemon {
     child.unref();
   }
 
-  #bindCurrent(program: RemoteProgram): void {
+  #adoptCurrent(program: RemoteProgram): RemoteProgram {
+    if (this.#closing) {
+      program.close();
+      this.#requireOpen();
+    }
+    if (this.#program !== null) {
+      if (this.#program !== program) {
+        program.close();
+      }
+      return this.#program;
+    }
     this.#program = program;
     this.runtimes.joinedBy(program);
     program.onEnd((end) => {
-      if (this.#program !== program) return;
+      if (this.#program !== program) {
+        return;
+      }
       this.#program = null;
-      this.#notify();
       if (!this.#closing) {
+        this.#notify();
         this.#warn(
           `[local-daemon] disconnected (${end.why}); scheduling reconnect`,
         );
@@ -637,23 +724,38 @@ export class LocalDaemon {
         this.#scheduleReconnect();
       }
     });
+    this.#writeGenerationsFile();
     this.#notify();
+    this.#requireOpen();
+    return program;
   }
 
   #scheduleReconnect(delayMs = 500): void {
-    if (this.#closing || this.#reconnectTimer !== undefined) return;
+    if (this.#closing || this.#reconnectTimer !== undefined) {
+      return;
+    }
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = undefined;
-      if (this.#closing) return;
-      if (this.#program !== null && !this.#needsReattach) return;
+      if (this.#closing) {
+        return;
+      }
+      if (this.#program !== null && !this.#needsReattach) {
+        return;
+      }
       void this.ensureConnected()
         .then(async (program) => {
+          if (!this.#ownsCurrent(program)) {
+            return;
+          }
           await program.reattach();
-          if (this.#program === program) {
+          if (this.#ownsCurrent(program)) {
             this.#needsReattach = false;
           }
         })
         .catch((error: unknown) => {
+          if (this.#closing) {
+            return;
+          }
           this.#warn(
             `[local-daemon] reconnect failed: ${error instanceof Error ? error.message : String(error)}`,
           );
@@ -665,23 +767,33 @@ export class LocalDaemon {
 
   #hasLegacyRoot(root: string): boolean {
     for (const slot of this.#legacy.values()) {
-      if (slot.root === root) return true;
+      if (slot.root === root) {
+        return true;
+      }
     }
     return false;
   }
 
   async #tryDrainLegacy(key: string): Promise<void> {
-    if (this.#closing) return;
+    if (this.#closing) {
+      return;
+    }
     const slot = this.#legacy.get(key);
-    if (slot === undefined || slot.draining) return;
+    if (slot === undefined || slot.draining) {
+      return;
+    }
     slot.draining = true;
     try {
       const status = await slot.runtimes.sessionsOf();
-      if (this.#closing || this.#legacy.get(key) !== slot) return;
-      if (hasRemainingWork(status)) return;
+      if (this.#cancelled() || this.#legacy.get(key) !== slot) {
+        return;
+      }
+      if (hasRemainingWork(status)) {
+        return;
+      }
       // Atomic idle-checked stop: refuses with `busy` if any work started concurrently.
-      await slot.program.request("daemon.stop", { ifIdle: true }, 5_000);
-      this.#dropLegacy(key, true);
+      await slot.program.request("daemon.stop", { ifIdle: true }, 5000);
+      this.#dropLegacy(key, slot, true);
       slot.program.close();
     } catch {
       // Either still busy (`ErrorCode.busy`) or already disconnected; retry next poll/close.
@@ -695,7 +807,9 @@ export class LocalDaemon {
     slot: LegacyGeneration,
     cleanupDir: boolean,
   ): void {
-    if (this.#legacy.get(key) !== slot) return;
+    if (this.#legacy.get(key) !== slot) {
+      return;
+    }
     this.#legacy.delete(key);
     slot.offClosed();
     if (slot.drainTimer !== undefined) {
@@ -707,9 +821,10 @@ export class LocalDaemon {
     }
   }
 
-  #dropLegacy(key: string, cleanupDir: boolean): void {
-    const slot = this.#legacy.get(key);
-    if (slot === undefined) return;
+  #dropLegacy(key: string, slot: LegacyGeneration, cleanupDir: boolean): void {
+    if (this.#closing || this.#legacy.get(key) !== slot) {
+      return;
+    }
     this.#clearLegacySlot(key, slot, cleanupDir);
     this.#writeGenerationsFile();
     this.#notify();
@@ -736,8 +851,10 @@ export class LocalDaemon {
       socketPath?: string,
       isLegacySingleRoot = false,
     ): void => {
-      const resolvedRoot = resolve(rootDir);
-      if (byRoot.has(resolvedRoot)) return;
+      const resolvedRoot = resolvePath(rootDir);
+      if (byRoot.has(resolvedRoot)) {
+        return;
+      }
       byRoot.set(resolvedRoot, {
         fingerprint,
         root: resolvedRoot,
@@ -751,17 +868,25 @@ export class LocalDaemon {
     const file = this.#readGenerationsFile();
     if (file !== null) {
       for (const rec of Object.values(file.generations)) {
-        if (typeof rec.root === "string" && typeof rec.fingerprint === "string")
+        if (
+          typeof rec.root === "string" &&
+          typeof rec.fingerprint === "string"
+        ) {
           add(rec.fingerprint, rec.root, rec.socket, false);
+        }
       }
     }
     // 3. Scan `<baseRoot>/gen-*` directories (handles crash before index flush).
     if (existsSync(this.baseRoot)) {
       try {
         for (const name of readdirSync(this.baseRoot)) {
-          if (!name.startsWith("gen-")) continue;
+          if (!name.startsWith("gen-")) {
+            continue;
+          }
           const fp = name.slice("gen-".length);
-          if (!fp) continue;
+          if (!fp) {
+            continue;
+          }
           add(fp, join(this.baseRoot, name), undefined, false);
         }
       } catch {
@@ -778,7 +903,9 @@ export class LocalDaemon {
 
   #readGenerationsFile(): GenerationsFile | null {
     const filePath = join(this.baseRoot, GENERATIONS_FILE);
-    if (!existsSync(filePath)) return null;
+    if (!existsSync(filePath)) {
+      return null;
+    }
     try {
       const parsed = JSON.parse(
         readFileSync(filePath, "utf8"),
@@ -808,7 +935,9 @@ export class LocalDaemon {
       };
     }
     for (const slot of this.#legacy.values()) {
-      if (slot.isLegacySingleRoot) continue;
+      if (slot.isLegacySingleRoot) {
+        continue;
+      }
       generations[slot.fingerprint] = {
         fingerprint: slot.fingerprint,
         root: slot.root,
@@ -836,6 +965,9 @@ export class LocalDaemon {
   }
 
   #removeStaleDir(dir: string, attemptsLeft = 10): void {
+    if (this.#closing || this.#hasLegacyRoot(dir)) {
+      return;
+    }
     try {
       rmSync(dir, { recursive: true, force: true });
     } catch {
@@ -850,6 +982,9 @@ export class LocalDaemon {
   }
 
   #notify(): void {
-    for (const listener of [...this.#listeners]) listener();
+    const listeners = [...this.#listeners];
+    for (const listener of listeners) {
+      listener();
+    }
   }
 }

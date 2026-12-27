@@ -20,6 +20,10 @@ function Fixture(props: {
   const sent = signal<string[]>([]);
   const created = signal("");
   const opened = signal("");
+  async function openCreated(agent: Parameters<typeof openAgentChat>[1]) {
+    const id = await openAgentChat(host, agent);
+    opened.set(id ?? "");
+  }
   host.state.update((state) => ({
     ...state,
     status: "open",
@@ -49,12 +53,16 @@ function Fixture(props: {
   host.call = (async (target: string, action: string, args: unknown) => {
     sent.set([...sent(), `${target}.${action} ${JSON.stringify(args)}`]);
     if (target === "agents" && action === "create") {
-      if (props.fail) throw new Error("name taken");
+      if (props.fail) {
+        throw new Error("name taken");
+      }
       created.set("new-agent");
       return { agent: { id: "new-agent", homeProjectId: "home-new-agent" } };
     }
     if (target === "conversations" && action === "create") {
-      if (props.chatFail) throw new Error("no such project");
+      if (props.chatFail) {
+        throw new Error("no such project");
+      }
       return { conversation: { id: "new-conversation" } };
     }
     return {};
@@ -70,9 +78,7 @@ function Fixture(props: {
           phone={props.phone}
           initialId={props.initial}
           onClose={noop}
-          onCreated={(agent) =>
-            void openAgentChat(host, agent).then((id) => opened.set(id ?? ""))
-          }
+          onCreated={(agent) => void openCreated(agent)}
         />
         <NotificationHost />
       </View>
@@ -90,7 +96,7 @@ void Promise.all([
   mount(() => (
     <Fixture
       phone={phone === "1"}
-      initial={initial || undefined}
+      initial={(initial ?? "") || undefined}
       models={models !== "0"}
       fail={create === "fail"}
       chatFail={chat === "fail"}

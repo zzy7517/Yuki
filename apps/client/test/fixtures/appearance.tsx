@@ -1,6 +1,7 @@
+import { Fonts } from "../../src/ui";
 import { colorScheme, mount, Storage, Text, View } from "nsh";
 import { createAppearancePreferences } from "../../src/app/appearance-preferences";
-import { Fonts } from "../../src/components/theme";
+
 import { NotificationHost } from "../../src/components/notifications";
 import { Appearance } from "../../src/pages/settings/appearance";
 import { createHost, Host } from "../../src/services/host";

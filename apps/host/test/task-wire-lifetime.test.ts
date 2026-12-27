@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { registerBrowserOps } from "../src/pipe/browser-ops";
-import { createWire } from "../src/pipe/wire-service";
+import { createWire } from "@yuki/host-core/pipe/wire-service";
 import { registryOf, World } from "./world";
 
 it("releases task actions and subscriptions once, including partial browser registration", async () => {

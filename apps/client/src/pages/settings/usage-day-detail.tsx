@@ -2,20 +2,28 @@
  * Inline single-day drilldown drawer (`UsageDayDetailDrawer`) with Lody-style `RankedBars`.
  * Anchored beneath the active hourly matrix or calendar heatmap with a directional caret.
  */
-import { View } from "nsh";
-import { colors, focusRing, grow, Label, row } from "../../components";
+import type { UsageSummaryMetrics } from "../../usage/model";
+import { View, type JSX } from "nsh";
+
 import { AgentFace } from "../../components/agent-face";
-import { hoverFade } from "../../components/motion";
+
+import { formatLocale, uiText } from "../../i18n";
 import {
+  Button,
+  Caption,
+  colors,
+  focusRing,
+  grow,
+  Label,
+  row,
+  hoverFade,
   avatar,
   border,
   control,
   radius,
   space,
   weight,
-} from "../../components/tokens";
-import { formatLocale, uiText } from "../../i18n";
-import { Button, Caption } from "../../ui";
+} from "../../ui";
 import {
   formatCost,
   tokens,
@@ -28,6 +36,7 @@ import {
   buildTokenMix,
   formatMetricValue,
   weekdayLabel,
+  type TokenMixSlice,
 } from "./usage-visuals";
 
 const detailSummaryWidth = 208;
@@ -52,23 +61,25 @@ interface RankedBarRow {
 function RankedBars(props: {
   rows: readonly RankedBarRow[];
   metric: UsageMetricKey;
-}) {
+}): JSX.Element {
   const c = colors();
   const locale = () => formatLocale();
-  const visible = () => props.rows.slice(0, dayDetailRowLimit);
-  const restRows = () => props.rows.slice(dayDetailRowLimit);
-  const restTotal = () =>
+  const visible = (): RankedBarRow[] => props.rows.slice(0, dayDetailRowLimit);
+  const restRows = (): RankedBarRow[] => props.rows.slice(dayDetailRowLimit);
+  const restTotal = (): number =>
     restRows().reduce((sum, r) => sum + Math.max(0, r.barValue), 0);
-  const maxVal = () =>
+  const maxVal = (): number =>
     visible().reduce((peak, r) => Math.max(peak, r.barValue), 0);
 
   return (
     <View style={{ gap: space[4] }}>
       <Each of={visible()} key={(r) => r.id}>
         {(item) => {
-          const pct = () => {
+          const pct = (): number => {
             const peak = maxVal();
-            if (peak <= 0 || item().barValue <= 0) return 0;
+            if (peak <= 0 || item().barValue <= 0) {
+              return 0;
+            }
             return Math.max(4, Math.round((item().barValue / peak) * 100));
           };
           return (
@@ -165,29 +176,34 @@ export function UsageDayDetailDrawer(props: {
   onToggleModel: (provider: string, model: string) => void;
   onToggleAgent: (agentId: string | null) => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const locale = () => formatLocale();
-  const wide = () => props.width >= detailGridBreakpoint;
-  const twoCols = () => props.width >= twoColsBreakpoint;
-  const clampedCaretPct = () =>
+  const wide = (): boolean => props.width >= detailGridBreakpoint;
+  const twoCols = (): boolean => props.width >= twoColsBreakpoint;
+  const clampedCaretPct = (): number =>
     Math.round(Math.min(94, Math.max(6, props.caretRatio * 100)));
 
-  const summary = () => props.detail.summary;
-  const hasUsage = () => summary().requests > 0;
-  const mix = () => buildTokenMix(summary(), props.includeCacheReads, c());
+  const summary = (): UsageSummaryMetrics => props.detail.summary;
+  const hasUsage = (): boolean => summary().requests > 0;
+  const mix = (): TokenMixSlice[] =>
+    buildTokenMix(summary(), props.includeCacheReads, c());
 
-  const headlineValue = () => {
+  const headlineValue = (): string => {
     const s = summary();
-    if (!hasUsage()) return "—";
+    if (!hasUsage()) {
+      return "—";
+    }
     return props.metric === "cost"
       ? formatCost(s.cost, s.unpriced, locale())
       : tokens(s.displayTokens);
   };
 
-  const secondaryLine = () => {
+  const secondaryLine = (): string => {
     const s = summary();
-    if (!hasUsage()) return uiText("usageDayNoActivity");
+    if (!hasUsage()) {
+      return uiText("usageDayNoActivity");
+    }
     const alt =
       props.metric === "cost"
         ? `${tokens(s.displayTokens)} ${uiText("usageTokensMetric")}`
@@ -208,7 +224,9 @@ export function UsageDayDetailDrawer(props: {
           locale(),
           m.unpriced,
         ),
-        onPress: () => props.onToggleModel(m.provider, m.model),
+        onPress: () => {
+          props.onToggleModel(m.provider, m.model);
+        },
       };
     });
 
@@ -226,7 +244,9 @@ export function UsageDayDetailDrawer(props: {
           a.unpriced,
         ),
         agentId: a.agentId,
-        onPress: () => props.onToggleAgent(a.agentId),
+        onPress: () => {
+          props.onToggleAgent(a.agentId);
+        },
       };
     });
 

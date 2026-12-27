@@ -4,7 +4,7 @@ import {
   type WorkspaceDiffView,
   type PluginActionContext,
 } from "@yuki/client-contracts";
-import { type Args, Refusal } from "../wire";
+import { type Args, Refusal } from "@yuki/host-core/wire";
 import type { PluginWorkspaceService, PluginWorkspaceSnapshot } from "./types";
 
 export function diffReportQuery<Report>(store: {
@@ -16,14 +16,19 @@ export function diffReportQuery<Report>(store: {
   ): Report | null;
   latestReport(taskId: string, directoryId?: string): Report | null;
 }) {
-  return (args: Args) => {
+  return (args: Args): { report: Report | null } => {
     const taskId = args.string("taskId");
     const directoryId = args.optionalString("directoryId");
     const baseRef = args.optionalString("baseRef");
     const headSha = args.optionalString("headSha");
     // A miss for a complete revision must not show an unrelated, newer report.
     const report =
-      directoryId && baseRef && headSha
+      directoryId !== undefined &&
+      directoryId !== "" &&
+      baseRef !== undefined &&
+      baseRef !== "" &&
+      headSha !== undefined &&
+      headSha !== ""
         ? store.findReport(taskId, directoryId, baseRef, headSha)
         : store.latestReport(taskId, directoryId);
     return { report };
@@ -43,11 +48,13 @@ export async function readReportSnapshot(
   workspace: PluginWorkspaceService,
   target: DiffTarget,
   path?: string,
+  signal?: AbortSignal,
 ): Promise<{
   snapshot: PluginWorkspaceSnapshot;
   diffs?: readonly WorkspaceDiffView[];
 }> {
   const snapshot = await workspace.readSnapshot(target);
+  signal?.throwIfAborted();
   const { changes, headSha, committedSnapshot } = snapshot;
   const range = parseComparisonSnapshot(committedSnapshot);
   if (range) {
@@ -67,6 +74,7 @@ export async function readReportSnapshot(
     const batch = await snapshot.readDiffs(
       changes.slice(at, at + MAX_REVIEW_FILES),
     );
+    signal?.throwIfAborted();
     for (const diff of batch) {
       // Two different files may produce the same binary or clipped preview.
       if (diff.binary || diff.truncated) {
@@ -102,14 +110,14 @@ export function diffAction(
   command: "/review",
 ) {
   const taskId = workspace.resolveTaskId(context);
-  if (!taskId) {
+  if (taskId === undefined || taskId === "") {
     throw new Refusal(
       "task_required",
       `Open a task or task workspace before running ${command}.`,
     );
   }
   const { directoryId, committed, args = "" } = context;
-  const path = args.replace(/(?:^|\s)--force(?=\s|$)/gu, "");
+  const path = args.replaceAll(/(?:^|\s)--force(?=\s|$)/gu, "");
   return {
     target: {
       taskId,

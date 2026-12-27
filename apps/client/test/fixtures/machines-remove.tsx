@@ -1,3 +1,5 @@
+import { scriptedCall } from "./scripted-call";
+import { type Layout, Button } from "../../src/ui";
 import type {
   AgentView,
   ConversationSummary,
@@ -6,10 +8,10 @@ import type {
   ProjectView,
   ProvidersView,
 } from "@yuki/client-contracts";
-import type { Layout } from "../../src/components";
+
 import { mount, UrlScheme, View, windowSize } from "nsh";
 import { Workspace } from "../../src/app/workspace";
-import { Button } from "../../src/components";
+
 import { Settings } from "../../src/pages/settings/settings";
 import { createHost, Host } from "../../src/services/host";
 
@@ -250,8 +252,14 @@ function Fixture() {
     publishAll();
   };
 
-  host.call = async <T,>(target: string, action: string, args?: unknown) => {
-    if (target !== "machines") return {} as T;
+  async function replyToHost(
+    target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<unknown> {
+    if (target !== "machines") {
+      return {};
+    }
     const given = args as { machineId: string };
     calls.push({ action, machineId: given.machineId });
     if (action === "removePreview") {
@@ -293,7 +301,7 @@ function Fixture() {
         activeRuns: 1,
         activeReplies: 2,
       };
-      return preview as T;
+      return preview;
     }
     if (action === "remove") {
       applyRemove(given.machineId);
@@ -302,17 +310,17 @@ function Fixture() {
         removedAgents: [codyAgent.id, pinnedCodexAgent.id],
         removedProjects: [remoteProject.id],
         removedConversations: [remoteConv.id, archivedRemoteConv.id],
-      } as T;
+      };
     }
-    return {} as T;
-  };
+    return {};
+  }
+  host.call = scriptedCall(replyToHost);
 
   const width = windowSize().width;
   const layout = (): Layout =>
     width < 600 ? "phone" : width < 1200 ? "tablet" : "desktop";
-  const mode = UrlScheme.url()?.includes("workspace")
-    ? "workspace"
-    : "settings";
+  const mode =
+    UrlScheme.url()?.includes("workspace") === true ? "workspace" : "settings";
   const noop = () => {};
 
   if (mode === "workspace") {
@@ -321,7 +329,9 @@ function Fixture() {
         <View style={{ flex: 1 }}>
           <Button
             label="Simulate machine removed"
-            onPress={() => applyRemove("m-gpu")}
+            onPress={() => {
+              applyRemove("m-gpu");
+            }}
           />
           <Workspace
             layout={layout()}

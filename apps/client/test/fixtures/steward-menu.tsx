@@ -1,3 +1,5 @@
+import { Button, Palette } from "../../src/ui";
+import { expectPresent } from "../../../../test/expect-present";
 import type {
   ConversationSummary,
   MemberView,
@@ -12,7 +14,7 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { Button, Palette, palette } from "../../src/components";
+import { palette } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
@@ -60,7 +62,9 @@ function Fixture(props: {
   const steward = signal<string | null>(props.initialSteward);
   const calls = signal<string[]>([]);
   const projectId = props.agentHome ? "home-ada" : "project";
-  const activeMembers: MemberView[] = props.agentHome ? [members[0]!] : members;
+  const activeMembers: MemberView[] = props.agentHome
+    ? [expectPresent(members[0])]
+    : members;
 
   const summary = (): ConversationSummary => ({
     id: "group",
@@ -177,7 +181,9 @@ function Fixture(props: {
   host.call = async <T,>(target: string, action: string, payload?: unknown) => {
     calls.update((list) => [...list, `${target}.${action}`]);
     if (target === "conversations" && action === "setSteward") {
-      if (props.failSteward) throw new Error("Failed to set steward");
+      if (props.failSteward) {
+        throw new Error("Failed to set steward");
+      }
       const next = (payload as { agentId: string | null }).agentId;
       steward.set(next);
       syncConversation();
@@ -219,7 +225,9 @@ function Fixture(props: {
 async function main() {
   const url = UrlScheme.url();
   const params = new URLSearchParams(
-    url && url.includes("?") ? url.slice(url.indexOf("?")) : "",
+    url !== null && url !== "" && url.includes("?")
+      ? url.slice(url.indexOf("?"))
+      : "",
   );
   const rawSteward =
     params.get("steward") ?? (await Storage.getItem("steward"));

@@ -1,3 +1,4 @@
+import { Mirror } from "../src/ssh/session-mirror";
 /*
  * Phase 1 & Phase 2 end-to-end resilience tests:
  * - Local detached SessionBroker (build: "host", including `pi`) surviving host restart
@@ -8,6 +9,7 @@
  * - `Mirror.resync()` recovering cleanly from `session.gap`
  * - `TaskRunner.recover()` handling remote `starting` runs without leaving them stranded
  */
+import { expectPresent } from "../../../test/expect-present";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import {
   chmodSync,
@@ -37,8 +39,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { startHost, type Host } from "../src/host";
 import { SqliteMcpIdempotency } from "../src/mcp/idempotency";
-import { McpBridge, Mirror } from "../src/ssh/runtimes";
-import { Store } from "../src/store";
+import { McpBridge } from "../src/ssh/mcp-bridge";
+import { Store, sqlText, sqlNullableText } from "@yuki/host-core/store";
 import { connect, section, until } from "./client";
 import { longTurns, pieces, runIs, runOf } from "./ssh-agents-helpers";
 
@@ -73,14 +75,12 @@ function alive(pid: number): boolean {
 async function openClient(host: Host) {
   const client = connect(`ws://127.0.0.1:${host.port}/ws`);
   await client.greeted;
-  cleanups.push(() => client.close());
+  cleanups.push(() => {
+    client.close();
+  });
   return {
     client,
-    call: <T>(
-      target: string,
-      action: string,
-      args: Record<string, unknown> = {},
-    ) => client.wire.call<T>(target, action, args),
+    call: client.call,
     follow: async (target: string) => {
       client.wire.subscribe(target);
       await until(
@@ -128,7 +128,9 @@ describe("Phase 1 & Phase 2 agent resilience", { timeout: 120_000 }, () => {
     });
 
     // Trigger broker spawn and verify `build: "host"` keeps Pi alongside scripted runtime.
-    const brokerProgram = await host1.localDaemon!.ensureConnected();
+    const brokerProgram = await expectPresent(
+      host1.localDaemon,
+    ).ensureConnected();
     expect(brokerProgram.hello.runtimes).toContain("pi");
     expect(brokerProgram.hello.runtimes).toContain("scripted");
     const brokerPid = brokerProgram.hello.pid;
@@ -162,20 +164,24 @@ describe("Phase 1 & Phase 2 agent resilience", { timeout: 120_000 }, () => {
         },
       ],
     });
-    const task = madeTask.tasks[0]!;
+    const task = expectPresent(madeTask.tasks[0]);
     await until(
       () =>
-        host1.store.value<string>(
+        host1.store.readValue(
+          sqlNullableText,
           "SELECT session_id FROM task_run WHERE task_id = ?",
           task.id,
         ) != null,
       "local task session",
       20_000,
     );
-    const taskSessionId = host1.store.value<string>(
-      "SELECT session_id FROM task_run WHERE task_id = ?",
-      task.id,
-    )!;
+    const taskSessionId = expectPresent(
+      host1.store.readValue(
+        sqlNullableText,
+        "SELECT session_id FROM task_run WHERE task_id = ?",
+        task.id,
+      ),
+    );
     await c1.follow(`sessions.${taskSessionId}`);
     await until(
       () => pieces(c1 as never, taskSessionId).length >= 2,
@@ -206,14 +212,15 @@ describe("Phase 1 & Phase 2 agent resilience", { timeout: 120_000 }, () => {
       "ordinary chat reply working",
       20_000,
     );
-    const chatReplyId = String(
+    const chatReplyId = expectPresent(
       c1
         .timeline(chat.id)
-        .find((row) => row.author === "agent" && row.status === "working")!.id,
-    );
+        .find((row) => row.author === "agent" && row.status === "working"),
+    ).id;
     await until(
       () =>
-        host1.store.value<string>(
+        host1.store.readValue(
+          sqlNullableText,
           "SELECT s.native_id FROM participant p JOIN session s ON s.id = p.session_id WHERE p.conversation_id = ? AND p.agent_id = ?",
           chat.id,
           chatAgent.id,
@@ -221,11 +228,14 @@ describe("Phase 1 & Phase 2 agent resilience", { timeout: 120_000 }, () => {
       "chat session native_id persisted",
       15_000,
     );
-    const chatSessionId = host1.store.value<string>(
-      "SELECT p.session_id FROM participant p WHERE p.conversation_id = ? AND p.agent_id = ?",
-      chat.id,
-      chatAgent.id,
-    )!;
+    const chatSessionId = expectPresent(
+      host1.store.readValue(
+        sqlNullableText,
+        "SELECT p.session_id FROM participant p WHERE p.conversation_id = ? AND p.agent_id = ?",
+        chat.id,
+        chatAgent.id,
+      ),
+    );
     await c1.follow(`sessions.${chatSessionId}`);
     await until(
       () => pieces(c1 as never, chatSessionId).length >= 1,
@@ -266,7 +276,8 @@ describe("Phase 1 & Phase 2 agent resilience", { timeout: 120_000 }, () => {
     });
     await until(
       () =>
-        host2.store.value<string>(
+        host2.store.readValue(
+          sqlText,
           "SELECT status FROM task WHERE id = ?",
           task.id,
         ) === "in_review",
@@ -291,17 +302,21 @@ describe("Phase 1 & Phase 2 agent resilience", { timeout: 120_000 }, () => {
       "ordinary chat reply completes after restart",
       25_000,
     );
-    const settledChat = c2
-      .timeline(chat.id)
-      .find((row) => row.id === chatReplyId)!;
+    const settledChat = expectPresent(
+      c2.timeline(chat.id).find((row) => row.id === chatReplyId),
+    );
     expect(String(settledChat.text)).toContain("piece 25/25");
   });
 
   it("deduplicates replayed MCP tools/call via SqliteMcpIdempotency across bridge restarts", async () => {
     const dir = mkdtempSync(join(tmpdir(), "yuki-mcp-idem-"));
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    cleanups.push(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
     const db = openDatabase(join(dir, "yuki.sqlite"));
-    cleanups.push(() => db.close());
+    cleanups.push(() => {
+      db.close();
+    });
     applyMigrations(db, loadMigrations(join(here, "..", "src", "migrations")));
     const store = new Store(db);
     const idem1 = new SqliteMcpIdempotency(store);
@@ -321,7 +336,9 @@ describe("Phase 1 & Phase 2 agent resilience", { timeout: 120_000 }, () => {
 
     const sent1: string[] = [];
     const bridge1 = new McpBridge(() => undefined, fakeFetch, idem1);
-    bridge1.out = (_method, params) => sent1.push(String(params.data));
+    bridge1.out = (_method, params) => {
+      sent1.push(String(params.data));
+    };
     bridge1.register("b-1", { url: "http://127.0.0.1:9/mcp", headers: {} });
     const callPayload = JSON.stringify({
       jsonrpc: "2.0",
@@ -338,7 +355,9 @@ describe("Phase 1 & Phase 2 agent resilience", { timeout: 120_000 }, () => {
     const idem2 = new SqliteMcpIdempotency(store);
     const sent2: string[] = [];
     const bridge2 = new McpBridge(() => undefined, fakeFetch, idem2);
-    bridge2.out = (_method, params) => sent2.push(String(params.data));
+    bridge2.out = (_method, params) => {
+      sent2.push(String(params.data));
+    };
     bridge2.register("b-1", { url: "http://127.0.0.1:9/mcp", headers: {} });
     await bridge2.fromRemote("b-1", callPayload);
     expect(fetchCount).toBe(1);
@@ -348,10 +367,15 @@ describe("Phase 1 & Phase 2 agent resilience", { timeout: 120_000 }, () => {
   it("resyncs Mirror seamlessly across a session.gap without dropping existing observers", async () => {
     const mirror = new Mirror("s-gap", 0);
     const seen: number[] = [];
-    const off = mirror.kernel.rawEvents((event) => seen.push(event.seq), {
-      sessionId: "s-gap",
-      afterSeq: -1,
-    });
+    const off = mirror.kernel.rawEvents(
+      (event) => {
+        seen.push(event.seq);
+      },
+      {
+        sessionId: "s-gap",
+        afterSeq: -1,
+      },
+    );
     cleanups.push(off);
     const makeFrame = (seq: number): RawEvent =>
       ({
@@ -366,7 +390,7 @@ describe("Phase 1 & Phase 2 agent resilience", { timeout: 120_000 }, () => {
     expect(mirror.apply(makeFrame(0))).toBe(true);
     expect(mirror.apply(makeFrame(1))).toBe(true);
     expect(mirror.apply(makeFrame(2))).toBe(true);
-    expect(() => mirror.apply(makeFrame(10))).toThrow(/after seq 2/);
+    expect(() => mirror.apply(makeFrame(10))).toThrow(/after seq 2/u);
 
     // Resync at earliestSeq=10 and continue streaming on the same mirror and observer.
     mirror.resync(10);
@@ -381,7 +405,9 @@ describe("Phase 1 & Phase 2 agent resilience", { timeout: 120_000 }, () => {
     "terminates a detached POSIX process group via guardProcessGroup when parent receives SIGKILL",
     async () => {
       const dir = mkdtempSync(join(tmpdir(), "yuki-guard-"));
-      cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+      cleanups.push(() => {
+        rmSync(dir, { recursive: true, force: true });
+      });
       const pidFile = join(dir, "child.pid");
       // Parent spawns a detached sleep child, guards it, records child pid, then waits to be SIGKILLed.
       const parentScript = `
@@ -433,7 +459,7 @@ describe("Phase 1 & Phase 2 agent resilience", { timeout: 120_000 }, () => {
       await until(
         () => !alive(childPid),
         "guardian to kill orphaned child",
-        8_000,
+        8000,
       );
       expect(alive(childPid)).toBe(false);
     },
@@ -441,7 +467,9 @@ describe("Phase 1 & Phase 2 agent resilience", { timeout: 120_000 }, () => {
 
   it("auto-restarts a crashed host in supervisor.mjs with exponential backoff and trips circuit breaker after crash limit", async () => {
     const dir = mkdtempSync(join(tmpdir(), "yuki-sup-crash-"));
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    cleanups.push(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
     const dataDir = join(dir, "data");
     const countFile = join(dir, "starts.txt");
     const fakePnpm = join(dir, "fake-pnpm.mjs");
@@ -471,17 +499,25 @@ process.exit(1);
       },
     );
     cleanups.push(() => {
-      if (sup.exitCode === null && sup.signalCode === null) sup.kill("SIGKILL");
+      if (sup.exitCode === null && sup.signalCode === null) {
+        sup.kill("SIGKILL");
+      }
     });
     let out = "";
-    sup.stdout?.on("data", (chunk: Buffer) => (out += chunk.toString("utf8")));
-    sup.stderr?.on("data", (chunk: Buffer) => (out += chunk.toString("utf8")));
+    sup.stdout?.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+    });
+    sup.stderr?.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+    });
     const exited = await new Promise<{
       code: number | null;
       signal: NodeJS.Signals | null;
-    }>((resolve) =>
-      sup.once("exit", (code, signal) => resolve({ code, signal })),
-    );
+    }>((resolve) => {
+      sup.once("exit", (code, signal) => {
+        resolve({ code, signal });
+      });
+    });
 
     expect(exited.code).toBe(1);
     const starts = readFileSync(countFile, "utf8").trim().split("\n");
@@ -493,7 +529,9 @@ process.exit(1);
 
   it("fails a stranded remote starting run without nativeId during TaskRunner.recover()", async () => {
     const dir = mkdtempSync(join(tmpdir(), "yuki-starting-recover-"));
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    cleanups.push(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
     const dataDir = join(dir, "data");
     const host1 = await startHost({
       dataDir,
@@ -575,10 +613,12 @@ process.exit(1);
       rmSync(dir, { recursive: true, force: true });
     });
 
-    const gen1Program = await host1.localDaemon!.ensureConnected();
+    const gen1Program = await expectPresent(
+      host1.localDaemon,
+    ).ensureConnected();
     expect(gen1Program.hello.sha256).toBe("gen-v1");
     const gen1Pid = gen1Program.hello.pid;
-    const gen1Root = host1.localDaemon!.root;
+    const gen1Root = expectPresent(host1.localDaemon).root;
     expect(alive(gen1Pid)).toBe(true);
 
     const c1 = await openClient(host1);
@@ -614,20 +654,24 @@ process.exit(1);
         },
       ],
     });
-    const task1 = made1.tasks[0]!;
+    const task1 = expectPresent(made1.tasks[0]);
     await until(
       () =>
-        host1.store.value<string>(
+        host1.store.readValue(
+          sqlNullableText,
           "SELECT session_id FROM task_run WHERE task_id = ?",
           task1.id,
         ) != null,
       "task1 session opened",
       20_000,
     );
-    const task1SessionId = host1.store.value<string>(
-      "SELECT session_id FROM task_run WHERE task_id = ?",
-      task1.id,
-    )!;
+    const task1SessionId = expectPresent(
+      host1.store.readValue(
+        sqlNullableText,
+        "SELECT session_id FROM task_run WHERE task_id = ?",
+        task1.id,
+      ),
+    );
     await c1.follow(`sessions.${task1SessionId}`);
     await until(
       () => pieces(c1 as never, task1SessionId).length >= 2,
@@ -655,14 +699,15 @@ process.exit(1);
       "chat1 reply working",
       20_000,
     );
-    const chat1ReplyId = String(
+    const chat1ReplyId = expectPresent(
       c1
         .timeline(chat1.id)
-        .find((row) => row.author === "agent" && row.status === "working")!.id,
-    );
+        .find((row) => row.author === "agent" && row.status === "working"),
+    ).id;
     await until(
       () =>
-        host1.store.value<string>(
+        host1.store.readValue(
+          sqlNullableText,
           "SELECT s.native_id FROM participant p JOIN session s ON s.id = p.session_id WHERE p.conversation_id = ? AND p.agent_id = ?",
           chat1.id,
           chatter.id,
@@ -670,11 +715,14 @@ process.exit(1);
       "chat1 native_id persisted",
       15_000,
     );
-    const chat1SessionId = host1.store.value<string>(
-      "SELECT p.session_id FROM participant p WHERE p.conversation_id = ? AND p.agent_id = ?",
-      chat1.id,
-      chatter.id,
-    )!;
+    const chat1SessionId = expectPresent(
+      host1.store.readValue(
+        sqlNullableText,
+        "SELECT p.session_id FROM participant p WHERE p.conversation_id = ? AND p.agent_id = ?",
+        chat1.id,
+        chatter.id,
+      ),
+    );
     await c1.follow(`sessions.${chat1SessionId}`);
     await until(
       () => pieces(c1 as never, chat1SessionId).length >= 1,
@@ -724,14 +772,17 @@ process.exit(1);
         },
       ],
     });
-    const task2 = made2.tasks[0]!;
+    const task2 = expectPresent(made2.tasks[0]);
     await until(
       () => host2.localDaemon?.currentConnected === true,
       "gen-v2 broker spawned lazily for task2",
       20_000,
     );
-    const gen2Pid = host2.localDaemon!.program!.hello.pid;
-    expect(host2.localDaemon!.program!.hello.sha256).toBe("gen-v2");
+    const gen2Pid = expectPresent(expectPresent(host2.localDaemon).program)
+      .hello.pid;
+    expect(
+      expectPresent(expectPresent(host2.localDaemon).program).hello.sha256,
+    ).toBe("gen-v2");
     expect(gen2Pid).not.toBe(gen1Pid);
     expect(alive(gen2Pid)).toBe(true);
 

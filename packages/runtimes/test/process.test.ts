@@ -83,7 +83,7 @@ describe("spawnBoundedProcess and runBoundedProcess", () => {
       process.execPath,
       [
         "-e",
-        "process.stdin.on('data', (d) => process.stdout.write(d.toString().toUpperCase())); process.stderr.write('noise\\n'.repeat(100) + 'TAIL_ERR');",
+        String.raw`process.stdin.on('data', (d) => process.stdout.write(d.toString().toUpperCase())); process.stderr.write('noise\n'.repeat(100) + 'TAIL_ERR');`,
       ],
       {
         input: "hello",
@@ -106,6 +106,17 @@ describe("spawnBoundedProcess and runBoundedProcess", () => {
     expect(missing.missing).toBe(true);
     expect(missing.errorCode).toBe("ENOENT");
     expect(missing.code).toBeNull();
+  });
+
+  it("limits probes requiring complete stderr while preserving bounded trailing diagnostics", async () => {
+    const result = await runBoundedProcess(
+      process.execPath,
+      ["-e", "process.stderr.write('x'.repeat(2048) + 'tail')"],
+      { maxStderr: 80, killOnMaxStderr: true, limitMs: 5000 },
+    );
+    expect(result.tooMuch).toBe(true);
+    expect(result.stderrBytes.length).toBeLessThanOrEqual(80);
+    expect(result.stderr.endsWith("tail")).toBe(true);
   });
 
   it("supports killOnMaxStdout=false for streaming handles while still flagging tooMuch()", async () => {
@@ -135,12 +146,14 @@ describe("spawnBoundedProcess and runBoundedProcess", () => {
       {
         limitMs: 120,
         settleOnTimeout: true,
-        stop: (child) => stopProcessSession(child),
+        stop: (child) => {
+          stopProcessSession(child);
+        },
       },
     );
     expect(res.timedOut).toBe(true);
     expect(res.code).toBeNull();
     expect(res.signal).toBe("SIGKILL");
-    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(Date.now() - started).toBeLessThan(5000);
   });
 });

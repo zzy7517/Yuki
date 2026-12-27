@@ -4,7 +4,7 @@ import type {
   ProjectView,
 } from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
-import { Button } from "../../src/components";
+
 import { NotificationHost } from "../../src/components/notifications";
 import { ProjectDetail } from "../../src/pages/projects/project-detail";
 import { createHost, Host } from "../../src/services/host";
@@ -94,7 +94,7 @@ function Fixture() {
       ? [agent("sam-01", "Sam", "m-home"), agent("sam-02", "Sam", "m-home")]
       : []),
   ]);
-  const sync = () =>
+  const sync = () => {
     host.state.update((state) => ({
       ...state,
       status: "open",
@@ -112,6 +112,7 @@ function Fixture() {
         tasks: section([]),
       },
     }));
+  };
   sync();
   host.everConnected.set(true);
   host.call = (async (

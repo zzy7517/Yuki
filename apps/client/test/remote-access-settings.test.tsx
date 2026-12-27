@@ -16,8 +16,12 @@ async function openSettings(options: {
   locale?: "en-US" | "zh-CN";
 }) {
   const params = new URLSearchParams();
-  if (options.initial) params.set("initial", options.initial);
-  if (options.standalone) params.set("standalone", "1");
+  if (options.initial !== undefined && options.initial !== "") {
+    params.set("initial", options.initial);
+  }
+  if (options.standalone === true) {
+    params.set("standalone", "1");
+  }
   const query = params.size ? `?${params.toString()}` : "";
   const app = await open(fixture, {
     platform: "linux",

@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import { test } from "./async-test";
 import { expect, open, type App } from "nsh/test";
 
@@ -15,9 +16,9 @@ function check(app: App, end: number) {
   ];
   let y = -Infinity;
   for (const text of texts.slice(0, end - 1)) {
-    const target = "text:" + text;
+    const target = `text:${text}`;
     expect(app.count(target)).toBe(1);
-    const box = app.layout(target)!;
+    const box = expectPresent(app.layout(target));
     expect(box.y).toBeGreaterThan(y);
     y = box.y;
   }
@@ -34,7 +35,7 @@ for (const mode of ["light", "dark"] as const) {
         colorScheme: mode,
       };
       const app = await open(fixture, options);
-      await app.waitFor("text:" + report);
+      await app.waitFor(`text:${report}`);
       await app.press("label:Ask");
       await app.waitFor("text:Did you test?");
       check(app, 3);
@@ -48,9 +49,9 @@ for (const mode of ["light", "dark"] as const) {
       await app.waitFor("text:Updated.");
       check(app, 8);
       await app.press("label:Switch");
-      expect(app.shows("text:" + report)).toBe(false);
+      expect(app.shows(`text:${report}`)).toBe(false);
       await app.press("label:Switch");
-      await app.waitFor("text:" + report);
+      await app.waitFor(`text:${report}`);
       check(app, 8);
     });
   }
@@ -62,7 +63,7 @@ test("reopening a task restores reports from multiple history pages and the offl
     urlScheme: "yuki://fixture/reopen",
   });
   await app.waitFor("text:Updated.");
-  await app.waitFor("text:" + report);
+  await app.waitFor(`text:${report}`);
   check(app, 8);
   await app.press("label:Save");
   await app.waitFor("label:Saved");
@@ -72,7 +73,7 @@ test("reopening a task restores reports from multiple history pages and the offl
     urlScheme: "yuki://fixture/offline",
     storage: app.storage(),
   });
-  await cached.waitFor("text:" + report);
+  await cached.waitFor(`text:${report}`);
   check(cached, 8);
 });
 
@@ -81,9 +82,9 @@ for (const scenario of ["deferred", "deferred-stale"]) {
     const app = await open(fixture, {
       width: 1200,
       height: 1000,
-      urlScheme: "yuki://fixture/" + scenario,
+      urlScheme: `yuki://fixture/${scenario}`,
     });
-    await app.waitFor("text:" + report);
+    await app.waitFor(`text:${report}`);
     expect(app.shows("text:Process requests: 0")).toBe(true);
     await app.press("label:What this turn did");
     await app.waitFor("text:Process requests: 1");
@@ -95,12 +96,12 @@ for (const scenario of ["deferred", "deferred-stale"]) {
     await app.waitFor("id:step-check");
     await app.press("label:inspect");
     await app.waitFor("text:Configuration verified.");
-    expect(app.count("text:" + report)).toBe(1);
+    expect(app.count(`text:${report}`)).toBe(1);
     expect(app.count("text:Closing.")).toBe(1);
     await app.press("label:What this turn did");
     await app.press("label:What this turn did");
     expect(
-      app.shows("text:Process requests: " + (scenario === "deferred" ? 1 : 2)),
+      app.shows(`text:Process requests: ${scenario === "deferred" ? 1 : 2}`),
     ).toBe(true);
     await app.press("label:Ask");
     await app.press("label:Finish");
@@ -123,8 +124,8 @@ test("an idle task chat exposes its native subagent and its subsequent output", 
       urlScheme: "yuki://fixture/subagents",
     });
     const label = width === 390 ? "Subagents · 1" : "Subagents · 1 · 1 running";
-    await app.waitFor("label:" + label);
-    await app.press("label:" + label);
+    await app.waitFor(`label:${label}`);
+    await app.press(`label:${label}`);
     await app.waitFor("text:Check references");
     expect(app.texts()).toContain("Checking");
     await app.press("label:Finish");
@@ -134,7 +135,7 @@ test("an idle task chat exposes its native subagent and its subsequent output", 
 });
 
 for (const width of [1200, 390]) {
-  for (const runtime of ["pi", "grok", "claude", "codex", "vibe"])
+  for (const runtime of ["pi", "grok", "claude", "codex", "vibe"]) {
     test(`${runtime} notes stay in order inside the shared task log (${width})`, async () => {
       const app = await open(fixture, {
         width,
@@ -155,12 +156,13 @@ for (const width of [1200, 390]) {
       expect([prose.fontSize, prose.lineHeight]).toEqual(
         width === 390 ? [15, 26] : [15, 24],
       );
-      expect(app.layout("text:Checking the configuration.")!.y).toBeLessThan(
-        app.layout("text:The check ran.")!.y,
-      );
+      expect(
+        expectPresent(app.layout("text:Checking the configuration.")).y,
+      ).toBeLessThan(expectPresent(app.layout("text:The check ran.")).y);
       expect(app.shows("label:Note")).toBe(false);
       expect(app.shows("text:Private task detail.")).toBe(false);
     });
+  }
 }
 
 test("a missing Pi answer explains the follow-up in Chinese", async () => {
@@ -186,7 +188,7 @@ test("Grok keeps the final Markdown copyable after a short report, through strea
   });
   const summary = "text:Prepared the prompts.";
   await app.waitFor(summary);
-  expect(app.count("id:reply-answer >> " + summary)).toBe(1);
+  expect(app.count(`id:reply-answer >> ${summary}`)).toBe(1);
   const checkAnswer = (view: App) => {
     expect(view.count("text:Checking references.")).toBe(0);
     expect(view.count(summary)).toBe(1);
@@ -196,8 +198,8 @@ test("Grok keeps the final Markdown copyable after a short report, through strea
     expect(view.count("id:reply-answer")).toBe(1);
     expect(view.count("text:Shared constraints")).toBe(1);
     expect(view.count("text:Check the result.")).toBe(1);
-    expect(view.layout(summary)!.y).toBeLessThan(
-      view.layout("text:Shared constraints")!.y,
+    expect(expectPresent(view.layout(summary)).y).toBeLessThan(
+      expectPresent(view.layout("text:Shared constraints")).y,
     );
     expect(view.texts().join(" ")).not.toContain("Private tool result.");
     expect(view.texts().join(" ")).not.toContain("Internal briefing.");

@@ -3,6 +3,7 @@
  * after changes that are not a new notification, including a run starting, a restart, and two
  * tasks at once.
  */
+import { expectPresent } from "../../../test/expect-present";
 import type {
   BoardTaskDetail,
   ConversationResults,
@@ -16,7 +17,7 @@ import {
   initialWireState,
   type WebSocketLike,
   type WireState,
-} from "@yuki/client-contracts/wire";
+} from "@yuki/client-transport";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -51,14 +52,17 @@ const detail = (world: World, id: string): BoardTaskDetail | undefined =>
 async function page(world: World, id: string): Promise<BoardTaskDetail> {
   world.client.wire.subscribe(`tasks.${id}`);
   await until(() => detail(world, id) !== undefined, `the page of ${id}`);
-  return detail(world, id)!;
+  return expectPresent(detail(world, id));
 }
 
 async function toolsOf(turn: ScriptedTurn) {
   const server = turn.options.mcpServers?.[0];
-  if (server === undefined) throw new Error("the host's tools were not served");
-  if (!("url" in server))
+  if (server === undefined) {
+    throw new Error("the host's tools were not served");
+  }
+  if (!("url" in server)) {
     throw new Error("the host's tools were not served over http");
+  }
   let id = 0;
   const ask = async <T>(method: string, params: Record<string, unknown>) => {
     const response = await fetch(server.url, {
@@ -73,7 +77,9 @@ async function toolsOf(turn: ScriptedTurn) {
       result: T;
       error?: { message: string };
     };
-    if (reply.error !== undefined) throw new Error(reply.error.message);
+    if (reply.error !== undefined) {
+      throw new Error(reply.error.message);
+    }
     return reply.result;
   };
   return {
@@ -109,8 +115,9 @@ function repository(dir: string): void {
 }
 
 function draftTitle(data: unknown): string | undefined {
-  if (typeof data !== "object" || data === null || !("title" in data))
+  if (typeof data !== "object" || data === null || !("title" in data)) {
     return undefined;
+  }
   return typeof data.title === "string" ? data.title : undefined;
 }
 
@@ -124,7 +131,7 @@ async function drafted(
     conversationId,
     text: `Please draft ${title}`,
   });
-  await world.settled(conversationId, replies[0]!.id, "done");
+  await world.settled(conversationId, expectPresent(replies[0]).id, "done");
   await world.follow(`conversations.${conversationId}`);
   const draft = world
     .timeline(conversationId)
@@ -135,7 +142,7 @@ async function drafted(
     "confirmDraft",
     {
       conversationId,
-      messageId: draft!.id,
+      messageId: expectPresent(draft).id,
       edits: { status },
     },
   );
@@ -182,7 +189,7 @@ describe("inbox rows follow the task they open", () => {
         taskId: first.id,
       });
       await world.call("inbox", "markRead", {
-        ids: [created!.id],
+        ids: [expectPresent(created).id],
         unread: false,
       });
       await until(
@@ -221,7 +228,7 @@ describe("inbox rows follow the task they open", () => {
         kind: "created",
         detail: "Created a task",
         unread: false,
-        at: read!.at,
+        at: expectPresent(read).at,
       });
       expect(rowOf(world, second.id)).toMatchObject({
         taskId: secondPage.id,
@@ -270,16 +277,18 @@ describe("inbox rows follow the task they open", () => {
     const turn: Turn = async (scripted) => {
       const tools = await toolsOf(scripted);
       if ((await tools.names()).includes("finish_task")) {
-        if (phase === "fail") throw new Error("the model could not be reached");
+        if (phase === "fail") {
+          throw new Error("the model could not be reached");
+        }
         scripted.say("Working.");
         if (phase === "hold") {
           await Promise.race([
             held,
-            new Promise<void>((resolve) =>
+            new Promise<void>((resolve) => {
               scripted.signal.addEventListener("abort", () => resolve(), {
                 once: true,
-              }),
-            ),
+              });
+            }),
           ]);
         }
         if (phase === "finish") {
@@ -393,8 +402,9 @@ describe("inbox rows follow the task they open", () => {
       const tools = await toolsOf(scripted);
       const names = await tools.names();
       if (names.includes("finish_task")) {
-        if (step === "fail_start")
+        if (step === "fail_start") {
           throw new Error("startup environment exploded");
+        }
         if (step === "first_review") {
           const said = await tools.call("finish_task", {
             summary: "First pass ready.",
@@ -406,11 +416,11 @@ describe("inbox rows follow the task they open", () => {
           scripted.say("Continuing after review.");
           await Promise.race([
             holdContinue,
-            new Promise<void>((resolve) =>
+            new Promise<void>((resolve) => {
               scripted.signal.addEventListener("abort", () => resolve(), {
                 once: true,
-              }),
-            ),
+              });
+            }),
           ]);
           await tools.call("draft_task", {
             title: "Follow-up subtask draft",
@@ -428,11 +438,11 @@ describe("inbox rows follow the task they open", () => {
           scripted.say("Applying your answer.");
           await Promise.race([
             holdContinue,
-            new Promise<void>((resolve) =>
+            new Promise<void>((resolve) => {
               scripted.signal.addEventListener("abort", () => resolve(), {
                 once: true,
-              }),
-            ),
+              });
+            }),
           ]);
           const said = await tools.call("finish_task", {
             summary: "Second pass ready.",
@@ -468,7 +478,11 @@ describe("inbox rows follow the task they open", () => {
         conversationId: conversation.id,
         text: "Create the direct task",
       });
-      await world.settled(conversation.id, replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(replies[0]).id,
+        "done",
+      );
       await world.follow("tasks");
       const directTask = (
         section<{ id: string; title: string }[]>(
@@ -478,12 +492,12 @@ describe("inbox rows follow the task they open", () => {
         ) ?? []
       ).find((one) => one.title === "Direct start task");
       expect(directTask).toBeDefined();
-      const taskPage = await page(world, directTask!.id);
-      const execChatId = taskPage.executionConversationId!;
+      const taskPage = await page(world, expectPresent(directTask).id);
+      const execChatId = expectPresent(taskPage.executionConversationId);
 
       // Wait for first review to land.
       await until(
-        () => openRowOf(world, directTask!.id)?.kind === "review",
+        () => openRowOf(world, expectPresent(directTask).id)?.kind === "review",
         "first review notification",
       );
       expect(openUnread(world)).toBe(1);
@@ -495,8 +509,10 @@ describe("inbox rows follow the task they open", () => {
           text: "Should fail",
           expectedAgentId: otherAgent.id,
         }),
-      ).rejects.toThrow(/recipient changed/i);
-      expect(openRowOf(world, directTask!.id)?.kind).toBe("review");
+      ).rejects.toThrow(/recipient changed/iu);
+      expect(openRowOf(world, expectPresent(directTask).id)?.kind).toBe(
+        "review",
+      );
       expect(openUnread(world)).toBe(1);
 
       // Valid user reply in task chat while in_review queues and resumes: review row leaves open inbox.
@@ -507,8 +523,9 @@ describe("inbox rows follow the task they open", () => {
       });
       await until(
         () =>
-          detail(world, directTask!.id)?.status === "in_progress" &&
-          openRowOf(world, directTask!.id) === undefined,
+          detail(world, expectPresent(directTask).id)?.status ===
+            "in_progress" &&
+          openRowOf(world, expectPresent(directTask).id) === undefined,
         "continued task to run and clear review from inbox",
       );
       expect(openUnread(world)).toBe(0);
@@ -519,12 +536,16 @@ describe("inbox rows follow the task they open", () => {
       releaseContinue();
       await until(
         () =>
-          openRowOf(world, directTask!.id)?.kind === "question" &&
+          openRowOf(world, expectPresent(directTask).id)?.kind === "question" &&
           openItems(world).some((row) => row.kind === "draft"),
         "both new question and separate draft row in inbox",
       );
-      const questionRow = openRowOf(world, directTask!.id)!;
-      const draftRow = openItems(world).find((row) => row.kind === "draft")!;
+      const questionRow = expectPresent(
+        openRowOf(world, expectPresent(directTask).id),
+      );
+      const draftRow = expectPresent(
+        openItems(world).find((row) => row.kind === "draft"),
+      );
       expect(questionRow.unread).toBe(true);
       expect(draftRow.unread).toBe(true);
       expect(draftRow.draft?.title).toBe(draftRow.title);
@@ -536,24 +557,27 @@ describe("inbox rows follow the task they open", () => {
       // Invalid answer (unoffered option) fails and MUST NOT clear the pending question.
       await expect(
         world.call("inbox", "answer", {
-          id: questionRow.messageId!,
+          id: expectPresent(questionRow.messageId),
           response: { kind: "selection", selections: ["invalid-env"] },
         }),
-      ).rejects.toThrow(/not offered/i);
-      expect(openRowOf(world, directTask!.id)?.kind).toBe("question");
+      ).rejects.toThrow(/not offered/iu);
+      expect(openRowOf(world, expectPresent(directTask).id)?.kind).toBe(
+        "question",
+      );
       expect(openUnread(world)).toBe(2);
 
       // Valid answer settles question and resumes task: task row leaves inbox, while separate draft STAYS open.
       resetHold();
       step = "hold_then_second_review";
       await world.call("inbox", "answer", {
-        id: questionRow.messageId!,
+        id: expectPresent(questionRow.messageId),
         response: { kind: "selection", selections: ["staging"] },
       });
       await until(
         () =>
-          detail(world, directTask!.id)?.status === "in_progress" &&
-          openRowOf(world, directTask!.id) === undefined,
+          detail(world, expectPresent(directTask).id)?.status ===
+            "in_progress" &&
+          openRowOf(world, expectPresent(directTask).id) === undefined,
         "answered question to clear while task resumes",
       );
       expect(openItems(world).map((row) => row.id)).toEqual([draftRow.id]);
@@ -562,10 +586,10 @@ describe("inbox rows follow the task they open", () => {
       // Release continued run -> finishes again -> new unread review appears alongside the draft.
       releaseContinue();
       await until(
-        () => openRowOf(world, directTask!.id)?.kind === "review",
+        () => openRowOf(world, expectPresent(directTask).id)?.kind === "review",
         "second review notification after continuation",
       );
-      expect(openRowOf(world, directTask!.id)?.unread).toBe(true);
+      expect(openRowOf(world, expectPresent(directTask).id)?.unread).toBe(true);
       expect(openUnread(world)).toBe(2);
 
       // Create another task whose startup fails immediately -> appears as failed in inbox.
@@ -578,7 +602,7 @@ describe("inbox rows follow the task they open", () => {
           tasks: [{ title: "Startup fails", assignee: agent.id }],
         },
       );
-      const startupFail = failedBatch[0]!;
+      const startupFail = expectPresent(failedBatch[0]);
       await until(
         () => openRowOf(world, startupFail.id)?.kind === "failed",
         "startup failure notification",
@@ -589,11 +613,11 @@ describe("inbox rows follow the task they open", () => {
       resetHold();
       step = "hold_then_second_review";
       await world.call("tasks", "update", {
-        taskId: directTask!.id,
+        taskId: expectPresent(directTask).id,
         status: "in_progress",
       });
       await until(
-        () => openRowOf(world, directTask!.id) === undefined,
+        () => openRowOf(world, expectPresent(directTask).id) === undefined,
         "second review to archive when moved back to in_progress",
       );
       expect(openUnread(world)).toBe(2);
@@ -612,8 +636,8 @@ describe("inbox rows follow the task they open", () => {
           "unresolved items after host restart",
         );
         // Continued task did not revive; startup failure and unconfirmed draft stay open.
-        expect(openRowOf(again, directTask!.id)).toBeUndefined();
-        expect(rowOf(again, directTask!.id)?.archived).toBe(true);
+        expect(openRowOf(again, expectPresent(directTask).id)).toBeUndefined();
+        expect(rowOf(again, expectPresent(directTask).id)?.archived).toBe(true);
         expect(
           openItems(again)
             .map((row) => row.kind)
@@ -667,11 +691,11 @@ describe("inbox rows follow the task they open", () => {
         scripted.say("Holding upstream task.");
         await Promise.race([
           blockerHeld,
-          new Promise<void>((resolve) =>
+          new Promise<void>((resolve) => {
             scripted.signal.addEventListener("abort", () => resolve(), {
               once: true,
-            }),
-          ),
+            });
+          }),
         ]);
         await tools.call("finish_task", { summary: "Upstream done." });
         return;
@@ -691,11 +715,11 @@ describe("inbox rows follow the task they open", () => {
       scripted.say("Resumed after reply.");
       await Promise.race([
         followUpHeld,
-        new Promise<void>((resolve) =>
+        new Promise<void>((resolve) => {
           scripted.signal.addEventListener("abort", () => resolve(), {
             once: true,
-          }),
-        ),
+          });
+        }),
       ]);
       await tools.call("finish_task", { summary: "Finished cleanly." });
     };
@@ -769,8 +793,8 @@ describe("inbox rows follow the task they open", () => {
             ],
           },
         );
-        const upstream = batch[0]!;
-        const dependent = batch[1]!;
+        const upstream = expectPresent(batch[0]);
+        const dependent = expectPresent(batch[1]);
         await page(world, upstream.id);
         await page(world, dependent.id);
         await blockerEntered;
@@ -793,15 +817,21 @@ describe("inbox rows follow the task they open", () => {
           conversationId: conversation.id,
           text: "Start directly",
         });
-        await world.settled(conversation.id, replies[0]!.id, "done");
+        await world.settled(
+          conversation.id,
+          expectPresent(replies[0]).id,
+          "done",
+        );
         await world.follow("tasks");
-        const direct = (
-          section<{ id: string; title: string }[]>(
-            world.client,
-            "tasks",
-            "list",
-          ) ?? []
-        ).find((one) => one.title === "No flash direct")!;
+        const direct = expectPresent(
+          (
+            section<{ id: string; title: string }[]>(
+              world.client,
+              "tasks",
+              "list",
+            ) ?? []
+          ).find((one) => one.title === "No flash direct"),
+        );
         await until(
           () => openRowOf(world, direct.id)?.kind === "question",
           "question row after comment_task + ask_user",
@@ -825,7 +855,7 @@ describe("inbox rows follow the task they open", () => {
         mode = "fail_once";
         const directPage = await page(world, direct.id);
         await world.call("conversations", "send", {
-          conversationId: directPage.executionConversationId!,
+          conversationId: expectPresent(directPage.executionConversationId),
           text: "Yes, use the default config.",
         });
         await until(
@@ -847,7 +877,7 @@ describe("inbox rows follow the task they open", () => {
         snapshots.length = 0;
         resetFollowUp();
         await world.call("conversations", "send", {
-          conversationId: directPage.executionConversationId!,
+          conversationId: expectPresent(directPage.executionConversationId),
           text: "Retry now, the environment is fixed.",
         });
         await until(
@@ -917,11 +947,11 @@ describe("inbox rows follow the task they open", () => {
       scripted.say(`Working pass #${runCount}.`);
       await Promise.race([
         workHeld,
-        new Promise<void>((resolve) =>
+        new Promise<void>((resolve) => {
           scripted.signal.addEventListener("abort", () => resolve(), {
             once: true,
-          }),
-        ),
+          });
+        }),
       ]);
       await tools.call("finish_task", {
         summary: `Completed pass #${runCount}.`,
@@ -1001,7 +1031,7 @@ describe("inbox rows follow the task they open", () => {
             tasks: [{ title: "Direct progress task", assignee: agent.id }],
           },
         );
-        const directTask = created[0]!;
+        const directTask = expectPresent(created[0]);
         await waitProgress;
         await page(world, directTask.id);
         await until(
@@ -1030,7 +1060,7 @@ describe("inbox rows follow the task they open", () => {
         resetProgress();
         const directPage = await page(world, directTask.id);
         await world.call("conversations", "send", {
-          conversationId: directPage.executionConversationId!,
+          conversationId: expectPresent(directPage.executionConversationId),
           text: "Please also verify reconnect behavior.",
         });
         await waitProgress;
@@ -1212,11 +1242,11 @@ describe("inbox rows follow the task they open", () => {
       scripted.say("Holding target run.");
       await Promise.race([
         targetHeld,
-        new Promise<void>((resolve) =>
+        new Promise<void>((resolve) => {
           scripted.signal.addEventListener("abort", () => resolve(), {
             once: true,
-          }),
-        ),
+          });
+        }),
       ]);
       await tools.call("finish_task", { summary: "Target complete." });
     };
@@ -1245,7 +1275,7 @@ describe("inbox rows follow the task they open", () => {
           tasks: [{ title: "Peer target task", assignee: agent.id }],
         },
       );
-      const targetTask = targetBatch[0]!;
+      const targetTask = expectPresent(targetBatch[0]);
       await waitTargetEntered;
       expect(openRowOf(world, targetTask.id)).toBeUndefined();
 
@@ -1256,7 +1286,7 @@ describe("inbox rows follow the task they open", () => {
       });
       await world.settled(
         globalLeader.conversationId,
-        leaderReplies[0]!.id,
+        expectPresent(leaderReplies[0]).id,
         "done",
       );
       await page(world, targetTask.id);
@@ -1276,7 +1306,7 @@ describe("inbox rows follow the task they open", () => {
           tasks: [{ title: "Peer sender task", assignee: peer.id }],
         },
       );
-      const senderTask = senderBatch[0]!;
+      const senderTask = expectPresent(senderBatch[0]);
       await page(world, senderTask.id);
       await until(
         () => detail(world, senderTask.id)?.runStatus === "completed",
@@ -1307,12 +1337,14 @@ describe("inbox rows follow the task they open", () => {
           tasks: [{ title: "Waiting on user task", assignee: agent.id }],
         },
       );
-      const askTask = askBatch[0]!;
+      const askTask = expectPresent(askBatch[0]);
       await until(
         () => openRowOf(world, askTask.id)?.kind === "question",
         "ask_user question in inbox",
       );
-      const originalQuestionId = openRowOf(world, askTask.id)!.messageId;
+      const originalQuestionId = expectPresent(
+        openRowOf(world, askTask.id),
+      ).messageId;
 
       senderTargetNumber = askTask.number;
       const { tasks: sender2Batch } = await world.call<TaskResults["create"]>(
@@ -1323,9 +1355,11 @@ describe("inbox rows follow the task they open", () => {
           tasks: [{ title: "Peer sender 2", assignee: peer.id }],
         },
       );
-      await page(world, sender2Batch[0]!.id);
+      await page(world, expectPresent(sender2Batch[0]).id);
       await until(
-        () => detail(world, sender2Batch[0]!.id)?.runStatus === "completed",
+        () =>
+          detail(world, expectPresent(sender2Batch[0]).id)?.runStatus ===
+          "completed",
         "second peer message sent",
       );
       await page(world, askTask.id);
@@ -1349,7 +1383,7 @@ describe("inbox rows follow the task they open", () => {
           tasks: [{ title: "Blocked report task", assignee: agent.id }],
         },
       );
-      const blockedTask = blockedBatch[0]!;
+      const blockedTask = expectPresent(blockedBatch[0]);
       await until(
         () => openRowOf(world, blockedTask.id)?.kind === "comment",
         "blocked finish_task report in inbox",
@@ -1451,12 +1485,18 @@ describe("inbox rows follow the task they open", () => {
         conversationId: conversation.id,
         text: "Draft an item",
       });
-      await world.settled(conversation.id, replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(replies[0]).id,
+        "done",
+      );
       await until(
         () => openItems(world).some((row) => row.kind === "draft"),
         "pending draft inbox row",
       );
-      const draftRow = openItems(world).find((row) => row.kind === "draft")!;
+      const draftRow = expectPresent(
+        openItems(world).find((row) => row.kind === "draft"),
+      );
       expect(draftRow.actorAgentId).toBe(agent.id);
       expect(draftRow.draft?.title).toBe("Old archived draft");
 

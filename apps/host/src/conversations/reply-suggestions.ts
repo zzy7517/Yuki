@@ -1,9 +1,9 @@
 import type { ConversationArgs } from "@yuki/client-contracts";
 import type { Agents } from "../agents";
-import type { Wire } from "../pipe/wire-service";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
 import type { Sessions } from "../sessions";
 import type { Settings } from "../settings";
-import { op, Refusal } from "../wire";
+import { op, Refusal } from "@yuki/host-core/wire";
 import type { Engine } from "./engine";
 import { messageWords } from "./naming";
 
@@ -32,10 +32,11 @@ function cleanSuggestion(raw: string): string | null {
   if (
     !text ||
     text.length > 160 ||
-    /^NONE[.!]?$/i.test(text) ||
+    /^NONE[.!]?$/iu.test(text) ||
     /^[/`]|^#(?!\d)|@|[\p{Cc}\p{Zl}\p{Zp}]/u.test(text)
-  )
+  ) {
     return null;
+  }
   return text;
 }
 
@@ -57,7 +58,9 @@ export function registerReplySuggestions(deps: {
     }
   >();
   function clear(): void {
-    for (const entry of cache.values()) entry.controller.abort();
+    for (const entry of cache.values()) {
+      entry.controller.abort();
+    }
     cache.clear();
   }
 
@@ -65,7 +68,9 @@ export function registerReplySuggestions(deps: {
     request: ConversationArgs["suggestReply"],
   ): Promise<string | null> {
     const { conversationId, messageId, revision } = request;
-    if (!replySuggestionsEnabled(settings)) return null;
+    if (!replySuggestionsEnabled(settings)) {
+      return null;
+    }
     const chat = engine.conversations.get(conversationId);
     const reply = engine.timeline.get(messageId);
     if (
@@ -79,16 +84,21 @@ export function registerReplySuggestions(deps: {
       reply.author !== "agent" ||
       reply.status !== "done" ||
       !reply.text.trim() ||
-      !reply.agentId
-    )
+      reply.agentId === null ||
+      reply.agentId === ""
+    ) {
       return null;
+    }
 
     const agent = agents.get(reply.agentId);
     const sessionId = engine.conversations.participant(
       chat.id,
       reply.agentId,
     )?.sessionId;
-    const source = sessionId ? sessions.get(sessionId) : undefined;
+    const source =
+      sessionId !== undefined && sessionId !== null && sessionId !== ""
+        ? sessions.get(sessionId)
+        : undefined;
     // Use the answering agent only where the runtime can disable its own tools.
     if (
       !agent ||
@@ -98,8 +108,9 @@ export function registerReplySuggestions(deps: {
       source.purpose !== "chat" ||
       source.runtime !== agent.runtime ||
       source.agentId !== agent.id
-    )
+    ) {
       return null;
+    }
 
     // A shared session's last model can belong to a different chat.
     const key = JSON.stringify([
@@ -110,15 +121,17 @@ export function registerReplySuggestions(deps: {
     ]);
     let entry = cache.get(chat.id);
     if (entry?.key !== key) {
-      const root = reply.rootMessageId
-        ? engine.timeline.get(reply.rootMessageId)
-        : undefined;
-      if (root?.author !== "user" || root.conversationId !== chat.id)
+      const root =
+        reply.rootMessageId !== null && reply.rootMessageId !== ""
+          ? engine.timeline.get(reply.rootMessageId)
+          : undefined;
+      if (root?.author !== "user" || root.conversationId !== chat.id) {
         return null;
+      }
       const controller = new AbortController();
       const result = sessions
         .oneshot(
-          chat.modelOverride
+          chat.modelOverride !== undefined && chat.modelOverride !== ""
             ? { ...agent, modelOverride: chat.modelOverride }
             : agent,
           {
@@ -152,11 +165,13 @@ export function registerReplySuggestions(deps: {
 
     const text = await entry.result;
     if (
-      !text ||
+      text === null ||
+      text === "" ||
       entry.controller.signal.aborted ||
       !replySuggestionsEnabled(settings)
-    )
+    ) {
       return null;
+    }
     const current = engine.conversations.get(chat.id);
     return current &&
       !current.archived &&
@@ -171,10 +186,13 @@ export function registerReplySuggestions(deps: {
 
   const save = op(wire, "conversations", "setReplySuggestions", (args) => {
     const enabled = args.optionalBoolean("enabled");
-    if (enabled === undefined)
+    if (enabled === undefined) {
       throw new Refusal("bad_args", "Choose whether to suggest replies.");
+    }
     settings.set(KEY, enabled);
-    if (!enabled) clear();
+    if (!enabled) {
+      clear();
+    }
     wire.pushNow("conversations");
     return { enabled };
   });

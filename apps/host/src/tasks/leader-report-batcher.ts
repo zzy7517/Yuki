@@ -10,7 +10,7 @@
  *   archived/cancelled.
  */
 
-export const DEFAULT_LEADER_REPORT_BATCH_WINDOW_MS = 2_000;
+export const DEFAULT_LEADER_REPORT_BATCH_WINDOW_MS = 2000;
 export const DEFAULT_LEADER_REPORT_RATE_LIMIT_WINDOW_MS = 60_000;
 export const DEFAULT_LEADER_REPORT_RATE_LIMIT_MAX = 3;
 
@@ -199,12 +199,16 @@ export class LeaderReportBatcher {
 
   /** Enqueue one Worker report or question for coalesced delivery to `target`. */
   enqueue(target: LeaderDeliveryTarget, item: LeaderReportInput): void {
-    if (this.#closed) return;
+    if (this.#closed) {
+      return;
+    }
     const batch = this.#getOrCreateBatch(target);
     const waitingForIdle = this.#isWaitingForIdle(batch);
     batch.target = target;
     this.#appendEntry(batch, item);
-    if (waitingForIdle && this.#isBusySafe(batch.target)) return;
+    if (waitingForIdle && this.#isBusySafe(batch.target)) {
+      return;
+    }
     this.#schedule(target.conversationId, batch);
   }
 
@@ -213,9 +217,13 @@ export class LeaderReportBatcher {
    * busy Leader turn to finish (still enforcing the sliding-window rate limit).
    */
   notifySettled(conversationId: string): void {
-    if (this.#closed) return;
+    if (this.#closed) {
+      return;
+    }
     const batch = this.#batches.get(conversationId);
-    if (batch === undefined || !this.#isWaitingForIdle(batch)) return;
+    if (batch === undefined || !this.#isWaitingForIdle(batch)) {
+      return;
+    }
     this.#flush(conversationId, batch);
   }
 
@@ -230,9 +238,13 @@ export class LeaderReportBatcher {
     taskId: string,
     predicate?: (item: LeaderReportInput) => boolean,
   ): LeaderReportInput[] {
-    if (this.#closed) return [];
+    if (this.#closed) {
+      return [];
+    }
     const batch = this.#batches.get(conversationId);
-    if (batch === undefined || batch.pending.length === 0) return [];
+    if (batch === undefined || batch.pending.length === 0) {
+      return [];
+    }
     const consumed: LeaderReportInput[] = [];
     const remaining: PendingEntry[] = [];
     for (const entry of batch.pending) {
@@ -246,7 +258,9 @@ export class LeaderReportBatcher {
         remaining.push(entry);
       }
     }
-    if (consumed.length === 0) return [];
+    if (consumed.length === 0) {
+      return [];
+    }
     this.#discard?.(consumed);
     batch.pending = remaining;
     if (batch.pending.length === 0) {
@@ -265,7 +279,9 @@ export class LeaderReportBatcher {
       return this.#batches.get(conversationId)?.pending.length ?? 0;
     }
     let total = 0;
-    for (const batch of this.#batches.values()) total += batch.pending.length;
+    for (const batch of this.#batches.values()) {
+      total += batch.pending.length;
+    }
     return total;
   }
 
@@ -286,7 +302,9 @@ export class LeaderReportBatcher {
     initialDeliveries?: readonly number[],
   ): Batch {
     const existing = this.#batches.get(target.conversationId);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) {
+      return existing;
+    }
     const created: Batch = {
       target,
       pending: [],
@@ -312,8 +330,9 @@ export class LeaderReportBatcher {
     if (
       item.eventId !== undefined &&
       batch.pending.some((entry) => entry.item.eventId === item.eventId)
-    )
+    ) {
       return;
+    }
     // Supersede any buffered reports from an older run of the same task.
     this.#remove(
       batch,
@@ -340,8 +359,9 @@ export class LeaderReportBatcher {
       batch.timer !== undefined ||
       batch.delivering ||
       batch.pending.length === 0
-    )
+    ) {
       return;
+    }
     const now = this.#now();
     this.#pruneDeliveries(batch, now);
     const rateDelay = this.#rateLimitDelay(batch, now);
@@ -354,7 +374,9 @@ export class LeaderReportBatcher {
     batch: Batch,
     delayMs: number,
   ): void {
-    if (this.#closed || batch.timer !== undefined || batch.delivering) return;
+    if (this.#closed || batch.timer !== undefined || batch.delivering) {
+      return;
+    }
     const timer = setTimeout(
       () => {
         batch.timer = undefined;
@@ -367,7 +389,9 @@ export class LeaderReportBatcher {
   }
 
   #flush(conversationId: string, batch: Batch): void {
-    if (this.#closed || batch.delivering || batch.pending.length === 0) return;
+    if (this.#closed || batch.delivering || batch.pending.length === 0) {
+      return;
+    }
 
     try {
       this.#tryFlush(conversationId, batch);
@@ -377,14 +401,17 @@ export class LeaderReportBatcher {
           error instanceof Error ? error.message : String(error)
         }`,
       );
-      if (batch.pending.length > 0)
+      if (batch.pending.length > 0) {
         this.#scheduleWithDelay(conversationId, batch, 1_000);
+      }
     }
   }
 
   #remove(batch: Batch, matches: (item: LeaderReportInput) => boolean): void {
     const removed = batch.pending.filter((entry) => matches(entry.item));
-    if (removed.length === 0) return;
+    if (removed.length === 0) {
+      return;
+    }
     this.#discard?.(removed.map((entry) => entry.item));
     const entries = new Set(removed);
     batch.pending = batch.pending.filter((entry) => !entries.has(entry));
@@ -412,7 +439,9 @@ export class LeaderReportBatcher {
     batch.target = resolved;
 
     // A busy Leader is never interrupted: leave items pending with no timer until `notifySettled`.
-    if (this.#isBusy(resolved)) return;
+    if (this.#isBusy(resolved)) {
+      return;
+    }
 
     const now = this.#now();
     this.#pruneDeliveries(batch, now);
@@ -433,11 +462,15 @@ export class LeaderReportBatcher {
         formatBatchedLeaderPayload(items),
         items,
       );
-      if (!delivered) throw new Error("Leader unavailable");
+      if (!delivered) {
+        throw new Error("Leader unavailable");
+      }
       batch.deliveries.push(now);
     } finally {
       batch.delivering = false;
-      if (!delivered && !this.#closed) batch.pending.unshift(...pending);
+      if (!delivered && !this.#closed) {
+        batch.pending.unshift(...pending);
+      }
     }
     // Once committed, publication failures must never cause another delivery.
     this.#schedule(conversationId, batch);
@@ -455,13 +488,19 @@ export class LeaderReportBatcher {
     const toBatch = this.#getOrCreateBatch(toTarget, inheritedDeliveries);
     const waitingForIdle = this.#isWaitingForIdle(toBatch);
     toBatch.target = toTarget;
-    for (const entry of moved) this.#appendEntry(toBatch, entry.item);
+    for (const entry of moved) {
+      this.#appendEntry(toBatch, entry.item);
+    }
     // Keep the source intact if reading the new lane's durable window fails.
     fromBatch.pending = [];
     fromBatch.deliveries = [];
     this.#pruneBatchIfEmpty(fromConversationId, fromBatch);
-    if (toBatch.pending.length === 0) return;
-    if (waitingForIdle && this.#isBusySafe(toBatch.target)) return;
+    if (toBatch.pending.length === 0) {
+      return;
+    }
+    if (waitingForIdle && this.#isBusySafe(toBatch.target)) {
+      return;
+    }
     this.#schedule(toTarget.conversationId, toBatch);
   }
 
@@ -471,13 +510,21 @@ export class LeaderReportBatcher {
       return;
     }
     const cutoff = now - this.#rateLimitWindowMs;
-    while (batch.deliveries.length > 0 && (batch.deliveries[0] ?? 0) <= cutoff)
+    while (
+      batch.deliveries.length > 0 &&
+      (batch.deliveries[0] ?? 0) <= cutoff
+    ) {
       batch.deliveries.shift();
+    }
   }
 
   #rateLimitDelay(batch: Batch, now: number): number {
-    if (this.#rateLimitMax <= 0 || this.#rateLimitWindowMs <= 0) return 0;
-    if (batch.deliveries.length < this.#rateLimitMax) return 0;
+    if (this.#rateLimitMax <= 0 || this.#rateLimitWindowMs <= 0) {
+      return 0;
+    }
+    if (batch.deliveries.length < this.#rateLimitMax) {
+      return 0;
+    }
     const oldest = batch.deliveries[0] ?? now;
     return Math.max(0, oldest + this.#rateLimitWindowMs - now);
   }
@@ -502,7 +549,9 @@ export class LeaderReportBatcher {
       !batch.delivering
     ) {
       this.#pruneDeliveries(batch, this.#now());
-      if (batch.deliveries.length === 0) this.#batches.delete(conversationId);
+      if (batch.deliveries.length === 0) {
+        this.#batches.delete(conversationId);
+      }
     }
   }
 }

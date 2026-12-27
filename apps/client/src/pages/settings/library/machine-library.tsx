@@ -1,8 +1,17 @@
-import type { MachineView } from "@yuki/client-contracts";
-import { cleanup, computed, effect, signal, untracked, View } from "nsh";
-import { Button, grow, Header, Label, type Layout } from "../../../components";
+import { Button, grow, Header, Label, type Layout, space } from "../../../ui";
+import type { MachineView, AgentRuntimeInfo } from "@yuki/client-contracts";
+import {
+  cleanup,
+  computed,
+  effect,
+  signal,
+  untracked,
+  View,
+  type JSX,
+} from "nsh";
+
 import { ListSkeleton } from "../../../components/loading-skeleton";
-import { space } from "../../../components/tokens";
+
 import { uiText } from "../../../i18n";
 import { Host, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
@@ -21,7 +30,7 @@ interface Props {
   layout: Layout;
   onBack: () => void;
 }
-export function MachineLibrary(props: Props) {
+export function MachineLibrary(props: Props): JSX.Element {
   const host = useHost();
   const holds = HostSwitchLocks();
   // Keep a draft mounted through a temporary outage. The outer keyed owner
@@ -33,7 +42,7 @@ export function MachineLibrary(props: Props) {
           <Each of={[selected()]} key={(machine) => machine.id}>
             {(machine) => (
               <If
-                when={props.scope.online() || !!holds?.()}
+                when={props.scope.online() || Boolean(holds?.())}
                 else={
                   <LibraryHeader {...props} title={uiText("reviewOffline")} />
                 }
@@ -48,8 +57,10 @@ export function MachineLibrary(props: Props) {
   );
 }
 
-function libraryTabs(props: Props) {
-  if (props.scope.choices().length < 2) return undefined;
+function libraryTabs(props: Props): JSX.Element {
+  if (props.scope.choices().length < 2) {
+    return undefined;
+  }
   return (
     <SettingsHostTabs
       scope={props.scope}
@@ -60,7 +71,7 @@ function libraryTabs(props: Props) {
   );
 }
 
-function LibraryHeader(props: Props & { title: string }) {
+function LibraryHeader(props: Props & { title: string }): JSX.Element {
   return (
     <>
       <Header
@@ -73,20 +84,22 @@ function LibraryHeader(props: Props & { title: string }) {
   );
 }
 
-function Pages(props: Props & { machine?: MachineView }) {
+function Pages(props: Props & { machine?: MachineView }): JSX.Element {
   const host = useHost();
-  const picker = () => props.machine && libraryTabs(props);
-  const runtimes = () =>
+  const picker = (): JSX.Element => props.machine && libraryTabs(props);
+  const runtimes = (): AgentRuntimeInfo[] | undefined =>
     props.machine && (props.listing.installed(props.machine) ?? undefined);
   const targets = computed(() => {
     const machine = props.machine;
-    if (!machine) return undefined;
+    if (!machine) {
+      return;
+    }
     return (props.listing.runtimes(machine) ?? [])
       .filter(
         (one) => one.status === "available" || one.status === "unauthenticated",
       )
       .map((one) => ({
-        id: "runtime:" + one.id,
+        id: `runtime:${one.id}`,
         legacy:
           machine.kind === "primary"
             ? host
@@ -141,7 +154,7 @@ const libraryReads = new Set([
   "checkUpdates",
 ]);
 
-function Connected(props: Props & { machine: MachineView }) {
+function Connected(props: Props & { machine: MachineView }): JSX.Element {
   const host = useHost();
   const local = props.machine.kind === "primary";
   const online = props.scope.online;
@@ -151,11 +164,9 @@ function Connected(props: Props & { machine: MachineView }) {
   const target = props.target;
   const snapshot = signal<Record<string, unknown>>();
   const error = signal<string>();
-  const section = <T,>(name: string, key: string) =>
-    name === target
-      ? (snapshot()?.[key] as T | undefined)
-      : host.section<T>(name, key);
-  const list = <T,>(name: string, key = "list") =>
+  const section: typeof host.section = (name: string, key: string): unknown =>
+    name === target ? snapshot()?.[key] : host.section(name, key);
+  const list = <T,>(name: string, key = "list"): T[] =>
     section<T[]>(name, key) ?? [];
   let connection = 0;
   let serial = 0;
@@ -163,17 +174,25 @@ function Connected(props: Props & { machine: MachineView }) {
   cleanup(() => {
     active = false;
   });
-  async function request(action?: string, input?: unknown) {
+  async function request(action?: string, input?: unknown): Promise<unknown> {
     const started = connection;
     const reply = await host.call(
       "agents",
       "library",
-      { machineId, target, ...(action ? { action, input } : {}) },
-      { timeoutMs: 125000 },
+      {
+        machineId,
+        target,
+        ...(action !== undefined && action !== "" ? { action, input } : {}),
+      },
+      { timeoutMs: 125_000 },
     );
-    if (!active || started !== connection)
+    if (!active || started !== connection) {
       throw new Error(uiText("reviewOffline"));
-    if ((!action || !contentReads.has(action)) && reply.sequence > serial) {
+    }
+    if (
+      (action === undefined || action === "" || !contentReads.has(action)) &&
+      reply.sequence > serial
+    ) {
       serial = reply.sequence;
       snapshot.set(reply.sections);
     }
@@ -187,28 +206,38 @@ function Connected(props: Props & { machine: MachineView }) {
     input?: unknown,
     options?: { timeoutMs?: number },
   ) => {
-    if (!active || !untracked(online)) throw new Error(uiText("reviewOffline"));
-    if (name !== target) return host.call(name, action, input, options);
+    if (!active || !untracked(online)) {
+      throw new Error(uiText("reviewOffline"));
+    }
+    if (name !== target) {
+      return host.call(name, action, input, options);
+    }
     const write = !libraryReads.has(action);
-    if (write) writes.update((count) => count + 1);
+    if (write) {
+      writes.update((count) => count + 1);
+    }
     try {
       return await (local
         ? host.call(name, action, input, options)
         : request(action, input));
     } finally {
-      if (write) writes.update((count) => count - 1);
+      if (write) {
+        writes.update((count) => count - 1);
+      }
     }
   }) as typeof host.call;
   const scoped = local ? { ...host, call } : { ...host, list, section, call };
-  function load() {
+  function load(): void {
     error.set(undefined);
     void request().catch((reason) => {
-      if (active) error.set(problemText(reason, host.names));
+      if (active) {
+        error.set(problemText(reason, host.names));
+      }
     });
   }
   // The remote daemon numbers replies from one after a restart. Refresh
   // the list on reconnect, while the editor keeps its own unsaved text.
-  if (!local)
+  if (!local) {
     effect(() => {
       if (online()) untracked(load);
       else {
@@ -216,6 +245,7 @@ function Connected(props: Props & { machine: MachineView }) {
         serial = 0;
       }
     });
+  }
   return (
     <If
       when={local || snapshot()}

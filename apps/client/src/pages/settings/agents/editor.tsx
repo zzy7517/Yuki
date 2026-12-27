@@ -1,5 +1,3 @@
-import type { AgentEditorProps } from "./form";
-import { signal, View } from "nsh";
 import {
   Button,
   colors,
@@ -9,10 +7,8 @@ import {
   Modal,
   row,
   SmoothScroll,
-} from "../../../components";
-import { AgentFace } from "../../../components/agent-face";
-import { BackButton, CloseButton } from "../../../ui/button";
-import {
+  BackButton,
+  CloseButton,
   avatar,
   border,
   control,
@@ -20,10 +16,14 @@ import {
   radius,
   space,
   weight,
-} from "../../../components/tokens";
+} from "../../../ui";
+import { type AgentEditorProps, createAgentForm } from "./form";
+import { signal, View, type JSX } from "nsh";
+
+import { AgentFace } from "../../../components/agent-face";
 
 import { localizedText, uiText } from "../../../i18n";
-import { createAgentForm } from "./form";
+
 import { AgentGeneral } from "./general";
 import { AgentInstructions } from "./instructions";
 
@@ -40,7 +40,10 @@ const footerHeight = 52;
 const editorTabs = ["general", "instructions"] as const;
 type AgentTab = (typeof editorTabs)[number];
 
-export function AgentEditor(props: AgentEditorProps) {
+const tabLabel = (value: AgentTab): string =>
+  value === "general" ? localizedText("General", "常规") : uiText(value);
+
+export function AgentEditor(props: AgentEditorProps): JSX.Element {
   const c = colors();
   const form = createAgentForm(props);
   const {
@@ -58,13 +61,13 @@ export function AgentEditor(props: AgentEditorProps) {
   const tab = signal<AgentTab>("general");
   const step = signal<1 | 2>(1);
   const deleting = signal(false);
-  const title = () =>
+  const title = (): string =>
     form.runtimeOnly
       ? localizedText("Runtime configuration", "运行配置")
       : (saved?.name ?? localizedText("New agent", "新建智能体"));
   /** Wide editors pin the row under the Instructions and Plugins tabs; the phone lists it after them. */
-  const pinned = () => !props.phone && tab() !== "general";
-  function deleteRow() {
+  const pinned = (): boolean => !props.phone && tab() !== "general";
+  function deleteRow(): JSX.Element {
     return (
       <If when={canDelete()}>
         <View
@@ -88,15 +91,14 @@ export function AgentEditor(props: AgentEditorProps) {
             disabled={busy()}
             size={props.phone ? control.md : undefined}
             style={{ gap: space[4], paddingHorizontal: space[12] }}
-            onPress={() => deleting.set(true)}
+            onPress={() => {
+              deleting.set(true);
+            }}
           />
         </View>
       </If>
     );
   }
-
-  const tabLabel = (value: AgentTab) =>
-    value === "general" ? localizedText("General", "常规") : uiText(value);
   return (
     <Modal
       title={title()}
@@ -222,7 +224,9 @@ export function AgentEditor(props: AgentEditorProps) {
                         role="tab"
                         accessibilityLabel={tabLabel(entry())}
                         accessibilityState={{ selected: tab() === entry() }}
-                        onPress={() => tab.set(entry())}
+                        onPress={() => {
+                          tab.set(entry());
+                        }}
                         hoverStyle={{ backgroundColor: c().selected }}
                         style={{
                           ...row,
@@ -243,7 +247,9 @@ export function AgentEditor(props: AgentEditorProps) {
                       role="tab"
                       accessibilityLabel={tabLabel(entry())}
                       accessibilityState={{ selected: tab() === entry() }}
-                      onPress={() => tab.set(entry())}
+                      onPress={() => {
+                        tab.set(entry());
+                      }}
                       style={{
                         flex: 1,
                         height: space[40],
@@ -379,7 +385,9 @@ export function AgentEditor(props: AgentEditorProps) {
           <View style={{ flex: 1 }} />
           <Button
             label={localizedText("Previous", "上一步")}
-            onPress={() => step.set(1)}
+            onPress={() => {
+              step.set(1);
+            }}
             disabled={busy()}
             size={phoneEditor() ? control.lg : undefined}
             style={phoneEditor() ? { paddingHorizontal: space[16] } : undefined}
@@ -417,7 +425,9 @@ export function AgentEditor(props: AgentEditorProps) {
             disabled={!name().trim()}
             size={phoneEditor() ? control.lg : undefined}
             style={phoneEditor() ? { paddingHorizontal: space[16] } : undefined}
-            onPress={() => step.set(2)}
+            onPress={() => {
+              step.set(2);
+            }}
           />
         </If>
       </View>
@@ -429,7 +439,9 @@ export function AgentEditor(props: AgentEditorProps) {
           modalFocus
           overPhoneNavigation
           onClose={() => {
-            if (!busy()) deleting.set(false);
+            if (!busy()) {
+              deleting.set(false);
+            }
           }}
         >
           <View style={{ padding: space[16], gap: space[12] }}>
@@ -445,7 +457,9 @@ export function AgentEditor(props: AgentEditorProps) {
                 exit
                 tone="ghost"
                 disabled={busy()}
-                onPress={() => deleting.set(false)}
+                onPress={() => {
+                  deleting.set(false);
+                }}
               />
               <Button
                 label={localizedText("Delete agent", "删除智能体")}
@@ -453,7 +467,9 @@ export function AgentEditor(props: AgentEditorProps) {
                 busy={busy()}
                 onPress={() => {
                   void remove().then((ok) => {
-                    if (!ok) deleting.set(false);
+                    if (!ok) {
+                      deleting.set(false);
+                    }
                   });
                 }}
               />

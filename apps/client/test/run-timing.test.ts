@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import type { AgentMessage, ViewMessageRow } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import { replyRun, transcriptTiming } from "../src/pages/chat/run/run-timing";
@@ -164,7 +165,9 @@ test("a finished reply that says neither where its run starts nor a call it made
 
 test("a run that began before the oldest row the view holds is not all there", () => {
   expect(replyRun(own, reply(5), true, undefined)).toEqual(own);
-  expect(replyRun([own[1]!], reply(5), true, undefined)).toBeUndefined();
+  expect(
+    replyRun([expectPresent(own[1])], reply(5), true, undefined),
+  ).toBeUndefined();
 });
 
 test("process elapsed time counts parallel calls once and omits unknown timings", () => {
@@ -182,7 +185,7 @@ test("process elapsed time counts parallel calls once and omits unknown timings"
     row(4, { role: "toolResult", toolCallId: "a", content: [] }),
     row(5, { role: "toolResult", toolCallId: "b", content: [] }),
   ];
-  const timing = transcriptTiming(rows, undefined, undefined)!;
+  const timing = expectPresent(transcriptTiming(rows, undefined, undefined));
   expect(timing.elapsed).toBe(4000);
   expect(timing.totals.get("read")).toBe(5000);
   expect(transcriptTiming([], undefined, undefined)).toBeUndefined();

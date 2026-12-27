@@ -1,5 +1,5 @@
-import type { Layout } from "../../src/components";
-import { Screen } from "../../src/components";
+import { type Layout, Screen } from "../../src/ui";
+
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { ToastStack } from "../../src/components/toast";
 import { HostSelector } from "../../src/pages/hosts/host-selector";
@@ -35,11 +35,12 @@ function Fixture() {
             // What came of a connection brought up here is written too: up, or given up.
             onSettled={
               variant.includes("settled")
-                ? (one) =>
+                ? (one) => {
                     settled.update((all) => [
                       ...all,
                       `settled ${one.id} ${one.connection?.status ?? "none"}`,
-                    ])
+                    ]);
+                  }
                 : undefined
             }
           />

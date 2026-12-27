@@ -1,12 +1,8 @@
 import type { ProjectResults } from "@yuki/client-contracts";
 import { useHost } from "../../../services/host";
-import { FieldDialog } from "../../../ui";
-import { projectFailure } from "../project-failure";
-import type { ViewStyle } from "nsh";
-import type { Layout } from "../../../components";
-import { Popover, Sheet } from "nsh/base";
-import { keymap, reduceMotion, safeArea, signal, View } from "nsh";
 import {
+  FieldDialog,
+  type Layout,
   Button,
   colors,
   focusRing,
@@ -15,21 +11,37 @@ import {
   Label,
   row,
   SmoothScroll,
-} from "../../../components";
-import { canHover } from "../../../ui/pointer";
-import { menuMotion } from "../../../components/motion";
-import { screenInsets } from "../../../ui/safe-area";
-import {
+  menuMotion,
+  screenInsets,
   control,
   icon,
   radius,
   shadow,
   space,
   weight,
-} from "../../../components/tokens";
+} from "../../../ui";
+import { projectFailure } from "../project-failure";
+import {
+  type ViewStyle,
+  keymap,
+  reduceMotion,
+  safeArea,
+  signal,
+  View,
+  type JSX,
+} from "nsh";
+
+import { Popover, Sheet } from "nsh/base";
+
+import { canHover } from "../../../ui/pointer";
+
 import { uiText } from "../../../i18n";
 import { SshHostForm } from "../../settings/ssh/ssh-host-form";
-import { isHostChoice, useHostChoices } from "../../hosts/host-choices";
+import {
+  isHostChoice,
+  useHostChoices,
+  type HostChoice,
+} from "../../hosts/host-choices";
 import { HostList, hostRowHeight, useHostConnect } from "../../hosts/host-list";
 import { type AddWay, AddProjectDialog } from "./add-project-dialog";
 import { GitProjectDialog } from "../git-project-dialog";
@@ -78,6 +90,12 @@ const ways = (
   },
 ];
 
+const caption = (text: string): JSX.Element => (
+  <Label variant="caption" tone="muted" lines={1}>
+    {text}
+  </Label>
+);
+
 /**
  * The menu that adds a project (after orca's `AddProjectMenu`): a title with the host it adds
  * on, whose capsule opens the hosts (this computer, the machines, the SSH hosts, and a way to
@@ -93,16 +111,18 @@ export function AddProjectMenu(props: {
   size?: number;
   iconSize?: number;
   onAdded: (id: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const empty = signal(false);
   const gitOpen = signal(false);
   const name = signal("");
   const busy = signal(false);
-  const error = signal<string | undefined>(undefined);
-  const phone = () => props.layout === "phone";
-  async function createEmpty() {
-    if (!name().trim() || busy()) return;
+  const error = signal<string | undefined>();
+  const phone = (): boolean => props.layout === "phone";
+  async function createEmpty(): Promise<void> {
+    if (!name().trim() || busy()) {
+      return;
+    }
     busy.set(true);
     try {
       const { project } = await host.call<ProjectResults["createEmpty"]>(
@@ -127,20 +147,23 @@ export function AddProjectMenu(props: {
   const open = signal(false);
   /** The menu's two pages: the ways, and the hosts its capsule opens. */
   const page = signal<"ways" | "hosts">("ways");
-  const machineId = signal<string | undefined>(undefined);
+  const machineId = signal<string | undefined>();
   const adding = signal(false);
-  const dialog = signal<AddWay | undefined>(undefined);
+  const dialog = signal<AddWay | undefined>();
   const rise = () => menuMotion("end", reduceMotion());
-  const thisComputer = () => choices()[0];
-  const chosen = () =>
+  const thisComputer = (): HostChoice => choices()[0];
+  const chosen = (): HostChoice | undefined =>
     choices().find((one) => isHostChoice(machineId(), one, thisComputer()));
-  const hostName = () => chosen()?.name ?? uiText("sshHostThisComputer");
+  const hostName = (): string =>
+    chosen()?.name ?? uiText("sshHostThisComputer");
 
-  function show(next: boolean) {
-    if (!next) page.set("ways");
+  function show(next: boolean): void {
+    if (!next) {
+      page.set("ways");
+    }
     open.set(next);
   }
-  function choose(way: AddWay | "empty" | "git") {
+  function choose(way: AddWay | "empty" | "git"): void {
     open.set(false);
     page.set("ways");
     if (way === "git") {
@@ -149,15 +172,19 @@ export function AddProjectMenu(props: {
       name.set("");
       error.set(undefined);
       empty.set(true);
-    } else dialog.set(way);
+    } else {
+      dialog.set(way);
+    }
   }
 
-  const capsule = () => (
+  const capsule = (): JSX.Element => (
     <View
       role="button"
       accessibilityLabel={uiText("sshHostProjectHost")}
       accessibilityValue={{ text: hostName() }}
-      onPress={() => page.set("hosts")}
+      onPress={() => {
+        page.set("hosts");
+      }}
       hoverStyle={canHover ? { backgroundColor: c().selected } : undefined}
       focusVisibleStyle={focusRing(c())}
       style={{
@@ -178,16 +205,11 @@ export function AddProjectMenu(props: {
       <Icon name="right" size={icon.sm} tone="muted" />
     </View>
   );
-  const caption = (text: string) => (
-    <Label variant="caption" tone="muted" lines={1}>
-      {text}
-    </Label>
-  );
-  const rule = () => (
+  const rule = (): JSX.Element => (
     <View style={{ height: 1, backgroundColor: c().border }} />
   );
 
-  const waysPage = () => (
+  const waysPage = (): JSX.Element => (
     <>
       <View
         style={{
@@ -214,7 +236,9 @@ export function AddProjectMenu(props: {
           <View
             role="menuitem"
             accessibilityLabel={one().label}
-            onPress={() => choose(one().way)}
+            onPress={() => {
+              choose(one().way);
+            }}
             hoverStyle={
               canHover ? { backgroundColor: c().selected } : undefined
             }
@@ -242,7 +266,7 @@ export function AddProjectMenu(props: {
       </Each>
     </>
   );
-  const hostsPage = () => (
+  const hostsPage = (): JSX.Element => (
     <>
       <View
         style={{
@@ -256,7 +280,9 @@ export function AddProjectMenu(props: {
         <View
           role="button"
           accessibilityLabel={uiText("addProject")}
-          onPress={() => page.set("ways")}
+          onPress={() => {
+            page.set("ways");
+          }}
           hoverStyle={canHover ? { backgroundColor: c().selected } : undefined}
           focusVisibleStyle={focusRing(c())}
           style={{
@@ -285,18 +311,21 @@ export function AddProjectMenu(props: {
           page.set("ways");
         }}
         connect={connect}
-        onAddHost={() => adding.set(true)}
+        onAddHost={() => {
+          adding.set(true);
+        }}
       />
     </>
   );
-  const content = () => (
+  const content = (): JSX.Element => (
     <If when={page() === "ways"} else={hostsPage()}>
       {waysPage()}
     </If>
   );
 
   const surfaceInsets = screenInsets();
-  const bottomInset = () => Math.max(safeArea().bottom, surfaceInsets().bottom);
+  const bottomInset = (): number =>
+    Math.max(safeArea().bottom, surfaceInsets().bottom);
   const popupStyle = () => ({
     borderWidth: 1,
     borderColor: c().strong,
@@ -306,7 +335,7 @@ export function AddProjectMenu(props: {
     boxShadow: shadow().popover,
     ...rise().style,
   });
-  const trigger = () => (
+  const trigger = (): JSX.Element => (
     <Button
       label={uiText("addProject")}
       icon="plus"
@@ -315,7 +344,9 @@ export function AddProjectMenu(props: {
       size={props.size}
       iconSize={props.iconSize}
       style={props.trigger}
-      onPress={() => show(!open())}
+      onPress={() => {
+        show(!open());
+      }}
     />
   );
   return (
@@ -329,7 +360,9 @@ export function AddProjectMenu(props: {
             offset={3}
             margin={8}
             open={open()}
-            onOpenChange={(event) => show(event.open)}
+            onOpenChange={(event) => {
+              show(event.open);
+            }}
             popupStyle={{ width: menuWidth, ...popupStyle() }}
             popupStartingStyle={rise().starting}
             popupEndingStyle={rise().ending}
@@ -343,7 +376,9 @@ export function AddProjectMenu(props: {
         <Sheet
           side="bottom"
           open={open()}
-          onOpenChange={(event) => show(event.open)}
+          onOpenChange={(event) => {
+            show(event.open);
+          }}
           popupStyle={{
             width: "100%",
             borderTopWidth: 1,
@@ -381,7 +416,9 @@ export function AddProjectMenu(props: {
             gitOpen.set(false);
             props.onAdded(id);
           }}
-          onClose={() => gitOpen.set(false)}
+          onClose={() => {
+            gitOpen.set(false);
+          }}
         />
       </If>
       <If when={empty()}>
@@ -396,7 +433,9 @@ export function AddProjectMenu(props: {
           error={error()}
           onChange={name.set}
           onSave={() => void createEmpty()}
-          onClose={() => empty.set(false)}
+          onClose={() => {
+            empty.set(false);
+          }}
         />
       </If>
       <If when={dialog()}>
@@ -405,7 +444,9 @@ export function AddProjectMenu(props: {
             layout={props.layout}
             way={way()}
             machineId={machineId()}
-            onClose={() => dialog.set(undefined)}
+            onClose={() => {
+              dialog.set(undefined);
+            }}
             onAdded={(id) => {
               dialog.set(undefined);
               props.onAdded(id);
@@ -414,7 +455,12 @@ export function AddProjectMenu(props: {
         )}
       </If>
       <If when={adding()}>
-        <SshHostForm phone={phone()} onClose={() => adding.set(false)} />
+        <SshHostForm
+          phone={phone()}
+          onClose={() => {
+            adding.set(false);
+          }}
+        />
       </If>
     </>
   );

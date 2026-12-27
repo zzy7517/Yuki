@@ -1,11 +1,22 @@
+import { isRecord, parseJson } from "@yuki/json";
 import type { MessageView } from "@yuki/client-contracts";
-import type { light } from "../../components/theme";
-import { signal, View } from "nsh";
-import { colors, Fonts, Label, monoFontFamily, row } from "../../components";
-import { StatusDot } from "../../components/status-dot";
-import { space, weight } from "../../components/tokens";
+
+import { signal, View, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
-import { Disclosure, Selectable } from "../../ui";
+import {
+  Disclosure,
+  Selectable,
+  type light,
+  colors,
+  Fonts,
+  Label,
+  monoFontFamily,
+  row,
+  StatusDot,
+  space,
+  weight,
+} from "../../ui";
 import { useHost } from "../../services/host";
 
 interface CaptainReviewItem {
@@ -18,10 +29,11 @@ interface CaptainReviewItem {
 
 type Tone = "attention" | "danger" | "neutral";
 
-const kinds: Record<
-  string,
-  { label: Parameters<typeof uiText>[0]; tone: Tone }
-> = {
+interface ObservationKind {
+  label: Parameters<typeof uiText>[0];
+  tone: Tone;
+}
+const kinds: Partial<Record<string, ObservationKind>> = {
   assignment_settled: { label: "reviewSettled", tone: "neutral" },
   assignment_blocked: { label: "reviewBlocked", tone: "attention" },
   assignment_stalled: { label: "reviewStalled", tone: "attention" },
@@ -46,14 +58,16 @@ const marks: Record<Tone, keyof typeof light> = {
 
 /** The observations of a Captain review row: structured, or parsed from older text. */
 export function reviewItemsOf(message: MessageView): CaptainReviewItem[] {
-  if (message.author !== "system") return [];
+  if (message.author !== "system") {
+    return [];
+  }
   const structured = message.data.captainReview;
   if (
     structured &&
     typeof structured === "object" &&
     "reviews" in structured &&
     Array.isArray(structured.reviews)
-  )
+  ) {
     return structured.reviews.flatMap((value: unknown) => {
       if (!value || typeof value !== "object") return [];
       const source = value as Record<string, unknown>;
@@ -75,11 +89,14 @@ export function reviewItemsOf(message: MessageView): CaptainReviewItem[] {
         },
       ];
     });
+  }
   const open = message.text.indexOf("<captain-review>");
   const close = message.text.lastIndexOf("</captain-review>");
-  if (open < 0 || close <= open) return [];
+  if (open === -1 || close <= open) {
+    return [];
+  }
   const source = message.text.slice(open + "<captain-review>".length, close);
-  const headers = [...source.matchAll(/^(\d+)\. \[([^\]]+)\]\s?/gm)];
+  const headers = [...source.matchAll(/^(\d+)\. \[([^\]]+)\]\s?/gmu)];
   return headers.map((header, index) => {
     const start = (header.index ?? 0) + header[0].length;
     const end = headers[index + 1]?.index ?? source.length;
@@ -88,9 +105,10 @@ export function reviewItemsOf(message: MessageView): CaptainReviewItem[] {
     const detail = detailAt < 0 ? "" : content.slice(detailAt + 1).trim();
     let data: Record<string, unknown> = {};
     try {
-      const parsed: unknown = detail ? JSON.parse(detail) : {};
-      if (parsed && typeof parsed === "object")
-        data = parsed as Record<string, unknown>;
+      const parsed = detail !== "" ? parseJson(detail) : {};
+      if (isRecord(parsed)) {
+        data = parsed;
+      }
     } catch {
       // A truncated detail still leaves the readable body.
     }
@@ -108,7 +126,7 @@ export function CaptainReview(props: {
   items: CaptainReviewItem[];
   time: string;
   onPending?: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View style={{ borderWidth: 1, borderColor: c().border }}>
@@ -144,27 +162,31 @@ export function CaptainReview(props: {
 function Observation(props: {
   item: CaptainReviewItem;
   onPending?: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const fonts = Fonts();
   const host = useHost();
   const raw = signal(false);
-  const kind = () => kinds[props.item.kind];
-  const tone = () => kind()?.tone ?? "neutral";
-  const ordinary = () => tone() === "neutral";
-  const context = () => {
+  const kind = (): ObservationKind | undefined => kinds[props.item.kind];
+  const tone = (): Tone => kind()?.tone ?? "neutral";
+  const ordinary = (): boolean => tone() === "neutral";
+  const context = (): { label: string; open?: () => void }[] => {
     const data = props.item.data;
     const values: { label: string; open?: () => void }[] = [];
     if (typeof data.agentId === "string") {
       const name = host.agent(data.agentId)?.name;
-      if (name) values.push({ label: name });
+      if (name !== undefined && name !== "") {
+        values.push({ label: name });
+      }
     }
-    if (typeof data.taskNumber === "number")
+    if (typeof data.taskNumber === "number") {
       values.push({
         label: uiText("reviewTaskNumber", { number: data.taskNumber }),
       });
-    if (typeof data.interactionId === "string")
+    }
+    if (typeof data.interactionId === "string") {
       values.push({ label: uiText("reviewInboxChip"), open: props.onPending });
+    }
     return values;
   };
   return (

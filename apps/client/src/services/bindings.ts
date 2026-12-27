@@ -25,8 +25,14 @@ type TaskBindings = Pick<BoardTaskView, "projectId" | "projectIds">;
 /** Every project a conversation or a task works in, the first the one its sessions or runs start in. */
 export function projectsOf(item: Bindings | TaskBindings): string[] {
   const all = item.projectIds;
-  if (all !== undefined && all.length > 0) return all;
-  return item.projectId ? [item.projectId] : [];
+  if (all !== undefined && all.length > 0) {
+    return all;
+  }
+  return item.projectId !== undefined &&
+    item.projectId !== null &&
+    item.projectId !== ""
+    ? [item.projectId]
+    : [];
 }
 
 /** Whether a group works in a project, in any position. */
@@ -60,7 +66,9 @@ export function conversationProjectNames(
   const byId = new Map(projects.map((project) => [project.id, project]));
   const deletedById = new Map(deleted.map((project) => [project.id, project]));
   const ids = projectsOf(conversation);
-  if (ids.some((id) => byId.get(id)?.kind === "agent_home")) return null;
+  if (ids.some((id) => byId.get(id)?.kind === "agent_home")) {
+    return null;
+  }
   return ids
     .map((id) => byId.get(id)?.name ?? deletedById.get(id)?.name)
     .filter((name): name is string => name !== undefined)
@@ -77,7 +85,9 @@ export function workspacesOf(
   task: Pick<BoardTaskDetail, "projectId" | "workspace" | "workspaces">,
 ): ProjectWorkspace[] {
   const all = task.workspaces;
-  if (all !== undefined && all.length > 0) return all;
+  if (all !== undefined && all.length > 0) {
+    return all;
+  }
   const one: TaskWorkspace = task.workspace;
   return task.projectId === null ? [] : [{ projectId: task.projectId, ...one }];
 }

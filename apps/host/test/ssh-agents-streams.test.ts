@@ -3,6 +3,8 @@
  * again after session termination on the machine. Split out of `ssh-agents.test.ts` for parallel
  * Vitest execution.
  */
+import { sqlText, sqlNumber } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentResults, TaskResults } from "@yuki/client-contracts";
@@ -40,12 +42,14 @@ describe("SSH agent stream recovery", { timeout: 180_000 }, () => {
         projectId: project.id,
         tasks: [{ title: "Big", description: "Say a lot.", assignee: far.id }],
       });
-      const task = made.tasks[0]!;
+      const task = expectPresent(made.tasks[0]);
       await until(
         () => runOf(world, task.id)?.session_id != null,
         "the run's session",
       );
-      const sessionId = runOf(world, task.id)!.session_id!;
+      const sessionId = expectPresent(
+        expectPresent(runOf(world, task.id)).session_id,
+      );
       await world.follow(`sessions.${sessionId}`);
       // Where before, nothing after that record ever came: the run went on "working" with no
       // end and no word, and the machine's stream stayed stuck.
@@ -60,7 +64,8 @@ describe("SSH agent stream recovery", { timeout: 180_000 }, () => {
       expect(textOf(world, sessionId)).not.toContain("xxxxxxxxxx");
       await until(
         () =>
-          world.host.store.value<string>(
+          world.host.store.readValue(
+            sqlText,
             "SELECT status FROM task WHERE id = ?",
             task.id,
           ) === "in_review",
@@ -91,7 +96,7 @@ describe("SSH agent stream recovery", { timeout: 180_000 }, () => {
         conversationId: chat.id,
         text: "Say hello from over there.",
       });
-      await world.settled(chat.id, replies[0]!.id, "done");
+      await world.settled(chat.id, expectPresent(replies[0]).id, "done");
       const chatNative = nativeOf(world, await world.session(chat.id, far.id));
       // A task whose turn is long, and going, in a session of its own.
       longTurns(join(lab.home, "repo"), 160);
@@ -105,12 +110,14 @@ describe("SSH agent stream recovery", { timeout: 180_000 }, () => {
           ],
         },
       );
-      const task = tasks[0]!;
+      const task = expectPresent(tasks[0]);
       await until(
         () => runOf(world, task.id)?.session_id != null,
         "the run's session",
       );
-      const sessionId = runOf(world, task.id)!.session_id!;
+      const sessionId = expectPresent(
+        expectPresent(runOf(world, task.id)).session_id,
+      );
       await world.follow(`sessions.${sessionId}`);
       await until(
         () => pieces(world, sessionId).length >= 3,
@@ -124,7 +131,9 @@ describe("SSH agent stream recovery", { timeout: 180_000 }, () => {
         sessionId: chatNative,
       });
       await goneFrom(world, host.id, chatNative);
-      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 1500);
+      });
       expect(runOf(world, task.id)?.status).toBe("running");
       // Its turn says on to its end: the run is the run it was, with nothing of a failure in it.
       const run = await runIs(world, task.id, "completed");
@@ -171,7 +180,7 @@ describe("SSH agent stream recovery", { timeout: 180_000 }, () => {
             .slice(from)
             .map((row) => saidOf(row.message))
             .join("\n")
-            .matchAll(/piece (\d+)\/\d+/g),
+            .matchAll(/piece (\d+)\/\d+/gu),
         ].map((one) => Number(one[1]));
 
       // A conversation's first turn, read to its end.
@@ -180,7 +189,11 @@ describe("SSH agent stream recovery", { timeout: 180_000 }, () => {
         conversationId: conversation.id,
         text: "Say hello from over there.",
       });
-      await world.settled(conversation.id, first.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(first.replies[0]).id,
+        "done",
+      );
       const session = await world.session(conversation.id, far.id);
       await until(
         () => piecesAfter(session, 0).length === 40,
@@ -224,7 +237,11 @@ describe("SSH agent stream recovery", { timeout: 180_000 }, () => {
       lab.ssh.drop();
       await lab.standing(host.id, "reconnecting");
       await lab.standing(host.id, "connected");
-      await world.settled(conversation.id, second.replies[0]!.id, "done");
+      await world.settled(
+        conversation.id,
+        expectPresent(second.replies[0]).id,
+        "done",
+      );
       await until(
         () => piecesAfter(session, before).length === 40,
         "the whole second turn in the transcript",
@@ -253,14 +270,18 @@ describe("SSH agent stream recovery", { timeout: 180_000 }, () => {
       expect(textOf(world, session)).not.toMatch(ENDED_THERE);
       // What the host keeps of the session is the new stream alone, from its first record, and
       // the client's book of it says where that stream stands.
-      const mirror = world.host.ssh.runtimes(host.machineId).mirrorOf(native)!;
+      const mirror = expectPresent(
+        world.host.ssh.runtimes(host.machineId).mirrorOf(native),
+      );
       const records = mirror.kernel.records();
       expect(records.map((one) => one.seq)).toEqual(
         Array.from({ length: records.length }, (_value, at) => at),
       );
       expect(JSON.stringify(records)).toContain("once more");
       expect(
-        world.host.ssh.program(host.machineId)!.sessions.get(native),
+        expectPresent(world.host.ssh.program(host.machineId)).sessions.get(
+          native,
+        ),
       ).toMatchObject({
         hostId: session,
         dead: false,
@@ -269,7 +290,7 @@ describe("SSH agent stream recovery", { timeout: 180_000 }, () => {
 
       // Nothing of it was a failure: not in the host's log, not in the host's Details.
       expect(world.logs.join("\n")).not.toMatch(
-        /records did not come|past the end/,
+        /records did not come|past the end/u,
       );
       const details = await lab.details(host.id);
       expect(details.host.connection).toMatchObject({
@@ -277,7 +298,7 @@ describe("SSH agent stream recovery", { timeout: 180_000 }, () => {
         program: { status: "running" },
       });
       expect(details.log).not.toMatch(
-        /past the end|records did not come|\(error\)|connection failed/,
+        /past the end|records did not come|\(error\)|connection failed/u,
       );
       const launches = readFileSync(trace, "utf8")
         .split("\n")
@@ -324,18 +345,19 @@ describe("SSH agent stream recovery", { timeout: 180_000 }, () => {
           },
         ],
       });
-      const task = made.tasks[0]!;
+      const task = expectPresent(made.tasks[0]);
       const run = await runIs(world, task.id, "completed");
       expect(run).toMatchObject({ error: null, reported: 1 });
       await until(
         () =>
-          world.host.store.value<string>(
+          world.host.store.readValue(
+            sqlText,
             "SELECT status FROM task WHERE id = ?",
             task.id,
           ) === "in_review",
         "the task to be in review",
       );
-      const runSession = run.session_id!;
+      const runSession = expectPresent(run.session_id);
       await world.follow(`sessions.${runSession}`);
       await until(
         () => textOf(world, runSession).includes("The tool said:"),
@@ -358,7 +380,8 @@ describe("SSH agent stream recovery", { timeout: 180_000 }, () => {
       });
       await until(
         () =>
-          world.host.store.value<number>(
+          world.host.store.readValue(
+            sqlNumber,
             "SELECT COUNT(*) FROM task_run WHERE task_id = ? AND status IN ('completed', 'failed')",
             task.id,
           ) === 2,
@@ -371,7 +394,8 @@ describe("SSH agent stream recovery", { timeout: 180_000 }, () => {
       });
       await until(
         () =>
-          world.host.store.value<string>(
+          world.host.store.readValue(
+            sqlText,
             "SELECT status FROM task WHERE id = ?",
             task.id,
           ) === "in_review",
@@ -385,10 +409,9 @@ describe("SSH agent stream recovery", { timeout: 180_000 }, () => {
       expect(world.transcript(runSession).length).toBeGreaterThan(rows + 1);
       expect(textOf(world, runSession)).not.toMatch(ENDED_THERE);
       // The stream the host keeps of the session is the new one, from its first record.
-      const records = world.host.ssh
-        .runtimes(host.machineId)
-        .mirrorOf(runNative)!
-        .kernel.records();
+      const records = expectPresent(
+        world.host.ssh.runtimes(host.machineId).mirrorOf(runNative),
+      ).kernel.records();
       expect(records.map((one) => one.seq)).toEqual(
         Array.from({ length: records.length }, (_value, at) => at),
       );
@@ -397,7 +420,7 @@ describe("SSH agent stream recovery", { timeout: 180_000 }, () => {
       // Nothing of it was a failure: not in the host's log, not in the host's Details, and no
       // MCP server of the CLI's was turned away from its bridge on the machine.
       expect(world.logs.join("\n")).not.toMatch(
-        /records did not come|past the end/,
+        /records did not come|past the end/u,
       );
       const details = await lab.details(host.id);
       expect(details.host.connection).toMatchObject({
@@ -405,7 +428,7 @@ describe("SSH agent stream recovery", { timeout: 180_000 }, () => {
         program: { status: "running" },
       });
       expect(details.log).not.toMatch(
-        /past the end|records did not come|\(error\)|connection failed/,
+        /past the end|records did not come|\(error\)|connection failed/u,
       );
       expect(
         readFileSync(

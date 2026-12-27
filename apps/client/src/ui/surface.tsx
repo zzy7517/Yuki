@@ -1,6 +1,6 @@
 import { radius } from "./tokens";
-import type { JSX, ViewRef, ViewStyle } from "nsh";
-import { View } from "nsh";
+import { type JSX, type ViewRef, type ViewStyle, View } from "nsh";
+
 import { colors } from "./theme";
 import { createPressable } from "./behaviors";
 
@@ -8,9 +8,9 @@ export function Separator(props: {
   orientation?: "horizontal" | "vertical";
   tone?: "border" | "strong";
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   const c = colors();
-  const vertical = () => props.orientation === "vertical";
+  const vertical = (): boolean => props.orientation === "vertical";
   return (
     <View
       accessibilityElementsHidden
@@ -36,17 +36,18 @@ export function Card(props: {
   testID?: string;
   style?: ViewStyle;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   const press = createPressable({
     label: () => props.accessibilityLabel,
     selected: () => props.selected,
-    hoverBackground: () => (props.selected ? c().selected : c().selectedSoft),
+    hoverBackground: () =>
+      props.selected === true ? c().selected : c().selectedSoft,
     onPress: props.onPress,
   });
   const baseStyle = (): ViewStyle => ({
     borderWidth: 1,
-    borderColor: props.selected ? c().ink : c().border,
+    borderColor: props.selected === true ? c().ink : c().border,
     borderRadius: radius.lg,
     backgroundColor: props.surface ? c()[props.surface] : undefined,
     padding: props.padding,

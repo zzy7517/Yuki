@@ -1,3 +1,4 @@
+import { expectPresent } from "../../../test/expect-present";
 import {
   chmodSync,
   mkdtempSync,
@@ -11,8 +12,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach, it, expect } from "vitest";
-import { workspaceFile, type WorkspaceOp } from "@yuki/remote/workspace-file";
-import { workspaceFilesFs, walkProjectFiles } from "@yuki/remote/project-files";
+import { workspaceFile, type WorkspaceOp } from "@yuki/reposcan/workspace-file";
+import {
+  workspaceFilesFs,
+  walkProjectFiles,
+} from "@yuki/reposcan/project-files";
 import { TaskWorkspace } from "../src/tasks/task-workspace";
 import { machineAt, type MachineDeps } from "../src/machine-work";
 
@@ -28,7 +32,9 @@ beforeEach(() => {
     writeFileSync(at(id), "first\n");
   }
 });
-afterEach(() => rmSync(root, { recursive: true, force: true }));
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+});
 
 function panel(
   ids = ["project", "second"],
@@ -69,10 +75,10 @@ function panel(
       }),
     chat: () => ({
       directoryIds: ids,
-      projectId: ids[0]!,
+      projectId: expectPresent(ids[0]),
       kind: "group",
       members,
-      ...(taskId ? { taskId } : {}),
+      ...(taskId !== undefined && taskId !== "" ? { taskId } : {}),
     }),
     tasks: () => [
       {
@@ -87,13 +93,14 @@ function panel(
 
 it("keeps identical files separate across chat projects and task checkout", async () => {
   const api = panel();
-  const version = (await api.file(chat, file, "second")).edit!.version;
+  const fileState = await api.file(chat, file, "second");
+  const version = expectPresent(fileState.edit).version;
   await expect(
     api.save(chat, file, version, "other", "project"),
   ).rejects.toMatchObject({ problem: { code: "file_changed" } });
   await api.save(chat, file, version, "second", "second");
   const task = await api.file("task", file);
-  await api.save("task", file, task.edit!.version, "task");
+  await api.save("task", file, expectPresent(task.edit).version, "task");
   expect(readFileSync(at("project"), "utf8")).toBe("first\n");
   expect(readFileSync(at("second"), "utf8")).toBe("second");
   expect(readFileSync(at("worktree"), "utf8")).toBe("task");
@@ -110,20 +117,21 @@ it("checks agent_home membership, execution chats and machines", async () => {
   expect((await api.status(chat)).isGit).toBe(false);
   const before = await api.file(chat, file);
   await expect(
-    api.save(chat, file, before.edit!.version, "\uFEFFtext"),
+    api.save(chat, file, expectPresent(before.edit).version, "\uFEFFtext"),
   ).rejects.toMatchObject({ problem: { code: "read_only" } });
   expect(readFileSync(at("home"), "utf8")).toBe("first\n");
-  await api.save(chat, file, before.edit!.version, "");
+  await api.save(chat, file, expectPresent(before.edit).version, "");
   expect(readFileSync(at("home"), "utf8")).toBe("");
   for (const denied of [
     panel(["home"]),
     panel(["home"], ["peer"]),
     panel(["project"], ["remote"]),
     panel(["project"], ["agent"], "task"),
-  ])
+  ]) {
     await expect(denied.file(chat, file)).rejects.toMatchObject({
       problem: { code: "no_workspace" },
     });
+  }
   await expect(
     panel(["project", "elsewhere"]).status(chat, "elsewhere"),
   ).rejects.toThrow();
@@ -134,7 +142,7 @@ it("round trips UTF-8 BOM, CRLF and missing final newline; refuses partial or am
   writeFileSync(at("project"), "\uFEFFone\r\ntwo");
   const before = await api.file(chat, file);
   expect(before.edit?.finalNewline).toBe(false);
-  await api.save(chat, file, before.edit!.version, "一\n二");
+  await api.save(chat, file, expectPresent(before.edit).version, "一\n二");
   expect(readFileSync(at("project"), "utf8")).toBe("\uFEFF一\r\n二");
   for (const bytes of [
     "a\r\nb\n",
@@ -142,12 +150,12 @@ it("round trips UTF-8 BOM, CRLF and missing final newline; refuses partial or am
     Buffer.from([255]),
     "a".repeat(2001),
     "x\n".repeat(8001),
-    "a".repeat(600000),
+    "a".repeat(600_000),
   ]) {
     writeFileSync(at("project"), bytes);
     expect((await api.file(chat, file)).edit).toBeUndefined();
     await expect(
-      api.save(chat, file, before.edit!.version, "no"),
+      api.save(chat, file, expectPresent(before.edit).version, "no"),
     ).rejects.toThrow();
   }
 });
@@ -157,15 +165,17 @@ it("rejects an external write, a competing save and deletion without recreating 
   const before = await api.file(chat, file);
   writeFileSync(at("project"), "agent");
   await expect(
-    api.save(chat, file, before.edit!.version, "lost"),
+    api.save(chat, file, expectPresent(before.edit).version, "lost"),
   ).rejects.toMatchObject({ problem: { code: "file_changed" } });
   expect(readFileSync(at("project"), "utf8")).toBe("agent");
-  const ver = (await api.file(chat, file)).edit!.version;
+  const fileState = await api.file(chat, file);
+  const ver = expectPresent(fileState.edit).version;
   const results = await Promise.allSettled(
     ["a", "b"].map((value) => api.save(chat, file, ver, value)),
   );
   expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
-  const next = (await api.file(chat, file)).edit!.version;
+  const afterSave = await api.file(chat, file);
+  const next = expectPresent(afterSave.edit).version;
   rmSync(at("project"));
   await expect(api.save(chat, file, next, "gone")).rejects.toThrow();
   expect((await api.file(chat, file)).kind).toBe("missing");
@@ -181,10 +191,11 @@ it("lists and edits only regular files under the root", async () => {
     "linked/same.txt",
     "../home/same.txt",
     ".git/config",
-  ])
+  ]) {
     await expect(api.file(chat, name)).rejects.toMatchObject({
       problem: { code: "bad_path" },
     });
+  }
 });
 
 it("refreshes HEAD-to-disk changes after a save including staged and new nested files", async () => {
@@ -210,7 +221,7 @@ it("refreshes HEAD-to-disk changes after a save including staged and new nested 
   writeFileSync(join(path("project"), "src/new"), "hello");
   const api = panel();
   const base = await api.file(chat, file);
-  await api.save(chat, file, base.edit!.version, "saved\n");
+  await api.save(chat, file, expectPresent(base.edit).version, "saved\n");
   const status = await api.status(chat);
   expect(status.changes).toMatchObject([
     { staged: true, unstaged: true, plus: 1, minus: 1 },
@@ -237,7 +248,9 @@ it("routes a remote task's tree, read, save and stale version through the SSH ma
       workspace: (id: string, op: WorkspaceOp) => {
         expect(id).toBe("ssh");
         expect(op.root).toBe(path("worktree"));
-        calls.push(op.save ? "save" : op.path ? "file" : "root");
+        const target =
+          op.path !== undefined && op.path !== "" ? "file" : "root";
+        calls.push(op.save ? "save" : target);
         return workspaceFile(op);
       },
       files: (id: string, dir: string, limit: number, confined: boolean) => {
@@ -291,9 +304,9 @@ it("routes a remote task's tree, read, save and stale version through the SSH ma
   });
   expect((await api.tree("task")).files).toEqual([file]);
   const { edit } = await api.file("task", file);
-  await api.save("task", file, edit!.version, "remote");
+  await api.save("task", file, expectPresent(edit).version, "remote");
   await expect(
-    api.save("task", file, edit!.version, "stale"),
+    api.save("task", file, expectPresent(edit).version, "stale"),
   ).rejects.toMatchObject({ problem: { code: "file_changed" } });
   expect(readFileSync(at("worktree"), "utf8")).toBe("remote");
   expect(readFileSync(at("project"), "utf8")).toBe("first\n");
@@ -335,10 +348,11 @@ it("returns the task PNG pixels for a read-only preview", async () => {
     "dir/picker.png",
     "../picker.png",
     ".git/picker.png",
-  ])
+  ]) {
     await expect(read(name)).rejects.toMatchObject({
       problem: { code: "bad_path" },
     });
+  }
   writeFileSync(path("worktree/raw.bin"), Buffer.from(data, "base64"));
   expect(await read("raw.bin")).toEqual({
     path: "raw.bin",

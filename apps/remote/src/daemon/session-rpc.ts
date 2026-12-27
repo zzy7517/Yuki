@@ -1,3 +1,4 @@
+import { isRecord } from "@yuki/json";
 import type { ControlOutcome, GoalSetOptions, Session } from "@botiverse/oar";
 import {
   ErrorCode,
@@ -13,7 +14,7 @@ import { isValidProfileId, nativeUsage } from "@yuki/runtimes";
 import type { Client, Entry } from "./daemon-state";
 import type { McpBridges } from "./mcp-bridges";
 import { badRequest, Refused, remoteError } from "./errors";
-import { isRecord, rpcGroup, text, type Handling, type Transport } from "./rpc";
+import { rpcGroup, text, type Handling, type Transport } from "./rpc";
 import type { Services } from "./services";
 
 type SessionMethod = Extract<MethodName, `session.${string}`>;
@@ -213,8 +214,9 @@ export function sessionHandlers(
       }
   > => {
     const { op } = params;
-    if (typeof op !== "string" || op.length === 0)
+    if (typeof op !== "string" || op.length === 0) {
       throw badRequest("op must be a word");
+    }
     const args = params.args ?? {};
     if (!isRecord(args)) {
       throw badRequest("args must be an object");

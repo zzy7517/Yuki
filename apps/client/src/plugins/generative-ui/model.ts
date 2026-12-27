@@ -18,7 +18,9 @@ const PATCH_CACHE_MAX = 64;
 const INLINE_DIFF_CACHE_MAX = 512;
 
 function lruGet<K, V>(cache: Map<K, V>, key: K): V | undefined {
-  if (!cache.has(key)) return undefined;
+  if (!cache.has(key)) {
+    return undefined;
+  }
   const value = cache.get(key) as V;
   cache.delete(key);
   cache.set(key, value);
@@ -30,7 +32,9 @@ function lruSet<K, V>(cache: Map<K, V>, key: K, value: V, max: number): V {
   cache.set(key, value);
   while (cache.size > max) {
     const oldest = cache.keys().next().value;
-    if (oldest === undefined) break;
+    if (oldest === undefined) {
+      break;
+    }
     cache.delete(oldest);
   }
   return value;
@@ -56,7 +60,9 @@ export function parseOpenUiCached(
     return parseOpenUiLang(code, { streaming: true });
   }
   const hit = lruGet(parsedOpenUiCache, code);
-  if (hit !== undefined) return hit;
+  if (hit !== undefined) {
+    return hit;
+  }
   return lruSet(
     parsedOpenUiCache,
     code,
@@ -71,7 +77,9 @@ export function evaluateOpenUiCached(
   program: OpenUiProgram,
 ): OpenUiEvalResult {
   const hit = lruGet(evaluatedOpenUiCache, code);
-  if (hit !== undefined) return hit;
+  if (hit !== undefined) {
+    return hit;
+  }
   return lruSet(
     evaluatedOpenUiCache,
     code,
@@ -140,7 +148,7 @@ export function openUiFrom(
   };
 }
 
-const HUNK_HEADER = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/;
+const HUNK_HEADER = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/u;
 
 /**
  * Parse a unified diff string (`@@ -a,b +c,d @@` or plain `+/-` lines) into
@@ -152,8 +160,10 @@ export function parseUnifiedPatchHunks(
 ): { hunks: WorkspaceDiffHunk[]; plus: number; minus: number } {
   const cacheKey = `${String(defaultStartLine)}\0${patch}`;
   const cached = lruGet(patchHunksCache, cacheKey);
-  if (cached !== undefined) return cached;
-  const rawLines = patch.replace(/\r\n?/g, "\n").split("\n");
+  if (cached !== undefined) {
+    return cached;
+  }
+  const rawLines = patch.replaceAll(/\r\n?/gu, "\n").split("\n");
   const hunks: WorkspaceDiffHunk[] = [];
   let current: {
     oldStart: number;
@@ -165,12 +175,18 @@ export function parseUnifiedPatchHunks(
   let minus = 0;
 
   const flush = (): void => {
-    if (!current || current.lines.length === 0) return;
+    if (!current || current.lines.length === 0) {
+      return;
+    }
     let oldLines = 0;
     let newLines = 0;
     for (const line of current.lines) {
-      if (line.kind !== "add") oldLines += 1;
-      if (line.kind !== "del") newLines += 1;
+      if (line.kind !== "add") {
+        oldLines += 1;
+      }
+      if (line.kind !== "del") {
+        newLines += 1;
+      }
     }
     hunks.push({
       oldStart: current.oldStart,
@@ -189,7 +205,7 @@ export function parseUnifiedPatchHunks(
       raw.startsWith("index ") ||
       raw.startsWith("--- ") ||
       raw.startsWith("+++ ") ||
-      raw === "\\ No newline at end of file"
+      raw === String.raw`\ No newline at end of file`
     ) {
       continue;
     }
@@ -207,7 +223,9 @@ export function parseUnifiedPatchHunks(
       continue;
     }
     if (!current) {
-      if (raw === "") continue;
+      if (raw === "") {
+        continue;
+      }
       const start = Math.max(1, Math.trunc(defaultStartLine));
       current = { oldStart: start, newStart: start, heading: "", lines: [] };
     }
@@ -252,8 +270,12 @@ export function diffRowsOfHunk(hunk: WorkspaceDiffHunk): OpenUiDiffRow[] {
         | "-",
       text: line.text,
     };
-    if (line.kind !== "add") oldLine += 1;
-    if (line.kind !== "del") newLine += 1;
+    if (line.kind !== "add") {
+      oldLine += 1;
+    }
+    if (line.kind !== "del") {
+      newLine += 1;
+    }
     return entry;
   });
 
@@ -264,7 +286,9 @@ export function diffRowsOfHunk(hunk: WorkspaceDiffHunk): OpenUiDiffRow[] {
       continue;
     }
     let end = i + 1;
-    while (end < rows.length && rows[end]?.sign) end += 1;
+    while (end < rows.length && rows[end]?.sign) {
+      end += 1;
+    }
     const block = rows.slice(i, end);
     const dels = block.filter((r) => r.sign === "-");
     const adds = block.filter((r) => r.sign === "+");
@@ -284,7 +308,11 @@ export function diffRowsOfHunk(hunk: WorkspaceDiffHunk): OpenUiDiffRow[] {
 
 /** Word-level diff tokens for a single paired diff row. */
 export function diffInlineTokens(row: OpenUiDiffRow) {
-  if (!row.compare || row.text.length + row.compare.length > 1600) {
+  if (
+    row.compare === undefined ||
+    row.compare === "" ||
+    row.text.length + row.compare.length > 1600
+  ) {
     return undefined;
   }
   const cacheKey = `${row.sign}\0${row.text}\0${row.compare}`;
@@ -313,7 +341,9 @@ export function diffInlineTokens(row: OpenUiDiffRow) {
 }
 
 export function extractAnnotations(raw: unknown): OpenUiDiffAnnotation[] {
-  if (!Array.isArray(raw)) return [];
+  if (!Array.isArray(raw)) {
+    return [];
+  }
   const out: OpenUiDiffAnnotation[] = [];
   for (const item of raw) {
     if (
@@ -328,7 +358,9 @@ export function extractAnnotations(raw: unknown): OpenUiDiffAnnotation[] {
     const line = typeof props.line === "number" ? Math.trunc(props.line) : 0;
     const label = typeof props.label === "string" ? props.label.trim() : "";
     const body = typeof props.body === "string" ? props.body.trim() : "";
-    if (!label && !body) continue;
+    if (!label && !body) {
+      continue;
+    }
     const rawTone = props.tone;
     const tone: OpenUiDiffAnnotation["tone"] =
       rawTone === "neutral" ||
@@ -355,7 +387,9 @@ export function openUiToMarkdown(
   const lines: string[] = [];
   const visit = (node: unknown, depth = 1): void => {
     if (Array.isArray(node)) {
-      for (const item of node) visit(item, depth);
+      for (const item of node) {
+        visit(item, depth);
+      }
       return;
     }
     if (
@@ -380,7 +414,9 @@ export function openUiToMarkdown(
       case "Section": {
         const heading = typeof p.title === "string" ? p.title : "";
         const prefix = "#".repeat(Math.min(6, Math.max(2, depth)));
-        if (heading) lines.push("", `${prefix} ${heading}`);
+        if (heading) {
+          lines.push("", `${prefix} ${heading}`);
+        }
         if (typeof p.description === "string" && p.description.trim()) {
           lines.push("", p.description.trim());
         }
@@ -392,7 +428,9 @@ export function openUiToMarkdown(
         break;
       case "Tab": {
         const label = typeof p.label === "string" ? p.label : "";
-        if (label) lines.push("", `### ${label}`);
+        if (label) {
+          lines.push("", `### ${label}`);
+        }
         visit(p.children, depth + 1);
         break;
       }

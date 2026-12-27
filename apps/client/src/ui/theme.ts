@@ -1,13 +1,19 @@
-import type { TextStyle, ViewStyle } from "nsh";
+import {
+  type TextStyle,
+  type ViewStyle,
+  colorScheme,
+  context,
+  platform,
+} from "nsh";
 import { readingColors } from "./colors";
-import type { DensityName, TextVariant } from "./tokens";
-import { colorScheme, context, platform } from "nsh";
+import { type DensityName, type TextVariant, densities, focus } from "./tokens";
+
 import inter from "../../assets/Inter-Variable.woff2";
 import instrumentSans from "../../assets/InstrumentSans-Variable.woff2";
 import ibmPlexMono from "../../assets/IBMPlexMono-Regular.woff2";
 import "../../assets/IBMPlexMono-Medium.woff2";
 import "../../assets/IBMPlexMono-SemiBold.woff2";
-import { densities, focus } from "./tokens";
+
 export type { TextVariant } from "./tokens";
 
 /** Media stays on a dark backing even when the surrounding UI is light. */
@@ -134,7 +140,7 @@ export const dark: typeof light = {
 
 export const Palette = context<() => typeof light>(() => light);
 
-export function colors() {
+export function colors(): () => typeof light {
   return Palette();
 }
 
@@ -190,15 +196,17 @@ export const Fonts = context<() => { interface: string; mono: string }>(() => ({
   mono: "",
 }));
 
-export function fontFamily(family: string, fallback = systemFont) {
-  if (!family.trim()) return fallback;
+export function fontFamily(family: string, fallback = systemFont): string {
+  if (!family.trim()) {
+    return fallback;
+  }
   return `${JSON.stringify(family.trim())}, ${fallback}`;
 }
 
 /** A monospace surface's stack: the monospace font chosen in Appearance, then, for an empty
  * setting, `monospaceFont`. It does not follow the interface font: what is set in monospace is
  * so for its width, and the interface font may not have one. */
-export function monoFontFamily(fonts: { mono: string }) {
+export function monoFontFamily(fonts: { mono: string }): string {
   return fontFamily(fonts.mono, monospaceFont);
 }
 
@@ -290,7 +298,7 @@ const typeScale: Record<TextVariant, Record<Layout, TextFace>> = {
  * regular look is not the regular defaults (a 28px control): `const compact = inCompact();`. */
 export function inCompact() {
   const density = Density();
-  return () => density() === "compact";
+  return (): boolean => density() === "compact";
 }
 
 /** The type scale in the current layout: `const type = textFaces();` then
@@ -302,8 +310,11 @@ export function textFaces() {
 
 /** `{ fontSize, lineHeight }` of a role, for a style that is not a `Label`
  * (a text input, a TextView's styles). */
-export function textStyle(face: TextFace, leading: "line" | "prose" = "line") {
-  return { fontSize: face.size, lineHeight: face[leading] };
+export function textStyle(
+  typeface: TextFace,
+  leading: "line" | "prose" = "line",
+): { fontSize: number; lineHeight: number } {
+  return { fontSize: typeface.size, lineHeight: typeface[leading] };
 }
 
 /** Keep the platform's stroke weight in prose. Dark controls keep their lighter edges. */

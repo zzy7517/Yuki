@@ -1,6 +1,6 @@
 import { trackPopup } from "./behaviors/dismissable";
-import type { JSX, ViewStyle } from "nsh";
-import { reduceMotion } from "nsh";
+import { type JSX, type ViewStyle, reduceMotion } from "nsh";
+
 import { Popover as BasePopover } from "nsh/base";
 import { menuMotion } from "./motion";
 import { colors } from "./theme";
@@ -21,10 +21,11 @@ export function Popover(props: {
   popupStyle?: ViewStyle;
   onOpenChange: (open: boolean) => void;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   trackPopup(() => props.open);
   const c = colors();
-  const motionAlign = () => (props.align === "end" ? "end" : "start");
+  const motionAlign = (): "end" | "start" =>
+    props.align === "end" ? "end" : "start";
   const rise = () => menuMotion(motionAlign(), reduceMotion());
   return (
     <BasePopover
@@ -33,7 +34,9 @@ export function Popover(props: {
       align={props.align ?? "start"}
       offset={props.offset ?? space[4]}
       margin={props.margin ?? space[8]}
-      onOpenChange={(event) => props.onOpenChange(event.open)}
+      onOpenChange={(event) => {
+        props.onOpenChange(event.open);
+      }}
       popupStyle={{
         borderWidth: 1,
         borderColor: c().border,

@@ -1,9 +1,7 @@
-import type { SkillMark } from "./library";
-import { View } from "nsh";
-import { row } from "../../../components/theme";
-import { space } from "../../../components/tokens";
-import { Badge } from "../../../ui";
-import { markLabel } from "./library";
+import { type SkillMark, markLabel } from "./library";
+import { View, type JSX } from "nsh";
+
+import { Badge, row, space } from "../../../ui";
 
 /**
  * What in a skill asks to be looked at, as small badges say it: changed here, an update that
@@ -14,7 +12,7 @@ export function SkillMarks(props: {
   marks: readonly SkillMark[];
   /** Space above, where the marks follow a line of text. */
   top?: boolean;
-}) {
+}): JSX.Element {
   return (
     <If when={props.marks.length > 0}>
       <View
@@ -22,7 +20,7 @@ export function SkillMarks(props: {
           ...row,
           flexWrap: "wrap",
           gap: space[4],
-          paddingTop: props.top ? space[4] : 0,
+          paddingTop: props.top === true ? space[4] : 0,
         }}
       >
         <Each of={[...props.marks]} key={(mark) => mark.key}>

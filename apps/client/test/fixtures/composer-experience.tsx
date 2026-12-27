@@ -1,3 +1,4 @@
+import { type Layout, Button, Palette, Screen } from "../../src/ui";
 import type {
   AgentView,
   InteractionView,
@@ -5,8 +6,8 @@ import type {
   MessageView,
 } from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
-import type { Layout } from "../../src/components";
-import { Button, Palette, palette, Screen } from "../../src/components";
+import { palette } from "../../src/components";
+
 import { Question } from "../../src/pages/chat/approvals";
 import { CardKeys, type CardRef } from "../../src/pages/chat/card-keys";
 import { Composer } from "../../src/pages/chat/composer";
@@ -39,7 +40,7 @@ function makeAgent(id: string, name: string): AgentView {
 
 function Fixture() {
   const url = UrlScheme.url() ?? "";
-  const widthOverride = Number(/width=(\d+)/.exec(url)?.[1] ?? 0) || undefined;
+  const widthOverride = Number(/width=(\d+)/u.exec(url)?.[1] ?? 0) || undefined;
   const inPlace = url.includes("inPlace=1");
   const host = createHost();
   host.address.set({ origin: "http://example.invalid" });
@@ -47,7 +48,9 @@ function Fixture() {
   const held = signal<MessageView[]>([]);
   const question = signal<InteractionView | undefined>(undefined);
   const log = signal<string[]>([]);
-  const record = (entry: string) => log.update((prev) => [...prev, entry]);
+  const record = (entry: string) => {
+    log.update((prev) => [...prev, entry]);
+  };
 
   const members: MemberView[] = [
     {
@@ -99,7 +102,7 @@ function Fixture() {
             conversationId: "conv-exp",
             requests: 4,
             input: 20_000,
-            output: 4_000,
+            output: 4000,
             cacheRead: 40_000,
             cacheWrite: 0,
             reasoning: 0,
@@ -148,7 +151,9 @@ function Fixture() {
     if (target === "conversations" && action === "editQueuedLock") {
       const id = String(args?.messageId ?? "");
       const exists = held().some((item) => item.id === id);
-      if (!exists) return { conversationId: "conv-exp", locked: false };
+      if (!exists) {
+        return { conversationId: "conv-exp", locked: false };
+      }
       held.update((list) =>
         list.map((item) =>
           item.id === id
@@ -179,7 +184,9 @@ function Fixture() {
       let savedMessage: MessageView | undefined;
       held.update((list) =>
         list.map((item) => {
-          if (item.id !== id) return item;
+          if (item.id !== id) {
+            return item;
+          }
           savedMessage = {
             ...item,
             text,
@@ -294,16 +301,18 @@ function Fixture() {
                 <Button label="Queue two" onPress={addHeldMessages} />
                 <Button
                   label="Deliver first held"
-                  onPress={() =>
+                  onPress={() => {
                     held.update((list) =>
                       list.filter((item) => item.id !== "held-1"),
-                    )
-                  }
+                    );
+                  }}
                 />
                 <Button label="Arrive question" onPress={arriveQuestion} />
                 <Button
                   label="Clear question"
-                  onPress={() => question.set(undefined)}
+                  onPress={() => {
+                    question.set(undefined);
+                  }}
                 />
               </View>
               <View style={{ flex: 1 }} />

@@ -1,26 +1,27 @@
 import type { NativeChildView } from "@yuki/client-contracts";
-import { View } from "nsh";
+import { View, type JSX } from "nsh";
+
+import { canHover, touchScreen } from "../../ui/pointer";
+import { LinearStatusIcon } from "../../components/status-dot";
+
+import { uiText } from "../../i18n";
+import { useHost } from "../../services/host";
 import {
+  CopyButton,
+  Disclosure,
   colors,
   focusRing,
   Icon,
   Label,
   row,
   Selectable,
-} from "../../components";
-import { canHover, touchScreen } from "../../ui/pointer";
-import { LinearStatusIcon } from "../../components/status-dot";
-import {
   border,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { useHost } from "../../services/host";
-import { CopyButton, Disclosure } from "../../ui";
+} from "../../ui";
 
 import {
   nativeChildStatusKind,
@@ -28,10 +29,10 @@ import {
   nativeChildStatusTone,
 } from "../../services/native-child-status";
 
-function childMeta(child: NativeChildView) {
+function childMeta(child: NativeChildView): string {
   return [
     nativeChildStatusLabel(child.status),
-    child.background ? uiText("centerSubagentBackground") : "",
+    child.background === true ? uiText("centerSubagentBackground") : "",
     child.model,
     (child.rounds ?? 1) > 1
       ? uiText("centerSubagentRounds", { count: child.rounds ?? 1 })
@@ -43,10 +44,18 @@ function childMeta(child: NativeChildView) {
 
 function indentForDepth(depth: number | undefined): number {
   const level = Math.min(Math.max(0, depth ?? 0), 4);
-  if (level === 0) return 0;
-  if (level === 1) return space[16];
-  if (level === 2) return space[32];
-  if (level === 3) return space[48];
+  if (level === 0) {
+    return 0;
+  }
+  if (level === 1) {
+    return space[16];
+  }
+  if (level === 2) {
+    return space[32];
+  }
+  if (level === 3) {
+    return space[48];
+  }
   return space[64];
 }
 
@@ -54,17 +63,17 @@ function indentForDepth(depth: number | undefined): number {
 export function AgentTree(props: {
   nodes: NativeChildView[];
   onOpen?: ((child: NativeChildView) => void) | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
-  const canOpen = () =>
+  const canOpen = (): boolean =>
     Boolean(props.onOpen) && host.can("sessions.nativeChildDetail");
 
   return (
     <Each of={props.nodes} key={(node) => node.id}>
       {(node, index) => {
-        const failed = () => node().status === "failed";
-        const last = () => index() === props.nodes.length - 1;
+        const failed = (): boolean => node().status === "failed";
+        const last = (): boolean => index() === props.nodes.length - 1;
         return (
           <View
             style={{
@@ -187,9 +196,7 @@ export function AgentTree(props: {
                     <View style={{ ...row, gap: space[8] }}>
                       <Disclosure.Trigger
                         label={uiText("runOutput")}
-                        accessibilityLabel={
-                          node().name + " · " + uiText("runOutput")
-                        }
+                        accessibilityLabel={`${node().name} · ${uiText("runOutput")}`}
                         style={{
                           flex: 1,
                           minHeight: touchScreen ? control.touch : control.sm,

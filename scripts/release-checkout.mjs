@@ -4,6 +4,8 @@ import { execFileSync } from "node:child_process";
 export function cleanCheckoutHead(cwd) {
   const git = (...args) =>
     execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
-  if (git("status", "--porcelain", "--untracked-files=normal")) return null;
+  if (git("status", "--porcelain", "--untracked-files=normal")) {
+    return null;
+  }
   return git("rev-parse", "HEAD");
 }

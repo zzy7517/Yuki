@@ -1,6 +1,22 @@
-import type { JSX, ViewStyle } from "nsh";
-import type { IconName } from "../ui/icons";
 import {
+  Button,
+  Selectable,
+  motion,
+  Icon,
+  Label,
+  Fonts,
+  monoFontFamily,
+  row,
+  control,
+  icon,
+  space,
+  Empty,
+  emptyWidth,
+  Card,
+} from "../ui";
+import {
+  type JSX,
+  type ViewStyle,
   cleanup,
   computed,
   createMotion,
@@ -11,20 +27,14 @@ import {
   untracked,
   View,
 } from "nsh";
+import type { IconName } from "../ui/icons";
+
 import { uiText } from "../i18n";
 import {
   logProblem,
   problemDetail,
   problemHasDetail,
 } from "../services/problem-text";
-import { Button } from "../ui/button";
-import { Selectable } from "../ui/selectable";
-import { motion } from "./motion";
-import { Icon, Label } from "../ui/text";
-import { Fonts, monoFontFamily, row } from "./theme";
-import { control, icon, space } from "./tokens";
-import { Empty, emptyWidth } from "../ui/empty";
-import { Card } from "../ui/surface";
 
 /** Pages center their message. Cards and rows keep it beside the available action. */
 type EmptySize = "page" | "card" | "row";
@@ -75,12 +85,14 @@ interface EmptyStateProps {
   style?: ViewStyle;
 }
 
-export function EmptyState(props: EmptyStateProps) {
+export function EmptyState(props: EmptyStateProps): JSX.Element {
   // Read once: each read of a JSX prop builds it again, and a skeleton that is built again starts
   // its wait again (#380), so it would never show.
   const loading = computed(() => props.loading);
-  const failed = () => props.status === "error" && props.error !== null;
-  const waiting = () => props.status === "loading" && loading() !== null;
+  const failed = (): boolean =>
+    props.status === "error" && props.error !== null;
+  const waiting = (): boolean =>
+    props.status === "loading" && loading() !== null;
   return (
     <If
       when={waiting()}
@@ -120,7 +132,11 @@ export function EmptyState(props: EmptyStateProps) {
 }
 
 /** A line for what is still on its way, where a row has no skeleton of its own. */
-function Waiting(props: { size: EmptySize; text: string; style?: ViewStyle }) {
+function Waiting(props: {
+  size: EmptySize;
+  text: string;
+  style?: ViewStyle;
+}): JSX.Element {
   return (
     <View
       role="progressbar"
@@ -140,14 +156,17 @@ function Failed(props: {
   width?: keyof typeof emptyWidth;
   testID?: string;
   style?: ViewStyle;
-}) {
-  const failure = () => props.failure;
-  untracked(() => logProblem(props.failure.problem));
+}): JSX.Element {
+  const failure = (): EmptyFailure => props.failure;
+  untracked(() => {
+    logProblem(props.failure.problem);
+  });
   const retry = (): EmptyAction | undefined => {
     const again = failure().retry;
     return again
       ? {
-          label: failure().retrying ? uiText("retrying") : uiText("retry"),
+          label:
+            failure().retrying === true ? uiText("retrying") : uiText("retry"),
           icon: "refresh",
           onPress: again,
         }
@@ -217,12 +236,14 @@ interface ShownProps {
   style?: ViewStyle;
 }
 
-function Shown(props: ShownProps) {
-  const content = () => props.content;
-  const live = () => (props.announce ? "polite" : undefined);
+function Shown(props: ShownProps): JSX.Element {
+  const content = (): EmptyContent => props.content;
+  const live = (): "polite" | undefined =>
+    props.announce === true ? "polite" : undefined;
   // One button: the first. A failure's first is its Retry, and only it turns while retrying.
-  const first = () => content().actions?.[0];
-  const spinning = () => props.spinning === true && first()?.icon === "refresh";
+  const first = (): EmptyAction | undefined => content().actions?.[0];
+  const spinning = (): boolean =>
+    props.spinning === true && first()?.icon === "refresh";
   return (
     <If
       when={props.size === "page"}
@@ -234,7 +255,10 @@ function Shown(props: ShownProps) {
             style={{ ...row, alignItems: "center", gap: space[12] }}
           >
             <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-              <Label variant="small" tone={props.failed ? "ink" : "muted"}>
+              <Label
+                variant="small"
+                tone={props.failed === true ? "ink" : "muted"}
+              >
                 {content().title}
               </Label>
               <If when={content().description}>
@@ -260,7 +284,7 @@ function Shown(props: ShownProps) {
       <Empty
         title={content().title}
         description={content().description}
-        tone={props.failed ? "ink" : "muted"}
+        tone={props.failed === true ? "ink" : "muted"}
         width={props.width}
         announce={props.announce}
         testID={props.testID}
@@ -289,7 +313,7 @@ function ActionButton(props: {
   action: EmptyAction;
   primary: boolean;
   spinning: boolean;
-}) {
+}): JSX.Element {
   return (
     <If
       when={props.spinning}
@@ -309,7 +333,7 @@ function ActionButton(props: {
 }
 
 /** Retry while it runs: its icon turns beside "Retrying…" where the button was. */
-function Retrying(props: { label: string }) {
+function Retrying(props: { label: string }): JSX.Element {
   const turn = createMotion();
   // On the engine, for as long as it is drawn; still under reduced motion, asked for whenever.
   effect(() => {
@@ -324,7 +348,9 @@ function Retrying(props: { label: string }) {
       iterations: "infinite",
     });
   });
-  cleanup(() => turn.stop());
+  cleanup(() => {
+    turn.stop();
+  });
   return (
     <View
       role="progressbar"
@@ -342,10 +368,10 @@ function Retrying(props: { label: string }) {
 }
 
 /** The raw text behind a failure, folded under Details: never the message itself. */
-function Details(props: { problem?: unknown; size: EmptySize }) {
+function Details(props: { problem?: unknown; size: EmptySize }): JSX.Element {
   const open = signal(false);
   const fonts = Fonts();
-  const detail = () =>
+  const detail = (): string =>
     problemHasDetail(props.problem) ? problemDetail(props.problem) : "";
   return (
     <If when={detail()}>
@@ -360,7 +386,9 @@ function Details(props: { problem?: unknown; size: EmptySize }) {
           tone="ghost"
           size={control.sm}
           expanded={open()}
-          onPress={() => open.set(!open())}
+          onPress={() => {
+            open.set(!open());
+          }}
         />
         <If when={open()}>
           <Selectable style={{ maxWidth: emptyWidth.wide }}>

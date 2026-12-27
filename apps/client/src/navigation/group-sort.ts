@@ -43,15 +43,19 @@ function folded(value: string): string {
 
 /** Two folded names, a run of digits as its number: "Room 9" before "Room 10". */
 function compareFolded(a: string, b: string): number {
-  const left = a.match(/\d+|\D+/g) ?? [];
-  const right = b.match(/\d+|\D+/g) ?? [];
+  const left = a.match(/\d+|\D+/gu) ?? [];
+  const right = b.match(/\d+|\D+/gu) ?? [];
   for (let index = 0; index < Math.min(left.length, right.length); index++) {
-    const one = left[index] as string;
-    const other = right[index] as string;
-    if (one === other) continue;
-    if (/^\d+$/.test(one) && /^\d+$/.test(other)) {
+    const one = left[index];
+    const other = right[index];
+    if (one === other) {
+      continue;
+    }
+    if (/^\d+$/u.test(one) && /^\d+$/u.test(other)) {
       const difference = Number(one) - Number(other);
-      if (difference !== 0) return difference;
+      if (difference !== 0) {
+        return difference;
+      }
     }
     return one < other ? -1 : 1;
   }
@@ -60,11 +64,12 @@ function compareFolded(a: string, b: string): number {
 
 /** Names compare as a person reads them: case and letter width do not count, digits do. */
 export function compareGroupNames(a: string, b: string): number {
-  if (collates)
+  if (collates) {
     return a.localeCompare(b, undefined, {
       sensitivity: "base",
       numeric: true,
     });
+  }
   return compareFolded(folded(a), folded(b)) || a.localeCompare(b);
 }
 
@@ -84,21 +89,26 @@ export function arrangeGroups(
   order: readonly string[],
   recentAt: (group: ConversationSummary) => number = activityOf,
 ): ConversationSummary[] {
-  const recent = (a: ConversationSummary, b: ConversationSummary) =>
+  const recent = (a: ConversationSummary, b: ConversationSummary): number =>
     recentAt(b) - recentAt(a) ||
     compareGroupNames(a.name, b.name) ||
     a.id.localeCompare(b.id);
-  if (mode === "recent") return [...groups].sort(recent);
-  if (mode === "az")
-    return [...groups].sort(
+  if (mode === "recent") {
+    return groups.toSorted(recent);
+  }
+  if (mode === "az") {
+    return groups.toSorted(
       (a, b) => compareGroupNames(a.name, b.name) || a.id.localeCompare(b.id),
     );
+  }
   const placed = new Map(order.map((id, index) => [id, index]));
   const kept = groups.filter((group) => placed.has(group.id));
   const rest = groups.filter((group) => !placed.has(group.id));
   return [
-    ...kept.sort((a, b) => placed.get(a.id)! - placed.get(b.id)!),
-    ...rest.sort(recent),
+    ...kept.toSorted(
+      (a, b) => (placed.get(a.id) ?? 0) - (placed.get(b.id) ?? 0),
+    ),
+    ...rest.toSorted(recent),
   ];
 }
 
@@ -117,7 +127,7 @@ export function moveGroupTo(
   const without = ids.filter((each) => each !== id);
   const counted = new Set(among);
   const staying = without.filter((each) => counted.has(each));
-  const next = staying[Math.max(0, Math.min(to, staying.length))];
+  const next = staying.at(Math.max(0, Math.min(to, staying.length)));
   const at = next === undefined ? without.length : without.indexOf(next);
   return [...without.slice(0, at), id, ...without.slice(at)];
 }

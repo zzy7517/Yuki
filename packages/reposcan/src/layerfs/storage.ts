@@ -1,8 +1,9 @@
+import { isRecord, parseJson } from "@yuki/json";
 import type { LayerStorage } from "@yuki/client-contracts";
 import { lstat, readFile, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseWorktreeDir } from "../branches";
-import { parseLayerRecordData } from "./workspace";
+import { parseLayerRecordData } from "./records";
 
 // LayerFS 2 host layout. Never walk a mount, open a database, run the CLI or
 // follow paths supplied by a record. The worktrees root itself may be an alias.
@@ -18,10 +19,6 @@ async function directory(root: string, ...parts: string[]): Promise<string> {
   return path;
 }
 
-export function isRecord(data: unknown): data is Record<string, unknown> {
-  return typeof data === "object" && data !== null && !Array.isArray(data);
-}
-
 export async function readLayerJsonRecord(
   path: string,
 ): Promise<Record<string, unknown>> {
@@ -29,7 +26,7 @@ export async function readLayerJsonRecord(
   if (!info.isFile() || info.size > 65_536) {
     throw new Error("Unexpected LayerFS record");
   }
-  const data: unknown = JSON.parse(await readFile(path, "utf8"));
+  const data: unknown = parseJson(await readFile(path, "utf8"));
   if (!isRecord(data)) {
     throw new Error("Invalid LayerFS record");
   }

@@ -9,7 +9,9 @@ const script = join(import.meta.dirname, "mac-release-source.mjs");
 
 function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), "mac-source-"));
-  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(cwd, { recursive: true, force: true });
+  });
   const env = { PATH: process.env.PATH, HOME: cwd, GIT_CONFIG_NOSYSTEM: "1" };
   const git = (...args) =>
     execFileSync("git", args, {

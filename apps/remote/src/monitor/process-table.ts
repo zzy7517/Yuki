@@ -11,7 +11,7 @@ import type { SessionMemoryKind } from "@yuki/client-contracts";
 import { execFile } from "node:child_process";
 import process from "node:process";
 
-const PROCESS_TABLE_TIMEOUT_MS = 2_000;
+const PROCESS_TABLE_TIMEOUT_MS = 2000;
 const MAX_PROCESS_TABLE_BYTES = 8 * 1024 * 1024;
 
 export interface ProcessTableEntry {
@@ -45,7 +45,9 @@ export interface ReadProcessTableDeps {
 export function parseNonNegativeInteger(
   value: string | undefined,
 ): number | null {
-  if (value === undefined || !/^\d+$/u.test(value)) return null;
+  if (value === undefined || !/^\d+$/u.test(value)) {
+    return null;
+  }
   const parsed = Number(value);
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
@@ -55,12 +57,18 @@ export function parseNonNegativeInteger(
  * into microseconds.
  */
 export function parseCpuTimeMicros(value: string | undefined): number | null {
-  if (value === undefined || value === "") return null;
+  if (value === undefined || value === "") {
+    return null;
+  }
   const dayParts = value.split("-");
-  if (dayParts.length > 2) return null;
+  if (dayParts.length > 2) {
+    return null;
+  }
   const days = dayParts.length === 2 ? Number(dayParts[0]) : 0;
   const clock = dayParts[dayParts.length - 1];
-  if (clock === undefined || !Number.isFinite(days) || days < 0) return null;
+  if (clock === undefined || !Number.isFinite(days) || days < 0) {
+    return null;
+  }
   const fields = clock.split(":").map(Number);
   if (
     fields.some((field) => !Number.isFinite(field) || field < 0) ||
@@ -84,9 +92,13 @@ export function parsePosixPsOutput(stdout: string): ProcessTableEntry[] {
   const entries: ProcessTableEntry[] = [];
   for (const rawLine of stdout.split("\n")) {
     const line = rawLine.trim();
-    if (line === "") continue;
+    if (line === "") {
+      continue;
+    }
     const parts = line.split(/\s+/u);
-    if (parts.length < 10) continue;
+    if (parts.length < 10) {
+      continue;
+    }
     const pid = parseNonNegativeInteger(parts[0]);
     const parentPid = parseNonNegativeInteger(parts[1]);
     const processGroupId = parseNonNegativeInteger(parts[2]);
@@ -117,13 +129,19 @@ export function parsePosixPsOutput(stdout: string): ProcessTableEntry[] {
 
 function parseDarwinMemoryBytes(value: string | undefined): number | null {
   const match = /^(\d+(?:\.\d+)?)([BKMGT]?)$/iu.exec(value ?? "");
-  if (match === null) return null;
+  if (match === null) {
+    return null;
+  }
   const amount = Number(match[1]);
-  if (!Number.isFinite(amount) || amount < 0) return null;
+  if (!Number.isFinite(amount) || amount < 0) {
+    return null;
+  }
   const unit = (match[2] ?? "").toUpperCase();
   const exponent =
     unit === "" || unit === "B" ? 0 : ["K", "M", "G", "T"].indexOf(unit) + 1;
-  if (exponent < 1 && unit !== "" && unit !== "B") return null;
+  if (exponent < 1 && unit !== "" && unit !== "B") {
+    return null;
+  }
   return Math.round(amount * 1024 ** exponent);
 }
 
@@ -133,10 +151,14 @@ export function parseDarwinTopMemory(stdout: string): Map<number, number> {
     const match = /^\s*(\d+)\s+(\d+(?:\.\d+)?[BKMGT]?)[+-]?\s*$/iu.exec(
       rawLine,
     );
-    if (match === null) continue;
+    if (match === null) {
+      continue;
+    }
     const pid = parseNonNegativeInteger(match[1]);
     const memoryBytes = parseDarwinMemoryBytes(match[2]);
-    if (pid === null || memoryBytes === null) continue;
+    if (pid === null || memoryBytes === null) {
+      continue;
+    }
     memoryByPid.set(pid, memoryBytes);
   }
   return memoryByPid;
@@ -171,7 +193,7 @@ export async function readProcessTable(
   platform: NodeJS.Platform = process.platform,
   deps: ReadProcessTableDeps = {},
 ): Promise<ProcessTableSnapshot> {
-  const now = deps.now ?? (() => Date.now());
+  const now = deps.now ?? ((): number => Date.now());
   if (platform === "win32") {
     return {
       sampledAtMs: now(),

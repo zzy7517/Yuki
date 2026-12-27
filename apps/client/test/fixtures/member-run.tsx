@@ -1,9 +1,10 @@
+import { Button, Palette } from "../../src/ui";
 import type {
   AgentMessage,
   MessageView,
   ViewMessageRow,
 } from "@yuki/client-contracts";
-import { Button, palette, Palette } from "../../src/components";
+import { palette } from "../../src/components";
 import { MemberRun } from "../../src/pages/chat/run/member-run";
 import { createHost, Host } from "../../src/services/host";
 import { colorScheme, mount, signal, View, windowSize } from "nsh";
@@ -79,7 +80,7 @@ function Fixture() {
       core: { session: "s-ada", running: true, streaming },
     },
   });
-  const push = (messages: ViewMessageRow[], streaming: AgentMessage) =>
+  const push = (messages: ViewMessageRow[], streaming: AgentMessage) => {
     host.state.update((state) => ({
       ...state,
       targets: {
@@ -87,6 +88,7 @@ function Fixture() {
         "sessions.s-ada": session(messages, streaming),
       },
     }));
+  };
   host.state.update((state) => ({
     ...state,
     status: "open",
@@ -112,17 +114,23 @@ function Fixture() {
           />
           <Button
             label="Queue behind"
-            onPress={() => shown.set(reply("ada-2", "queued", {}))}
+            onPress={() => {
+              shown.set(reply("ada-2", "queued", {}));
+            }}
           />
           <Button
             label="Run begins"
             // The row says where the run starts; the view is still the turn before's.
-            onPress={() => shown.set(reply("ada-2", "working", { runFrom: 2 }))}
+            onPress={() => {
+              shown.set(reply("ada-2", "working", { runFrom: 2 }));
+            }}
           />
           <Button
             label="View catches up"
             // The view is from after the run began: its briefing is in, its stream is its own.
-            onPress={() => push(begun, streamOf(ownStream, at + 5))}
+            onPress={() => {
+              push(begun, streamOf(ownStream, at + 5));
+            }}
           />
         </View>
       </Host.Provider>

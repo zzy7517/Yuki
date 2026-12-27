@@ -1,3 +1,4 @@
+import { type Layout, Button, Palette, Screen } from "../../src/ui";
 import type {
   AgentView,
   ConversationInfo,
@@ -8,8 +9,8 @@ import type {
 } from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { useDesktopPanel } from "../../src/app/desktop-panel";
-import type { Layout } from "../../src/components";
-import { Button, Palette, palette, Screen } from "../../src/components";
+import { palette } from "../../src/components";
+
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
 
@@ -181,7 +182,7 @@ function Fixture() {
       readSeq: 2,
       lastSeq: 2,
       createdAt: now - 300_000,
-      updatedAt: now - 5_000,
+      updatedAt: now - 5000,
     };
     const infoB: ConversationInfo = {
       ...infoA,
@@ -255,7 +256,7 @@ function Fixture() {
       agentId: "bo",
       requests: 1,
       input: 10_000,
-      output: 2_000,
+      output: 2000,
       cacheRead: 0,
       cacheWrite: 0,
       reasoning: null,
@@ -592,10 +593,10 @@ function Fixture() {
       if (isCachedBreakdown) {
         return {
           breakdown: {
-            tokens: 128000,
-            contextWindow: 200000,
+            tokens: 128_000,
+            contextWindow: 200_000,
             categories: [
-              { name: "System prompt", kind: "used", tokens: 120000 },
+              { name: "System prompt", kind: "used", tokens: 120_000 },
               {
                 name: "Memory files",
                 kind: "used",
@@ -618,10 +619,10 @@ function Fixture() {
         breakdown: url.includes("empty")
           ? null
           : {
-              tokens: 128000,
-              contextWindow: 200000,
+              tokens: 128_000,
+              contextWindow: 200_000,
               categories: [
-                { name: "System prompt", kind: "used", tokens: 120000 },
+                { name: "System prompt", kind: "used", tokens: 120_000 },
                 {
                   name: "Memory files",
                   kind: "used",
@@ -629,13 +630,14 @@ function Fixture() {
                   items: [{ name: "AGENTS.md", tokens: 8000 }],
                 },
                 { name: "MCP tools", kind: "deferred", tokens: 500 },
-                { name: "Free space", kind: "free", tokens: 72000 },
+                { name: "Free space", kind: "free", tokens: 72_000 },
               ],
             },
       };
     }
-    if (target === "sessions" && action === "stopTask")
+    if (target === "sessions" && action === "stopTask") {
       return { stopped: true };
+    }
     if (target === "sessions" && action === "setGoal") {
       return { set: true };
     }
@@ -666,11 +668,11 @@ function Fixture() {
               <View style={{ flexDirection: "row", gap: 4, padding: 4 }}>
                 <Button
                   label="Switch chat"
-                  onPress={() =>
+                  onPress={() => {
                     activeConv.set(
                       activeConv() === "conv-a" ? "conv-b" : "conv-a",
-                    )
-                  }
+                    );
+                  }}
                 />
                 <Button
                   label="Toggle running"

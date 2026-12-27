@@ -76,14 +76,14 @@ describe("TimedCache", () => {
   });
 
   it("preserves peekLast across TTL expiry and invalidate, but prevents post-clear writes from in-flight loads", async () => {
-    let clock = 1_000;
+    let clock = 1000;
     const cache = new TimedCache<string, { label: string }>({
       ttlMs: 500,
       now: () => clock,
     });
 
     await cache.get("claude", () => Promise.resolve({ label: "Claude Code" }));
-    clock += 1_000;
+    clock += 1000;
     // Expired for TTL hit, yet peekLast still knows the last observed metadata.
     expect(cache.peekLast("claude")).toEqual({ label: "Claude Code" });
 

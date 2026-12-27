@@ -80,8 +80,8 @@ describe("partitionShards", () => {
       { file: "apps/host/test/task-runs.test.ts", weight: 125_000 },
       { file: "apps/host/test/ssh.test.ts", weight: 49_000 },
       { file: "apps/host/test/ssh-connection.test.ts", weight: 36_000 },
-      { file: "apps/host/test/small-a.test.ts", weight: 2_000 },
-      { file: "apps/host/test/small-b.test.ts", weight: 2_000 },
+      { file: "apps/host/test/small-a.test.ts", weight: 2000 },
+      { file: "apps/host/test/small-b.test.ts", weight: 2000 },
     ];
 
     const shards = partitionShards(entries, 4);
@@ -106,10 +106,10 @@ describe("partitionShards", () => {
         ],
         2,
       ),
-    ).toThrow(/Duplicate/);
+    ).toThrow(/Duplicate/u);
     expect(() =>
       partitionShards([{ file: "a.test.ts", weight: -1 }], 2),
-    ).toThrow(/Invalid weight/);
+    ).toThrow(/Invalid weight/u);
   });
 });
 

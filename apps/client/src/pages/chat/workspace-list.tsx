@@ -10,10 +10,21 @@ import {
   View,
   type ViewStyle,
 } from "nsh";
-import { grow, Icon, Label, type Layout, row, Screen } from "../../components";
+
 import { onWindows, wheelScroll } from "../../ui/scroll-follow";
-import { control, icon, space } from "../../components/tokens";
-import { DisclosureMark } from "../../ui";
+
+import {
+  DisclosureMark,
+  grow,
+  Icon,
+  Label,
+  type Layout,
+  row,
+  Screen,
+  control,
+  icon,
+  space,
+} from "../../ui";
 import { createPressable } from "../../ui/behaviors";
 import { workspaceIconSource } from "./workspace-icons";
 import {
@@ -74,7 +85,10 @@ export function treeRowStyle(
   };
 }
 
-export function TreeEntryName(props: { kind: EntryKind; name: string }) {
+export function TreeEntryName(props: {
+  kind: EntryKind;
+  name: string;
+}): JSX.Element {
   const layout = Screen();
   return (
     <>
@@ -104,18 +118,20 @@ export function TreeEntryName(props: { kind: EntryKind; name: string }) {
 function FolderRow<T extends { path: string }>(props: {
   row: FolderRowData<T>;
   onToggle: (path: string, open: boolean) => void;
-}) {
+}): JSX.Element {
   const layout = Screen();
   const press = createPressable({
-    label: () => props.row.path + "/",
+    label: () => `${props.row.path}/`,
     expanded: () => props.row.open,
     focusRingKind: "inset",
-    onPress: () => props.onToggle(props.row.path, !props.row.open),
+    onPress: () => {
+      props.onToggle(props.row.path, !props.row.open);
+    },
   });
   return (
     <View
       role="button"
-      accessibilityLabel={props.row.path + "/"}
+      accessibilityLabel={`${props.row.path}/`}
       accessibilityState={press.accessibilityState()}
       onMouseEnter={press.onMouseEnter}
       onMouseLeave={press.onMouseLeave}
@@ -140,7 +156,7 @@ export function WorkspaceList<T extends { path: string }>(props: {
   nodes: readonly TreeNode<T>[];
   query?: () => string;
   render: (node: () => T, depth: () => number) => JSX.Element;
-}) {
+}): JSX.Element {
   const { state, tab } = props;
   const layout = Screen();
   const rows = computed(() =>
@@ -155,9 +171,13 @@ export function WorkspaceList<T extends { path: string }>(props: {
   let scrollGen = 0;
   let seenQuery = props.query ? untracked(props.query) : "";
   effect(() => {
-    if (!props.query) return;
+    if (!props.query) {
+      return;
+    }
     const next = props.query();
-    if (next === seenQuery) return;
+    if (next === seenQuery) {
+      return;
+    }
     seenQuery = next;
     ++scrollGen;
     listNode?.scrollToOffset({ offset: 0, animated: false });
@@ -188,7 +208,9 @@ export function WorkspaceList<T extends { path: string }>(props: {
           ? untracked(props.query).trim() !== ""
           : false;
         void listNode?.measureScrollPosition().then((at) => {
-          if (!alive || gen !== scrollGen || filtering || !at) return;
+          if (!alive || gen !== scrollGen || filtering || !at) {
+            return;
+          }
           state.setOffset(tab, at.index);
         });
       }}

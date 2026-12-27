@@ -15,7 +15,9 @@ export function candidateLabel(
     | undefined,
 ): string {
   if ("agentId" in choice) {
-    if (!agent) return uiText("dispatchDeletedAgent");
+    if (!agent) {
+      return uiText("dispatchDeletedAgent");
+    }
     return [
       agent.name,
       runtimeName(agent.runtime),
@@ -36,9 +38,10 @@ export function dispatchLabel(dispatch: TaskDispatch): string {
     model: dispatch.model,
     thinkingLevel: dispatch.thinkingLevel,
   });
-  const choice = dispatch.agentName
-    ? `${dispatch.agentName} · ${runtimePart}`
-    : runtimePart;
+  const choice =
+    dispatch.agentName !== undefined && dispatch.agentName !== ""
+      ? `${dispatch.agentName} · ${runtimePart}`
+      : runtimePart;
   return uiText("dispatchSelection", {
     tier: dispatch.tier,
     choice,

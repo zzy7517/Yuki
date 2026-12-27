@@ -1,9 +1,3 @@
-import type {
-  MemoryCacheEntry,
-  MemoryEventEvidence,
-  MemoryLongTermResult,
-} from "@yuki/client-contracts";
-import { cleanup, type JSX, signal, View } from "nsh";
 import {
   Button,
   Caption,
@@ -12,15 +6,21 @@ import {
   Label,
   row,
   Selectable,
-} from "../../../components";
-import { EmptyState } from "../../../components/empty-state";
-import {
   border,
   control,
   radius,
   space,
   weight,
-} from "../../../components/tokens";
+} from "../../../ui";
+import type {
+  MemoryCacheEntry,
+  MemoryEventEvidence,
+  MemoryLongTermResult,
+} from "@yuki/client-contracts";
+import { cleanup, type JSX, signal, View } from "nsh";
+
+import { EmptyState } from "../../../components/empty-state";
+
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import {
@@ -59,49 +59,62 @@ export function MemoryNotesTab(props: {
   const sources = signal<Record<string, SourceView>>({});
   let epoch = 0;
   let closed = false;
+  const isClosed = (): boolean => closed;
   cleanup(() => {
     closed = true;
   });
 
-  const btnSize = () => (props.phone ? control.touch : control.sm);
-  const v = () => (props.phone ? "body" : "small");
-  const setSrc = (id: string, next: SourceView) =>
+  const btnSize = (): 24 | 44 =>
+    props.phone === true ? control.touch : control.sm;
+  const v = (): "small" | "body" => (props.phone === true ? "body" : "small");
+  const setSrc = (id: string, next: SourceView): void => {
     sources.set({ ...sources(), [id]: next });
+  };
 
-  const activeNotes = () => {
+  const activeNotes = (): MemoryCacheEntry[] => {
     const now = Date.now();
     return props.entries.filter(
       (e) =>
         e.status === "active" && (e.expiresAt === null || e.expiresAt > now),
     );
   };
-  const removedNotes = () =>
+  const removedNotes = (): MemoryCacheEntry[] =>
     props.entries
       .filter((e) => e.status === "invalidated" || e.status === "superseded")
       .sort((a, b) => b.updatedAt - a.updatedAt);
-  const showingRemoved = () => showRemoved() && removedNotes().length > 0;
-  const visible = () => (showingRemoved() ? removedNotes() : activeNotes());
-  const hasLongTerm = () =>
+  const showingRemoved = (): boolean =>
+    showRemoved() && removedNotes().length > 0;
+  const visible = (): MemoryCacheEntry[] =>
+    showingRemoved() ? removedNotes() : activeNotes();
+  const hasLongTerm = (): boolean =>
     Boolean(props.longTerm?.text.trim()) || props.longTermPage > 1;
 
   async function saveNewNote(): Promise<void> {
     const key = title().trim();
     const value = content().trim();
-    if (closed || saving() || !key || !value) return;
+    if (closed || saving() || !key || !value) {
+      return;
+    }
     saving.set(true);
     saveError.set(false);
     try {
       await host.call("memory", "setNote", { scope: props.scope, key, value });
-      if (closed) return;
+      if (isClosed()) {
+        return;
+      }
       title.set("");
       content.set("");
       adding.set(false);
       showRemoved.set(false);
       await props.onMutated();
     } catch {
-      if (!closed) saveError.set(true);
+      if (!isClosed()) {
+        saveError.set(true);
+      }
     } finally {
-      if (!closed) saving.set(false);
+      if (!isClosed()) {
+        saving.set(false);
+      }
     }
   }
 
@@ -109,27 +122,37 @@ export function MemoryNotesTab(props: {
     action: "removeNote" | "restoreNote",
     id: string,
   ): Promise<void> {
-    if (closed || pendingId() !== null) return;
+    if (closed || pendingId() !== null) {
+      return;
+    }
     pendingId.set(id);
     try {
       const left = removedNotes().filter((e) => e.id !== id).length;
       await host.call("memory", action, { scope: props.scope, id });
-      if (closed) return;
+      if (isClosed()) {
+        return;
+      }
       epoch += 1;
       const next = { ...sources() };
       delete next[id];
       sources.set(next);
-      if (action === "restoreNote" && left === 0) showRemoved.set(false);
+      if (action === "restoreNote" && left === 0) {
+        showRemoved.set(false);
+      }
       await props.onMutated();
     } catch {
       // Keep current list on transient error.
     } finally {
-      if (!closed) pendingId.set(null);
+      if (!isClosed()) {
+        pendingId.set(null);
+      }
     }
   }
 
   async function toggleSource(entry: MemoryCacheEntry): Promise<void> {
-    if (closed || !entry.sourceEventIds.length) return;
+    if (closed || entry.sourceEventIds.length === 0) {
+      return;
+    }
     const prev = sources()[entry.id];
     if (prev && (prev.open || prev.items !== undefined)) {
       setSrc(entry.id, { ...prev, open: !prev.open });
@@ -181,7 +204,9 @@ export function MemoryNotesTab(props: {
             label={uiText("memoryBrowserRemovedToggle", {
               count: removedNotes().length,
             })}
-            onPress={() => showRemoved.set(!showingRemoved())}
+            onPress={() => {
+              showRemoved.set(!showingRemoved());
+            }}
           />
         </If>
       </View>
@@ -221,7 +246,9 @@ export function MemoryNotesTab(props: {
               size={btnSize()}
               label={uiText("cancel")}
               disabled={saving()}
-              onPress={() => adding.set(false)}
+              onPress={() => {
+                adding.set(false);
+              }}
             />
             <Button
               tone="primary"
@@ -252,12 +279,16 @@ export function MemoryNotesTab(props: {
         <View style={{ gap: space[8] }}>
           <Each of={visible()} key={(e) => e.id}>
             {(entry) => {
-              const src = () => sources()[entry().id];
-              const busySrc = () =>
-                Boolean(
-                  src()?.open && !src()?.failed && src()?.items === undefined,
+              const src = (): SourceView | undefined => sources()[entry().id];
+              const busySrc = (): boolean => {
+                const source = src();
+                return (
+                  source?.open === true &&
+                  source.failed !== true &&
+                  source.items === undefined
                 );
-              const date = () =>
+              };
+              const date = (): string =>
                 entry().sourceDate ?? formatShortDate(entry().updatedAt);
               return (
                 <View style={boxStyle(c(), "canvas", { gap: space[8] })}>
@@ -422,7 +453,9 @@ export function MemoryNotesTab(props: {
                   tone="ghost"
                   size={btnSize()}
                   disabled={props.longTermPage <= 1}
-                  onPress={() => props.onLongTermPage(props.longTermPage - 1)}
+                  onPress={() => {
+                    props.onLongTermPage(props.longTermPage - 1);
+                  }}
                 />
                 <Label variant="caption" tone="muted">
                   {uiText("memoryPage", { page: props.longTermPage })}
@@ -434,8 +467,10 @@ export function MemoryNotesTab(props: {
                   icon="right"
                   tone="ghost"
                   size={btnSize()}
-                  disabled={!props.longTerm?.hasMore}
-                  onPress={() => props.onLongTermPage(props.longTermPage + 1)}
+                  disabled={props.longTerm?.hasMore !== true}
+                  onPress={() => {
+                    props.onLongTermPage(props.longTermPage + 1);
+                  }}
                 />
               </View>
             </If>

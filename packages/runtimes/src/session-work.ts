@@ -18,15 +18,18 @@ export class SessionWork {
   constructor(private readonly runtime: string) {}
 
   seeRecord(record: RawEvent): void {
-    if (record.kind !== "frame") return;
+    if (record.kind !== "frame") {
+      return;
+    }
     const { sessionId, agentPath, seq, receivedAt } = record;
     for (const event of record.body.events) {
       if (
         event.kind === "task_started" ||
         event.kind === "task_updated" ||
         event.kind === "task_ended"
-      )
+      ) {
         this.see({ ...event, sessionId, agentPath, seq, receivedAt });
+      }
     }
   }
 
@@ -39,25 +42,29 @@ export class SessionWork {
     // Antigravity and Mistral Vibe ACP never forward child completion events (`noTerminalEvent`).
     // Holding their spawns in `#active` would pin `hasTasks` / `busy()` forever,
     // leaking idle CLI processes and blocking draining SessionBroker generations.
-    if (this.runtime === "antigravity" || this.runtime === "vibe") return event;
+    if (this.runtime === "antigravity" || this.runtime === "vibe") {
+      return event;
+    }
     if (
       event.kind !== "task_started" &&
       event.kind !== "task_updated" &&
       event.kind !== "task_ended"
-    )
+    ) {
       return event;
+    }
     const parent =
       (event.kind === "task_updated" || event.kind === "task_ended") &&
       !event.agentPath.length
         ? this.#threads.get(event.sessionId)
         : undefined;
     const start = parent?.taskId === event.taskId ? parent : undefined;
-    if (start)
+    if (start) {
       event = {
         ...event,
         sessionId: start.sessionId,
         agentPath: start.agentPath,
       };
+    }
     // A Codex task id is the child thread id even if its original start
     // predates a native resume. Other runtimes can reuse ids on different paths.
     const key =
@@ -65,16 +72,19 @@ export class SessionWork {
         ? event.taskId
         : JSON.stringify([event.sessionId, ...event.agentPath, event.taskId]);
     if (event.kind === "task_started") {
-      if (event.ambient) {
+      if (event.ambient === true) {
         this.#active.delete(key);
         this.#ambient.add(key);
       } else {
         this.#ambient.delete(key);
-        const kept = event.description
-          ? { ...event, description: event.description.slice(0, 4096) }
-          : event;
+        const kept =
+          event.description !== undefined && event.description !== ""
+            ? { ...event, description: event.description.slice(0, 4096) }
+            : event;
         this.#active.set(key, kept);
-        if (kept.childSessionId) this.#threads.set(kept.childSessionId, kept);
+        if (kept.childSessionId !== undefined && kept.childSessionId !== "") {
+          this.#threads.set(kept.childSessionId, kept);
+        }
       }
     } else if (
       event.kind === "task_ended" ||
@@ -86,9 +96,10 @@ export class SessionWork {
       this.#ambient.delete(key);
     } else if (
       !this.#ambient.has(key) &&
-      (event.status !== undefined || event.background === true)
+      (event.status !== undefined || event.background === true) &&
+      !this.#active.has(key)
     ) {
-      if (!this.#active.has(key)) this.#active.set(key, start ?? event);
+      this.#active.set(key, start ?? event);
     }
     return event;
   }
@@ -98,7 +109,9 @@ export class SessionWork {
   }
 
   busy(session: Pick<Session, "status">): boolean {
-    if (this.#active.size) return true;
+    if (this.hasTasks) {
+      return true;
+    }
     try {
       const { value } = session.status();
       return (

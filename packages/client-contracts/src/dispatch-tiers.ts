@@ -1,5 +1,5 @@
 import type { ThinkingLevel } from "./data";
-import { type AgentRuntime, isAgentRuntime } from "./product";
+import { type AgentRuntime, isAgentRuntime } from "./agent-runtime";
 import { isThinkingLevel } from "./thinking";
 
 export const TASK_DISPATCH_TIERS = [
@@ -247,9 +247,12 @@ export function dispatchTiersForMachine(
     | undefined,
   machineId: string | undefined,
 ): TaskDispatchTiersConfig {
-  if (!settings) return {};
+  if (!settings) {
+    return {};
+  }
   if (
-    machineId &&
+    machineId !== undefined &&
+    machineId !== "" &&
     settings.dispatchTiersByHost &&
     Object.hasOwn(settings.dispatchTiersByHost, machineId)
   ) {
@@ -277,21 +280,30 @@ export function defaultBugReviewerForMachine(
   machineId: string | undefined,
   agentMachineId?: (agentId: string) => string | undefined,
 ): DefaultBugReviewer | null {
-  if (!settings) return null;
+  if (!settings) {
+    return null;
+  }
   if (
-    machineId &&
+    machineId !== undefined &&
+    machineId !== "" &&
     settings.defaultBugReviewerByHost &&
     Object.hasOwn(settings.defaultBugReviewerByHost, machineId)
   ) {
     return settings.defaultBugReviewerByHost[machineId] ?? null;
   }
   const legacy = settings.defaultBugReviewer ?? null;
-  if (!legacy) return null;
-  if (!machineId) return legacy;
+  if (!legacy) {
+    return null;
+  }
+  if (machineId === undefined || machineId === "") {
+    return legacy;
+  }
   if ("tier" in legacy) {
     const tiers = dispatchTiersForMachine(settings, machineId);
     return (tiers[legacy.tier]?.length ?? 0) > 0 ? legacy : null;
   }
-  if (!agentMachineId) return legacy;
+  if (!agentMachineId) {
+    return legacy;
+  }
   return agentMachineId(legacy.agentId) === machineId ? legacy : null;
 }

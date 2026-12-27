@@ -1,11 +1,18 @@
-import type {
-  HostPluginCapability,
-  HostPluginView,
-} from "@yuki/client-contracts";
-import type { IconName } from "../../ui/icons";
+import type { HostPluginView } from "@yuki/client-contracts";
 import type { SettingsSection } from "./overview";
-import { computed, signal, View } from "nsh";
+import { View, type JSX } from "nsh";
+import { EmptyState } from "../../components/empty-state";
+import { ListSkeleton } from "../../components/loading-skeleton";
+import { uiText } from "../../i18n";
 import {
+  capabilityLabel,
+  pluginDescription,
+  pluginIcon,
+  usePluginSettings,
+} from "./plugin-settings";
+import {
+  SettingCell,
+  SettingGroup,
   Button,
   colors,
   grow,
@@ -13,84 +20,29 @@ import {
   Label,
   row,
   SmoothScroll,
-} from "../../components";
-import { EmptyState } from "../../components/empty-state";
-import { ListSkeleton } from "../../components/loading-skeleton";
-import { StatusDot } from "../../components/status-dot";
-import { showToast } from "../../components/toast";
-import {
+  StatusDot,
   border,
   control,
   icon,
   radius,
   space,
   weight,
-} from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { RETIRED_PLUGIN_IDS } from "../../plugins";
-import { follow, useHost } from "../../services/host";
-import { useLoadState } from "../../services/load-status";
-import { problemText } from "../../services/problem-text";
-import { SettingCell, SettingGroup } from "../../ui";
-import { ToggleSwitch } from "../../ui/selection-controls";
+  ToggleSwitch,
+} from "../../ui";
+
 import { SettingsPageContainer, SettingsPageHeader } from "./layout";
 import { emptyStyle } from "./section";
-
-const marketPluginId = "yuki.market-watch";
-
-function pluginIcon(id: string): IconName {
-  if (id === marketPluginId) return "trend";
-  if (id === "yuki.generative-ui") return "panel";
-  if (id === "yuki.memory-log") return "database";
-  if (id === "yuki.code-review") return "search";
-  return "plugins";
-}
-
-function pluginDescription(plugin: HostPluginView): string {
-  if (plugin.id === marketPluginId) return uiText("pluginsMarketDescription");
-  if (plugin.id === "yuki.generative-ui") {
-    return uiText("pluginsGenerativeUiDescription");
-  }
-  if (plugin.id === "yuki.memory-log") {
-    return uiText("pluginsMemoryLogDescription");
-  }
-  if (plugin.id === "yuki.code-review") {
-    return uiText("pluginsCodeReviewDescription");
-  }
-  return plugin.description;
-}
-
-function capabilityLabel(capability: HostPluginCapability): string {
-  switch (capability) {
-    case "mcp:tools":
-      return uiText("pluginsCapMcpTools");
-    case "prompt:note":
-      return uiText("pluginsCapPromptNote");
-    case "storage:own":
-      return uiText("pluginsCapStorage");
-    case "history:read":
-      return uiText("pluginsCapHistory");
-    case "wire:ops":
-      return uiText("pluginsCapWireOps");
-    case "ui:actions":
-      return uiText("pluginsCapUiActions");
-    case "events:read":
-      return uiText("pluginsCapEventsRead");
-    case "workspace:read":
-      return uiText("pluginsCapWorkspaceRead");
-    case "review:session":
-      return uiText("pluginsCapReviewSession");
-  }
-}
 
 function managedTargetSection(
   managedBy: string | undefined,
 ): SettingsSection | undefined {
-  if (managedBy === "memory") return "Memory";
+  if (managedBy === "memory") {
+    return "Memory";
+  }
   return undefined;
 }
 
-function PluginGlyph(props: { id: string; enabled: boolean }) {
+function PluginGlyph(props: { id: string; enabled: boolean }): JSX.Element {
   const c = colors();
   return (
     <View
@@ -121,13 +73,14 @@ function PluginRow(props: {
   phone?: boolean;
   onToggle: (next: boolean) => void;
   onOpenSection?: (section: SettingsSection) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const targetSection = () => managedTargetSection(props.plugin.managedBy);
-  const canJump = () => Boolean(targetSection() && props.onOpenSection);
-  const description = () => pluginDescription(props.plugin);
+  const canJump = (): boolean =>
+    Boolean(targetSection() && props.onOpenSection);
+  const description = (): string => pluginDescription(props.plugin);
 
-  const managedAction = () => (
+  const managedAction = (): JSX.Element => (
     <If
       when={canJump()}
       else={
@@ -141,10 +94,12 @@ function PluginRow(props: {
       <Button
         label={uiText("pluginsOpenMemory")}
         tone="plain"
-        size={props.phone ? control.md : control.sm}
+        size={props.phone === true ? control.md : control.sm}
         onPress={() => {
           const target = targetSection();
-          if (target) props.onOpenSection?.(target);
+          if (target) {
+            props.onOpenSection?.(target);
+          }
         }}
       />
     </If>
@@ -248,7 +203,7 @@ function PluginRow(props: {
             />
           </View>
         </If>
-        <If when={!props.plugin.toggleable && !props.phone}>
+        <If when={!props.plugin.toggleable && props.phone !== true}>
           <View style={{ paddingTop: space[4], flexShrink: 0 }}>
             {managedAction()}
           </View>
@@ -271,65 +226,9 @@ function PluginRow(props: {
 export function PluginsSettings(props: {
   phone?: boolean;
   onOpenSection?: (section: SettingsSection) => void;
-}) {
-  const host = useHost();
-  follow(() => "plugins");
-  const load = useLoadState({
-    targets: () => ["plugins"],
-    op: "plugins.setEnabled",
-  });
-  const busy = signal<Record<string, boolean>>({});
-  // An older host may still advertise retired built-in plugins.
-  const plugins = computed(() =>
-    host
-      .list<HostPluginView>("plugins")
-      .filter((item) => !RETIRED_PLUGIN_IDS.has(item.id)),
-  );
-  const enabledCount = () => plugins().filter((item) => item.enabled).length;
-  const groups = computed(() => {
-    const items = plugins();
-    return [
-      {
-        id: "plugins-session-group",
-        title: uiText("pluginsSessionGroup"),
-        items: items.filter(
-          (item) => item.toggleable && item.id !== marketPluginId,
-        ),
-      },
-      {
-        id: "plugins-tools-group",
-        title: uiText("pluginsToolsGroup"),
-        items: items.filter(
-          (item) => item.toggleable && item.id === marketPluginId,
-        ),
-      },
-      {
-        id: "plugins-managed-group",
-        title: uiText("pluginsManagedGroup"),
-        items: items.filter((item) => !item.toggleable),
-      },
-    ].filter((group) => group.items.length > 0);
-  });
-
-  async function toggle(plugin: HostPluginView, next: boolean) {
-    if (busy()[plugin.id] || !plugin.toggleable) return;
-    busy.update((prev) => ({ ...prev, [plugin.id]: true }));
-    try {
-      await host.call("plugins", "setEnabled", {
-        pluginId: plugin.id,
-        enabled: next,
-      });
-    } catch (error) {
-      showToast({
-        title: uiText("pluginsToggleFailed"),
-        body: problemText(error),
-        tone: "red",
-      });
-    } finally {
-      busy.update((prev) => ({ ...prev, [plugin.id]: false }));
-    }
-  }
-
+}): JSX.Element {
+  const { load, busy, plugins, enabledCount, groups, toggle } =
+    usePluginSettings();
   return (
     <SmoothScroll
       style={grow}

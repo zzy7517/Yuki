@@ -1,8 +1,12 @@
-import { WireError } from "@yuki/client-contracts/wire";
+import { WireError } from "@yuki/client-transport";
 import { uiText } from "../i18n";
 import { computerUseRefusalText } from "./computer-use";
-import { machineRefusal, machineRefusalText } from "./machine-refusal";
-import type { RefusalNames } from "./machine-refusal";
+import {
+  machineRefusal,
+  machineRefusalText,
+  type RefusalNames,
+} from "./machine-refusal";
+
 import { leaderRefusal, leaderRefusalText } from "./leader-refusal";
 import { promptRefusalCode, promptRefusalText } from "./prompt-refusal";
 import { skillRefusal, skillRefusalText } from "./skill-refusal";
@@ -13,22 +17,34 @@ import { skillRefusal, skillRefusalText } from "./skill-refusal";
 
 /** The raw text of a failure, as it came: for the console and Details only. */
 export function problemDetail(problem: unknown): string {
-  if (problem === undefined || problem === null || problem === "") return "";
-  if (problem instanceof Error) return problem.message || problem.name;
+  if (problem === undefined || problem === null || problem === "") {
+    return "";
+  }
+  if (problem instanceof Error) {
+    return problem.message || problem.name;
+  }
   return String(problem);
 }
 
 /** Text a host or a runtime wrote for people: a sentence, not a code, a stack or a dump. */
 function readable(text: string): boolean {
-  if (text.length > 240 || text.includes("\n")) return false;
-  if (/\b(?:E[A-Z]{3,}|[A-Za-z]*Error|undefined|null|NaN)\b/.test(text))
+  if (text.length > 240 || text.includes("\n")) {
     return false;
-  if (/(?:^|\s)at\s.+:\d+|[{}[\]<>]|\bHTTP\s?\d{3}\b|\b[45]\d\d\b/.test(text))
+  }
+  if (/\b(?:E[A-Z]{3,}|[A-Za-z]*Error|undefined|null|NaN)\b/u.test(text)) {
     return false;
-  if (/[\u3400-\u9FFF]/.test(text)) return true;
+  }
+  if (
+    /(?:^|\s)at\s.+:\d+|[{}[\]<>]|\bHTTP\s?\d{3}\b|\b[45]\d\d\b/u.test(text)
+  ) {
+    return false;
+  }
+  if (/[\u3400-\u9FFF]/u.test(text)) {
+    return true;
+  }
   // A host's own words ("disk full", "the plugin name is taken"): starting with a letter and more
   // than one word. A lone token ("boom", "EACCES") reads as a code.
-  return /^\p{L}/u.test(text.trim()) && text.trim().split(/\s+/).length >= 2;
+  return /^\p{L}/u.test(text.trim()) && text.trim().split(/\s+/u).length >= 2;
 }
 
 /**
@@ -42,18 +58,21 @@ export function hostSentence(problem: unknown): string | undefined {
 
 /** Whether the failure is the connection's: no host to ask, or it went away mid-call. */
 function offlineProblem(problem: unknown): boolean {
-  if (problem instanceof WireError && problem.code === "disconnected")
+  if (problem instanceof WireError && problem.code === "disconnected") {
     return true;
+  }
   const text = problemDetail(problem);
-  return /not connected|connection (?:closed|lost|refused|reset)|socket|ECONN|ENOTCONN|EPIPE|network|fetch failed|failed to fetch|connect to a yuki host first/i.test(
+  return /not connected|connection (?:closed|lost|refused|reset)|socket|ECONN|ENOTCONN|EPIPE|network|fetch failed|failed to fetch|connect to a yuki host first/iu.test(
     text,
   );
 }
 
 /** Whether the failure is a wait that ran out. */
 function timeoutProblem(problem: unknown): boolean {
-  if (problem instanceof WireError && problem.code === "timeout") return true;
-  return /timed? ?out|ETIMEDOUT|deadline/i.test(problemDetail(problem));
+  if (problem instanceof WireError && problem.code === "timeout") {
+    return true;
+  }
+  return /timed? ?out|ETIMEDOUT|deadline/iu.test(problemDetail(problem));
 }
 
 /**
@@ -70,24 +89,39 @@ export function problemText(
   if (
     problem instanceof WireError &&
     problem.problem?.code === "task_subtasks_changed"
-  )
+  ) {
     return uiText("taskSubtasksChanged");
+  }
   const raw = problemDetail(problem);
-  if (raw === "") return "";
+  if (raw === "") {
+    return "";
+  }
   const refused = machineRefusalText(problem, names);
-  if (refused !== undefined) return refused;
+  if (refused !== undefined) {
+    return refused;
+  }
   const ofLeader = leaderRefusalText(problem, names);
-  if (ofLeader !== undefined) return ofLeader;
+  if (ofLeader !== undefined) {
+    return ofLeader;
+  }
   const ofPrompts = promptRefusalText(problem);
-  if (ofPrompts !== undefined) return ofPrompts;
+  if (ofPrompts !== undefined) {
+    return ofPrompts;
+  }
   const ofSkills = skillRefusalText(problem);
-  if (ofSkills !== undefined) return ofSkills;
+  if (ofSkills !== undefined) {
+    return ofSkills;
+  }
   const ofComputerUse = computerUseRefusalText(problem);
   if (ofComputerUse !== undefined) {
     return ofComputerUse;
   }
-  if (offlineProblem(problem)) return uiText("problemOffline");
-  if (timeoutProblem(problem)) return uiText("problemTimeout");
+  if (offlineProblem(problem)) {
+    return uiText("problemOffline");
+  }
+  if (timeoutProblem(problem)) {
+    return uiText("problemTimeout");
+  }
   return readable(raw) ? raw : uiText("problemOther");
 }
 
@@ -110,7 +144,9 @@ export function problemHasDetail(problem: unknown): boolean {
 /** Keep a failure's raw text where a developer looks for it (the console and dev log). */
 export function logProblem(problem: unknown): void {
   const raw = problemDetail(problem);
-  if (raw) console.warn("[yuki]", raw);
+  if (raw) {
+    console.warn("[yuki]", raw);
+  }
 }
 
 /**
@@ -121,7 +157,9 @@ export function problemReason(
   problem: unknown,
   names: RefusalNames = {},
 ): string {
-  if (!problemHasDetail(problem)) return problemText(problem, names);
+  if (!problemHasDetail(problem)) {
+    return problemText(problem, names);
+  }
   const refused = machineRefusalText(problem, names);
   if (refused !== undefined) {
     logProblem(problem);

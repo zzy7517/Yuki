@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { Artifacts } from "../src/artifacts";
 import { artifactComments } from "../src/artifacts/comments";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { Store } from "../src/store";
+import { Store } from "@yuki/host-core/store";
 
 const anchor = {
   selector: "#hero>button:nth-of-type(2)",
@@ -66,13 +66,13 @@ it("keeps the authenticated owner's HTML anchors isolated by artifact, version a
     artifactComments(store, id, 2, { anchor: area, body: "More padding" }),
   ).toMatchObject([{ anchor: area, version: 2 }]);
   expect(artifactComments(store, id, 1)).toEqual(owner);
-  expect(() => artifactComments(store, id, 3, add)).toThrow(/No such/);
+  expect(() => artifactComments(store, id, 3, add)).toThrow(/No such/u);
   const markdown = (await artifacts.write({ ...entry, kind: "markdown" }))
     .artifact.id;
-  expect(() => artifactComments(store, markdown, 1, add)).toThrow(/No such/);
+  expect(() => artifactComments(store, markdown, 1, add)).toThrow(/No such/u);
   artifacts.softDelete(id);
-  expect(() => artifactComments(store, id, 1)).toThrow(/No such/);
-  expect(() => artifactComments(store, id, 1, add)).toThrow(/No such/);
+  expect(() => artifactComments(store, id, 1)).toThrow(/No such/u);
+  expect(() => artifactComments(store, id, 1, add)).toThrow(/No such/u);
   artifacts.restore(id);
   expect(artifactComments(store, id, 1)).toEqual(owner);
   store.run("DELETE FROM artifact WHERE id=?", id);
@@ -101,19 +101,21 @@ it("rejects malformed anchors and overlong feedback without recording incomplete
   ]) {
     expect(() =>
       artifactComments(store, id, 1, { ...add, anchor: { ...anchor, ...bad } }),
-    ).toThrow(/visual anchor/);
+    ).toThrow(/visual anchor/u);
   }
-  for (const body of ["", "  ", "abc\0", "a".repeat(4097)])
+  for (const body of ["", "  ", "abc\0", "a".repeat(4097)]) {
     expect(() => artifactComments(store, id, 1, { anchor, body })).toThrow(
-      /feedback/,
+      /feedback/u,
     );
+  }
   expect(artifactComments(store, id, 1)).toEqual([]);
 });
 
 it("caps owner annotations per immutable version without evicting earlier feedback", () => {
-  for (let i = 0; i < 100; i++)
+  for (let i = 0; i < 100; i++) {
     artifactComments(store, id, 1, { anchor, body: String(i) });
-  expect(() => artifactComments(store, id, 1, add)).toThrow(/limit/);
+  }
+  expect(() => artifactComments(store, id, 1, add)).toThrow(/limit/u);
   expect(artifactComments(store, id, 1).map(({ body }) => body)).toEqual(
     Array.from({ length: 100 }, (_, i) => String(i)),
   );

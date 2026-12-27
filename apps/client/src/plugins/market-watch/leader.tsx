@@ -1,6 +1,17 @@
-import { signal, View } from "nsh";
-import { colors, Icon, Label, type Layout, Modal, row } from "../../components";
-import { border, control, icon, space } from "../../components/tokens";
+import {
+  colors,
+  Icon,
+  Label,
+  type Layout,
+  Modal,
+  row,
+  border,
+  control,
+  icon,
+  space,
+} from "../../ui";
+import { signal, View, type JSX } from "nsh";
+
 import { uiText } from "../../i18n";
 import { createPressable } from "../../ui/behaviors";
 import { createMarketWatch, MarketContext } from "./feed";
@@ -11,16 +22,20 @@ const marketWidth = 1040;
 const marketHeight = 636;
 
 /** Mounted only inside an open global Leader panel with the plugin's wire operations. */
-export function LeaderMarket(props: { layout: Layout }) {
+export function LeaderMarket(props: { layout: Layout }): JSX.Element {
   const c = colors();
   const open = signal(false);
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const market = createMarketWatch(open);
-  const close = () => open.set(false);
+  const close = (): void => {
+    open.set(false);
+  };
   const entry = createPressable({
     label: () => uiText("marketWatch"),
     focusRingKind: "inset",
-    onPress: () => open.set(true),
+    onPress: () => {
+      open.set(true);
+    },
   });
   return (
     <MarketContext.Provider value={market}>

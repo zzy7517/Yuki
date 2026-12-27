@@ -11,16 +11,16 @@ import type {
   UpgradeCheckView,
   UpgradeStatusView,
   WorkspaceSections,
+  SshHostView,
 } from "@yuki/client-contracts";
 import type { IconName } from "../../ui/icons";
-import type { Message } from "../../i18n";
-import type { Features } from "../../services/features";
+import { type Message, uiText, useText } from "../../i18n";
+import { type Features, useFeatures } from "../../services/features";
+import { computerUseStanding } from "../../services/computer-use";
 import type { AppearanceProps } from "./appearance";
 import { computed, effect, signal } from "nsh";
 import { agentsOnMachine } from "../../services/agent-machine";
-import { uiText, useText } from "../../i18n";
-import { computerUseStanding } from "../../services/computer-use";
-import { useFeatures } from "../../services/features";
+
 import { sshUp, useSshHosts } from "../../services/ssh-hosts";
 import { standingOf, standingWord } from "./updates/view-model";
 import { follow, useHost } from "../../services/host";
@@ -252,7 +252,9 @@ export function settingSectionsOf(
   customAgents: boolean,
 ): Section[] {
   return sections.filter(({ feature }: Section) => {
-    if (!feature) return true;
+    if (!feature) {
+      return true;
+    }
     return feature === "customAgents" ? customAgents : features[feature]();
   });
 }
@@ -301,8 +303,9 @@ export function updateSummary(
   const standing = standingOf(view, false, status);
   const text = standingWord(standing, view, { compact: true });
   // A failure and a block are for the person to settle (§9), not only to look at.
-  if (standing === "failed" || standing === "blocked")
+  if (standing === "failed" || standing === "blocked") {
     return { text, tone: "red" };
+  }
   return { text };
 }
 
@@ -327,10 +330,12 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   const sshByMachine = computed(
     () => new Map(sshHosts().map((ssh) => [ssh.machineId, ssh])),
   );
-  const machines = () => host.list<MachineView>("machines");
+  const machines = (): MachineView[] => host.list<MachineView>("machines");
   follow(() => "machines");
   for (const section of sections) {
-    if (!("follow" in section)) continue;
+    if (!("follow" in section)) {
+      continue;
+    }
     follow(() => (features[section.feature]() ? section.follow : undefined));
   }
   const runtimes = createRuntimeListing();
@@ -343,7 +348,9 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   const target = computed(() => choices().find((item) => item.id === editId()));
   // A live SSH transport can still have no running remote program. Use
   // the same decision for the picker and the controls that allow writes.
-  const machineState = (machine: MachineView) => {
+  const machineState = (
+    machine: MachineView,
+  ): { ssh: SshHostView | undefined; online: boolean } => {
     const ssh = sshByMachine().get(machine.id);
     const online =
       machine.status === "online" &&
@@ -354,14 +361,14 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
     const machine = target();
     return !!machine && machineState(machine).online;
   });
-  const filters = (name: SettingsSection) => {
+  const filters = (name: SettingsSection): boolean => {
     const { scope } = sectionDescriptor(name);
     return (
       scope === "view" ||
       (scope === "legacyRoster" && !host.can("agents.resolveRuntime"))
     );
   };
-  const edits = (name: SettingsSection) => {
+  const edits = (name: SettingsSection): boolean => {
     const { scope } = sectionDescriptor(name);
     return (
       scope === "edit" ||
@@ -371,7 +378,9 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   // An existing filter becomes redundant on the last remaining machine. A
   // missing filter, however, needs explicit recovery before showing totals.
   effect(() => {
-    if (choices().length === 1 && viewed()) viewId.set(undefined);
+    if (choices().length === 1 && viewed()) {
+      viewId.set(undefined);
+    }
   });
   const scope = {
     choices,
@@ -385,28 +394,34 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
     target,
     machineState,
     online,
-    missingView: () => !!viewId() && !viewed(),
-    missingTarget: () => !!editId() && !target(),
+    missingView: (): boolean => (viewId() ?? "") !== "" && !viewed(),
+    missingTarget: (): boolean => (editId() ?? "") !== "" && !target(),
   };
   // The phone directory can show the only local library before an editor
   // opens. Do not pin an implicit edit target or substitute a removed one.
-  const showsLocalLibrary = () => {
-    if (!host.can("agents.library")) return true;
-    if (editId()) return target()?.kind === "primary";
+  const showsLocalLibrary = (): boolean => {
+    if (!host.can("agents.library")) {
+      return true;
+    }
+    if ((editId() ?? "") !== "") {
+      return target()?.kind === "primary";
+    }
     return choices().length === 1 && choices()[0]?.kind === "primary";
   };
   const people = computed(() => {
     const machine = filters("Agents") ? viewed() : undefined;
     return machine
       ? agentsOnMachine(host.people(), machine.id, host.primaryId()).filter(
-          (one) => !one.runtimeOnly,
+          (one) => one.runtimeOnly !== true,
         )
-      : host.people().filter((one) => !one.runtimeOnly);
+      : host.people().filter((one) => one.runtimeOnly !== true);
   });
   const summary = (
     name: SettingsSection,
   ): { text: string; tone?: "warning" | "red" } => {
-    if (filters(name) && scope.missingView()) return { text: "" };
+    if (filters(name) && scope.missingView()) {
+      return { text: "" };
+    }
     switch (name) {
       case "Custom agents":
         return { text: String(people().length) };
@@ -441,7 +456,9 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
           : { text: relayStatusText(status) };
       }
       case "MCP servers": {
-        if (!showsLocalLibrary()) return { text: "" };
+        if (!showsLocalLibrary()) {
+          return { text: "" };
+        }
         const servers = host.list<McpServerView>("mcp");
         const needsLogin = servers.filter(
           (item) => item.auth === "needs_login",
@@ -454,7 +471,9 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
           : { text: String(servers.length) };
       }
       case "Skills": {
-        if (!showsLocalLibrary()) return { text: "" };
+        if (!showsLocalLibrary()) {
+          return { text: "" };
+        }
         // How many there are, or how many stand somewhere they were not put, in an agent's
         // folder or a project's.
         const skills = host.list<SkillView>("skills");
@@ -471,7 +490,9 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
       }
       case "Plugins": {
         const list = host.list<HostPluginView>("plugins");
-        if (list.length === 0) return { text: "" };
+        if (list.length === 0) {
+          return { text: "" };
+        }
         const enabled = list.filter((item) => item.enabled).length;
         return {
           text: uiText("pluginsActiveCount", { enabled, total: list.length }),
@@ -504,7 +525,10 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
           host.section<WorkspaceSections["list"]>("workspaces", "list") ?? [];
         return {
           text: String(
-            list.filter((entry) => !id || entry.machineId === id).length,
+            list.filter(
+              (entry) =>
+                id === undefined || id === "" || entry.machineId === id,
+            ).length,
           ),
         };
       }

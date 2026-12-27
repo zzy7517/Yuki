@@ -60,8 +60,8 @@ import {
   type WorkspaceBrowserStateEvent,
 } from "@yuki/client-contracts";
 import type { AttachmentOwner, Attachments } from "../attachments";
-import type { Wire } from "../pipe/wire-service";
-import { Refusal } from "../wire";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
+import { Refusal } from "@yuki/host-core/wire";
 import {
   controlSnapshotOf,
   createLocalBrowserNode,

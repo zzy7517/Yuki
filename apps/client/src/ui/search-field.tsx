@@ -1,5 +1,12 @@
-import type { KeyEvent, TextStyle, ViewRef, ViewStyle } from "nsh";
-import { View } from "nsh";
+import {
+  type KeyEvent,
+  type TextStyle,
+  type ViewRef,
+  type ViewStyle,
+  View,
+  type JSX,
+} from "nsh";
+
 import { control, icon, space } from "./tokens";
 import { uiText } from "../i18n";
 import { Button } from "./button";
@@ -25,8 +32,9 @@ export function SearchField(props: {
   onBlur?: () => void;
   onKeyDown?: (event: KeyEvent) => void;
   onCompositionChange?: (event: { composing: boolean }) => void;
-}) {
-  const showClear = () => props.clearable !== false && props.value.length > 0;
+}): JSX.Element {
+  const showClear = (): boolean =>
+    props.clearable !== false && props.value.length > 0;
   return (
     <View style={{ position: "relative", minWidth: 0, ...props.style }}>
       <Field
@@ -70,7 +78,9 @@ export function SearchField(props: {
             tone="ghost"
             size={control.sm}
             iconSize={icon.sm}
-            onPress={() => props.onChange("")}
+            onPress={() => {
+              props.onChange("");
+            }}
           />
         </If>
       </View>

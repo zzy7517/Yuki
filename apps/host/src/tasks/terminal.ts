@@ -29,8 +29,8 @@ import type {
 } from "@yuki/client-contracts";
 import { homedir } from "node:os";
 import process from "node:process";
-import type { Wire } from "../pipe/wire-service";
-import { Refusal } from "../wire";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
+import { Refusal } from "@yuki/host-core/wire";
 import type { SshHosts } from "../ssh/hosts";
 import { shellQuote, terminalArgs } from "../ssh/run";
 import type { LivePty, OpenPty } from "../terminal/pty";
@@ -78,8 +78,12 @@ export class TaskTerminals {
   constructor(deps: TaskTerminalsDeps) {
     this.#deps = deps;
     this.#set = new TerminalSet({
-      onData: (id, text, end) => this.#data(id, text, end),
-      onExit: (id, code) => this.#exited(id, code),
+      onData: (id, text, end): void => {
+        this.#data(id, text, end);
+      },
+      onExit: (id, code): void => {
+        this.#exited(id, code);
+      },
       ...(deps.open === undefined ? {} : { open: deps.open }),
       ...(deps.now === undefined ? {} : { now: deps.now }),
     });
@@ -92,8 +96,9 @@ export class TaskTerminals {
     cols: number | undefined,
     rows: number | undefined,
   ): Promise<{ terminalId: string }> {
-    if (this.#disposed)
+    if (this.#disposed) {
       throw new Refusal("no_terminal", "Terminals are closed");
+    }
     const where = await this.#deps.workspace.where(owner, directoryId);
     const spawn = await this.#spawn(where);
     const info = await this.#set.open({
@@ -116,7 +121,9 @@ export class TaskTerminals {
   ): Promise<{ terminals: WorkspaceTerminalInfo[] }> {
     const where = await this.#deps.workspace.where(owner, directoryId);
     const terminals = this.#set.list(where.scope);
-    for (const info of terminals) this.#learn(info, where);
+    for (const info of terminals) {
+      this.#learn(info, where);
+    }
     this.#reconcile(where.scope);
     return {
       terminals: terminals.map((info) => this.#view(info)),
@@ -184,7 +191,10 @@ export class TaskTerminals {
   dispose(): void {
     this.#disposed = true;
     this.#set.dispose();
-    for (const id of [...this.#known.keys()]) this.#forget(id);
+    const knownIds = [...this.#known.keys()];
+    for (const id of knownIds) {
+      this.#forget(id);
+    }
   }
 
   /**
@@ -283,19 +293,25 @@ export class TaskTerminals {
       targets and projections would stay registered until someone happened to list. */
   #reconcile(scope: string): void {
     for (const [id, known] of this.#known) {
-      if (known.tag === scope && !this.#set.has(id)) this.#forget(id);
+      if (known.tag === scope && !this.#set.has(id)) {
+        this.#forget(id);
+      }
     }
   }
 
   #forget(terminalId: string): void {
     const known = this.#known.get(terminalId);
-    if (known === undefined) return;
+    if (known === undefined) {
+      return;
+    }
     this.#known.delete(terminalId);
     known.off();
   }
 
   #data(terminalId: string, text: string, end: number): void {
-    if (this.#disposed || !this.#known.has(terminalId)) return;
+    if (this.#disposed || !this.#known.has(terminalId)) {
+      return;
+    }
     // Not retained in the target's ring: attach replays the kept tail, so ringing every
     // output chunk would pin megabytes per terminal and re-send them to each subscriber.
     this.#deps.wire.event(targetOf(terminalId), "data", { text, end }, false);
@@ -303,7 +319,9 @@ export class TaskTerminals {
 
   #exited(terminalId: string, code: number | null): void {
     const known = this.#known.get(terminalId);
-    if (known === undefined || this.#disposed) return;
+    if (known === undefined || this.#disposed) {
+      return;
+    }
     known.open = false;
     known.code = code;
     this.#deps.wire.event(targetOf(terminalId), "exit", { code });

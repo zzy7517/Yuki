@@ -4,19 +4,6 @@ import type {
   InteractionView,
 } from "@yuki/client-contracts";
 import { effect, type JSX, signal, View } from "nsh";
-import {
-  Button,
-  colors,
-  Field,
-  grow,
-  Label,
-  row,
-  Screen as useScreen,
-  SmoothScroll,
-  textFaces,
-  textStyle,
-} from "../../components";
-import { control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import {
   canLoosenComputerUse,
@@ -25,7 +12,24 @@ import {
   computerUseDecisions,
 } from "../../services/computer-use";
 import { useHost } from "../../services/host";
-import { Descriptions, ProofCode, Selectable } from "../../ui";
+import {
+  Button,
+  colors,
+  control,
+  Descriptions,
+  Field,
+  grow,
+  Label,
+  ProofCode,
+  row,
+  Screen as useScreen,
+  Selectable,
+  SmoothScroll,
+  space,
+  textFaces,
+  textStyle,
+  weight,
+} from "../../ui";
 import { bindCardKeys, CardKeys as useCardKeys } from "./card-keys";
 import {
   answerWidth,
