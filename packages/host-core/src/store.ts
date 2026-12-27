@@ -161,13 +161,22 @@ export class Store {
     this.db.exec("BEGIN");
     const pending: (() => void)[] = [];
     this.#pending = pending;
-    let out: T;
+    const out = this.#commit(work);
+    // A listener can start another transaction. Its effects belong to that write.
+    for (const effect of pending) {
+      effect();
+    }
+    return out;
+  }
+
+  #commit<T>(work: () => T): T {
     try {
-      out = work();
+      const out = work();
       if (this.#broken) {
         throw new Error("a transaction inside this one failed");
       }
       this.db.exec("COMMIT");
+      return out;
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
@@ -175,11 +184,6 @@ export class Store {
       this.#pending = undefined;
       this.#broken = false;
     }
-    // A listener can start another transaction. Its effects belong to that write.
-    for (const effect of pending) {
-      effect();
-    }
-    return out;
   }
 
   #pending: (() => void)[] | undefined;
