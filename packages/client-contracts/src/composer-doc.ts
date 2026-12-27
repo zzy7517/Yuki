@@ -13,6 +13,7 @@ import {
   LONG_PASTE,
   MAX_MESSAGE_CHARS,
 } from "./composer-draft";
+import { isList, isRecord } from "@yuki/json";
 import type { AttachmentView } from "./attachments";
 
 import {
@@ -27,6 +28,23 @@ export interface DocNode {
   attrs?: Record<string, unknown>;
   content?: DocNode[];
   text?: string;
+}
+
+function isDocumentNode(value: unknown): value is DocNode {
+  return (
+    isRecord(value) &&
+    typeof value.type === "string" &&
+    (value.text === undefined || typeof value.text === "string") &&
+    (value.attrs === undefined || isRecord(value.attrs)) &&
+    (value.content === undefined ||
+      (isList(value.content) &&
+        value.content.every((child) => isDocumentNode(child))))
+  );
+}
+
+/** A complete persisted editor document, including the shape of its descendants. */
+export function isComposerDocument(value: unknown): value is DocNode {
+  return isDocumentNode(value) && value.type === "doc";
 }
 
 /** The composer schema's node names. */

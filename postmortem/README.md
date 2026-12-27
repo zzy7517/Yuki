@@ -154,3 +154,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 099  | 2026-12-27 | [本地会话代理在主机停止后重新接入，旧代断线时误删目录](099-local-daemon-lifetime.md)                                  | PR #424           |
 | 100  | 2026-12-27 | [本地中继重连时重复监听，停止早于端口释放](100-local-relay-stop.md)                                                   | PR #424           |
 | 101  | 2026-12-28 | [打开应用时更改外观会被旧的存储值覆盖](101-appearance-restore-race.md)                                                | PR #424           |
+| 102  | 2026-12-28 | [插入消息弹窗读取失败后覆盖了原草稿](102-insert-draft-overwrite.md)                                                   | PR #424           |

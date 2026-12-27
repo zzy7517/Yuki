@@ -1,7 +1,8 @@
 import { isAttachmentView, type AttachmentView } from "@yuki/client-contracts";
-import type {
-  DocNode,
-  legacyDraftToDoc,
+import {
+  isComposerDocument,
+  type DocNode,
+  type legacyDraftToDoc,
 } from "@yuki/client-contracts/composer-doc";
 import type { StickyTarget } from "@yuki/client-contracts/composer-target";
 import { isList, isRecord, isStringArray, parseJson } from "@yuki/json";
@@ -22,18 +23,6 @@ type SavedDraft = Partial<Draft> & Parameters<typeof legacyDraftToDoc>[0];
 
 function optionalString(value: unknown): boolean {
   return value === undefined || typeof value === "string";
-}
-
-function validNode(value: unknown): value is DocNode {
-  return (
-    isRecord(value) &&
-    typeof value.type === "string" &&
-    optionalString(value.text) &&
-    (value.attrs === undefined || isRecord(value.attrs)) &&
-    (value.content === undefined ||
-      (isList(value.content) &&
-        value.content.every((child) => validNode(child))))
-  );
 }
 
 function validAttachments(value: unknown): boolean {
@@ -84,9 +73,7 @@ function validDraft(value: unknown): value is SavedDraft {
   const { doc, uploads, outgoing, prefix, attachments, sticky, pendingModel } =
     value;
   return (
-    (doc === undefined ||
-      doc === null ||
-      (validNode(doc) && doc.type === "doc")) &&
+    (doc === undefined || doc === null || isComposerDocument(doc)) &&
     (uploads === undefined ||
       (isRecord(uploads) &&
         Object.values(uploads).every((file) => isAttachmentView(file)))) &&

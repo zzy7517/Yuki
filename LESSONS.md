@@ -23,4 +23,4 @@ Setsuna 的代码由 agent 写、审、合。每条教训是一条规则，然�
 - **每个接收端都核对传输是否完整**（见过 1 天，2026-12-27，[070](postmortem/070-incomplete-remote-artifact.md)、[089](postmortem/089-incomplete-client-download.md)、[092](postmortem/092-mcp-crlf-boundary.md)）。覆盖跨块边界、空块、结束位置和取消。
 - **构建后运行会加载依赖的入口**（见过 1 天，2026-12-27，[097](postmortem/097-remote-import-meta.md)）。只检查文件、版本或许可证会遗漏在守护进程启动时才执行的模块。
 - **首次读取与用户操作并发**（见过 2 天，2026-12-27、2026-12-28，[060](postmortem/060-preferences-hydration-write-race.md)、[101](postmortem/101-appearance-restore-race.md)）。较晚返回的初始值不能覆盖新选择，写入集合前要合并旧条目。
-- **读取待发消息时验证所有参与投递的字段**（见过 2 天，2026-12-26、2026-12-27，[013](postmortem/013-draft-storage-read-failure.md)、[098](postmortem/098-malformed-outbox-recipients.md)）。数据损坏时保留原文并阻止编辑，核实恢复后才允许投递。
+- **每个草稿入口都要等到读取成功才允许编辑**（见过 3 天，2026-12-26、2026-12-27、2026-12-28，[013](postmortem/013-draft-storage-read-failure.md)、[098](postmortem/098-malformed-outbox-recipients.md)、[102](postmortem/102-insert-draft-overwrite.md)）。已写入[代码规范](docs/code-standards.md#一次改动里有什么)。

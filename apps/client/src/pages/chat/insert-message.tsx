@@ -787,12 +787,36 @@ export function InsertMessage(props: {
     ])}`,
   );
   return (
-    <If
-      when={store.ready()}
-      else={<View style={{ width: popoverWidth, height: placeholderHeight }} />}
-    >
-      {() => <InsertBody {...props} store={store} />}
-    </If>
+    <View style={{ width: popoverWidth }}>
+      <If when={store.readFailed() || store.failedWrite()}>
+        <View style={{ ...row, gap: space[8], padding: space[8] }}>
+          <Label variant="small" tone="red" style={{ flex: 1 }}>
+            {uiText(
+              store.readFailed() ? "composerReadFailed" : "composerSaveFailed",
+            )}
+          </Label>
+          <Button
+            label={uiText("retry")}
+            size={control.sm}
+            onPress={() => {
+              if (store.readFailed()) {
+                void store.retryLoad();
+              } else {
+                store.retrySave();
+              }
+            }}
+          />
+        </View>
+      </If>
+      <If when={!store.readFailed()}>
+        <If
+          when={store.ready()}
+          else={<View style={{ height: placeholderHeight }} />}
+        >
+          {() => <InsertBody {...props} store={store} />}
+        </If>
+      </If>
+    </View>
   );
 }
 
