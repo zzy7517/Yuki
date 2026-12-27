@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -457,7 +458,10 @@ function stageHost(root, runtime) {
 }
 
 test("relocated read-only Yuki.app host loads embedded remote bundle via bundleOf without scripts/", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "yuki-packaged-ro-e2e-"));
+  const made = mkdtempSync(join(tmpdir(), "yuki-packaged-ro-e2e-"));
+  // The layout is built on the real path of the temp directory: macOS keeps it under /var, a
+  // link to /private/var, and the probe's working directory comes back by the real one.
+  const dir = realpathSync(made);
   const home = mkdtempSync(join(tmpdir(), "yuki-packaged-home-"));
   t.after(() => {
     setReadOnlyRecursive(dir, false);
