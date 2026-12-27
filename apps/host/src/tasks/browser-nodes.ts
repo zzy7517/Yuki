@@ -551,8 +551,12 @@ export function createSshBrowserNode(
   return {
     nodeId,
     kind: "ssh",
-    label: client.label,
-    ...(client.aliases !== undefined ? { aliases: client.aliases } : {}),
+    get label() {
+      return client.label;
+    },
+    get aliases() {
+      return client.aliases ?? [];
+    },
     machineId: client.machineId,
     platform: client.platform,
     arch: client.arch,

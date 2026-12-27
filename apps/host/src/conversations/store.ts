@@ -85,12 +85,23 @@ export interface ConversationRecord {
 }
 
 /** Who takes part: the session that holds the agent's side, and how far it has been shown. */
-interface ParticipantRecord {
+export interface ParticipantRecord {
   conversationId: string;
   agentId: string;
   sessionId: string | null;
   lastSeq: number;
   invitedAt: number;
+}
+
+export type MemberActivity = Map<
+  string,
+  Pick<MemberView, "status" | "activeReplyId">
+>;
+
+export interface TimelineDigest {
+  unread: number;
+  preview: string;
+  lastMessageAt: number | null;
 }
 
 /** A row of a timeline. The shape is the clients' `MessageView`, so a row is a view. */
@@ -832,6 +843,22 @@ export class Conversations {
         conversationId,
       )
       .map(participantOf);
+  }
+
+  /** Keep the same invitation order as participants(), including same-time joins. */
+  participantsByConversation(
+    ids: readonly string[],
+  ): Map<string, ParticipantRecord[]> {
+    const rows = this.#store.all<Row>(
+      `SELECT conversation_id, agent_id, session_id, last_seq, invited_at FROM participant
+       WHERE conversation_id IN (SELECT value FROM json_each(?))
+       ORDER BY conversation_id, invited_at, rowid`,
+      JSON.stringify(ids),
+    );
+    return Map.groupBy(
+      rows.map((record) => participantOf(record)),
+      (member) => member.conversationId,
+    );
   }
 
   /**
@@ -1613,62 +1640,94 @@ export class Timeline {
     );
   }
 
-  /** What a conversation list shows about a timeline. */
-  digest(
-    conversationId: string,
-    readSeq: number,
-  ): { unread: number; preview: string; lastMessageAt: number | null } {
-    // Unread is what an agent said and finished saying: a reply still being written is not read yet.
-    const unread =
-      this.#store.value<number>(
-        "SELECT COUNT(*) FROM message WHERE conversation_id = ? AND seq > ? AND author = 'agent' AND status IN ('done', 'failed', 'stopped')",
-        conversationId,
-        readSeq,
-      ) ?? 0;
-    const last = this.#store.get<Row>(
-      "SELECT created_at FROM message WHERE conversation_id = ? ORDER BY seq DESC LIMIT 1",
+  digest(conversationId: string, readSeq: number): TimelineDigest {
+    const digest = this.digests([{ id: conversationId, readSeq }]).get(
       conversationId,
     );
-    const spoken = this.#store.get<Row>(
-      "SELECT text FROM message WHERE conversation_id = ? AND author <> 'system' AND text <> '' ORDER BY seq DESC LIMIT 1",
-      conversationId,
-    );
-    return {
-      unread,
-      preview: ((spoken?.text as string | undefined) ?? "")
-        .replaceAll(/\s+/g, " ")
-        .trim()
-        .slice(0, 140),
-      lastMessageAt: last === undefined ? null : Number(last.created_at),
-    };
+    if (digest === undefined) {
+      throw new Error(`Missing timeline digest for ${conversationId}`);
+    }
+    return digest;
   }
 
-  /** Where each member stands in a conversation, by what it has in flight there. */
-  memberActivity(
-    conversationId: string,
-  ): Map<string, Pick<MemberView, "status" | "activeReplyId">> {
-    const activity = new Map<
-      string,
-      Pick<MemberView, "status" | "activeReplyId">
-    >();
-    for (const row of this.active(conversationId)) {
-      if (row.agentId === null) continue;
-      const known = activity.get(row.agentId);
-      if (known && row.status === "queued") continue;
+  /** Probe each chat's (conversation_id, seq) index at the read mark and tail.
+   * Stream the rows so only one untrimmed preview is held at a time. */
+  digests(
+    chats: readonly Pick<ConversationRecord, "id" | "readSeq">[],
+  ): Map<string, TimelineDigest> {
+    const marks = Object.fromEntries(
+      chats.map(({ id, readSeq }) => [id, readSeq]),
+    );
+    const rows = this.#store.iterate(
+      `SELECT c.key AS id,
+        (SELECT count(*) FROM message WHERE conversation_id = c.key AND seq > c.value
+          AND author = 'agent' AND status IN ('done', 'failed', 'stopped')) AS unread,
+        (SELECT created_at FROM message WHERE conversation_id = c.key
+          ORDER BY seq DESC LIMIT 1) AS last_at,
+        (SELECT text FROM message WHERE conversation_id = c.key
+          AND author <> 'system' AND text <> '' ORDER BY seq DESC LIMIT 1) AS spoken
+       FROM json_each(?) c`,
+      JSON.stringify(marks),
+    );
+    const digests = new Map<string, TimelineDigest>();
+    for (const row of rows) {
+      digests.set(String(row.id), {
+        unread: Number(row.unread),
+        preview: String(row.spoken ?? "")
+          .replaceAll(/\s+/gu, " ")
+          .trim()
+          .slice(0, 140),
+        lastMessageAt: row.last_at === null ? null : Number(row.last_at),
+      });
+    }
+    return digests;
+  }
+
+  memberActivity(conversationId: string): MemberActivity {
+    return (
+      this.memberActivities([conversationId]).get(conversationId) ?? new Map()
+    );
+  }
+
+  /** Status needs neither the body nor the tool data of an in-flight reply. */
+  memberActivities(ids: readonly string[]): Map<string, MemberActivity> {
+    const activities = new Map<string, MemberActivity>();
+    const rows = this.#store.all<{
+      id: string;
+      conversation_id: string;
+      agent_id: string;
+      status: MemberStatus;
+    }>(
+      `SELECT id, conversation_id, agent_id, status FROM message
+       WHERE status IN ${IN_FLIGHT_SQL} AND agent_id IS NOT NULL
+         AND conversation_id IN (SELECT value FROM json_each(?))
+       ORDER BY created_at, rowid`,
+      JSON.stringify(ids),
+    );
+    for (const row of rows) {
+      let activity = activities.get(row.conversation_id);
+      if (activity === undefined) {
+        activity = new Map();
+        activities.set(row.conversation_id, activity);
+      }
+      const known = activity.get(row.agent_id);
+      if (known !== undefined && row.status === "queued") {
+        continue;
+      }
       const status =
-        known && rank(known.status) > rank(row.status)
+        known !== undefined && rank(known.status) > rank(row.status)
           ? known.status
-          : (row.status as MemberStatus);
+          : row.status;
       // Queued turns may follow the running one. Never choose between two live replies.
       const live =
-        (!known || known.status === "queued") &&
+        (known === undefined || known.status === "queued") &&
         (row.status === "working" || row.status === "waiting_for_input");
       activity.set(
-        row.agentId,
+        row.agent_id,
         live ? { status, activeReplyId: row.id } : { status },
       );
     }
-    return activity;
+    return activities;
   }
 
   /** What each agent is doing anywhere: waiting on the user outranks working. */

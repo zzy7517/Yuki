@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
+import { tmpdir } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import process from "node:process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BrowserEngine,
+  createBrowserNodeRunner,
   isBrowserEngineError,
   type EngineEvent,
 } from "../src/index";
@@ -38,6 +40,230 @@ function createMockCdpServer(): FakeCdpServer {
 }
 
 describe("BrowserEngine lifecycle, contexts, limits, and idle reaping", () => {
+  function fixture() {
+    const server = createMockCdpServer();
+    const events: EngineEvent[] = [];
+    let now = 100;
+    const engine = new BrowserEngine({
+      mode: "attach",
+      attach: { target: "ws://127.0.0.1:9222/devtools/browser/mock" },
+      socketFactory: async () => {
+        await Promise.resolve();
+        return server.createSocket();
+      },
+      now: () => now,
+      idle: { tabIdleTimeoutMs: 5000, tabSweepIntervalMs: 0 },
+      onEvent(event) {
+        events.push(event);
+      },
+    });
+    return {
+      server,
+      engine,
+      events,
+      expire: () => {
+        now += 6000;
+      },
+    };
+  }
+
+  it("releases a shared context once when the target dies during initialization", async () => {
+    const { server, engine } = fixture();
+    const context = { isolated: "shared" };
+    const first = await engine.openTab({ context });
+    server.onCommand("Log.enable", () => {
+      server.emitEvent("Target.targetDestroyed", { targetId: "tgt_2" });
+      return {};
+    });
+    await expect(engine.openTab({ context })).rejects.toThrow();
+    const releases = () =>
+      server.calls.filter(
+        (call) => call.method === "Target.disposeBrowserContext",
+      );
+    expect(releases()).toHaveLength(0);
+    await engine.closeTab(first.tabId);
+    expect(releases()).toHaveLength(1);
+    await engine.close();
+  });
+
+  it("rechecks human control acquired while the preceding idle target closes", async () => {
+    const { engine, expire } = fixture();
+    const a = await engine.openTab();
+    const b = await engine.openTab();
+    expire();
+    const sweep = engine.sweepIdleTabs();
+    engine.getTab(b.tabId).setController("human");
+    expect(await sweep).toEqual([a.tabId]);
+    expect(engine.getTab(b.tabId).controller()).toBe("human");
+    await engine.close();
+  });
+
+  it("adopts nested popups even when their opener is still being attached", async () => {
+    const { server, engine } = fixture();
+    const tab = await engine.openTab({ scope: "project" });
+    for (const [openerId, targetId] of [
+      [tab.targetId, "child"],
+      ["child", "grandchild"],
+    ]) {
+      server.emitEvent("Target.targetCreated", {
+        targetInfo: { type: "page", openerId, targetId },
+      });
+    }
+    await vi.waitFor(
+      () => {
+        expect(
+          engine.listTabs("project").map((item) => item.targetId),
+        ).toContain("grandchild");
+      },
+      { timeout: 500 },
+    );
+    await engine.close();
+  });
+
+  it.each(["before", "after"])(
+    "waits for its loader even if load fires %s the navigate reply",
+    async (order) => {
+      const { engine, server } = fixture();
+      const info = await engine.openTab();
+      const tab = engine.getTab(info.tabId);
+      const started = Promise.withResolvers<void>();
+      const load = (loaderId: string): void => {
+        server.emitEvent(
+          "Page.lifecycleEvent",
+          { name: "load", loaderId, frameId: "main" },
+          "sess_1",
+        );
+      };
+      server.onCommand("Page.navigate", () => {
+        started.resolve();
+        server.emitEvent("Page.loadEventFired", {}, "sess_1");
+        server.emitEvent(
+          "Page.frameStoppedLoading",
+          { frameId: "main" },
+          "sess_1",
+        );
+        load("old");
+        if (order === "before") {
+          load("new");
+        }
+        return { frameId: "main", loaderId: "new" };
+      });
+      const navigation = tab.navigate("https://example.test/", {
+        timeoutMs: 500,
+      });
+      await started.promise;
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      if (order === "after") {
+        expect(tab.info().loading).toBe(true);
+        load("new");
+      }
+      const result = await navigation;
+      expect(result.effects.loadError).toBeNull();
+      await engine.close();
+    },
+  );
+
+  it("rejects navigation if the tab closes before the document loads", async () => {
+    const { engine, server } = fixture();
+    const info = await engine.openTab();
+    const started = Promise.withResolvers<void>();
+    server.onCommand("Page.navigate", () => {
+      started.resolve();
+      return { frameId: "main", loaderId: "waiting" };
+    });
+    const navigation = engine
+      .getTab(info.tabId)
+      .navigate("https://example.test/");
+    await started.promise;
+    await new Promise<void>((resolve) => {
+      setImmediate(resolve);
+    });
+    const result = expect(navigation).rejects.toMatchObject({
+      code: "TAB_NOT_FOUND",
+    });
+    await engine.closeTab(info.tabId);
+    await result;
+    await engine.close();
+  });
+
+  it("releases a select probe completed after the document changed", async () => {
+    const { engine, server, events } = fixture();
+    const info = await engine.openTab();
+    server.onCommand("Runtime.evaluate", () => ({
+      result: { objectId: "select" },
+    }));
+    server.onCommand("Runtime.callFunctionOn", () => {
+      server.emitEvent(
+        "Page.frameNavigated",
+        { frame: { id: "main", url: "https://next.test/" } },
+        "sess_1",
+      );
+      return {
+        result: {
+          value: {
+            bounds: { x: 0, y: 0, width: 120, height: 30 },
+            multiple: false,
+            options: [{ index: 0, label: "A" }],
+          },
+        },
+      };
+    });
+    await engine
+      .getTab(info.tabId)
+      .dispatchHumanInput({ kind: "mouse", action: "down", x: 1, y: 1 });
+    expect(events.filter((e) => e.type === "selectPopup")).toHaveLength(0);
+    expect(
+      server.calls.some(
+        (c) =>
+          c.method === "Runtime.releaseObject" &&
+          c.params?.objectId === "select",
+      ),
+    ).toBe(true);
+    await engine.close();
+  });
+
+  it("tracks tabs opened while the previous runner engines shut down", async () => {
+    const closing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const runner = createBrowserNodeRunner({
+      dataDir: tmpdir(),
+      onFrame() {},
+      onState() {},
+      onClosed() {},
+      createEngine(options) {
+        const server = createMockCdpServer();
+        server.onCommand("Target.closeTarget", async () => {
+          closing.resolve();
+          await release.promise;
+          return { success: true };
+        });
+        return new BrowserEngine({
+          ...options,
+          attach: { target: "ws://127.0.0.1:9222/devtools/browser/mock" },
+          socketFactory: async () => {
+            await Promise.resolve();
+            return server.createSocket();
+          },
+        });
+      },
+    });
+    await runner.open({ scope: "ws", mode: "attach", attachPort: 9222 });
+    const stopped = runner.closeAll("idle_timeout");
+    await closing.promise;
+    const fresh = await runner.open({
+      scope: "ws",
+      mode: "attach",
+      attachPort: 9222,
+    });
+    release.resolve();
+    await stopped;
+    expect(runner.hasTab(fresh.browserId)).toBe(true);
+    expect(runner.hasLiveTabs()).toBe(true);
+    await runner.dispose();
+  });
+
   it("supports persistent default context alongside incognito and named isolated CDP contexts", async () => {
     const server = createMockCdpServer();
     const engine = new BrowserEngine({

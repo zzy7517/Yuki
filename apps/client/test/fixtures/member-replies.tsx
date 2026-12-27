@@ -47,9 +47,8 @@ function Fixture() {
           id="group"
           name="Group"
           group
-          tablet={false}
+          layout={windowSize().width < 600 ? "phone" : "desktop"}
           writing
-          phone={windowSize().width < 600}
           members={[member("Ada", ada()), member("Lin", "lin-1")]}
           held={[]}
         />

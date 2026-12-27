@@ -81,6 +81,14 @@ function SteerTranscript(props: {
   );
 }
 
+const layout = () => {
+  const width = windowSize().width;
+  if (width < 600) {
+    return "phone";
+  }
+  return width === 640 ? "tablet" : "desktop";
+};
+
 function Fixture() {
   const host = createHost();
   host.address.set({ origin: "http://example.invalid" });
@@ -320,8 +328,7 @@ function Fixture() {
             reviewDraft={otherDraft}
             members={members}
             group
-            phone={false}
-            tablet={false}
+            layout="desktop"
             writing
             held={[]}
           />
@@ -343,7 +350,11 @@ function Fixture() {
                 <Composer
                   id={id()}
                   reviewDraft={review ? draft : undefined}
-                  blocked={url.includes("read-only") ? "archived" : undefined}
+                  blocked={
+                    url.includes("read-only")
+                      ? { reason: "archived", resolve: () => {} }
+                      : undefined
+                  }
                   name={id()}
                   members={
                     // The agent working elsewhere is not answering here.
@@ -372,10 +383,8 @@ function Fixture() {
                       ? { conversationId: "topic-ada", name: "Pricing page" }
                       : undefined
                   }
-                  canAttach
                   group
-                  phone={windowSize().width < 600}
-                  tablet={windowSize().width === 640}
+                  layout={layout()}
                   writing
                   projectId="project"
                   held={held()}

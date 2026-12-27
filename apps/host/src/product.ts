@@ -625,7 +625,6 @@ function assembleProduct(
   const views = new Views({
     conversations,
     timeline,
-    projects,
     abilities: (conversation) => engine.abilities(conversation),
     workspaceTasks: (ids) => workspaceTaskLabels(store, ids),
     pendingMemberStatus: (conversation, agentId) =>

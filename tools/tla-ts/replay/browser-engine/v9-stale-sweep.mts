@@ -98,6 +98,13 @@ async function sweepScenario(
     ),
   );
   if (pending !== null) {
+    // A surviving navigation can now finish normally.
+    server.emitEvent(
+      "Page.lifecycleEvent",
+      { name: "load", frameId: "frame_sess_2", loaderId: "loader-2" },
+      "sess_2",
+    );
+    server.emitEvent("Page.loadEventFired", {}, "sess_2");
     console.log("B's navigate() settled:", JSON.stringify(await pending));
   }
   console.log("B isDisposed:", tabB.isDisposed());

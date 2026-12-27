@@ -28,11 +28,11 @@ import {
   parseNumstat,
   readDiffOutput,
   readStatusOutput,
-  rowsOf,
   statusChanges,
   type StatusEntry,
   workspaceStatusArgs,
 } from "@yuki/reposcan/workspace-ops";
+import { validWorkspacePath } from "@yuki/reposcan/workspace-file";
 import { NO_AUTHOR } from "../git";
 import type { Machine } from "../machine-work";
 import { sanitizeSecretText } from "../redact";
@@ -282,11 +282,7 @@ async function countedChanges(
   return parseNumstat(out);
 }
 
-/**
- * The lines of the files new to git, counted a batch of paths at a time: a command line has a
- * length it cannot go past, and a path can be long. `git grep --no-index` prints every line of
- * each path numbered, at most `COUNT_LINES_MAX` a file. No paths is no question.
- */
+/** Bound both command-line length and concurrent SSH requests. */
 const GREP_CONCURRENCY = 4;
 
 async function newLinesOf(
@@ -294,9 +290,11 @@ async function newLinesOf(
   paths: string[],
 ): Promise<Map<string, { plus: number; minus: number }>> {
   const counts = new Map<string, { plus: number; minus: number }>();
+  const eligible = paths.filter((path) => validWorkspacePath(path));
   const batches: string[][] = [];
-  for (let at = 0; at < paths.length; at += GREP_BATCH)
-    batches.push(paths.slice(at, at + GREP_BATCH));
+  for (let at = 0; at < eligible.length; at += GREP_BATCH) {
+    batches.push(eligible.slice(at, at + GREP_BATCH));
+  }
   let cursor = 0;
   const worker = async (): Promise<void> => {
     while (cursor < batches.length) {
@@ -310,29 +308,21 @@ async function newLinesOf(
   return counts;
 }
 
-/**
- * One batch of new files, counted into `counts`. A grep that answered nothing (every file
- * empty) and one that failed read the same through the machine's `git`; the empty answer is
- * grep's own word for "no match", told by git having said nothing of its own, and anything
- * else is a warning and no counts for the batch.
- */
-async function countLines(
+/** A quiet exit 1 means no matches. A failed batch has no usable counts. */
+async function grepNewFiles(
   checkout: Checkout,
+  options: string[],
   paths: string[],
-  counts: Map<string, { plus: number; minus: number }>,
-): Promise<void> {
+): Promise<string | undefined> {
   const what = "counting the new files' lines";
   const reply = await checkout.machine.git(
     [
-      // A path is written as it is: git would C-quote one with a character outside ASCII
-      // (`"\344\270\255.txt"`), and the rows are matched by their path.
-      "-c",
-      "core.quotePath=false",
+      "--literal-pathspecs",
       "grep",
       "--no-index",
-      "-n",
-      "-m",
-      String(COUNT_LINES_MAX),
+      "--no-color",
+      "-z",
+      ...options,
       "-e",
       ".*",
       "--",
@@ -341,24 +331,52 @@ async function countLines(
     checkout.path,
     what,
   );
-  if (!reply.ok) {
-    if (reply.said !== `${what} (exit 1)`)
-      checkout.warn(`[taskWorkspace] ${what}: ${reply.said}`);
+  if (reply.ok) {
+    return reply.stdout;
+  }
+  if (reply.said === `${what} (exit 1)`) {
+    return "";
+  }
+  checkout.warn(`[taskWorkspace] ${what}: ${sanitizeSecretText(reply.said)}`);
+  return undefined;
+}
+
+async function countLines(
+  checkout: Checkout,
+  paths: string[],
+  counts: Map<string, { plus: number; minus: number }>,
+): Promise<void> {
+  // -z separates the literal path from its count even for names containing ':' or LF.
+  // Only counts travel over SSH, regardless of the length of each line.
+  const text = await grepNewFiles(
+    checkout,
+    ["-I", "--count", "-m", String(COUNT_LINES_MAX)],
+    paths,
+  );
+  if (text === undefined) {
     return;
   }
-  const binary = new Set<string>();
-  for (const line of rowsOf(reply.stdout)) {
-    if (line.startsWith("Binary file ") && line.endsWith(" matches")) {
-      binary.add(line.slice("Binary file ".length, -" matches".length));
-      continue;
+  const missing = new Set(paths);
+  for (const [, path, count] of text.matchAll(/([^\0]+)\0(\d+)\n/gu)) {
+    if (path !== undefined && missing.delete(path)) {
+      counts.set(path, { plus: Number(count), minus: 0 });
     }
-    const of = paths.find((one) => line.startsWith(`${one}:`));
-    if (of === undefined) continue;
-    const known = counts.get(of);
-    if (known === undefined) counts.set(of, { plus: 1, minus: 0 });
-    else known.plus += 1;
   }
-  for (const one of binary) counts.set(one, { plus: -1, minus: -1 });
+  if (missing.size === 0) {
+    return;
+  }
+
+  // -I skipped binary files. Among the remaining paths only nonempty files match.
+  const binary = await grepNewFiles(
+    checkout,
+    ["--files-with-matches"],
+    [...missing],
+  );
+  for (const path of binary?.split("\0") ?? []) {
+    if (missing.has(path)) {
+      counts.set(path, { plus: -1, minus: -1 });
+    }
+  }
 }
 
 /* ---------------------------------------------------------------- a diff and a commit */
@@ -443,11 +461,9 @@ export async function commitAll(
   if (!made.ok) {
     const wordless =
       made.why === "refused" && made.said === "making the commit (exit 1)";
-    if (
-      /nothing to commit/.test(made.said) ||
-      (wordless && !(await anythingToCommit(checkout)))
-    )
+    if (wordless && !(await anythingToCommit(checkout))) {
       throw nothing();
+    }
     if (NO_AUTHOR.test(made.said))
       throw new Refusal(
         "git_identity_missing",

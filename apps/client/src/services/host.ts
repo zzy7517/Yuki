@@ -76,6 +76,17 @@ export interface HostAddress {
 /** How long a change shown ahead of the host stays after the host took it, for its copy to land. */
 const optimisticHold = 2000;
 
+function hasRowId(
+  item: unknown,
+): item is Record<string, unknown> & { id: string } {
+  return (
+    typeof item === "object" &&
+    item !== null &&
+    "id" in item &&
+    typeof item.id === "string"
+  );
+}
+
 /**
  * What a call answers: the type the caller named, else the catalog's for that target and action.
  */
@@ -418,6 +429,7 @@ export function createHost(options: HostOptions = {}) {
           for (const [key, sig] of sections) {
             const nextValue = nextTarget?.sections[key];
             if (!Object.is(untracked(sig), nextValue)) {
+              confirmAhead(sig, nextValue);
               sig.set(nextValue);
             }
           }
@@ -775,21 +787,74 @@ export function createHost(options: HostOptions = {}) {
    * its id, set the moment a change is made and dropped once the host's own copy says the same,
    * or when the change failed (`optimistic`).
    */
-  const ahead = signal<Record<string, Record<string, unknown>>>({});
+  interface AheadField {
+    value: unknown;
+    turn: number;
+    confirmed: WeakSet<Signal<unknown>>;
+    timer?: ReturnType<typeof setTimeout>;
+  }
+  const ahead = signal(new Map<string, Map<string, AheadField>>());
+  let aheadTurn = 0;
 
-  function withAhead(value: unknown): unknown {
+  // A list and a detail section can echo the edit in either order. Once one
+  // has echoed a field, let its later updates through even during the hold.
+  function confirmAhead(source: Signal<unknown>, value: unknown): void {
+    const rows = untracked(ahead);
+    if (rows.size === 0) {
+      return;
+    }
+    for (const row of Array.isArray(value) ? value : [value]) {
+      if (!hasRowId(row)) {
+        continue;
+      }
+      const fields = rows.get(row.id);
+      if (!fields) {
+        continue;
+      }
+      for (const [name, field] of fields) {
+        if (Object.is(row[name], field.value)) {
+          field.confirmed.add(source);
+        }
+      }
+    }
+  }
+
+  function withAhead(source: Signal<unknown>): unknown {
+    const value = source();
     const rows = ahead();
-    if (!Object.keys(rows).length || !value || typeof value !== "object")
+    if (rows.size === 0 || value === null || typeof value !== "object") {
       return value;
+    }
     const patch = (item: unknown) => {
-      const id = (item as { id?: unknown } | null)?.id;
-      const fields = typeof id === "string" ? rows[id] : undefined;
-      return fields ? { ...(item as object), ...fields } : item;
+      if (!hasRowId(item)) {
+        return item;
+      }
+      const fields = rows.get(item.id);
+      if (!fields) {
+        return item;
+      }
+      let result: Record<string, unknown> | null = null;
+      for (const [name, field] of fields) {
+        if (field.confirmed.has(source)) {
+          continue;
+        }
+        result ??= { ...item };
+        result[name] = field.value;
+      }
+      return result ?? item;
     };
     if (!Array.isArray(value)) return patch(value);
-    return value.some((item) => patch(item) !== item)
-      ? value.map(patch)
-      : value;
+    const items: unknown[] = value;
+    let result: unknown[] | null = null;
+    for (const [index, item] of items.entries()) {
+      const updated = patch(item);
+      if (item === updated) {
+        continue;
+      }
+      result ??= [...items];
+      result[index] = updated;
+    }
+    return result ?? value;
   }
 
   function section<T extends KnownStateTarget, S extends StateSectionNameOf<T>>(
@@ -798,50 +863,47 @@ export function createHost(options: HostOptions = {}) {
   ): StateSectionPayloadOf<T, S> | undefined;
   function section<T>(target: string, key: string): T | undefined;
   function section(target: string, key: string): unknown {
-    return withAhead(sectionSignal(target, key)());
+    return withAhead(sectionSignal(target, key));
   }
 
-  /** Each change ahead of the host by row and field, so an older one's answer does not undo a newer one. */
-  interface AheadField {
-    turn: number;
-    timer?: ReturnType<typeof setTimeout> | undefined;
-  }
-  let aheadTurn = 0;
-  const aheadFields = new Map<string, Map<string, AheadField>>();
   function clearAhead() {
-    for (const fields of aheadFields.values()) {
+    const rows = untracked(ahead);
+    if (rows.size === 0) {
+      return;
+    }
+    for (const fields of rows.values()) {
       for (const entry of fields.values()) {
         if (entry.timer !== undefined) clearTimeout(entry.timer);
       }
     }
-    aheadFields.clear();
-    if (Object.keys(untracked(ahead)).length > 0) ahead.set({});
+    ahead.set(new Map());
   }
   cleanup(clearAhead);
   function dropAhead(id: string, fieldNames: readonly string[], turn: number) {
-    const fields = aheadFields.get(id);
-    if (fields === undefined) return;
-    const toDrop: string[] = [];
+    const rows = untracked(ahead);
+    const fields = rows.get(id);
+    if (!fields) {
+      return;
+    }
+    const remaining = new Map(fields);
     for (const field of fieldNames) {
       const entry = fields.get(field);
-      if (entry === undefined || entry.turn !== turn) continue;
-      if (entry.timer !== undefined) clearTimeout(entry.timer);
-      fields.delete(field);
-      toDrop.push(field);
-    }
-    if (fields.size === 0) aheadFields.delete(id);
-    if (toDrop.length === 0) return;
-    ahead.update((rows) => {
-      const current = rows[id];
-      if (current === undefined) return rows;
-      const remaining: Record<string, unknown> = { ...current };
-      for (const field of toDrop) delete remaining[field];
-      if (Object.keys(remaining).length === 0) {
-        const { [id]: _, ...rest } = rows;
-        return rest;
+      if (entry?.turn !== turn) {
+        continue;
       }
-      return { ...rows, [id]: remaining };
-    });
+      if (entry.timer !== undefined) clearTimeout(entry.timer);
+      remaining.delete(field);
+    }
+    if (remaining.size === fields.size) {
+      return;
+    }
+    const next = new Map(rows);
+    if (remaining.size > 0) {
+      next.set(id, remaining);
+    } else {
+      next.delete(id);
+    }
+    ahead.set(next);
   }
 
   /**
@@ -857,25 +919,25 @@ export function createHost(options: HostOptions = {}) {
   ): Promise<T> {
     const turn = ++aheadTurn;
     const fieldNames = Object.keys(fields);
-    let rowFields = aheadFields.get(id);
-    if (rowFields === undefined) {
-      rowFields = new Map<string, AheadField>();
-      aheadFields.set(id, rowFields);
-    }
+    const rowFields = new Map(untracked(ahead).get(id));
     for (const field of fieldNames) {
       const previous = rowFields.get(field);
       if (previous?.timer !== undefined) clearTimeout(previous.timer);
-      rowFields.set(field, { turn });
+      rowFields.set(field, {
+        turn,
+        value: fields[field],
+        confirmed: new WeakSet(),
+      });
     }
     // The fields that decide which list a row is in, rather than what it says: the list it
     // leaves and the one it joins make way for it before it moves.
     if ("archived" in fields || "status" in fields || "snoozeUntil" in fields)
       reflow();
-    ahead.update((rows) => ({ ...rows, [id]: { ...rows[id], ...fields } }));
+    ahead.update((rows) => new Map(rows).set(id, rowFields));
     try {
       const result = await work();
       // The host's copy is in by now, or is a moment away.
-      const activeFields = aheadFields.get(id);
+      const activeFields = untracked(ahead).get(id);
       if (activeFields !== undefined) {
         for (const field of fieldNames) {
           const entry = activeFields.get(field);
@@ -1171,7 +1233,11 @@ export function createHost(options: HostOptions = {}) {
     /** The tasks, less one archived ahead of the host (`optimistic`), as the host will send them. */
     tasks: () =>
       list("tasks").filter(
-        (task) => !(task.archivedAt && ahead()[task.id]?.archivedAt),
+        (task) =>
+          !(
+            Boolean(task.archivedAt) &&
+            Boolean(ahead().get(task.id)?.get("archivedAt")?.value)
+          ),
       ),
     pending: () => list("inbox").filter((item) => item.status === "pending"),
   };

@@ -461,24 +461,25 @@ export class BrowserEngine {
       return [];
     }
     const nowMs = this.#now();
-    const toReap: string[] = [];
-    for (const tab of this.#tabs.values()) {
+    const reaped: string[] = [];
+    // Closing a target yields to viewer, controller and activity updates.
+    const candidates = [...this.#tabs.values()];
+    for (const tab of candidates) {
       if (
+        this.#tabs.get(tab.tabId) === tab &&
         !this.#initializingTabIds.has(tab.tabId) &&
         tab.viewerCount() === 0 &&
         tab.controller() === "idle" &&
         nowMs - tab.lastActivityAt() >= this.#tabIdleTimeoutMs
       ) {
-        toReap.push(tab.tabId);
+        reaped.push(tab.tabId);
+        await this.#closeTabInternal(tab.tabId, "idle_reaped", {
+          closeCdpTarget: true,
+          emitClosedEvent: true,
+        });
       }
     }
-    for (const tabId of toReap) {
-      await this.#closeTabInternal(tabId, "idle_reaped", {
-        closeCdpTarget: true,
-        emitClosedEvent: true,
-      });
-    }
-    return toReap;
+    return reaped;
   }
 
   public async close(): Promise<void> {
@@ -687,18 +688,14 @@ export class BrowserEngine {
         ) {
           const parentTabId = this.#tabIdByTargetId.get(openerId);
           if (parentTabId !== undefined) {
-            const parentTab = this.#tabs.get(parentTabId);
-            if (parentTab !== undefined) {
-              const childTabId = `tab_${randomUUID().slice(0, 12)}`;
-              this.#tabIdByTargetId.set(newTargetId, childTabId);
-              const adoption = this.#trackPopupAdoption(
-                connection,
-                childTabId,
-                newTargetId,
-                parentTab,
-              );
-              void adoption;
-            }
+            const childTabId = `tab_${randomUUID().slice(0, 12)}`;
+            this.#tabIdByTargetId.set(newTargetId, childTabId);
+            void this.#trackPopupAdoption(
+              connection,
+              childTabId,
+              newTargetId,
+              parentTabId,
+            );
           }
         }
       },
@@ -901,13 +898,13 @@ export class BrowserEngine {
     connection: CdpConnection,
     childTabId: string,
     targetId: string,
-    parentTab: BrowserTab,
+    parentTabId: string,
   ): Promise<void> {
     const task = this.#adoptPopupTarget(
       connection,
       childTabId,
       targetId,
-      parentTab,
+      parentTabId,
     );
     this.#pendingAdoptions.add(task);
     try {
@@ -991,18 +988,22 @@ export class BrowserEngine {
       return tab;
     } catch (error: unknown) {
       this.#initializingTabIds.delete(tabId);
-      this.#tabs.delete(tabId);
-      if (this.#tabIdByTargetId.get(targetId) === tabId) {
-        this.#tabIdByTargetId.delete(targetId);
-      }
-      this.#contextKeyByTabId.delete(tabId);
       if (tab !== null) {
-        tab.dispose();
+        // Registration transferred the reference to the tab. targetDestroyed
+        // may already have closed it while initialize() was pending.
+        await this.#closeTabInternal(tabId, "explicit", {
+          closeCdpTarget: true,
+          emitClosedEvent: false,
+        });
+      } else {
+        if (this.#tabIdByTargetId.get(targetId) === tabId) {
+          this.#tabIdByTargetId.delete(targetId);
+        }
+        if (!connection.isClosed()) {
+          await this.#safeCloseTarget(connection, targetId);
+        }
+        await this.#releaseContext(contextKey);
       }
-      if (!connection.isClosed()) {
-        await this.#safeCloseTarget(connection, targetId);
-      }
-      await this.#releaseContext(contextKey);
       throw error;
     }
   }
@@ -1011,7 +1012,7 @@ export class BrowserEngine {
     connection: CdpConnection,
     childTabId: string,
     targetId: string,
-    parentTab: BrowserTab,
+    parentTabId: string,
   ): Promise<void> {
     if (this.isClosed() || connection.isClosed()) {
       this.#tabIdByTargetId.delete(targetId);
@@ -1031,6 +1032,13 @@ export class BrowserEngine {
         return;
       }
 
+      // The opener may itself have been queued for adoption when the event arrived.
+      const parentTab = this.#tabs.get(parentTabId);
+      if (parentTab === undefined) {
+        this.#tabIdByTargetId.delete(targetId);
+        await this.#safeCloseTarget(connection, targetId);
+        return;
+      }
       try {
         await this.#enforceTabLimits(parentTab.scope);
       } catch {
@@ -1070,7 +1078,7 @@ export class BrowserEngine {
       });
       return;
     }
-    parentTab.recordOpenedChildTab(childTabId);
+    this.#tabs.get(parentTabId)?.recordOpenedChildTab(childTabId);
     this.#ensureTabSweepTimer();
     this.#emit({ type: "tabOpened", tab: adoptedTab.info(), isPopup: true });
   }

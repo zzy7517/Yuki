@@ -469,6 +469,8 @@ describe("R3 Host embedded browser P0/P1 regressions", () => {
 
     const receivedWorkspaceRoots: (string | undefined)[] = [];
     const detachCalls: string[] = [];
+    const takeover = Promise.withResolvers<void>();
+    const rejected = Promise.withResolvers<void>();
     let failControl = false;
     const firstGate = Promise.withResolvers<void>();
     const secondGate = Promise.withResolvers<void>();
@@ -525,6 +527,8 @@ describe("R3 Host embedded browser P0/P1 regressions", () => {
         receivedWorkspaceRoots.push(params.workspaceRoot);
         if (params.command.kind === "control") {
           if (failControl) {
+            takeover.resolve();
+            await rejected.promise;
             throw new Error("node rejected control");
           }
           const action = params.command.action;
@@ -623,8 +627,18 @@ describe("R3 Host embedded browser P0/P1 regressions", () => {
     const afterFirst = await browsers.list("task-a", undefined);
     expect(afterFirst.browsers[0]?.control).toBe("agent");
 
+    failControl = true;
+    const pendingControl = browsers.control(
+      "task-a",
+      undefined,
+      "tab-mac-sec",
+      { kind: "takeover" },
+    );
+    await takeover.promise;
     secondGate.resolve();
     await c2;
+    rejected.resolve();
+    await expect(pendingControl).rejects.toThrow("node rejected control");
     const afterSecond = await browsers.list("task-a", undefined);
     expect(afterSecond.browsers[0]?.control).toBe("idle");
 
@@ -732,6 +746,7 @@ describe("R3 Host embedded browser P0/P1 regressions", () => {
     const dataDir = mkdtempSync(join(tmpdir(), "yuki-r4-host-"));
     const browsers = new TaskBrowsers({
       wire,
+      now: () => 1000,
       workspace: {
         where: async (owner): Promise<BrowserWorkspaceBinding> => ({
           scope: ownerScope(owner),
@@ -845,5 +860,26 @@ describe("R3 Host embedded browser P0/P1 regressions", () => {
     expect(stateSection?.title).toBe("Vault");
     expect(stateSection?.control).toBe("secretTaint");
     expect(stateSection?.secretTaint).toBe(true);
+    if (!stateSection) {
+      throw new Error("Expected a state section");
+    }
+    browsers.handleClientHostReply(
+      {
+        kind: "event",
+        nodeId: registered.nodeId,
+        event: {
+          kind: "state",
+          state: {
+            ...stateSection,
+            title: "Unlocked",
+            loading: true,
+            consoleErrorCount: 2,
+          },
+        },
+      },
+      42,
+    );
+    const latest = wire.snapshot(browserEventTarget("tab-live-snap"));
+    expect(latest?.revisions.state).not.toBe(snapshot?.revisions.state);
   });
 });

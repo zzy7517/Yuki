@@ -683,6 +683,8 @@ export interface RefreshResult {
 }
 
 interface CustomIndex {
+  /** Reverse lookup by the winning rate object, even when two overrides have identical rates. */
+  readonly source: Map<ModelPrice, number>;
   readonly exact: Map<string, ModelPrice>;
   readonly byModel: Map<string, ModelPrice>;
   readonly byProviderDashed: Map<string, ModelPrice>;
@@ -690,12 +692,13 @@ interface CustomIndex {
 }
 
 function buildCustomIndex(list: readonly CustomModelPrice[]): CustomIndex {
+  const source = new Map<ModelPrice, number>();
   const exact = new Map<string, ModelPrice>();
   const byModel = new Map<string, ModelPrice>();
   const byProviderDashed = new Map<string, ModelPrice>();
   const byDashed = new Map<string, ModelPrice>();
 
-  for (const item of list) {
+  for (const [index, item] of list.entries()) {
     const rawProvider = item.provider.trim().toLowerCase();
     const rawModel = item.model.trim().toLowerCase();
     if (rawModel === "") continue;
@@ -706,6 +709,7 @@ function buildCustomIndex(list: readonly CustomModelPrice[]): CustomIndex {
       cacheWrite: num(item.cacheWrite),
       cacheWrite1h: num(item.cacheWrite1h),
     });
+    source.set(price, index);
     const norm = normalizeModelQuery(rawProvider, rawModel);
     const dashed = dashedModelId(norm.bare);
     if (rawProvider !== "") {
@@ -721,7 +725,7 @@ function buildCustomIndex(list: readonly CustomModelPrice[]): CustomIndex {
       if (dashed !== "") byDashed.set(dashed, price);
     }
   }
-  return { exact, byModel, byProviderDashed, byDashed };
+  return { source, exact, byModel, byProviderDashed, byDashed };
 }
 
 /**
@@ -791,6 +795,14 @@ export class PriceCatalog {
 
   customPrices(): CustomModelPrice[] {
     return this.#customList.map((entry) => ({ ...entry }));
+  }
+
+  /** Row of the winning override in customPrices(), if this was a custom rate. */
+  customPriceIndex(provider: string, model: string): number | undefined {
+    const price = this.lookup(provider, model);
+    return price === undefined
+      ? undefined
+      : this.#customIndex.source.get(price);
   }
 
   /** Replace the active custom price overrides (typically loaded from SQLite). */

@@ -60,7 +60,7 @@ const phoneFooterHeight = 56;
 export type AgentPicker =
   | { kind: "leader" }
   | { kind: "project" }
-  | { kind: "task"; project: ProjectView }
+  | { kind: "task"; project: ProjectView | undefined; allowSwitch: boolean }
   | { kind: "chat" }
   | { kind: "temp"; machineId: string | undefined; allowSwitch: boolean };
 
@@ -122,6 +122,11 @@ export function StewardMenu(props: {
     const previousAgentId = props.current;
     const switchOp = switchOperation(props.picker.kind);
     if (switchOp && (previousAgentId == null || agentId == null)) return;
+    const current =
+      host.section<ConversationInfo>(
+        `conversations.${props.conversationId}`,
+        "info",
+      ) ?? host.conversation(props.conversationId);
     const currentTurn = ++turn;
     pending.set(agentId);
     props.onSwitching?.(true);
@@ -134,7 +139,9 @@ export function StewardMenu(props: {
           })
         : host.optimistic(
             props.conversationId,
-            { stewardId: agentId, leaderId: agentId },
+            current?.leaderId === undefined
+              ? { stewardId: agentId }
+              : { stewardId: agentId, leaderId: agentId },
             () =>
               host.call("conversations", "setSteward", {
                 conversationId: props.conversationId,
@@ -145,11 +152,7 @@ export function StewardMenu(props: {
       .then(() => {
         if (turn !== currentTurn) return;
         if (agentId) props.onChosen?.(agentId);
-        if (switchOp) pending.set(undefined);
-        else
-          setTimeout(() => {
-            if (turn === currentTurn) pending.set(undefined);
-          }, 1500);
+        pending.set(undefined);
       })
       .catch((problem: unknown) => {
         if (turn !== currentTurn) return;

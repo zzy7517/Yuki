@@ -107,6 +107,10 @@ Antigravity Leader 启动或恢复时，如果 yuki 工具连接在仍有请求�
 - 仅在存在活跃远端 viewer 时开启 Screencast；单帧受 `BROWSER_FRAME_MAX_BYTES`（256 KiB）与每 viewer 单帧 `BROWSER_STREAM_ACK_WINDOW = 1` 门控，并在连接写背压时让位于 `session.record` 与 `mcp.write`。客户端断开时立即停流；守护进程退出或无连接且无存活会话空闲超时后自动回收托管 Chromium 子进程（不终止 Attach 模式的外部 Chrome）。
 - 主机侧由 [SshBrowsers](../../apps/host/src/ssh/browsers.ts) 的 `attachToRegistry` / `attachSshBrowserNodes` 在 [Tasks](../../apps/host/src/tasks/index.ts) 启动时自动接入 [TaskBrowsers](../../apps/host/src/tasks/browser.ts) 与 [BrowserNodeRegistry](../../apps/host/src/tasks/browser-registry.ts)：在线 SSH 机器自动登记为 `ssh:<machineId>` 节点并支持按机器名/标签路由（如 `MacBook-Pro-96`），断连自动摘除并向所有订阅客户端发送 `closed(node_disconnected)`；SSH Linux 工作区默认落在该机器本地执行并直连远端 `127.0.0.1`；跨机路由到在线 Mac 节点时不透传本机工作区 `workspaceRoot` 且硬拦截跨机文件上传（`browser_policy_denied`）。旧版未声明 `browser.*` 能力的守护进程标记为 `unavailable` 并在打开时返回 `browser_unavailable`，离线机器返回 `machine_offline` 且绝不回退到本机。
 
+同一个远端程序在下次连接状态通知时更新显示名与别名，已有页签和观看者保留。桌面客户端按明确的节点 ID 或 `client` 选择，显示名不参与匹配。打开请求在等待节点前占用工作区和节点名额。接管失败保留等待期间到达的新状态，页签状态按独立修订号推送。
+
+[浏览器引擎](../../packages/browser-engine/src/engine.ts)逐个核对回收对象的活动、控制和观看状态。命名上下文由已登记页签的关闭路径释放。支持加载生命周期事件的目标按文档加载器确认导航，缺少加载器信息时使用原有页面事件。验证见[引擎生命周期测试](../../packages/browser-engine/test/engine-lifecycle.test.ts)。
+
 验证：`apps/remote/test/browsers.test.ts`、`apps/host/test/ssh-browsers.test.ts` 与 `apps/host/test/browser-w3-e2e.test.ts`。
 
 ## 机器与会话轻量资源监控

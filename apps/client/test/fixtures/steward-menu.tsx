@@ -12,7 +12,7 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { Palette, palette } from "../../src/components";
+import { Button, Palette, palette } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
@@ -201,6 +201,13 @@ function Fixture(props: {
             onRelatedTask={noop}
             onAccessLost={noop}
             onCloseTask={noop}
+          />
+          <Button
+            label="Update elsewhere"
+            onPress={() => {
+              steward.set("ada");
+              syncConversation();
+            }}
           />
           <NotificationHost />
         </View>

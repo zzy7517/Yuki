@@ -691,8 +691,6 @@ export async function drainOutbox(
   host: Host,
   origin: string,
   conversationId: string,
-  /** Told each message the host took: where the main chat it made now is. */
-  onSent?: (answer: ConversationResults["send"], message: Outgoing) => void,
 ) {
   const { busy, edit, ready, outgoing } = store;
   if (
@@ -745,7 +743,6 @@ export async function drainOutbox(
         edit({ outgoing: outgoing().filter((item) => item.id !== message.id) });
         // A row that never comes to this window (taken back from another one) goes all the same.
         setTimeout(() => store.settle([message.id]), LANDED_FOR_MS);
-        onSent?.(sent, message);
         return;
       } catch (cause) {
         if (
@@ -848,15 +845,13 @@ export function retryOutgoing(
   origin: string,
   conversationId: string,
   id: string,
-  /** As `drainOutbox`'s: told the chat a first message of a main chat made. */
-  onSent?: (answer: ConversationResults["send"], message: Outgoing) => void,
 ) {
   store.edit({
     outgoing: untracked(store.outgoing).map((item) =>
       item.id === id ? { ...item, failure: undefined } : item,
     ),
   });
-  void drainOutbox(store, host, origin, conversationId, onSent);
+  void drainOutbox(store, host, origin, conversationId);
 }
 
 // A queued send belongs to its conversation even when another chat is on screen.

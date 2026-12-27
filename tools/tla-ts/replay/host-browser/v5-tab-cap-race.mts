@@ -73,24 +73,30 @@ console.log(
   const { h, daemon, held } = scene();
   const first = h.browsers.open(OWNER, undefined, { url: "https://a.test" });
   const second = h.browsers.open(OWNER, undefined, { url: "https://b.test" });
+  // The second request may be refused before the daemon sees it.
+  const secondResult = outcome(second);
   await table(h, "(1) both in flight");
   console.log(
     `${"   daemon was asked:".padEnd(52)} ${JSON.stringify(daemon.requests)}`,
   );
   release(held[0]!, daemon);
-  release(held[1]!, daemon);
+  if (held[1]) {
+    release(held[1], daemon);
+  }
   console.log(
     `(2) first open settles:  ${await outcome(first.then((r) => ({ browserId: r.browser.browserId })))}`,
   );
-  console.log(
-    `(3) second open settles: ${await outcome(second.then((r) => ({ browserId: r.browser.browserId })))}`,
-  );
+  console.log(`(3) second open settles: ${await secondResult}`);
   await table(h, "(3) after both settled");
   const since3 = daemon.requests.length;
   // "evicts at most one victim per call": the next sequential open evicts one and adds one.
   const third = h.browsers.open(OWNER, undefined, { url: "https://c.test" });
   await flush();
-  release(held[2]!, daemon);
+  const next = held.at(-1);
+  if (!next) {
+    throw new Error("missing open");
+  }
+  release(next, daemon);
   console.log(
     `(4) a later sequential open: ${await outcome(third.then((r) => ({ browserId: r.browser.browserId })))}`,
   );

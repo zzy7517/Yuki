@@ -94,7 +94,12 @@ function panel(over: {
 /** The arguments of a question, without the `-c` settings and the `--` separator's tail. */
 function asked(args: readonly string[]): string {
   return args
-    .filter((one) => one !== "-c" && one !== "core.quotePath=false")
+    .filter(
+      (one) =>
+        one !== "--literal-pathspecs" &&
+        one !== "-c" &&
+        one !== "core.quotePath=false",
+    )
     .join(" ");
 }
 
@@ -117,8 +122,9 @@ describe("the status", () => {
         return said(
           "2\t1\ta.txt\n0\t3\tgone.ts\n4\t0\tmoved.ts\n0\t5\told.ts\n",
         );
-      if (question.startsWith("grep"))
-        return said("new.ts:1:hello\nnew.ts:2:world\n");
+      if (question.startsWith("grep")) {
+        return said("new.ts\u00002\n");
+      }
       return refused(`unexpected: ${question}`);
     };
     const status = await panel({ git }).status("t1");
@@ -174,8 +180,13 @@ describe("the status", () => {
       // its own quiet way.
       if (question === "rev-parse --verify --quiet HEAD")
         return refused("checking what the counts are against (exit 1)");
-      if (question.startsWith("grep"))
-        return said("Binary file img.png matches\nf.txt:1:hi\n");
+      if (question.startsWith("grep")) {
+        return said(
+          args.includes("--files-with-matches")
+            ? "img.png\0"
+            : "f.txt\u00001\n",
+        );
+      }
       return refused(`unexpected: ${question}`);
     };
     const status = await panel({ git }).status("t1");
@@ -289,12 +300,8 @@ describe("the status", () => {
       if (question.startsWith("grep")) {
         const given = args.slice(args.indexOf("--") + 1);
         batches.push(given.length);
-        // Two lines in each file of the batch, as grep numbers them.
-        return said(
-          given
-            .flatMap((one) => [`${one}:1:first`, `${one}:2:second`])
-            .join("\n") + "\n",
-        );
+        expect(args).toContain("--count");
+        return said(given.map((one) => `${one}\u00002\n`).join(""));
       }
       return refused(`unexpected: ${question}`);
     };
@@ -317,7 +324,7 @@ describe("the status", () => {
         const given = args.slice(args.indexOf("--") + 1);
         return given[0] === "f0.txt"
           ? refused("git could not be run: E2BIG")
-          : said(given.map((one) => `${one}:1:one`).join("\n") + "\n");
+          : said(given.map((one) => `${one}\u00001\n`).join(""));
       }
       return refused(`unexpected: ${question}`);
     };
@@ -800,6 +807,25 @@ describe("the tree and the commit", () => {
         problem: { code: "git_failed" },
       },
     );
+  });
+
+  it("does not treat a hook message as proof that the index is empty", async () => {
+    const git = async (args: readonly string[]): Promise<GitReply> => {
+      const question = asked(args);
+      if (question === "rev-parse --is-inside-work-tree") {
+        return said("true\n");
+      }
+      if (question === "add -A") {
+        return said("");
+      }
+      if (question === "status --porcelain=v1 -z") {
+        return said("M  a.txt\0");
+      }
+      return refused("hook: nothing to commit in the docs directory");
+    };
+    await expect(panel({ git }).commit("t1", "x")).rejects.toMatchObject({
+      problem: { code: "git_failed" },
+    });
   });
 
   it("says when git has no author", async () => {

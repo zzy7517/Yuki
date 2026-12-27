@@ -45,7 +45,7 @@
 
 用 `pnpm test:client test/workspace-tree.test.ts test/workspace-changes.test.tsx` 检查[路径分类](../../apps/client/test/workspace-tree.test.ts)和[筛选交互](../../apps/client/test/workspace-changes.test.tsx)。
 
-本机和支持聚合查询的 SSH 守护进程在检出目录所在机器上读取 Git 和新文件。旧守护进程由[主机](../../apps/host/src/tasks/workspace-git.ts)分次请求 Git 命令。两条路径共用 [reposcan 的状态、分支比较和差异解析](../../packages/reposcan/src/workspace-ops.ts)，用同一组行数和行长上限截断，见[工作区兼容性测试](../../apps/host/test/task-workspace-fast.test.ts)。
+本机和支持聚合查询的 SSH 守护进程在检出目录所在机器上读取 Git 和新文件。旧守护进程由[主机](../../apps/host/src/tasks/workspace-git.ts)分次请求 Git 命令。新文件只传回按原始路径分隔的行数，另查询遗漏路径的文件名以区分空文件和二进制文件。两条路径共用 [reposcan 的状态、分支比较和差异解析](../../packages/reposcan/src/workspace-ops.ts)，用同一组行数和行长上限截断，见[工作区兼容性测试](../../apps/host/test/task-workspace-fast.test.ts)。
 
 点文件直接在中央查看当前比较基准下的差异，按 F7 或 Shift+F7 在改动间移动。宽面板可切换并排显示，窄面板用统一视图。长行可以横向滚动，也可以点「换行」显示全文。相邻的删除行与新增行会标出改动的词。连续六行以上未改动时，可点「折叠上下文」，再点隐藏行数展开该段。点分组上的「查看全部」或「查看差异」会在中央打开该分组的变更总览标签，按瀑布流同页展示筛选范围内各文件的差异，支持按文件折叠、顶部文件快跳、宽屏默认并排/统一视图切换以及跳转到文件编辑或单文件差异批注。未提供中央标签的布局仍沿用右栏查看，其中 2 至 12 个文件的分组可用顶部标签切换，较大的分组使用上一个和下一个文件按钮。
 

@@ -689,6 +689,16 @@ describe("attachSshBrowserNodes Scenario A (SSH Linux) and Scenario B (MacBook-P
       "tab_mac_popup",
     );
 
+    hosts.addHost({ ...macBook, label: "Renamed Mac" }, macProgram);
+    hosts.setProgram(macBook.machineId, macProgram);
+    const afterRename = await browsers.list("task-linux", undefined);
+    expect(
+      afterRename.browsers.filter((b) => b.nodeLabel === "Renamed Mac"),
+    ).toHaveLength(2);
+    expect(
+      browsers.registry.get(sshBrowserNodeId(macBook.machineId))?.aliases,
+    ).toContain("Renamed Mac");
+
     // When MacBook-Pro-96 disconnects, tracked tabs emit `node_disconnected` close events.
     hosts.setProgram(macBook.machineId, null);
     expect(

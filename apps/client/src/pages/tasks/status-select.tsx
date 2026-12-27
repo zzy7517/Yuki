@@ -54,7 +54,7 @@ export function StatusSelect(props: {
   const plain = () => !!props.compact && !emphasized();
   const ink = () => (emphasized() ? tones[props.item.status] : "ink");
   /** A change on its way: the trigger already shows it (`change`), only a second one waits. */
-  const busy = () => changing() !== undefined;
+  const busy = changing;
   /** In the conversation panel: a 24px trigger with 12px glyphs. */
   const dense = inCompact();
   const open = () => {

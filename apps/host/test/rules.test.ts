@@ -16,12 +16,13 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Agents } from "../src/agents";
 import { briefing } from "../src/conversations/briefing";
 import { judgeMention, namedIn } from "../src/conversations/engine";
 import { replyOf } from "../src/conversations/reply";
 import { Conversations, Timeline } from "../src/conversations/store";
+import { Views } from "../src/conversations/views";
 import { applyMigrations, loadMigrations } from "../src/db";
 import { Machines } from "../src/machines";
 import { Projects } from "../src/projects";
@@ -1376,6 +1377,108 @@ describe("the rules of making a conversation", () => {
       world.clean();
     }
   });
+
+  it.each([false, true])(
+    "reads chat summaries without extra SQL per chat (archived=%s)",
+    (archived) => {
+      const world = records();
+      try {
+        const { agents, projects, conversations, timeline, store } = world;
+        const ada = agents.create({ name: "Ada", runtime: "claude" });
+        const project = projects.require(ada.homeProjectId);
+        const views = new Views({
+          ...world,
+          abilities: () => {
+            throw new Error("Chat listings do not need runtime abilities");
+          },
+        });
+        const create = () => {
+          const chat = conversations.create(
+            { directoryIds: [project.id], agentIds: [ada.id] },
+            {
+              project,
+              directories: project.directories,
+              agentOf: world.agentOf,
+            },
+          );
+          if (archived) {
+            conversations.update(chat.id, { archived });
+          }
+          return chat.id;
+        };
+        const read = () => {
+          const statements = vi.spyOn(store.db, "prepare");
+          try {
+            const rows = views.summaries(archived);
+            return { rows, queries: statements.mock.calls.length };
+          } finally {
+            statements.mockRestore();
+          }
+        };
+
+        const first = create();
+        const ongoing = timeline.append({
+          conversationId: first,
+          kind: "message",
+          author: "agent",
+          agentId: ada.id,
+          status: "working",
+          text: "Still working",
+        });
+        const one = read();
+        expect(one.rows).toHaveLength(1);
+        const second = create();
+        const answer = timeline.append({
+          conversationId: second,
+          kind: "message",
+          author: "agent",
+          agentId: ada.id,
+          text: "  All\n done  ",
+        });
+        const notice = timeline.append({
+          conversationId: second,
+          kind: "system",
+          author: "system",
+          text: "Notice",
+          createdAt: answer.createdAt + 1,
+        });
+        const empty = create();
+        const many = read();
+        expect(many.rows).toHaveLength(3);
+        expect(many.rows).toEqual(
+          conversations.list(archived).map((chat) => views.summary(chat)),
+        );
+        expect(many.rows.find((chat) => chat.id === first)).toMatchObject({
+          type: "free",
+          leaderId: ada.id,
+          unread: 0,
+          preview: "Still working",
+          participants: [
+            { agentId: ada.id, status: "working", activeReplyId: ongoing.id },
+          ],
+        });
+        expect(many.rows.find((chat) => chat.id === second)).toMatchObject({
+          unread: 1,
+          preview: "All done",
+          lastMessageAt: notice.createdAt,
+          participants: [{ agentId: ada.id, status: "idle" }],
+        });
+        expect(many.rows.find((chat) => chat.id === empty)).toMatchObject({
+          unread: 0,
+          preview: "",
+          lastMessageAt: null,
+        });
+        expect(many.queries).toBeLessThanOrEqual(one.queries);
+        conversations.markRead(second, answer.seq);
+        expect(
+          views.summaries(archived).find((chat) => chat.id === second)?.unread,
+        ).toBe(0);
+      } finally {
+        world.store.db.close();
+        world.clean();
+      }
+    },
+  );
 
   it("a timeline keeps its order, its in-flight rows, and what each member is doing", () => {
     const world = records();

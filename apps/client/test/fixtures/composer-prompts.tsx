@@ -178,6 +178,7 @@ function Fixture() {
   };
 
   const width = windowSize().width;
+  const wideLayout = width < 1200 ? "tablet" : "desktop";
   return (
     <Host.Provider value={host}>
       <View style={{ flex: 1, justifyContent: "flex-end" }}>
@@ -202,12 +203,11 @@ function Fixture() {
           commandsEnabled={isTask ? false : true}
           agentPicker={
             isTask
-              ? { kind: "task", project: setsunaProject }
+              ? { kind: "task", project: setsunaProject, allowSwitch: true }
               : { kind: "project" }
           }
           projectId={isTask ? undefined : "proj-setsuna"}
-          tablet={width >= 600 && width < 1200}
-          phone={width < 600}
+          layout={width < 600 ? "phone" : wideLayout}
           writing={false}
           held={[]}
         />

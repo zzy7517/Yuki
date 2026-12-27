@@ -1,4 +1,5 @@
 import type {
+  RemoteScheduleRun,
   RemoteScheduleSpec,
   ScheduleRunView,
 } from "@yuki/client-contracts";
@@ -10,6 +11,7 @@ import {
 import { isRemoteScheduleRun } from "@yuki/remote-protocol/schedule-run";
 import { effectiveDirectoriesOf } from "../projects";
 import type { RemoteProgram } from "../ssh/remote";
+import type { RemoteWork } from "../work-in-flight";
 import { Refusal } from "../wire";
 import { profileIdFor, runtimeIdFor, type ScheduleContext } from "./context";
 import { isLocalOwner, LegacyScheduleSnapshot } from "./legacy-snapshot";
@@ -33,6 +35,10 @@ type RemoteScheduleDeps = Pick<
 export class RemoteSchedules {
   readonly #deps: RemoteScheduleDeps;
   readonly #results: ScheduleResults;
+  readonly #running = new Map<
+    string,
+    { program: RemoteProgram; runs: Map<string, RemoteWork> }
+  >();
   readonly #watches = new Map<string, () => void>();
   readonly #bindings = new WeakMap<RemoteProgram, Promise<void>>();
   readonly #syncInFlight = new Map<
@@ -77,6 +83,51 @@ export class RemoteSchedules {
       off();
     }
     this.#watches.clear();
+    this.#running.clear();
+  }
+
+  running(): RemoteWork[] {
+    const active: RemoteWork[] = [];
+    for (const [machineId, observed] of this.#running) {
+      if (this.#deps.ssh.program(machineId) === observed.program) {
+        active.push(...observed.runs.values());
+      }
+    }
+    return active;
+  }
+
+  #observe(
+    machineId: string,
+    program: RemoteProgram,
+    run: RemoteScheduleRun,
+  ): void {
+    const current = this.#running.get(machineId);
+    if (run.status !== "running") {
+      if (current?.program === program) {
+        current.runs.delete(run.id);
+      }
+      return;
+    }
+    const owner = run.definition?.owner;
+    if (
+      !owner ||
+      !isLocalOwner(this.#deps.projects, machineId, owner) ||
+      this.#deps.store.get(run.scheduleId)?.machineId !== machineId ||
+      this.#deps.store.getRun(run.id) !== undefined
+    ) {
+      return;
+    }
+    const agent =
+      owner.agentId === null ? undefined : this.#deps.agents.get(owner.agentId);
+    const runs =
+      current?.program === program
+        ? current.runs
+        : new Map<string, RemoteWork>();
+    runs.set(run.id, {
+      projectId: owner.projectId,
+      agentId: agent?.machineId === machineId ? agent.id : null,
+    });
+    this.#running.set(machineId, { program, runs });
   }
 
   #refresh(machineId: string): void {
@@ -84,7 +135,11 @@ export class RemoteSchedules {
       return;
     }
     this.#watch(machineId);
-    if (this.#deps.ssh.program(machineId)) {
+    const program = this.#deps.ssh.program(machineId);
+    if (this.#running.get(machineId)?.program !== program) {
+      this.#running.delete(machineId);
+    }
+    if (program) {
       void this.syncMachine(machineId);
     }
   }
@@ -102,7 +157,7 @@ export class RemoteSchedules {
           return;
         }
         const { run } = params;
-        if (!isRemoteScheduleRun(run) || run.status === "running") {
+        if (!isRemoteScheduleRun(run)) {
           return;
         }
         const program = this.#deps.ssh.program(machineId);
@@ -121,6 +176,12 @@ export class RemoteSchedules {
           return;
         }
 
+        if (program) {
+          this.#observe(machineId, program, run);
+        }
+        if (run.status === "running") {
+          return;
+        }
         const ingested = this.#results.ingestRemoteRun(machineId, run);
         if (ingested === null && !scoped) {
           return;
@@ -178,6 +239,7 @@ export class RemoteSchedules {
     ) {
       throw new Refusal("bad_state", "Unexpected remote schedule receipt.");
     }
+    this.#observe(machineId, program, run);
     const ingested = this.#results.ingestRemoteRun(machineId, run);
     if (scoped || ingested !== null) {
       void this.#ackReceipt(program, run.id);
@@ -260,7 +322,13 @@ export class RemoteSchedules {
         await this.#bind(program, machineId);
       }
       // Ingest offline runs first so the snapshot includes the latest progress.
+      // Only retire observations that predate this pull. A start notification
+      // can arrive while an older snapshot is in transit.
+      const previous = new Map(this.#running.get(machineId)?.runs);
       const pulled = await program.request("schedules.pullRuns", {});
+      if (this.#stopped || this.#deps.ssh.program(machineId) !== program) {
+        return;
+      }
       const legacy = scoped
         ? undefined
         : new LegacyScheduleSnapshot(this.#deps.projects, machineId, pulled);
@@ -268,15 +336,25 @@ export class RemoteSchedules {
       for (const remoteRun of pulled.runs) {
         if (
           !isRemoteScheduleRun(remoteRun) ||
-          remoteRun.status === "running" ||
           (legacy && !legacy.canUpdate(remoteRun.scheduleId))
         ) {
+          continue;
+        }
+        previous.delete(remoteRun.id);
+        this.#observe(machineId, program, remoteRun);
+        if (remoteRun.status === "running") {
           continue;
         }
         const ingested = this.#results.ingestRemoteRun(machineId, remoteRun);
         // Only the bound daemon can identify receipts for a schedule deleted offline.
         if (scoped || ingested !== null) {
           ackIds.push(remoteRun.id);
+        }
+      }
+      const active = this.#running.get(machineId)?.runs;
+      for (const [id, observed] of previous) {
+        if (active?.get(id) === observed) {
+          active.delete(id);
         }
       }
       if (ackIds.length > 0) {

@@ -261,6 +261,7 @@ export class BrowserTab {
   readonly #onSelectPopup: ((popup: SelectPopupInfo) => void) | undefined;
   readonly #flushPendingAdoptions: (() => Promise<void>) | undefined;
   readonly #screencast: ScreencastController;
+  #documentRevision = 0;
   readonly #pendingSelectPopups = new Map<string, PendingSelectPopup>();
   readonly #consoleBuffer = new RingBuffer<StoredConsoleEntry>({
     maxItems: MAX_CONSOLE_ENTRIES,
@@ -292,6 +293,7 @@ export class BrowserTab {
   #url = "about:blank";
   #title = "";
   #loading = false;
+  #lifecycleEvents = false;
   #canGoBack = false;
   #canGoForward = false;
   #controller: ControllerMode = "idle";
@@ -344,6 +346,14 @@ export class BrowserTab {
     // Cross-origin iframes are never auto-attached with Runtime.enable
     // to avoid exposing CDP fingerprints to anti-bot widgets.
     await this.#session.send("Page.enable");
+    try {
+      await this.#session.send("Page.setLifecycleEventsEnabled", {
+        enabled: true,
+      });
+      this.#lifecycleEvents = true;
+    } catch {
+      // Older targets only provide the unscoped load events.
+    }
     await this.#session.send("DOM.enable");
     await this.#session.send("Network.enable", {
       maxTotalBufferSize: MAX_NETWORK_BYTES,
@@ -745,7 +755,11 @@ export class BrowserTab {
       this.#loading = true;
       this.#emitState();
 
-      const loadWaiter = this.#waitForLoadEvent(timeoutMs, this.#mainFrameId);
+      const loadWaiter = this.#waitForLoadEvent(
+        timeoutMs,
+        this.#mainFrameId,
+        true,
+      );
       try {
         const navResult = await this.#session.send("Page.navigate", {
           url: safeUrl,
@@ -753,10 +767,13 @@ export class BrowserTab {
         const navFrameId = readString(navResult, "frameId");
         if (navFrameId !== undefined) {
           this.#mainFrameId = navFrameId;
-          loadWaiter.setExpectedFrameId(navFrameId);
         }
         const errorText = readString(navResult, "errorText");
         const loaderId = readString(navResult, "loaderId");
+        loadWaiter.setNavigation(
+          navFrameId,
+          this.#lifecycleEvents ? loaderId : undefined,
+        );
         const isSameDoc =
           loaderId === undefined &&
           safeUrl !== "about:blank" &&
@@ -1614,6 +1631,7 @@ export class BrowserTab {
   }
 
   #resetSnapshotAndRefs(): void {
+    this.#documentRevision += 1;
     this.#refMap.clear();
     this.#lastSnapshotKey = null;
     this.#lastSnapshotLines = null;
@@ -1635,6 +1653,7 @@ export class BrowserTab {
     if (this.#onSelectPopup === undefined || this.#disposed) {
       return;
     }
+    const revision = this.#documentRevision;
     try {
       const res = await this.#session.send("Runtime.evaluate", {
         expression: `(() => {
@@ -1650,7 +1669,7 @@ export class BrowserTab {
         })()`,
         returnByValue: false,
       });
-      await this.#inspectSelectRemoteResult(res);
+      await this.#inspectSelectRemoteResult(res, revision);
     } catch {
       // Ignore probe failures on restricted pages or mock CDP servers without elementFromPoint.
     }
@@ -1660,6 +1679,7 @@ export class BrowserTab {
     if (this.#onSelectPopup === undefined || this.#disposed) {
       return;
     }
+    const revision = this.#documentRevision;
     try {
       const res = await this.#session.send("Runtime.evaluate", {
         expression: `(() => {
@@ -1672,7 +1692,7 @@ export class BrowserTab {
         })()`,
         returnByValue: false,
       });
-      await this.#inspectSelectRemoteResult(res);
+      await this.#inspectSelectRemoteResult(res, revision);
     } catch {
       // Ignore probe failures.
     }
@@ -1680,6 +1700,7 @@ export class BrowserTab {
 
   async #inspectSelectRemoteResult(
     res: Readonly<Record<string, unknown>>,
+    revision: number,
   ): Promise<void> {
     if (this.#onSelectPopup === undefined || this.#disposed) {
       return;
@@ -1692,6 +1713,9 @@ export class BrowserTab {
     }
     let retained = false;
     try {
+      if (revision !== this.#documentRevision) {
+        return;
+      }
       const details = await this.#session.send("Runtime.callFunctionOn", {
         objectId,
         returnByValue: true,
@@ -1723,7 +1747,7 @@ export class BrowserTab {
           };
         }`,
       });
-      if (this.isDisposed()) {
+      if (this.isDisposed() || revision !== this.#documentRevision) {
         return;
       }
       const detailObj = readRecord(details, "result");
@@ -1920,6 +1944,9 @@ export class BrowserTab {
 
     this.#unsubscribers.push(
       this.#session.onEvent("Page.loadEventFired", () => {
+        if (this.#activeLoadCancels.size > 0) {
+          return;
+        }
         this.#loading = false;
         this.#emitState();
       }),
@@ -2215,6 +2242,7 @@ export class BrowserTab {
         if (this.#flushPendingAdoptions !== undefined) {
           await this.#flushPendingAdoptions();
         }
+        this.#assertOpen();
 
         const newConsoleErrors = this.#secretTaint
           ? []
@@ -2311,16 +2339,24 @@ export class BrowserTab {
   #waitForLoadEvent(
     timeoutMs: number,
     initialExpectedFrameId: string | undefined,
+    awaitingNavigation = false,
   ): {
     readonly promise: Promise<{
       readonly timedOut: boolean;
       readonly cancelled: boolean;
     }>;
-    readonly setExpectedFrameId: (frameId: string) => void;
+    readonly setNavigation: (
+      frameId: string | undefined,
+      loaderId: string | undefined,
+    ) => void;
     readonly cancel: () => void;
   } {
     let settled = false;
     let expectedFrameId = initialExpectedFrameId;
+    let expectedLoaderId: string | undefined = undefined;
+    // CDP may deliver load before the Page.navigate reply identifies its loader.
+    const earlyLoads = new Map<string | undefined, string | undefined>();
+    let unsubLifecycle: (() => void) | null = null;
     let unsubLoad: (() => void) | null = null;
     let unsubStop: (() => void) | null = null;
     let unsubSameDoc: (() => void) | null = null;
@@ -2331,6 +2367,7 @@ export class BrowserTab {
         clearTimeout(timer);
         timer = null;
       }
+      unsubLifecycle?.();
       if (unsubLoad !== null) {
         unsubLoad();
         unsubLoad = null;
@@ -2367,33 +2404,42 @@ export class BrowserTab {
     this.#activeWaitCancels.add(cancelFn);
     this.#activeLoadCancels.add(cancelFn);
 
-    unsubLoad = this.#session.onEvent("Page.loadEventFired", () => {
-      finish(false, false);
-    });
-    unsubStop = this.#session.onEvent("Page.frameStoppedLoading", (params) => {
-      const frameId = readString(params, "frameId");
-      if (
-        expectedFrameId !== undefined &&
-        frameId !== undefined &&
-        frameId !== expectedFrameId
-      ) {
+    const loaded = (frameId?: string, loaderId?: string): void => {
+      if (awaitingNavigation) {
+        earlyLoads.set(loaderId, frameId);
         return;
       }
-      finish(false, false);
+      if (
+        loaderId === expectedLoaderId &&
+        (frameId === undefined || frameId === expectedFrameId)
+      ) {
+        finish(false, false);
+      }
+    };
+    if (awaitingNavigation && this.#lifecycleEvents) {
+      unsubLifecycle = this.#session.onEvent(
+        "Page.lifecycleEvent",
+        (params) => {
+          const loaderId = readString(params, "loaderId");
+          if (loaderId !== undefined && params.name === "load") {
+            loaded(readString(params, "frameId"), loaderId);
+          }
+        },
+      );
+    }
+    unsubLoad = this.#session.onEvent("Page.loadEventFired", () => {
+      loaded();
     });
+    const frameLoaded = (params: Readonly<Record<string, unknown>>): void => {
+      const frameId = readString(params, "frameId");
+      if (frameId !== undefined && frameId === expectedFrameId) {
+        loaded(frameId);
+      }
+    };
+    unsubStop = this.#session.onEvent("Page.frameStoppedLoading", frameLoaded);
     unsubSameDoc = this.#session.onEvent(
       "Page.navigatedWithinDocument",
-      (params) => {
-        const frameId = readString(params, "frameId");
-        if (
-          expectedFrameId !== undefined &&
-          frameId !== undefined &&
-          frameId !== expectedFrameId
-        ) {
-          return;
-        }
-        finish(false, false);
-      },
+      frameLoaded,
     );
     timer = setTimeout(() => {
       finish(true, false);
@@ -2402,8 +2448,14 @@ export class BrowserTab {
 
     return {
       promise,
-      setExpectedFrameId(frameId: string): void {
-        expectedFrameId = frameId;
+      setNavigation(frameId, loaderId): void {
+        awaitingNavigation = false;
+        expectedFrameId = frameId ?? expectedFrameId;
+        expectedLoaderId = loaderId;
+        if (earlyLoads.has(loaderId)) {
+          loaded(earlyLoads.get(loaderId), loaderId);
+        }
+        earlyLoads.clear();
       },
       cancel: cancelFn,
     };

@@ -194,10 +194,18 @@ function wireStandardFakeCdp(cdp: FakeCdpServer): {
   cdp.onCommand("Page.navigate", (call) => {
     url = String(call.params?.url ?? "about:blank");
     title = `Title for ${url}`;
+    const navigation = {
+      frameId: "frame-1",
+      loaderId: `loader-${String(Date.now())}`,
+    };
     queueMicrotask(() => {
-      cdp.emitEvent("Page.loadEventFired", { timestamp: 1 }, call.sessionId);
+      cdp.emitEvent(
+        "Page.lifecycleEvent",
+        { name: "load", ...navigation },
+        call.sessionId,
+      );
     });
-    return { frameId: "frame-1", loaderId: `loader-${Date.now()}` };
+    return navigation;
   });
   cdp.onCommand("Accessibility.getFullAXTree", () => ({
     nodes: [
@@ -368,14 +376,18 @@ async function startLoopbackFakeAttachChrome(): Promise<{
           };
         } else if (msg.method === "Page.navigate") {
           currentUrl = String(msg.params?.url ?? "about:blank");
-          result = { frameId: "f-1", loaderId: `l-${Date.now()}` };
+          const navigation = {
+            frameId: "f-1",
+            loaderId: `l-${String(Date.now())}`,
+          };
+          result = navigation;
           queueMicrotask(() => {
             if (!socket.destroyed) {
               socket.write(
                 encodeWsTextFrame(
                   JSON.stringify({
-                    method: "Page.loadEventFired",
-                    params: { timestamp: 1 },
+                    method: "Page.lifecycleEvent",
+                    params: { name: "load", ...navigation },
                     sessionId: msg.sessionId,
                   }),
                 ),
@@ -521,14 +533,15 @@ server.on("upgrade", (req, socket) => {
         };
       } else if (msg.method === "Page.navigate") {
         currentUrl = String(msg.params?.url ?? "about:blank");
-        result = { frameId: "f-1", loaderId: "l-" + Date.now() };
+        const navigation = { frameId: "f-1", loaderId: "l-" + Date.now() };
+        result = navigation;
         queueMicrotask(() => {
           if (!socket.destroyed) {
             socket.write(
               encodeWs(
                 JSON.stringify({
-                  method: "Page.loadEventFired",
-                  params: { timestamp: 1 },
+                  method: "Page.lifecycleEvent",
+                  params: { name: "load", ...navigation },
                   sessionId: msg.sessionId,
                 }),
               ),

@@ -2,6 +2,32 @@ import { IN_FLIGHT_SQL } from "./conversations/message-queries";
 import type { Store } from "./store";
 import { ACTIVE_RUN_SQL } from "./tasks/runs";
 
+export interface RemoteWork {
+  readonly projectId: string;
+  readonly agentId: string | null;
+}
+
+// SSH runs belong to the live connection. Writing them to schedule_run would
+// make local restart recovery fail them before the daemon can send its result.
+type ReadRemoteWork = () => readonly RemoteWork[];
+const readers = new WeakMap<Store, ReadRemoteWork>();
+
+export function watchRemoteWork(
+  store: Store,
+  read: ReadRemoteWork,
+): () => void {
+  readers.set(store, read);
+  return () => {
+    if (readers.get(store) === read) {
+      readers.delete(store);
+    }
+  };
+}
+
+function remoteWork(store: Store): readonly RemoteWork[] {
+  return readers.get(store)?.() ?? [];
+}
+
 // Both an agent and its account must stay available to running work. Legacy
 // task runs have no explicit agent and follow the task's executor instead.
 const AGENT_EXECUTING = `
@@ -20,6 +46,19 @@ const AGENT_EXECUTING = `
   )`;
 
 export function profileHasWork(store: Store, profileId: string): boolean {
+  const agents = remoteWork(store).flatMap((run) =>
+    run.agentId === null ? [] : [run.agentId],
+  );
+  if (
+    agents.length > 0 &&
+    store.value(
+      "SELECT 1 FROM agent WHERE profile_id = ? AND id IN (SELECT value FROM json_each(?)) LIMIT 1",
+      profileId,
+      JSON.stringify(agents),
+    ) !== undefined
+  ) {
+    return true;
+  }
   return (
     store.value(
       `SELECT 1 FROM agent a WHERE a.profile_id = ? AND (${AGENT_EXECUTING}) LIMIT 1`,
@@ -31,6 +70,9 @@ export function profileHasWork(store: Store, profileId: string): boolean {
 // Pending questions and collaboration requests also depend on the agent's
 // identity, but do not by themselves need a live runtime account.
 export function agentHasWork(store: Store, agentId: string): boolean {
+  if (remoteWork(store).some((run) => run.agentId === agentId)) {
+    return true;
+  }
   return (
     store.value(
       `SELECT 1 FROM (SELECT ? AS id) a WHERE
@@ -49,6 +91,9 @@ export function agentHasWork(store: Store, agentId: string): boolean {
 }
 
 export function projectHasWork(store: Store, projectId: string): boolean {
+  if (remoteWork(store).some((run) => run.projectId === projectId)) {
+    return true;
+  }
   const busy = store.value<number>(
     `SELECT 1 FROM (SELECT ? AS target_id) WHERE
         EXISTS (

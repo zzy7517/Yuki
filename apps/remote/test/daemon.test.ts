@@ -367,7 +367,15 @@ describe("the daemon", { timeout: 90_000 }, () => {
       const updates = (client: Client) =>
         client.notes.filter((note) => note.method === "schedules.runUpdated");
       expect(updates(b)).toEqual([]);
-      expect(updates(a)).toMatchObject([{ params: { run, scope: "A" } }]);
+      expect(updates(a)).toMatchObject([
+        {
+          params: {
+            run: { id: run.id, status: "running", finishedAt: null },
+            scope: "A",
+          },
+        },
+        { params: { run, scope: "A" } },
+      ]);
       a.drop();
       const again = await Client.open(one.paths.socket);
       try {

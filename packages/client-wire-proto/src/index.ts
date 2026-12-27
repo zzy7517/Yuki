@@ -165,9 +165,9 @@ export interface EventFrame {
   name: string;
   data: unknown;
   /**
-   * When it happened (epoch milliseconds), strictly increasing within a target, even across a
-   * restart of the process. It is the event's identity: a client that is shown the replay ring
-   * again (it re-subscribed) drops what is not later than the last event it already has.
+   * Event time in epoch milliseconds, strictly increasing for the lifetime of the target's
+   * replay ring. Unregistering the target or restarting the host clears the ring and its
+   * timestamp. A new registration can reuse a timestamp from the previous one.
    */
   at?: number;
 }

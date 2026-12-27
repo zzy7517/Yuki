@@ -169,6 +169,9 @@ export interface CustomModelPrice
   provider: string;
   model: string;
   updatedAt: number;
+  /** In usage.customPrices, the distinct hourly model IDs matched by this override.
+   * An empty list means no matches. Older hosts omit the field. */
+  appliesTo?: { provider: string; model: string }[];
 }
 
 /** Pricing catalog metadata published on the `usage` target. */

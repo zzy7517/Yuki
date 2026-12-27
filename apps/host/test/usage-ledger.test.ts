@@ -510,3 +510,69 @@ it("projects both usage windows from one read and refreshes on the next snapshot
     cleanup();
   }
 });
+
+it("links each usage model to the exact saved override chosen by the catalog", () => {
+  const { store, cleanup } = openTestStore();
+  const wire = createWire();
+  const now = Date.UTC(2026, 11, 14);
+  const ledger = new UsageLedger(store, {
+    pricing: new PriceCatalog({ catalog: parseModelsDevApi({}) }),
+    now: () => now,
+  });
+  const unregister = ledger.register(wire, { timer: false });
+  try {
+    const model = "Claude-Opus-5";
+    const specific = ledger.setCustomPrice({
+      provider: "anthropic",
+      model,
+      input: 2,
+      output: 10,
+    });
+    const fallback = ledger.setCustomPrice({
+      provider: "",
+      model,
+      input: 3,
+      output: 10,
+    });
+    const usage = { provider: "claude", model: "claude-opus-5[1m]" };
+    const other = { provider: "gateway", model: usage.model };
+    for (const row of [
+      usage,
+      usage,
+      other,
+      { provider: "claude", model: "claude-opus-50" },
+    ]) {
+      store.run(
+        `INSERT INTO usage(at, provider, model, input, output, cache_read, cache_write,
+          total, cache_reported, cost, price_known, status)
+         VALUES (?, ?, ?, 1000000, 0, 0, 0, 1000000, 0, 0, 0, 'ok')`,
+        now,
+        row.provider,
+        row.model,
+      );
+    }
+    expect(
+      ledger
+        .models()
+        .find(
+          (item) => item.provider === "claude" && item.model === usage.model,
+        )?.cost,
+    ).toBe(4);
+    expect(wire.snapshot("usage")?.sections.customPrices).toEqual(
+      expect.arrayContaining([
+        { ...specific, appliesTo: [usage] },
+        { ...fallback, appliesTo: [other] },
+      ]),
+    );
+    expect(ledger.deleteCustomPrice(specific.provider, specific.model)).toBe(
+      true,
+    );
+    expect(wire.snapshot("usage")?.sections.customPrices).toEqual([
+      { ...fallback, appliesTo: [usage, other] },
+    ]);
+  } finally {
+    unregister();
+    wire.dispose();
+    cleanup();
+  }
+});

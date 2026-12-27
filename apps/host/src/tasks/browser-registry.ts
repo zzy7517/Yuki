@@ -219,6 +219,11 @@ export class BrowserNodeRegistry {
     const lowerSelector = trimmed.toLowerCase();
     const insensitiveMatches: BrowserNodeAdapter[] = [];
     for (const node of this.#nodes.values()) {
+      // Desktop labels are presentation text. They must never silently inherit
+      // an SSH alias when the machine with that name goes offline.
+      if (node.kind === "client") {
+        continue;
+      }
       const candidates = [node.label, ...(node.aliases ?? [])].filter(
         (value) => value.length > 0,
       );

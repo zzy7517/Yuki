@@ -1,4 +1,5 @@
-import { expect, open, test, type App } from "nsh/test";
+import { test } from "./async-test";
+import { expect, open, type App } from "nsh/test";
 
 const fixture = "./fixtures/task-follow-up.tsx";
 const report = "Ready. No configuration is needed.";
@@ -227,4 +228,28 @@ test("Grok keeps the final Markdown copyable after a short report, through strea
   });
   await cached.waitFor(summary);
   checkAnswer(cached);
+});
+
+test("task plugin commands work without permission to switch executors", async () => {
+  const app = await open(fixture, {
+    width: 1200,
+    height: 1000,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/plugin-review",
+  });
+  try {
+    await app.waitFor("id:editor");
+    await app.type("id:editor", "/review");
+    expect(app.shows("label:/review")).toBe(true);
+    await app.keyboard.press("enter");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("plugins.runSlash ")),
+    );
+    const calls = app.texts().join("\n");
+    expect(calls).toContain('"command":"/review"');
+    expect(calls).toContain('"conversationId":"execution"');
+    expect(calls).not.toContain("conversations.send ");
+  } finally {
+    app.dispose();
+  }
 });

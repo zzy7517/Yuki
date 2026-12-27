@@ -93,7 +93,7 @@ dprint 和 `client:lint` 仍在。
 - 文件达到 1000 行、函数跨度达到 300 行、分支达到 40 个、嵌套达到 6 层或形参达到 7 个时分别记录。跨度包括内部函数，分支与嵌套按各自的函数统计。分支包括条件语句、条件表达式、循环、catch 和 case，连续的 else if 不额外加深。
 - 对至少含 6 条语句与 60 个语法节点的函数，用 TypeScript 打印去掉注释的函数体，按打印结果分组。仅识别相同函数体，变量更名或局部复制可能不命中。分组号只用于同一轮报告。
 - `pnpm readability --check` 与[已记录的基线](../scripts/readability-baseline.json)比较。按规则、文件路径和符号名逐条匹配，出现新条目时返回非零。移动行号不会报错，改名或移动文件可能被视为新增。已有条目的数值增加也不会另报。
-- 此检查独立于提交门。复核清理结果后，可用 `pnpm readability --write-baseline` 更新基线并审阅差异。规则测试用 `node --test scripts/readability.test.mjs`。人工判断和处置记录见[坏味道清单](code-smells.md)。
+- 此检查独立于提交门。复核清理结果后，可用 `pnpm readability --write-baseline` 更新基线并审阅差异。规则测试用 `node --test scripts/readability.test.mjs`。待处理的问题见[坏味道清单](code-smells.md)。
 
 ## 架构守卫搜过什么
 
