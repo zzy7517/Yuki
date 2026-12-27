@@ -17,7 +17,7 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
   const { openDatabase, applyMigrations, loadMigrations } = await import(
     "../../host/src/db.ts"
   );
-  const { Store } = await import("../../host/src/store.ts");
+  const { Store } = await import("../../../packages/host-core/src/store.ts");
   const { Artifacts } = await import("../../host/src/artifacts/index.ts");
   const { artifactRuntime } = await import(
     "../../host/src/artifacts/runtime.ts"
@@ -81,8 +81,8 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
     const token = "test-shell-nonce";
     const post = (message) =>
       page.evaluate(
-        ({ message, token }) => {
-          window.postMessage(JSON.stringify({ message, token }), "*");
+        (envelope) => {
+          window.postMessage(JSON.stringify(envelope), "*");
         },
         { message, token },
       );
@@ -239,7 +239,7 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
         "katex.js",
         "d3.js",
       ]
-        .map((name) => '<script src="/artifacts/_libs/' + name + '"></script>')
+        .map((name) => `<script src="/artifacts/_libs/${name}"></script>`)
         .join("")}`,
     ),
   });

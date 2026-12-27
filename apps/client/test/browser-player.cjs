@@ -42,8 +42,8 @@ test("browserPlayerDocument renders JPEG via createImageBitmap, acks immediately
   });
   await page.goto("about:blank");
   await page.setContent(html, { waitUntil: "load" });
-  await new Promise((r) => {
-    setTimeout(r, 80);
+  await new Promise((resolve) => {
+    setTimeout(resolve, 80);
   });
 
   // 1. Player immediately sends authenticated `ready` with measured viewport.
@@ -97,8 +97,8 @@ test("browserPlayerDocument renders JPEG via createImageBitmap, acks immediately
   await page.waitForFunction(
     () => document.getElementById("canvas").style.cursor === "pointer",
   );
-  await new Promise((r) => {
-    setTimeout(r, 80);
+  await new Promise((resolve) => {
+    setTimeout(resolve, 80);
   });
   const acks = received.filter((m) => m.kind === "ack");
   assert.deepEqual(
@@ -108,9 +108,9 @@ test("browserPlayerDocument renders JPEG via createImageBitmap, acks immediately
   );
 
   async function focusPlayer() {
-    await page.evaluate((token) => {
+    await page.evaluate((authToken) => {
       window.postMessage(
-        JSON.stringify({ token, message: { kind: "focus" } }),
+        JSON.stringify({ token: authToken, message: { kind: "focus" } }),
         "*",
       );
     }, token);
@@ -147,8 +147,8 @@ test("browserPlayerDocument renders JPEG via createImageBitmap, acks immediately
     canvasBox.x + canvasBox.width / 2,
     canvasBox.y + canvasBox.height / 2,
   );
-  await new Promise((r) => {
-    setTimeout(r, 40);
+  await new Promise((resolve) => {
+    setTimeout(resolve, 40);
   });
 
   const mouseDown = received.find(
@@ -177,8 +177,8 @@ test("browserPlayerDocument renders JPEG via createImageBitmap, acks immediately
       );
     }
   });
-  await new Promise((r) => {
-    setTimeout(r, 50);
+  await new Promise((resolve) => {
+    setTimeout(resolve, 50);
   });
   const wheelEvents = received.filter(
     (m) => m.kind === "input" && m.event?.kind === "wheel",
@@ -207,8 +207,8 @@ test("browserPlayerDocument renders JPEG via createImageBitmap, acks immediately
       new CompositionEvent("compositionend", { data: "你好世界" }),
     );
   });
-  await new Promise((r) => {
-    setTimeout(r, 30);
+  await new Promise((resolve) => {
+    setTimeout(resolve, 30);
   });
   const imeMessages = received.slice(beforeImeCount);
   assert.equal(
@@ -229,16 +229,16 @@ test("browserPlayerDocument renders JPEG via createImageBitmap, acks immediately
 
   // 6. ResizeObserver debounces at 150ms and reports updated viewport.
   await page.setViewportSize({ width: 1024, height: 700 });
-  await new Promise((r) => {
-    setTimeout(r, 60);
+  await new Promise((resolve) => {
+    setTimeout(resolve, 60);
   });
   assert.equal(
     received.filter((m) => m.kind === "resize").length,
     0,
     "Resize must not fire before 150ms debounce window",
   );
-  await new Promise((r) => {
-    setTimeout(r, 160);
+  await new Promise((resolve) => {
+    setTimeout(resolve, 160);
   });
   const resizes = received.filter((m) => m.kind === "resize");
   assert.equal(resizes.length, 1);
