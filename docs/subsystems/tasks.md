@@ -78,7 +78,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 - [派单工具](../../apps/host/src/tasks/proposals.ts)在 `draft_task` 和 `create_subtask` 中通过可选的 `branch_slug` 建议 2 到 5 个小写英文单词，用短横线连接。用户可以在新建任务或确认草稿时填写或修改 `branchSlug`，清空会移除建议。没有有效建议时使用任务随机 UUID 的前 8 位。主机不复制标题或提示词，也不为命名单独调用模型。
 - [设置](../../apps/client/src/pages/settings/tasks.tsx)中的「Git 分支」可修改前缀，默认 `yuki`，末尾不加斜杠。旧主机未提供 `branchPrefix` 时隐藏这些输入框。改标题或前缀不会重命名已有分支。
 - 首次创建时，[分配器](../../packages/reposcan/src/branches.ts)避开本地分支、同名标签、已知远端跟踪分支和同一仓库其他任务保留的名字。重名依次试 `-2`、`-3`，若已有分支占用了前缀本身，则试 `yuki-2/…`。同一主机通过 Git 仓库的规范标识（`canonical_key`）识别跨项目、跨协议的同一个仓库，对可能重名的分配串行处理，直到写入[任务记录](../../apps/host/src/tasks/store.ts)。下发到执行机的保留列表只包含可能与候选名冲突的分支。
-- 显式起点 `#N` 保存为 `base_task_number`。主机只在当前项目内查找同目录或同一 Git 仓库在另一台执行机上的实际分支。上游还没有分支记录时，首次运行会提示检查起点。历史 `yuki/task-N` 引用仍可解析。
+- [任务起点](../../apps/host/src/tasks/creation.ts)中的 `#N` 必须是能精确表示的正整数，保存为 `base_task_number`。40 位或 64 位的纯数字 Git 对象 ID 按原文保存。主机只在当前项目内查找同目录或同一 Git 仓库在另一台执行机上的实际分支。上游还没有分支记录时，首次运行会提示检查起点。历史 `yuki/task-N` 引用仍可解析。
 - 重跑和清理时核对工作树的实际分支，手动改名后沿用新名。每个目录分别保存当前分支和主机分配的 `allocated_branch`。[清理](../../apps/host/src/tasks/cleanup.ts)只对主机分配、未观察到切换且现场核对一致的分支继续做删除检查。执行机确认删除后清空当前分支，保留原名供重建时优先申请。重建会重新解析起点并避开已被复用的名字。历史记录沿用旧命名校验。验证见[执行测试](../../apps/host/test/task-runs.test.ts)、[清理测试](../../apps/host/test/cleanup-run.test.ts)与[工作树测试](../../packages/reposcan/test/worktree.test.ts)。
 
 ### 工作树起点和清理
@@ -87,7 +87,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [准备工作树](../../packages/reposcan/src/worktree.ts)时，只有 Git 确认任务分支不存在才允许回退到默认起点。分支查询超时或失败会停止创建。首次新建任务 worktree（不涉及复用已有工作树、续跑、重开已有任务分支或 `local` 模式，同时覆盖普通 Git worktree 与 LayerFS）时，本机与 SSH 远端共用 [`prepareWorktree`](../../packages/reposcan/src/worktree.ts) 解析任务起点：未显式指定 `base` 且非同目录上游任务依赖时，优先以项目默认分支的最新远端基准切出（Git 项目只在绑定远端查找配置分支、`HEAD`、`main` 或 `master`，绑定远端消失或多远端下无法确定起点就停止。本地项目依次检查项目配置、`origin/HEAD`、其他远端 `HEAD`、`origin/main`、`origin/master` 和其他远端 `main`/`master`），建工作区前非交互式单分支 `git fetch --quiet` 更新对应 `refs/remotes/...`（绝不改动项目主目录的本地 `HEAD`、工作区脏文件、本地分支指针或分支跟踪设置），离线或远端不可达且本地已有缓存远端跟踪引用时安全回退到该缓存引用（`status: "cached_remote"`），不再受项目主目录停在 detached HEAD 或旧任务分支（如 `yuki/task-245`）污染；无上述默认远端分支的自定义分支或纯本地仓库沿用非任务本地分支的 `pull --ff-only` 等效同步规则；显式指定的提交、标签或 `#任务` 依赖作为固定基线不拉取。遇到无法回退的拉取失败、分叉、超时或鉴权失败时中止创建并给出可读可恢复的提示（不生成合并提交、rebase、强制重置或冒充同步成功），Git 原始输出写入主机日志或 SSH 主机详情。创建后的起点引用、提交哈希与同步结果保存在[任务记录](../../apps/host/src/tasks/store.ts)的 `task_workspace` 与 `run_started` 事件中，供[工作区差异比较](../../apps/host/src/tasks/task-workspace.ts)与[清理](../../apps/host/src/tasks/cleanup.ts)按同一基准对齐。
 
-[清理](../../packages/reposcan/src/cleanup.ts)时，用完整分支引用核对合入情况。基线短名有歧义或只剩同名标签时保留分支。普通 Git worktree 删除分支前，若提交不在基线历史中，还需要证明模拟合并不改变基线树，或在分叉后的基线历史中找到完全相同的文件树。历史比较最多检查最近 256 个提交，更早合入后又改过的分支可能保留。
+[清理](../../packages/reposcan/src/cleanup.ts)时，用完整分支引用核对合入情况。项目检出不可用时，默认起点、`HEAD` 和别名 `@` 都无法用于判断是否合入。基线短名有歧义或只剩同名标签时保留分支。普通 Git worktree 删除分支前，若提交不在基线历史中，还需要证明模拟合并不改变基线树，或在分叉后的基线历史中找到完全相同的文件树。历史比较最多检查最近 256 个提交，更早合入后又改过的分支可能保留。
 
 本机和 SSH 主机用同一套规则检查 Git 忽略的文件。清理时会跳过可重新生成的目录，包括 Umi 的 `.umi-production/` 和 Husky 的 `.husky/_/`。这些目录里的忽略文件会随工作树删除。`.husky/pre-commit` 等自定义钩子和其他位置的 `_/` 仍按原规则检查。
 
@@ -195,6 +195,15 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 - 状态机：`pnpm tla`。
 
 这些命令现在就能跑。没有单独的任务端到端发布流水线。
+
+## 从任务聊天新建子任务
+
+主机声明 `tasks.createSubtask` 时，可写任务的[输入框下方](../../apps/client/src/pages/chat/prompt-composer.tsx)右侧显示「新建子任务」。[需求框](../../apps/client/src/pages/chat/quick-subtask.tsx)独立于聊天草稿，只填写需求。两种方式都保留父任务的执行能力。
+
+- **让智能体创建**通过 `conversations.send` 把需求交给当前执行者，要求它结合上下文，只调用一次 [`create_subtask`](../../apps/host/src/tasks/tools.ts)。关闭「直接创建任务」设置时，按钮显示「让智能体拟稿」，沿用原有的草稿确认与超时规则。发送回执只表示请求已发送。缺少发送能力或任务正在等用户回答时隐藏此选项，避免新消息被当成答案。
+- **直接创建**由[主机](../../apps/host/src/tasks/task-wire.ts)从执行会话确定父任务，以用户身份创建一个子任务。首行用作标题，超过 64 个字符时缩略，完整需求保留在描述中。子任务沿用父任务的项目、机器、目录、执行者和临时模型。检查工作目录后再次核对父任务与执行者。同一次请求重试时复用 `clientMutationId`。原有看板批量创建的父任务汇总规则不变。
+
+验证见[客户端交互测试](../../apps/client/test/quick-subtask.test.tsx)和[主机任务测试](../../apps/host/test/task-invariants.test.ts)。
 
 ## 任务聊天换执行者
 

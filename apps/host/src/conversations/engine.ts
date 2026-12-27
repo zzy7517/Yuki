@@ -40,7 +40,7 @@ import { fileSize, MAX_IMAGES, type Attachments } from "../attachments";
 import type { Artifacts } from "../artifacts";
 import { AgentFiles } from "../agent-files";
 import { Agents, type AgentSnapshot } from "../agents";
-import { hasPendingRequestFrom } from "../collab";
+import { hasPendingRequestFrom } from "../collab/requests";
 import {
   agentOtherMachine,
   effectiveDirectoriesOf,

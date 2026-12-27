@@ -122,4 +122,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 067  | 2026-12-27 | [执行中改绑智能体后可误删原账号](067-schedule-account-rebound.md)                                                     | 本地排查          |
 | 068  | 2026-12-27 | [暂停 SSH 计划后主机仍显示执行者忙碌](068-ssh-schedule-discard.md)                                                    | 本地排查          |
 | 069  | 2026-12-27 | [全量审查误用旧报告或单文件报告](069-incomplete-review-cache.md)                                                      | 本地排查          |
-| 070  | 2026-12-27 | [回退到调用处后，后台刷新把光标移回旧位置](070-refresh-reset-code-position.md)                                        | 开发验证          |
+| 070  | 2026-12-27 | [远端产物传输不完整仍会成功](070-incomplete-remote-artifact.md)                                                       | 本地排查          |
+| 071  | 2026-12-27 | [项目检出不可用时误判工作树已合入](071-worktree-compared-to-itself.md)                                                | 本地排查          |
+| 072  | 2026-12-27 | [同一会话在重连时重复同步](072-duplicate-session-resync.md)                                                           | 本地排查          |
+| 073  | 2026-12-27 | [回退到调用处后，后台刷新把光标移回旧位置](073-refresh-reset-code-position.md)                                        | 开发验证          |

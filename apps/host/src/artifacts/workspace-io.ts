@@ -10,17 +10,21 @@ import {
   ARTIFACT_CHUNK_BYTES,
   MAX_BINARY_ARTIFACT_BYTES,
   workspaceImageMime,
+  workspaceImageSource,
   type ArtifactKind,
 } from "@yuki/client-contracts";
 import type {
+  ArtifactFileStat,
   ArtifactPullChunkReply,
   ArtifactPullChunkRequest,
   ArtifactWriteWorkspaceReply,
   ArtifactWriteWorkspaceRequest,
 } from "@yuki/remote-protocol";
 import {
+  decodeArtifactBytes,
   pullWorkspaceArtifactChunk,
   readWorkspaceArtifactLocal,
+  sameArtifactStat,
   WorkspaceArtifactError,
   writeWorkspaceArtifact,
   writeWorkspaceArtifactBytes,
@@ -113,6 +117,16 @@ export async function writeLocalArtifactBase64(
   }
 }
 
+/** A daemon reply arrives over JSON, so even the first chunk needs a usable identity. */
+function validStat(stat: ArtifactFileStat | undefined, size: number): boolean {
+  return (
+    stat?.size === size &&
+    typeof stat.dev === "string" &&
+    typeof stat.ino === "string" &&
+    typeof stat.ctimeNs === "string"
+  );
+}
+
 /**
  * Pull complete file bytes from a workspace (local or SSH remote) with a 45s total deadline.
  * Uses direct local reads when the machine provides `artifactReadLocal` (zero Base64 chunking),
@@ -142,64 +156,68 @@ export async function pullArtifactFromMachine(
   const deadline = Date.now() + (options.timeoutMs ?? ARTIFACT_PULL_TIMEOUT_MS);
 
   if (machine.artifactPullChunk !== undefined) {
-    const firstRemaining = deadline - Date.now();
-    if (firstRemaining <= 0) {
-      throw new Refusal("timeout", "timed out reading artifact from workspace");
-    }
-    const first = await machine.artifactPullChunk(
-      { root, path: relPath, offset: 0, limit: ARTIFACT_CHUNK_BYTES },
-      firstRemaining,
-    );
-    if (first !== undefined) {
-      const chunks: Buffer[] = [Buffer.from(first.dataBase64, "base64")];
-      let total = chunks[0]!.byteLength;
-      if (total > MAX_BINARY_ARTIFACT_BYTES) {
+    let result: Buffer | undefined = undefined;
+    let offset = 0;
+    let expectedStat: ArtifactFileStat | undefined = undefined;
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Refusal(
+          "timeout",
+          "timed out reading artifact from workspace",
+        );
+      }
+      const chunk = await machine.artifactPullChunk(
+        {
+          root,
+          path: relPath,
+          offset,
+          limit: ARTIFACT_CHUNK_BYTES,
+          ...(expectedStat === undefined ? {} : { expectedStat }),
+        },
+        remaining,
+      );
+      if (chunk === undefined) {
+        if (offset === 0) {
+          break;
+        }
+        throw new Refusal(
+          "unsupported",
+          "remote daemon stopped supporting artifact.pullChunk mid-read",
+        );
+      }
+
+      const { dataBase64, size, stat, done } = chunk;
+      if (size > MAX_BINARY_ARTIFACT_BYTES) {
         throw new Refusal("too_large", "artifact exceeds 20 MiB limit");
       }
-      let nextOffset = first.nextOffset;
-      let done = first.done;
-      const expectedStat = first.stat;
-
-      while (!done) {
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          throw new Refusal(
-            "timeout",
-            "timed out reading artifact chunks from remote workspace",
-          );
-        }
-        const chunk = await machine.artifactPullChunk(
-          {
-            root,
-            path: relPath,
-            offset: nextOffset,
-            limit: ARTIFACT_CHUNK_BYTES,
-            expectedStat,
-          },
-          remaining,
-        );
-        if (chunk === undefined) {
-          throw new Refusal(
-            "unsupported",
-            "remote daemon stopped supporting artifact.pullChunk mid-read",
-          );
-        }
-        const buf = Buffer.from(chunk.dataBase64, "base64");
-        total += buf.byteLength;
-        if (total > MAX_BINARY_ARTIFACT_BYTES) {
-          throw new Refusal("too_large", "artifact exceeds 20 MiB limit");
-        }
-        chunks.push(buf);
-        nextOffset = chunk.nextOffset;
-        done = chunk.done;
-        if (!done && buf.byteLength === 0) {
-          throw new Refusal(
-            "file_changed",
-            "remote artifact pull made no progress",
-          );
-        }
+      if (
+        !Number.isSafeInteger(size) ||
+        size < 0 ||
+        !validStat(stat, size) ||
+        (expectedStat !== undefined && !sameArtifactStat(expectedStat, stat)) ||
+        chunk.offset !== offset
+      ) {
+        throw new Refusal("file_changed", "inconsistent remote artifact chunk");
       }
-      return Buffer.concat(chunks, total);
+      // Advance by bytes received, never by an unchecked remote cursor.
+      const bytes = decodeArtifactBytes(dataBase64, ARTIFACT_CHUNK_BYTES);
+      if (
+        typeof bytes === "string" ||
+        (bytes.length === 0 && size !== 0) ||
+        chunk.nextOffset !== offset + bytes.length ||
+        chunk.nextOffset > size ||
+        done !== (chunk.nextOffset === size)
+      ) {
+        throw new Refusal("file_changed", "incomplete remote artifact data");
+      }
+      result ??= Buffer.alloc(size);
+      bytes.copy(result, offset);
+      if (done) {
+        return result;
+      }
+      offset = chunk.nextOffset;
+      expectedStat ??= stat;
     }
   }
 
@@ -221,8 +239,14 @@ export async function pullArtifactFromMachine(
       if (reply.file.kind === "missing") {
         throw new Refusal("not_found", `file not found: ${relPath}`);
       }
-      if (reply.file.image?.data) {
-        return Buffer.from(reply.file.image.data, "base64");
+      const { image, path, truncated } = reply.file;
+      if (
+        !truncated &&
+        path === relPath &&
+        image &&
+        workspaceImageSource(path, image) !== undefined
+      ) {
+        return Buffer.from(image.data, "base64");
       }
       throw new Refusal(
         "unsupported",

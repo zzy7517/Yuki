@@ -210,7 +210,12 @@ function Fixture() {
       status: "open",
       ops: unsupported
         ? ["inbox.answer"]
-        : ["inbox.answer", "conversations.answerAsk"],
+        : [
+            "inbox.answer",
+            "conversations.answerAsk",
+            "tasks.createSubtask",
+            "conversations.send",
+          ],
       targets: {
         ...state.targets,
         agents: {

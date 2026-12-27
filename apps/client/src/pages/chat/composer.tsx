@@ -66,6 +66,7 @@ import { rememberChatAgent } from "./last-chat-agent";
 import { activeReply } from "./member-status";
 import { type AgentPicker, StewardMenu } from "./members";
 import { AttachmentSummary, ComposerStatusBar } from "./prompt-composer";
+import type { SubtaskTarget } from "./quick-subtask";
 import { useSessionDetails, type SessionPillKind } from "./session-details";
 import {
   appendReviewPrompt,
@@ -85,6 +86,7 @@ interface ComposerProps {
     hasTaskTabs?: () => boolean;
   };
   agentPicker?: AgentPicker;
+  subtask?: SubtaskTarget | undefined;
   modelOverride?: string | undefined;
   draft?: ReturnType<typeof openComposerDraft>;
   reviewDraft?: WorkspaceReviewDraft | undefined;
@@ -1138,6 +1140,7 @@ function ComposerBody(
         }
       />
       <ComposerStatusBar
+        subtask={props.blocked || switching() ? undefined : props.subtask}
         editor={editor}
         details={details}
         rateSessionId={rateSessionId()}

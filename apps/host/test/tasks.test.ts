@@ -2130,6 +2130,21 @@ describe("the task board", () => {
         })
       ).tasks;
       expect(onMain!.workspace.base).toBe("main");
+      for (const base of ["1234567890".repeat(4), "1".padStart(64, "0")]) {
+        const onCommit = await make(world, {
+          conversationId: groups.repo,
+          tasks: [{ title: "On a commit", assignee: agent.id, base }],
+        });
+        expect(onCommit.tasks[0]?.workspace.base).toBe(base);
+      }
+      for (const base of ["#0", "#9007199254740993"]) {
+        await expect(
+          make(world, {
+            conversationId: groups.repo,
+            tasks: [{ title: "Invalid upstream", assignee: agent.id, base }],
+          }),
+        ).rejects.toThrow(/invalid base task number/iu);
+      }
     } finally {
       await world.stop();
     }

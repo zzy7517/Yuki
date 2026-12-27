@@ -48,8 +48,12 @@ import { reflow } from "../components/motion";
 import { AUTHED_GET_TIMEOUTS } from "./authed-fetch";
 import { setLru } from "./bounded-lru";
 import { createChatCache } from "./chat-cache";
+import {
+  hostIdentity,
+  sameHostIdentity,
+  type HostAddress,
+} from "./host-storage-key";
 import { completed } from "./completed";
-import { hostIdentity, sameHostIdentity } from "./host-storage-key";
 import { noteDone, rowsMoved } from "./rows-moved";
 import { uiText } from "../i18n";
 import { machineOfAgent } from "./agent-machine";
@@ -65,13 +69,7 @@ import { openRelaySocket, type RelayHostProfile } from "./relay-transport";
 import { createTaskOutput } from "./task-output";
 import { createUpgradeWatch, isUpgradeFailure } from "./upgrade-watch";
 
-export interface HostAddress {
-  origin: string;
-  token?: string;
-  local?: boolean;
-  /** Present when connecting via Yuki Relay (LAN same-Wi-Fi or public VPS). */
-  relay?: RelayHostProfile;
-}
+export type { HostAddress } from "./host-storage-key";
 
 /** How long a change shown ahead of the host stays after the host took it, for its copy to land. */
 const optimisticHold = 2000;
@@ -631,7 +629,7 @@ export function createHost(options: HostOptions = {}) {
     wire = undefined;
     previousWire?.close();
     clearAhead();
-    stubOpenedSessions.delete(api);
+    openedSessions.delete(api);
     taskOutput.reset();
     void cache?.flush();
     cache = undefined;
@@ -1382,10 +1380,9 @@ export function follow(target: () => string | undefined) {
   };
 }
 
-/** Sessions a connection has asked the host to open, keyed by `Wire` generation (like `keptReleases`). */
-const openedSessions = new WeakMap<Wire, Set<string>>();
-/** Fallback for unit-test stub hosts that populate `state` without opening a `Wire`. */
-const stubOpenedSessions = new WeakMap<object, Set<string>>();
+/** Share an in-flight resync, then remember its success until this connection drops. */
+type SessionOpens = Map<string, Promise<unknown> | true>;
+const openedSessions = new WeakMap<object, SessionOpens>();
 
 /**
  * Follow a session's view (`sessions.<id>`). A session the host has not opened since it started
@@ -1395,48 +1392,46 @@ const stubOpenedSessions = new WeakMap<object, Set<string>>();
 export function followSession(session: () => string | undefined) {
   const host = useHost();
   const ready = signal<string | undefined>(undefined);
-  effect(() => {
+  async function openSession(): Promise<void> {
     const id = session();
     const wire = host.subscriptionWire();
-    const isOpen = host.status() === "open";
-    if (!id || !isOpen) {
+    if (id === undefined || id === "" || host.status() !== "open") {
       ready.set(undefined);
       return;
     }
-    let opened = wire ? openedSessions.get(wire) : stubOpenedSessions.get(host);
-    if (!opened) {
-      opened = new Set<string>();
-      if (wire) openedSessions.set(wire, opened);
-      else stubOpenedSessions.set(host, opened);
-    }
-    if (opened.has(id)) {
+    const connection = wire ?? host;
+    const opened: SessionOpens = openedSessions.get(connection) ?? new Map();
+    let opening = opened.get(id);
+    if (opening === true) {
       ready.set(id);
       return;
     }
     ready.set(undefined);
-    const currentOpened = opened;
-    void host
-      .call("sessions", "resync", { session: id })
-      .then(
-        () => {
-          if (
-            untracked(host.subscriptionWire) === wire &&
-            untracked(host.state).status === "open"
-          ) {
-            currentOpened.add(id);
-          }
-        },
-        () => {},
-      )
-      .finally(() => {
-        if (
-          untracked(session) === id &&
-          untracked(host.subscriptionWire) === wire &&
-          untracked(host.state).status === "open"
-        ) {
-          ready.set(id);
-        }
-      });
+    if (!opening) {
+      openedSessions.set(connection, opened);
+      opening = host.call("sessions", "resync", { session: id });
+      opened.set(id, opening);
+    }
+    try {
+      await opening;
+      opened.set(id, true);
+    } catch {
+      // Still try the subscription, but let the next visit retry resync.
+      if (opened.get(id) === opening) {
+        opened.delete(id);
+      }
+    }
+    if (
+      openedSessions.get(connection) === opened &&
+      untracked(session) === id &&
+      untracked(host.subscriptionWire) === wire &&
+      untracked(host.state).status === "open"
+    ) {
+      ready.set(id);
+    }
+  }
+  effect(() => {
+    void openSession();
   });
   follow(() => {
     const id = ready();

@@ -366,6 +366,7 @@ export const OPERATION_ACTIONS = {
   tasks: [
     "usage",
     "create",
+    "createSubtask",
     "confirmDraft",
     "discardDraft",
     "update",
@@ -725,6 +726,14 @@ export interface TaskArgs {
     status?: BoardTaskStatus;
     /** Optional idempotency key so retries over flaky/relayed links never duplicate tasks. */
     clientMutationId?: string;
+  };
+  /** One child of the current execution chat. The host keeps the parent running and
+   * uses its executor, model and working directories. */
+  createSubtask: {
+    conversationId: string;
+    expectedAgentId: string;
+    description: string;
+    clientMutationId: string;
   };
   /** The agent's proposal becomes a task, with what the user changed in the form. */
   confirmDraft: {

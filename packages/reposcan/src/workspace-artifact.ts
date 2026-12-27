@@ -105,7 +105,7 @@ function statSnapshot(info: {
   };
 }
 
-function sameStat(
+export function sameArtifactStat(
   a: WorkspaceArtifactFileStat,
   b: WorkspaceArtifactFileStat,
 ): boolean {
@@ -323,7 +323,7 @@ export async function readWorkspaceArtifactLocal(
       readTotal += bytesRead;
     }
     const after = statSnapshot(await handle.stat({ bigint: true }));
-    if (!sameStat(snap, after) || readTotal !== total) {
+    if (!sameArtifactStat(snap, after) || readTotal !== total) {
       throw new WorkspaceArtifactError(
         "file_changed",
         "File changed while being read",
@@ -399,7 +399,10 @@ export async function pullWorkspaceArtifactChunk(
       );
     }
     const snap = statSnapshot(info);
-    if (req.expectedStat !== undefined && !sameStat(req.expectedStat, snap)) {
+    if (
+      req.expectedStat !== undefined &&
+      !sameArtifactStat(req.expectedStat, snap)
+    ) {
       throw new WorkspaceArtifactError(
         "file_changed",
         "File changed during artifact pull",
@@ -419,7 +422,7 @@ export async function pullWorkspaceArtifactChunk(
       readTotal += bytesRead;
     }
     const after = statSnapshot(await handle.stat({ bigint: true }));
-    if (!sameStat(snap, after)) {
+    if (!sameArtifactStat(snap, after)) {
       throw new WorkspaceArtifactError(
         "file_changed",
         "File changed during artifact pull",
@@ -445,6 +448,24 @@ export async function pullWorkspaceArtifactChunk(
   }
 }
 
+/** Node's base64 decoder silently skips invalid characters and stops at early padding. */
+export function decodeArtifactBytes(
+  value: string,
+  limit: number,
+): Buffer | "too_large" | "invalid" {
+  if (typeof value !== "string") {
+    return "invalid";
+  }
+  if (value.length > Math.ceil(limit / 3) * 4) {
+    return "too_large";
+  }
+  const bytes = Buffer.from(value, "base64");
+  if (bytes.length > limit) {
+    return "too_large";
+  }
+  return bytes.toString("base64") === value ? bytes : "invalid";
+}
+
 /**
  * Safely write exported artifact bytes into a workspace path.
  * Pre-validates Base64 string length before decoding, rejects symlinks, and guarantees
@@ -455,16 +476,11 @@ export async function writeWorkspaceArtifact(
   maxBytes = MAX_BINARY_ARTIFACT_BYTES,
 ): Promise<WriteWorkspaceArtifactReply> {
   assertValidRootAndPath(req.root, req.path);
-  // Pre-check encoded length BEFORE Buffer.from to avoid unbounded RAM allocation.
-  const maxBase64Len = Math.ceil(maxBytes / 3) * 4 + 4;
-  if (req.dataBase64.length > maxBase64Len) {
-    throw new WorkspaceArtifactError(
-      "too_large",
-      `Artifact exceeds maximum export size (${maxBytes} bytes)`,
-    );
+  const bytes = decodeArtifactBytes(req.dataBase64, maxBytes);
+  if (bytes === "invalid") {
+    throw new WorkspaceArtifactError("file_io", "Invalid base64 artifact data");
   }
-  const bytes = Buffer.from(req.dataBase64, "base64");
-  if (bytes.byteLength > maxBytes) {
+  if (bytes === "too_large") {
     throw new WorkspaceArtifactError(
       "too_large",
       `Artifact exceeds maximum export size (${maxBytes} bytes)`,

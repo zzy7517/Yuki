@@ -31,6 +31,7 @@ function Fixture() {
   const frames = signal<string[]>([]);
   const activeSession = signal<string | undefined>("sess-1");
   let serverGeneration = 1;
+  let failFirstVisit = true;
   const openedOnServer = new Set<string>();
 
   const host = createHost({
@@ -55,6 +56,18 @@ function Fixture() {
               `call:g${gen}:${parsed.target}.${parsed.action}:${sess}`,
             ]);
             if (parsed.target === "sessions" && parsed.action === "resync") {
+              if (sess === "sess-2" && failFirstVisit) {
+                failFirstVisit = false;
+                events.message(
+                  JSON.stringify({
+                    type: "reply",
+                    ok: false,
+                    requestId: parsed.requestId,
+                    error: "try again",
+                  }),
+                );
+                return;
+              }
               openedOnServer.add(`${gen}:${sess}`);
               events.message(
                 JSON.stringify({
@@ -164,8 +177,13 @@ function Fixture() {
         />
         <Button
           label="Switch session"
-          onPress={() => activeSession.set("sess-2")}
+          onPress={() => {
+            activeSession.update((id) =>
+              id === "sess-1" ? "sess-2" : "sess-1",
+            );
+          }}
         />
+        <SessionWatcher sessionId={activeSession} />
         <SessionWatcher sessionId={activeSession} />
         <Text>{`task:${taskTitle()}`}</Text>
         <Text>{frames().join(" | ")}</Text>

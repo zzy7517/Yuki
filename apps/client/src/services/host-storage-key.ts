@@ -1,4 +1,12 @@
-import type { HostAddress } from "./host";
+import type { RelayHostProfile } from "./relay-transport";
+
+export interface HostAddress {
+  origin: string;
+  token?: string;
+  local?: boolean;
+  /** Present when connecting via Yuki Relay (LAN same-Wi-Fi or public VPS). */
+  relay?: RelayHostProfile;
+}
 
 const RELAY_PLACEHOLDER_ORIGIN =
   /^https?:\/\/[^/]+\.relay\.yuki\.invalid(?::\d+)?(?:\/|$)/i;

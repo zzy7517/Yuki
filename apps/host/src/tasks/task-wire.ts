@@ -4,6 +4,7 @@ import {
   bugReviewSpec,
 } from "./worker-runtime";
 import type {
+  BoardTaskDetail,
   TaskActor,
   TaskArchivedFilter,
   TaskArgs,
@@ -33,6 +34,7 @@ import {
 } from "./archiver";
 import { confirmedModel, taskFromDraft } from "./creation";
 import { landingStatus } from "./drafts";
+import { workable } from "./status";
 import type { TaskQuestions } from "./questions";
 import { executorOf } from "./store";
 import { type TaskRunStore, viewOf as runViewOf } from "./runs";
@@ -419,6 +421,94 @@ export function registerTaskOps(
             };
           },
         );
+      },
+    ),
+  );
+
+  function requireSubtaskParent(
+    conversationId: string,
+    expectedAgentId: string,
+  ): BoardTaskDetail {
+    const chat = deps.engine.conversations.require(conversationId);
+    const task =
+      chat.taskId === undefined ? undefined : board.detail(chat.taskId);
+    const project = deps.projects.get(chat.projectId);
+    if (
+      !task ||
+      task.executionConversationId !== conversationId ||
+      chat.archived ||
+      (task.archivedAt !== null && task.archivedAt !== undefined) ||
+      (!workable(task.status) && task.status !== "later") ||
+      (Boolean(task.children?.length) && task.runsWithChildren !== true) ||
+      project?.kind !== "project" ||
+      project.archived ||
+      task.projectId !== project.id
+    ) {
+      throw new Refusal("task_unavailable", "The parent task is unavailable.");
+    }
+    if (
+      chat.stewardId !== expectedAgentId ||
+      executorOf(task) !== expectedAgentId
+    ) {
+      throw new Refusal("leader_changed", "The executor changed.");
+    }
+    services.executorOn(
+      expectedAgentId,
+      project.id,
+      task.machineId ?? undefined,
+    );
+    return task;
+  }
+
+  // A chat shortcut delegates work without turning the parent into a plan.
+  offs.push(
+    op(
+      wire,
+      "tasks",
+      "createSubtask",
+      async (args): Promise<TaskResults["createSubtask"]> => {
+        const conversationId = args.string("conversationId");
+        const expectedAgentId = args.string("expectedAgentId");
+        const description = args.string("description").trim();
+        const task = await services.dedup.runAsync(
+          args.string("clientMutationId"),
+          "tasks.createSubtask",
+          { conversationId, expectedAgentId, description },
+          async () => {
+            const requireParent = (): BoardTaskDetail =>
+              requireSubtaskParent(conversationId, expectedAgentId);
+            const places = board.whereTheyWork({ parent: requireParent().id });
+            const workspace = await services.workspaceFor(
+              places.projectId,
+              places.directoryIds,
+            );
+            // The parent may have been closed or handed off during the directory check.
+            const parent = requireParent();
+            const firstLine = description.split(/[\r\n]/u, 1)[0] ?? description;
+            const title = firstLine.trim().replace(/^(.{64}).+$/su, "$1…");
+            const [child] = board.make(
+              {
+                parent: parent.id,
+                delegated: true,
+                workspace,
+                tasks: [
+                  {
+                    title,
+                    description,
+                    assignee: expectedAgentId,
+                    modelOverride: parent.modelOverride,
+                  },
+                ],
+              },
+              USER,
+            );
+            if (!child) {
+              throw new Error("The subtask was not created.");
+            }
+            return child;
+          },
+        );
+        return { task };
       },
     ),
   );

@@ -3,9 +3,8 @@ import {
   UPGRADE_STATES,
   type UpgradeStatusView,
 } from "@yuki/client-contracts";
-import type { HostAddress } from "./host";
 import { AUTHED_GET_TIMEOUTS, authedGet } from "./authed-fetch";
-import { hostStorageKey } from "./host-storage-key";
+import { hostStorageKey, type HostAddress } from "./host-storage-key";
 import { signal, Storage, untracked } from "nsh";
 
 /** The host also finishes with done when a second fetch found nothing to install. */

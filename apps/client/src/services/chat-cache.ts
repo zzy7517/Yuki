@@ -4,8 +4,7 @@ import {
   type TimelineSection,
 } from "@yuki/client-contracts";
 import { Storage } from "nsh";
-import type { HostAddress } from "./host";
-import { hostStorageKey } from "./host-storage-key";
+import { hostStorageKey, type HostAddress } from "./host-storage-key";
 
 export interface ReadingPosition {
   id: string;

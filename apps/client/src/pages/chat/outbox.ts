@@ -1,39 +1,93 @@
-import type { MemberView, MessageView } from "@yuki/client-contracts";
-import type { Landed, Outgoing } from "./composer-draft";
+import type {
+  AttachmentView,
+  MemberView,
+  MessageArtifactCitation,
+  MessageView,
+} from "@yuki/client-contracts";
+import type { PasteRange } from "@yuki/client-contracts/composer-draft";
 import { heldFor, routeMessage } from "@yuki/client-contracts/routing";
 import { activeReply } from "./member-status";
 
-/**
- * The agents a message will wait for as it goes. `steer` (the default, ADR-0001) joins a turn in
- * flight, so the row goes in the transcript at once. `queue` still guesses the held lane: none
- * when one of the agents it goes to is free, else all of them (queue above the composer). A guess:
- * the host's answer moves it when a reply ended or started as it went.
- */
-export function waitsForOf(input: {
-  kind: string;
-  members: readonly MemberView[];
+export interface Outgoing {
+  /** The `clientId` it is sent with, which the host makes the row's id. */
+  id: string;
+  text: string;
+  expectedAgentId?: string;
+  mentions?: string[];
+  attachments: AttachmentView[];
+  artifactRefs?: MessageArtifactCitation[];
+  blocks?: PasteRange[];
+  failure?: string;
+  /** When it was sent, for its row in the transcript. */
+  at?: number;
   /**
-   * Everyone the message may name (the Leader version: each agent that runs on the project's
-   * machine); left out, only those who took part can be named.
+   * Where it shows until the host answers: the agents it will wait for (every agent it goes to was
+   * answering as it was sent: the queue above the composer), or none (the end of the transcript).
+   * Told once, as it is sent, so it does not move while it goes; a message saved from an earlier
+   * run of the app has none yet and is told again when its chat opens (see `placeOutgoing`).
    */
-  addressable?: readonly string[] | undefined;
-  steward: string | null | undefined;
-  mentions: readonly string[] | undefined;
-  /** How the send meets a turn in flight; omitted means steer. */
-  mode?: "queue" | "steer";
-}): string[] {
-  if (input.mode !== "queue") return [];
-  const routing = routeMessage(input.kind, {
-    members: input.addressable ?? input.members.map((member) => member.agentId),
-    mentions: input.mentions ?? [],
-    steward: input.steward ?? null,
-  });
-  return heldFor(routing.targets, (agentId) =>
-    activeReply(
-      input.members.find((member) => member.agentId === agentId)?.status ??
-        "idle",
-    ),
-  );
+  waitsFor?: string[];
+  /**
+   * How it meets a turn in flight. `steer` joins it; `queue` waits for that reply to end.
+   * Omitted is steer (ADR-0001).
+   */
+  mode?: "steer" | "queue";
+}
+
+/** A sent message the host took, until its row reaches this window. */
+export interface Landed {
+  message: Outgoing;
+  /** The agents the host held it for (it waits in the queue), or none (it is in the transcript). */
+  held: string[];
+}
+
+// Keep a pending message in its original lane on reopen, but recalculate
+// placement after a restart when the recipients may no longer be busy.
+const sentThisRun = new Set<string>();
+
+export function restoreOutgoing(message: Outgoing): Outgoing {
+  if (sentThisRun.has(message.id)) {
+    return message;
+  }
+  const { waitsFor: _waitsFor, ...rest } = message;
+  return rest;
+}
+
+export function removeOutgoing(
+  messages: readonly Outgoing[],
+  id: string,
+): Outgoing[] {
+  sentThisRun.delete(id);
+  return messages.filter((message) => message.id !== id);
+}
+
+/** Steer joins a live turn (ADR-0001). Queue waits only when all its recipients are busy. */
+export function placeOutgoing(
+  message: Outgoing,
+  chat: {
+    kind: string;
+    members: readonly MemberView[];
+    /** Everyone the message may name, where that is more than who took part. */
+    addressable?: readonly string[] | undefined;
+    steward: string | null | undefined;
+  },
+): Outgoing {
+  const { members, addressable, kind, steward } = chat;
+  let waitsFor: string[] = [];
+  if (message.mode === "queue") {
+    const routing = routeMessage(kind, {
+      members: addressable ?? members.map((member) => member.agentId),
+      mentions: message.mentions ?? [],
+      steward: steward ?? null,
+    });
+    waitsFor = heldFor(routing.targets, (agentId) =>
+      activeReply(
+        members.find((member) => member.agentId === agentId)?.status ?? "idle",
+      ),
+    );
+  }
+  sentThisRun.add(message.id);
+  return { ...message, at: message.at ?? Date.now(), waitsFor };
 }
 
 /** A message on its way, as the reader sees it: where it is and how it is doing. */
@@ -58,28 +112,23 @@ export function deliveries(input: {
   /** Ids of rows the host has shown: in the transcript or held. */
   shown: ReadonlySet<string>;
 }): Delivery[] {
-  const out: Delivery[] = [];
-  for (const entry of Object.values(input.landed))
-    if (!input.shown.has(entry.message.id))
-      out.push({
-        message: entry.message,
-        // The host's answer, which stands over the guess.
-        waitsFor: entry.held,
-        landed: true,
-      });
-  for (const message of input.outgoing)
-    if (
-      message.waitsFor &&
-      !input.shown.has(message.id) &&
-      !out.some((entry) => entry.message.id === message.id)
-    )
-      out.push({
-        message,
-        waitsFor: message.waitsFor,
-        failure: message.failure,
-        landed: false,
-      });
-  return out.sort((a, b) => (a.message.at ?? 0) - (b.message.at ?? 0));
+  const out = new Map<string, Delivery>();
+  // The host's answer takes precedence over the local guess.
+  for (const { message, held } of Object.values(input.landed)) {
+    const { id } = message;
+    if (!input.shown.has(id)) {
+      out.set(id, { message, waitsFor: held, landed: true });
+    }
+  }
+  for (const message of input.outgoing) {
+    const { id, waitsFor, failure } = message;
+    if (waitsFor && !input.shown.has(id) && !out.has(id)) {
+      out.set(id, { message, waitsFor, failure, landed: false });
+    }
+  }
+  return [...out.values()].toSorted(
+    (a, b) => (a.message.at ?? 0) - (b.message.at ?? 0),
+  );
 }
 
 /** The row a message on its way takes at the end of the transcript, under the id the host gives it. */
