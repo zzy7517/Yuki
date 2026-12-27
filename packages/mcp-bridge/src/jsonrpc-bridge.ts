@@ -20,24 +20,27 @@ export const DEFAULT_BRIDGE_FETCH_TIMEOUT_MS = 60_000;
 /** Default JSON-RPC server error code emitted when a local MCP bridge cannot reach its backend. */
 export const BRIDGE_JSONRPC_ERROR_CODE = -32_000;
 
+const requestIds = (value: unknown): (number | string)[] =>
+  isRecord(value) &&
+  (typeof value.id === "number" || typeof value.id === "string")
+    ? [value.id]
+    : [];
+
 /**
  * Extract every numeric or string JSON-RPC request `id` from a single JSON-RPC
  * message or a JSON-RPC 2.0 batch array, preserving order. Notifications (which
  * omit `id` or have non-string/number `id`) are skipped.
  */
 export function jsonRpcIdsOf(line: string): (number | string)[] {
-  let parsed: unknown;
+  let parsed: unknown = undefined;
   try {
     parsed = parseJson(line);
   } catch {
     return [];
   }
-  const one = (value: unknown): (number | string)[] =>
-    isRecord(value) &&
-    (typeof value.id === "number" || typeof value.id === "string")
-      ? [value.id]
-      : [];
-  return isList(parsed) ? parsed.flatMap((value) => one(value)) : one(parsed);
+  return isList(parsed)
+    ? parsed.flatMap((value) => requestIds(value))
+    : requestIds(parsed);
 }
 
 /**
@@ -66,7 +69,7 @@ function isJsonRpcEnvelope(value: unknown): boolean {
 }
 
 function parseJsonRpcMessages(raw: string): string[] | null {
-  let parsed: unknown;
+  let parsed: unknown = undefined;
   try {
     parsed = parseJson(raw);
   } catch {
@@ -134,19 +137,14 @@ export async function forwardJsonRpcOverHttp(
   if (options.signal !== undefined) {
     signals.push(options.signal);
   }
-  const signal =
-    signals.length === 0
-      ? undefined
-      : signals.length === 1
-        ? signals[0]
-        : AbortSignal.any(signals);
+  const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
 
   let mcpSessionId = options.mcpSessionId;
   try {
     const response = await fetchImpl(options.url, {
       method: "POST",
       headers: {
-        ...(options.headers ?? {}),
+        ...options.headers,
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
         ...(mcpSessionId === null ? {} : { "mcp-session-id": mcpSessionId }),
@@ -161,7 +159,8 @@ export async function forwardJsonRpcOverHttp(
     if (response.status === 202) {
       return { mcpSessionId, lines: [], ok: response.ok };
     }
-    const text = (await response.text()).trim();
+    const raw = await response.text();
+    const text = raw.trim();
     if (text === "") {
       const warning = `the host's tool server answered ${String(response.status)} with an empty body`;
       return {
@@ -219,11 +218,10 @@ export async function forwardJsonRpcOverHttp(
       error instanceof Error &&
       (error.name === "TimeoutError" ||
         (error.name === "AbortError" && options.signal?.aborted !== true));
+    const message = error instanceof Error ? error.message : String(error);
     const detail = isTimeout
       ? `timed out after ${String(timeoutMs)} ms`
-      : error instanceof Error
-        ? error.message
-        : String(error);
+      : message;
     const warning = `the host's tool server could not be reached: ${detail}`;
     return {
       mcpSessionId,
