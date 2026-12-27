@@ -245,7 +245,7 @@ async function assembleHost(
   resources: HostResources,
   warn: (message: string) => void,
 ): Promise<Host> {
-  const stop = (): Promise<void> => resources.stop();
+  const stop = resources.stop.bind(resources);
   const hostname = options.hostname ?? "127.0.0.1";
   // Read once, and out of the environment: the agents this host starts would else carry them.
   const supervisor = supervisorFromEnv();
@@ -259,7 +259,7 @@ async function assembleHost(
         "content-type": "application/json",
       },
       body: JSON.stringify({ pid: process.pid }),
-      signal: AbortSignal.timeout(5_000),
+      signal: AbortSignal.timeout(5000),
     }).catch(() => undefined);
   }
   // What it keeps. The directory is the user's alone: it holds the token too.
@@ -433,8 +433,8 @@ async function assembleHost(
       );
       if (
         row?.project_id !== undefined &&
-        row?.project_id !== null &&
-        row?.project_id !== ""
+        row.project_id !== null &&
+        row.project_id !== ""
       ) {
         return row.project_id;
       }
@@ -447,8 +447,8 @@ async function assembleHost(
       );
       if (
         row?.project_id !== undefined &&
-        row?.project_id !== null &&
-        row?.project_id !== ""
+        row.project_id !== null &&
+        row.project_id !== ""
       ) {
         return row.project_id;
       }
@@ -513,9 +513,10 @@ async function assembleHost(
         return;
       }
       checked.add(program);
-      void sessions.rejoinBackground(machineId).catch((error) => {
-        warn(`[sessions] checking background work: ${messageOf(error)}`);
-      });
+      void resources.monitor(
+        sessions.rejoinBackground(machineId),
+        "[sessions] checking background work:",
+      );
     }),
   );
   ssh.resume();
@@ -579,11 +580,10 @@ async function assembleHost(
     );
     product.engine.rejoinMachine(primary.id);
     if (hadLocalBroker) {
-      void sessions.rejoinBackground(primary.id).catch((error) => {
-        warn(
-          `[sessions] checking local broker background work: ${messageOf(error)}`,
-        );
-      });
+      void resources.monitor(
+        sessions.rejoinBackground(primary.id),
+        "[sessions] checking local broker background work:",
+      );
     }
   }
   // The update of the checkout (`upgrade/`), before the port: `/version` says what commit is
@@ -656,12 +656,14 @@ async function assembleHost(
   registerUpgrade(wire, upgrade, commit);
   // Uploads a draft never sent, and chunks a stop left behind: a look at startup, and the sweep's
   // own cut decides what is old enough (`DRAFT_ATTACHMENT_TTL`).
-  void product.attachments.sweep().catch((error: unknown) => {
-    warn(`[attachments] could not sweep the drafts: ${messageOf(error)}`);
-  });
-  void product.artifacts.sweep().catch((error: unknown) => {
-    warn(`[artifacts] could not sweep expired artifacts: ${messageOf(error)}`);
-  });
+  void resources.monitor(
+    product.attachments.sweep(),
+    "[attachments] could not sweep the drafts:",
+  );
+  void resources.monitor(
+    product.artifacts.sweep(),
+    "[artifacts] could not sweep expired artifacts:",
+  );
 
   // The library of skills, before the port. Nothing is placed here: that is one look at the
   // whole library once the port is up (`reconcileAll`), and what it finds it says on the view.
@@ -698,7 +700,7 @@ async function assembleHost(
     ...(commit === null ? {} : { commit }),
     // Whether an update is under way, or how the last one ended (`upgrade/status.ts`).
     upgradeStatus: () => upgrade.status(),
-    verifyUpgrade: () => upgrade.verifyInstallation(commit),
+    verifyUpgrade: upgrade.verifyInstallation.bind(upgrade, commit),
     // The files messages carry are served by the module that keeps them (`attachments.ts`).
     attachments: { read: (id) => product.attachments.read(id) },
     artifacts: product.artifacts,
@@ -745,26 +747,25 @@ async function assembleHost(
   // The supervisor that started this host is told it is up, and what it runs: what an update's
   // verification waits for. Not waited for, and not fatal when it cannot be told.
   if (supervisor !== undefined) {
-    void fetch(new URL("/ready", supervisor.url), {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${supervisor.token}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ commit, port: pipe.port }),
-      signal: AbortSignal.timeout(5_000),
-    }).catch((error: unknown) => {
-      warn(
-        `[upgrade] the supervisor could not be told the host is up: ${messageOf(error)}`,
-      );
-    });
+    void resources.monitor(
+      fetch(new URL("/ready", supervisor.url), {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${supervisor.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ commit, port: pipe.port }),
+        signal: AbortSignal.timeout(5000),
+      }),
+      "[upgrade] the supervisor could not be told the host is up:",
+    );
   }
   // Now that the port is up, the disk is brought to agree with the library of skills: a link
   // the user took away is made again, a folder they put in its place is said. It is not waited
   // for, and it cannot fail the start: what could not be placed is on the view.
-  void skills?.reconcileAll().catch((error: unknown) => {
-    warn(`[skills] ${messageOf(error)}`);
-  });
+  if (skills) {
+    void resources.monitor(skills.reconcileAll(), "[skills]");
+  }
   // A browser on this machine reaches a wildcard bind through loopback.
   const shown =
     hostname === "0.0.0.0" || hostname === "::" ? "127.0.0.1" : hostname;

@@ -184,8 +184,10 @@ export async function registerProduct(deps: ProductDeps): Promise<Product> {
       }
     }
   };
-  let releasing: Promise<void> | undefined;
-  const dispose = (): Promise<void> => (releasing ??= release());
+  let releasing: Promise<void> | undefined = undefined;
+  const dispose = async (): Promise<void> => {
+    await (releasing ??= release());
+  };
   try {
     return assembleProduct(deps, offs, dispose);
   } catch (error) {
@@ -249,7 +251,7 @@ function assembleProduct(
       try {
         const link = ssh.linkOf(machineId);
         if (link === undefined) {
-          return undefined;
+          return;
         }
         const remote = `"$HOME"/.yuki-remote/uploads/${shellQuote(basename(dirname(path)))}/${shellQuote(basename(path))}`;
         return await link.putFile(remote, bytes);
@@ -351,7 +353,7 @@ function assembleProduct(
     warn: deps.warn,
     wire,
   });
-  offs.push(() => plugins.stop());
+  offs.push(plugins.stop.bind(plugins));
   registerBuiltinPlugins(plugins);
 
   const {
@@ -421,14 +423,14 @@ function assembleProduct(
           : ssh.standing(machineId),
       daemonHosted: (machineId) => sessions.isDaemonHosted(machineId),
     },
-    onAsks: () => {
+    onAsks: (): void => {
       wire.pushNow("inbox");
     },
     globalLeader,
     leaderInstructions,
     factsDelta: (who) => {
       if (!isLeadingTurn(who)) {
-        return undefined;
+        return;
       }
       return leaderFactsDelta.for({
         conversationId: who.conversationId,
@@ -506,7 +508,7 @@ function assembleProduct(
       read: async (id) => {
         const found = await attachments.read(id);
         if (found === undefined) {
-          return undefined;
+          return;
         }
         return {
           name: found.attachment.name,
@@ -582,7 +584,7 @@ function assembleProduct(
     attachments,
     artifacts,
     pushArtifactToRemote,
-    conversationChanged: (id) => {
+    conversationChanged: (id): void => {
       moved([id]);
     },
     projects,
@@ -705,7 +707,7 @@ function assembleProduct(
     projects,
     engine,
     warn: deps.warn,
-    changed: () => {
+    changed: (): void => {
       wire.push("collaboration");
     },
   });
@@ -792,7 +794,7 @@ function assembleProduct(
       views,
       wire,
       drafts,
-      engine,
+      conversations: engine.conversations,
       usage,
       offs,
       settings,
@@ -1102,16 +1104,16 @@ function assembleProduct(
     }),
   );
   // Backfill the repository flag once for projects created before probing was available.
-  void projects
-    .probeExisting()
-    .then((written) => {
-      if (written > 0) {
+  const probeProjects = async (): Promise<void> => {
+    try {
+      if ((await projects.probeExisting()) > 0) {
         wire.pushNow("projects");
       }
-    })
-    .catch((error: unknown) => {
+    } catch (error) {
       deps.warn(`[projects] git could not be asked: ${messageOf(error)}`);
-    });
+    }
+  };
+  void probeProjects();
 
   return {
     engine,
