@@ -99,3 +99,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 044  | 2026-12-26 | [两个智能体同时创建计划可以绕过重复检查和数量限制](044-schedule-agent-quota-race.md)                          | `a79114fa`    |
 | 045  | 2026-12-27 | [残缺的定时回执会打断整批同步](045-malformed-schedule-receipts.md)                                            | #409          |
 | 055  | 2026-12-27 | [推送时回到原值，窗口仍停在中间状态](055-reentrant-state-delivery.md)                                         | `d7101b53`    |
+| 056  | 2026-12-27 | [回复启动失败后会话仍显示忙碌](056-reply-start-retained-lane.md)                                              | `d7101b53`    |
