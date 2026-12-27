@@ -118,6 +118,10 @@ function Drafts() {
     await state.showDiff("2", null);
     result.set(`retained:${feedback}:${state.annotation()?.customPreview}`);
   }
+  async function editFile() {
+    await state.edit("1");
+    result.set("failed");
+  }
   async function race() {
     onDiff = () => {
       onDiff = undefined;
@@ -166,13 +170,7 @@ function Drafts() {
       {action("Reset", state.resetAnnotationPreview)}
       {action("Cancel", state.cancelAnnotation)}
       {action("Fill", () => void fill())}
-      {action(
-        "File",
-        () =>
-          void state.edit("1").then(() => {
-            result.set("failed");
-          }),
-      )}
+      {action("File", () => void editFile())}
       {action("Race", () => void race())}
       {action("Send", () => void state.sendAnnotation())}
       {action("SaveBack", () => void saveAfterBack())}

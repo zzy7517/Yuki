@@ -1,3 +1,4 @@
+import { scriptedCall } from "./scripted-call";
 import { type Layout, Button } from "../../src/ui";
 import type {
   AgentView,
@@ -251,9 +252,13 @@ function Fixture() {
     publishAll();
   };
 
-  host.call = async <T,>(target: string, action: string, args?: unknown) => {
+  async function replyToHost(
+    target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<unknown> {
     if (target !== "machines") {
-      return {} as T;
+      return {};
     }
     const given = args as { machineId: string };
     calls.push({ action, machineId: given.machineId });
@@ -296,7 +301,7 @@ function Fixture() {
         activeRuns: 1,
         activeReplies: 2,
       };
-      return preview as T;
+      return preview;
     }
     if (action === "remove") {
       applyRemove(given.machineId);
@@ -305,10 +310,11 @@ function Fixture() {
         removedAgents: [codyAgent.id, pinnedCodexAgent.id],
         removedProjects: [remoteProject.id],
         removedConversations: [remoteConv.id, archivedRemoteConv.id],
-      } as T;
+      };
     }
-    return {} as T;
-  };
+    return {};
+  }
+  host.call = scriptedCall(replyToHost);
 
   const width = windowSize().width;
   const layout = (): Layout =>

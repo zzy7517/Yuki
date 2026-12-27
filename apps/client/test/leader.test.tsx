@@ -132,17 +132,13 @@ test("a project's main chat is the one it names, else the one marked as it, else
     isMain: true,
     projectId: "api",
   });
-  expect(mainChatOf(expectPresent(projects.get("site")), [topic, main])).toBe(
-    main,
-  );
+  const site = expectPresent(projects.get("site"));
+  const api = expectPresent(projects.get("api"));
+  expect(mainChatOf(site, [topic, main])).toBe(main);
   // Named, it is found even if the row's mark is missing.
-  expect(
-    mainChatOf(expectPresent(projects.get("site")), [chat("main")]),
-  ).toBeDefined();
+  expect(mainChatOf(site, [chat("main")])).toBeDefined();
   // Not named (null until the first message): the row marked `isMain` in that project.
-  expect(mainChatOf(expectPresent(projects.get("api")), [main, other])).toBe(
-    other,
-  );
+  expect(mainChatOf(api, [main, other])).toBe(other);
   expect(
     mainChatOf(project("new", { mainConversationId: null }), [main]),
   ).toBeUndefined();

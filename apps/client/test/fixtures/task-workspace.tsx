@@ -847,8 +847,8 @@ function Fixture(props: {
       // reads of one panel whose answers come back out of order.
       const slow = scenario === "bigSlow" && call.path === "src/big.ts";
       if (slow) {
-        await new Promise((done) => {
-          setTimeout(done, 300);
+        await new Promise((resolve) => {
+          setTimeout(resolve, 300);
         });
       }
       if (action === "status") {

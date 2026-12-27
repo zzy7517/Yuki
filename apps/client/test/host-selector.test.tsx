@@ -40,7 +40,7 @@ const trigger = (zh = false) => (zh ? "label:主机" : "label:Host");
 
 /** Opens the list, unless it is open. */
 async function openList(app: App, zh = false) {
-  if (!(await app.shows("label:lab"))) {
+  if (!app.shows("label:lab")) {
     await app.press(trigger(zh));
   }
   await app.waitFor("label:lab");

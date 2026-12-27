@@ -237,12 +237,12 @@ function Fixture(props: { mode: string }) {
   }) as typeof host.call;
 
   function flushOk() {
-    while (resolvers.length) {
+    while (resolvers.length > 0) {
       resolvers.shift()?.();
     }
   }
   function flushFail() {
-    while (rejectors.length) {
+    while (rejectors.length > 0) {
       rejectors.shift()?.(new Error("Host rejected"));
     }
   }

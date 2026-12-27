@@ -1,3 +1,4 @@
+import { delayedCloseSocket } from "./fixtures/delayed-close-socket";
 import { readOverWire } from "../src/services/downloads";
 import { expectPresent } from "../../../test/expect-present";
 import type { WireSocket, WireSocketEvents } from "@yuki/client-transport";
@@ -202,19 +203,7 @@ test("a cancelled relay cannot discard the next attempt's pending credential", a
       },
     ),
   };
-  type CloseListener = (event: unknown) => void;
-  let ready: ((listener: CloseListener) => void) | undefined = undefined;
-  const listening = new Promise<CloseListener>((resolve) => {
-    ready = resolve;
-  });
-  class DelayedSocket {
-    addEventListener(type: string, fn: CloseListener): void {
-      if (type === "close") {
-        ready?.(fn);
-      }
-    }
-    close(): void {}
-  }
+  const { DelayedSocket, listening } = delayedCloseSocket();
   const updates: RelayHostProfile[] = [];
   await withPatchedWebSocket(DelayedSocket, async () => {
     const socket = openRelaySocket(
@@ -286,8 +275,8 @@ test("openAutoRelaySocket suppresses stale direct socket close/message on fallba
   );
 
   // Wait for auto-mode fallback timer to fire.
-  await new Promise((r) => {
-    setTimeout(r, 60);
+  await new Promise((resolve) => {
+    setTimeout(resolve, 60);
   });
 
   expect(directClosed).toBe(1);
@@ -415,16 +404,16 @@ test("createUpgradeWatch restarts probe when relay mode or relay URL changes on 
 
       // Start in relay-only mode -> must NOT poll HTTP.
       watch.start(built);
-      await new Promise((r) => {
-        setTimeout(r, 20);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
       });
       expect(fetchCalls).toBe(0);
 
       // Switch to direct mode on the SAME origin -> address change must be detected and poll HTTP!
       const directSameOrigin: HostAddress = { origin: built.origin };
       watch.start(directSameOrigin);
-      await new Promise((r) => {
-        setTimeout(r, 20);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
       });
       expect(fetchCalls).toBe(1);
 
@@ -433,8 +422,8 @@ test("createUpgradeWatch restarts probe when relay mode or relay URL changes on 
         ...built,
         relay: { ...built.relay, mode: "auto", url: "ws://192.168.1.99:8799" },
       });
-      await new Promise((r) => {
-        setTimeout(r, 20);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
       });
       expect(fetchCalls).toBe(1);
 
@@ -624,8 +613,8 @@ test("openRelaySocket automatically rotates expiring resume credentials over E2E
 
     const deadline = Date.now() + 2000;
     while (profileUpdates.length < 2 && Date.now() < deadline) {
-      await new Promise((r) => {
-        setTimeout(r, 10);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 10);
       });
     }
     sock.close();
@@ -718,8 +707,8 @@ test("createUpgradeWatch polls upgrade.status over Wire for relayed hosts and di
       );
 
       watch.start(built);
-      await new Promise((r) => {
-        setTimeout(r, 20);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
       });
       expect(fetchCalls).toBe(httpCallsBeforeWatch);
       expect(watch.status()?.id).toBe("upg-relay-1");
@@ -728,16 +717,16 @@ test("createUpgradeWatch polls upgrade.status over Wire for relayed hosts and di
 
       // Host goes down mid-restart -> unreachable becomes true while keeping running status.
       watch.refresh();
-      await new Promise((r) => {
-        setTimeout(r, 20);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
       });
       expect(watch.unreachable()).toBe(true);
       expect(watch.status()?.state).toBe("running");
 
       // Host reconnects and reports done -> unreachable clears, onFinished fires, outcome is set.
       watch.refresh();
-      await new Promise((r) => {
-        setTimeout(r, 20);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
       });
       expect(watch.unreachable()).toBe(false);
       expect(watch.status()?.state).toBe("done");

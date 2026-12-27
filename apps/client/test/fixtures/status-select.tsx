@@ -1,6 +1,12 @@
+import { scriptedCall } from "./scripted-call";
 import type { Layout } from "../../src/ui";
 import { expectPresent } from "../../../../test/expect-present";
-import type { BoardTaskDetail, BoardTaskStatus } from "@yuki/client-contracts";
+import { isOneOf, isRecord } from "@yuki/json";
+import {
+  type BoardTaskDetail,
+  type BoardTaskStatus,
+  TASK_STATUSES,
+} from "@yuki/client-contracts";
 
 import { mount, signal, Storage, Text, View, windowSize } from "nsh";
 import { PanelTask } from "../../src/pages/chat/panel-task";
@@ -83,8 +89,7 @@ function Fixture(props: { surface: string }) {
           sections: {
             ...expectPresent(state.targets["tasks.t2"]).sections,
             task: {
-              ...(expectPresent(state.targets["tasks.t2"]).sections
-                .task as object),
+              ...task,
               status,
             },
           },
@@ -149,15 +154,20 @@ function Fixture(props: { surface: string }) {
       },
     },
   }));
-  host.call = (async (target: string, action: string, args: unknown) => {
-    if ((args as { status?: string }).status === "cancelled") {
-      sent.set([
-        JSON.stringify(
-          (args as { expectedCancelledIds?: string[] }).expectedCancelledIds,
-        ) ?? "missing",
-      ]);
+  async function replyToHost(
+    target: string,
+    action: string,
+    args: unknown,
+  ): Promise<unknown> {
+    const input = isRecord(args) ? args : {};
+    const { status } = input;
+    if (status !== undefined && !isOneOf(status, TASK_STATUSES)) {
+      throw new Error("Invalid task status");
     }
-    const status = (args as { status?: BoardTaskStatus }).status;
+    if (status === "cancelled") {
+      const ids = input.expectedCancelledIds;
+      sent.set([ids === undefined ? "missing" : JSON.stringify(ids)]);
+    }
     sent.set([...sent(), `${target}.${action} ${status ?? ""}`.trim()]);
     if (!status) {
       return undefined;
@@ -171,7 +181,8 @@ function Fixture(props: { surface: string }) {
     }
     setStatus(status);
     return undefined;
-  }) as typeof host.call;
+  }
+  host.call = scriptedCall(replyToHost);
   const noop = () => {};
   const layout = () => layoutOf(windowSize().width);
   return (

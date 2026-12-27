@@ -1,3 +1,4 @@
+import { parseJson } from "@yuki/json";
 import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import {
@@ -38,11 +39,9 @@ test("fences HTML anchor metadata as untrusted data, preserving feedback and the
   expect(result).toContain("untrusted page data");
   expect(result).not.toContain("unused");
   expect(result.split("```").length).toBe(3);
-  expect(
-    JSON.parse(
-      expectPresent(expectPresent(result.split("```json\n")[1]).split("\n")[0]),
-    ),
-  ).toEqual({
+  const fenced = expectPresent(result.split("```json\n")[1]);
+  const annotation = parseJson(expectPresent(fenced.split("\n")[0]));
+  expect(annotation).toEqual({
     title,
     ...anchor,
   });

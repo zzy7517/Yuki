@@ -492,7 +492,7 @@ for (const first of ["result", "hello", "resume"]) {
     await app.press("label:Back to Yuki");
     // The first five sockets time out. The background retry opens a fresh wire.
     if (first === "resume") {
-      await expectPresent(app.clock).runFor(127000);
+      await expectPresent(app.clock).runFor(127_000);
     }
     if (first !== "hello") {
       await app.press("label:Greet");

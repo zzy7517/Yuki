@@ -1,4 +1,6 @@
+import { scriptedCall } from "./scripted-call";
 import type {
+  OperationResults,
   AgentRuntimeInfo,
   AgentView,
   MachineView,
@@ -114,14 +116,19 @@ function Fixture() {
       agents: { version: 1, revisions: {}, sections: { list: agents } },
     },
   }));
-  host.call = async <T,>(target: string, action: string, args?: unknown) => {
+  async function replyToHost(
+    target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<unknown> {
     if (action === "runtimes") {
-      return { runtimes } as T;
+      return { runtimes } satisfies OperationResults["agents"]["runtimes"];
     }
     log.push(`${target}.${action} ${JSON.stringify(args ?? {})}`);
     calls.set([...log]);
-    return { agent: agents.find((each) => each.id === id) } as T;
-  };
+    return { agent: agents.find((each) => each.id === id) };
+  }
+  host.call = scriptedCall(replyToHost);
   const noop = () => {};
   return (
     <Host.Provider value={host}>

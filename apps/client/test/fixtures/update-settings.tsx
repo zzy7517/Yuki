@@ -244,7 +244,7 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
       if (mac === "both" && sockets.length > 1) {
         setTimeout(greet, 2000);
       }
-      if (mac?.startsWith("proof-") && sockets.length > 1) {
+      if (mac.startsWith("proof-") && sockets.length > 1) {
         setTimeout(() => {
           events.message(
             JSON.stringify({

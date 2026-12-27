@@ -27,7 +27,8 @@ function Fixture() {
         <View
           role="button"
           onPress={() => {
-            room.set(200), later();
+            room.set(200);
+            later();
           }}
         >
           <Text>room 200</Text>
@@ -35,7 +36,8 @@ function Fixture() {
         <View
           role="button"
           onPress={() => {
-            room.set(120), later();
+            room.set(120);
+            later();
           }}
         >
           <Text>room 120</Text>
@@ -43,7 +45,8 @@ function Fixture() {
         <View
           role="button"
           onPress={() => {
-            tablet.set(true), later();
+            tablet.set(true);
+            later();
           }}
         >
           <Text>tablet</Text>
@@ -51,7 +54,8 @@ function Fixture() {
         <View
           role="button"
           onPress={() => {
-            height.set(90), later();
+            height.set(90);
+            later();
           }}
         >
           <Text>height 90</Text>

@@ -1,3 +1,4 @@
+import { isStringArray, parseJson } from "@yuki/json";
 import { Button, Palette, Screen } from "../../src/ui";
 import type { AgentView } from "@yuki/client-contracts";
 import { colorScheme, mount, signal, Storage, Text, View } from "nsh";
@@ -6,6 +7,17 @@ import { AgentFace } from "../../src/components/agent-face";
 import { ToastStack } from "../../src/components/toast";
 import { AgentEditor } from "../../src/pages/settings/agents/editor";
 import { createHost, Host } from "../../src/services/host";
+
+function readSeeds(text: string | null): string[] {
+  if (text === null || text === "") {
+    return [];
+  }
+  const seeds = parseJson(text);
+  if (!isStringArray(seeds)) {
+    throw new TypeError("Expected avatar seeds to be strings");
+  }
+  return seeds;
+}
 
 function Fixture(props: {
   seeds: string[];
@@ -123,7 +135,7 @@ void Promise.all([
 ]).then(([seeds, save, phone, runtime]) =>
   mount(() => (
     <Fixture
-      seeds={seeds !== null && seeds !== "" ? JSON.parse(seeds) : []}
+      seeds={readSeeds(seeds)}
       save={save ?? "ok"}
       phone={phone === "1"}
       runtime={runtime ?? "acp.custom"}

@@ -1,3 +1,4 @@
+import { scriptedCall } from "./scripted-call";
 import { Fonts, Palette, Screen, type Layout } from "../../src/ui";
 import type {
   AgentView,
@@ -569,7 +570,11 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
     ): never => {
       throw new WireError("server", message, { code, params });
     };
-    host.call = async <T,>(target: string, action: string, args?: unknown) => {
+    async function replyToHost(
+      target: string,
+      action: string,
+      args?: unknown,
+    ): Promise<unknown> {
       calls.update((log) => [
         ...log,
         `${target}.${action} ${JSON.stringify(args ?? {})}`,
@@ -594,7 +599,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                 },
                 { id: "pi", label: "Pi", status: "missing", models: [] },
               ],
-            } as T;
+            };
           }
           if (input.machineId === "m3") {
             return {
@@ -605,9 +610,14 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                   status: "missing",
                   models: [],
                 },
-                { id: "codex", label: "Codex", status: "missing", models: [] },
+                {
+                  id: "codex",
+                  label: "Codex",
+                  status: "missing",
+                  models: [],
+                },
               ],
-            } as T;
+            };
           }
           return {
             runtimes: [
@@ -631,13 +641,13 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                 models: [],
               },
             ],
-          } as T;
+          };
         }
         return {
           runtimes: [
             { id: "codex", label: "Codex", status: "available", models: [] },
           ],
-        } as T;
+        };
       }
       if (target === "agents" && action === "library") {
         if (
@@ -682,7 +692,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           },
           result:
             input.action === "read" ? { text: "original" } : { skills: [] },
-        } as T;
+        };
       }
       if (target === "places") {
         if (action === "capabilities") {
@@ -693,7 +703,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
             gh: "missing",
             mkdir: true,
             cloneParent: { path: "/home/dev", display: "~" },
-          } as T;
+          };
         }
         if (action === "resolve") {
           return {
@@ -701,19 +711,19 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
             display: String(input.path).replace("/home/dev", "~"),
             exists: true,
             directory: true,
-          } as T;
+          };
         }
         if (action === "list") {
           return listing(
             typeof input.path === "string" && input.path !== ""
               ? input.path.replace(/^~(?=\/|$)/u, "/home/dev")
               : "/home/dev",
-          ) as T;
+          );
         }
-        return {} as T;
+        return {};
       }
       if (target !== "skills") {
-        return {} as T;
+        return {};
       }
       const id = input.id as string;
       const one = (): SkillView => {
@@ -722,10 +732,10 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
         return found ?? refuse("notFound", `no skill of the library is ${id}`);
       };
       /** The skill as the host keeps it now: written to its list, and sent back. */
-      const put = (next: SkillView): T => {
+      const put = (next: SkillView) => {
         skills = skills.map((item) => (item.id === next.id ? next : item));
         draw();
-        return { skill: next } as T;
+        return { skill: next };
       };
       /** Its file is gone with its folder: nothing of it can be read or written. */
       const requireThere = (): SkillView => {
@@ -739,15 +749,15 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           requireThere();
           if (variant === "read-race-fail") {
             if (id === "s-notes") {
-              await new Promise((done) => {
-                setTimeout(done, 150);
+              await new Promise((resolve) => {
+                setTimeout(resolve, 150);
               });
             }
             if (id === "s-deploy") {
               return refuse("unavailable", "Could not read SKILL.md from disk");
             }
           }
-          return { text: files[id] ?? "" } as T;
+          return { text: files[id] ?? "" };
         case "save": {
           requireThere();
           const text = input.text as string;
@@ -817,7 +827,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
               ),
             };
             draw();
-            return { skill: next } as T;
+            return { skill: next };
           }
           return refuse(
             "notFound",
@@ -840,7 +850,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
             );
           }
           // Changed in the library: not replaced without the word that says to.
-          if (!input.replaceEdited && one().edited) {
+          if (input.replaceEdited !== true && one().edited) {
             refuse(
               "edited",
               "the skill was changed in the library since it was added",
@@ -854,7 +864,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
         case "remove":
           skills = skills.filter((item) => item.id !== id);
           draw();
-          return { id } as T;
+          return { id };
         case "add": {
           const add = input as SkillLibraryArgs["add"];
           if (add.source === "folder") {
@@ -912,7 +922,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           } as SkillView["source"]);
           skills = [...skills, made];
           draw();
-          return { skill: made } as T;
+          return { skill: made };
         }
         case "addToProject": {
           const projectId = input.projectId as string;
@@ -990,7 +1000,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                   inLibrary: skills.some((item) => item.name === name),
                 },
               ],
-            } as T;
+            };
           }
           const name = path.split("/").filter(Boolean).pop() ?? "";
           if (name.startsWith("not-a-folder")) {
@@ -1013,7 +1023,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                   ),
                 },
               ],
-            } as T;
+            };
           }
           return {
             from: { kind: "folder", path },
@@ -1025,7 +1035,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                 inLibrary: skills.some((item) => item.name === name),
               },
             ],
-          } as T;
+          };
         }
         case "install": {
           const from = input.from as {
@@ -1070,7 +1080,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
             made.push(newSkill);
           }
           draw();
-          return { skills: made, failed: missed } as T;
+          return { skills: made, failed: missed };
         }
         case "create": {
           const name = String(input.name ?? "");
@@ -1095,7 +1105,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           );
           skills = [...skills, made];
           draw();
-          return { skill: made } as T;
+          return { skill: made };
         }
         case "files":
           one();
@@ -1107,14 +1117,16 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                     { path: "reference/notes.md", size: 24 },
                   ]
                 : [{ path: "SKILL.md", size: 90 }],
-          } as T;
+          };
         case "readFile": {
           one();
           const path = String(input.path ?? "");
           if (id !== "s-notes" || path !== "reference/notes.md") {
-            refuse("notAFile", `${path} is not a file of the skill`, { path });
+            refuse("notAFile", `${path} is not a file of the skill`, {
+              path,
+            });
           }
-          return { path, text: "# Notes\n\n- one\n" } as T;
+          return { path, text: "# Notes\n\n- one\n" };
         }
         case "checkUpdates": {
           for (const item of skills) {
@@ -1126,7 +1138,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
               );
           }
           draw();
-          return { skills } as T;
+          return { skills };
         }
         case "updateAll": {
           const missed: { id: string; why: string }[] = [];
@@ -1153,7 +1165,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
             );
           }
           draw();
-          return { skills, failed: missed } as T;
+          return { skills, failed: missed };
         }
         case "market": {
           const words = String(input.query ?? "").trim();
@@ -1161,7 +1173,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
             return {
               skills: [],
               error: "skills.sh could not be reached",
-            } as T;
+            };
           }
           const listed: SkillMarketView[] = [
             {
@@ -1187,11 +1199,12 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                 ? listed
                 : listed.filter((it) => it.name.includes(words)),
             error: null,
-          } as T;
+          };
         }
       }
-      return {} as T;
-    };
+      return {};
+    }
+    host.call = scriptedCall(replyToHost);
     const layout = (): Layout =>
       windowSize().width < 600
         ? "phone"

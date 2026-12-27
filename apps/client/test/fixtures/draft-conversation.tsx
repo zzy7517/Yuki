@@ -1,3 +1,4 @@
+import { scriptedCall } from "./scripted-call";
 import { Button } from "../../src/ui";
 import type { MessageView } from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
@@ -216,20 +217,29 @@ function Fixture() {
   // The host's reply to a confirmation, held until "Reply" is pressed: as over
   // the wire, the row's own update (now the task's card) comes first.
   let reply: (() => void) | undefined;
-  host.call = async <T,>(target: string, action: string, args?: unknown) => {
+  async function replyToHost(
+    target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<unknown> {
     calls.update((log) => [
       ...log,
       `${target}.${action} ${JSON.stringify(args)}`,
     ]);
     if (action !== "confirmDraft") {
-      return undefined as T;
+      return undefined;
     }
     if (scenario === "yuki://fixture/refused") {
       throw new Error("no such task: base");
     }
     const edits = (args as { edits: { title: string; status: string } }).edits;
     rows.set([
-      { ...sample, kind: "task_card", data: { taskId: "task-7" }, revision: 2 },
+      {
+        ...sample,
+        kind: "task_card",
+        data: { taskId: "task-7" },
+        revision: 2,
+      },
     ]);
     await new Promise<void>((resolve) => {
       reply = resolve;
@@ -242,8 +252,9 @@ function Fixture() {
         status: edits.status,
       },
       message: rows()[0],
-    } as T;
-  };
+    };
+  }
+  host.call = scriptedCall(replyToHost);
   const noop = () => {};
   return (
     <Host.Provider value={host}>

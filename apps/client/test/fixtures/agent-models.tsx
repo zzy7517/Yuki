@@ -1,3 +1,5 @@
+import type { OperationResults } from "@yuki/client-contracts";
+import { scriptedCall } from "./scripted-call";
 import { Palette, Screen } from "../../src/ui";
 import {
   colorScheme,
@@ -56,10 +58,14 @@ function Fixture() {
     status: "available",
     models: [{ id: "gpt", name: "GPT", default: true, efforts: [] }],
   };
-  host.call = async <T,>(target: string, action: string, args?: unknown) => {
+  async function replyToHost(
+    target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<unknown> {
     if (action === "create") {
       saved.set(JSON.stringify(args));
-      return {} as T;
+      return {};
     }
     const { machineId, fresh, runtime, ids } = (args ?? {}) as {
       machineId?: string;
@@ -69,7 +75,10 @@ function Fixture() {
     };
     // Names only: the form asks each runtime on its own after this.
     if (ids === true) {
-      return { runtimes: [], ids: ["claude", "codex"] } as T;
+      return {
+        runtimes: [],
+        ids: ["claude", "codex"],
+      } satisfies OperationResults["agents"]["runtimes"];
     }
     const pack = () => {
       if (machineId === "lab" || variant.includes("empty")) {
@@ -100,27 +109,28 @@ function Fixture() {
     // still asks for the whole machine at once (that call waits for both).
     if (variant.includes("partial")) {
       if (runtime === "codex") {
-        await new Promise((done) => {
-          setTimeout(done, 10_000);
+        await new Promise((resolve) => {
+          setTimeout(resolve, 10_000);
         });
-        return { runtimes: [codex] } as T;
+        return { runtimes: [codex] };
       }
-      await new Promise((done) => {
+      await new Promise((resolve) => {
         setTimeout(
-          done,
+          resolve,
           runtime !== undefined && runtime !== "" ? 200 : 10_000,
         );
       });
-      return oneOf([claude, codex]) as T;
+      return oneOf([claude, codex]);
     }
-    await new Promise((done) => {
-      setTimeout(done, machineId === "lab" ? 1000 : 3000);
+    await new Promise((resolve) => {
+      setTimeout(resolve, machineId === "lab" ? 1000 : 3000);
     });
     if (variant.includes("fail") && machineId !== "lab") {
       throw new Error("Probe failed");
     }
-    return oneOf(pack()) as T;
-  };
+    return oneOf(pack());
+  }
+  host.call = scriptedCall(replyToHost);
   return (
     <Host.Provider value={host}>
       <Screen.Provider value={() => (phone ? "phone" : "desktop")}>

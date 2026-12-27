@@ -292,7 +292,7 @@ test("Orca runtime logos keep their own colours or take the theme ink", () => {
     "acp.kimi",
   ]) {
     const mark = runtimeLogo(id, id);
-    if (!mark || typeof mark === "string") {
+    if (mark === undefined || typeof mark === "string") {
       throw new Error(`Missing asset for ${id}`);
     }
     expect(mark.size.width).toBe(mark.size.height);

@@ -1,3 +1,4 @@
+import { scriptedCall } from "./scripted-call";
 import { type Layout, Button } from "../../src/ui";
 import type {
   ConversationSummary,
@@ -305,9 +306,13 @@ function Fixture() {
   };
   // Inline insert (`conversations.send` with `into`), answered as the host does:
   // writes the user row with `data.into` into the timeline so it renders under the anchor.
-  host.call = async <T,>(_target: string, action: string, args?: unknown) => {
+  async function replyToHost(
+    _target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<unknown> {
     if (action !== "send") {
-      return undefined as T;
+      return undefined;
     }
     const payload = (args ?? {}) as {
       conversationId?: string;
@@ -361,8 +366,9 @@ function Fixture() {
       replies: [],
       joined: mentions,
       nobody: false,
-    } as T;
-  };
+    };
+  }
+  host.call = scriptedCall(replyToHost);
   const layout = (): Layout =>
     windowSize().width < 600
       ? "phone"

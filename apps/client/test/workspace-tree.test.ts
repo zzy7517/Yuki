@@ -505,7 +505,7 @@ test("layers claim each file once, keep unclassified files and honor per-file fo
     "truncated",
   ]);
   const fold = rows.find((row) => row.kind === "diff-fold");
-  if (!fold || fold.kind !== "diff-fold") {
+  if (!fold) {
     throw new Error("missing fold");
   }
   expect(fold.hidden).toBe(6);

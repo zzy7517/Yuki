@@ -185,11 +185,9 @@ test("multi-repository search leaves the actual commit target visible for button
   for (const method of ["button", "enter"]) {
     await app.type(`${panel}label:Commit message`, method);
     expect(app.shows(`${panel}text:Commit all changes in web`)).toBe(true);
-    if (method === "button") {
-      await app.press("id:workspace-commit");
-    } else {
-      await app.keyboard.press("enter");
-    }
+    await (method === "button"
+      ? app.press("id:workspace-commit")
+      : app.keyboard.press("enter"));
     await app.waitUntil(() => !app.shows("id:workspace-commit"));
     expect(app.texts().join(" ")).toContain(
       `taskWorkspace.commit web ${method}`,

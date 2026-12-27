@@ -727,6 +727,33 @@ function Fixture() {
 
   const sync = () => {
     const t101 = makeTask101();
+    const archived = Boolean(t101.archivedAt);
+    const liveTasks: BoardTaskView[] =
+      !archived && related()
+        ? [
+            { ...t101, parentId: "t331" },
+            {
+              ...t101,
+              id: "t331",
+              number: 331,
+              title: "调研",
+              status: "done",
+              runStatus: "completed",
+              projectId: "p2",
+              usage: undefined,
+            },
+            {
+              ...t101,
+              id: "t346",
+              number: 346,
+              title: "切会话",
+              status: "backlog",
+              runStatus: null,
+              originTaskId: "t331",
+              usage: undefined,
+            },
+          ]
+        : [t101];
     const liveList: ConversationSummary[] = [];
     const archivedList: ConversationSummary[] = [];
     const targets: Record<string, { sections: Record<string, unknown> }> = {
@@ -745,44 +772,8 @@ function Fixture() {
       inbox: { sections: { items: [] } },
       tasks: {
         sections: {
-          list:
-            t101.archivedAt !== undefined &&
-            t101.archivedAt !== null &&
-            Boolean(t101.archivedAt)
-              ? []
-              : related()
-                ? ([
-                    { ...t101, parentId: "t331" },
-                    {
-                      ...t101,
-                      id: "t331",
-                      number: 331,
-                      title: "调研",
-                      status: "done",
-                      runStatus: "completed",
-                      projectId: "p2",
-                      usage: undefined,
-                    },
-                    {
-                      ...t101,
-                      id: "t346",
-                      number: 346,
-                      title: "切会话",
-                      status: "backlog",
-                      runStatus: null,
-                      originTaskId: "t331",
-                      usage: undefined,
-                    },
-                  ] as unknown as BoardTaskView[])
-                : [t101 as unknown as BoardTaskView],
-          archived: [
-            ...(t101.archivedAt !== undefined &&
-            t101.archivedAt !== null &&
-            Boolean(t101.archivedAt)
-              ? [t101 as unknown as BoardTaskView]
-              : []),
-            task102Archived as unknown as BoardTaskView,
-          ],
+          list: archived ? [] : liveTasks,
+          archived: archived ? [t101, task102Archived] : [task102Archived],
         },
       },
       "tasks.t101": { sections: { task: t101 } },

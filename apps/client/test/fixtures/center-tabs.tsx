@@ -4,6 +4,7 @@
  * multi-terminal PTY state with live event emission and disconnect/reconnect simulation, and
  * multi-turn temporary sessions (`taskWorkspace.sessionCreate` / `sessionList`).
  */
+import { fixtureList, fixtureRecord } from "../fixture-values";
 import { expectPresent } from "../../../../test/expect-present";
 import {
   workspaceMatches,
@@ -1047,19 +1048,17 @@ function Fixture(props: {
         const session = tempSessions.get(cid);
         if (session) {
           delete session.draft;
-          if (seq1 === 1) {
-            const derived = String(args.text ?? "").trim();
-            if (derived) {
-              session.name = derived;
-              const info = convInfos.get(cid);
-              if (info) {
-                convInfos.set(cid, {
-                  ...info,
-                  name: derived,
-                  nameSource: "derived",
-                });
-              }
-            }
+        }
+        const derived = userMsg.text.trim();
+        if (session && seq1 === 1 && derived !== "") {
+          session.name = derived;
+          const info = convInfos.get(cid);
+          if (info) {
+            convInfos.set(cid, {
+              ...info,
+              name: derived,
+              nameSource: "derived",
+            });
           }
         }
         pushState();
@@ -1399,7 +1398,16 @@ function Fixture(props: {
         return { ...loginDiff, path };
       }
       if (action === "diffBatch") {
-        const rawItems = Array.isArray(args.items) ? args.items : [];
+        const rawItems = fixtureList(args.items).map((value) => {
+          const { path, from } = fixtureRecord(value);
+          if (
+            typeof path !== "string" ||
+            (from !== undefined && typeof from !== "string")
+          ) {
+            throw new TypeError("Invalid diff path");
+          }
+          return { path, from };
+        });
         if (delayedDiffs) {
           for (const item of rawItems) {
             record(`requested:${item.path}`);
@@ -1423,7 +1431,7 @@ function Fixture(props: {
           | { ok: true; diff: WorkspaceDiffView }
           | { ok: false; code: string; message: string }
         > = {};
-        for (const item of rawItems as { path: string; from?: string }[]) {
+        for (const item of rawItems) {
           const key = JSON.stringify([item.path, item.from ?? null]);
           const diff = args.committed
             ? { ...committedLoginDiff, path: item.path }
@@ -1506,7 +1514,7 @@ function Fixture(props: {
           return { ok: false };
         }
         const chunk = String(args.data ?? "");
-        if (chunk === "\x17") {
+        if (chunk === "\u0017") {
           record("Ctrl+W");
         }
         if ((term.output + chunk).endsWith("exit\r")) {

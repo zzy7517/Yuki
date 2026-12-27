@@ -28,8 +28,8 @@ export function layerMachine(variant: string) {
       };
     }
     if (action === "install") {
-      await new Promise((done) => {
-        setTimeout(done, 450);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 450);
       });
       states.set(id, "enabled");
     }

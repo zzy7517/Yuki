@@ -65,14 +65,12 @@ test("openUiFrom extracts streaming and completed render_ui blocks and parses un
   expect(rows[2]?.sign).toBe("+");
   expect(rows[2]?.compare).toBe("const b = 2;");
 
-  const md = openUiToMarkdown(
-    "Test",
-    evaluateOpenUiProgram(
-      parseOpenUiLang(expectPresent(completed).code),
-      YUKI_OPENUI_LIBRARY,
-    ).root,
-    expectPresent(completed).code,
+  const { code } = expectPresent(completed);
+  const { root } = evaluateOpenUiProgram(
+    parseOpenUiLang(code),
+    YUKI_OPENUI_LIBRARY,
   );
+  const md = openUiToMarkdown("Test", root, code);
   expect(md).toContain("# Full Walkthrough");
   expect(md).toContain("hello");
 

@@ -216,13 +216,13 @@ function Fixture() {
         aroundMessageId?: string;
         afterSeq?: number;
       };
-      request.set(
-        aroundMessageId !== undefined && aroundMessageId !== ""
-          ? `Around ${aroundMessageId}`
-          : afterSeq !== undefined && Boolean(afterSeq)
-            ? "After " + afterSeq
-            : "Before " + beforeSeq,
-      );
+      if (aroundMessageId !== undefined && aroundMessageId !== "") {
+        request.set(`Around ${aroundMessageId}`);
+      } else if (afterSeq !== undefined && Boolean(afterSeq)) {
+        request.set(`After ${afterSeq}`);
+      } else {
+        request.set(`Before ${beforeSeq}`);
+      }
       if (
         scenario === "older" &&
         beforeSeq !== undefined &&

@@ -123,8 +123,9 @@ function Fixture() {
   }));
   host.address.set({ origin: "http://example.invalid" });
   const timeline = () =>
-    expectPresent(host.state().targets["conversations.group"]).sections
-      .timeline as TimelineSection;
+    expectPresent(
+      host.section<TimelineSection>("conversations.group", "timeline"),
+    );
   const put = (tl: TimelineSection) => {
     host.state.update((s) => ({
       ...s,
@@ -232,9 +233,7 @@ function Fixture() {
             label="Grow last"
             onPress={() => {
               const current = timeline();
-              const last = expectPresent(
-                current.messages[current.messages.length - 1],
-              );
+              const last = expectPresent(current.messages.at(-1));
               grown++;
               put({
                 ...current,

@@ -30,7 +30,7 @@ test("every key of the client's words has one definition", () => {
 
 test("each message has two non-empty translations with the same placeholders", () => {
   const placeholders = (text: string) =>
-    [...new Set(text.match(/\{\{\w+\}\}/gu))].sort().join(",");
+    [...new Set(text.match(/\{\{\w+\}\}/gu))].toSorted().join(",");
   const mismatches: string[] = [];
   for (const [key, pair] of Object.entries(clientMessages)) {
     const [en, zh] = pair;

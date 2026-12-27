@@ -20,6 +20,10 @@ function Fixture(props: {
   const sent = signal<string[]>([]);
   const created = signal("");
   const opened = signal("");
+  async function openCreated(agent: Parameters<typeof openAgentChat>[1]) {
+    const id = await openAgentChat(host, agent);
+    opened.set(id ?? "");
+  }
   host.state.update((state) => ({
     ...state,
     status: "open",
@@ -74,11 +78,7 @@ function Fixture(props: {
           phone={props.phone}
           initialId={props.initial}
           onClose={noop}
-          onCreated={(agent) =>
-            void openAgentChat(host, agent).then((id) => {
-              opened.set(id ?? "");
-            })
-          }
+          onCreated={(agent) => void openCreated(agent)}
         />
         <NotificationHost />
       </View>

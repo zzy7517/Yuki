@@ -738,6 +738,10 @@ export function sshFakeHost(variant: string): {
         configHosts.find(
           (one) => one.alias.toLowerCase() === input.alias?.toLowerCase(),
         ) ?? edgeConfig;
+      const configuredFiles =
+        entry.identityFile !== undefined && entry.identityFile !== ""
+          ? [entry.identityFile]
+          : [];
       return {
         alias: entry.alias,
         hostname: entry.hostname,
@@ -746,9 +750,7 @@ export function sshFakeHost(variant: string): {
         identityFiles:
           entry.alias === "edge"
             ? ["/home/dev/.ssh/id_edge", "/home/dev/.ssh/id_old"]
-            : entry.identityFile !== undefined && entry.identityFile !== ""
-              ? [entry.identityFile]
-              : [],
+            : configuredFiles,
         proxyCommand: entry.proxyCommand ?? "",
         jumpHost: entry.jumpHost ?? "",
       } satisfies SshConfigHostResolved as T;
@@ -781,8 +783,8 @@ export function sshFakeHost(variant: string): {
       publish();
       // A connection takes a moment, as a real one does: with "connect-slow" in the URL, long
       // enough to be said to be being brought up.
-      await new Promise((done) => {
-        setTimeout(done, variant.includes("connect-slow") ? 1500 : 60);
+      await new Promise((resolve) => {
+        setTimeout(resolve, variant.includes("connect-slow") ? 1500 : 60);
       });
       if (variant.includes("prompt") && input.hostId === "s-box") {
         ask(input.hostId);
@@ -829,8 +831,8 @@ export function sshFakeHost(variant: string): {
       const times = (detailsCount.get(id) ?? 0) + 1;
       detailsCount.set(id, times);
       if (variant.includes("log-slow-first") && id === "s-lab" && times === 1) {
-        await new Promise((done) => {
-          setTimeout(done, 180);
+        await new Promise((resolve) => {
+          setTimeout(resolve, 180);
         });
       }
       if (variant.includes("log-fail-once") && times === 1) {
@@ -884,8 +886,8 @@ export function sshFakeHost(variant: string): {
     if (target === "sshHosts" && action === "test") {
       // A connection takes a moment, as a real one does: the row says it is being tested (with
       // "slow" in the URL, long enough to read).
-      await new Promise((done) => {
-        setTimeout(done, variant.includes("slow") ? 1500 : 60);
+      await new Promise((resolve) => {
+        setTimeout(resolve, variant.includes("slow") ? 1500 : 60);
       });
       const one = expectPresent(
         hosts.find((entry) => entry.id === input.hostId),

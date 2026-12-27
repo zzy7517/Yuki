@@ -1,3 +1,5 @@
+import { fixtureList, fixtureRecord, storedJson } from "./fixture-values";
+import { parseJson } from "@yuki/json";
 import { expectPresent } from "../../../test/expect-present";
 import type { ThemeColors } from "@yuki/client-contracts/themes";
 import { expect, open, test } from "nsh/test";
@@ -188,10 +190,8 @@ test("single-mode themes preserve system preference and export only the availabl
   await app.press("label:Export theme");
   await app.waitFor("text:Export theme");
   const json = app.texts().find((line) => line.includes('"base": "#fffaf3"'));
-  expect(Object.keys(JSON.parse(expectPresent(json)))).toEqual([
-    "name",
-    "light",
-  ]);
+  const exported = fixtureRecord(parseJson(expectPresent(json)));
+  expect(Object.keys(exported)).toEqual(["name", "light"]);
   await app.press("label:Close");
   await app.press("label:Light / Dark");
   await app.waitFor("text:Chosen: system default");
@@ -296,11 +296,11 @@ test("removing a theme of the user's own takes it off the list, with a toast to 
   expect(app.texts()).toContain("Removed theme “Harbor”");
   await app.press("id:toast >> label:Undo");
   await app.waitFor("label:Harbor");
-  expect(
-    JSON.parse(expectPresent(app.storage()[storeKey])).map(
-      (t: { name: string }) => t.name,
-    ),
-  ).toEqual(["Day", "Harbor"]);
+  const restored = fixtureList(storedJson(app, storeKey));
+  expect(restored.map((theme) => fixtureRecord(theme).name)).toEqual([
+    "Day",
+    "Harbor",
+  ]);
 });
 
 test("removing the last local theme restores the two mode previews and undo restores the picker", async () => {
@@ -322,9 +322,11 @@ test("the theme file is shown to copy, and the dialog closes", async () => {
   await app.press("label:Export theme");
   await app.waitFor("text:Export theme");
   const file = app.texts().find((t) => t.includes('"base": "#fdfdfc"'));
-  const exported = JSON.parse(expectPresent(file));
-  expect(exported.name).toBe("Light / Dark");
-  expect(exported.dark.base).toBe("#131416");
+  const exported = parseJson(expectPresent(file));
+  expect(exported).toMatchObject({
+    name: "Light / Dark",
+    dark: { base: "#131416" },
+  });
   // The dialog's own close is the way out.
   await app.press("label:Close");
   expect(app.count("text:Export theme")).toBe(1);

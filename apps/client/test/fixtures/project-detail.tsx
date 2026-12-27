@@ -1,6 +1,9 @@
+import { scriptedCall } from "./scripted-call";
+import { fixtureList, fixtureRecord } from "../fixture-values";
 import { expectPresent } from "../../../../test/expect-present";
 import { layerMachine, layerOps } from "./layerfs-machine";
 import type {
+  TaskResults,
   BoardTaskDetail,
   BoardTaskView,
   ConversationSummary,
@@ -532,11 +535,16 @@ function Fixture(props: {
       ops: state.ops.filter((op) => !op.startsWith("tasks.")),
     }));
   }
-  host.call = async <T,>(target: string, action: string, args?: unknown) => {
+  async function replyToHost(
+    target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<unknown> {
     log(target, action, args);
     const input = (args ?? {}) as Record<string, unknown>;
     if (target === "layerfs") {
-      return (await layer(action, String(input.machineId))) as T;
+      const result = await layer(action, String(input.machineId));
+      return result;
     }
     if (target === "projects" && action === "createEmpty") {
       const created = project("empty", String(input.name), "", {
@@ -544,7 +552,7 @@ function Fixture(props: {
         primaryDirectoryId: null,
       });
       list([...current, created]);
-      return { project: created } as T;
+      return { project: created };
     }
     if (target === "projects" && action === "setDirectoryDefaultBranch") {
       list(
@@ -571,7 +579,7 @@ function Fixture(props: {
       );
       return {
         project: current.find((one) => one.id === input.projectId),
-      } as T;
+      };
     }
     if (target === "projects" && action === "removeDirectory") {
       throw new WireError("server", "directory_in_use", {
@@ -586,7 +594,7 @@ function Fixture(props: {
         : [];
       const ids = [...new Set([...one, ...many])];
       list(current.filter((entry) => !ids.includes(entry.id)));
-      return { deleted: ids } as T;
+      return { deleted: ids };
     }
     if (target === "projects" && action === "update") {
       const id = input.projectId as string;
@@ -620,15 +628,33 @@ function Fixture(props: {
             : entry,
         ),
       );
-      return {} as T;
+      return {};
     }
     if (target === "tasks" && action === "create") {
-      const made = expectPresent((input.tasks as { title: string }[])[0]);
+      const made = fixtureRecord(fixtureList(input.tasks)[0]);
+      if (typeof made.title !== "string") {
+        throw new TypeError("Missing task title");
+      }
+      const projectId =
+        typeof input.projectId === "string" ? input.projectId : null;
       return {
         tasks: [
-          task(9, made.title, (input.projectId as string | null) ?? null),
+          {
+            ...task(9, made.title, projectId),
+            projectId,
+            originConversationId: null,
+            description: "",
+            artifacts: [],
+            workspace: {
+              mode: "local",
+              base: null,
+              path: null,
+              branch: null,
+            },
+            runs: [],
+          },
         ],
-      } as T;
+      } satisfies TaskResults["create"];
     }
     if (target === "skills") {
       const id = input.id as string;
@@ -681,10 +707,11 @@ function Fixture(props: {
         );
       }
       drawSkills();
-      return { skill } as T;
+      return { skill };
     }
-    return {} as T;
-  };
+    return {};
+  }
+  host.call = scriptedCall(replyToHost);
   const layout = () =>
     windowSize().width < 600
       ? "phone"

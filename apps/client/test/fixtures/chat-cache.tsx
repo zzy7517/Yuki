@@ -44,12 +44,9 @@ function message(id: string): MessageView {
 function Fixture() {
   const result = signal("Loading");
   const scenario = UrlScheme.url()?.replace("yuki://cache/", "");
+  const fallback = scenario === "other" ? "device-two" : undefined;
   const token =
-    scenario?.startsWith("paired") === true
-      ? "device-one"
-      : scenario === "other"
-        ? "device-two"
-        : undefined;
+    scenario?.startsWith("paired") === true ? "device-one" : fallback;
   const cache = createChatCache({ origin, token });
   async function start() {
     await cache.load();
@@ -80,11 +77,7 @@ function Fixture() {
       return;
     }
     const chat = cache.read("room");
-    if (
-      cache.read("evicted") ||
-      (chat?.timeline?.held.length !== undefined &&
-        Boolean(chat?.timeline?.held.length))
-    ) {
+    if (cache.read("evicted") || (chat?.timeline?.held.length ?? 0) > 0) {
       throw new Error("stale rows");
     }
     result.set(

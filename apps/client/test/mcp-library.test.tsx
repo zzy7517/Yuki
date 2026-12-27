@@ -1,4 +1,3 @@
-import { control } from "../src/ui";
 import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import {
@@ -218,11 +217,9 @@ test("a saved value is sent as null, never as what was saved, and the JSON leave
   expect(launchOf(back).env).toEqual({ TOKEN: "" });
   expect(launchOf(keeping(back, draft)).env).toEqual({ TOKEN: null });
   const typedJson = text.replace('"TOKEN": ""', '"TOKEN": "typed"');
-  expect(
-    launchOf(
-      keeping(draftOfLaunch(expectPresent(readServers(typedJson)[0])), draft),
-    ).env,
-  ).toEqual({ TOKEN: "typed" });
+  const edited = draftOfLaunch(expectPresent(readServers(typedJson)[0]));
+  const kept = keeping(edited, draft);
+  expect(launchOf(kept).env).toEqual({ TOKEN: "typed" });
   expect(
     JSON.parse(
       jsonOf({ ...opened, name: "notes", env: [], args: '--x "a b"' }),
@@ -273,6 +270,7 @@ test("JSON edits keep catalog fields in the form and update only the first launc
     about: "Local",
   });
   expect(first.env[0]?.saved).toBe(true);
+  const remote = draftOfLaunch(expectPresent(launches[1]));
   const writes = serverWrites(before, [], existing, launches);
   expect(writes).toEqual([
     {
@@ -290,7 +288,7 @@ test("JSON edits keep catalog fields in the form and update only the first launc
     {
       action: "add",
       args: {
-        ...addOf(draftOfLaunch(expectPresent(launches[1]))),
+        ...addOf(remote),
         name: "remote",
       },
     },
@@ -1168,7 +1166,7 @@ test("a configuration file the host could not read to the end is said under the 
     "这些配置文件没读到头，里面的服务器可能没列全：",
   );
   await phone.waitUntil(() => phone.shows("id:mcp-unread-row-codex"));
-  const row = expectPresent(phone.layout("id:mcp-unread-row-codex"));
-  expect(row.x).toBeGreaterThan(0);
-  expect(row.x + row.width).toBeLessThanOrEqual(390);
+  const entry = expectPresent(phone.layout("id:mcp-unread-row-codex"));
+  expect(entry.x).toBeGreaterThan(0);
+  expect(entry.x + entry.width).toBeLessThanOrEqual(390);
 });

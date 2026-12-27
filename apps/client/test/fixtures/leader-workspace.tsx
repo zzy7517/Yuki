@@ -1,3 +1,5 @@
+import { isStringArray } from "@yuki/json";
+import { scriptedCall } from "./scripted-call";
 import { type Layout, Button, Fonts, Palette } from "../../src/ui";
 import { expectPresent } from "../../../../test/expect-present";
 import type {
@@ -17,7 +19,6 @@ import type {
 import { WireError } from "@yuki/client-transport";
 import { palette } from "../../src/components";
 import {
-  type JSX,
   colorScheme,
   mount,
   signal,
@@ -1226,11 +1227,11 @@ function Fixture(props: { skin: PaletteId }) {
     sync();
     return summary(of, members);
   }
-  host.call = async <T,>(
+  async function replyToHost(
     target: string,
     action: string,
     payload?: unknown,
-  ): Promise<T> => {
+  ): Promise<unknown> {
     calls.update((all) => [
       ...all,
       `call:${target}.${action} ${JSON.stringify(payload) ?? ""}`,
@@ -1238,7 +1239,7 @@ function Fixture(props: { skin: PaletteId }) {
     const args = (payload ?? {}) as Record<string, unknown>;
     if (market && target === "marketWatch") {
       if (action === "watch") {
-        return { ok: true } as T;
+        return { ok: true };
       }
       if (action === "quotes") {
         return {
@@ -1253,15 +1254,15 @@ function Fixture(props: { skin: PaletteId }) {
             },
           ],
           updatedAt: now,
-        } as T;
+        };
       }
       if (action === "candles") {
-        return { candles: [] } as T;
+        return { candles: [] };
       }
       throw new Error(`Unexpected market operation ${action}`);
     }
     if (vibeRows && target === "agents" && action === "runtimes") {
-      return answerRuntimes(args) as T;
+      return answerRuntimes(args);
     }
     if (target === "taskWorkspace" && action === "sessionHistory" && history) {
       return {
@@ -1278,7 +1279,7 @@ function Fixture(props: { skin: PaletteId }) {
             updatedAt: now,
           },
         ],
-      } as T;
+      };
     }
     if (target === "taskWorkspace" && panel) {
       const path =
@@ -1304,10 +1305,10 @@ function Fixture(props: { skin: PaletteId }) {
           plus: 1,
           minus: 1,
           truncated: false,
-        } as T;
+        };
       }
       if (action === "tree") {
-        return { files: ["README.md"], truncated: false } as T;
+        return { files: ["README.md"], truncated: false };
       }
       if (action === "diff") {
         return {
@@ -1327,7 +1328,7 @@ function Fixture(props: { skin: PaletteId }) {
               ],
             },
           ],
-        } as T;
+        };
       }
       if (action === "file") {
         return {
@@ -1336,25 +1337,25 @@ function Fixture(props: { skin: PaletteId }) {
           lines: ["Release 1.1"],
           truncated: false,
           edit: { version: "v1", finalNewline: true },
-        } as T;
+        };
       }
     }
     if (target === "projects" && action === "setRuntime") {
-      const project = expectPresent(
+      const candidateProject = expectPresent(
         projects().find((one) => one.id === args.projectId),
       );
       const next = {
-        ...project,
+        ...candidateProject,
         leaderAgentId: String(args.agentId ?? "ada"),
         followsHome: args.agentId === null,
       };
       // The configuration alone changes: no chat is touched, as the host no longer hands a
       // project's chats to the agent it is set to.
       projects.update((all) =>
-        all.map((one) => (one === project ? next : one)),
+        all.map((one) => (one === candidateProject ? next : one)),
       );
       sync();
-      return { project: next } as T;
+      return { project: next };
     }
     if (target === "agents" && action === "create") {
       const made = agent("new-agent", String(args.name), {
@@ -1363,14 +1364,14 @@ function Fixture(props: { skin: PaletteId }) {
       });
       agents.push(made);
       sync();
-      return { agent: made } as T;
+      return { agent: made };
     }
     if (target === "agents" && action === "resolveRuntime") {
       return {
         agent:
           agents.find((one) => one.runtimeOnly && one.model === args.model) ??
           agents.find((one) => one.id === "internal"),
-      } as T;
+      };
     }
     if (target === "conversations" && action === "readMemory") {
       return {
@@ -1378,7 +1379,7 @@ function Fixture(props: { skin: PaletteId }) {
         enabled: true,
         hasMore: false,
         text: `Memory of ${String(args.conversationId)}`,
-      } as T;
+      };
     }
     if (target === "subscription" && quota) {
       if (action === "setMagpie") {
@@ -1400,7 +1401,7 @@ function Fixture(props: { skin: PaletteId }) {
           sync();
         }
       }
-      return quota as T;
+      return quota;
     }
     if (target === "conversations" && action === "openProjectChat") {
       const agentId = String(args.agentId);
@@ -1414,7 +1415,7 @@ function Fixture(props: { skin: PaletteId }) {
           !chat.archived,
       );
       if (there) {
-        return { conversation: there } as T;
+        return { conversation: there };
       }
       const id = `worker-${projectId}-${agentId}`;
       const of = info(
@@ -1439,7 +1440,7 @@ function Fixture(props: { skin: PaletteId }) {
         ]),
       }));
       sync();
-      return { conversation: row } as T;
+      return { conversation: row };
     }
     if (target === "conversations" && action === "create") {
       if (!args.projectId && !args.directoryIds) {
@@ -1468,23 +1469,25 @@ function Fixture(props: { skin: PaletteId }) {
         chats.update((all) => [row, ...all]);
         made.update((all) => ({ ...all, [id]: sections(of, peers, []) }));
         sync();
-        return { conversation: row } as T;
+        return { conversation: row };
+      }
+      const { directoryIds } = args;
+      if (directoryIds !== undefined && !isStringArray(directoryIds)) {
+        throw new TypeError("Expected project directory IDs");
       }
       // "refuse-topic": the project's folders were changed elsewhere since this list was read.
       if (address.includes("refuse-topic")) {
         throw new WireError("server", "not a folder of this project", {
           code: "directory_not_in_project",
           params: {
-            directoryId: String(
-              (args.directoryIds as string[] | undefined)?.[0],
-            ),
+            directoryId: String(directoryIds?.[0]),
           },
         });
       }
       // A host answers `directory_not_in_project` for a folder that is not the project's.
       const known =
         projects().find((one) => one.id === args.projectId)?.directories ?? [];
-      for (const id of (args.directoryIds as string[] | undefined) ?? []) {
+      for (const id of directoryIds ?? []) {
         if (!known.some((one) => one.id === id))
           throw new WireError("server", "not a folder of this project", {
             code: "directory_not_in_project",
@@ -1500,9 +1503,9 @@ function Fixture(props: { skin: PaletteId }) {
           String(args.projectId),
           "New topic",
           false,
-          (args.directoryIds as string[] | undefined) ?? [known[0]?.id],
+          directoryIds ?? [known[0]?.id],
         ),
-      } as T;
+      };
     }
     if (target === "conversations" && action === "update") {
       // This host takes a topic's folders ("keep-folders" in the address: one that does not).
@@ -1541,14 +1544,14 @@ function Fixture(props: { skin: PaletteId }) {
         },
       }));
       sync();
-      return { conversation: next } as T;
+      return { conversation: next };
     }
     if (target === "conversations" && action === "send") {
       const id = String(args.conversationId);
       const current = made()[id];
       if (
-        current?.info.directAgentId !== undefined &&
-        current?.info.directAgentId !== "" &&
+        current.info.directAgentId !== undefined &&
+        current.info.directAgentId !== "" &&
         args.expectedAgentId &&
         current.info.directAgentId !== args.expectedAgentId
       ) {
@@ -1610,7 +1613,7 @@ function Fixture(props: { skin: PaletteId }) {
           conversationId: id,
           data: {},
         },
-      } as T;
+      };
     }
     if (target === "projects" && action === "update") {
       const { projectId: _id, ...rest } = args;
@@ -1620,16 +1623,17 @@ function Fixture(props: { skin: PaletteId }) {
         ),
       );
       sync();
-      return projects().find((one) => one.id === args.projectId) as T;
+      return projects().find((one) => one.id === args.projectId);
     }
     if (target === "conversations" && action === "ensureGlobalLeader") {
-      if (address.includes("passed-over") && !args.agentId) {
+      const hasAgent = typeof args.agentId === "string" && args.agentId !== "";
+      if (address.includes("passed-over") && !hasAgent) {
         throw new WireError("server", "Choose an agent", {
           code: "global_leader_required",
           params: { agentId: "vibe" },
         });
       }
-      if (address.includes("global-home-pick") && !args.agentId) {
+      if (address.includes("global-home-pick") && !hasAgent) {
         throw new WireError("server", "Choose an agent", {
           code: "global_leader_required",
         });
@@ -1653,7 +1657,7 @@ function Fixture(props: { skin: PaletteId }) {
       }));
       globalLeader.set({ conversationId: of.id, agentId: "ada" });
       sync();
-      return { globalLeader: globalLeader() } as T;
+      return { globalLeader: globalLeader() };
     }
     if (
       target === "conversations" &&
@@ -1678,11 +1682,11 @@ function Fixture(props: { skin: PaletteId }) {
       }));
       if (action === "switchProjectAgent") {
         sync();
-        return { conversation: summary(next, members) } as T;
+        return { conversation: summary(next, members) };
       }
       globalLeader.set({ conversationId: id, agentId });
       sync();
-      return { globalLeader: globalLeader() } as T;
+      return { globalLeader: globalLeader() };
     }
     if (target === "conversations" && action === "resetContext") {
       // Without the scope agreed to, the host names what the clear would reach.
@@ -1705,7 +1709,7 @@ function Fixture(props: { skin: PaletteId }) {
           { code: "busy", params: { conversationId: "main-site" } },
         );
       }
-      return { cleared: 2, conversations: ["main-site", "topic-site"] } as T;
+      return { cleared: 2, conversations: ["main-site", "topic-site"] };
     }
     if (target === "collaboration" && action === "cancel") {
       // Only a request that has not ended can be taken back.
@@ -1727,13 +1731,14 @@ function Fixture(props: { skin: PaletteId }) {
         all.map((entry) => (entry.id === one.id ? taken : entry)),
       );
       sync();
-      return { request: taken } as T;
+      return { request: taken };
     }
     if (target === "conversations" && action === "commands") {
-      return { commands: [], status: "ok" } as T;
+      return { commands: [], status: "ok" };
     }
-    return {} as T;
-  };
+    return {};
+  }
+  host.call = scriptedCall(replyToHost);
   const layout = (): Layout =>
     windowSize().width < 600
       ? "phone"

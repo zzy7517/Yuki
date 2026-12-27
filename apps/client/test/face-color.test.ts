@@ -70,12 +70,10 @@ test("a name's colour is set by its seed alone, and is a colour", () => {
 
 test("a name reads on the canvas of either theme", () => {
   for (const seed of seeds) {
-    expect(
-      contrast(expectPresent(faceColor(seed, light)), light),
-    ).toBeGreaterThanOrEqual(4.5);
-    expect(
-      contrast(expectPresent(faceColor(seed, dark)), dark),
-    ).toBeGreaterThanOrEqual(4.5);
+    const onLight = expectPresent(faceColor(seed, light));
+    const onDark = expectPresent(faceColor(seed, dark));
+    expect(contrast(onLight, light)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(onDark, dark)).toBeGreaterThanOrEqual(4.5);
   }
 });
 

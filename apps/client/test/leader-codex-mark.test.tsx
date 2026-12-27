@@ -125,9 +125,7 @@ test("a narrow sidebar hides the Leader caption, and a long model truncates besi
   expect(row.height).toBe(76);
 
   await app.press("label:Narrow sidebar");
-  await app.waitUntil(
-    () => app.shows(`${list}id:global-leader-runtime-mark`) === false,
-  );
+  await app.waitUntil(() => !app.shows(`${list}id:global-leader-runtime-mark`));
   expect(
     app.shows(
       `${

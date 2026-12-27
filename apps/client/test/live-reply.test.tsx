@@ -249,12 +249,14 @@ for (const width of [1440, 390]) {
     expect(app.count("id:process-earlier")).toBe(1);
     expect(app.shows("id:process-earlier >> text:Read config.json")).toBe(true);
     expect(app.shows("id:process-window >> text:Read .env")).toBe(true);
-    const earlier = expectPresent(app.layout("id:process-earlier"));
+    const previousEntry = expectPresent(app.layout("id:process-earlier"));
     expect(app.shows(note)).toBe(false);
     const inserted = expectPresent(app.layout("id:steered-insert"));
     const live = expectPresent(app.layout("id:process-window"));
     const time = expectPresent(app.layout("id:steered-insert-time"));
-    expect(earlier.y + earlier.height + 20).toBeLessThanOrEqual(inserted.y);
+    expect(previousEntry.y + previousEntry.height + 20).toBeLessThanOrEqual(
+      inserted.y,
+    );
     expect(inserted.y + inserted.height + 20).toBeLessThanOrEqual(live.y);
     expect(time.y).toBeGreaterThanOrEqual(inserted.y);
     expect(time.y + time.height).toBeLessThanOrEqual(

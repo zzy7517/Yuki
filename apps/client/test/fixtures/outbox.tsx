@@ -1,3 +1,4 @@
+import { scriptedCall } from "./scripted-call";
 import { type Layout, Button } from "../../src/ui";
 import { expectPresent } from "../../../../test/expect-present";
 import type {
@@ -113,7 +114,7 @@ function Fixture() {
     if (tellClient) {
       status = next;
     }
-    if (!busyOnHost && held.length) {
+    if (!busyOnHost && held.length > 0) {
       messages.push(...held.splice(0));
     }
     publish();
@@ -121,10 +122,14 @@ function Fixture() {
   publish();
   host.address.set({ origin: "http://example.invalid" });
   host.state.update((state) => ({ ...state, status: "open" }));
-  host.call = async <T,>(_target: string, action: string, raw?: unknown) => {
+  async function replyToHost(
+    _target: string,
+    action: string,
+    raw?: unknown,
+  ): Promise<unknown> {
     const args = raw as Record<string, unknown> | undefined;
     if (action !== "send") {
-      return undefined as T;
+      return undefined;
     }
     if (pause) {
       await pause;
@@ -154,8 +159,9 @@ function Fixture() {
     };
     // The answer comes before the row, as it may on the wire.
     setTimeout(publish, 0);
-    return result as T;
-  };
+    return result;
+  }
+  host.call = scriptedCall(replyToHost);
   resumeComposerOutbox(host);
   const layout = (): Layout => (windowSize().width < 600 ? "phone" : "desktop");
   const noop = () => {};

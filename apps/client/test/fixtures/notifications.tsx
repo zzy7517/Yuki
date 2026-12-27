@@ -12,7 +12,7 @@ import {
   NativeDialog,
   space,
 } from "../../src/ui";
-import type { UpgradeStatusView } from "@yuki/client-contracts";
+
 import { palette } from "../../src/components";
 import {
   type ViewedPicture,

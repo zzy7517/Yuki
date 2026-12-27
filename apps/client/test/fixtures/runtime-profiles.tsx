@@ -218,7 +218,7 @@ function Fixture() {
     calls.set([...log]);
     const given = (args ?? {}) as Record<string, unknown>;
     if (target === "agents" && action === "runtimes") {
-      if (given.ids) {
+      if (given.ids === true) {
         return { runtimes: [], ids: runtimes.map((r) => r.id) } as T;
       }
       return {

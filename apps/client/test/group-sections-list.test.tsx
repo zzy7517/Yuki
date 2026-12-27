@@ -1,3 +1,4 @@
+import { storedJson } from "./fixture-values";
 import { opacity } from "../src/ui";
 import { expectPresent } from "../../../test/expect-present";
 import { type App, expect, open, test } from "nsh/test";
@@ -75,7 +76,7 @@ test("the archived fold at the foot, and open by their heading", async () => {
   expect(app.shows("label:Restore chat")).toBe(true);
   expect(top(app, "Archived")).toBeLessThan(top(app, "Gone"));
   // The choice is kept on the device, and comes back.
-  expect(JSON.parse(expectPresent(app.storage()[foldKey]))).toEqual({
+  expect(storedJson(app, foldKey)).toEqual({
     archived: false,
   });
   const again = await sidebar({
@@ -95,7 +96,7 @@ test("folders remember folds, summarize unread and running chats, and reveal a s
   expect(app.shows("text:2 running")).toBe(true);
   expect(app.shows("label:site >> text:4")).toBe(true);
   const key = "yuki.sidebar.folded-projects.v1";
-  expect(JSON.parse(expectPresent(app.storage()[key]))).toEqual(["p-site"]);
+  expect(storedJson(app, key)).toEqual(["p-site"]);
   const again = await open(fixture, {
     platform: "linux",
     locale: "en-US",
@@ -128,10 +129,7 @@ test("drag saves manual order and recent can override it without losing it", asy
   await app.drag("label:api", { y: -300 });
   expect(reads(app, ["api", "Launch", "site", "Sketch", "Docs"])).toBe(true);
   const key = "yuki.sidebar.project-order.v1";
-  expect(JSON.parse(expectPresent(app.storage()[key]))).toEqual([
-    "p-api",
-    "p-site",
-  ]);
+  expect(storedJson(app, key)).toEqual(["p-api", "p-site"]);
   expect(app.storage()["yuki.groups-sort.v1"]).toBe("manual");
   const again = await sidebar(app.storage());
   await again.waitUntil(() => reads(again, ["api", "site"]));
@@ -283,7 +281,7 @@ test("a chat of one and a chat of several read in one list: there is no chat-or-
   expect(app.shows("label:Chats")).toBe(false);
   expect(app.shows("label:Group chats")).toBe(false);
   expect(
-    app.texts().some((text) => /pick members|group chat/iu.test(text ?? "")),
+    app.texts().some((text) => /pick members|group chat/iu.test(text)),
   ).toBe(false);
 });
 

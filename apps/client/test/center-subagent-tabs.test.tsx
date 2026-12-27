@@ -1,3 +1,4 @@
+import { fixtureList } from "./fixture-values";
 import { expectPresent } from "../../../test/expect-present";
 import type { NativeChildStep } from "@yuki/client-contracts";
 import { expect, open, test } from "nsh/test";
@@ -169,12 +170,8 @@ test("projectNativeChildMessages projects rounds and steps into standard read-on
   expect(expectPresent(rows[1]).text).toBe("Found `src/auth.ts`.");
   expect(expectPresent(rows[1]).data.senderName).toBe("Explore");
   expect(Array.isArray(expectPresent(rows[1]).data.process)).toBe(true);
-  expect(Array.isArray(expectPresent(rows[1]).data.activity)).toBe(true);
-  expect(
-    expectPresent(
-      (expectPresent(rows[1]).data.activity as { status: string }[])[0],
-    ).status,
-  ).toBe("running");
+  const activity = fixtureList(expectPresent(rows[1]).data.activity);
+  expect(activity[0]).toMatchObject({ status: "running" });
   expect(expectPresent(rows[2]).data.nativeChildRound).toBe(2);
   expect(expectPresent(rows[3]).text).toBe("Round 2 verified.");
 });

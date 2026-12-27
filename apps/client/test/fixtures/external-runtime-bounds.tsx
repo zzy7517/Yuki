@@ -1,6 +1,8 @@
+import { scriptedCall } from "./scripted-call";
 import { Button } from "../../src/ui";
 import { expectPresent } from "../../../../test/expect-present";
 import type {
+  OperationResults,
   AgentRuntimeInfo,
   AgentView,
   BoardTaskDetail,
@@ -382,33 +384,38 @@ function Fixture() {
       providers: { version: 1, revisions: {}, sections: { config: providers } },
     },
   }));
-  host.call = async <T,>(target: string, action: string, args?: unknown) => {
+  async function replyToHost(
+    target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<unknown> {
     if (target === "agents" && action === "runtimes") {
-      return { runtimes } as T;
+      return { runtimes } satisfies OperationResults["agents"]["runtimes"];
     }
     if (target === "places" && action === "capabilities") {
-      return { git: true, gh: "missing" } as T;
+      return { git: true, gh: "missing" };
     }
     if (target === "places" && action === "resolve") {
       const raw = (args as { raw?: string } | undefined)?.raw ?? "";
-      return { path: raw, display: raw, exists: true, directory: true } as T;
+      return { path: raw, display: raw, exists: true, directory: true };
     }
     if (target === "places" && action === "search") {
-      return { matches: [] } as T;
+      return { matches: [] };
     }
     if (target === "places" && action === "list") {
-      return { path: "/", entries: [], parent: null } as T;
+      return { path: "/", entries: [], parent: null };
     }
     log.push(`${target}.${action} ${JSON.stringify(args ?? {})}`);
     calls.set([...log]);
     if (target === "conversations" && action === "create") {
-      return { conversation: primaryGroup } as T;
+      return { conversation: primaryGroup };
     }
     if (target === "tasks" && action === "create") {
-      return { created: [primaryTask] } as T;
+      return { created: [primaryTask] };
     }
-    return {} as T;
-  };
+    return {};
+  }
+  host.call = scriptedCall(replyToHost);
 
   return (
     <Host.Provider value={host}>

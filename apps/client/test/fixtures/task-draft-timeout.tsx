@@ -233,7 +233,7 @@ function FixtureBody() {
         },
         draftTimeout: {
           ...expectPresent(kept.draftTimeout),
-          ...(change.draftTimeout ?? {}),
+          ...change.draftTimeout,
         },
       };
       Object.assign(kept, next);

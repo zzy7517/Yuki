@@ -23,7 +23,7 @@ async function launch(
     height,
     locale: "en-US",
     platform: options?.platform ?? "web",
-    ...(options?.urlScheme !== undefined && options?.urlScheme !== ""
+    ...(options?.urlScheme !== undefined && options.urlScheme !== ""
       ? { urlScheme: options.urlScheme }
       : {}),
     ...(options?.storage ? { storage: options.storage } : {}),

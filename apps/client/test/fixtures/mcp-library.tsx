@@ -1,3 +1,5 @@
+import { isStringArray } from "@yuki/json";
+import { scriptedCall } from "./scripted-call";
 import { Fonts, Palette, Screen, type Layout } from "../../src/ui";
 import type {
   AgentView,
@@ -472,7 +474,11 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
     const refuse = (code: string, message: string): never => {
       throw new WireError("server", message, { code, params: {} });
     };
-    host.call = async <T,>(target: string, action: string, args?: unknown) => {
+    async function replyToHost(
+      target: string,
+      action: string,
+      args?: unknown,
+    ): Promise<unknown> {
       calls.update((log) => [
         ...log,
         `${target}.${action} ${JSON.stringify(args ?? {})}`,
@@ -497,7 +503,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                 },
                 { id: "pi", label: "Pi", status: "missing", models: [] },
               ],
-            } as T;
+            };
           }
           if (input.machineId === "m3") {
             return {
@@ -508,9 +514,14 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                   status: "missing",
                   models: [],
                 },
-                { id: "codex", label: "Codex", status: "missing", models: [] },
+                {
+                  id: "codex",
+                  label: "Codex",
+                  status: "missing",
+                  models: [],
+                },
               ],
-            } as T;
+            };
           }
           return {
             runtimes: [
@@ -534,7 +545,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                 models: [],
               },
             ],
-          } as T;
+          };
         }
         return {
           runtimes: ["codex", "claude"].map((id) => ({
@@ -543,7 +554,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
             status: "available",
             models: [],
           })),
-        } as T;
+        };
       }
       if (target === "agents" && action === "library") {
         return {
@@ -565,10 +576,10 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
             unread: [],
           },
           result: { servers: [] },
-        } as T;
+        };
       }
       if (target !== "mcp") {
-        return {} as T;
+        return {};
       }
       if (
         variant === "machines-slow" &&
@@ -583,34 +594,44 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
         const found0 = servers.find((item) => item.id === id);
         return found0 ?? refuse("notFound", `no server is ${id}`);
       };
-      const put = (oldId: string, next: McpServerView): T => {
+      const put = (oldId: string, next: McpServerView) => {
         servers = servers.map((item) => (item.id === oldId ? next : item));
         draw();
-        return { server: next } as T;
+        return { server: next };
       };
       switch (action) {
         case "check": {
           if (variant === "fail-check") {
             return refuse("unavailable", "mcp check temporarily unavailable");
           }
-          const ids =
-            (input.ids as string[] | undefined) ??
-            servers
-              .filter((one) => one.enabled && one.origin !== "native")
-              .map((one) => one.id);
-          const asked = ids.map((asked) => {
+          const ids = isStringArray(input.ids)
+            ? input.ids
+            : servers
+                .filter(
+                  (candidate) =>
+                    candidate.enabled && candidate.origin !== "native",
+                )
+                .map((candidate) => candidate.id);
+          const asked: McpServerView[] = [];
+          for (const requestedId of ids) {
             const row = servers.find(
-              (item) => item.id === asked,
-            ) as McpServerView;
-            return row.health === null
-              ? { ...row, health: well((tools[asked] ?? []).length, row.name) }
-              : row;
-          });
+              (candidate) => candidate.id === requestedId,
+            );
+            if (!row) {
+              return refuse("notFound", `no server is ${requestedId}`);
+            }
+            if (row.health === null) {
+              const health = well((tools[requestedId] ?? []).length, row.name);
+              asked.push({ ...row, health });
+            } else {
+              asked.push(row);
+            }
+          }
           servers = servers.map(
             (row) => asked.find((item) => item.id === row.id) ?? row,
           );
           draw();
-          return { servers: asked } as T;
+          return { servers: asked };
         }
         case "tools": {
           const row = one();
@@ -618,10 +639,10 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
             ...tool,
             off: row.disabledTools.includes(tool.name),
           }));
-          return { tools: list0, health: row.health } as T;
+          return { tools: list0, health: row.health };
         }
         case "reconnect":
-          return { health: one().health } as T;
+          return { health: one().health };
         case "update": {
           if (variant === "fail-write") {
             return refuse("unavailable", "the catalog could not be written");
@@ -683,12 +704,12 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           });
           servers = [...servers, made];
           draw();
-          return { server: made } as T;
+          return { server: made };
         }
         case "remove":
           servers = servers.filter((item) => item.id !== id);
           draw();
-          return { id } as T;
+          return { id };
         case "market": {
           const words = String(input.query ?? "");
           return {
@@ -698,7 +719,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                 : featured.filter((one) => one.name.includes(words)),
             error:
               words === "broken" ? "the Registry could not be reached" : null,
-          } as T;
+          };
         }
         case "login": {
           const next = { ...one(), signIn: { state: "waiting" as const } };
@@ -707,7 +728,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           return {
             pendingId: "p1",
             authorizationUrl: "https://example.invalid/oauth",
-          } as T;
+          };
         }
         case "completeLogin": {
           if (input.callback !== "http://127.0.0.1:51515/callback?code=ok") {
@@ -718,8 +739,9 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
         case "logout":
           return put(id, { ...one(), auth: "none", signIn: null });
       }
-      return {} as T;
-    };
+      return {};
+    }
+    host.call = scriptedCall(replyToHost);
     const layout = (): Layout =>
       windowSize().width < 600
         ? "phone"

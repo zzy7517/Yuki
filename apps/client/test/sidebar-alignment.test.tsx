@@ -117,12 +117,9 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   // Expanding again restores the aligned right column.
   await app.press("label:Expand sidebar");
   await app.waitFor("id:sidebar-collapse-icon");
-  expect(
-    Math.abs(
-      rightEdge(expectPresent(app.layout("id:sidebar-collapse-icon"))) -
-        rightGuide,
-    ),
-  ).toBeLessThanOrEqual(1);
+  const restoredIcon = expectPresent(app.layout("id:sidebar-collapse-icon"));
+  const restoredEdge = rightEdge(restoredIcon);
+  expect(Math.abs(restoredEdge - rightGuide)).toBeLessThanOrEqual(1);
 });
 
 test("desktop sidebar keeps trailing controls aligned in zh-CN locale", async () => {

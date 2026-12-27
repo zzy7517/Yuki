@@ -6,6 +6,11 @@ import { showToast } from "../../src/components/toast";
 
 import { uiText } from "../../src/i18n";
 
+async function copyValue() {
+  await Clipboard.writeText("eta-secret-code");
+  showToast({ title: uiText("copied") });
+}
+
 function Fixture() {
   const c = () => palette("light");
   const saving = signal(false);
@@ -32,12 +37,6 @@ function Fixture() {
   function finishRefresh() {
     refreshing.set(false);
     showToast({ title: uiText("refreshList") });
-  }
-
-  function copyValue() {
-    void Clipboard.writeText("eta-secret-code").then(() => {
-      showToast({ title: uiText("copied") });
-    });
   }
 
   return (
@@ -69,7 +68,7 @@ function Fixture() {
             <Button label="Finish refresh" onPress={finishRefresh} />
             <Label>{`refreshes:${refreshCount()}`}</Label>
 
-            <Button label="Copy code" onPress={copyValue} />
+            <Button label="Copy code" onPress={() => void copyValue()} />
           </View>
           <NotificationHost />
         </SafeArea>

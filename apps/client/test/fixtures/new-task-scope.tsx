@@ -149,19 +149,16 @@ function Fixture() {
     ]);
     return undefined as T;
   };
+  const url = UrlScheme.url();
+  const freeChat = url?.includes("free") === true ? "dm" : undefined;
+  const conversation = url?.includes("from-solo") === true ? "solo" : freeChat;
   return (
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
         <Text>{`Calls: ${calls().join(", ")}`}</Text>
         <NewTask
           phone={UrlScheme.url()?.includes("phone") ?? false}
-          conversation={
-            UrlScheme.url()?.includes("from-solo") === true
-              ? "solo"
-              : UrlScheme.url()?.includes("free") === true
-                ? "dm"
-                : undefined
-          }
+          conversation={conversation}
           projectId={
             UrlScheme.url()?.includes("project") === true ? "proj-1" : undefined
           }

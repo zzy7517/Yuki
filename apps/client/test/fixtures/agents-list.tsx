@@ -1,3 +1,4 @@
+import { fixtureCalls } from "./scripted-call";
 import { Screen } from "../../src/ui";
 import { expectPresent } from "../../../../test/expect-present";
 import type {
@@ -156,15 +157,15 @@ function Fixture(props: { phone: boolean }) {
       agents: { version: 1, revisions: {}, sections: { list: agents } },
     },
   }));
-  host.call = async <T,>(target: string, action: string, args?: unknown) => {
-    if (target === "agents" && action === "runtimes") {
-      return { runtimes } as T;
-    }
-    if (target === "agents" && action === "update") {
-      sent.set([...sent(), `agents.update ${JSON.stringify(args)}`]);
-    }
-    return { agent: expectPresent(agents[0]) } as T;
-  };
+  host.call = fixtureCalls({
+    agents: {
+      runtimes: () => ({ runtimes }),
+      update: (args) => {
+        sent.set([...sent(), `agents.update ${JSON.stringify(args)}`]);
+        return { agent: expectPresent(agents[0]) };
+      },
+    },
+  });
   return (
     <Host.Provider value={host}>
       <Screen.Provider value={() => (props.phone ? "phone" : "desktop")}>

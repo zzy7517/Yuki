@@ -1,3 +1,4 @@
+import { scriptedCall } from "./scripted-call";
 import type {
   MemoryCacheEntry,
   MemoryOverviewResult,
@@ -204,10 +205,14 @@ function Fixture(props: { mode: string }) {
     },
   }));
 
-  host.call = async <T,>(target: string, action: string, args?: unknown) => {
+  async function replyToHost(
+    target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<unknown> {
     const a = (args ?? {}) as Record<string, unknown>;
     if (target !== "memory") {
-      return { ok: true, memory } as T;
+      return { ok: true, memory };
     }
     const scope = String(a.scope ?? "personal");
     if (action === "overview") {
@@ -247,7 +252,7 @@ function Fixture(props: { mode: string }) {
         totalNotes: scopes.reduce((sum, s) => sum + s.notesCount, 0),
         totalSessions: 2,
         scopes,
-      } as T;
+      };
     }
     if (action === "readScope") {
       return {
@@ -263,7 +268,7 @@ function Fixture(props: { mode: string }) {
           text: longTerm[scope] ?? "",
           hasMore: false,
         },
-      } as T;
+      };
     }
     if (action === "setNote") {
       const entry = mkNote(
@@ -273,20 +278,22 @@ function Fixture(props: { mode: string }) {
         String(a.value),
       );
       notes = [entry, ...notes];
-      return { entry } as T;
+      return { entry };
     }
     if (action === "removeNote") {
       notes = notes.map((n) =>
         n.id === a.id ? { ...n, status: "invalidated" } : n,
       );
-      return { removed: true } as T;
+      return { removed: true };
     }
     if (action === "restoreNote") {
-      let entry: MemoryCacheEntry | null = null;
-      notes = notes.map((n) =>
-        n.id === a.id ? (entry = { ...n, status: "active" }) : n,
-      );
-      return { restored: entry !== null, entry } as T;
+      const previous = notes.find((note) => note.id === a.id);
+      if (!previous) {
+        return { restored: false, entry: null };
+      }
+      const entry: MemoryCacheEntry = { ...previous, status: "active" };
+      notes = notes.map((note) => (note.id === entry.id ? entry : note));
+      return { restored: true, entry };
     }
     if (action === "readEvents") {
       const all = (sessions[scope] ?? []).flatMap((s) => events[s.id] ?? []);
@@ -304,7 +311,7 @@ function Fixture(props: { mode: string }) {
             limit: 1600,
             hasMore: false,
           })),
-      } as T;
+      };
     }
     if (action === "searchSessions") {
       const q = String(a.query ?? "").toLowerCase();
@@ -320,7 +327,7 @@ function Fixture(props: { mode: string }) {
               snippet: content,
             })),
         ),
-      } as T;
+      };
     }
     const sid = String(a.sessionId ?? "");
     const fromSeq = Number(a.fromSeq ?? 1);
@@ -340,8 +347,9 @@ function Fixture(props: { mode: string }) {
       totalEvents: all.length,
       hasMore,
       nextFromSeq: hasMore ? last + 1 : null,
-    } as T;
-  };
+    };
+  }
+  host.call = scriptedCall(replyToHost);
 
   return (
     <Host.Provider value={host}>

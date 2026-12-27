@@ -522,7 +522,7 @@ function Fixture() {
   function pushTextDeltaInPlace() {
     const key = child1.id;
     const prev = stepsByKey.get(key) ?? [];
-    const last = prev[prev.length - 1];
+    const last = prev.at(-1);
     if (!last || last.kind !== "text") {
       return;
     }

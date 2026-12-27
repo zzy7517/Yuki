@@ -66,10 +66,11 @@ function textDoc(text: string): DocNode {
   };
 }
 
-const wait = (ms: number) =>
-  new Promise((resolve) => {
+const wait = async (ms: number) => {
+  await new Promise<void>((resolve) => {
     setTimeout(resolve, ms);
   });
+};
 
 test("editing composer draft doc triggers 0 recomputations in conversation-state timeline computeds", async () => {
   let conv!: ReturnType<typeof createConversationState>;

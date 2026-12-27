@@ -93,7 +93,7 @@ function Fixture() {
     };
     calls.update((list) => [
       ...list,
-      [`${target}.${action}`, args?.session, args?.messageId, args?.status]
+      [`${target}.${action}`, args.session, args.messageId, args.status]
         .filter(Boolean)
         .join(" "),
     ]);

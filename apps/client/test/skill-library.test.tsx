@@ -1,4 +1,3 @@
-import { control } from "../src/ui";
 import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 

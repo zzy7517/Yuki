@@ -103,10 +103,7 @@ function Fixture() {
     switch (action) {
       case "watch":
         watched.set(args.symbols?.join(",") ?? "");
-        if (
-          args.symbols?.length === undefined ||
-          !Boolean(args.symbols?.length)
-        ) {
+        if ((args.symbols?.length ?? 0) === 0) {
           stops.update((count) => count + 1);
         }
         return { ok: true };

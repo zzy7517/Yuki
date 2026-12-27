@@ -1,3 +1,5 @@
+import type { OperationResults } from "@yuki/client-contracts";
+import { scriptedCall } from "./scripted-call";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { LayerPanel } from "../../src/pages/settings/layerfs-panel";
 import { createHost, Host } from "../../src/services/host";
@@ -54,7 +56,11 @@ function Fixture() {
       },
     },
   }));
-  host.call = async <T,>(target: string, action: string, args?: unknown) => {
+  async function replyToHost(
+    target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<unknown> {
     const given = (args ?? {}) as {
       machineId?: string;
       maxWorkspaces?: number;
@@ -67,8 +73,8 @@ function Fixture() {
     calls.update((all) => [
       ...all,
       `${target}.${action}${
-        id ? " " + id : ""
-      }${given.maxWorkspaces !== undefined ? " " + given.maxWorkspaces : ""}`,
+        id ? ` ${id}` : ""
+      }${given.maxWorkspaces !== undefined ? ` ${given.maxWorkspaces}` : ""}`,
     ]);
     if (action === "setLimit") {
       if (inUseScenario) {
@@ -80,7 +86,7 @@ function Fixture() {
             maxWorkspaces,
             daemonRunning: true,
           },
-        } as T;
+        };
       }
       maxWorkspaces = given.maxWorkspaces ?? maxWorkspaces;
       return {
@@ -91,7 +97,7 @@ function Fixture() {
           maxWorkspaces,
           daemonRunning: false,
         },
-      } as T;
+      };
     }
     if (action === "installChat") {
       if (fail) {
@@ -99,19 +105,23 @@ function Fixture() {
         throw new Error("offline");
       }
       if (url.includes("slow")) {
-        await new Promise<void>((done) => {
-          release = done;
+        await new Promise<void>((resolve) => {
+          release = resolve;
         });
       }
       if (url.includes("recheck")) {
         states.set(id, "automatic");
-        return { kind: "changed" } as T;
+        return {
+          kind: "changed",
+        } satisfies OperationResults["layerfs"]["installChat"];
       }
       if (
         url.includes("need-agent") &&
         (given.agentId === undefined || given.agentId === "")
       ) {
-        return { kind: "agent" } as T;
+        return {
+          kind: "agent",
+        } satisfies OperationResults["layerfs"]["installChat"];
       }
       if (!chatScenario) {
         throw new Error("Installation chat not available");
@@ -121,18 +131,16 @@ function Fixture() {
         kind: "chat",
         conversationId: `chat-${given.machineId}`,
         created: true,
-      } as T;
+      } satisfies OperationResults["layerfs"]["installChat"];
     }
-    if (action === "install" && failures.length) {
-      return failures.shift() as T;
+    if (action === "install" && failures.length > 0) {
+      return failures.shift();
     }
     if (action === "install" || action === "disable") {
       states.set(id, action === "install" ? "enabled" : "disabled");
     }
     if (states.has(id)) {
-      return (
-        action === "guide" ? { status: states.get(id) } : states.get(id)
-      ) as T;
+      return action === "guide" ? { status: states.get(id) } : states.get(id);
     }
     if (action === "guide") {
       if (slotsScenario) {
@@ -153,7 +161,7 @@ function Fixture() {
               daemonRunning: inUseScenario,
             },
           },
-        } as T;
+        };
       }
       reads++;
       const checks = {
@@ -173,23 +181,20 @@ function Fixture() {
         status:
           reads <= 2 ? "needsFuse" : reads === 3 ? "noPackage" : "installable",
         checks,
-      } as T;
+      };
     }
     if (action === "status") {
-      return (
-        askScenario
-          ? id === "blocked"
-            ? "needsFuse"
-            : "noPackage"
-          : id === "local"
-            ? "installable"
-            : id === "blocked"
-              ? "needsFuse"
-              : "disabled"
-      ) as T;
+      if (id === "blocked") {
+        return "needsFuse";
+      }
+      if (askScenario) {
+        return "noPackage";
+      }
+      return id === "local" ? "installable" : "disabled";
     }
-    return (action === "disable" ? "disabled" : "enabled") as T;
-  };
+    return action === "disable" ? "disabled" : "enabled";
+  }
+  host.call = scriptedCall(replyToHost);
   if (guided || slotsScenario) {
     return (
       <Host.Provider value={host}>

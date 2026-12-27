@@ -60,7 +60,7 @@ async function pane(
 
 /** The row's menu, open alone: one open already is dismissed first. */
 async function menu(app: App, name: string) {
-  if (await app.shows("label:Edit…")) {
+  if (app.shows("label:Edit…")) {
     await app.keyboard.press("escape");
   }
   await app.waitUntil(() => !app.shows("label:Edit…"));

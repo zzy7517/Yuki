@@ -26,7 +26,8 @@ test("multi-line Markdown with filenames, code blocks and lists stays on the dir
 
   const plugin = replyFiles(() => () => {});
   let isStreaming = true;
-  const part = expectPresent(plugin.view).shown!({
+  const shown = expectPresent(plugin.view?.shown);
+  const part = shown({
     theme: {} as never,
     parts: {},
     variant: "body",

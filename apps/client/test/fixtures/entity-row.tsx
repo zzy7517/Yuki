@@ -31,10 +31,8 @@ function App() {
                   }}
                 />
               }
-              controlRef={(node) => {
-                if (node) {
-                  refReady.set(true);
-                }
+              controlRef={() => {
+                refReady.set(true);
               }}
               onPress={() => {
                 rowPresses.update((n) => n + 1);

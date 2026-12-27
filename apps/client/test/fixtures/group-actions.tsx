@@ -70,10 +70,7 @@ function Fixture() {
         return {};
       }
       const current = expectPresent(
-        groups().find(
-          (item) =>
-            item.id === (args as { conversationId: string }).conversationId,
-        ),
+        groups().find((item) => item.id === args.conversationId),
       );
       const next = { ...current, name: "Named from the chat" };
       set(groups().map((item) => (item.id === current.id ? next : item)));

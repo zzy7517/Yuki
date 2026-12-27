@@ -69,7 +69,9 @@ function Fixture() {
               </View>
             }
             onChange={({ value }) => {
-              value && channel.set(value);
+              if (typeof value === "string" && value !== "") {
+                channel.set(value);
+              }
             }}
           />
         </View>

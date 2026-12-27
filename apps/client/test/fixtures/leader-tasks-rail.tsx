@@ -615,7 +615,7 @@ function Fixture() {
     );
   }
   if (query.get("draft") === "1") {
-    const template = inboxItems()[0];
+    const template = inboxItems().at(0);
     if (!template) {
       throw new Error("Expected a report row");
     }

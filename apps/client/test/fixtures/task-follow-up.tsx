@@ -120,6 +120,10 @@ function Fixture() {
   const calls = signal<string[]>([]);
   const offline = url.includes("offline");
   const saved = signal(false);
+  async function save() {
+    await cache.flush();
+    saved.set(true);
+  }
   const open = signal(!offline);
   if (offline) {
     void cache.load().then(() => {
@@ -448,11 +452,7 @@ function Fixture() {
               />
               <Button
                 label={saved() ? "Saved" : "Save"}
-                onPress={() =>
-                  void cache.flush().then(() => {
-                    saved.set(true);
-                  })
-                }
+                onPress={() => void save()}
               />
               <Button
                 label="Switch"

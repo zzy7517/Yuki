@@ -1,6 +1,8 @@
+import { scriptedCall } from "./scripted-call";
 import { type Layout, Button, Fonts, Palette, SafeArea } from "../../src/ui";
 import { expectPresent } from "../../../../test/expect-present";
 import type {
+  OperationResults,
   BoardTaskDetail,
   ConversationSummary,
   InboxItemView,
@@ -54,11 +56,15 @@ const details = [
   detail("task-b", 482, "Row B"),
 ];
 
-const inboxRow = (index: number, task: BoardTaskDetail): InboxItemView => ({
+const inboxRow = (
+  index: number,
+  task: BoardTaskDetail,
+  unread: boolean,
+): InboxItemView => ({
   id: task.id,
   taskId: task.id,
   kind: "review",
-  unread: false,
+  unread,
   archived: false,
   snoozeUntil: null,
   held: 0,
@@ -160,8 +166,8 @@ void Promise.all([
       task.executionConversationId =
         task.id === "avatars" ? "execution" : "chat-" + task.id;
     }
-    if (archived[0]) {
-      archived[0].archivedAt = start;
+    for (const entry of archived) {
+      entry.archivedAt = start;
     }
     const paletteId = signal(storedPalette(storedSkin));
     const fonts = signal({ interface: "", mono: "" });
@@ -301,39 +307,58 @@ void Promise.all([
           surfacedAt: start + 10,
         },
       ];
+      function operations(defaults: string[]): string[] {
+        if (layer) {
+          return [
+            "layerfs.status",
+            "layerfs.installChat",
+            "tasks.create",
+            "projects.add",
+            "conversations.send",
+          ];
+        }
+        // A previous host may still advertise the retired list and both scan actions.
+        if (legacyPRs !== null && legacyPRs !== "") {
+          return ["pullRequests.scan", "pullRequests.scanTask"];
+        }
+        if (held.length > 0) {
+          return [
+            "conversations.send",
+            "conversations.rewind",
+            "conversations.editQueuedLock",
+            "conversations.editQueuedUnlock",
+            "conversations.editQueuedSave",
+          ];
+        }
+        if (draftCases) {
+          return [
+            "conversations.send",
+            "conversations.update",
+            "tasks.create",
+            "tasks.confirmDraft",
+            "tasks.discardDraft",
+          ];
+        }
+        return suggestion !== null && suggestion !== ""
+          ? ["conversations.send", "conversations.suggestReply"]
+          : defaults;
+      }
+
+      function inboxItems(): InboxItemView[] {
+        if (transcript !== null && transcript !== "") {
+          return [];
+        }
+        if (draftCases) {
+          return draftInboxItems;
+        }
+        return details.map((task, index) =>
+          inboxRow(index, task, initialUnread && index === 0),
+        );
+      }
       host.state.update((state) => ({
         ...state,
         status: "open",
-        // A previous host may still advertise the retired list and both scan actions.
-        ops: layer
-          ? [
-              "layerfs.status",
-              "layerfs.installChat",
-              "tasks.create",
-              "projects.add",
-              "conversations.send",
-            ]
-          : legacyPRs !== null && legacyPRs !== ""
-            ? ["pullRequests.scan", "pullRequests.scanTask"]
-            : held.length
-              ? [
-                  "conversations.send",
-                  "conversations.rewind",
-                  "conversations.editQueuedLock",
-                  "conversations.editQueuedUnlock",
-                  "conversations.editQueuedSave",
-                ]
-              : draftCases
-                ? [
-                    "conversations.send",
-                    "conversations.update",
-                    "tasks.create",
-                    "tasks.confirmDraft",
-                    "tasks.discardDraft",
-                  ]
-                : suggestion !== null && suggestion !== ""
-                  ? ["conversations.send", "conversations.suggestReply"]
-                  : state.ops,
+        ops: operations(state.ops),
         missing: {
           ...state.missing,
           ...(transcript !== null && transcript !== ""
@@ -539,28 +564,18 @@ void Promise.all([
                 }),
               ]),
           ),
-          inbox: target({
-            items:
-              transcript !== null && transcript !== ""
-                ? []
-                : draftCases
-                  ? draftInboxItems
-                  : details.map((task, index) => ({
-                      ...inboxRow(index, task),
-                      unread: initialUnread && index === 0,
-                    })),
-          }),
+          inbox: target({ items: inboxItems() }),
         },
       }));
       host.address.set({ origin: "http://example.invalid" });
       resumeComposerOutbox(host);
       if (transcript !== null && transcript !== "") {
         let finishUpload: (() => void) | undefined;
-        host.call = async <T,>(
+        const replyToHost = async (
           _target: string,
           action: string,
           args?: unknown,
-        ) => {
+        ): Promise<unknown> => {
           if (layer && _target === "taskWorkspace" && action === "status") {
             return {
               isGit: false,
@@ -570,7 +585,7 @@ void Promise.all([
               plus: 0,
               minus: 0,
               truncated: false,
-            } as T;
+            };
           }
           if (_target === "layerfs") {
             if (action === "installChat") {
@@ -597,9 +612,9 @@ void Promise.all([
                 kind: "chat",
                 created: true,
                 conversationId: "install",
-              } as T;
+              } satisfies OperationResults["layerfs"]["installChat"];
             }
-            return "noPackage" as T;
+            return "noPackage";
           }
           if (action === "ensureGlobalLeader") {
             await Storage.setItem("ensured", "true");
@@ -612,11 +627,11 @@ void Promise.all([
               grantLock.set(resolve);
             });
             grantLock.set(undefined);
-            return { conversationId: "group", locked: true } as T;
+            return { conversationId: "group", locked: true };
           }
           if (action === "editQueuedUnlock") {
             await Storage.setItem("unlocked", JSON.stringify(args));
-            return { conversationId: "group", unlocked: true } as T;
+            return { conversationId: "group", unlocked: true };
           }
           if (_target === "conversations" && action === "attach") {
             const { uploadId, name } = args as {
@@ -639,17 +654,17 @@ void Promise.all([
                 size: 1,
                 contentType: "text/plain",
               },
-            } as T;
+            };
           }
           if (_target === "conversations" && action === "suggestReply") {
             await Storage.setItem("suggestedFor", JSON.stringify(args));
             if (((await Storage.getItem("delaySuggestion")) ?? "") !== "") {
-              await new Promise<void>((done) => {
-                showSuggestion.set(done);
+              await new Promise<void>((resolve) => {
+                showSuggestion.set(resolve);
               });
               showSuggestion.set(undefined);
             }
-            return { text: suggestion } as T;
+            return { text: suggestion };
           }
           if (_target === "conversations" && action === "send") {
             await Storage.setItem("sent", JSON.stringify(args));
@@ -661,7 +676,7 @@ void Promise.all([
               message: { id: clientId, text, data: {} },
               joined: [],
               replies: [],
-            } as T;
+            };
           }
           if (_target === "conversations" && action === "read") {
             await Storage.setItem("readChat", JSON.stringify(args));
@@ -678,8 +693,9 @@ void Promise.all([
             }
             await Storage.setItem("rewind", JSON.stringify(args));
           }
-          return undefined as T;
+          return undefined;
         };
+        host.call = scriptedCall(replyToHost);
       } else {
         answerInbox(host);
       }

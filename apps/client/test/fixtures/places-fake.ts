@@ -1,5 +1,8 @@
+import { isRecord, isStringArray } from "@yuki/json";
+import { scriptedCall } from "./scripted-call";
 import { expectPresent } from "../../../../test/expect-present";
 import type {
+  OperationResults,
   AgentView,
   CloneView,
   ConversationSummary,
@@ -41,7 +44,7 @@ interface Node {
   git?: string[];
 }
 
-const tree: Record<string, Node> = {
+const tree: Partial<Record<string, Node>> = {
   "/": { dirs: ["home", "tmp", "etc"], files: [] },
   [LOCAL]: {
     dirs: ["projects", "work", "plain", "empty", ".config"],
@@ -419,8 +422,24 @@ export function placesFakeHost(variant: string) {
     ]);
   };
   let addCalls = 0;
-  host.call = (async <T>(target: string, action: string, args?: unknown) => {
-    const input = (args ?? {}) as Record<string, string>;
+  async function replyToHost(
+    target: string,
+    action: string,
+    args?: unknown,
+  ): Promise<unknown> {
+    const raw = isRecord(args) ? args : {};
+    const input = {
+      machineId: typeof raw.machineId === "string" ? raw.machineId : undefined,
+      name: typeof raw.name === "string" ? raw.name : undefined,
+      path: typeof raw.path === "string" ? raw.path : undefined,
+      parent: typeof raw.parent === "string" ? raw.parent : undefined,
+      cloneId: typeof raw.cloneId === "string" ? raw.cloneId : undefined,
+      runtime: typeof raw.runtime === "string" ? raw.runtime : undefined,
+      url: typeof raw.url === "string" ? raw.url : undefined,
+      agentIds: isStringArray(raw.agentIds) ? raw.agentIds : undefined,
+      projectId: typeof raw.projectId === "string" ? raw.projectId : undefined,
+      stewardId: typeof raw.stewardId === "string" ? raw.stewardId : undefined,
+    };
     if (target === "places" && action === "capabilities") {
       log(target, action, args);
       return {
@@ -433,15 +452,15 @@ export function placesFakeHost(variant: string) {
           `${homeOf(input.machineId)}/clones`,
           input.machineId,
         ),
-      } satisfies PlaceCapabilities as T;
+      } satisfies PlaceCapabilities;
     }
     if (target === "places" && action === "resolve") {
       log(target, action, args);
       // With "resolve-slow" in the URL, the machine takes a moment to answer, long enough to
       // see that nothing is to be pressed meanwhile.
       if (variant.includes("resolve-slow")) {
-        await new Promise((done) => {
-          setTimeout(done, 400);
+        await new Promise((resolve) => {
+          setTimeout(resolve, 400);
         });
       }
       const path = resolvePath(expectPresent(input.path), input.machineId);
@@ -450,7 +469,7 @@ export function placesFakeHost(variant: string) {
         ...refOf(path, input.machineId),
         exists: node !== undefined,
         directory: node !== undefined,
-      } as T;
+      };
     }
     if (target === "places" && action === "list") {
       log(target, action, args);
@@ -485,16 +504,19 @@ export function placesFakeHost(variant: string) {
           });
         }
       }
-      return listingOf(path, input.machineId) as T;
+      return listingOf(path, input.machineId);
     }
     if (target === "places" && action === "remember") {
       log(target, action, args);
-      return {} as T;
+      return {};
     }
     if (target === "places" && action === "clone") {
       log(target, action, args);
       if (variant.includes("clone-exists")) {
-        throw new WireError("server", "exists", { code: "exists", params: {} });
+        throw new WireError("server", "exists", {
+          code: "exists",
+          params: {},
+        });
       }
       if (variant.includes("clone-auth")) {
         throw new WireError("server", "auth", {
@@ -551,7 +573,7 @@ export function placesFakeHost(variant: string) {
         step({ progress: { phase: "Receiving objects", percent: 100 } }, 800);
         step({ status: "done", progress: null, endedAt: now }, 1200);
       }
-      return { clone } as T;
+      return { clone };
     }
     if (target === "places" && action === "cancelClone") {
       log(target, action, args);
@@ -563,7 +585,7 @@ export function placesFakeHost(variant: string) {
         ),
       );
       publish();
-      return { cancelled: true } as T;
+      return { cancelled: true };
     }
     if (
       target === "agents" &&
@@ -581,7 +603,7 @@ export function placesFakeHost(variant: string) {
       agents.push(made);
       extra.targets.agents = section(agents);
       publish();
-      return { agent: made } as T;
+      return { agent: made };
     }
     if (
       target === "agents" &&
@@ -593,7 +615,10 @@ export function placesFakeHost(variant: string) {
       if (variant.includes("refuse-runtime-unavailable")) {
         throw new WireError("server", "Codex cannot run on m-lab", {
           code: "runtime_not_on_machine",
-          params: { runtime: input.runtime, machineId: input.machineId },
+          params: {
+            runtime: expectPresent(input.runtime),
+            machineId: input.machineId ?? "m-studio",
+          },
         });
       }
       if (variant.includes("refuse-fixed")) {
@@ -609,7 +634,7 @@ export function placesFakeHost(variant: string) {
           {
             code: "unknown_runtime",
             params: {
-              runtime: input.runtime,
+              runtime: expectPresent(input.runtime),
               ...(input.machineId ? { machineId: input.machineId } : {}),
             },
           },
@@ -622,7 +647,7 @@ export function placesFakeHost(variant: string) {
       if (variant.includes("refuse-agent-runtime")) {
         throw new WireError("server", "machine not connected", {
           code: "machine_offline",
-          params: { machineId: input.machineId },
+          params: { machineId: input.machineId ?? "m-studio" },
         });
       }
       // What an SSH machine says of itself: only what it has, by ids of its own.
@@ -647,7 +672,9 @@ export function placesFakeHost(variant: string) {
             : [],
       });
       if (variant.includes("runtimes-none")) {
-        return { runtimes: [] } as T;
+        return {
+          runtimes: [],
+        } satisfies OperationResults["agents"]["runtimes"];
       }
       if (variant.includes("runtimes-odd")) {
         return {
@@ -656,7 +683,7 @@ export function placesFakeHost(variant: string) {
             info("kimi", "Kimi", "available"),
             info("scripted", "Scripted", "available"),
           ],
-        } as T;
+        };
       }
       if (variant.includes("runtimes-claude")) {
         return {
@@ -664,9 +691,9 @@ export function placesFakeHost(variant: string) {
             info("claude", "Claude Code", "available"),
             info("kimi", "Kimi", "available"),
           ],
-        } as T;
+        };
       }
-      return {} as T;
+      return {};
     }
     if (target === "projects" && action === "scanNested") {
       log(target, action, args);
@@ -688,14 +715,16 @@ export function placesFakeHost(variant: string) {
         });
       }
       const path = resolvePath(expectPresent(input.path), input.machineId);
-      await new Promise((done) => {
-        setTimeout(done, variant.includes("scan-slow") ? 1500 : 60);
+      await new Promise((resolve) => {
+        setTimeout(resolve, variant.includes("scan-slow") ? 1500 : 60);
       });
-      return (scans[path] ?? {
-        itself: false,
-        repositories: [],
-        truncated: false,
-      }) as T;
+      return (
+        scans[path] ?? {
+          itself: false,
+          repositories: [],
+          truncated: false,
+        }
+      );
     }
     if (target === "conversations" && action === "create") {
       log(target, action, args);
@@ -746,7 +775,7 @@ export function placesFakeHost(variant: string) {
       };
       conversations.set([...conversations(), made]);
       publishTalks();
-      return { conversation: made } as T;
+      return { conversation: made };
     }
     if (target === "projects" && action === "add") {
       log(target, action, args);
@@ -763,7 +792,7 @@ export function placesFakeHost(variant: string) {
       ) {
         throw new WireError("server", "not_directory", {
           code: "not_directory",
-          params: { path: input.path },
+          params: { path: expectPresent(input.path) },
         });
       }
       const path = resolvePath(expectPresent(input.path), input.machineId);
@@ -789,37 +818,43 @@ export function placesFakeHost(variant: string) {
         projects = [...projects, project];
       }
       publish();
-      return { project, existed } as T;
+      return { project, existed };
     }
     if (target === "projects" && action === "createEmpty") {
       log(target, action, args);
       const path = `${LOCAL}/empty/${input.name}`;
-      const project = { ...projectAt(path), path: "", display: "", git: false };
+      const project = {
+        ...projectAt(path),
+        path: "",
+        display: "",
+        git: false,
+      };
       projects = [...projects, project];
       publish();
-      return { project } as T;
+      return { project };
     }
     if (target === "projects" && action === "createFresh") {
       log(target, action, args);
       if (expectPresent(input.name).includes("/")) {
         throw new WireError("server", "name_invalid", {
           code: "name_invalid",
-          params: { name: input.name },
+          params: { name: expectPresent(input.name) },
         });
       }
       if (variant.includes("create-fail")) {
         throw new WireError("server", "target_not_empty", {
           code: "target_not_empty",
-          params: { name: input.name },
+          params: { name: expectPresent(input.name) },
         });
       }
       const path = `${resolvePath(expectPresent(input.parent), input.machineId)}/${input.name}`;
       const project = projectAt(path, input.machineId);
       projects = [...projects, project];
       publish();
-      return { project, existed: false } as T;
+      return { project, existed: false };
     }
-    return inner<T>(target, action, args);
-  }) as typeof host.call;
+    return inner(target, action, args);
+  }
+  host.call = scriptedCall(replyToHost);
   return { host, calls, clones };
 }

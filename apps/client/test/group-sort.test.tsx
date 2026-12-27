@@ -1,3 +1,5 @@
+import { storedJson } from "./fixture-values";
+import { parseJson } from "@yuki/json";
 import { opacity, space } from "../src/ui";
 import { expectPresent } from "../../../test/expect-present";
 import { type App, expect, open, test } from "nsh/test";
@@ -82,11 +84,8 @@ test("the mode and the arrangement are kept on the device, and come back", async
   await app.drag("label:Launch", { y: 40 });
   const kept = app.storage();
   expect(kept[modeKey]).toBe("manual");
-  expect(JSON.parse(expectPresent(kept[orderKey]))).toEqual([
-    "pricing",
-    "launch",
-    "docs",
-  ]);
+  const order = parseJson(expectPresent(kept[orderKey]));
+  expect(order).toEqual(["pricing", "launch", "docs"]);
 
   // Storage answers after the first frame: the list reads as it was arranged once it has.
   const again = await sidebar(kept);
@@ -115,19 +114,11 @@ test("a group that is away keeps its place in the arrangement", async () => {
   // is first again when it comes back.
   await app.drag("label:Docs", { y: -80 });
   expect(reads(app, ["Docs", "Launch"])).toBe(true);
-  expect(JSON.parse(expectPresent(app.storage()[orderKey]))).toEqual([
-    "pricing",
-    "docs",
-    "launch",
-  ]);
+  expect(storedJson(app, orderKey)).toEqual(["pricing", "docs", "launch"]);
   // Taken back from the toast, it is first again, where the arrangement kept it.
   await app.press("id:toast >> label:Undo");
   await app.waitUntil(() => reads(app, ["Pricing page", "Docs", "Launch"]));
-  expect(JSON.parse(expectPresent(app.storage()[orderKey]))).toEqual([
-    "pricing",
-    "docs",
-    "launch",
-  ]);
+  expect(storedJson(app, orderKey)).toEqual(["pricing", "docs", "launch"]);
 });
 
 test("on a phone the sort control stands at the right of the heading, and opens a sheet", async () => {

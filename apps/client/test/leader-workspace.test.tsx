@@ -1,6 +1,6 @@
 import { sizes, weight } from "../src/ui";
 import { expectPresent } from "../../../test/expect-present";
-import { type App, expect, open, test } from "nsh/test";
+import { type AccessibilityNode, type App, expect, open, test } from "nsh/test";
 
 import { palette } from "../src/components/theme";
 
@@ -52,16 +52,16 @@ const called = (app: App, start: string) =>
 /** Every name the chat's page is announced by (the sidebar's rows left out). */
 function spoken(app: App): string[] {
   const out: string[] = [];
-  const walk = (node: any, inSidebar: boolean) => {
-    const label: string | undefined = node?.label;
-    if (label !== undefined && label !== "" && !inSidebar) {
+  const walk = (node: AccessibilityNode, inSidebar: boolean) => {
+    const { label } = node;
+    if (typeof label === "string" && label !== "" && !inSidebar) {
       out.push(label);
     }
-    for (const child of node?.children ?? []) {
+    for (const child of node.children) {
       walk(child, inSidebar);
     }
   };
-  const root = app.accessibility() as any;
+  const root = app.accessibility();
   for (const node of root?.children ?? []) {
     const sidebar = node.label === "Chats and tasks";
     walk(node, sidebar);
@@ -214,16 +214,16 @@ test("a request being answered is taken back from the project's page, and one th
 
 test("the address project:<id> resolves to the project's historical main chat when it has one, and to nothing when it has none", async () => {
   // The project's old main chat is there to open; nothing is made for the address.
-  const open = await workspace({ conversation: "project:site" });
-  await open.waitFor("text:Looking at it now.");
-  expect(selected(open, `${side}label:Ada`)).toBe(true);
+  const isOpen = await workspace({ conversation: "project:site" });
+  await isOpen.waitFor("text:Looking at it now.");
+  expect(selected(isOpen, `${side}label:Ada`)).toBe(true);
   expect(
-    calls(open).some((call) => call.startsWith("call:conversations.send")),
+    calls(isOpen).some((call) => call.startsWith("call:conversations.send")),
   ).toBe(false);
   expect(
-    calls(open).some((call) => call.startsWith("call:conversations.create")),
+    calls(isOpen).some((call) => call.startsWith("call:conversations.create")),
   ).toBe(false);
-  open.dispose();
+  isOpen.dispose();
 
   // A project that never had a main chat leaves the chat column empty: no page waits for it.
   const empty = await workspace({ conversation: "project:api" });
