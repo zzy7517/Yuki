@@ -108,6 +108,7 @@ import {
 } from "./conversation-panel";
 import { ConversationTimeline } from "./conversation-timeline";
 import type { TaskRoleContext } from "./task-role";
+import type { SubtaskTarget } from "./quick-subtask";
 import { createConversationState } from "./conversation-state";
 import { InsertMessage } from "./insert-message";
 import { type AgentPicker, InviteAgents, StewardMenu } from "./members";
@@ -630,6 +631,23 @@ export function Conversation(props: {
   /** The first question waiting; the first proposal waiting: a card of the first of them takes
    * the window's keys, one card at most. */
   const firstAsk = () => questions().first;
+  const subtask = (): SubtaskTarget | undefined => {
+    if (props.access?.kind !== "task" || !host.can("tasks.createSubtask")) {
+      return undefined;
+    }
+    const agentId = taskContext()?.executorId;
+    if (agentId === undefined || agentId === null) {
+      return undefined;
+    }
+    return {
+      conversationId: props.id,
+      agentId,
+      phone: phone(),
+      // A new user message would count as an answer to a pending task question.
+      canAsk: host.can("conversations.send") && !firstAsk(),
+      onOpen: openTask,
+    };
+  };
   const firstProposal = () => waitingProposals(host, props.id)[0];
   const hasArtifacts = () =>
     !globalHome() && !props.captain && host.can("artifacts.list");
@@ -1613,6 +1631,7 @@ export function Conversation(props: {
                     deferFocus: !!firstAsk() || !!firstProposal(),
                   }}
                   agentPicker={agentPicker()}
+                  subtask={subtask()}
                   modelOverride={
                     props.taskSession?.modelOverride() ??
                     summary()?.modelOverride

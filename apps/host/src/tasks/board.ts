@@ -728,7 +728,7 @@ export class TaskBoard {
       madeBy?: string | undefined;
       /** Host-only installation target. Never read from tasks.create. */
       layerMachineId?: string;
-      /** A Worker proposed a child of its own task. Never set from user-supplied edits. */
+      /** The execution chat delegated work. Never set from user-supplied edits. */
       delegated?: boolean | undefined;
       /** Automated delegation chain depth when created directly by an agent proposal. */
       chainDepth?: number | undefined;
