@@ -5,6 +5,7 @@ import {
   platform,
   signal,
   View,
+  cleanup,
 } from "nsh";
 
 import type { UpgradeStatusView } from "@yuki/client-contracts";
@@ -70,9 +71,12 @@ const CANCELLABLE: readonly string[] = [
 ];
 
 function stepState(
-  status: UpgradeStatusView,
+  status: UpgradeStatusView | undefined,
   index: number,
 ): "done" | "running" | "failed" | "pending" {
+  if (status === undefined) {
+    return "pending";
+  }
   const { state, phase, failedPhase } = status;
   if (state === "done") {
     if (verifiedUpdate(status)) {
@@ -175,38 +179,44 @@ function HostUpgradeOverlay(props: { layout: Layout }): JSX.Element {
     const timer = setInterval(() => {
       clock.set(Date.now());
     }, tickMs);
-    return (): void => {
+    cleanup((): void => {
       clearInterval(timer);
-    };
+    });
   });
   const manual = signal(false);
   effect(() => {
     manual.set(false);
-    if (!needsReload() || deferred()) {
+    const result = outcome();
+    if (result === undefined || !needsReload() || deferred()) {
       return;
     }
-    const result = outcome()!;
     const fallback = (): void => {
       if (outcome() === result) {
         manual.set(true);
       }
     };
-    const timer = setTimeout(() => {
-      if (running() || deferred()) {
+    const reload = async (): Promise<void> => {
+      if (running() || deferred() || outcome() !== result) {
         return;
       }
-      void pageHost.call("reloadAfterUpgrade", result.id).then((accepted) => {
-        if (!accepted) {
+      try {
+        const accepted = await pageHost.call("reloadAfterUpgrade", result.id);
+        if (accepted !== true) {
           fallback();
         }
-      }, fallback);
+      } catch {
+        fallback();
+      }
+    };
+    const timer = setTimeout(() => {
+      void reload();
     }, tickMs);
     // The browser may decline navigation even after accepting the call.
     const timeout = setTimeout(fallback, 5 * tickMs);
-    return (): void => {
+    cleanup((): void => {
       clearTimeout(timer);
       clearTimeout(timeout);
-    };
+    });
   });
 
   const at = (): UpgradeStatusView | undefined => about();
@@ -335,7 +345,7 @@ function HostUpgradeOverlay(props: { layout: Layout }): JSX.Element {
               {(entry) => {
                 const index = STEPS.indexOf(entry());
                 const state = (): "done" | "running" | "failed" | "pending" =>
-                  stepState(at()!, index);
+                  stepState(at(), index);
                 const done = (): boolean => state() === "done";
                 const now = (): boolean => state() === "running";
                 const mark = (): JSX.Element => {
