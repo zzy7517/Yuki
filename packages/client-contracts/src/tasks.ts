@@ -1556,6 +1556,7 @@ export interface TaskDraftEdits extends TaskFields {
 
 export interface TaskResults {
   create: { tasks: BoardTaskDetail[] };
+  createSubtask: { task: BoardTaskDetail };
   update: { task: BoardTaskDetail };
   delete: { taskId: string };
   link: { task: BoardTaskDetail };

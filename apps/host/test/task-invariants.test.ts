@@ -7,6 +7,7 @@ import {
   statusEntry,
   type BoardTaskDetail,
   type InteractionView,
+  type TaskArgs,
   type TaskActivityView,
   type TaskDetailSections,
   type TaskResults,
@@ -15,14 +16,22 @@ import {
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { assert, describe, expect, it, vi } from "vitest";
 import { taskFromDraft } from "../src/tasks/creation";
 import { landingStatus, TaskDrafts } from "../src/tasks/drafts";
 import { TaskGraph, type GraphEdge, type GraphTask } from "../src/tasks/graph";
 import { TaskQuestions } from "../src/tasks/questions";
 import { TaskRunStore } from "../src/tasks/runs";
 import { toolsOf } from "./tools";
-import { CLAUDE, World, registryOf, runtimeOf, section, until } from "./world";
+import {
+  CLAUDE,
+  World,
+  gated,
+  registryOf,
+  runtimeOf,
+  section,
+  until,
+} from "./world";
 
 function initGitRepo(dir: string): void {
   mkdirSync(dir, { recursive: true });
@@ -263,6 +272,130 @@ describe("TaskGraph invariants (V-51, V-58)", () => {
         { taskId: "gp", dependsOnId: "gc", requireDone: false },
       ]).checkParent("c", "p"),
     ).toThrow(/cannot be a subtask of .*: that would close a cycle/);
+  });
+});
+
+async function prepareSubtask(world: World): Promise<{
+  parent: BoardTaskDetail;
+  request: TaskArgs["createSubtask"];
+}> {
+  const { project } = await world.project();
+  const worker = await world.agent("Worker");
+  const {
+    tasks: [parent],
+  } = await world.call<TaskResults["create"]>("tasks", "create", {
+    projectId: project.id,
+    tasks: [
+      { title: "Deploy", assignee: worker.id, modelOverride: "claude:test" },
+    ],
+  });
+  assert.isDefined(parent);
+  assert.isDefined(parent.executionConversationId);
+  return {
+    parent,
+    request: {
+      conversationId: parent.executionConversationId,
+      expectedAgentId: worker.id,
+      description: "  Check staging\nKeep the database intact.  ",
+      clientMutationId: "quick-deploy",
+    },
+  };
+}
+
+describe("quick subtasks from an execution chat", () => {
+  it("creates one user-owned child on retry and keeps the parent writable", async () => {
+    const worker = gated();
+    const world = await World.start({
+      runtimes: registryOf(runtimeOf("claude", worker.turn)),
+    });
+    try {
+      const { parent, request } = await prepareSubtask(world);
+      await world.follow(`tasks.${parent.id}`);
+      const original = await waitRun(world, parent.id, "running");
+      const create = async (): Promise<TaskResults["createSubtask"]> =>
+        world.call("tasks", "createSubtask", request);
+      const [{ task }, concurrent] = await Promise.all([create(), create()]);
+      expect(concurrent.task.id).toBe(task.id);
+      const replay = await create();
+      expect(replay.task.id).toBe(task.id);
+      expect(task).toMatchObject({
+        parentId: parent.id,
+        createdBy: { kind: "user" },
+        assigneeAgentId: request.expectedAgentId,
+        modelOverride: "claude:test",
+        title: "Check staging",
+        description: request.description.trim(),
+        projectId: parent.projectId,
+        directoryIds: parent.directoryIds,
+        workspaceMode: parent.workspaceMode,
+      });
+      const board = world.host.product.tasks.board;
+      expect(board.detail(parent.id)).toMatchObject({
+        status: "in_progress",
+        runsWithChildren: true,
+        executionConversationId: parent.executionConversationId,
+        children: [{ taskId: task.id }],
+      });
+      expect(board.isPlan(parent.id)).toBe(false);
+      expect(
+        board.activity(parent.id).filter((entry) => entry.kind === "comment"),
+      ).toHaveLength(0);
+      worker.release();
+      await world.follow(`tasks.${task.id}`);
+      const childRun = await waitRun(world, task.id, "completed");
+      const finished = await waitRun(world, parent.id, "completed");
+      expect(finished.id).toBe(original.id);
+      expect(childRun.sessionId).not.toBe(finished.sessionId);
+      await world.sendTask(parent.id, { text: "Continue the deployment" });
+      const followUp = await waitRun(world, parent.id, "completed", 1);
+      expect(followUp.sessionId).toBe(finished.sessionId);
+    } finally {
+      worker.release();
+      await world.stop();
+    }
+  });
+
+  it("rejects an empty request, stale executor or closed parent without changing the task", async () => {
+    const probing = latch();
+    const finish = latch();
+    let delay = false;
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+      taskRuns: false,
+      isRepository: async () => {
+        if (delay) {
+          probing.open();
+          await finish.wait;
+        }
+        return false;
+      },
+    });
+    try {
+      const { parent, request } = await prepareSubtask(world);
+      await expect(
+        world.call("tasks", "createSubtask", { ...request, description: "  " }),
+      ).rejects.toThrow(/description/iu);
+      await expect(
+        world.call("tasks", "createSubtask", {
+          ...request,
+          expectedAgentId: "other",
+        }),
+      ).rejects.toThrow(/executor changed/iu);
+      delay = true;
+      const creating = world.call("tasks", "createSubtask", request);
+      await probing.wait;
+      world.host.product.tasks.board.update(
+        parent.id,
+        { status: "cancelled" },
+        { kind: "user", agentId: null },
+      );
+      finish.open();
+      await expect(creating).rejects.toThrow(/unavailable/iu);
+      expect(world.host.product.tasks.board.list()).toHaveLength(1);
+    } finally {
+      finish.open();
+      await world.stop();
+    }
   });
 });
 

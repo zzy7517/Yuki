@@ -358,6 +358,7 @@ function Fixture(props: {
     scenario === "cancelled";
   if (scenario === "cancelled") task.status = "cancelled";
   const group = scenario.startsWith("group");
+  const subtasks = scenario.includes("subtask");
   const chat = group || scenario === "home" || scenario === "old";
   const modern =
     chat ||
@@ -442,6 +443,7 @@ function Fixture(props: {
     ...state,
     status: "open",
     ops: [
+      ...(subtasks ? ["tasks.createSubtask", "conversations.send"] : []),
       ...(scenario === "status-only"
         ? ["taskWorkspace.status"]
         : ["taskWorkspace.diff"]),
@@ -548,6 +550,9 @@ function Fixture(props: {
         version: 1,
         revisions: {},
         sections: {
+          ...(subtasks
+            ? { settings: { createTasksDirectly: scenario === "subtask-auto" } }
+            : {}),
           list:
             scenario === "pictures"
               ? [task, { ...task, id: "t3", number: 3 }]
@@ -579,6 +584,9 @@ function Fixture(props: {
         version: 1,
         revisions: {},
         sections: {
+          ...(scenario === "subtask-auto"
+            ? { usage: { requests: 1, total: 5500, cost: null } }
+            : {}),
           members: [
             ...(group
               ? [
@@ -635,6 +643,37 @@ function Fixture(props: {
       `${target}.${action} ${[scope.directoryId, call.path ?? call.message ?? ""].filter((part) => part !== undefined && part !== "").join(" ")}`.trim(),
     ]);
     if (target === "tasks" && action === "skipBugReview") return { task };
+    if (subtasks && (action === "send" || action === "createSubtask")) {
+      sent.set([...sent(), JSON.stringify(args)]);
+      if (
+        scenario === "subtask-retry" &&
+        sent().filter((s) => s === "tasks.createSubtask").length === 1
+      ) {
+        // The parent refresh can arrive even when the response to the call is lost.
+        host.state.update((state) => ({
+          ...state,
+          targets: {
+            ...state.targets,
+            "tasks.t2": {
+              version: 2,
+              revisions: {},
+              sections: {
+                task: {
+                  ...task,
+                  runsWithChildren: true,
+                  children: [{ taskId: "t3" }],
+                },
+                activity: [],
+              },
+            },
+          },
+        }));
+        throw new Error("Connection lost");
+      }
+      return action === "createSubtask"
+        ? { task: { ...task, number: 3 } }
+        : { message: { id: "sent" }, nobody: false };
+    }
     if (
       target === "conversations" &&
       action === "history" &&

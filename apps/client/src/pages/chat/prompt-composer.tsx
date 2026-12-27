@@ -1,6 +1,6 @@
 import type { GenerationRate } from "@yuki/client-contracts";
 import { MAX_ATTACHMENTS } from "@yuki/client-contracts";
-import { View } from "nsh";
+import { signal, View } from "nsh";
 import { colors, Label, row } from "../../components";
 import { hint } from "../../ui/tooltip";
 import type { EditorHandle } from "../../components/editor/editor";
@@ -13,6 +13,7 @@ import {
   ComposerUsageCard,
 } from "./composer-session-details";
 import type { SessionPillKind, SessionDetails } from "./session-details";
+import { QuickSubtask, type SubtaskTarget } from "./quick-subtask";
 
 /** Individual files keep their retry and remove controls in the editor. */
 export function AttachmentSummary(props: {
@@ -46,6 +47,7 @@ export function AttachmentSummary(props: {
 
 /** Secondary telemetry and controls for the current session. */
 export function ComposerStatusBar(props: {
+  subtask?: SubtaskTarget | undefined;
   details: SessionDetails;
   editor?: EditorHandle;
   rateSessionId?: string | undefined;
@@ -56,6 +58,7 @@ export function ComposerStatusBar(props: {
   const details = props.details;
   const host = useHost();
   const c = colors();
+  const actionWidth = signal(0);
   // Avoid issuing a second `sessions.resync` when rate and context share the same session.
   followSession(() =>
     props.rateSessionId && props.rateSessionId !== details.session()
@@ -80,6 +83,7 @@ export function ComposerStatusBar(props: {
   };
 
   const visible = () =>
+    props.subtask !== undefined ||
     validRate() ||
     details.available("usage") ||
     details.available("steps") ||
@@ -96,75 +100,96 @@ export function ComposerStatusBar(props: {
         accessibilityLabel={uiText("composerStatusBarLabel")}
         style={{
           ...row,
-          justifyContent: "center",
-          flexWrap: "wrap",
-          gap: space[4],
           paddingTop: space[2],
           paddingHorizontal: space[8],
           minWidth: 0,
         }}
       >
-        <If when={validRate()}>
-          {(current) => {
-            const estimate = () => current().basis === "estimate";
-            const value = () => Math.max(1, Math.round(current().tokensPerSec));
-            return (
-              <View
-                testID="composer-metric-rate"
-                role="text"
-                accessible
-                accessibilityLabel={uiText(
-                  estimate() ? "memberRateAbout" : "memberRate",
-                  { rate: String(value()) },
-                )}
-                tooltip={hint(
-                  uiText(
-                    estimate() ? "memberRateEstimate" : "memberRateMeasured",
-                  ),
-                  c,
-                )}
-                style={{ ...row, gap: space[4], flexShrink: 0 }}
-              >
-                <View
-                  accessibilityElementsHidden
-                  style={{ ...row, flexShrink: 0 }}
-                >
-                  <If when={estimate()}>
-                    <Label variant="caption" tone="muted" mono>
-                      ≈
-                    </Label>
-                  </If>
-                  <If when={rateBefore}>
-                    <Label variant="caption" tone="muted" mono>
-                      {rateBefore}
-                    </Label>
-                  </If>
-                  <RollingNumber
-                    value={value()}
-                    variant="caption"
-                    tone="muted"
-                  />
-                  <Label variant="caption" tone="muted" mono>
-                    {rateAfter}
-                  </Label>
-                </View>
-              </View>
-            );
+        <View
+          style={{
+            ...row,
+            flex: 1,
+            minWidth: 0,
+            flexWrap: "wrap",
+            justifyContent: "center",
+            gap: space[4],
+            marginLeft: props.subtask && !props.narrow ? actionWidth() : 0,
           }}
-        </If>
-        <If when={details.available("usage")}>
-          <ComposerUsageCard
+        >
+          <If when={validRate()}>
+            {(current) => {
+              const estimate = (): boolean => current().basis === "estimate";
+              const value = (): number =>
+                Math.max(1, Math.round(current().tokensPerSec));
+              return (
+                <View
+                  testID="composer-metric-rate"
+                  role="text"
+                  accessible
+                  accessibilityLabel={uiText(
+                    estimate() ? "memberRateAbout" : "memberRate",
+                    { rate: String(value()) },
+                  )}
+                  tooltip={hint(
+                    uiText(
+                      estimate() ? "memberRateEstimate" : "memberRateMeasured",
+                    ),
+                    c,
+                  )}
+                  style={{ ...row, gap: space[4], flexShrink: 0 }}
+                >
+                  <View
+                    accessibilityElementsHidden
+                    style={{ ...row, flexShrink: 0 }}
+                  >
+                    <If when={estimate()}>
+                      <Label variant="caption" tone="muted" mono>
+                        ≈
+                      </Label>
+                    </If>
+                    <If when={rateBefore}>
+                      <Label variant="caption" tone="muted" mono>
+                        {rateBefore}
+                      </Label>
+                    </If>
+                    <RollingNumber
+                      value={value()}
+                      variant="caption"
+                      tone="muted"
+                    />
+                    <Label variant="caption" tone="muted" mono>
+                      {rateAfter}
+                    </Label>
+                  </View>
+                </View>
+              );
+            }}
+          </If>
+          <If when={details.available("usage")}>
+            <ComposerUsageCard
+              details={details}
+              editor={props.editor}
+              narrow={props.narrow}
+            />
+          </If>
+          <ComposerSessionPills
             details={details}
-            editor={props.editor}
+            active={props.expandedDetail}
             narrow={props.narrow}
+            onToggle={props.onToggleDetail}
           />
+        </View>
+        <If when={props.subtask}>
+          {(target) => (
+            <View
+              onLayout={(event) => {
+                actionWidth.set(event.bounds.size.width);
+              }}
+            >
+              <QuickSubtask target={target()} />
+            </View>
+          )}
         </If>
-        <ComposerSessionPills
-          details={details}
-          active={props.expandedDetail}
-          narrow={props.narrow}
-          onToggle={props.onToggleDetail}
-        />
       </View>
     </If>
   );

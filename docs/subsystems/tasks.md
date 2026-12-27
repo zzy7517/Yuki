@@ -196,6 +196,15 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 这些命令现在就能跑。没有单独的任务端到端发布流水线。
 
+## 从任务聊天新建子任务
+
+主机声明 `tasks.createSubtask` 时，可写任务的[输入框下方](../../apps/client/src/pages/chat/prompt-composer.tsx)右侧显示「新建子任务」。[需求框](../../apps/client/src/pages/chat/quick-subtask.tsx)独立于聊天草稿，只填写需求。两种方式都保留父任务的执行能力。
+
+- **让智能体创建**通过 `conversations.send` 把需求交给当前执行者，要求它结合上下文，只调用一次 [`create_subtask`](../../apps/host/src/tasks/tools.ts)。关闭「直接创建任务」设置时，按钮显示「让智能体拟稿」，沿用原有的草稿确认与超时规则。发送回执只表示请求已发送。缺少发送能力或任务正在等用户回答时隐藏此选项，避免新消息被当成答案。
+- **直接创建**由[主机](../../apps/host/src/tasks/task-wire.ts)从执行会话确定父任务，以用户身份创建一个子任务。首行用作标题，超过 64 个字符时缩略，完整需求保留在描述中。子任务沿用父任务的项目、机器、目录、执行者和临时模型。检查工作目录后再次核对父任务与执行者。同一次请求重试时复用 `clientMutationId`。原有看板批量创建的父任务汇总规则不变。
+
+验证见[客户端交互测试](../../apps/client/test/quick-subtask.test.tsx)和[主机任务测试](../../apps/host/test/task-invariants.test.ts)。
+
 ## 任务聊天换执行者
 
 任务聊天复用单聊输入框里的智能体菜单。已取消的任务没有输入框，可在顶部先选好执行者再恢复。旧主机没有 `conversations.switchTaskAgent` 时隐藏入口。只能选项目所在机器上的普通智能体。归档任务、汇总子任务的计划、仍有运行或待处理输入和提问的任务不允许交接。
