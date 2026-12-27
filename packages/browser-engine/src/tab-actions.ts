@@ -247,6 +247,15 @@ export class TabActions {
           modifiers,
         });
       }
+      // Input acknowledgements and navigation history can arrive before the
+      // renderer's console events. Round-trip through Runtime once per click.
+      try {
+        await this.#access.session.send("Runtime.getIsolateId", undefined, {
+          timeoutMs: 1000,
+        });
+      } catch {
+        // Navigation can replace the renderer. Never replay a dispatched click.
+      }
       await this.#access.refreshPageMeta();
       return { ok: true as const };
     });

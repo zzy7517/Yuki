@@ -41,9 +41,10 @@ export function registerTasks(
     if (reviews.has(id)) {
       return;
     }
-    const chat = runtime.records.reviews.row(id)?.conversation_id;
-    if (chat !== undefined && chat !== null && chat !== "") {
-      reviews.set(id, services.showChat(chat));
+    const review = runtime.records.reviews.row(id);
+    // A real subtask registers its own chat. Register separately only for legacy reviews.
+    if (review?.review_task_id === null && review.conversation_id !== null) {
+      reviews.set(id, services.showChat(review.conversation_id));
     }
   };
   const show = (id: string, mode: "new" | "restore"): void => {
@@ -51,6 +52,10 @@ export function registerTasks(
       return;
     }
     const chatId = runtime.records.chats.ensure(id, mode);
+    const parentId = runtime.records.reviews.parentOf(id);
+    if (parentId !== undefined && chatId !== undefined) {
+      runtime.records.reviews.setConversation(parentId, chatId);
+    }
     showReview(id);
     const closeChat =
       chatId !== undefined && chatId !== ""

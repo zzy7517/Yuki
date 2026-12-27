@@ -92,7 +92,9 @@ export class SessionToolServers {
       record.conversationId !== null &&
       record.taskId !== null &&
       !!this.store.value(
-        "SELECT 1 FROM conversation WHERE id=? AND bug_review_task_id IS NOT NULL",
+        `SELECT 1 FROM conversation c
+          LEFT JOIN task_bug_review b ON b.review_task_id = c.task_id
+         WHERE c.id = ? AND (c.bug_review_task_id IS NOT NULL OR b.task_id IS NOT NULL)`,
         record.conversationId,
       )
     );

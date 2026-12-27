@@ -41,11 +41,11 @@ test("packages the native layout and pins the exact archive for offline and HTTP
     }
     const meta = {
       files,
-      version: "2.0.0",
+      version: "2.0.1",
       platform,
       profile: "release",
       source: {
-        head: "1a8d46c24de70d217fa95e510c85beb2575ecfc6",
+        head: "55f2f59f06e53a1b86b1828aaf352ad904d6f15e",
         dirty: false,
       },
     };
@@ -84,6 +84,17 @@ test("packages the native layout and pins the exact archive for offline and HTTP
     await writeFile(join(out, previous), "changed");
     await assert.rejects(catalog([out]), /Invalid release package/u);
     if (process.platform === "linux") {
+      for (const mismatch of [
+        { version: "2.0.0" },
+        { source: { ...meta.source, head: "0".repeat(40) } },
+      ]) {
+        await writeFile(
+          join(bundle, "bundle.json"),
+          JSON.stringify({ ...meta, ...mismatch }),
+        );
+        await assert.rejects(pack(source, out), /matching LayerFS/u);
+      }
+      await writeFile(join(bundle, "bundle.json"), JSON.stringify(meta));
       await rm(join(bundle, "sandbox-image.tar"));
       await assert.rejects(pack(source, out));
     }
@@ -99,18 +110,18 @@ test("stages native locked builds and seals Linux including corresponding source
   const mac = buildSteps("darwin", "/src");
   assert.equal(mac.length, 1);
   assert.ok(mac[0].includes("--locked"));
-  const linux = buildSteps("linux", "/src", id, id);
+  const sandbox = `sha256:${"2".repeat(64)}`;
+  const linux = buildSteps("linux", "/src", id, sandbox);
+  for (const [cargo] of [mac, linux]) {
+    assert.equal(cargo[cargo.indexOf("--features") + 1], "layerfs-cli/tls");
+  }
   assert.deepEqual(
     linux.slice(1).map((step) => step[2]),
-    [
-      "register",
-      "prepare",
-      "daemon",
-      "worker",
-      "helper",
-      "runtime",
-      "seal",
-      "sources",
-    ],
+    ["fetch", "daemon", "worker", "helper", "runtime", "seal", "sources"],
   );
+  for (const step of linux.slice(1)) {
+    assert.equal(step[1], "tools/linux_bundle.py");
+    assert.equal(step[step.indexOf("--build-image") + 1], id);
+    assert.equal(step[step.indexOf("--sandbox-image") + 1], sandbox);
+  }
 });

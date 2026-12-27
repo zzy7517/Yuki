@@ -126,7 +126,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 071  | 2026-12-27 | [项目检出不可用时误判工作树已合入](071-worktree-compared-to-itself.md)                                                | 本地排查          |
 | 072  | 2026-12-27 | [同一会话在重连时重复同步](072-duplicate-session-resync.md)                                                           | 本地排查          |
 | 073  | 2026-12-27 | [回退到调用处后，后台刷新把光标移回旧位置](073-refresh-reset-code-position.md)                                        | 开发验证          |
-| 074  | 2026-12-27 | [技能复制回退误写用户目录](074-skill-copy-conflict.md)                                                                | 本地排查          |
+| 074  | 2026-12-27 | [点击结果遗漏了页面同步输出的控制台错误](074-click-missed-console-error.md)                                           | PR #425           |
 | 075  | 2026-12-27 | [切换配置目录后 MCP 误认同名条目](075-mcp-config-ownership.md)                                                        | 本地排查          |
 | 076  | 2026-12-27 | [工作区差异转义后超出远端帧上限](076-workspace-diff-frame.md)                                                         | 本地排查          |
 | 077  | 2026-12-27 | [任务汇报回滚后客户端仍收到审核通知](077-task-report-before-commit.md)                                                | 本地排查          |
@@ -155,3 +155,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 100  | 2026-12-27 | [本地中继重连时重复监听，停止早于端口释放](100-local-relay-stop.md)                                                   | PR #424           |
 | 101  | 2026-12-28 | [打开应用时更改外观会被旧的存储值覆盖](101-appearance-restore-race.md)                                                | PR #424           |
 | 102  | 2026-12-28 | [插入消息弹窗读取失败后覆盖了原草稿](102-insert-draft-overwrite.md)                                                   | PR #424           |
+| 103  | 2026-12-27 | [技能复制回退误写用户目录](103-skill-copy-conflict.md)                                                                | PR #424           |

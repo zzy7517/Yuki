@@ -208,7 +208,10 @@ interface TaskToolDeps extends TaskReadingDeps {
     | "postMessage"
     | "whereTheyWork"
     | "isPlan"
-  > & { recordArtifact?: TaskBoard["recordArtifact"] | undefined };
+  > & {
+    recordArtifact?: TaskBoard["recordArtifact"] | undefined;
+    isBugReviewTask?: TaskBoard["isBugReviewTask"] | undefined;
+  };
   runner: Pick<
     TaskRunner,
     "workingRunOf" | "requireGoing" | "submit" | "answer"
@@ -775,12 +778,18 @@ function runTools(
   const isOpenWorker = (
     row: Pick<
       TaskRecord,
-      "id" | "status" | "archivedAt" | "assigneeAgentId" | "createdBy"
+      | "id"
+      | "status"
+      | "archivedAt"
+      | "assigneeAgentId"
+      | "createdBy"
+      | "bugReviewTargetId"
     >,
   ): boolean => {
     const execId = executorOf(row);
     if (
       row.archivedAt != null ||
+      (row.bugReviewTargetId !== undefined && row.bugReviewTargetId !== null) ||
       !workable(row.status) ||
       board.isPlan(row.id) ||
       execId === null
@@ -991,6 +1000,7 @@ function runTools(
         const targetExecutorId = executorOf(target);
         if (
           board.isPlan(target.id) ||
+          board.isBugReviewTask?.(target.id) === true ||
           target.archivedAt != null ||
           !workable(target.status) ||
           targetExecutorId === null ||

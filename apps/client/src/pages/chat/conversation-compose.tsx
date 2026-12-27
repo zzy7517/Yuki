@@ -95,6 +95,7 @@ export function ConversationComposer(view: ConversationViewProps): JSX.Element {
       </If>
       <If when={capabilities().compose && !host.missing(target())}>
         <Composer
+          topRightSlot={props.taskSession?.composerStatusStrip}
           onOpenSubagent={openSubagent()}
           draft={outbox}
           reviewDraft={reviewDraft}
@@ -147,6 +148,10 @@ export function ConversationComposer(view: ConversationViewProps): JSX.Element {
         />
       </If>
       <If when={!capabilities().compose}>
+        <If when={!host.missing(target())}>
+          {props.taskSession?.composerStatusStrip?.()}
+          {props.taskSession?.readOnlyFooter?.()}
+        </If>
         <ReadOnlySubagentsBar
           sessionId={sessionId}
           phone={phone()}

@@ -587,13 +587,13 @@ export class TaskWorkspace {
     directoryId?: string,
   ): Promise<WorkspaceFileView> {
     insidePath(path);
-    return this.#file(
-      await this.#bindings.resolve(owner, directoryId, { probe: false }),
-      path,
-      {
-        save: { version, text },
-      },
-    );
+    const where = await this.#bindings.resolve(owner, directoryId, {
+      probe: false,
+    });
+    if (where.readOnly === true) {
+      throw new Refusal("read_only", "Bug Review workspace is read-only");
+    }
+    return this.#file(where, path, { save: { version, text } });
   }
 
   async #file(
@@ -684,6 +684,9 @@ export class TaskWorkspace {
       );
     }
     const where = await this.#bindings.resolve(taskId, directoryId);
+    if (where.readOnly === true) {
+      throw new Refusal("read_only", "Bug Review workspace is read-only");
+    }
     if (where.repository === false) {
       throw new Refusal("not_a_repository", "No repository here");
     }

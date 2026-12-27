@@ -151,6 +151,7 @@ export function registerTaskCreation(
     const project = deps.projects.get(chat.projectId);
     if (
       !task ||
+      board.isBugReviewTask(task.id) ||
       task.executionConversationId !== conversationId ||
       chat.archived ||
       (task.archivedAt !== null && task.archivedAt !== undefined) ||

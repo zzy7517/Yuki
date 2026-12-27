@@ -16,8 +16,11 @@ import {
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { cleanCheckoutHead } from "./release-checkout.mjs";
+import release from "../packages/reposcan/src/layerfs/release.json" with {
+  type: "json",
+};
 
-export const revision = "1a8d46c24de70d217fa95e510c85beb2575ecfc6";
+export const { revision } = release;
 
 export async function digest(path) {
   const hash = createHash("sha256");
@@ -29,7 +32,7 @@ export async function digest(path) {
 
 export function checkSource(source) {
   if (cleanCheckoutHead(source) !== revision) {
-    throw new Error("Use a clean LayerFS v2.0.0 checkout");
+    throw new Error(`Use a clean LayerFS v${release.version} checkout`);
   }
 }
 
@@ -102,13 +105,15 @@ export async function pack(source, out, base = "", profile = "release") {
         await readFile(join(bundle, "bundle.json"), "utf8"),
       );
       if (
-        meta.version !== "2.0.0" ||
+        meta.version !== release.version ||
         meta.platform !== platform ||
         meta.profile !== profile ||
         meta.source?.head !== revision ||
         meta.source?.dirty !== false
       ) {
-        throw new Error("Use a clean, matching LayerFS 2.0.0 Linux bundle");
+        throw new Error(
+          `Use a clean, matching LayerFS ${release.version} Linux bundle`,
+        );
       }
       await checkBundle(bundle, meta);
       await cp(bundle, join(temp, "bundle", platform), {

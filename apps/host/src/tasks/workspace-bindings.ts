@@ -73,6 +73,8 @@ export type BoundCheckout = Checkout & {
   directoryId: string;
   /** The machine the directory is on, as the machines list names it. */
   machineId: string;
+  /** The Bug Review subtask can read the parent's checkout but cannot save or commit. */
+  readOnly?: boolean;
 };
 
 export type Owner = string | { conversationId: string };
@@ -104,6 +106,10 @@ export interface TaskWorkspaceDeps {
   chat?: (id: string) => Chat | undefined;
   machineForAgent?: (id: string) => string | undefined;
   tasks: () => TaskWithWorkspaces[];
+  resolveWorkspaceTaskId?: (taskId: string) => {
+    taskId: string;
+    readOnly: boolean;
+  };
   projects: () => ProjectOnMachine[];
   /** The machine a workspace is on, as every rule asks of it. */
   machineOf: MachineOf;
@@ -172,6 +178,10 @@ export class WorkspaceBindings {
     ): WorkspaceDirectory | undefined =>
       dirsOf(project).find((one) => one.id === id) ??
       projects.flatMap((one) => dirsOf(one)).find((one) => one.id === id);
+    const shared =
+      typeof owner === "string"
+        ? this.#deps.resolveWorkspaceTaskId?.(owner)
+        : undefined;
     const select = (): {
       project: ProjectOnMachine;
       directory: WorkspaceDirectory;
@@ -183,7 +193,8 @@ export class WorkspaceBindings {
       let base: string | null = null;
       let explicitBase = false;
       if (typeof owner === "string") {
-        const task = this.#deps.tasks().find((one) => one.id === owner);
+        const resolvedId = shared?.taskId ?? owner;
+        const task = this.#deps.tasks().find((one) => one.id === resolvedId);
         if (!task) {
           throw new Refusal("no_task", "No such task");
         }
@@ -354,6 +365,7 @@ export class WorkspaceBindings {
       machine,
       machineId: directory.machineId,
       local: directory.machineId === this.#deps.primaryId,
+      ...(shared?.readOnly === true ? { readOnly: true } : {}),
       warn: this.#warn,
       ...(this.#deps.read ? { read: this.#deps.read } : {}),
     };

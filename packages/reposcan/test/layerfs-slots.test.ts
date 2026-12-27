@@ -263,9 +263,9 @@ describe.skipIf(process.platform === "win32")(
 );
 
 describe.skipIf(process.env.YUKI_TEST_LAYERFS_NATIVE !== "1")(
-  "native LayerFS 2.0.0 slots, limit update, and safe unmount",
+  "native LayerFS slots, limit update, and safe unmount",
   () => {
-    it("verifies real layerfs 2.0.0 limit update, Busy skip, and snapshot-preserving unmount", async () => {
+    it("verifies real LayerFS limit update, Busy skip, and snapshot-preserving unmount", async () => {
       vi.stubEnv(
         "YUKI_LAYERFS_BIN",
         (process.env.YUKI_NATIVE_LAYERFS_BIN ?? "") || undefined,

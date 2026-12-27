@@ -154,6 +154,7 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
       kind: "task",
       writable:
         !!executor() &&
+        item.bugReviewTarget === undefined &&
         (item.archivedAt === undefined ||
           item.archivedAt === null ||
           (item.archivedAt ?? 0) === 0) &&

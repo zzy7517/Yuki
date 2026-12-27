@@ -41,6 +41,10 @@ export class TaskWorkspaces {
       hasChildren: (taskId): boolean => tasks.hasChildren(taskId),
       letGo: (taskId): void => {
         deps.sessions.letGoTask(taskId);
+        const reviewTaskId = records.reviews.reviewTaskOf(taskId);
+        if (reviewTaskId !== undefined) {
+          deps.sessions.letGoTask(reviewTaskId);
+        }
       },
       clearWorktree: (...args): boolean => tasks.clearWorktree(...args),
       settings: deps.settings,
@@ -75,6 +79,14 @@ export class TaskWorkspaces {
       },
       tasks: tasks.list.bind(tasks),
       projects: (): ProjectRecord[] => deps.projects.list(),
+      resolveWorkspaceTaskId: (
+        taskId,
+      ): { taskId: string; readOnly: boolean } => {
+        const parentId = records.reviews.parentOf(taskId);
+        return parentId === undefined
+          ? { taskId, readOnly: false }
+          : { taskId: parentId, readOnly: true };
+      },
       machineOf: deps.machineOf,
       primaryId: deps.primary.id,
       warn: deps.warn,

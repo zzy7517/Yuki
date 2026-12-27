@@ -99,12 +99,13 @@ export function TaskDetail(props: TaskDetailProps): JSX.Element {
               id={props.id}
               layout={props.layout}
               state={state}
+              onTask={props.onTask}
               onBack={props.onClose}
               unread={props.unread}
               docked={props.docked}
               onOpenArtifact={props.onOpenArtifact}
             >
-              {(header, open, center) => (
+              {(header, open, center, slots) => (
                 <>
                   <Conversation
                     id={id().chatId}
@@ -123,6 +124,8 @@ export function TaskDetail(props: TaskDetailProps): JSX.Element {
                       pendingRun: state.pendingRun,
                       questionRuns: () => state.task()?.runs ?? [],
                       modelOverride: () => state.task()?.modelOverride,
+                      composerStatusStrip: slots.composerStatusStrip,
+                      readOnlyFooter: slots.readOnlyFooter,
                     }}
                     center={conversationCenter(center, open)}
                     fileOpener={open}

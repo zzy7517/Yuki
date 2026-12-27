@@ -265,17 +265,23 @@ export class TaskRunStore {
       .map(recordOf);
   }
 
-  /** All lanes share the task workspace, including its attached review. */
-  busy(run: Pick<RunRecord, "id" | "taskId" | "agentId">): boolean {
+  /** All lanes sharing a task workspace (including its Bug Review subtask) are mutually exclusive. */
+  busy(
+    run: Pick<RunRecord, "id" | "taskId" | "agentId">,
+    sharedTaskIds?: readonly string[],
+  ): boolean {
+    const ids =
+      sharedTaskIds !== undefined && sharedTaskIds.length > 1
+        ? sharedTaskIds
+        : [run.taskId];
+    const placeholders = ids.map(() => "?").join(", ");
     return (
-      Number(
-        this.#store.value(
-          `SELECT COUNT(*) FROM task_run
-            WHERE task_id = ? AND id <> ? AND status IN (${EXECUTING_RUN_SQL})`,
-          run.taskId,
-          run.id,
-        ),
-      ) > 0
+      this.#store.get(
+        `SELECT 1 FROM task_run WHERE task_id IN (${placeholders})
+            AND id <> ? AND status IN (${EXECUTING_RUN_SQL}) LIMIT 1`,
+        ...ids,
+        run.id,
+      ) !== undefined
     );
   }
 

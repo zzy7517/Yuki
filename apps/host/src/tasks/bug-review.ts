@@ -5,6 +5,7 @@ import type {
   BugReviewFinding,
   BugReviewVerdict,
   TaskBugReviewView,
+  TaskBugReviewTargetView,
 } from "@yuki/client-contracts";
 import type { WorkspaceSnapshot } from "@yuki/reposcan";
 import type { MachineOf } from "../machine-work";
@@ -23,6 +24,7 @@ import type { RunRecord } from "./runs";
 
 const readReviewRow = rowOf({
   task_id: sqlText,
+  review_task_id: sqlNullableText,
   resolved_agent_id: sqlText,
   spec_json: sqlText,
   conversation_id: sqlNullableText,
@@ -180,14 +182,26 @@ export function reviewTool(submit: (result: Result) => void): HostTool {
 /** The run remains executing until every saved tree has been verified. */
 export class BugReviews {
   constructor(private readonly store: Store) {}
-  create(taskId: string, assignment: ReviewAssignment): void {
+  create(
+    taskId: string,
+    assignment: ReviewAssignment,
+    reviewTaskId?: string,
+  ): void {
     this.store.run(
-      "INSERT INTO task_bug_review(task_id,spec_json,resolved_agent_id,max_rounds,updated_at) VALUES(?,?,?,?,?)",
+      "INSERT INTO task_bug_review(task_id,review_task_id,spec_json,resolved_agent_id,max_rounds,updated_at) VALUES(?,?,?,?,?,?)",
       taskId,
+      reviewTaskId ?? null,
       JSON.stringify(assignment.spec),
       assignment.agentId,
       assignment.spec.maxRounds ?? 2,
       Date.now(),
+    );
+  }
+  setConversation(taskId: string, conversationId: string): void {
+    this.store.run(
+      "UPDATE task_bug_review SET conversation_id=? WHERE task_id=? AND conversation_id IS NULL",
+      conversationId,
+      taskId,
     );
   }
   checkSibling(taskId: string, parentId: string): void {
@@ -211,11 +225,64 @@ export class BugReviews {
       id,
     );
   }
-  owner(chatId: string): string | undefined {
+  parentOf(taskId: string): string | undefined {
     return this.store.readValue(
       sqlText,
-      "SELECT task_id FROM task_bug_review WHERE conversation_id=?",
-      chatId,
+      "SELECT task_id FROM task_bug_review WHERE review_task_id=?",
+      taskId,
+    );
+  }
+  /** Resolve review children in one query for the eager task list. */
+  reviewTaskParents(): Map<string, string> {
+    const rows = this.store.readAll(
+      rowOf({ review_task_id: sqlText, task_id: sqlText }),
+      "SELECT review_task_id,task_id FROM task_bug_review WHERE review_task_id IS NOT NULL",
+    );
+    return new Map(rows.map((row) => [row.review_task_id, row.task_id]));
+  }
+  reviewTaskOf(parentTaskId: string): string | undefined {
+    return (
+      this.store.readValue(
+        sqlNullableText,
+        "SELECT review_task_id FROM task_bug_review WHERE task_id=?",
+        parentTaskId,
+      ) ?? undefined
+    );
+  }
+  /** Historical reviews kept their run on the parent. */
+  runTaskId(parentTaskId: string): string {
+    return this.reviewTaskOf(parentTaskId) ?? parentTaskId;
+  }
+  /** All runs sharing one physical worktree participate in its exclusion and cleanup. */
+  workspaceScope(taskId: string): { ownerId: string; sharedTaskIds: string[] } {
+    const link = this.store.readOne(
+      rowOf({ task_id: sqlText, review_task_id: sqlNullableText }),
+      "SELECT task_id,review_task_id FROM task_bug_review WHERE task_id=? OR review_task_id=? LIMIT 1",
+      taskId,
+      taskId,
+    );
+    const ownerId = link?.task_id ?? taskId;
+    const childId = link?.review_task_id;
+    return {
+      ownerId,
+      sharedTaskIds:
+        childId !== undefined && childId !== null && childId !== ownerId
+          ? [ownerId, childId]
+          : [ownerId],
+    };
+  }
+  owner(chatId: string): string | undefined {
+    return (
+      this.store.readValue(
+        sqlText,
+        "SELECT task_id FROM task_bug_review WHERE conversation_id=?",
+        chatId,
+      ) ??
+      this.store.readValue(
+        sqlText,
+        "SELECT b.task_id FROM task_bug_review b JOIN conversation c ON c.task_id=b.review_task_id WHERE c.id=?",
+        chatId,
+      )
     );
   }
   view(id: string): TaskBugReviewView | undefined {
@@ -223,10 +290,29 @@ export class BugReviews {
     if (!r) {
       return;
     }
+    const childId = r.review_task_id;
+    const reviewTaskNumber =
+      childId === null
+        ? null
+        : (this.store.readValue(
+            sqlNumber,
+            "SELECT number FROM task WHERE id=?",
+            childId,
+          ) ?? null);
+    const conversationId =
+      r.conversation_id ??
+      (childId === null
+        ? null
+        : (this.store.readValue(
+            sqlText,
+            "SELECT id FROM conversation WHERE task_id=?",
+            childId,
+          ) ?? null));
     return {
       spec: JSON.parse(r.spec_json),
       agentId: r.resolved_agent_id,
-      conversationId: r.conversation_id,
+      conversationId,
+      ...(childId === null ? {} : { reviewTaskId: childId, reviewTaskNumber }),
       round: r.round,
       maxRounds: r.max_rounds,
       phase: r.phase,
@@ -235,6 +321,27 @@ export class BugReviews {
       findings: JSON.parse(r.last_findings_json),
       fixedCount: r.fixed_count,
       warning: r.warning,
+    };
+  }
+  targetView(reviewTaskId: string): TaskBugReviewTargetView | undefined {
+    const parentId = this.parentOf(reviewTaskId);
+    if (parentId === undefined) {
+      return undefined;
+    }
+    const parent = this.store.readOne(
+      rowOf({ id: sqlText, number: sqlNumber, title: sqlText }),
+      "SELECT id, number, title FROM task WHERE id=?",
+      parentId,
+    );
+    const review = this.view(parentId);
+    if (parent === undefined || review === undefined) {
+      return undefined;
+    }
+    return {
+      taskId: parent.id,
+      number: parent.number,
+      title: parent.title,
+      review,
     };
   }
   begin(id: string, summary: string): ReviewRow | undefined {

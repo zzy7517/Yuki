@@ -115,10 +115,12 @@ export class TaskConversation {
     const { run } = this;
     const { engine, runs } = this.deps;
     const reviewing = run.agentId !== null;
-    const conversationId =
-      run.role === "bug_review"
-        ? (this.deps.reviews.row(task.id)?.conversation_id ?? undefined)
-        : engine.conversations.taskChatId(task.id);
+    const legacyReview =
+      run.role === "bug_review" &&
+      this.deps.reviews.parentOf(task.id) === undefined;
+    const conversationId = legacyReview
+      ? (this.deps.reviews.row(task.id)?.conversation_id ?? undefined)
+      : engine.conversations.taskChatId(task.id);
     if (conversationId === undefined) {
       return {
         ended: {
@@ -349,7 +351,7 @@ export class TaskConversation {
       previous,
     );
     const live = await sessions.open(record, agent, name, {
-      hostQuestions: run.agentId === null,
+      hostQuestions: run.agentId === null && run.role !== "bug_review",
     });
     runs.setSession(run.id, live.record.id, live.record.cwd);
     return { agent, name, session: live.record, live };
@@ -448,7 +450,7 @@ export class TaskConversation {
             images: prepared.images,
             options: {
               taskRunId: run.id,
-              hostQuestions: run.agentId === null,
+              hostQuestions: run.agentId === null && run.role !== "bug_review",
               contextSources,
               ...(isContinuation
                 ? {

@@ -138,6 +138,54 @@ describe("ARIA YAML snapshot, @eN refs, budgets, and delta mode", () => {
 });
 
 describe("BrowserTab security, ring buffers, effects, and input", () => {
+  it("attributes a console error delivered after mouse release to the click that caused it", async () => {
+    const server = new FakeCdpServer();
+    const conn = new CdpConnection(server.createSocket());
+    const session = new CdpSession(conn, "click");
+    const tab = new BrowserTab({
+      tabId: "tab-click",
+      targetId: "target-click",
+      scope: "default",
+      contextKey: "default",
+      session,
+      defaultViewport: { width: 1280, height: 800, dpr: 1 },
+      allowedUploadRoots: [],
+    });
+    let releases = 0;
+    server.onCommand("Input.dispatchMouseEvent", ({ params }) => {
+      if (params?.type === "mouseReleased") {
+        releases += 1;
+      }
+      return {};
+    });
+    // The browser can answer Page.getNavigationHistory while the first
+    // click's console event is still queued in the renderer.
+    server.onCommand("Runtime.getIsolateId", () => {
+      if (releases === 2) {
+        throw new Error("Renderer replaced during navigation");
+      }
+      if (releases === 1) {
+        server.emitEvent(
+          "Runtime.consoleAPICalled",
+          { type: "error", args: [{ type: "string", value: "click error" }] },
+          session.sessionId,
+        );
+      }
+      return { id: "renderer" };
+    });
+    try {
+      await tab.initialize();
+      const first = await tab.click({ x: 10, y: 10 });
+      expect(first.effects.newConsoleErrors).toEqual(["click error"]);
+      const second = await tab.click({ x: 20, y: 20 });
+      expect(second.effects.newConsoleErrors).toEqual([]);
+      expect(releases).toBe(2);
+    } finally {
+      tab.dispose();
+      conn.close();
+    }
+  });
+
   it("keeps 200-item console & 500-item sanitized network buffers, caps effects errors at 5, and enforces secretTaint", async () => {
     const server = new FakeCdpServer();
     let currentUrl = "https://start.test/";

@@ -16,6 +16,8 @@ export function buildSteps(platform, source, buildImage, sandboxImage) {
     "layerfs-cli",
     "-p",
     "layerfs-daemon",
+    "--features",
+    "layerfs-cli/tls",
   ];
   if (platform === "darwin") {
     return [cargo];
@@ -24,12 +26,12 @@ export function buildSteps(platform, source, buildImage, sandboxImage) {
     throw new Error("Unsupported platform");
   }
   for (const image of [buildImage, sandboxImage]) {
-    if (!/^sha256:[a-f0-9]{64}$/u.test(image))
+    if (!/^sha256:[a-f0-9]{64}$/u.test(image)) {
       throw new Error(
         "Specify immutable local Docker image IDs for build and sandbox",
       );
+    }
   }
-  const worktree = ["python3", "tools/worktree.py"];
   return [
     [
       ...cargo,
@@ -42,59 +44,40 @@ export function buildSteps(platform, source, buildImage, sandboxImage) {
       "--bin",
       "layerfs-sandbox-helper",
     ],
-    [
-      ...worktree,
-      "register",
-      "--worktree",
-      source,
-      "--owner",
-      "yuki",
+    ...[
+      "fetch",
+      "daemon",
+      "worker",
+      "helper",
+      "runtime",
+      "seal",
+      "sources",
+    ].map((step) => [
+      "python3",
+      "tools/linux_bundle.py",
+      step,
       "--build-image",
       buildImage,
-      "--runtime-image",
-      sandboxImage,
       "--sandbox-image",
       sandboxImage,
-    ],
-    [...worktree, "prepare", "--platform", "linux"],
-    ...["daemon", "worker", "helper", "runtime", "seal", "sources"].map(
-      (step) => [
-        "python3",
-        "tools/linux_bundle.py",
-        step,
-        "--profile",
-        "release",
-        "--timeout",
-        "300",
-        "--dest",
-        join(source, "target"),
-      ],
-    ),
+      "--profile",
+      "release",
+      "--timeout",
+      "300",
+      "--dest",
+      join(source, "target"),
+    ]),
   ];
 }
 
 async function build(source, out, base, ...images) {
   checkSource(source);
-  let resources;
   for (const [command, ...args] of buildSteps(
     process.platform,
     source,
     ...images,
   )) {
-    if (args[1] === "register") {
-      resources = execFileSync(command, args, {
-        cwd: source,
-        encoding: "utf8",
-      }).trim();
-      if (!resources) {
-        throw new Error("Missing worktree registration");
-      }
-    } else {
-      if (resources) {
-        args.push("--resources", resources);
-      }
-      execFileSync(command, args, { cwd: source, stdio: "inherit" });
-    }
+    execFileSync(command, args, { cwd: source, stdio: "inherit" });
   }
   checkSource(source);
   if (process.platform === "linux") {

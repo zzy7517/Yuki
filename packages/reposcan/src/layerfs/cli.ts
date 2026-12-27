@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { access, readFile, realpath, stat } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { layerChecks, layerIssue } from "./checks";
+import release from "./release.json" with { type: "json" };
 import { gitEnv } from "../git";
 
 const executable = async (path: string): Promise<boolean> =>
@@ -90,7 +91,7 @@ export async function layerRequirements(
 }
 
 /** Shipped LayerFS upstream release tag used by managed bundles and install prompts. */
-export const LAYERFS_VERSION = "v2.0.0";
+export const LAYERFS_VERSION = `v${release.version}`;
 
 /** Built-in LayerFS host machine identifier for the current OS, or undefined when unsupported. */
 export function hostMachineName(

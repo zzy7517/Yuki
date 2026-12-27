@@ -374,6 +374,8 @@ export interface BoardTaskView {
   waitingOn?: TaskWaitView[];
   /** The task it is a subtask of. */
   parentId?: string | null;
+  /** Set on a Bug Review subtask: identifies the parent task whose worktree it reviews read-only. */
+  bugReviewTargetId?: string | null;
   /** The executor delegated work and retains its own run and status. Older parents summarize a plan. */
   runsWithChildren?: boolean;
   /** Subtask progress excludes cancelled work, including for independently running parents. */
@@ -618,6 +620,10 @@ export interface TaskBugReviewView {
   spec: TaskBugReviewSpec;
   agentId: string;
   conversationId: string | null;
+  /** Real subtask backing this review; null/absent on legacy attached-run records. */
+  reviewTaskId?: string | null;
+  /** Display number (#N) of the Bug Review subtask when backed by a real subtask. */
+  reviewTaskNumber?: number | null;
   phase: BugReviewPhase;
   round: number;
   maxRounds: number;
@@ -628,9 +634,19 @@ export interface TaskBugReviewView {
   warning: string | null;
 }
 
+/** Parent review state projected onto a Bug Review subtask's own detail page. */
+export interface TaskBugReviewTargetView {
+  taskId: string;
+  number: number;
+  title: string;
+  review: TaskBugReviewView;
+}
+
 /** A task with what only its own page needs. */
 export interface BoardTaskDetail extends BoardTaskView {
   bugReview?: TaskBugReviewView | undefined;
+  /** Present on a Bug Review subtask: points back to the parent task and exposes review state/findings. */
+  bugReviewTarget?: TaskBugReviewTargetView | undefined;
   /** Private execution chat, separate from the conversation that requested the work. */
   executionConversationId?: string;
   description: string;

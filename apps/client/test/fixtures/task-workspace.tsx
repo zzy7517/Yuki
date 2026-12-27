@@ -254,7 +254,7 @@ function taskOf(scenario: string): BoardTaskDetail {
     branch: path === null || scenario === "plain" ? null : "yuki/task-2",
   };
   return {
-    ...(scenario === "bug-review"
+    ...(scenario === "bug-review" || scenario === "bug-review-child"
       ? {
           bugReview: {
             spec: { enabled: true as const },
@@ -263,6 +263,9 @@ function taskOf(scenario: string): BoardTaskDetail {
             round: 1,
             maxRounds: 2,
             conversationId: "review",
+            ...(scenario === "bug-review-child"
+              ? { reviewTaskId: "t3", reviewTaskNumber: 3 }
+              : {}),
             verdict: null,
             summary: "Checking input",
             warning: null,
@@ -384,7 +387,8 @@ function Fixture(props: {
     new Promise<void>((done) => {
       pendingChanges.push(done);
     });
-  const prScenario = scenario.startsWith("pr-");
+  const prScenario =
+    scenario.startsWith("pr-") || scenario === "bug-review-child";
   const checks = scenario.startsWith("pr-checks");
   let reviewReads = 0;
   const switched = () => scenario === "pr-checks-switch" && reviewReads >= 2;
@@ -412,6 +416,31 @@ function Fixture(props: {
     updatedAt: start,
     data: {},
   };
+  const reviewSubtaskDetail =
+    scenario === "bug-review-child" && task.bugReview !== undefined
+      ? {
+          ...task,
+          id: "t3",
+          number: 3,
+          title: "Bug Review #2",
+          parentId: "t2",
+          bugReviewTargetId: "t2",
+          bugReview: undefined,
+          bugReviewTarget: {
+            taskId: "t2",
+            number: 2,
+            title: task.title,
+            review: task.bugReview,
+          },
+          executionConversationId: "review",
+        }
+      : { ...task, id: "t3", number: 3 };
+  let taskList = [task];
+  if (scenario === "pictures") {
+    taskList = [task, { ...task, id: "t3", number: 3 }];
+  } else if (scenario === "bug-review-child") {
+    taskList = [task, reviewSubtaskDetail];
+  }
   const messages: MessageView[] =
     props.reply !== null && props.reply !== ""
       ? [
@@ -444,7 +473,9 @@ function Fixture(props: {
         ? ["taskWorkspace.status"]
         : ["taskWorkspace.diff"]),
       ...(chat || scenario === "status-only" ? [] : ["taskWorkspace.commit"]),
-      ...(scenario === "bug-review" ? ["tasks.skipBugReview"] : []),
+      ...(scenario === "bug-review" || scenario === "bug-review-child"
+        ? ["tasks.skipBugReview"]
+        : []),
       ...(props.reply !== null && props.reply !== "" && scenario !== "old"
         ? ["taskWorkspace.status", "taskWorkspace.file", "taskWorkspace.save"]
         : switchable
@@ -545,16 +576,16 @@ function Fixture(props: {
           ...(subtasks
             ? { settings: { createTasksDirectly: scenario === "subtask-auto" } }
             : {}),
-          list:
-            scenario === "pictures"
-              ? [task, { ...task, id: "t3", number: 3 }]
-              : [task],
+          list: taskList,
         },
       },
       "tasks.t3": {
         version: 1,
         revisions: {},
-        sections: { task: { ...task, id: "t3", number: 3 }, activity: [] },
+        sections: {
+          task: reviewSubtaskDetail,
+          activity: [],
+        },
       },
       "tasks.t2": {
         version: 1,
@@ -1156,7 +1187,11 @@ function Fixture(props: {
       if (scenario === "pr-error") {
         throw new Error("gh unavailable");
       }
-      if (scenario === "pr-open" || scenario === "pr-switch") {
+      if (
+        scenario === "pr-open" ||
+        scenario === "pr-switch" ||
+        scenario === "bug-review-child"
+      ) {
         return {
           pullRequest: {
             number: 2591,
@@ -1586,7 +1621,11 @@ function Fixture(props: {
                   id={activeTask()}
                   layout={layout()}
                   onClose={noop}
-                  onTask={noop}
+                  onTask={(id) => {
+                    if (scenario === "bug-review-child") {
+                      activeTask.set(id);
+                    }
+                  }}
                 />
               }
             >

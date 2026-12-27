@@ -136,6 +136,12 @@ describe("SSH agent worktrees", { timeout: 180_000 }, () => {
         60_000,
       );
       const task = detail();
+      const reviewTaskId = task?.bugReview?.reviewTaskId;
+      expect(reviewTaskId).toBeTruthy();
+      const reviewTask =
+        reviewTaskId === undefined || reviewTaskId === null
+          ? undefined
+          : world.host.product.tasks.board.detail(reviewTaskId);
       expect(
         world.agents().find((agent) => agent.id === task?.bugReview?.agentId)
           ?.machineId,
@@ -144,11 +150,21 @@ describe("SSH agent worktrees", { timeout: 180_000 }, () => {
         phase: "passed",
         summary: "Remote review",
         warning: expect.stringContaining("restored"),
+        reviewTaskId,
+      });
+      expect(reviewTask).toMatchObject({
+        parentId: task?.id,
+        status: "done",
       });
       expect(task?.runs.map((run) => run.workspace)).toEqual([
         task?.workspace.path,
+      ]);
+      expect(reviewTask?.runs.map((run) => run.workspace)).toEqual([
         task?.workspace.path,
       ]);
+      expect(
+        existsSync(join(lab.home, ".yuki-remote", "worktrees", "task-2")),
+      ).toBe(false);
       expect(
         existsSync(
           join(lab.home, ".yuki-remote", "worktrees", "task-1", "review-junk"),

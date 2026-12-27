@@ -51,7 +51,11 @@ import {
   ChangeCategories,
   NoMatchingChanges,
 } from "./workspace-change-categories";
-import { branchWords, pullRequestState } from "./workspace-policy";
+import {
+  branchWords,
+  pullRequestBadge,
+  type PullRequestBadgePresentation,
+} from "./workspace-policy";
 import type { ListedChange, WorkspaceState } from "./workspace-state";
 import {
   allChanges,
@@ -100,63 +104,33 @@ const branchMenuWidth = 288;
 function PullRequestBadge(props: {
   pr: WorkspacePullRequestView | null;
 }): JSX.Element {
-  const presentation = () => {
-    const pr = props.pr;
-    if (!pr) {
-      return null;
-    }
-    const meta = pullRequestState(pr.state);
-    return {
-      ...meta,
-      pr,
-      label:
-        pr.state === "open"
-          ? uiText("workspacePrNumber", { number: pr.number })
-          : uiText("workspacePrBadgeLabel", {
-              number: pr.number,
-              state: meta.stateText,
-            }),
-      iconTestID: `workspace-pr-${pr.state}`,
-    };
-  };
+  const presentation = (): PullRequestBadgePresentation | null =>
+    pullRequestBadge(props.pr, "workspace-pr");
   return (
     <If when={presentation()}>
-      {(meta) => {
-        const fullLabel = (): string => {
-          const { pr, stateText } = meta();
-          const { number, title } = pr;
-          return title !== undefined && title !== ""
-            ? uiText("workspacePrBadgeTitle", {
-                number,
-                state: stateText,
-                title,
-              })
-            : uiText("workspacePrBadgeLabel", { number, state: stateText });
-        };
-        return (
-          <View testID="workspace-pr-link" style={{ flexShrink: 0 }}>
-            <Button
-              label={meta().label}
-              accessibilityLabel={fullLabel()}
-              tooltip={fullLabel()}
-              icon={meta().icon}
-              iconTestID={meta().iconTestID}
-              tone="ghost"
-              size={control.sm}
-              iconSize={icon.sm}
-              labelVariant="caption"
-              labelWeight={weight.medium}
-              labelTone={meta().tone}
-              onPress={() => {
-                const { url } = meta().pr;
-                if (url.startsWith("https://") || url.startsWith("http://")) {
-                  void openUrl(url);
-                }
-              }}
-            />
-          </View>
-        );
-      }}
+      {(meta) => (
+        <View testID="workspace-pr-link" style={{ flexShrink: 0 }}>
+          <Button
+            label={meta().label}
+            accessibilityLabel={meta().fullLabel}
+            tooltip={meta().fullLabel}
+            icon={meta().icon}
+            iconTestID={meta().iconTestID}
+            tone="ghost"
+            size={control.sm}
+            iconSize={icon.sm}
+            labelVariant="caption"
+            labelWeight={weight.medium}
+            labelTone={meta().tone}
+            onPress={() => {
+              const url = meta().url;
+              if (url.startsWith("https://") || url.startsWith("http://")) {
+                void openUrl(url);
+              }
+            }}
+          />
+        </View>
+      )}
     </If>
   );
 }

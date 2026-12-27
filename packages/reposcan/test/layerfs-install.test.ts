@@ -64,6 +64,21 @@ it.skipIf(process.platform === "win32")(
 );
 
 it.skipIf(process.platform === "win32")(
+  "rejects a 2.0.0 CLI on activation without changing access for existing tasks",
+  async () => {
+    await manageLayer(root, "disable");
+    const runtime = join(root, ".layerfs/runtime");
+    mkdirSync(runtime, { recursive: true });
+    writeFileSync(join(runtime, "old-version"), "");
+    const result = await manageLayerDetailed(root, "install");
+    expect(result.status).toBe("verifyFailed");
+    expect(result.detail).toContain("2.0.1");
+    expect(await layerBinary(root)).toBeUndefined();
+    expect(await layerBinary(root, true)).toBe(join(root, "layerfs"));
+  },
+);
+
+it.skipIf(process.platform === "win32")(
   "checks pinned bytes before extracting and activates the tested executable only",
   async () => {
     vi.stubEnv("YUKI_LAYERFS_BIN", undefined);
