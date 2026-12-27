@@ -22,14 +22,18 @@ branch and status separately. Keep the workspace root for navigation.
 `;
 
 function exists(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException).code === "EEXIST";
+  return error instanceof Error && "code" in error && error.code === "EEXIST";
 }
 
 async function ensureDirectory(path: string): Promise<void> {
   try {
     await mkdir(path, { mode: 0o700 });
   } catch (error) {
-    if (!exists(error) || !(await lstat(path)).isDirectory()) {
+    if (!exists(error)) {
+      throw error;
+    }
+    const found = await lstat(path);
+    if (!found.isDirectory()) {
       throw error;
     }
   }
@@ -40,9 +44,9 @@ async function ensureDirectory(path: string): Promise<void> {
 function aliases(paths: string[]): { name: string; path: string }[] {
   const used = new Set(["agents.md"]);
   return paths.map((path) => {
-    const base = basename(path)
-      .normalize("NFC")
-      .replaceAll(/[\x00-\x1f]/gu, "_");
+    const base = Array.from(basename(path).normalize("NFC"), (char) =>
+      (char.codePointAt(0) ?? 0) < 32 ? "_" : char,
+    ).join("");
     const stem =
       !base || base.startsWith(".") || Buffer.byteLength(base) > 220
         ? "folder"
@@ -64,7 +68,11 @@ export async function prepareProjectWorkspace(
   directories: readonly string[],
 ): Promise<ProjectWorkspace> {
   const paths = [...new Set(directories)].sort();
-  if (!projectId || paths.length < 2 || !paths.every(isAbsolute)) {
+  if (
+    !projectId ||
+    paths.length < 2 ||
+    !paths.every((path) => isAbsolute(path))
+  ) {
     throw new Error(
       "A project workspace needs distinct absolute directory paths.",
     );
@@ -79,7 +87,8 @@ export async function prepareProjectWorkspace(
   await ensureDirectory(root);
   await ensureDirectory(cwd);
   for (const { name, path } of links) {
-    if (!(await stat(path)).isDirectory()) {
+    const found = await stat(path);
+    if (!found.isDirectory()) {
       throw new Error(`Not a directory: ${path}`);
     }
     const entry = join(cwd, name);
@@ -105,7 +114,11 @@ export async function prepareProjectWorkspace(
   try {
     await writeFile(instructions, guide, { flag: "wx", mode: 0o600 });
   } catch (error) {
-    if (!exists(error) || !(await lstat(instructions)).isFile()) {
+    if (!exists(error)) {
+      throw error;
+    }
+    const found = await lstat(instructions);
+    if (!found.isFile()) {
       throw error;
     }
   }

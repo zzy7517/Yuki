@@ -17,6 +17,7 @@ import {
   parseAheadBehind,
   parseRawAndNumstat,
 } from "./workspace-output";
+
 const REMOTE_PREFIX = "refs/remotes/";
 export const COMPARE_DIFF_ARGS = [
   "diff",
@@ -158,11 +159,11 @@ function chooseTarget(
   return req.savedComparison ?? selectAutomaticComparisonTarget(available, req);
 }
 
-function readRemoteRefs(
+async function readRemoteRefs(
   req: WorkspaceStatusRequest,
   deps: WorkspaceOpsDeps,
 ): Promise<WorkspaceGitResult> {
-  return deps.git(
+  const refs = await deps.git(
     [
       "--literal-pathspecs",
       "--no-replace-objects",
@@ -173,14 +174,15 @@ function readRemoteRefs(
     req.root,
     "comparing branches",
   );
+  return refs;
 }
 
 /** Read both refs concurrently so the committed paths describe this snapshot of the checkout. */
-export function comparisonInputs(
+export async function comparisonInputs(
   req: WorkspaceStatusRequest,
   deps: WorkspaceOpsDeps,
 ): Promise<[WorkspaceGitResult, WorkspaceGitResult]> {
-  return Promise.all([
+  const compared = await Promise.all([
     readRemoteRefs(req, deps),
     deps.git(
       [
@@ -194,6 +196,7 @@ export function comparisonInputs(
       "reading HEAD",
     ),
   ]);
+  return compared;
 }
 const FETCH_LIMIT_MS = 60_000;
 const inFlightFetches = new Map<string, Promise<"fetched" | "failed">>();
@@ -215,14 +218,12 @@ async function fetchRemoteLocal(
   const remotes = rowsOf(remotesReply.stdout).filter((name) =>
     /^[\w.][\w.-]*$/u.test(name),
   );
-  const remote =
-    target !== null && target !== ""
-      ? remotes.find((name) => target.startsWith(`${name}/`))
-      : remoteName !== undefined && remoteName !== ""
-        ? remotes.find((name) => name === remoteName)
-        : remotes.includes("origin")
-          ? "origin"
-          : remotes[0];
+  let remote = remotes.includes("origin") ? "origin" : remotes[0];
+  if (target !== null && target !== "") {
+    remote = remotes.find((name) => target.startsWith(`${name}/`));
+  } else if (remoteName !== undefined && remoteName !== "") {
+    remote = remotes.find((name) => name === remoteName);
+  }
   if (remote === undefined || remote === "") {
     return false;
   }
@@ -301,13 +302,15 @@ export async function refreshRemoteLocal(
       );
       return "failed";
     }
-  })().finally(() => {
+  })();
+  inFlightFetches.set(key, running);
+  try {
+    return await running;
+  } finally {
     if (inFlightFetches.get(key) === running) {
       inFlightFetches.delete(key);
     }
-  });
-  inFlightFetches.set(key, running);
-  return running;
+  }
 }
 
 interface ComparisonInputs {
@@ -461,7 +464,7 @@ export async function compareWorkspace(
             req.root,
             "comparing branches",
           )
-        : Promise.resolve(undefined),
+        : Promise.resolve(),
       oid === head
         ? Promise.resolve({ ok: true, stdout: "0\t0", said: "" })
         : deps.git(

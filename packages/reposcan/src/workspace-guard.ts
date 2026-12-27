@@ -20,7 +20,7 @@ const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 export function isWorkspaceSnapshot(
   value: unknown,
 ): value is WorkspaceSnapshot {
-  if (!value || typeof value !== "object") {
+  if (value === null || typeof value !== "object") {
     return false;
   }
   const v: Record<string, unknown> = Object.fromEntries(Object.entries(value));
@@ -48,26 +48,37 @@ async function inspect(
   const run = async (
     args: string[],
     extra: NodeJS.ProcessEnv = {},
-  ): Promise<Buffer<ArrayBufferLike>> =>
-    readCommandBytes("git", args, {
+  ): Promise<Buffer> => {
+    const bytes = await readCommandBytes("git", args, {
       cwd: path,
       env: { ...env, ...extra },
       timeout: 60_000,
       maxBuffer: 64 * 1024 * 1024,
     });
-  const git = async (...args: string[]): Promise<string> =>
-    (await run(args)).toString().trim();
+    return bytes;
+  };
+  const git = async (...args: string[]): Promise<string> => {
+    const bytes = await run(args);
+    return bytes.toString().trim();
+  };
   try {
     if (await git("rev-parse", "--show-prefix")) {
       throw new Error("Expected a worktree root");
     }
-    const file = async (name: string): Promise<string> =>
-      git("rev-parse", "--path-format=absolute", "--git-path", name);
+    const file = async (name: string): Promise<string> => {
+      const location = await git(
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        name,
+      );
+      return location;
+    };
     const index = await file("index");
     if (saved && saved.indexPath !== index) {
       throw new Error("This snapshot belongs to a different worktree");
     }
-    if (saved?.ref !== undefined && saved?.ref !== null && saved?.ref !== "") {
+    if (saved?.ref !== undefined && saved.ref !== null && saved.ref !== "") {
       await git("check-ref-format", saved.ref);
     }
     const headSha = await git("rev-parse", "--verify", "HEAD");

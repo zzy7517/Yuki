@@ -144,10 +144,10 @@ export async function walkProjectFiles(
           unreadable = true;
           continue;
         }
-        for (const entry of item.entries) {
-          if (SKIPPED_PROJECT_DIRS.has(entry.name)) {
-            continue;
-          }
+        const included = item.entries.filter(
+          (entry) => !SKIPPED_PROJECT_DIRS.has(entry.name),
+        );
+        for (const entry of included) {
           found.push({
             path:
               item.directory === ""

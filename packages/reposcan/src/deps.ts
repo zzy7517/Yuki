@@ -68,6 +68,7 @@ import {
   said,
 } from "./deps-layout";
 import { prepareInstallPoint } from "./deps-cache";
+
 export {
   type DepsInput,
   type DepsOutcome,
@@ -134,9 +135,10 @@ export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
       continue;
     }
 
-    const result = await prepareInstallPoint(input, point, entry, () =>
-      install(input, point),
-    );
+    const result = await prepareInstallPoint(input, point, entry, async () => {
+      const resolved = await install(input, point);
+      return resolved;
+    });
     if (result === "cloned") {
       cloned++;
     }

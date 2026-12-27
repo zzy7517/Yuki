@@ -2,6 +2,7 @@
  * A filesystem of Windows (or POSIX) paths in memory, for running places by a machine's rules on
  * any machine. A directory is a key; what it holds is the keys under it.
  */
+import { callbackify } from "node:util";
 import { expectPresent } from "../../../test/expect-present";
 import { type FsEntry, type FSLike, type PlaceFs, PlaceError } from "../src";
 
@@ -109,32 +110,19 @@ export function fakeFs(
  * follow.
  */
 function walkerOver(list: PlaceFs["list"]): FSLike {
-  const readdir = (
-    path: string,
-    _options: unknown,
-    done: (error: Error | null, entries?: unknown[]) => void,
-  ) => {
+  const readdir = callbackify(async (path: string, _options: unknown) => {
     const at =
       path.length > 1 && /[\\/]$/u.test(path) && !/^[a-z]:[\\/]$/iu.test(path)
         ? path.slice(0, -1)
         : path;
-    list(at).then(
-      (entries) => {
-        done(
-          null,
-          entries.map((entry) => ({
-            name: entry.name,
-            isDirectory: () => entry.kind === "directory",
-            isFile: () => entry.kind === "file",
-            isSymbolicLink: () => entry.kind.startsWith("link"),
-          })),
-        );
-      },
-      (error: Error) => {
-        done(error);
-      },
-    );
-  };
+    const entries = await list(at);
+    return entries.map((entry) => ({
+      name: entry.name,
+      isDirectory: () => entry.kind === "directory",
+      isFile: () => entry.kind === "file",
+      isSymbolicLink: () => entry.kind.startsWith("link"),
+    }));
+  });
   const unsupported = () => {
     throw new Error("not walked");
   };

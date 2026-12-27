@@ -115,7 +115,7 @@ function decode(path: string, bytes: Buffer): WorkspaceFileView {
 async function snapshot(op: WorkspaceOp, path: string) {
   const full = join(op.root, path);
   if (!(await regular(op.root, path))) {
-    return undefined;
+    return;
   }
   const handle = await open(
     full,
@@ -126,7 +126,7 @@ async function snapshot(op: WorkspaceOp, path: string) {
   try {
     const stat = await handle.stat({ bigint: true });
     if (!stat.isFile()) {
-      return undefined;
+      return;
     }
     const mime =
       op.image === true &&
@@ -256,7 +256,8 @@ async function replace(
     }
     // External editors do not participate in our lock. Recheck after the slow write, immediately
     // before publishing the file, including replacements with the same contents.
-    if ((await snapshot(op, path))?.view.edit?.version !== save.version) {
+    const current = await snapshot(op, path);
+    if (current?.view.edit?.version !== save.version) {
       return { error: "file_changed" };
     }
     await rename(temp, full);
@@ -337,7 +338,11 @@ async function searchFiles(
 
 async function readableWorkspaceRoot(root: string): Promise<boolean> {
   try {
-    if (!isAbsolute(root) || !(await lstat(root)).isDirectory()) {
+    if (!isAbsolute(root)) {
+      return false;
+    }
+    const info = await lstat(root);
+    if (!info.isDirectory()) {
       return false;
     }
     await access(root, constants.R_OK | constants.X_OK);
@@ -348,10 +353,12 @@ async function readableWorkspaceRoot(root: string): Promise<boolean> {
 }
 
 async function hasGitMetadata(root: string): Promise<boolean> {
-  return lstat(join(root, ".git")).then(
-    (s) => s.isDirectory() || s.isFile(),
-    () => false,
-  );
+  try {
+    const metadata = await lstat(join(root, ".git"));
+    return metadata.isDirectory() || metadata.isFile();
+  } catch {
+    return false;
+  }
 }
 
 export async function checkRoot(

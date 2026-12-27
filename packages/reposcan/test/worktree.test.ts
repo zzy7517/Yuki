@@ -85,6 +85,7 @@ function runnerOf(
           killed?: boolean;
         };
         const words = (failure.stderr ?? "").trim();
+        const refused = failure.killed === true ? "timeout" : "refused";
         return {
           ok: false,
           ...(error instanceof Error &&
@@ -92,12 +93,7 @@ function runnerOf(
           typeof error.code === "number"
             ? { exitCode: error.code }
             : {}),
-          why:
-            failure.code === "ENOENT"
-              ? "missing"
-              : failure.killed === true
-                ? "timeout"
-                : "refused",
+          why: failure.code === "ENOENT" ? "missing" : refused,
           said:
             failure.code === "ENOENT"
               ? "git could not be run"

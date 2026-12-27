@@ -817,9 +817,10 @@ it.skipIf(process.platform === "win32")(
       "backup",
       "https://alice:topsecret@example.invalid/backup.git",
     );
-    await expect(make(1)).rejects.toMatchObject({
-      said: expect.stringMatching(/credential helper/u),
-    });
+    await expect(make(1)).rejects.toHaveProperty(
+      "said",
+      expect.stringMatching(/credential helper/u),
+    );
     expect(existsSync(home())).toBe(false);
     git(project(), "remote", "remove", "backup");
 
@@ -840,7 +841,7 @@ it.skipIf(process.platform === "win32")(
     git(project(), "remote", "set-head", "upstream", "main");
 
     const first = await make(1);
-    expect(git(first.path, "remote").split(/\r?\n/u).sort()).toEqual([
+    expect(git(first.path, "remote").split(/\r?\n/u).toSorted()).toEqual([
       "mirror",
       "upstream",
     ]);
@@ -903,9 +904,10 @@ exec "${realGit}" "$@"
         projectId: "alpha",
         number: 1,
       }),
-    ).rejects.toMatchObject({
-      said: expect.stringMatching(/timed out after 120 ms/u),
-    });
+    ).rejects.toHaveProperty(
+      "said",
+      expect.stringMatching(/timed out after 120 ms/u),
+    );
 
     // Lock is released cleanly: normal creation immediately succeeds.
     const recovered = await make(1);

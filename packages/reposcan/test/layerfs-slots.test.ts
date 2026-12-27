@@ -311,8 +311,8 @@ describe.skipIf(process.env.YUKI_TEST_LAYERFS_NATIVE !== "1")(
 
         // 4. Process holding cwd inside mount causes Busy skip (never force-kills).
         const holder = spawn("sleep", ["3"], { cwd: wt.path, stdio: "ignore" });
-        await new Promise((r) => {
-          setTimeout(r, 200);
+        await new Promise((resolve) => {
+          setTimeout(resolve, 200);
         });
         try {
           expect(await unmountLayer(wt.path, root)).toMatchObject({
@@ -321,8 +321,8 @@ describe.skipIf(process.env.YUKI_TEST_LAYERFS_NATIVE !== "1")(
           });
         } finally {
           holder.kill("SIGTERM");
-          await new Promise((r) => {
-            holder.once("close", r);
+          await new Promise((resolve) => {
+            holder.once("close", resolve);
           });
         }
 

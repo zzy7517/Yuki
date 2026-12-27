@@ -1,7 +1,7 @@
 import { lstat, opendir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { byName } from "./scan";
-import { type GitRunner } from "./worktree-git";
+import { type GitRunner } from "./worktree-types";
 
 /** Ignored files that are nowhere else: how many, a few names, and whether that is all of them. */
 export interface AtRiskFiles {
@@ -136,7 +136,10 @@ export async function atRiskFiles(
   input: { path: string; checkout: string | undefined },
   ask: Ask,
 ): Promise<AtRiskFiles> {
-  const none = { count: 0, samplePaths: [] as string[] };
+  const none: Pick<AtRiskFiles, "count" | "samplePaths"> = {
+    count: 0,
+    samplePaths: [],
+  };
   const answer = await runner.ask(
     LIST_IGNORED,
     input.path,
@@ -194,7 +197,7 @@ export async function atRiskFiles(
   const env = /(^|\/)\.env[^/]*$/u;
   atRisk.sort(
     (left, right) =>
-      Number(env.test(left) === false) - Number(env.test(right) === false) ||
+      Number(!env.test(left)) - Number(!env.test(right)) ||
       left.split("/").length - right.split("/").length ||
       byName(left, right),
   );
@@ -215,7 +218,7 @@ async function verdictOf(
   if (budget.entries < 0 || Date.now() > budget.until) {
     return "unknown";
   }
-  let info;
+  let info = undefined;
   try {
     info = await lstat(entry);
   } catch {
@@ -273,16 +276,14 @@ async function fileVerdict(
   main: string,
   budget: Budget,
 ): Promise<Verdict> {
-  let copy: string;
+  let copy = "";
   try {
     copy = await realpath(main);
   } catch (error) {
     // No such file in the checkout: lost with the worktree. Anything else is not known.
-    return ["ENOENT", "ENOTDIR"].includes(
-      (error as NodeJS.ErrnoException).code ?? "",
-    )
-      ? "unsaved"
-      : "unknown";
+    const code =
+      error instanceof Error && "code" in error ? error.code : undefined;
+    return code === "ENOENT" || code === "ENOTDIR" ? "unsaved" : "unknown";
   }
   // A link of the checkout's into this worktree is no copy: the removal deletes what it names.
   if (copy === budget.real || copy.startsWith(`${budget.real}/`)) {
@@ -310,28 +311,24 @@ async function fileVerdict(
 }
 
 /** What a read gave, or null when the time for reading ran out first. */
-function within(
+async function within(
   reading: Promise<Buffer>,
   budget: Budget,
 ): Promise<Buffer | null> {
-  return new Promise((settle) => {
-    const timer = setTimeout(
-      () => {
-        settle(null);
-      },
-      Math.max(0, budget.until - Date.now()),
-    );
-    reading.then(
-      (bytes) => {
-        clearTimeout(timer);
-        settle(bytes);
-      },
-      () => {
-        clearTimeout(timer);
-        settle(null);
-      },
-    );
-  });
+  const timeout = Promise.withResolvers<null>();
+  const timer = setTimeout(
+    () => {
+      timeout.resolve(null);
+    },
+    Math.max(0, budget.until - Date.now()),
+  );
+  try {
+    return await Promise.race([reading, timeout.promise]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Whether ignored files at risk keep a worktree: there are some, or the check did not end. */

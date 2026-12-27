@@ -3,20 +3,22 @@ import {
   classifyRemoteGitFailure,
   classifyRemoteGitOutput,
   isValidBranchRef,
+  hasAsciiControl,
   nonInteractiveRemoteGitArgs,
 } from "./remote-git";
 
 import {
-  type GitRunner,
   WORDS,
   GIT_MISSING,
   WorktreeFailure,
   refExists,
   failed,
 } from "./worktree-git";
-import type { WorktreeInput, WorktreeBaseSync } from "./worktree-types";
-/** Control characters that must never appear in a ref or remote argument. */
-const CONTROL = /[\u0000-\u001f\u007f]/u;
+import type {
+  GitRunner,
+  WorktreeInput,
+  WorktreeBaseSync,
+} from "./worktree-types";
 
 interface ResolvedBase {
   readonly start: string;
@@ -117,7 +119,7 @@ async function fetchRemoteBranch(
   if (
     remote === "" ||
     remote.startsWith("-") ||
-    CONTROL.test(remote) ||
+    hasAsciiControl(remote) ||
     !isValidBranchRef(remoteBranch) ||
     !trackingRef.startsWith("refs/remotes/") ||
     !isValidBranchRef(trackingRef.slice("refs/remotes/".length))
@@ -333,7 +335,7 @@ async function syncRemoteRef(
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line !== "")
-    .sort((left, right) => right.length - left.length);
+    .toSorted((left, right) => right.length - left.length);
   const remote = remotes.find((name) => shortName.startsWith(`${name}/`));
   const remoteBranch =
     remote === undefined ? "" : shortName.slice(remote.length + 1);
@@ -469,7 +471,9 @@ function splitRemoteShortName(
   remotes: readonly string[],
   shortName: string,
 ): DefaultRemoteCandidate | undefined {
-  const sorted = [...remotes].sort((left, right) => right.length - left.length);
+  const sorted = [...remotes].toSorted(
+    (left, right) => right.length - left.length,
+  );
   const remote = sorted.find((name) => shortName.startsWith(`${name}/`));
   if (remote === undefined) {
     return undefined;
@@ -496,13 +500,13 @@ function resolveDefaultRemoteCandidate(
   remotes: readonly string[],
   refs: ReadonlyMap<string, string>,
   defaults: ReadonlyMap<string, string>,
-  configuredDefaultBranch?: string | null | undefined,
+  configuredDefaultBranch?: string | null,
   taskBranchPrefix?: string,
 ): DefaultRemoteCandidate | undefined {
-  if (!remotes.length) {
-    return;
+  const preferred = remotes.includes("origin") ? "origin" : remotes[0];
+  if (preferred === undefined) {
+    return preferred;
   }
-  const preferred = remotes.includes("origin") ? "origin" : remotes[0]!;
   const configured = configuredDefaultBranch
     ?.trim()
     .replace(/^refs\/(heads|remotes)\//u, "");
@@ -520,7 +524,7 @@ function resolveDefaultRemoteCandidate(
     ...defaults.values(),
     refs.has("origin/main") ? "origin/main" : undefined,
     refs.has("origin/master") ? "origin/master" : undefined,
-    ...[...refs.keys()].filter((name) => /^[^/]+\/(main|master)$/u.test(name)),
+    ...[...refs.keys()].filter((ref) => /^[^/]+\/(main|master)$/u.test(ref)),
   ]) {
     if (name === undefined || name === "") {
       continue;
@@ -657,7 +661,7 @@ export async function resolveBaseSync(
     }
     // A project can select a branch before the repository has a remote.
     if (
-      !remotes.length &&
+      remotes.length === 0 &&
       defaultBranch !== undefined &&
       defaultBranch !== null &&
       defaultBranch !== ""
@@ -715,11 +719,13 @@ export async function resolveBaseSync(
             !isTaskBranchName(parsed.remoteBranch, taskBranchPrefix)
           );
         });
-        if (nonTaskRemotes.length === 1) {
-          const fallback = splitRemoteShortName(remotes, nonTaskRemotes[0]!);
-          if (fallback !== undefined) {
-            return syncDefaultRemoteTarget(runner, cwd, fallback);
-          }
+        const [only] = nonTaskRemotes;
+        const fallback =
+          nonTaskRemotes.length === 1 && only !== undefined
+            ? splitRemoteShortName(remotes, only)
+            : undefined;
+        if (fallback !== undefined) {
+          return syncDefaultRemoteTarget(runner, cwd, fallback);
         }
         // Preserve the project checkout as a last resort in repositories with no conventional default.
         return (

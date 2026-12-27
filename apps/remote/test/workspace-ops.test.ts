@@ -146,7 +146,7 @@ describe("workspace-ops aggregated RPC helpers", () => {
   it("keeps a status failure distinct from an unchanged path", async () => {
     const deps = makeDeps();
     const faulty: WorkspaceOpsDeps = {
-      git: (args, cwd, what, opts) =>
+      git: async (args, cwd, what, opts) =>
         args.includes("status")
           ? Promise.resolve({ ok: false, stdout: "", said: "status failed" })
           : deps.git(args, cwd, what, opts),
@@ -393,7 +393,7 @@ describe("workspace-ops aggregated RPC helpers", () => {
         items: [{ path: "a.ts" }, { path: "renamed.ts", from: "gone.ts" }],
       },
       {
-        git: (args, cwd, what, options) =>
+        git: async (args, cwd, what, options) =>
           options?.maxStdout !== undefined && args.includes("--unified=3")
             ? Promise.resolve({ ok: false, stdout: "", said: "too large" })
             : individual.git(args, cwd, what, options),
@@ -520,7 +520,7 @@ describe("workspace-ops aggregated RPC helpers", () => {
     const calls: string[] = [];
     const deps = makeDeps(calls);
     await Promise.all(
-      ["origin/main", "fork/main"].map((base) =>
+      ["origin/main", "fork/main"].map(async (base) =>
         workspaceStatus(
           {
             root: work,
@@ -580,8 +580,8 @@ describe("workspace-ops aggregated RPC helpers", () => {
       deps,
     );
     await fetchStarted;
-    await new Promise((done) => {
-      setTimeout(done, 50);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
     });
     for (const done of releases) {
       done();
@@ -664,8 +664,8 @@ describe("daemon workspace RPC capabilities", () => {
         });
         break;
       } catch {
-        await new Promise((r) => {
-          setTimeout(r, 25);
+        await new Promise((resolve) => {
+          setTimeout(resolve, 25);
         });
       }
     }

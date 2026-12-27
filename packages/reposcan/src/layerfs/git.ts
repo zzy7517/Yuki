@@ -1,8 +1,10 @@
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
-import type { GitRunner } from "../worktree-git";
+import { CLEANUP_STATUS_ARGS, cleanupBaseRef } from "../git";
+import type { GitRunner, TakingInput } from "../worktree-types";
 
 import { type RecordOfLayer } from "./records";
+
 export async function git(
   runner: GitRunner,
   cwd: string,
@@ -22,7 +24,7 @@ function assertCredentialFreeRemoteUrl(url: string): void {
     );
   }
   if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(url)) {
-    let parsed: URL;
+    let parsed: URL | undefined = undefined;
     try {
       parsed = new URL(url);
     } catch {
@@ -69,7 +71,7 @@ export async function validatedRemotesOf(
         continue;
       }
       const sepIdx = line.indexOf(" ");
-      if (sepIdx < 0) {
+      if (sepIdx === -1) {
         continue;
       }
       const value = line.slice(sepIdx + 1).trim();
@@ -161,7 +163,8 @@ export async function initializeLayerCheckout(
   path: string,
   layer: RecordOfLayer,
 ): Promise<void> {
-  if (!(await lstat(join(path, ".git"))).isDirectory()) {
+  const metadata = await lstat(join(path, ".git"));
+  if (!metadata.isDirectory()) {
     throw new Error("Workspace base changed during creation");
   }
   if (layer.sync === true) {
@@ -216,4 +219,53 @@ export async function initializeLayerCheckout(
     );
   }
   await syncDefaultRemoteHeads(runner, layer.source, path);
+}
+
+export async function layerStatus(
+  runner: GitRunner,
+  path: string,
+): Promise<string> {
+  const status = await git(runner, path, ...CLEANUP_STATUS_ARGS);
+  return status;
+}
+
+/** A layer may be discarded only when the project itself contains the task tip. */
+export async function layerTip(
+  runner: GitRunner,
+  input: TakingInput,
+  layer: RecordOfLayer,
+): Promise<{ head: string; onlyTask: boolean; landed: boolean }> {
+  const { path } = input;
+  const head = await git(runner, path, "rev-parse", "HEAD");
+  const branchRef = `refs/heads/${layer.branch}`;
+  const onlyTask =
+    (await git(
+      runner,
+      path,
+      "for-each-ref",
+      "--format=%(refname)",
+      "refs/heads",
+      "refs/tags",
+      "refs/stash",
+    )) === branchRef &&
+    (await git(runner, path, "branch", "--show-current")) === layer.branch;
+  // Never drop the only copy of a commit. Verify ancestry in the original project itself.
+  const projectPath = input.projectPath ?? "";
+  const named = input.base?.trim() ?? "";
+  const base =
+    input.deleteBranch === true &&
+    onlyTask &&
+    input.branch === layer.branch &&
+    projectPath !== ""
+      ? await cleanupBaseRef(runner, projectPath, named === "" ? "HEAD" : named)
+      : null;
+  if (base === null) {
+    return { head, onlyTask, landed: false };
+  }
+  const check = await runner.ask(
+    ["merge-base", "--is-ancestor", head, base],
+    projectPath,
+    "checking the task branch",
+  );
+  return { head, onlyTask, landed: check.ok };
 }

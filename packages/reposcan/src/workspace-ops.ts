@@ -37,6 +37,7 @@ import {
   resolveComparisonRange,
   type ComparisonRange,
 } from "./workspace-comparison";
+
 export { isValidBranchRef };
 export {
   defaultExec,
@@ -158,7 +159,9 @@ function gitFailure(reply: WorkspaceGitResult): Failure {
 function validItem(item: WorkspaceDiffBatchItem): boolean {
   return (
     validWorkspacePath(item.path) &&
-    (item.from == null || validWorkspacePath(item.from))
+    (item.from === undefined ||
+      item.from === null ||
+      validWorkspacePath(item.from))
   );
 }
 
@@ -280,7 +283,12 @@ async function fromStatus(
     return { error: "no_such_change" };
   }
   if (entry.change === "added" || entry.change === "untracked") {
-    return untrackedFileAsDiff(checkout.root, checkout.scope, entry);
+    const reply = await untrackedFileAsDiff(
+      checkout.root,
+      checkout.scope,
+      entry,
+    );
+    return reply;
   }
   return {
     diff: {
@@ -513,7 +521,7 @@ async function workingBatch(
       return batch.reply();
     }
   }
-  if (!unresolved.length) {
+  if (unresolved.length === 0) {
     return batch.reply();
   }
   const status = await deps.git(

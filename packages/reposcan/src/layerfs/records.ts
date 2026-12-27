@@ -90,7 +90,7 @@ export async function readLayerRecord(
 ): Promise<RecordOfLayer | undefined> {
   const text = await readFile(fileOf(path), "utf8").catch((error: unknown) => {
     if (missing(error)) {
-      return undefined;
+      return;
     }
     throw error;
   });
@@ -108,14 +108,9 @@ export async function readProjectRegistry(
   layerRoot: string,
 ): Promise<Record<string, LayerProjectMeta> | undefined> {
   const text = await readFile(projectsFileOf(layerRoot), "utf8").catch(
-    (error: unknown) => {
-      if (missing(error)) {
-        return "";
-      }
-      return undefined;
-    },
+    (error: unknown) => (missing(error) ? "" : null),
   );
-  if (text === undefined) {
+  if (text === null) {
     return undefined;
   }
   if (text === "") {
@@ -175,4 +170,19 @@ export async function touchLayerProject(
   const registry = (await readProjectRegistry(layerRoot)) ?? {};
   registry[project] = meta;
   await writeProjectRegistry(layerRoot, registry);
+}
+
+export function newLayerId(): string {
+  return `w${randomUUID().replaceAll("-", "")}`;
+}
+
+/** Publish an existing workspace's new state by replacing its record atomically. */
+export async function replaceLayerRecord(
+  path: string,
+  layer: RecordOfLayer,
+): Promise<void> {
+  const target = fileOf(path);
+  const temp = `${target}.${randomUUID()}`;
+  await writeFile(temp, JSON.stringify(layer), { flag: "wx", mode: 0o600 });
+  await rename(temp, target);
 }

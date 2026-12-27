@@ -64,7 +64,7 @@ function gitPath(value: string): string {
     return path;
   }
   const escapes: Record<string, string> = {
-    a: "\x07",
+    a: "\u0007",
     b: "\b",
     f: "\f",
     n: "\n",
@@ -76,7 +76,7 @@ function gitPath(value: string): string {
     .slice(1, -1)
     .replaceAll(/\\([abfnrtv"\\]|[0-7]{3})/gu, (_all, escaped: string) =>
       escaped.length === 3
-        ? String.fromCharCode(Number.parseInt(escaped, 8))
+        ? String.fromCodePoint(Number.parseInt(escaped, 8))
         : (escapes[escaped] ?? escaped),
     );
 }
@@ -95,7 +95,7 @@ export function readDiffOutput(
   let fresh = false;
   let seen = false;
   let shown = 0;
-  let hunk: WorkspaceDiffHunk | undefined;
+  let hunk: WorkspaceDiffHunk | undefined = undefined;
   for (const line of out.split("\n")) {
     if (line.startsWith("diff --git ")) {
       seen = true;
@@ -150,11 +150,12 @@ export function readDiffOutput(
     if (hunk === undefined || line === "") {
       continue;
     }
-    const kind = line.startsWith("+")
-      ? "add"
-      : line.startsWith("-")
-        ? "del"
-        : "context";
+    let kind: "add" | "del" | "context" = "context";
+    if (line.startsWith("+")) {
+      kind = "add";
+    } else if (line.startsWith("-")) {
+      kind = "del";
+    }
     if (kind === "context" && !line.startsWith(" ")) {
       continue;
     }
@@ -180,17 +181,18 @@ export function readDiffOutput(
   if (!seen) {
     return undefined;
   }
+  let change: WorkspaceDiffView["change"] = "modified";
+  if (from !== null) {
+    change = "renamed";
+  } else if (gone) {
+    change = "deleted";
+  } else if (fresh) {
+    change = "added";
+  }
   return boundedDiff({
     path,
     from,
-    change:
-      from !== null
-        ? "renamed"
-        : gone
-          ? "deleted"
-          : fresh
-            ? "added"
-            : "modified",
+    change,
     binary,
     truncated,
     hunks,
@@ -202,9 +204,9 @@ export function readDiffOutput(
 /** Extract the target path represented by a single `diff --git` section. */
 function sectionPath(section: string): string | undefined {
   let headerLine = "";
-  let oldPath: string | undefined;
-  let newPath: string | undefined;
-  let renameTo: string | undefined;
+  let oldPath: string | undefined = undefined;
+  let newPath: string | undefined = undefined;
+  let renameTo: string | undefined = undefined;
   for (const line of section.split("\n")) {
     if (headerLine === "") {
       headerLine = line;

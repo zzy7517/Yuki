@@ -77,15 +77,18 @@ export async function makePlaceListing(
         const git = file
           ? false
           : (entry.git ?? (await input.isRepository?.(at)) ?? false);
-        return {
+        const listed: PlaceEntry = {
           path: at,
           display: rules.display(at),
           name: entry.name,
-          ...(file ? { kind: "file" as const } : {}),
           hidden,
           git,
           projectId: null,
         };
+        if (file) {
+          listed.kind = "file";
+        }
+        return listed;
       }),
   );
   entries.sort(

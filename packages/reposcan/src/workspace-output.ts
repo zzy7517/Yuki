@@ -5,6 +5,7 @@ import {
 } from "@yuki/client-contracts";
 
 import type { StatusEntry } from "./workspace-types";
+
 export const CHANGES_MAX = 1000;
 export const UNCOUNTED_MAX = 200;
 /** List the workspace and look up individual changes with the same untracked-file policy. */
@@ -89,7 +90,7 @@ export function readStatusOutput(out: string): {
       continue;
     }
     let from: string | null = null;
-    if (letters[0] === "R" || letters[0] === "C") {
+    if (letters.startsWith("R") || letters.startsWith("C")) {
       from = records[at + 1] ?? null;
       at += 1;
     }
@@ -97,8 +98,10 @@ export function readStatusOutput(out: string): {
       path,
       from,
       change: changeOf(letters),
-      staged: letters[0] !== " " && letters[0] !== "?",
-      ...(letters[0] !== " " && letters[0] !== "?" && letters[1] !== " "
+      staged: !letters.startsWith(" ") && !letters.startsWith("?"),
+      ...(!letters.startsWith(" ") &&
+      !letters.startsWith("?") &&
+      letters[1] !== " "
         ? { unstaged: true }
         : {}),
     });
@@ -120,30 +123,31 @@ export async function statusChanges(
     one.change === "untracked" ||
     (one.change === "added" && !counted.has(one.path));
   const untrackedPaths = entries
-    .filter(isNewFile)
+    .filter((entry) => isNewFile(entry))
     .slice(0, UNCOUNTED_MAX)
     .map((one) => one.path);
 
   const newLines: LineCounts =
     untrackedPaths.length > 0 ? await countNewFiles(untrackedPaths) : new Map();
-  const changes: WorkspaceChangeView[] = entries.slice(0, CHANGES_MAX).map(
-    (one): WorkspaceChangeView => ({
-      path: one.path,
-      from: one.from,
-      change: one.change,
-      staged: one.staged,
-      ...(one.unstaged === true ? { unstaged: true } : {}),
-      ...(isNewFile(one)
-        ? (newLines.get(one.path) ?? { plus: 0, minus: 0 })
-        : one.change === "renamed"
-          ? {
-              plus: counted.get(one.path)?.plus ?? 0,
-              minus:
-                one.from === null ? 0 : (counted.get(one.from)?.minus ?? 0),
-            }
-          : (counted.get(one.path) ?? { plus: 0, minus: 0 })),
-    }),
-  );
+  const changes = entries
+    .slice(0, CHANGES_MAX)
+    .map((one): WorkspaceChangeView => {
+      const { path, from, change, staged } = one;
+      const counts = isNewFile(one) ? newLines : counted;
+      const minusPath = change === "renamed" ? from : path;
+      const view: WorkspaceChangeView = {
+        path,
+        from,
+        change,
+        staged,
+        plus: counts.get(path)?.plus ?? 0,
+        minus: minusPath === null ? 0 : (counts.get(minusPath)?.minus ?? 0),
+      };
+      if (one.unstaged === true) {
+        view.unstaged = true;
+      }
+      return view;
+    });
   const sum = (take: (one: WorkspaceChangeView) => number): number =>
     changes.reduce((total, one) => total + Math.max(0, take(one)), 0);
 
@@ -212,14 +216,14 @@ function parseRawPrefix(parts: readonly string[]): {
     const code = header.split(" ").at(-1)?.[0];
     const from = code === "R" ? (parts[next++] ?? null) : null;
     const path = parts[next++] ?? "";
-    const change =
-      code === "R"
-        ? "renamed"
-        : code === "A"
-          ? "added"
-          : code === "D"
-            ? "deleted"
-            : "modified";
+    let change: RawEntry["change"] = "modified";
+    if (code === "R") {
+      change = "renamed";
+    } else if (code === "A") {
+      change = "added";
+    } else if (code === "D") {
+      change = "deleted";
+    }
     entries.push({ path, from, change });
   }
   return { entries, next };
@@ -236,7 +240,9 @@ export function parseRawAndNumstat(out: string): WorkspaceChangeView[] {
       next += 2;
     }
     return {
-      ...entry,
+      path: entry.path,
+      from: entry.from,
+      change: entry.change,
       staged: false,
       plus: plus === "-" ? -1 : Number(plus),
       minus: minus === "-" ? -1 : Number(minus),

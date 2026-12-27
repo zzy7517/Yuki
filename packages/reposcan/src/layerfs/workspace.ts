@@ -1,8 +1,6 @@
-import { randomUUID } from "node:crypto";
 import {
   mkdir,
   realpath,
-  rename,
   rm,
   rmdir,
   unlink,
@@ -10,13 +8,12 @@ import {
 } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import type {
+  GitRunner,
   TakingInput,
   WorktreeTaking,
   Worktree,
   WorktreeInput,
 } from "../worktree-types";
-import { CLEANUP_STATUS_ARGS, cleanupBaseRef } from "../git";
-import type { GitRunner } from "../worktree-git";
 import { LayerCli, layerBinary, parseLayerCliError } from "./cli";
 import { serializeLayer } from "./serialize";
 
@@ -28,6 +25,7 @@ import {
   directoryDefinitelyGone,
   type RecordOfLayer,
   readLayerRecord,
+  replaceLayerRecord,
 } from "./records";
 import {
   LayerRecoveryError,
@@ -40,9 +38,10 @@ import {
   checkOrphan,
   layerDependency,
 } from "./mount";
-import { git, initializeLayerCheckout } from "./git";
+import { git, layerTip, layerStatus, initializeLayerCheckout } from "./git";
 import { seedLayer, fromTask } from "./seed";
 import { protectInFlightProject, pruneLayerProjectsLocked } from "./prune";
+
 async function openLayer(
   runner: GitRunner,
   cli: LayerCli,
@@ -62,8 +61,8 @@ async function openLayer(
     }
     await mkdir(path, { recursive: true, mode: 0o700 });
     const actual = await realpath(path);
-    const mount = (): Promise<Record<string, unknown>> =>
-      cli.call(
+    const mount = async (): Promise<Record<string, unknown>> => {
+      const resolved = await cli.call(
         "workspace",
         "mount",
         layer.project,
@@ -74,6 +73,8 @@ async function openLayer(
         "--name",
         layer.id,
       );
+      return resolved;
+    };
     const mountedAt = await mount().catch(async (error: unknown) => {
       if (parseLayerCliError(error)?.error !== "Exists") {
         throw error;
@@ -98,12 +99,7 @@ async function openLayer(
     await writeFile(marker(path), layer.id);
     await save(cli, path, layer);
     const { sync: _sync, ...readyLayer } = layer;
-    const temp = `${fileOf(path)}.${randomUUID()}`;
-    await writeFile(temp, JSON.stringify({ ...readyLayer, ready: true }), {
-      flag: "wx",
-      mode: 0o600,
-    });
-    await rename(temp, fileOf(path));
+    await replaceLayerRecord(path, { ...readyLayer, ready: true });
   }
   await owned(path, layer);
   return true;
@@ -181,15 +177,16 @@ export async function prepareLayer(
       };
       const dependency =
         base !== undefined && upstream
-          ? await fromTask(upstream, cli, (source) =>
-              seedLayer(
+          ? await fromTask(upstream, cli, async (source) => {
+              const resolved = await seedLayer(
                 runner,
                 cli,
                 input,
                 { source, base: `refs/heads/${base}`, branch },
                 registerTaskRecord,
-              ),
-            )
+              );
+              return resolved;
+            })
           : undefined;
       if (dependency) {
         baseGone = undefined;
@@ -326,7 +323,7 @@ export async function unmountLayer(
     return { outcome: "skipped", reason: "not-layerfs" };
   }
   return serializeLayer(fileOf(within), async () => {
-    const layer = await readLayerRecord(within).catch(() => undefined);
+    const layer = await readLayerRecord(within).catch(() => {});
     if (!layer || !layer.ready) {
       return { outcome: "skipped", reason: "not-layerfs" };
     }
@@ -408,53 +405,18 @@ export async function takeLayer(
       await openLayer(runner, cli, path, layer);
     }
     await owned(path, layer);
-    const status = await git(runner, path, ...CLEANUP_STATUS_ARGS);
+    const status = await layerStatus(runner, path);
     if (status !== "" && input.discardChanges !== true) {
       return { result: "kept", why: "uncommitted" };
     }
-    const head = await git(runner, path, "rev-parse", "HEAD");
-    const branchRef = `refs/heads/${layer.branch}`;
-    const onlyTask =
-      (await git(
-        runner,
-        path,
-        "for-each-ref",
-        "--format=%(refname)",
-        "refs/heads",
-        "refs/tags",
-        "refs/stash",
-      )) === branchRef &&
-      (await git(runner, path, "branch", "--show-current")) === layer.branch;
-    // Never drop the only copy of a commit. Verify ancestry in the original project itself.
-    const projectPath = input.projectPath ?? "";
-    const named = input.base?.trim() ?? "";
-    const base =
-      input.deleteBranch === true &&
-      onlyTask &&
-      input.branch === layer.branch &&
-      projectPath !== ""
-        ? await cleanupBaseRef(
-            runner,
-            projectPath,
-            named === "" ? "HEAD" : named,
-          )
-        : null;
-    const landed =
-      base !== null &&
-      (
-        await runner.ask(
-          ["merge-base", "--is-ancestor", head, base],
-          projectPath,
-          "checking the task branch",
-        )
-      ).ok;
+    const { head, onlyTask, landed } = await layerTip(runner, input, layer);
     if (status !== "" && !onlyTask) {
       return { result: "kept", why: "uncommitted" };
     }
     await save(cli, path, layer);
     if (
       (await git(runner, path, "rev-parse", "HEAD")) !== head ||
-      (await git(runner, path, ...CLEANUP_STATUS_ARGS)) !== status
+      (await layerStatus(runner, path)) !== status
     ) {
       throw new Error("Task changed while saving");
     }
@@ -488,12 +450,7 @@ export async function takeLayer(
       if (fresh) {
         await serializeLayer(cli.root, async () => {
           await cli.call("branch", "fork", fresh.project, fresh.id, "main");
-          const temp = `${fileOf(path)}.${randomUUID()}`;
-          await writeFile(temp, JSON.stringify(fresh), {
-            flag: "wx",
-            mode: 0o600,
-          });
-          await rename(temp, fileOf(path));
+          await replaceLayerRecord(path, fresh);
           releaseFresh?.();
         });
       }
@@ -517,13 +474,7 @@ export async function takeLayer(
     } finally {
       releaseFresh?.();
     }
-    return {
-      result: "removed",
-      branch: landed
-        ? "deleted"
-        : input.deleteBranch === true
-          ? "kept"
-          : "none",
-    };
+    const retained = input.deleteBranch === true ? "kept" : "none";
+    return { result: "removed", branch: landed ? "deleted" : retained };
   });
 }

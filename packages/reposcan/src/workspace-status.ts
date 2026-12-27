@@ -19,6 +19,7 @@ import {
   compareWorkspace,
   refreshRemoteLocal,
 } from "./workspace-comparison";
+
 export const COUNT_LINES_MAX = 2000;
 const COUNT_BYTES_MAX = 4 * 1024 * 1024;
 const FILE_TYPE_SAMPLE_BYTES = 8192;
@@ -32,13 +33,11 @@ export async function countFileLinesLocal(
     return undefined;
   }
   const full = join(root, relPath);
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  let handle: Awaited<ReturnType<typeof open>> | undefined = undefined;
   try {
     handle = await open(
       full,
-      constants.O_RDONLY |
-        (constants.O_NOFOLLOW ?? 0) |
-        (constants.O_NONBLOCK ?? 0),
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
     );
     const info = await handle.stat();
     if (!info.isFile()) {
@@ -67,25 +66,22 @@ export async function countFileLinesLocal(
           return { plus: -1, minus: -1 };
         }
       }
-      for (let i = 0; i < bytesRead; i++) {
-        if (slice[i] === 0x0a) {
+      for (let i = 0; i < bytesRead && lines < COUNT_LINES_MAX; i++) {
+        if (slice[i] === 10) {
           lines += 1;
-          if (lines >= COUNT_LINES_MAX) {
-            break;
-          }
         }
       }
       lastByte = slice[bytesRead - 1] ?? 0;
       totalRead += bytesRead;
     }
-    if (totalRead > 0 && lastByte !== 0x0a && lines < COUNT_LINES_MAX) {
+    if (totalRead > 0 && lastByte !== 10 && lines < COUNT_LINES_MAX) {
       lines += 1;
     }
     return { plus: lines, minus: 0 };
   } catch {
     return undefined;
   } finally {
-    await handle?.close().catch(() => undefined);
+    await handle?.close().catch(() => {});
   }
 }
 
@@ -188,29 +184,24 @@ export async function workspaceStatus(
     return { error: "git_failed", detail: statusReply.said.slice(0, 300) };
   }
 
-  let counted: Map<string, { plus: number; minus: number }>;
+  let counted = new Map<string, { plus: number; minus: number }>();
   if (numstatReply.ok) {
     counted = parseNumstat(numstatReply.stdout);
-  } else {
+  } else if (headReply.ok || headReply.said !== "reading HEAD (exit 1)") {
     // Only an unborn branch has no HEAD. Any other failure when HEAD exists is a real error.
-    if (headReply.ok || headReply.said !== "reading HEAD (exit 1)") {
-      return {
-        error: "git_failed",
-        detail: (headReply.ok ? numstatReply.said : headReply.said).slice(
-          0,
-          300,
-        ),
-      };
-    }
-    counted = new Map();
+    return {
+      error: "git_failed",
+      detail: (headReply.ok ? numstatReply.said : headReply.said).slice(0, 300),
+    };
   }
 
   const { branch, entries } = readStatusOutput(statusReply.stdout);
   // Wave 2: count untracked files locally via fs IN PARALLEL with branch comparison resolution.
   const [changes, comparison] = await Promise.all([
-    statusChanges(entries, counted, (paths) =>
-      countNewFilesLocal(req.root, paths),
-    ),
+    statusChanges(entries, counted, async (paths) => {
+      const resolved = await countNewFilesLocal(req.root, paths);
+      return resolved;
+    }),
     compareWorkspace(
       { req, deps, refsReply, headReply },
       branch,

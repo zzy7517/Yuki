@@ -32,7 +32,7 @@ type MountState = "mounted" | "unmounted" | "broken";
 export async function probeMount(path: string): Promise<MountState> {
   const entry = await lstat(path).catch((error: unknown) => {
     if (missing(error)) {
-      return undefined;
+      return null;
     }
     if (isBrokenMountError(error)) {
       return "broken" as const;
@@ -42,7 +42,7 @@ export async function probeMount(path: string): Promise<MountState> {
   if (entry === "broken") {
     return "broken";
   }
-  if (entry === undefined) {
+  if (entry === null) {
     return "unmounted";
   }
   if (!entry.isDirectory()) {
@@ -80,6 +80,7 @@ export class LayerRecoveryError extends Error {
     super(`LayerFS mount unresponsive (I/O error). ${recovery} ${detail}`, {
       cause,
     });
+    this.name = "LayerRecoveryError";
   }
 }
 
@@ -93,7 +94,8 @@ async function saveBrokenMount(
   layer: RecordOfLayer,
 ): Promise<string> {
   try {
-    const target = join(await realpath(dirname(resolve(path))), basename(path));
+    const parent = dirname(resolve(path));
+    const target = join(await realpath(parent), basename(path));
     const handle = `host:${layer.id}`;
     const { items, next_cursor, not_listed } = await cli.call(
       "workspace",
@@ -106,9 +108,10 @@ async function saveBrokenMount(
     );
     if (
       !Array.isArray(items) ||
-      next_cursor != null ||
-      (not_listed != null &&
-        (!Array.isArray(not_listed) || not_listed.length !== 0))
+      (next_cursor !== undefined && next_cursor !== null) ||
+      (not_listed !== undefined &&
+        not_listed !== null &&
+        (!Array.isArray(not_listed) || not_listed.length > 0))
     ) {
       throw new Error("Missing LayerFS registry");
     }
@@ -162,11 +165,16 @@ export async function cliFor(path: string): Promise<LayerCli> {
   return new LayerCli(bin, rootOf(path));
 }
 
+async function realDirectory(path: string): Promise<boolean> {
+  const entry = await lstat(path);
+  return entry.isDirectory();
+}
+
 export async function owned(path: string, layer: RecordOfLayer): Promise<void> {
   try {
     if (
-      !(await lstat(path)).isDirectory() ||
-      !(await lstat(join(path, ".git"))).isDirectory() ||
+      !(await realDirectory(path)) ||
+      !(await realDirectory(join(path, ".git"))) ||
       (await readFile(marker(path), "utf8")) !== layer.id
     ) {
       throw new Error("The workspace does not match its mount record");
@@ -232,7 +240,7 @@ export async function checkpointWorkspace(
   const resolvedRoot = resolve(root);
   if (
     parent !== resolvedRoot &&
-    parent !== (await realpath(resolvedRoot).catch(() => undefined))
+    parent !== (await realpath(resolvedRoot).catch(() => {}))
   ) {
     return false;
   }

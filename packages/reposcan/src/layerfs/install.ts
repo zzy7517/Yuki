@@ -63,7 +63,7 @@ export async function layerPackages(
   const raw = await readFile(join(directory, "packages.json"), "utf8").catch(
     (error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") {
-        return undefined;
+        return;
       }
       throw error;
     },
@@ -79,7 +79,7 @@ export async function layerPackages(
     const archive = await stat(join(directory, `${pin.sha256}.tar.gz`)).catch(
       (error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") {
-          return undefined;
+          return;
         }
         throw error;
       },
@@ -94,7 +94,11 @@ export async function layerPackages(
 }
 
 export function parseLayerPackages(catalog: unknown): LayerPackages {
-  if (!catalog || typeof catalog !== "object" || Array.isArray(catalog)) {
+  if (
+    catalog === null ||
+    typeof catalog !== "object" ||
+    Array.isArray(catalog)
+  ) {
     throw new Error("Invalid LayerFS catalog");
   }
   const packages: LayerPackages = {};
@@ -275,7 +279,8 @@ async function verify(root: string, bin: string): Promise<void> {
       throw new Error("Invalid save");
     }
   } finally {
-    if ((await cli.call("workspace", "unmount", handle)).ok !== true) {
+    const reply = await cli.call("workspace", "unmount", handle);
+    if (reply.ok !== true) {
       throw new Error("Unmount failed");
     }
     await rmdir(target);

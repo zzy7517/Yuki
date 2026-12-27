@@ -21,7 +21,17 @@ export const NON_INTERACTIVE_REMOTE_GIT_ARGS = [
 const IS_SSH_COMMAND = /^(?:\S*\/)?ssh(?:\s|$)/u;
 
 /** Disallowed characters in git ref names (`git check-ref-format` + whitespace/control/glob/colon). */
-const INVALID_REF_CHARS = /[\u0000-\u0020\u007f~^:?*[\\]/u;
+const INVALID_REF_CHARS = /[ ~^:?*[\\]/u;
+
+export function hasAsciiControl(text: string): boolean {
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code < 32 || code === 127) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const AUTH_FAILURE_RE =
   /(?:authentication failed|could not read username|could not read password|permission denied|publickey|host key verification failed|terminal prompts disabled|invalid username or (?:password|token)|support for password authentication was removed|returned error:\s*40[13]\b|access denied|authorization failed|not authorized|could not authenticate|bad credentials|passphrase)/iu;
@@ -58,7 +68,7 @@ export function isValidBranchRef(branch: string): boolean {
   if (branch.includes("..") || branch.includes("@{")) {
     return false;
   }
-  if (INVALID_REF_CHARS.test(branch)) {
+  if (hasAsciiControl(branch) || INVALID_REF_CHARS.test(branch)) {
     return false;
   }
   for (const part of branch.split("/")) {

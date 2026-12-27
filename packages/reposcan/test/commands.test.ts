@@ -9,8 +9,8 @@ import {
 } from "../src/commands";
 
 describe("checkout commands", () => {
-  let home: string;
-  let env: NodeJS.ProcessEnv;
+  let home = "";
+  let env: NodeJS.ProcessEnv = {};
 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "yuki-reposcan-command-"));

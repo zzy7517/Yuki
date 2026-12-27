@@ -1,13 +1,19 @@
 /** The checkout machine's process boundary. Keep command, environment and success policy at the call site. */
 import { execFile, type ExecFileOptions, spawn } from "node:child_process";
-import { promisify } from "node:util";
 
 type Options = Pick<ExecFileOptions, "env" | "cwd" | "maxBuffer" | "timeout">;
-const execute = promisify(execFile);
+
+function commandFailure(
+  error: Error,
+  stdout: string | Buffer,
+  stderr: string | Buffer,
+): Error {
+  return Object.assign(error, { stdout, stderr });
+}
 
 function endInput(child: ReturnType<typeof execFile>): void {
   // These commands are non-interactive. A child that already exited can close stdin first.
-  child.stdin?.on("error", () => undefined);
+  child.stdin?.on("error", () => {});
   child.stdin?.end();
 }
 
@@ -17,13 +23,24 @@ export async function runCommand(
   args: readonly string[],
   options: Options = {},
 ): Promise<{ stdout: string; stderr: string }> {
-  const running = execute(command, args, {
-    ...options,
-    windowsHide: true,
-    encoding: "utf8",
-  });
-  endInput(running.child);
-  return running;
+  const result = await new Promise<{ stdout: string; stderr: string }>(
+    (resolve, reject) => {
+      const child = execFile(
+        command,
+        args,
+        { ...options, windowsHide: true, encoding: "utf8" },
+        (error, stdout, stderr) => {
+          if (error !== null) {
+            reject(commandFailure(error, stdout, stderr));
+            return;
+          }
+          resolve({ stdout, stderr });
+        },
+      );
+      endInput(child);
+    },
+  );
+  return result;
 }
 
 /** Git index snapshots and blobs can contain arbitrary bytes. */
@@ -32,13 +49,24 @@ export async function readCommandBytes(
   args: readonly string[],
   options: Options,
 ): Promise<Buffer> {
-  const running = execute(command, args, {
-    ...options,
-    windowsHide: true,
-    encoding: "buffer",
-  });
-  endInput(running.child);
-  return (await running).stdout;
+  const result = await new Promise<{ stdout: Buffer; stderr: Buffer }>(
+    (resolve, reject) => {
+      const child = execFile(
+        command,
+        args,
+        { ...options, windowsHide: true, encoding: "buffer" },
+        (error, stdout, stderr) => {
+          if (error !== null) {
+            reject(commandFailure(error, stdout, stderr));
+            return;
+          }
+          resolve({ stdout, stderr });
+        },
+      );
+      endInput(child);
+    },
+  );
+  return result.stdout;
 }
 
 interface StreamOptions {
@@ -55,7 +83,7 @@ export async function streamCommandBytes(
   options: StreamOptions,
   consume: (chunk: Buffer) => void,
 ): Promise<void> {
-  await new Promise<void>((resolvePromise, rejectPromise) => {
+  await new Promise<void>((resolve, reject) => {
     const { label, expectedSize, timeoutMs } = options;
     const child = spawn(program, args, {
       env: options.env,
@@ -80,7 +108,7 @@ export async function streamCommandBytes(
         } catch {
           // Already exited.
         }
-      }, 250).unref?.();
+      }, 250).unref();
     };
 
     const fail = (error: Error): void => {
@@ -89,14 +117,14 @@ export async function streamCommandBytes(
       }
       settled = true;
       clearTimeout(timer);
-      rejectPromise(error);
+      reject(error);
     };
 
     const timer = setTimeout(() => {
       killChild();
       fail(new Error(`${label} timed out after ${String(timeoutMs)} ms`));
     }, timeoutMs);
-    timer.unref?.();
+    timer.unref();
 
     child.stdout.on("data", (chunk: Buffer) => {
       if (settled) {
@@ -141,7 +169,7 @@ export async function streamCommandBytes(
       settled = true;
       clearTimeout(timer);
       if (code !== 0) {
-        rejectPromise(
+        reject(
           new Error(
             Buffer.concat(err).toString("utf8").trim() ||
               `${label} exited ${String(code)}`,
@@ -150,14 +178,14 @@ export async function streamCommandBytes(
         return;
       }
       if (bytes !== expectedSize) {
-        rejectPromise(
+        reject(
           new Error(
             `${label} size mismatch (${String(bytes)} !== ${String(expectedSize)})`,
           ),
         );
         return;
       }
-      resolvePromise();
+      resolve();
     });
   });
 }

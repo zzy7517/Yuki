@@ -8,7 +8,7 @@ export {
   layerPaths,
   LayerRecoveryError,
 } from "./mount";
-export { GIT_BLOB_TIMEOUT_MS } from "./seed";
+export { GIT_BLOB_TIMEOUT_MS } from "./seed-digest";
 export { pruneLayerProjects, type PruneLayerOptions } from "./prune";
 export {
   prepareLayer,

@@ -102,6 +102,22 @@ export async function prepareInstallPoint(
     }
     return "none";
   };
+  async function backfill(workspaceDirs: readonly string[]): Promise<boolean> {
+    await release(entry);
+    try {
+      const added = await cloneMissingWorkspaceDirs(entry, workspaceDirs, at);
+      if (added.length > 0) {
+        await touchMarker(entry);
+        return true;
+      }
+    } catch (error) {
+      input.warn(
+        `[deps] could not backfill workspace dependencies of ${point.directory}: ${said(error)}`,
+      );
+    }
+    return false;
+  }
+
   // Something is already there: the executor made it, or an earlier run of this task did. Left
   // alone, and kept if it is not kept yet — it cost what it cost, and the next task can have it.
   if (occupied(target)) {
@@ -113,22 +129,7 @@ export async function prepareInstallPoint(
         hasMissingWorkspaceDirs(ready.workspaceDirs, at) &&
         (await compatibleWorkspaceRoot(entry, at))
       ) {
-        await release(entry);
-        try {
-          const added = await cloneMissingWorkspaceDirs(
-            entry,
-            ready.workspaceDirs,
-            at,
-          );
-          if (added.length > 0) {
-            await touchMarker(entry);
-            backfilled = true;
-          }
-        } catch (error) {
-          input.warn(
-            `[deps] could not backfill workspace dependencies of ${point.directory}: ${said(error)}`,
-          );
-        }
+        backfilled = await backfill(ready.workspaceDirs);
       }
       await relocatePnpmWorkspaceState(at);
     }
@@ -160,7 +161,14 @@ export async function prepareInstallPoint(
   // arrives while another is installing this lockfile waits for the marker and clones what it
   // kept — without holding the lock across the copy, so the waiters that arrived with it clone
   // side by side rather than one cloning while the next times out into another install.
-  let holding = await hold(entry, () => keptHere(entry, point), input.warn);
+  let holding = await hold(
+    entry,
+    async () => {
+      const resolved = await keptHere(entry, point);
+      return resolved;
+    },
+    input.warn,
+  );
   try {
     const waited = await readKeptMarker(entry, point);
     if (waited !== null) {
@@ -168,7 +176,7 @@ export async function prepareInstallPoint(
         await release(entry);
         holding = false;
       }
-      return clone(waited);
+      return await clone(waited);
     }
     const seeded = await seedFromSibling(input, point, entry, at);
     if (seeded === undefined && occupied(target)) {
@@ -215,7 +223,7 @@ export async function listCachedDeps(
   projectId: string,
 ): Promise<readonly CachedDepEntry[]> {
   const projectDir = join(cacheRoot, projectId);
-  let entries;
+  let entries = undefined;
   try {
     entries = await readdir(projectDir, { withFileTypes: true });
   } catch {
@@ -227,7 +235,7 @@ export async function listCachedDeps(
       continue;
     }
     const splitAt = item.name.lastIndexOf(SPLIT);
-    if (splitAt < 0) {
+    if (splitAt === -1) {
       continue;
     }
     const marker = await readMarker(join(projectDir, item.name));
@@ -375,7 +383,7 @@ async function discardSeeded(trees: readonly SeededTree[]): Promise<void> {
     if (item === undefined) {
       continue;
     }
-    const current = await lstat(item.path).catch(() => undefined);
+    const current = await lstat(item.path).catch(() => {});
     if (current?.dev === item.dev && current.ino === item.ino) {
       await discardCopy(item.path).catch(() => {});
     }
@@ -421,7 +429,7 @@ async function cloneMissingWorkspaceDirs(
         continue;
       }
       const pkgDir = join(installRoot, subRel);
-      const pkgInfo = await lstat(pkgDir).catch(() => undefined);
+      const pkgInfo = await lstat(pkgDir).catch(() => {});
       if (pkgInfo?.isDirectory() !== true) {
         continue;
       }
@@ -483,7 +491,7 @@ async function seedFromSibling(
   installRoot: string,
 ): Promise<SeededTree[] | undefined> {
   const projectDir = join(input.cacheRoot, input.projectId);
-  let entries;
+  let entries = undefined;
   try {
     entries = readdirSync(projectDir, { withFileTypes: true });
   } catch {
@@ -514,7 +522,7 @@ async function seedFromSibling(
     if (marker === null) {
       continue;
     }
-    let mtimeMs: number;
+    let mtimeMs = 0;
     try {
       mtimeMs = statSync(join(candidate, MARKER)).mtimeMs;
     } catch {
@@ -549,7 +557,8 @@ async function keep(
   const at = join(input.worktreePath, point.directory);
   const from = join(at, DEPENDENCIES);
   try {
-    if (!(await lstat(from)).isDirectory()) {
+    const fromInfo = await lstat(from);
+    if (!fromInfo.isDirectory()) {
       return false;
     }
   } catch {
@@ -607,7 +616,16 @@ async function keepIfNoOneElseIs(
   point: InstallPoint,
   entry: string,
 ): Promise<boolean> {
-  if (!(await hold(entry, () => keptHere(entry, point), input.warn))) {
+  if (
+    !(await hold(
+      entry,
+      async () => {
+        const resolved = await keptHere(entry, point);
+        return resolved;
+      },
+      input.warn,
+    ))
+  ) {
     return false;
   }
   try {
@@ -655,13 +673,18 @@ async function hold(
       }
       return true;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+      if (
+        !(error instanceof Error) ||
+        !("code" in error) ||
+        error.code !== "EEXIST"
+      ) {
         warn(`[deps] could not lock ${entry}: ${said(error)}`);
         return false;
       }
     }
     try {
-      if (Date.now() - (await stat(lock)).mtimeMs > HOLD_STALE_MS) {
+      const info = await stat(lock);
+      if (Date.now() - info.mtimeMs > HOLD_STALE_MS) {
         // A task that held this and died: taken, and tried again.
         await rm(lock, { force: true });
         continue;
@@ -693,7 +716,8 @@ function occupied(path: string): boolean {
  * --reflink=auto, so no second copy can descend into a partial first attempt.
  */
 async function cloneTree(from: string, to: string): Promise<Stats> {
-  if (!(await lstat(from)).isDirectory()) {
+  const fromInfo = await lstat(from);
+  if (!fromInfo.isDirectory()) {
     throw new Error(`Expected a directory at ${from}`);
   }
   const parent = dirname(to);
@@ -717,8 +741,9 @@ async function cloneTree(from: string, to: string): Promise<Stats> {
 
 /** cp -a preserves read-only directories. Only change permissions inside a discarded copy. */
 async function discardCopy(path: string): Promise<void> {
-  const remove = (): Promise<void> =>
-    rm(path, { recursive: true, force: true });
+  const remove = async (): Promise<void> => {
+    await rm(path, { recursive: true, force: true });
+  };
   try {
     await remove();
   } catch (error) {
@@ -756,7 +781,7 @@ function directoryGroupOf(
     return directorySegment(marker.directory);
   }
   const splitAt = entryNameStr.lastIndexOf(SPLIT);
-  return splitAt >= 0 ? entryNameStr.slice(0, splitAt) : "";
+  return splitAt !== -1 ? entryNameStr.slice(0, splitAt) : "";
 }
 
 /**
@@ -773,7 +798,7 @@ async function pruneDirectoryOverflow(
   if (maxPerDirectory <= 0) {
     return 0;
   }
-  let entries;
+  let entries = undefined;
   try {
     entries = readdirSync(projectDir, { withFileTypes: true });
   } catch {
@@ -848,7 +873,7 @@ export async function evictStale(
   maxPerDirectory: number = MAX_KEPT_PER_DIRECTORY,
 ): Promise<number> {
   let evicted = 0;
-  let projects;
+  let projects = undefined;
   try {
     projects = readdirSync(cacheRoot, { withFileTypes: true });
   } catch {
@@ -859,7 +884,7 @@ export async function evictStale(
       continue;
     }
     const projectDir = join(cacheRoot, project.name);
-    let entries;
+    let entries = undefined;
     try {
       entries = readdirSync(projectDir, { withFileTypes: true });
     } catch {

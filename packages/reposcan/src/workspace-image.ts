@@ -7,6 +7,14 @@ import {
 
 type Size = Pick<WorkspaceImage, "width" | "height">;
 
+const JPEG_START = 65_496;
+const JPEG_END = 65_497;
+const JPEG_MARKER = 255;
+const JPEG_SCAN = 218;
+const VP8L_SIGNATURE = 47;
+const VP8_FRAME_CODE = 10_289_450;
+const VP8_SIZE_MASK = 2 ** 14 - 1;
+const GIF_TRAILER = 59;
 // Check the container and bound the actual frame before handing compressed pixels
 // to the client's image decoder. Animated containers have no single-frame budget.
 async function png(b: Buffer): Promise<Size | undefined> {
@@ -23,7 +31,7 @@ async function png(b: Buffer): Promise<Size | undefined> {
   const channels = [1, 0, 3, 1, 2, 0, 4][color];
   if (
     channels === undefined ||
-    !Boolean(channels) ||
+    channels === 0 ||
     ![1, 2, 4, 8, 16].includes(depth) ||
     (depth < 8 && color !== 0 && color !== 3) ||
     (depth === 16 && color === 3) ||
@@ -61,24 +69,13 @@ async function png(b: Buffer): Promise<Size | undefined> {
       // Some renderers quietly leave an empty rectangle for a broken IDAT.
       // Stream and discard scanlines, stopping at the declared pixel budget.
       const row = Math.ceil((width * channels * depth) / 8) + 1;
-      const maxBytes =
-        (row + (b[28] !== undefined && Boolean(b[28]) ? 12 : 0)) * height;
-      const inflater = createInflate();
-      let total = 0;
-      try {
-        inflater.end(pixels.subarray(0, used));
-        for await (const chunk of inflater) {
-          total += chunk.length;
-          if (total > maxBytes) {
-            return;
-          }
-        }
-      } catch {
-        return;
-      }
       if (
-        !total ||
-        ((b[28] === undefined || !Boolean(b[28])) && total !== row * height)
+        !(await validScanlines(
+          pixels.subarray(0, used),
+          row,
+          height,
+          b[28] === 1,
+        ))
       ) {
         return;
       }
@@ -89,20 +86,46 @@ async function png(b: Buffer): Promise<Size | undefined> {
   return undefined;
 }
 
+async function validScanlines(
+  data: Buffer,
+  row: number,
+  height: number,
+  interlaced: boolean,
+): Promise<boolean> {
+  const maxBytes = (row + (interlaced ? 12 : 0)) * height;
+  const inflater = createInflate();
+  let total = 0;
+  try {
+    inflater.end(data);
+    for await (const chunk of inflater) {
+      if (!Buffer.isBuffer(chunk)) {
+        return false;
+      }
+      total += chunk.length;
+      if (total > maxBytes) {
+        return false;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return total > 0 && (interlaced || total === row * height);
+}
+
 function jpeg(b: Buffer): Size | undefined {
   if (
     b.length < 4 ||
-    b.readUInt16BE() !== 0xff_d8 ||
-    b.readUInt16BE(b.length - 2) !== 0xff_d9
+    b.readUInt16BE() !== JPEG_START ||
+    b.readUInt16BE(b.length - 2) !== JPEG_END
   ) {
     return;
   }
   let size: Size | undefined;
   for (let i = 2; i + 4 <= b.length; ) {
-    if (b[i++] !== 0xff) {
+    if (b[i++] !== JPEG_MARKER) {
       return;
     }
-    while (b[i] === 0xff) {
+    while (b[i] === JPEG_MARKER) {
       i++;
     }
     if (i + 3 > b.length) {
@@ -113,7 +136,7 @@ function jpeg(b: Buffer): Size | undefined {
     if (length < 2 || i + length > b.length - 2) {
       return;
     }
-    if (marker === 0xda) {
+    if (marker === JPEG_SCAN) {
       return length >= 8 && i + length < b.length - 2 ? size : undefined;
     }
     if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
@@ -165,22 +188,22 @@ function webp(b: Buffer): Size | undefined {
       }
     }
     if (type === "VP8 ") {
-      if (size || length <= 10 || b.readUIntBE(i + 3, 3) !== 0x9d_01_2a) {
+      if (size || length <= 10 || b.readUIntBE(i + 3, 3) !== VP8_FRAME_CODE) {
         return;
       }
       size = {
-        width: b.readUInt16LE(i + 6) & 0x3f_ff,
-        height: b.readUInt16LE(i + 8) & 0x3f_ff,
+        width: b.readUInt16LE(i + 6) & VP8_SIZE_MASK,
+        height: b.readUInt16LE(i + 8) & VP8_SIZE_MASK,
       };
     }
     if (type === "VP8L") {
-      if (size || length <= 5 || b[i] !== 0x2f) {
+      if (size || length <= 5 || b[i] !== VP8L_SIGNATURE) {
         return;
       }
       const bits = b.readUInt32LE(i + 1);
       size = {
-        width: (bits & 0x3f_ff) + 1,
-        height: ((bits >>> 14) & 0x3f_ff) + 1,
+        width: (bits & VP8_SIZE_MASK) + 1,
+        height: ((bits >>> 14) & VP8_SIZE_MASK) + 1,
       };
     }
     i += length + (length % 2);
@@ -188,19 +211,20 @@ function webp(b: Buffer): Size | undefined {
   return size;
 }
 
+const palette = (flags: number): number =>
+  (flags & 128) !== 0 ? 6 << (flags & 7) : 0;
+
 function gif(b: Buffer): Size | undefined {
   if (b.length < 14 || !/^GIF8[79]a$/u.test(b.toString("latin1", 0, 6))) {
     return;
   }
   const width = b.readUInt16LE(6),
     height = b.readUInt16LE(8);
-  const palette = (flags: number): number =>
-    flags & 128 ? 6 << (flags & 7) : 0;
   let frame = false;
   let i = 13 + palette(b.readUInt8(10));
   while (i < b.length) {
     const block = b[i++];
-    if (block === 0x3b) {
+    if (block === GIF_TRAILER) {
       return frame && i === b.length ? { width, height } : undefined;
     }
     if (block === 0x21) {
@@ -217,13 +241,13 @@ function gif(b: Buffer): Size | undefined {
       }
       frame = true;
       i += 10 + palette(b.readUInt8(i + 8)); // descriptor, local palette, LZW code size
-      if (b[i] === undefined || !Boolean(b[i])) {
+      if (b[i] === undefined || b[i] === 0) {
         return;
       }
     } else {
       return;
     }
-    while (i < b.length && b[i] !== undefined && Boolean(b[i])) {
+    while (i < b.length && b[i] !== undefined && b[i] !== 0) {
       i += 1 + b.readUInt8(i);
     }
     i++;

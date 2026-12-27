@@ -49,24 +49,28 @@ import { isValidBranchRef } from "./remote-git";
 
 import {
   failed,
-  type Build,
-  type GitReply,
-  type GitRunner,
   WorktreeFailure,
   WORDS,
   taskBranchExists,
 } from "./worktree-git";
-import type { WorktreeInput, Worktree } from "./worktree-types";
+import type {
+  Build,
+  GitReply,
+  GitRunner,
+  WorktreeInput,
+  Worktree,
+} from "./worktree-types";
 import { resolveBaseSync } from "./worktree-base";
+
 export {
   failed,
-  type Build,
-  type GitReply,
-  type GitRunner,
   WorktreeFailure,
   taskBranchExists,
 } from "./worktree-git";
 export type {
+  Build,
+  GitReply,
+  GitRunner,
   Worktree,
   WorktreeInput,
   WorktreeBaseSync,

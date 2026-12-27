@@ -37,7 +37,7 @@ export async function layerSettings(
     "utf8",
   ).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") {
-      return undefined;
+      return;
     }
     throw error;
   });
@@ -202,7 +202,7 @@ export async function installedLayer(
     }
     return selected;
   }
-  if (settings?.packageId !== undefined && settings?.packageId !== "") {
+  if (settings?.packageId !== undefined && settings.packageId !== "") {
     const bin = join(packageFolder(root, settings.packageId), "bin", "layerfs");
     if (await completeLayerBinary(bin, existing)) {
       return bin;

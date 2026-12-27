@@ -270,7 +270,10 @@ export class Places {
       entries: await this.#entries(path, true),
       files,
       drives: await this.#drives(),
-      isRepository: (at) => this.#isRepo(at),
+      isRepository: async (at) => {
+        const outcome = await this.#isRepo(at);
+        return outcome;
+      },
     });
   }
 
@@ -449,7 +452,10 @@ export class Places {
         byName(a.path, b.path),
     );
     const matches = await Promise.all(
-      ranked.slice(0, max).map(async ({ path }) => this.#match(path)),
+      ranked.slice(0, max).map(async ({ path }) => {
+        const match = await this.#match(path);
+        return match;
+      }),
     );
     return { query, matches, truncated: truncated || ranked.length > max };
   }

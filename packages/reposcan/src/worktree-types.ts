@@ -1,3 +1,34 @@
+/** Which program is asking: the two differ by where a page reads git's own words. */
+export type Build = "host" | "remote";
+
+/**
+ * Git's answer to a question: its stdout when it did as asked, else how it did not — there is
+ * no git to run, it did not answer in time, or it answered and not as asked — with what it said,
+ * or what was asked of it, for the log (`said`).
+ */
+export type GitReply =
+  | { readonly ok: true; readonly stdout: string }
+  | {
+      readonly ok: false;
+      readonly exitCode?: number;
+      readonly why: "missing" | "timeout" | "refused";
+      readonly said: string;
+    };
+
+/**
+ * How git is asked on this machine: the one thing each program gives of its own. `what` is the
+ * question, for what is said of it in the log when git itself said nothing. A question is asked
+ * in `cwd`, as `git -C <cwd> <args>`, with no shell between.
+ */
+export interface GitRunner {
+  readonly build: Build;
+  /** Optional custom git executable path (used by tests or custom installations). */
+  readonly gitProgram?: string | undefined;
+  /** Optional timeout budget (ms) for streaming individual git blobs (`git cat-file blob`). */
+  readonly blobTimeoutMs?: number | undefined;
+  ask(args: readonly string[], cwd: string, what: string): Promise<GitReply>;
+}
+
 /** Worktree lifecycle requests shared by native Git and LayerFS checkouts. */
 export interface WorktreeInput {
   readonly projectPath: string;

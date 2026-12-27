@@ -117,9 +117,8 @@ it.skipIf(process.platform === "win32")(
     ).toBe("enabled");
     expect(await layerBinary(offline, true)).toContain(pkg.sha256);
     expect(fetcher).toHaveBeenCalledTimes(3);
-    expect(
-      readFileSync(expectPresent(await layerBinary(root, true)), "utf8"),
-    ).toContain("host CLI");
+    const active = expectPresent(await layerBinary(root, true));
+    expect(readFileSync(active, "utf8")).toContain("host CLI");
   },
   20_000,
 );

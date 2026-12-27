@@ -65,6 +65,18 @@ export interface PruneLayerOptions {
   readonly now?: number;
 }
 
+function projectNotFound(output: string): boolean {
+  if (!output.trimStart().startsWith("{")) {
+    return false;
+  }
+  try {
+    const reply = parseJson(output);
+    return isRecord(reply) && reply.error === "NotFound";
+  } catch {
+    return false;
+  }
+}
+
 async function deleteLayerProject(
   cli: LayerCli,
   project: string,
@@ -85,18 +97,7 @@ async function deleteLayerProject(
         "stdout" in error && typeof error.stdout === "string"
           ? error.stdout
           : "";
-      for (const out of [stderr, stdout]) {
-        if (out.trimStart().startsWith("{")) {
-          try {
-            const parsed = parseJson(out);
-            if (isRecord(parsed) && parsed.error === "NotFound") {
-              return true;
-            }
-          } catch {
-            // Fall through and retain entry for next sweep.
-          }
-        }
-      }
+      return projectNotFound(stderr) || projectNotFound(stdout);
     }
     return false;
   }
@@ -114,14 +115,11 @@ export async function pruneLayerProjectsLocked(
   const maxUnreferenced =
     options.maxUnreferencedProjects ?? DEFAULT_MAX_UNREFERENCED_PROJECTS;
 
-  const entries = await readdir(layerRoot).catch((error: unknown) => {
-    if (missing(error)) {
-      return [] as string[];
-    }
-    return undefined;
-  });
+  const entries = await readdir(layerRoot).catch((error: unknown) =>
+    missing(error) ? [] : null,
+  );
   // Read failure means unknown: never delete projects when task records cannot be listed.
-  if (entries === undefined) {
+  if (entries === null) {
     return 0;
   }
 
@@ -145,21 +143,16 @@ export async function pruneLayerProjectsLocked(
       continue;
     }
     const raw = await readFile(join(layerRoot, file), "utf8").catch(
-      (error: unknown) => {
-        if (missing(error)) {
-          return "";
-        }
-        return undefined;
-      },
+      (error: unknown) => (missing(error) ? "" : null),
     );
     // Any unreadable or corrupt task record aborts pruning so an unknown reference is never dropped.
-    if (raw === undefined) {
+    if (raw === null) {
       return 0;
     }
     if (raw === "") {
       continue;
     }
-    let parsed: RecordOfLayer | undefined;
+    let parsed: RecordOfLayer | undefined = undefined;
     try {
       parsed = parseLayerRecordData(parseJson(raw));
     } catch {
@@ -183,8 +176,8 @@ export async function pruneLayerProjectsLocked(
     if (!hasTaskDir && (await directoryDefinitelyGone(parsed.source))) {
       await cli
         .call("branch", "remove", parsed.project, parsed.id)
-        .catch(() => undefined);
-      await unlink(join(layerRoot, file)).catch(() => undefined);
+        .catch(() => {});
+      await unlink(join(layerRoot, file)).catch(() => {});
       continue;
     }
 
@@ -194,13 +187,11 @@ export async function pruneLayerProjectsLocked(
   // Discover any unrecorded `tasks/p*` projects directly from LayerFS store if supported.
   const listed = await cli
     .call("project", "list", "--store", "tasks")
-    .catch(() => undefined);
+    .catch(() => {});
   if (listed && Array.isArray(listed.items)) {
     for (const item of listed.items) {
       if (
-        typeof item === "object" &&
-        item !== null &&
-        "project" in item &&
+        isRecord(item) &&
         typeof item.project === "string" &&
         isLayerProjectName(item.project) &&
         !(item.project in registry)
@@ -247,9 +238,8 @@ export async function pruneLayerProjectsLocked(
 
   const survivingBaselines: { project: string; touchedAt: number }[] = [];
   for (const list of keptBaselinesByGroup.values()) {
-    list.sort((a, b) => b.touchedAt - a.touchedAt);
-    for (let i = 0; i < list.length; i += 1) {
-      const entry = list[i]!;
+    const newest = list.toSorted((a, b) => b.touchedAt - a.touchedAt);
+    for (const [i, entry] of newest.entries()) {
       if (i >= maxBaselines) {
         toDelete.add(entry.project);
       } else {
@@ -298,12 +288,13 @@ export async function pruneLayerProjects(
   if (!hasLayerDir) {
     return 0;
   }
-  const bin = await layerBinary(resolvedRoot, true).catch(() => undefined);
+  const bin = await layerBinary(resolvedRoot, true).catch(() => {});
   if (bin === undefined || bin === "") {
     return 0;
   }
   const cli = new LayerCli(bin, layerRoot);
-  return serializeLayer(cli.root, () =>
-    pruneLayerProjectsLocked(resolvedRoot, cli, options),
-  );
+  return serializeLayer(cli.root, async () => {
+    const resolved = await pruneLayerProjectsLocked(resolvedRoot, cli, options);
+    return resolved;
+  });
 }

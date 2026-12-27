@@ -342,12 +342,14 @@ describe.skipIf(process.platform === "win32")(
         writeFileSync(join(first.path, "f"), "only on the upper layer");
         brokenMounts.set(resolve(first.path), "ENOTCONN");
         writeFileSync(join(home(), failure), "");
-        await expect(make(1)).rejects.toMatchObject({
-          message: expect.stringMatching(/LayerFS.*recovery/iu),
-          said: expect.stringMatching(
+        const failed = make(1);
+        await expect(failed).rejects.toThrow(/LayerFS.*recovery/iu);
+        await expect(failed).rejects.toHaveProperty(
+          "said",
+          expect.stringMatching(
             failure === "retained" ? /do not resend/u : /Busy|Dirty/u,
           ),
-        });
+        );
         const log = join(home(), "unmounts.log");
         if (failure === "fail-save") {
           expect(existsSync(log)).toBe(false);
@@ -374,9 +376,7 @@ describe.skipIf(process.platform === "win32")(
       const other = readFileSync(join(root(), ".layerfs", "task-2.json"));
       writeFileSync(record, other);
       brokenMounts.set(resolve(first.path), "EIO");
-      await expect(make(1)).rejects.toMatchObject({
-        message: expect.stringMatching(/LayerFS.*recovery/iu),
-      });
+      await expect(make(1)).rejects.toThrow(/LayerFS.*recovery/iu);
       expect(existsSync(join(home(), "unmounts.log"))).toBe(false);
       expect(readFileSync(join(second.path, "f"), "utf8")).toBe("base");
     }, 20_000);
@@ -388,24 +388,24 @@ describe.skipIf(process.platform === "win32")(
       renameSync(first.path, upper);
       mkdirSync(first.path);
       writeFileSync(join(home(), "retained"), "");
-      await expect(
-        prepareWorktree(
-          { ...runner, build: "remote" },
-          {
-            projectPath: project(),
-            root: root(),
-            projectId: "alpha",
-            number: 1,
-            known: first.branch,
-            place: first.path,
-          },
-        ),
-      ).rejects.toMatchObject({
-        message: expect.stringMatching(
-          /LayerFS.*recovery.*SSH host's Details/iu,
-        ),
-        said: expect.stringMatching(/do not resend/u),
-      });
+      const failed = prepareWorktree(
+        { ...runner, build: "remote" },
+        {
+          projectPath: project(),
+          root: root(),
+          projectId: "alpha",
+          number: 1,
+          known: first.branch,
+          place: first.path,
+        },
+      );
+      await expect(failed).rejects.toThrow(
+        /LayerFS.*recovery.*SSH host's Details/iu,
+      );
+      await expect(failed).rejects.toHaveProperty(
+        "said",
+        expect.stringMatching(/do not resend/u),
+      );
       expect(existsSync(join(home(), "unmounts.log"))).toBe(false);
     }, 20_000);
 

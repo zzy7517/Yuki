@@ -782,9 +782,9 @@ exit 1`);
         readFileSync(join(at, "node_modules", "by-the-manager.txt"), "utf8"),
       ).toBe("installed");
     }
-    expect(existsSync(await keptLock(cache, expectPresent(trees[0])))).toBe(
-      false,
-    );
+    const firstTree = expectPresent(trees[0]);
+    const lock = await keptLock(cache, firstTree);
+    expect(existsSync(lock)).toBe(false);
   });
 
   it("keeps a tree of its own for each directory that installs the same lockfile", async () => {

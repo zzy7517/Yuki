@@ -1,5 +1,4 @@
-/** Which program is asking: the two differ by where a page reads git's own words. */
-export type Build = "host" | "remote";
+import type { Build, GitReply, GitRunner } from "./worktree-types";
 
 /** Where a page reads git's words of a worktree that was not made: the host puts them there (`tasks/runner.ts`), or the SSH host's Details. */
 export const WORDS: Readonly<Record<Build, string>> = {
@@ -23,43 +22,16 @@ const GIT_TIMED_OUT = "Git did not answer in time.";
  * said); `said` is what git said, or what was asked of it, for the host's log, and on an SSH
  * machine for that host's Details.
  */
-export class WorktreeFailure extends Error {
+class WorktreeError extends Error {
   constructor(
     message: string,
     readonly said: string,
   ) {
     super(message);
-    this.name = "WorktreeFailure";
+    this.name = "WorktreeError";
   }
 }
-
-/**
- * Git's answer to a question: its stdout when it did as asked, else how it did not — there is
- * no git to run, it did not answer in time, or it answered and not as asked — with what it said,
- * or what was asked of it, for the log (`said`).
- */
-export type GitReply =
-  | { readonly ok: true; readonly stdout: string }
-  | {
-      readonly ok: false;
-      readonly exitCode?: number;
-      readonly why: "missing" | "timeout" | "refused";
-      readonly said: string;
-    };
-
-/**
- * How git is asked on this machine: the one thing each program gives of its own. `what` is the
- * question, for what is said of it in the log when git itself said nothing. A question is asked
- * in `cwd`, as `git -C <cwd> <args>`, with no shell between.
- */
-export interface GitRunner {
-  readonly build: Build;
-  /** Optional custom git executable path (used by tests or custom installations). */
-  readonly gitProgram?: string | undefined;
-  /** Optional timeout budget (ms) for streaming individual git blobs (`git cat-file blob`). */
-  readonly blobTimeoutMs?: number | undefined;
-  ask(args: readonly string[], cwd: string, what: string): Promise<GitReply>;
-}
+export { WorktreeError as WorktreeFailure };
 
 /** Only show-ref's explicit negative answer means a task branch is gone. */
 export async function taskBranchExists(
@@ -67,22 +39,21 @@ export async function taskBranchExists(
   cwd: string,
   branch: string,
 ): Promise<boolean> {
-  return refExists(runner, cwd, `refs/heads/${branch}`);
+  const exists = await refExists(runner, cwd, `refs/heads/${branch}`);
+  return exists;
 }
 
 /** The failure of a question git did not answer as asked, in the sentence of its kind. */
 export function failed(
   runner: GitRunner,
   answer: Extract<GitReply, { ok: false }>,
-): WorktreeFailure {
-  return new WorktreeFailure(
-    answer.why === "missing"
-      ? GIT_MISSING
-      : answer.why === "timeout"
-        ? GIT_TIMED_OUT
-        : refused(runner.build),
-    answer.said,
-  );
+): WorktreeError {
+  const reasons = {
+    missing: GIT_MISSING,
+    timeout: GIT_TIMED_OUT,
+    refused: refused(runner.build),
+  };
+  return new WorktreeError(reasons[answer.why], answer.said);
 }
 
 /** Check whether a full ref name exists in the repository; only exit 1 means absent. */

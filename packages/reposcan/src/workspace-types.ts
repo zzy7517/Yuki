@@ -15,14 +15,14 @@ export type WorkspaceOpError =
   | "file_io"
   | "git_failed";
 
-export type ComparisonOptions = {
+export interface ComparisonOptions {
   readonly base?: string | null;
   readonly remoteName?: string;
   readonly defaultBranch?: string | null;
   readonly explicitBase?: boolean;
   readonly taskBranchPrefix?: string;
   readonly savedComparison?: string | null;
-};
+}
 
 export type WorkspaceStatusRequest = ComparisonOptions & {
   readonly root: string;
@@ -73,13 +73,13 @@ export type WorkspaceDiffBatchReply =
     }
   | { readonly error: WorkspaceOpError; readonly detail?: string };
 
-export type WorkspacePullRequestRequest = {
+export interface WorkspacePullRequestRequest {
   readonly canonicalKey?: string;
   readonly remoteName?: string;
   readonly root: string;
   readonly scope: string;
   readonly branch?: string | null;
-};
+}
 
 export type WorkspacePullRequestReply = TaskWorkspacePullRequestResult;
 export type WorkspacePullRequestDetailsRequest = WorkspacePullRequestRequest & {

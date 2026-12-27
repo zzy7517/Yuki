@@ -3,6 +3,9 @@ import { constants } from "node:fs";
 import { access, readFile, stat, statfs } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 
+// Linux statfs filesystem types for ext, XFS, and Btrfs.
+const SUPPORTED_VOLUMES = new Set([61_267, 1_481_003_842, 2_435_016_766]);
+
 // Never source os-release or forward shell text from the execution machine.
 export function linuxDistribution(
   release: string,
@@ -105,11 +108,7 @@ export async function layerChecks(root: string): Promise<LayerChecks> {
     return { system };
   }
   const volume = await taskVolume(root);
-  if (
-    volume === undefined ||
-    !Boolean(volume) ||
-    ![0xef_53, 0x58_46_53_42, 0x91_23_68_3e].includes(volume)
-  ) {
+  if (volume === undefined || !SUPPORTED_VOLUMES.has(volume)) {
     return { system, block: "disk" };
   }
   const device = await access(

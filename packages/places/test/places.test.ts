@@ -399,9 +399,8 @@ describe("search", () => {
     expect((await places.search("eta")).matches.map((m) => m.display)).toEqual([
       String.raw`~\code\eta`,
     ]);
-    expect(
-      (await places.search(String.raw`D:\et`)).matches.map((m) => m.path),
-    ).toEqual([String.raw`D:\eta-data`]);
+    const drive = await places.search(String.raw`D:\et`);
+    expect(drive.matches.map((m) => m.path)).toEqual([String.raw`D:\eta-data`]);
     expect((await places.search("d:/")).matches.map((m) => m.path)).toEqual([
       "d:\\",
       String.raw`d:\eta-data`,

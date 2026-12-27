@@ -91,7 +91,7 @@ export async function defaultExec(
       "code" in error &&
       error.code === 1 &&
       "killed" in error &&
-      !error.killed &&
+      error.killed === false &&
       "stdout" in error &&
       typeof error.stdout === "string"
     ) {
@@ -108,7 +108,7 @@ export function detectPullRequestProvider(
   const trimmed = remoteUrl.trim();
   let host = "";
   const sshMatch = /^[^@\s]+@([^:/\s]+):/u.exec(trimmed);
-  if (sshMatch?.[1] !== undefined && sshMatch?.[1] !== "") {
+  if (sshMatch?.[1] !== undefined && sshMatch[1] !== "") {
     host = sshMatch[1].toLowerCase();
   } else {
     try {
@@ -465,28 +465,23 @@ async function findReview(
   // Legacy callers with no selected remote can still use a single non-origin remote.
   if ((url === undefined || url === "") && remoteName === undefined) {
     const only = await git("remote");
-    if (only === undefined) {
-      return;
-    }
     if (only === "") {
       return null;
     }
-    if (isValidBranchRef(only)) {
+    if (only !== undefined && isValidBranchRef(only)) {
       url = await git("remote", "get-url", only);
     }
   }
-  if (url === undefined || url === "") {
-    return;
-  }
-  const repo = reviewRepo(url);
+  const repo = url === undefined || url === "" ? undefined : reviewRepo(url);
   if (
+    url === undefined ||
     repo === undefined ||
     repo === "" ||
     (req.canonicalKey !== undefined &&
       req.canonicalKey !== "" &&
       canonicalRepoKey(url) !== req.canonicalKey)
   ) {
-    return;
+    return undefined;
   }
   const target = { root, repo, branch, details };
   const exec = deps.exec ?? defaultExec;

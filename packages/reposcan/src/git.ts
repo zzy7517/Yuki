@@ -13,7 +13,7 @@
  * ran again, a copy each, before both asked here.
  */
 
-import type { GitRunner } from "./worktree-git";
+import type { GitRunner } from "./worktree-types";
 
 /** Git reports missing identity differently with useConfigOnly and with an explicitly
  * empty name. A hook mentioning a config key can be refusing an unrelated change. */

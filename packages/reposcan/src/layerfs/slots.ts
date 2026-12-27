@@ -70,11 +70,13 @@ export async function layerMountSnapshot(
     return undefined;
   }
 
-  const activeForNew = (): Promise<boolean> =>
-    layerBinary(root, false).then(
+  const activeForNew = async (): Promise<boolean> => {
+    const outcome = await layerBinary(root, false).then(
       (found) => found !== undefined,
       () => false,
     );
+    return outcome;
+  };
 
   const homeInfo = await lstat(join(root, ".layerfs", "runtime", "home")).catch(
     () => undefined,
@@ -222,10 +224,14 @@ export async function setLayerMaxWorkspaces(
   }
 
   const layerDir = join(root, ".layerfs");
-  const probeSlots = (): Promise<LayerMountSlots | undefined> =>
-    layerMountSnapshot(root, { includeWhenInactive: true })
+  const probeSlots = async (): Promise<LayerMountSlots | undefined> => {
+    const outcome = await layerMountSnapshot(root, {
+      includeWhenInactive: true,
+    })
       .then((snap) => snap?.slots)
       .catch(() => undefined);
+    return outcome;
+  };
 
   return serializeLayer(layerDir, async () => {
     await mkdir(layerDir, { recursive: true, mode: 0o700 });

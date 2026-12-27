@@ -16,7 +16,7 @@ export function findWorkspaceModuleDirs(installRoot: string): string[] {
       return;
     }
     const current = rel === "" ? installRoot : join(installRoot, rel);
-    let entries;
+    let entries = undefined;
     try {
       entries = readdirSync(current, { withFileTypes: true });
     } catch {
@@ -50,7 +50,7 @@ export function findWorkspaceModuleDirs(installRoot: string): string[] {
     }
   };
   walk("", 1);
-  return found.sort(byName);
+  return found.toSorted(byName);
 }
 
 type PnpmLockfileState =
@@ -63,17 +63,18 @@ async function readPnpmLockfileDigest(
   installRoot: string,
 ): Promise<PnpmLockfileState> {
   const statePath = join(installRoot, DEPENDENCIES, PNPM_WORKSPACE_STATE);
-  let raw: string;
+  let raw = "";
   try {
     raw = await readFile(statePath, "utf8");
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
+    const code =
+      error instanceof Error && "code" in error ? error.code : undefined;
     if (code === "ENOENT" || code === "ENOTDIR") {
       return "missing";
     }
     return "unreadable";
   }
-  let parsed: unknown;
+  let parsed: unknown = undefined;
   try {
     parsed = JSON.parse(raw);
   } catch {
@@ -170,13 +171,13 @@ export async function relocatePnpmWorkspaceState(
   installRoot: string,
 ): Promise<void> {
   const statePath = join(installRoot, DEPENDENCIES, PNPM_WORKSPACE_STATE);
-  let raw: string;
+  let raw = "";
   try {
     raw = await readFile(statePath, "utf8");
   } catch {
     return;
   }
-  let parsed: unknown;
+  let parsed: unknown = undefined;
   try {
     parsed = JSON.parse(raw);
   } catch {
