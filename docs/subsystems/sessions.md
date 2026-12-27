@@ -108,7 +108,7 @@
 
 [聊天时间线](../../apps/client/src/pages/chat/conversation-timeline.tsx)区分普通聊天和只读视图。普通聊天的写入权限随连接和会话状态变化。[子智能体](../../apps/client/src/pages/chat/center-subagent-tab.tsx)和[评审记录](../../apps/client/src/pages/tasks/bug-review.tsx)只读，仍可加载历史。子智能体视图保留提纲和文件跳转。只读入口不提供编辑、插入、重试或引用动作，缺少返回操作时也不显示返回按钮。
 
-普通聊天和任务聊天共用[消息流](../../apps/client/src/pages/chat/message.tsx)。[运行记录](../../apps/client/src/pages/chat/process-segments.ts)按插话、执行者进度汇报和任务提交的正式报告分段。等待答复时，当前段的普通说明随进度显示，停止和查看全部留在最新的执行段。早先被插话或汇报隔开的段落可以先收起。出现答复后，同段的普通说明与工具调用合为一条记录。没有工具的说明仍直接可见。中断或失败且没有答复时，保留说明。
+普通聊天和任务聊天共用[消息流](../../apps/client/src/pages/chat/message.tsx)。[单条消息](../../apps/client/src/pages/chat/message/model.ts)组织发送者身份、正文和[运行状态](../../apps/client/src/pages/chat/message/run.ts)，流式转终态时保留阅读者展开的步骤和预留高度。[普通气泡和插话](../../apps/client/src/pages/chat/message/bubble.ts)共用行宽与附件占位计算。[运行记录](../../apps/client/src/pages/chat/process-segments.ts)按插话、执行者进度汇报和任务提交的正式报告分段。等待答复时，当前段的普通说明随进度显示，停止和查看全部留在最新的执行段。早先被插话或汇报隔开的段落可以先收起。出现答复后，同段的普通说明与工具调用合为一条记录。没有工具的说明仍直接可见。中断或失败且没有答复时，保留说明。
 
 [工具摘要](../../apps/client/src/pages/chat/run/tool-line.ts)显示当前操作或分类计数，失败项数单独标红。展开后按原顺序显示说明与工具，思考内容仍需单独展开。合并前手动打开过的记录保持展开，收起时一起收起。切换对话再回来时从[当前客户端的会话记忆](../../apps/client/src/pages/chat/chat-view-memory.ts)恢复。工具结果、子智能体输出和内部提示不会当作公开说明。排版见[字阶](../DESIGN.md#5-字阶行高字重)。验证见[流式回复](../../apps/client/test/live-reply.test.tsx)、[任务追问](../../apps/client/test/task-follow-up.test.tsx)、[插话顺序](../../apps/client/test/task-chat-ordering.test.tsx)和[子智能体标签页](../../apps/client/test/center-subagent-tabs.test.tsx)。
 

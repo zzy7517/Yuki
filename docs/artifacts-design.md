@@ -562,7 +562,7 @@ SSH 远端 Agent ──(MCP tools/call)──▶ apps/remote (mcp.write + 25s ho
 
 ### 4.2 对话流 Artifact 卡片形态（`ArtifactCard`）
 
-位置：[`apps/client/src/pages/chat/message.tsx`](../apps/client/src/pages/chat/message.tsx)（与 `Widget` 渲染位置并列，读取 `message.data.artifacts` 渲染）。
+位置：[`apps/client/src/pages/chat/message/outputs.tsx`](../apps/client/src/pages/chat/message/outputs.tsx)（与 `Widget` 渲染位置并列，读取 `message.data.artifacts` 渲染）。
 
 - **视觉结构与 `DESIGN.md` / `lint:client` 硬约束**：
   - 复用 `ui/surface.tsx` `Card`（注意避免 `Card` 嵌套 `Card`，对话气泡外独立成行渲染）、[`ui/icons.ts`](../apps/client/src/ui/icons.ts) 已内置的 `"artifact"` 线性图标、`ui/badge.tsx` `Badge`、`ui/button.tsx` `Button`（一律使用 `ghost` 或 `plain`，**绝不用 `primary`**，遵守每屏唯一主按钮规矩）、`ui/text.tsx` `Label`；
