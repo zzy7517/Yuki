@@ -74,6 +74,16 @@ test("malformed draft data is preserved until storage can be read again", async 
     );
     await draft.retryLoad();
     expect(draft.ready()).toBe(false);
+    const malformed = JSON.stringify({
+      doc: doc("Keep my text"),
+      outgoing: [{ ...outgoing[0], mentions: [null] }],
+    });
+    await Storage.setItem(key, malformed);
+    await draft.retryLoad();
+    expect(draft.ready()).toBe(false);
+    await draft.edit({ doc: doc("Cannot replace unreadable outbox") });
+    await draft.flushed();
+    expect(await Storage.getItem(key)).toBe(malformed);
     await Storage.setItem(key, JSON.stringify({ doc: doc("Repaired") }));
     await draft.retryLoad();
     const restored = expectPresent(draft.doc());
@@ -115,6 +125,65 @@ test("v1 survives a failed migration and retires only after the draft and outbox
     await draft.edit({ outgoing: [] });
   } finally {
     Storage.setItem = write;
+    dispose();
+    await Storage.removeItem(key);
+    await Storage.removeItem(legacy);
+  }
+});
+
+test("a damaged v1 outbox keeps the original record until its recipients can be migrated", async () => {
+  const legacy = keyOf("recipients", "v1");
+  const key = keyOf("recipients");
+  const file = {
+    id: "report",
+    name: "draft.txt",
+    contentType: "text/plain",
+    size: 12,
+  };
+  const queued = {
+    id: "next",
+    text: "Review this",
+    mode: "queue",
+    mentions: ["ada"],
+    attachments: [file],
+    blocks: [[0, 6]],
+    artifactRefs: [{ artifactId: "design", version: 2 }],
+  };
+  const earlier = {
+    text: "draft",
+    prefix: [{ type: "paste", id: "intro", text: "Saved " }],
+    attachments: [file],
+    sticky: ["ada"],
+  };
+  const broken = JSON.stringify({
+    ...earlier,
+    outgoing: [{ ...queued, mentions: [null] }],
+  });
+  await Storage.setItem(legacy, broken);
+  const { draft, dispose } = openDraft("recipients");
+  try {
+    await draft.loaded;
+    expect(draft.ready()).toBe(false);
+    expect(await Storage.getItem(legacy)).toBe(broken);
+    expect(await Storage.getItem(key)).toBe(null);
+    await Storage.setItem(
+      legacy,
+      JSON.stringify({ ...earlier, outgoing: [queued] }),
+    );
+    await draft.retryLoad();
+    expect(draft.ready()).toBe(true);
+    const restored = expectPresent(draft.doc());
+    expect(docText(restored)).toBe("Saved draft");
+    expect(draft.outgoing()).toEqual([queued]);
+    const saved = expectPresent(await Storage.getItem(key));
+    expect(parseJson(saved)).toMatchObject({
+      uploads: { report: file },
+      outgoing: [queued],
+      sticky: ["ada"],
+    });
+    expect(await Storage.getItem(legacy)).toBe(null);
+    await draft.edit({ outgoing: [] });
+  } finally {
     dispose();
     await Storage.removeItem(key);
     await Storage.removeItem(legacy);
