@@ -279,6 +279,14 @@ function createProjectListState() {
   };
 }
 
+const toggleIn = (target: Signal<string[]>, value: string): void => {
+  target.set(
+    target().includes(value)
+      ? target().filter((one) => one !== value)
+      : [...target(), value],
+  );
+};
+
 function ProjectList(props: {
   layout: Layout;
   list: ReturnType<typeof createProjectListState>;
@@ -424,7 +432,7 @@ function ProjectList(props: {
             : (machineName(project.machineId) ?? uiText("projectThisMachine")),
           project,
         );
-      } else if (field === "progress") {
+      } else {
         const state = progressOf(project);
         add(
           state,
@@ -474,13 +482,6 @@ function ProjectList(props: {
           }
         : undefined,
     ].filter((action) => action !== undefined);
-  const toggleIn = (target: Signal<string[]>, value: string): void => {
-    target.set(
-      target().includes(value)
-        ? target().filter((one) => one !== value)
-        : [...target(), value],
-    );
-  };
   const selectedProjects = (): ProjectView[] =>
     all().filter((entry) => selected().includes(entry.id));
   const toggleSelected = (id: string): void => {
@@ -495,7 +496,7 @@ function ProjectList(props: {
     deleteError.set(undefined);
   };
   const askDelete = (ids: string[]): void => {
-    if (!ids.length) {
+    if (ids.length === 0) {
       return;
     }
     deleteError.set(undefined);
@@ -504,7 +505,7 @@ function ProjectList(props: {
   /** Soft-delete one or more archived projects; keeps local files and historical references intact. */
   async function deleteProjects(): Promise<void> {
     const ids = confirmingDelete();
-    if (!canDelete() || deleting() || !ids.length) {
+    if (!canDelete() || deleting() || ids.length === 0) {
       return;
     }
     deleting.set(true);

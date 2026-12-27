@@ -283,6 +283,7 @@ export function AddProjectDialog(props: {
     // Said on the start step, which says what it is doing and offers to stop.
     step.set("add");
     let looking = true;
+    const isLooking = (): boolean => looking;
     busy.set({
       label: uiText("apScanning"),
       stop: () => {
@@ -308,7 +309,7 @@ export function AddProjectDialog(props: {
       failure.set(projectFailure(problem));
       return;
     }
-    if (!looking) {
+    if (!isLooking()) {
       return;
     }
     if (found.itself) {

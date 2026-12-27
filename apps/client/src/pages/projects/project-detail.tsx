@@ -305,26 +305,30 @@ export function ProjectDetail(props: {
       tone: "green",
     };
   };
-  function setRustAcceleration(rustAcceleration: RustAccelerationMode): void {
+  async function setRustAcceleration(
+    rustAcceleration: RustAccelerationMode,
+  ): Promise<void> {
     const id = project().id;
     if (savingRust() || rustAcceleration === rustMode()) {
       return;
     }
     savingRust.set(true);
-    void host
-      .optimistic(id, { rustAcceleration }, () =>
-        host.call("projects", "update", { projectId: id, rustAcceleration }),
-      )
-      .catch((problem: unknown) => {
-        showToast({
-          title: uiText("saveFailed"),
-          body: problemText(problem, host.names),
-          tone: "red",
+    try {
+      await host.optimistic(id, { rustAcceleration }, async () => {
+        await host.call("projects", "update", {
+          projectId: id,
+          rustAcceleration,
         });
-      })
-      .finally(() => {
-        savingRust.set(false);
       });
+    } catch (error) {
+      showToast({
+        title: uiText("saveFailed"),
+        body: problemText(error, host.names),
+        tone: "red",
+      });
+    } finally {
+      savingRust.set(false);
+    }
   }
   /** The SSH host the project is on, when it is not on this machine. */
   const sshHosts = useSshHosts();
@@ -399,7 +403,7 @@ export function ProjectDetail(props: {
               taskInProject(task, project().id) &&
               (task.archivedAt === undefined ||
                 task.archivedAt === null ||
-                !Boolean(task.archivedAt)),
+                (task.archivedAt ?? 0) === 0),
           )
       : [];
   /**
@@ -710,21 +714,21 @@ export function ProjectDetail(props: {
                     label={uiText("projectRustAccelInherit")}
                     checked={rustMode() === "inherit"}
                     onSelect={() => {
-                      setRustAcceleration("inherit");
+                      void setRustAcceleration("inherit");
                     }}
                   />
                   <ActionItem
                     label={uiText("projectRustAccelEnabled")}
                     checked={rustMode() === "enabled"}
                     onSelect={() => {
-                      setRustAcceleration("enabled");
+                      void setRustAcceleration("enabled");
                     }}
                   />
                   <ActionItem
                     label={uiText("projectRustAccelDisabled")}
                     checked={rustMode() === "disabled"}
                     onSelect={() => {
-                      setRustAcceleration("disabled");
+                      void setRustAcceleration("disabled");
                     }}
                   />
                 </ActionMenu>

@@ -151,8 +151,9 @@ export function GitCheckoutDialog(props: {
               (one) => one.repoId === props.repo.id,
             );
             candidates.set(matched);
-            if (matched[0]) {
-              selectedPath.set(matched[0].path);
+            const first = matched.at(0);
+            if (first !== undefined) {
+              selectedPath.set(first.path);
             }
           },
           () => undefined,
@@ -182,7 +183,7 @@ export function GitCheckoutDialog(props: {
   const currentClone = computed<CloneView | undefined>(() => {
     const mine = clone();
     if (!mine) {
-      return undefined;
+      return;
     }
     return (
       host
@@ -505,7 +506,7 @@ export function GitCheckoutDialog(props: {
                           tone="primary"
                           size={props.phone ? control.touch : control.sm}
                           onPress={() => {
-                            connect.connect(ssh());
+                            void connect.connect(ssh());
                           }}
                         />
                       )}

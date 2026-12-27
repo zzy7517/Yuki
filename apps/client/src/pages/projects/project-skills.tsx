@@ -95,19 +95,25 @@ export function ProjectSkills(props: {
       at.set(false);
     }
   }
-  const remove = (id: string): Promise<boolean> =>
-    attempt(() =>
-      host.call("skills", "removeFromProject", {
+  const remove = async (id: string): Promise<boolean> => {
+    const removed = await attempt(async () => {
+      await host.call("skills", "removeFromProject", {
         projectId: project().id,
         id,
-      }),
-    );
-  const resolve = (
+      });
+    });
+    return removed;
+  };
+  const resolve = async (
     id: string,
     where: string,
     choice: PlacementChoice,
-  ): Promise<boolean> =>
-    attempt(() => host.call("skills", "resolve", { id, where, choice }));
+  ): Promise<boolean> => {
+    const resolved = await attempt(async () => {
+      await host.call("skills", "resolve", { id, where, choice });
+    });
+    return resolved;
+  };
   return (
     <RailSection
       label={uiText("skillsTab")}

@@ -103,6 +103,16 @@ function askOf(
   return { target: text, filter: "", byPath: true };
 }
 
+/** A typed path that is no folder yet: said under the box, while its directory is listed. */
+const whyNot = (resolved: PlaceResolved): string | undefined => {
+  if (!resolved.exists) {
+    return uiText("apNotFound", { path: resolved.path });
+  }
+  return !resolved.directory
+    ? uiText("apNotDirectory", { path: resolved.path })
+    : undefined;
+};
+
 /**
  * The browser that walks to a folder on a machine, this computer or an SSH host (after orca's
  * `RemoteFileBrowser`, used for both here): one level at a time, with breadcrumbs, a box that
@@ -163,9 +173,9 @@ export function FolderBrowser(props: {
   });
 
   /** Asks for a folder, listed as the box asks (`askOf`). */
-  function show(typed: string): void {
+  function show(typedValue: string): void {
     const current = untracked(listing)?.path ?? props.start ?? "";
-    ask.set(askOf(typed, current));
+    ask.set(askOf(typedValue, current));
   }
   function enter(folder: { path: string }): void {
     query.set("");
@@ -259,19 +269,14 @@ export function FolderBrowser(props: {
     });
     const mine = ++sequence;
     const machineId = props.machineId;
-    const list = (path: string | undefined): Promise<PlaceListing> =>
-      host.call<PlacesResults["list"]>("places", "list", {
+    const list = async (path: string | undefined): Promise<PlaceListing> => {
+      const result = await host.call<PlacesResults["list"]>("places", "list", {
         machineId,
         ...(path !== undefined && path !== "" ? { path } : {}),
         files: true,
       });
-    /** A typed path that is no folder yet: said under the box, while its directory is listed. */
-    const whyNot = (resolved: PlaceResolved): string | undefined =>
-      !resolved.exists
-        ? uiText("apNotFound", { path: resolved.path })
-        : !resolved.directory
-          ? uiText("apNotDirectory", { path: resolved.path })
-          : undefined;
+      return result;
+    };
     const run = (): void => {
       loading.set(true);
       const request = byPath
@@ -350,10 +355,10 @@ export function FolderBrowser(props: {
   let wasUp = true;
   effect(() => {
     const one = sshHosts().find((entry) => entry.machineId === props.machineId);
-    const up = one === undefined || sshUp(one);
+    const isUp = one === undefined || sshUp(one);
     const before = wasUp;
-    wasUp = up;
-    if (up && !before && untracked(failure) !== undefined) {
+    wasUp = isUp;
+    if (isUp && !before && untracked(failure) !== undefined) {
       show(untracked(query));
     }
   });
@@ -389,13 +394,13 @@ export function FolderBrowser(props: {
       enter: () => {
         // The one walked to by the keys; else a filter that leaves one folder means it; else the first.
         const all = entries();
-        const folders = all.filter((entry) => entry.kind !== "file");
+        const firstFolder = all.find((entry) => entry.kind !== "file");
         const index = active();
         const entry =
           index !== undefined && index < all.length
-            ? all[index]
-            : (folders[0] ?? all[0]);
-        if (!entry) {
+            ? all.at(index)
+            : (firstFolder ?? all.at(0));
+        if (entry === undefined) {
           return;
         }
         if (entry.kind === "file") {

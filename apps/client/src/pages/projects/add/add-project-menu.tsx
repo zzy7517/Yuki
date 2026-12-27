@@ -90,6 +90,12 @@ const ways = (
   },
 ];
 
+const caption = (text: string): JSX.Element => (
+  <Label variant="caption" tone="muted" lines={1}>
+    {text}
+  </Label>
+);
+
 /**
  * The menu that adds a project (after orca's `AddProjectMenu`): a title with the host it adds
  * on, whose capsule opens the hosts (this computer, the machines, the SSH hosts, and a way to
@@ -198,11 +204,6 @@ export function AddProjectMenu(props: {
       </Label>
       <Icon name="right" size={icon.sm} tone="muted" />
     </View>
-  );
-  const caption = (text: string): JSX.Element => (
-    <Label variant="caption" tone="muted" lines={1}>
-      {text}
-    </Label>
   );
   const rule = (): JSX.Element => (
     <View style={{ height: 1, backgroundColor: c().border }} />

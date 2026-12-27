@@ -55,6 +55,16 @@ const nameOfUrl = (url: string): string =>
 const joined = (parent: string, name: string): string =>
   `${parent.trim().replace(/\/+$/u, "")}/${name.trim().replace(/^\/+/u, "")}`;
 
+const box = (
+  label: string,
+  inputControl: JSX.Element,
+  hint?: string,
+): JSX.Element => (
+  <FormField label={label} hint={hint}>
+    {inputControl}
+  </FormField>
+);
+
 /**
  * Clone from a URL (after orca's `AddRepoCloneStep`): the Git URL, the folder it goes into
  * (typed or browsed to with the folder browser), and a folder name only when the one the
@@ -106,7 +116,7 @@ export function CloneStep(props: {
   const current = computed<CloneView | undefined>(() => {
     const mine = clone();
     if (!mine) {
-      return undefined;
+      return;
     }
     return (
       host
@@ -280,15 +290,6 @@ export function CloneStep(props: {
     ...textStyle(type("small")),
     borderColor: c().strong,
   };
-  const box = (
-    label: string,
-    control: JSX.Element,
-    hint?: string,
-  ): JSX.Element => (
-    <FormField label={label} hint={hint}>
-      {control}
-    </FormField>
-  );
   effect(() => {
     props.onRunning?.(busy());
   });

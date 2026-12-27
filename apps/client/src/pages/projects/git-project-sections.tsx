@@ -307,8 +307,8 @@ export function GitMachinesSection(props: {
         const config = configFor(machineId);
         const agent =
           config?.defaultAgentId !== undefined &&
-          config?.defaultAgentId !== null &&
-          config?.defaultAgentId !== ""
+          config.defaultAgentId !== null &&
+          config.defaultAgentId !== ""
             ? host.agent(config.defaultAgentId)
             : undefined;
         return {
@@ -466,7 +466,7 @@ export function GitMachinesSection(props: {
                             tone="plain"
                             size={props.phone ? control.touch : control.sm}
                             onPress={() => {
-                              connect.connect(ssh());
+                              void connect.connect(ssh());
                             }}
                           />
                         )}
