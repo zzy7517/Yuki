@@ -35,18 +35,18 @@ import {
   verifyArchive,
 } from "./mac-desktop-host.mjs";
 
-const MACH_O_64_LE = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0]);
+const MACH_O_64_LE = Buffer.from("cffaedfe00000000", "hex");
 const MACH_O_FAT = Buffer.concat([
-  Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2]),
+  Buffer.from("cafebabe00000002", "hex"),
   Buffer.alloc(40),
 ]);
 const JAVA_CLASS = Buffer.concat([
-  Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 0x34]),
+  Buffer.from("cafebabe00000034", "hex"),
   Buffer.alloc(64),
 ]);
-const LINUX_ELF = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]);
-const WINDOWS_PE = Buffer.from([0x4d, 0x5a, 0x90, 0x00, 3, 0, 0, 0]);
-const WASM_MODULE = Buffer.from([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+const LINUX_ELF = Buffer.from("7f454c4602010100", "hex");
+const WINDOWS_PE = Buffer.from("4d5a900003000000", "hex");
+const WASM_MODULE = Buffer.from("0061736d01000000", "hex");
 
 test("pins the same Node the rest of the product runs", () => {
   assert.equal(NODE_VERSION, "24.22.3");
@@ -118,6 +118,16 @@ test("deployHostArgs requests both Darwin arm64 and x64 dependencies without swa
 test("detects thin and universal Mach-O binaries while ignoring ELF, PE, WASM, Java class, scripts and symlinks", (t) => {
   assert.equal(isMachOHeader(MACH_O_64_LE), true);
   assert.equal(isMachOHeader(MACH_O_FAT), true);
+  for (const [hex, size] of [
+    ["cafebabe00000001", 28],
+    ["cafebabf00000001", 40],
+    ["bebafeca01000000", 28],
+    ["bfbafeca01000000", 40],
+  ]) {
+    const header = Buffer.from(hex, "hex");
+    assert.equal(isMachOHeader(header, size), true);
+    assert.equal(isMachOHeader(header, size - 1), false);
+  }
   assert.equal(isMachOHeader(JAVA_CLASS), false);
   assert.equal(isMachOHeader(LINUX_ELF), false);
   assert.equal(isMachOHeader(WINDOWS_PE), false);

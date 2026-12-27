@@ -30,10 +30,17 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
 
 const THIN_MACH_O_MAGICS = new Set([
-  0xfe_ed_fa_ce, // MH_MAGIC (32-bit BE)
-  0xce_fa_ed_fe, // MH_CIGAM (32-bit LE)
-  0xfe_ed_fa_cf, // MH_MAGIC_64 (64-bit BE)
-  0xcf_fa_ed_fe, // MH_CIGAM_64 (64-bit LE)
+  "feedface", // MH_MAGIC (32-bit BE)
+  "cefaedfe", // MH_CIGAM (32-bit LE)
+  "feedfacf", // MH_MAGIC_64 (64-bit BE)
+  "cffaedfe", // MH_CIGAM_64 (64-bit LE)
+]);
+
+const UNIVERSAL_MACH_O_MAGICS = new Map([
+  ["cafebabe", { littleEndian: false, entrySize: 20 }],
+  ["cafebabf", { littleEndian: false, entrySize: 32 }],
+  ["bebafeca", { littleEndian: true, entrySize: 20 }],
+  ["bfbafeca", { littleEndian: true, entrySize: 32 }],
 ]);
 
 export const NODE_VERSION = "24.22.3";
@@ -179,7 +186,7 @@ export function isMachOHeader(header, fileSize = header.length) {
   if (header.length < 4 || fileSize < 4) {
     return false;
   }
-  const magic = header.readUInt32BE(0);
+  const magic = header.toString("hex", 0, 4);
   if (THIN_MACH_O_MAGICS.has(magic)) {
     return true;
   }
@@ -189,21 +196,18 @@ export function isMachOHeader(header, fileSize = header.length) {
   // Universal Mach-O shares 0xcafebabe with Java .class files (whose bytes 4..7
   // encode minor/major version with major >= 45). Mach-O fat headers store a
   // small positive architecture count in bytes 4..7.
-  if (magic === 0xca_fe_ba_be || magic === 0xca_fe_ba_bf) {
-    const archCount = header.readUInt32BE(4);
-    const entrySize = magic === 0xca_fe_ba_bf ? 32 : 20;
-    return (
-      archCount >= 1 && archCount <= 32 && fileSize >= 8 + archCount * entrySize
-    );
+  const format = UNIVERSAL_MACH_O_MAGICS.get(magic);
+  if (!format) {
+    return false;
   }
-  if (magic === 0xbe_ba_fe_ca || magic === 0xbf_ba_fe_ca) {
-    const archCount = header.readUInt32LE(4);
-    const entrySize = magic === 0xbf_ba_fe_ca ? 32 : 20;
-    return (
-      archCount >= 1 && archCount <= 32 && fileSize >= 8 + archCount * entrySize
-    );
-  }
-  return false;
+  const archCount = format.littleEndian
+    ? header.readUInt32LE(4)
+    : header.readUInt32BE(4);
+  return (
+    archCount >= 1 &&
+    archCount <= 32 &&
+    fileSize >= 8 + archCount * format.entrySize
+  );
 }
 
 export function isMachOFile(filePath) {
