@@ -11,6 +11,15 @@ export const shortcuts = {
   zen: "mod+.",
   /** Opens in-conversation timeline search. */
   find: "mod+f",
+  /** IntelliJ IDEA's default workspace navigation keys. */
+  files: "ctrl+shift+n",
+  filesMac: "cmd+shift+o",
+  workspaceSearch: "mod+shift+f",
+  definition: "mod+b",
+  definitionFunctionKey: "f12",
+  references: "alt+f7",
+  codeBack: "mod+alt+left",
+  codeBackMac: "cmd+[",
   /** Saves what is being edited: a file in the workspace, a skill. */
   save: "mod+s",
   /** Sends a form's field, where Enter starts a new line; leaves a code block. */

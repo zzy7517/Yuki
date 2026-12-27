@@ -120,6 +120,7 @@ export function Modal(props: {
   onClose: () => void;
 }) {
   const color = colors();
+  trackPopup(() => true);
   const from =
     props.phonePage || (props.side && !props.phone) ? "end" : "below";
   const pace = props.phone ? "phone" : "window";

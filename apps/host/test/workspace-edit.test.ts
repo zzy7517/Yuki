@@ -347,3 +347,42 @@ it("returns the task PNG pixels for a read-only preview", async () => {
     truncated: false,
   });
 });
+
+it("searches only visible workspace text and distinguishes definitions from references", async () => {
+  const api = panel();
+  const code = join(path("project"), "main.ts");
+  writeFileSync(
+    code,
+    "\uFEFFexport function greet() {}\r\n// 👋 greet()\r\ngreetLonger();\r\n",
+  );
+  writeFileSync(join(path("project"), "bytes"), "greet\0");
+  writeFileSync(at("second"), "greet()");
+  symlinkSync(at("second"), join(path("project"), "outside"));
+  const find = async (mode: "definition" | "references" | "text") =>
+    api.search(chat, { query: "greet", mode }, "project");
+  expect(await find("definition")).toEqual({
+    matches: [
+      {
+        path: "main.ts",
+        line: 1,
+        column: 16,
+        text: "export function greet() {}",
+      },
+    ],
+    truncated: false,
+  });
+  expect(await find("references")).toEqual({
+    matches: [{ path: "main.ts", line: 2, column: 6, text: "// 👋 greet()" }],
+    truncated: false,
+  });
+  const text = await find("text");
+  expect(text.matches.map((hit) => hit.line)).toEqual([1, 2, 3]);
+  await expect(
+    api.search(chat, { query: "greet", mode: "text" }, "home"),
+  ).rejects.toThrow();
+  await expect(api.search(chat, { query: "", mode: "text" })).rejects.toThrow();
+  writeFileSync(code, "greet()\n".repeat(140));
+  const many = await find("text");
+  expect(many.truncated).toBe(true);
+  expect(many.matches).toHaveLength(100);
+});

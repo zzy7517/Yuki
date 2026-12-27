@@ -1,4 +1,5 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open } from "nsh/test";
+import { test } from "./async-test";
 import { control } from "../src/components/tokens";
 import { settingsColumnWidth } from "../src/pages/settings/layout";
 import { settingsNavWidth } from "../src/pages/settings/navigation";
@@ -128,6 +129,7 @@ const english = [
   "Remote access",
   "This device",
   "Appearance",
+  "Keyboard shortcuts",
   "Notifications",
   "Usage and maintenance",
   "Usage",
@@ -156,6 +158,7 @@ const chinese = [
   "手机远程连接",
   "此设备",
   "外观",
+  "快捷键",
   "通知",
   "用量与维护",
   "用量",
@@ -167,7 +170,7 @@ const chinese = [
 for (const width of [1360, 834, 390]) {
   for (const zh of [false, true]) {
     const locale = zh ? "zh-CN" : "en-US";
-    test(`the five groups keep all 21 entries in order at ${width} in ${locale}`, async () => {
+    test(`the five groups keep all 22 entries in order at ${width} in ${locale}`, async () => {
       const app = await open("./fixtures/beta-settings.tsx", {
         width,
         height: 960,

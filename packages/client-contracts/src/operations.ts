@@ -397,6 +397,7 @@ export const OPERATION_ACTIONS = {
     "diffBatch",
     "file",
     "tree",
+    "search",
     "save",
     "commit",
     "terminalOpen",

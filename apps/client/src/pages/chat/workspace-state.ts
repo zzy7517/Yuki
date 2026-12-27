@@ -1,20 +1,26 @@
-import type {
-  BoardTaskDetail,
-  ConversationInfo,
-  ConversationResults,
-  MemberView,
-  MessageView,
-  TranscriptSection,
-  WorkspaceTarget,
-  WorkspaceDiffView,
-  WorkspaceChangeView,
-  WorkspaceFileView,
-  TaskWorkspacePullRequestResult,
-  WorkspacePullRequestView,
-  WorkspaceStatusView,
-  WorkspaceSyncStrategy,
+import {
+  executorOf,
+  workspaceImageMime,
+  workspaceMatches,
+  WORKSPACE_MATCH_LIMIT,
+  type BoardTaskDetail,
+  type ConversationInfo,
+  type ConversationResults,
+  type MemberView,
+  type MessageView,
+  type TranscriptSection,
+  type WorkspaceTarget,
+  type WorkspaceDiffView,
+  type WorkspaceChangeView,
+  type WorkspaceFileView,
+  type WorkspaceMatch,
+  type WorkspaceSearch,
+  type WorkspaceSearchResult,
+  type TaskWorkspacePullRequestResult,
+  type WorkspacePullRequestView,
+  type WorkspaceStatusView,
+  type WorkspaceSyncStrategy,
 } from "@yuki/client-contracts";
-import { executorOf, workspaceImageMime } from "@yuki/client-contracts";
 import {
   charCount,
   MAX_MESSAGE_CHARS,
@@ -74,6 +80,10 @@ export const workspaceTabs = [
 export type WorkspaceTab = (typeof workspaceTabs)[number]["value"];
 export type WorkspacePanelTab = WorkspaceTab | "checks" | "artifacts";
 export type WorkspaceState = ReturnType<typeof createWorkspaceState>;
+export type CodeLocation = Pick<WorkspaceMatch, "path" | "line" | "column"> & {
+  editing?: boolean;
+};
+export type CodeVisit = CodeLocation & { checkout: string };
 
 // Deliberately memory-only. A switch of chat, file, project, or layout can unmount the panel.
 // Keep the original version with each draft, even if reopening finds different bytes.
@@ -538,6 +548,8 @@ export function createWorkspaceState(
     stayInEditorOnSave?: boolean;
     skipInitialRead?: boolean;
     initialRootPath?: string | undefined;
+    history?: Signal<CodeVisit[]>;
+    openLocation?: (location: CodeLocation) => void;
   } = {},
 ) {
   const host = useHost();
@@ -772,6 +784,111 @@ export function createWorkspaceState(
     readingCheckoutKey(address, checkout, dir);
   const checkoutKey = () => checkoutOf(openedTarget(), resolvedPath() ?? "");
   const cache = () => session.get(checkoutKey());
+  const canSearch = (): boolean =>
+    host.can("taskWorkspace.search") && host.can("taskWorkspace.file");
+  const searchScope = computed((): string =>
+    JSON.stringify([
+      checkoutKey(),
+      activeStatus()?.branch,
+      hostIdentity(host.address()),
+      canSearch(),
+    ]),
+  );
+  async function search(
+    request: WorkspaceSearch,
+  ): Promise<WorkspaceSearchResult> {
+    // A local declaration needs no round trip, including when it only exists in a draft.
+    const current = file();
+    if (request.mode === "definition" && current?.kind === "text") {
+      const local = workspaceMatches(current.path, text().split("\n"), request);
+      if (local.length > 0) {
+        return {
+          matches: local.slice(0, WORKSPACE_MATCH_LIMIT),
+          truncated: current.truncated || local.length > WORKSPACE_MATCH_LIMIT,
+        };
+      }
+    }
+    const checkout = checkoutKey();
+    const result = await host.call("taskWorkspace", "search", {
+      ...openedTarget(),
+      ...request,
+    });
+    // Drafts stay on this device. Replace hits on the saved version with the lines the reader sees.
+    const pending = session.get(checkout);
+    if (!pending || pending.size === 0) {
+      return result;
+    }
+    const matches: WorkspaceMatch[] = [];
+    for (const [path, draft] of pending) {
+      matches.push(...workspaceMatches(path, draft.text.split("\n"), request));
+      if (matches.length > WORKSPACE_MATCH_LIMIT) {
+        break;
+      }
+    }
+    matches.push(...result.matches.filter((hit) => !pending.has(hit.path)));
+    return {
+      matches: matches.slice(0, WORKSPACE_MATCH_LIMIT),
+      truncated: result.truncated || matches.length > WORKSPACE_MATCH_LIMIT,
+    };
+  }
+  const history = options.history ?? signal<CodeVisit[]>([]);
+  const position = signal<CodeLocation>();
+  let caret: CodeLocation | null = null;
+  const cursor = (): CodeLocation | null => caret;
+  function trackCaret(line: number, column: number): void {
+    const current = opened();
+    if (current) {
+      caret = { path: current.path, line, column };
+    }
+  }
+  function rememberLocation(origin = caret): void {
+    if (
+      !origin ||
+      origin.path !== opened()?.path ||
+      file()?.kind !== "text" ||
+      !canSearch()
+    ) {
+      return;
+    }
+    const point = {
+      ...origin,
+      editing: opened()?.mode === "edit",
+      checkout: checkoutKey(),
+    };
+    history.update((visits) => [...visits.slice(-59), point]);
+  }
+  const previousLocation = (): CodeVisit | undefined =>
+    history().findLast((entry) => entry.checkout === checkoutKey());
+  // Keep a mounted editor (and its undo stack) for a jump within an already open file.
+  function reveal(location: CodeLocation): void {
+    caret = location;
+    position.set({ ...location });
+    if (location.editing === true) {
+      startEditing();
+    }
+  }
+  function goTo(location: CodeLocation): void {
+    if (location.path === file()?.path) {
+      reveal(location);
+    } else if (options.openLocation) {
+      options.openLocation(location);
+    } else {
+      void edit(
+        location.path,
+        location.line,
+        location.editing !== true,
+        location.column,
+      );
+    }
+  }
+  function goBack(): void {
+    const last = previousLocation();
+    if (!last) {
+      return;
+    }
+    history.update((visits) => visits.filter((entry) => entry !== last));
+    goTo(last);
+  }
   const drafts = computed(() => {
     draftVersion();
     return [...(cache()?.keys() ?? [])];
@@ -1249,6 +1366,8 @@ export function createWorkspaceState(
   }
 
   function clearOpened() {
+    caret = null;
+    position.set(undefined);
     const requestId = requests.opened.begin();
     review.set(undefined);
     opened.set(undefined);
@@ -1325,30 +1444,41 @@ export function createWorkspaceState(
     return showDiff(item.path, item.from, item.committed, group);
   }
 
-  async function edit(path: string, at?: number, preview = false) {
+  async function edit(
+    path: string,
+    at?: number,
+    preview = false,
+    column?: number,
+  ): Promise<void> {
     const requestId = clearOpened();
     visit.update((count) => count + 1);
     const from = working(path)?.from ?? null;
     // References open on numbered lines unless there is already a draft.
-    const initialDraft = cache()?.get(path);
+    caret = { path, line: at ?? 1, column: column ?? 0 };
+    if (column !== undefined) {
+      position.set(caret);
+    }
     opened.set({
       path,
       from,
       line: at,
-      mode: preview && !initialDraft ? "preview" : "edit",
+      mode: preview && cache()?.has(path) !== true ? "preview" : "edit",
     });
+    await readFile(path, requestId);
+  }
+
+  // A refresh of the same file revalidates the mounted editor. Reopening it would reset
+  // the reader's selection, focus and undo stack even when the file is unchanged.
+  async function readFile(path: string, requestId: number): Promise<void> {
     const checkout = checkoutKey();
     const key = keyOf(checkout, path, null, null);
-    const known = getLru(readCache, key)?.file;
-    const initialText = initialDraft
-      ? initialDraft.text
-      : known
-        ? content(known)
-        : undefined;
-    if (initialDraft) {
-      text.set(initialDraft.text);
-      file.set(initialDraft.base);
-    } else if (known && initialText !== undefined) {
+    const initialDraft = cache()?.get(path);
+    const mounted = file();
+    const known = mounted ?? initialDraft?.base ?? getLru(readCache, key)?.file;
+    const initialText = mounted
+      ? text()
+      : (initialDraft?.text ?? (known && content(known)));
+    if (!mounted && known && initialText !== undefined) {
       // The words of the last reading, drawn at once: the editor opens on them, and the
       // answer below replaces them only if the file changed and the reader has not typed yet.
       text.set(initialText);
@@ -1530,9 +1660,18 @@ export function createWorkspaceState(
       !dirty() &&
       !failure()
     ) {
-      if (at.mode !== "diff")
-        void edit(at.path, at.line, at.mode === "preview");
-      else {
+      if (at.mode !== "diff") {
+        if (file()?.kind === "text" && issue() === undefined) {
+          void readFile(at.path, requests.opened.begin());
+        } else {
+          void edit(
+            at.path,
+            position()?.line ?? at.line,
+            at.mode === "preview",
+            position()?.column,
+          );
+        }
+      } else {
         const committed = at.committed
           ? (activeStatus()?.comparison?.committed?.snapshot ?? at.committed)
           : undefined;
@@ -2138,6 +2277,17 @@ export function createWorkspaceState(
     sections,
     activeStatus,
     openedTarget,
+    canSearch,
+    searchScope,
+    search,
+    position,
+    trackCaret,
+    rememberLocation,
+    previousLocation,
+    cursor,
+    reveal,
+    goTo,
+    goBack,
     review,
     offset,
     setOffset,

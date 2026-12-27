@@ -4,17 +4,18 @@
  * multi-terminal PTY state with live event emission and disconnect/reconnect simulation, and
  * multi-turn temporary sessions (`taskWorkspace.sessionCreate` / `sessionList`).
  */
-import type {
-  BoardTaskDetail,
-  ConversationInfo,
-  MemberView,
-  MessageView,
-  WorkspaceChangeView,
-  WorkspaceDiffView,
-  WorkspaceFileView,
-  WorkspaceSessionInfo,
-  WorkspaceStatusView,
-  WorkspaceTerminalInfo,
+import {
+  workspaceMatches,
+  type BoardTaskDetail,
+  type ConversationInfo,
+  type MemberView,
+  type MessageView,
+  type WorkspaceChangeView,
+  type WorkspaceDiffView,
+  type WorkspaceFileView,
+  type WorkspaceSessionInfo,
+  type WorkspaceStatusView,
+  type WorkspaceTerminalInfo,
 } from "@yuki/client-contracts";
 import { initialWireState, WireError } from "@yuki/client-contracts/wire";
 import {
@@ -30,12 +31,13 @@ import {
 import { storedPalette } from "../../src/app/appearance-preferences";
 import { palette, Palette, Screen, type Layout } from "../../src/components";
 import { hasWorkspaceDrafts } from "../../src/pages/chat/workspace-state";
+import { resetShortcuts } from "../../src/ui/behaviors/workspace-shortcuts";
 import { FocusAreas, createFocusAreas } from "../../src/app/focus-areas";
 import { createTaskLinks } from "../../src/app/task-links";
 import { FreeChatsControl } from "../../src/navigation/free-chats";
 import { TaskDetail } from "../../src/pages/tasks/task-detail";
 import { createHost, Host } from "../../src/services/host";
-import { Button } from "../../src/ui";
+import { Button, Modal } from "../../src/ui";
 
 const now = Date.UTC(2026, 11, 21, 8, 30);
 
@@ -239,6 +241,7 @@ function Fixture(props: {
   let releaseTerminal: (() => void) | undefined;
   let fetchedCompare = false;
   const restartState = signal("");
+  const dialog = signal(false);
 
   const record = (entry: string) => {
     log.push(entry);
@@ -271,6 +274,24 @@ function Fixture(props: {
     [
       "t2:apps/host/package.json",
       { version: "v1", lines: [...packageJsonLines] },
+    ],
+    [
+      "t2:src/check.ts",
+      {
+        version: "v1",
+        lines: [
+          "export function check(value) {",
+          "  return validate(value);",
+          "}",
+        ],
+      },
+    ],
+    [
+      "t2:src/validate.ts",
+      {
+        version: "v1",
+        lines: ["export function validate(value) {", "  return value;", "}"],
+      },
     ],
     [
       "t2:src/login.ts",
@@ -542,6 +563,11 @@ function Fixture(props: {
     "taskWorkspace.diff",
     "taskWorkspace.file",
     "taskWorkspace.tree",
+    ...(props.scenario === "navigation" ||
+    props.scenario === "slowSearch" ||
+    props.scenario === "partialSearch"
+      ? ["taskWorkspace.search"]
+      : []),
     "taskWorkspace.save",
     "taskWorkspace.commit",
     "taskWorkspace.terminalOpen",
@@ -1203,12 +1229,39 @@ function Fixture(props: {
         }
         return t2Status;
       }
+      if (action === "search") {
+        const prefix = `${taskId}:`;
+        const mode = args.mode;
+        if (mode !== "text" && mode !== "definition" && mode !== "references") {
+          throw new Error("invalid search mode");
+        }
+        if (props.scenario === "slowSearch") {
+          await diffGate;
+          record("search finished");
+        }
+        const matches = [...files].flatMap(([key, file]) =>
+          key.startsWith(prefix)
+            ? workspaceMatches(key.slice(prefix.length), file.lines, {
+                query: String(args.query),
+                mode,
+              })
+            : [],
+        );
+        return { matches, truncated: props.scenario === "partialSearch" };
+      }
       if (action === "tree") {
         return {
           files:
             taskId === "t3"
               ? ["README.md"]
-              : ["apps/host/package.json", "src/login.ts", "README.md"],
+              : [
+                  "apps/host/package.json",
+                  "src/login.ts",
+                  ...(ops.includes("taskWorkspace.search")
+                    ? ["src/check.ts", "src/validate.ts"]
+                    : []),
+                  "README.md",
+                ],
           truncated: false,
         };
       }
@@ -1614,6 +1667,36 @@ function Fixture(props: {
                 </If>
                 <If when={props.scenario === "sending"}>
                   <Button label="Accept send" onPress={() => finishSend?.()} />
+                </If>
+                <If when={props.scenario === "navigation"}>
+                  <Button
+                    label="Reset keys"
+                    onPress={() => {
+                      void resetShortcuts();
+                    }}
+                  />
+                  <Button
+                    label="Open dialog"
+                    onPress={() => {
+                      dialog.set(true);
+                    }}
+                  />
+                  <If when={dialog()}>
+                    <Modal
+                      title="In front"
+                      onClose={() => {
+                        dialog.set(false);
+                      }}
+                    />
+                  </If>
+                </If>
+                <If when={props.scenario === "slowSearch"}>
+                  <Button
+                    label="Finish search"
+                    onPress={() => {
+                      releaseDiffs?.();
+                    }}
+                  />
                 </If>
                 <If when={delayedDiffs}>
                   <Button

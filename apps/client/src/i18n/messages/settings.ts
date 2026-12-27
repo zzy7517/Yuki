@@ -895,6 +895,45 @@ export const settingsMessages = {
     "Color mode, theme palette, fonts, and chat reading layout",
     "颜色模式、主题配色、字体与对话阅读布局",
   ],
+  keyboardShortcutsHint: [
+    "Choose a field and press a shortcut. Changes apply on this device.",
+    "选中输入框后按下组合键，更改仅在此设备上生效。",
+  ],
+  shortcutNavigation: ["Search and code navigation", "搜索与代码跳转"],
+  shortcutInstructions: [
+    "Press Esc to cancel or Backspace to clear a shortcut.",
+    "按 Esc 取消录入，按退格键清空快捷键。",
+  ],
+  shortcutConflict: ["Already used by {{name}}", "已用于「{{name}}」"],
+  shortcutInvalid: [
+    "Some saved shortcuts are invalid. Restore defaults to back up these settings and edit again.",
+    "部分已保存的快捷键无效。选择「全部恢复默认」会先备份原设置，然后可重新编辑。",
+  ],
+  shortcutReadFailed: [
+    "Could not read shortcuts. Restart the app to try again.",
+    "无法读取快捷键设置，请重启应用后重试。",
+  ],
+  shortcutWriteFailed: [
+    "Could not save shortcuts. Changes apply only until the app closes.",
+    "无法保存快捷键设置。本次更改仅在应用关闭前生效。",
+  ],
+  shortcutBackupFailed: [
+    "Could not back up shortcuts. Your settings are unchanged.",
+    "无法备份快捷键，已保留原设置。",
+  ],
+  shortcutReserved: [
+    "This shortcut is reserved",
+    "该快捷键已被占用或由系统保留",
+  ],
+  shortcutModifier: [
+    "Use a modifier or a function key",
+    "请使用组合键或功能键",
+  ],
+  shortcutResetAll: ["Restore defaults", "全部恢复默认"],
+  shortcutReset: ["Reset", "恢复默认"],
+  shortcutDefault: ["Default · {{keys}}", "默认 · {{keys}}"],
+  shortcutAlso: ["Also {{keys}}", "也可用 {{keys}}"],
+  shortcutEmpty: ["Not assigned", "未设置"],
   notificationsSettingsHint: [
     "Choose how Yuki alerts you to finished replies and active runs",
     "设置回复完成和任务运行时的提醒方式",

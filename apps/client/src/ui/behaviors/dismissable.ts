@@ -106,6 +106,11 @@ export function trackPopup(open: () => boolean): void {
   });
 }
 
+/** Includes Settings, but not inline search results that only handle Escape. */
+export function popupShowing(): boolean {
+  return popups() > 0;
+}
+
 export function overlayShowing(): boolean {
-  return popups() > 0 || dismissStackSize() > 0;
+  return popupShowing() || dismissStackSize() > 0;
 }

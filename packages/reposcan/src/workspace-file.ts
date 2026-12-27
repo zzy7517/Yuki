@@ -1,6 +1,12 @@
 /** Runs on the machine holding the checkout. A preview is never a write token. */
 import { workspaceImage } from "./workspace-image";
+import { MAX_FILES, walkProjectFiles, workspaceFilesFs } from "./project-files";
 import {
+  validWorkspaceSearch,
+  workspaceMatches,
+  WORKSPACE_MATCH_LIMIT,
+  type WorkspaceSearch,
+  type WorkspaceSearchResult,
   WORKSPACE_IMAGE_BYTES,
   workspaceImageMime,
   type WorkspaceFileView,
@@ -14,6 +20,7 @@ export type WorkspaceOp = {
   op: "workspace";
   root: string;
   scope: string;
+  search?: WorkspaceSearch;
   path?: string;
   image?: boolean;
   save?: { version: string; text: string };
@@ -21,6 +28,7 @@ export type WorkspaceOp = {
 
 export type WorkspaceReply =
   | { root: true; git: boolean }
+  | { search: WorkspaceSearchResult }
   | { file: WorkspaceFileView }
   | {
       error:
@@ -129,9 +137,12 @@ async function snapshot(op: WorkspaceOp, path: string) {
       }
     }
     const text =
-      view.kind === "text" && !view.truncated ? bytes.toString("utf8") : "";
+      !op.search && view.kind === "text" && !view.truncated
+        ? bytes.toString("utf8")
+        : "";
     const crlf = text.includes("\r\n");
     const writable =
+      !op.search &&
       view.kind === "text" &&
       !view.truncated &&
       length === buffer.length &&
@@ -232,6 +243,67 @@ async function replace(
   return { file: after.view };
 }
 
+/** Search on the checkout machine. Reuse the editor's confinement, binary detection and preview limits. */
+async function searchFiles(
+  op: WorkspaceOp,
+  search: WorkspaceSearch,
+): Promise<WorkspaceReply> {
+  if (
+    !validWorkspaceSearch(search) ||
+    op.save ||
+    op.image === true ||
+    op.path !== undefined
+  ) {
+    return { error: "bad_path" };
+  }
+  const tree = await walkProjectFiles(
+    workspaceFilesFs,
+    op.root,
+    MAX_FILES,
+    "search",
+  );
+  const result: WorkspaceSearchResult = {
+    matches: [],
+    truncated: tree.truncated,
+  };
+  const deadline = Date.now() + 8000;
+  const batch = 8;
+  for (let at = 0; at < tree.files.length; at += batch) {
+    const views = await Promise.all(
+      tree.files.slice(at, at + batch).map(async (path) => {
+        if (!validWorkspacePath(path)) {
+          return null;
+        }
+        try {
+          const read = await snapshot(op, path);
+          return read?.view;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    for (const view of views) {
+      if (!view || (view.kind === "text" && view.truncated)) {
+        result.truncated = true;
+      }
+      if (view?.kind !== "text") {
+        continue;
+      }
+      result.matches.push(...workspaceMatches(view.path, view.lines, search));
+      if (result.matches.length > WORKSPACE_MATCH_LIMIT) {
+        result.matches.length = WORKSPACE_MATCH_LIMIT;
+        result.truncated = true;
+        return { search: result };
+      }
+    }
+    if (Date.now() >= deadline && at + batch < tree.files.length) {
+      result.truncated = true;
+      break;
+    }
+  }
+  return { search: result };
+}
+
 export async function workspaceFile(op: WorkspaceOp): Promise<WorkspaceReply> {
   const { root, path, save } = op;
   try {
@@ -240,6 +312,9 @@ export async function workspaceFile(op: WorkspaceOp): Promise<WorkspaceReply> {
     await access(root, constants.R_OK | constants.X_OK);
   } catch {
     return { error: "no_workspace" };
+  }
+  if (op.search !== undefined) {
+    return searchFiles(op, op.search);
   }
   if (path === undefined) {
     const git = await lstat(join(root, ".git")).then(

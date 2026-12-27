@@ -47,6 +47,7 @@ import {
   useSectionTitle,
 } from "./navigation";
 import { NotificationSettings } from "./notifications";
+import { ShortcutSettings } from "./shortcuts";
 import { PluginsSettings } from "./plugins";
 import { RemoteAccessSettings } from "./remote-access";
 import { RuntimeList, RuntimeRefresh } from "./runtimes/runtime-list";
@@ -481,6 +482,12 @@ function SettingsSession(props: SettingsProps) {
                   hostTabs={hostTabs("Usage")}
                   machineId={scope.viewId()}
                   phone={phone()}
+                />
+              </If>
+              <If when={current() === "Keyboard shortcuts"}>
+                <ShortcutSettings
+                  phone={phone()}
+                  header={pageHeader(current())}
                 />
               </If>
               <If when={current() === "Notifications"}>

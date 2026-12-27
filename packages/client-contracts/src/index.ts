@@ -40,6 +40,7 @@ export * from "./subscription-usage";
 export * from "./system-notice";
 export * from "./task-order";
 export * from "./task-workspace";
+export * from "./workspace-search";
 export * from "./tasks";
 export * from "./dispatch-tiers";
 export * from "./thinking";

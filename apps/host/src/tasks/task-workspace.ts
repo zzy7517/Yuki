@@ -10,22 +10,25 @@ import {
   diffBatchKey,
   type WorkspaceOpError,
 } from "@yuki/reposcan/workspace-ops";
-import type {
-  TaskWorkspaceCommitResult,
-  TaskWorkspaceDiffBatchEntry,
-  TaskWorkspaceDiffBatchItem,
-  TaskWorkspaceDiffBatchResult,
-  TaskWorkspacePullRequestDetailsResult,
-  TaskWorkspacePullRequestResult,
-  TaskWorkspaceSyncBranchResult,
-  TaskWorkspaceTreeResult,
-  WorkspaceDiffLine,
-  WorkspaceDiffView,
-  WorkspaceFileView,
-  WorkspaceStatusView,
-  WorkspaceSyncStrategy,
+import {
+  executorOf,
+  validWorkspaceSearch,
+  type TaskWorkspaceCommitResult,
+  type TaskWorkspaceDiffBatchEntry,
+  type TaskWorkspaceDiffBatchItem,
+  type TaskWorkspaceDiffBatchResult,
+  type TaskWorkspacePullRequestDetailsResult,
+  type TaskWorkspacePullRequestResult,
+  type TaskWorkspaceSyncBranchResult,
+  type TaskWorkspaceTreeResult,
+  type WorkspaceDiffLine,
+  type WorkspaceDiffView,
+  type WorkspaceFileView,
+  type WorkspaceSearch,
+  type WorkspaceSearchResult,
+  type WorkspaceStatusView,
+  type WorkspaceSyncStrategy,
 } from "@yuki/client-contracts";
-import { executorOf } from "@yuki/client-contracts";
 import { describeConversation } from "../conversations/scope";
 import type { Settings } from "../settings";
 import {
@@ -718,6 +721,35 @@ export class TaskWorkspace {
     directoryId?: string,
   ): Promise<TaskWorkspaceTreeResult> {
     return listFiles(await this.#where(taskId, directoryId));
+  }
+
+  async search(
+    owner: Owner,
+    search: WorkspaceSearch,
+    directoryId?: string,
+  ): Promise<WorkspaceSearchResult> {
+    if (!validWorkspaceSearch(search)) {
+      throw new Refusal("bad_args", "Invalid workspace search");
+    }
+    const where = await this.#where(owner, directoryId, { probe: false });
+    if (where.machine.workspace) {
+      const reply = checked(
+        await where.machine.workspace({
+          op: "workspace",
+          root: where.path,
+          scope: where.scope,
+          search,
+        }),
+      );
+      if ("search" in reply) {
+        return reply.search;
+      }
+      // Older daemons treat a request without a file path as a root probe.
+    }
+    throw new Refusal(
+      "unsupported",
+      "Upgrade the remote program to search files",
+    );
   }
 
   /** Commit everything the workspace holds, with the message given. */

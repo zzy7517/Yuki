@@ -10,6 +10,7 @@ type Language = Exclude<LanguagePreference, "system">;
 const messages = {
   settings: ["Settings", "设置"],
   appearance: ["Appearance", "外观"],
+  keyboardShortcuts: ["Keyboard shortcuts", "快捷键"],
   agents: ["Agents", "智能体"],
   customAgents: ["Custom agents", "自定义智能体"],
   modelServices: ["Model services", "模型服务"],
