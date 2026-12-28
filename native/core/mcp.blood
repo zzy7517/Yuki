@@ -3,8 +3,7 @@ namespace yuki
 // Scan a whole input chunk. A negative result signals overflow. A complete
 // line ends at LF. Only the last CR may fall outside the byte budget.
 // State words: cursor, pending byte count, payload length, bytes taken.
-@export("yuki_line")
-pub fn line(bytes: [u8], mut state: [u32], limit: f64) -> i32 {
+priv fn line(bytes: [u8], mut state: [u32], limit: f64) -> i32 {
     let start = state[0].to_u64()
     let end = start
     while end < bytes.len() && bytes[end] != 10 { end += 1 }
@@ -22,6 +21,23 @@ pub fn line(bytes: [u8], mut state: [u32], limit: f64) -> i32 {
     1
 }
 
+// Publish the four state words with each span so a throwing callback
+// leaves the caller at precisely the last delivered line.
+@export("yuki_lines")
+pub fn lines(bytes: [u8], mut state: [u32], limit: f64, first: u32, mut out: [u32]) -> u32 {
+    if first != 0 { state[0] = 0 }
+    let at: u64 = 0
+    while state[0].to_u64() < bytes.len() && at+6 <= out.len() {
+        out[at+4] = state[0]
+        let status = line(bytes,mut state,limit)
+        for j in 0..4 { out[at+j] = state[j] }
+        out[at+5] = (status+1).to_u32()
+        at += 6
+        if status <= 0 { state[0] = bytes.len().to_u32(); break }
+    }
+    at.to_u32()
+}
+
 test "CRLF at cap and embedded CR" {
     let state: Vec<u32> = [0, 0, 0, 0]
     assert line(b"abc\r", mut state.slice_mut(0,4), 3.0) == 0
@@ -32,47 +48,57 @@ test "CRLF at cap and embedded CR" {
     assert state[2] == 5
 }
 
-// Compact the data fields of one SSE event into the consumed prefix. Event
-// names, comments and retry fields never become JSON-RPC response lines.
-// State: read cursor. Return one byte count at a time.
-@export("yuki_event")
-pub fn event(mut bytes: [u8], mut state: [u32]) -> u32 {
-    let cursor = state[0].to_u64()
-    let out = cursor
-    let has_data = false
-    while cursor < bytes.len() {
-        let start = cursor
-        while cursor < bytes.len() && bytes[cursor] != 10 { cursor += 1 }
-        let end = cursor
-        if cursor < bytes.len() { cursor += 1 }
-        if end > start && bytes[end-1] == 13 { end -= 1 }
-        if end == start {
-            if has_data { break }
-            continue
-        }
-        if end-start < 5 || bytes[start] != 100 || bytes[start+1] != 97 || bytes[start+2] != 116 || bytes[start+3] != 97 || bytes[start+4] != 58 { continue }
-        if has_data { bytes[out] = 10; out += 1 }
-        has_data = true
-        let i = start+5
-        while i < end && (bytes[i] == 32 || bytes[i] == 9) { i += 1 }
-        while i < end {
-            bytes[out] = bytes[i]
-            out += 1
-            i += 1
-        }
-    }
-    let n = out.to_u32()-state[0]
-    state[0] = cursor.to_u32()
-    n
+// ECMAScript WhiteSpace and LineTerminator, including BOM but not NEL.
+pub fn whitespace(c: u16) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 5760 ||
+    (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 ||
+    c == 8287 || c == 12288 || c == 65279
 }
 
-test "SSE joins only data fields and advances to the next event" {
-    let state: Vec<u32> = [0]
-    let bytes: Vec<u8> = []
-    for c in b": ok\r\ndata: a\r\ndata: b\r\n\r\ndata: c" { bytes.push(c) }
-    let n = bytes.len()
-    assert event(mut bytes.slice_mut(0,n), mut state.slice_mut(0,1)) == 3
-    assert bytes[0] == 97 && bytes[1] == 10 && bytes[2] == 98
-    assert event(mut bytes.slice_mut(0,n), mut state.slice_mut(0,1)) == 1
-    assert state[0].to_u64() == n
+// Compact the data fields into the consumed prefix. Keep internal newlines,
+// trim only the assembled payload, and omit empty events from the batch.
+@export("yuki_events")
+pub fn events(mut s: [u16], mut spans: [u32]) -> u32 {
+    let cursor = spans[0].to_u64()
+    let at: u64 = 1
+    while cursor < s.len() && at+1 < spans.len() {
+        let first = cursor
+        let out = first
+        let has_data = false
+        while cursor < s.len() {
+            let start = cursor
+            let end = until_unit(s,start,10)
+            cursor = end+1
+            if end > start && s[end-1] == 13 { end -= 1 }
+            if end == start {
+                if has_data { break }
+                continue
+            }
+            if !ascii_at(s,start,b"data:") { continue }
+            if has_data { s[out] = 10; out += 1 }
+            has_data = true
+            let i = start+5
+            while i < end && (s[i] == 32 || s[i] == 9) { i += 1 }
+            while i < end { s[out] = s[i]; out += 1; i += 1 }
+        }
+        while first < out && whitespace(s[first]) { first += 1 }
+        while first < out && whitespace(s[out-1]) { out -= 1 }
+        if first < out {
+            spans[at] = first.to_u32()
+            spans[at+1] = out.to_u32()
+            at += 2
+        }
+    }
+    spans[0] = cursor.to_u32()
+    (at-1).to_u32()
+}
+
+test "SSE omits blank events and joins data fields" {
+    let spans: Vec<u32> = [0,0,0,0,0]
+    let text: Vec<u16> = []
+    for c in b": ok\r\ndata: a\r\ndata: b\r\n\r\ndata:  \n\ndata: c" { text.push(c.to_u16()) }
+    let n = text.len()
+    assert events(mut text.slice_mut(0,n),mut spans.slice_mut(0,5)) == 4
+    assert text[0] == 97 && text[1] == 10 && text[2] == 98
+    assert text[spans[3].to_u64()] == 99
 }

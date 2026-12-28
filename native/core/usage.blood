@@ -33,9 +33,10 @@ pub fn price(mut out: [f64], raw_in: f64, raw_out: f64, raw_read: f64,
                  short*rate_write + hour*hourly
     let premium = short*nonnegative(rate_write-rate_in) + hour*nonnegative(hourly-rate_in)
     let saved = read*nonnegative(rate_in-rate_read)-premium
-    out[0] = if reported > 0.0 { reported } else if known != 0 { quoted/1000000.0 } else { 0.0 }
+    let override = reported > 0.0 && reported.is_finite()
+    out[0] = if override { reported } else if known != 0 { quoted/1000000.0 } else { 0.0 }
     out[1] = if known == 0 || (read == 0.0 && write == 0.0) { 0.0 } else { saved/1000000.0 }
-    out[2] = if known != 0 || reported > 0.0 { 1.0 } else { 0.0 }
+    out[2] = if known != 0 || override { 1.0 } else { 0.0 }
 }
 
 // One accumulator per session, task, agent, model or time bucket. The flags
@@ -43,10 +44,10 @@ pub fn price(mut out: [f64], raw_in: f64, raw_out: f64, raw_read: f64,
 @export("yuki_usage")
 pub fn usage(mut totals: [f64], input: f64, output: f64, read: f64, write: f64,
              hour: f64, reasoning: f64, total: f64, cost: f64, provider: f64,
-             savings: f64, estimated: u32, child: u32, failed: u32,
+             savings: f64, source: [u16], parent_len: f64, status: [u16],
              has_reasoning: u32, priced: u32, cache: u32) {
     totals[0] += 1.0
-    if failed != 0 { totals[1] += 1.0 }
+    if ascii_equal(status,b"error") { totals[1] += 1.0 }
     totals[2] += input
     totals[3] += output
     totals[4] += read
@@ -70,8 +71,12 @@ pub fn usage(mut totals: [f64], input: f64, output: f64, read: f64, write: f64,
         totals[14] += input+read+write
         totals[15] += read
     }
-    if estimated != 0 { totals[18] += 1.0 }
-    if child != 0 {
+    if ascii_equal(source,b"legacy") ||
+       ascii_equal(source,b"delta") ||
+       ascii_equal(source,b"live") {
+        totals[18] += 1.0
+    }
+    if parent_len > 0.0 {
         totals[19] += 1.0
         totals[20] += total
         if priced != 0 { totals[21] += cost } else { totals[22] += 1.0 }

@@ -16,6 +16,10 @@ pub fn ascii_at(s: [u16], at: u64, word: [u8]) -> bool {
     true
 }
 
+pub fn ascii_equal(s: [u16], word: [u8]) -> bool {
+    s.len() == word.len() && ascii_at(s,0,word)
+}
+
 pub fn decimal(s: [u16], start: u64, end: u64) -> f64 {
     let n = 0.0
     for i in start..end {
@@ -47,10 +51,19 @@ priv fn skip_empty(s: [u16], start: u64) -> u64 {
     i
 }
 
+priv fn branch_name(s: [u16], start: u64, end: u64, mut r: [u32]) -> u32 {
+    let a = start
+    let b = end
+    while a < b && whitespace(s[a]) { a += 1 }
+    while a < b && whitespace(s[b-1]) { b -= 1 }
+    r[2] = a.to_u32()
+    r[3] = b.to_u32()
+    2
+}
+
 // State: record cursor, numstat cursor, path start/end, source start/end,
 // kind, staged, unstaged, numstat delimiter. Result 2 is a branch name.
-@export("yuki_status")
-pub fn status(s: [u16], mut r: [u32]) -> u32 {
+priv fn status(s: [u16], mut r: [u32]) -> u32 {
     let i = skip_empty(s, r[0].to_u64())
     while i < s.len() {
         let end = until_unit(s,i,0)
@@ -59,16 +72,12 @@ pub fn status(s: [u16], mut r: [u32]) -> u32 {
         if first && ascii_at(s,i,b"## ") {
             let name = i+3
             if ascii_at(s,name,b"No commits yet on ") {
-                r[2] = (name+18).to_u32()
-                r[3] = end.to_u32()
-                return 2
+                return branch_name(s,name+18,end,mut r)
             }
             if !ascii_at(s,name,b"HEAD ") && !(end == name+4 && ascii_at(s,name,b"HEAD")) {
                 let j = name
                 while j < end && s[j] != 32 && !ascii_at(s,j,b"...") { j += 1 }
-                r[2] = name.to_u32()
-                r[3] = j.to_u32()
-                return 2
+                return branch_name(s,name,j,mut r)
             }
         } else if end > i+3 {
             let a = s[i]
@@ -94,24 +103,23 @@ pub fn status(s: [u16], mut r: [u32]) -> u32 {
     0
 }
 
-priv fn stat_fields(s: [u16], i: u64, end: u64, mut counts: [f64]) -> u64 {
+priv fn stat_fields(s: [u16], i: u64, end: u64, mut counts: [f64], at: u64) -> u64 {
     let a = i
     while a < end && s[a] != 9 { a += 1 }
     let b = a+1
     while b < end && s[b] != 9 { b += 1 }
-    counts[0] = field(s,i,a)
-    counts[1] = if a >= end { -2.0 } else { field(s,a+1,b) }
+    counts[at] = field(s,i,a)
+    counts[at+1] = if a >= end { -2.0 } else { field(s,a+1,b) }
     b+1
 }
 
-@export("yuki_numstat")
-pub fn numstat(s: [u16], mut r: [u32], mut counts: [f64]) -> u32 {
+priv fn numstat(s: [u16], mut r: [u32], mut counts: [f64], at: u64) -> u32 {
     if r[0] == 0 { r[9] = if until_unit(s,0,0) < s.len() { 0 } else { 10 } }
     while r[0].to_u64() < s.len() {
         let i = r[0].to_u64()
         let end = until_unit(s,i,r[9].to_u16())
         r[0] = (end+1).to_u32()
-        let path = stat_fields(s,i,end,mut counts)
+        let path = stat_fields(s,i,end,mut counts,at)
         if path > end { continue }
         r[2] = path.to_u32()
         r[3] = end.to_u32()
@@ -122,8 +130,7 @@ pub fn numstat(s: [u16], mut r: [u32], mut counts: [f64]) -> u32 {
 
 // The raw records precede all counts. Advance the two cursors in lockstep;
 // renamed paths cost two extra NUL fields in the numstat stream.
-@export("yuki_raw")
-pub fn raw(s: [u16], mut r: [u32], mut counts: [f64], stats: u32) -> u32 {
+priv fn raw(s: [u16], mut r: [u32], mut counts: [f64], at: u64, stats: u32) -> u32 {
     let i = r[0].to_u64()
     if i >= s.len() || s[i] != 58 { return 0 }
     if i == 0 && stats != 0 {
@@ -152,11 +159,12 @@ pub fn raw(s: [u16], mut r: [u32], mut counts: [f64], stats: u32) -> u32 {
     r[2] = path.to_u32()
     r[3] = until_unit(s,path,0).to_u32()
     r[0] = r[3]+1
+    r[7] = 0
     r[6] = if c == 65 || c == 68 || c == 82 { kind(c,32) } else { 0 }
     if stats != 0 {
         let j = r[1].to_u64()
         let last = until_unit(s,j,0)
-        let _ = stat_fields(s,j,last,mut counts)
+        let _ = stat_fields(s,j,last,mut counts,at)
         j = last+1
         if r[4] != 0 { j = until_unit(s,until_unit(s,j,0)+1,0)+1 }
         r[1] = j.to_u32()
@@ -164,10 +172,30 @@ pub fn raw(s: [u16], mut r: [u32], mut counts: [f64], stats: u32) -> u32 {
     1
 }
 
+// Modes: 0 status, 1 numstat, 2 raw, 3 raw with stats. Keep the branch span
+// in state[10..12] and emit counts followed by the seven entry fields.
+@export("yuki_git")
+pub fn git(s: [u16], mut r: [u32], mut rows: [f64], mode: u32) -> u32 {
+    let at: u64 = 0
+    while at+9 <= rows.len() {
+        let action = if mode == 0 { status(s,mut r) }
+            else if mode == 1 { numstat(s,mut r,mut rows,at) }
+            else { raw(s,mut r,mut rows,at,mode-2) }
+        if action == 0 { break }
+        if action == 2 {
+            r[10] = r[2]
+            r[11] = r[3]
+            continue
+        }
+        for j in 2..9 { rows[at+j] = r[j].to_f64() }
+        at += 9
+    }
+    at.to_u32()
+}
+
 // Streaming new file state: bytes, lines, last byte. Check the entire sample
 // before allowing an early line-limit exit. Empty input marks EOF.
-@export("yuki_file_lines")
-pub fn file_lines(b: [u8], mut state: [u32], size: f64, cap: u32, limit: u32) -> i32 {
+priv fn file_lines(b: [u8], mut state: [u32], size: f64, cap: u32, limit: u32) -> i32 {
     let start = state[0].to_u64()
     let i: u64 = 0
     while i < b.len() && start+i < 8192 {
@@ -189,6 +217,16 @@ pub fn file_lines(b: [u8], mut state: [u32], size: f64, cap: u32, limit: u32) ->
     if state[0].to_f64() < size { 2 } else { 1 }
 }
 
+// Leave the streaming cursor intact when a binary sample ends the scan.
+@export("yuki_file_lines")
+pub fn count_file(b: [u8], mut state: [u32], size: f64, cap: u32, limit: u32, mut counts: [i32]) -> i32 {
+    let status = file_lines(b,mut state,size,cap,limit)
+    if status == 0 { return 0 }
+    counts[0] = if status < 0 { -1 } else { state[1].to_i32() }
+    counts[1] = if status < 0 { -1 } else { 0 }
+    if status == 2 { 2 } else { 1 }
+}
+
 test "git binary sample takes precedence over line limit" {
     let state: Vec<u32> = [0,0,0]
     assert file_lines(b"a\n\x00",mut state.slice_mut(0,3),3.0,1,10) == -1
@@ -205,21 +243,69 @@ pub fn totals(mut pairs: [f64]) {
     }
 }
 
-// Working status uses --no-renames. Select the old path's deletions for
-// staged renames and request a local count only for newly added files.
-// Return 0 for tracked, 1 for fresh, 2 for renamed, 3 to stop the list.
+// Working status uses --no-renames. The host resolves map keys in batches.
+// State: next input index, emitted count, complete, truncated.
+// Probes supply kind and tracked? only. Measured rows append tracked +, -,
+// source?, source -, sample?, truncated?, sample +, -. Compact in place
+// as triples (entry index, +, -). Return the number of rows to request next.
 @export("yuki_working")
-pub fn working(change: u32, tracked: u32, index: u32, limit: u32) -> u32 {
-    if index >= limit { return 3 }
-    if change == 4 || (change == 1 && tracked == 0) { return 1 }
-    if change == 3 { return 2 }
-    0
+pub fn working(mut state: [u32], mut rows: [f64], total: u32, probes: u32,
+               limit: u32, measured: u32, capacity: u32) -> u32 {
+    let cap = if measured == 0 { probes } else { limit }
+    if state[0] == 0 { state[2] = 1 }
+    let at: u64 = 0
+    let out: u64 = 0
+    let stride: u64 = if measured == 0 { 2 } else { 10 }
+    while at+stride <= rows.len() && state[1] < cap {
+        let index = state[0]
+        state[0] += 1
+        let change = rows[at]
+        let fresh = change == 4.0 || (change == 1.0 && rows[at+1] == 0.0)
+        if measured == 0 {
+            if fresh {
+                rows[out] = index.to_f64()
+                out += 1
+                state[1] += 1
+            }
+        } else {
+            let plus = rows[at+2]
+            let minus = rows[at+3]
+            if fresh {
+                if rows[at+6] == 0.0 || rows[at+7] != 0.0 { state[2] = 0 }
+                plus = rows[at+8]
+                minus = rows[at+9]
+            } else if change == 3.0 && rows[at+4] != 0.0 {
+                minus = rows[at+5]
+            }
+            rows[out] = index.to_f64()
+            rows[out+1] = plus
+            rows[out+2] = minus
+            out += 3
+            state[1] += 1
+        }
+        at += stride
+    }
+    if state[0] >= total { return 0 }
+    if state[1] >= cap {
+        state[2] = 0
+        state[3] = 1
+        return 0
+    }
+    let n = total-state[0]
+    if n > capacity { n = capacity }
+    if measured != 0 && n > cap-state[1] { n = cap-state[1] }
+    n
 }
 
-test "only uncounted additions and untracked files need a probe" {
-    assert working(1,1,0,1) == 0
-    assert working(1,0,0,1) == 1
-    assert working(4,1,0,1) == 1
-    assert working(3,1,0,1) == 2
-    assert working(3,1,1,1) == 3
+test "working probes only fresh paths and charges deletions to the rename source" {
+    let state: Vec<u32> = [0,0,0,0]
+    let rows: Vec<f64> = [3.0,1.0,5.0,3.0,1.0,8.0,0.0,0.0,0.0,0.0,
+                          4.0,1.0,0.0,9.0,0.0,0.0,1.0,1.0,7.0,0.0]
+    assert working(mut state.slice_mut(0,4),mut rows.slice_mut(0,20),2,1,2,1,2) == 0
+    assert rows[1] == 5.0 && rows[2] == 8.0 && rows[4] == 7.0
+    assert state[2] == 0 && state[3] == 0
+    let probe: Vec<u32> = [0,0,0,0]
+    let paths: Vec<f64> = [3.0,1.0,4.0,1.0]
+    assert working(mut probe.slice_mut(0,4),mut paths.slice_mut(0,4),2,1,2,0,2) == 0
+    assert probe[1] == 1 && paths[0] == 1.0
 }

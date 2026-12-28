@@ -3,9 +3,11 @@ namespace yuki
 // UTF-16 code units preserve editor columns, including lone surrogates.
 // Query validation excludes newlines. A rejected symbol resumes after the
 // match, as in the editor, so a candidate never overlaps an earlier one.
+// Each hit has three continuation offsets for skip, accept and stop.
+// 0 finishes, 1 refills, 2 refills after skipping the current line.
 @export("yuki_search")
-pub fn search(text: [u16], query: [u16], symbols: u32, mut out: [u32]) -> u32 {
-    if query.len() == 0 || query.len() > 256 || out.len() < 5 { return 0 }
+pub fn search(text: [u16], query: [u16], symbols: u32, resume: u32, mut out: [u32]) -> u32 {
+    if query.len() == 0 || query.len() > 256 || out.len() < 8 { return 0 }
     // KMP failure links keep repeated prefixes linear. The cursor only
     // yields between full matches, where no prefix remains outstanding.
     let prefix: Vec<u64> = [0]
@@ -19,6 +21,10 @@ pub fn search(text: [u16], query: [u16], symbols: u32, mut out: [u32]) -> u32 {
     let row = out[1]
     let base = out[2].to_u64()
     let at: u64 = 3
+    let group = at
+    if resume == 2 {
+        while pos < text.len() && text[pos] != 10 { pos += 1 }
+    }
     k = 0
     while pos < text.len() {
         let c = text[pos]
@@ -32,27 +38,38 @@ pub fn search(text: [u16], query: [u16], symbols: u32, mut out: [u32]) -> u32 {
         while k > 0 && c != query[k] { k = prefix[k-1] }
         if c == query[k] { k += 1 }
         if k != query.len() { continue }
+        if group < at && out[group] != row {
+            while group < at { out[group+3] = at.to_u32(); group += 5 }
+        }
         out[at] = row
         out[at+1] = (pos-base-k).to_u32()
-        at += 2
+        out[at+2] = (at+5).to_u32()
+        out[at+4] = 0
+        at += 5
         k = 0
         if symbols == 0 {
             while pos < text.len() && text[pos] != 10 { pos += 1 }
         }
-        if at+1 >= out.len() { break }
+        if at+5 > out.len() { break }
+    }
+    if at == 3 { return 0 }
+    out[at-3] = if pos < text.len() { 1 } else { 0 }
+    while group < at {
+        out[group+3] = if pos < text.len() { 2 } else { 0 }
+        group += 5
     }
     out[0] = pos.to_u32()
     out[1] = row
     out[2] = base.to_u32()
-    ((at-3)/2).to_u32()
+    at.to_u32()
 }
 
 test "text returns one hit per line and resumes with the correct UTF-16 column" {
     let text: Vec<u16> = [97,97,97,98,97,97,98,10,55357,56832,97,97,98]
     let query: Vec<u16> = [97,97,98]
-    let out: Vec<u32> = [0,0,0,0,0]
-    assert search(text,query,0,mut out.slice_mut(0,5)) == 1
+    let out: Vec<u32> = [0,0,0,0,0,0,0,0]
+    assert search(text,query,0,1,mut out.slice_mut(0,8)) == 8
     assert out[3] == 0 && out[4] == 1
-    assert search(text,query,0,mut out.slice_mut(0,5)) == 1
+    assert search(text,query,0,1,mut out.slice_mut(0,8)) == 8
     assert out[3] == 1 && out[4] == 2
 }
