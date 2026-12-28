@@ -388,19 +388,29 @@ async function dialRelayedHost(options: {
 }
 
 describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
-  test("only one owner can start in a data directory and shutdown releases it", async () => {
-    const options = {
-      dataDir: tempDir("yuki-lease-"),
-      port: 0,
-      taskRuns: false,
-      timer: false,
-    };
-    const host = await startHost(options);
-    activeHosts.push(host);
-    await expect(startHost(options)).rejects.toThrow(/Another Yuki host/u);
-    await host.stop();
-    activeHosts.push(await startHost(options));
-  });
+  test.runIf(process.platform === "linux")(
+    "Devbox requires exclusive ownership in both launch orders and releases it on shutdown",
+    async () => {
+      const options = {
+        dataDir: tempDir("yuki-lease-"),
+        port: 0,
+        taskRuns: false,
+        timer: false,
+      };
+      const devbox = { ...options, devbox: true };
+      const ordinary = await startHost(options);
+      activeHosts.push(ordinary);
+      await expect(startHost(devbox)).rejects.toThrow(/Another Yuki host/u);
+      await ordinary.stop();
+
+      const host = await startHost(devbox);
+      activeHosts.push(host);
+      await expect(startHost(options)).rejects.toThrow(/Another Yuki host/u);
+      await expect(startHost(devbox)).rejects.toThrow(/Another Yuki host/u);
+      await host.stop();
+      activeHosts.push(await startHost(devbox));
+    },
+  );
 
   test.runIf(process.platform === "linux")(
     "paired SSH desktop and relay phone share a Devbox, survive disconnects and enforce revocation",

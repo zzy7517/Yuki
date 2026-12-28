@@ -278,7 +278,13 @@ async function assembleHost(
   const lease = new DatabaseSync(join(dataDir, "host.lock"));
   resources.lease = lease;
   try {
-    lease.exec("BEGIN EXCLUSIVE");
+    // Ordinary Hosts can overlap during recovery. A real read takes a shared
+    // lock so neither launch order can overlap a Devbox with any other Host.
+    lease.exec(
+      options.devbox === true
+        ? "BEGIN EXCLUSIVE"
+        : "BEGIN; SELECT count(*) FROM sqlite_schema",
+    );
   } catch (error) {
     throw new Error("Another Yuki host is using this data directory", {
       cause: error,
