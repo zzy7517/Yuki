@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -338,7 +339,8 @@ test("assertEmbeddedRemote rejects missing, malformed, escaped, empty, or hash-m
 });
 
 function makeBundleFixture(t) {
-  const root = mkdtempSync(join(tmpdir(), "yuki-build-edit-"));
+  // Canonicalize tmpdir so macOS /var -> /private/var symlinks match Node's resolved paths.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "yuki-build-edit-")));
   t.after(() => {
     rmSync(root, { recursive: true, force: true });
   });
@@ -521,7 +523,9 @@ function stageHost(root, runtime) {
 }
 
 test("relocated read-only Yuki.app host loads embedded remote bundle via bundleOf without scripts/", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "yuki-packaged-ro-e2e-"));
+  const dir = realpathSync(
+    mkdtempSync(join(tmpdir(), "yuki-packaged-ro-e2e-")),
+  );
   const home = mkdtempSync(join(tmpdir(), "yuki-packaged-home-"));
   t.after(() => {
     setReadOnlyRecursive(dir, false);
