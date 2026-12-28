@@ -1,98 +1,96 @@
-# 代码坏味道清单
+# 架构和代码质量清单
 
-2026-12-27 复核主机和客户端，现存 **41 条**，其中重复 7、职责 18、缝隙 12、状态 2、出错 1、死码 1。另有 5 个架构候选。
+2026-12-28 更新。[首次盘点](https://github.com/zzy7517/Yuki/blob/23a8f3bcffe93e9df2a66e030b658c1db06fb9ba/docs/code-smells.md)的 41 项沿用原编号，已修 **8** 项，处理中 **28** 项，待核实 **5** 项。第 8 节的 5 个架构候选与前文重叠，不重复计数。
 
-每行链接到当前源码入口，按函数或字段名定位。编号沿用 #156、#178、#250 历次走查的编号。影响和成本是维护估计，单项表示只估了影响。尚待验证的运行时行为列在第 9 节。
+**已修**表示原问题已经处理，并有代码或测试依据。**处理中**包括只完成一部分的改动。**待核实**表示需要实测确定问题及其范围。缺陷按行为记录在[复盘索引](../postmortem/README.md)，一次修复可能涉及多项清单。
 
-## 1. 最值得先做的
+## 1. 验证进度
 
-1. **明确离线时的删除策略。** 当前主机只保护已核实且仍在线的远端运行。断线期间的未知状态见缝隙 48。
-2. **缩小客户端接口。** 核对普通聊天和插件回调的使用场景，见职责 11。
+[PR #424](https://github.com/zzy7517/Yuki/pull/424) 已合入 `23a8f3bc`。[合并前](https://github.com/zzy7517/Yuki/actions/runs/52139654643)与[主线](https://github.com/zzy7517/Yuki/actions/runs/52140208609)的 Commit gate 均通过。合并前的主机与包测试通过 2,933 项，跳过 18 项，客户端通过 2,383 项。增量检查覆盖 1,972 个文件，新增告警为零。
 
-### 可读性基线
+| 全仓检查                                  | 本次开始 | 提交首批 PR 时 | 合入 `23a8f3bc` |
+| ----------------------------------------- | -------- | -------------- | --------------- |
+| `pnpm lint` 的 type-aware oxlint 告警     | 59,552   | 24,532         | 18,935          |
+| `pnpm readability --details` 的可读性告警 | 261      | 247            | 216             |
 
-[扫描脚本](../scripts/readability.mjs) 对提交与工作区使用同一套规则。下表按指标独立统计，同一函数可能同时出现在多行。可用 `pnpm readability --details` 定位。具体口径见[开发说明](development.md#可读性检查)。
+[可读性扫描](../scripts/readability.mjs)按指标独立统计，一个函数可能同时触发多项。合入时扫描 1,361 份源文件，50 个长文件、142 个长函数、14 处过多分支、2 处深层嵌套、8 个参数过多的函数，没有达到阈值的相同函数体。各项阈值见[开发说明](development.md#可读性检查)。
 
-| 指标                       | `e66f0444` | `99c20f2f` | `359e4c6e` | 本轮 |
-| -------------------------- | ---------- | ---------- | ---------- | ---- |
-| 扫描的 TypeScript 文件     | 1058       | 1064       | 1077       | 1122 |
-| 文件至少 1000 行           | 74         | 74         | 74         | 71   |
-| 函数跨度至少 300 行        | 154        | 154        | 154        | 148  |
-| 分支至少 40 个             | 22         | 22         | 22         | 21   |
-| 控制流嵌套至少 6 层        | 7          | 7          | 7          | 6    |
-| 形参至少 7 个              | 16         | 16         | 16         | 14   |
-| 达到扫描阈值的相同函数体组 | 2          | 0          | 0          | 0    |
+### 另行复现的运行问题
+
+- 当前主机通过 `agents.runtimes` 提供模型。模板画廊仍读取 `providers.config`，在有可用模型时仍无法导入。旧链接 `/onboard` 还会读取已退役的人格卡。
+- 同址换账号时，旧图片可能从以地址和文件编号为键的缓存中被读出。切换时还需回收临时 URL。
+- 中继在握手期间停止服务，客户端会收到凭据失效提示。需要区分停服与凭据被撤销。
 
 ## 2. 同一条规则写了几份
 
-| 编号   | 源码入口                                                                                           | 现状与影响                                                                                                                                    | 影响 / 成本 |
-| ------ | -------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| 重复9  | [host/ssh/shell-places.ts](../apps/host/src/ssh/shell-places.ts)                                   | `resolveShellPlace`、`listShellPlace` 与 `walkShellPlace` 在远端用 shell 实现目录规则，需与 places 和 reposcan 的本地实现对照。               | 中/大       |
-| 重复17 | [client-contracts/composer-menu.ts](../packages/client-contracts/src/composer-menu.ts)             | `fuzzyScore` 与 `places/match.ts` 的路径匹配分开打分。若预期排序不同，需要把差异写进例子。                                                    | 中/中       |
-| 重复43 | [client/components/editor/selected-text.ts](../apps/client/src/components/editor/selected-text.ts) | 选区取文与 `view-source.ts` 分别遍历文档节点。新增节点要核对复制、选区和展示路径。                                                            | 中/中       |
-| 重复47 | [client/services/time-format.ts](../apps/client/src/services/time-format.ts)                       | 时间显示中的语言判断和 `i18n` 目录、`localizedText` 内联文案并存，文案检查难以覆盖所有分支。                                                  | 中/小-中    |
-| 重复66 | [client/services/features.ts](../apps/client/src/services/features.ts)                             | `useFeatures` 混用精确操作名、前缀匹配与首次连接前的不同默认值。补入口时容易选错未连接状态。                                                  | 中低/中     |
-| 重复76 | [host/tasks/workspace-git.ts](../apps/host/src/tasks/workspace-git.ts)                             | 旧版 SSH 仍通过 Git 命令读取新文件，本机和聚合路径直接读取文件。需要继续核对二进制判断和上限。                                                | 中/中       |
-| 重复84 | [client/pages/settings/overview.ts](../apps/client/src/pages/settings/overview.ts)                 | 区段描述已统一可见性、提示和订阅目标。面板选择仍在 `settings.tsx`，实时目录摘要仍会订阅可用区段并创建运行时列表。按需加载前应先验证摘要需求。 | 中低/小-中  |
+| 编号   | 状态   | 入口                                                                                               | 修复依据或验收方法                                                                                                                 |
+| ------ | ------ | -------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| 重复9  | 待核实 | [host/ssh/shell-places.ts](../apps/host/src/ssh/shell-places.ts)                                   | 对同一组目录检查 SSH shell 与本机的解析、列表和遍历，覆盖软链接、隐藏目录、越界路径。                                              |
+| 重复17 | 待核实 | [client-contracts/composer-menu.ts](../packages/client-contracts/src/composer-menu.ts)             | 输入菜单按文本排序，路径按目录层级评分。用[路径匹配测试](../packages/client-contracts/test/places.test.ts)对照同一查询的预期结果。 |
+| 重复43 | 处理中 | [client/components/editor/selected-text.ts](../apps/client/src/components/editor/selected-text.ts) | 共用复制逻辑后，检查选区和源文展示对附件、引用与代码的遍历。                                                                       |
+| 重复47 | 处理中 | [client/services/time-format.ts](../apps/client/src/services/time-format.ts)                       | 统一日期格式的语言来源，检查切换语言后时间和单位能否同时更新。                                                                     |
+| 重复66 | 处理中 | [client/services/features.ts](../apps/client/src/services/features.ts)                             | 按实际操作名验证首次连接、动态撤回能力和重连期间的入口。                                                                           |
+| 重复76 | 待核实 | [host/tasks/workspace-git.ts](../apps/host/src/tasks/workspace-git.ts)                             | 对照旧守护进程、聚合接口与本机的新文件读取，检查二进制和大小上限。                                                                 |
+| 重复84 | 处理中 | [client/pages/settings/overview.ts](../apps/client/src/pages/settings/overview.ts)                 | 记录设置摘要页与单个面板各自请求的目标，比较首屏探测次数和卸载后的订阅。                                                           |
 
 ## 3. 一个模块管了太多事
 
-| 编号   | 源码入口                                                                                         | 现状与影响                                                                                                                        | 影响 / 成本 |
-| ------ | ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| 职责6  | [client-contracts/context-usage.ts](../packages/client-contracts/src/context-usage.ts)           | 契约包除数据类型外还提供 `displayContext`、`displaySpend`、`composer-draft.fileSize` 和 `tool-shape.summarizeArgs` 等展示规则。   | 中/中       |
-| 职责7  | [reposcan/layerfs/workspace.ts](../packages/reposcan/src/layerfs/workspace.ts)                   | 工作区直接启动子进程。安装、清理与依赖处理也各自调用系统工具，无法只替换一处进程入口来测试失败分支。                              | 中/中-大    |
-| 职责9  | [host-core/pipe/wire-service.ts](../packages/host-core/src/pipe/wire-service.ts)                 | `Wire` 同时提供操作注册和传输能力，还公开 `registry`、`state`。普通业务模块可以接触到连接内部状态。                               | 中          |
-| 职责10 | [client-contracts/wire.ts](../packages/client-transport/src/index.ts)                            | 客户端的连接状态机仍与共享数据形状在同一个包内发布，协议变更和客户端重连行为共用一个发布边界。                                    | 中          |
-| 职责11 | [client/pages/chat/conversation.tsx](../apps/client/src/pages/chat/conversation.tsx)             | 普通聊天仍有较多可选回调，需核对哪些回调只用于特定场景。                                                                          | 中          |
-| 职责14 | [runtimes/cursor-cli.ts](../packages/runtimes/src/cursor-cli.ts)                                 | Cursor 的环境目录、MCP 写入、模型解析和会话启动同处一文件，修改命令行兼容规则需要翻阅多段无关逻辑。                               | 中/中       |
-| 职责16 | [client/app/workspace.tsx](../apps/client/src/app/workspace.tsx)                                 | 工作区入口同时组合窗口、返回键和 Escape、任务和设置路由、命令面板与通知。快捷键优先级依赖装配顺序。                               | 中/高       |
-| 职责18 | [client/services/attention.tsx](../apps/client/src/services/attention.tsx)                       | 标题、角标、已读基线和通知共用响应逻辑。手工生成的 `stamp` 决定哪些字段变动会触发提醒。                                           | 低中/中     |
-| 职责20 | [client/components/editor/systems.ts](../apps/client/src/components/editor/systems.ts)           | 文本系统在模块级创建插件实例，部分插件如 `plugins/quote.ts` 又在 `setup` 中保存编辑器句柄。共用实例前要核对每个插件的生命周期。   | 中/中       |
-| 职责21 | [client/components/editor/markdown.ts](../apps/client/src/components/editor/markdown.ts)         | `fewerEscapes` 通过反复回读整篇文档校验转义，尝试上限为 120 次。长文性能取决于候选转义数量。                                      | 中/高       |
-| 职责22 | [client/components/editor/view-source.ts](../apps/client/src/components/editor/view-source.ts)   | `markdownSource` 处理占位符和块结构时另行推断 Markdown 语法。解析器升级时需要对照代码块与附件混排。                               | 中低/高     |
-| 职责25 | [client/pages/chat/center-changes-tab.tsx](../apps/client/src/pages/chat/center-changes-tab.tsx) | 差异行构建已提取到 `workspace-change-rows.ts`。加载并发、展开状态与视图同步仍分布在标签页和 `workspace-state.ts`。                | 中/中-高    |
-| 职责26 | [client/pages/projects/projects.tsx](../apps/client/src/pages/projects/projects.tsx)             | 项目筛选、批量操作和多端视图同处一个页面。详情页 `project-detail.tsx` 又同时管理目录、仓库、配置与归档弹窗。                      | 中/高       |
-| 职责31 | [relay/server.ts](../apps/relay/src/server.ts)                                                   | 待配对连接的释放已交给 `pending-attaches.ts`。服务端仍兼管控制与数据连接，主机侧 `relay/bridge.ts` 同时维护配对、重连和数据通道。 | 中/中-高    |
-| 职责32 | [reposcan/workspace-ops.ts](../packages/reposcan/src/workspace-ops.ts)                           | Git 输出解析、分支比较和工作区操作仍在同一文件，`workspaceDiffBatch` 同时处理多种差异来源和异常。                                 | 中/中-高    |
-| 职责33 | [host/ssh/hosts.ts](../apps/host/src/ssh/hosts.ts)                                               | `SshHosts` 仍一起管理机器记录、SSH 连接、资源状态和文件访问。配置导入与 shell 目录访问已经独立。                                  | 中/大       |
-| 职责34 | [host/projects.ts](../apps/host/src/projects.ts)                                                 | 在途检查已集中。项目仍兼管目录绑定和统计，任务板仍编排创建、依赖与状态流转。                                                      | 中/大       |
-| 职责35 | [client/pages/chat/message.tsx](../apps/client/src/pages/chat/message.tsx)                       | 任务回报文本已复用契约。消息组件仍同时处理流式状态、排版和会话订阅，`navigation/chat-list.tsx` 仍编排分组、拖拽和菜单。           | 中高/高     |
+| 编号   | 状态   | 入口                                                                                             | 修复依据或验收方法                                                                                                                                  |
+| ------ | ------ | ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 职责6  | 处理中 | [client-contracts/context-usage.ts](../packages/client-contracts/src/context-usage.ts)           | 把展示函数移到消费端，确保主机与客户端仍使用同一份业务数据。                                                                                        |
+| 职责7  | 处理中 | [reposcan/layerfs/workspace.ts](../packages/reposcan/src/layerfs/workspace.ts)                   | 工作区已通过 LayerCli 调用工具。继续核对安装、清理和依赖失败时的资源回收。                                                                          |
+| 职责9  | 已修   | [host-core/pipe/wire-service.ts](../packages/host-core/src/pipe/wire-service.ts)                 | 业务 Wire 隐藏注册表与连接状态，传输另用 WireTransport。见[管道测试](../apps/host/test/pipe.test.ts)。                                              |
+| 职责10 | 已修   | [client-transport/index.ts](../packages/client-transport/src/index.ts)                           | 连接状态机独立为 client-transport，帧留在 client-wire-proto。见[断线测试](../packages/client-transport/test/wire.test.ts)。                         |
+| 职责11 | 处理中 | [client/pages/chat/conversation.tsx](../apps/client/src/pages/chat/conversation.tsx)             | 区分普通聊天、任务和全局 Leader 的回调，清除从未激活的控制分支。                                                                                    |
+| 职责14 | 已修   | [runtimes/cursor-cli.ts](../packages/runtimes/src/cursor-cli.ts)                                 | 已分离运行目录、钩子、模型与探测。见[目录归属](../postmortem/087-cursor-home-ownership.md)和[过期探测](../postmortem/088-cursor-model-refresh.md)。 |
+| 职责16 | 处理中 | [client/app/workspace.tsx](../apps/client/src/app/workspace.tsx)                                 | 分开窗口装配、路由、命令与按键优先级，验证手机返回和桌面 Escape。                                                                                   |
+| 职责18 | 处理中 | [client/services/attention.tsx](../apps/client/src/services/attention.tsx)                       | 校验已读标记、标题、角标及通知的生效范围，切机后不得延续前一连接的状态。                                                                            |
+| 职责20 | 处理中 | [client/components/editor/systems.ts](../apps/client/src/components/editor/systems.ts)           | 逐编辑器绑定插件句柄，验证两个编辑器同时工作及先后销毁。                                                                                            |
+| 职责21 | 处理中 | [client/components/editor/markdown.ts](../apps/client/src/components/editor/markdown.ts)         | 用长文和多处转义例子测量重新解析次数，保持 Markdown 往返一致。                                                                                      |
+| 职责22 | 处理中 | [client/components/editor/view-source.ts](../apps/client/src/components/editor/view-source.ts)   | 对照解析结果验证代码块、附件占位与列表混排，不在视图里另立一套语法。                                                                                |
+| 职责25 | 处理中 | [client/pages/chat/center-changes-tab.tsx](../apps/client/src/pages/chat/center-changes-tab.tsx) | 统一差异视图的请求失效与展开状态，防止过期结果覆盖新目标。                                                                                          |
+| 职责26 | 处理中 | [client/pages/projects/projects.tsx](../apps/client/src/pages/projects/projects.tsx)             | 项目克隆和目录步骤已独立，继续拆分列表、详情、批量操作与弹窗。                                                                                      |
+| 职责31 | 处理中 | [relay/server.ts](../apps/relay/src/server.ts)                                                   | 组合控制连接与待配对数据连接的关闭路径。先验证停服时不会误报凭据失效。                                                                              |
+| 职责32 | 处理中 | [reposcan/workspace-ops.ts](../packages/reposcan/src/workspace-ops.ts)                           | 已拆出 Git 输出、比较和新文件读取，补查批量差异失败及快照切换。                                                                                     |
+| 职责33 | 处理中 | [host/ssh/hosts.ts](../apps/host/src/ssh/hosts.ts)                                               | 分开 SSH 机器记录、连接、能力和文件访问，保留旧进程及未读输出。                                                                                     |
+| 职责34 | 处理中 | [host/projects.ts](../apps/host/src/projects.ts)                                                 | 已拆任务记录与执行。继续分离项目统计、目录绑定和看板状态变更。                                                                                      |
+| 职责35 | 已修   | [client/pages/chat/message.tsx](../apps/client/src/pages/chat/message.tsx)                       | 消息组件按[运行状态](../apps/client/src/pages/chat/message/state.ts)、气泡和操作拆分，侧栏单独组织导航行与工作树。                                  |
 
 ## 4. 层和层之间的约定
 
-| 编号   | 源码入口                                                                                                 | 现状与影响                                                                                                                                | 影响 / 成本 |
-| ------ | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| 缝隙4  | [client-contracts/operations.ts](../packages/client-contracts/src/operations.ts)                         | `OPERATION_ACTIONS` 以外仍定义 `PROVIDER_ACTIONS` 等兼容操作。只检查主目录无法判断这些操作在当前主机是否可用。                            | 中/中       |
-| 缝隙10 | [client/services/problem-text.ts](../apps/client/src/services/problem-text.ts)                           | `readable` 通过文本形状决定是否采用主机错误原文。reposcan 的 `WorktreeFailure` 文案变化可能让具体原因变成通用提示。                       | 中/小-中    |
-| 缝隙12 | [host/projects.ts](../apps/host/src/projects.ts)                                                         | 本机路径的 `compareKey`、SSH 的 `remoteKey` 与技能目录 `skills/place.ts` 对大小写有不同处理。需要按文件系统区分预期差异与错误。           | 中/中       |
-| 缝隙20 | [client/pages/chat/workspace-state.ts](../apps/client/src/pages/chat/workspace-state.ts)                 | `annotationAccess` 手动拼接任务、会话、成员和连接状态，授权读取仍依赖多个区段的到达次序。                                                 | 中          |
-| 缝隙22 | [client/components/editor/plugins/mention.tsx](../apps/client/src/components/editor/plugins/mention.tsx) | 编辑器提及菜单直接依赖 `keyCount`、`lastKey` 和 `coordsAtPos` 的结果形状。底层插件改变事件约定时需要同步更新。                            | 中/中高     |
-| 缝隙29 | [client/components/index.ts](../apps/client/src/components/index.ts)                                     | 基础控件已归入 ui。主题、设计值和动效仍通过 components 提供部分相同导出，调用者有多个导入入口。                                           | 中低/小-中  |
-| 缝隙36 | [host/conversations/store.ts](../apps/host/src/conversations/store.ts)                                   | `ConversationRecord` 同时用可选属性与可空字段表示缺省。读取时需要区分数据库空值、字段不存在和传输省略。                                   | 低/中       |
-| 缝隙37 | [host/tasks/workspace-git.ts](../apps/host/src/tasks/workspace-git.ts)                                   | 作者信息缺失仍依赖 `NO_AUTHOR`，需要核对不同 Git 版本的错误格式。                                                                         | 中/中       |
-| 缝隙43 | [host/projects.ts](../apps/host/src/projects.ts)                                                         | 创建项目仍写兼容列 `leader_agent_id`、`follows_home`。客户端 `conversation-state.ts` 仍读取 `leaderAgentId`，清理前需确定旧主机兼容范围。 | 低/小       |
-| 缝隙44 | [host/layerfs-chat.ts](../apps/host/src/layerfs-chat.ts)                                                 | 安装临时会话保存在 `layerfs.installChats` 设置中，删除与失效检查需手工跟踪会话生命周期。                                                  | 中低/中     |
-| 缝隙45 | [host/plugins/memory-log/host-sync.ts](../apps/host/src/plugins/memory-log/host-sync.ts)                 | 主库 SQL 已集中到同步模块。它仍直接解析业务表字段、归档与修订规则，迁移要连同旧主库读取和游标补查一起验证。                               | 高/中-高    |
-| 缝隙48 | [host/schedules/remote.ts](../apps/host/src/schedules/remote.ts)                                         | SSH 离线时执行状态未知，旧守护进程也可能只通知完成。是否进一步限制断线期间的删除，仍需产品决定。                                          | 中/小-中    |
+| 编号   | 状态   | 入口                                                                                                     | 修复依据或验收方法                                                                                                                                          |
+| ------ | ------ | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 缝隙4  | 处理中 | [client-contracts/operations.ts](../packages/client-contracts/src/operations.ts)                         | 已统一操作目录，继续查找绕过目录读取旧状态的调用。能力以[当前握手](adr/0012-client-protocol.md)为准。                                                       |
+| 缝隙10 | 已修   | [client/services/problem-text.ts](../apps/client/src/services/problem-text.ts)                           | 工作树错误随来源传递，客户端能区分主机详情和通用提示。见[复盘 085](../postmortem/085-worktree-failure-source.md)。                                          |
+| 缝隙12 | 待核实 | [host/project-rules.ts](../apps/host/src/project-rules.ts)                                               | 比较本机、SSH 与技能路径标识，分别覆盖区分和不区分大小写的文件系统。                                                                                        |
+| 缝隙20 | 处理中 | [client/pages/chat/workspace-state.ts](../apps/client/src/pages/chat/workspace-state.ts)                 | 核实批注权限是否绑定当前任务、会话、参与者与连接，分别测试数据延迟和撤权。                                                                                  |
+| 缝隙22 | 处理中 | [client/components/editor/plugins/mention.tsx](../apps/client/src/components/editor/plugins/mention.tsx) | 收窄提及菜单与底层编辑器之间的按键和坐标接口，验证输入法组合输入。                                                                                          |
+| 缝隙29 | 处理中 | [client/components/index.ts](../apps/client/src/components/index.ts)                                     | 控件已从 ui 导入，核实调色板与动效的唯一实现及剩余转发。                                                                                                    |
+| 缝隙36 | 处理中 | [host/conversations/store.ts](../apps/host/src/conversations/store.ts)                                   | 区分数据库空值、未提供字段与显式清空，在记录转换处统一解释。                                                                                                |
+| 缝隙37 | 已修   | [host/tasks/workspace-git.ts](../apps/host/src/tasks/workspace-git.ts)                                   | 缺身份诊断由[共享 Git 解析器](../packages/reposcan/src/git.ts)判断。[回归](../packages/reposcan/test/git-identity.test.ts)覆盖真实 Git 与多种报错。         |
+| 缝隙43 | 处理中 | [host/projects.ts](../apps/host/src/projects.ts)                                                         | 去掉项目旧 Leader 读取和新记录冗余写入，保留旧库迁移与历史聊天。                                                                                            |
+| 缝隙44 | 已修   | [host/layerfs-chat.ts](../apps/host/src/layerfs-chat.ts)                                                 | 临时安装会话按所属机器、会话及当前核验清理。见[失效核验](../postmortem/084-layerfs-install-chat.md)和[返回路径](../postmortem/090-install-chat-return.md)。 |
+| 缝隙45 | 处理中 | [host/plugins/memory-log/host-sync.ts](../apps/host/src/plugins/memory-log/host-sync.ts)                 | 已修正[记忆补扫范围](../postmortem/093-memory-log-conversation-scope.md)，核对历史表、修订转换和续读游标。                                                  |
+| 缝隙48 | 已修   | [host/schedules/remote.ts](../apps/host/src/schedules/remote.ts)                                         | 离线不执行相关归档、暂停和删除。重连后核实，见[决策](adr/0013-remote-schedule-changes.md)与[复盘 081](../postmortem/081-ssh-schedule-offline-deletion.md)。 |
 
 ## 5. 同一个事实存了几份
 
-| 编号   | 源码入口                                                               | 现状与影响                                                                                                                     | 影响 / 成本 |
-| ------ | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | ----------- |
-| 状态2  | [host/ssh/remote.ts](../apps/host/src/ssh/remote.ts)                   | `#seen` 保存高水位，`session.lastSeq` 可因缺口回退，`adopt` 又从高水位初始化。梳理调用者时要区分本地已见和服务端可重放的位置。 | 低/中       |
-| 状态11 | [client/services/pictures.ts](../apps/client/src/services/pictures.ts) | 图片 `entries`、编辑器 `view-source.ts` 的 `kinds` 与通知队列都有模块级状态。要逐个检查切机、页面卸载和缓存清理的归属。        | 中/中       |
+| 编号   | 状态   | 入口                                                                   | 修复依据或验收方法                                                                                            |
+| ------ | ------ | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| 状态2  | 处理中 | [host/ssh/remote.ts](../apps/host/src/ssh/remote.ts)                   | 已防止[旧回放覆盖会话](../postmortem/083-stale-ssh-session-replay.md)，继续核对已见序号、回放位置和重接缺口。 |
+| 状态11 | 处理中 | [client/services/pictures.ts](../apps/client/src/services/pictures.ts) | 检查同地址换账号、卸载和重连后的图片、文档缓存与通知归属。                                                    |
 
 ## 6. 出错、清理和数据正确性
 
-| 编号   | 源码入口                                                                             | 现状与影响                                                                                                               | 影响 / 成本 |
-| ------ | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ | ----------- |
-| 出错10 | [host/tasks/workspace-comparison.ts](../apps/host/src/tasks/workspace-comparison.ts) | `committedDiff` 每次先解析比较范围再获取原始条目和单文件差异。多文件连续展开时的重复开销需要实测，优化不能跳过快照校验。 | 低          |
+| 编号   | 状态   | 入口                                                                                 | 修复依据或验收方法                                                    |
+| ------ | ------ | ------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| 出错10 | 待核实 | [host/tasks/workspace-comparison.ts](../apps/host/src/tasks/workspace-comparison.ts) | 测量连续展开多个文件所需的 Git 请求，校验切换分支后不会复用陈旧快照。 |
 
 ## 7. 兼容契约与待确认的死代码
 
-| 编号  | 源码入口                                                               | 现状与影响                                                                                                       | 影响 / 成本 |
-| ----- | ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ----------- |
-| 死码1 | [client-contracts/index.ts](../packages/client-contracts/src/index.ts) | 仍导出 `captain`、`providers`、`routines` 等兼容契约。客户端仍有读取者，删除前应查实际支持的主机版本和操作目录。 | 中/小       |
+| 编号  | 状态   | 入口                                                                   | 修复依据或验收方法                                                               |
+| ----- | ------ | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| 死码1 | 处理中 | [client-contracts/index.ts](../packages/client-contracts/src/index.ts) | 移除已退役的 Captain、模型来源和例行任务操作，保留历史消息、用量记录和用户迁移。 |
 
 ## 8. 架构候选（5 个）
 

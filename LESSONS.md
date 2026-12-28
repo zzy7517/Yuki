@@ -17,8 +17,9 @@ Setsuna 的代码由 agent 写、审、合。每条教训是一条规则，然�
 单次重要或复发事故按[复盘模板](postmortem/README.md)写入 `postmortem/NNN-<slug>.md`，与修复一同提交。本节按「见过天数」登记同类问题的复发台账。同一类问题在不同天出现 3 次，升进 [docs/code-standards.md](docs/code-standards.md) 并在本节改为指向那一条。防复发按「类型与状态机约束 > 自动化测试与静态守卫 > 文档规则」顺序前移，能靠前两层兜住就不往规范文档加字。
 
 - **Git 的显示设置可能隐藏未跟踪文件**（见过 1 天，2026-12-26，[复盘 039](postmortem/039-hidden-untracked-files-lost.md)）。清理和打包前，显式要求 Git 报告未跟踪文件。删除时的最终复查也要覆盖这些文件。
+- **聚合查询要处理可空的分组键**（见过 1 天，2026-12-28，[107](postmortem/107-project-list-null-task.md)）。收紧读取器前检查旧数据中的空值，用新连接验证完整列表及各项统计。
 
-- **仅释放本次操作持有的资源**（见过 1 天，2026-12-27，[103](postmortem/103-skill-copy-conflict.md)、[082](postmortem/082-ssh-deployment-temp-collision.md)、[087](postmortem/087-cursor-home-ownership.md)、[094](postmortem/094-daemon-startup-ownership.md)、[099](postmortem/099-local-daemon-lifetime.md)、[100](postmortem/100-local-relay-stop.md)）。并发创建、失效回调和进程重启都要核实归属。
+- **仅释放本次操作持有的资源**（见过 2 天，2026-12-27、2026-12-28，[103](postmortem/103-skill-copy-conflict.md)、[082](postmortem/082-ssh-deployment-temp-collision.md)、[087](postmortem/087-cursor-home-ownership.md)、[094](postmortem/094-daemon-startup-ownership.md)、[099](postmortem/099-local-daemon-lifetime.md)、[100](postmortem/100-local-relay-stop.md)、[108](postmortem/108-project-registration-rollback.md)）。并发创建、失效回调和进程重启都要核实归属。批量注册每成功一项就登记清理，避免中途失败漏掉已取得的资源。
 - **异步等待后重新核实操作前提**（见过 1 天，2026-12-27，[078](postmortem/078-delegation-after-probe.md)、[081](postmortem/081-ssh-schedule-offline-deletion.md)、[083](postmortem/083-stale-ssh-session-replay.md)、[096](postmortem/096-draft-during-upgrade-verification.md)）。不能把上一次连接的空闲状态或等待前的草稿检查当作当前状态。
 - **每个接收端都核对传输是否完整**（见过 1 天，2026-12-27，[070](postmortem/070-incomplete-remote-artifact.md)、[089](postmortem/089-incomplete-client-download.md)、[092](postmortem/092-mcp-crlf-boundary.md)）。覆盖跨块边界、空块、结束位置和取消。
 - **构建后运行会加载依赖的入口**（见过 1 天，2026-12-27，[097](postmortem/097-remote-import-meta.md)）。只检查文件、版本或许可证会遗漏在守护进程启动时才执行的模块。

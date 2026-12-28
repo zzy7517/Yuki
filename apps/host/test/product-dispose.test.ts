@@ -18,6 +18,10 @@ it("releases product operations before the host closes its wire", async () => {
       ["collaboration", "cancel"],
       ["layerfs", "guide"],
       ["layerfs", "installChat"],
+      ["projects", "createGit"],
+      ["projects", "listRemoteBranches"],
+      ["projects", "discoverCheckouts"],
+      ["projects", "convertToGit"],
     ] as const;
     for (const [target, action] of operations) {
       expect(world.ops()).toContain(`${target}.${action}`);
@@ -75,6 +79,33 @@ it("does not route a task chat through a disconnected product", async () => {
     await world.stop();
   }
 });
+
+it.each(["discoverCheckouts", "convertToGit"])(
+  "rolls back only this product's project operations when projects.%s is already registered",
+  async (action) => {
+    const wireService = await import("@yuki/host-core/pipe/wire-service");
+    const dataDir = mkdtempSync(join(tmpdir(), "yuki-project-conflict-"));
+    const wire = wireService.createWire();
+    const release = wire.handle("projects", action, () => ({}));
+    const before = wire.descriptors();
+    const factory = vi
+      .spyOn(wireService, "createWire")
+      .mockReturnValueOnce(wire);
+    try {
+      await expect(
+        World.start({ dataDir, runtimes: registryOf(), timer: false }),
+      ).rejects.toThrow(`op already registered: projects.${action}`);
+      expect(
+        wire.descriptors().filter((op) => op.target === "projects"),
+      ).toEqual(before);
+    } finally {
+      factory.mockRestore();
+      release();
+      wire.dispose();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  },
+);
 
 it("releases the machine monitor and SSH when a later product registration fails", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "yuki-partial-product-"));
