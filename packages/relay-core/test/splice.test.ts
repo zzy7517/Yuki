@@ -1,17 +1,24 @@
+import { createPendingAttaches } from "../src/pending-attaches";
+import { transport } from "@yuki/native/transport";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { WebSocket } from "ws";
+import { OPEN, CLOSED } from "../src/socket";
 import { RelayCloseCode } from "@yuki/relay-contract";
 import { spliceSockets, type SpliceBudget } from "../src/splice";
 
+// The socket adapter models ws, including its EventEmitter listener semantics.
+// oxlint-disable-next-line unicorn/prefer-event-target
 class FakeSocket extends EventEmitter {
-  readyState: number = WebSocket.OPEN;
+  readyState: number = OPEN;
   bufferedAmount = 0;
   paused = false;
-  closedWith: { code: number; reason: string } | undefined;
+  closedWith: { code: number; reason: string } | undefined = undefined;
   readonly sent: Buffer[] = [];
 
-  send(data: Buffer): void {
+  send(data: Buffer | string): void {
+    if (typeof data === "string") {
+      throw new TypeError("Expected binary");
+    }
     this.sent.push(data);
     this.bufferedAmount += data.byteLength;
   }
@@ -26,11 +33,11 @@ class FakeSocket extends EventEmitter {
 
   close(code: number, reason: string): void {
     this.closedWith = { code, reason };
-    this.readyState = WebSocket.CLOSED;
+    this.readyState = CLOSED;
   }
 
   terminate(): void {
-    this.readyState = WebSocket.CLOSED;
+    this.readyState = CLOSED;
   }
 }
 
@@ -45,19 +52,15 @@ describe("spliceSockets backpressure and idle timer behavior", () => {
     const host = new FakeSocket();
     const budget: SpliceBudget = { usedBytes: 0, maxBytes: 1024 * 1024 };
 
-    const handle = spliceSockets(
-      client as unknown as WebSocket,
-      host as unknown as WebSocket,
-      {
-        lowWaterBytes: 64,
-        highWaterBytes: 256,
-        maxQueueBytes: 4096,
-        maxQueueFrames: 16,
-        stallWindowMs: 1000,
-        stallMinBytesPerSec: 128,
-        budget,
-      },
-    );
+    const handle = spliceSockets(client, host, {
+      lowWaterBytes: 64,
+      highWaterBytes: 256,
+      maxQueueBytes: 4096,
+      maxQueueFrames: 16,
+      stallWindowMs: 1000,
+      stallMinBytesPerSec: 128,
+      budget,
+    });
 
     // Idle splice starts no polling timer.
     expect(vi.getTimerCount()).toBe(0);
@@ -89,24 +92,20 @@ describe("spliceSockets backpressure and idle timer behavior", () => {
     const client = new FakeSocket();
     const host = new FakeSocket();
     const budget: SpliceBudget = { usedBytes: 0, maxBytes: 10 * 1024 * 1024 };
-    let closeReason: string | undefined;
+    let closeReason: string | undefined = undefined;
 
-    const handle = spliceSockets(
-      client as unknown as WebSocket,
-      host as unknown as WebSocket,
-      {
-        lowWaterBytes: 64 * 1024,
-        highWaterBytes: 256 * 1024,
-        maxQueueBytes: 4 * 1024 * 1024,
-        maxQueueFrames: 64,
-        stallWindowMs: 1000,
-        stallMinBytesPerSec: 64 * 1024,
-        budget,
-        onClose: (reason) => {
-          closeReason = reason;
-        },
+    const handle = spliceSockets(client, host, {
+      lowWaterBytes: 64 * 1024,
+      highWaterBytes: 256 * 1024,
+      maxQueueBytes: 4 * 1024 * 1024,
+      maxQueueFrames: 64,
+      stallWindowMs: 1000,
+      stallMinBytesPerSec: 64 * 1024,
+      budget,
+      onClose: (reason) => {
+        closeReason = reason;
       },
-    );
+    });
 
     // Single 1 MiB frame sent directly via fast path (queue.length === 0).
     client.emit("message", Buffer.alloc(1024 * 1024), true);
@@ -131,24 +130,20 @@ describe("spliceSockets backpressure and idle timer behavior", () => {
     const client = new FakeSocket();
     const host = new FakeSocket();
     const budget: SpliceBudget = { usedBytes: 0, maxBytes: 10 * 1024 * 1024 };
-    let closeReason: string | undefined;
+    let closeReason: string | undefined = undefined;
 
-    spliceSockets(
-      client as unknown as WebSocket,
-      host as unknown as WebSocket,
-      {
-        lowWaterBytes: 64 * 1024,
-        highWaterBytes: 256 * 1024,
-        maxQueueBytes: 4 * 1024 * 1024,
-        maxQueueFrames: 64,
-        stallWindowMs: 1000,
-        stallMinBytesPerSec: 64 * 1024,
-        budget,
-        onClose: (reason) => {
-          closeReason = reason;
-        },
+    spliceSockets(client, host, {
+      lowWaterBytes: 64 * 1024,
+      highWaterBytes: 256 * 1024,
+      maxQueueBytes: 4 * 1024 * 1024,
+      maxQueueFrames: 64,
+      stallWindowMs: 1000,
+      stallMinBytesPerSec: 64 * 1024,
+      budget,
+      onClose: (reason) => {
+        closeReason = reason;
       },
-    );
+    });
 
     client.emit("message", Buffer.alloc(512 * 1024), true);
     expect(client.paused).toBe(true);
@@ -166,35 +161,27 @@ describe("spliceSockets backpressure and idle timer behavior", () => {
 
     const clientA = new FakeSocket();
     const hostA = new FakeSocket();
-    const handleA = spliceSockets(
-      clientA as unknown as WebSocket,
-      hostA as unknown as WebSocket,
-      {
-        lowWaterBytes: 64,
-        highWaterBytes: 256,
-        maxQueueBytes: 4096,
-        maxQueueFrames: 16,
-        budget,
-      },
-    );
+    const handleA = spliceSockets(clientA, hostA, {
+      lowWaterBytes: 64,
+      highWaterBytes: 256,
+      maxQueueBytes: 4096,
+      maxQueueFrames: 16,
+      budget,
+    });
 
     const clientB = new FakeSocket();
     const hostB = new FakeSocket();
-    let closeReasonB: string | undefined;
-    const handleB = spliceSockets(
-      clientB as unknown as WebSocket,
-      hostB as unknown as WebSocket,
-      {
-        lowWaterBytes: 64,
-        highWaterBytes: 256,
-        maxQueueBytes: 4096,
-        maxQueueFrames: 16,
-        budget,
-        onClose: (reason) => {
-          closeReasonB = reason;
-        },
+    let closeReasonB: string | undefined = undefined;
+    const handleB = spliceSockets(clientB, hostB, {
+      lowWaterBytes: 64,
+      highWaterBytes: 256,
+      maxQueueBytes: 4096,
+      maxQueueFrames: 16,
+      budget,
+      onClose: (reason) => {
+        closeReasonB = reason;
       },
-    );
+    });
 
     // Fill shared budget completely via congested splice A's queue.
     hostA.bufferedAmount = 256;
@@ -217,24 +204,20 @@ describe("spliceSockets backpressure and idle timer behavior", () => {
     const client = new FakeSocket();
     const host = new FakeSocket();
     const budget: SpliceBudget = { usedBytes: 0, maxBytes: 1024 * 1024 };
-    let closeReason: string | undefined;
+    let closeReason: string | undefined = undefined;
 
-    const handle = spliceSockets(
-      client as unknown as WebSocket,
-      host as unknown as WebSocket,
-      {
-        lowWaterBytes: 64,
-        highWaterBytes: 256,
-        maxQueueBytes: 4096,
-        maxQueueFrames: 16,
-        stallWindowMs: 1000,
-        stallMinBytesPerSec: 128,
-        budget,
-        onClose: (reason) => {
-          closeReason = reason;
-        },
+    const handle = spliceSockets(client, host, {
+      lowWaterBytes: 64,
+      highWaterBytes: 256,
+      maxQueueBytes: 4096,
+      maxQueueFrames: 16,
+      stallWindowMs: 1000,
+      stallMinBytesPerSec: 128,
+      budget,
+      onClose: (reason) => {
+        closeReason = reason;
       },
-    );
+    });
 
     // Pause direction at highWater (256 bytes).
     client.emit("message", Buffer.alloc(256), true);
@@ -254,5 +237,44 @@ describe("spliceSockets backpressure and idle timer behavior", () => {
     expect(host.closedWith).toBeUndefined();
 
     handle.close();
+  });
+});
+
+describe("pending attachment deadlines", () => {
+  test("expires before a delayed timer and never claims a successor", () => {
+    vi.useFakeTimers({ now: 1000 });
+    try {
+      const close = vi.fn<() => void>();
+      const waiting = createPendingAttaches(100, close);
+      const client = new FakeSocket();
+      const fields = {
+        connId: "connection",
+        relayHostId: "host",
+        connTicketHash: "hash",
+        generation: 1,
+        relayEpoch: 1,
+        credentialKind: "invite",
+      } as const;
+      waiting.add({ ...fields, clientSocket: client });
+      const expiresAt = waiting.get("connection")?.expiresAt;
+      expect(expiresAt).toBe(1100);
+      vi.setSystemTime(1100);
+      expect(
+        transport.yuki_relay_attach(Date.now(), expiresAt ?? 0, 1, 1, 1, 1, 1),
+      ).toBe(1);
+      const second = new FakeSocket();
+      waiting.add({ ...fields, clientSocket: second });
+      client.emit("close");
+      expect(waiting.get("connection")?.clientSocket).toBe(second);
+      vi.advanceTimersByTime(101);
+      expect(close).toHaveBeenCalledExactlyOnceWith(
+        second,
+        RelayCloseCode.HostOffline,
+        "attach-timeout",
+      );
+      expect(waiting.countForHost("host")).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

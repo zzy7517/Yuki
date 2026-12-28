@@ -1,0 +1,30 @@
+namespace yuki
+
+// Before the first byte from the target, a confirmed transport failure may
+// select the relay. Authentication failures and established legs never switch.
+@export("yuki_route")
+pub fn route(fallback: u32, attached: u32, network: u32) -> u32 {
+    if fallback == 1 && attached == 0 && network == 1 { 1 } else { 0 }
+}
+
+// Spread reconnects after a relay drain without delaying the first retry.
+@export("yuki_retry")
+pub fn retry(attempt: u32, code: u32, jitter: f64) -> u32 {
+    if attempt <= 1 { return (jitter * 1500.0).to_u32() }
+    if attempt >= 10 { return 300000 }
+    let spread: f64 = if code == 4503 { 10000.0 } else if code == 4401 { 2000.0 } else { 3000.0 }
+    let delay: u32 = (1000 << (attempt - 1)) + (jitter * spread).to_u32()
+    if delay > 300000 { 300000 } else { delay }
+}
+
+test "route only before attach on permitted network failures" {
+    assert route(1, 0, 1) == 1
+    assert route(0, 0, 1) == 0
+    assert route(1, 1, 1) == 0
+    assert route(1, 0, 0) == 0
+    assert retry(1, 4503, 0.5) == 750
+    assert retry(2, 4503, 0.5) == 7000
+    assert retry(2, 4401, 0.5) == 3000
+    assert retry(9, 0, 0.5) == 257500
+    assert retry(50, 0, 0.5) == 300000
+}

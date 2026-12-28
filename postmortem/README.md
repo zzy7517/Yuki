@@ -172,3 +172,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 119  | 2026-12-28 | [读到任务进度后，最终回复被提前标为已读](119-task-progress-skipped-reply.md)                                                         | 任务侧栏          |
 | 120  | 2026-12-28 | [无头 Chromium 冷启动时浏览器 MCP 测试超时](120-chromium-mcp-cold-start.md)                                                          | 主线 Commit gate  |
 | 121  | 2026-12-28 | [Windows 进程采样用例在第一轮查询时失败](121-windows-cim-first-sample.md)                                                            | PR #449           |
+| 122  | 2026-12-29 | [撤销设备后，待接入的连接仍在等待主机](122-relay-pending-revoke.md)                                                                  | 本次修复          |

@@ -11,6 +11,7 @@ export default defineConfig({
     include: [
       "apps/host/test/**/*.test.ts",
       "apps/relay/test/**/*.test.ts",
+      "apps/relay-cloudflare/test/**/*.test.ts",
       "apps/remote/test/**/*.test.ts",
       "packages/*/test/**/*.test.ts",
     ],

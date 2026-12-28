@@ -365,6 +365,9 @@ importers:
       '@yuki/relay-contract':
         specifier: '*'
         version: link:../../packages/relay-contract
+      '@yuki/relay-core':
+        specifier: '*'
+        version: link:../../packages/relay-core
       tsx:
         specifier: ^4.20.0
         version: 4.23.15
@@ -378,6 +381,31 @@ importers:
       '@types/ws':
         specifier: ^8.18.0
         version: 8.18.2
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 4.1.9
+        version: 4.1.9(@types/node@24.19.4)(vite@8.4.0(@types/node@24.19.4)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0))
+
+  apps/relay-cloudflare:
+    dependencies:
+      '@yuki/native':
+        specifier: '*'
+        version: link:../../packages/native
+      '@yuki/relay-contract':
+        specifier: '*'
+        version: link:../../packages/relay-contract
+      '@yuki/relay-core':
+        specifier: '*'
+        version: link:../../packages/relay-core
+    devDependencies:
+      '@cloudflare/workers-types':
+        specifier: 4.20260317.1
+        version: 4.20260317.1
+      '@types/node':
+        specifier: ^24.10.0
+        version: 24.19.4
       typescript:
         specifier: 5.9.3
         version: 5.9.3
@@ -622,6 +650,28 @@ importers:
         version: 4.1.9(@types/node@22.19.19)(vite@8.4.0(@types/node@22.19.19)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0))
 
   packages/relay-contract:
+    devDependencies:
+      '@types/node':
+        specifier: ^24.10.0
+        version: 24.19.4
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 4.1.9
+        version: 4.1.9(@types/node@24.19.4)(vite@8.4.0(@types/node@24.19.4)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0))
+
+  packages/relay-core:
+    dependencies:
+      '@yuki/json':
+        specifier: '*'
+        version: link:../json
+      '@yuki/native':
+        specifier: '*'
+        version: link:../native
+      '@yuki/relay-contract':
+        specifier: '*'
+        version: link:../relay-contract
     devDependencies:
       '@types/node':
         specifier: ^24.10.0
@@ -935,6 +985,9 @@ packages:
   '@chat-adapter/catalog@4.49.0':
     resolution: {integrity: sha512-YGKiOb9MQRq4sT6IUm9faAsjTO2Aj8SYJb76eXbLUDWvHzOD4R8XA5n3Ve70gaBAA+tLksMuB7qRGNXMl4vB4g==}
     engines: {node: '>=20'}
+
+  '@cloudflare/workers-types@4.20260317.1':
+    resolution: {integrity: sha512-+G4eVwyCpm8Au1ex8vQBCuA9wnwqetz4tPNRoB/53qvktERWBRMQnrtvC1k584yRE3emMThtuY0gWshvSJ++PQ==}
 
   '@dprint/android-arm64@0.60.1':
     resolution: {integrity: sha512-bL1jOHienJnG6CRfScBRhDdJ/SA+v4ZTEqWwZhTC6dgikg9BgjdcrWYvgUmPqK0j+cMJ+6x3+eaGL8ieTw/y5Q==}
@@ -3722,6 +3775,8 @@ snapshots:
       - zod
 
   '@chat-adapter/catalog@4.49.0': {}
+
+  '@cloudflare/workers-types@4.20260317.1': {}
 
   '@dprint/android-arm64@0.60.1':
     optional: true

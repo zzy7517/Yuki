@@ -5,7 +5,15 @@
  * process-wide byte budget, and wedged-link stall detection (closing with 4429 when a paused
  * direction drains slower than the minimum threshold over the stall window).
  */
-import { WebSocket } from "ws";
+import { transport } from "@yuki/native/transport";
+import {
+  CLOSED,
+  OPEN,
+  CONNECTING,
+  unref,
+  type RawData,
+  type RelaySocket,
+} from "./socket";
 import { RELAY_LIMITS, RelayCloseCode } from "@yuki/relay-contract";
 
 export interface SpliceBudget {
@@ -30,8 +38,8 @@ interface QueuedFrame {
 }
 
 interface DirectionState {
-  readonly source: WebSocket;
-  readonly target: WebSocket;
+  readonly source: RelaySocket;
+  readonly target: RelaySocket;
   readonly queue: QueuedFrame[];
   queuedBytes: number;
   paused: boolean;
@@ -40,7 +48,7 @@ interface DirectionState {
   lastBufferedAmount: number;
 }
 
-function toBuffer(data: WebSocket.RawData): Buffer {
+function toBuffer(data: RawData): Buffer {
   if (Buffer.isBuffer(data)) {
     return data;
   }
@@ -50,13 +58,40 @@ function toBuffer(data: WebSocket.RawData): Buffer {
   return Buffer.from(data);
 }
 
+function creditDrain(dir: DirectionState): void {
+  const buffered = dir.target.bufferedAmount;
+  if (dir.paused && buffered < dir.lastBufferedAmount) {
+    dir.drainedBytesDuringStall += dir.lastBufferedAmount - buffered;
+  }
+}
+
+const closeSocket = (
+  socket: RelaySocket,
+  code: number,
+  reason: string,
+): void => {
+  if (socket.readyState === OPEN || socket.readyState === CONNECTING) {
+    try {
+      socket.close(code, reason);
+    } catch {
+      socket.terminate();
+    }
+    const force = setTimeout(() => {
+      if (socket.readyState !== CLOSED) {
+        socket.terminate();
+      }
+    }, 1000);
+    unref(force);
+  }
+};
+
 /**
  * Bind two open WebSockets into a pure frame-forwarding splice.
  * Closing or failing either side terminates both cleanly.
  */
 export function spliceSockets(
-  clientLeg: WebSocket,
-  hostLeg: WebSocket,
+  clientLeg: RelaySocket,
+  hostLeg: RelaySocket,
   options: SpliceOptions,
 ): { close: (code?: number, reason?: string) => void } {
   const lowWater = options.lowWaterBytes ?? RELAY_LIMITS.spliceLowWaterBytes;
@@ -94,7 +129,7 @@ export function spliceSockets(
 
   let closed = false;
   const isClosed = (): boolean => closed;
-  let flushTimer: ReturnType<typeof setInterval> | undefined;
+  let flushTimer: ReturnType<typeof setInterval> | undefined = undefined;
 
   const needsFlush = (): boolean =>
     directions.some((dir) => dir.queue.length > 0 || dir.paused);
@@ -107,9 +142,6 @@ export function spliceSockets(
   };
 
   const pauseDirection = (dir: DirectionState): void => {
-    if (dir.paused) {
-      return;
-    }
     dir.paused = true;
     dir.stallSince = Date.now();
     dir.drainedBytesDuringStall = 0;
@@ -129,29 +161,6 @@ export function spliceSockets(
     }
   };
 
-  const closeSocket = (
-    socket: WebSocket,
-    code: number,
-    reason: string,
-  ): void => {
-    if (
-      socket.readyState === WebSocket.OPEN ||
-      socket.readyState === WebSocket.CONNECTING
-    ) {
-      try {
-        socket.close(code, reason);
-      } catch {
-        socket.terminate();
-      }
-      const force = setTimeout(() => {
-        if (socket.readyState !== WebSocket.CLOSED) {
-          socket.terminate();
-        }
-      }, 1000);
-      force.unref();
-    }
-  };
-
   const endBoth = (code: number, reason: string): void => {
     if (closed) {
       return;
@@ -164,47 +173,45 @@ export function spliceSockets(
     options.onClose?.(reason);
   };
 
-  const drainDirection = (dir: DirectionState): void => {
-    if (closed) {
-      return;
+  function send(dir: DirectionState, data: Buffer, isBinary: boolean): void {
+    try {
+      dir.target.send(data, { binary: isBinary });
+      dir.lastBufferedAmount = dir.target.bufferedAmount;
+    } catch {
+      endBoth(RelayCloseCode.PeerGone, "send_failed");
     }
-    const beforeBuffered = dir.target.bufferedAmount;
-    if (dir.stallSince !== null && beforeBuffered < dir.lastBufferedAmount) {
-      dir.drainedBytesDuringStall += dir.lastBufferedAmount - beforeBuffered;
-    }
+  }
 
-    while (dir.queue.length > 0 && dir.target.readyState === WebSocket.OPEN) {
-      if (dir.target.bufferedAmount >= highWater) {
+  function flow(dir: DirectionState, now: number): void {
+    const action = transport.yuki_relay_flow(
+      Number(dir.paused),
+      dir.queuedBytes + dir.target.bufferedAmount,
+      lowWater,
+      highWater,
+      dir.stallSince === null ? 0 : now - dir.stallSince,
+      dir.drainedBytesDuringStall,
+      stallWindowMs,
+      stallMinBps,
+    );
+    switch (action) {
+      case 1:
+        pauseDirection(dir);
         break;
-      }
-      const frame = dir.queue.shift();
-      if (frame === undefined) {
+      case 2:
+        dir.paused = false;
+        dir.stallSince = null;
+        dir.drainedBytesDuringStall = 0;
+        dir.source.resume();
         break;
-      }
-      dir.queuedBytes -= frame.data.byteLength;
-      options.budget.usedBytes = Math.max(
-        0,
-        options.budget.usedBytes - frame.data.byteLength,
-      );
-      try {
-        dir.target.send(frame.data, { binary: frame.isBinary });
-      } catch {
-        endBoth(RelayCloseCode.PeerGone, "send_failed");
-        return;
-      }
+      case 3:
+        dir.stallSince = now;
+        dir.drainedBytesDuringStall = 0;
+        break;
+      case 4:
+        endBoth(RelayCloseCode.OverloadedOrWedged, "wedged_relay_link");
+        break;
     }
-
-    dir.lastBufferedAmount = dir.target.bufferedAmount;
-    const totalBacklog = dir.queuedBytes + dir.target.bufferedAmount;
-    if (dir.paused && totalBacklog <= lowWater) {
-      dir.paused = false;
-      dir.stallSince = null;
-      dir.drainedBytesDuringStall = 0;
-      dir.source.resume();
-    } else if (!dir.paused && totalBacklog >= highWater) {
-      pauseDirection(dir);
-    }
-  };
+  }
 
   const onFlushTick = (): void => {
     if (closed) {
@@ -212,24 +219,30 @@ export function spliceSockets(
     }
     const now = Date.now();
     for (const dir of directions) {
-      drainDirection(dir);
+      creditDrain(dir);
+      while (
+        dir.queue.length > 0 &&
+        dir.target.readyState === OPEN &&
+        dir.target.bufferedAmount < highWater
+      ) {
+        const frame = dir.queue.shift();
+        if (frame === undefined) {
+          break;
+        }
+        dir.queuedBytes -= frame.data.byteLength;
+        options.budget.usedBytes -= frame.data.byteLength;
+        send(dir, frame.data, frame.isBinary);
+        if (isClosed()) {
+          return;
+        }
+      }
+      dir.lastBufferedAmount = dir.target.bufferedAmount;
+      flow(dir, now);
       if (isClosed()) {
         return;
       }
-      if (dir.paused && dir.stallSince !== null) {
-        const elapsed = now - dir.stallSince;
-        if (elapsed >= stallWindowMs) {
-          const bps = (dir.drainedBytesDuringStall * 1000) / elapsed;
-          if (bps < stallMinBps) {
-            endBoth(RelayCloseCode.OverloadedOrWedged, "wedged_relay_link");
-            return;
-          }
-          dir.stallSince = now;
-          dir.drainedBytesDuringStall = 0;
-        }
-      }
     }
-    if (!closed && !needsFlush()) {
+    if (!needsFlush()) {
       stopFlushTimer();
     }
   };
@@ -239,55 +252,53 @@ export function spliceSockets(
       return;
     }
     flushTimer = setInterval(onFlushTick, 25);
-    flushTimer.unref();
+    unref(flushTimer);
   };
 
   for (const dir of directions) {
     dir.source.on("message", (raw, isBinary) => {
-      if (closed) {
+      if (isClosed()) {
         return;
       }
-      const buf = toBuffer(raw);
-      if (
-        dir.queue.length === 0 &&
-        dir.target.readyState === WebSocket.OPEN &&
-        dir.target.bufferedAmount < highWater
-      ) {
-        if (
-          dir.paused &&
-          dir.stallSince !== null &&
-          dir.target.bufferedAmount < dir.lastBufferedAmount
-        ) {
-          dir.drainedBytesDuringStall +=
-            dir.lastBufferedAmount - dir.target.bufferedAmount;
-        }
-        try {
-          dir.target.send(buf, { binary: isBinary });
-        } catch {
-          endBoth(RelayCloseCode.PeerGone, "send_failed");
-          return;
-        }
-        dir.lastBufferedAmount = dir.target.bufferedAmount;
-        if (dir.target.bufferedAmount >= highWater) {
-          pauseDirection(dir);
-        }
-        return;
-      }
-      if (
-        dir.queue.length + 1 > maxQueueFrames ||
-        dir.queuedBytes + buf.byteLength > maxQueueBytes ||
-        options.budget.usedBytes + buf.byteLength > options.budget.maxBytes
-      ) {
+      const data = toBuffer(raw);
+      // With no queued or buffered bytes, immediate forwarding consumes
+      // no budget. Ask Blood only when pressure changes or a leg is closing.
+      const open = dir.target.readyState === OPEN;
+      const buffered = dir.target.bufferedAmount;
+      const action =
+        open && buffered === 0 && dir.queue.length === 0
+          ? 0
+          : transport.yuki_relay_queue(
+              Number(open),
+              buffered,
+              highWater,
+              dir.queue.length,
+              dir.queuedBytes,
+              data.byteLength,
+              maxQueueFrames,
+              maxQueueBytes,
+              options.budget.maxBytes - options.budget.usedBytes,
+            );
+      if (action === 2) {
         endBoth(RelayCloseCode.OverloadedOrWedged, "backpressure_limit");
         return;
       }
-      dir.queue.push({ data: buf, isBinary });
-      dir.queuedBytes += buf.byteLength;
-      options.budget.usedBytes += buf.byteLength;
-      if (dir.queuedBytes + dir.target.bufferedAmount >= highWater) {
-        pauseDirection(dir);
+      if (action === 0) {
+        if (dir.paused) {
+          creditDrain(dir);
+        }
+        send(dir, data, isBinary);
+        if (dir.lastBufferedAmount === 0 || isClosed()) {
+          return;
+        }
       } else {
+        dir.queue.push({ data, isBinary });
+        dir.queuedBytes += data.byteLength;
+        options.budget.usedBytes += data.byteLength;
         ensureFlushTimer();
+      }
+      if (!dir.paused) {
+        flow(dir, 0);
       }
     });
 

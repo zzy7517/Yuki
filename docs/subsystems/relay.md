@@ -1,0 +1,30 @@
+# Relay 中继
+
+[Node 中继](../../apps/relay/src/server.ts)适合局域网或放在 TLS 反向代理后。可选的 [Workers 中继](../../apps/relay-cloudflare/src/worker.ts)将同一主机的连接分配给一个 Durable Object。两者共用[协议](../../packages/relay-contract/src/protocol.ts)、[连接引擎](../../packages/relay-core/src/engine.ts)和 [Blood 传输策略](../../native/transport/relay.blood)。主机负责执行任务。中继校验注册和连接凭据，转发端到端加密的数据帧。主机和手机都能访问中继时，手机连接无需经过 Mac。
+
+## 一次连接
+
+1. 主机向 /v1/host/control 发起 WebSocket 请求。[控制握手](../../packages/relay-core/src/control.ts)校验注册密钥、从公钥推导的主机 ID 和签名挑战。Worker 要求查询参数 hostId，Node 同时兼容省略该参数的旧主机。提供的 ID 必须与认证结果一致。
+2. 客户端向 /v1/connect/:hostId 发送请求头或首帧认证。引擎核对邀请或恢复凭据后，向主机发送 conn-open，生成一次性连接票据。[等待表](../../packages/relay-core/src/pending-attaches.ts)和活跃集合共同占用主机连接名额。
+3. 主机用 /v1/host/data/:connId 接入。connId 由主机 ID、点号和随机后缀组成，Worker 据此前缀选对象。引擎核对票据、控制连接代次、绝对截止时间和两端状态。通过后先返回 relay-hello，再[双向转发](../../packages/relay-core/src/splice.ts)。密文直接在套接字间传递，Wasm 只接收计数、时间和校验结果。
+4. 控制连接断开后保留活跃连接 30 秒。持正确恢复密钥且在期限内重连可接管原连接。超时或替换将断开旧连接。设备撤销同时关闭已识别的活跃连接与等待接入的连接。详见[复盘 122](../../postmortem/122-relay-pending-revoke.md)。
+
+## 部署差异
+
+- Node 通过 ws 查看积压量、暂停和恢复读取，限制单方向队列和进程总预算。超额或长时间无法排空时以 4429 断开。
+- Worker 使用标准 WebSocket，保持连接期间不休眠。平台接口没有 Node 的 TCP 暂停和发送队列读数。[适配器](../../apps/relay-cloudflare/src/socket.ts)按每条连接入站的字节数和帧数限制突发流量，容量分别为 8.25 MiB 和 4096 帧，每秒补充一桶。超限以 4429 断开。这无法测量下游的实际排空速度。部署前还需在目标环境验证慢客户端、长连接成本和吞吐量。
+- 两个实现使用同一套 [SQLite 账本](../../packages/relay-core/src/ledger.ts)表结构，保存主机身份、邀请和恢复凭据的摘要、过期及撤销状态。各部署独立存储。实例重启后，内存里的挑战、票据和数据连接失效，双方需要重连。
+- [Wrangler 配置](../../apps/relay-cloudflare/wrangler.jsonc)启用 nodejs_compat、SQLite Durable Objects，并在构建时[解压](../../apps/relay-cloudflare/prepare.mjs)仓库内的预编译 Wasm。部署时通过 Worker secret 配置 JOIN_SECRET，主机使用对应的 --relay-join-secret。缺少密钥时升级请求返回 503。公网使用双方可达的 WSS 地址，测试可以使用 workers.dev。密钥和设备凭据不得写进 URL 或提交到仓库。
+
+## 本地验证
+
+仓库根目录运行 `pnpm exec vitest run packages/relay-core/test apps/relay/test apps/relay-cloudflare/test apps/host/test/relay-e2e.test.ts`。修改 Blood 后另跑 `pnpm test:native`。
+
+可选的真实 Worker 协议测试使用本机 Wrangler 4.76.0。以下命令在 apps/relay-cloudflare 下执行，只使用本地存储和测试密钥。
+
+```sh
+wrangler deploy --dry-run --outdir dist/dry
+wrangler dev --local --ip 127.0.0.1 --port 8787 --var JOIN_SECRET:lan-secret
+```
+
+另开终端在仓库根目录运行 `YUKI_TEST_WORKER_PORT=8787 pnpm exec vitest run apps/relay/test/relay.test.ts -t 'Workerd relay'`。测试复用 Node 握手、加密数据和撤销用例，仅连接 127.0.0.1。没有设置测试端口时，常规套件不会启动 Worker。

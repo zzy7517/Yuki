@@ -1,6 +1,6 @@
 # Yuki 的 Blood 模块
 
-主机、本机 SessionBroker 和 SSH 守护程序通过 [@yuki/native](../packages/native/src/runtime.mjs) 加载 Blood 编译的 WebAssembly。十个模块随程序启用，没有平台开关和备用算法。启动时加载失败会直接报错。运行 Yuki 只需要原有的 Node 环境和随包安装的依赖。
+主机、本机 SessionBroker、独立 Relay 和 SSH 守护程序通过 [@yuki/native](../packages/native/src/runtime.mjs) 加载 Blood 编译的 WebAssembly。各程序按需加载编译产物，没有平台开关和备用算法。启动时加载失败会直接报错。运行 Yuki 只需要原有的 Node 环境和随包安装的依赖。
 
 | 模块                            | Blood 负责                                                                        | 宿主负责                                                                                                                   |
 | ------------------------------- | --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
@@ -14,6 +14,8 @@
 | [全文搜索](core/search.blood)   | UTF-16 字面量查找、回调后的跳转、每行去重和停止                                   | [服务端搜索](../packages/reposcan/src/workspace-search.ts)筛选候选行，与客户端草稿共享声明识别和预览片段规则               |
 | [帧协议](frame/frame.blood)     | 大端帧头编解码、完整性和长度检查                                                  | [协议适配](../packages/remote-protocol/src/frames.mjs)保留正文、分批交付及暂停恢复                                         |
 | [用量统计](core/usage.blood)    | 阶梯计价、缓存节省、来源与状态判定、按组累计请求和费用                            | [价格目录](../apps/host/src/usage/pricing.ts)解析模型标识，[账本](../apps/host/src/usage/aggregate.ts)关联会话、分组和输出 |
+| [中继](transport/relay.blood)   | 控制连接恢复与替换、心跳、配对期限、排队和背压                                    | [Relay 引擎](../packages/relay-core/src/engine.ts)持有连接、凭据、计时器和数据库句柄                                       |
+| [选路](transport/route.blood)   | 直连失败后的路径选择、重连退避                                                    | [连接器](../apps/host/src/devbox/connector.ts)启动 SSH，[控制桥](../apps/host/src/relay/bridge.ts)管理 WebSocket           |
 
 ## 产物与部署
 
@@ -21,12 +23,14 @@
 
 [核心模块](../packages/native/src/core.gen.mjs)和[帧模块](../packages/native/src/frame.gen.mjs)分别包含压缩的 Wasm 和源码摘要。主机和远端守护程序使用两者。每次 SSH 连接都要启动中继，[远端构建](../scripts/remote.mjs)只为中继打入帧模块，用于握手。中继必须小于 16 KiB。SSH 仍部署主程序与中继两个文件。SSH 终端在本机打开 PTY 执行 ssh -tt，远端无需安装终端绑定。
 
+[传输模块](../packages/native/src/transport.gen.mjs)单独供主机和独立 Relay 使用。Cloudflare Worker 构建时解压同一产物并静态导入，详见 [Relay](../docs/subsystems/relay.md)。SSH 远端启动中继仍仅依赖帧模块。
+
 安装时保留可选依赖。终端绑定随 Linux、macOS 和 Windows 的 x64 或 arm64 对应包分发。主机加载不到对应绑定时不声明终端能力。Mac 打包检查两种架构的 pty.node 和可执行的 spawn-helper。nsh 客户端不加载 Wasm。
 
 ## 修改和验证
 
 1. 将 Blood 0.0.25 放入 PATH，准备 LLVM 21 的 wasm-ld。本次生成使用 Linux x64、LLVM 21.1.8 和 Node 24.22.3。可设置 BLOOD_WASM_LD 指向链接器。
-2. 修改 core 或 frame 下的源码。Wasm 签名与适配代码同步修改，公开 API 变动时同步修改[运行时声明](../packages/native/src/runtime.d.mts)。状态数组的字段顺序见各 Blood 文件。
+2. 修改 core、frame 或 transport 下的源码。Wasm 签名与适配代码同步修改，公开 API 变动时同步修改[运行时声明](../packages/native/src/runtime.d.mts)。状态数组的字段顺序见各 Blood 文件。
 3. 在仓库根运行 `pnpm build:native`，将源码与生成文件一并提交。构建使用 wasm32、cdylib 和体积优化。
-4. 运行 `pnpm test:native` 做 Blood 静态检查、单测、重新编译比对和十个模块的集成测试。普通 Vitest 会核对源码摘要，无需本地编译器。
-5. 验证打包时运行 `node --test scripts/mac-desktop-host.test.mjs`。跨系统用例见 [平台测试](../.github/workflows/blood.yml)，覆盖十个模块，包括真实 PTY、退出码和当前进程的计数。
+4. 运行 `pnpm test:native` 做 Blood 静态检查、单测、重新编译比对和集成测试。普通 Vitest 会核对源码摘要，无需本地编译器。
+5. 验证打包时运行 `node --test scripts/mac-desktop-host.test.mjs`。跨系统用例见 [平台测试](../.github/workflows/blood.yml)，包括真实 PTY、退出码和当前进程的计数。

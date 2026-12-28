@@ -75,6 +75,7 @@ const dir = mkdtempSync(join(tmpdir(), "yuki-wasm-"));
 try {
   build("core", dir);
   build("frame", dir);
+  build("transport", dir);
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
@@ -115,6 +116,9 @@ if (mode === "test") {
       "apps/host/test/ssh-replay-connection.test.ts",
       "apps/remote/test/workspace-ops.test.ts",
       "packages/native/test",
+      "packages/relay-core/test",
+      "apps/relay/test",
+      "apps/relay-cloudflare/test",
     ],
     { cwd: root, env, stdio: "inherit" },
   );

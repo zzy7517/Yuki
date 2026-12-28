@@ -77,7 +77,7 @@ it("preserves a search cursor across nested Wasm allocations", () => {
   expect(columns).toEqual(Array.from({ length: 260 }, (_, i) => 2 * i));
 });
 
-it.each(["core", "frame"])(
+it.each(["core", "frame", "transport"])(
   "ships %s built from the current Blood sources",
   (name) => {
     const root = resolve(import.meta.dirname, "../../../native", name);

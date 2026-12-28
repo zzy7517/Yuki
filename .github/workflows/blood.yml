@@ -9,6 +9,11 @@ on:
       - "scripts/native.mjs"
       - "packages/client-contracts/test/task-workspace.test.ts"
       - "packages/native/**"
+      - "packages/relay-core/**"
+      - "packages/relay-contract/**"
+      - "apps/relay/**"
+      - "apps/relay-cloudflare/**"
+      - "apps/host/src/relay/**"
       - "packages/mcp-bridge/**"
       - "packages/reposcan/src/**"
       - "packages/reposcan/test/native-*.test.ts"
@@ -52,7 +57,7 @@ jobs:
           package-manager-cache: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - name: Exercise all ten Blood modules and platform bindings
+      - name: Exercise Blood modules and platform bindings
         run: >-
           pnpm exec vitest run packages/native/test packages/mcp-bridge/test
           packages/reposcan/test/native-scan.test.ts apps/host/test/native-pty.test.ts
@@ -66,3 +71,4 @@ jobs:
           apps/remote/test/workspace-image.test.ts
           apps/host/test/native-usage.test.ts
           apps/host/test/media-header.test.ts
+          packages/relay-core/test apps/relay-cloudflare/test

@@ -1,0 +1,22 @@
+{
+  "name": "@yuki/relay-cloudflare",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@yuki/native": "*",
+    "@yuki/relay-contract": "*",
+    "@yuki/relay-core": "*"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "4.20260317.1",
+    "@types/node": "^24.10.0",
+    "typescript": "5.9.3",
+    "vitest": "4.1.9"
+  }
+}
