@@ -59,7 +59,7 @@ export function Branch(props: {
     },
   });
   return (
-    <View style={{ ...row, flex: 1, minWidth: 0 }}>
+    <View style={{ ...row, flex: 1, minWidth: space[64] }}>
       <If
         when={branch()}
         else={
