@@ -155,12 +155,15 @@ export function Markdown(props: {
           fontFamily: fontFamily(fonts().interface),
           fontSize: body().size,
           lineHeight: props.dense === true ? body().line : body().prose,
-          fontSmoothing: textSmoothing(reading() ? "prose" : "ui"),
+          fontSmoothing: textSmoothing(),
           color: c().ink,
         },
         paragraph: { marginTop: 0, marginBottom: 0 },
         list: reading() ? { gap: space[8] } : undefined,
-        strong: { color: c().strongInk, fontWeight: weight.strong },
+        strong: {
+          color: reading() ? c().ink : c().strongInk,
+          fontWeight: weight.strong,
+        },
         // The item's marker is quieter than its text: it says where an item starts, not what it says.
         listMarker: { color: c().muted },
         codeBlockCode: { ...code(), ...fit() },

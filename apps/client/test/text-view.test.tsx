@@ -45,8 +45,11 @@ test("controls, headings and both prose paths use their dark reading roles", asy
   const c = palette("dark");
   await app.waitFor("text:Heading");
   expect(app.spanStyle("text:Reading").color).toBe(`${c.foreground}ff`);
-  for (const title of ["Heading", "强调", "重点"]) {
-    expect(app.spanStyle(`text:${title}`).color).toBe(c.strongInk + "ff");
+  expect(app.spanStyle("text:Heading").color).toBe(c.strongInk + "ff");
+  for (const word of ["强调", "重点"]) {
+    const style = app.spanStyle(`text:${word}`);
+    expect(style.color).toBe(c.ink + "ff");
+    expect(style.fontWeight).toBe(600);
   }
   for (const title of ["一级", "二级", "三级"]) {
     const style = app.spanStyle(`text:${title}`);

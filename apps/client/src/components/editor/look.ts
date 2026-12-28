@@ -59,7 +59,7 @@ export function baseText(
   return {
     color: usage === "prose" ? theme.colors.ink : theme.colors.foreground,
     fontFamily: theme.font,
-    fontSmoothing: textSmoothing(usage),
+    fontSmoothing: textSmoothing(),
     ...textStyle(
       theme.face(usage === "prose" && variant === "body" ? "reading" : variant),
       "prose",
