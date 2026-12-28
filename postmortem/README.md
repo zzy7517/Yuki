@@ -160,3 +160,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 107  | 2026-12-28 | [无项目的历史任务导致客户端收不到项目列表](107-project-list-null-task.md)                                             | PR #426           |
 | 108  | 2026-12-28 | [主机启动失败后残留部分项目 Git 操作](108-project-registration-rollback.md)                                           | PR #426           |
 | 109  | 2026-12-28 | [切换主机后关联 PR 审阅无法重试](109-linked-review-host-switch.md)                                                    | PR #436           |
+| 110  | 2026-12-28 | [工作区出现新提交时丢失关联 PR 的选择](110-pr-picker-head-change.md)                                                  | PR #436           |

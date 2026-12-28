@@ -3,7 +3,7 @@ import {
   type WorkspaceStatusView,
   type WorkspaceTarget,
 } from "@yuki/client-contracts";
-import { computed, type JSX, Scroll, signal, View } from "nsh";
+import { computed, type JSX, Scroll, signal, type Signal, View } from "nsh";
 import { uiText } from "../../i18n";
 import { isCodeReviewEnabled } from "../../plugins";
 import { useHost } from "../../services/host";
@@ -16,16 +16,17 @@ import {
   icon,
   Label,
   Modal,
-  radius,
   row,
   space,
   weight,
 } from "../../ui";
+import { touchScreen } from "../../ui/pointer";
 import { changesTabId } from "./center-tabs-state";
 import type { ComposerWorkspace } from "./workspace-links";
 import { canReviewPullRequests } from "./workspace-pr-review";
 
 interface EntryProps {
+  selection?: Signal<ReadonlySet<string> | undefined>;
   target: WorkspaceTarget;
   center: ComposerWorkspace["center"];
   status?: WorkspaceStatusView | undefined;
@@ -37,7 +38,8 @@ interface EntryProps {
 /** Keep a one-click review for a workspace without linked PRs. */
 export function ReviewEntry(props: EntryProps): JSX.Element {
   const host = useHost();
-  const choosing = signal(false);
+  const selection =
+    props.selection ?? signal<ReadonlySet<string> | undefined>();
   const urls = computed(() =>
     canReviewPullRequests(host) ? (props.links ?? []) : [],
   );
@@ -69,7 +71,7 @@ export function ReviewEntry(props: EntryProps): JSX.Element {
     return {
       resume,
       open: (): void => {
-        choosing.set(false);
+        selection.set(undefined);
         center.openChanges({
           target: props.target,
           rootPath: status.path,
@@ -112,22 +114,20 @@ export function ReviewEntry(props: EntryProps): JSX.Element {
         tone="plain"
         onPress={() => {
           if (urls().length > 0) {
-            choosing.set(true);
+            selection.set(new Set());
           } else {
             local()?.open();
           }
         }}
       />
-      <If when={choosing() && urls().length > 0}>
+      <If when={selection() !== undefined && urls().length > 0}>
         <ReviewPicker
           phone={props.phone}
           urls={urls()}
           local={local()?.open}
-          onClose={() => {
-            choosing.set(false);
-          }}
+          selection={selection}
           onStart={(pullRequests) => {
-            choosing.set(false);
+            selection.set(undefined);
             props.center?.openChanges({
               target: props.target,
               guided: true,
@@ -144,14 +144,15 @@ function ReviewPicker(props: {
   phone: boolean;
   urls: string[];
   local: (() => void) | undefined;
-  onClose: () => void;
+  selection: Signal<ReadonlySet<string> | undefined>;
   onStart: (urls: string[]) => void;
 }): JSX.Element {
   const c = colors();
-  const checked = signal(new Set<string>());
+  const checked = props.selection;
+  const rowHeight = props.phone || touchScreen ? control.touch : control.lg;
   // Resolve in task order and discard links removed while the dialog was open.
   const selected = computed(() =>
-    props.urls.filter((url) => checked().has(url)),
+    props.urls.filter((url) => checked()?.has(url) === true),
   );
   const all = computed(() => selected().length === props.urls.length);
   return (
@@ -159,7 +160,9 @@ function ReviewPicker(props: {
       phone={props.phone}
       overPhoneNavigation
       title={uiText("workspaceReviewChanges")}
-      onClose={props.onClose}
+      onClose={() => {
+        checked.set(undefined);
+      }}
     >
       <View
         style={{
@@ -176,7 +179,7 @@ function ReviewPicker(props: {
               icon="gitDiff"
               label={uiText("reviewLocal")}
               tone="plain"
-              size={props.phone ? control.touch : control.lg}
+              size={rowHeight}
               onPress={open()}
             />
           )}
@@ -189,7 +192,7 @@ function ReviewPicker(props: {
             testID="review-pr-all"
             label={uiText(all() ? "reviewPrClear" : "reviewPrAll")}
             tone="ghost"
-            size={control.md}
+            size={props.phone || touchScreen ? control.touch : control.md}
             onPress={() => {
               checked.set(new Set(all() ? [] : props.urls));
             }}
@@ -201,16 +204,12 @@ function ReviewPicker(props: {
               <CheckControl
                 label={reviewSourceLabel(url())}
                 size={icon.md}
-                checked={checked().has(url())}
+                checked={checked()?.has(url()) === true}
                 style={{
                   ...row,
                   gap: space[8],
                   paddingHorizontal: space[8],
-                  minHeight: props.phone ? control.touch : control.lg,
-                  borderRadius: radius.md,
-                  backgroundColor: checked().has(url())
-                    ? c().selectedSoft
-                    : c().canvas,
+                  minHeight: rowHeight,
                 }}
                 hoverStyle={{ backgroundColor: c().selected }}
                 onChange={(on) => {
@@ -245,7 +244,7 @@ function ReviewPicker(props: {
             testID="review-pr-start"
             tone="primary"
             label={uiText("reviewPrStart", { count: selected().length })}
-            size={props.phone ? control.touch : control.lg}
+            size={rowHeight}
             disabled={selected().length === 0}
             onPress={() => {
               if (selected().length > 0) {

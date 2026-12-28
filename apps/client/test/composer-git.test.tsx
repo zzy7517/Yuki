@@ -64,6 +64,24 @@ test("linked PR review combines same-number PRs once and keeps identical paths a
   expect(requests(app)).not.toContain("conversations.send");
 });
 
+test("linked PR selection survives new commits to the task branch", async () => {
+  const app = await openAt("git-review-links-head");
+  await app.waitFor(review);
+  await app.press(review);
+  await app.press(service);
+  await app.setLifecycle("background");
+  await app.setLifecycle("active");
+  await app.waitUntil(
+    () => requests(app).split("taskWorkspace.delivery").length >= 3,
+  );
+  expect(app.shows(selectedPRs)).toBe(true);
+  await app.press(selectedPRs);
+  await app.waitFor("text:Verify the login contract.");
+  expect(requests(app)).toContain(
+    '"urls":["https://github.com/acme/service/pull/383"]',
+  );
+});
+
 test("linked PR review opens one selected GitLab merge request on a clean phone workspace", async () => {
   const app = await openAt("git-review-links-clean", 390);
   await app.waitFor(review);

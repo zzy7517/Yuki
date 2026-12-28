@@ -1596,7 +1596,7 @@ function Fixture(props: {
                 },
               }
             : {}),
-          ...(scenario === "git-head"
+          ...(scenario === "git-head" || scenario === "git-review-links-head"
             ? { headSha: String(checkoutRevision) }
             : {}),
           ...(scope.directoryId !== undefined

@@ -51,8 +51,9 @@ function GitBar(
 ): JSX.Element {
   const host = useHost();
   const status = props.state.status;
-  // A new HEAD invalidates delivery confirmation, but not a task link being typed.
+  // A new HEAD invalidates delivery confirmation, but task links and PR choices remain valid.
   const linkEditor = { open: signal(false), input: signal("") };
+  const reviewSelection = signal<ReadonlySet<string> | undefined>();
   const checkout = computed(() => {
     const current = status();
     if (
@@ -143,6 +144,7 @@ function GitBar(
             <ChangeSummary status={current()} onPress={changes} />
             <ReviewEntry
               center={props.workspace.center}
+              selection={reviewSelection}
               links={props.links}
               target={props.target}
               phone={props.phone}
@@ -184,6 +186,7 @@ function GitBar(
         />
         <ReviewEntry
           center={props.workspace.center}
+          selection={reviewSelection}
           links={props.links}
           target={props.target}
           phone={props.phone}
