@@ -1,0 +1,53 @@
+namespace yuki
+
+// The network header is 13 bytes. Payloads remain in Node, even when a
+// frame crosses many reads. The payload limit is part of the wire contract.
+priv fn put_word(mut header: [u8], offset: u64, n: u32) {
+    header[offset] = (n >> 24).to_u8()
+    header[offset+1] = (n >> 16).to_u8()
+    header[offset+2] = (n >> 8).to_u8()
+    header[offset+3] = n.to_u8()
+}
+
+priv fn word(header: [u8], i: u64) -> u32 {
+    (header[i].to_u32() << 24) | (header[i+1].to_u32() << 16) |
+    (header[i+2].to_u32() << 8) | header[i+3].to_u32()
+}
+
+@export("yuki_frame_write")
+pub fn frame_write(mut header: [u8], kind: u32, id: u32, ack: u32, n: u32) -> u32 {
+    if n > 4194304 { return 0 }
+    header[0] = kind.to_u8()
+    put_word(mut header, 1, id)
+    put_word(mut header, 5, ack)
+    put_word(mut header, 9, n)
+    13
+}
+
+// Returns the number of bytes to consume. Negative sizes reject the
+// stream before allocating a payload. Zero means wait for another read.
+@export("yuki_frame_read")
+pub fn frame_read(header: [u8], available: u32, mut fields: [u32]) -> i32 {
+    if available < 13 { return 0 }
+    let n = word(header, 9)
+    fields[3] = n
+    if n > 4194304 { return -1 }
+    if available - 13 < n { return 0 }
+    fields[0] = header[0].to_u32()
+    fields[1] = word(header, 1)
+    fields[2] = word(header, 5)
+    (n+13).to_i32()
+}
+
+test "big endian unsigned words, incomplete bodies and excessive length" {
+    let header: Vec<u8> = [0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let fields: Vec<u32> = [0,0,0,0]
+    assert frame_write(mut header.slice_mut(0,13), 9, 4294967295, 305419896, 1) == 13
+    assert header[5] == 18 && header[8] == 120 && header[12] == 1
+    assert frame_read(header, 13, mut fields.slice_mut(0,4)) == 0
+    assert frame_read(header, 14, mut fields.slice_mut(0,4)) == 14
+    assert fields[1] == 4294967295 && fields[2] == 305419896
+    header[9] = 255
+    assert frame_read(header, 13, mut fields.slice_mut(0,4)) == -1
+    assert frame_write(mut header.slice_mut(0,13), 1, 0, 0, 4194305) == 0
+}

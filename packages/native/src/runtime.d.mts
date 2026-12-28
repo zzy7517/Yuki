@@ -1,3 +1,17 @@
+import type { Buffer } from "node:buffer";
+
+export function frameHeader(
+  type: number,
+  id: number,
+  ack: number,
+  length: number,
+): Buffer | undefined;
+export function frameSize(
+  bytes: Buffer,
+  offset: number,
+  available: number,
+  fields: Uint32Array,
+): number;
 export function readLines(
   chunk: Buffer,
   state: Uint32Array,

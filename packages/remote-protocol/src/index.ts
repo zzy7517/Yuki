@@ -1,3 +1,9 @@
+import {
+  encodeFrame,
+  FrameType,
+  type FrameDecoder,
+  type Frame,
+} from "./frames.mjs";
 import type { WorkspaceOp } from "@yuki/reposcan/workspace-file";
 import type {
   PullWorkspaceArtifactChunkReply,
@@ -149,14 +155,15 @@ export const DEFAULT_JOURNAL_BYTES = 256 * 1024 * 1024;
 /** Default grace window to hold MCP tool calls while the Yuki host is reconnecting/restarting. */
 export const DEFAULT_MCP_HOLD_MS = 25_000;
 
-export const HEADER = 13;
-export const FrameType = { Regular: 1, Handshake: 2, KeepAlive: 9 } as const;
-/**
- * The most one frame's payload may hold (orca's relay allowed 16 MiB; records are far smaller).
- * Kept as a literal so `relay` takes no runtime import from `@yuki/client-contracts`;
- * `protocol.test.ts` checks it equals `REMOTE_MAX_FRAME_BYTES`.
- */
-export const MAX_FRAME = 4 * 1024 * 1024;
+export {
+  encodeFrame,
+  FrameType,
+  FrameDecoder,
+  type Frame,
+  HEADER,
+  MAX_FRAME,
+  MAX_RETAINED,
+} from "./frames.mjs";
 /**
  * Maximum raw JPEG byte budget for one `browser.frame` daemon notification (256 KiB).
  * Even after base64 expansion (~341 KiB) plus JSON-RPC envelope, a browser frame stays far
@@ -172,8 +179,6 @@ export const BROWSER_FRAME_MAX_BYTES = 256 * 1024;
  * `@yuki/client-contracts`'s `BROWSER_STREAM_ACK_WINDOW`.
  */
 export const BROWSER_STREAM_ACK_WINDOW = 1;
-/** The most an incompletely read frame may leave in the decoder before the connection is bad. */
-export const MAX_RETAINED = MAX_FRAME + HEADER + 1024 * 1024;
 /** How often each end sends a keepalive frame, and how long without any frame ends the connection. */
 export const KEEPALIVE_MS = 5000;
 export const TIMEOUT_MS = 20_000;
@@ -1271,13 +1276,6 @@ export interface GitRun {
   readonly ms: number;
 }
 
-export interface Frame {
-  readonly type: number;
-  readonly id: number;
-  readonly ack: number;
-  readonly payload: Buffer;
-}
-
 export type JsonRpcId = number | string | null;
 export interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -1300,25 +1298,6 @@ export type JsonRpcMessage =
   | JsonRpcRequest
   | JsonRpcResponse
   | JsonRpcNotification;
-
-export function encodeFrame(
-  type: number,
-  id: number,
-  ack: number,
-  payload: Buffer | string,
-): Buffer {
-  const body =
-    typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
-  if (body.length > MAX_FRAME) {
-    throw new Error(`frame too large: ${body.length} > ${MAX_FRAME}`);
-  }
-  const header = Buffer.alloc(HEADER);
-  header[0] = type;
-  header.writeUInt32BE(id >>> 0, 1);
-  header.writeUInt32BE(ack >>> 0, 5);
-  header.writeUInt32BE(body.length, 9);
-  return Buffer.concat([header, body]);
-}
 
 export function encodeJson(
   message: JsonRpcMessage,
@@ -1382,109 +1361,6 @@ export function decodeAllFrames(decoder: FrameDecoder, chunk: Buffer): Frame[] {
     frames.push(...decoder.flush());
   }
   return frames;
-}
-
-interface FrameDecoderOptions {
-  /** Called when the decoder has more complete frames than it hands out in one feed(). */
-  pause?: () => void;
-  resume?: () => void;
-  /** Complete frames handed out per feed() before pausing, so one connection cannot monopolize the loop. */
-  maxFramesPerTurn?: number;
-}
-
-/**
- * Incremental reader of the framing. Synchronous: `feed()` returns every complete frame in
- * order. Past `maxFramesPerTurn` the frames left stay buffered and `pause()` is called once;
- * the caller goes on with `flush()`, which hands out the rest and calls `resume()` when drained.
- * A frame announcing more than `MAX_FRAME` bytes, or more than `MAX_RETAINED` bytes held, is an
- * error: the connection is not usable and must be reopened.
- */
-export class FrameDecoder {
-  #buffer: Buffer = Buffer.alloc(0);
-  #paused = false;
-  readonly maxFramesPerTurn: number;
-  readonly #pause: (() => void) | undefined;
-  readonly #resume: (() => void) | undefined;
-  constructor(options: FrameDecoderOptions = {}) {
-    this.maxFramesPerTurn = options.maxFramesPerTurn ?? 256;
-    this.#pause = options.pause;
-    this.#resume = options.resume;
-  }
-
-  /** Bytes held right now. */
-  get buffered(): number {
-    return this.#buffer.length;
-  }
-
-  reset(): void {
-    this.#buffer = Buffer.alloc(0);
-    this.#paused = false;
-  }
-
-  feed(chunk: Buffer): Frame[] {
-    if (chunk.length > 0) {
-      this.#buffer =
-        this.#buffer.length === 0
-          ? chunk
-          : Buffer.concat([this.#buffer, chunk]);
-    }
-    if (this.#buffer.length > MAX_RETAINED) {
-      throw new Error(
-        `frame decoder retained-input limit exceeded: ${this.#buffer.length}`,
-      );
-    }
-    return this.take();
-  }
-
-  /** Hand out frames left buffered by an earlier `feed()`. */
-  flush(): Frame[] {
-    const frames = this.take();
-    if (this.#paused && this.#buffer.length < HEADER) {
-      this.#paused = false;
-      this.#resume?.();
-    }
-    return frames;
-  }
-
-  /** A complete frame is waiting: the caller should keep flushing. */
-  get hasPending(): boolean {
-    return (
-      this.#buffer.length >= HEADER &&
-      this.#buffer.length >= HEADER + (this.#buffer.readUInt32BE(9) ?? 0)
-    );
-  }
-
-  take(): Frame[] {
-    const frames: Frame[] = [];
-    while (this.#buffer.length >= HEADER) {
-      const length = this.#buffer.readUInt32BE(9) ?? 0;
-      if (length > MAX_FRAME) {
-        throw new Error(`frame payload too large: ${length}`);
-      }
-      if (this.#buffer.length < HEADER + length) {
-        break;
-      }
-      const type = this.#buffer[0] ?? 0;
-      const id = this.#buffer.readUInt32BE(1) ?? 0;
-      const ack = this.#buffer.readUInt32BE(5) ?? 0;
-      const payload = Buffer.from(
-        this.#buffer.subarray(HEADER, HEADER + length),
-      );
-      this.#buffer = this.#buffer.subarray(HEADER + length);
-      frames.push({ type, id, ack, payload });
-      if (
-        frames.length >= this.maxFramesPerTurn &&
-        this.#buffer.length >= HEADER
-      ) {
-        if (!this.#paused) {
-          this.#paused = true;
-          this.#pause?.();
-        }
-        break;
-      }
-    }
-    return frames;
-  }
 }
 
 /** What came of reading for the sentinel. */
