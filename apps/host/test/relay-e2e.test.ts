@@ -2,6 +2,7 @@ import { isRecord, parseJson } from "@yuki/json";
 import { expectPresent } from "../../../test/expect-present";
 import { clientHello } from "@yuki/client-wire-proto";
 import { createServer } from "node:http";
+import { gated, registryOf, runtimeOf } from "./world";
 import { yard } from "./sshyard";
 import type { DevboxRoute } from "@yuki/client-contracts";
 import {
@@ -102,6 +103,7 @@ interface RelayedWireClient {
     action: string,
     args?: Record<string, unknown>,
   ): Promise<Record<string, unknown>>;
+  snapshot(target: string): Promise<Record<string, unknown>>;
   installRelay(token: string): Promise<void>;
   waitClose(): Promise<{ code: number; reason: string }>;
   close(): void;
@@ -317,6 +319,29 @@ async function dialRelayedHost(options: {
         }
       }
     },
+    async snapshot(target) {
+      ws.send(
+        await cipher.encrypt(
+          E2eePayloadType.WireText,
+          JSON.stringify({ op: "subscribe", target }),
+        ),
+        { binary: true },
+      );
+      for (;;) {
+        const frame = await nextFrame();
+        const decoded = await cipher.decrypt(frame.data);
+        const value = parseJson(cipher.decodeText(decoded));
+        if (
+          isRecord(value) &&
+          value.type === "state" &&
+          value.target === target &&
+          isRecord(value.snapshot) &&
+          isRecord(value.snapshot.sections)
+        ) {
+          return value.snapshot.sections;
+        }
+      }
+    },
     async installRelay(token) {
       const reqId = randomTokenB64Url(12);
       const resumeTokenHash = await sha256B64Url(token);
@@ -381,6 +406,9 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
     "paired SSH desktop and relay phone share a Devbox, survive disconnects and enforce revocation",
     async () => {
       const lab = await yard();
+      const running = gated("Started on SSH");
+      let started = 0;
+      let finished = 0;
       try {
         const dir = join(lab.home, ".local", "bin");
         mkdirSync(dir, { recursive: true });
@@ -398,7 +426,15 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
           dataDir: join(lab.home, ".yuki-devbox"),
           port: 0,
           timer: false,
-          taskRuns: false,
+          runtimes: registryOf(
+            runtimeOf("claude", async (turn) => {
+              started++;
+              await running.turn(turn);
+              if (!turn.signal.aborted) {
+                finished++;
+              }
+            }),
+          ),
           isRepository: async () => false,
         };
         const devbox = await startHost(options);
@@ -448,6 +484,16 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         };
         const created = await mac.call("tasks", "create", task);
         expect(created.ok).toBe(true);
+        if (
+          !isRecord(created.result) ||
+          !Array.isArray(created.result.tasks) ||
+          !isRecord(created.result.tasks[0]) ||
+          typeof created.result.tasks[0].id !== "string"
+        ) {
+          throw new Error("Missing desktop task");
+        }
+        const desktopTaskId = created.result.tasks[0].id;
+        await waitUntil(() => started === 1);
         const bridge = expectPresent(devbox.relay);
         const relay = await startRelayServer({
           port: 0,
@@ -471,6 +517,22 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         expect(status.ok).toBe(true);
         mac.close();
         await waitUntil(() => bridge.status().activeClients === 1);
+        // Only release the first turn once the desktop connection is gone.
+        running.release();
+        await waitUntil(() => finished === 1);
+        const detail = await phone.snapshot(`tasks.${desktopTaskId}`);
+        if (
+          !isRecord(detail.task) ||
+          typeof detail.task.executionConversationId !== "string"
+        ) {
+          throw new Error("Missing task conversation");
+        }
+        const thread = await phone.snapshot(
+          `conversations.${detail.task.executionConversationId}`,
+        );
+        expect(JSON.stringify(thread.timeline)).toContain(
+          "Started on SSH done.",
+        );
         const other = await phone.call("tasks", "create", task);
         expect(other.ok).toBe(true);
         expect(other.result).not.toEqual(created.result);
@@ -483,6 +545,7 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
           throw new Error("No task");
         }
         const taskId = other.result.tasks[0].id;
+        await waitUntil(() => finished === 2);
         const viaRelay = await dialRelayedHost({
           offer: pair.offer,
           deviceId: desktop.deviceId,
@@ -492,6 +555,7 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         });
         const routed = await viaRelay.call("tasks", "create", task);
         expect(routed.result).toEqual(created.result);
+        expect(started).toBe(2);
         viaRelay.close();
         phone.close();
         await relay.stop();
@@ -531,6 +595,7 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         ).toBe(4410);
         expect(await failure("Host key verification failed.")).toBe(4401);
       } finally {
+        running.release();
         for (const active of activeHosts.splice(0)) {
           await active.stop();
         }

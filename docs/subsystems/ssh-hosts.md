@@ -190,4 +190,4 @@ pnpm devbox pair
 
 [连接器](../../apps/host/src/devbox/connector.ts)只从已存 SSH 条目取目标，远程命令固定为 offer 或 connect。SSH 不分配 PTY。桌面回环票据只在进程内存中保存，最多 64 条，重启本机 Host 后需从本机重新打开。连接器仅转交 WebSocket 握手所需字段，远端辅助程序只转发到[私有套接字](../../apps/host/src/devbox/socket.ts)。两条路径共用[设备认证](../../apps/host/src/relay/data-legs.ts)，SSH 配对与 Relay 邀请分开消费。后者的恢复令牌通过认证后的加密连接安装。跨路径重试创建任务、子任务和重跑任务，限同一台设备、相同请求编号、相同内容和去重有效期。其他写入断线后应先读取主机状态。
 
-[服务测试](../../apps/host/test/devbox-service.test.ts)隔离 HOME 和 systemctl。[双路径集成测试](../../apps/host/test/relay-e2e.test.ts)用临时数据目录验证离线配对、桌面断开后手机创建任务、中继切换、Host 重启、设备撤销及错误分类。该测试关闭任务执行，部署验收需另用测试 Agent 核对真实输出、注销后持续运行和重启后的任务状态。
+[服务测试](../../apps/host/test/devbox-service.test.ts)隔离 HOME 和 systemctl。[双路径集成测试](../../apps/host/test/relay-e2e.test.ts)用临时数据目录验证离线配对、桌面断开后手机创建任务、中继切换、Host 重启、设备撤销及错误分类。测试使用脚本 Agent，桌面断开后才放行回复，通过手机端读取同一会话的新内容。部署验收仍需核对实际模型、注销后持续运行和重启后的任务状态。
