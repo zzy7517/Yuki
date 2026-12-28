@@ -1,0 +1,9 @@
+Package {
+    name: "pty"
+    entry: "pty.main"
+    toolchain: "0.0.25"
+    ffi: Ffi {
+        symbols: ["yuki_*", "close", "kill", "poll", "usleep"]
+        linux: Link { c_sources: ["linux.c"], libs: ["util"] }
+    }
+}

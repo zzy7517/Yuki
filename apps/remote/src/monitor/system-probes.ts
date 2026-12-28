@@ -346,15 +346,17 @@ function runCommandText(
 
 export async function readMemoryPressureReading(
   platform: NodeJS.Platform = process.platform,
+  native: { memory: number; available: number } | null = null,
 ): Promise<MemoryPressureReading> {
-  const totalBytes = Math.max(1, totalmem());
+  const totalBytes = native?.memory ?? Math.max(1, totalmem());
 
   if (platform === "linux") {
     const [meminfo, cgroup] = await Promise.all([
-      readFileSafe("/proc/meminfo"),
+      native === null ? readFileSafe("/proc/meminfo") : null,
       readCgroupMemoryState(),
     ]);
     const systemAvailable =
+      native?.available ??
       (meminfo === null ? null : parseLinuxMeminfoAvailableBytes(meminfo)) ??
       freemem();
     const effectiveTotalBytes =

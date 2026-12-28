@@ -122,7 +122,7 @@ export function defaultBrokerFingerprint(baseDir = hereDir): string {
   dependency("@yuki/remote", hostRoot);
   dependency("@yuki/runtimes", hostRoot);
   hash.update(`pi:${process.env.YUKI_PI_IN_PROCESS ?? "subprocess"}`);
-  for (const name of ["mcp", "reposcan"] as const) {
+  for (const name of ["mcp", "sysmon", "reposcan"] as const) {
     const binary = nativeBinary(name);
     if (binary !== undefined) {
       include(`native/${name}`, binary);

@@ -1,7 +1,7 @@
 import { accessSync, constants, lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
-type Helper = "mcp" | "reposcan";
+type Helper = "mcp" | "reposcan" | "pty" | "sysmon";
 
 /** Only source checkouts opt in. Never resolve helpers from a user's project or PATH. */
 export function nativeBinary(name: Helper): string | undefined {

@@ -6,13 +6,15 @@ const root = resolve(import.meta.dirname, "..");
 const platform = `${process.platform}-${process.arch}`;
 const dest = join(root, "native", "dist", platform);
 const [action, ...selected] = process.argv.slice(2);
-const modules = ["mcp", "reposcan"];
+const modules = ["mcp", "reposcan", "pty", "sysmon"];
 if (
   platform !== "linux-x64" ||
   !["build", "test"].includes(action) ||
   selected.some((name) => !modules.includes(name))
 ) {
-  throw new Error("Expected linux-x64 and build|test [mcp reposcan]");
+  throw new Error(
+    "Expected linux-x64 and build|test [mcp reposcan pty sysmon]",
+  );
 }
 
 const env = { ...process.env, BLOOD_OFFLINE: "1", BLOOD_CPU: "generic" };
@@ -55,6 +57,19 @@ if (action === "test") {
     suites.push(
       "apps/host/test/local-mcp-bridge.test.ts",
       "packages/mcp-bridge/test/jsonrpc-bridge.test.ts",
+    );
+  }
+  if (names.includes("pty")) {
+    suites.push(
+      "apps/host/test/native-pty.test.ts",
+      "apps/host/test/terminal.test.ts",
+      "apps/host/test/terminal-manager.test.ts",
+    );
+  }
+  if (names.includes("sysmon")) {
+    suites.push(
+      "apps/remote/test/native-sysmon.test.ts",
+      "apps/remote/test/monitor.test.ts",
     );
   }
   if (names.includes("reposcan")) {

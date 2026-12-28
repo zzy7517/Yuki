@@ -18,9 +18,9 @@ import type {
   RemoteMachineResourceSnapshot,
   RemoteSessionResourceEntry,
 } from "@yuki/remote-protocol";
-export type { RemoteMachineResourceSnapshot, RemoteSessionResourceEntry };
 import process from "node:process";
 import type { MachinePresenceResourceSampler } from "./machine-resources";
+import { nativeSessions, type NativeUsage } from "./native";
 import { readProcessTable, type ProcessTableSnapshot } from "./process-table";
 import {
   aggregateProcessTreeUsage,
@@ -29,6 +29,11 @@ import {
   type CgroupSessionReading,
 } from "./process-tree";
 import { parseSelfCgroupV2Path, readFileSafe } from "./system-probes";
+
+export type {
+  RemoteMachineResourceSnapshot,
+  RemoteSessionResourceEntry,
+} from "@yuki/remote-protocol";
 
 export const MAX_SESSION_RESOURCE_ROWS = 50;
 const OAR_FALLBACK_TIMEOUT_MS = 1500;
@@ -182,7 +187,7 @@ export class SessionResourceMonitor {
   readonly #ownPid: number;
   readonly #now: () => number;
   readonly #maxSessions: number;
-  readonly #readProcessTable: () => Promise<ProcessTableSnapshot>;
+  readonly #readProcessTable: SessionResourceMonitorDeps["readProcessTable"];
   readonly #readDaemonCgroupPath: () => Promise<string | null> | string | null;
   readonly #readCgroupSession: (
     rootPid: number,
@@ -202,8 +207,7 @@ export class SessionResourceMonitor {
     this.#ownPid = deps.ownPid ?? process.pid;
     this.#now = deps.now ?? ((): number => Date.now());
     this.#maxSessions = deps.maxSessions ?? MAX_SESSION_RESOURCE_ROWS;
-    this.#readProcessTable =
-      deps.readProcessTable ?? readProcessTable.bind(null, this.#platform);
+    this.#readProcessTable = deps.readProcessTable;
     this.#readDaemonCgroupPath =
       deps.readDaemonCgroupPath ??
       defaultReadDaemonCgroupPath.bind(null, this.#platform);
@@ -257,9 +261,22 @@ export class SessionResourceMonitor {
     );
 
     let processTable: ProcessTableSnapshot | null = null;
-    if (needsProcessTable) {
+    let native: Map<string, NativeUsage> | null = null;
+    if (
+      needsProcessTable &&
+      this.#platform === "linux" &&
+      this.#readProcessTable === undefined
+    ) {
       try {
-        processTable = await this.#readProcessTable();
+        native = await nativeSessions(sessions, this.#ownPid);
+      } catch {
+        warnings.push("native_sysmon_unavailable");
+      }
+    }
+    if (needsProcessTable && native === null) {
+      try {
+        processTable = await (this.#readProcessTable?.() ??
+          readProcessTable(this.#platform));
         warnings.push(...processTable.warnings);
       } catch {
         warnings.push("process_table_unavailable");
@@ -277,6 +294,10 @@ export class SessionResourceMonitor {
             roots.push(pid);
           }
         }
+      }
+      const nativeRoot = native?.get(session.sessionId)?.root;
+      if (roots.length === 0 && nativeRoot !== undefined && nativeRoot > 1) {
+        roots.push(nativeRoot);
       }
       if (
         roots.length === 0 &&
@@ -356,7 +377,8 @@ export class SessionResourceMonitor {
         let shared = sharedRoot;
 
         const cgroup = cgroupReadings.get(session.sessionId);
-        const tree = treeUsage.get(session.sessionId);
+        const tree =
+          native?.get(session.sessionId) ?? treeUsage.get(session.sessionId);
 
         if (cgroup !== undefined) {
           memoryBytes = cgroup.memoryBytes;
@@ -367,12 +389,12 @@ export class SessionResourceMonitor {
         } else if (
           tree !== undefined &&
           tree.processCount > 0 &&
-          processTable !== null
+          (native !== null || processTable !== null)
         ) {
           memoryBytes = tree.memoryBytes;
           cpuTimeMicros = tree.cpuTimeMicros;
           processCount = tree.processCount;
-          memoryKind = processTable.memoryKind;
+          memoryKind = processTable?.memoryKind ?? "rss-sum";
           quality = "estimated-tree";
         } else if (session.readOarResources !== undefined) {
           const oar = await withTimeout(

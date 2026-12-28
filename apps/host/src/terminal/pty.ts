@@ -1,7 +1,9 @@
 /**
  * A pseudo-terminal running one program on this machine.
  *
- * Node has no PTY of its own. Two backends are tried, in this order:
+ * Node has no PTY of its own. Backends are tried in this order:
+ *
+ * - The opt-in Linux x64 Blood helper, using the same pipes as Python.
  *
  * - `node-pty`, when it can be loaded (`createRequire`): it ships prebuilt binaries for macOS
  *   and Windows, and a source build elsewhere. Nothing here installs it; a deployment that has
@@ -11,7 +13,7 @@
  *   process over pipes. This is what a Linux machine without a C compiler uses; it needs
  *   `python3` on the PATH, nothing else.
  *
- * Where neither is there, `openPty` throws and the host does not declare the terminal ops at
+ * Where none is available, `openPty` throws and the host does not declare the terminal ops at
  * all (`ptyBackend`), so the client draws no terminal entry.
  *
  * The helper's protocol: stdin carries the user's keys to the program, stdout carries the
@@ -22,6 +24,7 @@
  * group). When this process goes away the pipes close and the helper takes the program down
  * with it. The helper exits with the program's status.
  */
+import { nativeBinary } from "@yuki/native";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createRequire } from "node:module";
 import { constants as osConstants } from "node:os";
@@ -113,24 +116,28 @@ export function findPython(): string | null {
   return python;
 }
 
-/** Whether this machine can open a PTY at all: what the terminal ops are declared on. The
- *  predicate matches openPty exactly — node-pty anywhere, the python helper off Windows — so
- *  the ops are never declared on a machine where every open would refuse. */
+/** Whether this machine can open a PTY at all: what the terminal ops are declared on.
+ *  Keep the selection order in sync with openPty. */
 export function ptyBackend(): boolean {
   return (
+    nativeBinary("pty") !== undefined ||
     loadNodePty() !== null ||
     (process.platform !== "win32" && findPython() !== null)
   );
 }
 
 export function openPty(input: OpenPty): LivePty {
+  const native = nativeBinary("pty");
+  if (native !== undefined) {
+    return openPipePty(input, native, []);
+  }
   const spawn1 = loadNodePty();
   if (spawn1 !== null) {
     return openNodePty(input, spawn1);
   }
   const interpreter = findPython();
   if (interpreter !== null && process.platform !== "win32") {
-    return openPythonPty(input, interpreter);
+    return openPipePty(input, interpreter, ["-c", PYTHON_HELPER]);
   }
   throw new Error(
     "this machine cannot open a terminal: neither node-pty nor python3 is available",
@@ -398,13 +405,17 @@ def main():
 sys.exit(main())
 `;
 
-function openPythonPty(input: OpenPty, interpreter: string): LivePty {
+function openPipePty(
+  input: OpenPty,
+  command: string,
+  prefix: string[],
+): LivePty {
   let killed = false;
   let exited = false;
   const decoder = new TextDecoder();
   const child: ChildProcess = spawn(
-    interpreter,
-    ["-c", PYTHON_HELPER, input.file, ...input.args],
+    command,
+    [...prefix, input.file, ...input.args],
     {
       env: {
         ...input.env,
@@ -480,7 +491,7 @@ function openPythonPty(input: OpenPty, interpreter: string): LivePty {
     deliver();
   });
   child.on("error", () => {
-    // The interpreter itself could not be started: say the program is gone.
+    // The helper itself could not be started: say the program is gone.
     if (exited) {
       return;
     }
@@ -490,7 +501,7 @@ function openPythonPty(input: OpenPty, interpreter: string): LivePty {
     deliver();
   });
   const send = (message: unknown): void => {
-    if (killed) {
+    if (killed || exited) {
       return;
     }
     try {
@@ -514,7 +525,7 @@ function openPythonPty(input: OpenPty, interpreter: string): LivePty {
       send({ resize: [cols, rows] });
     },
     kill() {
-      if (killed) {
+      if (killed || exited) {
         return;
       }
       // Ask the helper to hang up before the flag goes up: `send` answers nothing once
