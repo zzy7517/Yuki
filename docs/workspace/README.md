@@ -241,3 +241,5 @@ Paseo 的终端（`packages/server/src/terminal/`）走的是另一条路线，�
 [Blood](../../native/core/git.blood) 解析 Git 的 NUL 分隔记录。工作区按旧路径取删除行数、按新路径取增加行数。分支比较按顺序对齐 raw 和 numstat，改名占用两个路径字段。二进制文件保留 -1，汇总不加负数。[宿主](../../packages/reposcan/src/workspace-status.ts) 检查路径和文件类型并分块读取，Blood 检查前 8192 字节的 NUL，计数到 2000 行或 4 MiB，超出才标记不完整。见[边界测试](../../packages/reposcan/test/native-git.test.ts)和[真实仓库测试](../../packages/reposcan/test/workspace-summary.test.ts)。
 
 [差异解析](../../native/core/diff.blood) 用同一套规则读取工作区和 PR 的统一差异。PR 接口可省略 Git 文件头，文件身份仍取平台字段。宿主按真实 JSON 编码计量，Blood 按 1792 KiB 单文件预算保留完整行并重算增删数。工作区批量从首项开始扣除转义后的键、值和分隔符，PR 另用其契约上限。见[特殊路径与预算测试](../../packages/reposcan/test/native-diff.test.ts)及[远端帧测试](../../apps/remote/test/workspace-ops.test.ts)。
+
+[图片解析](../../native/core/image.blood) 校验完整容器、尺寸、PNG 分块 CRC 与解压预算。宿主只把校验过的 IDAT 交给流式解压器，返回原文件的 Base64。[附件与头像](../../apps/host/src/media-header.ts) 只检查媒体签名，沿用各自的上传规则。见[容器测试](../../apps/remote/test/workspace-image.test.ts)及[签名测试](../../apps/host/test/media-header.test.ts)。

@@ -429,3 +429,74 @@ export function limitDiff(diff) {
   clipped.minus = state[2];
   return clipped;
 }
+
+const mediaFormats = new Map([
+  ["image/png", 1],
+  ["image/jpeg", 2],
+  ["image/gif", 3],
+  ["image/webp", 4],
+  ["image/avif", 5],
+  ["audio/mp4", 6],
+  ["video/mp4", 6],
+  ["video/webm", 7],
+  ["audio/wav", 8],
+  ["audio/ogg", 9],
+  ["audio/flac", 10],
+  ["audio/mpeg", 11],
+  ["audio/aac", 12],
+  ["application/pdf", 13],
+]);
+
+export function validMediaHeader(bytes, contentType) {
+  const prefix = bytes.subarray(0, 12);
+  return withBuffer(12, (api, ptr) => {
+    new Uint8Array(api.memory.buffer, ptr, prefix.length).set(prefix);
+    return (
+      api.yuki_media(ptr, prefix.length, mediaFormats.get(contentType) ?? 0) ===
+      1
+    );
+  });
+}
+
+export function rasterFrame(bytes, mime, crc32) {
+  const words = 8;
+  return withBuffer(words * 4 + bytes.length, (api, ptr) => {
+    const meta = new Uint32Array(api.memory.buffer, ptr, words);
+    const input = Buffer.from(api.memory.buffer, ptr + words * 4, bytes.length);
+    bytes.copy(input);
+    const args = [ptr + words * 4, bytes.length, ptr, words];
+    if (!api.yuki_image(...args, mediaFormats.get(mime) ?? 0)) {
+      return;
+    }
+    const [width, height, , min, max] = meta;
+    if (!meta[5]) {
+      return { width, height };
+    }
+    // The consumed prefix can hold all IDAT bytes seen so far. Compact
+    // in place so tiny chunks cannot retain a large array of views.
+    let crc = 0;
+    for (;;) {
+      const start = meta[5];
+      const action = api.yuki_png_chunk(...args, crc);
+      if (!action) {
+        return;
+      }
+      if (action === 1) {
+        return {
+          width,
+          height,
+          scanlines: {
+            data: Buffer.from(input.subarray(0, meta[2])),
+            min,
+            max,
+          },
+        };
+      }
+      const end = meta[5] - 4;
+      crc = crc32(input.subarray(start + 4, end));
+      if (meta[7] === 1 && end > start + 8) {
+        input.copy(input, meta[2] - (end - start - 8), start + 8, end);
+      }
+    }
+  });
+}

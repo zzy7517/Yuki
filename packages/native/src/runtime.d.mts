@@ -110,3 +110,16 @@ export function diffRemaining(
   key?: string,
 ): number;
 export function limitDiff(diff: GitDiff): GitDiff;
+
+export function validMediaHeader(bytes: Buffer, contentType: string): boolean;
+export function rasterFrame(
+  bytes: Buffer,
+  mime: string,
+  crc32: (data: Buffer) => number,
+):
+  | {
+      width: number;
+      height: number;
+      scanlines?: { data: Buffer; min: number; max: number } | undefined;
+    }
+  | undefined;
