@@ -64,6 +64,7 @@ export function ReviewEntry(props: EntryProps): JSX.Element {
       .some(
         (tab) =>
           tab.kind === "changes" &&
+          !tab.pullRequests &&
           tab.id === id &&
           tab.committed === committed?.snapshot &&
           tab.review !== undefined,
@@ -130,7 +131,6 @@ export function ReviewEntry(props: EntryProps): JSX.Element {
             selection.set(undefined);
             props.center?.openChanges({
               target: props.target,
-              guided: true,
               pullRequests,
             });
           }}

@@ -166,3 +166,5 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 113  | 2026-12-28 | [切换主机后关联 PR 审阅无法重试](113-linked-review-host-switch.md)                                                                   | PR #436           |
 | 114  | 2026-12-28 | [点「创建 PR」后，聊天里只看到执行者的回复](114-missing-pr-delivery-message.md)                                                      | PR #436           |
 | 115  | 2026-12-28 | [交付中断后，下一条用户消息被记成了本轮输入](115-delivery-recovery-queued-message.md)                                                | PR #436           |
+| 116  | 2026-12-28 | [联合审阅丢了后一个 PR 的建议，仍显示完整](116-linked-review-missing-findings.md)                                                    | PR #436           |
+| 117  | 2026-12-28 | [刷新关联 PR 时丢失上一次的阅读进度](117-linked-review-refresh-progress.md)                                                          | PR #436           |

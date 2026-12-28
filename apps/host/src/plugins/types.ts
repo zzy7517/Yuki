@@ -155,7 +155,7 @@ export interface PluginWorkspaceSnapshot {
 
 /** Controlled read-only workspace and board access exposed to `workspace:read` plugins. */
 export interface PluginWorkspaceService {
-  readPullRequestDiff?(
+  readPullRequestDiff(
     taskId: string,
     url: string,
     directoryId?: string,

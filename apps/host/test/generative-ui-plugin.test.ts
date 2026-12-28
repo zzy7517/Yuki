@@ -1154,6 +1154,7 @@ describe("Host plugins wire & World integration", () => {
     let lineText = "  return 1;";
 
     const workspace: PluginWorkspaceService = {
+      readPullRequestDiff: async () => ({ error: "unsupported" }),
       resolveTaskId: (input) => input.taskId ?? "task-1",
       listTasks: () => [],
       getTask: () => undefined,

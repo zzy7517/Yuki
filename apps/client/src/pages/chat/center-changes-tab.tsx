@@ -1,7 +1,6 @@
 /**
  * Multi-file waterfall Git diff review opened in a central tab when clicking "View all" on an
- * Uncommitted or Committed changes group. Loads file diffs with bounded concurrency and flattens
- * all file cards and diff lines into one virtualized list so large change sets stay responsive.
+ * Uncommitted or Committed changes group, or reviewing pull requests linked to a task.
  */
 import {
   ActionItem,
@@ -27,7 +26,6 @@ import {
 import type {
   WorkspaceChangeView,
   WorkspaceDiffView,
-  WorkspaceStatusView,
 } from "@yuki/client-contracts";
 
 import {
@@ -39,34 +37,31 @@ import {
   isReviewFindingSelected,
   resolveReviewTaskAccess,
   sendFinishingTouch,
+  type FinishingTouchKind,
   taskIdOfTarget,
 } from "../../plugins";
 import {
-  cleanup,
   computed,
-  effect,
-  lifecycle,
   List,
   type ListRef,
   Scroll,
   signal,
-  untracked,
   View,
   type JSX,
 } from "nsh";
 
 import { EmptyState } from "../../components/empty-state";
-import { hostIdentity } from "../../services/host-storage-key";
 import { onWindows, wheelScroll } from "../../ui/scroll-follow";
 
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 
+import { changesTabLabel, type WorkspaceChangesTab } from "./center-tabs-state";
 import {
-  changesTabLabel,
-  type CenterChangesTab,
-  type CenterTabsController,
-} from "./center-tabs-state";
+  watchWorkspaceChanges,
+  type ChangeList,
+  type ChangeTabProps,
+} from "./workspace-change-loader";
 import {
   categoryOptions,
   ChangeCategories,
@@ -74,17 +69,12 @@ import {
 } from "./workspace-change-categories";
 import { DiffLine } from "./workspace-diff";
 import { reviewContext } from "./workspace-review-context";
-import {
-  canReviewPullRequests,
-  pullReviewFiles,
-  startPullReview,
-} from "./workspace-pr-review";
+import { canReviewPullRequests, watchPullReview } from "./workspace-pr-review";
 import { PullReviewSources } from "./workspace-pr-sources";
 import {
   orderedReviewChanges,
   ReviewGuide,
   ReviewGuideRow,
-  startChangesReview,
 } from "./workspace-review-guide";
 import {
   changeRows,
@@ -94,17 +84,7 @@ import {
 } from "./workspace-change-rows";
 import { diffDrawingOf, splitAt, type DiffPair } from "./workspace-diff-model";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
-import { codeOf, openedFailure } from "./workspace-policy";
-import {
-  getCachedWorkspaceDiff,
-  getWorkspaceStatusSnapshot,
-  rememberWorkspaceDiff,
-  sameDiff,
-  setWorkspaceStatusSnapshot,
-  workspaceActivitySignature,
-  workspaceMutationSignal,
-  workspaceTargetKey,
-} from "./workspace-state";
+import { openedFailure } from "./workspace-policy";
 import {
   allChanges,
   baseName,
@@ -117,97 +97,25 @@ import {
   isFilteringChanges,
 } from "./workspace-tree";
 
-const MAX_CONCURRENT_DIFFS = 4;
-const DIFF_BATCH_SIZE = 16;
 const estimated = space[20];
 
-function sameChangeItem(
-  a: WorkspaceChangeView,
-  b: WorkspaceChangeView,
-): boolean {
-  return (
-    a.path === b.path &&
-    a.from === b.from &&
-    a.change === b.change &&
-    a.staged === b.staged &&
-    a.unstaged === b.unstaged &&
-    a.plus === b.plus &&
-    a.minus === b.minus
-  );
+function isWorkspace(
+  props: ChangeTabProps,
+): props is ChangeTabProps<WorkspaceChangesTab> {
+  return !props.tab.pullRequests;
 }
 
-function sameChangeList(
-  a: readonly WorkspaceChangeView[],
-  b: readonly WorkspaceChangeView[],
-): boolean {
-  if (a.length !== b.length) {
-    return false;
-  }
-  for (let i = 0; i < a.length; i++) {
-    const left = a.at(i);
-    const right = b.at(i);
-    if (!left || !right || !sameChangeItem(left, right)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function isBatchTerminalWorkspaceError(error: unknown): boolean {
-  const code = codeOf(error);
-  return (
-    code === "stale_comparison" ||
-    code === "no_workspace" ||
-    code === "not_a_repository"
-  );
-}
-
-/** The complete comparison, before the local category and path filters. */
-type ChangeList = {
-  status?: WorkspaceStatusView;
-  path: WorkspaceStatusView["path"];
-  items: WorkspaceChangeView[];
-  truncated: boolean;
-  snapshot?: string;
-  baseline?: string | undefined;
-};
-
-function changeList(
-  status: WorkspaceStatusView,
-  tab: CenterChangesTab,
-): ChangeList {
-  const { path, comparison } = status;
-  if (tab.committed === undefined || tab.committed === "") {
-    return { status, path, items: status.changes, truncated: status.truncated };
-  }
-  const committed = comparison?.committed;
-  return {
-    status,
-    path,
-    items: committed?.changes ?? [],
-    truncated: Boolean(committed?.truncated),
-    snapshot: committed?.snapshot ?? tab.committed,
-    baseline: comparison?.target ?? tab.baseline,
-  };
-}
-
-export function CenterChangesTabView(props: {
-  tab: CenterChangesTab;
-  controller: CenterTabsController;
-  active: () => boolean;
-}): JSX.Element {
+export function CenterChangesTabView(props: ChangeTabProps): JSX.Element {
   const host = useHost();
-  const address = hostIdentity(host.address());
   const linked = props.tab.pullRequests;
+  const local = isWorkspace(props) ? props : undefined;
   const c = colors();
   const listing = signal<ChangeList | undefined>();
-  const statusFailure = signal<unknown>();
-  const readingStatus = signal(false);
   const allItems = (): WorkspaceChangeView[] => listing()?.items ?? [];
   const filter = signal(allChanges);
   const query = computed(() => filter().query);
   const groups = computed(() =>
-    groupChanges(allItems(), query(), props.tab.repoLabel),
+    groupChanges(allItems(), query(), local?.tab.repoLabel),
   );
   const review = computed(() =>
     (linked ? canReviewPullRequests(host) : isCodeReviewEnabled(host))
@@ -229,17 +137,13 @@ export function CenterChangesTabView(props: {
     const order = guide();
     return order ? orderedReviewChanges(files, order) : files;
   });
-  const visible = computed(() => new Set(items()));
   const truncated = (): boolean => Boolean(listing()?.truncated);
   const options = computed(() =>
     categoryOptions([groups()], filter().category, truncated()),
   );
-  const snapshot = (): string | undefined =>
-    listing()?.snapshot ?? props.tab.committed;
   const baseline = (): string | undefined =>
-    listing()?.baseline ?? props.tab.baseline;
+    listing()?.baseline ?? local?.tab.baseline;
   const diffs = signal<Map<string, WorkspaceDiffView>>(new Map());
-  const diffErrors = signal<Map<string, unknown>>(new Map());
   const collapsed = signal<Set<string>>(new Set());
   const folded = signal(false);
   const expandedFolds = signal<Set<string>>(new Set());
@@ -247,69 +151,12 @@ export function CenterChangesTabView(props: {
   const preferSplit = signal(true);
   const activeFileKey = signal<string | undefined>();
 
-  const taskId = (): string | undefined => taskIdOfTarget(props.tab.target);
-  const directoryId = (): string | undefined =>
-    directoryIdOfTarget(props.tab.target);
-  const currentReport = computed(() => {
-    const id = taskId();
-    const initial = ready()?.report;
-    if (linked) {
-      return initial;
-    }
-    const cached =
-      id !== undefined && id !== "" && isCodeReviewEnabled(host)
-        ? cachedReviewReport(
-            host,
-            id,
-            initial?.directoryId ?? directoryId(),
-            snapshot() ?? null,
-          )
-        : undefined;
-    return review() && cached?.id !== initial?.id ? initial : cached;
-  });
-  const selectedReviewCount = computed(() => {
-    const report = currentReport();
-    if (!report) {
-      return 0;
-    }
-    return report.findings.filter(
-      (f) => f.status === "open" && isReviewFindingSelected(host, f.id),
-    ).length;
-  });
-  const canFinish = (): boolean => {
-    const id = taskId();
-    return (
-      !linked &&
-      id !== undefined &&
-      host.can("conversations.send") &&
-      resolveReviewTaskAccess(host, id).writable
-    );
-  };
-  const canSendReview = (): boolean =>
-    canFinish() &&
-    host.can("taskWorkspace.diff") &&
-    host.can("codeReview.setFindingStatus");
-
   let listNode: ListRef | undefined;
   const glide = wheelScroll((offset, animated) =>
     listNode?.scrollToOffset({ offset, animated }),
   );
 
-  let alive = true;
-  const isAlive = (): boolean => alive;
-  let generation = 0;
-  let activeWorkers = 0;
-  const inFlight = new Set<string>();
-  const pendingQueue: WorkspaceChangeView[] = [];
-
-  cleanup(() => {
-    alive = false;
-    ++generation;
-    inFlight.clear();
-    pendingQueue.length = 0;
-  });
-
-  const isCommitted = (): boolean => Boolean(props.tab.committed);
+  const isCommitted = (): boolean => Boolean(local?.tab.committed);
   const otherScope = computed(() => {
     const status = listing()?.status;
     if (!status) {
@@ -331,7 +178,7 @@ export function CenterChangesTabView(props: {
         props.controller.openChanges({
           target: props.tab.target,
           rootPath: status.path,
-          repoLabel: props.tab.repoLabel,
+          repoLabel: local?.tab.repoLabel,
           guided: true,
           committed: committed?.snapshot,
           baseline: committed
@@ -343,8 +190,6 @@ export function CenterChangesTabView(props: {
   });
   const wide = (): boolean => width() >= splitAt;
   const split = (): boolean => wide() && preferSplit();
-  const resolvedRoot = (): string | undefined =>
-    listing()?.path ?? props.tab.rootPath;
 
   function selectFilter(next: ChangeFilter, reloading = false): void {
     if (next.category === filter().category && next.query === filter().query) {
@@ -353,601 +198,91 @@ export function CenterChangesTabView(props: {
     filter.set(next);
     activeFileKey.set(undefined);
     listNode?.scrollToOffset({ offset: 0, animated: false });
-    if (!reloading && !readingStatus()) {
-      loadVisibleDiffs();
+    if (!reloading && workspace && !workspace.readingStatus()) {
+      workspace.loadVisibleDiffs();
     }
   }
 
-  // A running request can fill the cache. Check the next file again before sending it.
-  function wantsDiff(item: WorkspaceChangeView): boolean {
-    return (
-      !linked &&
-      visible().has(item) &&
-      !collapsed().has(fileKeyOf(item)) &&
-      !isBatchTerminalWorkspaceError(statusFailure())
-    );
-  }
-
-  function needsDiff(item: WorkspaceChangeView): boolean {
-    const key = fileKeyOf(item);
-    return (
-      wantsDiff(item) &&
-      !inFlight.has(key) &&
-      !diffs().has(key) &&
-      !diffErrors().has(key)
-    );
-  }
-
-  /** Changing category reuses this snapshot and loads only newly visible files. */
-  function loadVisibleDiffs(): void {
-    const missing = items().filter(needsDiff);
-    if (
-      host.can("taskWorkspace.diffBatch") &&
-      (missing.length > 1 || !host.can("taskWorkspace.diff"))
-    ) {
-      void loadItemsBatch(missing, generation, snapshot(), resolvedRoot());
-    } else {
-      for (const item of missing) {
-        enqueueDiff(item, generation, snapshot());
-      }
-    }
-  }
-
-  // The same line counts can describe a completely different edit.
-  function checkReviewDiff(key: string, diff: WorkspaceDiffView): void {
-    const state = review()?.();
-    if (!state || !("source" in state) || !state.source) {
-      return;
-    }
-    const { diffs: previous } = state.source;
-    const known = previous.get(key);
-    if (known && !sameDiff(known, diff)) {
-      review()?.set({ phase: "stale" });
-    } else {
-      previous.set(key, diff);
-    }
-  }
-
-  function pump(gen: number, committedSnapshot: string | undefined): void {
-    while (
-      activeWorkers < MAX_CONCURRENT_DIFFS &&
-      pendingQueue.length > 0 &&
-      gen === generation &&
-      alive
-    ) {
-      const item = pendingQueue.shift()!;
-      const key = fileKeyOf(item);
-      if (!wantsDiff(item)) {
-        inFlight.delete(key);
-        continue;
-      }
-      activeWorkers++;
-      void host
-        .call("taskWorkspace", "diff", {
-          ...props.tab.target,
-          path: item.path,
-          ...(committedSnapshot !== undefined && committedSnapshot !== ""
-            ? { committed: committedSnapshot }
-            : {}),
-          ...(item.from !== null && item.from !== ""
-            ? { from: item.from }
-            : {}),
-        })
-        .then((view) => {
-          if (gen !== generation || !alive) {
-            return;
-          }
-          rememberWorkspaceDiff(
-            host,
-            address,
-            props.tab.target,
-            resolvedRoot(),
-            item.path,
-            committedSnapshot ?? null,
-            item.from,
-            view,
-          );
-          checkReviewDiff(key, view);
-          diffs.update((map) => new Map(map).set(key, view));
-          diffErrors.update((map) => {
-            if (!map.has(key)) {
-              return map;
-            }
-            const next = new Map(map);
-            next.delete(key);
-            return next;
-          });
-        })
-        .catch((error) => {
-          if (gen !== generation || !alive) {
-            return;
-          }
-          diffErrors.update((map) => new Map(map).set(key, error));
-        })
-        .finally(() => {
-          if (gen !== generation) {
-            return;
-          }
-          inFlight.delete(key);
-          activeWorkers--;
-          pump(gen, committedSnapshot);
-        });
-    }
-  }
-
-  function enqueueDiff(
-    item: WorkspaceChangeView,
-    gen: number,
-    committedSnapshot: string | undefined,
-  ): void {
-    if (
-      gen !== generation ||
-      !alive ||
-      !wantsDiff(item) ||
-      !host.can("taskWorkspace.diff")
-    ) {
-      return;
-    }
-    const key = fileKeyOf(item);
-    if (diffs().has(key) || inFlight.has(key)) {
-      return;
-    }
-    inFlight.add(key);
-    diffErrors.update((map) => {
-      if (!map.has(key)) {
-        return map;
-      }
-      const next = new Map(map);
-      next.delete(key);
-      return next;
-    });
-    pendingQueue.push(item);
-    pump(gen, committedSnapshot);
-  }
-
-  async function loadItemsBatch(
-    list: readonly WorkspaceChangeView[],
-    gen: number,
-    committedSnapshot: string | undefined,
-    rootDir: string | undefined,
-  ): Promise<void> {
-    if (list.length === 0 || gen !== generation || !alive) {
-      return;
-    }
-    for (let at = 0; at < list.length; at += DIFF_BATCH_SIZE) {
-      if (gen !== generation || !isAlive()) {
-        return;
-      }
-      // Another filter may already have requested a later chunk while this batch waited.
-      const chunk = list.slice(at, at + DIFF_BATCH_SIZE).filter(needsDiff);
-      if (chunk.length === 0) {
-        continue;
-      }
-      const keys = chunk.map(fileKeyOf);
-      for (const key of keys) {
-        inFlight.add(key);
-      }
-      try {
-        const reply = await host.call("taskWorkspace", "diffBatch", {
-          ...props.tab.target,
-          items: chunk.map((item) => ({
-            path: item.path,
-            ...(item.from !== null && item.from !== ""
-              ? { from: item.from }
-              : {}),
-          })),
-          ...(committedSnapshot !== undefined && committedSnapshot !== ""
-            ? { committed: committedSnapshot }
-            : {}),
-        });
-        if (gen !== generation || !isAlive()) {
-          return;
-        }
-        const returned = reply.results ?? {};
-        const nextDiffs = new Map(diffs());
-        const nextErrors = new Map(diffErrors());
-        const omitted: WorkspaceChangeView[] = [];
-        for (let i = 0; i < chunk.length; i++) {
-          const item = chunk[i]!;
-          const key = keys[i]!;
-          const entry = returned[key];
-          if (!entry) {
-            omitted.push(item);
-            continue;
-          }
-          if (entry.ok) {
-            checkReviewDiff(key, entry.diff);
-            nextDiffs.set(key, entry.diff);
-            nextErrors.delete(key);
-            rememberWorkspaceDiff(
-              host,
-              address,
-              props.tab.target,
-              rootDir,
-              item.path,
-              committedSnapshot ?? null,
-              item.from,
-              entry.diff,
-            );
-          } else {
-            nextErrors.set(
-              key,
-              Object.assign(new Error(entry.message), {
-                problem: { code: entry.code },
-              }),
-            );
-          }
-        }
-        diffs.set(nextDiffs);
-        diffErrors.set(nextErrors);
-        for (const key of keys) {
-          inFlight.delete(key);
-        }
-        for (const item of omitted) {
-          enqueueDiff(item, gen, committedSnapshot);
-        }
-      } catch (error) {
-        if (gen !== generation || !isAlive()) {
-          return;
-        }
-        for (const key of keys) {
-          inFlight.delete(key);
-        }
-        if (isBatchTerminalWorkspaceError(error)) {
-          statusFailure.set(error);
-          return;
-        }
-        for (const item of chunk) {
-          enqueueDiff(item, gen, committedSnapshot);
-        }
-      }
-    }
-  }
-
-  function resetRequests(): number {
-    inFlight.clear();
-    pendingQueue.length = 0;
-    activeWorkers = 0;
-    statusFailure.set(undefined);
-    return ++generation;
-  }
-
-  function cachedDiff(
-    list: ChangeList,
-    item: WorkspaceChangeView,
-  ): WorkspaceDiffView | undefined {
-    return getCachedWorkspaceDiff(
-      host,
-      address,
-      props.tab.target,
-      list.path,
-      item.path,
-      list.snapshot ?? null,
-      item.from,
-    );
-  }
-
-  async function revalidateStatus(
-    gen: number,
-    previous: ChangeList,
-  ): Promise<void> {
-    try {
-      const fresh = await host.call(
-        "taskWorkspace",
-        "status",
-        props.tab.target,
-      );
-      if (gen !== generation || !alive || !Array.isArray(fresh.changes)) {
-        return;
-      }
-      setWorkspaceStatusSnapshot(host, address, props.tab.target, fresh);
-      if (fresh.path) {
-        props.controller.rememberRootPath(props.tab.target, fresh.path);
-      }
-      const next = changeList(fresh, props.tab);
-      const sameContext =
-        next.path === previous.path && next.snapshot === previous.snapshot;
-      if (
-        sameContext &&
-        next.truncated === previous.truncated &&
-        next.baseline === previous.baseline &&
-        sameChangeList(previous.items, next.items)
-      ) {
-        return;
-      }
-
-      resetRequests();
-      const retained = new Map<string, WorkspaceDiffView>();
-      if (sameContext) {
-        const oldItems = new Map(
-          previous.items.map((item) => [fileKeyOf(item), item]),
-        );
-        for (const item of next.items) {
-          const key = fileKeyOf(item);
-          const old = oldItems.get(key);
-          if (!old || collapsed().has(key) || !sameChangeItem(old, item)) {
-            continue;
-          }
-          const known = diffs().get(key) ?? cachedDiff(next, item);
-          if (known) {
-            retained.set(key, known);
-          }
-        }
-      } else {
-        expandedFolds.set(new Set());
-      }
-      listing.set(next);
-      diffs.set(retained);
-      diffErrors.set(new Map());
-      loadVisibleDiffs();
-    } catch {
-      // Silent background revalidation: keep cached view intact on transient failure.
-    }
-  }
-
-  async function loadAll(forceRefresh = false): Promise<void> {
-    if (linked) {
-      return;
-    }
-    const gen = resetRequests();
-    const cached = forceRefresh
-      ? undefined
-      : getWorkspaceStatusSnapshot(host, address, props.tab.target);
-    const canUseCached =
-      cached !== undefined &&
-      (!isCommitted() ||
-        cached.comparison?.committed?.snapshot === props.tab.committed);
-    if (!canUseCached) {
-      readingStatus.set(true);
-    }
-    try {
-      const answer = canUseCached
-        ? cached
-        : await host.call("taskWorkspace", "status", props.tab.target);
-      if (gen !== generation || !alive) {
-        return;
-      }
-      if (!Array.isArray(answer.changes)) {
-        throw new Error(uiText("workspaceFailed"));
-      }
-      if (!canUseCached) {
-        setWorkspaceStatusSnapshot(host, address, props.tab.target, answer);
-      }
-      if (answer.path) {
-        props.controller.rememberRootPath(props.tab.target, answer.path);
-      }
-      const next = changeList(answer, props.tab);
-      const session = review();
-      const state = session?.();
-      if (state?.phase === "pending" && next.items.length === 0) {
-        // Do not carry this command over to a future, unrelated change.
-        session?.set({ phase: "stale" });
-      } else if (state && "source" in state && state.source) {
-        const prior = changeList(state.source.status, props.tab);
-        if (
-          prior.path !== next.path ||
-          prior.snapshot !== next.snapshot ||
-          prior.status?.headSha !== answer.headSha ||
-          prior.status?.branch !== answer.branch ||
-          prior.truncated !== next.truncated ||
-          !sameChangeList(prior.items, next.items)
-        ) {
-          session?.set({ phase: "stale" });
-        }
-      }
-      const seededDiffs = new Map<string, WorkspaceDiffView>();
-      if (!forceRefresh) {
-        for (const item of next.items) {
-          const key = fileKeyOf(item);
-          if (collapsed().has(key)) {
-            continue;
-          }
-          const known = cachedDiff(next, item);
-          if (known) {
-            seededDiffs.set(key, known);
-          }
-        }
-      }
-      listing.set(next);
-      diffs.set(seededDiffs);
-      diffErrors.set(new Map());
-      expandedFolds.set(new Set());
-      loadVisibleDiffs();
-      if (session && next.items.length > 0) {
-        void startChangesReview(
-          host,
-          session,
-          props.tab.target,
-          answer,
-          next.snapshot,
-          () =>
-            props.controller
-              .tabs()
-              .some((tab) => tab.kind === "changes" && tab.review === session),
-        );
-      }
-      if (canUseCached) {
-        void revalidateStatus(gen, next);
-      }
-    } catch (error) {
-      if (gen !== generation || !alive) {
-        return;
-      }
-      statusFailure.set(error);
-      // A failed refresh leaves the previous snapshot on screen, possibly with a new filter.
-      if (listing()) {
-        loadVisibleDiffs();
-      }
-    } finally {
-      if (gen === generation && alive) {
-        readingStatus.set(false);
-      }
-    }
-  }
-
-  function refreshPullRequests(): void {
-    const session = review();
-    if (linked && session) {
-      void startPullReview(host, props.tab.target, linked, session, () =>
-        props.controller
-          .tabs()
-          .some((tab) => tab.kind === "changes" && tab.review === session),
-      );
-    }
-  }
-
-  if (linked) {
-    // Workspace refreshes are unrelated to a provider snapshot. Only explicit actions renew it.
-    let version = untracked(linked.snapshot)?.id;
-    effect(() => {
-      const source = linked.snapshot();
-      if (source?.id !== version) {
+  const workspace = local
+    ? watchWorkspaceChanges(local, {
+        listing,
+        diffs,
+        items,
+        collapsed,
+        expandedFolds,
+        review,
+        resetFilter: () => {
+          selectFilter(local.tab.filter ?? allChanges, true);
+        },
+      })
+    : undefined;
+  const retryReview = props.tab.pullRequests
+    ? watchPullReview(host, props.tab, props.controller, (files) => {
         activeFileKey.set(undefined);
         expandedFolds.set(new Set());
         collapsed.set(new Set());
-        version = source?.id;
-      }
-      if (source) {
-        const {
-          items: files,
-          diffs: patches,
-          truncated: partial,
-        } = pullReviewFiles(source);
-        diffs.set(patches);
-        listing.set({ path: "", items: files, truncated: partial });
-      } else {
-        listing.set(undefined);
-        diffs.set(new Map());
-      }
-    });
-    untracked(() => {
-      if (review()?.().phase === "pending") {
-        refreshPullRequests();
-      }
+        listing.set(files);
+        diffs.set(files?.diffs ?? new Map<string, WorkspaceDiffView>());
+      })
+    : (): void => {
+        review()?.set({ phase: "pending" });
+        void workspace?.loadAll(true);
+      };
+  const taskId = (): string | undefined => taskIdOfTarget(props.tab.target);
+  const directoryId = (): string | undefined =>
+    directoryIdOfTarget(props.tab.target);
+  const currentReport = computed(() => {
+    const id = taskId();
+    const initial = ready()?.report;
+    if (linked) {
+      return initial;
+    }
+    const cached =
+      id !== undefined && id !== "" && isCodeReviewEnabled(host)
+        ? cachedReviewReport(
+            host,
+            id,
+            initial?.directoryId ?? directoryId(),
+            workspace?.snapshot() ?? null,
+          )
+        : undefined;
+    return review() && cached?.id !== initial?.id ? initial : cached;
+  });
+  const selectedReviewCount = computed(() => {
+    const report = currentReport();
+    if (!report) {
+      return 0;
+    }
+    return report.findings.filter(
+      (f) => f.status === "open" && isReviewFindingSelected(host, f.id),
+    ).length;
+  });
+  const canFinish = (): boolean => {
+    const id = taskId();
+    return (
+      workspace !== undefined &&
+      id !== undefined &&
+      host.can("conversations.send") &&
+      resolveReviewTaskAccess(host, id).writable
+    );
+  };
+  const canSendReview = (): boolean =>
+    canFinish() &&
+    host.can("taskWorkspace.diff") &&
+    host.can("codeReview.setFindingStatus");
+
+  function finish(kind: FinishingTouchKind): void {
+    const id = taskId();
+    if (id === undefined || id === "" || !canFinish()) {
+      return;
+    }
+    void sendFinishingTouch(host, {
+      taskId: id,
+      target: props.tab.target,
+      kind,
+      report: kind === "fix_selected" ? currentReport() : undefined,
     });
   }
-
-  let lastRefreshSeq = 0;
-  effect(() => {
-    const seq = props.tab.refreshSeq;
-    if (seq === lastRefreshSeq) {
-      return;
-    }
-    const isInitial = lastRefreshSeq === 0;
-    lastRefreshSeq = seq;
-    untracked(() => {
-      selectFilter(props.tab.filter ?? allChanges, true);
-      void loadAll(!isInitial || Boolean(review()));
-    });
-  });
-
-  props.controller.hooks.refreshFile.set(props.tab.id, () => {
-    void loadAll(true);
-  });
-  cleanup(() => {
-    props.controller.hooks.refreshFile.delete(props.tab.id);
-  });
-
-  // Auto-refresh on foreground return, reconnect, workspace mutation, or agent run/tool completion.
-  // When an update happens while this tab is in the background, mark it stale and reload on focus.
-  let autoTimer: ReturnType<typeof setTimeout> | undefined;
-  let staleWhileInactive = false;
-  const cancelAuto = (): void => {
-    if (autoTimer !== undefined) {
-      clearTimeout(autoTimer);
-      autoTimer = undefined;
-    }
-  };
-  cleanup(cancelAuto);
-  const scheduleReload = (immediate = false): void => {
-    if (linked || !alive || host.state().status !== "open") {
-      return;
-    }
-    staleWhileInactive = false;
-    cancelAuto();
-    const run = (): void => {
-      autoTimer = undefined;
-      if (!alive || host.state().status !== "open") {
-        return;
-      }
-      void loadAll(true);
-    };
-    if (immediate) {
-      run();
-    } else {
-      autoTimer = setTimeout(run, 200);
-    }
-  };
-  const markOrReload = (immediate = false): void => {
-    if (props.active()) {
-      scheduleReload(immediate);
-    } else {
-      staleWhileInactive = true;
-    }
-  };
-
-  effect(() => {
-    if (props.active() && staleWhileInactive) {
-      untracked(() => {
-        scheduleReload(true);
-      });
-    }
-  });
-
-  let wasActive = untracked(lifecycle) === "active";
-  effect(() => {
-    const now = lifecycle() === "active";
-    if (now && !wasActive) {
-      untracked(() => {
-        markOrReload();
-      });
-    }
-    wasActive = now;
-  });
-
-  let wasOpen = untracked(() => host.state().status === "open");
-  effect(() => {
-    const nowOpen = host.state().status === "open";
-    if (nowOpen && !wasOpen) {
-      untracked(() => {
-        markOrReload();
-      });
-    }
-    wasOpen = nowOpen;
-  });
-
-  const targetKey = workspaceTargetKey(props.tab.target);
-  const mutationSig = workspaceMutationSignal(host);
-  let lastMutationSeq = untracked(mutationSig).seq;
-  effect(() => {
-    const event = mutationSig();
-    if (event.seq === lastMutationSeq) {
-      return;
-    }
-    lastMutationSeq = event.seq;
-    if (event.targetKey !== targetKey) {
-      return;
-    }
-    untracked(() => {
-      scheduleReload(true);
-    });
-  });
-
-  let lastActivity: string | undefined;
-  effect(() => {
-    const sig = workspaceActivitySignature(host, props.tab.target);
-    if (lastActivity === undefined) {
-      lastActivity = sig;
-      return;
-    }
-    if (sig === lastActivity) {
-      return;
-    }
-    lastActivity = sig;
-    untracked(() => {
-      markOrReload();
-    });
-  });
 
   const totals = computed(() => {
     let plus = 0;
@@ -993,7 +328,7 @@ export function CenterChangesTabView(props: {
       return next;
     });
     if (wasCollapsed) {
-      enqueueDiff(item, generation, snapshot());
+      workspace?.loadFile(item);
     }
   }
 
@@ -1009,21 +344,19 @@ export function CenterChangesTabView(props: {
     }
     collapsed.set(next);
     if (expand) {
-      for (const item of items()) {
-        enqueueDiff(item, generation, snapshot());
-      }
+      workspace?.loadVisibleDiffs();
     }
   }
 
   function retryFile(item: WorkspaceChangeView): void {
-    enqueueDiff(item, generation, snapshot());
+    workspace?.loadFile(item);
   }
 
   function openInFileTab(item: WorkspaceChangeView, line?: number): void {
     props.controller.openFile({
       target: props.tab.target,
       path: item.path,
-      rootPath: resolvedRoot(),
+      rootPath: workspace?.resolvedRoot(),
       mode: "file",
       ...(line !== undefined ? { line } : {}),
     });
@@ -1033,10 +366,10 @@ export function CenterChangesTabView(props: {
     props.controller.openFile({
       target: props.tab.target,
       path: item.path,
-      rootPath: resolvedRoot(),
+      rootPath: workspace?.resolvedRoot(),
       mode: "diff",
       from: item.from,
-      committed: snapshot(),
+      committed: workspace?.snapshot(),
     });
   }
 
@@ -1047,8 +380,8 @@ export function CenterChangesTabView(props: {
       findings: ready() ? currentReport()?.findings : undefined,
       collapsed: collapsed(),
       diffs: diffs(),
-      errors: diffErrors(),
-      stopped: isBatchTerminalWorkspaceError(statusFailure()),
+      errors: workspace?.diffErrors(),
+      stopped: workspace?.stopped() ?? false,
       folded: folded(),
       expandedFolds: expandedFolds(),
       split: split(),
@@ -1066,7 +399,7 @@ export function CenterChangesTabView(props: {
         next.delete(key);
         return next;
       });
-      enqueueDiff(item, generation, snapshot());
+      workspace?.loadFile(item);
     }
     const index = rows().findIndex(
       (entry) => entry.kind === "file-header" && entry.fileKey === key,
@@ -1089,14 +422,7 @@ export function CenterChangesTabView(props: {
       isCommitted() ? "workspaceBranchChanges" : "workspaceWorking",
     );
     const comparison = isCommitted() ? baseline() : undefined;
-    const parts = [
-      ...(props.tab.repoLabel !== undefined && props.tab.repoLabel !== ""
-        ? [props.tab.repoLabel]
-        : []),
-      base,
-      ...(comparison !== undefined && comparison !== "" ? [comparison] : []),
-    ];
-    return parts.join(" · ");
+    return [local?.tab.repoLabel, base, comparison].filter(Boolean).join(" · ");
   };
 
   const navLabel = (item: WorkspaceChangeView): string => {
@@ -1179,25 +505,27 @@ export function CenterChangesTabView(props: {
             disabled={
               review()?.().phase === "running" || host.status() !== "open"
             }
-            onPress={refreshPullRequests}
+            onPress={retryReview}
           />
         </If>
-        <If when={!linked && taskId() !== undefined}>
+        <If when={workspace && taskId() !== undefined}>
           <PluginActionSlot
             slot="changes.toolbar"
             excludeActionId={review() ? CODE_REVIEW_ACTION_ID : undefined}
             compact
             tone="plain"
-            context={() => reviewContext(taskId(), directoryId(), snapshot())}
+            context={() =>
+              reviewContext(taskId(), directoryId(), workspace?.snapshot())
+            }
             handleAction={(action) => {
               if (action.id !== CODE_REVIEW_ACTION_ID) {
                 return false;
               }
               props.controller.openChanges({
                 target: props.tab.target,
-                rootPath: resolvedRoot(),
-                repoLabel: props.tab.repoLabel,
-                committed: snapshot(),
+                rootPath: workspace?.resolvedRoot(),
+                repoLabel: local?.tab.repoLabel,
+                committed: workspace?.snapshot(),
                 baseline: baseline(),
                 guided: true,
               });
@@ -1216,55 +544,26 @@ export function CenterChangesTabView(props: {
                   count: selectedReviewCount(),
                 })}
                 onSelect={() => {
-                  const id = taskId();
-                  if (id !== undefined && id !== "") {
-                    void sendFinishingTouch(host, {
-                      taskId: id,
-                      target: props.tab.target,
-                      kind: "fix_selected",
-                      report: currentReport(),
-                    });
-                  }
+                  finish("fix_selected");
                 }}
               />
             </If>
             <ActionItem
               label={uiText("finishingAddTests")}
               onSelect={() => {
-                const id = taskId();
-                if (id !== undefined && id !== "") {
-                  void sendFinishingTouch(host, {
-                    taskId: id,
-                    target: props.tab.target,
-                    kind: "add_tests",
-                  });
-                }
+                finish("add_tests");
               }}
             />
             <ActionItem
               label={uiText("finishingSyncConflicts")}
               onSelect={() => {
-                const id = taskId();
-                if (id !== undefined && id !== "") {
-                  void sendFinishingTouch(host, {
-                    taskId: id,
-                    target: props.tab.target,
-                    kind: "sync_conflicts",
-                  });
-                }
+                finish("sync_conflicts");
               }}
             />
             <ActionItem
               label={uiText("finishingSimplify")}
               onSelect={() => {
-                const id = taskId();
-                if (id !== undefined && id !== "") {
-                  void sendFinishingTouch(host, {
-                    taskId: id,
-                    target: props.tab.target,
-                    kind: "simplify",
-                  });
-                }
+                finish("simplify");
               }}
             />
           </ActionMenu>
@@ -1337,14 +636,7 @@ export function CenterChangesTabView(props: {
             total={allItems().length}
             review={state()}
             otherScope={otherScope()}
-            retry={() => {
-              if (linked) {
-                refreshPullRequests();
-                return;
-              }
-              review()?.set({ phase: "pending" });
-              void loadAll(true);
-            }}
+            retry={retryReview}
           />
         )}
       </If>
@@ -1499,10 +791,14 @@ export function CenterChangesTabView(props: {
         </View>
       </If>
 
-      <If when={listing() !== undefined && statusFailure() !== undefined}>
+      <If
+        when={
+          listing() !== undefined && workspace?.statusFailure() !== undefined
+        }
+      >
         <FailureLine
-          text={openedFailure(statusFailure())}
-          retry={() => void loadAll(true)}
+          text={openedFailure(workspace?.statusFailure())}
+          retry={() => void workspace?.loadAll(true)}
         />
       </If>
 
@@ -1510,7 +806,7 @@ export function CenterChangesTabView(props: {
         <EmptyState
           size="page"
           status={
-            (linked?.failure() ?? statusFailure()) === undefined
+            (linked?.failure() ?? workspace?.statusFailure()) === undefined
               ? "loading"
               : "error"
           }
@@ -1520,14 +816,14 @@ export function CenterChangesTabView(props: {
               ? {
                   title: linked.failure() ?? uiText("reviewPrFailed"),
                   ...(review() && host.status() === "open"
-                    ? { retry: refreshPullRequests }
+                    ? { retry: retryReview }
                     : {}),
                 }
               : {
                   title: failedWords(),
-                  retry: () => void loadAll(),
-                  retrying: readingStatus(),
-                  problem: statusFailure(),
+                  retry: () => void workspace?.loadAll(),
+                  retrying: workspace?.readingStatus() ?? false,
+                  problem: workspace?.statusFailure(),
                 }
           }
           empty={{ title: failedWords() }}
@@ -1706,7 +1002,7 @@ export function CenterChangesTabView(props: {
                               {`−${counts().minus}`}
                             </Label>
                           </If>
-                          <If when={!linked}>
+                          <If when={workspace}>
                             <Button
                               label={uiText("workspaceReview")}
                               tone="ghost"
@@ -1850,7 +1146,9 @@ export function CenterChangesTabView(props: {
                       const current = () =>
                         entry() as Extract<WaterfallRow, { kind: "diff-pair" }>;
                       const canEdit = (): boolean =>
-                        !linked && !current().deleted && !current().binary;
+                        workspace !== undefined &&
+                        !current().deleted &&
+                        !current().binary;
                       const pair = (): DiffPair => current().pair;
                       const openAt = (lineNumber: number): void => {
                         if (!canEdit()) {

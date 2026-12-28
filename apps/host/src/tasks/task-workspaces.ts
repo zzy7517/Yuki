@@ -80,7 +80,7 @@ export class TaskWorkspaces {
         const agent = deps.agents.get(id);
         return agent ? (agent.machineId ?? deps.primary.id) : undefined;
       },
-      tasks: tasks.list.bind(tasks),
+      task: tasks.get.bind(tasks),
       projects: (): ProjectRecord[] => deps.projects.list(),
       resolveWorkspaceTaskId: (
         taskId,

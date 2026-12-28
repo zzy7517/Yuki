@@ -10,7 +10,7 @@ import type { NewCodeReviewFinding } from "./store";
 import { reviewSteps } from "./guide";
 
 const MAX_PROMPT_DIFF_CHARS = 36_000;
-const MAX_FINDINGS = 24;
+const MAX_STATIC_FINDINGS = 24;
 
 function formatDiffForPrompt(diff: WorkspaceDiffView): string {
   const out: string[] = [`### ${diff.path} (${diff.change})`];
@@ -219,6 +219,7 @@ export function parseModelReviewOutput(
   summary: string;
   findings: NewCodeReviewFinding[];
   guide: CodeReviewStep[];
+  findingsComplete: boolean;
 } | null {
   const parsed = extractJsonObject(text);
   if (!parsed || !isList(parsed.findings)) {
@@ -226,9 +227,6 @@ export function parseModelReviewOutput(
   }
   const findings: NewCodeReviewFinding[] = [];
   for (const obj of parsed.findings) {
-    if (findings.length >= MAX_FINDINGS) {
-      break;
-    }
     if (!isRecord(obj)) {
       continue;
     }
@@ -274,13 +272,21 @@ export function parseModelReviewOutput(
         : {}),
     });
   }
-  const summary =
-    typeof parsed.summary === "string" && parsed.summary.trim() !== ""
-      ? parsed.summary.trim()
+  const findingsComplete = findings.length === parsed.findings.length;
+  let summary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
+  if (!summary) {
+    summary = !findingsComplete
+      ? "Some findings could not be read. Retry the review."
       : findings.length === 0
         ? "No blocking issues found in the reviewed diff."
         : `Found ${String(findings.length)} review finding(s) across the current diff.`;
-  return { summary, findings, guide: reviewSteps(parsed.guide, validFiles) };
+  }
+  return {
+    summary,
+    findings,
+    findingsComplete,
+    guide: reviewSteps(parsed.guide, validFiles),
+  };
 }
 
 /**
@@ -329,7 +335,7 @@ export function staticAnalyzeDiffs(
         ) {
           touchedProdSrc = { path: diff.path, line: currentLine };
         }
-        if (findings.length >= MAX_FINDINGS) {
+        if (findings.length >= MAX_STATIC_FINDINGS) {
           break;
         }
 
@@ -420,7 +426,7 @@ export function staticAnalyzeDiffs(
     }
   }
 
-  if (touchedProdSrc && !touchedTest && findings.length < MAX_FINDINGS) {
+  if (touchedProdSrc && !touchedTest && findings.length < MAX_STATIC_FINDINGS) {
     findings.push({
       filePath: touchedProdSrc.path,
       lineStart: touchedProdSrc.line,

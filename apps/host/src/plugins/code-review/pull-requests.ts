@@ -27,6 +27,7 @@ type Selection = PullRequestReviewSnapshot & {
   directoryId: string;
   createdAt: number;
 };
+
 function directory(task: BoardTaskDetail, requested?: string): string {
   return requested ?? task.directoryIds?.[0] ?? task.projectId ?? "default";
 }
@@ -36,14 +37,16 @@ function checkedTask(
   selected: Selection,
 ): BoardTaskDetail {
   const task = workspace.getTask(selected.taskId);
+  if (!task) {
+    throw new Refusal("unknown_task", "Unknown task");
+  }
   if (
-    !task ||
-    !selected.sources.every(
-      (s) => task.pullRequestLinks?.includes(s.url) === true,
+    selected.sources.some(
+      (s) => task.pullRequestLinks?.includes(s.url) !== true,
     )
   ) {
     throw new Refusal(
-      "stale_comparison",
+      "pr_unlinked",
       "The linked pull requests changed. Refresh the selection.",
     );
   }
@@ -90,9 +93,6 @@ async function readSelection(
     ctx.signal.throwIfAborted();
     const batch = await Promise.all(
       urls.slice(i, i + batchSize).map(async (url) => {
-        if (!workspace.readPullRequestDiff) {
-          return { url, error: "unsupported" } as const;
-        }
         try {
           const answer = await workspace.readPullRequestDiff(
             taskId,
@@ -135,13 +135,11 @@ async function analyzeSelection(
   ctx: HostPluginContext,
   store: CodeReviewStore,
   selected: Selection,
+  task: BoardTaskDetail,
 ): Promise<CodeReviewReport> {
-  const workspace = ctx.readWorkspace();
-  const task = checkedTask(workspace, selected);
   const { taskId, directoryId, sources, id: headSha } = selected;
-  const baseRef = `linked-pr:${createHash("sha256")
-    .update(JSON.stringify(sources.map(({ url }) => url)))
-    .digest("hex")}`;
+  // The snapshot digest already covers every URL. Skip reports from the 24-finding parser.
+  const baseRef = "linked-pr:v2";
   const cached = store.findReport(taskId, directoryId, baseRef, headSha, true);
   if (cached) {
     return cached;
@@ -174,7 +172,7 @@ async function analyzeSelection(
     groups.every((group) => !group.partial),
   );
   ctx.signal.throwIfAborted();
-  checkedTask(workspace, selected);
+  checkedTask(ctx.readWorkspace(), selected);
   return store.saveReport({
     taskId,
     directoryId,
@@ -227,15 +225,16 @@ export function registerPullRequestReviews(
       const id = args.string("snapshotId");
       const selected = recent.get(id);
       const taskId = args.string("taskId");
+      const task =
+        selected?.taskId === taskId
+          ? checkedTask(ctx.readWorkspace(), selected)
+          : undefined;
       if (
         !selected ||
-        selected.taskId !== taskId ||
+        !task ||
         Date.now() - selected.createdAt > 120_000 ||
         selected.directoryId !==
-          directory(
-            checkedTask(ctx.readWorkspace(), selected),
-            args.optionalString("directoryId"),
-          )
+          directory(task, args.optionalString("directoryId"))
       ) {
         throw new Refusal(
           "stale_comparison",
@@ -246,7 +245,7 @@ export function registerPullRequestReviews(
       if (existing) {
         return { report: await existing };
       }
-      const job = analyzeSelection(ctx, store, selected);
+      const job = analyzeSelection(ctx, store, selected, task);
       running.set(id, job);
       try {
         return { report: await job };

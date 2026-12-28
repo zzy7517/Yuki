@@ -691,6 +691,16 @@ export class TaskStore {
       .map(({ url }) => url);
   }
 
+  hasPullRequestLink(taskId: string, url: string): boolean {
+    return (
+      this.#store.get(
+        "SELECT 1 FROM task_pull_request WHERE task_id = ? AND url = ?",
+        taskId,
+        url,
+      ) !== undefined
+    );
+  }
+
   setPullRequestLink(taskId: string, url: string, remove: boolean): boolean {
     const sql = remove
       ? "DELETE FROM task_pull_request WHERE task_id = ? AND url = ?"

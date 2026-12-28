@@ -188,19 +188,16 @@ export function ReviewGuideRow(props: {
   };
   return (
     <>
-      <If
-        when={
-          props.line.kind === "review-finding" ? props.line.finding : undefined
-        }
-      >
-        {(finding) => (
+      <If when={props.line.kind === "review-finding" ? props.line : undefined}>
+        {(line) => (
           <ReviewFindingCard
-            finding={finding()}
-            selected={isReviewFindingSelected(host, finding().id)}
+            finding={line().finding}
+            fileLevel={line().fileLevel}
+            selected={isReviewFindingSelected(host, line().finding.id)}
             onToggle={
-              props.canSend
+              props.canSend && !line().fileLevel
                 ? (): void => {
-                    toggleReviewFindingSelected(host, finding().id);
+                    toggleReviewFindingSelected(host, line().finding.id);
                   }
                 : undefined
             }
@@ -211,7 +208,7 @@ export function ReviewGuideRow(props: {
                       void dismissReviewFinding(
                         host,
                         props.report,
-                        finding().id,
+                        line().finding.id,
                       );
                     }
                   }

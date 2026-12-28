@@ -5,13 +5,17 @@ import type {
   WorkspaceDiffView,
   WorkspaceStatusView,
 } from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-transport";
 import { signal } from "nsh";
 import { expect, test } from "nsh/test";
 import { test as asyncTest } from "./async-test";
+import { changeRows, fileKeyOf } from "../src/pages/chat/workspace-change-rows";
 import {
   createPullReview,
+  pullReviewFiles,
   startPullReview,
 } from "../src/pages/chat/workspace-pr-review";
+import { groupChanges } from "../src/pages/chat/workspace-tree";
 import {
   startChangesReview,
   type ChangesReview,
@@ -73,6 +77,29 @@ const sampleDiff: WorkspaceDiffView = {
   ],
 };
 
+test("PR paths include the repository for search but use the Git path for categories", () => {
+  const { items } = pullReviewFiles({
+    id: "snapshot",
+    sources: [
+      "https://github.com/tests/api/pull/12",
+      "https://gitlab.com/team/docs/web/-/merge_requests/14",
+    ].map((url) => ({
+      url,
+      baseSha: "base",
+      headSha: "head",
+      truncated: false,
+      diffs: [sampleDiff, { ...sampleDiff, path: "README.md" }],
+    })),
+  });
+  const groups = groupChanges(items, "");
+  expect(groups.code.map((item) => item.path)).toEqual([
+    "tests/api#12/src/index.ts",
+    "team/docs/web!14/src/index.ts",
+  ]);
+  expect(groups.docs).toHaveLength(2);
+  expect(groupChanges(items, "tests/api").code).toHaveLength(1);
+});
+
 const sampleFinding: CodeReviewFinding = {
   id: "f-1",
   reportId: "r-a",
@@ -87,6 +114,38 @@ const sampleFinding: CodeReviewFinding = {
   status: "open",
   createdAt: 1,
 };
+
+test("a review shows each visible finding once, even without a matching diff line", () => {
+  const binary = { ...sampleDiff, path: "icon.png", binary: true, hunks: [] };
+  const files = [sampleDiff, binary];
+  const rows = changeRows({
+    items: files.map((file) => ({ ...file, staged: false })),
+    diffs: new Map(files.map((file) => [fileKeyOf(file), file])),
+    findings: [
+      sampleFinding,
+      { ...sampleFinding, id: "outside", lineStart: 99, lineEnd: 99 },
+      { ...sampleFinding, id: "dismissed", status: "dismissed" },
+      { ...sampleFinding, id: "binary", filePath: binary.path },
+    ],
+    errors: undefined,
+    stopped: false,
+    collapsed: new Set(),
+    expandedFolds: new Set(),
+    folded: true,
+    split: true,
+    committed: false,
+    truncated: false,
+  });
+  expect(
+    rows.flatMap((row) =>
+      row.kind === "review-finding" ? [[row.finding.id, row.fileLevel]] : [],
+    ),
+  ).toEqual([
+    ["outside", true],
+    ["f-1", false],
+    ["binary", true],
+  ]);
+});
 
 test("diffContainsFindingLine matches valid new/old hunk lines and rejects shifted or binary diffs", () => {
   expect(
@@ -320,6 +379,54 @@ const linkedTarget = {
 const linkedReport = {
   report: { ...reportA, headSha: "version", baseRef: "linked-pr:example" },
 };
+
+asyncTest(
+  "a failed second step keeps the last reviewed PR and its progress until a link is removed",
+  async () => {
+    const url = "https://github.com/team/api/pull/17";
+    const selection = createPullReview([url]);
+    const session = signal<ChangesReview>({ phase: "pending" });
+    let version = "version";
+    let failure: WireError | undefined = undefined;
+    let visibleDuringReview: string | undefined = undefined;
+    const host = Object.assign(linkedReviewHost(), {
+      call: async (_target: string, action: string) => {
+        if (action === "pullRequests") {
+          return { id: version, sources: [{ url, diffs: [sampleDiff] }] };
+        }
+        visibleDuringReview = selection.snapshot()?.id;
+        if (failure) {
+          throw failure;
+        }
+        return linkedReport;
+      },
+    });
+    const refresh = async () =>
+      startPullReview(host, linkedTarget, selection, session, () => true);
+    await refresh();
+    const state = session();
+    if (state.phase !== "ready") {
+      throw new Error("Expected an initial PR review");
+    }
+    const read = { ...state, read: new Set([sampleDiff.path]) };
+    session.set(read);
+    version = "new-commit";
+    failure = new WireError("timeout", "Timed out");
+    await refresh();
+    expect(visibleDuringReview).toBe("version");
+    expect(session()).toBe(read);
+    expect(selection.snapshot()?.id).toBe("version");
+    version = "version";
+    failure = new WireError("server", "Expired", { code: "stale_comparison" });
+    await refresh();
+    expect(session()).toBe(read);
+    expect(selection.snapshot()?.id).toBe("version");
+    failure = new WireError("server", "Removed", { code: "pr_unlinked" });
+    await refresh();
+    expect(session().phase).toBe("failed");
+    expect(selection.snapshot()).toBeUndefined();
+  },
+);
 
 asyncTest(
   "linked PR review waits for every batch of a full selection before starting the separate review",

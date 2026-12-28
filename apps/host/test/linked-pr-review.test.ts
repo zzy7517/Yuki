@@ -14,6 +14,10 @@ import { expectPresent } from "../../../test/expect-present";
 
 const api = "https://github.com/other/api/pull/12";
 const web = "https://gitlab.com/example/web/-/merge_requests/12";
+const linkedFiles = [
+  { filePath: "example/web!12/src/index.ts", note: "Consumer" },
+  { filePath: "other/api#12/src/index.ts", note: "Producer" },
+];
 
 function change(url: string, rev = "a"): LinkedPullRequestDiff {
   return {
@@ -77,18 +81,14 @@ async function fixture() {
           turn.say(reply);
           return;
         }
+        const files = linkedFiles.filter(({ filePath }) =>
+          turn.input.includes(filePath),
+        );
         turn.say(
           JSON.stringify({
             summary: "Check contract compatibility.",
-            guide: [
-              { filePath: "example/web!12/src/index.ts", note: "Consumer" },
-              { filePath: "other/api#12/src/index.ts", note: "Producer" },
-            ],
-            findings: [
-              "other/api#12/src/index.ts",
-              "example/web!12/src/index.ts",
-              "src/index.ts",
-            ].map((filePath) => ({
+            guide: files,
+            findings: files.map(({ filePath }) => ({
               filePath,
               lineStart: 1,
               lineEnd: 1,
@@ -139,7 +139,7 @@ async function fixture() {
 }
 
 it("loads a full task in selection order with at most three concurrent PR reads", async () => {
-  const { load, read, link } = await fixture();
+  const { load, read, link, world } = await fixture();
   const urls = [api, web];
   for (let i = 1; i <= 30; i++) {
     const url = `https://github.com/team/repo/pull/${i}`;
@@ -155,8 +155,10 @@ it("loads a full task in selection order with at most three concurrent PR reads"
     active--;
     return change(url);
   });
+  const details = vi.spyOn(world.host.product.tasks.board, "detail");
   const snapshot = await load(urls);
   expect(peak).toBe(3);
+  expect(details.mock.calls.length).toBeLessThanOrEqual(2);
   expect(snapshot.sources.map((source) => source.url)).toEqual(urls);
 });
 
@@ -192,7 +194,35 @@ it("retries the same linked PR snapshot after missing, invalid or incomplete rev
   expect(prompts).toHaveLength(4);
 });
 
-it("keeps the last repository's guide beyond a 32-file batch, including a cached read", async () => {
+it("keeps usable findings but retries a report that lost an issue even with a full guide", async () => {
+  const { load, review, replies } = await fixture();
+  const snapshot = await load([api, web]);
+  const issue = { filePath: "other/api#12/src/index.ts", title: "Mismatch" };
+  replies.push(
+    JSON.stringify({ guide: linkedFiles, findings: [issue] }),
+    JSON.stringify({
+      guide: linkedFiles,
+      findings: [
+        { ...issue, body: "Check the ID type" },
+        { ...issue, body: "Ambiguous path", filePath: "src/index.ts" },
+      ],
+    }),
+  );
+  const invalid = await review(snapshot.id);
+  expect(invalid.summary).not.toContain("No blocking issues");
+  expect(invalid.complete).toBe(false);
+  const partial = await review(snapshot.id);
+  expect(partial.findings.map((f) => f.filePath)).toEqual([issue.filePath]);
+  expect(partial.complete).toBe(false);
+  expect(await review(snapshot.id)).toMatchObject({
+    complete: true,
+    cached: false,
+  });
+  const repeated = await review(snapshot.id);
+  expect(repeated.cached).toBe(true);
+});
+
+it("keeps the last repository's findings and guide across a full batch and a cached read", async () => {
   const { load, review, replies, read, prompts } = await fixture();
   const source = change(api);
   const template = expectPresent(source.diffs[0]);
@@ -202,26 +232,35 @@ it("keeps the last repository's guide beyond a 32-file batch, including a cached
   }));
   read.mockResolvedValueOnce(source);
   const last = { filePath: "example/web!12/src/index.ts", note: "Consumer" };
+  const guide = [
+    ...source.diffs.map((file) => ({
+      filePath: `other/api#12/${file.path}`,
+      note: "Producer",
+    })),
+    last,
+  ];
   replies.push(
     JSON.stringify({
       summary: "All producers and the consumer.",
-      guide: [
-        ...source.diffs.map((file) => ({
-          filePath: `other/api#12/${file.path}`,
-          note: "Producer",
-        })),
-        last,
-      ],
-      findings: [],
+      guide,
+      findings: guide.map(({ filePath, note }) => ({
+        filePath,
+        title: note,
+        body: "Check the ID type.",
+      })),
     }),
   );
   const snapshot = await load([api, web]);
   const first = await review(snapshot.id);
   expect(prompts[0]).toContain(last.filePath);
   expect(first.guide).toHaveLength(33);
+  expect(first.findings).toHaveLength(33);
   const repeated = await review(snapshot.id);
   expect(repeated.cached).toBe(true);
   expect(repeated.guide?.at(-1)).toEqual(last);
+  expect(repeated.findings).toContainEqual(
+    expect.objectContaining({ filePath: last.filePath, title: "Consumer" }),
+  );
 });
 
 it("shows both names of a pure rename to the reviewer and anchors findings to the new name", async () => {
@@ -305,6 +344,24 @@ it("verifies every task link before reading and never reviews an inaccessible or
   const snapshot = await load([web]);
   await link(web, true);
   await expect(review(snapshot.id)).rejects.toMatchObject({
+    problem: { code: "pr_unlinked" },
+  });
+  expect(prompts).toHaveLength(0);
+});
+
+it("rejects a PR unlinked while its diff is in flight and distinguishes an evicted snapshot", async () => {
+  const { load, review, read, link, prompts } = await fixture();
+  read.mockImplementationOnce(async () => {
+    await link(web, true);
+    return change(web);
+  });
+  expect(await load([web])).toEqual({ url: web, error: "unlinked" });
+  const oldest = await load([api]);
+  for (const rev of "12345678") {
+    read.mockResolvedValueOnce(change(api, rev));
+    await load([api]);
+  }
+  await expect(review(oldest.id)).rejects.toMatchObject({
     problem: { code: "stale_comparison" },
   });
   expect(prompts).toHaveLength(0);

@@ -52,32 +52,38 @@ export interface CenterFileTab {
   jumpSeq: number;
 }
 
-export interface CenterChangesTab {
-  kind: "changes";
-  id: string;
-  target: WorkspaceTarget;
-  /** Snapshot identifier for committed comparison changes; undefined for uncommitted working changes. */
+interface WorkspaceComparison {
+  pullRequests?: never;
   committed?: string | undefined;
   baseline?: string | undefined;
   rootPath?: string | undefined;
   repoLabel?: string | undefined;
   /** The visible subset when this group was last opened from the workspace. */
   filter?: ChangeFilter | undefined;
-  /** Kept with the tab so remounting the workspace never starts a second review. */
+}
+
+type OpenChangesInput =
+  | (WorkspaceComparison & { target: WorkspaceTarget; guided?: boolean })
+  | { target: WorkspaceTarget; pullRequests: readonly string[] };
+
+interface ChangesTab {
+  kind: "changes";
+  id: string;
+  target: WorkspaceTarget;
+}
+
+/** A provider snapshot has no local checkout or branch comparison. */
+export interface PullChangesTab extends ChangesTab {
+  pullRequests: PullReview;
+  review: Signal<ChangesReview>;
+}
+
+export interface WorkspaceChangesTab extends ChangesTab, WorkspaceComparison {
   review?: Signal<ChangesReview> | undefined;
-  /** Linked comparisons are independent of the working tree and the current branch. */
-  pullRequests?: PullReview;
-  /** Bumped when re-clicking "View all" so an already-open tab reloads its changes. */
   refreshSeq: number;
 }
 
-type OpenChangesInput = Omit<
-  CenterChangesTab,
-  "kind" | "id" | "refreshSeq" | "review" | "pullRequests"
-> & {
-  guided?: boolean;
-  pullRequests?: readonly string[];
-};
+export type CenterChangesTab = WorkspaceChangesTab | PullChangesTab;
 
 export interface CenterTerminalTab {
   kind: "terminal";
@@ -388,23 +394,35 @@ export function upsertFileTab(
   return { tabs: [...tabs, next], activeId: id, existed: false };
 }
 
-/** Pure upsert for opening or refreshing a multi-file changes tab by (target, committed/working). */
+/** Linked reviews resume by selection. Only local comparisons follow the checkout. */
 export function upsertChangesTab(
   tabs: readonly CenterTab[],
   input: OpenChangesInput,
 ): { tabs: CenterTab[]; activeId: string; existed: boolean } {
-  const id = input.pullRequests
-    ? `changes:${targetKey(input.target)}:prs:${JSON.stringify(input.pullRequests.toSorted())}`
-    : changesTabId(input.target, Boolean(input.committed));
+  if (input.pullRequests) {
+    const id = `changes:${targetKey(input.target)}:prs:${JSON.stringify(input.pullRequests.toSorted())}`;
+    if (tabs.some((tab) => tab.id === id)) {
+      return { tabs: [...tabs], activeId: id, existed: true };
+    }
+    const tab: CenterChangesTab = {
+      kind: "changes",
+      id,
+      target: input.target,
+      pullRequests: createPullReview(input.pullRequests),
+      review: signal<ChangesReview>({ phase: "pending" }),
+    };
+    return { tabs: [...tabs, tab], activeId: id, existed: false };
+  }
+  const id = changesTabId(input.target, Boolean(input.committed));
   const existing = tabs.find((one) => one.id === id);
   // Resume the mounted list at its scroll position. Workspace events still refresh the diff.
   if (
     input.guided === true &&
     existing?.kind === "changes" &&
+    !existing.pullRequests &&
     existing.review &&
     existing.committed === input.committed &&
-    (existing.pullRequests !== undefined ||
-      existing.rootPath === input.rootPath)
+    existing.rootPath === input.rootPath
   ) {
     return { tabs: [...tabs], activeId: id, existed: true };
   }
@@ -412,7 +430,7 @@ export function upsertChangesTab(
     input.guided === true
       ? signal<ChangesReview>({ phase: "pending" })
       : undefined;
-  if (existing && existing.kind === "changes") {
+  if (existing?.kind === "changes" && !existing.pullRequests) {
     const updated: CenterChangesTab = {
       ...existing,
       committed: input.committed,
@@ -436,9 +454,6 @@ export function upsertChangesTab(
     id,
     target: input.target,
     ...(review ? { review } : {}),
-    ...(input.pullRequests
-      ? { pullRequests: createPullReview(input.pullRequests) }
-      : {}),
     filter: input.filter,
     ...(input.committed !== undefined && input.committed !== ""
       ? { committed: input.committed }
@@ -840,7 +855,7 @@ export function createCenterTabsController(
     const updated = current.map((tab) => {
       if (
         (tab.kind === "file" ||
-          tab.kind === "changes" ||
+          (tab.kind === "changes" && !tab.pullRequests) ||
           tab.kind === "terminal") &&
         targetKey(tab.target) === key &&
         tab.rootPath !== path
@@ -887,11 +902,14 @@ export function createCenterTabsController(
   }
 
   function openChanges(input: OpenChangesInput): string {
-    const rootPath = input.rootPath ?? knownRootPath(input.target);
-    if (rootPath !== undefined && rootPath !== "") {
-      record.rootPaths.set(targetKey(input.target), rootPath);
+    if (!input.pullRequests) {
+      const rootPath = input.rootPath ?? knownRootPath(input.target);
+      if (rootPath !== undefined && rootPath !== "") {
+        record.rootPaths.set(targetKey(input.target), rootPath);
+      }
+      input = { ...input, rootPath };
     }
-    const next = upsertChangesTab(record.tabs(), { ...input, rootPath });
+    const next = upsertChangesTab(record.tabs(), input);
     record.tabs.set(next.tabs);
     record.activeId.set(next.activeId);
     return next.activeId;

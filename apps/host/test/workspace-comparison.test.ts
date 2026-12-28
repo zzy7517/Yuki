@@ -44,15 +44,13 @@ function start(base?: { baseBranch: string; baseTaskNumber?: number }) {
   ];
   return new TaskWorkspace({
     settings: new Settings(new Store(db)),
-    tasks: () => [
-      {
-        id: "task",
-        projectId: "portal",
-        ...base,
-        workspaceMode: "worktree",
-        workspaces: [{ directoryId: "web", path: work }],
-      },
-    ],
+    task: () => ({
+      id: "task",
+      projectId: "portal",
+      ...base,
+      workspaceMode: "worktree",
+      workspaces: [{ directoryId: "web", path: work }],
+    }),
     chat: (id) => ({
       projectId: id,
       kind: "group",
@@ -362,14 +360,12 @@ it("fetches remote refs before reading working status and coalesces concurrent r
   const fetchStarted = new Promise<void>((resolve) => {
     const delayed = new TaskWorkspace({
       settings: new Settings(new Store(db)),
-      tasks: () => [
-        {
-          id: "task",
-          projectId: "portal",
-          workspaceMode: "worktree",
-          workspaces: [{ directoryId: "web", path: work }],
-        },
-      ],
+      task: () => ({
+        id: "task",
+        projectId: "portal",
+        workspaceMode: "worktree",
+        workspaces: [{ directoryId: "web", path: work }],
+      }),
       projects: () => [
         {
           id: "portal",
@@ -450,21 +446,19 @@ it("aligns automatic comparison to project default remote branch even if recorde
   git(work, "fetch", "-q", "origin");
   const custom = new TaskWorkspace({
     settings: new Settings(new Store(db)),
-    tasks: () => [
-      {
-        id: "task",
-        projectId: "portal",
-        workspaceMode: "worktree",
-        workspaces: [
-          {
-            directoryId: "web",
-            path: work,
-            baseRef: "origin/yuki/task-245",
-            baseSync: { upstream: "origin/yuki/task-245" },
-          },
-        ],
-      },
-    ],
+    task: () => ({
+      id: "task",
+      projectId: "portal",
+      workspaceMode: "worktree",
+      workspaces: [
+        {
+          directoryId: "web",
+          path: work,
+          baseRef: "origin/yuki/task-245",
+          baseSync: { upstream: "origin/yuki/task-245" },
+        },
+      ],
+    }),
     projects: () => [
       {
         id: "portal",

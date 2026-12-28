@@ -139,6 +139,7 @@ it("drops an old prompt note after a new activation and seals a stopped manager"
 });
 
 const workspace: PluginWorkspaceService = {
+  readPullRequestDiff: async () => ({ error: "unsupported" }),
   resolveTaskId: ({ taskId }) => taskId,
   listTasks: () => [],
   getTask: () => undefined,

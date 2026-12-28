@@ -17,6 +17,7 @@ export type ReviewRow =
       key: string;
       kind: "review-finding";
       finding: CodeReviewFinding;
+      fileLevel: boolean;
     }
   | {
       key: string;
@@ -104,13 +105,45 @@ interface ChangeRowsInput {
   items: readonly WorkspaceChangeView[];
   collapsed: ReadonlySet<string>;
   diffs: ReadonlyMap<string, WorkspaceDiffView>;
-  errors: ReadonlyMap<string, unknown>;
+  errors: ReadonlyMap<string, unknown> | undefined;
   stopped: boolean;
   folded: boolean;
   expandedFolds: ReadonlySet<string>;
   split: boolean;
   committed: boolean;
   truncated: boolean;
+}
+
+// Index once across the review. Negative line numbers refer to the old side.
+type Anchors = Map<number, CodeReviewFinding[]>;
+
+function findingAnchors(
+  findings: readonly CodeReviewFinding[],
+): Map<string, Anchors> {
+  const files = new Map<string, Anchors>();
+  for (const finding of findings) {
+    if (finding.status === "dismissed") {
+      continue;
+    }
+    const anchors =
+      files.get(finding.filePath) ?? new Map<number, CodeReviewFinding[]>();
+    const line =
+      finding.side === "old" ? -finding.lineStart : finding.lineStart;
+    const issues = anchors.get(line) ?? [];
+    issues.push(finding);
+    anchors.set(line, issues);
+    files.set(finding.filePath, anchors);
+  }
+  return files;
+}
+
+function findingRow(finding: CodeReviewFinding, fileLevel: boolean): ReviewRow {
+  return {
+    key: `finding:${finding.id}`,
+    kind: "review-finding",
+    finding,
+    fileLevel,
+  };
 }
 
 /** Fold offsets refer to the complete drawing, including hunk headings. */
@@ -121,31 +154,15 @@ function appendDiffLines(
   fileKey: string,
   view: WorkspaceDiffView,
   deleted: boolean,
+  anchors: Anchors,
 ): void {
   const { split, folded, expandedFolds } = input;
   const drawing = diffDrawingOf(view, split);
-  // Number old and new lines separately, including replacements at the same offset.
-  const anchors = new Map<number, CodeReviewFinding[]>();
-  for (const finding of input.findings ?? []) {
-    if (
-      finding.status === "dismissed" ||
-      finding.filePath !== item.path ||
-      finding.filePath !== view.path
-    ) {
-      continue;
-    }
-    const key = finding.side === "old" ? -finding.lineStart : finding.lineStart;
-    anchors.set(key, [...(anchors.get(key) ?? []), finding]);
-  }
   function appendFindings(line: number): void {
     const findings = anchors.get(line);
     if (findings) {
       for (const finding of findings) {
-        list.push({
-          key: `finding:${finding.id}`,
-          kind: "review-finding",
-          finding,
-        });
+        list.push(findingRow(finding, false));
       }
       anchors.delete(line);
     }
@@ -155,7 +172,11 @@ function appendDiffLines(
       key: `notice:${fileKey}:empty`,
       kind: "file-notice",
       fileKey,
-      text: uiText(input.committed ? "workspaceMetadata" : "workspaceNoChange"),
+      text: uiText(
+        input.committed || view.change === "renamed"
+          ? "workspaceMetadata"
+          : "workspaceNoChange",
+      ),
     });
   }
   for (let i = 0; i < drawing.rows.length; ) {
@@ -219,8 +240,9 @@ function appendFileBody(
   input: ChangeRowsInput,
   item: WorkspaceChangeView,
   fileKey: string,
+  findings: Anchors | undefined,
 ): void {
-  const error = input.errors.get(fileKey);
+  const error = input.errors?.get(fileKey);
   if (error !== undefined) {
     list.push({
       key: `error:${fileKey}`,
@@ -255,14 +277,29 @@ function appendFileBody(
   if (view.truncated) {
     notice("truncated", uiText("workspaceDiffTooBig"));
   }
+  const anchors =
+    item.path === view.path && findings
+      ? findings
+      : new Map<number, CodeReviewFinding[]>();
+  const start = list.length;
   if (!view.binary) {
-    appendDiffLines(list, input, item, fileKey, view, deleted);
+    appendDiffLines(list, input, item, fileKey, view, deleted, anchors);
+  }
+  // A rename or a missing hunk can leave a finding without a visible line.
+  if (anchors.size > 0) {
+    const unmatched = [...anchors.values()].flat();
+    list.splice(
+      start,
+      0,
+      ...unmatched.map((finding) => findingRow(finding, true)),
+    );
   }
 }
 
 /** Stable row keys also drive jump-to-file and keep expanded folds across redraws. */
 export function changeRows(input: ChangeRowsInput): WaterfallRow[] {
   const list: WaterfallRow[] = [];
+  const findings = findingAnchors(input.findings ?? []);
   for (const [i, item] of input.items.entries()) {
     const fileKey = fileKeyOf(item);
     const collapsed = input.collapsed.has(fileKey);
@@ -283,11 +320,11 @@ export function changeRows(input: ChangeRowsInput): WaterfallRow[] {
       collapsed,
     });
     if (!collapsed) {
-      appendFileBody(list, input, item, fileKey);
+      appendFileBody(list, input, item, fileKey, findings.get(item.path));
       if (
         input.guide &&
         input.diffs.has(fileKey) &&
-        !input.errors.has(fileKey)
+        input.errors?.has(fileKey) !== true
       ) {
         list.push({ key: `read:${fileKey}`, kind: "review-read", item });
       }

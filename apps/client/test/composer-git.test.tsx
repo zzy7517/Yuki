@@ -64,6 +64,47 @@ test("linked PR review combines same-number PRs once and keeps identical paths a
   expect(requests(app)).not.toContain("conversations.send");
 });
 
+test("unlinking a PR retires only reviews that include it, even in background tabs", async () => {
+  const app = await openAt("git-review-links");
+  for (const selection of [[portal, service], [service]]) {
+    await app.waitFor(review);
+    await app.press(review);
+    for (const source of selection) {
+      await app.press(source);
+    }
+    await app.press(selectedPRs);
+    await app.waitFor("text:Verify the login contract.");
+    if (selection.length === 1) {
+      await app.press("id:review-read-acme/service#383/src/login.ts");
+      await app.waitFor("text:1/1 read");
+    }
+    await app.press("id:center-tab-main");
+  }
+  const combined = "role:tab[2 PRs]";
+  await app.waitFor(combined);
+  await app.press(links);
+  await app.press("label:Unlink PR · github.com/acme/portal#383");
+  await app.waitFor("label:Link PR · github.com/acme/portal#383");
+  expect(app.shows(combined)).toBe(false);
+  await app.press(links);
+  await app.press("role:tab[acme/service#383]");
+  await app.waitFor("text:1/1 read");
+  expect(requests(app).split("codeReview.pullRequests").length).toBe(3);
+});
+
+test("a pure rename shows the PR finding on the file without inventing a line", async () => {
+  const app = await openAt("git-review-links-rename");
+  await app.waitFor(review);
+  await app.press(review);
+  await app.press(portal);
+  await app.press(selectedPRs);
+  await app.waitFor("id:review-read-acme/portal#383/src/login.ts");
+  const card = "id:review-finding-card-input-0";
+  expect(app.shows(card)).toBe(true);
+  expect(app.shows(`${card} >> text:L2`)).toBe(false);
+  expect(app.shows("text:No text changes")).toBe(true);
+});
+
 test("linked PR selection survives new commits to the task branch", async () => {
   const app = await openAt("git-review-links-head");
   await app.waitFor(review);

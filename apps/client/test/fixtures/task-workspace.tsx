@@ -877,7 +877,19 @@ function Fixture(props: {
           url,
           baseSha: "bbbbbbb",
           headSha: "abcdef1",
-          diffs: [loginDiff],
+          diffs:
+            scenario === "git-review-links-rename"
+              ? [
+                  {
+                    ...loginDiff,
+                    from: "src/old.ts",
+                    change: "renamed",
+                    plus: 0,
+                    minus: 0,
+                    hunks: [],
+                  },
+                ]
+              : [loginDiff],
           truncated: false,
         })),
       };

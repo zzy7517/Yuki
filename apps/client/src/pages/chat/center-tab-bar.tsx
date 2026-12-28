@@ -340,6 +340,9 @@ export function CenterTabBar(props: {
                       return joinDisplayPath(item.rootPath, item.path);
                     }
                     if (item.kind === "changes") {
+                      if (item.pullRequests) {
+                        return label();
+                      }
                       return [label(), item.baseline, item.rootPath]
                         .filter(Boolean)
                         .join(" · ");

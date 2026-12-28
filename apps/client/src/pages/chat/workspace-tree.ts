@@ -296,7 +296,7 @@ export function changeCategory(path: string): Exclude<ChangeCategory, "all"> {
 }
 
 /** Keep Git order and count each match once within its checkout and comparison group. */
-export function groupChanges<T extends { path: string }>(
+export function groupChanges<T extends { path: string; gitPath?: string }>(
   changes: readonly T[],
   query: string,
   repo = "",
@@ -311,7 +311,7 @@ export function groupChanges<T extends { path: string }>(
       continue;
     }
     groups.all.push(change);
-    groups[changeCategory(change.path)].push(change);
+    groups[changeCategory(change.gitPath ?? change.path)].push(change);
   }
   return groups;
 }

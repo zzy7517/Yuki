@@ -756,10 +756,7 @@ export class TaskWorkspace {
     words: string,
   ): Promise<{ commit: string }> {
     const commit = await commitAll(where, words);
-    if (
-      this.#deps.tasks().find((one) => one.id === taskId)?.workspaceMode ===
-      "worktree"
-    ) {
+    if (this.#deps.task(taskId)?.workspaceMode === "worktree") {
       await where.machine.checkpoint?.(where.path).catch((error) => {
         // A failed checkpoint cannot undo a Git commit or justify committing it twice.
         this.#warn(
