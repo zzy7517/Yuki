@@ -1,3 +1,4 @@
+import { leaderDisplay } from "../../services/leader";
 import { sameFailureAsNext } from "./reply-failure";
 import {
   Button,
@@ -1489,10 +1490,15 @@ export function ChatGreeting(props: {
   directory?: string | undefined;
 }): JSX.Element {
   const host = useHost();
-  const name = (): string =>
-    props.globalLeader === true && host.can("agents.resolveRuntime")
-      ? uiText("leader")
-      : (host.agentDisplay(props.agentId)?.name ?? uiText("agent"));
+  const identity = computed(() => {
+    const agent = host.agentDisplay(props.agentId)?.name ?? uiText("agent");
+    if (props.globalLeader !== true) {
+      return { name: agent, avatarSeed: "" };
+    }
+    return host.can("agents.resolveRuntime")
+      ? leaderDisplay(host)
+      : leaderDisplay(host, agent);
+  });
   return (
     <View
       style={{
@@ -1503,13 +1509,17 @@ export function ChatGreeting(props: {
         paddingHorizontal: space[24],
       }}
     >
-      <AgentFace id={props.agentId} size={avatar.xl} />
+      <AgentFace
+        id={props.agentId}
+        size={avatar.xl}
+        seed={identity().avatarSeed}
+      />
       <Label
         variant="subtitle"
         weight={weight.strong}
         style={{ textAlign: "center" }}
       >
-        {uiText("chatWithAgent", { name: name() })}
+        {uiText("chatWithAgent", { name: identity().name })}
       </Label>
       <If when={props.globalLeader}>
         <Label variant="small" tone="muted" style={{ textAlign: "center" }}>

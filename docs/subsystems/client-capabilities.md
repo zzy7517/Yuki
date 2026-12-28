@@ -123,6 +123,14 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 选全局 Leader 时（选择器的 `purpose` 是 `leader`，或者输入框里换的正是全局 Leader 的配置），主机说了不能当的智能体和运行方式（`AgentView.canLead`、`AgentRuntimeInfo.canLead` 为 false）被提前拿掉并写明原因，见[项目聊天](../project-leader.md#运行时边界)。为 Leader 新建智能体的入口打开的表单也拿掉不能当的运行方式，为别的用途新建的照旧。这个判断来自主机：字段缺席的旧主机什么都不拿掉，会话开不成时仍由主机拒绝。
 
+### Leader 资料
+
+主机声明 `conversations.setLeaderProfile` 且 `conversations.leaderProfile` 已到达时，设置页才显示[资料编辑区](../../apps/client/src/pages/settings/leader-settings.tsx)。[主机](../../apps/host/src/conversations/leader-profile.ts)把显示名和图片保存在当前主机的 `leader.profile`，更新时只写调用方提供的字段，空字符串恢复默认。显示名去掉首尾空白后最多 64 个 UTF-16 码元，头像用缩小后的内嵌图片，包含前缀和 Base64 的字符串上限为 512 KiB。主机检查编码、媒体类型与[文件头](../../apps/host/src/media-header.ts)，校验失败时保留原资料。未设置时两项均为空字符串。保存的数据无法解析或字段不合法时，主机发布 `null`，设置页提示无法读取，主机拒绝写入以保留原记录。
+
+[状态投影](../../packages/host-core/src/wire.ts)只为显式复制并冻结的扁平快照复用版本号。资料变化时生成新快照，普通可变区段仍逐次计算版本。更换运行配置和重启主机都保留资料，其他已连接的客户端通过会话状态推送同步。资料只用于显示，不改智能体记录、提示词或记忆。
+
+[消息署名](../../apps/client/src/pages/chat/message/sender.tsx)按全局聊天和当前回复者、或任务消息的 Leader 角色识别。同一智能体作为 Worker 或在普通聊天中发言时仍显示自己的资料。验证见[主机角色测试](../../apps/host/test/leader-roles.test.ts)和[工作区交互测试](../../apps/client/test/leader-workspace.test.tsx)。
+
 ## 桌面启动
 
 [应用入口](../../apps/client/App.tsx)在一层[服务上下文](../../apps/client/src/app/app-services.tsx)和[窗口](../../apps/client/src/app/app-frame.tsx)中切换加载页、连接页和工作区。恢复连接前[检查本地存储里的主机与 Relay 凭据](../../apps/client/src/services/remembered-host.ts)，异常时保留原始记录，不能把损坏的 Relay 地址当作直连。只有最后一次启动或配对仍然有效时才使用异步结果。

@@ -29,7 +29,7 @@ import {
   space,
 } from "../../ui";
 
-import { uiText, useText } from "../../i18n";
+import { localizedText, uiText, useText } from "../../i18n";
 import { sameHostIdentity } from "../../services/host-storage-key";
 import { useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
@@ -186,6 +186,12 @@ function SettingsSession(props: SettingsProps): JSX.Element {
   const sectionHint = (name: SettingsSection): string | undefined => {
     if (name === "Agents" && !host.can("agents.resolveRuntime")) {
       return undefined;
+    }
+    if (name === "Agents" && host.can("conversations.setLeaderProfile")) {
+      return localizedText(
+        "Set the Leader’s name, picture, runtime and instructions.",
+        "设置 Leader 的名字、头像、运行方式和指令。",
+      );
     }
     const { hint } = sectionDescriptor(name);
     return hint ? uiText(hint) : undefined;

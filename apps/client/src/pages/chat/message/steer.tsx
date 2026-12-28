@@ -5,7 +5,7 @@ import type { MessagePlugins } from "./content";
 import { type JSX, View } from "nsh";
 import { colors, space, row, control, Label, radius } from "../../../ui";
 import { bubbleLayout, bubbleWidth, bubbleBorderAndPadding } from "./bubble";
-import { createInsertSender, SenderIdentity } from "./sender";
+import { createMessageSender, SenderIdentity } from "./sender";
 import { uiText } from "../../../i18n";
 import { messageTime } from "../message-time";
 
@@ -22,12 +22,11 @@ export function SteeredInsert(props: {
     () => props.phone,
     () => [props.message()],
   );
-  const { senderName, senderRole, senderColor, accessibleSender } =
-    createInsertSender(
-      () => props.message(),
-      () => props.taskContext,
-      "steered",
-    );
+  const sender = createMessageSender(
+    () => props.message(),
+    () => props.taskContext,
+    "steered",
+  );
   return (
     <If
       when={props.message().author === "user"}
@@ -51,14 +50,7 @@ export function SteeredInsert(props: {
             style={{ ...row, minHeight: control.md, gap: space[8] }}
           >
             <If when={props.message().agentId}>
-              {(agentId) => (
-                <SenderIdentity
-                  agentId={agentId()}
-                  name={senderName}
-                  role={senderRole}
-                  color={senderColor}
-                />
-              )}
+              {(agentId) => <SenderIdentity agentId={agentId()} {...sender} />}
             </If>
             <View
               testID="steered-insert-time"
@@ -80,7 +72,7 @@ export function SteeredInsert(props: {
               <chatText.View
                 text={props.textOf(props.message())}
                 plugins={props.pluginsFor(props.message())}
-                label={uiText("replyOf", { name: accessibleSender() })}
+                label={uiText("replyOf", { name: sender.accessibleName() })}
               />
             </LineRoom.Provider>
           </View>

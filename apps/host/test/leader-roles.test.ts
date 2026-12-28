@@ -27,7 +27,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, assert, describe, expect, it } from "vitest";
-import { until } from "./client";
+import { section, until } from "./client";
 import { toolsOf } from "./tools";
 import { World, refused, registryOf, runtimeOf } from "./world";
 
@@ -148,6 +148,106 @@ describe("one agent as global Leader and task executor", () => {
   const model = brain();
   afterEach(async () => {
     await world?.stop();
+  });
+
+  it.each(["{", '{"name":"Luna","avatarSeed":42}'])(
+    "preserves unreadable Leader profile %s",
+    async (raw) => {
+      world = await World.start({ runtimes: registryOf(model.runtime) });
+      world.host.store.run(
+        "INSERT INTO setting (key, value, updated_at) VALUES (?, ?, ?)",
+        "leader.profile",
+        raw,
+        Date.now(),
+      );
+      await world.halt();
+      world = await World.start({
+        dataDir: world.dataDir,
+        runtimes: registryOf(model.runtime),
+      });
+      expect(
+        section(world.client, "conversations", "leaderProfile"),
+      ).toBeNull();
+      await refused(
+        world.call("conversations", "setLeaderProfile", { name: "New" }),
+        "leader_profile_unreadable",
+      );
+      expect(
+        world.host.store.value(
+          "SELECT value FROM setting WHERE key = ?",
+          "leader.profile",
+        ),
+      ).toBe(raw);
+    },
+  );
+
+  it("validates Leader profile boundaries before applying any changes", async () => {
+    world = await World.start({ runtimes: registryOf(model.runtime) });
+    const save = async (patch: Record<string, string>) =>
+      world.call("conversations", "setLeaderProfile", patch);
+    const name = "名".repeat(64);
+    await save({ name });
+    for (const invalid of [`${name}字`, "two\nlines"]) {
+      await refused(save({ name: invalid }), "bad_request");
+    }
+    const prefix = "image:data:image/png;base64,";
+    const atLimit = "iVBORw0KGgoA".padEnd(512 * 1024 - prefix.length, "A");
+    await save({ avatarSeed: `${prefix}${atLimit}` });
+    for (const data of ["A", "AAAA", `${atLimit}AAAA`]) {
+      await refused(
+        save({ name: "Lost", avatarSeed: `${prefix}${data}` }),
+        "bad_request",
+      );
+    }
+    expect(section(world.client, "conversations", "leaderProfile")).toEqual({
+      name,
+      avatarSeed: `${prefix}${atLimit}`,
+    });
+  });
+
+  it("keeps the Leader profile across agent switches without changing the agents", async () => {
+    world = await World.start({ runtimes: registryOf(model.runtime) });
+    const profile = () =>
+      section(world.client, "conversations", "leaderProfile");
+    expect(world.ops()).toContain("conversations.setLeaderProfile");
+    const defaults = { name: "", avatarSeed: "" };
+    expect(profile()).toEqual(defaults);
+    const save = async (patch: Record<string, string>) =>
+      world.call("conversations", "setLeaderProfile", patch);
+    const avatarSeed =
+      "image:data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    await save({ name: "  Luna  " });
+    await save({ avatarSeed });
+    const ada = await world.agent("Ada");
+    const ben = await world.agent("Ben");
+    const { globalLeader } = await world.call<
+      ConversationResults["ensureGlobalLeader"]
+    >("conversations", "ensureGlobalLeader", { agentId: ada.id });
+    await world.call("conversations", "switchGlobalLeader", {
+      conversationId: globalLeader.conversationId,
+      previousAgentId: ada.id,
+      agentId: ben.id,
+    });
+    expect(profile()).toEqual({ name: "Luna", avatarSeed });
+    expect(world.agents().find((a) => a.id === ben.id)).toMatchObject({
+      name: "Ben",
+      avatarSeed: null,
+    });
+    await world.halt();
+    world = await World.start({
+      dataDir: world.dataDir,
+      runtimes: registryOf(model.runtime),
+    });
+    expect(profile()).toEqual({ name: "Luna", avatarSeed });
+    await refused(
+      save({ name: "Lost", avatarSeed: "https://example.org" }),
+      "bad_request",
+    );
+    expect(profile()).toEqual({ name: "Luna", avatarSeed });
+    await save({ name: "  " });
+    expect(profile()).toEqual({ name: "", avatarSeed });
+    await save({ avatarSeed: "" });
+    expect(profile()).toEqual(defaults);
   });
 
   it("applies global ADHD mode to new Leader, free, project, worker and workspace sessions", async () => {

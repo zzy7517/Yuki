@@ -5,18 +5,19 @@ import {
   senderWithRole,
   type TaskRoleContext,
 } from "../task-role";
-import { type JSX, View } from "nsh";
+import { computed, type JSX, View } from "nsh";
 import { AgentFace } from "../../../components/agent-face";
 import { avatar, row, Label, weight, colors } from "../../../ui";
 import { uiText } from "../../../i18n";
-import type { MessageState } from "./state";
+import { leaderDisplay } from "../../../services/leader";
 import { faceColor } from "../../../components/face-color";
-import type { MessageView } from "@yuki/client-contracts";
+import type { LeaderProfile, MessageView } from "@yuki/client-contracts";
 import { useHost } from "../../../services/host";
 
 export function SenderIdentity(props: {
   agentId: string;
   name: () => string;
+  seed?: () => string | undefined;
   role?: () => TaskMessageRole | undefined;
   color?: () => string | undefined;
 }): JSX.Element {
@@ -27,7 +28,7 @@ export function SenderIdentity(props: {
   };
   return (
     <>
-      <AgentFace id={props.agentId} size={avatar.sm} />
+      <AgentFace id={props.agentId} seed={props.seed?.()} size={avatar.sm} />
       <View style={{ ...row, flexShrink: 1, minWidth: 0 }}>
         <Label
           variant="small"
@@ -54,87 +55,68 @@ export function SenderIdentity(props: {
     </>
   );
 }
+
 export interface MessageSender {
-  replyName: () => string;
-  replyRole: () => TaskMessageRole | undefined;
-  accessibleReplyName: () => string;
-  nameColor: () => string;
-}
-export function createMessageSender(state: MessageState): MessageSender {
-  const { props, item, host, c } = state;
-
-  const replyName = (): string => {
-    const customSender = item().data.senderName;
-    if (typeof customSender === "string" && customSender.trim()) {
-      return customSender.trim();
-    }
-    const config = host.agent(item().agentId);
-    if (config?.runtimeOnly === true && !props.taskContext) {
-      const chat = host.conversation(item().conversationId);
-      if (
-        chat?.isMain === true ||
-        host.section<{ conversationId: string } | null>(
-          "conversations",
-          "globalLeader",
-        )?.conversationId === item().conversationId
-      ) {
-        return uiText("leader");
-      }
-    }
-    return (
-      host.agentDisplay(item().agentId)?.name ??
-      (item().author === "captain" ? "Captain" : uiText("agent"))
-    );
-  };
-  const replyRole = (): TaskMessageRole | undefined =>
-    resolveTaskMessageRole(item(), props.taskContext);
-  const accessibleReplyName = (): string =>
-    senderWithRole(replyName(), replyRole());
-  /** The member's name in the hue of its face (components/face-color.ts). */
-  const nameColor = (): string =>
-    faceColor(
-      host.agentDisplay(item().agentId)?.avatarSeed ??
-        item().agentId ??
-        "agent",
-      c().canvas,
-    );
-  return { replyName, replyRole, accessibleReplyName, nameColor };
+  name: () => string;
+  seed: () => string;
+  role: () => TaskMessageRole | undefined;
+  color: () => string;
+  accessibleName: () => string;
 }
 
-export function createInsertSender(
+/** Replies, progress and steered messages share role resolution and the same visible and spoken identity. */
+export function createMessageSender(
   read: () => MessageView,
   contextOf: () => TaskRoleContext | undefined,
-  mode: "progress" | "steered",
-): {
-  senderName: () => string;
-  senderRole: () => TaskMessageRole | undefined;
-  senderColor: () => string;
-  accessibleSender: () => string;
-} {
+  mode: "reply" | "progress" | "steered" = "reply",
+): MessageSender {
   const host = useHost();
   const c = colors();
-  const senderName = (): string => {
-    const name = host.agentDisplay(read().agentId)?.name;
-    if (name !== undefined) {
-      return name;
-    }
-    return mode === "steered" && read().author === "captain"
-      ? "Captain"
-      : uiText("agent");
-  };
-  const senderRole = (): TaskMessageRole | undefined =>
+  const role = computed(() =>
     resolveTaskMessageRole(read(), contextOf(), {
       progress: mode === "progress",
       steered: mode === "steered",
-    });
-  const senderColor = (): string =>
+    }),
+  );
+  const identity = computed((): LeaderProfile => {
+    const message = read();
+    const custom = message.data.senderName;
+    if (typeof custom === "string" && custom.trim() !== "") {
+      return { name: custom.trim(), avatarSeed: "" };
+    }
+    const door = host.section("conversations", "globalLeader");
+    const global = door?.conversationId === message.conversationId;
+    const runtimeLeader =
+      mode === "reply" &&
+      !contextOf() &&
+      host.agent(message.agentId)?.runtimeOnly === true &&
+      (global || host.conversation(message.conversationId)?.isMain === true);
+    const name = runtimeLeader
+      ? uiText("leader")
+      : (host.agentDisplay(message.agentId)?.name ??
+        (mode !== "progress" && message.author === "captain"
+          ? "Captain"
+          : uiText("agent")));
+    // An explicit executor role wins even when the agent is also the global Leader.
+    const leader =
+      role() === "leader" ||
+      (role() === undefined && global && door.agentId === message.agentId);
+    return message.author === "agent" && leader
+      ? leaderDisplay(host, name)
+      : { name, avatarSeed: "" };
+  });
+  const color = (): string =>
     faceColor(
       host.agentDisplay(read().agentId)?.avatarSeed ??
         read().agentId ??
         "agent",
       c().canvas,
     );
-  const accessibleSender = (): string =>
-    senderWithRole(senderName(), senderRole());
-  return { senderName, senderRole, senderColor, accessibleSender };
+  return {
+    name: () => identity().name,
+    seed: () => identity().avatarSeed,
+    role,
+    color,
+    accessibleName: () => senderWithRole(identity().name, role()),
+  };
 }

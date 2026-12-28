@@ -22,6 +22,19 @@ const img1Label = "label:View picture sidebar-1.png · 2.0 KB";
 const img2Label = "label:View picture sidebar-2.png · 3.0 KB";
 const imgMixLabel = "label:View picture sidebar-3.png · 4.0 KB";
 
+test("the Leader profile only labels the Leader when the same agent executes the task", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 1200,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/profile",
+  });
+  await app.press("label:Leader steer");
+  await app.waitFor("id:steered-insert-meta >> text:Luna");
+  expect(app.shows("id:reply-meta >> text:cursor devbox")).toBe(true);
+});
+
 test("Leader steer stays in chronological place while streaming, user inserts (text, pure image, mixed) follow with clickable thumbnails, and order holds across finish and View all", async () => {
   const app = await open(fixture, {
     platform: "macos",

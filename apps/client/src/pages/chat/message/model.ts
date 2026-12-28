@@ -11,11 +11,8 @@ import { computed } from "nsh";
 import { showToast } from "../../../components/toast";
 import { uiText } from "../../../i18n";
 
-export interface MessageModel
-  extends MessageState,
-    MessageRun,
-    MessageText,
-    MessageSender {
+export interface MessageModel extends MessageState, MessageRun, MessageText {
+  sender: MessageSender;
   openReport: (number: number) => void;
   task: () => BoardTaskView | undefined;
   report: () => ReturnType<typeof parseTaskResultText> | undefined;
@@ -63,7 +60,7 @@ export function createMessageModel(props: MessageProps): MessageModel {
     ...state,
     ...createMessageRun(state),
     ...createMessageText(state),
-    ...createMessageSender(state),
+    sender: createMessageSender(item, () => props.taskContext),
     openReport,
     task,
     report,

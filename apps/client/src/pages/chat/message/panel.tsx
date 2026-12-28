@@ -6,21 +6,14 @@ import { MemberRun } from "../run/member-run";
 
 export function MessageRunPanel(input: MessagePart): JSX.Element {
   const model = input.model;
-  const {
-    process,
-    props,
-    accessibleReplyName,
-    memberSession,
-    item,
-    detail,
-    inserts,
-  } = model;
+  const { process, props, sender, memberSession, item, detail, inserts } =
+    model;
 
   return (
     <If when={process()}>
       <RunPanel
         title={uiText("processOf", {
-          name: accessibleReplyName(),
+          name: sender.accessibleName(),
         })}
         phone={props.phone}
         onClose={() => {

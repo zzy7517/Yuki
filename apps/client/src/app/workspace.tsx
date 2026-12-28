@@ -1,3 +1,4 @@
+import { leaderName } from "../services/leader";
 import {
   type Layout,
   colors,
@@ -847,7 +848,7 @@ export function Workspace(props: {
       out.push({
         id: "global-leader",
         label: hasGlobalHome()
-          ? uiText("globalLeader")
+          ? leaderName(host)
           : `${uiText("globalLeaderEntry")} · ${
               host.conversation(door?.conversationId)?.name ??
               host.agent(door?.agentId)?.name ??

@@ -1,4 +1,6 @@
-import type { AgentView } from "@yuki/client-contracts";
+import { uiText } from "../i18n";
+import type { useHost } from "./host";
+import type { AgentView, LeaderProfile } from "@yuki/client-contracts";
 import { agentsForMachine } from "./agent-machine";
 
 /**
@@ -40,4 +42,21 @@ export function leaderCandidates(
     machineId,
     primaryId,
   );
+}
+
+/** Empty fields preserve the existing label and face for each surface. */
+export function leaderDisplay(
+  host: ReturnType<typeof useHost>,
+  fallbackName = uiText("globalLeader"),
+): LeaderProfile {
+  const profile = host.section("conversations", "leaderProfile");
+  const name = profile?.name ?? "";
+  return {
+    name: name === "" ? fallbackName : name,
+    avatarSeed: profile?.avatarSeed ?? "",
+  };
+}
+
+export function leaderName(host: ReturnType<typeof useHost>): string {
+  return leaderDisplay(host).name;
 }
