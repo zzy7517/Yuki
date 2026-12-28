@@ -48,7 +48,7 @@ export * from "./schedules";
 export * from "./skill-files";
 export * from "./skill-library";
 export * from "./state-targets";
-export * from "./subscription-brands";
+export * from "./provider-brands";
 export * from "./subscription-usage";
 export * from "./system-notice";
 export * from "./task-order";

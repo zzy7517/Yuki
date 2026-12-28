@@ -2,7 +2,7 @@ import type { ImageAsset } from "nsh";
 
 /**
  * Keep bundled images and data URLs intact. Inline SVGs inherit the theme's ink;
- * when `monochrome` is set, hardcoded brand fills/strokes (e.g. Claude's orange)
+ * when `monochrome` is set, hardcoded brand fills/strokes
  * are overridden so the mark stays quiet in low-contrast metadata rows.
  */
 export function logoSource(

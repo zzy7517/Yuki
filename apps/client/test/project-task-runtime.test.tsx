@@ -33,6 +33,8 @@ test("project task rows show each executor runtime beside the title", async () =
   expect(app.shows(mark("task-prefix", "cursor"))).toBe(true);
   // The Leader is Ada on Codex; Mira's row must still be Claude.
   expect(app.shows(mark("task-claude", "codex"))).toBe(false);
+  expect(app.shows(mark("task-gemini", "acp.gemini"))).toBe(true);
+  expect(app.shows(mark("task-gemini", "codex"))).toBe(false);
   // Ada's custom fox avatar is on her chat's row under the project; it must not replace the
   // Codex mark on her task's row.
   expect(app.shows(`${side}label:Ada >> text:🦊`)).toBe(true);
@@ -53,7 +55,7 @@ test("unassigned, missing and unmarked runtimes draw no brand", async () => {
   const app = await sidebar();
   expect(app.shows("id:task-runtime-task-none-codex")).toBe(false);
   expect(app.shows("id:task-runtime-task-missing-codex")).toBe(false);
-  expect(app.shows("id:task-runtime-task-nologo-acp.gemini")).toBe(false);
+  expect(app.shows("id:task-runtime-task-nologo-acp.unknown")).toBe(false);
   expect(app.shows("id:task-runtime-task-nologo-codex")).toBe(false);
   const none = expectPresent(
     app.layout(`${side}label:#145 Unassigned row >> text:Unassigned row`),

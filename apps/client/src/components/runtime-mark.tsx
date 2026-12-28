@@ -6,7 +6,7 @@ import { runtimeLogo } from "./runtime-logos";
 
 /** Whether this runtime has a bundled brand mark. Names and models are not used to guess. */
 export function runtimeHasMark(runtime: string): boolean {
-  return runtimeLogo(runtime, runtime) !== undefined;
+  return runtimeLogo(runtime) !== undefined;
 }
 
 /** The model id as lists show it: the runtime prefix is not part of the name. */
@@ -68,7 +68,7 @@ export function RuntimeMark(props: {
   const c = colors();
   const size = (): number => props.size ?? avatar.sm;
   const src = (): string | ImageAsset | undefined => {
-    const mark = runtimeLogo(props.runtime, props.runtime);
+    const mark = runtimeLogo(props.runtime);
     if (mark === undefined) {
       return undefined;
     }

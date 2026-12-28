@@ -90,7 +90,7 @@ export function AgentFace(props: {
       return "";
     }
     const runtime = host?.agentDisplay(props.id)?.runtime ?? "";
-    const mark = runtime === "" ? undefined : runtimeLogo(runtime, runtime);
+    const mark = runtime === "" ? undefined : runtimeLogo(runtime);
     if (mark === undefined) {
       return "";
     }

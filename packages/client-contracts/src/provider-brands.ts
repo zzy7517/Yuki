@@ -1,6 +1,6 @@
-// LobeHub mono marks for subscription providers. Keep the names here so
+// LobeHub mono marks shared by runtimes and subscription providers. Keep the names here so
 // neither the host nor an SSH machine needs the client SVGs.
-export const SUBSCRIPTION_BRANDS = [
+export const PROVIDER_BRANDS = [
   "Ai302",
   "AiHubMix",
   "Alibaba",
@@ -30,6 +30,7 @@ export const SUBSCRIPTION_BRANDS = [
   "Github",
   "GithubCopilot",
   "Google",
+  "Goose",
   "Grok",
   "Groq",
   "HuaweiCloud",
@@ -72,26 +73,27 @@ export const SUBSCRIPTION_BRANDS = [
   "Zhipu",
 ];
 
-const brands = new Map(SUBSCRIPTION_BRANDS.map((id) => [id.toLowerCase(), id]));
+const brands = new Map(PROVIDER_BRANDS.map((id) => [id.toLowerCase(), id]));
 const providers = new Map([
   ["glm", "Zhipu"],
   ["智谱 glm", "Zhipu"],
   ["copilot", "GithubCopilot"],
   ["codex", "OpenAI"],
+  ["vibe", "Mistral"],
 ]);
 
 /** Resolve only bundled marks. No gateway URL, file path or markup crosses the wire. */
-export function subscriptionBrand(
+export function providerBrand(
   provider: string,
   icon?: unknown,
 ): string | undefined {
   const mark =
     typeof icon === "string" ? icon.toLowerCase().replace(/-color$/u, "") : "";
-  const name = provider.toLowerCase();
+  const name = provider.trim().toLowerCase();
   return (
     brands.get(mark) ??
     providers.get(name) ??
-    brands.get(name.replaceAll(/[-.]/gu, "")) ??
+    brands.get(name.replaceAll(/[-. ]/gu, "")) ??
     brands.get(name.split("-")[0] ?? "")
   );
 }

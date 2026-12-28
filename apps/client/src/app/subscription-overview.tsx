@@ -1,6 +1,6 @@
 import {
   subscriptionIsStale,
-  subscriptionBrand,
+  providerBrand,
   type SubscriptionReading,
   type SubscriptionWindow,
 } from "@yuki/client-contracts";
@@ -8,7 +8,6 @@ import { Image, signal, View, type ViewStyle, type JSX } from "nsh";
 import { canHover, touchSlop } from "../ui/pointer";
 import { logoSource } from "../components/model-logos";
 import { runtimeLogo } from "../components/runtime-logos";
-import { subscriptionLogos } from "../components/subscription-logos.gen";
 import { uiText } from "../i18n";
 import { localTime, percentText } from "../pages/settings/quota";
 import {
@@ -39,7 +38,6 @@ import {
   poolName,
   readingProblem,
   subscriptionDisplayName,
-  subscriptionNames,
   windowName,
   windowUsedRatio,
   type SubscriptionHostEntry,
@@ -98,18 +96,15 @@ function hostEmptyText(entry: SubscriptionHostEntry): string {
 function Mark(props: { reading: SubscriptionReading }): JSX.Element {
   const c = colors();
   // Older hosts only sent the display label, optionally followed by an account number.
-  const brand = (): string | undefined =>
-    props.reading.brandId ??
-    subscriptionBrand(props.reading.profileLabel?.split(" · ")[0] ?? "");
-  const mark = (): ReturnType<typeof runtimeLogo> => {
-    const source = props.reading.source;
-    return source === "magpie"
-      ? subscriptionLogos.get(brand() ?? "")
-      : runtimeLogo(source, subscriptionNames[source]);
-  };
+  const logoId = (): string =>
+    props.reading.source === "magpie"
+      ? (props.reading.brandId ??
+        providerBrand(props.reading.profileLabel?.split(" · ")[0] ?? "") ??
+        "")
+      : props.reading.source;
   return (
     <If
-      when={mark()}
+      when={runtimeLogo(logoId())}
       else={
         <Icon
           name="plugins"
@@ -120,7 +115,7 @@ function Mark(props: { reading: SubscriptionReading }): JSX.Element {
     >
       {(logo) => (
         <Image
-          testID={`subscription-logo-${props.reading.source === "magpie" ? brand() : props.reading.source}`}
+          testID={`subscription-logo-${logoId()}`}
           fadeDuration={0}
           src={logoSource(logo(), c().ink)}
           style={{ width: icon.md, height: icon.md }}

@@ -37,7 +37,7 @@ export function TargetFace(props: { id: string; size?: number }): JSX.Element {
         bare
         name={runtime()}
         size={faceSize()}
-        logo={runtimeLogo(runtime(), runtime())}
+        logo={runtimeLogo(runtime())}
       />
     </If>
   );

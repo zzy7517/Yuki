@@ -648,7 +648,7 @@ const tasks: BoardTaskView[] = [
         },
         {
           ...task("unknown", 478, "Check the logs", "free-ada", "site"),
-          assigneeAgentId: "runtime:acp.gemini",
+          assigneeAgentId: "runtime:acp.unknown",
         },
         {
           ...task(

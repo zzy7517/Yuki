@@ -9,7 +9,7 @@ import { delimiter, isAbsolute, join } from "node:path";
 import { utcInstantFromDate, type AccountUsageWindow } from "@botiverse/oar";
 import {
   SUBSCRIPTION_SOURCES,
-  subscriptionBrand,
+  providerBrand,
   usedRatioFromPercent,
   type NativeSubscriptionSource,
   type SubscriptionSource,
@@ -288,7 +288,7 @@ function projectCards(
         };
       } else {
         const name = providerLabel(provider);
-        const brandId = subscriptionBrand(provider, q.icon);
+        const brandId = providerBrand(provider, q.icon);
         (result.accounts ??= []).push({
           ...(brandId !== undefined && { brandId }),
           cardId: id,
