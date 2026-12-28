@@ -2,6 +2,8 @@
 
 任务聊天从[第四十二步](#六任务聊天后续工作)开始。其他问题见[代码坏味道清单](docs/code-smells.md)和[TLA-ts 验证清单](docs/tla-ts-findings.md)。
 
+[Blood 本地 MCP 转发器试点](docs/blood-mcp-plan.md)列出了接入范围、开发顺序、验收用例和回退办法。先核对哪些会话会启动这条命令。
+
 ## 一、待验证
 
 ### 1. 真机验证 CLI 闲置后的回复
