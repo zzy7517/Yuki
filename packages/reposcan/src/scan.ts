@@ -39,7 +39,8 @@
  */
 import type { NestedRepository, NestedScan } from "@yuki/client-contracts";
 import { readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { nativeScan } from "./native-scan";
+import { basename, join } from "node:path";
 import { markerRoot, markedRepository } from "./markers";
 
 /**
@@ -118,6 +119,28 @@ export async function scanNested(
 ): Promise<NestedScan> {
   if ((await markerRoot(path)) !== null) {
     return { itself: true, repositories: [], truncated: false };
+  }
+  if (os === process.platform) {
+    const result = await nativeScan({
+      root: path,
+      skip: [...SKIPPED_PROJECT_DIRS],
+      limit: MAX_REPOSITORIES,
+      depth: MAX_DEPTH,
+      budget: 0,
+      discover: true,
+      confined: true,
+      search: false,
+    });
+    if (result) {
+      return {
+        itself: false,
+        repositories: result.paths.map((rel) => ({
+          path: join(path, rel),
+          name: basename(rel),
+        })),
+        truncated: result.truncated,
+      };
+    }
   }
   const repositories: NestedRepository[] = [];
   let truncated = false;

@@ -176,6 +176,10 @@ SSH 重连从保留的记录重建待处理输入，任务状态观察也读取�
 
 [迁移 0052](../../apps/host/src/migrations/0052-native-children.sql) 在 `session_native_child` 中按父会话持久化有界的子智能体元信息与脱敏、截断后的公开步骤快照（单会话最多 24 个子智能体、单子智能体最多 200 步及 128 KiB 上限、单步输出上限 4000 字符），随任务或会话删除级联清理；不下发未脱敏原始帧。单步文本/工具输入输出裁剪只记在对应步骤上（如 `step.outputTruncated`、`step.truncated`，工具卡片内显示局部「预览已截断」），不触发子智能体全局 `size_limit` 警告横幅；仅当触及 200 步或 128 KiB 总保留预算时才记为 `step_limit` / `size_limit`。`sessions.<id>.nativeChildren` 仅广播轻量摘要（进程空闲释放、`letGoTask` 或重启后回退读 SQLite 摘要列，不重建已清理的 worktree）。按需明细通过 `sessions.nativeChildDetail` 校验 `session`、`childKey` 及可选的 `taskId`/`conversationId` 归属，返回历史快照、`seq` 游标与动态只读流目标（经现有 `Wire` `FramePacer` 按 `meta`/`committed`/`tail` 分节合批推送，页签关闭即退订）。SSH 与本机 `SessionBroker` 重连经 `rejoinBackground`、分段 WAL/Ring 与 `nativeWorkPrefix` 恢复并发子智能体，早期记录淘汰时显式标出 `prefix_evicted`，收到 `session.gap` 时显式标出 `session_gap` 并通过 `Mirror.resync` 降级重对齐继续流式接收。
 
+## 本机 MCP 按行转发
+
+[启用原生程序](../../native/README.md)时，[本机直连](../../apps/host/src/sessions/tool-servers.ts)和[本机 Broker](../../apps/remote/src/daemon/session-options.ts) 中需要隐藏凭据的本地服务可通过 [yuki-mcp](../../native/mcp/main.blood) 在 stdio 和私有 Unix socket 之间转发 JSON-RPC。[主机桥接层](../../packages/mcp-bridge/src/local-bridge.ts)继续管理凭据、上游 HTTP、SSE 和错误响应。原生程序不可用时，启动配置沿用 Node。已发出的调用不因转发器退出而重试。Broker 传送主机工具的二进制帧代理和 SSH 转发保持原有路径。验证见[本地桥接测试](../../apps/host/test/local-mcp-bridge.test.ts)。
+
 ## 本机独立 SessionBroker 与重启无缝接回
 
 本机默认通过 [LocalDaemon](../../apps/host/src/local-daemon/index.ts) 按需拉起脱离宿主进程的 [SessionBroker](../../apps/host/src/local-daemon/broker-main.ts)（复用 `@yuki/remote/daemon`、`build: "host"` 保留含 `pi` 在内的全部本机运行时，直连本机 Unix Socket / Windows Named Pipe，MCP 桥走零依赖 [local-mcp-shim.mjs](../../apps/host/src/local-daemon/local-mcp-shim.mjs)）。本机 `pi` 运行时在 [offer.ts](../../packages/runtimes/src/offer.ts) 中默认以 OAR 的 `createPiRuntime({ execution: "subprocess" })` 独立子进程模式运行（可通过 `YUKI_PI_IN_PROCESS=1` 回退），防止单条 `pi` 会话异常或内存泄漏拖垮共享的 `SessionBroker` 进程。

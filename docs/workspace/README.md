@@ -45,6 +45,8 @@
 
 [主机](../../apps/host/src/tasks/task-workspace.ts)按任务或聊天绑定解析目录。`taskWorkspace.search` 通过已有的 [workspaceFile](../../packages/reposcan/src/workspace-file.ts) 在检出所在机器上只读搜索，沿用文件树的目录排除规则、5000 个文件上限和编辑器预览限制。跳过符号链接和二进制文件。每次最多返回 100 行。普通文件列表仅在达到扫描上限后标记截断。搜索还会在遇到无法读取的目录或文件时提示结果不完整，并继续查找其他文件。主机未声明搜索和文件读取能力时保留路径筛选，旧 SSH 程序只回复目录探测时提示更新。
 
+[启用原生程序](../../native/README.md)后，[项目文件遍历](../../packages/reposcan/src/project-files.ts)和[嵌套仓库发现](../../packages/reposcan/src/scan.ts)可将只读扫描交给 [yuki-reposcan](../../native/reposcan/main.blood)。工作区仍跳过符号链接，普通项目列表按目标类型处理链接。遇到无法保持 Node 排序的名称、异常结果或进程超时，丢弃本次结果并完整重走原路径。文件正文搜索与读写权限检查不变。见[对照测试](../../packages/reposcan/test/native-scan.test.ts)。
+
 用 `pnpm test:client test/workspace-navigation.test.tsx test/workspace-shortcuts.test.tsx --offline` 验证[搜索、连续跳转与回退](../../apps/client/test/workspace-navigation.test.tsx)和[快捷键设置](../../apps/client/test/workspace-shortcuts.test.tsx)。默认测试引擎只派发已绑定的命令。要验证录入框接收原始按键，在有 GTK 和 Xvfb 的 Linux 环境运行 `pnpm test:client test/workspace-shortcuts.test.tsx --target linux --headless --offline`。用 `pnpm exec vitest run apps/host/test/workspace-edit.test.ts apps/host/test/ssh-remote.test.ts -t "searches only|compares a remote project"` 检查本机和 SSH。
 
 ## 查看图片

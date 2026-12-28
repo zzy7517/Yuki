@@ -310,6 +310,9 @@ importers:
       '@yuki/mcp-bridge':
         specifier: '*'
         version: link:../../packages/mcp-bridge
+      '@yuki/native':
+        specifier: '*'
+        version: link:../../packages/native
       '@yuki/places':
         specifier: '*'
         version: link:../../packages/places
@@ -399,6 +402,9 @@ importers:
       '@yuki/mcp-bridge':
         specifier: '*'
         version: link:../../packages/mcp-bridge
+      '@yuki/native':
+        specifier: '*'
+        version: link:../../packages/native
       '@yuki/places':
         specifier: '*'
         version: link:../../packages/places
@@ -567,6 +573,8 @@ importers:
         specifier: '*'
         version: link:../json
 
+  packages/native: {}
+
   packages/places:
     dependencies:
       '@simple-git/argv-parser':
@@ -642,6 +650,9 @@ importers:
       '@yuki/json':
         specifier: '*'
         version: link:../json
+      '@yuki/native':
+        specifier: '*'
+        version: link:../native
     devDependencies:
       '@types/node':
         specifier: 22.19.19

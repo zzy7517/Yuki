@@ -23,6 +23,7 @@
   },
   "dependencies": {
     "@yuki/client-contracts": "*",
+    "@yuki/native": "*",
     "@yuki/json": "*"
   },
   "devDependencies": {

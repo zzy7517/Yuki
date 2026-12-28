@@ -21,6 +21,7 @@
     "@yuki/client-contracts": "*",
     "@yuki/client-wire-proto": "*",
     "@yuki/host-core": "*",
+    "@yuki/native": "*",
     "@yuki/json": "*",
     "@yuki/machine-library": "*",
     "@yuki/mcp-bridge": "*",
