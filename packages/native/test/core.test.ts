@@ -19,6 +19,35 @@ import {
   readLines,
 } from "../src/runtime.mjs";
 
+it("keeps line delivery and usage counters valid across nested memory growth", () => {
+  const totals = new Float64Array(23);
+  const tokens = { input: 1, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const row = {
+    ...tokens,
+    total: 1,
+    reasoning: null,
+    source: "live",
+    status: "ok",
+    parent: null,
+    cacheReported: false,
+  };
+  const price = { ...quoteUsage(tokens, tokens), providerCost: 0 };
+  addUsage(totals, row, price);
+  const lines = Array.from({ length: 129 }, (_, i) => String(i));
+  const seen: string[] = [];
+  readLines(Buffer.from(lines.join("\n")), new Uint32Array(4), 10, (line) => {
+    if (seen.length === 0) {
+      gitStatus(`?? ${"雪".repeat(150_000)}\0`);
+      addUsage(totals, { ...row, status: "error" }, price);
+    }
+    seen.push(line.toString());
+  });
+  expect(seen).toEqual(lines);
+  expect(totals[0]).toBe(2);
+  expect(totals[1]).toBe(1);
+  expect(totals[18]).toBe(2);
+});
+
 it("keeps PNG ranges valid when the checksum callback grows Wasm memory", () => {
   const png = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP8z8DAwMAAAAYIAQHLR3Z1AAAAAElFTkSuQmCC",
