@@ -1,0 +1,225 @@
+namespace yuki
+
+// Offsets are UTF-16 units throughout Git and diff. Every slice remains
+// relative to the original JS string, including paths containing tabs or LF.
+pub fn until_unit(s: [u16], start: u64, stop: u16) -> u64 {
+    let i = start
+    while i < s.len() && s[i] != stop { i += 1 }
+    i
+}
+
+pub fn ascii_at(s: [u16], at: u64, word: [u8]) -> bool {
+    if at + word.len() > s.len() { return false }
+    for j in 0..word.len() {
+        if s[at+j] != word[j].to_u16() { return false }
+    }
+    true
+}
+
+pub fn decimal(s: [u16], start: u64, end: u64) -> f64 {
+    let n = 0.0
+    for i in start..end {
+        if s[i] < 48 || s[i] > 57 { return -2.0 }
+        n = n * 10.0 + (s[i]-48).to_f64()
+    }
+    n
+}
+
+priv fn field(s: [u16], start: u64, end: u64) -> f64 {
+    if end == start+1 && s[start] == 45 { return -1.0 }
+    decimal(s, start, end)
+}
+
+// Kinds: modified, added, deleted, renamed, untracked, conflicted.
+priv fn kind(index: u16, tree: u16) -> u32 {
+    if index == 63 { return 4 }
+    if index == 85 || tree == 85 || (index == tree && (index == 65 || index == 68)) { return 5 }
+    let c = if index == 32 { tree } else { index }
+    if c == 65 || c == 67 { return 1 }
+    if c == 68 { return 2 }
+    if c == 82 { return 3 }
+    0
+}
+
+priv fn skip_empty(s: [u16], start: u64) -> u64 {
+    let i = start
+    while i < s.len() && s[i] == 0 { i += 1 }
+    i
+}
+
+// State: record cursor, numstat cursor, path start/end, source start/end,
+// kind, staged, unstaged, numstat delimiter. Result 2 is a branch name.
+@export("yuki_status")
+pub fn status(s: [u16], mut r: [u32]) -> u32 {
+    let i = skip_empty(s, r[0].to_u64())
+    while i < s.len() {
+        let end = until_unit(s,i,0)
+        let first = r[0] == 0
+        r[0] = (end+1).to_u32()
+        if first && ascii_at(s,i,b"## ") {
+            let name = i+3
+            if ascii_at(s,name,b"No commits yet on ") {
+                r[2] = (name+18).to_u32()
+                r[3] = end.to_u32()
+                return 2
+            }
+            if !ascii_at(s,name,b"HEAD ") && !(end == name+4 && ascii_at(s,name,b"HEAD")) {
+                let j = name
+                while j < end && s[j] != 32 && !ascii_at(s,j,b"...") { j += 1 }
+                r[2] = name.to_u32()
+                r[3] = j.to_u32()
+                return 2
+            }
+        } else if end > i+3 {
+            let a = s[i]
+            let b = s[i+1]
+            r[2] = (i+3).to_u32()
+            r[3] = end.to_u32()
+            r[4] = 0
+            if a == 82 || a == 67 {
+                let src = skip_empty(s,end+1)
+                if src < s.len() {
+                    r[4] = src.to_u32()
+                    r[5] = until_unit(s,src,0).to_u32()
+                    r[0] = r[5]+1
+                }
+            }
+            r[6] = kind(a,b)
+            r[7] = if a != 32 && a != 63 { 1 } else { 0 }
+            r[8] = if b != 32 { r[7] } else { 0 }
+            return 1
+        }
+        i = skip_empty(s,end+1)
+    }
+    0
+}
+
+priv fn stat_fields(s: [u16], i: u64, end: u64, mut counts: [f64]) -> u64 {
+    let a = i
+    while a < end && s[a] != 9 { a += 1 }
+    let b = a+1
+    while b < end && s[b] != 9 { b += 1 }
+    counts[0] = field(s,i,a)
+    counts[1] = if a >= end { -2.0 } else { field(s,a+1,b) }
+    b+1
+}
+
+@export("yuki_numstat")
+pub fn numstat(s: [u16], mut r: [u32], mut counts: [f64]) -> u32 {
+    if r[0] == 0 { r[9] = if until_unit(s,0,0) < s.len() { 0 } else { 10 } }
+    while r[0].to_u64() < s.len() {
+        let i = r[0].to_u64()
+        let end = until_unit(s,i,r[9].to_u16())
+        r[0] = (end+1).to_u32()
+        let path = stat_fields(s,i,end,mut counts)
+        if path > end { continue }
+        r[2] = path.to_u32()
+        r[3] = end.to_u32()
+        return 1
+    }
+    0
+}
+
+// The raw records precede all counts. Advance the two cursors in lockstep;
+// renamed paths cost two extra NUL fields in the numstat stream.
+@export("yuki_raw")
+pub fn raw(s: [u16], mut r: [u32], mut counts: [f64], stats: u32) -> u32 {
+    let i = r[0].to_u64()
+    if i >= s.len() || s[i] != 58 { return 0 }
+    if i == 0 && stats != 0 {
+        let j = i
+        while j < s.len() && s[j] == 58 {
+            let end = until_unit(s,j,0)
+            let code = end
+            while code > j && s[code-1] != 32 { code -= 1 }
+            j = end+1
+            if code < end && s[code] == 82 { j = until_unit(s,j,0)+1 }
+            j = until_unit(s,j,0)+1
+        }
+        r[1] = j.to_u32()
+    }
+    let end = until_unit(s,i,0)
+    let code = end
+    while code > i && s[code-1] != 32 { code -= 1 }
+    let c = if code < end { s[code] } else { 0 }
+    let path = end+1
+    r[4] = 0
+    if c == 82 {
+        if path <= s.len() { r[4] = path.to_u32() }
+        r[5] = until_unit(s,path,0).to_u32()
+        path = r[5].to_u64()+1
+    }
+    r[2] = path.to_u32()
+    r[3] = until_unit(s,path,0).to_u32()
+    r[0] = r[3]+1
+    r[6] = if c == 65 || c == 68 || c == 82 { kind(c,32) } else { 0 }
+    if stats != 0 {
+        let j = r[1].to_u64()
+        let last = until_unit(s,j,0)
+        let _ = stat_fields(s,j,last,mut counts)
+        j = last+1
+        if r[4] != 0 { j = until_unit(s,until_unit(s,j,0)+1,0)+1 }
+        r[1] = j.to_u32()
+    }
+    1
+}
+
+// Streaming new file state: bytes, lines, last byte. Check the entire sample
+// before allowing an early line-limit exit. Empty input marks EOF.
+@export("yuki_file_lines")
+pub fn file_lines(b: [u8], mut state: [u32], size: f64, cap: u32, limit: u32) -> i32 {
+    let start = state[0].to_u64()
+    let i: u64 = 0
+    while i < b.len() && start+i < 8192 {
+        if b[i] == 0 { return -1 }
+        i += 1
+    }
+    for j in 0..b.len() {
+        if b[j] == 10 {
+            state[1] += 1
+            if state[1] == cap {
+                return if (start+j+1).to_f64() < size { 2 } else { 1 }
+            }
+        }
+    }
+    state[0] += b.len().to_u32()
+    if b.len() > 0 { state[2] = b[b.len()-1].to_u32() }
+    if b.len() > 0 && state[0] < limit { return 0 }
+    if state[0] > 0 && state[2] != 10 { state[1] += 1 }
+    if state[0].to_f64() < size { 2 } else { 1 }
+}
+
+test "git binary sample takes precedence over line limit" {
+    let state: Vec<u32> = [0,0,0]
+    assert file_lines(b"a\n\x00",mut state.slice_mut(0,3),3.0,1,10) == -1
+}
+
+// Binary files keep their -1 counts on the row, but contribute zero to totals.
+@export("yuki_totals")
+pub fn totals(mut pairs: [f64]) {
+    let i: u64 = 2
+    while i+1 < pairs.len() {
+        if !(pairs[i] <= 0.0) { pairs[0] += pairs[i] }
+        if !(pairs[i+1] <= 0.0) { pairs[1] += pairs[i+1] }
+        i += 2
+    }
+}
+
+// Working status uses --no-renames. Select the old path's deletions for
+// staged renames and request a local count only for newly added files.
+// Return 0 for tracked, 1 for fresh, 2 for renamed, 3 to stop the list.
+@export("yuki_working")
+pub fn working(change: u32, tracked: u32, index: u32, limit: u32) -> u32 {
+    if index >= limit { return 3 }
+    if change == 4 || (change == 1 && tracked == 0) { return 1 }
+    if change == 3 { return 2 }
+    0
+}
+
+test "only uncounted additions and untracked files need a probe" {
+    assert working(1,1,0,1) == 0
+    assert working(1,0,0,1) == 1
+    assert working(4,1,0,1) == 1
+    assert working(3,1,0,1) == 2
+    assert working(3,1,1,1) == 3
+}

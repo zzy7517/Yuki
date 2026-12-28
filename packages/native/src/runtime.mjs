@@ -142,3 +142,179 @@ export function eventPayloads(raw) {
     return payloads;
   });
 }
+
+// Git and diff return offsets into UTF-16 strings. The aligned prefix holds
+// parser cursors, spans and four doubles for Git counts or hunk coordinates.
+// The scanners do not allocate or grow memory.
+function scanText(text, use) {
+  return withBuffer(96 + text.length * 2, (api, ptr) => {
+    const state = new Uint32Array(api.memory.buffer, ptr, 16);
+    const values = new Float64Array(api.memory.buffer, ptr + 64, 4);
+    const input = Buffer.from(api.memory.buffer, ptr + 96, text.length * 2);
+    input.write(text, "utf16le");
+    state.fill(0);
+    values.fill(0);
+    return use(api, state, values, input, [
+      ptr + 96,
+      text.length,
+      ptr,
+      16,
+      ptr + 64,
+      4,
+    ]);
+  });
+}
+
+const kinds = [
+  "modified",
+  "added",
+  "deleted",
+  "renamed",
+  "untracked",
+  "conflicted",
+];
+function gitEntry(text, r) {
+  return {
+    path: text.slice(r[2], r[3]),
+    from: r[4] === 0 ? null : text.slice(r[4], r[5]),
+    change: kinds[r[6]],
+  };
+}
+
+export function gitStatus(text) {
+  return scanText(text, (api, r, _values, _input, args) => {
+    const entries = [];
+    let branch = null;
+    for (;;) {
+      const action = api.yuki_status(...args);
+      if (!action) {
+        return { branch, entries };
+      }
+      if (action === 2) {
+        branch = text.slice(r[2], r[3]).trim();
+      } else {
+        entries.push({
+          ...gitEntry(text, r),
+          staged: Boolean(r[7]),
+          ...(r[8] ? { unstaged: true } : {}),
+        });
+      }
+    }
+  });
+}
+
+function gitCounts(values) {
+  return {
+    plus: values[0] === -2 ? Number.NaN : values[0],
+    minus: values[1] === -2 ? Number.NaN : values[1],
+  };
+}
+
+export function gitNumstat(text) {
+  return scanText(text, (api, r, values, _input, args) => {
+    const counts = new Map();
+    while (api.yuki_numstat(...args)) {
+      counts.set(text.slice(r[2], r[3]), gitCounts(values));
+    }
+    return counts;
+  });
+}
+
+export function gitRaw(text, stats) {
+  return scanText(text, (api, r, values, _input, args) => {
+    const entries = [];
+    const byPath = new Map();
+    while (api.yuki_raw(...args, Number(stats))) {
+      const entry = gitEntry(text, r);
+      if (stats) {
+        entries.push({ ...entry, staged: false, ...gitCounts(values) });
+      } else {
+        byPath.set(entry.path, { change: entry.change, from: entry.from });
+      }
+    }
+    return stats ? entries : byPath;
+  });
+}
+
+export function gitTotals(changes) {
+  const size = 2 + changes.length * 2;
+  return withBuffer(size * 8, (api, ptr) => {
+    const pairs = new Float64Array(api.memory.buffer, ptr, size);
+    pairs[0] = 0;
+    pairs[1] = 0;
+    let at = 2;
+    for (const file of changes) {
+      pairs[at++] = file.plus;
+      pairs[at++] = file.minus;
+    }
+    api.yuki_totals(ptr, size);
+    return { plus: pairs[0], minus: pairs[1] };
+  });
+}
+
+export function gitFileLines(chunk, state, size, cap, limit) {
+  return withBuffer(chunk.length + 12, (api, ptr) => {
+    const view = new Uint32Array(api.memory.buffer, ptr, 3);
+    view.set(state);
+    new Uint8Array(api.memory.buffer, ptr + 12, chunk.length).set(chunk);
+    const action = api.yuki_file_lines(
+      ptr + 12,
+      chunk.length,
+      ptr,
+      3,
+      size,
+      cap,
+      limit,
+    );
+    state.set(view);
+    if (!action) {
+      return;
+    }
+    if (action < 0) {
+      return { plus: -1, minus: -1 };
+    }
+    return {
+      plus: view[1],
+      minus: 0,
+      ...(action === 2 ? { truncated: true } : {}),
+    };
+  });
+}
+
+export function gitWorking(entries, tracked, probes, limit, measured) {
+  const changes = [];
+  const paths = [];
+  let complete = true;
+  for (const entry of entries) {
+    const action = shared.yuki_working(
+      kinds.indexOf(entry.change),
+      Number(tracked.has(entry.path)),
+      measured ? changes.length : paths.length,
+      measured ? limit : probes,
+    );
+    if (action === 3) {
+      break;
+    }
+    if (!measured) {
+      if (action === 1) {
+        paths.push(entry.path);
+      }
+      continue;
+    }
+    const lines = (action === 1 ? measured : tracked).get(entry.path);
+    if (action === 1 && (!lines || lines.truncated)) {
+      complete = false;
+    }
+    const removed =
+      action === 2 && entry.from !== null ? tracked.get(entry.from) : lines;
+    changes.push({
+      ...entry,
+      plus: lines?.plus ?? 0,
+      minus: removed?.minus ?? 0,
+    });
+  }
+  const truncated = changes.length < entries.length;
+  return measured
+    ? { changes, complete: complete && !truncated, truncated }
+    : paths;
+}

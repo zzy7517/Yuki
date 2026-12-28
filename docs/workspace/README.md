@@ -235,3 +235,7 @@ Paseo 的终端（`packages/server/src/terminal/`）走的是另一条路线，�
 以下是工作区测试页的历史截图。平板和桌面示例中的旧主题已移除。
 
 [手机文件树（默认）](files-phone.png) · [平板并排差异](split-tablet.png) · [桌面编辑器](editor-desktop.png)
+
+### 检出机器上的 Git 状态
+
+[Blood](../../native/core/git.blood) 解析 Git 的 NUL 分隔记录。工作区按旧路径取删除行数、按新路径取增加行数。分支比较按顺序对齐 raw 和 numstat，改名占用两个路径字段。二进制文件保留 -1，汇总不加负数。[宿主](../../packages/reposcan/src/workspace-status.ts) 检查路径和文件类型并分块读取，Blood 检查前 8192 字节的 NUL，计数到 2000 行或 4 MiB，超出才标记不完整。见[边界测试](../../packages/reposcan/test/native-git.test.ts)和[真实仓库测试](../../packages/reposcan/test/workspace-summary.test.ts)。
