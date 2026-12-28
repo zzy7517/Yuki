@@ -1,17 +1,7 @@
-// The embedded module imports no syscalls. The same bytes are bundled into
-// the SSH daemon and loaded by the standalone JavaScript MCP entry.
-import { inflateRawSync } from "node:zlib";
 import { core } from "./core.gen.mjs";
+import { factory } from "./wasm.mjs";
 
-const compiled = new WebAssembly.Module(
-  inflateRawSync(Buffer.from(core, "base64")),
-);
-function instantiate() {
-  const api = new WebAssembly.Instance(compiled).exports;
-  const { __wasm_call_ctors: initialize } = api;
-  initialize?.();
-  return api;
-}
+const instantiate = factory(core);
 const shared = instantiate();
 
 // A large scan must not pin its peak linear memory for the process lifetime.
@@ -27,36 +17,6 @@ function withBuffer(length, use) {
   } finally {
     api.blood_free(ptr, length);
   }
-}
-
-// No callback or allocation in these two exports. A caller receives
-// copies, never a view of reusable Wasm memory.
-const headerPtr = shared.blood_alloc(32, 16) >>> 0;
-if (!headerPtr) {
-  throw new RangeError("Blood allocation failed");
-}
-export function frameHeader(type, id, ack, length) {
-  if (length > 2 ** 32 - 1) {
-    return;
-  }
-  const size = shared.yuki_frame_write(headerPtr, 13, type, id, ack, length);
-  if (!size) {
-    return;
-  }
-  return Buffer.from(new Uint8Array(shared.memory.buffer, headerPtr, size));
-}
-export function frameSize(bytes, offset, available, fields) {
-  const view = new Uint8Array(shared.memory.buffer, headerPtr, 13);
-  view.set(bytes.subarray(offset, offset + 13));
-  const size = shared.yuki_frame_read(
-    headerPtr,
-    13,
-    available,
-    headerPtr + 16,
-    4,
-  );
-  fields.set(new Uint32Array(shared.memory.buffer, headerPtr + 16, 4));
-  return size;
 }
 
 // Three cursor words and a bounded batch of (row,column) pairs. Copy only

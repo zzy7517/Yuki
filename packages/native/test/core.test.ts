@@ -7,52 +7,45 @@ import {
   cell,
   pathOrder,
   ptyStep,
-  frameHeader,
-  frameSize,
   gitStatus,
   searchLines,
 } from "../src/runtime.mjs";
 
-it("preserves a search cursor and frame bytes across nested Wasm allocations", () => {
-  const header = frameHeader(1, 7, 2, 3);
-  if (!header) {
-    throw new Error("Expected a frame header");
-  }
+it("preserves a search cursor across nested Wasm allocations", () => {
   const columns: number[] = [];
   searchLines(["x ".repeat(260)], "x", true, (_, column) => {
     if (column === 0) {
       // A nested scan can grow shared memory while results are being visited.
       const path = "雪".repeat(400_000);
       expect(gitStatus(`?? ${path}\0`).entries[0]?.path).toBe(path);
-      frameHeader(2, 8, 3, 4);
     }
     columns.push(column);
     return "skip";
   });
   expect(columns).toEqual(Array.from({ length: 260 }, (_, i) => 2 * i));
-  const fields = new Uint32Array(4);
-  expect(frameSize(header, 0, 16, fields)).toBe(16);
-  expect([...fields]).toEqual([1, 7, 2, 3]);
 });
 
-it("ships the module generated from the current Blood sources", () => {
-  const root = resolve(import.meta.dirname, "../../../native/core");
-  const hash = createHash("sha256");
-  for (const file of readdirSync(root)
-    .filter((n) => n.endsWith(".blood"))
-    .toSorted()) {
-    hash
-      .update(file)
-      .update("\0")
-      .update(readFileSync(join(root, file)))
-      .update("\0");
-  }
-  const generated = readFileSync(
-    join(import.meta.dirname, "../src/core.gen.mjs"),
-    "utf8",
-  );
-  expect(generated).toContain(hash.digest("hex"));
-});
+it.each(["core", "frame"])(
+  "ships %s built from the current Blood sources",
+  (name) => {
+    const root = resolve(import.meta.dirname, "../../../native", name);
+    const hash = createHash("sha256");
+    for (const file of readdirSync(root)
+      .filter((n) => n.endsWith(".blood"))
+      .toSorted()) {
+      hash
+        .update(file)
+        .update("\0")
+        .update(readFileSync(join(root, file)))
+        .update("\0");
+    }
+    const generated = readFileSync(
+      join(import.meta.dirname, `../src/${name}.gen.mjs`),
+      "utf8",
+    );
+    expect(generated).toContain(hash.digest("hex"));
+  },
+);
 
 it("orders non-BMP UTF-16 paths with the same prefix and case ties as JavaScript", () => {
   const names = [

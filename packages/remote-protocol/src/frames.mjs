@@ -1,5 +1,5 @@
 // Used by the TypeScript protocol and by the broker's standalone Node shim.
-import { frameHeader, frameSize } from "@yuki/native";
+import { frameBytes, frameSize } from "@yuki/native/frame";
 
 export const HEADER = 13;
 export const MAX_FRAME = 4 * 1024 * 1024;
@@ -8,11 +8,11 @@ export const FrameType = { Regular: 1, Handshake: 2, KeepAlive: 9 };
 
 export function encodeFrame(type, id, ack, payload) {
   const body = typeof payload === "string" ? Buffer.from(payload) : payload;
-  const header = frameHeader(type, id, ack, body.length);
-  if (!header) {
+  const bytes = frameBytes(type, id, ack, body);
+  if (!bytes) {
     throw new Error(`frame too large: ${body.length} > ${MAX_FRAME}`);
   }
-  return Buffer.concat([header, body]);
+  return bytes;
 }
 
 // Only the header crosses into Wasm. Grow geometrically on fragmented

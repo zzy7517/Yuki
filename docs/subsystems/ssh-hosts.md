@@ -6,7 +6,7 @@
 
 不在这一页里的：任务规则本身（[任务](tasks.md)）、会话如何折事件（[会话引擎](sessions.md)）。
 
-[帧协议](../../packages/remote-protocol/src/frames.mjs)由主机、守护程序、中继与本机 Broker 的 MCP 代理共用。[Blood](../../native/core/frame.blood) 读写 13 字节大端帧头，检查 4 MiB 正文上限和分包完整性。Node 保存正文并按批交付，只有已经缓存完整下一帧才暂停读取，半帧继续接收。见[边界测试](../../packages/remote-protocol/test/frames.test.ts)和[协议测试](../../apps/remote/test/protocol.test.ts)。
+[帧协议](../../packages/remote-protocol/src/frames.mjs)由主机、守护程序、中继与本机 Broker 的 MCP 代理共用。[Blood](../../native/frame/frame.blood) 读写 13 字节大端帧头，检查 4 MiB 正文上限和分包完整性。Node 保存正文并按批交付，只有已经缓存完整下一帧才暂停读取，半帧继续接收。见[边界测试](../../packages/remote-protocol/test/frames.test.ts)和[协议测试](../../apps/remote/test/protocol.test.ts)。
 
 ## 事实来源
 

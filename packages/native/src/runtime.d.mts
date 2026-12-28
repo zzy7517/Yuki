@@ -6,18 +6,6 @@ export function searchLines(
   symbols: boolean,
   visit: (row: number, column: number) => "accept" | "skip" | "stop",
 ): void;
-export function frameHeader(
-  type: number,
-  id: number,
-  ack: number,
-  length: number,
-): Buffer | undefined;
-export function frameSize(
-  bytes: Buffer,
-  offset: number,
-  available: number,
-  fields: Uint32Array,
-): number;
 export function readLines(
   chunk: Buffer,
   state: Uint32Array,

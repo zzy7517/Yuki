@@ -1,0 +1,8 @@
+Package {
+    name: "frame"
+    entry: "yuki.main"
+    toolchain: "0.0.25"
+    ffi: Ffi {
+        symbols: ["yuki_*"]
+    }
+}

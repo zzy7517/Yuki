@@ -1004,7 +1004,7 @@ describe("bundled yuki-remote.cjs browser integration", () => {
     ).toBe(true);
     // Bundle stays compact (well under 8 MiB, no Chromium binary bundled).
     expect(bundle.meta.bytes).toBeLessThan(8 * 1024 * 1024);
-    expect(bundle.meta.relay.bytes).toBeLessThan(64 * 1024);
+    expect(bundle.meta.relay.bytes).toBeLessThan(16 * 1024);
 
     const selftestRaw = execFileSync(
       process.execPath,

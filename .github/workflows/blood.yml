@@ -4,7 +4,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/blood.yml"
-      - "native/core/**"
+      - "native/**/*.blood"
       - "scripts/native.mjs"
       - "packages/client-contracts/test/task-workspace.test.ts"
       - "packages/native/**"
