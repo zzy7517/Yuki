@@ -15,9 +15,12 @@
  *
  *   node scripts/mac-computer-use.mjs --out <dir>          build the app bundle under <dir>, say where
  *   node scripts/mac-computer-use.mjs smoke --app <path>   start it, shake hands, stop it
+ *   node scripts/mac-computer-use.mjs probe --app <path> --out <dir>   use it on TextEdit, keep what it saw
  *
  * The first prints the path of the bundle it built: under a directory of its own making, so
- * that two builds do not write over each other. Give what it printed to the second.
+ * that two builds do not write over each other. Give what it printed to the other two. The
+ * probe is in mac-computer-use-probe.mjs; what is here is what the two share: the run
+ * directory, the helper's arguments and the connection.
  */
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -278,7 +281,7 @@ export function jsonLineReader(stream) {
 }
 
 /** The answer, or a rejection. The timer is cleared either way, so the process can exit. */
-async function within(promise, ms, message) {
+export async function within(promise, ms, message) {
   let timer = null;
   try {
     return await Promise.race([
@@ -316,10 +319,114 @@ export async function awaitHelperSocket(
   }
 }
 
+/** A request the helper refused, with its own code and words. */
+export class HelperRefusalError extends Error {
+  constructor(method, error) {
+    super(`${method}: ${error?.code} ${error?.message}`);
+    this.name = "HelperRefusalError";
+    this.code = error?.code;
+    this.helperMessage = error?.message;
+    this.hint = error?.hint;
+  }
+}
+
+/** The protocol number the helper answers `ready` and `handshake` with. */
+const PROTOCOL = 1;
+
 /**
- * Start the built helper the way the host does, authenticate, read its handshake and shut it
- * down. On a build machine without the two permissions the handshake still answers, with both
- * permissions reported false: that is what proves the app layer starts and speaks.
+ * A fresh directory for one run of the helper, with its token written to a file the helper
+ * reads. macOS limits a socket path to 104 bytes, so the directory is short and flat.
+ */
+export function newHelperRun() {
+  const dir = mkdtempSync(join(tmpdir(), "yuki-cu-"));
+  const token = randomBytes(16).toString("hex");
+  const tokenFile = join(dir, "t");
+  writeFileSync(tokenFile, token, { mode: 0o600 });
+  return { dir, token, tokenFile, socketPath: join(dir, "s.sock") };
+}
+
+/** What the helper is started with, for a run `newHelperRun` made. */
+export function helperArgs(made, { idleSeconds }) {
+  return [
+    "--socket",
+    made.socketPath,
+    "--token-file",
+    made.tokenFile,
+    "--data-dir",
+    made.dir,
+    "--idle-seconds",
+    String(idleSeconds),
+  ];
+}
+
+/**
+ * Connect to a helper that is listening, authenticate it and read its handshake.
+ *
+ * What comes back has `ask`: one request at a time on the connection, as the protocol has it,
+ * answering with the result or refusing with the helper's own code and words. A notification
+ * the helper pushes in between is kept in `notifications`, not mistaken for the answer.
+ */
+export async function connectHelper(
+  socketPath,
+  token,
+  { timeoutMs = 20_000 } = {},
+) {
+  const socket = createConnection(socketPath);
+  const connected = new Promise((_resolve, reject) => {
+    socket.once("connect", _resolve);
+    socket.once("error", reject);
+  });
+  try {
+    await connected;
+  } catch {
+    socket.destroy();
+    throw new Error("The Computer Use helper did not listen on its socket");
+  }
+  const read = jsonLineReader(socket);
+  const notifications = [];
+  let next = 1;
+  const readJson = async (what) =>
+    JSON.parse(await within(read(), timeoutMs, `no answer to ${what}`));
+  const ask = async (method, params = {}) => {
+    const id = String(next);
+    next += 1;
+    socket.write(`${JSON.stringify({ id, method, params })}\n`);
+    let reply = await readJson(method);
+    while (reply.type === "notification") {
+      notifications.push(reply);
+      reply = await readJson(method);
+    }
+    if (reply.id !== id) {
+      throw new Error(
+        `${method}: the helper answered another request: ${JSON.stringify(reply)}`,
+      );
+    }
+    if (reply.ok !== true) {
+      throw new HelperRefusalError(method, reply.error);
+    }
+    return reply.result;
+  };
+  socket.write(`${JSON.stringify({ type: "auth", token })}\n`);
+  const ready = await readJson("auth");
+  if (ready.type !== "ready" || ready.protocol !== PROTOCOL) {
+    socket.destroy();
+    throw new Error(
+      `The Computer Use helper refused the token: ${JSON.stringify(ready)}`,
+    );
+  }
+  const handshake = await ask("handshake");
+  if (handshake.platform !== "darwin" || handshake.protocol !== PROTOCOL) {
+    socket.destroy();
+    throw new Error(`Unexpected handshake: ${JSON.stringify(handshake)}`);
+  }
+  return { handshake, ask, notifications, end: () => socket.end() };
+}
+
+/**
+ * Start the built helper the way a test does (its executable directly), authenticate, read its
+ * handshake and shut it down. On a build machine without the two permissions the handshake
+ * still answers, with both permissions reported false: that is what proves the app layer starts
+ * and speaks. Starting it the way the host does, through `open`, is part of the probe.
  */
 export async function smokeComputerUseHelper(
   app,
@@ -328,24 +435,10 @@ export async function smokeComputerUseHelper(
   if (platform !== "darwin") {
     throw new Error("The Computer Use helper only runs on a Mac");
   }
-  const binary = computerUseBinary(app);
-  // macOS limits a socket path to 104 bytes, so the run directory stays short and flat.
-  const dir = mkdtempSync(join(tmpdir(), "yuki-cu-"));
-  const tokenFile = join(dir, "t");
-  const token = randomBytes(16).toString("hex");
-  writeFileSync(tokenFile, token, { mode: 0o600 });
+  const made = newHelperRun();
   const helper = spawn(
-    binary,
-    [
-      "--socket",
-      join(dir, "s.sock"),
-      "--token-file",
-      tokenFile,
-      "--data-dir",
-      dir,
-      "--idle-seconds",
-      "60",
-    ],
+    computerUseBinary(app),
+    helperArgs(made, { idleSeconds: 60 }),
     { stdio: ["ignore", "ignore", "pipe"] },
   );
   let stderr = "";
@@ -360,16 +453,16 @@ export async function smokeComputerUseHelper(
   const exited = new Promise((_resolve) => {
     helper.once("exit", _resolve);
   });
-  const fail = (message) => {
+  const said = (message) =>
+    `${message}${stderr ? `\nhelper stderr:\n${stderr}` : ""}`;
+  const cleanup = () => {
     helper.kill("SIGKILL");
-    rmSync(dir, { recursive: true, force: true });
-    throw new Error(`${message}${stderr ? `\nhelper stderr:\n${stderr}` : ""}`);
+    rmSync(made.dir, { recursive: true, force: true });
   };
   try {
-    const socketPath = join(dir, "s.sock");
     try {
       // The helper binds its socket a moment after it starts; connecting before that fails.
-      await awaitHelperSocket(socketPath, {
+      await awaitHelperSocket(made.socketPath, {
         timeoutMs,
         ended: () =>
           notStarted ??
@@ -378,60 +471,33 @@ export async function smokeComputerUseHelper(
             : `ended with code ${String(helper.exitCode)}`),
       });
     } catch (error) {
-      fail(error.message);
+      throw new Error(said(error.message), { cause: error });
     }
-    const socket = createConnection(socketPath);
-    const connected = new Promise((_resolve, reject) => {
-      socket.once("connect", _resolve);
-      socket.once("error", reject);
-    });
+    let connection = null;
+    let code = null;
     try {
-      await connected;
-    } catch {
-      fail("The Computer Use helper did not listen on its socket");
-    }
-    const read = jsonLineReader(socket);
-    const ask = async (message) => {
-      socket.write(`${JSON.stringify(message)}\n`);
-      const line = await within(
-        read(),
+      connection = await connectHelper(made.socketPath, made.token, {
         timeoutMs,
-        `no answer to ${message.method ?? message.type}`,
+      });
+      await connection.ask("shutdown");
+      connection.end();
+      code = await within(
+        exited,
+        timeoutMs,
+        "The Computer Use helper did not exit on shutdown",
       );
-      const reply = JSON.parse(line);
-      if (reply.ok === false) {
-        throw new Error(
-          `${message.method}: ${reply.error?.code} ${reply.error?.message}`,
-        );
-      }
-      return reply;
-    };
-    const auth = await ask({ type: "auth", token });
-    if (auth.type !== "ready" || auth.protocol !== 1) {
-      fail(
-        `The Computer Use helper refused the token: ${JSON.stringify(auth)}`,
-      );
+    } catch (error) {
+      throw new Error(said(error.message), { cause: error });
     }
-    const answered = await ask({ id: "1", method: "handshake", params: {} });
-    const handshake = answered.result;
-    if (handshake.platform !== "darwin" || handshake.protocol !== 1) {
-      fail(`Unexpected handshake: ${JSON.stringify(handshake)}`);
-    }
-    await ask({ id: "2", method: "shutdown", params: {} });
-    socket.end();
-    const code = await within(
-      exited,
-      timeoutMs,
-      "The Computer Use helper did not exit on shutdown",
-    );
     if (code !== 0) {
-      fail(`The Computer Use helper exited with ${code} on shutdown`);
+      throw new Error(
+        said(`The Computer Use helper exited with ${code} on shutdown`),
+      );
     }
-    rmSync(dir, { recursive: true, force: true });
-    return handshake;
+    rmSync(made.dir, { recursive: true, force: true });
+    return connection.handshake;
   } catch (error) {
-    helper.kill("SIGKILL");
-    rmSync(dir, { recursive: true, force: true });
+    cleanup();
     throw error;
   }
 }
@@ -450,7 +516,21 @@ async function main() {
     console.log(JSON.stringify(handshake));
     return;
   }
-  throw new Error("Usage: --out <dir> | smoke --app <path>");
+  if (command === "probe" && rest[0] === "--app" && rest[1]) {
+    const out = rest[2] === "--out" && rest[3] ? resolve(rest[3]) : undefined;
+    const { probeComputerUseHelper } = await import(
+      "./mac-computer-use-probe.mjs"
+    );
+    const report = await probeComputerUseHelper(resolve(rest[1]), { out });
+    console.log(JSON.stringify(report));
+    if (!report.ok) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+  throw new Error(
+    "Usage: --out <dir> | smoke --app <path> | probe --app <path> --out <dir>",
+  );
 }
 
 if (

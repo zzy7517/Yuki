@@ -18,6 +18,9 @@ Tests/Fixtures/wire-lines.json  协议的真实样本行：helper 写出来的�
 
 - 核心用 `swift test` 测，Linux 上也能跑，没有 Mac 的机器用 Docker（命令见 docs/development.md）。它不在 Commit gate 里：
   只有 Mac 的打包流程（`.github/workflows/mac-release.yml`）会跑它。`app/` 只能在 macOS 上编和跑。
+- **在真的 App 上走一遍**也在那个流程里：[探针](../../scripts/mac-computer-use-probe.mjs) 经 `open` 拉起编好的包，让它读 TextEdit
+  的窗口和截图、把文档写一遍再读回、按一个菜单项，截图和控件清单随构建上传。它证明不了两项权限是怎么提示的：构建机上
+  权限是现成的。
 - **协议两头各写了一遍**（这里的 Swift 和主机的 `apps/host/src/computer/protocol.ts`），而主机测试里的假 helper
   和这里的测试都只认各自那一头。`Tests/Fixtures/wire-lines.json` 是用这个包自己的编码器生成的一批真实行，
   两边的测试都读它：Swift 这边断言自己写出来的还是这些行、读得懂主机发的那些；主机那边断言自己发出去的就是
