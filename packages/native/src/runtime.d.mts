@@ -81,3 +81,32 @@ export function gitWorking(
   limit: number,
   measured: ReadonlyMap<string, GitCounts & { truncated?: true }>,
 ): { changes: (GitEntry & GitCounts)[]; complete: boolean; truncated: boolean };
+
+interface GitDiff
+  extends GitCounts,
+    Pick<GitEntry, "path" | "from" | "change"> {
+  binary: boolean;
+  truncated: boolean;
+  hunks: {
+    oldStart: number;
+    oldLines: number;
+    newStart: number;
+    newLines: number;
+    heading: string;
+    lines: { kind: "context" | "add" | "del"; text: string }[];
+  }[];
+}
+export function unifiedDiff(
+  path: string,
+  text: string,
+  patch: boolean,
+  chars: number,
+  lines: number,
+): GitDiff | undefined;
+export function diffSections(text: string): Map<string, string>;
+export function diffRemaining(
+  left: number,
+  item: unknown,
+  key?: string,
+): number;
+export function limitDiff(diff: GitDiff): GitDiff;

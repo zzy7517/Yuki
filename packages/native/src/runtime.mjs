@@ -318,3 +318,114 @@ export function gitWorking(entries, tracked, probes, limit, measured) {
     ? { changes, complete: complete && !truncated, truncated }
     : paths;
 }
+
+export function diffSections(text) {
+  return scanText(text, (api, r, _values, input, args) => {
+    const sections = new Map();
+    while (api.yuki_section(...args)) {
+      sections.set(
+        input.toString("utf16le", r[3] * 2, r[4] * 2),
+        text.slice(r[1], r[2]),
+      );
+    }
+    return sections;
+  });
+}
+
+const lineKinds = ["", "", "context", "add", "del"];
+export function unifiedDiff(path, text, patch, chars, lines) {
+  return scanText(text, (api, r, v, input, args) => {
+    r[1] = Number(patch);
+    r[11] = chars;
+    r[12] = lines;
+    const hunks = [];
+    let from = null;
+    for (;;) {
+      const action = api.yuki_diff(...args);
+      if (action === 0) {
+        break;
+      }
+      if (action === 5) {
+        const source = input.toString("utf16le", r[9] * 2, r[10] * 2);
+        if (source !== path) {
+          from = source;
+        }
+        continue;
+      }
+      const part = text.slice(r[9], r[10]);
+      if (action === 1) {
+        hunks.push({
+          oldStart: v[0],
+          oldLines: v[1],
+          newStart: v[2],
+          newLines: v[3],
+          heading: part,
+          lines: [],
+        });
+      } else {
+        hunks.at(-1).lines.push({ kind: lineKinds[action], text: part });
+      }
+    }
+    if (!r[1]) {
+      return;
+    }
+    return {
+      path,
+      from,
+      change: from === null ? kinds[r[4]] : "renamed",
+      binary: Boolean(r[3]),
+      truncated: Boolean(r[6]),
+      hunks,
+      plus: r[3] ? -1 : r[7],
+      minus: r[3] ? -1 : r[8],
+    };
+  });
+}
+
+function encodedBytes(value) {
+  return Buffer.byteLength(JSON.stringify(value));
+}
+
+export function diffRemaining(left, item, key) {
+  return shared.yuki_charge(
+    left,
+    key === undefined ? 0 : encodedBytes(key),
+    encodedBytes(item),
+  );
+}
+
+export function limitDiff(diff) {
+  const bytes = encodedBytes(diff);
+  if (shared.yuki_diff_room(bytes, 0) < 0) {
+    return diff;
+  }
+  const clipped = { ...diff, truncated: true, hunks: [], plus: 0, minus: 0 };
+  const state = new Uint32Array([
+    shared.yuki_diff_room(bytes, encodedBytes(clipped)),
+    0,
+    0,
+  ]);
+  const accept = (item, action) =>
+    transition(state, shared.yuki_clip, encodedBytes(item), action);
+  for (const hunk of diff.hunks) {
+    const next = { ...hunk, lines: [] };
+    if (!accept(next, 1)) {
+      break;
+    }
+    for (const line of hunk.lines) {
+      if (!accept(line, lineKinds.indexOf(line.kind))) {
+        break;
+      }
+      next.lines.push(line);
+    }
+    if (next.lines.length > 0) {
+      clipped.hunks.push(next);
+    }
+    if (next.lines.length < hunk.lines.length) {
+      break;
+    }
+  }
+  clipped.plus = state[1];
+  clipped.minus = state[2];
+  return clipped;
+}
