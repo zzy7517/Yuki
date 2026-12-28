@@ -325,6 +325,31 @@ it.each(["pause", "switch branches"])(
   },
 );
 
+it.each(["run_failed", "run_interrupted"] as const)(
+  "keeps queued messages out of a delivery recovered as %s before the reply starts",
+  async (kind) => {
+    const { world, taskId, conversationId, detail } = await requestDelivery();
+    const run = detail()?.runs[1];
+    assert.isDefined(run);
+    await world.sendTask(taskId, { text: "Next turn", mode: "queue" });
+    // Recovery has no live turn to supply the last consumed input sequence.
+    world.host.product.tasks.board.runEvent(taskId, {
+      kind,
+      runId: run.id,
+      body: "Connection lost",
+    });
+    const { messages } = await world.call<HistoryResult>(
+      "conversations",
+      "history",
+      { conversationId },
+    );
+    const reply = messages.at(-1);
+    assert.isDefined(reply);
+    expect(reply.replyToId).toBe(run.id);
+    expect(taskMessageMeta(reply.data).inputIds).toEqual([]);
+  },
+);
+
 it("does not retry a failed PR request as an earlier user prompt", async () => {
   const { world, detail, inputs, proceed } = await requestDelivery(() => {
     throw new Error("The model is unavailable.");

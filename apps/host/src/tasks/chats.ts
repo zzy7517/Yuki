@@ -509,15 +509,16 @@ export class TaskChats {
       typeof event.data?.throughSeq === "number"
         ? event.data.throughSeq
         : undefined;
-    const pendingInputIds = last
-      ? []
-      : this.engine.queue
-          .inputs(id, null, throughSeq)
-          .flatMap((row) =>
-            row.message_id !== null && row.message_id !== ""
-              ? [row.message_id]
-              : [],
-          );
+    const pendingInputIds =
+      last || isDeliveryRun(event.runId)
+        ? []
+        : this.engine.queue
+            .inputs(id, null, throughSeq)
+            .flatMap((row) =>
+              row.message_id !== null && row.message_id !== ""
+                ? [row.message_id]
+                : [],
+            );
     const lastInputIds = last ? taskMessageMeta(last.data).inputIds : [];
     const inputIds = lastInputIds.length > 0 ? lastInputIds : pendingInputIds;
     const request = this.#request(id, event.runId, last, pendingInputIds);

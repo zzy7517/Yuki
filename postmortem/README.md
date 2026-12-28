@@ -165,3 +165,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 112  | 2026-12-28 | [勾选较多 PR 时客户端先于主机结束等待](112-linked-pr-read-timeout.md)                                                                | PR #436           |
 | 113  | 2026-12-28 | [切换主机后关联 PR 审阅无法重试](113-linked-review-host-switch.md)                                                                   | PR #436           |
 | 114  | 2026-12-28 | [点「创建 PR」后，聊天里只看到执行者的回复](114-missing-pr-delivery-message.md)                                                      | PR #436           |
+| 115  | 2026-12-28 | [交付中断后，下一条用户消息被记成了本轮输入](115-delivery-recovery-queued-message.md)                                                | PR #436           |

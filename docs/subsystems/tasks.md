@@ -119,7 +119,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [跟进规则](../../apps/host/src/tasks/delivery-policy.ts)以执行机和 GitHub 回执为准。首次确认时直接判断下一步，此后复用[任务维护](../../apps/host/src/tasks/maintenance.ts)每 30 秒的时钟，只查询仍在跟进的工作树，重启后继续检查。执行中等该轮结束，读取失败稍后再查。新用户轮次、源提交意外变化、工作区变脏、目标变更、运行失败或修复没有产生新提交时暂停。自动修复优先处理冲突，再看 CI，每类最多三次。等待 CI 时不启动模型。完整检查明确成功后，主机沿用当前执行队列通知执行者，同一轮授权中同一个源提交只通知一次。若此时可按授权处理冲突或合并，主机在同一条指令里附上检查结果。仅收到通过通知时，执行者只在任务对话里汇报。合并要求显式授权、GitHub 明确批准、完整成功的检查和可合并状态，排除合并队列与已安排的自动合并。执行者必须重查条件并锁定源提交，合并请求只发一次。
 
-每次交付入队时，主机在保存授权和运行的同一事务里写入一条 `pr_delivery` 系统消息。它只包含[操作和目标](../../apps/host/src/tasks/delivery-policy.ts)，不包含检出路径、授权令牌或给执行者的完整指令。[任务聊天](../../apps/host/src/tasks/chats.ts)按运行编号关联回复和中断结果。消息不进入用户输入队列，重复提交、拒绝请求和等待检查都不会增加消息。见[复盘 114](../../postmortem/114-missing-pr-delivery-message.md)。
+每次交付入队时，主机在保存授权和运行的同一事务里写入一条 `pr_delivery` 系统消息。它只包含[操作和目标](../../apps/host/src/tasks/delivery-policy.ts)，不包含检出路径、授权令牌或给执行者的完整指令。[任务聊天](../../apps/host/src/tasks/chats.ts)按运行编号关联回复和中断结果。交付不消费用户排队的消息，[恢复失败或中断的轮次](../../postmortem/115-delivery-recovery-queued-message.md)时也不会把后续消息记为本轮输入。重复提交、拒绝请求和等待检查都不会增加消息。见[复盘 114](../../postmortem/114-missing-pr-delivery-message.md)。
 
 验证见[交付状态与恢复](../../apps/host/test/task-delivery.test.ts)和[临时工作树上的执行轮次](../../apps/host/test/delivery-run.test.ts)。
 
