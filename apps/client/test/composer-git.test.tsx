@@ -148,6 +148,26 @@ test("task review places findings under the cited line and sends nothing when ch
   expect(requests(app)).not.toContain("conversations.send");
 });
 
+test("the changes header offers only an explicit send for checked findings", async () => {
+  const app = await openAt("git-review-findings");
+  await app.waitFor(review);
+  await app.press(review);
+  const check = "id:review-finding-card-check-user >> label:Include in fix";
+  const send = "id:center-changes-header >> label:Send 1 selected to worker";
+  await app.waitFor(check);
+  expect(app.shows("id:center-changes-header >> label:Finishing touches")).toBe(
+    false,
+  );
+  expect(app.shows(send)).toBe(false);
+  await app.press(check);
+  await app.waitFor(send);
+  expect(requests(app)).not.toContain("conversations.send");
+  await app.press(send);
+  await app.waitUntil(() => !app.shows(send));
+  expect(requests(app).split("conversations.send").length).toBe(2);
+  expect(requests(app)).toContain("codeReview.setFindingStatus");
+});
+
 test("task review uses the exact committed comparison on a clean checkout", async () => {
   const app = await openAt("git-review-committed");
   await app.waitFor(review);

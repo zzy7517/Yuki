@@ -35,12 +35,6 @@ export function isCodeReviewEnabled(host: ClientHost): boolean {
   return isPluginActionActive(host, CODE_REVIEW_ACTION_ID);
 }
 
-export type FinishingTouchKind =
-  | "fix_selected"
-  | "add_tests"
-  | "sync_conflicts"
-  | "simplify";
-
 /** Shared checked finding keys (`${hostId}\0${findingId}`) isolated per host. */
 const selectedKeys = signal<ReadonlySet<string>>(new Set());
 
@@ -442,80 +436,6 @@ export async function sendSelectedReviewFindings(
         count: input.findings.length,
         name: access.executorName,
       }),
-    });
-    return true;
-  } catch (error) {
-    showToast({
-      title: uiText("pluginActionFailed"),
-      body: annotationSendErrorText(error, host.names),
-      tone: "red",
-    });
-    return false;
-  }
-}
-
-/**
- * Send a controlled Finishing Touches prompt to the task Worker via `conversations.send`.
- * Never mutates files or merges branches directly.
- */
-export async function sendFinishingTouch(
-  host: ClientHost,
-  input: {
-    taskId: string;
-    target: WorkspaceTarget;
-    kind: FinishingTouchKind;
-    report?: CodeReviewReport | undefined;
-  },
-): Promise<boolean> {
-  if (input.kind === "fix_selected") {
-    const dirId = directoryIdOfTarget(input.target);
-    const report =
-      input.report ?? cachedReviewReport(host, input.taskId, dirId);
-    if (!report) {
-      return false;
-    }
-    const findings = report.findings.filter(
-      (f) => f.status === "open" && isReviewFindingSelected(host, f.id),
-    );
-    return sendSelectedReviewFindings(host, {
-      taskId: input.taskId,
-      target: input.target,
-      report,
-      findings,
-    });
-  }
-
-  const access = resolveReviewTaskAccess(host, input.taskId);
-  if (!access.writable) {
-    showToast({
-      title: annotationBlockedText(access.reason),
-      tone: "warning",
-    });
-    return false;
-  }
-
-  const promptByKind: Record<
-    Exclude<FinishingTouchKind, "fix_selected">,
-    string
-  > = {
-    add_tests:
-      "Please add or update deterministic unit tests covering the behavioral changes in this task's diff, verify they fail if the fix is reverted, and run the relevant test suite.",
-    sync_conflicts:
-      "Please check the comparison base branch, safely sync/rebase this task branch if behind, resolve any merge conflicts cleanly without dropping intentional changes, and re-verify tests.",
-    simplify:
-      "Please review your diff against the repository's AGENTS.md, docs/code-standards.md, and LESSONS.md, simplify unnecessary complexity, remove dead code/debug logs, and ensure checks pass.",
-  };
-
-  try {
-    await host.call<ConversationResults["send"]>("conversations", "send", {
-      conversationId: access.conversationId,
-      expectedAgentId: access.executorId,
-      clientId: crypto.randomUUID(),
-      text: promptByKind[input.kind],
-      mode: access.workerBusy ? "queue" : "steer",
-    });
-    showToast({
-      title: uiText("finishingSentToast", { name: access.executorName }),
     });
     return true;
   } catch (error) {

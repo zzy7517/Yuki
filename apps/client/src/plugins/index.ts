@@ -8,11 +8,8 @@ export {
   isReviewFindingSelected,
   loadTaskReviewReport,
   resolveReviewTaskAccess,
-  sendFinishingTouch,
-  sendSelectedReviewFindings,
   taskIdOfTarget,
   toggleReviewFindingSelected,
-  type FinishingTouchKind,
 } from "./code-review";
 export {
   diffInlineTokens,
@@ -31,7 +28,10 @@ export {
   OpenUiView,
   sanitizeWorkspacePath,
 } from "./generative-ui/openui-renderer";
-export { ReviewFindingCard } from "./review-finding-card";
+export {
+  ReviewFindingCard,
+  SendReviewFindingsButton,
+} from "./review-finding-card";
 export {
   PluginActionSlot,
   PluginReportModal,

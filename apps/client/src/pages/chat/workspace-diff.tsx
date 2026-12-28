@@ -30,7 +30,7 @@ import {
   isReviewFindingSelected,
   loadTaskReviewReport,
   rememberReviewReport,
-  sendSelectedReviewFindings,
+  SendReviewFindingsButton,
   taskIdOfTarget,
   toggleReviewFindingSelected,
 } from "../../plugins";
@@ -386,7 +386,6 @@ export function WorkspaceDiff(props: {
     directoryIdOfTarget(props.reviewTarget);
   const reviewEnabled = (): boolean =>
     reviewTaskId() !== undefined && isCodeReviewEnabled(host);
-  const sendingSelected = signal(false);
 
   effect(() => {
     const taskId = reviewTaskId();
@@ -436,31 +435,6 @@ export function WorkspaceDiff(props: {
       (f) => f.status === "open" && isReviewFindingSelected(host, f.id),
     ),
   );
-  async function sendCheckedToWorker(): Promise<void> {
-    const taskId = reviewTaskId();
-    const report = fileReviewReport();
-    const target = props.reviewTarget;
-    if (
-      taskId === undefined ||
-      taskId === "" ||
-      !report ||
-      !target ||
-      sendingSelected()
-    ) {
-      return;
-    }
-    sendingSelected.set(true);
-    try {
-      await sendSelectedReviewFindings(host, {
-        taskId,
-        target,
-        report,
-        findings: checkedFileFindings(),
-      });
-    } finally {
-      sendingSelected.set(false);
-    }
-  }
   const width = signal(0);
   const wide = (): boolean => width() >= splitAt;
   const mode = (): "normal" | "wrap" | "split" =>
@@ -741,15 +715,10 @@ export function WorkspaceDiff(props: {
                 count: checkedFileFindings().length,
               })}
             </Label>
-            <Button
-              label={uiText("reviewSendSelected", {
-                count: checkedFileFindings().length,
-              })}
-              icon="arrowUp"
-              tone="primary"
-              size={control.sm}
-              busy={sendingSelected()}
-              onPress={() => void sendCheckedToWorker()}
+            <SendReviewFindingsButton
+              target={props.reviewTarget}
+              report={fileReviewReport()}
+              findings={checkedFileFindings()}
             />
           </View>
         </If>
