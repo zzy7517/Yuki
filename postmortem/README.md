@@ -160,3 +160,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 107  | 2026-12-28 | [无项目的历史任务导致客户端收不到项目列表](107-project-list-null-task.md)                                                            | PR #426           |
 | 108  | 2026-12-28 | [主机启动失败后残留部分项目 Git 操作](108-project-registration-rollback.md)                                                          | PR #426           |
 | 109  | 2026-12-28 | [LayerFS 幽灵槽与孤儿重复槽占满 16/16 槽位导致新建工作区失败，且 UI 漏算并因单个 Busy 槽放弃腾槽](109-layerfs-ghost-orphan-slots.md) | #491              |
+| 110  | 2026-12-28 | [手机「更多」页的未读提示挡住设置入口](110-unread-covered-phone-settings.md)                                                         | PR #438           |

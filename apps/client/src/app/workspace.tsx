@@ -1366,10 +1366,12 @@ export function Workspace(props: {
     !settings() &&
     !mobileOpen() &&
     hasProjectChats(host);
-  // Task controls and the first list heading both sit directly below the title.
+  // Reserve a row where the first control sits directly below the title.
   const taskStatus = (): boolean => page() === "tasks" && !settings();
+  const moreStatus = (): boolean => phone() && page() === "more" && !settings();
   const inlineStatus = (): boolean =>
     taskStatus() ||
+    moreStatus() ||
     listStatus() ||
     (phone() && viewingChat() && Boolean(pendingPage() || conversation()));
   const chat = (): JSX.Element => (
@@ -1727,6 +1729,7 @@ export function Workspace(props: {
                     <If when={page() === "more"}>
                       <More
                         layout={props.layout}
+                        phoneStatus={moreStatus() ? status : undefined}
                         onSettings={() => {
                           showSettings();
                         }}
