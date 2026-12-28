@@ -1,0 +1,39 @@
+namespace yuki
+
+// Window dimensions are integral cells. Do not truncate untrusted JS numbers.
+@export("yuki_cell")
+pub fn cell(value: f64, low: u32, high: u32) -> u32 {
+    if !(value >= low.to_f64() && value <= high.to_f64()) { return 0 }
+    let n = value.to_u32()
+    if n.to_f64() == value { n } else { 0 }
+}
+
+// State [closing, exited, cols, rows]. Events: input, resize, close, exit.
+// An exit after close must still be delivered once, including signal status.
+@export("yuki_pty")
+pub fn pty(mut state: [u32], event: u32, a: u32, b: u32) -> i32 {
+    if state[1] != 0 { return -1 }
+    if event == 3 {
+        state[1] = 1
+        return if b == 0 { a.to_i32() } else { 128 + b.to_i32() }
+    }
+    if state[0] != 0 { return -1 }
+    if event == 2 { state[0] = 1; return 0 }
+    if event == 1 {
+        if a == 0 || b == 0 || a > 65535 || b > 65535 { return -1 }
+        if state[2] == a && state[3] == b { return -1 }
+        state[2] = a
+        state[3] = b
+    }
+    0
+}
+
+test "close is idempotent and signal exit delivered once" {
+    let state: Vec<u32> = [0,0,80,24]
+    assert pty(mut state.slice_mut(0,4), 1, 80, 24) == -1
+    assert pty(mut state.slice_mut(0,4), 1, 81, 24) == 0
+    assert pty(mut state.slice_mut(0,4), 2, 0, 0) == 0
+    assert pty(mut state.slice_mut(0,4), 0, 0, 0) == -1
+    assert pty(mut state.slice_mut(0,4), 3, 0, 15) == 143
+    assert pty(mut state.slice_mut(0,4), 3, 0, 0) == -1
+}

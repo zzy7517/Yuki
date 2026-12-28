@@ -5,6 +5,7 @@
  * (`ssh/runtimes.ts`, `apps/remote/src/mcp-shim.ts`).
  */
 
+import { eventPayloads } from "@yuki/native";
 import { isList, isRecord, parseJson } from "@yuki/json";
 
 export {
@@ -83,24 +84,6 @@ function parseJsonRpcMessages(raw: string): string[] | null {
     : [JSON.stringify(parsed)];
 }
 
-function extractSseDataPayloads(raw: string): string[] {
-  const blocks = raw.split(/\r?\n\r?\n/u);
-  const payloads: string[] = [];
-  for (const block of blocks) {
-    const dataLines: string[] = [];
-    for (const line of block.split(/\r?\n/u)) {
-      if (line.startsWith("data:")) {
-        dataLines.push(line.slice(5).trimStart());
-      }
-    }
-    const joined = dataLines.join("\n").trim();
-    if (joined !== "") {
-      payloads.push(joined);
-    }
-  }
-  return payloads;
-}
-
 export interface ForwardJsonRpcHttpOptions {
   readonly fetchImpl?: typeof fetch | undefined;
   readonly url: string;
@@ -174,7 +157,7 @@ export async function forwardJsonRpcOverHttp(
       response.headers.get("content-type") ?? ""
     ).toLowerCase();
     if (contentType.includes("text/event-stream")) {
-      const ssePayloads = extractSseDataPayloads(text);
+      const ssePayloads = eventPayloads(text);
       const out: string[] = [];
       for (const payload of ssePayloads) {
         const parsed = parseJsonRpcMessages(payload);

@@ -8,7 +8,8 @@
  * repository; the directories a project holds without being it are left out (`SKIPPED_PROJECT_DIRS`,
  * unified with `scan.ts`). Both listings and searches skip entries they cannot read.
  */
-import { nativeScan } from "./native-scan";
+import { pathOrder } from "@yuki/native";
+import { Walk } from "./walk";
 import { lstat, readdir, stat } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { SKIPPED_PROJECT_DIRS } from "./scan";
@@ -19,7 +20,7 @@ export const MAX_FILES = 5000;
 /** A walk stops here, in entries looked at, so a huge tree cannot hold it. */
 export const MAX_LOOKED = 40_000;
 
-export { SKIPPED_PROJECT_DIRS };
+export { SKIPPED_PROJECT_DIRS } from "./scan";
 
 /**
  * The op of `places.serve` that is the host's own and not `@yuki/places`'s: a project's files,
@@ -53,41 +54,35 @@ export interface ProjectFilesFs {
 /** Max directories read concurrently within one BFS level. */
 const LEVEL_CONCURRENCY = 16;
 
-/** The filesystem of the process, as a walk reads it. */
+function entriesOf(link: "skip" | "unknown") {
+  return async (path: string): Promise<ProjectFileEntry[]> => {
+    const entries = await readdir(path, { withFileTypes: true });
+    return entries.map((entry): ProjectFileEntry => {
+      const { name } = entry;
+      if (entry.isSymbolicLink()) {
+        return { name, kind: link };
+      }
+      if (entry.isDirectory()) {
+        return { name, kind: "directory" };
+      }
+      return { name, kind: entry.isFile() ? "file" : "unknown" };
+    });
+  };
+}
+
 export const nodeProjectFilesFs: ProjectFilesFs = {
   readdir: (path) => readdir(path),
-  readdirEntries: async (path) => {
-    const entries = await readdir(path, { withFileTypes: true });
-    return entries.map((entry) => ({
-      name: entry.name,
-      kind: entry.isSymbolicLink()
-        ? "unknown"
-        : entry.isDirectory()
-          ? "directory"
-          : entry.isFile()
-            ? "file"
-            : "unknown",
-    }));
+  readdirEntries: entriesOf("unknown"),
+  isDirectory: async (path) => {
+    const entry = await stat(path);
+    return entry.isDirectory();
   },
-  isDirectory: async (path) => (await stat(path)).isDirectory(),
 };
 
-/** The workspace can open and save files, so its walk must stay under the bound directory. */
+/** Never follow links in an editable workspace. */
 export const workspaceFilesFs: ProjectFilesFs = {
   readdir: nodeProjectFilesFs.readdir,
-  readdirEntries: async (path) => {
-    const entries = await readdir(path, { withFileTypes: true });
-    return entries.map((entry) => ({
-      name: entry.name,
-      kind: entry.isSymbolicLink()
-        ? "skip"
-        : entry.isDirectory()
-          ? "directory"
-          : entry.isFile()
-            ? "file"
-            : "unknown",
-    }));
-  },
+  readdirEntries: entriesOf("skip"),
   isDirectory: async (path) => {
     const entry = await lstat(path);
     if (!entry.isFile() && !entry.isDirectory()) {
@@ -110,28 +105,11 @@ export async function walkProjectFiles(
   purpose: "list" | "search" = "list",
 ): Promise<{ files: string[]; truncated: boolean }> {
   const max = Math.min(Math.max(limit ?? 2000, 1), MAX_FILES);
-  if (fs === workspaceFilesFs || fs === nodeProjectFilesFs) {
-    const result = await nativeScan({
-      root,
-      skip: [...SKIPPED_PROJECT_DIRS],
-      limit: max,
-      depth: 0,
-      budget: MAX_LOOKED,
-      discover: false,
-      confined: fs === workspaceFilesFs,
-      search: purpose === "search",
-    });
-    if (result) {
-      return { files: result.paths, truncated: result.truncated };
-    }
-  }
+  const walk = new Walk(purpose, max, MAX_LOOKED);
   const files: string[] = [];
   const separator = fs === workspaceFilesFs ? "/" : sep;
   let level: string[] = [""];
-  let looked = 0;
-  let truncated = false;
-  let unreadable = false;
-  while (level.length > 0 && !truncated) {
+  while (level.length > 0) {
     const found: { path: string; kind: ProjectFileEntry["kind"] }[] = [];
     for (let at = 0; at < level.length; at += LEVEL_CONCURRENCY) {
       const batch = level.slice(at, at + LEVEL_CONCURRENCY);
@@ -157,7 +135,7 @@ export async function walkProjectFiles(
       );
       for (const item of lists) {
         if (item === undefined) {
-          unreadable = true;
+          walk.next("unreadable");
           continue;
         }
         const included = item.entries.filter(
@@ -174,44 +152,36 @@ export async function walkProjectFiles(
         }
       }
     }
-    found.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
     const deeper: string[] = [];
-    for (const entry of found) {
-      if (++looked > MAX_LOOKED) {
-        truncated = true;
-        break;
+    for (const index of pathOrder(found.map((entry) => entry.path))) {
+      const entry = found[index];
+      if (entry === undefined) {
+        throw new Error("Missing project file");
       }
-      if (entry.kind === "skip") {
-        continue;
-      }
-      let directory: boolean;
-      if (entry.kind === "directory") {
-        directory = true;
-      } else if (entry.kind === "file") {
-        directory = false;
-      } else {
+      let action = walk.next(entry.kind);
+      if (action === "probe") {
         try {
-          directory = await fs.isDirectory(join(root, entry.path));
+          action = walk.next(
+            (await fs.isDirectory(join(root, entry.path)))
+              ? "probedDirectory"
+              : "probedFile",
+          );
         } catch {
-          unreadable = true;
+          walk.next("unreadable");
           continue;
         }
       }
-      if (directory) {
-        deeper.push(entry.path);
-      } else {
-        files.push(entry.path);
+      if (action === "stop") {
+        return { files, truncated: walk.truncated };
       }
-      // One past the cap says there is more without walking the rest.
-      if (files.length > max) {
-        truncated = true;
-        break;
+      if (action === "descend") {
+        deeper.push(entry.path);
+      }
+      if (action === "emit") {
+        files.push(entry.path);
       }
     }
     level = deeper;
   }
-  return {
-    files: files.slice(0, max),
-    truncated: truncated || (purpose === "search" && unreadable),
-  };
+  return { files, truncated: walk.truncated };
 }

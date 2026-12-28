@@ -1,17 +1,17 @@
-import { nativeBinary } from "@yuki/native";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir, totalmem } from "node:os";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   MachinePresenceResourceSampler,
-  readDeviceCpuSample,
+  readProcessTable,
+  resolveSessionRootPid,
+  aggregateProcessTreeUsage,
   SessionResourceMonitor,
 } from "../src/monitor";
-import { nativeMachine, nativeSessions } from "../src/monitor/native";
 
 const session = {
   sessionId: "session",
@@ -22,25 +22,9 @@ const session = {
   cwd: null,
 };
 
-const linux = process.platform === "linux" && process.arch === "x64";
+const linux = process.platform === "linux";
 
-const native = linux && process.env.YUKI_TEST_NATIVE === "1";
-
-describe.runIf(native)("yuki-sysmon", () => {
-  it("matches Linux CPU units, logical cores and machine memory", async () => {
-    expect(nativeBinary("sysmon")).toBeDefined();
-    const before = readDeviceCpuSample();
-    const counters = await nativeMachine();
-    const after = readDeviceCpuSample();
-    expect(counters?.cores).toBe(after.logicalCores);
-    expect(counters?.total).toBeGreaterThanOrEqual(before.sample.totalMs);
-    expect(counters?.total).toBeLessThanOrEqual(after.sample.totalMs);
-    expect(counters?.busy).toBeGreaterThanOrEqual(before.sample.busyMs);
-    expect(counters?.busy).toBeLessThanOrEqual(after.sample.busyMs);
-    expect(counters?.memory).toBe(totalmem());
-    expect(counters?.available).toBeGreaterThan(0);
-  });
-
+describe.runIf(linux)("portable Blood process accounting", () => {
   it("accounts for a shell and child once and prefers dedicated cgroups", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "yuki-native-tree-"));
     const child = spawn(
@@ -53,11 +37,6 @@ describe.runIf(native)("yuki-sysmon", () => {
       const chunks: unknown[] = await once(child.stdout, "data");
       const shimPid = Number(chunks[0]);
       const sessions = [{ ...session, shimPid }];
-      const tree = await nativeSessions(sessions, process.pid);
-      expect(tree?.get("session")).toMatchObject({
-        processCount: 2,
-        root: child.pid,
-      });
       const sampler = new MachinePresenceResourceSampler();
       const deps = { sampler, listSessions: () => sessions };
       const monitor = new SessionResourceMonitor({
@@ -88,42 +67,28 @@ describe.runIf(native)("yuki-sysmon", () => {
     }
   });
 });
+it("excludes a reused parent and assigns a shared root only once", () => {
+  const row = {
+    pid: 40,
+    parentPid: 1,
+    processGroupId: null,
+    startedAtMs: 100,
+    cpuTimeMicros: 4,
+    memoryBytes: 1024,
+  };
+  const entries = [row, { ...row, pid: 41, parentPid: 40, startedAtMs: 50 }];
+  expect(resolveSessionRootPid(entries, 41, undefined, 9)).toBeNull();
+  const result = aggregateProcessTreeUsage(entries, [
+    { sessionId: "a", rootPids: [40] },
+    { sessionId: "b", rootPids: [40] },
+  ]);
+  expect(result.get("a")?.processCount).toBe(1);
+  expect(result.get("b")?.processCount).toBe(0);
+});
 
-it.runIf(linux)("falls back to ps on invalid output and timeout", async () => {
-  const cwd = mkdtempSync(join(tmpdir(), "yuki-native-fallback-"));
-  const file = join(cwd, "probe");
-  const helpers = await import("@yuki/native");
-  const binary = vi.spyOn(helpers, "nativeBinary").mockReturnValue(file);
-  try {
-    const monitor = new SessionResourceMonitor({
-      sampler: new MachinePresenceResourceSampler(),
-      ownPid: 2_147_483_647,
-      listSessions: () => [{ ...session, rootPids: [process.pid] }],
-      readCgroupSession: () => null,
-    });
-    writeFileSync(
-      file,
-      `#!/bin/sh
-if [ "$1" = machine ]; then
-  echo '{"busy":10,"total":50,"cores":1234,"memory":1024,"available":512}'
-else
-  echo '[{"root":0,"count":123,"rss":456,"micros":789}]'
-fi
-`,
-      { mode: 0o700 },
-    );
-    const first = await monitor.sample();
-    expect(first.machine.cpu.logicalCores).toBe(1234);
-    expect(first.machine.memory.totalBytes).toBe(1024);
-    expect(first.sessions[0]?.processCount).toBe(123);
-    for (const command of ["echo '[{}]'", "exec /bin/sleep 10"]) {
-      writeFileSync(file, `#!/bin/sh\n${command}\n`, { mode: 0o700 });
-      const snapshot = await monitor.sample();
-      expect(snapshot.warnings).toEqual(["native_sysmon_unavailable"]);
-      expect(snapshot.sessions[0]?.quality).toBe("estimated-tree");
-    }
-  } finally {
-    binary.mockRestore();
-    rmSync(cwd, { recursive: true, force: true });
-  }
+it("reads the current process on the running system", async () => {
+  const snapshot = await readProcessTable();
+  const own = snapshot.entries.find((row) => row.pid === process.pid);
+  expect(own?.memoryBytes).toBeGreaterThan(0);
+  expect(own?.parentPid).toBe(process.ppid);
 });

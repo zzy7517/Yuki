@@ -7,24 +7,17 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
-import { nativeScan } from "../src/native-scan";
-import {
-  MAX_DEPTH,
-  MAX_REPOSITORIES,
-  SKIPPED_PROJECT_DIRS,
-  scanNested,
-} from "../src/scan";
+import { afterEach, expect, it } from "vitest";
+import { scanNested } from "../src/scan";
 import {
   walkProjectFiles,
   workspaceFilesFs,
   nodeProjectFilesFs,
-  MAX_LOOKED,
 } from "../src/project-files";
+import { Walk } from "../src/walk";
 
 const roots: string[] = [];
 afterEach(() => {
-  vi.unstubAllEnvs();
   for (const root of roots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
   }
@@ -48,8 +41,7 @@ function fixture() {
   return root;
 }
 
-it("keeps the Node scanner available when native execution is disabled", async () => {
-  vi.stubEnv("YUKI_NATIVE", "0");
+it("finds bare, linked and nested repos and confines editable workspace paths", async () => {
   const root = fixture();
   const scan = await scanNested(root);
   expect(scan.repositories.map((repo) => repo.name)).toEqual([
@@ -61,73 +53,38 @@ it("keeps the Node scanner available when native execution is disabled", async (
   expect(files).toEqual(["bare/HEAD", "bare/config", "lib/A/项目.ts"]);
 });
 
-it.runIf(process.env.YUKI_TEST_NATIVE === "1")(
-  "matches both JS walks without falling back",
-  async () => {
-    const root = fixture();
-    const request = {
-      root,
-      skip: [...SKIPPED_PROJECT_DIRS],
-      limit: MAX_REPOSITORIES,
-      depth: MAX_DEPTH,
-      budget: MAX_LOOKED,
-      discover: true,
-      confined: true,
-      search: false,
-    };
-    vi.stubEnv("YUKI_NATIVE", "0");
-    const nested = await scanNested(root);
-    vi.stubEnv("YUKI_NATIVE", "1");
-    expect(await nativeScan(request)).toEqual({
-      paths: ["bare", "linked", "lib/A"],
-      truncated: false,
-    });
-    expect(await scanNested(root)).toEqual(nested);
-    expect(await nativeScan({ ...request, limit: 1 })).toEqual({
-      paths: ["bare"],
-      truncated: true,
-    });
-    for (const folder of ["a", "a.b"]) {
-      mkdirSync(join(root, folder));
-      writeFileSync(join(root, folder, "index.ts"), "");
-    }
-    expect(
-      await nativeScan({ ...request, discover: false, budget: 1 }),
-    ).toEqual({
-      paths: [],
-      truncated: true,
-    });
-    expect(
-      await nativeScan({
-        ...request,
-        root: join(root, "missing"),
-        discover: false,
-        search: true,
-      }),
-    ).toEqual({
-      paths: [],
-      truncated: true,
-    });
-    for (const confined of [true, false]) {
-      for (const limit of [1, 4, 100]) {
-        vi.stubEnv("YUKI_NATIVE", "0");
-        const expected = await walkProjectFiles(
-          confined ? workspaceFilesFs : nodeProjectFilesFs,
-          root,
-          limit,
-        );
-        vi.stubEnv("YUKI_NATIVE", "1");
-        expect(
-          await nativeScan({ ...request, limit, discover: false, confined }),
-        ).toEqual({
-          paths: expected.files,
-          truncated: expected.truncated,
-        });
-      }
-    }
-    writeFileSync(join(root, "🌲.ts"), "");
-    expect(await nativeScan({ ...request, discover: false })).toBeUndefined();
-    const { files } = await walkProjectFiles(workspaceFilesFs, root);
-    expect(files).toContain("🌲.ts");
-  },
-);
+it("preserves the path order and stops only if another file exists", async () => {
+  const root = fixture();
+  for (const folder of ["a", "a.b"]) {
+    mkdirSync(join(root, folder));
+    writeFileSync(join(root, folder, "🌲.ts"), "");
+  }
+  expect(await walkProjectFiles(workspaceFilesFs, root, 2)).toEqual({
+    files: ["a.b/🌲.ts", "a/🌲.ts"],
+    truncated: true,
+  });
+  const all = await walkProjectFiles(nodeProjectFilesFs, root, 100);
+  if (process.platform !== "win32") {
+    expect(all.files).toContain("alias/A/项目.ts");
+  }
+  expect(
+    await walkProjectFiles(nodeProjectFilesFs, root, all.files.length),
+  ).toEqual(all);
+  expect(
+    await walkProjectFiles(
+      workspaceFilesFs,
+      join(root, "missing"),
+      1,
+      "search",
+    ),
+  ).toEqual({ files: [], truncated: true });
+});
+it("charges probes once, including skipped symbolic links", () => {
+  const walk = new Walk("search", 10, 2);
+  expect(walk.next("skip")).toBe("ignore");
+  expect(walk.next("unknown")).toBe("probe");
+  expect(walk.next("probedFile")).toBe("emit");
+  expect(walk.truncated).toBe(false);
+  expect(walk.next("file")).toBe("stop");
+  expect(walk.truncated).toBe(true);
+});

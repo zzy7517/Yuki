@@ -12,6 +12,8 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  accessSync,
+  constants,
   chmodSync,
   closeSync,
   copyFileSync,
@@ -309,6 +311,33 @@ export function checkHostEntry(node, runtime, home) {
   }).trim();
 }
 
+/** Missing both optional PTY packages would pass the symmetry check. */
+export function assertBloodRuntime(runtime) {
+  const modules = join(runtime, "node_modules");
+  accessSync(join(modules, "@yuki/native/src/core.gen.mjs"), constants.R_OK);
+  const packages = resolve(modules, ".pnpm");
+  for (const arch of ["arm64", "x64"]) {
+    const name = `node-pty-darwin-${arch}`;
+    const entry = readdirSync(packages).find((file) =>
+      file.startsWith(`@lydell+${name}@`),
+    );
+    if (entry === undefined) {
+      throw new Error(`Missing ${name}`);
+    }
+    const dir = join(
+      packages,
+      entry,
+      "node_modules",
+      "@lydell",
+      name,
+      "prebuilds",
+      `darwin-${arch}`,
+    );
+    accessSync(join(dir, "pty.node"), constants.R_OK);
+    accessSync(join(dir, "spawn-helper"), constants.X_OK);
+  }
+}
+
 export function deployHost(root, dest) {
   rmSync(dest, { recursive: true, force: true });
   mkdirSync(dest, { recursive: true });
@@ -327,6 +356,7 @@ export function deployHost(root, dest) {
     throw new Error("Deployed host is missing supervisor.mjs");
   }
   assertUniversalRuntime(dest);
+  assertBloodRuntime(dest);
 }
 
 /**

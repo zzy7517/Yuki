@@ -7,6 +7,8 @@
   "license": "Apache-2.0",
   "exports": {
     ".": "./src/local-bridge.ts",
+    "./line-reader": "./src/line-reader.mjs",
+    "./socket-shim": "./src/socket-shim.mjs",
     "./jsonrpc": "./src/jsonrpc-bridge.ts"
   },
   "scripts": {
@@ -14,6 +16,7 @@
   },
   "dependencies": {
     "@botiverse/oar": "0.159.1",
+    "@yuki/native": "*",
     "@yuki/json": "*"
   }
 }

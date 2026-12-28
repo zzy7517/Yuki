@@ -1,0 +1,78 @@
+namespace yuki
+
+// Scan a whole input chunk. A negative result signals overflow. A complete
+// line ends at LF. Only the last CR may fall outside the byte budget.
+// State words: cursor, pending byte count, payload length, bytes taken.
+@export("yuki_line")
+pub fn line(bytes: [u8], mut state: [u32], limit: f64) -> i32 {
+    let start = state[0].to_u64()
+    let end = start
+    while end < bytes.len() && bytes[end] != 10 { end += 1 }
+    let size = state[1].to_u64() + end - start
+    let payload = if end == start && size > 0 { state[2].to_u64() } else if end > start && bytes[end-1] == 13 { size - 1 } else { size }
+    state[3] = (end-start).to_u32()
+    state[2] = payload.to_u32()
+    state[0] = (end+1).to_u32()
+    if end > start && payload.to_f64() > limit { return -1 }
+    if end == bytes.len() {
+        state[1] = size.to_u32()
+        return 0
+    }
+    state[1] = 0
+    1
+}
+
+test "CRLF at cap and embedded CR" {
+    let state: Vec<u32> = [0, 0, 0, 0]
+    assert line(b"abc\r", mut state.slice_mut(0,4), 3.0) == 0
+    state[0] = 0
+    assert line(b"\n", mut state.slice_mut(0,4), 3.0) == 1
+    state[0] = 0
+    assert line(b"abc\rx", mut state.slice_mut(0,4), 3.0) == -1
+    assert state[2] == 5
+}
+
+// Compact the data fields of one SSE event into the consumed prefix. Event
+// names, comments and retry fields never become JSON-RPC response lines.
+// State: read cursor. Return one byte count at a time.
+@export("yuki_event")
+pub fn event(mut bytes: [u8], mut state: [u32]) -> u32 {
+    let cursor = state[0].to_u64()
+    let out = cursor
+    let has_data = false
+    while cursor < bytes.len() {
+        let start = cursor
+        while cursor < bytes.len() && bytes[cursor] != 10 { cursor += 1 }
+        let end = cursor
+        if cursor < bytes.len() { cursor += 1 }
+        if end > start && bytes[end-1] == 13 { end -= 1 }
+        if end == start {
+            if has_data { break }
+            continue
+        }
+        if end-start < 5 || bytes[start] != 100 || bytes[start+1] != 97 || bytes[start+2] != 116 || bytes[start+3] != 97 || bytes[start+4] != 58 { continue }
+        if has_data { bytes[out] = 10; out += 1 }
+        has_data = true
+        let i = start+5
+        while i < end && (bytes[i] == 32 || bytes[i] == 9) { i += 1 }
+        while i < end {
+            bytes[out] = bytes[i]
+            out += 1
+            i += 1
+        }
+    }
+    let n = out.to_u32()-state[0]
+    state[0] = cursor.to_u32()
+    n
+}
+
+test "SSE joins only data fields and advances to the next event" {
+    let state: Vec<u32> = [0]
+    let bytes: Vec<u8> = []
+    for c in b": ok\r\ndata: a\r\ndata: b\r\n\r\ndata: c" { bytes.push(c) }
+    let n = bytes.len()
+    assert event(mut bytes.slice_mut(0,n), mut state.slice_mut(0,1)) == 3
+    assert bytes[0] == 97 && bytes[1] == 10 && bytes[2] == 98
+    assert event(mut bytes.slice_mut(0,n), mut state.slice_mut(0,1)) == 1
+    assert state[0].to_u64() == n
+}

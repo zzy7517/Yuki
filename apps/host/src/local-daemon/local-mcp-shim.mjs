@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /*
- * Lightweight zero-dependency stdio MCP shim for the local SessionBroker.
+ * Lightweight stdio MCP shim for the local SessionBroker.
  * Speaks the exact 13-byte frame protocol of `@yuki/remote-protocol` over a
  * direct Unix socket / Windows named pipe, staying alive on `mcp.hostLost`
  * so running CLIs survive Yuki host restarts seamlessly.
  */
+import { createBoundedLineReader } from "@yuki/mcp-bridge/line-reader";
 import { createConnection } from "node:net";
 
 const HEADER = 13;
@@ -61,11 +62,22 @@ socket.on("error", (error) => {
 
 const send = (method, params) => {
   frameId += 1;
-  socket.write(encodeJson({ jsonrpc: "2.0", method, params }, frameId));
+  const frame = encodeJson({ jsonrpc: "2.0", method, params }, frameId);
+  if (frame.length > HEADER + MAX_FRAME) {
+    socket.destroy();
+    finish(1);
+    return;
+  }
+  if (!ended) {
+    socket.write(frame);
+  }
 };
 
+// Queue stdin behind mcp.open even if the CLI immediately writes and closes.
+process.stdin.pause();
 socket.once("connect", () => {
   send("mcp.open", { bridgeId, pid: process.pid, ppid: process.ppid });
+  process.stdin.resume();
 });
 
 socket.on("data", (chunk) => {
@@ -118,28 +130,31 @@ socket.on("end", () => {
   finish(1);
 });
 
-let pending = Buffer.alloc(0);
+const reader = createBoundedLineReader({
+  maxLineBytes: MAX_FRAME,
+  onLine(line) {
+    send("mcp.write", { bridgeId, data: line });
+  },
+  onOverflow() {
+    socket.destroy();
+    finish(1);
+  },
+});
 process.stdin.on("data", (chunk) => {
-  pending = Buffer.concat([pending, chunk]);
-  for (;;) {
-    const cut = pending.indexOf(0x0a);
-    if (cut === -1) {
-      return;
-    }
-    const line = pending.subarray(0, cut).toString("utf8").replace(/\r$/u, "");
-    pending = pending.subarray(cut + 1);
-    if (line.trim() !== "") {
-      send("mcp.write", { bridgeId, data: line });
-    }
+  if (!ended) {
+    reader.push(chunk);
   }
 });
 process.stdin.on("end", () => {
+  if (ended) {
+    return;
+  }
+  reader.flush();
   send("mcp.close", {
     bridgeId,
     reason: "stdin ended: the CLI closed the MCP server",
   });
-  socket.end();
-  finish(0);
+  socket.end(() => finish(0));
 });
 process.stdin.on("error", () => {
   finish(1);

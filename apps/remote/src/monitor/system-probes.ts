@@ -9,6 +9,7 @@ import type {
   MachineDiskSnapshot,
   MemoryPressureLevel,
 } from "@yuki/client-contracts";
+import { cpuCores, pressure } from "@yuki/native";
 import { execFile } from "node:child_process";
 import { readFile, statfs } from "node:fs/promises";
 import { cpus, freemem, loadavg, totalmem } from "node:os";
@@ -16,8 +17,6 @@ import process from "node:process";
 
 const PROBE_TIMEOUT_MS = 1500;
 const MAX_PROBE_BUFFER_BYTES = 1024 * 1024;
-const HIGH_MEMORY_WARNING_PERCENT = 85;
-const HIGH_MEMORY_CRITICAL_PERCENT = 95;
 
 export interface DeviceCpuTimeSample {
   readonly busyMs: number;
@@ -73,13 +72,10 @@ export function toDeviceCpuCores(
   if (previous === null) {
     return null;
   }
-  const busyDelta = current.busyMs - previous.busyMs;
-  const totalDelta = current.totalMs - previous.totalMs;
-  if (busyDelta < 0 || totalDelta <= 0) {
-    return null;
-  }
-  return (
-    (Math.min(busyDelta, totalDelta) / totalDelta) * Math.max(1, logicalCores)
+  return cpuCores(
+    current.busyMs - previous.busyMs,
+    current.totalMs - previous.totalMs,
+    logicalCores,
   );
 }
 
@@ -303,19 +299,9 @@ export function deriveMemoryPressureFromPercent(
   usedPercent: number,
   psiSomeAvg10?: number | null,
 ): MemoryPressureLevel {
-  if (
-    usedPercent >= HIGH_MEMORY_CRITICAL_PERCENT ||
-    (psiSomeAvg10 !== null && psiSomeAvg10 !== undefined && psiSomeAvg10 >= 25)
-  ) {
-    return "critical";
-  }
-  if (
-    usedPercent >= HIGH_MEMORY_WARNING_PERCENT ||
-    (psiSomeAvg10 !== null && psiSomeAvg10 !== undefined && psiSomeAvg10 >= 5)
-  ) {
-    return "warning";
-  }
-  return "normal";
+  return (["normal", "warning", "critical"] as const)[
+    pressure(usedPercent, psiSomeAvg10 ?? 0)
+  ];
 }
 
 function runCommandText(
@@ -346,17 +332,15 @@ function runCommandText(
 
 export async function readMemoryPressureReading(
   platform: NodeJS.Platform = process.platform,
-  native: { memory: number; available: number } | null = null,
 ): Promise<MemoryPressureReading> {
-  const totalBytes = native?.memory ?? Math.max(1, totalmem());
+  const totalBytes = Math.max(1, totalmem());
 
   if (platform === "linux") {
     const [meminfo, cgroup] = await Promise.all([
-      native === null ? readFileSafe("/proc/meminfo") : null,
+      readFileSafe("/proc/meminfo"),
       readCgroupMemoryState(),
     ]);
     const systemAvailable =
-      native?.available ??
       (meminfo === null ? null : parseLinuxMeminfoAvailableBytes(meminfo)) ??
       freemem();
     const effectiveTotalBytes =

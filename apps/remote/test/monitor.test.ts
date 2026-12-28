@@ -367,16 +367,27 @@ describe("OS parsers and platform probes", () => {
     expect(darwinFallback.entries.find((e) => e.pid === 200)?.memoryBytes).toBe(
       102_400 * 1024,
     );
-
-    // Windows gracefully returns unsupported without running probes.
+  });
+  it("attributes Windows working sets and CPU without process groups", async () => {
     const win = await readProcessTable("win32", {
       now: () => 5000,
-      runProbe: async () => {
-        throw new Error("must not run on win32");
+      runProbe: async (name, args) => {
+        expect(name).toMatch(/powershell\.exe$/iu);
+        expect(args).toContain("-NonInteractive");
+        return "22 10 1000 450 8192\r\n23 22 2000 50 4096\r\ninvalid 22 0 1 0\r\n";
       },
     });
-    expect(win.entries).toEqual([]);
-    expect(win.warnings).toEqual(["process_table_unsupported"]);
+    expect(win.memoryKind).toBe("working-set-sum");
+    expect(win.entries).toHaveLength(2);
+    expect(win.warnings).toEqual([]);
+    const usage = aggregateProcessTreeUsage(win.entries, [
+      { sessionId: "task", rootPids: [22] },
+    ]);
+    expect(usage.get("task")).toEqual({
+      memoryBytes: 12_288,
+      cpuTimeMicros: 500,
+      processCount: 2,
+    });
   });
 });
 

@@ -26,6 +26,7 @@ import {
   assertEmbedded,
   assertEmbeddedRemote,
   assertUniversalRuntime,
+  assertBloodRuntime,
   buildEmbeddedRemote,
   checkHostEntry,
   deployHostArgs,
@@ -654,4 +655,36 @@ test("desktop launch keeps the first startup error before a long stack trace", (
   assert.equal(frame.failure, "start");
   assert.match(frame.detail, /ERR_MODULE_NOT_FOUND.*host\/src\/store/u);
   assert.ok(frame.detail.length < 6000);
+});
+
+test("checks the embedded Wasm and both PTY prebuilds before signing", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "yuki-blood-runtime-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const modules = join(dir, "node_modules");
+  const core = join(modules, "@yuki/native/src");
+  mkdirSync(core, { recursive: true });
+  assert.throws(() => assertBloodRuntime(dir), /core\.gen/u);
+  writeFileSync(join(core, "core.gen.mjs"), "module");
+  mkdirSync(join(modules, ".pnpm"));
+  for (const arch of ["arm64", "x64"]) {
+    const name = `node-pty-darwin-${arch}`;
+    assert.throws(() => assertBloodRuntime(dir), /Missing node-pty/u);
+    const bin = join(
+      modules,
+      ".pnpm",
+      `@lydell+${name}@1.0`,
+      "node_modules",
+      "@lydell",
+      name,
+      "prebuilds",
+      `darwin-${arch}`,
+    );
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "pty.node"), "module");
+    assert.throws(() => assertBloodRuntime(dir), /spawn-helper/u);
+    writeFileSync(join(bin, "spawn-helper"), "helper", { mode: 0o755 });
+  }
+  assertBloodRuntime(dir);
 });

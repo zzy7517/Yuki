@@ -4,8 +4,8 @@
  * - Linux / POSIX: `ps -A -o pid=,ppid=,pgid=,rss=,time=,lstart=` (`LC_ALL=C`).
  * - macOS: runs `ps` plus `top -l 1 -s 0 -n <N> -stats pid,mem` to upgrade RSS to
  *   kernel physical footprint, gracefully falling back to RSS if `top` fails.
- * - Windows: returns an explicit unsupported warning without spawning expensive PowerShell
- *   probes; callers fall back cleanly to OAR's own session readings or unavailable state.
+ * - Windows: a single bounded CIM snapshot on demand. Only numeric counters
+ *   leave PowerShell, never command lines or environment variables.
  */
 import type { SessionMemoryKind } from "@yuki/client-contracts";
 import { execFile } from "node:child_process";
@@ -111,6 +111,7 @@ export function parsePosixPsOutput(stdout: string): ProcessTableEntry[] {
       processGroupId === null ||
       rssKiB === null ||
       cpuTimeMicros === null ||
+      !Number.isSafeInteger(cpuTimeMicros) ||
       !Number.isFinite(startedAtMs)
     ) {
       continue;
@@ -174,6 +175,7 @@ function defaultRunProbe(
       [...args],
       {
         encoding: "utf8",
+        windowsHide: true,
         timeout: PROCESS_TABLE_TIMEOUT_MS,
         maxBuffer: MAX_PROCESS_TABLE_BYTES,
         env: { ...process.env, LC_ALL: "C", LANG: "C" },
@@ -189,22 +191,74 @@ function defaultRunProbe(
   });
 }
 
+// Windows lacks POSIX process groups. Convert FILETIME durations from 100 ns
+// units on the Windows side and transfer only whitespace-separated integers.
+const windowsCounters = `
+$ErrorActionPreference = 'Stop'
+Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,CreationDate,KernelModeTime,UserModeTime,WorkingSetSize | ForEach-Object {
+  if ($null -ne $_.CreationDate -and $null -ne $_.KernelModeTime -and $null -ne $_.UserModeTime -and $null -ne $_.WorkingSetSize) {
+    $started = ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds()
+    $micros = [Math]::Floor(($_.KernelModeTime + $_.UserModeTime) / 10)
+    "$($_.ProcessId) $($_.ParentProcessId) $started $micros $($_.WorkingSetSize)"
+  }
+}
+`;
+
+function windowsEntries(raw: string): ProcessTableEntry[] {
+  const entries: ProcessTableEntry[] = [];
+  for (const line of raw.split("\n")) {
+    const fields = line.trim().split(/\s+/u);
+    if (fields.length !== 5) {
+      continue;
+    }
+    const [pid, parentPid, startedAtMs, cpuTimeMicros, memoryBytes] =
+      fields.map(Number);
+    if (
+      pid === undefined ||
+      parentPid === undefined ||
+      startedAtMs === undefined ||
+      cpuTimeMicros === undefined ||
+      memoryBytes === undefined ||
+      ![pid, parentPid, startedAtMs, cpuTimeMicros, memoryBytes].every(
+        (n) => Number.isSafeInteger(n) && n >= 0,
+      )
+    ) {
+      continue;
+    }
+    entries.push({
+      pid,
+      parentPid,
+      processGroupId: null,
+      startedAtMs,
+      cpuTimeMicros,
+      memoryBytes,
+    });
+  }
+  return entries;
+}
+
 export async function readProcessTable(
   platform: NodeJS.Platform = process.platform,
   deps: ReadProcessTableDeps = {},
 ): Promise<ProcessTableSnapshot> {
   const now = deps.now ?? ((): number => Date.now());
+  const runProbe = deps.runProbe ?? defaultRunProbe;
+  const sampledAtMs = now();
   if (platform === "win32") {
+    const base = process.env.SystemRoot ?? String.raw`C:\Windows`;
+    const stdout = await runProbe(
+      String.raw`${base}\System32\WindowsPowerShell\v1.0\powershell.exe`,
+      ["-NoProfile", "-NonInteractive", "-Command", windowsCounters],
+    );
+    const entries = windowsEntries(stdout);
     return {
-      sampledAtMs: now(),
+      sampledAtMs,
       memoryKind: "working-set-sum",
-      entries: [],
-      warnings: ["process_table_unsupported"],
+      entries,
+      warnings: entries.length === 0 ? ["process_table_unavailable"] : [],
     };
   }
 
-  const runProbe = deps.runProbe ?? defaultRunProbe;
-  const sampledAtMs = now();
   const psStdout = await runProbe("ps", [
     "-A",
     "-o",
