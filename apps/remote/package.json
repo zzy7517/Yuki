@@ -24,6 +24,7 @@
     "@botiverse/oar": "0.159.1",
     "@yuki/browser-engine": "*",
     "@yuki/client-contracts": "*",
+    "@yuki/native": "*",
     "@yuki/json": "*",
     "@yuki/machine-library": "*",
     "@yuki/mcp-bridge": "*",

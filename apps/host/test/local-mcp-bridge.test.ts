@@ -4,6 +4,7 @@
  * configurations (`bridgeLocalMcpServers`) over private `0600` Unix sockets or
  * named pipes without exposing Bearer headers, env vars, or tokens in args.
  */
+import { localShimOptions, nativeBinary } from "@yuki/native";
 import { expectPresent } from "../../../test/expect-present";
 import { spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
@@ -108,9 +109,17 @@ describe("local stdio MCP bridge", () => {
     const token = served.server.headers?.Authorization ?? "";
     expect(token).toMatch(/^Bearer /u);
 
-    const bridged = await bridgeLocalTools(served, () => undefined);
+    const bridged = await bridgeLocalTools(
+      served,
+      () => undefined,
+      localShimOptions(),
+    );
     closers.push(bridged.close);
 
+    if (process.env.YUKI_TEST_NATIVE === "1") {
+      expect(bridged.server.command).toMatch(/\/yuki-mcp$/u);
+      expect(bridged.server.args).toHaveLength(1);
+    }
     // No headers, no env, and no secret in args.
     expect(bridged.server.name).toBe("yuki");
     expect("type" in bridged.server).toBe(false);
@@ -119,7 +128,10 @@ describe("local stdio MCP bridge", () => {
       token.slice("Bearer ".length),
     );
 
-    const endpoint = bridged.server.args?.[1];
+    const endpoint = bridged.server.args?.at(-1);
+    expect(bridged.server.command).toBe(
+      nativeBinary("mcp") ?? process.execPath,
+    );
     expect(endpoint).toBeDefined();
     if (process.platform !== "win32" && endpoint !== undefined) {
       expect(statSync(endpoint).mode & 0o777).toBe(0o600);
@@ -209,6 +221,7 @@ describe("local stdio MCP bridge", () => {
         warnings.push(msg);
       },
       {
+        ...localShimOptions(),
         fetch: (async () =>
           new Response("", { status: 503 })) as unknown as typeof fetch,
       },
@@ -251,6 +264,7 @@ describe("local stdio MCP bridge", () => {
       },
       {
         timeoutMs: 80,
+        ...localShimOptions(),
         fetch: ((_url: unknown, init?: RequestInit) =>
           new Promise<Response>((_resolve, reject) => {
             init?.signal?.addEventListener("abort", () => {
@@ -291,7 +305,7 @@ describe("local stdio MCP bridge", () => {
         close: async () => undefined,
       },
       () => undefined,
-      { maxLineBytes: 1024 },
+      { ...localShimOptions(), maxLineBytes: 1024 },
     );
     closers.push(bridged.close);
 
@@ -355,7 +369,11 @@ describe("local stdio MCP bridge", () => {
         url: "http://127.0.0.1:9999/public",
       },
     ];
-    const bridgedList = await bridgeLocalMcpServers(listInput, () => undefined);
+    const bridgedList = await bridgeLocalMcpServers(
+      listInput,
+      () => undefined,
+      localShimOptions(),
+    );
     closers.push(bridgedList.close);
 
     expect(bridgedList.servers).toHaveLength(3);
@@ -430,6 +448,7 @@ describe("local stdio MCP bridge", () => {
       recordInput,
       () => undefined,
       {
+        ...localShimOptions(),
         fetch: (async (_url: unknown, init?: RequestInit) => {
           sseHeadersSeen.push(init?.headers as Record<string, string>);
           return new Response(
@@ -454,7 +473,7 @@ describe("local stdio MCP bridge", () => {
     });
 
     if (sseShim && "command" in sseShim) {
-      const sseEndpoint = sseShim.args?.[1];
+      const sseEndpoint = sseShim.args?.at(-1);
       const sseReply = await callShim(sseShim.command, sseShim.args ?? [], [
         { jsonrpc: "2.0", id: 42, method: "ping" },
       ]);
@@ -548,6 +567,11 @@ describe("local stdio MCP bridge", () => {
       expect(opened.map((s) => s.name)).toEqual(
         expect.arrayContaining(["yuki", "secret-tool"]),
       );
+      for (const server of opened) {
+        expect(server).toMatchObject({
+          command: nativeBinary("mcp") ?? process.execPath,
+        });
+      }
       expect(JSON.stringify(opened)).not.toContain("top-secret-key");
       expect(JSON.stringify(opened)).not.toContain("Bearer ");
     } finally {

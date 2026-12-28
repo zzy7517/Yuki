@@ -1,0 +1,122 @@
+namespace reposcan
+
+@derive(std.Json)
+priv struct Request {
+    root: str,
+    skip: Vec<str>,
+    limit: u64,
+    depth: u64,
+    budget: u64,
+    discover: bool,
+    confined: bool,
+    search: bool,
+}
+
+@derive(std.Json)
+priv struct ResultList {
+    paths: Vec<str>,
+    truncated: bool,
+}
+
+// Native strings sort by UTF-8. Non-BMP names require the host's UTF-16 ordering.
+priv fn compatible(name: str, discover: bool) -> bool {
+    for c in name.chars() {
+        if c >= 65536 || (discover && (c == 304 || c == 931)) { return false }
+    }
+    true
+}
+
+priv fn by_name(a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering {
+    let left = std.text.lower(a.name)
+    let right = std.text.lower(b.name)
+    if left == right { a.name.cmp(b.name) } else { left.cmp(right) }
+}
+
+priv fn walk(req: Request) -> ResultList needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let skips: Set<str> = Set.new()
+    for name in req.skip { let _ = skips.insert(name.clone()) }
+    let result = ResultList { paths: [], truncated: false }
+    let level: Vec<str> = [""]
+    let depth: u64 = 0
+    let looked: u64 = 0
+    while !level.is_empty() {
+        let next: Vec<str> = []
+        for folder in level {
+            if req.discover && result.paths.len() >= req.limit {
+                result.truncated = true
+                return result
+            }
+            let .Ok(list) = try std.sys.Fs.list_lossless(std.path.join(req.root, folder)) else {
+                if req.search { result.truncated = true }
+                continue
+            }
+            if !list.invalid.is_empty() { fail std.Malformed { at: 0 } }
+            let items = move list.entries
+            if req.discover {
+                items = items.filter { it => it.kind == .Dir }
+                items.sort_by { a, b => by_name(a, b) }
+            }
+            for item in items {
+                if req.discover && result.paths.len() >= req.limit {
+                    result.truncated = true
+                    return result
+                }
+                if skips.contains(item.name) { continue }
+                if !compatible(item.name, req.discover) { fail std.Malformed { at: 0 } }
+                let path = std.path.join(folder, item.name)
+                if req.discover {
+                    if depth > 0 && item.name.starts_with(".") { continue }
+                    if repository(std.path.join(req.root, path))? {
+                        result.paths.push(move path)
+                    } else if depth < req.depth {
+                        next.push(move path)
+                    } else {
+                        result.truncated = true
+                    }
+                    continue
+                }
+                looked += 1
+                if looked > req.budget {
+                    result.truncated = true
+                    return result
+                }
+                let kind = item.kind
+                if kind == .Symlink && req.confined { continue }
+                if kind == .Symlink || kind == .Other {
+                    let .Ok(meta) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(req.root, path))) else {
+                        if req.search { result.truncated = true }
+                        continue
+                    }
+                    kind = meta.kind
+                    if req.confined && kind != .File && kind != .Dir {
+                        if req.search { result.truncated = true }
+                        continue
+                    }
+                }
+                if kind == .Dir {
+                    next.push("$path/")
+                } else if result.paths.len() >= req.limit {
+                    result.truncated = true
+                    return result
+                } else {
+                    result.paths.push(move path)
+                }
+            }
+        }
+        // SystemFs lists names in order. Sorting only the prefixes (including "/")
+        // gives the full level's path order, even for siblings like "a/" and "a.b/".
+        if !req.discover { next.sort() }
+        level = move next
+        depth += 1
+    }
+    result
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 1 { return 2 }
+    let .Ok(req) = try std.json.decode<Request>(args[0]) else { return 2 }
+    let result = walk(req) ?? { return 2 }
+    std.sys.Stdio.write_out(std.json.encode(result))?
+    0
+}

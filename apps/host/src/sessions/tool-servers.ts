@@ -1,5 +1,6 @@
 /** Tool selection follows the active turn. A shared project's session can change
  * conversations without restarting its MCP servers. */
+import { localShimOptions } from "@yuki/native";
 import type { McpServer } from "@botiverse/oar";
 import { bridgeLocalMcpServers, bridgeLocalTools } from "@yuki/mcp-bridge";
 import type { SessionMcp } from "@yuki/machine-library/mcp/session";
@@ -204,11 +205,13 @@ export class SessionToolServers {
               ...(this.mcp?.serversFor(launch.agentId, record.runtime) ?? []),
             ];
       if (launch?.bridge === true) {
+        const shim = localShimOptions();
         try {
           if (yuki) {
             bridge = await bridgeLocalTools(
               { server: yuki.server, close: closeHost },
               this.warn,
+              shim,
             );
           }
           signal.throwIfAborted();
@@ -216,6 +219,7 @@ export class SessionToolServers {
             const bridged = await bridgeLocalMcpServers(
               catalogServers,
               this.warn,
+              shim,
             );
             catalog = bridged;
             catalogServers = bridged.servers;

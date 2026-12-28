@@ -1,0 +1,9 @@
+Package {
+    name: "mcp"
+    entry: "mcp.main"
+    toolchain: "0.0.25"
+    ffi: Ffi {
+        symbols: ["shim_*"]
+        linux: Link { c_sources: ["socket.c"] }
+    }
+}

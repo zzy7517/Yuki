@@ -8,6 +8,7 @@
  * repository; the directories a project holds without being it are left out (`SKIPPED_PROJECT_DIRS`,
  * unified with `scan.ts`). Both listings and searches skip entries they cannot read.
  */
+import { nativeScan } from "./native-scan";
 import { lstat, readdir, stat } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { SKIPPED_PROJECT_DIRS } from "./scan";
@@ -109,6 +110,21 @@ export async function walkProjectFiles(
   purpose: "list" | "search" = "list",
 ): Promise<{ files: string[]; truncated: boolean }> {
   const max = Math.min(Math.max(limit ?? 2000, 1), MAX_FILES);
+  if (fs === workspaceFilesFs || fs === nodeProjectFilesFs) {
+    const result = await nativeScan({
+      root,
+      skip: [...SKIPPED_PROJECT_DIRS],
+      limit: max,
+      depth: 0,
+      budget: MAX_LOOKED,
+      discover: false,
+      confined: fs === workspaceFilesFs,
+      search: purpose === "search",
+    });
+    if (result) {
+      return { files: result.paths, truncated: result.truncated };
+    }
+  }
   const files: string[] = [];
   const separator = fs === workspaceFilesFs ? "/" : sep;
   let level: string[] = [""];

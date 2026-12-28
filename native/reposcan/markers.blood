@@ -1,0 +1,87 @@
+namespace reposcan
+
+// Port of packages/reposcan/src/markers.ts, based on stablyai/orca.
+// See scripts/vendor/ORCA_COMMIT and scripts/vendor/orca-LICENSE (MIT).
+priv fn kind(path: str, expected: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    let .Ok(info) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { return false }
+    info.kind == expected
+}
+
+priv fn common(dir: str) -> bool needs { std.sys.Fs } {
+    kind("$dir/HEAD", .File) && kind("$dir/objects", .Dir) && kind("$dir/refs", .Dir)
+}
+
+// Refuse oversized and non-UTF-8 markers so the caller can retry the whole scan.
+priv fn metadata(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_regular_bounded(path, 1024 * 1024)?.to_str()?
+}
+
+priv fn resolve(base: str, value: str) -> str {
+    std.path.OsPath.from_str(std.path.join(base, value)).normalize().to_str_lossy()
+}
+
+priv fn worktree(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dot = "$root/.git"
+    let .Ok(marker) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dot)) else { return false }
+    let git = if marker.kind == .Dir {
+        dot.clone()
+    } else if marker.kind == .File {
+        let data = metadata(dot)?
+        let first = data[..(data.find("\n") ?? data.len())]
+        if !std.text.lower(first).starts_with("gitdir:") { return false }
+        let path = first[7..].trim()
+        if path.is_empty() { return false }
+        resolve(root, path)
+    } else { return false }
+    if common(git) { return true }
+    if !kind("$git/HEAD", .File) || !kind("$git/commondir", .File) { return false }
+    let parent = metadata("$git/commondir")?.trim()
+    !parent.is_empty() && common(resolve(git, parent))
+}
+
+priv fn bare_config(data: str) -> bool {
+    let core = false
+    for raw in data.lines() {
+        let line = std.text.lower(raw.trim())
+        if line.starts_with("[") {
+            if (try line.find("]")) is .Ok(end) {
+                core = line[1..end].trim() == "core"
+                continue
+            }
+        }
+        if !core { continue }
+        let .Ok(pair) = try std.text.split_once(line, "=") else { continue }
+        if pair.before.trim() != "bare" { continue }
+        let text = pair.after.trim()
+        let quote: u8 = 0
+        let escaped = false
+        let end = text.len()
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            if escaped { escaped = false; continue }
+            if b == 92 { escaped = true; continue }
+            if quote != 0 {
+                if quote == b { quote = 0 }
+            } else if b == 34 || b == 39 {
+                quote = b
+            } else if b == 35 || b == 59 {
+                end = i
+                break
+            }
+        }
+        let s = text[..end].trim()
+        let quoted = s.len() >= 2 && (s.byte(0) == 34 || s.byte(0) == 39) && s.byte(0) == s.byte(s.len() - 1)
+        let value = if quoted { s[1..s.len() - 1].clone() } else { s.clone() }
+        return !value.is_empty() && value != "false" && value != "no" && value != "off" && value != "0"
+    }
+    true
+}
+
+priv fn repository(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    worktree(root)? || (common(root) && kind("$root/config", .File) && bare_config(metadata("$root/config")?))
+}
+
+test "bare repository config only reads core" {
+    assert bare_config("[remote]\nbare = false")
+    assert !bare_config("[Core]\n Bare = 'OFF' ; note")
+}

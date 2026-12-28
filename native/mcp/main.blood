@@ -1,0 +1,141 @@
+namespace mcp
+
+priv extern service Socket {
+    fn connect(path: [u8]) -> i32 = "shim_connect"
+    fn wait(fd: i32, want: i32) -> i32 = "shim_poll"
+    fn read(fd: i32, mut bytes: [u8]) -> i64 = "shim_read"
+    fn write(fd: i32, bytes: [u8]) -> i64 = "shim_write"
+    fn end(fd: i32) = "shim_end"
+}
+
+priv struct Lines {
+    pending: std.bytes.Bytes,
+    limit: u64,
+}
+
+// Match the JS shim's String.trim whitespace without copying a whole line.
+priv fn blank(s: str) -> bool {
+    for c in s.chars() {
+        match c {
+            32 | 160 | 5760 | 8232 | 8233 | 8239 | 8287 | 12288 | 65279 => {}
+            x if (x >= 9 && x <= 13) || (x >= 8192 && x <= 8202) => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn emit(mut lines: Lines, mut out: std.bytes.Bytes) {
+    let bytes = std.mem.replace(mut lines.pending, std.bytes.Bytes.new())
+    let line = std.bytes.Bytes.into_str_lossy(move bytes)
+    if !blank(line) {
+        let end = if line.ends_with("\r") { line.len() - 1 } else { line.len() }
+        out.push_str(line[..end])
+        out.push_byte(10)
+    }
+}
+
+// A pending CR is free only until the next byte distinguishes CRLF from payload.
+priv fn feed(mut lines: Lines, bytes: [u8], mut out: std.bytes.Bytes) -> bool {
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == 10 {
+            lines.pending.push_bytes(bytes[start..i])
+            emit(mut lines, mut out)
+            start = i + 1
+        } else if lines.pending.len() + i - start >= lines.limit {
+            if bytes[i] != 13 || lines.pending.len() + i - start > lines.limit { return false }
+        }
+    }
+    lines.pending.push_bytes(bytes[start..])
+    true
+}
+
+priv fn report(message: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes("yuki local mcp shim: $message\n")?
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Socket } { run()? }
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, Socket } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 1 { return 1 }
+    let fd = Socket.connect(std.bytes.of_str(args[0]))
+    if fd < 0 { return report("connection failed")? }
+    let raw = std.os.env("YUKI_MCP_SHIM_MAX_LINE_BYTES") ?? ""
+    let max = std.num.parse_u64(raw) ?? 0
+    let lines = Lines { pending: std.bytes.Bytes.new(), limit: if max > 0 { max } else { 64 * 1024 * 1024 } }
+    let input = Vec.filled<u8>(32768, 0)
+    let reply = Vec.filled<u8>(32768, 0)
+    let request = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    let written: u64 = 0
+    let count: u64 = 0
+    let eof = false
+    let ended = false
+    let overflow = false
+    loop {
+        let want: i32 = if written < count { 8 } else { 2 }
+        if sent < request.len() {
+            want |= 4
+        } else if overflow {
+            return report("stdio line exceeded maximum length")?
+        } else if !eof {
+            want |= 1
+        } else if !ended {
+            Socket.end(fd)
+            ended = true
+        }
+        let ready = Socket.wait(fd, want)
+        if ready < 0 { return report("poll failed")? }
+        if ready & 8 != 0 {
+            let n = Socket.write(1, reply[written..count])
+            if n < 0 { return 1 }
+            written += n.to_u64()
+        }
+        if ready & 2 != 0 {
+            let n = Socket.read(fd, mut reply)
+            if n == 0 { return 0 }
+            if n == -1 { return report("socket read failed")? }
+            if n > 0 {
+                count = n.to_u64()
+                written = 0
+            }
+        }
+        if ready & 4 != 0 {
+            let n = Socket.write(fd, request.view_of()[sent..])
+            if n < 0 { return report("socket write failed")? }
+            sent += n.to_u64()
+        }
+        if ready & 1 != 0 {
+            let n = Socket.read(0, mut input)
+            if n == -1 { return report("stdin read failed")? }
+            request.clear()
+            sent = 0
+            if n == 0 {
+                eof = true
+                emit(mut lines, mut request)
+            } else if n > 0 && !feed(mut lines, input[..n.to_u64()], mut request) {
+                overflow = true
+            }
+        }
+    }
+}
+
+test "byte cap is independent of UTF-8 and CRLF chunk boundaries" {
+    assert blank("　\t")
+    let bytes = std.bytes.of_str("猫\r\n\n  \nend")
+    for split in 0..=bytes.len() {
+        let lines = Lines { pending: std.bytes.Bytes.new(), limit: 3 }
+        let out = std.bytes.Bytes.new()
+        assert feed(mut lines, bytes[..split], mut out)
+        assert feed(mut lines, bytes[split..], mut out)
+        emit(mut lines, mut out)
+        assert out.to_str()? == "猫\nend\n"
+        assert feed(mut lines, b"abc\r", mut out)
+        assert !feed(mut lines, b"x", mut out)
+    }
+}
