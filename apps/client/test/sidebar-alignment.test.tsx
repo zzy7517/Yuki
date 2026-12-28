@@ -172,12 +172,12 @@ test("sidebar mode switch and inbox action align with row edges and content", as
       colorScheme,
       urlScheme: "yuki://fixture/inbox-sidebar/single-leader",
     });
-    await app.waitFor("label:经典");
+    await app.waitFor("role:tab[项目]");
     const check = (width: number) => {
       const sidebar = expectPresent(app.layout("id:desktop-sidebar"));
       expect(sidebar.width).toBe(width);
       const header = expectPresent(app.layout("id:chat-list-head"));
-      const classic = expectPresent(app.layout("label:经典"));
+      const projectsTab = expectPresent(app.layout("role:tab[项目]"));
       const tasks = expectPresent(
         app.layout("id:chat-list-head >> label:任务"),
       );
@@ -188,28 +188,39 @@ test("sidebar mode switch and inbox action align with row edges and content", as
       );
       const left = sidebar.x + space[16];
       expect(preview.x).toBe(sidebar.x + space[8]);
-      expect(classic.x).toBe(preview.x);
+      expect(projectsTab.x).toBe(preview.x);
       expect(more.x).toBe(preview.x);
-      expect(expectPresent(app.layout("text:经典")).x).toBe(left);
+      expect(
+        expectPresent(app.layout("id:chat-list-head >> text:项目")).x,
+      ).toBe(left);
       expect(expectPresent(app.layout("text:再显示 1 条")).x).toBe(left);
       for (const page of ["projects", "artifacts", "schedules", "pending"]) {
         expect(expectPresent(app.layout(`id:sidebar-nav-icon-${page}`)).x).toBe(
           left,
         );
       }
-      for (const button of [classic, tasks, search]) {
+      for (const button of [projectsTab, tasks, search]) {
         expect(button.height).toBe(control.sm);
         expect(button.y + button.height / 2).toBe(header.y + header.height / 2);
       }
     };
+    expect(app.shows("role:button[项目]")).toBe(true);
+    expect(app.accessibility("role:tab[项目]")?.selected).toBe(true);
     check(sizes.sidebar);
     await app.drag("label:调整侧栏宽度", { x: -40 });
     await app.press("id:chat-list-head >> label:任务");
+    expect(app.accessibility("role:tab[任务]")?.selected).toBe(true);
+    await app.press("role:button[项目]");
+    expect(app.accessibility("role:button[项目]")?.selected).toBe(true);
+    expect(app.accessibility("role:tab[任务]")?.selected).toBe(true);
+    await app.press("role:tab[项目]");
+    expect(app.accessibility("role:button[项目]")?.selected).toBe(true);
+    expect(app.accessibility("role:tab[项目]")?.selected).toBe(true);
     check(paneLimits.sidebar.min);
     await app.drag("label:调整侧栏宽度", { x: 200 });
     check(paneLimits.sidebar.max);
     await app.press("label:收起侧栏");
-    expect(app.shows("label:经典")).toBe(false);
+    expect(app.shows("role:tab[项目]")).toBe(false);
     expect(app.shows("label:再显示 1 条")).toBe(false);
     app.dispose();
   }

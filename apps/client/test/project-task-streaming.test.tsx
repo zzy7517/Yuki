@@ -1,4 +1,4 @@
-import { avatar, icon, space } from "../src/ui";
+import { icon } from "../src/ui";
 import { expectPresent } from "../../../test/expect-present";
 import { expect, open } from "nsh/test";
 import { test } from "./async-test";
@@ -188,10 +188,10 @@ for (const scheme of ["light", "dark"] as const) {
       const activeLogo = expectPresent(app.layout(logo));
       const activeTitle = expectPresent(app.layout(title));
 
-      expect(activeRow.height).toBe(space[32]);
+      expect(activeRow.height).toBe(26);
       expect(activeMark.width).toBe(icon.sm);
       expect(activeMark.height).toBe(icon.sm);
-      expect(activeLogo.width).toBe(avatar.sm);
+      expect(activeLogo.width).toBe(icon.sm);
 
       await app.press("label:219 idle r1");
       await expectPresent(app.clock).runFor(300);

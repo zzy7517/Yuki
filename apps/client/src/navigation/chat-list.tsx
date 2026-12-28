@@ -14,6 +14,8 @@ export function ChatList(props: ChatPanelProps): JSX.Element {
   const rows = createChatRows(state);
   const { catalog, actions } = state;
   const { phone } = catalog;
+  const leaderFirst = (): boolean =>
+    props.inSidebar === true && props.collapsed !== true;
   const background = (): string => {
     if (phone()) {
       return c().canvas;
@@ -37,8 +39,13 @@ export function ChatList(props: ChatPanelProps): JSX.Element {
           borderColor: c().border,
         }}
       >
+        <If when={leaderFirst()}>
+          <ChatLeader state={state} rows={rows} />
+        </If>
         <ChatToolbar state={state} />
-        <ChatLeader state={state} rows={rows} />
+        <If when={!leaderFirst()}>
+          <ChatLeader state={state} rows={rows} />
+        </If>
         <ChatListContent state={state} rows={rows} />
         <ChatDialogs catalog={catalog} actions={actions} workspaceMenus />
       </View>

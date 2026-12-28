@@ -80,6 +80,9 @@ test("the built-in pair keeps warm light surfaces and softens dark reading contr
     expect(sidebar).toBeGreaterThanOrEqual(7);
     expect(sidebar).toBeLessThan(prose);
     expect(contrast(c.muted, c.surface)).toBeLessThan(sidebar);
+    const later = contrast(c.laterInk, c.surface);
+    expect(later).toBeGreaterThanOrEqual(4.5);
+    expect(later).toBeLessThan(contrast(c.muted, c.surface));
   }
 });
 

@@ -1,4 +1,4 @@
-import { avatar } from "../src/ui";
+import { icon } from "../src/ui";
 import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { codexLeaderCaption } from "../src/components/runtime-mark";
@@ -119,10 +119,10 @@ test("a narrow sidebar hides the Leader caption, and a long model truncates besi
     ),
   );
   expect(logo.clipped).toBe(false);
-  expect(logo.width).toBe(avatar.sm);
+  expect(logo.width).toBe(icon.sm);
   expect(model.x).toBeGreaterThanOrEqual(logo.x + logo.width);
   expect(model.x + model.width).toBeLessThanOrEqual(row.x + row.width + 1);
-  expect(row.height).toBe(76);
+  expect(row.height).toBe(64);
 
   await app.press("label:Narrow sidebar");
   await app.waitUntil(() => !app.shows(`${list}id:global-leader-runtime-mark`));
@@ -134,7 +134,7 @@ test("a narrow sidebar hides the Leader caption, and a long model truncates besi
     ),
   ).toBe(false);
   expect(expectPresent(app.layout(`${list}id:global-leader-row`)).height).toBe(
-    76,
+    64,
   );
   expect(
     expectPresent(app.layout(`${list}id:global-leader-avatar`)).clipped,

@@ -68,7 +68,6 @@ import {
   border,
   control,
   icon,
-  opacity,
   radius,
   space,
   weight,
@@ -536,6 +535,8 @@ interface TaskLayout {
   toggle: (id: string) => void;
 }
 
+const taskRowHeight = control.sm + space[2];
+const taskRowGap = space[4] + space[2];
 const taskMenuWidth = 172;
 const taskSheetHeaderHeight = 36;
 
@@ -560,22 +561,19 @@ function ProjectTask(props: {
   // while restoring full contrast on hover, keyboard focus, active task context, or a live run.
   const quietLater = (): boolean =>
     props.task.status === "later" && !running(props.task);
-  const receded = (): boolean =>
-    quietLater() &&
+  const quietMark = (): boolean =>
+    !running(props.task) &&
     props.selectedTask !== props.task.id &&
-    !(canHover && hovered()) &&
+    !hovered() &&
     !focused();
-  const recededOpacity = (): 0.7 | undefined =>
-    receded() ? opacity.muted : undefined;
-  const setHovered = (next: boolean): void => {
-    if (next ? canHover && quietLater() : hovered()) {
-      hovered.set(next);
+  const receded = (): boolean => props.task.status === "later" && quietMark();
+  const detailTone = (): "laterInk" | "muted" =>
+    receded() ? "laterInk" : "muted";
+  const titleTone = (): "ink" | "laterInk" | "mutedInk" => {
+    if (selected()) {
+      return "ink";
     }
-  };
-  const setFocused = (next: boolean): void => {
-    if (next ? quietLater() : focused()) {
-      focused.set(next);
-    }
+    return receded() ? "laterInk" : "mutedInk";
   };
   let target: ViewRef | undefined;
   let wasSelected = false;
@@ -635,8 +633,21 @@ function ProjectTask(props: {
   };
   const hintText = (): string =>
     [project(), state()].filter(Boolean).join(" · ");
-  const indent = (): 8 | 24 | 40 =>
-    props.layout ? (parent() ? space[24] : space[8]) : space[40];
+  const indent = (): number =>
+    props.layout ? (parent() ? space[24] : space[8]) : space[32];
+  const executorMark = (): JSX.Element => (
+    <If when={runtime()}>
+      {(id) => (
+        <RuntimeMark
+          runtime={id()}
+          size={icon.sm}
+          monochrome={quietMark()}
+          tone={quietMark() ? detailTone() : "ink"}
+          testID={`task-runtime-${props.task.id}-${id()}`}
+        />
+      )}
+    </If>
+  );
   return (
     <>
       <View
@@ -644,6 +655,7 @@ function ProjectTask(props: {
           ...row,
           marginLeft: indent(),
           marginRight: space[8],
+          marginBottom: space[1],
           flexShrink: 0,
         }}
       >
@@ -694,16 +706,16 @@ function ProjectTask(props: {
                 : undefined
             }
             onMouseEnter={() => {
-              setHovered(true);
+              hovered.set(canHover);
             }}
             onMouseLeave={() => {
-              setHovered(false);
+              hovered.set(false);
             }}
             onFocusIn={() => {
-              setFocused(true);
+              focused.set(true);
             }}
             onFocusOut={() => {
-              setFocused(false);
+              focused.set(false);
             }}
             focusVisibleStyle={focusRing(c(), "inset")}
             hoverStyle={{
@@ -715,8 +727,8 @@ function ProjectTask(props: {
               flex: 1,
               minWidth: 0,
               paddingHorizontal: space[8],
-              gap: space[8],
-              height: metadata() ? space[48] : space[32],
+              gap: taskRowGap,
+              height: props.layout ? space[40] : taskRowHeight,
               cursor: "pointer",
               borderRadius: radius.md,
               backgroundColor: selected() ? c().selected : "transparent",
@@ -728,7 +740,6 @@ function ProjectTask(props: {
                 width: icon.sm,
                 alignItems: "center",
                 flexShrink: 0,
-                opacity: recededOpacity(),
               }}
             >
               <If
@@ -744,8 +755,8 @@ function ProjectTask(props: {
                       <TaskGlyph
                         sidebar
                         status={props.task.status}
+                        tone={receded() ? "laterInk" : undefined}
                         size={icon.sm}
-                        tone={receded() ? "faint" : undefined}
                         testID={`task-status-glyph-${props.task.id}`}
                       />
                     }
@@ -767,40 +778,41 @@ function ProjectTask(props: {
                 />
               </If>
             </View>
-            <If when={runtime()}>
-              {(id) => (
-                <RuntimeMark
-                  runtime={id()}
-                  size={avatar.sm}
-                  monochrome={receded()}
-                  testID={`task-runtime-${props.task.id}-${id()}`}
-                />
-              )}
-            </If>
+            <If when={!props.layout}>{executorMark()}</If>
             <View
               testID={`task-title-${props.task.id}`}
-              style={{
-                flex: 1,
-                minWidth: 0,
-                opacity: recededOpacity(),
-              }}
+              style={{ flex: 1, minWidth: 0 }}
             >
               <Label
                 variant="small"
-                tone={selected() ? "ink" : receded() ? "faint" : "mutedInk"}
+                tone={titleTone()}
                 weight={selected() ? weight.medium : weight.regular}
                 lines={1}
               >
-                {props.layout ? title() : props.task.title}
+                {props.task.title}
               </Label>
-              <If when={metadata()}>
-                <Label
-                  lines={1}
-                  variant="caption"
-                  tone={receded() ? "faint" : "muted"}
-                >
-                  {metadata()}
-                </Label>
+              <If when={props.layout}>
+                <View style={{ ...row, gap: space[4] }}>
+                  {executorMark()}
+                  <Label
+                    variant="caption"
+                    tone={detailTone()}
+                    lines={1}
+                    style={{ flexShrink: 0 }}
+                  >
+                    {`#${props.task.number}`}
+                  </Label>
+                  <If when={metadata()}>
+                    <Label
+                      variant="caption"
+                      tone={detailTone()}
+                      lines={1}
+                      style={{ flex: 1, minWidth: 0 }}
+                    >
+                      {metadata()}
+                    </Label>
+                  </If>
+                </View>
               </If>
             </View>
             <TaskPinMark
@@ -864,12 +876,9 @@ function ProjectTask(props: {
             <If when={!props.layout && quietLater()}>
               <View
                 testID={`task-later-${props.task.id}`}
-                style={{
-                  flexShrink: 0,
-                  opacity: recededOpacity(),
-                }}
+                style={{ flexShrink: 0 }}
               >
-                <Label variant="caption" tone={receded() ? "faint" : "muted"}>
+                <Label variant="caption" tone={detailTone()}>
                   {state()}
                 </Label>
               </View>

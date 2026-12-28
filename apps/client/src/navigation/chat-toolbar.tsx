@@ -206,7 +206,7 @@ export function ChatToolbar(input: { state: ChatListState }): JSX.Element {
           ...(props.inSidebar === true &&
           work.available() &&
           props.collapsed !== true
-            ? { paddingLeft: space[8] }
+            ? { paddingLeft: space[8], borderBottomWidth: 0 }
             : {}),
           ...(props.collapsed === true
             ? { justifyContent: "center", paddingHorizontal: 0 }
@@ -235,7 +235,7 @@ export function ChatToolbar(input: { state: ChatListState }): JSX.Element {
                 <If when={work.available()}>
                   <Segmented<"classic" | "tasks">
                     options={[
-                      { value: "classic", label: uiText("sidebarClassic") },
+                      { value: "classic", label: text("projects") },
                       { value: "tasks", label: uiText("sidebarTasks") },
                     ]}
                     subtle

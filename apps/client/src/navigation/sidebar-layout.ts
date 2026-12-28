@@ -1,13 +1,21 @@
 import { type ViewRef, signal, windowSize } from "nsh";
+import { leaderBlockHeight } from "./global-leader-row";
 import { type ChatListProps } from "./chat-list-props";
 import { type Navigation } from "./routes";
 import { useFocusArea } from "../app/focus-areas";
 import { paneWidth } from "../app/pane-width";
 import { useHost } from "../services/host";
-import { space } from "../ui";
+import { control, space } from "../ui";
 import { WindowChrome as useWindowChrome } from "../ui/desktop-frame";
 
 const sidebarWidth = (): number => paneWidth("sidebar");
+
+/**
+ * Reserve the toolbar and at least two rows of the chat list. What is above it gives way
+ * first: the navigation's own items are fixed, and the inbox section among them is the one
+ * part that shrinks (`InboxSection`), its rows scrolling inside what is left.
+ */
+const listReserve = space[32] + space[48] * 2 + space[24];
 
 export type DesktopSidebarProps = Navigation &
   Omit<ChatListProps, "layout"> & {
@@ -23,7 +31,7 @@ export type DesktopSidebarProps = Navigation &
 
 export interface SidebarLayout {
   chrome: ReturnType<typeof useWindowChrome>;
-  leader: () => boolean;
+  chatListLeast: () => number;
   extra: () => number;
   navigationHeight: () => number;
   sidebarWidth: () => number;
@@ -37,9 +45,8 @@ export function useSidebarLayout(props: DesktopSidebarProps): SidebarLayout {
   const host = useHost();
   const chrome = useWindowChrome();
   const leader = (): boolean => host.can("conversations.ensureGlobalLeader");
-  // Keep the pinned chat near the upper third by varying the real controls,
-  // never by leaving a blank spacer above it. The native title bar already
-  // provides part of that height on macOS.
+  // Let short windows compress the header. Extra height belongs to the work list
+  // in the expanded sidebar, while the icon rail keeps its variable spacing.
   const extra = (): number => {
     if (!leader()) {
       return 0;
@@ -47,10 +54,13 @@ export function useSidebarLayout(props: DesktopSidebarProps): SidebarLayout {
     const available = windowSize().height - chrome().topInset;
     return Math.max(
       -space[4],
-      Math.min(space[12], Math.round((available - 768) / 32)),
+      Math.min(
+        props.collapsed ? space[12] : 0,
+        Math.round((available - 768) / 32),
+      ),
     );
   };
-  const navigationHeight = (): number => space[32] + extra();
+  const navigationHeight = (): number => (leader() ? control.md : space[32]);
   let focusToggle = false;
   let sidebarNode: ViewRef | null = null;
   const holdsFocus = signal(false);
@@ -77,7 +87,7 @@ export function useSidebarLayout(props: DesktopSidebarProps): SidebarLayout {
   };
   return {
     chrome,
-    leader,
+    chatListLeast: () => listReserve + (leader() ? leaderBlockHeight : 0),
     extra,
     navigationHeight,
     sidebarWidth,
