@@ -225,22 +225,18 @@ for (const scheme of ["light", "dark"] as const) {
   });
 }
 
-test("task-tree mode keeps quiet later recession without duplicating the right-edge label", async () => {
+test("task mode shows one quiet Later label on the right and none for a running task", async () => {
   const c = palette("dark");
   const app = await sidebar({ scheme: "dark", locale: "zh-CN" });
   await app.press("label:Tasks mode");
-  await app.waitFor(
-    `${side}id:project-task-task-later-top >> text:Setsuna · 晚点再看`,
-  );
 
-  // Second-line metadata already carries 晚点再看, so no duplicate right-edge label.
-  expect(app.shows("id:task-later-task-later-top")).toBe(false);
+  expect(app.count("id:project-task-task-later-top >> text:晚点再看")).toBe(1);
+  expect(app.shows("id:task-later-task-later-running")).toBe(false);
   expect(
     near(app.viewStyle("id:task-title-task-later-top")?.effectiveOpacity, 1),
   ).toBe(true);
   expect(
-    app.spanStyle("id:task-title-task-later-top >> text:Setsuna · 晚点再看")
-      .color,
+    app.spanStyle("id:task-later-task-later-top >> text:晚点再看").color,
   ).toBe(rgba(c.laterInk));
   expect(
     near(
@@ -250,27 +246,44 @@ test("task-tree mode keeps quiet later recession without duplicating the right-e
   ).toBe(true);
 });
 
-test("task mode preserves the title width and places the number and runtime with project metadata", async () => {
+test("task and project modes share a single compact row without visible project or task number", async () => {
   const app = await sidebar();
   await app.drag("label:Resize sidebar", { x: -80 });
+  const row = "id:project-task-task-later-top";
+  const projectRow = expectPresent(app.layout(row));
+  const projectTitle = expectPresent(
+    app.layout("id:task-title-task-later-top"),
+  );
   await app.press("role:tab[Tasks]");
-  const name =
-    "id:task-title-task-later-top >> text:Investigate Windows tray icon";
-  const number = "id:task-title-task-later-top >> text:#409";
+  const taskRow = expectPresent(app.layout(row));
+  expect(taskRow.height).toBe(projectRow.height);
+  expect(taskRow.x).toBe(projectRow.x);
+  const visible = app.texts(row).join("");
+  expect(visible).not.toContain("Setsuna");
+  expect(visible).not.toContain("#409");
+  expect(app.accessibility(row)?.label).toBe(
+    "#409 Investigate Windows tray icon",
+  );
+  const status = expectPresent(app.layout("id:task-status-task-later-top"));
   const mark = expectPresent(
     app.layout("id:task-runtime-task-later-top-claude"),
   );
-  const title = expectPresent(app.layout(name));
-  const id = expectPresent(app.layout(number));
-  expect(app.spanStyle(name).fontSize).toBe(13);
-  expect(app.spanStyle(number).fontSize).toBe(12);
-  expect(id.y).toBeGreaterThanOrEqual(title.y + title.height);
-  expect(mark.x).toBe(title.x);
-  expect(mark.width).toBe(icon.sm);
-  expect(mark.y + mark.height / 2).toBe(id.y + id.height / 2);
+  const title = expectPresent(app.layout("id:task-title-task-later-top"));
+  const later = expectPresent(app.layout("id:task-later-task-later-top"));
   expect(
-    expectPresent(app.layout("id:project-task-task-later-top")).height,
-  ).toBe(space[40]);
-  expect(id.clipped).toBe(false);
+    app.spanStyle(
+      "id:task-title-task-later-top >> text:Investigate Windows tray icon",
+    ).fontSize,
+  ).toBe(13);
+  expect(title.width).toBe(projectTitle.width);
+  expect(title.x).toBe(projectTitle.x);
+  expect(mark.width).toBe(icon.sm);
+  expect(mark.x - status.x - status.width).toBe(6);
+  expect(title.x - mark.x - mark.width).toBe(6);
+  expect(title.x + title.width).toBeLessThanOrEqual(later.x);
+  for (const item of [status, mark, title, later]) {
+    expect(item.y + item.height / 2).toBe(taskRow.y + taskRow.height / 2);
+    expect(item.clipped).toBe(false);
+  }
   expect(app.shows("role:tab[Projects]")).toBe(true);
 });

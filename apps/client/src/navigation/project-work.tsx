@@ -557,10 +557,13 @@ function ProjectTask(props: {
     isTaskPinnable(props.task) && host.can("tasks.update");
   const hovered = signal(false);
   const focused = signal(false);
+  const showMutedStatus = (): boolean =>
+    (props.task.status === "later" && !running(props.task)) ||
+    props.task.status === "backlog" ||
+    props.task.status === "done" ||
+    props.task.status === "cancelled";
   // Quiet `later` tasks visually recede in the sidebar without folding or reordering,
   // while restoring full contrast on hover, keyboard focus, active task context, or a live run.
-  const quietLater = (): boolean =>
-    props.task.status === "later" && !running(props.task);
   const quietMark = (): boolean =>
     !running(props.task) &&
     props.selectedTask !== props.task.id &&
@@ -592,8 +595,6 @@ function ProjectTask(props: {
   const folded = (): boolean | undefined =>
     props.layout?.folded.has(props.task.id);
   const count = (): number => branch()?.children.length ?? 0;
-  const project = (): string | undefined =>
-    props.layout?.labels.get(props.task.projectId ?? "");
   const title = (): string => `#${props.task.number} ${props.task.title}`;
   const runtime = (): string | undefined =>
     taskExecutorRuntime(props.task, host.agentDisplay);
@@ -607,12 +608,8 @@ function ProjectTask(props: {
       ? runStateText(runStatus, "log")
       : statusName(status);
   };
-  const metadata = (): string => {
-    if (!props.layout) {
-      return "";
-    }
+  const hintText = (): string => {
     const above = parent();
-    const showProject = !above || above.task.projectId !== props.task.projectId;
     return [
       above &&
       (props.task.parentId === undefined ||
@@ -622,32 +619,14 @@ function ProjectTask(props: {
         : above?.parent
           ? `#${above.task.number}`
           : undefined,
-      showProject ? (project() ?? uiText("chatUnknownFolder")) : undefined,
-      ["backlog", "done", "cancelled"].includes(props.task.status) ||
-      (props.task.status === "later" && !running(props.task))
-        ? state()
-        : undefined,
+      props.layout?.labels.get(props.task.projectId ?? ""),
+      state(),
     ]
       .filter(Boolean)
       .join(" · ");
   };
-  const hintText = (): string =>
-    [project(), state()].filter(Boolean).join(" · ");
   const indent = (): number =>
     props.layout ? (parent() ? space[24] : space[8]) : space[32];
-  const executorMark = (): JSX.Element => (
-    <If when={runtime()}>
-      {(id) => (
-        <RuntimeMark
-          runtime={id()}
-          size={icon.sm}
-          monochrome={quietMark()}
-          tone={quietMark() ? detailTone() : "ink"}
-          testID={`task-runtime-${props.task.id}-${id()}`}
-        />
-      )}
-    </If>
-  );
   return (
     <>
       <View
@@ -728,7 +707,7 @@ function ProjectTask(props: {
               minWidth: 0,
               paddingHorizontal: space[8],
               gap: taskRowGap,
-              height: props.layout ? space[40] : taskRowHeight,
+              height: taskRowHeight,
               cursor: "pointer",
               borderRadius: radius.md,
               backgroundColor: selected() ? c().selected : "transparent",
@@ -778,7 +757,17 @@ function ProjectTask(props: {
                 />
               </If>
             </View>
-            <If when={!props.layout}>{executorMark()}</If>
+            <If when={runtime()}>
+              {(id) => (
+                <RuntimeMark
+                  runtime={id()}
+                  size={icon.sm}
+                  monochrome={quietMark()}
+                  tone={quietMark() ? detailTone() : "ink"}
+                  testID={`task-runtime-${props.task.id}-${id()}`}
+                />
+              )}
+            </If>
             <View
               testID={`task-title-${props.task.id}`}
               style={{ flex: 1, minWidth: 0 }}
@@ -791,29 +780,6 @@ function ProjectTask(props: {
               >
                 {props.task.title}
               </Label>
-              <If when={props.layout}>
-                <View style={{ ...row, gap: space[4] }}>
-                  {executorMark()}
-                  <Label
-                    variant="caption"
-                    tone={detailTone()}
-                    lines={1}
-                    style={{ flexShrink: 0 }}
-                  >
-                    {`#${props.task.number}`}
-                  </Label>
-                  <If when={metadata()}>
-                    <Label
-                      variant="caption"
-                      tone={detailTone()}
-                      lines={1}
-                      style={{ flex: 1, minWidth: 0 }}
-                    >
-                      {metadata()}
-                    </Label>
-                  </If>
-                </View>
-              </If>
             </View>
             <TaskPinMark
               pinned={props.task.pinned}
@@ -873,9 +839,13 @@ function ProjectTask(props: {
                 </Label>
               </View>
             </If>
-            <If when={!props.layout && quietLater()}>
+            <If when={showMutedStatus()}>
               <View
-                testID={`task-later-${props.task.id}`}
+                testID={
+                  props.task.status === "later"
+                    ? `task-later-${props.task.id}`
+                    : undefined
+                }
                 style={{ flexShrink: 0 }}
               >
                 <Label variant="caption" tone={detailTone()}>
