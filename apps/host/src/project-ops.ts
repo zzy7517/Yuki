@@ -20,11 +20,6 @@ export function registerProjectOps(context: ProjectOpsDeps): void {
     schedules,
     deps,
     sessions,
-    agents,
-    places,
-    ssh,
-    primary,
-    machineOf,
   } = context;
   /** A project that moved the lists: the recent places show it, and so does the page. */
   const projectMoved = (directoryChange?: string): void => {
@@ -86,16 +81,7 @@ export function registerProjectOps(context: ProjectOpsDeps): void {
   });
   offs.push(offDelete);
   registerDirectoryOps(context, projectMoved);
-  offs.push(
-    registerProjectGitOps({
-      wire,
-      projects,
-      agents,
-      places,
-      ssh,
-      primary,
-      machineOf,
-      projectMoved,
-    }),
-  );
+  registerProjectGitOps({ ...context, projectMoved }, (release) => {
+    offs.push(release);
+  });
 }

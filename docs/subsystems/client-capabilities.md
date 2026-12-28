@@ -82,7 +82,7 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 [工具栏](../../apps/client/src/pages/chat/browser-toolbar.tsx)显示该标签页控制台缓冲区中可查看的网页错误数。主机声明 [taskWorkspace.browserConsole](../../apps/host/src/pipe/browser-ops.ts) 时，点击可查看最近 20 条错误及可用的来源地址，过长的消息和地址会截短。旧主机只显示计数。隐私输入期间隐藏入口并禁止读取，期间产生的记录也不在退出后展示。验证见[标签页测试](../../apps/client/test/center-browser.test.tsx)和[主机端到端测试](../../apps/host/test/browser-mcp-and-wire.test.ts)。
 
-[主机装配](../../apps/host/src/product.ts)统一持有操作和状态的注销函数。[协作](../../apps/host/src/collab/wire.ts)和 [LayerFS](../../apps/host/src/layerfs-ops.ts)分别注册各自的操作并返回清理函数。[生命周期测试](../../apps/host/test/product-dispose.test.ts)在连接仍打开时释放产品，确认机器资源、协作和 LayerFS 操作已经不可调用。
+[主机装配](../../apps/host/src/product.ts)统一持有操作和状态的注销函数。[协作](../../apps/host/src/collab/wire.ts)和 [LayerFS](../../apps/host/src/layerfs-ops.ts)分别注册各自的操作并返回清理函数。[项目 Git 操作](../../apps/host/src/project-git-ops.ts)每注册成功一项就交给主机登记。后续注册发生冲突时，主机按相反顺序撤销本次注册，保留原有操作。[生命周期测试](../../apps/host/test/product-dispose.test.ts)覆盖注册冲突和正常释放，确认连接仍打开时已释放的操作不可调用。
 
 ## 自动建议下一句
 

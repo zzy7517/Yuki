@@ -96,11 +96,15 @@ export async function addGitProject(
   projectMoved(bound.record.id);
   return { project: projects.view(bound.record), existed: false };
 }
-/** Register cross-machine Git project Wire operations on `projects`. */
-export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
+
+/** Give the product each release immediately so a later conflict can unwind earlier operations. */
+export function registerProjectGitOps(
+  deps: ProjectGitOpsDeps,
+  onDispose: (release: () => void) => void,
+): void {
   const { wire, projects, agents, ssh, primary, machineOf, projectMoved } =
     deps;
-  const offs = [
+  onDispose(
     op(wire, "projects", "createGit", (args) => {
       const raw = args.raw("repos");
       if (!Array.isArray(raw)) {
@@ -133,6 +137,8 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
       projectMoved(project.id);
       return { project: projects.view(project) };
     }),
+  );
+  onDispose(
     op(wire, "projects", "addRepo", (args) => {
       const addedRepo = projects.addRepo({
         projectId: args.string("projectId"),
@@ -146,6 +152,8 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
         repo: addedRepo.repo,
       };
     }),
+  );
+  onDispose(
     op(wire, "projects", "setDirectoryDefaultBranch", (args) => {
       const branch = args.nullableString("defaultBranch");
       if (branch === undefined) {
@@ -159,6 +167,8 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
       projectMoved(project.id);
       return { project: projects.view(project) };
     }),
+  );
+  onDispose(
     op(wire, "projects", "updateRepo", (args) => {
       const updatedRepo = projects.updateRepo({
         projectId: args.string("projectId"),
@@ -173,6 +183,8 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
         repo: updatedRepo.repo,
       };
     }),
+  );
+  onDispose(
     op(wire, "projects", "removeRepo", (args) => {
       const project = projects.removeRepo({
         projectId: args.string("projectId"),
@@ -181,8 +193,10 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
       projectMoved(project.id);
       return { project: projects.view(project) };
     }),
-    registerProjectBranches(deps),
-    registerCheckoutDiscovery(deps),
+  );
+  onDispose(registerProjectBranches(deps));
+  onDispose(registerCheckoutDiscovery(deps));
+  onDispose(
     op(
       wire,
       "projects",
@@ -261,6 +275,8 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
       },
       { unordered: true },
     ),
+  );
+  onDispose(
     op(wire, "projects", "unbindCheckout", (args) => {
       const machineId = args.nullableString("machineId") ?? primary.id;
       const project = projects.unbindCheckout({
@@ -271,6 +287,8 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
       projectMoved(project.id);
       return { project: projects.view(project) };
     }),
+  );
+  onDispose(
     op(wire, "projects", "setMachineConfig", (args) => {
       const projectId = args.string("projectId");
       const machineId = args.nullableString("machineId") ?? primary.id;
@@ -295,6 +313,8 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
       projectMoved(project.id);
       return { project: projects.view(project) };
     }),
+  );
+  onDispose(
     op(
       wire,
       "projects",
@@ -370,11 +390,5 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
       },
       { unordered: true },
     ),
-  ];
-
-  return () => {
-    for (const off of offs.toReversed()) {
-      off();
-    }
-  };
+  );
 }

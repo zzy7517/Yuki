@@ -157,3 +157,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 102  | 2026-12-28 | [插入消息弹窗读取失败后覆盖了原草稿](102-insert-draft-overwrite.md)                                                   | PR #424           |
 | 103  | 2026-12-27 | [技能复制回退误写用户目录](103-skill-copy-conflict.md)                                                                | PR #424           |
 | 107  | 2026-12-28 | [无项目的历史任务导致客户端收不到项目列表](107-project-list-null-task.md)                                             | PR #426           |
+| 108  | 2026-12-28 | [主机启动失败后残留部分项目 Git 操作](108-project-registration-rollback.md)                                           | PR #426           |
