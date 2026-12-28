@@ -44,6 +44,6 @@
 
 [网关读取](../packages/runtimes/src/magpie-gateway.ts)在账号所在机器上进行。只连接该机 `gateway.json` 记录的回环端口。平时读取 `GET /v1/magpie/quotas/cards`，成功返回的列表决定当前有哪些卡，不拼接磁盘历史。网关不可用时，[文件读取](../packages/runtimes/src/magpie-usage.ts)只接受五分钟内的 `quotas.json` 读数。整个过程无需启动 Magpie 或提供密钥。SSH 机器通过 [runtime.magpieCards](../apps/remote/src/daemon/machine-rpc.ts) 在远端处理。
 
-同一原生来源有一份可用的近期额度时沿用它，缺失或无法确定默认账号时继续原生探测。Vibe 始终使用原生读数。额外服务和多个账号分别展示，保留每个窗口的实际用量、采样时间和可选重置时间。数字为零的窗口照常显示，已过期、无读数和余额行不计入百分比。客户端只收到服务标签、区分账号的序号和不透明标识。
+同一原生来源有一份可用的近期额度时沿用它，缺失或无法确定默认账号时继续原生探测。Mistral Vibe 只使用[原生月额度](../packages/runtimes/src/vibe-account-usage.ts)。网关和磁盘中的 `mistral`、`mistral-vibe` 和 `vibe` 卡片均不额外展示，即使原生读取失败也不会用 API 预算代替 Vibe 额度。额外服务和多个账号分别展示，保留每个窗口的实际用量、采样时间和可选重置时间。数字为零的窗口照常显示，已过期、无读数和余额行不计入百分比。客户端只收到服务标签、区分账号的序号和不透明标识。
 
 点击某张卡的刷新按钮后，所在机器重新核对该卡。能唯一定位时才向本机网关发送 `POST /v1/magpie/quotas/refresh`，由 Magpie 刷新对应服务和账号。同一卡片两次主动刷新至少相隔 30 秒。没有网关时只重读缓存。见[网关测试](../packages/runtimes/test/magpie-usage.test.ts)、[主机测试](../apps/host/test/subscription.test.ts)和 [SSH 测试](../apps/host/test/subscription-ssh.test.ts)。

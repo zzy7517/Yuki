@@ -57,6 +57,24 @@ describe("saved Magpie allowances", () => {
     });
     expect(JSON.stringify(cards)).not.toContain("private");
   });
+  it("leaves Mistral to the native Vibe reader and keeps Magpie-only plans", () => {
+    const month = { name: "Month", used: 42 };
+    const api = { name: "API · Month", used: 100 };
+    const cards = projectMagpie(
+      {
+        direct: card("mistral", [month, api]),
+        plugin: card("mistral-vibe", [month]),
+        legacy: card("vibe", [month]),
+        glm: card("zhipu", [{ name: "7 days", used: 19 }]),
+      },
+      now,
+    );
+    expect(cards.vibe).toBeUndefined();
+    expect(cards.accounts).toMatchObject([
+      { label: "智谱 GLM", windows: [{ usedRatio: 0.19 }] },
+    ]);
+  });
+
   it("falls back on expired, unread, ambiguous and missing cards", async () => {
     const q = card("claude", [{ name: "7 days", used: 11 }]);
     expect(projectMagpie({ a: q, b: q }, now)).toEqual({});
@@ -144,7 +162,15 @@ it("discovers the local gateway without contacting vendors and refreshes just on
         { name: "empty" },
       ],
     }));
-    res.end(JSON.stringify({ object: "list", data }));
+    const mistral = {
+      provider: "mistral",
+      readAt,
+      windows: [
+        { name: "Month", used: 42 },
+        { name: "API · Month", used: 100 },
+      ],
+    };
+    res.end(JSON.stringify({ object: "list", data: [...data, mistral] }));
   });
   await new Promise<void>((resolve) => {
     server.listen(0, "127.0.0.1", resolve);
