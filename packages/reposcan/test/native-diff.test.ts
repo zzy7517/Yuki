@@ -68,3 +68,32 @@ it("charges escaped batch keys, UTF-8 and delimiters even on the first item", ()
   expect(diffRemaining(cost, entry, key)).toBe(0);
   expect(diffRemaining(cost - 1, entry, key)).toBe(-1);
 });
+
+it("keeps an exactly full wire reply and clips one extra byte after UTF-16 truncation", () => {
+  // The first hunk ends on half a surrogate pair. A second hunk exercises
+  // both array separators and all the different JSON text widths.
+  const prefix = [
+    "@@ -0,0 +1 @@ 🌳",
+    `+${"x".repeat(1999)}🌳`,
+    '@@ -1 +2,1001 @@ "more"',
+    ' \0\b\t\v\f\r"\\\u007F\u0080\u07FF\u0800雪🌳\uD800',
+  ].join("\n");
+  const path = '🌳"\t';
+  const patch = (width: number, extra: number): string =>
+    [
+      prefix,
+      ...Array.from(
+        { length: 1000 },
+        (_, i) => `+${"a".repeat(width + Number(i < extra))}`,
+      ),
+    ].join("\n");
+  const sample = readDiffOutput(path, patch(0, 0), "patch");
+  const room = 1792 * 1024 - Buffer.byteLength(JSON.stringify(sample));
+  const width = Math.floor(room / 1000);
+  const exact = readDiffOutput(path, patch(width, room % 1000), "patch");
+  expect(Buffer.byteLength(JSON.stringify(exact))).toBe(1792 * 1024);
+  expect(exact?.plus).toBe(1001);
+  const over = readDiffOutput(path, patch(width, (room % 1000) + 1), "patch");
+  expect(over?.plus).toBe(1000);
+  expect(over?.hunks[0]?.lines[0]?.text.at(-1)).toBe("\uD83C");
+});

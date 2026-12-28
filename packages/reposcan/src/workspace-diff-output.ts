@@ -1,4 +1,4 @@
-import { limitDiff, unifiedDiff } from "@yuki/native";
+import { unifiedDiff } from "@yuki/native";
 import type { WorkspaceDiffView } from "@yuki/client-contracts";
 
 export {
@@ -15,12 +15,11 @@ export function readDiffOutput(
   out: string,
   format: "git" | "patch" = "git",
 ): WorkspaceDiffView | undefined {
-  const diff = unifiedDiff(
+  return unifiedDiff(
     path,
     out,
     format === "patch",
     LINE_CHARS_MAX,
     DIFF_LINES_MAX,
   );
-  return diff && limitDiff(diff);
 }

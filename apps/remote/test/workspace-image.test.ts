@@ -189,3 +189,25 @@ it("checks IEND itself and rejects multi-frame GIF and animated WebP", async () 
   extended[20] = 2;
   expect(await workspaceImage("image/webp", extended)).toBeUndefined();
 });
+
+it("checks distant PNG checksums and joins one-byte IDATs across empty chunks", async () => {
+  const png = Buffer.from(examples[0][1], "base64");
+  const extra = chunk("prVw", Buffer.alloc(128 * 1024));
+  const chunks = [...png.subarray(41, -16)].map((byte) =>
+    chunk("IDAT", Buffer.from([byte])),
+  );
+  const bytes = Buffer.concat([
+    png.subarray(0, 33),
+    extra,
+    chunk("IDAT", Buffer.alloc(0)),
+    ...chunks,
+    png.subarray(-12),
+  ]);
+  expect(await workspaceImage("image/png", bytes)).toMatchObject({
+    data: bytes.toString("base64"),
+    width: 2,
+    height: 1,
+  });
+  bytes[33 + extra.length - 5] = 1;
+  expect(await workspaceImage("image/png", bytes)).toBeUndefined();
+});

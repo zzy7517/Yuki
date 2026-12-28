@@ -483,12 +483,16 @@ export function diffSections(text) {
 }
 
 const lineKinds = ["", "", "context", "add", "del"];
+// Measure the wire shape once. Blood supplies the escaped text size
+// without ever allocating a JSON string for the full patch.
+const lineOverhead = lineKinds.map((kind) => encodedBytes({ kind, text: "" }));
 export function unifiedDiff(path, text, patch, chars, lines) {
   return scanText(text, (api, r, v, input, args) => {
     r[1] = Number(patch);
     r[11] = chars;
     r[12] = lines;
     const hunks = [];
+    const lineBytes = [];
     let from = null;
     for (;;) {
       const action = api.yuki_diff(...args);
@@ -513,22 +517,26 @@ export function unifiedDiff(path, text, patch, chars, lines) {
           lines: [],
         });
       } else {
+        lineBytes.push(lineOverhead[action] + r[13]);
         hunks.at(-1).lines.push({ kind: lineKinds[action], text: part });
       }
     }
     if (!r[1]) {
       return;
     }
-    return {
-      path,
-      from,
-      change: from === null ? kinds[r[4]] : "renamed",
-      binary: Boolean(r[3]),
-      truncated: Boolean(r[6]),
-      hunks,
-      plus: r[3] ? -1 : r[7],
-      minus: r[3] ? -1 : r[8],
-    };
+    return fitDiff(
+      {
+        path,
+        from,
+        change: from === null ? kinds[r[4]] : "renamed",
+        binary: Boolean(r[3]),
+        truncated: Boolean(r[6]),
+        hunks,
+        plus: r[3] ? -1 : r[7],
+        minus: r[3] ? -1 : r[8],
+      },
+      lineBytes,
+    );
   });
 }
 
@@ -544,8 +552,27 @@ export function diffRemaining(left, item, key) {
   );
 }
 
+// Untracked files already have line objects, without a raw patch.
 export function limitDiff(diff) {
-  const bytes = encodedBytes(diff);
+  return fitDiff(diff, []);
+}
+
+function fitDiff(diff, lineBytes) {
+  // Each empty array already includes its brackets. In the full reply
+  // only adjacent elements need a comma. The clipped form additionally
+  // reserves a separator for each first element, as in the wire budget.
+  const heads = [];
+  let bytes = encodedBytes({ ...diff, hunks: [] });
+  let at = 0;
+  for (const hunk of diff.hunks) {
+    const head = encodedBytes({ ...hunk, lines: [] });
+    bytes += head + Number(heads.length > 0);
+    heads.push(head);
+    for (let i = 0; i < hunk.lines.length; i++) {
+      lineBytes[at] ??= encodedBytes(hunk.lines[i]);
+      bytes += lineBytes[at++] + Number(i > 0);
+    }
+  }
   if (shared.yuki_diff_room(bytes, 0) < 0) {
     return diff;
   }
@@ -555,15 +582,16 @@ export function limitDiff(diff) {
     0,
     0,
   ]);
-  const accept = (item, action) =>
-    transition(state, shared.yuki_clip, encodedBytes(item), action);
-  for (const hunk of diff.hunks) {
+  const accept = (cost, action) =>
+    transition(state, shared.yuki_clip, cost, action);
+  at = 0;
+  for (const [index, hunk] of diff.hunks.entries()) {
     const next = { ...hunk, lines: [] };
-    if (!accept(next, 1)) {
+    if (!accept(heads[index], 1)) {
       break;
     }
     for (const line of hunk.lines) {
-      if (!accept(line, lineKinds.indexOf(line.kind))) {
+      if (!accept(lineBytes[at++], lineKinds.indexOf(line.kind))) {
         break;
       }
       next.lines.push(line);
@@ -610,24 +638,42 @@ export function validMediaHeader(bytes, contentType) {
 
 export function rasterFrame(bytes, mime, crc32) {
   const words = 8;
-  return withBuffer(words * 4 + bytes.length, (api, ptr) => {
+  // PNG checksums and compressed data stay in Node. Only the fixed
+  // prefix (including IHDR) and individual chunk headers enter Wasm.
+  const prefix = mime === "image/png" ? bytes.subarray(0, 45) : bytes;
+  return withBuffer(words * 4 + prefix.length, (api, ptr) => {
     const meta = new Uint32Array(api.memory.buffer, ptr, words);
-    const input = Buffer.from(api.memory.buffer, ptr + words * 4, bytes.length);
-    bytes.copy(input);
-    const args = [ptr + words * 4, bytes.length, ptr, words];
-    if (!api.yuki_image(...args, mediaFormats.get(mime) ?? 0)) {
+    const header = ptr + words * 4;
+    const input = Buffer.from(api.memory.buffer, header, prefix.length);
+    prefix.copy(input);
+    if (
+      !api.yuki_image(
+        header,
+        prefix.length,
+        ptr,
+        words,
+        mediaFormats.get(mime) ?? 0,
+      )
+    ) {
       return;
     }
     const [width, height, , min, max] = meta;
     if (!meta[5]) {
       return { width, height };
     }
-    // The consumed prefix can hold all IDAT bytes seen so far. Compact
-    // in place so tiny chunks cannot retain a large array of views.
+    let data = null;
     let crc = 0;
     for (;;) {
       const start = meta[5];
-      const action = api.yuki_png_chunk(...args, crc);
+      const copied = bytes.copy(input, 0, start, start + 8);
+      const action = api.yuki_png_chunk(
+        header,
+        copied,
+        ptr,
+        words,
+        bytes.length,
+        crc,
+      );
       if (!action) {
         return;
       }
@@ -635,17 +681,17 @@ export function rasterFrame(bytes, mime, crc32) {
         return {
           width,
           height,
-          scanlines: {
-            data: Buffer.from(input.subarray(0, meta[2])),
-            min,
-            max,
-          },
+          scanlines: { data: data.subarray(0, meta[2]), min, max },
         };
       }
       const end = meta[5] - 4;
-      crc = crc32(input.subarray(start + 4, end));
+      meta[6] = bytes.readUInt32BE(end);
+      crc = crc32(bytes.subarray(start + 4, end));
       if (meta[7] === 1 && end > start + 8) {
-        input.copy(input, meta[2] - (end - start - 8), start + 8, end);
+        // A single output bounds storage even for many tiny IDATs. Copy
+        // compressed bytes before the caller starts asynchronous inflation.
+        data ??= Buffer.allocUnsafe(bytes.length - start);
+        bytes.copy(data, meta[2] - (end - start - 8), start + 8, end);
       }
     }
   });
