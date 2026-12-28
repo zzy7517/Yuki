@@ -26,6 +26,8 @@ export interface ConversationSchedule {
   retried?(failed: MessageRecord): boolean;
   retry(failed: MessageRecord, source: MessageRecord): void;
   reported(reply: MessageRecord): boolean;
+  /** Whether this turn can accept a steer or replay its input after failure. */
+  acceptsInput(reply: MessageRecord): boolean;
   recovers(reply: MessageRecord): boolean;
 }
 

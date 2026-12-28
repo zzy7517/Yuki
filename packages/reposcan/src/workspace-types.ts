@@ -84,6 +84,7 @@ export interface WorkspacePullRequestRequest {
 export type WorkspacePullRequestReply = TaskWorkspacePullRequestResult;
 export type WorkspacePullRequestDetailsRequest = WorkspacePullRequestRequest & {
   readonly branch: string;
+  readonly delivery?: boolean;
 };
 export type WorkspacePullRequestDetailsReply =
   TaskWorkspacePullRequestDetailsResult;

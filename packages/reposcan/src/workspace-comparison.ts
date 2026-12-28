@@ -1,6 +1,7 @@
 import {
   formatComparisonSnapshot,
   type WorkspaceComparison,
+  type WorkspaceChangeView,
 } from "@yuki/client-contracts";
 import { isTaskBranchName, taskNumberFromBranch } from "./branches";
 import { isValidBranchRef } from "./remote-git";
@@ -413,17 +414,50 @@ export async function resolveComparisonRange(
   );
 }
 
+export async function comparisonDiff(
+  deps: WorkspaceOpsDeps,
+  root: string,
+  base: string,
+  head?: string,
+): Promise<WorkspaceChangeView[]> {
+  const diff = await deps.git(
+    [
+      "--literal-pathspecs",
+      "--no-replace-objects",
+      ...COMPARE_DIFF_ARGS,
+      "--raw",
+      "--numstat",
+      "-z",
+      base,
+      ...(head === undefined ? [] : [head]),
+      "--",
+    ],
+    root,
+    "comparing branches",
+  );
+  if (!diff.ok) {
+    throw new Error(`diff: ${diff.said}`);
+  }
+  return parseRawAndNumstat(diff.stdout);
+}
+
+/** Keep the full range for net counts without expanding the wire response. */
+export interface ComparedWorkspace {
+  comparison: WorkspaceComparison;
+  committed?: { base: string; changes: WorkspaceChangeView[] };
+}
+
 export async function compareWorkspace(
   inputs: ComparisonInputs,
   branch: string | null,
   freshness: WorkspaceComparison["freshness"],
-): Promise<WorkspaceComparison> {
+): Promise<ComparedWorkspace> {
   const { req, deps } = inputs;
   const view = initialComparison(req, freshness);
   try {
     const range = await comparisonRange(inputs, view);
     if (!range) {
-      return view;
+      return { comparison: view };
     }
     const { head, base, oid, snapshot } = range;
     const mightBeDiverged =
@@ -434,24 +468,8 @@ export async function compareWorkspace(
       base !== oid;
 
     // Wave 3: compute committed changes, ahead/behind counts, and tree comparison in parallel.
-    const [changesReply, treesReply, countsReply] = await Promise.all([
-      base === head
-        ? Promise.resolve({ ok: true, stdout: "", said: "" })
-        : deps.git(
-            [
-              "--literal-pathspecs",
-              "--no-replace-objects",
-              ...COMPARE_DIFF_ARGS,
-              "--raw",
-              "--numstat",
-              "-z",
-              base,
-              head,
-              "--",
-            ],
-            req.root,
-            "comparing branches",
-          ),
+    const [committedChanges, treesReply, countsReply] = await Promise.all([
+      base === head ? [] : comparisonDiff(deps, req.root, base, head),
       mightBeDiverged
         ? deps.git(
             [
@@ -480,9 +498,6 @@ export async function compareWorkspace(
             "counting commits",
           ),
     ]);
-    if (!changesReply.ok) {
-      throw new Error(`diff: ${changesReply.said}`);
-    }
     const counts = countsReply.ok
       ? parseAheadBehind(countsReply.stdout)
       : undefined;
@@ -490,8 +505,6 @@ export async function compareWorkspace(
       view.ahead = counts.ahead;
       view.behind = counts.behind;
     }
-    const committedChanges =
-      base === head ? [] : parseRawAndNumstat(changesReply.stdout);
     view.committed = {
       snapshot,
       changes: committedChanges.slice(0, CHANGES_MAX),
@@ -519,11 +532,17 @@ export async function compareWorkspace(
         }
       }
     }
+    if (view.state !== "error") {
+      return {
+        comparison: view,
+        committed: { base, changes: committedChanges },
+      };
+    }
   } catch (error) {
     deps.warn?.(
       `[taskWorkspace] comparing branches: ${error instanceof Error ? error.message : String(error)}`,
     );
     view.state = "error";
   }
-  return view;
+  return { comparison: view };
 }

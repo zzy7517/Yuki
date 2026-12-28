@@ -101,6 +101,16 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 已暂存、未暂存或未跟踪的改动都会阻止自动清理。即使设置了 `status.showUntrackedFiles=no`，[工作树扫描和删除](../../packages/reposcan/src/cleanup.ts)以及 [LayerFS 保存前后的检查](../../packages/reposcan/src/layerfs/workspace.ts)也会检查未跟踪文件。手动删除有未提交改动的工作树仍需明确选择丢弃改动。检查只影响当次 Git 命令，用户配置保持不变。见[复盘 039](../../postmortem/039-hidden-untracked-files-lost.md)。
 
+## 任务 PR 交付
+
+[主机](../../apps/host/src/tasks/delivery.ts)按任务和目录保存一次确认的范围、最近的执行轮次、下一步和尝试次数。[迁移 0081](../../apps/host/src/migrations/0081-workspace-delivery.sql)给现有工作树增加可空的 `delivery` 字段。任务离开进行中或审核中、归档或改派时在同一事务内暂停。更换路径或分支会清除旧授权。读状态不会排队。确认时和执行者接收前，[重新核对](../../apps/host/src/tasks/delivery-observation.ts)机器、路径、执行者、仓库、远端、分支、提交、PR 和本地内容。重复点击只能接受一次。多目录必须指定目标，切换任务执行者或检出后需要重新确认。
+
+[运行队列](../../apps/host/src/tasks/runner.ts)入队前核对执行机和上一轮的编号，在同一事务中写入进度和执行轮次。仅在已有执行会话的任务工作树上运行，沿用空闲、依赖、待答问题和评审互斥检查。每次只向当前执行者发送一个动作，来源为 `pr-delivery`。[对话](../../apps/host/src/tasks/conversation.ts)单独保留用户排队的消息。交付轮次拒绝插话、普通消息重试和中断自动续跑。暂停立即撤销后续授权。已经送出的动作需要在对话里停止，无法撤回已完成的远端操作。
+
+[跟进规则](../../apps/host/src/tasks/delivery-policy.ts)以执行机和 GitHub 回执为准。首次确认时直接判断下一步，此后复用[任务维护](../../apps/host/src/tasks/maintenance.ts)每 30 秒的时钟，只查询仍在跟进的工作树，重启后继续检查。执行中等该轮结束，读取失败稍后再查。新用户轮次、源提交意外变化、工作区变脏、目标变更、运行失败或修复没有产生新提交时暂停。自动修复优先处理冲突，再看 CI，每类最多三次。等待 CI 时不启动模型。完整检查明确成功后，主机沿用当前执行队列通知执行者，同一轮授权中同一个源提交只通知一次。若此时可按授权处理冲突或合并，主机在同一条指令里附上检查结果。仅收到通过通知时，执行者只在任务对话里汇报。合并要求显式授权、GitHub 明确批准、完整成功的检查和可合并状态，排除合并队列与已安排的自动合并。执行者必须重查条件并锁定源提交，合并请求只发一次。
+
+验证见[交付状态与恢复](../../apps/host/test/task-delivery.test.ts)和[临时工作树上的执行轮次](../../apps/host/test/delivery-run.test.ts)。
+
 ## 附属 Bug Review
 
 [派单指引](../../apps/host/src/tasks/conversation-tools.ts)让 Leader 在创建任务时根据风险决定是否开启评审，用户的明确要求优先。可在 `draft_task`、`create_subtask`、新建任务或确认草稿时开启。省略配置不会启动评审。同一父任务下最多给一个子任务指定评审。若多个子任务共同交付，Leader 应指定负责整合的执行者先汇集改动，再从该工作区送验一次。父子关系和任务依赖都不会自动合并工作树。纯计划仍从子任务派生状态。
@@ -113,7 +123,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [执行器](../../apps/host/src/tasks/runner.ts)收到父任务送验总结后维持父任务进行中，同步将评审子任务转入 `in_progress`，等执行者退出、工作区保存后才运行评审。评审通过后子任务转入 `done`，升级交由人类确认时子任务转入 `in_review`（父任务随后验收 `done` 时同步将已升级的评审子任务收口为 `done` 并保留 `escalated` 结论与证据），取消或跳过评审（支持在父任务调用 `tasks.skipBugReview` 或直接取消评审子任务）将子任务转入 `cancelled`；归档或取消父任务联动停止并归档/取消评审子任务。升级前历史数据库中的旧附属记录（`review_task_id IS NULL`）仍按原只读弹窗兼容查看。
 
-任务对话页不再在顶栏下方放置独立评审横幅，改为在底部输入框右上方通过[状态胶囊](../../apps/client/src/pages/tasks/bug-review.tsx)按需展示：① 关联的只读 PR 状态徽章（通过[共享 PR 状态](../../apps/client/src/pages/chat/workspace-state.ts)直接复用工作区只读 PR 缓存，零重复 `gh` 请求，点击打开 PR）；② 关联的 Bug 评审子任务胶囊（点击直达该评审子任务页，旧记录回退只读弹窗）；无 PR 且无评审时完全隐藏。
+输入框上方的[评审胶囊](../../apps/client/src/pages/tasks/bug-review.tsx)可直达评审子任务页，旧记录回退只读弹窗。它和[分支、改动与 PR](../workspace/README.md#从输入框查看改动和创建-pr)共用一行。只读评审子任务没有交付权限。
 
 - [评审工具](../../apps/host/src/tasks/bug-review.ts)只接受一次 `submit_bug_review`，只把附有证据的 blocker 或 major 交回原执行者。首次打回后，执行者再次送验时续跑评审子任务会话，按前后快照的树比较修复增量。默认且最多两轮。通过、到达上限、超时或异常均将父任务转入「审核中」，保留结论或告警。
 - 父任务与评审子任务共享同一工作区互斥域（[`BugReviews.workspaceScope`](../../apps/host/src/tasks/bug-review.ts)）。[工作区绑定](../../apps/host/src/tasks/workspace-bindings.ts)把评审子任务映射到父任务的只读检出，[保存与提交](../../apps/host/src/tasks/task-workspace.ts)核对只读标记。运行与工作区清理互斥。用户插话会抢占评审、重置轮次并将评审子任务退回 `todo`。跳过、取消、完成或归档会停止评审。运行退出后先校验工作区，再允许后续运行。无法核对时保留快照锁，在主机重启或执行机重连时重试。送验总结会保留到父任务转入「审核中」或修复请求入队，两者与评审状态、子任务状态在同一事务中更新。即使点击跳过后主机重启，恢复流程也会处理尚未送验的总结。

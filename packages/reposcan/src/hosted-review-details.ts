@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { isRecord as record, parseJson } from "@yuki/json";
 import type {
   WorkspacePullRequestCheck,
   WorkspacePullRequestComment,
@@ -9,13 +10,21 @@ import type {
 } from "@yuki/client-contracts";
 import { isValidBranchRef } from "./remote-git";
 import { validWorkspacePath } from "./workspace-file";
-import type { WorkspaceOpsDeps } from "./workspace-types";
+import type { WorkspaceExecResult, WorkspaceOpsDeps } from "./workspace-types";
 
 type Row = Record<string, unknown>;
 type Exec = NonNullable<WorkspaceOpsDeps["exec"]>;
 
-export function record(value: unknown): value is Row {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+/** A failed command or malformed JSON must not look like an empty PR list. */
+export function reviewJson(reply: WorkspaceExecResult | string): unknown {
+  if (typeof reply !== "string" && !reply.ok) {
+    return undefined;
+  }
+  try {
+    return parseJson(typeof reply === "string" ? reply : reply.stdout);
+  } catch {
+    return undefined;
+  }
 }
 
 export function isSafeHttpUrl(value: unknown): value is string {
@@ -43,7 +52,7 @@ function timestamp(value: unknown): value is string {
   );
 }
 
-function oid(value: unknown): value is string {
+export function oid(value: unknown): value is string {
   return (
     typeof value === "string" && /^(?:[\da-f]{40}|[\da-f]{64})$/iu.test(value)
   );
@@ -273,10 +282,7 @@ async function githubBase(
     root,
     { timeoutMs: 3000 },
   );
-  if (!reply.ok) {
-    return undefined;
-  }
-  const ref: unknown = JSON.parse(reply.stdout);
+  const ref = reviewJson(reply);
   if (
     record(ref) &&
     ref.ref === `refs/heads/${branch}` &&
@@ -417,13 +423,11 @@ async function compareReview(
   }
 }
 
-export async function describeReview(
+export function reviewFields(
   view: WorkspacePullRequestView,
   row: Row,
   lab: boolean,
-  root: string,
-  exec: Exec,
-): Promise<WorkspacePullRequestDetails> {
+): WorkspacePullRequestDetails {
   const updatedAt = lab ? row.updated_at : row.updatedAt;
   const baseBranch = lab ? row.target_branch : row.baseRefName;
   const headSha = lab ? row.sha : row.headRefOid;
@@ -437,6 +441,17 @@ export async function describeReview(
     ...(oid(headSha) ? { headSha } : {}),
   };
   readChecks(details, row, lab);
+  return details;
+}
+
+export async function describeReview(
+  view: WorkspacePullRequestView,
+  row: Row,
+  lab: boolean,
+  root: string,
+  exec: Exec,
+): Promise<WorkspacePullRequestDetails> {
+  const details = reviewFields(view, row, lab);
   readComments(details, row, lab);
   // GitLab's diff_refs.base_sha is a merge base, not the target branch tip.
   if (!lab) {

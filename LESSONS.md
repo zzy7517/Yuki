@@ -22,5 +22,5 @@ Setsuna 的代码由 agent 写、审、合。每条教训是一条规则，然�
 - **异步等待后重新核实操作前提**（见过 1 天，2026-12-27，[078](postmortem/078-delegation-after-probe.md)、[081](postmortem/081-ssh-schedule-offline-deletion.md)、[083](postmortem/083-stale-ssh-session-replay.md)、[096](postmortem/096-draft-during-upgrade-verification.md)）。不能把上一次连接的空闲状态或等待前的草稿检查当作当前状态。
 - **每个接收端都核对传输是否完整**（见过 1 天，2026-12-27，[070](postmortem/070-incomplete-remote-artifact.md)、[089](postmortem/089-incomplete-client-download.md)、[092](postmortem/092-mcp-crlf-boundary.md)）。覆盖跨块边界、空块、结束位置和取消。
 - **构建后运行会加载依赖的入口**（见过 1 天，2026-12-27，[097](postmortem/097-remote-import-meta.md)）。只检查文件、版本或许可证会遗漏在守护进程启动时才执行的模块。
-- **首次读取与用户操作并发**（见过 2 天，2026-12-27、2026-12-28，[060](postmortem/060-preferences-hydration-write-race.md)、[101](postmortem/101-appearance-restore-race.md)）。较晚返回的初始值不能覆盖新选择，写入集合前要合并旧条目。
+- **首次读取与用户操作并发**（见过 2 天，2026-12-27、2026-12-28，[060](postmortem/060-preferences-hydration-write-race.md)、[101](postmortem/101-appearance-restore-race.md)、[104](postmortem/104-duplicate-workspace-status.md)）。较晚返回的初始值不能覆盖新选择，写入集合前要合并旧条目。多个视图同时打开同一工作区时共享首次查询。
 - **每个草稿入口都要等到读取成功才允许编辑**（见过 3 天，2026-12-26、2026-12-27、2026-12-28，[013](postmortem/013-draft-storage-read-failure.md)、[098](postmortem/098-malformed-outbox-recipients.md)、[102](postmortem/102-insert-draft-overwrite.md)）。已写入[代码规范](docs/code-standards.md#一次改动里有什么)。

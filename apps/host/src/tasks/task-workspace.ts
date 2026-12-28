@@ -219,6 +219,14 @@ export class TaskWorkspace {
     const where = await this.#bindings.resolve(owner, directoryId, {
       probe: false,
     });
+    return this.review(where, branch);
+  }
+
+  async review(
+    where: BoundCheckout,
+    branch: string,
+    delivery = false,
+  ): Promise<TaskWorkspacePullRequestDetailsResult> {
     const unavailable = { details: null, error: "unavailable" } as const;
     if (where.repository === false) {
       return { details: null };
@@ -227,6 +235,7 @@ export class TaskWorkspace {
       const reply = await where.machine.workspacePullRequestDetails?.({
         ...prBinding(where),
         branch,
+        ...(delivery ? { delivery: true } : {}),
       });
       return reply ?? unavailable;
     } catch {
@@ -715,8 +724,13 @@ export class TaskWorkspace {
   }
 
   /** The binding of a task or conversation, resolved as every call resolves it. */
-  async where(owner: Owner, directoryId?: string): Promise<BoundCheckout> {
-    return this.#bindings.resolve(owner, directoryId);
+  async where(
+    owner: Owner,
+    directoryId?: string,
+    options?: { probe?: boolean },
+  ): Promise<BoundCheckout> {
+    const where = await this.#bindings.resolve(owner, directoryId, options);
+    return where;
   }
 }
 export type {

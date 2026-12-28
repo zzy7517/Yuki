@@ -42,7 +42,7 @@ export class ReplySteering {
     if (
       reply &&
       reply.status !== "stopping" &&
-      this.#state.access.scheduleOf(reply)?.reported(reply) !== true
+      this.#state.access.scheduleOf(reply)?.acceptsInput(reply) !== false
     ) {
       return running;
     }

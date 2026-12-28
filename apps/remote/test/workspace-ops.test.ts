@@ -731,8 +731,20 @@ describe("daemon workspace RPC capabilities", () => {
       })) as { results: Record<string, { ok: boolean }> };
       expect(batch.results[diffBatchKey("a.ts")]?.ok).toBe(true);
 
-      await call("daemon.stop", { force: true });
+      // A detached remote must never turn a legacy "no PR" into permission to publish.
+      git(repo, "remote", "remove", "origin");
+      const request = { root: work, scope: "s1", branch: "topic" };
+      expect(await call("workspace.pullRequestDetails", request)).toEqual({
+        details: null,
+      });
+      expect(
+        await call("workspace.pullRequestDetails", {
+          ...request,
+          delivery: true,
+        }),
+      ).toEqual({ details: null, error: "unavailable" });
     } finally {
+      await call("daemon.stop", { force: true });
       expectPresent(socket).destroy();
       await daemonPromise;
     }

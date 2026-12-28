@@ -263,7 +263,7 @@ export class ConversationHistory {
       failed.author !== "agent" ||
       failed.agentId === null ||
       failed.agentId === "" ||
-      scheduler?.reported(failed) === true ||
+      scheduler?.acceptsInput(failed) === false ||
       failed.data.event === "task_result" ||
       !source ||
       source.conversationId !== conversationId ||

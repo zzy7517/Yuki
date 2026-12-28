@@ -356,7 +356,9 @@ function Fixture(props: {
   const canRestart = signal("");
   host.address.set({ origin: "http://example.invalid" });
   const scenario = props.scenario || "changes";
-  const task = taskOf(scenario === "same-names" ? "twins" : scenario);
+  const git = scenario.startsWith("git-") || scenario === "group-git";
+  const taskScenario = scenario === "git-switch" ? "two" : scenario;
+  const task = taskOf(taskScenario === "same-names" ? "twins" : taskScenario);
   const switchable =
     scenario === "runtime-handoff" ||
     scenario === "custom-handoff" ||
@@ -381,12 +383,15 @@ function Fixture(props: {
   let conflict = false;
   let compareFetchCount = 0;
   let releaseCompareFetch: (() => void) | undefined;
+  let releaseApiStatus: (() => void) | undefined = undefined;
   let releasePrLookup: (() => void) | undefined;
   const pendingChanges: (() => void)[] = [];
   const holdChange = () =>
     new Promise<void>((done) => {
       pendingChanges.push(done);
     });
+  let tracking = false;
+  let checkoutRevision = 0;
   const prScenario =
     scenario.startsWith("pr-") || scenario === "bug-review-child";
   const checks = scenario.startsWith("pr-checks");
@@ -489,6 +494,20 @@ function Fixture(props: {
           : modern && scenario !== "old"
             ? ["taskWorkspace.save"]
             : []),
+      ...(git
+        ? [
+            "conversations.send",
+            "taskWorkspace.status",
+            "taskWorkspace.file",
+            "taskWorkspace.save",
+            "taskWorkspace.pullRequest",
+            "taskWorkspace.pullRequestDetails",
+            "taskWorkspace.delivery",
+            ...(scenario === "git-read"
+              ? []
+              : ["taskWorkspace.requestDelivery"]),
+          ]
+        : []),
       ...(prScenario ? ["taskWorkspace.pullRequest"] : []),
       ...(checks ? ["taskWorkspace.pullRequestDetails"] : []),
       ...(scenario === "pr-checks" ? ["conversations.send"] : []),
@@ -644,6 +663,7 @@ function Fixture(props: {
   ) => {
     const call = args as { path?: string; from?: string; message?: string };
     const scope = args as {
+      action?: string;
       taskId?: string;
       conversationId?: string;
       beforeSeq?: number;
@@ -1089,6 +1109,57 @@ function Fixture(props: {
         },
       } satisfies WorkspaceStatusView;
     }
+    if (git && (action === "delivery" || action === "requestDelivery")) {
+      if (scenario === "git-no-target") {
+        return { actions: [] };
+      }
+      if (action === "requestDelivery") {
+        sent.set([...sent(), JSON.stringify(args)]);
+        tracking = scope.action !== "pause";
+        if (!tracking) {
+          return { actions: [], phase: "paused" };
+        }
+      }
+      if (scenario === "git-switch" && scope.directoryId === "web") {
+        await new Promise<void>((resolve) => {
+          releasePrLookup = resolve;
+        });
+      }
+      const pr = {
+        number: 383,
+        url: "https://github.com/acme/portal/pull/383",
+        state: "open",
+      };
+      if (tracking) {
+        if (scenario === "git-poll" && action === "delivery") {
+          await new Promise<void>((resolve) => {
+            releasePrLookup = resolve;
+          });
+        }
+        return {
+          pr,
+          token: "tracking",
+          phase: scenario === "git-pr" ? "notifying" : "checking",
+          actions: ["pause"],
+        };
+      }
+      if (
+        scenario === "git-pr" ||
+        (scenario === "git-switch" && scope.directoryId === "web")
+      ) {
+        return { pr, token: "review", actions: ["fix", "start"] };
+      }
+      return {
+        token: "scope",
+        repo: "github.com/acme/portal",
+        base: "main",
+        dirty: scenario === "git-dirty",
+        actions:
+          scenario === "git-push"
+            ? ["push"]
+            : ["create", "draft", "push", "start"],
+      };
+    }
     if (action === "pullRequestDetails") {
       if (
         scope.taskId !== task.id ||
@@ -1188,6 +1259,8 @@ function Fixture(props: {
         throw new Error("gh unavailable");
       }
       if (
+        scenario === "git-no-target" ||
+        scenario === "group-git" ||
         scenario === "pr-open" ||
         scenario === "pr-switch" ||
         scenario === "bug-review-child"
@@ -1224,6 +1297,43 @@ function Fixture(props: {
       return { pullRequest: null };
     }
     if (action === "status") {
+      if (git && !chat) {
+        checkoutRevision += 1;
+        if (
+          scenario === "git-switch" &&
+          scope.directoryId === "api" &&
+          stepCounter === 0
+        ) {
+          if (!readCounts.has("api")) {
+            readCounts.set("api", 1);
+            throw new Error("No cached API checkout");
+          }
+          await new Promise<void>((resolve) => {
+            releaseApiStatus = resolve;
+          });
+        }
+        const clean =
+          scenario === "git-pr" ||
+          scenario === "git-dirty" ||
+          scenario === "git-push";
+        return {
+          ...status,
+          ...(clean ? { changes: [], plus: 0, minus: 0 } : {}),
+          ...(scenario === "git-head"
+            ? { headSha: String(checkoutRevision) }
+            : {}),
+          ...(scope.directoryId !== undefined
+            ? { path: `/w/${scope.directoryId}`, branch: scope.directoryId }
+            : {}),
+          summary: {
+            scope: "branch",
+            files: 5,
+            plus: 127,
+            minus: 76,
+            complete: scenario !== "git-read",
+          },
+        } satisfies WorkspaceStatusView;
+      }
       if (switched()) {
         return { ...status, branch: "other" };
       }
@@ -1476,6 +1586,7 @@ function Fixture(props: {
                 <Button
                   label="Finish step"
                   onPress={() => {
+                    releaseApiStatus?.();
                     stepCounter += 1;
                     host.state.update((s) => {
                       const prev = s.targets["conversations.execution"];
@@ -1555,6 +1666,8 @@ function Fixture(props: {
                 </If>
                 <If
                   when={
+                    scenario === "git-poll" ||
+                    scenario === "git-switch" ||
                     scenario === "pr-slow" ||
                     scenario === "pr-switch" ||
                     scenario === "pr-checks-slow"

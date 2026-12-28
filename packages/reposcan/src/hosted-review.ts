@@ -1,12 +1,18 @@
 import { runCommand } from "./commands";
 import { devNull } from "node:os";
 import { gitEnv } from "./git";
+import { isList, isRecord as record } from "@yuki/json";
 import {
   canonicalRepoKey,
   type WorkspacePullRequestView,
 } from "@yuki/client-contracts";
 import { isValidBranchRef } from "./remote-git";
-import { describeReview, isSafeHttpUrl, record } from "./hosted-review-details";
+import {
+  describeReview,
+  isSafeHttpUrl,
+  reviewJson,
+} from "./hosted-review-details";
+import { readDelivery } from "./hosted-review-delivery";
 import type {
   WorkspaceExecOptions,
   WorkspaceExecResult,
@@ -27,15 +33,15 @@ export function reviewRepo(remote: string): string | undefined {
       url.search ||
       url.hash
     ) {
-      return;
+      return undefined;
     }
     const path = url.pathname.replace(/\/$/u, "").replace(/\.git$/u, "");
     if (!/^(\/[\w.-]+){2,}$/u.test(path)) {
-      return;
+      return undefined;
     }
     return (url.protocol === "ssh:" ? url.hostname : url.host) + path;
   } catch {
-    return;
+    return undefined;
   }
 }
 
@@ -121,7 +127,14 @@ export function detectPullRequestProvider(
 }
 
 type Exec = NonNullable<WorkspaceOpsDeps["exec"]>;
-type Target = { root: string; repo: string; branch: string; details: boolean };
+export interface ReviewTarget {
+  root: string;
+  repo: string;
+  branch: string;
+  details: boolean;
+  remoteName: string;
+  provider: "github" | "gitlab";
+}
 
 const REPO_CACHE_TTL_MS = 10 * 60_000;
 const REPO_CACHE_MISS_TTL_MS = 60_000;
@@ -141,21 +154,16 @@ function parseReviewUrl(
   lab: boolean,
 ): { host: string; repo: string; number: number } | undefined {
   if (!isSafeHttpUrl(url)) {
-    return;
+    return undefined;
   }
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return;
-  }
+  const parsed = new URL(url);
   if (parsed.search || parsed.hash) {
-    return;
+    return undefined;
   }
   const marker = lab ? "/-/merge_requests/" : "/pull/";
   const at = parsed.pathname.lastIndexOf(marker);
   if (at <= 0) {
-    return;
+    return undefined;
   }
   const repoPath = parsed.pathname.slice(0, at);
   const id = parsed.pathname.slice(at + marker.length);
@@ -163,11 +171,11 @@ function parseReviewUrl(
     ? /^(\/[\w.-]+){2,}$/u.test(repoPath)
     : /^\/[\w.-]+\/[\w.-]+$/u.test(repoPath);
   if (!validPath || !/^[1-9]\d*$/u.test(id)) {
-    return;
+    return undefined;
   }
   const number = Number(id);
   if (!Number.isSafeInteger(number)) {
-    return;
+    return undefined;
   }
   return {
     host: parsed.host.toLowerCase(),
@@ -215,26 +223,18 @@ async function resolveGithubRepo(
       timeoutMs: PR_CLI_TIMEOUT_MS,
     },
   );
-  let resolved: string | undefined;
-  if (reply.ok) {
-    try {
-      const data: unknown = JSON.parse(reply.stdout);
-      const candidate =
-        record(data) && typeof data.url === "string"
-          ? reviewRepo(data.url)
-          : undefined;
-      if (
-        candidate !== undefined &&
-        candidate !== "" &&
-        repoHost(candidate) === repoHost(repo) &&
-        candidate.toLowerCase() !== key
-      ) {
-        resolved = candidate;
-      }
-    } catch {
-      resolved = undefined;
-    }
-  }
+  const data = reviewJson(reply);
+  const candidate =
+    record(data) && typeof data.url === "string"
+      ? reviewRepo(data.url)
+      : undefined;
+  const resolved =
+    candidate !== undefined &&
+    candidate !== "" &&
+    repoHost(candidate) === repoHost(repo) &&
+    candidate.toLowerCase() !== key
+      ? candidate
+      : undefined;
   if (!cache) {
     cache = new Map();
     canonicalRepos.set(exec, cache);
@@ -276,15 +276,6 @@ function sameProject(
   return undefined;
 }
 
-function parseJsonRows(raw: string): unknown[] | undefined {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 function hasRedirectCandidate(rows: readonly unknown[], repo: string): boolean {
   const host = repoHost(repo);
   const expected = repo.toLowerCase();
@@ -308,7 +299,7 @@ function hasRedirectCandidate(rows: readonly unknown[], repo: string): boolean {
 function parseReviewRows(
   rows: readonly unknown[],
   lab: boolean,
-  target?: Target,
+  target?: ReviewTarget,
 ): WorkspacePullRequestView | null | undefined {
   let open: WorkspacePullRequestView | null = null;
   let past: WorkspacePullRequestView | null = null;
@@ -370,8 +361,8 @@ function parseReviews(
   raw: string,
   lab: boolean,
 ): WorkspacePullRequestView | null {
-  const rows = parseJsonRows(raw);
-  return rows ? (parseReviewRows(rows, lab) ?? null) : null;
+  const rows = reviewJson(raw);
+  return isList(rows) ? (parseReviewRows(rows, lab) ?? null) : null;
 }
 
 export function parseGhPullRequests(
@@ -390,7 +381,7 @@ const badgeFields =
   "number,url,state,isDraft,title,isCrossRepository,headRefName";
 
 async function listGhPullRequest(
-  target: Target,
+  target: ReviewTarget,
   exec: Exec,
 ): Promise<WorkspacePullRequestView | null | undefined> {
   const { root, branch } = target;
@@ -414,12 +405,9 @@ async function listGhPullRequest(
     root,
     { timeoutMs: PR_CLI_TIMEOUT_MS },
   );
-  if (!result.ok) {
-    return;
-  }
-  const rows = parseJsonRows(result.stdout);
-  if (!rows) {
-    return;
+  const rows = reviewJson(result);
+  if (!isList(rows)) {
+    return undefined;
   }
   let pullRequest = parseReviewRows(rows, false, effective);
   if (!pullRequest && hasRedirectCandidate(rows, repo)) {
@@ -434,12 +422,12 @@ async function listGhPullRequest(
   return pullRequest;
 }
 
-/** A successful lookup without a matching PR returns null. Read failures return undefined. */
-async function findReview(
-  req: WorkspacePullRequestRequest,
+/** A missing checkout or branch returns null. Read failures return undefined. */
+async function reviewTarget(
+  req: WorkspacePullRequestRequest & { readonly delivery?: boolean },
   deps: WorkspaceOpsDeps,
   details = false,
-): Promise<WorkspacePullRequestView | null | undefined> {
+): Promise<ReviewTarget | null | undefined> {
   const { root, remoteName } = req;
   const git = async (...args: string[]): Promise<string | undefined> => {
     const result = await deps.git(
@@ -461,7 +449,22 @@ async function findReview(
   ) {
     return null;
   }
-  let url = await git("remote", "get-url", remoteName ?? "origin");
+  // A push can expand to all pushurls. Validate both complete URL lists
+  // before and after a delivery lookup, even for a named remote.
+  const delivery = req.delivery === true;
+  const urls = async (
+    name: string,
+  ): Promise<[string | undefined, string | undefined]> => {
+    if (!delivery) {
+      return [await git("remote", "get-url", name), undefined];
+    }
+    return Promise.all([
+      git("remote", "get-url", "--all", name),
+      git("remote", "get-url", "--push", "--all", name),
+    ]);
+  };
+  let remote = remoteName ?? "origin";
+  let [url, push] = await urls(remote);
   // Legacy callers with no selected remote can still use a single non-origin remote.
   if ((url === undefined || url === "") && remoteName === undefined) {
     const only = await git("remote");
@@ -469,23 +472,44 @@ async function findReview(
       return null;
     }
     if (only !== undefined && isValidBranchRef(only)) {
-      url = await git("remote", "get-url", only);
+      remote = only;
+      [url, push] = await urls(remote);
     }
   }
-  const repo = url === undefined || url === "" ? undefined : reviewRepo(url);
+  if (url === undefined || url === "") {
+    return undefined;
+  }
+  const repo = reviewRepo(url);
+  const key = canonicalRepoKey(url);
+  // Git treats owner/repo as a local path. Require actual remote URLs on both sides.
   if (
-    url === undefined ||
     repo === undefined ||
     repo === "" ||
-    (req.canonicalKey !== undefined &&
-      req.canonicalKey !== "" &&
-      canonicalRepoKey(url) !== req.canonicalKey)
+    ((req.canonicalKey ?? "") !== "" && key !== req.canonicalKey) ||
+    (delivery &&
+      (key !== repo.toLowerCase() ||
+        push === undefined ||
+        reviewRepo(push)?.toLowerCase() !== key ||
+        canonicalRepoKey(push) !== key))
   ) {
     return undefined;
   }
-  const target = { root, repo, branch, details };
-  const exec = deps.exec ?? defaultExec;
-  if (detectPullRequestProvider(url) === "gitlab") {
+  return {
+    root,
+    repo,
+    branch,
+    details,
+    remoteName: remote,
+    provider: detectPullRequestProvider(url),
+  };
+}
+
+async function findReview(
+  target: ReviewTarget,
+  exec: Exec,
+): Promise<WorkspacePullRequestView | null | undefined> {
+  const { root, repo, branch } = target;
+  if (target.provider === "gitlab") {
     const reply = await exec(
       "glab",
       [
@@ -503,8 +527,8 @@ async function findReview(
       root,
       { timeoutMs: PR_CLI_TIMEOUT_MS },
     );
-    const rows = reply.ok ? parseJsonRows(reply.stdout) : undefined;
-    return rows ? parseReviewRows(rows, true, target) : undefined;
+    const rows = reviewJson(reply);
+    return isList(rows) ? parseReviewRows(rows, true, target) : undefined;
   }
   return listGhPullRequest(target, exec);
 }
@@ -514,7 +538,12 @@ export async function workspacePullRequest(
   req: WorkspacePullRequestRequest,
   deps: WorkspaceOpsDeps,
 ): Promise<WorkspacePullRequestReply> {
-  return { pullRequest: (await findReview(req, deps)) ?? null };
+  const target = await reviewTarget(req, deps);
+  return {
+    pullRequest: target
+      ? ((await findReview(target, deps.exec ?? defaultExec)) ?? null)
+      : null,
+  };
 }
 
 /** A checkout can change while the provider is answering, even if its PR is still valid. */
@@ -557,20 +586,42 @@ async function readDetails(
   req: WorkspacePullRequestDetailsRequest,
   deps: WorkspaceOpsDeps,
 ): Promise<WorkspacePullRequestDetailsReply> {
-  const { root, branch } = req;
-  const review = await findReview(req, deps, true);
+  const { root } = req;
+  const target = await reviewTarget(req, deps, true);
+  if (!target) {
+    return target === null && req.delivery !== true
+      ? { details: null }
+      : unavailable;
+  }
+  const exec = deps.exec ?? defaultExec;
+  if (req.delivery === true) {
+    const result = await readDelivery(target, deps.git, exec, (rows, repo) =>
+      parseReviewRows(rows, false, { ...target, repo }),
+    );
+    if (!result) {
+      return unavailable;
+    }
+    const current = await reviewTarget(
+      { ...req, remoteName: target.remoteName },
+      deps,
+      true,
+    );
+    return current?.repo.toLowerCase() === target.repo.toLowerCase()
+      ? result
+      : unavailable;
+  }
+  const review = await findReview(target, exec);
   if (review === undefined) {
     return unavailable;
   }
   if (review === null) {
     return { details: null };
   }
-  const lab = detectPullRequestProvider(review.url) === "gitlab";
+  const lab = target.provider === "gitlab";
   const repo = parseReviewUrl(review.url, lab)?.repo;
   if (repo === undefined || repo === "") {
     return unavailable;
   }
-  const exec = deps.exec ?? defaultExec;
   const number = String(review.number);
   const fields = `${
     badgeFields
@@ -583,24 +634,11 @@ async function readDetails(
     root,
     { timeoutMs: PR_CLI_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024 },
   );
-  if (!result.ok) {
-    return unavailable;
-  }
-  let row: unknown;
-  try {
-    row = JSON.parse(result.stdout);
-  } catch {
-    return unavailable;
-  }
+  const row = reviewJson(result);
   if (!record(row)) {
     return unavailable;
   }
-  const view = parseReviewRows([row], lab, {
-    root,
-    repo,
-    branch,
-    details: true,
-  });
+  const view = parseReviewRows([row], lab, { ...target, repo });
   if (!view || view.number !== review.number) {
     return unavailable;
   }

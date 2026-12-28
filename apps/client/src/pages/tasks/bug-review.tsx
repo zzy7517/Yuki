@@ -6,7 +6,7 @@ import type {
   TimelineSection,
   WorkspacePullRequestView,
 } from "@yuki/client-contracts";
-import { type JSX, openUrl, signal, View } from "nsh";
+import { type JSX, signal, View } from "nsh";
 import {
   Button,
   colors,
@@ -26,10 +26,9 @@ import {
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { ConversationTimeline } from "../chat/conversation-timeline";
-import {
-  pullRequestBadge,
-  type PullRequestBadgePresentation,
-} from "../chat/workspace-policy";
+import { ComposerGitBar } from "../chat/composer-git-bar";
+import { PullRequestBadge } from "../chat/workspace-git-badges";
+import type { ComposerWorkspace } from "../chat/workspace-links";
 import { chatGutter } from "./reading-column";
 
 function ReviewTimeline(props: { id: string; phone: boolean }): JSX.Element {
@@ -184,17 +183,13 @@ function ReviewFindingsList(props: { review: TaskBugReviewView }): JSX.Element {
   );
 }
 
-/**
- * Restrained Tone UI status capsules docked at the top-right above the task composer:
- * - Associated read-only PR status badge (shared from workspace PR state, opens PR on click)
- * - Associated Bug Review subtask capsule (navigates directly to the review subtask page,
- *   or opens the read-only modal for legacy attached-run records)
- * Hidden completely when neither a PR nor a Bug Review exists.
- */
+/** Keep Git and Bug Review on one row, including the legacy PR-only and read-only cases. */
 export function TaskComposerStatusStrip(props: {
   taskId: string;
   review: TaskBugReviewView | undefined;
   pr: WorkspacePullRequestView | null;
+  workspace: ComposerWorkspace | undefined;
+  narrow: boolean;
   phone: boolean;
   standalone?: boolean;
   onOpenTask: (taskId: string) => void;
@@ -203,9 +198,6 @@ export function TaskComposerStatusStrip(props: {
   const open = signal(false);
   const busy = signal(false);
   const pillSize = (): number => (props.phone ? control.touch : control.sm);
-  const prPresentation = (): PullRequestBadgePresentation | null =>
-    pullRequestBadge(props.pr, "composer-pr");
-
   async function skip(): Promise<void> {
     busy.set(true);
     try {
@@ -218,7 +210,13 @@ export function TaskComposerStatusStrip(props: {
   }
 
   return (
-    <If when={props.pr !== null || props.review !== undefined}>
+    <If
+      when={
+        props.workspace?.target() !== undefined ||
+        props.pr !== null ||
+        props.review !== undefined
+      }
+    >
       <View
         testID="composer-status-strip"
         style={{
@@ -236,32 +234,16 @@ export function TaskComposerStatusStrip(props: {
             : {}),
         }}
       >
-        <If when={prPresentation()}>
-          {(meta) => (
-            <View testID="composer-pr-link" style={{ flexShrink: 0 }}>
-              <Button
-                testID="composer-pr-badge"
-                label={meta().label}
-                accessibilityLabel={meta().fullLabel}
-                tooltip={meta().fullLabel}
-                icon={meta().icon}
-                iconTestID={meta().iconTestID}
-                tone="plain"
-                size={pillSize()}
-                iconSize={icon.sm}
-                labelVariant="caption"
-                labelWeight={weight.medium}
-                labelTone={meta().tone}
-                onPress={() => {
-                  const url = meta().url;
-                  if (url.startsWith("https://") || url.startsWith("http://")) {
-                    void openUrl(url);
-                  }
-                }}
-              />
-            </View>
+        <If when={props.workspace}>
+          {(workspace) => (
+            <ComposerGitBar
+              workspace={workspace()}
+              phone={props.phone}
+              narrow={props.narrow}
+            />
           )}
         </If>
+        <PullRequestBadge pr={props.pr} phone={props.phone} />
         <If when={props.review}>
           {(review) => {
             const status = (): string => reviewStatusText(review());
