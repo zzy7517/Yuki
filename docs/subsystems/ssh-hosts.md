@@ -66,6 +66,8 @@ Git 项目的 `worktree.create`、`workspace.status`、`workspace.diff` 和 `wor
 
 ## 交互式终端
 
+[主机 PTY](../../apps/host/src/terminal/pty.ts) 在 Linux x64 上可用 `YUKI_NATIVE=1` 优先选用 [Blood 辅助进程](../../native/pty/main.blood)。关闭开关、缺少可执行文件或平台未支持时，沿用 node-pty 和 Python 的选择顺序。两种管道辅助进程都用标准输入输出传终端字节，用 fd 3 传调整尺寸和关闭请求。启动后失败不重放命令。
+
 从[工作区](../workspace/README.md)标题栏的「＋」打开或重连 SSH 终端，终端显示在[中央标签](../../apps/client/src/pages/chat/center-terminal-tab.tsx)。主机在本机 PTY 里运行 `ssh -tt`，远端无需为终端安装守护进程。路由、身份文件、主机密钥校验和可复用的 control socket 来自 [`SshHosts.terminal`](../../apps/host/src/ssh/hosts.ts) 给出的种子，参数由 [`terminalArgs`](../../apps/host/src/ssh/run.ts) 拼（`-tt` 代替 `-T`，不开 BatchMode，口令在终端里直接回答，不经页面的 askpass）；远端命令先 `cd` 到绑定目录再 exec 那边的登录 shell，逐字引号，带空格的路径也对。SSH 一侧起不来就拒绝（`no_terminal`），**绝不退回本机 shell**。这条会话不保证断线后常驻：连接或远端 shell 结束，中央标签显示「已退出」并可重新打开。
 
 验证：`apps/host/test/terminal-ssh.test.ts`（临时回环 sshd、临时密钥、隔离目录，真实 SSH；没有 `sshd` 的机器跳过）。
@@ -148,4 +150,6 @@ Antigravity Leader 启动或恢复时，如果 yuki 工具连接在仍有请求�
 - **机器级低频快照**：[MachinePresenceResourceSampler](../../apps/remote/src/monitor/machine-resources.ts) 在不阻塞事件循环的前提下，通过 `os.cpus()` 差值计算 CPU 占用，并按防抖缓存（默认内存 30 秒、磁盘 60 秒；失败时保留上次有效读数）异步采集可回收内存（Linux 读取 `/proc/meminfo` 的 `MemAvailable` 并叠加 cgroup v2 `memory.max`/`memory.current`/`memory.stat`/`memory.pressure`；macOS 读取 `vm_stat` 与 `kern.memorystatus_vm_pressure_level`）及数据目录磁盘剩余空间（`fs.statfs`）。远端守护程序随 `hello.resources` 返回初始快照，并在有主机连接时按 15 秒低频推送有变化的 `machine.resources` 通知（不增加额外轮询请求，背压时跳过）；[SshHosts](../../apps/host/src/ssh/hosts.ts) [校验快照](../../apps/host/src/ssh/machine-resources.ts)后将其附带到在线机器的 `SshHostView.resources` / `MachineView.resources`，断连或移除时清除。
 - **按需会话进程树监控**：仅当客户端查看机器详情并发起 `machines.resources` 时，[MachineResourceService](../../apps/host/src/machine-resources.ts) 对本机（优先经 `LocalDaemon` 的 `machine.resources` RPC，并合并直连进程会话）或支持 `machine.resources` 能力的在线 SSH 守护程序发起按需采样。[SessionResourceMonitor](../../apps/remote/src/monitor/session-monitor.ts) 经 MCP shim 溯源各活跃会话的根进程：Linux 优先读取独立 cgroup v2 精确计数（`memory.current`/`cpu.stat`/`pids.current`），否则走进程树聚合（`ps` + macOS `top -l 1` physical footprint，失败降级 RSS），无 PID 时退回 OAR `session.resources()`；按运行态与内存降序排列并截断上限（默认 50 条），主机补齐智能体、任务与会话标题。旧版未声明 `machine.resources` 的远端守护程序与离线机器均静默返回 `sessionsSupported: false`，不发未知 RPC 也不报错。
 
-验证：`apps/remote/test/monitor.test.ts`、`apps/host/test/machine-resources.test.ts` 与 `apps/client/test/ssh-hosts.test.tsx`。
+Linux x64 源码检出启用 `YUKI_NATIVE=1` 并构建 [yuki-sysmon](../../native/sysmon/README.md) 后，[采集模块](../../apps/remote/src/monitor/native.ts) 随异步内存刷新读取机器 CPU 和内存计数，按需用一次 /proc 扫描解析各会话的根进程、CPU 和 RSS。同步心跳仍能直接从 Node 读取 CPU。独立 cgroup 的结果优先。程序缺失时沿用原探针，超时或输出无效时也回退，进程采样失败时增加 `native_sysmon_unavailable` 警告。SSH 部署包不包含原生程序。
+
+验证：`apps/remote/test/native-sysmon.test.ts`、`apps/remote/test/monitor.test.ts`、`apps/host/test/machine-resources.test.ts` 与 `apps/client/test/ssh-hosts.test.tsx`。

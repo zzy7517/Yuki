@@ -1,0 +1,165 @@
+namespace pty
+
+priv extern service Linux {
+    fn spawn(words: [u8], cols: i32, rows: i32, mut master: i32) -> i32 = "yuki_spawn"
+    fn resize(fd: i32, cols: i32, rows: i32) = "yuki_resize"
+    fn poll(mut fds: [std.os.PollFd], timeout: i32) -> i32 = "poll"
+    fn read(fd: i32, mut buf: [u8]) -> i32 = "yuki_read"
+    fn write(fd: i32, buf: [u8]) -> i32 = "yuki_write"
+    fn close(fd: i32) -> i32 = "close"
+    fn exited(pid: i32) -> i32 = "yuki_exited"
+    fn reap(pid: i32, flags: i32) -> i32 = "yuki_reap"
+    fn signal_member(pid: i32, sid: i32, sig: i32) -> i32 = "yuki_signal_member"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    fn sleep(us: u32) -> i32 = "usleep"
+}
+
+@derive(std.Json)
+priv struct Control {
+    resize: Vec<u64> = []
+    close: bool = false
+}
+
+priv fn dimension(value: u64) -> bool {
+    value > 0 && value <= 65535
+}
+
+priv fn control(mut line: std.bytes.Bytes, data: [u8], master: i32) -> bool needs { Linux } {
+    for byte in data {
+        if byte != '\n' {
+            if line.len() <= 4096 { line.push_byte(byte) }
+            continue
+        }
+        if line.len() <= 4096 {
+            let msg = std.json.decode_bytes<Control>(line.view_of()) ?? Control {}
+            if msg.close { return true }
+            let size = msg.resize
+            if size.len() == 2 && dimension(size[0]) && dimension(size[1]) {
+                Linux.resize(master, size[0].to_i32(), size[1].to_i32())
+            }
+        }
+        line.clear()
+    }
+    false
+}
+
+priv fn signal_session(pid: i32, sig: i32) needs { Linux, std.sys.Fs } {
+    let _ = Linux.kill(-pid, sig)
+    for entry in std.sys.Fs.list("/proc") ?? [] {
+        let member = std.num.parse_i64(entry.name) ?? 0
+        if member > 1 && member <= 2147483647 {
+            let _ = Linux.signal_member(member.to_i32(), pid, sig)
+        }
+    }
+}
+
+priv fn shutdown(pid: i32, master: i32) -> u8 needs { Linux, std.sys.Fs } {
+    let _ = Linux.close(master)
+    signal_session(pid, 1)
+    for _ in 0..20 {
+        if Linux.exited(pid) != 0 { break }
+        let _ = Linux.sleep(50000)
+    }
+    signal_session(pid, 9)
+    let status = Linux.reap(pid, 0)
+    // Adopted background jobs may take another scheduler turn to die.
+    for _ in 0..20 {
+        let done = Linux.reap(-1, 1)
+        if done == -1 { break }
+        if done == -2 { let _ = Linux.sleep(10000) }
+    }
+    if status < 0 { 1 } else { status.to_u8() }
+}
+
+const IN: i16 = 1
+const OUT: i16 = 4
+const ERR_HUP: i16 = 24
+const BLOCK: u64 = 16384
+
+priv struct Pipe {
+    bytes: Vec<u8> = Vec.filled<u8>(BLOCK, 0)
+    start: u64 = 0
+    end: u64 = 0
+}
+
+priv fn receive(mut pipe: Pipe, fd: i32) -> bool needs { Linux } {
+    let n = Linux.read(fd, mut pipe.bytes.slice_mut(0, BLOCK))
+    if n == -2 { return true }
+    if n <= 0 { return false }
+    pipe.start = 0
+    pipe.end = n.to_u64()
+    true
+}
+
+priv fn flush(mut pipe: Pipe, fd: i32) -> bool needs { Linux } {
+    let n = Linux.write(fd, pipe.bytes.view_of()[pipe.start..pipe.end])
+    if n == -2 { return true }
+    if n <= 0 { return false }
+    pipe.start += n.to_u64()
+    true
+}
+
+priv fn watch(fd: i32, events: i16) -> std.os.PollFd {
+    std.os.PollFd { fd: if events == 0 { -1 } else { fd }, events, revents: 0 }
+}
+
+// One bounded buffer per direction. Always watch fd 3 even if either writer stalls.
+priv fn relay(pid: i32, master: i32) needs { Linux } {
+    let keys = Pipe {}
+    let output = Pipe {}
+    let line = std.bytes.Bytes.new()
+    let chunk = Vec.filled<u8>(4096, 0)
+    let fds: Vec<std.os.PollFd> = [watch(3, IN), watch(0, IN), watch(master, IN), watch(1, OUT)]
+    loop {
+        let sending = keys.start < keys.end
+        let draining = output.start < output.end
+        fds[1] = watch(0, if sending { 0 } else { IN })
+        fds[2] = watch(master, (if draining { 0 } else { IN }) + (if sending { OUT } else { 0 }))
+        fds[3] = watch(1, if draining { OUT } else { 0 })
+        let ready = Linux.poll(mut fds.slice_mut(0, 4), 100)
+        if ready < 0 { return }
+        if fds[0].revents != 0 {
+            let n = Linux.read(3, mut chunk.slice_mut(0, 4096))
+            if n != -2 && (n <= 0 || control(mut line, chunk.view_of()[0..n.to_u64()], master)) { return }
+        }
+        if fds[3].revents != 0 && !flush(mut output, 1) { return }
+        if !draining {
+            if fds[2].revents & (IN | ERR_HUP) != 0 {
+                if !receive(mut output, master) { return }
+            } else if ready == 0 && Linux.exited(pid) != 0 { return }
+        }
+        if sending && fds[2].revents & OUT != 0 && !flush(mut keys, master) { return }
+        if fds[1].revents != 0 && !receive(mut keys, 0) { return }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { Linux, std.sys.Host } {
+        let words = std.bytes.Bytes.new()
+        for arg in std.os.args_bytes() {
+            words.push_bytes(arg.view_of())
+            words.push_byte(0)
+        }
+        if words.is_empty() { return 2 }
+        let cols = std.num.parse_u64(std.os.env("PTY_COLS") ?? "80") ?? 0
+        let rows = std.num.parse_u64(std.os.env("PTY_ROWS") ?? "24") ?? 0
+        if !dimension(cols) || !dimension(rows) { return 2 }
+        let master: i32 = -1
+        let pid = Linux.spawn(words.view_of(), cols.to_i32(), rows.to_i32(), mut master)
+        if pid <= 0 {
+            std.sys.Stdio.eprintln("could not open pseudo-terminal")
+            return 1
+        }
+        relay(pid, master)
+        shutdown(pid, master)
+    }
+}
+
+test "fragmented, malformed and coalesced control messages" {
+    provide { Linux } {
+        let line = std.bytes.Bytes.new()
+        assert !control(mut line, "bad\n{\"resize\":[80,", -1)
+        assert !control(mut line, "25]}\n{\"close\":false}\n{\"cl", -1)
+        assert control(mut line, "ose\":true}\n", -1)
+    }
+}

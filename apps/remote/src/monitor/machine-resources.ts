@@ -16,6 +16,7 @@ import type {
 } from "@yuki/client-contracts";
 import { freemem, totalmem } from "node:os";
 import process from "node:process";
+import { nativeMachine } from "./native";
 import {
   deriveMemoryPressureFromPercent,
   readDeviceCpuSample,
@@ -67,6 +68,11 @@ export class MachinePresenceResourceSampler {
   readonly #diskRefreshMs: number;
   readonly #minCpuWindowMs: number;
 
+  #freshCpu: {
+    sample: DeviceCpuTimeSample;
+    logicalCores: number;
+    atMs: number;
+  } | null = null;
   #cpuBaseline: { sample: DeviceCpuTimeSample; atMs: number } | null = null;
   #lastCpu: { usedCores: number | null; percent: number | null } = {
     usedCores: null,
@@ -97,7 +103,23 @@ export class MachinePresenceResourceSampler {
         freeBytes: freemem(),
       }));
     this.#readMemoryPressure =
-      deps.readMemoryPressure ?? readMemoryPressureReading.bind(null, platform);
+      deps.readMemoryPressure ??
+      (async (): Promise<MemoryPressureReading> => {
+        // Sample both counters on the asynchronous memory refresh. Synchronous
+        // heartbeats between refreshes use the same units from os.cpus().
+        const machine =
+          platform === "linux" && deps.readCpu === undefined
+            ? await nativeMachine().catch(() => null)
+            : null;
+        if (machine !== null) {
+          this.#freshCpu = {
+            sample: { busyMs: machine.busy, totalMs: machine.total },
+            logicalCores: machine.cores,
+            atMs: this.#now(),
+          };
+        }
+        return readMemoryPressureReading(platform, machine);
+      });
     this.#readDisk = deps.readDisk ?? readDiskSnapshot;
     this.#memoryRefreshMs = deps.memoryRefreshMs ?? DEFAULT_MEMORY_REFRESH_MS;
     this.#diskRefreshMs = deps.diskRefreshMs ?? DEFAULT_DISK_REFRESH_MS;
@@ -131,7 +153,12 @@ export class MachinePresenceResourceSampler {
   }
 
   #buildSnapshot(nowMs: number): MachineResourcesView {
-    const { sample, logicalCores } = this.#readCpu();
+    const { sample, logicalCores } =
+      this.#freshCpu !== null &&
+      nowMs - this.#freshCpu.atMs < DEFAULT_MIN_CPU_WINDOW_MS
+        ? this.#freshCpu
+        : this.#readCpu();
+    this.#freshCpu = null;
     if (this.#cpuBaseline === null) {
       this.#cpuBaseline = { sample, atMs: nowMs };
     } else if (nowMs - this.#cpuBaseline.atMs >= this.#minCpuWindowMs) {
