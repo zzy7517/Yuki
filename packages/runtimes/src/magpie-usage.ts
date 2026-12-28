@@ -219,7 +219,14 @@ function projectCards(
     publicLabel(entry.quota.provider),
   );
   for (const [provider, rows] of groups) {
-    if (!provider || provider === "vibe") {
+    // The native Vibe reader owns Mistral. A Magpie card may also include
+    // the separate Studio API budget, which must not stand for Vibe usage.
+    if (
+      !provider ||
+      provider === "vibe" ||
+      provider === "mistral" ||
+      provider === "mistral-vibe"
+    ) {
       continue;
     }
     const native = SUBSCRIPTION_SOURCES.find(
