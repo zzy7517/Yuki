@@ -59,6 +59,56 @@ export function frameSize(bytes, offset, available, fields) {
   return size;
 }
 
+// Three cursor words and a bounded batch of (row,column) pairs. Copy only
+// the cursor and the hits back to JS before running a caller's predicate.
+export function searchLines(lines, query, symbols, visit) {
+  if (lines.length === 0 || query.length === 0 || query.length > 256) {
+    return;
+  }
+  const text = lines.join("\n");
+  const words = 3 + 128 * 2;
+  const size = words * 4 + 2 * (query.length + text.length);
+  withBuffer(size, (api, ptr) => {
+    const needle = ptr + words * 4;
+    const start = needle + 2 * query.length;
+    const data = Buffer.from(api.memory.buffer, needle, size - words * 4);
+    data.write(query, 0, query.length * 2, "utf16le");
+    data.write(text, query.length * 2, text.length * 2, "utf16le");
+    new Uint32Array(api.memory.buffer, ptr, 3).fill(0);
+    let cursor = 0;
+    let matched = -1;
+    while (cursor < text.length) {
+      const n = api.yuki_search(
+        start,
+        text.length,
+        needle,
+        query.length,
+        Number(symbols),
+        ptr,
+        words,
+      );
+      if (!n) {
+        break;
+      }
+      const hits = new Uint32Array(api.memory.buffer, ptr, 3 + n * 2).slice();
+      cursor = hits[0];
+      for (let at = 3; at < hits.length; at += 2) {
+        const row = hits[at];
+        if (matched === row) {
+          continue;
+        }
+        const action = visit(row, hits[at + 1]);
+        if (action === "stop") {
+          return;
+        }
+        if (action === "accept") {
+          matched = row;
+        }
+      }
+    }
+  });
+}
+
 export function sessionCounters(data, daemon, count) {
   const outLength = count * 4;
   return withBuffer(data.byteLength + outLength * 8, (api, ptr) => {

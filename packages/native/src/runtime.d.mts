@@ -1,5 +1,11 @@
 import type { Buffer } from "node:buffer";
 
+export function searchLines(
+  lines: readonly string[],
+  query: string,
+  symbols: boolean,
+  visit: (row: number, column: number) => "accept" | "skip" | "stop",
+): void;
 export function frameHeader(
   type: number,
   id: number,

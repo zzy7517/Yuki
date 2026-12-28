@@ -1,9 +1,9 @@
 /** Runs on the machine holding the checkout. A preview is never a write token. */
+import { checkoutMatches } from "./workspace-search";
 import { workspaceImage } from "./workspace-image";
 import { MAX_FILES, walkProjectFiles, workspaceFilesFs } from "./project-files";
 import {
   validWorkspaceSearch,
-  workspaceMatches,
   WORKSPACE_MATCH_LIMIT,
   type WorkspaceSearch,
   type WorkspaceSearchResult,
@@ -321,7 +321,14 @@ async function searchFiles(
       if (view?.kind !== "text") {
         continue;
       }
-      result.matches.push(...workspaceMatches(view.path, view.lines, search));
+      result.matches.push(
+        ...checkoutMatches(
+          view.path,
+          view.lines,
+          search,
+          WORKSPACE_MATCH_LIMIT + 1 - result.matches.length,
+        ),
+      );
       if (result.matches.length > WORKSPACE_MATCH_LIMIT) {
         result.matches.length = WORKSPACE_MATCH_LIMIT;
         result.truncated = true;

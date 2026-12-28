@@ -1,0 +1,58 @@
+namespace yuki
+
+// UTF-16 code units preserve editor columns, including lone surrogates.
+// Query validation excludes newlines. A rejected symbol resumes after the
+// match, as in the editor, so a candidate never overlaps an earlier one.
+@export("yuki_search")
+pub fn search(text: [u16], query: [u16], symbols: u32, mut out: [u32]) -> u32 {
+    if query.len() == 0 || query.len() > 256 || out.len() < 5 { return 0 }
+    // KMP failure links keep repeated prefixes linear. The cursor only
+    // yields between full matches, where no prefix remains outstanding.
+    let prefix: Vec<u64> = [0]
+    let k: u64 = 0
+    for i in 1..query.len() {
+        while k > 0 && query[i] != query[k] { k = prefix[k-1] }
+        if query[i] == query[k] { k += 1 }
+        prefix.push(k)
+    }
+    let pos = out[0].to_u64()
+    let row = out[1]
+    let base = out[2].to_u64()
+    let at: u64 = 3
+    k = 0
+    while pos < text.len() {
+        let c = text[pos]
+        pos += 1
+        if c == 10 {
+            row += 1
+            base = pos
+            k = 0
+            continue
+        }
+        while k > 0 && c != query[k] { k = prefix[k-1] }
+        if c == query[k] { k += 1 }
+        if k != query.len() { continue }
+        out[at] = row
+        out[at+1] = (pos-base-k).to_u32()
+        at += 2
+        k = 0
+        if symbols == 0 {
+            while pos < text.len() && text[pos] != 10 { pos += 1 }
+        }
+        if at+1 >= out.len() { break }
+    }
+    out[0] = pos.to_u32()
+    out[1] = row
+    out[2] = base.to_u32()
+    ((at-3)/2).to_u32()
+}
+
+test "text returns one hit per line and resumes with the correct UTF-16 column" {
+    let text: Vec<u16> = [97,97,97,98,97,97,98,10,55357,56832,97,97,98]
+    let query: Vec<u16> = [97,97,98]
+    let out: Vec<u32> = [0,0,0,0,0]
+    assert search(text,query,0,mut out.slice_mut(0,5)) == 1
+    assert out[3] == 0 && out[4] == 1
+    assert search(text,query,0,mut out.slice_mut(0,5)) == 1
+    assert out[3] == 1 && out[4] == 2
+}

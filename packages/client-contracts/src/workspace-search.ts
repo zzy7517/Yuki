@@ -68,6 +68,22 @@ function declaration(before: string, after: string): boolean {
   );
 }
 
+/** Shared Unicode boundary and declaration rules for editor and server. */
+export function workspaceSymbolMatch(
+  line: string,
+  search: WorkspaceSearch,
+  start: number,
+): boolean {
+  const end = start + search.query.length;
+  const { mode } = search;
+  return (
+    !identifier.test(line[start - 1] ?? "") &&
+    !identifier.test(line[end] ?? "") &&
+    declaration(line.slice(0, start), line.slice(end)) ===
+      (mode === "definition")
+  );
+}
+
 function matchColumn(line: string, search: WorkspaceSearch): number {
   const { query, mode } = search;
   let start = line.indexOf(query);
@@ -76,17 +92,25 @@ function matchColumn(line: string, search: WorkspaceSearch): number {
   }
   while (start >= 0) {
     const end = start + query.length;
-    if (
-      !identifier.test(line[start - 1] ?? "") &&
-      !identifier.test(line[end] ?? "") &&
-      declaration(line.slice(0, start), line.slice(end)) ===
-        (mode === "definition")
-    ) {
+    if (workspaceSymbolMatch(line, search, start)) {
       return start;
     }
     start = line.indexOf(query, end);
   }
   return -1;
+}
+
+export function workspaceMatchAt(
+  path: string,
+  line: string,
+  index: number,
+  column: number,
+  search: WorkspaceSearch,
+): WorkspaceMatch {
+  const text = line
+    .slice(Math.max(0, column - 60), column + search.query.length + 100)
+    .trim();
+  return { path, line: index + 1, column, text };
 }
 
 /** One result per matching line, with a short excerpt around its first hit. */
@@ -104,10 +128,7 @@ export function workspaceMatches(
     if (column < 0) {
       continue;
     }
-    const text = line
-      .slice(Math.max(0, column - 60), column + search.query.length + 100)
-      .trim();
-    matches.push({ path, line: index + 1, column, text });
+    matches.push(workspaceMatchAt(path, line, index, column, search));
     if (matches.length > WORKSPACE_MATCH_LIMIT) {
       break;
     }

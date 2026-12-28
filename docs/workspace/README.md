@@ -43,7 +43,7 @@
 
 先在当前文件查找定义，没有命中再查整个目录。只有本次查找完整且命中一处时才直接跳转。多处命中或范围不完整时，列出路径、行号和片段供选择。引用按完整名称列出，排除识别为声明的位置。[匹配规则](../../packages/client-contracts/src/workspace-search.ts)识别常见的函数、类型和变量声明，不解析导入别名或类型关系，注释和字符串也可能出现在引用中。[工作区状态](../../apps/client/src/pages/chat/workspace-state.ts)在客户端用未保存的草稿替换对应文件的磁盘结果。移动光标、切换文件、弹出对话框、关闭搜索或切换分支后，旧查询不能自动跳走。
 
-[主机](../../apps/host/src/tasks/task-workspace.ts)按任务或聊天绑定解析目录。`taskWorkspace.search` 通过已有的 [workspaceFile](../../packages/reposcan/src/workspace-file.ts) 在检出所在机器上只读搜索，沿用文件树的目录排除规则、5000 个文件上限和编辑器预览限制。跳过符号链接和二进制文件。每次最多返回 100 行。普通文件列表仅在达到扫描上限后标记截断。搜索还会在遇到无法读取的目录或文件时提示结果不完整，并继续查找其他文件。主机未声明搜索和文件读取能力时保留路径筛选，旧 SSH 程序只回复目录探测时提示更新。
+[主机](../../apps/host/src/tasks/task-workspace.ts)按任务或聊天绑定解析目录。`taskWorkspace.search` 通过已有的 [workspaceFile](../../packages/reposcan/src/workspace-file.ts) 在检出所在机器上只读搜索。[Blood](../../native/core/search.blood) 按 UTF-16 码元查找字面量，分批返回候选行列。[检出目录搜索](../../packages/reposcan/src/workspace-search.ts)与客户端草稿共用标识符边界、声明识别和片段规则，见[一致性测试](../../packages/reposcan/test/workspace-search.test.ts)。搜索沿用文件树的目录排除规则、5000 个文件上限和编辑器预览限制。跳过符号链接和二进制文件。每次最多返回 100 行。普通文件列表仅在达到扫描上限后标记截断。搜索还会在遇到无法读取的目录或文件时提示结果不完整，并继续查找其他文件。主机未声明搜索和文件读取能力时保留路径筛选，旧 SSH 程序只回复目录探测时提示更新。
 
 [项目文件遍历](../../packages/reposcan/src/project-files.ts)和[嵌套仓库发现](../../packages/reposcan/src/scan.ts)共用 [Blood 扫描逻辑](../../native/core/reposcan.blood)，按层排序、决定下探和收录并统计扫描上限。工作区跳过符号链接，普通项目列表按目标类型处理链接。文件正文搜索与读写权限检查不变。见[扫描测试](../../packages/reposcan/test/native-scan.test.ts)。
 
