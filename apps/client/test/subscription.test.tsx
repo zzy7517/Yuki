@@ -641,8 +641,11 @@ test("a Magpie-only machine shows independent accounts and refreshes the selecte
     urlScheme: "yuki://fixture/leader/quota-magpie/?conversation=main-site",
   });
   await app.waitFor("text:51%");
+  expect(app.shows("id:subscription-logo-DeepSeek")).toBe(true);
+  expect(app.shows("id:subscription-logo-Zhipu")).toBe(true);
+  expect(app.shows("id:subscription-logo-generic")).toBe(true);
   await app.press("text:62%");
-  await app.waitFor("text:Magpie · GLM · 2");
+  await app.waitFor("text:Magpie · 智谱 GLM · 2");
   expect(app.texts()).toContain("9%");
   await app.press("label:Refresh subscription usage");
   await app.waitFor("text:77%");

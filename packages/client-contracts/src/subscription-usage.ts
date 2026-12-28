@@ -150,6 +150,8 @@ export interface SubscriptionReading {
   profileId?: string;
   /** Display label of the named account. */
   profileLabel?: string;
+  /** Optional key for a bundled provider mark on an additional Magpie account. */
+  brandId?: string;
   viaMagpie?: boolean;
   status: SubscriptionStatus;
   /** The pools this reading holds, by the runtime's own groups. Kept on a transient error. */

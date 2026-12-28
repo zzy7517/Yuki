@@ -1,13 +1,14 @@
 import {
   subscriptionIsStale,
+  subscriptionBrand,
   type SubscriptionReading,
-  type SubscriptionSource,
   type SubscriptionWindow,
 } from "@yuki/client-contracts";
 import { Image, signal, View, type ViewStyle, type JSX } from "nsh";
 import { canHover, touchSlop } from "../ui/pointer";
 import { logoSource } from "../components/model-logos";
 import { runtimeLogo } from "../components/runtime-logos";
+import { subscriptionLogos } from "../components/subscription-logos.gen";
 import { uiText } from "../i18n";
 import { localTime, percentText } from "../pages/settings/quota";
 import {
@@ -94,12 +95,32 @@ function hostEmptyText(entry: SubscriptionHostEntry): string {
   return firstProblem ? readingProblem(firstProblem) : uiText("subNoData");
 }
 
-function Mark(props: { source: SubscriptionSource }): JSX.Element {
+function Mark(props: { reading: SubscriptionReading }): JSX.Element {
   const c = colors();
+  // Older hosts only sent the display label, optionally followed by an account number.
+  const brand = (): string | undefined =>
+    props.reading.brandId ??
+    subscriptionBrand(props.reading.profileLabel?.split(" · ")[0] ?? "");
+  const mark = (): ReturnType<typeof runtimeLogo> => {
+    const source = props.reading.source;
+    return source === "magpie"
+      ? subscriptionLogos.get(brand() ?? "")
+      : runtimeLogo(source, subscriptionNames[source]);
+  };
   return (
-    <If when={runtimeLogo(props.source, subscriptionNames[props.source])}>
+    <If
+      when={mark()}
+      else={
+        <Icon
+          name="plugins"
+          size={icon.md}
+          testID="subscription-logo-generic"
+        />
+      }
+    >
       {(logo) => (
         <Image
+          testID={`subscription-logo-${props.reading.source === "magpie" ? brand() : props.reading.source}`}
           fadeDuration={0}
           src={logoSource(logo(), c().ink)}
           style={{ width: icon.md, height: icon.md }}
@@ -119,7 +140,7 @@ function SegmentBody(props: {
     [data().reading.profileLabel, data().label].filter(Boolean).join(" · ");
   return (
     <>
-      <Mark source={data().reading.source} />
+      <Mark reading={data().reading} />
       <View
         style={{
           flexDirection: props.phone ? "column" : "row",
@@ -284,7 +305,7 @@ function OverviewHostCard(props: {
           <Each of={entry().summaries} key={(item) => item.key}>
             {(item) => (
               <View style={{ ...row, gap: space[8], minHeight: control.sm }}>
-                <Mark source={item().reading.source} />
+                <Mark reading={item().reading} />
                 <Label variant="caption" tone="mutedInk" lines={1} style={grow}>
                   {[subscriptionDisplayName(item().reading), item().label]
                     .filter(Boolean)
@@ -560,7 +581,7 @@ export function Details(props: {
       }}
     >
       <View style={{ ...row, gap: space[8] }}>
-        <Mark source={reading().source} />
+        <Mark reading={reading()} />
         <Label weight={weight.strong} style={grow}>
           {subscriptionDisplayName(reading())}
         </Label>
