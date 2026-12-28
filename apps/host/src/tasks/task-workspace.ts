@@ -4,6 +4,7 @@ import { validWorkspacePath } from "@yuki/reposcan/workspace-file";
 import { Refusal } from "@yuki/host-core/wire";
 import {
   type WorkspaceOpError,
+  canonicalReviewUrl,
   diffBatchKey,
 } from "@yuki/reposcan/workspace-ops";
 import { sanitizeSecretText } from "../redact";
@@ -91,13 +92,18 @@ function opRefusal(
 const PR_CACHE_TTL_MS = 60_000;
 const PR_CACHE_EMPTY_TTL_MS = 15_000;
 const PR_CACHE_MAX = 64;
-const prCacheKey = (where: BoundCheckout, branch: string): string =>
+const prCacheKey = (
+  where: BoundCheckout,
+  branch: string,
+  linkedUrl?: string,
+): string =>
   JSON.stringify([
     where.machineId,
     where.path,
     where.remoteName,
     where.canonicalKey,
     branch,
+    linkedUrl,
   ]);
 
 const prBinding = (
@@ -180,13 +186,13 @@ export class TaskWorkspace {
   }
 
   /**
-   * Non-blocking, TTL-cached lookup of the PR/MR for the workspace's current branch.
+   * Non-blocking, TTL-cached lookup of a saved link or the workspace's current PR/MR.
    * Never throws on missing CLI/network/remote capability; returns `{ pullRequest: null }`.
    */
   async pullRequest(
     owner: Owner,
     directoryId?: string,
-    options: { branch?: string; refresh?: boolean } = {},
+    options: { branch?: string; linkedUrl?: string; refresh?: boolean } = {},
   ): Promise<TaskWorkspacePullRequestResult> {
     const where = await this.#bindings.resolve(owner, directoryId, {
       probe: false,
@@ -195,19 +201,35 @@ export class TaskWorkspace {
       return { pullRequest: null };
     }
     const branch = (options.branch?.trim() ?? "") || "";
-    const cacheKey = prCacheKey(where, branch);
+    const { linkedUrl } = options;
+    const cacheKey = prCacheKey(where, branch, linkedUrl);
     const cached = this.#prCache.get(cacheKey);
     if (options.refresh !== true && cached && cached.expiresAt > Date.now()) {
       return cached.result;
     }
-    const lookup = where.machine
-      .workspacePullRequest({
-        ...prBinding(where),
-        ...(branch ? { branch } : {}),
-      })
-      .then((reply) => reply ?? { pullRequest: null })
-      .catch(() => ({ pullRequest: null }));
-    return this.#rememberPr(cacheKey, lookup).result;
+    const lookup = async (): Promise<TaskWorkspacePullRequestResult> => {
+      try {
+        const reply = await where.machine.workspacePullRequest?.({
+          ...prBinding(where),
+          ...(branch ? { branch } : {}),
+          ...(linkedUrl !== undefined ? { linkedUrl } : {}),
+        });
+        // An older daemon ignores linkedUrl and may return the current branch instead.
+        const pr = reply?.pullRequest;
+        if (
+          linkedUrl !== undefined &&
+          pr &&
+          (canonicalReviewUrl(pr.url) !== linkedUrl ||
+            !linkedUrl.endsWith(`/${pr.number}`))
+        ) {
+          return { pullRequest: null };
+        }
+        return reply ?? { pullRequest: null };
+      } catch {
+        return { pullRequest: null };
+      }
+    };
+    return this.#rememberPr(cacheKey, lookup()).result;
   }
 
   /** The open checks panel needs a fresh read and distinguishes failure from a missing PR. */
@@ -219,6 +241,14 @@ export class TaskWorkspace {
     const where = await this.#bindings.resolve(owner, directoryId, {
       probe: false,
     });
+    return this.review(where, branch);
+  }
+
+  async review(
+    where: BoundCheckout,
+    branch: string,
+    delivery = false,
+  ): Promise<TaskWorkspacePullRequestDetailsResult> {
     const unavailable = { details: null, error: "unavailable" } as const;
     if (where.repository === false) {
       return { details: null };
@@ -227,6 +257,7 @@ export class TaskWorkspace {
       const reply = await where.machine.workspacePullRequestDetails?.({
         ...prBinding(where),
         branch,
+        ...(delivery ? { delivery: true } : {}),
       });
       return reply ?? unavailable;
     } catch {
@@ -715,8 +746,13 @@ export class TaskWorkspace {
   }
 
   /** The binding of a task or conversation, resolved as every call resolves it. */
-  async where(owner: Owner, directoryId?: string): Promise<BoundCheckout> {
-    return this.#bindings.resolve(owner, directoryId);
+  async where(
+    owner: Owner,
+    directoryId?: string,
+    options?: { probe?: boolean },
+  ): Promise<BoundCheckout> {
+    const where = await this.#bindings.resolve(owner, directoryId, options);
+    return where;
   }
 }
 export type {

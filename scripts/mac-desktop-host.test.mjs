@@ -360,10 +360,9 @@ test("assertEmbeddedRemote rejects missing, malformed, escaped, empty, or hash-m
 });
 
 function makeBundleFixture(t) {
-  const made = mkdtempSync(join(tmpdir(), "yuki-build-edit-"));
-  // The real path of the temp directory: macOS keeps it under /var, a link to /private/var, and
-  // the built program reports where it is by the real one.
-  const root = realpathSync(made);
+  // Canonicalize tmpdir so macOS /var -> /private/var symlinks match Node's resolved paths.
+  const rawRoot = mkdtempSync(join(tmpdir(), "yuki-build-edit-"));
+  const root = realpathSync(rawRoot);
   t.after(() => {
     rmSync(root, { recursive: true, force: true });
   });
@@ -546,10 +545,8 @@ function stageHost(root, runtime) {
 }
 
 test("relocated read-only Yuki.app host loads embedded remote bundle via bundleOf without scripts/", (t) => {
-  const made = mkdtempSync(join(tmpdir(), "yuki-packaged-ro-e2e-"));
-  // The layout is built on the real path of the temp directory: macOS keeps it under /var, a
-  // link to /private/var, and the probe's working directory comes back by the real one.
-  const dir = realpathSync(made);
+  const rawDir = mkdtempSync(join(tmpdir(), "yuki-packaged-ro-e2e-"));
+  const dir = realpathSync(rawDir);
   const home = mkdtempSync(join(tmpdir(), "yuki-packaged-home-"));
   t.after(() => {
     setReadOnlyRecursive(dir, false);

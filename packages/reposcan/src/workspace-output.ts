@@ -109,7 +109,38 @@ export function readStatusOutput(out: string): {
   return { branch, entries };
 }
 
-type LineCounts = Map<string, { plus: number; minus: number }>;
+export interface LineCount {
+  plus: number;
+  minus: number;
+  truncated?: true;
+}
+export type LineCounts = Map<string, LineCount>;
+export type Summary = NonNullable<WorkspaceStatusView["summary"]>;
+
+/** Count paths before truncation. A staged deletion and its untracked replacement share a path. */
+export function summarize(
+  scope: Summary["scope"],
+  changes: readonly WorkspaceChangeView[],
+  complete: boolean,
+  paths: readonly StatusEntry[] = changes,
+): Summary {
+  const files = paths.some((file) => file.change === "untracked")
+    ? new Set(paths.map((entry) => entry.path)).size
+    : paths.length;
+  let plus = 0;
+  let minus = 0;
+  for (const file of changes) {
+    plus += Math.max(0, file.plus);
+    minus += Math.max(0, file.minus);
+  }
+  return {
+    scope,
+    files,
+    plus,
+    minus,
+    complete: complete && files === paths.length,
+  };
+}
 
 /** Both transports interpret the same status and numstat. Only reading new files differs. */
 export async function statusChanges(
@@ -117,7 +148,9 @@ export async function statusChanges(
   counted: LineCounts,
   countNewFiles: (paths: string[]) => Promise<LineCounts>,
 ): Promise<
-  Pick<WorkspaceStatusView, "changes" | "plus" | "minus" | "truncated">
+  Pick<WorkspaceStatusView, "changes" | "plus" | "minus" | "truncated"> & {
+    summary: Summary;
+  }
 > {
   const isNewFile = (one: StatusEntry): boolean =>
     one.change === "untracked" ||
@@ -129,33 +162,32 @@ export async function statusChanges(
 
   const newLines: LineCounts =
     untrackedPaths.length > 0 ? await countNewFiles(untrackedPaths) : new Map();
-  const changes = entries
-    .slice(0, CHANGES_MAX)
-    .map((one): WorkspaceChangeView => {
-      const { path, from, change, staged } = one;
-      const counts = isNewFile(one) ? newLines : counted;
-      const minusPath = change === "renamed" ? from : path;
-      const view: WorkspaceChangeView = {
-        path,
-        from,
-        change,
-        staged,
-        plus: counts.get(path)?.plus ?? 0,
-        minus: minusPath === null ? 0 : (counts.get(minusPath)?.minus ?? 0),
-      };
-      if (one.unstaged === true) {
-        view.unstaged = true;
-      }
-      return view;
+  const truncated = entries.length > CHANGES_MAX;
+  let complete = !truncated;
+  const changes: WorkspaceChangeView[] = [];
+  for (const one of entries.slice(0, CHANGES_MAX)) {
+    const fresh = isNewFile(one);
+    const lines = (fresh ? newLines : counted).get(one.path);
+    if (fresh && (!lines || lines.truncated === true)) {
+      complete = false;
+    }
+    const removed =
+      one.from !== null && one.change === "renamed"
+        ? counted.get(one.from)
+        : lines;
+    changes.push({
+      ...one,
+      plus: lines?.plus ?? 0,
+      minus: removed?.minus ?? 0,
     });
-  const sum = (take: (one: WorkspaceChangeView) => number): number =>
-    changes.reduce((total, one) => total + Math.max(0, take(one)), 0);
-
+  }
+  const summary = summarize("working", changes, complete, entries);
   return {
     changes,
-    plus: sum((one) => one.plus),
-    minus: sum((one) => one.minus),
-    truncated: entries.length > CHANGES_MAX,
+    plus: summary.plus,
+    minus: summary.minus,
+    truncated,
+    summary,
   };
 }
 
@@ -184,7 +216,7 @@ export function parseNumstat(
   out: string,
 ): Map<string, { plus: number; minus: number }> {
   const counts = new Map<string, { plus: number; minus: number }>();
-  for (const line of out.split("\n")) {
+  for (const line of out.split(out.includes("\0") ? "\0" : "\n")) {
     if (line === "") {
       continue;
     }

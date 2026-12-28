@@ -69,7 +69,7 @@ export function ConversationSidePanel(
               id={props.id}
               choices={choices}
               layout={props.layout}
-              pending={links.pending}
+              navigation={links.navigation}
               chosen={chosenDirectory}
               available={canBrowse()}
               center={centerFiles()}
@@ -78,7 +78,7 @@ export function ConversationSidePanel(
             <ChatFiles
               chosen={chosenDirectory}
               layout={props.layout}
-              pending={links.pending}
+              navigation={links.navigation}
               owner={{ conversationId: props.id }}
               byDirectory={byDirectory()}
               center={centerFiles()}
@@ -150,7 +150,7 @@ export function ConversationSidePanel(
         <WorkspaceDock
           chosen={chosenDirectory}
           layout={props.layout}
-          pending={links.pending}
+          navigation={links.navigation}
           owner={{ conversationId: props.id }}
           byDirectory={byDirectory()}
           center={centerFiles()}

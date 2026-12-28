@@ -49,6 +49,15 @@ export interface WorkspaceChangeView {
  * what Git says of it.
  */
 export interface WorkspaceStatusView {
+  headSha?: string;
+  /** Net change from the comparison base to disk, falling back to HEAD. */
+  summary?: {
+    files: number;
+    plus: number;
+    minus: number;
+    complete: boolean;
+    scope: "branch" | "working";
+  };
   /** Omitted by older hosts and for plain folders. Working changes remain separate. */
   comparison?: WorkspaceComparison;
   /**
@@ -306,7 +315,7 @@ export interface WorkspacePullRequestView {
   title?: string;
 }
 
-/** `taskWorkspace.pullRequest`: optional PR status for the current branch (null when none/unavailable). */
+/** `taskWorkspace.pullRequest`: status for a branch or saved link (null when none/unavailable). */
 export interface TaskWorkspacePullRequestResult {
   pullRequest: WorkspacePullRequestView | null;
 }
@@ -342,10 +351,91 @@ export interface WorkspacePullRequestDetails extends WorkspacePullRequestView {
   commentsTruncated?: boolean;
 }
 
+/** Only supplied by the execution machine after checking the GitHub push target. */
+export interface WorkspaceDeliveryEvidence {
+  /** "clean" or a digest of the staged and unstaged contents, never file data. */
+  worktree: string;
+  repo: string;
+  remoteName: string;
+  headSha: string;
+  remoteSha: string | null;
+  defaultBranch: string;
+  mergeReady: boolean;
+  ciFailed: boolean;
+  /** Complete, explicitly successful checks, independent of review approval. */
+  ciPassed?: boolean;
+}
+
 /** A branch switch invalidates the snapshot, a transient failure can keep it. */
 export type TaskWorkspacePullRequestDetailsResult =
-  | { details: WorkspacePullRequestDetails | null; error?: never }
+  | {
+      details: WorkspacePullRequestDetails | null;
+      error?: never;
+      delivery?: WorkspaceDeliveryEvidence;
+    }
   | { details: null; error: "unavailable" | "branch_changed" };
+
+export const deliveryCommands = [
+  "create",
+  "draft",
+  "push",
+  "fix",
+  "resolve",
+] as const;
+export const deliveryActions = [...deliveryCommands, "start", "pause"] as const;
+export type WorkspaceDeliveryAction = (typeof deliveryActions)[number];
+export const deliveryMergeMethods = ["squash", "merge", "rebase"] as const;
+
+export const deliveryReasons = [
+  "changed",
+  "failed",
+  "limit",
+  "approval",
+  "noProgress",
+  "dirty",
+  "unavailable",
+  "conflict",
+  "ci",
+  "draft",
+] as const;
+
+export interface WorkspaceDeliveryView {
+  repo?: string;
+  dirty?: boolean;
+  pr?: WorkspacePullRequestView;
+  /** Identifies the observed scope. Rechecked before accepting an action. */
+  token?: string;
+  base?: string;
+  actions: WorkspaceDeliveryAction[];
+  phase?:
+    | "checking"
+    | "creating"
+    | "pushing"
+    | "fixing"
+    | "resolving"
+    | "notifying"
+    | "merging"
+    | "ready"
+    | "paused"
+    | "merged"
+    | "closed";
+  reason?: (typeof deliveryReasons)[number];
+  attempt?: number;
+}
+
+export interface WorkspaceDeliveryTarget {
+  taskId: string;
+  directoryId?: string;
+  branch: string;
+}
+export interface WorkspaceDeliveryRequest extends WorkspaceDeliveryTarget {
+  action: WorkspaceDeliveryAction;
+  token: string;
+  fixCi?: boolean;
+  resolveConflicts?: boolean;
+  merge?: boolean;
+  mergeMethod?: (typeof deliveryMergeMethods)[number];
+}
 
 /** `taskWorkspace.tree`: the workspace's files, relative to it, as its machine walked them. */
 export type TaskWorkspaceTreeResult = {
@@ -431,9 +521,16 @@ export interface TaskWorkspaceDiffBatchResult {
 }
 
 export interface TaskWorkspaceArgs {
+  delivery: WorkspaceDeliveryTarget;
+  requestDelivery: WorkspaceDeliveryRequest;
   status: WorkspaceTarget & { refreshRemote?: boolean };
   /** Non-blocking lookup of the PR/MR associated with the current branch (cached, degrades silently). */
-  pullRequest: WorkspaceTarget & { branch?: string; refresh?: boolean };
+  pullRequest: WorkspaceTarget & {
+    branch?: string;
+    /** A saved task link, mutually exclusive with branch discovery. */
+    linkedUrl?: string;
+    refresh?: boolean;
+  };
   pullRequestDetails: WorkspaceTarget & { branch: string };
   /** Omit branch to reset to the automatic baseline. */
   setComparison: WorkspaceTarget & { branch?: string };
@@ -545,6 +642,8 @@ export interface TaskWorkspaceArgs {
 
 /** What the `taskWorkspace` calls answer. */
 export interface TaskWorkspaceResults {
+  delivery: WorkspaceDeliveryView;
+  requestDelivery: WorkspaceDeliveryView;
   status: WorkspaceStatusView;
   pullRequest: TaskWorkspacePullRequestResult;
   pullRequestDetails: TaskWorkspacePullRequestDetailsResult;

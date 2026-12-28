@@ -1200,9 +1200,8 @@ test("Beta waits for LayerFS installation before changing the edit target", asyn
     ready: "text:studio",
   });
   await app.press("label:Beta");
-  await app.waitFor("id:beta-host-chooser");
-  await app.press("id:beta-host-chooser >> label:studio");
   await app.waitFor("id:layerfs-m-studio >> label:Install and enable");
+  expect(app.accessibility("role:tab[studio]")?.selected).toBe(true);
   expect(count(app, "layerfs.install")).toBe(0);
   await app.press("id:layerfs-m-studio >> label:Install and enable");
   expect(app.enabled("role:tab[lab]")).toBe(false);

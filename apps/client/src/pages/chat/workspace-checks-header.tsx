@@ -27,7 +27,7 @@ export function openReview(url: string): void {
   }
 }
 
-async function copy(text: string): Promise<void> {
+export async function copyWorkspaceText(text: string): Promise<void> {
   try {
     await Clipboard.writeText(text);
     showToast({ title: uiText("copied") });
@@ -76,11 +76,11 @@ export function ReviewHeader(props: {
           <ActionItem label={uiText("workspacePrExternal")} onSelect={open} />
           <ActionItem
             label={uiText("copyLink")}
-            onSelect={() => void copy(pr().url)}
+            onSelect={() => void copyWorkspaceText(pr().url)}
           />
           <ActionItem
             label={uiText("workspacePrCopyBranch")}
-            onSelect={() => void copy(props.checks.branch())}
+            onSelect={() => void copyWorkspaceText(props.checks.branch())}
           />
         </ActionMenu>
       </View>

@@ -120,6 +120,18 @@ export function registerTaskOps(
       deps.sessions.forgetTask(taskId);
       return { taskId };
     }),
+    op(
+      wire,
+      "tasks",
+      "linkPullRequest",
+      (args): TaskResults["linkPullRequest"] => ({
+        url: board.linkPullRequest(
+          args.string("taskId"),
+          args.string("url"),
+          args.optionalBoolean("remove"),
+        ),
+      }),
+    ),
   );
 
   offs.push(

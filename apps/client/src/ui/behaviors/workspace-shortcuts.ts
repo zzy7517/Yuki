@@ -68,14 +68,14 @@ const reserved = [
   "mod+shift+z",
   "mod+y",
   "mod+w",
-  "f6",
-  "shift+f6",
-  "mod+f6",
-  "mod+shift+f6",
-  "f7",
-  "shift+f7",
-  "alt+up",
-  "alt+down",
+  shortcuts.focusNext,
+  shortcuts.focusPrev,
+  shortcuts.focusNextBrowser,
+  shortcuts.focusPrevBrowser,
+  shortcuts.diffNext,
+  shortcuts.diffPrev,
+  shortcuts.reviewPrevAlt,
+  shortcuts.reviewNextAlt,
 ];
 
 // Compare platform labels so "mod" and a recorded Command/Control count as the same key.

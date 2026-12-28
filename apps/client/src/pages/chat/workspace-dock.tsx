@@ -39,7 +39,7 @@ import {
 import type { CenterOpenActions } from "./center-tabs-state";
 import { ArtifactListPanel } from "../artifacts/artifact-list-panel";
 import { WorkspacePanel } from "./workspace-panel";
-import { inWorkspace, type FileReference } from "./workspace-links";
+import { inWorkspace, type WorkspaceNavigation } from "./workspace-links";
 import { baseName } from "./workspace-tree";
 
 /** Turn an absolute filesystem path into a concise repository basename while keeping human titles intact. */
@@ -65,7 +65,7 @@ type DockProps = {
   chosen: Signal<string>;
   byDirectory?: boolean;
   layout: Layout;
-  pending: Signal<FileReference | undefined>;
+  navigation: WorkspaceNavigation;
   close?: () => void;
   center?: CenterOpenActions | undefined;
   hideArtifacts?: boolean | undefined;
@@ -78,11 +78,11 @@ export function ChatFiles(props: {
   chosen: Signal<string>;
   byDirectory?: boolean;
   layout: Layout;
-  pending: Signal<FileReference | undefined>;
+  navigation: WorkspaceNavigation;
   center?: CenterOpenActions | undefined;
 }): JSX.Element {
   cleanup(() => {
-    props.pending.set(undefined);
+    props.navigation.pending.set(undefined);
   });
   return (
     <Compact>
@@ -92,7 +92,7 @@ export function ChatFiles(props: {
         ids={props.ids}
         byDirectory={props.byDirectory}
         layout={props.layout}
-        pending={props.pending}
+        navigation={props.navigation}
         center={props.center}
         hideArtifacts
       />
@@ -103,7 +103,7 @@ export function ChatFiles(props: {
 /** Only the right pane changes. The timeline, its history cursor and composer stay mounted. */
 export function WorkspaceDock(props: DockProps): JSX.Element {
   cleanup(() => {
-    props.pending.set(undefined);
+    props.navigation.pending.set(undefined);
   });
   const c = colors();
   const phone = (): boolean => props.layout === "phone";
@@ -115,7 +115,7 @@ export function WorkspaceDock(props: DockProps): JSX.Element {
         ids={props.ids}
         byDirectory={props.byDirectory}
         layout={props.layout}
-        pending={props.pending}
+        navigation={props.navigation}
         close={props.close}
         center={props.center}
       />
@@ -245,7 +245,7 @@ function Projects(props: DockProps): JSX.Element {
           {(target) => (
             <WorkspacePanel
               target={target()}
-              pending={props.pending}
+              navigation={props.navigation}
               select={chosen.set}
               onDraft={props.layout === "desktop" ? undefined : props.close}
               transparent={props.layout === "desktop"}
@@ -260,7 +260,7 @@ function Projects(props: DockProps): JSX.Element {
                     id={id()}
                     byDirectory={props.byDirectory}
                     onSelect={(value) => {
-                      props.pending.set(undefined);
+                      props.navigation.pending.set(undefined);
                       chosen.set(value);
                     }}
                   />
@@ -409,22 +409,22 @@ export function LeaderFiles(props: {
   choices: ReturnType<typeof leaderDirectories>;
   id: string;
   layout: Layout;
-  pending: Signal<FileReference | undefined>;
+  navigation: WorkspaceNavigation;
   chosen: Signal<string>;
   available: boolean;
   center?: CenterOpenActions | undefined;
 }): JSX.Element {
   const host = useHost();
   cleanup(() => {
-    props.pending.set(undefined);
+    props.navigation.pending.set(undefined);
   });
   const choices = props.choices;
   const ids = (): string[] => [...choices().keys()];
   const current = (): string => {
     const selected = props.chosen();
     const keys = ids();
-    const file = props.pending();
-    if (file && /^(?:\/|[a-z]:\/)/iu.test(file.path)) {
+    const file = props.navigation.pending();
+    if (file && !("tab" in file) && /^(?:\/|[a-z]:\/)/iu.test(file.path)) {
       // For equal roots on different machines, prefer the user's selection.
       if (keys.includes(selected)) {
         keys.unshift(selected);
@@ -475,7 +475,7 @@ export function LeaderFiles(props: {
             return (
               <WorkspacePanel
                 target={one()}
-                pending={props.pending}
+                navigation={props.navigation}
                 transparent={props.layout === "desktop"}
                 select={props.chosen.set}
                 center={props.center}
@@ -490,7 +490,7 @@ export function LeaderFiles(props: {
                       id={current()}
                       name={(key) => choices().get(key)?.label ?? key}
                       onSelect={(key) => {
-                        props.pending.set(undefined);
+                        props.navigation.pending.set(undefined);
                         props.chosen.set(key);
                       }}
                     />

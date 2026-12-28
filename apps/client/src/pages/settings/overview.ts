@@ -309,6 +309,24 @@ export function updateSummary(
   return { text };
 }
 
+/**
+ * Resolve the active single-host choice from an ordered list:
+ * keep the explicit selection if still present, otherwise prefer the
+ * local (`primary`) host, otherwise the first available host.
+ */
+export function resolveDefaultHost<T extends { id: string; kind?: string }>(
+  choices: readonly T[],
+  selectedId?: string,
+): T | undefined {
+  if (selectedId !== undefined && selectedId !== "") {
+    const existing = choices.find((item) => item.id === selectedId);
+    if (existing !== undefined) {
+      return existing;
+    }
+  }
+  return choices.find((item) => item.kind === "primary") ?? choices[0];
+}
+
 /** What the directory says of the computer use switch, by how it stands. */
 const computerUseStateWord = {
   off: "computerUseStateOff",
@@ -345,7 +363,19 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   const viewId = signal<string>();
   const editId = signal<string>();
   const viewed = computed(() => choices().find((item) => item.id === viewId()));
-  const target = computed(() => choices().find((item) => item.id === editId()));
+  const target = computed(() => resolveDefaultHost(choices(), editId()));
+  // When a selected edit target disappears, fall back via the same rule so
+  // re-adding that host later never hijacks the active selection.
+  effect(() => {
+    const current = editId();
+    if (
+      current !== undefined &&
+      current !== "" &&
+      !choices().some((item) => item.id === current)
+    ) {
+      editId.set(target()?.id);
+    }
+  });
   // A live SSH transport can still have no running remote program. Use
   // the same decision for the picker and the controls that allow writes.
   const machineState = (
@@ -395,19 +425,9 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
     machineState,
     online,
     missingView: (): boolean => (viewId() ?? "") !== "" && !viewed(),
-    missingTarget: (): boolean => (editId() ?? "") !== "" && !target(),
   };
-  // The phone directory can show the only local library before an editor
-  // opens. Do not pin an implicit edit target or substitute a removed one.
-  const showsLocalLibrary = (): boolean => {
-    if (!host.can("agents.library")) {
-      return true;
-    }
-    if ((editId() ?? "") !== "") {
-      return target()?.kind === "primary";
-    }
-    return choices().length === 1 && choices()[0]?.kind === "primary";
-  };
+  const showsLocalLibrary = (): boolean =>
+    !host.can("agents.library") || target()?.kind === "primary";
   const people = computed(() => {
     const machine = filters("Agents") ? viewed() : undefined;
     return machine

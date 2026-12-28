@@ -64,12 +64,15 @@ export function startMaintenance(runtime: TaskRuntime): void {
     offs.push(() => {
       clearInterval(hourly);
     });
-    const inboxClock = setInterval(() => {
+    const taskClock = setInterval(() => {
       runtime.execution.inbox.wakeDue();
+      if (runtime.deps.runs !== false) {
+        void observe(runtime.workspaces.delivery.poll(), "PR delivery");
+      }
     }, 30_000);
-    inboxClock.unref();
+    taskClock.unref();
     offs.push(() => {
-      clearInterval(inboxClock);
+      clearInterval(taskClock);
     });
   }
 }

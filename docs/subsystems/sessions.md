@@ -81,6 +81,8 @@
 
 ## 主要运行路径
 
+[任务调度器](../../apps/host/src/tasks/schedule.ts)通过 `acceptsInput` 单独判断一轮能否接收插话和普通重试。[PR 交付](tasks.md#任务-pr-交付)的独立动作与用户消息分开，两者沿用相同的运行结果和错误处理。
+
 1. 聊天或任务需要一个执行者时，`Sessions` 按智能体的运行时和机器打开会话。本机用装在这台机器上的 CLI；SSH 主机用 `ThinRuntime`，进程在那边。
 2. `Live` 把用户输入交给 oar，把运行时事件交给 `fold.ts`。运行中再来的输入按已接受的 steering 规则送（见 [ADR-0001](../adr/0001-default-steer-while-running.md)）。
 3. 任务会话额外挂上主机工具。`finish_task` / `ask_user` 的结果写回任务，不由会话引擎决定任务状态机。

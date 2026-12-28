@@ -4,19 +4,9 @@
  */
 import type {
   WorkspaceComparison,
-  WorkspacePullRequestView,
   WorkspaceTarget,
-  WorkspaceStatusView,
 } from "@yuki/client-contracts";
-import {
-  cleanup,
-  computed,
-  openUrl,
-  signal,
-  View,
-  windowSize,
-  type JSX,
-} from "nsh";
+import { cleanup, computed, signal, View, windowSize, type JSX } from "nsh";
 
 import { EmptyState } from "../../components/empty-state";
 import { canHover } from "../../ui/pointer";
@@ -51,11 +41,7 @@ import {
   ChangeCategories,
   NoMatchingChanges,
 } from "./workspace-change-categories";
-import {
-  branchWords,
-  pullRequestBadge,
-  type PullRequestBadgePresentation,
-} from "./workspace-policy";
+import { Branch, PullRequestBadge } from "./workspace-git-badges";
 import type { ListedChange, WorkspaceState } from "./workspace-state";
 import {
   allChanges,
@@ -95,45 +81,6 @@ export type ChangesState = Pick<
 const PREFETCH_HOVER_MS = 60;
 /** Comparison branch menu width: fits typical remote branch names without crowding. */
 const branchMenuWidth = 288;
-
-/**
- * Restrained PR/MR status link shown on the right of the branch row.
- * Clearly distinguishes Open (green gitPullRequest), Draft (muted gitPullRequest),
- * and Merged (purple gitMerge) without pastel box clutter; omitted when no PR exists.
- */
-function PullRequestBadge(props: {
-  pr: WorkspacePullRequestView | null;
-}): JSX.Element {
-  const presentation = (): PullRequestBadgePresentation | null =>
-    pullRequestBadge(props.pr, "workspace-pr");
-  return (
-    <If when={presentation()}>
-      {(meta) => (
-        <View testID="workspace-pr-link" style={{ flexShrink: 0 }}>
-          <Button
-            label={meta().label}
-            accessibilityLabel={meta().fullLabel}
-            tooltip={meta().fullLabel}
-            icon={meta().icon}
-            iconTestID={meta().iconTestID}
-            tone="ghost"
-            size={control.sm}
-            iconSize={icon.sm}
-            labelVariant="caption"
-            labelWeight={weight.medium}
-            labelTone={meta().tone}
-            onPress={() => {
-              const url = meta().url;
-              if (url.startsWith("https://") || url.startsWith("http://")) {
-                void openUrl(url);
-              }
-            }}
-          />
-        </View>
-      )}
-    </If>
-  );
-}
 
 /** One changed file: its name, the muted directory path behind it, and right-aligned diff stats. */
 function ChangeRow(props: {
@@ -685,6 +632,7 @@ function Repository(props: {
             </Label>
           </View>
           <PullRequestBadge
+            placement="changes"
             pr={props.state.pullRequest(section().repo.target)}
           />
         </View>
@@ -752,7 +700,6 @@ export function ChangesPane(props: {
   onOpenCenter?: ((change: ListedChange) => void) | undefined;
   onOpenAllCenter?: ((group: ChangesGroupOpen) => void) | undefined;
 }): JSX.Element {
-  const c = colors();
   const searchOpen = signal(false);
   const selection = props.state.changesFilter;
   const query = computed(() => selection().query);
@@ -771,8 +718,6 @@ export function ChangesPane(props: {
       searchOpen.set(true);
     }
   };
-  const currentStatus = (): WorkspaceStatusView | undefined =>
-    props.state.activeStatus() ?? props.state.status();
   const hasEntries = (): boolean =>
     props.state
       .sections()
@@ -836,14 +781,10 @@ export function ChangesPane(props: {
             size={icon.md}
             tone="muted"
           />
-          <View
-            tooltip={hint(currentStatus()?.path, c)}
-            style={{ flex: 1, minWidth: 0 }}
-          >
-            <Label variant="small" mono weight={weight.medium} lines={1}>
-              {branchWords(currentStatus())}
-            </Label>
-          </View>
+          <Branch
+            placement="changes"
+            status={props.state.activeStatus() ?? props.state.status()}
+          />
           <If when={hasBranchActions()}>
             <View
               style={{
@@ -854,7 +795,10 @@ export function ChangesPane(props: {
               }}
             >
               <If when={!props.state.plain()}>
-                <PullRequestBadge pr={props.state.pullRequest()} />
+                <PullRequestBadge
+                  placement="changes"
+                  pr={props.state.pullRequest()}
+                />
               </If>
               <If when={showSearch()}>
                 <ChangesSearchToggle

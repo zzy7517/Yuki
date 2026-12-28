@@ -40,6 +40,7 @@ import {
 
 export { isValidBranchRef };
 export {
+  canonicalReviewUrl,
   defaultExec,
   detectPullRequestProvider,
   parseGhPullRequests,

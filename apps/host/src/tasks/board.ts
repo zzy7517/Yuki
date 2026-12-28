@@ -70,6 +70,7 @@ import {
   taskTitle,
 } from "./creation";
 import { Refusal } from "@yuki/host-core/wire";
+import { canonicalReviewUrl } from "@yuki/reposcan/workspace-ops";
 import { viewOf as runViewOf } from "./runs";
 
 /** What the system writes on a parent's status it found stale and made again (`reconcile`). */
@@ -1270,6 +1271,41 @@ export class TaskBoard {
     return message;
   }
 
+  /** A task reference only. Never change a checkout or a delivery grant. */
+  linkPullRequest(id: string, input: string, remove = false): string {
+    const task = this.#existing(id);
+    if (
+      (task.archivedAt !== undefined && task.archivedAt !== null) ||
+      finished(task.status) ||
+      task.status === "backlog" ||
+      this.isBugReviewTask(id) ||
+      this.isPlan(id)
+    ) {
+      throw new Refusal("read_only", "This task is read-only.");
+    }
+    const url = canonicalReviewUrl(input);
+    if (url === undefined) {
+      throw new Refusal(
+        "bad_args",
+        "Expected an HTTPS pull or merge request URL.",
+      );
+    }
+    const changed = this.#deps.store.transaction(() => {
+      const current = remove ? [] : this.#deps.tasks.pullRequestLinks(id);
+      if (current.length >= 32 && !current.includes(url)) {
+        throw new Refusal(
+          "limit_reached",
+          "A task can link up to 32 pull requests.",
+        );
+      }
+      return this.#deps.tasks.setPullRequestLink(id, url, remove);
+    });
+    if (changed) {
+      this.#announce(id, "changed");
+    }
+    return url;
+  }
+
   /** Link the task to a conversation, or (null) take the link away. */
   link(
     id: string,
@@ -2126,6 +2162,7 @@ export class TaskBoard {
       return base ?? (upstream === undefined ? null : `#${upstream}`);
     };
     const executionConversationId = this.#deps.chats.id(task.id);
+    const pullRequestLinks = this.#deps.tasks.pullRequestLinks(task.id);
     const first = workspaces[0];
     return {
       ...viewOf(
@@ -2138,6 +2175,7 @@ export class TaskBoard {
       executionConversationId !== ""
         ? { executionConversationId }
         : {}),
+      ...(pullRequestLinks.length > 0 ? { pullRequestLinks } : {}),
       description,
       ...(descriptionAttachments.length === 0
         ? {}

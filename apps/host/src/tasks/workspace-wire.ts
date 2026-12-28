@@ -1,5 +1,8 @@
 import { type Args, op, publish, Refusal } from "@yuki/host-core/wire";
 import {
+  deliveryActions,
+  deliveryMergeMethods,
+  type WorkspaceDeliveryTarget,
   type WorkspaceCleanupSettings,
   MERGED_DAYS,
   IDLE_DAYS,
@@ -66,6 +69,15 @@ const workspaceSettingsOf = (args: Args): Partial<WorkspaceCleanupSettings> => {
   return patch;
 };
 
+function deliveryTarget(args: Args): WorkspaceDeliveryTarget {
+  const directoryId = args.optionalString("directoryId");
+  return {
+    taskId: args.string("taskId"),
+    branch: args.string("branch"),
+    ...(directoryId !== undefined ? { directoryId } : {}),
+  };
+}
+
 export function registerWorkspaceOps(
   offs: (() => void)[],
   deps: Pick<
@@ -77,6 +89,41 @@ export function registerWorkspaceOps(
   const { wire } = deps;
   const { board } = services;
   const panelDirectory = directoryFor(deps, board);
+  offs.push(
+    op(
+      wire,
+      "taskWorkspace",
+      "delivery",
+      async (args) => {
+        const view = await services.delivery.check(deliveryTarget(args));
+        return view;
+      },
+      { unordered: true },
+    ),
+    op(wire, "taskWorkspace", "requestDelivery", async (args) => {
+      const action = args.string("action");
+      const mergeMethod = args.optionalString("mergeMethod");
+      if (
+        !isOneOf(action, deliveryActions) ||
+        (mergeMethod !== undefined &&
+          !isOneOf(mergeMethod, deliveryMergeMethods))
+      ) {
+        throw new Refusal(
+          "bad_args",
+          "Unknown delivery action or merge method",
+        );
+      }
+      const view = await services.delivery.check(deliveryTarget(args), {
+        action,
+        token: args.string("token"),
+        fixCi: args.optionalBoolean("fixCi") === true,
+        resolveConflicts: args.optionalBoolean("resolveConflicts") === true,
+        merge: args.optionalBoolean("merge") === true,
+        ...(mergeMethod !== undefined ? { mergeMethod } : {}),
+      });
+      return view;
+    }),
+  );
   offs.push(
     op(
       wire,
@@ -228,13 +275,28 @@ export function registerWorkspaceOps(
       "taskWorkspace",
       "pullRequest",
       (args): Promise<TaskWorkspaceResults["pullRequest"]> => {
+        const owner = workspaceOwner(args);
         const branch = args.optionalString("branch");
+        const linkedUrl = args.optionalString("linkedUrl");
+        if (
+          linkedUrl !== undefined &&
+          (branch !== undefined ||
+            typeof owner !== "string" ||
+            !deps.store.get(
+              "SELECT 1 FROM task_pull_request WHERE task_id = ? AND url = ?",
+              owner,
+              linkedUrl,
+            ))
+        ) {
+          throw new Refusal("bad_args", "Expected a saved link for this task.");
+        }
         const refresh = args.optionalBoolean("refresh");
         return services.workspacePanel.pullRequest(
-          workspaceOwner(args),
+          owner,
           panelDirectory(args),
           {
             ...(branch !== undefined ? { branch } : {}),
+            ...(linkedUrl !== undefined ? { linkedUrl } : {}),
             ...(refresh !== undefined ? { refresh } : {}),
           },
         );

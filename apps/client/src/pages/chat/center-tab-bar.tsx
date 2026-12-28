@@ -28,7 +28,7 @@ import {
   space,
   weight,
 } from "../../ui";
-import { createRovingFocus } from "../../ui/behaviors";
+import { createRovingFocus, shortcuts } from "../../ui/behaviors";
 import { overlayShowing } from "../../ui/behaviors/dismissable";
 import { activeReply } from "./member-status";
 import { effectiveNativeChildStatus } from "../../services/native-child-status";
@@ -141,7 +141,7 @@ export function CenterTabBar(props: {
       return;
     }
     return keymap.bind(
-      "cmd+w",
+      shortcuts.closeTab,
       () => {
         if (activeId() !== tab.id || overlayShowing()) {
           return;

@@ -380,6 +380,7 @@ export interface TaskArgs {
   delete: { taskId: string };
   /** `conversationId` null takes the task out of the conversation it is in. */
   link: { taskId: string; conversationId: string | null };
+  linkPullRequest: { taskId: string; url: string; remove?: boolean };
   /** `parent` null makes it a task of its own. */
   setParent: { taskId: string; parent: string | null };
   list: { archived?: TaskArchivedFilter };

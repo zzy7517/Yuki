@@ -203,6 +203,9 @@ function Fixture() {
   const layerOnly = url.includes("layer-only");
   const rustOnly = url.includes("rust-only");
   const slowRust = url.includes("slow-rust");
+  const primarySecond = url.includes("primary-second");
+  const noPrimary = url.includes("no-primary");
+  const emptyMachines = url.includes("empty-machines");
   const initial: SettingsSection = url.includes("initial-machines")
     ? "Machines"
     : "Beta";
@@ -261,6 +264,31 @@ function Fixture() {
       : []),
   ];
 
+  const machineList = (): MachineView[] => {
+    if (emptyMachines) {
+      return [];
+    }
+    if (noPrimary) {
+      return single ? [devMachine] : [devMachine, boxMachine];
+    }
+    if (single) {
+      return [localMachine, { ...devMachine, status: "pending" }];
+    }
+    return primarySecond
+      ? [devMachine, localMachine, boxMachine]
+      : [localMachine, devMachine, boxMachine];
+  };
+
+  const sshHostList = (): SshHostView[] => {
+    if (emptyMachines) {
+      return [];
+    }
+    if (single && noPrimary) {
+      return [devSsh];
+    }
+    return [devSsh, boxSsh];
+  };
+
   const sync = () => {
     host.state.update((prev) => ({
       ...prev,
@@ -274,18 +302,18 @@ function Fixture() {
           version: 1,
           revisions: {},
           sections: {
-            list: single
-              ? [localMachine, { ...devMachine, status: "pending" }]
-              : [localMachine, devMachine, boxMachine],
+            list: machineList(),
           },
         },
-        ...(single
+        ...(single && !noPrimary
           ? {}
           : {
               sshHosts: {
                 version: 1,
                 revisions: {},
-                sections: { list: [devSsh, boxSsh] },
+                sections: {
+                  list: sshHostList(),
+                },
               },
             }),
         ...(!noBeta && !layerOnly

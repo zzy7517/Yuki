@@ -11,11 +11,13 @@ test("MCP opens the chosen machine and ticks runtime ids instead of people", asy
   });
   await app.press("label:Settings");
   await app.press("label:MCP servers");
+  await app.waitFor("text:context7");
   const first = expectPresent(app.layout("role:tab[This computer]"));
   const second = expectPresent(app.layout("role:tab[Build machine]"));
   expect(second.y).toBe(first.y);
   expect(second.x).toBeGreaterThan(first.x);
-  expect(app.shows("text:Choose a host")).toBe(true);
+  expect(app.shows("text:Choose a host")).toBe(false);
+  expect(app.accessibility("role:tab[This computer]")?.selected).toBe(true);
   expect(app.accessibility("role:tab[This computer]")?.description).toContain(
     "Online",
   );
@@ -149,8 +151,8 @@ test("switching hosts isolates selection and detail state without mixing data", 
   });
   await app.press("label:Settings");
   await app.press("label:MCP servers");
-  await app.press("label:This computer");
   await app.waitFor("id:mcp-row-s-notes");
+  expect(app.accessibility("role:tab[This computer]")?.selected).toBe(true);
   await app.press("id:mcp-row-s-notes");
   await app.waitFor("text:spawn notes-mcp ENOENT");
 
@@ -191,7 +193,6 @@ test("Skills hides uninstalled runtimes across hosts, preserves hidden grants on
   });
   await app.press("label:Settings");
   await app.press("label:Skills");
-  await app.press("label:This computer");
   await app.waitFor("id:skill-chip-s-notes-runtime:claude");
 
   // Installed runtimes (available + unauthenticated) are shown; missing runtimes are hidden everywhere.
@@ -249,7 +250,6 @@ test("MCP hides uninstalled runtimes across hosts, preserves hidden grants on Al
   });
   await app.press("label:Settings");
   await app.press("label:MCP servers");
-  await app.press("label:This computer");
   await app.waitFor("id:mcp-chip-s-context7-runtime:claude");
 
   // Installed runtimes are shown; missing runtimes are hidden.
@@ -310,7 +310,6 @@ test("editing a skill holds its target until the draft is discarded", async () =
   });
   await app.press("label:Settings");
   await app.press("label:Skills");
-  await app.press("label:This computer");
   await app.waitFor("label:Edit");
   expect(app.enabled("role:tab[Build machine]")).toBe(true);
   await app.press("label:Edit");
@@ -352,7 +351,6 @@ async function libraryWithClock(
 
 test("a single skill update holds the target until it settles", async () => {
   const app = await libraryWithClock("Skills");
-  await app.press("label:This computer");
   await app.press("id:skill-row-s-tidy");
   await app.press("label:Check");
   await app.waitFor("text:An update is ready");
@@ -406,7 +404,6 @@ test("a temporary drop keeps the remote draft and blocks saving until reconnect"
 
 test("MCP login holds its host and a retired page never opens the authorization URL", async () => {
   const app = await libraryWithClock("MCP servers");
-  await app.press("label:This computer");
   await app.press("id:mcp-row-s-figma");
   await app.waitFor("text:401 Unauthorized");
   await app.press("label:Sign in");
@@ -420,7 +417,6 @@ test("MCP login holds its host and a retired page never opens the authorization 
 
 test("MCP removal holds the target after the confirmation closes", async () => {
   const app = await libraryWithClock("MCP servers");
-  await app.press("label:This computer");
   await app.press("label:Remove…");
   await app.press("label:Remove server");
   await app.waitUntil(() => app.texts().join(" ").includes("mcp.remove"));
@@ -446,7 +442,6 @@ test("a single local library shows login warnings before an editor opens", async
 
 test("pasting a login callback holds the host until cancelled", async () => {
   const app = await libraryWithClock("MCP servers", "machines");
-  await app.press("label:This computer");
   await app.press("id:mcp-row-s-figma");
   await app.press("label:Sign in");
   await app.waitFor("label:Paste the address instead");

@@ -48,7 +48,7 @@ const folded = (): boolean => inboxSectionFolded();
  *
  * The section shares its column with the chat list, and is the one part of the sidebar that
  * gives way on a short window: its rows scroll inside what the column has for them once the chat
- * list keeps its own least (`chatListLeast` in `navigation/sidebar`). After "show more" they are
+ * list keeps its own least (`chatListLeast` in `sidebar-layout`). After "show more" they are
  * all there, in that same room.
  */
 export function InboxSection(props: {

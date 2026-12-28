@@ -122,6 +122,12 @@ export function ProjectHeading(props: {
     props.direct === true
       ? projectChatLocation(props.folder.project)
       : props.folder.project?.display;
+  const titleWeight = (): 400 | 500 | 600 => {
+    if (props.unread > 0) {
+      return weight.strong;
+    }
+    return props.selected || props.work ? weight.medium : weight.regular;
+  };
   const face = (): JSX.Element => (
     <View
       ref={(node) => {
@@ -153,14 +159,8 @@ export function ProjectHeading(props: {
       </If>
       <View style={{ flex: 1, minWidth: 0 }}>
         <Label
-          variant={props.work ? "body" : "small"}
-          weight={
-            props.unread > 0
-              ? weight.strong
-              : props.selected
-                ? weight.medium
-                : weight.regular
-          }
+          variant="small"
+          weight={titleWeight()}
           tone={props.selected || props.unread > 0 ? "ink" : "mutedInk"}
           lines={1}
         >
@@ -199,7 +199,7 @@ export function ProjectHeading(props: {
     if (props.phone === true) {
       return control.touch;
     }
-    return props.work ? space[48] : space[32];
+    return props.work ? control.md : space[32];
   };
   return (
     <View

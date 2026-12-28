@@ -1,10 +1,10 @@
 import type { WorkspaceTarget } from "@yuki/client-contracts";
 import {
+  cleanup,
   computed,
   effect,
   type JSX,
   Scroll,
-  type Signal,
   untracked,
   View,
 } from "nsh";
@@ -43,10 +43,14 @@ import { ArtifactListPanel } from "../artifacts/artifact-list-panel";
 import { ChangesPane } from "./workspace-changes";
 import { ChecksPane } from "./workspace-checks";
 import { createWorkspaceChecks } from "./workspace-checks-state";
-import { isFilteringChanges, workspaceTargetKey } from "./workspace-tree";
+import {
+  allChanges,
+  isFilteringChanges,
+  workspaceTargetKey,
+} from "./workspace-tree";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { FilesPane } from "./workspace-files";
-import { inWorkspace, type FileReference } from "./workspace-links";
+import { inWorkspace, type WorkspaceNavigation } from "./workspace-links";
 import { OpenedFile } from "./workspace-opened";
 import { commitShown, codeOf, workspaceProblem } from "./workspace-policy";
 import {
@@ -66,7 +70,7 @@ const tabIcons = {
 /** One panel per bound project. Only task targets offer commit-all. */
 export function WorkspacePanel(props: {
   target: WorkspaceTarget;
-  pending: Signal<FileReference | undefined>;
+  navigation: WorkspaceNavigation;
   select: (id: string) => void;
   transparent?: boolean;
   repos?: readonly WorkspaceRepo[];
@@ -80,6 +84,11 @@ export function WorkspacePanel(props: {
   const host = useHost();
   const c = colors();
   const state = createWorkspaceState(props.target, props.repos ?? []);
+  const { pending, panel } = props.navigation;
+  panel.set(state);
+  cleanup(() => {
+    panel.update((current) => (current === state ? undefined : current));
+  });
   const canArtifacts = (): boolean =>
     props.hideArtifacts !== true && host.can("artifacts.list");
   const canCheck = (): boolean =>
@@ -122,8 +131,23 @@ export function WorkspacePanel(props: {
     }
   });
   effect(() => {
-    const file = props.pending();
+    const file = pending();
     if (!file || !state.status()) {
+      return;
+    }
+    if ("tab" in file) {
+      pending.set(undefined);
+      if (file.key !== state.key) {
+        return;
+      }
+      if (file.tab === "checks" && !canCheck()) {
+        return;
+      }
+      state.back();
+      if (file.tab === "changes") {
+        state.changesFilter.set(allChanges);
+      }
+      activeTab.set(file.tab);
       return;
     }
     const sections = state.sections();
@@ -142,7 +166,7 @@ export function WorkspacePanel(props: {
       props.select(id);
       return;
     }
-    props.pending.set(undefined);
+    pending.set(undefined);
     if (!match || !repo?.answer) {
       showToast({
         title: uiText(match ? "workspaceUnavailable" : "workspaceBadPath"),
