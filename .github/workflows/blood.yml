@@ -51,9 +51,11 @@ jobs:
           package-manager-cache: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      # Do not race a cold PowerShell CIM query against worker startup and PTY tests.
       - name: Exercise all ten Blood modules and platform bindings
         run: >-
-          pnpm exec vitest run packages/native/test packages/mcp-bridge/test
+          pnpm exec vitest run --no-file-parallelism
+          packages/native/test packages/mcp-bridge/test
           packages/reposcan/test/native-scan.test.ts apps/host/test/native-pty.test.ts
           apps/remote/test/native-sysmon.test.ts apps/remote/test/monitor.test.ts
           packages/reposcan/test/native-git.test.ts
