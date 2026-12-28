@@ -18,13 +18,16 @@
  * that are not saved on purpose. When it was running, its windows are left alone and the probe's
  * document stays open among them.
  *
- * Through scripts/mac-computer-use.mjs:
+ * It is its own entry point, and imports from scripts/mac-computer-use.mjs, not the other way
+ * round: a module that is still waiting on a top-level await cannot settle an import of a module
+ * that imports it back, and the probe hung that way with nothing to show (exit code 13).
  *
- *   node scripts/mac-computer-use.mjs probe --app "<bundle>" --out <dir>
+ *   node scripts/mac-computer-use-probe.mjs --app "<bundle>" --out <dir>
  */
 import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   COMPUTER_USE_BUNDLE_ID,
@@ -834,4 +837,33 @@ export async function probeComputerUseHelper(
     }
   }
   return report;
+}
+
+const USAGE =
+  "Usage: node scripts/mac-computer-use-probe.mjs --app <path> --out <dir>";
+
+async function main() {
+  const [flagApp, app, flagOut, out] = process.argv.slice(2);
+  if (
+    flagApp !== "--app" ||
+    app === undefined ||
+    flagOut !== "--out" ||
+    out === undefined
+  ) {
+    throw new Error(USAGE);
+  }
+  const report = await probeComputerUseHelper(resolve(app), {
+    out: resolve(out),
+  });
+  console.log(JSON.stringify(report));
+  if (!report.ok) {
+    process.exitCode = 1;
+  }
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  await main();
 }

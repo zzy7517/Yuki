@@ -15,11 +15,10 @@
  *
  *   node scripts/mac-computer-use.mjs --out <dir>          build the app bundle under <dir>, say where
  *   node scripts/mac-computer-use.mjs smoke --app <path>   start it, shake hands, stop it
- *   node scripts/mac-computer-use.mjs probe --app <path> --out <dir>   use it on TextEdit, keep what it saw
  *
  * The first prints the path of the bundle it built: under a directory of its own making, so
- * that two builds do not write over each other. Give what it printed to the other two. The
- * probe is in mac-computer-use-probe.mjs; what is here is what the two share: the run
+ * that two builds do not write over each other. Give what it printed to the second. Using it on
+ * a real app is mac-computer-use-probe.mjs, which takes what it needs from here: the run
  * directory, the helper's arguments and the connection.
  */
 import { execFileSync, spawn } from "node:child_process";
@@ -516,21 +515,7 @@ async function main() {
     console.log(JSON.stringify(handshake));
     return;
   }
-  if (command === "probe" && rest[0] === "--app" && rest[1]) {
-    const out = rest[2] === "--out" && rest[3] ? resolve(rest[3]) : undefined;
-    const { probeComputerUseHelper } = await import(
-      "./mac-computer-use-probe.mjs"
-    );
-    const report = await probeComputerUseHelper(resolve(rest[1]), { out });
-    console.log(JSON.stringify(report));
-    if (!report.ok) {
-      process.exitCode = 1;
-    }
-    return;
-  }
-  throw new Error(
-    "Usage: --out <dir> | smoke --app <path> | probe --app <path> --out <dir>",
-  );
+  throw new Error("Usage: --out <dir> | smoke --app <path>");
 }
 
 if (

@@ -10,7 +10,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawnSync } from "node:child_process";
 import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import {
   COMPUTER_USE_BUNDLE_ID,
@@ -292,6 +294,25 @@ test("a line that arrives before anyone asks for it is kept for the next one", a
   assert.equal(JSON.parse(await next()).id, "2");
   stream.write('{"id":"3"}\n');
   assert.equal(JSON.parse(await next()).id, "3");
+});
+
+// The build script's command line starts no probe: importing the probe from its `main()` hung
+// on a top-level await that never settled. The probe has a command of its own.
+test("the build script's command line builds and smokes, and nothing more", () => {
+  const ran = spawnSync(
+    process.execPath,
+    [
+      fileURLToPath(new URL("mac-computer-use.mjs", import.meta.url)),
+      "probe",
+      "--app",
+      "/nowhere/Yuki Computer Use.app",
+      "--out",
+      "/nowhere",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(ran.status, 1, ran.stderr);
+  assert.match(ran.stderr, /Usage: --out <dir> \| smoke --app <path>/u);
 });
 
 test("the smoke test needs a Mac too", async () => {

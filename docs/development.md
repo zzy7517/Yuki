@@ -150,7 +150,7 @@ dprint 和 `client:lint` 仍在。
   YUKI_COMPUTER_USE_HELPER="$HOME/Downloads/Yuki Computer Use.app" pnpm dev
   ```
 
-  指了之后主机也不会一启动就拉它：helper 是第一次用到才起的（打开电脑操作的设置页，或开一个总开关开着的会话），之前状态是 `idle`。指向可执行文件时主机直接拉起它，不经 `open`（开发构建和测试的替身都走这条）。经 `open` 启动的 app 包才是自己的负责进程，两项系统权限才记在它名下；直接拉起的可执行文件不是，要看权限提示的效果就用 app 包。在 Mac 上编一份用 `node scripts/mac-computer-use.mjs --out <目录>`，冒烟（起它、握手、停它）用 `node scripts/mac-computer-use.mjs smoke --app "<目录>/Yuki Computer Use.app"`，在 TextEdit 上走一遍看和写用 `node scripts/mac-computer-use.mjs probe --app "<目录>/Yuki Computer Use.app" --out <目录>`（要两项权限；截图和报告落在 `--out` 里）。探针在后台打开一个自己的 TextEdit 文档，TextEdit 之前没开着的话结束时把它结束掉，开着的话不动它，那个文档留着要你自己关。
+  指了之后主机也不会一启动就拉它：helper 是第一次用到才起的（打开电脑操作的设置页，或开一个总开关开着的会话），之前状态是 `idle`。指向可执行文件时主机直接拉起它，不经 `open`（开发构建和测试的替身都走这条）。经 `open` 启动的 app 包才是自己的负责进程，两项系统权限才记在它名下；直接拉起的可执行文件不是，要看权限提示的效果就用 app 包。在 Mac 上编一份用 `node scripts/mac-computer-use.mjs --out <目录>`，冒烟（起它、握手、停它）用 `node scripts/mac-computer-use.mjs smoke --app "<目录>/Yuki Computer Use.app"`，在 TextEdit 上走一遍看和写用 `node scripts/mac-computer-use-probe.mjs --app "<目录>/Yuki Computer Use.app" --out <目录>`（要两项权限；截图和报告落在 `--out` 里）。探针在后台打开一个自己的 TextEdit 文档，TextEdit 之前没开着的话结束时把它结束掉，开着的话不动它，那个文档留着要你自己关。
 - **helper 的测试。** 核心（`Sources/YukiComputerUseCore`）是纯 Foundation，`swift test` 在 Linux 和 macOS 上都能跑；`app/` 那一层要 AppKit 和 ScreenCaptureKit，只能在 Mac 上编。`swift test` 不在提交门里，CI 只在 [`mac-release.yml`](../.github/workflows/mac-release.yml) 的 Mac 构建机上跑它。没有 Mac 的机器上用容器：
 
   ```sh

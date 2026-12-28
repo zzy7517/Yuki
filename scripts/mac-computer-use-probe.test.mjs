@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
 import {
   HelperRefusalError,
@@ -897,5 +898,39 @@ test("the probe needs a Mac, and somewhere to write", async () => {
       platform: "darwin",
     }),
     /--out <dir>/u,
+  );
+});
+
+// The bug these pin: the probe used to be started through the build script's `main()`, which
+// imported it back while its own top-level await was still pending. That import never settled,
+// and the process left with exit code 13 and not a word, which the workflow showed as a step
+// that went well.
+const PROBE_SCRIPT = fileURLToPath(
+  new URL("mac-computer-use-probe.mjs", import.meta.url),
+);
+
+test("the probe's own command says it needs a Mac, and says it at once", () => {
+  const ran = spawnSync(
+    process.execPath,
+    [
+      PROBE_SCRIPT,
+      "--app",
+      "/nowhere/Yuki Computer Use.app",
+      "--out",
+      "/nowhere",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(ran.status, 1, ran.stderr);
+  assert.match(ran.stderr, /only runs on a Mac/u);
+  assert.doesNotMatch(ran.stderr, /unsettled top-level await/u);
+});
+
+test("the probe's command says how it is used", () => {
+  const ran = spawnSync(process.execPath, [PROBE_SCRIPT], { encoding: "utf8" });
+  assert.equal(ran.status, 1);
+  assert.match(
+    ran.stderr,
+    /Usage: node scripts\/mac-computer-use-probe\.mjs --app <path> --out <dir>/u,
   );
 });
