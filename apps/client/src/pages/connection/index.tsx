@@ -220,7 +220,11 @@ export function Connection(props: {
       return;
     }
     // A pending token can still finish an interrupted pairing after the invite expired.
-    if (next.relay && selectDialCredential(next.relay) === null) {
+    if (
+      !next.tunnel &&
+      next.relay &&
+      selectDialCredential(next.relay) === null
+    ) {
       generation++;
       host.start(null);
       attempt.set(undefined);

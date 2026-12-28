@@ -2,7 +2,7 @@
 import { isRecord, isStringArray, parseJson } from "@yuki/json";
 import type { RelayHostProfile } from "./relay-transport";
 import type { HostAddress } from "./host-storage-key";
-import { readStored } from "./stored";
+import { readStored, storedKeys } from "./stored";
 import { Storage } from "nsh";
 
 const key = "yuki.host";
@@ -70,6 +70,8 @@ export function isHostAddress(value: unknown): value is HostAddress {
     isRecord(value) &&
     typeof value.origin === "string" &&
     value.origin.trim() !== "" &&
+    (value.sshHostId === undefined || typeof value.sshHostId === "string") &&
+    value.tunnel === undefined &&
     (value.local === undefined || typeof value.local === "boolean") &&
     (value.token === undefined || typeof value.token === "string") &&
     (value.relay === undefined || isRelayProfile(value.relay))
@@ -89,10 +91,91 @@ export async function rememberedHost(): Promise<HostAddress | undefined> {
   return undefined;
 }
 
+const pairedKey = "yuki.paired.";
+let writes = Promise.resolve();
+
+/** Keep yuki.host as the last address for older installs. Per-host records
+ * preserve each device key and its pending rotation when switching targets. */
 export async function rememberHost(address: HostAddress): Promise<void> {
+  const { tunnel: _grant, ...saved } = address;
+  writes = saveAfter(writes, saved);
+  await writes;
+}
+
+async function saveAfter(
+  prior: Promise<void>,
+  saved: HostAddress,
+): Promise<void> {
+  await prior;
   try {
-    await Storage.setItem(key, JSON.stringify(address));
+    const previous = await rememberedHost();
+    if (
+      previous?.relay &&
+      previous.relay.relayHostId !== saved.relay?.relayHostId
+    ) {
+      const oldKey = pairedKey + previous.relay.relayHostId;
+      if ((await readStored(oldKey)) === null) {
+        await Storage.setItem(oldKey, JSON.stringify(previous));
+      }
+    }
+    const raw = JSON.stringify(saved);
+    if (saved.relay) {
+      await Storage.setItem(pairedKey + saved.relay.relayHostId, raw);
+    }
+    await Storage.setItem(key, raw);
   } catch {
-    // A connection can still be used when the device does not allow storage.
+    // Storage can be unavailable on a usable device.
+  }
+}
+
+export type SavedPair = HostAddress & { relay: RelayHostProfile };
+function isPair(value: unknown): value is SavedPair {
+  return isHostAddress(value) && value.relay !== undefined;
+}
+
+export async function pairedHosts(): Promise<SavedPair[]> {
+  await writes;
+  const hosts = new Map<string, SavedPair>();
+  const last = await rememberedHost();
+  if (isPair(last)) {
+    hosts.set(last.relay.relayHostId, last);
+  }
+  for (const entry of await storedKeys()) {
+    if (!entry.startsWith(pairedKey)) {
+      continue;
+    }
+    const raw = await readStored(entry);
+    if (raw === null || raw === "") {
+      continue;
+    }
+    const value = parseJson(raw);
+    if (!isPair(value) || entry !== pairedKey + value.relay.relayHostId) {
+      throw new Error("Invalid stored host profile");
+    }
+    hosts.set(value.relay.relayHostId, value);
+  }
+  return [...hosts.values()];
+}
+
+export async function forgetPair(hostId: string): Promise<void> {
+  const remove = async (prior: Promise<void>): Promise<void> => {
+    await prior;
+    const last = await rememberedHost();
+    if (last?.relay?.relayHostId === hostId) {
+      await Storage.removeItem(key);
+    }
+    await Storage.removeItem(pairedKey + hostId);
+  };
+  const pending = remove(writes);
+  // Propagate removal errors to this caller, while letting later saves proceed.
+  writes = settleRemoval(pending);
+  await pending;
+}
+
+async function settleRemoval(pending: Promise<void>): Promise<void> {
+  try {
+    await pending;
+  } catch {
+    // The caller displays the storage error.
   }
 }

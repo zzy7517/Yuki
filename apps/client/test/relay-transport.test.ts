@@ -1,3 +1,4 @@
+import { openDevboxSocket } from "../src/services/devbox";
 import { delayedCloseSocket } from "./fixtures/delayed-close-socket";
 import { readOverWire } from "../src/services/downloads";
 import { expectPresent } from "../../../test/expect-present";
@@ -781,4 +782,68 @@ test("createUpgradeWatch polls upgrade.status over Wire for relayed hosts and di
       watch.start(null);
     },
   );
+});
+
+test("Devbox redirects once on network refusal and ignores late SSH events, never on authentication or after attach", async () => {
+  const {
+    relay: { pair: _pair, ...profile },
+  } = await createRelayProfileFromOffer(await makeValidOffer());
+  const tunnel = { ticket: "local-only", url: "ws://localhost/devbox/one" };
+  for (const [code, attached, redirect] of [
+    [4410, false, true],
+    [4401, false, false],
+    [4410, true, false],
+  ] as const) {
+    const calls: string[] = [];
+    const attempts: WireSocketEvents[] = [];
+    const codes: ((value: number | null, reason: string) => void)[] = [];
+    const socket = openDevboxSocket(
+      profile,
+      tunnel,
+      {
+        open() {
+          calls.push("open");
+        },
+        message(value) {
+          calls.push(value);
+        },
+        close() {
+          calls.push("close");
+        },
+      },
+      undefined,
+      (_profile, events, options) => {
+        attempts.push(events);
+        if (options?.onCloseCode) {
+          codes.push(options.onCloseCode);
+        }
+        const target = options?.tunnel ? "ssh" : "relay";
+        calls.push(target);
+        return {
+          send(text) {
+            calls.push(target + text);
+          },
+          close() {},
+        };
+      },
+    );
+    const ssh = expectPresent(attempts[0]);
+    if (attached) {
+      ssh.open();
+    }
+    expectPresent(codes[0])(code, "");
+    ssh.close();
+    ssh.message("late");
+    ssh.close();
+    if (redirect) {
+      expectPresent(attempts[1]).open();
+      socket.send("write");
+      expect(calls).toEqual(["ssh", "relay", "open", "relaywrite"]);
+    } else {
+      expect(calls).toEqual(
+        attached ? ["ssh", "open", "close"] : ["ssh", "close"],
+      );
+    }
+    socket.close();
+  }
 });

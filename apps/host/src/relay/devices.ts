@@ -146,6 +146,15 @@ export class MutationDedup {
     this.#ttlMs = options.ttlMs ?? DEFAULT_DEDUP_TTL_MS;
   }
 
+  /** Same device across SSH and Relay, distinct namespace for every other peer. */
+  key(id: string | undefined, deviceId?: string): string | undefined {
+    if (id === undefined || deviceId === undefined) {
+      return id;
+    }
+    this.#validateId(id);
+    return this.#hash([deviceId, id]);
+  }
+
   sweep(): void {
     this.#store.run(
       "DELETE FROM mutation_dedup WHERE expires_at <= ?",

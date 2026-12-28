@@ -17,6 +17,9 @@ import {
   type E2eeAuth,
   type E2eeAuthenticated,
   type E2eeReady,
+  type E2eeRelayAvailable,
+  type E2eeHello,
+  type RelayClientHelloFrame,
   type E2eeRotateCredentialRequest,
   type E2eeRotateCredentialResult,
   type HostToRelayControl,
@@ -31,10 +34,13 @@ import type { PairedDevices } from "./devices";
 const DEVICE_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/u;
 
 interface PendingPairNonce {
+  readonly direct: boolean;
   readonly expiresAt: number;
 }
 
 interface ActiveDataLeg {
+  readonly direct: boolean;
+  notifyRelay?: () => void;
   readonly connId: string;
   deviceId: string | undefined;
   connection: Connection | undefined;
@@ -76,6 +82,7 @@ interface RelayDataContext {
   readonly warn: (message: string) => void;
   push(): void;
   connected(): boolean;
+  relayUrl(): string | undefined;
   controlRequest(
     reqId: string,
     message: HostToRelayControl,
@@ -156,19 +163,31 @@ export class RelayDataLegs {
     return ids;
   }
 
-  issuePairNonce(expiresAt: number): string {
+  issuePairNonce(expiresAt: number, direct = false): string {
     const nonce = randomTokenB64Url(24);
     this.#sweepExpiredNonces();
-    this.#pairNonces.set(nonce, { expiresAt });
+    this.#pairNonces.set(nonce, { expiresAt, direct });
     return nonce;
   }
 
   closeAll(reason: string): void {
     const current = [...this.#activeLegs.values()];
     for (const leg of current) {
-      leg.close(RelayCloseCode.PeerGone, reason);
+      if (!leg.direct || reason === "host_stopping") {
+        leg.close(RelayCloseCode.PeerGone, reason);
+      }
     }
-    this.#pairNonces.clear();
+    for (const [key, nonce] of this.#pairNonces) {
+      if (!nonce.direct || reason === "host_stopping") {
+        this.#pairNonces.delete(key);
+      }
+    }
+  }
+
+  relayAvailable(): void {
+    for (const leg of this.#activeLegs.values()) {
+      leg.notifyRelay?.();
+    }
   }
 
   closeDevice(deviceId: string): void {
@@ -184,6 +203,57 @@ export class RelayDataLegs {
     open: Extract<RelayToHostControl, { type: "conn-open" }>,
     route: DataRoute,
   ): Promise<void> {
+    const { session, e2eeReady } = await this.#prepare(open.e2eeHello);
+    if (!route.current() || this.#activeLegs.has(open.connId)) {
+      return;
+    }
+    const dataWs = new WebSocket(
+      `${route.dialUrl}/v1/host/data/${encodeURIComponent(open.connId)}`,
+      {
+        headers: {
+          "x-yuki-conn-ticket": open.connTicket,
+          "x-yuki-generation": String(route.generation),
+          "x-yuki-e2ee-ready": Buffer.from(
+            JSON.stringify(e2eeReady),
+            "utf8",
+          ).toString("base64url"),
+        },
+      },
+    );
+    this.#attach(open.connId, dataWs, session, false, open.deviceId);
+  }
+
+  /** Only the private Devbox socket may enter here. Signatures are still mandatory. */
+  async acceptDirect(
+    ws: WebSocket,
+    hello: E2eeHello,
+    relayEpoch: number,
+  ): Promise<void> {
+    const { session, e2eeReady } = await this.#prepare(hello);
+    if (ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    if (this.#activeLegs.size >= RELAY_LIMITS.maxConnsPerHost) {
+      ws.close(RelayCloseCode.OverloadedOrWedged, "busy");
+      return;
+    }
+    const connId = randomTokenB64Url(24);
+    this.#attach(connId, ws, session, true);
+    ws.send(
+      JSON.stringify({
+        type: "relay-hello",
+        ok: true,
+        connId,
+        credentialKind: "resume",
+        relayEpoch,
+        e2eeReady,
+      } satisfies RelayClientHelloFrame),
+    );
+  }
+
+  async #prepare(
+    hello: E2eeHello,
+  ): Promise<{ session: E2eeSession; e2eeReady: E2eeReady }> {
     const hostEph = await generateX25519KeyPair();
     const hostEphSer = await exportKeyPair(hostEph);
     const e2eeReady: E2eeReady = {
@@ -198,35 +268,28 @@ export class RelayDataLegs {
       hostX25519PubB64: this.#context.identity.hostX25519PubB64,
       hostStaticPrivateKey: this.#context.identity.x25519PrivateKey,
       hostEphemeralPrivateKey: hostEph.privateKey,
-      hello: open.e2eeHello,
+      hello,
       ready: e2eeReady,
     });
 
-    if (!route.current() || this.#activeLegs.has(open.connId)) {
-      return;
-    }
-    const { generation, dialUrl } = route;
-    const dataWs = new WebSocket(
-      `${dialUrl}/v1/host/data/${encodeURIComponent(open.connId)}`,
-      {
-        headers: {
-          "x-yuki-conn-ticket": open.connTicket,
-          "x-yuki-generation": String(generation),
-          "x-yuki-e2ee-ready": Buffer.from(
-            JSON.stringify(e2eeReady),
-            "utf8",
-          ).toString("base64url"),
-        },
-      },
-    );
+    return { session, e2eeReady };
+  }
 
+  #attach(
+    connId: string,
+    dataWs: WebSocket,
+    session: E2eeSession,
+    direct: boolean,
+    deviceId?: string,
+  ): void {
     let legClosed = false;
     const isLegClosed = (): boolean => legClosed;
     let sendChain: Promise<void> = Promise.resolve();
     let authTimer: ReturnType<typeof setTimeout> | undefined = undefined;
     const leg: ActiveDataLeg = {
-      connId: open.connId,
-      deviceId: open.deviceId,
+      connId,
+      direct,
+      deviceId,
       connection: undefined,
       close: (code = RelayCloseCode.PeerGone, reason = "closed") => {
         if (legClosed) {
@@ -247,12 +310,12 @@ export class RelayDataLegs {
             dataWs.terminate();
           }
         }
-        if (this.#activeLegs.delete(open.connId)) {
+        if (this.#activeLegs.delete(connId)) {
           this.#context.push();
         }
       },
     };
-    this.#activeLegs.set(open.connId, leg);
+    this.#activeLegs.set(connId, leg);
     this.#context.push();
 
     authTimer = setTimeout(() => {
@@ -389,7 +452,7 @@ export class RelayDataLegs {
     const authed = await this.#verifyE2eeAuth(
       control,
       session.transcriptHashB64,
-      leg.connId,
+      leg,
       isLegClosed,
     );
     if (isLegClosed()) {
@@ -435,6 +498,7 @@ export class RelayDataLegs {
 
     // The authenticated peer now negotiates the client protocol over WireText.
     leg.connection = this.#context.pipe.attach({
+      deviceId: authed.deviceId,
       disconnect: () => {
         // Flush the encrypted rejection before closing this leg.
         const finish = async (): Promise<void> => {
@@ -447,6 +511,21 @@ export class RelayDataLegs {
         void sendEncrypted(E2eePayloadType.WireText, JSON.stringify(frame));
       },
     });
+    if (leg.direct) {
+      leg.notifyRelay = (): void => {
+        const url = this.#context.relayUrl();
+        if (url !== undefined) {
+          void sendEncrypted(
+            E2eePayloadType.AuthJson,
+            JSON.stringify({
+              type: "e2ee-relay-available",
+              url,
+            } satisfies E2eeRelayAvailable),
+          );
+        }
+      };
+      leg.notifyRelay();
+    }
     this.#context.push();
   }
 
@@ -469,6 +548,7 @@ export class RelayDataLegs {
         type: "credential-install",
         reqId: control.reqId,
         deviceId: leg.deviceId,
+        connId: leg.connId,
         resumeTokenHash: control.resumeTokenHash,
         expiresAt,
       });
@@ -508,7 +588,7 @@ export class RelayDataLegs {
   async #verifyE2eeAuth(
     auth: E2eeAuth,
     expectedTranscriptHashB64: string,
-    connId: string,
+    leg: ActiveDataLeg,
     isLegClosed: () => boolean,
   ): Promise<
     | {
@@ -529,7 +609,11 @@ export class RelayDataLegs {
     if (auth.mode === "pair") {
       this.#sweepExpiredNonces();
       const pending = this.#pairNonces.get(auth.pairNonce);
-      if (pending === undefined || pending.expiresAt <= Date.now()) {
+      if (
+        pending === undefined ||
+        pending.direct !== leg.direct ||
+        pending.expiresAt <= Date.now()
+      ) {
         return { ok: false, reason: "invalid_pair_nonce" };
       }
       if (this.#context.devices.get(auth.deviceId) !== undefined) {
@@ -560,6 +644,17 @@ export class RelayDataLegs {
       if (this.#context.devices.get(auth.deviceId) !== undefined) {
         return { ok: false, reason: "device_id_exists" };
       }
+      if (leg.direct) {
+        // A direct pair must work offline. The device can install its independent
+        // relay credential afterwards through the authenticated rotation path.
+        this.#pairNonces.delete(auth.pairNonce);
+        this.#context.devices.register({
+          id: auth.deviceId,
+          name: auth.deviceName.trim() || "Desktop",
+          pubKeyB64: auth.devicePubKeyB64,
+        });
+        return { ok: true, deviceId: auth.deviceId, resumeCommitted: false };
+      }
       if (!this.#context.connected()) {
         return { ok: false, reason: "credential_install_failed" };
       }
@@ -572,7 +667,7 @@ export class RelayDataLegs {
         deviceId: auth.deviceId,
         resumeTokenHash: auth.resumeTokenHash,
         expiresAt,
-        connId,
+        connId: leg.connId,
       });
       if (isLegClosed()) {
         return { ok: false, reason: "data_closed" };

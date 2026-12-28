@@ -28,7 +28,23 @@ export interface RelayPairingCodeView {
   expiresAt: number;
 }
 
+export type DevboxOffer = Pick<
+  PairingOfferV2,
+  | "relayHostId"
+  | "hostX25519PubB64"
+  | "hostEd25519PubB64"
+  | "hostName"
+  | "pairNonce"
+  | "expiresAt"
+> & { url: string; relayEpoch: number };
+
+export interface DevboxRoute {
+  ticket: string;
+  offer?: DevboxOffer;
+}
+
 export interface RelayArgs {
+  devbox: { hostId: string; pairedHostId?: string; fallback: boolean };
   status: Record<string, never>;
   devices: Record<string, never>;
   configure: { url: string | null; joinSecret?: string };
@@ -40,6 +56,7 @@ export interface RelayArgs {
 }
 
 export interface RelayResults {
+  devbox: DevboxRoute;
   status: RelayStatusView;
   devices: { devices: RelayDeviceView[] };
   configure: RelayStatusView;

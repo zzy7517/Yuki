@@ -6,6 +6,9 @@ export interface HostAddress {
   local?: boolean;
   /** Present when connecting via Yuki Relay (LAN same-Wi-Fi or public VPS). */
   relay?: RelayHostProfile;
+  /** The saved SSH target is local to this desktop. Never persist its temporary grant. */
+  sshHostId?: string;
+  tunnel?: { url: string; ticket: string };
 }
 
 const RELAY_PLACEHOLDER_ORIGIN =

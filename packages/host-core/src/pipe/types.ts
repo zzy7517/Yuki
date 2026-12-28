@@ -11,6 +11,8 @@ import type {
 
 /** What a handler is given besides the call. */
 export interface OpContext {
+  /** Only set by the authenticated Host transport, never from call arguments. */
+  deviceId?: string | undefined;
   /** Send a frame to the client that called. */
   reply: (frame: ServerFrame) => void;
   /** Connection id of the calling socket, when dispatched over a live client connection. */

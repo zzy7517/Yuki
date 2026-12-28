@@ -184,3 +184,20 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 - 更新：`apps/host/test/upgrade-check.test.ts`、`apps/client/test/update-settings.test.tsx`、`apps/client/test/upgrade-overlay.test.tsx`。
 - 双端更新走 `apps/client/test/mac-update.test.tsx`、`apps/client/test/task-workspace.test.tsx` 和 `apps/host/test/upgrade-run.test.ts`。发布脚本用 `pnpm exec node --test scripts/mac-release.test.mjs` 验证。
 - 契约：`packages/client-transport/test/wire.test.ts`、`packages/client-contracts/test/operations.test.ts`、`packages/client-contracts/test/state-targets.test.ts`（核对主机 `publish` / `stateOf` 状态目标及 section 名称与 `packages/client-contracts/src/state-targets.ts` 登记表一致）。
+
+## 独立主机与多设备
+
+只有本地桌面 Host 声明 relay.devbox 时，[SSH 行菜单](../../apps/client/src/pages/settings/ssh/ssh-hosts.tsx)才提供独立主机入口。[切换器](../../apps/client/src/pages/settings/paired-hosts.tsx)放在远程访问页。每次只激活一台 Host。切换后重新取得 hello.ops 和订阅快照。桌面端启动时仍优先进入本机。手机按上次配对恢复。详见[安装与连接](ssh-hosts.md#连接独立-devbox)。
+
+[持久化](../../apps/client/src/services/remembered-host.ts)保留 yuki.host，按 relayHostId 保存其他主机的设备身份及轮换凭据，排除桌面隧道票据。[连接适配](../../apps/client/src/services/devbox.ts)消费本机 Host 的选路结果，旧连接回调不能影响新连接。SSH 连接不依赖公网在线标记，也不会通过访问中继的 HTTP 状态页来诊断 SSH。见[切换测试](../../apps/client/test/relay-transport.test.ts)与[存储测试](../../apps/client/test/host-storage-key.test.ts)。
+
+### 手机 Blood 能力检查
+
+生产客户端继续使用 nsh 的 WebSocket 和 Wire。选路与中继策略在 Host 和 Relay 运行。测试夹具单独加载实际 Blood 传输产物，检查目标应用引擎能否实例化 Wasm、执行选路和计算退避。安装好相应 SDK、模拟器和 nsh 组件后，在 apps/client 执行对应命令。
+
+```sh
+node ../../scripts/nsh.mjs test --verbose --target android --headless test/wasm-capability.test.ts
+node ../../scripts/nsh.mjs test --verbose --target ios --headless test/wasm-capability.test.ts
+```
+
+[探针](../../apps/client/test/fixtures/wasm-probe.tsx)输出 unavailable 表示该引擎缺少 WebAssembly 接口。输出 1,0,7000 才表示实际模块执行成功。无目标参数时测到的是无头引擎。即使模拟器通过，启用前仍需验证真机发行包、启动耗时和内存开销。

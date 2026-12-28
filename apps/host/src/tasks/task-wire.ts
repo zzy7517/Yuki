@@ -197,10 +197,13 @@ export function registerTaskOps(
 
   // A new run, in a session that remembers nothing, on the worktree the task already has.
   offs.push(
-    op(wire, "tasks", "rerun", (args): TaskResults["rerun"] => {
+    op(wire, "tasks", "rerun", (args, context): TaskResults["rerun"] => {
       const taskId = args.string("taskId");
       return services.dedup.runSync(
-        args.optionalString("clientMutationId"),
+        services.dedup.key(
+          args.optionalString("clientMutationId"),
+          context.deviceId,
+        ),
         "tasks.rerun",
         { taskId },
         () => {

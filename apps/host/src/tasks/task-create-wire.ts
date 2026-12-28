@@ -27,10 +27,10 @@ export function registerTaskCreation(
       wire,
       "tasks",
       "create",
-      async (args): Promise<TaskResults["create"]> => {
+      async (args, context): Promise<TaskResults["create"]> => {
         const clientMutationId = args.optionalString("clientMutationId");
         const made = await services.dedup.runAsync(
-          clientMutationId,
+          services.dedup.key(clientMutationId, context.deviceId),
           "tasks.create",
           {
             tasks: args.raw("tasks"),
@@ -183,12 +183,12 @@ export function registerTaskCreation(
       wire,
       "tasks",
       "createSubtask",
-      async (args): Promise<TaskResults["createSubtask"]> => {
+      async (args, context): Promise<TaskResults["createSubtask"]> => {
         const conversationId = args.string("conversationId");
         const expectedAgentId = args.string("expectedAgentId");
         const description = args.string("description").trim();
         const task = await services.dedup.runAsync(
-          args.string("clientMutationId"),
+          services.dedup.key(args.string("clientMutationId"), context.deviceId),
           "tasks.createSubtask",
           { conversationId, expectedAgentId, description },
           async () => {

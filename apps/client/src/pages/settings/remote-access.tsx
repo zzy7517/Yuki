@@ -1,3 +1,4 @@
+import { PairedHosts } from "./paired-hosts";
 import type {
   RelayDeviceView,
   RelayPairingCodeView,
@@ -290,6 +291,7 @@ export function RemoteAccessSettings(props: {
         <SmoothScroll style={grow} scrollbar={false}>
           <SettingsPageContainer phone={props.phone}>
             {props.header}
+            <PairedHosts phone={props.phone} />
             <EmptyState
               size="page"
               width="narrow"
@@ -313,6 +315,7 @@ export function RemoteAccessSettings(props: {
         >
           <SettingsPageContainer phone={props.phone}>
             {props.header}
+            <PairedHosts phone={props.phone} />
             <SettingGroup
               title={uiText("relayConnectionGroup")}
               testID="relay-connection-group"

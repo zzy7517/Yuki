@@ -205,6 +205,7 @@ export const OPERATION_ACTIONS = {
   prompts: ["create", "update", "delete"],
   layerfs: ["status", "guide", "install", "disable", "setLimit", "installChat"],
   relay: [
+    "devbox",
     "status",
     "devices",
     "configure",

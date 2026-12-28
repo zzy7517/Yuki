@@ -31,6 +31,7 @@ import type { WireTransport } from "@yuki/host-core/pipe/wire-service";
 /** What one connected client looks like to this file. */
 export interface Socket {
   readonly id: number;
+  readonly deviceId?: string;
   /** Close the transport after sending the incompatibility notice. */
   disconnect?: () => void;
   /** This client can paint a cached target while it waits for the first subscription. */
@@ -191,6 +192,7 @@ export function createConnection(
           send(incomingFrame);
         },
         socketId: socket.id,
+        deviceId: socket.deviceId,
       });
       if (outcome.broadcast !== undefined) {
         send(outcome.broadcast);

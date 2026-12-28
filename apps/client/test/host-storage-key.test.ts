@@ -1,6 +1,11 @@
 import { Storage } from "nsh";
 import { test as asyncTest } from "./async-test";
-import { rememberHost, rememberedHost } from "../src/services/remembered-host";
+import {
+  pairedHosts,
+  forgetPair,
+  rememberHost,
+  rememberedHost,
+} from "../src/services/remembered-host";
 import { expect, test } from "nsh/test";
 import {
   hostDisplayHost,
@@ -198,5 +203,39 @@ asyncTest(
       expect(await rememberedHost()).toBeUndefined();
       expect(await Storage.getItem("yuki.host")).toBe(raw);
     }
+  },
+);
+
+asyncTest(
+  "preserves the previous paired host on switch without persisting the desktop tunnel grant",
+  async () => {
+    const first = {
+      origin: "https://one.invalid",
+      relay: makeRelayProfile("office-1"),
+      sshHostId: "lab",
+    };
+    await Storage.setItem("yuki.host", JSON.stringify(first));
+    const second = {
+      origin: "https://two.invalid",
+      relay: makeRelayProfile("office-2"),
+    };
+    await rememberHost({
+      ...second,
+      tunnel: { ticket: "grant", url: "ws://localhost/devbox" },
+    });
+    expect(await rememberedHost()).toEqual(second);
+    const items = await pairedHosts();
+    expect(items.find((one) => one.relay.relayHostId === "office-1")).toEqual(
+      first,
+    );
+    expect(items.find((one) => one.relay.relayHostId === "office-2")).toEqual(
+      second,
+    );
+    await forgetPair("office-1");
+    const remaining = await pairedHosts();
+    expect(
+      remaining.some((item) => item.relay.relayHostId === "office-1"),
+    ).toBe(false);
+    expect(await rememberedHost()).toEqual(second);
   },
 );

@@ -1,7 +1,16 @@
+import { isRecord, parseJson } from "@yuki/json";
 import { expectPresent } from "../../../test/expect-present";
 import { clientHello } from "@yuki/client-wire-proto";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { yard } from "./sshyard";
+import type { DevboxRoute } from "@yuki/client-contracts";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -93,12 +102,17 @@ interface RelayedWireClient {
     action: string,
     args?: Record<string, unknown>,
   ): Promise<Record<string, unknown>>;
+  installRelay(token: string): Promise<void>;
   waitClose(): Promise<{ code: number; reason: string }>;
   close(): void;
 }
 
 async function dialRelayedHost(options: {
-  offer: PairingOfferV2;
+  offer: Pick<
+    PairingOfferV2,
+    "relayHostId" | "hostX25519PubB64" | "hostEd25519PubB64" | "pairNonce"
+  > & { relay?: { url: string } };
+  tunnel?: string;
   deviceId: string;
   deviceKeyPair: Awaited<ReturnType<typeof generateEd25519KeyPair>>;
   credential: string;
@@ -111,9 +125,19 @@ async function dialRelayedHost(options: {
     clientEphemeralPubB64: (await exportKeyPair(clientEph)).publicKeyB64,
     clientNonceB64: randomTokenB64Url(32),
   };
-  const ws = new WebSocket(
-    `${options.offer.relay.url}/v1/connect/${options.offer.relayHostId}`,
-  );
+  const ws =
+    options.tunnel !== undefined
+      ? new WebSocket(options.tunnel, {
+          headers: {
+            Authorization: `Bearer ${options.credential}`,
+            "x-yuki-e2ee-hello": Buffer.from(
+              JSON.stringify(e2eeHello),
+            ).toString("base64url"),
+          },
+        })
+      : new WebSocket(
+          `${expectPresent(options.offer.relay).url}/v1/connect/${options.offer.relayHostId}`,
+        );
   activeSockets.push(ws);
 
   const incoming: { data: Buffer; isBinary: boolean }[] = [];
@@ -174,15 +198,17 @@ async function dialRelayedHost(options: {
     ws.once("error", reject);
   });
 
-  ws.send(
-    JSON.stringify({
-      type: "relay-auth",
-      v: RELAY_PROTOCOL_VERSION,
-      credential: options.credential,
-      deviceId: options.deviceId,
-      e2eeHello,
-    }),
-  );
+  if (options.tunnel === undefined) {
+    ws.send(
+      JSON.stringify({
+        type: "relay-auth",
+        v: RELAY_PROTOCOL_VERSION,
+        credential: options.credential,
+        deviceId: options.deviceId,
+        e2eeHello,
+      }),
+    );
+  }
 
   const helloRaw = await nextFrame();
   const relayHello = JSON.parse(
@@ -291,6 +317,37 @@ async function dialRelayedHost(options: {
         }
       }
     },
+    async installRelay(token) {
+      const reqId = randomTokenB64Url(12);
+      const resumeTokenHash = await sha256B64Url(token);
+      ws.send(
+        await cipher.encrypt(
+          E2eePayloadType.AuthJson,
+          JSON.stringify({
+            type: "e2ee-rotate-credential",
+            reqId,
+            resumeTokenHash,
+          }),
+        ),
+      );
+      let notified = false;
+      for (;;) {
+        const raw = await nextFrame();
+        const frame = await cipher.decrypt(raw.data);
+        const result = parseJson(cipher.decodeText(frame));
+        if (!isRecord(result)) {
+          throw new Error("Missing control frame");
+        }
+        if (result.type === "e2ee-relay-available") {
+          notified = true;
+        }
+        if (result.reqId === reqId) {
+          expect(notified).toBe(true);
+          expect(result.committed).toBe(true);
+          return;
+        }
+      }
+    },
     waitClose() {
       if (closedInfo !== undefined) {
         return Promise.resolve(closedInfo);
@@ -306,6 +363,183 @@ async function dialRelayedHost(options: {
 }
 
 describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
+  test("only one owner can start in a data directory and shutdown releases it", async () => {
+    const options = {
+      dataDir: tempDir("yuki-lease-"),
+      port: 0,
+      taskRuns: false,
+      timer: false,
+    };
+    const host = await startHost(options);
+    activeHosts.push(host);
+    await expect(startHost(options)).rejects.toThrow(/Another Yuki host/u);
+    await host.stop();
+    activeHosts.push(await startHost(options));
+  });
+
+  test.runIf(process.platform === "linux")(
+    "paired SSH desktop and relay phone share a Devbox, survive disconnects and enforce revocation",
+    async () => {
+      const lab = await yard();
+      try {
+        const dir = join(lab.home, ".local", "bin");
+        mkdirSync(dir, { recursive: true });
+        const script = fileURLToPath(
+          new URL("../../../scripts/devbox.mjs", import.meta.url),
+        );
+        writeFileSync(
+          join(dir, "yuki-devbox"),
+          `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`,
+          { mode: 0o700 },
+        );
+        const { host: target } = await lab.lab();
+        const options = {
+          devbox: true,
+          dataDir: join(lab.home, ".yuki-devbox"),
+          port: 0,
+          timer: false,
+          taskRuns: false,
+          isRepository: async () => false,
+        };
+        const devbox = await startHost(options);
+        activeHosts.push(devbox);
+        expect(devbox.token).toBeTruthy();
+        const route = await lab.world.call<DevboxRoute>("relay", "devbox", {
+          hostId: target.id,
+          fallback: true,
+        });
+        const offer = expectPresent(route.offer);
+        const tunnel = `ws://127.0.0.1:${lab.world.host.port}/devbox/${
+          offer.relayHostId
+        }`;
+        const desktop = {
+          offer,
+          tunnel,
+          deviceId: randomTokenB64Url(12),
+          deviceKeyPair: await generateEd25519KeyPair(),
+          credential: route.ticket,
+        };
+        const mac = await dialRelayedHost({
+          ...desktop,
+          mode: "pair",
+          resumeToken: randomTokenB64Url(32),
+        });
+        expect(mac.auth.resumeCommitted).toBe(false);
+        const project = await mac.call("projects", "create", {
+          path: tempDir("devbox-project-"),
+          name: "demo",
+        });
+        if (!isRecord(project.result) || !isRecord(project.result.project)) {
+          throw new Error("No project");
+        }
+        const projectId = project.result.project.id;
+        const agent = await mac.call("agents", "create", {
+          name: "Worker",
+          runtime: "claude",
+        });
+        if (!isRecord(agent.result) || !isRecord(agent.result.agent)) {
+          throw new Error("No agent");
+        }
+        const agentId = agent.result.agent.id;
+        const task = {
+          projectId,
+          clientMutationId: "same-id",
+          tasks: [{ title: "work", assignee: agentId }],
+        };
+        const created = await mac.call("tasks", "create", task);
+        expect(created.ok).toBe(true);
+        const bridge = expectPresent(devbox.relay);
+        const relay = await startRelayServer({
+          port: 0,
+          dbPath: join(tempDir("devbox-relay-"), "db"),
+        });
+        activeRelays.push(relay);
+        bridge.configure(relay.wsUrl);
+        await waitUntil(() => bridge.status().status === "connected");
+        const pair = await bridge.createPairingCode();
+        const phone = await dialRelayedHost({
+          offer: pair.offer,
+          deviceId: randomTokenB64Url(12),
+          deviceKeyPair: await generateEd25519KeyPair(),
+          credential: pair.offer.relay.inviteToken,
+          mode: "pair",
+          resumeToken: randomTokenB64Url(32),
+        });
+        const token = randomTokenB64Url(32);
+        await mac.installRelay(token);
+        const status = await mac.call("relay", "status");
+        expect(status.ok).toBe(true);
+        mac.close();
+        await waitUntil(() => bridge.status().activeClients === 1);
+        const other = await phone.call("tasks", "create", task);
+        expect(other.ok).toBe(true);
+        expect(other.result).not.toEqual(created.result);
+        if (
+          !isRecord(other.result) ||
+          !Array.isArray(other.result.tasks) ||
+          !isRecord(other.result.tasks[0]) ||
+          typeof other.result.tasks[0].id !== "string"
+        ) {
+          throw new Error("No task");
+        }
+        const taskId = other.result.tasks[0].id;
+        const viaRelay = await dialRelayedHost({
+          offer: pair.offer,
+          deviceId: desktop.deviceId,
+          deviceKeyPair: desktop.deviceKeyPair,
+          credential: token,
+          mode: "device",
+        });
+        const routed = await viaRelay.call("tasks", "create", task);
+        expect(routed.result).toEqual(created.result);
+        viaRelay.close();
+        phone.close();
+        await relay.stop();
+        activeRelays.pop();
+        await waitUntil(() => bridge.status().status !== "connected");
+        bridge.configure(null);
+        await devbox.stop();
+        activeHosts.pop();
+        const restored = await startHost(options);
+        activeHosts.push(restored);
+        const again = await dialRelayedHost({ ...desktop, mode: "device" });
+        const retry = await again.call("tasks", "create", task);
+        expect(retry.result).toEqual(created.result);
+        expect(JSON.stringify(again.hello)).toContain(taskId);
+        await expectPresent(restored.relay).revokeDevice(desktop.deviceId);
+        const revoked = await again.waitClose();
+        expect(revoked.code).toBe(RelayCloseCode.BadCredential);
+        await expect(
+          dialRelayedHost({ ...desktop, mode: "device" }),
+        ).rejects.toThrow(/device_revoked/u);
+        const failure = async (stderr: string): Promise<number> => {
+          lab.ssh.plan({ fail: { stderr, code: 255, times: 1 } });
+          const ws = new WebSocket(tunnel, {
+            headers: {
+              Authorization: `Bearer ${route.ticket}`,
+              "x-yuki-e2ee-hello": "abc",
+            },
+          });
+          activeSockets.push(ws);
+          return new Promise((resolve, reject) => {
+            ws.once("error", reject);
+            ws.once("close", resolve);
+          });
+        };
+        expect(
+          await failure("ssh: connect to host lab port 22: Connection refused"),
+        ).toBe(4410);
+        expect(await failure("Host key verification failed.")).toBe(4401);
+      } finally {
+        for (const active of activeHosts.splice(0)) {
+          await active.stop();
+        }
+        await lab.close();
+      }
+    },
+    30_000,
+  );
+
   test("refuses to regenerate a corrupt relay-keypair.json file", async () => {
     const dir = tempDir("yuki-keypair-");
     const file = join(dir, KEYPAIR_FILENAME);

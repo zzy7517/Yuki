@@ -43,6 +43,7 @@ import {
   type Signal,
 } from "nsh";
 
+import { openDevboxSocket } from "./devbox";
 import { RELAY_LIMITS } from "@yuki/relay-contract";
 
 import { AUTHED_GET_TIMEOUTS } from "./authed-fetch";
@@ -253,6 +254,14 @@ function openSocket(
 ): WireSocket {
   if (address.relay) {
     const relayProfile = address.relay;
+    if (address.tunnel) {
+      return openDevboxSocket(
+        relayProfile,
+        address.tunnel,
+        events,
+        onProfileChange,
+      );
+    }
     // In "relay-only" mode (or with no direct origin), route strictly through the E2EE Relay.
     if (
       relayProfile.mode === "relay-only" ||
@@ -376,7 +385,11 @@ const RELAY_WAKE_MS = 5000;
 function nativeRelay(
   address: HostAddress | null,
 ): address is HostAddress & { relay: RelayHostProfile } {
-  return platform.os !== "web" && address?.relay !== undefined;
+  return (
+    platform.os !== "web" &&
+    address?.relay !== undefined &&
+    address.tunnel === undefined
+  );
 }
 
 // upgrade.check and upgrade.start each include a Git fetch of up to 60 s.

@@ -155,3 +155,39 @@ Antigravity Leader 启动或恢复时，如果 yuki 工具连接在仍有请求�
 [进程表](../../apps/remote/src/monitor/process-table.ts) 在 Windows 上按需通过限时 PowerShell CIM 探针读取 PID、父 PID、启动时间、CPU 时间和工作集。[Blood](../../native/core/sysmon.blood) 批量解析各会话的根进程，按根 PID、进程组、父链的顺序归属进程。父进程启动时间晚于子进程时停止追溯，同一进程只计一次。独立 cgroup 仍优先。
 
 验证：`apps/remote/test/native-sysmon.test.ts`、`apps/remote/test/monitor.test.ts`、`apps/host/test/machine-resources.test.ts` 与 `apps/client/test/ssh-hosts.test.tsx`。
+
+## 连接独立 Devbox
+
+「打开独立主机」切换整台 Yuki Host。Mac 上已有的 SSH 远端任务仍由 Mac 的数据库管理。新入口在 Devbox 上保存身份、设备、项目和任务，SSH 断开只结束这条连接。不会自动复制历史或启用另一份定时任务。手机单独配对 Devbox 后，即使 Mac 关机也可向 Devbox 发指令。Devbox 必须保持运行，并能访问所用的智能体与[中继](relay.md)。
+
+### 在 Linux 上安装
+
+选择一个稳定的仓库检出目录，使用需要运行任务的普通用户。准备 Node 24、仓库指定的 pnpm、用户级 systemd 和本机所需的 Agent CLI。先用这个账号完成 CLI 登录。以下命令在仓库根目录执行。
+
+```sh
+pnpm install --frozen-lockfile
+pnpm devbox install
+pnpm devbox status
+pnpm devbox logs
+loginctl show-user "$(id -u)" -p Linger
+```
+
+[安装器](../../scripts/devbox.mjs)写入用户服务 yuki-devbox.service 和 ~/.local/bin/yuki-devbox。服务使用安装时的 Node、PATH 和检出目录，启动 [Host](../../apps/host/src/main.ts) 的 --devbox 模式。它使用 ~/.yuki-devbox、临时回环端口与独立访问令牌。服务目录应由当前用户所有，权限 0700。[单写者锁](../../apps/host/src/host.ts)阻止同一目录的第二个 Host 启动。私有 host.sock 只接受本用户访问，不能通过反向代理或端口转发公开。
+
+Linger 未开启时，注销后用户服务可能被系统终止。经机器管理员允许后，运行 `loginctl enable-linger "$(id -un)"`。退出所有 SSH 登录，用另一台已配对设备发起一次新请求，确认服务仍可用。升级前停服并备份数据，更新检出目录与依赖后重跑安装。切勿删除仍被服务引用的目录。执行 `pnpm devbox uninstall` 停用服务并移除受管文件，数据和设备授权保留。回滚时使用相容的程序和备份。
+
+### 连接与恢复
+
+1. 在桌面端「设置 → 机器」登记 SSH 主机，核实指纹，确保非交互公钥登录可用。选「打开独立主机（仅 SSH）」即可在没有 Relay 的情况下配对。此路径不需要域名。若命令找不到，先检查登录账号和安装器生成的辅助程序。
+2. 手机访问需要独立可达的 Relay。配置有注册密钥的 WSS 后，在 Devbox 上执行下面两条命令。第一条通过标准输入读取私密文件，等中继上线后第二条才会成功。将一次性配对链接交给手机 Yuki，切勿贴入日志或工单。也可在已连接 Devbox 的「设置 → 远程访问」页面配对。
+3. 桌面端选择「打开独立主机（SSH 优先）」时，[连接器](../../apps/host/src/devbox/connector.ts)只在收到远端数据之前、OpenSSH 确认网络故障时，按 [Blood 选路](../../native/transport/route.blood)授权回退。首次配对依赖 SSH。已配对的桌面设备还需要通过在线中继安装自己的恢复凭据。认证失败、指纹变化和撤销不能触发回退。仅中继连接可在本机的「已配对主机」列表选择。链路恢复不会抢占健康连接。
+4. 主机身份变化后先核实 SSH 指纹和 Devbox 身份。确认要更换时返回本机，忘记旧配对，再经 SSH 配对。忘记仅清除本设备记录。在主机上撤销设备才能终止其现有授权。仍拥有 Devbox 操作系统账号的人有权重新发起配对。
+
+```sh
+pnpm devbox relay wss://relay.example.org < /path/to/join-secret
+pnpm devbox pair
+```
+
+[连接器](../../apps/host/src/devbox/connector.ts)只从已存 SSH 条目取目标，远程命令固定为 offer 或 connect。SSH 不分配 PTY。桌面回环票据只在进程内存中保存，最多 64 条，重启本机 Host 后需从本机重新打开。连接器仅转交 WebSocket 握手所需字段，远端辅助程序只转发到[私有套接字](../../apps/host/src/devbox/socket.ts)。两条路径共用[设备认证](../../apps/host/src/relay/data-legs.ts)，SSH 配对与 Relay 邀请分开消费。后者的恢复令牌通过认证后的加密连接安装。跨路径重试创建任务、子任务和重跑任务，限同一台设备、相同请求编号、相同内容和去重有效期。其他写入断线后应先读取主机状态。
+
+[服务测试](../../apps/host/test/devbox-service.test.ts)隔离 HOME 和 systemctl。[双路径集成测试](../../apps/host/test/relay-e2e.test.ts)用临时数据目录验证离线配对、桌面断开后手机创建任务、中继切换、Host 重启、设备撤销及错误分类。该测试关闭任务执行，部署验收需另用测试 Agent 核对真实输出、注销后持续运行和重启后的任务状态。
