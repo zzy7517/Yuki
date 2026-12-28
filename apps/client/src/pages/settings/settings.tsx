@@ -130,17 +130,19 @@ function SettingsSession(props: SettingsProps): JSX.Element {
       section.set(allowed[0]?.name);
     }
   });
-  // Pin even an implicit single-machine edit, but only once an editor opens.
-  // Adding a machine then keeps the editor. Removing one never redirects it.
+  // Pin the resolved target once a single-host page opens so adding another
+  // machine later does not yank the user off the host they are editing.
   effect(() => {
     const name = section();
     if (
-      name &&
-      scope.edits(name) &&
-      (scope.editId() ?? "") === "" &&
-      scope.choices().length === 1
+      name !== undefined &&
+      (scope.edits(name) || name === "Tasks") &&
+      (scope.editId() ?? "") === ""
     ) {
-      scope.editId.set(scope.choices()[0]?.id);
+      const next = scope.target()?.id;
+      if (next !== undefined && next !== "") {
+        scope.editId.set(next);
+      }
     }
   });
   const chooseTarget = (name: SettingsSection): boolean =>

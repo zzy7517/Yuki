@@ -54,15 +54,13 @@ async function openLogs(
       : "text:Connection and remote program logs kept by the host for each SSH host",
   );
   if (app.shows(zh ? "label:选择 SSH 主机" : "label:Choose SSH host")) {
-    expect(count(app, "sshHosts.details")).toBe(0);
-    expect(app.accessibility("role:tab[lab]")?.selected).toBe(false);
+    expect(app.accessibility("role:tab[lab]")?.selected).toBe(true);
     expect(app.shows("label:All hosts")).toBe(false);
-    await app.press("role:tab[lab]");
   }
   return app;
 }
 
-test("tablet log tabs show connection status before selection and have full touch targets", async () => {
+test("tablet log tabs show connection status and auto-select the first host with full touch targets", async () => {
   const app = await open(fixture, {
     platform: "ios",
     width: 834,
@@ -74,8 +72,10 @@ test("tablet log tabs show connection status before selection and have full touc
   expect(
     expectPresent(app.layout("role:tab[lab]")).height,
   ).toBeGreaterThanOrEqual(44);
+  expect(app.accessibility("role:tab[lab]")?.selected).toBe(true);
   expect(app.shows("role:tab[box] >> text:Disconnected")).toBe(true);
-  expect(count(app, "sshHosts.details")).toBe(0);
+  expect(count(app, "sshHosts.details")).toBe(1);
+  expect(count(app, "sshHosts.connect")).toBe(0);
   app.dispose();
 });
 
@@ -274,7 +274,8 @@ test("same-name logs use the SSH connection ID, independent of the last machine 
   await app.press("label:Usage");
   await app.press("role:tab[studio]");
   await app.press("label:SSH logs");
-  expect(count(app, "sshHosts.details")).toBe(0);
+  await app.waitUntil(() => count(app, "sshHosts.details") === 1);
+  expect(args(app, "sshHosts.details")).toEqual({ hostId: "s-lab" });
   expect(app.shows("text:/lab · .*vault/")).toBe(true);
   await app.press("role:tab[lab] >> nth=1");
   await app.waitFor("text:/ssh-keygen -R vault/");
@@ -282,7 +283,7 @@ test("same-name logs use the SSH connection ID, independent of the last machine 
   await app.press("label:Usage");
   expect(app.accessibility("role:tab[studio]")?.selected).toBe(true);
   await app.press("label:SSH logs");
-  await app.waitUntil(() => count(app, "sshHosts.details") === 2);
+  await app.waitUntil(() => count(app, "sshHosts.details") === 3);
   expect(args(app, "sshHosts.details")).toEqual({ hostId: "s-vault" });
   expect(count(app, "sshHosts.connect")).toBe(0);
   app.dispose();

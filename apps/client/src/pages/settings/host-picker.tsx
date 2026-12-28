@@ -285,7 +285,7 @@ export function SettingsHostTabs(props: {
   );
 }
 
-/** Wait for an explicit edit target, even if removal left only one other machine. */
+/** Shown for single-host edit sections only when no available machines exist. */
 export function HostChoices(props: {
   scope: Scope;
   phone: boolean;
@@ -293,42 +293,24 @@ export function HostChoices(props: {
 }): JSX.Element {
   const load = useLoadState({ targets: () => ["machines"] });
   return (
-    <If
-      when={props.scope.choices().length}
-      else={
-        <EmptyState
-          size="page"
-          width="narrow"
-          style={emptyStyle}
-          status={load.shown()}
-          loading={<ListSkeleton label={uiText("loadingMachines")} />}
-          error={{
-            title: uiText("machinesDidNotLoad"),
-            description: load.why(),
-            retry: load.retry,
-            retrying: load.retrying(),
-          }}
-          empty={{
-            title: uiText(
-              props.scope.missingTarget()
-                ? "settingsMissingHost"
-                : "noMachinesYet",
-            ),
-            description: uiText("noMachinesYetHint"),
-          }}
-        />
-      }
-    >
-      <View testID={props.testID}>
-        <SettingsHostTabs scope={props.scope} edit phone={props.phone} />
-        <Label tone="muted" style={{ paddingHorizontal: space[16] }}>
-          {uiText(
-            props.scope.missingTarget()
-              ? "settingsMissingHost"
-              : "settingsChooseHost",
-          )}
-        </Label>
-      </View>
-    </If>
+    <View testID={props.testID}>
+      <EmptyState
+        size="page"
+        width="narrow"
+        style={emptyStyle}
+        status={load.shown()}
+        loading={<ListSkeleton label={uiText("loadingMachines")} />}
+        error={{
+          title: uiText("machinesDidNotLoad"),
+          description: load.why(),
+          retry: load.retry,
+          retrying: load.retrying(),
+        }}
+        empty={{
+          title: uiText("noMachinesYet"),
+          description: uiText("noMachinesYetHint"),
+        }}
+      />
+    </View>
   );
 }

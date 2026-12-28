@@ -795,16 +795,16 @@ export function Workspace(props: {
   );
   // Plain F6 for the app, with `mod` for a browser whose toolbar takes the plain one.
   keymap.bind({
-    f6: () => {
+    [shortcuts.focusNext]: () => {
       areas.next();
     },
-    "shift+f6": () => {
+    [shortcuts.focusPrev]: () => {
       areas.next(true);
     },
-    "mod+f6": () => {
+    [shortcuts.focusNextBrowser]: () => {
       areas.next();
     },
-    "mod+shift+f6": () => {
+    [shortcuts.focusPrevBrowser]: () => {
       areas.next(true);
     },
   });

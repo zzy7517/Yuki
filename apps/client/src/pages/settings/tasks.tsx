@@ -35,10 +35,10 @@ import {
 } from "../../ui";
 import { ReviewerMenu } from "../tasks/reviewer-menu";
 import { DispatchTiers } from "./dispatch-tiers";
-import { HostChoices, SettingsHostTabs } from "./host-picker";
+import { SettingsHostTabs } from "./host-picker";
 import { holdHostWhile } from "./host-switch";
 import { SettingsPageContainer } from "./layout";
-import type { useSettingsOverview } from "./overview";
+import { resolveDefaultHost, type useSettingsOverview } from "./overview";
 import { emptyStyle } from "./section";
 
 /** The draft timeout's minutes field. */
@@ -89,17 +89,9 @@ export function TaskSettings(
     host
       .list<MachineView>("machines")
       .filter((machine) => machine.status !== "pending");
-  const selectedMachine = computed(() => {
-    const { scope } = props;
-    if (scope && (scope.editId() ?? "") !== "") {
-      return scope.target();
-    }
-    const choices = machines();
-    return choices.find((machine) => machine.kind === "primary") ?? choices[0];
-  });
-  const taskHostScope = props.scope
-    ? { ...props.scope, target: selectedMachine }
-    : undefined;
+  const selectedMachine = computed(
+    () => props.scope?.target() ?? resolveDefaultHost(machines()),
+  );
   const perHost = (): boolean =>
     settings()?.dispatchTiersByHost !== undefined ||
     settings()?.defaultBugReviewerByHost !== undefined;
@@ -112,14 +104,10 @@ export function TaskSettings(
   const routingScope = () =>
     perHost() &&
     (hasDispatch() || (hasReviewerSetting() && host.can("tasks.skipBugReview")))
-      ? taskHostScope
+      ? props.scope
       : undefined;
-  const missingTarget = (): boolean | undefined =>
-    routingScope()?.missingTarget();
   const activeMachineId = (): string | undefined =>
-    perHost() && missingTarget() !== true
-      ? (selectedMachine()?.id ?? host.primaryId())
-      : undefined;
+    perHost() ? (selectedMachine()?.id ?? host.primaryId()) : undefined;
   const reviewer = (): DefaultBugReviewer | null | undefined => {
     const current = settings();
     if (!current || !hasReviewerSetting()) {
@@ -250,16 +238,7 @@ export function TaskSettings(
           />
         </If>
         <If when={host.can("tasks.setSettings")}>
-          <If when={missingTarget() === true ? routingScope() : undefined}>
-            {(scope) => <HostChoices scope={scope()} phone={phone()} />}
-          </If>
-          <If
-            when={
-              missingTarget() !== true && machines().length > 1
-                ? routingScope()
-                : undefined
-            }
-          >
+          <If when={machines().length > 1 ? routingScope() : undefined}>
             {(hostScope) => (
               <View testID="task-host-scope">
                 <SettingsHostTabs
@@ -412,10 +391,7 @@ export function TaskSettings(
               </ActionMenu>
             </SettingRow>
           </SettingGroup>
-          <Each
-            of={missingTarget() === true ? [] : [activeMachineId() ?? ""]}
-            key={(id) => id}
-          >
+          <Each of={[activeMachineId() ?? ""]} key={(id) => id}>
             {(machine) => (
               <>
                 <DispatchTiers

@@ -101,22 +101,22 @@ function DrawerKeymap(props: {
     dismissStackSize() <= ownDepth && props.total() > 1;
   keymap.bind(
     {
-      "[": () => {
+      [shortcuts.reviewPrev]: () => {
         if (canStep()) {
           props.onPrev();
         }
       },
-      "]": () => {
+      [shortcuts.reviewNext]: () => {
         if (canStep()) {
           props.onNext();
         }
       },
-      "alt+up": () => {
+      [shortcuts.reviewPrevAlt]: () => {
         if (canStep()) {
           props.onPrev();
         }
       },
-      "alt+down": () => {
+      [shortcuts.reviewNextAlt]: () => {
         if (canStep()) {
           props.onNext();
         }

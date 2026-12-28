@@ -1,19 +1,32 @@
 import { expect, open, type App } from "nsh/test";
+import { dark, light } from "../src/ui/theme";
+import { shortcutInputColors } from "../src/pages/settings/shortcuts";
 import { test } from "./async-test";
 
 const key = "yuki.workspace.shortcuts.v1";
-const settings = async (storage: Record<string, string> = {}) => {
+const settings = async (
+  storage: Record<string, string> = {},
+  options: {
+    platform?: "linux" | "macos";
+    locale?: "en-US" | "zh-CN";
+    colorScheme?: "light" | "dark";
+  } = {},
+) => {
+  const mode = options.colorScheme ?? "light";
+  const zh = options.locale === "zh-CN";
   const app = await open("./fixtures/chat-card-widths.tsx", {
     width: 1440,
     height: 900,
-    platform: "linux",
-    locale: "en-US",
+    platform: options.platform ?? "linux",
+    locale: options.locale ?? "en-US",
+    colorScheme: mode,
+    urlScheme: `yuki://fixture?width=standard&theme=${mode}`,
     storage,
   });
-  await app.waitFor("label:Task draft");
-  await app.press("label:Settings");
-  await app.waitFor("label:Keyboard shortcuts");
-  await app.press("label:Keyboard shortcuts");
+  await app.waitFor(zh ? "label:任务草稿" : "label:Task draft");
+  await app.press(zh ? "label:设置" : "label:Settings");
+  await app.waitFor(zh ? "label:快捷键" : "label:Keyboard shortcuts");
+  await app.press(zh ? "label:快捷键" : "label:Keyboard shortcuts");
   await app.waitFor("id:shortcut-definition");
   return app;
 };
@@ -122,4 +135,93 @@ test("corrupt JSON and duplicate bindings require an explicit reset", async () =
     expect(app.storage()[`${key}.invalid`]).toBe(raw);
     app.dispose();
   }
+});
+
+test("lists all real shortcut groups and only shows reset actions when customized", async () => {
+  const en = await settings({}, { platform: "macos", locale: "en-US" });
+  expect(en.shows("id:shortcuts-group-global")).toBe(true);
+  expect(en.shows("id:shortcuts-group-chat")).toBe(true);
+  expect(en.shows("id:shortcuts-group-navigation")).toBe(true);
+  expect(en.shows("id:shortcuts-group-workspace")).toBe(true);
+  // Key built-in shortcuts are shown with platform labels.
+  expect(en.shows("id:builtin-shortcut-palette >> text:⌘K")).toBe(true);
+  expect(en.shows("id:builtin-shortcut-zen >> text:⌘.")).toBe(true);
+  expect(en.shows("id:builtin-shortcut-chatFind >> text:⌘F")).toBe(true);
+  expect(en.shows("id:builtin-shortcut-save >> text:⌘S")).toBe(true);
+  expect(en.shows("id:builtin-shortcut-closeTab >> text:⌘W")).toBe(true);
+  expect(en.shows("id:builtin-shortcut-diffStep >> text:F7")).toBe(true);
+  // No reset clutter when every shortcut is at its default.
+  expect(en.shows("label:Restore defaults")).toBe(false);
+  expect(en.shows("id:reset-shortcut-files")).toBe(false);
+  expect(en.shows("id:reset-shortcut-definition")).toBe(false);
+  en.dispose();
+
+  // Chinese locale shows all four groups cleanly without default reset noise.
+  const zh = await settings({}, { platform: "macos", locale: "zh-CN" });
+  const shown = zh.texts().join("\n");
+  for (const heading of [
+    "全局与导航",
+    "聊天与输入",
+    "搜索与代码跳转",
+    "工作区与审阅",
+  ]) {
+    expect(shown).toContain(heading);
+  }
+  expect(zh.shows("label:全部恢复默认")).toBe(false);
+  expect(zh.shows("id:reset-shortcut-definition")).toBe(false);
+  zh.dispose();
+
+  // Only the modified row shows its Reset button, and both disappear after resetting.
+  const modified = await settings({
+    [key]: JSON.stringify({ definition: "ctrl+9" }),
+  });
+  await modified.waitFor("text:Ctrl+9");
+  expect(modified.shows("label:Restore defaults")).toBe(true);
+  expect(modified.shows("id:reset-shortcut-definition")).toBe(true);
+  expect(modified.shows("id:reset-shortcut-files")).toBe(false);
+  await modified.press("id:reset-shortcut-definition");
+  await modified.waitFor("text:Ctrl+B");
+  expect(modified.shows("id:reset-shortcut-definition")).toBe(false);
+  expect(modified.shows("label:Restore defaults")).toBe(false);
+  modified.dispose();
+});
+
+test("keycap input preserves readable contrast in both light and dark modes", async () => {
+  expect(
+    shortcutInputColors(dark, { invalid: false, overridden: false }),
+  ).toEqual({
+    color: dark.ink,
+    backgroundColor: dark.surface,
+    borderColor: dark.border,
+  });
+  expect(
+    shortcutInputColors(dark, {
+      invalid: false,
+      overridden: true,
+      empty: true,
+    }),
+  ).toEqual({
+    color: dark.muted,
+    backgroundColor: dark.surface,
+    borderColor: dark.strong,
+  });
+  expect(
+    shortcutInputColors(dark, { invalid: true, overridden: false }).borderColor,
+  ).toBe(dark.red);
+  expect(
+    shortcutInputColors(light, { invalid: false, overridden: false }),
+  ).toEqual({
+    color: light.ink,
+    backgroundColor: light.surface,
+    borderColor: light.border,
+  });
+
+  const app = await settings(
+    {},
+    { platform: "macos", locale: "en-US", colorScheme: "dark" },
+  );
+  expect(app.viewStyle("id:shortcut-definition")?.backgroundColor).toBe(
+    `${dark.surface}ff`,
+  );
+  app.dispose();
 });
