@@ -112,6 +112,33 @@ export interface LayerCliError {
   readonly fix?: string;
 }
 
+/** True when a serialized error detail string carries a LayerFS `Capacity` refusal. */
+export function isLayerCapacityDetail(detail: string): boolean {
+  const trimmed = detail.trimStart();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = parse(trimmed);
+      if (parsed.error === "Capacity") {
+        return true;
+      }
+    } catch {
+      // Fall through to embedded JSON check for legacy error wrappers.
+    }
+  }
+  return /"error"\s*:\s*"Capacity"/u.test(detail);
+}
+
+/** True when LayerFS reports retained teardown custody (`do not resend`). */
+export function isRetainedTeardownError(
+  parsed: LayerCliError | undefined,
+): boolean {
+  return (
+    parsed?.error === "Failed" &&
+    typeof parsed.message === "string" &&
+    /teardown custody retained|do not resend/iu.test(parsed.message)
+  );
+}
+
 /** Parse a LayerFS JSON refusal (exit 125) from execFile stderr/stdout. */
 export function parseLayerCliError(error: unknown): LayerCliError | undefined {
   if (!(error instanceof Error) || !("code" in error) || error.code !== 125) {

@@ -53,6 +53,11 @@ import {
   type WorktreeFacts,
   type WorktreeTaking,
 } from "@yuki/reposcan";
+import {
+  formatSkippedSlotsLog,
+  reclaimMachineLayerSlots,
+  summarizeUnmountRows,
+} from "./layerfs-reclaim";
 import { jsonArray } from "@yuki/host-core/json-columns";
 import {
   newId,
@@ -456,6 +461,10 @@ export class WorkspaceCleanup {
   #runGoing = false;
   /** The tasks whose worktree a machine is taking away now; a run must not start in one of them. */
   readonly #taking = new Set<string>();
+  /** Per-machine serial queue for LayerFS slot reclamation (`reclaimLayerSlot` & `unmountFinished`). */
+  readonly #reclaimQueues = new Map<string, Promise<void>>();
+  /** Per-machine monotonic generation counter preventing stale slot probes from overwriting newer ones. */
+  readonly #slotRefreshSeq = new Map<string, number>();
   /** The look a machine's link asked for, waiting for the last of the link's moves. */
   #lookTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -741,8 +750,15 @@ export class WorkspaceCleanup {
     if (slots === undefined) {
       return;
     }
+    this.#bumpSlotRefreshSeq(machineId);
     this.#layerSlots.set(machineId, slots);
     this.#deps.onChange?.();
+  }
+
+  #bumpSlotRefreshSeq(machineId: string): number {
+    const next = (this.#slotRefreshSeq.get(machineId) ?? 0) + 1;
+    this.#slotRefreshSeq.set(machineId, next);
+    return next;
   }
 
   /**
@@ -759,11 +775,15 @@ export class WorkspaceCleanup {
     const byMachine = this.#claimedByMachine();
     let changed = false;
     for (const machine of machines) {
+      const seq = this.#bumpSlotRefreshSeq(machine.id);
       const claimed = byMachine.get(machine.id) ?? [];
       const inventory = await machine
         .leftovers(claimed.map((one) => one.path))
         .catch(() => undefined);
-      if (inventory === undefined) {
+      if (
+        inventory === undefined ||
+        this.#slotRefreshSeq.get(machine.id) !== seq
+      ) {
         continue;
       }
       this.#applyLayerInventory(machine.id, claimed, inventory);
@@ -895,18 +915,26 @@ export class WorkspaceCleanup {
       for (const machine of online) {
         const claimed = byMachine.get(machine.id) ?? [];
         const paths = claimed.map((one) => one.path);
-        const inventory = await machine
+        const seq = this.#bumpSlotRefreshSeq(machine.id);
+        const rawInventory = await machine
           .leftovers(paths)
-          .catch((error: unknown): WorktreeInventory => {
+          .catch((error: unknown) => {
             this.#warn(
               `[workspaces] could not list what nothing claims on ${machine.name}: ${
                 error instanceof Error ? error.message : String(error)
               }`,
             );
-            return { leftovers: [] };
+            return null;
           });
+        const inventory: WorktreeInventory = rawInventory ?? { leftovers: [] };
         const { leftovers, layerOverlays } = inventory;
-        this.#applyLayerInventory(machine.id, claimed, inventory);
+        // Read failure means unknown: keep last known LayerFS slot count instead of wiping it.
+        if (
+          rawInventory !== null &&
+          this.#slotRefreshSeq.get(machine.id) === seq
+        ) {
+          this.#applyLayerInventory(machine.id, claimed, inventory);
+        }
         for (const one of claimed) {
           const directory = this.#directory(one.directoryId);
           const key = taskKey(one.task.id, one.directoryId);
@@ -1281,24 +1309,71 @@ export class WorkspaceCleanup {
 
   /**
    * Safely checkpoint and unmount LayerFS workspaces belonging to finished (`done`, `cancelled`,
-   * or archived) tasks with no active run.
-   *
-   * Never deletes snapshots, branches, or uncommitted changes; skips running tasks and `Busy`
-   * mounts without killing user processes.
+   * or archived) tasks with no active run, plus ghost slots and proven host-owned orphan
+   * duplicate slots. Strictly decoupled from agent runtimes.
    */
   async unmountFinished(
     machineId?: string,
   ): Promise<WorkspacesUnmountFinishedResult> {
+    return this.#reclaimSlots({
+      ...(machineId !== undefined ? { machineId } : {}),
+      stopAfterFreeingOne: false,
+    });
+  }
+
+  /**
+   * Automatically free at least one LayerFS mount slot on `machineId` when workspace creation hits
+   * `Capacity`. Serialized per machine (never coalesced across waiters) so N concurrent `Capacity`
+   * waiters each get their own reclamation pass instead of starving on a single freed slot.
+   */
+  async reclaimLayerSlot(
+    machineId: string,
+  ): Promise<WorkspacesUnmountFinishedResult> {
+    const result = await this.#reclaimSlots({
+      machineId,
+      stopAfterFreeingOne: true,
+    });
+    return result;
+  }
+
+  /** Run one LayerFS slot reclamation pass exclusively per machine. */
+  async #serializeMachineReclaim<T>(
+    machineId: string,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const prev = this.#reclaimQueues.get(machineId);
+    const gate = Promise.withResolvers<void>();
+    const waitTail = async (): Promise<void> => {
+      await prev;
+      await gate.promise;
+    };
+    const tail = waitTail();
+    this.#reclaimQueues.set(machineId, tail);
+    await prev;
+    try {
+      return await work();
+    } finally {
+      gate.resolve();
+      if (this.#reclaimQueues.get(machineId) === tail) {
+        this.#reclaimQueues.delete(machineId);
+      }
+    }
+  }
+
+  async #reclaimSlots(options: {
+    readonly machineId?: string;
+    readonly stopAfterFreeingOne: boolean;
+  }): Promise<WorkspacesUnmountFinishedResult> {
+    const { machineId, stopAfterFreeingOne } = options;
     const rows: WorkspacesUnmountFinishedRow[] = [];
-    const byMachine = this.#claimedByMachine();
 
     for (const machine of this.#deps.machines()) {
       if (machineId !== undefined && machine.id !== machineId) {
         continue;
       }
-      const claimed = byMachine.get(machine.id) ?? [];
       if (!machine.online) {
         if (machineId !== undefined) {
+          const claimed = this.#claimedByMachine().get(machine.id) ?? [];
           for (const one of claimed.filter(isFinished)) {
             rows.push({
               key: taskKey(one.task.id, one.directoryId),
@@ -1311,112 +1386,78 @@ export class WorkspaceCleanup {
         continue;
       }
 
-      const before = await machine
-        .leftovers(claimed.map((one) => one.path))
-        .catch(() => undefined);
-      if (before !== undefined) {
-        this.#applyLayerInventory(machine.id, claimed, before);
-      }
-      const mountedMap = before?.layerMounted;
-      if (!mountedMap) {
-        continue;
-      }
-
-      let touched = false;
-      for (const one of claimed) {
-        if (!isFinished(one) || mountedMap[one.path] !== true) {
-          continue;
-        }
-        const key = taskKey(one.task.id, one.directoryId);
-        const skip = (
-          reason: NonNullable<WorkspacesUnmountFinishedRow["reason"]>,
-        ): number =>
-          rows.push({ key, machineId: machine.id, outcome: "skipped", reason });
-        if (this.#deps.running(one.task.id)) {
-          skip("running");
-          continue;
-        }
-        if (this.#taking.has(one.task.id)) {
-          skip("busy");
-          continue;
-        }
-        if (machine.unmountLayer === undefined) {
-          skip("upgrade");
-          continue;
-        }
-        const nowhere = this.#leavesNowhere(one);
-        this.#taking.add(one.task.id);
-        try {
-          if (this.#deps.running(one.task.id)) {
-            skip("running");
-            continue;
+      const machineRows = await this.#serializeMachineReclaim(
+        machine.id,
+        async () => {
+          const claimed = this.#claimedByMachine().get(machine.id) ?? [];
+          const seq = this.#bumpSlotRefreshSeq(machine.id);
+          const rawBefore = await machine
+            .leftovers(claimed.map((one) => one.path))
+            .catch(() => null);
+          const before = rawBefore ?? undefined;
+          if (
+            before !== undefined &&
+            this.#slotRefreshSeq.get(machine.id) === seq
+          ) {
+            this.#applyLayerInventory(machine.id, claimed, before);
           }
-          const result = await machine.unmountLayer(one.path);
-          if (result.outcome === "unmounted") {
-            this.#forget(one, nowhere, one.branch);
-            touched = true;
-            rows.push({ key, machineId: machine.id, outcome: "unmounted" });
-          } else if (result.outcome === "skipped") {
-            if (result.reason === "not-mounted") {
+
+          const outcome = await reclaimMachineLayerSlots({
+            machine,
+            tasks: this.#deps.tasks(),
+            claimed,
+            inventory: before,
+            stopAfterFreeingOne,
+            hasDirectory: (directoryId) =>
+              this.#directory(directoryId) !== undefined,
+            running: (taskId) => this.#deps.running(taskId),
+            isTaking: (taskId) => this.#taking.has(taskId),
+            beginTake: (taskId) => {
+              this.#taking.add(taskId);
+            },
+            endTake: (taskId) => {
+              this.#taking.delete(taskId);
+              this.#deps.settled?.(taskId);
+            },
+            onUnmountedClaimed: (one) => {
+              const claimedOne = claimed.find(
+                (item) =>
+                  item.task.id === one.task.id &&
+                  item.directoryId === one.directoryId,
+              );
+              if (claimedOne !== undefined) {
+                this.#forget(
+                  claimedOne,
+                  this.#leavesNowhere(claimedOne),
+                  claimedOne.branch,
+                );
+              }
+            },
+            onClearMountedFlag: (key) => {
               this.#layerMounted.delete(key);
-              touched = true;
-            }
-            skip(result.reason);
-          } else {
-            this.#warn(
-              `[workspaces] could not safely unmount ${one.path}: ${result.error}`,
-            );
-            rows.push({
-              key,
-              machineId: machine.id,
-              outcome: "failed",
-              error: result.error,
-            });
-          }
-        } catch (error) {
-          const said = error instanceof Error ? error.message : String(error);
-          this.#warn(
-            `[workspaces] could not safely unmount ${one.path}: ${said}`,
-          );
-          rows.push({
-            key,
-            machineId: machine.id,
-            outcome: "failed",
-            error: said,
+            },
+            warn: (message) => {
+              this.#warn(message);
+            },
           });
-        } finally {
-          this.#taking.delete(one.task.id);
-          this.#deps.settled?.(one.task.id);
-        }
-      }
 
-      if (touched) {
-        await this.refreshLayerSlots(machine.id);
-      }
+          const skippedLog = formatSkippedSlotsLog(outcome.rows);
+          if (skippedLog !== "") {
+            this.#warn(
+              `[workspaces] LayerFS slot reclamation on ${machine.name} skipped busy/retained slots:${skippedLog}`,
+            );
+          }
+          if (outcome.touched || stopAfterFreeingOne) {
+            await this.refreshLayerSlots(machine.id);
+          }
+          return outcome.rows;
+        },
+      );
+      rows.push(...machineRows);
     }
 
     this.#deps.onChange?.();
-    const counts = {
-      unmounted: 0,
-      skippedRunning: 0,
-      skippedBusy: 0,
-      skippedOther: 0,
-      failed: 0,
-    };
-    for (const row of rows) {
-      if (row.outcome === "unmounted") {
-        counts.unmounted += 1;
-      } else if (row.outcome === "failed") {
-        counts.failed += 1;
-      } else if (row.reason === "running") {
-        counts.skippedRunning += 1;
-      } else if (row.reason === "busy") {
-        counts.skippedBusy += 1;
-      } else {
-        counts.skippedOther += 1;
-      }
-    }
-    return { counts, rows };
+    return summarizeUnmountRows(rows);
   }
 
   /**

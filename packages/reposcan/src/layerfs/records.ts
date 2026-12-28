@@ -1,12 +1,32 @@
 import { isRecord, parseJson } from "@yuki/json";
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  readFile,
+  realpath,
+  rename,
+  writeFile,
+} from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 
 export const rootOf = (path: string): string =>
   join(dirname(resolve(path)), ".layerfs");
 export const fileOf = (path: string): string =>
   join(rootOf(path), `${basename(path)}.json`);
+
+/**
+ * Canonical serialization key for a task workspace path so symlinked roots
+ * (e.g. `~/.yuki-remote/worktrees` -> `/data/yuki-remote/worktrees`) share one lock
+ * without ever traversing inside a FUSE mountpoint.
+ */
+export async function canonicalLockKey(path: string): Promise<string> {
+  const resolved = resolve(path);
+  const parent = await realpath(dirname(resolved)).catch(() =>
+    dirname(resolved),
+  );
+  return fileOf(join(parent, basename(resolved)));
+}
 const projectsFileOf = (layerRoot: string): string =>
   join(layerRoot, "projects.json");
 export const marker = (path: string): string =>

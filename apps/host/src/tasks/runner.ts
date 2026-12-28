@@ -83,8 +83,12 @@ import type { TaskBoard, TaskRuns } from "./board";
 import type { TaskGraph } from "./graph";
 import type { RunRecord, TaskRunStore } from "./runs";
 import { WorktreeFailure } from "./workspace";
+import { formatSkippedSlotsLog } from "./layerfs-reclaim";
 import type { WorkspaceCleanup } from "./cleanup";
-import { matchesTaskBranchAllocation } from "@yuki/reposcan";
+import {
+  isLayerCapacityDetail,
+  matchesTaskBranchAllocation,
+} from "@yuki/reposcan";
 import { BranchAllocations } from "./branch-name";
 import { prepareRunWorktree } from "./run-worktree";
 import type { DirectoryRecord, ProjectRecord } from "../projects";
@@ -150,18 +154,30 @@ type Task = TaskRecord;
 
 function worktreeFailure(
   error: unknown,
-  machineId: string | null,
+  sshMachineId: string | null,
 ): WorktreeFailure | undefined {
-  if (machineId === null) {
-    return error instanceof WorktreeFailure ? error : undefined;
+  if (error instanceof WorktreeFailure) {
+    return error;
   }
-  if (error instanceof Refusal && error.problem.code === "worktree_failed") {
+  if (
+    sshMachineId !== null &&
+    error instanceof Refusal &&
+    error.problem.code === "worktree_failed"
+  ) {
     return new WorktreeFailure(
       error.message,
       String(error.problem.params?.detail ?? ""),
     );
   }
   return undefined;
+}
+
+function isLayerCapacityWorktreeError(
+  error: unknown,
+  sshMachineId: string | null,
+): boolean {
+  const failure = worktreeFailure(error, sshMachineId);
+  return failure !== undefined && isLayerCapacityDetail(failure.said);
 }
 
 interface TaskRunnerDeps extends ReportDelivery {
@@ -182,7 +198,8 @@ interface TaskRunnerDeps extends ReportDelivery {
   cleanup: Pick<
     WorkspaceCleanup,
     "releaseTask" | "run" | "taking" | "schedule"
-  >;
+  > &
+    Partial<Pick<WorkspaceCleanup, "reclaimLayerSlot" | "refreshLayerSlots">>;
   runs: TaskRunStore;
   agents: { get(agentId: string): AgentSnapshot | undefined };
   /** The files a comment carries, as its readers are told of them (`Attachments.tell`). */
@@ -2282,56 +2299,83 @@ export class TaskRunner implements TaskRuns {
         const repository =
           project.repos.find((repo) => repo.id === repoId)?.canonicalKey ??
           workspace.directoryId;
-        const prepared = await this.#allocations.run(
-          repository,
-          branchName,
-          async () => {
-            if (live.stopped !== undefined) {
-              return null;
-            }
-            const result = await prepareRunWorktree(machine, {
-              project,
-              directory,
-              number: task.number,
-              primary,
-              branchName,
-              ...(previous.path === null
-                ? {
-                    reservedBranches: tasks.reservedBranches(
-                      workspace.directoryId,
-                      task.id,
-                    ),
-                  }
-                : {}),
-              base: requested.base,
-              ...(requested.baseTaskNumber === undefined
-                ? {}
-                : { baseTaskNumber: requested.baseTaskNumber }),
-              previous,
-              upstreamMachine: (number) => tasks.find(`#${number}`)?.machineId,
-            });
-            if (result.kind === "ready") {
-              const { worktree } = result;
-              if (
-                previous.path !== worktree.path ||
-                previous.branch !== worktree.branch ||
-                worktree.baseSync !== undefined
-              ) {
-                board.setWorktree(
-                  task.id,
-                  workspace.directoryId,
-                  worktree.path,
-                  worktree.branch,
-                  worktree.baseSync,
-                  worktree.created &&
-                    previous.branch === null &&
-                    matchesTaskBranchAllocation(branchName, worktree.branch),
-                );
+        const allocateAndPrepare = async (): Promise<Awaited<
+          ReturnType<typeof prepareRunWorktree>
+        > | null> => {
+          const outcome = await this.#allocations.run(
+            repository,
+            branchName,
+            async () => {
+              if (live.stopped !== undefined) {
+                return null;
               }
-            }
-            return result;
-          },
-        );
+              const result = await prepareRunWorktree(machine, {
+                project,
+                directory,
+                number: task.number,
+                primary,
+                branchName,
+                ...(previous.path === null
+                  ? {
+                      reservedBranches: tasks.reservedBranches(
+                        workspace.directoryId,
+                        task.id,
+                      ),
+                    }
+                  : {}),
+                base: requested.base,
+                ...(requested.baseTaskNumber === undefined
+                  ? {}
+                  : { baseTaskNumber: requested.baseTaskNumber }),
+                previous,
+                upstreamMachine: (number) =>
+                  tasks.find(`#${number}`)?.machineId,
+              });
+              if (result.kind === "ready") {
+                const { worktree } = result;
+                if (
+                  previous.path !== worktree.path ||
+                  previous.branch !== worktree.branch ||
+                  worktree.baseSync !== undefined
+                ) {
+                  board.setWorktree(
+                    task.id,
+                    workspace.directoryId,
+                    worktree.path,
+                    worktree.branch,
+                    worktree.baseSync,
+                    worktree.created &&
+                      previous.branch === null &&
+                      matchesTaskBranchAllocation(branchName, worktree.branch),
+                  );
+                }
+              }
+              return result;
+            },
+          );
+          return outcome;
+        };
+        const isStopped = (): boolean => live.stopped !== undefined;
+        const sshMachineId = this.#elsewhere(machineId) ? machineId : null;
+        let prepared = await allocateAndPrepare();
+        if (
+          prepared !== null &&
+          prepared.kind === "worktree_failed" &&
+          isLayerCapacityWorktreeError(prepared.error, sshMachineId) &&
+          this.#deps.cleanup.reclaimLayerSlot !== undefined
+        ) {
+          const reclaimed =
+            await this.#deps.cleanup.reclaimLayerSlot(machineId);
+          this.#deps.warn(
+            `[tasks] run ${run.id} of task ${run.taskId}: LayerFS capacity reached on ${machineId}; slot reclamation unmounted=${reclaimed.counts.unmounted}, skippedBusy=${reclaimed.counts.skippedBusy}, skippedRunning=${reclaimed.counts.skippedRunning}, skippedOther=${reclaimed.counts.skippedOther}, failed=${reclaimed.counts.failed}${formatSkippedSlotsLog(reclaimed.rows)}`,
+          );
+          if (isStopped()) {
+            return { ended: { status: "interrupted" } };
+          }
+          if (reclaimed.counts.unmounted > 0) {
+            prepared = await allocateAndPrepare();
+          }
+        }
         if (prepared === null) {
           return { ended: { status: "interrupted" } };
         }
@@ -2344,7 +2388,7 @@ export class TaskRunner implements TaskRuns {
               prepared.error,
               requested.why,
               run,
-              remote ? machineId : null,
+              sshMachineId,
               description,
             ),
           };
@@ -2356,6 +2400,9 @@ export class TaskRunner implements TaskRuns {
         if (worktree.layerfs) {
           layers.push(worktree.path);
           workspace.independent = true;
+          if (worktree.created && !this.#closing) {
+            void this.#refreshLayerSlotsQuietly(machineId);
+          }
         }
         if (worktree.baseSync !== undefined) {
           baseSyncs.push({
@@ -2390,6 +2437,16 @@ export class TaskRunner implements TaskRuns {
         started: started(first.cwd),
       }),
     );
+  }
+
+  async #refreshLayerSlotsQuietly(machineId: string): Promise<void> {
+    try {
+      await this.#deps.cleanup.refreshLayerSlots?.(machineId);
+    } catch (error) {
+      this.#deps.warn(
+        `[tasks] could not refresh LayerFS slots after creating worktree on ${machineId}: ${messageOf(error)}`,
+      );
+    }
   }
 
   /** Keep the run active until the last save has settled so cleanup cannot race it. */

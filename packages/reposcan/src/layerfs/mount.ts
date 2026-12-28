@@ -12,7 +12,7 @@ import { serializeLayer } from "./serialize";
 
 import {
   rootOf,
-  fileOf,
+  canonicalLockKey,
   marker,
   missing,
   type RecordOfLayer,
@@ -244,9 +244,9 @@ export async function checkpointWorkspace(
   ) {
     return false;
   }
-  // Use the configured root for the serialization key and the CLI's LAYERFS_ROOT.
+  // Use the configured root for CLI's LAYERFS_ROOT and canonicalize the lock key across symlinks.
   path = join(resolvedRoot, basename(resolve(path)));
-  return serializeLayer(fileOf(path), async () => {
+  return serializeLayer(await canonicalLockKey(path), async () => {
     const layer = await readLayerRecord(path);
     if (!layer) {
       await checkOrphan(path);

@@ -1,3 +1,4 @@
+import { parseJson, isRecord } from "@yuki/json";
 import { execFileSync, spawn } from "node:child_process";
 import {
   chmodSync,
@@ -15,12 +16,17 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { worktreeInventory } from "../src/cleanup";
 import {
+  isLayerCapacityDetail,
   layerGuide,
   layerMountSnapshot,
   setLayerMaxWorkspaces,
   unmountLayer,
 } from "../src/layerfs";
-import { prepareWorktree, type GitRunner } from "../src/worktree";
+import {
+  prepareWorktree,
+  WorktreeFailure,
+  type GitRunner,
+} from "../src/worktree";
 
 const dirs: string[] = [];
 
@@ -258,6 +264,192 @@ describe.skipIf(process.platform === "win32")(
       expect(readFileSync(join(reopened.path, "draft.txt"), "utf8")).toBe(
         "keep-me-safely\n",
       );
+    });
+
+    it("counts ghost and retained slots accurately, reclaims non-retained ghost slots, and never resends unmount for retained slots", async () => {
+      const base = tempDir();
+      setupFakeCli(base);
+      const repo = join(base, "repo");
+      const root = join(base, "worktrees");
+      initRepo(repo);
+      mkdirSync(root, { recursive: true });
+
+      const wt1 = await prepareWorktree(git, {
+        projectPath: repo,
+        projectId: "p1",
+        number: 1,
+        root,
+      });
+      const wt2 = await prepareWorktree(git, {
+        projectPath: repo,
+        projectId: "p1",
+        number: 2,
+        root,
+      });
+      const wt3 = await prepareWorktree(git, {
+        projectPath: repo,
+        projectId: "p1",
+        number: 3,
+        root,
+      });
+
+      const readRec = (name: string): { id: string; project: string } => {
+        const parsed = parseJson(
+          readFileSync(join(root, ".layerfs", `${name}.json`), "utf8"),
+        );
+        if (
+          !isRecord(parsed) ||
+          typeof parsed.id !== "string" ||
+          typeof parsed.project !== "string"
+        ) {
+          throw new Error(`Invalid layer record ${name}`);
+        }
+        return { id: parsed.id, project: parsed.project };
+      };
+      const runtime = join(root, ".layerfs", "runtime");
+      const rec2 = readRec("task-2");
+      const rec3 = readRec("task-3");
+
+      // Turn task-2 into a reclaimable ghost slot (mount dir gone while daemon still holds slot).
+      rmSync(wt2.path, { recursive: true, force: true });
+
+      // Turn task-3 into a retained ghost slot omitted from `sandbox get` workspaces list, yet
+      // still present in `home/sandbox/host/workspace/<64hex>.json` + `.unmount`.
+      rmSync(wt3.path, { recursive: true, force: true });
+      writeFileSync(join(runtime, `retained-${rec3.id}`), "");
+      writeFileSync(join(runtime, "omit-sandbox-workspaces"), `${rec3.id}\n`);
+      const wsDir = join(runtime, "home", "sandbox", "host", "workspace");
+      mkdirSync(wsDir, { recursive: true });
+      const hash3 = "3".repeat(64);
+      writeFileSync(
+        join(wsDir, `${hash3}.json`),
+        JSON.stringify({
+          v: 1,
+          id: hash3,
+          name: rec3.id,
+          project: rec3.project.replace(/^tasks\//u, ""),
+          store: "tasks",
+          branch: rec3.id,
+          path: wt3.path,
+          namespace: 3,
+          caller: "yuki",
+        }),
+      );
+      writeFileSync(
+        join(wsDir, `${hash3}.unmount`),
+        JSON.stringify({ state: "Retained", stage: "Requests" }),
+      );
+
+      // Single source of truth: all 3 slots (live + ghost + retained) are counted.
+      const inv = await worktreeInventory(root, [wt1.path]);
+      expect(inv.layerSlots).toEqual({
+        mountedCount: 3,
+        maxWorkspaces: 16,
+        daemonRunning: true,
+      });
+      expect(inv.layerSlotEntries).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            path: wt1.path,
+            claimedPath: wt1.path,
+            ghost: false,
+            retained: false,
+          }),
+          expect.objectContaining({
+            path: wt2.path,
+            ghost: true,
+            retained: false,
+            directoryId: "p1",
+          }),
+          expect.objectContaining({
+            path: wt3.path,
+            ghost: true,
+            retained: true,
+            directoryId: "p1",
+          }),
+        ]),
+      );
+
+      // Non-retained ghost slot is safely unregistered without --force/--discard.
+      expect(await unmountLayer(wt2.path, root)).toEqual({
+        outcome: "unmounted",
+      });
+      const afterGhost = await layerMountSnapshot(root);
+      expect(afterGhost?.slots.mountedCount).toBe(2);
+
+      // Retained ghost slot is skipped with reason "retained" and NEVER resends unmount.
+      expect(await unmountLayer(wt3.path, root)).toMatchObject({
+        outcome: "skipped",
+        reason: "retained",
+      });
+      // An unreadable/corrupt `.unmount` sidecar also fails closed as `retained` (never resends).
+      writeFileSync(join(wsDir, `${hash3}.unmount`), "corrupt-unparseable");
+      chmodSync(join(wsDir, `${hash3}.unmount`), 0o000);
+      try {
+        expect(await unmountLayer(wt3.path, root)).toMatchObject({
+          outcome: "skipped",
+          reason: "retained",
+        });
+      } finally {
+        chmodSync(join(wsDir, `${hash3}.unmount`), 0o600);
+      }
+      const unmounts = readFileSync(join(runtime, "unmounts.log"), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => parseJson(line));
+      expect(unmounts).toEqual([
+        { name: `host:${rec2.id}`, force: false, discard: false },
+      ]);
+    });
+
+    it("rolls back a fresh registration on Capacity failure so retrying reuses the primary path instead of creating a duplicate slot", async () => {
+      const base = tempDir();
+      setupFakeCli(base);
+      const repo = join(base, "repo");
+      const root = join(base, "worktrees");
+      initRepo(repo);
+      mkdirSync(root, { recursive: true });
+
+      expect(await setLayerMaxWorkspaces(root, 1)).toMatchObject({
+        ok: true,
+        maxWorkspaces: 1,
+      });
+      const wt1 = await prepareWorktree(git, {
+        projectPath: repo,
+        projectId: "p1",
+        number: 1,
+        branchName: "yuki/first-task",
+        root,
+      });
+
+      // Slot 1/1 is full -> creating task-2 fails with structured Capacity refusal and rolls back.
+      const caught = await prepareWorktree(git, {
+        projectPath: repo,
+        projectId: "p1",
+        number: 2,
+        branchName: "yuki/second-task",
+        root,
+      }).catch((error: unknown) => error);
+      expect(caught).toBeInstanceOf(WorktreeFailure);
+      expect(
+        caught instanceof WorktreeFailure && isLayerCapacityDetail(caught.said),
+      ).toBe(true);
+      expect(existsSync(join(root, "task-2"))).toBe(false);
+      expect(existsSync(join(root, ".layerfs", "task-2.json"))).toBe(false);
+
+      // Free slot 1 and retry task-2: must land cleanly on `task-2`, never `task-2-p1`.
+      expect(await unmountLayer(wt1.path, root)).toEqual({
+        outcome: "unmounted",
+      });
+      const wt2 = await prepareWorktree(git, {
+        projectPath: repo,
+        projectId: "p1",
+        number: 2,
+        branchName: "yuki/second-task",
+        root,
+      });
+      expect(wt2.path).toBe(join(root, "task-2"));
+      expect(wt2.layerfs).toBe(true);
     });
   },
 );
