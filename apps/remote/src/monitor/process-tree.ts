@@ -6,6 +6,7 @@
  * 2. POSIX process group ID match (`processGroupId`)
  * 3. Ancestor chain walk with PID-reuse guard (`parent.startedAtMs <= child.startedAtMs`)
  */
+import { sessionCounters } from "@yuki/native";
 import type { ProcessTableEntry } from "./process-table";
 import { parseSelfCgroupV2Path, readFileSafe } from "./system-probes";
 
@@ -26,125 +27,88 @@ export interface CgroupSessionReading {
   readonly processCount: number | null;
 }
 
+// One contiguous numeric copy. Strings, session IDs and process names stay
+// in the host. The ABI is declared in native/core/sysmon.blood.
+function table(
+  entries: readonly ProcessTableEntry[],
+  extra: number,
+): BigUint64Array {
+  const data = new BigUint64Array(1 + 6 * entries.length + extra);
+  data[0] = BigInt(entries.length);
+  let at = 1;
+  for (const row of entries) {
+    data[at++] = BigInt(row.pid);
+    data[at++] = BigInt(row.parentPid);
+    data[at++] = BigInt(row.processGroupId ?? 0);
+    data[at++] = BigInt(row.startedAtMs);
+    data[at++] = BigInt(row.cpuTimeMicros);
+    data[at++] = BigInt(row.memoryBytes);
+  }
+  return data;
+}
+
 export function aggregateProcessTreeUsage(
   entries: readonly ProcessTableEntry[],
   roots: readonly ProcessTreeRootSet[],
 ): Map<string, ProcessTreeAggregate> {
-  const aggregates = new Map<string, ProcessTreeAggregate>();
-  for (const rootSet of roots) {
-    aggregates.set(rootSet.sessionId, {
-      memoryBytes: 0,
-      cpuTimeMicros: 0,
-      processCount: 0,
-    });
-  }
-
-  const entryByPid = new Map(entries.map((entry) => [entry.pid, entry]));
-  const ownerByRootPid = new Map<number, string>();
-  for (const rootSet of roots) {
-    for (const pid of rootSet.rootPids) {
-      if (pid > 1 && !ownerByRootPid.has(pid)) {
-        ownerByRootPid.set(pid, rootSet.sessionId);
-      }
+  const size = roots.reduce((sum, root) => sum + 3 + root.rootPids.length, 0);
+  const data = table(entries, size);
+  let at = data.length - size;
+  for (const root of roots) {
+    at += 2;
+    data[at++] = BigInt(root.rootPids.length);
+    for (const pid of root.rootPids) {
+      data[at++] = pidWord(pid);
     }
   }
-
-  for (const entry of entries) {
-    const owner = resolveOwner(entry, entryByPid, ownerByRootPid);
-    if (owner === null) {
-      continue;
-    }
-    const aggregate = aggregates.get(owner);
-    if (aggregate === undefined) {
-      continue;
-    }
-    aggregate.memoryBytes += entry.memoryBytes;
-    aggregate.cpuTimeMicros += entry.cpuTimeMicros;
-    aggregate.processCount += 1;
-  }
-
-  return aggregates;
+  const rows = sessionCounters(data, 0, roots.length);
+  return new Map(
+    roots.map(({ sessionId }, i) => [
+      sessionId,
+      {
+        processCount: Number(rows[i * 4 + 1]),
+        cpuTimeMicros: Number(rows[i * 4 + 2]),
+        memoryBytes: Number(rows[i * 4 + 3]),
+      },
+    ]),
+  );
 }
 
-function resolveOwner(
-  entry: ProcessTableEntry,
-  entryByPid: ReadonlyMap<number, ProcessTableEntry>,
-  ownerByRootPid: ReadonlyMap<number, string>,
-): string | null {
-  const direct = ownerByRootPid.get(entry.pid);
-  if (direct !== undefined) {
-    return direct;
-  }
-  if (entry.processGroupId !== null) {
-    const groupOwner = ownerByRootPid.get(entry.processGroupId);
-    if (groupOwner !== undefined) {
-      return groupOwner;
-    }
-  }
-
-  const seen = new Set<number>([entry.pid]);
-  let child = entry;
-  while (child.parentPid > 1 && !seen.has(child.parentPid)) {
-    seen.add(child.parentPid);
-    const parent = entryByPid.get(child.parentPid);
-    if (parent === undefined || parent.startedAtMs > child.startedAtMs) {
-      return null;
-    }
-    const parentOwner = ownerByRootPid.get(parent.pid);
-    if (parentOwner !== undefined) {
-      return parentOwner;
-    }
-    child = parent;
-  }
-  return null;
+function pidWord(pid: number | undefined): bigint {
+  return pid !== undefined && Number.isSafeInteger(pid) && pid > 1
+    ? BigInt(pid)
+    : 0n;
 }
-
-/**
- * Given a session's MCP shim `(shimPid, shimPpid)` and the daemon's own PID, walk upward in
- * the process table to locate the runtime root process directly spawned under `daemonPid`.
- *
- * Never returns `daemonPid` or PID <= 1 so the daemon itself is never attributed to a session.
- */
+export function resolveSessionRoots(
+  entries: readonly ProcessTableEntry[],
+  queries: readonly {
+    readonly shimPid?: number | undefined;
+    readonly shimPpid?: number | undefined;
+  }[],
+  daemonPid: number,
+): (number | null)[] {
+  const data = table(entries, 3 * queries.length);
+  let at = data.length - 3 * queries.length;
+  for (const query of queries) {
+    data[at++] = pidWord(query.shimPid);
+    data[at++] = pidWord(query.shimPpid);
+    at++;
+  }
+  const rows = sessionCounters(data, daemonPid, queries.length);
+  return queries.map((_, i) => {
+    const root = Number(rows[i * 4]);
+    return root > 1 ? root : null;
+  });
+}
 export function resolveSessionRootPid(
   entries: readonly ProcessTableEntry[],
   shimPid: number | undefined,
   shimPpid: number | undefined,
   daemonPid: number,
 ): number | null {
-  const entryByPid = new Map(entries.map((entry) => [entry.pid, entry]));
-  const startPid =
-    shimPpid !== undefined && shimPpid > 1 && shimPpid !== daemonPid
-      ? shimPpid
-      : shimPid !== undefined && shimPid > 1 && shimPid !== daemonPid
-        ? (entryByPid.get(shimPid)?.parentPid ?? null)
-        : null;
-
-  if (startPid === null || startPid <= 1 || startPid === daemonPid) {
-    return null;
-  }
-
-  let current = entryByPid.get(startPid);
-  if (current === undefined) {
-    return null;
-  }
-
-  const seen = new Set<number>([current.pid]);
-  while (current.parentPid > 1 && current.parentPid !== daemonPid) {
-    if (seen.has(current.parentPid)) {
-      break;
-    }
-    seen.add(current.parentPid);
-    const parent = entryByPid.get(current.parentPid);
-    if (parent === undefined || parent.startedAtMs > current.startedAtMs) {
-      break;
-    }
-    current = parent;
-  }
-
-  if (current.pid <= 1 || current.pid === daemonPid) {
-    return null;
-  }
-  return current.pid;
+  return (
+    resolveSessionRoots(entries, [{ shimPid, shimPpid }], daemonPid)[0] ?? null
+  );
 }
 
 export function parseCgroupCpuUsageUsec(raw: string): number | null {
@@ -152,7 +116,7 @@ export function parseCgroupCpuUsageUsec(raw: string): number | null {
   if (match?.[1] === undefined) {
     return null;
   }
-  const value = Number.parseInt(match[1], 10);
+  const value = Number(match[1]);
   return Number.isFinite(value) && value >= 0 ? value : null;
 }
 
@@ -200,7 +164,7 @@ export async function readCgroupSessionUsage(
   if (memRaw === null) {
     return null;
   }
-  const memoryBytes = Number.parseInt(memRaw.trim(), 10);
+  const memoryBytes = memRaw.trim() === "" ? Number.NaN : Number(memRaw);
   if (!Number.isFinite(memoryBytes) || memoryBytes < 0) {
     return null;
   }
@@ -209,7 +173,7 @@ export async function readCgroupSessionUsage(
     cpuRaw === null ? null : parseCgroupCpuUsageUsec(cpuRaw);
 
   const parsedPids =
-    pidsRaw === null ? Number.NaN : Number.parseInt(pidsRaw.trim(), 10);
+    pidsRaw === null || pidsRaw.trim() === "" ? Number.NaN : Number(pidsRaw);
   const processCount =
     Number.isFinite(parsedPids) && parsedPids >= 0 ? parsedPids : null;
 

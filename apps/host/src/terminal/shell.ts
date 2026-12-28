@@ -17,7 +17,7 @@
 import { execFileSync } from "node:child_process";
 import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { userInfo } from "node:os";
-import { isAbsolute } from "node:path";
+import { isAbsolute, win32 } from "node:path";
 import process from "node:process";
 
 export interface TerminalShell {
@@ -139,13 +139,44 @@ const LOGIN_KEEPS: readonly string[] = [
 ];
 const LOGIN_PREFIXES: readonly string[] = ["LC_", "XDG_"];
 
+// Windows environment keys are case-insensitive. Keep only the standard
+// interactive profile and executable lookup paths, including for ssh.exe.
+const WINDOWS_KEEPS = new Set([
+  ...LOGIN_KEEPS,
+  "SYSTEMROOT",
+  "WINDIR",
+  "COMSPEC",
+  "PATHEXT",
+  "USERPROFILE",
+  "USERNAME",
+  "USERDOMAIN",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "TEMP",
+  "TMP",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "PSMODULEPATH",
+]);
+
 /** The login variables of `source`, and nothing else of it. */
 export function keptEnvironment(
   source: Readonly<Record<string, string | undefined>>,
+  platform: NodeJS.Platform = process.platform,
 ): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(source)) {
     if (typeof value !== "string") {
+      continue;
+    }
+    if (platform === "win32") {
+      const name = key.toUpperCase();
+      if (WINDOWS_KEEPS.has(name)) {
+        env[name] = value;
+      }
       continue;
     }
     if (
@@ -173,12 +204,27 @@ const KNOWN_SHELLS: readonly string[] = [
 
 /** The shell a terminal on this machine starts, with its arguments and environment. */
 export function findShell(probe: ShellProbe = localShellProbe): TerminalShell {
-  if (probe.platform === "win32") {
-    // No POSIX login shell to start here; a Windows terminal would need its own shell choice
-    // (ConPTY and cmd/PowerShell), which this host does not have.
-    throw new Error("a local terminal is not supported on Windows");
-  }
   const override = probe.env.YUKI_TERMINAL_SHELL;
+  const env = keptEnvironment(probe.env, probe.platform);
+  env.TERM = "xterm-256color";
+  env.COLORTERM = "truecolor";
+  if (probe.platform === "win32") {
+    const system = win32.join(
+      env.SYSTEMROOT ?? String.raw`C:\Windows`,
+      "System32",
+    );
+    const shell = [override, env.COMSPEC, win32.join(system, "cmd.exe")].find(
+      (path): path is string =>
+        path !== undefined && win32.isAbsolute(path) && probe.runnable(path),
+    );
+    if (shell === undefined) {
+      throw new Error("no runnable Windows terminal shell");
+    }
+    const args = /^(?:powershell|pwsh)\.exe$/iu.test(win32.basename(shell))
+      ? ["-NoLogo"]
+      : [];
+    return { file: shell, args, env };
+  }
   const candidates = [
     ...(override !== undefined && override !== "" ? [override] : []),
     probe.env.SHELL,
@@ -192,10 +238,7 @@ export function findShell(probe: ShellProbe = localShellProbe): TerminalShell {
       !path.endsWith("/false"),
   );
   const file = candidates.find((path) => probe.runnable(path)) ?? "/bin/sh";
-  const env = keptEnvironment(probe.env);
   env.SHELL = file;
-  env.TERM = "xterm-256color";
-  env.COLORTERM = "truecolor";
   env.PATH ??= "/usr/local/bin:/usr/bin:/bin";
   return { file, args: loginArgs(file), env };
 }

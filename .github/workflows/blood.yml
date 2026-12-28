@@ -1,0 +1,46 @@
+name: Blood platform tests
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/blood.yml"
+      - "native/core/**"
+      - "packages/native/**"
+      - "packages/mcp-bridge/**"
+      - "packages/reposcan/src/**"
+      - "apps/host/src/terminal/**"
+      - "apps/host/test/native-pty.test.ts"
+      - "apps/remote/src/monitor/**"
+      - "apps/remote/test/native-sysmon.test.ts"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-platform-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  platform:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # Match the Mac release runner to avoid arm64 capacity timeouts.
+        os: [macos-15-intel, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Exercise Wasm, platform PTY and process counters
+        run: >-
+          pnpm exec vitest run packages/native/test packages/mcp-bridge/test
+          packages/reposcan/test/native-scan.test.ts apps/host/test/native-pty.test.ts
+          apps/remote/test/native-sysmon.test.ts apps/remote/test/monitor.test.ts

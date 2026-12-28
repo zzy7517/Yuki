@@ -12,12 +12,15 @@
  *    private `0600` Unix domain socket / named pipe hosted inside the remote daemon process
  *    (`bridgeLocalMcpServers`), keeping the remote library Hub's Bearer token inside the daemon.
  */
+import {
+  resolveMaxLineBytes,
+  runSocketShim,
+} from "@yuki/mcp-bridge/socket-shim";
 import { createConnection, type Socket } from "node:net";
 import {
   createBoundedLineReader,
   jsonRpcErrorLines,
   jsonRpcIdsOf,
-  MAX_STDIO_LINE_BYTES,
 } from "@yuki/mcp-bridge/jsonrpc";
 import {
   decodeAllFrames,
@@ -41,87 +44,14 @@ export interface LocalSocketShimOptions {
   readonly maxLineBytes?: number;
 }
 
-function resolveMaxLineBytes(explicit?: number): number {
-  if (explicit !== undefined && Number.isFinite(explicit) && explicit > 0) {
-    return explicit;
-  }
-  const fromEnv = Number(process.env.YUKI_MCP_SHIM_MAX_LINE_BYTES);
-  return Number.isFinite(fromEnv) && fromEnv > 0
-    ? fromEnv
-    : MAX_STDIO_LINE_BYTES;
-}
-
 export async function runLocalSocketShim(
   options: LocalSocketShimOptions,
 ): Promise<void> {
-  const { endpoint } = options;
-  if (endpoint === "") {
-    process.exit(1);
-  }
-  const maxLineBytes = resolveMaxLineBytes(options.maxLineBytes);
-  const { stdin, stdout, stderr } = process;
-  const socket = createConnection(endpoint);
-  let failed = false;
-  let ended = false;
-
-  const finish = (code: number): void => {
-    if (ended) {
-      return;
-    }
-    ended = true;
-    stdout.end(() => process.exit(code));
-    setTimeout(() => process.exit(code), 200).unref();
-  };
-
-  socket.on("error", (error) => {
-    failed = true;
-    stderr.write(`yuki-remote local mcp shim: ${error.message}\n`);
-    finish(1);
-  });
-
-  socket.on("close", () => {
-    finish(failed ? 1 : 0);
-  });
-
-  socket.pipe(stdout, { end: false });
-
-  stdout.on("error", () => {
-    socket.destroy();
-    finish(1);
-  });
-
-  const reader = createBoundedLineReader({
-    maxLineBytes,
-    onLine: (line) => {
-      if (!socket.destroyed && !socket.writableEnded) {
-        socket.write(`${line}\n`);
-      }
-    },
-    onOverflow: (bytes) => {
-      failed = true;
-      stderr.write(
-        `yuki-remote local mcp shim: stdio line exceeded maximum length (${String(bytes)} > ${String(maxLineBytes)} bytes)\n`,
-      );
-      socket.destroy();
-      finish(1);
-    },
-  });
-
-  stdin.on("data", (chunk: Buffer) => {
-    reader.push(chunk);
-  });
-
-  stdin.on("end", () => {
-    reader.flush();
-    if (!socket.destroyed && !socket.writableEnded) {
-      socket.end();
-    }
-  });
-
-  stdin.on("error", () => {
-    socket.destroy();
-    finish(1);
-  });
+  runSocketShim(
+    options.endpoint,
+    "yuki-remote local mcp shim",
+    options.maxLineBytes,
+  );
 }
 
 export async function runMcpShim(options: ShimOptions): Promise<void> {

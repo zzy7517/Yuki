@@ -61,8 +61,7 @@ const hasTerminalOps = () =>
 
 describe("the terminal ops over the wire", () => {
   it("declares the ops exactly when this machine can open a PTY", () => {
-    // Against the real predicate, not a model of it: node-pty anywhere, the python helper off
-    // Windows — the ops are there exactly where every open can actually start.
+    // The wire must reflect the platform binding that openPty will use.
     expect(hasTerminalOps()).toBe(ptyBackend());
   });
 

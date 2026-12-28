@@ -8,7 +8,6 @@ import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { nativeBinary } from "@yuki/native";
 import { runDaemon } from "@yuki/remote/daemon";
 import { paths as remotePaths, type Paths } from "@yuki/remote/self";
 
@@ -122,12 +121,6 @@ export function defaultBrokerFingerprint(baseDir = hereDir): string {
   dependency("@yuki/remote", hostRoot);
   dependency("@yuki/runtimes", hostRoot);
   hash.update(`pi:${process.env.YUKI_PI_IN_PROCESS ?? "subprocess"}`);
-  for (const name of ["mcp", "sysmon", "reposcan"] as const) {
-    const binary = nativeBinary(name);
-    if (binary !== undefined) {
-      include(`native/${name}`, binary);
-    }
-  }
   return hash.digest("hex").slice(0, 12);
 }
 

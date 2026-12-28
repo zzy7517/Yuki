@@ -1,12 +1,12 @@
 /*
  * The terminals of a workspace: the set that holds them (output kept and coalesced, attach
  * replay with its `end`, input and size limits, close and dispose), the manager that resolves
- * the binding and refuses another binding's terminal, and — where this machine has a python3 —
+ * the binding and refuses another binding's terminal, and — where this machine has a PTY binding —
  * a real PTY running a real shell: pwd, a tty on stdin, echo, stty size before and after a
  * resize, Ctrl-C, the exit status, and a close that leaves no process behind.
  *
  * Everything runs in temporary directories; nothing reads or writes the live data directory.
- * The real-PTY cases skip with a said reason where there is no python3 to open one.
+ * The real-PTY cases skip with a said reason without a Unix shell or PTY binding.
  */
 import { expectPresent } from "../../../test/expect-present";
 import { spawnSync } from "node:child_process";
@@ -14,7 +14,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type LivePty, type OpenPty, findPython } from "../src/terminal/pty";
+import { type LivePty, type OpenPty, ptyBackend } from "../src/terminal/pty";
 
 import {
   TERMINAL_LIMITS,
@@ -338,8 +338,8 @@ describe("TerminalSet", () => {
 
 /* ------------------------------------------------------------------ a real PTY */
 
-const python = findPython();
-const realPty = python === null ? it.skip : it;
+const havePty = ptyBackend();
+const realPty = !havePty || process.platform === "win32" ? it.skip : it;
 
 describe("a real PTY on this machine", () => {
   let root: string;

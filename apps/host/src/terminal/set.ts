@@ -25,6 +25,7 @@
  * ended terminals are kept briefly per binding so a client that comes back can see how one
  * ended.
  */
+import { cell } from "@yuki/native";
 import { randomUUID } from "node:crypto";
 import { openPty, type LivePty, type OpenPty } from "./pty";
 
@@ -115,11 +116,7 @@ export function terminalSize(
   rows: number | undefined,
 ): { cols: number; rows: number } {
   const checked = (name: string, value: number): number => {
-    if (
-      !Number.isInteger(value) ||
-      value < TERMINAL_LIMITS.minCells ||
-      value > TERMINAL_LIMITS.maxCells
-    ) {
+    if (cell(value, TERMINAL_LIMITS.minCells, TERMINAL_LIMITS.maxCells) === 0) {
       throw new Error(
         `terminal ${name} must be an integer from ${TERMINAL_LIMITS.minCells} to ${TERMINAL_LIMITS.maxCells}`,
       );

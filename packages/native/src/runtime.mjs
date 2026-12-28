@@ -1,0 +1,144 @@
+// The embedded module imports no syscalls. The same bytes are bundled into
+// the SSH daemon and loaded by the standalone JavaScript MCP entry.
+import { inflateRawSync } from "node:zlib";
+import { core } from "./core.gen.mjs";
+
+const compiled = new WebAssembly.Module(
+  inflateRawSync(Buffer.from(core, "base64")),
+);
+function instantiate() {
+  const api = new WebAssembly.Instance(compiled).exports;
+  const { __wasm_call_ctors: initialize } = api;
+  initialize?.();
+  return api;
+}
+const shared = instantiate();
+
+// A large scan must not pin its peak linear memory for the process lifetime.
+// No view may outlive this call: an allocation can grow memory and detach it.
+function withBuffer(length, use) {
+  const api = length > 1024 * 1024 ? instantiate() : shared;
+  const ptr = api.blood_alloc(length, 16) >>> 0;
+  if (!ptr) {
+    throw new RangeError("Blood allocation failed");
+  }
+  try {
+    return use(api, ptr);
+  } finally {
+    api.blood_free(ptr, length);
+  }
+}
+
+export function sessionCounters(data, daemon, count) {
+  const outLength = count * 4;
+  return withBuffer(data.byteLength + outLength * 8, (api, ptr) => {
+    const output = ptr + data.byteLength;
+    new BigUint64Array(api.memory.buffer, ptr, data.length).set(data);
+    api.yuki_sessions(ptr, data.length, daemon, output, outLength);
+    return new BigUint64Array(api.memory.buffer, output, outLength).slice();
+  });
+}
+
+export function cpuCores(busy, total, logical) {
+  const cores = shared.yuki_cpu(busy, total, logical);
+  return cores < 0 ? null : cores;
+}
+
+// Keep state in the caller between asynchronous operations. The fixed-width
+// arrays cross the boundary by value. Neither a live pointer nor a finalizer
+// is needed while a directory read or terminal event is pending.
+// These exports neither allocate nor call back into the host.
+const scratch = shared.blood_alloc(20, 16) >>> 0;
+if (!scratch) {
+  throw new RangeError("Blood allocation failed");
+}
+function transition(state, fn, ...args) {
+  if (state.byteLength > 20) {
+    throw new RangeError("Invalid state size");
+  }
+  const view = new Uint32Array(shared.memory.buffer, scratch, state.length);
+  view.set(state);
+  const code = fn(scratch, state.length, ...args);
+  state.set(view);
+  return code;
+}
+export function pressure(used, psi) {
+  return shared.yuki_pressure(used, psi);
+}
+export function walkStep(state, kind, depth) {
+  return transition(state, shared.yuki_walk, kind, depth);
+}
+export function ptyStep(state, event, a = 0, b = 0) {
+  return transition(state, shared.yuki_pty, event, a, b);
+}
+export function cell(value, low, high) {
+  return typeof value === "number" ? shared.yuki_cell(value, low, high) : 0;
+}
+
+export function readLines(chunk, state, limit, consume) {
+  if (chunk.length === 0) {
+    return;
+  }
+  withBuffer(chunk.length + 16, (api, ptr) => {
+    state[0] = 0;
+    new Uint32Array(api.memory.buffer, ptr, 4).set(state);
+    new Uint8Array(api.memory.buffer, ptr + 16, chunk.length).set(chunk);
+    while (state[0] < chunk.length) {
+      const start = state[0];
+      const status = api.yuki_line(ptr + 16, chunk.length, ptr, 4, limit);
+      state.set(new Uint32Array(api.memory.buffer, ptr, 4));
+      consume(chunk.subarray(start, start + state[3]), status, state[2]);
+      if (status <= 0) {
+        break;
+      }
+    }
+  });
+}
+
+export function pathOrder(names, fold = false) {
+  const keys = fold
+    ? names.map((name) => `${name.toLowerCase()}\0${name}`)
+    : names;
+  const count = names.length;
+  const units = keys.reduce((size, key) => size + key.length, 0);
+  const byteLength = 4 * (2 * count + 1) + units * 2;
+  if (byteLength > 2 ** 31 - 1) {
+    throw new RangeError("Directory listing too large");
+  }
+  return withBuffer(byteLength, (api, ptr) => {
+    const result = ptr + 4 * (count + 1);
+    const text = result + 4 * count;
+    const offsets = new Uint32Array(api.memory.buffer, ptr, count + 1);
+    Buffer.from(keys.join(""), "utf16le").copy(
+      Buffer.from(api.memory.buffer, text, units * 2),
+    );
+    let at = 0;
+    for (const [i, key] of keys.entries()) {
+      offsets[i] = at;
+      at += key.length;
+    }
+    offsets[count] = at;
+    api.yuki_order(text, units, ptr, count + 1, result, count);
+    return new Uint32Array(api.memory.buffer, result, count).slice();
+  });
+}
+
+export function eventPayloads(raw) {
+  const bytes = Buffer.from(raw);
+  return withBuffer(bytes.length + 4, (api, ptr) => {
+    const cursor = new Uint32Array(api.memory.buffer, ptr, 1);
+    const data = Buffer.from(api.memory.buffer, ptr + 4, bytes.length);
+    bytes.copy(data);
+    cursor[0] = 0;
+    const payloads = [];
+    while (cursor[0] < bytes.length) {
+      const start = cursor[0];
+      const size = api.yuki_event(ptr + 4, bytes.length, ptr, 1);
+      const payload = data.toString("utf8", start, start + size).trim();
+      if (payload !== "") {
+        payloads.push(payload);
+      }
+    }
+    return payloads;
+  });
+}

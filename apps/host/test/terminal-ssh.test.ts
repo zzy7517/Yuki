@@ -15,7 +15,7 @@
  * - a host key that changed is refused, in the terminal, and never falls back to a local shell;
  * - closing the terminal leaves no ssh process behind.
  *
- * Skipped, each with a said reason, where sshd, ssh or a python3 to open the PTY is missing.
+ * Skipped, each with a said reason, where sshd, ssh or a PTY binding to open the PTY is missing.
  */
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import {
@@ -29,7 +29,7 @@ import { createServer } from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { findPython } from "../src/terminal/pty";
+import { ptyBackend } from "../src/terminal/pty";
 import { shellQuote, terminalArgs } from "../src/ssh/run";
 import { TerminalSet, type TerminalSpawn } from "../src/terminal/set";
 
@@ -37,13 +37,10 @@ const SSHD = "/usr/sbin/sshd";
 const SSH = "/usr/bin/ssh";
 
 const haveSshd = existsSync(SSHD) && existsSync(SSH);
-const python = findPython();
-const skipReason = !haveSshd
-  ? "no sshd/ssh on this machine"
-  : python === null
-    ? "no python3 to open a PTY"
-    : undefined;
-const real = skipReason === undefined ? describe : describe.skip;
+const havePty = ptyBackend();
+const real = describe.runIf(
+  haveSshd && havePty && process.platform !== "win32",
+);
 
 /** A free port on the loopback, read by binding one and letting it go. */
 function freePort(): Promise<number> {

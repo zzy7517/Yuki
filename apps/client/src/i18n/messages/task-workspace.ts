@@ -540,8 +540,8 @@ export const taskWorkspaceMessages = {
     "这台机器暂时无法打开终端",
   ],
   terminalUnsupportedDetail: [
-    "The host needs node-pty or python3 to open a terminal. Nothing else on this page is affected.",
-    "主机需要 node-pty 或 python3 才能打开终端。本页其他功能不受影响。",
+    "The host has no terminal support. You can still use the rest of this page",
+    "主机未提供终端功能，本页其他功能仍可用",
   ],
   terminalOffline: ["The connection to the host is down", "与主机的连接已断开"],
   terminalOfflineDetail: [

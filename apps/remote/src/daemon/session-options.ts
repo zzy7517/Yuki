@@ -4,7 +4,6 @@ import {
   type SessionOptions,
 } from "@botiverse/oar";
 
-import { localShimOptions } from "@yuki/native";
 import { isRecord } from "@yuki/json";
 import { bridgeLocalMcpServers } from "@yuki/mcp-bridge";
 import { isLeaderLaunch } from "@yuki/runtimes";
@@ -77,7 +76,6 @@ async function prepareMcp(
   if (selected.local.length === 0) {
     return { options: machineOptions(selected.given, bridged) };
   }
-  const localShim = options.build === "host" ? localShimOptions() : {};
   const localBridged = await bridgeLocalMcpServers(
     selected.local,
     (message) => {
@@ -92,7 +90,7 @@ async function prepareMcp(
             endpoint,
           ],
         }
-      : localShim,
+      : {},
   );
 
   try {

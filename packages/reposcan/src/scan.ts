@@ -39,8 +39,9 @@
  */
 import type { NestedRepository, NestedScan } from "@yuki/client-contracts";
 import { readdir } from "node:fs/promises";
-import { nativeScan } from "./native-scan";
-import { basename, join } from "node:path";
+import { pathOrder } from "@yuki/native";
+import { Walk } from "./walk";
+import { join } from "node:path";
 import { markerRoot, markedRepository } from "./markers";
 
 /**
@@ -120,70 +121,46 @@ export async function scanNested(
   if ((await markerRoot(path)) !== null) {
     return { itself: true, repositories: [], truncated: false };
   }
-  if (os === process.platform) {
-    const result = await nativeScan({
-      root: path,
-      skip: [...SKIPPED_PROJECT_DIRS],
-      limit: MAX_REPOSITORIES,
-      depth: MAX_DEPTH,
-      budget: 0,
-      discover: true,
-      confined: true,
-      search: false,
-    });
-    if (result) {
-      return {
-        itself: false,
-        repositories: result.paths.map((rel) => ({
-          path: join(path, rel),
-          name: basename(rel),
-        })),
-        truncated: result.truncated,
-      };
-    }
-  }
+  const walk = new Walk("discover", MAX_REPOSITORIES, 0, MAX_DEPTH);
   const repositories: NestedRepository[] = [];
-  let truncated = false;
-  /** The directories still to read, in the order they were found: the walk's own queue. */
-  const queue: { path: string; depth: number }[] = [{ path, depth: 0 }];
-  for (let at = 0; at < queue.length; at += 1) {
-    // Stopped at the count, with a directory left to read.
-    if (repositories.length >= MAX_REPOSITORIES) {
-      truncated = true;
+  const queue = [{ path, depth: 0 }];
+  for (const folder of queue) {
+    if (walk.next("directoryRead") === "stop") {
       break;
     }
-    const folder = queue[at]!;
     const entries = await readdir(folder.path, { withFileTypes: true }).catch(
       () => [],
     );
-    const directories = entries
-      .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
-      .map((entry) => entry.name)
-      .sort(byName);
-    for (const name of directories) {
-      // Stopped at the count, with directories left in this one.
-      if (repositories.length >= MAX_REPOSITORIES) {
-        truncated = true;
-        break;
+    const dirs = entries
+      .filter((e) => e.isDirectory() && !e.isSymbolicLink())
+      .map((e) => e.name);
+    for (const index of pathOrder(dirs, true)) {
+      const name = dirs[index];
+      if (name === undefined) {
+        throw new Error("Missing directory");
       }
-      if (passedOver(name, folder.depth, os)) {
+      const kind = passedOver(name, folder.depth, os) ? "ignored" : "unknown";
+      const action = walk.next(kind, folder.depth);
+      if (action === "stop") {
+        return { itself: false, repositories, truncated: walk.truncated };
+      }
+      if (action !== "probe") {
         continue;
       }
       const child = join(folder.path, name);
-      if (await markedRepository(child)) {
+      const result = walk.next(
+        (await markedRepository(child)) ? "probedFile" : "probedDirectory",
+        folder.depth,
+      );
+      if (result === "emit") {
         repositories.push({ path: child, name });
-        continue;
       }
-      if (folder.depth < MAX_DEPTH) {
+      if (result === "descend") {
         queue.push({ path: child, depth: folder.depth + 1 });
-      }
-      // Below the deepest it reads: left unopened, and said so.
-      else {
-        truncated = true;
       }
     }
   }
-  return { itself: false, repositories, truncated };
+  return { itself: false, repositories, truncated: walk.truncated };
 }
 
 /** Whatever the case, the order a person reads; the raw name settles a tie (as `@yuki/places`). */

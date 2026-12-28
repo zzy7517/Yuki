@@ -1,0 +1,169 @@
+namespace yuki
+
+@derive(Copy)
+priv struct Entry {
+    pid: u64
+    parent: u64
+    group: u64
+    started: u64
+    micros: u64 = 0
+    rss: u64 = 0
+}
+
+priv struct Query {
+    roots: Vec<u64>
+    shim: u64
+    parent: u64
+}
+
+@derive(Copy)
+priv struct Usage {
+    root: u64 = 0
+    count: u64 = 0
+    micros: u64 = 0
+    rss: u64 = 0
+}
+
+priv fn parent_of(current: Entry, table: Map<u64, Entry>) -> Option<Entry> {
+    if current.parent <= 1 { return .None }
+    let .Some(parent) = table.lookup(current.parent) else { return .None }
+    if parent.started > current.started { return .None }
+    .Some(parent)
+}
+
+priv fn resolve(q: Query, daemon: u64, table: Map<u64, Entry>) -> u64 {
+    let start = q.parent
+    if start <= 1 || start == daemon {
+        if q.shim <= 1 || q.shim == daemon { return 0 }
+        let .Some(shim) = table.lookup(q.shim) else { return 0 }
+        let .Some(parent) = parent_of(shim, table) else { return 0 }
+        start = parent.pid
+    }
+    if start <= 1 || start == daemon { return 0 }
+    let .Some(first) = table.lookup(start) else { return 0 }
+    let current = first
+    let seen: Set<u64> = Set.new()
+    while current.parent != daemon && seen.insert(current.pid) {
+        let .Some(parent) = parent_of(current, table) else { break }
+        if seen.contains(parent.pid) { break }
+        current = parent
+    }
+    current.pid
+}
+
+priv fn owner(first: Entry, roots: Map<u64, u64>, table: Map<u64, Entry>) -> Option<u64> {
+    if roots.lookup(first.pid) is .Some(id) { return .Some(id) }
+    if roots.lookup(first.group) is .Some(id) { return .Some(id) }
+    let current = first
+    let seen: Set<u64> = Set.new()
+    while seen.insert(current.pid) {
+        let .Some(parent) = parent_of(current, table) else { break }
+        if roots.lookup(parent.pid) is .Some(id) { return .Some(id) }
+        current = parent
+    }
+    .None
+}
+
+priv fn aggregate(queries: Vec<Query>, daemon: u64, table: Map<u64, Entry>) -> Vec<Usage> {
+    let roots: Map<u64, u64> = Map.new()
+    let rows: Vec<Usage> = []
+    for i in 0..queries.len() {
+        let q = queries[i]
+        let root = if q.roots.is_empty() { resolve(q, daemon, table) } else { 0 }
+        if root > 1 && !roots.contains(root) { roots.insert(root, i) }
+        for pid in q.roots {
+            if pid > 1 && pid != daemon && !roots.contains(pid) { roots.insert(pid, i) }
+        }
+        rows.push(Usage { root })
+    }
+    for pid in table.keys_view() {
+        let .Some(item) = table.lookup(pid) else { continue }
+        let .Some(i) = owner(item, roots, table) else { continue }
+        rows[i].count += 1
+        rows[i].micros += item.micros
+        rows[i].rss += item.rss
+    }
+    rows
+}
+
+test "shim roots, shared roots, groups, reused parent PID and cycles" {
+    let table: Map<u64, Entry> = Map.new()
+    for item in [
+        Entry { pid: 10, parent: 2, group: 10, started: 5, rss: 1 },
+        Entry { pid: 11, parent: 10, group: 11, started: 6, rss: 2 },
+        Entry { pid: 12, parent: 11, group: 11, started: 7, rss: 4 },
+        Entry { pid: 13, parent: 1, group: 10, started: 8, rss: 8 },
+        Entry { pid: 14, parent: 10, group: 14, started: 4, rss: 16 },
+        Entry { pid: 15, parent: 16, group: 15, started: 9 },
+        Entry { pid: 16, parent: 15, group: 16, started: 9 },
+    ] { table.insert(item.pid, item) }
+    let rows = aggregate([
+        Query { roots: [], shim: 12, parent: 0 },
+        Query { roots: [10], shim: 0, parent: 0 },
+        Query { roots: [12], shim: 0, parent: 0 },
+    ], 2, table)
+    assert rows[0].root == 10 && rows[0].rss == 11 && rows[0].count == 3
+    assert rows[1].count == 0
+    assert rows[2].rss == 4
+}
+
+// Rows in: pid, parent, group, start, cpu µs, memory bytes.
+// Queries in: shim pid, parent hint, number of explicit roots, ...pids.
+// Each query produces four words. The host supplies only numeric counters.
+@export("yuki_sessions")
+pub fn sample(data: [u64], daemon: u32, mut out: [u64]) {
+    let table: Map<u64, Entry> = Map.new()
+    let end = 1 + data[0] * 6
+    let i: u64 = 1
+    while i < end {
+        let item = Entry {
+            pid: data[i], parent: data[i+1], group: data[i+2],
+            started: data[i+3], micros: data[i+4], rss: data[i+5],
+        }
+        table.insert(item.pid, item)
+        i += 6
+    }
+    let queries: Vec<Query> = []
+    while i < data.len() {
+        let q = Query { roots: [], shim: data[i], parent: data[i+1] }
+        let n = data[i+2]
+        i += 3
+        for pid in data[i..i+n] { q.roots.push(pid) }
+        queries.push(move q)
+        i += n
+    }
+    // Resolve all hints in one snapshot before the host checks cgroups.
+    if daemon > 0 {
+        for j in 0..queries.len() {
+            out[j*4] = resolve(queries[j], daemon.to_u64(), table)
+        }
+        return
+    }
+    let rows = aggregate(queries, daemon.to_u64(), table)
+    for j in 0..rows.len() {
+        out[j*4] = rows[j].root
+        out[j*4+1] = rows[j].count
+        out[j*4+2] = rows[j].micros
+        out[j*4+3] = rows[j].rss
+    }
+}
+
+@export("yuki_cpu")
+pub fn cores(busy: f64, total: f64, logical: f64) -> f64 {
+    if busy < 0.0 || total <= 0.0 { return -1.0 }
+    let fraction = if busy > total { 1.0 } else { busy / total }
+    fraction * (if logical > 1.0 { logical } else { 1.0 })
+}
+
+@export("yuki_pressure")
+pub fn pressure(used: f64, psi: f64) -> u32 {
+    if used >= 95.0 || psi >= 25.0 { return 2 }
+    if used >= 85.0 || psi >= 5.0 { return 1 }
+    0
+}
+
+test "pressure accounts for stall time below memory capacity" {
+    assert pressure(0.0, 25.0) == 2
+    assert pressure(85.0, 0.0) == 1
+    assert pressure(84.0, 4.0) == 0
+}
