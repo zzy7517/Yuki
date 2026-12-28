@@ -177,6 +177,28 @@ describe("systemNoticeOf LayerFS events", () => {
     });
   });
 
+  it("keeps the host's request text for unknown or malformed PR steps", () => {
+    const text = "Requested · Create PR · team/api · feature → main";
+    const data = {
+      event: "pr_delivery",
+      step: "create",
+      target: "team/api · feature → main",
+      dirty: false,
+      automatic: false,
+    };
+    for (const change of [
+      { step: "unknown" },
+      { target: "" },
+      { automatic: "false" },
+      { dirty: 1 },
+    ]) {
+      expect(systemNoticeOf({ text, data: { ...data, ...change } })).toEqual({
+        kind: "text",
+        text,
+      });
+    }
+  });
+
   it("parses interrupted_turn_continuation notices", () => {
     expect(
       systemNoticeOf({

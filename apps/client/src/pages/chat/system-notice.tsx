@@ -26,6 +26,7 @@ import {
 import { uiText } from "../../i18n";
 import { processRowHeight } from "./process-segments";
 import { useHost } from "../../services/host";
+import { actionLabel } from "./workspace-delivery";
 import {
   AgentRequestCard,
   agentRequestEvent,
@@ -230,6 +231,14 @@ export function SystemNotice(props: {
             });
       case "interruptedTurnContinuation":
         return uiText("systemInterruptedTurnContinued");
+      case "prDelivery":
+        return uiText(
+          current.automatic ? "systemDeliveryAuto" : "systemDeliveryRequested",
+          {
+            action: actionLabel({ action: current.step }, current.dirty),
+            target: current.target,
+          },
+        );
       case "workerUpdate":
         return "";
     }

@@ -1,11 +1,13 @@
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, assert, expect, it, vi } from "vitest";
-import type {
-  TaskRunStatus,
-  WorkspaceDeliveryRequest,
-  WorkspaceDeliveryView,
-  WorkspacePullRequestDetails,
+import {
+  systemNoticeOf,
+  type SystemNotice,
+  type TaskRunStatus,
+  type WorkspaceDeliveryRequest,
+  type WorkspaceDeliveryView,
+  type WorkspacePullRequestDetails,
 } from "@yuki/client-contracts";
 import { Store } from "@yuki/host-core/store";
 import { TaskDelivery } from "../src/tasks/delivery";
@@ -40,6 +42,7 @@ class Fixture {
   readonly db = new DatabaseSync(":memory:");
   readonly store = new Store(this.db);
   readonly queued: string[] = [];
+  readonly notices: SystemNotice[] = [];
   readonly workspaces = [{ ...target, path: "/repo" }];
   readonly interrupt = vi.fn<TaskRunner["interrupt"]>();
   last = "worker";
@@ -113,8 +116,9 @@ class Fixture {
         interrupt: this.interrupt,
         deliverySession: () =>
           this.idle ? { id: this.last, machineId: "local" } : undefined,
-        queueDelivery: (_after, id, save) => {
+        queueDelivery: (_after, id, notice, save) => {
           save();
+          this.notices.push(systemNoticeOf(notice));
           this.queued.push(id);
           this.last = id;
           this.status = "running";
@@ -250,6 +254,13 @@ it("follows one PR from creation through authorized repairs and merges only the 
   const final = await service.check(target);
   expect(final.actions).toEqual([]);
   expect(f.queued).toHaveLength(5);
+  expect(f.notices).toMatchObject(
+    ["create", "resolve", "fix", "notify", "merge"].map((step) => ({
+      kind: "prDelivery",
+      automatic: true,
+      step,
+    })),
+  );
 });
 
 it("notifies the current worker once per green commit without authorizing writes", async () => {

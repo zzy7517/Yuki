@@ -57,6 +57,7 @@ function severityLabel(severity: CodeReviewFinding["severity"]): string {
  */
 export function ReviewFindingCard(props: {
   finding: CodeReviewFinding;
+  fileLevel?: boolean;
   selected: boolean;
   onToggle?: (() => void) | undefined;
   onDismiss?: (() => void) | undefined;
@@ -109,11 +110,13 @@ export function ReviewFindingCard(props: {
         >
           {props.finding.title}
         </Label>
-        <Label variant="caption" mono tone="muted" style={{ flexShrink: 0 }}>
-          {props.finding.lineEnd > props.finding.lineStart
-            ? `L${String(props.finding.lineStart)}-L${String(props.finding.lineEnd)}`
-            : `L${String(props.finding.lineStart)}`}
-        </Label>
+        <If when={props.fileLevel !== true}>
+          <Label variant="caption" mono tone="muted" style={{ flexShrink: 0 }}>
+            {props.finding.lineEnd > props.finding.lineStart
+              ? `L${String(props.finding.lineStart)}-L${String(props.finding.lineEnd)}`
+              : `L${String(props.finding.lineStart)}`}
+          </Label>
+        </If>
         <If when={!isApplied() && props.onDismiss}>
           <Button
             label={uiText("reviewFindingDismiss")}

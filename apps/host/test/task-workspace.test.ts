@@ -20,14 +20,16 @@ import { readWorkspaceFile } from "../src/tasks/workspace-files";
 const WORKTREE = "worktree" as const;
 
 /** The workspace every case works in: task t1, project p1, on this host's machine m1. */
-const TASKS = [
-  {
-    id: "t1",
-    projectId: "p1",
-    workspaceMode: WORKTREE,
-    workspaces: [{ directoryId: "p1", path: "/ws" }],
-  },
-];
+const TASK = {
+  id: "t1",
+  projectId: "p1",
+  workspaceMode: WORKTREE,
+  workspaces: [{ directoryId: "p1", path: "/ws" }],
+};
+function taskById(id: string): typeof TASK | undefined {
+  return id === TASK.id ? TASK : undefined;
+}
+
 const DIRECTORY = {
   id: "p1",
   machineId: "m1",
@@ -80,7 +82,7 @@ function panel(over: {
   warn?: (line: string) => void;
 }): TaskWorkspace {
   return new TaskWorkspace({
-    tasks: () => TASKS,
+    task: taskById,
     projects: () => PROJECTS,
     machineOf: machineOf(
       over.git ?? (async () => ({ ok: false, why: "refused", said: "" })),
@@ -594,7 +596,7 @@ describe("one file's words", () => {
   it("reads a machine reached over SSH by its grep, and settles its silences", async () => {
     // The same panel, on a project that is not this host's machine.
     const ssh = new TaskWorkspace({
-      tasks: () => TASKS,
+      task: taskById,
       projects: () => [
         {
           id: "p1",
@@ -725,7 +727,7 @@ describe("a folder that is no repository", () => {
   it("over SSH reads grep's silence as an empty file, as git knows nothing of any path there", async () => {
     const askedFor: string[] = [];
     const ssh = new TaskWorkspace({
-      tasks: () => TASKS,
+      task: taskById,
       projects: () => [
         {
           id: "p1",
@@ -923,7 +925,7 @@ describe("the tree and the commit", () => {
 describe("where a question is asked", () => {
   it("refuses a task there is not, and one whose workspace is not made yet", async () => {
     const none = new TaskWorkspace({
-      tasks: () => TASKS,
+      task: taskById,
       projects: () => [],
       machineOf: machineOf(async () => refused("never asked")),
       primaryId: "m1",
@@ -933,14 +935,12 @@ describe("where a question is asked", () => {
       problem: { code: "no_task" },
     });
     const unmade = new TaskWorkspace({
-      tasks: () => [
-        {
-          id: "t2",
-          projectId: "p1",
-          workspaceMode: WORKTREE,
-          workspaces: [{ directoryId: "p1", path: null }],
-        },
-      ],
+      task: () => ({
+        id: "t2",
+        projectId: "p1",
+        workspaceMode: WORKTREE,
+        workspaces: [{ directoryId: "p1", path: null }],
+      }),
       projects: () => PROJECTS,
       machineOf: machineOf(async () => refused("never asked")),
       primaryId: "m1",
@@ -953,15 +953,13 @@ describe("where a question is asked", () => {
 
   it("reads a task that works in `local` in the project's own directory", async () => {
     const local = new TaskWorkspace({
-      tasks: () => [
-        {
-          id: "t4",
-          projectId: "p1",
-          workspaceMode: "local",
-          // No run wrote a path down: there is no worktree to write down.
-          workspaces: [{ directoryId: "p1", path: null }],
-        },
-      ],
+      task: () => ({
+        id: "t4",
+        projectId: "p1",
+        workspaceMode: "local",
+        // No run wrote a path down: there is no worktree to write down.
+        workspaces: [{ directoryId: "p1", path: null }],
+      }),
       projects: () => PROJECTS,
       machineOf: machineOf(async (args, cwd) => {
         expect(cwd).toBe("/proj");
@@ -985,14 +983,12 @@ describe("where a question is asked", () => {
 
   it("refuses a task of `local` whose project is gone", async () => {
     const local = new TaskWorkspace({
-      tasks: () => [
-        {
-          id: "t5",
-          projectId: null,
-          workspaceMode: "local",
-          workspaces: [],
-        },
-      ],
+      task: () => ({
+        id: "t5",
+        projectId: null,
+        workspaceMode: "local",
+        workspaces: [],
+      }),
       projects: () => PROJECTS,
       machineOf: machineOf(async () => refused("never asked")),
       primaryId: "m1",
@@ -1005,17 +1001,15 @@ describe("where a question is asked", () => {
 
   it("names the project's workspace that was asked for", async () => {
     const both = new TaskWorkspace({
-      tasks: () => [
-        {
-          id: "t3",
-          projectId: "p1",
-          workspaceMode: WORKTREE,
-          workspaces: [
-            { directoryId: "p1", path: null },
-            { directoryId: "p2", path: "/ws-p2" },
-          ],
-        },
-      ],
+      task: () => ({
+        id: "t3",
+        projectId: "p1",
+        workspaceMode: WORKTREE,
+        workspaces: [
+          { directoryId: "p1", path: null },
+          { directoryId: "p2", path: "/ws-p2" },
+        ],
+      }),
       // Both directories are the task's own project's: a task works in directories of one.
       projects: () => [
         {

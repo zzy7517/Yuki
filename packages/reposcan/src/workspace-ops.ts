@@ -39,6 +39,7 @@ import {
 } from "./workspace-comparison";
 
 export { isValidBranchRef };
+export { workspacePullRequestDiff } from "./pull-request-diff";
 export {
   canonicalReviewUrl,
   defaultExec,

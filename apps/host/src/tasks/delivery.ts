@@ -1,6 +1,6 @@
 import {
   deliveryActions,
-  deliveryCommands,
+  deliverySteps,
   deliveryMergeMethods,
   deliveryReasons,
   isActiveRunStatus,
@@ -27,6 +27,7 @@ import type { TaskRunner } from "./runner";
 import {
   advance,
   available,
+  deliveryNotice,
   deliveryPrompt,
   deliveryRunPrefix,
   runningPhase,
@@ -67,7 +68,7 @@ const grant = rowOf({
   phase: sqlLiteral("checking", "paused", "ready", "closed", "merged"),
   reason: sqlLiteral(...deliveryReasons, null),
   runId: sqlText,
-  step: sqlLiteral(...deliveryCommands, "merge", "notify", null),
+  step: sqlLiteral(...deliverySteps, null),
   snapshot: sqlNullableText,
 });
 
@@ -360,9 +361,11 @@ export class TaskDelivery {
     } else if (plan === "notify") {
       next.notifiedHead = obs.headSha;
     }
-    this.deps.runner().queueDelivery(obs, next.runId, () => {
-      this.#write(next);
-    });
+    this.deps
+      .runner()
+      .queueDelivery(obs, next.runId, deliveryNotice(job, obs, plan), () => {
+        this.#write(next);
+      });
     return next;
   }
 

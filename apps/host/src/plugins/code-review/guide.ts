@@ -1,8 +1,7 @@
 import type { CodeReviewStep } from "@yuki/client-contracts";
 import { isList, isRecord } from "@yuki/json";
-import { MAX_REVIEW_FILES } from "../diff-reports";
 
-/** The model can order files and describe them, but cannot add paths to the review. */
+/** Each path sent to the reviewer may appear once, across all diff batches. */
 export function reviewSteps(
   value: unknown,
   files?: ReadonlySet<string>,
@@ -32,9 +31,6 @@ export function reviewSteps(
       filePath,
       note: note.length > 240 ? `${note.slice(0, 239)}…` : note,
     });
-    if (steps.length === MAX_REVIEW_FILES) {
-      break;
-    }
   }
   return steps;
 }

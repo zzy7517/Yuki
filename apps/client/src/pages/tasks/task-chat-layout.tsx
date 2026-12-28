@@ -196,6 +196,23 @@ export function TaskChatLayout(props: {
       : workspaceChosen.set(true);
   });
   const centerController = taskTabs(host, props.id);
+  effect(() => {
+    const task = state.task();
+    if (!task || task.id !== props.id) {
+      return;
+    }
+    for (const tab of centerController.tabs()) {
+      if (
+        tab.kind === "changes" &&
+        tab.pullRequests &&
+        tab.pullRequests.urls.some(
+          (url) => task.pullRequestLinks?.includes(url) !== true,
+        )
+      ) {
+        centerController.remove(tab.id);
+      }
+    }
+  });
   const reviewDraft = createReviewDraft(
     host,
     () => {
@@ -246,6 +263,7 @@ export function TaskChatLayout(props: {
         <TaskComposerToolbar
           taskId={props.id}
           state={state}
+          center={centerController}
           target={selected()?.target}
           pr={sharedPullRequest()}
           workspace={

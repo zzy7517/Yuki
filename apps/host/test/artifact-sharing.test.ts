@@ -403,7 +403,7 @@ const chrome = discoverChromeExecutable({
 });
 it.skipIf(chrome.executablePath === null || chrome.executablePath === "")(
   "loads the opaque frame and registers a scoped PWA worker in offline Chromium",
-  { timeout: 30_000 },
+  { timeout: 60_000 },
   async () => {
     const { url } = await share.open(id);
     let socket = "";
@@ -416,6 +416,7 @@ it.skipIf(chrome.executablePath === null || chrome.executablePath === "")(
       managed: {
         headless: true,
         noSandbox: true,
+        launchTimeoutMs: 30_000,
         dataDir: join(root, "browser"),
         extraArgs: [
           "--disable-background-networking",

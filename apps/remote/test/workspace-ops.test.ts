@@ -702,11 +702,18 @@ describe("daemon workspace RPC capabilities", () => {
           "workspace.diff",
           "workspace.diffBatch",
           "workspace.pullRequest",
+          "workspace.pullRequestDiff",
           "workspace.pullRequestDetails",
         ]),
       );
       expect(hello.capabilities).not.toContain("workspace.reviewTree");
       expect(hello.capabilities).not.toContain("workspace.hostedReview");
+      expect(
+        await call("workspace.pullRequestDiff", {
+          root: work,
+          url: "https://example.invalid/another/project/pull/7",
+        }),
+      ).toEqual({ error: "unsupported" });
 
       writeFileSync(join(work, "a.ts"), "edited\nline2\n");
       const status = (await call("workspace.status", {

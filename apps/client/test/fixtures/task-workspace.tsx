@@ -1,13 +1,14 @@
 import { expectPresent } from "../../../../test/expect-present";
 import { UpgradeOverlay } from "../../src/app/upgrade-overlay";
 import { storedPalette } from "../../src/app/appearance-preferences";
-import type {
-  BoardTaskDetail,
-  CodeReviewReport,
-  MessageView,
-  WorkspaceDiffView,
-  WorkspacePullRequestDetails,
-  WorkspaceStatusView,
+import {
+  reviewSourceLabel,
+  type BoardTaskDetail,
+  type CodeReviewReport,
+  type MessageView,
+  type WorkspaceDiffView,
+  type WorkspacePullRequestDetails,
+  type WorkspaceStatusView,
 } from "@yuki/client-contracts";
 import { WireError } from "@yuki/client-transport";
 import { hasWorkspaceDrafts } from "../../src/pages/chat/workspace-state";
@@ -366,15 +367,18 @@ function Fixture(props: {
       ? "two"
       : scenario;
   const task = taskOf(taskScenario === "same-names" ? "twins" : taskScenario);
-  const links =
-    scenario.startsWith("git-links") || scenario === "git-review-links";
+  const linkedReview = scenario.startsWith("git-review-links");
+  const links = scenario.startsWith("git-links") || linkedReview;
   if (links) {
     task.pullRequestLinks = [
       "https://github.com/acme/portal/pull/383",
       "https://github.com/acme/service/pull/383",
       "https://gitlab.com/team/tools/-/merge_requests/7",
     ];
-    if (scenario === "git-links-done") {
+    if (
+      scenario === "git-links-done" ||
+      scenario.startsWith("git-review-links-done")
+    ) {
       task.status = "done";
     }
   }
@@ -412,6 +416,8 @@ function Fixture(props: {
   let tracking = false;
   let checkoutRevision = 0;
   let reviewCalls = 0;
+  let reviewedUrls: string[] = [];
+  let snapshots = 0;
   const prScenario =
     scenario.startsWith("pr-") || scenario === "bug-review-child";
   const checks = scenario.startsWith("pr-checks");
@@ -508,7 +514,13 @@ function Fixture(props: {
       scenario === "git-offline"
         ? ["tasks.update"]
         : []),
-      ...(links || scenario === "git-head" ? ["tasks.linkPullRequest"] : []),
+      ...((links && scenario !== "git-review-links-done-readonly") ||
+      scenario === "git-head"
+        ? ["tasks.linkPullRequest"]
+        : []),
+      ...(linkedReview && scenario !== "git-review-links-legacy"
+        ? ["codeReview.pullRequests", "codeReview.reviewPullRequests"]
+        : []),
       ...(subtasks ? ["tasks.createSubtask", "conversations.send"] : []),
       ...(scenario === "status-only"
         ? ["taskWorkspace.status"]
@@ -724,6 +736,8 @@ function Fixture(props: {
     const call = args as { path?: string; from?: string; message?: string };
     const scope = args as {
       url?: string;
+      urls?: string[];
+      snapshotId?: string;
       remove?: boolean;
       linkedUrl?: string;
       action?: string;
@@ -882,6 +896,86 @@ function Fixture(props: {
           .join("/"),
       ]);
       return { taskId: task.id };
+    }
+    if (target === "codeReview" && action === "pullRequests") {
+      sent.set([...sent(), JSON.stringify(args)]);
+      reviewedUrls = expectPresent(scope.urls);
+      snapshots += 1;
+      if (scenario === "git-review-links-refresh" && snapshots === 4) {
+        return { error: "unlinked", url: reviewedUrls[0] };
+      }
+      if (
+        (scenario === "git-review-links-error" && snapshots === 1) ||
+        (scenario === "git-review-links-refresh" && snapshots === 2)
+      ) {
+        return { error: "unavailable", url: reviewedUrls[0] };
+      }
+      return {
+        id: `snapshot-${snapshots}`,
+        sources: reviewedUrls.map((url) => ({
+          url,
+          baseSha: "bbbbbbb",
+          headSha: "abcdef1",
+          diffs:
+            scenario === "git-review-links-rename"
+              ? [
+                  {
+                    ...loginDiff,
+                    from: "src/old.ts",
+                    change: "renamed",
+                    plus: 0,
+                    minus: 0,
+                    hunks: [],
+                  },
+                ]
+              : [loginDiff],
+          truncated: false,
+        })),
+      };
+    }
+    if (target === "codeReview" && action === "reviewPullRequests") {
+      sent.set([...sent(), JSON.stringify(args)]);
+      if (
+        scope.snapshotId !== `snapshot-${snapshots}` ||
+        scope.taskId !== task.id
+      ) {
+        throw new Error("Reviewed the wrong pull requests");
+      }
+      const guide = reviewedUrls.map((url) => ({
+        filePath: `${reviewSourceLabel(url)}/src/login.ts`,
+        note: `Check the input in ${reviewSourceLabel(url)}.`,
+      }));
+      const report: CodeReviewReport = {
+        id: "review-links",
+        taskId: task.id,
+        directoryId: scope.directoryId ?? "p1",
+        baseRef: "linked-pr:review",
+        headSha: scope.snapshotId,
+        reviewerLabel: "Reviewer",
+        reviewerModel: null,
+        summary: "Verify the login contract.",
+        guide,
+        complete: true,
+        standardsUsed: [],
+        findings: guide.map(({ filePath }, i) => ({
+          id: `input-${i}`,
+          reportId: "review-links",
+          filePath,
+          side: "new",
+          lineStart: 2,
+          lineEnd: 2,
+          severity: "medium",
+          category: "correctness",
+          title: "Check the request",
+          body: "An empty request has no user field.",
+          status: "open",
+          createdAt: start,
+        })),
+        cached: false,
+        createdAt: start,
+        updatedAt: start,
+      };
+      return { report };
     }
     if (target === "plugins" && action === "invokeAction") {
       sent.set([...sent(), JSON.stringify(args)]);
@@ -1531,6 +1625,7 @@ function Fixture(props: {
             checkoutRevision > 1 &&
             stepCounter === 0) ||
           scenario === "git-review-empty" ||
+          scenario === "git-review-links-clean" ||
           scenario === "git-review-committed" ||
           scenario === "git-pr" ||
           scenario === "git-dirty" ||
@@ -1555,7 +1650,7 @@ function Fixture(props: {
                 },
               }
             : {}),
-          ...(scenario === "git-head"
+          ...(scenario === "git-head" || scenario === "git-review-links-head"
             ? { headSha: String(checkoutRevision) }
             : {}),
           ...(scope.directoryId !== undefined

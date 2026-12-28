@@ -4,6 +4,7 @@ import {
   workspaceDiff,
   workspaceDiffBatch,
   workspacePullRequest,
+  workspacePullRequestDiff,
   workspacePullRequestDetails,
   workspaceStatus,
   type WorkspaceDiffBatchReply,
@@ -13,6 +14,8 @@ import {
   type WorkspaceOpsDeps,
   type WorkspacePullRequestDetailsReply,
   type WorkspacePullRequestDetailsRequest,
+  type WorkspacePullRequestDiffRequest,
+  type WorkspacePullRequestDiffReply,
   type WorkspacePullRequestReply,
   type WorkspacePullRequestRequest,
   type WorkspaceStatusReply,
@@ -160,6 +163,9 @@ export interface Services {
   workspacePullRequestDetails(
     req: WorkspacePullRequestDetailsRequest,
   ): Promise<WorkspacePullRequestDetailsReply>;
+  workspacePullRequestDiff(
+    req: WorkspacePullRequestDiffRequest,
+  ): Promise<WorkspacePullRequestDiffReply>;
   readonly worktrees: WorktreeDeps;
   inventory(runtimeId: string): Promise<ReplyOf<"runtime.inventory">>;
   commands(
@@ -558,6 +564,10 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     workspaceDiff: (req) => workspaceDiff(req, workspaceOpsDeps),
     workspaceDiffBatch: (req) => workspaceDiffBatch(req, workspaceOpsDeps),
     workspacePullRequest: (req) => workspacePullRequest(req, workspaceOpsDeps),
+    workspacePullRequestDiff: async (req) => {
+      const reply = await workspacePullRequestDiff(req, workspaceOpsDeps);
+      return reply;
+    },
     workspacePullRequestDetails: (req) =>
       workspacePullRequestDetails(req, workspaceOpsDeps),
     worktrees: { git: worktrees, root: paths.worktrees, warn },

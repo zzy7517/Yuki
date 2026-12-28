@@ -117,14 +117,12 @@ function panel(onThisHost = true): TaskWorkspace {
       walkProjectFiles(nodeProjectFilesFs, path, limit),
   } as unknown as Machine;
   return new TaskWorkspace({
-    tasks: () => [
-      {
-        id: "t2",
-        projectId: "p1",
-        workspaceMode: "worktree",
-        workspaces: [{ directoryId: "p1", path: worktree }],
-      },
-    ],
+    task: () => ({
+      id: "t2",
+      projectId: "p1",
+      workspaceMode: "worktree",
+      workspaces: [{ directoryId: "p1", path: worktree }],
+    }),
     // The same directory, said to be on another machine: its files are then read by git's
     // grep, as a machine reached over SSH has them read.
     projects: () => [
@@ -157,9 +155,12 @@ function inFolder(folder: string, onThisHost = true): TaskWorkspace {
       walkProjectFiles(nodeProjectFilesFs, path, limit),
   } as unknown as Machine;
   return new TaskWorkspace({
-    tasks: () => [
-      { id: "t3", projectId: "p2", workspaceMode: "local", workspaces: [] },
-    ],
+    task: () => ({
+      id: "t3",
+      projectId: "p2",
+      workspaceMode: "local",
+      workspaces: [],
+    }),
     projects: () => [
       {
         id: "p2",

@@ -185,6 +185,61 @@ test("replyFileReferences extracts links and inline paths while skipping code fe
   ]);
 });
 
+test("linked PR tabs resume by set, distinguish equal-sized selections and leave workspace reviews intact", () => {
+  const target = { taskId: "t1", directoryId: "d1" };
+  const api = "https://github.com/team/api/pull/1";
+  const web = "https://github.com/team/web/pull/1";
+  const docs = "https://gitlab.com/team/docs/-/merge_requests/1";
+  const local = upsertChangesTab([], { target, guided: true });
+  const one = upsertChangesTab(local.tabs, {
+    target,
+    pullRequests: [api, web],
+  });
+  const review = expectPresent(one.tabs[1]);
+  expect(review.kind === "changes" && review.review?.().phase).toBe("pending");
+  const two = upsertChangesTab(one.tabs, {
+    target,
+    pullRequests: [api, docs],
+  });
+  const resumed = upsertChangesTab(two.tabs, {
+    target,
+    pullRequests: [web, api],
+  });
+  expect(resumed.activeId).toBe(one.activeId);
+  expect(resumed.tabs).toHaveLength(3);
+  expect(resumed.tabs[0]).toBe(local.tabs[0]);
+  expect(resumed.tabs[1]).toBe(one.tabs[1]);
+  const titles = resumed.tabs.map((tab) =>
+    tab.kind === "changes" ? changesTabLabel(tab, resumed.tabs) : "",
+  );
+  expect(titles[1]).toContain("team/web#1");
+  expect(titles[2]).toContain("team/docs!1");
+});
+
+test("discovering a checkout path updates only local comparisons", () => {
+  const controller = createCenterTabsController(
+    {
+      call: async (): Promise<never> => {
+        throw new Error("Unexpected host call");
+      },
+    },
+    "task:checkout",
+  );
+  const target = { taskId: "checkout" };
+  controller.openChanges({
+    target,
+    pullRequests: ["https://github.com/team/api/pull/12"],
+  });
+  controller.openChanges({ target });
+  const linked = expectPresent(controller.tabs()[0]);
+  controller.rememberRootPath(target, "/repo");
+  expect(controller.tabs()[0]).toBe(linked);
+  const local = expectPresent(controller.tabs()[1]);
+  expect(
+    local.kind === "changes" && !local.pullRequests && local.rootPath,
+  ).toBe("/repo");
+});
+
 test("upsertChangesTab deduplicates per (target, working/committed), disambiguates repo labels, and refreshes", () => {
   const web = { taskId: "t1", directoryId: "d1" };
   const api = { taskId: "t1", directoryId: "d2" };
@@ -206,7 +261,11 @@ test("upsertChangesTab deduplicates per (target, working/committed), disambiguat
   expect(workingAgain.tabs).toHaveLength(1);
   expect(workingAgain.existed).toBe(true);
   const reopened = expectPresent(workingAgain.tabs[0]);
-  expect(reopened.kind === "changes" && reopened.refreshSeq).toBe(2);
+  expect(
+    reopened.kind === "changes" &&
+      !reopened.pullRequests &&
+      reopened.refreshSeq,
+  ).toBe(2);
 
   // Committed comparison for the same target opens a separate tab.
   const committed = upsertChangesTab(workingAgain.tabs, {
@@ -228,12 +287,16 @@ test("upsertChangesTab deduplicates per (target, working/committed), disambiguat
   expect(committedUpdated.tabs).toHaveLength(2);
   expect(committedUpdated.existed).toBe(true);
   const committedTab = expectPresent(committedUpdated.tabs[1]);
-  expect(committedTab.kind === "changes" && committedTab.baseline).toBe(
-    "origin/dev",
-  );
-  expect(committedTab.kind === "changes" && committedTab.committed).toBe(
-    "snap-2",
-  );
+  expect(
+    committedTab.kind === "changes" &&
+      !committedTab.pullRequests &&
+      committedTab.baseline,
+  ).toBe("origin/dev");
+  expect(
+    committedTab.kind === "changes" &&
+      !committedTab.pullRequests &&
+      committedTab.committed,
+  ).toBe("snap-2");
 
   // A second repo's uncommitted tab disambiguates both labels by repoLabel.
   const otherRepo = upsertChangesTab(committedUpdated.tabs, {

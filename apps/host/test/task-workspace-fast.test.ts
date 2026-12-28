@@ -65,14 +65,12 @@ describe("SSH single-RTT workspace operations and legacy fallback", () => {
           directories: [{ id: "d1", machineId: "ssh-1", path: work }],
         },
       ],
-      tasks: () => [
-        {
-          id: "t1",
-          projectId: "p1",
-          workspaceMode: "worktree",
-          workspaces: [{ directoryId: "d1", path: work }],
-        },
-      ],
+      task: () => ({
+        id: "t1",
+        projectId: "p1",
+        workspaceMode: "worktree",
+        workspaces: [{ directoryId: "d1", path: work }],
+      }),
     });
   }
 
@@ -295,14 +293,12 @@ describe("pull request cache and daemon compatibility", () => {
           directories: [{ id: "d1", machineId: "ssh-1", path: work }],
         },
       ],
-      tasks: () => [
-        {
-          id: "t1",
-          projectId: "p1",
-          workspaceMode: "worktree",
-          workspaces: [{ directoryId: "d1", path: work }],
-        },
-      ],
+      task: () => ({
+        id: "t1",
+        projectId: "p1",
+        workspaceMode: "worktree",
+        workspaces: [{ directoryId: "d1", path: work }],
+      }),
     });
 
     // Two concurrent calls coalesce into one backend lookup.
@@ -352,14 +348,12 @@ describe("pull request cache and daemon compatibility", () => {
           directories: [{ id: "d1", machineId: "ssh-1", path: work }],
         },
       ],
-      tasks: () => [
-        {
-          id: "t1",
-          projectId: "p1",
-          workspaceMode: "worktree",
-          workspaces: [{ directoryId: "d1", path: work }],
-        },
-      ],
+      task: () => ({
+        id: "t1",
+        projectId: "p1",
+        workspaceMode: "worktree",
+        workspaces: [{ directoryId: "d1", path: work }],
+      }),
     });
     expect(await legacyPanel.pullRequest("t1", "d1")).toEqual({
       pullRequest: null,
@@ -388,14 +382,12 @@ describe("pull request cache and daemon compatibility", () => {
           directories: [{ id: "d1", machineId: "ssh-1", path: work }],
         },
       ],
-      tasks: () => [
-        {
-          id: "t1",
-          projectId: "p1",
-          workspaceMode: "worktree",
-          workspaces: [{ directoryId: "d1", path: work }],
-        },
-      ],
+      task: () => ({
+        id: "t1",
+        projectId: "p1",
+        workspaceMode: "worktree",
+        workspaces: [{ directoryId: "d1", path: work }],
+      }),
     });
     expect(await failingPanel.pullRequest("t1", "d1")).toEqual({
       pullRequest: null,

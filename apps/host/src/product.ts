@@ -960,6 +960,7 @@ function assembleProduct(
       status: readOnlyWs.status,
       diff: readOnlyWs.diff,
       diffBatch: readOnlyWs.diffBatch,
+      pullRequestDiff: readOnlyWs.pullRequestDiff,
       file: readOnlyWs.file,
     }),
     reviewSession: createPluginReviewSessionService({

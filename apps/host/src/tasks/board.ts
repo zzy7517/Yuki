@@ -23,6 +23,7 @@ import {
   type TaskDependencyView,
   type BoardTaskView,
   deriveTaskNextAction,
+  MAX_TASK_PULL_REQUESTS,
   type TaskArchivedFilter,
   type BoardTaskDetail,
   type TaskActivityView,
@@ -1292,10 +1293,10 @@ export class TaskBoard {
     }
     const changed = this.#deps.store.transaction(() => {
       const current = remove ? [] : this.#deps.tasks.pullRequestLinks(id);
-      if (current.length >= 32 && !current.includes(url)) {
+      if (current.length >= MAX_TASK_PULL_REQUESTS && !current.includes(url)) {
         throw new Refusal(
           "limit_reached",
-          "A task can link up to 32 pull requests.",
+          `A task can link up to ${String(MAX_TASK_PULL_REQUESTS)} pull requests.`,
         );
       }
       return this.#deps.tasks.setPullRequestLink(id, url, remove);

@@ -4,6 +4,7 @@ import { validWorkspacePath } from "@yuki/reposcan/workspace-file";
 import { Refusal } from "@yuki/host-core/wire";
 import {
   type WorkspaceOpError,
+  type WorkspacePullRequestDiffReply,
   canonicalReviewUrl,
   diffBatchKey,
 } from "@yuki/reposcan/workspace-ops";
@@ -230,6 +231,31 @@ export class TaskWorkspace {
       }
     };
     return this.#rememberPr(cacheKey, lookup()).result;
+  }
+
+  /** Use the checkout only to choose the machine and CLI environment, never as the diff source. */
+  async pullRequestDiff(
+    taskId: string,
+    url: string,
+    directoryId?: string,
+  ): Promise<WorkspacePullRequestDiffReply> {
+    const where = await this.#bindings.resolve(taskId, directoryId, {
+      probe: false,
+    });
+    if (!where.machine.workspacePullRequestDiff) {
+      return { error: "unsupported" };
+    }
+    const reply = await where.machine.workspacePullRequestDiff({
+      root: where.path,
+      url,
+    });
+    if ("error" in reply) {
+      return reply;
+    }
+    if (reply.url !== url || !Array.isArray(reply.diffs)) {
+      return { error: "unavailable" };
+    }
+    return reply;
   }
 
   /** The open checks panel needs a fresh read and distinguishes failure from a missing PR. */
@@ -730,10 +756,7 @@ export class TaskWorkspace {
     words: string,
   ): Promise<{ commit: string }> {
     const commit = await commitAll(where, words);
-    if (
-      this.#deps.tasks().find((one) => one.id === taskId)?.workspaceMode ===
-      "worktree"
-    ) {
+    if (this.#deps.task(taskId)?.workspaceMode === "worktree") {
       await where.machine.checkpoint?.(where.path).catch((error) => {
         // A failed checkpoint cannot undo a Git commit or justify committing it twice.
         this.#warn(

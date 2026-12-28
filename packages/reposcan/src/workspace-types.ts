@@ -1,4 +1,6 @@
 import {
+  type LinkedPullRequestDiff,
+  type PullRequestDiffError,
   type WorkspaceChangeKind,
   type WorkspaceDiffView,
   type TaskWorkspacePullRequestResult,
@@ -84,6 +86,13 @@ export interface WorkspacePullRequestRequest {
 }
 
 export type WorkspacePullRequestReply = TaskWorkspacePullRequestResult;
+export interface WorkspacePullRequestDiffRequest {
+  readonly root: string;
+  readonly url: string;
+}
+export type WorkspacePullRequestDiffReply =
+  | LinkedPullRequestDiff
+  | { error: PullRequestDiffError };
 export type WorkspacePullRequestDetailsRequest = Omit<
   WorkspacePullRequestRequest,
   "linkedUrl"

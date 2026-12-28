@@ -105,7 +105,7 @@ export interface TaskWorkspaceDeps {
   settings?: Pick<Settings, "get" | "set">;
   chat?: (id: string) => Chat | undefined;
   machineForAgent?: (id: string) => string | undefined;
-  tasks: () => TaskWithWorkspaces[];
+  task: (id: string) => TaskWithWorkspaces | undefined;
   resolveWorkspaceTaskId?: (taskId: string) => {
     taskId: string;
     readOnly: boolean;
@@ -194,7 +194,7 @@ export class WorkspaceBindings {
       let explicitBase = false;
       if (typeof owner === "string") {
         const resolvedId = shared?.taskId ?? owner;
-        const task = this.#deps.tasks().find((one) => one.id === resolvedId);
+        const task = this.#deps.task(resolvedId);
         if (!task) {
           throw new Refusal("no_task", "No such task");
         }

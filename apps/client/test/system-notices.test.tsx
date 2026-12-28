@@ -18,6 +18,8 @@ const english = [
   "This message has used its 5 wake-ups; later @mentions stay in the conversation and wake nobody until you write again.",
   "Created by Captain",
   "Routine “Weekly digest” sent a report: Five launches",
+  "Requested · Create PR · team/api · yuki/add-login → main",
+  "Auto-delivery · Report CI success · team/api#42 · yuki/add-login",
 ];
 
 const chinese = [
@@ -28,6 +30,8 @@ const chinese = [
   "这条消息已经用完 5 次唤醒；之后的 @ 只记入对话，等你再发言才会唤醒。",
   "由 Captain 创建",
   "定时任务「Weekly digest」发来汇报：Five launches",
+  "已请求创建 PR · team/api · yuki/add-login → main",
+  "自动交付 · 汇报 CI 通过 · team/api#42 · yuki/add-login",
 ];
 
 const unknown = "The launch checklist was archived by the host.";

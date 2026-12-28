@@ -84,6 +84,7 @@ function gitPath(value: string): string {
 export function readDiffOutput(
   path: string,
   out: string,
+  format: "git" | "patch" = "git",
 ): WorkspaceDiffView | undefined {
   const hunks: WorkspaceDiffHunk[] = [];
   let plus = 0;
@@ -93,7 +94,7 @@ export function readDiffOutput(
   let from: string | null = null;
   let gone = false;
   let fresh = false;
-  let seen = false;
+  let seen = format === "patch";
   let shown = 0;
   let hunk: WorkspaceDiffHunk | undefined = undefined;
   for (const line of out.split("\n")) {

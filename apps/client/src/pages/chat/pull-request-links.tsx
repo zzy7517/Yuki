@@ -28,7 +28,7 @@ import { openReview } from "./workspace-checks-header";
 import { workspaceIdentity } from "./workspace-state";
 import { codeOf, pullRequestState, workspaceProblem } from "./workspace-policy";
 
-interface Props {
+export interface ComposerPullRequestProps {
   target: WorkspaceTarget | undefined;
   links: string[] | undefined;
   current: WorkspacePullRequestView | null;
@@ -37,7 +37,9 @@ interface Props {
   checks?: (() => void) | undefined;
 }
 
-export function ComposerPullRequests(props: Props): JSX.Element {
+export function ComposerPullRequests(
+  props: ComposerPullRequestProps,
+): JSX.Element {
   const host = useHost();
   const c = colors();
   const open = props.editor?.open ?? signal(false);
@@ -122,7 +124,7 @@ export function ComposerPullRequests(props: Props): JSX.Element {
 }
 
 function Rows(
-  props: Props & { writable: boolean; extra: string[] },
+  props: ComposerPullRequestProps & { writable: boolean; extra: string[] },
 ): JSX.Element {
   const host = useHost();
   const input = props.editor?.input ?? signal("");

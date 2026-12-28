@@ -205,6 +205,56 @@ export const taskWorkspaceMessages = {
   workspaceReviewChanges: ["Review changes", "审阅改动"],
   workspaceReviewShort: ["Review", "审阅"],
   workspaceReviewContinue: ["Continue review", "继续审阅"],
+  reviewLocal: ["Review current workspace", "审阅当前工作区"],
+  reviewPrAll: ["Select all", "全选"],
+  reviewPrClear: ["Deselect all", "取消全选"],
+  reviewPrStart: [
+    "Review selected PRs ({{count}})",
+    "审阅所选 PR（{{count}}）",
+  ],
+  reviewPrHint: [
+    "Select one or more PRs for a single read-only review.",
+    "可单选或多选。所选 PR 会一起审阅，只读查看。",
+  ],
+  reviewPrCount: ["{{count}} PRs", "{{count}} 个 PR"],
+  reviewPrReadOnly: ["Read only", "只读"],
+  reviewPrLoading: ["Loading PR changes…", "正在读取 PR 改动…"],
+  reviewPrStale: [
+    "{{reason}} Showing the previous version.",
+    "{{reason}} 仍显示上次读取的版本。",
+  ],
+  reviewPrEmptyHint: [
+    "Refresh after new commits or select another PR.",
+    "有新提交后刷新，或选择其他 PR。",
+  ],
+  reviewPrUnavailable: [
+    "Couldn’t read {{pr}}. Check access on the workspace machine.",
+    "无法读取 {{pr}}，请检查工作区所在机器的访问权限。",
+  ],
+  reviewPrUnsupported: [
+    "Can’t read {{pr}}. Check the provider and remote program version.",
+    "无法读取 {{pr}}，请检查托管平台和远端程序版本。",
+  ],
+  reviewPrChanged: [
+    "{{pr}} changed while loading. Retry to get the latest version.",
+    "读取期间 {{pr}} 有更新，请重试。",
+  ],
+  reviewPrUnlinked: [
+    "{{pr}} is no longer linked to this task.",
+    "{{pr}} 已与当前任务解除关联。",
+  ],
+  reviewPrTooLarge: [
+    "Changes exceed the size limit at {{pr}}. Select fewer PRs.",
+    "读到 {{pr}} 时改动超出大小限制，请减少选择的 PR。",
+  ],
+  reviewPrFailed: [
+    "Couldn’t read the selected PRs.",
+    "无法读取所选 PR 的改动。",
+  ],
+  reviewPrEmpty: [
+    "No file changes in the selected PRs",
+    "所选 PR 没有文件改动",
+  ],
   workspaceReviewRunning: ["Reviewing changes…", "正在审阅改动…"],
   workspaceReviewGuide: ["Guide", "导览"],
   workspaceReviewRead: ["{{read}}/{{total}} read", "已读 {{read}}/{{total}}"],
@@ -233,6 +283,8 @@ export const taskWorkspaceMessages = {
   deliveryPush: ["Push commits", "推送提交"],
   deliveryFix: ["Fix CI and push", "修复 CI 并推送"],
   deliveryResolve: ["Resolve conflicts and push", "解决冲突并推送"],
+  deliveryMergePr: ["Merge PR", "合并 PR"],
+  deliveryNotify: ["Report CI success", "汇报 CI 通过"],
   deliverySetup: ["Auto-delivery…", "自动交付…"],
   deliveryPause: ["Pause delivery", "暂停交付"],
   deliveryPauseScope: [

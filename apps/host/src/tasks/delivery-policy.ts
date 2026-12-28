@@ -1,5 +1,6 @@
 import type { Grant } from "./delivery";
 import type {
+  MessageView,
   WorkspaceDeliveryAction as Action,
   WorkspaceDeliveryEvidence,
   WorkspaceDeliveryView as View,
@@ -151,6 +152,32 @@ export const runningPhase = {
   merge: "merging",
   notify: "notifying",
 } as const satisfies Record<Step, NonNullable<View["phase"]>>;
+
+/** A receipt for task chat. Never persist the executor's prompt or local checkout path here. */
+export function deliveryNotice(
+  grant: Grant,
+  obs: Observation,
+  step: Step,
+): Pick<MessageView, "text" | "data"> {
+  const automatic = grant.action === "start";
+  const dirty = obs.worktree !== "clean";
+  const repo = obs.pr ? `${obs.repo}#${String(obs.pr.number)}` : obs.repo;
+  const base = step === "create" || step === "draft" ? ` → ${obs.base}` : "";
+  const target = `${repo} · ${obs.branch}${base}`;
+  const action = {
+    create: "Create PR",
+    draft: "Create draft PR",
+    push: dirty ? "Commit and push" : "Push commits",
+    fix: "Fix CI and push",
+    resolve: "Resolve conflicts and push",
+    merge: "Merge PR",
+    notify: "Report CI success",
+  }[step];
+  return {
+    text: `${automatic ? "Auto-delivery" : "Requested"} · ${action} · ${target}`,
+    data: { event: "pr_delivery", step, target, automatic, dirty },
+  };
+}
 
 export function deliveryPrompt(
   grant: Grant,

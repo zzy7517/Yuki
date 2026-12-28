@@ -17,6 +17,7 @@ import type {
 } from "@yuki/client-contracts";
 import type { OpMeta } from "@yuki/host-core/pipe/types";
 import type { Args } from "@yuki/host-core/wire";
+import type { WorkspacePullRequestDiffReply } from "@yuki/reposcan/workspace-ops";
 
 export type { HostPluginCapability };
 
@@ -154,6 +155,11 @@ export interface PluginWorkspaceSnapshot {
 
 /** Controlled read-only workspace and board access exposed to `workspace:read` plugins. */
 export interface PluginWorkspaceService {
+  readPullRequestDiff(
+    taskId: string,
+    url: string,
+    directoryId?: string,
+  ): Promise<WorkspacePullRequestDiffReply>;
   readSnapshot(input: {
     taskId: string;
     directoryId?: string;

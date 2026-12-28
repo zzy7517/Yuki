@@ -7,8 +7,7 @@ import { type JSX, View } from "nsh";
 import { row, space } from "../../ui";
 import { TaskStatusActions, type TaskStatusProps } from "./task-status-actions";
 import { useHost } from "../../services/host";
-import { ComposerGitBar } from "../chat/composer-git-bar";
-import { ComposerPullRequests } from "../chat/pull-request-links";
+import { ComposerGitBar, PullRequestBar } from "../chat/composer-git-bar";
 import type { ComposerWorkspace } from "../chat/workspace-links";
 import { BugReviewBadge } from "./bug-review";
 import { chatGutter } from "./reading-column";
@@ -19,6 +18,7 @@ export function TaskComposerToolbar(
     pr: WorkspacePullRequestView | null;
     target: WorkspaceTarget | undefined;
     workspace: ComposerWorkspace | undefined;
+    center: ComposerWorkspace["center"];
     readOnly: boolean;
     onOpenTask: (taskId: string) => void;
   },
@@ -40,7 +40,7 @@ export function TaskComposerToolbar(
       when={
         canChange() ||
         props.workspace?.target() !== undefined ||
-        (host.can("tasks.linkPullRequest") && (links()?.length ?? 0) > 0) ||
+        (links()?.length ?? 0) > 0 ||
         props.pr !== null ||
         review() !== undefined
       }
@@ -75,11 +75,13 @@ export function TaskComposerToolbar(
         </If>
         <If when={!props.workspace?.target()}>
           {statusActions()}
-          <ComposerPullRequests
+          <PullRequestBar
             current={props.pr}
             links={links()}
             target={props.target}
+            center={props.readOnly ? props.center : undefined}
             phone={phone()}
+            narrow={props.narrow}
           />
         </If>
         <BugReviewBadge

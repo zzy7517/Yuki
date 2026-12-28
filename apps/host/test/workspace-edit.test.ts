@@ -80,14 +80,12 @@ function panel(
       members,
       ...(taskId !== undefined && taskId !== "" ? { taskId } : {}),
     }),
-    tasks: () => [
-      {
-        id: "task",
-        projectId: "project",
-        workspaceMode: "worktree",
-        workspaces: [{ directoryId: "project", path: path("worktree") }],
-      },
-    ],
+    task: () => ({
+      id: "task",
+      projectId: "project",
+      workspaceMode: "worktree",
+      workspaces: [{ directoryId: "project", path: path("worktree") }],
+    }),
   });
 }
 
@@ -293,14 +291,12 @@ it("routes a remote task's tree, read, save and stale version through the SSH ma
         },
       },
     ],
-    tasks: () => [
-      {
-        id: "task",
-        projectId: "project",
-        workspaceMode: "worktree",
-        workspaces: [{ directoryId: "project", path: path("worktree") }],
-      },
-    ],
+    task: () => ({
+      id: "task",
+      projectId: "project",
+      workspaceMode: "worktree",
+      workspaces: [{ directoryId: "project", path: path("worktree") }],
+    }),
   });
   expect((await api.tree("task")).files).toEqual([file]);
   const { edit } = await api.file("task", file);

@@ -84,6 +84,10 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 [主机装配](../../apps/host/src/product.ts)统一持有操作和状态的注销函数。[协作](../../apps/host/src/collab/wire.ts)和 [LayerFS](../../apps/host/src/layerfs-ops.ts)分别注册各自的操作并返回清理函数。[项目 Git 操作](../../apps/host/src/project-git-ops.ts)每注册成功一项就交给主机登记。后续注册发生冲突时，主机按相反顺序撤销本次注册，保留原有操作。[生命周期测试](../../apps/host/test/product-dispose.test.ts)覆盖注册冲突和正常释放，确认连接仍打开时已释放的操作不可调用。
 
+[审阅范围选择器](../../apps/client/src/pages/chat/workspace-review-picker.tsx)需要当前任务已有保存的链接、独立代码审查动作可用，且主机同时声明 `codeReview.pullRequests` 和 `codeReview.reviewPullRequests`。缺少任一条件时沿用当前工作区的能力判断。已完成任务仍可审阅已有链接，修改关联需要单独的 `tasks.linkPullRequest`。选择和取消都不读取远端差异。[工作区加载器](../../apps/client/src/pages/chat/workspace-change-loader.ts)负责本地差异队列、缓存和自动刷新。[关联 PR](../../apps/client/src/pages/chat/workspace-pr-review.ts)只读，首次显示快照后等待同版本的导览。显式刷新时等新报告校验通过再换版本，失败可重试。[解除关联](../../postmortem/117-linked-review-refresh-progress.md)会关闭包含该链接的标签页。关闭标签页或切换主机后丢弃迟到的回执。见[桌面和手机测试](../../apps/client/test/composer-git.test.tsx)。
+
+任务聊天直接显示主机推送的 [PR 交付请求](tasks.md#任务-pr-交付)。[系统消息解析](../../packages/client-contracts/src/system-notice.ts)区分手动请求和自动步骤，[聊天面板](../../apps/client/src/pages/chat/system-notice.tsx)沿用交付按钮的名称。无法识别的事件沿用主机提供的简短文字。客户端不自行追加消息，见[显示测试](../../apps/client/test/system-notices.test.tsx)。
+
 ## 自动建议下一句
 
 [设置 → 聊天](../../apps/client/src/pages/settings/chats.tsx)在主机同时声明 `conversations.setReplySuggestions` 和 `conversations.suggestReply` 时显示开关。每台主机独立保存，默认关闭。只有 `conversations.replySuggestions` 为真且仍有请求能力时才启用。

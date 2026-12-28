@@ -35,6 +35,7 @@ const PROJECT_CONVENTION_DOCS = [
 const MAX_DOC_CHARS = 12_000;
 
 export interface PluginWorkspaceServiceDeps {
+  pullRequestDiff: PluginWorkspaceService["readPullRequestDiff"];
   conversations: Pick<Conversations, "get">;
   listTasks: () => BoardTaskView[];
   getTask: (taskId: string) => BoardTaskDetail | undefined;
@@ -84,6 +85,7 @@ export function createPluginWorkspaceService(
   deps: PluginWorkspaceServiceDeps,
 ): PluginWorkspaceService {
   return {
+    readPullRequestDiff: deps.pullRequestDiff,
     resolveTaskId(input): string | undefined {
       if (
         input.taskId !== undefined &&

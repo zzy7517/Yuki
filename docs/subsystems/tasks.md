@@ -107,6 +107,10 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 用户在[输入框上方](../workspace/README.md#在一个任务里保留多个-pr)管理关联。只有当前执行者能调用 [`link_pull_request`](../../apps/host/src/tasks/tools.ts) 添加链接。该轮停止、汇报完成或等待用户答复后，主机拒绝写入。创建普通或草稿 PR 的指令会提醒执行者在新建成功后调用，关联失败时报告原链接。分支查询本身不写入任务。添加和移除都不会切换检查目标、启动运行或改变交付授权。验证见[任务持久化](../../apps/host/test/tasks.test.ts)、[执行者工具](../../apps/host/test/task-runs.test.ts)和[交付隔离](../../apps/host/test/delivery-run.test.ts)。
 
+[联合审阅](../../apps/host/src/plugins/code-review/pull-requests.ts)只接受当前任务保存的 1 至 32 条不同链接。`codeReview.pullRequests` 在读取前核对整组链接，按所选目录找到执行机，每批并发读取最多三份差异。每次读取前后按[任务编号和链接](../../apps/host/src/tasks/store.ts)查询是否仍有关联，整组读取开始和结束时才装配任务详情。[客户端](../../apps/client/src/pages/chat/workspace-pr-review.ts)按批数计算读取时限，拿到快照后另行计算审查时限。主机再次核对关联后，按任务、目录、链接、两端提交和实际差异生成快照标识。`codeReview.reviewPullRequests` 只接受同一任务和目录下的近期快照，审查前和写入前都检查链接。快照过期或被淘汰时返回 `stale_comparison`，确认解除关联时返回 `pr_unlinked`。
+
+同一快照的并发请求共用一次独立审查。仓库和编号进入文件路径，让同名文件的建议各自落在对应的差异上。提示词为每份 PR 保留篇幅，较短的 PR 把剩余空间让给较长的 PR。改名文件同时提供新旧路径。只有输入完整、模型返回的建议全部有效且每份文件都有导览才复用报告。缺失[导览](../../postmortem/111-incomplete-linked-review-cache.md)或[建议](../../postmortem/116-linked-review-missing-findings.md)时保留有效内容，刷新可重试。`linked-pr:` 标识的[报告](../../apps/host/src/plugins/code-review/store.ts)不参与工作区最新报告查询，任务横幅和本地修复入口仍指向本地差异。见[联审与隔离测试](../../apps/host/test/linked-pr-review.test.ts)。
+
 ## 任务 PR 交付
 
 [主机](../../apps/host/src/tasks/delivery.ts)按任务和目录保存一次确认的范围、最近的执行轮次、下一步和尝试次数。[迁移 0081](../../apps/host/src/migrations/0081-workspace-delivery.sql)给现有工作树增加可空的 `delivery` 字段。任务离开进行中或审核中、归档或改派时在同一事务内暂停。更换路径或分支会清除旧授权。读状态不会排队。确认时和执行者接收前，[重新核对](../../apps/host/src/tasks/delivery-observation.ts)机器、路径、执行者、仓库、远端、分支、提交、PR 和本地内容。重复点击只能接受一次。多目录必须指定目标，切换任务执行者或检出后需要重新确认。
@@ -114,6 +118,8 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 [运行队列](../../apps/host/src/tasks/runner.ts)入队前核对执行机和上一轮的编号，在同一事务中写入进度和执行轮次。仅在已有执行会话的任务工作树上运行，沿用空闲、依赖、待答问题和评审互斥检查。每次只向当前执行者发送一个动作，来源为 `pr-delivery`。[对话](../../apps/host/src/tasks/conversation.ts)单独保留用户排队的消息。交付轮次拒绝插话、普通消息重试和中断自动续跑。暂停立即撤销后续授权。已经送出的动作需要在对话里停止，无法撤回已完成的远端操作。
 
 [跟进规则](../../apps/host/src/tasks/delivery-policy.ts)以执行机和 GitHub 回执为准。首次确认时直接判断下一步，此后复用[任务维护](../../apps/host/src/tasks/maintenance.ts)每 30 秒的时钟，只查询仍在跟进的工作树，重启后继续检查。执行中等该轮结束，读取失败稍后再查。新用户轮次、源提交意外变化、工作区变脏、目标变更、运行失败或修复没有产生新提交时暂停。自动修复优先处理冲突，再看 CI，每类最多三次。等待 CI 时不启动模型。完整检查明确成功后，主机沿用当前执行队列通知执行者，同一轮授权中同一个源提交只通知一次。若此时可按授权处理冲突或合并，主机在同一条指令里附上检查结果。仅收到通过通知时，执行者只在任务对话里汇报。合并要求显式授权、GitHub 明确批准、完整成功的检查和可合并状态，排除合并队列与已安排的自动合并。执行者必须重查条件并锁定源提交，合并请求只发一次。
+
+每次交付入队时，主机在保存授权和运行的同一事务里写入一条 `pr_delivery` 系统消息。它只包含[操作和目标](../../apps/host/src/tasks/delivery-policy.ts)，不包含检出路径、授权令牌或给执行者的完整指令。[任务聊天](../../apps/host/src/tasks/chats.ts)按运行编号关联回复和中断结果。交付不消费用户排队的消息，[恢复失败或中断的轮次](../../postmortem/115-delivery-recovery-queued-message.md)时也不会把后续消息记为本轮输入。重复提交、拒绝请求和等待检查都不会增加消息。见[复盘 114](../../postmortem/114-missing-pr-delivery-message.md)。
 
 验证见[交付状态与恢复](../../apps/host/test/task-delivery.test.ts)和[临时工作树上的执行轮次](../../apps/host/test/delivery-run.test.ts)。
 

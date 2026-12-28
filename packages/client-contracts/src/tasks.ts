@@ -642,6 +642,8 @@ export interface TaskBugReviewTargetView {
   review: TaskBugReviewView;
 }
 
+export const MAX_TASK_PULL_REQUESTS = 32;
+
 /** A task with what only its own page needs. */
 export interface BoardTaskDetail extends BoardTaskView {
   /** Explicit task links in insertion order, independent of checkout and delivery. */
