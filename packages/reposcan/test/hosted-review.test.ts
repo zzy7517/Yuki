@@ -1,12 +1,100 @@
 import { expect, it } from "vitest";
 import { reviewRepo } from "../src/hosted-review";
-import { workspacePullRequest } from "../src/workspace-ops";
+import { canonicalReviewUrl, workspacePullRequest } from "../src/workspace-ops";
 
 const input = {
   root: "/checkout",
   branch: "topic",
   repo: "github.com/team/demo",
 };
+
+const linked = {
+  root: input.root,
+  scope: "s",
+  canonicalKey: input.repo,
+  linkedUrl: "https://github.com/other/app/pull/42",
+};
+const checkout = async (args: readonly string[]) => ({
+  ok: true,
+  stdout: args[0] === "branch" ? "main" : "git@github.com:team/demo.git",
+  said: "",
+});
+
+it("normalizes PR and nested MR URLs without accepting credentials or rewritten paths", () => {
+  expect(
+    canonicalReviewUrl("https://GitHub.com/Other/App/pull/42/?a=1#diff"),
+  ).toBe(linked.linkedUrl);
+  const mr = "https://git.example.org/a/team/app/-/merge_requests/5";
+  expect(canonicalReviewUrl(mr)).toBe(mr);
+  for (const url of [
+    "http://github.com/other/app/pull/42",
+    "https://user:secret@github.com/other/app/pull/42",
+    "https://github.com/a/../other/app/pull/42",
+    "https://github.com/other/app/pull/0",
+    "https://github.com/other/app/pull/9007199254740992",
+    "https://github.com/other/app/-/merge_requests/42",
+    "https://gitlab.com/other/app/pull/42",
+    `${linked.linkedUrl}/files`,
+  ]) {
+    expect(canonicalReviewUrl(url), url).toBeUndefined();
+  }
+});
+
+it("reads a linked PR by exact identity independently of the checkout branch", async () => {
+  const item = { number: 42, url: linked.linkedUrl, state: "CLOSED" };
+  const read = async (row: unknown) =>
+    workspacePullRequest(linked, {
+      git: checkout,
+      exec: async (cmd, args) => {
+        expect(cmd).toBe("gh");
+        expect(args.slice(0, 3)).toEqual(["pr", "view", "42"]);
+        expect(args.at(-1)).toBe("github.com/other/app");
+        return { ok: true, stdout: JSON.stringify(row) };
+      },
+    });
+  expect(await read({ ...item, isCrossRepository: true })).toEqual({
+    pullRequest: { ...item, state: "closed" },
+  });
+  expect(await read({ ...item, number: 43 })).toEqual({ pullRequest: null });
+  expect(
+    await read({ ...item, url: "https://github.com/team/demo/pull/42" }),
+  ).toEqual({ pullRequest: null });
+
+  const linkedUrl = "https://gitlab.com/sub/team/app/-/merge_requests/5";
+  const mr = { iid: 5, web_url: linkedUrl, state: "opened", draft: true };
+  const result = await workspacePullRequest(
+    { ...linked, linkedUrl },
+    {
+      git: checkout,
+      exec: async (cmd, args) => {
+        expect(cmd).toBe("glab");
+        expect(args.at(-1)).toBe("https://gitlab.com/sub/team/app");
+        return { ok: true, stdout: JSON.stringify(mr) };
+      },
+    },
+  );
+  expect(result.pullRequest).toEqual({
+    number: 5,
+    url: linkedUrl,
+    state: "draft",
+  });
+});
+
+it("skips linked lookups for untrusted hosts, mixed targets and mismatched checkouts", async () => {
+  for (const request of [
+    { ...linked, linkedUrl: "https://github.com.evil.org/x/y/pull/1" },
+    { ...linked, branch: "topic" },
+    { ...linked, canonicalKey: "github.com/other/project" },
+  ]) {
+    const result = await workspacePullRequest(request, {
+      git: checkout,
+      exec: async () => {
+        throw new Error("Unexpected provider call");
+      },
+    });
+    expect(result.pullRequest).toBeNull();
+  }
+});
 
 it("pins the target, drops credentials and refuses unsupported URLs", () => {
   expect(reviewRepo("git@github.com:team/demo.git")).toBe(input.repo);

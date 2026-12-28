@@ -5338,6 +5338,7 @@ describe("the host's tools", () => {
   });
 
   it("serve the executor the board's tools, and a chat's session the ones it dispatches with", async () => {
+    const url = "https://github.com/example/greet/pull/42";
     const said: { name: string; text: string; refused: boolean }[] = [];
     let listed: string[] = [];
     let chatListed: string[] = [];
@@ -5355,6 +5356,7 @@ describe("the host's tools", () => {
         await call("update_task", { status: "in_progress" });
         await call("update_task", { status: "done" });
         await call("update_task", { status: "in_review" });
+        await call("link_pull_request", { url: `${url}#issuecomment-7` });
         await call("comment_task", { body: "Half way." });
         await call("finish_task", {});
         await call("finish_task", {
@@ -5363,6 +5365,9 @@ describe("the host's tools", () => {
         });
         await call("finish_task", { summary: "Done." });
         await call("finish_task", { summary: "Again." });
+        await call("link_pull_request", {
+          url: "https://github.com/example/greet/pull/43",
+        });
         turn.say("Done.");
       },
       async (turn, tools) => {
@@ -5394,6 +5399,7 @@ describe("the host's tools", () => {
         "draft_task",
         "finish_task",
         "get_task",
+        "link_pull_request",
         "list_agents",
         "list_artifacts",
         "list_host_runtimes",
@@ -5429,6 +5435,7 @@ describe("the host's tools", () => {
           text: "use finish_task to move the task to review",
           refused: true,
         },
+        { name: "link_pull_request", text: `Linked ${url}`, refused: false },
         { name: "comment_task", text: "Commented on #1.", refused: false },
         {
           name: "finish_task",
@@ -5448,6 +5455,11 @@ describe("the host's tools", () => {
         {
           name: "finish_task",
           text: "this run has already finished the task",
+          refused: true,
+        },
+        {
+          name: "link_pull_request",
+          text: "Only the active executor can link a PR.",
           refused: true,
         },
       ]);
@@ -5479,6 +5491,7 @@ describe("the host's tools", () => {
       // The board has what the tools did: one run, and the task where the report put it.
       expect(runsOf(world, made.id)).toHaveLength(1);
       expect(await taskIs(world, made.id, "in_review")).toMatchObject({
+        pullRequestLinks: [url],
         runStatus: "completed",
       });
       expect(
@@ -7746,6 +7759,7 @@ describe("a run that was stopped", () => {
         ["finish_task", { summary: "Too late." }],
         ["comment_task", { body: "One more note." }],
         ["update_task", { title: "Renamed too late" }],
+        ["link_pull_request", { url: "https://github.com/acme/app/pull/42" }],
         [
           "draft_task",
           {
@@ -7823,6 +7837,11 @@ describe("a run that was stopped", () => {
           refused: true,
         },
         {
+          name: "link_pull_request",
+          text: "this run was stopped, so the PR was not linked",
+          refused: true,
+        },
+        {
           name: "draft_task",
           text: "this run was stopped, so the draft was not written",
           refused: true,
@@ -7852,6 +7871,7 @@ describe("a run that was stopped", () => {
         ),
       ).not.toContain(away.id);
       for (const one of [cancelled, away]) {
+        expect(heldTask(world, one.id)?.pullRequestLinks ?? []).toEqual([]);
         expect(
           logOf(world, one.id).filter((entry) => entry.kind === "comment"),
         ).toEqual([]);
@@ -10312,11 +10332,15 @@ describe("a task's question to the user", () => {
 
   it("leaves the question waiting while finish_task is refused, and takes it only once the report is in", async () => {
     let finish = { text: "", refused: false };
+    let link = { text: "", refused: false };
     const ada = model(async (turn, tools) => {
       const asked = await served(tools).call("ask_user", {
         question: "Which name should the file have?",
       });
       expect(asked.refused).toBe(false);
+      link = await served(tools).call("link_pull_request", {
+        url: "https://github.com/example/greet/pull/42",
+      });
       finish = await served(tools).call("finish_task", { summary: "   " });
       turn.say(finish.text);
     });
@@ -10329,6 +10353,8 @@ describe("a task's question to the user", () => {
       // The report was refused, so the task is not finished: the question is still what stands.
       expect(finish.refused).toBe(true);
       expect(finish.text).toMatch(/finish_task needs a summary/u);
+      expect(link.refused).toBe(true);
+      expect(heldTask(world, made.id)?.pullRequestLinks ?? []).toEqual([]);
       expect(questionsOf(world, made.id).map((one) => one.status)).toEqual([
         "pending",
       ]);

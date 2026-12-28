@@ -315,7 +315,7 @@ export interface WorkspacePullRequestView {
   title?: string;
 }
 
-/** `taskWorkspace.pullRequest`: optional PR status for the current branch (null when none/unavailable). */
+/** `taskWorkspace.pullRequest`: status for a branch or saved link (null when none/unavailable). */
 export interface TaskWorkspacePullRequestResult {
   pullRequest: WorkspacePullRequestView | null;
 }
@@ -525,7 +525,12 @@ export interface TaskWorkspaceArgs {
   requestDelivery: WorkspaceDeliveryRequest;
   status: WorkspaceTarget & { refreshRemote?: boolean };
   /** Non-blocking lookup of the PR/MR associated with the current branch (cached, degrades silently). */
-  pullRequest: WorkspaceTarget & { branch?: string; refresh?: boolean };
+  pullRequest: WorkspaceTarget & {
+    branch?: string;
+    /** A saved task link, mutually exclusive with branch discovery. */
+    linkedUrl?: string;
+    refresh?: boolean;
+  };
   pullRequestDetails: WorkspaceTarget & { branch: string };
   /** Omit branch to reset to the automatic baseline. */
   setComparison: WorkspaceTarget & { branch?: string };

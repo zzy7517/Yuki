@@ -79,10 +79,15 @@ export interface WorkspacePullRequestRequest {
   readonly root: string;
   readonly scope: string;
   readonly branch?: string | null;
+  /** An explicitly linked PR instead of a lookup by branch. */
+  readonly linkedUrl?: string;
 }
 
 export type WorkspacePullRequestReply = TaskWorkspacePullRequestResult;
-export type WorkspacePullRequestDetailsRequest = WorkspacePullRequestRequest & {
+export type WorkspacePullRequestDetailsRequest = Omit<
+  WorkspacePullRequestRequest,
+  "linkedUrl"
+> & {
   readonly branch: string;
   readonly delivery?: boolean;
 };

@@ -169,9 +169,13 @@ export function workspaceHandlers(
       );
     },
     "workspace.pullRequest": async ({ reply, params }) => {
+      const input = { ...params };
       reply(
         await services.workspacePullRequest({
-          ...pullRequestBinding({ ...params }),
+          ...pullRequestBinding(input),
+          ...(input.linkedUrl === undefined
+            ? {}
+            : { linkedUrl: text(input, "linkedUrl") }),
           ...(params.branch === undefined
             ? {}
             : {

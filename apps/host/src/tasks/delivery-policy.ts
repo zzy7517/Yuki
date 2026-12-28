@@ -204,6 +204,11 @@ export function deliveryPrompt(
         ]
       : []),
     instruction[step],
+    ...(step === "create" || step === "draft"
+      ? [
+          "After creating a new PR, call link_pull_request with its URL to keep it on this task. If linking fails, report the URL and do not recreate the PR.",
+        ]
+      : []),
     "Follow the repository's commit and co-author rules, including the commit body for squash merges. Verify the result.",
     ...(step === "merge"
       ? []

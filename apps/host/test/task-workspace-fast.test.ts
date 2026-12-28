@@ -326,6 +326,16 @@ describe("pull request cache and daemon compatibility", () => {
     });
     expect(calls).toBe(2);
 
+    // An old daemon may ignore linkedUrl. Never label another repository's #2591 with this badge.
+    const linkedUrl = "https://github.com/other/repo/pull/2591";
+    expect(await panel.pullRequest("t1", "d1", { linkedUrl })).toEqual({
+      pullRequest: null,
+    });
+    expect(
+      await panel.pullRequest("t1", "d1", { branch: "yuki/task-274" }),
+    ).toEqual(r1);
+    expect(calls).toBe(3);
+
     // Legacy daemon returning undefined or rejecting degrades silently to null.
     const legacyPanel = new TaskWorkspace({
       primaryId: "local",

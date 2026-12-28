@@ -351,6 +351,7 @@ function proposalTools() {
   const workerDeps: Parameters<typeof taskTools>[0] = {
     board: {
       ...base.board,
+      linkPullRequest: vi.fn(),
       update: vi.fn(),
       isPlan: () => false,
     },
