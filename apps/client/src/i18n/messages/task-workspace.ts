@@ -283,6 +283,8 @@ export const taskWorkspaceMessages = {
   deliveryPush: ["Push commits", "推送提交"],
   deliveryFix: ["Fix CI and push", "修复 CI 并推送"],
   deliveryResolve: ["Resolve conflicts and push", "解决冲突并推送"],
+  deliveryMergePr: ["Merge PR", "合并 PR"],
+  deliveryNotify: ["Report CI success", "汇报 CI 通过"],
   deliverySetup: ["Auto-delivery…", "自动交付…"],
   deliveryPause: ["Pause delivery", "暂停交付"],
   deliveryPauseScope: [

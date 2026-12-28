@@ -634,20 +634,14 @@ export class TaskRunner implements TaskRuns {
       task.machineId ??
       project?.machineId ??
       this.#deps.machine().id;
-    this.#queueContinuation(interrupted, machineId, plan.continuationId, () => {
-      this.#deps.engine.timeline.append({
-        id: plan.continuationId,
-        conversationId,
-        kind: "system",
-        author: "system",
-        text: plan.text,
-        rootMessageId: plan.continuationId,
-        data: {
-          event: INTERRUPTED_TURN_CONTINUATION_EVENT,
-          interruptedTurnId: plan.interruptedRunId,
-          taskId: task.id,
-        },
-      });
+    this.#queueContinuation(interrupted, machineId, plan.continuationId, {
+      conversationId,
+      text: plan.text,
+      data: {
+        event: INTERRUPTED_TURN_CONTINUATION_EVENT,
+        interruptedTurnId: plan.interruptedRunId,
+        taskId: task.id,
+      },
     });
   }
 
@@ -656,7 +650,8 @@ export class TaskRunner implements TaskRuns {
     previous: RunRecord,
     machineId: string,
     runId: string,
-    save: () => void,
+    notice: Pick<MessageView, "conversationId" | "text" | "data">,
+    save?: () => void,
   ): boolean {
     const { store, runs, engine, board } = this.#deps;
     const { taskId } = previous;
@@ -664,7 +659,14 @@ export class TaskRunner implements TaskRuns {
       if (runs.get(runId) || engine.timeline.get(runId)) {
         return false;
       }
-      save();
+      save?.();
+      engine.timeline.append({
+        ...notice,
+        id: runId,
+        rootMessageId: runId,
+        kind: "system",
+        author: "system",
+      });
       runs.create(
         taskId,
         machineId,
@@ -892,16 +894,29 @@ export class TaskRunner implements TaskRuns {
   queueDelivery(
     after: { taskId: string; machineId: string; runId: string },
     runId: string,
+    notice: Pick<MessageView, "text" | "data">,
     save: () => void,
   ): void {
     const previous = this.deliverySession(after.taskId);
+    const conversationId = this.#deps.engine.conversations.taskChatId(
+      after.taskId,
+    );
     if (
+      conversationId === undefined ||
       previous?.machineId !== after.machineId ||
       previous.id !== after.runId
     ) {
       throw new Refusal("task_busy", "Task is not ready for delivery");
     }
-    if (!this.#queueContinuation(previous, after.machineId, runId, save)) {
+    if (
+      !this.#queueContinuation(
+        previous,
+        after.machineId,
+        runId,
+        { ...notice, conversationId },
+        save,
+      )
+    ) {
       throw new Refusal("stale_delivery", "This delivery has already started.");
     }
   }

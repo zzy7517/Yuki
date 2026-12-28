@@ -1,5 +1,6 @@
 import {
   taskMessageMeta,
+  type HistoryResult,
   type TaskResults,
   type WorkspaceDeliveryView,
 } from "@yuki/client-contracts";
@@ -32,7 +33,7 @@ afterEach(() => {
 
 async function requestDelivery(
   onDelivery?: Turn,
-  action: "draft" | "start" = "draft",
+  action: "create" | "draft" | "push" | "start" = "draft",
 ) {
   vi.stubEnv("GIT_CONFIG_GLOBAL", devNull);
   vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
@@ -70,6 +71,9 @@ async function requestDelivery(
   );
   const branch = detail()?.workspace.branch;
   assert.isString(branch);
+  const conversationId = detail()?.executionConversationId;
+  assert.isDefined(conversationId);
+  await world.follow(`conversations.${conversationId}`);
   const green = action === "start";
   const headSha = "a".repeat(40);
   const evidence: WorkspacePullRequestDetailsReply = {
@@ -109,15 +113,13 @@ async function requestDelivery(
     target,
   );
   expect(view.actions).toContain(action);
-  const started = await world.call<WorkspaceDeliveryView>(
-    "taskWorkspace",
-    "requestDelivery",
-    {
+  const submit = async () =>
+    world.call<WorkspaceDeliveryView>("taskWorkspace", "requestDelivery", {
       ...target,
       action,
       token: view.token,
-    },
-  );
+    });
+  const started = await submit();
 
   await until(() => review.mock.calls.length >= 3, "the final preflight");
   const proceed = (result: WorkspacePullRequestDetailsReply = evidence) => {
@@ -130,8 +132,82 @@ async function requestDelivery(
       token: started.token,
     });
   };
-  return { world, taskId, detail, inputs, proceed, pause };
+  return {
+    world,
+    taskId,
+    detail,
+    inputs,
+    proceed,
+    pause,
+    submit,
+    conversationId,
+    source: chat.id,
+  };
 }
+
+it.each(["create", "draft", "push"] as const)(
+  "shows the Create PR request before the worker reply in task chat history (%s)",
+  async (action) => {
+    const { world, detail, inputs, proceed, source, submit, conversationId } =
+      await requestDelivery(undefined, action);
+    const history = async () => {
+      const { messages } = await world.call<HistoryResult>(
+        "conversations",
+        "history",
+        {
+          conversationId,
+        },
+      );
+      return messages;
+    };
+    // The last check is still waiting. The accepted request must already be visible.
+    const queued = await history();
+    const request = queued.at(-1);
+    assert.isDefined(request);
+    const branch = detail()?.workspace.branch;
+    expect(request).toMatchObject({
+      id: detail()?.runs[1]?.id,
+      author: "system",
+      kind: "system",
+      data: {
+        event: "pr_delivery",
+        step: action,
+        automatic: false,
+        dirty: true,
+        target: `example/repo · ${branch}${action === "push" ? "" : " → main"}`,
+      },
+    });
+    expect(request.text).toContain(action === "push" ? "push" : "PR");
+    await until(
+      () => world.timeline(conversationId).at(-1)?.id === request.id,
+      "the already open chat to show the request before the worker starts",
+    );
+    await refused(submit(), "stale_delivery");
+    expect(JSON.stringify(request)).not.toContain(world.dataDir);
+    expect(JSON.stringify(request)).not.toContain("Yuki PR delivery");
+    expect(
+      world.host.product.engine.timeline
+        .after(source, 0)
+        .some((row) => row.data.event === "pr_delivery"),
+    ).toBe(false);
+    proceed();
+    await until(
+      () => detail()?.runs[1]?.status === "completed",
+      "the PR reply",
+    );
+    expect(inputs).toHaveLength(2);
+    expect(inputs[1]).toContain("Yuki PR delivery");
+    const messages = await history();
+    expect(messages.filter((row) => row.data.event === "pr_delivery")).toEqual([
+      request,
+    ]);
+    expect(messages.at(-1)).toMatchObject({
+      text: "Ready.",
+      replyToId: request.id,
+    });
+    expect(messages.at(-2)?.id).toBe(request.id);
+  },
+);
 
 it("sends the CI result to the same agent through the task queue without a merge request", async () => {
   const { world, taskId, detail, inputs, proceed } = await requestDelivery(
@@ -152,6 +228,15 @@ it("sends the CI result to the same agent through the task queue without a merge
   );
   const runs = detail()?.runs;
   expect(runs?.[1]?.sessionId).toBe(runs?.[0]?.sessionId);
+  const notification = world.host.product.engine.timeline.get(
+    runs?.[1]?.id ?? "",
+  );
+  expect(notification?.data).toMatchObject({
+    event: "pr_delivery",
+    step: "notify",
+    automatic: true,
+    target: `example/repo#7 · ${detail()?.workspace.branch}`,
+  });
   expect(inputs[1]).toContain("CI passed");
   expect(inputs[1]).toContain("https://github.com/example/repo/pull/7");
   expect(inputs[1]).not.toContain(other);
@@ -232,6 +317,7 @@ it.each(["pause", "switch branches"])(
       .after(chatId, 0)
       .find((row) => taskMessageMeta(row.data).taskRunId === interrupted.id);
     assert.isDefined(stopped);
+    expect(stopped.replyToId).toBe(interrupted.id);
     expect(taskMessageMeta(stopped.data).inputIds).toEqual([]);
     expect(inputs).toHaveLength(2);
     expect(inputs[1]).toContain(text);
@@ -255,6 +341,7 @@ it("does not retry a failed PR request as an earlier user prompt", async () => {
     .at(-1);
   assert.isDefined(reply);
   expect(reply.status).toBe("failed");
+  expect(reply.replyToId).toBe(detail()?.runs[1]?.id);
   await refused(
     world.call("conversations", "retry", {
       conversationId,

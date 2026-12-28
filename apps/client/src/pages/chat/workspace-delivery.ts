@@ -1,5 +1,6 @@
 import type {
   WorkspaceDeliveryRequest,
+  WorkspaceDeliveryStep,
   WorkspaceDeliveryTarget,
   WorkspaceDeliveryView,
   WorkspaceStatusView,
@@ -17,7 +18,7 @@ const debounceMs = 150;
 const timeoutMs = 35_000;
 
 export function actionLabel(
-  { action }: DeliveryCommand,
+  { action }: { action: DeliveryCommand["action"] | WorkspaceDeliveryStep },
   dirty: boolean,
 ): string {
   const labels = {
@@ -28,6 +29,8 @@ export function actionLabel(
     pause: "deliveryPause",
     fix: "deliveryFix",
     resolve: "deliveryResolve",
+    merge: "deliveryMergePr",
+    notify: "deliveryNotify",
   } as const;
   return uiText(labels[action]);
 }

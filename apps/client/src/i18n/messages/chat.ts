@@ -716,6 +716,14 @@ export const chatMessages = {
     "Continued interrupted turn automatically",
     "已自动续跑被中断的回合",
   ],
+  systemDeliveryRequested: [
+    "Requested · {{action}} · {{target}}",
+    "已请求{{action}} · {{target}}",
+  ],
+  systemDeliveryAuto: [
+    "Auto-delivery · {{action}} · {{target}}",
+    "自动交付 · {{action}} · {{target}}",
+  ],
   systemWorkerQuestion: ["Task #{{number}} question", "任务 #{{number}} 请示"],
   systemWorkerQuestionGeneric: ["Worker question", "任务请示"],
   systemWorkerReport: ["Task #{{number}} report", "任务 #{{number}} 汇报"],

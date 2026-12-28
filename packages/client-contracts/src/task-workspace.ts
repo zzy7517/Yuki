@@ -382,6 +382,9 @@ export const deliveryCommands = [
   "fix",
   "resolve",
 ] as const;
+/** Each queued step has one request in the execution conversation. */
+export const deliverySteps = [...deliveryCommands, "merge", "notify"] as const;
+export type WorkspaceDeliveryStep = (typeof deliverySteps)[number];
 export const deliveryActions = [...deliveryCommands, "start", "pause"] as const;
 export type WorkspaceDeliveryAction = (typeof deliveryActions)[number];
 export const deliveryMergeMethods = ["squash", "merge", "rebase"] as const;

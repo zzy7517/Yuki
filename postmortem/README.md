@@ -164,3 +164,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 111  | 2026-12-28 | [联合审阅缺了导览仍复用旧报告](111-incomplete-linked-review-cache.md)                                                                | PR #436           |
 | 112  | 2026-12-28 | [勾选较多 PR 时客户端先于主机结束等待](112-linked-pr-read-timeout.md)                                                                | PR #436           |
 | 113  | 2026-12-28 | [切换主机后关联 PR 审阅无法重试](113-linked-review-host-switch.md)                                                                   | PR #436           |
+| 114  | 2026-12-28 | [点「创建 PR」后，聊天里只看到执行者的回复](114-missing-pr-delivery-message.md)                                                      | PR #436           |

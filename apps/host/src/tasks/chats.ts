@@ -34,6 +34,7 @@ import {
   isInterruptedTurnContinuationMessage,
 } from "../sessions/interrupted-turn-continuation";
 import { legacyHistory, taskRequest } from "./history";
+import { isDeliveryRun } from "./delivery-policy";
 import { executorOf, type TaskRecord, type TaskStore } from "./store";
 
 /** Workspace chat lists need task labels without loading each task and its runs. */
@@ -361,10 +362,21 @@ export class TaskChats {
 
   #request(
     conversationId: string,
+    runId: string,
     previous?: MessageRecord,
     inputIds: readonly string[] = [],
   ): MessageRecord | undefined {
     const timeline = this.engine.timeline;
+    // A delivery is its own request, never a replayable user input.
+    if (isDeliveryRun(runId)) {
+      const notice = timeline.get(runId);
+      if (
+        notice?.conversationId === conversationId &&
+        notice.data.event === "pr_delivery"
+      ) {
+        return notice;
+      }
+    }
     for (let i = inputIds.length - 1; i >= 0; i--) {
       const id = inputIds[i];
       if (id === undefined) {
@@ -418,7 +430,12 @@ export class TaskChats {
     options: { inputIds: readonly string[] },
   ): { reply: MessageRecord; seen: number } | undefined {
     const previous = this.#lastReply(conversationId, runId);
-    const trigger = this.#request(conversationId, previous, options.inputIds);
+    const trigger = this.#request(
+      conversationId,
+      runId,
+      previous,
+      options.inputIds,
+    );
     if (!trigger) {
       return;
     }
@@ -503,7 +520,7 @@ export class TaskChats {
           );
     const lastInputIds = last ? taskMessageMeta(last.data).inputIds : [];
     const inputIds = lastInputIds.length > 0 ? lastInputIds : pendingInputIds;
-    const request = this.#request(id, last, pendingInputIds);
+    const request = this.#request(id, event.runId, last, pendingInputIds);
     timeline.append({
       conversationId: id,
       replyToId: request?.id ?? null,

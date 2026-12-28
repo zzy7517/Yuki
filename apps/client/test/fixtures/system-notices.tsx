@@ -66,6 +66,20 @@ const rows: MessageView[] = [
   system("The launch checklist was archived by the host.", {
     event: "checklist_archived",
   }),
+  system("Delivery fallback", {
+    event: "pr_delivery",
+    step: "create",
+    target: "team/api · yuki/add-login → main",
+    automatic: false,
+    dirty: true,
+  }),
+  system("CI notification fallback", {
+    event: "pr_delivery",
+    step: "notify",
+    target: "team/api#42 · yuki/add-login",
+    automatic: true,
+    dirty: false,
+  }),
   system(
     'Captain proposed the group "Docs revamp". It is made when the user confirms it.',
     {

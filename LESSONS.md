@@ -29,3 +29,4 @@ Setsuna 的代码由 agent 写、审、合。每条教训是一条规则，然�
 - **同一行操作的有效期可能不同**（见过 1 天，2026-12-28，[110](postmortem/110-pr-picker-head-change.md)）。本地 HEAD 改变应撤销交付确认，任务关联的选择跟随工作区目标。
 - **完整审查要核对输入和输出**（见过 2 天，2026-12-27、2026-12-28，[069](postmortem/069-incomplete-review-cache.md)、[111](postmortem/111-incomplete-linked-review-cache.md)）。用跨越单批上限的多来源样本，检查最后一个来源能否写入、重读，缺失时能否重试。
 - **外层时限要覆盖所有串行批次**（见过 1 天，2026-12-28，[112](postmortem/112-linked-pr-read-timeout.md)）。用允许的最大请求量检查客户端等待时间，单独核对下一阶段的时限。
+- **系统投递也要验证用户看到的消息**（见过 2 天，2026-12-27、2026-12-28，[061](postmortem/061-worker-leader-system-notice-raw-dump.md)、[114](postmortem/114-missing-pr-delivery-message.md)）。在执行者回复前检查聊天订阅和历史记录，确认简短说明与实际动作一致，内部提示词只交给执行者。

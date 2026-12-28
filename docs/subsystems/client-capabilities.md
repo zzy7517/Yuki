@@ -86,6 +86,8 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 [审阅范围选择器](../../apps/client/src/pages/chat/workspace-review-picker.tsx)需要当前任务已有保存的链接、独立代码审查动作可用，且主机同时声明 `codeReview.pullRequests` 和 `codeReview.reviewPullRequests`。缺少任一条件时沿用当前工作区的能力判断。选择和取消都不读取远端差异。用户明确开始后，[标签页](../../apps/client/src/pages/chat/workspace-pr-review.ts)先显示快照，再接收同一快照的导览。关闭标签页或切换主机后，旧回执不再发布。原标签仍在时结束等待，切回后可重试。见[桌面和手机测试](../../apps/client/test/composer-git.test.tsx)。
 
+任务聊天直接显示主机推送的 [PR 交付请求](tasks.md#任务-pr-交付)。[系统消息解析](../../packages/client-contracts/src/system-notice.ts)区分手动请求和自动步骤，[聊天面板](../../apps/client/src/pages/chat/system-notice.tsx)沿用交付按钮的名称。无法识别的事件沿用主机提供的简短文字。客户端不自行追加消息，见[显示测试](../../apps/client/test/system-notices.test.tsx)。
+
 ## 自动建议下一句
 
 [设置 → 聊天](../../apps/client/src/pages/settings/chats.tsx)在主机同时声明 `conversations.setReplySuggestions` 和 `conversations.suggestReply` 时显示开关。每台主机独立保存，默认关闭。只有 `conversations.replySuggestions` 为真且仍有请求能力时才启用。

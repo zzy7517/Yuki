@@ -1,4 +1,5 @@
 import type { MessageView } from "./product";
+import { deliverySteps, type WorkspaceDeliveryStep } from "./task-workspace";
 
 /**
  * What a system row says, read from the event it records rather than from its text.
@@ -21,6 +22,13 @@ export type SystemNotice =
   | { kind: "layerEnabled"; machine: string }
   | { kind: "layerVerifyFailed"; machine: string; detail: string | null }
   | { kind: "interruptedTurnContinuation" }
+  | {
+      kind: "prDelivery";
+      step: WorkspaceDeliveryStep;
+      target: string;
+      automatic: boolean;
+      dirty: boolean;
+    }
   | {
       kind: "workerUpdate";
       updateKind: "question" | "report" | "mixed";
@@ -181,6 +189,19 @@ export function systemNoticeOf(
   }
   if (event === "interrupted_turn_continuation") {
     return { kind: "interruptedTurnContinuation" };
+  }
+  if (event === "pr_delivery") {
+    const { target, automatic, dirty } = message.data;
+    const step = deliverySteps.find((value) => value === message.data.step);
+    if (
+      step &&
+      typeof target === "string" &&
+      target !== "" &&
+      typeof automatic === "boolean" &&
+      typeof dirty === "boolean"
+    ) {
+      return { kind: "prDelivery", step, target, automatic, dirty };
+    }
   }
   if (
     event === "worker_question" ||
