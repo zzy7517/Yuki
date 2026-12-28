@@ -20,6 +20,7 @@ import {
 } from "./mac-computer-use.mjs";
 import {
   DOCUMENT_BEFORE,
+  DOCUMENT_FILLED,
   DOCUMENT_TYPED,
   PROBE_APP,
   PROBE_COMBO,
@@ -88,6 +89,12 @@ const RICH = [
   view(DOCUMENT_TYPED),
 ].join("\n");
 
+/** After more lines than a page are written into it. */
+const FILLED = RICH.replace(
+  JSON.stringify(DOCUMENT_TYPED),
+  JSON.stringify(DOCUMENT_FILLED),
+);
+
 /** A pid no process has, so that ending "TextEdit" in a test reaches nobody. */
 const NOBODY = 2_147_483_647;
 const BOUNDS = { x: 0, y: 0, width: 640, height: 480 };
@@ -113,6 +120,11 @@ const PICTURE = {
   width: 640,
   height: 480,
   data: Buffer.alloc(3072, 7).toString("base64"),
+};
+/** What the window looks like once a page has been turned. */
+const PICTURE_AFTER = {
+  ...PICTURE,
+  data: Buffer.alloc(3072, 8).toString("base64"),
 };
 const HANDSHAKE = {
   protocol: 1,
@@ -166,10 +178,15 @@ function world({
   trees = {},
   results = {},
   refusals = {},
+  turnedPage = true,
 } = {}) {
   const calls = [];
-  const stage = { typed: false, rich: false };
+  const stage = { typed: false, rich: false, filled: false, turned: false };
+  let writes = 0;
   const tree = () => {
+    if (stage.filled) {
+      return trees.filled ?? FILLED;
+    }
     if (stage.rich) {
       return trees.rich ?? RICH;
     }
@@ -177,6 +194,11 @@ function world({
       return trees.typed ?? TYPED;
     }
     return trees.plain ?? PLAIN;
+  };
+  const landed = {
+    typed: 0,
+    method: "ax_value",
+    verification: { state: "landed" },
   };
   const state = () => {
     const text = tree();
@@ -196,13 +218,18 @@ function world({
       unchanged: count,
       coordinateSpace: "window",
       scale: 1,
-      screenshot: PICTURE,
+      screenshot: stage.turned && turnedPage ? PICTURE_AFTER : PICTURE,
     };
   };
   const ask = (method, params) => {
     calls.push({ method, params });
-    if (refusals[method] !== undefined) {
-      throw new HelperRefusalError(method, refusals[method]);
+    // A refusal may depend on what was asked: which way to scroll, for one.
+    const refusal =
+      typeof refusals[method] === "function"
+        ? refusals[method](params)
+        : refusals[method];
+    if (refusal !== undefined) {
+      throw new HelperRefusalError(method, refusal);
     }
     switch (method) {
       case "apps":
@@ -218,15 +245,17 @@ function world({
         };
       case "state":
         return state();
-      case "type":
-        stage.typed = true;
-        return (
-          results.type ?? {
-            typed: [...params.text].length,
-            method: "ax_value",
-            verification: { state: "landed" },
-          }
-        );
+      case "type": {
+        // The first write is the document's; a later one is what fills a page.
+        const first = writes === 0;
+        writes += 1;
+        if (first) {
+          stage.typed = true;
+          return results.type ?? { ...landed, typed: [...params.text].length };
+        }
+        stage.filled = true;
+        return { ...landed, typed: [...params.text].length };
+      }
       case "key":
         stage.rich = true;
         return (
@@ -245,11 +274,15 @@ function world({
           }
         );
       case "scroll":
+        stage.turned = true;
         return (
           results.scroll ?? {
             ref: params.ref,
             delivery: "ax",
-            action: "AXScrollDownByPage",
+            action:
+              params.direction === "up"
+                ? "AXScrollUpByPage"
+                : "AXScrollDownByPage",
             verification: { state: "verified" },
           }
         );
@@ -447,8 +480,12 @@ test("on a window that has all of it, every step passes and asks for what it mea
   );
   assert.equal(report.ok, true);
   // The write goes to the control that held the document, replaces it, and says so.
-  const type = helper.calls.find((one) => one.method === "type");
-  assert.deepEqual(type.params, {
+  const writes = helper.calls.filter((one) => one.method === "type");
+  assert.deepEqual(
+    writes.map((one) => one.params.actionId),
+    ["probe-1-type", "probe-4-fill"],
+  );
+  assert.deepEqual(writes[0].params, {
     clientId: "probe",
     actionId: "probe-1-type",
     expect: { pid: NOBODY, bundleId: PROBE_APP, windowId: 456 },
@@ -460,13 +497,17 @@ test("on a window that has all of it, every step passes and asks for what it mea
     helper.calls.find((one) => one.method === "click").params.ref,
     "e7",
   );
-  assert.equal(
-    helper.calls.find((one) => one.method === "scroll").params.ref,
-    "e4",
+  // Before a page is turned, more than a page is written into the same text view.
+  assert.equal(writes[1].params.ref, "e5");
+  assert.equal(writes[1].params.text, DOCUMENT_FILLED);
+  const scroll = helper.calls.find((one) => one.method === "scroll");
+  assert.deepEqual(
+    { ref: scroll.params.ref, direction: scroll.params.direction },
+    { ref: "e4", direction: "down" },
   );
   // Every read is of the same window, the whole tree, and is kept with its picture.
   const reads = helper.calls.filter((one) => one.method === "state");
-  assert.equal(reads.length, 4);
+  assert.equal(reads.length, 6);
   assert.ok(reads.every((one) => one.params.full === true));
   assert.ok(reads.every((one) => one.params.target.pid === NOBODY));
   assert.deepEqual(Object.keys(saved), [
@@ -478,7 +519,18 @@ test("on a window that has all of it, every step passes and asks for what it mea
     "3-after-key",
     "4-after-click.txt",
     "4-after-click",
+    "5-filled.txt",
+    "5-filled",
+    "6-after-scroll.txt",
+    "6-after-scroll",
   ]);
+  assert.equal(saved["5-filled.txt"], FILLED);
+  assert.deepEqual(stepNamed(report, S.scroll).detail, {
+    control: "e4",
+    direction: "down",
+    action: "AXScrollDownByPage",
+    verification: { state: "verified" },
+  });
   assert.equal(saved["2-typed.txt"], TYPED);
   assert.deepEqual(stepNamed(report, S.read).detail, {
     axStatus: "populated",
@@ -496,11 +548,74 @@ test("on a window that has all of it, every step passes and asks for what it mea
 
 test("a window without a toolbar button or a scrollable area skips those two, and that is not a failure", async () => {
   const bare = [WINDOW, BUTTONS, view(DOCUMENT_TYPED)].join("\n");
-  const { report } = await probe({ trees: { typed: bare, rich: bare } });
+  const { report, helper } = await probe({
+    trees: { typed: bare, rich: bare },
+  });
   const byName = statuses(report);
   assert.equal(byName[S.click], "skipped");
   assert.equal(byName[S.scroll], "skipped");
   assert.equal(report.ok, true);
+  // Nothing is written for a page that cannot be turned.
+  assert.equal(helper.calls.filter((one) => one.method === "type").length, 1);
+});
+
+test("a page the app is already at the end of: down is refused, up turns it, and the report says both", async () => {
+  const { report, helper } = await probe({
+    refusals: {
+      scroll: (params) =>
+        params.direction === "down"
+          ? {
+              code: "action_unsupported",
+              message:
+                "The control does not allow pressing AXScrollDownByPage.",
+            }
+          : undefined,
+    },
+  });
+  assert.equal(statuses(report)[S.scroll], "passed");
+  assert.equal(report.ok, true);
+  assert.deepEqual(stepNamed(report, S.scroll).detail, {
+    control: "e4",
+    direction: "up",
+    action: "AXScrollUpByPage",
+    verification: { state: "verified" },
+    firstTry:
+      "scroll: action_unsupported The control does not allow pressing AXScrollDownByPage.",
+  });
+  assert.deepEqual(
+    helper.calls
+      .filter((one) => one.method === "scroll")
+      .map((one) => one.params.direction),
+    ["down", "up"],
+  );
+});
+
+test("a scroll refused both ways is a failure with the helper's words", async () => {
+  const { report } = await probe({
+    refusals: {
+      scroll: {
+        code: "action_unsupported",
+        message: "The control does not allow pressing AXScrollUpByPage.",
+      },
+    },
+  });
+  const scroll = stepNamed(report, S.scroll);
+  assert.equal(scroll.status, "failed");
+  assert.match(
+    scroll.error,
+    /neither down nor up turned a page: scroll: action_unsupported/u,
+  );
+  assert.equal(report.ok, false);
+});
+
+test("a scroll after which the window looks the same did not turn the page", async () => {
+  const { report } = await probe({ turnedPage: false });
+  const scroll = stepNamed(report, S.scroll);
+  assert.equal(scroll.status, "failed");
+  assert.match(
+    scroll.error,
+    /the page did not turn: the window looks the same/u,
+  );
 });
 
 test("a write that does not land fails, what it leads to is skipped, and the rest still runs", async () => {
@@ -653,6 +768,8 @@ const DATA = ${JSON.stringify({
       plain: PLAIN,
       typed: TYPED,
       rich: RICH,
+      filled: FILLED,
+      pictureAfter: PICTURE_AFTER,
     })};
 // TextEdit is "running" once the probe has written the document it opens.
 const apps = () => (fs.existsSync(dataDir + "/probe.txt") ? [DATA.textEdit] : []);
@@ -660,6 +777,8 @@ const server = net.createServer((socket) => {
   let buffer = "";
   let authed = false;
   let stage = "plain";
+  let writes = 0;
+  let turned = false;
   const reply = (value) => socket.write(JSON.stringify(value) + "\\n");
   socket.on("data", (chunk) => {
     buffer += chunk.toString("utf8");
@@ -694,7 +813,7 @@ const server = net.createServer((socket) => {
             pid: DATA.textEdit.pid, bundleId: DATA.textEdit.bundleId, windowId: 456, windowTitle: "probe.txt",
             window: DATA.textEdit.windows[0].bounds, axStatus: "populated", tree, isDiff: false,
             elements: tree.split("\\n").length, changed: 0, removed: 0, unchanged: tree.split("\\n").length,
-            coordinateSpace: "window", scale: 1, screenshot: DATA.picture,
+            coordinateSpace: "window", scale: 1, screenshot: turned ? DATA.pictureAfter : DATA.picture,
           } });
         } else if (message.method === "handshake") {
           // The helper does push a notification; here it comes first and in the same read.
@@ -709,7 +828,8 @@ const server = net.createServer((socket) => {
             windowId: 456, windowTitle: "probe.txt", bounds: DATA.textEdit.windows[0].bounds,
           } });
         } else if (message.method === "type") {
-          stage = "typed";
+          writes += 1;
+          stage = writes > 1 ? "filled" : "typed";
           reply({ id: message.id, ok: true, result: {
             typed: [...message.params.text].length, method: "ax_value", verification: { state: "landed" },
           } });
@@ -721,6 +841,7 @@ const server = net.createServer((socket) => {
             ref: message.params.ref, delivery: "ax", action: "press", verification: { state: "suspected_noop" },
           } });
         } else if (message.method === "scroll") {
+          turned = true;
           reply({ id: message.id, ok: true, result: {
             ref: message.params.ref, delivery: "ax", action: "AXScrollDownByPage", verification: { state: "verified" },
           } });
@@ -864,6 +985,10 @@ test("the probe, on a helper started the way the host starts it", async (t) => {
     "3-after-key.txt",
     "4-after-click.jpg",
     "4-after-click.txt",
+    "5-filled.jpg",
+    "5-filled.txt",
+    "6-after-scroll.jpg",
+    "6-after-scroll.txt",
     "report.json",
   ]);
   assert.equal(readFileSync(join(out, "1-opened.jpg")).length, 3072);

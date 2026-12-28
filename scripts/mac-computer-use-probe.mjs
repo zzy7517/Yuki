@@ -6,7 +6,7 @@
  * opened on a document in the background, and the helper, started the way the host starts it
  * (`open -g -n -a`), is asked to list it, read its window with a screenshot, write its document
  * and read that back, press one of its menu items, and where the window has them, press a
- * toolbar button and turn a page. Each step says what it got. The screenshots, the control
+ * toolbar button and, after writing more than a page, turn one. Each step says what it got. The screenshots, the control
  * trees and a report are written to `--out`, so a run can be looked at from anywhere.
  *
  * It is the only place the helper meets a real app's accessibility tree, and it runs only on
@@ -59,6 +59,15 @@ const CLIENT = "probe";
 export const DOCUMENT_BEFORE = "Yuki computer use probe.\n";
 /** What `type` writes into it: short, so the tree shows all of it. */
 export const DOCUMENT_TYPED = "Written by the Yuki Computer Use helper.";
+/** How many lines are written before a page is turned: more than the window shows. */
+export const DOCUMENT_LINES = 60;
+/** What is written for that. A line says which it is, so that one page does not look like
+ * the next. */
+export const DOCUMENT_FILLED = Array.from(
+  { length: DOCUMENT_LINES },
+  (_, at) =>
+    `Line ${at + 1} of ${DOCUMENT_LINES}, by the Yuki Computer Use helper.`,
+).join("\n");
 /** Format › Make Rich Text in TextEdit, on a document that is plain text. */
 export const PROBE_COMBO = "cmd+shift+t";
 /** Running wherever there is a desktop, and not on the forbidden list: named when the probe asks
@@ -239,11 +248,12 @@ export function pressableNamed(tree, names) {
   );
 }
 
-/** The first control that can be scrolled down by the page. */
-export function scrollable(tree) {
+/** The first control that can be scrolled by the page this way (`AXScrollDownByPage` unless
+ * another action is named). */
+export function scrollable(tree, action = "AXScrollDownByPage") {
   return (
     parseTree(tree).find(
-      (one) => one.enabled && one.actions.includes("AXScrollDownByPage"),
+      (one) => one.enabled && one.actions.includes(action),
     ) ?? null
   );
 }
@@ -565,23 +575,77 @@ export async function runProbe({
     if (after === null) {
       return { skipped: "the window could not be read before it" };
     }
-    const area = scrollable(after.tree);
+    if (scrollable(after.tree) === null) {
+      return { skipped: "no control can be scrolled by the page" };
+    }
+    // More lines than the window shows. A document of a few lines has no page to turn: on
+    // TextEdit the app then answers `action_unsupported` for the action it lists.
+    const document = textViewHolding(after.tree, (value) =>
+      value.includes(DOCUMENT_TYPED),
+    );
+    if (document === null) {
+      return { skipped: "no text view holds what was written" };
+    }
+    await ask(
+      "type",
+      requests.type({
+        actionId: "probe-4-fill",
+        expect,
+        ref: document.ref,
+        text: DOCUMENT_FILLED,
+      }),
+    );
+    const filled = await look("5-filled", target);
+    const area = scrollable(filled.reply.tree);
     if (area === null) {
       return { skipped: "no control can be scrolled by the page" };
     }
-    const result = await ask(
-      "scroll",
-      requests.scroll({ actionId: "probe-4-scroll", expect, ref: area.ref }),
-    );
-    if (result.delivery !== "ax") {
-      throw new Error(
-        `not what scroll should answer: ${JSON.stringify(result)}`,
-      );
+    // Down first. An app answers `action_unsupported` for a page it is already at the end of,
+    // and after a write the insertion point is at the end: then up.
+    let refused = null;
+    let turned = null;
+    for (const direction of ["down", "up"]) {
+      let result = null;
+      try {
+        result = await ask(
+          "scroll",
+          requests.scroll({
+            actionId: `probe-4-scroll-${direction}`,
+            expect,
+            ref: area.ref,
+            direction,
+          }),
+        );
+      } catch (error) {
+        if (error.code !== "action_unsupported") {
+          throw error;
+        }
+        refused = error.message;
+        continue;
+      }
+      if (result.delivery !== "ax") {
+        throw new Error(
+          `not what scroll should answer: ${JSON.stringify(result)}`,
+        );
+      }
+      turned = {
+        direction,
+        action: result.action,
+        verification: result.verification,
+      };
+      break;
+    }
+    if (turned === null) {
+      throw new Error(`neither down nor up turned a page: ${refused}`);
+    }
+    const seen = await look("6-after-scroll", target);
+    if (seen.picture.buffer.equals(filled.picture.buffer)) {
+      throw new Error("the page did not turn: the window looks the same");
     }
     return {
       control: area.ref,
-      action: result.action,
-      verification: result.verification,
+      ...turned,
+      ...(refused === null ? {} : { firstTry: refused }),
     };
   });
 
