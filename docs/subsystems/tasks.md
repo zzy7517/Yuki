@@ -105,7 +105,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [任务详情](../../apps/host/src/tasks/board.ts)通过 `pullRequestLinks` 按添加顺序发布用户和执行者保存的链接。[关联表](../../apps/host/src/migrations/0082-task-pull-requests.sql)以任务和规范化的 HTTPS 链接去重，忽略查询参数和片段，每个任务最多保存 32 条。切换分支、更换工作树和重启都会保留记录，删除任务时一并清理。
 
-用户在[输入框上方](../workspace/README.md#在一个任务里保留多个-pr)管理关联。当前执行者可用 [`link_pull_request`](../../apps/host/src/tasks/tools.ts) 添加链接。创建普通或草稿 PR 的指令会提醒执行者在新建成功后调用，关联失败时报告原链接。分支查询本身不写入任务。添加和移除都不会切换检查目标、启动运行或改变交付授权。验证见[任务持久化](../../apps/host/test/tasks.test.ts)、[执行者工具](../../apps/host/test/task-runs.test.ts)和[交付隔离](../../apps/host/test/delivery-run.test.ts)。
+用户在[输入框上方](../workspace/README.md#在一个任务里保留多个-pr)管理关联。只有当前执行者能调用 [`link_pull_request`](../../apps/host/src/tasks/tools.ts) 添加链接。该轮停止、汇报完成或等待用户答复后，主机拒绝写入。创建普通或草稿 PR 的指令会提醒执行者在新建成功后调用，关联失败时报告原链接。分支查询本身不写入任务。添加和移除都不会切换检查目标、启动运行或改变交付授权。验证见[任务持久化](../../apps/host/test/tasks.test.ts)、[执行者工具](../../apps/host/test/task-runs.test.ts)和[交付隔离](../../apps/host/test/delivery-run.test.ts)。
 
 ## 任务 PR 交付
 

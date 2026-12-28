@@ -1302,9 +1302,10 @@ function runTools(
     inputSchema: schema({ url: { type: "string" } }, ["url"], true),
     handler(input) {
       try {
-        runner.requireGoing(workingRun(), "the PR was not linked");
-        if (executorOf(task()) !== who.agentId) {
-          throw new Error("You are no longer the executor of this task.");
+        const run = workingRun();
+        runner.requireGoing(run, "the PR was not linked");
+        if (run.reported || run.asked || executorOf(task()) !== who.agentId) {
+          throw new Error("Only the active executor can link a PR.");
         }
         const url = stringOf(input, "url") ?? "";
         return `Linked ${board.linkPullRequest(who.taskId, url)}`;

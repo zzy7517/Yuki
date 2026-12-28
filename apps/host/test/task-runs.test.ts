@@ -5365,6 +5365,9 @@ describe("the host's tools", () => {
         });
         await call("finish_task", { summary: "Done." });
         await call("finish_task", { summary: "Again." });
+        await call("link_pull_request", {
+          url: "https://github.com/example/greet/pull/43",
+        });
         turn.say("Done.");
       },
       async (turn, tools) => {
@@ -5452,6 +5455,11 @@ describe("the host's tools", () => {
         {
           name: "finish_task",
           text: "this run has already finished the task",
+          refused: true,
+        },
+        {
+          name: "link_pull_request",
+          text: "Only the active executor can link a PR.",
           refused: true,
         },
       ]);
@@ -10324,11 +10332,15 @@ describe("a task's question to the user", () => {
 
   it("leaves the question waiting while finish_task is refused, and takes it only once the report is in", async () => {
     let finish = { text: "", refused: false };
+    let link = { text: "", refused: false };
     const ada = model(async (turn, tools) => {
       const asked = await served(tools).call("ask_user", {
         question: "Which name should the file have?",
       });
       expect(asked.refused).toBe(false);
+      link = await served(tools).call("link_pull_request", {
+        url: "https://github.com/example/greet/pull/42",
+      });
       finish = await served(tools).call("finish_task", { summary: "   " });
       turn.say(finish.text);
     });
@@ -10341,6 +10353,8 @@ describe("a task's question to the user", () => {
       // The report was refused, so the task is not finished: the question is still what stands.
       expect(finish.refused).toBe(true);
       expect(finish.text).toMatch(/finish_task needs a summary/u);
+      expect(link.refused).toBe(true);
+      expect(heldTask(world, made.id)?.pullRequestLinks ?? []).toEqual([]);
       expect(questionsOf(world, made.id).map((one) => one.status)).toEqual([
         "pending",
       ]);
