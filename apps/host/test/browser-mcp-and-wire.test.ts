@@ -520,6 +520,8 @@ describeWithChrome(
           managedLaunch: {
             executablePath: expectPresent(discoveredChrome.executablePath),
             noSandbox: true,
+            // Allow the same cold start under CI load as chromium.integration.test.ts.
+            launchTimeoutMs: 30_000,
           },
         },
       });
@@ -546,8 +548,8 @@ describeWithChrome(
         });
 
       const parseJson = <T>(res: McpCallResult): T => {
-        expect(res.isError).not.toBe(true);
         const text = res.content.find((c) => c.type === "text")?.text ?? "";
+        expect(res.isError, text).not.toBe(true);
         return JSON.parse(text) as T;
       };
 

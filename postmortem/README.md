@@ -170,3 +170,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 117  | 2026-12-28 | [刷新关联 PR 时丢失上一次的阅读进度](117-linked-review-refresh-progress.md)                                                          | PR #436           |
 | 118  | 2026-12-28 | [工作区出现新提交时丢失关联 PR 的选择](118-pr-picker-head-change.md)                                                                 | PR #436           |
 | 119  | 2026-12-28 | [读到任务进度后，最终回复被提前标为已读](119-task-progress-skipped-reply.md)                                                         | 任务侧栏          |
+| 120  | 2026-12-28 | [无头 Chromium 冷启动时浏览器 MCP 测试超时](120-chromium-mcp-cold-start.md)                                                          | 主线 Commit gate  |
