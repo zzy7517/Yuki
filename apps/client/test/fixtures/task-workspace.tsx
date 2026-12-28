@@ -484,7 +484,7 @@ function Fixture(props: {
     ...state,
     status: "open",
     ops: [
-      ...(links ? ["tasks.linkPullRequest"] : []),
+      ...(links || scenario === "git-head" ? ["tasks.linkPullRequest"] : []),
       ...(subtasks ? ["tasks.createSubtask", "conversations.send"] : []),
       ...(scenario === "status-only"
         ? ["taskWorkspace.status"]

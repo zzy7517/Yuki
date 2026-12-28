@@ -58,6 +58,22 @@ test("a new HEAD on the same branch invalidates the open confirmation", async ()
   expect(requests(app)).not.toContain("requestDelivery");
 });
 
+test("a new HEAD keeps the task PR URL being entered", async () => {
+  const app = await openAt("git-head");
+  await app.waitFor(primary);
+  await app.press(links);
+  await app.type("label:PR URL", "https://github.com/acme/widget/pull/27");
+  await app.setLifecycle("background");
+  await app.setLifecycle("active");
+  await app.waitUntil(
+    () => requests(app).split("taskWorkspace.delivery").length >= 3,
+  );
+  expect(app.shows("label:PR URL")).toBe(true);
+  await app.press("role:button[Link PR]");
+  await app.waitFor("text:github.com/acme/widget#27");
+  expect(requests(app)).not.toContain("requestDelivery");
+});
+
 test("draft creation confirms all unignored changes and sends the inspected token", async () => {
   const app = await openAt("git-dirty");
   await app.waitFor(menu);
@@ -131,6 +147,11 @@ test("task PR links deduplicate the current branch and never change delivery", a
   await app.waitFor("label:Link PR · github.com/acme/portal#383");
   await app.press("label:Link PR · github.com/acme/portal#383");
   await app.waitFor("label:Unlink PR · github.com/acme/portal#383");
+  expect(app.openedUrls()).toEqual([]);
+  await app.press("text:github.com/acme/service#383");
+  expect(app.openedUrls()).toEqual([
+    "https://github.com/acme/service/pull/383",
+  ]);
   await app.type("label:PR URL", "https://github.com/acme/library/pull/11");
   await app.press("role:button[Link PR]");
   await app.waitFor("text:github.com/acme/library#11");
@@ -154,6 +175,10 @@ test("finished tasks keep linked PRs available without editing on a phone", asyn
   await app.waitFor("text:gitlab.com/team/tools#7");
   expect(app.shows("label:PR URL")).toBe(false);
   expect(app.shows("label:Unlink PR · gitlab.com/team/tools#7")).toBe(false);
+  await app.press("text:gitlab.com/team/tools#7");
+  expect(app.openedUrls()).toEqual([
+    "https://gitlab.com/team/tools/-/merge_requests/7",
+  ]);
 });
 
 test("saved PRs remain available when the checkout cannot be read", async () => {

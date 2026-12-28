@@ -2,7 +2,7 @@ import type {
   WorkspacePullRequestView,
   WorkspaceTarget,
 } from "@yuki/client-contracts";
-import { computed, effect, type JSX, signal, View } from "nsh";
+import { computed, effect, type JSX, type Signal, signal, View } from "nsh";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import {
@@ -33,22 +33,21 @@ interface Props {
   links: string[] | undefined;
   current: WorkspacePullRequestView | null;
   phone: boolean;
-  writable?: boolean;
+  editor?: { open: Signal<boolean>; input: Signal<string> };
   checks?: (() => void) | undefined;
 }
 
 export function ComposerPullRequests(props: Props): JSX.Element {
   const host = useHost();
   const c = colors();
-  const open = signal(false);
-  const extra = computed(
-    () =>
-      props.links?.filter((url) => url !== props.current?.url.toLowerCase()) ??
-      [],
-  );
+  const open = props.editor?.open ?? signal(false);
+  const extra = computed(() => {
+    const current = props.current?.url.toLowerCase();
+    return props.links?.filter((url) => url !== current) ?? [];
+  });
   const editable = computed(
     () =>
-      props.writable === true &&
+      props.editor !== undefined &&
       props.target?.taskId !== undefined &&
       host.status() === "open",
   );
@@ -75,6 +74,9 @@ export function ComposerPullRequests(props: Props): JSX.Element {
           open={open()}
           onOpenChange={(value) => {
             open.set(value);
+            if (!value) {
+              props.editor?.input.set("");
+            }
           }}
           popupStyle={{ width: dialogWidth.md }}
           trigger={
@@ -119,9 +121,11 @@ export function ComposerPullRequests(props: Props): JSX.Element {
   );
 }
 
-function Rows(props: Props & { extra: string[] }): JSX.Element {
+function Rows(
+  props: Props & { writable: boolean; extra: string[] },
+): JSX.Element {
   const host = useHost();
-  const input = signal("");
+  const input = props.editor?.input ?? signal("");
   const busy = signal(false);
   const failure = signal("");
   const size = (): number => (props.phone ? control.touch : control.md);
@@ -168,12 +172,7 @@ function Rows(props: Props & { extra: string[] }): JSX.Element {
 
   async function change(url: string, remove = false): Promise<void> {
     const taskId = props.target?.taskId;
-    if (
-      props.writable !== true ||
-      taskId === undefined ||
-      busy() ||
-      url === ""
-    ) {
+    if (!props.writable || taskId === undefined || busy() || url === "") {
       return;
     }
     failure.set("");
@@ -261,6 +260,10 @@ function Rows(props: Props & { extra: string[] }): JSX.Element {
             <ListRow
               title={name}
               detail={detail()}
+              accessibilityLabel={`${uiText("workspacePrExternal")} · ${name}`}
+              onPress={() => {
+                openReview(url());
+              }}
               leading={
                 <Icon
                   name={meta()?.icon ?? "gitPullRequest"}
@@ -270,17 +273,6 @@ function Rows(props: Props & { extra: string[] }): JSX.Element {
               }
               trailing={
                 <>
-                  <Button
-                    label={`${uiText("workspacePrExternal")} · ${name}`}
-                    icon="external"
-                    iconOnly
-                    tone="ghost"
-                    size={size()}
-                    tooltip={uiText("workspacePrExternal")}
-                    onPress={() => {
-                      openReview(url());
-                    }}
-                  />
                   <CopyButton
                     label={`${uiText("copyLink")} · ${name}`}
                     iconOnly

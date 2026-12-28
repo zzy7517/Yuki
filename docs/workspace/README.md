@@ -71,7 +71,9 @@
 
 ### 在一个任务里保留多个 PR
 
-点击当前 PR 旁的链接图标，可以保存当前 PR、粘贴其他分支或仓库的 PR/MR 链接。若还有两条关联，入口显示 `+2`。展开[关联列表](../../apps/client/src/pages/chat/pull-request-links.tsx)可打开、复制或逐条取消关联。已完成的任务保留只读列表。当前分支自动发现的 PR 仍可点击查看检查结果，取消关联只移除[任务记录](../subsystems/tasks.md#任务关联的-pr)。
+点击当前 PR 旁的链接图标，可以保存当前 PR，也可以粘贴其他分支或仓库的 PR/MR 链接。输入时若分支有新提交，已填的链接会保留，交付则需要重新确认。
+
+若还有两条关联，入口显示 `+2`。展开[关联列表](../../apps/client/src/pages/chat/pull-request-links.tsx)，点一行在浏览器中打开 PR，点行尾按钮可复制链接或取消关联。已完成的任务保留只读列表。取消关联只移除[任务记录](../subsystems/tasks.md#任务关联的-pr)，仍可点击当前分支的 PR 查看检查结果。
 
 主机声明 `tasks.linkPullRequest` 后才显示入口。展开时通过已有的 `taskWorkspace.pullRequest` 读取其余链接，每次最多并发两条。当前分支的查询和按链接的查询分别缓存。GitHub.com 和 GitLab.com 的状态由[检出所在机器](../subsystems/ssh-hosts.md)查询。其他域名、没有可用检出、旧守护进程未返回对应 PR 或查询失败时仍可打开和复制原链接。见[桌面与手机测试](../../apps/client/test/composer-git.test.tsx)。
 

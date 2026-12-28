@@ -1,5 +1,5 @@
 import type { WorkspaceTarget } from "@yuki/client-contracts";
-import { computed, type JSX, View } from "nsh";
+import { computed, type JSX, signal, View } from "nsh";
 import { Label, row, space } from "../../ui";
 import { useHost } from "../../services/host";
 import { Branch, ChangeSummary } from "./workspace-git-badges";
@@ -50,6 +50,8 @@ function GitBar(
 ): JSX.Element {
   const host = useHost();
   const status = props.state.status;
+  // A new HEAD invalidates delivery confirmation, but not a task link being typed.
+  const linkEditor = { open: signal(false), input: signal("") };
   const checkout = computed(() => {
     const current = status();
     if (
@@ -117,7 +119,7 @@ function GitBar(
               current={delivery?.view()?.pr ?? fallback()}
               links={props.links}
               target={props.target}
-              writable
+              editor={linkEditor}
               phone={props.phone}
               checks={
                 host.can("taskWorkspace.pullRequestDetails")
@@ -168,7 +170,7 @@ function GitBar(
           current={null}
           links={props.links}
           target={props.target}
-          writable
+          editor={linkEditor}
           phone={props.phone}
         />
       </If>
