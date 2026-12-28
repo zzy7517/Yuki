@@ -4,8 +4,6 @@
  * all file cards and diff lines into one virtualized list so large change sets stay responsive.
  */
 import {
-  ActionItem,
-  ActionMenu,
   Button,
   colors,
   focusRing,
@@ -38,7 +36,7 @@ import {
   isCodeReviewEnabled,
   isReviewFindingSelected,
   resolveReviewTaskAccess,
-  sendFinishingTouch,
+  SendReviewFindingsButton,
   taskIdOfTarget,
 } from "../../plugins";
 import {
@@ -254,27 +252,22 @@ export function CenterChangesTabView(props: {
         : undefined;
     return review() && cached?.id !== initial?.id ? initial : cached;
   });
-  const selectedReviewCount = computed(() => {
-    const report = currentReport();
-    if (!report) {
-      return 0;
-    }
-    return report.findings.filter(
+  const selectedFindings = computed(() =>
+    (currentReport()?.findings ?? []).filter(
       (f) => f.status === "open" && isReviewFindingSelected(host, f.id),
-    ).length;
-  });
-  const canFinish = (): boolean => {
+    ),
+  );
+  const canSendReview = (): boolean => {
     const id = taskId();
     return (
       id !== undefined &&
+      id !== "" &&
       host.can("conversations.send") &&
+      host.can("taskWorkspace.diff") &&
+      host.can("codeReview.setFindingStatus") &&
       resolveReviewTaskAccess(host, id).writable
     );
   };
-  const canSendReview = (): boolean =>
-    canFinish() &&
-    host.can("taskWorkspace.diff") &&
-    host.can("codeReview.setFindingStatus");
 
   let listNode: ListRef | undefined;
   const glide = wheelScroll((offset, animated) =>
@@ -1127,69 +1120,12 @@ export function CenterChangesTabView(props: {
             }}
           />
         </If>
-        <If when={canFinish()}>
-          <ActionMenu
-            label={uiText("finishingTouchesMenu")}
-            value={uiText("finishingTouchesMenu")}
-          >
-            <If when={canSendReview() && selectedReviewCount() > 0}>
-              <ActionItem
-                label={uiText("finishingFixSelected", {
-                  count: selectedReviewCount(),
-                })}
-                onSelect={() => {
-                  const id = taskId();
-                  if (id !== undefined && id !== "") {
-                    void sendFinishingTouch(host, {
-                      taskId: id,
-                      target: props.tab.target,
-                      kind: "fix_selected",
-                      report: currentReport(),
-                    });
-                  }
-                }}
-              />
-            </If>
-            <ActionItem
-              label={uiText("finishingAddTests")}
-              onSelect={() => {
-                const id = taskId();
-                if (id !== undefined && id !== "") {
-                  void sendFinishingTouch(host, {
-                    taskId: id,
-                    target: props.tab.target,
-                    kind: "add_tests",
-                  });
-                }
-              }}
-            />
-            <ActionItem
-              label={uiText("finishingSyncConflicts")}
-              onSelect={() => {
-                const id = taskId();
-                if (id !== undefined && id !== "") {
-                  void sendFinishingTouch(host, {
-                    taskId: id,
-                    target: props.tab.target,
-                    kind: "sync_conflicts",
-                  });
-                }
-              }}
-            />
-            <ActionItem
-              label={uiText("finishingSimplify")}
-              onSelect={() => {
-                const id = taskId();
-                if (id !== undefined && id !== "") {
-                  void sendFinishingTouch(host, {
-                    taskId: id,
-                    target: props.tab.target,
-                    kind: "simplify",
-                  });
-                }
-              }}
-            />
-          </ActionMenu>
+        <If when={canSendReview() && selectedFindings().length > 0}>
+          <SendReviewFindingsButton
+            target={props.tab.target}
+            report={currentReport()}
+            findings={selectedFindings()}
+          />
         </If>
         <If when={items().length > 1}>
           <Button

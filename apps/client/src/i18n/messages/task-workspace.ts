@@ -744,16 +744,4 @@ export const taskWorkspaceMessages = {
     "Diff or HEAD changed since this review; re-run review before sending",
     "当前 Diff 或 HEAD 已变化，请重新审查后再发送给执行者",
   ],
-  finishingTouchesMenu: ["Finishing touches", "收尾动作"],
-  finishingFixSelected: [
-    "Fix selected review findings ({{count}})",
-    "修复已勾选审查建议（{{count}}）",
-  ],
-  finishingAddTests: ["Add unit tests", "补充单元测试"],
-  finishingSyncConflicts: ["Sync & resolve conflicts", "同步基准并解冲突"],
-  finishingSimplify: ["Simplify per standards", "按项目规范精简"],
-  finishingSentToast: [
-    "Sent finishing request to {{name}}",
-    "已将收尾请求交由 {{name}} 执行",
-  ],
 };
