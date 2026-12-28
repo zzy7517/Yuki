@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -885,7 +886,7 @@ test("a helper that does not leave when told is signalled, and that is a failed 
   assert.deepEqual(readdirSync(scratch), []);
 });
 
-test("the probe needs a Mac, and somewhere to write", async () => {
+test("the probe needs a Mac, somewhere to write, and an app", async (t) => {
   await assert.rejects(
     probeComputerUseHelper("/nowhere/Yuki Computer Use.app", {
       platform: "linux",
@@ -899,6 +900,20 @@ test("the probe needs a Mac, and somewhere to write", async () => {
     }),
     /--out <dir>/u,
   );
+  // An app that is not there is said before anything is made or opened.
+  const out = join(tempDir(t, "yuki-cu-never-made-"), "report");
+  await assert.rejects(
+    probeComputerUseHelper("/nowhere/Yuki Computer Use.app", {
+      platform: "darwin",
+      out,
+      system: {
+        open: () => assert.fail("nothing is opened"),
+        openDocument: () => assert.fail("nothing is opened"),
+      },
+    }),
+    /No app at \/nowhere\/Yuki Computer Use\.app: build it first/u,
+  );
+  assert.equal(existsSync(out), false);
 });
 
 // The bug these pin: the probe used to be started through the build script's `main()`, which
@@ -909,7 +924,7 @@ const PROBE_SCRIPT = fileURLToPath(
   new URL("mac-computer-use-probe.mjs", import.meta.url),
 );
 
-test("the probe's own command says it needs a Mac, and says it at once", () => {
+test("the probe's own command says why it cannot run, and says it at once", () => {
   const ran = spawnSync(
     process.execPath,
     [
@@ -922,7 +937,13 @@ test("the probe's own command says it needs a Mac, and says it at once", () => {
     { encoding: "utf8" },
   );
   assert.equal(ran.status, 1, ran.stderr);
-  assert.match(ran.stderr, /only runs on a Mac/u);
+  // Elsewhere there is no Mac to run on; on a Mac there is no app to run.
+  assert.match(
+    ran.stderr,
+    process.platform === "darwin"
+      ? /No app at \/nowhere\/Yuki Computer Use\.app/u
+      : /only runs on a Mac/u,
+  );
   assert.doesNotMatch(ran.stderr, /unsettled top-level await/u);
 });
 

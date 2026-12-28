@@ -25,7 +25,13 @@
  *   node scripts/mac-computer-use-probe.mjs --app "<bundle>" --out <dir>
  */
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -679,6 +685,10 @@ export async function probeComputerUseHelper(
   }
   if (out === undefined) {
     throw new Error("Where to write what the probe sees: --out <dir>");
+  }
+  // Said before anything is opened: TextEdit stays as it was, and nothing is waited for.
+  if (!existsSync(app)) {
+    throw new Error(`No app at ${app}: build it first`);
   }
   const { open, openDocument, pidsOf, stop } = { ...ON_A_MAC, ...system };
   mkdirSync(out, { recursive: true });
