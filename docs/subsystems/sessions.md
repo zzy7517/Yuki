@@ -142,6 +142,8 @@ SSH 重连从保留的记录重建待处理输入，任务状态观察也读取�
 
 ## 运行时用量
 
+[宿主价格目录](../../apps/host/src/usage/pricing.ts)按供应商、模型与自定义覆盖查价。[Blood](../../native/core/usage.blood) 按请求上下文选择阶梯价，计算成本和缓存节省，并为每个[用量分组](../../apps/host/src/usage/aggregate.ts)独立累计。正数且有限的供应商报价优先，推理量已包含在输出中。任务与会话保留“无报价”和“零费用”的区别。验证见[计价和分组测试](../../apps/host/test/native-usage.test.ts)。
+
 本机与 SSH 机器都使用 [codexRequests](../../packages/runtimes/src/native-usage.ts) 读取 Codex 原生日志。事件类型可写在载荷之后。响应按回合和输入、输出数量寻找对应计数，逐条核对可选的缓存和推理用量。累计计数的差额只在同一回合内扣减，压缩记录单独统计。见[解析测试](../../packages/runtimes/test/native-usage.test.ts)和[记账测试](../../apps/host/test/request-usage.test.ts)。
 
 运行时按累计数上报用量时，[Fold](../../apps/host/src/sessions/fold.ts) 每轮只记差数，「到上一轮为止已计入的数」作为基线存在会话的 `charged_usage` 里。这个基线在、却读不出来时（写入被截断、不是一份基线）当作未知，不当作 0：下一轮每个计数器的第一次上报只用来对齐起点、不计入，主机日志记一行，之后的轮次照常只记差数。见 [fold-usage.test.ts](../../apps/host/test/fold-usage.test.ts)。

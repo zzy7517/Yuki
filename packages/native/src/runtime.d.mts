@@ -24,6 +24,41 @@ export function readLines(
   limit: number,
   consume: (bytes: Buffer, status: number, payload: number) => void,
 ): void;
+interface Counts {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly cacheWrite1h?: number | null | undefined;
+}
+interface Priced {
+  readonly cost: number;
+  readonly cacheSavings: number;
+  readonly priceKnown: boolean;
+}
+export function usageTier(
+  tiers: readonly { readonly above: number }[] | undefined,
+  input: number,
+  read: number,
+  write: number,
+): number;
+export function quoteUsage(
+  tokens: Counts,
+  rates: Counts | undefined,
+  reported?: number,
+): Priced;
+export function addUsage(
+  totals: Float64Array,
+  row: Counts & {
+    readonly reasoning: number | null;
+    readonly total: number;
+    readonly source: string;
+    readonly parent: string | null;
+    readonly status: string;
+    readonly cacheReported: boolean;
+  },
+  priced: Priced & { readonly providerCost: number },
+): void;
 export function sessionCounters(
   data: BigUint64Array,
   daemon: number,

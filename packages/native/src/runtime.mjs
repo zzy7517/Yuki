@@ -109,6 +109,76 @@ export function searchLines(lines, query, symbols, visit) {
   });
 }
 
+// Synchronous, non-allocating exports share a numeric work area. Each
+// bucket keeps its independent snapshot on the JS side between calls.
+const usagePtr = shared.blood_alloc(23 * 8, 16) >>> 0;
+if (!usagePtr) {
+  throw new RangeError("Blood allocation failed");
+}
+export function usageTier(tiers, input, read, write) {
+  if (!tiers?.length) {
+    return -1;
+  }
+  return withBuffer(tiers.length * 8, (api, ptr) => {
+    const thresholds = new Float64Array(api.memory.buffer, ptr, tiers.length);
+    for (const [i, t] of tiers.entries()) {
+      thresholds[i] = t.above;
+    }
+    return api.yuki_tier(ptr, tiers.length, input, read, write) - 1;
+  });
+}
+
+export function quoteUsage(tokens, rates, reported) {
+  shared.yuki_price(
+    usagePtr,
+    3,
+    tokens.input,
+    tokens.output,
+    tokens.cacheRead,
+    tokens.cacheWrite,
+    tokens.cacheWrite1h ?? 0,
+    rates?.input ?? 0,
+    rates?.output ?? 0,
+    rates?.cacheRead ?? 0,
+    rates?.cacheWrite ?? 0,
+    rates?.cacheWrite1h ?? 0,
+    Number.isFinite(reported) ? reported : 0,
+    Number(rates !== undefined),
+  );
+  const out = new Float64Array(shared.memory.buffer, usagePtr, 3);
+  return { cost: out[0], cacheSavings: out[1], priceKnown: out[2] === 1 };
+}
+
+export function addUsage(totals, row, priced) {
+  const view = new Float64Array(shared.memory.buffer, usagePtr, 23);
+  view.set(totals);
+  shared.yuki_usage(
+    usagePtr,
+    23,
+    row.input,
+    row.output,
+    row.cacheRead,
+    row.cacheWrite,
+    row.cacheWrite1h ?? 0,
+    row.reasoning ?? 0,
+    row.total,
+    priced.cost,
+    priced.providerCost,
+    priced.cacheSavings,
+    Number(
+      row.source === "legacy" ||
+        row.source === "delta" ||
+        row.source === "live",
+    ),
+    Number(row.parent !== null && row.parent !== ""),
+    Number(row.status === "error"),
+    Number(row.reasoning !== null),
+    Number(priced.priceKnown),
+    Number(row.cacheReported),
+  );
+  totals.set(view);
+}
+
 export function sessionCounters(data, daemon, count) {
   const outLength = count * 4;
   return withBuffer(data.byteLength + outLength * 8, (api, ptr) => {

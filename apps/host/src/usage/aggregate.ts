@@ -7,6 +7,7 @@
  */
 import type {
   ConversationMemberUsage,
+  ConversationUsageTotals,
   ConversationUsage,
   CustomModelPrice,
   MemberSpend,
@@ -16,6 +17,7 @@ import type {
   UsageTotals,
 } from "@yuki/client-contracts";
 import type { Row, Store } from "@yuki/host-core/store";
+import { addUsage } from "@yuki/native";
 import { emptyUsage } from "../sessions/fold";
 import type { PriceCatalog } from "./pricing";
 
@@ -174,119 +176,38 @@ export function evaluateUsageRow(
 }
 
 export function emptyUsageTotals(): UsageTotals {
-  return {
-    requests: 0,
-    failed: 0,
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    cacheWrite1h: 0,
-    reasoning: 0,
-    total: 0,
-    cost: 0,
-    providerCost: 0,
-    unpriced: 0,
-    unpricedTokens: 0,
-    cacheReportedRequests: 0,
-    cacheReportedPrompt: 0,
-    cacheReportedRead: 0,
-    cacheSavings: 0,
-  };
+  return new UsageAccumulator().toUsageTotals();
 }
 
 export class UsageAccumulator {
-  requests = 0;
-  estimated = 0;
-  childTokens = 0;
-  childCost = 0;
-  childRequests = 0;
-  childUnpriced = 0;
-  failed = 0;
-  input = 0;
-  output = 0;
-  cacheRead = 0;
-  cacheWrite = 0;
-  cacheWrite1h = 0;
-  reasoning = 0;
-  hasReasoning = false;
-  total = 0;
-  cost = 0;
-  providerCost = 0;
-  pricedRequests = 0;
-  unpriced = 0;
-  unpricedTokens = 0;
-  cacheReportedRequests = 0;
-  cacheReportedPrompt = 0;
-  cacheReportedRead = 0;
-  cacheSavings = 0;
+  // Layout of native/core/usage.blood. The first 17 words are the dense
+  // hourly counters, followed by reasoning presence and child statistics.
+  readonly #values = new Float64Array(23);
 
   add(row: RawUsageRow, evaluated: EvaluatedUsage): void {
-    this.requests += 1;
-    if (
-      row.source === "legacy" ||
-      row.source === "delta" ||
-      row.source === "live"
-    ) {
-      this.estimated++;
-    }
-    if (row.parent !== null && row.parent !== "") {
-      this.childTokens += row.total;
-      this.childRequests++;
-      if (evaluated.priceKnown) {
-        this.childCost += evaluated.cost;
-      } else {
-        this.childUnpriced++;
-      }
-    }
-    if (row.status === "error") {
-      this.failed += 1;
-    }
-    this.input += row.input;
-    this.output += row.output;
-    this.cacheRead += row.cacheRead;
-    this.cacheWrite += row.cacheWrite;
-    this.cacheWrite1h += Math.max(0, row.cacheWrite1h ?? 0);
-    if (row.reasoning !== null) {
-      this.reasoning += row.reasoning;
-      this.hasReasoning = true;
-    }
-    this.total += row.total;
-    if (evaluated.priceKnown) {
-      this.pricedRequests += 1;
-      this.cost += evaluated.cost;
-      this.providerCost += evaluated.providerCost;
-      this.cacheSavings += evaluated.cacheSavings;
-    } else {
-      this.unpriced += 1;
-      this.unpricedTokens += row.total;
-    }
-    if (row.cacheReported) {
-      this.cacheReportedRequests += 1;
-      this.cacheReportedPrompt += row.input + row.cacheRead + row.cacheWrite;
-      this.cacheReportedRead += row.cacheRead;
-    }
+    addUsage(this.#values, row, evaluated);
   }
 
-  toUsageTotals(): UsageTotals {
+  toUsageTotals(): Required<UsageTotals> {
+    const v = this.#values;
     return {
-      requests: this.requests,
-      failed: this.failed,
-      input: this.input,
-      output: this.output,
-      cacheRead: this.cacheRead,
-      cacheWrite: this.cacheWrite,
-      cacheWrite1h: this.cacheWrite1h,
-      reasoning: this.reasoning,
-      total: this.total,
-      cost: this.cost,
-      providerCost: this.providerCost,
-      unpriced: this.unpriced,
-      unpricedTokens: this.unpricedTokens,
-      cacheReportedRequests: this.cacheReportedRequests,
-      cacheReportedPrompt: this.cacheReportedPrompt,
-      cacheReportedRead: this.cacheReportedRead,
-      cacheSavings: this.cacheSavings,
+      requests: v[0] ?? 0,
+      failed: v[1] ?? 0,
+      input: v[2] ?? 0,
+      output: v[3] ?? 0,
+      cacheRead: v[4] ?? 0,
+      cacheWrite: v[5] ?? 0,
+      cacheWrite1h: v[6] ?? 0,
+      reasoning: v[7] ?? 0,
+      total: v[8] ?? 0,
+      cost: v[9] ?? 0,
+      providerCost: v[10] ?? 0,
+      unpriced: v[11] ?? 0,
+      unpricedTokens: v[12] ?? 0,
+      cacheReportedRequests: v[13] ?? 0,
+      cacheReportedPrompt: v[14] ?? 0,
+      cacheReportedRead: v[15] ?? 0,
+      cacheSavings: v[16] ?? 0,
     };
   }
 
@@ -296,146 +217,85 @@ export class UsageAccumulator {
     provider: string,
     model: string,
   ): UsageHourBucket {
-    return {
-      hour,
-      agentId,
-      provider,
-      model,
-      requests: this.requests,
-      failed: this.failed,
-      input: this.input,
-      output: this.output,
-      cacheRead: this.cacheRead,
-      cacheWrite: this.cacheWrite,
-      cacheWrite1h: this.cacheWrite1h,
-      reasoning: this.reasoning,
-      total: this.total,
-      cacheReportedRequests: this.cacheReportedRequests,
-      cacheReportedPrompt: this.cacheReportedPrompt,
-      cacheReportedRead: this.cacheReportedRead,
-      cost: this.cost,
-      providerCost: this.providerCost,
-      unpriced: this.unpriced,
-      unpricedTokens: this.unpricedTokens,
-      cacheSavings: this.cacheSavings,
-    };
+    return { hour, agentId, provider, model, ...this.toUsageTotals() };
   }
 
+  #conversation(): ConversationUsageTotals {
+    const t = this.toUsageTotals();
+    return {
+      requests: t.requests,
+      input: t.input,
+      output: t.output,
+      cacheRead: t.cacheRead,
+      cacheWrite: t.cacheWrite,
+      cacheWrite1h: t.cacheWrite1h,
+      reasoning: this.#values[17] === 1 ? t.reasoning : null,
+      total: t.total,
+      cost: t.requests > t.unpriced ? t.cost : null,
+      providerCost: t.providerCost,
+      unpriced: t.unpriced,
+      unpricedTokens: t.unpricedTokens,
+      cacheReportedPrompt: t.cacheReportedPrompt,
+      cacheReportedRead: t.cacheReportedRead,
+      cacheSavings: t.cacheSavings,
+    };
+  }
   toTaskTokenTotals(): TaskTokenTotals | null {
-    if (this.requests === 0) {
+    const totals = this.#conversation();
+    if (totals.requests === 0) {
       return null;
     }
+    const childRequests = this.#values[19] ?? 0;
+    const childUnpriced = this.#values[22] ?? 0;
     return {
-      requests: this.requests,
-      estimatedRequests: this.estimated,
-      childRequests: this.childRequests,
-      childTokens: this.childTokens,
-      childCost:
-        this.childRequests > this.childUnpriced ? this.childCost : null,
-      childUnpriced: this.childUnpriced,
-      input: this.input,
-      output: this.output,
-      cacheRead: this.cacheRead,
-      cacheWrite: this.cacheWrite,
-      cacheWrite1h: this.cacheWrite1h,
-      reasoning: this.hasReasoning ? this.reasoning : null,
-      total: this.total,
-      cost: this.pricedRequests > 0 ? this.cost : null,
-      providerCost: this.providerCost,
-      unpriced: this.unpriced,
-      unpricedTokens: this.unpricedTokens,
-      cacheReportedPrompt: this.cacheReportedPrompt,
-      cacheReportedRead: this.cacheReportedRead,
-      cacheSavings: this.cacheSavings,
+      ...totals,
+      estimatedRequests: this.#values[18] ?? 0,
+      childRequests,
+      childTokens: this.#values[20] ?? 0,
+      childCost: childRequests > childUnpriced ? (this.#values[21] ?? 0) : null,
+      childUnpriced,
     };
   }
-
   toConversationMemberUsage(agentId: string | null): ConversationMemberUsage {
-    return {
-      agentId,
-      requests: this.requests,
-      input: this.input,
-      output: this.output,
-      cacheRead: this.cacheRead,
-      cacheWrite: this.cacheWrite,
-      cacheWrite1h: this.cacheWrite1h,
-      reasoning: this.hasReasoning ? this.reasoning : null,
-      total: this.total,
-      cost: this.pricedRequests > 0 ? this.cost : null,
-      providerCost: this.providerCost,
-      unpriced: this.unpriced,
-      unpricedTokens: this.unpricedTokens,
-      cacheReportedPrompt: this.cacheReportedPrompt,
-      cacheReportedRead: this.cacheReportedRead,
-      cacheSavings: this.cacheSavings,
-    };
+    return { agentId, ...this.#conversation() };
   }
-
   toConversationUsage(
     conversationId: string,
     members: ConversationMemberUsage[],
   ): ConversationUsage | null {
-    if (this.requests === 0) {
-      return null;
-    }
-    return {
-      conversationId,
-      requests: this.requests,
-      input: this.input,
-      output: this.output,
-      cacheRead: this.cacheRead,
-      cacheWrite: this.cacheWrite,
-      cacheWrite1h: this.cacheWrite1h,
-      reasoning: this.hasReasoning ? this.reasoning : null,
-      total: this.total,
-      cost: this.pricedRequests > 0 ? this.cost : null,
-      providerCost: this.providerCost,
-      unpriced: this.unpriced,
-      unpricedTokens: this.unpricedTokens,
-      cacheReportedPrompt: this.cacheReportedPrompt,
-      cacheReportedRead: this.cacheReportedRead,
-      cacheSavings: this.cacheSavings,
-      members,
-    };
+    const totals = this.#conversation();
+    return totals.requests === 0
+      ? null
+      : { conversationId, ...totals, members };
   }
-
   toSessionUsage(): Usage {
+    const t = this.toUsageTotals();
     return {
       ...emptyUsage(),
-      input: this.input,
-      output: this.output,
-      cacheRead: this.cacheRead,
-      cacheWrite: this.cacheWrite,
-      ...(this.hasReasoning ? { reasoning: this.reasoning } : {}),
-      totalTokens:
-        this.total ||
-        this.input + this.output + this.cacheRead + this.cacheWrite,
-      cost: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        total: this.cost,
-      },
+      input: t.input,
+      output: t.output,
+      cacheRead: t.cacheRead,
+      cacheWrite: t.cacheWrite,
+      ...(this.#values[17] === 1 ? { reasoning: t.reasoning } : {}),
+      totalTokens: t.total || t.input + t.output + t.cacheRead + t.cacheWrite,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: t.cost },
     };
   }
-
   toMemberSpend(): MemberSpend {
-    if (this.requests === 0) {
+    const t = this.toUsageTotals();
+    if (t.requests === 0) {
       return { input: null, output: null, cache: null };
     }
     return {
-      input: { value: this.input, coverage: "complete" },
-      output: { value: this.output, coverage: "complete" },
+      input: { value: t.input, coverage: "complete" },
+      output: { value: t.output, coverage: "complete" },
       cache:
-        this.cacheReportedRequests === 0
+        t.cacheReportedRequests === 0
           ? null
           : {
-              value: this.cacheRead + this.cacheWrite,
+              value: t.cacheRead + t.cacheWrite,
               coverage:
-                this.cacheReportedRequests === this.requests
-                  ? "complete"
-                  : "partial",
+                t.cacheReportedRequests === t.requests ? "complete" : "partial",
             },
     };
   }
