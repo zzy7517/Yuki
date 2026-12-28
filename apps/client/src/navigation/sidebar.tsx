@@ -2,24 +2,17 @@ import { type Point, signal, View, type JSX } from "nsh";
 import { PaneHandle } from "../components";
 import { ChatList } from "./chat-list";
 import { uiText } from "../i18n";
-import { colors, sizes, space } from "../ui";
+import { colors, sizes } from "../ui";
 import { chromeBackdrop, chromeSurface } from "../ui/desktop-frame";
 import { useSidebarLayout, type DesktopSidebarProps } from "./sidebar-layout";
 import { SidebarHeader } from "./sidebar-header";
 import { SidebarDestinations } from "./sidebar-destinations";
 import { InboxReadMenu, useNavigationCounts } from "./navigation-inbox";
 
-/**
- * Reserve the toolbar and at least two rows of the chat list. What is above it gives way
- * first: the navigation's own items are fixed, and the inbox section among them is the one
- * part that shrinks (`InboxSection`), its rows scrolling inside what is left.
- */
-const chatListLeast = space[32] + space[48] * 2 + space[24];
-
 export function DesktopSidebar(props: DesktopSidebarProps): JSX.Element {
   const c = colors();
   const layout = useSidebarLayout(props);
-  const { leader, sidebarWidth, attachSidebar, holdsFocus } = layout;
+  const { sidebarWidth, attachSidebar, holdsFocus } = layout;
   const counts = useNavigationCounts();
   const selectedChat = (): string => counts.selectedChat(props);
   const locate = signal<{ id: string } | undefined>();
@@ -68,9 +61,7 @@ export function DesktopSidebar(props: DesktopSidebarProps): JSX.Element {
         style={{
           flexGrow: 1,
           flexShrink: props.collapsed ? 1 : 0,
-          flexBasis: props.collapsed
-            ? 0
-            : chatListLeast + (leader() ? space[48] * 2 : 0),
+          flexBasis: props.collapsed ? 0 : layout.chatListLeast(),
           minHeight: 0,
         }}
       >

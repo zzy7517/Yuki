@@ -28,7 +28,6 @@ export const conversationsMessages = {
   chatUnknownFolder: ["Unavailable project", "项目暂不可用"],
   chatNewInProject: ["New chat in {{project}}", "在「{{project}}」中新建聊天"],
   chatLinkedProjects: ["Also linked to {{names}}", "同时关联 {{names}}"],
-  sidebarClassic: ["Classic", "经典"],
   sidebarTasks: ["Tasks", "任务"],
   sidebarTaskOptions: ["Sort and filter tasks", "任务排序与筛选"],
   sidebarBacklog: ["Show backlog", "显示积压任务"],

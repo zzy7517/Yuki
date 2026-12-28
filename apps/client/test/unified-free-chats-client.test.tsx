@@ -268,7 +268,9 @@ test("task mode keeps cross-project children under a completed parent without a 
   expect(app.shows(`${side}text:全部项目`)).toBe(false);
   expect(app.shows(`${side}label:按项目筛选`)).toBe(false);
   expect(app.shows("id:project-task-t101 >> text:Setsuna")).toBe(true);
-  expect(app.shows("id:project-task-t346 >> text:#346 切会话")).toBe(true);
+  expect(app.shows("id:desktop-sidebar >> label:#346 切会话")).toBe(true);
+  expect(app.shows("id:project-task-t346 >> text:切会话")).toBe(true);
+  expect(app.shows("id:project-task-t346 >> text:#346")).toBe(true);
   expect(
     app.shows("id:project-task-t346 >> text:来自 #331 会话 · Setsuna · 积压"),
   ).toBe(true);
@@ -283,7 +285,7 @@ test("task mode keeps cross-project children under a completed parent without a 
   expect(app.shows("id:project-task-t346")).toBe(false);
   await app.press(`${side}label:全部展开`);
   await app.waitFor("id:project-task-t346");
-  await app.press(`${side}role:tab[经典]`);
+  await app.press(`${side}role:tab[项目]`);
   expect(app.shows("id:center-subagent-timeline")).toBe(true);
   await app.waitFor(`${side}text:架构讨论`);
   // Cmd+K locates tasks by project name (alone or combined with title) across projects.

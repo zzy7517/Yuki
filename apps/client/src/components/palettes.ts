@@ -35,6 +35,7 @@ function colors(
     strongInk: f.text,
     ...readingColors(f.text, f.blue, f.green, true),
     muted: f.subtext0,
+    laterInk: f.subtext0,
     mutedInk: f.subtext1,
     faint: f.overlay1,
     border: f.surface0,

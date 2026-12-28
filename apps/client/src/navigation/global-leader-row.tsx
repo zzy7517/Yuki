@@ -18,7 +18,7 @@ import {
   sizes,
   hoverFade,
   StatusDot,
-  avatar,
+  icon,
   border,
   radius,
   space,
@@ -27,7 +27,9 @@ import {
 import { RunningChats } from "./project-folder";
 import { YukiMark } from "./yuki-mark";
 
-const rowHeight = 76;
+const rowHeight = space[64];
+const rowInset = space[4];
+export const leaderBlockHeight = rowHeight + rowInset * 2;
 const portrait = 52;
 const railPortrait = 36;
 
@@ -115,7 +117,8 @@ export function GlobalLeaderRow(props: {
         flexShrink: 0,
         height: props.collapsed === true ? portrait : rowHeight,
         marginHorizontal: space[8],
-        marginVertical: space[8] + space[2],
+        marginVertical:
+          props.collapsed === true ? space[8] + space[2] : rowInset,
         paddingHorizontal: props.collapsed === true ? 0 : space[8],
         gap: narrow() ? space[8] : space[12],
         justifyContent: "center",
@@ -158,8 +161,9 @@ export function GlobalLeaderRow(props: {
         <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
           <View style={{ ...row, gap: space[8] }}>
             <Label
-              variant="subtitle"
+              variant="body"
               weight={weight.strong}
+              tone="ink"
               lines={1}
               style={{ flexShrink: 0 }}
             >
@@ -177,7 +181,7 @@ export function GlobalLeaderRow(props: {
                 {(runtime) => (
                   <RuntimeMark
                     runtime={runtime()}
-                    size={avatar.sm}
+                    size={icon.sm}
                     testID="global-leader-runtime-mark"
                   />
                 )}
@@ -210,7 +214,7 @@ export function GlobalLeaderRow(props: {
             </If>
           </View>
           <Label
-            variant="small"
+            variant="caption"
             tone={count() ? "mutedInk" : "muted"}
             lines={1}
           >

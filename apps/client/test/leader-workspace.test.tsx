@@ -860,7 +860,7 @@ test("home opens the existing Leader with its history, pinned once and protected
   expect(app.shows("label:Archive")).toBe(false);
 });
 
-test("desktop keeps the double-height Leader above the scrolling projects on short and tall windows", async () => {
+test("desktop pins the Leader above the list toolbar on short and tall windows", async () => {
   for (const height of [600, 800, 1080]) {
     const app = await workspace({
       address: "global-home-bound-sidebar",
@@ -872,7 +872,7 @@ test("desktop keeps the double-height Leader above the scrolling projects on sho
     expect(app.shows(`${side}label:Inbox`)).toBe(true);
     const row = expectPresent(app.layout(entry));
     const avatar = expectPresent(app.layout("id:global-leader-avatar"));
-    expect(row.height).toBe(76);
+    expect(row.height).toBe(64);
     expect(row.width).toBeGreaterThanOrEqual(270);
     expect(avatar.width).toBe(52);
     expect(avatar.clipped).toBe(false);
@@ -882,7 +882,8 @@ test("desktop keeps the double-height Leader above the scrolling projects on sho
     const center = (row.y + row.height / 2) / height;
     expect(center).toBeLessThan(0.48);
     const tools = expectPresent(app.layout("id:chat-list-head"));
-    expect(row.y - tools.y - tools.height).toBeLessThanOrEqual(12);
+    expect(tools.y).toBeGreaterThanOrEqual(row.y + row.height);
+    expect(tools.y - row.y - row.height).toBeLessThanOrEqual(8);
     if (height === 600) {
       for (const name of ["site", "duo", "legacy", "loose"]) {
         await app.press(side + "label:Expand " + name);
@@ -984,7 +985,7 @@ test("opening a topic link skips setup, and a late home response leaves the chat
   });
   await app.waitFor("text:Working on it.");
   expect(called(app, "call:conversations.ensureGlobalLeader")).toBe(false);
-  expect(expectPresent(app.layout("id:global-leader-row")).height).toBe(76);
+  expect(expectPresent(app.layout("id:global-leader-row")).height).toBe(64);
   await app.press(`${side}label:Leader`);
   await app.waitFor("text:Opening Leader…");
   await app.press(`${side}label:Free chats`);
@@ -1317,7 +1318,7 @@ test("desktop combines project and Leader above the tasks while preserving the p
   const home = `${side}label:Leader`;
   const task = `${side}label:#480 Ship the header`;
   const before = expectPresent(app.layout(home));
-  expect(before.height).toBe(76);
+  expect(before.height).toBe(64);
   expect(app.shows("id:project-running-site >> text:1")).toBe(true);
   expect(app.shows("id:project-alert-site")).toBe(true);
   await app.press(`${side}label:Expand site`);
@@ -2144,7 +2145,11 @@ for (const mode of ["light", "dark"] as const) {
     // Resting folded projects with no unread (with active task, with chats only, empty)
     // share the exact same resting typography and transparent background.
     for (const id of ["api", "duo", "bare"]) {
-      expect(title(id).fontWeight).toBe(weight.regular);
+      expect(title(id).fontSize).toBe(13);
+      expect(
+        expectPresent(app.layout(`${side}id:project-heading-${id}`)).height,
+      ).toBe(28);
+      expect(title(id).fontWeight).toBe(weight.medium);
       expect(title(id).color).toBe(`${c.mutedInk}ff`);
       expect(isTransparent(rowBg(id))).toBe(true);
     }
@@ -2157,7 +2162,7 @@ for (const mode of ["light", "dark"] as const) {
     // Expanding an unselected project does not highlight its heading.
     await app.press(`${side}label:Expand duo`);
     await app.waitFor(`${side}label:duo main`);
-    expect(title("duo").fontWeight).toBe(weight.regular);
+    expect(title("duo").fontWeight).toBe(weight.medium);
     expect(title("duo").color).toBe(`${c.mutedInk}ff`);
     expect(isTransparent(rowBg("duo"))).toBe(true);
 
@@ -2166,7 +2171,7 @@ for (const mode of ["light", "dark"] as const) {
     await app.press(`${side}label:duo main`);
     await app.waitFor("text:On it.");
     expect(selected(app, `${side}label:duo main`)).toBe(true);
-    expect(title("duo").fontWeight).toBe(weight.regular);
+    expect(title("duo").fontWeight).toBe(weight.medium);
     expect(title("duo").color).toBe(`${c.mutedInk}ff`);
     expect(isTransparent(rowBg("duo"))).toBe(true);
 
@@ -2178,14 +2183,14 @@ for (const mode of ["light", "dark"] as const) {
 
     await app.press(`${side}label:Expand duo`);
     expect(selected(app, `${side}label:duo main`)).toBe(true);
-    expect(title("duo").fontWeight).toBe(weight.regular);
+    expect(title("duo").fontWeight).toBe(weight.medium);
     expect(title("duo").color).toBe(`${c.mutedInk}ff`);
     expect(isTransparent(rowBg("duo"))).toBe(true);
 
     // Selecting a child task follows the exact same expanded/folded highlight rule as a chat.
     await app.press(`${side}label:Expand api`);
     await app.waitFor(`${side}id:project-task-task-api`);
-    expect(title("api").fontWeight).toBe(weight.regular);
+    expect(title("api").fontWeight).toBe(weight.medium);
     expect(title("api").color).toBe(`${c.mutedInk}ff`);
     expect(isTransparent(rowBg("api"))).toBe(true);
 
@@ -2193,7 +2198,7 @@ for (const mode of ["light", "dark"] as const) {
     await app.waitUntil(
       () => selected(app, `${side}id:project-task-task-api`) === true,
     );
-    expect(title("api").fontWeight).toBe(weight.regular);
+    expect(title("api").fontWeight).toBe(weight.medium);
     expect(title("api").color).toBe(`${c.mutedInk}ff`);
     expect(isTransparent(rowBg("api"))).toBe(true);
 
@@ -2206,7 +2211,7 @@ for (const mode of ["light", "dark"] as const) {
     // Returning to Leader clears the folded project's selected highlight.
     await app.press(`${side}label:Leader`);
     await app.waitFor("text:Hi.");
-    expect(title("api").fontWeight).toBe(weight.regular);
+    expect(title("api").fontWeight).toBe(weight.medium);
     expect(title("api").color).toBe(`${c.mutedInk}ff`);
     expect(isTransparent(rowBg("api"))).toBe(true);
 

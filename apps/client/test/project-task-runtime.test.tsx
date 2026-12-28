@@ -39,14 +39,14 @@ test("project task rows show each executor runtime beside the title", async () =
   expect(app.shows("id:project-task-task-codex >> text:🦊")).toBe(false);
   const status = expectPresent(app.layout("id:project-task-task-codex"));
   const rail = expectPresent(app.layout("id:desktop-sidebar"));
-  expect(status.x - rail.x).toBe(space[40]);
+  expect(status.x - rail.x).toBe(space[32]);
   const logo = expectPresent(app.layout(mark("task-codex", "codex")));
   const title = expectPresent(
     app.layout(`${side}label:#150 Codex row >> text:Codex row`),
   );
-  expect(logo.width).toBe(avatar.sm);
+  expect(logo.width).toBe(icon.sm);
   expect(logo.x).toBeGreaterThan(status.x);
-  expect(title.x).toBeGreaterThan(logo.x + logo.width - 1);
+  expect(title.x - logo.x - logo.width).toBe(6);
 });
 
 test("unassigned, missing and unmarked runtimes draw no brand", async () => {
@@ -113,11 +113,11 @@ for (const scheme of ["light", "dark"] as const) {
     );
     const status = expectPresent(app.layout("id:project-task-task-long"));
     expect(logo.clipped).toBe(false);
-    expect(logo.width).toBe(avatar.sm);
+    expect(logo.width).toBe(icon.sm);
     expect(title.x).toBeGreaterThanOrEqual(logo.x + logo.width);
     expect(title.x + title.width).toBeLessThanOrEqual(row.x + row.width + 1);
     expect(logo.x).toBeGreaterThanOrEqual(status.x + icon.sm);
-    expect(row.height).toBe(space[32]);
+    expect(row.height).toBe(26);
   });
 }
 
