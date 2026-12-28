@@ -6,7 +6,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type {
   GitRunner,
   TakingInput,
@@ -14,12 +14,19 @@ import type {
   Worktree,
   WorktreeInput,
 } from "../worktree-types";
-import { LayerCli, layerBinary, parseLayerCliError } from "./cli";
+import {
+  isRetainedTeardownError,
+  LayerCli,
+  layerBinary,
+  parseLayerCliError,
+} from "./cli";
 import { serializeLayer } from "./serialize";
+import { readRawSandboxSlots, type RawSandboxSlot } from "./slots";
 
 import {
   rootOf,
   fileOf,
+  canonicalLockKey,
   marker,
   missing,
   directoryDefinitelyGone,
@@ -121,7 +128,7 @@ export async function prepareLayer(
 ): Promise<Worktree | "occupied" | undefined> {
   const { path, cwd, branch, base, resolvedStart } = opening;
   let { baseGone } = opening;
-  return serializeLayer(fileOf(path), async () => {
+  return serializeLayer(await canonicalLockKey(path), async () => {
     let layer = await readLayerRecord(path);
     const hasKnownBranch = (input.known ?? "") !== "";
     // A saved layer outlives its mount. Check ownership before opening it, even
@@ -135,6 +142,7 @@ export async function prepareLayer(
     ) {
       return "occupied";
     }
+    let newlyRegistered = false;
     if (!layer) {
       if (branch === undefined || branch === "") {
         await checkOrphan(path);
@@ -206,6 +214,7 @@ export async function prepareLayer(
           },
           registerTaskRecord,
         ));
+      newlyRegistered = true;
     }
     if (
       layer.source !== input.projectPath ||
@@ -213,29 +222,87 @@ export async function prepareLayer(
     ) {
       throw new Error("The task directory belongs to a different project");
     }
-    const created = await openLayer(runner, await cliFor(path), path, layer);
-    const on = await git(runner, path, "branch", "--show-current");
-    return {
-      path,
-      cwd,
-      created,
-      branch: on || layer.branch,
-      layerfs: true,
-      ...(baseGone ? { baseGone } : {}),
-    };
+    try {
+      const created = await openLayer(runner, await cliFor(path), path, layer);
+      const on = await git(runner, path, "branch", "--show-current");
+      return {
+        path,
+        cwd,
+        created,
+        branch: on || layer.branch,
+        layerfs: true,
+        ...(baseGone ? { baseGone } : {}),
+      };
+    } catch (error) {
+      // Only roll back a brand-new `ready: false` registration created by this call so a
+      // failed mount (e.g. `Capacity`) or checkout init never leaves orphan metadata/dirs
+      // that force a retry onto a duplicate alternate slot (`task-N-<hash>`).
+      if (newlyRegistered) {
+        await rollbackNewLayer(path, layer);
+      }
+      throw error;
+    }
   });
+}
+
+async function rollbackNewLayer(
+  path: string,
+  layer: RecordOfLayer,
+): Promise<void> {
+  let current: RecordOfLayer | undefined = undefined;
+  try {
+    current = await readLayerRecord(path);
+  } catch {
+    // Unreadable record means unknown: never delete metadata we cannot verify.
+    return;
+  }
+  // Never roll back once the workspace has been published as ready.
+  if (current !== undefined && (current.id !== layer.id || current.ready)) {
+    return;
+  }
+  const cli = await cliFor(path).catch(() => {});
+  const state = await probeMount(path).catch(() => "broken" as const);
+  if (state === "broken") {
+    return;
+  }
+  if (cli) {
+    // Best-effort commit before unmount so a mount dirtied by `initializeLayerCheckout` does
+    // not get refused with `Dirty`; also attempt unmount when empty in case a daemon slot exists.
+    if (state === "mounted") {
+      await cli
+        .call("workspace", "commit", `host:${layer.id}`, "-m", "Rollback")
+        .catch(() => {});
+    }
+    const unmounted = await cli
+      .call("workspace", "unmount", `host:${layer.id}`)
+      .then((reply) => reply.ok === true)
+      .catch(
+        (error: unknown) => parseLayerCliError(error)?.error === "NotFound",
+      );
+    if (!unmounted) {
+      return;
+    }
+  } else if (state === "mounted") {
+    return;
+  }
+  await rmdir(path).catch(() => {});
+  if (cli) {
+    await cli.call("branch", "remove", layer.project, layer.id).catch(() => {});
+  }
+  await unlink(fileOf(path)).catch(() => {});
 }
 
 /**
  * Handle `removeDeadWorktree` for LayerFS directories:
  * - Refuses active or recoverable `ready: true` workspaces whose source project still exists;
  * - Cleans up half-created failed workspaces (`ready: false`) and dead workspaces whose source
- *   repository is permanently gone (unmounting first if mounted, removing `.layerfs/task-*.json`,
- *   and pruning unreferenced `tasks/p*` snapshots).
+ *   repository is permanently gone (unmounting mounted or ghost daemon slots first, refusing to
+ *   unlink metadata on `Retained` custody, removing `.layerfs/task-*.json`, and pruning
+ *   unreferenced `tasks/p*` snapshots).
  */
 export async function removeDeadLayer(path: string): Promise<boolean> {
   const within = resolve(path);
-  return serializeLayer(fileOf(within), async () => {
+  return serializeLayer(await canonicalLockKey(within), async () => {
     const layer = await readLayerRecord(within);
     if (!layer) {
       await checkOrphan(within);
@@ -273,6 +340,31 @@ export async function removeDeadLayer(path: string): Promise<boolean> {
         }
       });
     } else {
+      // Directory is absent/empty: check whether the daemon still holds a ghost slot before
+      // unlinking `.layerfs/<dir>.json` so we never leave an unattributed ghost slot behind.
+      if (cli) {
+        const raw = await readRawSandboxSlots(worktreesRoot, cli);
+        if (raw === undefined) {
+          throw new Error(
+            "Could not verify LayerFS sandbox state before removing dead workspace",
+          );
+        }
+        const ghostSlot = raw.entries.find(
+          (entry) => entry.workspace === `host:${layer.id}`,
+        );
+        if (ghostSlot !== undefined) {
+          if (ghostSlot.retained) {
+            throw new Error(RETAINED_DETAIL);
+          }
+          await cli
+            .call("workspace", "unmount", ghostSlot.workspace)
+            .catch((error: unknown) => {
+              if (parseLayerCliError(error)?.error !== "NotFound") {
+                throw error;
+              }
+            });
+        }
+      }
       await rm(within, { recursive: true, force: true });
     }
 
@@ -299,17 +391,40 @@ export type LayerUnmountResult =
   | { readonly outcome: "unmounted" }
   | {
       readonly outcome: "skipped";
-      readonly reason: "not-layerfs" | "not-mounted" | "busy" | "broken";
+      readonly reason:
+        | "not-layerfs"
+        | "not-mounted"
+        | "busy"
+        | "broken"
+        | "retained";
       readonly detail?: string;
     }
   | { readonly outcome: "failed"; readonly error: string };
 
+const RETAINED_DETAIL =
+  "LayerFS retained teardown custody; release after active mounts clear and the daemon restarts";
+
+function findMatchingRawSlot(
+  entries: readonly RawSandboxSlot[],
+  candidatePaths: ReadonlySet<string>,
+  layer: RecordOfLayer | undefined,
+): RawSandboxSlot | undefined {
+  const layerHandle = layer === undefined ? undefined : `host:${layer.id}`;
+  return entries.find(
+    (entry) =>
+      (entry.path !== "" && candidatePaths.has(resolve(entry.path))) ||
+      (layerHandle !== undefined && entry.workspace === layerHandle),
+  );
+}
+
 /**
- * Safely checkpoint and unmount a mounted LayerFS task workspace without deleting its snapshot,
- * branch, uncommitted changes, or task record.
+ * Safely checkpoint and unmount a mounted LayerFS task workspace — including ghost slots whose
+ * directory was removed while the daemon still holds a slot, and orphan duplicate slots —
+ * without deleting `ready: true` snapshots, branches, uncommitted changes, or task records.
  *
- * Unlike `takeLayer`, this never passes `--discard` or `--force`, never removes the LayerFS
- * branch or `.layerfs/<task>.json`, and safely skips mounts reported as `Busy` or unresponsive.
+ * Fail-closed on unreadable sandbox state or `Retained` custody (`do not resend`), never passes
+ * `--discard` or `--force`, never kills external processes, and safely skips `Busy` or
+ * unresponsive mounts so callers can move on to the next reclaimable slot.
  */
 export async function unmountLayer(
   path: string,
@@ -322,15 +437,44 @@ export async function unmountLayer(
   if (parent !== resolvedRoot && parent !== canonicalRoot) {
     return { outcome: "skipped", reason: "not-layerfs" };
   }
-  return serializeLayer(fileOf(within), async () => {
-    const layer = await readLayerRecord(within).catch(() => {});
-    if (!layer || !layer.ready) {
+  const dirName = basename(within);
+  const normalizedInRoot = join(resolvedRoot, dirName);
+  const candidatePaths = new Set<string>([
+    within,
+    normalizedInRoot,
+    join(canonicalRoot, dirName),
+  ]);
+
+  return serializeLayer(await canonicalLockKey(normalizedInRoot), async () => {
+    const rawLayer = await readLayerRecord(normalizedInRoot).catch(() => null);
+    const layer = rawLayer ?? undefined;
+
+    const cli = await cliFor(normalizedInRoot).catch(() => {});
+    if (cli === undefined) {
       return { outcome: "skipped", reason: "not-layerfs" };
     }
-    const mountState = await probeMount(within).catch(() => "broken" as const);
-    if (mountState === "unmounted") {
-      return { outcome: "skipped", reason: "not-mounted" };
+    const sandbox = await readRawSandboxSlots(resolvedRoot, cli);
+    if (sandbox === undefined) {
+      // Read failure means unknown: never risk resending unmount to a Retained slot.
+      return {
+        outcome: "failed",
+        error: "Could not read LayerFS sandbox state before unmounting",
+      };
     }
+
+    const slot = findMatchingRawSlot(sandbox.entries, candidatePaths, layer);
+    if (slot === undefined && layer === undefined) {
+      return { outcome: "skipped", reason: "not-layerfs" };
+    }
+    if (slot?.retained === true) {
+      return {
+        outcome: "skipped",
+        reason: "retained",
+        detail: RETAINED_DETAIL,
+      };
+    }
+
+    const mountState = await probeMount(within).catch(() => "broken" as const);
     if (mountState === "broken") {
       return {
         outcome: "skipped",
@@ -338,10 +482,43 @@ export async function unmountLayer(
         detail: "The workspace mount is unresponsive (I/O error)",
       };
     }
+
+    if (slot === undefined) {
+      return {
+        outcome: "skipped",
+        reason: layer?.ready === true ? "not-mounted" : "not-layerfs",
+      };
+    }
+
+    const handle = slot.workspace;
+    const recordMatchesSlot = layer !== undefined && slot.branch === layer.id;
+
     try {
-      const cli = await cliFor(within);
-      await save(cli, within, layer);
-      const reply = await cli.call("workspace", "unmount", `host:${layer.id}`);
+      if (mountState === "mounted" && recordMatchesSlot && layer.ready) {
+        await save(cli, within, layer);
+      } else {
+        // Best-effort checkpoint for ghost or mismatched/unready slots, but abort immediately
+        // if LayerFS reports Retained custody (`do not resend`) so we never resend unmount.
+        try {
+          await cli.call(
+            "workspace",
+            "commit",
+            handle,
+            "-m",
+            "Save task workspace",
+          );
+        } catch (commitError) {
+          const parsedCommit = parseLayerCliError(commitError);
+          if (isRetainedTeardownError(parsedCommit)) {
+            return {
+              outcome: "skipped",
+              reason: "retained",
+              detail: parsedCommit?.message ?? RETAINED_DETAIL,
+            };
+          }
+        }
+      }
+      const reply = await cli.call("workspace", "unmount", handle);
       if (reply.ok !== true) {
         return {
           outcome: "failed",
@@ -349,7 +526,15 @@ export async function unmountLayer(
         };
       }
       // Best-effort cleanup of the now-empty mountpoint after LayerFS confirmed unmount.
-      await rmdir(within).catch(() => undefined);
+      await rmdir(within).catch(() => {});
+      // Half-created failed workspaces (`ready: false`) whose record matches the released slot
+      // carry no committed user branch to reopen; reclaim their orphan record and branch.
+      if (recordMatchesSlot && !layer.ready) {
+        await cli
+          .call("branch", "remove", layer.project, layer.id)
+          .catch(() => {});
+        await unlink(fileOf(normalizedInRoot)).catch(() => {});
+      }
       return { outcome: "unmounted" };
     } catch (error) {
       const parsed = parseLayerCliError(error);
@@ -363,7 +548,17 @@ export async function unmountLayer(
         };
       }
       if (parsed?.error === "NotFound") {
+        if (mountState === "unmounted") {
+          await rmdir(within).catch(() => {});
+        }
         return { outcome: "skipped", reason: "not-mounted" };
+      }
+      if (isRetainedTeardownError(parsed)) {
+        return {
+          outcome: "skipped",
+          reason: "retained",
+          detail: parsed?.message ?? RETAINED_DETAIL,
+        };
       }
       return {
         outcome: "failed",
@@ -380,7 +575,7 @@ export async function takeLayer(
   input: TakingInput,
 ): Promise<WorktreeTaking | undefined> {
   const { path } = input;
-  return serializeLayer(fileOf(path), async () => {
+  return serializeLayer(await canonicalLockKey(path), async () => {
     const layer = await readLayerRecord(path);
     if (!layer) {
       await checkOrphan(path);

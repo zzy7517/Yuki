@@ -222,17 +222,39 @@ function run() {
       }
       const max = capacity();
       const alive = daemonAlive();
+      const omitNames = fs.existsSync(at("omit-sandbox-workspaces"))
+        ? new Set(
+            fs
+              .readFileSync(at("omit-sandbox-workspaces"), "utf8")
+              .split(/\r?\n/u)
+              .map((s) => s.trim())
+              .filter(Boolean),
+          )
+        : new Set();
       return answer({
         state: "ready",
         sandbox: "host",
         machine: hostMachine,
         workspace_capacity: max,
-        workspaces: mounted.map((item) => ({
-          workspace: item.workspace,
-          branch: item.branch,
-          path: item.path,
-          state: "ready",
-        })),
+        workspaces: mounted
+          .filter((item) => !omitNames.has(item.branch))
+          .map((item) => {
+            if (fs.existsSync(at(`retained-${item.branch}`))) {
+              return {
+                workspace: item.workspace,
+                branch: item.branch,
+                path: item.path,
+                state: "busy",
+                op: { name: "unmount", phase: "closing", started_at: null },
+              };
+            }
+            return {
+              workspace: item.workspace,
+              branch: item.branch,
+              path: item.path,
+              state: "ready",
+            };
+          }),
         daemons: [
           {
             store: "tasks",
@@ -360,20 +382,26 @@ function run() {
       save(load());
       return answer({ commit });
     case "workspace.unmount": {
-      const { path } = load();
+      const { path, branch } = load();
       const force = process.argv.includes("--force");
       const discard = process.argv.includes("--discard");
       fs.appendFileSync(
         at("unmounts.log"),
         `${JSON.stringify({ name, force, discard })}\n`,
       );
-      if (fs.existsSync(at("retained"))) {
+      if (
+        fs.existsSync(at("retained")) ||
+        fs.existsSync(at(`retained-${branch}`))
+      ) {
         refuse(
           "Failed",
           "teardown custody retained at Requests; do not resend",
         );
       }
-      if (!force && fs.existsSync(at("busy"))) {
+      if (
+        !force &&
+        (fs.existsSync(at("busy")) || fs.existsSync(at(`busy-${branch}`)))
+      ) {
         refuse("Busy");
       }
       if (!discard && fs.existsSync(at("dirty-on-unmount"))) {

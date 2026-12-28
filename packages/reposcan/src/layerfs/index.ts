@@ -19,6 +19,8 @@ export {
 } from "./workspace";
 export {
   hostMachineName,
+  isLayerCapacityDetail,
+  isRetainedTeardownError,
   LAYERFS_VERSION,
   linuxBundleArch,
   managedLayerBin,
@@ -28,9 +30,10 @@ export {
   type LayerCliError,
 } from "./cli";
 export {
-  layerMountedPaths,
   layerMountSnapshot,
+  matchLayerSlots,
   setLayerMaxWorkspaces,
+  type LayerMountSlot,
   type LayerMountSnapshot,
 } from "./slots";
 export {
