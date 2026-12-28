@@ -74,4 +74,45 @@ final class BlockingTests: XCTestCase {
         // process goes only when the call has been with the system for much longer.
         XCTAssertGreaterThan(CaptureTiming.wedgedAfter, CaptureTiming.requestGivesUpAfter)
     }
+
+    // The bug this pins: twenty page turns on an app that answered just inside the three-second
+    // limit took a minute, twice what the host waits for a request, and the scroll went on
+    // turning after the host had given up on it.
+    func testAScrollStopsTurningPagesOnceItsBudgetIsSpent() throws {
+        var clock: TimeInterval = 100
+        var sent = 0
+        let turned = try ScrollTiming.turn(20, now: { clock }) { _ in
+            sent += 1
+            clock += 4
+        }
+        XCTAssertEqual(turned, 4, "four turns of four seconds fit in \(Int(ScrollTiming.turnBudget)) seconds")
+        XCTAssertEqual(sent, turned, "no turn is sent once the budget is spent")
+        let cutShort = ScrollTiming.cutShort(turned: turned, of: 20)
+        XCTAssertEqual(cutShort.code, .internal)
+        XCTAssertTrue(cutShort.message.contains("4 of 20"), cutShort.message)
+    }
+
+    func testAFastScrollTurnsEveryPageAskedFor() throws {
+        var sent = 0
+        XCTAssertEqual(try ScrollTiming.turn(20, now: { 0 }) { _ in sent += 1 }, 20)
+        XCTAssertEqual(sent, 20)
+        // One page is the common scroll: it goes whatever the clock says.
+        XCTAssertEqual(try ScrollTiming.turn(1, now: { ScrollTiming.turnBudget + 100 }) { _ in sent += 1 }, 1)
+    }
+
+    func testATurnThatFailsEndsTheScrollWithThatFailure() {
+        struct Boom: Error {}
+        var sent = 0
+        XCTAssertThrowsError(try ScrollTiming.turn(5, now: { 0 }) { turn in
+            sent += 1
+            if turn == 2 { throw Boom() }
+        }) { error in XCTAssertTrue(error is Boom, "\(error)") }
+        XCTAssertEqual(sent, 3)
+    }
+
+    func testAScrollBudgetLeavesRoomInsideWhatTheHostWaits() {
+        // The host gives a request 30 seconds. The last turn may start just inside the budget and
+        // then take its own three seconds, and the reads around the action need the rest.
+        XCTAssertLessThan(ScrollTiming.turnBudget + 3, 30)
+    }
 }

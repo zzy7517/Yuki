@@ -674,7 +674,14 @@ final class Daemon {
         }
         return try performAction(
             p.actionId, clientId: p.clientId, method: "scroll", pid: p.expect.pid, window: window,
-            action: { for _ in 0..<p.pages { try AXActions.perform(resolved.handle, action) } },
+            action: {
+                // A turn in flight cannot be taken back; the budget keeps the next one from going,
+                // so a slow app is not still scrolling after the host has stopped waiting.
+                let turned = try ScrollTiming.turn(p.pages, now: { ProcessInfo.processInfo.systemUptime }) { _ in
+                    try AXActions.perform(resolved.handle, action)
+                }
+                if turned < p.pages { throw ScrollTiming.cutShort(turned: turned, of: p.pages) }
+            },
             result: { ActionResult(ref: p.ref, action: action, verification: $0) }
         )
     }

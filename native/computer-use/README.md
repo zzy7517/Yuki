@@ -286,6 +286,8 @@ params：`{"clientId":"…","actionId":"…","bundleId":"…"}`。只接受已�
 `scroll`：`{"clientId":"…","actionId":"…","expect":{…},"ref":"e5","direction":"down","pages":1}`
 
 - `direction` 是 `up`、`down`、`left`、`right`；`pages` 默认 1，上限 20。
+- 所有翻页一共最多 15 秒。App 回得慢、没翻完时不再翻，回 `internal`，话里说翻了几页。这是助手答过了（不是没回音），
+  所以下一次同样的调用是新的动作，不会被当成重放。
 - 只用控件自己的 `AXScrollUpByPage` 一类动作，没有回 `action_unsupported`。
 - 回法和 `click` 同形：`{"ref":"e5","delivery":"ax","action":"AXScrollDownByPage","verification":{"state":"…"}}`。
 
@@ -323,5 +325,5 @@ params：`{"clientId":"…","actionId":"…","bundleId":"…"}`。只接受已�
 ## 超时
 
 主机对每个请求等 30 秒，`state` 等 45 秒。helper 里取树、截图各有看门狗，不让一次调用卡死整个进程：读树连着读空后的
-重读一共 20 秒；截图 15 秒没回来请求先放弃，`state` 回没有截图的树。系统的那次调用本身还在跑，超过 45 秒进程以 75
-退出，主机重拉。
+重读一共 20 秒；截图 15 秒没回来请求先放弃，`state` 回没有截图的树；一次滚动的翻页一共 15 秒，没翻完就停下来说翻了几页。
+系统的那次调用本身还在跑，超过 45 秒进程以 75 退出，主机重拉。

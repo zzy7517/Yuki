@@ -747,7 +747,8 @@ export function computerMcpTools(deps: ComputerMcpToolDeps): HostTool[] {
           },
           pages: {
             type: "integer",
-            description: "How many pages, 1 to 20 (default 1).",
+            description:
+              "How many pages, 1 to 20 (default 1). A slow app may stop early; the reply then says how many it turned.",
           },
           screenshot: AFTER_PROPERTY,
         },

@@ -78,6 +78,44 @@ public enum CaptureTiming {
     public static let wedgedAfter: TimeInterval = 45
 }
 
+/// The time limit on all the page turns of one scroll, so that a slow app cannot keep a scroll
+/// going past the time the host gives a request. A turn already sent cannot be taken back; what
+/// the limit does is keep the next one from being sent, and say how many were sent.
+public enum ScrollTiming {
+    /// How long the page turns of one scroll may take together. One turn is itself cut off at
+    /// three seconds, so the last one may end three seconds past this: inside what the host
+    /// waits for a request, with the reads around the action counted.
+    public static let turnBudget: TimeInterval = 15
+
+    /// Turns `pages` times while `now` says there is time, and says how many were turned. The
+    /// first turn always goes: the clock only keeps a later one from being sent.
+    ///
+    /// `now` is injected so the rule can be driven by a test without sleeping.
+    public static func turn(
+        _ pages: Int, now: () -> TimeInterval, _ turn: (Int) throws -> Void
+    ) throws -> Int {
+        let deadline = now() + turnBudget
+        var turned = 0
+        while turned < pages {
+            if turned > 0, now() >= deadline { break }
+            try turn(turned)
+            turned += 1
+        }
+        return turned
+    }
+
+    /// The refusal for a scroll that stopped early. It is a refusal and not a result: the caller
+    /// asked for `pages` and got fewer. The helper has answered, so the host treats the next call
+    /// for the same scroll as a new action rather than a replay of this one.
+    public static func cutShort(turned: Int, of pages: Int) -> WireError {
+        WireError(
+            code: .internal,
+            message: "Scrolled \(turned) of \(pages) pages before the time ran out; the app answers slowly.",
+            hint: "Ask for fewer pages in one call."
+        )
+    }
+}
+
 /// The captures in flight, each counted until the system's own call is over.
 ///
 /// One that has been running for long means the screen capture daemon stopped answering this
