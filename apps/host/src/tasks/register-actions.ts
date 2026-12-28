@@ -43,5 +43,6 @@ export function registerTaskActions(
     board,
     runtime.execution.inbox,
     runtime.execution.questions,
+    runtime.deps.computerUse?.approvals,
   );
 }

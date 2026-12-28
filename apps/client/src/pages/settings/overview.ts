@@ -1,6 +1,7 @@
 import type {
   BoardTaskView,
   ChannelView,
+  ComputerUseStatus,
   HostPluginView,
   MachineView,
   McpServerView,
@@ -15,6 +16,7 @@ import type {
 import type { IconName } from "../../ui/icons";
 import { type Message, uiText, useText } from "../../i18n";
 import { type Features, useFeatures } from "../../services/features";
+import { computerUseStanding } from "../../services/computer-use";
 import type { AppearanceProps } from "./appearance";
 import { computed, effect, signal } from "nsh";
 import { agentsOnMachine } from "../../services/agent-machine";
@@ -35,7 +37,14 @@ interface SectionDescriptor {
   scope?: "view" | "edit" | "legacyRoster" | "machineLibrary";
   feature?: keyof Features | "customAgents";
   /** Overview summaries need live state even when their detail panel is closed. */
-  follow?: "mcp" | "prompts" | "skills" | "plugins" | "workspaces" | "relay";
+  follow?:
+    | "mcp"
+    | "prompts"
+    | "skills"
+    | "plugins"
+    | "computerUse"
+    | "workspaces"
+    | "relay";
 }
 
 export const sections = [
@@ -91,6 +100,17 @@ export const sections = [
     hint: "hostPluginsHint",
     feature: "plugins",
     follow: "plugins",
+  },
+  // Host-level, with no `scope`: the helper is on the Mac the host runs on, so there is no
+  // other machine to pick.
+  {
+    name: "Computer use",
+    icon: "monitor",
+    title: "computerUse",
+    group: "settingsExecution",
+    hint: "computerUseSettingsHint",
+    feature: "computerUse",
+    follow: "computerUse",
   },
   {
     name: "Chats",
@@ -307,6 +327,13 @@ export function resolveDefaultHost<T extends { id: string; kind?: string }>(
   return choices.find((item) => item.kind === "primary") ?? choices[0];
 }
 
+/** What the directory says of the computer use switch, by how it stands. */
+const computerUseStateWord = {
+  off: "computerUseStateOff",
+  paused: "computerUseStatePaused",
+  on: "computerUseStateOn",
+} as const;
+
 export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   const host = useHost();
   const text = useText();
@@ -490,6 +517,17 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
         return {
           text: uiText("pluginsActiveCount", { enabled, total: list.length }),
         };
+      }
+      case "Computer use": {
+        const status = host.section<ComputerUseStatus>("computerUse", "status");
+        // Nothing said until the host has published its status.
+        if (status === undefined) {
+          return { text: "" };
+        }
+        const standing = computerUseStanding(status);
+        return standing === "paused"
+          ? { text: uiText("computerUseStatePaused"), tone: "warning" }
+          : { text: uiText(computerUseStateWord[standing]) };
       }
       case "Logs":
       case "Tasks":

@@ -18,6 +18,7 @@ import { WorkspaceChats } from "./workspace-chats";
 import type { TasksDeps, TaskServices } from "./dependencies";
 import { ConversationTools } from "./conversation-server";
 import { serveBrowserTools } from "./browser-tools";
+import { serveComputerTools } from "./computer-tools";
 import { taskOverview } from "./board-reports";
 import type { TaskWorkspaceMode } from "@yuki/client-contracts";
 import { taskAncestorIds } from "./usage";
@@ -37,6 +38,7 @@ export class Tasks {
   readonly browsers;
   readonly overview;
   readonly serveBrowserTools;
+  readonly serveComputerTools;
 
   readonly workspaceWhere;
   readonly readOnlyWorkspace;
@@ -60,6 +62,7 @@ export class Tasks {
     this.#workspaceChats = chats;
     const tools = new ConversationTools(runtime);
     this.serveBrowserTools = serveBrowserTools.bind(undefined, runtime);
+    this.serveComputerTools = serveComputerTools.bind(undefined, runtime);
     this.overview = taskOverview.bind(undefined, deps);
     this.workspaceWhere = chats.workspaceWhere.bind(chats);
     this.readOnlyWorkspace = chats.readOnlyWorkspace.bind(chats);

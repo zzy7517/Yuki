@@ -82,8 +82,10 @@ import { registerConversationTargets } from "./conversations/targets";
 import { registerConversationWire } from "./conversations/wire";
 import { registerSessionWire } from "./sessions/wire";
 import { registerRustAccelerationOps } from "./rust-acceleration-ops";
+import { ComputerUse, type ComputerUseOptions } from "./computer";
+import { registerComputerUseOps } from "./computer-ops";
 
-interface ProductDeps {
+export interface ProductDeps {
   store: Store;
   wire: Wire;
   agents: Agents;
@@ -131,6 +133,8 @@ interface ProductDeps {
   rustAcceleration: RustAccelerationService;
   /** Per-machine isolated runtime account profiles. */
   runtimeProfiles?: RuntimeProfiles | undefined;
+  /** What a test hands in for the Computer Use helper (its platform, where it is, how it waits). */
+  computerUse?: ComputerUseOptions | undefined;
 }
 
 export interface Product {
@@ -148,6 +152,8 @@ export interface Product {
   sessions: Sessions;
   /** The task board: what a client reads and moves by hand, and what runs its tasks. */
   tasks: Tasks;
+  /** Computer use on this Mac (`computer/index.ts`); undefined where the host is not on one. */
+  computerUse: ComputerUse | undefined;
   /** User-configured recurring independent sessions landing in the Inbox. */
   schedules: HostSchedules;
   /** User-configured reusable prompt shortcuts triggered via `/` in composers. */
@@ -284,6 +290,33 @@ function assembleProduct(
   const conversations = new Conversations(store, clock);
   const timeline = new Timeline(store, clock);
   const settings = new Settings(store);
+  // Computer use (`computer/index.ts`): where the host is on a Mac, or a test says it is. The
+  // helper is not started with the host: a session that may use its tools starts it, and so does
+  // a person asking for the status. The operations that need a helper are declared wherever one
+  // is to be had, before anything is started.
+  const computerUse =
+    deps.os === "darwin" || deps.computerUse?.platform !== undefined
+      ? new ComputerUse({
+          dataDir: deps.dataDir,
+          settings,
+          warn: deps.warn,
+          changed: (): void => {
+            wire.pushNow("computerUse");
+          },
+          inbox: (): void => {
+            wire.pushNow("inbox");
+          },
+          ...(deps.computerUse === undefined
+            ? {}
+            : { options: deps.computerUse }),
+        })
+      : undefined;
+  if (computerUse !== undefined) {
+    registerComputerUseOps({ offs, wire, computer: computerUse });
+    // The helper is stopped by the host's stop (host-resources.ts) before this runs; a product
+    // stopped on its own stops it here.
+    offs.push(() => void computerUse.dispose());
+  }
   const leaderInstructions = (): string => {
     const value = settings.get("leader.instructions");
     return typeof value === "string" ? value : "";
@@ -622,6 +655,7 @@ function assembleProduct(
     // The turn an agent of a conversation is writing, which a proposal it makes hangs its row on.
     turnOf: (agentId, conversationId) =>
       engine.writingIn(conversationId, agentId),
+    computerUse,
     // What a Leader's tools and turns need of the rest of the host (`ADR-0004`).
     globalLeader,
     sessionTools: sessionPluginTools,
@@ -652,6 +686,24 @@ function assembleProduct(
 
   offs.push(() => {
     tasks.dispose();
+  });
+  // A chat's computer use approval is answered into the chat (`computer/approvals.ts`).
+  computerUse?.approvals.attachChats({
+    writingIn: (conversationId, agentId) =>
+      engine.writingIn(conversationId, agentId),
+    replyStatus: (replyId) => timeline.get(replyId)?.status,
+    conversationLive: (conversationId) => {
+      const chat = conversations.get(conversationId);
+      return chat !== undefined && !chat.archived;
+    },
+    send: async (input): Promise<unknown> => {
+      const sent = await engine.send({
+        conversationId: input.conversationId,
+        text: input.text,
+        mentions: input.mentions,
+      });
+      return sent;
+    },
   });
   const { workspaceRuntime, conversationRuntime } = conversationRuntimes({
     agents,
@@ -738,6 +790,17 @@ function assembleProduct(
         tasks.serveConversationTools(agentId, conversationId, scope),
       browserTools: (agentId, conversationId, scope) =>
         tasks.serveBrowserTools(agentId, conversationId, scope),
+      computerTools: async (agentId, conversationId, scope) => {
+        const served = await tasks.serveComputerTools(
+          agentId,
+          conversationId,
+          scope,
+        );
+        return served;
+      },
+      // What a session would be served now, asked of nothing: a helper not started yet would be
+      // started for the session, so it counts as one to be had.
+      computerUseOffered: () => computerUse?.wouldServe() ?? false,
       onUsage: (record) => {
         wire.push("usage");
         const chat = spokeIn(record);
@@ -934,6 +997,8 @@ function assembleProduct(
       },
       onEnd: (reply) => {
         channels.done(reply);
+        // A reply that was stopped ends the computer use approvals it asked.
+        wire.push("inbox");
       },
       onUserMessage(conversationId, messageId) {
         memory.enqueue(messageId);
@@ -1123,6 +1188,7 @@ function assembleProduct(
     places,
     sessions,
     tasks,
+    computerUse,
     schedules,
     prompts,
     usage,

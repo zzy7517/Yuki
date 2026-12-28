@@ -1,3 +1,4 @@
+import type { InboxResponse, InteractionView } from "@yuki/client-contracts";
 import {
   colors,
   focusRing,
@@ -54,6 +55,39 @@ export function questionSubmission(id: () => string) {
     }
   }
   return { submit, key, busy: () => !!key() };
+}
+
+/** All durable question surfaces use the same connection and acknowledgement rules. */
+export function createInboxAnswer(item: () => InteractionView): {
+  busy: () => boolean;
+  key: () => string;
+  unavailable: () => boolean;
+  answer: (response: InboxResponse, key: string) => Promise<boolean>;
+} {
+  const host = useHost();
+  const submission = questionSubmission(() => item().id);
+  const unavailable = (): boolean =>
+    host.state().status !== "open" ||
+    !host.can("inbox.answer") ||
+    item().status !== "pending";
+  async function answer(
+    response: InboxResponse,
+    key: string,
+  ): Promise<boolean> {
+    if (submission.busy() || unavailable()) {
+      return false;
+    }
+    const id = item().id;
+    const accepted = await submission.submit(key, async () => {
+      const result = await host.call("inbox", "answer", { id, response });
+      if (!result.answered) {
+        throw new Error(uiText("needsChanged"));
+      }
+      return item().id === id;
+    });
+    return accepted === true;
+  }
+  return { busy: submission.busy, key: submission.key, unavailable, answer };
 }
 
 export function Choice(props: {

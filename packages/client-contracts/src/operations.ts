@@ -26,6 +26,7 @@ import type {
 } from "./attachments";
 import type { BrowserHostResults, BrowserHostArgs } from "./browser";
 import type { CollaborationResults, CollaborationArgs } from "./collaboration";
+import type { ComputerUseArgs, ComputerUseResults } from "./computer-use";
 import type { ChannelResults } from "./channels";
 import type {
   ConversationResults,
@@ -113,6 +114,7 @@ export interface OperationResults extends UnknownResults {
   browserHost: BrowserHostResults;
   collaboration: CollaborationResults;
   channels: ChannelResults;
+  computerUse: ComputerUseResults;
   conversations: ConversationResults;
   inbox: InboxResults;
   machines: MachinesResults;
@@ -215,6 +217,7 @@ export interface OperationArgs extends UnknownArgs {
   browserHost: BrowserHostArgs;
   collaboration: CollaborationArgs;
   channels: ChannelArgs;
+  computerUse: ComputerUseArgs;
   conversations: ConversationArgs;
   inbox: InboxArgs;
   machines: MachinesArgs;

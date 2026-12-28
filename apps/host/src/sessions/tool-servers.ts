@@ -3,6 +3,7 @@
 import type { McpServer } from "@botiverse/oar";
 import { bridgeLocalMcpServers, bridgeLocalTools } from "@yuki/mcp-bridge";
 import type { SessionMcp } from "@yuki/machine-library/mcp/session";
+import { YUKI_COMPUTER_MCP_NAME } from "@yuki/runtimes";
 import type { Store } from "@yuki/host-core/store";
 import { unavailable } from "./launch";
 import { Unavailable, type SessionTools } from "./live";
@@ -33,6 +34,26 @@ export interface ToolProviders {
       isLeader: () => boolean;
     },
   ) => Promise<TaskToolServer | undefined>;
+  /**
+   * The built-in `yuki-computer` server for one session that may use it: the session is named,
+   * for the helper keeps its state by it, and the task when the session is a task's.
+   */
+  computerTools: (
+    agentId: string,
+    conversationId: string | null,
+    scope?: {
+      projectId?: string;
+      chat: () => string | null;
+      isLeader: () => boolean;
+      sessionId: string;
+      taskId: string | null;
+    },
+  ) => Promise<TaskToolServer | undefined>;
+  /**
+   * Whether `computerTools` would serve a session now, asked of nothing: what a historical
+   * session is guessed to have had.
+   */
+  computerUseOffered?: (() => boolean) | undefined;
 }
 
 interface Launch {
@@ -43,7 +64,8 @@ interface Launch {
 
 interface AcquiredTools {
   tools: SessionTools | undefined;
-  browserServer: McpServer | undefined;
+  /** The built-in servers (`yuki-browser`, `yuki-computer`), named again when a daemon session is taken up. */
+  builtinServers: readonly McpServer[];
   catalogServers: readonly McpServer[];
   detach: () => void;
 }
@@ -115,6 +137,11 @@ export class SessionToolServers {
       if (browserTools) {
         names.push("yuki-browser");
       }
+      // Served only where the switch is on and a helper is to be had: the same is guessed here,
+      // without starting one.
+      if (this.providers().computerUseOffered?.() === true) {
+        names.push(YUKI_COMPUTER_MCP_NAME);
+      }
       if (agentId !== undefined) {
         for (const server of this.mcp?.serversFor(agentId, record.runtime) ??
           []) {
@@ -146,7 +173,8 @@ export class SessionToolServers {
           }
         : undefined;
     let yuki: TaskToolServer | undefined;
-    let browser: TaskToolServer | undefined;
+    /** The browser's and the computer use servers, closed with the session. */
+    const builtin: TaskToolServer[] = [];
     let bridge: SessionTools | undefined;
     let catalog: { close(): Promise<void> } | undefined;
     const closeHost = async (): Promise<void> => {
@@ -157,8 +185,10 @@ export class SessionToolServers {
     const close = async (): Promise<void> => {
       // A bridge that completes after cancellation also owns the original HTTP
       // server. closeHost takes it once, regardless of which completes first.
-      const acquired = [bridge ?? { close: closeHost }, browser, catalog];
-      bridge = browser = catalog = undefined;
+      const acquired = [bridge ?? { close: closeHost }, ...builtin, catalog];
+      builtin.length = 0;
+      bridge = undefined;
+      catalog = undefined;
       await Promise.allSettled(acquired.map(async (item) => item?.close()));
     };
     const cancel = () => void close();
@@ -180,7 +210,7 @@ export class SessionToolServers {
       }
       if (scope && !leader && !this.bugReview(record)) {
         try {
-          browser = await this.providers().browserTools?.(
+          const browser = await this.providers().browserTools?.(
             agentId,
             conversationId,
             {
@@ -188,6 +218,22 @@ export class SessionToolServers {
               isLeader: () => this.isLeader(record),
             },
           );
+          if (browser !== undefined) {
+            builtin.push(browser);
+          }
+          const computer = await this.providers().computerTools?.(
+            agentId,
+            conversationId,
+            {
+              ...scope,
+              isLeader: () => this.isLeader(record),
+              sessionId: record.id,
+              taskId: record.taskId,
+            },
+          );
+          if (computer !== undefined) {
+            builtin.push(computer);
+          }
         } catch (error) {
           if (!launch) {
             throw error;
@@ -200,7 +246,7 @@ export class SessionToolServers {
         !launch || leader || this.bugReview(record)
           ? []
           : [
-              ...(browser ? [browser.server] : []),
+              ...builtin.map((one) => one.server),
               ...(this.mcp?.serversFor(launch.agentId, record.runtime) ?? []),
             ];
       if (launch?.bridge === true) {
@@ -228,10 +274,10 @@ export class SessionToolServers {
       signal.throwIfAborted();
       return {
         tools:
-          yuki || browser || bridge || catalog
+          yuki || builtin.length > 0 || bridge || catalog
             ? { server: bridge?.server ?? yuki?.server, close }
             : undefined,
-        browserServer: browser?.server,
+        builtinServers: builtin.map((one) => one.server),
         catalogServers,
         detach,
       };

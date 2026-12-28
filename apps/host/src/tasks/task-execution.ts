@@ -68,6 +68,13 @@ export class TaskExecution {
         deps.wire.pushNow("inbox");
       },
     });
+    // A computer use approval in a task's session is one of these questions: the board is what
+    // carries its answer, and what says when the run that asked was stopped.
+    deps.computerUse?.approvals.attachTasks({
+      questions: this.questions,
+      workingRun: (taskId) => this.runner.workingRunOf(taskId)?.id,
+      runStatus: (runId) => records.runs.get(runId)?.status,
+    });
     offs.push(
       deps.drafts.listen((event) => {
         this.inbox.draft(event);

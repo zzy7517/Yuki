@@ -11,6 +11,7 @@ import {
   leaderOptions,
   leaderRefusal,
   YUKI_BROWSER_MCP_NAME,
+  YUKI_COMPUTER_MCP_NAME,
   YUKI_MCP_BRIDGE_NAME,
 } from "../src/leader";
 
@@ -147,16 +148,19 @@ describe("what may be a Leader", () => {
     }
   });
 
-  it("forbids yuki-browser and all non-yuki MCP servers on Leader sessions", () => {
+  it("forbids yuki-browser, yuki-computer and all non-yuki MCP servers on Leader sessions", () => {
     expect(YUKI_MCP_BRIDGE_NAME).toBe("yuki");
     expect(YUKI_BROWSER_MCP_NAME).toBe("yuki-browser");
+    expect(YUKI_COMPUTER_MCP_NAME).toBe("yuki-computer");
     expect(isLeaderAllowedMcpServer(YUKI_MCP_BRIDGE_NAME)).toBe(true);
     expect(isLeaderAllowedMcpServer(YUKI_BROWSER_MCP_NAME)).toBe(false);
+    expect(isLeaderAllowedMcpServer(YUKI_COMPUTER_MCP_NAME)).toBe(false);
     expect(isLeaderAllowedMcpServer("yuki-mcp")).toBe(false);
 
     const filtered = filterLeaderMcpServers([
       { name: YUKI_MCP_BRIDGE_NAME },
       { name: YUKI_BROWSER_MCP_NAME },
+      { name: YUKI_COMPUTER_MCP_NAME },
       { name: "yuki-mcp" },
       { name: "custom-server" },
     ]);
@@ -165,6 +169,9 @@ describe("what may be a Leader", () => {
     const claudeLeader = leaderOptions("claude", {}, false);
     expect(claudeLeader.disallowedTools).toContain(
       `mcp__${YUKI_BROWSER_MCP_NAME}`,
+    );
+    expect(claudeLeader.disallowedTools).toContain(
+      `mcp__${YUKI_COMPUTER_MCP_NAME}`,
     );
     expect(claudeLeader.launchArgs).toEqual(
       expect.arrayContaining([

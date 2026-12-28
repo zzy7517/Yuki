@@ -28,6 +28,8 @@ import {
   assertUniversalRuntime,
   buildEmbeddedRemote,
   checkHostEntry,
+  computerUseBinary,
+  computerUseInfoPlist,
   deployHostArgs,
   findMachOBinaries,
   hostLayout,
@@ -37,6 +39,12 @@ import {
 } from "./mac-desktop-host.mjs";
 
 const MACH_O_64_LE = Buffer.from("cffaedfe00000000", "hex");
+
+function writeValidComputerUseFixture(app) {
+  mkdirSync(join(app, "Contents", "MacOS"), { recursive: true });
+  writeFileSync(computerUseBinary(app), MACH_O_64_LE);
+  writeFileSync(join(app, "Contents", "Info.plist"), computerUseInfoPlist());
+}
 const MACH_O_FAT = Buffer.concat([
   Buffer.from("cafebabe00000002", "hex"),
   Buffer.alloc(40),
@@ -81,6 +89,11 @@ test("places the launcher beside the nsh bundle and Node beside the host", () =>
   assert.equal(
     layout.remoteDist,
     "/App/Contents/Resources/host/apps/remote/dist",
+  );
+  // Beside the host, not inside it: it is replaced with the app, not with a host update.
+  assert.equal(
+    layout.computerUse,
+    "/App/Contents/Resources/computer-use/Yuki Computer Use.app",
   );
 });
 
@@ -281,7 +294,15 @@ test("a bundle without the host payload, universal native packages, or remote di
   );
 
   writeValidRemoteFixture(layout.remoteDist);
+  // The Computer Use helper is embedded after the remote bundle and checked last.
+  assert.throws(
+    () => assertEmbedded(bundle),
+    /Computer Use helper is missing/u,
+  );
+
+  writeValidComputerUseFixture(layout.computerUse);
   assert.equal(assertEmbedded(bundle).runtime, layout.runtime);
+  assert.equal(assertEmbedded(bundle).computerUse, layout.computerUse);
 });
 
 test("assertEmbeddedRemote rejects missing, malformed, escaped, empty, or hash-mismatched remote artifacts", (t) => {

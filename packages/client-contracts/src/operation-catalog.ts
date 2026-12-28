@@ -2,6 +2,8 @@
  * Every action the client may call, by target. The wire itself takes any name a plugin brings;
  * this is what this host has.
  */
+import { COMPUTER_USE_ACTIONS } from "./computer-use";
+
 export const BROWSER_WORKSPACE_ACTIONS = [
   "browserNodes",
   "browserList",
@@ -309,6 +311,7 @@ export const OPERATION_ACTIONS = {
     "workspaceFor",
   ],
   browserHost: BROWSER_HOST_ACTIONS,
+  computerUse: COMPUTER_USE_ACTIONS,
   taskWorkspace: [
     ...BROWSER_WORKSPACE_ACTIONS,
     "status",

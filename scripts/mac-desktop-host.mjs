@@ -8,6 +8,7 @@
  *   host/node/<arch>/          official Node 24.22.3 for that Mac architecture
  *   host/runtime/              deployed @yuki/host tree, run by that Node
  *   host/apps/remote/dist/     prebuilt @yuki/remote bundle for SSH deploys
+ *   computer-use/             the Computer Use helper app, with macOS permissions of its own
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -28,6 +29,17 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
+import {
+  assertComputerUseApp,
+  buildComputerUseHelper,
+  computerUseApp,
+} from "./mac-computer-use.mjs";
+
+// For the packaging tests, which read the helper's layout through this file.
+export {
+  computerUseBinary,
+  computerUseInfoPlist,
+} from "./mac-computer-use.mjs";
 
 const THIN_MACH_O_MAGICS = new Set([
   "feedface", // MH_MAGIC (32-bit BE)
@@ -76,6 +88,7 @@ export function hostLayout(resources) {
     runtime: join(host, "runtime"),
     remoteDist: join(host, "apps", "remote", "dist"),
     node: (arch) => join(host, "node", arch, "bin", "node"),
+    computerUse: computerUseApp(resources),
   };
 }
 
@@ -257,6 +270,37 @@ export function findMachOBinaries(rootDir) {
 }
 
 /**
+ * Find every app bundle nested under `rootDir` without following symlinks, deepest-first.
+ * A bundle is sealed as a bundle after the binaries inside it are signed and before the app
+ * that carries it is; `findMachOBinaries` finds those binaries and nothing else.
+ */
+export function findNestedBundles(rootDir) {
+  const found = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink() || !entry.isDirectory()) {
+        continue;
+      }
+      const full = join(dir, entry.name);
+      if (
+        entry.name.endsWith(".app") &&
+        existsSync(join(full, "Contents", "MacOS"))
+      ) {
+        found.push(full);
+      }
+      walk(full);
+    }
+  };
+  if (existsSync(rootDir)) {
+    walk(rootDir);
+  }
+  return found.toSorted((a, b) => {
+    const depthDiff = b.split(sep).length - a.split(sep).length;
+    return depthDiff !== 0 ? depthDiff : a.localeCompare(b);
+  });
+}
+
+/**
  * Verify that deployed `@yuki/host` carries symmetric `darwin-arm64` and
  * `darwin-x64` optional native packages in its `.pnpm` store.
  */
@@ -417,6 +461,21 @@ export function assertEmbeddedRemote(hostDir) {
   }
 }
 
+/**
+ * Compile the Computer Use helper into the app. Its sources are read from the checkout and
+ * everything it builds stays in the cache: a release checkout must not gain a build directory.
+ */
+function embedComputerUseHelper(root, resources, layout, cache) {
+  const { app } = buildComputerUseHelper({
+    root,
+    cacheDir: join(cache, "yuki-computer-use"),
+  });
+  const folder = join(resources, "computer-use");
+  rmSync(folder, { recursive: true, force: true });
+  mkdirSync(folder, { recursive: true });
+  run("cp", ["-R", app, layout.computerUse]);
+}
+
 export async function embedDesktopHost({ root, bundle, cacheDir }) {
   const resources = join(bundle, "Contents", "Resources");
   const layout = hostLayout(resources);
@@ -442,6 +501,7 @@ export async function embedDesktopHost({ root, bundle, cacheDir }) {
   }
   deployHost(root, layout.runtime);
   buildEmbeddedRemote(root, layout.remoteDist);
+  embedComputerUseHelper(root, resources, layout, cache);
   writeFileSync(layout.launcher, launcherScript());
   chmodSync(layout.launcher, 0o755);
   return layout;
@@ -462,5 +522,6 @@ export function assertEmbedded(bundle) {
   }
   assertUniversalRuntime(layout.runtime);
   assertEmbeddedRemote(layout.host);
+  assertComputerUseApp(layout.computerUse);
   return layout;
 }

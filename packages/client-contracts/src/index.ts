@@ -12,6 +12,7 @@ export * from "./browser-parse";
 export * from "./captain";
 export * from "./channels";
 export * from "./collaboration";
+export * from "./computer-use";
 export * from "./context-usage";
 export type * from "./data";
 export * from "./host-launcher";

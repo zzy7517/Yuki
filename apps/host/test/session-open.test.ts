@@ -8,7 +8,10 @@ import { Sessions, type TaskToolServer } from "../src/sessions";
 import { Store } from "@yuki/host-core/store";
 import { puppet, registryOf } from "./world";
 
-function opening(browserTools?: () => Promise<TaskToolServer>) {
+function opening(
+  browserTools?: () => Promise<TaskToolServer>,
+  computerTools?: () => Promise<TaskToolServer>,
+) {
   const db = openDatabase(":memory:");
   applyMigrations(
     db,
@@ -63,6 +66,7 @@ function opening(browserTools?: () => Promise<TaskToolServer>) {
       } as typeof runtime),
     }),
     ...(browserTools ? { browserTools } : {}),
+    ...(computerTools ? { computerTools } : {}),
     conversationTools: async () => ({
       server: { name: "yuki", type: "http", url: "http://localhost" },
       close: tools,
@@ -221,6 +225,61 @@ it("releases both servers once if cancellation races browser startup", async () 
     });
     expect(f.tools).toHaveBeenCalledOnce();
     expect(f.sessions.live(f.record.id)).toBeUndefined();
+  } finally {
+    await f.close();
+  }
+});
+
+it("releases the computer server too, once, when cancellation races its startup", async () => {
+  const requested = Promise.withResolvers<void>();
+  const computer = Promise.withResolvers<TaskToolServer>();
+  const close = vi.fn(async (): Promise<void> => {});
+  const f = opening(undefined, async () => {
+    requested.resolve();
+    const served = await computer.promise;
+    return served;
+  });
+  try {
+    await requested.promise;
+    await f.sessions.letGo(f.record.id);
+    expect(f.tools).toHaveBeenCalledOnce();
+    computer.resolve({
+      server: { name: "yuki-computer", type: "http", url: "http://localhost" },
+      close,
+    });
+    await vi.waitFor(() => {
+      expect(close).toHaveBeenCalledOnce();
+    });
+    expect(f.tools).toHaveBeenCalledOnce();
+    expect(f.sessions.live(f.record.id)).toBeUndefined();
+  } finally {
+    await f.close();
+  }
+});
+
+it("keeps host, browser and computer tools until Live releases the registered session", async () => {
+  const browserClose = vi.fn(async (): Promise<void> => {});
+  const computerClose = vi.fn(async (): Promise<void> => {});
+  const f = opening(
+    async () => ({
+      server: { name: "yuki-browser", type: "http", url: "http://localhost" },
+      close: browserClose,
+    }),
+    async () => ({
+      server: { name: "yuki-computer", type: "http", url: "http://localhost" },
+      close: computerClose,
+    }),
+  );
+  try {
+    f.ready();
+    expect(await f.result).toBe("opened");
+    expect(browserClose).not.toHaveBeenCalled();
+    expect(computerClose).not.toHaveBeenCalled();
+    expect(f.tools).not.toHaveBeenCalled();
+    await f.sessions.letGo(f.record.id);
+    expect(browserClose).toHaveBeenCalledOnce();
+    expect(computerClose).toHaveBeenCalledOnce();
+    expect(f.tools).toHaveBeenCalledOnce();
   } finally {
     await f.close();
   }

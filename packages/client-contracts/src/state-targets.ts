@@ -14,6 +14,7 @@ import type {
 import type { BrowserTabState } from "./browser";
 import type { ChannelView } from "./channels";
 import type { AgentRequestView } from "./collaboration";
+import type { ComputerUseSections } from "./computer-use";
 import type {
   ContextReading,
   GenerationRate,
@@ -85,6 +86,7 @@ export const STATE_TARGET_SECTIONS = {
   artifacts: ["list"],
   channels: ["list"],
   collaboration: ["list"],
+  computerUse: ["status", "apps"],
   conversations: [
     "list",
     "archiveCounts",
@@ -238,6 +240,7 @@ export interface StaticStateSectionPayloads {
   collaboration: {
     list: AgentRequestView[];
   };
+  computerUse: ComputerUseSections;
   conversations: {
     list: ConversationSummary[];
     archiveCounts: { chat: number; group: number };

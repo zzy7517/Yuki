@@ -1,0 +1,278 @@
+{
+  "hostToHelper": [
+    {
+      "method": "",
+      "name": "auth",
+      "line": "{\"type\":\"auth\",\"token\":\"0f1e2d3c4b5a69788796a5b4c3d2e1f0\"}"
+    },
+    {
+      "method": "handshake",
+      "name": "handshake",
+      "line": "{\"id\":\"q1\",\"method\":\"handshake\",\"params\":{}}"
+    },
+    {
+      "method": "status",
+      "name": "status",
+      "line": "{\"id\":\"q2\",\"method\":\"status\",\"params\":{}}"
+    },
+    {
+      "method": "requestPermission",
+      "name": "requestPermission",
+      "line": "{\"id\":\"q3\",\"method\":\"requestPermission\",\"params\":{\"kind\":\"screenRecording\"}}"
+    },
+    {
+      "method": "apps",
+      "name": "apps",
+      "line": "{\"id\":\"q4\",\"method\":\"apps\",\"params\":{\"clientId\":\"session-1\"}}"
+    },
+    {
+      "method": "resolve",
+      "name": "resolveByBundle",
+      "line": "{\"id\":\"q5\",\"method\":\"resolve\",\"params\":{\"clientId\":\"session-1\",\"target\":{\"bundleId\":\"com.example.app\",\"windowId\":456}}}"
+    },
+    {
+      "method": "resolve",
+      "name": "resolveByPid",
+      "line": "{\"id\":\"q6\",\"method\":\"resolve\",\"params\":{\"clientId\":\"session-1\",\"target\":{\"pid\":4321}}}"
+    },
+    {
+      "method": "state",
+      "name": "stateDefaults",
+      "line": "{\"id\":\"q7\",\"method\":\"state\",\"params\":{\"clientId\":\"session-1\",\"target\":{\"bundleId\":\"com.example.app\"},\"screenshot\":true}}"
+    },
+    {
+      "method": "state",
+      "name": "stateEverything",
+      "line": "{\"id\":\"q8\",\"method\":\"state\",\"params\":{\"clientId\":\"session-1\",\"target\":{\"pid\":4321},\"depth\":8,\"interactiveOnly\":false,\"screenshot\":false,\"maxWidth\":1000,\"full\":true}}"
+    },
+    {
+      "method": "launch",
+      "name": "launch",
+      "line": "{\"id\":\"q9\",\"method\":\"launch\",\"params\":{\"clientId\":\"session-1\",\"actionId\":\"a-1\",\"bundleId\":\"com.example.app\"}}"
+    },
+    {
+      "method": "click",
+      "name": "click",
+      "line": "{\"id\":\"q10\",\"method\":\"click\",\"params\":{\"clientId\":\"session-1\",\"actionId\":\"a-2\",\"expect\":{\"pid\":4321,\"bundleId\":\"com.example.app\",\"windowId\":456},\"ref\":\"e7\",\"button\":\"left\"}}"
+    },
+    {
+      "method": "type",
+      "name": "type",
+      "line": "{\"id\":\"q11\",\"method\":\"type\",\"params\":{\"clientId\":\"session-1\",\"actionId\":\"a-3\",\"expect\":{\"pid\":4321,\"bundleId\":\"com.example.app\",\"windowId\":456},\"ref\":\"e9\",\"text\":\"hello \\\"world\\\"\",\"replace\":true}}"
+    },
+    {
+      "method": "type",
+      "name": "typeEmpty",
+      "line": "{\"id\":\"q12\",\"method\":\"type\",\"params\":{\"clientId\":\"session-1\",\"actionId\":\"a-4\",\"expect\":{\"pid\":4321,\"bundleId\":\"com.example.app\",\"windowId\":null},\"ref\":\"e9\",\"text\":\"\",\"replace\":true}}"
+    },
+    {
+      "method": "type",
+      "name": "typeAtSelection",
+      "line": "{\"id\":\"q13\",\"method\":\"type\",\"params\":{\"clientId\":\"session-1\",\"actionId\":\"a-5\",\"expect\":{\"pid\":4321,\"bundleId\":\"com.example.app\",\"windowId\":456},\"ref\":\"e9\",\"text\":\"中文和 emoji 😀\",\"replace\":false}}"
+    },
+    {
+      "method": "set",
+      "name": "setFlag",
+      "line": "{\"id\":\"q14\",\"method\":\"set\",\"params\":{\"clientId\":\"session-1\",\"actionId\":\"a-6\",\"expect\":{\"pid\":4321,\"bundleId\":\"com.example.app\",\"windowId\":456},\"ref\":\"e3\",\"value\":true}}"
+    },
+    {
+      "method": "set",
+      "name": "setNumber",
+      "line": "{\"id\":\"q15\",\"method\":\"set\",\"params\":{\"clientId\":\"session-1\",\"actionId\":\"a-7\",\"expect\":{\"pid\":4321,\"bundleId\":\"com.example.app\",\"windowId\":456},\"ref\":\"e3\",\"value\":12.5}}"
+    },
+    {
+      "method": "set",
+      "name": "setString",
+      "line": "{\"id\":\"q16\",\"method\":\"set\",\"params\":{\"clientId\":\"session-1\",\"actionId\":\"a-8\",\"expect\":{\"pid\":4321,\"bundleId\":\"com.example.app\",\"windowId\":456},\"ref\":\"e3\",\"value\":\"Third option\"}}"
+    },
+    {
+      "method": "key",
+      "name": "key",
+      "line": "{\"id\":\"q17\",\"method\":\"key\",\"params\":{\"clientId\":\"session-1\",\"actionId\":\"a-9\",\"expect\":{\"pid\":4321,\"bundleId\":\"com.example.app\",\"windowId\":456},\"combo\":\"cmd+shift+s\"}}"
+    },
+    {
+      "method": "scroll",
+      "name": "scrollDefaults",
+      "line": "{\"id\":\"q18\",\"method\":\"scroll\",\"params\":{\"clientId\":\"session-1\",\"actionId\":\"a-10\",\"expect\":{\"pid\":4321,\"bundleId\":\"com.example.app\",\"windowId\":456},\"ref\":\"e5\",\"direction\":\"down\"}}"
+    },
+    {
+      "method": "scroll",
+      "name": "scrollPages",
+      "line": "{\"id\":\"q19\",\"method\":\"scroll\",\"params\":{\"clientId\":\"session-1\",\"actionId\":\"a-11\",\"expect\":{\"pid\":4321,\"bundleId\":\"com.example.app\",\"windowId\":null},\"ref\":\"e5\",\"direction\":\"left\",\"pages\":3}}"
+    },
+    {
+      "method": "pause",
+      "name": "pause",
+      "line": "{\"id\":\"q20\",\"method\":\"pause\",\"params\":{\"reason\":\"user\"}}"
+    },
+    {
+      "method": "resume",
+      "name": "resume",
+      "line": "{\"id\":\"q21\",\"method\":\"resume\",\"params\":{}}"
+    },
+    {
+      "method": "shutdown",
+      "name": "shutdown",
+      "line": "{\"id\":\"q22\",\"method\":\"shutdown\",\"params\":{}}"
+    },
+    {
+      "method": "",
+      "name": "unknownMethod",
+      "line": "{\"id\":\"q23\",\"method\":\"teleport\",\"params\":{}}"
+    },
+    {
+      "method": "",
+      "name": "authWithoutToken",
+      "line": "{\"type\":\"auth\"}"
+    },
+    {
+      "method": "",
+      "name": "requestWithoutId",
+      "line": "{\"method\":\"click\",\"params\":{}}"
+    },
+    {
+      "method": "",
+      "name": "notAnObject",
+      "line": "[1,2,3]"
+    },
+    {
+      "method": "",
+      "name": "notJson",
+      "line": "{\"id\":"
+    }
+  ],
+  "helperToHost": [
+    {
+      "name": "ready",
+      "line": "{\"type\":\"ready\",\"protocol\":1}"
+    },
+    {
+      "name": "unauthorized",
+      "line": "{\"type\":\"error\",\"error\":{\"message\":\"The token is wrong, or the first line was not the auth line.\",\"code\":\"unauthorized\"}}"
+    },
+    {
+      "name": "handshake",
+      "line": "{\"id\":\"r1\",\"result\":{\"locked\":false,\"platform\":\"darwin\",\"version\":\"0.1.0\",\"console\":true,\"permissions\":{\"screenRecording\":false,\"screenRecordingExpired\":false,\"accessibility\":false},\"osVersion\":\"15.1\",\"protocol\":1,\"capabilities\":{\"axActions\":true,\"treeDiff\":true,\"screenshot\":true,\"launch\":true,\"syntheticInput\":false,\"elements\":true,\"hotkey\":false}},\"ok\":true}"
+    },
+    {
+      "name": "status",
+      "line": "{\"id\":\"r2\",\"result\":{\"busyApps\":1,\"permissions\":{\"screenRecording\":false,\"screenRecordingExpired\":false,\"accessibility\":false},\"console\":true,\"locked\":false},\"ok\":true}"
+    },
+    {
+      "name": "requestPermission",
+      "line": "{\"result\":{\"permissions\":{\"accessibility\":true,\"screenRecording\":true,\"screenRecordingExpired\":false}},\"id\":\"r3\",\"ok\":true}"
+    },
+    {
+      "name": "apps",
+      "line": "{\"id\":\"r4\",\"ok\":true,\"result\":{\"apps\":[{\"bundleId\":\"com.example.app\",\"path\":\"/Applications/Example.app\",\"windows\":[{\"title\":\"Example — Draft\",\"windowId\":456,\"minimized\":false,\"bounds\":{\"height\":800,\"width\":1200.5,\"x\":0,\"y\":25},\"otherSpace\":false},{\"windowId\":457,\"minimized\":false,\"bounds\":{\"y\":0,\"x\":-1440,\"width\":1440,\"height\":900},\"otherSpace\":true}],\"signer\":\"ABCDE12345\",\"pid\":4321,\"hidden\":false,\"name\":\"Example\"},{\"pid\":4322,\"windows\":[],\"hidden\":true,\"name\":\"Unnamed\",\"bundleId\":\"\"},{\"bundleId\":\"dev.example.tool\",\"path\":\"/Users/a/Tool.app\",\"windows\":[{\"windowId\":1,\"bounds\":{\"height\":80,\"width\":100,\"x\":0,\"y\":0},\"minimized\":true,\"otherSpace\":false,\"title\":\"\"}],\"signer\":\"adhoc\",\"pid\":4323,\"hidden\":false,\"name\":\"Tool\"}]}}"
+    },
+    {
+      "name": "resolve",
+      "line": "{\"ok\":true,\"id\":\"r5\",\"result\":{\"name\":\"Example\",\"path\":\"/Applications/Example.app\",\"windowTitle\":\"Example — Draft\",\"pid\":4321,\"windowId\":456,\"bundleId\":\"com.example.app\",\"signer\":\"ABCDE12345\",\"bounds\":{\"height\":800,\"width\":1200.5,\"x\":0,\"y\":25}}}"
+    },
+    {
+      "name": "resolveNoWindow",
+      "line": "{\"result\":{\"bounds\":null,\"pid\":4323,\"name\":\"Tool\",\"signer\":\"adhoc\",\"windowId\":null,\"windowTitle\":null,\"bundleId\":\"dev.example.tool\"},\"ok\":true,\"id\":\"r6\"}"
+    },
+    {
+      "name": "launch",
+      "line": "{\"result\":{\"windowId\":456,\"path\":\"/Applications/Example.app\",\"bundleId\":\"com.example.app\",\"signer\":\"ABCDE12345\",\"bounds\":{\"x\":0,\"y\":25,\"height\":800,\"width\":1200.5},\"pid\":4321,\"launched\":true,\"name\":\"Example\",\"windowTitle\":\"Example — Draft\"},\"id\":\"r7\",\"ok\":true}"
+    },
+    {
+      "name": "launchAlreadyRunning",
+      "line": "{\"result\":{\"launched\":false,\"name\":\"Tool\",\"windowTitle\":null,\"pid\":4323,\"windowId\":null,\"bundleId\":\"dev.example.tool\",\"signer\":\"adhoc\",\"bounds\":null},\"ok\":true,\"id\":\"r8\"}"
+    },
+    {
+      "name": "state",
+      "line": "{\"id\":\"r9\",\"ok\":true,\"result\":{\"coordinateSpace\":\"window\",\"axStatus\":\"populated\",\"scale\":1.0666666666666667,\"pid\":4321,\"elements\":2,\"tree\":\"[e1] role=AXWindow subrole=AXStandardWindow \\\"Example — Draft\\\" frame=0,0,1280,853 actions=press enabled=true focused=false\\n[e2] role=AXButton \\\"Save\\\" frame=10,20,80,28 actions=press enabled=true focused=false\",\"windowTitle\":\"Example — Draft\",\"bundleId\":\"com.example.app\",\"window\":{\"height\":800,\"y\":25,\"width\":1200,\"x\":0},\"isDiff\":false,\"screenshot\":{\"height\":853,\"mime\":\"image/jpeg\",\"width\":1280,\"data\":\"/9j/4AAQSkZJRgABAQ==\"},\"unchanged\":0,\"changed\":2,\"windowId\":456,\"removed\":0}}"
+    },
+    {
+      "name": "stateNoScreenshot",
+      "line": "{\"id\":\"r10\",\"ok\":true,\"result\":{\"coordinateSpace\":\"window\",\"windowId\":456,\"removed\":0,\"screenshot\":null,\"elements\":0,\"window\":{\"y\":25,\"x\":0,\"width\":1200,\"height\":800},\"scale\":null,\"isDiff\":false,\"bundleId\":\"com.example.app\",\"windowTitle\":null,\"unchanged\":0,\"axStatus\":\"empty_after_wakeup\",\"changed\":0,\"pid\":4321,\"tree\":\"\"}}"
+    },
+    {
+      "name": "stateDiff",
+      "line": "{\"result\":{\"coordinateSpace\":\"window\",\"windowId\":456,\"removed\":1,\"screenshot\":null,\"elements\":2,\"window\":null,\"scale\":null,\"isDiff\":true,\"bundleId\":\"com.example.app\",\"windowTitle\":\"Example\",\"unchanged\":1,\"axStatus\":\"woke_up\",\"changed\":1,\"pid\":4321,\"tree\":\"~ [e2] role=AXButton \\\"Save\\\" frame=10,20,80,28 actions=press enabled=true focused=true\\n- e5\"},\"id\":\"r11\",\"ok\":true}"
+    },
+    {
+      "name": "stateOtherSpace",
+      "line": "{\"result\":{\"coordinateSpace\":\"window\",\"bundleId\":\"com.example.app\",\"elements\":0,\"pid\":4321,\"removed\":0,\"window\":{\"height\":900,\"y\":0,\"width\":1440,\"x\":-1440},\"changed\":0,\"windowId\":457,\"windowTitle\":null,\"axStatus\":\"other_space\",\"tree\":\"\",\"scale\":null,\"isDiff\":false,\"unchanged\":0,\"screenshot\":null},\"ok\":true,\"id\":\"r12\"}"
+    },
+    {
+      "name": "click",
+      "line": "{\"id\":\"r13\",\"ok\":true,\"result\":{\"verification\":{\"state\":\"verified\"},\"action\":\"press\",\"ref\":\"e2\",\"delivery\":\"ax\"}}"
+    },
+    {
+      "name": "scroll",
+      "line": "{\"result\":{\"action\":\"AXScrollDownByPage\",\"ref\":\"e5\",\"delivery\":\"ax\",\"verification\":{\"state\":\"suspected_noop\"}},\"ok\":true,\"id\":\"r14\"}"
+    },
+    {
+      "name": "type",
+      "line": "{\"result\":{\"method\":\"ax_value\",\"verification\":{\"state\":\"landed\"},\"typed\":5},\"id\":\"r15\",\"ok\":true}"
+    },
+    {
+      "name": "set",
+      "line": "{\"ok\":true,\"id\":\"r16\",\"result\":{\"method\":\"ax_value\",\"typed\":1,\"verification\":{\"state\":\"unverifiable\"}}}"
+    },
+    {
+      "name": "key",
+      "line": "{\"id\":\"r17\",\"ok\":true,\"result\":{\"delivery\":\"menu_ax_press\",\"menuPath\":[\"File\",\"Save\"]}}"
+    },
+    {
+      "name": "keySuppressed",
+      "line": "{\"result\":{\"delivery\":\"suppressed\"},\"id\":\"r18\",\"ok\":true}"
+    },
+    {
+      "name": "replayed",
+      "line": "{\"id\":\"r19\",\"ok\":true,\"result\":{\"action\":\"press\",\"ref\":\"e2\",\"delivery\":\"ax\",\"replayed\":true,\"verification\":{\"state\":\"verified\"}}}"
+    },
+    {
+      "name": "pause",
+      "line": "{\"result\":{\"paused\":true},\"id\":\"r20\",\"ok\":true}"
+    },
+    {
+      "name": "resume",
+      "line": "{\"ok\":true,\"id\":\"r21\",\"result\":{\"paused\":false}}"
+    },
+    {
+      "name": "shutdown",
+      "line": "{\"result\":{},\"id\":\"r22\",\"ok\":true}"
+    },
+    {
+      "name": "failureWithHint",
+      "line": "{\"error\":{\"hint\":\"Read the state again and use a current number.\",\"message\":\"Control e7 is no longer there; it is not re-bound to anything.\",\"code\":\"ref_stale\"},\"id\":\"r23\",\"ok\":false}"
+    },
+    {
+      "name": "failurePaused",
+      "line": "{\"ok\":false,\"id\":\"r24\",\"error\":{\"code\":\"paused\",\"hint\":\"A person resumes it in Yuki.\",\"message\":\"Computer use is paused.\"}}"
+    },
+    {
+      "name": "failureInvalidArgs",
+      "line": "{\"error\":{\"message\":\"Invalid or missing argument: combo: \\\"cmd+\\\" has no key, only modifiers\",\"code\":\"invalid_args\"},\"id\":\"r25\",\"ok\":false}"
+    },
+    {
+      "name": "failureNoHint",
+      "line": "{\"error\":{\"message\":\"pid 4321 is now dev.other.app, not the app that was resolved.\",\"code\":\"target_changed\"},\"id\":\"r26\",\"ok\":false}"
+    },
+    {
+      "name": "failureDuplicate",
+      "line": "{\"ok\":false,\"id\":\"r27\",\"error\":{\"code\":\"duplicate_action\",\"hint\":\"Read the state to see whether it did.\",\"message\":\"Action a-2 was started earlier and never reported a result. Whether it happened is not known, so it was not run again.\"}}"
+    },
+    {
+      "name": "failureForbidden",
+      "line": "{\"error\":{\"hint\":\"A person uses it themselves.\",\"message\":\"com.apple.systempreferences is on the list of apps Yuki never operates.\",\"code\":\"forbidden_target\"},\"id\":\"r28\",\"ok\":false}"
+    },
+    {
+      "name": "failureKeyBlocked",
+      "line": "{\"error\":{\"hint\":\"The person does that themselves.\",\"message\":\"cmd+q quits, logs out, locks or powers off; Yuki does not send it.\",\"code\":\"key_blocked\"},\"id\":\"r29\",\"ok\":false}"
+    },
+    {
+      "name": "failureInternal",
+      "line": "{\"error\":{\"message\":\"Unexpected failure.\",\"code\":\"internal\"},\"id\":\"r30\",\"ok\":false}"
+    },
+    {
+      "name": "permissionsChanged",
+      "line": "{\"method\":\"permissionsChanged\",\"params\":{\"permissions\":{\"screenRecordingExpired\":false,\"accessibility\":true,\"screenRecording\":true}},\"type\":\"notification\"}"
+    }
+  ]
+}

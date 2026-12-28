@@ -26,6 +26,7 @@ import {
   checkHostEntry,
   embedDesktopHost,
   findMachOBinaries,
+  findNestedBundles,
   hostLayout,
 } from "./mac-desktop-host.mjs";
 
@@ -174,6 +175,18 @@ export function resignBundle({
       }
     }
     args.push("--sign", signIdentity, binary);
+    exec("codesign", ...args);
+  }
+
+  // A nested app bundle is sealed as a bundle of its own, after the binary inside it and
+  // before the app that carries it. Signing only the binary leaves the bundle's seal stale,
+  // and the strict deep verification below rejects the whole app for it.
+  for (const nested of findNestedBundles(resources)) {
+    const args = ["--force"];
+    if (identity) {
+      args.push("--options", "runtime", "--timestamp");
+    }
+    args.push("--sign", signIdentity, nested);
     exec("codesign", ...args);
   }
 

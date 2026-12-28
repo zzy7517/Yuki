@@ -133,7 +133,7 @@ export class SessionRecovery {
           signal.throwIfAborted();
           const taken = await this.#rejoin(record, agent, signal, {
             tools: acquired.tools,
-            browserServer: acquired.browserServer,
+            builtinServers: acquired.builtinServers,
             taskRunId: options?.taskRunId,
             observing: options?.observe === true,
           });

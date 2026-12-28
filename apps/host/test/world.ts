@@ -196,6 +196,8 @@ export interface WorldOptions {
   browsers?: HostOptions["browsers"];
   /** Optional coalescing/rate-limit overrides for Worker reports delivered to the global Leader. */
   leaderReportBatch?: HostOptions["leaderReportBatch"];
+  /** What a test hands in for the Computer Use helper: `darwin` on another system, a stand-in helper. */
+  computerUse?: HostOptions["computerUse"];
 }
 
 /** A host on a scratch directory, with one client on it, and what the host said to its log. */
@@ -246,6 +248,9 @@ export class World {
       ...(options.leaderReportBatch === undefined
         ? {}
         : { leaderReportBatch: options.leaderReportBatch }),
+      ...(options.computerUse === undefined
+        ? {}
+        : { computerUse: options.computerUse }),
     });
     const client = connect(`${host.url.replace("http://", "ws://")}/ws`);
     await client.greeted;

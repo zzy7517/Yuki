@@ -29,6 +29,8 @@ export interface SessionHost extends SessionRuntimeHost {
 
   browserTools?: SessionServices["browserTools"];
 
+  computerTools?: SessionServices["computerTools"];
+
   /** Resolve project settings once for both local and SSH sessions. */
   projectSettings?:
     | ((record: SessionRecord) => Promise<ProjectSessionSettings>)

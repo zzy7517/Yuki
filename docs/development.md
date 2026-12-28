@@ -140,6 +140,26 @@ dprint 和 `client:lint` 仍在。
 - 不发布 npm 包。更新是把这份检出快进到上游，见根 README。
 - 不对着活的 `~/.yuki` 跑测试。数据目录默认是 `~/.yuki`，测试用临时目录。
 
+## 电脑操作的 helper
+
+[电脑操作](subsystems/computer-use.md)的 helper 是 Swift 写的 app 包，检出里没有编好的。
+
+- **开发时指一个。** 发布版的主机从自己的目录数上去找随包的 helper；检出里没有，主机就是 `missing`，设置页说「这个版本的 Yuki 应用里没有电脑操作助手」。用环境变量 `YUKI_COMPUTER_USE_HELPER` 指向一个 app 包或可执行文件（[`locate`](../apps/host/src/computer/helper-link.ts)）：
+
+  ```sh
+  YUKI_COMPUTER_USE_HELPER="$HOME/Downloads/Yuki Computer Use.app" pnpm dev
+  ```
+
+  指了之后主机也不会一启动就拉它：helper 是第一次用到才起的（打开电脑操作的设置页，或开一个总开关开着的会话），之前状态是 `idle`。指向可执行文件时主机直接拉起它，不经 `open`（开发构建和测试的替身都走这条）。经 `open` 启动的 app 包才是自己的负责进程，两项系统权限才记在它名下；直接拉起的可执行文件不是，要看权限提示的效果就用 app 包。在 Mac 上编一份用 `node scripts/mac-computer-use.mjs --out <目录>`，冒烟（起它、握手、停它）用 `node scripts/mac-computer-use.mjs smoke --app "<目录>/Yuki Computer Use.app"`，在 TextEdit 上走一遍看和写用 `node scripts/mac-computer-use-probe.mjs --app "<目录>/Yuki Computer Use.app" --out <目录>`（要两项权限；截图和报告落在 `--out` 里）。探针在后台打开一个自己的 TextEdit 文档，TextEdit 之前没开着的话结束时把它结束掉，开着的话不动它，那个文档留着要你自己关。
+- **helper 的测试。** 核心（`Sources/YukiComputerUseCore`）是纯 Foundation，`swift test` 在 Linux 和 macOS 上都能跑；`app/` 那一层要 AppKit 和 ScreenCaptureKit，只能在 Mac 上编。`swift test` 不在提交门里，CI 只在 [`mac-release.yml`](../.github/workflows/mac-release.yml) 的 Mac 构建机上跑它。没有 Mac 的机器上用容器：
+
+  ```sh
+  docker run --rm -v "$PWD/native/computer-use:/pkg" -w /pkg swift:6.1-jammy swift test --scratch-path /scratch
+  ```
+
+  改了协议就两头一起改，再用包自己的编码器重新生成 `Tests/Fixtures/wire-lines.json`，两边的测试都读它。
+- **主机的测试不用 Mac。** `apps/host/test/computer-*.test.ts` 用 [`fixtures/fake-computer-helper.mjs`](../apps/host/test/fixtures/fake-computer-helper.mjs) 当替身，`HostOptions.computerUse` 里说 `platform: "darwin"`，在任何系统上都跑：`pnpm exec vitest run apps/host/test/computer-*.test.ts`。
+
 ## 主机和远端的模块边界
 
 [架构测试](../apps/host/test/architecture-boundaries.test.ts)扫描应用和共享包的源码，检查静态导入、纯类型、再导出和动态导入。主机通过 Remote 和 Relay 在 `package.json` 中声明的公开入口复用执行能力。共享包不能回引应用。

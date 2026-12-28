@@ -4,6 +4,7 @@ import type {
   InboxSections,
   TaskActor,
 } from "@yuki/client-contracts";
+import type { Approvals } from "../computer/approvals";
 import { op, publish, Refusal } from "@yuki/host-core/wire";
 import type { TaskBoard } from "./board";
 import type { TaskInbox } from "./inbox";
@@ -47,10 +48,18 @@ function responseOf(value: unknown): InboxResponse {
   if (comment !== undefined && typeof comment !== "string") {
     throw new TypeError("inbox.answer: response.comment must be a string");
   }
+  // Typed back when the answer loosens a rule (a computer use approval); carried, not checked here.
+  const proof = value.proof;
+  if (proof !== undefined && typeof proof !== "string") {
+    throw new TypeError("inbox.answer: response.proof must be a string");
+  }
   return {
     kind: "selection",
-    selections: selections as string[],
+    selections: selections.filter(
+      (one: unknown): one is string => typeof one === "string",
+    ),
     ...(comment === undefined ? {} : { comment }),
+    ...(proof === undefined ? {} : { proof }),
   };
 }
 
@@ -63,20 +72,27 @@ export function registerInboxOps(
   board: Pick<TaskBoard, "list" | "find" | "update" | "returnForChanges">,
   inbox: TaskInbox,
   questions: TaskQuestions,
+  approvals?: Approvals,
 ): void {
   const { wire } = deps;
   // The questions the tasks ask their user, in one place (`questions.ts`): what waits for an
   // answer, and what became of the ones that were answered. Eager, so a client draws the
   // count from `hello`. Nothing asks for approval here, so that section is empty for good.
+  // A computer use approval is a question too (`computer/approvals.ts`): a task's among the
+  // task's, a chat's of its own.
   offs.push(
     publish(
       wire,
       "inbox",
       {
-        list: (): InboxSections["list"] => [
-          ...deps.chatQuestions.pending(),
-          ...questions.list(),
-        ],
+        list: (): InboxSections["list"] => {
+          const listed = questions.list();
+          return [
+            ...deps.chatQuestions.pending(),
+            ...(approvals === undefined ? listed : approvals.decorate(listed)),
+            ...(approvals?.pending() ?? []),
+          ];
+        },
         reviews: (): InboxSections["reviews"] => inbox.reviews(),
         approvals: (): InboxSections["approvals"] => ({ tools: [] }),
         items: (): InboxSections["items"] => {
@@ -149,6 +165,9 @@ export function registerInboxOps(
   );
   // The user answers a question a task's executor asked. What it means for the task and for
   // the run that asked is `questions.ts`; answering one that is over changes nothing, says so.
+  // A computer use approval is answered through its own file first, for the proof is checked
+  // there before anything is settled: an answer to allow without the card's code is refused
+  // (`proof_required`, `proof_wrong`). What it decides it then carries as a question's answer.
   offs.push(
     op(
       wire,
@@ -160,6 +179,10 @@ export function registerInboxOps(
         const chat = await deps.chatQuestions.answerListed(id, response);
         if (chat !== undefined) {
           return chat;
+        }
+        const approval = await approvals?.answer(id, response);
+        if (approval !== undefined) {
+          return approval;
         }
         return questions.answer(id, response);
       },

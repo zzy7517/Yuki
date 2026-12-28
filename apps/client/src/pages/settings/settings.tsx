@@ -38,6 +38,7 @@ import { AgentEditor } from "./agents/editor";
 
 import { ArchiveSettings } from "./archive";
 import { BetaSettings } from "./beta";
+import { ComputerUseSettings } from "./computer-use";
 import { LogsSettings } from "./logs";
 import { Machines } from "./machines/machines";
 import { MachineLibrary } from "./library/machine-library";
@@ -411,6 +412,12 @@ function SettingsSession(props: SettingsProps): JSX.Element {
                     </If>
                   </SettingsPageContainer>
                 </SmoothScroll>
+              </If>
+              <If when={current() === "Computer use"}>
+                <ComputerUseSettings
+                  phone={phone()}
+                  header={pageHeader(current())}
+                />
               </If>
               <If when={current() === "Machines"}>
                 <Machines

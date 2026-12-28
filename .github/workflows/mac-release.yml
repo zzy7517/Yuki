@@ -62,6 +62,33 @@ jobs:
           pnpm install --frozen-lockfile --ignore-scripts
           node --test scripts/mac-*.test.mjs scripts/release-publish.test.mjs
 
+      # The helper's core is tested anywhere; its app layer only compiles and starts on a Mac.
+      # Fail here, in a couple of minutes, rather than inside the longer packaging run.
+      # The build says where it put the app bundle; the smoke test and the probe are given that.
+      - name: Test and start the Computer Use helper
+        run: |
+          swift test --package-path native/computer-use --scratch-path "$RUNNER_TEMP/yuki-swift"
+          app="$(node scripts/mac-computer-use.mjs --out "$RUNNER_TEMP/yuki-computer-use")"
+          node scripts/mac-computer-use.mjs smoke --app "$app"
+          echo "YUKI_COMPUTER_USE_APP=$app" >> "$GITHUB_ENV"
+
+      # The only place the helper meets a real app: it reads TextEdit's window with a screenshot,
+      # writes the document and reads it back, and presses a menu item. Not a gate yet: until it
+      # has proved steady on the build machines it fails without stopping the job, and what it saw
+      # goes up; nothing to upload is a warning, not silence.
+      - name: Use the Computer Use helper on TextEdit
+        continue-on-error: true
+        run: |
+          node scripts/mac-computer-use-probe.mjs --app "$YUKI_COMPUTER_USE_APP" --out "$RUNNER_TEMP/yuki-computer-use-probe"
+      - name: Keep what the probe saw
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: computer-use-probe-mac
+          path: ${{ runner.temp }}/yuki-computer-use-probe
+          if-no-files-found: warn
+          compression-level: 0
+
       - name: Test universal packaging with a disposable key
         if: github.event_name == 'workflow_dispatch'
         env:
@@ -143,6 +170,25 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: node --test scripts/mac-*.test.mjs scripts/release-publish.test.mjs
+      - name: Test and start the Computer Use helper
+        run: |
+          swift test --package-path native/computer-use --scratch-path "$RUNNER_TEMP/yuki-swift"
+          app="$(node scripts/mac-computer-use.mjs --out "$RUNNER_TEMP/yuki-computer-use")"
+          node scripts/mac-computer-use.mjs smoke --app "$app"
+          echo "YUKI_COMPUTER_USE_APP=$app" >> "$GITHUB_ENV"
+      # The same probe as in the signed job above, under the same conditions.
+      - name: Use the Computer Use helper on TextEdit
+        continue-on-error: true
+        run: |
+          node scripts/mac-computer-use-probe.mjs --app "$YUKI_COMPUTER_USE_APP" --out "$RUNNER_TEMP/yuki-computer-use-probe"
+      - name: Keep what the probe saw
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: computer-use-probe-adhoc
+          path: ${{ runner.temp }}/yuki-computer-use-probe
+          if-no-files-found: warn
+          compression-level: 0
       - run: node scripts/mac-release.mjs --adhoc
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

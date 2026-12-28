@@ -23,6 +23,7 @@ export { createFieldValidation, Field, FormField } from "./input";
 export { ListRow, SectionHeader } from "./list-row";
 export { ActionItem, ActionMenu, ActionSub } from "./menu";
 export { Popover } from "./popover";
+export { ProofCode } from "./proof-code";
 export { DownloadProgressBar, Progress, type ProgressTone } from "./progress";
 export {
   ProgressRing,

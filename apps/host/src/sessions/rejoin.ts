@@ -39,7 +39,8 @@ export interface ResumeOptions {
   tools: SessionTools | undefined;
   taskRunId: string | null | undefined;
   observing: boolean;
-  browserServer: McpServer | undefined;
+  /** The host's built-in servers (`yuki-browser`, `yuki-computer`), named again on the daemon's side. */
+  builtinServers: readonly McpServer[];
 }
 
 /** Resume a daemon-owned session without launching a second process. */
@@ -55,7 +56,7 @@ export async function resumeStream(
     reconcile: (session: Session) => Promise<void>;
     stopped: () => void;
   },
-  { tools, taskRunId, observing, browserServer }: ResumeOptions,
+  { tools, taskRunId, observing, builtinServers }: ResumeOptions,
 ): Promise<
   { gone: true; why: string } | { closed: string | undefined; start: LiveStart }
 > {
@@ -80,10 +81,12 @@ export async function resumeStream(
   if (primaryServer !== undefined && yukiServed !== undefined) {
     named.set(primaryServer.name, yukiServed);
   }
-  if (!policy.isLeader() && browserServer !== undefined) {
-    const served = remote.servedOf(browserServer);
-    if (served !== undefined) {
-      named.set(browserServer.name, served);
+  if (!policy.isLeader()) {
+    for (const server of builtinServers) {
+      const served = remote.servedOf(server);
+      if (served !== undefined) {
+        named.set(server.name, served);
+      }
     }
   }
   for (const server of policy.isLeader() || policy.bugReview()

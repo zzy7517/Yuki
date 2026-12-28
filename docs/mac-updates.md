@@ -6,6 +6,17 @@
 
 [部署脚本](../scripts/mac-desktop-host.mjs)用生产依赖构建独立目录，并同步通过 `buildEmbeddedRemote` 将预构建的 SSH 远端程序（`yuki-remote.cjs`、`yuki-remote-relay.cjs`、`yuki-remote.meta.json`）打入 `Contents/Resources/host/apps/remote/dist/`，由 `assertEmbedded` 在打包期逐文件校验路径与 SHA-256；运行时只读挂载下直接读取随包产物，不触发 `scripts/remote.mjs build`。本机 [SessionBroker](subsystems/sessions.md#本机独立-sessionbroker-与重启无缝接回) 通过 `@yuki/remote/daemon` 加载守护进程。MCP 桥、技能和迁移 SQL 跟随各自的[工作区包](development.md#主机和远端的模块边界)部署，移动应用后按包的公开入口解析。[重签后](../scripts/mac-release.mjs)用构建机架构的内置 Node 执行 `checkHostEntry`，加载主机入口并读取版本。加载失败就停止打包。这一步不会监听端口，也不验证另一架构的执行。
 
+## 电脑操作助手
+
+应用包里多了一个嵌套的 app 包：`Yuki.app/Contents/Resources/computer-use/Yuki Computer Use.app`，是[电脑操作](subsystems/computer-use.md)的 helper，有自己的 bundle id `dev.yuki.computer-use`，辅助功能和屏幕录制两项系统权限只记在它名下。
+
+- **打包**。[embedDesktopHost](../scripts/mac-desktop-host.mjs) 的 `embedComputerUseHelper` 调 [mac-computer-use.mjs](../scripts/mac-computer-use.mjs) 的 `buildComputerUseHelper`：用 `swiftc` 把 `native/computer-use` 的核心和 `app/` 分 arm64、x64 各编一次，`lipo` 合成一个通用二进制，连同 `Info.plist` 装进 app 包。中间文件留在缓存目录，检出里不长出构建目录。`assertEmbedded` 用 `assertComputerUseApp` 核对包在、二进制不空、`Info.plist` 写着自己的 bundle id。
+- **签名**。[resignBundle](../scripts/mac-release.mjs) 由内到外三层：先签 `Resources` 下每个 Mach-O（含 helper 的二进制；Node 的带 entitlement，helper 的不带），再用 `findNestedBundles` 把嵌套的 app 包当包封好，最后签外层的 Yuki.app。Developer ID 签名时三层都带 `--options runtime`；嵌套包不带 entitlement。只签里面的二进制不封包，包的封印就旧了，深度校验会拒掉整个应用。
+- **更新**。helper 随应用更新，不随主机自更新：主机自更新之后，包里的 helper 还是原来那一份。两边靠协议号对上，对不上时主机当 `mismatch`（[电脑操作](subsystems/computer-use.md#helper-的启动和停止)）：helper 是第一次用到才拉起来的，所以这是拉起来之后才发现的，之后这一趟主机不再拉它、不服务任何会话，调到 helper 的操作被拒；同一个号以内两边都把缺键当作 `null`，加可选字段不用升号。要换 helper 就发新的应用版本。
+- **权限要重授**。macOS 按签名身份记这两项权限。临时签名的包没有稳定的身份，每次重编都算另一个 App，两项权限要重新允许；Developer ID 签名的包同一个身份，覆盖安装不用重授。另外 macOS 15 起屏幕录制大约每月要重新确认一次，设置页会出一条横幅。
+- **验证**。[Mac 发布工作流](../.github/workflows/mac-release.yml)在构建机上先 `swift test`，再编 helper、冒烟（起它、握手、停它）。打包脚本的规则用 `node --test scripts/mac-*.test.mjs` 在任何平台上验。
+- **在真的 App 上走一遍**。冒烟之后，[探针](../scripts/mac-computer-use-probe.mjs)经 `open -g -n -a` 拉起编好的包，让它读 TextEdit 的窗口和截图、把文档写一遍再读回、按一个菜单项，有工具栏按钮时也按一下，能翻页时先写进一页多的文字再翻一页：先让滚动区按自己的翻页动作；TextEdit 列着这个动作却回「不支持」，就改按滚动条上的翻页按钮。翻完截图得变。每一步的结果写进运行的摘要，截图和控件清单作为 `computer-use-probe-*` 产物上传。它还没有卡住打包：在构建机上跑稳之前只报警。两项权限是怎么提示的，它证明不了。经 `open` 起的 app 包在自己的身份下，要有人在系统设置里授权；构建机上没有人授权，它起来时没有辅助功能权限。这时探针先看它读的三种请求是不是都回 `permission_missing`，停掉它，后面的步骤换一个直接起可执行文件的助手来做（构建进程的子进程，有构建进程已有的权限），摘要里写明这一点。
+
 ## 临时签名的通用试用包
 
 在 **Actions → Mac release → Run workflow** 选择分支，填入版本号（默认 `0.0.1`）。完成后从该次运行的 Artifacts 下载 `Yuki-macOS-adhoc`，解开外层归档即可取得通用 ZIP。此操作不发布 Release。要运行原有的清单签名测试，选 `main` 并清空版本号。

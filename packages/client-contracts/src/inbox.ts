@@ -1,4 +1,5 @@
 import type { ChatAsk } from "./ask";
+import type { ComputerUseAsk } from "./computer-use";
 import type { TaskDraftData } from "./task-requests";
 import type { TaskNextAction } from "./tasks";
 
@@ -18,7 +19,13 @@ type InteractionStatus = "pending" | "answered" | "canceled" | "expired";
 
 /** What the user says to a question; the shape a session's ask channel takes. */
 export type InboxResponse =
-  | { kind: "selection"; selections: string[]; comment?: string }
+  | {
+      kind: "selection";
+      selections: string[];
+      comment?: string;
+      /** Typed back when the selection loosens a rule (computer use); absent otherwise. */
+      proof?: string;
+    }
   | { kind: "freeform"; text: string }
   | { kind: "none" };
 
@@ -33,6 +40,8 @@ export interface InteractionView {
   taskId?: string;
   /** Native replies must preserve question IDs, option descriptions and secret fields. */
   ask?: ChatAsk;
+  /** Set when the question is the host asking a person to let the agent operate an app. */
+  computerUse?: ComputerUseAsk;
   /** The agent whose session asked, and the conversation it was held in; null for a bare session. */
   agentId: string | null;
   conversationId: string | null;

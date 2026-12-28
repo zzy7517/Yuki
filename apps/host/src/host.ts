@@ -40,7 +40,8 @@ import { PairedDevices } from "./relay/devices";
 import { RelayBridge } from "./relay/bridge";
 import { Settings } from "./settings";
 import { offered } from "@yuki/runtimes";
-import { type Product, registerProduct } from "./product";
+import { type Product, type ProductDeps, registerProduct } from "./product";
+import type { ComputerUseOptions } from "./computer";
 import type { TaskBrowsersDeps } from "./tasks/browser";
 import type { LeaderReportBatchConfig } from "./tasks/leader-report-batcher";
 import { startMcp } from "@yuki/machine-library/mcp";
@@ -174,6 +175,8 @@ export interface HostOptions {
     | undefined;
   /** Optional coalescing/rate-limit overrides for Worker reports delivered to the global Leader. */
   leaderReportBatch?: LeaderReportBatchConfig | undefined;
+  /** What a test hands in for the Computer Use helper: the platform, where it is, how it waits. */
+  computerUse?: ComputerUseOptions | undefined;
   /** Optional Yuki Relay endpoint (same-Wi-Fi LAN or public VPS) to connect outbound to. */
   relay?:
     | {
@@ -520,7 +523,7 @@ async function assembleHost(
     }),
   );
   ssh.resume();
-  const dependencies: Parameters<typeof registerProduct>[0] = {
+  const dependencies: ProductDeps = {
     store,
     wire,
     agents,
@@ -548,6 +551,9 @@ async function assembleHost(
     ...(options.leaderReportBatch === undefined
       ? {}
       : { leaderReportBatch: options.leaderReportBatch }),
+    ...(options.computerUse === undefined
+      ? {}
+      : { computerUse: options.computerUse }),
     placements: {
       changed: (agentId) => resources.skills?.agentChanged(agentId),
       projectDeleted: (project) => resources.skills?.projectDeleted(project),

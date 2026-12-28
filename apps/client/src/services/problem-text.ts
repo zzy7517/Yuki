@@ -1,5 +1,6 @@
 import { WireError } from "@yuki/client-transport";
 import { uiText } from "../i18n";
+import { computerUseRefusalText } from "./computer-use";
 import {
   machineRefusal,
   machineRefusalText,
@@ -77,9 +78,9 @@ function timeoutProblem(problem: unknown): boolean {
 /**
  * A failure in the user's words: the connection, a wait that ran out, a host's own sentence as it
  * wrote it, or a plain "it did not go through" for a code, a stack or anything else raw. The
- * third phase's refusals of another machine, and the skill library's, are said by their code,
- * with the names `names` has. Where a failure is caught, `logProblem` keeps the raw text in the
- * console.
+ * third phase's refusals of another machine, the skill library's and computer use's are said by
+ * their code, with the names `names` has. Where a failure is caught, `logProblem` keeps the raw
+ * text in the console.
  */
 export function problemText(
   problem: unknown,
@@ -111,6 +112,10 @@ export function problemText(
   if (ofSkills !== undefined) {
     return ofSkills;
   }
+  const ofComputerUse = computerUseRefusalText(problem);
+  if (ofComputerUse !== undefined) {
+    return ofComputerUse;
+  }
   if (offlineProblem(problem)) {
     return uiText("problemOffline");
   }
@@ -129,6 +134,7 @@ export function problemHasDetail(problem: unknown): boolean {
       leaderRefusal(problem) !== undefined ||
       promptRefusalCode(problem) !== undefined ||
       skillRefusal(problem) !== undefined ||
+      computerUseRefusalText(problem) !== undefined ||
       offlineProblem(problem) ||
       timeoutProblem(problem) ||
       !readable(raw))
@@ -173,6 +179,11 @@ export function problemReason(
   if (ofPrompts !== undefined) {
     logProblem(problem);
     return ofPrompts;
+  }
+  const ofComputerUse = computerUseRefusalText(problem);
+  if (ofComputerUse !== undefined) {
+    logProblem(problem);
+    return ofComputerUse;
   }
   logProblem(problem);
   const raw = problemDetail(problem);

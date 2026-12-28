@@ -31,7 +31,7 @@ import {
   dismissStackSize,
   shortcuts,
 } from "../../ui/behaviors";
-import { QuestionForm } from "./approvals";
+import { isComputerUseQuestion, Question, QuestionForm } from "./approvals";
 import { AskCard } from "./ask";
 import {
   useNeedRunner,
@@ -501,6 +501,14 @@ function DrawerContent(props: {
         );
       case "decision": {
         const q = item.question;
+        // A request to operate an app is the question card's own, with its code to allow.
+        const request = isComputerUseQuestion(q);
+        const answered = (): void => {
+          props.onResolved(item, "needsToastAnswered");
+        };
+        if (request) {
+          return <Question item={q} inline onDone={answered} />;
+        }
         return q.ask &&
           q.conversationId !== null &&
           q.conversationId !== "" &&
@@ -512,17 +520,10 @@ function DrawerContent(props: {
             conversationId={q.conversationId}
             messageId={q.replyId}
             agentId={q.agentId}
-            onDone={() => {
-              props.onResolved(item, "needsToastAnswered");
-            }}
+            onDone={answered}
           />
         ) : (
-          <QuestionForm
-            item={q}
-            onDone={() => {
-              props.onResolved(item, "needsToastAnswered");
-            }}
-          />
+          <QuestionForm item={q} onDone={answered} />
         );
       }
       case "draftSource":

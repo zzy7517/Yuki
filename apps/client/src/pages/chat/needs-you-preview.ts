@@ -1,5 +1,9 @@
 import type { IconName } from "../../ui/icons";
 import { uiText } from "../../i18n";
+import {
+  computerUseActionWord,
+  computerUseAskTitle,
+} from "../../services/computer-use";
 import type { Need } from "../../services/needs-you";
 
 export const needKindLabel = {
@@ -176,6 +180,20 @@ export function describeNeed(item: Need): NeedPresentation {
       };
     }
     case "decision": {
+      const approval = item.question.computerUse;
+      // An approval to operate an app names the app; what follows is what the agent wanted to do.
+      if (approval !== undefined) {
+        return {
+          eyebrowOrigin: item.origin,
+          title: computerUseAskTitle(approval),
+          preview: [
+            computerUseActionWord(approval.tool),
+            approval.bundleId,
+          ].join(" · "),
+          body: "",
+          isLong: true,
+        };
+      }
       const askQuestions = item.question.ask?.questions;
       const firstAsk = askQuestions?.[0];
       const title = firstAsk?.question ?? item.question.prompt;
