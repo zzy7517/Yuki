@@ -500,8 +500,13 @@ public struct TypeParams: Equatable {
         guard case .string(let text) = textValue else {
             throw WireError.invalidArgs("text must be a string")
         }
-        self.text = text
         replace = try reader.bool("replace", default: false)
+        // An empty text is how a field is cleared, and clearing is `replace`. Written at the
+        // selection it would be no write at all, or would delete whatever is selected there.
+        guard !text.isEmpty || replace else {
+            throw WireError.invalidArgs("text is empty; send replace to clear the field")
+        }
+        self.text = text
     }
 }
 

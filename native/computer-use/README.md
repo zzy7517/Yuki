@@ -266,6 +266,8 @@ params：`{"clientId":"…","actionId":"…","bundleId":"…"}`。只接受已�
 `type`：`{"clientId":"…","actionId":"…","expect":{…},"ref":"e9","text":"…","replace":true}`
 
 - 必须带 `ref`，且这个控件是文本类输入框。不带 `ref` 回 `invalid_args`。
+- `text` 为空只在 `replace` 为真时收下，那是清空输入框。为假回 `invalid_args`：对着选区写空串不是「什么都不写」，
+  是把选中的内容删掉。
 - 值直接写进控件：`replace` 为真写 `kAXValue`；为假写 `kAXSelectedText`（写不进去时读出原值再写
   `kAXValue`）。不走键入。
 - 回 `{"typed":5,"method":"ax_value","verification":{"state":"landed"}}`。`typed` 是字数，不是 UTF-16 的长度。`state` 是

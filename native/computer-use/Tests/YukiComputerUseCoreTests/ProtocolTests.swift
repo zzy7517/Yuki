@@ -167,7 +167,11 @@ final class ProtocolTests: XCTestCase {
         let typed = try TypeParams(#"{"clientId":"c","actionId":"a","expect":\#(expectJSON),"ref":"e9","text":"hi","replace":true}"#.json)
         XCTAssertEqual(typed.text, "hi")
         XCTAssertTrue(typed.replace)
-        XCTAssertEqual(try TypeParams(#"{"clientId":"c","actionId":"a","expect":\#(expectJSON),"ref":"e9","text":""}"#.json).text, "")
+        XCTAssertEqual(try TypeParams(#"{"clientId":"c","actionId":"a","expect":\#(expectJSON),"ref":"e9","text":"","replace":true}"#.json).text, "")
+        // An empty text clears a field, and clearing is `replace`. At the selection it would be
+        // no write at all, or would delete whatever is selected there.
+        assertThrows(.invalidArgs) { try TypeParams(#"{"clientId":"c","actionId":"a","expect":\#(expectJSON),"ref":"e9","text":""}"#.json) }
+        assertThrows(.invalidArgs) { try TypeParams(#"{"clientId":"c","actionId":"a","expect":\#(expectJSON),"ref":"e9","text":"","replace":false}"#.json) }
         assertThrows(.invalidArgs) { try TypeParams(#"{"clientId":"c","actionId":"a","expect":\#(expectJSON),"text":"hi"}"#.json) }
         assertThrows(.invalidArgs) { try TypeParams(#"{"clientId":"c","actionId":"a","expect":\#(expectJSON),"ref":"e9","text":5}"#.json) }
 
