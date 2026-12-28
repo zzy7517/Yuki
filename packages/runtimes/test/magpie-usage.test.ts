@@ -1,3 +1,4 @@
+import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,7 +20,7 @@ function card(provider: string, windows: unknown[]) {
   };
 }
 describe("saved Magpie allowances", () => {
-  it("projects only four providers and keeps the original time, pool and true zero", () => {
+  it("projects native and additional providers and keeps the original time, pool and true zero", () => {
     const cards = projectMagpie(
       {
         a: card("agy-cli", [
@@ -42,7 +43,9 @@ describe("saved Magpie allowances", () => {
       },
       now + 3000,
     );
-    expect(Object.keys(cards)).toHaveLength(4);
+    expect(cards.accounts).toMatchObject([
+      { label: "Grok", windows: [{ usedRatio: 0.08 }] },
+    ]);
     expect(cards.antigravity?.windows.map((w) => w.usedRatio)).toEqual([
       0, 0.42,
     ]);
@@ -103,4 +106,131 @@ describe("saved Magpie allowances", () => {
       claude: { windows: [{ usedRatio: 0.12 }] },
     });
   });
+});
+
+it("discovers the local gateway without contacting vendors and refreshes just one redacted account", async () => {
+  const config = mkdtempSync(join(tmpdir(), "magpie-"));
+  dirs.push(config);
+  const env = { XDG_CONFIG_HOME: config, PATH: "" };
+  const dir = join(config, "magpie");
+  mkdirSync(dir);
+  const calls: string[] = [];
+  const users = ["private+1@example.invalid", "private+2@example.invalid"];
+  const readAt = new Date(Date.now() - 1000).toISOString();
+  let fail = false;
+  const server = createServer((req, res) => {
+    calls.push(`${req.method} ${req.url}`);
+    if (fail) {
+      res.writeHead(302, { Location: "/redirect" }).end();
+      return;
+    }
+    const data = users.map((user, index) => ({
+      provider: "zhipu",
+      user,
+      alias: "private",
+      key: `secret-${user}`,
+      readAt,
+      routing: [{ span: 18_000_000_000_000 }, {}, { aside: true }],
+      windows: [
+        { name: "Session", used: index === 0 ? 0 : 12 },
+        {
+          name: "7 days",
+          used: req.method === "POST" && index === 0 ? 67 : 41,
+          resetsAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+        { name: "Overage", used: 99 },
+        { name: "Balance", balance: 100, used: 100 },
+        { name: "expired", used: 88, resetsAt: readAt },
+        { name: "empty" },
+      ],
+    }));
+    res.end(JSON.stringify({ object: "list", data }));
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    const address = server.address();
+    if (address === null || typeof address === "string") {
+      throw new Error("missing address");
+    }
+    writeFileSync(
+      join(dir, "gateway.json"),
+      JSON.stringify({ addr: `0.0.0.0:${address.port}` }),
+    );
+    writeFileSync(
+      join(dir, "quotas.json"),
+      JSON.stringify({
+        older: { ...card("codex", [{ name: "7 days", used: 9 }]), at: readAt },
+      }),
+    );
+    expect(await magpieCards(false, env)).toEqual({});
+    expect(calls).toEqual([]);
+    const first = await magpieCards(true, env);
+    if (!first || "unread" in first || !first.accounts) {
+      throw new Error("no cards");
+    }
+    expect(first.codex).toBeUndefined();
+    expect(JSON.stringify(first)).not.toMatch(/private|secret|example/iu);
+    expect(calls).toEqual(["GET /v1/magpie/quotas/cards"]);
+    expect(first.accounts).toHaveLength(2);
+    expect(new Set(first.accounts.map((a) => a.label)).size).toBe(2);
+    const target = first.accounts.find((a) => a.windows[0]?.usedRatio === 0);
+    expect(target).toMatchObject({
+      sampledAt: Date.parse(readAt),
+      windows: [
+        { durationMs: 18_000_000, usedRatio: 0 },
+        { durationMs: 604_800_000, usedRatio: 0.41 },
+      ],
+    });
+    const updated = await magpieCards(true, env, target?.cardId);
+    expect(calls.at(-1)).toBe(
+      "POST /v1/magpie/quotas/refresh?provider=zhipu&user=private%2B1%40example.invalid",
+    );
+    if (!updated || "unread" in updated) {
+      throw new Error("no update");
+    }
+    expect(
+      updated.accounts?.find((a) => a.cardId === target?.cardId)?.windows[1]
+        ?.usedRatio,
+    ).toBe(0.67);
+    // Magpie matches account names without regard to case. Do not POST
+    // a selector that could refresh either account.
+    users.push(users[0]?.toUpperCase() ?? "");
+    await magpieCards(true, env, target?.cardId);
+    await magpieCards(true, env, "not-a-card");
+    expect(calls.filter((c) => c.startsWith("POST"))).toHaveLength(1);
+    fail = true;
+    expect(await magpieCards(true, env)).toMatchObject({
+      codex: { windows: [{ usedRatio: 0.09 }] },
+    });
+    expect(calls.at(-1)).toBe("GET /v1/magpie/quotas/cards");
+  } finally {
+    server.close();
+  }
+});
+
+it("uses the latest saved copy per account and never pools distinct native logins", () => {
+  const older = card("zhipu", [{ name: "5 hours", used: 90 }]);
+  const recent = card("zhipu", [{ name: "5 hours", used: 16 }]);
+  const a = card("claude", [{ name: "7 days", used: 50 }]);
+  const b = card("claude", [{ name: "7 days", used: 85 }]);
+  b.quota.user = "second@example.invalid";
+  const cards = projectMagpie(
+    {
+      older: {
+        ...older,
+        quota: { ...older.quota, readAt: new Date(now - 1000).toISOString() },
+      },
+      recent,
+      a,
+      b,
+    },
+    now,
+  );
+  expect(cards.claude).toBeUndefined();
+  expect(
+    cards.accounts?.map((c) => c.windows[0]?.usedRatio).toSorted(),
+  ).toEqual([0.16, 0.5, 0.85]);
+  expect(JSON.stringify(cards)).not.toMatch(/example|private|second/iu);
 });

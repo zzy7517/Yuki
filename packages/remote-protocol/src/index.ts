@@ -337,9 +337,9 @@ export interface Methods extends BrowserMethods {
     },
     typeof ErrorCode.unknown_runtime | typeof ErrorCode.runtime_error
   >;
-  /** Detect Magpie and optionally read only saved, redacted subscription windows. */
+  /** Read redacted Magpie cards, optionally refreshing one known card. */
   readonly "runtime.magpieCards": Method<
-    { readonly enabled: boolean },
+    { readonly enabled: boolean; readonly refreshId?: string },
     | import("@yuki/runtimes").MagpieCards
     | import("@yuki/runtimes").MagpieUnread
     | null,

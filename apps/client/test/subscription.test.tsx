@@ -631,3 +631,20 @@ test("phone keeps Settings in More tab and omits the leading Settings icon from 
   await emptyReadings.waitFor("id:island-card");
   emptyReadings.dispose();
 });
+
+test("a Magpie-only machine shows independent accounts and refreshes the selected one", async () => {
+  const app = await open("./fixtures/leader-workspace.tsx", {
+    platform: "web",
+    locale: "en-US",
+    width: 1440,
+    height: 820,
+    urlScheme: "yuki://fixture/leader/quota-magpie/?conversation=main-site",
+  });
+  await app.waitFor("text:51%");
+  await app.press("text:62%");
+  await app.waitFor("text:Magpie · GLM · 2");
+  expect(app.texts()).toContain("9%");
+  await app.press("label:Refresh subscription usage");
+  await app.waitFor("text:77%");
+  expect(app.texts()).toContain("51%");
+});

@@ -109,7 +109,7 @@ export const cursorRuntime = defineRuntime(
     }).skills,
     installation,
     listModels,
-    // The plan's two pools, from the sign-in the CLI keeps here: read only, no turn spent.
+    // Read the signed-in plan without starting a model turn.
     accountUsage: cursorAccountUsage,
     session: openSession,
   },

@@ -1,9 +1,9 @@
 /**
  * The `subscription` target: what each of a machine's own clients says is left of its plan.
  *
- * Five sources, each read on the machine that holds its sign-in: Antigravity (`antigravity`), whose
+ * Five native sources, each read on the machine that holds its sign-in: Antigravity (`antigravity`), whose
  * allowance is two pools of models (Gemini, Claude and GPT); Cursor (`cursor`), whose allowance is
- * two pools too (its own models, other models); Codex (`codex`); Claude Code (`claude`); and
+ * one plan or two model pools; Codex (`codex`); Claude Code (`claude`); and
  * Mistral Vibe (`vibe`). A separate Claude or Codex account is its own reading, never a pool of Antigravity's.
  *
  * Three rules the shapes here keep, because a page that broke them would lie:
@@ -21,7 +21,7 @@
  * not: a page reads the cache, and a refresh is a person's click.
  */
 
-/** The sources this host reads. Antigravity's two pools are one source, as its own reply is one. */
+/** The native sources this host reads. Antigravity's two pools are one source, as its own reply is one. */
 export const SUBSCRIPTION_SOURCES = [
   "antigravity",
   "cursor",
@@ -29,12 +29,14 @@ export const SUBSCRIPTION_SOURCES = [
   "claude",
   "vibe",
 ] as const;
-export type SubscriptionSource = (typeof SUBSCRIPTION_SOURCES)[number];
+export type NativeSubscriptionSource = (typeof SUBSCRIPTION_SOURCES)[number];
+/** Magpie can supply additional named accounts, but has no native reader. */
+export type SubscriptionSource = NativeSubscriptionSource | "magpie";
 
-/** Whether a string names a source. */
+/** Whether a string names a native subscription runtime. */
 export function isSubscriptionSource(
   value: unknown,
-): value is SubscriptionSource {
+): value is NativeSubscriptionSource {
   return (
     typeof value === "string" &&
     (SUBSCRIPTION_SOURCES as readonly string[]).includes(value)
@@ -141,12 +143,12 @@ export function isSubscriptionUnavailable(
  */
 export type SubscriptionStatus = "idle" | "ok" | "unavailable" | "error";
 
-/** One source, on one machine (native default home or an isolated account profile). */
+/** One source, on one machine (native default home or a named account). */
 export interface SubscriptionReading {
   source: SubscriptionSource;
-  /** Present only for isolated account profile readings; absent for the machine's native default account. */
+  /** Isolated profile ID or opaque Magpie account ID. Absent for the native default. */
   profileId?: string;
-  /** Display label of the isolated account profile when `profileId` is set. */
+  /** Display label of the named account. */
   profileLabel?: string;
   viaMagpie?: boolean;
   status: SubscriptionStatus;
@@ -176,7 +178,7 @@ export interface SubscriptionMachine {
   magpieUnread?: true;
   useMagpie?: boolean;
   readings: SubscriptionReading[];
-  /** Per-profile subscription readings for isolated accounts on this machine. Absent on older hosts. */
+  /** Named accounts, including isolated profiles and additional Magpie cards. */
   profileReadings?: SubscriptionReading[];
 }
 

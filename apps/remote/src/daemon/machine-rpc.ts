@@ -143,6 +143,8 @@ export function machineHandlers(
       reply(
         await services.magpieCards(
           typeof params.enabled === "boolean" && params.enabled,
+          process.env,
+          typeof params.refreshId === "string" ? params.refreshId : undefined,
         ),
       );
     },
