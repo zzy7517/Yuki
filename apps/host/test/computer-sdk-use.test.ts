@@ -27,7 +27,8 @@ const PACKAGING = fileURLToPath(
 
 /**
  * Every system constant the app layer names. Each was read in the SDK's own headers (10.15, 11.3
- * and 14.5, 2026-12-27); one that is not here is added only after it has been read there.
+ * and 14.5, 2026-12-27; the two window keys on 2026-12-28, in 11.3); one that is not here is
+ * added only after it has been read there.
  */
 const READ_IN_THE_SDK = [
   "kAXButtonRole",
@@ -69,12 +70,14 @@ const READ_IN_THE_SDK = [
   "kCFBooleanTrue",
   "kCGImageDestinationLossyCompressionQuality",
   "kCGNullWindowID",
+  "kCGWindowAlpha",
   "kCGWindowBounds",
   "kCGWindowIsOnscreen",
   "kCGWindowLayer",
   "kCGWindowName",
   "kCGWindowNumber",
   "kCGWindowOwnerPID",
+  "kCGWindowSharingState",
   "kSecCodeInfoFlags",
   "kSecCodeInfoTeamIdentifier",
   "kSecCSSigningInformation",

@@ -192,14 +192,20 @@ enum AX {
         let onScreen: Bool
     }
 
-    /// Normal-layer windows of the process that are big enough to be a window and not a tooltip.
+    /// Normal-layer windows of the process that are big enough to be a window, are not a tooltip,
+    /// can be seen and can be read by another app.
     private static func windowServerEntries(pid: Int) -> [WindowServerEntry] {
         let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
         guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return [] }
         var out: [WindowServerEntry] = []
         for info in list {
+            // A window the app keeps fully transparent, or keeps other apps from reading, is not
+            // one to look at or act in. A key the window server left out drops nothing.
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            let sharing = (info[kCGWindowSharingState as String] as? NSNumber)?.intValue ?? 1
             guard (info[kCGWindowOwnerPID as String] as? NSNumber)?.intValue == pid,
                   (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  alpha > 0.01, sharing != 0,
                   let number = info[kCGWindowNumber as String] as? NSNumber,
                   let boundsDictionary = info[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: boundsDictionary),

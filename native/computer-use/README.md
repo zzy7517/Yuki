@@ -156,6 +156,9 @@ params：`{"clientId":"…"}`。列正在运行的常规 App，不含后台 help
 `signer` 是团队标识；ad-hoc 签名是 `"adhoc"`；读不到是 `null`。`bounds` 是屏幕上的点，左上角为原点。没有 bundle id 的 App
 `bundleId` 是空字符串，主机一律当禁区拒掉。
 
+窗口取自窗口服务：常规层、不小于 40×40，全透明的（alpha 不大于 0.01）和标了「不让别的 App 读取」的（sharing state 为 0）不列，
+那两种窗口既看不到也读不了。
+
 **空值怎么写**：helper 里可选的字段没有值时不写这个键（`path`、`signer`、窗口的 `title`、`menuPath`）；标了 `null` 的字段
 （`windowId`、`windowTitle`、`bounds`、`window`、`scale`、`screenshot`）写 `null`。读的一方两种都认：缺键和 `null` 一样。
 没有截图时 `scale` 是 `null`，`frame` 用窗口内的点。
