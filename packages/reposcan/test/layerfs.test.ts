@@ -921,19 +921,34 @@ exec "${realGit}" "$@"
 it.skipIf(process.platform === "win32")(
   "cleans up half-created ready:false workspaces via removeDeadWorktree and bounds unreferenced tasks/p* base projects",
   async () => {
-    // 1. Half-created workspace failing initial mount (`ready: false`) can be removed via removeDeadWorktree.
+    // 1. A failed initial mount rolls back its own fresh `ready: false` registration, while a
+    // pre-existing half-created `ready: false` workspace (e.g. left by a crash) can still be
+    // removed via `removeDeadWorktree`.
     mkdirSync(home(), { recursive: true });
     writeFileSync(join(home(), "fail-mount"), "");
     await expect(make(1)).rejects.toThrow();
     const brokenPath = join(root(), "task-1");
     const brokenRecord = join(root(), ".layerfs", "task-1.json");
-    expect(existsSync(brokenPath)).toBe(true);
-    expect(existsSync(brokenRecord)).toBe(true);
-
-    await removeDeadWorktree(root(), brokenPath);
     expect(existsSync(brokenPath)).toBe(false);
     expect(existsSync(brokenRecord)).toBe(false);
     rmSync(join(home(), "fail-mount"));
+
+    mkdirSync(brokenPath, { recursive: true });
+    writeFileSync(
+      brokenRecord,
+      JSON.stringify({
+        id: `w${"1".repeat(32)}`,
+        project: `tasks/p${"a".repeat(32)}`,
+        source: project(),
+        directory: "alpha",
+        branch: "yuki/task-1",
+        sha: "0".repeat(40),
+        ready: false,
+      }),
+    );
+    await removeDeadWorktree(root(), brokenPath);
+    expect(existsSync(brokenPath)).toBe(false);
+    expect(existsSync(brokenRecord)).toBe(false);
 
     // 2. Evolving lockfile baselines + discard snapshot retire superseded unreferenced tasks/p* projects.
     writeFileSync(join(project(), ".gitignore"), ".env\nnode_modules/\n");

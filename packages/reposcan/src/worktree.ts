@@ -32,6 +32,7 @@ import {
   layerDependency,
   layerPaths,
   LayerRecoveryError,
+  parseLayerCliError,
   prepareLayer,
 } from "./layerfs";
 import { mkdir, readdir, rmdir, stat } from "node:fs/promises";
@@ -247,13 +248,18 @@ export async function prepareWorktree(
         resolvedStart,
       });
     } catch (error) {
+      const cliError = parseLayerCliError(error);
+      let message = `The task workspace could not be opened. ${WORDS[build]}`;
+      if (error instanceof LayerRecoveryError) {
+        message = `LayerFS needs recovery. Keep the workspace and its unsaved changes. Check ${
+          build === "host" ? "the host log" : "the SSH host's Details"
+        } before retrying.`;
+      } else if (cliError?.error === "Capacity") {
+        message = `LayerFS mount slots are full on this machine. Unmount finished workspaces or raise the LayerFS mount limit before retrying. ${WORDS[build]}`;
+      }
       throw new WorktreeFailure(
-        error instanceof LayerRecoveryError
-          ? `LayerFS needs recovery. Keep the workspace and its unsaved changes. Check ${
-              build === "host" ? "the host log" : "the SSH host's Details"
-            } before retrying.`
-          : `The task workspace could not be opened. ${WORDS[build]}`,
-        String(error),
+        message,
+        cliError !== undefined ? JSON.stringify(cliError) : String(error),
       );
     }
   };

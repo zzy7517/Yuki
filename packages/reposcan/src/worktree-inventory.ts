@@ -3,9 +3,10 @@ import { lstat, readdir, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   isBrokenMountError,
-  layerMountedPaths,
   layerMountSnapshot,
+  matchLayerSlots,
   removeDeadLayer,
+  type LayerMountSlot,
 } from "./layerfs";
 import { parseLegacyWorktreeDir, parseWorktreeDir } from "./branches";
 import { layerOverlaySizes } from "./layerfs/storage";
@@ -87,6 +88,8 @@ export interface WorktreeInventory {
   readonly layerMounted?: Record<string, boolean>;
   /** Live LayerFS host-sandbox mount slot usage and capacity on this machine. */
   readonly layerSlots?: LayerMountSlots;
+  /** Authoritative list of LayerFS slots held by the host daemon (including ghost/orphan slots). */
+  readonly layerSlotEntries?: readonly LayerMountSlot[];
 }
 
 /** Only the settings scan requests this inventory. Cleanup never needs storage metadata. */
@@ -95,15 +98,20 @@ export async function worktreeInventory(
   claimed: readonly string[],
 ): Promise<WorktreeInventory> {
   const leftovers = await leftoverWorktrees(root, claimed);
-  const paths = [...claimed, ...leftovers.map((one) => one.path)];
+  const leftoverPaths = leftovers.map((one) => one.path);
+  const paths = [...claimed, ...leftoverPaths];
   const [layerOverlays, snapshot] = await Promise.all([
     layerOverlaySizes(root, paths).catch(() => null),
     layerMountSnapshot(root).catch(() => null),
   ]);
-  const layerMounted =
+  const matched =
     snapshot !== undefined && snapshot !== null
-      ? await layerMountedPaths(root, paths, snapshot).catch(() => null)
+      ? await matchLayerSlots(root, claimed, leftoverPaths, snapshot).catch(
+          () => null,
+        )
       : null;
+  const layerMounted = matched?.layerMounted ?? null;
+  const layerSlotEntries = matched?.layerSlotEntries ?? null;
   return {
     leftovers,
     ...(layerOverlays !== null && Object.keys(layerOverlays).length > 0
@@ -114,6 +122,9 @@ export async function worktreeInventory(
       : {}),
     ...(snapshot !== undefined && snapshot !== null
       ? { layerSlots: snapshot.slots }
+      : {}),
+    ...(layerSlotEntries !== null && layerSlotEntries.length > 0
+      ? { layerSlotEntries }
       : {}),
   };
 }

@@ -278,7 +278,8 @@ export type WorkspacesUnmountSkipReason =
   | "not-layerfs"
   | "machine-offline"
   | "upgrade"
-  | "broken";
+  | "broken"
+  | "retained";
 
 export interface WorkspacesUnmountFinishedRow {
   key: string;

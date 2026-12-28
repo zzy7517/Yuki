@@ -16,6 +16,7 @@ import type { WorktreeFacts } from "@yuki/reposcan";
 import { describe, expect, it, vi } from "vitest";
 import { until } from "./client";
 import { WorkspaceCleanup, type WorkspaceMachine } from "../src/tasks/cleanup";
+import type { ProjectRecord } from "../src/projects";
 import type { TaskRecord } from "../src/tasks/store";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -32,6 +33,37 @@ const clean: WorktreeFacts = {
   atRisk: { count: 0, samplePaths: [], complete: true },
   sizeBytes: 1024,
   said: null,
+};
+
+const devProject = (): ProjectRecord => {
+  const dir = {
+    id: "p1",
+    machineId: "dev",
+    path: "/repo/p1",
+    git: true,
+    position: 0,
+    createdAt: 0,
+    updatedAt: 0,
+  };
+  return {
+    id: "p1",
+    mode: "local",
+    machineId: "dev",
+    name: "p1",
+    kind: "project",
+    ownerAgentId: null,
+    shareReports: false,
+    rustAcceleration: "inherit",
+    archived: false,
+    description: "",
+    directories: [dir],
+    primary: dir,
+    repos: [],
+    checkouts: [],
+    machineConfigs: [],
+    createdAt: 0,
+    updatedAt: 0,
+  };
 };
 
 /** A task done long ago, with a worktree in the first project, and any others a case gives. */
@@ -495,39 +527,7 @@ describe("the rules at work against a machine", () => {
     const cleanup = new WorkspaceCleanup({
       machines: () => [hostMachine, plainMachine],
       tasks: () => tasks,
-      projects: () =>
-        [
-          {
-            id: "p1",
-            machineId: "dev",
-            name: "p1",
-            kind: "project",
-            archived: false,
-            description: "",
-            directories: [
-              {
-                id: "p1",
-                machineId: "dev",
-                path: "/repo/p1",
-                git: true,
-                position: 0,
-                createdAt: 0,
-                updatedAt: 0,
-              },
-            ],
-            primary: {
-              id: "p1",
-              machineId: "dev",
-              path: "/repo/p1",
-              git: true,
-              position: 0,
-              createdAt: 0,
-              updatedAt: 0,
-            },
-            createdAt: 0,
-            updatedAt: 0,
-          },
-        ] as never,
+      projects: () => [devProject()],
       running: (taskId) => taskId === "t2",
       settled: (taskId) => void asked.push(`settled ${taskId}`),
       hasChildren: () => false,
@@ -623,5 +623,504 @@ describe("the rules at work against a machine", () => {
         daemonRunning: false,
       },
     ]);
+  });
+
+  it("reclaims ghost and host-owned orphan duplicate slots, skips Busy/Retained slots, and ignores other hosts' mounts", async () => {
+    const freeFinishedPath = "/worktrees/task-456";
+    const busyFinishedPath = "/worktrees/task-487";
+    const activeBoundPath = "/worktrees/task-485-p1";
+    const orphanDupPath = "/worktrees/task-485";
+    const otherHostPath = "/worktrees/task-999";
+    const ghostReclaimablePath = "/worktrees/task-446";
+    const ghostRetainedPath = "/worktrees/task-447";
+
+    const slots = new Map<
+      string,
+      {
+        workspace: string;
+        branch: string;
+        path: string;
+        claimedPath?: string;
+        directoryId?: string;
+        ghost: boolean;
+        retained: boolean;
+      }
+    >([
+      [
+        freeFinishedPath,
+        {
+          workspace: "host:w456",
+          branch: "w456",
+          path: freeFinishedPath,
+          claimedPath: freeFinishedPath,
+          directoryId: "p1",
+          ghost: false,
+          retained: false,
+        },
+      ],
+      [
+        busyFinishedPath,
+        {
+          workspace: "host:w487",
+          branch: "w487",
+          path: busyFinishedPath,
+          claimedPath: busyFinishedPath,
+          directoryId: "p1",
+          ghost: false,
+          retained: false,
+        },
+      ],
+      [
+        activeBoundPath,
+        {
+          workspace: "host:w485b",
+          branch: "w485b",
+          path: activeBoundPath,
+          claimedPath: activeBoundPath,
+          directoryId: "p1",
+          ghost: false,
+          retained: false,
+        },
+      ],
+      [
+        orphanDupPath,
+        {
+          workspace: "host:w485a",
+          branch: "w485a",
+          path: orphanDupPath,
+          directoryId: "p1",
+          ghost: false,
+          retained: false,
+        },
+      ],
+      [
+        otherHostPath,
+        {
+          workspace: "host:w999",
+          branch: "w999",
+          path: otherHostPath,
+          directoryId: "foreign-host-dir",
+          ghost: false,
+          retained: false,
+        },
+      ],
+      [
+        ghostReclaimablePath,
+        {
+          workspace: "host:w446",
+          branch: "w446",
+          path: ghostReclaimablePath,
+          directoryId: "p1",
+          ghost: true,
+          retained: false,
+        },
+      ],
+      [
+        ghostRetainedPath,
+        {
+          workspace: "host:w447",
+          branch: "w447",
+          path: ghostRetainedPath,
+          directoryId: "p1",
+          ghost: true,
+          retained: true,
+        },
+      ],
+    ]);
+
+    const unmountCalls: string[] = [];
+    const tasks: TaskRecord[] = [
+      doneTask({
+        id: "t487",
+        number: 487,
+        title: "Busy finished",
+        status: "done",
+        updatedAt: NOW - 2 * DAY,
+        workspaces: [
+          { directoryId: "p1", path: busyFinishedPath, branch: "yuki/t487" },
+        ],
+      }),
+      doneTask({
+        id: "t456",
+        number: 456,
+        title: "Idle finished",
+        status: "done",
+        updatedAt: NOW - DAY,
+        workspaces: [
+          { directoryId: "p1", path: freeFinishedPath, branch: "yuki/t456" },
+        ],
+      }),
+      doneTask({
+        id: "t485",
+        number: 485,
+        title: "Active in review",
+        status: "in_review",
+        workspaces: [
+          { directoryId: "p1", path: activeBoundPath, branch: "yuki/t485" },
+        ],
+      }),
+    ];
+
+    const hostMachine = machine("dev", async () => clean);
+    hostMachine.leftovers = async (claimed) => ({
+      leftovers: [],
+      layerSlots: {
+        mountedCount: slots.size,
+        maxWorkspaces: 16,
+        daemonRunning: true,
+      },
+      layerMounted: Object.fromEntries(
+        claimed.filter((p) => slots.has(p)).map((p) => [p, true]),
+      ),
+      layerSlotEntries: [...slots.values()],
+    });
+    hostMachine.unmountLayer = async (path) => {
+      unmountCalls.push(path);
+      if (path === busyFinishedPath) {
+        return { outcome: "skipped", reason: "busy" };
+      }
+      slots.delete(path);
+      return { outcome: "unmounted" };
+    };
+
+    const cleanup = new WorkspaceCleanup({
+      machines: () => [hostMachine],
+      tasks: () => tasks,
+      projects: () => [devProject()],
+      running: () => false,
+      hasChildren: () => false,
+      letGo: () => {},
+      clearWorktree: () => true,
+      settings: { get: () => null, set: () => {} },
+      store: { readAll: () => [], run: () => ({ changes: 0 }) },
+      localRoot: "/worktrees",
+      now: () => NOW,
+    });
+
+    const result = await cleanup.unmountFinished("dev");
+    // Priority order: ghost -> orphan duplicate -> finished (Busy skipped, next finished cleared).
+    // Never touches active task-485-p1, retained ghost task-447, or foreign host's task-999.
+    expect(unmountCalls).toEqual([
+      ghostReclaimablePath,
+      orphanDupPath,
+      busyFinishedPath,
+      freeFinishedPath,
+    ]);
+    expect(result.counts).toEqual({
+      unmounted: 3,
+      skippedRunning: 0,
+      skippedBusy: 1,
+      skippedOther: 1,
+      failed: 0,
+    });
+    expect(cleanup.report().layerfsMachines).toEqual([
+      {
+        machineId: "dev",
+        machineName: "dev",
+        mountedCount: 4,
+        maxWorkspaces: 16,
+        daemonRunning: true,
+      },
+    ]);
+  });
+
+  it("reclaimLayerSlot skips Busy and Retained slots and stops as soon as one slot is freed", async () => {
+    const busyPath = "/worktrees/task-487";
+    const freeOldPath = "/worktrees/task-456";
+    const freeNewPath = "/worktrees/task-479";
+    const retainedPath = "/worktrees/task-447";
+
+    const slots = new Map([
+      [
+        retainedPath,
+        {
+          workspace: "host:w447",
+          branch: "w447",
+          path: retainedPath,
+          directoryId: "p1",
+          ghost: true,
+          retained: true,
+        },
+      ],
+      [
+        busyPath,
+        {
+          workspace: "host:w487",
+          branch: "w487",
+          path: busyPath,
+          claimedPath: busyPath,
+          directoryId: "p1",
+          ghost: false,
+          retained: false,
+        },
+      ],
+      [
+        freeOldPath,
+        {
+          workspace: "host:w456",
+          branch: "w456",
+          path: freeOldPath,
+          claimedPath: freeOldPath,
+          directoryId: "p1",
+          ghost: false,
+          retained: false,
+        },
+      ],
+      [
+        freeNewPath,
+        {
+          workspace: "host:w479",
+          branch: "w479",
+          path: freeNewPath,
+          claimedPath: freeNewPath,
+          directoryId: "p1",
+          ghost: false,
+          retained: false,
+        },
+      ],
+    ]);
+    const unmountCalls: string[] = [];
+    const tasks: TaskRecord[] = [
+      doneTask({
+        id: "t487",
+        number: 487,
+        title: "Oldest busy",
+        status: "done",
+        updatedAt: NOW - 3 * DAY,
+        workspaces: [{ directoryId: "p1", path: busyPath, branch: "yuki/487" }],
+      }),
+      doneTask({
+        id: "t456",
+        number: 456,
+        title: "Older idle",
+        status: "done",
+        updatedAt: NOW - 2 * DAY,
+        workspaces: [
+          { directoryId: "p1", path: freeOldPath, branch: "yuki/456" },
+        ],
+      }),
+      doneTask({
+        id: "t479",
+        number: 479,
+        title: "Newer idle",
+        status: "done",
+        updatedAt: NOW - DAY,
+        workspaces: [
+          { directoryId: "p1", path: freeNewPath, branch: "yuki/479" },
+        ],
+      }),
+    ];
+
+    const hostMachine = machine("dev", async () => clean);
+    hostMachine.leftovers = async (claimed) => ({
+      leftovers: [],
+      layerSlots: {
+        mountedCount: slots.size,
+        maxWorkspaces: 4,
+        daemonRunning: true,
+      },
+      layerMounted: Object.fromEntries(
+        claimed.filter((p) => slots.has(p)).map((p) => [p, true]),
+      ),
+      layerSlotEntries: [...slots.values()],
+    });
+    hostMachine.unmountLayer = async (path) => {
+      unmountCalls.push(path);
+      if (path === busyPath) {
+        return { outcome: "skipped", reason: "busy" };
+      }
+      slots.delete(path);
+      return { outcome: "unmounted" };
+    };
+
+    const cleanup = new WorkspaceCleanup({
+      machines: () => [hostMachine],
+      tasks: () => tasks,
+      projects: () => [devProject()],
+      running: () => false,
+      hasChildren: () => false,
+      letGo: () => {},
+      clearWorktree: () => true,
+      settings: { get: () => null, set: () => {} },
+      store: { readAll: () => [], run: () => ({ changes: 0 }) },
+      localRoot: "/worktrees",
+      now: () => NOW,
+    });
+
+    const reclaimed = await cleanup.reclaimLayerSlot("dev");
+    // Skipped retained ghost & busy t487, freed t456, and stopped without touching t479.
+    expect(unmountCalls).toEqual([busyPath, freeOldPath]);
+    expect(reclaimed.counts).toEqual({
+      unmounted: 1,
+      skippedRunning: 0,
+      skippedBusy: 1,
+      skippedOther: 1,
+      failed: 0,
+    });
+    expect(cleanup.report().layerfsMachines?.[0]?.mountedCount).toBe(3);
+  });
+
+  it("protects in-flight worktree creations and foreign unattributed slots, serializes concurrent reclaimLayerSlot waiters, and keeps last known slots on scan read failure", async () => {
+    const inFlightPath = "/worktrees/task-501";
+    const foreignUnattributedPath = "/worktrees/task-485";
+    const activeBoundPath = "/worktrees/task-485-p1";
+    const free1Path = "/worktrees/task-401";
+    const free2Path = "/worktrees/task-402";
+
+    const slots = new Map([
+      [
+        inFlightPath,
+        {
+          workspace: "host:w501",
+          branch: "w501",
+          path: inFlightPath,
+          directoryId: "p1",
+          ghost: false,
+          retained: false,
+        },
+      ],
+      [
+        foreignUnattributedPath,
+        {
+          workspace: "host:w485foreign",
+          branch: "w485foreign",
+          path: foreignUnattributedPath,
+          // Missing directoryId: must NOT be reclaimed by matching task number alone.
+          ghost: false,
+          retained: false,
+        },
+      ],
+      [
+        activeBoundPath,
+        {
+          workspace: "host:w485local",
+          branch: "w485local",
+          path: activeBoundPath,
+          claimedPath: activeBoundPath,
+          directoryId: "p1",
+          ghost: false,
+          retained: false,
+        },
+      ],
+      [
+        free1Path,
+        {
+          workspace: "host:w401",
+          branch: "w401",
+          path: free1Path,
+          claimedPath: free1Path,
+          directoryId: "p1",
+          ghost: false,
+          retained: false,
+        },
+      ],
+      [
+        free2Path,
+        {
+          workspace: "host:w402",
+          branch: "w402",
+          path: free2Path,
+          claimedPath: free2Path,
+          directoryId: "p1",
+          ghost: false,
+          retained: false,
+        },
+      ],
+    ]);
+
+    const tasks: TaskRecord[] = [
+      doneTask({
+        id: "t501",
+        number: 501,
+        title: "In-flight creating worktree",
+        status: "in_progress",
+        workspaces: [{ directoryId: "p1", path: null, branch: null }],
+      }),
+      doneTask({
+        id: "t485",
+        number: 485,
+        title: "Local task on alternate path",
+        status: "in_review",
+        workspaces: [
+          { directoryId: "p1", path: activeBoundPath, branch: "yuki/485" },
+        ],
+      }),
+      doneTask({
+        id: "t401",
+        number: 401,
+        title: "Finished 1",
+        status: "done",
+        updatedAt: NOW - 2 * DAY,
+        workspaces: [
+          { directoryId: "p1", path: free1Path, branch: "yuki/401" },
+        ],
+      }),
+      doneTask({
+        id: "t402",
+        number: 402,
+        title: "Finished 2",
+        status: "done",
+        updatedAt: NOW - DAY,
+        workspaces: [
+          { directoryId: "p1", path: free2Path, branch: "yuki/402" },
+        ],
+      }),
+    ];
+
+    const unmountCalls: string[] = [];
+    let failLeftovers = false;
+    const hostMachine = machine("dev", async () => clean);
+    hostMachine.leftovers = async (claimed) => {
+      if (failLeftovers) {
+        throw new Error("transient ssh error");
+      }
+      return {
+        leftovers: [],
+        layerSlots: {
+          mountedCount: slots.size,
+          maxWorkspaces: 5,
+          daemonRunning: true,
+        },
+        layerMounted: Object.fromEntries(
+          claimed.filter((p) => slots.has(p)).map((p) => [p, true]),
+        ),
+        layerSlotEntries: [...slots.values()],
+      };
+    };
+    hostMachine.unmountLayer = async (path) => {
+      unmountCalls.push(path);
+      slots.delete(path);
+      return { outcome: "unmounted" };
+    };
+
+    const cleanup = new WorkspaceCleanup({
+      machines: () => [hostMachine],
+      tasks: () => tasks,
+      projects: () => [devProject()],
+      running: (taskId) => taskId === "t501",
+      hasChildren: () => false,
+      letGo: () => {},
+      clearWorktree: () => true,
+      settings: { get: () => null, set: () => {} },
+      store: { readAll: () => [], run: () => ({ changes: 0 }) },
+      localRoot: "/worktrees",
+      now: () => NOW,
+    });
+
+    // Two concurrent Capacity waiters serialize and free 2 distinct finished slots (never touching
+    // in-flight task-501 or foreign unattributed task-485).
+    const [first, second] = await Promise.all([
+      cleanup.reclaimLayerSlot("dev"),
+      cleanup.reclaimLayerSlot("dev"),
+    ]);
+    expect(first.counts.unmounted).toBe(1);
+    expect(second.counts.unmounted).toBe(1);
+    expect(unmountCalls).toEqual([free1Path, free2Path]);
+    expect(cleanup.report().layerfsMachines?.[0]?.mountedCount).toBe(3);
+
+    // A transient scan failure preserves the last known slot count instead of wiping it.
+    failLeftovers = true;
+    await cleanup.scan();
+    expect(cleanup.report().layerfsMachines?.[0]?.mountedCount).toBe(3);
   });
 });
