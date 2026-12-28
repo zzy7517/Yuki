@@ -39,6 +39,8 @@ export const conversationsMessages = {
   sidebarFromConversation: ["From #{{number}} chat", "来自 #{{number}} 会话"],
   sidebarRelatedTasks: ["{{count}} related tasks", "{{count}} 个关联任务"],
   sidebarChildren: ["{{count}} subtasks", "{{count}} 个子任务"],
+  sidebarUnreadOne: ["1 unread message", "1 条未读消息"],
+  sidebarUnreadMessages: ["{{count}} unread messages", "{{count}} 条未读消息"],
   chatWorkLocation: ["Work location", "工作位置"],
   chatWithoutProject: ["No project", "无项目"],
   chatFoldProjects: ["Collapse all projects", "全部收起"],

@@ -1366,7 +1366,11 @@ export function registerConversationWire({
         }
       }
       engine.conversations.markRead(id, seq);
-      pushChats();
+      if (conversation.taskId === undefined) {
+        pushChats();
+      } else if (seq > conversation.readSeq) {
+        wire.pushNow("taskChats");
+      }
       wire.pushNow(`conversations.${id}`);
       return { conversation: conversationNow(id) };
     }),

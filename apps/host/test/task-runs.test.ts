@@ -987,6 +987,11 @@ describe("a task's execution chat", () => {
       const chat = expectPresent(taskPage.executionConversationId);
       await taskIs(world, made.id, "in_review");
       await world.follow(`conversations.${chat}`);
+      await world.follow("taskChats");
+      const unread = () =>
+        section<Record<string, number>>(world.client, "taskChats", "unread");
+      // A report can put the task in review while its reply is still streaming.
+      expect(unread()).toEqual({});
       const active = world
         .timeline(chat)
         .filter((row) => row.author === "agent");
@@ -999,6 +1004,7 @@ describe("a task's execution chat", () => {
       ]);
       close.open();
       const run = await runIs(world, made.id, "completed");
+      expect(unread()).toEqual({ [made.id]: 1 });
       const replies = world
         .timeline(chat)
         .filter((row) => row.author === "agent");
@@ -2420,6 +2426,11 @@ describe("a task's run", () => {
       });
       expect(firstReportRow.data.joined).toBeUndefined();
 
+      await world.follow("taskChats");
+      const unread = () =>
+        section<Record<string, number>>(world.client, "taskChats", "unread");
+      expect(unread()).toEqual({});
+
       // An older reader may acknowledge the note while the initial reply is still streaming.
       const { conversation: ack } = await world.call<
         ConversationResults["read"]
@@ -2482,6 +2493,7 @@ describe("a task's run", () => {
       });
       expect(doneReply.status).toBe("done");
       expect(doneReply.text).toBe("Final summary after optimization.");
+      expect(unread()).toEqual({ [made.id]: 1 });
       expect(doneReply.data).toMatchObject({
         taskRunId: run.id,
         taskRole: "executor",

@@ -112,6 +112,7 @@ export const STATE_TARGET_SECTIONS = {
   skills: ["list", "roots", "projects"],
   sshHosts: ["list", "prompt"],
   subscription: ["list"],
+  taskChats: ["unread"],
   tasks: ["list", "archived", "settings"],
   usage: [
     "agents",
@@ -292,6 +293,10 @@ export interface StaticStateSectionPayloads {
   };
   subscription: {
     list: SubscriptionMachine[];
+  };
+  taskChats: {
+    /** Unread execution replies by task ID. Zeroes and archived tasks are omitted. */
+    unread: Record<string, number>;
   };
   tasks: {
     list: BoardTaskView[];

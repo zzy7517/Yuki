@@ -23,6 +23,15 @@ export function registerTasks(
   const offs = runtime.offs;
   const { wire } = runtime.deps;
   const board = runtime.records.board;
+  // A read advances the chat cursor without rebuilding the board and its usage summaries.
+  offs.push(
+    publish(
+      wire,
+      "taskChats",
+      { unread: () => runtime.records.chats.unread() },
+      { eager: true },
+    ),
+  );
   startMaintenance(runtime);
   /** A task's page, from its creation (or the startup) until it is deleted. */
   const shown = new Map<string, () => void>();
@@ -197,6 +206,7 @@ export function registerTasks(
       );
     }
     wire.pushNow("tasks");
+    wire.pushNow("taskChats");
     wire.pushNow("inbox");
     if (kind !== "removed") {
       wire.pushNow(`tasks.${taskId}`);

@@ -5,8 +5,9 @@ import type {
   ConversationSummary,
   ProjectView,
 } from "@yuki/client-contracts";
+import { encodeFrame, PROTOCOL_VERSION } from "@yuki/client-wire-proto";
 import type { Page } from "../../src/navigation/routes";
-import { colorScheme, mount, signal, View } from "nsh";
+import { colorScheme, mount, signal, UrlScheme, View } from "nsh";
 import { palette } from "../../src/components";
 import { sidebarMode } from "../../src/navigation/group-sort-preference";
 import { createTaskLinks } from "../../src/app/task-links";
@@ -140,46 +141,83 @@ const initialTasks: BoardTaskView[] = [
   }),
 ];
 
+const noop = () => {};
+const op = (target: string, action: string) => ({
+  name: `${target}.${action}`,
+  target,
+  action,
+});
+
 function Fixture() {
-  const host = createHost();
+  // Use the real transport so a missing sidebar subscription drops the update.
+  let receive: (frame: string) => void = noop;
+  const host = createHost({
+    openSocket: (_address, events) => {
+      receive = events.message;
+      events.open();
+      return { send: noop, close: noop };
+    },
+  });
   const list = <T,>(items: T[]) => ({
     sections: { list: items },
     revisions: {},
-    version: 0,
   });
   const opened = signal("");
   const page = signal<Page>("chat");
   const selected = signal("main-site");
   const taskId = signal("");
-
-  host.state.update((state) => ({
-    ...state,
-    status: "open",
-    ops: [
-      "projects.add",
-      "conversations.ensureGlobalLeader",
-      "conversations.openProjectChat",
-      "agents.resolveRuntime",
-      "tasks.list",
-    ],
-    targets: {
-      ...state.targets,
-      agents: list(agents),
-      projects: {
-        sections: {
-          list: [project],
-          singleLeader: true,
+  let version = 0;
+  const setUnread = (unread: Record<string, number>) => {
+    version += 1;
+    receive(
+      encodeFrame({
+        type: "state",
+        target: "taskChats",
+        version,
+        snapshot: {
+          sections: { unread },
+          revisions: { unread: String(version) },
         },
-        revisions: {},
-        version: 0,
+      }),
+    );
+  };
+
+  host.start({ origin: "http://example.invalid" });
+  receive(
+    encodeFrame({
+      type: "hello",
+      protocolVersion: PROTOCOL_VERSION,
+      mounted: [],
+      ops: [
+        op("projects", "add"),
+        op("conversations", "ensureGlobalLeader"),
+        op("conversations", "openProjectChat"),
+        op("agents", "resolveRuntime"),
+        op("tasks", "list"),
+      ],
+      state: {
+        agents: list(agents),
+        projects: {
+          sections: {
+            list: [project],
+            singleLeader: true,
+          },
+          revisions: {},
+        },
+        conversations: list([conversation]),
+        inbox: list([]),
+        tasks: list(initialTasks),
+        ...(UrlScheme.url()?.endsWith("/legacy") === true
+          ? {}
+          : {
+              taskChats: {
+                sections: { unread: { "task-later-running": 1 } },
+                revisions: {},
+              },
+            }),
       },
-      conversations: list([conversation]),
-      inbox: list([]),
-      tasks: list(initialTasks),
-    },
-  }));
-  host.address.set({ origin: "http://example.invalid" });
-  host.call = async <T,>() => undefined as T;
+    }),
+  );
 
   return (
     <Palette.Provider value={() => palette(colorScheme())}>
@@ -207,6 +245,18 @@ function Fixture() {
             })}
           />
           <View style={{ flex: 1, alignItems: "flex-start" }}>
+            <Button
+              label="Receive replies"
+              onPress={() => {
+                setUnread({ "task-review": 2, "task-later-long": 101 });
+              }}
+            />
+            <Button
+              label="Read replies"
+              onPress={() => {
+                setUnread({});
+              }}
+            />
             <Button
               label="Classic mode"
               onPress={() => {

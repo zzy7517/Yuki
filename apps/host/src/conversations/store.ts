@@ -13,6 +13,7 @@ import {
   CONTEXT_CLEARED_SQL,
   IN_FLIGHT_SQL,
   MENTION_WAKE_SQL,
+  UNREAD_REPLY_SQL,
 } from "./message-queries";
 import {
   messageArtifactCitationsOf,
@@ -1741,7 +1742,7 @@ export class Timeline {
     const rows = this.#store.iterate(
       `SELECT c.key AS id,
         (SELECT count(*) FROM message WHERE conversation_id = c.key AND seq > c.value
-          AND author = 'agent' AND status IN ('done', 'failed', 'stopped')) AS unread,
+          AND ${UNREAD_REPLY_SQL}) AS unread,
         (SELECT created_at FROM message WHERE conversation_id = c.key
           ORDER BY seq DESC LIMIT 1) AS last_at,
         (SELECT text FROM message WHERE conversation_id = c.key

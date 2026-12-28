@@ -13,6 +13,7 @@ import type { MessageRecord } from "../conversations/store";
 import {
   IN_FLIGHT,
   LAST_RUN_REPLY_SQL,
+  UNREAD_TASK_REPLY_SQL,
 } from "../conversations/message-queries";
 import type { Engine } from "../conversations/engine";
 import {
@@ -83,6 +84,25 @@ export class TaskChats {
 
   id(taskId: string): string | undefined {
     return this.engine.conversations.taskChatId(taskId);
+  }
+
+  /** Count only execution chats. Source chats and free chats in the workspace have their own badges. */
+  unread(): Record<string, number> {
+    const rows = this.store.readAll(
+      rowOf({ task_id: sqlText, unread: sqlNumber }),
+      `SELECT c.task_id,
+         (SELECT count(*) FROM message WHERE conversation_id = c.id AND seq > c.read_seq
+           AND ${UNREAD_TASK_REPLY_SQL}) AS unread
+       FROM conversation c
+       JOIN task t ON t.id = c.task_id
+       WHERE c.scope = 'task' AND c.archived = 0 AND c.deleted_at IS NULL
+         AND t.archived_at IS NULL AND c.last_seq > c.read_seq`,
+    );
+    return Object.fromEntries(
+      rows
+        .filter((row) => row.unread > 0)
+        .map((row) => [row.task_id, row.unread]),
+    );
   }
 
   ensure(
