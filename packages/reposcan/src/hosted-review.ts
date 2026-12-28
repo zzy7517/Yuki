@@ -149,10 +149,15 @@ function repoHost(repo: string): string {
   return (slash > 0 ? repo.slice(0, slash) : repo).toLowerCase();
 }
 
-function parseReviewUrl(
-  url: string,
-  lab: boolean,
-): { host: string; repo: string; number: number } | undefined {
+interface ReviewLink {
+  host: string;
+  repo: string;
+  number: number;
+  url: string;
+  lab: boolean;
+}
+
+function parseReviewUrl(url: string, lab: boolean): ReviewLink | undefined {
   if (!isSafeHttpUrl(url)) {
     return undefined;
   }
@@ -177,11 +182,36 @@ function parseReviewUrl(
   if (!Number.isSafeInteger(number)) {
     return undefined;
   }
+  const repo = (parsed.host + repoPath).toLowerCase();
   return {
     host: parsed.host.toLowerCase(),
-    repo: (parsed.host + repoPath).toLowerCase(),
+    repo,
     number,
+    lab,
+    url: `https://${repo}${marker}${number}`,
   };
+}
+
+/** Strip browser suffixes, but reject credentials and paths rewritten by URL parsing. */
+function linkedReview(raw: string): ReviewLink | undefined {
+  if (raw.length > 4096) {
+    return undefined;
+  }
+  const url = raw
+    .trim()
+    .replace(/[?#].*$/u, "")
+    .replace(/\/$/u, "")
+    .toLowerCase();
+  const lab = url.includes("/-/merge_requests/");
+  const review = parseReviewUrl(url, lab);
+  return review?.url === url &&
+    review.host !== (lab ? "github.com" : "gitlab.com")
+    ? review
+    : undefined;
+}
+
+export function canonicalReviewUrl(raw: string): string | undefined {
+  return linkedReview(raw)?.url;
 }
 
 function reviewNumber(
@@ -299,8 +329,10 @@ function hasRedirectCandidate(rows: readonly unknown[], repo: string): boolean {
 function parseReviewRows(
   rows: readonly unknown[],
   lab: boolean,
-  target?: ReviewTarget,
+  target?: ReviewTarget | ReviewLink,
 ): WorkspacePullRequestView | null | undefined {
+  const includeClosed =
+    target !== undefined && ("url" in target || target.details);
   let open: WorkspacePullRequestView | null = null;
   let past: WorkspacePullRequestView | null = null;
   let invalid = false;
@@ -315,7 +347,11 @@ function parseReviewRows(
       invalid = true;
       continue;
     }
-    if (target) {
+    if (target && "url" in target) {
+      if (number !== target.number || url.toLowerCase() !== target.url) {
+        return undefined;
+      }
+    } else if (target) {
       const source = lab ? row.source_branch : row.headRefName;
       const same = sameProject(row, lab);
       if (
@@ -345,7 +381,7 @@ function parseReviewRows(
       }
     } else if (state === "merged" || state === "closed") {
       if (
-        (state === "merged" || target?.details === true) &&
+        (state === "merged" || includeClosed) &&
         (!past || number > past.number)
       ) {
         past = { ...item, state };
@@ -538,11 +574,24 @@ export async function workspacePullRequest(
   req: WorkspacePullRequestRequest,
   deps: WorkspaceOpsDeps,
 ): Promise<WorkspacePullRequestReply> {
+  const exec = deps.exec ?? defaultExec;
+  if (req.linkedUrl !== undefined) {
+    const link = linkedReview(req.linkedUrl);
+    // Only query known providers on the checkout machine. Other hosts remain links.
+    if (
+      req.branch !== undefined ||
+      !link ||
+      (link.host !== "github.com" && link.host !== "gitlab.com") ||
+      !(await reviewTarget(req, deps, true))
+    ) {
+      return { pullRequest: null };
+    }
+    const row = await viewReview(req.root, exec, link, false);
+    return { pullRequest: parseReviewRows([row], link.lab, link) ?? null };
+  }
   const target = await reviewTarget(req, deps);
   return {
-    pullRequest: target
-      ? ((await findReview(target, deps.exec ?? defaultExec)) ?? null)
-      : null,
+    pullRequest: target ? ((await findReview(target, exec)) ?? null) : null,
   };
 }
 
@@ -618,29 +667,44 @@ async function readDetails(
     return { details: null };
   }
   const lab = target.provider === "gitlab";
-  const repo = parseReviewUrl(review.url, lab)?.repo;
-  if (repo === undefined || repo === "") {
+  const link = parseReviewUrl(review.url, lab);
+  if (!link) {
     return unavailable;
   }
-  const number = String(review.number);
-  const fields = `${
-    badgeFields
-  },updatedAt,baseRefName,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,comments,reviews`;
+  const row = await viewReview(root, exec, link, true);
+  if (!record(row)) {
+    return unavailable;
+  }
+  const view = parseReviewRows([row], lab, { ...target, repo: link.repo });
+  if (!view || view.number !== review.number) {
+    return unavailable;
+  }
+  return { details: await describeReview(view, row, lab, root, exec) };
+}
+
+async function viewReview(
+  root: string,
+  exec: Exec,
+  link: ReviewLink,
+  details: boolean,
+): Promise<unknown> {
+  const { repo, lab } = link;
+  const number = String(link.number);
+  const fields = details
+    ? `${
+        badgeFields
+      },updatedAt,baseRefName,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,comments,reviews`
+    : badgeFields;
   const result = await exec(
     lab ? "glab" : "gh",
     lab
       ? ["mr", "view", number, "--output", "json", "--repo", `https://${repo}`]
       : ["pr", "view", number, "--json", fields, "--repo", repo],
     root,
-    { timeoutMs: PR_CLI_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024 },
+    {
+      timeoutMs: PR_CLI_TIMEOUT_MS,
+      maxBuffer: details ? 2 * 1024 * 1024 : PR_CLI_MAX_BUFFER,
+    },
   );
-  const row = reviewJson(result);
-  if (!record(row)) {
-    return unavailable;
-  }
-  const view = parseReviewRows([row], lab, { ...target, repo });
-  if (!view || view.number !== review.number) {
-    return unavailable;
-  }
-  return { details: await describeReview(view, row, lab, root, exec) };
+  return reviewJson(result);
 }

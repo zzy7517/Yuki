@@ -204,6 +204,7 @@ interface TaskToolDeps extends TaskReadingDeps {
     | "detail"
     | "activity"
     | "list"
+    | "linkPullRequest"
     | "update"
     | "postMessage"
     | "whereTheyWork"
@@ -1294,6 +1295,26 @@ function runTools(
     },
   };
 
+  const linkPullRequest: HostTool = {
+    name: "link_pull_request",
+    description:
+      "After creating a pull or merge request for this task, link its URL here. This only records the link and grants no delivery permissions.",
+    inputSchema: schema({ url: { type: "string" } }, ["url"], true),
+    handler(input) {
+      try {
+        const run = workingRun();
+        runner.requireGoing(run, "the PR was not linked");
+        if (run.reported || run.asked || executorOf(task()) !== who.agentId) {
+          throw new Error("Only the active executor can link a PR.");
+        }
+        const url = stringOf(input, "url") ?? "";
+        return `Linked ${board.linkPullRequest(who.taskId, url)}`;
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  };
+
   const comment: HostTool = {
     name: "comment_task",
     description: `Post a progress note without ending this turn. Use the question tool for decisions. ${ARCHIVED_RULE}`,
@@ -1620,6 +1641,7 @@ function runTools(
     reportToLeader,
     askLeader,
     update,
+    linkPullRequest,
     comment,
     proposal("draft_task"),
     proposal("create_subtask"),

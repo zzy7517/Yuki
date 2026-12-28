@@ -158,6 +158,94 @@ const DEFAULTS: TaskBoardSettings = {
 };
 
 describe("the task board", () => {
+  it("keeps distinct PR links on one task across restarts and deletes them with it", async () => {
+    const options = { runtimes: registryOf(CLAUDE), taskRuns: false };
+    let world = await World.start(options);
+    try {
+      const { agent, project } = await place(world);
+      const { tasks } = await make(world, {
+        projectId: project.id,
+        tasks: ["First", "Second"].map((title) => ({
+          title,
+          assignee: agent.id,
+        })),
+      });
+      const taskId = expectPresent(tasks[0]).id;
+      const second = expectPresent(tasks[1]).id;
+      const one = "https://github.com/org/demo/pull/12";
+      const two = "https://github.com/org/lib/pull/12";
+      const link = async (url: string, remove = false) =>
+        world.call("tasks", "linkPullRequest", { taskId, url, remove });
+      const original = await page(world, taskId);
+      await page(world, second);
+      await refused(
+        link("https://user:secret@github.com/org/demo/pull/12"),
+        "bad_args",
+      );
+      expect(
+        await link("https://github.com/Org/Demo/pull/12/?x=1#issue"),
+      ).toEqual({ url: one });
+      await link(two);
+      await link(one);
+      await until(
+        () => held(world, taskId)?.pullRequestLinks?.length === 2,
+        "both PRs",
+      );
+      expect(held(world, taskId)).toEqual({
+        ...original,
+        pullRequestLinks: [one, two],
+      });
+      expect(held(world, second)?.pullRequestLinks ?? []).toEqual([]);
+      await refused(
+        world.call("taskWorkspace", "pullRequest", {
+          taskId: second,
+          linkedUrl: one,
+        }),
+        "bad_args",
+      );
+      await refused(
+        world.call("taskWorkspace", "pullRequest", {
+          taskId,
+          branch: "topic",
+          linkedUrl: one,
+        }),
+        "bad_args",
+      );
+      await world.halt();
+      world = await World.start({ ...options, dataDir: world.dataDir });
+      const restored = await page(world, taskId);
+      expect(restored.pullRequestLinks).toEqual([one, two]);
+      await link(one, true);
+      await link(one, true);
+      await until(
+        () => held(world, taskId)?.pullRequestLinks?.length === 1,
+        "one PR",
+      );
+      expect(held(world, taskId)?.pullRequestLinks).toEqual([two]);
+      const { board: taskBoard } = world.host.product.tasks;
+      for (let i = 1; i < 32; i += 1) {
+        taskBoard.linkPullRequest(
+          taskId,
+          `https://github.com/org/other/pull/${i}`,
+        );
+      }
+      await link(two);
+      await refused(link(one), "limit_reached");
+      expect(taskBoard.detail(taskId)?.pullRequestLinks).toHaveLength(32);
+      await update(world, taskId, { status: "done" });
+      await refused(link(two, true), "read_only");
+      await world.call("tasks", "delete", { taskId });
+      expect(
+        world.host.store.readValue(
+          sqlNumber,
+          "SELECT count(*) FROM task_pull_request",
+        ),
+      ).toBe(0);
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("refuses a project archived while probing the task workspace", async () => {
     const world = await World.start({
       runtimes: registryOf(CLAUDE),

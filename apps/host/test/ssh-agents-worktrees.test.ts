@@ -202,6 +202,7 @@ esac
         headRefName: "yuki/remote-change",
         isCrossRepository: false,
       };
+      const linkedUrl = "https://github.com/team/other/pull/12";
       const setCheck = (conclusion: "FAILURE" | "SUCCESS") => {
         writeFileSync(
           join(bin, "details.json"),
@@ -227,6 +228,10 @@ case "$1 $2" in
   "pr list")
     echo '${JSON.stringify([remotePr])}' ;;
   "pr view")
+    if [ "$3" = 12 ]; then
+      echo '{"number":12,"url":"${linkedUrl}","state":"MERGED"}'
+      exit
+    fi
     cat "$(dirname "$0")/details.json" ;;
   *) exit 1 ;;
 esac
@@ -308,6 +313,15 @@ esac
           branch: "yuki/remote-change",
         }),
       ).toEqual({ pullRequest: expectedPr });
+      await world.call("tasks", "linkPullRequest", { taskId, url: linkedUrl });
+      expect(
+        await world.call("taskWorkspace", "pullRequest", {
+          taskId,
+          linkedUrl,
+        }),
+      ).toEqual({
+        pullRequest: { number: 12, url: linkedUrl, state: "merged" },
+      });
       const details = () =>
         world.call<TaskWorkspaceResults["pullRequestDetails"]>(
           "taskWorkspace",

@@ -249,6 +249,7 @@ export interface TaskResults {
   update: { task: BoardTaskDetail };
   delete: { taskId: string };
   link: { task: BoardTaskDetail };
+  linkPullRequest: { url: string };
   confirmDraft: { task: BoardTaskDetail; message: MessageView };
   discardDraft: { message: MessageView };
   skipBugReview: { task: BoardTaskDetail };

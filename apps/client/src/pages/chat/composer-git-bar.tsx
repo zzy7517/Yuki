@@ -1,13 +1,10 @@
 import type { WorkspaceTarget } from "@yuki/client-contracts";
-import { computed, type JSX, View } from "nsh";
+import { computed, type JSX, signal, View } from "nsh";
 import { Label, row, space } from "../../ui";
 import { useHost } from "../../services/host";
-import {
-  Branch,
-  ChangeSummary,
-  PullRequestBadge,
-} from "./workspace-git-badges";
+import { Branch, ChangeSummary } from "./workspace-git-badges";
 import { DeliveryActions } from "./delivery-dialog";
+import { ComposerPullRequests } from "./pull-request-links";
 import { createDelivery, deliveryStatus } from "./workspace-delivery";
 import type { ComposerWorkspace } from "./workspace-links";
 import {
@@ -19,6 +16,7 @@ import {
 
 interface BarProps {
   workspace: ComposerWorkspace;
+  links?: string[] | undefined;
   phone: boolean;
   narrow: boolean;
 }
@@ -52,6 +50,8 @@ function GitBar(
 ): JSX.Element {
   const host = useHost();
   const status = props.state.status;
+  // A new HEAD invalidates delivery confirmation, but not a task link being typed.
+  const linkEditor = { open: signal(false), input: signal("") };
   const checkout = computed(() => {
     const current = status();
     if (
@@ -77,7 +77,7 @@ function GitBar(
         : undefined;
     return [{ current, delivery }];
   });
-  return (
+  const bar = (
     <Each
       of={checkout()}
       key={({ current, delivery }) =>
@@ -115,12 +115,15 @@ function GitBar(
             style={{ ...row, flex: 1, gap: space[4], minWidth: 0 }}
           >
             <Branch status={current()} />
-            <PullRequestBadge
-              pr={delivery?.view()?.pr ?? fallback()}
+            <ComposerPullRequests
+              current={delivery?.view()?.pr ?? fallback()}
+              links={props.links}
+              target={props.target}
+              editor={linkEditor}
               phone={props.phone}
               checks={
                 host.can("taskWorkspace.pullRequestDetails")
-                  ? () => {
+                  ? (): void => {
                       props.workspace.show(props.state.key, "checks");
                     }
                   : undefined
@@ -152,5 +155,25 @@ function GitBar(
         );
       }}
     </Each>
+  );
+  return (
+    <>
+      {bar}
+      <If
+        when={
+          checkout().length === 0 &&
+          (status() !== undefined || props.state.failure() !== undefined) &&
+          (props.links?.length ?? 0) > 0
+        }
+      >
+        <ComposerPullRequests
+          current={null}
+          links={props.links}
+          target={props.target}
+          editor={linkEditor}
+          phone={props.phone}
+        />
+      </If>
+    </>
   );
 }

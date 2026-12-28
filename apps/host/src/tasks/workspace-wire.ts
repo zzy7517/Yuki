@@ -275,13 +275,28 @@ export function registerWorkspaceOps(
       "taskWorkspace",
       "pullRequest",
       (args): Promise<TaskWorkspaceResults["pullRequest"]> => {
+        const owner = workspaceOwner(args);
         const branch = args.optionalString("branch");
+        const linkedUrl = args.optionalString("linkedUrl");
+        if (
+          linkedUrl !== undefined &&
+          (branch !== undefined ||
+            typeof owner !== "string" ||
+            !deps.store.get(
+              "SELECT 1 FROM task_pull_request WHERE task_id = ? AND url = ?",
+              owner,
+              linkedUrl,
+            ))
+        ) {
+          throw new Refusal("bad_args", "Expected a saved link for this task.");
+        }
         const refresh = args.optionalBoolean("refresh");
         return services.workspacePanel.pullRequest(
-          workspaceOwner(args),
+          owner,
           panelDirectory(args),
           {
             ...(branch !== undefined ? { branch } : {}),
+            ...(linkedUrl !== undefined ? { linkedUrl } : {}),
             ...(refresh !== undefined ? { refresh } : {}),
           },
         );
