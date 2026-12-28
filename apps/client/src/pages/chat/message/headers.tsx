@@ -32,9 +32,7 @@ export function MessageProcess(input: MessagePart): JSX.Element {
     active,
     item,
     props,
-    replyName,
-    replyRole,
-    nameColor,
+    sender,
     actionsShown,
     hasSteps,
     inserts,
@@ -103,20 +101,13 @@ export function MessageProcess(input: MessagePart): JSX.Element {
                     lines={1}
                     style={{ flexShrink: 1, minWidth: 0 }}
                   >
-                    {replyName()}
+                    {sender.name()}
                   </Label>
                 </View>
               </If>
             }
           >
-            {(agentId) => (
-              <SenderIdentity
-                agentId={agentId()}
-                name={replyName}
-                role={replyRole}
-                color={nameColor}
-              />
-            )}
+            {(agentId) => <SenderIdentity agentId={agentId()} {...sender} />}
           </If>
           <If when={item().createdAt > 0 || props.taskStartedAt}>
             <Label variant="caption" tone="muted" lines={1}>
@@ -162,12 +153,7 @@ export function MessageProcess(input: MessagePart): JSX.Element {
                     when={props.captain !== true ? item().agentId : undefined}
                   >
                     {(agentId) => (
-                      <SenderIdentity
-                        agentId={agentId()}
-                        name={replyName}
-                        role={replyRole}
-                        color={nameColor}
-                      />
+                      <SenderIdentity agentId={agentId()} {...sender} />
                     )}
                   </If>
                   <If when={headerStamp}>
@@ -208,12 +194,7 @@ export function MessageProcess(input: MessagePart): JSX.Element {
             >
               <If when={props.captain !== true ? item().agentId : undefined}>
                 {(agentId) => (
-                  <SenderIdentity
-                    agentId={agentId()}
-                    name={replyName}
-                    role={replyRole}
-                    color={nameColor}
-                  />
+                  <SenderIdentity agentId={agentId()} {...sender} />
                 )}
               </If>
               <If when={headerStamp}>
@@ -257,14 +238,7 @@ export function MessageProcess(input: MessagePart): JSX.Element {
           style={{ ...row, minHeight: control.md, gap: space[8] }}
         >
           <If when={props.captain !== true ? item().agentId : undefined}>
-            {(agentId) => (
-              <SenderIdentity
-                agentId={agentId()}
-                name={replyName}
-                role={replyRole}
-                color={nameColor}
-              />
-            )}
+            {(agentId) => <SenderIdentity agentId={agentId()} {...sender} />}
           </If>
           <If when={answerHeaderStamp()}>
             {(text) => (

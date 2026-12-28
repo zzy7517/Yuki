@@ -107,37 +107,6 @@ export function AvatarRow(props: {
     | "runtime"
     | "char"
     | "pattern" => avatarOf(draw.worn()).kind;
-  const buttonSize = props.phone ? control.touch : control.sm;
-
-  /** A picture of the user's own, scaled down by the picker to what an avatar needs. */
-  async function choosePicture(): Promise<void> {
-    const unreadable = localizedText(
-      "The picture could not be read",
-      "没能读取这张图片",
-    );
-    try {
-      const picked = await Picker.pickImages({
-        maxDimension: pictureSide,
-        quality: 0.85,
-      });
-      const image = picked.at(0);
-      if (!image) {
-        return;
-      }
-      // The web picker can return undecodable bytes with zero dimensions.
-      if (!image.size.width || !image.size.height) {
-        showToast({ title: unreadable, tone: "red" });
-        return;
-      }
-      void draw.wear(imageSeed(await pictureDataUrl(image.file)));
-    } catch (problem) {
-      showToast({
-        title: unreadable,
-        body: problemText(problem),
-        tone: "red",
-      });
-    }
-  }
   return (
     <EditorRow
       label={localizedText("Avatar", "头像")}
@@ -166,25 +135,78 @@ export function AvatarRow(props: {
             size={props.phone ? avatar.xl : avatar.lg}
           />
         </View>
-        <Button
-          label={
-            kind() === "image"
-              ? localizedText("Change picture", "更换图片")
-              : localizedText("Choose picture", "选择图片")
-          }
-          size={buttonSize}
-          onPress={() => void choosePicture()}
-        />
-        <Button
-          label={localizedText("Restore default", "恢复默认头像")}
-          tone="ghost"
-          size={buttonSize}
-          disabled={kind() === "default" || kind() === "runtime"}
-          onPress={() => {
-            void draw.wear(runtimeSeed);
-          }}
+        <AvatarButtons
+          phone={props.phone}
+          kind={kind()}
+          onPick={(seed) => void draw.wear(seed)}
+          onRestore={() => void draw.wear(runtimeSeed)}
         />
       </View>
     </EditorRow>
+  );
+}
+
+export function AvatarButtons(props: {
+  phone: boolean;
+  kind: ReturnType<typeof avatarOf>["kind"];
+  disabled?: boolean;
+  onPick: (seed: string) => void;
+  onRestore: () => void;
+}): JSX.Element {
+  const buttonSize = props.phone ? control.touch : control.sm;
+
+  /** A picture of the user's own, scaled down by the picker to what an avatar needs. */
+  async function choosePicture(): Promise<void> {
+    const unreadable = localizedText(
+      "The picture could not be read",
+      "没能读取这张图片",
+    );
+    try {
+      const picked = await Picker.pickImages({
+        maxDimension: pictureSide,
+        quality: 0.85,
+      });
+      const image = picked.at(0);
+      if (!image) {
+        return;
+      }
+      // The web picker can return undecodable bytes with zero dimensions.
+      if (!image.size.width || !image.size.height) {
+        showToast({ title: unreadable, tone: "red" });
+        return;
+      }
+      props.onPick(imageSeed(await pictureDataUrl(image.file)));
+    } catch (error) {
+      showToast({
+        title: unreadable,
+        body: problemText(error),
+        tone: "red",
+      });
+    }
+  }
+  return (
+    <>
+      <Button
+        label={
+          props.kind === "image"
+            ? localizedText("Change picture", "更换图片")
+            : localizedText("Choose picture", "选择图片")
+        }
+        size={buttonSize}
+        disabled={props.disabled}
+        onPress={() => void choosePicture()}
+      />
+      <Button
+        label={localizedText("Restore default", "恢复默认头像")}
+        tone="ghost"
+        size={buttonSize}
+        disabled={
+          props.disabled === true ||
+          props.kind === "default" ||
+          props.kind === "runtime"
+        }
+        onPress={props.onRestore}
+      />
+    </>
   );
 }

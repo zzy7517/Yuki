@@ -1,10 +1,39 @@
 import type { ServerFrame } from "@yuki/client-wire-proto";
 import { afterEach, expect, it, vi } from "vitest";
 import { createWire } from "@yuki/host-core/pipe/wire-service";
-import { publishRaw } from "@yuki/host-core/wire";
+import { immutableSection, publishRaw } from "@yuki/host-core/wire";
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+it("reuses only immutable section revisions and detects changes to ordinary objects", () => {
+  const wire = createWire({ backgroundIntervalMs: 0 });
+  const mutable = { name: "one" };
+  let snapshot = immutableSection(mutable);
+  publishRaw(wire, "activity", {
+    snapshot: () => snapshot,
+    mutable: () => mutable,
+  });
+  const sent: ServerFrame[] = [];
+  wire.attachSink(({ frame }) => {
+    sent.push(frame);
+  });
+  const encode = vi.spyOn(JSON, "stringify");
+  try {
+    wire.subscribe(1, "activity");
+    mutable.name = "two";
+    wire.pushNow("activity");
+    expect(snapshot.name).toBe("one");
+    expect(encode.mock.calls.some(([input]) => input === snapshot)).toBe(false);
+    expect(sent[1]).toMatchObject({ patch: { sections: { mutable } } });
+    snapshot = immutableSection(mutable);
+    wire.pushNow("activity");
+    expect(sent[2]).toMatchObject({ patch: { sections: { snapshot } } });
+  } finally {
+    encode.mockRestore();
+    wire.dispose();
+  }
 });
 
 it.each(["push", "pushNow"] as const)(

@@ -1,5 +1,6 @@
+import { leaderDisplay } from "../services/leader";
 import type { ConversationSummary } from "@yuki/client-contracts";
-import { type Point, View, type JSX } from "nsh";
+import { computed, type Point, View, type JSX } from "nsh";
 
 import { touchScreen } from "../ui/pointer";
 
@@ -30,7 +31,7 @@ import {
   weight,
 } from "../ui";
 import { RunningChats } from "./project-folder";
-import { YukiMark } from "./yuki-mark";
+import { LeaderAvatar } from "../components/leader-avatar";
 
 const rowHeight = space[64];
 const rowInset = space[4];
@@ -53,6 +54,7 @@ export function GlobalLeaderRow(props: {
 }): JSX.Element {
   const c = colors();
   const host = useHost();
+  const profile = computed(() => leaderDisplay(host));
   const inbox = useLeaderInbox();
   const narrow = (): boolean => props.width < sizes.sidebar;
   const captionMark = (): string | undefined =>
@@ -99,12 +101,12 @@ export function GlobalLeaderRow(props: {
     <View
       testID="global-leader-row"
       role="button"
-      accessibilityLabel={uiText("globalLeader")}
+      accessibilityLabel={profile().name}
       accessibilityHint={description()}
       accessibilityState={{ selected: props.selected === true }}
       tooltip={
         props.collapsed === true
-          ? hint(`${uiText("globalLeader")} · ${description()}`, c)
+          ? hint(`${profile().name} · ${description()}`, c)
           : undefined
       }
       onPress={() => {
@@ -147,7 +149,11 @@ export function GlobalLeaderRow(props: {
         />
       </If>
       <View style={{ flexShrink: 0 }}>
-        <YukiMark size={face()} testID="global-leader-avatar" />
+        <LeaderAvatar
+          seed={profile().avatarSeed}
+          size={face()}
+          testID="global-leader-avatar"
+        />
         <If when={count() > 0}>
           <UnreadPill
             testID={`unread-${props.group?.id}`}
@@ -202,9 +208,9 @@ export function GlobalLeaderRow(props: {
               weight={weight.strong}
               tone="ink"
               lines={1}
-              style={{ flexShrink: 0 }}
+              style={{ flexShrink: 1, minWidth: 0 }}
             >
-              {uiText("globalLeader")}
+              {profile().name}
             </Label>
             <View
               style={{

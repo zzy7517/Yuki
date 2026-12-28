@@ -3,7 +3,7 @@ import type { TaskRoleContext } from "../task-role";
 import { chatText, LineRoom } from "../../../components/editor";
 import type { MessagePlugins } from "./content";
 import { type JSX, signal, View } from "nsh";
-import { createInsertSender, SenderIdentity } from "./sender";
+import { createMessageSender, SenderIdentity } from "./sender";
 import { space, row, control, Label } from "../../../ui";
 import { messageTime } from "../message-time";
 import { uiText } from "../../../i18n";
@@ -18,12 +18,11 @@ export function ProgressReport(props: {
 }): JSX.Element {
   const rowWidth = signal(0);
   const measured = (): boolean => rowWidth() > 0;
-  const { senderName, senderRole, senderColor, accessibleSender } =
-    createInsertSender(
-      () => props.message(),
-      () => props.taskContext,
-      "progress",
-    );
+  const sender = createMessageSender(
+    () => props.message(),
+    () => props.taskContext,
+    "progress",
+  );
   return (
     <View
       testID="progress-report"
@@ -44,14 +43,7 @@ export function ProgressReport(props: {
         style={{ ...row, minHeight: control.md, gap: space[8] }}
       >
         <If when={props.message().agentId}>
-          {(agentId) => (
-            <SenderIdentity
-              agentId={agentId()}
-              name={senderName}
-              role={senderRole}
-              color={senderColor}
-            />
-          )}
+          {(agentId) => <SenderIdentity agentId={agentId()} {...sender} />}
         </If>
         <Label variant="caption" tone="muted" lines={1}>
           {messageTime(props.message().createdAt, props.phone)}
@@ -64,7 +56,7 @@ export function ProgressReport(props: {
           <chatText.View
             text={props.textOf(props.message())}
             plugins={props.pluginsFor(props.message())}
-            label={uiText("replyOf", { name: accessibleSender() })}
+            label={uiText("replyOf", { name: sender.accessibleName() })}
           />
         </LineRoom.Provider>
       </View>

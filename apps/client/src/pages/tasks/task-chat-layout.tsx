@@ -69,7 +69,8 @@ import {
 import { dispatchLabel } from "./dispatch";
 import { workspaceOf } from "../chat/workspace-policy";
 import { useWorkspacePullRequest } from "../chat/workspace-state";
-import { BugReviewSubtaskBar, TaskComposerStatusStrip } from "./bug-review";
+import { BugReviewSubtaskBar } from "./bug-review";
+import { TaskComposerToolbar } from "./task-composer-toolbar";
 import { StatusSelect } from "./status-select";
 
 export interface TaskCenterSlot {
@@ -242,10 +243,9 @@ export function TaskChatLayout(props: {
   const composerSlots: TaskComposerSlots = {
     composerStatusStrip: (narrow): JSX.Element => (
       <If when={!isBugReviewSubtask()}>
-        <TaskComposerStatusStrip
+        <TaskComposerToolbar
           taskId={props.id}
-          review={state.task()?.bugReview}
-          links={state.task()?.pullRequestLinks}
+          state={state}
           target={selected()?.target}
           pr={sharedPullRequest()}
           workspace={
@@ -254,8 +254,7 @@ export function TaskChatLayout(props: {
               : composerWorkspace
           }
           narrow={narrow?.() ?? true}
-          phone={state.phone()}
-          standalone={isReadOnlyAccess()}
+          readOnly={isReadOnlyAccess()}
           onOpenTask={openTask}
         />
       </If>

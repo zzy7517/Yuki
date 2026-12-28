@@ -320,6 +320,18 @@ function Fixture() {
       status: "open",
       targets: {
         ...state.targets,
+        ...(scenario === "profile"
+          ? {
+              conversations: {
+                sections: {
+                  globalLeader: { conversationId: "home", agentId: WORKER },
+                  leaderProfile: { name: "Luna", avatarSeed: "" },
+                },
+                revisions: {},
+                version: 1,
+              },
+            }
+          : {}),
         agents: {
           sections: { list: agents },
           revisions: {},
@@ -346,7 +358,15 @@ function Fixture() {
   const indexed = () => indexInserts(messages());
 
   function addLeaderSteer() {
-    messages.set([...messages(), LEADER_MSG]);
+    const steer =
+      scenario === "profile"
+        ? {
+            ...LEADER_MSG,
+            agentId: WORKER,
+            data: { ...LEADER_MSG.data, taskRole: "leader" },
+          }
+        : LEADER_MSG;
+    messages.set([...messages(), steer]);
     transcriptRows.set([
       ...transcriptRows(),
       userSteerRow(4, LEADER_MSG.text),

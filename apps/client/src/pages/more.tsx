@@ -22,6 +22,7 @@ const rowHeight = 56;
 
 export function More(props: {
   layout: Layout;
+  phoneStatus?: () => JSX.Element;
   onSettings: () => void;
   onSchedules?: () => void;
   onArtifacts?: () => void;
@@ -35,6 +36,7 @@ export function More(props: {
   return (
     <View style={{ ...grow, backgroundColor: c().canvas }}>
       <Header title={text("more")} layout={props.layout} />
+      {props.phoneStatus?.()}
       <If when={features.artifacts() && props.onArtifacts !== undefined}>
         <MoreRow
           title={text("artifacts")}

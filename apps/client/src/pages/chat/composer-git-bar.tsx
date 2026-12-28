@@ -19,6 +19,7 @@ import {
 
 interface BarProps {
   workspace: ComposerWorkspace;
+  afterBranch?: () => JSX.Element;
   links?: string[] | undefined;
   phone: boolean;
   narrow: boolean;
@@ -165,9 +166,17 @@ function GitBar(
         return (
           <View
             testID="composer-git-bar"
-            style={{ ...row, flex: 1, gap: space[4], minWidth: 0 }}
+            style={{
+              ...row,
+              flex: 1,
+              gap: space[4],
+              minWidth: 0,
+              flexWrap: "wrap",
+              justifyContent: "flex-end",
+            }}
           >
             <Branch status={current()} />
+            {props.afterBranch?.()}
             <ComposerPullRequests
               current={delivery?.view()?.pr ?? fallback()}
               links={props.links}
@@ -233,6 +242,7 @@ function GitBar(
   return (
     <>
       {bar}
+      <If when={checkout().length === 0}>{props.afterBranch?.()}</If>
       <If
         when={
           checkout().length === 0 &&

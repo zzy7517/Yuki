@@ -5,6 +5,7 @@ import {
 } from "@yuki/client-contracts";
 import { type HostSchedules } from "./schedules";
 import { type Agents } from "./agents";
+import { registerLeaderProfile } from "./conversations/leader-profile";
 import { chatArchiveSettings } from "./conversations/archive";
 import { replySuggestionsEnabled } from "./conversations/reply-suggestions";
 import { type Engine } from "./conversations/engine";
@@ -398,6 +399,7 @@ export function registerProductTargets({
       { eager: true },
     ),
   );
+  const leaderProfile = registerLeaderProfile(settings, wire, offs);
   offs.push(
     publish(
       wire,
@@ -410,6 +412,7 @@ export function registerProductTargets({
         // All clients share the host's title and reply style preferences.
         settings: () => chatSettings(settings),
         leaderInstructions,
+        leaderProfile,
         memory: () => memory.view(),
         globalLeader,
         // Older clients expect this list. Project chats no longer block each other (ADR-0004).

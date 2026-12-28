@@ -1,3 +1,4 @@
+import { leaderName } from "../services/leader";
 import { type ConversationSummary } from "@yuki/client-contracts";
 import { type JSX, View } from "nsh";
 import { uiText, useText } from "../i18n";
@@ -34,7 +35,8 @@ export function FreeChatPicker(input: {
   const props = input.control;
   const { show } = input;
   const { menu, renaming, resetting, archive } = input.actions;
-  const { phone, createLabel, running, recentAt, door } = input.list.catalog;
+  const { phone, createLabel, running, recentAt, door, host } =
+    input.list.catalog;
   const { drag, draggable, subtitleOf, chats, filtered, query } = input.list;
   const c = colors();
   const text = useText();
@@ -108,7 +110,7 @@ export function FreeChatPicker(input: {
             layout={props.layout}
             running={!phone() && running(chat())}
             activityAt={recentAt(chat())}
-            note={door() === chat().id ? uiText("globalLeader") : undefined}
+            note={door() === chat().id ? leaderName(host) : undefined}
             selected={props.selected === chat().id}
             onPress={() => {
               openItem(chat());

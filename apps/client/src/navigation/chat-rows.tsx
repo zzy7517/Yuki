@@ -1,3 +1,4 @@
+import { leaderName } from "../services/leader";
 import { type JSX, View, computed } from "nsh";
 import { uiText } from "../i18n";
 import { Button, colors, control } from "../ui";
@@ -63,7 +64,7 @@ export function createChatRows(state: ChatListState): ChatRows {
       if (pinned(group().id)) {
         return host.agent(globalLeader()?.agentId)?.name;
       }
-      return door() === group().id ? uiText("globalLeader") : undefined;
+      return door() === group().id ? leaderName(host) : undefined;
     };
     const context = (): { folder: true } | undefined => {
       if (!phone() || (direct() && !searchingNow())) {
@@ -76,9 +77,7 @@ export function createChatRows(state: ChatListState): ChatRows {
       <GroupRow
         leaderWidth={pinned(group().id) ? leaderWidth() : undefined}
         group={
-          pinned(group().id)
-            ? { ...group(), name: uiText("globalLeader") }
-            : group()
+          pinned(group().id) ? { ...group(), name: leaderName(host) } : group()
         }
         history={historical(group())}
         project={context()}
@@ -231,7 +230,7 @@ export function ChatLeader(input: {
               when={leaderWidth()}
               else={
                 <Button
-                  label={uiText("globalLeader")}
+                  label={leaderName(host)}
                   icon="chat"
                   iconOnly={props.collapsed}
                   tone="ghost"
