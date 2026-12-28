@@ -37,7 +37,9 @@ export function useChatListState(props: ChatPanelProps): ChatListState {
   const query = signal("");
   const sections = useChatSections(catalog, props, query, tasks.work.byTask);
   const leaderWidth = (): number | undefined =>
-    props.layout === "desktop" ? (props.width ?? sizes.sidebar) : undefined;
+    props.layout === "desktop" || host.can("inbox.review")
+      ? (props.width ?? sizes.sidebar)
+      : undefined;
   const leaderCaption = ():
     | { mark: "codex" | undefined; text: string }
     | undefined => {

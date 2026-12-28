@@ -11,25 +11,6 @@ const chatRows = [
   "Client runtime localization and date formatting",
 ] as const;
 
-const pendingRows = [
-  {
-    rowLabel: "Confirm deploying the updated mobile row layout?",
-    titleText: "Confirm deploying the updated mobile row layout?",
-  },
-  {
-    rowLabel: "Select the target locale bundle for phone regression checks",
-    titleText: "Select the target locale bundle for phone regression checks",
-  },
-  {
-    rowLabel: "#481 Keep phone list timestamps on a single line",
-    titleText: "#481 Keep phone list timestamps on a single line",
-  },
-  {
-    rowLabel: "#482 Verify Pending inbox row alignment on narrow screens",
-    titleText: "#482 Verify Pending inbox row alignment on narrow screens",
-  },
-] as const;
-
 function expectedStamps(locale: "zh-CN" | "en-US"): string[] {
   const twoDaysAgo = new Date(fixedNow - 2 * 86_400_000).toLocaleDateString(
     locale,
@@ -41,21 +22,15 @@ function expectedStamps(locale: "zh-CN" | "en-US"): string[] {
   return ["now", "30m", "12h", "Nov 26"];
 }
 
-async function assertPhoneTimestamps(
-  mode: "groups" | "pending",
-  locale: "zh-CN" | "en-US",
-) {
+async function assertPhoneTimestamps(locale: "zh-CN" | "en-US") {
   const app = await open(fixture, {
     width: 390,
     height: 844,
     locale,
     clock: { time: fixedNow },
-    storage: { mode, refs: "1" },
+    urlScheme: "yuki://fixture/refs",
   });
-  const rows =
-    mode === "groups"
-      ? chatRows.map((name) => ({ rowLabel: name, titleText: name }))
-      : [...pendingRows];
+  const rows = chatRows.map((name) => ({ rowLabel: name, titleText: name }));
   await app.waitFor(`label:${expectPresent(rows[0]).rowLabel}`);
 
   const stamps = expectedStamps(locale);
@@ -91,11 +66,9 @@ async function assertPhoneTimestamps(
    * tabs. The second conversation is a chat of several, and is measured where it stands, among
    * the others.
    */
-  if (mode === "groups") {
-    expect(app.shows("label:群聊")).toBe(false);
-    expect(app.shows("label:Group chats")).toBe(false);
-    expect(app.count(`label:${expectPresent(rows[1]).rowLabel}`)).toBe(1);
-  }
+  expect(app.shows("label:群聊")).toBe(false);
+  expect(app.shows("label:Group chats")).toBe(false);
+  expect(app.count(`label:${expectPresent(rows[1]).rowLabel}`)).toBe(1);
   const measured = rows.map((row, i) => measure(row, expectPresent(stamps[i])));
 
   // Strictly one line (matches shortest timestamp height and unconstrained single-line reference).
@@ -124,36 +97,6 @@ async function assertPhoneTimestamps(
 
 for (const locale of ["zh-CN", "en-US"] as const) {
   test(`phone chat rows keep timestamps on one line, chats and group chats alike (${locale})`, async () => {
-    await assertPhoneTimestamps("groups", locale);
-  });
-
-  test(`phone PendingRow keeps timestamps on one line (${locale})`, async () => {
-    await assertPhoneTimestamps("pending", locale);
-  });
-}
-
-/** How a phone's pending row starts the line under a task that waits to be checked. */
-const reviewDetail = {
-  "zh-CN": "交给你验收",
-  "en-US": "For you to review",
-} as const;
-
-for (const locale of ["zh-CN", "en-US"] as const) {
-  test(`a phone's pending row says a task waits for you in the page's language (${locale})`, async () => {
-    // These words were once written in English alone: a Chinese page said "For you to check".
-    const app = await open(fixture, {
-      width: 390,
-      height: 844,
-      locale,
-      clock: { time: fixedNow },
-      storage: { mode: "pending", refs: "1" },
-    });
-    await app.waitFor(`label:${expectPresent(pendingRows[2]).rowLabel}`);
-    const texts = app.texts();
-    const other = reviewDetail[locale === "zh-CN" ? "en-US" : "zh-CN"];
-    expect(
-      texts.filter((text) => text?.startsWith(reviewDetail[locale])).length,
-    ).toBe(2);
-    expect(texts.filter((text) => text?.startsWith(other)).length).toBe(0);
+    await assertPhoneTimestamps(locale);
   });
 }

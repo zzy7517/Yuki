@@ -7,7 +7,6 @@ const pages: Page[] = [
   "tasks",
   "schedules",
   "settings",
-  "pending",
   "more",
   "onboard",
 ];

@@ -11,8 +11,6 @@ export interface ChatListProps {
   onOpenContact?: (projectId: string, agentId: string) => void;
   taskLinks?: TaskLinks | undefined;
   onCreate: CreateChat;
-  /** A repeated jump to the same conversation still reveals its folder. */
-  locate?: { id: string };
   /** A group was archived from its menu: it left the list. */
   onArchived: (id: string) => void;
   /** The search and command palette, opened from the list's header (DESIGN §12). */

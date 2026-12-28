@@ -4,7 +4,7 @@ import { chatGutter } from "../tasks/reading-column";
 import { follow } from "../../services/host";
 import { questionStripMaxHeight } from "./question-card";
 import { Question, PendingStrip, pendingStripHeight } from "./approvals";
-import { QuestionDialog } from "./pending";
+import { QuestionDialog } from "./question-dialog";
 import type { ConversationViewProps } from "./conversation-controller";
 
 function FollowTask(props: { id: string }): null {

@@ -326,7 +326,6 @@ function Fixture() {
               collapsed.set(!collapsed());
             }}
             taskId={taskId()}
-            onOpenInboxTask={() => {}}
             taskLinks={createTaskLinks(host, (id) => {
               opened.set(id);
               taskId.set(id);

@@ -32,11 +32,7 @@ function isSnoozed(item: InboxItemView, now: number): boolean {
   return item.snoozeUntil !== null && item.snoozeUntil > now;
 }
 
-/**
- * A row of the inbox's open list, the one list the client draws. An archived row is in no list:
- * it comes back only through the undo of the archive. A snoozed row is out until it is due, and
- * is back on its own.
- */
+/** Archived and snoozed notifications stay out of the Leader panel and unread counts. */
 export function isOpenInboxRow(item: InboxItemView, now: number): boolean {
   return !item.archived && !isSnoozed(item, now);
 }

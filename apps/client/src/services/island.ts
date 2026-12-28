@@ -96,6 +96,7 @@ function unreadTasks(
   for (const item of selectOpenRows(inbox, now)) {
     if (
       !item.unread ||
+      item.report === true ||
       item.taskId === null ||
       item.taskId === "" ||
       seen.has(item.taskId)

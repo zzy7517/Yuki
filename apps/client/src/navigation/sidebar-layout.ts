@@ -1,5 +1,4 @@
 import { type ViewRef, signal, windowSize } from "nsh";
-import { leaderBlockHeight } from "./global-leader-row";
 import { type ChatListProps } from "./chat-list-props";
 import { type Navigation } from "./routes";
 import { useFocusArea } from "../app/focus-areas";
@@ -10,28 +9,15 @@ import { WindowChrome as useWindowChrome } from "../ui/desktop-frame";
 
 const sidebarWidth = (): number => paneWidth("sidebar");
 
-/**
- * Reserve the toolbar and at least two rows of the chat list. What is above it gives way
- * first: the navigation's own items are fixed, and the inbox section among them is the one
- * part that shrinks (`InboxSection`), its rows scrolling inside what is left.
- */
-const listReserve = space[32] + space[48] * 2 + space[24];
-
 export type DesktopSidebarProps = Navigation &
   Omit<ChatListProps, "layout"> & {
     collapsed: boolean;
     onToggle: () => void;
-    /** The task open on the task page, so its inbox row stays highlighted. */
     taskId: string;
-    /** Opens that task on the existing task page. */
-    onOpenInboxTask: (id: string) => void;
-    /** Opens a conversation referenced by an inbox row (draft, schedule, or report). */
-    onOpenInboxConversation?: (id: string) => void;
   };
 
 export interface SidebarLayout {
   chrome: ReturnType<typeof useWindowChrome>;
-  chatListLeast: () => number;
   extra: () => number;
   navigationHeight: () => number;
   sidebarWidth: () => number;
@@ -87,7 +73,6 @@ export function useSidebarLayout(props: DesktopSidebarProps): SidebarLayout {
   };
   return {
     chrome,
-    chatListLeast: () => listReserve + (leader() ? leaderBlockHeight : 0),
     extra,
     navigationHeight,
     sidebarWidth,

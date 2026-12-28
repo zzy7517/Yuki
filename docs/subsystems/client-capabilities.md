@@ -2,7 +2,7 @@
 
 ## 职责与边界
 
-客户端是一套 nsh 应用。它不决定主机能做什么。[协议版本握手](../adr/0012-client-protocol.md)通过后，主机在 `hello` 里给出可调用的操作。客户端只绘制已声明的能力。项目页、SSH 主机、收件箱、更新，都服从这份名单。
+客户端是一套 nsh 应用。它不决定主机能做什么。[协议版本握手](../adr/0012-client-protocol.md)通过后，主机在 `hello` 里给出可调用的操作。客户端只绘制已声明的能力。项目页、SSH 主机、待我处理、更新，都服从这份名单。
 
 客户端不执行任务，不起 git，也不伪造一份操作名单来打开主机没有的界面。
 
@@ -56,11 +56,11 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 原生题号由运行时指定，可以直接是题目原文。[卡片](../../apps/client/src/pages/chat/ask.tsx)、[协议解析](../../packages/client-contracts/src/ask.ts)与[主机交付](../../apps/host/src/conversations/questions.ts)按原文保存键，主机只交付本次请求里出现的题号。
 
-全局 Leader [待我处理](../task-reports.md#全局-leader-右栏的待我处理)以 `inbox.review` 识别按事项展示的主机，各类操作再按 [hello.ops 和来源状态](../../apps/client/src/pages/chat/needs-you-model.ts)过滤。私聊配对同时需要 `channels.confirmPair` 与 `channels.rejectPair`。
+全局 Leader [待我处理](../task-reports.md#全局-leader-右栏的待我处理)以 `inbox.review` 识别按事项展示的主机，各类操作再按 [hello.ops 和来源状态](../../apps/client/src/services/needs-you.ts)过滤。已配置全局 Leader 且支持此页签时，各设备的聊天列表通过头像圆点提示相同事项。未读定时任务结果需要 `inbox.markRead`。渠道设置按 `channels.confirmPair` 与 `channels.rejectPair` 分别显示允许和拒绝。
 
 顶栏双气泡从统一的 `conversations.list` 展示未归档的[自由聊天](../workspace/README.md#任务自由聊天与首发落库)。[任务页菜单](../../apps/client/src/pages/chat/center-add-menu.tsx)按 `workspaceTask.taskId` 筛选当前任务的聊天。
 
-[定时任务页](../../apps/client/src/pages/schedules/schedules.tsx)和侧栏/手机「更多」里的入口由 `schedules` 目标与 `schedules.*` 操作名单控制，详见[定时任务](schedules.md)。主机未声明 `schedules.*` 时隐藏入口且不渲染该页；收件箱里 `kind: "schedule"` 的条目点击后直接打开其独立会话，验证见[定时任务客户端测试](../../apps/client/test/schedules.test.tsx)。
+[定时任务页](../../apps/client/src/pages/schedules/schedules.tsx)和侧栏/手机「更多」里的入口由 `schedules` 目标与 `schedules.*` 操作名单控制，详见[定时任务](schedules.md)。主机未声明 `schedules.*` 时隐藏入口且不渲染该页；「待我处理」中有关联会话的 `kind: "schedule"` 条目点击后直接打开其独立会话，验证见[定时任务客户端测试](../../apps/client/test/schedules.test.tsx)。
 
 [设置 → 提示词](../../apps/client/src/pages/settings/prompts.tsx)归属「工作流」分组紧邻「聊天」，由 `features.prompts`（主机声明 `prompts` 状态目标或 `prompts.*` 操作：`prompts.create`、`prompts.update`、`prompts.delete`）门控；连接未声明该能力的旧主机时静默隐藏导航入口与输入框提示词补全。主机端由 [PromptShortcuts](../../apps/host/src/prompts.ts) 持久化到 `prompt_shortcut` 表（迁移 `0072-prompt-shortcuts.sql`）并随 `hello` 主动推送 `prompts.list`，严格校验字段长度、`/slug` 格式与唯一性（冲突返回 `prompt_slug_conflict`）。设置页始终列出全部提示词（含绑定已归档项目或离线 SSH 机器的条目）供检索、编辑与删除；[聊天与任务输入框](../../apps/client/src/pages/chat/composer-slash.tsx)输入 `/`（或中文 `、`）时按当前会话的「项目 / 机器 / 运行方式」三轴作用域过滤候选（精确输入不兼容 `/slug` 时置灰并说明原因），保留运行时/插件精确原生命令不被劫持，点选或回车后将完整正文展开为可编辑草稿而不静默发送。验证见[契约与作用域单测](../../packages/client-contracts/test/prompt-shortcuts.test.ts)、[主机 CRUD 测试](../../apps/host/test/prompts.test.ts)、[提示词设置测试](../../apps/client/test/prompts-settings.test.tsx)与[输入框展开测试](../../apps/client/test/composer-prompts.test.tsx)。
 
@@ -106,7 +106,7 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 [内置插件](../../apps/host/src/plugins/index.ts)已移除像素办公室、`Diff Explain`（`yuki.diff-explain`）与 `Task Triage`（`yuki.triage`）。[插件设置](../../apps/client/src/pages/settings/plugins.tsx)与[插件动作读取](../../apps/client/src/plugins/triggers.ts)会忽略旧主机仍列出的上述退役插件及其动作，启用数与总数也排除它们。[任务统计](tasks.md#任务统计)直接使用总览已有的任务数据。
 
-[时间轴旁的验收卡](../../apps/client/src/pages/tasks/workspace-timing.tsx)只在主机声明 `inbox.review` 且[收件箱](../../apps/client/src/pages/chat/needs-you-model.ts)有对应交付事件时提供操作。验收和退回都使用当前交付 ID，重新提交后由主机校验。「晚点」和撤销复用[待我处理](../../apps/client/src/pages/chat/needs-you-item.tsx)的 `tasks.update` 能力。缺少能力或事件时仍可查看已有的计时数据。验证见[主机插件清单](../../apps/host/test/host-plugins-suite.test.ts)、[插件设置](../../apps/client/test/plugins-settings.test.tsx)和[任务统计交互](../../apps/client/test/task-dispatch-overview.test.tsx)。
+[时间轴旁的验收卡](../../apps/client/src/pages/tasks/workspace-timing.tsx)只在主机声明 `inbox.review` 且[待我处理](../../apps/client/src/services/needs-you.ts)有对应交付事件时提供操作。验收和退回都使用当前交付 ID，重新提交后由主机校验。「晚点」和撤销复用[待我处理](../../apps/client/src/pages/chat/needs-you-item.tsx)的 `tasks.update` 能力。缺少能力或事件时仍可查看已有的计时数据。验证见[主机插件清单](../../apps/host/test/host-plugins-suite.test.ts)、[插件设置](../../apps/client/test/plugins-settings.test.tsx)和[任务统计交互](../../apps/client/test/task-dispatch-overview.test.tsx)。
 
 [订阅读取](../../apps/host/src/subscription/route.ts)按机器和账号配置选择数据源，远端不可用时只报告该机器的错误。[升级检查](../../apps/host/src/upgrade/busy.ts)汇总本机重启会打断的任务、聊天与定时计划。已经可以重接的守护进程会话不阻塞升级。
 

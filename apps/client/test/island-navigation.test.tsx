@@ -52,11 +52,16 @@ for (const [name, width, height] of [
     await app.waitUntil(() => showingTask(app, 321));
     await app.waitUntil(() => !app.shows("id:island-card"));
     await app.waitFor("text:Main conversation of task-321");
+    await app.waitUntil(() => "readNotifications" in app.storage());
+    expect(JSON.parse(app.storage().readNotifications)).toEqual({
+      ids: ["inbox-task-321"],
+      unread: false,
+    });
     app.dispose();
   });
 }
 
-test("Island jumps to an unread task from Projects list, Project detail, Schedules, and Inbox on desktop", async () => {
+test("Island jumps to an unread task from Projects list, Project detail, Schedules, and retired links on desktop", async () => {
   // 1. Projects list (no project detail open)
   const fromList = await launch(1440, 900, {
     urlScheme: "yuki://fixture/projects",
@@ -94,11 +99,12 @@ test("Island jumps to an unread task from Projects list, Project detail, Schedul
   await fromSchedules.waitUntil(() => !fromSchedules.shows("id:island-card"));
   fromSchedules.dispose();
 
-  // 4. Inbox page -> unread task #321 and unread group chat
+  // A retired link falls back to chat.
   const fromPending = await launch(1440, 900, {
     urlScheme: "yuki://fixture/pending",
   });
-  await fromPending.waitUntil(() => onInbox(fromPending));
+  await fromPending.waitFor("id:desktop-sidebar");
+  expect(onInbox(fromPending)).toBe(false);
   await openIsland(fromPending);
   await fromPending.press("id:island-card >> label:Refactor Leader tools");
   await fromPending.waitUntil(() => showingTask(fromPending, 321));
@@ -132,7 +138,7 @@ test("Island exits task center tabs (temp session / file) to the task main conve
   app.dispose();
 });
 
-test("Island routes unread group chat (resetting file tab), unread task temp session, and Inbox button", async () => {
+test("Island routes unread group chat (resetting file tab), unread task temp session", async () => {
   const app = await launch(1440, 900, {
     urlScheme: "yuki://fixture/chat?conversation=chat-free",
     storage: { includeTempUnread: "true", seedChatFileTab: "true" },
@@ -153,11 +159,8 @@ test("Island routes unread group chat (resetting file tab), unread task temp ses
   await app.waitFor("text:Unread release update");
   await app.waitUntil(() => !app.shows("id:island-card"));
 
-  // 3. Bottom Inbox button navigates to the pending inbox page.
   await openIsland(app);
-  await app.press("id:island-card >> label:Inbox");
-  await app.waitUntil(() => onInbox(app));
-  await app.waitUntil(() => !app.shows("id:island-card"));
+  expect(app.shows("id:island-card >> label:Inbox")).toBe(false);
   app.dispose();
 });
 
@@ -165,7 +168,7 @@ for (const [name, width, height] of [
   ["tablet", 900, 800],
   ["phone", 390, 844],
 ] as const) {
-  test(`Island closes Settings and jumps to unread task, chat, and Inbox (${name})`, async () => {
+  test(`Island closes Settings and jumps to unread task and chat (${name})`, async () => {
     const settingsMarker =
       name === "phone" ? "text:Agents and tools" : "id:settings-page";
 
@@ -190,16 +193,5 @@ for (const [name, width, height] of [
     await chatApp.waitUntil(() => !chatApp.shows(settingsMarker));
     await chatApp.waitUntil(() => !chatApp.shows("id:island-card"));
     chatApp.dispose();
-
-    const inboxApp = await launch(width, height, {
-      urlScheme: "yuki://fixture/settings",
-    });
-    await inboxApp.waitFor(settingsMarker);
-    await openIsland(inboxApp);
-    await inboxApp.press("id:island-card >> label:Inbox");
-    await inboxApp.waitUntil(() => onInbox(inboxApp));
-    await inboxApp.waitUntil(() => !inboxApp.shows(settingsMarker));
-    await inboxApp.waitUntil(() => !inboxApp.shows("id:island-card"));
-    inboxApp.dispose();
   });
 }

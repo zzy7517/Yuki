@@ -178,11 +178,13 @@ function Fixture() {
   const host = createHost();
   const req = fixtureRequest();
   const global = req === "leader" || req === "leader-inbox";
+  const captain = req === "captain";
   const withFiles = req === "files-artifacts";
   const withArtifacts = req === "files-artifacts" || req === "artifacts-only";
   const withInboxReview = req === "leader-inbox";
-  const scenario =
-    req === "leader"
+  const scenario = captain
+    ? "quiet"
+    : req === "leader"
       ? "proposal"
       : req === "leader-inbox"
         ? "onreply"
@@ -215,9 +217,15 @@ function Fixture() {
       question(scenario === "multi", scenario === "onreply" ? "m40" : null),
     );
   }
-  /** Captain's proposal, where one waits: it asks for approval in this group. */
-  const operations: CaptainOperationView[] =
-    scenario === "proposal" || scenario === "proposalonly" ? [proposal] : [];
+  const operations: CaptainOperationView[] = [];
+  if (captain) {
+    operations.push({
+      ...proposal,
+      payload: { ...proposal.payload, originConversationId: "outside" },
+    });
+  } else if (scenario === "proposal" || scenario === "proposalonly") {
+    operations.push(proposal);
+  }
   const list = <T,>(items: T[]) => ({
     sections: { list: items },
     revisions: {},
@@ -281,6 +289,7 @@ function Fixture() {
       status: "open",
       ops: [
         "inbox.answer",
+        ...(captain ? ["captain.decideOperation"] : []),
         ...(global ? ["conversations.ensureGlobalLeader"] : []),
         ...(withInboxReview ? ["inbox.review"] : []),
         ...(withFiles
@@ -449,6 +458,7 @@ function Fixture() {
   function Chat() {
     return (
       <Conversation
+        captain={captain}
         id="group"
         layout={
           windowSize().width < 600

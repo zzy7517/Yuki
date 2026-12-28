@@ -570,7 +570,6 @@ export const tasksMessages = {
   subtasksHide: ["Hide subtasks of {{title}}", "收起 {{title}} 的子任务"],
   subtasksNeedYou: ["{{count}} needs you", "{{count}} 个待你处理"],
   backToTasks: ["Back to tasks", "返回任务"],
-  backToInbox: ["Back to inbox", "返回收件箱"],
   tasksBefore: ["Before · {{count}}", "前置 · {{count}}"],
   tasksAfter: ["After · {{count}}", "后续 · {{count}}"],
   expandFullText: ["Expand full text", "展开全文"],

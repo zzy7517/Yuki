@@ -11,7 +11,7 @@ import {
   type AgentView,
 } from "@yuki/client-contracts";
 
-import { signal, View, windowSize, type JSX } from "nsh";
+import { cleanup, effect, signal, View, windowSize, type JSX } from "nsh";
 
 import { showToast } from "../../../components/toast";
 
@@ -315,6 +315,56 @@ function ChannelRow(props: {
   const needsRepair = (): boolean | "" | undefined =>
     props.item.agentId &&
     (!agent() || props.item.chats?.some((chat) => chat.unavailable));
+  const expired = signal(false);
+  effect(() => {
+    const pair = props.item.pairing;
+    const remaining = pair ? pair.expiresAt - Date.now() : 0;
+    expired.set(remaining <= 0);
+    if (remaining <= 0) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      expired.set(true);
+    }, remaining);
+    cleanup(() => {
+      clearTimeout(timer);
+    });
+  });
+  const sender = (): string | undefined => {
+    const pair = props.item.pairing;
+    return !expired() &&
+      props.item.enabled &&
+      pair?.senderId !== undefined &&
+      pair.senderId !== "" &&
+      !props.item.allowedSenders.includes(pair.senderId) &&
+      pair.expiresAt > Date.now()
+      ? pair.senderId
+      : undefined;
+  };
+  const deciding = signal(false);
+  async function decide(allow: boolean): Promise<void> {
+    const pair = props.item.pairing;
+    const senderId = sender();
+    if (
+      !pair ||
+      senderId === undefined ||
+      deciding() ||
+      host.state().status !== "open"
+    ) {
+      return;
+    }
+    deciding.set(true);
+    try {
+      const request = { channelId: props.item.id, code: pair.code, senderId };
+      await (allow
+        ? host.call("channels", "confirmPair", request)
+        : host.call("channels", "rejectPair", request));
+    } catch (error) {
+      failed(error);
+    } finally {
+      deciding.set(false);
+    }
+  }
   const statusColor = (): string => {
     switch (props.item.status) {
       case "connected":
@@ -433,6 +483,7 @@ function ChannelRow(props: {
         when={
           props.item.status === "connected" &&
           !!agent() &&
+          !expired() &&
           props.item.pairing &&
           (props.item.pairing.senderId === undefined ||
             props.item.pairing.senderId === "")
@@ -457,6 +508,21 @@ function ChannelRow(props: {
             </Selectable>
           </View>
         )}
+      </If>
+      <If
+        when={
+          props.item.status === "connected" &&
+          agent() &&
+          sender() !== undefined &&
+          host.can("channels.confirmPair")
+        }
+      >
+        <Label variant="small">
+          {uiText("needsScope", {
+            sender: sender() ?? "",
+            agent: agent()?.name ?? "",
+          })}
+        </Label>
       </If>
       <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
         <If
@@ -512,42 +578,51 @@ function ChannelRow(props: {
             )}
           </Each>
           <If when={props.item.status === "connected" && !!agent()}>
-            <If when={props.item.pairing?.senderId}>
+            <If when={sender()}>
               {(senderId) => (
-                <Button
-                  tone="primary"
-                  size={control.sm}
-                  label={uiText("channelsApprove", {
-                    id: senderId(),
-                  })}
-                  onPress={() =>
-                    void host
-                      .call("channels", "confirmPair", {
-                        channelId: props.item.id,
-                        code: props.item.pairing!.code,
-                        senderId: senderId(),
-                      })
-                      .catch(failed)
-                  }
-                />
+                <>
+                  <If when={host.can("channels.confirmPair")}>
+                    <Button
+                      tone="primary"
+                      size={control.sm}
+                      label={uiText("channelsApprove", { id: senderId() })}
+                      disabled={deciding() || host.state().status !== "open"}
+                      onPress={() => void decide(true)}
+                    />
+                  </If>
+                  <If when={host.can("channels.rejectPair")}>
+                    <Button
+                      tone="plain"
+                      size={control.sm}
+                      label={uiText("needsDeny")}
+                      disabled={deciding() || host.state().status !== "open"}
+                      onPress={() => void decide(false)}
+                    />
+                  </If>
+                </>
               )}
             </If>
-            <Button
-              label={uiText(
-                props.item.pairing ? "channelsNewCode" : "channelsPair",
-              )}
-              size={control.sm}
-              tone={
-                props.item.allowedSenders.length || props.item.pairing
-                  ? "plain"
-                  : "primary"
-              }
-              onPress={() =>
-                void host
-                  .call("channels", "pair", { channelId: props.item.id })
-                  .catch(failed)
-              }
-            />
+            <If when={host.can("channels.pair")}>
+              <Button
+                disabled={deciding()}
+                label={uiText(
+                  props.item.pairing ? "channelsNewCode" : "channelsPair",
+                )}
+                size={control.sm}
+                tone={
+                  props.item.allowedSenders.length > 0 || props.item.pairing
+                    ? "plain"
+                    : "primary"
+                }
+                onPress={() =>
+                  void host.action(async () => {
+                    await host.call("channels", "pair", {
+                      channelId: props.item.id,
+                    });
+                  })
+                }
+              />
+            </If>
           </If>
         </If>
         <If when={props.item.enabled}>

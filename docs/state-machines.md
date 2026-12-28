@@ -271,7 +271,7 @@ type RunEnd = {status:"completed"} | {status:"aborted"} | {status:"failed"; …}
 
 ### 门
 
-`inbox.*` 十个 op 无条件注册（tasks/index.ts:1659-1705），`inbox` 目标 eager。客户端 `pending: served("inbox","captain")` 在连上之后为 true。桌面侧栏的收件箱默认展示两条，展开后可查看全部，见 [ADR-0006](adr/0006-desktop-sidebar-tasks.md) 和 [`InboxSection`](../apps/client/src/navigation/inbox-section.tsx)。
+主机通过 `inbox.*` 提供事件与处理操作。客户端按 `hello.ops` 在全局 Leader 的[待我处理](../apps/client/src/services/needs-you.ts)展示事项。已移除独立收件箱页面，主机数据和接口保留，见 [ADR-0006](adr/0006-desktop-sidebar-tasks.md)。
 
 ### TLC 结论
 

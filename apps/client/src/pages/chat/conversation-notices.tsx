@@ -13,7 +13,7 @@ import {
   weight,
 } from "../../ui";
 import { coordinationMachines } from "../../services/project-chats";
-import type { CaptainOperationView } from "@yuki/client-contracts";
+import { waitingProposals } from "./conversation-panel";
 import { type JSX, View } from "nsh";
 import { uiText } from "../../i18n";
 import { Notice } from "./chat-notice";
@@ -26,10 +26,8 @@ export function ConversationNotices(view: ConversationViewProps): JSX.Element {
   const { props, host, phone, project, globalHome, offline, noFolder } =
     view.chat.session;
   const c = colors();
-  const approvals = (): CaptainOperationView[] =>
-    host
-      .list<CaptainOperationView>("captain", "operations")
-      .filter((op) => op.requiresApproval && op.status === "pending");
+  const approvals = (): ReturnType<typeof waitingProposals> =>
+    waitingProposals(host, props.id, true);
   // The conversation's machine, where its agents work: said over the transcript while the link
   // to it is down, as the work there goes on all the same.
   const sshHosts = useSshHosts();
@@ -46,7 +44,9 @@ export function ConversationNotices(view: ConversationViewProps): JSX.Element {
         <View
           role="button"
           accessibilityLabel={uiText("reviewProposals")}
-          onPress={() => props.onPending?.()}
+          onPress={() => {
+            view.chat.navigation.drawer.set(true);
+          }}
           style={{
             ...row,
             height: control.touch,

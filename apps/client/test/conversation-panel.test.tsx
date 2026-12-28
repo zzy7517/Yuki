@@ -361,3 +361,20 @@ test("a tablet drawer and a phone info page do not gain the panel edge button", 
   expect(phone.shows("id:panel-strip")).toBe(false);
   expect(phone.shows("label:Conversation info")).toBe(true);
 });
+
+test("on a phone Captain can review a proposal from another chat in place", async () => {
+  const app = await open(fixture, {
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    platform: "ios",
+    urlScheme: "yuki://fixture/captain",
+  });
+  await app.waitFor("label:Review");
+  await app.press("label:Review");
+  await app.waitFor("id:panel-waiting >> label:Create");
+  await app.press("id:panel-waiting >> label:Create");
+  await app.waitFor("text:Decided op-pending approve");
+  expect(app.shows("id:panel-waiting")).toBe(false);
+  expect(app.shows("label:Review")).toBe(false);
+});

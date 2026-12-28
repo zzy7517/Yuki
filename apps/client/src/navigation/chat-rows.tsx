@@ -90,7 +90,6 @@ export function createChatRows(state: ChatListState): ChatRows {
           .slice(1)
           .map((id) => projects().get(id)?.name ?? uiText("chatUnknownFolder"))
           .join(" · ")}
-        locate={props.locate}
         branch={branch}
         note={note()}
         leaderMark={pinned(group().id) ? leaderCaption()?.mark : undefined}

@@ -81,7 +81,7 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
 
   // The name and compact navigation icons start on the same guide; Settings lives in the window bottom bar.
   expect(app.shows("id:sidebar-nav-icon-chat")).toBe(false);
-  const inboxIcon = expectPresent(app.layout("id:sidebar-nav-icon-pending"));
+  expect(app.shows("id:sidebar-nav-icon-pending")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-tasks")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-pr")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-routines")).toBe(false);
@@ -95,7 +95,6 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   for (const box of [
     name,
     expectPresent(app.layout("id:sidebar-nav-icon-projects")),
-    inboxIcon,
   ]) {
     expect(box).not.toBeNull();
     expect(Math.abs(box.x - leftGuide)).toBeLessThanOrEqual(1);
@@ -155,22 +154,21 @@ test("desktop sidebar keeps trailing controls aligned in zh-CN locale", async ()
   for (const box of [
     expectPresent(app.layout(`text:${WORDMARK}`)),
     expectPresent(app.layout("id:sidebar-nav-icon-projects")),
-    expectPresent(app.layout("id:sidebar-nav-icon-pending")),
   ]) {
     expect(box).not.toBeNull();
     expect(Math.abs(box.x - leftGuide)).toBeLessThanOrEqual(1);
   }
 });
 
-test("sidebar mode switch and inbox action align with row edges and content", async () => {
+test("sidebar mode switch and section icons align with row edges and content", async () => {
   for (const colorScheme of ["light", "dark"] as const) {
-    const app = await open("./fixtures/inbox-sidebar.tsx", {
+    const app = await open(fixture, {
       platform: "web",
       width: 1440,
       height: 900,
       locale: "zh-CN",
       colorScheme,
-      urlScheme: "yuki://fixture/inbox-sidebar/single-leader",
+      urlScheme: "yuki://fixture/single-leader",
     });
     await app.waitFor("role:tab[项目]");
     const check = (width: number) => {
@@ -182,19 +180,13 @@ test("sidebar mode switch and inbox action align with row edges and content", as
         app.layout("id:chat-list-head >> label:任务"),
       );
       const search = expectPresent(app.layout("label:搜索和命令"));
-      const more = expectPresent(app.layout("label:再显示 1 条"));
-      const preview = expectPresent(
-        app.layout("id:sidebar-inbox-section >> label:#480 Row 1"),
-      );
       const left = sidebar.x + space[16];
-      expect(preview.x).toBe(sidebar.x + space[8]);
-      expect(projectsTab.x).toBe(preview.x);
-      expect(more.x).toBe(preview.x);
+      expect(projectsTab.x).toBe(sidebar.x + space[8]);
+      expect(app.shows("id:sidebar-inbox-section")).toBe(false);
       expect(
         expectPresent(app.layout("id:chat-list-head >> text:项目")).x,
       ).toBe(left);
-      expect(expectPresent(app.layout("text:再显示 1 条")).x).toBe(left);
-      for (const page of ["projects", "artifacts", "schedules", "pending"]) {
+      for (const page of ["projects", "artifacts", "schedules"]) {
         expect(expectPresent(app.layout(`id:sidebar-nav-icon-${page}`)).x).toBe(
           left,
         );

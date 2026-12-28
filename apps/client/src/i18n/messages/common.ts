@@ -89,7 +89,6 @@ export const commonMessages = {
   zenModeExit: ["Exit Zen mode", "退出专注模式"],
   sidebarLabel: ["Chats and tasks", "会话与任务"],
   parentDirectory: ["Parent directory", "上级目录"],
-  pending: ["Inbox", "收件箱"],
   plugins: ["Plugins", "插件"],
   beta: ["Beta", "Beta"],
   previous: ["Previous", "上一张"],
