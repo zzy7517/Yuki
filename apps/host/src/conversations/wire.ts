@@ -1358,15 +1358,16 @@ export function registerConversationWire({
     op(wire, "conversations", "read", (args) => {
       const id = args.string("conversationId");
       const conversation = engine.conversations.require(id);
+      const taskChat = describeConversation(conversation).scope === "task";
       let seq = args.optionalInteger("seq") ?? 0;
       // Older clients can acknowledge a progress note after a still-streaming answer.
-      if (conversation.taskId !== undefined) {
+      if (taskChat) {
         for (const reply of engine.timeline.active(id)) {
           seq = Math.min(seq, reply.seq - 1);
         }
       }
       engine.conversations.markRead(id, seq);
-      if (conversation.taskId === undefined) {
+      if (!taskChat) {
         pushChats();
       } else if (seq > conversation.readSeq) {
         wire.pushNow("taskChats");
