@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { crc32 } from "node:zlib";
 import { expect, it } from "vitest";
 import {
   eventPayloads,
@@ -9,7 +10,29 @@ import {
   ptyStep,
   gitStatus,
   searchLines,
+  addUsage,
+  quoteUsage,
+  rasterFrame,
+  gitWorking,
+  limitDiff,
+  unifiedDiff,
+  readLines,
 } from "../src/runtime.mjs";
+
+it("keeps PNG ranges valid when the checksum callback grows Wasm memory", () => {
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP8z8DAwMAAAAYIAQHLR3Z1AAAAAElFTkSuQmCC",
+    "base64",
+  );
+  const tags: string[] = [];
+  const frame = rasterFrame(png, "image/png", (chunk) => {
+    tags.push(chunk.toString("ascii", 0, 4));
+    gitStatus(`?? ${"雪".repeat(500_000)}\0`);
+    return crc32(chunk);
+  });
+  expect(tags).toEqual(["IHDR", "IDAT", "IEND"]);
+  expect(frame?.scanlines?.data).toEqual(png.subarray(41, 56));
+});
 
 it("preserves a search cursor across nested Wasm allocations", () => {
   const columns: number[] = [];
@@ -95,4 +118,129 @@ it("keeps UTF-8 JSON-RPC data across SSE fields and ignores heartbeats", () => {
       ': ping\r\n\r\nevent: message\ndata: {\ndata:   "id":"雪"}\n\ndata:\n\ndata: [1,2]',
     ),
   ).toEqual(['{\n"id":"雪"}', "[1,2]"]);
+});
+
+it("skips the rest of an accepted row across batches and stops at the callback", () => {
+  const hits: number[][] = [];
+  searchLines(["x".repeat(600), "xx", "xx"], "x", true, (row, column) => {
+    hits.push([row, column]);
+    if (row === 1) {
+      return "stop";
+    }
+    return column === 128 ? "accept" : "skip";
+  });
+  expect(hits).toEqual([
+    ...Array.from({ length: 129 }, (_, i) => [0, i]),
+    [1, 0],
+  ]);
+});
+
+it("keeps the CR at the batch boundary and stops on the first excess byte", () => {
+  const state = new Uint32Array(4);
+  const delivered: number[][] = [];
+  const consume = (bytes: Buffer, status: number, size: number): void => {
+    delivered.push([bytes.length, status, size]);
+  };
+  readLines(Buffer.from(`${"x\n".repeat(127)}abc\r`), state, 3, consume);
+  readLines(Buffer.from(`\n${"x\n".repeat(126)}abcd\nx\n`), state, 3, consume);
+  expect(delivered).toHaveLength(256);
+  expect(delivered.slice(127, 129)).toEqual([
+    [4, 0, 3],
+    [0, 1, 3],
+  ]);
+  expect(delivered.at(-1)).toEqual([4, -1, 4]);
+  expect(
+    eventPayloads("data:\uFEFF\u3000\n\ndata: \u00A0雪\u2029\n\n".repeat(260)),
+  ).toEqual(Array.from({ length: 260 }, () => "雪"));
+});
+
+it("distinguishes probe and display limits and a missing rename source", () => {
+  const entries = gitStatus(
+    `${" M t\0".repeat(256)}R  new\0old\0?? u\0?? v\0`,
+  ).entries;
+  const tracked = new Map([["new", { plus: 3, minus: 8 }]]);
+  expect(gitWorking(entries, tracked, 1, 256)).toEqual(["u"]);
+  const measured = new Map([["u", { plus: 4, minus: 0 }]]);
+  const partial = gitWorking(entries, tracked, 1, 258, measured);
+  expect(partial.changes.at(-2)).toMatchObject({ plus: 3, minus: 0 });
+  expect(partial).toMatchObject({ truncated: true, complete: false });
+  expect(gitWorking(entries, tracked, 1, 259, measured)).toMatchObject({
+    truncated: false,
+    complete: false,
+  });
+  measured.set("v", { plus: -1, minus: -1 });
+  expect(gitWorking(entries, tracked, 1, 259, measured)).toMatchObject({
+    truncated: false,
+    complete: true,
+  });
+});
+
+it("clips existing line objects at the first oversized hunk and leaves the input intact", () => {
+  const diff = unifiedDiff(
+    "p",
+    "@@ -1 +1 @@\n@@ -2 +2 @@\n-a\n+b\n@@ -3 +3 @@\n-c\n@@ -4 +4 @@\n+d\n",
+    true,
+    2000,
+    2500,
+  );
+  const large = diff?.hunks[2];
+  if (!diff || !large) {
+    throw new Error("Missing hunk");
+  }
+  expect(limitDiff(diff)).toBe(diff);
+  large.heading = "\0".repeat(310_000);
+  const clipped = limitDiff(diff);
+  expect(clipped).toMatchObject({ plus: 1, minus: 1, truncated: true });
+  expect(clipped.hunks).toEqual([diff.hunks[1]]);
+  expect(diff.hunks).toHaveLength(4);
+});
+
+it("matches exact usage tags after a repeat and ignores nonfinite quotes", () => {
+  const totals = new Float64Array(23);
+  const counts = { input: 1, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const price = quoteUsage(counts, undefined, Number.POSITIVE_INFINITY);
+  expect(price.priceKnown).toBe(false);
+  for (const source of [
+    "live",
+    "live",
+    "legacy",
+    "delta",
+    "live-extra",
+    "legacy\0",
+  ]) {
+    addUsage(
+      totals,
+      {
+        ...counts,
+        total: 1,
+        reasoning: null,
+        source,
+        status: source === "live" ? "error" : "error-extra",
+        parent: source === "delta" ? "p" : "",
+        cacheReported: false,
+      },
+      { ...price, providerCost: 0 },
+    );
+  }
+  expect(totals[1]).toBe(2);
+  expect(totals[18]).toBe(4);
+  expect(totals[19]).toBe(1);
+});
+
+it("resumes GIF data blocks across a window and requires a nonempty first block", () => {
+  const gif = Buffer.from(
+    "R0lGODdhAgABAIEAAP8AAAAAAAAAAAAAACwAAAAAAgABAAAIBQABAAgIADs=",
+    "base64",
+  );
+  const body = Buffer.concat([
+    gif.subarray(0, 36),
+    Buffer.alloc(8192, 1),
+    gif.subarray(36),
+  ]);
+  expect(rasterFrame(body, "image/gif", crc32)).toEqual({
+    width: 2,
+    height: 1,
+  });
+  const empty = Buffer.concat([gif.subarray(0, 36), Buffer.of(0, 59)]);
+  expect(rasterFrame(empty, "image/gif", crc32)).toBeUndefined();
 });

@@ -45,8 +45,7 @@ test "walk stops only on the first extra file and never charges a probe twice" {
 }
 
 // Compare UTF-16 code units exactly like JavaScript, including non-BMP paths.
-// Each key ends with its raw name after a zero separator for case ties.
-// File names cannot contain NUL, so a prefix precedes its longer sibling.
+// The optional second set of spans holds Unicode lowercase forms.
 priv fn compare(keys: [u16], starts: [u32], a: u32, b: u32) -> Ordering {
     let i = a.to_u64()
     let j = b.to_u64()
@@ -65,6 +64,13 @@ priv fn compare(keys: [u16], starts: [u32], a: u32, b: u32) -> Ordering {
 pub fn order(keys: [u16], starts: [u32], mut indices: [u32]) {
     let sorted: Vec<u32> = []
     for i in 0..indices.len() { sorted.push(i.to_u32()) }
-    sorted.sort_by { a, b => compare(keys, starts, a, b) }
+    let count = indices.len().to_u32()
+    let fold = starts.len() > indices.len()+1
+    sorted.sort_by { a, b =>
+        if fold {
+            let primary = compare(keys,starts,a+count,b+count)
+            if primary == .Equal { compare(keys,starts,a,b) } else { primary }
+        } else { compare(keys,starts,a,b) }
+    }
     for i in 0..indices.len() { indices[i] = sorted[i] }
 }

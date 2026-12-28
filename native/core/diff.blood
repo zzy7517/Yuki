@@ -121,20 +121,20 @@ priv fn digits(s: [u16], i: u64) -> u64 {
 }
 
 // Return the first unit of the heading, or zero on a malformed @@ range.
-priv fn hunk_start(s: [u16], i: u64, end: u64, mut v: [f64]) -> u64 {
+priv fn hunk_start(s: [u16], i: u64, end: u64, mut v: [f64], base: u64) -> u64 {
     if !ascii_at(s,i,b"@@ -") { return 0 }
     let at = i+4
     for n in 0..2 {
         let next = digits(s,at)
         if at == next { return 0 }
-        v[n*2] = decimal(s,at,next)
-        v[n*2+1] = 1.0
+        v[base+n*2] = decimal(s,at,next)
+        v[base+n*2+1] = 1.0
         at = next
         if at < end && s[at] == 44 {
             at += 1
             next = digits(s,at)
             if at == next { return 0 }
-            v[n*2+1] = decimal(s,at,next)
+            v[base+n*2+1] = decimal(s,at,next)
             at = next
         }
         if n == 0 {
@@ -184,13 +184,21 @@ test "escaped controls, quotes, UTF-8 and a clipped surrogate" {
     assert json_text(line.slice(0,14),12,13) == 6
 }
 
+priv fn same_path(s: [u16], start: u64, end: u64, path: [u16]) -> bool {
+    if end-start != path.len() { return false }
+    for j in 0..path.len() {
+        if s[start+j] != path[j] { return false }
+    }
+    true
+}
+
 // State: cursor, seen, in hunk, binary, change, shown, truncated, plus,
-// minus, current span, character and line caps, escaped text bytes.
-// Events: end, hunk, context,
-// add, del, old path. A provider patch starts with seen already set.
+// minus, rename source span, character and line caps, three JSON overheads.
+// Batch records: kind, span, encoded line bytes, four hunk coordinates.
 @export("yuki_diff")
-pub fn diff(mut s: [u16], mut r: [u32], mut v: [f64]) -> u32 {
-    while r[0].to_u64() < s.len() {
+pub fn diff(mut s: [u16], mut r: [u32], mut v: [f64], path: [u16]) -> u32 {
+    let at: u64 = 0
+    while r[0].to_u64() < s.len() && at+8 <= v.len() {
         let i = r[0].to_u64()
         let end = until_unit(s,i,10)
         r[0] = (end+1).to_u32()
@@ -207,18 +215,18 @@ pub fn diff(mut s: [u16], mut r: [u32], mut v: [f64]) -> u32 {
         if r[2] == 0 && ascii_at(s,i,b"--- ") {
             let last = git_path(mut s,i+4,end)
             if last == i+13 && ascii_at(s,i+4,b"/dev/null") && r[4] == 0 { r[4] = 1 }
-            if last >= i+6 && ascii_at(s,i+4,b"a/") {
+            if last >= i+6 && ascii_at(s,i+4,b"a/") && !same_path(s,i+6,last,path) {
                 r[9] = (i+6).to_u32()
                 r[10] = last.to_u32()
-                return 5
+                r[4] = 3
             }
             continue
         }
         if r[2] == 0 && ascii_at(s,i,b"+++ ") {
-            if end == i+13 && ascii_at(s,i+4,b"/dev/null") { r[4] = 2 }
+            if r[4] != 3 && end == i+13 && ascii_at(s,i+4,b"/dev/null") { r[4] = 2 }
             continue
         }
-        let start = hunk_start(s,i,end,mut v)
+        let start = hunk_start(s,i,end,mut v,at+4)
         let action: u32 = 1
         if start == 0 {
             if r[2] == 0 { continue }
@@ -233,16 +241,22 @@ pub fn diff(mut s: [u16], mut r: [u32], mut v: [f64]) -> u32 {
         if action == 1 { r[2] = 1 } else { r[5] += 1 }
         if action == 3 { r[7] += 1 }
         if action == 4 { r[8] += 1 }
-        r[9] = start.to_u32()
         if end-start > r[11].to_u64() {
             r[6] = 1
             end = start+r[11].to_u64()
         }
-        r[10] = end.to_u32()
-        if action != 1 { r[13] = json_text(s,start,end) }
-        return action
+        v[at] = action.to_f64()
+        v[at+1] = start.to_f64()
+        v[at+2] = end.to_f64()
+        if action != 1 { v[at+3] = (json_text(s,start,end)+r[11+action.to_u64()]).to_f64() }
+        at += 8
     }
-    0
+    if at+8 > v.len() { return at.to_u32() }
+    if r[3] != 0 {
+        r[7] = 4294967295
+        r[8] = 4294967295
+    }
+    at.to_u32()
 }
 
 // The host encodes JSON. Charge escaped keys and delimiters, including
@@ -252,31 +266,63 @@ pub fn charge(left: f64, key: f64, item: f64) -> f64 {
     left - item - 1.0 - (if key > 0.0 { key+1.0 } else { 0.0 })
 }
 
-// [remaining bytes, additions, deletions]. Each hunk or line costs one
-// extra separator. Count only accepted lines after clipping.
+// One (kind, encoded bytes) pair per hunk or line. The envelope and
+// headers already contain empty arrays. Only siblings need commas.
+@export("yuki_fits")
+pub fn fits_diff(items: [u32], envelope: u32) -> u32 {
+    let bytes = envelope.to_u64()
+    let head = false
+    let at: u64 = 0
+    while at+1 < items.len() {
+        if (items[at] == 1 && at > 0) || (items[at] != 1 && !head) { bytes += 1 }
+        head = items[at] == 1
+        bytes += items[at+1].to_u64()
+        at += 2
+    }
+    if bytes <= 1792*1024 { 1 } else { 0 }
+}
+
+// A clipped reply reserves 32 bytes for count growth and one separator
+// per item, even the first. Emit (hunk index, accepted lines) only for
+// nonempty hunks. The first rejected item ends the entire prefix.
 @export("yuki_clip")
-pub fn clip(mut state: [u32], cost: u32, action: u32) -> u32 {
-    if cost >= state[0] { return 0 }
-    state[0] -= cost+1
-    if action == 3 { state[1] += 1 }
-    if action == 4 { state[2] += 1 }
-    1
+pub fn clip(mut items: [u32], envelope: u32, mut counts: [u32]) -> u32 {
+    let used = envelope.to_u64()+32
+    let hunk: u32 = 0
+    let lines: u32 = 0
+    let out: u64 = 0
+    let at: u64 = 0
+    counts[0] = 0
+    counts[1] = 0
+    while at+1 < items.len() {
+        let action = items[at]
+        used += items[at+1].to_u64()+1
+        if used > 1792*1024 { break }
+        if action == 1 {
+            hunk += 1
+            lines = 0
+        } else {
+            if lines == 0 {
+                items[out] = hunk-1
+                out += 2
+            }
+            lines += 1
+            items[out-1] = lines
+            if action == 3 { counts[0] += 1 }
+            if action == 4 { counts[1] += 1 }
+        }
+        at += 2
+    }
+    out.to_u32()
 }
 
 test "the first escaped key and each separator count" {
     assert charge(20.0,8.0,10.0) == 0.0
     assert charge(20.0,8.0,11.0) < 0.0
-    let state: Vec<u32> = [10,0,0]
-    assert clip(mut state.slice_mut(0,3),9,3) == 1
-    assert clip(mut state.slice_mut(0,3),1,4) == 0
-    assert state[1] == 1 && state[2] == 0
-}
-
-// Reserve space for the two counts to grow under the 1792 KiB file cap.
-// An overlarge envelope has no room for any hunks.
-@export("yuki_diff_room")
-pub fn diff_room(encoded: f64, envelope: u32) -> i32 {
-    if encoded <= 1792.0*1024.0 { return -1 }
-    if envelope >= 1792*1024-32 { return 0 }
-    1792*1024-32-envelope.to_i32()
+    let items: Vec<u32> = [1,9,3,9,4,1]
+    let counts: Vec<u32> = [0,0]
+    assert fits_diff(items,1792*1024-20) == 1
+    assert fits_diff(items,1792*1024-19) == 0
+    assert clip(mut items.slice_mut(0,6),1792*1024-52,mut counts.slice_mut(0,2)) == 2
+    assert items[0] == 0 && items[1] == 1 && counts[0] == 1 && counts[1] == 0
 }

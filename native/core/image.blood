@@ -49,6 +49,25 @@ priv fn signature(b: [u8], format: u32) -> bool {
     false
 }
 
+@export("yuki_format")
+pub fn media_format(mime: [u16]) -> u32 {
+    if ascii_equal(mime,b"image/png") { return 1 }
+    if ascii_equal(mime,b"image/jpeg") { return 2 }
+    if ascii_equal(mime,b"image/gif") { return 3 }
+    if ascii_equal(mime,b"image/webp") { return 4 }
+    if ascii_equal(mime,b"image/avif") { return 5 }
+    if ascii_equal(mime,b"audio/mp4") { return 6 }
+    if ascii_equal(mime,b"video/mp4") { return 6 }
+    if ascii_equal(mime,b"video/webm") { return 7 }
+    if ascii_equal(mime,b"audio/wav") { return 8 }
+    if ascii_equal(mime,b"audio/ogg") { return 9 }
+    if ascii_equal(mime,b"audio/flac") { return 10 }
+    if ascii_equal(mime,b"audio/mpeg") { return 11 }
+    if ascii_equal(mime,b"audio/aac") { return 12 }
+    if ascii_equal(mime,b"application/pdf") { return 13 }
+    0
+}
+
 @export("yuki_media")
 pub fn media(b: [u8], format: u32) -> u32 {
     if signature(b,format) { 1 } else { 0 }
@@ -58,58 +77,69 @@ priv fn fits(w: u32, h: u32) -> bool {
     w > 0 && w <= 8192 && h > 0 && h <= 8192 && w*h <= 16777216
 }
 
-priv fn jpeg(b: [u8], mut r: [u32]) -> bool {
-    if b.len() < 4 || be16(b,b.len()-2) != 65497 { return false }
-    let i: u64 = 2
-    let frame = false
-    while i+4 <= b.len() {
-        if b[i] != 255 { return false }
-        while i < b.len() && b[i] == 255 { i += 1 }
-        if i+3 > b.len() { return false }
-        let marker = b[i]
-        i += 1
-        let n = be16(b,i).to_u64()
-        if n < 2 || i+n > b.len()-2 { return false }
-        if marker == 218 { return frame && n >= 8 && i+n < b.len()-2 }
-        if marker >= 192 && marker <= 194 {
-            if frame || n < 11 { return false }
-            frame = true
-            r[0] = be16(b,i+5)
-            r[1] = be16(b,i+3)
-        }
-        i += n
-    }
-    false
+// A window starts at the requested absolute offset. Skip payloads without
+// copying them. Return 0 for invalid input, 1 for done and 2 for a read.
+priv fn seek(mut r: [u32], offset: u64, size: u64) -> u32 {
+    if offset >= size { return 0 }
+    r[5] = offset.to_u32()
+    2
 }
 
-priv fn webp(b: [u8], mut r: [u32]) -> bool {
-    if b.len() < 30 || le32(b,4).to_u64() != b.len()-8 { return false }
-    let i: u64 = 12
-    let frame = false
-    while i < b.len() {
-        if i+8 > b.len() { return false }
-        let tag = i
-        let n = le32(b,i+4).to_u64()
-        i += 8
-        if i+n+n%2 > b.len() || magic(b,tag,b"ANIM") || magic(b,tag,b"ANMF") { return false }
-        if magic(b,tag,b"VP8X") {
-            if i != 20 || n != 10 || (b[i] & 2) != 0 { return false }
-            if !fits(1+le24(b,i+4),1+le24(b,i+7)) { return false }
-        } else if magic(b,tag,b"VP8 ") {
-            if frame || n <= 10 || !magic(b,i+3,b"\x9d\x01\x2a") { return false }
-            frame = true
-            r[0] = le16(b,i+6)%16384
-            r[1] = le16(b,i+8)%16384
-        } else if magic(b,tag,b"VP8L") {
-            if frame || n <= 5 || b[i] != 47 { return false }
-            frame = true
-            let packed = le32(b,i+1)
-            r[0] = packed%16384+1
-            r[1] = (packed/16384)%16384+1
-        }
-        i += n+n%2
+priv fn jpeg(b: [u8], mut r: [u32], size: u64) -> u32 {
+    if size < 4 { return 0 }
+    if r[6] != 0 { return if be16(b,0) == 65497 { 1 } else { 0 } }
+    let base = r[5].to_u64()
+    let i: u64 = if base == 0 { 2 } else { 0 }
+    if b.len() < i+4 || b[i] != 255 { return 0 }
+    while i < b.len() && b[i] == 255 { i += 1 }
+    // A run of padding may straddle windows. Retain the last marker byte.
+    if i+8 > b.len() && base+b.len() < size { return seek(mut r,base+i-1,size) }
+    if i+3 > b.len() { return 0 }
+    let marker = b[i]
+    i += 1
+    let n = be16(b,i).to_u64()
+    let next = base+i+n
+    if n < 2 || next > size-2 { return 0 }
+    if marker == 218 {
+        if r[7] == 0 || n < 8 || next >= size-2 { return 0 }
+        r[6] = 1
+        return seek(mut r,size-2,size)
     }
-    frame
+    if marker >= 192 && marker <= 194 {
+        if r[7] != 0 || n < 11 { return 0 }
+        r[7] = 1
+        r[0] = be16(b,i+5)
+        r[1] = be16(b,i+3)
+    }
+    seek(mut r,next,size)
+}
+
+priv fn webp(b: [u8], mut r: [u32], size: u64) -> u32 {
+    let base = r[5].to_u64()
+    if size < 30 || (base == 0 && le32(b,4).to_u64() != size-8) { return 0 }
+    let tag: u64 = if base == 0 { 12 } else { 0 }
+    let i = tag+8
+    if i > b.len() { return 0 }
+    let n = le32(b,tag+4).to_u64()
+    let next = base+i+n+n%2
+    if next > size || magic(b,tag,b"ANIM") || magic(b,tag,b"ANMF") { return 0 }
+    if magic(b,tag,b"VP8X") {
+        if base != 0 || n != 10 || (b[i] & 2) != 0 { return 0 }
+        if !fits(1+le24(b,i+4),1+le24(b,i+7)) { return 0 }
+    } else if magic(b,tag,b"VP8 ") {
+        if r[7] != 0 || n <= 10 || !magic(b,i+3,b"\x9d\x01\x2a") { return 0 }
+        r[7] = 1
+        r[0] = le16(b,i+6)%16384
+        r[1] = le16(b,i+8)%16384
+    } else if magic(b,tag,b"VP8L") {
+        if r[7] != 0 || n <= 5 || b[i] != 47 { return 0 }
+        r[7] = 1
+        let packed = le32(b,i+1)
+        r[0] = packed%16384+1
+        r[1] = (packed/16384)%16384+1
+    }
+    if next == size { return r[7] }
+    seek(mut r,next,size)
 }
 
 priv fn palette(flags: u8) -> u64 {
@@ -119,29 +149,41 @@ priv fn palette(flags: u8) -> u64 {
     bytes
 }
 
-priv fn gif(b: [u8], mut r: [u32]) -> bool {
-    if b.len() < 14 { return false }
-    r[0] = le16(b,6)
-    r[1] = le16(b,8)
-    let frame = false
-    let i = 13+palette(b[10])
-    while i < b.len() {
-        let tag = b[i]
-        i += 1
-        if tag == 59 { return frame && i == b.len() }
-        if tag == 33 {
-            i += 1
-        } else if tag == 44 {
-            if frame || i+10 > b.len() { return false }
-            if le16(b,i)+le16(b,i+4) > r[0] || le16(b,i+2)+le16(b,i+6) > r[1] { return false }
-            frame = true
-            i += 10+palette(b[i+8])
-            if i >= b.len() || b[i] == 0 { return false }
-        } else { return false }
-        while i < b.len() && b[i] != 0 { i += 1+b[i].to_u64() }
-        i += 1
+priv fn gif(b: [u8], mut r: [u32], size: u64) -> u32 {
+    let base = r[5].to_u64()
+    let i: u64 = 0
+    if base == 0 {
+        if size < 14 { return 0 }
+        r[0] = le16(b,6)
+        r[1] = le16(b,8)
+        i = 13+palette(b[10])
+        r[13] = 4096
     }
-    false
+    while i < b.len() {
+        if r[6] != 0 {
+            if r[6] == 2 && b[i] == 0 { return 0 }
+            r[6] = 1
+            while i < b.len() && b[i] != 0 { i += 1+b[i].to_u64() }
+            if i >= b.len() { break }
+            r[6] = 0
+            i += 1
+        } else if b[i] == 59 {
+            return if base+i+1 == size { r[7] } else { 0 }
+        } else if b[i] == 33 {
+            i += 2
+            r[6] = 1
+        } else if b[i] == 44 {
+            if r[7] != 0 || base+i+11 > size { return 0 }
+            if i+11 > b.len() { break }
+            r[7] = 1
+            if le16(b,i+1)+le16(b,i+5) > r[0] || le16(b,i+3)+le16(b,i+7) > r[1] { return 0 }
+            // Skip the descriptor, optional local table and LZW code size.
+            // Require a nonempty first data block, even after a window cut.
+            i += 11+palette(b[i+9])
+            r[6] = 2
+        } else { return 0 }
+    }
+    seek(mut r,base+i,size)
 }
 
 priv fn channels(color: u8, depth: u8) -> u32 {
@@ -154,10 +196,6 @@ priv fn channels(color: u8, depth: u8) -> u32 {
     0
 }
 
-// Width, height, IDAT byte count, minimum and maximum inflated bytes,
-// next chunk, expected CRC, IDAT flag. Only the file prefix and the
-// eight-byte chunk headers cross into Wasm. The host reads the stored
-// checksum and computes CRC over the requested range in the same buffer.
 priv fn png(b: [u8], mut r: [u32]) -> bool {
     if b.len() < 45 { return false }
     let w = be32(b,16)
@@ -171,13 +209,13 @@ priv fn png(b: [u8], mut r: [u32]) -> bool {
     r[3] = if b[28] == 1 { 1 } else { row*h }
     r[4] = if b[28] == 1 { (row+12)*h } else { row*h }
     r[5] = 8
+    r[13] = 8
     true
 }
 
-// Request a checksum for one bounded chunk (2), accept the complete
+// Request a checksum for one bounded chunk (3, or 4 with a copy), accept the complete
 // container (1) or reject (0). Check IEND itself before accepting.
-@export("yuki_png_chunk")
-pub fn png_chunk(b: [u8], mut r: [u32], length: u32, crc: u32) -> u32 {
+priv fn png_chunk(b: [u8], mut r: [u32], length: u32, crc: u32) -> u32 {
     let size = length.to_u64()
     let i = r[5].to_u64()
     if i != 8 {
@@ -191,48 +229,57 @@ pub fn png_chunk(b: [u8], mut r: [u32], length: u32, crc: u32) -> u32 {
     let header = magic(b,4,b"IHDR")
     if (i == 8 && (!header || n != 13)) || (i != 8 && header) || magic(b,4,b"acTL") { return 0 }
     r[5] = (end+4).to_u32()
-    r[7] = 0
-    if magic(b,4,b"IDAT") {
+    r[8] = (i+4).to_u32()
+    r[9] = end.to_u32()
+    if magic(b,4,b"IDAT") && n > 0 {
+        r[10] = (i+8).to_u32()
+        r[11] = r[2]
+        r[12] = (size-i).to_u32()
         r[2] += n.to_u32()
-        r[7] = 1
+        return 4
     } else if magic(b,4,b"IEND") {
         if r[2] == 0 || n != 0 || end+4 != size { return 0 }
         r[7] = 2
     }
-    2
+    3
 }
 
+// [width, height, compressed bytes, min, max, next offset, checksum or
+// phase, frame flag, CRC start/end, copy start/destination/capacity, read size]
 @export("yuki_image")
-pub fn image(b: [u8], mut r: [u32], format: u32) -> u32 {
-    if !signature(b,format) { return 0 }
-    r[2] = 0
-    r[5] = 0
-    let valid = if format == 1 { png(b,mut r) }
-        else if format == 2 { jpeg(b,mut r) }
-        else if format == 3 { gif(b,mut r) }
-        else if format == 4 { webp(b,mut r) }
-        else { false }
-    if valid && fits(r[0],r[1]) { 1 } else { 0 }
+pub fn image(b: [u8], mut r: [u32], format: u32, length: u32, crc: u32) -> u32 {
+    let size = length.to_u64()
+    if r[5] == 0 {
+        if !signature(b,format) { return 0 }
+        if format == 1 { return if png(b,mut r) { 2 } else { 0 } }
+    }
+    let action = if format == 1 { png_chunk(b,mut r,length,crc) }
+        else if format == 2 { jpeg(b,mut r,size) }
+        else if format == 3 { gif(b,mut r,size) }
+        else if format == 4 { webp(b,mut r,size) }
+        else { 0 }
+    if action == 1 && !fits(r[0],r[1]) { return 0 }
+    action
 }
 
 test "a signature alone cannot authorize a workspace image" {
     assert media(b"\xff\xd8\xff",2) == 1
     assert media(b"\xff\xd8",2) == 0
     assert media(b"RIFF\x00\x00\x00\x00WAVE",4) == 0
-    let size: Vec<u32> = [0,0]
-    assert !jpeg(b"\xff\xd8\xff",mut size.slice_mut(0,2))
-    assert !webp(b"RIFF\x00\x00\x00\x00WEBP",mut size.slice_mut(0,2))
+    let size: Vec<u32> = [0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    assert jpeg(b"\xff\xd8\xff",mut size.slice_mut(0,2),3) == 0
+    assert image(b"RIFF\x00\x00\x00\x00WEBP",mut size.slice_mut(0,14),4,12,0) == 0
     assert fits(8192,2048) && !fits(8192,2049) && !fits(8193,1)
 }
 
 test "PNG bounds use the container length, then require the preceding CRC" {
-    let r: Vec<u32> = [2,1,0,7,7,8,0,0]
+    let r: Vec<u32> = [2,1,0,7,7,8,0,0,0,0,0,0,0,8]
     let head = b"\x00\x00\x00\x0dIHDR"
-    assert png_chunk(head,mut r.slice_mut(0,8),32,0) == 0
-    assert png_chunk(head,mut r.slice_mut(0,8),100,0) == 2
+    assert png_chunk(head,mut r.slice_mut(0,14),32,0) == 0
+    assert png_chunk(head,mut r.slice_mut(0,14),100,0) == 3
     assert r[5] == 33
     r[6] = 9
-    assert png_chunk(b"\x00\x00\x00\x08IDAT",mut r.slice_mut(0,8),100,8) == 0
-    assert png_chunk(b"\x00\x00\x00\x08IDAT",mut r.slice_mut(0,8),100,9) == 2
+    assert png_chunk(b"\x00\x00\x00\x08IDAT",mut r.slice_mut(0,14),100,8) == 0
+    assert png_chunk(b"\x00\x00\x00\x08IDAT",mut r.slice_mut(0,14),100,9) == 4
     assert r[2] == 8 && r[5] == 53
 }

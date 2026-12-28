@@ -142,7 +142,7 @@ SSH 重连从保留的记录重建待处理输入，任务状态观察也读取�
 
 ## 运行时用量
 
-[宿主价格目录](../../apps/host/src/usage/pricing.ts)按供应商、模型与自定义覆盖查价。[Blood](../../native/core/usage.blood) 按请求上下文选择阶梯价，计算成本和缓存节省，并为每个[用量分组](../../apps/host/src/usage/aggregate.ts)独立累计。正数且有限的供应商报价优先，推理量已包含在输出中。任务与会话保留“无报价”和“零费用”的区别。验证见[计价和分组测试](../../apps/host/test/native-usage.test.ts)。
+[宿主价格目录](../../apps/host/src/usage/pricing.ts)按供应商、模型与自定义覆盖查价。[Blood](../../native/core/usage.blood) 按请求上下文选择阶梯价，计算成本和缓存节省，按来源、父会话和状态区分估算、子请求和失败，并为每个[用量分组](../../apps/host/src/usage/aggregate.ts)独立累计。正数且有限的供应商报价优先，推理量已包含在输出中。任务与会话保留“无报价”和“零费用”的区别。验证见[计价和分组测试](../../apps/host/test/native-usage.test.ts)。
 
 本机与 SSH 机器都使用 [codexRequests](../../packages/runtimes/src/native-usage.ts) 读取 Codex 原生日志。事件类型可写在载荷之后。响应按回合和输入、输出数量寻找对应计数，逐条核对可选的缓存和推理用量。累计计数的差额只在同一回合内扣减，压缩记录单独统计。见[解析测试](../../packages/runtimes/test/native-usage.test.ts)和[记账测试](../../apps/host/test/request-usage.test.ts)。
 
@@ -180,7 +180,7 @@ SSH 重连从保留的记录重建待处理输入，任务状态观察也读取�
 
 ## 本机 MCP 按行转发
 
-本机直连和远端的无凭据 MCP 进程共用[套接字转发器](../../packages/mcp-bridge/src/socket-shim.mjs)。本机 Broker 与 SSH 的帧代理也通过[同一读取器](../../packages/mcp-bridge/src/line-reader.mjs)调用 [Blood](../../native/core/mcp.blood) 处理分行和字节上限。[主机桥接层](../../packages/mcp-bridge/src/local-bridge.ts)管理凭据、上游 HTTP 和请求关联。已发出的调用不因转发器退出而重试。验证见[本地桥接测试](../../apps/host/test/local-mcp-bridge.test.ts)。
+本机直连和远端的无凭据 MCP 进程共用[套接字转发器](../../packages/mcp-bridge/src/socket-shim.mjs)。本机 Broker 与 SSH 的帧代理也通过[同一读取器](../../packages/mcp-bridge/src/line-reader.mjs)调用 [Blood](../../native/core/mcp.blood) 处理分行和字节上限。SSE 由 Blood 拼接数据字段、去除首尾空白并跳过空事件。[主机桥接层](../../packages/mcp-bridge/src/local-bridge.ts)管理凭据、上游 HTTP 和请求关联。已发出的调用不因转发器退出而重试。验证见[本地桥接测试](../../apps/host/test/local-mcp-bridge.test.ts)。
 
 ## 本机独立 SessionBroker 与重启无缝接回
 
