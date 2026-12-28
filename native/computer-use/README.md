@@ -227,10 +227,11 @@ params：`{"clientId":"…","target":{…},"depth":6,"interactiveOnly":true,"scr
 - `tree` 的每一行是一个控件：
 
   ```
-  [e7] role=subrole "标题" value="值" desc="说明" frame=x,y,w,h actions=press enabled=true focused=false selected=false
+  [e7] AXButton=AXRoundedButton "标题" value="值" desc="说明" frame=12,34,56,78 actions=AXPress,AXShowMenu enabled=true focused=false selected=false
+  [e2] AXCheckBox "开" value="1" actions=AXPress enabled=true focused=true selected=false
   ```
 
-  `desc` 和 `selected` 有值时才出现。`frame` 用截图像素（没有截图时用窗口内的点），左上角为原点。`scale` 是截图像素宽除以
+  有子角色时写成 `角色=子角色`，没有就只有角色。`desc` 和 `selected` 有值时才出现。`actions` 是控件自己的动作名。`frame` 用截图像素（没有截图时用窗口内的点），左上角为原点。`scale` 是截图像素宽除以
   窗口点宽。
 - 读树有预算（深度上限 20、节点数 2500）。预算用完时返回的是不完整的树，这一期没有字段告诉模型被截断了。
   不完整的读不和上一次比，也不当下一次的基线：它按整棵树的行回（`isDiff` 为假），没读到的控件不会被报成
