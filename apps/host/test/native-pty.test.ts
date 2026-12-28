@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
 import { expect, it } from "vitest";
+import { findShell, shellProbe } from "../src/terminal/shell";
 import { openPty, ptyBackend } from "../src/terminal/pty";
 
 it.runIf(process.platform !== "win32")(
@@ -47,14 +48,17 @@ it.runIf(process.platform === "win32")(
     const exit = Promise.withResolvers<number | null>();
     let text = "";
     try {
+      const shell = findShell(
+        shellProbe({
+          ComSpec: process.env.ComSpec,
+          SystemRoot: process.env.SystemRoot,
+          USERPROFILE: cwd,
+        }),
+      );
       const terminal = openPty({
-        file: process.env.ComSpec ?? "cmd.exe",
+        ...shell,
         args: ["/d", "/c", "echo yuki-terminal & exit /b 42"],
         cwd,
-        env: {
-          SystemRoot: process.env.SystemRoot ?? String.raw`C:\Windows`,
-          USERPROFILE: cwd,
-        },
         cols: 80,
         rows: 24,
         onData: (chunk) => {
@@ -73,3 +77,20 @@ it.runIf(process.platform === "win32")(
     }
   },
 );
+
+it("chooses Windows shells without POSIX flags or host credentials", () => {
+  const file = String.raw`C:\Program Files\PowerShell\7\pwsh.exe`;
+  const cmd = String.raw`C:\Windows\System32\cmd.exe`;
+  const probe = {
+    platform: "win32" as const,
+    env: { ComSpec: cmd, Path: "safe", HOST_SECRET: "private" },
+    loginShell: () => undefined,
+    runnable: (path: string) => path === cmd || path === file,
+  };
+  const shell = findShell(probe);
+  expect(shell).toMatchObject({ file: cmd, args: [], env: { PATH: "safe" } });
+  expect(shell.env).not.toHaveProperty("HOST_SECRET");
+  expect(
+    findShell({ ...probe, env: { ...probe.env, YUKI_TERMINAL_SHELL: file } }),
+  ).toMatchObject({ file, args: ["-NoLogo"] });
+});

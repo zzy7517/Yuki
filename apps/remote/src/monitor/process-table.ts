@@ -11,7 +11,9 @@ import type { SessionMemoryKind } from "@yuki/client-contracts";
 import { execFile } from "node:child_process";
 import process from "node:process";
 
-const PROCESS_TABLE_TIMEOUT_MS = 2000;
+// CIM cold starts can exceed the POSIX ps budget. Leave three seconds
+// within the host's eight-second resource request for the remaining probes.
+const PROCESS_TABLE_TIMEOUT_MS = process.platform === "win32" ? 5000 : 2000;
 const MAX_PROCESS_TABLE_BYTES = 8 * 1024 * 1024;
 
 export interface ProcessTableEntry {
@@ -195,7 +197,7 @@ function defaultRunProbe(
 // units on the Windows side and transfer only whitespace-separated integers.
 const windowsCounters = `
 $ErrorActionPreference = 'Stop'
-Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,CreationDate,KernelModeTime,UserModeTime,WorkingSetSize | ForEach-Object {
+Get-CimInstance -Query "SELECT ProcessId,ParentProcessId,CreationDate,KernelModeTime,UserModeTime,WorkingSetSize FROM Win32_Process" | ForEach-Object {
   if ($null -ne $_.CreationDate -and $null -ne $_.KernelModeTime -and $null -ne $_.UserModeTime -and $null -ne $_.WorkingSetSize) {
     $started = ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds()
     $micros = [Math]::Floor(($_.KernelModeTime + $_.UserModeTime) / 10)
