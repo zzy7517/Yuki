@@ -18,6 +18,7 @@ import {
 } from "../../plugins";
 import { hostIdentity } from "../../services/host-storage-key";
 import { fileKeyOf } from "./workspace-change-rows";
+import { codeOf } from "./workspace-policy";
 import type { ChangesReview } from "./workspace-review-guide";
 
 export function canReviewPullRequests(host: ClientHost): boolean {
@@ -91,26 +92,32 @@ export async function startPullReview(
   }
   const address = hostIdentity(host.address());
   const running = { phase: "running" } as const;
-  const current = (): boolean =>
-    session() === running &&
-    stillOpen() &&
-    address === hostIdentity(host.address());
-  const fail = (message?: string): void => {
-    if (current()) {
-      batch(() => {
-        selection.failure.set(message ?? uiText("reviewPrFailed"));
-        session.set({ phase: "failed" });
-      });
+  // A host switch invalidates the reply. The original tab still owns the wait.
+  const ownsRequest = (): boolean => session() === running && stillOpen();
+  const available = (): boolean =>
+    address === hostIdentity(host.address()) && canReviewPullRequests(host);
+  const fail = (message = uiText("reviewPrFailed"), discard = false): void => {
+    if (!ownsRequest()) {
+      return;
     }
+    batch(() => {
+      if (discard) {
+        selection.snapshot.set(undefined);
+      }
+      const retain =
+        previous.phase === "ready" &&
+        previous.report.headSha === selection.snapshot()?.id;
+      selection.failure.set(message);
+      session.set(retain ? previous : { phase: "failed" });
+    });
   };
   batch(() => {
     session.set(running);
     selection.failure.set(undefined);
-    selection.snapshot.set(undefined);
   });
   const scope = { taskId, directoryId };
   try {
-    if (!canReviewPullRequests(host)) {
+    if (!available()) {
       fail();
       return;
     }
@@ -120,15 +127,18 @@ export async function startPullReview(
       { ...scope, urls: selection.urls },
       { timeoutMs: 120_000 },
     );
-    if (!current()) {
+    if (!ownsRequest() || !available()) {
+      fail();
       return;
     }
     if ("error" in snapshot) {
-      fail(failureText(snapshot.error, snapshot.url));
+      fail(
+        failureText(snapshot.error, snapshot.url),
+        snapshot.error === "unlinked",
+      );
       return;
     }
     if (
-      !canReviewPullRequests(host) ||
       snapshot.sources.length !== selection.urls.length ||
       snapshot.sources.some((source, i) => source.url !== selection.urls[i])
     ) {
@@ -146,11 +156,9 @@ export async function startPullReview(
       { ...scope, snapshotId: snapshot.id },
       { timeoutMs: 120_000 },
     );
-    if (!current()) {
-      return;
-    }
     if (
-      !canReviewPullRequests(host) ||
+      !ownsRequest() ||
+      !available() ||
       !isCodeReviewReport(report) ||
       report.taskId !== taskId ||
       (directoryId !== undefined && report.directoryId !== directoryId) ||
@@ -170,7 +178,11 @@ export async function startPullReview(
       guided: same?.guided ?? true,
       read: same?.read ?? new Set(),
     });
-  } catch {
-    fail();
+  } catch (error) {
+    const code = codeOf(error);
+    fail(
+      uiText("reviewPrFailed"),
+      code === "stale_comparison" || code === "unknown_task",
+    );
   }
 }

@@ -159,3 +159,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 104  | 2026-12-28 | [手机首次打开文件时重复读取工作区状态](104-duplicate-workspace-status.md)                                             | 本地 Commit gate  |
 | 107  | 2026-12-28 | [无项目的历史任务导致客户端收不到项目列表](107-project-list-null-task.md)                                             | PR #426           |
 | 108  | 2026-12-28 | [主机启动失败后残留部分项目 Git 操作](108-project-registration-rollback.md)                                           | PR #426           |
+| 109  | 2026-12-28 | [切换主机后关联 PR 审阅无法重试](109-linked-review-host-switch.md)                                                    | PR #436           |

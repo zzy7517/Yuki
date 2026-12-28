@@ -118,18 +118,46 @@ test("linked PR review on finished tasks stays read-only and closing the picker 
   expect(app.shows("label:Finishing touches")).toBe(false);
 });
 
+test("linked PR refresh keeps the last snapshot and reading progress on failure, then resets for a new version", async () => {
+  const app = await openAt("git-review-links-refresh");
+  await app.waitFor(review);
+  await app.press(review);
+  await app.press(portal);
+  await app.press(selectedPRs);
+  await app.waitFor("text:Verify the login contract.");
+  await app.press("id:review-read-acme/portal#383/src/login.ts");
+  await app.waitFor("text:1/1 read");
+  await app.press("id:review-pr-refresh");
+  await app.waitUntil(() =>
+    app.texts().some((line) => line.includes("Couldn’t read acme/portal#383")),
+  );
+  expect(app.shows("text:1/1 read")).toBe(true);
+  expect(
+    app.texts().some((line) => line.includes("Showing the previous version.")),
+  ).toBe(true);
+  expect(app.shows("text:Verify the login contract.")).toBe(true);
+  expect(requests(app).split("codeReview.reviewPullRequests").length).toBe(2);
+  await app.press("id:review-pr-refresh");
+  await app.waitFor("text:0/1 read");
+  expect(requests(app)).toContain('"snapshotId":"snapshot-3"');
+  await app.press("id:review-pr-refresh");
+  await app.waitFor("text:acme/portal#383 is no longer linked to this task.");
+  expect(app.shows("text:Verify the login contract.")).toBe(false);
+  expect(app.shows("id:review-read-acme/portal#383/src/login.ts")).toBe(false);
+});
+
 test("linked PR review identifies inaccessible sources, retries the same selection and can refresh it", async () => {
   const app = await openAt("git-review-links-error");
   await app.waitFor(review);
   await app.press(review);
   await app.press("id:review-pr-all");
   await app.press(selectedPRs);
-  await app.waitFor("id:review-pr-retry");
+  await app.waitFor("id:center-changes-view >> label:Retry");
   expect(app.texts().some((line) => line.includes("acme/portal#383"))).toBe(
     true,
   );
   expect(requests(app)).not.toContain("codeReview.reviewPullRequests");
-  await app.press("id:review-pr-retry");
+  await app.press("id:center-changes-view >> label:Retry");
   await app.waitFor("text:0/3 read");
   await app.press("id:review-pr-refresh");
   await app.waitUntil(() =>

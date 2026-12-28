@@ -9,6 +9,10 @@ import { signal } from "nsh";
 import { expect, test } from "nsh/test";
 import { test as asyncTest } from "./async-test";
 import {
+  createPullReview,
+  startPullReview,
+} from "../src/pages/chat/workspace-pr-review";
+import {
   startChangesReview,
   type ChangesReview,
 } from "../src/pages/chat/workspace-review-guide";
@@ -290,6 +294,73 @@ const reportA: CodeReviewReport = {
   cached: false,
   findings: [sampleFinding],
 };
+
+asyncTest(
+  "linked PR review can retry after a host switch at either request, without publishing late data",
+  async () => {
+    const url = "https://github.com/team/api/pull/17";
+    for (const interrupted of ["pullRequests", "reviewPullRequests"]) {
+      const original = { origin: "http://a.invalid" };
+      const address = signal(original);
+      const selection = createPullReview([url]);
+      const session = signal<ChangesReview>({ phase: "pending" });
+      const target = {
+        taskId: reportA.taskId,
+        directoryId: reportA.directoryId,
+      };
+      let switched = false;
+      const host = Object.assign(
+        fakeHost(original.origin, {
+          ops: [
+            "plugins.invokeAction",
+            "codeReview.pullRequests",
+            "codeReview.reviewPullRequests",
+          ],
+          actions: [
+            {
+              id: "yuki.code-review:run",
+              pluginId: "yuki.code-review",
+              label: "Review",
+              slots: ["changes.toolbar"],
+            },
+          ],
+        }),
+        {
+          address,
+          call: async (_target: string, action: string) => {
+            if (action === interrupted && !switched) {
+              switched = true;
+              address.set({ origin: "http://b.invalid" });
+            }
+            return action === "pullRequests"
+              ? {
+                  id: "version",
+                  sources: [{ url, diffs: [sampleDiff], truncated: false }],
+                }
+              : {
+                  report: {
+                    ...reportA,
+                    headSha: "version",
+                    baseRef: "linked-pr:example",
+                  },
+                };
+          },
+        },
+      );
+      const run = async () =>
+        startPullReview(host, target, selection, session, () => true);
+      await run();
+      expect(switched).toBe(true);
+      expect(session().phase).toBe("failed");
+      if (interrupted === "pullRequests") {
+        expect(selection.snapshot()).toBeUndefined();
+      }
+      address.set(original);
+      await run();
+      expect(session().phase).toBe("ready");
+    }
+  },
+);
 
 asyncTest(
   "late guide replies are discarded and interrupted reviews can retry",

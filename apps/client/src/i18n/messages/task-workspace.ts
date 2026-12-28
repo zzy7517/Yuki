@@ -219,6 +219,14 @@ export const taskWorkspaceMessages = {
   reviewPrCount: ["{{count}} PRs", "{{count}} 个 PR"],
   reviewPrReadOnly: ["Read only", "只读"],
   reviewPrLoading: ["Loading PR changes…", "正在读取 PR 改动…"],
+  reviewPrStale: [
+    "{{reason}} Showing the previous version.",
+    "{{reason}} 仍显示上次读取的版本。",
+  ],
+  reviewPrEmptyHint: [
+    "Refresh after new commits or select another PR.",
+    "有新提交后刷新，或选择其他 PR。",
+  ],
   reviewPrUnavailable: [
     "Couldn’t read {{pr}}. Check access on the workspace machine.",
     "无法读取 {{pr}}，请检查工作区所在机器的访问权限。",

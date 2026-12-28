@@ -79,7 +79,7 @@ import {
   pullReviewFiles,
   startPullReview,
 } from "./workspace-pr-review";
-import { PullReviewSources, PullReviewLoading } from "./workspace-pr-sources";
+import { PullReviewSources } from "./workspace-pr-sources";
 import {
   orderedReviewChanges,
   ReviewGuide,
@@ -798,8 +798,15 @@ export function CenterChangesTabView(props: {
 
   if (linked) {
     // Workspace refreshes are unrelated to a provider snapshot. Only explicit actions renew it.
+    let version = untracked(linked.snapshot)?.id;
     effect(() => {
       const source = linked.snapshot();
+      if (source?.id !== version) {
+        activeFileKey.set(undefined);
+        expandedFolds.set(new Set());
+        collapsed.set(new Set());
+        version = source?.id;
+      }
       if (source) {
         const {
           items: files,
@@ -811,8 +818,6 @@ export function CenterChangesTabView(props: {
       } else {
         listing.set(undefined);
         diffs.set(new Map());
-        activeFileKey.set(undefined);
-        expandedFolds.set(new Set());
       }
     });
     untracked(() => {
@@ -1321,6 +1326,11 @@ export function CenterChangesTabView(props: {
       <If when={linked?.snapshot()}>
         {(source) => <PullReviewSources snapshot={source()} />}
       </If>
+      <If when={ready() && linked?.failure()}>
+        {(failure) => (
+          <FailureLine text={uiText("reviewPrStale", { reason: failure() })} />
+        )}
+      </If>
       <If when={allItems().length > 0 ? review() : undefined}>
         {(state) => (
           <ReviewGuide
@@ -1496,25 +1506,30 @@ export function CenterChangesTabView(props: {
         />
       </If>
 
-      <If when={listing() === undefined ? linked : undefined}>
-        {(selection) => (
-          <PullReviewLoading
-            failure={selection().failure()}
-            retry={refreshPullRequests}
-          />
-        )}
-      </If>
-      <If when={!linked && listing() === undefined}>
+      <If when={listing() === undefined}>
         <EmptyState
           size="page"
-          status={statusFailure() === undefined ? "loading" : "error"}
-          loading={readingWords()}
-          error={{
-            title: failedWords(),
-            retry: () => void loadAll(),
-            retrying: readingStatus(),
-            problem: statusFailure(),
-          }}
+          status={
+            (linked?.failure() ?? statusFailure()) === undefined
+              ? "loading"
+              : "error"
+          }
+          loading={linked ? uiText("reviewPrLoading") : readingWords()}
+          error={
+            linked
+              ? {
+                  title: linked.failure() ?? uiText("reviewPrFailed"),
+                  ...(review() && host.status() === "open"
+                    ? { retry: refreshPullRequests }
+                    : {}),
+                }
+              : {
+                  title: failedWords(),
+                  retry: () => void loadAll(),
+                  retrying: readingStatus(),
+                  problem: statusFailure(),
+                }
+          }
           empty={{ title: failedWords() }}
         />
       </If>
@@ -1530,9 +1545,9 @@ export function CenterChangesTabView(props: {
               error={null}
               empty={{
                 title: uiText(linked ? "reviewPrEmpty" : "workspaceNoChanges"),
-                ...(!linked
-                  ? { description: uiText("workspaceNoChangesHint") }
-                  : {}),
+                description: uiText(
+                  linked ? "reviewPrEmptyHint" : "workspaceNoChangesHint",
+                ),
               }}
             />
           }

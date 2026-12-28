@@ -862,7 +862,13 @@ function Fixture(props: {
       sent.set([...sent(), JSON.stringify(args)]);
       reviewedUrls = expectPresent(scope.urls);
       snapshots += 1;
-      if (scenario === "git-review-links-error" && snapshots === 1) {
+      if (scenario === "git-review-links-refresh" && snapshots === 4) {
+        return { error: "unlinked", url: reviewedUrls[0] };
+      }
+      if (
+        (scenario === "git-review-links-error" && snapshots === 1) ||
+        (scenario === "git-review-links-refresh" && snapshots === 2)
+      ) {
         return { error: "unavailable", url: reviewedUrls[0] };
       }
       return {

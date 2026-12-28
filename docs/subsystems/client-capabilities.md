@@ -84,7 +84,7 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 [主机装配](../../apps/host/src/product.ts)统一持有操作和状态的注销函数。[协作](../../apps/host/src/collab/wire.ts)和 [LayerFS](../../apps/host/src/layerfs-ops.ts)分别注册各自的操作并返回清理函数。[项目 Git 操作](../../apps/host/src/project-git-ops.ts)每注册成功一项就交给主机登记。后续注册发生冲突时，主机按相反顺序撤销本次注册，保留原有操作。[生命周期测试](../../apps/host/test/product-dispose.test.ts)覆盖注册冲突和正常释放，确认连接仍打开时已释放的操作不可调用。
 
-[审阅范围选择器](../../apps/client/src/pages/chat/workspace-review-picker.tsx)需要当前任务已有保存的链接、独立代码审查动作可用，且主机同时声明 `codeReview.pullRequests` 和 `codeReview.reviewPullRequests`。缺少任一条件时沿用当前工作区的能力判断。选择和取消都不读取远端差异。用户明确开始后，[标签页](../../apps/client/src/pages/chat/workspace-pr-review.ts)先显示快照，再接收同一快照的导览。关闭标签页或切换主机后，旧回执不再发布。见[桌面和手机测试](../../apps/client/test/composer-git.test.tsx)。
+[审阅范围选择器](../../apps/client/src/pages/chat/workspace-review-picker.tsx)需要当前任务已有保存的链接、独立代码审查动作可用，且主机同时声明 `codeReview.pullRequests` 和 `codeReview.reviewPullRequests`。缺少任一条件时沿用当前工作区的能力判断。选择和取消都不读取远端差异。用户明确开始后，[标签页](../../apps/client/src/pages/chat/workspace-pr-review.ts)先显示快照，再接收同一快照的导览。关闭标签页或切换主机后，旧回执不再发布。原标签仍在时结束等待，切回后可重试。见[桌面和手机测试](../../apps/client/test/composer-git.test.tsx)。
 
 ## 自动建议下一句
 
