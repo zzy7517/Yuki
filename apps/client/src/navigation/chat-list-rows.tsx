@@ -75,7 +75,13 @@ function phoneContent(
             <Each of={people()}>
               {(person, index) => (
                 <View style={{ marginLeft: index() ? -space[4] : 0 }}>
-                  <AgentFace id={person().agentId} size={avatar.sm} />
+                  <AgentFace
+                    id={person().agentId}
+                    size={avatar.sm}
+                    activity={
+                      person().status === "working" ? "think" : undefined
+                    }
+                  />
                 </View>
               )}
             </Each>
@@ -202,7 +208,13 @@ function desktopContent(
       <View style={{ ...row, gap: space[4] }}>
         <View style={row}>
           <Each of={people()}>
-            {(person) => <AgentFace id={person().agentId} size={avatar.sm} />}
+            {(person) => (
+              <AgentFace
+                id={person().agentId}
+                size={avatar.sm}
+                activity={person().status === "working" ? "think" : undefined}
+              />
+            )}
           </Each>
         </View>
         <Label

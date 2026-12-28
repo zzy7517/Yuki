@@ -151,6 +151,7 @@ export function GlobalLeaderRow(props: {
       <View style={{ flexShrink: 0 }}>
         <LeaderAvatar
           seed={profile().avatarSeed}
+          activity={props.running === true ? "think" : "idle"}
           size={face()}
           testID="global-leader-avatar"
         />

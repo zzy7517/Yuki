@@ -88,8 +88,12 @@ function Fixture(props: {
       <Screen.Provider value={() => (props.phone ? "phone" : "desktop")}>
         <Palette.Provider value={() => palette(colorScheme())}>
           <View style={{ flex: 1 }}>
-            <Text>{`Sent: ${sent().join(" ")}`}</Text>
-            <Text>{`Kept: ${agent().avatarSeeds.join(" ")}`}</Text>
+            <Text
+              style={{ numberOfLines: 1 }}
+            >{`Sent: ${sent().join(" ")}`}</Text>
+            <Text
+              style={{ numberOfLines: 1 }}
+            >{`Kept: ${agent().avatarSeeds.join(" ")}`}</Text>
             <ToastStack phone={() => props.phone} />
             <If
               when={editing()}

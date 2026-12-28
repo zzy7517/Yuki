@@ -1,3 +1,4 @@
+import { bloubSeed } from "../src/components/bloub/catalog";
 import { sizes, weight } from "../src/ui";
 import { expectPresent } from "../../../test/expect-present";
 import { type AccessibilityNode, type App, expect, open, test } from "nsh/test";
@@ -2414,3 +2415,30 @@ for (const width of [390, 900]) {
     ).toBe(true);
   });
 }
+
+test("Bloub updates only the Leader picture and can be reset", async () => {
+  const app = await workspace({
+    address: "global-home-bound-runtime-mode-profile",
+  });
+  await app.waitFor("text:Hi.");
+  await app.press("id:subscription-bar >> label:Settings");
+  await app.press("label:Bloub avatar");
+  await app.press("label:Matrix");
+  await app.press("label:Bloub ghost");
+  await app.press("label:Use avatar");
+  await app.waitFor("id:settings-page >> id:bloub-idle");
+  await app.press("label:Restore default");
+  await app.waitFor("label:Choose picture");
+  expect(profileUpdates(app)).toEqual([
+    {
+      avatarSeed: bloubSeed({
+        material: "matrix",
+        shape: "ghost",
+        color: "purple",
+        expression: "natural",
+      }),
+    },
+    { avatarSeed: "" },
+  ]);
+  expect(called(app, "call:agents.update ")).toBe(false);
+});

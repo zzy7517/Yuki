@@ -1,3 +1,4 @@
+import { AvatarMotion, type AvatarActivity } from "./bloub";
 import {
   colors,
   densityDefaults,
@@ -40,6 +41,7 @@ function glyphVariant(size: number): TextVariant {
 export function AgentFace(props: {
   id?: string | null;
   seed?: string;
+  activity?: AvatarActivity;
   size?: number;
   testID?: string;
 }): JSX.Element {
@@ -137,9 +139,11 @@ export function AgentFace(props: {
         </If>
       }
     >
-      <View style={{ ...box(), overflow: "hidden" }}>
-        {picture(pictureSrc())}
-      </View>
+      <AvatarMotion seed={seed()} activity={props.activity} size={size()}>
+        <View style={{ ...box(), overflow: "hidden" }}>
+          {picture(pictureSrc())}
+        </View>
+      </AvatarMotion>
     </If>
   );
   return (
