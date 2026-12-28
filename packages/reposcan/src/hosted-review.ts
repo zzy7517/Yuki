@@ -1,6 +1,7 @@
 import { runCommand } from "./commands";
 import { devNull } from "node:os";
 import { gitEnv } from "./git";
+import { isList, isRecord as record } from "@yuki/json";
 import {
   canonicalRepoKey,
   type WorkspacePullRequestView,
@@ -9,8 +10,7 @@ import { isValidBranchRef } from "./remote-git";
 import {
   describeReview,
   isSafeHttpUrl,
-  record,
-  reviewObject,
+  reviewJson,
 } from "./hosted-review-details";
 import { readDelivery } from "./hosted-review-delivery";
 import type {
@@ -223,8 +223,11 @@ async function resolveGithubRepo(
       timeoutMs: PR_CLI_TIMEOUT_MS,
     },
   );
-  const url = reviewObject(reply)?.url;
-  const candidate = typeof url === "string" ? reviewRepo(url) : undefined;
+  const data = reviewJson(reply);
+  const candidate =
+    record(data) && typeof data.url === "string"
+      ? reviewRepo(data.url)
+      : undefined;
   const resolved =
     candidate !== undefined &&
     candidate !== "" &&
@@ -271,15 +274,6 @@ function sameProject(
     return row.source_project_id === row.target_project_id;
   }
   return undefined;
-}
-
-function parseJsonRows(raw: string): unknown[] | undefined {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 function hasRedirectCandidate(rows: readonly unknown[], repo: string): boolean {
@@ -367,8 +361,8 @@ function parseReviews(
   raw: string,
   lab: boolean,
 ): WorkspacePullRequestView | null {
-  const rows = parseJsonRows(raw);
-  return rows ? (parseReviewRows(rows, lab) ?? null) : null;
+  const rows = reviewJson(raw);
+  return isList(rows) ? (parseReviewRows(rows, lab) ?? null) : null;
 }
 
 export function parseGhPullRequests(
@@ -411,11 +405,8 @@ async function listGhPullRequest(
     root,
     { timeoutMs: PR_CLI_TIMEOUT_MS },
   );
-  if (!result.ok) {
-    return undefined;
-  }
-  const rows = parseJsonRows(result.stdout);
-  if (!rows) {
+  const rows = reviewJson(result);
+  if (!isList(rows)) {
     return undefined;
   }
   let pullRequest = parseReviewRows(rows, false, effective);
@@ -536,8 +527,8 @@ async function findReview(
       root,
       { timeoutMs: PR_CLI_TIMEOUT_MS },
     );
-    const rows = reply.ok ? parseJsonRows(reply.stdout) : undefined;
-    return rows ? parseReviewRows(rows, true, target) : undefined;
+    const rows = reviewJson(reply);
+    return isList(rows) ? parseReviewRows(rows, true, target) : undefined;
   }
   return listGhPullRequest(target, exec);
 }
@@ -626,7 +617,7 @@ async function readDetails(
   if (review === null) {
     return { details: null };
   }
-  const lab = detectPullRequestProvider(review.url) === "gitlab";
+  const lab = target.provider === "gitlab";
   const repo = parseReviewUrl(review.url, lab)?.repo;
   if (repo === undefined || repo === "") {
     return unavailable;
@@ -643,8 +634,8 @@ async function readDetails(
     root,
     { timeoutMs: PR_CLI_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024 },
   );
-  const row = reviewObject(result);
-  if (!row) {
+  const row = reviewJson(result);
+  if (!record(row)) {
     return unavailable;
   }
   const view = parseReviewRows([row], lab, { ...target, repo });

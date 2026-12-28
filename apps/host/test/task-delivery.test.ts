@@ -113,7 +113,7 @@ class Fixture {
         interrupt: this.interrupt,
         deliverySession: () =>
           this.idle ? { id: this.last, machineId: "local" } : undefined,
-        queueDelivery: (_task, _machine, id, save) => {
+        queueDelivery: (_after, id, save) => {
           save();
           this.queued.push(id);
           this.last = id;
@@ -333,22 +333,37 @@ it("resumes observation after a restart, waits for approval and pins the only al
   expect(f.queued).toHaveLength(1);
 });
 
-it("revokes an in-flight observation immediately, even while the execution machine is slow", async () => {
-  const f = new Fixture();
-  const service = f.open();
-  f.obs.mergeReady = false;
-  const job = await f.start(service, { merge: true });
-  f.obs.ciPassed = true;
-  f.obs.mergeReady = true;
-  const pending = Promise.withResolvers<Inspection>();
-  f.inspect.mockReturnValueOnce(pending.promise);
-  const checking = service.poll();
-  await service.check(target, { token: token(job), action: "pause" });
-  pending.resolve(f.obs);
-  await checking;
-  expect(f.queued).toHaveLength(0);
-  expect(await service.check(target)).toMatchObject({ phase: "paused" });
-});
+it.each(["pause", "shutdown"])(
+  "ignores an in-flight CI result after %s",
+  async (stop) => {
+    const f = new Fixture();
+    const service = f.open();
+    f.obs.mergeReady = false;
+    const job = await f.start(service, { merge: true });
+    f.obs.ciPassed = true;
+    f.obs.mergeReady = true;
+    const pending = Promise.withResolvers<Inspection>();
+    f.inspect.mockReturnValueOnce(pending.promise);
+    const checking = service.poll();
+    if (stop === "pause") {
+      await service.check(target, { token: token(job), action: "pause" });
+    } else {
+      service.close();
+    }
+    pending.resolve(f.obs);
+    await checking;
+    expect(f.queued).toHaveLength(0);
+    const resumed = f.open();
+    await resumed.poll();
+    if (stop === "pause") {
+      expect(await resumed.check(target)).toMatchObject({ phase: "paused" });
+      expect(f.queued).toHaveLength(0);
+    } else {
+      expect(await resumed.check(target)).toMatchObject({ phase: "merging" });
+      expect(f.queued).toHaveLength(1);
+    }
+  },
+);
 
 it.each(["head", "pr", "worker", "another run", "checkout", "dirty"])(
   "cannot transfer a merge grant across changes to %s",

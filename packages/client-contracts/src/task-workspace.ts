@@ -375,17 +375,29 @@ export type TaskWorkspacePullRequestDetailsResult =
     }
   | { details: null; error: "unavailable" | "branch_changed" };
 
-export const deliveryActions = [
+export const deliveryCommands = [
   "create",
   "draft",
   "push",
-  "start",
-  "pause",
   "fix",
   "resolve",
 ] as const;
+export const deliveryActions = [...deliveryCommands, "start", "pause"] as const;
 export type WorkspaceDeliveryAction = (typeof deliveryActions)[number];
 export const deliveryMergeMethods = ["squash", "merge", "rebase"] as const;
+
+export const deliveryReasons = [
+  "changed",
+  "failed",
+  "limit",
+  "approval",
+  "noProgress",
+  "dirty",
+  "unavailable",
+  "conflict",
+  "ci",
+  "draft",
+] as const;
 
 export interface WorkspaceDeliveryView {
   repo?: string;
@@ -407,17 +419,7 @@ export interface WorkspaceDeliveryView {
     | "paused"
     | "merged"
     | "closed";
-  reason?:
-    | "changed"
-    | "failed"
-    | "limit"
-    | "approval"
-    | "noProgress"
-    | "dirty"
-    | "unavailable"
-    | "conflict"
-    | "ci"
-    | "draft";
+  reason?: (typeof deliveryReasons)[number];
   attempt?: number;
 }
 

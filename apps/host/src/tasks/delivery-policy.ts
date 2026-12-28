@@ -1,4 +1,4 @@
-import type { Grant, Step } from "./delivery-state";
+import type { Grant } from "./delivery";
 import type {
   WorkspaceDeliveryAction as Action,
   WorkspaceDeliveryEvidence,
@@ -9,8 +9,8 @@ import type {
 
 export type Target = Required<WorkspaceDeliveryTarget>;
 export const deliveryRunPrefix = "yuki-delivery-";
-export const isDeliveryRun = (id: string): boolean =>
-  id.startsWith(deliveryRunPrefix);
+export const isDeliveryRun = (id: string | null): boolean =>
+  id !== null && id.startsWith(deliveryRunPrefix);
 export type Observation = Target &
   WorkspaceDeliveryEvidence & {
     path: string;
@@ -54,9 +54,11 @@ export function available(obs: Observation): Action[] {
   return step ? [step, "start"] : ["start"];
 }
 
+type Step = NonNullable<Grant["step"]>;
+/** A turn for the executor, or a status for the host to keep. */
 export type Decision =
-  | { phase: Grant["phase"]; reason?: NonNullable<View["reason"]> }
-  | { step: Step };
+  | Step
+  | { phase: Grant["phase"]; reason?: NonNullable<View["reason"]> };
 
 const paused = (reason: NonNullable<View["reason"]>): Decision => ({
   phase: "paused",
@@ -113,15 +115,15 @@ export function advance(job: Grant, obs: Observation): Decision {
   const next = repair(obs);
   const attempts = next === "fix" ? job.fixes : job.conflicts;
   if (next && attempts !== null && attempts < 3) {
-    return { step: next };
+    return next;
   }
   // A permitted resolution or merge carries the CI result in the same turn.
   // Otherwise report success once, even if the PR is blocked.
   if (!next && permitted("merge", job, obs)) {
-    return { step: "merge" };
+    return "merge";
   }
   if (job.notifiedHead !== headSha && permitted("notify", job, obs)) {
-    return { step: "notify" };
+    return "notify";
   }
   if (next && attempts !== null) {
     return paused("limit");

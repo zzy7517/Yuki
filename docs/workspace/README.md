@@ -67,7 +67,7 @@
 
 「自动交付」可创建 PR 并跟进，或跟进已有 PR。CI 通过后，主机会通知当前任务的智能体在对话里汇报。修复 CI、解决冲突或合并需分别勾选。合并方式可选 Squash、Merge 或 Rebase。关闭客户端后由[任务主机继续跟进](../subsystems/tasks.md#任务-pr-交付)。只想执行一次时直接用对应的按钮。执行者用自己已有的工具和权限操作，结果回到任务对话。
 
-本机和 SSH 执行机通过 [GitHub 查询](../../packages/reposcan/src/hosted-review-delivery.ts)核对唯一同仓 PR、推送目标、权限和远端引用。[工作树摘要](../../packages/reposcan/src/hosted-review-worktree.ts)覆盖暂存区、磁盘内容与未跟踪文件，仅将摘要送回主机。当前支持 github.com。执行机需要有可用的 `gh` 登录和写权限。旧守护进程、认证失败、多个同名候选、推送地址不一致或无法完整读取工作树时保留只读入口。验证见[客户端交互](../../apps/client/test/composer-git.test.tsx)和[交付前检查](../../packages/reposcan/test/hosted-review-delivery.test.ts)。
+本机和 SSH 执行机通过 [GitHub 查询](../../packages/reposcan/src/hosted-review-delivery.ts)核对唯一同仓 PR、推送目标、权限和远端引用。同一次核验中的工作树摘要覆盖暂存区、磁盘内容与未跟踪文件，仅将摘要送回主机。当前支持 github.com。执行机需要有可用的 `gh` 登录和写权限。旧守护进程、认证失败、多个同名候选、推送地址不一致或无法完整读取工作树时保留只读入口。验证见[客户端交互](../../apps/client/test/composer-git.test.tsx)和[交付前检查](../../packages/reposcan/test/hosted-review-delivery.test.ts)。
 
 ## 从改动跳到编辑
 

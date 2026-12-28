@@ -116,14 +116,13 @@ export interface LineCount {
 }
 export type LineCounts = Map<string, LineCount>;
 export type Summary = NonNullable<WorkspaceStatusView["summary"]>;
-type ChangePath = Pick<StatusEntry, "path" | "change">;
 
 /** Count paths before truncation. A staged deletion and its untracked replacement share a path. */
 export function summarize(
   scope: Summary["scope"],
   changes: readonly WorkspaceChangeView[],
-  paths: readonly ChangePath[],
   complete: boolean,
+  paths: readonly StatusEntry[] = changes,
 ): Summary {
   const files = paths.some((file) => file.change === "untracked")
     ? new Set(paths.map((entry) => entry.path)).size
@@ -165,7 +164,8 @@ export async function statusChanges(
     untrackedPaths.length > 0 ? await countNewFiles(untrackedPaths) : new Map();
   const truncated = entries.length > CHANGES_MAX;
   let complete = !truncated;
-  const changes = entries.slice(0, CHANGES_MAX).map((one) => {
+  const changes: WorkspaceChangeView[] = [];
+  for (const one of entries.slice(0, CHANGES_MAX)) {
     const fresh = isNewFile(one);
     const lines = (fresh ? newLines : counted).get(one.path);
     if (fresh && (!lines || lines.truncated === true)) {
@@ -175,20 +175,13 @@ export async function statusChanges(
       one.from !== null && one.change === "renamed"
         ? counted.get(one.from)
         : lines;
-    const change: WorkspaceChangeView = {
-      path: one.path,
-      from: one.from,
-      change: one.change,
-      staged: one.staged,
+    changes.push({
+      ...one,
       plus: lines?.plus ?? 0,
       minus: removed?.minus ?? 0,
-    };
-    if (one.unstaged === true) {
-      change.unstaged = true;
-    }
-    return change;
-  });
-  const summary = summarize("working", changes, entries, complete);
+    });
+  }
+  const summary = summarize("working", changes, complete, entries);
   return {
     changes,
     plus: summary.plus,

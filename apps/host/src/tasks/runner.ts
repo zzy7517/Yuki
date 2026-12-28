@@ -165,7 +165,7 @@ function worktreeFailure(
 }
 
 interface TaskRunnerDeps extends ReportDelivery {
-  delivery?: Pick<TaskDelivery, "prepare">;
+  delivery?: Pick<TaskDelivery, "prepare" | "close">;
   store: Pick<Store, "transaction">;
   dataDir: string;
   chats: Pick<TaskChats, "reserveReply" | "reviewChat">;
@@ -405,6 +405,7 @@ export class TaskRunner implements TaskRuns {
    */
   async detach(): Promise<void> {
     this.#closing = true;
+    this.#deps.delivery?.close();
     for (const id of this.#timeouts.keys()) {
       this.#unwatch(id);
     }
@@ -872,16 +873,18 @@ export class TaskRunner implements TaskRuns {
   }
 
   queueDelivery(
-    taskId: string,
-    machineId: string,
+    after: { taskId: string; machineId: string; runId: string },
     runId: string,
     save: () => void,
   ): void {
-    const previous = this.deliverySession(taskId);
-    if (previous?.machineId !== machineId) {
+    const previous = this.deliverySession(after.taskId);
+    if (
+      previous?.machineId !== after.machineId ||
+      previous.id !== after.runId
+    ) {
       throw new Refusal("task_busy", "Task is not ready for delivery");
     }
-    if (!this.#queueContinuation(previous, machineId, runId, save)) {
+    if (!this.#queueContinuation(previous, after.machineId, runId, save)) {
       throw new Refusal("stale_delivery", "This delivery has already started.");
     }
   }
@@ -923,11 +926,6 @@ export class TaskRunner implements TaskRuns {
     );
   }
 
-  /** Delivery turns own no user input to steer or retry, including after restart. */
-  acceptsInput(runId: string | null): boolean {
-    return runId === null || !isDeliveryRun(runId);
-  }
-
   /** Internal answers and reviews follow the same steering and queue
    * boundaries as a send. Only private notes have no message row. */
   async #hand(
@@ -944,7 +942,7 @@ export class TaskRunner implements TaskRuns {
     } else if (delivery === "steer") {
       const going = open.find((run) => isExecutingRunStatus(run.status));
       const live =
-        going && this.acceptsInput(going.id)
+        going && !isDeliveryRun(going.id)
           ? this.#live.get(going.id)
           : undefined;
       if (live && !live.stopped) {

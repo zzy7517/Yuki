@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { isRecord as record, parseJson } from "@yuki/json";
 import type {
   WorkspacePullRequestCheck,
   WorkspacePullRequestComment,
@@ -14,17 +15,13 @@ import type { WorkspaceExecResult, WorkspaceOpsDeps } from "./workspace-types";
 type Row = Record<string, unknown>;
 type Exec = NonNullable<WorkspaceOpsDeps["exec"]>;
 
-export function record(value: unknown): value is Row {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-export function reviewObject(reply: WorkspaceExecResult): Row | undefined {
-  if (!reply.ok) {
+/** A failed command or malformed JSON must not look like an empty PR list. */
+export function reviewJson(reply: WorkspaceExecResult | string): unknown {
+  if (typeof reply !== "string" && !reply.ok) {
     return undefined;
   }
   try {
-    const value: unknown = JSON.parse(reply.stdout);
-    return record(value) ? value : undefined;
+    return parseJson(typeof reply === "string" ? reply : reply.stdout);
   } catch {
     return undefined;
   }
@@ -285,9 +282,10 @@ async function githubBase(
     root,
     { timeoutMs: 3000 },
   );
-  const ref = reviewObject(reply);
+  const ref = reviewJson(reply);
   if (
-    ref?.ref === `refs/heads/${branch}` &&
+    record(ref) &&
+    ref.ref === `refs/heads/${branch}` &&
     record(ref.object) &&
     ref.object.type === "commit" &&
     oid(ref.object.sha)

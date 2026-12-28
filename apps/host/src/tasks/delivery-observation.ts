@@ -50,9 +50,11 @@ export function badge({
   return { url, number, state, ...(title !== undefined ? { title } : {}) };
 }
 
-export type Inspection =
-  | Observation
-  | { error: "changed" | "unavailable"; pr?: WorkspacePullRequestView };
+export interface InspectionError {
+  error: "changed" | "unavailable";
+  pr?: WorkspacePullRequestView;
+}
+export type Inspection = Observation | InspectionError;
 
 export async function inspect(
   panel: TaskWorkspace,

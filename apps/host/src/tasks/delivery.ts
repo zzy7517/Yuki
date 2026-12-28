@@ -1,11 +1,25 @@
-import { select, active, readGrant, type Grant } from "./delivery-state";
 import {
+  deliveryActions,
+  deliveryCommands,
+  deliveryMergeMethods,
+  deliveryReasons,
   isActiveRunStatus,
+  type WorkspacePullRequestView,
   type WorkspaceDeliveryRequest as Request,
   type WorkspaceDeliveryTarget,
   type WorkspaceDeliveryView as View,
 } from "@yuki/client-contracts";
-import { newId, type Store } from "@yuki/host-core/store";
+import { isRecord, parseJson, isOneOf } from "@yuki/json";
+import {
+  newId,
+  rowOf,
+  sqlLiteral,
+  sqlText,
+  sqlNullableNumber,
+  sqlNullableText,
+  type Row,
+  type Store,
+} from "@yuki/host-core/store";
 import { Refusal } from "@yuki/host-core/wire";
 import { executorOf, type TaskRecord } from "./store";
 import type { RunRecord } from "./runs";
@@ -26,9 +40,55 @@ import {
   binding,
   snapshot,
   type Inspection,
+  type InspectionError,
 } from "./delivery-observation";
 
-type Session = Pick<RunRecord, "id" | "machineId">;
+// Read only the saved authorization. The enclosing workspace owns its identity.
+const grant = rowOf({
+  taskId: sqlText,
+  directoryId: sqlText,
+  branch: sqlText,
+  id: sqlText,
+  binding: sqlText,
+  base: sqlText,
+  head: sqlText,
+  pr: (value): value is WorkspacePullRequestView | null =>
+    value === null ||
+    (isRecord(value) &&
+      typeof value.url === "string" &&
+      typeof value.number === "number" &&
+      isOneOf(value.state, ["open", "draft", "merged", "closed"])),
+  action: sqlLiteral(...deliveryActions),
+  mergeMethod: sqlLiteral(...deliveryMergeMethods, null),
+  // null means this repair was never authorized.
+  fixes: sqlNullableNumber,
+  conflicts: sqlNullableNumber,
+  notifiedHead: sqlNullableText,
+  phase: sqlLiteral("checking", "paused", "ready", "closed", "merged"),
+  reason: sqlLiteral(...deliveryReasons, null),
+  runId: sqlText,
+  step: sqlLiteral(...deliveryCommands, "merge", "notify", null),
+  snapshot: sqlNullableText,
+});
+
+export type Grant = ReturnType<typeof grant>;
+const select =
+  "SELECT task_id, directory_id, delivery FROM task_workspace WHERE delivery IS NOT NULL";
+const active = `${select} AND delivery->>'phase' = 'checking'`;
+
+function readGrant(row: Row): Grant {
+  const state = sqlText(row.delivery) && parseJson(row.delivery);
+  if (!isRecord(state)) {
+    throw new TypeError("Invalid delivery state");
+  }
+  return grant({
+    ...state,
+    taskId: row.task_id,
+    directoryId: row.directory_id,
+  });
+}
+
+type Review = Observation & { runId: string };
 type DeliveryTask = Pick<
   TaskRecord,
   | "assigneeAgentId"
@@ -42,7 +102,9 @@ interface Deps {
   store: Store;
   tasks: { get(id: string): DeliveryTask | undefined };
   runner(): Pick<TaskRunner, "queueDelivery" | "interrupt"> & {
-    deliverySession(taskId: string): Session | undefined;
+    deliverySession(
+      taskId: string,
+    ): Pick<RunRecord, "id" | "machineId"> | undefined;
   };
   runs: {
     get(id: string): Pick<RunRecord, "status"> | undefined;
@@ -77,6 +139,34 @@ function progress(job: Grant): View {
   };
 }
 
+function offer(obs: Review, job?: Grant): View {
+  const view: View = {
+    actions: available(obs),
+    token: snapshot(obs, job?.id, obs.runId),
+    base: obs.base,
+    repo: obs.repo,
+    dirty: obs.worktree !== "clean",
+    ...(obs.pr ? { pr: badge(obs.pr) } : {}),
+  };
+  if (!job || job.binding !== binding(obs) || job.pr?.url !== obs.pr?.url) {
+    return view;
+  }
+  if (job.phase === "paused") {
+    return {
+      ...view,
+      phase: "paused",
+      ...(job.reason ? { reason: job.reason } : {}),
+    };
+  }
+  if (job.phase === "ready" && job.action === "start") {
+    const status = advance(job, obs);
+    if (typeof status !== "string" && status.phase === "ready") {
+      view.phase = "ready";
+    }
+  }
+  return view;
+}
+
 /** A single owner for user commands and the background loop. Reads never enqueue work. */
 export class TaskDelivery {
   #closed = false;
@@ -85,19 +175,6 @@ export class TaskDelivery {
 
   close(): void {
     this.#closed = true;
-  }
-
-  #target({
-    taskId,
-    directoryId,
-    branch,
-  }: WorkspaceDeliveryTarget): Target | undefined {
-    if (directoryId !== undefined) {
-      return { taskId, directoryId, branch };
-    }
-    const dirs = this.deps.tasks.get(taskId)?.workspaces;
-    const only = dirs?.length === 1 ? dirs[0] : undefined;
-    return only && { taskId, directoryId: only.directoryId, branch };
   }
 
   #read({ taskId, directoryId }: Target): Grant | undefined {
@@ -138,10 +215,7 @@ export class TaskDelivery {
   }
 
   #current(job: Grant): boolean {
-    if (this.#closed) {
-      return false;
-    }
-    const current = this.#read(job);
+    const current = this.#closed ? undefined : this.#read(job);
     return (
       current?.phase === "checking" &&
       current.id === job.id &&
@@ -149,36 +223,34 @@ export class TaskDelivery {
     );
   }
 
-  /** Do not contact GitHub when the executor cannot accept a turn. */
+  /** Avoid GitHub reads while the queue is busy. Bind the result to the live executor. */
   async #review(
     target: Target,
     previousHead?: string,
-  ): Promise<Inspection | undefined> {
+  ): Promise<Review | InspectionError | undefined> {
     const executor = this.#executor(target);
     if (executor === undefined) {
       return { error: "changed" };
     }
-    if (!this.deps.runner().deliverySession(target.taskId)) {
+    const runner = this.deps.runner();
+    if (this.#closed || !runner.deliverySession(target.taskId)) {
       return undefined;
     }
     const obs = await this.deps.inspect(target, executor, previousHead);
-    return obs;
-  }
-
-  // After every machine read, bind the result to the current live executor.
-  #session(obs: Observation): Session | undefined {
-    const session = this.deps.runner().deliverySession(obs.taskId);
+    if ("error" in obs) {
+      return obs;
+    }
+    const session = runner.deliverySession(target.taskId);
     if (!session) {
       return undefined;
     }
     if (
-      this.#closed ||
       session.machineId !== obs.machineId ||
-      this.#executor(obs) !== obs.executor
+      this.#executor(target) !== obs.executor
     ) {
-      return undefined;
+      return { error: "changed" };
     }
-    return session;
+    return { ...obs, runId: session.id };
   }
 
   /** The read RPC never passes a command, even if a client supplied extra fields. */
@@ -186,19 +258,25 @@ export class TaskDelivery {
     input: WorkspaceDeliveryTarget,
     command?: Omit<Request, keyof WorkspaceDeliveryTarget>,
   ): Promise<View> {
-    const unavailable = (): View => {
+    const unavailable = (pr?: WorkspacePullRequestView): View => {
       if (command) {
         throw stale();
       }
-      return { actions: [] };
+      return pr ? { actions: [], pr } : { actions: [] };
     };
-    const target = this.#target(input);
-    if (!target) {
-      return unavailable();
+    const { taskId, branch } = input;
+    let { directoryId } = input;
+    if (directoryId === undefined) {
+      const dirs = this.deps.tasks.get(taskId)?.workspaces;
+      if (dirs?.length !== 1 || !dirs[0]) {
+        return unavailable();
+      }
+      directoryId = dirs[0].directoryId;
     }
+    const target = { taskId, directoryId, branch };
     const job = this.#read(target);
     if (job?.phase === "checking") {
-      if (job.branch !== target.branch) {
+      if (job.branch !== branch) {
         return unavailable();
       }
       if (!command) {
@@ -209,7 +287,7 @@ export class TaskDelivery {
       }
       this.#write({ ...job, phase: "paused", reason: null });
       if (job.step && this.deps.runs.get(job.runId)?.status === "queued") {
-        this.deps.runner().interrupt(job.taskId, job.runId);
+        this.deps.runner().interrupt(taskId, job.runId);
       }
       return { actions: [], phase: "paused" };
     }
@@ -218,116 +296,73 @@ export class TaskDelivery {
     }
     const obs = await this.#review(target);
     if (!obs || "error" in obs) {
-      return obs?.pr ? { ...unavailable(), pr: obs.pr } : unavailable();
+      return unavailable(obs?.pr);
     }
-    const session = this.#session(obs);
-    if (!session || job?.id !== this.#read(target)?.id) {
+    if (this.#closed || job?.id !== this.#read(target)?.id) {
       return unavailable();
     }
-    if (command) {
-      if (
-        command.token !== snapshot(obs, job?.id, session.id) ||
-        !available(obs).includes(command.action)
-      ) {
-        throw stale();
-      }
-      const { action } = command;
-      const auto = action === "start";
-      const next: Grant = {
-        ...target,
-        id: newId(),
-        binding: binding(obs),
-        action,
-        head: obs.headSha,
-        base: obs.base,
-        pr: obs.pr ? badge(obs.pr) : null,
-        fixes: auto && command.fixCi === true ? 0 : null,
-        conflicts: auto && command.resolveConflicts === true ? 0 : null,
-        mergeMethod:
-          auto && command.merge === true
-            ? (command.mergeMethod ?? "squash")
-            : null,
-        phase: "checking",
-        reason: null,
-        step: null,
-        snapshot: null,
-        notifiedHead: null,
-        runId: session.id,
-      };
-      const plan: Decision =
-        auto && obs.pr
-          ? advance(next, obs)
-          : { step: auto ? "create" : action };
-      const started = this.#apply(next, obs, plan);
-      return started.phase === "checking"
-        ? progress(started)
-        : this.#offer(obs, session, started);
-    }
-    return this.#offer(obs, session, job);
-  }
-
-  #offer(obs: Observation, session: Session, previous?: Grant): View {
-    const view: View = {
-      actions: available(obs),
-      token: snapshot(obs, previous?.id, session.id),
-      base: obs.base,
-      repo: obs.repo,
-      dirty: obs.worktree !== "clean",
-      ...(obs.pr ? { pr: badge(obs.pr) } : {}),
-    };
-    if (
-      previous?.binding !== binding(obs) ||
-      previous.pr?.url !== obs.pr?.url
-    ) {
+    const view = offer(obs, job);
+    if (!command) {
       return view;
     }
-    if (previous.phase === "paused") {
-      view.phase = "paused";
-      if (previous.reason) {
-        view.reason = previous.reason;
-      }
-    } else if (previous.phase === "ready" && previous.action === "start") {
-      const decision = advance(previous, obs);
-      if ("phase" in decision && decision.phase === "ready") {
-        view.phase = "ready";
-      }
+    const { action, token, fixCi, resolveConflicts, merge, mergeMethod } =
+      command;
+    if (token !== view.token || !view.actions.includes(action)) {
+      throw stale();
     }
-    return view;
+    const auto = action === "start";
+    const next: Grant = {
+      ...target,
+      id: newId(),
+      binding: binding(obs),
+      action,
+      head: obs.headSha,
+      base: obs.base,
+      pr: view.pr ?? null,
+      fixes: auto && fixCi === true ? 0 : null,
+      conflicts: auto && resolveConflicts === true ? 0 : null,
+      mergeMethod: auto && merge === true ? (mergeMethod ?? "squash") : null,
+      phase: "checking",
+      reason: null,
+      step: null,
+      snapshot: null,
+      notifiedHead: null,
+      runId: obs.runId,
+    };
+    const first = auto ? "create" : action;
+    const plan = auto && obs.pr ? advance(next, obs) : first;
+    const result = this.#apply(next, obs, plan);
+    return result.phase === "checking" ? progress(result) : offer(obs, result);
   }
 
-  /** Save the decision and its agent turn together. No separate delivery queue. */
-  #apply(job: Grant, obs: Observation, plan: Decision): Grant {
+  /** Commit a new step and its turn atomically. Only the task queue runs work. */
+  #apply(job: Grant, obs: Review, plan: Decision): Grant {
     const next: Grant = {
       ...job,
-      pr: obs.pr ? badge(obs.pr) : null,
       head: obs.headSha,
+      pr: obs.pr ? badge(obs.pr) : null,
       reason: null,
       step: null,
       snapshot: null,
     };
-    if ("phase" in plan) {
-      const result = { ...next, ...plan };
-      this.#write(result);
-      return result;
+    if (typeof plan !== "string") {
+      const status = { ...next, ...plan };
+      this.#write(status);
+      return status;
     }
-    const { step } = plan;
-    next.step = step;
-    next.runId = deliveryRunPrefix + newId();
+    next.step = plan;
     next.snapshot = snapshot(obs);
-    if (step === "fix") {
+    next.runId = deliveryRunPrefix + newId();
+    if (plan === "fix") {
       next.fixes = (job.fixes ?? 0) + 1;
-    }
-    if (step === "resolve") {
+    } else if (plan === "resolve") {
       next.conflicts = (job.conflicts ?? 0) + 1;
-    }
-    if (step === "notify") {
+    } else if (plan === "notify") {
       next.notifiedHead = obs.headSha;
     }
-    this.deps
-      .runner()
-      .queueDelivery(job.taskId, obs.machineId, next.runId, () => {
-        this.#write(next);
-      });
+    this.deps.runner().queueDelivery(obs, next.runId, () => {
+      this.#write(next);
+    });
     return next;
   }
 
@@ -342,21 +377,15 @@ export class TaskDelivery {
       run.taskId,
       run.id,
     );
-    if (
-      job === undefined ||
-      job.step === null ||
-      this.#executor(job) !== agent
-    ) {
+    if (!job?.step || this.#executor(job) !== agent) {
       return undefined;
     }
     const obs = await this.deps.inspect(job, agent);
-    if ("error" in obs) {
-      return undefined;
-    }
     const { step } = job;
     const current = (): boolean =>
       this.#current(job) && this.#executor(job) === agent;
     if (
+      "error" in obs ||
       !current() ||
       obs.machineId !== run.machineId ||
       job.snapshot !== snapshot(obs) ||
@@ -398,11 +427,11 @@ export class TaskDelivery {
       this.#write({ ...job, phase: "paused", reason });
     };
     if (job.step !== null) {
-      const run = this.deps.runs.get(job.runId);
-      if (run !== undefined && isActiveRunStatus(run.status)) {
+      const status = this.deps.runs.get(job.runId)?.status;
+      if (isActiveRunStatus(status)) {
         return;
       }
-      if (run?.status !== "completed") {
+      if (status !== "completed") {
         pause("failed");
         return;
       }
@@ -411,28 +440,24 @@ export class TaskDelivery {
     if (!obs || !this.#current(job)) {
       return;
     }
-    if ("error" in obs) {
-      if (obs.error === "changed") {
-        pause("changed");
-        return;
-      }
+    if ("error" in obs && obs.error === "unavailable") {
       if (job.reason !== "unavailable") {
         this.#write({ ...job, reason: "unavailable" });
       }
       return;
     }
-    const session = this.#session(obs);
-    if (job.binding !== binding(obs) || (session && session.id !== job.runId)) {
+    if (
+      "error" in obs ||
+      job.binding !== binding(obs) ||
+      obs.runId !== job.runId
+    ) {
       pause("changed");
-      return;
-    }
-    if (!session) {
       return;
     }
     const plan = advance(job, obs);
     if (
-      "phase" in plan &&
       job.step === null &&
+      typeof plan !== "string" &&
       job.phase === plan.phase &&
       job.reason === (plan.reason ?? null)
     ) {

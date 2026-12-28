@@ -146,17 +146,15 @@ async function netSummary(
     }
   }
   if (fresh.length === 0) {
-    return summarize(scope, tracked, tracked, working.summary.complete);
+    return summarize(scope, tracked, working.summary.complete);
   }
   const measured = working.changes.filter(
     (file) => file.change === "untracked",
   );
-  return summarize(
-    scope,
-    [...tracked, ...measured],
-    [...tracked, ...fresh],
-    working.summary.complete,
-  );
+  return summarize(scope, [...tracked, ...measured], working.summary.complete, [
+    ...tracked,
+    ...fresh,
+  ]);
 }
 
 /**
@@ -254,10 +252,11 @@ export async function workspaceStatus(
   const { branch, entries } = readStatusOutput(statusReply.stdout);
   // Wave 2: count untracked files locally via fs IN PARALLEL with branch comparison resolution.
   const [changes, { comparison, committed }] = await Promise.all([
-    statusChanges(entries, counted, async (paths) => {
-      const resolved = await countNewFilesLocal(req.root, paths);
-      return resolved;
-    }),
+    statusChanges(
+      entries,
+      counted,
+      countNewFilesLocal.bind(undefined, req.root),
+    ),
     compareWorkspace(
       { req, deps, refsReply, headReply },
       branch,

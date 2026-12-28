@@ -11,8 +11,6 @@ function sequence() {
   };
 }
 
-export { sequence as requestSequence };
-
 /** Status, open document and file tree can refresh independently. Closing a pane invalidates all three. */
 export function workspaceRequests() {
   const status = sequence();

@@ -1,8 +1,4 @@
-import type {
-  WorkspaceDeliveryAction,
-  WorkspaceDeliveryRequest,
-  WorkspaceStatusView,
-} from "@yuki/client-contracts";
+import type { WorkspaceStatusView } from "@yuki/client-contracts";
 import { computed, type JSX, signal, View } from "nsh";
 import {
   ActionItem,
@@ -49,15 +45,11 @@ export function DeliveryActions(props: ActionProps): JSX.Element {
   const close = (): void => {
     selected.set(undefined);
   };
-  function choose(action: WorkspaceDeliveryAction): void {
-    const token = delivery.view()?.token;
-    if (token === undefined) {
-      return;
-    }
-    if (action === "pause") {
-      void delivery.request({ action, token });
+  function choose(command: DeliveryCommand): void {
+    if (command.action === "pause") {
+      void delivery.request(command);
     } else {
-      selected.set({ action, token });
+      selected.set(command);
     }
   }
   return (
@@ -85,23 +77,24 @@ export function DeliveryActions(props: ActionProps): JSX.Element {
           }}
         >
           <If when={primary()}>
-            {(action) => (
+            {(command) => (
               <Button
                 testID="composer-git-action"
                 tone="ghost"
-                label={actionLabel(action(), dirty())}
-                icon={action() === "create" ? "gitPullRequest" : undefined}
+                label={actionLabel(command(), dirty())}
+                icon={
+                  command().action === "create" ? "gitPullRequest" : undefined
+                }
                 tooltip={
-                  action() === "pause"
+                  command().action === "pause"
                     ? uiText("deliveryPauseScope")
                     : undefined
                 }
                 size={control.md}
-                labelVariant="small"
                 labelWeight={weight.medium}
                 busy={delivery.busy()}
                 onPress={() => {
-                  choose(action());
+                  choose(command());
                 }}
               />
             )}
@@ -117,12 +110,12 @@ export function DeliveryActions(props: ActionProps): JSX.Element {
                 borderColor: c().border,
               }}
             >
-              <Each of={menu()} key={(action) => action}>
-                {(action) => (
+              <Each of={menu()} key={({ action }) => action}>
+                {(command) => (
                   <ActionItem
-                    label={actionLabel(action(), dirty())}
+                    label={actionLabel(command(), dirty())}
                     onSelect={() => {
-                      choose(action());
+                      choose(command());
                     }}
                   />
                 )}
@@ -153,39 +146,34 @@ function DeliveryDialog(
   },
 ): JSX.Element {
   const { delivery, request } = props;
-  const action = request.action;
-  const start = action === "start";
+  const start = request.action === "start";
   const requiresCommit = props.dirty;
   const { pr, base, repo } = delivery.view() ?? {};
-  const branch = props.status.branch;
-  const path = props.status.path;
+  const { branch, path } = props.status;
   const allowed = signal({
     fixCi: false,
     resolveConflicts: false,
     merge: false,
   });
-  const method =
-    signal<NonNullable<WorkspaceDeliveryRequest["mergeMethod"]>>("squash");
+  const method = signal<NonNullable<DeliveryCommand["mergeMethod"]>>("squash");
   const controls = [
     { flag: "fixCi", label: "deliveryAutoFix" },
     { flag: "resolveConflicts", label: "deliveryAutoResolve" },
     { flag: "merge", label: "deliveryAutoMerge" },
   ] as const;
   const valid = computed(
-    () =>
-      delivery.view()?.token === request.token &&
-      delivery.actions().includes(action) &&
-      props.dirty === requiresCommit,
+    () => delivery.valid(request) && props.dirty === requiresCommit,
   );
-  const label = computed(() => actionLabel(action, requiresCommit));
+  const label = computed(() => actionLabel(request, requiresCommit));
   async function confirm(): Promise<void> {
     if (!valid()) {
       return;
     }
-    const options = start
-      ? { ...allowed(), ...(allowed().merge ? { mergeMethod: method() } : {}) }
-      : {};
-    await delivery.request({ ...request, ...options });
+    const command = start ? { ...request, ...allowed() } : request;
+    if (command.merge === true) {
+      command.mergeMethod = method();
+    }
+    await delivery.request(command);
     props.onClose();
   }
   return (
@@ -202,6 +190,9 @@ function DeliveryDialog(
       }
       busy={delivery.busy()}
       disabled={!valid()}
+      error={
+        !valid() && !delivery.busy() ? uiText("deliveryChanged") : undefined
+      }
       onConfirm={() => void confirm()}
       onClose={props.onClose}
     >
@@ -280,11 +271,6 @@ function DeliveryDialog(
             />
           </View>
         </If>
-      </If>
-      <If when={!valid() && !delivery.busy()}>
-        <Label variant="small" tone="warningInk">
-          {uiText("deliveryChanged")}
-        </Label>
       </If>
     </ConfirmDialog>
   );
