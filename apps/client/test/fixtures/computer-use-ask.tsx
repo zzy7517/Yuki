@@ -1,26 +1,33 @@
 import type {
   BoardTaskDetail,
-  ComputerUseAsk,
-  ConversationSummary,
   InboxItemView,
   InteractionView,
   MessageView,
   TaskRunView,
 } from "@yuki/client-contracts";
-import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
-import { Screen, sizes, type Layout } from "../../src/ui";
+import { mount, signal, Text, UrlScheme, View } from "nsh";
+import { Screen, sizes } from "../../src/ui";
 import { NotificationHost } from "../../src/components/notifications";
 import { Question } from "../../src/pages/chat/approvals";
 import { Conversation } from "../../src/pages/chat/conversation";
-import { NeedsYouDrawer } from "../../src/pages/chat/needs-you-drawer";
-import { Pending, QuestionDialog } from "../../src/pages/chat/pending";
+import { QuestionDialog } from "../../src/pages/chat/question-dialog";
 import { TaskDetail } from "../../src/pages/tasks/task-detail";
 import { createHost, Host } from "../../src/services/host";
+import {
+  answers,
+  askOf,
+  windowLayout,
+  noop,
+  question,
+  start,
+  summary,
+} from "./computer-use-ask-shared";
 
 /*
  * One approval to operate an app, as the host puts it (`InteractionView.computerUse`, its
  * options the contract's three answers, `COMPUTER_USE_DECISIONS`), on each surface that draws a
- * question. The opening URL says which (yuki://fixture/<name>):
+ * question in a chat or on a task's page; the global Leader's places are another fixture
+ * (`computer-use-ask-leader.tsx`). The opening URL says which (yuki://fixture/<name>):
  *   card              the card alone, with the window's keys (as the chat's panel draws it; on
  *                     the phone layout, as its drawer does)
  *   sheet             the question dialog, a sheet on a phone
@@ -29,9 +36,6 @@ import { createHost, Host } from "../../src/services/host";
  *   strip             a conversation, the panel closed, the approval on an early reply: the
  *                     strip above the transcript names it
  *   docked            a task's page, the approval asked by its run: the card docked under the chat
- *   pending           the inbox page, the approval as a row: its card under the list (a sheet on
- *                     a phone)
- *   drawer            the global Leader's reading drawer, the card inside it (a sheet on a phone)
  *   card-words        the card alone, as a host of another version sends it: `computerUse` with
  *                     three options in words, which is no approval to answer here
  * A name ending in `-stale` has the host answer `answered: false`, as it does when the request
@@ -39,64 +43,6 @@ import { createHost, Host } from "../../src/services/host";
  * this client has no words for. A host that refuses an allow for the code is another fixture
  * (`computer-use-refused.tsx`).
  */
-
-const start = Date.now() - 60_000;
-
-/** The three answers as the host lists them: the contract's codes, in its order. */
-const answers: readonly string[] = ["allow_once", "allow_always", "refuse"];
-
-const signed: ComputerUseAsk = {
-  appName: "Notes",
-  bundleId: "com.apple.Notes",
-  signer: "Software Signing",
-  tool: "computer_click",
-  proofCode: "4821",
-};
-
-const question = (
-  replyId: string | null,
-  ask: ComputerUseAsk,
-  options: readonly string[],
-): InteractionView => ({
-  id: "q-cu",
-  sessionId: replyId === null ? "s-task" : "s-ada",
-  questionId: "c-cu",
-  agentId: "Ada",
-  conversationId: "group",
-  replyId,
-  computerUse: ask,
-  prompt: `Allow the agent to operate "${ask.appName}" (${ask.bundleId}) with ${ask.tool}?`,
-  context:
-    ask.signer === undefined
-      ? "The app is not signed or is ad-hoc signed."
-      : `Signed by ${ask.signer}.`,
-  options: [...options],
-  multi: false,
-  status: "pending",
-  answer: null,
-  revision: 1,
-  createdAt: start,
-  updatedAt: start,
-});
-
-const summary: ConversationSummary = {
-  id: "group",
-  projectId: "project",
-  kind: "group",
-  name: "Release",
-  archived: false,
-  stewardId: "Ada",
-  participants: [
-    { agentId: "Ada", sessionId: "s-ada", lastSeq: 0, status: "idle" },
-  ],
-  lastSeq: 40,
-  readSeq: 40,
-  unread: 0,
-  preview: "",
-  lastMessageAt: null,
-  createdAt: 0,
-  updatedAt: 0,
-};
 
 const message = (seq: number): MessageView => {
   const agent = seq % 2 === 0;
@@ -177,8 +123,6 @@ const row: InboxItemView = {
   surfacedAt: start,
 };
 
-const noop = () => {};
-
 /** The message the approval sits under, for the surfaces that draw it in a conversation. */
 function replyOf(surface: string): string | null {
   if (surface === "reply") {
@@ -188,31 +132,6 @@ function replyOf(surface: string): string | null {
     return "m4";
   }
   return null;
-}
-
-/** The app asked about: an unsigned one, one asked at with a tool this client has no words for
- * (as a later host may send), else the signed one. */
-function askOf(name: string): ComputerUseAsk {
-  if (name.endsWith("-unsigned")) {
-    return {
-      appName: "Terminal",
-      bundleId: "com.apple.Terminal",
-      tool: "computer_type",
-      proofCode: "4821",
-    };
-  }
-  if (name.endsWith("-unknown-tool")) {
-    return { ...signed, tool: "computer_drag" };
-  }
-  return signed;
-}
-
-/** The layout a window of this width gets, as the client's rule has it. */
-function layoutOf(width: number): Layout {
-  if (width < 600) {
-    return "phone";
-  }
-  return width < 1200 ? "tablet" : "desktop";
 }
 
 function Fixture() {
@@ -231,9 +150,6 @@ function Fixture() {
   const asked = signal<InteractionView[]>([question(onReply, ask, options)]);
   const rows = signal<InboxItemView[]>([row]);
   const sent = signal("Nothing sent");
-  const resolved = signal("");
-  const phoneLayout = windowSize().width < 600;
-  const layout = (): Layout => layoutOf(windowSize().width);
 
   const seed = (): void => {
     host.state.update((s) => ({
@@ -325,10 +241,9 @@ function Fixture() {
 
   return (
     <Host.Provider value={host}>
-      <Screen.Provider value={layout}>
+      <Screen.Provider value={windowLayout}>
         <View style={{ flex: 1 }}>
           <Text>{sent()}</Text>
-          <Text>{resolved() ? "Drawer: resolved" : "Drawer: open"}</Text>
           <If when={surface === "card"}>
             <View style={{ width: sizes.panel, alignSelf: "flex-end" }}>
               {/* Answered, the card goes, as it does when the host publishes the new list. */}
@@ -349,7 +264,7 @@ function Fixture() {
           >
             <Conversation
               id="group"
-              layout={layout()}
+              layout={windowLayout()}
               onTask={noop}
               onRelatedTask={noop}
               onAccessLost={noop}
@@ -359,45 +274,9 @@ function Fixture() {
           <If when={surface === "docked"}>
             <TaskDetail
               id="t1"
-              layout={layout()}
+              layout={windowLayout()}
               onClose={noop}
               onTask={noop}
-            />
-          </If>
-          <If when={surface === "pending"}>
-            <Pending
-              layout={layout()}
-              onTask={noop}
-              onRoutines={noop}
-              onConversation={noop}
-            />
-          </If>
-          <If when={surface === "drawer"}>
-            <NeedsYouDrawer
-              item={() => ({
-                kind: "decision",
-                id: "q-cu",
-                at: start,
-                question: question(null, ask, options),
-                origin: "Release · Release",
-                conversationId: "group",
-              })}
-              index={() => 0}
-              total={() => 1}
-              now={() => Date.now()}
-              phone={() => phoneLayout}
-              canOpenSource={() => false}
-              feedbackFor={() => ""}
-              returningFor={() => false}
-              onFeedbackChange={noop}
-              onReturningChange={noop}
-              onPrev={noop}
-              onNext={noop}
-              onOpenSource={noop}
-              onResolved={() => {
-                resolved.set("yes");
-              }}
-              onClose={noop}
             />
           </If>
         </View>

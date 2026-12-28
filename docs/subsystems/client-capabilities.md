@@ -117,7 +117,7 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 - 入口是功能开关 `features.computerUse`，只看主机有没有声明 `computerUse.status`，不看这台设备自己的平台。有就在「智能体与工具」组的「插件」后面列出「电脑操作」（[`sections`](../../apps/client/src/pages/settings/overview.ts)），概览那一行写未开启、已暂停或已开启。这是主机级的页，没有机器页签。
 - 七个操作各管各的控件。helper 在时主机七个一起声明、不等握手；只声明 `status` 时（这个安装里没有 helper）页面只有说明和一条横幅；开关、审批方式、暂停、系统权限、允许名单分别看 `setEnabled`、`setApproval`、`pause` 和 `resume`、`requestPermission`、`revokeApp` 的声明（[设置页](../../apps/client/src/pages/settings/computer-use.tsx)）。状态读 `computerUse` 目标的 `status` 和 `apps` 两个 section。
 - 放开的操作（打开、改成「不问」、恢复）要人打主机画在页面上的四位确认码，入口只给原生客户端的非手机布局（[`canLoosenComputerUse`](../../apps/client/src/services/computer-use.ts)）。网页构建和手机布局仍能关掉、改回「先问」、暂停、撤回，页面上写明去哪里打开。原因见[电脑操作](computer-use.md#放开的操作要人证明)。
-- 审批卡片是一条带 `computerUse`、选项正好是契约三个码（`allow_once`、`allow_always`、`refuse`）的提问，客户端用自己的话画、发回去的是码，由 [`ComputerUseQuestion`](../../apps/client/src/pages/chat/computer-use-question.tsx) 画，复用提问卡的框、按键和 `inbox.answer`。前两个码的答案带上卡片自己的码，`refuse` 不带；码没带或不对时 `inbox.answer` 直接拒绝（`proof_required`、`proof_wrong`），客户端用自己的话解释；网页和手机上只给「不允许」。收件箱、「待我处理」和任务页的预览都点出 App 的名字，不念主机那句英文。
+- 审批卡片是一条带 `computerUse`、选项正好是契约三个码（`allow_once`、`allow_always`、`refuse`）的提问，客户端用自己的话画、发回去的是码，由 [`ComputerUseQuestion`](../../apps/client/src/pages/chat/computer-use-question.tsx) 画，复用提问卡的框、按键和 `inbox.answer`。前两个码的答案带上卡片自己的码，`refuse` 不带；码没带或不对时 `inbox.answer` 直接拒绝（`proof_required`、`proof_wrong`），客户端用自己的话解释；网页和手机上只给「不允许」。聊天、任务页和「待我处理」里的卡片与预览都点出 App 的名字，不念主机那句英文。
 
 验证见 [`computer-use-settings.test.tsx`](../../apps/client/test/computer-use-settings.test.tsx)、[`computer-use-ask.test.tsx`](../../apps/client/test/computer-use-ask.test.tsx)，以及内置主题和一套自己的主题下内容相同的 [`computer-use-skins.test.tsx`](../../apps/client/test/computer-use-skins.test.tsx)。
 

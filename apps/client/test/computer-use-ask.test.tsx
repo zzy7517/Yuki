@@ -9,6 +9,8 @@ import { test } from "./async-test";
 // agent's own (the web build) or a phone's, it only refuses.
 
 const fixture = "./fixtures/computer-use-ask.tsx";
+/** The global Leader's places: 「待我处理」 and the drawer it opens. */
+const leaderFixture = "./fixtures/computer-use-ask-leader.tsx";
 
 interface Options {
   width?: number;
@@ -18,8 +20,12 @@ interface Options {
   panelClosed?: boolean;
 }
 
-async function openAt(scenario: string, options: Options = {}): Promise<App> {
-  return open(fixture, {
+async function openFixture(
+  path: string,
+  scenario: string,
+  options: Options,
+): Promise<App> {
+  return open(path, {
     width: options.width ?? 1440,
     height: 900,
     locale: options.locale ?? "en-US",
@@ -29,6 +35,17 @@ async function openAt(scenario: string, options: Options = {}): Promise<App> {
       ? { storage: { "yuki.panel.open": "false" } }
       : {}),
   });
+}
+
+async function openAt(scenario: string, options: Options = {}): Promise<App> {
+  return openFixture(fixture, scenario, options);
+}
+
+async function openLeader(
+  scenario: string,
+  options: Options = {},
+): Promise<App> {
+  return openFixture(leaderFixture, scenario, options);
 }
 
 const actions = "id:question-actions-q-cu";
@@ -365,26 +382,42 @@ test("a task's page docks the card under its chat", async () => {
   app.dispose();
 });
 
-test("the inbox page answers its row's approval under the list", async () => {
-  const app = await openAt("pending");
-  await app.waitFor("label:#7 File the receipts");
-  await app.press("label:#7 File the receipts");
-  await app.waitFor("id:question-q-cu");
+/** What the Leader's 「待我处理」 says of a request: the app and the action, not the host's sentence. */
+function expectNamedInNeedsYou(app: App): void {
+  expect(app.shows("id:needs-hero-title >> text:Asks to operate “Notes”")).toBe(
+    true,
+  );
+  expect(
+    app.shows("id:needs-hero-preview >> text:Click · com.apple.Notes"),
+  ).toBe(true);
+  expect(app.count("text:4821")).toBe(0);
+  expectNoHostSentence(app);
+}
+
+test("the Leader's 「待我处理」 names the app, and its button opens the card with the code", async () => {
+  const app = await openLeader("leader", { width: 1280 });
+  await app.waitFor("id:needs-hero-card");
+  expectNamedInNeedsYou(app);
+  await app.press("id:needs-hero-answer");
+  await app.waitFor("role:dialog >> id:question-q-cu");
   expectFacts(app);
   expect(app.shows("text:4821")).toBe(true);
-  await allow(app, "Always allow");
+  await allow(app, "Allow this turn");
   await app.waitUntil(() => sentOf(app) !== "");
   expectSent(
     app,
-    `{"kind":"selection","selections":["${always}"],"proof":"4821"}`,
+    `{"kind":"selection","selections":["${once}"],"proof":"4821"}`,
   );
+  // Answered, the request leaves the list.
+  await app.waitUntil(() => !app.shows("id:question-q-cu"));
   app.dispose();
 });
 
-test("the inbox page on a phone opens the sheet, which only refuses", async () => {
-  const app = await openAt("pending", { width: 390 });
-  await app.waitFor("label:#7 File the receipts");
-  await app.press("label:#7 File the receipts");
+test("the Leader's 「待我处理」 on a phone opens the sheet, which only refuses", async () => {
+  const app = await openLeader("leader", { width: 390 });
+  await app.waitFor("id:needs-hero-card");
+  expectNamedInNeedsYou(app);
+  await app.press("id:needs-hero-answer");
   await app.waitFor("id:question-q-cu");
   expectRefuseOnly(app);
   await app.press("label:Don't allow");
@@ -394,7 +427,7 @@ test("the inbox page on a phone opens the sheet, which only refuses", async () =
 });
 
 test("the Leader's reading drawer carries the card and its code", async () => {
-  const app = await openAt("drawer", { width: 1280 });
+  const app = await openLeader("drawer", { width: 1280 });
   await app.waitFor("role:dialog >> id:question-q-cu");
   expect(app.shows("text:Asks to operate “Notes”")).toBe(true);
   expectFacts(app);
@@ -410,7 +443,7 @@ test("the Leader's reading drawer carries the card and its code", async () => {
 });
 
 test("the Leader's drawer on a phone is a sheet that only refuses", async () => {
-  const app = await openAt("drawer", { width: 390 });
+  const app = await openLeader("drawer", { width: 390 });
   await app.waitFor("id:question-q-cu");
   expectRefuseOnly(app);
   await app.press("label:Don't allow");
