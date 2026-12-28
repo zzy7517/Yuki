@@ -304,6 +304,9 @@ params：`{"clientId":"…","actionId":"…","bundleId":"…"}`。只接受已�
 - 所有翻页一共最多 15 秒。App 回得慢、没翻完时不再翻，回 `internal`，话里说翻了几页。这是助手答过了（不是没回音），
   所以下一次同样的调用是新的动作，不会被当成重放。
 - 只用控件自己的 `AXScrollUpByPage` 一类动作，没有回 `action_unsupported`。
+- 控件列着这个动作、App 按下去却不认，也是 `action_unsupported`。TextEdit 就是这样（macOS 15.8 上见过）：
+  滚动区列着四个翻页动作，按哪个都回不支持。滚动条上的按钮（`AXIncrementPage`、`AXDecrementPage`，文档长过
+  一页时才出现在树里）是能按的控件，`click` 按得动，一按是一页。
 - 回法和 `click` 同形：`{"ref":"e5","delivery":"ax","action":"AXScrollDownByPage","verification":{"state":"…"}}`。
 
 校验（`click` 和 `scroll`）：动作前取一次树的指纹，动作后等到画面变了或 600 毫秒用完，再取一次。变了是
