@@ -667,6 +667,8 @@ test("checks the embedded Wasm and both PTY prebuilds before signing", (t) => {
   mkdirSync(core, { recursive: true });
   assert.throws(() => assertBloodRuntime(dir), /core\.gen/u);
   writeFileSync(join(core, "core.gen.mjs"), "module");
+  assert.throws(() => assertBloodRuntime(dir), /frame\.gen/u);
+  writeFileSync(join(core, "frame.gen.mjs"), "module");
   mkdirSync(join(modules, ".pnpm"));
   for (const arch of ["arm64", "x64"]) {
     const name = `node-pty-darwin-${arch}`;

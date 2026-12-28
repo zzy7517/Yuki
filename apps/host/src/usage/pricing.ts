@@ -12,6 +12,7 @@
  * - User custom price overrides take precedence over the models.dev catalog.
  * - Provider-reported cost takes precedence when positive and finite.
  */
+import { usageTier, quoteUsage } from "@yuki/native";
 import type { CustomModelPrice } from "@yuki/client-contracts";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -364,70 +365,37 @@ export function withOneHourFor(modelId: string, price: ModelPrice): ModelPrice {
 
 /** Select the flat rate for a request whose total prompt tokens are `promptTokens`. */
 export function priceAt(price: ModelPrice, promptTokens: number): ModelPrice {
-  let flat: ModelPrice = price;
-  if (price.tiers !== undefined) {
-    for (const t of price.tiers) {
-      if (promptTokens > t.above) {
-        flat = {
-          input: t.input,
-          output: t.output,
-          cacheRead: t.cacheRead,
-          cacheWrite: t.cacheWrite,
-          cacheWrite1h: t.cacheWrite1h,
-        };
-      }
-    }
+  const selected = price.tiers?.[usageTier(price.tiers, promptTokens, 0, 0)];
+  if (!selected) {
+    return price;
   }
-  return flat;
+  const { input, output, cacheRead, cacheWrite, cacheWrite1h } = selected;
+  return { input, output, cacheRead, cacheWrite, cacheWrite1h };
 }
 
-/** Compute USD cost for a single request. Reasoning is part of output and not added again. */
+function quote(
+  price: ModelPrice | undefined,
+  tokens: TokenCounts,
+  reported?: number,
+  requestBoundary = true,
+): PricedResult {
+  const tiers = requestBoundary ? price?.tiers : undefined;
+  const rates =
+    tiers?.[
+      usageTier(tiers, tokens.input, tokens.cacheRead, tokens.cacheWrite)
+    ] ?? price;
+  return quoteUsage(tokens, rates, reported);
+}
+
 export function computeCost(price: ModelPrice, tokens: TokenCounts): number {
-  const input = Math.max(0, tokens.input);
-  const output = Math.max(0, tokens.output);
-  const cacheRead = Math.max(0, tokens.cacheRead);
-  const cacheWrite = Math.max(0, tokens.cacheWrite);
-  const cacheWrite1h = Math.min(
-    Math.max(tokens.cacheWrite1h ?? 0, 0),
-    cacheWrite,
-  );
-  const f = priceAt(price, input + cacheRead + cacheWrite);
-  const oneHour = f.cacheWrite1h > 0 ? f.cacheWrite1h : f.cacheWrite;
-  return (
-    (input * f.input +
-      output * f.output +
-      cacheRead * f.cacheRead +
-      (cacheWrite - cacheWrite1h) * f.cacheWrite +
-      cacheWrite1h * oneHour) /
-    1e6
-  );
+  return quote(price, tokens).cost;
 }
 
-/**
- * Compute net USD saved by prompt caching for a single request relative to paying the full input
- * rate on cached reads, net of any cache-write premium above plain input. Additive across requests.
- */
 export function computeCacheSavings(
   price: ModelPrice,
   tokens: TokenCounts,
 ): number {
-  const input = Math.max(0, tokens.input);
-  const cacheRead = Math.max(0, tokens.cacheRead);
-  const cacheWrite = Math.max(0, tokens.cacheWrite);
-  if (cacheRead === 0 && cacheWrite === 0) {
-    return 0;
-  }
-  const cacheWrite1h = Math.min(
-    Math.max(tokens.cacheWrite1h ?? 0, 0),
-    cacheWrite,
-  );
-  const f = priceAt(price, input + cacheRead + cacheWrite);
-  const oneHour = f.cacheWrite1h > 0 ? f.cacheWrite1h : f.cacheWrite;
-  const readSaved = cacheRead * Math.max(0, f.input - f.cacheRead);
-  const writePremium =
-    (cacheWrite - cacheWrite1h) * Math.max(0, f.cacheWrite - f.input) +
-    cacheWrite1h * Math.max(0, oneHour - f.input);
-  return (readSaved - writePremium) / 1e6;
+  return quote(price, tokens).cacheSavings;
 }
 
 interface RawCost {
@@ -984,28 +952,13 @@ export class PriceCatalog {
     reportedCost?: number | undefined,
     requestBoundary = true,
   ): PricedResult {
-    const found = this.lookup(provider, model);
-    // A legacy message or cumulative gap cannot prove a long-context call.
-    const modelPrice =
-      found && !requestBoundary ? { ...found, tiers: undefined } : found;
-    const cacheSavings =
-      modelPrice === undefined ? 0 : computeCacheSavings(modelPrice, tokens);
-
-    if (
-      reportedCost !== undefined &&
-      Number.isFinite(reportedCost) &&
-      reportedCost > 0
-    ) {
-      return { cost: reportedCost, priceKnown: true, cacheSavings };
-    }
-    if (modelPrice === undefined) {
-      return { cost: 0, priceKnown: false, cacheSavings: 0 };
-    }
-    return {
-      cost: computeCost(modelPrice, tokens),
-      priceKnown: true,
-      cacheSavings,
-    };
+    // A cumulative delta cannot prove a long-context call.
+    return quote(
+      this.lookup(provider, model),
+      tokens,
+      reportedCost,
+      requestBoundary,
+    );
   }
 
   /** Refresh the catalog from models.dev. On failure, keeps the existing catalog intact. */

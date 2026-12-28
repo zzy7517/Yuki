@@ -2,26 +2,50 @@ import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
-import { eventPayloads, cell, pathOrder, ptyStep } from "../src/runtime.mjs";
+import {
+  eventPayloads,
+  cell,
+  pathOrder,
+  ptyStep,
+  gitStatus,
+  searchLines,
+} from "../src/runtime.mjs";
 
-it("ships the module generated from the current Blood sources", () => {
-  const root = resolve(import.meta.dirname, "../../../native/core");
-  const hash = createHash("sha256");
-  for (const file of readdirSync(root)
-    .filter((n) => n.endsWith(".blood"))
-    .toSorted()) {
-    hash
-      .update(file)
-      .update("\0")
-      .update(readFileSync(join(root, file)))
-      .update("\0");
-  }
-  const generated = readFileSync(
-    join(import.meta.dirname, "../src/core.gen.mjs"),
-    "utf8",
-  );
-  expect(generated).toContain(hash.digest("hex"));
+it("preserves a search cursor across nested Wasm allocations", () => {
+  const columns: number[] = [];
+  searchLines(["x ".repeat(260)], "x", true, (_, column) => {
+    if (column === 0) {
+      // A nested scan can grow shared memory while results are being visited.
+      const path = "雪".repeat(400_000);
+      expect(gitStatus(`?? ${path}\0`).entries[0]?.path).toBe(path);
+    }
+    columns.push(column);
+    return "skip";
+  });
+  expect(columns).toEqual(Array.from({ length: 260 }, (_, i) => 2 * i));
 });
+
+it.each(["core", "frame"])(
+  "ships %s built from the current Blood sources",
+  (name) => {
+    const root = resolve(import.meta.dirname, "../../../native", name);
+    const hash = createHash("sha256");
+    for (const file of readdirSync(root)
+      .filter((n) => n.endsWith(".blood"))
+      .toSorted()) {
+      hash
+        .update(file)
+        .update("\0")
+        .update(readFileSync(join(root, file)))
+        .update("\0");
+    }
+    const generated = readFileSync(
+      join(import.meta.dirname, `../src/${name}.gen.mjs`),
+      "utf8",
+    );
+    expect(generated).toContain(hash.digest("hex"));
+  },
+);
 
 it("orders non-BMP UTF-16 paths with the same prefix and case ties as JavaScript", () => {
   const names = [

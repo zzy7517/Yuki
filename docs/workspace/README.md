@@ -43,7 +43,7 @@
 
 先在当前文件查找定义，没有命中再查整个目录。只有本次查找完整且命中一处时才直接跳转。多处命中或范围不完整时，列出路径、行号和片段供选择。引用按完整名称列出，排除识别为声明的位置。[匹配规则](../../packages/client-contracts/src/workspace-search.ts)识别常见的函数、类型和变量声明，不解析导入别名或类型关系，注释和字符串也可能出现在引用中。[工作区状态](../../apps/client/src/pages/chat/workspace-state.ts)在客户端用未保存的草稿替换对应文件的磁盘结果。移动光标、切换文件、弹出对话框、关闭搜索或切换分支后，旧查询不能自动跳走。
 
-[主机](../../apps/host/src/tasks/task-workspace.ts)按任务或聊天绑定解析目录。`taskWorkspace.search` 通过已有的 [workspaceFile](../../packages/reposcan/src/workspace-file.ts) 在检出所在机器上只读搜索，沿用文件树的目录排除规则、5000 个文件上限和编辑器预览限制。跳过符号链接和二进制文件。每次最多返回 100 行。普通文件列表仅在达到扫描上限后标记截断。搜索还会在遇到无法读取的目录或文件时提示结果不完整，并继续查找其他文件。主机未声明搜索和文件读取能力时保留路径筛选，旧 SSH 程序只回复目录探测时提示更新。
+[主机](../../apps/host/src/tasks/task-workspace.ts)按任务或聊天绑定解析目录。`taskWorkspace.search` 通过已有的 [workspaceFile](../../packages/reposcan/src/workspace-file.ts) 在检出所在机器上只读搜索。[Blood](../../native/core/search.blood) 按 UTF-16 码元查找字面量，分批返回候选行列。[检出目录搜索](../../packages/reposcan/src/workspace-search.ts)与客户端草稿共用标识符边界、声明识别和片段规则，见[一致性测试](../../packages/reposcan/test/workspace-search.test.ts)。搜索沿用文件树的目录排除规则、5000 个文件上限和编辑器预览限制。跳过符号链接和二进制文件。每次最多返回 100 行。普通文件列表仅在达到扫描上限后标记截断。搜索还会在遇到无法读取的目录或文件时提示结果不完整，并继续查找其他文件。主机未声明搜索和文件读取能力时保留路径筛选，旧 SSH 程序只回复目录探测时提示更新。
 
 [项目文件遍历](../../packages/reposcan/src/project-files.ts)和[嵌套仓库发现](../../packages/reposcan/src/scan.ts)共用 [Blood 扫描逻辑](../../native/core/reposcan.blood)，按层排序、决定下探和收录并统计扫描上限。工作区跳过符号链接，普通项目列表按目标类型处理链接。文件正文搜索与读写权限检查不变。见[扫描测试](../../packages/reposcan/test/native-scan.test.ts)。
 
@@ -58,6 +58,8 @@
 [文件契约](../../packages/client-contracts/src/task-workspace.ts)在二进制结果里可选地携带图片，不给编辑凭证。旧主机、旧远端程序或图片未通过检查时沿用原有的文件预览。客户端只保留当前打开的图片，切换文件或任务时丢弃过期的读取结果。
 
 用 `pnpm exec vitest run apps/remote/test/workspace-image.test.ts apps/host/test/workspace-edit.test.ts apps/host/test/ssh-remote.test.ts packages/client-contracts/test/task-workspace.test.ts` 检查格式、权限和传输。上面的点击测试覆盖预览、放大和切换任务。
+
+[图片解析](../../native/core/image.blood) 校验完整容器、尺寸、PNG 分块 CRC 与解压预算。PNG 只把文件前缀与分块头复制进 Wasm。宿主按 Blood 指定的范围在原始缓冲区上计算 CRC，把通过校验的 IDAT 交给流式解压器，返回原文件的 Base64。[附件与头像](../../apps/host/src/media-header.ts) 只检查媒体签名，沿用各自的上传规则。见[容器测试](../../apps/remote/test/workspace-image.test.ts)及[签名测试](../../apps/host/test/media-header.test.ts)。
 
 ## 从输入框查看改动和创建 PR
 
@@ -135,6 +137,12 @@
 验证用 `pnpm exec vitest run packages/reposcan/test/hosted-review.test.ts packages/reposcan/test/hosted-review-details.test.ts packages/reposcan/test/workspace-shared.test.ts apps/host/test/task-workspace-fast.test.ts apps/host/test/ssh-agents-worktrees.test.ts` 和 `pnpm --filter @yuki/client test test/task-workspace.test.tsx test/workspace-checks.test.tsx test/workspace-review-draft.test.tsx`。
 
 共同祖先不止一个时（两个分支各自合入过对方较早的提交）不比较，页面写「共同祖先不止一个 · 无法确认是否合入」：没有唯一的比较起点，随便挑一个会得出错的结论。契约里这是 `state: "error"` 加 `cause: "crossed"`，不是新的状态值：客户端遇到不认识的状态会整块画不出来，旧客户端照旧显示「无法比较分支」。git 或机器出错时也写「无法比较分支」，原因记在主机日志里。
+
+### 检出机器上的 Git 状态与差异
+
+[Blood](../../native/core/git.blood) 解析 Git 的 NUL 分隔记录。工作区按旧路径取删除行数、按新路径取增加行数。分支比较按顺序对齐 raw 和 numstat，改名占用两个路径字段。二进制文件保留 -1，汇总不加负数。[宿主](../../packages/reposcan/src/workspace-status.ts) 检查路径和文件类型并分块读取，Blood 检查前 8192 字节的 NUL，计数到 2000 行或 4 MiB，超出才标记不完整。见[边界测试](../../packages/reposcan/test/native-git.test.ts)和[真实仓库测试](../../packages/reposcan/test/workspace-summary.test.ts)。
+
+[差异解析](../../native/core/diff.blood) 用同一套规则读取工作区和 PR 的统一差异。PR 接口可省略 Git 文件头，文件身份仍取平台字段。Blood 按截取后的 UTF-16 正文计算 JSON 转义和 UTF-8 字节数，宿主按实际编码补上结构与分隔符成本。超过 1792 KiB 单文件预算时只保留完整行并重算增删数。工作区批量从首项开始扣除转义后的键、值和分隔符，PR 另用其契约上限。见[特殊路径与预算测试](../../packages/reposcan/test/native-diff.test.ts)及[远端帧测试](../../apps/remote/test/workspace-ops.test.ts)。
 
 ## 读不出来的时候
 

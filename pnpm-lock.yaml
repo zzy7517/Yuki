@@ -641,6 +641,9 @@ importers:
       '@yuki/client-contracts':
         specifier: '*'
         version: link:../client-contracts
+      '@yuki/native':
+        specifier: '*'
+        version: link:../native
       '@yuki/reposcan':
         specifier: '*'
         version: link:../reposcan

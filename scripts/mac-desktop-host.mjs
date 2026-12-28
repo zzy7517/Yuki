@@ -314,7 +314,9 @@ export function checkHostEntry(node, runtime, home) {
 /** Missing both optional PTY packages would pass the symmetry check. */
 export function assertBloodRuntime(runtime) {
   const modules = join(runtime, "node_modules");
-  accessSync(join(modules, "@yuki/native/src/core.gen.mjs"), constants.R_OK);
+  for (const file of ["core.gen.mjs", "frame.gen.mjs"]) {
+    accessSync(join(modules, "@yuki/native/src", file), constants.R_OK);
+  }
   const packages = resolve(modules, ".pnpm");
   for (const arch of ["arm64", "x64"]) {
     const name = `node-pty-darwin-${arch}`;

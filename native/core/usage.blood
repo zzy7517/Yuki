@@ -1,0 +1,90 @@
+namespace yuki
+
+priv fn nonnegative(n: f64) -> f64 { if n < 0.0 { 0.0 } else { n } }
+
+// A context tier applies to the entire request, strictly above its boundary.
+// Input, cache reads and cache writes all consume prompt context.
+@export("yuki_tier")
+pub fn tier(above: [f64], input: f64, read: f64, write: f64) -> u32 {
+    let prompt = nonnegative(input) + nonnegative(read) + nonnegative(write)
+    let selected: u32 = 0
+    for i in 0..above.len() {
+        if prompt > above[i] { selected = i.to_u32()+1 }
+    }
+    selected
+}
+
+// All rates are USD per million. Reasoning is part of output. One-hour
+// writes are a subset of writes. A positive provider amount wins even
+// when the model has no catalog entry.
+@export("yuki_price")
+pub fn price(mut out: [f64], raw_in: f64, raw_out: f64, raw_read: f64,
+             raw_write: f64, raw_hour: f64, rate_in: f64, rate_out: f64,
+             rate_read: f64, rate_write: f64, rate_hour: f64,
+             reported: f64, known: u32) {
+    let input = nonnegative(raw_in)
+    let output = nonnegative(raw_out)
+    let read = nonnegative(raw_read)
+    let write = nonnegative(raw_write)
+    let hour = if raw_hour > write { write } else { nonnegative(raw_hour) }
+    let short = write-hour
+    let hourly = if rate_hour > 0.0 { rate_hour } else { rate_write }
+    let quoted = input*rate_in + output*rate_out + read*rate_read +
+                 short*rate_write + hour*hourly
+    let premium = short*nonnegative(rate_write-rate_in) + hour*nonnegative(hourly-rate_in)
+    let saved = read*nonnegative(rate_in-rate_read)-premium
+    out[0] = if reported > 0.0 { reported } else if known != 0 { quoted/1000000.0 } else { 0.0 }
+    out[1] = if known == 0 || (read == 0.0 && write == 0.0) { 0.0 } else { saved/1000000.0 }
+    out[2] = if known != 0 || reported > 0.0 { 1.0 } else { 0.0 }
+}
+
+// One accumulator per session, task, agent, model or time bucket. The flags
+// distinguish missing counters from actual zeros without sentinel numbers.
+@export("yuki_usage")
+pub fn usage(mut totals: [f64], input: f64, output: f64, read: f64, write: f64,
+             hour: f64, reasoning: f64, total: f64, cost: f64, provider: f64,
+             savings: f64, estimated: u32, child: u32, failed: u32,
+             has_reasoning: u32, priced: u32, cache: u32) {
+    totals[0] += 1.0
+    if failed != 0 { totals[1] += 1.0 }
+    totals[2] += input
+    totals[3] += output
+    totals[4] += read
+    totals[5] += write
+    totals[6] += nonnegative(hour)
+    if has_reasoning != 0 {
+        totals[7] += reasoning
+        totals[17] = 1.0
+    }
+    totals[8] += total
+    if priced != 0 {
+        totals[9] += cost
+        totals[10] += provider
+        totals[16] += savings
+    } else {
+        totals[11] += 1.0
+        totals[12] += total
+    }
+    if cache != 0 {
+        totals[13] += 1.0
+        totals[14] += input+read+write
+        totals[15] += read
+    }
+    if estimated != 0 { totals[18] += 1.0 }
+    if child != 0 {
+        totals[19] += 1.0
+        totals[20] += total
+        if priced != 0 { totals[21] += cost } else { totals[22] += 1.0 }
+    }
+}
+
+test "price tiers, cache premiums and provider override" {
+    let above: Vec<f64> = [100.0, 200.0]
+    assert tier(above, 10.0,80.0,10.0) == 0
+    assert tier(above, 10.0,80.0,11.0) == 1
+    let out: Vec<f64> = [0.0,0.0,0.0]
+    price(mut out.slice_mut(0,3), 5.0, 2.0, 9.0, 2.0, 3.0, 4.0, 5.0, 1.0, 6.0, 8.0, 0.0, 1)
+    assert out[0] == 55.0/1000000.0 && out[1] == 19.0/1000000.0
+    price(mut out.slice_mut(0,3), 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0)
+    assert out[0] == 0.25 && out[1] == 0.0 && out[2] == 1.0
+}

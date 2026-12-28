@@ -3,13 +3,26 @@ name: Blood platform tests
 on:
   pull_request:
     paths:
+      - ".gitattributes"
       - ".github/workflows/blood.yml"
-      - "native/core/**"
+      - "native/**/*.blood"
+      - "scripts/native.mjs"
+      - "packages/client-contracts/test/task-workspace.test.ts"
       - "packages/native/**"
       - "packages/mcp-bridge/**"
       - "packages/reposcan/src/**"
+      - "packages/reposcan/test/native-*.test.ts"
+      - "packages/reposcan/test/workspace-search.test.ts"
+      - "packages/client-contracts/src/workspace-search.ts"
+      - "packages/remote-protocol/**"
+      - "apps/host/src/local-daemon/local-mcp-shim.mjs"
+      - "apps/host/src/media-header.ts"
+      - "apps/host/src/usage/**"
+      - "apps/host/test/native-*.test.ts"
+      - "apps/host/test/media-header.test.ts"
+      - "apps/remote/test/protocol.test.ts"
+      - "apps/remote/test/workspace-image.test.ts"
       - "apps/host/src/terminal/**"
-      - "apps/host/test/native-pty.test.ts"
       - "apps/remote/src/monitor/**"
       - "apps/remote/test/native-sysmon.test.ts"
 
@@ -39,8 +52,17 @@ jobs:
           package-manager-cache: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - name: Exercise Wasm, platform PTY and process counters
+      - name: Exercise all ten Blood modules and platform bindings
         run: >-
           pnpm exec vitest run packages/native/test packages/mcp-bridge/test
           packages/reposcan/test/native-scan.test.ts apps/host/test/native-pty.test.ts
           apps/remote/test/native-sysmon.test.ts apps/remote/test/monitor.test.ts
+          packages/reposcan/test/native-git.test.ts
+          packages/reposcan/test/native-diff.test.ts
+          packages/reposcan/test/workspace-search.test.ts
+          packages/client-contracts/test/task-workspace.test.ts
+          packages/remote-protocol/test/frames.test.ts
+          apps/remote/test/protocol.test.ts
+          apps/remote/test/workspace-image.test.ts
+          apps/host/test/native-usage.test.ts
+          apps/host/test/media-header.test.ts

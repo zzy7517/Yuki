@@ -117,7 +117,9 @@ describe("the relay", { timeout: 60_000 }, () => {
     const daemon = await fakeDaemon();
     const run = await relay(join(daemon.socketPath, "..", ".."));
     await until(() => run.out().length >= SENTINEL.length, "the sentinel");
-    expect(run.out().subarray(0, SENTINEL.length).toString()).toBe(SENTINEL);
+    // Pin the bytes the host receives even if the bundler builds the
+    // sentinel from separate strings and the protocol version at runtime.
+    expect(run.out()).toEqual(Buffer.from("YUKI-REMOTE v1 READY\n"));
     // First through: the relay's hello, as a handshake frame.
     await until(() => daemon.frames.length >= 1, "the relay's hello");
     const hello = parseJson(expectPresent(daemon.frames[0]).payload);
@@ -239,11 +241,10 @@ describe("the relay", { timeout: 60_000 }, () => {
 
   it("is small: a few kilobytes, and nothing of oar in it", async () => {
     const bundle = await built();
-    const text = readFileSync(bundle.relay, "utf8");
-    expect(text.length).toBeLessThan(16 * 1024);
-    expect(text).toContain("YUKI-REMOTE v1 READY");
-    expect(text).not.toContain("botiverse");
-    expect(bundle.meta.relay.bytes).toBe(text.length);
+    const bytes = readFileSync(bundle.relay);
+    expect(bytes.length).toBeLessThan(16 * 1024);
+    expect(bytes.toString()).not.toContain("botiverse");
+    expect(bundle.meta.relay.bytes).toBe(bytes.length);
     const program = readFileSync(bundle.program, "utf8");
     // The program names what it bundles, and prints the notices on request.
     expect(program).toContain("@botiverse/oar");

@@ -8,11 +8,12 @@
 import { createBoundedLineReader } from "@yuki/mcp-bridge/line-reader";
 import { createConnection } from "node:net";
 
-const HEADER = 13;
-const FRAME_REGULAR = 1;
-const FRAME_HANDSHAKE = 2;
-const MAX_FRAME = 4 * 1024 * 1024;
-const MAX_RETAINED = MAX_FRAME + HEADER + 1024 * 1024;
+import {
+  encodeFrame,
+  FrameDecoder,
+  FrameType,
+  MAX_FRAME,
+} from "@yuki/remote-protocol/frames";
 
 function option(name) {
   const at = process.argv.indexOf(name);
@@ -28,19 +29,8 @@ if (!bridgeId || !socketPath) {
   process.exit(2);
 }
 
-function encodeJson(message, id) {
-  const payload = Buffer.from(JSON.stringify(message), "utf8");
-  const frame = Buffer.allocUnsafe(HEADER + payload.length);
-  frame.writeUInt8(FRAME_REGULAR, 0);
-  frame.writeUInt32BE(id >>> 0, 1);
-  frame.writeUInt32BE(0, 5);
-  frame.writeUInt32BE(payload.length, 9);
-  payload.copy(frame, HEADER);
-  return frame;
-}
-
 let frameId = 0;
-let buffer = Buffer.alloc(0);
+const decoder = new FrameDecoder();
 let ended = false;
 
 function finish(code) {
@@ -62,14 +52,21 @@ socket.on("error", (error) => {
 
 const send = (method, params) => {
   frameId += 1;
-  const frame = encodeJson({ jsonrpc: "2.0", method, params }, frameId);
-  if (frame.length > HEADER + MAX_FRAME) {
-    socket.destroy();
-    finish(1);
+  if (ended) {
     return;
   }
-  if (!ended) {
-    socket.write(frame);
+  try {
+    socket.write(
+      encodeFrame(
+        FrameType.Regular,
+        frameId,
+        0,
+        JSON.stringify({ jsonrpc: "2.0", method, params }),
+      ),
+    );
+  } catch {
+    socket.destroy();
+    finish(1);
   }
 };
 
@@ -80,25 +77,9 @@ socket.once("connect", () => {
   process.stdin.resume();
 });
 
-socket.on("data", (chunk) => {
-  buffer = Buffer.concat([buffer, chunk]);
-  if (buffer.length > MAX_RETAINED) {
-    finish(1);
-    return;
-  }
-  while (buffer.length >= HEADER) {
-    const type = buffer.readUInt8(0);
-    const length = buffer.readUInt32BE(9);
-    if (length > MAX_FRAME) {
-      finish(1);
-      return;
-    }
-    if (buffer.length < HEADER + length) {
-      break;
-    }
-    const payload = buffer.subarray(HEADER, HEADER + length);
-    buffer = buffer.subarray(HEADER + length);
-    if (type !== FRAME_REGULAR && type !== FRAME_HANDSHAKE) {
+function deliver(frames) {
+  for (const { type, payload } of frames) {
+    if (type !== FrameType.Regular && type !== FrameType.Handshake) {
       continue;
     }
     let message;
@@ -107,7 +88,11 @@ socket.on("data", (chunk) => {
     } catch {
       continue;
     }
-    if (!("method" in message)) {
+    if (
+      message === null ||
+      typeof message !== "object" ||
+      !("method" in message)
+    ) {
       continue;
     }
     const params = message.params ?? {};
@@ -122,6 +107,21 @@ socket.on("data", (chunk) => {
       finish(1);
     }
     // `mcp.hostLost`: stay alive so the CLI keeps its MCP server across host restarts.
+  }
+}
+
+socket.on("data", (chunk) => {
+  try {
+    deliver(decoder.feed(chunk));
+    while (decoder.hasPending) {
+      if (ended) {
+        break;
+      }
+      deliver(decoder.flush());
+    }
+  } catch {
+    socket.destroy();
+    finish(1);
   }
 });
 

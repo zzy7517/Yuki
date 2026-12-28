@@ -1,3 +1,4 @@
+import { diffRemaining } from "@yuki/native";
 import {
   PULL_REQUEST_DIFF_LIMITS,
   type WorkspaceDiffView,
@@ -137,7 +138,7 @@ export async function workspacePullRequestDiff(
   const { headSha, baseSha, count } = before;
   const diffs: WorkspaceDiffView[] = [];
   const seen = new Set<string>();
-  let bytes = 0;
+  let remaining: number = maxBytes;
   let truncated = false;
   const path = `/${lab ? "diffs" : "files"}?per_page=${PAGE_SIZE}`;
   for (let page = 1; page <= CHANGES_MAX / PAGE_SIZE; page++) {
@@ -151,8 +152,8 @@ export async function workspacePullRequestDiff(
         truncated = true;
         continue;
       }
-      bytes += Buffer.byteLength(JSON.stringify(view)) + 1;
-      if (bytes > maxBytes) {
+      remaining = diffRemaining(remaining, view);
+      if (remaining < 0) {
         truncated = true;
         break;
       }
@@ -162,7 +163,7 @@ export async function workspacePullRequestDiff(
     }
     if (
       files.length < PAGE_SIZE ||
-      bytes > maxBytes ||
+      remaining < 0 ||
       (count !== undefined && page * PAGE_SIZE >= count) ||
       Date.now() >= deadline - 2000
     ) {
@@ -182,7 +183,7 @@ export async function workspacePullRequestDiff(
   }
   truncated ||= count !== diffs.length;
   if (diffs.length === 0 && truncated) {
-    return { error: bytes > maxBytes ? "too_large" : "unavailable" };
+    return { error: remaining < 0 ? "too_large" : "unavailable" };
   }
   return { url, headSha, baseSha, diffs, truncated };
 }
