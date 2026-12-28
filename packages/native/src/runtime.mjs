@@ -4,17 +4,22 @@ import { factory } from "./wasm.mjs";
 const instantiate = factory(core);
 const shared = instantiate();
 
-// A large scan must not pin its peak linear memory for the process lifetime.
-// No view may outlive this call: an allocation can grow memory and detach it.
+function allocate(api, length) {
+  const ptr = api.blood_alloc(length, 16) >>> 0;
+  if (!ptr) {
+    throw new RangeError("Blood allocation failed");
+  }
+  return ptr;
+}
+
+// Each call owns its allocation, even when a callback re-enters the runtime.
+// Large inputs get a disposable instance so they don't pin peak memory.
 function withBuffer(length, use) {
   if (length > 2 ** 31 - 1) {
     throw new RangeError("Blood buffer too large");
   }
   const api = length > 1024 * 1024 ? instantiate() : shared;
-  const ptr = api.blood_alloc(length, 16) >>> 0;
-  if (!ptr) {
-    throw new RangeError("Blood allocation failed");
-  }
+  const ptr = allocate(api, length);
   try {
     return use(api, ptr);
   } finally {
@@ -22,60 +27,98 @@ function withBuffer(length, use) {
   }
 }
 
-// Follow Blood's offsets for each callback result. Reload views if a
-// nested allocation grew the same Wasm memory during the callback.
-const reply = { skip: 2, accept: 3, stop: 4 };
+// Scanners keep their state and output before the UTF-16 input. Write
+// the optional second string in place to avoid concatenating search inputs.
+function withText(prefix, text, suffix, use) {
+  const size = 2 * (text.length + suffix.length);
+  return withBuffer(Math.max(1, prefix + size), (api, ptr) => {
+    const data = Buffer.from(api.memory.buffer, ptr + prefix, size);
+    data.write(text, "utf16le");
+    if (suffix) {
+      data.write(suffix, text.length * 2, "utf16le");
+    }
+    return use(api, ptr, data);
+  });
+}
+
+function withChunk(prefix, chunk, use) {
+  return withBuffer(prefix + chunk.length, (api, ptr) => {
+    new Uint8Array(api.memory.buffer, ptr + prefix, chunk.length).set(chunk);
+    return use(api, ptr, ptr + prefix);
+  });
+}
+
+// Wasm growth preserves addresses but detaches existing JS views. Refresh
+// after callbacks and between uses of the fixed, synchronous scratch space.
+function liveView(create) {
+  let view = create();
+  return () => {
+    if (!view.byteLength) {
+      view = create();
+    }
+    return view;
+  };
+}
+
+function scratch(Type, length) {
+  const ptr = allocate(shared, length * Type.BYTES_PER_ELEMENT);
+  return liveView(() => new Type(shared.memory.buffer, ptr, length));
+}
+
+const batchSize = 128;
+
+function replyOffset(action) {
+  if (action === "skip") {
+    return 2;
+  }
+  return action === "accept" ? 3 : 4;
+}
+
 export function searchLines(lines, query, symbols, visit) {
   const text = lines.join("\n");
-  const words = 3 + 128 * 5;
-  const size = words * 4 + 2 * (query.length + text.length);
-  withBuffer(size, (api, ptr) => {
-    const needle = ptr + words * 4;
+  const words = 3 + batchSize * 5;
+  withText(words * 4, query, text, (api, ptr, data) => {
+    const needle = data.byteOffset;
     const start = needle + 2 * query.length;
-    const data = Buffer.from(api.memory.buffer, needle, size - words * 4);
-    data.write(query, 0, query.length * 2, "utf16le");
-    data.write(text, query.length * 2, text.length * 2, "utf16le");
-    new Uint32Array(api.memory.buffer, ptr, 3).fill(0);
+    const args = [start, text.length, needle, query.length, Number(symbols)];
+    const current = liveView(
+      () => new Uint32Array(api.memory.buffer, ptr, words),
+    );
+    current().fill(0, 0, 3);
     let next = 1;
-    while (next) {
-      const n = api.yuki_search(
-        start,
-        text.length,
-        needle,
-        query.length,
-        Number(symbols),
-        next,
-        ptr,
-        words,
-      );
-      if (!n) {
-        return;
-      }
-      let batch = new Uint32Array(api.memory.buffer, ptr, n);
+    while (next && api.yuki_search(...args, next, ptr, words)) {
+      let batch = current();
       next = 3;
       while (next >= 3) {
         const action = visit(batch[next], batch[next + 1]);
-        if (!batch.byteLength) {
-          batch = new Uint32Array(api.memory.buffer, ptr, n);
-        }
-        next = batch[next + reply[action]];
+        batch = current();
+        // Blood supplies the destination for each callback result.
+        next = batch[next + replyOffset(action)];
       }
     }
   });
 }
 
-// Synchronous, non-allocating exports share a numeric work area. Each
-// bucket keeps its independent snapshot on the JS side between calls.
-const usagePtr = shared.blood_alloc(23 * 8 + 32, 16) >>> 0;
-if (!usagePtr) {
-  throw new RangeError("Blood allocation failed");
+// Each fixed slot is longer than every known tag. A truncated string
+// therefore cannot match a recognized prefix in Blood.
+function tagSlot() {
+  const ptr = allocate(shared, 16);
+  let previous = null;
+  const slot = liveView(() => Buffer.from(shared.memory.buffer, ptr, 16));
+  return {
+    ptr,
+    write(value) {
+      if (previous !== value) {
+        slot().write(value, "utf16le");
+        previous = value;
+      }
+      return Math.min(value.length, 8);
+    },
+  };
 }
-// The ledger sends the same tags to several buckets per request. Reuse
-// the two fixed UTF-16 slots until the tags change. Each slot is longer
-// than any recognized tag, so a longer value cannot match by prefix.
-const tags = usagePtr + 23 * 8;
-let lastSource = null;
-let lastStatus = null;
+const usageValues = scratch(Float64Array, 23);
+const sourceTag = tagSlot();
+const statusTag = tagSlot();
 
 export function usageTier(tiers, input, read, write) {
   tiers ??= [];
@@ -89,8 +132,9 @@ export function usageTier(tiers, input, read, write) {
 }
 
 export function quoteUsage(tokens, rates, reported) {
+  const out = usageValues();
   shared.yuki_price(
-    usagePtr,
+    out.byteOffset,
     3,
     tokens.input,
     tokens.output,
@@ -105,23 +149,15 @@ export function quoteUsage(tokens, rates, reported) {
     typeof reported === "number" ? reported : 0,
     Number(rates !== undefined),
   );
-  const out = new Float64Array(shared.memory.buffer, usagePtr, 3);
   return { cost: out[0], cacheSavings: out[1], priceKnown: out[2] === 1 };
 }
 
 export function addUsage(totals, row, priced) {
-  const view = new Float64Array(shared.memory.buffer, usagePtr, 23);
+  const view = usageValues();
   view.set(totals);
-  if (row.source !== lastSource || row.status !== lastStatus) {
-    const data = Buffer.from(shared.memory.buffer, tags, 32);
-    data.write(row.source, 0, 16, "utf16le");
-    data.write(row.status, 16, 16, "utf16le");
-    lastSource = row.source;
-    lastStatus = row.status;
-  }
   shared.yuki_usage(
-    usagePtr,
-    23,
+    view.byteOffset,
+    view.length,
     row.input,
     row.output,
     row.cacheRead,
@@ -132,11 +168,11 @@ export function addUsage(totals, row, priced) {
     priced.cost,
     priced.providerCost,
     priced.cacheSavings,
-    tags,
-    Math.min(row.source.length, 8),
+    sourceTag.ptr,
+    sourceTag.write(row.source),
     row.parent?.length ?? 0,
-    tags + 16,
-    Math.min(row.status.length, 8),
+    statusTag.ptr,
+    statusTag.write(row.status),
     Number(row.reasoning !== null),
     Number(priced.priceKnown),
     Number(row.cacheReported),
@@ -159,22 +195,17 @@ export function cpuCores(busy, total, logical) {
   return cores < 0 ? null : cores;
 }
 
-// Keep state in the caller between asynchronous operations. The fixed-width
-// arrays cross the boundary by value. Neither a live pointer nor a finalizer
-// is needed while a directory read or terminal event is pending.
-// These exports neither allocate nor call back into the host.
-const scratch = shared.blood_alloc(20, 16) >>> 0;
-if (!scratch) {
-  throw new RangeError("Blood allocation failed");
-}
+const transitionState = scratch(Uint32Array, 5);
 function transition(state, fn, ...args) {
-  if (state.byteLength > 20) {
+  const view = transitionState();
+  if (state.byteLength > view.byteLength) {
     throw new RangeError("Invalid state size");
   }
-  const view = new Uint32Array(shared.memory.buffer, scratch, state.length);
   view.set(state);
-  const code = fn(scratch, state.length, ...args);
-  state.set(view);
+  const code = fn(view.byteOffset, state.length, ...args);
+  for (let i = 0; i < state.length; i++) {
+    state[i] = view[i];
+  }
   return code;
 }
 export function pressure(used, psi) {
@@ -191,33 +222,24 @@ export function cell(value, low, high) {
 }
 
 export function readLines(chunk, state, limit, consume) {
-  const words = 128 * 6;
-  const offset = 16 + words * 4;
-  withBuffer(chunk.length + offset, (api, ptr) => {
+  const words = batchSize * 6;
+  withChunk(16 + words * 4, chunk, (api, ptr, start) => {
     new Uint32Array(api.memory.buffer, ptr, 4).set(state);
-    new Uint8Array(api.memory.buffer, ptr + offset, chunk.length).set(chunk);
+    const args = [start, chunk.length, ptr, 4, limit];
+    const output = ptr + 16;
+    const current = liveView(
+      () => new Uint32Array(api.memory.buffer, output, words),
+    );
     for (let first = 1; ; first = 0) {
-      const n = api.yuki_lines(
-        ptr + offset,
-        chunk.length,
-        ptr,
-        4,
-        limit,
-        first,
-        ptr + 16,
-        words,
-      );
-      const batch = new Uint32Array(api.memory.buffer, ptr + 16, n).slice();
+      const n = api.yuki_lines(...args, first, output, words);
       for (let i = 0; i < n; i += 6) {
+        const batch = current();
         for (let j = 0; j < 4; j++) {
           state[j] = batch[i + j];
         }
-        const start = batch[i + 4];
-        consume(
-          chunk.subarray(start, start + state[3]),
-          batch[i + 5] - 1,
-          state[2],
-        );
+        const at = batch[i + 4];
+        const bytes = chunk.subarray(at, at + state[3]);
+        consume(bytes, batch[i + 5] - 1, state[2]);
       }
       if (n < words) {
         return;
@@ -231,37 +253,25 @@ export function pathOrder(names, fold = false) {
     ? [...names, ...names.map((name) => name.toLowerCase())]
     : names;
   const count = names.length;
-  const units = keys.reduce((size, key) => size + key.length, 0);
-  const byteLength = 4 * (keys.length + 1 + count) + units * 2;
-  return withBuffer(byteLength, (api, ptr) => {
+  const prefix = 4 * (keys.length + 1 + count);
+  return withText(prefix, keys.join(""), "", (api, ptr, data) => {
     const result = ptr + 4 * (keys.length + 1);
-    const text = result + 4 * count;
     const offsets = new Uint32Array(api.memory.buffer, ptr, keys.length + 1);
-    Buffer.from(api.memory.buffer, text, units * 2).write(
-      keys.join(""),
-      "utf16le",
-    );
     let at = 0;
     for (const [i, key] of keys.entries()) {
       offsets[i] = at;
       at += key.length;
     }
     offsets[keys.length] = at;
-    api.yuki_order(text, units, ptr, offsets.length, result, count);
+    api.yuki_order(data.byteOffset, at, ptr, offsets.length, result, count);
     return new Uint32Array(api.memory.buffer, result, count).slice();
   });
 }
 
 export function eventPayloads(raw) {
-  const words = 1 + 128 * 2;
-  return withBuffer(raw.length * 2 + words * 4, (api, ptr) => {
+  const words = 1 + batchSize * 2;
+  return withText(words * 4, raw.toWellFormed(), "", (api, ptr, data) => {
     const spans = new Uint32Array(api.memory.buffer, ptr, words);
-    const data = Buffer.from(
-      api.memory.buffer,
-      ptr + words * 4,
-      raw.length * 2,
-    );
-    data.write(raw.toWellFormed(), "utf16le");
     spans[0] = 0;
     const payloads = [];
     for (;;) {
@@ -276,32 +286,34 @@ export function eventPayloads(raw) {
   });
 }
 
-// Git and diff return offsets into UTF-16 strings. The aligned prefix holds
-// parser cursors, spans and space for Git counts or a batch of diff records.
-// The scanners do not allocate or grow memory.
-function scanText(text, use, path = "", size = 2) {
-  const offset = 64 + size * 8;
-  return withBuffer(offset + (text.length + path.length) * 2, (api, ptr) => {
-    const state = new Uint32Array(api.memory.buffer, ptr, 16);
-    const values = new Float64Array(api.memory.buffer, ptr + 64, size);
-    const input = Buffer.from(
-      api.memory.buffer,
-      ptr + offset,
-      (text.length + path.length) * 2,
-    );
-    input.write(text, "utf16le");
-    if (path.length > 0) {
-      input.write(path, text.length * 2, "utf16le");
-    }
-    state.fill(0);
-    return use(api, state, values, input, [
-      ptr + offset,
-      text.length,
-      ptr,
-      16,
-      ptr + 64,
-      size,
-    ]);
+// Git and diff share a 16-word cursor followed by 128 fixed-width rows.
+// Only the decoded path spans are written back into the input.
+function scanText(text, path, width, use) {
+  const size = width * batchSize;
+  return withText(64 + size * 8, text, path, (api, ptr, input) => {
+    const state = new Uint32Array(api.memory.buffer, ptr, 16).fill(0);
+    const rows = new Float64Array(api.memory.buffer, ptr + 64, size);
+    const each = (read, extra, visit) => {
+      const args = [
+        input.byteOffset,
+        text.length,
+        ptr,
+        16,
+        ptr + 64,
+        size,
+        ...extra,
+      ];
+      for (;;) {
+        const n = read(...args);
+        for (let i = 0; i < n; i += width) {
+          visit(rows, i);
+        }
+        if (n < size) {
+          return;
+        }
+      }
+    };
+    return use(api, state, each, input);
   });
 }
 
@@ -323,50 +335,34 @@ function gitCounts(rows, i) {
 // The four public return shapes share one batch layout. Map keys and
 // object properties reference the original string, including embedded LF.
 function gitRecords(text, mode) {
-  return scanText(
-    text,
-    (api, r, rows, _input, args) => {
-      const entries = [];
-      const byPath = new Map();
-      for (;;) {
-        const n = api.yuki_git(...args, mode);
-        for (let i = 0; i < n; i += 9) {
-          const path = text.slice(rows[i + 2], rows[i + 3]);
-          if (mode === 1) {
-            byPath.set(path, gitCounts(rows, i));
-            continue;
-          }
-          const from = rows[i + 4]
-            ? text.slice(rows[i + 4], rows[i + 5])
-            : null;
-          const change = kinds[rows[i + 6]];
-          const staged = Boolean(rows[i + 7]);
-          if (mode === 2) {
-            byPath.set(path, { change, from });
-          } else if (mode === 3) {
-            entries.push({ path, from, change, staged, ...gitCounts(rows, i) });
-          } else {
-            entries.push({
-              path,
-              from,
-              change,
-              staged,
-              ...(rows[i + 8] ? { unstaged: true } : {}),
-            });
-          }
-        }
-        if (n < rows.length) {
-          break;
-        }
+  return scanText(text, "", 9, (api, r, each) => {
+    const entries = [];
+    const byPath = new Map();
+    each(api.yuki_git, [mode], (rows, i) => {
+      const path = text.slice(rows[i + 2], rows[i + 3]);
+      if (mode === 1) {
+        byPath.set(path, gitCounts(rows, i));
+        return;
       }
-      if (mode === 0) {
-        return { branch: r[10] ? text.slice(r[10], r[11]) : null, entries };
+      const from = rows[i + 4] ? text.slice(rows[i + 4], rows[i + 5]) : null;
+      const change = kinds[rows[i + 6]];
+      if (mode === 2) {
+        byPath.set(path, { change, from });
+        return;
       }
-      return mode === 3 ? entries : byPath;
-    },
-    "",
-    128 * 9,
-  );
+      const entry = { path, from, change, staged: Boolean(rows[i + 7]) };
+      if (mode === 3) {
+        Object.assign(entry, gitCounts(rows, i));
+      } else if (rows[i + 8]) {
+        entry.unstaged = true;
+      }
+      entries.push(entry);
+    });
+    if (mode === 0) {
+      return { branch: r[10] ? text.slice(r[10], r[11]) : null, entries };
+    }
+    return mode === 3 ? entries : byPath;
+  });
 }
 
 export function gitStatus(text) {
@@ -398,26 +394,26 @@ export function gitTotals(changes) {
 }
 
 export function gitFileLines(chunk, state, size, cap, limit) {
-  return withBuffer(chunk.length + 20, (api, ptr) => {
+  return withChunk(20, chunk, (api, ptr, start) => {
     const view = new Uint32Array(api.memory.buffer, ptr, 3);
     view.set(state);
-    new Uint8Array(api.memory.buffer, ptr + 20, chunk.length).set(chunk);
+    const end = ptr + view.byteLength;
     const action = api.yuki_file_lines(
-      ptr + 20,
+      start,
       chunk.length,
       ptr,
-      3,
+      view.length,
       size,
       cap,
       limit,
-      ptr + 12,
+      end,
       2,
     );
     state.set(view);
     if (!action) {
       return;
     }
-    const counts = new Int32Array(api.memory.buffer, ptr + 12, 2);
+    const counts = new Int32Array(api.memory.buffer, end, 2);
     return {
       plus: counts[0],
       minus: counts[1],
@@ -428,29 +424,15 @@ export function gitFileLines(chunk, state, size, cap, limit) {
 
 export function gitWorking(entries, tracked, probes, limit, measured) {
   const capacity = 256;
-  const width = measured ? 10 : 2;
-  return withBuffer(16 + capacity * width * 8, (api, ptr) => {
-    const state = new Uint32Array(api.memory.buffer, ptr, 4);
-    state.fill(0);
-    const rows = new Float64Array(
-      api.memory.buffer,
-      ptr + 16,
-      capacity * width,
-    );
+  const size = capacity * (measured ? 10 : 2);
+  return withBuffer(16 + size * 8, (api, ptr) => {
+    const state = new Uint32Array(api.memory.buffer, ptr, 4).fill(0);
+    const rows = new Float64Array(api.memory.buffer, ptr + 16, size);
+    const args = [entries.length, probes, limit, measured ? 1 : 0, capacity];
     const result = [];
     let words = 0;
     for (;;) {
-      const n = api.yuki_working(
-        ptr,
-        4,
-        ptr + 16,
-        words,
-        entries.length,
-        probes,
-        limit,
-        Number(measured !== undefined),
-        capacity,
-      );
+      const n = api.yuki_working(ptr, 4, ptr + 16, words, ...args);
       for (let i = 0; result.length < state[1]; i += measured ? 3 : 1) {
         const entry = entries[rows[i]];
         result.push(
@@ -460,13 +442,7 @@ export function gitWorking(entries, tracked, probes, limit, measured) {
         );
       }
       if (!n) {
-        return measured
-          ? {
-              changes: result,
-              complete: Boolean(state[2]),
-              truncated: Boolean(state[3]),
-            }
-          : result;
+        break;
       }
       words = 0;
       for (let i = state[0]; i < state[0] + n; i++) {
@@ -489,13 +465,17 @@ export function gitWorking(entries, tracked, probes, limit, measured) {
         rows[words++] = sample?.minus ?? 0;
       }
     }
+    const complete = Boolean(state[2]);
+    const truncated = Boolean(state[3]);
+    return measured ? { changes: result, complete, truncated } : result;
   });
 }
 
 export function diffSections(text) {
-  return scanText(text, (api, r, _values, input, args) => {
+  return withText(20, text, "", (api, ptr, input) => {
+    const r = new Uint32Array(api.memory.buffer, ptr, 5).fill(0);
     const sections = new Map();
-    while (api.yuki_section(...args)) {
+    while (api.yuki_section(input.byteOffset, text.length, ptr, r.length)) {
       sections.set(
         input.toString("utf16le", r[3] * 2, r[4] * 2),
         text.slice(r[1], r[2]),
@@ -513,59 +493,45 @@ const lineOverhead = lineKinds
   .map((kind) => encodedBytes({ kind, text: "" }));
 export function unifiedDiff(path, text, patch, chars, lines) {
   const items = [];
-  const result = scanText(
-    text,
-    (api, r, v, input, args) => {
-      r[1] = Number(patch);
-      r.set([chars, lines, ...lineOverhead], 11);
-      const hunks = [];
-      for (;;) {
-        const n = api.yuki_diff(
-          ...args,
-          input.byteOffset + text.length * 2,
-          path.length,
-        );
-        for (let i = 0; i < n; i += 8) {
-          const kind = v[i];
-          const part = text.slice(v[i + 1], v[i + 2]);
-          if (kind === 1) {
-            const hunk = {
-              oldStart: v[i + 4],
-              oldLines: v[i + 5],
-              newStart: v[i + 6],
-              newLines: v[i + 7],
-              heading: part,
-              lines: [],
-            };
-            hunks.push(hunk);
-            items.push(kind, encodedBytes(hunk));
-          } else {
-            hunks.at(-1).lines.push({ kind: lineKinds[kind], text: part });
-            items.push(kind, v[i + 3]);
-          }
-        }
-        if (n < v.length) {
-          break;
-        }
+  const result = scanText(text, path, 8, (api, r, each, input) => {
+    r[1] = Number(patch);
+    r.set([chars, lines, ...lineOverhead], 11);
+    const hunks = [];
+    const pathSpan = [input.byteOffset + text.length * 2, path.length];
+    each(api.yuki_diff, pathSpan, (v, i) => {
+      const kind = v[i];
+      const part = text.slice(v[i + 1], v[i + 2]);
+      if (kind === 1) {
+        const hunk = {
+          oldStart: v[i + 4],
+          oldLines: v[i + 5],
+          newStart: v[i + 6],
+          newLines: v[i + 7],
+          heading: part,
+          lines: [],
+        };
+        hunks.push(hunk);
+        items.push(kind, encodedBytes(hunk));
+      } else {
+        hunks.at(-1).lines.push({ kind: lineKinds[kind], text: part });
+        items.push(kind, v[i + 3]);
       }
-      if (!r[1]) {
-        return;
-      }
-      const counts = new Int32Array(api.memory.buffer, r.byteOffset + 7 * 4, 2);
-      return {
-        path,
-        from: r[9] ? input.toString("utf16le", r[9] * 2, r[10] * 2) : null,
-        change: kinds[r[4]],
-        binary: Boolean(r[3]),
-        truncated: Boolean(r[6]),
-        hunks,
-        plus: counts[0],
-        minus: counts[1],
-      };
-    },
-    path,
-    128 * 8,
-  );
+    });
+    if (!r[1]) {
+      return;
+    }
+    const counts = new Int32Array(api.memory.buffer, r.byteOffset + 7 * 4, 2);
+    return {
+      path,
+      from: r[9] ? input.toString("utf16le", r[9] * 2, r[10] * 2) : null,
+      change: kinds[r[4]],
+      binary: Boolean(r[3]),
+      truncated: Boolean(r[6]),
+      hunks,
+      plus: counts[0],
+      minus: counts[1],
+    };
+  });
   return result && fitDiff(result, items);
 }
 
@@ -597,19 +563,13 @@ function fitDiff(diff, items) {
   return withBuffer(8 + items.length * 4, (api, ptr) => {
     const pairs = new Uint32Array(api.memory.buffer, ptr + 8, items.length);
     pairs.set(items);
-    if (
-      api.yuki_fits(ptr + 8, items.length, encodedBytes({ ...diff, hunks: [] }))
-    ) {
+    const base = { ...diff, hunks: [] };
+    if (api.yuki_fits(ptr + 8, items.length, encodedBytes(base))) {
       return diff;
     }
-    const clipped = { ...diff, truncated: true, hunks: [], plus: 0, minus: 0 };
-    const n = api.yuki_clip(
-      ptr + 8,
-      items.length,
-      encodedBytes(clipped),
-      ptr,
-      2,
-    );
+    const clipped = { ...base, truncated: true, plus: 0, minus: 0 };
+    const bytes = encodedBytes(clipped);
+    const n = api.yuki_clip(ptr + 8, items.length, bytes, ptr, 2);
     for (let i = 0; i < n; i += 2) {
       const hunk = diff.hunks[pairs[i]];
       clipped.hunks.push({ ...hunk, lines: hunk.lines.slice(0, pairs[i + 1]) });
@@ -620,10 +580,7 @@ function fitDiff(diff, items) {
 }
 
 function mediaFormat(mime) {
-  return withBuffer(2 * mime.length + 2, (api, ptr) => {
-    Buffer.from(api.memory.buffer, ptr, mime.length * 2).write(mime, "utf16le");
-    return api.yuki_format(ptr, mime.length);
-  });
+  return withText(0, mime, "", (api, ptr) => api.yuki_format(ptr, mime.length));
 }
 
 export function validMediaHeader(bytes, contentType) {
@@ -639,33 +596,28 @@ export function rasterFrame(bytes, mime, crc32) {
   const words = 14;
   return withBuffer(words * 4 + 4096, (api, ptr) => {
     const header = ptr + words * 4;
-    let meta = new Uint32Array(api.memory.buffer, ptr, words);
-    meta.fill(0);
+    const current = liveView(
+      () => new Uint32Array(api.memory.buffer, ptr, words),
+    );
+    let meta = current().fill(0);
     meta[13] = 45;
     let data = null;
     let crc = 0;
+    const size = bytes.length;
     for (;;) {
       const window = Buffer.from(api.memory.buffer, header, meta[13]);
       const n = bytes.copy(window, 0, meta[5]);
-      const action = api.yuki_image(
-        header,
-        n,
-        ptr,
-        words,
-        format,
-        bytes.length,
-        crc,
-      );
+      const action = api.yuki_image(header, n, ptr, words, format, size, crc);
       if (!action) {
         return;
       }
       if (action === 1) {
-        const [width, height, size, min, max] = meta;
+        const [width, height, used, min, max] = meta;
         return data
           ? {
               width,
               height,
-              scanlines: { data: data.subarray(0, size), min, max },
+              scanlines: { data: data.subarray(0, used), min, max },
             }
           : { width, height };
       }
@@ -673,8 +625,7 @@ export function rasterFrame(bytes, mime, crc32) {
         const end = meta[9];
         meta[6] = bytes.readUInt32BE(end);
         crc = crc32(bytes.subarray(meta[8], end));
-        // The callback may have grown memory, detaching every old view.
-        meta = new Uint32Array(api.memory.buffer, ptr, words);
+        meta = current();
         if (action === 4) {
           data ??= Buffer.allocUnsafe(meta[12]);
           bytes.copy(data, meta[11], meta[10], end);
