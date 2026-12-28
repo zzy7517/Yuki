@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -85,6 +85,28 @@ it("excludes a reused parent and assigns a shared root only once", () => {
   expect(result.get("a")?.processCount).toBe(1);
   expect(result.get("b")?.processCount).toBe(0);
 });
+
+// A fresh Windows VM may need to start CIM services. Exercise that first
+// query separately, then run the unchanged five-second production probe.
+it.runIf(process.platform === "win32")(
+  "reads live counters on the first Windows CIM query",
+  async () => {
+    const snapshot = await readProcessTable("win32", {
+      runProbe: async (command, args) =>
+        execFileSync(command, args, {
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 12_000,
+          maxBuffer: 8 * 1024 * 1024,
+        }),
+    });
+    const own = snapshot.entries.find((row) => row.pid === process.pid);
+    expect(own?.parentPid).toBe(process.ppid);
+    expect(own?.startedAtMs).toBeGreaterThan(0);
+    expect(own?.cpuTimeMicros).toBeGreaterThanOrEqual(0);
+    expect(own?.memoryBytes).toBeGreaterThan(0);
+  },
+);
 
 it("reads the current process on the running system", async () => {
   const snapshot = await readProcessTable();
