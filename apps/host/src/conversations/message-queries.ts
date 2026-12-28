@@ -15,6 +15,8 @@ export const ENDED: ReadonlySet<MessageStatus> = new Set([
 ]);
 
 export const IN_FLIGHT_SQL = `(${IN_FLIGHT.map((status) => `'${status}'`).join(", ")})`;
+/** Only settled agent replies past the read cursor count in chat and task lists. */
+export const UNREAD_REPLY_SQL = `author = 'agent' AND status IN (${[...ENDED].map((status) => `'${status}'`).join(", ")})`;
 
 // Keep message.data predicates here. A worker report and its delivery to the
 // originating chat are different rows and use different identifiers.
@@ -29,6 +31,11 @@ export const LAST_RUN_REPLY_SQL = `FROM message
 
 export const HAS_JOINED_REPLIES_SQL =
   "json_extract(data, '$.joinedReplies') IS NOT NULL";
+/** Progress and steers folded into a task reply are part of that one reply. */
+export const UNREAD_TASK_REPLY_SQL = `${UNREAD_REPLY_SQL}
+  AND (root_message_id IS NOT id OR (
+    json_extract(data, '$.progressForReplyId') IS NULL AND NOT ${HAS_JOINED_REPLIES_SQL}
+  ))`;
 export const CONTEXT_CLEARED_SQL =
   "json_extract(data, '$.event') = 'context_cleared'";
 export const MENTION_WAKE_SQL = "json_extract(data, '$.wokeBy') = 'mention'";

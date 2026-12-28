@@ -1,6 +1,7 @@
 import { compareTaskPinned, type BoardTaskView } from "@yuki/client-contracts";
 import { computed } from "nsh";
 import { uiText } from "../i18n";
+import { follow } from "../services/host";
 import { type ChatFolder } from "./project-tree";
 import { foldProjects } from "./group-sort-preference";
 import { createWorkList } from "./work-list";
@@ -56,6 +57,13 @@ export function useChatWork(
     () => props.selectedTask,
     folders,
     projectTasks,
+  );
+  follow(() =>
+    work.available() &&
+    host.hasTarget("taskChats") &&
+    !host.missing("taskChats")
+      ? "taskChats"
+      : undefined,
   );
   const showProjectWork = (folder: ChatFolder): boolean =>
     props.layout === "desktop" &&

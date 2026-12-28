@@ -595,6 +595,9 @@ function ProjectTask(props: {
   const folded = (): boolean | undefined =>
     props.layout?.folded.has(props.task.id);
   const count = (): number => branch()?.children.length ?? 0;
+  const unread = computed(
+    () => host.section("taskChats", "unread")?.[props.task.id] ?? 0,
+  );
   const title = (): string => `#${props.task.number} ${props.task.title}`;
   const runtime = (): string | undefined =>
     taskExecutorRuntime(props.task, host.agentDisplay);
@@ -610,6 +613,7 @@ function ProjectTask(props: {
   };
   const hintText = (): string => {
     const above = parent();
+    const replies = unread();
     return [
       above &&
       (props.task.parentId === undefined ||
@@ -620,6 +624,11 @@ function ProjectTask(props: {
           ? `#${above.task.number}`
           : undefined,
       props.layout?.labels.get(props.task.projectId ?? ""),
+      replies > 0
+        ? uiText(replies === 1 ? "sidebarUnreadOne" : "sidebarUnreadMessages", {
+            count: replies,
+          })
+        : undefined,
       state(),
     ]
       .filter(Boolean)
@@ -664,7 +673,7 @@ function ProjectTask(props: {
             testID={`project-task-${props.task.id}`}
             role="button"
             accessibilityLabel={title()}
-            accessibilityHint={hintText()}
+            accessibilityDescription={hintText()}
             accessibilityState={{ selected: selected() }}
             tooltip={hint(`${title()} · ${hintText()}`, c)}
             onPress={() => {
@@ -775,7 +784,7 @@ function ProjectTask(props: {
               <Label
                 variant="small"
                 tone={titleTone()}
-                weight={selected() ? weight.medium : weight.regular}
+                weight={taskChatWeight(unread(), selected())}
                 lines={1}
               >
                 {props.task.title}
@@ -821,6 +830,12 @@ function ProjectTask(props: {
                   </Label>
                 </If>
               </View>
+            </If>
+            <If when={unread() > 0}>
+              <UnreadPill
+                testID={`task-unread-${props.task.id}`}
+                count={unread()}
+              />
             </If>
             <If when={problem(props.task) || props.task.status === "in_review"}>
               <View

@@ -57,6 +57,13 @@ const ctx = {
 };
 const task = { kind: "task", writable: true } as const;
 
+test("reading a progress note cannot skip the reply still being written", () => {
+  const reply = { ...failed, status: "working" as const };
+  const note = { ...failed, seq: 3, status: "done" as const };
+  expect(lastUnreadReply([user, reply, note], 1)).toBeUndefined();
+  expect(lastUnreadReply([user, failed, note], 1)).toBe(3);
+});
+
 for (const which of ["single", "task"] as const) {
   const access = which === "task" ? task : undefined;
   const capabilities = conversationCapabilities({ ...direct, access });

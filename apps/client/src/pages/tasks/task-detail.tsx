@@ -13,6 +13,7 @@ import { createTaskDetailState } from "./task-detail-state";
 
 interface TaskDetailProps {
   id: string;
+  covered?: boolean;
   unread?: (() => JSX.Element) | undefined;
   layout: Layout;
   onClose: () => void;
@@ -109,6 +110,9 @@ export function TaskDetail(props: TaskDetailProps): JSX.Element {
                 <>
                   <Conversation
                     id={id().chatId}
+                    covered={
+                      props.covered === true || center?.active() === true
+                    }
                     layout={props.layout}
                     onBack={props.onClose}
                     onTask={props.onTask}

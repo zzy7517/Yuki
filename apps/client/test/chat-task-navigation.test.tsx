@@ -141,6 +141,28 @@ test("a single-member chat retries in place even when its kind is group", async 
   expect(app.storage().rewind).toBe(undefined);
 });
 
+test("returning to Settings keeps the task behind it unread", async () => {
+  const app = await chat(
+    [card, { text: report, data: result }],
+    1440,
+    "default",
+    true,
+  );
+  await app.setLifecycle("background");
+  await app.press(header);
+  await app.waitFor("text:Updated all avatars");
+  await app.press("label:Settings");
+  await app.waitFor("id:settings-page");
+  await app.setLifecycle("active");
+  expect(app.storage().readChat).toBeUndefined();
+  await app.press("id:settings-page >> label:Back");
+  await app.waitUntil(() => Boolean(app.storage().readChat));
+  expect(storedJson(app, "readChat")).toEqual({
+    conversationId: "execution",
+    seq: 2,
+  });
+});
+
 test("a failed task chat retries its reply without rewinding history", async () => {
   const app = await chat(
     [card, { text: report, data: result }],

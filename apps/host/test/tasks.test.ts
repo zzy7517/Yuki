@@ -21,7 +21,7 @@ import { mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { Projects } from "../src/projects";
-import { section, until } from "./client";
+import { connect, section, until } from "./client";
 import { CLAUDE, World, refused, registryOf } from "./world";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -158,6 +158,72 @@ const DEFAULTS: TaskBoardSettings = {
 };
 
 describe("the task board", () => {
+  it("syncs unread task replies across windows without changing review status", async () => {
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+      taskRuns: false,
+    });
+    try {
+      const { agent, conversation } = await place(world);
+      const { tasks } = await make(world, {
+        conversationId: conversation.id,
+        tasks: ["First", "Second"].map((title) => ({
+          title,
+          assignee: agent.id,
+        })),
+      });
+      const first = expectPresent(tasks[0]);
+      const second = expectPresent(tasks[1]);
+      const chat = expectPresent(first.executionConversationId);
+      const unread = () =>
+        section<Record<string, number>>(world.client, "taskChats", "unread");
+      const actor = { kind: "agent", agentId: agent.id } as const;
+      const { board: taskBoard } = world.host.product.tasks;
+      await taskBoard.postMessage(first.id, "First reply", actor);
+      await taskBoard.postMessage(first.id, "Second reply", actor);
+      await taskBoard.postMessage(second.id, "Separate reply", actor);
+      await update(world, first.id, { status: "in_review" });
+      await world.follow("taskChats");
+      expect(unread()).toEqual({ [first.id]: 2, [second.id]: 1 });
+
+      await world.follow(`conversations.${chat}`);
+      const replies = world
+        .timeline(chat)
+        .filter((row) => row.author === "agent");
+      await world.call("conversations", "read", {
+        conversationId: chat,
+        seq: expectPresent(replies[0]).seq,
+      });
+      expect(unread()).toEqual({ [first.id]: 1, [second.id]: 1 });
+      // A second window sees the existing counts in hello. Its read must reach this sidebar.
+      const reader = connect(
+        `${world.host.url.replace("http://", "ws://")}/ws`,
+      );
+      try {
+        await reader.greeted;
+        expect(section(reader, "taskChats", "unread")).toEqual(unread());
+        await reader.call("conversations", "read", {
+          conversationId: chat,
+          seq: expectPresent(replies[1]).seq,
+        });
+        await until(
+          () => unread()?.[first.id] === undefined,
+          "the other window's read",
+        );
+      } finally {
+        reader.close();
+      }
+      expect(unread()).toEqual({ [second.id]: 1 });
+      expect(listed(world).find((row) => row.id === first.id)?.status).toBe(
+        "in_review",
+      );
+      await archive(world, second.id);
+      expect(unread()).toEqual({});
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("keeps distinct PR links on one task across restarts and deletes them with it", async () => {
     const options = { runtimes: registryOf(CLAUDE), taskRuns: false };
     let world = await World.start(options);

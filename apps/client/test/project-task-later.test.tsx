@@ -1,4 +1,4 @@
-import { icon, opacity, space } from "../src/ui";
+import { icon, opacity, space, weight } from "../src/ui";
 import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { palette } from "../src/components/theme";
@@ -8,7 +8,11 @@ const side = "id:desktop-sidebar >> ";
 const rgba = (hex: string) => `${hex.toLowerCase()}ff`;
 
 async function sidebar(
-  options: { scheme?: "light" | "dark"; locale?: string } = {},
+  options: {
+    scheme?: "light" | "dark";
+    locale?: string;
+    legacy?: boolean;
+  } = {},
 ) {
   const app = await open(fixture, {
     platform: "macos",
@@ -16,6 +20,7 @@ async function sidebar(
     height: 900,
     locale: options.locale ?? "en-US",
     colorScheme: options.scheme ?? "dark",
+    ...(options.legacy === true ? { urlScheme: "yuki://fixture/legacy" } : {}),
   });
   await app.waitFor(`${side}label:Setsuna`);
   await app.waitFor(`${side}id:project-task-task-later-top`);
@@ -25,7 +30,70 @@ async function sidebar(
 const near = (actual: number | undefined, expected: number) =>
   Math.abs((actual ?? 1) - expected) < 0.02;
 
+test("older hosts keep review labels without subscribing to task unread counts", async () => {
+  const app = await sidebar({ legacy: true, locale: "zh-CN" });
+  await app.press("label:Receive replies");
+  expect(app.shows("id:task-unread-task-review")).toBe(false);
+  expect(app.shows("id:project-task-task-review >> text:审核中")).toBe(true);
+});
+
+test("an initial unread reply is announced even without status text", async () => {
+  const app = await sidebar();
+  const row = "id:project-task-task-later-running";
+  expect(
+    app.shows(`${row} >> id:task-unread-task-later-running >> text:1`),
+  ).toBe(true);
+  expect(app.accessibility(row)?.description).toContain("1 unread message");
+  await app.press("label:Receive replies");
+  expect(app.shows("id:task-unread-task-later-running")).toBe(false);
+  expect(
+    app.accessibility("id:project-task-task-later-long")?.description,
+  ).toContain("101 unread messages");
+});
+
 for (const scheme of ["light", "dark"] as const) {
+  test(`unread replies stand out before the task status in both sidebar modes (${scheme})`, async () => {
+    const app = await sidebar({ scheme, locale: "zh-CN" });
+    const c = palette(scheme);
+    const review = "id:project-task-task-review";
+    const badge = "id:task-unread-task-review";
+    const status = `${review} >> text:审核中`;
+    const title = "id:task-title-task-review >> text:Review parked task status";
+    expect(app.shows(badge)).toBe(false);
+    await app.press("label:Receive replies");
+    expect(app.shows(`${badge} >> text:2`)).toBe(true);
+    expect(app.viewStyle(badge)?.backgroundColor).toBe(rgba(c.brand));
+    expect(app.spanStyle(`${badge} >> text:2`).color).toBe(rgba(c.buttonInk));
+    expect(app.spanStyle(status).color).toBe(rgba(c.warning));
+    expect(app.spanStyle(title).fontWeight).toBe(weight.strong);
+    expect(app.accessibility(review)?.description).toContain("2 条未读消息");
+    expect(app.shows("id:task-unread-task-todo")).toBe(false);
+    await app.press("label:Tasks mode");
+    await app.drag("label:调整侧栏宽度", { x: -80 });
+    const pill = expectPresent(app.layout(badge));
+    const label = expectPresent(app.layout(status));
+    expect(pill.clipped).toBe(false);
+    expect(pill.x + pill.width).toBeLessThan(label.x);
+    expect(pill.y + pill.height / 2).toBe(label.y + label.height / 2);
+    const capped = "id:task-unread-task-later-long";
+    expect(app.shows(`${capped} >> text:99+`)).toBe(true);
+    const longTitle = expectPresent(
+      app.layout("id:task-title-task-later-long"),
+    );
+    const later = expectPresent(app.layout("id:task-later-task-later-long"));
+    const count = expectPresent(app.layout(capped));
+    expect(longTitle.x + longTitle.width).toBeLessThanOrEqual(count.x);
+    expect(count.x + count.width).toBeLessThan(later.x);
+    expect(later.clipped).toBe(false);
+    await app.press(review);
+    expect(app.shows(badge)).toBe(true);
+    await app.press("label:Read replies");
+    expect(app.shows(badge)).toBe(false);
+    expect(app.accessibility(review)?.description).not.toContain("未读");
+    expect(app.spanStyle(title).fontWeight).toBe(weight.medium);
+    expect(expectPresent(app.layout(status)).x).toBe(label.x);
+  });
+
   test(`quiet later tasks recede with a plain right-edge Later label while preserving original order (${scheme})`, async () => {
     const c = palette(scheme);
     const app = await sidebar({ scheme, locale: "zh-CN" });

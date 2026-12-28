@@ -277,12 +277,16 @@ export function lastUnreadReply(
   messages: readonly MessageView[],
   readSeq: number,
 ): number | undefined {
-  return messages.findLast(
-    (message) =>
-      message.author === "agent" &&
-      message.seq > readSeq &&
-      (message.status === "done" ||
-        message.status === "failed" ||
-        message.status === "stopped"),
-  )?.seq;
+  let last: number | undefined = undefined;
+  for (const message of messages) {
+    if (message.seq <= readSeq || message.author !== "agent") {
+      continue;
+    }
+    // The final answer reuses this row, even when later progress notes have arrived.
+    if (activeReply(message.status)) {
+      break;
+    }
+    last = message.seq;
+  }
+  return last;
 }
