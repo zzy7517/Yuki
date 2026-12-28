@@ -24,10 +24,12 @@ import {
   PROBE_APP,
   PROBE_COMBO,
   STARTED,
+  WITHOUT_ACCESSIBILITY,
   checkScreenshot,
   parseTree,
   pressableNamed,
   probeComputerUseHelper,
+  readingsRefused,
   requests,
   runProbe,
   scrollable,
@@ -639,9 +641,11 @@ const named = (flag) => { const at = process.argv.indexOf(flag); return process.
 const socketPath = named("--socket");
 const dataDir = named("--data-dir");
 const token = fs.readFileSync(named("--token-file"), "utf8").trim();
-// How this one came up without accessibility: it says so in its handshake, as the helper does
-// on a machine where nobody has granted it.
+// How this one came up without accessibility: "1" refuses to read, as the helper does; "answers"
+// answers, as an older helper did; anything else refuses with another code.
 const WITHOUT = process.env.YUKI_SCRIPTED_WITHOUT_ACCESSIBILITY ?? "";
+const READINGS = ["apps", "resolve", "state"];
+const NO_ACCESS = { code: "permission_missing", message: "Yuki Computer Use has no Accessibility permission." };
 const DATA = ${JSON.stringify({
       handshake: HANDSHAKE,
       textEdit: TEXT_EDIT,
@@ -678,6 +682,12 @@ const server = net.createServer((socket) => {
           reply({ id: message.id, ok: true, result: {} });
           socket.end();
           ${ignoreShutdown ? "" : "server.close(() => { try { fs.unlinkSync(socketPath); } catch { /* gone */ } process.exit(0); });"}
+        } else if (WITHOUT !== "" && READINGS.includes(message.method)) {
+          if (WITHOUT === "answers") {
+            reply({ id: message.id, ok: true, result: message.method === "apps" ? { apps: apps() } : {} });
+          } else {
+            reply({ id: message.id, ok: false, error: WITHOUT === "1" ? NO_ACCESS : { code: "app_not_found", message: "No such app." } });
+          }
         } else if (message.method === "state") {
           const tree = DATA[stage];
           reply({ id: message.id, ok: true, result: {
@@ -741,6 +751,46 @@ const startedByOpenWithoutAccessibility = (how) => (bundle, args) => {
     env: { ...process.env, YUKI_SCRIPTED_WITHOUT_ACCESSIBILITY: how },
   }).unref();
 };
+
+test("what a helper without accessibility is asked, and what must come back", async () => {
+  const asked = [];
+  const refusing = (method, params) => {
+    asked.push([method, params]);
+    throw Object.assign(new Error(`${method}: permission_missing`), {
+      code: "permission_missing",
+    });
+  };
+  assert.deepEqual(await readingsRefused(refusing), {
+    refused: ["apps", "resolve", "state"],
+  });
+  // Three ways of reading, each with what the host sends.
+  assert.deepEqual(asked, [
+    ["apps", { clientId: "probe" }],
+    [
+      "resolve",
+      { clientId: "probe", target: { bundleId: "com.apple.finder" } },
+    ],
+    ["state", { clientId: "probe", target: { bundleId: "com.apple.finder" } }],
+  ]);
+  // Answered: not refused. Said at once, and the other two are not asked.
+  let answered = 0;
+  await assert.rejects(
+    readingsRefused(() => {
+      answered += 1;
+    }),
+    /apps answered: it has no accessibility to read with/u,
+  );
+  assert.equal(answered, 1);
+  // Refused with another code: that refusal stands, and is not read as this one.
+  await assert.rejects(
+    readingsRefused(() => {
+      throw Object.assign(new Error("apps: app_not_found No such app."), {
+        code: "app_not_found",
+      });
+    }),
+    /apps: app_not_found No such app\./u,
+  );
+});
 
 test("the smoke starts a helper, shakes hands with it and stops it", async (t) => {
   const handshake = await smokeComputerUseHelper(scriptedHelper(t), {
@@ -877,8 +927,15 @@ test("started the host's way without accessibility, the probe says so, has what 
   });
   assert.deepEqual(
     report.steps.map((one) => [one.name, one.status]),
-    [[STARTED, "passed"], ...ORDER.map((name) => [name, "passed"])],
+    [
+      [STARTED, "passed"],
+      [WITHOUT_ACCESSIBILITY, "passed"],
+      ...ORDER.map((name) => [name, "passed"]),
+    ],
   );
+  assert.deepEqual(report.steps[1].detail, {
+    refused: ["apps", "resolve", "state"],
+  });
   assert.equal(report.shutdown, "exit code 0");
   assert.equal(report.ok, true, JSON.stringify(report.steps));
   // The run's summary page says what was gone around, and how.
@@ -886,6 +943,39 @@ test("started the host's way without accessibility, the probe says so, has what 
   assert.deepEqual(signalled, [[NOBODY, "SIGKILL"]]);
   assert.deepEqual(readdirSync(scratch), []);
 });
+
+for (const [how, failedStep] of [
+  ["answers", { error: "apps answered: it has no accessibility to read with" }],
+  [
+    "other-code",
+    { error: "apps: app_not_found No such app.", code: "app_not_found" },
+  ],
+]) {
+  test(`started the host's way without accessibility, a helper that ${
+    how === "answers" ? "answers a reading" : "refuses with another code"
+  } is a failed step, and the probe does not pass`, async (t) => {
+    const out = tempDir(t, "yuki-cu-out-");
+    const report = await probeComputerUseHelper(scriptedHelper(t), {
+      platform: "darwin",
+      out,
+      summaryFile: undefined,
+      system: {
+        open: startedByOpenWithoutAccessibility(how),
+        openDocument: () => {},
+        stop: () => {},
+      },
+    });
+    assert.deepEqual(report.steps[1], {
+      name: WITHOUT_ACCESSIBILITY,
+      status: "failed",
+      ...failedStep,
+    });
+    // Gone on with all the same: what the steps found stands on its own.
+    assert.ok(report.steps.slice(2).every((one) => one.status === "passed"));
+    assert.equal(report.ok, false);
+    assert.deepEqual(readdirSync(scratch), []);
+  });
+}
 
 test("a helper that does not leave when told is signalled, and that is a failed step", async (t) => {
   const out = tempDir(t, "yuki-cu-out-");

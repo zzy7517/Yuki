@@ -20,8 +20,9 @@ Tests/Fixtures/wire-lines.json  协议的真实样本行：helper 写出来的�
   只有 Mac 的打包流程（`.github/workflows/mac-release.yml`）会跑它。`app/` 只能在 macOS 上编和跑。
 - **在真的 App 上走一遍**也在那个流程里：[探针](../../scripts/mac-computer-use-probe.mjs) 经 `open` 拉起编好的包，让它读 TextEdit
   的窗口和截图、把文档写一遍再读回、按一个菜单项，截图和控件清单随构建上传。它证明不了两项权限是怎么提示的。经 `open`
-  起的 app 包在自己的身份下，权限要有人给它；构建机上没有人授权，它起来时没有辅助功能权限。这时探针停掉它，后面的步骤
-  换一个直接起的助手来做（构建进程的子进程，有构建进程已有的权限），摘要里写明。
+  起的 app 包在自己的身份下，权限要有人给它；构建机上没有人授权，它起来时没有辅助功能权限。这时探针先看它读的三种请求
+  （`apps`、`resolve`、`state`）是不是都回 `permission_missing`，停掉它，后面的步骤换一个直接起的助手来做（构建进程的子进程，
+  有构建进程已有的权限），摘要里写明。
 - **协议两头各写了一遍**（这里的 Swift 和主机的 `apps/host/src/computer/protocol.ts`），而主机测试里的假 helper
   和这里的测试都只认各自那一头。`Tests/Fixtures/wire-lines.json` 是用这个包自己的编码器生成的一批真实行，
   两边的测试都读它：Swift 这边断言自己写出来的还是这些行、读得懂主机发的那些；主机那边断言自己发出去的就是
@@ -148,6 +149,9 @@ params：`{"kind":"accessibility"}` 或 `{"kind":"screenRecording"}`。回 `{"pe
 
 params：`{"clientId":"…"}`。列正在运行的常规 App，不含后台 helper、helper 自己和禁区名单里的 App。
 
+- 要辅助功能权限：没有时回 `permission_missing`，不列。没有权限时窗口只剩窗口服务给的那一部分，一个都读不了，列出来会被
+  当成没有窗口。
+
 ```json
 {"apps":[{
   "pid":123,"bundleId":"com.example.app","name":"Example","path":"/Applications/Example.app",
@@ -189,7 +193,8 @@ params：`{"clientId":"…","target":{…}}`。只认人，不动手，也不改
 窗口。都没有时 `windowId`、`windowTitle`、`bounds` 为 `null`，动作类请求会被 `window_not_found` 拒绝。
 
 错误：`app_not_found`、`app_not_installed`、`window_not_found`、`window_minimized`、`other_space`、
-`app_busy`、`forbidden_target`。`other_space` 是窗口在别的桌面、在自己的全屏空间里，或者 App 被隐藏了（⌘H）：
+`app_busy`、`forbidden_target`、`permission_missing`（没有辅助功能权限时不认：窗口读不了，认出来的会是一个没有窗口的 App）。
+`other_space` 是窗口在别的桌面、在自己的全屏空间里，或者 App 被隐藏了（⌘H）：
 这三种在窗口服务那里都是不在屏幕上，helper 不区分。
 
 ### `state`

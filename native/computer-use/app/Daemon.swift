@@ -235,6 +235,10 @@ final class Daemon {
     private func apps(_ params: JSONValue?) throws -> Outcome {
         let p = try AppsParams(params)
         clients.touch(p.clientId)
+        // Before anything is listed. Without accessibility the windows come from the window server
+        // alone and none of them can be read, so every app would come back with no window to
+        // read, which reads as a Mac with nothing open.
+        try requireAccessibility()
         var entries: [AppEntry] = []
         for app in Apps.regularApps() {
             entries.append(Apps.entry(app: app, windows: AX.windows(of: app)))
@@ -247,6 +251,9 @@ final class Daemon {
         clients.touch(p.clientId)
         let app = try app(for: p.target)
         try requireNotBusy(pid: Int(app.processIdentifier), clientId: p.clientId)
+        // As in `apps`: without accessibility no window of the app can be read, so the answer
+        // would be an app with no window, and the model would be sent looking for one.
+        try requireAccessibility()
         return try ok(Apps.identity(app: app, window: try pickWindow(of: app, requested: p.target.windowId)))
     }
 

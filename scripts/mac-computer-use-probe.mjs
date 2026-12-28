@@ -15,8 +15,10 @@
  *
  * Started the way the host starts it, the helper stands on its own before the system's
  * permissions, and on a build machine nobody has granted them to it: it comes up without
- * accessibility. That is not gone around quietly. The report says so, it is stopped, and the
- * steps run on a helper started directly, which has what the process that started it has.
+ * accessibility. That is not gone around quietly. The report says so, the helper is asked what
+ * it answers without the permission (that every way of reading is refused, and said why), it is
+ * stopped, and the steps run on a helper started directly, which has what the process that
+ * started it has.
  *
  * TextEdit is used because every Mac has it and it keeps a document in a text view. When it was
  * not running before the probe, it is killed at the end: the document it was given has changes
@@ -59,6 +61,9 @@ export const DOCUMENT_BEFORE = "Yuki computer use probe.\n";
 export const DOCUMENT_TYPED = "Written by the Yuki Computer Use helper.";
 /** Format › Make Rich Text in TextEdit, on a document that is plain text. */
 export const PROBE_COMBO = "cmd+shift+t";
+/** Running wherever there is a desktop, and not on the forbidden list: named when the probe asks
+ * a helper that cannot read. */
+const FINDER = "com.apple.finder";
 /** A toolbar button of a rich text document, by the names a few languages give it. */
 const PRESSABLE = ["bold", "italic", "gras", "italique", "kursiv"];
 
@@ -684,6 +689,41 @@ const ON_A_MAC = {
 /** The step about how the helper was started, which is how the host starts it. */
 export const STARTED = "the host's way of starting it (open -g -n -a)";
 
+/** The step about a helper that came up the host's way without accessibility. */
+export const WITHOUT_ACCESSIBILITY =
+  "without accessibility, every way of reading is refused and said";
+
+/**
+ * Asks a helper without accessibility to read, three ways, and wants each refused with
+ * `permission_missing`. With only the windows the window server lists none can be read, and a
+ * list where no app has a window, or an app with no window, reads as a Mac with nothing open.
+ */
+export async function readingsRefused(ask) {
+  const refused = [];
+  for (const [method, params] of [
+    ["apps", () => requests.apps()],
+    ["resolve", () => requests.resolve({ bundleId: FINDER })],
+    ["state", () => ({ clientId: CLIENT, target: { bundleId: FINDER } })],
+  ]) {
+    let refusal = null;
+    try {
+      await ask(method, params());
+    } catch (error) {
+      refusal = error;
+    }
+    if (refusal === null) {
+      throw new Error(
+        `${method} answered: it has no accessibility to read with`,
+      );
+    }
+    if (refusal.code !== "permission_missing") {
+      throw refusal;
+    }
+    refused.push(method);
+  }
+  return { refused };
+}
+
 /**
  * The probe against a built helper. `system` replaces what only a Mac has. `lingerMs` is how
  * long a helper that was told to shut down is given before it is signalled.
@@ -822,6 +862,15 @@ export async function probeComputerUseHelper(
       report.startedTheHostsWay = {
         permissions: connection.handshake.permissions ?? null,
       };
+      try {
+        report.steps.push({
+          name: WITHOUT_ACCESSIBILITY,
+          status: "passed",
+          detail: await readingsRefused(connection.ask),
+        });
+      } catch (error) {
+        failed(WITHOUT_ACCESSIBILITY, error);
+      }
       await connection.ask("shutdown");
       connection.end();
       report.startedTheHostsWay.shutdown = await howItLeft();
