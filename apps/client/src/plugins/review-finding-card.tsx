@@ -52,8 +52,8 @@ function severityLabel(severity: CodeReviewFinding["severity"]): string {
 export function ReviewFindingCard(props: {
   finding: CodeReviewFinding;
   selected: boolean;
-  onToggle: () => void;
-  onDismiss: () => void;
+  onToggle?: (() => void) | undefined;
+  onDismiss?: (() => void) | undefined;
 }): JSX.Element {
   const c = colors();
   const isApplied = (): boolean => props.finding.status === "applied";
@@ -79,16 +79,16 @@ export function ReviewFindingCard(props: {
           flexWrap: "wrap",
         }}
       >
-        <If
-          when={!isApplied()}
-          else={<Badge label={uiText("reviewFindingApplied")} tone="green" />}
-        >
+        <If when={isApplied()}>
+          <Badge label={uiText("reviewFindingApplied")} tone="green" />
+        </If>
+        <If when={!isApplied() && props.onToggle}>
           <CheckControl
             label={uiText("reviewFindingSelect")}
             checked={props.selected}
             size={icon.md}
             onChange={() => {
-              props.onToggle();
+              props.onToggle?.();
             }}
           />
         </If>
@@ -108,12 +108,12 @@ export function ReviewFindingCard(props: {
             ? `L${String(props.finding.lineStart)}-L${String(props.finding.lineEnd)}`
             : `L${String(props.finding.lineStart)}`}
         </Label>
-        <If when={!isApplied()}>
+        <If when={!isApplied() && props.onDismiss}>
           <Button
             label={uiText("reviewFindingDismiss")}
             tone="ghost"
             size={control.sm}
-            onPress={props.onDismiss}
+            onPress={() => props.onDismiss?.()}
           />
         </If>
       </View>

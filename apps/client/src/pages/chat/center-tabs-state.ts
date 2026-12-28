@@ -24,6 +24,7 @@ import { logProblem } from "../../services/problem-text";
 import { browserTabDisplayTitle } from "./browser-session";
 import type { CodeVisit } from "./workspace-state";
 import type { WorkspaceReviewDraft } from "./workspace-review-draft";
+import type { ChangesReview } from "./workspace-review-guide";
 import {
   baseName,
   type ChangeFilter,
@@ -60,11 +61,18 @@ export interface CenterChangesTab {
   repoLabel?: string | undefined;
   /** The visible subset when this group was last opened from the workspace. */
   filter?: ChangeFilter | undefined;
+  /** Kept with the tab so remounting the workspace never starts a second review. */
+  review?: Signal<ChangesReview> | undefined;
   /** Bumped when re-clicking "View all" so an already-open tab reloads its changes. */
   refreshSeq: number;
 }
 
-type OpenChangesInput = Omit<CenterChangesTab, "kind" | "id" | "refreshSeq">;
+type OpenChangesInput = Omit<
+  CenterChangesTab,
+  "kind" | "id" | "refreshSeq" | "review"
+> & {
+  guided?: boolean;
+};
 
 export interface CenterTerminalTab {
   kind: "terminal";
@@ -369,12 +377,27 @@ export function upsertChangesTab(
 ): { tabs: CenterTab[]; activeId: string; existed: boolean } {
   const id = changesTabId(input.target, Boolean(input.committed));
   const existing = tabs.find((one) => one.id === id);
+  // Resume the mounted list at its scroll position. Workspace events still refresh the diff.
+  if (
+    input.guided === true &&
+    existing?.kind === "changes" &&
+    existing.review &&
+    existing.committed === input.committed &&
+    existing.rootPath === input.rootPath
+  ) {
+    return { tabs: [...tabs], activeId: id, existed: true };
+  }
+  const review =
+    input.guided === true
+      ? signal<ChangesReview>({ phase: "pending" })
+      : undefined;
   if (existing && existing.kind === "changes") {
     const updated: CenterChangesTab = {
       ...existing,
       committed: input.committed,
       baseline: input.baseline,
       filter: input.filter,
+      review,
       ...(input.rootPath !== undefined && input.rootPath !== ""
         ? { rootPath: input.rootPath }
         : {}),
@@ -391,6 +414,7 @@ export function upsertChangesTab(
     kind: "changes",
     id,
     target: input.target,
+    ...(review ? { review } : {}),
     filter: input.filter,
     ...(input.committed !== undefined && input.committed !== ""
       ? { committed: input.committed }

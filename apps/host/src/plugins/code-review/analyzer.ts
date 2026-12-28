@@ -2,10 +2,12 @@ import { isList, isRecord } from "@yuki/json";
 import { extractJsonObject } from "../model-output";
 import type {
   CodeReviewFindingSeverity,
+  CodeReviewStep,
   WorkspaceDiffView,
 } from "@yuki/client-contracts";
 import type { PluginProjectDoc, PluginWorkspaceSnapshot } from "../types";
 import type { NewCodeReviewFinding } from "./store";
+import { reviewSteps } from "./guide";
 
 const MAX_PROMPT_DIFF_CHARS = 36_000;
 const MAX_FINDINGS = 24;
@@ -45,7 +47,7 @@ export function buildCodeReviewPrompt(input: {
   diffs: readonly WorkspaceDiffView[];
   docs: readonly PluginProjectDoc[];
   focusPath?: string;
-}): { prompt: string; truncated: boolean } {
+}): { prompt: string; truncated: boolean; validFiles: Set<string> } {
   const sections: string[] = [
     "You are an independent read-only code reviewer providing a second perspective.",
     "DO NOT modify any files or run write commands. Return ONLY valid JSON matching the schema below.",
@@ -64,8 +66,12 @@ export function buildCodeReviewPrompt(input: {
   sections.push("\n## Diff Excerpts");
   let budget = MAX_PROMPT_DIFF_CHARS;
   let truncated = false;
+  const validFiles = new Set<string>();
   for (const diff of input.diffs) {
     const formatted = formatDiffForPrompt(diff);
+    if (budget >= diff.path.length + 4) {
+      validFiles.add(diff.path);
+    }
     if (formatted.length > budget) {
       truncated = true;
       sections.push(`${formatted.slice(0, budget)}\n…(truncated)`);
@@ -75,11 +81,23 @@ export function buildCodeReviewPrompt(input: {
       budget -= formatted.length;
     }
   }
+  const guide =
+    input.focusPath !== undefined
+      ? ""
+      : `
+  "guide": [
+    { "filePath": "exact relative path from diff", "note": "One short sentence explaining what changed here and what to check." }
+  ],`;
+  if (guide) {
+    sections.push(
+      "Order the guide by how the change works, from intent and behavior to verification. Include each shown file once, even when it has no issues. Keep notes specific to the diff. Use the language of the task for the guide and summary.",
+    );
+  }
   sections.push(`
 ## Required JSON Output
 Return ONLY a JSON object (no markdown prose outside JSON):
 {
-  "summary": "1-2 sentence overall assessment",
+  "summary": "1-2 sentence overall assessment",${guide}
   "findings": [
     {
       "filePath": "exact relative path from diff",
@@ -95,7 +113,7 @@ Return ONLY a JSON object (no markdown prose outside JSON):
     }
   ]
 }`);
-  return { prompt: sections.join("\n"), truncated };
+  return { prompt: sections.join("\n"), truncated, validFiles };
 }
 
 function asSeverity(value: unknown): CodeReviewFindingSeverity {
@@ -114,7 +132,11 @@ function asSeverity(value: unknown): CodeReviewFindingSeverity {
 export function parseModelReviewOutput(
   text: string,
   validFiles: ReadonlySet<string>,
-): { summary: string; findings: NewCodeReviewFinding[] } | null {
+): {
+  summary: string;
+  findings: NewCodeReviewFinding[];
+  guide: CodeReviewStep[];
+} | null {
   const parsed = extractJsonObject(text);
   if (!parsed) {
     return null;
@@ -130,7 +152,7 @@ export function parseModelReviewOutput(
     }
     const filePath =
       typeof obj.filePath === "string" ? obj.filePath.trim() : "";
-    if (!filePath || (validFiles.size > 0 && !validFiles.has(filePath))) {
+    if (!filePath || !validFiles.has(filePath)) {
       continue;
     }
     const lineStart =
@@ -176,7 +198,7 @@ export function parseModelReviewOutput(
       : findings.length === 0
         ? "No blocking issues found in the reviewed diff."
         : `Found ${String(findings.length)} review finding(s) across the current diff.`;
-  return { summary, findings };
+  return { summary, findings, guide: reviewSteps(parsed.guide, validFiles) };
 }
 
 /**

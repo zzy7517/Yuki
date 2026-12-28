@@ -39,6 +39,7 @@ export {
   pluginActionIcon,
 } from "./slot";
 export {
+  CODE_REVIEW_ACTION_ID,
   RETIRED_PLUGIN_IDS,
   activePluginReport,
   cachedReviewReport,
@@ -48,6 +49,7 @@ export {
   isPluginActionActive,
   isTaskOnlyPluginAction,
   matchPluginSlash,
+  matchesReviewSnapshot,
   pluginActionsOf,
   rememberReviewReport,
   type ActivePluginReport,

@@ -15,7 +15,9 @@ import type {
   CodeReviewFindingSeverity,
   CodeReviewFindingStatus,
   CodeReviewReport,
+  CodeReviewStep,
 } from "@yuki/client-contracts";
+import { reviewSteps } from "./guide";
 
 const readReport = rowOf({
   id: sqlText,
@@ -27,6 +29,7 @@ const readReport = rowOf({
   reviewer_model: sqlNullableText,
   summary: sqlText,
   standards_used_json: sqlText,
+  guide_json: sqlText,
   complete: sqlNumber,
   created_at: sqlNumber,
   updated_at: sqlNumber,
@@ -70,12 +73,10 @@ export interface NewCodeReviewFinding {
   ruleRef?: string;
 }
 
-function parseStringArray(raw: string): string[] {
+function parseArray(raw: string): unknown[] {
   try {
     const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? parsed.filter((item): item is string => typeof item === "string")
-      : [];
+    return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
   }
@@ -175,6 +176,17 @@ export class CodeReviewStore {
         "ALTER TABLE code_review_reports ADD COLUMN complete INTEGER NOT NULL DEFAULT 0",
       );
     }
+    if (
+      !this.#db
+        .prepare(
+          "SELECT 1 FROM pragma_table_info('code_review_reports') WHERE name = 'guide_json'",
+        )
+        .get()
+    ) {
+      this.#db.exec(
+        "ALTER TABLE code_review_reports ADD COLUMN guide_json TEXT NOT NULL DEFAULT '[]'",
+      );
+    }
   }
 
   findReport(
@@ -230,6 +242,7 @@ export class CodeReviewStore {
     reviewerModel: string | null;
     summary: string;
     standardsUsed: readonly string[];
+    guide?: readonly CodeReviewStep[];
     findings: readonly NewCodeReviewFinding[];
     complete: boolean;
     /** When reviewing a single file, replace only findings for this path and keep other files intact. */
@@ -263,14 +276,15 @@ export class CodeReviewStore {
             `INSERT INTO code_review_reports (
              id, task_id, directory_id, base_ref, head_sha,
              reviewer_label, reviewer_model, summary, standards_used_json,
-             created_at, updated_at, complete
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             created_at, updated_at, complete, guide_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(task_id, directory_id, base_ref, head_sha) DO UPDATE SET
              complete = excluded.complete,
              reviewer_label = excluded.reviewer_label,
              reviewer_model = excluded.reviewer_model,
              summary = excluded.summary,
              standards_used_json = excluded.standards_used_json,
+             guide_json = excluded.guide_json,
              updated_at = excluded.updated_at`,
           )
           .run(
@@ -286,6 +300,7 @@ export class CodeReviewStore {
             createdAt,
             now,
             input.complete ? 1 : 0,
+            JSON.stringify(input.guide ?? []),
           );
       }
 
@@ -385,7 +400,11 @@ export class CodeReviewStore {
       reviewerLabel: row.reviewer_label,
       reviewerModel: row.reviewer_model,
       summary: row.summary,
-      standardsUsed: parseStringArray(row.standards_used_json),
+      standardsUsed: parseArray(row.standards_used_json).filter(
+        (item): item is string => typeof item === "string",
+      ),
+      guide: reviewSteps(parseArray(row.guide_json)),
+      complete: row.complete === 1,
       findings,
       cached,
       createdAt: row.created_at,

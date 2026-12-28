@@ -179,7 +179,7 @@ const FETCH_REMOTE_TIMEOUT_MS = 90_000;
  * Whether an answer is the one already drawn, row for row: the host sends a fresh value each
  * time, and drawing it again would rebuild every row on screen to say what was said before.
  */
-function sameDiff(
+export function sameDiff(
   a: WorkspaceDiffView | undefined,
   b: WorkspaceDiffView,
 ): boolean {
