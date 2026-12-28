@@ -1,2 +1,2 @@
-native/core/*.blood text eol=lf
-packages/native/src/core.gen.mjs text eol=lf
+native/**/*.blood text eol=lf
+packages/native/src/*.gen.mjs text eol=lf

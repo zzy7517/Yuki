@@ -3,6 +3,7 @@ name: Blood platform tests
 on:
   pull_request:
     paths:
+      - ".gitattributes"
       - ".github/workflows/blood.yml"
       - "native/**/*.blood"
       - "scripts/native.mjs"
