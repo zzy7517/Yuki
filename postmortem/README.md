@@ -161,3 +161,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 108  | 2026-12-28 | [主机启动失败后残留部分项目 Git 操作](108-project-registration-rollback.md)                                           | PR #426           |
 | 109  | 2026-12-28 | [切换主机后关联 PR 审阅无法重试](109-linked-review-host-switch.md)                                                    | PR #436           |
 | 110  | 2026-12-28 | [工作区出现新提交时丢失关联 PR 的选择](110-pr-picker-head-change.md)                                                  | PR #436           |
+| 111  | 2026-12-28 | [联合审阅缺了导览仍复用旧报告](111-incomplete-linked-review-cache.md)                                                 | PR #436           |

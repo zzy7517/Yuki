@@ -27,3 +27,4 @@ Setsuna 的代码由 agent 写、审、合。每条教训是一条规则，然�
 - **每个草稿入口都要等到读取成功才允许编辑**（见过 3 天，2026-12-26、2026-12-27、2026-12-28，[013](postmortem/013-draft-storage-read-failure.md)、[098](postmortem/098-malformed-outbox-recipients.md)、[102](postmortem/102-insert-draft-overwrite.md)）。已写入[代码规范](docs/code-standards.md#一次改动里有什么)。
 - **换主机时要结束原页面的等待**（见过 1 天，2026-12-28，[109](postmortem/109-linked-review-host-switch.md)）。丢弃过期响应后，切回原主机验证保留的标签页还能重试。
 - **同一行操作的有效期可能不同**（见过 1 天，2026-12-28，[110](postmortem/110-pr-picker-head-change.md)）。本地 HEAD 改变应撤销交付确认，任务关联的选择跟随工作区目标。
+- **完整审查要核对输入和输出**（见过 2 天，2026-12-27、2026-12-28，[069](postmortem/069-incomplete-review-cache.md)、[111](postmortem/111-incomplete-linked-review-cache.md)）。用跨越单批上限的多来源样本，检查最后一个来源能否写入、重读，缺失时能否重试。

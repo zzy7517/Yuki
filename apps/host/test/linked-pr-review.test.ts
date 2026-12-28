@@ -58,6 +58,7 @@ afterEach(() => {
 
 async function fixture() {
   const prompts: string[] = [];
+  const replies: string[] = [];
   const read = vi
     .spyOn(TaskWorkspace.prototype, "pullRequestDiff")
     .mockImplementation(async (_id, url) => change(url));
@@ -70,6 +71,11 @@ async function fixture() {
       }),
       runtimeOf("codex", (turn) => {
         prompts.push(turn.input);
+        const reply = replies.shift();
+        if (reply !== undefined) {
+          turn.say(reply);
+          return;
+        }
         turn.say(
           JSON.stringify({
             summary: "Check contract compatibility.",
@@ -128,8 +134,95 @@ async function fixture() {
     );
     return reply.report;
   };
-  return { load, review, read, prompts, world, link, taskId };
+  return { load, review, read, prompts, replies, world, link, taskId };
 }
+
+it("retries the same linked PR snapshot after missing, invalid or incomplete reviewer output", async () => {
+  const { load, review, replies, prompts } = await fixture();
+  replies.push(
+    "",
+    "{}",
+    JSON.stringify({
+      summary: "Checked the API only.",
+      guide: [{ filePath: "other/api#12/src/index.ts", note: "Producer" }],
+      findings: [],
+    }),
+  );
+  const snapshot = await load([api, web]);
+  for (const label of ["Static analyzer", "Static analyzer", "Reviewer"]) {
+    const partial = await review(snapshot.id);
+    expect(partial).toMatchObject({
+      reviewerLabel: label,
+      complete: false,
+      cached: false,
+    });
+  }
+  const full = await review(snapshot.id);
+  expect(full).toMatchObject({
+    reviewerLabel: "Reviewer",
+    complete: true,
+    cached: false,
+  });
+  expect(full.guide).toHaveLength(2);
+  const cached = await review(snapshot.id);
+  expect(cached.cached).toBe(true);
+  expect(prompts).toHaveLength(4);
+});
+
+it("keeps the last repository's guide beyond a 32-file batch, including a cached read", async () => {
+  const { load, review, replies, read, prompts } = await fixture();
+  const source = change(api);
+  const template = expectPresent(source.diffs[0]);
+  source.diffs = Array.from({ length: 32 }, (_, i) => ({
+    ...template,
+    path: `src/api-${i}.ts`,
+  }));
+  read.mockResolvedValueOnce(source);
+  const last = { filePath: "example/web!12/src/index.ts", note: "Consumer" };
+  replies.push(
+    JSON.stringify({
+      summary: "All producers and the consumer.",
+      guide: [
+        ...source.diffs.map((file) => ({
+          filePath: `other/api#12/${file.path}`,
+          note: "Producer",
+        })),
+        last,
+      ],
+      findings: [],
+    }),
+  );
+  const snapshot = await load([api, web]);
+  const first = await review(snapshot.id);
+  expect(prompts[0]).toContain(last.filePath);
+  expect(first.guide).toHaveLength(33);
+  const repeated = await review(snapshot.id);
+  expect(repeated.cached).toBe(true);
+  expect(repeated.guide?.at(-1)).toEqual(last);
+});
+
+it("shows both names of a pure rename to the reviewer and anchors findings to the new name", async () => {
+  const { load, review, read, prompts } = await fixture();
+  const renamed = change(api);
+  renamed.diffs = [
+    {
+      ...expectPresent(renamed.diffs[0]),
+      from: "src/legacy.ts",
+      change: "renamed",
+      plus: 0,
+      minus: 0,
+      hunks: [],
+    },
+  ];
+  read.mockResolvedValueOnce(renamed);
+  const snapshot = await load([api, web]);
+  const report = await review(snapshot.id);
+  expect(prompts[0]).toContain("other/api#12/src/legacy.ts");
+  expect(prompts[0]).toContain("other/api#12/src/index.ts");
+  expect(report.guide?.map((step) => step.filePath)).toContain(
+    "other/api#12/src/index.ts",
+  );
+});
 
 it("reviews two linked repositories in one read-only session, isolates matching paths and keeps the checkout report clean", async () => {
   const { load, review, prompts, read, taskId, world } = await fixture();

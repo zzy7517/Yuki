@@ -14,6 +14,9 @@ const MAX_FINDINGS = 24;
 
 function formatDiffForPrompt(diff: WorkspaceDiffView): string {
   const out: string[] = [`### ${diff.path} (${diff.change})`];
+  if (diff.from !== null) {
+    out.push(`Renamed from: ${diff.from}`);
+  }
   if (diff.binary) {
     out.push("(binary file)");
     return out.join("\n");
@@ -218,12 +221,11 @@ export function parseModelReviewOutput(
   guide: CodeReviewStep[];
 } | null {
   const parsed = extractJsonObject(text);
-  if (!parsed) {
+  if (!parsed || !isList(parsed.findings)) {
     return null;
   }
-  const rawFindings = isList(parsed.findings) ? parsed.findings : [];
   const findings: NewCodeReviewFinding[] = [];
-  for (const obj of rawFindings) {
+  for (const obj of parsed.findings) {
     if (findings.length >= MAX_FINDINGS) {
       break;
     }
@@ -436,7 +438,7 @@ export function staticAnalyzeDiffs(
 
   const summary =
     findings.length === 0
-      ? `Reviewed ${String(diffs.length)} changed file(s) against project standards; no static issues detected.`
+      ? `Static checks found no issues in ${String(diffs.length)} changed file(s).`
       : `Reviewed ${String(diffs.length)} changed file(s) and found ${String(findings.length)} item(s) to check.`;
 
   return { summary, findings };

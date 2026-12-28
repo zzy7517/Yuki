@@ -66,6 +66,11 @@ export async function evaluateReview(
     ...(focusPath === undefined && parsed ? { guide: parsed.guide } : {}),
     standardsUsed,
     findings: result.findings,
-    complete: complete && (!parsed || !truncated),
+    // A fallback or a missing PR guide must never prevent a real review on retry.
+    complete:
+      complete &&
+      !truncated &&
+      parsed !== null &&
+      (!input.sources || parsed.guide.length === validFiles.size),
   };
 }
