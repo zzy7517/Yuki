@@ -76,6 +76,7 @@ export function createConversationState(props: {
   id: string;
   access?: ConversationAccess;
   taskSession?: { runStarts: () => ReadonlyMap<string, number> };
+  covered?: boolean;
   captain?: boolean;
 }) {
   const host = useHost();
@@ -662,12 +663,15 @@ export function createConversationState(props: {
       markedSeq = 0;
       atEnd.set(true);
     }
-    const list = timeline()?.messages ?? [];
+    const live = timeline();
+    if (!live || props.covered === true) {
+      return;
+    }
     const current = previewingList() ? undefined : summary();
     const seq = current
-      ? (list.at(-1)?.seq ?? 0)
+      ? (live.messages.at(-1)?.seq ?? 0)
       : capabilities().task
-        ? (lastUnreadReply(list, info()?.readSeq ?? 0) ?? 0)
+        ? (lastUnreadReply(messages(), info()?.readSeq ?? 0) ?? 0)
         : 0;
     if (
       !shouldMarkRead({

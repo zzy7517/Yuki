@@ -402,6 +402,17 @@ const scenarioApp = (scenario: string) =>
     storage: { scenario, "eta.panel.width": "720" },
   });
 
+test("a task reply stays unread behind a file tab until the main chat is visible", async () => {
+  const app = await scenarioApp("unread");
+  await app.press("id:conversation-messages >> text:package.json");
+  await app.waitFor("id:workspace-file");
+  await app.press("label:Task reply");
+  expect(sent(app)).not.toContain("conversations.read");
+  await app.press("id:center-tab-main");
+  await app.waitFor("text:Build complete");
+  await app.waitUntil(() => sent(app).includes("conversations.read"));
+});
+
 test("a wide saved workspace panel cannot cover the only task add button", async () => {
   const app = await scenarioApp("widePanes");
   await app.waitFor("id:workspace-panel");

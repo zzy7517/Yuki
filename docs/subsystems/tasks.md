@@ -153,6 +153,8 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 有执行会话时，聊天正文走 `conversations.<id>` 和 `conversations.history`。无执行会话的旧任务保留只读 `timeline`。见[新旧订阅对照及翻页回归](../../apps/host/test/task-runs.test.ts)和[重连回归](../../packages/client-transport/test/wire.test.ts)。
 
+[任务主会话](../../apps/client/src/pages/chat/conversation-state.ts)在前台可见且滚到底部时，才把已加载的回复标为已读，包括[从历史页加载的回复](../../apps/client/test/task-follow-up.test.tsx)。打开[文件标签页](../../apps/client/test/center-tabs.test.tsx)或设置时保留未读。进度消息可能比正文更晚插入、更早结束。客户端和[主机](../../apps/host/src/conversations/wire.ts)都不让已读位置越过仍在生成的正文，见[进度回归测试](../../apps/host/test/task-runs.test.ts)。
+
 在含两轮执行和 48 条长评论的同库测试中，`tasks.<id>` 的首屏 JSON 从 312,068 字节降至 5,151 字节。执行会话另传 262,724 字节，首屏 40 条，向前翻页再读 12 条，序号连续。该测量只覆盖这两个订阅目标。
 
 [工作区](../../apps/client/src/app/workspace.tsx)把当前聊天宽度和对话索引设置传给 `ChatColumn`。[任务详情](../../apps/client/src/pages/tasks/task-detail.tsx)的主会话、临时会话和[子智能体记录](../../apps/client/src/pages/chat/center-subagent-tab.tsx)都从这里读取[阅读栏布局](../DESIGN.md#2-视觉主题)。调整外观后，已打开的任务也随之调整。任务页头、任务总览和文件面板不受影响。见[任务打开期间的宽度切换测试](../../apps/client/test/task-dispatch-overview.test.tsx)。

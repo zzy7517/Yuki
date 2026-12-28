@@ -62,6 +62,7 @@ export function TaskWorkspace(props: {
   const detail = (id: string): JSX.Element => (
     <TaskDetail
       id={id}
+      covered={props.hidden === true}
       unread={props.unread}
       layout={props.layout}
       onClose={close}

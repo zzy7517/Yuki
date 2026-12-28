@@ -786,6 +786,21 @@ function Fixture(props: {
   host.address.set({ origin: "http://127.0.0.1:8788", token: "t" });
   pushState("open");
 
+  function receiveTaskReply() {
+    const target = "conversations.exec-t2";
+    const { sections } = expectPresent(targets[target]);
+    const first = expectPresent(convTimelines.get("exec-t2")?.[0]);
+    const reply = { ...first, id: "m-main-2", seq: 2, text: "Build complete" };
+    targets[target] = {
+      sections: {
+        ...sections,
+        info: { ...fixtureRecord(sections.info), lastSeq: reply.seq },
+        timeline: { messages: [first, reply], held: [], hasMore: false },
+      },
+    };
+    pushState();
+  }
+
   host.call = (async (
     target: string,
     action: string,
@@ -1644,6 +1659,9 @@ function Fixture(props: {
                 }}
               >
                 <Text style={{ flex: 1 }}>{`Sent: ${sent().join(", ")}`}</Text>
+                <If when={props.scenario === "unread"}>
+                  <Button label="Task reply" onPress={receiveTaskReply} />
+                </If>
                 <If when={props.scenario === "history"}>
                   <FreeChatsControl
                     layout={layout()}

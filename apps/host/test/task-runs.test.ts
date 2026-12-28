@@ -2420,6 +2420,15 @@ describe("a task's run", () => {
       });
       expect(firstReportRow.data.joined).toBeUndefined();
 
+      // An older reader may acknowledge the note while the initial reply is still streaming.
+      const { conversation: ack } = await world.call<
+        ConversationResults["read"]
+      >("conversations", "read", {
+        conversationId: chat,
+        seq: firstReportRow.seq,
+      });
+      expect(ack.readSeq).toBeLessThan(replyRow.seq);
+
       // User inserts a follow-up question while the run keeps working.
       const userSteer = await world.send({
         conversationId: chat,

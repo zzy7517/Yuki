@@ -1,5 +1,6 @@
 import { expectPresent } from "../../../test/expect-present";
 import { test } from "./async-test";
+import { storedJson } from "./fixture-values";
 import { expect, open, type App } from "nsh/test";
 
 const fixture = "./fixtures/task-follow-up.tsx";
@@ -56,6 +57,21 @@ for (const mode of ["light", "dark"] as const) {
     });
   }
 }
+
+test("a task reply loaded from history can be read at the bottom of the chat", async () => {
+  const app = await open(fixture, {
+    width: 1200,
+    height: 1450,
+    urlScheme: "yuki://fixture/reopen-unread",
+  });
+  await app.waitFor("text:Only tests.");
+  await app.waitUntil(() => Boolean(app.storage().read));
+  expect(storedJson(app, "read")).toEqual({
+    conversationId: "execution",
+    seq: 6,
+  });
+});
+
 test("reopening a task restores reports from multiple history pages and the offline cache", async () => {
   const app = await open(fixture, {
     width: 1200,

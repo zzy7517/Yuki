@@ -5,6 +5,7 @@ import {
   colorScheme,
   mount,
   signal,
+  Storage,
   Text,
   UrlScheme,
   View,
@@ -63,6 +64,7 @@ const rows = [
 
 function Fixture() {
   const url = UrlScheme.url() ?? "";
+  const unread = url.endsWith("/reopen-unread");
   const layout = () => (windowSize().width < 600 ? "phone" : "desktop");
   const host = createHost();
   host.address.set({ origin: "http://example.invalid" });
@@ -308,7 +310,12 @@ function Fixture() {
           version: 1,
           revisions: {},
           sections: {
-            info: { id: chat, kind: "group", name: "Task", readSeq: end },
+            info: {
+              id: chat,
+              kind: "group",
+              name: "Task",
+              readSeq: unread ? 0 : end,
+            },
             members: [
               {
                 agentId: "ada",
@@ -324,6 +331,9 @@ function Fixture() {
   }
   Object.assign(host, {
     async call(...args: Parameters<typeof reply>): Promise<unknown> {
+      if (args[1] === "read") {
+        await Storage.setItem("read", JSON.stringify(args[2]));
+      }
       await Promise.resolve();
       return reply(...args);
     },
@@ -403,6 +413,8 @@ function Fixture() {
   }
   if (prompts) {
     publish(2, false, "");
+  } else if (unread) {
+    publish(7); // Only the user's follow-up fits in the live page.
   } else if (!offline) {
     publish(url.includes("reopen") ? 8 : 2);
   }
