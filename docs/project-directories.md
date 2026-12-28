@@ -38,6 +38,8 @@ task n ── n directory               （task_workspace：任务实际工作�
 | 空项目           | 项目可以暂时没有目录（`path: ""`、`primaryDirectoryId: null`）；此时建群聊/建任务给 `project_has_no_directory`，恢复方式就是再 `addDirectory`。 |
 | 一个任务只计一次 | 统计按逻辑项目聚合：任务属于一个项目，即使它在项目的多个目录里工作。                                                                            |
 
+历史任务的 `project_id` 可以为空。[项目列表统计](../apps/host/src/project-views.ts)只汇总有项目 ID 的任务。未归属项目的任务无论是否归档都保留原记录，不影响其他项目在首次连接时的显示。见[新连接回归测试](../apps/host/test/project-views.test.ts)。
+
 ---
 
 ### 项目和目录的操作约定

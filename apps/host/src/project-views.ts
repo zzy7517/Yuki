@@ -37,7 +37,8 @@ const FACTS = `
          ) AS done,
          MAX(updated_at) AS last
   FROM task`;
-const FACTS_ALL = `${FACTS} GROUP BY project_id`;
+// Historical tasks can have no project. Only actual project IDs belong in the list.
+const FACTS_ALL = `${FACTS} WHERE project_id IS NOT NULL GROUP BY project_id`;
 const FACTS_ONE = `${FACTS} WHERE project_id = ? GROUP BY project_id`;
 
 const factsOf = (row: Row | undefined): TaskFacts =>
