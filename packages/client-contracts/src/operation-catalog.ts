@@ -117,6 +117,7 @@ export const OPERATION_ACTIONS = {
     "setModelOverride",
     "switchTaskAgent",
     "setLeaderInstructions",
+    "setLeaderProfile",
     "switchGlobalLeader",
     "answerAsk",
     "retry",

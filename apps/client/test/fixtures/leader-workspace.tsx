@@ -1,6 +1,6 @@
 import { isStringArray } from "@yuki/json";
 import { scriptedCall } from "./scripted-call";
-import { type Layout, Button, Fonts, Palette } from "../../src/ui";
+import { type Layout, Button, Fonts, Palette, Screen } from "../../src/ui";
 import { expectPresent } from "../../../../test/expect-present";
 import type {
   AgentRequestView,
@@ -716,6 +716,7 @@ const pastTask = {
 const attention = address.includes("attention");
 const ops = [
   ...(attention ? ["inbox.review"] : []),
+  ...(address.includes("profile") ? ["conversations.setLeaderProfile"] : []),
   ...(history ? ["taskWorkspace.sessionHistory"] : []),
   ...(address.includes("runtime-mode")
     ? [
@@ -979,6 +980,7 @@ function Fixture(props: { skin: PaletteId }) {
           }
         : {},
   );
+  let leaderProfile = { name: "", avatarSeed: "" };
   const globalLeader = signal<{
     conversationId: string;
     agentId: string;
@@ -1132,6 +1134,9 @@ function Fixture(props: { skin: PaletteId }) {
             ? { memory: { enabled: true, provider: "mastra" } }
             : {}),
           globalLeader: globalLeader(),
+          leaderProfile: address.includes("broken-profile")
+            ? null
+            : leaderProfile,
           occupied: address.includes("busy-ben")
             ? [
                 {
@@ -1661,6 +1666,11 @@ function Fixture(props: { skin: PaletteId }) {
       sync();
       return projects().find((one) => one.id === args.projectId);
     }
+    if (target === "conversations" && action === "setLeaderProfile") {
+      leaderProfile = { ...leaderProfile, ...args };
+      sync();
+      return leaderProfile;
+    }
     if (target === "conversations" && action === "ensureGlobalLeader") {
       const hasAgent = typeof args.agentId === "string" && args.agentId !== "";
       if (address.includes("passed-over") && !hasAgent) {
@@ -1787,18 +1797,20 @@ function Fixture(props: { skin: PaletteId }) {
   const tree = () => (
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
-        <Workspace
-          layout={layout()}
-          theme="light"
-          onTheme={noop}
-          paletteId="default"
-          onPalette={noop}
-          chatWidth="wide"
-          onChatWidth={noop}
-          chatRail={false}
-          onChatRail={noop}
-          onFonts={noop}
-        />
+        <Screen.Provider value={layout}>
+          <Workspace
+            layout={layout()}
+            theme="light"
+            onTheme={noop}
+            paletteId="default"
+            onPalette={noop}
+            chatWidth="wide"
+            onChatWidth={noop}
+            chatRail={false}
+            onChatRail={noop}
+            onFonts={noop}
+          />
+        </Screen.Provider>
       </View>
       <If when={address.includes("quota-log")}>
         <Text>{`refreshes:${calls().filter((call) => call.startsWith("call:subscription.refresh")).length}`}</Text>

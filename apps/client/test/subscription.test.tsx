@@ -616,7 +616,18 @@ test("phone keeps Settings in More tab and omits the leading Settings icon from 
   expect(emptyReadings.shows("id:subscription-bar")).toBe(false);
   await emptyReadings.press("label:More");
   await emptyReadings.waitFor("label:Settings");
+  // Without optional destinations, Settings is the very first row below the header.
+  const capsule = "id:island-capsule";
+  await emptyReadings.waitFor(capsule);
+  expect(emptyReadings.count(capsule)).toBe(1);
+  const unread = expectPresent(emptyReadings.layout(capsule));
+  expect(unread.y + unread.height).toBeLessThanOrEqual(
+    expectPresent(emptyReadings.layout("label:Settings")).y,
+  );
   await emptyReadings.press("label:Settings");
   await emptyReadings.waitFor("label:Appearance");
+  expect(emptyReadings.count(capsule)).toBe(1);
+  await emptyReadings.press(capsule);
+  await emptyReadings.waitFor("id:island-card");
   emptyReadings.dispose();
 });

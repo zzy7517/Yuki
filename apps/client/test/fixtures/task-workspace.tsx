@@ -255,6 +255,8 @@ function taskOf(scenario: string): BoardTaskDetail {
     path,
     branch: path === null || scenario === "plain" ? null : "yuki/task-2",
   };
+  const singleWorkspace =
+    scenario === "no-workspace" ? [] : [{ projectId: "p1", ...place }];
   return {
     ...(scenario === "bug-review" || scenario === "bug-review-child"
       ? {
@@ -299,7 +301,7 @@ function taskOf(scenario: string): BoardTaskDetail {
     description: "Add POST /api/login.",
     artifacts: [],
     projectId: "p1",
-    workspace: place,
+    workspace: scenario === "no-workspace" ? undefined : place,
     workspaces:
       scenario === "two" || scenario === "twins" || scenario === "compare"
         ? [
@@ -320,7 +322,7 @@ function taskOf(scenario: string): BoardTaskDetail {
               branch: "api",
             },
           ]
-        : [{ projectId: "p1", ...place }],
+        : singleWorkspace,
     ...(scenario === "two" || scenario === "twins" || scenario === "compare"
       ? { directoryIds: ["web", "api"] }
       : {}),
@@ -373,7 +375,10 @@ function Fixture(props: {
       "https://github.com/acme/service/pull/383",
       "https://gitlab.com/team/tools/-/merge_requests/7",
     ];
-    if (scenario === "git-links-done" || scenario === "git-review-links-done") {
+    if (
+      scenario === "git-links-done" ||
+      scenario.startsWith("git-review-links-done")
+    ) {
       task.status = "done";
     }
   }
@@ -501,7 +506,18 @@ function Fixture(props: {
             "codeReview.setFindingStatus",
           ]
         : []),
-      ...(links || scenario === "git-head" ? ["tasks.linkPullRequest"] : []),
+      ...(scenario === "no-workspace" ? ["conversations.send"] : []),
+      ...(scenario === "git-pr" ||
+      links ||
+      scenario === "no-workspace" ||
+      scenario === "git-plain" ||
+      scenario === "git-offline"
+        ? ["tasks.update"]
+        : []),
+      ...((links && scenario !== "git-review-links-done-readonly") ||
+      scenario === "git-head"
+        ? ["tasks.linkPullRequest"]
+        : []),
       ...(linkedReview && scenario !== "git-review-links-legacy"
         ? ["codeReview.pullRequests", "codeReview.reviewPullRequests"]
         : []),
@@ -726,6 +742,7 @@ function Fixture(props: {
       linkedUrl?: string;
       action?: string;
       taskId?: string;
+      status?: string;
       conversationId?: string;
       beforeSeq?: number;
       projectId?: string;
@@ -751,6 +768,28 @@ function Fixture(props: {
       ...sent(),
       `${target}.${action} ${[scope.directoryId, call.path ?? call.message ?? ""].filter((part) => part !== undefined && part !== "").join(" ")}`.trim(),
     ]);
+    if (target === "tasks" && action === "update") {
+      if (
+        scope.taskId !== task.id ||
+        (scope.status !== "later" && scope.status !== "done")
+      ) {
+        throw new Error("Unexpected task change");
+      }
+      sent.set([...sent(), `status ${scope.taskId} ${scope.status}`]);
+      const updated = { ...task, status: scope.status };
+      host.state.update((state) => ({
+        ...state,
+        targets: {
+          ...state.targets,
+          "tasks.t2": {
+            version: 2,
+            revisions: {},
+            sections: { task: updated, activity: [] },
+          },
+        },
+      }));
+      return { task: updated };
+    }
     if (target === "tasks" && action === "skipBugReview") {
       return { task };
     }
@@ -1561,7 +1600,10 @@ function Fixture(props: {
     }
     if (action === "status") {
       if (git && !chat) {
-        if (scenario === "git-links-offline") {
+        if (scenario === "git-plain") {
+          return plainStatus;
+        }
+        if (scenario === "git-links-offline" || scenario === "git-offline") {
           throw new WireError("timeout", "Workspace unavailable");
         }
         checkoutRevision += 1;

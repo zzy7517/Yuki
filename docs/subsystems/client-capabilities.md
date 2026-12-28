@@ -84,7 +84,7 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 [主机装配](../../apps/host/src/product.ts)统一持有操作和状态的注销函数。[协作](../../apps/host/src/collab/wire.ts)和 [LayerFS](../../apps/host/src/layerfs-ops.ts)分别注册各自的操作并返回清理函数。[项目 Git 操作](../../apps/host/src/project-git-ops.ts)每注册成功一项就交给主机登记。后续注册发生冲突时，主机按相反顺序撤销本次注册，保留原有操作。[生命周期测试](../../apps/host/test/product-dispose.test.ts)覆盖注册冲突和正常释放，确认连接仍打开时已释放的操作不可调用。
 
-[审阅范围选择器](../../apps/client/src/pages/chat/workspace-review-picker.tsx)需要当前任务已有保存的链接、独立代码审查动作可用，且主机同时声明 `codeReview.pullRequests` 和 `codeReview.reviewPullRequests`。缺少任一条件时沿用当前工作区的能力判断。选择和取消都不读取远端差异。[工作区加载器](../../apps/client/src/pages/chat/workspace-change-loader.ts)负责本地差异队列、缓存和自动刷新。[关联 PR](../../apps/client/src/pages/chat/workspace-pr-review.ts)只读，首次显示快照后等待同版本的导览。显式刷新时等新报告校验通过再换版本，失败可重试。[解除关联](../../postmortem/117-linked-review-refresh-progress.md)会关闭包含该链接的标签页。关闭标签页或切换主机后丢弃迟到的回执。见[桌面和手机测试](../../apps/client/test/composer-git.test.tsx)。
+[审阅范围选择器](../../apps/client/src/pages/chat/workspace-review-picker.tsx)需要当前任务已有保存的链接、独立代码审查动作可用，且主机同时声明 `codeReview.pullRequests` 和 `codeReview.reviewPullRequests`。缺少任一条件时沿用当前工作区的能力判断。已完成任务仍可审阅已有链接，修改关联需要单独的 `tasks.linkPullRequest`。选择和取消都不读取远端差异。[工作区加载器](../../apps/client/src/pages/chat/workspace-change-loader.ts)负责本地差异队列、缓存和自动刷新。[关联 PR](../../apps/client/src/pages/chat/workspace-pr-review.ts)只读，首次显示快照后等待同版本的导览。显式刷新时等新报告校验通过再换版本，失败可重试。[解除关联](../../postmortem/117-linked-review-refresh-progress.md)会关闭包含该链接的标签页。关闭标签页或切换主机后丢弃迟到的回执。见[桌面和手机测试](../../apps/client/test/composer-git.test.tsx)。
 
 任务聊天直接显示主机推送的 [PR 交付请求](tasks.md#任务-pr-交付)。[系统消息解析](../../packages/client-contracts/src/system-notice.ts)区分手动请求和自动步骤，[聊天面板](../../apps/client/src/pages/chat/system-notice.tsx)沿用交付按钮的名称。无法识别的事件沿用主机提供的简短文字。客户端不自行追加消息，见[显示测试](../../apps/client/test/system-notices.test.tsx)。
 
@@ -126,6 +126,14 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 `agents.resolveRuntime` 启用[运行配置选择器](../../apps/client/src/pages/settings/agents/runtime.tsx)。客户端按主机给出的模型和思考等级绘制选项。提供 `agents.update` 时，Leader 旁显示「自定义智能体」。只展示普通具名记录，排除系统角色和 `runtimeOnly`。新建和删除分别检查主机权限。旧运行配置主机没有引用保护，客户端在这类主机上隐藏删除按钮。客户端用 `conversations.setModelOverride` 判断项目聊天里能否选具名智能体，避免把具名 ID 发给只接受运行配置的旧接口。已有聊天和任务按 [ADR-0009](../adr/0009-agent-and-runtime-selection.md) 只为 `runtimeOnly` 提供运行配置入口。全局 Leader 提示词用 `conversations.setLeaderInstructions`；项目不再有独立的项目默认运行配置（`projects.setRuntime` 已移除）。不提供这些能力的旧主机沿用现有的具名智能体入口。详见[项目聊天](../project-leader.md)。
 
 选全局 Leader 时（选择器的 `purpose` 是 `leader`，或者输入框里换的正是全局 Leader 的配置），主机说了不能当的智能体和运行方式（`AgentView.canLead`、`AgentRuntimeInfo.canLead` 为 false）被提前拿掉并写明原因，见[项目聊天](../project-leader.md#运行时边界)。为 Leader 新建智能体的入口打开的表单也拿掉不能当的运行方式，为别的用途新建的照旧。这个判断来自主机：字段缺席的旧主机什么都不拿掉，会话开不成时仍由主机拒绝。
+
+### Leader 资料
+
+主机声明 `conversations.setLeaderProfile` 且 `conversations.leaderProfile` 已到达时，设置页才显示[资料编辑区](../../apps/client/src/pages/settings/leader-settings.tsx)。[主机](../../apps/host/src/conversations/leader-profile.ts)把显示名和图片保存在当前主机的 `leader.profile`，更新时只写调用方提供的字段，空字符串恢复默认。显示名去掉首尾空白后最多 64 个 UTF-16 码元，头像用缩小后的内嵌图片，包含前缀和 Base64 的字符串上限为 512 KiB。主机检查编码、媒体类型与[文件头](../../apps/host/src/media-header.ts)，校验失败时保留原资料。未设置时两项均为空字符串。保存的数据无法解析或字段不合法时，主机发布 `null`，设置页提示无法读取，主机拒绝写入以保留原记录。
+
+[状态投影](../../packages/host-core/src/wire.ts)只为显式复制并冻结的扁平快照复用版本号。资料变化时生成新快照，普通可变区段仍逐次计算版本。更换运行配置和重启主机都保留资料，其他已连接的客户端通过会话状态推送同步。资料只用于显示，不改智能体记录、提示词或记忆。
+
+[消息署名](../../apps/client/src/pages/chat/message/sender.tsx)按全局聊天和当前回复者、或任务消息的 Leader 角色识别。同一智能体作为 Worker 或在普通聊天中发言时仍显示自己的资料。验证见[主机角色测试](../../apps/host/test/leader-roles.test.ts)和[工作区交互测试](../../apps/client/test/leader-workspace.test.tsx)。
 
 ## 桌面启动
 

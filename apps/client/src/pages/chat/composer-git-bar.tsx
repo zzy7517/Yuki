@@ -1,11 +1,14 @@
 import type { WorkspaceTarget } from "@yuki/client-contracts";
-import { computed, type JSX, signal, View } from "nsh";
+import { computed, type JSX, signal, type Signal, View } from "nsh";
 import { Label, row, space } from "../../ui";
 import { useHost } from "../../services/host";
 import { ReviewEntry } from "./workspace-review-picker";
 import { Branch, ChangeSummary } from "./workspace-git-badges";
 import { DeliveryActions } from "./delivery-dialog";
-import { ComposerPullRequests } from "./pull-request-links";
+import {
+  ComposerPullRequests,
+  type ComposerPullRequestProps,
+} from "./pull-request-links";
 import { createDelivery, deliveryStatus } from "./workspace-delivery";
 import type { ComposerWorkspace } from "./workspace-links";
 import {
@@ -17,6 +20,7 @@ import {
 
 interface BarProps {
   workspace: ComposerWorkspace;
+  afterBranch?: () => JSX.Element;
   links?: string[] | undefined;
   phone: boolean;
   narrow: boolean;
@@ -43,6 +47,33 @@ export function ComposerGitBar(props: BarProps): JSX.Element {
         return <GitBar {...props} state={state} target={target} />;
       }}
     </Each>
+  );
+}
+
+/** A read-only task or an unavailable checkout can still show linked pull requests. */
+export function PullRequestBar(
+  props: ComposerPullRequestProps & {
+    center: ComposerWorkspace["center"];
+    narrow: boolean;
+    selection?: Signal<ReadonlySet<string> | undefined>;
+  },
+): JSX.Element {
+  return (
+    <>
+      <ComposerPullRequests {...props} />
+      <If when={props.center && props.target}>
+        {(target) => (
+          <ReviewEntry
+            center={props.center}
+            selection={props.selection}
+            target={target()}
+            links={props.links}
+            phone={props.phone}
+            narrow={props.narrow}
+          />
+        )}
+      </If>
+    </>
   );
 }
 
@@ -114,9 +145,17 @@ function GitBar(
         return (
           <View
             testID="composer-git-bar"
-            style={{ ...row, flex: 1, gap: space[4], minWidth: 0 }}
+            style={{
+              ...row,
+              flex: 1,
+              gap: space[4],
+              minWidth: 0,
+              flexWrap: "wrap",
+              justifyContent: "flex-end",
+            }}
           >
             <Branch status={current()} />
+            {props.afterBranch?.()}
             <ComposerPullRequests
               current={delivery?.view()?.pr ?? fallback()}
               links={props.links}
@@ -170,6 +209,7 @@ function GitBar(
   return (
     <>
       {bar}
+      <If when={checkout().length === 0}>{props.afterBranch?.()}</If>
       <If
         when={
           checkout().length === 0 &&
@@ -177,18 +217,13 @@ function GitBar(
           (props.links?.length ?? 0) > 0
         }
       >
-        <ComposerPullRequests
+        <PullRequestBar
           current={null}
           links={props.links}
           target={props.target}
           editor={linkEditor}
-          phone={props.phone}
-        />
-        <ReviewEntry
           center={props.workspace.center}
           selection={reviewSelection}
-          links={props.links}
-          target={props.target}
           phone={props.phone}
           narrow={props.narrow}
         />

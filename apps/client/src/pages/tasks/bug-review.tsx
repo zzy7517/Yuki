@@ -4,8 +4,6 @@ import type {
   TaskBugReviewTargetView,
   TaskBugReviewView,
   TimelineSection,
-  WorkspacePullRequestView,
-  WorkspaceTarget,
 } from "@yuki/client-contracts";
 import { type JSX, signal, View } from "nsh";
 import {
@@ -27,10 +25,6 @@ import {
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { ConversationTimeline } from "../chat/conversation-timeline";
-import { ComposerGitBar } from "../chat/composer-git-bar";
-import { ComposerPullRequests } from "../chat/pull-request-links";
-import type { ComposerWorkspace } from "../chat/workspace-links";
-import { ReviewEntry } from "../chat/workspace-review-picker";
 import { chatGutter } from "./reading-column";
 
 function ReviewTimeline(props: { id: string; phone: boolean }): JSX.Element {
@@ -185,18 +179,10 @@ function ReviewFindingsList(props: { review: TaskBugReviewView }): JSX.Element {
   );
 }
 
-/** Keep Git and Bug Review on one row, including the legacy PR-only and read-only cases. */
-export function TaskComposerStatusStrip(props: {
+export function BugReviewBadge(props: {
   taskId: string;
   review: TaskBugReviewView | undefined;
-  pr: WorkspacePullRequestView | null;
-  links: string[] | undefined;
-  target: WorkspaceTarget | undefined;
-  workspace: ComposerWorkspace | undefined;
-  center?: ComposerWorkspace["center"];
-  narrow: boolean;
   phone: boolean;
-  standalone?: boolean;
   onOpenTask: (taskId: string) => void;
 }): JSX.Element {
   const host = useHost();
@@ -215,154 +201,96 @@ export function TaskComposerStatusStrip(props: {
   }
 
   return (
-    <If
-      when={
-        props.workspace?.target() !== undefined ||
-        (host.can("tasks.linkPullRequest") && (props.links?.length ?? 0) > 0) ||
-        props.pr !== null ||
-        props.review !== undefined
-      }
-    >
-      <View
-        testID="composer-status-strip"
-        style={{
-          ...row,
-          justifyContent: "flex-end",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: space[8],
-          ...(props.standalone === true
-            ? {
-                flexShrink: 0,
-                paddingHorizontal: props.phone ? space[12] : chatGutter,
-                paddingTop: space[8],
-              }
-            : {}),
-        }}
-      >
-        <If when={props.workspace}>
-          {(workspace) => (
-            <ComposerGitBar
-              workspace={workspace()}
-              links={props.links}
-              phone={props.phone}
-              narrow={props.narrow}
+    <If when={props.review}>
+      {(review) => {
+        const status = (): string => reviewStatusText(review());
+        const reviewerName = (): string =>
+          host.agent(review().agentId)?.name ?? review().agentId;
+        const reviewTooltip = (): string => {
+          const num = review().reviewTaskNumber;
+          return num !== undefined && num !== null
+            ? `#${String(num)} · ${reviewerName()} · ${status()}`
+            : `${reviewerName()} · ${status()}`;
+        };
+        const hasSubtask = (): boolean => {
+          const id = review().reviewTaskId;
+          return id !== undefined && id !== null && id !== "";
+        };
+        return (
+          <>
+            <Button
+              testID="bug-review-badge"
+              tone="plain"
+              size={pillSize()}
+              icon={reviewIcon(review())}
+              iconSize={icon.sm}
+              label={status()}
+              tooltip={reviewTooltip()}
+              labelVariant="caption"
+              labelWeight={weight.medium}
+              labelTone={reviewTone(review())}
+              expanded={!hasSubtask() && open()}
+              onPress={() => {
+                const subtaskId = review().reviewTaskId;
+                if (
+                  subtaskId !== undefined &&
+                  subtaskId !== null &&
+                  subtaskId !== ""
+                ) {
+                  props.onOpenTask(subtaskId);
+                } else {
+                  open.set(true);
+                }
+              }}
             />
-          )}
-        </If>
-        <If when={!props.workspace?.target()}>
-          <ComposerPullRequests
-            current={props.pr}
-            links={props.links}
-            target={props.target}
-            phone={props.phone}
-          />
-          <If when={props.standalone === true ? props.target : undefined}>
-            {(target) => (
-              <ReviewEntry
-                center={props.center}
-                target={target()}
-                links={props.links}
-                narrow={props.narrow}
+            <If when={!hasSubtask() && open()}>
+              <Modal
+                title={status()}
+                width={dialogWidth.lg}
+                height={props.phone ? "100%" : dialogHeight}
                 phone={props.phone}
-              />
-            )}
-          </If>
-        </If>
-        <If when={props.review}>
-          {(review) => {
-            const status = (): string => reviewStatusText(review());
-            const reviewerName = (): string =>
-              host.agent(review().agentId)?.name ?? review().agentId;
-            const reviewTooltip = (): string => {
-              const num = review().reviewTaskNumber;
-              return num !== undefined && num !== null
-                ? `#${String(num)} · ${reviewerName()} · ${status()}`
-                : `${reviewerName()} · ${status()}`;
-            };
-            const hasSubtask = (): boolean => {
-              const id = review().reviewTaskId;
-              return id !== undefined && id !== null && id !== "";
-            };
-            return (
-              <>
-                <Button
-                  testID="bug-review-badge"
-                  tone="plain"
-                  size={pillSize()}
-                  icon={reviewIcon(review())}
-                  iconSize={icon.sm}
-                  label={status()}
-                  tooltip={reviewTooltip()}
-                  labelVariant="caption"
-                  labelWeight={weight.medium}
-                  labelTone={reviewTone(review())}
-                  expanded={!hasSubtask() && open()}
-                  onPress={() => {
-                    const subtaskId = review().reviewTaskId;
-                    if (
-                      subtaskId !== undefined &&
-                      subtaskId !== null &&
-                      subtaskId !== ""
-                    ) {
-                      props.onOpenTask(subtaskId);
-                    } else {
-                      open.set(true);
-                    }
-                  }}
-                />
-                <If when={!hasSubtask() && open()}>
-                  <Modal
-                    title={status()}
-                    width={dialogWidth.lg}
-                    height={props.phone ? "100%" : dialogHeight}
-                    phone={props.phone}
-                    onClose={() => {
-                      open.set(false);
+                onClose={() => {
+                  open.set(false);
+                }}
+              >
+                <View style={{ ...grow, gap: space[8], padding: space[12] }}>
+                  <View
+                    style={{
+                      ...row,
+                      alignItems: "center",
+                      justifyContent: "space-between",
                     }}
                   >
-                    <View
-                      style={{ ...grow, gap: space[8], padding: space[12] }}
+                    <Label>{reviewerName()}</Label>
+                    <If
+                      when={
+                        host.can("tasks.skipBugReview") &&
+                        canSkipReview(review().phase)
+                      }
                     >
-                      <View
-                        style={{
-                          ...row,
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                        }}
-                      >
-                        <Label>{reviewerName()}</Label>
-                        <If
-                          when={
-                            host.can("tasks.skipBugReview") &&
-                            canSkipReview(review().phase)
-                          }
-                        >
-                          <Button
-                            label={uiText("bugReviewSkip")}
-                            busy={busy()}
-                            onPress={() => void skip()}
-                          />
-                        </If>
+                      <Button
+                        label={uiText("bugReviewSkip")}
+                        busy={busy()}
+                        onPress={() => void skip()}
+                      />
+                    </If>
+                  </View>
+                  <SmoothScroll style={{ maxHeight: findingsHeight }}>
+                    <ReviewFindingsList review={review()} />
+                  </SmoothScroll>
+                  <If when={review().conversationId}>
+                    {(id) => (
+                      <View style={grow}>
+                        <ReviewTimeline id={id()} phone={props.phone} />
                       </View>
-                      <SmoothScroll style={{ maxHeight: findingsHeight }}>
-                        <ReviewFindingsList review={review()} />
-                      </SmoothScroll>
-                      <If when={review().conversationId}>
-                        {(id) => (
-                          <View style={grow}>
-                            <ReviewTimeline id={id()} phone={props.phone} />
-                          </View>
-                        )}
-                      </If>
-                    </View>
-                  </Modal>
-                </If>
-              </>
-            );
-          }}
-        </If>
-      </View>
+                    )}
+                  </If>
+                </View>
+              </Modal>
+            </If>
+          </>
+        );
+      }}
     </If>
   );
 }

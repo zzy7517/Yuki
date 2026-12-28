@@ -574,6 +574,14 @@ export interface ConversationInfo {
   updatedAt: number;
 }
 
+/** Host-wide display overrides for the global Leader. Empty values restore the default. */
+export interface LeaderProfile {
+  name: string;
+  avatarSeed: string;
+}
+
+export const leaderNameLimit = 64;
+
 /** The free chat that is the global Leader's door: its agent coordinates across projects. */
 export interface GlobalLeaderView {
   conversationId: string;
@@ -707,6 +715,7 @@ export interface ConversationSections {
 /** What the `conversations` target shows beside its list. */
 export interface ConversationListSections {
   leaderInstructions?: string;
+  leaderProfile?: LeaderProfile | null;
   memory?: MemorySettings;
   list: ConversationSummary[];
   archiveCounts: { chat: number; group: number };

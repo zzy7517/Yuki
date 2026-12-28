@@ -33,6 +33,7 @@ import type {
   DeletedAgentView,
   DeletedProjectView,
   GlobalLeaderView,
+  LeaderProfile,
   MachineView,
   MemberView,
   OccupancyView,
@@ -92,6 +93,7 @@ export const STATE_TARGET_SECTIONS = {
     "replySuggestions",
     "settings",
     "leaderInstructions",
+    "leaderProfile",
     "memory",
     "globalLeader",
     "occupied",
@@ -245,6 +247,7 @@ export interface StaticStateSectionPayloads {
     replySuggestions: boolean;
     settings: ChatNamingSettings;
     leaderInstructions: string;
+    leaderProfile: LeaderProfile | null;
     memory: MemorySettings;
     globalLeader: GlobalLeaderView | null;
     occupied: OccupancyView[];

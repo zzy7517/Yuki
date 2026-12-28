@@ -156,6 +156,16 @@ test("linked PR selection permits local review without reading any remote diff, 
   }
 });
 
+test("a finished task can review saved links without permission to edit them", async () => {
+  const app = await openAt("git-review-links-done-readonly", 390);
+  await app.waitFor(review);
+  expect(app.shows(links)).toBe(false);
+  await app.press(review);
+  await app.press(service);
+  await app.press(selectedPRs);
+  await app.waitFor("text:Verify the login contract.");
+});
+
 test("linked PR review on finished tasks stays read-only and closing the picker does no work", async () => {
   const app = await openAt("git-review-links-done", 390);
   await app.waitFor(links);
@@ -222,6 +232,64 @@ test("linked PR review identifies inaccessible sources, retries the same selecti
   await app.waitUntil(() =>
     requests(app).includes('"snapshotId":"snapshot-3"'),
   );
+});
+
+const complete = "id:composer-task-done";
+const later = "id:composer-task-later";
+
+for (const scenario of ["no-workspace", "git-plain", "git-offline"]) {
+  test(`task status shortcuts work without a checkout (${scenario})`, async () => {
+    const app = await openAt(scenario);
+    await app.waitFor("id:conversation-composer");
+    if (scenario !== "no-workspace") {
+      await app.waitUntil(() => requests(app).includes("taskWorkspace.status"));
+    }
+    expect(app.shows(pr)).toBe(false);
+    expect(app.shows(later)).toBe(true);
+    await app.press(later);
+    await app.waitUntil(() => requests(app).includes("status t2 later"));
+    await app.press(complete);
+    await app.waitUntil(() => requests(app).includes("status t2 done"));
+  });
+}
+
+test("task status shortcuts sit before the PR and update only the current task", async () => {
+  const app = await openAt("git-pr");
+  await app.waitFor(pr);
+  expect(app.shows(complete)).toBe(true);
+  expect(app.shows(later)).toBe(true);
+  const x = (id: string): number => expectPresent(app.layout(id)).x;
+  expect(x("id:composer-git-branch")).toBeLessThan(x(complete));
+  expect(x(complete)).toBeLessThan(x(later));
+  expect(x(later)).toBeLessThan(x(pr));
+  await app.press(later);
+  await app.waitUntil(() => requests(app).includes("status t2 later"));
+  expect(app.shows(later)).toBe(false);
+  await app.press(complete);
+  await app.waitUntil(() => requests(app).includes("status t2 done"));
+  expect(app.shows(complete)).toBe(false);
+  expect(app.shows("id:conversation-composer")).toBe(false);
+  expect(requests(app)).not.toContain("requestDelivery");
+});
+
+test("task status shortcuts and the PR fit on a phone", async () => {
+  const app = await openAt("git-review-links", 320);
+  await app.waitFor(pr);
+  for (const id of [
+    "id:composer-git-branch",
+    complete,
+    later,
+    pr,
+    links,
+    changes,
+    review,
+    menu,
+  ]) {
+    expect(app.shows(id)).toBe(true);
+    const bounds = expectPresent(app.layout(id));
+    expect(bounds.x).toBeGreaterThanOrEqual(0);
+    expect(bounds.x + bounds.width).toBeLessThanOrEqual(320);
+  }
 });
 
 test("task review opens the changes tab beside Create PR and runs a single read-only review", async () => {
@@ -562,6 +630,8 @@ test("task PR links deduplicate the current branch and never change delivery", a
 test("finished tasks keep linked PRs available without editing on a phone", async () => {
   const app = await openAt("git-links-done", 390);
   await app.waitFor(links);
+  expect(app.shows(complete)).toBe(false);
+  expect(app.shows(later)).toBe(false);
   await app.press(links);
   await app.waitFor("text:gitlab.com/team/tools#7");
   expect(app.shows("label:PR URL")).toBe(false);
@@ -584,6 +654,8 @@ test("saved PRs remain available when the checkout cannot be read", async () => 
 test("no write controls without request capability and incomplete stats show files", async () => {
   const app = await openAt("git-read");
   await app.waitFor(`${changes} >> text:5 files`);
+  expect(app.shows(complete)).toBe(false);
+  expect(app.shows(later)).toBe(false);
   await app.waitUntil(() => requests(app).includes("taskWorkspace.delivery"));
   expect(app.shows(primary)).toBe(false);
   expect(app.shows(menu)).toBe(false);

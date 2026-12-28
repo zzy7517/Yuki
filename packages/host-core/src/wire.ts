@@ -15,6 +15,18 @@ import { createHash } from "node:crypto";
 export { Args } from "./args";
 export { RefusalError as Refusal } from "./refusal";
 
+const snapshotRevisions = new WeakMap<object, string>();
+
+/** Copy and freeze a flat section so repeated projections can reuse its content revision.
+ * Ordinary readers may return the same mutable object and must still hash on every projection. */
+export function immutableSection<
+  T extends Record<keyof T, string | number | boolean | null>,
+>(value: T): Readonly<T> {
+  const snapshot = Object.freeze({ ...value });
+  snapshotRevisions.set(snapshot, revisionOf(snapshot));
+  return snapshot;
+}
+
 /**
  * Low-level state projection helper over `wire.stateOf` without product catalog bounds (used by
  * generic pipe transport tests, analogous to `wire.handle` vs `op`). Product modules use `publish`.
@@ -74,6 +86,12 @@ export function publish<T extends KnownStateTarget>(
 
 /** A cheap signature of a section's content: equal means the section did not change. */
 function revisionOf(value: unknown): string {
+  if (typeof value === "object" && value !== null) {
+    const cached = snapshotRevisions.get(value);
+    if (cached !== undefined) {
+      return cached;
+    }
+  }
   return createHash("sha256")
     .update(JSON.stringify(value))
     .digest("hex")

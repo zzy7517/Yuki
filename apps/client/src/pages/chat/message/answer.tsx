@@ -82,7 +82,7 @@ export function MessageAnswer(input: MessagePart): JSX.Element {
     minAnswerHeight,
     pieces,
     mentionRefs,
-    accessibleReplyName,
+    sender,
   } = model;
   let reply: ViewRef | undefined = undefined;
   const activePlan = computed(() => latestPlanOf(content().steps));
@@ -168,7 +168,7 @@ export function MessageAnswer(input: MessagePart): JSX.Element {
                   plugins={pluginsFor(item())}
                   streaming={active()}
                   label={uiText("replyOf", {
-                    name: accessibleReplyName(),
+                    name: sender.accessibleName(),
                   })}
                   onSelectionChange={(event) =>
                     props.onSelectionChange?.(event, reply)

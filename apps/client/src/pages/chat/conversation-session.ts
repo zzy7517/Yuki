@@ -1,5 +1,5 @@
+import { leaderName } from "../../services/leader";
 import type { GlobalLeaderView, ProjectView } from "@yuki/client-contracts";
-import { uiText } from "../../i18n";
 import { conversationProjects } from "../../services/bindings";
 import { follow, useHost } from "../../services/host";
 import { createConversationState } from "./conversation-state";
@@ -46,7 +46,7 @@ export function createConversationSession(
       : (info() ?? summary() ?? draftSummary())?.directAgentId;
   const title = (): string =>
     props.taskSession?.title() ??
-    (globalHome() ? uiText("globalLeader") : undefined) ??
+    (globalHome() ? leaderName(host) : undefined) ??
     info()?.name ??
     summary()?.name ??
     draftSummary()?.name ??

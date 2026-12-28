@@ -14,6 +14,7 @@ import type {
   ConversationSummary,
   ChatNamingSettings,
   GlobalLeaderView,
+  LeaderProfile,
 } from "./product";
 import type {
   MemorySource,
@@ -27,6 +28,7 @@ import type {
 import type { AttachmentView } from "./attachments";
 
 export interface ConversationArgs {
+  setLeaderProfile: Partial<LeaderProfile>;
   setLeaderInstructions: { instructions: string };
   /** Open a new independent project chat for the named agent. It uses all project directories, primary first. */
   openProjectChat: {
@@ -344,6 +346,7 @@ export interface HistoryResult {
 }
 
 export interface ConversationResults {
+  setLeaderProfile: LeaderProfile;
   setLeaderInstructions: { instructions: string };
   openProjectChat: { conversation: ConversationSummary; draft?: true };
   create: { conversation: ConversationSummary; draft?: true };

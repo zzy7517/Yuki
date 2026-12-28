@@ -1,3 +1,4 @@
+import { leaderName } from "../../services/leader";
 import { RuntimeButton } from "../settings/agents/runtime";
 import type { AgentView } from "@yuki/client-contracts";
 import { type ViewRef, effect, signal, untracked, View, type JSX } from "nsh";
@@ -88,7 +89,7 @@ export function GlobalLeaderHome(props: {
   return (
     <View style={{ ...grow, backgroundColor: c().canvas }}>
       <Header
-        title={uiText("globalLeader")}
+        title={leaderName(host)}
         layout={props.layout}
         onBack={props.onBack}
         leading={

@@ -160,7 +160,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 107  | 2026-12-28 | [无项目的历史任务导致客户端收不到项目列表](107-project-list-null-task.md)                                                            | PR #426           |
 | 108  | 2026-12-28 | [主机启动失败后残留部分项目 Git 操作](108-project-registration-rollback.md)                                                          | PR #426           |
 | 109  | 2026-12-28 | [LayerFS 幽灵槽与孤儿重复槽占满 16/16 槽位导致新建工作区失败，且 UI 漏算并因单个 Busy 槽放弃腾槽](109-layerfs-ghost-orphan-slots.md) | #491              |
-| 110  | 2026-12-28 | [工作区出现新提交时丢失关联 PR 的选择](110-pr-picker-head-change.md)                                                                 | PR #436           |
+| 110  | 2026-12-28 | [手机「更多」页的未读提示挡住设置入口](110-unread-covered-phone-settings.md)                                                         | PR #438           |
 | 111  | 2026-12-28 | [联合审阅缺了导览仍复用旧报告](111-incomplete-linked-review-cache.md)                                                                | PR #436           |
 | 112  | 2026-12-28 | [勾选较多 PR 时客户端先于主机结束等待](112-linked-pr-read-timeout.md)                                                                | PR #436           |
 | 113  | 2026-12-28 | [切换主机后关联 PR 审阅无法重试](113-linked-review-host-switch.md)                                                                   | PR #436           |
@@ -168,3 +168,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 115  | 2026-12-28 | [交付中断后，下一条用户消息被记成了本轮输入](115-delivery-recovery-queued-message.md)                                                | PR #436           |
 | 116  | 2026-12-28 | [联合审阅丢了后一个 PR 的建议，仍显示完整](116-linked-review-missing-findings.md)                                                    | PR #436           |
 | 117  | 2026-12-28 | [刷新关联 PR 时丢失上一次的阅读进度](117-linked-review-refresh-progress.md)                                                          | PR #436           |
+| 118  | 2026-12-28 | [工作区出现新提交时丢失关联 PR 的选择](118-pr-picker-head-change.md)                                                                 | PR #436           |

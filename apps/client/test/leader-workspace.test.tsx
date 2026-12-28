@@ -1970,6 +1970,7 @@ test("Leader settings offer a runtime and instructions in place of the roster", 
   await app.press("id:subscription-bar >> label:Settings");
   await app.waitFor("id:settings-page >> text:Default Leader");
   expect(app.shows("id:settings-page >> text:Instructions")).toBe(true);
+  expect(app.shows("id:settings-page >> label:Display name")).toBe(false);
   expect(app.shows("id:settings-page >> text:Ben")).toBe(false);
   expect(app.shows("id:settings-page >> text:Agents")).toBe(false);
   expect(app.shows("id:settings-page >> label:Custom agents")).toBe(true);
@@ -1981,6 +1982,94 @@ test("Leader settings offer a runtime and instructions in place of the roster", 
       'call:conversations.setLeaderInstructions {"instructions":"Use short reports"}',
     ),
   );
+});
+
+function profileUpdates(app: App): unknown[] {
+  const prefix = "call:conversations.setLeaderProfile ";
+  return calls(app)
+    .filter((line) => line.startsWith(prefix))
+    .map((line): unknown => JSON.parse(line.slice(prefix.length)));
+}
+
+test("Leader profile warns when stored data is unreadable", async () => {
+  const app = await workspace({
+    address: "global-home-bound-runtime-mode-broken-profile",
+  });
+  await app.press("id:subscription-bar >> label:Settings");
+  await app.waitFor(
+    "text:Could not read the Leader profile. Editing is disabled.",
+  );
+  expect(app.shows("id:settings-page >> label:Display name")).toBe(false);
+  expect(profileUpdates(app)).toEqual([]);
+});
+
+test("Leader profile updates the sidebar and replies independently of the agent", async () => {
+  const app = await workspace({
+    address: "global-home-bound-runtime-mode-profile",
+  });
+  await app.waitFor("text:Hi.");
+  await app.press("id:subscription-bar >> label:Settings");
+  const name = "id:settings-page >> label:Display name";
+  await app.waitFor(name);
+  await app.type(name, "Luna");
+  const data =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  app.onPick(() => [
+    {
+      name: "portrait.png",
+      type: "image/png",
+      data: Uint8Array.from(atob(data), (ch) => ch.codePointAt(0) ?? 0),
+    },
+  ]);
+  await app.press("label:Choose picture");
+  await app.waitFor("label:Change picture");
+  expect(app.value(name)).toBe("Luna");
+  await app.press("label:Save name");
+  await app.waitUntil(() => profileUpdates(app).length === 2);
+  expect(profileUpdates(app)).toEqual([
+    { avatarSeed: `image:data:image/png;base64,${data}` },
+    { name: "Luna" },
+  ]);
+  await app.keyboard.press("escape");
+  await app.waitFor("id:global-leader-row >> text:Luna");
+  await app.waitFor("id:reply-meta >> text:Luna");
+  await app.press("id:subscription-bar >> label:Settings");
+  await app.waitFor("label:Change picture");
+  expect(app.value(name)).toBe("Luna");
+  await app.press("label:Restore default");
+  await app.waitFor("label:Choose picture");
+  await app.clear(name);
+  await app.press("label:Save name");
+  await app.waitUntil(() => profileUpdates(app).length === 4);
+  expect(profileUpdates(app).slice(2)).toEqual([
+    { avatarSeed: "" },
+    { name: "" },
+  ]);
+  await app.keyboard.press("escape");
+  await app.waitFor("id:global-leader-row >> text:Leader");
+  await app.waitFor("id:reply-meta >> text:Ada");
+  expect(called(app, "call:agents.update ")).toBe(false);
+});
+
+test("Leader profile controls fit a narrow phone", async () => {
+  const app = await workspace({
+    address: "global-home-bound-runtime-mode-profile",
+  });
+  await app.press("id:subscription-bar >> label:Settings");
+  await app.waitFor("label:Save name");
+  await app.setViewport(320, 844);
+  await app.press("role:dialog >> label:Leader");
+  await app.waitFor("label:Save name");
+  for (const control of [
+    "Choose picture",
+    "Restore default",
+    "Display name",
+    "Save name",
+  ]) {
+    const bounds = expectPresent(app.layout(`label:${control}`));
+    expect(bounds.clipped).toBe(false);
+    expect(bounds.x + bounds.width).toBeLessThanOrEqual(320);
+  }
 });
 
 test("custom agents stay separate from launch configurations in Settings", async () => {

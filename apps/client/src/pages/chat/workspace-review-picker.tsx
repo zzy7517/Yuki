@@ -26,7 +26,7 @@ import type { ComposerWorkspace } from "./workspace-links";
 import { canReviewPullRequests } from "./workspace-pr-review";
 
 interface EntryProps {
-  selection?: Signal<ReadonlySet<string> | undefined>;
+  selection?: Signal<ReadonlySet<string> | undefined> | undefined;
   target: WorkspaceTarget;
   center: ComposerWorkspace["center"];
   status?: WorkspaceStatusView | undefined;
