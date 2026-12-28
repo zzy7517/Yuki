@@ -49,6 +49,7 @@ const agents: AgentView[] = [
     runtimeOnly: true,
   }),
   agent("gem", "Codex twin", { runtime: "acp.gemini" }),
+  agent("unknown", "Codex", { runtime: "acp.unknown" }),
 ];
 
 const project: ProjectView = {
@@ -139,8 +140,11 @@ const initialTasks: BoardTaskView[] = [
   task("task-missing", 144, "Missing agent row", {
     assigneeAgentId: "gone",
   }),
-  task("task-nologo", 143, "No logo row", {
+  task("task-gemini", 143, "Gemini row", {
     assigneeAgentId: "gem",
+  }),
+  task("task-nologo", 141, "No logo row", {
+    assigneeAgentId: "unknown",
   }),
   task(
     "task-long",
@@ -272,7 +276,7 @@ function Fixture() {
       task("unknown", 153, "Unknown", {
         status: "in_progress",
         runStatus: "running",
-        assigneeAgentId: "gem",
+        assigneeAgentId: "unknown",
       }),
     ]);
     chats.set([

@@ -1,6 +1,7 @@
 import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 import { logoSource } from "../src/components/model-logos";
+import { providerLogos } from "../src/components/provider-logos.gen";
 import { runtimeLogo } from "../src/components/runtime-logos";
 import { LOGIN_COMMANDS } from "../src/pages/settings/runtimes/status";
 
@@ -270,27 +271,30 @@ test("an agent's own runtime stays in the field and in the menu when it cannot r
   expect(app.enabled("label:Gemini CLI")).toBe(false);
 });
 
-test("Orca runtime logos keep their own colours or take the theme ink", () => {
-  const claude = expectPresent(runtimeLogo("claude", "Claude Code"));
-  expect(decodeURIComponent(String(logoSource(claude, "#ffffff")))).toContain(
-    'fill="#D97757"',
-  );
-  for (const id of ["codex", "pi", "opencode", "grok"]) {
-    const mark = expectPresent(runtimeLogo(id, id));
+test("default avatars, runtime choices and subscriptions share theme-aware LobeHub marks", () => {
+  for (const [id, brand] of [
+    ["claude", "Claude"],
+    ["codex", "OpenAI"],
+    ["cursor", "Cursor"],
+    ["vibe", "Mistral"],
+    ["grok", "Grok"],
+    ["qwen", "Qwen"],
+    ["kimi", "Kimi"],
+  ] as const) {
+    const mark = expectPresent(providerLogos.get(brand));
+    expect(runtimeLogo(id)).toBe(mark);
+    expect(runtimeLogo(brand)).toBe(mark);
+    expect(runtimeLogo(`acp.${id}`, id)).toBe(mark);
     for (const ink of ["#ffffff", "#000000"]) {
       expect(decodeURIComponent(String(logoSource(mark, ink)))).toContain(
         `fill="${ink}"`,
       );
     }
   }
-  for (const id of [
-    "vibe",
-    "qwen",
-    "cursor",
-    "antigravity",
-    "acp.amp",
-    "acp.kimi",
-  ]) {
+});
+
+test("runtimes without a matching LobeHub mark keep their existing artwork", () => {
+  for (const id of ["antigravity", "acp.amp"]) {
     const mark = runtimeLogo(id, id);
     if (mark === undefined || typeof mark === "string") {
       throw new Error(`Missing asset for ${id}`);
@@ -302,20 +306,15 @@ test("Orca runtime logos keep their own colours or take the theme ink", () => {
   expect(runtimeLogo("acp.mistral-vibe", "Mistral Vibe")).toBe(
     runtimeLogo("vibe", "vibe"),
   );
-  expect(runtimeLogo("acp.aider", "Aider")).toContain("<svg");
+  for (const id of ["pi", "opencode", "acp.aider"]) {
+    expect(runtimeLogo(id, id)).toContain("<svg");
+  }
   expect(runtimeLogo("acp.droid", "Droid")).toContain("<svg");
   expect(runtimeLogo("acp.custom", "Unknown")).toBe(undefined);
 });
 
-test("monochrome logoSource strips hardcoded Claude orange and inverted badge fills", () => {
-  const claude = expectPresent(runtimeLogo("claude", "Claude Code"));
+test("monochrome logoSource removes inverted badge fills", () => {
   const muted = "#64646b";
-  const claudeMono = decodeURIComponent(
-    String(logoSource(claude, muted, { monochrome: true })),
-  );
-  expect(claudeMono).not.toContain("#D97757");
-  expect(claudeMono).toContain(`fill="${muted}"`);
-
   const droid = expectPresent(runtimeLogo("acp.droid", "Droid"));
   const droidMono = decodeURIComponent(
     String(logoSource(droid, muted, { monochrome: true })),
@@ -325,16 +324,21 @@ test("monochrome logoSource strips hardcoded Claude orange and inverted badge fi
   expect(droidMono).not.toContain('fill="#000"');
 });
 
-test("external runtimes without a bundled icon fall back to initials", () => {
-  for (const [id, label] of [
-    ["acp.gemini", "Gemini CLI"],
-    ["acp.goose", "Goose"],
-    ["acp.cline", "Cline"],
-    ["acp.github-copilot", "GitHub Copilot"],
-  ]) {
-    expect(runtimeLogo(id, id)).toBe(undefined);
-    expect(runtimeLogo("acp.custom", label)).toBe(undefined);
+test("external runtimes prefer their id and recognize known runtime labels", () => {
+  for (const [id, label, brand] of [
+    ["acp.gemini", "Gemini CLI", "Gemini"],
+    ["acp.goose", "Goose", "Goose"],
+    ["acp.cline", "Cline", "Cline"],
+    ["acp.github-copilot", "GitHub Copilot", "GithubCopilot"],
+    ["acp.kimi-code", "Kimi Code", "Kimi"],
+    ["acp.zhipu", "智谱 GLM", "Zhipu"],
+  ] as const) {
+    const logo = expectPresent(providerLogos.get(brand));
+    expect(runtimeLogo(id, "Claude Code")).toBe(logo);
+    expect(runtimeLogo("acp.custom", label)).toBe(logo);
   }
+  expect(runtimeLogo("acp.custom", "Unknown")).toBe(undefined);
+  expect(runtimeLogo("unknown", "Claude Code")).toBe(undefined);
 });
 
 test("Antigravity uses agy acp --login and its bundled mark", async () => {

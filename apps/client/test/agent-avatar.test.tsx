@@ -127,6 +127,17 @@ test("restore on an unknown runtime uses the initial and follows a later switch 
   expect(app.viewStyle("id:saved-face")?.backgroundColor ?? null).toBe(null);
 });
 
+test("an external agent keeps its chosen character until reset to its brand", async () => {
+  const app = await editing({ runtime: "acp.gemini", seeds: ["char:Z"] });
+  expect(app.texts()).toContain("Z");
+  expect(sent(app)).toBe("Sent: ");
+  await app.press(reset);
+  await app.waitFor("id:avatar:runtime");
+  expect(app.texts()).not.toContain("Z");
+  expect(app.texts()).not.toContain("A");
+  expect(sent(app)).toBe("Sent: runtime:");
+});
+
 test("Claude Code has no backing disc, including for an old random seed", async () => {
   const app = await editing({ runtime: "claude", seeds: ["c1963253"] });
   expect(app.enabled(reset)).toBe(false);

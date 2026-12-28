@@ -9,6 +9,7 @@ import { delimiter, isAbsolute, join } from "node:path";
 import { utcInstantFromDate, type AccountUsageWindow } from "@botiverse/oar";
 import {
   SUBSCRIPTION_SOURCES,
+  providerBrand,
   usedRatioFromPercent,
   type NativeSubscriptionSource,
   type SubscriptionSource,
@@ -20,6 +21,7 @@ import {
 
 export interface MagpieCard {
   label?: string;
+  brandId?: string;
   sampledAt: number;
   windows: AccountUsageWindow[];
   cardId?: string;
@@ -219,7 +221,14 @@ function projectCards(
     publicLabel(entry.quota.provider),
   );
   for (const [provider, rows] of groups) {
-    if (!provider || provider === "vibe") {
+    // The native Vibe reader owns Mistral. A Magpie card may also include
+    // the separate Studio API budget, which must not stand for Vibe usage.
+    if (
+      !provider ||
+      provider === "vibe" ||
+      provider === "mistral" ||
+      provider === "mistral-vibe"
+    ) {
       continue;
     }
     const native = SUBSCRIPTION_SOURCES.find(
@@ -279,7 +288,9 @@ function projectCards(
         };
       } else {
         const name = providerLabel(provider);
+        const brandId = providerBrand(provider, q.icon);
         (result.accounts ??= []).push({
+          ...(brandId !== undefined && { brandId }),
           cardId: id,
           label: unique.size > 1 ? `${name} · ${index + 1}` : name,
           sampledAt,

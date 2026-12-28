@@ -590,6 +590,7 @@ function magpieReading(
     ...(source === "magpie" &&
       card.cardId !== undefined && { profileId: card.cardId }),
     ...(card.label !== undefined && { profileLabel: card.label }),
+    ...(card.brandId !== undefined && { brandId: card.brandId }),
   };
 }
 
