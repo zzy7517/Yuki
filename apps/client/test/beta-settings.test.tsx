@@ -47,17 +47,13 @@ test("multi-host Settings → Beta switches hosts via tabs and toggles LayerFS a
     urlScheme: "yuki://fixture/multi",
   });
 
-  // Beta waits for a target without probing or connecting any host.
-  await app.waitFor("id:beta-host-chooser");
-  expect(app.shows("text:Choose a host")).toBe(true);
-  expect(callsOf(app)).not.toContain("layerfs.");
-  expect(callsOf(app)).not.toContain("rustAcceleration.");
-  expect(callsOf(app)).not.toContain("sshHosts.connect");
-
-  // Pick local MacBook: LayerFS installable, Cargo installed & off.
-  await app.press("id:beta-host-chooser >> label:MacBook");
+  // Beta defaults to the local host immediately without connecting SSH.
   await app.waitFor("id:layerfs-m-local >> label:Install and enable");
   await app.waitFor("id:rust-accel-panel-m-local >> text:Installed · Off");
+  expect(app.shows("id:beta-host-chooser")).toBe(false);
+  expect(app.shows("text:Choose a host")).toBe(false);
+  expect(app.accessibility("role:tab[MacBook]")?.selected).toBe(true);
+  expect(callsOf(app)).not.toContain("sshHosts.connect");
 
   // Toggle LayerFS and Cargo on MacBook.
   await app.press("id:layerfs-m-local >> label:Install and enable");
@@ -158,14 +154,12 @@ test("phone layout renders Chinese Beta labels and switches hosts from the host 
     locale: "zh-CN",
     urlScheme: "yuki://fixture/multi",
   });
-  await app.waitFor("id:beta-host-chooser");
-  expect(app.shows("text:选择主机")).toBe(true);
-  expect(app.shows("role:tablist[编辑目标]")).toBe(true);
-  expect(app.accessibility("role:tab[MacBook]")?.selected).toBe(false);
-  await app.press("id:beta-host-chooser >> label:MacBook");
   await app.waitFor("text:LayerFS 工作空间");
   await app.waitFor("text:Rust 构建加速（huacnlee/cargo）");
   await app.waitFor("id:layerfs-m-local >> label:安装并启用");
+  expect(app.shows("text:选择主机")).toBe(false);
+  expect(app.shows("role:tablist[编辑目标]")).toBe(true);
+  expect(app.accessibility("role:tab[MacBook]")?.selected).toBe(true);
 
   expect(expectPresent(app.layout("role:tab[MacBook]")).y).toBeLessThan(
     expectPresent(app.layout("id:layerfs-m-local")).y,
@@ -187,18 +181,14 @@ test("switching hosts discards a late Rust acceleration install response from th
     locale: "en-US",
     urlScheme: "yuki://fixture/multi-slow-rust",
   });
-  await app.waitFor("id:beta-host-chooser");
-  await app.press("id:beta-host-chooser >> label:dev");
+  await app.waitFor("id:rust-accel-panel-m-local >> text:Installed · Off");
+  await app.press("role:tab[dev]");
   await app.waitFor("id:rust-accel-panel-m-dev >> label:Install");
   await app.press("id:rust-accel-panel-m-dev >> label:Install");
 
-  // Forced removal still retires an editor during a pending install.
+  // Forced removal falls back to the local host and retires the pending install cleanly.
   expect(app.enabled("role:tab[MacBook]")).toBe(false);
   await app.press("label:Toggle machines");
-  await app.waitFor("text:Host no longer available");
-  expect(app.shows("id:layerfs-m-local")).toBe(false);
-  expect(callsOf(app)).not.toContain("m-local");
-  await app.press("id:beta-host-chooser >> label:MacBook");
   await app.waitFor("id:rust-accel-panel-m-local >> text:Installed · Off");
   await app.press("id:release-slow");
   await app.waitFor("text:SlowReleased: true");
@@ -217,19 +207,20 @@ test("a view filter never chooses a Beta target, and editing never changes the f
     locale: "en-US",
     urlScheme: "yuki://fixture/multi",
   });
-  await app.waitFor("id:beta-host-chooser");
+  await app.waitFor("id:layerfs-m-local");
   expect(app.shows("text:All hosts")).toBe(false);
+  expect(app.accessibility("role:tab[MacBook]")?.selected).toBe(true);
   await app.press("label:Usage");
   await app.press("role:tab[dev]");
   await app.press("label:Beta");
-  await app.waitFor("id:beta-host-chooser");
-  expect(callsOf(app)).not.toContain("layerfs.");
-  await app.press("id:beta-host-chooser >> label:MacBook");
   await app.waitFor("id:layerfs-m-local");
+  expect(app.accessibility("role:tab[MacBook]")?.selected).toBe(true);
+  await app.press("role:tab[box]");
+  await app.waitFor("id:layerfs-m-box");
   await app.press("label:Usage");
   expect(app.accessibility("role:tab[dev]")?.selected).toBe(true);
   await app.press("label:Beta");
-  await app.waitFor("id:layerfs-m-local");
+  await app.waitFor("id:layerfs-m-box");
   app.dispose();
 });
 
@@ -261,7 +252,9 @@ test("removed filter waits for explicit recovery and a service switch clears bot
     locale: "en-US",
     urlScheme: "yuki://fixture/full-dynamic",
   });
-  await app.press("id:beta-host-chooser >> label:dev");
+  await app.waitFor("id:layerfs-m-local");
+  await app.press("role:tab[dev]");
+  await app.waitFor("id:layerfs-m-dev");
   await app.press("label:Workspaces");
   await app.press("role:tab[dev]");
   await app.press("label:Toggle machines");
@@ -270,13 +263,18 @@ test("removed filter waits for explicit recovery and a service switch clears bot
   await app.press("label:View all hosts");
   await app.waitFor("label:Scan connected hosts");
   await app.press("label:Beta");
-  await app.waitFor("text:Host no longer available");
-  await app.press("id:beta-host-chooser >> label:MacBook");
+  // Removing the chosen edit host falls back to the local host automatically.
+  await app.waitFor("id:layerfs-m-local");
   await app.press("label:Toggle machines");
+  // Re-adding dev keeps the fallback local selection instead of hijacking back.
+  expect(app.accessibility("role:tab[MacBook]")?.selected).toBe(true);
+  await app.press("role:tab[dev]");
+  await app.waitFor("id:layerfs-m-dev");
   await app.press("label:Usage");
   await app.press("role:tab[box]");
   await app.press("label:Change service");
-  await app.waitFor("id:beta-host-chooser");
+  await app.waitFor("id:layerfs-m-local");
+  expect(app.accessibility("role:tab[MacBook]")?.selected).toBe(true);
   await app.press("label:Usage");
   expect(app.accessibility("role:tab[All hosts]")?.selected).toBe(true);
   app.dispose();
@@ -299,7 +297,8 @@ test("Skills, MCP and Beta share one explicit target across global pages", async
     urlScheme: "yuki://fixture/full",
   });
   await app.press("label:Skills");
-  await app.press("id:library-host-chooser >> label:dev");
+  expect(app.accessibility("role:tab[MacBook]")?.selected).toBe(true);
+  await app.press("role:tab[dev]");
   expect(app.accessibility("role:tab[dev]")?.selected).toBe(true);
   expect(
     libraryCalls(app).some(
@@ -337,7 +336,8 @@ test("old hosts without machine libraries keep the host library even after choos
     locale: "en-US",
     urlScheme: "yuki://fixture/multi",
   });
-  await app.press("id:beta-host-chooser >> label:dev");
+  await app.waitFor("id:layerfs-m-local");
+  await app.press("role:tab[dev]");
   for (const section of ["Skills", "MCP servers"]) {
     await app.press(`label:${section}`);
     expect(app.shows("label:Edit host")).toBe(false);
@@ -345,4 +345,53 @@ test("old hosts without machine libraries keep the host library even after choos
   }
   expect(callsOf(app)).not.toContain("agents.library");
   app.dispose();
+});
+
+test("default host selection prefers local host even when not first, falls back to first host without local, and handles empty lists", async () => {
+  // 1. Primary host is second in the list: still preferred over dev.
+  const primarySecond = await open(fixture, {
+    platform: "macos",
+    width: 1280,
+    height: 920,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/multi-primary-second",
+  });
+  await primarySecond.waitFor("id:layerfs-m-local");
+  expect(primarySecond.accessibility("role:tab[MacBook]")?.selected).toBe(true);
+  expect(primarySecond.accessibility("role:tab[dev]")?.selected).toBe(false);
+  primarySecond.dispose();
+
+  // 2. No local host: defaults to the first host in sorted order (`box`),
+  //    falls back to the remaining host (`dev`) when `box` is removed, and
+  //    preserves `dev` when `box` returns.
+  const noPrimary = await open(fixture, {
+    platform: "macos",
+    width: 1280,
+    height: 920,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/no-primary-dynamic",
+  });
+  await noPrimary.waitFor("id:layerfs-m-box");
+  expect(noPrimary.accessibility("role:tab[box]")?.selected).toBe(true);
+  expect(noPrimary.accessibility("role:tab[dev]")?.selected).toBe(false);
+  // Remove `box` while `box` is active: falls back to `dev` cleanly.
+  await noPrimary.press("label:Toggle machines");
+  await noPrimary.waitFor("id:layerfs-m-dev");
+  // Re-add `box`: current `dev` selection is preserved instead of resetting to `box`.
+  await noPrimary.press("label:Toggle machines");
+  expect(noPrimary.accessibility("role:tab[dev]")?.selected).toBe(true);
+  expect(noPrimary.shows("id:layerfs-m-dev")).toBe(true);
+  noPrimary.dispose();
+
+  // 3. No hosts at all: renders the empty state cleanly.
+  const empty = await open(fixture, {
+    platform: "macos",
+    width: 1280,
+    height: 920,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/empty-machines",
+  });
+  await empty.waitFor("id:beta-host-chooser");
+  expect(empty.shows("text:No machines yet")).toBe(true);
+  empty.dispose();
 });

@@ -38,6 +38,7 @@ import {
 } from "../../ui";
 import { HostTabs } from "./host-picker";
 import { SettingsPageContainer, SettingsPageHeader } from "./layout";
+import { resolveDefaultHost } from "./overview";
 import { emptyStyle } from "./section";
 
 /** Recent lines visible before expanding a long log. */
@@ -75,20 +76,17 @@ export function LogsSettings(props: {
   const selectedId = props.hostId ?? signal<string>();
   const state = signal<LogState | undefined>();
 
-  const active = computed<SshHostView | undefined>(() => {
-    const list = hosts();
-    const picked = selectedId();
-    return picked !== undefined && picked !== ""
-      ? list.find((one) => one.id === picked)
-      : list.length === 1
-        ? list[0]
-        : undefined;
-  });
+  const active = computed<SshHostView | undefined>(() =>
+    resolveDefaultHost(hosts(), selectedId()),
+  );
   const activeId = computed(() => active()?.id);
-  // Keep the sole connection when another one is added later in the session.
+  // Pin the active SSH host so adding another host keeps the current view,
+  // and update it when the selected host is removed so re-adding it later
+  // never hijacks the active log.
   effect(() => {
-    if ((selectedId() ?? "") === "" && (activeId() ?? "") !== "") {
-      selectedId.set(activeId());
+    const next = activeId();
+    if (selectedId() !== next) {
+      selectedId.set(next);
     }
   });
 
@@ -290,7 +288,7 @@ export function LogsSettings(props: {
               }
             >
               <>
-                <If when={hosts().length > 1 || !active()}>
+                <If when={hosts().length > 1}>
                   <HostTabs
                     label={uiText("logsChooseHost")}
                     items={tabs()}
@@ -299,21 +297,20 @@ export function LogsSettings(props: {
                     phone={phone()}
                   />
                 </If>
-                <View
-                  style={{
-                    paddingHorizontal: space[16],
-                    paddingBottom: space[12],
-                  }}
-                >
-                  <Label variant="small" tone="muted">
-                    {currentTab()?.detail ??
-                      uiText(
-                        (selectedId() ?? "") !== ""
-                          ? "settingsMissingHost"
-                          : "logsChooseHost",
-                      )}
-                  </Label>
-                </View>
+                <If when={currentTab()?.detail}>
+                  {(detail) => (
+                    <View
+                      style={{
+                        paddingHorizontal: space[16],
+                        paddingBottom: space[12],
+                      }}
+                    >
+                      <Label variant="small" tone="muted">
+                        {detail()}
+                      </Label>
+                    </View>
+                  )}
+                </If>
                 <If when={active()}>
                   {(selected) => (
                     <View

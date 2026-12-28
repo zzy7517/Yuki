@@ -195,7 +195,7 @@ for (const width of [1360, 834, 390]) {
           editing,
         );
       };
-      await app.waitFor("id:beta-host-chooser");
+      await app.waitFor("id:layerfs-m-local");
       if (width === 390) {
         await app.press(back);
       }

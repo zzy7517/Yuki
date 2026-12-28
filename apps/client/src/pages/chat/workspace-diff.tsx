@@ -35,6 +35,7 @@ import {
   toggleReviewFindingSelected,
 } from "../../plugins";
 import { useHost } from "../../services/host";
+import { shortcuts } from "../../ui/behaviors";
 
 import { mix } from "../../ui/colors";
 import {
@@ -480,13 +481,13 @@ export function WorkspaceDiff(props: {
     jump.update((n) => n + 1);
   }
   keymap.bind({
-    f7: () => {
+    [shortcuts.diffNext]: () => {
       if (props.active && !props.active()) {
         return;
       }
       go(current() + 1);
     },
-    "shift+f7": () => {
+    [shortcuts.diffPrev]: () => {
       if (props.active && !props.active()) {
         return;
       }
