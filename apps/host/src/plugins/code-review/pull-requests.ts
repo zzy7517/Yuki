@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import {
   executorOf,
   linkedReviewDiff,
+  MAX_TASK_PULL_REQUESTS,
+  PULL_REQUEST_DIFF_LIMITS,
   reviewSourceLabel,
   type BoardTaskDetail,
   type CodeReviewReport,
@@ -18,9 +20,8 @@ import type { CodeReviewStore } from "./store";
 // The UI displays the exact bytes the model will see, before the review finishes.
 // Keep only a bounded set of recent selections; clients can never supply patch contents.
 const MAX_SNAPSHOTS = 8;
-const MAX_BYTES = 2 * 1024 * 1024;
-const MAX_LINKS = 32;
-const MAX_CONCURRENT = 3;
+const { batchSize, maxBytes } = PULL_REQUEST_DIFF_LIMITS;
+
 type Selection = PullRequestReviewSnapshot & {
   taskId: string;
   directoryId: string;
@@ -63,12 +64,12 @@ async function readSelection(
 > {
   if (
     urls.length === 0 ||
-    urls.length > MAX_LINKS ||
+    urls.length > MAX_TASK_PULL_REQUESTS ||
     new Set(urls).size !== urls.length
   ) {
     throw new Refusal(
       "bad_args",
-      "Select between one and 32 distinct linked pull requests.",
+      `Select between one and ${String(MAX_TASK_PULL_REQUESTS)} distinct linked pull requests.`,
     );
   }
   const workspace = ctx.readWorkspace();
@@ -85,10 +86,10 @@ async function readSelection(
   const directoryId = directory(task, requested);
   const sources: LinkedPullRequestDiff[] = [];
   let bytes = 0;
-  for (let i = 0; i < urls.length; i += MAX_CONCURRENT) {
+  for (let i = 0; i < urls.length; i += batchSize) {
     ctx.signal.throwIfAborted();
     const batch = await Promise.all(
-      urls.slice(i, i + MAX_CONCURRENT).map(async (url) => {
+      urls.slice(i, i + batchSize).map(async (url) => {
         if (!workspace.readPullRequestDiff) {
           return { url, error: "unsupported" } as const;
         }
@@ -116,7 +117,7 @@ async function readSelection(
         return source;
       }
       bytes += Buffer.byteLength(JSON.stringify(source)) + 1;
-      if (bytes > MAX_BYTES) {
+      if (bytes > maxBytes) {
         return { url: source.url, error: "too_large" };
       }
       sources.push(source);

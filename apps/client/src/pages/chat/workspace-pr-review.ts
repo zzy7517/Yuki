@@ -1,5 +1,6 @@
 import {
   linkedReviewDiff,
+  PULL_REQUEST_DIFF_LIMITS,
   reviewSourceLabel,
   type CodeReviewReport,
   type PullRequestDiffError,
@@ -121,11 +122,13 @@ export async function startPullReview(
       fail();
       return;
     }
+    const { batchSize, timeoutMs } = PULL_REQUEST_DIFF_LIMITS;
+    const batches = Math.ceil(selection.urls.length / batchSize);
     const snapshot = await host.call<PullRequestReviewResult>(
       "codeReview",
       "pullRequests",
       { ...scope, urls: selection.urls },
-      { timeoutMs: 120_000 },
+      { timeoutMs: Math.max(120_000, batches * timeoutMs + 10_000) },
     );
     if (!ownsRequest() || !available()) {
       fail();

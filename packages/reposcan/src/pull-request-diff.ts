@@ -1,7 +1,10 @@
-import type { WorkspaceDiffView } from "@yuki/client-contracts";
+import {
+  PULL_REQUEST_DIFF_LIMITS,
+  type WorkspaceDiffView,
+} from "@yuki/client-contracts";
 import { isList, isRecord } from "@yuki/json";
 import { defaultExec, linkedReview } from "./hosted-review";
-import { reviewJson } from "./hosted-review-details";
+import { oid, reviewJson } from "./hosted-review-details";
 import { readDiffOutput } from "./workspace-diff-output";
 import { validWorkspacePath } from "./workspace-file";
 import { CHANGES_MAX } from "./workspace-output";
@@ -12,9 +15,8 @@ import type {
 } from "./workspace-types";
 
 // Bound the serialized reply just as for a workspace batch, including JSON escapes.
-const MAX_BYTES = 2 * 1024 * 1024;
+const { maxBytes, timeoutMs: rpcTimeoutMs } = PULL_REQUEST_DIFF_LIMITS;
 const PAGE_SIZE = 100;
-const SHA = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/iu;
 
 function revision(
   value: unknown,
@@ -35,12 +37,7 @@ function revision(
   const baseSha = lab
     ? isRecord(value.diff_refs) && value.diff_refs.base_sha
     : isRecord(value.base) && value.base.sha;
-  if (
-    typeof headSha !== "string" ||
-    typeof baseSha !== "string" ||
-    !SHA.test(headSha) ||
-    !SHA.test(baseSha)
-  ) {
+  if (!oid(headSha) || !oid(baseSha)) {
     return undefined;
   }
   const raw = lab ? value.changes_count : value.changed_files;
@@ -121,8 +118,8 @@ export async function workspacePullRequestDiff(
     ? `projects/${encodeURIComponent(project)}/merge_requests/${number}`
     : `repos/${project}/pulls/${number}`;
   const exec = deps.exec ?? defaultExec;
-  // The remote RPC has a 35s deadline including the final revision check.
-  const deadline = Date.now() + 30_000;
+  // Leave time to send the checked snapshot back over SSH.
+  const deadline = Date.now() + rpcTimeoutMs - 5000;
   const get = async (suffix = ""): Promise<unknown> => {
     const timeoutMs = Math.max(1, Math.min(10_000, deadline - Date.now()));
     const response = await exec(
@@ -155,7 +152,7 @@ export async function workspacePullRequestDiff(
         continue;
       }
       bytes += Buffer.byteLength(JSON.stringify(view)) + 1;
-      if (bytes > MAX_BYTES) {
+      if (bytes > maxBytes) {
         truncated = true;
         break;
       }
@@ -165,7 +162,7 @@ export async function workspacePullRequestDiff(
     }
     if (
       files.length < PAGE_SIZE ||
-      bytes > MAX_BYTES ||
+      bytes > maxBytes ||
       (count !== undefined && page * PAGE_SIZE >= count) ||
       Date.now() >= deadline - 2000
     ) {
@@ -185,7 +182,7 @@ export async function workspacePullRequestDiff(
   }
   truncated ||= count !== diffs.length;
   if (diffs.length === 0 && truncated) {
-    return { error: bytes > MAX_BYTES ? "too_large" : "unavailable" };
+    return { error: bytes > maxBytes ? "too_large" : "unavailable" };
   }
   return { url, headSha, baseSha, diffs, truncated };
 }

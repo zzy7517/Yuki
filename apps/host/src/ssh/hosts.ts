@@ -26,22 +26,23 @@
  * What that asks of this file is that a call which waited re-reads its host before it writes
  * (`test`, `#askFacts`): another client may have changed or forgotten it meanwhile.
  */
-import type {
-  MachinePlaceOp,
-  MachinePlaceResults,
-  MachinePlaceReply,
-  MachineResourcesView,
-  MachineView,
-  NestedScan,
-  PlaceListing,
-  PlaceRef,
-  PlaceResolved,
-  SshConfigHostResolved,
-  SshConfigHostView,
-  SshCredentialPrompt,
-  SshFailure,
-  SshHostView,
-  SshRemoteSession,
+import {
+  PULL_REQUEST_DIFF_LIMITS,
+  type MachinePlaceOp,
+  type MachinePlaceResults,
+  type MachinePlaceReply,
+  type MachineResourcesView,
+  type MachineView,
+  type NestedScan,
+  type PlaceListing,
+  type PlaceRef,
+  type PlaceResolved,
+  type SshConfigHostResolved,
+  type SshConfigHostView,
+  type SshCredentialPrompt,
+  type SshFailure,
+  type SshHostView,
+  type SshRemoteSession,
 } from "@yuki/client-contracts";
 import { PathRules } from "@yuki/places";
 import type {
@@ -1062,7 +1063,7 @@ export class SshHosts {
     const reply = await program.request(
       "workspace.pullRequestDiff",
       req,
-      35_000,
+      PULL_REQUEST_DIFF_LIMITS.timeoutMs,
     );
     return reply;
   }

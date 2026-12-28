@@ -295,6 +295,70 @@ const reportA: CodeReviewReport = {
   findings: [sampleFinding],
 };
 
+function linkedReviewHost() {
+  return fakeHost("http://a.invalid", {
+    ops: [
+      "plugins.invokeAction",
+      "codeReview.pullRequests",
+      "codeReview.reviewPullRequests",
+    ],
+    actions: [
+      {
+        id: "yuki.code-review:run",
+        pluginId: "yuki.code-review",
+        label: "Review",
+        slots: ["changes.toolbar"],
+      },
+    ],
+  });
+}
+
+const linkedTarget = {
+  taskId: reportA.taskId,
+  directoryId: reportA.directoryId,
+};
+const linkedReport = {
+  report: { ...reportA, headSha: "version", baseRef: "linked-pr:example" },
+};
+
+asyncTest(
+  "linked PR review waits for every batch of a full selection before starting the separate review",
+  async () => {
+    const urls = Array.from(
+      { length: 32 },
+      (_, i) => `https://github.com/team/api/pull/${i + 1}`,
+    );
+    const selection = createPullReview(urls);
+    const session = signal<ChangesReview>({ phase: "pending" });
+    const timeouts: number[] = [];
+    const host = Object.assign(linkedReviewHost(), {
+      call: async (
+        _target: string,
+        action: string,
+        _args: unknown,
+        options: { timeoutMs: number },
+      ) => {
+        timeouts.push(options.timeoutMs);
+        return action === "pullRequests"
+          ? {
+              id: "version",
+              sources: urls.map((url) => ({
+                url,
+                diffs: [sampleDiff],
+                truncated: false,
+              })),
+            }
+          : linkedReport;
+      },
+    });
+    await startPullReview(host, linkedTarget, selection, session, () => true);
+    expect(session().phase).toBe("ready");
+    // Eleven batches can each take the full SSH request timeout.
+    expect(timeouts[0]).toBeGreaterThan(11 * 35_000);
+    expect(timeouts[1]).toBe(120_000);
+  },
+);
+
 asyncTest(
   "linked PR review can retry after a host switch at either request, without publishing late data",
   async () => {
@@ -304,51 +368,24 @@ asyncTest(
       const address = signal(original);
       const selection = createPullReview([url]);
       const session = signal<ChangesReview>({ phase: "pending" });
-      const target = {
-        taskId: reportA.taskId,
-        directoryId: reportA.directoryId,
-      };
       let switched = false;
-      const host = Object.assign(
-        fakeHost(original.origin, {
-          ops: [
-            "plugins.invokeAction",
-            "codeReview.pullRequests",
-            "codeReview.reviewPullRequests",
-          ],
-          actions: [
-            {
-              id: "yuki.code-review:run",
-              pluginId: "yuki.code-review",
-              label: "Review",
-              slots: ["changes.toolbar"],
-            },
-          ],
-        }),
-        {
-          address,
-          call: async (_target: string, action: string) => {
-            if (action === interrupted && !switched) {
-              switched = true;
-              address.set({ origin: "http://b.invalid" });
-            }
-            return action === "pullRequests"
-              ? {
-                  id: "version",
-                  sources: [{ url, diffs: [sampleDiff], truncated: false }],
-                }
-              : {
-                  report: {
-                    ...reportA,
-                    headSha: "version",
-                    baseRef: "linked-pr:example",
-                  },
-                };
-          },
+      const host = Object.assign(linkedReviewHost(), {
+        address,
+        call: async (_target: string, action: string) => {
+          if (action === interrupted && !switched) {
+            switched = true;
+            address.set({ origin: "http://b.invalid" });
+          }
+          return action === "pullRequests"
+            ? {
+                id: "version",
+                sources: [{ url, diffs: [sampleDiff], truncated: false }],
+              }
+            : linkedReport;
         },
-      );
+      });
       const run = async () =>
-        startPullReview(host, target, selection, session, () => true);
+        startPullReview(host, linkedTarget, selection, session, () => true);
       await run();
       expect(switched).toBe(true);
       expect(session().phase).toBe("failed");

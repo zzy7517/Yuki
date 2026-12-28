@@ -110,6 +110,13 @@ export interface CodeReviewFinding {
   createdAt: number;
 }
 
+/** One host batch runs in parallel. The client waits for all batches in the selection. */
+export const PULL_REQUEST_DIFF_LIMITS = {
+  batchSize: 3,
+  timeoutMs: 35_000,
+  maxBytes: 2 * 1024 * 1024,
+} as const;
+
 /** A read-only provider snapshot. Paths are relative to this PR, never to the task checkout. */
 export interface LinkedPullRequestDiff {
   url: string;

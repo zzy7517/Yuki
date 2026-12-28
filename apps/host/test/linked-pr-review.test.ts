@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { setImmediate } from "node:timers/promises";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import type {
   CodeReviewReport,
@@ -136,6 +137,28 @@ async function fixture() {
   };
   return { load, review, read, prompts, replies, world, link, taskId };
 }
+
+it("loads a full task in selection order with at most three concurrent PR reads", async () => {
+  const { load, read, link } = await fixture();
+  const urls = [api, web];
+  for (let i = 1; i <= 30; i++) {
+    const url = `https://github.com/team/repo/pull/${i}`;
+    await link(url);
+    urls.push(url);
+  }
+  let active = 0;
+  let peak = 0;
+  read.mockImplementation(async (_id, url) => {
+    active++;
+    peak = Math.max(peak, active);
+    await setImmediate();
+    active--;
+    return change(url);
+  });
+  const snapshot = await load(urls);
+  expect(peak).toBe(3);
+  expect(snapshot.sources.map((source) => source.url)).toEqual(urls);
+});
 
 it("retries the same linked PR snapshot after missing, invalid or incomplete reviewer output", async () => {
   const { load, review, replies, prompts } = await fixture();
