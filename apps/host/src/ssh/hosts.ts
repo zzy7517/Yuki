@@ -55,6 +55,8 @@ import type {
   WorkspaceDiffRequest,
   WorkspacePullRequestDetailsReply,
   WorkspacePullRequestDetailsRequest,
+  WorkspacePullRequestDiffRequest,
+  WorkspacePullRequestDiffReply,
   WorkspacePullRequestReply,
   WorkspacePullRequestRequest,
   WorkspaceStatusReply,
@@ -1047,6 +1049,22 @@ export class SshHosts {
     } catch {
       return { pullRequest: null };
     }
+  }
+
+  async workspacePullRequestDiff(
+    machineId: string,
+    req: WorkspacePullRequestDiffRequest,
+  ): Promise<WorkspacePullRequestDiffReply> {
+    const program = this.requireProgram(machineId);
+    if (!program.hello.capabilities.includes("workspace.pullRequestDiff")) {
+      return { error: "unsupported" };
+    }
+    const reply = await program.request(
+      "workspace.pullRequestDiff",
+      req,
+      35_000,
+    );
+    return reply;
   }
 
   async workspacePullRequestDetails(

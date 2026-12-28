@@ -203,6 +203,8 @@ esac
         isCrossRepository: false,
       };
       const linkedUrl = "https://github.com/team/other/pull/12";
+      const linkedHead = "a".repeat(40);
+      const linkedBase = "b".repeat(40);
       const setCheck = (conclusion: "FAILURE" | "SUCCESS") => {
         writeFileSync(
           join(bin, "details.json"),
@@ -225,6 +227,15 @@ esac
         join(bin, "gh"),
         `#!/bin/sh
 case "$1 $2" in
+  "api --hostname")
+    [ "$3" = github.com ] || exit 1
+    case "$4" in
+      "repos/team/other/pulls/12")
+        echo '{"number":12,"html_url":"${linkedUrl}","head":{"sha":"${linkedHead}"},"base":{"sha":"${linkedBase}"},"changed_files":1}' ;;
+      "repos/team/other/pulls/12/files?per_page=100")
+        printf '%s\\n' '[{"filename":"remote.ts","patch":"@@ -1 +1 @@\\n-old\\n+new","additions":1,"deletions":1,"status":"modified"}]' ;;
+      *) exit 1 ;;
+    esac ;;
   "pr list")
     echo '${JSON.stringify([remotePr])}' ;;
   "pr view")
@@ -314,6 +325,23 @@ esac
         }),
       ).toEqual({ pullRequest: expectedPr });
       await world.call("tasks", "linkPullRequest", { taskId, url: linkedUrl });
+      // Only the bound machine's fake gh knows this other repository.
+      expect(
+        await world.call("codeReview", "pullRequests", {
+          taskId,
+          urls: [linkedUrl],
+        }),
+      ).toMatchObject({
+        sources: [
+          {
+            url: linkedUrl,
+            headSha: linkedHead,
+            baseSha: linkedBase,
+            truncated: false,
+            diffs: [{ path: "remote.ts", plus: 1, minus: 1 }],
+          },
+        ],
+      });
       expect(
         await world.call("taskWorkspace", "pullRequest", {
           taskId,

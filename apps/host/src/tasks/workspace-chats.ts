@@ -44,6 +44,7 @@ export class WorkspaceChats {
       from?: string,
     ) => ReturnType<TaskWorkspace["diff"]>;
     diffBatch: TaskWorkspace["diffBatch"];
+    pullRequestDiff: TaskWorkspace["pullRequestDiff"];
     file: (
       taskId: string,
       path: string,
@@ -72,6 +73,10 @@ export class WorkspaceChats {
       diffBatch: this.#runtime.workspaces.workspacePanel.diffBatch.bind(
         this.#runtime.workspaces.workspacePanel,
       ),
+      pullRequestDiff:
+        this.#runtime.workspaces.workspacePanel.pullRequestDiff.bind(
+          this.#runtime.workspaces.workspacePanel,
+        ),
       file: async (taskId, path, directoryId) => {
         const view = await this.#runtime.workspaces.workspacePanel.file(
           taskId,

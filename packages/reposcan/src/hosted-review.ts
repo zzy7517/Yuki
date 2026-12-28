@@ -193,7 +193,7 @@ function parseReviewUrl(url: string, lab: boolean): ReviewLink | undefined {
 }
 
 /** Strip browser suffixes, but reject credentials and paths rewritten by URL parsing. */
-function linkedReview(raw: string): ReviewLink | undefined {
+export function linkedReview(raw: string): ReviewLink | undefined {
   if (raw.length > 4096) {
     return undefined;
   }

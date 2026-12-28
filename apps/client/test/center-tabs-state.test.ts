@@ -185,6 +185,38 @@ test("replyFileReferences extracts links and inline paths while skipping code fe
   ]);
 });
 
+test("linked PR tabs resume by set, distinguish equal-sized selections and leave workspace reviews intact", () => {
+  const target = { taskId: "t1", directoryId: "d1" };
+  const api = "https://github.com/team/api/pull/1";
+  const web = "https://github.com/team/web/pull/1";
+  const docs = "https://gitlab.com/team/docs/-/merge_requests/1";
+  const local = upsertChangesTab([], { target, guided: true });
+  const one = upsertChangesTab(local.tabs, {
+    target,
+    guided: true,
+    pullRequests: [api, web],
+  });
+  const two = upsertChangesTab(one.tabs, {
+    target,
+    guided: true,
+    pullRequests: [api, docs],
+  });
+  const resumed = upsertChangesTab(two.tabs, {
+    target,
+    guided: true,
+    pullRequests: [web, api],
+  });
+  expect(resumed.activeId).toBe(one.activeId);
+  expect(resumed.tabs).toHaveLength(3);
+  expect(resumed.tabs[0]).toBe(local.tabs[0]);
+  expect(resumed.tabs[1]).toBe(one.tabs[1]);
+  const titles = resumed.tabs.map((tab) =>
+    tab.kind === "changes" ? changesTabLabel(tab, resumed.tabs) : "",
+  );
+  expect(titles[1]).toContain("team/web#1");
+  expect(titles[2]).toContain("team/docs!1");
+});
+
 test("upsertChangesTab deduplicates per (target, working/committed), disambiguates repo labels, and refreshes", () => {
   const web = { taskId: "t1", directoryId: "d1" };
   const api = { taskId: "t1", directoryId: "d2" };

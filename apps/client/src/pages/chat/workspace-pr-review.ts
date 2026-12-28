@@ -1,0 +1,176 @@
+import {
+  linkedReviewDiff,
+  reviewSourceLabel,
+  type CodeReviewReport,
+  type PullRequestDiffError,
+  type PullRequestReviewResult,
+  type PullRequestReviewSnapshot,
+  type WorkspaceChangeView,
+  type WorkspaceDiffView,
+  type WorkspaceTarget,
+} from "@yuki/client-contracts";
+import { batch, signal, type Signal } from "nsh";
+import { uiText } from "../../i18n";
+import {
+  type ClientHost,
+  isCodeReviewEnabled,
+  isCodeReviewReport,
+} from "../../plugins";
+import { hostIdentity } from "../../services/host-storage-key";
+import { fileKeyOf } from "./workspace-change-rows";
+import type { ChangesReview } from "./workspace-review-guide";
+
+export function canReviewPullRequests(host: ClientHost): boolean {
+  return (
+    host.can("codeReview.pullRequests") &&
+    host.can("codeReview.reviewPullRequests") &&
+    isCodeReviewEnabled(host)
+  );
+}
+
+/** The tab owns the exact patches reviewed, even when changing tasks unmounts the view. */
+export function createPullReview(urls: readonly string[]): PullReview {
+  return {
+    urls,
+    snapshot: signal<PullRequestReviewSnapshot | undefined>(),
+    failure: signal<string | undefined>(),
+  };
+}
+
+export interface PullReview {
+  urls: readonly string[];
+  snapshot: Signal<PullRequestReviewSnapshot | undefined>;
+  failure: Signal<string | undefined>;
+}
+
+export function pullReviewFiles(snapshot: PullRequestReviewSnapshot): {
+  items: WorkspaceChangeView[];
+  diffs: Map<string, WorkspaceDiffView>;
+  truncated: boolean;
+} {
+  const items: WorkspaceChangeView[] = [];
+  const diffs = new Map<string, WorkspaceDiffView>();
+  for (const source of snapshot.sources) {
+    for (const file of source.diffs) {
+      const diff = linkedReviewDiff(source.url, file);
+      const { path, from, change, plus, minus } = diff;
+      items.push({ path, from, change, plus, minus, staged: false });
+      diffs.set(fileKeyOf(diff), diff);
+    }
+  }
+  return {
+    items,
+    diffs,
+    truncated: snapshot.sources.some((source) => source.truncated),
+  };
+}
+
+function failureText(error: PullRequestDiffError, url: string): string {
+  const key = {
+    unavailable: "reviewPrUnavailable",
+    unsupported: "reviewPrUnsupported",
+    changed: "reviewPrChanged",
+    unlinked: "reviewPrUnlinked",
+    too_large: "reviewPrTooLarge",
+  } as const;
+  return uiText(key[error], { pr: reviewSourceLabel(url) });
+}
+
+/** Two steps let the user read the diff immediately. The host only accepts its own snapshot ID. */
+export async function startPullReview(
+  host: ClientHost,
+  target: WorkspaceTarget,
+  selection: PullReview,
+  session: Signal<ChangesReview>,
+  stillOpen: () => boolean,
+): Promise<void> {
+  const previous = session();
+  const { taskId, directoryId } = target;
+  if (previous.phase === "running" || taskId === undefined) {
+    return;
+  }
+  const address = hostIdentity(host.address());
+  const running = { phase: "running" } as const;
+  const current = (): boolean =>
+    session() === running &&
+    stillOpen() &&
+    address === hostIdentity(host.address());
+  const fail = (message?: string): void => {
+    if (current()) {
+      batch(() => {
+        selection.failure.set(message ?? uiText("reviewPrFailed"));
+        session.set({ phase: "failed" });
+      });
+    }
+  };
+  batch(() => {
+    session.set(running);
+    selection.failure.set(undefined);
+    selection.snapshot.set(undefined);
+  });
+  const scope = { taskId, directoryId };
+  try {
+    if (!canReviewPullRequests(host)) {
+      fail();
+      return;
+    }
+    const snapshot = await host.call<PullRequestReviewResult>(
+      "codeReview",
+      "pullRequests",
+      { ...scope, urls: selection.urls },
+      { timeoutMs: 120_000 },
+    );
+    if (!current()) {
+      return;
+    }
+    if ("error" in snapshot) {
+      fail(failureText(snapshot.error, snapshot.url));
+      return;
+    }
+    if (
+      !canReviewPullRequests(host) ||
+      snapshot.sources.length !== selection.urls.length ||
+      snapshot.sources.some((source, i) => source.url !== selection.urls[i])
+    ) {
+      fail();
+      return;
+    }
+    selection.snapshot.set(snapshot);
+    if (!snapshot.sources.some((source) => source.diffs.length > 0)) {
+      session.set({ phase: "stale" });
+      return;
+    }
+    const { report } = await host.call<{ report: CodeReviewReport }>(
+      "codeReview",
+      "reviewPullRequests",
+      { ...scope, snapshotId: snapshot.id },
+      { timeoutMs: 120_000 },
+    );
+    if (!current()) {
+      return;
+    }
+    if (
+      !canReviewPullRequests(host) ||
+      !isCodeReviewReport(report) ||
+      report.taskId !== taskId ||
+      (directoryId !== undefined && report.directoryId !== directoryId) ||
+      report.headSha !== snapshot.id ||
+      !report.baseRef.startsWith("linked-pr:")
+    ) {
+      fail();
+      return;
+    }
+    const same =
+      previous.phase === "ready" && previous.report.headSha === snapshot.id
+        ? previous
+        : undefined;
+    session.set({
+      phase: "ready",
+      report,
+      guided: same?.guided ?? true,
+      read: same?.read ?? new Set(),
+    });
+  } catch {
+    fail();
+  }
+}

@@ -42,7 +42,7 @@ interface ReviewSource {
 
 interface ReadyReview {
   phase: "ready";
-  source: ReviewSource;
+  source?: ReviewSource;
   report: CodeReviewReport;
   guided: boolean;
   read: ReadonlySet<string>;
@@ -50,7 +50,7 @@ interface ReadyReview {
 
 export type ChangesReview =
   | { phase: "pending" | "failed" | "stale" }
-  | { phase: "running"; source: ReviewSource }
+  | { phase: "running"; source?: ReviewSource }
   | ReadyReview;
 
 /** Git owns membership. A missing or partial guide never hides files. */
@@ -167,6 +167,7 @@ export async function startChangesReview(
 
 export function ReviewGuideRow(props: {
   line: ReviewRow;
+  readOnly?: boolean;
   session: Signal<ChangesReview> | undefined;
   report: CodeReviewReport | undefined;
   canSend: boolean;
@@ -204,7 +205,7 @@ export function ReviewGuideRow(props: {
                 : undefined
             }
             onDismiss={
-              host.can("codeReview.setFindingStatus")
+              props.readOnly !== true && host.can("codeReview.setFindingStatus")
                 ? (): void => {
                     if (props.report) {
                       void dismissReviewFinding(

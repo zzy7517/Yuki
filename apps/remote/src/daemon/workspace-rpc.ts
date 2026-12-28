@@ -185,6 +185,15 @@ export function workspaceHandlers(
         }),
       );
     },
+    "workspace.pullRequestDiff": async ({ reply, params }) => {
+      const input = { ...params };
+      reply(
+        await services.workspacePullRequestDiff({
+          root: text(input, "root"),
+          url: text(input, "url"),
+        }),
+      );
+    },
     "workspace.pullRequestDetails": async ({ reply, params }) => {
       const input = { ...params };
       reply(

@@ -44,6 +44,8 @@
 
 Git 项目的 `worktree.create`、`workspace.status`、`workspace.diff` 和 `workspace.diffBatch` 分别通过[工作树处理器](../../apps/remote/src/daemon/worktree-rpc.ts)与[工作区处理器](../../apps/remote/src/daemon/workspace-rpc.ts)传递可选的 `remoteName`，让自动选取的任务起点和比较分支都来自该机绑定的远端。只读 PR 徽章（`workspace.pullRequest`）和[检查详情](../workspace/README.md)（`workspace.pullRequestDetails`）都传递检出绑定的 `remoteName` 和 `canonicalKey`，仓库身份不符时不查询。守护进程使用该机的登录环境、工作目录和 CLI 登录状态。未传绑定信息的本地项目沿用 Git 探测。详情每次重新读取。[PR 交付](../workspace/README.md#从输入框查看改动和创建-pr)通过同一只读请求的可选字段 `delivery` 向执行机查询权限、远端和工作树摘要。缺少这些字段时只提供查看入口。旧守护进程未声明详情能力或读取失败时，主机返回 错误码 `unavailable`，不改用本机凭据，徽章仍可单独查询。验证见 [SSH 工作区测试](../../apps/host/test/ssh-agents-worktrees.test.ts)。
 
+[审阅关联 PR](../workspace/README.md#审阅关联的-pr)使用单独的 `workspace.pullRequestDiff` 能力。主机把已核对的任务链接和检出路径交给[远端处理器](../../apps/remote/src/daemon/workspace-rpc.ts)。本机和 SSH 共用[读取逻辑](../../packages/reposcan/src/pull-request-diff.ts)，通过执行机的 `gh api` 或 `glab api` 分页读取差异，前后核对仓库、编号、两端提交和文件数。检出仅用于选择执行环境，不会拉取分支。旧程序缺少此能力时不会改用本机凭据。见[SSH 绑定测试](../../apps/host/test/ssh-agents-worktrees.test.ts)。
+
 查询[任务关联的 PR](tasks.md#任务关联的-pr)时，主机先确认链接属于该任务，再向 `workspace.pullRequest` 传 `linkedUrl`。它与 `branch` 互斥。[执行机](../../packages/reposcan/src/hosted-review.ts)核对检出绑定后按链接查询。旧程序可能忽略这个字段并返回当前分支的 PR，[主机](../../apps/host/src/tasks/task-workspace.ts)只采用链接与编号都匹配的结果。
 
 远端的 `worktree.create`、`worktree.checkpoint`、`worktree.captureSnapshot`、`worktree.verifySnapshot`、`worktree.inspect` 和 `worktree.remove` 由 daemon 在执行机本地处理。[任务工作空间](tasks.md#layerfs-工作空间)的 LayerFS 探测、挂载和保存都在远端进行。主机不传项目文件或本机工具路径，部署远端程序也不安装 LayerFS。

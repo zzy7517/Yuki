@@ -30,6 +30,7 @@ import { ConversationTimeline } from "../chat/conversation-timeline";
 import { ComposerGitBar } from "../chat/composer-git-bar";
 import { ComposerPullRequests } from "../chat/pull-request-links";
 import type { ComposerWorkspace } from "../chat/workspace-links";
+import { ReviewEntry } from "../chat/workspace-review-picker";
 import { chatGutter } from "./reading-column";
 
 function ReviewTimeline(props: { id: string; phone: boolean }): JSX.Element {
@@ -192,6 +193,7 @@ export function TaskComposerStatusStrip(props: {
   links: string[] | undefined;
   target: WorkspaceTarget | undefined;
   workspace: ComposerWorkspace | undefined;
+  center?: ComposerWorkspace["center"];
   narrow: boolean;
   phone: boolean;
   standalone?: boolean;
@@ -255,6 +257,17 @@ export function TaskComposerStatusStrip(props: {
             target={props.target}
             phone={props.phone}
           />
+          <If when={props.standalone === true ? props.target : undefined}>
+            {(target) => (
+              <ReviewEntry
+                center={props.center}
+                target={target()}
+                links={props.links}
+                narrow={props.narrow}
+                phone={props.phone}
+              />
+            )}
+          </If>
         </If>
         <If when={props.review}>
           {(review) => {

@@ -107,6 +107,10 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 用户在[输入框上方](../workspace/README.md#在一个任务里保留多个-pr)管理关联。只有当前执行者能调用 [`link_pull_request`](../../apps/host/src/tasks/tools.ts) 添加链接。该轮停止、汇报完成或等待用户答复后，主机拒绝写入。创建普通或草稿 PR 的指令会提醒执行者在新建成功后调用，关联失败时报告原链接。分支查询本身不写入任务。添加和移除都不会切换检查目标、启动运行或改变交付授权。验证见[任务持久化](../../apps/host/test/tasks.test.ts)、[执行者工具](../../apps/host/test/task-runs.test.ts)和[交付隔离](../../apps/host/test/delivery-run.test.ts)。
 
+[联合审阅](../../apps/host/src/plugins/code-review/pull-requests.ts)只接受当前任务保存的 1 至 32 条不同链接。`codeReview.pullRequests` 在读取前核对整组链接，按所选目录找到执行机，并发读取最多三份差异。主机再次核对关联后，按任务、目录、链接、两端提交和实际差异生成快照标识。`codeReview.reviewPullRequests` 只接受同一任务和目录下的近期快照，审查前和写入前都检查链接。旧快照失效后需重新读取。
+
+同一快照的并发请求共用一次独立审查。仓库和编号进入文件路径，让同名文件的建议各自落在对应的差异上。提示词为每份 PR 保留篇幅，较短的 PR 把剩余空间让给较长的 PR。只复用完整报告。`linked-pr:` 标识的[报告](../../apps/host/src/plugins/code-review/store.ts)不参与工作区最新报告查询，任务横幅和本地修复入口仍指向本地差异。见[联审与隔离测试](../../apps/host/test/linked-pr-review.test.ts)。
+
 ## 任务 PR 交付
 
 [主机](../../apps/host/src/tasks/delivery.ts)按任务和目录保存一次确认的范围、最近的执行轮次、下一步和尝试次数。[迁移 0081](../../apps/host/src/migrations/0081-workspace-delivery.sql)给现有工作树增加可空的 `delivery` 字段。任务离开进行中或审核中、归档或改派时在同一事务内暂停。更换路径或分支会清除旧授权。读状态不会排队。确认时和执行者接收前，[重新核对](../../apps/host/src/tasks/delivery-observation.ts)机器、路径、执行者、仓库、远端、分支、提交、PR 和本地内容。重复点击只能接受一次。多目录必须指定目标，切换任务执行者或检出后需要重新确认。

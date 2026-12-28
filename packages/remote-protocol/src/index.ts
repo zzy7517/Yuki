@@ -11,6 +11,8 @@ import type {
   WorkspaceDiffRequest,
   WorkspacePullRequestDetailsReply,
   WorkspacePullRequestDetailsRequest,
+  WorkspacePullRequestDiffReply,
+  WorkspacePullRequestDiffRequest,
   WorkspacePullRequestReply,
   WorkspacePullRequestRequest,
   WorkspaceStatusReply,
@@ -476,6 +478,11 @@ export interface Methods extends BrowserMethods {
   readonly "workspace.pullRequest": Method<
     WorkspacePullRequestRequest,
     WorkspacePullRequestReply
+  >;
+  /** Read an explicit, task-linked PR on the machine with the hosting CLI. */
+  readonly "workspace.pullRequestDiff": Method<
+    WorkspacePullRequestDiffRequest,
+    WorkspacePullRequestDiffReply
   >;
   /** On-demand checks and comments for the checked-out branch. */
   readonly "workspace.pullRequestDetails": Method<

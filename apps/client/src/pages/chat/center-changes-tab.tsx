@@ -62,9 +62,10 @@ import { onWindows, wheelScroll } from "../../ui/scroll-follow";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 
-import type {
-  CenterChangesTab,
-  CenterTabsController,
+import {
+  changesTabLabel,
+  type CenterChangesTab,
+  type CenterTabsController,
 } from "./center-tabs-state";
 import {
   categoryOptions,
@@ -73,6 +74,12 @@ import {
 } from "./workspace-change-categories";
 import { DiffLine } from "./workspace-diff";
 import { reviewContext } from "./workspace-review-context";
+import {
+  canReviewPullRequests,
+  pullReviewFiles,
+  startPullReview,
+} from "./workspace-pr-review";
+import { PullReviewSources, PullReviewLoading } from "./workspace-pr-sources";
 import {
   orderedReviewChanges,
   ReviewGuide,
@@ -157,7 +164,7 @@ function isBatchTerminalWorkspaceError(error: unknown): boolean {
 
 /** The complete comparison, before the local category and path filters. */
 type ChangeList = {
-  status: WorkspaceStatusView;
+  status?: WorkspaceStatusView;
   path: WorkspaceStatusView["path"];
   items: WorkspaceChangeView[];
   truncated: boolean;
@@ -191,6 +198,7 @@ export function CenterChangesTabView(props: {
 }): JSX.Element {
   const host = useHost();
   const address = hostIdentity(host.address());
+  const linked = props.tab.pullRequests;
   const c = colors();
   const listing = signal<ChangeList | undefined>();
   const statusFailure = signal<unknown>();
@@ -202,7 +210,9 @@ export function CenterChangesTabView(props: {
     groupChanges(allItems(), query(), props.tab.repoLabel),
   );
   const review = computed(() =>
-    isCodeReviewEnabled(host) ? props.tab.review : undefined,
+    (linked ? canReviewPullRequests(host) : isCodeReviewEnabled(host))
+      ? props.tab.review
+      : undefined,
   );
   const ready = computed(() => {
     const state = review()?.();
@@ -243,6 +253,9 @@ export function CenterChangesTabView(props: {
   const currentReport = computed(() => {
     const id = taskId();
     const initial = ready()?.report;
+    if (linked) {
+      return initial;
+    }
     const cached =
       id !== undefined && id !== "" && isCodeReviewEnabled(host)
         ? cachedReviewReport(
@@ -266,6 +279,7 @@ export function CenterChangesTabView(props: {
   const canFinish = (): boolean => {
     const id = taskId();
     return (
+      !linked &&
       id !== undefined &&
       host.can("conversations.send") &&
       resolveReviewTaskAccess(host, id).writable
@@ -347,6 +361,7 @@ export function CenterChangesTabView(props: {
   // A running request can fill the cache. Check the next file again before sending it.
   function wantsDiff(item: WorkspaceChangeView): boolean {
     return (
+      !linked &&
       visible().has(item) &&
       !collapsed().has(fileKeyOf(item)) &&
       !isBatchTerminalWorkspaceError(statusFailure())
@@ -381,7 +396,7 @@ export function CenterChangesTabView(props: {
   // The same line counts can describe a completely different edit.
   function checkReviewDiff(key: string, diff: WorkspaceDiffView): void {
     const state = review()?.();
-    if (!state || !("source" in state)) {
+    if (!state || !("source" in state) || !state.source) {
       return;
     }
     const { diffs: previous } = state.source;
@@ -671,6 +686,9 @@ export function CenterChangesTabView(props: {
   }
 
   async function loadAll(forceRefresh = false): Promise<void> {
+    if (linked) {
+      return;
+    }
     const gen = resetRequests();
     const cached = forceRefresh
       ? undefined
@@ -704,13 +722,13 @@ export function CenterChangesTabView(props: {
       if (state?.phase === "pending" && next.items.length === 0) {
         // Do not carry this command over to a future, unrelated change.
         session?.set({ phase: "stale" });
-      } else if (state && "source" in state) {
+      } else if (state && "source" in state && state.source) {
         const prior = changeList(state.source.status, props.tab);
         if (
           prior.path !== next.path ||
           prior.snapshot !== next.snapshot ||
-          prior.status.headSha !== answer.headSha ||
-          prior.status.branch !== answer.branch ||
+          prior.status?.headSha !== answer.headSha ||
+          prior.status?.branch !== answer.branch ||
           prior.truncated !== next.truncated ||
           !sameChangeList(prior.items, next.items)
         ) {
@@ -767,6 +785,43 @@ export function CenterChangesTabView(props: {
     }
   }
 
+  function refreshPullRequests(): void {
+    const session = review();
+    if (linked && session) {
+      void startPullReview(host, props.tab.target, linked, session, () =>
+        props.controller
+          .tabs()
+          .some((tab) => tab.kind === "changes" && tab.review === session),
+      );
+    }
+  }
+
+  if (linked) {
+    // Workspace refreshes are unrelated to a provider snapshot. Only explicit actions renew it.
+    effect(() => {
+      const source = linked.snapshot();
+      if (source) {
+        const {
+          items: files,
+          diffs: patches,
+          truncated: partial,
+        } = pullReviewFiles(source);
+        diffs.set(patches);
+        listing.set({ path: "", items: files, truncated: partial });
+      } else {
+        listing.set(undefined);
+        diffs.set(new Map());
+        activeFileKey.set(undefined);
+        expandedFolds.set(new Set());
+      }
+    });
+    untracked(() => {
+      if (review()?.().phase === "pending") {
+        refreshPullRequests();
+      }
+    });
+  }
+
   let lastRefreshSeq = 0;
   effect(() => {
     const seq = props.tab.refreshSeq;
@@ -800,7 +855,7 @@ export function CenterChangesTabView(props: {
   };
   cleanup(cancelAuto);
   const scheduleReload = (immediate = false): void => {
-    if (!alive || host.state().status !== "open") {
+    if (linked || !alive || host.state().status !== "open") {
       return;
     }
     staleWhileInactive = false;
@@ -1022,6 +1077,9 @@ export function CenterChangesTabView(props: {
   }
 
   const headerTitle = (): string => {
+    if (linked) {
+      return `${changesTabLabel(props.tab, [])} · ${uiText("reviewPrReadOnly")}`;
+    }
     const base = uiText(
       isCommitted() ? "workspaceBranchChanges" : "workspaceWorking",
     );
@@ -1104,7 +1162,22 @@ export function CenterChangesTabView(props: {
           </If>
         </If>
         <View style={{ flex: 1 }} />
-        <If when={taskId() !== undefined}>
+        <If when={linked && review()}>
+          <Button
+            testID="review-pr-refresh"
+            icon="refresh"
+            iconOnly
+            label={uiText("workspacePrRefresh")}
+            tooltip={uiText("workspacePrRefresh")}
+            size={control.md}
+            tone="ghost"
+            disabled={
+              review()?.().phase === "running" || host.status() !== "open"
+            }
+            onPress={refreshPullRequests}
+          />
+        </If>
+        <If when={!linked && taskId() !== undefined}>
           <PluginActionSlot
             slot="changes.toolbar"
             excludeActionId={review() ? CODE_REVIEW_ACTION_ID : undefined}
@@ -1245,6 +1318,9 @@ export function CenterChangesTabView(props: {
         </If>
       </View>
 
+      <If when={linked?.snapshot()}>
+        {(source) => <PullReviewSources snapshot={source()} />}
+      </If>
       <If when={allItems().length > 0 ? review() : undefined}>
         {(state) => (
           <ReviewGuide
@@ -1252,6 +1328,10 @@ export function CenterChangesTabView(props: {
             review={state()}
             otherScope={otherScope()}
             retry={() => {
+              if (linked) {
+                refreshPullRequests();
+                return;
+              }
               review()?.set({ phase: "pending" });
               void loadAll(true);
             }}
@@ -1416,7 +1496,15 @@ export function CenterChangesTabView(props: {
         />
       </If>
 
-      <If when={listing() === undefined}>
+      <If when={listing() === undefined ? linked : undefined}>
+        {(selection) => (
+          <PullReviewLoading
+            failure={selection().failure()}
+            retry={refreshPullRequests}
+          />
+        )}
+      </If>
+      <If when={!linked && listing() === undefined}>
         <EmptyState
           size="page"
           status={statusFailure() === undefined ? "loading" : "error"}
@@ -1441,8 +1529,10 @@ export function CenterChangesTabView(props: {
               loading={null}
               error={null}
               empty={{
-                title: uiText("workspaceNoChanges"),
-                description: uiText("workspaceNoChangesHint"),
+                title: uiText(linked ? "reviewPrEmpty" : "workspaceNoChanges"),
+                ...(!linked
+                  ? { description: uiText("workspaceNoChangesHint") }
+                  : {}),
               }}
             />
           }
@@ -1482,6 +1572,7 @@ export function CenterChangesTabView(props: {
                         session={review()}
                         report={currentReport()}
                         canSend={canSendReview()}
+                        readOnly={Boolean(linked)}
                         items={items()}
                         jump={jumpToFile}
                       />
@@ -1600,24 +1691,26 @@ export function CenterChangesTabView(props: {
                               {`−${counts().minus}`}
                             </Label>
                           </If>
-                          <Button
-                            label={uiText("workspaceReview")}
-                            tone="ghost"
-                            size={control.sm}
-                            onPress={() => {
-                              openInDiffTab(item());
-                            }}
-                          />
-                          <If when={!isDeleted()}>
+                          <If when={!linked}>
                             <Button
-                              label={uiText("workspaceFilesTab")}
-                              icon="file"
+                              label={uiText("workspaceReview")}
                               tone="ghost"
                               size={control.sm}
                               onPress={() => {
-                                openInFileTab(item());
+                                openInDiffTab(item());
                               }}
                             />
+                            <If when={!isDeleted()}>
+                              <Button
+                                label={uiText("workspaceFilesTab")}
+                                icon="file"
+                                tone="ghost"
+                                size={control.sm}
+                                onPress={() => {
+                                  openInFileTab(item());
+                                }}
+                              />
+                            </If>
                           </If>
                         </View>
                       );
@@ -1742,7 +1835,7 @@ export function CenterChangesTabView(props: {
                       const current = () =>
                         entry() as Extract<WaterfallRow, { kind: "diff-pair" }>;
                       const canEdit = (): boolean =>
-                        !current().deleted && !current().binary;
+                        !linked && !current().deleted && !current().binary;
                       const pair = (): DiffPair => current().pair;
                       const openAt = (lineNumber: number): void => {
                         if (!canEdit()) {

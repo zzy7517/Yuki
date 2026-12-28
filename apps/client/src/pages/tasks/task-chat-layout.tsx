@@ -244,6 +244,7 @@ export function TaskChatLayout(props: {
       <If when={!isBugReviewSubtask()}>
         <TaskComposerStatusStrip
           taskId={props.id}
+          center={centerController}
           review={state.task()?.bugReview}
           links={state.task()?.pullRequestLinks}
           target={selected()?.target}

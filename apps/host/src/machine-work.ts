@@ -22,6 +22,7 @@ import {
   workspaceDiff,
   workspaceDiffBatch,
   workspacePullRequest,
+  workspacePullRequestDiff,
   workspacePullRequestDetails,
   workspaceStatus,
   type WorkspaceDiffBatchReply,
@@ -31,6 +32,8 @@ import {
   type WorkspaceOpsDeps,
   type WorkspacePullRequestDetailsReply,
   type WorkspacePullRequestDetailsRequest,
+  type WorkspacePullRequestDiffRequest,
+  type WorkspacePullRequestDiffReply,
   type WorkspacePullRequestReply,
   type WorkspacePullRequestRequest,
   type WorkspaceStatusReply,
@@ -113,6 +116,9 @@ export interface Machine extends ArtifactWorkspace {
   workspacePullRequest?(
     req: WorkspacePullRequestRequest,
   ): Promise<WorkspacePullRequestReply | undefined>;
+  workspacePullRequestDiff?(
+    req: WorkspacePullRequestDiffRequest,
+  ): Promise<WorkspacePullRequestDiffReply>;
   workspacePullRequestDetails?(
     req: WorkspacePullRequestDetailsRequest,
   ): Promise<WorkspacePullRequestDetailsReply | undefined>;
@@ -249,6 +255,10 @@ function here(deps: MachineDeps): Machine {
     workspaceDiff: (req) => workspaceDiff(req, localWorkspaceOps),
     workspaceDiffBatch: (req) => workspaceDiffBatch(req, localWorkspaceOps),
     workspacePullRequest: (req) => workspacePullRequest(req, localWorkspaceOps),
+    workspacePullRequestDiff: async (req) => {
+      const reply = await workspacePullRequestDiff(req, localWorkspaceOps);
+      return reply;
+    },
     workspacePullRequestDetails: (req) =>
       workspacePullRequestDetails(req, localWorkspaceOps),
     artifactReadLocal: (root, relPath) => readLocalArtifact(root, relPath),
@@ -354,6 +364,10 @@ function there(
     workspaceDiff: (req) => ssh.workspaceDiff(machineId, req),
     workspaceDiffBatch: (req) => ssh.workspaceDiffBatch(machineId, req),
     workspacePullRequest: (req) => ssh.workspacePullRequest(machineId, req),
+    workspacePullRequestDiff: async (req) => {
+      const reply = await ssh.workspacePullRequestDiff(machineId, req);
+      return reply;
+    },
     workspacePullRequestDetails: (req) =>
       ssh.workspacePullRequestDetails(machineId, req),
     artifactPullChunk: (req, timeoutMs) =>

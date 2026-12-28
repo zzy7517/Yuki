@@ -3,16 +3,17 @@
  * formatting) plus a per-host, per-scope in-memory store so switching tasks or chats never
  * leaks open tabs across scopes.
  */
-import type {
-  ArtifactKind,
-  BrowserBackendMode,
-  BrowserNodeKind,
-  BrowserProfileView,
-  BrowserTabState,
-  ConversationSummary,
-  WorkspaceBrowserInfo,
-  WorkspaceSessionInfo,
-  WorkspaceTarget,
+import {
+  reviewSourceLabel,
+  type ArtifactKind,
+  type BrowserBackendMode,
+  type BrowserNodeKind,
+  type BrowserProfileView,
+  type BrowserTabState,
+  type ConversationSummary,
+  type WorkspaceBrowserInfo,
+  type WorkspaceSessionInfo,
+  type WorkspaceTarget,
 } from "@yuki/client-contracts";
 import { WireError } from "@yuki/client-transport";
 import { batch, signal, type Signal } from "nsh";
@@ -25,6 +26,7 @@ import { browserTabDisplayTitle } from "./browser-session";
 import type { CodeVisit } from "./workspace-state";
 import type { WorkspaceReviewDraft } from "./workspace-review-draft";
 import type { ChangesReview } from "./workspace-review-guide";
+import { createPullReview, type PullReview } from "./workspace-pr-review";
 import {
   baseName,
   type ChangeFilter,
@@ -63,15 +65,18 @@ export interface CenterChangesTab {
   filter?: ChangeFilter | undefined;
   /** Kept with the tab so remounting the workspace never starts a second review. */
   review?: Signal<ChangesReview> | undefined;
+  /** Linked comparisons are independent of the working tree and the current branch. */
+  pullRequests?: PullReview;
   /** Bumped when re-clicking "View all" so an already-open tab reloads its changes. */
   refreshSeq: number;
 }
 
 type OpenChangesInput = Omit<
   CenterChangesTab,
-  "kind" | "id" | "refreshSeq" | "review"
+  "kind" | "id" | "refreshSeq" | "review" | "pullRequests"
 > & {
   guided?: boolean;
+  pullRequests?: readonly string[];
 };
 
 export interface CenterTerminalTab {
@@ -259,6 +264,18 @@ export function changesTabLabel(
   tab: CenterChangesTab,
   allTabs: readonly CenterTab[],
 ): string {
+  if (tab.pullRequests) {
+    const { urls } = tab.pullRequests;
+    const sameSize = allTabs.some(
+      (other) =>
+        other.kind === "changes" &&
+        other.id !== tab.id &&
+        other.pullRequests?.urls.length === urls.length,
+    );
+    return urls.length === 1 || sameSize
+      ? urls.map((url) => reviewSourceLabel(url)).join(" + ")
+      : uiText("reviewPrCount", { count: urls.length });
+  }
   const base = uiText(
     tab.committed !== undefined && tab.committed !== ""
       ? "workspaceBranchChanges"
@@ -267,6 +284,7 @@ export function changesTabLabel(
   const duplicate = allTabs.some(
     (other) =>
       other.kind === "changes" &&
+      !other.pullRequests &&
       other.id !== tab.id &&
       Boolean(other.committed) === Boolean(tab.committed),
   );
@@ -375,7 +393,9 @@ export function upsertChangesTab(
   tabs: readonly CenterTab[],
   input: OpenChangesInput,
 ): { tabs: CenterTab[]; activeId: string; existed: boolean } {
-  const id = changesTabId(input.target, Boolean(input.committed));
+  const id = input.pullRequests
+    ? `changes:${targetKey(input.target)}:prs:${JSON.stringify(input.pullRequests.toSorted())}`
+    : changesTabId(input.target, Boolean(input.committed));
   const existing = tabs.find((one) => one.id === id);
   // Resume the mounted list at its scroll position. Workspace events still refresh the diff.
   if (
@@ -383,7 +403,8 @@ export function upsertChangesTab(
     existing?.kind === "changes" &&
     existing.review &&
     existing.committed === input.committed &&
-    existing.rootPath === input.rootPath
+    (existing.pullRequests !== undefined ||
+      existing.rootPath === input.rootPath)
   ) {
     return { tabs: [...tabs], activeId: id, existed: true };
   }
@@ -415,6 +436,9 @@ export function upsertChangesTab(
     id,
     target: input.target,
     ...(review ? { review } : {}),
+    ...(input.pullRequests
+      ? { pullRequests: createPullReview(input.pullRequests) }
+      : {}),
     filter: input.filter,
     ...(input.committed !== undefined && input.committed !== ""
       ? { committed: input.committed }

@@ -15,11 +15,8 @@ import {
   type DiffTarget,
 } from "../diff-reports";
 import type { HostPlugin, HostPluginContext } from "../types";
-import {
-  buildCodeReviewPrompt,
-  parseModelReviewOutput,
-  staticAnalyzeDiffs,
-} from "./analyzer";
+import { evaluateReview } from "./evaluate";
+import { registerPullRequestReviews } from "./pull-requests";
 import {
   CODE_REVIEW_ACTION_ID,
   CODE_REVIEW_MANIFEST,
@@ -86,6 +83,7 @@ export class CodeReviewPlugin implements HostPlugin {
       }
     });
 
+    registerPullRequestReviews(ctx, store);
     ctx.registerWireOp("codeReview", "get", diffReportQuery(store), {
       unordered: true,
     });
@@ -274,75 +272,24 @@ export class CodeReviewPlugin implements HostPlugin {
       diffs.every((diff) => !diff.truncated);
     const docs = await snapshot.readProjectDocs();
     current();
-    const standardsUsed = docs.map((d) => d.path);
-
-    if (diffs.length === 0) {
-      return store.saveReport({
-        taskId: snapshot.taskId,
-        directoryId: snapshot.directoryId,
-        baseRef: snapshot.baseRef,
-        headSha: snapshot.headSha,
-        reviewerLabel: "Static analyzer",
-        reviewerModel: null,
-        summary: "No changed files to review in the current workspace diff.",
-        standardsUsed,
-        findings: [],
-        complete,
-        ...(path === undefined ? {} : { replaceFilePath: path }),
-      });
-    }
-
-    const { prompt, truncated, validFiles } = buildCodeReviewPrompt({
-      snapshot,
-      diffs,
-      docs,
-      ...(path === undefined ? {} : { focusPath: path }),
-    });
-
-    const sessionResult = await ctx.reviewSession().runReadOnly({
-      signal: ctx.signal,
-      taskId: snapshot.taskId,
-      ...(snapshot.projectId !== null && snapshot.projectId !== ""
-        ? { projectId: snapshot.projectId }
-        : {}),
-      ...(agentId !== undefined && agentId !== ""
-        ? { preferredAgentId: agentId }
-        : {}),
-      ...(snapshot.executorAgentId !== null && snapshot.executorAgentId !== ""
-        ? { excludeAgentId: snapshot.executorAgentId }
-        : {}),
-      prompt,
-      name: `Code review #${String(snapshot.taskNumber)}`,
-    });
-
+    const evaluation = await evaluateReview(
+      ctx,
+      {
+        snapshot,
+        diffs,
+        docs,
+        ...(path === undefined ? {} : { focusPath: path }),
+      },
+      complete,
+      agentId,
+    );
     current();
-    const parsedModel =
-      sessionResult.available &&
-      sessionResult.text !== undefined &&
-      sessionResult.text !== ""
-        ? parseModelReviewOutput(sessionResult.text, validFiles)
-        : null;
-
-    const evaluated = parsedModel ?? staticAnalyzeDiffs(diffs, docs);
-    const reviewerLabel = parsedModel
-      ? sessionResult.reviewerLabel
-      : "Static analyzer";
-    const reviewerModel = parsedModel ? sessionResult.reviewerModel : null;
-
     return store.saveReport({
       taskId: snapshot.taskId,
       directoryId: snapshot.directoryId,
       baseRef: snapshot.baseRef,
       headSha: snapshot.headSha,
-      reviewerLabel,
-      reviewerModel,
-      summary: evaluated.summary,
-      ...(path === undefined && parsedModel
-        ? { guide: parsedModel.guide }
-        : {}),
-      standardsUsed,
-      findings: evaluated.findings,
-      complete: complete && (!parsedModel || !truncated),
+      ...evaluation,
       ...(path === undefined ? {} : { replaceFilePath: path }),
     });
   }

@@ -1,4 +1,4 @@
-import type { WorkspaceDiffHunk } from "./task-workspace";
+import type { WorkspaceDiffHunk, WorkspaceDiffView } from "./task-workspace";
 
 /** Capabilities a Yuki host plugin declares upfront before activation. */
 export type HostPluginCapability =
@@ -108,6 +108,52 @@ export interface CodeReviewFinding {
   ruleRef?: string;
   status: CodeReviewFindingStatus;
   createdAt: number;
+}
+
+/** A read-only provider snapshot. Paths are relative to this PR, never to the task checkout. */
+export interface LinkedPullRequestDiff {
+  url: string;
+  baseSha: string;
+  headSha: string;
+  diffs: WorkspaceDiffView[];
+  truncated: boolean;
+}
+
+export type PullRequestDiffError =
+  | "unavailable"
+  | "unsupported"
+  | "changed"
+  | "unlinked"
+  | "too_large";
+
+export interface PullRequestReviewSnapshot {
+  id: string;
+  sources: LinkedPullRequestDiff[];
+}
+
+export type PullRequestReviewResult =
+  | PullRequestReviewSnapshot
+  | { error: PullRequestDiffError; url: string };
+
+/** Provider-qualified file identity, including the PR even for two branches of one repo. */
+export function reviewSourceLabel(url: string): string {
+  return url
+    .replace(/^https:\/\/(?:github\.com|gitlab\.com)\//u, "")
+    .replace(/\/-\/merge_requests\/([0-9]+)$/u, "!$1")
+    .replace(/\/pull\/([0-9]+)$/u, "#$1");
+}
+
+/** Keep identical paths in different repositories distinct in prompts, diff rows and findings. */
+export function linkedReviewDiff(
+  url: string,
+  diff: WorkspaceDiffView,
+): WorkspaceDiffView {
+  const prefix = `${reviewSourceLabel(url)}/`;
+  return {
+    ...diff,
+    path: prefix + diff.path,
+    from: diff.from === null ? null : prefix + diff.from,
+  };
 }
 
 /** One file in the suggested reading order of a whole-change review. */

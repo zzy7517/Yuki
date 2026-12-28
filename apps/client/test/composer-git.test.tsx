@@ -22,6 +22,120 @@ const changes = "id:composer-git-changes";
 const pr = "id:composer-pr-badge";
 const links = "id:composer-pr-links";
 const review = "id:composer-git-review";
+const selectedPRs = "id:review-pr-start";
+const portal = "label:acme/portal#383";
+const service = "label:acme/service#383";
+
+test("linked PR review combines same-number PRs once and keeps identical paths and progress separate", async () => {
+  const app = await openAt("git-review-links");
+  await app.waitFor(review);
+  await app.press(review);
+  await app.waitFor(portal);
+  await app.press(portal);
+  await app.press(service);
+  expect(requests(app)).not.toContain("codeReview.pullRequests");
+  await app.press(selectedPRs);
+  await app.waitFor("text:Verify the login contract.");
+  expect(requests(app)).toContain(
+    '"urls":["https://github.com/acme/portal/pull/383","https://github.com/acme/service/pull/383"]',
+  );
+  expect(requests(app)).toContain('"snapshotId":"snapshot-1"');
+  const first = "acme/portal#383/src/login.ts";
+  const second = "acme/service#383/src/login.ts";
+  await app.waitFor(`id:review-read-${first}`);
+  await app.waitFor("id:review-finding-card-input-0");
+  expect(app.shows("label:Include in fix")).toBe(false);
+  await app.press(`id:review-read-${first}`);
+  await app.waitFor("text:1/2 read");
+  await app.waitFor("text:Check the input in acme/service#383.");
+  await app.waitFor(`id:review-read-${second}`);
+  await app.waitFor("id:review-finding-card-input-1");
+  await app.press("id:center-tab-main");
+  await app.waitFor(review);
+  await app.press(review);
+  await app.press(service);
+  await app.press(portal);
+  await app.press(selectedPRs);
+  await app.waitFor("text:1/2 read");
+  expect(requests(app).split("codeReview.pullRequests").length).toBe(2);
+  expect(requests(app).split("codeReview.reviewPullRequests").length).toBe(2);
+  expect(requests(app)).not.toContain("plugins.invokeAction");
+  expect(requests(app)).not.toContain("taskWorkspace.diff ");
+  expect(requests(app)).not.toContain("conversations.send");
+});
+
+test("linked PR review opens one selected GitLab merge request on a clean phone workspace", async () => {
+  const app = await openAt("git-review-links-clean", 390);
+  await app.waitFor(review);
+  expect(app.layout(review)?.clipped).toBe(false);
+  await app.press(review);
+  await app.waitFor("id:review-pr-all");
+  await app.waitFor("label:team/tools!7");
+  expect(app.shows("id:review-local")).toBe(false);
+  await app.press("label:team/tools!7");
+  await app.press(selectedPRs);
+  await app.waitFor("text:Verify the login contract.");
+  expect(requests(app)).toContain(
+    '"urls":["https://gitlab.com/team/tools/-/merge_requests/7"]',
+  );
+  await app.waitFor("id:review-read-team/tools!7/src/login.ts");
+  expect(requests(app)).not.toContain("plugins.invokeAction");
+});
+
+test("linked PR selection permits local review without reading any remote diff, including on an older host", async () => {
+  for (const scenario of ["git-review-links", "git-review-links-legacy"]) {
+    const app = await openAt(scenario);
+    await app.waitFor(review);
+    await app.press(review);
+    if (scenario === "git-review-links") {
+      await app.waitFor("id:review-local");
+      await app.press("id:review-local");
+    }
+    await app.waitFor("text:Trace the validated user into login.");
+    expect(requests(app)).not.toContain("codeReview.pullRequests");
+    expect(requests(app).split("plugins.invokeAction").length).toBe(2);
+  }
+});
+
+test("linked PR review on finished tasks stays read-only and closing the picker does no work", async () => {
+  const app = await openAt("git-review-links-done", 390);
+  await app.waitFor(links);
+  await app.waitFor(review);
+  await app.press(review);
+  await app.press(service);
+  await app.press("label:Close");
+  await app.waitUntil(() => !app.shows(selectedPRs));
+  expect(requests(app)).not.toContain("codeReview.pullRequests");
+  await app.press(review);
+  await app.press(portal);
+  await app.press(selectedPRs);
+  await app.waitFor("text:Verify the login contract.");
+  expect(requests(app)).toContain(
+    '"urls":["https://github.com/acme/portal/pull/383"]',
+  );
+  expect(requests(app)).not.toContain("tasks.linkPullRequest");
+  expect(requests(app)).not.toContain("conversations.send");
+  expect(app.shows("label:Finishing touches")).toBe(false);
+});
+
+test("linked PR review identifies inaccessible sources, retries the same selection and can refresh it", async () => {
+  const app = await openAt("git-review-links-error");
+  await app.waitFor(review);
+  await app.press(review);
+  await app.press("id:review-pr-all");
+  await app.press(selectedPRs);
+  await app.waitFor("id:review-pr-retry");
+  expect(app.texts().some((line) => line.includes("acme/portal#383"))).toBe(
+    true,
+  );
+  expect(requests(app)).not.toContain("codeReview.reviewPullRequests");
+  await app.press("id:review-pr-retry");
+  await app.waitFor("text:0/3 read");
+  await app.press("id:review-pr-refresh");
+  await app.waitUntil(() =>
+    requests(app).includes('"snapshotId":"snapshot-3"'),
+  );
+});
 
 test("task review opens the changes tab beside Create PR and runs a single read-only review", async () => {
   const app = await openAt("git-review");

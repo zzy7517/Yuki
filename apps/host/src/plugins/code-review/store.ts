@@ -211,20 +211,22 @@ export class CodeReviewStore {
     return row ? this.#hydrate(row, true) : null;
   }
 
+  /** A task banner or local diff must never load a report over external PRs.
+   * The colon in the reserved prefix is not valid in a Git ref. */
   latestReport(taskId: string, directoryId?: string): CodeReviewReport | null {
     const row = optionalRow(
       directoryId !== undefined && directoryId !== ""
         ? this.#db
             .prepare(
               `SELECT * FROM code_review_reports
-                WHERE task_id = ? AND directory_id = ?
+                WHERE task_id = ? AND directory_id = ? AND base_ref NOT LIKE 'linked-pr:%'
                 ORDER BY updated_at DESC LIMIT 1`,
             )
             .get(taskId, directoryId)
         : this.#db
             .prepare(
               `SELECT * FROM code_review_reports
-                WHERE task_id = ?
+                WHERE task_id = ? AND base_ref NOT LIKE 'linked-pr:%'
                 ORDER BY updated_at DESC LIMIT 1`,
             )
             .get(taskId),

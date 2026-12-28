@@ -35,6 +35,7 @@ const PROJECT_CONVENTION_DOCS = [
 const MAX_DOC_CHARS = 12_000;
 
 export interface PluginWorkspaceServiceDeps {
+  pullRequestDiff?: PluginWorkspaceService["readPullRequestDiff"];
   conversations: Pick<Conversations, "get">;
   listTasks: () => BoardTaskView[];
   getTask: (taskId: string) => BoardTaskDetail | undefined;
@@ -84,6 +85,19 @@ export function createPluginWorkspaceService(
   deps: PluginWorkspaceServiceDeps,
 ): PluginWorkspaceService {
   return {
+    async readPullRequestDiff(taskId, url, directoryId) {
+      if (deps.getTask(taskId)?.pullRequestLinks?.includes(url) !== true) {
+        return { error: "unlinked" };
+      }
+      if (!deps.pullRequestDiff) {
+        return { error: "unsupported" };
+      }
+      const result = await deps.pullRequestDiff(taskId, url, directoryId);
+      if (deps.getTask(taskId)?.pullRequestLinks?.includes(url) !== true) {
+        return { error: "unlinked" };
+      }
+      return result;
+    },
     resolveTaskId(input): string | undefined {
       if (
         input.taskId !== undefined &&
