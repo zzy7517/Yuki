@@ -13,6 +13,11 @@
  * macOS with the two permissions. What it cannot prove is how those are asked for: a machine
  * that has them granted already never sees the prompts.
  *
+ * Started the way the host starts it, the helper stands on its own before the system's
+ * permissions, and on a build machine nobody has granted them to it: it comes up without
+ * accessibility. That is not gone around quietly. The report says so, it is stopped, and the
+ * steps run on a helper started directly, which has what the process that started it has.
+ *
  * TextEdit is used because every Mac has it and it keeps a document in a text view. When it was
  * not running before the probe, it is killed at the end: the document it was given has changes
  * that are not saved on purpose. When it was running, its windows are left alone and the probe's
@@ -273,12 +278,22 @@ export function checkScreenshot(screenshot) {
 }
 
 const excerpt = (tree) => JSON.stringify(String(tree ?? "").slice(0, 1500));
+const describeWindow = (one) =>
+  `${String(one.windowId ?? "?")} ${JSON.stringify(one.title ?? null)}${
+    one.minimized === true ? ", minimized" : ""
+  }${one.otherSpace === true ? ", on another desktop" : ""}`;
+
+/** The apps as the helper listed them, each window of them when there are any. */
 const describeApps = (apps) =>
   apps
-    .map(
-      (one) =>
-        `${one.bundleId || "(no bundle id)"} (${(one.windows ?? []).length} windows)`,
-    )
+    .map((one) => {
+      const windows = one.windows ?? [];
+      const listed =
+        windows.length === 0
+          ? ""
+          : `: ${windows.map((window) => describeWindow(window)).join("; ")}`;
+      return `${one.bundleId || "(no bundle id)"} (${windows.length} windows${listed})`;
+    })
     .join(", ");
 
 async function waitFor(read, { timeoutMs, pause }) {
@@ -630,6 +645,11 @@ export function summary(report) {
     `### Computer Use helper on ${report.app}: ${report.ok ? "passed" : "FAILED"}`,
     "",
     `- Started with: ${report.launchedWith ?? "nothing"}`,
+    ...(report.startedTheHostsWay === undefined
+      ? []
+      : [
+          "- ⚠ Started the host's way, the helper came up without accessibility on this machine: nobody has granted it here. It was stopped, and the steps ran on a helper started directly, which has what the process that started it has.",
+        ]),
     `- Helper ${report.helper?.version ?? "?"} on macOS ${report.helper?.osVersion ?? "?"}; accessibility ${String(report.helper?.permissions?.accessibility)}, screen recording ${String(report.helper?.permissions?.screenRecording)}`,
     "",
     "| Step | Result | What it got |",
@@ -719,10 +739,62 @@ export async function probeComputerUseHelper(
   try {
     // The way the host starts it. A machine where `open` cannot do it still gets the rest of
     // the probe, by the executable directly, and the report says which of the two it was.
-    let child = null;
-    let exited = null;
-    let notStarted = null;
-    let stderr = "";
+    const started = { child: null, exited: null, notStarted: null, stderr: "" };
+    /** Starts the executable as this process's own child, and waits for its socket. */
+    const startDirectly = async () => {
+      const child = spawn(computerUseBinary(app), args, {
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      started.child = child;
+      child.stderr.on("data", (chunk) => {
+        started.stderr += chunk.toString("utf8");
+      });
+      child.on("error", (error) => {
+        started.notStarted = `could not be started (${error.message})`;
+      });
+      started.exited = new Promise((_resolve) => {
+        child.once("exit", _resolve);
+      });
+      try {
+        await awaitHelperSocket(run.socketPath, {
+          timeoutMs: 20_000,
+          ended: () =>
+            started.notStarted ??
+            (child.exitCode === null
+              ? null
+              : `ended with code ${String(child.exitCode)}`),
+        });
+      } catch (error) {
+        throw new Error(
+          `${error.message}${started.stderr ? `\nhelper stderr:\n${started.stderr}` : ""}`,
+          { cause: error },
+        );
+      }
+      report.launchedWith = "the executable directly";
+    };
+    /** How the helper of the moment left after `shutdown`, in a word for the report. */
+    const howItLeft = async () => {
+      if (started.child !== null) {
+        const code = await within(
+          started.exited,
+          10_000,
+          "The Computer Use helper did not exit on shutdown",
+        );
+        return `exit code ${String(code)}`;
+      }
+      const left = await waitHelperOut(run.socketPath, {
+        pidsOf,
+        stop,
+        pause,
+        timeoutMs: lingerMs,
+      });
+      if (left.onItsOwn) {
+        return "exited on shutdown";
+      }
+      return left.gone
+        ? "did not leave on shutdown, so it was signalled"
+        : "is still running";
+    };
     try {
       open(app, args);
       await awaitHelperSocket(run.socketPath, {
@@ -735,39 +807,36 @@ export async function probeComputerUseHelper(
       failed(STARTED, error);
     }
     if (report.launchedWith === null) {
-      child = spawn(computerUseBinary(app), args, {
-        stdio: ["ignore", "ignore", "pipe"],
-      });
-      child.stderr.on("data", (chunk) => {
-        stderr += chunk.toString("utf8");
-      });
-      child.on("error", (error) => {
-        notStarted = `could not be started (${error.message})`;
-      });
-      exited = new Promise((_resolve) => {
-        child.once("exit", _resolve);
-      });
-      try {
-        await awaitHelperSocket(run.socketPath, {
-          timeoutMs: 20_000,
-          ended: () =>
-            notStarted ??
-            (child.exitCode === null
-              ? null
-              : `ended with code ${String(child.exitCode)}`),
-        });
-      } catch (error) {
-        throw new Error(
-          `${error.message}${stderr ? `\nhelper stderr:\n${stderr}` : ""}`,
-          { cause: error },
-        );
-      }
-      report.launchedWith = "the executable directly";
+      await startDirectly();
     }
-    const connection = await connectHelper(run.socketPath, run.token, {
+    let connection = await connectHelper(run.socketPath, run.token, {
       timeoutMs: 60_000,
     });
     report.helper = pick(connection.handshake);
+    if (
+      report.launchedWith === "open" &&
+      connection.handshake.permissions?.accessibility !== true
+    ) {
+      // Started the host's way on a machine where nobody has granted it accessibility: nothing
+      // can be read, and nothing here can change that. Said, then gone on with.
+      report.startedTheHostsWay = {
+        permissions: connection.handshake.permissions ?? null,
+      };
+      await connection.ask("shutdown");
+      connection.end();
+      report.startedTheHostsWay.shutdown = await howItLeft();
+      if (report.startedTheHostsWay.shutdown !== "exited on shutdown") {
+        failed(
+          "the one started the host's way stops when it is told to",
+          new Error(report.startedTheHostsWay.shutdown),
+        );
+      }
+      await startDirectly();
+      connection = await connectHelper(run.socketPath, run.token, {
+        timeoutMs: 60_000,
+      });
+      report.helper = pick(connection.handshake);
+    }
     const probed = await runProbe({
       ask: connection.ask,
       openDocument: async (wasRunning) => {
@@ -785,28 +854,7 @@ export async function probeComputerUseHelper(
     report.pid = probed.pid;
     await connection.ask("shutdown");
     connection.end();
-    if (child === null) {
-      const left = await waitHelperOut(run.socketPath, {
-        pidsOf,
-        stop,
-        pause,
-        timeoutMs: lingerMs,
-      });
-      report.shutdown = "is still running";
-      if (left.gone) {
-        report.shutdown = "did not leave on shutdown, so it was signalled";
-      }
-      if (left.onItsOwn) {
-        report.shutdown = "exited on shutdown";
-      }
-    } else {
-      const code = await within(
-        exited,
-        10_000,
-        "The Computer Use helper did not exit on shutdown",
-      );
-      report.shutdown = `exit code ${String(code)}`;
-    }
+    report.shutdown = await howItLeft();
     if (
       report.shutdown !== "exited on shutdown" &&
       report.shutdown !== "exit code 0"

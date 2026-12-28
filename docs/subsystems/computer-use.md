@@ -169,4 +169,4 @@ helper 没答复时（`helper_gone`、`helper_timeout`、`helper_stopped`）意�
 - `app/` 那一层怎么用 SDK，在 Commit gate 里按源码文本守着（[`apps/host/test/computer-sdk-use.test.ts`](../../apps/host/test/computer-sdk-use.test.ts)）：只用逐个在 SDK 头文件里读到过的系统常量，每个常量用在哪儿都在那儿转类型，包清单写的最低系统和打包脚本编它的目标一致。这一层在 Linux 上编不了，对空壳模块做的类型检查又是照着代码写的空壳，Mac 构建机上第一次编它时这三样各红过一次。它不说明一个调用在 Mac 上对不对，那只有 Mac 能说。
 - 客户端，在 `apps/client` 下：`node ../../scripts/nsh.mjs test test/computer-use-settings.test.tsx test/computer-use-ask.test.tsx test/computer-use-skins.test.tsx`。
 - 打包：`node --test scripts/mac-*.test.mjs`。
-- Mac 构建机上 `swift test`、编 helper、冒烟，再用 TextEdit 走一遍看和写（[探针](../../scripts/mac-computer-use-probe.mjs)：经 `open` 拉起，读窗口和截图、写文档再读回、按菜单项），都在 [`mac-release.yml`](../../.github/workflows/mac-release.yml) 里。探针的步骤在 Linux 上对着一个照协议回答的替身测：`scripts/mac-computer-use-probe.test.mjs`。
+- Mac 构建机上 `swift test`、编 helper、冒烟，再用 TextEdit 走一遍看和写（[探针](../../scripts/mac-computer-use-probe.mjs)：经 `open` 拉起，读窗口和截图、写文档再读回、按菜单项；构建机上没有人给这样起的助手授权，它换一个直接起的助手做后面的步骤），都在 [`mac-release.yml`](../../.github/workflows/mac-release.yml) 里。探针的步骤在 Linux 上对着一个照协议回答的替身测：`scripts/mac-computer-use-probe.test.mjs`。

@@ -639,6 +639,9 @@ const named = (flag) => { const at = process.argv.indexOf(flag); return process.
 const socketPath = named("--socket");
 const dataDir = named("--data-dir");
 const token = fs.readFileSync(named("--token-file"), "utf8").trim();
+// How this one came up without accessibility: it says so in its handshake, as the helper does
+// on a machine where nobody has granted it.
+const WITHOUT = process.env.YUKI_SCRIPTED_WITHOUT_ACCESSIBILITY ?? "";
 const DATA = ${JSON.stringify({
       handshake: HANDSHAKE,
       textEdit: TEXT_EDIT,
@@ -674,7 +677,7 @@ const server = net.createServer((socket) => {
         } else if (message.method === "shutdown") {
           reply({ id: message.id, ok: true, result: {} });
           socket.end();
-          ${ignoreShutdown ? "" : "server.close(() => process.exit(0));"}
+          ${ignoreShutdown ? "" : "server.close(() => { try { fs.unlinkSync(socketPath); } catch { /* gone */ } process.exit(0); });"}
         } else if (message.method === "state") {
           const tree = DATA[stage];
           reply({ id: message.id, ok: true, result: {
@@ -685,8 +688,9 @@ const server = net.createServer((socket) => {
           } });
         } else if (message.method === "handshake") {
           // The helper does push a notification; here it comes first and in the same read.
-          reply({ type: "notification", method: "permissionsChanged", params: { permissions: DATA.handshake.permissions } });
-          reply({ id: message.id, ok: true, result: DATA.handshake });
+          const handshake = WITHOUT === "" ? DATA.handshake : { ...DATA.handshake, permissions: { ...DATA.handshake.permissions, accessibility: false } };
+          reply({ type: "notification", method: "permissionsChanged", params: { permissions: handshake.permissions } });
+          reply({ id: message.id, ok: true, result: handshake });
         } else if (message.method === "apps") {
           reply({ id: message.id, ok: true, result: { apps: apps() } });
         } else if (message.method === "resolve") {
@@ -728,6 +732,14 @@ server.listen(socketPath);
 /** What starting a bundle with `open` comes to, on a machine that has no `open`. */
 const startedByOpen = (bundle, args) => {
   spawn(computerUseBinary(bundle), args, { stdio: "ignore" }).unref();
+};
+
+/** The same, on a machine where what `open` starts comes up without accessibility. */
+const startedByOpenWithoutAccessibility = (how) => (bundle, args) => {
+  spawn(computerUseBinary(bundle), args, {
+    stdio: "ignore",
+    env: { ...process.env, YUKI_SCRIPTED_WITHOUT_ACCESSIBILITY: how },
+  }).unref();
 };
 
 test("the smoke starts a helper, shakes hands with it and stops it", async (t) => {
@@ -838,6 +850,39 @@ test("when open cannot start it, the probe says so, goes on with the executable,
   assert.equal(report.shutdown, "exit code 0");
   assert.ok(report.steps.slice(1).every((one) => one.status === "passed"));
   assert.equal(report.ok, false);
+  assert.deepEqual(signalled, [[NOBODY, "SIGKILL"]]);
+  assert.deepEqual(readdirSync(scratch), []);
+});
+
+test("started the host's way without accessibility, the probe says so, has what it answers, and goes on with one started directly", async (t) => {
+  const out = tempDir(t, "yuki-cu-out-");
+  const signalled = [];
+  const report = await probeComputerUseHelper(scriptedHelper(t), {
+    platform: "darwin",
+    out,
+    summaryFile: undefined,
+    system: {
+      open: startedByOpenWithoutAccessibility("1"),
+      openDocument: () => {},
+      stop: (pid, signal) => {
+        signalled.push([pid, signal]);
+      },
+    },
+  });
+  // The steps ran on the second one; the first is told of in its own place.
+  assert.equal(report.launchedWith, "the executable directly");
+  assert.deepEqual(report.startedTheHostsWay, {
+    permissions: { ...HANDSHAKE.permissions, accessibility: false },
+    shutdown: "exited on shutdown",
+  });
+  assert.deepEqual(
+    report.steps.map((one) => [one.name, one.status]),
+    [[STARTED, "passed"], ...ORDER.map((name) => [name, "passed"])],
+  );
+  assert.equal(report.shutdown, "exit code 0");
+  assert.equal(report.ok, true, JSON.stringify(report.steps));
+  // The run's summary page says what was gone around, and how.
+  assert.match(summary(report), /without accessibility on this machine/u);
   assert.deepEqual(signalled, [[NOBODY, "SIGKILL"]]);
   assert.deepEqual(readdirSync(scratch), []);
 });
