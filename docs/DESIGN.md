@@ -39,7 +39,7 @@
 | 卡片、分隔线                       | `ui/surface.tsx` 的 `Card`、`Separator`                                                                                                 | §8            |
 | 复制                               | `ui/copy-button.tsx` 的 `CopyButton`                                                                                                    | §10           |
 | 头像                               | `components/agent-face.tsx` 的 `AgentFace`                                                                                              | §9            |
-| 智能体头像设置                     | `pages/settings/agents/avatar.tsx` 预览头像、选择或更换图片、恢复默认。旧头像由 `components/avatar-custom.ts` 的 `avatarOf` 读取        | §9            |
+| 智能体头像设置                     | `pages/settings/agents/avatar.tsx` 预览头像、选择 Bloub 头像或图片、恢复默认。旧头像由 `components/avatar-custom.ts` 的 `avatarOf` 读取 | §9            |
 | 成员的上下文读数                   | `components/context-ring.tsx` 的 `useContextUsage`；输入框下方外侧只画上下文环（带 tooltip 与无障碍标签），内侧浮层展示百分比与缩写用量 | §9            |
 | 键盘（Esc、方向键、打字定位）      | `ui/behaviors/`，不要自己写；替换输入框的卡片接窗口级的按键用 `pages/chat/card-keys.ts`                                                 | §12           |
 | 新页面、改壳、改导航               | `app/workspace.tsx`、`navigation/`；页面只管自己的内容                                                                                  | §11           |
@@ -252,6 +252,10 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 **Leader 资料**在[设置 › Leader](../apps/client/src/pages/settings/leader-settings.tsx)顶部。选择图片后立即保存，显示名用「保存名字」或回车提交。清空名字后保存、点「恢复默认头像」可以分别撤销自定义。侧栏和首页默认显示 Leader，侧栏头像默认用 Yuki 图标。自定义资料也用于首页问候和 Leader 的消息，未自定义的部分保留原有智能体或运行时显示。设置导航和任务角色仍写 Leader。主机能力和存储见[客户端能力](subsystems/client-capabilities.md#leader-资料)。
 
 **智能体头像**默认显示当前运行时的标志。默认头像、运行时列表、侧栏和订阅额度共用[品牌图标查询](../apps/client/src/components/runtime-logos.ts)。优先使用跟随主题文字颜色的 LobeHub 单色图标，未收录的运行时沿用已有的 Orca 图标。头像组件不额外添加圆底。运行时没有标志时，显示智能体名称的首字。选择图片或恢复默认会立即保存，保存失败时恢复上一次保存的头像。已有字符、图案和图片会一直显示到用户主动更换或恢复默认。
+
+**Bloub 头像**在 Leader 资料和自定义智能体编辑器里共用[选择器](../apps/client/src/components/bloub/picker.tsx)。在「Bloub 头像」里挑选平面、毛绒、贴纸或矩阵材质，再选造型、颜色和表情。切换材质时保留已有选择，顶部预览思考动作。点「使用头像」才按原图片流程保存，取消不写入。新选造型沿用各自默认色，手动选色后保留该颜色。已有头像不自动更换。
+
+[头像动效](../apps/client/src/components/bloub/motion.tsx)使用[离线生成的图片和动作](../apps/client/assets/bloub/README.md)。设置预览和侧栏 Leader 平时轻微起伏。侧栏 Leader 运行时、会话列表中正在工作的成员和正在处理请求的消息头像做思考动作，回复正文出现后消息头像跟随说话节奏摆动。表情保持所选样式。历史消息、应用切到后台或系统要求减少动态效果时显示静态图片。其他图片照旧。
 
 桌面侧栏的项目视图和任务视图都在状态记号和标题之间显示执行者的运行时标志。两种视图的任务行和全局 Leader 名称旁的运行时标志均用 `icon.sm`（12px）。这里画的是运行时标志，不是智能体的自定义头像。执行者来自任务的指派（具名智能体或运行配置记录）；未分配、资料未到或该运行时没有标志时不画，也不改用 Leader、模型或名字去猜。手动置顶的任务（`pinned === true`）在侧栏、总览、Leader 右栏与任务列表显示 `12px`（`icon.sm`）`muted` 线性图钉图标（选中态 `mutedInk`），仅因子任务冒泡上浮的父任务不画图钉；可置顶任务在侧栏右键 / 长按仅提供单项「置顶 / 取消置顶」。处于「晚点再看（`later`）」且未在执行中的任务保留原时间位置，不折叠收起。时钟、标题和行末的「晚点再看」用 `laterInk`，文字保持不透明，与内置侧栏底色的对比度至少为 4.5∶1。悬停、键盘聚焦或进入该任务时，标题恢复普通或选中行的对比度。仍在执行中的任务保持蓝色运行态。两种视图中，静止任务的运行时标志用 `RuntimeMark` 的弱化样式，运行、悬停、聚焦或进入任务时恢复原色。
 

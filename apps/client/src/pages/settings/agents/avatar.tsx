@@ -19,6 +19,7 @@ import {
   type JSX,
 } from "nsh";
 
+import { BloubButton } from "../../../components/bloub";
 import { AgentFace } from "../../../components/agent-face";
 import {
   avatarOf,
@@ -132,12 +133,13 @@ export function AvatarRow(props: {
           <AgentFace
             id={draw.agentId}
             seed={draw.worn()}
+            activity="idle"
             size={props.phone ? avatar.xl : avatar.lg}
           />
         </View>
         <AvatarButtons
           phone={props.phone}
-          kind={kind()}
+          seed={draw.worn()}
           onPick={(seed) => void draw.wear(seed)}
           onRestore={() => void draw.wear(runtimeSeed)}
         />
@@ -148,11 +150,13 @@ export function AvatarRow(props: {
 
 export function AvatarButtons(props: {
   phone: boolean;
-  kind: ReturnType<typeof avatarOf>["kind"];
+  seed: string;
   disabled?: boolean;
   onPick: (seed: string) => void;
   onRestore: () => void;
 }): JSX.Element {
+  const kind = (): ReturnType<typeof avatarOf>["kind"] =>
+    avatarOf(props.seed).kind;
   const buttonSize = props.phone ? control.touch : control.sm;
 
   /** A picture of the user's own, scaled down by the picker to what an avatar needs. */
@@ -188,7 +192,7 @@ export function AvatarButtons(props: {
     <>
       <Button
         label={
-          props.kind === "image"
+          kind() === "image"
             ? localizedText("Change picture", "更换图片")
             : localizedText("Choose picture", "选择图片")
         }
@@ -196,14 +200,20 @@ export function AvatarButtons(props: {
         disabled={props.disabled}
         onPress={() => void choosePicture()}
       />
+      <BloubButton
+        phone={props.phone}
+        seed={props.seed}
+        disabled={props.disabled}
+        onPick={props.onPick}
+      />
       <Button
         label={localizedText("Restore default", "恢复默认头像")}
         tone="ghost"
         size={buttonSize}
         disabled={
           props.disabled === true ||
-          props.kind === "default" ||
-          props.kind === "runtime"
+          kind() === "default" ||
+          kind() === "runtime"
         }
         onPress={props.onRestore}
       />

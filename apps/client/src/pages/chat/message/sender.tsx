@@ -6,6 +6,7 @@ import {
   type TaskRoleContext,
 } from "../task-role";
 import { computed, type JSX, View } from "nsh";
+import type { AvatarActivity } from "../../../components/bloub";
 import { AgentFace } from "../../../components/agent-face";
 import { avatar, row, Label, weight, colors } from "../../../ui";
 import { uiText } from "../../../i18n";
@@ -16,6 +17,7 @@ import { useHost } from "../../../services/host";
 
 export function SenderIdentity(props: {
   agentId: string;
+  activity?: AvatarActivity;
   name: () => string;
   seed?: () => string | undefined;
   role?: () => TaskMessageRole | undefined;
@@ -28,7 +30,12 @@ export function SenderIdentity(props: {
   };
   return (
     <>
-      <AgentFace id={props.agentId} seed={props.seed?.()} size={avatar.sm} />
+      <AgentFace
+        id={props.agentId}
+        seed={props.seed?.()}
+        activity={props.activity}
+        size={avatar.sm}
+      />
       <View style={{ ...row, flexShrink: 1, minWidth: 0 }}>
         <Label
           variant="small"

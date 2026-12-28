@@ -1,3 +1,4 @@
+import { bloubSeed } from "../../src/components/bloub/catalog";
 import { Button, Label, Palette } from "../../src/ui";
 import type {
   AgentMessage,
@@ -576,7 +577,20 @@ function Fixture() {
         revisions: {},
         sections: {
           list: [
-            { id: "ada", name: "Ada", runtime: pi === true ? "pi" : "claude" },
+            {
+              id: "ada",
+              name: "Ada",
+              avatarSeed:
+                UrlScheme.url()?.includes("bloub") === true
+                  ? bloubSeed({
+                      material: "plush",
+                      shape: "cloud",
+                      color: "blue",
+                      expression: "natural",
+                    })
+                  : null,
+              runtime: pi === true ? "pi" : "claude",
+            },
           ],
         },
       },

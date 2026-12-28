@@ -70,6 +70,12 @@ export function MessageProcess(input: MessagePart): JSX.Element {
       speakerBeforeAnswer(),
       props.taskContext?.isTask === true,
     );
+  const activity = (): "think" | "speak" | undefined => {
+    if (item().status !== "working") {
+      return undefined;
+    }
+    return (answer() ?? "") !== "" ? "speak" : "think";
+  };
   const answerHeaderStamp = (): string | undefined => {
     if (speakerBeforeAnswer() === "none") {
       return stamp();
@@ -107,7 +113,17 @@ export function MessageProcess(input: MessagePart): JSX.Element {
               </If>
             }
           >
-            {(agentId) => <SenderIdentity agentId={agentId()} {...sender} />}
+            {(agentId) => (
+              <SenderIdentity
+                agentId={agentId()}
+                {...sender}
+                activity={
+                  showAnswerHeader() && Boolean(answer())
+                    ? undefined
+                    : activity()
+                }
+              />
+            )}
           </If>
           <If when={item().createdAt > 0 || props.taskStartedAt}>
             <Label variant="caption" tone="muted" lines={1}>
@@ -238,7 +254,13 @@ export function MessageProcess(input: MessagePart): JSX.Element {
           style={{ ...row, minHeight: control.md, gap: space[8] }}
         >
           <If when={props.captain !== true ? item().agentId : undefined}>
-            {(agentId) => <SenderIdentity agentId={agentId()} {...sender} />}
+            {(agentId) => (
+              <SenderIdentity
+                agentId={agentId()}
+                {...sender}
+                activity={activity()}
+              />
+            )}
           </If>
           <If when={answerHeaderStamp()}>
             {(text) => (

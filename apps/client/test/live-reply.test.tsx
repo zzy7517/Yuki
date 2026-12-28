@@ -650,3 +650,39 @@ for (const [locale, expectedSummary, expectedFail] of [
     expect(app.shows("id:reply-plan >> text:Inspect config")).toBe(true);
   });
 }
+
+test("Bloub animates only a live reply, pausing in the background", async () => {
+  const app = await open("./fixtures/live-reply.tsx", {
+    width: 1440,
+    height: 900,
+    clock: {},
+    urlScheme: "yuki://fixture/bloub",
+  });
+  const speaking = "id:bloub-speak";
+  const thinking = "id:bloub-think";
+  await app.waitFor(speaking);
+  await app.press("Running tool");
+  await app.waitFor(thinking);
+  expect(app.count(speaking)).toBe(0);
+  await app.setLifecycle("background");
+  expect(app.count(thinking)).toBe(0);
+  await app.setLifecycle("active");
+  await app.waitFor(thinking);
+  await app.press("Write without tools");
+  await app.waitFor(speaking);
+  await app.press("Finish");
+  expect(app.count(thinking) + app.count(speaking)).toBe(0);
+});
+
+test("Bloub stays static with reduced motion", async () => {
+  const app = await open("./fixtures/live-reply.tsx", {
+    width: 1440,
+    height: 900,
+    reducedMotion: true,
+    urlScheme: "yuki://fixture/bloub",
+  });
+  await app.waitFor("id:streaming-caret");
+  expect(app.count("id:bloub-speak")).toBe(0);
+  await app.press("Running tool");
+  expect(app.count("id:bloub-think")).toBe(0);
+});

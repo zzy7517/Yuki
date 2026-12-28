@@ -1,3 +1,4 @@
+import { bloubSeed } from "../src/components/bloub/catalog";
 import { expectPresent } from "../../../test/expect-present";
 import { expect, open, test } from "nsh/test";
 
@@ -206,4 +207,42 @@ test("agent settings stay independent of workspace discovery", async () => {
   ]) {
     expect(app.shows("label:" + label)).toBe(false);
   }
+});
+
+for (const phone of [false, true]) {
+  test(`Bloub saves a compatible picture and previews the animation (phone=${phone})`, async () => {
+    const app = await editing({ phone });
+    await app.press("label:Bloub avatar");
+    const button = "label:Bloub octopus";
+    expect(expectPresent(app.layout(button)).clipped).toBe(false);
+    await app.press(button);
+    await app.press("label:Bloub purple");
+    await app.press("label:Bloub smile");
+    await app.press(phone ? "label:Plush" : "label:Sticker");
+    expect(sent(app)).toBe("Sent: ");
+    await app.press("label:Use avatar");
+    await app.waitFor("id:bloub-idle");
+    expect(sent(app)).toBe(
+      `Sent: ${bloubSeed({ material: phone ? "plush" : "sticker", shape: "octopus", color: "purple", expression: "smile" })}`,
+    );
+    await reopen(app);
+    expect(app.count("id:bloub-idle")).toBe(1);
+    const saved = sent(app);
+    await app.press("label:Bloub avatar");
+    await app.press("label:Use avatar");
+    expect(sent(app)).toBe(saved);
+    await app.press(reset);
+    expect(app.count("id:bloub-idle")).toBe(0);
+    expect(app.count("id:avatar:runtime")).toBe(1);
+  });
+}
+
+test("Bloub rolls back to the saved picture after a failed save", async () => {
+  const app = await editing({ seeds: [first], save: "fail" });
+  await app.press("label:Bloub avatar");
+  await app.press("label:Bloub ghost");
+  await app.press("label:Use avatar");
+  await app.waitFor("text:The avatar was not saved: disk full");
+  expect(app.count("id:bloub-idle")).toBe(0);
+  expect(kept(app)).toBe(`Kept: ${first}`);
 });

@@ -6,7 +6,6 @@ import {
 import { type JSX, signal, View } from "nsh";
 
 import { LeaderAvatar } from "../../components/leader-avatar";
-import { avatarOf } from "../../components/avatar-custom";
 import { AvatarButtons } from "./agents/avatar";
 import { localizedText, uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
@@ -65,9 +64,13 @@ function LeaderProfileSettings(props: {
     <SettingGroup title={localizedText("Leader profile", "Leader 资料")}>
       <SettingRow wide name={localizedText("Avatar", "头像")}>
         <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
-          <LeaderAvatar seed={props.profile.avatarSeed} size={avatar.xl} />
+          <LeaderAvatar
+            seed={props.profile.avatarSeed}
+            size={avatar.xl}
+            activity="idle"
+          />
           <AvatarButtons
-            kind={avatarOf(props.profile.avatarSeed).kind}
+            seed={props.profile.avatarSeed}
             phone={props.phone}
             disabled={busy()}
             onPick={(avatarSeed) => void save({ avatarSeed })}
