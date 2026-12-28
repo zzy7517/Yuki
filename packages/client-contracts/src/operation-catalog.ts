@@ -295,6 +295,7 @@ export const OPERATION_ACTIONS = {
     "attachment",
     "delete",
     "link",
+    "linkPullRequest",
     "setParent",
     "list",
     "archive",

@@ -101,6 +101,12 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 已暂存、未暂存或未跟踪的改动都会阻止自动清理。即使设置了 `status.showUntrackedFiles=no`，[工作树扫描和删除](../../packages/reposcan/src/cleanup.ts)以及 [LayerFS 保存前后的检查](../../packages/reposcan/src/layerfs/workspace.ts)也会检查未跟踪文件。手动删除有未提交改动的工作树仍需明确选择丢弃改动。检查只影响当次 Git 命令，用户配置保持不变。见[复盘 039](../../postmortem/039-hidden-untracked-files-lost.md)。
 
+## 任务关联的 PR
+
+[任务详情](../../apps/host/src/tasks/board.ts)通过 `pullRequestLinks` 按添加顺序发布用户和执行者保存的链接。[关联表](../../apps/host/src/migrations/0082-task-pull-requests.sql)以任务和规范化的 HTTPS 链接去重，忽略查询参数和片段，每个任务最多保存 32 条。切换分支、更换工作树和重启都会保留记录，删除任务时一并清理。
+
+用户在[输入框上方](../workspace/README.md#在一个任务里保留多个-pr)管理关联。当前执行者可用 [`link_pull_request`](../../apps/host/src/tasks/tools.ts) 添加链接。创建普通或草稿 PR 的指令会提醒执行者在新建成功后调用，关联失败时报告原链接。分支查询本身不写入任务。添加和移除都不会切换检查目标、启动运行或改变交付授权。验证见[任务持久化](../../apps/host/test/tasks.test.ts)、[执行者工具](../../apps/host/test/task-runs.test.ts)和[交付隔离](../../apps/host/test/delivery-run.test.ts)。
+
 ## 任务 PR 交付
 
 [主机](../../apps/host/src/tasks/delivery.ts)按任务和目录保存一次确认的范围、最近的执行轮次、下一步和尝试次数。[迁移 0081](../../apps/host/src/migrations/0081-workspace-delivery.sql)给现有工作树增加可空的 `delivery` 字段。任务离开进行中或审核中、归档或改派时在同一事务内暂停。更换路径或分支会清除旧授权。读状态不会排队。确认时和执行者接收前，[重新核对](../../apps/host/src/tasks/delivery-observation.ts)机器、路径、执行者、仓库、远端、分支、提交、PR 和本地内容。重复点击只能接受一次。多目录必须指定目标，切换任务执行者或检出后需要重新确认。

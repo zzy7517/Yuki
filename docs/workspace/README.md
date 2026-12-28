@@ -69,6 +69,12 @@
 
 本机和 SSH 执行机通过 [GitHub 查询](../../packages/reposcan/src/hosted-review-delivery.ts)核对唯一同仓 PR、推送目标、权限和远端引用。同一次核验中的工作树摘要覆盖暂存区、磁盘内容与未跟踪文件，仅将摘要送回主机。当前支持 github.com。执行机需要有可用的 `gh` 登录和写权限。旧守护进程、认证失败、多个同名候选、推送地址不一致或无法完整读取工作树时保留只读入口。验证见[客户端交互](../../apps/client/test/composer-git.test.tsx)和[交付前检查](../../packages/reposcan/test/hosted-review-delivery.test.ts)。
 
+### 在一个任务里保留多个 PR
+
+点击当前 PR 旁的链接图标，可以保存当前 PR、粘贴其他分支或仓库的 PR/MR 链接。若还有两条关联，入口显示 `+2`。展开[关联列表](../../apps/client/src/pages/chat/pull-request-links.tsx)可打开、复制或逐条取消关联。已完成的任务保留只读列表。当前分支自动发现的 PR 仍可点击查看检查结果，取消关联只移除[任务记录](../subsystems/tasks.md#任务关联的-pr)。
+
+主机声明 `tasks.linkPullRequest` 后才显示入口。展开时通过已有的 `taskWorkspace.pullRequest` 读取其余链接，每次最多并发两条。当前分支的查询和按链接的查询分别缓存。GitHub.com 和 GitLab.com 的状态由[检出所在机器](../subsystems/ssh-hosts.md)查询。其他域名、没有可用检出、旧守护进程未返回对应 PR 或查询失败时仍可打开和复制原链接。见[桌面与手机测试](../../apps/client/test/composer-git.test.tsx)。
+
 ## 从改动跳到编辑
 
 「更改」展示整个工作区的变化，包含其他人或智能体写入的内容。Git 差异比较 HEAD 和当前磁盘。即使在 Git 中设置了 `status.showUntrackedFiles=no`，列表、单文件差异和批量差异仍会显示未跟踪的新文件。部分暂存的文件可能在磁盘上已经恢复到 HEAD，列表仍会显示暂存状态。主机支持提交时，任务面板可以提交当前目录的全部改动。多仓库任务会在提交框上方标明目标仓库，仓库同名时显示实际目录。筛选不会改变提交范围。

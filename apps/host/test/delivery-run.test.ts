@@ -134,7 +134,17 @@ async function requestDelivery(
 }
 
 it("sends the CI result to the same agent through the task queue without a merge request", async () => {
-  const { detail, inputs, proceed } = await requestDelivery(undefined, "start");
+  const { world, taskId, detail, inputs, proceed } = await requestDelivery(
+    undefined,
+    "start",
+  );
+  // Switching the saved links during preflight cannot switch the authorized PR.
+  const current = { taskId, url: "https://github.com/example/repo/pull/7" };
+  const other = "https://github.com/other/repo/pull/7";
+  await world.call("tasks", "linkPullRequest", current);
+  await world.call("tasks", "linkPullRequest", { taskId, url: other });
+  await world.call("tasks", "linkPullRequest", { ...current, remove: true });
+  expect(detail()?.pullRequestLinks).toEqual([other]);
   proceed();
   await until(
     () => detail()?.runs[1]?.status === "completed",
@@ -144,6 +154,8 @@ it("sends the CI result to the same agent through the task queue without a merge
   expect(runs?.[1]?.sessionId).toBe(runs?.[0]?.sessionId);
   expect(inputs[1]).toContain("CI passed");
   expect(inputs[1]).toContain("https://github.com/example/repo/pull/7");
+  expect(inputs[1]).not.toContain(other);
+  expect(inputs).toHaveLength(2);
   expect(inputs[1]).not.toContain("gh pr merge");
 });
 
@@ -185,6 +197,7 @@ it("runs delivery in the original session and saves queued messages and live ste
   expect(inputs).toHaveLength(3);
   expect(inputs[1]).toContain("Yuki PR delivery");
   expect(inputs[1]).toContain("draft GitHub PR");
+  expect(inputs[1]).toContain("link_pull_request");
   expect(inputs[1]).not.toContain(text);
   expect(steered).toEqual([]);
   expect(inputs[2]).toContain(text);

@@ -242,6 +242,8 @@ export function TaskChatLayout(props: {
         <TaskComposerStatusStrip
           taskId={props.id}
           review={state.task()?.bugReview}
+          links={state.task()?.pullRequestLinks}
+          target={selected()?.target}
           pr={sharedPullRequest()}
           workspace={
             narrow === undefined || isReadOnlyAccess()

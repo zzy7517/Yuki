@@ -19,6 +19,7 @@ const primary = "id:composer-git-action";
 const menu = "id:composer-git-bar >> label:PR actions";
 const changes = "id:composer-git-changes";
 const pr = "id:composer-pr-badge";
+const links = "id:composer-pr-links";
 
 test("composer shares the selected checkout with the dock and reopens Changes", async () => {
   const app = await openAt("git-create");
@@ -91,6 +92,7 @@ test("auto-delivery starts without repair or merge grants and can be paused", as
 test("existing PR opens Checks and supports independent, explicit delivery options", async () => {
   const app = await openAt("git-pr");
   await app.waitFor(pr);
+  expect(app.shows(links)).toBe(false);
   await app.press(pr);
   await app.waitFor("id:workspace-checks-alert");
   expect(requests(app).split("pullRequestDetails").length).toBe(2);
@@ -109,6 +111,58 @@ test("existing PR opens Checks and supports independent, explicit delivery optio
   expect(requests(app)).toContain('"resolveConflicts":false');
   expect(requests(app)).toContain('"merge":true');
   expect(requests(app)).toContain('"mergeMethod":"rebase"');
+});
+
+test("task PR links deduplicate the current branch and never change delivery", async () => {
+  const app = await openAt("git-links");
+  await app.waitFor(pr);
+  expect(app.shows(`${links} >> text:+2`)).toBe(true);
+  expect(requests(app)).not.toContain("/service/");
+  await app.press(links);
+  await app.waitFor("text:Merged · API update");
+  await app.waitFor("text:Couldn’t load PR details");
+  expect(requests(app)).not.toContain("/portal/");
+  await app.press("label:Copy link · gitlab.com/team/tools#7");
+  await app.waitUntil(
+    () =>
+      app.clipboard() === "https://gitlab.com/team/tools/-/merge_requests/7",
+  );
+  await app.press("label:Unlink PR · github.com/acme/portal#383");
+  await app.waitFor("label:Link PR · github.com/acme/portal#383");
+  await app.press("label:Link PR · github.com/acme/portal#383");
+  await app.waitFor("label:Unlink PR · github.com/acme/portal#383");
+  await app.type("label:PR URL", "https://github.com/acme/library/pull/11");
+  await app.press("role:button[Link PR]");
+  await app.waitFor("text:github.com/acme/library#11");
+  await app.press("label:Unlink PR · github.com/acme/library#11");
+  await app.waitUntil(() => requests(app).includes("Late PR reply"));
+  expect(app.shows("text:github.com/acme/library#11")).toBe(false);
+  await app.type("label:PR URL", "oops");
+  await app.press("role:button[Link PR]");
+  await app.waitFor("text:Enter a PR or MR URL");
+  await app.keyboard.press("escape");
+  await app.press("label:Finish step");
+  await app.waitUntil(() => !app.shows(links));
+  expect(app.shows(pr)).toBe(true);
+  expect(requests(app)).not.toContain("requestDelivery");
+});
+
+test("finished tasks keep linked PRs available without editing on a phone", async () => {
+  const app = await openAt("git-links-done", 390);
+  await app.waitFor(links);
+  await app.press(links);
+  await app.waitFor("text:gitlab.com/team/tools#7");
+  expect(app.shows("label:PR URL")).toBe(false);
+  expect(app.shows("label:Unlink PR · gitlab.com/team/tools#7")).toBe(false);
+});
+
+test("saved PRs remain available when the checkout cannot be read", async () => {
+  const app = await openAt("git-links-offline", 390);
+  await app.waitFor(links);
+  await app.press(links);
+  await app.waitFor("text:gitlab.com/team/tools#7");
+  expect(app.shows("id:composer-git-bar")).toBe(false);
+  expect(requests(app)).not.toContain("taskWorkspace.delivery");
 });
 
 test("no write controls without request capability and incomplete stats show files", async () => {

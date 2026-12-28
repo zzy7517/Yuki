@@ -359,6 +359,17 @@ function Fixture(props: {
   const git = scenario.startsWith("git-") || scenario === "group-git";
   const taskScenario = scenario === "git-switch" ? "two" : scenario;
   const task = taskOf(taskScenario === "same-names" ? "twins" : taskScenario);
+  const links = scenario.startsWith("git-links");
+  if (links) {
+    task.pullRequestLinks = [
+      "https://github.com/acme/portal/pull/383",
+      "https://github.com/acme/service/pull/383",
+      "https://gitlab.com/team/tools/-/merge_requests/7",
+    ];
+    if (scenario === "git-links-done") {
+      task.status = "done";
+    }
+  }
   const switchable =
     scenario === "runtime-handoff" ||
     scenario === "custom-handoff" ||
@@ -473,6 +484,7 @@ function Fixture(props: {
     ...state,
     status: "open",
     ops: [
+      ...(links ? ["tasks.linkPullRequest"] : []),
       ...(subtasks ? ["tasks.createSubtask", "conversations.send"] : []),
       ...(scenario === "status-only"
         ? ["taskWorkspace.status"]
@@ -663,6 +675,9 @@ function Fixture(props: {
   ) => {
     const call = args as { path?: string; from?: string; message?: string };
     const scope = args as {
+      url?: string;
+      remove?: boolean;
+      linkedUrl?: string;
       action?: string;
       taskId?: string;
       conversationId?: string;
@@ -691,6 +706,36 @@ function Fixture(props: {
     ]);
     if (target === "tasks" && action === "skipBugReview") {
       return { task };
+    }
+    if (target === "tasks" && action === "linkPullRequest") {
+      const { url, remove } = scope;
+      if (
+        scope.taskId !== task.id ||
+        url === undefined ||
+        !url.startsWith("https://")
+      ) {
+        throw new WireError("server", "Invalid URL", { code: "bad_args" });
+      }
+      const previous = task.pullRequestLinks ?? [];
+      task.pullRequestLinks =
+        remove === true
+          ? previous.filter((item) => item !== url)
+          : [...previous, url];
+      host.state.update((state) => ({
+        ...state,
+        targets: {
+          ...state.targets,
+          "tasks.t2": {
+            version: 2,
+            revisions: {},
+            sections: { task: { ...task }, activity: [] },
+          },
+        },
+      }));
+      if (remove === true) {
+        releasePrLookup?.();
+      }
+      return { url };
     }
     if (subtasks && (action === "send" || action === "createSubtask")) {
       sent.set([...sent(), JSON.stringify(args)]);
@@ -1145,6 +1190,7 @@ function Fixture(props: {
       }
       if (
         scenario === "git-pr" ||
+        links ||
         (scenario === "git-switch" && scope.directoryId === "web")
       ) {
         return { pr, token: "review", actions: ["fix", "start"] };
@@ -1232,6 +1278,29 @@ function Fixture(props: {
       return { details };
     }
     if (action === "pullRequest") {
+      if (scope.linkedUrl !== undefined) {
+        sent.set([...sent(), scope.linkedUrl]);
+        if (scope.linkedUrl.includes("/service/")) {
+          return {
+            pullRequest: {
+              url: scope.linkedUrl,
+              state: "merged",
+              number: 383,
+              title: "API update",
+            },
+          };
+        }
+        if (scope.linkedUrl.includes("/library/")) {
+          await new Promise<void>((resolve) => {
+            releasePrLookup = resolve;
+          });
+          sent.set([...sent(), "Late PR reply"]);
+          return {
+            pullRequest: { url: scope.linkedUrl, state: "open", number: 11 },
+          };
+        }
+        throw new WireError("timeout", "PR unavailable");
+      }
       if (scenario === "pr-none") {
         return { pullRequest: null };
       }
@@ -1298,6 +1367,9 @@ function Fixture(props: {
     }
     if (action === "status") {
       if (git && !chat) {
+        if (scenario === "git-links-offline") {
+          throw new WireError("timeout", "Workspace unavailable");
+        }
         checkoutRevision += 1;
         if (
           scenario === "git-switch" &&
@@ -1626,6 +1698,13 @@ function Fixture(props: {
                       };
                       return {
                         ...s,
+                        ...(links
+                          ? {
+                              ops: s.ops.filter(
+                                (op) => op !== "tasks.linkPullRequest",
+                              ),
+                            }
+                          : {}),
                         targets: {
                           ...s.targets,
                           "conversations.execution": {

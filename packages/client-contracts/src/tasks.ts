@@ -644,6 +644,8 @@ export interface TaskBugReviewTargetView {
 
 /** A task with what only its own page needs. */
 export interface BoardTaskDetail extends BoardTaskView {
+  /** Explicit task links in insertion order, independent of checkout and delivery. */
+  pullRequestLinks?: string[];
   bugReview?: TaskBugReviewView | undefined;
   /** Present on a Bug Review subtask: points back to the parent task and exposes review state/findings. */
   bugReviewTarget?: TaskBugReviewTargetView | undefined;

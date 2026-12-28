@@ -5,6 +5,7 @@ import type {
   TaskBugReviewView,
   TimelineSection,
   WorkspacePullRequestView,
+  WorkspaceTarget,
 } from "@yuki/client-contracts";
 import { type JSX, signal, View } from "nsh";
 import {
@@ -27,7 +28,7 @@ import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { ConversationTimeline } from "../chat/conversation-timeline";
 import { ComposerGitBar } from "../chat/composer-git-bar";
-import { PullRequestBadge } from "../chat/workspace-git-badges";
+import { ComposerPullRequests } from "../chat/pull-request-links";
 import type { ComposerWorkspace } from "../chat/workspace-links";
 import { chatGutter } from "./reading-column";
 
@@ -188,6 +189,8 @@ export function TaskComposerStatusStrip(props: {
   taskId: string;
   review: TaskBugReviewView | undefined;
   pr: WorkspacePullRequestView | null;
+  links: string[] | undefined;
+  target: WorkspaceTarget | undefined;
   workspace: ComposerWorkspace | undefined;
   narrow: boolean;
   phone: boolean;
@@ -213,6 +216,7 @@ export function TaskComposerStatusStrip(props: {
     <If
       when={
         props.workspace?.target() !== undefined ||
+        (host.can("tasks.linkPullRequest") && (props.links?.length ?? 0) > 0) ||
         props.pr !== null ||
         props.review !== undefined
       }
@@ -238,12 +242,20 @@ export function TaskComposerStatusStrip(props: {
           {(workspace) => (
             <ComposerGitBar
               workspace={workspace()}
+              links={props.links}
               phone={props.phone}
               narrow={props.narrow}
             />
           )}
         </If>
-        <PullRequestBadge pr={props.pr} phone={props.phone} />
+        <If when={!props.workspace?.target()}>
+          <ComposerPullRequests
+            current={props.pr}
+            links={props.links}
+            target={props.target}
+            phone={props.phone}
+          />
+        </If>
         <If when={props.review}>
           {(review) => {
             const status = (): string => reviewStatusText(review());

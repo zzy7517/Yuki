@@ -681,6 +681,23 @@ export class TaskStore {
     return recordOf(row, this.#workspacesOf(id), this.#unreadableOf(row.id));
   }
 
+  pullRequestLinks(taskId: string): string[] {
+    return this.#store
+      .readAll(
+        rowOf({ url: sqlText }),
+        "SELECT url FROM task_pull_request WHERE task_id = ? ORDER BY id",
+        taskId,
+      )
+      .map(({ url }) => url);
+  }
+
+  setPullRequestLink(taskId: string, url: string, remove: boolean): boolean {
+    const sql = remove
+      ? "DELETE FROM task_pull_request WHERE task_id = ? AND url = ?"
+      : "INSERT INTO task_pull_request(task_id, url) VALUES (?, ?) ON CONFLICT DO NOTHING";
+    return this.#store.run(sql, taskId, url).changes !== 0;
+  }
+
   /** A task by id or by number: the board says `12`, the wire says an id, and both are one task. */
   find(idOrNumber: string): TaskRecord | undefined {
     const byId = this.get(idOrNumber);
