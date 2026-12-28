@@ -151,6 +151,9 @@ function styles(
         gap: reading ? theme.tokens.space[12] : 0,
       },
       paragraph: { marginTop: 0, marginBottom: 0 },
+      ...(reading && parts.strong
+        ? { strong: { ...parts.strong, color: theme.colors.ink } }
+        : {}),
       list: { ...parts.list, gap: reading ? theme.tokens.space[8] : 0 },
     };
     byTheme.set(key, look);

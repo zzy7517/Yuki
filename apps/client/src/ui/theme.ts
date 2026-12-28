@@ -319,11 +319,9 @@ export function textStyle(
   return { fontSize: typeface.size, lineHeight: typeface[leading] };
 }
 
-/** Keep the platform's stroke weight in prose. Dark controls keep their lighter edges. */
-export function textSmoothing(
-  usage: "ui" | "prose" = "ui",
-): TextStyle["fontSmoothing"] {
-  return usage === "ui" && colorScheme() === "dark" ? "antialiased" : "auto";
+/** Lighter stroke edges keep dark text surfaces from looking overly bold. */
+export function textSmoothing(): TextStyle["fontSmoothing"] {
+  return colorScheme() === "dark" ? "antialiased" : "auto";
 }
 
 /** The text style of a grouped `Select`'s group header. NSH draws its own text there, so without
