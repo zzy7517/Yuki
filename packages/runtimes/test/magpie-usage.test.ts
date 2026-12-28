@@ -75,6 +75,27 @@ describe("saved Magpie allowances", () => {
     ]);
   });
 
+  it("only forwards bundled brand IDs and falls back to the provider for unrecognized icons", () => {
+    const withIcon = (provider: string, icon: string) => {
+      const row = card(provider, [{ name: "5 hours", used: 5 }]);
+      return { ...row, quota: { ...row.quota, icon } };
+    };
+    const result = projectMagpie(
+      {
+        a: withIcon("custom", "deepseek-color"),
+        b: withIcon("kimi-code-cn", "file:private.svg"),
+        c: withIcon("unknown", "https://example.invalid/private.svg"),
+      },
+      now,
+    );
+    expect(result.accounts?.map((a) => a.brandId)).toEqual([
+      "DeepSeek",
+      "Kimi",
+      undefined,
+    ]);
+    expect(JSON.stringify(result)).not.toContain("private");
+  });
+
   it("falls back on expired, unread, ambiguous and missing cards", async () => {
     const q = card("claude", [{ name: "7 days", used: 11 }]);
     expect(projectMagpie({ a: q, b: q }, now)).toEqual({});
@@ -146,6 +167,7 @@ it("discovers the local gateway without contacting vendors and refreshes just on
       provider: "zhipu",
       user,
       alias: "private",
+      icon: "zhipu-color",
       key: `secret-${user}`,
       readAt,
       routing: [{ span: 18_000_000_000_000 }, {}, { aside: true }],
@@ -203,6 +225,7 @@ it("discovers the local gateway without contacting vendors and refreshes just on
     expect(new Set(first.accounts.map((a) => a.label)).size).toBe(2);
     const target = first.accounts.find((a) => a.windows[0]?.usedRatio === 0);
     expect(target).toMatchObject({
+      brandId: "Zhipu",
       sampledAt: Date.parse(readAt),
       windows: [
         { durationMs: 18_000_000, usedRatio: 0 },

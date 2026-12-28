@@ -61,7 +61,11 @@ it("reads only the SSH machine's native and automatically detected allowances", 
         enabled,
       });
     expect(native.profileReadings).toMatchObject([
-      { source: "magpie", pools: [{ windows: [{ usedRatio: 0.27 }] }] },
+      {
+        source: "magpie",
+        brandId: "Zhipu",
+        pools: [{ windows: [{ usedRatio: 0.27 }] }],
+      },
     ]);
     const off = await set(false);
     expect(off.profileReadings).toBeUndefined();

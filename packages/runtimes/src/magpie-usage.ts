@@ -9,6 +9,7 @@ import { delimiter, isAbsolute, join } from "node:path";
 import { utcInstantFromDate, type AccountUsageWindow } from "@botiverse/oar";
 import {
   SUBSCRIPTION_SOURCES,
+  subscriptionBrand,
   usedRatioFromPercent,
   type NativeSubscriptionSource,
   type SubscriptionSource,
@@ -20,6 +21,7 @@ import {
 
 export interface MagpieCard {
   label?: string;
+  brandId?: string;
   sampledAt: number;
   windows: AccountUsageWindow[];
   cardId?: string;
@@ -286,7 +288,9 @@ function projectCards(
         };
       } else {
         const name = providerLabel(provider);
+        const brandId = subscriptionBrand(provider, q.icon);
         (result.accounts ??= []).push({
+          ...(brandId !== undefined && { brandId }),
           cardId: id,
           label: unique.size > 1 ? `${name} · ${index + 1}` : name,
           sampledAt,
