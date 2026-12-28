@@ -32,7 +32,7 @@ import {
 import type { PaletteId } from "../../src/components/palettes";
 import { storedPalette } from "../../src/app/appearance-preferences";
 import { Workspace } from "../../src/app/workspace";
-import { allowances } from "./subscription";
+import { allowances, magpieAccounts } from "./subscription";
 import { createHost, Host } from "../../src/services/host";
 
 // The whole workspace on the new version's host: a project's name in the sidebar is a title
@@ -1021,6 +1021,9 @@ function Fixture(props: { skin: PaletteId }) {
           : tasks,
   );
   let quota = withUsage ? allowances(primary, false, false) : undefined;
+  if (quota && address.includes("quota-magpie")) {
+    quota = magpieAccounts(primary, false);
+  }
   // `quota-empty`: the host exposes subscription refresh, but every machine has no readings yet.
   if (quota && address.includes("quota-empty")) {
     quota = { ...quota, readings: [] };
@@ -1425,6 +1428,14 @@ function Fixture(props: { skin: PaletteId }) {
     if (target === "subscription" && quota) {
       if (action === "setMagpie") {
         quota = allowances(primary, args.enabled === true, false);
+        sync();
+      } else if (
+        args.force === true &&
+        args.source === "magpie" &&
+        args.profileId === "b" &&
+        quota.profileReadings
+      ) {
+        quota = magpieAccounts(primary, true);
         sync();
       } else if (args.force) {
         const updated = allowances(

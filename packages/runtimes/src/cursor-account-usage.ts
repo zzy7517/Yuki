@@ -1,21 +1,8 @@
 /*
- * Cursor's own plan allowance, from the sign-in Cursor left on this machine, read only.
- *
- * The CLI and the IDE both keep a session token where this reader looks, and the dashboard's
- * `usage-summary` answers one billing cycle as two pools: the part of the plan spent on Cursor's
- * own models (`autoPercentUsed`, the "Cursor Models" bar) and the part spent on other models
- * through the API (`apiPercentUsed`, "Other Models"). Those two are the pools; the cycle's end is
- * the reset they share. This is the native route magpie reaches through a plugin
- * (`opencode-cursor-auth`) and orca through its main process: Cursor's own dashboard, with the
- * token the CLI stored.
- *
- * Read only: an expired or refused token is reported, never refreshed — the CLI and the IDE own
- * that sign-in. The token goes nowhere but cursor.com, in the cookie that dashboard uses, and
- * nothing of it, nor the account's email, is ever part of an answer.
- *
- * Not covered: an IDE-only sign-in, which Cursor keeps encrypted in `state.vscdb` behind the OS
- * keychain. Such a machine answers `credentials_missing` until the CLI is signed in
- * (`cursor-agent login`), which writes the plain `auth.json` read here.
+ * Unified cursor-agent reports the active account's plan through `usage --json`.
+ * Legacy Cursor uses the CLI's auth.json and the dashboard's usage-summary.
+ * That route reads the two model pools or the overall plan, leaves IDE-only
+ * credentials alone and never attempts to renew an expired token.
  */
 import {
   type AccountUsageReadOptions,
@@ -33,6 +20,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { AccountUsageError } from "./account-usage";
+import { runBoundedProcess } from "./process";
 
 /** The dashboard the Cursor app itself reads its plan from. */
 const USAGE_SUMMARY_URL = "https://cursor.com/api/usage-summary";
@@ -263,16 +251,68 @@ function toUtcInstant(at: number): AccountUsageWindow["resetsAt"] {
   return utcInstantFromDate(new Date(at)) ?? undefined;
 }
 
-/**
- * Cursor's allowance, through its own dashboard, with the sign-in it left here. The dashboard has
- * no interface but its HTTP one: no prompt, no model turn, and nothing spent by asking.
- */
+/** A unified installation can leave an unrelated, expired legacy auth.json behind. */
+async function unifiedUsage(
+  command: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): Promise<AccountUsageSnapshot> {
+  const result = await runBoundedProcess(command, ["usage", "--json"], {
+    env,
+    limitMs: timeoutMs,
+    settleOnTimeout: true,
+  });
+  if (result.timedOut) {
+    throw new AccountUsageError("timeout");
+  }
+  if (result.tooMuch) {
+    throw new AccountUsageError("unreadable");
+  }
+  if (result.code !== 0) {
+    throw new AccountUsageError("provider_error");
+  }
+  const usage = fields(safeJson(result.stdout));
+  const usedRatio = usedRatioFromPercent(
+    typeof usage?.usedPercent === "number" ? usage.usedPercent : undefined,
+  );
+  if (usage?.status !== "ok" || usedRatio === undefined) {
+    throw new AccountUsageError("unreadable");
+  }
+  const plan = text(usage.plan);
+  const resetsAt =
+    typeof usage.resetsAt === "string"
+      ? utcInstantFromDate(new Date(usage.resetsAt))
+      : undefined;
+  return {
+    kind: "available",
+    rateLimited: usedRatio >= 1,
+    ...(plan !== undefined && { plan }),
+    windows: [
+      {
+        id: "plan",
+        label: "Plan",
+        scope: { kind: "account" },
+        usedRatio,
+        ...(usage.period === "weekly" && { durationMs: 7 * 24 * 3_600_000 }),
+        ...(resetsAt && { resetsAt }),
+      },
+    ],
+  };
+}
+
 export const cursorAccountUsage: AccountUsageReader = async (
-  _installation: AvailableInstallation,
+  installation: AvailableInstallation,
   options = {},
 ) => {
   const timeoutMs = options.timeoutMs ?? TIMEOUT_MS;
   const env = cursorEnvironment(options.env);
+  // Older cursor-agent versions can interpret unrecognized commands as prompts.
+  if (
+    installation.via === "executable" &&
+    /^grok\s+.*\[unified\]/iu.test(installation.version ?? "")
+  ) {
+    return unifiedUsage(installation.command, env, timeoutMs);
+  }
   const signIn = readCursorSignIn(env);
   if (signIn === null) {
     return { kind: "reauth_required", reason: "credentials_missing" };

@@ -21,6 +21,7 @@ export const subscriptionNames: Record<SubscriptionSource, string> = {
   codex: "Codex",
   claude: "Claude Code",
   vibe: "Mistral Vibe",
+  magpie: "Magpie",
 };
 
 export interface SubscriptionSummary {

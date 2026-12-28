@@ -5,7 +5,7 @@
  */
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   AccountUsageSnapshot,
@@ -18,6 +18,8 @@ import {
   projectCursorUsage,
   readCursorSignIn,
 } from "../src/cursor-account-usage";
+import { accountUsageOf, type AccountRead } from "../src/account-usage";
+import { cursorRuntime } from "../src/cursor-cli";
 
 /** A sign-in the CLI would have left: a JWT whose payload says who and until when. */
 function token(expiresAt = 2_000_000_000, subject = "user_redacted"): string {
@@ -169,6 +171,7 @@ describe("cursor's sign-in", () => {
   const dirs: string[] = [];
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     for (const dir of dirs) {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -184,6 +187,93 @@ describe("cursor's sign-in", () => {
     }
     return dir;
   }
+
+  async function unifiedUsage(
+    reply: string,
+    exitCode = 0,
+  ): Promise<AccountRead> {
+    const dir = home({ accessToken: token(1000) });
+    writeFileSync(
+      join(dir, "cursor-agent"),
+      `#!/usr/bin/env node
+const command = process.argv.slice(2).join(" ");
+if (command === "--version") console.log("grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]");
+else if (command === "usage --json" && process.env.HOME === __dirname) {
+  console.log(${JSON.stringify(reply)});
+  process.exitCode = ${exitCode};
+} else process.exitCode = 2;
+`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv("PATH", `${dir}${delimiter}${process.env.PATH}`);
+    vi.stubGlobal("fetch", vi.fn());
+    const read = await accountUsageOf(cursorRuntime, {
+      timeoutMs: 5000,
+      env: { HOME: dir, APPDATA: null, XDG_CONFIG_HOME: null },
+    });
+    expect(fetch).not.toHaveBeenCalled();
+    return read;
+  }
+
+  it("reads unified Cursor usage despite expired legacy credentials", async () => {
+    const read = await unifiedUsage(
+      JSON.stringify({
+        status: "ok",
+        plan: "Premium",
+        period: "weekly",
+        usedPercent: 26.11,
+        resetsAt: "2027-01-05T14:10:02Z",
+      }),
+    );
+    expect(read).toMatchObject({
+      kind: "snapshot",
+      snapshot: {
+        kind: "available",
+        rateLimited: false,
+        windows: [
+          {
+            scope: { kind: "account" },
+            usedRatio: 26.11 / 100,
+            durationMs: 7 * 24 * 3_600_000,
+            resetsAt: "2027-01-05T14:10:02.000Z",
+          },
+        ],
+      },
+    });
+  });
+
+  it.each([0, 100])("preserves a unified plan at %i%%", async (usedPercent) => {
+    const read = await unifiedUsage(
+      JSON.stringify({
+        status: "ok",
+        period: "monthly",
+        usedPercent,
+        resetsAt: null,
+      }),
+    );
+    expect(read).toMatchObject({
+      kind: "snapshot",
+      snapshot: {
+        kind: "available",
+        rateLimited: usedPercent === 100,
+        windows: [{ usedRatio: usedPercent / 100 }],
+      },
+    });
+  });
+
+  it.each([
+    ['{"status":"ok"}', 0, "unreadable"],
+    ['{"status":"error","usedPercent":0}', 0, "unreadable"],
+    ["private CLI diagnostic", 1, "provider_error"],
+  ] as const)(
+    "reports unified usage failures without exposing CLI output (%s)",
+    async (reply, code, reason) => {
+      expect(await unifiedUsage(reply, code)).toEqual({
+        kind: "failed",
+        reason,
+      });
+    },
+  );
 
   it("looks in the platform's own place and the CLI's", () => {
     const files = cursorSignInFiles({

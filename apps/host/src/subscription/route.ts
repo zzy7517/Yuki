@@ -14,7 +14,7 @@ export function subscriptionRoute({
   ssh,
 }: {
   primaryId: string;
-  settings: Pick<Settings, "get" | "set">;
+  settings: Pick<Settings, "get" | "set" | "has">;
   runtimeProfiles: Pick<
     RuntimeProfiles,
     "list" | "requireFor" | "prepareLocal"
@@ -37,16 +37,29 @@ export function subscriptionRoute({
           : [],
       ),
     magpie: {
-      enabled: (id) => settings.get(`subscription.magpie.${id}`) === true,
+      enabled: (id) => {
+        const key = `subscription.magpie.${id}`;
+        return !settings.has(key) || settings.get(key) === true;
+      },
       set: (id, on) => {
         settings.set(`subscription.magpie.${id}`, on);
       },
-      read: async (id, enabled) =>
-        id === primaryId
-          ? magpieCards(enabled)
-          : ssh
-              .requireRuntimes(id)
-              .rpc("runtime.magpieCards", { enabled }, 3000),
+      read: async (id, enabled, refreshId) => {
+        if (id === primaryId) {
+          return magpieCards(enabled, process.env, refreshId);
+        }
+        try {
+          return await ssh
+            .requireRuntimes(id)
+            .rpc(
+              "runtime.magpieCards",
+              { enabled, ...(refreshId !== undefined && { refreshId }) },
+              refreshId !== undefined ? 34_000 : 3000,
+            );
+        } catch {
+          throw new SourceFailure("machine_offline");
+        }
+      },
     },
     read: async (machineId, source, timeoutMs, profileId) => {
       const profile =

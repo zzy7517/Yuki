@@ -34,4 +34,16 @@
 
 「设置」中的运行时页面按目标机器查询安装状态、版本、模型、账号、供应商授权、剩余额度和重置时间。各适配器只提供其中一部分。安装、升级、登录和退出登录均须明确确认。会话 token 用量与账号剩余额度分别统计。
 
+[Cursor 用量](../packages/runtimes/src/cursor-account-usage.ts)按目标机器上 `cursor-agent --version` 的结果选择来源。标有 `[unified]` 的 Grok 版通过同一可执行文件的 `usage --json` 读取当前账号的套餐用量和重置时间。查询失败时不回退到可能属于其他账号的旧登录文件。旧版继续用 CLI 的 `auth.json` 查询 Cursor 仪表盘的模型分组或套餐总量。
+
 [运行时管理](../packages/runtimes/src/admin.ts) · [远端守护进程](../apps/remote/src/daemon/daemon.ts)
+
+## 订阅额度
+
+[订阅服务](../apps/host/src/subscription/index.ts)按机器汇总原生读数和 Magpie 额度。首次发现 Magpie 时自动使用，保留每台机器已有的关闭选择。关闭后只检查是否安装。隔离配置始终走自己的原生读取路径。
+
+[网关读取](../packages/runtimes/src/magpie-gateway.ts)在账号所在机器上进行。只连接该机 `gateway.json` 记录的回环端口。平时读取 `GET /v1/magpie/quotas/cards`，成功返回的列表决定当前有哪些卡，不拼接磁盘历史。网关不可用时，[文件读取](../packages/runtimes/src/magpie-usage.ts)只接受五分钟内的 `quotas.json` 读数。整个过程无需启动 Magpie 或提供密钥。SSH 机器通过 [runtime.magpieCards](../apps/remote/src/daemon/machine-rpc.ts) 在远端处理。
+
+同一原生来源有一份可用的近期额度时沿用它，缺失或无法确定默认账号时继续原生探测。Vibe 始终使用原生读数。额外服务和多个账号分别展示，保留每个窗口的实际用量、采样时间和可选重置时间。数字为零的窗口照常显示，已过期、无读数和余额行不计入百分比。客户端只收到服务标签、区分账号的序号和不透明标识。
+
+点击某张卡的刷新按钮后，所在机器重新核对该卡。能唯一定位时才向本机网关发送 `POST /v1/magpie/quotas/refresh`，由 Magpie 刷新对应服务和账号。同一卡片两次主动刷新至少相隔 30 秒。没有网关时只重读缓存。见[网关测试](../packages/runtimes/test/magpie-usage.test.ts)、[主机测试](../apps/host/test/subscription.test.ts)和 [SSH 测试](../apps/host/test/subscription-ssh.test.ts)。

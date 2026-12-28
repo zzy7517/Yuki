@@ -409,6 +409,42 @@ describe("the cache a machine's readings are kept in", () => {
     });
   });
 
+  it("keeps the selector of a default account on the host and falls back when the card disappears", async () => {
+    const { route, asks } = routeOf({
+      cursor: available([window("Plan", 0.24)]),
+    });
+    const reads: (string | undefined)[] = [];
+    route.magpie = {
+      enabled: () => true,
+      set: () => {},
+      read: async (_machine, _on, id) => {
+        reads.push(id);
+        return id === undefined
+          ? {
+              cursor: {
+                cardId: "private-selector",
+                sampledAt: NOW,
+                windows: [window("Plan", 0.6)],
+              },
+            }
+          : {};
+      },
+    };
+    const usage = new SubscriptionUsage(route, { now: () => NOW });
+    const args = { machineId: "this-machine", source: "cursor" } as const;
+    const first = await usage.refresh(args);
+    expect(readingOf(first, "cursor").viaMagpie).toBe(true);
+    expect(JSON.stringify(first)).not.toContain("private-selector");
+    expect(asks).toEqual([]);
+    const next = await usage.refresh({ ...args, force: true });
+    expect(reads).toEqual([undefined, "private-selector"]);
+    expect(asks).toEqual([args]);
+    expect(readingOf(next, "cursor").pools[0]?.windows[0]?.usedRatio).toBe(
+      0.24,
+    );
+    expect(readingOf(next, "cursor").viaMagpie).toBeUndefined();
+  });
+
   it("retains only the requested saved card on failed fallback and drops it at sign-out", async () => {
     let now = NOW;
     const { route, asks } = routeOf({
@@ -937,4 +973,59 @@ describe("the subscription target on the wire", () => {
       await world.host.stop();
     }
   });
+});
+
+it("refreshes one discovered card without polling native readers and keeps account boundaries", async () => {
+  const { route, asks } = routeOf({
+    cursor: available([window("Plan", 0.24)]),
+  });
+  const reads: (string | undefined)[] = [];
+  let now = NOW;
+  route.magpie = {
+    enabled: () => true,
+    set: () => {},
+    read: async (_machine, _on, id) => {
+      reads.push(id);
+      return {
+        accounts: ["first", "second"].map((cardId) => ({
+          cardId,
+          label: cardId,
+          sampledAt: now,
+          windows: [window("weekly", cardId === id ? 0.6 : 0.3)],
+        })),
+      };
+    },
+  };
+  const usage = new SubscriptionUsage(route, { now: () => now });
+  const machineId = "this-machine";
+  const before = await usage.refresh({ machineId });
+  expect(readingOf(before, "cursor").pools[0]?.windows[0]?.usedRatio).toBe(
+    0.24,
+  );
+  asks.length = 0;
+  now += 1000;
+  const args = {
+    machineId,
+    source: "magpie",
+    profileId: "second",
+    force: true,
+  } as const;
+  const [after] = await Promise.all([usage.refresh(args), usage.refresh(args)]);
+  expect(after.profileReadings).toMatchObject([
+    {
+      source: "magpie",
+      profileId: "first",
+      profileLabel: "first",
+      pools: [{ windows: [{ usedRatio: 0.3 }] }],
+    },
+    { profileId: "second", pools: [{ windows: [{ usedRatio: 0.6 }] }] },
+  ]);
+  await expect(
+    usage.refresh({ machineId, source: "magpie", force: true }),
+  ).rejects.toThrow();
+  await expect(
+    usage.refresh({ ...args, profileId: "invalid" }),
+  ).rejects.toThrow();
+  expect(asks).toEqual([]);
+  expect(reads).toEqual([undefined, "second"]);
 });

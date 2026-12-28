@@ -4,7 +4,7 @@ import type { SubscriptionMachine } from "@yuki/client-contracts";
 import { expect, it } from "vitest";
 import { yard, usual } from "./sshyard";
 
-it("reads only the SSH machine's native and opted-in saved allowances", async () => {
+it("reads only the SSH machine's native and automatically detected allowances", async () => {
   const lab = await yard({}, usual);
   try {
     const bin = join(lab.dir, "bin");
@@ -24,6 +24,14 @@ it("reads only the SSH machine's native and opted-in saved allowances", async ()
     writeFileSync(
       join(dir, "quotas.json"),
       JSON.stringify({
+        "zhipu/private@example.invalid": {
+          at: new Date().toISOString(),
+          quota: {
+            provider: "zhipu",
+            user: "private@example.invalid",
+            windows: [{ name: "5 hours", used: 27 }],
+          },
+        },
         "codex/private@example.invalid": {
           at: new Date().toISOString(),
           quota: { provider: "codex", windows: [{ name: "7 days", used: 29 }] },
@@ -42,7 +50,7 @@ it("reads only the SSH machine's native and opted-in saved allowances", async ()
     expect(native).toMatchObject({
       machineId,
       magpieDetected: true,
-      useMagpie: false,
+      useMagpie: true,
     });
     expect(native.readings.find((r) => r.source === "cursor")).toMatchObject({
       reason: "credentials_missing",
@@ -52,6 +60,12 @@ it("reads only the SSH machine's native and opted-in saved allowances", async ()
         machineId,
         enabled,
       });
+    expect(native.profileReadings).toMatchObject([
+      { source: "magpie", pools: [{ windows: [{ usedRatio: 0.27 }] }] },
+    ]);
+    const off = await set(false);
+    expect(off.profileReadings).toBeUndefined();
+    expect(off.useMagpie).toBe(false);
     const saved = await set(true);
     expect(saved.readings.find((r) => r.source === "codex")).toMatchObject({
       viaMagpie: true,

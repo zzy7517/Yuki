@@ -2,7 +2,7 @@
  * The `subscription` target: what each machine's own clients say is left of their plans, kept here
  * so a page never asks a vendor on a repaint.
  *
- * Five sources (`subscription-usage.ts` in `@yuki/client-contracts`): Antigravity, Cursor, Codex,
+ * Five native sources (`subscription-usage.ts` in `@yuki/client-contracts`): Antigravity, Cursor, Codex,
  * Claude Code and Mistral Vibe. Each is read on the machine that holds its sign-in — this host's own, or the remote
  * program's on an SSH host — so neither machine's credentials are ever used for the other, and a
  * reading of one machine is never served for another (the cache is keyed by both).
@@ -20,11 +20,8 @@
  * - A failed ask keeps the pools of the last one, and says why it did not move (`SubscriptionReading`
  *   in the contract): a bar does not empty for a transient failure, and `sampledAt` says how old it
  *   is. A source that has nothing to read (`unavailable`) keeps nothing.
- * - Magpie's saved cards, asked the same way within `MAGPIE_CARDS_MS` — a sidebar's refresh waits
- *   seconds, not the half-minute a full source reading is given — and a reading of them that fails
- *   is not kept. What was read before stands where it is, and the next refresh asks again. When the
- *   machine says the cards are there and could not be read, that is said (`magpieUnread`); a machine
- *   that cannot be asked at all says nothing, for it was not asked.
+ * - Passive Magpie reads take up to `MAGPIE_CARDS_MS`. Only a selected card gets a longer
+ *   vendor refresh. Failed reads keep the previous snapshot without extending its lifetime.
  */
 import {
   isSubscriptionSource,
@@ -35,12 +32,18 @@ import {
   type SubscriptionFailureReason,
   type SubscriptionMachine,
   type SubscriptionReading,
+  type NativeSubscriptionSource,
   type SubscriptionSource,
 } from "@yuki/client-contracts";
-import type { AccountRead, MagpieCards, MagpieUnread } from "@yuki/runtimes";
+import type {
+  AccountRead,
+  MagpieCard,
+  MagpieCards,
+  MagpieUnread,
+} from "@yuki/runtimes";
 import type { Wire } from "@yuki/host-core/pipe/wire-service";
 import { op, publish, Refusal } from "@yuki/host-core/wire";
-import { subscriptionReadingOf } from "./reading";
+import { subscriptionPoolsOf, subscriptionReadingOf } from "./reading";
 
 /** What one ask of a source is given, as oar's own readers bound themselves under it. */
 export const READ_TIMEOUT_MS = 30_000;
@@ -62,7 +65,7 @@ export class SourceFailure extends Error {
 
 export interface SubscriptionProfileDescriptor {
   readonly id: string;
-  readonly source: SubscriptionSource;
+  readonly source: NativeSubscriptionSource;
   readonly label: string;
 }
 
@@ -78,12 +81,13 @@ export interface SubscriptionRoute {
     read: (
       id: string,
       on: boolean,
+      refreshId?: string,
     ) => Promise<MagpieCards | MagpieUnread | null>;
   };
   /** One source of one machine, asked where its sign-in is. Throws `SourceFailure` to say why. */
   read: (
     machineId: string,
-    source: SubscriptionSource,
+    source: NativeSubscriptionSource,
     timeoutMs: number,
     profileId?: string,
   ) => Promise<AccountRead>;
@@ -95,16 +99,24 @@ interface Kept {
   askedAt: number;
 }
 
-// A machine reads one shared Magpie file. A failed read keeps the last snapshot
+// Keep the gateway selector off the native reading sent to the client.
+interface SavedReading {
+  reading: SubscriptionReading;
+  cardId: string | undefined;
+}
+
+// One shared Magpie snapshot per machine. A failed read keeps the last snapshot
 // and can be retried without extending its lifetime.
 interface MachineCards {
   cached?: {
     at: number;
     detected: boolean;
-    readings: Partial<Record<SubscriptionSource, SubscriptionReading>>;
+    accounts: SubscriptionReading[];
+    readings: Partial<Record<NativeSubscriptionSource, SavedReading>>;
   };
-  loading?: Promise<MagpieCards | MagpieUnread | null | undefined>;
+  loading?: Promise<MagpieCards | MagpieUnread | null>;
   unread?: boolean;
+  refreshed: Map<string, number>;
 }
 
 // Each source (including isolated profiles) owns its native request floor.
@@ -112,7 +124,7 @@ interface MachineCards {
 interface SourceState {
   kept?: Kept;
   flight?: Promise<SubscriptionReading>;
-  shown?: SubscriptionReading;
+  shown?: SavedReading;
   accountChangedAt?: number;
 }
 
@@ -171,14 +183,17 @@ export class SubscriptionUsage {
     const profileReadings = profiles.map((profile) =>
       this.#profileReading(machineId, profile),
     );
+    profileReadings.push(...(cards?.cached?.accounts ?? []));
     return {
       machineId,
       magpieDetected: cards?.cached?.detected ?? false,
       ...(cards?.unread === true ? { magpieUnread: true as const } : {}),
-      useMagpie: this.#route.magpie?.enabled(machineId) ?? false,
+      useMagpie:
+        cards?.cached?.detected === true &&
+        this.#route.magpie?.enabled(machineId) === true,
       readings: SUBSCRIPTION_SOURCES.map((source) => {
         const state = this.#sources.get(key(machineId, source));
-        return state?.shown ?? state?.kept?.reading ?? idle(source);
+        return state?.shown?.reading ?? state?.kept?.reading ?? idle(source);
       }),
       ...(profileReadings.length > 0 ? { profileReadings } : {}),
     };
@@ -198,6 +213,17 @@ export class SubscriptionUsage {
     if (!this.#route.machines().includes(machineId)) {
       throw new Refusal("unknown_machine", "No such machine", { machineId });
     }
+    if (args.source === "magpie") {
+      const accounts = this.#cards.get(machineId)?.cached?.accounts;
+      if (
+        args.profileId === undefined ||
+        accounts?.some((r) => r.profileId === args.profileId) !== true
+      ) {
+        throw new Refusal("unknown_source", "No such Magpie account");
+      }
+      await this.#loadCards(machineId, args.force === true, args.profileId);
+      return this.#machineReading(machineId);
+    }
     const profiles = this.#route.profiles?.(machineId) ?? [];
     if (args.profileId !== undefined) {
       const target = profiles.find((one) => one.id === args.profileId);
@@ -212,17 +238,20 @@ export class SubscriptionUsage {
       }
       // Isolated profiles never read from global Magpie cards.
       await this.#ask(machineId, target.source, args.force === true, target.id);
-      const view = this.machines().find((one) => one.machineId === machineId);
-      return view ?? { machineId, readings: [] };
+      return this.#machineReading(machineId);
     }
-    await this.#loadCards(machineId, args.force === true);
+    const refreshId =
+      args.source === undefined
+        ? undefined
+        : this.#sources.get(key(machineId, args.source))?.shown?.cardId;
+    await this.#loadCards(machineId, args.force === true, refreshId);
     const sources =
       args.source === undefined ? SUBSCRIPTION_SOURCES : [args.source];
     const tasks: Promise<unknown>[] = sources.map((source) => {
       const card = this.#cards.get(machineId)?.cached?.readings[source];
       if (card) {
         this.#source(key(machineId, source)).shown = card;
-        return Promise.resolve(card);
+        return Promise.resolve(card.reading);
       }
       return this.#ask(machineId, source, args.force === true);
     });
@@ -234,80 +263,103 @@ export class SubscriptionUsage {
       }
     }
     await Promise.all(tasks);
-    const view = this.machines().find((one) => one.machineId === machineId);
-    return view ?? { machineId, readings: sources.map(idle) };
+    return this.#machineReading(machineId);
   }
 
   // Keep saved cards separate so switching readers cannot bypass the native
   // request floor, transfer samples between accounts, or refresh credentials.
-  async #loadCards(id: string, force: boolean): Promise<void> {
+  async #loadCards(id: string, force: boolean, cardId?: string): Promise<void> {
     const magpie = this.#route.magpie;
     if (!magpie) {
       return;
     }
+    const state: MachineCards = this.#cards.get(id) ?? { refreshed: new Map() };
+    this.#cards.set(id, state);
+    const refreshId = force ? cardId : undefined;
+    // Join a passive read. A targeted refresh waits until it can re-check
+    // the selected account and the per-card floor against the latest result.
+    while (state.loading) {
+      try {
+        await state.loading;
+      } catch {
+        return;
+      }
+      if (refreshId === undefined || !state.cached) {
+        return;
+      }
+    }
     const at = this.#now();
-    const state: MachineCards = this.#cards.get(id) ?? {};
     const cached = state.cached;
-    if (
+    const enabled = magpie.enabled(id);
+    if (refreshId !== undefined) {
+      if (
+        !enabled ||
+        !cached ||
+        (!cached.accounts.some((r) => r.profileId === refreshId) &&
+          !Object.values(cached.readings).some((r) => r.cardId === refreshId))
+      ) {
+        return;
+      }
+      for (const [selector, when] of state.refreshed) {
+        if (at - when >= SUBSCRIPTION_FLOOR_MS) {
+          state.refreshed.delete(selector);
+        }
+      }
+      if (state.refreshed.has(refreshId)) {
+        return;
+      }
+      state.refreshed.set(refreshId, at);
+    } else if (
       cached &&
       at - cached.at < (force ? SUBSCRIPTION_FLOOR_MS : SUBSCRIPTION_STANDS_MS)
     ) {
       return;
     }
-    const enabled = magpie.enabled(id);
-    this.#cards.set(id, state);
-    // An offline machine did not report unreadable cards.
-    state.loading ??= within(magpie.read(id, enabled), MAGPIE_CARDS_MS).catch(
-      () => undefined,
+    const pending = within(
+      magpie.read(id, enabled, refreshId),
+      refreshId === undefined ? MAGPIE_CARDS_MS : 35_000,
     );
-    const pending = state.loading;
-    const answer = await pending;
-    if (state.loading !== pending) {
+    state.loading = pending;
+    let answer: MagpieCards | MagpieUnread | null = null;
+    try {
+      answer = await pending;
+      if (state.loading !== pending) {
+        return;
+      }
+    } catch {
+      // Offline machines didn't report unreadable cards.
       return;
-    }
-    delete state.loading;
-    if (answer === undefined) {
-      return;
+    } finally {
+      if (state.loading === pending) {
+        delete state.loading;
+      }
     }
     if (answer !== null && "unread" in answer) {
       state.unread = true;
       return;
     }
     delete state.unread;
-    const cards = answer;
-    const readings: Partial<Record<SubscriptionSource, SubscriptionReading>> =
+    const cards = enabled ? answer : null;
+    const readings: Partial<Record<NativeSubscriptionSource, SavedReading>> =
       {};
     for (const source of SUBSCRIPTION_SOURCES) {
       const card = cards?.[source];
       if (
-        !enabled ||
         !card ||
         card.sampledAt <=
           (this.#sources.get(key(id, source))?.accountChangedAt ?? 0)
       ) {
         continue;
       }
-      const reading = subscriptionReadingOf(
-        source,
-        {
-          kind: "snapshot",
-          snapshot: {
-            kind: "available",
-            windows: card.windows,
-            rateLimited: false,
-          },
-        },
-        at,
-      );
-      if (reading.status === "ok") {
-        readings[source] = {
-          ...reading,
-          sampledAt: card.sampledAt,
-          viaMagpie: true,
-        };
+      const reading = magpieReading(source, card, at);
+      if (reading) {
+        readings[source] = { reading, cardId: card.cardId };
       }
     }
-    state.cached = { at, detected: cards !== null, readings };
+    const accounts = (cards?.accounts ?? []).flatMap(
+      (card) => magpieReading("magpie", card, at) ?? [],
+    );
+    state.cached = { at, detected: answer !== null, readings, accounts };
   }
 
   /** Publish the target and what it answers. Returns a teardown function. */
@@ -348,7 +400,11 @@ export class SubscriptionUsage {
           const machineId = args.string("machineId");
           const wanted = args.optionalString("source");
           const profileId = args.optionalString("profileId");
-          if (wanted !== undefined && !isSubscriptionSource(wanted)) {
+          if (
+            wanted !== undefined &&
+            wanted !== "magpie" &&
+            !isSubscriptionSource(wanted)
+          ) {
             throw new Refusal("unknown_source", "No such subscription source", {
               source: wanted,
             });
@@ -388,7 +444,7 @@ export class SubscriptionUsage {
 
   invalidate(
     machineId: string,
-    source: SubscriptionSource,
+    source: NativeSubscriptionSource,
     profileId?: string,
   ): void {
     // Replace the state so an answer for a previous account cannot publish.
@@ -405,7 +461,7 @@ export class SubscriptionUsage {
 
   // A saved file can reappear after a failed read. Never restore a card
   // sampled before a known account change or a native sign-out.
-  #forgetCard(machineId: string, source: SubscriptionSource): void {
+  #forgetCard(machineId: string, source: NativeSubscriptionSource): void {
     const state = this.#source(key(machineId, source));
     state.accountChangedAt = this.#now();
     delete state.shown;
@@ -417,7 +473,7 @@ export class SubscriptionUsage {
 
   async #ask(
     machineId: string,
-    source: SubscriptionSource,
+    source: NativeSubscriptionSource,
     force: boolean,
     profileId?: string,
   ): Promise<SubscriptionReading> {
@@ -457,9 +513,12 @@ export class SubscriptionUsage {
         if (reading.status === "error") {
           state.shown = {
             ...card,
-            status: "error",
-            reason: reading.reason ?? "unknown",
-            readAt: reading.readAt ?? askedAt,
+            reading: {
+              ...card.reading,
+              status: "error",
+              reason: reading.reason ?? "unknown",
+              readAt: reading.readAt ?? askedAt,
+            },
           };
         } else {
           delete state.shown;
@@ -473,7 +532,7 @@ export class SubscriptionUsage {
 
   async #take(
     machineId: string,
-    source: SubscriptionSource,
+    source: NativeSubscriptionSource,
     previous: SubscriptionReading | undefined,
     profileId?: string,
   ): Promise<SubscriptionReading> {
@@ -511,8 +570,31 @@ export class SubscriptionUsage {
   }
 }
 
+function magpieReading(
+  source: SubscriptionReading["source"],
+  card: MagpieCard,
+  at: number,
+): SubscriptionReading | undefined {
+  const pools = subscriptionPoolsOf(card.windows);
+  if (pools.length === 0) {
+    return undefined;
+  }
+  return {
+    source,
+    viaMagpie: true,
+    status: "ok",
+    readAt: at,
+    sampledAt: card.sampledAt,
+    pools,
+    rateLimited: false,
+    ...(source === "magpie" &&
+      card.cardId !== undefined && { profileId: card.cardId }),
+    ...(card.label !== undefined && { profileLabel: card.label }),
+  };
+}
+
 /** A source this machine has not been asked about yet: no reading, and not a reading of 0. */
-function idle(source: SubscriptionSource): SubscriptionReading {
+function idle(source: NativeSubscriptionSource): SubscriptionReading {
   return { source, status: "idle", pools: [], rateLimited: false };
 }
 
@@ -521,7 +603,7 @@ function idle(source: SubscriptionSource): SubscriptionReading {
  * read on keeps nothing, so a machine that signed out does not go on showing another's allowance.
  */
 function failed(
-  source: SubscriptionSource,
+  source: NativeSubscriptionSource,
   reason: SubscriptionFailureReason,
   at: number,
   previous: SubscriptionReading | undefined,
@@ -599,7 +681,7 @@ function within<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
 
 function key(
   machineId: string,
-  source: SubscriptionSource,
+  source: NativeSubscriptionSource,
   profileId?: string,
 ): string {
   return profileId === undefined

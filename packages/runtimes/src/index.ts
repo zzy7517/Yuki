@@ -61,6 +61,7 @@ export {
 } from "./leader";
 export {
   magpieCards,
+  type MagpieCard,
   type MagpieCards,
   type MagpieUnread,
 } from "./magpie-usage";

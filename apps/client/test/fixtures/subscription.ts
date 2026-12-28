@@ -76,3 +76,46 @@ export function allowances(
     ],
   };
 }
+
+export function magpieAccounts(
+  machineId: string,
+  refreshed: boolean,
+): SubscriptionMachine {
+  const secondWeek = refreshed ? 0.77 : 0.62;
+  return {
+    machineId,
+    useMagpie: true,
+    magpieDetected: true,
+    readings: [],
+    profileReadings: ["a", "b"].map((id, i) => ({
+      source: "magpie",
+      profileId: id,
+      profileLabel: `GLM · ${i + 1}`,
+      status: "ok",
+      viaMagpie: true,
+      rateLimited: false,
+      sampledAt: Date.now(),
+      readAt: Date.now(),
+      pools: [
+        {
+          scope: "account",
+          id: "account",
+          windows: [
+            {
+              id: "short",
+              label: "5 hours",
+              durationMs: 18_000_000,
+              usedRatio: 0.09,
+            },
+            {
+              id: "week",
+              label: "7 days",
+              durationMs: 604_800_000,
+              usedRatio: i === 0 ? 0.51 : secondWeek,
+            },
+          ],
+        },
+      ],
+    })),
+  };
+}
