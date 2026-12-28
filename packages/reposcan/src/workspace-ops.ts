@@ -7,6 +7,7 @@ import {
   type WorkspaceChangeView,
   type WorkspaceDiffLine,
 } from "@yuki/client-contracts";
+import { diffRemaining } from "@yuki/native";
 import { isValidBranchRef } from "./remote-git";
 import { checkRoot, validWorkspacePath, workspaceFile } from "./workspace-file";
 
@@ -417,16 +418,13 @@ class DiffBatch {
       "diff" in reply
         ? { ok: true, diff: reply.diff }
         : { ok: false, ...reply };
-    const cost =
-      Buffer.byteLength(JSON.stringify(key)) +
-      Buffer.byteLength(JSON.stringify(entry)) +
-      2;
-    if (cost > this.#remaining) {
+    const left = diffRemaining(this.#remaining, entry, key);
+    if (left < 0) {
       this.#truncated = true;
       return false;
     }
     this.#results[key] = entry;
-    this.#remaining -= cost;
+    this.#remaining = left;
     return true;
   }
 

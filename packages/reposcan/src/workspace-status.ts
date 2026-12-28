@@ -1,3 +1,4 @@
+import { gitFileLines } from "@yuki/native";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
@@ -29,7 +30,6 @@ import {
 
 export const COUNT_LINES_MAX = 2000;
 const COUNT_BYTES_MAX = 4 * 1024 * 1024;
-const FILE_TYPE_SAMPLE_BYTES = 8192;
 const COUNT_CONCURRENCY = 16;
 /** Count lines of a single new/untracked file directly on local disk without spawning git grep. */
 export async function countFileLinesLocal(
@@ -54,45 +54,21 @@ export async function countFileLinesLocal(
       return { plus: 0, minus: 0 };
     }
     const chunk = Buffer.allocUnsafe(64 * 1024);
-    let totalRead = 0;
-    let lines = 0;
-    let lastByte = 0;
-    while (totalRead < COUNT_BYTES_MAX && lines < COUNT_LINES_MAX) {
-      const toRead = Math.min(chunk.length, COUNT_BYTES_MAX - totalRead);
+    const state = new Uint32Array(3);
+    for (;;) {
+      const toRead = Math.min(chunk.length, COUNT_BYTES_MAX - (state[0] ?? 0));
       const { bytesRead } = await handle.read(chunk, 0, toRead, null);
-      if (bytesRead <= 0) {
-        break;
+      const result = gitFileLines(
+        chunk.subarray(0, bytesRead),
+        state,
+        info.size,
+        COUNT_LINES_MAX,
+        COUNT_BYTES_MAX,
+      );
+      if (result) {
+        return result;
       }
-      const slice = chunk.subarray(0, bytesRead);
-      if (totalRead < FILE_TYPE_SAMPLE_BYTES) {
-        const sampleEnd = Math.min(
-          bytesRead,
-          FILE_TYPE_SAMPLE_BYTES - totalRead,
-        );
-        if (slice.subarray(0, sampleEnd).includes(0)) {
-          return { plus: -1, minus: -1 };
-        }
-      }
-      for (let i = 0; i < bytesRead && lines < COUNT_LINES_MAX; i++) {
-        if (slice[i] !== 10) {
-          continue;
-        }
-        lines += 1;
-        if (lines >= COUNT_LINES_MAX && totalRead + i + 1 < info.size) {
-          return { plus: lines, minus: 0, truncated: true };
-        }
-      }
-      lastByte = slice[bytesRead - 1] ?? 0;
-      totalRead += bytesRead;
     }
-    if (totalRead > 0 && lastByte !== 10 && lines < COUNT_LINES_MAX) {
-      lines += 1;
-    }
-    return {
-      plus: lines,
-      minus: 0,
-      ...(totalRead < info.size ? { truncated: true } : {}),
-    };
   } catch {
     return undefined;
   } finally {

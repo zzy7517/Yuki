@@ -292,3 +292,361 @@ export function eventPayloads(raw) {
     return payloads;
   });
 }
+
+// Git and diff return offsets into UTF-16 strings. The aligned prefix holds
+// parser cursors, spans and four doubles for Git counts or hunk coordinates.
+// The scanners do not allocate or grow memory.
+function scanText(text, use) {
+  return withBuffer(96 + text.length * 2, (api, ptr) => {
+    const state = new Uint32Array(api.memory.buffer, ptr, 16);
+    const values = new Float64Array(api.memory.buffer, ptr + 64, 4);
+    const input = Buffer.from(api.memory.buffer, ptr + 96, text.length * 2);
+    input.write(text, "utf16le");
+    state.fill(0);
+    values.fill(0);
+    return use(api, state, values, input, [
+      ptr + 96,
+      text.length,
+      ptr,
+      16,
+      ptr + 64,
+      4,
+    ]);
+  });
+}
+
+const kinds = [
+  "modified",
+  "added",
+  "deleted",
+  "renamed",
+  "untracked",
+  "conflicted",
+];
+function gitEntry(text, r) {
+  return {
+    path: text.slice(r[2], r[3]),
+    from: r[4] === 0 ? null : text.slice(r[4], r[5]),
+    change: kinds[r[6]],
+  };
+}
+
+export function gitStatus(text) {
+  return scanText(text, (api, r, _values, _input, args) => {
+    const entries = [];
+    let branch = null;
+    for (;;) {
+      const action = api.yuki_status(...args);
+      if (!action) {
+        return { branch, entries };
+      }
+      if (action === 2) {
+        branch = text.slice(r[2], r[3]).trim();
+      } else {
+        entries.push({
+          ...gitEntry(text, r),
+          staged: Boolean(r[7]),
+          ...(r[8] ? { unstaged: true } : {}),
+        });
+      }
+    }
+  });
+}
+
+function gitCounts(values) {
+  return {
+    plus: values[0] === -2 ? Number.NaN : values[0],
+    minus: values[1] === -2 ? Number.NaN : values[1],
+  };
+}
+
+export function gitNumstat(text) {
+  return scanText(text, (api, r, values, _input, args) => {
+    const counts = new Map();
+    while (api.yuki_numstat(...args)) {
+      counts.set(text.slice(r[2], r[3]), gitCounts(values));
+    }
+    return counts;
+  });
+}
+
+export function gitRaw(text, stats) {
+  return scanText(text, (api, r, values, _input, args) => {
+    const entries = [];
+    const byPath = new Map();
+    while (api.yuki_raw(...args, Number(stats))) {
+      const entry = gitEntry(text, r);
+      if (stats) {
+        entries.push({ ...entry, staged: false, ...gitCounts(values) });
+      } else {
+        byPath.set(entry.path, { change: entry.change, from: entry.from });
+      }
+    }
+    return stats ? entries : byPath;
+  });
+}
+
+export function gitTotals(changes) {
+  const size = 2 + changes.length * 2;
+  return withBuffer(size * 8, (api, ptr) => {
+    const pairs = new Float64Array(api.memory.buffer, ptr, size);
+    pairs[0] = 0;
+    pairs[1] = 0;
+    let at = 2;
+    for (const file of changes) {
+      pairs[at++] = file.plus;
+      pairs[at++] = file.minus;
+    }
+    api.yuki_totals(ptr, size);
+    return { plus: pairs[0], minus: pairs[1] };
+  });
+}
+
+export function gitFileLines(chunk, state, size, cap, limit) {
+  return withBuffer(chunk.length + 12, (api, ptr) => {
+    const view = new Uint32Array(api.memory.buffer, ptr, 3);
+    view.set(state);
+    new Uint8Array(api.memory.buffer, ptr + 12, chunk.length).set(chunk);
+    const action = api.yuki_file_lines(
+      ptr + 12,
+      chunk.length,
+      ptr,
+      3,
+      size,
+      cap,
+      limit,
+    );
+    state.set(view);
+    if (!action) {
+      return;
+    }
+    if (action < 0) {
+      return { plus: -1, minus: -1 };
+    }
+    return {
+      plus: view[1],
+      minus: 0,
+      ...(action === 2 ? { truncated: true } : {}),
+    };
+  });
+}
+
+export function gitWorking(entries, tracked, probes, limit, measured) {
+  const changes = [];
+  const paths = [];
+  let complete = true;
+  for (const entry of entries) {
+    const action = shared.yuki_working(
+      kinds.indexOf(entry.change),
+      Number(tracked.has(entry.path)),
+      measured ? changes.length : paths.length,
+      measured ? limit : probes,
+    );
+    if (action === 3) {
+      break;
+    }
+    if (!measured) {
+      if (action === 1) {
+        paths.push(entry.path);
+      }
+      continue;
+    }
+    const lines = (action === 1 ? measured : tracked).get(entry.path);
+    if (action === 1 && (!lines || lines.truncated)) {
+      complete = false;
+    }
+    const removed =
+      action === 2 && entry.from !== null ? tracked.get(entry.from) : lines;
+    changes.push({
+      ...entry,
+      plus: lines?.plus ?? 0,
+      minus: removed?.minus ?? 0,
+    });
+  }
+  const truncated = changes.length < entries.length;
+  return measured
+    ? { changes, complete: complete && !truncated, truncated }
+    : paths;
+}
+
+export function diffSections(text) {
+  return scanText(text, (api, r, _values, input, args) => {
+    const sections = new Map();
+    while (api.yuki_section(...args)) {
+      sections.set(
+        input.toString("utf16le", r[3] * 2, r[4] * 2),
+        text.slice(r[1], r[2]),
+      );
+    }
+    return sections;
+  });
+}
+
+const lineKinds = ["", "", "context", "add", "del"];
+export function unifiedDiff(path, text, patch, chars, lines) {
+  return scanText(text, (api, r, v, input, args) => {
+    r[1] = Number(patch);
+    r[11] = chars;
+    r[12] = lines;
+    const hunks = [];
+    let from = null;
+    for (;;) {
+      const action = api.yuki_diff(...args);
+      if (action === 0) {
+        break;
+      }
+      if (action === 5) {
+        const source = input.toString("utf16le", r[9] * 2, r[10] * 2);
+        if (source !== path) {
+          from = source;
+        }
+        continue;
+      }
+      const part = text.slice(r[9], r[10]);
+      if (action === 1) {
+        hunks.push({
+          oldStart: v[0],
+          oldLines: v[1],
+          newStart: v[2],
+          newLines: v[3],
+          heading: part,
+          lines: [],
+        });
+      } else {
+        hunks.at(-1).lines.push({ kind: lineKinds[action], text: part });
+      }
+    }
+    if (!r[1]) {
+      return;
+    }
+    return {
+      path,
+      from,
+      change: from === null ? kinds[r[4]] : "renamed",
+      binary: Boolean(r[3]),
+      truncated: Boolean(r[6]),
+      hunks,
+      plus: r[3] ? -1 : r[7],
+      minus: r[3] ? -1 : r[8],
+    };
+  });
+}
+
+function encodedBytes(value) {
+  return Buffer.byteLength(JSON.stringify(value));
+}
+
+export function diffRemaining(left, item, key) {
+  return shared.yuki_charge(
+    left,
+    key === undefined ? 0 : encodedBytes(key),
+    encodedBytes(item),
+  );
+}
+
+export function limitDiff(diff) {
+  const bytes = encodedBytes(diff);
+  if (shared.yuki_diff_room(bytes, 0) < 0) {
+    return diff;
+  }
+  const clipped = { ...diff, truncated: true, hunks: [], plus: 0, minus: 0 };
+  const state = new Uint32Array([
+    shared.yuki_diff_room(bytes, encodedBytes(clipped)),
+    0,
+    0,
+  ]);
+  const accept = (item, action) =>
+    transition(state, shared.yuki_clip, encodedBytes(item), action);
+  for (const hunk of diff.hunks) {
+    const next = { ...hunk, lines: [] };
+    if (!accept(next, 1)) {
+      break;
+    }
+    for (const line of hunk.lines) {
+      if (!accept(line, lineKinds.indexOf(line.kind))) {
+        break;
+      }
+      next.lines.push(line);
+    }
+    if (next.lines.length > 0) {
+      clipped.hunks.push(next);
+    }
+    if (next.lines.length < hunk.lines.length) {
+      break;
+    }
+  }
+  clipped.plus = state[1];
+  clipped.minus = state[2];
+  return clipped;
+}
+
+const mediaFormats = new Map([
+  ["image/png", 1],
+  ["image/jpeg", 2],
+  ["image/gif", 3],
+  ["image/webp", 4],
+  ["image/avif", 5],
+  ["audio/mp4", 6],
+  ["video/mp4", 6],
+  ["video/webm", 7],
+  ["audio/wav", 8],
+  ["audio/ogg", 9],
+  ["audio/flac", 10],
+  ["audio/mpeg", 11],
+  ["audio/aac", 12],
+  ["application/pdf", 13],
+]);
+
+export function validMediaHeader(bytes, contentType) {
+  const prefix = bytes.subarray(0, 12);
+  return withBuffer(12, (api, ptr) => {
+    new Uint8Array(api.memory.buffer, ptr, prefix.length).set(prefix);
+    return (
+      api.yuki_media(ptr, prefix.length, mediaFormats.get(contentType) ?? 0) ===
+      1
+    );
+  });
+}
+
+export function rasterFrame(bytes, mime, crc32) {
+  const words = 8;
+  return withBuffer(words * 4 + bytes.length, (api, ptr) => {
+    const meta = new Uint32Array(api.memory.buffer, ptr, words);
+    const input = Buffer.from(api.memory.buffer, ptr + words * 4, bytes.length);
+    bytes.copy(input);
+    const args = [ptr + words * 4, bytes.length, ptr, words];
+    if (!api.yuki_image(...args, mediaFormats.get(mime) ?? 0)) {
+      return;
+    }
+    const [width, height, , min, max] = meta;
+    if (!meta[5]) {
+      return { width, height };
+    }
+    // The consumed prefix can hold all IDAT bytes seen so far. Compact
+    // in place so tiny chunks cannot retain a large array of views.
+    let crc = 0;
+    for (;;) {
+      const start = meta[5];
+      const action = api.yuki_png_chunk(...args, crc);
+      if (!action) {
+        return;
+      }
+      if (action === 1) {
+        return {
+          width,
+          height,
+          scanlines: {
+            data: Buffer.from(input.subarray(0, meta[2])),
+            min,
+            max,
+          },
+        };
+      }
+      const end = meta[5] - 4;
+      crc = crc32(input.subarray(start + 4, end));
+      if (meta[7] === 1 && end > start + 8) {
+        input.copy(input, meta[2] - (end - start - 8), start + 8, end);
+      }
+    }
+  });
+}
