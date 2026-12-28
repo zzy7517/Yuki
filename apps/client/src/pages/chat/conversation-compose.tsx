@@ -3,6 +3,7 @@ import { hasProjectChats } from "../../services/project-chats";
 import { type JSX, View } from "nsh";
 import { uiText } from "../../i18n";
 import { Composer } from "./composer";
+import { ComposerGitBar } from "./composer-git-bar";
 import { ReadOnlySubagentsBar } from "./composer-session-details";
 import type { SubtaskTarget } from "./quick-subtask";
 import type { ConversationViewProps } from "./conversation-controller";
@@ -50,6 +51,8 @@ export function ConversationComposer(view: ConversationViewProps): JSX.Element {
     questions: { firstAsk, firstProposal },
   } = view.chat;
   const c = colors();
+  const { links, ownCenterTarget } = view.chat.tabs;
+  const workspace = links.composer(ownCenterTarget);
   const subtask = (): SubtaskTarget | undefined => {
     if (props.access?.kind !== "task" || !host.can("tasks.createSubtask")) {
       return undefined;
@@ -95,7 +98,16 @@ export function ConversationComposer(view: ConversationViewProps): JSX.Element {
       </If>
       <If when={capabilities().compose && !host.missing(target())}>
         <Composer
-          topRightSlot={props.taskSession?.composerStatusStrip}
+          topRightSlot={
+            props.taskSession?.composerStatusStrip ??
+            ((narrow): JSX.Element => (
+              <ComposerGitBar
+                workspace={workspace}
+                phone={phone()}
+                narrow={narrow()}
+              />
+            ))
+          }
           onOpenSubagent={openSubagent()}
           draft={outbox}
           reviewDraft={reviewDraft}

@@ -1,0 +1,254 @@
+import {
+  taskMessageMeta,
+  type TaskResults,
+  type WorkspaceDeliveryView,
+} from "@yuki/client-contracts";
+import {
+  workspacePullRequestDetails,
+  type WorkspacePullRequestDetailsReply,
+} from "@yuki/reposcan/workspace-ops";
+import { devNull } from "node:os";
+import { join } from "node:path";
+import { afterEach, assert, expect, it, onTestFinished, vi } from "vitest";
+import { repository } from "./sshyard";
+import {
+  refused,
+  registryOf,
+  runtimeOf,
+  until,
+  World,
+  type Turn,
+} from "./world";
+
+vi.mock(import("@yuki/reposcan/workspace-ops"), async (original) => ({
+  ...(await original()),
+  workspacePullRequestDetails: vi.fn(),
+}));
+
+afterEach(() => {
+  vi.mocked(workspacePullRequestDetails).mockReset();
+  vi.unstubAllEnvs();
+});
+
+async function requestDelivery(
+  onDelivery?: Turn,
+  action: "draft" | "start" = "draft",
+) {
+  vi.stubEnv("GIT_CONFIG_GLOBAL", devNull);
+  vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+  const inputs: string[] = [];
+  const worker = runtimeOf("claude", async (turn) => {
+    inputs.push(turn.input);
+    if (turn.input.includes("Yuki PR delivery")) {
+      await onDelivery?.(turn);
+    }
+    turn.say("Ready.");
+  });
+  const world = await World.start({ runtimes: registryOf(worker) });
+  const check = Promise.withResolvers<WorkspacePullRequestDetailsReply>();
+  onTestFinished(async () => {
+    check.resolve({ details: null, error: "unavailable" });
+    await world.stop();
+  });
+  const repo = join(world.dataDir, "repo");
+  repository(repo);
+  const agent = await world.agent("Ada");
+  const { project } = await world.project(repo);
+  const chat = await world.conversation(project.id, [agent.id]);
+  const {
+    tasks: [task],
+  } = await world.call<TaskResults["create"]>("tasks", "create", {
+    conversationId: chat.id,
+    tasks: [{ assignee: agent.id, title: "Update the readme" }],
+  });
+  assert.isDefined(task);
+  const taskId = task.id;
+  const detail = () => world.host.product.tasks.board.detail(taskId);
+  await until(
+    () => detail()?.runs[0]?.status === "completed",
+    "the first Worker reply",
+  );
+  const branch = detail()?.workspace.branch;
+  assert.isString(branch);
+  const green = action === "start";
+  const headSha = "a".repeat(40);
+  const evidence: WorkspacePullRequestDetailsReply = {
+    details: green
+      ? {
+          state: "open",
+          number: 7,
+          url: "https://github.com/example/repo/pull/7",
+          headSha,
+          baseBranch: "main",
+          mergeState: "mergeable",
+          checks: [{ name: "CI", state: "passed" }],
+        }
+      : null,
+    delivery: {
+      defaultBranch: "main",
+      repo: "example/repo",
+      remoteName: "origin",
+      headSha,
+      remoteSha: green ? headSha : null,
+      worktree: green ? "clean" : "dirty",
+      ciPassed: green,
+      mergeReady: false,
+      ciFailed: false,
+    },
+  };
+  // Read and confirm normally, then hold the runner's final machine check.
+  const review = vi
+    .mocked(workspacePullRequestDetails)
+    .mockResolvedValueOnce(evidence)
+    .mockResolvedValueOnce(evidence)
+    .mockReturnValue(check.promise);
+  const target = { taskId, branch };
+  const view = await world.call<WorkspaceDeliveryView>(
+    "taskWorkspace",
+    "delivery",
+    target,
+  );
+  expect(view.actions).toContain(action);
+  const started = await world.call<WorkspaceDeliveryView>(
+    "taskWorkspace",
+    "requestDelivery",
+    {
+      ...target,
+      action,
+      token: view.token,
+    },
+  );
+
+  await until(() => review.mock.calls.length >= 3, "the final preflight");
+  const proceed = (result: WorkspacePullRequestDetailsReply = evidence) => {
+    check.resolve(result);
+  };
+  const pause = async () => {
+    await world.call("taskWorkspace", "requestDelivery", {
+      ...target,
+      action: "pause",
+      token: started.token,
+    });
+  };
+  return { world, taskId, detail, inputs, proceed, pause };
+}
+
+it("sends the CI result to the same agent through the task queue without a merge request", async () => {
+  const { detail, inputs, proceed } = await requestDelivery(undefined, "start");
+  proceed();
+  await until(
+    () => detail()?.runs[1]?.status === "completed",
+    "the CI notification",
+  );
+  const runs = detail()?.runs;
+  expect(runs?.[1]?.sessionId).toBe(runs?.[0]?.sessionId);
+  expect(inputs[1]).toContain("CI passed");
+  expect(inputs[1]).toContain("https://github.com/example/repo/pull/7");
+  expect(inputs[1]).not.toContain("gh pr merge");
+});
+
+it("runs delivery in the original session and saves queued messages and live steers for a separate turn", async () => {
+  const finish = Promise.withResolvers<void>();
+  const steered: string[] = [];
+  const { world, taskId, detail, inputs, proceed } = await requestDelivery(
+    async (turn) => {
+      await finish.promise;
+      steered.push(...turn.steered);
+    },
+  );
+  const text = "Explain the edits.";
+  const followUp = "Check the spelling too.";
+  const boardComment = "Include test results.";
+  try {
+    await world.sendTask(taskId, { text, mode: "queue" });
+    proceed();
+    await until(
+      () => inputs.length >= 2,
+      "the Worker to receive the PR request",
+    );
+    await world.host.product.tasks.board.postMessage(taskId, boardComment, {
+      kind: "user",
+      agentId: null,
+    });
+    const sent = await world.sendTask(taskId, { text: followUp });
+    expect(sent.joined).toEqual([]);
+  } finally {
+    finish.resolve();
+  }
+  await until(
+    () => detail()?.runs[2]?.status === "completed",
+    "a separate reply",
+  );
+  const runs = detail()?.runs;
+  expect(runs?.[1]?.status).toBe("completed");
+  expect(runs?.[1]?.sessionId).toBe(runs?.[0]?.sessionId);
+  expect(inputs).toHaveLength(3);
+  expect(inputs[1]).toContain("Yuki PR delivery");
+  expect(inputs[1]).toContain("draft GitHub PR");
+  expect(inputs[1]).not.toContain(text);
+  expect(steered).toEqual([]);
+  expect(inputs[2]).toContain(text);
+  expect(inputs[2]).toContain(followUp);
+  expect(inputs[2]).toContain(boardComment);
+  expect(inputs[2]).not.toContain("Yuki PR delivery");
+});
+
+it.each(["pause", "switch branches"])(
+  "preserves the queued user input and drops the PR request on %s",
+  async (action) => {
+    const { world, taskId, detail, inputs, proceed, pause } =
+      await requestDelivery();
+    const text = "Explain the edits.";
+    await world.sendTask(taskId, { text, mode: "queue" });
+    if (action === "pause") {
+      await pause();
+      proceed();
+    } else {
+      proceed({ details: null, error: "branch_changed" });
+    }
+    await until(
+      () => detail()?.runs[2]?.status === "completed",
+      "the queued reply",
+    );
+    const interrupted = detail()?.runs[1];
+    assert.isDefined(interrupted);
+    expect(interrupted.status).toBe("interrupted");
+    const chatId = detail()?.executionConversationId;
+    assert.isDefined(chatId);
+    const stopped = world.host.product.engine.timeline
+      .after(chatId, 0)
+      .find((row) => taskMessageMeta(row.data).taskRunId === interrupted.id);
+    assert.isDefined(stopped);
+    expect(taskMessageMeta(stopped.data).inputIds).toEqual([]);
+    expect(inputs).toHaveLength(2);
+    expect(inputs[1]).toContain(text);
+    expect(inputs[1]).not.toContain("Yuki PR delivery");
+  },
+);
+
+it("does not retry a failed PR request as an earlier user prompt", async () => {
+  const { world, detail, inputs, proceed } = await requestDelivery(() => {
+    throw new Error("The model is unavailable.");
+  });
+  proceed();
+  await until(
+    () => detail()?.runs[1]?.status === "failed",
+    "the failed delivery",
+  );
+  const conversationId = detail()?.executionConversationId;
+  assert.isDefined(conversationId);
+  const reply = world.host.product.engine.timeline
+    .after(conversationId, 0)
+    .at(-1);
+  assert.isDefined(reply);
+  expect(reply.status).toBe("failed");
+  await refused(
+    world.call("conversations", "retry", {
+      conversationId,
+      messageId: reply.id,
+    }),
+    "unknown_message",
+  );
+  expect(detail()?.runs).toHaveLength(2);
+  expect(inputs).toHaveLength(2);
+});

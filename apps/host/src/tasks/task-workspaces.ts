@@ -1,3 +1,5 @@
+import { TaskDelivery } from "./delivery";
+import { inspect } from "./delivery-observation";
 import type { ProjectRecord, DirectoryRecord } from "../projects";
 import { WorkspaceCleanup, type WorkspaceMachine } from "./cleanup";
 import { type TaskWorkspaceDeps, TaskWorkspace } from "./task-workspace";
@@ -13,6 +15,7 @@ export class TaskWorkspaces {
   readonly cleanup: WorkspaceCleanup;
 
   readonly workspacePanel: TaskWorkspace;
+  readonly delivery: TaskDelivery;
 
   /** The interactive terminals of the workspaces, when this machine can open a PTY. */
   readonly terminals: TaskTerminals;
@@ -94,6 +97,14 @@ export class TaskWorkspaces {
     // The workspaces' interactive terminals (`terminal.ts`): a person's shell in the bound
     // directory, on the machine the binding resolves to. Held whether or not a PTY can be
     // opened; the ops are declared only when one can (`register`).
+    this.delivery = new TaskDelivery({
+      store: deps.store,
+      tasks,
+      runs: records.runs,
+      runner,
+      warn: deps.warn,
+      inspect: inspect.bind(undefined, this.workspacePanel),
+    });
     this.terminals = new TaskTerminals({
       wire: deps.wire,
       workspace: this.workspacePanel,

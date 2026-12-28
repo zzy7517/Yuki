@@ -1,3 +1,4 @@
+import type { TaskDelivery } from "./delivery";
 import type { TaskBoard } from "./board";
 import type { WorkspaceCleanup } from "./cleanup";
 import type { TaskWorkspace } from "./task-workspace";
@@ -10,6 +11,7 @@ export interface WorkspaceServices {
   board: Pick<TaskBoard, "find" | "workspaceOf">;
   cleanup: WorkspaceCleanup;
   workspacePanel: TaskWorkspace;
+  delivery: TaskDelivery;
   workspaceFor: WorkspaceFor;
   browsers: TaskBrowsers;
   terminals: TaskTerminals;

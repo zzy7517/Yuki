@@ -187,6 +187,7 @@ export function workspaceHandlers(
         await services.workspacePullRequestDetails({
           ...pullRequestBinding(input),
           branch: text(input, "branch"),
+          ...(input.delivery === true ? { delivery: true } : {}),
         }),
       );
     },

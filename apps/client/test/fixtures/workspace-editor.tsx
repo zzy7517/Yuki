@@ -13,10 +13,9 @@ import {
   Text,
   View,
   windowSize,
-  type Signal,
 } from "nsh";
 import { palette } from "../../src/components";
-import type { FileReference } from "../../src/pages/chat/workspace-links";
+import { workspaceNavigation } from "../../src/pages/chat/workspace-links";
 import { WorkspacePanel } from "../../src/pages/chat/workspace-panel";
 import { createHost, Host } from "../../src/services/host";
 
@@ -212,7 +211,7 @@ host.call = (async (
 }) as typeof host.call;
 
 function Fixture(props: { pane: number }) {
-  const pending = signal<FileReference>();
+  const navigation = workspaceNavigation();
   const open = signal(true);
   const layout = () =>
     windowSize().width < 600
@@ -231,7 +230,7 @@ function Fixture(props: { pane: number }) {
     return (
       <WorkspacePanel
         target={{ taskId: "t1" }}
-        pending={pending}
+        navigation={navigation}
         select={() => {}}
       />
     );
@@ -255,10 +254,10 @@ function Fixture(props: { pane: number }) {
           <Compact>
             <View style={{ flexDirection: "row", height: 40, padding: 4 }}>
               {action("Cite app.ts:200", () => {
-                pending.set({ path: "src/app.ts", line: 200 });
+                navigation.pending.set({ path: "src/app.ts", line: 200 });
               })}
               {action("Cite app.ts:1", () => {
-                pending.set({ path: "src/app.ts", line: 1 });
+                navigation.pending.set({ path: "src/app.ts", line: 1 });
               })}
               {action("Change notes.md on disk", () => {
                 put("src/notes.md", ["# Notes", "", "- changed by the agent"], {

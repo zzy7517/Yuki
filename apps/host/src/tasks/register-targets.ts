@@ -210,5 +210,8 @@ export function registerTasks(
   registerTaskActions(runtime, chats); // Runs are taken once everything a run tells is there to be told.
   if (runtime.deps.runs !== false) {
     runtime.execution.runner.attach();
+    if (runtime.deps.timer !== false) {
+      void runtime.workspaces.delivery.poll();
+    }
   }
 }

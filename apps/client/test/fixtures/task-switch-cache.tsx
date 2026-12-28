@@ -11,7 +11,7 @@ import { colorScheme, mount, signal, Storage, Text, View } from "nsh";
 import { palette } from "../../src/components";
 import { WorkspacePanel } from "../../src/pages/chat/workspace-panel";
 import { createWorkspaceState } from "../../src/pages/chat/workspace-state";
-import type { FileReference } from "../../src/pages/chat/workspace-links";
+import { workspaceNavigation } from "../../src/pages/chat/workspace-links";
 import { createHost, follow, Host, useHost } from "../../src/services/host";
 import { hostIdentity } from "../../src/services/host-storage-key";
 
@@ -602,7 +602,7 @@ function WorkspaceTreeFixture() {
   host.start({ origin: "http://host-a.invalid" });
   greet();
 
-  const pending = signal<FileReference | undefined>(undefined);
+  const navigation = workspaceNavigation();
   const currentLruIndex = signal(0);
 
   function TaskSubscriptionBridge(props: { id: string }) {
@@ -770,7 +770,7 @@ function WorkspaceTreeFixture() {
                     <CenterFileSibling taskId={entry().taskId} />
                     <WorkspacePanel
                       target={{ taskId: entry().taskId, directoryId: "d1" }}
-                      pending={pending}
+                      navigation={navigation}
                       select={noop}
                     />
                   </View>

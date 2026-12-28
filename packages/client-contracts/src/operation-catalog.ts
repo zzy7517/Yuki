@@ -313,6 +313,8 @@ export const OPERATION_ACTIONS = {
     "status",
     "pullRequest",
     "pullRequestDetails",
+    "delivery",
+    "requestDelivery",
     "setComparison",
     "diff",
     "diffBatch",

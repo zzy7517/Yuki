@@ -11,6 +11,7 @@ import type { TaskBoard } from "./board";
 import type { BugReviews } from "./bug-review";
 import type { TaskRunStore } from "./runs";
 import type { TaskRunner } from "./runner";
+import { isDeliveryRun } from "./delivery-policy";
 import { workable } from "./status";
 
 const USER: TaskActor = { kind: "user", agentId: null };
@@ -133,6 +134,10 @@ export class TaskSchedule {
         }
       },
       reported: (reply) => taskMessageMeta(reply.data).taskReport,
+      acceptsInput: (reply) => {
+        const { taskRunId, taskReport } = taskMessageMeta(reply.data);
+        return !taskReport && !isDeliveryRun(taskRunId);
+      },
       recovers: (reply) => {
         const runId = taskMessageMeta(reply.data).taskRunId;
         return runId !== null && this.runs.isOpen(taskId, runId);

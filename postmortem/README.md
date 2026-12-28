@@ -156,5 +156,6 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 101  | 2026-12-28 | [打开应用时更改外观会被旧的存储值覆盖](101-appearance-restore-race.md)                                                | PR #424           |
 | 102  | 2026-12-28 | [插入消息弹窗读取失败后覆盖了原草稿](102-insert-draft-overwrite.md)                                                   | PR #424           |
 | 103  | 2026-12-27 | [技能复制回退误写用户目录](103-skill-copy-conflict.md)                                                                | PR #424           |
+| 104  | 2026-12-28 | [手机首次打开文件时重复读取工作区状态](104-duplicate-workspace-status.md)                                             | 本地 Commit gate  |
 | 107  | 2026-12-28 | [无项目的历史任务导致客户端收不到项目列表](107-project-list-null-task.md)                                             | PR #426           |
 | 108  | 2026-12-28 | [主机启动失败后残留部分项目 Git 操作](108-project-registration-rollback.md)                                           | PR #426           |
