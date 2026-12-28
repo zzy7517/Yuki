@@ -18,7 +18,7 @@ export function checkoutMatches(
   // Reject lines lacking a necessary short suffix before converting to
   // UTF-16 bytes. Only the Blood matcher can accept a position. Limit the
   // copy even for dense files where the first batch may fill the result.
-  const suffix = search.query.slice(Math.max(1, search.query.length - 3));
+  const suffix = search.query.slice(-3);
   const candidates: string[] = [];
   const rows: number[] = [];
   const flush = (): void => {
@@ -38,10 +38,7 @@ export function checkoutMatches(
     rows.length = 0;
   };
   for (const [row, line] of lines.entries()) {
-    if (
-      line.length < search.query.length ||
-      (suffix !== "" && !line.includes(suffix))
-    ) {
+    if (line.length < search.query.length || !line.includes(suffix)) {
       continue;
     }
     candidates.push(line);

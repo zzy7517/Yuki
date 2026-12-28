@@ -1,10 +1,31 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   workspaceMatches,
   WORKSPACE_MATCH_LIMIT,
   type WorkspaceSearch,
 } from "@yuki/client-contracts";
 import { checkoutMatches } from "../src/workspace-search";
+
+it("copies only candidate lines for single-character searches", async () => {
+  const lines = Array.from({ length: 2048 }, (_, i) =>
+    i === 1729 ? "🌲雪" : "ordinary source line",
+  );
+  const scan = vi.spyOn(await import("@yuki/native"), "searchLines");
+  try {
+    const matches = checkoutMatches(
+      "file",
+      lines,
+      { query: "雪", mode: "text" },
+      101,
+    );
+    expect(matches).toEqual([
+      { path: "file", line: 1730, column: 2, text: "🌲雪" },
+    ]);
+    expect(scan).toHaveBeenCalledTimes(1);
+  } finally {
+    scan.mockRestore();
+  }
+});
 
 it("matches editor drafts across Unicode, declaration, and reference boundaries", () => {
   const lines = [
