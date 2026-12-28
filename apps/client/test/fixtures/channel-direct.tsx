@@ -30,6 +30,7 @@ function Fixture() {
         "channels.add",
         "channels.pair",
         "channels.confirmPair",
+        "channels.rejectPair",
         "channels.update",
         "channels.setEnabled",
       ],
@@ -143,6 +144,19 @@ function Fixture() {
           publish();
         }
       }, 1200);
+    }
+    if (
+      action === "rejectPair" &&
+      account &&
+      JSON.stringify(args) ===
+        JSON.stringify({
+          channelId: "a",
+          code: "YUKI-01A2B3C4DE",
+          senderId: "10482",
+        })
+    ) {
+      delete account.pairing;
+      account = { ...account };
     }
     if (action === "confirmPair" && account) {
       delete account.pairing;

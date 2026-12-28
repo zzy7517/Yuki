@@ -1,5 +1,5 @@
 import { colors, sizes, space } from "../ui";
-import { type Point, signal, View, type JSX } from "nsh";
+import { View, type JSX } from "nsh";
 import { type Navigation, sectionsOf } from "./routes";
 import { useFeatures } from "../services/features";
 import { useHost } from "../services/host";
@@ -8,7 +8,7 @@ import {
   chromeSurface,
   WindowChrome as useWindowChrome,
 } from "../ui/desktop-frame";
-import { InboxReadMenu, useNavigationCounts } from "./navigation-inbox";
+import { chatUnreadTotal } from "../services/unread";
 import { NavItem } from "./nav-item";
 
 export function TabletRail(props: Navigation): JSX.Element {
@@ -18,8 +18,12 @@ export function TabletRail(props: Navigation): JSX.Element {
   const chrome = useWindowChrome();
   const check = (): number =>
     host.tasks().filter((task) => task.status === "in_review").length;
-  const { navCount } = useNavigationCounts();
-  const inboxMenu = signal<Point | undefined>();
+  const count = (page: string): number => {
+    if (page === "chat") {
+      return chatUnreadTotal(host.conversations());
+    }
+    return page === "tasks" ? check() : 0;
+  };
   return (
     <View
       web={{ element: "nav" }}
@@ -48,30 +52,13 @@ export function TabletRail(props: Navigation): JSX.Element {
             item={item()}
             layout="tablet"
             selected={props.page === item()[0]}
-            count={item()[0] === "tasks" ? check() : navCount(item()[0])}
+            count={count(item()[0])}
             onPress={() => {
               props.onNavigate(item()[0]);
             }}
-            onContextMenu={
-              item()[0] === "pending"
-                ? (event): void => {
-                    inboxMenu.set(event.position);
-                  }
-                : undefined
-            }
           />
         )}
       </Each>
-      <If when={inboxMenu()}>
-        {(at) => (
-          <InboxReadMenu
-            at={at()}
-            onClose={() => {
-              inboxMenu.set(undefined);
-            }}
-          />
-        )}
-      </If>
     </View>
   );
 }

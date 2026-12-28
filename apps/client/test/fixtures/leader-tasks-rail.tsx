@@ -458,27 +458,44 @@ function initialArchived(): BoardTaskView[] {
 
 function initialInboxItems(): InboxItemView[] {
   if (needs) {
-    return ["增量索引已就绪，旧数据已保留。", "回归测试通过，耗时 42 秒。"].map(
-      (detail, i) => ({
-        id: `report:r${i}`,
-        taskId: "live",
+    const results = [
+      "定时运行失败，无法连接。",
+      "回归测试通过，耗时 42 秒。",
+    ].map<InboxItemView>((detail, i) => ({
+      id: `schedule:r${i}`,
+      taskId: null,
+      kind: "schedule",
+      unread: true,
+      archived: false,
+      snoozeUntil: null,
+      held: 0,
+      woke: null,
+      title: "同步搜索索引",
+      number: null,
+      detail,
+      status: i === 0 ? "failed" : "succeeded",
+      actorAgentId: "a-codex",
+      conversationId: i === 0 ? null : "archived-run",
+      messageId: i === 0 ? null : "r1",
+      at: now - i * minute,
+    }));
+    const first = results.at(0);
+    if (!first) {
+      throw new Error("Missing scheduled run");
+    }
+    return [
+      ...results,
+      { ...first, id: "schedule:archived", archived: true },
+      { ...first, id: "schedule:later", snoozeUntil: now + hour },
+      {
+        ...first,
+        id: "report:worker",
         kind: "comment",
         report: true,
-        unread: true,
-        archived: false,
-        snoozeUntil: null,
-        held: 0,
-        woke: null,
-        title: "同步搜索索引",
-        number: 390,
-        detail,
-        status: "in_progress",
-        actorAgentId: "a-codex",
-        conversationId: chatId,
-        messageId: `r${i}`,
-        at: now - i * minute,
-      }),
-    );
+        taskId: "live",
+        detail: "Worker update",
+      },
+    ];
   }
   if (scenario !== "mixed") {
     return [];
@@ -617,15 +634,16 @@ function Fixture() {
   if (query.get("draft") === "1") {
     const template = inboxItems().at(0);
     if (!template) {
-      throw new Error("Expected a report row");
+      throw new Error("Expected a scheduled run");
     }
     inboxItems.update((rows) => [
       ...rows,
       {
         ...template,
         id: "draft:proposal",
+        conversationId: chatId,
         kind: "draft",
-        report: false,
+        status: null,
         taskId: null,
         draftTaskId: "live",
         messageId: "proposal",

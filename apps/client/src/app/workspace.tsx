@@ -110,12 +110,17 @@ import { link, workspaceLocation } from "../navigation/location";
 import { PhoneNavigation } from "../navigation/phone-tabs";
 import { DesktopSidebar } from "../navigation/sidebar";
 import { TabletRail } from "../navigation/tablet-rail";
+import { markTaskRead } from "../services/inbox-trail";
 import { Attention } from "../services/attention";
-import { inboxTrail } from "../services/inbox-trail";
+import {
+  hasLeaderInbox,
+  hasNeeds,
+  LeaderInbox,
+  needsYou,
+} from "../services/needs-you";
 import { Conversation } from "../pages/chat/conversation";
 import { GlobalLeaderHome } from "../pages/chat/global-leader-home";
 import { ConversationEmpty } from "../pages/chat/conversation-empty";
-import { Pending } from "../pages/chat/pending";
 import { ReconnectingBanner } from "../pages/connection/reconnecting-banner";
 import { More } from "../pages/more";
 import {
@@ -136,10 +141,7 @@ import { AgentEditor } from "../pages/settings/agents/editor";
 import { Settings } from "../pages/settings/settings";
 import { NewTask } from "../pages/tasks/new-task";
 import { TaskDetail } from "../pages/tasks/task-detail";
-import {
-  TaskWorkspace,
-  taskPaneListWidth,
-} from "../pages/tasks/task-workspace";
+import { TaskWorkspace } from "../pages/tasks/task-workspace";
 import { openAgentChat } from "../pages/templates/agent-chat";
 import { TemplateGallery } from "../pages/templates/gallery";
 import { requestedTemplate } from "../pages/templates/link";
@@ -315,7 +317,6 @@ export function Workspace(props: {
     projectChatId: string;
     mobileOpen: boolean;
     taskStack: readonly string[];
-    trail: string[] | null;
   }>();
   let projectDetailId = "";
   function changeTask(action: TaskAction): void {
@@ -323,10 +324,7 @@ export function Workspace(props: {
     const route = taskRoute(
       {
         stack: taskStack(),
-        trail: inboxTrail(),
         page: page(),
-        layout: props.layout,
-        collapsed: collapsed(),
         tasksAvailable: features.tasks(),
         projectDetailOpen: projectDetailId !== "",
         settingsOpen: Boolean(settings()),
@@ -336,10 +334,16 @@ export function Workspace(props: {
     if (route.show) {
       showPage(route.show);
     }
-    inboxTrail.set(route.trail);
     taskStack.set(route.stack);
     // Tasks and projects animate their own detail pane.
     const next = task();
+    if (
+      next &&
+      !(`tasks.${next}` in host.state().missing) &&
+      taskTabs(host, next).activeId() === MAIN_TAB_ID
+    ) {
+      markTaskRead(host, next);
+    }
     if (
       !phone() ||
       ownsTasks(page()) ||
@@ -372,13 +376,6 @@ export function Workspace(props: {
     ) {
       areas.focusComposer();
     }
-  }
-  function openOnTaskPage(id: string): void {
-    if (!id) {
-      return;
-    }
-    taskTabs(host, id).select(MAIN_TAB_ID);
-    changeTask({ type: "inbox", id });
   }
   function openChatTask(id: string, focusMain = false): void {
     if (!features.tasks() || host.state().missing[`tasks.${id}`]) {
@@ -815,10 +812,16 @@ export function Workspace(props: {
   function openGlobalLeader(): void {
     open(globalLeader()?.conversationId ?? "", true);
   }
+  const leaderInbox = {
+    items: computed(() => needsYou(host, Date.now())),
+    requested: signal(false),
+    open: (): void => {
+      openGlobalLeader();
+      leaderInbox.requested.set(true);
+    },
+  };
   const createChatLabel = (): string =>
     singleLeader(host) ? uiText("newFreeChat") : text("newGroup");
-  /** What the palette runs: the pages the host has, settings, and a new chat.
-   * Inbox is one of those pages (`sectionsOf`), not a second command beside it. */
   const paletteCommands = (): PaletteCommand[] => {
     const out: PaletteCommand[] = [];
     for (const [target, name, iconName] of sectionsOf(features)) {
@@ -1007,7 +1010,6 @@ export function Workspace(props: {
       projectChatId: projectChat(),
       mobileOpen: mobileOpen(),
       taskStack: taskStack(),
-      trail: inboxTrail(),
     };
     open(id);
     if (origin.page !== "chat" || origin.conversationId !== id) {
@@ -1051,7 +1053,6 @@ export function Workspace(props: {
       projectChat.set(location.projectChatId);
       mobileOpen.set(location.mobileOpen);
       taskStack.set(location.taskStack);
-      inboxTrail.set(location.trail);
       if (location.page === "chat") {
         link(
           "chat",
@@ -1432,14 +1433,13 @@ export function Workspace(props: {
             layout={props.layout}
             onExpandList={listHidden() ? toggleList : undefined}
             attachExpandList={attachListToggle}
-            onPending={() => {
-              navigate("pending");
-            }}
+            onPending={
+              hasLeaderInbox(host) && hasNeeds(leaderInbox.items())
+                ? leaderInbox.open
+                : undefined
+            }
             onTask={openTask}
             onNeedConversation={openConversationTarget}
-            onNeedChannels={() => {
-              showSettings("Messaging");
-            }}
             onOpenTasksOverview={
               features.tasks()
                 ? (): void => {
@@ -1481,9 +1481,6 @@ export function Workspace(props: {
       inbox={() => host.list<InboxItemView>("inbox", "items")}
       onOpenConversation={openConversationTarget}
       onOpenTask={openTaskMain}
-      onOpenInbox={() => {
-        navigate("pending");
-      }}
     />
   );
   // Keep navigation reactive without re-creating the whole workspace and its subscriptions.
@@ -1567,8 +1564,6 @@ export function Workspace(props: {
                       collapsed={desktopRail()}
                       onToggle={toggleSidebar}
                       taskId={task()}
-                      onOpenInboxTask={openOnTaskPage}
-                      onOpenInboxConversation={openConversationTarget}
                     />
                   </If>
                   <If when={props.layout === "tablet" && !sidebar()}>
@@ -1727,57 +1722,6 @@ export function Workspace(props: {
                         layout={props.layout}
                         onOpenConversation={openConversationTarget}
                       />
-                    </If>
-                    <If when={page() === "pending"}>
-                      <View
-                        style={{
-                          ...row,
-                          ...grow,
-                          alignItems: "stretch",
-                          backgroundColor: c().canvas,
-                        }}
-                      >
-                        <View
-                          style={
-                            props.layout === "tablet" &&
-                            task() &&
-                            features.tasks()
-                              ? {
-                                  width: taskPaneListWidth,
-                                  flexShrink: 0,
-                                  borderRightWidth: 1,
-                                  borderColor: c().border,
-                                }
-                              : grow
-                          }
-                        >
-                          <Pending
-                            layout={props.layout}
-                            taskId={task()}
-                            listInSidebar={
-                              desktopSidebarShown() && !collapsed()
-                            }
-                            onTask={openOnTaskPage}
-                            onConversation={openConversationTarget}
-                          />
-                        </View>
-                        <If
-                          when={
-                            props.layout === "tablet" &&
-                            !!task() &&
-                            features.tasks()
-                          }
-                        >
-                          <WindowChrome.Provider value={paneChrome}>
-                            <TaskDetail
-                              id={task()}
-                              layout="tablet"
-                              onClose={closeTask}
-                              onTask={openRelatedTask}
-                            />
-                          </WindowChrome.Provider>
-                        </If>
-                      </View>
                     </If>
                     <If when={page() === "more"}>
                       <More
@@ -2009,10 +1953,7 @@ export function Workspace(props: {
                 when={
                   (task() || taskPush.leaving()) &&
                   !ownsTasks(page()) &&
-                  // A tablet draws the task beside the inbox list. A phone, and a
-                  // desktop still on the inbox, draws it over the page under it.
-                  (phone() || page() === "pending") &&
-                  !(props.layout === "tablet" && features.tasks())
+                  phone()
                 }
               >
                 {() => {
@@ -2121,13 +2062,15 @@ export function Workspace(props: {
     );
   };
   return (
-    <ChatColumn.Provider value={chatColumn}>
-      <If when={waitingForHost()} else={workspace()}>
-        <PhoneHostSetup
-          noModel={!models().length}
-          hostName={hostDisplayOrigin(host.address()) || undefined}
-        />
-      </If>
-    </ChatColumn.Provider>
+    <LeaderInbox.Provider value={leaderInbox}>
+      <ChatColumn.Provider value={chatColumn}>
+        <If when={waitingForHost()} else={workspace()}>
+          <PhoneHostSetup
+            noModel={models().length === 0}
+            hostName={hostDisplayOrigin(host.address()) || undefined}
+          />
+        </If>
+      </ChatColumn.Provider>
+    </LeaderInbox.Provider>
   );
 }

@@ -17,7 +17,6 @@ import {
   Icon,
   Label,
   row,
-  Selectable,
   SmoothScroll,
   hoverFade,
   border,
@@ -39,7 +38,7 @@ import {
   type NeedMessageKey,
   type NeedResolvedMeta,
 } from "./needs-you-item";
-import type { Need } from "./needs-you-model";
+import type { Need } from "../../services/needs-you";
 import {
   describeNeed,
   formatNeedTime,
@@ -79,7 +78,8 @@ function copyableBody(item: Need): string {
     case "review":
       return item.summary;
     case "draft":
-    case "report":
+    case "draftSource":
+    case "schedule":
       return item.body;
     default:
       return "";
@@ -199,8 +199,7 @@ export function NeedsYouDrawer(props: NeedsYouDrawerProps): JSX.Element {
   const host = useHost();
   const current = (): Need => props.item();
   const info = (): NeedPresentation => describeNeed(current());
-  const title = (): string =>
-    current().kind === "permission" ? uiText("needsPermission") : info().title;
+  const title = (): string => info().title;
   const subtitle = (): string =>
     [
       uiText(needKindLabel[current().kind]),
@@ -315,7 +314,6 @@ export function NeedsYouDrawer(props: NeedsYouDrawerProps): JSX.Element {
         {(entry) => (
           <DrawerContent
             item={entry()}
-            now={props.now}
             phone={props.phone}
             feedback={() => props.feedbackFor(entry().id)}
             returning={() => props.returningFor(entry().id)}
@@ -337,7 +335,6 @@ export function NeedsYouDrawer(props: NeedsYouDrawerProps): JSX.Element {
 
 function DrawerContent(props: {
   item: Need;
-  now: () => number;
   phone: () => boolean;
   feedback: () => string;
   returning: () => boolean;
@@ -528,18 +525,8 @@ function DrawerContent(props: {
           />
         );
       }
-      case "permission":
-        return (
-          <Selectable>
-            <Label variant="body">
-              {uiText("needsScope", {
-                sender: item.request.senderId,
-                agent: item.agent,
-              })}
-            </Label>
-          </Selectable>
-        );
-      case "report":
+      case "draftSource":
+      case "schedule":
         return <Markdown value={item.body} />;
     }
   };
@@ -699,48 +686,9 @@ function DrawerContent(props: {
           </DrawerFooter>
         );
       }
-      case "permission": {
-        const valid = (): boolean =>
-          item.at > props.now() && item.at > Date.now();
-        return (
-          <DrawerFooter>
-            <Button
-              testID="needs-drawer-deny"
-              tone="plain"
-              size={control.md}
-              label={uiText("needsDeny")}
-              disabled={disabled() || !valid()}
-              busy={key() === "needsDeny"}
-              onPress={() => {
-                if (!valid()) {
-                  return;
-                }
-                void run("needsDeny", "needsToastDenied", () =>
-                  host.call("channels", "rejectPair", item.request),
-                );
-              }}
-            />
-            <View style={{ flex: 1 }} />
-            <Button
-              testID="needs-drawer-allow"
-              tone="primary"
-              size={control.md}
-              label={uiText("needsAllow")}
-              disabled={disabled() || !valid()}
-              busy={key() === "needsAllow"}
-              onPress={() => {
-                if (!valid()) {
-                  return;
-                }
-                void run("needsAllow", "needsToastAllowed", () =>
-                  host.call("channels", "confirmPair", item.request),
-                );
-              }}
-            />
-          </DrawerFooter>
-        );
-      }
-      case "report":
+      case "draftSource":
+        return null;
+      case "schedule":
         return (
           <DrawerFooter>
             <View style={{ flex: 1 }} />

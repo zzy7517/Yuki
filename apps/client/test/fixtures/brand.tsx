@@ -27,7 +27,7 @@ function Fixture() {
           onPress={noop}
         />
         <NavItem
-          item={["pending", "pending", "bell"]}
+          item={["chat", "chat", "chat"]}
           layout="tablet"
           selected={false}
           count={3}

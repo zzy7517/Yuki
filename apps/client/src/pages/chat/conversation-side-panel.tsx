@@ -123,10 +123,6 @@ export function ConversationSidePanel(
           drawer.set(false);
           props.onNeedConversation?.(id);
         }}
-        onNeedChannels={() => {
-          drawer.set(false);
-          props.onNeedChannels?.();
-        }}
         onOpenOverview={
           props.onOpenTasksOverview
             ? (): void => {
@@ -187,7 +183,10 @@ export function ConversationSidePanel(
           phone={phone()}
           onClose={closeDrawer}
         >
-          <If when={phone() && !globalHome()} else={<Panel />}>
+          <If
+            when={phone() && !globalHome() && props.captain !== true}
+            else={<Panel />}
+          >
             <PhoneConversationInfo
               id={props.id}
               name={title()}

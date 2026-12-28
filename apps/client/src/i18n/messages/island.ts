@@ -7,8 +7,6 @@ export const islandMessages = {
   islandUnreadChatHeading: ["Unread chats", "未读聊天"],
   islandKindTask: ["Task", "任务"],
   islandKindChat: ["Chat", "聊天"],
-  // The card's way to the inbox, where the unread tasks live.
-  islandOpenInbox: ["Inbox", "收件箱"],
   // The rows a group has past the few it lists.
   islandMoreRows: ["{{count}} more", "还有 {{count}} 条"],
   // What the line says to a screen reader, from its own words.

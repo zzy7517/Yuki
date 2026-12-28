@@ -51,7 +51,6 @@ export interface ConversationProps {
   onExpandList?: () => void;
   attachExpandList?: (node: ViewRef | null) => void;
   onNeedConversation?: ((id: string) => void) | undefined;
-  onNeedChannels?: (() => void) | undefined;
   onTask: (id: string) => void;
   /** Opens the global Tasks overview page from the Leader panel. */
   onOpenTasksOverview?: (() => void) | undefined;
@@ -62,7 +61,7 @@ export interface ConversationProps {
   onRelatedTask: (id: string) => void;
   onReadDraft?: () => void;
   onAccessLost: () => void;
-  /** Opens the Pending page, from Captain's approvals strip on a phone. */
+  /** Opens the global Leader's Needs you panel from a Captain review. */
   onPending?: () => void;
   taskId?: string;
   onCloseTask: () => void;

@@ -1,21 +1,21 @@
 import type { IconName } from "../../ui/icons";
 import { uiText } from "../../i18n";
-import type { Need } from "./needs-you-model";
+import type { Need } from "../../services/needs-you";
 
 export const needKindLabel = {
-  permission: "needsPermission",
   decision: "needsDecision",
   draft: "needsDraft",
+  draftSource: "needsDraft",
   review: "needsReview",
-  report: "needsReport",
+  schedule: "inboxKindSchedule",
 } as const;
 
 export const needKindIcon: Record<Need["kind"], IconName> = {
-  permission: "lock",
   decision: "chat",
   draft: "tasks",
+  draftSource: "tasks",
   review: "check",
-  report: "lines",
+  schedule: "routines",
 };
 
 const TABLE_DELIMITER_ROW =
@@ -164,6 +164,7 @@ export function describeNeed(item: Need): NeedPresentation {
         isLong: item.summary.length > 90 || item.summary.includes("\n"),
       };
     }
+    case "draftSource":
     case "draft": {
       const preview = stripMarkdownPreview(item.body);
       return {
@@ -187,24 +188,13 @@ export function describeNeed(item: Need): NeedPresentation {
         isLong: true,
       };
     }
-    case "permission": {
-      return {
-        eyebrowOrigin: item.origin,
-        title: uiText("needsScope", {
-          sender: item.request.senderId,
-          agent: item.agent,
-        }),
-        preview: "",
-        body: "",
-        isLong: false,
-      };
-    }
-    case "report": {
-      const { source, subject } = splitNeedOrigin(item.origin);
+    case "schedule": {
       const preview = stripMarkdownPreview(item.body);
       return {
-        eyebrowOrigin: subject ? source : item.origin,
-        title: subject || item.origin,
+        eyebrowOrigin: uiText(
+          item.failed ? "inboxLineScheduleFailed" : "inboxLineSchedule",
+        ),
+        title: item.origin,
         preview,
         body: item.body,
         isLong: item.body.length > 90 || item.body.includes("\n"),
@@ -213,29 +203,11 @@ export function describeNeed(item: Need): NeedPresentation {
   }
 }
 
-/** Format compact and full timestamps for a Need item (remaining time for pairing permissions, elapsed age otherwise). */
+/** Format compact and full timestamps for a Need item. */
 export function formatNeedTime(
   item: Need,
   now: number,
 ): { short: string; full: string } {
-  if (item.kind === "permission") {
-    const remaining = Math.max(0, item.at - now);
-    if (remaining < 60_000) {
-      const label = uiText("needsExpiresUnderOneMin");
-      return { short: label, full: label };
-    }
-    if (remaining < 3_600_000) {
-      const label = uiText("needsExpiresMin", {
-        count: Math.ceil(remaining / 60_000),
-      });
-      return { short: label, full: label };
-    }
-    const label = uiText("needsExpiresHour", {
-      count: Math.ceil(remaining / 3_600_000),
-    });
-    return { short: label, full: label };
-  }
-
   const minutes = Math.floor(Math.max(0, now - item.at) / 60_000);
   if (minutes < 1) {
     return {

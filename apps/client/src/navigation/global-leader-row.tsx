@@ -6,7 +6,12 @@ import { touchScreen } from "../ui/pointer";
 import { RuntimeMark } from "../components/runtime-mark";
 
 import { uiText } from "../i18n";
-import { clock, relativeTime } from "../services/host";
+import { clock, relativeTime, useHost } from "../services/host";
+import {
+  LeaderInbox as useLeaderInbox,
+  hasNeeds,
+  hasLeaderInbox,
+} from "../services/needs-you";
 import { formatUnread } from "../services/unread";
 import {
   hint,
@@ -29,11 +34,10 @@ import { YukiMark } from "./yuki-mark";
 
 const rowHeight = space[64];
 const rowInset = space[4];
-export const leaderBlockHeight = rowHeight + rowInset * 2;
 const portrait = 52;
 const railPortrait = 36;
 
-/** One desktop target, both before setup and when returning to the pinned chat. */
+/** One Leader target, both before setup and when returning to the pinned chat. */
 export function GlobalLeaderRow(props: {
   width: number;
   collapsed?: boolean;
@@ -48,6 +52,8 @@ export function GlobalLeaderRow(props: {
   onMenu?: (at: Point) => void;
 }): JSX.Element {
   const c = colors();
+  const host = useHost();
+  const inbox = useLeaderInbox();
   const narrow = (): boolean => props.width < sizes.sidebar;
   const captionMark = (): string | undefined =>
     narrow() ? undefined : props.agentMark;
@@ -150,6 +156,37 @@ export function GlobalLeaderRow(props: {
             roll
             style={{ position: "absolute", top: 0, right: -space[4] }}
           />
+        </If>
+        <If when={inbox && hasLeaderInbox(host) && hasNeeds(inbox.items())}>
+          <View
+            testID="global-leader-needs"
+            role="button"
+            accessibilityLabel={uiText("leaderTasksGroupAttention")}
+            tooltip={hint(uiText("leaderTasksGroupAttention"), c)}
+            onPress={() => inbox?.open()}
+            focusVisibleStyle={focusRing(c(), "inset")}
+            style={{
+              position: "absolute",
+              top: -space[4],
+              ...(count() ? { left: -space[4] } : { right: -space[4] }),
+              width: space[24],
+              height: space[24],
+              alignItems: "center",
+              justifyContent: "center",
+              cursor: "pointer",
+            }}
+          >
+            <View
+              style={{
+                width: space[12],
+                height: space[12],
+                borderRadius: radius.pill,
+                borderWidth: border.thick,
+                borderColor: c().canvas,
+                backgroundColor: c().brand,
+              }}
+            />
+          </View>
         </If>
         <If when={props.collapsed && props.running}>
           <View style={{ position: "absolute", bottom: 0, right: 0 }}>

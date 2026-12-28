@@ -1,4 +1,5 @@
-import { computed, signal, type Signal } from "nsh";
+import { LeaderInbox as useLeaderInbox } from "../../services/needs-you";
+import { computed, effect, signal, type Signal } from "nsh";
 import { type PanelTab, panelWaitingCount } from "./conversation-panel";
 import { useDesktopPanel } from "../../app/desktop-panel";
 import { bindZenRightPanel, useZenLayout } from "../../app/zen-layout";
@@ -40,6 +41,26 @@ export function createConversationNavigation(
   const zen = useZenLayout();
   const panel = signal<PanelTab>("NeedsYou");
   const drawer = signal(false);
+  const inbox = useLeaderInbox();
+  effect(() => {
+    if (
+      inbox?.requested() === true &&
+      globalHome() &&
+      props.covered !== true &&
+      !props.embedded &&
+      !props.taskSession
+    ) {
+      inbox.requested.set(false);
+      panel.set("NeedsYou");
+      if (props.layout === "desktop") {
+        zen.revealRightPanel((open) => {
+          desktopPanel.set(open);
+        });
+      } else {
+        drawer.set(true);
+      }
+    }
+  });
   const workspace = signal(false);
   const canBrowse = (): boolean =>
     !props.fileOpener &&
@@ -74,7 +95,7 @@ export function createConversationNavigation(
   const hasPanel = (): boolean =>
     capabilities().panel &&
     (props.layout === "phone"
-      ? props.captain !== true
+      ? props.captain !== true || panelWaiting() > 0
       : globalHome() ||
         Boolean(props.captain) ||
         chatFiles() ||

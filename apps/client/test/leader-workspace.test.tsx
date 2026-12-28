@@ -869,14 +869,14 @@ test("desktop pins the Leader above the list toolbar on short and tall windows",
     const entry = `${side}label:Leader`;
     await app.waitFor(`${entry} >> text:Ready for review.`);
     expect(app.count(entry)).toBe(1);
-    expect(app.shows(`${side}label:Inbox`)).toBe(true);
+    expect(app.shows(`${side}label:Inbox`)).toBe(false);
     const row = expectPresent(app.layout(entry));
     const avatar = expectPresent(app.layout("id:global-leader-avatar"));
     expect(row.height).toBe(64);
     expect(row.width).toBeGreaterThanOrEqual(270);
     expect(avatar.width).toBe(52);
     expect(avatar.clipped).toBe(false);
-    // The row is pinned under the inbox, so its center is not a fixed fraction of a
+    // The row is pinned under navigation, so its center is not a fixed fraction of a
     // taller window. It stays below the sidebar header and in the upper half.
     expect(row.y).toBeGreaterThan(sizes.header);
     const center = (row.y + row.height / 2) / height;
@@ -2261,3 +2261,67 @@ test("legacy host project headings follow the same expanded, folded and unread h
 
   app.dispose();
 });
+
+test("Leader dot opens the same pending list from another chat and clears only after reading the scheduled run", async () => {
+  const app = await workspace({
+    address: "global-home-bound-sidebar-leader-panel-attention",
+    conversation: "topic-site",
+  });
+  await app.waitFor("text:Working on it.");
+  const dot = "id:global-leader-needs";
+  await app.waitFor(dot);
+  expect(app.shows(`${side}label:Inbox`)).toBe(false);
+  expect(app.shows("id:sidebar-inbox-section")).toBe(false);
+  await app.press("label:Collapse sidebar");
+  await app.waitFor("label:Expand sidebar");
+  expect(app.shows(`${side}label:Inbox`)).toBe(false);
+  expect(app.shows("id:unread-free-ada")).toBe(true);
+  await app.press(dot);
+  await app.waitFor("id:needs-result-row-schedule:run");
+  expect(app.shows(dot)).toBe(true);
+  await app.press("id:leader-panel-tabs >> label:Tasks");
+  await app.press("label:Hide panel");
+  await app.waitFor("label:Show panel");
+  await app.press(dot);
+  await app.waitFor("id:needs-result-row-schedule:run");
+  await app.press("id:needs-result-row-schedule:run");
+  await app.waitFor("text:Working on it.");
+  expect(
+    called(app, 'call:inbox.markRead {"ids":["schedule:run"],"unread":false}'),
+  ).toBe(true);
+  expect(app.shows(dot)).toBe(false);
+  await app.press(`${side}label:Leader`);
+  await app.waitFor("id:leader-panel-tabs >> label:Tasks");
+  expect(selected(app, `${side}label:Leader`)).toBe(true);
+  expect(app.shows("id:leader-panel-tabs >> label:Needs you")).toBe(false);
+});
+
+for (const width of [390, 900]) {
+  test(`Leader opens scheduled results in the compact panel without a separate Inbox (${width}px)`, async () => {
+    const app = await open(fixture, {
+      platform: "web",
+      width,
+      height: 900,
+      locale: "en-US",
+      urlScheme:
+        "yuki://fixture/leader-global-home-bound-sidebar-leader-panel-attention/",
+    });
+    if (width === 390) {
+      await app.waitFor("label:Back");
+      await app.press("label:Back");
+    }
+    await app.waitFor("id:global-leader-needs");
+    expect(app.shows("label:Inbox")).toBe(false);
+    await app.press("id:global-leader-needs");
+    await app.waitFor("id:needs-result-row-schedule:run");
+    await app.press("id:needs-result-row-schedule:run");
+    await app.waitFor("text:Working on it.");
+    expect(app.shows("id:global-leader-needs")).toBe(false);
+    expect(
+      called(
+        app,
+        'call:inbox.markRead {"ids":["schedule:run"],"unread":false}',
+      ),
+    ).toBe(true);
+  });
+}

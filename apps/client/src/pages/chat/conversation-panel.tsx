@@ -47,7 +47,12 @@ import {
   icon,
   space,
 } from "../../ui";
-import { NeedsYou, useNeedsYou } from "./needs-you";
+import { NeedsYou } from "./needs-you";
+import {
+  LeaderInbox as useLeaderInbox,
+  needsYou,
+  hasNeeds as hasLeaderNeeds,
+} from "../../services/needs-you";
 import { LeaderTasks } from "./leader-tasks";
 import { sourceQuestions } from "./question-row";
 import { partitionLeaderTasks } from "./leader-tasks-model";
@@ -79,13 +84,14 @@ export function panelWaitingCount(
     options.captain === true || !options.pendingEnabled
       ? 0
       : sourceQuestions(host, id).length;
-  return asks + waitingProposals(host, id).length;
+  return asks + waitingProposals(host, id, options.captain).length;
 }
 
 /** Captain's proposals that wait for the user in a conversation, oldest first. */
 export function waitingProposals(
   host: ReturnType<typeof useHost>,
   id: string,
+  captain = false,
 ): CaptainOperationView[] {
   return host
     .list<CaptainOperationView>("captain", "operations")
@@ -93,7 +99,7 @@ export function waitingProposals(
       (op) =>
         op.status === "pending" &&
         op.requiresApproval &&
-        op.payload.originConversationId === id,
+        (captain || op.payload.originConversationId === id),
     )
     .sort((a, b) => a.createdAt - b.createdAt);
 }
@@ -143,7 +149,6 @@ export function ConversationPanel(props: {
   onInvite: () => void;
   onRemove: (agentId: string) => void;
   onNeedConversation?: ((id: string) => void) | undefined;
-  onNeedChannels?: (() => void) | undefined;
   onTask: (id: string) => void;
   onOpenOverview?: (() => void) | undefined;
   onRelatedTask: (id: string) => void;
@@ -158,9 +163,13 @@ export function ConversationPanel(props: {
   const features = useFeatures();
   const byItem = (): boolean =>
     Boolean(props.global) && host.can("inbox.review");
-  const items = useNeedsYou(byItem);
-  const hasNeeds = (): boolean =>
-    items().actions.length + items().reports.length > 0;
+  const inbox = useLeaderInbox();
+  const items = computed(() =>
+    byItem()
+      ? (inbox?.items() ?? needsYou(host, Date.now()))
+      : { actions: [], results: [] },
+  );
+  const hasNeeds = (): boolean => hasLeaderNeeds(items());
   // Once empty, stay on Tasks even if new work arrives while the user is reading it.
   effect(() => {
     if (
@@ -287,7 +296,7 @@ export function ConversationPanel(props: {
       (a, b) => a.createdAt - b.createdAt,
     );
   const proposals = (): CaptainOperationView[] =>
-    waitingProposals(host, props.id);
+    waitingProposals(host, props.id, props.captain);
   /** The questions drawn here: where the host has them, in a group (Captain's are its
    * proposals). */
   const asks = (): InteractionView[] => {
@@ -435,7 +444,6 @@ export function ConversationPanel(props: {
                   layout={props.layout}
                   onTask={props.onTask}
                   onConversation={props.onNeedConversation}
-                  onChannels={props.onNeedChannels}
                   onOpenArtifact={props.onOpenArtifact}
                 />
               </SmoothScroll>

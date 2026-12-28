@@ -1,5 +1,4 @@
 import {
-  Button,
   Popover,
   screenInsets,
   StatusDot,
@@ -136,40 +135,15 @@ function IslandGroupLines(props: {
   );
 }
 
-/** The card under the capsule: the groups, then the page each kind of thing lives on. */
 function IslandCard(props: {
   view: IslandView;
   onRow: (row: IslandRow) => void;
-  onOpenInbox: () => void;
 }): JSX.Element {
-  const c = colors();
-  const tasks = (): boolean =>
-    props.view.groups.some((group) => group.phase === "tasks");
   return (
     <View testID="island-card" desktop={{ windowDrag: false }}>
       <Each of={props.view.groups} key={(group) => group.phase}>
         {(group) => <IslandGroupLines group={group} onRow={props.onRow} />}
       </Each>
-      <If when={tasks()}>
-        <View
-          style={{
-            ...row,
-            gap: space[8],
-            marginTop: space[4],
-            paddingHorizontal: space[8],
-            paddingVertical: space[4],
-            borderTopWidth: border.hair,
-            borderColor: c().border,
-          }}
-        >
-          <Button
-            label={uiText("islandOpenInbox")}
-            tone="ghost"
-            labelTone="muted"
-            onPress={props.onOpenInbox}
-          />
-        </View>
-      </If>
     </View>
   );
 }
@@ -186,7 +160,6 @@ export function Island(props: {
   inbox: () => readonly InboxItemView[];
   onOpenConversation: (id: string) => void;
   onOpenTask: (id: string) => void;
-  onOpenInbox: () => void;
 }): JSX.Element {
   const c = colors();
   const insets = screenInsets();
@@ -353,14 +326,7 @@ export function Island(props: {
                 </View>
               }
             >
-              <IslandCard
-                view={said()}
-                onRow={openRow}
-                onOpenInbox={() => {
-                  open.set(false);
-                  props.onOpenInbox();
-                }}
-              />
+              <IslandCard view={said()} onRow={openRow} />
             </Popover>
           )}
         </If>

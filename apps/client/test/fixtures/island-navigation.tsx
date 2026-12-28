@@ -1,3 +1,4 @@
+import { scriptedCall } from "./scripted-call";
 import { type Layout, Fonts, Palette, SafeArea } from "../../src/ui";
 import { expectPresent } from "../../../../test/expect-present";
 import type {
@@ -16,8 +17,6 @@ import { Workspace } from "../../src/app/workspace";
 import { chatTabs, taskTabs } from "../../src/pages/chat/center-tabs-state";
 import { resumeComposerOutbox } from "../../src/pages/chat/composer-draft";
 import { Host, createHost } from "../../src/services/host";
-import { inboxTrail } from "../../src/services/inbox-trail";
-import { inboxSectionFolded } from "../../src/services/inbox/view";
 
 // Real Workspace fixture with unread tasks, unread group chat, unread task temp session,
 // projects, schedules, and optional pre-opened center tabs so Island navigation can be
@@ -241,6 +240,7 @@ void Promise.all([
       status: "open",
       ops: [
         "projects.add",
+        "inbox.markRead",
         "tasks.create",
         "schedules.list",
         "conversations.send",
@@ -340,7 +340,11 @@ void Promise.all([
       },
     }));
 
-    host.call = async <T,>(_target: string, action: string) => {
+    host.call = scriptedCall(async (_target, action, args) => {
+      if (_target === "inbox" && action === "markRead") {
+        await Storage.setItem("readNotifications", JSON.stringify(args));
+        return undefined;
+      }
       if (_target === "taskWorkspace" && action === "status") {
         return {
           isGit: true,
@@ -350,10 +354,10 @@ void Promise.all([
           plus: 0,
           minus: 0,
           truncated: false,
-        } as T;
+        };
       }
       if (_target === "taskWorkspace" && action === "tree") {
-        return { files: [], truncated: false } as T;
+        return { files: [], truncated: false };
       }
       if (_target === "taskWorkspace" && action === "read") {
         return {
@@ -362,10 +366,10 @@ void Promise.all([
           truncated: false,
           size: 26,
           mtimeMs: start,
-        } as T;
+        };
       }
-      return undefined as T;
-    };
+      return undefined;
+    });
 
     if (seedTaskTabs === "true") {
       // Seed an active temp session tab on task-321 and an active file tab on task-322.
@@ -392,8 +396,6 @@ void Promise.all([
     }
 
     resumeComposerOutbox(host);
-    inboxSectionFolded.set(false);
-    inboxTrail.set(null);
 
     const layout = (): Layout =>
       windowSize().width < 600

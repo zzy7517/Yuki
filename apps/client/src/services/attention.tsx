@@ -94,7 +94,7 @@ export function Attention(props: {
         if (!item) {
           return;
         }
-        openInboxRow(item, [item], props.onOpenTask, props.onOpenConversation);
+        openInboxRow(item, props.onOpenTask, props.onOpenConversation);
       }),
     );
   } catch {

@@ -3,99 +3,46 @@ import { taskRoute } from "../src/app/task-navigation";
 
 const start: Parameters<typeof taskRoute>[0] = {
   stack: [],
-  trail: ["a", "b"],
-  page: "pending",
-  layout: "tablet",
-  collapsed: false,
+  page: "chat",
   tasksAvailable: true,
 };
 
-test("tablet transcript links replace the inbox, inbox and palette rows stay beside it", () => {
-  expect(taskRoute(start, { type: "transcript", id: "c" })).toEqual({
-    stack: ["c"],
-    trail: null,
-    show: "tasks",
+test("transcript links go to Tasks, Back pops related tasks without navigating to a retired page", () => {
+  const first = taskRoute(start, { type: "transcript", id: "a" });
+  expect(first).toEqual({ stack: ["a"], show: "tasks" });
+  const nested = taskRoute(
+    { ...start, ...first },
+    { type: "related", id: "b" },
+  );
+  expect(nested.stack).toEqual(["a", "b"]);
+  expect(
+    taskRoute({ ...start, ...nested }, { type: "current", id: "c" }),
+  ).toEqual({ stack: ["c"], show: "tasks" });
+  const previous = taskRoute({ ...start, ...nested }, { type: "back" });
+  expect(previous).toEqual({ stack: ["a"] });
+  expect(taskRoute({ ...start, ...previous }, { type: "back" })).toEqual({
+    stack: [],
   });
-  expect(taskRoute(start, { type: "inbox", id: "a" }).show).toBe("pending");
-  expect(taskRoute(start, { type: "current", id: "a" }).show).toBe(undefined);
-  for (const layout of ["desktop", "phone"] as const) {
+  expect(taskRoute({ ...start, ...nested }, { type: "clear" })).toEqual({
+    stack: [],
+  });
+});
+
+test("a task opens in an existing workspace or on Tasks", () => {
+  for (const page of ["chat", "schedules", "artifacts", "more"] as const) {
     expect(
-      taskRoute({ ...start, layout }, { type: "current", id: "a" }).show,
+      taskRoute({ ...start, page }, { type: "current", id: "a" }).show,
     ).toBe("tasks");
   }
-});
-
-test("Back pops related tasks before checking where the inbox is visible after resize", () => {
-  const opened = taskRoute(
-    { ...start, layout: "phone" },
-    { type: "inbox", id: "a" },
-  );
-  const tasks = { ...start, ...opened, page: "tasks" } as const;
-  const related = taskRoute(tasks, { type: "related", id: "b" });
-  expect(related.stack).toEqual(["a", "b"]);
-  const previous = taskRoute({ ...tasks, ...related }, { type: "back" });
-  expect(previous).toEqual({ stack: ["a"], trail: ["a", "b"] });
-  const desktop = { ...tasks, ...previous, layout: "desktop" } as const;
-  expect(taskRoute(desktop, { type: "back" }).show).toBe(undefined);
-  expect(taskRoute({ ...desktop, collapsed: true }, { type: "back" })).toEqual({
-    stack: [],
-    trail: null,
-    show: "pending",
-  });
-});
-
-test("leaving the inbox trail and replacing the task discard distinct history", () => {
-  const tasks = { ...start, stack: ["a"], page: "tasks" } as const;
-  const outside = taskRoute(tasks, { type: "related", id: "c" });
-  expect(outside).toEqual({ stack: ["a", "c"], trail: null });
-  const previous = taskRoute({ ...tasks, ...outside }, { type: "back" });
-  expect(taskRoute({ ...tasks, ...previous }, { type: "back" }).show).toBe(
+  const project = { ...start, page: "projects" } as const;
+  const current = { type: "current", id: "a" } as const;
+  expect(
+    taskRoute({ ...project, projectDetailOpen: false }, current).show,
+  ).toBe("tasks");
+  expect(taskRoute({ ...project, projectDetailOpen: true }, current).show).toBe(
     undefined,
   );
-  expect(
-    taskRoute({ ...tasks, ...outside }, { type: "current", id: "b" }).stack,
-  ).toEqual(["b"]);
-  expect(taskRoute(tasks, { type: "clear" })).toEqual({
-    stack: [],
-    trail: null,
-  });
-});
-
-test("opening a current task from non-task pages, closed project lists, or open settings switches to tasks", () => {
-  for (const page of ["chat", "schedules", "artifacts", "more"] as const) {
-    for (const layout of ["desktop", "tablet", "phone"] as const) {
-      expect(
-        taskRoute({ ...start, page, layout }, { type: "current", id: "a" })
-          .show,
-      ).toBe("tasks");
-    }
-  }
-  expect(
-    taskRoute(
-      {
-        ...start,
-        page: "projects",
-        layout: "desktop",
-        projectDetailOpen: false,
-      },
-      { type: "current", id: "a" },
-    ).show,
-  ).toBe("tasks");
-  expect(
-    taskRoute(
-      {
-        ...start,
-        page: "projects",
-        layout: "desktop",
-        projectDetailOpen: true,
-      },
-      { type: "current", id: "a" },
-    ).show,
-  ).toBe(undefined);
-  expect(
-    taskRoute(
-      { ...start, page: "pending", layout: "tablet", settingsOpen: true },
-      { type: "current", id: "a" },
-    ).show,
-  ).toBe("tasks");
+  expect(taskRoute({ ...project, settingsOpen: true }, current).show).toBe(
+    "tasks",
+  );
 });

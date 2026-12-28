@@ -1,4 +1,4 @@
-import { type Point, signal, View, type JSX } from "nsh";
+import { View, type JSX } from "nsh";
 import { PaneHandle } from "../components";
 import { ChatList } from "./chat-list";
 import { uiText } from "../i18n";
@@ -7,16 +7,11 @@ import { chromeBackdrop, chromeSurface } from "../ui/desktop-frame";
 import { useSidebarLayout, type DesktopSidebarProps } from "./sidebar-layout";
 import { SidebarHeader } from "./sidebar-header";
 import { SidebarDestinations } from "./sidebar-destinations";
-import { InboxReadMenu, useNavigationCounts } from "./navigation-inbox";
 
 export function DesktopSidebar(props: DesktopSidebarProps): JSX.Element {
   const c = colors();
   const layout = useSidebarLayout(props);
   const { sidebarWidth, attachSidebar, holdsFocus } = layout;
-  const counts = useNavigationCounts();
-  const selectedChat = (): string => counts.selectedChat(props);
-  const locate = signal<{ id: string } | undefined>();
-  const inboxMenu = signal<Point | undefined>();
   return (
     <View
       testID="desktop-sidebar"
@@ -43,36 +38,17 @@ export function DesktopSidebar(props: DesktopSidebarProps): JSX.Element {
       <SidebarHeader
         sidebar={props}
         layout={layout}
-        selectedChat={selectedChat()}
+        selectedChat={props.selected}
       />
-      <SidebarDestinations
-        sidebar={props}
-        layout={layout}
-        onLocate={(id) => {
-          locate.set({ id });
-        }}
-        onReadMenu={(at) => {
-          inboxMenu.set(at);
-        }}
-      />
-      {/* The chat list takes what is left, and never less than `chatListLeast` while expanded:
-          the box is the column's item, so that floor is its, not the list's own. */}
-      <View
-        style={{
-          flexGrow: 1,
-          flexShrink: props.collapsed ? 1 : 0,
-          flexBasis: props.collapsed ? 0 : layout.chatListLeast(),
-          minHeight: 0,
-        }}
-      >
+      <SidebarDestinations sidebar={props} layout={layout} />
+      <View style={{ flex: 1, minHeight: 0 }}>
         <ChatList
           layout="desktop"
           inSidebar
           width={sidebarWidth()}
           collapsed={props.collapsed}
-          selected={selectedChat()}
+          selected={props.selected}
           selectedTask={props.page === "tasks" ? props.taskId : undefined}
-          locate={locate()}
           onConversation={props.onConversation}
           onOpenContact={props.onOpenContact}
           onGlobalLeader={props.onGlobalLeader}
@@ -86,16 +62,6 @@ export function DesktopSidebar(props: DesktopSidebarProps): JSX.Element {
       </View>
       <If when={!props.collapsed}>
         <PaneHandle pane="sidebar" />
-      </If>
-      <If when={inboxMenu()}>
-        {(at) => (
-          <InboxReadMenu
-            at={at()}
-            onClose={() => {
-              inboxMenu.set(undefined);
-            }}
-          />
-        )}
       </If>
     </View>
   );

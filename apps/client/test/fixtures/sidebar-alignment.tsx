@@ -1,3 +1,4 @@
+import { createTaskLinks } from "../../src/app/task-links";
 import { row } from "../../src/ui";
 import type {
   AgentView,
@@ -7,7 +8,7 @@ import type {
   ProjectView,
 } from "@yuki/client-contracts";
 import type { Page } from "../../src/navigation/routes";
-import { mount, signal, View } from "nsh";
+import { mount, signal, UrlScheme, View } from "nsh";
 
 import { DesktopSidebar } from "../../src/navigation/sidebar";
 import { createHost, Host } from "../../src/services/host";
@@ -163,13 +164,20 @@ function Fixture() {
     revisions: {},
     version: 0,
   });
+  const single = UrlScheme.url()?.endsWith("single-leader") === true;
   host.state.update((state) => ({
     ...state,
     status: "open",
+    ops: single
+      ? ["conversations.openProjectChat", "artifacts.list", "schedules.list"]
+      : state.ops,
     targets: {
       ...state.targets,
       agents: list(agents),
-      projects: list(projects),
+      projects: {
+        ...list(projects),
+        sections: { list: projects, singleLeader: single },
+      },
       conversations: list(conversations),
       tasks: list(tasks),
       captain: {
@@ -202,7 +210,7 @@ function Fixture() {
             collapsed.set(!collapsed());
           }}
           taskId=""
-          onOpenInboxTask={() => {}}
+          taskLinks={single ? createTaskLinks(host, () => {}) : undefined}
         />
         <View style={{ flex: 1 }} />
       </View>

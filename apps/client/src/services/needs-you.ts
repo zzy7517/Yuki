@@ -1,13 +1,13 @@
+import { context, type Signal } from "nsh";
 import {
   draftStatus,
   type BoardTaskView,
-  type ChannelView,
+  type GlobalLeaderView,
   type InboxReview,
   type InteractionView,
-  type PairRequest,
 } from "@yuki/client-contracts";
-import type { useHost } from "../../services/host";
-import { isOpenInboxRow } from "../../services/inbox/order";
+import type { useHost } from "./host";
+import { isOpenInboxRow } from "./inbox/order";
 
 interface Source {
   id: string;
@@ -22,7 +22,14 @@ export type Need = Source &
   (
     | { kind: "decision"; question: InteractionView }
     | ({ kind: "review" } & InboxReview)
-    | { kind: "report"; body: string }
+    | {
+        kind: "draftSource";
+        title: string;
+        body: string;
+        conversationId: string;
+        messageId: string;
+      }
+    | { kind: "schedule"; body: string; failed: boolean }
     | {
         kind: "draft";
         title: string;
@@ -32,17 +39,11 @@ export type Need = Source &
         conversationId: string;
         messageId: string;
       }
-    | {
-        kind: "permission";
-        request: PairRequest;
-        agent: string;
-      }
   );
 
 export interface Needs {
   actions: Need[];
-  reports: Need[];
-  expiresAt: number;
+  results: Extract<Need, { kind: "schedule" }>[];
 }
 
 function latest(a: Need, b: Need): number {
@@ -86,8 +87,7 @@ export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
       .join(" · "),
   });
   const actions: Need[] = [];
-  const reports: Need[] = [];
-  let expiresAt = Infinity;
+  const results: Needs["results"] = [];
   for (const q of host.pending()) {
     const task =
       q.taskId !== undefined && q.taskId !== ""
@@ -151,34 +151,20 @@ export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
       continue;
     }
     const { id, at, conversationId, messageId, draft } = item;
-    if (
-      item.unread &&
-      item.report === true &&
-      item.taskId !== null &&
-      item.taskId !== "" &&
-      host.can("inbox.markRead")
-    ) {
-      const task = tasks.get(item.taskId);
-      if (task) {
-        reports.push({
-          kind: "report",
-          id,
-          at,
-          body: item.detail,
-          ...source(task),
-          ...(conversationId !== null &&
-          conversationId !== "" &&
-          chats.has(conversationId) &&
-          messageId !== null &&
-          messageId !== ""
-            ? { conversationId, messageId }
-            : {}),
-        });
-      }
+    if (item.kind === "schedule" && item.unread && host.can("inbox.markRead")) {
+      results.push({
+        kind: "schedule",
+        id,
+        at,
+        origin: item.title,
+        body: item.detail,
+        failed: item.status === "failed",
+        ...(conversationId !== null ? { conversationId } : {}),
+        ...(messageId !== null ? { messageId } : {}),
+      });
     }
     if (
       item.kind !== "draft" ||
-      !draft ||
       conversationId === null ||
       conversationId === "" ||
       messageId === null ||
@@ -186,6 +172,24 @@ export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
       !host.can("tasks.confirmDraft") ||
       !host.can("tasks.discardDraft")
     ) {
+      continue;
+    }
+    // Archived chats are omitted from conversations.list. The host can still
+    // identify a pending draft without supplying enough data to approve it here.
+    if (!draft) {
+      actions.push({
+        kind: "draftSource",
+        id,
+        at,
+        title: item.title,
+        body: item.detail,
+        origin: host.agent(item.actorAgentId)?.name ?? "",
+        conversationId,
+        messageId,
+        ...(item.draftTaskId !== undefined && item.draftTaskId !== ""
+          ? { taskId: item.draftTaskId }
+          : {}),
+      });
       continue;
     }
     const parent =
@@ -230,37 +234,29 @@ export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
       ...(owner ? { taskId: owner.id } : {}),
     });
   }
-  if (host.can("channels.confirmPair") && host.can("channels.rejectPair")) {
-    for (const channel of host.list<ChannelView>("channels")) {
-      const pair = channel.pairing;
-      const agent = host.agent(channel.agentId);
-      if (
-        !agent ||
-        !channel.enabled ||
-        channel.status !== "connected" ||
-        pair?.senderId === undefined ||
-        pair.senderId === "" ||
-        pair.expiresAt <= now ||
-        channel.allowedSenders.includes(pair.senderId)
-      ) {
-        continue;
-      }
-      expiresAt = Math.min(expiresAt, pair.expiresAt);
-      actions.push({
-        kind: "permission",
-        id: JSON.stringify([channel.id, pair.code, pair.senderId]),
-        at: pair.expiresAt,
-        origin: `${channel.platform} · ${channel.name}`,
-        request: {
-          channelId: channel.id,
-          code: pair.code,
-          senderId: pair.senderId,
-        },
-        agent: agent.name,
-      });
-    }
-  }
   actions.sort(latest);
-  reports.sort(latest);
-  return { actions, reports, expiresAt };
+  results.sort(latest);
+  return { actions, results };
 }
+
+export function hasNeeds(items: Needs): boolean {
+  return items.actions.length + items.results.length > 0;
+}
+
+/** Only offer the Leader panel when the host provides a configured home and review support. */
+export function hasLeaderInbox(host: ReturnType<typeof useHost>): boolean {
+  return (
+    host.can("conversations.ensureGlobalLeader") &&
+    host.can("inbox.review") &&
+    Boolean(
+      host.section<GlobalLeaderView | null>("conversations", "globalLeader")
+        ?.conversationId,
+    )
+  );
+}
+
+export const LeaderInbox = context<{
+  items: () => Needs;
+  requested: Signal<boolean>;
+  open: () => void;
+} | null>(null);

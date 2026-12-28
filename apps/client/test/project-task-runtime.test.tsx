@@ -139,14 +139,14 @@ test("the folded rail tracks execution, reassignment and an empty list without p
   expect(app.shows("id:opened-task >> text:task-codex")).toBe(true);
   await app.press("label:Stop work");
   await app.waitUntil(() => !app.shows(worker("mira")));
-  // Expand, projects, inbox, free chats and Leader are the only buttons (Settings moved to SubscriptionBar).
-  expect(app.count(`${side}role:button`)).toBe(5);
+  // Expand, projects, free chats and Leader are the only buttons (Settings moved to SubscriptionBar).
+  expect(app.count(`${side}role:button`)).toBe(4);
   await app.press("label:Start work");
   await app.waitFor(logo("rex", "cursor"));
   await app.press(worker("rex"));
   expect(app.shows("id:opened-task >> text:chat-mirror")).toBe(true);
   await app.press("label:Stop work");
-  expect(app.count(`${side}role:button`)).toBe(5);
+  expect(app.count(`${side}role:button`)).toBe(4);
 });
 
 test("same-name projects share one chooser per agent and distinct agents keep identical marks", async () => {
@@ -213,8 +213,8 @@ test("keyboard opens a running task from the rail without creating a chat", asyn
   const app = await sidebar();
   await app.press("label:Collapse sidebar");
   await app.waitFor("label:Expand sidebar");
-  // Focus returns to Expand. Tab past Projects, Inbox, Free chats and Leader.
-  for (let step = 0; step < 5; step++) {
+  // Focus returns to Expand. Tab past Projects, Free chats and Leader.
+  for (let step = 0; step < 4; step++) {
     await app.keyboard.press("tab");
   }
   await app.keyboard.press("enter");
@@ -226,7 +226,7 @@ test("the work chooser opens and selects a task by keyboard", async () => {
   await app.press("label:Start work");
   await app.press("label:Collapse sidebar");
   await app.waitFor("label:Expand sidebar");
-  for (let step = 0; step < 5; step++) {
+  for (let step = 0; step < 4; step++) {
     await app.keyboard.press("tab");
   }
   await app.keyboard.press("enter");

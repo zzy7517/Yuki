@@ -6,8 +6,8 @@ export const schedulesMessages = {
   schedulesSave: ["Save", "保存"],
   schedulesEmptyTitle: ["No schedules yet", "还没有定时任务"],
   schedulesEmptyHint: [
-    "Run a prompt on a cron schedule in its own session and get results in your inbox.",
-    "按 Cron 定时在独立会话中执行提示词，结果会进入收件箱。",
+    "Run a prompt on a cron schedule in its own session. Find past results in Run history.",
+    "按 Cron 定时在独立会话中执行提示词，可在运行记录中查看结果。",
   ],
   schedulesBucketRunnable: ["Active", "运行中"],
   schedulesBucketEnded: ["Ended", "已结束"],
