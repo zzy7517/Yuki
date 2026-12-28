@@ -61,6 +61,8 @@
 
 [输入框上方](../../apps/client/src/pages/chat/composer-git-bar.tsx)跟随选中的目录。点击分支复制完整名称，点击增删数打开「更改」并清除旧筛选，点击 PR 编号打开「检查」。不支持检查页的旧主机仍可打开外部链接。普通聊天只提供查看入口。
 
+在任务里，点「创建 PR」旁的「审阅改动」（窄屏显示「审阅」），就能在当前工作区逐个文件核对改动。这个入口需要当前目录有改动，主机支持读取状态和差异，并声明了独立代码审查动作。没有推送权限也能审阅。默认先看未提交改动，工作区干净时直接看已提交改动。两者都有时，导览列出另一组的文件数，点它才会审查另一组。
+
 [改动统计](../../packages/reposcan/src/workspace-status.ts)从比较基线与当前分支的共同祖先算到磁盘，包括未忽略的新文件。同一处改动先提交再撤销会相互抵消。没有可靠比较时标明只统计工作区。纯二进制改动、空文件或计数截断时显示文件数。新字段 `summary` 可缺省，旧主机继续使用工作区行数。见[临时仓库测试](../../packages/reposcan/test/workspace-summary.test.ts)。
 
 在有执行者的任务工作树里，主机通过 `taskWorkspace.delivery` 返回当前可用动作。客户端还要看到 `taskWorkspace.requestDelivery` 才会显示操作按钮。没有 PR 时可创建普通或草稿 PR，也可以只推送。工作树有改动时，先在确认框核对范围或打开改动列表。已有 PR 时先处理未发布的改动。草稿不会自动转为可评审，已关闭或合入的 PR 不再接受交付。
@@ -128,7 +130,15 @@
 
 ## 独立二视角代码审查与收尾动作
 
-启用内置宿主插件 `yuki.code-review`（[code-review/index.ts](../../apps/host/src/plugins/code-review/index.ts)）后，任务「审核中」横幅（[task-chat-layout.tsx](../../apps/client/src/pages/tasks/task-chat-layout.tsx)）、「查看全部」顶栏（[center-changes-tab.tsx](../../apps/client/src/pages/chat/center-changes-tab.tsx)）、单文件 Diff 工具栏（[workspace-diff.tsx](../../apps/client/src/pages/chat/workspace-diff.tsx)）、`Cmd/Ctrl+K` 与 `/review` 均可触发独立只读审查（自动读取工作区 `AGENTS.md` / `docs/code-standards.md` / `LESSONS.md`，优先选用异构模型并在独立 `conversationId: null` 只读会话中运行，不污染主 Worker 上下文）。审查结果按 `(taskId, directoryId, baseRef, headSha)` 持久化在独立 SQLite，并在单文件 Diff 行间渲染可勾选/可忽略的建议卡（[review-finding-card.tsx](../../apps/client/src/plugins/review-finding-card.tsx)）；勾选后通过 [code-review.ts](../../apps/client/src/plugins/code-review.ts) 复检工作区 HEAD 与逐文件实时 Diff Hunk，并复用 `conversations.send` 投递给当前 Worker。「查看全部」顶栏另提供折叠式「收尾动作」（Finishing Touches：修复已勾选审查建议 / 补充单元测试 / 同步基准并解冲突 / 按项目规范精简），全部以受控消息交由 Worker 执行，绝不私自改盘或自动合并。停用插件或连接旧主机时自动退回原有差异与瀑布流体验。
+「审阅改动」复用「查看全部」的[变更总览标签页](../../apps/client/src/pages/chat/center-changes-tab.tsx)。只点「查看全部」可以直接读差异，点顶栏的「代码审查」也会进入同一份[原位导览](../../apps/client/src/pages/chat/workspace-review-guide.tsx)。等待审查或审查失败时仍可读代码。打开导览不会创建 PR、修改代码或发送消息。
+
+主机在[同一次只读审查](../../apps/host/src/plugins/code-review/analyzer.ts)里生成摘要、阅读顺序、各文件的核对提示和建议。[读取导览](../../apps/host/src/plugins/code-review/guide.ts)时只接受本次差异里的路径，每份文件只出现一次。没有提示的文件保留在列表中。旧报告和静态分析结果可以直接按文件顺序读。审查不完整时会提示覆盖范围。切到「文件」即可按原顺序浏览和筛选。
+
+点「标为已读并继续」跳到下一份未读文件，也能撤销已读。切回任务后点「继续审阅」会回到同一标签页。进度按目录和比较范围分别保存在打开的标签页里。后台刷新只重新核对差异。文件内容或比较基准变化后，导览撤下旧提示和进度，用户可以手动重试。
+
+启用内置宿主插件 `yuki.code-review`（[code-review/index.ts](../../apps/host/src/plugins/code-review/index.ts)）后，任务「审核中」横幅（[task-chat-layout.tsx](../../apps/client/src/pages/tasks/task-chat-layout.tsx)）、「查看全部」顶栏（[center-changes-tab.tsx](../../apps/client/src/pages/chat/center-changes-tab.tsx)）、单文件 Diff 工具栏（[workspace-diff.tsx](../../apps/client/src/pages/chat/workspace-diff.tsx)）、`Cmd/Ctrl+K` 与 `/review` 均可触发独立只读审查（自动读取工作区 `AGENTS.md` / `docs/code-standards.md` / `LESSONS.md`，优先选用异构模型并在独立 `conversationId: null` 只读会话中运行，不污染主 Worker 上下文）。审查结果按 `(taskId, directoryId, baseRef, headSha)` 保存在独立的 SQLite 数据库中。
+
+在变更总览和单文件 Diff 中，[建议卡](../../apps/client/src/plugins/review-finding-card.tsx)紧跟对应的代码行。勾选只记录本地选择。用户明确选择修复时，客户端[复检工作区 HEAD 和每个文件的实时差异](../../apps/client/src/plugins/code-review.ts)，再通过 `conversations.send` 发给当前执行者。「查看全部」顶栏的「收尾动作」可以修复已勾选的建议、补充单元测试、同步基准并解冲突，或按项目规范精简。这些动作都由执行者处理，客户端不会自动修改或合并代码。停用插件或连接旧主机时自动退回原有差异与瀑布流体验。
 
 [审查](../../apps/host/src/plugins/diff-reports.ts)按实际差异区分工作区版本。改动行数相同也会刷新报告。工作区包含二进制或截断的差异时不复用旧报告。已提交的差异按合并基点和 HEAD 区分。单文件复审只替换该文件的结论。单文件报告、截断的审查和覆盖范围不明的旧报告都不能用于全量缓存。见[复盘 069](../../postmortem/069-incomplete-review-cache.md)。
 

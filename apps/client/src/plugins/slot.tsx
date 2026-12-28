@@ -64,6 +64,9 @@ export function PluginActionSlot(props: {
   tone?: "plain" | "ghost";
   /** Optional allowlist of action IDs to show in this slot instance. */
   onlyActionIds?: readonly string[];
+  excludeActionId?: string | undefined;
+  /** A containing view can handle an action inline instead of opening a report. */
+  handleAction?: (action: PluginActionView) => boolean;
   /** Optional slot-specific label override for rendered actions. */
   labelFor?: (action: PluginActionView) => string | undefined;
   /** Custom handler; when omitted, opens the shared read-only `PluginReportModal`. */
@@ -78,12 +81,13 @@ export function PluginActionSlot(props: {
     pluginActionsOf(host).filter(
       (action) =>
         action.slots.includes(props.slot) &&
+        action.id !== props.excludeActionId &&
         (props.onlyActionIds === undefined ||
           props.onlyActionIds.includes(action.id)),
     );
 
   async function trigger(action: PluginActionView): Promise<void> {
-    if (runningId() !== null) {
+    if (runningId() !== null || props.handleAction?.(action) === true) {
       return;
     }
     runningId.set(action.id);

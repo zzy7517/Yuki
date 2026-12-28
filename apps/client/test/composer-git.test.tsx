@@ -1,4 +1,5 @@
 import { type App, expect, open } from "nsh/test";
+import { expectPresent } from "../../../test/expect-present";
 import { manualClock, test } from "./async-test";
 
 const openAt = async (scenario: string, width = 1440) =>
@@ -20,6 +21,195 @@ const menu = "id:composer-git-bar >> label:PR actions";
 const changes = "id:composer-git-changes";
 const pr = "id:composer-pr-badge";
 const links = "id:composer-pr-links";
+const review = "id:composer-git-review";
+
+test("task review opens the changes tab beside Create PR and runs a single read-only review", async () => {
+  const app = await openAt("git-review");
+  await app.waitFor(primary);
+  expect(app.shows("id:composer-git-bar >> label:Review changes")).toBe(true);
+  expect(requests(app)).not.toContain("plugins.invokeAction");
+  await app.press(review);
+  await app.waitFor("id:center-changes-view");
+  await app.waitFor("text:Check login input before creating a session.");
+  expect(requests(app).split("plugins.invokeAction").length).toBe(2);
+  expect(requests(app)).toContain('"actionId":"yuki.code-review:run"');
+  expect(requests(app)).toContain('"taskId":"t2"');
+  expect(requests(app)).not.toContain("requestDelivery");
+  expect(requests(app)).not.toContain("conversations.send");
+  expect(app.shows("role:dialog")).toBe(false);
+});
+
+test("task review follows the guide, keeps every file, and resumes without running again", async () => {
+  const app = await openAt("git-review");
+  await app.waitFor(review);
+  await app.press(review);
+  await app.waitFor("text:Trace the validated user into login.");
+  const login = "id:center-changes-jump-src/login.ts";
+  const readme = "id:center-changes-jump-README.md";
+  const x = (selector: string) => expectPresent(app.layout(selector)).x;
+  expect(x(login)).toBeLessThan(x(readme));
+  await app.press("id:review-read-src/login.ts");
+  await app.waitFor("text:1/4 read");
+  await app.waitFor("text:Check the access policy.");
+  const reads = requests(app).split("taskWorkspace.diff src/login.ts").length;
+  await app.press("id:center-tab-main");
+  await app.waitFor("label:Continue review");
+  await app.press(review);
+  await app.waitFor("text:1/4 read");
+  await app.waitFor("id:review-read-src/login.ts");
+  expect(requests(app).split("taskWorkspace.diff src/login.ts").length).toBe(
+    reads,
+  );
+  await app.press("id:workspace-review-guide >> label:Files");
+  await app.waitUntil(() => x(readme) < x(login));
+  expect(app.shows("text:Trace the validated user into login.")).toBe(false);
+  await app.press("id:workspace-review-guide >> label:Guide");
+  await app.waitFor("text:1/4 read");
+  expect(requests(app).split("plugins.invokeAction").length).toBe(2);
+});
+
+test("task review places findings under the cited line and sends nothing when checking a finding", async () => {
+  const app = await openAt("git-review-findings");
+  await app.waitFor(review);
+  await app.press(review);
+  const card = "id:review-finding-card-check-user";
+  await app.waitFor(card);
+  const y = (selector: string) => expectPresent(app.layout(selector)).y;
+  expect(y(card)).toBeGreaterThan(y("id:center-changes-right-src/login.ts-1"));
+  expect(y(card)).toBeLessThan(y("id:center-changes-right-src/login.ts-2"));
+  await app.press("id:center-changes-header >> label:Unified");
+  await app.waitFor("id:center-changes-line-src/login.ts-3");
+  expect(y(card)).toBeGreaterThan(y("id:center-changes-line-src/login.ts-2"));
+  expect(y(card)).toBeLessThan(y("id:center-changes-line-src/login.ts-3"));
+  await app.press(`${card} >> label:Include in fix`);
+  expect(requests(app)).not.toContain("conversations.send");
+  expect(requests(app)).not.toContain("codeReview.setFindingStatus");
+  await app.press(`${card} >> label:Dismiss`);
+  await app.waitUntil(() => !app.shows(card));
+  expect(requests(app)).toContain("codeReview.setFindingStatus");
+  expect(requests(app)).not.toContain("conversations.send");
+});
+
+test("task review uses the exact committed comparison on a clean checkout", async () => {
+  const app = await openAt("git-review-committed");
+  await app.waitFor(review);
+  await app.press(review);
+  await app.waitFor("text:Check the committed policy.");
+  expect(requests(app)).toContain(
+    '"committed":"origin/main:aaaaaaa:bbbbbbb:ccccccc"',
+  );
+  expect(app.shows("id:center-changes-file-src/policy.ts")).toBe(true);
+  expect(app.shows("id:center-changes-file-src/login.ts")).toBe(false);
+});
+
+test("task review keeps committed and working changes independent and visible", async () => {
+  const app = await openAt("git-review-mixed");
+  await app.waitFor(review);
+  await app.press(review);
+  await app.waitFor("text:Check login input before creating a session.");
+  expect(requests(app)).not.toContain('"committed":');
+  const card = "id:review-finding-card-check-user";
+  await app.waitFor(card);
+  await app.press(`${card} >> label:Dismiss`);
+  await app.waitUntil(() => !app.shows(card));
+  await app.press("id:review-read-src/login.ts");
+  await app.press("label:Review committed changes (1)");
+  await app.waitFor("text:Check the committed policy.");
+  expect(app.shows("text:0/1 read")).toBe(true);
+  await app.press("label:Review uncommitted changes (4)");
+  await app.waitFor("text:1/4 read");
+  await app.waitFor("id:review-read-src/login.ts");
+  expect(app.shows(card)).toBe(false);
+  expect(requests(app).split("plugins.invokeAction").length).toBe(3);
+});
+
+test("task review works on a phone without PR write permission", async () => {
+  const app = await openAt("git-review-read", 390);
+  await app.waitFor(review);
+  expect(app.shows(primary)).toBe(false);
+  expect(app.shows(menu)).toBe(false);
+  expect(app.layout(review)?.clipped).toBe(false);
+  await app.press(review);
+  await app.waitFor("id:workspace-review-guide");
+  await app.waitFor("text:Trace the validated user into login.");
+  expect(requests(app)).not.toContain("requestDelivery");
+});
+
+test("task review stays hidden without a reviewer or a diff", async () => {
+  for (const scenario of ["git-create", "git-review-empty"]) {
+    const app = await openAt(scenario);
+    await app.waitFor(primary);
+    expect(app.shows(review)).toBe(false);
+    expect(requests(app)).not.toContain("plugins.invokeAction");
+  }
+});
+
+test("task review cannot start on a later edit if the requested changes disappeared", async () => {
+  const app = await openAt("git-review-cleared");
+  await app.waitFor(review);
+  await app.press(review);
+  await app.waitFor("text:No changes yet");
+  await app.press("label:Finish step");
+  await app.waitFor("id:center-changes-file-src/login.ts");
+  expect(requests(app)).not.toContain("plugins.invokeAction");
+  await app.waitFor("id:workspace-review-guide >> label:Retry");
+});
+
+test("task review invalidates notes and read progress on a same-size edit without running silently", async () => {
+  const app = await openAt("git-review-changed");
+  await app.waitFor(review);
+  await app.press(review);
+  await app.waitFor("id:review-read-src/login.ts");
+  await app.press("id:review-read-src/login.ts");
+  await app.waitFor("text:1/4 read");
+  await app.press("label:Finish step");
+  await app.waitFor("text:Changes updated. Run review again");
+  expect(app.shows("text:Trace the validated user into login.")).toBe(false);
+  expect(requests(app).split("plugins.invokeAction").length).toBe(2);
+  await app.press("id:workspace-review-guide >> label:Retry");
+  await app.waitFor("text:0/4 read");
+  expect(requests(app).split("plugins.invokeAction").length).toBe(3);
+});
+
+test("task review leaves files readable on failure, then falls back to file order for a partial report", async () => {
+  const app = await openAt("git-review-retry");
+  await app.waitFor(review);
+  await app.press(review);
+  await app.waitFor("id:workspace-review-guide >> label:Retry");
+  expect(app.shows("id:center-changes-right-src/login.ts-1")).toBe(true);
+  await app.press("id:workspace-review-guide >> label:Retry");
+  await app.waitFor("text:Partial review");
+  await app.waitFor("id:review-read-src/login.ts");
+  expect(app.shows("id:center-changes-jump-README.md")).toBe(true);
+  expect(requests(app).split("plugins.invokeAction").length).toBe(3);
+});
+
+test("task review scopes a slow reviewer to the selected directory", async () => {
+  const app = await openAt("git-review-two");
+  await app.waitFor("id:composer-git-branch >> text:web");
+  await app.press("label:Working directories");
+  await app.press("text:api");
+  await app.waitFor("id:composer-git-branch >> text:api");
+  await app.press(review);
+  await app.waitFor("text:Trace the validated user into login.");
+  expect(requests(app)).toContain('"directoryId":"api"');
+  expect(requests(app)).not.toContain('"directoryId":"web"');
+});
+
+test("task review from the existing toolbar starts only on demand and opens the same guide", async () => {
+  const app = await openAt("git-review");
+  await app.waitFor(changes);
+  await app.press(changes);
+  await app.waitFor("id:workspace-panel >> label:View all");
+  await app.press("id:workspace-panel >> label:View all");
+  const action = "id:plugin-action-yuki.code-review:run";
+  await app.waitFor(action);
+  expect(requests(app)).not.toContain("plugins.invokeAction");
+  await app.press(`${action} >> label:Code review`);
+  await app.waitFor("text:Trace the validated user into login.");
+  expect(requests(app).split("plugins.invokeAction").length).toBe(2);
+  expect(app.shows("role:dialog")).toBe(false);
+});
 
 test("composer shares the selected checkout with the dock and reopens Changes", async () => {
   const app = await openAt("git-create");

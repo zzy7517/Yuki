@@ -217,7 +217,10 @@ export function TaskChatLayout(props: {
     bindings().find((one) => one.id === chosen()) ?? bindings().at(0);
   const isBugReviewSubtask = (): boolean =>
     state.task()?.bugReviewTarget !== undefined;
-  const composerWorkspace = links.composer(() => selected()?.target);
+  const composerWorkspace = {
+    ...links.composer(() => selected()?.target),
+    center: centerController,
+  };
   const isReadOnlyAccess = (): boolean => {
     const access = state.access();
     return access.kind !== "task" || !access.writable;

@@ -1,8 +1,9 @@
-import type {
-  CodeReviewReport,
-  PluginActionContext,
-  PluginActionResult,
-  PluginActionView,
+import {
+  parseComparisonSnapshot,
+  type CodeReviewReport,
+  type PluginActionContext,
+  type PluginActionResult,
+  type PluginActionView,
 } from "@yuki/client-contracts";
 import { isRecord, isList } from "@yuki/json";
 import { signal } from "nsh";
@@ -21,6 +22,9 @@ export interface ActivePluginReport {
 }
 
 const MAX_CACHED_REPORTS = 48;
+export const CODE_REVIEW_ACTION_ID = "yuki.code-review:run";
+// The independent review alone has a 60 s budget, in addition to reading the diff.
+const REVIEW_TIMEOUT_MS = 120_000;
 
 /** Built-in plugins removed from newer releases; hidden even when advertised by an older host. */
 export const RETIRED_PLUGIN_IDS: ReadonlySet<string> = new Set([
@@ -33,8 +37,7 @@ export const RETIRED_PLUGIN_IDS: ReadonlySet<string> = new Set([
 export const activePluginReport = signal<ActivePluginReport | null>(null);
 
 /**
- * Reactive cache isolated by `(hostIdentity, taskId, directoryId)` so switching hosts
- * or multi-directory task workspaces can never leak stale findings.
+ * Keep the working and committed reports independently for each host, task and directory.
  */
 const reviewReports = signal<Record<string, CodeReviewReport>>({});
 
@@ -63,33 +66,46 @@ function withBoundedEntry<T>(
   return Object.fromEntries(entries);
 }
 
+export function matchesReviewSnapshot(
+  report: Pick<CodeReviewReport, "headSha" | "baseRef">,
+  committed: string | null,
+): boolean {
+  if (committed === null || committed === "") {
+    return report.headSha.includes("+wt:");
+  }
+  const range = parseComparisonSnapshot(committed);
+  return Boolean(
+    range &&
+      range.target === report.baseRef &&
+      (report.headSha === `${range.head}+base:${range.base}` ||
+        report.headSha === range.head),
+  );
+}
+
+/** Unscoped task banners use the latest report. Diff views pass null for working changes. */
 export function cachedReviewReport(
   host: ClientHost,
   taskId: string,
   directoryId?: string,
+  committed?: string | null,
 ): CodeReviewReport | undefined {
-  const map = reviewReports();
-  const key = scopeKey(host, taskId, directoryId);
-  if (Object.hasOwn(map, key)) {
-    return map[key];
-  }
-  if (directoryId !== undefined && directoryId !== "") {
-    return map[scopeKey(host, taskId, "")];
-  }
-  const prefix = `${hostKey(host)}\0${taskId}\0`;
-  for (const [k, value] of Object.entries(map)) {
-    if (k.startsWith(prefix)) {
-      return value;
-    }
-  }
-  return undefined;
+  const prefix =
+    directoryId !== undefined && directoryId !== ""
+      ? `${scopeKey(host, taskId, directoryId)}\0`
+      : scopeKey(host, taskId);
+  return Object.entries(reviewReports()).findLast(
+    ([key, report]) =>
+      key.startsWith(prefix) &&
+      (committed === undefined || matchesReviewSnapshot(report, committed)),
+  )?.[1];
 }
 
 export function rememberReviewReport(
   host: ClientHost,
   report: CodeReviewReport,
 ): void {
-  const key = scopeKey(host, report.taskId, report.directoryId);
+  const scope = scopeKey(host, report.taskId, report.directoryId);
+  const key = `${scope}\0${report.headSha.includes("+wt:") ? "working" : "committed"}`;
   reviewReports.update((prev) => withBoundedEntry(prev, key, report));
 }
 
@@ -165,6 +181,8 @@ export function isCodeReviewReport(value: unknown): value is CodeReviewReport {
   return (
     isRecord(value) &&
     isList(value.findings) &&
+    typeof value.headSha === "string" &&
+    typeof value.directoryId === "string" &&
     typeof value.taskId === "string"
   );
 }
@@ -174,16 +192,30 @@ export async function invokePluginAction(
   host: ClientHost,
   actionId: string,
   context: PluginActionContext = {},
-  options: { openReport?: boolean } = {},
+  options: {
+    openReport?: boolean;
+    /** Reject obsolete replies before publishing them to other views. */
+    accept?: (result: PluginActionResult) => boolean;
+  } = {},
 ): Promise<PluginActionResult | undefined> {
   if (!host.can("plugins.invokeAction")) {
     return undefined;
   }
   try {
-    const result = await host.call("plugins", "invokeAction", {
-      actionId,
-      context,
-    });
+    const result = await host.call(
+      "plugins",
+      "invokeAction",
+      {
+        actionId,
+        context,
+      },
+      actionId === CODE_REVIEW_ACTION_ID
+        ? { timeoutMs: REVIEW_TIMEOUT_MS }
+        : undefined,
+    );
+    if (options.accept && !options.accept(result)) {
+      return undefined;
+    }
     cacheResultPayload(host, result);
     if (options.openReport === true) {
       activePluginReport.set({

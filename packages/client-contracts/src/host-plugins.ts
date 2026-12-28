@@ -110,6 +110,12 @@ export interface CodeReviewFinding {
   createdAt: number;
 }
 
+/** One file in the suggested reading order of a whole-change review. */
+export interface CodeReviewStep {
+  filePath: string;
+  note: string;
+}
+
 export interface CodeReviewReport {
   id: string;
   taskId: string;
@@ -119,6 +125,9 @@ export interface CodeReviewReport {
   reviewerLabel: string;
   reviewerModel: string | null;
   summary: string;
+  guide?: CodeReviewStep[];
+  /** False for focused or clipped reviews. Older hosts do not declare coverage. */
+  complete?: boolean;
   standardsUsed: string[];
   findings: CodeReviewFinding[];
   cached: boolean;

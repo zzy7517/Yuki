@@ -6,6 +6,7 @@ import { swapInline } from "../../components/editor/view-source";
 import { showToast } from "../../components/toast";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
+import type { CenterTabsController } from "./center-tabs-state";
 import type { WorkspaceState } from "./workspace-state";
 
 export interface FileReference {
@@ -25,6 +26,8 @@ export interface ComposerWorkspace {
   target: () => WorkspaceTarget | undefined;
   panel: () => WorkspaceState | undefined;
   show: (key: string, tab: "changes" | "checks") => void;
+  /** The task composer can open the same central tab as the workspace dock. */
+  center?: Pick<CenterTabsController, "openChanges" | "tabs">;
 }
 
 /** A dock belongs to a single task or conversation, even in a second window. */
