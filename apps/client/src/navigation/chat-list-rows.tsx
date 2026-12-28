@@ -311,10 +311,9 @@ function desktopContent(
 }
 
 export function GroupRow(props: GroupRowProps): JSX.Element {
-  // Reveal on navigation (including another notification for the same chat), never on a stream update.
+  // Reveal on navigation, never on a stream update.
   let node: ViewRef | null = null;
   let revealed = false;
-  let lastJump: typeof props.locate = undefined;
   async function revealMeasured(target: ViewRef): Promise<void> {
     const box = await target.measure();
     if (box && node === target && props.selected) {
@@ -322,16 +321,14 @@ export function GroupRow(props: GroupRowProps): JSX.Element {
     }
   }
   function reveal(): void {
-    const jump = props.locate;
     if (!node || !props.selected || props.layout === "phone") {
       revealed = false;
       return;
     }
-    if (!revealed || (jump !== lastJump && jump?.id === props.group.id)) {
+    if (!revealed) {
       void revealMeasured(node);
     }
     revealed = true;
-    lastJump = jump;
   }
   effect(reveal);
   const menu = {

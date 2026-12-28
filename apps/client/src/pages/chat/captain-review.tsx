@@ -184,8 +184,11 @@ function Observation(props: {
         label: uiText("reviewTaskNumber", { number: data.taskNumber }),
       });
     }
-    if (typeof data.interactionId === "string") {
-      values.push({ label: uiText("reviewInboxChip"), open: props.onPending });
+    if (typeof data.interactionId === "string" && props.onPending) {
+      values.push({
+        label: uiText("leaderTasksGroupAttention"),
+        open: props.onPending,
+      });
     }
     return values;
   };

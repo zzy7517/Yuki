@@ -98,6 +98,7 @@ test("desktop task input preserves rapid keys and complete IME commits", async (
   };
 
   await page.goto(origin);
+  await open("Expand Website");
   const drafts = { a: "", b: "" };
   for (let i = 0; i < 10; i++) {
     const id = i % 2 ? "b" : "a";

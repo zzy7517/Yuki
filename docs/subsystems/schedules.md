@@ -2,7 +2,7 @@
 
 ## 职责与边界
 
-定时任务按 Cron 周期在指定项目目录下自动开启一条**独立会话**执行提示词，完成后将结果送入**收件箱（Inbox）**，不进入任务看板。一期仅支持定时新建独立会话，不包含唤醒已有会话的 Heartbeat。
+定时任务按 Cron 周期在指定项目目录下自动开启一条**独立会话**执行提示词，完成后由主机记录结果，供全局 Leader 的「待我处理」展示，不进入任务看板。一期仅支持定时新建独立会话，不包含唤醒已有会话的 Heartbeat。
 
 本机项目的定时任务由主机（`apps/host`）直接调度执行；SSH 远端机器上的项目定时任务同步到该机器的远端守护进程（`apps/remote`），即使本机休眠或 SSH 断连，远端仍独立按时触发，重连后把运行记录幂等同步回主机并生成独立会话与收件箱条目。
 
@@ -14,7 +14,7 @@
 - [主机装配](../../apps/host/src/product.ts)创建 [HostSchedules](../../apps/host/src/schedules/index.ts)。它管理计划变更，把[客户端操作](../../apps/host/src/schedules/wire.ts)和[智能体工具](../../apps/host/src/schedules/tools.ts)接到同一套计划接口。只有用户操作提供 `runNow`。
 - [本机调度](../../apps/host/src/schedules/local.ts)管理计时器、执行占位和会话。[SSH 同步](../../apps/host/src/schedules/remote.ts)管理连接订阅、归属绑定、快照和确认。[结果入库](../../apps/host/src/schedules/results.ts)统一生成运行历史、独立会话和收件箱条目。
 - [远端守护进程](../../apps/remote/src/daemon/daemon.ts)通过[调度 RPC](../../apps/remote/src/daemon/schedule-rpc.ts)处理[协议](../../packages/remote-protocol/src/index.ts)请求。[远端调度](../../apps/remote/src/daemon/schedules.ts)中，`ScheduleStore` 管理计划归属、快照写入、运行占位和待确认回执，`createRemoteSchedules` 管理执行与停止。
-- 客户端界面：`apps/client/src/pages/schedules/schedules.tsx`、`apps/client/src/pages/schedules/schedule-form.tsx`，由 `useFeatures().schedules` 按 `hello.ops` 门控；智能体创建的定时任务以中性来源徽标展示创建者；点击收件箱或运行记录中的条目直接打开对应独立会话。
+- 客户端界面：`apps/client/src/pages/schedules/schedules.tsx`、`apps/client/src/pages/schedules/schedule-form.tsx`，由 `useFeatures().schedules` 按 `hello.ops` 门控；智能体创建的定时任务以中性来源徽标展示创建者；点击「待我处理」或运行记录中有关联会话的条目直接打开对应独立会话。
 
 ## 主要运行路径
 
@@ -44,7 +44,7 @@ SSH 连接建立后，主机先绑定归属、拉取并确认已完成的回执�
 
 远端占位保存 `RemoteScheduleRun.definition`，包括执行时的提示词、归档设置、项目、目录、执行者及调度参数。主机按执行时的归属生成独立会话，按当前计划判断是否完成。无法核实原目录时保留运行记录。旧守护进程没有快照，无法确认原文时标注不可用。
 
-本机与远端结果都写入 `ownContext: true`、`taskId: null` 的会话，按 `archiveOnFinish` 归档会话，向收件箱写入未读的 `schedule` 条目。
+本机与远端结果都写入 `ownContext: true`、`taskId: null` 的会话，按 `archiveOnFinish` 归档会话，向收件箱写入未读的 `schedule` 条目。[Leader 右栏](../task-reports.md#全局-leader-右栏的待我处理)显示未归档且未延后的未读结果，成功和失败都可查阅。查看运行会话后结果移出右栏，历史保留在运行记录中。见[右栏测试](../../apps/client/test/leader-tasks-rail.test.tsx)。
 
 ## 有远端计划的归档、暂停和删除
 

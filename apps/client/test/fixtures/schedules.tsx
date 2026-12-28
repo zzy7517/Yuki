@@ -24,8 +24,6 @@ import { Workspace } from "../../src/app/workspace";
 
 import { NotificationHost } from "../../src/components/notifications";
 import { Host, createHost } from "../../src/services/host";
-import { inboxTrail } from "../../src/services/inbox-trail";
-import { inboxSectionFolded } from "../../src/services/inbox/view";
 
 const now = Date.parse("2026-06-01T09:05:00.000Z");
 
@@ -292,8 +290,6 @@ function Fixture() {
 
   host.address.set({ origin: "http://example.invalid" });
   host.everConnected.set(true);
-  inboxSectionFolded.set(false);
-  inboxTrail.set(null);
 
   host.call = async <T,>(
     targetName: string,

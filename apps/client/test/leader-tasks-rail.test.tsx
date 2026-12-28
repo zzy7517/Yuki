@@ -528,26 +528,26 @@ const openNeeds = (
     urlScheme: `yuki://fixture/?scenario=needs&controls=1&${params}`,
   });
 
-test("handles cross-project delivery, decision and independent reports via spotlight hero, 1-line queue, and 640px drawer", async () => {
+test("handles cross-project delivery, decision and scheduled runs via spotlight hero, 1-line queue, and 640px drawer", async () => {
   const app = await openNeeds();
   await app.waitFor("id:needs-you");
-  expect(app.shows("label:待我处理 >> text:3")).toBe(true);
-  expect(app.shows("text:2 条汇报")).toBe(true);
+  expect(app.shows("label:待我处理 >> text:2")).toBe(true);
+  expect(app.shows("text:定时任务结果（2）")).toBe(true);
   expect(app.shows("id:leader-tasks-group-attention")).toBe(false);
   expect(app.shows("id:panel-waiting")).toBe(false);
   expect(app.shows("text:Invisible delivery")).toBe(false);
   expect(app.shows("id:leader-status-running")).toBe(false);
   expect(app.shows("id:leader-tasks")).toBe(false);
 
-  // Style 4: only 1 spotlight hero card + 1-line queue of 3 + collapsed reports fold.
+  // Style 4: only 1 spotlight hero card + 1-line queue of 2 + collapsed results fold.
   expect(app.shows("id:needs-hero-card")).toBe(true);
   expect(app.shows("id:needs-queue")).toBe(true);
-  expect(app.shows("id:needs-hero-stepper >> text:1 / 3")).toBe(true);
-  expect(app.shows("id:needs-report-row-report:r0")).toBe(false);
+  expect(app.shows("id:needs-hero-stepper >> text:1 / 2")).toBe(true);
+  expect(app.shows("id:needs-result-row-schedule:r0")).toBe(false);
 
   // Clicking review in queue switches spotlight hero card without leaving the rail.
   await app.press("id:needs-queue-row-rev");
-  expect(app.shows("id:needs-hero-stepper >> text:3 / 3")).toBe(true);
+  expect(app.shows("id:needs-hero-stepper >> text:2 / 2")).toBe(true);
   expect(app.shows("id:needs-hero-title >> text:#381 修复移动端登录")).toBe(
     true,
   );
@@ -578,7 +578,7 @@ test("handles cross-project delivery, decision and independent reports via spotl
       'text:inbox.review:{"taskId":"other","id":"rev","decision":"return","feedback":"补充录屏"}',
     ),
   ).toBe(true);
-  expect(app.shows("label:待我处理 >> text:2")).toBe(true);
+  expect(app.shows("label:待我处理 >> text:1")).toBe(true);
 
   // Continuous review: drawer stays open and advances to the remaining decision item.
   await app.waitFor("text:推荐增量更新，避免中断搜索服务。");
@@ -601,24 +601,21 @@ test("handles cross-project delivery, decision and independent reports via spotl
     ),
   ).toBe(true);
 
-  // Drawer advances to the last remaining action (permission); rejecting it closes drawer & auto-expands reports.
-  await app.waitFor("id:needs-drawer-deny");
-  await app.press("id:needs-drawer-deny");
-  expect(
-    app.shows(
-      'text:channels.rejectPair:{"channelId":"ch1","code":"one-time","senderId":"2048"}',
-    ),
-  ).toBe(true);
+  // With all decisions resolved, only unread scheduled runs remain.
   expect(app.shows("id:needs-drawer-body")).toBe(false);
   expect(app.accessibility("label:待我处理")?.selected).toBe(true);
   expect(app.shows("label:待我处理 >> text:0")).toBe(false);
-  await app.waitFor("id:needs-report-row-report:r0");
+  await app.waitFor("id:needs-result-row-schedule:r0");
 
-  // Click report row -> read full text in drawer -> mark read advances to 2nd report -> closes and returns to Tasks.
-  await app.press("id:needs-report-row-report:r0");
+  // Even a failed run with no conversation has a readable result.
+  await app.press("id:needs-result-row-schedule:r0");
   await app.waitFor("id:needs-drawer-mark-read");
+  expect(
+    app.shows("id:needs-drawer-body >> text:定时运行失败，无法连接。"),
+  ).toBe(true);
+  expect(app.shows("id:needs-drawer-source")).toBe(false);
   await app.press("id:needs-drawer-mark-read");
-  expect(app.shows("text:1 条汇报")).toBe(true);
+  expect(app.shows("text:定时任务结果（1）")).toBe(true);
   await app.waitFor("id:needs-drawer-body >> text:回归测试通过，耗时 42 秒。");
   await app.press("id:needs-drawer-mark-read");
   expect(app.shows("id:needs-you")).toBe(false);
@@ -627,16 +624,10 @@ test("handles cross-project delivery, decision and independent reports via spotl
   expect(app.shows("id:leader-task-row-live")).toBe(true);
 });
 
-test("accepts the current submission, answers in words, moves review to later, and only allows an unexpired pairing", async () => {
+test("accepts the current submission, answers in words, moves review to later, and leaves pairing in settings", async () => {
   const app = await openNeeds();
   await app.waitFor("id:needs-you");
-  await app.press("id:needs-hero-allow");
-  expect(
-    app.shows(
-      'text:channels.confirmPair:{"channelId":"ch1","code":"one-time","senderId":"2048"}',
-    ),
-  ).toBe(true);
-  // Hero card advances to decision -> open drawer via primary CTA and answer in words.
+  expect(app.shows("id:needs-hero-allow")).toBe(false);
   await app.press("id:needs-hero-answer");
   await app.waitFor("label:你的回答");
   await app.type("label:你的回答", "先灰度");
@@ -664,14 +655,13 @@ test("accepts the current submission, answers in words, moves review to later, a
   expect(
     laterApp.shows('text:tasks.update:{"taskId":"other","status":"later"}'),
   ).toBe(true);
-  expect(laterApp.shows("label:待我处理 >> text:2")).toBe(true);
+  expect(laterApp.shows("label:待我处理 >> text:1")).toBe(true);
   laterApp.dispose();
 });
 
 test("drops repeated sends while pending and keeps the decision and text after failure", async () => {
   const app = await openNeeds("retry=1");
   await app.waitFor("id:needs-you");
-  await app.press("id:needs-queue-row-decision");
   await app.press("id:needs-hero-answer");
   await app.waitFor("label:你的回答");
   await app.type("label:你的回答", "先灰度");
@@ -680,7 +670,7 @@ test("drops repeated sends while pending and keeps the decision and text after f
   expect(app.shows("text:attempts:1")).toBe(true);
   await app.press("label:Fail reply");
   await app.waitFor("text:本次回复未送达。");
-  expect(app.shows("label:待我处理 >> text:3")).toBe(true);
+  expect(app.shows("label:待我处理 >> text:2")).toBe(true);
   await app.press("label:发送回答");
   expect(app.shows("text:attempts:2")).toBe(true);
   expect(
@@ -693,8 +683,7 @@ test("drops repeated sends while pending and keeps the decision and text after f
 test("keeps the native request id and option reason, and resolves a separate task draft", async () => {
   const app = await openNeeds("native=1&draft=1");
   await app.waitFor("id:needs-you");
-  expect(app.shows("label:待我处理 >> text:4")).toBe(true);
-  await app.press("id:needs-queue-row-decision");
+  expect(app.shows("label:待我处理 >> text:3")).toBe(true);
   await app.press("id:needs-hero-answer");
   await app.waitFor("text:stable · 推荐，已通过测试");
   await app.press("label:stable. 推荐，已通过测试");
@@ -713,13 +702,12 @@ test("keeps the native request id and option reason, and resolves a separate tas
       'text:tasks.confirmDraft:{"conversationId":"global-leader-chat","messageId":"proposal"}',
     ),
   ).toBe(true);
-  expect(app.shows("label:待我处理 >> text:2")).toBe(true);
+  expect(app.shows("label:待我处理 >> text:1")).toBe(true);
 });
 
 test("reconnects without replaying a reply or keeping a resolved pairing and cancelled task", async () => {
   const app = await openNeeds("reconnect=1");
   await app.waitFor("id:needs-you");
-  await app.press("id:needs-queue-row-decision");
   await app.press("id:needs-hero-answer");
   await app.waitFor("label:你的回答");
   await app.type("label:你的回答", "先灰度");
@@ -829,12 +817,12 @@ for (const scheme of ["light", "dark"] as const) {
     const dialog = expectPresent(app.layout("role:dialog"));
     expect(dialog.width).toBe(640);
     expect(dialog.height).toBe(900);
-    expect(app.shows("id:needs-drawer-stepper >> text:3 / 3")).toBe(true);
+    expect(app.shows("id:needs-drawer-stepper >> text:2 / 2")).toBe(true);
 
     await app.press("id:needs-drawer-prev");
-    expect(app.shows("id:needs-drawer-stepper >> text:2 / 3")).toBe(true);
+    expect(app.shows("id:needs-drawer-stepper >> text:1 / 2")).toBe(true);
     await app.press("id:needs-drawer-next");
-    expect(app.shows("id:needs-drawer-stepper >> text:3 / 3")).toBe(true);
+    expect(app.shows("id:needs-drawer-stepper >> text:2 / 2")).toBe(true);
 
     // Escape closes the drawer via Modal's dismissible stack.
     await app.keyboard.press("escape");
@@ -866,12 +854,12 @@ test("hero card body opens drawer, steps via ‹/›, shows draft hint opening f
   await app.waitFor("id:needs-you");
 
   // Hero card top-right stepper navigates across items (‹ disabled at index 0).
-  expect(app.shows("id:needs-hero-stepper >> text:1 / 4")).toBe(true);
+  expect(app.shows("id:needs-hero-stepper >> text:1 / 3")).toBe(true);
   await expect(app.press("id:needs-hero-prev")).rejects.toThrow("is disabled");
   await app.press("id:needs-hero-next");
-  expect(app.shows("id:needs-hero-stepper >> text:2 / 4")).toBe(true);
+  expect(app.shows("id:needs-hero-stepper >> text:2 / 3")).toBe(true);
   await app.press("id:needs-hero-prev");
-  expect(app.shows("id:needs-hero-stepper >> text:1 / 4")).toBe(true);
+  expect(app.shows("id:needs-hero-stepper >> text:1 / 3")).toBe(true);
 
   // Clicking hero card body directly opens the 640px reading drawer.
   await app.press("id:needs-queue-row-rev");
@@ -912,7 +900,7 @@ test("hero card body opens drawer, steps via ‹/›, shows draft hint opening f
   app.dispose();
 });
 
-test("shows unified undoable toasts for hero later, single report read, and bulk FYI mark-all-read with borderless header", async () => {
+test("shows unified undoable toasts for hero later, single result read, and bulk result mark-all-read with borderless header", async () => {
   const app = await openNeeds();
   await app.waitFor("id:needs-you");
 
@@ -920,55 +908,55 @@ test("shows unified undoable toasts for hero later, single report read, and bulk
   await app.press("id:needs-queue-row-rev");
   await app.press("id:needs-hero-later");
   await app.waitFor("id:toast >> text:已移至晚点再看");
-  expect(app.shows("label:待我处理 >> text:2")).toBe(true);
+  expect(app.shows("label:待我处理 >> text:1")).toBe(true);
   await app.press("id:toast >> label:撤销");
   await app.waitFor(
     'text:tasks.update:{"taskId":"other","status":"in_review"}',
   );
-  expect(app.shows("label:待我处理 >> text:3")).toBe(true);
+  expect(app.shows("label:待我处理 >> text:2")).toBe(true);
 
-  // Reports header is borderless (Space Over Chrome) and hides bulk button while collapsed.
-  expect(app.shows("id:needs-reports-mark-all-read")).toBe(false);
-  const triggerStyle = app.viewStyle("id:needs-reports-header >> role:button");
+  // Results header is borderless (Space Over Chrome) and hides bulk button while collapsed.
+  expect(app.shows("id:needs-results-mark-all-read")).toBe(false);
+  const triggerStyle = app.viewStyle("id:needs-results-header >> role:button");
   expect(triggerStyle?.borderWidths?.[0] ?? 0).toBe(0);
 
-  // Expanding reports reveals "全部已读" when > 1 report exists; clicking marks all read with Undo.
-  await app.press("id:needs-reports-header >> label:2 条汇报");
-  await app.waitFor("id:needs-report-row-report:r0");
-  await app.waitFor("id:needs-reports-mark-all-read");
-  await app.press("id:needs-reports-mark-all-read");
-  await app.waitFor("id:toast >> text:已将 2 条汇报标为已读");
+  // Expanding results reveals "全部已读" when > 1 result exists; clicking marks all read with Undo.
+  await app.press("id:needs-results-header >> label:定时任务结果（2）");
+  await app.waitFor("id:needs-result-row-schedule:r0");
+  await app.waitFor("id:needs-results-mark-all-read");
+  await app.press("id:needs-results-mark-all-read");
+  await app.waitFor("id:toast >> text:已将 2 条定时任务结果标为已读");
   expect(
     app.shows(
-      'text:inbox.markRead:{"ids":["report:r0","report:r1"],"unread":false}',
+      'text:inbox.markRead:{"ids":["schedule:r0","schedule:r1"],"unread":false}',
     ),
   ).toBe(true);
-  expect(app.shows("id:needs-reports-fold")).toBe(false);
+  expect(app.shows("id:needs-results-fold")).toBe(false);
 
-  // Clicking Undo restores both reports back into the fold.
+  // Clicking Undo restores both results back into the fold.
   await app.press("id:toast >> label:撤销");
-  await app.waitFor("id:needs-report-row-report:r0");
+  await app.waitFor("id:needs-result-row-schedule:r0");
   expect(
     app.shows(
-      'text:inbox.markRead:{"ids":["report:r0","report:r1"],"unread":true}',
+      'text:inbox.markRead:{"ids":["schedule:r0","schedule:r1"],"unread":true}',
     ),
   ).toBe(true);
 
-  // Desktop hover quick-read on a single report also shows undoable toast and hides bulk button when 1 remains.
-  await app.hover("id:needs-report-row-report:r0");
-  await app.waitFor("id:needs-report-read-report:r0");
-  await app.press("id:needs-report-read-report:r0");
+  // Desktop hover quick-read on a single result also shows undoable toast and hides bulk button when 1 remains.
+  await app.hover("id:needs-result-row-schedule:r0");
+  await app.waitFor("id:needs-result-read-schedule:r0");
+  await app.press("id:needs-result-read-schedule:r0");
   await app.waitFor("id:toast >> text:已标为已读");
-  expect(app.shows("text:1 条汇报")).toBe(true);
-  expect(app.shows("id:needs-reports-mark-all-read")).toBe(false);
+  expect(app.shows("text:定时任务结果（1）")).toBe(true);
+  expect(app.shows("id:needs-results-mark-all-read")).toBe(false);
   await app.press("id:toast >> label:撤销");
-  await app.waitFor("id:needs-report-row-report:r0");
-  expect(app.shows("text:2 条汇报")).toBe(true);
+  await app.waitFor("id:needs-result-row-schedule:r0");
+  expect(app.shows("text:定时任务结果（2）")).toBe(true);
   app.dispose();
 });
 
 test("drawer adds Markdown CopyButton, keyboard stepping, mod+enter feedback submit, related artifact chips, and queue tooltips", async () => {
-  const app = await openNeeds("markdown=1&artifacts=1");
+  const app = await openNeeds("markdown=1&artifacts=1&draft=1");
   await app.waitFor("id:needs-you");
 
   // 1-line queue hover tooltip reveals full title + kind · project · full relative time without height growth.
@@ -982,8 +970,8 @@ test("drawer adds Markdown CopyButton, keyboard stepping, mod+enter feedback sub
     queueRowBefore.height,
   );
 
-  // Open drawer on permission item -> CopyButton hidden for non-markdown items.
-  await app.press("id:needs-hero-open");
+  // Open drawer on decision -> CopyButton hidden for non-markdown items.
+  await app.press("id:needs-hero-answer");
   await app.waitFor("id:needs-drawer-body");
   expect(app.shows("id:needs-drawer-copy")).toBe(false);
   expect(app.shows("id:needs-drawer-stepper >> text:1 / 3")).toBe(true);
@@ -991,7 +979,7 @@ test("drawer adds Markdown CopyButton, keyboard stepping, mod+enter feedback sub
   // Keyboard `]` and `Alt+Down` / `Alt+Up` / `[` navigate drawer items while not editing.
   await app.keyboard.press("]");
   expect(app.shows("id:needs-drawer-stepper >> text:2 / 3")).toBe(true);
-  expect(app.shows("id:needs-drawer-copy")).toBe(false);
+  expect(app.shows("id:needs-drawer-copy")).toBe(true);
   await app.keyboard.press("alt+down");
   expect(app.shows("id:needs-drawer-stepper >> text:3 / 3")).toBe(true);
   await app.keyboard.press("[");

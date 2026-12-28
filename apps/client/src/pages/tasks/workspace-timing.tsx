@@ -15,6 +15,7 @@ import { LinearStatusIcon } from "../../components/status-dot";
 
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
+import { needsYou } from "../../services/needs-you";
 import {
   hint,
   colors,
@@ -38,7 +39,6 @@ import {
 import { formatDuration } from "../../usage/format";
 import type { ClassifiedLeaderTask } from "../chat/leader-tasks-model";
 import { NeedsYou } from "../chat/needs-you";
-import { needsYou } from "../chat/needs-you-model";
 import { SubtaskProgress } from "../chat/panel-tasks";
 import { executorName } from "./facts";
 import {
@@ -841,8 +841,7 @@ export function TimingBoard(props: {
                   actionTimeLabel={elapsed(selected()?.reviewMs)}
                   items={{
                     actions: reviews(),
-                    reports: [],
-                    expiresAt: Infinity,
+                    results: [],
                   }}
                   layout={props.layout}
                   onTask={props.onOpen}

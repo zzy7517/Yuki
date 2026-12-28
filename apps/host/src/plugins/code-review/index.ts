@@ -292,8 +292,7 @@ export class CodeReviewPlugin implements HostPlugin {
       });
     }
 
-    const validFiles = new Set(diffs.map((d) => d.path));
-    const { prompt, truncated } = buildCodeReviewPrompt({
+    const { prompt, truncated, validFiles } = buildCodeReviewPrompt({
       snapshot,
       diffs,
       docs,
@@ -338,6 +337,9 @@ export class CodeReviewPlugin implements HostPlugin {
       reviewerLabel,
       reviewerModel,
       summary: evaluated.summary,
+      ...(path === undefined && parsedModel
+        ? { guide: parsedModel.guide }
+        : {}),
       standardsUsed,
       findings: evaluated.findings,
       complete: complete && (!parsedModel || !truncated),

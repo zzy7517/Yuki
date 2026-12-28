@@ -20,7 +20,8 @@ test("hides Schedules navigation when host omits schedules capability", async ()
     locale: "en-US",
     urlScheme: "yuki://fixture/legacy",
   });
-  await app.waitFor("label:Inbox");
+  await app.waitFor("id:desktop-sidebar");
+  expect(app.shows("label:Inbox")).toBe(false);
   expect(app.shows("label:Schedules")).toBe(false);
   app.dispose();
 });
@@ -80,20 +81,6 @@ test("creates a new schedule via the modal form", async () => {
     calls(app).some((line) => line.startsWith("schedules.create ")),
   );
   await app.waitFor("text:Weekly audit");
-  app.dispose();
-});
-
-test("clicking a schedule Inbox row opens its standalone conversation", async () => {
-  const app = await open(fixture, {
-    platform: "web",
-    width: 1440,
-    height: 900,
-    locale: "en-US",
-  });
-  await app.waitFor("id:desktop-sidebar >> label:Daily repo check");
-  await app.press("id:desktop-sidebar >> label:Daily repo check");
-  await app.waitFor("text:All checks green on main.");
-  expect(app.shows("id:task-chat")).toBe(false);
   app.dispose();
 });
 

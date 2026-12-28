@@ -47,10 +47,8 @@ export function useChatFolders(
     single,
   } = catalog;
   let followed = "";
-  let lastJump: ChatPanelProps["locate"] = undefined;
   effect(() => {
     const id = props.selected;
-    const jump = props.locate?.id === id ? props.locate : undefined;
     if (!id || pinned(id)) {
       followed = "";
       return;
@@ -73,11 +71,10 @@ export function useChatFolders(
       return;
     }
     const mark = JSON.stringify([id, folder]);
-    if (mark === followed && lastJump === jump) {
+    if (mark === followed) {
       return;
     }
     followed = mark;
-    lastJump = jump;
     untracked(() => {
       if (!phone() || direct()) {
         foldProjects([folder], false, direct());

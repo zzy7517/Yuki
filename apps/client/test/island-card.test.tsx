@@ -75,13 +75,11 @@ test("a chat row opens the group", async () => {
   await app.waitUntil(() => app.texts().includes("conversation chat-1"));
 });
 
-test("the card's way out goes to the inbox when a task is unread", async () => {
+test("the unread card no longer offers a separate Inbox", async () => {
   const app = await island();
   await app.press("id:island-capsule");
   await app.waitFor("id:island-card");
-  await app.press("id:island-card >> label:Inbox");
-  await app.waitUntil(() => app.texts().includes("inbox"));
-  await app.waitUntil(() => !app.shows("id:island-card"));
+  expect(app.shows("id:island-card >> label:Inbox")).toBe(false);
 });
 
 test("the device's switch keeps the line away", async () => {

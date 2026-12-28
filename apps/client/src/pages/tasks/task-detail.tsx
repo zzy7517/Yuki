@@ -24,7 +24,7 @@ interface TaskDetailProps {
   onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
 }
 
-/** Use the same page from the board, a report, the inbox or a docked task.
+/** Use the same page from the board, a notification or a docked task.
  * The conversation owns a draft and a history cursor, both keyed to its id. */
 export function TaskDetail(props: TaskDetailProps): JSX.Element {
   const state = createTaskDetailState(props);

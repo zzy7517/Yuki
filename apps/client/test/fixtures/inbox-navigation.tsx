@@ -16,15 +16,6 @@ import { NotificationHost } from "../../src/components/notifications";
 import { resumeComposerOutbox } from "../../src/pages/chat/composer-draft";
 import { Workspace } from "../../src/app/workspace";
 import { Host, createHost } from "../../src/services/host";
-import { inboxTrail } from "../../src/services/inbox-trail";
-import { inboxSectionFolded } from "../../src/services/inbox/view";
-import { answerInbox } from "./inbox-actions";
-
-// The whole workspace on a host whose inbox holds two tasks, "Row A" and "Row B", at the layout
-// the window's width picks. Storage `yuki.appearance.palette` picks the skin (default `default`).
-// Inbox actions update the rows in place, as the host would. With a stored transcript the
-// fixture instead models a group chat with a current task, an inaccessible one and an archived one.
-
 const start = Date.now() - 60_000;
 const detail = (id: string, number: number, title: string) =>
   ({
@@ -150,6 +141,11 @@ void Promise.all([
       layer ? "[]" : (transcript ?? "") || "[]",
     );
     const held = messages.filter((message) => message.data.held === true);
+    const taskRows =
+      windowSize().width >= 1200 &&
+      (transcript ?? "") === "" &&
+      !draftCases &&
+      legacyPRs !== "true";
     const board =
       transcript !== null && transcript !== ""
         ? [
@@ -163,6 +159,9 @@ void Promise.all([
         ? [detail("archived", 77, "Past task")]
         : [];
     for (const task of board) {
+      if (taskRows) {
+        task.projectId = "site";
+      }
       task.executionConversationId =
         task.id === "avatars" ? "execution" : "chat-" + task.id;
     }
@@ -332,6 +331,9 @@ void Promise.all([
         }
         if (draftCases) {
           return [
+            "conversations.ensureGlobalLeader",
+            "inbox.review",
+            "tasks.list",
             "conversations.send",
             "conversations.update",
             "tasks.create",
@@ -358,7 +360,9 @@ void Promise.all([
       host.state.update((state) => ({
         ...state,
         status: "open",
-        ops: operations(state.ops),
+        ops: taskRows
+          ? [...state.ops, "conversations.openProjectChat", "tasks.list"]
+          : operations(state.ops),
         missing: {
           ...state.missing,
           ...(transcript !== null && transcript !== ""
@@ -370,27 +374,29 @@ void Promise.all([
           ...state.targets,
           agents: target({ list: [{ id: "ada", name: "Ada" }] }),
           projects: target({
-            list: layer
-              ? [
-                  {
-                    id: "site",
-                    kind: "project",
-                    name: "Website",
-                    path: "/repo",
-                    machineId: "local",
-                    git: true,
-                    archived: false,
-                    directories: [
-                      {
-                        id: "folder",
-                        machineId: "local",
-                        path: "/repo",
-                        git: true,
-                      },
-                    ],
-                  },
-                ]
-              : [],
+            singleLeader: taskRows,
+            list:
+              layer || taskRows
+                ? [
+                    {
+                      id: "site",
+                      kind: "project",
+                      name: "Website",
+                      path: "/repo",
+                      machineId: "local",
+                      git: true,
+                      archived: false,
+                      directories: [
+                        {
+                          id: "folder",
+                          machineId: "local",
+                          path: "/repo",
+                          git: true,
+                        },
+                      ],
+                    },
+                  ]
+                : [],
           }),
           ...(layer
             ? {
@@ -407,6 +413,9 @@ void Promise.all([
               }
             : {}),
           conversations: target({
+            ...(draftCases
+              ? { globalLeader: { conversationId: group.id, agentId: "ada" } }
+              : {}),
             list: draftCases ? [tempChat, group, wsFreeChat] : [group],
             replySuggestions: suggestion !== null && suggestion !== "",
           }),
@@ -569,140 +578,147 @@ void Promise.all([
       }));
       host.address.set({ origin: "http://example.invalid" });
       resumeComposerOutbox(host);
-      if (transcript !== null && transcript !== "") {
-        let finishUpload: (() => void) | undefined;
-        const replyToHost = async (
-          _target: string,
-          action: string,
-          args?: unknown,
-        ): Promise<unknown> => {
-          if (layer && _target === "taskWorkspace" && action === "status") {
-            return {
-              isGit: false,
-              path: "/installation",
-              branch: null,
-              changes: [],
-              plus: 0,
-              minus: 0,
-              truncated: false,
-            };
-          }
-          if (_target === "layerfs") {
-            if (action === "installChat") {
-              const chat: ConversationSummary = {
-                ...tempChat,
-                id: "install",
-                name: "Install LayerFS",
-              };
-              // The host can publish the chat before the call returns.
-              host.state.update((state) => ({
-                ...state,
-                targets: {
-                  ...state.targets,
-                  conversations: target({ list: [chat, group] }),
-                  "conversations.install": target({
-                    info: chat,
-                    members: group.participants,
-                    timeline: { messages: [], hasMore: false, held: [] },
-                  }),
-                },
-              }));
-              await Storage.setItem("install", JSON.stringify(args));
-              return {
-                kind: "chat",
-                created: true,
-                conversationId: "install",
-              } satisfies OperationResults["layerfs"]["installChat"];
-            }
-            return "noPackage";
-          }
-          if (action === "ensureGlobalLeader") {
-            await Storage.setItem("ensured", "true");
-          }
-          if (_target === "pullRequests") {
-            await Storage.setItem("prCall", action);
-          }
-          if (action === "editQueuedLock") {
-            await new Promise<void>((resolve) => {
-              grantLock.set(resolve);
-            });
-            grantLock.set(undefined);
-            return { conversationId: "group", locked: true };
-          }
-          if (action === "editQueuedUnlock") {
-            await Storage.setItem("unlocked", JSON.stringify(args));
-            return { conversationId: "group", unlocked: true };
-          }
-          if (_target === "conversations" && action === "attach") {
-            const { uploadId, name } = args as {
-              uploadId: string;
-              name: string;
-            };
-            if (
-              ((await Storage.getItem("holdUploadUntilRewind")) ?? "") !== ""
-            ) {
-              const pending = new Promise<void>((resolve) => {
-                finishUpload = resolve;
-              });
-              await Storage.setItem("uploadWaiting", uploadId);
-              await pending;
-            }
-            return {
-              attachment: {
-                id: uploadId,
-                name,
-                size: 1,
-                contentType: "text/plain",
-              },
-            };
-          }
-          if (_target === "conversations" && action === "suggestReply") {
-            await Storage.setItem("suggestedFor", JSON.stringify(args));
-            if (((await Storage.getItem("delaySuggestion")) ?? "") !== "") {
-              await new Promise<void>((resolve) => {
-                showSuggestion.set(resolve);
-              });
-              showSuggestion.set(undefined);
-            }
-            return { text: suggestion };
-          }
-          if (_target === "conversations" && action === "send") {
-            await Storage.setItem("sent", JSON.stringify(args));
-            const { clientId, text } = args as {
-              clientId: string;
-              text: string;
-            };
-            return {
-              message: { id: clientId, text, data: {} },
-              joined: [],
-              replies: [],
-            };
-          }
-          if (_target === "conversations" && action === "read") {
-            await Storage.setItem("readChat", JSON.stringify(args));
-          }
-          if (action === "retry") {
-            await Storage.setItem("retry", JSON.stringify(args));
-          }
-          if (action === "rewind") {
-            finishUpload?.();
-            if (((await Storage.getItem("rejectFirstRewind")) ?? "") !== "") {
-              await Storage.removeItem("rejectFirstRewind");
-              await Storage.setItem("refusedRewind", JSON.stringify(args));
-              throw new Error("Rewind refused");
-            }
-            await Storage.setItem("rewind", JSON.stringify(args));
-          }
+      let finishUpload: (() => void) | undefined = undefined;
+      const replyToHost = async (
+        _target: string,
+        action: string,
+        args?: unknown,
+      ): Promise<unknown> => {
+        if (_target === "taskWorkspace" && action === "status") {
+          return {
+            isGit: false,
+            path: "/installation",
+            branch: null,
+            changes: [],
+            plus: 0,
+            minus: 0,
+            truncated: false,
+          };
+        }
+        if (transcript === null || transcript === "") {
           return undefined;
-        };
-        host.call = scriptedCall(replyToHost);
-      } else {
-        answerInbox(host);
-      }
-      // The sidebar section's fold state and trail are kept outside the page: each window starts new.
-      inboxSectionFolded.set(false);
-      inboxTrail.set(null);
-
+        }
+        if (_target === "layerfs") {
+          if (action === "installChat") {
+            const chat: ConversationSummary = {
+              ...tempChat,
+              id: "install",
+              name: "Install LayerFS",
+            };
+            // The host can publish the chat before the call returns.
+            host.state.update((state) => ({
+              ...state,
+              targets: {
+                ...state.targets,
+                conversations: target({ list: [chat, group] }),
+                "conversations.install": target({
+                  info: chat,
+                  members: group.participants,
+                  timeline: { messages: [], hasMore: false, held: [] },
+                }),
+              },
+            }));
+            await Storage.setItem("install", JSON.stringify(args));
+            return {
+              kind: "chat",
+              created: true,
+              conversationId: "install",
+            } satisfies OperationResults["layerfs"]["installChat"];
+          }
+          return "noPackage";
+        }
+        if (action === "ensureGlobalLeader") {
+          await Storage.setItem("ensured", "true");
+        }
+        if (_target === "pullRequests") {
+          await Storage.setItem("prCall", action);
+        }
+        if (action === "editQueuedLock") {
+          await new Promise<void>((resolve) => {
+            grantLock.set(resolve);
+          });
+          grantLock.set(undefined);
+          return { conversationId: "group", locked: true };
+        }
+        if (action === "editQueuedUnlock") {
+          await Storage.setItem("unlocked", JSON.stringify(args));
+          return { conversationId: "group", unlocked: true };
+        }
+        if (_target === "conversations" && action === "attach") {
+          if (
+            typeof args !== "object" ||
+            args === null ||
+            !("uploadId" in args) ||
+            typeof args.uploadId !== "string" ||
+            !("name" in args) ||
+            typeof args.name !== "string"
+          ) {
+            throw new Error(`Invalid ${action} arguments`);
+          }
+          const { uploadId, name } = args;
+          if (((await Storage.getItem("holdUploadUntilRewind")) ?? "") !== "") {
+            const pending = new Promise<void>((resolve) => {
+              finishUpload = resolve;
+            });
+            await Storage.setItem("uploadWaiting", uploadId);
+            await pending;
+          }
+          return {
+            attachment: {
+              id: uploadId,
+              name,
+              size: 1,
+              contentType: "text/plain",
+            },
+          };
+        }
+        if (_target === "conversations" && action === "suggestReply") {
+          await Storage.setItem("suggestedFor", JSON.stringify(args));
+          if (((await Storage.getItem("delaySuggestion")) ?? "") !== "") {
+            await new Promise<void>((resolve) => {
+              showSuggestion.set(resolve);
+            });
+            showSuggestion.set(undefined);
+          }
+          return { text: suggestion };
+        }
+        if (_target === "conversations" && action === "send") {
+          await Storage.setItem("sent", JSON.stringify(args));
+          if (
+            typeof args !== "object" ||
+            args === null ||
+            !("clientId" in args) ||
+            typeof args.clientId !== "string" ||
+            !("text" in args) ||
+            typeof args.text !== "string"
+          ) {
+            throw new Error(`Invalid ${action} arguments`);
+          }
+          const { clientId, text } = args;
+          return {
+            message: { id: clientId, text, data: {} },
+            joined: [],
+            replies: [],
+          };
+        }
+        if (_target === "conversations" && action === "read") {
+          await Storage.setItem("readChat", JSON.stringify(args));
+        }
+        if (action === "retry") {
+          await Storage.setItem("retry", JSON.stringify(args));
+        }
+        if (action === "rewind") {
+          finishUpload?.();
+          if (((await Storage.getItem("rejectFirstRewind")) ?? "") !== "") {
+            await Storage.removeItem("rejectFirstRewind");
+            await Storage.setItem("refusedRewind", JSON.stringify(args));
+            throw new Error("Rewind refused");
+          }
+          await Storage.setItem("rewind", JSON.stringify(args));
+        }
+        return undefined;
+      };
+      host.call = scriptedCall(replyToHost);
       const layout = (): Layout =>
         windowSize().width < 600
           ? "phone"

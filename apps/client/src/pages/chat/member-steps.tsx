@@ -17,7 +17,7 @@ import { useHost } from "../../services/host";
 import { TaskGlyph } from "../tasks/status";
 
 const statuses = {
-  pending: { glyph: "todo", label: "pending" },
+  pending: { glyph: "todo", label: "taskToDo" },
   in_progress: { glyph: "in_progress", label: "taskInProgress" },
   completed: { glyph: "done", label: "taskCompleted" },
   cancelled: { glyph: "cancelled", label: "taskCancelled" },

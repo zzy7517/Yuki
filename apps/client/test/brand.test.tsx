@@ -38,7 +38,7 @@ for (const [mode, brand] of modes) {
     expect(app.viewStyle("label:Create chat")?.backgroundColor).toBe(
       `${brand}ff`,
     );
-    expect(app.viewStyle("id:sidebar-nav-count-pending")?.backgroundColor).toBe(
+    expect(app.viewStyle("id:sidebar-nav-count-chat")?.backgroundColor).toBe(
       `${brand}ff`,
     );
     // A chosen control is the palette's ink, not its brand.

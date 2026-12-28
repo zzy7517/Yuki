@@ -1,7 +1,7 @@
 import type { InteractionView } from "@yuki/client-contracts";
 import { mount, signal, Storage, Text, UrlScheme, View, windowSize } from "nsh";
 import { Question } from "../../src/pages/chat/approvals";
-import { QuestionDialog } from "../../src/pages/chat/pending";
+import { QuestionDialog } from "../../src/pages/chat/question-dialog";
 import { createHost, Host } from "../../src/services/host";
 
 // One pending question (with options and, in storage `context`, the reason it was asked) in the

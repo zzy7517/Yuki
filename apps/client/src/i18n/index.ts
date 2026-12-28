@@ -42,7 +42,6 @@ const messages = {
   schedules: ["Schedules", "定时任务"],
   plugins: ["Plugins", "插件"],
   computerUse: ["Computer use", "电脑操作"],
-  pending: ["Inbox", "收件箱"],
   captain: ["Captain", "Captain"],
   captainNoConversation: [
     "No conversation with Captain yet",

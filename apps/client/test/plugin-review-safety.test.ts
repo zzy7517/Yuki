@@ -5,7 +5,13 @@ import type {
   WorkspaceDiffView,
   WorkspaceStatusView,
 } from "@yuki/client-contracts";
+import { signal } from "nsh";
 import { expect, test } from "nsh/test";
+import { test as asyncTest } from "./async-test";
+import {
+  startChangesReview,
+  type ChangesReview,
+} from "../src/pages/chat/workspace-review-guide";
 import {
   cachedReviewReport,
   clearSelectedReviewFindings,
@@ -154,6 +160,15 @@ test("isReviewBaselineFresh rejects moved HEAD, changed baseRef, and missing fil
     committedSnapshot: "origin/main:1111aaaa:2222bbbb:3333cccc",
   });
 
+  // The merge base can move without changing HEAD or the target name.
+  expect(
+    isReviewBaselineFresh(
+      { baseRef: "origin/main", headSha: "3333cccc+base:77777777" },
+      freshStatus,
+      [sampleFinding],
+    ).fresh,
+  ).toBe(false);
+
   // Moved HEAD commit is rejected
   expect(
     isReviewBaselineFresh(
@@ -260,25 +275,85 @@ test("matchPluginSlash keeps direct-chat /review untouched, intercepts task-chat
   ).toBeUndefined();
 });
 
+const reportA: CodeReviewReport = {
+  id: "r-a",
+  taskId: "task-1",
+  directoryId: "dir-1",
+  baseRef: "origin/main",
+  headSha: "aaa111",
+  reviewerLabel: "Reviewer A",
+  reviewerModel: "codex",
+  summary: "A",
+  standardsUsed: [],
+  createdAt: 1,
+  updatedAt: 1,
+  cached: false,
+  findings: [sampleFinding],
+};
+
+asyncTest(
+  "late guide replies are discarded and interrupted reviews can retry",
+  async () => {
+    for (const change of ["disabled", "closed", "wrong directory", "stale"]) {
+      const actions: PluginActionView[] = [
+        {
+          id: "yuki.code-review:run",
+          pluginId: "yuki.code-review",
+          label: "Review",
+          slots: ["changes.toolbar"],
+        },
+      ];
+      const host = Object.assign(
+        fakeHost("http://guide.invalid", { actions }),
+        {
+          call: async () => ({
+            ok: true,
+            kind: "diff_annotations",
+            data: { ...reportA, headSha: "HEAD+wt:abc" },
+          }),
+        },
+      );
+      const session = signal<ChangesReview>({ phase: "pending" });
+      let open = true;
+      const result = startChangesReview(
+        host,
+        session,
+        {
+          taskId: reportA.taskId,
+          directoryId:
+            change === "wrong directory" ? "dir-2" : reportA.directoryId,
+        },
+        {
+          path: "/tmp/wt",
+          branch: "topic",
+          changes: [],
+          plus: 0,
+          minus: 0,
+          truncated: false,
+        },
+        undefined,
+        () => open,
+      );
+      expect(session().phase).toBe("running");
+      if (change === "disabled") {
+        actions.pop();
+      } else if (change === "closed") {
+        open = false;
+      } else if (change === "stale") {
+        session.set({ phase: "stale" });
+      }
+      await result;
+      expect(cachedReviewReport(host, reportA.taskId)).toBeUndefined();
+      if (open) {
+        expect(session().phase).toBe(change === "stale" ? "stale" : "failed");
+      }
+    }
+  },
+);
+
 test("review caches and checked finding selections are isolated per host and directory", () => {
   const hostA = fakeHost("http://host-a.local:4100");
   const hostB = fakeHost("http://host-b.local:4100");
-
-  const reportA: CodeReviewReport = {
-    id: "r-a",
-    taskId: "task-1",
-    directoryId: "dir-1",
-    baseRef: "origin/main",
-    headSha: "aaa111",
-    reviewerLabel: "Reviewer A",
-    reviewerModel: "codex",
-    summary: "A",
-    standardsUsed: [],
-    createdAt: 1,
-    updatedAt: 1,
-    cached: false,
-    findings: [sampleFinding],
-  };
   const reportADir2: CodeReviewReport = {
     ...reportA,
     id: "r-a-2",

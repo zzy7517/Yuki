@@ -34,8 +34,6 @@ import { Workspace } from "../../src/app/workspace";
 
 import { NotificationHost } from "../../src/components/notifications";
 import { Host, createHost } from "../../src/services/host";
-import { inboxTrail } from "../../src/services/inbox-trail";
-import { inboxSectionFolded } from "../../src/services/inbox/view";
 
 const now = Date.parse("2026-06-01T10:00:00.000Z");
 
@@ -882,8 +880,6 @@ function Fixture() {
     });
     host.everConnected.set(true);
   }
-  inboxSectionFolded.set(false);
-  inboxTrail.set(null);
 
   const textFor = (id: string, version: number): string => {
     if (id === "art-plan") {

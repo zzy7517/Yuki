@@ -331,6 +331,16 @@ describe("Phase 2 & 3: Code Review and Priority/NextAction", () => {
       turn.say(
         JSON.stringify({
           summary: "Found one explicit any violation in src/index.ts.",
+          guide: [
+            { filePath: "src/other.ts", note: "Follow the error path first." },
+            { filePath: "../other.ts", note: "Not in this review" },
+            { filePath: "src/other.ts", note: "Repeated path" },
+            { filePath: "src/index.ts", note: " " },
+            {
+              filePath: "src/index.ts",
+              note: "Then check the new public API.",
+            },
+          ],
           findings: [
             {
               filePath: "src/index.ts",
@@ -443,6 +453,12 @@ describe("Phase 2 & 3: Code Review and Priority/NextAction", () => {
       expect(reviewerPrompts).toHaveLength(2);
       expect(reviewerPrompts[1]).toContain("src/index.ts");
       expect(reviewerPrompts[1]).toContain("Forbid explicit `any`");
+      expect(reviewerPrompts[1]).toContain('"guide"');
+      expect(report.complete).toBe(true);
+      expect(report.guide).toEqual([
+        { filePath: "src/other.ts", note: "Follow the error path first." },
+        { filePath: "src/index.ts", note: "Then check the new public API." },
+      ]);
       expect(report.findings).toHaveLength(1);
       expect(report.findings[0]?.filePath).toBe("src/index.ts");
       expect(report.findings[0]?.lineStart).toBe(4);
@@ -459,6 +475,7 @@ describe("Phase 2 & 3: Code Review and Priority/NextAction", () => {
         taskId: task.id,
       })) as { report: CodeReviewReport };
       expect(cachedRes.report.cached).toBe(true);
+      expect(cachedRes.report.guide).toEqual(report.guide);
       expect(reviewerPrompts).toHaveLength(2);
 
       // Finding status update persists in SQLite
@@ -479,6 +496,7 @@ describe("Phase 2 & 3: Code Review and Priority/NextAction", () => {
         path: "src/other.ts",
       })) as { report: CodeReviewReport };
       expect(singleFileRes.report.cached).toBe(false);
+      expect(singleFileRes.report.guide).toEqual(report.guide);
       expect(
         singleFileRes.report.findings.some(
           (f) => f.filePath === "src/index.ts" && f.status === "dismissed",

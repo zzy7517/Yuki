@@ -22,7 +22,7 @@ import { canHover } from "../../ui/pointer";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { createPressable } from "../../ui/behaviors";
-import type { Need } from "./needs-you-model";
+import type { Need } from "../../services/needs-you";
 import {
   describeNeed,
   formatNeedTime,
@@ -103,6 +103,7 @@ export function NeedHeroCard(props: {
   onPrev?: () => void;
   onNext?: () => void;
   onOpenDrawer: () => void;
+  onOpenSource: () => void;
   onOpenFeedback?: () => void;
   onResolved: (
     item: Need,
@@ -147,14 +148,7 @@ export function NeedHeroCard(props: {
 
   const renderBody = (): JSX.Element | null => {
     switch (item.kind) {
-      case "permission":
-        return (
-          <View testID="needs-hero-title">
-            <Label variant="small" weight={weight.strong} lines={2}>
-              {info().title}
-            </Label>
-          </View>
-        );
+      case "draftSource":
       case "review":
         return (
           <View style={{ gap: space[4] }}>
@@ -216,7 +210,7 @@ export function NeedHeroCard(props: {
           </View>
         );
       }
-      case "report":
+      case "schedule":
         return null;
     }
   };
@@ -313,6 +307,16 @@ export function NeedHeroCard(props: {
           </View>
         );
       }
+      case "draftSource":
+        return (
+          <Button
+            testID="needs-hero-source"
+            tone="primary"
+            size={control.sm}
+            label={uiText("needsSource")}
+            onPress={props.onOpenSource}
+          />
+        );
       case "draft": {
         const target = {
           conversationId: item.conversationId,
@@ -373,52 +377,7 @@ export function NeedHeroCard(props: {
             />
           </View>
         );
-      case "permission": {
-        const valid = (): boolean =>
-          item.at > props.now && item.at > Date.now();
-        return (
-          <View style={{ ...footerDividerStyle(), ...footerRowStyle() }}>
-            {openButton("needsDetails")}
-            <View style={{ flex: 1 }} />
-            <Button
-              testID="needs-hero-deny"
-              tone="plain"
-              size={control.sm}
-              label={uiText("needsDenyShort")}
-              accessibilityLabel={uiText("needsDeny")}
-              disabled={actionDisabled() || !valid()}
-              dimDisabled={disabled() || !valid()}
-              busy={key() === "needsDeny"}
-              onPress={() => {
-                if (!valid()) {
-                  return;
-                }
-                void run("needsDeny", "needsToastDenied", () =>
-                  host.call("channels", "rejectPair", item.request),
-                );
-              }}
-            />
-            <Button
-              testID="needs-hero-allow"
-              tone="primary"
-              size={control.sm}
-              label={uiText("needsAllow")}
-              disabled={actionDisabled() || !valid()}
-              dimDisabled={disabled() || !valid()}
-              busy={key() === "needsAllow"}
-              onPress={() => {
-                if (!valid()) {
-                  return;
-                }
-                void run("needsAllow", "needsToastAllowed", () =>
-                  host.call("channels", "confirmPair", item.request),
-                );
-              }}
-            />
-          </View>
-        );
-      }
-      case "report":
+      case "schedule":
         return null;
     }
   };
@@ -557,16 +516,15 @@ export function NeedHeroCard(props: {
 }
 
 /**
- * Compact 2-line FYI report row inside the collapsible Reports fold.
- * Clicking opens the 640px Markdown reader; desktop hover reveals a quiet
- * in-place "Read" micro-action over the right timestamp.
+ * Compact 2-line scheduled run row inside the collapsible Results fold.
+ * Open the run or read its failure inline when no conversation was created.
  */
-export function NeedReportRow(props: {
-  item: Need;
+export function ScheduleResultRow(props: {
+  item: Extract<Need, { kind: "schedule" }>;
   first: boolean;
   now: number;
   phone: boolean;
-  onOpenDrawer: () => void;
+  onOpen: () => void;
   onResolved: (
     item: Need,
     toastKey: NeedMessageKey,
@@ -587,14 +545,14 @@ export function NeedReportRow(props: {
   const time = (): { short: string; full: string } =>
     formatNeedTime(props.item, props.now);
   const a11yLabel = (): string =>
-    [uiText("needsReport"), info().title, time().full]
+    [info().eyebrowOrigin, info().title, time().full]
       .filter(Boolean)
       .join(" · ");
 
   const press = createPressable({
     label: a11yLabel,
     focusRingKind: "inset",
-    onPress: props.onOpenDrawer,
+    onPress: props.onOpen,
   });
 
   function markRead(): void {
@@ -628,7 +586,7 @@ export function NeedReportRow(props: {
       }}
     >
       <View
-        testID={`needs-report-row-${props.item.id}`}
+        testID={`needs-result-row-${props.item.id}`}
         role="button"
         accessibilityLabel={a11yLabel()}
         accessibilityState={press.accessibilityState()}
@@ -642,7 +600,11 @@ export function NeedReportRow(props: {
         }}
       >
         <View style={{ ...row, gap: space[8], minWidth: 0 }}>
-          <Icon name="lines" size={icon.sm} tone="muted" />
+          <Icon
+            name="routines"
+            size={icon.sm}
+            tone={props.item.failed ? "warning" : "muted"}
+          />
           <View
             style={{
               flex: 1,
@@ -651,6 +613,7 @@ export function NeedReportRow(props: {
             }}
           >
             <Label variant="small" weight={weight.medium} lines={1}>
+              {props.item.failed ? `${info().eyebrowOrigin} · ` : ""}
               {info().title}
             </Label>
           </View>
@@ -685,7 +648,7 @@ export function NeedReportRow(props: {
       </View>
       <If when={showQuickRead()}>
         <View
-          testID={`needs-report-read-${props.item.id}`}
+          testID={`needs-result-read-${props.item.id}`}
           role="button"
           focusable={false}
           accessibilityLabel={uiText("inboxMarkRead")}

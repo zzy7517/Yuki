@@ -713,7 +713,9 @@ const pastTask = {
   assigneeAgentId: "ben",
   lastActivityAt: now - 7 * 86_400_000,
 };
+const attention = address.includes("attention");
 const ops = [
+  ...(attention ? ["inbox.review"] : []),
   ...(history ? ["taskWorkspace.sessionHistory"] : []),
   ...(address.includes("runtime-mode")
     ? [
@@ -1048,6 +1050,7 @@ function Fixture(props: { skin: PaletteId }) {
       error: null,
     });
   }
+  let unreadRun = true;
   let marketCharts = true;
   const sync = () => {
     host.state.update((state) => ({
@@ -1063,6 +1066,34 @@ function Fixture(props: { skin: PaletteId }) {
         : ops,
       targets: {
         ...state.targets,
+        ...(attention
+          ? {
+              inbox: target({
+                list: [],
+                reviews: [],
+                items: [
+                  {
+                    id: "schedule:run",
+                    taskId: null,
+                    kind: "schedule",
+                    unread: unreadRun,
+                    archived: false,
+                    snoozeUntil: null,
+                    held: 0,
+                    woke: null,
+                    title: "Daily checks",
+                    number: null,
+                    detail: "Checks passed",
+                    status: "succeeded",
+                    actorAgentId: null,
+                    conversationId: "topic-site",
+                    messageId: null,
+                    at: now,
+                  },
+                ],
+              }),
+            }
+          : {}),
         agents: target({
           list: agents,
           ...(address.includes("deleted-agent")
@@ -1237,6 +1268,11 @@ function Fixture(props: { skin: PaletteId }) {
       `call:${target}.${action} ${JSON.stringify(payload) ?? ""}`,
     ]);
     const args = (payload ?? {}) as Record<string, unknown>;
+    if (target === "inbox" && action === "markRead") {
+      unreadRun = Boolean(args.unread);
+      sync();
+      return { ids: args.ids };
+    }
     if (market && target === "marketWatch") {
       if (action === "watch") {
         return { ok: true };

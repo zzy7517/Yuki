@@ -70,6 +70,11 @@ test("connect with no groups, approve the pairing and open the sender's free cha
   await app.press("label:Pair sender");
   await app.waitFor("text:YUKI-01A2B3C4DE");
   await app.waitFor("label:Allow 10482");
+  await app.press("label:Deny access");
+  await app.waitFor("label:Pair sender");
+  expect(app.shows("label:Chat · 10482")).toBe(false);
+  await app.press("label:Pair sender");
+  await app.waitFor("label:Allow 10482");
   await app.press("label:Allow 10482");
   await app.press("label:Chat · 10482");
   await app.waitFor("text:ada-chat");

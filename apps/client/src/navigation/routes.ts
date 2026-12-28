@@ -9,7 +9,6 @@ export type Page =
   | "tasks"
   | "schedules"
   | "settings"
-  | "pending"
   | "more"
   | "onboard";
 
@@ -20,7 +19,6 @@ export const sections: Destination[] = [
   ["projects", "projects", "folder"],
   ["artifacts", "artifacts", "artifact"],
   ["schedules", "schedules", "routines"],
-  ["pending", "pending", "bell"],
   ["tasks", "tasks", "tasks"],
 ];
 
@@ -29,10 +27,7 @@ export const sections: Destination[] = [
  * only where the host has what fills them.
  */
 export const sectionsOf = (
-  features: Pick<
-    Features,
-    "projects" | "artifacts" | "schedules" | "pending" | "tasks"
-  >,
+  features: Pick<Features, "projects" | "artifacts" | "schedules" | "tasks">,
 ): Destination[] =>
   sections.filter(
     ([page]) =>
@@ -40,7 +35,6 @@ export const sectionsOf = (
       (page === "projects" && features.projects()) ||
       (page === "artifacts" && features.artifacts()) ||
       (page === "schedules" && features.schedules()) ||
-      (page === "pending" && features.pending()) ||
       (page === "tasks" && features.tasks()),
   );
 

@@ -17,11 +17,11 @@ import {
   space,
   weight,
 } from "../ui";
-import { useNavigationCounts } from "./navigation-inbox";
+import { useHost } from "../services/host";
+import { chatUnreadTotal } from "../services/unread";
 
 export const phoneTabs = [
   ["chat", "chat"],
-  ["pending", "pending"],
   ["projects", "projects"],
   ["tasks", "tasks"],
   ["more", "more"],
@@ -41,8 +41,7 @@ export function PhoneTabItem(props: {
     "PhoneTabItem",
     "apps/client/src/navigation/phone-tabs.tsx",
   );
-  const page = (): "more" | "chat" | "projects" | "tasks" | "pending" =>
-    props.tab[0];
+  const page = (): "more" | "chat" | "projects" | "tasks" => props.tab[0];
   const glyph = (): string => {
     const paths = phoneTabPaths[page()][props.selected ? "selected" : "idle"];
     const color = props.selected ? c().ink : c().muted;
@@ -107,7 +106,7 @@ export function PhoneTabItem(props: {
 
 export function PhoneNavigation(props: Navigation): JSX.Element {
   const c = colors();
-  const { navCount } = useNavigationCounts();
+  const host = useHost();
   // A phone's tabs are those the host has something to show in: the chats and More always.
   const features = useFeatures();
   const tabs = (): PhoneTab[] =>
@@ -116,8 +115,7 @@ export function PhoneNavigation(props: Navigation): JSX.Element {
         page === "chat" ||
         page === "more" ||
         (page === "projects" && features.projects()) ||
-        (page === "tasks" && features.tasks()) ||
-        (page === "pending" && features.pending()),
+        (page === "tasks" && features.tasks()),
     );
   return (
     <View
@@ -142,7 +140,9 @@ export function PhoneNavigation(props: Navigation): JSX.Element {
                   props.page === "artifacts" ||
                   props.page === "schedules"))
             }
-            count={navCount(tab()[0])}
+            count={
+              tab()[0] === "chat" ? chatUnreadTotal(host.conversations()) : 0
+            }
             onPress={() => {
               props.onNavigate(tab()[0]);
             }}

@@ -31,12 +31,12 @@ import type {
 } from "@yuki/client-contracts";
 
 import {
+  CODE_REVIEW_ACTION_ID,
   PluginActionSlot,
   cachedReviewReport,
   directoryIdOfTarget,
-  isCodeReviewReport,
+  isCodeReviewEnabled,
   isReviewFindingSelected,
-  rememberReviewReport,
   resolveReviewTaskAccess,
   sendFinishingTouch,
   taskIdOfTarget,
@@ -74,8 +74,15 @@ import {
 import { DiffLine } from "./workspace-diff";
 import { reviewContext } from "./workspace-review-context";
 import {
+  orderedReviewChanges,
+  ReviewGuide,
+  ReviewGuideRow,
+  startChangesReview,
+} from "./workspace-review-guide";
+import {
   changeRows,
   fileKeyOf,
+  reviewRow,
   type WaterfallRow,
 } from "./workspace-change-rows";
 import { diffDrawingOf, splitAt, type DiffPair } from "./workspace-diff-model";
@@ -85,6 +92,7 @@ import {
   getCachedWorkspaceDiff,
   getWorkspaceStatusSnapshot,
   rememberWorkspaceDiff,
+  sameDiff,
   setWorkspaceStatusSnapshot,
   workspaceActivitySignature,
   workspaceMutationSignal,
@@ -95,6 +103,7 @@ import {
   baseName,
   type ChangeFilter,
   changeLetter,
+  changeTone,
   changeStageKey,
   countsOf,
   groupChanges,
@@ -148,6 +157,7 @@ function isBatchTerminalWorkspaceError(error: unknown): boolean {
 
 /** The complete comparison, before the local category and path filters. */
 type ChangeList = {
+  status: WorkspaceStatusView;
   path: WorkspaceStatusView["path"];
   items: WorkspaceChangeView[];
   truncated: boolean;
@@ -161,10 +171,11 @@ function changeList(
 ): ChangeList {
   const { path, comparison } = status;
   if (tab.committed === undefined || tab.committed === "") {
-    return { path, items: status.changes, truncated: status.truncated };
+    return { status, path, items: status.changes, truncated: status.truncated };
   }
   const committed = comparison?.committed;
   return {
+    status,
     path,
     items: committed?.changes ?? [],
     truncated: Boolean(committed?.truncated),
@@ -190,7 +201,24 @@ export function CenterChangesTabView(props: {
   const groups = computed(() =>
     groupChanges(allItems(), query(), props.tab.repoLabel),
   );
-  const items = computed(() => groups()[filter().category]);
+  const review = computed(() =>
+    isCodeReviewEnabled(host) ? props.tab.review : undefined,
+  );
+  const ready = computed(() => {
+    const state = review()?.();
+    return state?.phase === "ready" ? state : undefined;
+  });
+  const guide = computed(() => {
+    const state = ready();
+    return state?.guided === true
+      ? new Map(state.report.guide?.map((step) => [step.filePath, step.note]))
+      : undefined;
+  });
+  const items = computed(() => {
+    const files = groups()[filter().category];
+    const order = guide();
+    return order ? orderedReviewChanges(files, order) : files;
+  });
   const visible = computed(() => new Set(items()));
   const truncated = (): boolean => Boolean(listing()?.truncated);
   const options = computed(() =>
@@ -212,12 +240,22 @@ export function CenterChangesTabView(props: {
   const taskId = (): string | undefined => taskIdOfTarget(props.tab.target);
   const directoryId = (): string | undefined =>
     directoryIdOfTarget(props.tab.target);
-  const selectedReviewCount = computed(() => {
+  const currentReport = computed(() => {
     const id = taskId();
-    const report =
-      id !== undefined && id !== ""
-        ? cachedReviewReport(host, id, directoryId())
+    const initial = ready()?.report;
+    const cached =
+      id !== undefined && id !== "" && isCodeReviewEnabled(host)
+        ? cachedReviewReport(
+            host,
+            id,
+            initial?.directoryId ?? directoryId(),
+            snapshot() ?? null,
+          )
         : undefined;
+    return review() && cached?.id !== initial?.id ? initial : cached;
+  });
+  const selectedReviewCount = computed(() => {
+    const report = currentReport();
     if (!report) {
       return 0;
     }
@@ -227,8 +265,16 @@ export function CenterChangesTabView(props: {
   });
   const canFinish = (): boolean => {
     const id = taskId();
-    return id !== undefined && resolveReviewTaskAccess(host, id).writable;
+    return (
+      id !== undefined &&
+      host.can("conversations.send") &&
+      resolveReviewTaskAccess(host, id).writable
+    );
   };
+  const canSendReview = (): boolean =>
+    canFinish() &&
+    host.can("taskWorkspace.diff") &&
+    host.can("codeReview.setFindingStatus");
 
   let listNode: ListRef | undefined;
   const glide = wheelScroll((offset, animated) =>
@@ -250,6 +296,37 @@ export function CenterChangesTabView(props: {
   });
 
   const isCommitted = (): boolean => Boolean(props.tab.committed);
+  const otherScope = computed(() => {
+    const status = listing()?.status;
+    if (!status) {
+      return null;
+    }
+    const committed = isCommitted() ? undefined : status.comparison?.committed;
+    const count = isCommitted()
+      ? status.changes.length
+      : committed?.changes.length;
+    if (count === undefined || count === 0) {
+      return null;
+    }
+    return {
+      label: uiText(
+        committed ? "workspaceReviewCommitted" : "workspaceReviewWorking",
+        { count },
+      ),
+      open: (): void => {
+        props.controller.openChanges({
+          target: props.tab.target,
+          rootPath: status.path,
+          repoLabel: props.tab.repoLabel,
+          guided: true,
+          committed: committed?.snapshot,
+          baseline: committed
+            ? (status.comparison?.target ?? undefined)
+            : undefined,
+        });
+      },
+    };
+  });
   const wide = (): boolean => width() >= splitAt;
   const split = (): boolean => wide() && preferSplit();
   const resolvedRoot = (): string | undefined =>
@@ -301,6 +378,21 @@ export function CenterChangesTabView(props: {
     }
   }
 
+  // The same line counts can describe a completely different edit.
+  function checkReviewDiff(key: string, diff: WorkspaceDiffView): void {
+    const state = review()?.();
+    if (!state || !("source" in state)) {
+      return;
+    }
+    const { diffs: previous } = state.source;
+    const known = previous.get(key);
+    if (known && !sameDiff(known, diff)) {
+      review()?.set({ phase: "stale" });
+    } else {
+      previous.set(key, diff);
+    }
+  }
+
   function pump(gen: number, committedSnapshot: string | undefined): void {
     while (
       activeWorkers < MAX_CONCURRENT_DIFFS &&
@@ -340,6 +432,7 @@ export function CenterChangesTabView(props: {
             item.from,
             view,
           );
+          checkReviewDiff(key, view);
           diffs.update((map) => new Map(map).set(key, view));
           diffErrors.update((map) => {
             if (!map.has(key)) {
@@ -448,6 +541,7 @@ export function CenterChangesTabView(props: {
             continue;
           }
           if (entry.ok) {
+            checkReviewDiff(key, entry.diff);
             nextDiffs.set(key, entry.diff);
             nextErrors.delete(key);
             rememberWorkspaceDiff(
@@ -605,6 +699,24 @@ export function CenterChangesTabView(props: {
         props.controller.rememberRootPath(props.tab.target, answer.path);
       }
       const next = changeList(answer, props.tab);
+      const session = review();
+      const state = session?.();
+      if (state?.phase === "pending" && next.items.length === 0) {
+        // Do not carry this command over to a future, unrelated change.
+        session?.set({ phase: "stale" });
+      } else if (state && "source" in state) {
+        const prior = changeList(state.source.status, props.tab);
+        if (
+          prior.path !== next.path ||
+          prior.snapshot !== next.snapshot ||
+          prior.status.headSha !== answer.headSha ||
+          prior.status.branch !== answer.branch ||
+          prior.truncated !== next.truncated ||
+          !sameChangeList(prior.items, next.items)
+        ) {
+          session?.set({ phase: "stale" });
+        }
+      }
       const seededDiffs = new Map<string, WorkspaceDiffView>();
       if (!forceRefresh) {
         for (const item of next.items) {
@@ -623,6 +735,19 @@ export function CenterChangesTabView(props: {
       diffErrors.set(new Map());
       expandedFolds.set(new Set());
       loadVisibleDiffs();
+      if (session && next.items.length > 0) {
+        void startChangesReview(
+          host,
+          session,
+          props.tab.target,
+          answer,
+          next.snapshot,
+          () =>
+            props.controller
+              .tabs()
+              .some((tab) => tab.kind === "changes" && tab.review === session),
+        );
+      }
       if (canUseCached) {
         void revalidateStatus(gen, next);
       }
@@ -652,7 +777,7 @@ export function CenterChangesTabView(props: {
     lastRefreshSeq = seq;
     untracked(() => {
       selectFilter(props.tab.filter ?? allChanges, true);
-      void loadAll(!isInitial);
+      void loadAll(!isInitial || Boolean(review()));
     });
   });
 
@@ -858,6 +983,8 @@ export function CenterChangesTabView(props: {
   const rows = computed(() =>
     changeRows({
       items: items(),
+      guide: guide(),
+      findings: ready() ? currentReport()?.findings : undefined,
       collapsed: collapsed(),
       diffs: diffs(),
       errors: diffErrors(),
@@ -885,7 +1012,12 @@ export function CenterChangesTabView(props: {
       (entry) => entry.kind === "file-header" && entry.fileKey === key,
     );
     if (index >= 0) {
-      listNode?.scrollToIndex({ index, viewPosition: 0, animated: false });
+      const step = rows().at(index - 1)?.kind === "review-step";
+      listNode?.scrollToIndex({
+        index: step ? index - 1 : index,
+        viewPosition: 0,
+        animated: false,
+      });
     }
   }
 
@@ -975,13 +1107,23 @@ export function CenterChangesTabView(props: {
         <If when={taskId() !== undefined}>
           <PluginActionSlot
             slot="changes.toolbar"
+            excludeActionId={review() ? CODE_REVIEW_ACTION_ID : undefined}
             compact
             tone="plain"
             context={() => reviewContext(taskId(), directoryId(), snapshot())}
-            onResult={(result) => {
-              if (isCodeReviewReport(result.data)) {
-                rememberReviewReport(host, result.data);
+            handleAction={(action) => {
+              if (action.id !== CODE_REVIEW_ACTION_ID) {
+                return false;
               }
+              props.controller.openChanges({
+                target: props.tab.target,
+                rootPath: resolvedRoot(),
+                repoLabel: props.tab.repoLabel,
+                committed: snapshot(),
+                baseline: baseline(),
+                guided: true,
+              });
+              return true;
             }}
           />
         </If>
@@ -990,7 +1132,7 @@ export function CenterChangesTabView(props: {
             label={uiText("finishingTouchesMenu")}
             value={uiText("finishingTouchesMenu")}
           >
-            <If when={selectedReviewCount() > 0}>
+            <If when={canSendReview() && selectedReviewCount() > 0}>
               <ActionItem
                 label={uiText("finishingFixSelected", {
                   count: selectedReviewCount(),
@@ -1002,6 +1144,7 @@ export function CenterChangesTabView(props: {
                       taskId: id,
                       target: props.tab.target,
                       kind: "fix_selected",
+                      report: currentReport(),
                     });
                   }
                 }}
@@ -1102,8 +1245,26 @@ export function CenterChangesTabView(props: {
         </If>
       </View>
 
+      <If when={allItems().length > 0 ? review() : undefined}>
+        {(state) => (
+          <ReviewGuide
+            total={allItems().length}
+            review={state()}
+            otherScope={otherScope()}
+            retry={() => {
+              review()?.set({ phase: "pending" });
+              void loadAll(true);
+            }}
+          />
+        )}
+      </If>
+
       <If
-        when={allItems().length > 0 && (options().length > 0 || query() !== "")}
+        when={
+          allItems().length > 0 &&
+          (!guide() || isFilteringChanges(filter())) &&
+          (options().length > 0 || query() !== "")
+        }
       >
         <View
           style={{
@@ -1160,9 +1321,13 @@ export function CenterChangesTabView(props: {
             }}
           >
             <Each of={items()} key={(item) => fileKeyOf(item)}>
-              {(item) => {
+              {(item, index) => {
                 const key = (): string => fileKeyOf(item());
-                const selected = (): boolean => activeFileKey() === key();
+                const selected = (): boolean =>
+                  activeFileKey() === key() ||
+                  (guide() !== undefined &&
+                    activeFileKey() === undefined &&
+                    index() === 0);
                 const counts = (): { plus: string; minus: string } =>
                   countsOf(item());
                 const mark = (): string => changeLetter(item().change);
@@ -1195,19 +1360,29 @@ export function CenterChangesTabView(props: {
                       flexShrink: 0,
                     }}
                   >
-                    <Label
-                      variant="caption"
-                      mono
-                      tone={
-                        mark() === "D"
-                          ? "red"
-                          : mark() === "A"
-                            ? "green"
-                            : "warning"
+                    <If
+                      when={guide()}
+                      else={
+                        <Label
+                          variant="caption"
+                          mono
+                          tone={changeTone(item().change)}
+                        >
+                          {mark()}
+                        </Label>
                       }
                     >
-                      {mark()}
-                    </Label>
+                      <If
+                        when={ready()?.read.has(item().path)}
+                        else={
+                          <Label variant="caption" mono tone="muted">
+                            {String(index() + 1)}
+                          </Label>
+                        }
+                      >
+                        <Icon name="check" size={icon.sm} tone="green" />
+                      </If>
+                    </If>
                     <Label
                       variant="caption"
                       mono
@@ -1216,12 +1391,12 @@ export function CenterChangesTabView(props: {
                     >
                       {navLabel(item())}
                     </Label>
-                    <If when={item().plus > 0}>
+                    <If when={!guide() && item().plus > 0}>
                       <Label variant="caption" mono tone="green">
                         {`+${counts().plus}`}
                       </Label>
                     </If>
-                    <If when={item().minus > 0}>
+                    <If when={!guide() && item().minus > 0}>
                       <Label variant="caption" mono tone="red">
                         {`−${counts().minus}`}
                       </Label>
@@ -1300,6 +1475,18 @@ export function CenterChangesTabView(props: {
             {(entry) => {
               const rowView = (
                 <>
+                  <If when={reviewRow(entry())}>
+                    {(line) => (
+                      <ReviewGuideRow
+                        line={line()}
+                        session={review()}
+                        report={currentReport()}
+                        canSend={canSendReview()}
+                        items={items()}
+                        jump={jumpToFile}
+                      />
+                    )}
+                  </If>
                   <If when={entry().kind === "file-header"}>
                     {() => {
                       const header = () =>

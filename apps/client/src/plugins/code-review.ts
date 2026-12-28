@@ -23,13 +23,13 @@ import {
 import { hostIdentity } from "../services/host-storage-key";
 import { problemText } from "../services/problem-text";
 import {
+  CODE_REVIEW_ACTION_ID,
   cachedReviewReport,
   isPluginActionActive,
+  matchesReviewSnapshot,
   rememberReviewReport,
   type ClientHost,
 } from "./triggers";
-
-const CODE_REVIEW_ACTION_ID = "yuki.code-review:run";
 
 export function isCodeReviewEnabled(host: ClientHost): boolean {
   return isPluginActionActive(host, CODE_REVIEW_ACTION_ID);
@@ -253,6 +253,12 @@ export function isReviewBaselineFresh(
   const isWorkingReview = report.headSha.includes("+wt:");
   const reportHeadBase = report.headSha.split("+wt:")[0] ?? "";
   const committedInfo = fresh.comparison?.committed;
+  if (
+    report.headSha.includes("+base:") &&
+    !matchesReviewSnapshot(report, committedInfo?.snapshot ?? null)
+  ) {
+    return { fresh: false };
+  }
   const parsedFresh = parseComparisonSnapshot(committedInfo?.snapshot);
   const freshHead = parsedFresh?.head;
 
@@ -418,9 +424,13 @@ export async function sendSelectedReviewFindings(
         })
         .catch(() => undefined);
     }
-    const latest =
-      cachedReviewReport(host, input.taskId, input.report.directoryId) ??
-      input.report;
+    const cached = cachedReviewReport(
+      host,
+      input.taskId,
+      input.report.directoryId,
+      baseline.committedSnapshot ?? null,
+    );
+    const latest = cached?.id === input.report.id ? cached : input.report;
     rememberReviewReport(host, {
       ...latest,
       findings: latest.findings.map((f) =>
@@ -454,11 +464,13 @@ export async function sendFinishingTouch(
     taskId: string;
     target: WorkspaceTarget;
     kind: FinishingTouchKind;
+    report?: CodeReviewReport | undefined;
   },
 ): Promise<boolean> {
   if (input.kind === "fix_selected") {
     const dirId = directoryIdOfTarget(input.target);
-    const report = cachedReviewReport(host, input.taskId, dirId);
+    const report =
+      input.report ?? cachedReviewReport(host, input.taskId, dirId);
     if (!report) {
       return false;
     }

@@ -77,9 +77,6 @@ function App() {
           onOpenTask={(id) => {
             opened.set(`task ${id}`);
           }}
-          onOpenInbox={() => {
-            opened.set("inbox");
-          }}
         />
         <View style={{ paddingTop: 240, gap: 8 }}>
           <Text>{notes.island() ? "island on" : "island off"}</Text>

@@ -3,6 +3,7 @@ import { UpgradeOverlay } from "../../src/app/upgrade-overlay";
 import { storedPalette } from "../../src/app/appearance-preferences";
 import type {
   BoardTaskDetail,
+  CodeReviewReport,
   MessageView,
   WorkspaceDiffView,
   WorkspacePullRequestDetails,
@@ -357,7 +358,11 @@ function Fixture(props: {
   host.address.set({ origin: "http://example.invalid" });
   const scenario = props.scenario || "changes";
   const git = scenario.startsWith("git-") || scenario === "group-git";
-  const taskScenario = scenario === "git-switch" ? "two" : scenario;
+  const guided = scenario.startsWith("git-review");
+  const taskScenario =
+    scenario === "git-switch" || scenario === "git-review-two"
+      ? "two"
+      : scenario;
   const task = taskOf(taskScenario === "same-names" ? "twins" : taskScenario);
   const links = scenario.startsWith("git-links");
   if (links) {
@@ -403,6 +408,7 @@ function Fixture(props: {
     });
   let tracking = false;
   let checkoutRevision = 0;
+  let reviewCalls = 0;
   const prScenario =
     scenario.startsWith("pr-") || scenario === "bug-review-child";
   const checks = scenario.startsWith("pr-checks");
@@ -484,6 +490,13 @@ function Fixture(props: {
     ...state,
     status: "open",
     ops: [
+      ...(guided
+        ? [
+            "plugins.invokeAction",
+            "codeReview.get",
+            "codeReview.setFindingStatus",
+          ]
+        : []),
       ...(links || scenario === "git-head" ? ["tasks.linkPullRequest"] : []),
       ...(subtasks ? ["tasks.createSubtask", "conversations.send"] : []),
       ...(scenario === "status-only"
@@ -515,7 +528,7 @@ function Fixture(props: {
             "taskWorkspace.pullRequest",
             "taskWorkspace.pullRequestDetails",
             "taskWorkspace.delivery",
-            ...(scenario === "git-read"
+            ...(scenario === "git-read" || scenario === "git-review-read"
               ? []
               : ["taskWorkspace.requestDelivery"]),
           ]
@@ -537,6 +550,30 @@ function Fixture(props: {
     ],
     targets: {
       ...state.targets,
+      ...(guided
+        ? {
+            plugins: {
+              version: 1,
+              revisions: {},
+              sections: {
+                actions: [
+                  {
+                    id: "yuki.code-review:run",
+                    pluginId: "yuki.code-review",
+                    label: "Code Review",
+                    labelKey: "pluginActionCodeReview",
+                    slots: [
+                      "task.review_banner",
+                      "changes.toolbar",
+                      "diff.toolbar",
+                    ],
+                    compact: true,
+                  },
+                ],
+              },
+            },
+          }
+        : {}),
       projects: {
         version: 1,
         revisions: {},
@@ -686,6 +723,7 @@ function Fixture(props: {
       directoryId?: string;
       text?: string;
       committed?: string;
+      context?: { committed?: string; directoryId?: string };
       branch?: string;
       refreshRemote?: boolean;
       image?: boolean;
@@ -810,6 +848,73 @@ function Fixture(props: {
           .join("/"),
       ]);
       return { taskId: task.id };
+    }
+    if (target === "plugins" && action === "invokeAction") {
+      sent.set([...sent(), JSON.stringify(args)]);
+      reviewCalls += 1;
+      if (
+        scenario === "git-review-two" &&
+        (callOptions?.timeoutMs ?? 30_000) <= 60_000
+      ) {
+        throw new Error("Review would time out before the reviewer finishes");
+      }
+      if (scenario === "git-review-retry" && reviewCalls === 1) {
+        throw new Error("Reviewer unavailable");
+      }
+      const committed = scope.context?.committed !== undefined;
+      const data: CodeReviewReport = {
+        id: committed ? "review-branch" : "review-login",
+        taskId: task.id,
+        directoryId: scope.context?.directoryId ?? "p1",
+        baseRef: committed ? "origin/main" : "HEAD",
+        headSha: committed ? "ccccccc+base:bbbbbbb" : "HEAD+wt:login",
+        reviewerLabel: "Reviewer",
+        reviewerModel: null,
+        summary: committed
+          ? "Check the committed policy."
+          : "Check login input before creating a session.",
+        guide:
+          scenario === "git-review-retry"
+            ? []
+            : [
+                {
+                  filePath: "src/login.ts",
+                  note: "Trace the validated user into login.",
+                },
+                { filePath: "src/policy.ts", note: "Check the access policy." },
+              ],
+        complete: scenario !== "git-review-retry",
+        standardsUsed: [],
+        findings:
+          scenario === "git-review-findings" ||
+          (scenario === "git-review-mixed" && !committed)
+            ? [
+                {
+                  id: "check-user",
+                  reportId: "review-login",
+                  filePath: "src/login.ts",
+                  side: "new",
+                  lineStart: 2,
+                  lineEnd: 2,
+                  severity: "medium",
+                  category: "correctness",
+                  title: "Check for a missing user",
+                  body: "An empty request has no user field.",
+                  status: "open",
+                  createdAt: start,
+                },
+              ]
+            : [],
+        cached: false,
+        createdAt: start,
+        updatedAt: start,
+      };
+      return {
+        ok: true,
+        kind: "diff_annotations",
+        data,
+        summary: data.summary,
+      };
     }
     if (target !== "taskWorkspace") {
       return undefined;
@@ -1385,12 +1490,34 @@ function Fixture(props: {
           });
         }
         const clean =
+          (scenario === "git-review-cleared" &&
+            checkoutRevision > 1 &&
+            stepCounter === 0) ||
+          scenario === "git-review-empty" ||
+          scenario === "git-review-committed" ||
           scenario === "git-pr" ||
           scenario === "git-dirty" ||
           scenario === "git-push";
         return {
           ...status,
           ...(clean ? { changes: [], plus: 0, minus: 0 } : {}),
+          ...(scenario === "git-review-committed" ||
+          scenario === "git-review-mixed"
+            ? {
+                comparison: {
+                  target: "origin/main",
+                  branches: ["origin/main"],
+                  custom: false,
+                  state: "ahead" as const,
+                  freshness: "fetched" as const,
+                  committed: {
+                    snapshot: "origin/main:aaaaaaa:bbbbbbb:ccccccc",
+                    changes: status.changes.slice(2, 3),
+                    truncated: false,
+                  },
+                },
+              }
+            : {}),
           ...(scenario === "git-head"
             ? { headSha: String(checkoutRevision) }
             : {}),
@@ -1536,6 +1663,29 @@ function Fixture(props: {
       };
     }
     if (action === "diff") {
+      if (
+        guided &&
+        call.path !== "src/login.ts" &&
+        call.path !== "src/policy.ts"
+      ) {
+        return { ...loginDiff, path: call.path, hunks: [], plus: 0, minus: 0 };
+      }
+      if (
+        scenario === "git-review-changed" &&
+        call.path === "src/login.ts" &&
+        stepCounter > 0
+      ) {
+        return {
+          ...loginDiff,
+          hunks: loginDiff.hunks.map((hunk) => ({
+            ...hunk,
+            lines: hunk.lines.map((line) => ({
+              ...line,
+              text: line.text.replace("await check(", "await validate("),
+            })),
+          })),
+        };
+      }
       // Nothing has a change to read where there is no repository.
       if (scenario === "plain") {
         throw new WireError("server", "not_a_repository", {

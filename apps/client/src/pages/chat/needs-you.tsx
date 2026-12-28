@@ -14,7 +14,7 @@ import { showToast, undoMs } from "../../components/toast";
 
 import { uiText } from "../../i18n";
 import type { OpenArtifactInput } from "../../services/artifacts";
-import { follow, useHost } from "../../services/host";
+import { useHost } from "../../services/host";
 import { rowFocus } from "../../services/inbox-trail";
 import {
   Disclosure,
@@ -40,9 +40,9 @@ import {
   NeedHeroCard,
   type NeedMessageKey,
   type NeedResolvedMeta,
-  NeedReportRow,
+  ScheduleResultRow,
 } from "./needs-you-item";
-import { needsYou, type Need, type Needs } from "./needs-you-model";
+import type { Need, Needs } from "../../services/needs-you";
 import {
   describeNeed,
   formatNeedTime,
@@ -64,40 +64,7 @@ interface Navigation {
   layout?: Layout;
   onTask: (id: string) => void;
   onConversation?: ((id: string) => void) | undefined;
-  onChannels?: (() => void) | undefined;
   onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
-}
-
-/** A single live projection feeds both the tab count and the panel, even while another tab is selected. */
-export function useNeedsYou(enabled: () => boolean): () => Needs {
-  const host = useHost();
-  follow(() =>
-    enabled() && host.can("channels.rejectPair") ? "channels" : undefined,
-  );
-  const tick = signal(0);
-  const entries = computed(() => {
-    tick();
-    return enabled()
-      ? needsYou(host, Date.now())
-      : { actions: [], reports: [], expiresAt: Infinity };
-  });
-  // A sleeping device may miss the host's expiry frame. Never replay a response on reconnect.
-  effect(() => {
-    const { expiresAt } = entries();
-    if (!Number.isFinite(expiresAt)) {
-      return;
-    }
-    const timer = setTimeout(
-      () => {
-        tick.update((n) => n + 1);
-      },
-      Math.max(1, expiresAt - Date.now()),
-    );
-    cleanup((): void => {
-      clearTimeout(timer);
-    });
-  });
-  return entries;
 }
 
 export function NeedsYou(props: Navigation): JSX.Element {
@@ -118,13 +85,13 @@ export function NeedsYou(props: Navigation): JSX.Element {
     props.actionSelection ?? signal<string | undefined>();
   const lastActionIndex = signal(0);
 
-  const drawerScope = signal<"actions" | "reports" | undefined>();
+  const drawerScope = signal<"actions" | "results" | undefined>();
   const drawerId = signal<string | undefined>();
   const drawerFallbackIndex = signal(0);
 
   const feedbackById = signal<Record<string, string>>({});
   const returningById = signal<Record<string, boolean>>({});
-  const reportsOpen = signal(props.items.actions.length === 0);
+  const resultsOpen = signal(props.items.actions.length === 0);
   const markingAllRead = signal(false);
 
   const heroCooling = signal(false);
@@ -163,7 +130,7 @@ export function NeedsYou(props: Navigation): JSX.Element {
   });
 
   const drawerList = computed<Need[]>(() =>
-    drawerScope() === "reports" ? props.items.reports : props.items.actions,
+    drawerScope() === "results" ? props.items.results : props.items.actions,
   );
   const drawerSelection = computed(() =>
     resolveNeedSelection(
@@ -200,10 +167,10 @@ export function NeedsYou(props: Navigation): JSX.Element {
     }
   });
 
-  // Auto-expand FYI reports whenever no blocking actions remain.
+  // Auto-expand scheduled run results whenever no blocking actions remain.
   effect(() => {
-    if (props.items.actions.length === 0 && props.items.reports.length > 0) {
-      reportsOpen.set(true);
+    if (props.items.actions.length === 0 && props.items.results.length > 0) {
+      resultsOpen.set(true);
     }
   });
 
@@ -232,53 +199,34 @@ export function NeedsYou(props: Navigation): JSX.Element {
   });
 
   function canOpenSource(item: Need): boolean {
-    if (item.kind === "permission") {
-      return Boolean(props.onChannels);
-    }
-    if (
-      item.conversationId !== undefined &&
-      item.conversationId !== "" &&
-      props.onConversation &&
-      (item.taskId === undefined ||
-        item.taskId === "" ||
-        item.kind === "report")
-    ) {
-      return true;
-    }
-    return Boolean(item.taskId);
+    return (
+      Boolean(item.taskId) ||
+      (Boolean(item.conversationId) && Boolean(props.onConversation))
+    );
   }
 
   function openSource(item: Need): void {
-    if (item.kind === "permission") {
-      return props.onChannels?.();
+    const { conversationId = "", messageId = "", taskId = "" } = item;
+    if (conversationId !== "" && messageId !== "") {
+      rowFocus.set({ conversationId, messageId });
     }
-    if (
-      item.conversationId !== undefined &&
-      item.conversationId !== "" &&
-      item.messageId !== undefined &&
-      item.messageId !== ""
-    ) {
-      rowFocus.set({
-        conversationId: item.conversationId,
-        messageId: item.messageId,
-      });
-    }
-    if (
-      item.conversationId !== undefined &&
-      item.conversationId !== "" &&
-      props.onConversation &&
-      (item.taskId === undefined ||
-        item.taskId === "" ||
-        item.kind === "report")
-    ) {
-      props.onConversation(item.conversationId);
-    } else if (item.taskId !== undefined && item.taskId !== "") {
-      props.onTask(item.taskId);
+    if (taskId !== "") {
+      props.onTask(taskId);
+    } else if (conversationId !== "" && props.onConversation) {
+      if (item.kind === "schedule") {
+        void host.action(async () => {
+          await host.call("inbox", "markRead", {
+            ids: [item.id],
+            unread: false,
+          });
+        });
+      }
+      props.onConversation(conversationId);
     }
   }
 
   function openDrawer(
-    scope: "actions" | "reports",
+    scope: "actions" | "results",
     item: Need,
     index: number,
     options?: { returning?: boolean },
@@ -389,7 +337,7 @@ export function NeedsYou(props: Navigation): JSX.Element {
     // Briefly guard hero-card mutating actions after a direct hero resolution advances to another item.
     if (
       !drawerScope() &&
-      item.kind !== "report" &&
+      item.kind !== "schedule" &&
       props.items.actions.some((entry) => entry.id !== item.id)
     ) {
       triggerHeroCooldown();
@@ -397,7 +345,7 @@ export function NeedsYou(props: Navigation): JSX.Element {
     showNeedToast(uiText(toastKey), meta?.undo);
   }
 
-  async function markAllReportsRead(): Promise<void> {
+  async function markAllResultsRead(): Promise<void> {
     if (
       markingAllRead() ||
       host.state().status !== "open" ||
@@ -405,7 +353,7 @@ export function NeedsYou(props: Navigation): JSX.Element {
     ) {
       return;
     }
-    const ids = props.items.reports.map((entry) => entry.id);
+    const ids = props.items.results.map((entry) => entry.id);
     if (ids.length === 0) {
       return;
     }
@@ -423,13 +371,6 @@ export function NeedsYou(props: Navigation): JSX.Element {
     } finally {
       markingAllRead.set(false);
     }
-  }
-
-  function queueTitleFor(item: Need): string {
-    if (item.kind === "permission") {
-      return `${uiText("needsPermission")} · ${item.origin}`;
-    }
-    return describeNeed(item).title;
   }
 
   return (
@@ -458,6 +399,9 @@ export function NeedsYou(props: Navigation): JSX.Element {
                 }}
                 onOpenDrawer={() => {
                   openDrawer("actions", entry(), activeAction().index);
+                }}
+                onOpenSource={() => {
+                  openSource(entry());
                 }}
                 onOpenFeedback={() => {
                   openDrawer("actions", entry(), activeAction().index, {
@@ -507,11 +451,9 @@ export function NeedsYou(props: Navigation): JSX.Element {
                 const isSelected = (): boolean =>
                   activeAction().id === entry().id;
                 const info = (): NeedPresentation => describeNeed(entry());
-                const title = (): string => queueTitleFor(entry());
+                const title = (): string => info().title;
                 const time = (): { short: string; full: string } =>
                   formatNeedTime(entry(), now());
-                const tooltipTitle = (): string =>
-                  entry().kind === "permission" ? info().title : title();
                 const tooltipMeta = (): string =>
                   [
                     uiText(needKindLabel[entry().kind]),
@@ -566,7 +508,7 @@ export function NeedsYou(props: Navigation): JSX.Element {
                         style={{ maxWidth: tooltipMaxWidth, gap: space[4] }}
                       >
                         <Label variant="small" weight={weight.medium}>
-                          {tooltipTitle()}
+                          {title()}
                         </Label>
                         <Label variant="caption" tone="muted">
                           {tooltipMeta()}
@@ -617,12 +559,17 @@ export function NeedsYou(props: Navigation): JSX.Element {
         </View>
       </If>
 
-      {/* Partition C: Collapsible FYI reports (borderless section header, zero double borders) */}
-      <If when={props.items.reports.length > 0}>
-        <View testID="needs-reports-fold" style={{ gap: space[4] }}>
-          <Disclosure.Root open={reportsOpen} onOpenChange={reportsOpen.set}>
+      {/* Partition C: Collapsible scheduled run results (borderless section header, zero double borders) */}
+      <If when={props.items.results.length > 0}>
+        <View testID="needs-results-fold" style={{ gap: space[4] }}>
+          <Disclosure.Root
+            open={resultsOpen}
+            onOpenChange={(open) => {
+              resultsOpen.set(open);
+            }}
+          >
             <View
-              testID="needs-reports-header"
+              testID="needs-results-header"
               style={{
                 ...row,
                 justifyContent: "space-between",
@@ -631,8 +578,8 @@ export function NeedsYou(props: Navigation): JSX.Element {
               }}
             >
               <Disclosure.Trigger
-                label={uiText("needsReports", {
-                  count: props.items.reports.length,
+                label={uiText("needsResults", {
+                  count: props.items.results.length,
                 })}
                 style={{
                   flex: 1,
@@ -653,14 +600,14 @@ export function NeedsYou(props: Navigation): JSX.Element {
                     fontVariant: ["tabular-nums"],
                   }}
                 >
-                  {uiText("needsReports", {
-                    count: props.items.reports.length,
+                  {uiText("needsResults", {
+                    count: props.items.results.length,
                   })}
                 </Label>
               </Disclosure.Trigger>
-              <If when={reportsOpen() && props.items.reports.length > 1}>
+              <If when={resultsOpen() && props.items.results.length > 1}>
                 <Button
-                  testID="needs-reports-mark-all-read"
+                  testID="needs-results-mark-all-read"
                   tone="ghost"
                   labelTone="muted"
                   hoverTone="ink"
@@ -670,13 +617,13 @@ export function NeedsYou(props: Navigation): JSX.Element {
                   accessibilityLabel={uiText("inboxMarkAllRead")}
                   disabled={markingAllRead() || host.state().status !== "open"}
                   busy={markingAllRead()}
-                  onPress={() => void markAllReportsRead()}
+                  onPress={() => void markAllResultsRead()}
                 />
               </If>
             </View>
             <Disclosure.Content>
               <View
-                testID="needs-reports-box"
+                testID="needs-results-box"
                 style={{
                   backgroundColor: c().canvas,
                   borderWidth: border.hair,
@@ -685,15 +632,19 @@ export function NeedsYou(props: Navigation): JSX.Element {
                   overflow: "hidden",
                 }}
               >
-                <Each of={props.items.reports} key={(entry) => entry.id}>
+                <Each of={props.items.results} key={(entry) => entry.id}>
                   {(entry, index) => (
-                    <NeedReportRow
+                    <ScheduleResultRow
                       item={entry()}
                       first={index() === 0}
                       now={now()}
                       phone={phone()}
-                      onOpenDrawer={() => {
-                        openDrawer("reports", entry(), index());
+                      onOpen={() => {
+                        if (canOpenSource(entry())) {
+                          openSource(entry());
+                        } else {
+                          openDrawer("results", entry(), index());
+                        }
                       }}
                       onResolved={handleResolved}
                     />

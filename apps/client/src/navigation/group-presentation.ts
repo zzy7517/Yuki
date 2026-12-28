@@ -34,7 +34,6 @@ export interface GroupRowProps {
   running?: boolean;
   activityAt?: number;
   linkedProjects?: string;
-  locate?: { id: string };
   /** A row inside a project or archived section. */
   branch?: boolean;
   /** What the chat is besides its name (the global Leader's door), said quietly after it. */

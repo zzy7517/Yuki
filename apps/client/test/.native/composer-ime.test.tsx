@@ -11,7 +11,8 @@ for (const prefix of ["你", "你好"]) {
         height: 900,
       });
       const editor = "id:editor";
-      await app.waitFor("text:Core team");
+      await app.press("label:Expand Website");
+      await app.waitFor("id:project-task-task-a");
       await app.press("label:#481 Row A");
       await app.type(editor, prefix);
       expect(app.texts()).toContain(prefix);

@@ -402,7 +402,12 @@ export function WorkspaceDiff(props: {
   const fileReviewReport = (): CodeReviewReport | undefined => {
     const taskId = reviewTaskId();
     return taskId !== undefined && taskId !== "" && reviewEnabled()
-      ? cachedReviewReport(host, taskId, reviewDirId())
+      ? cachedReviewReport(
+          host,
+          taskId,
+          reviewDirId(),
+          state.opened?.()?.committed ?? null,
+        )
       : undefined;
   };
   const fileFindings = computed<CodeReviewFinding[]>(() => {

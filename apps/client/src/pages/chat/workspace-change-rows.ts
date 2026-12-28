@@ -1,4 +1,5 @@
 import type {
+  CodeReviewFinding,
   WorkspaceChangeView,
   WorkspaceDiffView,
 } from "@yuki/client-contracts";
@@ -11,7 +12,34 @@ export function fileKeyOf(
   return JSON.stringify([item.path, item.from]);
 }
 
+export type ReviewRow =
+  | {
+      key: string;
+      kind: "review-finding";
+      finding: CodeReviewFinding;
+    }
+  | {
+      key: string;
+      kind: "review-step";
+      note: string;
+      index: number;
+    }
+  | {
+      key: string;
+      kind: "review-read";
+      item: WorkspaceChangeView;
+    };
+
+export function reviewRow(entry: WaterfallRow): ReviewRow | undefined {
+  return entry.kind === "review-finding" ||
+    entry.kind === "review-step" ||
+    entry.kind === "review-read"
+    ? entry
+    : undefined;
+}
+
 export type WaterfallRow =
+  | ReviewRow
   | {
       key: string;
       kind: "file-header";
@@ -71,6 +99,8 @@ export type WaterfallRow =
     };
 
 interface ChangeRowsInput {
+  findings?: readonly CodeReviewFinding[] | undefined;
+  guide?: ReadonlyMap<string, string> | undefined;
   items: readonly WorkspaceChangeView[];
   collapsed: ReadonlySet<string>;
   diffs: ReadonlyMap<string, WorkspaceDiffView>;
@@ -94,6 +124,32 @@ function appendDiffLines(
 ): void {
   const { split, folded, expandedFolds } = input;
   const drawing = diffDrawingOf(view, split);
+  // Number old and new lines separately, including replacements at the same offset.
+  const anchors = new Map<number, CodeReviewFinding[]>();
+  for (const finding of input.findings ?? []) {
+    if (
+      finding.status === "dismissed" ||
+      finding.filePath !== item.path ||
+      finding.filePath !== view.path
+    ) {
+      continue;
+    }
+    const key = finding.side === "old" ? -finding.lineStart : finding.lineStart;
+    anchors.set(key, [...(anchors.get(key) ?? []), finding]);
+  }
+  function appendFindings(line: number): void {
+    const findings = anchors.get(line);
+    if (findings) {
+      for (const finding of findings) {
+        list.push({
+          key: `finding:${finding.id}`,
+          kind: "review-finding",
+          finding,
+        });
+      }
+      anchors.delete(line);
+    }
+  }
   if (!drawing.count && !deleted && !view.truncated && !drawing.rows.length) {
     list.push({
       key: `notice:${fileKey}:empty`,
@@ -109,7 +165,17 @@ function appendDiffLines(
     if (
       hidden !== undefined &&
       Boolean(hidden) &&
-      !expandedFolds.has(foldKey)
+      !expandedFolds.has(foldKey) &&
+      !(
+        anchors.size > 0 &&
+        drawing.rows
+          .slice(i, i + hidden)
+          .some(
+            ({ pair }) =>
+              anchors.has(-(pair?.left?.old ?? 0)) ||
+              anchors.has(pair?.left?.new ?? 0),
+          )
+      )
     ) {
       list.push({
         key: `fold:${foldKey}`,
@@ -139,6 +205,10 @@ function appendDiffLines(
         binary: view.binary,
         split,
       });
+      if (anchors.size > 0) {
+        appendFindings(-(entry.pair.left?.old ?? 0));
+        appendFindings(entry.pair.right?.new ?? entry.pair.left?.new ?? 0);
+      }
     }
     i++;
   }
@@ -196,6 +266,15 @@ export function changeRows(input: ChangeRowsInput): WaterfallRow[] {
   for (const [i, item] of input.items.entries()) {
     const fileKey = fileKeyOf(item);
     const collapsed = input.collapsed.has(fileKey);
+    const note = input.guide?.get(item.path);
+    if (note !== undefined && note !== "") {
+      list.push({
+        key: `step:${fileKey}`,
+        kind: "review-step",
+        note,
+        index: i,
+      });
+    }
     list.push({
       key: `header:${fileKey}`,
       kind: "file-header",
@@ -205,6 +284,13 @@ export function changeRows(input: ChangeRowsInput): WaterfallRow[] {
     });
     if (!collapsed) {
       appendFileBody(list, input, item, fileKey);
+      if (
+        input.guide &&
+        input.diffs.has(fileKey) &&
+        !input.errors.has(fileKey)
+      ) {
+        list.push({ key: `read:${fileKey}`, kind: "review-read", item });
+      }
     }
     if (i + 1 < input.items.length) {
       list.push({ key: `spacer:${fileKey}`, kind: "file-spacer", fileKey });

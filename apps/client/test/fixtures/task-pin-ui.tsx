@@ -337,7 +337,6 @@ function Fixture() {
                   collapsed={false}
                   onToggle={() => {}}
                   taskId={activeTaskId()}
-                  onOpenInboxTask={() => {}}
                   taskLinks={createTaskLinks(host, (id) => {
                     activeTaskId.set(id);
                     page.set("tasks");
