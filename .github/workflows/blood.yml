@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: blood-platform-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   platform:
     runs-on: ${{ matrix.os }}
@@ -23,7 +27,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        # Match the Mac release runner to avoid arm64 capacity timeouts.
+        os: [macos-15-intel, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
