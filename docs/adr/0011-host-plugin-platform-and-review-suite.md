@@ -20,6 +20,6 @@
      - 宿主拦截 Slash 命令（如 `/review`）：由 `apps/host/src/conversations/slash.ts`、`Engine.send` 与 `apps/client/src/pages/chat/composer.tsx` 共同拦截，在任务聊天等声明作用域内触发且绝不透传给 Worker CLI。
    - 不引入新配置 DSL，直接复用仓库既有的 `AGENTS.md`、`docs/code-standards.md`、`LESSONS.md`。
 3. **只读研发插件与核心契约边界**：
-   - **`yuki.code-review`**（`apps/host/src/plugins/code-review/`）：按需触发独立异构只读二视角审查，无需订阅任务事件，不污染主 Worker 上下文；按 `(taskId, directoryId, baseRef, headSha)` 持久化结构化 Findings 到独立 SQLite（`plugins/code-review.db`）；行间建议卡勾选后统一复用带 HEAD/Diff 一致性校验的 `conversations.send` 通道交由 Worker 修复，Finishing Touches 同样仅发受控消息。
+   - **`yuki.code-review`**（`apps/host/src/plugins/code-review/`）：按需触发独立异构只读二视角审查，无需订阅任务事件，不污染主 Worker 上下文；按 `(taskId, directoryId, baseRef, headSha)` 持久化结构化 Findings 到独立 SQLite（`plugins/code-review.db`）；用户勾选行间建议并点击发送后，客户端校验 HEAD 和 Diff 的一致性，再通过 `conversations.send` 交由 Worker 修复。
    - **Priority 与 Next Action 核心契约解耦**：基础的 Priority（人工置顶 `pinned` + 下游阻塞数 `downstreamBlockCount`）与 Next Action（`deriveTaskNextAction`）直接落入核心任务与收件箱契约。
    - 原先随同引入的 `yuki.diff-explain` 与 `yuki.triage` 内置插件已移除；宿主启动自动忽略存量数据库里残留的 `plugins.enabled.*` 开关记录与旧插件文件，客户端在连接旧主机时也忽略这两项退役插件及其动作。

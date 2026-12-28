@@ -12,10 +12,16 @@ import {
   Badge,
   CheckControl,
 } from "../ui";
-import type { CodeReviewFinding } from "@yuki/client-contracts";
-import { View, type JSX } from "nsh";
+import type {
+  CodeReviewFinding,
+  CodeReviewReport,
+  WorkspaceTarget,
+} from "@yuki/client-contracts";
+import { signal, View, type JSX } from "nsh";
 
 import { uiText } from "../i18n";
+import { useHost } from "../services/host";
+import { sendSelectedReviewFindings, taskIdOfTarget } from "./code-review";
 
 function severityTone(
   severity: CodeReviewFinding["severity"],
@@ -138,5 +144,50 @@ export function ReviewFindingCard(props: {
         )}
       </If>
     </View>
+  );
+}
+
+export function SendReviewFindingsButton(props: {
+  target: WorkspaceTarget | undefined;
+  report: CodeReviewReport | undefined;
+  findings: readonly CodeReviewFinding[];
+}): JSX.Element {
+  const host = useHost();
+  const sending = signal(false);
+  async function sendCheckedToWorker(): Promise<void> {
+    const { target, report, findings } = props;
+    const taskId = taskIdOfTarget(target);
+    if (
+      taskId === undefined ||
+      taskId === "" ||
+      !report ||
+      !target ||
+      sending()
+    ) {
+      return;
+    }
+    sending.set(true);
+    try {
+      await sendSelectedReviewFindings(host, {
+        taskId,
+        target,
+        report,
+        findings,
+      });
+    } finally {
+      sending.set(false);
+    }
+  }
+  return (
+    <Button
+      label={uiText("reviewSendSelected", {
+        count: props.findings.length,
+      })}
+      icon="arrowUp"
+      tone="primary"
+      size={control.sm}
+      busy={sending()}
+      onPress={() => void sendCheckedToWorker()}
+    />
   );
 }

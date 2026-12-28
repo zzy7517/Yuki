@@ -184,7 +184,8 @@ test("linked PR review on finished tasks stays read-only and closing the picker 
   );
   expect(requests(app)).not.toContain("tasks.linkPullRequest");
   expect(requests(app)).not.toContain("conversations.send");
-  expect(app.shows("label:Finishing touches")).toBe(false);
+  expect(app.shows("label:Include in fix")).toBe(false);
+  expect(app.shows("label:Send 1 selected to worker")).toBe(false);
 });
 
 test("linked PR refresh keeps the last snapshot and reading progress on failure, then resets for a new version", async () => {
@@ -357,6 +358,26 @@ test("task review places findings under the cited line and sends nothing when ch
   await app.waitUntil(() => !app.shows(card));
   expect(requests(app)).toContain("codeReview.setFindingStatus");
   expect(requests(app)).not.toContain("conversations.send");
+});
+
+test("the changes header offers only an explicit send for checked findings", async () => {
+  const app = await openAt("git-review-findings");
+  await app.waitFor(review);
+  await app.press(review);
+  const check = "id:review-finding-card-check-user >> label:Include in fix";
+  const send = "id:center-changes-header >> label:Send 1 selected to worker";
+  await app.waitFor(check);
+  expect(app.shows("id:center-changes-header >> label:Finishing touches")).toBe(
+    false,
+  );
+  expect(app.shows(send)).toBe(false);
+  await app.press(check);
+  await app.waitFor(send);
+  expect(requests(app)).not.toContain("conversations.send");
+  await app.press(send);
+  await app.waitUntil(() => !app.shows(send));
+  expect(requests(app).split("conversations.send").length).toBe(2);
+  expect(requests(app)).toContain("codeReview.setFindingStatus");
 });
 
 test("task review uses the exact committed comparison on a clean checkout", async () => {

@@ -144,7 +144,7 @@
 
 批注栏默认只附带选中行前后的必要上下文，在可编辑预览中列出多仓库或目录标识、相对路径、修改前后侧、行号与比较基准（未提交的 `HEAD` 到工作区，或已提交分支对比快照），不会覆盖任务聊天输入框里的未发草稿。确认「发送批注」后，客户端重新读取所选仓库的状态和文件差异，核对选区上下文、比较基准和当前执行者。即使选中行没变，未提交批注所依据的 HEAD 变更也需要重新选行。核对通过后，消息沿用任务执行会话的 `conversations.send` 投递给当前执行者（执行者忙碌时可选插话或排队）；点「取消」或按 Esc 不发送。切换任务互不串发；若底层差异或比较基准变动、任务归档、状态不可执行或没有可用执行者，界面会保留已写内容并提示原因，网络失败后重试复用同一客户端消息 ID 避免重复投递。
 
-## 独立二视角代码审查与收尾动作
+## 独立二视角代码审查
 
 「审阅改动」复用「查看全部」的[变更总览标签页](../../apps/client/src/pages/chat/center-changes-tab.tsx)。只点「查看全部」可以直接读差异，点顶栏的「代码审查」也会进入同一份[原位导览](../../apps/client/src/pages/chat/workspace-review-guide.tsx)。等待审查或审查失败时仍可读代码。打开导览不会创建 PR、修改代码或发送消息。
 
@@ -154,7 +154,7 @@
 
 启用内置宿主插件 `yuki.code-review`（[code-review/index.ts](../../apps/host/src/plugins/code-review/index.ts)）后，任务「审核中」横幅（[task-chat-layout.tsx](../../apps/client/src/pages/tasks/task-chat-layout.tsx)）、「查看全部」顶栏（[center-changes-tab.tsx](../../apps/client/src/pages/chat/center-changes-tab.tsx)）、单文件 Diff 工具栏（[workspace-diff.tsx](../../apps/client/src/pages/chat/workspace-diff.tsx)）、`Cmd/Ctrl+K` 与 `/review` 均可触发独立只读审查（自动读取工作区 `AGENTS.md` / `docs/code-standards.md` / `LESSONS.md`，优先选用异构模型并在独立 `conversationId: null` 只读会话中运行，不污染主 Worker 上下文）。审查结果按 `(taskId, directoryId, baseRef, headSha)` 保存在独立的 SQLite 数据库中。
 
-在变更总览和单文件 Diff 中，[建议卡](../../apps/client/src/plugins/review-finding-card.tsx)紧跟对应的代码行。勾选只记录本地选择。用户明确选择修复时，客户端[复检工作区 HEAD 和每个文件的实时差异](../../apps/client/src/plugins/code-review.ts)，再通过 `conversations.send` 发给当前执行者。「查看全部」顶栏的「收尾动作」可以修复已勾选的建议、补充单元测试、同步基准并解冲突，或按项目规范精简。这些动作都由执行者处理，客户端不会自动修改或合并代码。停用插件或连接旧主机时自动退回原有差异与瀑布流体验。
+在变更总览和单文件 Diff 中，[建议卡](../../apps/client/src/plugins/review-finding-card.tsx)紧跟对应的代码行。勾选建议后，变更总览顶栏或单文件 Diff 的发送栏才会显示发送按钮。点击发送时，客户端[复检工作区 HEAD 和每个文件的实时差异](../../apps/client/src/plugins/code-review.ts)，再通过 `conversations.send` 把勾选的建议发给当前执行者。停用插件或连接旧主机时自动退回原有差异与瀑布流体验。
 
 [审查](../../apps/host/src/plugins/diff-reports.ts)按实际差异区分工作区版本。改动行数相同也会刷新报告。工作区包含二进制或截断的差异时不复用旧报告。已提交的差异按合并基点和 HEAD 区分。单文件复审只替换该文件的结论。单文件报告、截断的审查和覆盖范围不明的旧报告都不能用于全量缓存。见[复盘 069](../../postmortem/069-incomplete-review-cache.md)。
 
