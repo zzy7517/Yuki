@@ -278,6 +278,22 @@ test("reads one JSON line at a time across chunk boundaries", async () => {
   assert.equal(JSON.parse(await third).type, "notification");
 });
 
+// The bug this pins: a notification and an answer arriving in one read, the notification first,
+// lost the answer (nobody was waiting for it yet), and the request hung for its whole timeout.
+test("a line that arrives before anyone asks for it is kept for the next one", async () => {
+  const stream = new PassThrough();
+  const next = jsonLineReader(stream);
+  const first = next();
+  stream.write(
+    '{"type":"notification"}\n{"id":"1","ok":true,"result":{}}\n{"id":"2","ok":true,"result":{}}\n',
+  );
+  assert.equal(JSON.parse(await first).type, "notification");
+  assert.equal(JSON.parse(await next()).id, "1");
+  assert.equal(JSON.parse(await next()).id, "2");
+  stream.write('{"id":"3"}\n');
+  assert.equal(JSON.parse(await next()).id, "3");
+});
+
 test("the smoke test needs a Mac too", async () => {
   await assert.rejects(
     smokeComputerUseHelper("/nowhere/Yuki Computer Use.app", {

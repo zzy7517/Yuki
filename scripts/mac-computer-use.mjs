@@ -232,10 +232,23 @@ export function assertComputerUseApp(app) {
   }
 }
 
-/** One line at a time off a stream, as the helper protocol is framed. */
+/**
+ * One line at a time off a stream, as the helper protocol is framed. A line that arrives before
+ * anyone asks for it is kept for the next one: a notification can come in the same read as the
+ * answer to a request, in either order, and dropping the answer waits a whole timeout for it.
+ */
 export function jsonLineReader(stream) {
   const waiting = [];
+  const arrived = [];
   let buffer = "";
+  const deliver = (line) => {
+    const reader = waiting.shift();
+    if (reader === undefined) {
+      arrived.push(line);
+    } else {
+      reader(line);
+    }
+  };
   stream.on("data", (chunk) => {
     buffer += chunk.toString("utf8");
     for (
@@ -243,12 +256,15 @@ export function jsonLineReader(stream) {
       end !== -1;
       end = buffer.indexOf("\n")
     ) {
-      const line = buffer.slice(0, end);
+      deliver(buffer.slice(0, end));
       buffer = buffer.slice(end + 1);
-      waiting.shift()?.(line);
     }
   });
   return () => {
+    const kept = arrived.shift();
+    if (kept !== undefined) {
+      return Promise.resolve(kept);
+    }
     const index = buffer.indexOf("\n");
     if (index !== -1) {
       const line = buffer.slice(0, index);
