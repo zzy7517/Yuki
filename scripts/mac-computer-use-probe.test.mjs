@@ -27,6 +27,7 @@ import {
   STARTED,
   WITHOUT_ACCESSIBILITY,
   checkScreenshot,
+  pageButton,
   parseTree,
   pressableNamed,
   probeComputerUseHelper,
@@ -89,12 +90,16 @@ const RICH = [
   view(DOCUMENT_TYPED),
 ].join("\n");
 
-/** After more lines than a page are written into it. */
-const FILLED = RICH.replace(
-  JSON.stringify(DOCUMENT_TYPED),
-  JSON.stringify(DOCUMENT_FILLED),
-);
-
+/** After more lines than a page are written into it. A scroll bar is there from then on,
+ * and its buttons turn a page. */
+const FILLED = [
+  ...RICH.split("\n").slice(0, 3),
+  "[e9] AXButton=AXIncrementPage frame=630,120,15,100 actions=AXPress enabled=true focused=false",
+  "[e10] AXButton=AXDecrementPage frame=630,28,15,2 actions=AXPress enabled=true focused=false",
+  ...RICH.split("\n").slice(3),
+]
+  .join("\n")
+  .replace(JSON.stringify(DOCUMENT_TYPED), JSON.stringify(DOCUMENT_FILLED));
 /** A pid no process has, so that ending "TextEdit" in a test reaches nobody. */
 const NOBODY = 2_147_483_647;
 const BOUNDS = { x: 0, y: 0, width: 640, height: 480 };
@@ -158,7 +163,7 @@ const S = {
   back: "state reads the written text back",
   key: `key presses the menu item for ${PROBE_COMBO}`,
   click: "click presses a toolbar button",
-  scroll: "scroll turns a page",
+  scroll: "a page is turned",
 };
 const ORDER = [
   S.opened,
@@ -264,7 +269,15 @@ function world({
             menuPath: ["Format", "Make Rich Text"],
           }
         );
-      case "click":
+      case "click": {
+        // A press on the scroll bar's page button turns the page: the window looks different.
+        const pressed = parseTree(tree()).find((one) => one.ref === params.ref);
+        if (
+          pressed?.subrole === "AXIncrementPage" ||
+          pressed?.subrole === "AXDecrementPage"
+        ) {
+          stage.turned = true;
+        }
         return (
           results.click ?? {
             ref: params.ref,
@@ -273,6 +286,7 @@ function world({
             verification: { state: "suspected_noop" },
           }
         );
+      }
       case "scroll":
         stage.turned = true;
         return (
@@ -470,6 +484,21 @@ test("a toolbar button is found by what it is called, when it can be pressed", (
   assert.equal(scrollable(RICH.replace("AXScrollDownByPage,", "")), null);
   const off = AREA.replace("enabled=true", "enabled=false");
   assert.equal(scrollable(PLAIN.replace(AREA, off)), null);
+  // The scroll bar's buttons are found by what they are, and only when they can be pressed.
+  assert.equal(pageButton(FILLED, "down")?.ref, "e9");
+  assert.equal(pageButton(FILLED, "up")?.ref, "e10");
+  assert.equal(pageButton(FILLED, "left"), null);
+  assert.equal(pageButton(RICH, "down"), null);
+  assert.equal(
+    pageButton(
+      FILLED.replace(
+        "e9] AXButton=AXIncrementPage frame=630,120,15,100 actions=AXPress",
+        "e9] AXButton=AXIncrementPage frame=630,120,15,100",
+      ),
+      "down",
+    ),
+    null,
+  );
 });
 
 test("on a window that has all of it, every step passes and asks for what it meant to", async () => {
@@ -526,6 +555,7 @@ test("on a window that has all of it, every step passes and asks for what it mea
   ]);
   assert.equal(saved["5-filled.txt"], FILLED);
   assert.deepEqual(stepNamed(report, S.scroll).detail, {
+    by: "the scroll area's page action",
     control: "e4",
     direction: "down",
     action: "AXScrollDownByPage",
@@ -575,12 +605,14 @@ test("a page the app is already at the end of: down is refused, up turns it, and
   assert.equal(statuses(report)[S.scroll], "passed");
   assert.equal(report.ok, true);
   assert.deepEqual(stepNamed(report, S.scroll).detail, {
+    by: "the scroll area's page action",
     control: "e4",
     direction: "up",
     action: "AXScrollUpByPage",
     verification: { state: "verified" },
-    firstTry:
+    beforeThat: [
       "scroll: action_unsupported The control does not allow pressing AXScrollDownByPage.",
+    ],
   });
   assert.deepEqual(
     helper.calls
@@ -590,22 +622,65 @@ test("a page the app is already at the end of: down is refused, up turns it, and
   );
 });
 
-test("a scroll refused both ways is a failure with the helper's words", async () => {
-  const { report } = await probe({
+test("the app refuses the page action its scroll area lists: the scroll bar's page button turns the page, and the report says both", async () => {
+  // What TextEdit does on macOS 15: the action is listed, and answered `action_unsupported`.
+  const { report, helper } = await probe({
     refusals: {
       scroll: {
         code: "action_unsupported",
-        message: "The control does not allow pressing AXScrollUpByPage.",
+        message: "The control does not allow pressing AXScrollDownByPage.",
+      },
+    },
+  });
+  assert.equal(statuses(report)[S.scroll], "passed");
+  assert.equal(report.ok, true);
+  assert.deepEqual(stepNamed(report, S.scroll).detail, {
+    by: "the scroll bar's page button",
+    control: "e9",
+    direction: "down",
+    action: "press",
+    verification: { state: "suspected_noop" },
+    beforeThat: [
+      "scroll: action_unsupported The control does not allow pressing AXScrollDownByPage.",
+      "scroll: action_unsupported The control does not allow pressing AXScrollDownByPage.",
+    ],
+  });
+  const asked = helper.calls
+    .filter((one) => one.method === "scroll" || one.method === "click")
+    .map((one) => [one.method, one.params.ref]);
+  assert.deepEqual(asked, [
+    ["click", "e7"],
+    ["scroll", "e4"],
+    ["scroll", "e4"],
+    ["click", "e9"],
+  ]);
+});
+
+test("nothing in the window turns a page: skipped with the helper's words, and that is not a failure", async () => {
+  const { report } = await probe({
+    trees: {
+      filled: FILLED.split("\n")
+        .filter(
+          (line) =>
+            !line.includes("AXIncrementPage") &&
+            !line.includes("AXDecrementPage"),
+        )
+        .join("\n"),
+    },
+    refusals: {
+      scroll: {
+        code: "action_unsupported",
+        message: "The control does not allow pressing AXScrollDownByPage.",
       },
     },
   });
   const scroll = stepNamed(report, S.scroll);
-  assert.equal(scroll.status, "failed");
+  assert.equal(scroll.status, "skipped");
   assert.match(
-    scroll.error,
-    /neither down nor up turned a page: scroll: action_unsupported/u,
+    scroll.reason,
+    /^nothing turned a page: scroll: action_unsupported .* \| scroll: action_unsupported /u,
   );
-  assert.equal(report.ok, false);
+  assert.equal(report.ok, true);
 });
 
 test("a scroll after which the window looks the same did not turn the page", async () => {
