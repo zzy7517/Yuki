@@ -45,3 +45,14 @@ it("stops after the first excess line even with many matches on a line", () => {
     ),
   ).toEqual([1, 2]);
 });
+
+it("preserves source row numbers across sparse batches and suffix collisions", () => {
+  const lines = Array.from({ length: 999 }, (_, i) =>
+    i % 2 === 0 ? "otherId" : "skipped",
+  );
+  lines[997] = "🌲 userId";
+  const search: WorkspaceSearch = { query: "userId", mode: "text" };
+  expect(checkoutMatches("file", lines, search, 101)).toEqual([
+    { path: "file", line: 998, column: 3, text: "🌲 userId" },
+  ]);
+});
