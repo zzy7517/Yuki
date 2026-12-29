@@ -154,6 +154,12 @@ export class SessionRuntimes {
   ): Promise<RefusedSessionOptions> {
     // This machine's is asked as this machine's, whatever name it was given.
     const machine = this.machineNamed(machineId);
+    if (
+      machine === null &&
+      this.#state.options.localDaemon?.supportsBloodRuntime(runtimeId) === true
+    ) {
+      return {};
+    }
     let runtime = this.runtimeOf(runtimeId, machine);
     if (
       runtime === undefined &&

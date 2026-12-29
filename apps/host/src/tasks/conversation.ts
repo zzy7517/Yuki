@@ -14,7 +14,7 @@ import {
 import type { RunRecord } from "./runs";
 import type { TaskRecord } from "./store";
 import type { AgentSnapshot } from "../agents";
-import type { Live, RunOutcome, StoredTurnContextSources } from "../sessions";
+import type { RunOutcome, StoredTurnContextSources } from "../sessions";
 import {
   isInterruptedTurnContinuationId,
   INTERRUPTED_TURN_CONTINUATION_TEXT,
@@ -162,7 +162,7 @@ export class TaskConversation {
     this.deps.sessions.beginRun?.(conversationId);
     let sessionId: string | undefined = undefined;
     try {
-      let execution: (Execution & { live: Live }) | undefined = undefined;
+      let execution: Execution | undefined = undefined;
       try {
         const taken = await this.#open(
           task,
@@ -295,7 +295,7 @@ export class TaskConversation {
                 message,
                 {
                   sessionId: openedExecution.session.id,
-                  images: openedExecution.live.takesImages,
+                  images: openedExecution.live?.takesImages ?? true,
                 },
               ),
             );
@@ -317,10 +317,12 @@ export class TaskConversation {
           reviewing,
           carriesOn,
           words,
-          openedExecution.live.session.answerQuestion !== undefined,
+          openedExecution.live === undefined
+            ? true
+            : openedExecution.live.session.answerQuestion !== undefined,
           {
             sessionId: openedExecution.session.id,
-            images: openedExecution.live.takesImages,
+            images: openedExecution.live?.takesImages ?? true,
             swarmCoordinatorSkill: needsSwarmSkill,
           },
         );
@@ -343,7 +345,7 @@ export class TaskConversation {
     conversationId: string,
     source: Start,
     previous: string | null,
-  ): Promise<(Execution & { live: Live }) | { gone: string }> {
+  ): Promise<Execution | { gone: string }> {
     const { sessions, runs } = this.deps;
     const { run } = this;
     const name = `#${task.number} ${task.title}`;
@@ -373,6 +375,11 @@ export class TaskConversation {
       "cwd" in source ? source.cwd : source.where[0]!.cwd,
       previous,
     );
+    const bloodSession = await sessions.ensureBloodSession?.(record, agent);
+    if (bloodSession !== null && bloodSession !== undefined) {
+      runs.setSession(run.id, bloodSession.id, bloodSession.cwd);
+      return { agent, name, session: bloodSession };
+    }
     const live = await sessions.open(record, agent, name, {
       hostQuestions: run.agentId === null && run.role !== "bug_review",
     });
@@ -381,7 +388,7 @@ export class TaskConversation {
   }
 
   async #turn(
-    execution: Execution & { live: Live },
+    execution: Execution,
     conversationId: string,
     onRunStarted: (() => void) | undefined,
     source: FixedTurn | (() => Promise<TurnInput>),

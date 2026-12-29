@@ -37,6 +37,14 @@ export class SessionControls {
     requestId: string,
     answer: UserQuestionAnswer,
   ): Promise<AnswerQuestionOutcome | null> {
+    const record = this.#state.records.get(recordId);
+    if (
+      record !== undefined &&
+      this.#state.blood.ready &&
+      this.#state.blood.isManaged(recordId)
+    ) {
+      return this.#state.blood.answerQuestion(record, requestId, answer);
+    }
     const live = this.#state.live.get(recordId);
     if (live?.session.answerQuestion === undefined) {
       return null;

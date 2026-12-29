@@ -117,6 +117,41 @@ export class SessionTurns {
   }
 
   /**
+   * When `record` + `agent` route to a `session.engineV1` Blood Broker, ensures the broker is
+   * connected and the session is opened on Blood without instantiating legacy TS `Live`/`Fold`.
+   * Returns `null` when the session belongs on the legacy Node/SSH path.
+   */
+  async ensureBloodSession(
+    record: SessionRecord,
+    agent: AgentSnapshot,
+  ): Promise<SessionRecord | null> {
+    const bloodLaunch =
+      this.#state.options.bloodLaunch?.(record, agent) ?? null;
+    if (bloodLaunch === null) {
+      return null;
+    }
+    if (
+      !this.#state.blood.ready &&
+      this.#state.options.localDaemon !== undefined
+    ) {
+      await this.#state.options.localDaemon.ensureConnected();
+    }
+    if (!this.#state.blood.ready) {
+      return null;
+    }
+    const active = this.#state.records.get(record.id) ?? record;
+    if (!this.#state.blood.isManaged(active.id)) {
+      await this.#state.blood.startSession(active, {
+        ...bloodLaunch,
+        ...(active.nativeId !== null && active.nativeId !== ""
+          ? { resumeNativeId: active.nativeId }
+          : {}),
+      });
+    }
+    return this.#state.records.get(record.id) ?? active;
+  }
+
+  /**
    * The turn a reply is: given to the runtime, folded on the way, ended as the runtime ended it.
    * The record the turn ran in is in the answer: the side may have moved to a new session on the way.
    *
@@ -129,7 +164,7 @@ export class SessionTurns {
     agent: AgentSnapshot,
     text:
       | string
-      | ((live: Live) => Promise<{
+      | ((live: Pick<Live, "takesImages">) => Promise<{
           prompt: string;
           images: readonly InputImage[];
           contextSources?: StoredTurnContextSources | undefined;
@@ -156,21 +191,40 @@ export class SessionTurns {
     this.#state.tools.setTurn(record, hooks.chat, hooks.request);
 
     // Blood `session.engineV1` production cutover: route directly through Blood `SessionEngine`
-    // without instantiating legacy TS `Live` or `Fold`.
-    if (typeof text === "string" && this.#state.blood.ready) {
-      const bloodLaunch =
-        this.#state.options.bloodLaunch?.(record, agent) ?? null;
-      if (bloodLaunch !== null) {
+    // for BOTH plain string and lazy/function-generated inputs without instantiating legacy TS `Live` or `Fold`.
+    const bloodLaunch =
+      this.#state.options.bloodLaunch?.(record, agent) ?? null;
+    if (bloodLaunch !== null) {
+      if (
+        !this.#state.blood.ready &&
+        this.#state.options.localDaemon !== undefined
+      ) {
+        await this.#state.options.localDaemon.ensureConnected();
+      }
+      if (this.#state.blood.ready) {
         if (hooks.go !== undefined && !hooks.go()) {
           return { end: { status: "aborted" }, rows: [], record };
         }
-        return this.#state.blood.runTurn(record, text, bloodLaunch, {
+        let preparedContextSources: StoredTurnContextSources | undefined =
+          hooks.contextSources;
+        const textOrPrepare =
+          typeof text === "function"
+            ? async (): Promise<{ readonly prompt: string }> => {
+                const built = await text({ takesImages: true });
+                preparedContextSources =
+                  built.contextSources ?? hooks.contextSources;
+                return { prompt: built.prompt };
+              }
+            : text;
+        return this.#state.blood.runTurn(record, textOrPrepare, bloodLaunch, {
+          go: hooks.go,
           taskRunId: hooks.taskRunId ?? null,
+          onAsk: hooks.onAsk,
           onStart: (start) => {
-            if (hooks.contextSources !== undefined) {
+            if (preparedContextSources !== undefined) {
               this.#state.records.saveTurnContextSources(
                 start.sessionId,
-                hooks.contextSources,
+                preparedContextSources,
               );
             }
             hooks.onStart?.(start);

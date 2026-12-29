@@ -409,10 +409,12 @@ async function assembleHost(
     home: agentsHome,
     installed: (runtime) =>
       runtimes.seats.has(runtime) ||
+      localDaemon?.supportsBloodRuntime(runtime) === true ||
       (localDaemon?.allRuntimes().some((r) => r.get(runtime) !== undefined) ??
         false) ||
       localDaemon?.runtimes.get(runtime) !== undefined,
     hasBrokerRuntime: (runtime) =>
+      localDaemon?.supportsBloodRuntime(runtime) === true ||
       (localDaemon?.allRuntimes().some((r) => r.get(runtime) !== undefined) ??
         false) ||
       localDaemon?.runtimes.get(runtime) !== undefined,
@@ -491,6 +493,10 @@ async function assembleHost(
     runtimeProfiles,
     warn,
     pricing,
+    bloodLaunch:
+      localDaemon === undefined
+        ? undefined
+        : localDaemon.bloodLaunchFor.bind(localDaemon),
     projectSettings: async (record) => {
       const pid = projectIdForSession(record);
       const project = pid === null ? null : (projects.get(pid) ?? null);

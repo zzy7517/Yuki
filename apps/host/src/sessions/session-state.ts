@@ -207,6 +207,9 @@ export class SessionState {
 
   /** Stop the turn of this session, when one is under way. */
   async stop(recordId: string): Promise<void> {
+    if (this.blood.isStarting(recordId)) {
+      this.blood.markStopRequested(recordId);
+    }
     const record = this.records.get(recordId);
     if (
       record !== undefined &&

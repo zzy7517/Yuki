@@ -4,9 +4,11 @@
  * `session.commitBatchV1` Blood Broker without instantiating a second writable TS `Fold` or
  * turn state machine.
  */
+import { randomUUID } from "node:crypto";
 import type {
   AgentMessage,
   AssistantMessage,
+  ChatAsk,
   TextContent,
   ThinkingContent,
   ToolCall,
@@ -14,7 +16,11 @@ import type {
   Usage,
   UserMessage,
 } from "@yuki/client-contracts";
-import type { TokenTotals } from "@botiverse/oar";
+import type {
+  AnswerQuestionOutcome,
+  TokenTotals,
+  UserQuestionAnswer,
+} from "@botiverse/oar";
 import type { ChargedBaseline } from "../usage/counters";
 import type { RemoteProgram } from "../ssh/remote";
 import type { RunEnd } from "./fold";
@@ -559,6 +565,44 @@ interface TurnWaiter {
   readonly reject: (error: Error) => void;
 }
 
+function bloodApprovalToChatAsk(req: BloodApprovalRequest): ChatAsk {
+  return {
+    requestId: req.requestId,
+    questions: [
+      {
+        id: "decision",
+        header: req.kind,
+        question: req.title,
+        multiSelect: false,
+        allowOther: false,
+        secret: false,
+        options: [
+          { label: "allow_once", description: "Allow this tool call once" },
+          { label: "reject_once", description: "Reject this tool call" },
+        ],
+      },
+    ],
+  };
+}
+
+function parseExplicitApprovalDecision(
+  answer: UserQuestionAnswer,
+): "allow_once" | "reject_once" | "cancel" | null {
+  if (answer.kind === "declined") {
+    return "reject_once";
+  }
+  const entry = answer.answers.decision;
+  const candidate = entry?.selected?.[0] ?? entry?.text ?? "";
+  if (
+    candidate === "allow_once" ||
+    candidate === "reject_once" ||
+    candidate === "cancel"
+  ) {
+    return candidate;
+  }
+  return null;
+}
+
 /**
  * Host-side consumer for Blood `yuki-server broker` (`session.engineV1` + `session.commitBatchV1`).
  * Never runs TS `Fold` or turn-folding state machines; commits Blood `session.commitBatch`
@@ -577,8 +621,19 @@ export class BloodSessionClient {
   readonly #offs: (() => void)[] = [];
   readonly #running = new Map<string, boolean>();
   readonly #managed = new Set<string>();
+  readonly #starting = new Set<string>();
+  readonly #stopRequested = new Set<string>();
+  readonly #failedSessions = new Set<string>();
+  readonly #recoveryWaiters = new Map<
+    string,
+    ((result: {
+      readonly ok: boolean;
+      readonly error: string | null;
+    }) => void)[]
+  >();
   readonly #nativeToHost = new Map<string, string>();
-  readonly #taskRuns = new Map<string, string | null>();
+  readonly #turnTaskRuns = new Map<string, string | null>();
+  readonly #reattachTaskRuns = new Map<string, string | null>();
   readonly #approvalHandlers = new Map<
     string,
     ((req: BloodApprovalRequest) => void | Promise<void>)[]
@@ -630,6 +685,16 @@ export class BloodSessionClient {
     return this.#managed.has(sessionId);
   }
 
+  /** Whether `sessionId` is currently inside async `startSession`. */
+  isStarting(sessionId: string): boolean {
+    return this.#starting.has(sessionId);
+  }
+
+  /** Record a stop request arriving while `startSession` is still in flight. */
+  markStopRequested(sessionId: string): void {
+    this.#stopRequested.add(sessionId);
+  }
+
   /** Read-only projection of currently pending interactive approvals for `sessionId`. */
   pendingApprovals(sessionId: string): readonly BloodApprovalRequest[] {
     const map = this.#pendingApprovals.get(sessionId);
@@ -664,20 +729,35 @@ export class BloodSessionClient {
           return;
         }
         this.#nativeToHost.set(batch.nativeId, batch.sessionId);
-        const taskRunId = this.#taskRuns.get(batch.sessionId) ?? null;
+        const turnKey = `${batch.sessionId}\u0000${batch.turnId}`;
+        const taskRunId =
+          this.#turnTaskRuns.get(turnKey) ??
+          this.#reattachTaskRuns.get(batch.sessionId) ??
+          null;
         const ack = this.#records.applyCommitBatch(batch, taskRunId);
         this.#commitLog.push({ batch, ack });
         // Send commitAck ONLY after SQLite COMMIT returned (or rolled back with ok: false).
         program.notify("session.commitAck", ackToParams(ack));
         if (!ack.ok) {
+          this.#failedSessions.add(batch.sessionId);
+          this.#resolveRecoveryWaiters(batch.sessionId, {
+            ok: false,
+            error: ack.error,
+          });
           this.#warn?.(
             `[blood-engine] SQLite commit failed for ${batch.sessionId} batch=${String(batch.batchSeq)}: ${ack.error ?? "unknown"}`,
           );
           return;
         }
         if (batch.final) {
+          this.#failedSessions.delete(batch.sessionId);
+          this.#turnTaskRuns.delete(turnKey);
           this.#running.set(batch.sessionId, false);
           this.#pendingApprovals.delete(batch.sessionId);
+          this.#resolveRecoveryWaiters(batch.sessionId, {
+            ok: true,
+            error: null,
+          });
         }
         this.#onCommitted?.(batch.sessionId, batch);
         this.#onStateChange?.(batch.sessionId);
@@ -759,6 +839,12 @@ export class BloodSessionClient {
       }
     }
     this.#waiters.clear();
+    for (const [sessionId, list] of this.#recoveryWaiters) {
+      for (const resolve of list) {
+        resolve({ ok: false, error: "Blood broker disconnected" });
+      }
+      this.#recoveryWaiters.delete(sessionId);
+    }
   }
 
   /** Register an interactive approval callback for a session (stacked so prompt-scoped handlers restore prior handlers). */
@@ -857,13 +943,24 @@ export class BloodSessionClient {
    */
   async runTurn(
     record: SessionRecord,
-    text: string,
+    textOrPrepare:
+      | string
+      | (() => Promise<{
+          readonly prompt: string;
+          readonly contextSources?: unknown;
+        }>),
     launch: BloodSessionStartOptions,
     hooks?: {
       readonly turnId?: string | undefined;
       readonly taskRunId?: string | null | undefined;
+      readonly go?: (() => boolean) | undefined;
+      readonly onAsk?: ((ask: ChatAsk | null) => void) | undefined;
       readonly onStart?:
-        | ((start: { runFrom: number; sessionId: string }) => void)
+        | ((start: {
+            readonly runFrom: number;
+            readonly sessionId: string;
+            readonly contextSources?: unknown;
+          }) => void)
         | undefined;
       readonly onApproval?:
         | ((req: BloodApprovalRequest) => void | Promise<void>)
@@ -875,32 +972,77 @@ export class BloodSessionClient {
     readonly record: SessionRecord;
   }> {
     let active = this.#records.get(record.id) ?? record;
+    const abortedBeforePrompt = (): boolean =>
+      hooks?.go?.() === false || this.#stopRequested.delete(active.id);
+    if (abortedBeforePrompt()) {
+      return { end: { status: "aborted" }, rows: [], record: active };
+    }
     if (!this.#managed.has(active.id)) {
-      await this.startSession(active, {
-        ...launch,
-        ...(active.nativeId !== null && active.nativeId !== ""
-          ? { resumeNativeId: active.nativeId }
-          : {}),
-      });
+      this.#stopRequested.delete(active.id);
+      this.#starting.add(active.id);
+      try {
+        await this.startSession(active, {
+          ...launch,
+          ...(active.nativeId !== null && active.nativeId !== ""
+            ? { resumeNativeId: active.nativeId }
+            : {}),
+        });
+      } finally {
+        this.#starting.delete(active.id);
+      }
       active = this.#records.get(record.id) ?? active;
+      // Re-check stop/go immediately after async session start (Contract A.6 / R1).
+      if (abortedBeforePrompt()) {
+        return { end: { status: "aborted" }, rows: [], record: active };
+      }
+    }
+    let promptText = "";
+    let preparedSources: unknown = undefined;
+    if (typeof textOrPrepare === "function") {
+      const prepared = await textOrPrepare();
+      promptText = prepared.prompt;
+      preparedSources = prepared.contextSources;
+      if (abortedBeforePrompt()) {
+        return { end: { status: "aborted" }, rows: [], record: active };
+      }
+    } else {
+      promptText = textOrPrepare;
     }
     const beforeSeq = active.lastSeq;
-    hooks?.onStart?.({ runFrom: beforeSeq, sessionId: active.id });
-    const result = await this.prompt(active, text, {
-      turnId: hooks?.turnId,
-      taskRunId: hooks?.taskRunId,
-      onApproval: hooks?.onApproval,
+    hooks?.onStart?.({
+      runFrom: beforeSeq,
+      sessionId: active.id,
+      ...(preparedSources === undefined
+        ? {}
+        : { contextSources: preparedSources }),
     });
-    const updated = this.#records.get(record.id) ?? active;
-    const rows = this.#records
-      .transcript(updated)
-      .messages.filter((entry) => entry.seq > beforeSeq)
-      .map((entry) => entry.message);
-    return {
-      end: result.end,
-      rows,
-      record: updated,
-    };
+    let offAsk: (() => void) | undefined = undefined;
+    if (hooks?.onAsk !== undefined && hooks.onApproval === undefined) {
+      const onAsk = hooks.onAsk;
+      offAsk = this.onApproval(active.id, (req) => {
+        onAsk(bloodApprovalToChatAsk(req));
+      });
+    }
+    try {
+      const result = await this.prompt(active, promptText, {
+        turnId: hooks?.turnId,
+        taskRunId: hooks?.taskRunId,
+        onApproval: hooks?.onApproval,
+      });
+      const updated = this.#records.get(record.id) ?? active;
+      const rows = this.#records
+        .transcript(updated)
+        .messages.filter((entry) => entry.seq > beforeSeq)
+        .map((entry) => entry.message);
+      return {
+        end: result.end,
+        rows,
+        record: updated,
+      };
+    } finally {
+      offAsk?.();
+      hooks?.onAsk?.(null);
+    }
   }
 
   /** Run a prompt turn inside Blood `SessionEngine`, resolving once the final batch commits in SQLite. */
@@ -914,20 +1056,34 @@ export class BloodSessionClient {
     if (nativeId === null) {
       throw new Error(`Session ${record.id} has no nativeId`);
     }
+    // If a prior turn's final batch rolled back in SQLite, recover and commit it BEFORE
+    // starting a new turn so zero rows or billing deltas are ever overwritten (Contract A.5 / R2).
+    if (this.#failedSessions.has(record.id)) {
+      const recovered = await this.#startRecoveryFlush(record).promise;
+      if (!recovered.ok) {
+        throw new Error(
+          `Previous turn commit failed and could not recover: ${recovered.error ?? "unknown"}`,
+        );
+      }
+    }
     this.#nativeToHost.set(nativeId, record.id);
-    this.#taskRuns.set(record.id, options.taskRunId ?? null);
+    const turnId =
+      options.turnId !== undefined && options.turnId !== ""
+        ? options.turnId
+        : `blood-turn-${randomUUID()}`;
+    const turnKey = `${record.id}\u0000${turnId}`;
+    this.#turnTaskRuns.set(turnKey, options.taskRunId ?? null);
     let offApproval: (() => void) | undefined = undefined;
     if (options.onApproval !== undefined) {
       offApproval = this.onApproval(record.id, options.onApproval);
     }
     const { promise: turnDone, cancel: cancelWaiter } =
-      this.#registerTurnWaiter(record.id, options.turnId ?? null);
+      this.#registerTurnWaiter(record.id, turnId);
     const wasRunning = this.#running.get(record.id) === true;
     this.#running.set(record.id, true);
     this.#onStateChange?.(record.id);
     try {
-      const promptOpts: Record<string, unknown> =
-        options.turnId === undefined ? {} : { turnId: options.turnId };
+      const promptOpts: Record<string, unknown> = { turnId };
       await program.control({
         sessionId: nativeId,
         op: "prompt",
@@ -936,6 +1092,7 @@ export class BloodSessionClient {
       return await turnDone;
     } catch (error) {
       cancelWaiter();
+      this.#turnTaskRuns.delete(turnKey);
       const isBusyRefusal =
         typeof error === "object" &&
         error !== null &&
@@ -968,21 +1125,80 @@ export class BloodSessionClient {
       op: "answerQuestion",
       args: {
         requestId,
-        answer:
-          decision === "reject_once"
-            ? { kind: "declined" }
-            : {
-                kind: "answered",
-                answers: {
-                  decision: { text: decision },
-                  turnId: { text: turnId },
-                },
-              },
+        answer: {
+          kind: "answered",
+          answers: {
+            decision: { text: decision },
+            turnId: { text: turnId },
+          },
+        },
       },
     });
-    this.#pendingApprovals.get(record.id)?.delete(requestId);
-    this.#onStateChange?.(record.id);
-    return isPlainRecord(reply) ? reply : { raw: reply };
+    const parsed = isPlainRecord(reply) ? reply : { raw: reply };
+    if (readStr(parsed, "kind") !== "rejected") {
+      this.#pendingApprovals.get(record.id)?.delete(requestId);
+      this.#onStateChange?.(record.id);
+    }
+    return parsed;
+  }
+
+  /** Answer a user question/approval arriving through `Conversations` -> `SessionControls.answerQuestion`. */
+  async answerQuestion(
+    record: SessionRecord,
+    requestId: string,
+    answer: UserQuestionAnswer,
+  ): Promise<AnswerQuestionOutcome> {
+    const pending = this.#pendingApprovals.get(record.id)?.get(requestId);
+    if (pending === undefined) {
+      return {
+        kind: "rejected",
+        requestId,
+        code: "unknown_request",
+        reason: `approval '${requestId}' is not pending`,
+      };
+    }
+    const decision = parseExplicitApprovalDecision(answer);
+    if (decision === null) {
+      return {
+        kind: "rejected",
+        requestId,
+        code: "error",
+        reason:
+          "explicit decision (allow_once, reject_once, or cancel) is required",
+      };
+    }
+    const reply = await this.answerApproval(
+      record,
+      requestId,
+      pending.turnId,
+      decision,
+    );
+    if (readStr(reply, "kind") === "rejected") {
+      const code = readStr(reply, "code");
+      return {
+        kind: "rejected",
+        requestId,
+        code:
+          code === "already_resolved" || code === "unknown_request"
+            ? code
+            : "already_resolved",
+        reason: readStr(reply, "reason") ?? "approval rejected",
+      };
+    }
+    return {
+      kind: "answered",
+      requestId,
+      seq: readNum(reply, "seq") ?? 0,
+      response: {
+        sessionId: record.id,
+        agentPath: [],
+        seq: readNum(reply, "seq") ?? 0,
+        receivedAt: Date.now(),
+        kind: "response",
+        requestId,
+        body: { kind: "accepted" },
+      },
+    };
   }
 
   /** Cancel the active turn on Blood Broker (or dispose & reap the child process group). */
@@ -1002,9 +1218,12 @@ export class BloodSessionClient {
       sessionId: nativeId,
       op: "abort",
     });
-    this.#pendingApprovals.delete(record.id);
-    this.#onStateChange?.(record.id);
-    return isPlainRecord(reply) ? reply : { raw: reply };
+    const parsed = isPlainRecord(reply) ? reply : { raw: reply };
+    if (readStr(parsed, "kind") !== "rejected") {
+      this.#pendingApprovals.delete(record.id);
+      this.#onStateChange?.(record.id);
+    }
+    return parsed;
   }
 
   /** Dispose the session on Blood Broker (reaping ACP process group / OAR session). */
@@ -1018,11 +1237,16 @@ export class BloodSessionClient {
       sessionId: nativeId,
       op: "dispose",
     });
-    this.#managed.delete(record.id);
-    this.#running.set(record.id, false);
-    this.#pendingApprovals.delete(record.id);
-    this.#onStateChange?.(record.id);
-    return isPlainRecord(reply) ? reply : { raw: reply };
+    const parsed = isPlainRecord(reply) ? reply : { raw: reply };
+    if (readStr(parsed, "kind") !== "rejected") {
+      this.#managed.delete(record.id);
+      this.#failedSessions.delete(record.id);
+      this.#reattachTaskRuns.delete(record.id);
+      this.#running.set(record.id, false);
+      this.#pendingApprovals.delete(record.id);
+      this.#onStateChange?.(record.id);
+    }
+    return parsed;
   }
 
   /** Ask Blood Broker to retry emitting any frozen/unacknowledged commit batch after DB recovery. */
@@ -1056,7 +1280,9 @@ export class BloodSessionClient {
     }
     this.#nativeToHost.set(nativeId, persisted.id);
     this.#managed.add(persisted.id);
-    this.#taskRuns.set(persisted.id, options?.taskRunId ?? null);
+    if (options?.taskRunId !== undefined) {
+      this.#reattachTaskRuns.set(persisted.id, options.taskRunId);
+    }
     const finalResult =
       options?.waitForFinal === true
         ? this.#registerTurnWaiter(persisted.id, null).promise
@@ -1068,8 +1294,58 @@ export class BloodSessionClient {
     const attached = isPlainRecord(rawAttached) ? rawAttached : {};
     const stillRunning = readBool(attached, "running") === true;
     this.#running.set(persisted.id, stillRunning);
+    // Restore live pending approvals returned by Blood Broker under the new connGen!
+    const rawApprovals = attached.pendingApprovals;
+    if (Array.isArray(rawApprovals)) {
+      const map = new Map<string, BloodApprovalRequest>();
+      for (const item of rawApprovals) {
+        if (!isPlainRecord(item)) {
+          continue;
+        }
+        const parsed = parseBloodApprovalRequest(item);
+        if (parsed !== null) {
+          map.set(parsed.requestId, parsed);
+        }
+      }
+      if (map.size > 0) {
+        this.#pendingApprovals.set(persisted.id, map);
+      } else {
+        this.#pendingApprovals.delete(persisted.id);
+      }
+    }
     this.#onStateChange?.(persisted.id);
     return { attached, finalResult };
+  }
+
+  #startRecoveryFlush(record: SessionRecord): {
+    readonly promise: Promise<{
+      readonly ok: boolean;
+      readonly error: string | null;
+    }>;
+  } {
+    const deferred = Promise.withResolvers<{
+      readonly ok: boolean;
+      readonly error: string | null;
+    }>();
+    const list = this.#recoveryWaiters.get(record.id) ?? [];
+    list.push(deferred.resolve);
+    this.#recoveryWaiters.set(record.id, list);
+    this.flushCommit(record);
+    return { promise: deferred.promise };
+  }
+
+  #resolveRecoveryWaiters(
+    sessionId: string,
+    result: { readonly ok: boolean; readonly error: string | null },
+  ): void {
+    const list = this.#recoveryWaiters.get(sessionId);
+    if (list === undefined || list.length === 0) {
+      return;
+    }
+    this.#recoveryWaiters.delete(sessionId);
+    for (const resolve of list) {
+      resolve(result);
+    }
   }
 
   #nativeIdOf(record: SessionRecord): string | null {

@@ -31,7 +31,7 @@ export interface TurnInput {
   prompt: string;
   images: readonly InputImage[];
   /** Delay preparation when the runtime negotiates image support on open. */
-  prepare?: (live: Live) => Promise<PreparedPrompt>;
+  prepare?: (live: Pick<Live, "takesImages">) => Promise<PreparedPrompt>;
   go: () => boolean;
   compact?: boolean;
   finalAnswerPrompt?: (rows: RunOutcome["rows"]) => string | undefined;
@@ -221,7 +221,7 @@ export class ReplyRuns {
     let accepted = input.accepted;
     const prepare = input.prepare;
     const prompt = prepare
-      ? async (live: Live): Promise<PreparedPrompt> => {
+      ? async (live: Pick<Live, "takesImages">): Promise<PreparedPrompt> => {
           const built = await prepare(live);
           accepted = built.accepted ?? accepted;
           if (built.seen !== undefined) {

@@ -118,8 +118,28 @@ function extractPromptText(params) {
     .join("\n");
 }
 
+function extractDirective(raw) {
+  const trimmed = raw.trim();
+  if (
+    trimmed.startsWith("create-file:") ||
+    trimmed.startsWith("usage-tool:") ||
+    trimmed.startsWith("delayed-turn:") ||
+    trimmed.startsWith("slow-subchild:") ||
+    trimmed.startsWith("stderr-secret") ||
+    trimmed.startsWith("fragmented:") ||
+    trimmed.startsWith("out-of-order:")
+  ) {
+    return trimmed;
+  }
+  const match =
+    /(?:create-file|usage-tool|delayed-turn|slow-subchild|fragmented|out-of-order):[^\s\r\n]+/u.exec(
+      raw,
+    );
+  return match === null ? raw : match[0];
+}
+
 async function handlePrompt(id, params) {
-  const text = extractPromptText(params);
+  const text = extractDirective(extractPromptText(params));
   let cancelled = false;
   const entry = {
     id,

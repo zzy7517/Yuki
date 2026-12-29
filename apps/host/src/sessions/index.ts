@@ -104,6 +104,7 @@ export class Sessions {
   readonly onTaskOutput;
   readonly observedCommands;
   readonly open: SessionTurns["open"];
+  readonly ensureBloodSession: SessionTurns["ensureBloodSession"];
   readonly run: SessionTurns["run"];
   readonly compact: SessionTurns["compact"];
   readonly forTurn;
@@ -248,6 +249,7 @@ export class Sessions {
         }
       }
     };
+    this.ensureBloodSession = turns.ensureBloodSession.bind(turns);
     this.run = async (
       ...args: Parameters<SessionTurns["run"]>
     ): ReturnType<SessionTurns["run"]> => {

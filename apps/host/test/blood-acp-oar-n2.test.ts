@@ -32,8 +32,12 @@ const repoRoot = resolvePath(import.meta.dirname, "../../..");
 const bloodServerBin =
   process.env.YUKI_TEST_SERVER_BIN ??
   join(repoRoot, "native/server/dist/yuki-server");
+const requireBloodBin =
+  process.env.YUKI_REQUIRE_BLOOD_BIN === "1" ||
+  process.env.YUKI_TEST_SERVER_BIN !== undefined;
 const test = it.skipIf(
-  process.platform === "win32" || !existsSync(bloodServerBin),
+  process.platform === "win32" ||
+    (!requireBloodBin && !existsSync(bloodServerBin)),
 );
 const mockAcpAgentPath = join(
   repoRoot,

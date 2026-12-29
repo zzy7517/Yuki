@@ -64,6 +64,10 @@ export interface LocalDaemonOptions {
   readonly backend?: "node" | "blood" | "auto" | undefined;
   /** Explicit path to the compiled `yuki-server` native binary (for Blood broker mode). */
   readonly bloodServerBin?: string | undefined;
+  /** Optional ACP CLI command used by Blood Native ACP runtimes (`acp` / `acp.*`). */
+  readonly acpCommand?: string | undefined;
+  /** Optional ACP CLI arguments forwarded when launching Blood Native ACP runtimes. */
+  readonly acpArgs?: readonly string[] | undefined;
   /** Optional per-client unacknowledged record window forwarded to `yuki-server broker`. */
   readonly ackWindow?: number | undefined;
   /** Socket/hello timeouts (shortened in tests). */
@@ -252,11 +256,13 @@ export class LocalDaemon {
   #dialing: Promise<RemoteProgram> | null = null;
   #connecting: Promise<RemoteProgram> | null = null;
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  readonly #dataDir: string;
   #needsReattach = false;
   #closing = false;
 
   constructor(deps: LocalDaemonDeps) {
     this.machineId = deps.primaryId;
+    this.#dataDir = deps.dataDir;
     this.#options = deps.options ?? {};
     this.#warn = deps.warn;
     this.#now = deps.now;
@@ -290,6 +296,112 @@ export class LocalDaemon {
   /** Current generation's connected program, or null if not yet spawned/connected. */
   get program(): RemoteProgram | null {
     return this.#program;
+  }
+
+  /** Configured broker backend (`"blood"` or `"node"`). */
+  get backendKind(): "blood" | "node" {
+    try {
+      return resolveBrokerBackend(this.#options).kind;
+    } catch {
+      return "node";
+    }
+  }
+
+  /** Whether this Blood-backed local daemon can host `runtime` natively via ACP or on-demand OAR. */
+  supportsBloodRuntime(runtime: string): boolean {
+    if (this.backendKind !== "blood") {
+      return false;
+    }
+    if (runtime === "acp" || runtime.startsWith("acp.")) {
+      const cmd =
+        this.#options.acpCommand?.trim() ??
+        process.env.YUKI_ACP_COMMAND?.trim() ??
+        "";
+      return cmd !== "";
+    }
+    return this.#options.withRuntimes !== undefined && runtime !== "";
+  }
+
+  /**
+   * Resolves production Blood `session.engineV1` launch options for a primary-machine session:
+   * - `acp` / `acp.*` runtimes launch Blood Native ACP (`acp_client.blood`, zero Node.js spawned).
+   * - Standard OAR runtimes launch the lazily-spawned on-demand `oar-adapter.ts` subprocess.
+   * Returns `null` when running on the Node broker or when the agent belongs to an SSH machine.
+   */
+  bloodLaunchFor(
+    record: {
+      readonly id: string;
+      readonly runtime: string;
+      readonly model: string | null;
+    },
+    agent: {
+      readonly machineId: string | null;
+      readonly model: string | null;
+    },
+  ): {
+    readonly driverProtocol: "acp" | "oar";
+    readonly acpCommand?: string | undefined;
+    readonly acpArgs?: readonly string[] | undefined;
+    readonly oarCommand?: string | undefined;
+    readonly oarArgs?: readonly string[] | undefined;
+    readonly model?: string | undefined;
+  } | null {
+    if (this.backendKind !== "blood") {
+      return null;
+    }
+    if (agent.machineId !== null && agent.machineId !== this.machineId) {
+      return null;
+    }
+    const model = record.model ?? agent.model ?? undefined;
+    if (record.runtime === "acp" || record.runtime.startsWith("acp.")) {
+      const acpCommand =
+        this.#options.acpCommand?.trim() ??
+        process.env.YUKI_ACP_COMMAND?.trim() ??
+        "";
+      if (acpCommand === "") {
+        return null;
+      }
+      const envArgsRaw = process.env.YUKI_ACP_ARGS?.trim() ?? "";
+      const baseArgs =
+        this.#options.acpArgs ??
+        (envArgsRaw === "" ? [] : envArgsRaw.split(/\s+/u));
+      const acpArgs = baseArgs.some((arg) => arg === "--session-id")
+        ? baseArgs
+        : [...baseArgs, "--session-id", `acp-${record.id}`];
+      return {
+        driverProtocol: "acp",
+        acpCommand,
+        acpArgs,
+        ...(model === undefined ? {} : { model }),
+      };
+    }
+    const oarAdapterPath = join(
+      repoRootDir,
+      "apps",
+      "remote",
+      "src",
+      "daemon",
+      "oar-adapter.ts",
+    );
+    const oarRoot = join(this.#dataDir, "oar-adapter");
+    mkdirSync(oarRoot, { recursive: true });
+    const oarArgs = [
+      "--import",
+      tsxLoader,
+      oarAdapterPath,
+      "--root",
+      oarRoot,
+      ...(this.#options.withRuntimes === undefined
+        ? []
+        : ["--with-runtimes", this.#options.withRuntimes]),
+      ...(this.#options.loginShell === true ? [] : ["--no-login-shell"]),
+    ];
+    return {
+      driverProtocol: "oar",
+      oarCommand: process.execPath,
+      oarArgs,
+      ...(model === undefined ? {} : { model }),
+    };
   }
 
   /** Active draining legacy generations currently held until their sessions finish. */

@@ -61,7 +61,11 @@ function runServerCommand() {
           ],
           {
             cwd: root,
-            env: { ...env, YUKI_TEST_SERVER_BIN: bin },
+            env: {
+              ...env,
+              YUKI_TEST_SERVER_BIN: bin,
+              YUKI_REQUIRE_BLOOD_BIN: "1",
+            },
             stdio: "inherit",
           },
         );

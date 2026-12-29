@@ -167,9 +167,14 @@ describe.skipIf(process.platform === "win32")(
       });
     });
 
-    // server:test supplies a freshly compiled executable.
-    const test = it.skipIf(!existsSync(bloodServerBin));
+    // Clean checkouts without a pre-built binary skip unless native enforcement is active
+    // (`server:test` sets YUKI_TEST_SERVER_BIN & YUKI_REQUIRE_BLOOD_BIN=1).
+    const requireBloodBin =
+      process.env.YUKI_REQUIRE_BLOOD_BIN === "1" ||
+      process.env.YUKI_TEST_SERVER_BIN !== undefined;
+    const test = it.skipIf(!requireBloodBin && !existsSync(bloodServerBin));
     test("leaves a replacement at the socket path intact on shutdown", async () => {
+      expect(existsSync(bloodServerBin)).toBe(true);
       const dir = makeTempDir("yuki-n1-replace-");
       const daemon = makeBloodDaemon(dir, "replace");
       const program = await daemon.ensureConnected();

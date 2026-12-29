@@ -1418,19 +1418,6 @@ priv fn broker_handle_session_start(
         )
         return
     }
-    if !broker_supported_runtime(runtime_id) {
-        broker_send_error(
-            mut state,
-            mut client,
-            req_id,
-            BrokerRpcError {
-                code: BROKER_ERR_UNKNOWN_RUNTIME,
-                message: "unknown runtime $runtime_id",
-                data_json: .None,
-            },
-        )
-        return
-    }
 
     // Check existing live session with same hostId (A-NEG-13).
     let existing_err: Option<BrokerRpcError> = .None
@@ -1602,6 +1589,19 @@ priv fn broker_handle_session_start(
     let is_oar = !is_acp && match driver_protocol {
         .Some(p) => p == "oar",
         .None => runtime_id == "oar" || runtime_id == "oar-mock" || runtime_id.starts_with("oar.") || oar_command.is_some(),
+    }
+    if !is_acp && !is_oar && !broker_supported_runtime(runtime_id) {
+        broker_send_error(
+            mut state,
+            mut client,
+            req_id,
+            BrokerRpcError {
+                code: BROKER_ERR_UNKNOWN_RUNTIME,
+                message: "unknown runtime $runtime_id",
+                data_json: .None,
+            },
+        )
+        return
     }
 
     // =========================================================================
@@ -2289,12 +2289,30 @@ priv fn broker_handle_session_attach(
     }
     let committed_seq_opt: Option<i64> = .None
     let has_engine = false
+    let pending_approvals_json: Vec<str> = []
     if std.mem.take(mut session.engine) is .Some(eng) {
         has_engine = true
         if client.conn_gen > eng.identity.conn_gen {
+            eng.on_host_disconnect()
+            session.in_flight_final = false
             let _ = eng.rebind_connection(client.conn_gen)
         }
         committed_seq_opt = eng.cursors.committed_seq
+        let cur_gen = eng.identity.conn_gen
+        eng.pending_approvals.for_each { _, pa =>
+            let pw = std.json.Writer.with_capacity(256)
+            pw.begin_object()
+            pw.field_u64("connGen", cur_gen)
+            pw.field_str("sessionId", pa.session_id)
+            pw.field_str("nativeId", session.session_id)
+            pw.field_str("turnId", pa.turn_id)
+            pw.field_str("requestId", pa.request_id)
+            pw.field_str("kind", pa.kind)
+            pw.field_str("callId", pa.request_id)
+            pw.field_str("title", pa.summary)
+            pw.end_object()
+            pending_approvals_json.push(pw.finish())
+        }
         session.engine = .Some(move eng)
     }
     let to_seq = session.ring.last_seq
@@ -2341,6 +2359,14 @@ priv fn broker_handle_session_attach(
         w.begin_array()
         session.pending_requests.for_each { _, req_json =>
             w.raw(req_json) ?? ()
+        }
+        w.end_array()
+    }
+    if !pending_approvals_json.is_empty() {
+        w.key("pendingApprovals")
+        w.begin_array()
+        for pi in 0..pending_approvals_json.len() {
+            w.raw(pending_approvals_json[pi]) ?? ()
         }
         w.end_array()
     }
@@ -2576,6 +2602,25 @@ priv fn broker_handle_session_control(
     // Real Driver Control Path (Blood ACP + On-Demand OAR + Blood SessionEngine)
     // =========================================================================
     if session.driver_kind != .Synthetic {
+        // Strict Postmortem 083 / Contract A.6 connection-generation ownership guard:
+        // once a newer Host client attaches/takes over (`conn_gen`), older connections MUST NOT
+        // mutate, prompt, answer approvals, cancel, or dispose the session.
+        let owner_gen = match session.engine {
+            .Some(eng) => eng.identity.conn_gen,
+            .None => 0u64,
+        }
+        if owner_gen > 0 && client.conn_gen != owner_gen {
+            state.sessions.insert(session_id.clone(), move session)
+            let rw = std.json.Writer.with_capacity(160)
+            rw.begin_object()
+            rw.field_str("kind", "rejected")
+            rw.field_str("code", "stale_owner")
+            rw.field_str("reason", "stale connection generation ${client.conn_gen} != owner $owner_gen")
+            rw.end_object()
+            broker_send_result(mut state, mut client, req_id, rw.finish())
+            return
+        }
+
         let host_id = session.host_id.clone()
         let dkind = session.driver_kind
         let produced_driver_events: Vec<DriverEvent> = []
@@ -2593,6 +2638,24 @@ priv fn broker_handle_session_control(
                     mut client,
                     req_id,
                     BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: "Expected non-empty text input", data_json: .None },
+                )
+                return
+            }
+            // Contract A.5 / R2: NEVER start a new turn while a previous turn still holds
+            // uncommitted/failed rows or billing deltas. Re-emit the pending recovery batch
+            // immediately and refuse the new prompt with -32007 busy!
+            if op == "prompt" && broker_session_has_uncommitted_engine(session) {
+                state.sessions.insert(session_id.clone(), move session)
+                broker_emit_commit_batch_to_client(mut state, mut client, session_id, true)
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError {
+                        code: BROKER_ERR_BUSY,
+                        message: "previous turn has uncommitted rows/usage awaiting commitAck",
+                        data_json: .Some("{\"reason\":\"uncommitted_previous_turn\"}"),
+                    },
                 )
                 return
             }
@@ -2725,6 +2788,7 @@ priv fn broker_handle_session_control(
                 .Some(ac) => acp_json_opt_str(ac, "requestId") ?? "",
                 .None => "",
             }
+            // Fail-closed (Contract C R4): NEVER borrow active_turn_id when turnId is omitted!
             let turn_id = match args_opt {
                 .Some(ac) => match acp_json_opt_str(ac, "turnId") {
                     .Some(t) if !t.is_empty() => t,
@@ -2738,11 +2802,7 @@ priv fn broker_handle_session_control(
                 },
                 .None => "",
             }
-            if turn_id.is_empty() {
-                if session.engine is .Some(eng) {
-                    turn_id = eng.active_turn_id.clone() ?? ""
-                }
-            }
+            // Fail-closed: NEVER default an ambiguous or empty answer to allow_once!
             let decision = if op == "answerApproval" {
                 match args_opt {
                     .Some(ac) => acp_json_opt_str(ac, "decision") ?? "",
@@ -2757,8 +2817,8 @@ priv fn broker_handle_session_control(
                                 "reject_once"
                             } else if akind == "answered" {
                                 match acp_json_opt_field(ans, "answers") {
-                                    .Some(amap) => broker_json_answer_str(amap, "decision") ?? "allow_once",
-                                    .None => "allow_once",
+                                    .Some(amap) => broker_json_answer_str(amap, "decision") ?? "",
+                                    .None => "",
                                 }
                             } else {
                                 ""
@@ -2769,14 +2829,16 @@ priv fn broker_handle_session_control(
                     .None => "",
                 }
             }
-            if qid.is_empty() || decision.is_empty() {
+            let valid_decision = decision == "allow_once" || decision == "reject_once" || decision == "cancel"
+            if qid.is_empty() || turn_id.is_empty() || !valid_decision {
                 state.sessions.insert(session_id.clone(), move session)
-                broker_send_error(
-                    mut state,
-                    mut client,
-                    req_id,
-                    BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: "Invalid approval answer", data_json: .None },
-                )
+                let rw = std.json.Writer.with_capacity(160)
+                rw.begin_object()
+                rw.field_str("kind", "rejected")
+                rw.field_str("code", "invalid_approval")
+                rw.field_str("reason", "approval requires explicit requestId, turnId, and decision (allow_once|reject_once|cancel)")
+                rw.end_object()
+                broker_send_result(mut state, mut client, req_id, rw.finish())
                 return
             }
 

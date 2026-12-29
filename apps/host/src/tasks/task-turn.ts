@@ -45,7 +45,12 @@ export type RunSessions = Pick<
   | "runOver"
   | "detachRemote"
 > &
-  Partial<Pick<Sessions, "beginRun" | "endRun" | "flushDeferredRelease">>;
+  Partial<
+    Pick<
+      Sessions,
+      "beginRun" | "endRun" | "flushDeferredRelease" | "ensureBloodSession"
+    >
+  >;
 
 export interface TaskTurnDeps {
   reviews: BugReviews;
