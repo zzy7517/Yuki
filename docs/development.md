@@ -14,7 +14,7 @@
 
 服务端默认加载随包分发的 Wasm。修改 Blood 源码时才需要本地编译器。现有模块、生成和部署见 [Blood 模块](../native/README.md)。接手重构前先读[服务端迁移手册](blood-server-migration.md)，按职责选择任务、确认依赖方向并运行示例。
 
-`blood-migration-guide` 已同步 #455–#458。按 [N0 分支约定](blood-server-migration.md#native-branch)核对开发基线，可从该分支创建临时 worktree，完成后合回该分支。
+`blood-migration-guide` 已同步 #455–#459。按 [N0 分支约定](blood-server-migration.md#native-branch)核对开发基线，可从该分支创建临时 worktree，完成后合回该分支。
 
 ## 怎么验证一次改动
 
