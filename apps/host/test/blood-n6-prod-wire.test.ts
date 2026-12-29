@@ -381,7 +381,7 @@ describe("Wave 5 Track 5 (N6 Prod Wire): Blood Machine Library & Isolated Plugin
       expect(refuseTomlWrite.sync?.errors).toEqual(["unreadable_config:codex"]);
       expect(readFileSync(truncToml, "utf8")).toBe(brokenTomlBody);
 
-      // 4. Skills: skill_id traversal block, Machine A vs B isolation, PM 086 symlink block,
+      // 4. Skills: skill_id & folderName traversal block, Machine A vs B isolation, PM 086 symlink block,
       //    and PM 103 copy-marker staging + backup-required + conflict protection
       for (const badId of [
         "../escape",
@@ -397,6 +397,18 @@ describe("Wave 5 Track 5 (N6 Prod Wire): Blood Machine Library & Isolated Plugin
             sourcePath: maDir,
           }),
         ).rejects.toThrow(/invalid_skill_id/u);
+      }
+
+      // P1 #5 regression: path-traversal folderName without skillMd MUST also be rejected (-32602)!
+      for (const badFolder of ["../../escape", "a/b", String.raw`a\b`, ".."]) {
+        await expect(
+          library.client.skillsUpsert({
+            machineId: "machine-a",
+            skillId: "ok-id",
+            folderName: badFolder,
+            sourcePath: maDir,
+          }),
+        ).rejects.toThrow(/invalid_folder_name/u);
       }
 
       const skillSrcA = join(maDir, "skills-src", "docx");
@@ -865,5 +877,205 @@ describe("Wave 5 Track 5 (N6 Prod Wire): Blood Machine Library & Isolated Plugin
       expect(existsSync(`/proc/${String(pidRespawned)}/stat`)).toBe(false);
     },
     45_000,
+  );
+
+  bloodTest(
+    "Adversarial P0/P1 regressions: symlinked dataDir single-writer, real Store full-surface + pre-start guard, failed enable rollback, EPIPE-before-exit immediate respawn, and non-object params rejection",
+    async () => {
+      expect(existsSync(bloodServerBin)).toBe(true);
+      const dir = makeTempDir("yuki-w5-n6-regress-");
+      cleanups.push(() => {
+        rmSync(dir, { recursive: true, force: true });
+      });
+
+      // P0 #1: symlinked dataDir when `library/` does not exist yet MUST still enforce single-writer!
+      const realDataDir = join(dir, "real-data");
+      const linkDataDir = join(dir, "link-data");
+      mkdirSync(realDataDir, { recursive: true });
+      symlinkSync(realDataDir, linkDataDir, "dir");
+
+      const hostDataDir = join(dir, "host-data");
+      mkdirSync(hostDataDir, { recursive: true });
+      const host = await startHost({
+        dataDir: hostDataDir,
+        port: 0,
+        timer: false,
+      });
+      cleanups.push(async () => {
+        await host.stop().catch(() => undefined);
+      });
+
+      // P0 #2: Guard a REAL `@yuki/host-core/store` Store (with `db: DatabaseSync`) BEFORE `start()`!
+      const realStore = host.store;
+      const symlinkLib = createHostBloodLibrary({
+        dataDir: linkDataDir,
+        backend: "blood",
+        binPath: bloodServerBin,
+        legacyStore: realStore,
+      });
+      cleanups.push(async () => {
+        await symlinkLib.stop();
+      });
+
+      // Pre-start window MUST already block ALL Store & DatabaseSync execution paths!
+      expect(() => {
+        realStore.run("SELECT 1");
+      }).toThrow(BloodLibrarySingleWriterError);
+      expect(() => {
+        realStore.value("SELECT 1");
+      }).toThrow(BloodLibrarySingleWriterError);
+      expect(() => {
+        realStore.get("SELECT 1");
+      }).toThrow(BloodLibrarySingleWriterError);
+      expect(() => {
+        realStore.all("SELECT 1");
+      }).toThrow(BloodLibrarySingleWriterError);
+      expect(() => {
+        realStore.db.exec("SELECT 1");
+      }).toThrow(BloodLibrarySingleWriterError);
+      expect(() => {
+        realStore.db.prepare("SELECT 1");
+      }).toThrow(BloodLibrarySingleWriterError);
+
+      await symlinkLib.start();
+      const linkedDbPath = requirePresent(symlinkLib.dbPath, "linked dbPath");
+      const realDbPath = join(realDataDir, "library", "blood-library.sqlite");
+      expect(isBloodLibraryDbClaimed(linkedDbPath)).toBe(true);
+      expect(isBloodLibraryDbClaimed(realDbPath)).toBe(true);
+      expect(() => {
+        assertTsLibraryWriteAllowed(linkedDbPath);
+      }).toThrow(BloodLibrarySingleWriterError);
+      expect(() => {
+        assertTsLibraryWriteAllowed(realDbPath);
+      }).toThrow(BloodLibrarySingleWriterError);
+      expect(() => {
+        realStore.value("SELECT 1");
+      }).toThrow(BloodLibrarySingleWriterError);
+      expect(() => {
+        realStore.db.exec("SELECT 1");
+      }).toThrow(BloodLibrarySingleWriterError);
+
+      // Rival BloodLibraryClient via real path MUST fail closed!
+      const rivalOnReal = new BloodLibraryClient({
+        kind: "blood",
+        binPath: bloodServerBin,
+        dbPath: realDbPath,
+        timeoutMs: 5000,
+        maxUnexpectedRespawns: 1,
+        busyTimeoutMs: 5000,
+      });
+      await expect(rivalOnReal.start()).rejects.toThrow(
+        BloodLibrarySingleWriterError,
+      );
+
+      // P1 #4 (BloodLibraryClient): SIGKILL mid-write -> EPIPE before exit -> immediate follow-up RPC
+      // (NO sleep!) MUST cleanly respawn and succeed!
+      const libPid1 = requirePresent(symlinkLib.client.pid, "lib pid 1");
+      process.kill(libPid1, "SIGKILL");
+      // Fire an immediate write to provoke EPIPE before the exit event arrives.
+      await symlinkLib.client.status().catch(() => null);
+      // Immediately call status() again with ZERO sleep -> MUST respawn cleanly!
+      const recoveredLibStatus = await symlinkLib.client.status();
+      expect(recoveredLibStatus.ok).toBe(true);
+      expect(symlinkLib.client.pid).not.toBeNull();
+      expect(symlinkLib.client.pid).not.toBe(libPid1);
+      expect(symlinkLib.client.respawnCount).toBeGreaterThanOrEqual(1);
+
+      await symlinkLib.stop();
+      expect(isBloodLibraryDbClaimed(realDbPath)).toBe(false);
+
+      // P1 #3: Failed HostPluginManager.enable() MUST roll back BloodPluginHost enabled state,
+      // residual subscriptions, AND reap the spawned worker (0 zombies)!
+      const manager = host.product.plugins;
+      const bridge = attachBloodPluginHost(manager, { cwd: dir });
+      cleanups.push(async () => {
+        await bridge.stop();
+      });
+
+      bridge.register({
+        pluginId: "ext.badsub",
+        name: "Bad Sub Plugin",
+        version: "1.0.0",
+        behavior: "echo",
+        subscriptions: [
+          { subId: "sub-ok", kind: "wire:op", target: "ok.op" },
+          { subId: "sub-bad", kind: "", target: "bad.op" },
+        ],
+      });
+      await expect(manager.enable("ext.badsub")).rejects.toThrow(
+        /subId and kind must be non-empty/u,
+      );
+      expect(manager.isEnabled("ext.badsub")).toBe(false);
+      expect(bridge.host.isEnabled("ext.badsub")).toBe(false);
+      expect(bridge.host.subscriptionCount("ext.badsub")).toBe(0);
+      expect(bridge.pid).toBeNull();
+
+      // P1 #4 (BloodPluginHost): SIGKILL mid-write -> EPIPE before exit -> immediate follow-up invoke()
+      // (NO sleep!) MUST cleanly respawn and succeed!
+      const epipePlug = bridge.register({
+        pluginId: "ext.epipe",
+        name: "EPIPE Respawn Plugin",
+        version: "1.0.0",
+        behavior: "echo",
+      });
+      await manager.enable("ext.epipe");
+      const wpid1 = requirePresent(bridge.pid, "epipe worker pid 1");
+      process.kill(wpid1, "SIGKILL");
+      const firstAfterKill = await epipePlug.invoke("ping", "during-epipe");
+      expect(firstAfterKill).toMatchObject({
+        status: "faulted",
+        crashed: true,
+      });
+      // ZERO sleep: immediate follow-up invoke MUST spawn a fresh worker and succeed!
+      const immediateRecovery = await epipePlug.invoke("ping", "after-epipe");
+      expect(immediateRecovery).toMatchObject({
+        status: "ok",
+        output: "ok:ext.epipe:ping:after-epipe",
+      });
+      expect(bridge.pid).not.toBeNull();
+      expect(bridge.pid).not.toBe(wpid1);
+
+      // P1 #5: non-object `params` on `mcp.scan` / `skills.scan` MUST return -32602!
+      const rawChild = spawn(
+        bloodServerBin,
+        ["library-serve", "--db", join(dir, "params-check.sqlite")],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      const rawLines: string[] = [];
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error("timed out waiting for non-object params replies"));
+        }, 5000);
+        let buf = "";
+        rawChild.stdout.setEncoding("utf8");
+        rawChild.stdout.on("data", (chunk: string) => {
+          buf += chunk;
+          let nl = buf.indexOf("\n");
+          while (nl !== -1) {
+            rawLines.push(buf.slice(0, nl));
+            buf = buf.slice(nl + 1);
+            nl = buf.indexOf("\n");
+          }
+          if (rawLines.length >= 3) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        rawChild.stdin.write(
+          [
+            '{"jsonrpc":"2.0","id":91,"method":"mcp.scan","params":123}',
+            '{"jsonrpc":"2.0","id":92,"method":"skills.scan","params":"not-obj"}',
+            '{"jsonrpc":"2.0","id":93,"method":"shutdown","params":{}}',
+            "",
+          ].join("\n"),
+        );
+      });
+      expect(rawLines[0]).toContain("-32602");
+      expect(rawLines[0]).toContain("params must be a JSON object");
+      expect(rawLines[1]).toContain("-32602");
+      expect(rawLines[1]).toContain("params must be a JSON object");
+      expect(rawLines[2]).toContain('"ok":true');
+    },
+    30_000,
   );
 });

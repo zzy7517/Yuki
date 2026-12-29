@@ -138,89 +138,99 @@ export function createIsolatedHostPlugin(
     },
     async activate(ctx: HostPluginContext): Promise<void> {
       const isAborted = (): boolean => ctx.signal.aborted;
+      const rollbackActivation = async (): Promise<void> => {
+        token = null;
+        await host.disable(spec.pluginId).catch(() => null);
+        if (spec.stopWorkerWhenIdle !== false) {
+          await host.stopWorkerIfIdle().catch(() => null);
+        }
+      };
       if (!host.isRegistered(spec.pluginId)) {
         host.register(spec);
       }
       const nextToken = await host.activate(spec.pluginId);
-      if (isAborted()) {
-        await host.disable(spec.pluginId);
-        throw new Refusal(
-          "plugin_disabled",
-          "Plugin activation aborted before completion.",
-        );
-      }
-      token = nextToken;
-      ctx.track(() => {
-        if (token !== null && token.generation === nextToken.generation) {
-          token = null;
-        }
-      });
-
-      for (const sub of spec.subscriptions ?? []) {
-        await host.subscribe(nextToken, sub);
+      try {
         if (isAborted()) {
-          await host.disable(spec.pluginId);
           throw new Refusal(
             "plugin_disabled",
-            "Plugin activation aborted during subscribe.",
+            "Plugin activation aborted before completion.",
           );
         }
-      }
+        token = nextToken;
+        ctx.track(() => {
+          if (token !== null && token.generation === nextToken.generation) {
+            token = null;
+          }
+        });
 
-      if (
-        spec.actions !== undefined &&
-        spec.actions.length > 0 &&
-        ctx.hasCapability("ui:actions")
-      ) {
-        const activePluginId = spec.pluginId;
-        for (const actionSpec of spec.actions) {
-          ctx.registerAction({
-            id: actionSpec.id,
-            label: actionSpec.label,
-            ...(actionSpec.description === undefined
-              ? {}
-              : { description: actionSpec.description }),
-            slots: actionSpec.slots,
-            ...(actionSpec.slash === undefined
-              ? {}
-              : { slash: actionSpec.slash }),
-            run: async (
-              context: PluginActionContext,
-            ): Promise<PluginActionResult> => {
-              const payload =
-                typeof context.args === "string"
-                  ? context.args
-                  : JSON.stringify(context);
-              const outcome = await host.invoke(
-                nextToken,
-                actionSpec.actionName ?? actionSpec.id,
-                payload,
-              );
-              if (outcome.status === "rejected_stale") {
-                throw new Refusal("plugin_disabled", outcome.reason);
-              }
-              if (outcome.status === "faulted") {
-                ctx.warn(
-                  `isolated plugin fault (${actionSpec.id}): ${outcome.error}`,
+        for (const sub of spec.subscriptions ?? []) {
+          await host.subscribe(nextToken, sub);
+          if (isAborted()) {
+            throw new Refusal(
+              "plugin_disabled",
+              "Plugin activation aborted during subscribe.",
+            );
+          }
+        }
+
+        if (
+          spec.actions !== undefined &&
+          spec.actions.length > 0 &&
+          ctx.hasCapability("ui:actions")
+        ) {
+          const activePluginId = spec.pluginId;
+          for (const actionSpec of spec.actions) {
+            ctx.registerAction({
+              id: actionSpec.id,
+              label: actionSpec.label,
+              ...(actionSpec.description === undefined
+                ? {}
+                : { description: actionSpec.description }),
+              slots: actionSpec.slots,
+              ...(actionSpec.slash === undefined
+                ? {}
+                : { slash: actionSpec.slash }),
+              run: async (
+                context: PluginActionContext,
+              ): Promise<PluginActionResult> => {
+                const payload =
+                  typeof context.args === "string"
+                    ? context.args
+                    : JSON.stringify(context);
+                const outcome = await host.invoke(
+                  nextToken,
+                  actionSpec.actionName ?? actionSpec.id,
+                  payload,
                 );
+                if (outcome.status === "rejected_stale") {
+                  throw new Refusal("plugin_disabled", outcome.reason);
+                }
+                if (outcome.status === "faulted") {
+                  ctx.warn(
+                    `isolated plugin fault (${actionSpec.id}): ${outcome.error}`,
+                  );
+                  return {
+                    ok: false,
+                    kind: "notice",
+                    pluginId: activePluginId,
+                    actionId: actionSpec.id,
+                    summary: outcome.error,
+                  };
+                }
                 return {
-                  ok: false,
+                  ok: true,
                   kind: "notice",
                   pluginId: activePluginId,
                   actionId: actionSpec.id,
-                  summary: outcome.error,
+                  summary: outcome.output,
                 };
-              }
-              return {
-                ok: true,
-                kind: "notice",
-                pluginId: activePluginId,
-                actionId: actionSpec.id,
-                summary: outcome.output,
-              };
-            },
-          });
+              },
+            });
+          }
         }
+      } catch (error) {
+        await rollbackActivation();
+        throw error;
       }
     },
     async deactivate(): Promise<void> {

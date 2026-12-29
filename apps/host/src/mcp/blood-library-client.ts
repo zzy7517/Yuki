@@ -674,7 +674,7 @@ interface PendingRpc {
 export class BloodLibraryClient {
   readonly #cfg: ResolvedBloodLibraryBackend;
   readonly #warn: (line: string) => void;
-  readonly #dbKey: string;
+  #dbKey: string;
   #child: ChildProcessWithoutNullStreams | null = null;
   #stdoutBuf = "";
   #stderrTail = "";
@@ -714,11 +714,19 @@ export class BloodLibraryClient {
       this.#child !== null &&
       this.#child.exitCode === null &&
       this.#child.signalCode === null &&
+      this.#child.stdin.writable &&
+      !this.#child.stdin.destroyed &&
       !this.#closed
     );
   }
 
   #claimDbWriter(): void {
+    const nextKey = canonicalLibraryDbPath(this.#cfg.dbPath);
+    if (this.#ownsClaim && this.#dbKey !== nextKey) {
+      releaseBloodLibraryWriter(this.#dbKey, this);
+      this.#ownsClaim = false;
+    }
+    this.#dbKey = nextKey;
     claimBloodLibraryWriter(this.#dbKey, this);
     this.#ownsClaim = true;
   }
@@ -732,6 +740,21 @@ export class BloodLibraryClient {
 
   #isClosed(): boolean {
     return this.#closed;
+  }
+
+  #markChildDead(child: ChildProcessWithoutNullStreams, reason: Error): void {
+    if (this.#child !== child) {
+      return;
+    }
+    this.#child = null;
+    this.#rejectAllPending(reason);
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
   }
 
   async start(): Promise<BloodLibraryStatus> {
@@ -806,10 +829,10 @@ export class BloodLibraryClient {
     });
 
     child.stdin.on("error", (err) => {
-      this.#rejectAllPending(err);
+      this.#markChildDead(child, err);
     });
     child.stdout.on("error", (err) => {
-      this.#rejectAllPending(err);
+      this.#markChildDead(child, err);
     });
     child.stderr.on("error", () => {
       // Ignore transient stderr pipe errors during child shutdown.
@@ -1346,6 +1369,7 @@ export class BloodLibraryClient {
 
       child.stdin.write(payload, "utf8", (err) => {
         if (err !== null && err !== undefined) {
+          this.#markChildDead(child, err);
           const entry = this.#pending.get(id);
           if (entry !== undefined) {
             this.#pending.delete(id);
@@ -1472,9 +1496,14 @@ export function createHostBloodLibrary(
     resolved.kind === "blood"
       ? new BloodLibraryClient(resolved, options.warn)
       : null;
+  let stopped = false;
   const unguardLegacy =
     resolved.kind === "blood" && options.legacyStore !== undefined
-      ? guardLegacyLibraryStore(options.legacyStore, resolved.dbPath)
+      ? guardLegacyLibraryStore(
+          options.legacyStore,
+          resolved.dbPath,
+          () => !stopped,
+        )
       : null;
 
   return {
@@ -1493,7 +1522,7 @@ export function createHostBloodLibrary(
       return client;
     },
     assertLegacyTsAllowed(dbPath?: string): void {
-      if (resolved.kind === "blood") {
+      if (resolved.kind === "blood" && !stopped) {
         throw new BloodLibrarySingleWriterError(dbPath ?? resolved.dbPath);
       }
       if (dbPath !== undefined) {
@@ -1513,6 +1542,7 @@ export function createHostBloodLibrary(
           await client.shutdown();
         }
       } finally {
+        stopped = true;
         unguardLegacy?.();
       }
     },

@@ -807,6 +807,19 @@ priv fn lib_serve_handle_skills_scan(
     out.into_str_lossy()
 }
 
+priv fn lib_serve_safe_folder_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 47 || b == 92 || b == 0 {
+            return false
+        }
+    }
+    true
+}
+
 priv fn lib_serve_handle_skills_upsert(
     db: SqliteDb,
     params_opt: Option<std.json.Cursor>,
@@ -819,6 +832,9 @@ priv fn lib_serve_handle_skills_upsert(
     }
     let .Some(skill_id) = lib_serve_opt_str(p, "skillId") else {
         fail ServerError.InvalidArg { detail: "skills.upsert requires skillId" }
+    }
+    if !lib_serve_safe_folder_name(skill_id) {
+        fail ServerError.InvalidArg { detail: "invalid_skill_id: $skill_id" }
     }
     let .Some(source_path) = lib_serve_opt_nonempty_str(p, "sourcePath") else {
         fail ServerError.InvalidArg { detail: "skills.upsert requires non-empty sourcePath" }
@@ -845,6 +861,9 @@ priv fn lib_serve_handle_skills_upsert(
                 resolved_desc = fd
             }
         }
+    }
+    if !lib_serve_safe_folder_name(resolved_folder) {
+        fail ServerError.InvalidArg { detail: "invalid_folder_name: $resolved_folder" }
     }
     let now_ms = match lib_serve_opt_i64(p, "nowMs") {
         .Some(v) => if v > 0 { v } else { lib_serve_now_ms() },
@@ -1068,6 +1087,23 @@ priv fn lib_serve_dispatch_line(
         }
     }
     let params_opt = lib_serve_opt_field(doc, "params")
+    if params_opt is .Some(p_cur) {
+        let p_kind = match try p_cur.kind() {
+            .Ok(k) => k,
+            .Err(err) => {
+                return LibServeDispatchOutcome {
+                    reply_json: lib_serve_err_json(id_raw, -32602, "invalid params: ${err.format()}"),
+                    should_shutdown: false,
+                }
+            },
+        }
+        if !(p_kind is .Object) {
+            return LibServeDispatchOutcome {
+                reply_json: lib_serve_err_json(id_raw, -32602, "params must be a JSON object"),
+                should_shutdown: false,
+            }
+        }
+    }
 
     if method == "shutdown" {
         return LibServeDispatchOutcome {
@@ -1467,13 +1503,32 @@ test "library-serve RPC dispatches mcp, skills, preview, traversal block, and sh
         assert !eff_a.reply_json.contains("t2")
         assert !eff_a.reply_json.contains("tb")
 
-        // Skill traversal block
+        // Skill traversal block (both skillId and folderName without skillMd)
         let bad_sk = lib_serve_dispatch_line(
             db, db_path,
             "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"skills.upsert\",\"params\":{\"machineId\":\"ma\",\"skillId\":\"../escape\",\"sourcePath\":\"/tmp/x\"}}",
         )
         assert bad_sk.reply_json.contains("-32602")
         assert bad_sk.reply_json.contains("invalid_skill_id")
+
+        let bad_folder = lib_serve_dispatch_line(
+            db, db_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"skills.upsert\",\"params\":{\"machineId\":\"ma\",\"skillId\":\"ok-id\",\"folderName\":\"../../escape\",\"sourcePath\":\"/tmp/x\"}}",
+        )
+        assert bad_folder.reply_json.contains("-32602")
+        assert bad_folder.reply_json.contains("invalid_folder_name")
+
+        // Non-object params MUST be rejected with -32602
+        let bad_mcp_params = lib_serve_dispatch_line(
+            db, db_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"mcp.scan\",\"params\":123}",
+        )
+        assert bad_mcp_params.reply_json.contains("-32602")
+        let bad_skill_params = lib_serve_dispatch_line(
+            db, db_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":53,\"method\":\"skills.scan\",\"params\":\"not-obj\"}",
+        )
+        assert bad_skill_params.reply_json.contains("-32602")
 
         // Skill preview PM 086 intermediate symlink block
         let sk_root = std.path.join(tmp.path(), "sk-root")

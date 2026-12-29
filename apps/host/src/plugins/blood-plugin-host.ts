@@ -661,9 +661,21 @@ export class BloodPluginHost {
     }
   }
 
+  #isWorkerWritable(child: ChildProcessWithoutNullStreams): boolean {
+    return (
+      child.exitCode === null &&
+      child.signalCode === null &&
+      child.stdin.writable &&
+      !child.stdin.destroyed
+    );
+  }
+
   #ensureWorkerProcess(): boolean {
     if (this.#child !== null) {
-      return false;
+      if (this.#isWorkerWritable(this.#child)) {
+        return false;
+      }
+      this.#handleWorkerExit(this.#child, "stdin_broken");
     }
     const args: string[] = [];
     if (this.#workerScript.endsWith(".ts")) {
@@ -720,11 +732,11 @@ export class BloodPluginHost {
       }
     });
 
-    child.stdin.on("error", () => {
-      // Handled cleanly via child exit / pending RPC rejection.
+    child.stdin.on("error", (err) => {
+      this.#handleWorkerExit(child, `stdin_error:${err.message}`);
     });
-    child.stdout.on("error", () => {
-      // Handled cleanly via child exit / pending RPC rejection.
+    child.stdout.on("error", (err) => {
+      this.#handleWorkerExit(child, `stdout_error:${err.message}`);
     });
     child.stderr.on("error", () => {
       // Handled cleanly via child exit / pending RPC rejection.
@@ -806,6 +818,13 @@ export class BloodPluginHost {
     this.#child = null;
     this.#syncing = null;
     this.#lastExitSummary = detail;
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
     if (!this.#stopped && this.#stoppingWorker === null) {
       this.#crashCount += 1;
       this.#onWarn(`isolated plugin host exited unexpectedly (${detail})`);
@@ -922,9 +941,12 @@ export class BloodPluginHost {
       }, timeoutMs);
       this.#pending.set(id, { pluginId, timer, resolve, reject });
       child.stdin.write(wire, "utf8", (err) => {
-        if (err && this.#pending.delete(id)) {
-          clearTimeout(timer);
-          reject(new Error(`plugin rpc write failed: ${err.message}`));
+        if (err) {
+          this.#handleWorkerExit(child, `stdin_write_error:${err.message}`);
+          if (this.#pending.delete(id)) {
+            clearTimeout(timer);
+            reject(new Error(`plugin rpc write failed: ${err.message}`));
+          }
         }
       });
     });
