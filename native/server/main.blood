@@ -175,6 +175,10 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
         }
         tmp.close_quiet()
         return outcome
+    } else if cmd == "tasks-serve" {
+        return tasks_serve_run_cli(args)
+    } else if cmd == "workspace-serve" {
+        return ws_serve_run_cli(args)
     } else if cmd == "pty-probe" {
         return pty_probe_cli(args)
     } else if cmd == "pty-serve" {

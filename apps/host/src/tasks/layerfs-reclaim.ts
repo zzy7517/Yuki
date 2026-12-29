@@ -19,8 +19,15 @@ import {
   type WorktreeInventory,
 } from "@yuki/reposcan";
 import { basename } from "node:path";
+import type {
+  BloodLayerSlotInput,
+  BloodLayerTaskInput,
+  BloodWorkspaceClient,
+} from "../workspaces/blood-workspace-client";
 import { finished } from "./status";
 import type { TaskRecord } from "./store";
+
+export type { BloodWorkspaceClient } from "../workspaces/blood-workspace-client";
 
 export interface ClaimedLayerWorktree {
   readonly task: TaskRecord;
@@ -55,6 +62,8 @@ export interface ReclaimMachineContext {
   readonly onUnmountedClaimed: (one: ClaimedLayerWorktree) => void;
   readonly onClearMountedFlag: (key: string) => void;
   readonly warn: (message: string) => void;
+  /** Optional compiled Blood `workspace-serve` client owning LayerFS reclaim policy. */
+  readonly bloodWorkspace?: BloodWorkspaceClient | null | undefined;
 }
 
 const taskKey = (taskId: string, directoryId: string): string =>
@@ -64,6 +73,75 @@ const leftoverKey = (machineId: string, path: string): string =>
 
 const isTaskFinished = (task: TaskRecord): boolean =>
   finished(task.status) || task.archivedAt !== null;
+
+function collectLiveLayerStepInputs(
+  slotEntries: readonly LayerMountSlot[],
+  currentTasks: readonly TaskRecord[],
+  currentClaimed: readonly ClaimedLayerWorktree[],
+  ctx: Pick<ReclaimMachineContext, "hasDirectory" | "running" | "isTaking">,
+): {
+  readonly liveTaskInputs: BloodLayerTaskInput[];
+  readonly ownedDirs: string[];
+  readonly busyTaskIds: string[];
+} {
+  const seenTaskDir = new Set<string>();
+  const liveTaskInputs: BloodLayerTaskInput[] = [];
+  const ownedDirSet = new Set<string>();
+  const busyTaskIds = new Set<string>();
+
+  for (const slot of slotEntries) {
+    if (slot.directoryId !== undefined && ctx.hasDirectory(slot.directoryId)) {
+      ownedDirSet.add(slot.directoryId);
+    }
+  }
+  for (const task of currentTasks) {
+    if (ctx.isTaking(task.id)) {
+      busyTaskIds.add(task.id);
+    }
+    for (const ws of task.workspaces) {
+      if (ctx.hasDirectory(ws.directoryId)) {
+        ownedDirSet.add(ws.directoryId);
+      }
+      const k = taskKey(task.id, ws.directoryId);
+      seenTaskDir.add(k);
+      liveTaskInputs.push({
+        taskId: task.id,
+        number: task.number,
+        directoryId: ws.directoryId,
+        path: ws.path,
+        finished: isTaskFinished(task),
+        running: ctx.running(task.id),
+        updatedAt: task.updatedAt,
+      });
+    }
+  }
+  for (const item of currentClaimed) {
+    if (ctx.hasDirectory(item.directoryId)) {
+      ownedDirSet.add(item.directoryId);
+    }
+    if (ctx.isTaking(item.task.id)) {
+      busyTaskIds.add(item.task.id);
+    }
+    const k = taskKey(item.task.id, item.directoryId);
+    if (!seenTaskDir.has(k)) {
+      seenTaskDir.add(k);
+      liveTaskInputs.push({
+        taskId: item.task.id,
+        number: item.task.number,
+        directoryId: item.directoryId,
+        path: item.path,
+        finished: isTaskFinished(item.task),
+        running: ctx.running(item.task.id),
+        updatedAt: item.task.updatedAt,
+      });
+    }
+  }
+  return {
+    liveTaskInputs,
+    ownedDirs: [...ownedDirSet],
+    busyTaskIds: [...busyTaskIds],
+  };
+}
 
 /**
  * Prove that an unclaimed non-ghost slot is an orphan duplicate owned by THIS host — never
@@ -227,6 +305,138 @@ export async function reclaimMachineLayerSlots(
   };
 
   const slotEntries = inventory?.layerSlotEntries ?? [];
+  const mountedMap = inventory?.layerMounted;
+
+  // Production Blood path: delegate 3-priority LayerFS slot reclamation (live ghost claim
+  // recheck, proven host-owned orphan proof, and oldest-first finished ordering) step-by-step
+  // to compiled `yuki-server workspace-serve`, re-querying live tasks/claims after EVERY await.
+  const bloodWs = ctx.bloodWorkspace;
+  if (bloodWs !== undefined && bloodWs !== null && !bloodWs.closed) {
+    const bloodSlots: BloodLayerSlotInput[] = slotEntries.map((slot) => ({
+      workspace: slot.workspace,
+      path: slot.path,
+      ...(slot.directoryId !== undefined
+        ? { directoryId: slot.directoryId }
+        : {}),
+      ...(slot.claimedPath !== undefined
+        ? { claimedPath: slot.claimedPath }
+        : {}),
+      ghost: slot.ghost,
+      retained: slot.retained,
+    }));
+    const initialClaims = claimed.map((item) => ({
+      taskId: item.task.id,
+      directoryId: item.directoryId,
+      path: item.path,
+      finished: isTaskFinished(item.task),
+      running: ctx.running(item.task.id),
+    }));
+    const mountedPaths = Object.entries(mountedMap ?? {})
+      .filter(([, mounted]) => mounted)
+      .map(([path]) => path);
+    const handledSlotIndices = new Set<number>();
+    const maxSteps =
+      slotEntries.length + Math.max(claimed.length, liveTasks().length) + 4;
+
+    const markSlotHandled = (path: string, key: string): void => {
+      for (let i = 0; i < slotEntries.length; i += 1) {
+        if (handledSlotIndices.has(i)) {
+          continue;
+        }
+        const slot = slotEntries[i];
+        if (slot === undefined) {
+          continue;
+        }
+        if (
+          (path !== "" && (slot.path === path || slot.claimedPath === path)) ||
+          leftoverKey(machine.id, slot.path || slot.workspace) === key
+        ) {
+          handledSlotIndices.add(i);
+          break;
+        }
+      }
+    };
+
+    for (let stepNum = 0; stepNum < maxSteps; stepNum += 1) {
+      const { liveTaskInputs, ownedDirs, busyTaskIds } =
+        collectLiveLayerStepInputs(
+          slotEntries,
+          liveTasks(),
+          liveClaimed(),
+          ctx,
+        );
+
+      const step = await bloodWs.reclaimLayerStep({
+        machineId: machine.id,
+        slots: bloodSlots,
+        initialClaims,
+        liveTasks: liveTaskInputs,
+        mountedPaths,
+        ownedDirs,
+        handledSlotIndices: [...handledSlotIndices],
+        handledClaimedKeys: [...handledClaimed],
+        busyTaskIds,
+      });
+
+      for (const skipped of step.skippedRows) {
+        rows.push(skipRow(skipped.key, skipped.reason));
+        markSlotHandled(skipped.path, skipped.key);
+        if (skipped.key.startsWith("task:")) {
+          handledClaimed.add(skipped.key);
+        }
+      }
+
+      const candidate = step.candidate;
+      if (candidate === null) {
+        break;
+      }
+      markSlotHandled(candidate.path, candidate.key);
+      if (candidate.kind === "claimed") {
+        handledClaimed.add(candidate.key);
+        const owner = liveClaimed().find(
+          (item) =>
+            taskKey(item.task.id, item.directoryId) === candidate.key &&
+            item.path === candidate.path,
+        );
+        if (owner === undefined) {
+          rows.push(skipRow(candidate.key, "not-mounted"));
+        } else {
+          const matchingGhost = slotEntries.find(
+            (slot) =>
+              slot.ghost &&
+              ((slot.claimedPath !== undefined &&
+                slot.claimedPath === owner.path) ||
+                slot.path === owner.path),
+          );
+          const initiallyOwnedBySameTask =
+            matchingGhost?.claimedPath !== undefined &&
+            claimed.some(
+              (item) =>
+                item.path === matchingGhost.claimedPath &&
+                item.task.id === owner.task.id &&
+                item.directoryId === owner.directoryId,
+            );
+          rows.push(
+            await unmountClaimed(
+              owner,
+              matchingGhost === undefined ? true : !initiallyOwnedBySameTask,
+            ),
+          );
+        }
+      } else {
+        rows.push(
+          await unmountSlot(candidate.key, candidate.path, () => {
+            ctx.onClearMountedFlag(candidate.key);
+          }),
+        );
+      }
+      if (stopAfterFreeingOne && freed > 0) {
+        break;
+      }
+    }
+    return { rows, touched };
+  }
+
   const slotOwnedByOtherHost = (slot: LayerMountSlot): boolean =>
     slot.directoryId !== undefined && !ctx.hasDirectory(slot.directoryId);
 
@@ -304,7 +514,6 @@ export async function reclaimMachineLayerSlots(
 
   // Priority 3: Mounted workspaces of finished tasks, oldest updated first so idle historical
   // tasks free slots ahead of freshly finished ones, skipping Busy/Retained and continuing.
-  const mountedMap = inventory?.layerMounted;
   const claimedSlotByPath = new Map<string, LayerMountSlot>();
   for (const slot of slotEntries) {
     if (slot.claimedPath !== undefined) {

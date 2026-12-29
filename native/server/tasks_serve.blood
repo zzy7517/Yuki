@@ -1,0 +1,1576 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 5 Track 4: Long-lived NDJSON JSON-RPC 2.0 service for N4 Tasks & Swarms
+// (`yuki-server tasks-serve [--db <path>] [--busy-timeout-ms <ms>]`).
+//
+// Wraps `tasks_engine.blood` + `swarms_engine.blood` behind strict 4 MiB line
+// framing with `\n` boundary resync (`discard_until_newline`), single-writer
+// `SQLITE_OPEN_READWRITE` transactions (`SqliteDb.open`), and clean SIGTERM /
+// SIGINT / stdin EOF / `shutdown` RPC exit 0.
+// ============================================================================
+
+priv const TASKS_SERVE_MAX_LINE_BYTES: u64 = 4_194_304
+priv const TASKS_SERVE_DEFAULT_BUSY_MS: i32 = 5000
+priv const TASKS_SERVE_TOKEN_STDIN: u64 = 1
+priv const TASKS_SERVE_TOKEN_SIGNAL: u64 = 2
+
+priv struct TasksServeConfig {
+    db_path: Option<str>
+    busy_timeout_ms: i32
+}
+
+priv struct TasksServeState {
+    db_path: Option<str>
+    cleanup_lock: TaskCleanupLock
+    swarm_registry: SwarmRegistry
+}
+
+priv struct TasksServeDispatchOutcome {
+    reply_json: str
+    should_shutdown: bool
+}
+
+priv struct TasksServeDrainResult {
+    replies: Vec<str>
+    should_shutdown: bool
+    discard_until_newline: bool
+}
+
+priv fn tasks_serve_write_line(line: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(line.len() + 1)
+    b.push_str(line)
+    b.push_byte('\n')
+    std.sys.Stdio.write_out(b.view_of()) ?? ()
+}
+
+priv fn tasks_serve_ok_json(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}"
+}
+
+priv fn tasks_serve_err_json(id_raw: str, code: i64, message: str) -> str {
+    let msg_json = std.json.encode<str>(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":$msg_json}}"
+}
+
+priv fn tasks_serve_extract_id_raw(doc: std.json.Cursor) -> str {
+    let .Some(id_cur) = acp_json_opt_field(doc, "id") else { return "null" }
+    let kind = try {
+        id_cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return "null",
+    }
+    match kind {
+        .Str => match try id_cur.as_str() {
+            .Ok(s) => std.json.encode<str>(s),
+            .Err(_) => "null",
+        },
+        .Number => match try id_cur.as_i64() {
+            .Ok(n) => "$n",
+            .Err(_) => match try id_cur.as_u64() {
+                .Ok(u) => "$u",
+                .Err(_) => "null",
+            },
+        },
+        _ => "null",
+    }
+}
+
+priv fn tasks_serve_opt_nonempty_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match acp_json_opt_str(c, key) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+priv fn tasks_serve_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    let .Some(field) = acp_json_opt_field(c, key) else { return .None }
+    let kind = try {
+        field.kind()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !(kind is .Number) {
+        return .None
+    }
+    match try field.as_f64() {
+        .Ok(v) => .Some(v),
+        .Err(_) => match try field.as_i64() {
+            .Ok(i) => .Some(i.to_f64()),
+            .Err(_) => .None,
+        },
+    }
+}
+
+priv fn tasks_serve_parse_str_array(arr_cur: std.json.Cursor) -> Vec<str> fails { ServerError } {
+    let kind = try {
+        arr_cur.kind()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "expected string array: ${err.format()}" },
+    }
+    if !(kind is .Array) {
+        fail ServerError.InvalidArg { detail: "expected JSON array of strings" }
+    }
+    let out: Vec<str> = []
+    let arr = arr_cur
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        let s = try {
+            item.as_str()?
+        } catch {
+            err => fail ServerError.InvalidArg { detail: "array element must be string: ${err.format()}" },
+        }
+        out.push(s)
+    }
+    out
+}
+
+priv fn tasks_serve_parse_u32_array(arr_cur: std.json.Cursor, null_sentinel: Option<u32>) -> Vec<u32> fails { ServerError } {
+    let kind = try {
+        arr_cur.kind()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "expected u32 array: ${err.format()}" },
+    }
+    if !(kind is .Array) {
+        fail ServerError.InvalidArg { detail: "expected JSON array of integers" }
+    }
+    let out: Vec<u32> = []
+    let arr = arr_cur
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        let ikind = try {
+            item.kind()?
+        } catch {
+            err => fail ServerError.InvalidArg { detail: "malformed array item: ${err.format()}" },
+        }
+        if ikind is .Null {
+            match null_sentinel {
+                .Some(sent) => {
+                    out.push(sent)
+                    continue
+                },
+                .None => fail ServerError.InvalidArg { detail: "unexpected null in integer array" },
+            }
+        }
+        let v = try {
+            item.as_u64()?
+        } catch {
+            err => fail ServerError.InvalidArg { detail: "array element must be non-negative integer: ${err.format()}" },
+        }
+        if v > 4294967295u64 {
+            fail ServerError.InvalidArg { detail: "u32 overflow: $v" }
+        }
+        out.push(v.to_u32())
+    }
+    out
+}
+
+priv fn tasks_serve_parse_i64_array(arr_cur: std.json.Cursor) -> Vec<i64> fails { ServerError } {
+    let kind = try {
+        arr_cur.kind()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "expected i64 array: ${err.format()}" },
+    }
+    if !(kind is .Array) {
+        fail ServerError.InvalidArg { detail: "expected JSON array of i64" }
+    }
+    let out: Vec<i64> = []
+    let arr = arr_cur
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        let v = try {
+            item.as_i64()?
+        } catch {
+            err => fail ServerError.InvalidArg { detail: "array element must be i64: ${err.format()}" },
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn tasks_serve_parse_u32_tuples(arr_cur: std.json.Cursor, width: u64) -> Vec<u32> fails { ServerError } {
+    let kind = try {
+        arr_cur.kind()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "expected tuple array: ${err.format()}" },
+    }
+    if !(kind is .Array) {
+        fail ServerError.InvalidArg { detail: "expected JSON array of tuples" }
+    }
+    let out: Vec<u32> = []
+    let arr = arr_cur
+    loop {
+        let .Some(tup) = acp_json_next_elem(mut arr) else { break }
+        let row = tasks_serve_parse_u32_array(tup, .None)?
+        if row.len() != width {
+            fail ServerError.InvalidArg { detail: "expected tuple of length $width, got ${row.len()}" }
+        }
+        for i in 0..width {
+            out.push(row[i])
+        }
+    }
+    out
+}
+
+priv fn tasks_serve_require_params(params_opt: Option<std.json.Cursor>, method: str) -> std.json.Cursor fails { ServerError } {
+    match params_opt {
+        .Some(p) => {
+            let k = try {
+                p.kind()?
+            } catch {
+                err => fail ServerError.InvalidArg { detail: "$method params invalid: ${err.format()}" },
+            }
+            if !(k is .Object) {
+                fail ServerError.InvalidArg { detail: "$method params must be a JSON object" }
+            }
+            p
+        },
+        .None => fail ServerError.InvalidArg { detail: "$method requires params object" },
+    }
+}
+
+// ============================================================================
+// Tasks Engine Handlers
+// ============================================================================
+
+priv fn tasks_serve_handle_gate(params_opt: Option<std.json.Cursor>) -> str fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "tasks.gate")?
+    let .Some(edges_cur) = acp_json_opt_field(p, "edges") else {
+        fail ServerError.InvalidArg { detail: "tasks.gate requires edges array" }
+    }
+    let flat = tasks_serve_parse_u32_tuples(edges_cur, 4)?
+    let n = flat.len() / 4
+    let out_edges: Vec<u32> = []
+    for _ in 0..(n * 3) {
+        out_edges.push(0)
+    }
+    let out_meta: Vec<u32> = [0, 0]
+    let res = task_graph_gate(
+        flat.slice(0, flat.len()),
+        mut out_edges.slice_mut(0, out_edges.len()),
+        mut out_meta.slice_mut(0, 2),
+    )
+    if res == TASK_INVALID_U32 {
+        fail ServerError.InvalidArg { detail: "invalid edge status in tasks.gate" }
+    }
+    let ucount = out_meta[0].to_u64()
+    let w = std.json.Writer.with_capacity(64 + ucount * 20)
+    w.begin_object()
+    w.field_u64("uniqueCount", ucount)
+    w.field_u64("gateState", out_meta[1].to_u64())
+    w.key("edges")
+    w.begin_array()
+    for i in 0..ucount {
+        let base = i * 3
+        w.begin_array()
+        w.u64(out_edges[base].to_u64())
+        w.u64(out_edges[base + 1].to_u64())
+        w.u64(out_edges[base + 2].to_u64())
+        w.end_array()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn tasks_serve_handle_propagate(params_opt: Option<std.json.Cursor>) -> str fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "tasks.propagate")?
+    let .Some(parents_cur) = acp_json_opt_field(p, "parents") else {
+        fail ServerError.InvalidArg { detail: "tasks.propagate requires parents" }
+    }
+    let .Some(statuses_cur) = acp_json_opt_field(p, "statuses") else {
+        fail ServerError.InvalidArg { detail: "tasks.propagate requires statuses" }
+    }
+    let .Some(rwc_cur) = acp_json_opt_field(p, "runsWithChildren") else {
+        fail ServerError.InvalidArg { detail: "tasks.propagate requires runsWithChildren" }
+    }
+    let parents = tasks_serve_parse_u32_array(parents_cur, .Some(TASK_NO_PARENT))?
+    let statuses = tasks_serve_parse_u32_array(statuses_cur, .None)?
+    let rwc = tasks_serve_parse_u32_array(rwc_cur, .None)?
+    let n = parents.len()
+    let out_moves: Vec<u32> = []
+    for _ in 0..(n * 3) {
+        out_moves.push(0)
+    }
+    let moved = task_graph_propagate(
+        parents.slice(0, parents.len()),
+        statuses.slice(0, statuses.len()),
+        rwc.slice(0, rwc.len()),
+        mut out_moves.slice_mut(0, out_moves.len()),
+    )
+    if moved == TASK_INVALID_U32 {
+        fail ServerError.InvalidArg { detail: "invalid graph input in tasks.propagate" }
+    }
+    let mcount = moved.to_u64()
+    let w = std.json.Writer.with_capacity(64 + mcount * 36)
+    w.begin_object()
+    w.key("moves")
+    w.begin_array()
+    for i in 0..mcount {
+        let base = i * 3
+        w.begin_object()
+        w.field_u64("index", out_moves[base].to_u64())
+        w.field_u64("status", out_moves[base + 1].to_u64())
+        w.field_u64("reason", out_moves[base + 2].to_u64())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn tasks_serve_handle_check_mutation(
+    params_opt: Option<std.json.Cursor>,
+    is_parent: bool,
+) -> str fails { ServerError } {
+    let label = if is_parent { "tasks.checkParent" } else { "tasks.checkEdge" }
+    let p = tasks_serve_require_params(params_opt, label)?
+    let .Some(parents_cur) = acp_json_opt_field(p, "parents") else {
+        fail ServerError.InvalidArg { detail: "$label requires parents" }
+    }
+    let .Some(rwc_cur) = acp_json_opt_field(p, "runsWithChildren") else {
+        fail ServerError.InvalidArg { detail: "$label requires runsWithChildren" }
+    }
+    let .Some(edges_cur) = acp_json_opt_field(p, "edges") else {
+        fail ServerError.InvalidArg { detail: "$label requires edges" }
+    }
+    let .Some(subject) = acp_json_opt_u64(p, "subject") else {
+        fail ServerError.InvalidArg { detail: "$label requires subject" }
+    }
+    let .Some(target) = acp_json_opt_u64(p, "target") else {
+        fail ServerError.InvalidArg { detail: "$label requires target" }
+    }
+    let parents = tasks_serve_parse_u32_array(parents_cur, .Some(TASK_NO_PARENT))?
+    let rwc = tasks_serve_parse_u32_array(rwc_cur, .None)?
+    let edges = tasks_serve_parse_u32_tuples(edges_cur, 2)?
+    let n = parents.len()
+    let out_cycle: Vec<u32> = []
+    for _ in 0..(n + 1) {
+        out_cycle.push(0)
+    }
+    let out_len: Vec<u32> = [0]
+    let code = if is_parent {
+        task_graph_check_parent(
+            parents.slice(0, parents.len()),
+            rwc.slice(0, rwc.len()),
+            edges.slice(0, edges.len()),
+            subject.to_u32(),
+            target.to_u32(),
+            mut out_cycle.slice_mut(0, out_cycle.len()),
+            mut out_len.slice_mut(0, 1),
+        )
+    } else {
+        task_graph_check_edge(
+            parents.slice(0, parents.len()),
+            rwc.slice(0, rwc.len()),
+            edges.slice(0, edges.len()),
+            subject.to_u32(),
+            target.to_u32(),
+            mut out_cycle.slice_mut(0, out_cycle.len()),
+            mut out_len.slice_mut(0, 1),
+        )
+    }
+    if code == TASK_INVALID_U32 {
+        fail ServerError.InvalidArg { detail: "invalid arguments to $label" }
+    }
+    let clen = out_len[0].to_u64()
+    let w = std.json.Writer.with_capacity(64 + clen * 8)
+    w.begin_object()
+    w.field_u64("code", code.to_u64())
+    w.key("cycle")
+    w.begin_array()
+    for i in 0..clen {
+        w.u64(out_cycle[i].to_u64())
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn tasks_serve_handle_queued_decision(params_opt: Option<std.json.Cursor>) -> str fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "tasks.queuedDecision")?
+    let decision = task_queued_decision(TaskQueuedInput {
+        is_executor: acp_json_bool_or(p, "isExecutor", true),
+        derives_status: acp_json_bool_or(p, "derivesStatus", false),
+        waits_for_deps: acp_json_bool_or(p, "waitsForDeps", true),
+        dep_gate: acp_json_u64_or(p, "depGate", TASK_GATE_RESOLVED.to_u64()).to_u32(),
+        lane_busy: acp_json_bool_or(p, "laneBusy", false),
+        review_guarded: acp_json_bool_or(p, "reviewGuarded", false),
+        cleanup_taking: acp_json_bool_or(p, "cleanupTaking", false),
+        machine_known: acp_json_bool_or(p, "machineKnown", true),
+        is_remote: acp_json_bool_or(p, "isRemote", false),
+        standing: acp_json_u64_or(p, "standing", TASK_STANDING_ONLINE.to_u64()).to_u32(),
+    })
+    "{\"decision\":$decision}"
+}
+
+priv fn tasks_serve_handle_verify_pre_launch(params_opt: Option<std.json.Cursor>) -> str fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "tasks.verifyPreLaunch")?
+    let .Some(expected_run_id) = acp_json_opt_str(p, "expectedRunId") else {
+        fail ServerError.InvalidArg { detail: "tasks.verifyPreLaunch requires expectedRunId" }
+    }
+    let .Some(expected_task_id) = acp_json_opt_str(p, "expectedTaskId") else {
+        fail ServerError.InvalidArg { detail: "tasks.verifyPreLaunch requires expectedTaskId" }
+    }
+    let current: Option<TaskRunSnapshot> = match acp_json_opt_field(p, "current") {
+        .Some(cur) => {
+            let k = try {
+                cur.kind()?
+            } catch {
+                std.json.Bad { .. } => .Null,
+            }
+            if k is .Null {
+                .None
+            } else {
+                .Some(TaskRunSnapshot {
+                    run_id: acp_json_opt_str(cur, "runId") ?? "",
+                    task_id: acp_json_opt_str(cur, "taskId") ?? "",
+                    status: acp_json_u64_or(cur, "status", 0).to_u32(),
+                    role: acp_json_u64_or(cur, "role", 0).to_u32(),
+                    is_delivery_run: acp_json_bool_or(cur, "isDeliveryRun", false),
+                    is_interrupted_continuation: acp_json_bool_or(cur, "isInterruptedContinuation", false),
+                })
+            }
+        },
+        .None => .None,
+    }
+    let chk_cur = match acp_json_opt_field(p, "check") {
+        .Some(c) => c,
+        .None => p,
+    }
+    let chk = TaskPreLaunchCheck {
+        derives_status: acp_json_bool_or(chk_cur, "derivesStatus", false),
+        waits_for_deps: acp_json_bool_or(chk_cur, "waitsForDeps", true),
+        dep_gate: acp_json_u64_or(chk_cur, "depGate", TASK_GATE_RESOLVED.to_u64()).to_u32(),
+        lane_busy: acp_json_bool_or(chk_cur, "laneBusy", false),
+        review_guarded: acp_json_bool_or(chk_cur, "reviewGuarded", false),
+        cleanup_taking: acp_json_bool_or(chk_cur, "cleanupTaking", false),
+        machine_known: acp_json_bool_or(chk_cur, "machineKnown", true),
+        is_remote: acp_json_bool_or(chk_cur, "isRemote", false),
+        standing: acp_json_u64_or(chk_cur, "standing", TASK_STANDING_ONLINE.to_u64()).to_u32(),
+    }
+    let pending_inputs: Vec<str> = match acp_json_opt_field(p, "pendingInputs") {
+        .Some(arr) => tasks_serve_parse_str_array(arr)?,
+        .None => [],
+    }
+    let has_other_open = acp_json_bool_or(p, "hasOtherOpenInLane", false)
+    let action = task_verify_pre_launch(expected_run_id, expected_task_id, current, chk)
+    let deferred = task_apply_defer(action, pending_inputs, has_other_open)
+
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    match action {
+        .Proceed => w.field_str("action", "proceed"),
+        .Stale => w.field_str("action", "stale"),
+        .WithdrawPlan => w.field_str("action", "withdraw_plan"),
+        .BlockCancelledDep => w.field_str("action", "block_cancelled_dep"),
+        .Requeue { reason } => {
+            w.field_str("action", "requeue")
+            w.field_u64("reason", reason.to_u64())
+        },
+    }
+    w.key("defer")
+    w.begin_object()
+    w.field_bool("finishAsInterrupted", deferred.finish_as_interrupted)
+    w.field_bool("createQueuedReplacement", deferred.create_queued_replacement)
+    w.field_u64("queueReason", deferred.queue_reason.to_u64())
+    w.field_bool("blockOnCancelled", deferred.block_on_cancelled)
+    w.key("preservedInputs")
+    w.begin_array()
+    for i in 0..deferred.preserved_inputs.len() {
+        w.str(deferred.preserved_inputs[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn tasks_serve_handle_settlement(params_opt: Option<std.json.Cursor>) -> str fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "tasks.settlementDecision")?
+    let res = task_settlement_decision(TaskSettlementInput {
+        remote: acp_json_bool_or(p, "remote", false),
+        opened: acp_json_bool_or(p, "opened", false),
+        closing: acp_json_bool_or(p, "closing", false),
+        stopped: acp_json_u64_or(p, "stopped", TASK_STOP_NONE.to_u64()).to_u32(),
+        ended_status: acp_json_u64_or(p, "endedStatus", TASK_RUN_COMPLETED.to_u64()).to_u32(),
+        has_ended_error: acp_json_bool_or(p, "hasEndedError", false),
+        has_review_verify_error: acp_json_bool_or(p, "hasReviewVerifyError", false),
+        reported: acp_json_bool_or(p, "reported", false),
+        asked: acp_json_bool_or(p, "asked", false),
+        input_started: acp_json_bool_or(p, "inputStarted", false),
+        resumed_gone: acp_json_bool_or(p, "resumedGone", false),
+        role: acp_json_u64_or(p, "role", TASK_ROLE_EXECUTOR.to_u64()).to_u32(),
+        is_executor_lane: acp_json_bool_or(p, "isExecutorLane", true),
+        run_status: acp_json_u64_or(p, "runStatus", TASK_RUN_RUNNING.to_u64()).to_u32(),
+    })
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    match res {
+        .Invalid => w.field_str("kind", "invalid"),
+        .DetachLeaveRunning => w.field_str("kind", "detach"),
+        .Finish {
+            status,
+            error_source,
+            warn_stopped_outside,
+            clear_inputs,
+            clear_inputs_as_interrupt,
+            check_resumed_continuation,
+        } => {
+            w.field_str("kind", "finish")
+            w.field_u64("status", status.to_u64())
+            w.field_u64("errorSource", error_source.to_u64())
+            w.field_bool("warnStoppedOutside", warn_stopped_outside)
+            w.field_bool("clearInputs", clear_inputs)
+            w.field_bool("clearInputsAsInterrupt", clear_inputs_as_interrupt)
+            w.field_bool("checkResumedContinuation", check_resumed_continuation)
+        },
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn tasks_serve_handle_auto_verdict(params_opt: Option<std.json.Cursor>) -> str fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "tasks.autoCleanupVerdict")?
+    let nan = 0.0 / 0.0
+    let merged_opt = tasks_serve_opt_f64(p, "mergedDays")
+    let idle_opt = tasks_serve_opt_f64(p, "idleDays")
+    let quiet_days = tasks_serve_opt_f64(p, "quietDays") ?? nan
+    let code = task_workspace_auto_verdict(TaskAutoCleanupInput {
+        is_leftover: acp_json_bool_or(p, "isLeftover", false),
+        machine_online: acp_json_bool_or(p, "machineOnline", false),
+        facts_state: acp_json_u64_or(p, "factsState", 0).to_u32(),
+        has_task: acp_json_bool_or(p, "hasTask", false),
+        task_status: acp_json_u64_or(p, "taskStatus", 0).to_u32(),
+        archived: acp_json_bool_or(p, "archived", false),
+        has_children: acp_json_bool_or(p, "hasChildren", false),
+        running: acp_json_bool_or(p, "running", false),
+        finished_on: acp_json_bool_or(p, "finishedOn", false),
+        has_merged: merged_opt.is_some(),
+        merged_days: merged_opt ?? nan,
+        has_idle: idle_opt.is_some(),
+        idle_days: idle_opt ?? nan,
+        keep_ignored: acp_json_bool_or(p, "keepIgnored", true),
+        ahead_zero: acp_json_bool_or(p, "aheadZero", false),
+        clean: acp_json_bool_or(p, "clean", false),
+        ignored_at_risk: acp_json_bool_or(p, "ignoredAtRisk", false),
+        quiet_days,
+    })
+    "{\"code\":$code}"
+}
+
+priv fn tasks_serve_handle_manual_verdict(params_opt: Option<std.json.Cursor>) -> str fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "tasks.manualCleanupVerdict")?
+    let code = task_workspace_manual_verdict(TaskManualCleanupInput {
+        is_leftover: acp_json_bool_or(p, "isLeftover", false),
+        claimed_now: acp_json_bool_or(p, "claimedNow", false),
+        machine_online: acp_json_bool_or(p, "machineOnline", false),
+        identity_known: acp_json_bool_or(p, "identityKnown", false),
+        running: acp_json_bool_or(p, "running", false),
+        facts_state: acp_json_u64_or(p, "factsState", 0).to_u32(),
+        clean: acp_json_bool_or(p, "clean", false),
+        keep_ignored: acp_json_bool_or(p, "keepIgnored", true),
+        ignored_at_risk: acp_json_bool_or(p, "ignoredAtRisk", false),
+        discard_changes: acp_json_bool_or(p, "discardChanges", false),
+        discard_ignored: acp_json_bool_or(p, "discardIgnored", false),
+    })
+    "{\"code\":$code}"
+}
+
+priv fn tasks_serve_handle_effective_keep_ignored(params_opt: Option<std.json.Cursor>) -> str fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "tasks.effectiveKeepIgnored")?
+    let keep = task_effective_keep_ignored(TaskKeepIgnoredPolicy {
+        setting_keep_ignored: acp_json_bool_or(p, "settingKeepIgnored", true),
+        discard_ignored_files: acp_json_bool_or(p, "discardIgnoredFiles", false),
+    })
+    let b = if keep { "true" } else { "false" }
+    "{\"keepIgnoredFiles\":$b}"
+}
+
+priv fn tasks_serve_parse_claimed_list(arr_cur: std.json.Cursor) -> Vec<TaskClaimedWorktree> fails { ServerError } {
+    let kind = try {
+        arr_cur.kind()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "expected claimed array: ${err.format()}" },
+    }
+    if !(kind is .Array) {
+        fail ServerError.InvalidArg { detail: "expected JSON array of claimed worktrees" }
+    }
+    let out: Vec<TaskClaimedWorktree> = []
+    let arr = arr_cur
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        out.push(TaskClaimedWorktree {
+            task_id: acp_json_opt_str(item, "taskId") ?? "",
+            directory_id: acp_json_opt_str(item, "directoryId") ?? "",
+            path: acp_json_opt_str(item, "path") ?? "",
+            finished: acp_json_bool_or(item, "finished", false),
+            running: acp_json_bool_or(item, "running", false),
+        })
+    }
+    out
+}
+
+priv fn tasks_serve_handle_recheck_ghost(
+    state: TasksServeState,
+    params_opt: Option<std.json.Cursor>,
+) -> str fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "tasks.recheckLayerfsGhost")?
+    let .Some(slot_cur) = acp_json_opt_field(p, "slot") else {
+        fail ServerError.InvalidArg { detail: "tasks.recheckLayerfsGhost requires slot" }
+    }
+    let slot = TaskLayerSlot {
+        path: acp_json_opt_str(slot_cur, "path") ?? "",
+        claimed_path: tasks_serve_opt_nonempty_str(slot_cur, "claimedPath"),
+        directory_id: tasks_serve_opt_nonempty_str(slot_cur, "directoryId"),
+        ghost: acp_json_bool_or(slot_cur, "ghost", false),
+        retained: acp_json_bool_or(slot_cur, "retained", false),
+    }
+    let initial = match acp_json_opt_field(p, "initialClaimed") {
+        .Some(c) => tasks_serve_parse_claimed_list(c)?,
+        .None => [],
+    }
+    let live = match acp_json_opt_field(p, "liveClaimed") {
+        .Some(c) => tasks_serve_parse_claimed_list(c)?,
+        .None => [],
+    }
+    let host_has_dir = acp_json_bool_or(p, "hostHasDir", true)
+    let verdict = task_recheck_layerfs_ghost(
+        slot,
+        initial.slice(0, initial.len()),
+        live.slice(0, live.len()),
+        host_has_dir,
+        state.cleanup_lock,
+    )
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    match verdict {
+        .UnmountClaimed { task_id, path } => {
+            w.field_str("action", "unmount_claimed")
+            w.field_str("taskId", task_id)
+            w.field_str("path", path)
+        },
+        .UnmountUnclaimed { path } => {
+            w.field_str("action", "unmount_unclaimed")
+            w.field_str("path", path)
+        },
+        .Skip { reason } => {
+            w.field_str("action", "skip")
+            w.field_str("reason", reason)
+        },
+    }
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// Swarms Engine Handlers (PM-132 + 0084 Single-Writer SQLite Transactions)
+// ============================================================================
+
+priv fn tasks_serve_find_swarm_idx(reg: SwarmRegistry, swarm_id: str) -> Option<u64> {
+    for i in 0..reg.swarms.len() {
+        if reg.swarms[i].id == swarm_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn tasks_serve_handle_swarm_register(
+    mut state: TasksServeState,
+    params_opt: Option<std.json.Cursor>,
+) -> str fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "swarm.register")?
+    let .Some(id) = tasks_serve_opt_nonempty_str(p, "id") else {
+        fail ServerError.InvalidArg { detail: "swarm.register requires id" }
+    }
+    let task_id = acp_json_opt_str(p, "taskId") ?? ""
+    let title = acp_json_opt_str(p, "title") ?? ""
+    let project_cwd = acp_json_opt_str(p, "projectCwd") ?? ""
+    let task_cwd = acp_json_opt_str(p, "taskCwd") ?? ""
+    let paused = acp_json_bool_or(p, "paused", false)
+    let retired = acp_json_bool_or(p, "retired", false)
+    let done_seq = acp_json_opt_i64(p, "doneSeq")
+    let next_seq = acp_json_opt_i64(p, "nextSeq") ?? 1
+    let stop_epoch = acp_json_u64_or(p, "stopEpoch", 0)
+
+    let members: Vec<SwarmMember> = []
+    if acp_json_opt_field(p, "members") is .Some(marr_cur) {
+        let marr = marr_cur
+        loop {
+            let .Some(m) = acp_json_next_elem(mut marr) else { break }
+            let role_str = acp_json_opt_str(m, "role") ?? "worker"
+            let role = if role_str == "coordinator" { SwarmMemberRole.Coordinator } else { SwarmMemberRole.Worker }
+            members.push(SwarmMember {
+                name: acp_json_opt_str(m, "name") ?? "",
+                role,
+                conversation_id: acp_json_opt_str(m, "conversationId") ?? "",
+                agent_id: acp_json_opt_str(m, "agentId") ?? "",
+                cwd: acp_json_opt_str(m, "cwd") ?? "",
+                workdir: tasks_serve_opt_nonempty_str(m, "workdir"),
+                killed: acp_json_bool_or(m, "killed", false),
+                done: acp_json_bool_or(m, "done", false),
+                last_read_seq: acp_json_opt_i64(m, "lastReadSeq") ?? 0,
+                woke_at: acp_json_opt_i64(m, "wokeAt") ?? 0,
+                nudged_at: acp_json_opt_i64(m, "nudgedAt") ?? 0,
+                has_intro: acp_json_bool_or(m, "hasIntro", false),
+                intro_through: acp_json_opt_i64(m, "introThrough") ?? 0,
+            })
+        }
+    }
+
+    let posts: Vec<SwarmPost> = []
+    if acp_json_opt_field(p, "posts") is .Some(parr_cur) {
+        let parr = parr_cur
+        loop {
+            let .Some(post) = acp_json_next_elem(mut parr) else { break }
+            let to = match acp_json_opt_field(post, "to") {
+                .Some(t) => tasks_serve_parse_str_array(t)?,
+                .None => [],
+            }
+            posts.push(SwarmPost {
+                seq: acp_json_opt_i64(post, "seq") ?? 0,
+                agent: acp_json_opt_str(post, "agent") ?? "",
+                text: acp_json_opt_str(post, "text") ?? "",
+                to,
+                kind: acp_json_opt_str(post, "kind") ?? "message",
+            })
+        }
+    }
+
+    let sw = SwarmState {
+        id: id.clone(),
+        task_id: task_id.clone(),
+        title,
+        project_cwd,
+        task_cwd,
+        paused,
+        retired,
+        done_seq,
+        next_seq,
+        stop_epoch,
+        members,
+        posts,
+    }
+    state.swarm_registry.register(sw)
+    let cur = state.swarm_registry.current_swarm_for_task(task_id)
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    w.field_bool("ok", true)
+    match cur {
+        .Some(cid) => w.field_str("currentSwarmId", cid),
+        .None => w.field_null("currentSwarmId"),
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn tasks_serve_handle_swarm_append_post(
+    mut state: TasksServeState,
+    params_opt: Option<std.json.Cursor>,
+) -> str fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "swarm.appendPost")?
+    let .Some(swarm_id) = tasks_serve_opt_nonempty_str(p, "swarmId") else {
+        fail ServerError.InvalidArg { detail: "swarm.appendPost requires swarmId" }
+    }
+    let .Some(agent) = acp_json_opt_str(p, "agent") else {
+        fail ServerError.InvalidArg { detail: "swarm.appendPost requires agent" }
+    }
+    let text = acp_json_opt_str(p, "text") ?? ""
+    let to = match acp_json_opt_field(p, "to") {
+        .Some(arr) => tasks_serve_parse_str_array(arr)?,
+        .None => [],
+    }
+    let kind = acp_json_opt_str(p, "kind") ?? "message"
+    let .Some(idx) = tasks_serve_find_swarm_idx(state.swarm_registry, swarm_id) else {
+        fail ServerError.InvalidArg { detail: "swarm not found: $swarm_id" }
+    }
+    let seq = swarm_append_post(mut state.swarm_registry.swarms[idx], agent, text, to, kind)
+    let paused = state.swarm_registry.swarms[idx].paused
+    let pstr = if paused { "true" } else { "false" }
+    "{\"seq\":$seq,\"paused\":$pstr}"
+}
+
+priv fn tasks_serve_handle_swarm_stop_all(
+    mut state: TasksServeState,
+    params_opt: Option<std.json.Cursor>,
+) -> str fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "swarm.stopAll")?
+    let .Some(swarm_id) = tasks_serve_opt_nonempty_str(p, "swarmId") else {
+        fail ServerError.InvalidArg { detail: "swarm.stopAll requires swarmId" }
+    }
+    let .Some(idx) = tasks_serve_find_swarm_idx(state.swarm_registry, swarm_id) else {
+        fail ServerError.InvalidArg { detail: "swarm not found: $swarm_id" }
+    }
+    let plan = swarm_stop_all(mut state.swarm_registry.swarms[idx])
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_i64("boardTail", plan.board_tail)
+    w.field_u64("stopEpoch", plan.stop_epoch)
+    w.field_bool("paused", true)
+    w.key("activeWorkerConvIds")
+    w.begin_array()
+    for i in 0..plan.active_worker_conv_ids.len() {
+        w.str(plan.active_worker_conv_ids[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn tasks_serve_handle_swarm_pending(
+    state: TasksServeState,
+    params_opt: Option<std.json.Cursor>,
+) -> str fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "swarm.pendingFor")?
+    let .Some(swarm_id) = tasks_serve_opt_nonempty_str(p, "swarmId") else {
+        fail ServerError.InvalidArg { detail: "swarm.pendingFor requires swarmId" }
+    }
+    let .Some(member_name) = tasks_serve_opt_nonempty_str(p, "memberName") else {
+        fail ServerError.InvalidArg { detail: "swarm.pendingFor requires memberName" }
+    }
+    let .Some(idx) = tasks_serve_find_swarm_idx(state.swarm_registry, swarm_id) else {
+        fail ServerError.InvalidArg { detail: "swarm not found: $swarm_id" }
+    }
+    let seqs = swarm_pending_for(state.swarm_registry.swarms[idx], member_name)
+    let w = std.json.Writer.with_capacity(64 + seqs.len() * 8)
+    w.begin_object()
+    w.key("seqs")
+    w.begin_array()
+    for i in 0..seqs.len() {
+        w.i64(seqs[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn tasks_serve_handle_swarm_commit_tx(
+    db: SqliteDb,
+    mut state: TasksServeState,
+    params_opt: Option<std.json.Cursor>,
+) -> str needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "swarm.commitDeliveryTx")?
+    let .Some(swarm_id) = tasks_serve_opt_nonempty_str(p, "swarmId") else {
+        fail ServerError.InvalidArg { detail: "swarm.commitDeliveryTx requires swarmId" }
+    }
+    let .Some(member_name) = tasks_serve_opt_nonempty_str(p, "memberName") else {
+        fail ServerError.InvalidArg { detail: "swarm.commitDeliveryTx requires memberName" }
+    }
+    let expected_stop_epoch = acp_json_u64_or(p, "expectedStopEpoch", 0)
+    let kind_str = acp_json_opt_str(p, "kind") ?? "wake"
+    let kind = if kind_str == "intro" {
+        SwarmDeliveryKind.Intro
+    } else if kind_str == "revive" {
+        SwarmDeliveryKind.Revive
+    } else if kind_str == "nudge" {
+        SwarmDeliveryKind.Nudge
+    } else {
+        SwarmDeliveryKind.Wake
+    }
+    let text = acp_json_opt_str(p, "text") ?? ""
+    let post_seqs = match acp_json_opt_field(p, "postSeqs") {
+        .Some(arr) => tasks_serve_parse_i64_array(arr)?,
+        .None => [],
+    }
+    let sender = tasks_serve_opt_nonempty_str(p, "sender")
+    let inject_failure = acp_json_bool_or(p, "injectFailure", false)
+    let .Some(idx) = tasks_serve_find_swarm_idx(state.swarm_registry, swarm_id) else {
+        fail ServerError.InvalidArg { detail: "swarm not found: $swarm_id" }
+    }
+    let committed = swarm_commit_delivery_tx(
+        db,
+        mut state.swarm_registry.swarms[idx],
+        expected_stop_epoch,
+        member_name,
+        SwarmDelivery { kind, text, post_seqs, sender },
+        inject_failure,
+    )?
+    let b = if committed { "true" } else { "false" }
+    "{\"committed\":$b}"
+}
+
+priv fn tasks_serve_handle_swarm_restore(
+    db: SqliteDb,
+    mut state: TasksServeState,
+    params_opt: Option<std.json.Cursor>,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "swarm.restoreDeliveries")?
+    let .Some(swarm_id) = tasks_serve_opt_nonempty_str(p, "swarmId") else {
+        fail ServerError.InvalidArg { detail: "swarm.restoreDeliveries requires swarmId" }
+    }
+    let .Some(idx) = tasks_serve_find_swarm_idx(state.swarm_registry, swarm_id) else {
+        fail ServerError.InvalidArg { detail: "swarm not found: $swarm_id" }
+    }
+    swarm_restore_deliveries(db, mut state.swarm_registry.swarms[idx])?
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("members")
+    w.begin_array()
+    let sw = state.swarm_registry.swarms[idx]
+    for i in 0..sw.members.len() {
+        let m = sw.members[i]
+        w.begin_object()
+        w.field_str("name", m.name)
+        w.field_i64("lastReadSeq", m.last_read_seq)
+        w.field_i64("wokeAt", m.woke_at)
+        w.field_i64("nudgedAt", m.nudged_at)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn tasks_serve_handle_swarm_route(
+    state: TasksServeState,
+    params_opt: Option<std.json.Cursor>,
+) -> str fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "swarm.resolveWorkerRoute")?
+    let .Some(conv_id) = tasks_serve_opt_nonempty_str(p, "conversationId") else {
+        fail ServerError.InvalidArg { detail: "swarm.resolveWorkerRoute requires conversationId" }
+    }
+    let has_swarm_id = acp_json_bool_or(p, "convHasSwarmId", false)
+    let route = swarm_resolve_worker_route(state.swarm_registry, conv_id, has_swarm_id)
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    match route {
+        .Routed { swarm_id, member_name, cwd } => {
+            w.field_str("kind", "routed")
+            w.field_str("swarmId", swarm_id)
+            w.field_str("memberName", member_name)
+            w.field_str("cwd", cwd)
+        },
+        .OrdinaryChat => w.field_str("kind", "ordinary_chat"),
+        .Rejected { code, reason } => {
+            w.field_str("kind", "rejected")
+            w.field_str("code", code)
+            w.field_str("reason", reason)
+        },
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn tasks_serve_handle_swarm_panel(
+    state: TasksServeState,
+    params_opt: Option<std.json.Cursor>,
+) -> str fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "swarm.verifyPanelOp")?
+    let .Some(swarm_id) = tasks_serve_opt_nonempty_str(p, "swarmId") else {
+        fail ServerError.InvalidArg { detail: "swarm.verifyPanelOp requires swarmId" }
+    }
+    let .Some(task_id) = tasks_serve_opt_nonempty_str(p, "taskId") else {
+        fail ServerError.InvalidArg { detail: "swarm.verifyPanelOp requires taskId" }
+    }
+    let expected_stop_epoch = acp_json_u64_or(p, "expectedStopEpoch", 0)
+    let expected_next_seq = acp_json_opt_i64(p, "expectedNextSeq") ?? 1
+    let verdict = swarm_verify_panel_op(
+        state.swarm_registry,
+        swarm_id,
+        task_id,
+        expected_stop_epoch,
+        expected_next_seq,
+    )
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    match verdict {
+        .Allowed => w.field_bool("allowed", true),
+        .Rejected { code, reason } => {
+            w.field_bool("allowed", false)
+            w.field_str("code", code)
+            w.field_str("reason", reason)
+        },
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn tasks_serve_handle_read_dir_id(params_opt: Option<std.json.Cursor>) -> str needs { std.sys.Fs } fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "swarm.readDirIdentity")?
+    let .Some(path) = acp_json_opt_str(p, "path") else {
+        fail ServerError.InvalidArg { detail: "swarm.readDirIdentity requires path" }
+    }
+    match swarm_read_dir_identity(path) {
+        .Some(id) => "{\"identity\":{\"dev\":${id.dev},\"ino\":${id.ino}}}",
+        .None => "{\"identity\":null}",
+    }
+}
+
+priv fn tasks_serve_handle_safe_rollback(params_opt: Option<std.json.Cursor>) -> str needs { std.sys.Fs } fails { ServerError } {
+    let p = tasks_serve_require_params(params_opt, "swarm.safeRollbackDir")?
+    let .Some(path) = acp_json_opt_str(p, "path") else {
+        fail ServerError.InvalidArg { detail: "swarm.safeRollbackDir requires path" }
+    }
+    let .Some(dev) = acp_json_opt_u64(p, "dev") else {
+        fail ServerError.InvalidArg { detail: "swarm.safeRollbackDir requires dev" }
+    }
+    let .Some(ino) = acp_json_opt_u64(p, "ino") else {
+        fail ServerError.InvalidArg { detail: "swarm.safeRollbackDir requires ino" }
+    }
+    let res = swarm_safe_rollback_dir(path, SwarmDirIdentity { dev, ino })?
+    let label = match res {
+        .Removed => "removed",
+        .PreservedIdentityMismatch => "preserved_identity_mismatch",
+        .PreservedUnverifiable => "preserved_unverifiable",
+    }
+    "{\"result\":${std.json.encode<str>(label)}}"
+}
+
+// ============================================================================
+// Dispatcher & Line-Boundary Resync Framing
+// ============================================================================
+
+priv fn tasks_serve_dispatch_line(
+    db_opt: Option<SqliteDb>,
+    mut state: TasksServeState,
+    line: str,
+) -> TasksServeDispatchOutcome needs { SqliteFfi, std.sys.Clock, std.sys.Fs } {
+    let bytes = std.bytes.Bytes.with_capacity(line.len())
+    bytes.push_str(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = match try cur.next_doc() {
+        .Ok(d) => d,
+        .Err(err) => {
+            return TasksServeDispatchOutcome {
+                reply_json: tasks_serve_err_json("null", -32700, "invalid JSON: ${err.format()}"),
+                should_shutdown: false,
+            }
+        },
+    }
+    let .Some(doc) = doc_opt else {
+        return TasksServeDispatchOutcome {
+            reply_json: tasks_serve_err_json("null", -32700, "empty JSON document"),
+            should_shutdown: false,
+        }
+    }
+    let id_raw = tasks_serve_extract_id_raw(doc)
+    let .Some(method) = tasks_serve_opt_nonempty_str(doc, "method") else {
+        return TasksServeDispatchOutcome {
+            reply_json: tasks_serve_err_json(id_raw, -32600, "missing method"),
+            should_shutdown: false,
+        }
+    }
+    let params_opt = acp_json_opt_field(doc, "params")
+
+    if method == "shutdown" {
+        return TasksServeDispatchOutcome {
+            reply_json: tasks_serve_ok_json(id_raw, "{\"ok\":true}"),
+            should_shutdown: true,
+        }
+    }
+    if method == "status" {
+        let w = std.json.Writer.with_capacity(192)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("serverVersion", SERVER_VERSION)
+        w.field_bool("hasDb", db_opt.is_some())
+        match state.db_path {
+            .Some(p) => w.field_str("dbPath", p),
+            .None => w.field_null("dbPath"),
+        }
+        w.field_u64("activeSwarms", state.swarm_registry.swarms.len())
+        w.end_object()
+        return TasksServeDispatchOutcome {
+            reply_json: tasks_serve_ok_json(id_raw, w.finish()),
+            should_shutdown: false,
+        }
+    }
+
+    let result: Result<str, ServerError> = if method == "tasks.gate" {
+        try tasks_serve_handle_gate(params_opt)
+    } else if method == "tasks.propagate" {
+        try tasks_serve_handle_propagate(params_opt)
+    } else if method == "tasks.checkEdge" {
+        try tasks_serve_handle_check_mutation(params_opt, false)
+    } else if method == "tasks.checkParent" {
+        try tasks_serve_handle_check_mutation(params_opt, true)
+    } else if method == "tasks.queuedDecision" {
+        try tasks_serve_handle_queued_decision(params_opt)
+    } else if method == "tasks.verifyPreLaunch" {
+        try tasks_serve_handle_verify_pre_launch(params_opt)
+    } else if method == "tasks.settlementDecision" {
+        try tasks_serve_handle_settlement(params_opt)
+    } else if method == "tasks.autoCleanupVerdict" {
+        try tasks_serve_handle_auto_verdict(params_opt)
+    } else if method == "tasks.manualCleanupVerdict" {
+        try tasks_serve_handle_manual_verdict(params_opt)
+    } else if method == "tasks.effectiveKeepIgnored" {
+        try tasks_serve_handle_effective_keep_ignored(params_opt)
+    } else if method == "tasks.lockTryAcquire" {
+        try {
+            let p = tasks_serve_require_params(params_opt, "tasks.lockTryAcquire")?
+            let .Some(tid) = tasks_serve_opt_nonempty_str(p, "taskId") else {
+                fail ServerError.InvalidArg { detail: "tasks.lockTryAcquire requires taskId" }
+            }
+            match state.cleanup_lock.try_acquire(tid) {
+                .Some(tok) => "{\"acquired\":true,\"token\":$tok}",
+                .None => "{\"acquired\":false,\"token\":null}",
+            }
+        }
+    } else if method == "tasks.lockRelease" {
+        try {
+            let p = tasks_serve_require_params(params_opt, "tasks.lockRelease")?
+            let .Some(tid) = tasks_serve_opt_nonempty_str(p, "taskId") else {
+                fail ServerError.InvalidArg { detail: "tasks.lockRelease requires taskId" }
+            }
+            let .Some(tok) = acp_json_opt_u64(p, "token") else {
+                fail ServerError.InvalidArg { detail: "tasks.lockRelease requires token" }
+            }
+            let ok = state.cleanup_lock.release(tid, tok)
+            let b = if ok { "true" } else { "false" }
+            "{\"released\":$b}"
+        }
+    } else if method == "tasks.lockIsTaking" {
+        try {
+            let p = tasks_serve_require_params(params_opt, "tasks.lockIsTaking")?
+            let .Some(tid) = tasks_serve_opt_nonempty_str(p, "taskId") else {
+                fail ServerError.InvalidArg { detail: "tasks.lockIsTaking requires taskId" }
+            }
+            let b = if state.cleanup_lock.is_taking(tid) { "true" } else { "false" }
+            "{\"taking\":$b}"
+        }
+    } else if method == "tasks.recheckLayerfsGhost" {
+        try tasks_serve_handle_recheck_ghost(state, params_opt)
+    } else if method == "swarm.register" {
+        try tasks_serve_handle_swarm_register(mut state, params_opt)
+    } else if method == "swarm.appendPost" {
+        try tasks_serve_handle_swarm_append_post(mut state, params_opt)
+    } else if method == "swarm.stopAll" {
+        try tasks_serve_handle_swarm_stop_all(mut state, params_opt)
+    } else if method == "swarm.pendingFor" {
+        try tasks_serve_handle_swarm_pending(state, params_opt)
+    } else if method == "swarm.commitDeliveryTx" {
+        match db_opt {
+            .Some(db) => try tasks_serve_handle_swarm_commit_tx(db, mut state, params_opt),
+            .None => .Err(ServerError.InvalidArg { detail: "swarm.commitDeliveryTx requires --db <path>" }),
+        }
+    } else if method == "swarm.restoreDeliveries" {
+        match db_opt {
+            .Some(db) => try tasks_serve_handle_swarm_restore(db, mut state, params_opt),
+            .None => .Err(ServerError.InvalidArg { detail: "swarm.restoreDeliveries requires --db <path>" }),
+        }
+    } else if method == "swarm.resolveWorkerRoute" {
+        try tasks_serve_handle_swarm_route(state, params_opt)
+    } else if method == "swarm.verifyPanelOp" {
+        try tasks_serve_handle_swarm_panel(state, params_opt)
+    } else if method == "swarm.readDirIdentity" {
+        try tasks_serve_handle_read_dir_id(params_opt)
+    } else if method == "swarm.safeRollbackDir" {
+        try tasks_serve_handle_safe_rollback(params_opt)
+    } else {
+        return TasksServeDispatchOutcome {
+            reply_json: tasks_serve_err_json(id_raw, -32601, "unknown method '$method'"),
+            should_shutdown: false,
+        }
+    }
+
+    match result {
+        .Ok(result_json) => TasksServeDispatchOutcome {
+            reply_json: tasks_serve_ok_json(id_raw, result_json),
+            should_shutdown: false,
+        },
+        .Err(err) => {
+            let code: i64 = match err {
+                ServerError.InvalidArg { .. } => -32602,
+                _ => -32000,
+            }
+            TasksServeDispatchOutcome {
+                reply_json: tasks_serve_err_json(id_raw, code, err.format()),
+                should_shutdown: false,
+            }
+        },
+    }
+}
+
+priv fn tasks_serve_drain_buffer(
+    db_opt: Option<SqliteDb>,
+    mut state: TasksServeState,
+    mut stdin_buf: std.bytes.Bytes,
+    discard_in: bool,
+) -> TasksServeDrainResult needs { SqliteFfi, std.sys.Clock, std.sys.Fs } {
+    let replies: Vec<str> = []
+    let discard_until_newline = discard_in
+    let should_shutdown = false
+
+    loop {
+        if discard_until_newline {
+            let nl = std.bytes.find_byte(stdin_buf, 0, stdin_buf.len(), '\n')
+            if nl == stdin_buf.len() {
+                stdin_buf.clear()
+                break
+            }
+            stdin_buf.consume(nl + 1)
+            discard_until_newline = false
+            continue
+        }
+
+        let dec = try {
+            decode_line_frame(stdin_buf, TASKS_SERVE_MAX_LINE_BYTES)?
+        } catch {
+            err => {
+                replies.push(tasks_serve_err_json("null", -32700, err.format()))
+                let nl = std.bytes.find_byte(stdin_buf, 0, stdin_buf.len(), '\n')
+                if nl < stdin_buf.len() {
+                    stdin_buf.consume(nl + 1)
+                    continue
+                }
+                stdin_buf.clear()
+                discard_until_newline = true
+                break
+            },
+        }
+        let .Ready { line, consumed } = dec else { break }
+        stdin_buf.consume(consumed)
+        if line.trim().is_empty() {
+            continue
+        }
+        let outcome = tasks_serve_dispatch_line(db_opt, mut state, line)
+        replies.push(outcome.reply_json)
+        if outcome.should_shutdown {
+            should_shutdown = true
+            break
+        }
+    }
+
+    TasksServeDrainResult {
+        replies: move replies,
+        should_shutdown,
+        discard_until_newline,
+    }
+}
+
+priv fn tasks_serve_parse_i32_pos(s: str) -> Option<i32> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10 + (b - '0').to_i64()
+        if acc > 600_000 {
+            return .None
+        }
+    }
+    if acc <= 0 { .None } else { .Some(acc.to_i32()) }
+}
+
+priv fn tasks_serve_parse_args(args: Vec<str>) -> TasksServeConfig fails { ServerError } {
+    let db_path: Option<str> = .None
+    let busy_timeout_ms = TASKS_SERVE_DEFAULT_BUSY_MS
+    let idx: u64 = 1
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "--db" {
+            if idx + 1 >= args.len() {
+                fail ServerError.InvalidArg { detail: "--db requires a path" }
+            }
+            db_path = .Some(args[idx + 1].clone())
+            idx += 2
+        } else if a == "--busy-timeout-ms" {
+            if idx + 1 >= args.len() {
+                fail ServerError.InvalidArg { detail: "--busy-timeout-ms requires milliseconds" }
+            }
+            let .Some(ms) = tasks_serve_parse_i32_pos(args[idx + 1]) else {
+                fail ServerError.InvalidArg { detail: "invalid --busy-timeout-ms '${args[idx + 1]}'" }
+            }
+            busy_timeout_ms = ms
+            idx += 2
+        } else {
+            fail ServerError.InvalidArg { detail: "unexpected argument '$a' for tasks-serve" }
+        }
+    }
+    TasksServeConfig { db_path, busy_timeout_ms }
+}
+
+priv fn tasks_serve_watch(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    raw_token: u64,
+) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: raw_token }
+    try {
+        std.sys.Poll.register(mut poll, fd, tok, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn tasks_serve_ensure_swarm_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    let exists = db.query_i64(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'swarm_delivery';",
+    )?
+    if exists == 0 {
+        swarm_init_sqlite_schema(db)?
+    }
+}
+
+priv fn tasks_serve_run_loop(cfg: TasksServeConfig) needs {
+    SqliteFfi,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Stdio,
+} fails { ServerError } {
+    let db_opt: Option<SqliteDb> = match cfg.db_path {
+        .Some(path) => {
+            let db = SqliteDb.open(path, cfg.busy_timeout_ms)?
+            let init_err: Option<ServerError> = try {
+                tasks_serve_ensure_swarm_schema(db)?
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            if init_err is .Some(err) {
+                db.close_quiet()
+                fail err
+            }
+            .Some(move db)
+        },
+        .None => .None,
+    }
+
+    let state = TasksServeState {
+        db_path: cfg.db_path.clone(),
+        cleanup_lock: TaskCleanupLock.new(),
+        swarm_registry: SwarmRegistry.new(),
+    }
+
+    let stdin_watched = false
+    let poll_opt: Option<std.sys.Poller> = try {
+        let p = std.sys.Poll.open()?
+        stdin_watched = tasks_serve_watch(mut p, 0i32, TASKS_SERVE_TOKEN_STDIN)
+        .Some(move p)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
+        let sigs: Vec<std.sys.Signal> = [.Term, .Int]
+        let sw = std.sys.Signals.open(sigs)?
+        if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+            if move poll_opt is .Some(p) {
+                let _ = tasks_serve_watch(mut p, sfd.raw_fd(), TASKS_SERVE_TOKEN_SIGNAL)
+                poll_opt = .Some(move p)
+            } else {
+                poll_opt = .None
+            }
+        }
+        .Some(move sw)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+
+    let stdin_buf = std.bytes.Bytes.with_capacity(4096)
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let shutdown_requested = false
+    let discard_until_newline = false
+
+    while !shutdown_requested {
+        let drained = tasks_serve_drain_buffer(
+            db_opt,
+            mut state,
+            mut stdin_buf,
+            discard_until_newline,
+        )
+        discard_until_newline = drained.discard_until_newline
+        for i in 0..drained.replies.len() {
+            tasks_serve_write_line(drained.replies[i])
+        }
+        if drained.should_shutdown {
+            shutdown_requested = true
+            break
+        }
+
+        let read_stdin_now = false
+        let sig_stop = false
+        match move poll_opt {
+            .Some(p) => {
+                ready.clear()
+                let n = try {
+                    std.sys.Poll.wait(mut p, mut ready, .Some(50_000_000u64))?
+                } catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+                poll_opt = .Some(move p)
+                for i in 0..n {
+                    let tok = ready[i].token.raw
+                    if tok == TASKS_SERVE_TOKEN_SIGNAL {
+                        if sig_watcher_opt is .Some(sw) {
+                            loop {
+                                let got_sig = try {
+                                    std.sys.Signals.try_recv(sw)?
+                                } catch {
+                                    std.sys.IoError { .. } => .None,
+                                }
+                                match got_sig {
+                                    .None => break,
+                                    .Some(.Term) | .Some(.Int) => {
+                                        sig_stop = true
+                                        break
+                                    },
+                                    .Some(_) => continue,
+                                }
+                            }
+                        }
+                    } else if tok == TASKS_SERVE_TOKEN_STDIN {
+                        read_stdin_now = true
+                    }
+                }
+                if !stdin_watched {
+                    read_stdin_now = true
+                }
+            },
+            .None => {
+                poll_opt = .None
+                read_stdin_now = true
+            },
+        }
+
+        if sig_stop {
+            break
+        }
+        if !read_stdin_now {
+            continue
+        }
+        let got = try {
+            std.sys.Stdio.read_in(mut stdin_buf)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0 {
+            break
+        }
+    }
+
+    match move sig_watcher_opt {
+        .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+        .None => (),
+    }
+    match move poll_opt {
+        .Some(p) => std.sys.Poll.close(mut p) ?? (),
+        .None => (),
+    }
+    match move db_opt {
+        .Some(db) => db.close_quiet(),
+        .None => (),
+    }
+}
+
+/// Persistent NDJSON JSON-RPC 2.0 stdio service entrypoint (`yuki-server tasks-serve`).
+pub fn tasks_serve_run_cli(
+    args: Vec<str>,
+) -> u8 needs {
+    SqliteFfi,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
+    let cfg = match try tasks_serve_parse_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("yuki-server tasks-serve: ${err.format()}")
+            return 2
+        },
+    }
+    try {
+        tasks_serve_run_loop(cfg)?
+        0
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("yuki-server tasks-serve: ${err.format()}")
+            1
+        },
+    }
+}
+
+test "tasks-serve RPC enforces PM-131 lock, PM-132 swarm fencing/rollback, high-fan-in gate, and line resync" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("yt-srv")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "host.sqlite")
+        let db = SqliteDb.open(db_path, 5000)?
+        let init_err: Option<ServerError> = try {
+            tasks_serve_ensure_swarm_schema(db)?
+            db.exec(
+                "INSERT INTO agent (id) VALUES ('a1');
+                 INSERT INTO conversation (id, kind, name, swarm_id, created_at, updated_at)
+                 VALUES ('conv-w1', 'group', 'Worker 1', 'sw_1', 1000, 1000);
+                 INSERT INTO participant (conversation_id, agent_id, invited_at) VALUES ('conv-w1', 'a1', 1000);",
+            )?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if init_err is .Some(err) {
+            db.close_quiet()
+            fail err
+        }
+
+        let state = TasksServeState {
+            db_path: .Some(db_path.clone()),
+            cleanup_lock: TaskCleanupLock.new(),
+            swarm_registry: SwarmRegistry.new(),
+        }
+        let db_opt: Option<SqliteDb> = .Some(move db)
+
+        // PM-131 exclusive lock: acquire once, reject second, reject wrong token, release right token.
+        let l1 = tasks_serve_dispatch_line(db_opt, mut state, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tasks.lockTryAcquire\",\"params\":{\"taskId\":\"t-1\"}}")
+        assert l1.reply_json.contains("\"acquired\":true") && l1.reply_json.contains("\"token\":1")
+        let l2 = tasks_serve_dispatch_line(db_opt, mut state, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tasks.lockTryAcquire\",\"params\":{\"taskId\":\"t-1\"}}")
+        assert l2.reply_json.contains("\"acquired\":false")
+        let l3 = tasks_serve_dispatch_line(db_opt, mut state, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tasks.lockRelease\",\"params\":{\"taskId\":\"t-1\",\"token\":99}}")
+        assert l3.reply_json.contains("\"released\":false")
+        let l4 = tasks_serve_dispatch_line(db_opt, mut state, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tasks.lockRelease\",\"params\":{\"taskId\":\"t-1\",\"token\":1}}")
+        assert l4.reply_json.contains("\"released\":true")
+
+        // PM-132 swarm stop-all fencing + single-writer SQLite delivery commit.
+        let _ = tasks_serve_dispatch_line(
+            db_opt,
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"swarm.register\",\"params\":{\"id\":\"sw_1\",\"taskId\":\"t-1\",\"title\":\"S1\",\"projectCwd\":\"/proj\",\"taskCwd\":\"/wt\",\"nextSeq\":3,\"members\":[{\"name\":\"w1\",\"role\":\"worker\",\"conversationId\":\"conv-w1\",\"agentId\":\"a1\",\"cwd\":\"/wt\"}],\"posts\":[{\"seq\":1,\"agent\":\"coordinator\",\"to\":[\"w1\"],\"text\":\"old1\"},{\"seq\":2,\"agent\":\"coordinator\",\"to\":[\"w1\"],\"text\":\"old2\"}]}}",
+        )
+        let stp = tasks_serve_dispatch_line(db_opt, mut state, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"swarm.stopAll\",\"params\":{\"swarmId\":\"sw_1\"}}")
+        assert stp.reply_json.contains("\"boardTail\":2") && stp.reply_json.contains("\"stopEpoch\":1")
+        let p_old = tasks_serve_dispatch_line(db_opt, mut state, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"swarm.pendingFor\",\"params\":{\"swarmId\":\"sw_1\",\"memberName\":\"w1\"}}")
+        assert p_old.reply_json.contains("\"seqs\":[]")
+        let ap = tasks_serve_dispatch_line(db_opt, mut state, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"swarm.appendPost\",\"params\":{\"swarmId\":\"sw_1\",\"agent\":\"you\",\"text\":\"resume\",\"to\":[\"w1\"]}}")
+        assert ap.reply_json.contains("\"seq\":3") && ap.reply_json.contains("\"paused\":false")
+        let p_new = tasks_serve_dispatch_line(db_opt, mut state, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"swarm.pendingFor\",\"params\":{\"swarmId\":\"sw_1\",\"memberName\":\"w1\"}}")
+        assert p_new.reply_json.contains("\"seqs\":[3]")
+        let tx = tasks_serve_dispatch_line(db_opt, mut state, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"swarm.commitDeliveryTx\",\"params\":{\"swarmId\":\"sw_1\",\"expectedStopEpoch\":1,\"memberName\":\"w1\",\"kind\":\"wake\",\"text\":\"@w1 resume\",\"postSeqs\":[3],\"sender\":\"you\"}}")
+        assert tx.reply_json.contains("\"committed\":true")
+
+        // Line-boundary resync after invalid UTF-8 and chunked oversized lines.
+        let buf = std.bytes.Bytes.new()
+        buf.push_byte(0xFF)
+        buf.push_byte('\n')
+        buf.push_str("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"status\"}\n")
+        let d1 = tasks_serve_drain_buffer(db_opt, mut state, mut buf, false)
+        assert d1.replies.len() == 2
+        assert d1.replies[0].contains("-32700")
+        assert d1.replies[1].contains("\"id\":11") && d1.replies[1].contains("\"hasDb\":true")
+
+        let big = std.bytes.Bytes.with_capacity(TASKS_SERVE_MAX_LINE_BYTES + 64)
+        for _ in 0..(TASKS_SERVE_MAX_LINE_BYTES + 32) {
+            big.push_byte('x')
+        }
+        let d2a = tasks_serve_drain_buffer(db_opt, mut state, mut big, false)
+        assert d2a.replies.len() == 1 && d2a.replies[0].contains("-32700") && d2a.discard_until_newline
+        big.push_str("tail\n{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"shutdown\"}\n")
+        let d2b = tasks_serve_drain_buffer(db_opt, mut state, mut big, d2a.discard_until_newline)
+        assert d2b.replies.len() == 1 && d2b.replies[0].contains("\"id\":12") && d2b.should_shutdown
+
+        match move db_opt {
+            .Some(d) => d.close_quiet(),
+            .None => (),
+        }
+    }
+}

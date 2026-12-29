@@ -58,6 +58,7 @@ import {
   formatSkippedSlotsLog,
   reclaimMachineLayerSlots,
   summarizeUnmountRows,
+  type BloodWorkspaceClient,
 } from "./layerfs-reclaim";
 import { jsonArray } from "@yuki/host-core/json-columns";
 import {
@@ -75,6 +76,19 @@ import {
 import type { Settings } from "../settings";
 import { basename } from "node:path";
 import type { TaskRecord, TaskStore } from "./store";
+
+/** Minimal contract satisfied by `BloodTasksClient` for cleanup locks & policy. */
+export interface BloodTasksCleanupClient {
+  readonly closed: boolean;
+  lockTryAcquire(
+    taskId: string,
+  ): Promise<{ readonly acquired: boolean; readonly token: number | null }>;
+  lockRelease(taskId: string, token: number): Promise<boolean>;
+  effectiveKeepIgnored(
+    settingKeepIgnored: boolean,
+    discardIgnoredFiles: boolean,
+  ): Promise<boolean>;
+}
 
 /* ------------------------------------------------------------------ the machines */
 
@@ -154,6 +168,10 @@ interface WorkspaceCleanupDeps {
   onChange?: (() => void) | undefined;
   now?: (() => number) | undefined;
   warn?: ((message: string) => void) | undefined;
+  /** Optional compiled Blood `tasks-serve` client owning non-reentrant cleanup locks & policy. */
+  bloodTasks?: BloodTasksCleanupClient | null | undefined;
+  /** Optional compiled Blood `workspace-serve` client owning LayerFS reclaim & live pre-delete rechecks. */
+  bloodWorkspace?: BloodWorkspaceClient | null | undefined;
 }
 
 /** The settings' key, beside the board's own (`tasks/archiver.ts`). */
@@ -399,6 +417,76 @@ export class WorkspaceCleanup {
    */
   taking(taskId: string): boolean {
     return this.#taking.has(taskId);
+  }
+
+  /**
+   * Acquire the non-reentrant per-task cleanup lock (Postmortem 131).
+   * Synchronously guards `#taking` and, when Blood `tasks-serve` is wired, obtains an exclusive
+   * holder token so only the true lock holder may release it.
+   */
+  async #tryAcquireTaskLock(taskId: string): Promise<{
+    readonly acquired: boolean;
+    readonly bloodToken: number | null;
+  }> {
+    if (this.#taking.has(taskId)) {
+      return { acquired: false, bloodToken: null };
+    }
+    this.#taking.add(taskId);
+    const bloodTasks = this.#deps.bloodTasks;
+    if (bloodTasks !== undefined && bloodTasks !== null && !bloodTasks.closed) {
+      try {
+        const res = await bloodTasks.lockTryAcquire(taskId);
+        if (!res.acquired) {
+          this.#taking.delete(taskId);
+          return { acquired: false, bloodToken: null };
+        }
+        return { acquired: true, bloodToken: res.token };
+      } catch (error) {
+        this.#taking.delete(taskId);
+        throw error;
+      }
+    }
+    return { acquired: true, bloodToken: null };
+  }
+
+  /** Release the per-task cleanup lock held by `#tryAcquireTaskLock` and notify the runner. */
+  async #releaseTaskLock(
+    taskId: string,
+    bloodToken: number | null,
+  ): Promise<void> {
+    const bloodTasks = this.#deps.bloodTasks;
+    if (
+      bloodToken !== null &&
+      bloodTasks !== undefined &&
+      bloodTasks !== null &&
+      !bloodTasks.closed
+    ) {
+      try {
+        await bloodTasks.lockRelease(taskId, bloodToken);
+      } catch (error) {
+        this.#warn(
+          `[workspaces] could not release Blood cleanup lock for ${taskId}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    this.#taking.delete(taskId);
+    this.#deps.settled?.(taskId);
+  }
+
+  /** Resolve effective `keepIgnoredFiles` policy via Blood `tasks-serve` when wired. */
+  async #effectiveKeepIgnored(
+    settingKeepIgnored: boolean,
+    discardIgnoredFiles: boolean,
+  ): Promise<boolean> {
+    const bloodTasks = this.#deps.bloodTasks;
+    if (bloodTasks !== undefined && bloodTasks !== null && !bloodTasks.closed) {
+      const keep = await bloodTasks.effectiveKeepIgnored(
+        settingKeepIgnored,
+        discardIgnoredFiles,
+      );
+      return keep;
+    }
+    return settingKeepIgnored && !discardIgnoredFiles;
   }
 
   /**
@@ -1220,8 +1308,9 @@ export class WorkspaceCleanup {
         return keptRow(key, liveVerdict);
       }
     }
-    // Non-reentrant lock: only the caller that acquires `#taking` may delete it and emit `settled`.
-    if (this.#taking.has(liveOne.task.id)) {
+    // Non-reentrant lock: only the caller that acquires `#taking` (+ Blood token) may release it.
+    const lock = await this.#tryAcquireTaskLock(liveOne.task.id);
+    if (!lock.acquired) {
       return {
         key,
         outcome: "kept",
@@ -1229,10 +1318,11 @@ export class WorkspaceCleanup {
         ...(rule === undefined ? {} : { rule }),
       };
     }
-    const keepIgnoredFiles =
-      liveSettings.keepIgnoredFiles && !discardIgnoredFiles;
-    this.#taking.add(liveOne.task.id);
     try {
+      const keepIgnoredFiles = await this.#effectiveKeepIgnored(
+        liveSettings.keepIgnoredFiles,
+        discardIgnoredFiles,
+      );
       const took = await liveMachine.take({
         path: liveOne.path,
         ...(directory === undefined ? {} : { projectPath: directory.path }),
@@ -1282,8 +1372,7 @@ export class WorkspaceCleanup {
         error: said,
       };
     } finally {
-      this.#taking.delete(liveOne.task.id);
-      this.#deps.settled?.(liveOne.task.id);
+      await this.#releaseTaskLock(liveOne.task.id, lock.bloodToken);
     }
   }
 
@@ -1453,6 +1542,9 @@ export class WorkspaceCleanup {
             warn: (message) => {
               this.#warn(message);
             },
+            ...(this.#deps.bloodWorkspace !== undefined
+              ? { bloodWorkspace: this.#deps.bloodWorkspace }
+              : {}),
           });
 
           const skippedLog = formatSkippedSlotsLog(outcome.rows);
@@ -1661,8 +1753,10 @@ export class WorkspaceCleanup {
         return { key, outcome: "failed", error: said };
       }
     }
-    const keepIgnoredFiles =
-      liveSettings.keepIgnoredFiles && options.discardIgnoredFiles !== true;
+    const keepIgnoredFiles = await this.#effectiveKeepIgnored(
+      liveSettings.keepIgnoredFiles,
+      options.discardIgnoredFiles === true,
+    );
     try {
       const took = await liveMachine.take({
         path: leftover.path,
