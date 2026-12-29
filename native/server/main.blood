@@ -177,6 +177,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
         return outcome
     } else if cmd == "pty-probe" {
         return pty_probe_cli(args)
+    } else if cmd == "pty-serve" {
+        return pty_serve_cli(args)
     } else if cmd == "memory-probe" {
         return mem_dispatch_probe(args)
     } else if cmd == "memory-serve" {

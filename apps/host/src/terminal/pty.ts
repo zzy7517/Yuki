@@ -1,12 +1,24 @@
-/** Blood owns the PTY lifecycle. The platform binding opens the controlling
- * terminal (forkpty or ConPTY) and moves data across the OS boundary. */
+/**
+ * Blood owns the PTY lifecycle.
+ *
+ * On Linux x64, when the compiled Blood `yuki-server` binary is present, formal Host terminals
+ * run directly through `yuki-server pty-serve` (`blood-pty.ts`) with native `posix_openpt` /
+ * `TIOCSWINSZ` and Postmortem 141 + 146 verified process-group reaping.
+ *
+ * On macOS/Windows (not yet verified for native Blood `pty-serve`) or when `YUKI_PTY_BACKEND=node`
+ * is explicitly selected, the legacy `@lydell/node-pty` fallback is preserved.
+ */
 import { ptyStep } from "@yuki/native";
 import { accessSync, constants } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import { createRequire } from "node:module";
 import { execFile } from "node:child_process";
+import process from "node:process";
 import { setTimeout as delay } from "node:timers/promises";
 import type { IPty, spawn as spawnPty } from "@lydell/node-pty";
+import { openBloodPty, resolveBloodPtyBinary } from "./blood-pty";
+
+export { bloodPtySupported, resolveBloodPtyBinary } from "./blood-pty";
 
 export interface LivePty {
   write: (data: string) => void;
@@ -36,18 +48,19 @@ function hasSpawn(lib: unknown): lib is { spawn: Spawn } {
     typeof lib.spawn === "function"
   );
 }
-function binding(): Spawn | undefined {
+
+let cachedLegacySpawn: Spawn | null | "unset" = "unset";
+function loadLegacySpawn(): Spawn | undefined {
+  if (cachedLegacySpawn !== "unset") {
+    return cachedLegacySpawn ?? undefined;
+  }
   try {
     const lib: unknown = createRequire(import.meta.url)("@lydell/node-pty");
-    return hasSpawn(lib) ? lib.spawn : undefined;
+    cachedLegacySpawn = hasSpawn(lib) ? lib.spawn : null;
   } catch {
-    return undefined;
+    cachedLegacySpawn = null;
   }
-}
-const spawn = binding();
-
-export function ptyBackend(): boolean {
-  return spawn !== undefined;
+  return cachedLegacySpawn ?? undefined;
 }
 
 // End jobs in other process groups too. A detached process has a different
@@ -93,6 +106,7 @@ function sendSignal(pid: number, name: NodeJS.Signals): void {
     /* already gone */
   }
 }
+
 async function endSession(
   terminal: IPty,
   exited: () => boolean,
@@ -150,56 +164,105 @@ async function endSession(
   }
 }
 
+/** Legacy `@lydell/node-pty` fallback binding (macOS/Windows or when Blood binary is absent). */
+export const legacyNodePty = {
+  available(): boolean {
+    return loadLegacySpawn() !== undefined;
+  },
+  open(input: OpenPty): LivePty {
+    const spawn = loadLegacySpawn();
+    if (spawn === undefined) {
+      throw new Error("this machine has no PTY binding");
+    }
+    if (process.platform !== "win32" && input.file.includes("/")) {
+      try {
+        accessSync(resolvePath(input.cwd, input.file), constants.X_OK);
+      } catch {
+        queueMicrotask(() => {
+          input.onData(`could not start ${input.file}\r\n`);
+          input.onExit(127);
+        });
+        return {
+          write: () => {},
+          resize: () => {},
+          kill: () => {},
+        };
+      }
+    }
+    const terminal = spawn(input.file, input.args, {
+      cwd: input.cwd,
+      env: input.env,
+      name: input.env.TERM ?? "xterm-256color",
+      cols: input.cols,
+      rows: input.rows,
+    });
+    const state = new Uint32Array([0, 0, input.cols, input.rows]);
+    terminal.onData(input.onData);
+    terminal.onExit(({ exitCode, signal }) => {
+      const alreadyExited = state[1] === 1;
+      const result = ptyStep(state, 3, exitCode, signal ?? 0);
+      if (!alreadyExited) {
+        input.onExit(process.platform === "win32" ? result >>> 0 : result);
+      }
+    });
+    return {
+      write(data) {
+        if (data !== "" && ptyStep(state, 0) === 0) {
+          terminal.write(data);
+        }
+      },
+      resize(cols, rows) {
+        if (ptyStep(state, 1, cols, rows) === 0) {
+          terminal.resize(cols, rows);
+        }
+      },
+      kill() {
+        if (ptyStep(state, 2) === 0) {
+          void endSession(terminal, () => state[1] === 1);
+        }
+      },
+    };
+  },
+};
+
+function requestedPtyBackend(): "blood" | "node" | "auto" {
+  const raw = process.env.YUKI_PTY_BACKEND?.trim().toLowerCase();
+  if (raw === "blood" || raw === "node") {
+    return raw;
+  }
+  return "auto";
+}
+
+/** Which PTY backend `openPty` will use on this machine right now. */
+export function activePtyBackend(): "blood" | "node" | "none" {
+  const mode = requestedPtyBackend();
+  if (mode === "blood") {
+    return resolveBloodPtyBinary() !== null ? "blood" : "none";
+  }
+  if (mode === "node") {
+    return legacyNodePty.available() ? "node" : "none";
+  }
+  if (resolveBloodPtyBinary() !== null) {
+    return "blood";
+  }
+  return legacyNodePty.available() ? "node" : "none";
+}
+
+export function ptyBackend(): boolean {
+  return activePtyBackend() !== "none";
+}
+
 export function openPty(input: OpenPty): LivePty {
-  if (spawn === undefined) {
-    throw new Error("this machine has no PTY binding");
+  const mode = requestedPtyBackend();
+  if (mode === "blood") {
+    return openBloodPty(input);
   }
-  if (process.platform !== "win32" && input.file.includes("/")) {
-    try {
-      accessSync(resolvePath(input.cwd, input.file), constants.X_OK);
-    } catch {
-      queueMicrotask(() => {
-        input.onData(`could not start ${input.file}\r\n`);
-        input.onExit(127);
-      });
-      return {
-        write: () => {},
-        resize: () => {},
-        kill: () => {},
-      };
-    }
+  if (mode === "node") {
+    return legacyNodePty.open(input);
   }
-  const terminal = spawn(input.file, input.args, {
-    cwd: input.cwd,
-    env: input.env,
-    name: input.env.TERM ?? "xterm-256color",
-    cols: input.cols,
-    rows: input.rows,
-  });
-  const state = new Uint32Array([0, 0, input.cols, input.rows]);
-  terminal.onData(input.onData);
-  terminal.onExit(({ exitCode, signal }) => {
-    const alreadyExited = state[1] === 1;
-    const result = ptyStep(state, 3, exitCode, signal ?? 0);
-    if (!alreadyExited) {
-      input.onExit(process.platform === "win32" ? result >>> 0 : result);
-    }
-  });
-  return {
-    write(data) {
-      if (data !== "" && ptyStep(state, 0) === 0) {
-        terminal.write(data);
-      }
-    },
-    resize(cols, rows) {
-      if (ptyStep(state, 1, cols, rows) === 0) {
-        terminal.resize(cols, rows);
-      }
-    },
-    kill() {
-      if (ptyStep(state, 2) === 0) {
-        void endSession(terminal, () => state[1] === 1);
-      }
-    },
-  };
+  const bloodBin = resolveBloodPtyBinary();
+  if (bloodBin !== null) {
+    return openBloodPty(input, { bin: bloodBin });
+  }
+  return legacyNodePty.open(input);
 }

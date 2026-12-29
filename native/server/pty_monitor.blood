@@ -716,19 +716,33 @@ pub fn PtySession.proc_id(s: PtySession) -> SysmonProcId {
     }
 }
 
-pub fn PtySession.write_str(s: PtySession, data: str) needs { PtyFfi } fails { ServerError } {
+pub fn PtySession.master_fd(s: PtySession) -> i32 {
+    s.master_fd
+}
+
+pub fn PtySession.write_bytes(s: PtySession, data: [u8]) needs { PtyFfi } fails { ServerError } {
     if s.closing || s.exited {
         fail ServerError.Process { detail: "cannot write to closed/exited PTY" }
     }
+    if data.len == 0 {
+        return
+    }
+    let rc = PtyFfi.write(s.master_fd, data)
+    if rc < 0 {
+        fail ServerError.Io { context: "pty.write", detail: "yuki_pty_write returned $rc" }
+    }
+}
+
+pub fn PtySession.write_str(s: PtySession, data: str) needs { PtyFfi } fails { ServerError } {
     if data.is_empty() {
+        if s.closing || s.exited {
+            fail ServerError.Process { detail: "cannot write to closed/exited PTY" }
+        }
         return
     }
     let b = std.bytes.Bytes.with_capacity(data.len())
     b.push_str(data)
-    let rc = PtyFfi.write(s.master_fd, b.view_of())
-    if rc < 0 {
-        fail ServerError.Io { context: "pty.write", detail: "yuki_pty_write returned $rc" }
-    }
+    s.write_bytes(b.view_of())?
 }
 
 pub fn PtySession.read_within(
