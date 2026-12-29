@@ -91,8 +91,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
     if cmd == "help" || cmd == "--help" || cmd == "-h" {
         print_usage()
         return 0
-    }
-    if cmd == "version" || cmd == "--version" {
+    } else if cmd == "version" || cmd == "--version" {
         write_line("yuki-server $SERVER_VERSION")
         return 0
     } else if cmd == "broker" {
@@ -176,9 +175,10 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
         }
         tmp.close_quiet()
         return outcome
-    }
-    if cmd == "pty-probe" {
+    } else if cmd == "pty-probe" {
         return pty_probe_cli(args)
+    } else if cmd == "memory-probe" {
+        return mem_dispatch_probe(args)
     }
     if cmd != "probe" {
         std.sys.Stdio.eprintln("yuki-server: unknown subcommand '$cmd'")

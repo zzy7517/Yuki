@@ -1,0 +1,900 @@
+namespace yuki_server
+
+priv fn setup_test_host_db(host_db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    host_db.exec(
+        "CREATE TABLE project (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            name TEXT,
+            archived INTEGER NOT NULL DEFAULT 0,
+            deleted_at INTEGER
+        );
+        CREATE TABLE conversation (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES project (id) ON DELETE CASCADE,
+            scope TEXT,
+            task_id TEXT,
+            main INTEGER NOT NULL DEFAULT 0,
+            name TEXT NOT NULL DEFAULT '',
+            archived INTEGER NOT NULL DEFAULT 0,
+            deleted_at INTEGER,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE session (
+            id TEXT PRIMARY KEY,
+            conversation_id TEXT REFERENCES conversation (id) ON DELETE CASCADE,
+            purpose TEXT NOT NULL,
+            remote_seq INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE session_entry (
+            session_id TEXT NOT NULL REFERENCES session (id) ON DELETE CASCADE,
+            seq INTEGER NOT NULL,
+            entry_id TEXT NOT NULL,
+            message TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (session_id, seq)
+        );",
+    )?
+}
+
+test "memory core rules: tokens, recall cues, query prep, terms, mandatory IDs, independent hits, and budgets" {
+    // Token estimation (CJK, ASCII, surrogate pairs).
+    assert mem_estimate_tokens("") == 0
+    assert mem_estimate_tokens("中文测试") == 5
+    assert mem_estimate_tokens("🚀🚀🚀🚀") == 2
+    assert mem_estimate_tokens("中文🚀test") == 4
+
+    // Recall cue detection (ZH 2/3-char + EN /iu word boundaries).
+    assert !mem_has_recall_cue("")
+    assert mem_has_recall_cue("上次聊过这个配置")
+    assert mem_has_recall_cue("之前排查过内存问题")
+    assert mem_has_recall_cue("What did we decide?")
+    assert mem_has_recall_cue("last   time we talked")
+    assert !mem_has_recall_cue("Deploy staging cluster")
+    assert !mem_has_recall_cue("historically")
+
+    // Query preparation (reject short/slash commands, rewrite URLs for Global Leader).
+    assert mem_prepare_query("/help", true) == ""
+    assert mem_prepare_query("a", false) == ""
+    assert mem_prepare_query("check https://p1.cn:8443/ status", true) == "check p1.cn  status"
+    assert mem_prepare_query("check https://p1.cn/ status", false) == "check https://p1.cn/ status"
+
+    // Term extraction: quoted spans, ASCII entities, #issue, CJK segmentation & sub-terms.
+    let terms = mem_extract_terms("check `  NebulaCore  ` Deploy Tailscale #450 2026", false)
+    assert terms.len() == 4
+    assert terms[0].term == "NebulaCore" && terms[0].is_entity
+    assert terms[1].term == "Deploy" && terms[1].is_entity
+    assert terms[2].term == "Tailscale" && terms[2].is_entity
+    assert terms[3].term == "#450" && terms[3].is_entity && terms[3].mode is .Tri
+
+    let cjk_terms = mem_extract_terms("玄武限制器", false)
+    assert cjk_terms.len() == 1
+    assert cjk_terms[0].term == "玄武限制器"
+    assert cjk_terms[0].sub_terms.len() == 4
+
+    // Mandatory identifier classification and boundary-safe matching.
+    assert mem_is_mandatory_id("#450")
+    assert mem_is_mandatory_id("task-450")
+    assert mem_is_mandatory_id("p1.cn")
+    assert mem_is_mandatory_id("apps/host/src/precheck.ts")
+    assert !mem_is_mandatory_id("12:30")
+    assert !mem_is_mandatory_id("p1.123")
+
+    let ids: Vec<str> = ["p1.cn"]
+    let hit = mem_find_identifier("operation bot fixed P1.CN yesterday", ids.slice(0, ids.len()))
+    assert hit is .Some(MemIdMatch { index: 0, pos: 20 })
+    assert mem_find_identifier("old-p1.cn and p1.cn2 and p1.cn.org", ids.slice(0, ids.len())) is .None
+
+    // Independent-hit interval scheduling.
+    let overlap: Vec<MemSpanHit> = [
+        MemSpanHit { norm_id: 1, start: 0, end: 4, df: 3 },
+        MemSpanHit { norm_id: 2, start: 1, end: 5, df: 3 },
+        MemSpanHit { norm_id: 3, start: 0, end: 3, df: 3 },
+        MemSpanHit { norm_id: 4, start: 2, end: 5, df: 3 },
+    ]
+    assert mem_count_independent_hits(overlap.slice(0, overlap.len())) == 1
+    let optimal: Vec<MemSpanHit> = [
+        MemSpanHit { norm_id: 1, start: 0, end: 10, df: 1 },
+        MemSpanHit { norm_id: 2, start: 1, end: 4, df: 3 },
+        MemSpanHit { norm_id: 3, start: 5, end: 9, df: 3 },
+    ]
+    assert mem_count_independent_hits(optimal.slice(0, optimal.len())) == 2
+
+    // Snippet collapsing & truncation + line-granular directory character budget (no orphan headers).
+    let mt: Vec<str> = ["short"]
+    let sn = mem_build_snippet("Short   line\nwith   spaces", 26, false, mt.slice(0, mt.len()), 180, .None)
+    assert sn.text == "Short line with spaces" && !sn.truncated
+
+    let sec_h: Vec<str> = ["L0:", "L1:"]
+    let sec_i: Vec<Vec<str>> = [["- k1: v1"], ["- very long line that does not fit budget"]]
+    let fitted = mem_fit_prompt_directory("[Mem]", sec_h.slice(0, 2), sec_i.slice(0, 2), 25)
+    assert fitted == "[Mem]\nL0:\n- k1: v1"
+}
+
+test "memory sync: rolled-back tx triggers 0 indexing, committed entries index once, remote_seq untouched" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ym-rb")?
+        defer tmp.close_quiet()
+        let host_path = std.path.join(tmp.path(), "host.sqlite")
+        let mem_path = std.path.join(tmp.path(), "mem.sqlite")
+
+        let hw = SqliteDb.open(host_path, 5000)?
+        defer hw.close_quiet()
+        let hr = SqliteDb.open(host_path, 5000)?
+        defer hr.close_quiet()
+        let mem = SqliteDb.open(mem_path, 5000)?
+        defer mem.close_quiet()
+
+        setup_test_host_db(hw)?
+        mem_init_schema(mem)?
+        hw.with_transaction() {
+            hw.exec(
+                "INSERT INTO project (id, kind, name) VALUES ('p1', 'project', 'One');
+                 INSERT INTO conversation (id, project_id, scope, name, created_at, updated_at)
+                   VALUES ('c1', 'p1', 'project', 'C1', 1000, 1000);
+                 INSERT INTO session (id, conversation_id, purpose, remote_seq, created_at, updated_at)
+                   VALUES ('s1', 'c1', 'chat', 77, 1000, 1000);",
+            )?
+        }?
+
+        // Uncommitted transaction must remain invisible to WAL reader, and rollback leaves 0 indexed rows.
+        hw.exec("BEGIN IMMEDIATE;")?
+        hw.exec(
+            "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at)
+             VALUES ('s1', 1, 'e1', '{\"role\":\"user\",\"text\":\"RolledBackSecret_A\"}', 1100);
+             UPDATE session SET remote_seq = 88 WHERE id = 's1';",
+        )?
+        let r_uncommitted = mem_sync_from_host(hr, mem, .None)?
+        assert r_uncommitted.synced_events == 0
+        assert r_uncommitted.cursor_rowid == 0
+        hw.exec("ROLLBACK;")?
+
+        let r_after_rb = mem_sync_from_host(hr, mem, .None)?
+        assert r_after_rb.synced_events == 0
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events;")? == 0
+        assert hr.query_i64("SELECT remote_seq FROM session WHERE id = 's1';")? == 77
+
+        // Committed entries index exactly once and never mutate `session.remote_seq`.
+        hw.with_transaction() {
+            hw.exec(
+                "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES
+                   ('s1', 1, 'e1', '{\"role\":\"user\",\"text\":\"CommittedEntity_Alpha\"}', 1200),
+                   ('s1', 2, 'e2', '{\"role\":\"assistant\",\"text\":\"CommittedReply_Beta\"}', 1300);",
+            )?
+        }?
+        let r_commit = mem_sync_from_host(hr, mem, .None)?
+        assert r_commit.synced_events == 2
+        assert r_commit.cursor_rowid == 2
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events;")? == 2
+        assert hr.query_i64("SELECT remote_seq FROM session WHERE id = 's1';")? == 77
+    }
+}
+
+test "memory replay idempotency, missed-notification catch-up, tail-reuse repair, and atomic cursor rollback" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ym-rep")?
+        defer tmp.close_quiet()
+        let host_path = std.path.join(tmp.path(), "host.sqlite")
+        let mem_path = std.path.join(tmp.path(), "mem.sqlite")
+
+        let host = SqliteDb.open(host_path, 5000)?
+        defer host.close_quiet()
+        let mem = SqliteDb.open(mem_path, 5000)?
+        defer mem.close_quiet()
+
+        setup_test_host_db(host)?
+        mem_init_schema(mem)?
+        host.with_transaction() {
+            host.exec(
+                "INSERT INTO project (id, kind, name) VALUES ('p1', 'project', 'One');
+                 INSERT INTO conversation (id, project_id, scope, name, created_at, updated_at)
+                   VALUES ('c1', 'p1', 'project', 'C1', 1000, 1000);
+                 INSERT INTO session (id, conversation_id, purpose, remote_seq, created_at, updated_at)
+                   VALUES ('s1', 'c1', 'chat', 15, 1000, 1000);
+                 INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES
+                   ('s1', 1, 'e1', '{\"role\":\"user\",\"text\":\"FirstCommitted_X1\"}', 1001),
+                   ('s1', 2, 'e2', '{\"role\":\"assistant\",\"text\":\"SecondCommitted_X2\"}', 1002);",
+            )?
+        }?
+
+        let s1 = mem_sync_from_host(host, mem, .None)?
+        assert s1.synced_events == 2
+
+        // Direct replay of already-indexed `(session_id, entry_seq)` -> 0 duplicates.
+        let dup_direct = mem_replay_session_entries(
+            mem,
+            [
+                MemReplayEntry {
+                    scope: "project:p1",
+                    project_id: .Some("p1"),
+                    project_name: .Some("One"),
+                    conversation_id: "c1",
+                    session_title: "C1",
+                    source_session_id: "s1",
+                    source_entry_seq: 1,
+                    ts: 1001,
+                    role: "user",
+                    kind: "user_msg",
+                    tool_name: .None,
+                    content: "FirstCommitted_X1",
+                },
+            ],
+        )?
+        assert dup_direct == 0
+
+        // Rewind cursor to 0 to simulate full replay -> 0 duplicates in events & FTS5.
+        mem.exec("UPDATE memory_cursor SET last_rowid = 0, last_token = '' WHERE source_name = 'session_entry';")?
+        let s_replay = mem_sync_from_host(host, mem, .None)?
+        assert s_replay.synced_events == 0
+        assert s_replay.skipped_duplicates == 2
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events;")? == 2
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events_fts_u61;")? == 2
+
+        // Missed notification catch-up + atomic rollback when index write fails.
+        host.with_transaction() {
+            host.exec(
+                "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at)
+                 VALUES ('s1', 3, 'e3', '{\"role\":\"user\",\"text\":\"MissedCatchup_X3\"}', 1003);",
+            )?
+        }?
+        let cur_before = mem_read_cursor(mem, "session_entry")?
+        mem.exec(
+            "CREATE TRIGGER fail_idx BEFORE INSERT ON memory_session_index
+             BEGIN SELECT RAISE(ABORT, 'disk interrupted'); END;",
+        )?
+        let aborted = try {
+            let _ = mem_sync_from_host(host, mem, .None)?
+            false
+        } catch {
+            ServerError.Sqlite { .. } => true,
+            err => fail err,
+        }
+        mem.exec("DROP TRIGGER fail_idx;")?
+        assert aborted
+        assert mem_read_cursor(mem, "session_entry")?.last_rowid == cur_before.last_rowid
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events;")? == 2
+
+        // Retry catch-up succeeds cleanly from preserved cursor.
+        let s_catch = mem_sync_from_host(host, mem, .None)?
+        assert s_catch.synced_events == 1
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events;")? == 3
+
+        // Postmortem 025: delete tail row and reuse its exact rowid -> token mismatch triggers repair!
+        let max_rid = host.query_i64("SELECT MAX(rowid) FROM session_entry;")?
+        host.with_transaction() {
+            host.exec("DELETE FROM session_entry WHERE rowid = $max_rid;")?
+            host.exec(
+                "INSERT INTO session_entry (rowid, session_id, seq, entry_id, message, created_at)
+                 VALUES ($max_rid, 's1', 4, 'e4-reused', '{\"role\":\"toolResult\",\"toolName\":\"run\",\"text\":\"ReusedTail_X4\"}', 1004);",
+            )?
+        }?
+        let s_reuse = mem_sync_from_host(host, mem, .None)?
+        assert s_reuse.synced_events == 1
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events WHERE content LIKE '%ReusedTail_X4%';")? == 1
+        assert host.query_i64("SELECT remote_seq FROM session WHERE id = 's1';")? == 15
+    }
+}
+
+test "memory cross-project zero leakage (R7), Postmortem 093 free-scope guard, mandatory IDs, and budget caps" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ym-scope")?
+        defer tmp.close_quiet()
+        let host_path = std.path.join(tmp.path(), "host.sqlite")
+        let mem_path = std.path.join(tmp.path(), "mem.sqlite")
+
+        let host = SqliteDb.open(host_path, 5000)?
+        defer host.close_quiet()
+        let mem = SqliteDb.open(mem_path, 5000)?
+        defer mem.close_quiet()
+
+        setup_test_host_db(host)?
+        mem_init_schema(mem)?
+        host.with_transaction() {
+            host.exec(
+                "INSERT INTO project (id, kind, name) VALUES
+                   ('proj-a', 'project', 'Alpha'),
+                   ('proj-b', 'project', 'Beta');
+                 INSERT INTO conversation (id, project_id, scope, name, created_at, updated_at) VALUES
+                   ('ca', 'proj-a', 'project', 'Alpha Main', 1700000000000, 1700000000000),
+                   ('cb', 'proj-b', 'project', 'Beta Main',  1700000000000, 1700000000000),
+                   ('cfree', 'proj-a', 'free', 'Free Chat',  1700000000000, 1700000000000);
+                 INSERT INTO session (id, conversation_id, purpose, remote_seq, created_at, updated_at) VALUES
+                   ('sa', 'ca', 'chat', 5, 1700000000000, 1700000000000),
+                   ('sb', 'cb', 'chat', 9, 1700000000000, 1700000000000),
+                   ('sf', 'cfree', 'chat', 3, 1700000000000, 1700000000000);
+                 INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES
+                   ('sa', 1, 'a1', '{\"role\":\"user\",\"text\":\"SharedCodename_Vortex fixed #450 on p1.cn with AlphaSecret_99\"}', 1700000010000),
+                   ('sb', 1, 'b1', '{\"role\":\"user\",\"text\":\"SharedCodename_Vortex deployed TASK-901 with BetaSecret_77\"}', 1700000020000),
+                   ('sf', 1, 'f1', '{\"role\":\"user\",\"text\":\"FreeOnlyEntity_093 private note\"}', 1700000030000);",
+            )?
+        }?
+
+        let synced = mem_sync_from_host(host, mem, .None)?
+        assert synced.synced_events == 2
+
+        // R7: Project B recall for same-named `SharedCodename_Vortex` sees ONLY Project B, NEVER Project A.
+        let rb = mem_precheck(
+            mem,
+            MemPrecheckOptions {
+                authorized_scopes: ["project:proj-b"],
+                query: "check SharedCodename_Vortex",
+                current_session_id: .None,
+                exclude_source_id: .None,
+                exclude_recent: MEM_DEFAULT_EXCLUDE_RECENT,
+                max_clues: 3,
+                max_tokens: 400,
+            },
+        )?
+        assert rb.clues.len() == 1
+        assert rb.clues[0].scope == "project:proj-b"
+
+        // R7: Project B querying Project A's exclusive entity or mandatory ID -> 0 clues.
+        let rleak = mem_precheck(
+            mem,
+            MemPrecheckOptions {
+                authorized_scopes: ["project:proj-b"],
+                query: "remember AlphaSecret_99 #450",
+                current_session_id: .None,
+                exclude_source_id: .None,
+                exclude_recent: MEM_DEFAULT_EXCLUDE_RECENT,
+                max_clues: 3,
+                max_tokens: 400,
+            },
+        )?
+        assert rleak.clues.len() == 0
+
+        // Postmortem 093: free chat hidden before promotion, backfilled after promotion to `project`.
+        let rfree0 = mem_precheck(
+            mem,
+            MemPrecheckOptions {
+                authorized_scopes: ["project:proj-a"],
+                query: "FreeOnlyEntity_093",
+                current_session_id: .None,
+                exclude_source_id: .None,
+                exclude_recent: MEM_DEFAULT_EXCLUDE_RECENT,
+                max_clues: 3,
+                max_tokens: 400,
+            },
+        )?
+        assert rfree0.clues.len() == 0
+
+        host.exec("UPDATE conversation SET scope = 'project' WHERE id = 'cfree';")?
+        let promoted = mem_sync_from_host(host, mem, .None)?
+        assert promoted.synced_events == 1
+
+        let rfree1 = mem_precheck(
+            mem,
+            MemPrecheckOptions {
+                authorized_scopes: ["project:proj-a"],
+                query: "FreeOnlyEntity_093",
+                current_session_id: .None,
+                exclude_source_id: .None,
+                exclude_recent: MEM_DEFAULT_EXCLUDE_RECENT,
+                max_clues: 3,
+                max_tokens: 400,
+            },
+        )?
+        assert rfree1.clues.len() == 1
+
+        // Excluding current session hides its own recent event.
+        let rexcl = mem_precheck(
+            mem,
+            MemPrecheckOptions {
+                authorized_scopes: ["project:proj-a"],
+                query: "FreeOnlyEntity_093",
+                current_session_id: .Some("conv:cfree"),
+                exclude_source_id: .None,
+                exclude_recent: 10,
+                max_clues: 3,
+                max_tokens: 400,
+            },
+        )?
+        assert rexcl.clues.len() == 0
+
+        // Global Leader mandatory ID `#450` filters out Project B's `SharedCodename_Vortex` and enforces tight token budget.
+        let rlead = mem_precheck(
+            mem,
+            MemPrecheckOptions {
+                authorized_scopes: ["personal", "project:proj-a", "project:proj-b"],
+                query: "remember SharedCodename_Vortex #450",
+                current_session_id: .None,
+                exclude_source_id: .None,
+                exclude_recent: 10,
+                max_clues: 3,
+                max_tokens: 75,
+            },
+        )?
+        assert rlead.clues.len() == 1
+        assert rlead.clues[0].scope == "project:proj-a"
+        assert rlead.estimated_tokens <= 75
+        assert mem_estimate_tokens(rlead.text) <= 75
+
+        // Hard-deleting a host conversation hides its previously synced events on next sync.
+        host.exec("DELETE FROM conversation WHERE id = 'cfree';")?
+        let _ = mem_sync_from_host(host, mem, .None)?
+        let rfree_del = mem_precheck(
+            mem,
+            MemPrecheckOptions {
+                authorized_scopes: ["project:proj-a"],
+                query: "FreeOnlyEntity_093",
+                current_session_id: .None,
+                exclude_source_id: .None,
+                exclude_recent: 10,
+                max_clues: 3,
+                max_tokens: 400,
+            },
+        )?
+        assert rfree_del.clues.len() == 0
+
+        // Verify `session.remote_seq` untouched across remaining sessions.
+        assert host.query_i64("SELECT remote_seq FROM session WHERE id = 'sa';")? == 5
+        assert host.query_i64("SELECT remote_seq FROM session WHERE id = 'sb';")? == 9
+    }
+}
+
+test "memory recall: deterministic total-order ranking, CJK sub-term fallback, URL rewrite, and tight snippet shrink" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ym-rank")?
+        defer tmp.close_quiet()
+        let mem_path = std.path.join(tmp.path(), "mem.sqlite")
+        let mem = SqliteDb.open(mem_path, 5000)?
+        defer mem.close_quiet()
+        mem_init_schema(mem)?
+
+        let added = mem_replay_session_entries(
+            mem,
+            [
+                MemReplayEntry {
+                    scope: "project:p1",
+                    project_id: .Some("p1"),
+                    project_name: .Some("P1"),
+                    conversation_id: "c1",
+                    session_title: "Rank Chat",
+                    source_session_id: "s1",
+                    source_entry_seq: 1,
+                    ts: 1700000001000,
+                    role: "user",
+                    kind: "user_msg",
+                    tool_name: .None,
+                    content: "Older tie-break row for QuantumGate with bare domain p1.cn in 玄武限制 module",
+                },
+                MemReplayEntry {
+                    scope: "project:p1",
+                    project_id: .Some("p1"),
+                    project_name: .Some("P1"),
+                    conversation_id: "c1",
+                    session_title: "Rank Chat",
+                    source_session_id: "s1",
+                    source_entry_seq: 2,
+                    ts: 1700000009000,
+                    role: "user",
+                    kind: "user_msg",
+                    tool_name: .None,
+                    content: "Newer tie-break row for QuantumGate aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr",
+                },
+            ],
+        )?
+        assert added == 2
+
+        // Deterministic total-order tie-break: equal score -> newer ts (seq 2) strictly precedes older ts (seq 1).
+        let tied = mem_precheck(
+            mem,
+            MemPrecheckOptions {
+                authorized_scopes: ["project:p1"],
+                query: "QuantumGate",
+                current_session_id: .None,
+                exclude_source_id: .None,
+                exclude_recent: 10,
+                max_clues: 3,
+                max_tokens: 400,
+            },
+        )?
+        assert tied.clues.len() == 2
+        assert tied.clues[0].seq == 2 && tied.clues[1].seq == 1
+
+        // Tight token budget forces 3/4 snippet shrinking loop on long row while staying <= 65 tokens.
+        let tight = mem_precheck(
+            mem,
+            MemPrecheckOptions {
+                authorized_scopes: ["project:p1"],
+                query: "QuantumGate",
+                current_session_id: .None,
+                exclude_source_id: .None,
+                exclude_recent: 10,
+                max_clues: 1,
+                max_tokens: 65,
+            },
+        )?
+        assert tight.clues.len() == 1
+        assert tight.clues[0].truncated
+        assert tight.estimated_tokens <= 65
+        assert mem_estimate_tokens(tight.text) <= 65
+
+        // Global Leader URL rewrite `https://p1.cn:8443/` matches bare `p1.cn` + CJK sub-term fallback (`玄武限制器` -> `玄武限制`).
+        let cjk_url = mem_precheck(
+            mem,
+            MemPrecheckOptions {
+                authorized_scopes: ["personal", "project:p1"],
+                query: "记得之前 https://p1.cn:8443/ 的玄武限制器",
+                current_session_id: .None,
+                exclude_source_id: .None,
+                exclude_recent: 10,
+                max_clues: 3,
+                max_tokens: 400,
+            },
+        )?
+        assert cjk_url.recall_cue_detected
+        assert cjk_url.clues.len() == 1
+        assert cjk_url.clues[0].seq == 1
+        assert cjk_url.clues[0].focus is .Some("p1.cn")
+    }
+}
+
+test "memory audit regressions: L1 re-scope isolation, fail-closed scopes, FTS5/surrogate safety, exclude_source_id cutoff, and JSON unicode escapes" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ym-aud")?
+        defer tmp.close_quiet()
+        let host_path = std.path.join(tmp.path(), "host.sqlite")
+        let mem_path = std.path.join(tmp.path(), "mem.sqlite")
+
+        let host = SqliteDb.open(host_path, 5000)?
+        defer host.close_quiet()
+        let mem = SqliteDb.open(mem_path, 5000)?
+        defer mem.close_quiet()
+        setup_test_host_db(host)?
+        mem_init_schema(mem)?
+
+        // P1-2a: Explicit non-project conv_scope (`direct`/`channel`) must fail closed even if main=true or task_id is set.
+        assert mem_resolve_scope(MemScopeInput {
+            conv_id: "c-dir", conv_scope: .Some("direct"), project_id: "proj-a", project_kind: "project",
+            task_id: .Some("t1"), swarm_id: .None, workspace_task_id: .None, is_main: true,
+            archived: false, deleted: false, project_archived: false, project_deleted: false,
+            task_archived: false, global_leader_conv_id: .None,
+        }) is .None
+        assert mem_resolve_scope(MemScopeInput {
+            conv_id: "c-ch", conv_scope: .Some("channel"), project_id: "proj-a", project_kind: "project",
+            task_id: .None, swarm_id: .None, workspace_task_id: .None, is_main: true,
+            archived: false, deleted: false, project_archived: false, project_deleted: false,
+            task_archived: false, global_leader_conv_id: .None,
+        }) is .None
+        // Legacy NULL conv_scope still resolves to project scope for active projects.
+        assert mem_resolve_scope(MemScopeInput {
+            conv_id: "c-leg", conv_scope: .None, project_id: "proj-a", project_kind: "project",
+            task_id: .None, swarm_id: .None, workspace_task_id: .None, is_main: true,
+            archived: false, deleted: false, project_archived: false, project_deleted: false,
+            task_archived: false, global_leader_conv_id: .None,
+        }) is .Some("project:proj-a")
+
+        // Build a 119-ASCII-char + emoji string so boundary 120 falls mid-surrogate pair.
+        let b119 = std.bytes.Bytes.new()
+        for _ in 0..119 { b119.push_byte('a') }
+        let s119 = b119.into_str_lossy()
+
+        host.with_transaction() {
+            host.exec(
+                "INSERT INTO project (id, kind, name) VALUES
+                   ('proj-a', 'project', 'Alpha'),
+                   ('proj-b', 'project', 'Beta');
+                 INSERT INTO conversation (id, project_id, scope, main, name, created_at, updated_at) VALUES
+                   ('c-move', 'proj-a', 'project', 0, 'Movable Chat', 1700000000000, 1700000000000),
+                   ('c-hide', 'proj-a', 'project', 0, 'Hideable Chat', 1700000000000, 1700000000000),
+                   ('c-esc',  'proj-b', 'project', 0, 'Escape Chat', 1700000000000, 1700000000000);
+                 INSERT INTO session (id, conversation_id, purpose, remote_seq, created_at, updated_at) VALUES
+                   ('sm', 'c-move', 'chat', 1, 1700000000000, 1700000000000),
+                   ('sh', 'c-hide', 'chat', 2, 1700000000000, 1700000000000),
+                   ('se', 'c-esc',  'chat', 3, 1700000000000, 1700000000000);
+                 INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES
+                   ('sm', 1, 'm1', '{\"role\":\"user\",\"text\":\"RescopedSecret_P0_AlphaToBeta\"}', 1700000001000),
+                   ('sh', 1, 'h1', '{\"role\":\"user\",\"text\":\"DirectHideSecret_P1_2\"}', 1700000002000),
+                   ('se', 1, 'e1', '{\"role\":\"user\",\"text\":\"\\u4e2d\\u6587\\uD83D\\uDE80 🚀中 JSONEscapeEntity_P1_5\"}', 1700000003000),
+                   ('se', 2, 'e2', '{\"role\":\"user\",\"text\":\"${s119}\\uD83D\\uDE80 tail after emoji\"}', 1700000004000),
+                   ('se', 3, 'e3', '{\"role\":\"user\",\"text\":\"CutoffMsgOne_P1_4\"}', 1700000005000),
+                   ('se', 4, 'e4', '{\"role\":\"user\",\"text\":\"CutoffMsgTwo_P1_4\"}', 1700000006000),
+                   ('se', 5, 'e5', '{\"role\":\"user\",\"text\":\"CutoffTrigger_P1_4\"}', 1700000007000);",
+            )?
+        }?
+
+        let synced = mem_sync_from_host(host, mem, .None)?
+        assert synced.synced_events == 7
+
+        // P0: Re-scope `c-move` from `proj-a` -> `proj-b` with 0 new entries.
+        // Neither L1 prompt note nor recall for `proj-a` may leak `c-move`!
+        host.exec("UPDATE conversation SET project_id = 'proj-b' WHERE id = 'c-move';")?
+        let resync = mem_sync_from_host(host, mem, .None)?
+        assert resync.synced_events == 0
+        assert mem.query_text("SELECT scope FROM memory_session_index WHERE session_id = 'conv:c-move';")? == "project:proj-b"
+        let note_a = mem_format_prompt_note(mem, MemPromptNoteOptions {
+            authorized_scopes: ["project:proj-a"], exclude_session_id: .None, max_chars: 4000,
+            precheck_query: .None, precheck_max_clues: 3, precheck_max_tokens: 400,
+        })?
+        let note_b = mem_format_prompt_note(mem, MemPromptNoteOptions {
+            authorized_scopes: ["project:proj-b"], exclude_session_id: .None, max_chars: 4000,
+            precheck_query: .None, precheck_max_clues: 3, precheck_max_tokens: 400,
+        })?
+        assert mem_find_identifier(note_a, ["rescopedsecret_p0_alphatobeta"]) is .None
+        assert mem_find_identifier(note_b, ["rescopedsecret_p0_alphatobeta"]) is .Some(_)
+
+        // P1-2b: Changing `c-hide` to `scope = 'direct'` must mark it hidden (`deleted = 1`) and stop recall.
+        host.exec("UPDATE conversation SET scope = 'direct' WHERE id = 'c-hide';")?
+        let _ = mem_sync_from_host(host, mem, .None)?
+        assert mem.query_i64("SELECT deleted FROM memory_sessions WHERE id = 'conv:c-hide';")? == 1
+        let r_hidden = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["project:proj-a"], query: "DirectHideSecret_P1_2",
+            current_session_id: .None, exclude_source_id: .None, exclude_recent: 10, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_hidden.clues.len() == 0
+
+        // P1-3: 2-codepoint surrogate+CJK (`🚀中`) must route to `.Like` and match; hostile FTS5 operators must not error.
+        let r_surr = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["project:proj-b"], query: "remember `🚀中`",
+            current_session_id: .None, exclude_source_id: .None, exclude_recent: 10, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_surr.clues.len() == 1
+        let r_hostile = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["project:proj-b"],
+            query: "remember \"NEAR\" * - : OR NOT AND ^ ( ) JSONEscapeEntity_P1_5",
+            current_session_id: .None, exclude_source_id: .None, exclude_recent: 10, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_hostile.clues.len() == 1
+
+        // P1-5a: `\u4e2d\u6587\uD83D\uDE80` JSON escapes decoded cleanly to `中文🚀` and indexed in FTS5/LIKE.
+        let decoded_e1 = mem.query_text("SELECT content FROM memory_events WHERE source_session_id = 'se' AND source_entry_seq = 1;")?
+        assert mem_find_identifier(decoded_e1, ["中文🚀"]) is .Some(_)
+        let r_zh_esc = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["project:proj-b"], query: "remember 中文🚀",
+            current_session_id: .None, exclude_source_id: .None, exclude_recent: 10, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_zh_esc.clues.len() == 1
+
+        // P1-5b: `rebuild_session_index` must NOT split a surrogate pair at boundary 120 (zero U+FFFD).
+        let added_surr = mem_replay_session_entries(mem, [
+            MemReplayEntry {
+                scope: "project:proj-b", project_id: .Some("proj-b"), project_name: .Some("Beta"),
+                conversation_id: "c-surr120", session_title: "Surr120", source_session_id: "ss120",
+                source_entry_seq: 1, ts: 1700000009000, role: "user", kind: "user_msg", tool_name: .None,
+                content: "${s119}🚀 tail after emoji",
+            },
+        ])?
+        assert added_surr == 1
+        let idx_sum = mem.query_text("SELECT summary FROM memory_session_index WHERE session_id = 'conv:c-surr120';")?
+        let idx_u = mem_utf8_to_utf16(idx_sum)
+        for i in 0..idx_u.len() { assert idx_u[i] != 0xFFFD }
+        // Confirm truncation happened cleanly at 119 'a's before the emoji (`Start: <119 a's>`).
+        assert idx_sum == "Surr120 | Start: $s119"
+
+        // P1-4: `resolve_exclusion_cutoff` must exclude `exclude_source_id` (`se:5`) BEFORE counting `exclude_recent = 1`,
+        // so `se:4` (`CutoffMsgTwo_P1_4`) is excluded while `se:3` (`CutoffMsgOne_P1_4`) remains recallable!
+        let r_cut_two = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["project:proj-b"], query: "CutoffMsgTwo_P1_4",
+            current_session_id: .Some("conv:c-esc"), exclude_source_id: .Some("se:5"),
+            exclude_recent: 1, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_cut_two.clues.len() == 0
+        let r_cut_one = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["project:proj-b"], query: "CutoffMsgOne_P1_4",
+            current_session_id: .Some("conv:c-esc"), exclude_source_id: .Some("se:5"),
+            exclude_recent: 1, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_cut_one.clues.len() == 1
+    }
+}
+
+test "memory-probe runs end-to-end against real temp SQLite" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ym-e2e")?
+        defer tmp.close_quiet()
+        let r = mem_run_probe(tmp.path())?
+        assert r.rolled_back_indexed == 0
+        assert r.committed_indexed == 2
+        assert r.replay_duplicates == 0
+        assert r.catchup_indexed == 1
+        assert r.tail_reuse_indexed == 1
+        assert r.rollback_cursor_preserved
+        assert r.project_a_hits == 1
+        assert r.project_b_hits == 1
+        assert r.cross_project_leaks == 0
+        assert r.mandatory_id_hits == 1
+        assert r.budget_tokens <= 80
+        assert r.prompt_note_chars > 0
+        assert r.remote_seq_intact
+    }
+}
+test "spec-review redact" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ym-rb")?
+        defer tmp.close_quiet()
+        let host_path = std.path.join(tmp.path(), "host.sqlite")
+        let mem_path = std.path.join(tmp.path(), "mem.sqlite")
+
+        let hw = SqliteDb.open(host_path, 5000)?
+        defer hw.close_quiet()
+        let hr = SqliteDb.open(host_path, 5000)?
+        defer hr.close_quiet()
+        let mem = SqliteDb.open(mem_path, 5000)?
+        defer mem.close_quiet()
+
+        setup_test_host_db(hw)?
+        mem_init_schema(mem)?
+        hw.with_transaction() {
+            hw.exec(
+                "INSERT INTO project (id, kind, name) VALUES ('p1', 'project', 'One');
+                 INSERT INTO conversation (id, project_id, scope, name, created_at, updated_at)
+                   VALUES ('c1', 'p1', 'project', 'C1', 1000, 1000);
+                 INSERT INTO session (id, conversation_id, purpose, remote_seq, created_at, updated_at)
+                   VALUES ('s1', 'c1', 'chat', 77, 1000, 1000);",
+            )?
+        }?
+
+        hw.exec("CREATE TABLE task(id TEXT PRIMARY KEY, archived_at INTEGER); INSERT INTO task VALUES('t', NULL); UPDATE conversation SET task_id='t', scope='task'; UPDATE session SET purpose='task'; INSERT INTO session_entry VALUES('s1', 1, 'e1', '{\"role\":\"toolResult\",\"text\":\"password=fixture_value\"}', 1200);")?
+        let first = mem_sync_from_host(hr, mem, .None)?
+        assert first.synced_events == 1
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events WHERE instr(content, 'fixture_value') > 0;")? == 0
+    }
+}
+test "spec-review archived" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ym-rb")?
+        defer tmp.close_quiet()
+        let host_path = std.path.join(tmp.path(), "host.sqlite")
+        let mem_path = std.path.join(tmp.path(), "mem.sqlite")
+
+        let hw = SqliteDb.open(host_path, 5000)?
+        defer hw.close_quiet()
+        let hr = SqliteDb.open(host_path, 5000)?
+        defer hr.close_quiet()
+        let mem = SqliteDb.open(mem_path, 5000)?
+        defer mem.close_quiet()
+
+        setup_test_host_db(hw)?
+        mem_init_schema(mem)?
+        hw.with_transaction() {
+            hw.exec(
+                "INSERT INTO project (id, kind, name) VALUES ('p1', 'project', 'One');
+                 INSERT INTO conversation (id, project_id, scope, name, created_at, updated_at)
+                   VALUES ('c1', 'p1', 'project', 'C1', 1000, 1000);
+                 INSERT INTO session (id, conversation_id, purpose, remote_seq, created_at, updated_at)
+                   VALUES ('s1', 'c1', 'chat', 77, 1000, 1000);",
+            )?
+        }?
+
+        hw.exec("CREATE TABLE task(id TEXT PRIMARY KEY, archived_at INTEGER); INSERT INTO task VALUES('t', NULL); UPDATE conversation SET task_id='t', scope='task'; UPDATE session SET purpose='task'; INSERT INTO session_entry VALUES('s1', 1, 'e1', '{\"role\":\"toolResult\",\"text\":\"password=fixture_value\"}', 1200);")?
+        let first = mem_sync_from_host(hr, mem, .None)?
+        assert first.synced_events == 1
+        hw.exec("UPDATE task SET archived_at=1800;")?
+        let _ = mem_sync_from_host(hr, mem, .None)?
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_sessions WHERE archived=0 AND deleted=0;")? == 0
+    }
+}
+
+test "memory ADR-0010 redaction across L2/FTS5/L1/L0 and Host auth parity (Global Leader free, swarm_id, workspace_task_id, task archive)" {
+    provide { std.sys.Host, SqliteFfi } {
+        // 1. Direct secret redaction coverage matching apps/host/src/redact.ts.
+        let r_pem = mem_redact_secrets("key: -----BEGIN RSA PRIVATE KEY-----\nMIIE_RAW_KEY_BODY\n-----END RSA PRIVATE KEY----- end")
+        assert r_pem.redacted && r_pem.text == "key: [REDACTED_PRIVATE_KEY] end"
+
+        let r_url = mem_redact_secrets("db https://alice:super_secret_pw@db.internal:5432/app")
+        assert r_url.redacted && r_url.text == "db https://alice:[REDACTED]@db.internal:5432/app"
+
+        let r_tok = mem_redact_secrets("aws AKIA1234567890ABCDEF slack xoxb-1234567890-abcdef api sk-proj-1234567890abcdef gh ghp_1234567890abcdef1234 pat github_pat_1234567890abcdef1234 hdr Bearer eyJhbGciOiJIUzI1NiJ9.payload")
+        assert r_tok.redacted
+        assert mem_find_identifier(r_tok.text, ["akia1234567890abcdef", "xoxb-1234567890-abcdef", "sk-proj-1234567890abcdef", "ghp_1234567890abcdef1234", "github_pat_1234567890abcdef1234"]) is .None
+
+        let r_kv = mem_redact_secrets("{\"api_key\": \"json_secret_99\"} password=inline_pw_88 密码：zh_secret_77")
+        assert r_kv.redacted
+        assert mem_find_identifier(r_kv.text, ["json_secret_99", "inline_pw_88", "zh_secret_77"]) is .None
+
+        // 2. Host DB end-to-end: Global Leader (`scope='free'` in `agent_home`), `swarm_id`, `workspace_task_id`, individual task archive & unarchive.
+        let tmp = std.r#test.TempDir.with_prefix("ym-auth")?
+        defer tmp.close_quiet()
+        let host_path = std.path.join(tmp.path(), "host.sqlite")
+        let mem_path = std.path.join(tmp.path(), "mem.sqlite")
+
+        let host = SqliteDb.open(host_path, 5000)?
+        defer host.close_quiet()
+        let mem = SqliteDb.open(mem_path, 5000)?
+        defer mem.close_quiet()
+        mem_init_schema(mem)?
+
+        host.exec(
+            "CREATE TABLE project (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT, archived INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER);
+             CREATE TABLE task (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, archived_at INTEGER);
+             CREATE TABLE conversation (
+               id TEXT PRIMARY KEY, project_id TEXT NOT NULL, scope TEXT, task_id TEXT,
+               swarm_id TEXT, workspace_task_id TEXT, main INTEGER NOT NULL DEFAULT 0,
+               name TEXT NOT NULL DEFAULT '', archived INTEGER NOT NULL DEFAULT 0,
+               deleted_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE session (
+               id TEXT PRIMARY KEY, conversation_id TEXT, purpose TEXT NOT NULL,
+               remote_seq INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE session_entry (
+               session_id TEXT NOT NULL, seq INTEGER NOT NULL, entry_id TEXT NOT NULL,
+               message TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (session_id, seq)
+             );
+             INSERT INTO project (id, kind, name) VALUES
+               ('home-leader', 'agent_home', 'Home'),
+               ('proj-a', 'project', 'Alpha');
+             INSERT INTO task (id, project_id, archived_at) VALUES
+               ('task-1', 'proj-a', NULL);
+             INSERT INTO conversation (id, project_id, scope, task_id, swarm_id, workspace_task_id, name, created_at, updated_at) VALUES
+               ('conv-leader', 'home-leader', 'free', NULL, NULL, NULL, 'Leader Door', 1700000000000, 1700000000000),
+               ('conv-free-a', 'proj-a',      'free', NULL, NULL, NULL, 'Free Alpha',  1700000000000, 1700000000000),
+               ('conv-swarm',  'proj-a',      'project', NULL, 'sw-1', NULL, 'Swarm Wk', 1700000000000, 1700000000000),
+               ('conv-wstmp',  'proj-a',      'free', NULL, NULL, 'task-1', 'Temp WS', 1700000000000, 1700000000000),
+               ('conv-task1',  'proj-a',      'task', 'task-1', NULL, NULL, 'Task 1',  1700000000000, 1700000000000);
+             INSERT INTO session (id, conversation_id, purpose, remote_seq, created_at, updated_at) VALUES
+               ('sl', 'conv-leader', 'chat', 1, 1700000000000, 1700000000000),
+               ('sf', 'conv-free-a', 'chat', 2, 1700000000000, 1700000000000),
+               ('sw', 'conv-swarm',  'chat', 3, 1700000000000, 1700000000000),
+               ('st', 'conv-wstmp',  'chat', 4, 1700000000000, 1700000000000),
+               ('sk', 'conv-task1',  'task', 5, 1700000000000, 1700000000000);
+             INSERT INTO session_entry VALUES
+               ('sl', 1, 'e1', '{\"role\":\"user\",\"text\":\"LeaderPreference_Z99 token=secret_leader_val\"}', 1700000001000),
+               ('sf', 1, 'e2', '{\"role\":\"user\",\"text\":\"FreeProjectPrivate_Z99\"}', 1700000002000),
+               ('sw', 1, 'e3', '{\"role\":\"user\",\"text\":\"SwarmWorkerPrivate_Z99\"}', 1700000003000),
+               ('st', 1, 'e4', '{\"role\":\"user\",\"text\":\"WorkspaceTempPrivate_Z99\"}', 1700000004000),
+               ('sk', 1, 'e5', '{\"role\":\"toolResult\",\"text\":\"TaskExecEntity_Z99 password=raw_task_pw\"}', 1700000005000);",
+        )?
+
+        let rep = mem_sync_from_host(host, mem, .Some("conv-leader"))?
+        // Only `conv-leader` (personal, despite scope='free'!) and `conv-task1` (project:proj-a) are authorized.
+        assert rep.synced_events == 2
+        assert mem.query_text("SELECT scope FROM memory_sessions WHERE id = 'conv:conv-leader';")? == "personal"
+        assert mem.query_text("SELECT scope FROM memory_sessions WHERE id = 'conv:conv-task1';")? == "project:proj-a"
+
+        // Secrets must NOT exist anywhere in L2, FTS5 u61, FTS5 tri, or L1 summary.
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events WHERE instr(content, 'secret_leader_val') > 0 OR instr(content, 'raw_task_pw') > 0;")? == 0
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events_fts_u61 WHERE memory_events_fts_u61 MATCH '\"raw_task_pw\"';")? == 0
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events_fts_tri WHERE memory_events_fts_tri MATCH '\"raw_task_pw\"';")? == 0
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_session_index WHERE instr(summary, 'raw_task_pw') > 0;")? == 0
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events WHERE redacted = 1;")? == 2
+
+        // L0 hot cache also redacts secrets before storage.
+        mem_set_hot_cache(mem, MemHotCacheInput {
+            scope: "personal", id: "hc-sec", key: "ci-auth", value: "token=hotcache_secret_99",
+            source_event_ids: "[1]", now_ms: 1700000006000,
+        })?
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_hot_cache WHERE instr(value, 'hotcache_secret_99') > 0;")? == 0
+
+        // Global Leader personal memory (`scope='free'` door) recalls `LeaderPreference_Z99`; swarm/free/wstmp never surface.
+        let r_leader = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["personal", "project:proj-a"], query: "LeaderPreference_Z99",
+            current_session_id: .None, exclude_source_id: .None, exclude_recent: 10, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_leader.clues.len() == 1 && r_leader.clues[0].scope == "personal"
+
+        let r_blocked = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["personal", "project:proj-a"],
+            query: "FreeProjectPrivate_Z99 SwarmWorkerPrivate_Z99 WorkspaceTempPrivate_Z99",
+            current_session_id: .None, exclude_source_id: .None, exclude_recent: 10, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_blocked.clues.len() == 0
+
+        // Archiving task-1 individually hides `conv-task1` from both recall AND L1 prompt note while `proj-a` stays active.
+        host.exec("UPDATE task SET archived_at = 1700000009000 WHERE id = 'task-1';")?
+        let _ = mem_sync_from_host(host, mem, .Some("conv-leader"))?
+        let r_arch = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["project:proj-a"], query: "TaskExecEntity_Z99",
+            current_session_id: .None, exclude_source_id: .None, exclude_recent: 10, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_arch.clues.len() == 0
+        let note_arch = mem_format_prompt_note(mem, MemPromptNoteOptions {
+            authorized_scopes: ["project:proj-a"], exclude_session_id: .None, max_chars: 4000,
+            precheck_query: .None, precheck_max_clues: 3, precheck_max_tokens: 400,
+        })?
+        assert note_arch.is_empty()
+
+        // Unarchiving task-1 restores visibility on next sync.
+        host.exec("UPDATE task SET archived_at = NULL WHERE id = 'task-1';")?
+        let _ = mem_sync_from_host(host, mem, .Some("conv-leader"))?
+        let r_unarch = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["project:proj-a"], query: "TaskExecEntity_Z99",
+            current_session_id: .None, exclude_source_id: .None, exclude_recent: 10, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_unarch.clues.len() == 1
+    }
+}
