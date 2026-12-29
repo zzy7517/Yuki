@@ -102,10 +102,12 @@ describe("memory-log pure precheck boundary & golden replay", () => {
   it("keeps terms.ts and precheck-rules.ts free of SQLite, Host, and Node I/O dependencies", () => {
     expect(
       collectImportSpecifiers("../src/plugins/memory-log/terms.ts"),
-    ).toEqual([]);
+    ).toEqual(["@yuki/native"]);
     expect(
-      collectImportSpecifiers("../src/plugins/memory-log/precheck-rules.ts"),
-    ).toEqual(["./terms"]);
+      collectImportSpecifiers(
+        "../src/plugins/memory-log/precheck-rules.ts",
+      ).toSorted(),
+    ).toEqual(["./terms", "@yuki/native"]);
   });
 
   describe("query preparation & UTF-16 character offset semantics", () => {

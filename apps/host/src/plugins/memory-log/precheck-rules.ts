@@ -1,3 +1,10 @@
+import {
+  type MemoryRankCandidateInput,
+  type MemoryRankHitInput,
+  type MemoryRankTermInput,
+  memoryCountIndependentHits,
+  memoryRankCandidates,
+} from "@yuki/native";
 import { type ExtractedTerm, estimateTokens } from "./terms";
 
 export const PRECHECK_MAX_TERM_DF = 5;
@@ -75,35 +82,41 @@ export interface PrecheckResult {
   recallCueDetected: boolean;
 }
 
+function kindTagFor(kind: string): 0 | 1 | 2 {
+  if (kind === "user_msg" || kind === "assistant_msg") {
+    return 2;
+  }
+  if (kind === "task_activity") {
+    return 1;
+  }
+  return 0;
+}
+
 /**
  * Count the maximum number of non-overlapping UTF-16 query spans among matched rare terms.
- * Deduplicates by `term.normalized` (keeping the lowest `df`) and runs greedy earliest-end
- * interval scheduling on half-open `[start, end)` spans so overlapping CJK sub-terms never
- * double-count toward the multi-term confidence gate.
+ * Delegates deduplication and earliest-end interval scheduling to Blood (`yuki_mem_count_independent`).
  */
 export function countIndependentHits(hits: readonly PrecheckTermHit[]): number {
   if (hits.length <= 1) {
     return hits.length;
   }
-  const uniqueByNorm = new Map<string, PrecheckTermHit>();
+  const normIds = new Map<string, number>();
+  const packed: { normId: number; start: number; end: number; df: number }[] =
+    [];
   for (const hit of hits) {
-    const prev = uniqueByNorm.get(hit.term.normalized);
-    if (prev === undefined || hit.df < prev.df) {
-      uniqueByNorm.set(hit.term.normalized, hit);
+    let normId = normIds.get(hit.term.normalized);
+    if (normId === undefined) {
+      normId = normIds.size;
+      normIds.set(hit.term.normalized, normId);
     }
+    packed.push({
+      normId,
+      start: hit.term.start,
+      end: hit.term.end,
+      df: hit.df,
+    });
   }
-  const sorted = [...uniqueByNorm.values()].toSorted(
-    (a, b) => a.term.end - b.term.end || a.term.start - b.term.start,
-  );
-  let count = 0;
-  let lastEnd = -1;
-  for (const hit of sorted) {
-    if (hit.term.start >= lastEnd) {
-      count += 1;
-      lastEnd = hit.term.end;
-    }
-  }
-  return count;
+  return memoryCountIndependentHits(packed);
 }
 
 /**
@@ -152,85 +165,107 @@ export function identifierIndex(
 
 /**
  * Qualify, score, deterministically rank, and cap candidate events returned by FTS5/LIKE lookups.
- * Pure decision layer with zero SQLite or Host I/O dependencies.
+ * Blood executes batch qualification, overlap deduplication, scoring, and tie-breaking in a single
+ * Wasm call (`yuki_mem_rank_candidates`); JS checks Unicode mandatory-identifier boundaries lazily
+ * only on passing winners in score order.
  */
 export function rankPrecheckCandidates(
   candidates: readonly PrecheckCandidateInput[],
   options: RankPrecheckOptions,
 ): RankedPrecheckCandidate[] {
-  if (candidates.length === 0) {
+  if (candidates.length === 0 || options.maxClues <= 0) {
     return [];
   }
   const identifiers = extractMandatoryIdentifiers(
     options.extracted,
     options.globalLeader,
   );
-  const qualified: RankedPrecheckCandidate[] = [];
+  const normIds = new Map<string, number>();
+  const termIds = new Map<ExtractedTerm, number>();
+  const packedTerms: MemoryRankTermInput[] = [];
+  const packedHits: MemoryRankHitInput[] = [];
+  const packedCandidates: MemoryRankCandidateInput[] = [];
 
   for (const { event, hits } of candidates) {
-    const hasUltraRareEntity = hits.some(
-      (h) => h.term.isEntity && h.df <= PRECHECK_ULTRA_RARE_MAX_DF,
-    );
-    const independentCount = countIndependentHits(hits);
-    const passes =
-      hasUltraRareEntity ||
-      independentCount >= 2 ||
-      (options.recallCueDetected && independentCount >= 1);
-    if (!passes) {
-      continue;
+    const hitOffset = packedHits.length;
+    for (const hit of hits) {
+      let termId = termIds.get(hit.term);
+      if (termId === undefined) {
+        let normId = normIds.get(hit.term.normalized);
+        if (normId === undefined) {
+          normId = normIds.size;
+          normIds.set(hit.term.normalized, normId);
+        }
+        termId = packedTerms.length;
+        termIds.set(hit.term, termId);
+        packedTerms.push({
+          normId,
+          start: hit.term.start,
+          end: hit.term.end,
+          isEntity: hit.term.isEntity,
+        });
+      }
+      packedHits.push({ termId, df: hit.df });
     }
 
+    packedCandidates.push({
+      hitOffset,
+      hitCount: hits.length,
+      kindTag: kindTagFor(event.kind),
+      ts: event.ts,
+      id: event.id,
+    });
+  }
+
+  const winners = memoryRankCandidates({
+    terms: packedTerms,
+    hits: packedHits,
+    candidates: packedCandidates,
+    recallCue: options.recallCueDetected,
+    maxDf: PRECHECK_MAX_TERM_DF,
+    ultraDf: PRECHECK_ULTRA_RARE_MAX_DF,
+    maxClues: identifiers.length > 0 ? candidates.length : options.maxClues,
+  });
+
+  const ranked: RankedPrecheckCandidate[] = [];
+  for (const winner of winners) {
+    const candidate = candidates[winner.index];
+    if (candidate === undefined) {
+      continue;
+    }
     // A frequent identifier cannot retrieve or score a row on its own,
-    // but it can still confirm a candidate found by another, rarer term.
-    const lower = identifiers.length > 0 ? event.content.toLowerCase() : "";
-    const focus = identifiers.find(
-      (term) => identifierIndex(lower, term.normalized) !== -1,
-    );
-    if (identifiers.length > 0 && focus === undefined) {
-      continue;
+    // but it can still confirm a passing candidate found by another, rarer term.
+    let focus: string | undefined = undefined;
+    if (identifiers.length > 0) {
+      const lower = candidate.event.content.toLowerCase();
+      const matched = identifiers.find(
+        (term) => identifierIndex(lower, term.normalized) !== -1,
+      );
+      if (matched === undefined) {
+        continue;
+      }
+      focus = matched.normalized;
     }
-
     const matchedTerms = [
       ...new Set(
-        hits
+        candidate.hits
           .toSorted(
             (a, b) => a.df - b.df || b.term.term.length - a.term.term.length,
           )
           .map((h) => h.term.term),
       ),
     ];
-    let score = independentCount * 10;
-    for (const hit of hits) {
-      score +=
-        (PRECHECK_MAX_TERM_DF + 1 - hit.df) * (hit.term.isEntity ? 4 : 2);
-    }
-    if (hasUltraRareEntity) {
-      score += 12;
-    }
-    if (event.kind === "user_msg" || event.kind === "assistant_msg") {
-      score += 2;
-    } else if (event.kind === "task_activity") {
-      score += 1;
-    }
-
-    qualified.push({
-      event,
+    ranked.push({
+      event: candidate.event,
       matchedTerms,
-      score,
-      ...(focus !== undefined ? { focus: focus.normalized } : {}),
+      score: winner.score,
+      ...(focus !== undefined ? { focus } : {}),
     });
+    if (ranked.length >= options.maxClues) {
+      break;
+    }
   }
-
-  if (qualified.length === 0) {
-    return [];
-  }
-
-  return qualified
-    .toSorted(
-      (a, b) =>
-        b.score - a.score || b.event.ts - a.event.ts || b.event.id - a.event.id,
-    )
-    .slice(0, options.maxClues);
+  return ranked;
 }
 
 /**

@@ -1,6 +1,7 @@
 import { createArtifactLayout } from "./artifact-layout.mjs";
 import { core } from "./core.gen.mjs";
 import { createMcpAria } from "./mcp-aria.mjs";
+import { createMemoryPrecheck } from "./memory.mjs";
 import { factory } from "./wasm.mjs";
 import { createWorkspace } from "./workspace.mjs";
 
@@ -590,6 +591,12 @@ function fitDiff(diff, items) {
     return clipped;
   });
 }
+
+export const {
+  memoryEstimateTokens,
+  memoryCountIndependentHits,
+  memoryRankCandidates,
+} = createMemoryPrecheck({ withBuffer, withText });
 
 function mediaFormat(mime) {
   return withText(0, mime, "", (api, ptr) => api.yuki_format(ptr, mime.length));

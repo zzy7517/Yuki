@@ -1,3 +1,5 @@
+import { memoryEstimateTokens } from "@yuki/native";
+
 export const MAX_QUERY_SCAN_CHARS = 2000;
 export const MAX_CANDIDATE_TERMS = 16;
 export const MAX_SHORT_CJK_TERMS = 2;
@@ -524,19 +526,7 @@ export function hasRecallCue(query: string): boolean {
 
 /** Conservative local token estimator for mixed CJK and ASCII text (0 model calls). */
 export function estimateTokens(text: string): number {
-  if (!text) {
-    return 0;
-  }
-  let cjk = 0;
-  let other = 0;
-  for (const ch of text) {
-    if (CJK_CHAR_PATTERN.test(ch)) {
-      cjk += 1;
-    } else {
-      other += 1;
-    }
-  }
-  return Math.ceil(cjk * 1.2 + other / 3.5);
+  return memoryEstimateTokens(text);
 }
 
 function classifyAsciiEntity(

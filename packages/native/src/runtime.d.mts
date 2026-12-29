@@ -255,3 +255,44 @@ export function artifactLayout(
   entry: string,
   paths: readonly string[],
 ): ArtifactLayoutError | null;
+
+export interface MemoryRankTermInput {
+  readonly normId: number;
+  readonly start: number;
+  readonly end: number;
+  readonly isEntity: boolean;
+}
+export interface MemoryRankHitInput {
+  readonly termId: number;
+  readonly df: number;
+}
+export interface MemoryRankCandidateInput {
+  readonly hitOffset: number;
+  readonly hitCount: number;
+  readonly kindTag: 0 | 1 | 2;
+  readonly ts: number;
+  readonly id: number;
+}
+export interface MemoryRankedWinner {
+  readonly index: number;
+  readonly score: number;
+  readonly independentCount: number;
+}
+export function memoryEstimateTokens(text: string): number;
+export function memoryCountIndependentHits(
+  hits: readonly {
+    readonly normId: number;
+    readonly start: number;
+    readonly end: number;
+    readonly df: number;
+  }[],
+): number;
+export function memoryRankCandidates(input: {
+  readonly terms: readonly MemoryRankTermInput[];
+  readonly hits: readonly MemoryRankHitInput[];
+  readonly candidates: readonly MemoryRankCandidateInput[];
+  readonly recallCue: boolean;
+  readonly maxDf: number;
+  readonly ultraDf: number;
+  readonly maxClues: number;
+}): MemoryRankedWinner[];
