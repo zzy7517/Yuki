@@ -73,26 +73,64 @@ import {
   readAssetBytes,
 } from "./assets";
 import {
+  artifactLayout,
+  artifactPartPath,
+  trimIncompleteUtf8Length,
+} from "@yuki/native";
+import {
   componentLibraries,
   usesCompanionScripts,
   wrapArtifactComponent,
   wrappedComponentPath,
 } from "./jsx";
-import {
-  checkFileChangeCount,
-  MAX_VERSION_BYTES,
-  trimIncompleteUtf8,
-  validateLayout,
-  validatePartPath,
-  validateVersionBudget,
-} from "./layout";
-
-export { trimIncompleteUtf8 } from "./layout";
 
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/u;
 const STAGING_TTL_MS = 24 * 60 * 60 * 1000;
 const DELETED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const TEXT_NUL_PROBE_BYTES = 8 * 1024;
+const MAX_COMPANIONS = 255;
+const MAX_VERSION_BYTES = 64 * 1024 * 1024;
+
+/** Trim any incomplete trailing UTF-8 multi-byte codepoint so slicing never emits U+FFFD. */
+export function trimIncompleteUtf8(buf: Buffer): Buffer {
+  const length = trimIncompleteUtf8Length(buf);
+  return length === buf.length ? buf : buf.subarray(0, length);
+}
+
+/** One portable representation for stored names, HTTP resources and editor tabs. */
+function validatePartPath(path: unknown): void {
+  if (!artifactPartPath(path)) {
+    throw new Refusal("bad_path", "expected a safe relative artifact path");
+  }
+}
+
+/** Layout validation: companion count, safe relative companion paths, and case/NFC collisions. */
+export function validateLayout(
+  entry: string,
+  files: readonly Pick<ArtifactFile, "path">[],
+): void {
+  const error = artifactLayout(
+    entry,
+    files.map((file) => file.path),
+  );
+  if (error === null) {
+    return;
+  }
+  switch (error) {
+    case "too_many_companions": {
+      throw new Refusal("artifact_too_large", "at most 255 companion files");
+    }
+    case "invalid_part_path": {
+      throw new Refusal("bad_path", "expected a safe relative artifact path");
+    }
+    case "conflicting_paths": {
+      throw new Refusal("bad_path", "conflicting artifact paths");
+    }
+    case "file_as_folder": {
+      throw new Refusal("bad_path", "a file cannot be a folder");
+    }
+  }
+}
 
 function isForeignKeyError(error: unknown): boolean {
   if (!(error instanceof Error)) {
@@ -341,7 +379,7 @@ async function packageOf(
       "files and supported capabilities require an HTML artifact",
     );
   }
-  if (checkFileChangeCount(changes.length) !== "ok") {
+  if (changes.length > MAX_COMPANIONS + 1) {
     throw new Refusal("artifact_too_large", "at most 256 file changes");
   }
   const capabilities = [...new Set(declared)].sort();
@@ -492,7 +530,11 @@ async function packageOf(
     );
   }
   const size = bytes?.length ?? base?.size ?? 0;
-  validateVersionBudget(size, manifest);
+  if (
+    manifest.reduce((sum, file) => sum + file.size, size) > MAX_VERSION_BYTES
+  ) {
+    throw new Refusal("artifact_too_large", "package exceeds 64 MiB");
+  }
   const sha256 = bytes === undefined ? base?.sha256 : digest(bytes);
   if (sha256 === undefined) {
     throw new Refusal("bad_args", "missing artifact entry");

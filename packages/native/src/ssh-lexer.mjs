@@ -32,17 +32,27 @@ function decodeTokens(data, lens, count, maxUnits) {
 }
 
 export function createSshLexer({ shared, allocate, withText, liveView }) {
-  const scratchPtr = allocate(shared, SCRATCH_PREFIX + SCRATCH_UNITS * 2);
-  const scratchLens = liveView(
-    () => new Uint32Array(shared.memory.buffer, scratchPtr, SCRATCH_TOKENS),
-  );
-  const scratchText = liveView(() =>
-    Buffer.from(
-      shared.memory.buffer,
-      scratchPtr + SCRATCH_PREFIX,
-      SCRATCH_UNITS * 2,
-    ),
-  );
+  let scratch = null;
+
+  function ensureScratch() {
+    if (scratch === null) {
+      const ptr = allocate(shared, SCRATCH_PREFIX + SCRATCH_UNITS * 2);
+      scratch = {
+        ptr,
+        lens: liveView(
+          () => new Uint32Array(shared.memory.buffer, ptr, SCRATCH_TOKENS),
+        ),
+        text: liveView(() =>
+          Buffer.from(
+            shared.memory.buffer,
+            ptr + SCRATCH_PREFIX,
+            SCRATCH_UNITS * 2,
+          ),
+        ),
+      };
+    }
+    return scratch;
+  }
 
   return function splitSshArguments(input, mode) {
     const code = modeCode(mode);
@@ -50,17 +60,18 @@ export function createSshLexer({ shared, allocate, withText, liveView }) {
       return [];
     }
     if (input.length <= SCRATCH_UNITS) {
-      const data = scratchText();
+      const { ptr, lens, text } = ensureScratch();
+      const data = text();
       data.write(input, "utf16le");
       const count =
         shared.yuki_ssh_split_args(
           data.byteOffset,
           input.length,
           code,
-          scratchPtr,
+          ptr,
           SCRATCH_TOKENS,
         ) >>> 0;
-      return decodeTokens(scratchText(), scratchLens(), count, input.length);
+      return decodeTokens(text(), lens(), count, input.length);
     }
     const maxTokens = Math.floor((input.length + 1) / 2);
     return withText(maxTokens * 4, input, "", (api, ptr, data) => {

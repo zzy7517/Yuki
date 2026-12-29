@@ -1,8 +1,10 @@
 /*
- * Pure unit & golden-fixture tests for OpenSSH config lexing, directive parsing,
- * token expansion, and `ssh -G` parsing (`ssh/config-lexer.ts`).
- * Runs completely headless without filesystem, OS, process.env, or OpenSSH I/O.
+ * Pure unit & golden-fixture tests for OpenSSH argument lexing (`@yuki/native`
+ * `splitSshArguments`), directive parsing, token expansion, and `ssh -G` parsing
+ * (`ssh/config.ts`). Runs completely headless without filesystem, OS, process.env,
+ * or OpenSSH I/O.
  */
+import { splitSshArguments } from "@yuki/native";
 import { posix, win32 } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -20,10 +22,8 @@ import {
   pathApiFor,
   resolveIncludePatternPath,
   resolveSshConfigHomePath,
-  splitOpenSshArguments,
-  splitQuotedArguments,
   type ConfigWorld,
-} from "../src/ssh/config-lexer";
+} from "../src/ssh/config";
 
 const DOLLAR = "$";
 const envRef = (name: string): string => `${DOLLAR}{${name}}`;
@@ -35,47 +35,56 @@ const WORLD: ConfigWorld = {
   uid: "1001",
 };
 
-describe("splitOpenSshArguments vs splitQuotedArguments semantics", () => {
+describe("splitSshArguments open-ssh vs quoted-include semantics", () => {
   it("preserves exact divergence on backslash escapes inside double quotes", () => {
     // Windows Include path with spaces and backslashes:
-    // splitQuotedArguments ONLY unescapes \" so backslashes survive;
-    // splitOpenSshArguments treats \ inside quotes as a general escape character.
+    // quoted-include ONLY unescapes \" so backslashes survive;
+    // open-ssh treats \ inside quotes as a general escape character.
     const winInclude = String.raw`"C:\Users\alice\my config\*"`;
-    expect(splitQuotedArguments(winInclude)).toEqual([
+    expect(splitSshArguments(winInclude, "quoted-include")).toEqual([
       String.raw`C:\Users\alice\my config\*`,
     ]);
-    expect(splitOpenSshArguments(winInclude)).toEqual([
+    expect(splitSshArguments(winInclude, "open-ssh")).toEqual([
       "C:Usersalicemy config*",
     ]);
 
     // Escaped double quote inside quotes works in BOTH.
     const escapedQuote = String.raw`"a\"b" plain`;
-    expect(splitOpenSshArguments(escapedQuote)).toEqual(['a"b', "plain"]);
-    expect(splitQuotedArguments(escapedQuote)).toEqual(['a"b', "plain"]);
+    expect(splitSshArguments(escapedQuote, "open-ssh")).toEqual([
+      'a"b',
+      "plain",
+    ]);
+    expect(splitSshArguments(escapedQuote, "quoted-include")).toEqual([
+      'a"b',
+      "plain",
+    ]);
 
     // Double backslash before quote:
-    // splitOpenSshArguments: \\ -> literal \, then " closes quote -> token is `foo\`, next is `bar`.
-    // splitQuotedArguments: first \ is literal, second \" is escaped quote (stays inside quotes!) -> `foo\" bar`.
+    // open-ssh: \\ -> literal \, then " closes quote -> token is `foo\`, next is `bar`.
+    // quoted-include: first \ is literal, second \" is escaped quote (stays inside quotes!) -> `foo\" bar`.
     const doubleSlashQuote = String.raw`"foo\\" bar`;
-    expect(splitOpenSshArguments(doubleSlashQuote)).toEqual(["foo\\", "bar"]);
-    expect(splitQuotedArguments(doubleSlashQuote)).toEqual([
+    expect(splitSshArguments(doubleSlashQuote, "open-ssh")).toEqual([
+      "foo\\",
+      "bar",
+    ]);
+    expect(splitSshArguments(doubleSlashQuote, "quoted-include")).toEqual([
       String.raw`foo\" bar`,
     ]);
 
     // Trailing backslash inside unclosed quotes:
-    // splitOpenSshArguments swallows the trailing escape; splitQuotedArguments keeps it literal.
-    expect(splitOpenSshArguments('"abc\\')).toEqual(["abc"]);
-    expect(splitQuotedArguments('"abc\\')).toEqual(["abc\\"]);
+    // open-ssh swallows the trailing escape; quoted-include keeps it literal.
+    expect(splitSshArguments('"abc\\', "open-ssh")).toEqual(["abc"]);
+    expect(splitSshArguments('"abc\\', "quoted-include")).toEqual(["abc\\"]);
   });
 
   it("handles unquoted backslashes, inline comments, empty quotes, and whitespace identically", () => {
     // Outside double quotes, backslash is literal in both lexers.
-    expect(splitOpenSshArguments(String.raw`a\b c\ d`)).toEqual([
+    expect(splitSshArguments(String.raw`a\b c\ d`, "open-ssh")).toEqual([
       String.raw`a\b`,
       "c\\",
       "d",
     ]);
-    expect(splitQuotedArguments(String.raw`a\b c\ d`)).toEqual([
+    expect(splitSshArguments(String.raw`a\b c\ d`, "quoted-include")).toEqual([
       String.raw`a\b`,
       "c\\",
       "d",
@@ -83,15 +92,24 @@ describe("splitOpenSshArguments vs splitQuotedArguments semantics", () => {
 
     // Inline comments stop scanning outside quotes, but `#` inside quotes is preserved.
     expect(
-      splitOpenSshArguments('lab "has # hash" nas # ignored tail'),
+      splitSshArguments('lab "has # hash" nas # ignored tail', "open-ssh"),
     ).toEqual(["lab", "has # hash", "nas"]);
     expect(
-      splitQuotedArguments('conf.d/* "dir #1/cfg" # trailing comment'),
+      splitSshArguments(
+        'conf.d/* "dir #1/cfg" # trailing comment',
+        "quoted-include",
+      ),
     ).toEqual(["conf.d/*", "dir #1/cfg"]);
 
     // Empty quotes do not emit empty tokens; adjacent quoted segments concatenate.
-    expect(splitOpenSshArguments('""   "a""b"   \t c')).toEqual(["ab", "c"]);
-    expect(splitQuotedArguments('""   "a""b"   \t c')).toEqual(["ab", "c"]);
+    expect(splitSshArguments('""   "a""b"   \t c', "open-ssh")).toEqual([
+      "ab",
+      "c",
+    ]);
+    expect(splitSshArguments('""   "a""b"   \t c', "quoted-include")).toEqual([
+      "ab",
+      "c",
+    ]);
   });
 });
 
@@ -116,7 +134,7 @@ describe("OpenSSH config directives, aliases, and Include parsing", () => {
     expect(parseScalarConfigValue("first second")).toBe("first");
   });
 
-  it("parses Include directives using splitQuotedArguments", () => {
+  it("parses Include directives using quoted-include mode", () => {
     expect(
       parseIncludeDirective(
         String.raw`  Include conf.d/* "C:\Users\alice\ssh conf\*" # local`,

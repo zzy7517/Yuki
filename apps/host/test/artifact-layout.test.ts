@@ -1,19 +1,14 @@
-import { describe, expect, it } from "vitest";
 import {
-  checkFileChangeCount,
-  checkLayout,
-  checkPartPath,
-  checkVersionBudget,
-  MAX_COMPANIONS,
-  MAX_PART_PATH_BYTES,
-  MAX_PART_SEGMENT_BYTES,
-  MAX_VERSION_BYTES,
-  trimIncompleteUtf8,
+  artifactLayout,
+  artifactPartPath,
   trimIncompleteUtf8Length,
-  validateLayout,
-  validatePartPath,
-  validateVersionBudget,
-} from "../src/artifacts/layout";
+} from "@yuki/native";
+import { describe, expect, it } from "vitest";
+import { trimIncompleteUtf8, validateLayout } from "../src/artifacts/index";
+
+const MAX_COMPANIONS = 255;
+const MAX_PART_PATH_BYTES = 512;
+const MAX_PART_SEGMENT_BYTES = 255;
 
 describe("trimIncompleteUtf8", () => {
   it("handles empty buffers and ASCII without trimming", () => {
@@ -89,7 +84,7 @@ describe("trimIncompleteUtf8", () => {
   });
 });
 
-describe("checkPartPath and validatePartPath", () => {
+describe("artifactPartPath", () => {
   it("accepts safe relative portable paths up to byte boundaries", () => {
     const exactSegment = "a".repeat(MAX_PART_SEGMENT_BYTES);
     const exactPath = `${"a".repeat(255)}/${"b".repeat(254)}/c`; // 255 + 1 + 254 + 1 + 1 = 512 bytes
@@ -106,17 +101,15 @@ describe("checkPartPath and validatePartPath", () => {
       "com0.txt",
       "con1.txt",
       "目录/报告.json",
+      "normal\u017F/a.js",
       exactSegment,
       exactPath,
     ]) {
-      expect(checkPartPath(path)).toBeNull();
-      expect(() => {
-        validatePartPath(path);
-      }).not.toThrow();
+      expect(artifactPartPath(path)).toBe(true);
     }
   });
 
-  it("rejects empty, non-string, oversized UTF-8, forbidden chars, reserved prefixes, and Windows device names", () => {
+  it("rejects empty, non-string, oversized UTF-8, forbidden chars, reserved prefixes (incl. U+017F), and Windows device names", () => {
     const overSegmentAscii = "a".repeat(MAX_PART_SEGMENT_BYTES + 1);
     // 86 CJK chars = 258 UTF-8 bytes (> 255) even though JS string length is 86
     const overSegmentMultibyte = "中".repeat(86);
@@ -164,9 +157,13 @@ describe("checkPartPath and validatePartPath", () => {
       "_blob",
       "_blob/secret",
       "_libs/react.js",
+      "_lib\u017F/a",
       "artifacts/_libs/a.js",
+      "artifact\u017F/_libs/a",
+      "artifacts/_lib\u017F/a",
       "artifacts/_blob/id",
       "a/_libs/x",
+      "a/_lib\u017F/x",
       "A/_BLOB/x",
       "con",
       "CON.txt",
@@ -189,31 +186,34 @@ describe("checkPartPath and validatePartPath", () => {
       overPathAscii,
       overPathMultibyte,
     ]) {
-      expect(checkPartPath(bad)).toBe("invalid_part_path");
-      expect(() => {
-        validatePartPath(bad);
-      }).toThrow(/safe relative artifact path/u);
+      expect(artifactPartPath(bad)).toBe(false);
     }
   });
 });
 
-describe("checkLayout and validateLayout", () => {
+describe("artifactLayout and validateLayout", () => {
   it("accepts valid layouts up to the 255 companion boundary", () => {
-    const maxFiles = Array.from({ length: MAX_COMPANIONS }, (_, index) => ({
-      path: `parts/file-${String(index)}.js`,
-    }));
-    expect(checkLayout("index.html", [])).toBeNull();
-    expect(checkLayout("index.html", maxFiles)).toBeNull();
+    const maxPaths = Array.from(
+      { length: MAX_COMPANIONS },
+      (_, index) => `parts/file-${String(index)}.js`,
+    );
+    const maxFiles = maxPaths.map((path) => ({ path }));
+    expect(artifactLayout("index.html", [])).toBeNull();
+    expect(artifactLayout("index.html", maxPaths)).toBeNull();
     expect(() => {
       validateLayout("index.html", maxFiles);
     }).not.toThrow();
   });
 
   it("rejects more than 255 companions", () => {
-    const tooMany = Array.from({ length: MAX_COMPANIONS + 1 }, (_, index) => ({
-      path: `f${String(index)}.js`,
-    }));
-    expect(checkLayout("index.html", tooMany)).toBe("too_many_companions");
+    const tooManyPaths = Array.from(
+      { length: MAX_COMPANIONS + 1 },
+      (_, index) => `f${String(index)}.js`,
+    );
+    const tooMany = tooManyPaths.map((path) => ({ path }));
+    expect(artifactLayout("index.html", tooManyPaths)).toBe(
+      "too_many_companions",
+    );
     expect(() => {
       validateLayout("index.html", tooMany);
     }).toThrow(/at most 255 companion files/u);
@@ -221,107 +221,65 @@ describe("checkLayout and validateLayout", () => {
 
   it("rejects duplicate paths across exact, case-insensitive, and Unicode NFC/NFD collisions", () => {
     // Exact duplicate
-    expect(
-      checkLayout("index.html", [{ path: "src/a.js" }, { path: "src/a.js" }]),
-    ).toBe("conflicting_paths");
+    expect(artifactLayout("index.html", ["src/a.js", "src/a.js"])).toBe(
+      "conflicting_paths",
+    );
     // Case-insensitive duplicate
-    expect(
-      checkLayout("index.html", [
-        { path: "src/App.js" },
-        { path: "src/app.js" },
-      ]),
-    ).toBe("conflicting_paths");
+    expect(artifactLayout("index.html", ["src/App.js", "src/app.js"])).toBe(
+      "conflicting_paths",
+    );
     // Unicode NFC vs NFD duplicate
     expect(
-      checkLayout("index.html", [
-        { path: "caf\u00E9.js" },
-        { path: "cafe\u0301.js" },
-      ]),
+      artifactLayout("index.html", ["caf\u00E9.js", "cafe\u0301.js"]),
     ).toBe("conflicting_paths");
     // Combined case + NFC/NFD collision
     expect(
-      checkLayout("index.html", [
-        { path: "CAF\u00C9.js" },
-        { path: "cafe\u0301.js" },
-      ]),
+      artifactLayout("index.html", ["CAF\u00C9.js", "cafe\u0301.js"]),
     ).toBe("conflicting_paths");
   });
 
   it("rejects entry collisions and file-vs-folder conflicts in both directions", () => {
     // Companion colliding with entry (case-insensitive & NFC/NFD)
-    expect(checkLayout("index.html", [{ path: "INDEX.HTML" }])).toBe(
+    expect(artifactLayout("index.html", ["INDEX.HTML"])).toBe(
       "conflicting_paths",
     );
-    expect(checkLayout("caf\u00E9.html", [{ path: "cafe\u0301.html" }])).toBe(
+    expect(artifactLayout("caf\u00E9.html", ["cafe\u0301.html"])).toBe(
       "conflicting_paths",
     );
 
     // Companion treating entry as a folder
-    expect(checkLayout("app", [{ path: "app/main.js" }])).toBe(
-      "file_as_folder",
-    );
+    expect(artifactLayout("app", ["app/main.js"])).toBe("file_as_folder");
     expect(() => {
       validateLayout("app", [{ path: "app/main.js" }]);
     }).toThrow(/a file cannot be a folder/u);
 
     // Entry inside a folder whose name matches a companion file
-    expect(checkLayout("dir/index.html", [{ path: "dir" }])).toBe(
-      "conflicting_paths",
-    );
+    expect(artifactLayout("dir/index.html", ["dir"])).toBe("conflicting_paths");
 
     // Companion file before folder vs folder before file (case-insensitive)
-    expect(
-      checkLayout("index.html", [{ path: "Foo" }, { path: "foo/bar.js" }]),
-    ).toBe("file_as_folder");
-    expect(
-      checkLayout("index.html", [{ path: "Foo/bar.js" }, { path: "foo" }]),
-    ).toBe("conflicting_paths");
-    expect(
-      checkLayout("index.html", [{ path: "a/b/c" }, { path: "a/b/c/d.js" }]),
-    ).toBe("file_as_folder");
-    expect(
-      checkLayout("index.html", [{ path: "a/b/c/d.js" }, { path: "a/b" }]),
-    ).toBe("conflicting_paths");
+    expect(artifactLayout("index.html", ["Foo", "foo/bar.js"])).toBe(
+      "file_as_folder",
+    );
+    expect(artifactLayout("index.html", ["Foo/bar.js", "foo"])).toBe(
+      "conflicting_paths",
+    );
+    expect(artifactLayout("index.html", ["a/b/c", "a/b/c/d.js"])).toBe(
+      "file_as_folder",
+    );
+    expect(artifactLayout("index.html", ["a/b/c/d.js", "a/b"])).toBe(
+      "conflicting_paths",
+    );
   });
 
   it("rejects invalid companion paths before collision checks", () => {
-    expect(checkLayout("index.html", [{ path: "_api/secret" }])).toBe(
+    expect(artifactLayout("index.html", ["_api/secret"])).toBe(
+      "invalid_part_path",
+    );
+    expect(artifactLayout("index.html", ["_lib\u017F/a"])).toBe(
       "invalid_part_path",
     );
     expect(() => {
       validateLayout("index.html", [{ path: "../escape.js" }]);
     }).toThrow(/safe relative artifact path/u);
-  });
-});
-
-describe("package budgets", () => {
-  it("enforces the 256 file-change limit (entry + 255 companions)", () => {
-    expect(checkFileChangeCount(0)).toBe("ok");
-    expect(checkFileChangeCount(MAX_COMPANIONS + 1)).toBe("ok");
-    expect(checkFileChangeCount(MAX_COMPANIONS + 2)).toBe("too_many_changes");
-  });
-
-  it("enforces the 64 MiB total version budget across entry and companions", () => {
-    const quarter = MAX_VERSION_BYTES / 4;
-    expect(
-      checkVersionBudget(quarter, [
-        { size: quarter },
-        { size: quarter },
-        { size: quarter },
-      ]),
-    ).toBe("ok");
-    expect(
-      checkVersionBudget(quarter, [
-        { size: quarter },
-        { size: quarter },
-        { size: quarter + 1 },
-      ]),
-    ).toBe("budget_exceeded");
-    expect(checkVersionBudget(MAX_VERSION_BYTES + 1, [])).toBe(
-      "budget_exceeded",
-    );
-    expect(() => {
-      validateVersionBudget(MAX_VERSION_BYTES, [{ size: 1 }]);
-    }).toThrow(/package exceeds 64 MiB/u);
   });
 });

@@ -37,7 +37,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bundleOf, type RemoteBundle } from "../src/ssh/deploy";
 import { type NodeOptions, sha256Of } from "../src/ssh/node-runtime";
-import type { Timings } from "../src/ssh/connection";
+import type { Timings } from "../src/ssh/connection-policy";
 import {
   section,
   until,

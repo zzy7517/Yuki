@@ -26,7 +26,7 @@ import {
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { sortQuestion } from "../src/ssh/askpass";
-import { LADDER, TIMINGS } from "../src/ssh/connection";
+import { LADDER, TIMINGS } from "../src/ssh/connection-policy";
 import {
   changedKeyFailure,
   classify,

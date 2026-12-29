@@ -63,8 +63,6 @@ import {
   type SshStream,
 } from "./run";
 
-export { LADDER, TIMINGS, type Timings } from "./connection-policy";
-
 /** The statuses in which a connection is being made, and a command waits for it. */
 const BEING_MADE: ReadonlySet<SshConnectionStatus> = new Set([
   "connecting",

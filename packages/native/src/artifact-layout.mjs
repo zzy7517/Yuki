@@ -12,12 +12,24 @@ export function createArtifactLayout({
   scratch,
   liveView,
 }) {
-  const utf8Tail = scratch(Uint8Array, 4);
-  const pathScratch = scratch(Uint8Array, 1024);
-  const pathBuf = liveView(() => {
-    const view = pathScratch();
-    return Buffer.from(view.buffer, view.byteOffset, 1024);
-  });
+  let utf8Tail = null;
+  let pathBuf = null;
+
+  function ensureUtf8Tail() {
+    utf8Tail ??= scratch(Uint8Array, 4);
+    return utf8Tail();
+  }
+
+  function ensurePathBuf() {
+    if (pathBuf === null) {
+      const pathScratch = scratch(Uint8Array, 1024);
+      pathBuf = liveView(() => {
+        const view = pathScratch();
+        return Buffer.from(view.buffer, view.byteOffset, 1024);
+      });
+    }
+    return pathBuf();
+  }
 
   function trimIncompleteUtf8Length(bytes) {
     const length = bytes.length;
@@ -28,11 +40,12 @@ export function createArtifactLayout({
     // boundary decision depends only on the final 4 bytes.
     const tailLength = Math.min(length, 4);
     const tailStart = length - tailLength;
-    const view = utf8Tail();
+    const view = ensureUtf8Tail();
     for (let index = 0; index < tailLength; index += 1) {
       view[index] = bytes[tailStart + index];
     }
-    const kept = shared.yuki_trim_incomplete_utf8(view.byteOffset, tailLength);
+    const kept =
+      shared.yuki_trim_incomplete_utf8(view.byteOffset, tailLength) >>> 0;
     if (kept > tailLength) {
       throw new RangeError(
         `Unexpected yuki_trim_incomplete_utf8 length: ${String(kept)}`,
@@ -45,9 +58,10 @@ export function createArtifactLayout({
     if (typeof path !== "string" || path.length === 0 || path.length > 512) {
       return false;
     }
-    const buf = pathBuf();
+    const buf = ensurePathBuf();
     buf.write(path, "utf16le");
-    const code = shared.yuki_artifact_part_path(buf.byteOffset, path.length);
+    const code =
+      shared.yuki_artifact_part_path(buf.byteOffset, path.length) >>> 0;
     if (code === 0) {
       return true;
     }
@@ -62,24 +76,7 @@ export function createArtifactLayout({
   function artifactLayout(entry, paths) {
     const fileCount = paths.length;
     if (fileCount > 255) {
-      const dummy = utf8Tail().byteOffset;
-      const code = shared.yuki_artifact_layout(
-        dummy,
-        0,
-        dummy,
-        0,
-        dummy,
-        0,
-        dummy,
-        0,
-        fileCount,
-      );
-      if (code === 1) {
-        return "too_many_companions";
-      }
-      throw new RangeError(
-        `Unexpected yuki_artifact_layout code: ${String(code)}`,
-      );
+      return "too_many_companions";
     }
 
     for (let index = 0; index < fileCount; index += 1) {
@@ -147,16 +144,18 @@ export function createArtifactLayout({
         );
       }
 
-      return api.yuki_artifact_layout(
-        rawUnitsPtr,
-        rawJoined.length,
-        rawSpansPtr,
-        rawSpanWords,
-        normUnitsPtr,
-        normJoined.length,
-        normSpansPtr,
-        normSpanWords,
-        fileCount,
+      return (
+        api.yuki_artifact_layout(
+          rawUnitsPtr,
+          rawJoined.length,
+          rawSpansPtr,
+          rawSpanWords,
+          normUnitsPtr,
+          normJoined.length,
+          normSpansPtr,
+          normSpanWords,
+          fileCount,
+        ) >>> 0
       );
     });
 
