@@ -483,6 +483,22 @@ pub fn SessionEngine.rebind_connection(mut eng: SessionEngine, new_conn_gen: u64
     .Ok
 }
 
+/// Advances connection generation strictly for draining an uncommitted terminal batch on a
+/// dead/closed session (`eng.phase == .Closed` and `!eng.closing`). Keeps `eng.phase == .Closed`
+/// so closed sessions continue rejecting new turns and approvals.
+pub fn SessionEngine.rebind_for_pending_final(mut eng: SessionEngine, new_conn_gen: u64) -> SessionFaultVerdict {
+    if eng.closing || eng.phase != .Closed {
+        return .StaleOwner { detail: "cannot rebind closed/closing session" }
+    }
+    if new_conn_gen <= eng.identity.conn_gen {
+        return .StaleOwner {
+            detail: "non-monotonic conn_gen $new_conn_gen <= ${eng.identity.conn_gen}",
+        }
+    }
+    eng.identity.conn_gen = new_conn_gen
+    .Ok
+}
+
 /// Deduplicates `session.control` calls by `(client_operation_id, payload_fingerprint)` (Contract A.4 / R3).
 pub fn SessionEngine.check_control_idempotency(
     mut eng: SessionEngine,

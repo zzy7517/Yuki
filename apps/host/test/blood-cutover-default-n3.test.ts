@@ -737,4 +737,274 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
     },
     45_000,
   );
+
+  linuxX64BloodTest(
+    "recovers uncommitted partial output when ACP child crashes while Host is down and frees hostId for subsequent turns",
+    async () => {
+      expect(existsSync(defaultBloodBin)).toBe(true);
+      vi.stubEnv("YUKI_BROKER_BACKEND", "");
+      vi.stubEnv("YUKI_BLOOD_SERVER_BIN", "");
+
+      const dir = mkdtempSync(join(tempRoot, "yuki-n3-crash-restart-"));
+      const dataDir = join(dir, "data");
+      const projectDir = join(dir, "project");
+      const crashStartedMarker = join(dir, "crash-turn-started");
+      const crashedMarker = join(dir, "crashed-42");
+      const detachGoMarker = join(dir, "host-detached");
+      const acpScript = join(dir, "crashing-acp-agent.mjs");
+      mkdirSync(dataDir, { recursive: true });
+      mkdirSync(projectDir, { recursive: true });
+      cleanups.push(() => {
+        rmSync(dir, { recursive: true, force: true });
+      });
+
+      writeFileSync(
+        acpScript,
+        `#!/usr/bin/env node
+import { randomUUID } from "node:crypto";
+import { existsSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+const sessionId = "crash-acp-" + randomUUID();
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const update = (u) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } });
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: false },
+        agentInfo: { name: "crashing-acp", version: "1.0.0" },
+      },
+    });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId } });
+  } else if (msg.method === "session/prompt") {
+    const text = (msg.params?.prompt ?? []).map((b) => b.text ?? "").join("\\n");
+    if (text.includes("crash-mid-turn")) {
+      writeFileSync(${JSON.stringify(crashStartedMarker)}, "1");
+      // Wait until Host #1 is detached before streaming the partial chunk & crashing!
+      const deadline = Date.now() + 10_000;
+      while (!existsSync(${JSON.stringify(detachGoMarker)}) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial-before-crash" } });
+      await new Promise((r) => setTimeout(r, 60));
+      writeFileSync(${JSON.stringify(crashedMarker)}, "42");
+      process.exit(42);
+    }
+    update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok:" + text } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+        { mode: 0o755 },
+      );
+
+      const daemonOpts = {
+        acpCommand: process.execPath,
+        acpArgs: [acpScript],
+        root: join(dir, "brokers"),
+        idleMs: 60_000,
+        unattendedMs: 60_000,
+        remote: { helloMs: 5000, requestMs: 10_000 },
+      };
+
+      const host1 = await startHost({
+        dataDir,
+        port: 0,
+        timer: false,
+        taskRuns: false,
+        localDaemon: daemonOpts,
+      });
+      cleanups.push(async () => {
+        await host1.localDaemon?.stopBroker(true).catch(() => undefined);
+        await host1.stop().catch(() => undefined);
+      });
+      const c1 = connect(
+        `ws://127.0.0.1:${String(host1.port)}/ws`,
+        host1.token === undefined
+          ? {}
+          : { authorization: `Bearer ${host1.token}` },
+      );
+      cleanups.push(() => {
+        c1.close();
+      });
+      await c1.greeted;
+
+      const { project } = await c1.call<ProjectResults["add"]>(
+        "projects",
+        "add",
+        { path: projectDir, name: "CrashProject" },
+      );
+      const { agent } = await c1.call<AgentResults["create"]>(
+        "agents",
+        "create",
+        { name: "CrashAgent", runtime: "acp" },
+      );
+      const { conversation: chat } = await c1.call<
+        ConversationResults["create"]
+      >("conversations", "create", {
+        projectId: project.id,
+        name: "CrashChat",
+        agentIds: [agent.id],
+      });
+      c1.wire.subscribe(`conversations.${chat.id}`);
+      await until(
+        () =>
+          (c1.state().targets[`conversations.${chat.id}`]?.version ?? 0) > 0,
+        "follow crash chat",
+      );
+
+      // Turn 1: establish live Blood ACP session.
+      const sent1 = await c1.call<ConversationResults["send"]>(
+        "conversations",
+        "send",
+        { conversationId: chat.id, text: "warmup" },
+      );
+      const reply1Id = sent1.replies[0]?.id;
+      await until(
+        () =>
+          (
+            section<TimelineSection>(c1, `conversations.${chat.id}`, "timeline")
+              ?.messages ?? []
+          ).some((m: MessageView) => m.id === reply1Id && m.status === "done"),
+        "warmup turn done",
+        15_000,
+      );
+      const brokerPid = host1.localDaemon?.program?.hello.pid;
+      expect(brokerPid).toBeGreaterThan(0);
+      const sessionId = String(
+        host1.store.value(
+          "SELECT session_id FROM participant WHERE conversation_id = ? AND agent_id = ?",
+          chat.id,
+          agent.id,
+        ),
+      );
+      const oldNativeId = host1.product.sessions.get(sessionId)?.nativeId;
+      expect(oldNativeId).toBeTruthy();
+
+      // Turn 2: starts running, then Host #1 stops/detaches while Blood Broker + Agent keep running.
+      const sent2 = await c1.call<ConversationResults["send"]>(
+        "conversations",
+        "send",
+        { conversationId: chat.id, text: "crash-mid-turn" },
+      );
+      const reply2Id = sent2.replies[0]?.id;
+      await until(
+        () =>
+          existsSync(crashStartedMarker) &&
+          (
+            section<TimelineSection>(c1, `conversations.${chat.id}`, "timeline")
+              ?.messages ?? []
+          ).some(
+            (m: MessageView) => m.id === reply2Id && m.status === "working",
+          ),
+        "crash turn reached agent and reply is working",
+        10_000,
+      );
+      // Let `program.control("prompt")` RPC reply arrive on Host #1 before detaching.
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 100);
+      });
+
+      // Stop Host #1 ONLY (broker stays alive) and signal the agent to emit partial chunk + exit(42).
+      c1.close();
+      await host1.stop();
+      writeFileSync(detachGoMarker, "1");
+      await until(
+        () => existsSync(crashedMarker),
+        "agent emitted partial chunk and exited 42",
+        10_000,
+      );
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 150);
+      });
+
+      // Host #2 restarts on same dataDir + broker root -> same Broker PID reattached!
+      const host2 = await startHost({
+        dataDir,
+        port: 0,
+        timer: false,
+        taskRuns: false,
+        localDaemon: daemonOpts,
+      });
+      cleanups.push(async () => {
+        await host2.localDaemon?.stopBroker(true).catch(() => undefined);
+        await host2.stop().catch(() => undefined);
+      });
+      expect(host2.localDaemon?.program?.hello.pid).toBe(brokerPid);
+
+      const c2 = connect(
+        `ws://127.0.0.1:${String(host2.port)}/ws`,
+        host2.token === undefined
+          ? {}
+          : { authorization: `Bearer ${host2.token}` },
+      );
+      cleanups.push(() => {
+        c2.close();
+      });
+      await c2.greeted;
+      c2.wire.subscribe(`conversations.${chat.id}`);
+      await until(
+        () =>
+          (c2.state().targets[`conversations.${chat.id}`]?.version ?? 0) > 0,
+        "host2 follow crash chat",
+      );
+
+      // Wait for Turn 2 to settle AND confirm "partial-before-crash" was recovered into SQLite!
+      await until(
+        () =>
+          (
+            section<TimelineSection>(c2, `conversations.${chat.id}`, "timeline")
+              ?.messages ?? []
+          ).some(
+            (m: MessageView) =>
+              m.id === reply2Id &&
+              (m.status === "failed" || m.status === "done"),
+          ),
+        "crashed turn settled on host2",
+        15_000,
+      );
+      const entriesAfterCrash = host2.product.sessions.transcript(
+        host2.product.sessions.require(sessionId),
+      );
+      expect(JSON.stringify(entriesAfterCrash.messages)).toContain(
+        "partial-before-crash",
+      );
+
+      // Turn 3 on the SAME conversation MUST succeed on a fresh Blood session (NO already_exists)!
+      const sent3 = await c2.call<ConversationResults["send"]>(
+        "conversations",
+        "send",
+        { conversationId: chat.id, text: "after-crash-ok" },
+      );
+      const reply3Id = sent3.replies[0]?.id;
+      await until(
+        () =>
+          (
+            section<TimelineSection>(c2, `conversations.${chat.id}`, "timeline")
+              ?.messages ?? []
+          ).some((m: MessageView) => m.id === reply3Id && m.status === "done"),
+        "post-crash turn 3 succeeded on fresh Blood session",
+        15_000,
+      );
+      const reply3 = (
+        section<TimelineSection>(c2, `conversations.${chat.id}`, "timeline")
+          ?.messages ?? []
+      ).find((m: MessageView) => m.id === reply3Id);
+      expect(reply3?.text).toContain("ok:");
+      expect(reply3?.text).toContain("after-crash-ok");
+      expect(host2.product.sessions.get(sessionId)?.nativeId).not.toBe(
+        oldNativeId,
+      );
+    },
+    45_000,
+  );
 });

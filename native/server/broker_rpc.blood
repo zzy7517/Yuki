@@ -2526,7 +2526,13 @@ priv fn broker_handle_session_attach(
         if client.conn_gen > eng.identity.conn_gen {
             eng.on_host_disconnect()
             session.in_flight_final = false
-            let _ = eng.rebind_connection(client.conn_gen)
+            if eng.phase == .Closed {
+                if session.pending_final_end.is_some() {
+                    let _ = eng.rebind_for_pending_final(client.conn_gen)
+                }
+            } else {
+                let _ = eng.rebind_connection(client.conn_gen)
+            }
         }
         committed_seq_opt = eng.cursors.committed_seq
         eng_caps_opt = .Some((eng.capabilities, eng.supports_compact, eng.supports_goal))
@@ -2832,6 +2838,38 @@ priv fn broker_handle_session_control(
     }
 
     if session.dead {
+        if op == "dispose" && session.driver_kind != .Synthetic {
+            let owner_gen = match session.engine {
+                .Some(eng) => eng.identity.conn_gen,
+                .None => 0u64,
+            }
+            if owner_gen > 0 && client.conn_gen < owner_gen {
+                state.sessions.insert(session_id.clone(), move session)
+                broker_send_result(
+                    mut state,
+                    mut client,
+                    req_id,
+                    "{\"kind\":\"rejected\",\"code\":\"stale_owner\",\"reason\":\"connection generation superseded\"}",
+                )
+                return
+            }
+            let dkind = session.driver_kind
+            let host_id = session.host_id.clone()
+            if dkind == .Acp {
+                if drivers.take_acp(session_id) is .Some(acp) {
+                    let _ = acp.cancel_and_reap(mut state.driver_registry, "disposed", 150u64)
+                    session.acp_child = .None
+                } else {
+                    let _ = state.driver_registry.release(host_id)
+                }
+            } else {
+                let _ = state.driver_registry.release(host_id)
+            }
+            state.sessions.insert(session_id.clone(), move session)
+            broker_send_result(mut state, mut client, req_id, "{\"kind\":\"accepted\"}")
+            broker_pump_client(mut state, mut client)
+            return
+        }
         let rsn = match session.reason {
             .Some(r) => r.clone(),
             .None => "no reason",

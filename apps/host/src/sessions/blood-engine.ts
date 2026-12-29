@@ -1752,6 +1752,20 @@ export class BloodSessionClient {
     );
   }
 
+  async #disposeDeadBestEffort(
+    sessionId: string,
+    nativeId: string | null,
+  ): Promise<void> {
+    if (this.#program === null) {
+      return;
+    }
+    try {
+      await this.disposeById(sessionId, nativeId);
+    } catch {
+      // Best-effort release of dead session hostId reservation on broker.
+    }
+  }
+
   /** A native context belongs to the account and role which opened it. */
   async ensureSession(
     record: SessionRecord,
@@ -1765,8 +1779,16 @@ export class BloodSessionClient {
       record.nativeId !== null &&
       record.nativeId !== ""
     ) {
+      let needsResumeCheck = false;
       try {
-        await this.reattach(record);
+        const reattached = await this.reattach(record, { waitForFinal: true });
+        if (reattached.attached.dead !== false) {
+          if (reattached.finalResult !== null) {
+            await reattached.finalResult;
+          }
+          await this.#disposeDeadBestEffort(record.id, record.nativeId);
+          needsResumeCheck = true;
+        }
       } catch (error) {
         if (
           !(
@@ -1778,6 +1800,12 @@ export class BloodSessionClient {
         ) {
           throw error;
         }
+        if (isPlainRecord(error.data) && error.data.dead === true) {
+          await this.#disposeDeadBestEffort(record.id, record.nativeId);
+        }
+        needsResumeCheck = true;
+      }
+      if (needsResumeCheck) {
         const saved = this.#records.readPersistedContext(record.id).sources
           ?.launch;
         if (
@@ -3068,10 +3096,11 @@ export class BloodSessionClient {
       ) {
         throw new Error("Session changed or closed during session.attach");
       }
-      if (reply.dead !== false) {
+      if (reply.dead !== false && reply.pendingFinal !== true) {
         throw new RemoteRefusal(
           ErrorCode.unknown_session,
           "Session is dead on broker",
+          { dead: true },
         );
       }
       attached = reply;
@@ -3082,29 +3111,37 @@ export class BloodSessionClient {
       }
       throw error;
     }
-    // A completed turn can still owe a final commit. A fully settled session
-    // has no more batches to send, so waiting for one would block its queue.
+    // A completed or crashed turn can still owe a final commit (`pendingFinal === true`).
+    // A fully settled session has no more batches to send, so waiting would block its queue.
+    const isDead = attached.dead !== false;
     const idle = attached.running === false && attached.pendingFinal === false;
     if (idle) {
       waiter?.cancel();
     }
     const finalResult = idle ? null : (waiter?.promise ?? null);
     this.#nativeToHost.set(nativeId, persisted.id);
-    this.#managed.set(persisted.id, {
-      nativeId,
-      agentId: persisted.agentId,
-      runtime: persisted.runtime,
-      purpose: persisted.purpose,
-      projectId: persisted.projectId,
-      conversationId: persisted.conversationId,
-      taskId: persisted.taskId,
-      bridge,
-      profileId: saved.profileId,
-      model: persisted.model,
-      modelOverride: persisted.modelOverride ?? null,
-      restricted: saved.restriction === "leader",
-      capabilities: parseBloodCapabilities(attached.capabilities),
-    });
+    if (isDead) {
+      await this.#releaseManaged(persisted.id);
+      if (previous?.bridge !== bridge) {
+        await bridge?.close();
+      }
+    } else {
+      this.#managed.set(persisted.id, {
+        nativeId,
+        agentId: persisted.agentId,
+        runtime: persisted.runtime,
+        purpose: persisted.purpose,
+        projectId: persisted.projectId,
+        conversationId: persisted.conversationId,
+        taskId: persisted.taskId,
+        bridge,
+        profileId: saved.profileId,
+        model: persisted.model,
+        modelOverride: persisted.modelOverride ?? null,
+        restricted: saved.restriction === "leader",
+        capabilities: parseBloodCapabilities(attached.capabilities),
+      });
+    }
     this.#goals.set(persisted.id, parseBloodGoal(attached.goal));
     const attachedTitle = readStr(attached, "title");
     if (attachedTitle !== null && attachedTitle.trim() !== "") {
@@ -3176,26 +3213,36 @@ export class BloodSessionClient {
   ): Promise<
     { outcome: Promise<RunOutcome> | null } | { gone: true; why: string }
   > {
-    const attached = await this.reattach(record, {
-      taskRunId,
-      waitForFinal: true,
-    }).catch((error: unknown) => {
+    let attached: Awaited<ReturnType<BloodSessionClient["reattach"]>> | null =
+      null;
+    try {
+      attached = await this.reattach(record, {
+        taskRunId,
+        waitForFinal: true,
+      });
+    } catch (error: unknown) {
       if (
         error instanceof RemoteRefusal &&
         error.remoteCode === ErrorCode.unknown_session
       ) {
-        return null;
+        if (isPlainRecord(error.data) && error.data.dead === true) {
+          await this.#disposeDeadBestEffort(record.id, record.nativeId);
+        }
+        return { gone: true, why: "The broker no longer has this task." };
       }
       throw error;
-    });
-    if (!attached) {
-      return { gone: true, why: "The broker no longer has this task." };
     }
     if (!attached.finalResult) {
       return { outcome: null };
     }
     return {
-      outcome: this.#resumeReply(record.id, attached.finalResult, onAsk),
+      outcome: this.#resumeReply(
+        record.id,
+        attached.finalResult,
+        onAsk,
+        attached.attached.dead !== false,
+        record.nativeId,
+      ),
     };
   }
 
@@ -3205,25 +3252,33 @@ export class BloodSessionClient {
   ): Promise<
     { outcome: Promise<RunOutcome> | null } | { gone: true; why: string }
   > {
-    const attached = await this.reattach(record, { waitForFinal: true }).catch(
-      (error: unknown) => {
-        if (
-          error instanceof RemoteRefusal &&
-          error.remoteCode === ErrorCode.unknown_session
-        ) {
-          return null;
+    let attached: Awaited<ReturnType<BloodSessionClient["reattach"]>> | null =
+      null;
+    try {
+      attached = await this.reattach(record, { waitForFinal: true });
+    } catch (error: unknown) {
+      if (
+        error instanceof RemoteRefusal &&
+        error.remoteCode === ErrorCode.unknown_session
+      ) {
+        if (isPlainRecord(error.data) && error.data.dead === true) {
+          await this.#disposeDeadBestEffort(record.id, record.nativeId);
         }
-        throw error;
-      },
-    );
-    if (!attached) {
-      return { gone: true, why: "The broker no longer has this chat." };
+        return { gone: true, why: "The broker no longer has this chat." };
+      }
+      throw error;
     }
     if (!attached.finalResult) {
       return { outcome: null };
     }
     return {
-      outcome: this.#resumeReply(record.id, attached.finalResult, onAsk),
+      outcome: this.#resumeReply(
+        record.id,
+        attached.finalResult,
+        onAsk,
+        attached.attached.dead !== false,
+        record.nativeId,
+      ),
     };
   }
 
@@ -3231,6 +3286,8 @@ export class BloodSessionClient {
     id: string,
     result: Promise<BloodTurnResult>,
     onAsk?: (ask: ChatAsk | null) => void,
+    disposeOnSettle = false,
+    nativeId: string | null = null,
   ): Promise<RunOutcome> {
     const show = (req: BloodApprovalRequest): void =>
       onAsk?.(bloodApprovalToChatAsk(req));
@@ -3245,6 +3302,9 @@ export class BloodSessionClient {
     } finally {
       off();
       onAsk?.(null);
+      if (disposeOnSettle) {
+        await this.#disposeDeadBestEffort(id, nativeId);
+      }
     }
   }
 
