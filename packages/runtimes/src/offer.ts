@@ -14,14 +14,13 @@
  * is the one place that knows a runtime missing from that list is invisible on purpose, and it says
  * so once rather than leaving a caller to find `undefined`.
  */
-import {
-  createPiRuntime,
-  createRuntimeRegistry,
-  defaultRuntimes,
-  type Runtime,
-} from "@botiverse/oar";
-import { createVibeRuntime } from "@botiverse/oar/community";
 import { AGENT_RUNTIMES, type AgentRuntimeInfo } from "@yuki/client-contracts";
+import { createRuntimeRegistry } from "./local-kernel";
+import {
+  oarBuiltinRuntimes,
+  toOarRuntime,
+  type OarRuntime as Runtime,
+} from "./oar-boundary";
 
 type BuiltinRuntime = (typeof AGENT_RUNTIMES)[number];
 import { vibeUsageReader } from "./vibe-account-usage";
@@ -114,22 +113,14 @@ export function offered(options: OfferOptions = {}): Offering {
   const warn = options.warn ?? (() => undefined);
   const extra = options.extra ?? [];
   const piSubprocess = process.env.YUKI_PI_IN_PROCESS !== "1";
-  const own = defaultRuntimes
-    .list()
-    .filter((runtime) => lackReason(lacks, runtime.id) === undefined)
-    .map((runtime) =>
-      runtime.id === "pi" && piSubprocess
-        ? createPiRuntime({ execution: "subprocess" })
-        : runtime,
-    );
+  const builtins = oarBuiltinRuntimes({
+    shouldInclude: (id) => lackReason(lacks, id) === undefined,
+    piSubprocess,
+    vibeAccountUsage: vibeUsageReader(),
+  });
   const registry: Registry =
     options.registry ??
-    createRuntimeRegistry([
-      ...own,
-      cursorRuntime,
-      { ...createVibeRuntime(), accountUsage: vibeUsageReader() },
-      ...extra,
-    ]);
+    createRuntimeRegistry([...builtins, toOarRuntime(cursorRuntime), ...extra]);
   const runtimes = registry.list();
 
   const byId = new Map(runtimes.map((runtime) => [runtime.id, runtime]));

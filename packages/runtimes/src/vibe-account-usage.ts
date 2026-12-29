@@ -10,7 +10,7 @@ import {
   type AccountUsageReader,
   type AccountUsageSnapshot,
   utcInstantFromDate,
-} from "@botiverse/oar";
+} from "./contracts";
 import { usedRatioFromPercent } from "@yuki/client-contracts";
 import {
   AccountUsageError,

@@ -1,9 +1,9 @@
 /*
- * Local Yuki runtime contract types & pure helpers decoupled from `@botiverse/oar`.
+ * Local Yuki runtime contract types & pure helpers decoupled from legacy OAR packages.
  *
  * Every type here is structurally identical to the wire/runtime contract shared across
  * `@yuki/runtimes`, `@yuki/host`, and `@yuki/remote` so callers never need to import
- * `@botiverse/oar` when no OAR runtime execution is involved.
+ * legacy runtime packages when no legacy runtime execution is involved.
  */
 
 /** Canonical ISO-8601 UTC timestamp string, or `null` for an invalid Date. */
@@ -600,4 +600,1077 @@ export interface NativeUsageSession {
     }[];
   };
   readonly nativeSessionFile?: () => Promise<string | null>;
+}
+
+/** Error thrown when a runtime refuses an unsupported session option at open. */
+export class UnsupportedOptionError extends Error {
+  override readonly name = "UnsupportedOptionError";
+  readonly option: string;
+
+  constructor(option: string, message: string) {
+    super(message);
+    this.option = option;
+  }
+}
+
+export interface RecordEnvelope {
+  readonly sessionId: string;
+  readonly agentPath: readonly string[];
+  readonly spanId?: string;
+  readonly seq: number;
+  readonly receivedAt: number;
+}
+
+export interface SessionNode {
+  readonly id: string;
+}
+
+export interface SessionEdge {
+  readonly parent: string;
+  readonly child: string;
+  readonly via: "tool_call";
+}
+
+export interface SessionGraph {
+  readonly nodes: readonly SessionNode[];
+  readonly edges: readonly SessionEdge[];
+}
+
+export interface Cursor {
+  readonly sessionId: string;
+  readonly afterSeq: number;
+}
+
+export type TaskType = "shell" | "agent" | "tool" | "workflow" | "other";
+
+export type TaskStatus =
+  | "pending"
+  | "running"
+  | "paused"
+  | "completed"
+  | "failed"
+  | "stopped";
+
+export interface TaskStartedEventBody {
+  readonly kind: "task_started";
+  readonly taskId: string;
+  readonly taskType: TaskType;
+  readonly nativeType?: string;
+  readonly subagentType?: string;
+  readonly description?: string;
+  readonly toolCallId?: string;
+  readonly childSessionId?: string;
+  readonly childAgentPath?: readonly string[];
+  readonly model?: string;
+  readonly background?: boolean;
+  readonly ambient?: boolean;
+}
+
+export interface TaskUpdatedEventBody {
+  readonly kind: "task_updated";
+  readonly taskId: string;
+  readonly status?: TaskStatus;
+  readonly background?: boolean;
+  readonly description?: string;
+  readonly error?: string;
+  readonly childAgentPath?: readonly string[];
+}
+
+export interface TaskEndedEventBody {
+  readonly kind: "task_ended";
+  readonly taskId: string;
+  readonly status: "completed" | "failed" | "stopped";
+  readonly output?: string;
+  readonly summary?: string;
+  readonly outputFile?: string;
+}
+
+export type TaskEventBody =
+  | TaskStartedEventBody
+  | TaskUpdatedEventBody
+  | TaskEndedEventBody;
+
+export type FailedTurn =
+  | {
+      readonly kind: "failed";
+      readonly failure: "auth";
+      readonly reason: string;
+      readonly status?: number;
+      readonly credential?: CredentialProblem;
+    }
+  | {
+      readonly kind: "failed";
+      readonly failure: "quota";
+      readonly reason: string;
+      readonly status?: number;
+      readonly resetsAt?: string;
+      readonly rateLimitType?: string;
+    }
+  | {
+      readonly kind: "failed";
+      readonly failure: Exclude<FailureClass, "auth" | "quota">;
+      readonly reason: string;
+      readonly status?: number;
+    };
+
+export type TurnOutcome =
+  | {
+      readonly kind: "completed";
+      readonly structuredOutput?: unknown;
+    }
+  | {
+      readonly kind: "aborted";
+    }
+  | FailedTurn;
+
+export type ReasoningContent =
+  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "redacted" }
+  | { readonly kind: "empty" };
+
+export interface CacheWriteByTtl {
+  readonly "5m"?: number;
+  readonly "1h"?: number;
+}
+
+export interface UsageReport {
+  readonly context?: ContextUsage;
+  readonly tokens?: TokenTotals;
+  readonly total?: TokenTotals;
+  readonly cacheWriteByTtl?: CacheWriteByTtl;
+}
+
+export interface FileChange {
+  readonly path: string;
+  readonly kind: "added" | "modified" | "deleted" | "unknown";
+  readonly moveTo?: string;
+}
+
+export interface ToolCallProgress {
+  readonly kind: "tool_call_progress";
+  readonly callId: string;
+  readonly output?: string;
+  readonly outputDelta?: string;
+}
+
+export interface GoalSnapshot {
+  readonly objective: string;
+  readonly status: GoalStatus;
+  readonly tokenBudget?: number | null;
+  readonly tokensUsed?: number;
+  readonly timeUsedSeconds?: number;
+  readonly createdAt?: number;
+  readonly updatedAt?: number;
+}
+
+export interface UserMessage {
+  readonly kind: "user_message";
+  readonly input: string;
+  readonly inputId?: string;
+  readonly nativeMessageId?: string;
+  readonly turnId?: string;
+  readonly evidence: "acknowledged" | "turn_item" | "conversation";
+}
+
+export type InputReference =
+  | { readonly requestId: string; readonly inputId?: string }
+  | { readonly requestId?: string; readonly inputId: string };
+
+export interface SessionRelease {
+  readonly kind: "released";
+  readonly reason: "abort_fallback" | "dispose";
+  readonly nativeTurnMayContinue: true;
+  readonly workStartedAfterCleanupMayContinue: true;
+}
+
+export type SessionCleanup =
+  | {
+      readonly kind: "completed";
+      readonly signalled?: number;
+      readonly foreign?: number;
+    }
+  | {
+      readonly kind: "failed";
+      readonly reason: string;
+      readonly signalled?: number;
+      readonly foreign?: number;
+    };
+
+export type PlacementRequest = "auto" | "shared" | "isolated";
+
+export type SessionPlacement = "shared" | "isolated" | "in_process";
+
+export interface SessionOpenContext {
+  readonly requested: PlacementRequest;
+  readonly openStartedAt?: number;
+  readonly placement: SessionPlacement;
+}
+
+export interface SessionConfiguration {
+  readonly model?: string;
+  readonly effort?: string | null;
+}
+
+export type RuntimeEventBody =
+  | {
+      readonly kind: "mcp_server_startup";
+      readonly server: string;
+      readonly status: "pending" | "ready" | "failed" | "cancelled";
+    }
+  | {
+      readonly kind: "goal_changed";
+      readonly goal: GoalSnapshot | null;
+    }
+  | UserMessage
+  | {
+      readonly kind: "session_linked";
+      readonly parent: string;
+      readonly child: string;
+      readonly via: "tool_call";
+    }
+  | {
+      readonly kind: "turn_active";
+      readonly inputId?: string;
+    }
+  | {
+      readonly kind: "input_queued";
+      readonly inputId: string;
+    }
+  | ({
+      readonly kind: "input_dropped";
+      readonly reason: "turn_interrupted";
+    } & InputReference)
+  | ({
+      readonly kind: "input_dropped";
+      readonly reason: "runtime_refused";
+      readonly failure?: FailureClass;
+      readonly message?: string;
+    } & InputReference)
+  | {
+      readonly kind: "input_handled";
+      readonly requestId: string;
+      readonly inputId?: string;
+    }
+  | {
+      readonly kind: "text_delta";
+      readonly text: string;
+      readonly messageId?: string;
+      readonly phase?: string;
+    }
+  | {
+      readonly kind: "reasoning";
+      readonly content: ReasoningContent;
+      readonly messageId?: string;
+    }
+  | {
+      readonly kind: "tool_call_started";
+      readonly callId: string;
+      readonly tool: string;
+      readonly server?: string;
+      readonly toolName?: string;
+      readonly input?: string;
+    }
+  | {
+      readonly kind: "tool_call_input";
+      readonly callId: string;
+      readonly input: string;
+    }
+  | {
+      readonly kind: "tool_call_input_delta";
+      readonly callId: string;
+      readonly delta: string;
+    }
+  | {
+      readonly kind: "tool_call_ended";
+      readonly callId: string;
+      readonly content?: readonly ToolOutputPart[];
+      readonly result?: "ok" | "failed";
+      readonly exitCode?: number | null;
+      readonly fileChanges?: readonly FileChange[];
+    }
+  | ToolCallProgress
+  | {
+      readonly kind: "turn_ended";
+      readonly outcome: TurnOutcome;
+      readonly inputId?: string;
+      readonly inputIds?: readonly string[];
+      readonly forkAnchor?: string;
+    }
+  | {
+      readonly kind: "compaction_started";
+      readonly compactionId?: string;
+      readonly trigger?: string;
+    }
+  | {
+      readonly kind: "compaction_ended";
+      readonly compactionId?: string;
+      readonly outcome: "completed" | "aborted" | "failed";
+      readonly trigger?: string;
+      readonly reason?: string;
+      readonly requestId?: string;
+    }
+  | {
+      readonly kind: "retry";
+      readonly attempt: number;
+      readonly maxAttempts?: number;
+      readonly delayMs?: number;
+      readonly reason?: string;
+    }
+  | {
+      readonly kind: "usage";
+      readonly usage: UsageReport;
+    }
+  | {
+      readonly kind: "model";
+      readonly model: string;
+    }
+  | TaskEventBody
+  | {
+      readonly kind: "effort";
+      readonly effort: string | null;
+    }
+  | {
+      readonly kind: "service_tier";
+      readonly serviceTier: string;
+    }
+  | {
+      readonly kind: "app_request_cancelled";
+      readonly requestId: string;
+    };
+
+export type ControlAction =
+  | "prompt"
+  | "steer"
+  | "queue"
+  | "withdraw"
+  | "stop_task"
+  | "abort"
+  | "dispose"
+  | "compact"
+  | "goal_set"
+  | "goal_read"
+  | "goal_clear"
+  | "configure";
+
+export type RejectionCode =
+  | "aborted"
+  | "busy"
+  | "no_active_turn"
+  | "not_queued"
+  | "unsupported"
+  | "runtime_exited"
+  | "session_released"
+  | "disposed"
+  | "runtime_refused"
+  | "session_not_found"
+  | "error";
+
+export type ControlEventBody =
+  | SessionRelease
+  | {
+      readonly kind: "turn_started";
+      readonly requestId: string;
+      readonly input: string;
+    }
+  | {
+      readonly kind: "input_withdrawn";
+      readonly requestId: string;
+      readonly inputId: string;
+    }
+  | {
+      readonly kind: "control_rejected";
+      readonly requestId: string;
+      readonly action: ControlAction;
+      readonly code: RejectionCode;
+      readonly reason: string;
+    }
+  | {
+      readonly kind: "app_request";
+      readonly requestId: string;
+      readonly type: string;
+    }
+  | {
+      readonly kind: "app_answered";
+      readonly requestId: string;
+    }
+  | {
+      readonly kind: "exited";
+      readonly code: number | null;
+      readonly reason?: string;
+    };
+
+export type EventBody = RuntimeEventBody | ControlEventBody;
+
+export type SessionEvent = EventBody &
+  RecordEnvelope & {
+    readonly elided?: true;
+  };
+
+export type RequestDirection = "toRuntime" | "toApp";
+
+export type RequestBody =
+  | {
+      readonly kind: "open";
+      readonly placement: PlacementRequest;
+    }
+  | {
+      readonly kind: "goal_set";
+      readonly options: GoalSetOptions;
+    }
+  | {
+      readonly kind: "goal_read";
+    }
+  | {
+      readonly kind: "goal_clear";
+    }
+  | {
+      readonly kind: "compact";
+      readonly settledBy?: "native_response";
+    }
+  | {
+      readonly kind: "prompt";
+      readonly admission?: "native";
+      readonly carries?: readonly string[];
+      readonly inputId?: string;
+      readonly input: string;
+      readonly images?: readonly InputImage[];
+      readonly origin?: InputOrigin;
+    }
+  | {
+      readonly kind: "steer";
+      readonly inputId?: string;
+      readonly input: string;
+      readonly images?: readonly InputImage[];
+      readonly origin?: InputOrigin;
+    }
+  | {
+      readonly kind: "queue";
+      readonly inputId?: string;
+      readonly input: string;
+      readonly images?: readonly InputImage[];
+      readonly origin?: InputOrigin;
+    }
+  | {
+      readonly kind: "withdraw";
+      readonly inputId: string;
+    }
+  | {
+      readonly kind: "stop_task";
+      readonly taskId: string;
+    }
+  | {
+      readonly kind: "configure";
+      readonly configuration: SessionConfiguration;
+    }
+  | {
+      readonly kind: "abort";
+    }
+  | {
+      readonly kind: "dispose";
+    }
+  | {
+      readonly kind: "native";
+      readonly type: string;
+      readonly native: unknown;
+    };
+
+export type ResponseBody =
+  | {
+      readonly kind: "opened";
+      readonly placement: SessionPlacement;
+    }
+  | {
+      readonly kind: "cleanup";
+      readonly result: SessionCleanup;
+    }
+  | SessionRelease
+  | {
+      readonly kind: "accepted";
+      readonly native?: unknown;
+      readonly queued?: "adapter";
+    }
+  | {
+      readonly kind: "rejected";
+      readonly code: RejectionCode;
+      readonly reason: string;
+      readonly native?: unknown;
+      readonly failure?: FailureClass;
+    }
+  | {
+      readonly kind: "answered";
+      readonly native: unknown;
+    }
+  | {
+      readonly kind: "exited";
+      readonly code: number | null;
+      readonly reason?: string;
+    };
+
+export interface FrameBody {
+  readonly responseTo?: string;
+  readonly type: string;
+  readonly native: unknown;
+  readonly events: readonly RuntimeEventBody[];
+  readonly elided?: true;
+}
+
+export interface Frame extends RecordEnvelope {
+  readonly kind: "frame";
+  readonly body: FrameBody;
+}
+
+export interface RequestRecord extends RecordEnvelope {
+  readonly kind: "request";
+  readonly id: string;
+  readonly direction: RequestDirection;
+  readonly body: RequestBody;
+}
+
+export interface ResponseRecord extends RecordEnvelope {
+  readonly kind: "response";
+  readonly requestId: string;
+  readonly body: ResponseBody;
+}
+
+export type RawEvent = Frame | RequestRecord | ResponseRecord;
+
+export interface ControlResult {
+  readonly request: RequestRecord;
+  readonly response: ResponseRecord;
+}
+
+export type ControlOutcome =
+  | (ControlResult & {
+      readonly kind: "accepted";
+      readonly seq: number;
+      readonly requestId: string;
+    })
+  | (ControlResult & {
+      readonly kind: "rejected";
+      readonly seq: number;
+      readonly requestId: string;
+      readonly code: RejectionCode;
+      readonly reason: string;
+      readonly failure?: FailureClass;
+    });
+
+export interface QueryResult<T> {
+  readonly value: T;
+  readonly seq: number;
+}
+
+export interface InputOptions {
+  readonly inputId?: string;
+  readonly images?: readonly InputImage[];
+  readonly origin?: InputOrigin;
+}
+
+export interface PromptOptions extends InputOptions {
+  readonly carries?: readonly string[];
+}
+
+export type AttributionTier = "none" | "opaque" | "attributed" | "nested";
+
+export interface SessionCapabilities {
+  readonly queue: {
+    readonly durable: boolean;
+  };
+  readonly attribution: AttributionTier;
+  readonly images: boolean;
+  readonly nativeMemory?: "on" | "off";
+}
+
+export type RunningPhase =
+  | "waiting_model"
+  | "thinking"
+  | "responding"
+  | "compacting"
+  | {
+      readonly tool: string;
+      readonly callId: string;
+      readonly writing?: true;
+    };
+
+export interface PendingPrompt {
+  readonly inputId: string;
+  readonly sinceSeq: number;
+  readonly requestId?: string;
+  readonly stop?: {
+    readonly pendingAbortIds: readonly string[];
+    readonly abortedOnExit: boolean;
+  };
+}
+
+export type AgentStatus = (
+  | {
+      readonly kind: "idle";
+      readonly lastTurnOutcome?: TurnOutcome;
+      readonly released?: true;
+      readonly activity?: {
+        readonly since: number;
+        readonly lastEventAt: number;
+      };
+    }
+  | {
+      readonly kind: "running";
+      readonly sinceSeq: number;
+      readonly requestId?: string;
+      readonly inputId?: string;
+      readonly stop?: {
+        readonly pendingAbortIds: readonly string[];
+        readonly abortedOnExit: boolean;
+      };
+      readonly compaction?: {
+        readonly requestId: string;
+        readonly started?: true;
+      };
+      readonly phase: RunningPhase;
+      readonly lastEventAt: number;
+    }
+) & {
+  readonly pendingPrompt?: PendingPrompt;
+};
+
+export interface SessionUsage {
+  readonly total: TokenTotals | null;
+  readonly byAgent?: readonly {
+    readonly agentPath: readonly string[];
+    readonly tokens: TokenTotals;
+  }[];
+  readonly unattributed?: TokenTotals;
+  readonly withChildren?: TokenTotals;
+}
+
+export type SteerOrQueueResult =
+  | {
+      readonly landed: "steered";
+      readonly result: ControlOutcome;
+    }
+  | {
+      readonly landed: "queued";
+      readonly result: ControlOutcome;
+    }
+  | {
+      readonly landed: "rejected";
+      readonly code: RejectionCode;
+      readonly reason: string;
+      readonly failure?: FailureClass;
+      readonly result: ControlOutcome;
+    };
+
+export type DeliverWhen = "now" | "after_turn" | "when_idle" | "interrupt";
+
+export interface DeliverMergeInput extends InputOptions {
+  readonly inputId: string;
+  readonly input: string;
+}
+
+export interface DeliverMergeResult {
+  readonly input: string;
+  readonly images?: InputOptions["images"];
+}
+
+export type DeliverOptions = InputOptions &
+  (
+    | {
+        readonly when?: Exclude<DeliverWhen, "interrupt">;
+        readonly maxWaitMs?: never;
+        readonly merge?: never;
+      }
+    | {
+        readonly when: "interrupt";
+        readonly maxWaitMs: number;
+        readonly merge?: (
+          inputs: readonly DeliverMergeInput[],
+        ) => DeliverMergeResult;
+      }
+  );
+
+export type DeliverResult =
+  | {
+      readonly landed: "prompted" | "steered" | "queued";
+      readonly inputId: string;
+      readonly result: ControlOutcome;
+      readonly mergedInputIds?: readonly string[];
+      readonly undeliveredInputIds?: readonly string[];
+    }
+  | {
+      readonly landed: "rejected";
+      readonly inputId: string;
+      readonly code: RejectionCode;
+      readonly reason: string;
+      readonly failure?: FailureClass;
+      readonly result?: ControlOutcome;
+      readonly undeliveredInputIds?: readonly string[];
+    };
+
+export interface EventsOptions {
+  readonly cursor?: Cursor;
+  readonly coalesceText?: boolean | { readonly maxHoldMs: number };
+}
+
+export type RawEventObserver = (record: RawEvent) => void;
+export type EventObserver = (event: SessionEvent) => void;
+export type Unsubscribe = () => void;
+
+export interface SessionFork {
+  readonly through?: string;
+}
+
+export interface SessionOptions {
+  readonly resumeCwdPageTimeoutMs?: number;
+  readonly modelRequests?: "latest";
+  readonly retainedBytes?: number;
+  readonly retainedRecords?: number;
+  readonly ephemeral?: boolean;
+  readonly goals?: boolean;
+  readonly endTurnProcessesOnAbort?: boolean;
+  readonly cwd: string;
+  readonly additionalDirectories?: readonly string[];
+  readonly model?: string;
+  readonly maxTokens?: number;
+  readonly effort?: string;
+  readonly effortFallback?: "lower" | "any";
+  readonly serviceTier?: string;
+  readonly serviceTierFallback?: "default";
+  readonly outputSchema?: Readonly<Record<string, unknown>>;
+  readonly name?: string;
+  readonly resume?: string;
+  readonly fork?: SessionFork;
+  readonly env?: SessionEnvOverlay;
+  readonly userConfiguration?:
+    | "include"
+    | "exclude"
+    | { readonly exclude: readonly UserConfigurationCategory[] };
+  readonly systemPrompt?: string;
+  readonly appendSystemPrompt?: string;
+  readonly mcpServers?: readonly McpServer[];
+  readonly disallowedTools?: readonly string[];
+  readonly launchArgs?: readonly string[];
+  readonly nativeMemoryDefault?: "off";
+  readonly sessionLogUpload?: "off";
+  readonly nativePermissions?: "inherit";
+  readonly userQuestions?: "host";
+  readonly approvals?: "host" | "decline";
+}
+
+export interface AdapterSession {
+  readonly id: string;
+  readonly capabilities: SessionCapabilities;
+  prompt(input: string, options?: PromptOptions): Promise<ControlResult>;
+  steer?(input: string, options?: InputOptions): Promise<ControlResult>;
+  queue(input: string, options?: InputOptions): Promise<ControlResult>;
+  withdraw?(inputId: string): Promise<ControlResult>;
+  stopTask?(taskId: string): Promise<ControlResult>;
+  configure?(configuration: SessionConfiguration): Promise<ControlResult>;
+  abort(): Promise<ControlResult>;
+  rawEvents(observer: RawEventObserver, cursor?: Cursor): Unsubscribe;
+  records(): readonly RawEvent[];
+  graph(): SessionGraph;
+  nativeSessionFile?(): Promise<string | null>;
+  contextBreakdown?(): Promise<ContextBreakdown | null>;
+  dispose(): Promise<void>;
+}
+
+export interface LocalSession extends AdapterSession {
+  readonly placement: SessionPlacement | null;
+  prompt(input: string, options?: PromptOptions): Promise<ControlOutcome>;
+  steer?(input: string, options?: InputOptions): Promise<ControlOutcome>;
+  queue(input: string, options?: InputOptions): Promise<ControlOutcome>;
+  withdraw?(inputId: string): Promise<ControlOutcome>;
+  stopTask?(taskId: string): Promise<ControlOutcome>;
+  configure?(configuration: SessionConfiguration): Promise<ControlOutcome>;
+  abort(): Promise<ControlOutcome>;
+  events(observer: EventObserver, options?: EventsOptions): Unsubscribe;
+  model(): QueryResult<string | null>;
+  effort(): QueryResult<string | null>;
+  serviceTier(): QueryResult<string | null>;
+  usage(): QueryResult<SessionUsage>;
+  contextUsage(): QueryResult<ContextUsage | null>;
+  status(): QueryResult<AgentStatus>;
+  steerOrQueue(
+    input: string,
+    options?: InputOptions,
+  ): Promise<SteerOrQueueResult>;
+  deliver(input: string, options?: DeliverOptions): Promise<DeliverResult>;
+}
+
+export interface InventoryScope {
+  readonly kind: "workspace";
+  readonly cwd: string;
+}
+
+export interface InventoryOptions {
+  readonly env?: SessionEnvOverlay | undefined;
+  readonly cwd?: string;
+  readonly timeoutMs?: number;
+}
+
+export interface SkillEntry {
+  readonly name: string;
+  readonly description?: string;
+  readonly path?: string;
+  readonly source?: string;
+  readonly scope?: "builtin" | "user" | "project" | "managed" | "other";
+  readonly plugin?: string;
+  readonly enabled?: boolean;
+  readonly disableModelInvocation?: boolean;
+  readonly userInvocable?: boolean;
+}
+
+export interface McpServerEntry {
+  readonly id: string;
+  readonly name: string;
+  readonly status?: string;
+  readonly authStatus?: string;
+  readonly enabled?: boolean;
+  readonly source?: string;
+  readonly toolCount?: number;
+  readonly error?: string;
+}
+
+export interface ToolEntry {
+  readonly name: string;
+  readonly description?: string;
+  readonly mcpServerId?: string;
+  readonly source?: string;
+  readonly enabled?: boolean;
+  readonly active?: boolean;
+  readonly loaded?: boolean;
+  readonly inputSchema?: Readonly<Record<string, unknown>>;
+}
+
+export type InventoryResult<T> =
+  | {
+      readonly kind: "ok";
+      readonly scope: InventoryScope;
+      readonly observedAt: string;
+      readonly view: "discovered" | "context" | "registered" | "mcp-only";
+      readonly items: readonly T[];
+      readonly partial: boolean;
+    }
+  | {
+      readonly kind: "unsupported";
+      readonly code:
+        | "native_query_unavailable"
+        | "transport_unavailable"
+        | "scope_unavailable"
+        | "installation_unsupported"
+        | "version_unsupported";
+      readonly reason: string;
+      readonly installedVersion?: string;
+      readonly requiredVersion?: string;
+    }
+  | {
+      readonly kind: "unavailable";
+      readonly code: "timeout" | "query_failed" | "not_authenticated";
+      readonly reason: string;
+    };
+
+export type InventoryReader<T> = (
+  installation: AvailableInstallation,
+  options?: InventoryOptions,
+) => Promise<InventoryResult<T>>;
+
+export interface RuntimeInventories {
+  readonly skills: InventoryReader<SkillEntry>;
+  readonly commands: InventoryReader<CommandEntry>;
+  readonly mcpServers: InventoryReader<McpServerEntry>;
+  readonly tools: InventoryReader<ToolEntry>;
+}
+
+export type ManualCompaction =
+  | {
+      readonly kind: "supported";
+      readonly activeTurn: "reject" | "queue";
+    }
+  | {
+      readonly kind: "unsupported";
+      readonly reason: string;
+    };
+
+export interface CompactionEvents {
+  readonly started: boolean;
+  readonly ended: boolean;
+}
+
+export interface ContextUsageCapability {
+  readonly tokens: boolean;
+  readonly contextWindow: boolean;
+}
+
+export interface SessionCapabilityDeclaration {
+  readonly sideQuestion?: boolean;
+  readonly steer?: boolean;
+  readonly images?: boolean;
+  readonly refusedSessionOptions?: RefusedSessionOptions;
+  readonly manualCompaction?: ManualCompaction;
+  readonly compactionEvents?: CompactionEvents;
+  readonly contextUsage?: ContextUsageCapability;
+  readonly mcpTransports?: readonly McpTransport[];
+  readonly mcpStartup?: {
+    readonly kind: "per_server";
+    readonly firstModelRequest: "may_start_pending";
+  };
+  readonly taskEventTypes?: readonly TaskType[];
+  readonly subagentResults?: {
+    readonly foreground?: "parent_tool_result";
+    readonly background?: "child_text" | "task_output";
+  };
+  readonly stopTask?: boolean;
+  readonly fileChanges?: boolean;
+  readonly nativeSessionFile?: boolean;
+}
+
+export interface RuntimeBrand {
+  readonly name: string;
+  readonly icon: string | null;
+}
+
+export type StartLocalSession = (
+  installation: AvailableInstallation,
+  options: SessionOptions,
+  context?: SessionOpenContext,
+) => Promise<LocalSession>;
+
+export interface LocalRuntime extends RuntimeInventories {
+  readonly execution: "process" | "in_process" | null;
+  readonly placement: PlacementRequest;
+  withPlacement(placement: PlacementRequest): LocalRuntime;
+  readonly id: string;
+  readonly brand: RuntimeBrand;
+  readonly session: StartLocalSession;
+  readonly refusedSessionOptions?: RefusedSessionOptions;
+  readonly manualCompaction?: ManualCompaction;
+  readonly sessionCapabilities?: (
+    installation: AvailableInstallation,
+  ) => SessionCapabilityDeclaration;
+  readonly installation?: (
+    options?: InstallationProbeOptions,
+  ) => Promise<InstallationSnapshot>;
+  readonly accountUsage?: AccountUsageReader;
+  readonly listModels?: (
+    installation: AvailableInstallation,
+  ) => Promise<ListModelsResult>;
+}
+
+/** Narrow structural subset of a session needed by `runScheduledPrompt`. */
+export interface ScheduledPromptSession {
+  readonly id: string;
+  prompt(input: string): Promise<
+    | { readonly kind: "accepted" }
+    | {
+        readonly kind: "rejected";
+        readonly code: string;
+        readonly reason: string;
+      }
+  >;
+  abort(): Promise<unknown>;
+  dispose(): Promise<unknown>;
+  events(observer: (event: SessionEvent) => void): () => void;
+}
+
+/** Narrow structural subset of a runtime needed by `runScheduledPrompt`. */
+export interface ScheduledPromptRuntime {
+  readonly installation?: (
+    options?: InstallationProbeOptions,
+  ) => Promise<InstallationSnapshot>;
+  readonly session: (
+    installation: AvailableInstallation,
+    options: SessionOptions,
+  ) => Promise<ScheduledPromptSession>;
+}
+
+/** Narrow structural subset of a runtime needed by `RuntimeAdmin`. */
+export interface RuntimeAdminRuntime extends AccountUsageRuntime {
+  readonly id: string;
+  readonly installLines?: readonly {
+    readonly line: string;
+    readonly description: string;
+  }[];
+  readonly installPlan?: (options: { readonly line?: string }) => Promise<
+    | {
+        readonly kind: "plan";
+        readonly source: string;
+        readonly steps: readonly { readonly display: string }[];
+      }
+    | {
+        readonly kind: "unsupported";
+        readonly reason: string;
+      }
+  >;
+  readonly install?: (options: {
+    readonly line?: string;
+    readonly timeoutMs: number;
+  }) => Promise<
+    | { readonly kind: "installed" }
+    | { readonly kind: "already_installed" }
+    | { readonly kind: "failed"; readonly reason?: string }
+    | { readonly kind: "unsupported"; readonly reason: string }
+  >;
+  readonly checkUpdate?: (
+    installation: AvailableInstallation | VersionUnsupportedInstallation,
+  ) => Promise<
+    | {
+        readonly kind: "ok";
+        readonly installed: string;
+        readonly latest: string;
+        readonly updateAvailable: boolean;
+      }
+    | { readonly kind: "unavailable"; readonly reason: string }
+  >;
+  readonly upgrade?: (
+    installation: AvailableInstallation | VersionUnsupportedInstallation,
+    options: { readonly timeoutMs: number },
+  ) => Promise<{
+    readonly kind: string;
+    readonly reason?: string;
+  }>;
+  readonly authStatus?: (
+    installation: AvailableInstallation,
+    options: { readonly timeoutMs: number; readonly env?: SessionEnvOverlay },
+  ) => Promise<
+    | {
+        readonly kind: "logged_in";
+        readonly account?: {
+          readonly email?: string;
+          readonly plan?: string;
+          readonly method?: string;
+        };
+      }
+    | { readonly kind: "logged_out" }
+    | { readonly kind: "unknown" }
+  >;
+  readonly login?: (
+    installation: AvailableInstallation,
+    interaction: ProviderLoginInteraction,
+    options: {
+      readonly openBrowser: boolean;
+      readonly timeoutMs: number;
+      readonly env?: SessionEnvOverlay;
+    },
+  ) => Promise<
+    | { readonly kind: "logged_in" }
+    | { readonly kind: "cancelled" }
+    | { readonly kind: "failed"; readonly reason: string }
+    | { readonly kind: "unsupported"; readonly reason: string }
+  >;
+  readonly logout?: (
+    installation: AvailableInstallation,
+    options: { readonly timeoutMs: number; readonly env?: SessionEnvOverlay },
+  ) => Promise<
+    | { readonly kind: "logged_out" }
+    | { readonly kind: "failed"; readonly reason: string }
+    | { readonly kind: "unsupported"; readonly reason: string }
+  >;
+  readonly providers?: (
+    installation: AvailableInstallation,
+    options: { readonly resolve: boolean; readonly timeoutMs: number },
+  ) => Promise<
+    readonly {
+      readonly providerId: string;
+      readonly configured: boolean;
+      readonly label?: string;
+    }[]
+  >;
 }

@@ -4,14 +4,16 @@
  * That route reads the two model pools or the overall plan, leaves IDE-only
  * credentials alone and never attempts to renew an expired token.
  */
+import type {
+  AccountUsageReadOptions,
+  AvailableInstallation,
+} from "./contracts";
 import {
-  type AccountUsageReadOptions,
-  type AccountUsageReader,
-  type AccountUsageSnapshot,
-  type AccountUsageWindow,
-  type AvailableInstallation,
-  utcInstantFromDate,
-} from "@botiverse/oar";
+  oarUtcInstantFromDate as utcInstantFromDate,
+  type OarAccountUsageReader as AccountUsageReader,
+  type OarAccountUsageSnapshot as AccountUsageSnapshot,
+  type OarAccountUsageWindow as AccountUsageWindow,
+} from "./oar-boundary";
 import {
   usedRatioFromCounts,
   usedRatioFromPercent,

@@ -9,18 +9,16 @@
  * so the project and the user's own `~/.cursor/mcp.json` are left alone.
  */
 import {
-  defineRuntime,
-  createCursorRuntime,
   UnsupportedOptionError,
   type AdapterSession,
   type AvailableInstallation,
+  type LocalSession as Session,
   type ResponseBody,
-  type Session,
-  type SessionOpenContext,
   type RuntimeEventBody,
+  type SessionOpenContext,
   type SessionOptions,
   type TurnOutcome,
-} from "@botiverse/oar";
+} from "./contracts";
 import {
   cursorHooksInstallable,
   cursorVersionSupportsSteer,
@@ -31,13 +29,15 @@ import {
   type CursorHookSession,
 } from "./cursor-hooks";
 import { cursorAccountUsage } from "./cursor-account-usage";
+import { cursorSkills } from "./cursor-skills";
 import {
   createSessionKernel,
+  defineRuntime,
   sealSession,
   withdrawHeld,
   type HeldInput,
   type SessionKernel,
-} from "@botiverse/oar/kernel";
+} from "./local-kernel";
 import {
   guardProcessGroup,
   stopProcessGroup,
@@ -101,12 +101,7 @@ export const cursorRuntime = defineRuntime(
         ? { steer: true }
         : {}),
     }),
-    // OAR's directory reader needs no SDK. The CLI may expose a different subset,
-    // so these discoveries carry no claim of direct invocation.
-    skills: createCursorRuntime({
-      execution: "subprocess",
-      sdkModule: "@cursor/sdk",
-    }).skills,
+    skills: cursorSkills,
     installation,
     listModels,
     // Read the signed-in plan without starting a model turn.

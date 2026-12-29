@@ -3,15 +3,16 @@
  * Only the matching login ticket can read or answer a pending challenge. */
 import { isRecord, isOneOf } from "@yuki/json";
 import { SignIn } from "./sign-in";
+import type {
+  AvailableInstallation,
+  RuntimeAdminRuntime as Runtime,
+  SessionEnvOverlay,
+} from "./contracts";
 import {
-  createOpencodeProviderAuth,
-  createPiProviderAuth,
-  createPiCliProviderAuth,
-  createQwenProviderAuth,
-  type AvailableInstallation,
-  type Runtime,
-  type SessionOptions,
-} from "@botiverse/oar";
+  openOpencodeProviderAuth,
+  openPiProviderAuth,
+  openQwenProviderAuth,
+} from "./oar-boundary";
 import { supportsIsolatedAccountUsage } from "./account-usage";
 import {
   AGENT_RUNTIMES,
@@ -140,7 +141,7 @@ export interface RuntimeAdminRunOptions {
   /** Scopes account/login/logout locks and actions to one isolated profile. */
   readonly profileId?: string;
   /** Environment overlay for an isolated account profile. */
-  readonly env?: SessionOptions["env"];
+  readonly env?: SessionEnvOverlay;
 }
 
 async function account(
@@ -301,7 +302,7 @@ async function providers(
   const { provider, method, action } = request;
   const authKind = providerAuthKind(runtime.id);
   if (authKind === "qwen" && found.via === "executable") {
-    const qwen = await createQwenProviderAuth(found);
+    const qwen = await openQwenProviderAuth(found);
     const entries = await qwen.listProviders();
     if (action === "providers") {
       return {
@@ -333,15 +334,11 @@ async function providers(
     return done("logged_in");
   }
   const opencode =
-    authKind === "opencode"
-      ? await createOpencodeProviderAuth(found)
-      : undefined;
+    authKind === "opencode" ? await openOpencodeProviderAuth(found) : undefined;
   const facade = opencode
     ? opencode
     : authKind === "pi"
-      ? found.via === "executable"
-        ? createPiCliProviderAuth(found)
-        : await createPiProviderAuth()
+      ? await openPiProviderAuth(found)
       : undefined;
   try {
     if (action === "providers") {
