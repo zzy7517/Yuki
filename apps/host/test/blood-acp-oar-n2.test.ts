@@ -1,13 +1,4 @@
-import {
-  defineRuntime,
-  UnsupportedOptionError,
-  type Runtime,
-} from "@botiverse/oar";
-import {
-  createSessionKernel,
-  sealSession,
-  type SessionKernel,
-} from "@botiverse/oar/kernel";
+import { UnsupportedOptionError, type Seat } from "@yuki/runtimes";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import {
@@ -27,6 +18,53 @@ import {
   createOarAdapter,
   redactAdapterSecrets,
 } from "../../remote/src/daemon/oar-adapter";
+import {
+  createSessionKernel,
+  sealSession,
+  type SessionKernel,
+} from "../src/sessions/session-kernel";
+
+type Runtime = Seat["runtime"];
+
+const unsupportedInventory = async (): Promise<
+  Extract<
+    Awaited<ReturnType<Runtime["skills"]>>,
+    { readonly kind: "unsupported" }
+  >
+> => ({
+  kind: "unsupported",
+  code: "transport_unavailable",
+  reason: "offline test runtime does not expose inventory",
+});
+
+function makeOfflineTestRuntime(spec: {
+  readonly id: string;
+  readonly brandName: string;
+  readonly credentials?: Runtime["credentials"];
+  readonly session: Runtime["session"];
+}): Runtime {
+  const build = (placement: Runtime["placement"]): Runtime => ({
+    id: spec.id,
+    brand: { name: spec.brandName, icon: null },
+    execution: "in_process",
+    placement,
+    withPlacement: build,
+    skills: unsupportedInventory,
+    commands: unsupportedInventory,
+    mcpServers: unsupportedInventory,
+    tools: unsupportedInventory,
+    ...(spec.credentials === undefined
+      ? {}
+      : { credentials: spec.credentials }),
+    installation: async () => ({
+      kind: "available",
+      via: "executable",
+      command: `offline-${spec.id}`,
+    }),
+    session: spec.session,
+  });
+  return build("isolated");
+}
 
 const repoRoot = resolvePath(import.meta.dirname, "../../..");
 const bloodServerBin =
@@ -990,11 +1028,9 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
 
     const observedEnv: Record<string, unknown>[] = [];
     const makeProfileRuntime = (id: string, refuseEnv: boolean): Runtime =>
-      defineRuntime({
+      makeOfflineTestRuntime({
         id,
-        brand: { name: `Offline ${id}`, icon: null },
-        execution: "in-process",
-        placement: "isolated",
+        brandName: `Offline ${id}`,
         credentials: {
           scope: "single_account",
           management: "native",
@@ -1003,18 +1039,20 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
           env: [],
           stores: [],
         },
-        installation: async () => ({
-          kind: "available",
-          via: "executable",
-          command: `offline-${id}`,
-        }),
         session: async (_inst, options, context) => {
           if (refuseEnv && options.env !== undefined) {
             throw new UnsupportedOptionError("env", "runtime refuses env");
           }
           observedEnv.push(options.env ?? {});
           const k = createSessionKernel();
-          k.opened(context ?? { requested: "auto", placement: "isolated" });
+          const openReq = k.request("toRuntime", {
+            kind: "open",
+            placement: context?.requested ?? "auto",
+          });
+          k.respond(openReq.id, {
+            kind: "opened",
+            placement: context?.placement ?? "isolated",
+          });
           return sealSession({
             id: k.sessionId,
             capabilities: {
@@ -1022,29 +1060,41 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
               attribution: "none",
               images: false,
             },
-            prompt: async (input) =>
-              k.control({ kind: "prompt", input }, () => {
-                k.frame({
-                  type: "mock",
-                  native: {},
-                  events: [
-                    { kind: "turn_ended", outcome: { kind: "completed" } },
-                  ],
-                });
-                return { kind: "accepted" };
-              }),
-            queue: async (input) =>
-              k.control({ kind: "queue", input }, () => ({
-                kind: "rejected",
-                code: "unsupported",
-                reason: "unused",
-              })),
-            abort: async () =>
-              k.control({ kind: "abort" }, () => ({ kind: "accepted" })),
-            dispose: async () => {
-              await k.dispose(async (req) => {
-                k.respond(req.id, { kind: "accepted" });
+            prompt: async (input) => {
+              const req = k.request("toRuntime", { kind: "prompt", input });
+              k.frame({
+                type: "mock",
+                native: {},
+                events: [
+                  { kind: "turn_ended", outcome: { kind: "completed" } },
+                ],
               });
+              return {
+                request: req,
+                response: k.respond(req.id, { kind: "accepted" }),
+              };
+            },
+            queue: async (input) => {
+              const req = k.request("toRuntime", { kind: "queue", input });
+              return {
+                request: req,
+                response: k.respond(req.id, {
+                  kind: "rejected",
+                  code: "unsupported",
+                  reason: "unused",
+                }),
+              };
+            },
+            abort: async () => {
+              const req = k.request("toRuntime", { kind: "abort" });
+              return {
+                request: req,
+                response: k.respond(req.id, { kind: "accepted" }),
+              };
+            },
+            dispose: async () => {
+              const req = k.request("toRuntime", { kind: "dispose" });
+              k.respond(req.id, { kind: "accepted" });
             },
             rawEvents: (obs, cur) => k.rawEvents(obs, cur),
             records: () => k.records(),
@@ -1145,19 +1195,19 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
     let promptCalls = 0;
     const kernels: SessionKernel[] = [];
     const releaseDispose = Promise.withResolvers<void>();
-    const flakyRt = defineRuntime({
+    const flakyRt = makeOfflineTestRuntime({
       id: "flaky-oar",
-      brand: { name: "Flaky OAR", icon: null },
-      execution: "in-process",
-      placement: "isolated",
-      installation: async () => ({
-        kind: "available",
-        via: "executable",
-        command: "flaky-oar",
-      }),
+      brandName: "Flaky OAR",
       session: async (_inst, _options, context) => {
         const k = createSessionKernel();
-        k.opened(context ?? { requested: "auto", placement: "isolated" });
+        const openReq = k.request("toRuntime", {
+          kind: "open",
+          placement: context?.requested ?? "auto",
+        });
+        k.respond(openReq.id, {
+          kind: "opened",
+          placement: context?.placement ?? "isolated",
+        });
         kernels.push(k);
         return sealSession({
           id: k.sessionId,
@@ -1173,39 +1223,50 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
                 "upstream failed with Bearer tok~secret123 and https://u:pass99@host/x",
               );
             }
-            return k.control({ kind: "prompt", input }, () => {
-              k.request("toApp", {
-                kind: "native",
-                type: "approval",
-                native: { header: "Authorization: Bearer app_req_secret_77" },
-              });
-              k.frame({
-                type: "mock",
-                native: {},
-                events: [
-                  { kind: "text_delta", text: `ok:${input}` },
-                  { kind: "turn_ended", outcome: { kind: "completed" } },
-                ],
-              });
-              return { kind: "accepted" };
+            const req = k.request("toRuntime", { kind: "prompt", input });
+            k.request("toApp", {
+              kind: "native",
+              type: "approval",
+              native: { header: "Authorization: Bearer app_req_secret_77" },
             });
+            k.frame({
+              type: "mock",
+              native: {},
+              events: [
+                { kind: "text_delta", text: `ok:${input}` },
+                { kind: "turn_ended", outcome: { kind: "completed" } },
+              ],
+            });
+            return {
+              request: req,
+              response: k.respond(req.id, { kind: "accepted" }),
+            };
           },
-          queue: async (input) =>
-            k.control({ kind: "queue", input }, () => ({
-              kind: "rejected",
-              code: "unsupported",
-              reason: "unused",
-            })),
-          abort: async () =>
-            k.control({ kind: "abort" }, () => ({ kind: "accepted" })),
+          queue: async (input) => {
+            const req = k.request("toRuntime", { kind: "queue", input });
+            return {
+              request: req,
+              response: k.respond(req.id, {
+                kind: "rejected",
+                code: "unsupported",
+                reason: "unused",
+              }),
+            };
+          },
+          abort: async () => {
+            const req = k.request("toRuntime", { kind: "abort" });
+            return {
+              request: req,
+              response: k.respond(req.id, { kind: "accepted" }),
+            };
+          },
           dispose: async () => {
             disposedCount++;
+            const req = k.request("toRuntime", { kind: "dispose" });
             if (k === kernels[0]) {
               await releaseDispose.promise;
             }
-            await k.dispose(async (req) => {
-              k.respond(req.id, { kind: "accepted" });
-            });
+            k.respond(req.id, { kind: "accepted" });
           },
           rawEvents: (obs, cur) => k.rawEvents(obs, cur),
           records: () => k.records(),
@@ -1264,7 +1325,7 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
       expect(asString(appReq?.rawPayload)).toContain("[REDACTED]");
 
       // Mark first session spontaneously exited (dead === true), then re-open same hostId cleanly.
-      kernels[0]?.processExited(0, "done");
+      kernels[0]?.respond("", { kind: "exited", code: 0, reason: "done" });
       const oldDispose = adapter1.handleRequest("driver.dispose", {
         sessionId: "host-flaky",
       });
@@ -1288,21 +1349,21 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
     const openEntered = Promise.withResolvers<void>();
     const openRelease = Promise.withResolvers<void>();
     let lateDisposed = false;
-    const slowOpenRt = defineRuntime({
+    const slowOpenRt = makeOfflineTestRuntime({
       id: "slow-open",
-      brand: { name: "Slow Open", icon: null },
-      execution: "in-process",
-      placement: "isolated",
-      installation: async () => ({
-        kind: "available",
-        via: "executable",
-        command: "slow-open",
-      }),
+      brandName: "Slow Open",
       session: async (_inst, _options, context) => {
         openEntered.resolve();
         await openRelease.promise;
         const k = createSessionKernel();
-        k.opened(context ?? { requested: "auto", placement: "isolated" });
+        const openReq = k.request("toRuntime", {
+          kind: "open",
+          placement: context?.requested ?? "auto",
+        });
+        k.respond(openReq.id, {
+          kind: "opened",
+          placement: context?.placement ?? "isolated",
+        });
         return sealSession({
           id: k.sessionId,
           capabilities: {
@@ -1310,21 +1371,35 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
             attribution: "none",
             images: false,
           },
-          prompt: async (input) =>
-            k.control({ kind: "prompt", input }, () => ({ kind: "accepted" })),
-          queue: async (input) =>
-            k.control({ kind: "queue", input }, () => ({
-              kind: "rejected",
-              code: "unsupported",
-              reason: "unused",
-            })),
-          abort: async () =>
-            k.control({ kind: "abort" }, () => ({ kind: "accepted" })),
+          prompt: async (input) => {
+            const req = k.request("toRuntime", { kind: "prompt", input });
+            return {
+              request: req,
+              response: k.respond(req.id, { kind: "accepted" }),
+            };
+          },
+          queue: async (input) => {
+            const req = k.request("toRuntime", { kind: "queue", input });
+            return {
+              request: req,
+              response: k.respond(req.id, {
+                kind: "rejected",
+                code: "unsupported",
+                reason: "unused",
+              }),
+            };
+          },
+          abort: async () => {
+            const req = k.request("toRuntime", { kind: "abort" });
+            return {
+              request: req,
+              response: k.respond(req.id, { kind: "accepted" }),
+            };
+          },
           dispose: async () => {
             lateDisposed = true;
-            await k.dispose(async (req) => {
-              k.respond(req.id, { kind: "accepted" });
-            });
+            const req = k.request("toRuntime", { kind: "dispose" });
+            k.respond(req.id, { kind: "accepted" });
           },
           rawEvents: (obs, cur) => k.rawEvents(obs, cur),
           records: () => k.records(),

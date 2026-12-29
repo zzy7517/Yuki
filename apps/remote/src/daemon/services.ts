@@ -48,12 +48,6 @@ import { homedir } from "node:os";
 import { availableInstallation, directory } from "./rpc";
 import type { WorktreeDeps } from "./worktree-rpc";
 import {
-  type AvailableInstallation,
-  type InstallationSnapshot,
-  type ListModelsResult,
-  type Runtime,
-} from "@botiverse/oar";
-import {
   DepsTidy,
   depsRoot,
   type GitRunner,
@@ -82,7 +76,11 @@ import {
   ProfileStorageError,
   RuntimeAdmin,
   type AccountRead,
+  type AvailableInstallation,
+  type InstallationSnapshot,
+  type ListModelsResult,
   type Registry,
+  type Seat,
 } from "@yuki/runtimes";
 import {
   detectRustAcceleration,
@@ -104,6 +102,8 @@ import {
   type RemoteProfileRef,
   type ReplyOf,
 } from "@yuki/remote-protocol";
+
+type Runtime = Seat["runtime"];
 
 /** How long a git the host asks of has, and the most it may say. */
 const GIT_MS = 20_000;

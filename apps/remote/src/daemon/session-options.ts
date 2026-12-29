@@ -1,13 +1,13 @@
-import type { Session, SessionOptions } from "@botiverse/oar";
-
 import { isRecord } from "@yuki/json";
 import { bridgeLocalMcpServers, relayLocalTools } from "@yuki/mcp-bridge";
 import {
   isLeaderLaunch,
   leaderOptions,
   UnsupportedOptionError,
+  type SessionOptions,
 } from "@yuki/runtimes";
 import { isBundledBuild, selfPath } from "../self";
+import type { DaemonSession } from "./daemon-state";
 import { badRequest } from "./errors";
 import { hostMcpServers } from "./mcp-bridges";
 import { machineOptions, selectMcpServers } from "./permissions";
@@ -120,7 +120,7 @@ async function prepareMcp(
 }
 
 export interface Opened {
-  session: Session;
+  session: DaemonSession;
   rust: PreparedEnvironment["rust"];
 }
 

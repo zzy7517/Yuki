@@ -13,7 +13,6 @@
     "test": "vitest --run"
   },
   "dependencies": {
-    "@botiverse/oar": "0.159.1",
     "@lydell/node-pty": "1.2.0-beta.19",
     "@mastra/core": "1.91.0",
     "@mastra/libsql": "1.35.1",

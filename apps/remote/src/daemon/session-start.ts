@@ -1,4 +1,3 @@
-import type { Session } from "@botiverse/oar";
 import {
   ErrorCode,
   type SessionAlreadyExistsData,
@@ -6,7 +5,7 @@ import {
 } from "@yuki/remote-protocol";
 import { isLeaderLaunch, YUKI_MCP_BRIDGE_NAME } from "@yuki/runtimes";
 import type { DaemonRuntime } from "./daemon-lifecycle";
-import type { Client, DaemonState } from "./daemon-state";
+import type { Client, DaemonSession, DaemonState } from "./daemon-state";
 import { Refused, remoteError } from "./errors";
 import { text } from "./rpc";
 import { prepareSession, type SessionPlan } from "./session-options";
@@ -37,7 +36,7 @@ async function open(
   } = params;
   const bridgeIds = bridges.register(hostId, client, mcp);
   const began = Date.now();
-  let session: Session | undefined = undefined;
+  let session: DaemonSession | undefined = undefined;
   try {
     requireRunning(state);
     const launched = await plan.open();

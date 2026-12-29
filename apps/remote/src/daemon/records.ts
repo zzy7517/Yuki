@@ -18,8 +18,12 @@ import {
   unlinkSync,
 } from "node:fs";
 import { join } from "node:path";
-import type { RawEvent } from "@botiverse/oar";
+import type { Seat } from "@yuki/runtimes";
 import { MAX_FRAME } from "@yuki/remote-protocol";
+
+type RawEvent = ReturnType<
+  Awaited<ReturnType<Seat["runtime"]["session"]>>["records"]
+>[number];
 
 /**
  * The most a record may take, as JSON, to go over the connection in one frame (`MAX_FRAME`), less

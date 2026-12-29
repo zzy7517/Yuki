@@ -1,6 +1,9 @@
-import type { RawEvent } from "@botiverse/oar";
 import { errorMessage } from "@yuki/remote-protocol";
-import type { DaemonState, Entry } from "./daemon-state";
+import type {
+  DaemonRawEvent as RawEvent,
+  DaemonState,
+  Entry,
+} from "./daemon-state";
 import type { DaemonInstance } from "./daemon-settings";
 import type { McpBridges } from "./mcp-bridges";
 import type { Delivery } from "./session-delivery";

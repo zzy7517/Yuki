@@ -1,4 +1,4 @@
-import type { McpServer } from "@botiverse/oar";
+import type { McpServer } from "@yuki/runtimes";
 import { jsonRpcIdsOf } from "@yuki/mcp-bridge/jsonrpc";
 import { ErrorCode, type Attached } from "@yuki/remote-protocol";
 import { selfPath, type Paths } from "../self";

@@ -1,4 +1,3 @@
-import type { AvailableInstallation } from "@botiverse/oar";
 import { isRecord, isStringArray } from "@yuki/json";
 import { isAbsolute } from "node:path";
 import type {
@@ -7,7 +6,7 @@ import type {
   RemoteProfileRef,
   ReplyOf,
 } from "@yuki/remote-protocol";
-import { isValidProfileId } from "@yuki/runtimes";
+import { isValidProfileId, type AvailableInstallation } from "@yuki/runtimes";
 import type { Client } from "./daemon-state";
 import { badRequest } from "./errors";
 
