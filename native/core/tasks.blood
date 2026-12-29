@@ -14,13 +14,23 @@ priv const TASK_CANCELLED: u32 = 7
 // TaskRunStatus codes: 0=queued, 1=starting, 2=running, 3=completed, 4=failed, 5=interrupted.
 priv const RUN_STARTING: u32 = 1
 priv const RUN_RUNNING: u32 = 2
+priv const RUN_COMPLETED: u32 = 3
+priv const RUN_FAILED: u32 = 4
+priv const RUN_INTERRUPTED: u32 = 5
 
 // TaskRunRole codes: 0=executor, 1=reviewer, 2=bug_review.
 priv const ROLE_EXECUTOR: u32 = 0
+priv const ROLE_BUG_REVIEW: u32 = 2
 
 // DependencyGateState codes: 0=resolved, 1=waiting, 2=broken.
+priv const GATE_RESOLVED: u32 = 0
 priv const GATE_WAITING: u32 = 1
 priv const GATE_BROKEN: u32 = 2
+
+// DependencyEdgeState codes: 0=resolved, 1=waiting, 2=cancelled.
+priv const EDGE_RESOLVED: u32 = 0
+priv const EDGE_WAITING: u32 = 1
+priv const EDGE_CANCELLED: u32 = 2
 
 // MachineStanding codes: 0=online, 1=trying, 2=down.
 priv const STANDING_ONLINE: u32 = 0
@@ -30,6 +40,28 @@ priv const STANDING_DOWN: u32 = 2
 // WorkspaceFactsState codes: 0=none, 1=present, 2=missing, 3=unreadable.
 priv const FACTS_PRESENT: u32 = 1
 priv const FACTS_MISSING: u32 = 2
+priv const FACTS_UNREADABLE: u32 = 3
+
+// RunSettlement stopped codes: 0=none, 1=closing, 2=failed, 3=interrupt.
+priv const STOP_NONE: u32 = 0
+priv const STOP_CLOSING: u32 = 1
+priv const STOP_FAILED: u32 = 2
+priv const STOP_INTERRUPT: u32 = 3
+
+// RunSettlement errorSource codes.
+priv const ERR_NONE: u32 = 0
+priv const ERR_ENDED: u32 = 1
+priv const ERR_REVIEW_VERIFY: u32 = 2
+priv const ERR_HOST_RESTART: u32 = 3
+priv const ERR_STOP_FAILED: u32 = 4
+priv const ERR_STOP_INTERRUPT: u32 = 5
+priv const ERR_STOPPED_OUTSIDE: u32 = 6
+
+// TaskGraph sentinel & special derivation codes.
+priv const INVALID_U32: u32 = 4294967295
+priv const NO_PARENT: u32 = 4294967295
+priv const DERIVE_ALL_CANCELLED: u32 = 8
+priv const DERIVE_NONE: u32 = 9
 
 priv fn is_workable(status: u32) -> bool {
     status == TASK_TODO ||
@@ -66,7 +98,7 @@ pub fn task_queued(
     if is_executor != 0 && derives_status != 0 { return 5 }
     if waits_for_deps != 0 && dep_gate == GATE_BROKEN { return 4 }
     if lane_busy != 0 || review_guarded != 0 || cleanup_taking != 0 { return 1 }
-    if waits_for_deps != 0 && dep_gate == GATE_WAITING { return 2 }
+    if waits_for_deps != 0 && dep_gate != GATE_RESOLVED { return 2 }
     if machine_known == 0 || (is_remote != 0 && standing != STANDING_ONLINE) { return 3 }
     0
 }
@@ -100,6 +132,7 @@ pub fn task_pending(
     if !is_workable(task_status) { return 10 }
     if waiting_question != 0 { return 4 }
     if blocked_by_dep != 0 { return 5 }
+    if has_continuation == 0 && dep_gate > GATE_BROKEN { return 5 }
     if has_continuation == 0 && task_status == TASK_BLOCKED && dep_gate == GATE_BROKEN {
         return 6
     }
@@ -206,6 +239,7 @@ pub fn workspace_verdict(
     if is_leftover != 0 { return 7 }
     if finished_on == 0 && has_merged == 0 && has_idle == 0 { return 8 }
     if has_task == 0 { return 9 }
+    if task_status > TASK_CANCELLED { return 6 }
 
     let finished_for_us = is_finished(task_status) && !(has_children != 0 && archived == 0)
     let rule: u32 = 99
@@ -230,6 +264,779 @@ pub fn workspace_verdict(
     if clean == 0 { return 10 + rule }
     if keep_ignored != 0 && ignored_at_risk != 0 { return 13 + rule }
     rule
+}
+
+// Resolve interleaved stop, host-closing, and review-verification outcomes
+// against natural turn completion (`TaskRunner.#end`).
+// Writes 6 flat u32 fields into `out` when returning 1 (finish):
+//   out[0] = status (3=completed, 4=failed, 5=interrupted)
+//   out[1] = error_source (0..6)
+//   out[2] = warn_stopped_outside (0|1)
+//   out[3] = clear_inputs (0|1)
+//   out[4] = clear_inputs_as_interrupt (0|1)
+//   out[5] = check_resumed_continuation (0|1)
+// Returns: 0=detach_leave_running, 1=finish, 4294967295=invalid input/output.
+@export("yuki_task_settlement")
+pub fn task_settlement(
+    remote: u32,
+    opened: u32,
+    closing: u32,
+    stopped: u32,
+    ended_status: u32,
+    has_ended_error: u32,
+    has_review_verify_error: u32,
+    reported: u32,
+    asked: u32,
+    input_started: u32,
+    resumed_gone: u32,
+    role: u32,
+    is_executor_lane: u32,
+    run_status: u32,
+    mut out: [u32],
+) -> u32 {
+    if out.len() < 6 { return INVALID_U32 }
+    if stopped > STOP_INTERRUPT ||
+        ended_status < RUN_COMPLETED ||
+        ended_status > RUN_INTERRUPTED ||
+        role > ROLE_BUG_REVIEW ||
+        run_status > RUN_INTERRUPTED
+    {
+        return INVALID_U32
+    }
+
+    if remote != 0 &&
+        opened != 0 &&
+        ended_status == RUN_INTERRUPTED &&
+        stopped == STOP_NONE &&
+        closing != 0
+    {
+        return 0
+    }
+
+    let status = ended_status
+    let error_source: u32 = if has_ended_error != 0 { ERR_ENDED } else { ERR_NONE }
+
+    if has_review_verify_error != 0 {
+        status = RUN_FAILED
+        error_source = ERR_REVIEW_VERIFY
+    }
+
+    if stopped == STOP_CLOSING {
+        status = RUN_FAILED
+        error_source = ERR_HOST_RESTART
+    } else if stopped == STOP_FAILED && status != RUN_COMPLETED {
+        status = RUN_FAILED
+        error_source = ERR_STOP_FAILED
+    } else if stopped == STOP_INTERRUPT && status != RUN_COMPLETED {
+        status = RUN_INTERRUPTED
+        error_source = ERR_STOP_INTERRUPT
+    }
+
+    let warn_outside = status == RUN_INTERRUPTED && error_source == ERR_NONE
+    if warn_outside {
+        error_source = ERR_STOPPED_OUTSIDE
+    }
+
+    let clear_inputs = role != ROLE_BUG_REVIEW &&
+        stopped != STOP_CLOSING &&
+        (stopped != STOP_NONE || input_started == 0)
+
+    let clear_as_interrupt = stopped == STOP_INTERRUPT
+
+    let check_cont = resumed_gone != 0 &&
+        stopped == STOP_NONE &&
+        closing == 0 &&
+        reported == 0 &&
+        asked == 0 &&
+        role == ROLE_EXECUTOR &&
+        is_executor_lane != 0 &&
+        run_status == RUN_RUNNING
+
+    out[0] = status
+    out[1] = error_source
+    out[2] = if warn_outside { 1 } else { 0 }
+    out[3] = if clear_inputs { 1 } else { 0 }
+    out[4] = if clear_as_interrupt { 1 } else { 0 }
+    out[5] = if check_cont { 1 } else { 0 }
+    1
+}
+
+// Unified manual workspace removal decision for both claimed task worktrees and leftovers.
+// Fail-closed: offline, re-occupied leftover, unknown identity, running, missing, or unknown/unreadable
+// facts_state never remove (except unreadable leftover when caller explicitly sets discard_changes=1).
+// Returns:
+//   0 = remove (machine.take)
+//   1 = remove_dead (machine.removeDead for unreadable leftover with discard_changes)
+//   2 = keep(machine-offline)
+//   3 = keep(run-going)
+//   4 = keep(missing)
+//   5 = keep(unreadable)
+//   6 = keep(uncommitted)
+//   7 = keep(ignored-files)
+//   8 = forget_and_remove (leftover whose facts.state == missing)
+//   9 = forget_reclaimed (leftover re-occupied by a live task)
+@export("yuki_workspace_manual_verdict")
+pub fn workspace_manual_verdict(
+    is_leftover: u32,
+    claimed_now: u32,
+    machine_online: u32,
+    identity_known: u32,
+    running: u32,
+    facts_state: u32,
+    clean: u32,
+    keep_ignored: u32,
+    ignored_at_risk: u32,
+    discard_changes: u32,
+    discard_ignored: u32,
+) -> u32 {
+    if machine_online == 0 { return 2 }
+    if is_leftover != 0 && claimed_now != 0 { return 9 }
+    if is_leftover == 0 && identity_known == 0 { return 4 }
+    if is_leftover == 0 && running != 0 { return 3 }
+    if facts_state == FACTS_MISSING {
+        return if is_leftover != 0 { 8 } else { 4 }
+    }
+    if facts_state != FACTS_PRESENT {
+        if is_leftover != 0 && facts_state == FACTS_UNREADABLE && discard_changes != 0 {
+            return 1
+        }
+        return 5
+    }
+    if discard_changes == 0 && clean == 0 { return 6 }
+    if keep_ignored != 0 && discard_ignored == 0 && ignored_at_risk != 0 { return 7 }
+    0
+}
+
+// Single source of truth for dependency edge state.
+priv fn edge_state_raw(target_status: u32, require_done: u32) -> u32 {
+    if target_status > TASK_CANCELLED { return INVALID_U32 }
+    if target_status == TASK_CANCELLED { return EDGE_CANCELLED }
+    if target_status == TASK_DONE { return EDGE_RESOLVED }
+    if target_status == TASK_IN_REVIEW && require_done == 0 { return EDGE_RESOLVED }
+    EDGE_WAITING
+}
+
+@export("yuki_task_graph_edge_state")
+pub fn task_graph_edge_state(target_status: u32, require_done: u32) -> u32 {
+    edge_state_raw(target_status, require_done)
+}
+
+// Single source of truth for parent status derivation from children's statuses.
+// Returns: 0..7 = BoardTaskStatus (reason="subtasks"), 8 = blocked (reason="all_cancelled"),
+//          9 = none (no children or all live children are `later`), 4294967295 = invalid status.
+priv fn derive_from_slice(statuses: [u32]) -> u32 {
+    let n = statuses.len()
+    if n == 0 { return DERIVE_NONE }
+    let live_count: u64 = 0
+    let all_done = true
+    let all_rev = true
+    let all_later = true
+    let has_in_progress = false
+    let has_blocked = false
+    let has_rev = false
+    let has_todo = false
+    for i in 0..n {
+        let s = statuses[i]
+        if s > TASK_CANCELLED { return INVALID_U32 }
+        if s == TASK_CANCELLED { continue }
+        live_count += 1
+        if s != TASK_DONE { all_done = false }
+        let rev = s == TASK_IN_REVIEW || s == TASK_DONE
+        if !rev { all_rev = false }
+        if rev { has_rev = true }
+        if s != TASK_LATER { all_later = false }
+        if s == TASK_IN_PROGRESS { has_in_progress = true }
+        if s == TASK_BLOCKED { has_blocked = true }
+        if s == TASK_TODO { has_todo = true }
+    }
+    if live_count == 0 { return DERIVE_ALL_CANCELLED }
+    if all_later { return DERIVE_NONE }
+    if all_done { return TASK_DONE }
+    if all_rev { return TASK_IN_REVIEW }
+    if has_in_progress { return TASK_IN_PROGRESS }
+    if has_blocked { return TASK_BLOCKED }
+    if has_rev { return TASK_IN_PROGRESS }
+    if has_todo { return TASK_TODO }
+    TASK_BACKLOG
+}
+
+@export("yuki_task_graph_derive")
+pub fn task_graph_derive(child_statuses: [u32]) -> u32 {
+    derive_from_slice(child_statuses)
+}
+
+// Deduplicate own + inherited dependency edges (preserving first-seen order and OR-ing
+// require_done per V-51), evaluate each edge's state, and compute aggregate gate state.
+// Input `edges`: 4 u32 per edge [target_idx, target_status, require_done, inherited].
+// Output `out_edges`: 3 u32 per unique edge [orig_idx, merged_require_done, edge_state].
+// Output `out_meta`: [unique_count, gate_state(0=resolved, 1=waiting, 2=broken)].
+// Returns unique_count, or 4294967295 on invalid input/undersized output.
+@export("yuki_task_graph_gate")
+pub fn task_graph_gate(
+    edges: [u32],
+    mut out_edges: [u32],
+    mut out_meta: [u32],
+) -> u32 {
+    if edges.len() % 4 != 0 || out_meta.len() < 2 { return INVALID_U32 }
+    let n = edges.len() / 4
+    if out_edges.len() < n * 3 { return INVALID_U32 }
+    if n == 0 {
+        out_meta[0] = 0
+        out_meta[1] = GATE_RESOLVED
+        return 0
+    }
+    if n == 1 {
+        let status = edges[1]
+        let req: u32 = if edges[2] != 0 { 1 } else { 0 }
+        let state = edge_state_raw(status, req)
+        if state == INVALID_U32 { return INVALID_U32 }
+        out_edges[0] = 0
+        out_edges[1] = req
+        out_edges[2] = state
+        out_meta[0] = 1
+        out_meta[1] = if state == EDGE_CANCELLED {
+            GATE_BROKEN
+        } else if state == EDGE_WAITING {
+            GATE_WAITING
+        } else {
+            GATE_RESOLVED
+        }
+        return 1
+    }
+
+    let uniq_target: Vec<u32> = []
+    let uniq_orig: Vec<u32> = []
+    let uniq_status: Vec<u32> = []
+    let uniq_req: Vec<u32> = []
+
+    for i in 0..n {
+        let base = i * 4
+        let target = edges[base]
+        let status = edges[base + 1]
+        let req: u32 = if edges[base + 2] != 0 { 1 } else { 0 }
+        if status > TASK_CANCELLED { return INVALID_U32 }
+
+        let found_at = uniq_target.len()
+        for j in 0..uniq_target.len() {
+            if uniq_target[j] == target {
+                found_at = j
+                break
+            }
+        }
+        if found_at < uniq_target.len() {
+            if req != 0 { uniq_req[found_at] = 1 }
+        } else {
+            uniq_target.push(target)
+            uniq_orig.push(i.to_u32())
+            uniq_status.push(status)
+            uniq_req.push(req)
+        }
+    }
+
+    let has_cancelled = false
+    let has_waiting = false
+    let ucount = uniq_target.len()
+    for j in 0..ucount {
+        let state = edge_state_raw(uniq_status[j], uniq_req[j])
+        if state == INVALID_U32 { return INVALID_U32 }
+        if state == EDGE_CANCELLED { has_cancelled = true }
+        if state == EDGE_WAITING { has_waiting = true }
+        let ob = j * 3
+        out_edges[ob] = uniq_orig[j]
+        out_edges[ob + 1] = uniq_req[j]
+        out_edges[ob + 2] = state
+    }
+
+    let gate: u32 = if has_cancelled {
+        GATE_BROKEN
+    } else if has_waiting {
+        GATE_WAITING
+    } else {
+        GATE_RESOLVED
+    }
+    out_meta[0] = ucount.to_u32()
+    out_meta[1] = gate
+    ucount.to_u32()
+}
+
+// Compute deepest-first parent-child status propagation across the entire task forest.
+// Inputs: parallel arrays of length N (parents[i] == NO_PARENT or 0..N-1).
+// Output `out_moves`: 3 u32 per changed plan parent [node_idx, new_status, reason(0=subtasks,1=all_cancelled)].
+// Returns move count, or 4294967295 on invalid input/undersized output.
+@export("yuki_task_graph_propagate")
+pub fn task_graph_propagate(
+    parents: [u32],
+    statuses: [u32],
+    runs_with_children: [u32],
+    mut out_moves: [u32],
+) -> u32 {
+    let n = parents.len()
+    if statuses.len() != n || runs_with_children.len() != n || out_moves.len() < n * 3 {
+        return INVALID_U32
+    }
+    if n == 0 { return 0 }
+
+    let child_cnt: Vec<u32> = []
+    let work_status: Vec<u32> = []
+    for i in 0..n {
+        let s = statuses[i]
+        let p = parents[i]
+        if s > TASK_CANCELLED { return INVALID_U32 }
+        if p != NO_PARENT && p.to_u64() >= n { return INVALID_U32 }
+        child_cnt.push(0)
+        work_status.push(s)
+    }
+
+    for i in 0..n {
+        let p = parents[i]
+        if p != NO_PARENT {
+            child_cnt[p.to_u64()] += 1
+        }
+    }
+
+    // Build CSR children lists preserving ascending node index order.
+    let child_off: Vec<u32> = []
+    let cursor: Vec<u32> = []
+    let total_children: u64 = 0
+    for i in 0..n {
+        child_off.push(total_children.to_u32())
+        cursor.push(total_children.to_u32())
+        total_children += child_cnt[i].to_u64()
+    }
+    let children_flat: Vec<u32> = []
+    for _ in 0..total_children { children_flat.push(0) }
+    for i in 0..n {
+        let p = parents[i]
+        if p != NO_PARENT {
+            let pu = p.to_u64()
+            let pos = cursor[pu].to_u64()
+            children_flat[pos] = i.to_u32()
+            cursor[pu] += 1
+        }
+    }
+
+    // Compute depths with cycle guard and collect plan parents (derivesStatus).
+    let depths: Vec<u32> = []
+    let plan_nodes: Vec<u32> = []
+    for i in 0..n {
+        let d: u32 = 0
+        let at = parents[i]
+        let steps: u64 = 0
+        while at != NO_PARENT && steps < n {
+            d += 1
+            at = parents[at.to_u64()]
+            steps += 1
+        }
+        depths.push(d)
+        if child_cnt[i] > 0 && runs_with_children[i] == 0 {
+            plan_nodes.push(i.to_u32())
+        }
+    }
+
+    // Sort deepest-first, tie-breaking by node index ascending.
+    plan_nodes.sort_by { a, b =>
+        let da = depths[a.to_u64()]
+        let db = depths[b.to_u64()]
+        if da != db { return db.cmp(da) }
+        a.cmp(b)
+    }
+
+    let moves: u64 = 0
+    for k in 0..plan_nodes.len() {
+        let u = plan_nodes[k].to_u64()
+        if work_status[u] == TASK_CANCELLED { continue }
+        let start = child_off[u].to_u64()
+        let cnt = child_cnt[u].to_u64()
+        let c_statuses: Vec<u32> = []
+        for c in 0..cnt {
+            c_statuses.push(work_status[children_flat[start + c].to_u64()])
+        }
+        let derived = derive_from_slice(c_statuses.slice(0, c_statuses.len()))
+        if derived == INVALID_U32 { return INVALID_U32 }
+        if derived == DERIVE_NONE { continue }
+        let new_status = if derived == DERIVE_ALL_CANCELLED { TASK_BLOCKED } else { derived }
+        let reason: u32 = if derived == DERIVE_ALL_CANCELLED { 1 } else { 0 }
+        if new_status == work_status[u] { continue }
+        work_status[u] = new_status
+        let ob = moves * 3
+        out_moves[ob] = u.to_u32()
+        out_moves[ob + 1] = new_status
+        out_moves[ob + 2] = reason
+        moves += 1
+    }
+    moves.to_u32()
+}
+
+priv fn is_ancestor_of(candidate: u32, node: u32, parents: [u32]) -> bool {
+    let n = parents.len()
+    let at = parents[node.to_u64()]
+    let steps: u64 = 0
+    while at != NO_PARENT && steps < n {
+        if at == candidate { return true }
+        if at == node { return false }
+        at = parents[at.to_u64()]
+        steps += 1
+    }
+    false
+}
+
+priv fn build_csr_children(
+    parents: [u32],
+    mut child_off: Vec<u32>,
+    mut child_cnt: Vec<u32>,
+    mut children_flat: Vec<u32>,
+) {
+    let n = parents.len()
+    child_off.clear()
+    child_cnt.clear()
+    children_flat.clear()
+    for _ in 0..n { child_cnt.push(0) }
+    for i in 0..n {
+        let p = parents[i]
+        if p != NO_PARENT { child_cnt[p.to_u64()] += 1 }
+    }
+    let cursor: Vec<u32> = []
+    let total: u64 = 0
+    for i in 0..n {
+        child_off.push(total.to_u32())
+        cursor.push(total.to_u32())
+        total += child_cnt[i].to_u64()
+    }
+    for _ in 0..total { children_flat.push(0) }
+    for i in 0..n {
+        let p = parents[i]
+        if p != NO_PARENT {
+            let pu = p.to_u64()
+            let pos = cursor[pu].to_u64()
+            children_flat[pos] = i.to_u32()
+            cursor[pu] += 1
+        }
+    }
+}
+
+// Unified cycle & tree-crossing validation for TaskGraph.checkEdge (mode=0) and
+// TaskGraph.checkParent (mode=1) over integer-indexed tasks (ordered by task.number).
+//   parents:            [u32] length N (NO_PARENT or 0..N-1)
+//   runs_with_children: [u32] length N (0|1)
+//   edges:              [u32] length 2*E [from_idx, to_idx, ...]
+//   mode:               0=checkEdge(subject waits for target), 1=checkParent(subject under target)
+//   out_cycle:          mut [u32] length >= N + 1 (receives [n0, n1, ..., n0] when code == 5)
+//   out_len:            mut [u32] length >= 1 (receives cycle length when code == 5)
+// Returns:
+//   0 = ok
+//   1 = self_reference (subject == target in checkEdge)
+//   2 = already_present (edge or parent already set)
+//   3 = ancestor_conflict (checkEdge: target is ancestor of subject)
+//   4 = descendant_conflict (checkEdge: target is descendant of subject; checkParent: self/descendant)
+//   5 = cycle (path written to out_cycle[0..out_len[0]])
+//   4294967295 = invalid input/undersized output
+@export("yuki_task_graph_check_mutation")
+pub fn task_graph_check_mutation(
+    parents: [u32],
+    runs_with_children: [u32],
+    edges: [u32],
+    mode: u32,
+    subject: u32,
+    target: u32,
+    mut out_cycle: [u32],
+    mut out_len: [u32],
+) -> u32 {
+    let n = parents.len()
+    if runs_with_children.len() != n ||
+        edges.len() % 2 != 0 ||
+        mode > 1 ||
+        out_len.len() < 1 ||
+        out_cycle.len() < n + 1 ||
+        n == 0 ||
+        subject.to_u64() >= n ||
+        target.to_u64() >= n
+    {
+        return INVALID_U32
+    }
+
+    let work_parents: Vec<u32> = []
+    for i in 0..n {
+        let p = parents[i]
+        if p != NO_PARENT && p.to_u64() >= n { return INVALID_U32 }
+        work_parents.push(p)
+    }
+
+    let num_edges = edges.len() / 2
+    for e in 0..num_edges {
+        if edges[e * 2].to_u64() >= n || edges[e * 2 + 1].to_u64() >= n {
+            return INVALID_U32
+        }
+    }
+
+    // Build CSR outgoing edges for current graph.
+    let edge_cnt: Vec<u32> = []
+    for _ in 0..n { edge_cnt.push(0) }
+    for e in 0..num_edges {
+        edge_cnt[edges[e * 2].to_u64()] += 1
+    }
+    let edge_off: Vec<u32> = []
+    let edge_cur: Vec<u32> = []
+    let total_e: u64 = 0
+    for i in 0..n {
+        edge_off.push(total_e.to_u32())
+        edge_cur.push(total_e.to_u32())
+        total_e += edge_cnt[i].to_u64()
+    }
+    let edge_to: Vec<u32> = []
+    for _ in 0..total_e { edge_to.push(0) }
+    for e in 0..num_edges {
+        let u = edges[e * 2].to_u64()
+        let pos = edge_cur[u].to_u64()
+        edge_to[pos] = edges[e * 2 + 1]
+        edge_cur[u] += 1
+    }
+
+    let child_off: Vec<u32> = []
+    let child_cnt: Vec<u32> = []
+    let children_flat: Vec<u32> = []
+
+    if mode == 0 {
+        if subject == target { return 1 }
+        let es = edge_off[subject.to_u64()].to_u64()
+        let ec = edge_cnt[subject.to_u64()].to_u64()
+        for k in 0..ec {
+            if edge_to[es + k] == target { return 2 }
+        }
+        if is_ancestor_of(target, subject, parents) { return 3 }
+        if is_ancestor_of(subject, target, parents) { return 4 }
+
+        // Rebuild CSR edges including the candidate edge (subject -> target) at the end of subject's list.
+        edge_cnt[subject.to_u64()] += 1
+        edge_off.clear()
+        edge_cur.clear()
+        let new_total: u64 = 0
+        for i in 0..n {
+            edge_off.push(new_total.to_u32())
+            edge_cur.push(new_total.to_u32())
+            new_total += edge_cnt[i].to_u64()
+        }
+        edge_to.clear()
+        for _ in 0..new_total { edge_to.push(0) }
+        for e in 0..num_edges {
+            let u = edges[e * 2].to_u64()
+            let pos = edge_cur[u].to_u64()
+            edge_to[pos] = edges[e * 2 + 1]
+            edge_cur[u] += 1
+        }
+        let extra_pos = edge_cur[subject.to_u64()].to_u64()
+        edge_to[extra_pos] = target
+        build_csr_children(parents, mut child_off, mut child_cnt, mut children_flat)
+    } else {
+        if parents[subject.to_u64()] == target { return 2 }
+        if subject == target || is_ancestor_of(subject, target, parents) { return 4 }
+
+        build_csr_children(parents, mut child_off, mut child_cnt, mut children_flat)
+
+        // V-58 crossing checks: refuse ancestor/descendant dependencies even when runsWithChildren is true.
+        let in_above: Vec<u32> = []
+        let in_below: Vec<u32> = []
+        for _ in 0..n {
+            in_above.push(0)
+            in_below.push(0)
+        }
+        let above: Vec<u32> = []
+        let at = target
+        let steps: u64 = 0
+        while at != NO_PARENT && steps < n && in_above[at.to_u64()] == 0 {
+            in_above[at.to_u64()] = 1
+            above.push(at)
+            at = parents[at.to_u64()]
+            steps += 1
+        }
+
+        // Preorder descendants of subject (including subject).
+        let below: Vec<u32> = []
+        let walk_stack: Vec<u32> = [subject]
+        while walk_stack.len() > 0 {
+            let top = walk_stack.pop() ?? 0
+            if in_below[top.to_u64()] != 0 { continue }
+            in_below[top.to_u64()] = 1
+            below.push(top)
+            let cs = child_off[top.to_u64()].to_u64()
+            let cc = child_cnt[top.to_u64()].to_u64()
+            let k = cc
+            while k > 0 {
+                k -= 1
+                walk_stack.push(children_flat[cs + k])
+            }
+        }
+
+        // Check below -> above first, then above -> below (matching TS checkParent).
+        for bi in 0..below.len() {
+            let src = below[bi]
+            let es = edge_off[src.to_u64()].to_u64()
+            let ec = edge_cnt[src.to_u64()].to_u64()
+            for k in 0..ec {
+                let dst = edge_to[es + k]
+                if in_above[dst.to_u64()] != 0 {
+                    out_cycle[0] = src
+                    out_cycle[1] = dst
+                    out_cycle[2] = src
+                    out_len[0] = 3
+                    return 5
+                }
+            }
+        }
+        for ai in 0..above.len() {
+            let src = above[ai]
+            let es = edge_off[src.to_u64()].to_u64()
+            let ec = edge_cnt[src.to_u64()].to_u64()
+            for k in 0..ec {
+                let dst = edge_to[es + k]
+                if in_below[dst.to_u64()] != 0 {
+                    out_cycle[0] = src
+                    out_cycle[1] = dst
+                    out_cycle[2] = src
+                    out_len[0] = 3
+                    return 5
+                }
+            }
+        }
+
+        // Apply candidate reparenting and rebuild CSR children.
+        work_parents[subject.to_u64()] = target
+        build_csr_children(
+            work_parents.slice(0, work_parents.len()),
+            mut child_off,
+            mut child_cnt,
+            mut children_flat,
+        )
+    }
+
+    // Iterative DFS over the effective wait graph (with ancestor-edge inheritance and
+    // plan-parent-to-subtask expansion), starting at `subject` then `0..N`.
+    let color: Vec<u32> = []
+    let path_pos: Vec<u32> = []
+    let anc_stamp: Vec<u32> = []
+    let held_stamp: Vec<u32> = []
+    let wait_stamp: Vec<u32> = []
+    let exp_stamp: Vec<u32> = []
+    for _ in 0..n {
+        color.push(0)
+        path_pos.push(0)
+        anc_stamp.push(0)
+        held_stamp.push(0)
+        wait_stamp.push(0)
+        exp_stamp.push(0)
+    }
+    let stamp: u32 = 0
+
+    let path: Vec<u32> = []
+    let adj_pool: Vec<u32> = []
+    let frame_start: Vec<u32> = []
+    let frame_end: Vec<u32> = []
+    let frame_cur: Vec<u32> = []
+    let exp_stack: Vec<u32> = []
+
+    let roots: Vec<u32> = [subject]
+    for i in 0..n {
+        if i.to_u32() != subject { roots.push(i.to_u32()) }
+    }
+
+    for ri in 0..roots.len() {
+        let root = roots[ri]
+        if color[root.to_u64()] != 0 { continue }
+
+        // Push root frame.
+        let push_node = root
+        let pushing = true
+        while pushing || frame_start.len() > 0 {
+            if pushing {
+                pushing = false
+                let u = push_node
+                color[u.to_u64()] = 1
+                path_pos[u.to_u64()] = path.len().to_u32()
+                path.push(u)
+
+                let start_idx = adj_pool.len().to_u32()
+                stamp += 1
+                let cur_stamp = stamp
+
+                // Walk [u, ...ancestors(u)] collecting held edges in own-first order,
+                // deduplicating edge targets and expanding plan targets to leaf workers.
+                let owner = u
+                while owner != NO_PARENT && anc_stamp[owner.to_u64()] != cur_stamp {
+                    anc_stamp[owner.to_u64()] = cur_stamp
+                    let es = edge_off[owner.to_u64()].to_u64()
+                    let ec = edge_cnt[owner.to_u64()].to_u64()
+                    for k in 0..ec {
+                        let dep = edge_to[es + k]
+                        if held_stamp[dep.to_u64()] == cur_stamp { continue }
+                        held_stamp[dep.to_u64()] = cur_stamp
+
+                        exp_stack.clear()
+                        exp_stack.push(dep)
+                        while exp_stack.len() > 0 {
+                            let cur = exp_stack.pop() ?? 0
+                            if exp_stamp[cur.to_u64()] == cur_stamp { continue }
+                            exp_stamp[cur.to_u64()] = cur_stamp
+                            let cc = child_cnt[cur.to_u64()].to_u64()
+                            if cc == 0 || runs_with_children[cur.to_u64()] != 0 {
+                                if wait_stamp[cur.to_u64()] != cur_stamp {
+                                    wait_stamp[cur.to_u64()] = cur_stamp
+                                    adj_pool.push(cur)
+                                }
+                            } else {
+                                let cs = child_off[cur.to_u64()].to_u64()
+                                let ci = cc
+                                while ci > 0 {
+                                    ci -= 1
+                                    exp_stack.push(children_flat[cs + ci])
+                                }
+                            }
+                        }
+                    }
+                    owner = work_parents[owner.to_u64()]
+                }
+
+                let end_idx = adj_pool.len().to_u32()
+                frame_start.push(start_idx)
+                frame_end.push(end_idx)
+                frame_cur.push(start_idx)
+            }
+
+            let top = frame_start.len() - 1
+            let cursor = frame_cur[top]
+            if cursor < frame_end[top] {
+                frame_cur[top] = cursor + 1
+                let next = adj_pool[cursor.to_u64()]
+                let c = color[next.to_u64()]
+                if c == 1 {
+                    let from_pos = path_pos[next.to_u64()].to_u64()
+                    let out_i: u64 = 0
+                    for pi in from_pos..path.len() {
+                        out_cycle[out_i] = path[pi]
+                        out_i += 1
+                    }
+                    out_cycle[out_i] = next
+                    out_i += 1
+                    out_len[0] = out_i.to_u32()
+                    return 5
+                }
+                if c == 0 {
+                    push_node = next
+                    pushing = true
+                }
+            } else {
+                let start_idx = frame_start.pop() ?? 0
+                let _ = frame_end.pop() ?? 0
+                let _ = frame_cur.pop() ?? 0
+                let finished = path.pop() ?? 0
+                color[finished.to_u64()] = 2
+                while adj_pool.len() > start_idx.to_u64() {
+                    let _ = adj_pool.pop() ?? 0
+                }
+            }
+        }
+    }
+
+    out_len[0] = 0
+    0
 }
 
 test "queued run precedence and offline wait" {
@@ -332,4 +1139,139 @@ test "workspace cleanup verdict preserves on missing or unsafe evidence" {
     assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 2147483648.0, 0, 0.0, 1, 1, 1, 0, 7.0) == 16
     assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 3.0, 0, 0.0, 1, 1, 1, 0, -2147483649.0) == 16
     assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 3.0, 0, 0.0, 1, 1, 1, 0, 2147483648.0) == 1
+    // Unknown task status (>= 8) fails closed to unreadable (6), never falls through to idle/merged remove.
+    assert workspace_verdict(0, 1, 1, 1, 8, 0, 0, 0, 0, 0, 0.0, 1, 1.0, 1, 1, 1, 0, 30.0) == 6
+    assert workspace_verdict(0, 1, 1, 1, 99, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 30.0) == 6
+    // Unknown dep_gate in task_queued & task_pending fails closed.
+    assert task_queued(1, 0, 1, 99, 0, 0, 0, 1, 0, 0) == 2
+    assert task_pending(0, 1, 0, 0, 0, TASK_TODO, 0, 0, 99, 0) == 5
+}
+
+test "run settlement resolves stop, closing, review verify, and resumed continuation" {
+    let out: Vec<u32> = [0, 0, 0, 0, 0, 0]
+    // Remote opened run interrupted during host closing detaches untouched.
+    assert task_settlement(1, 1, 1, STOP_NONE, RUN_INTERRUPTED, 0, 0, 0, 0, 1, 0, ROLE_EXECUTOR, 1, RUN_RUNNING, mut out.slice_mut(0, 6)) == 0
+    // Completed wins over user interrupt while still clearing inputs as interrupt.
+    assert task_settlement(0, 1, 0, STOP_INTERRUPT, RUN_COMPLETED, 0, 0, 0, 0, 1, 0, ROLE_EXECUTOR, 1, RUN_RUNNING, mut out.slice_mut(0, 6)) == 1
+    assert out[0] == RUN_COMPLETED && out[1] == ERR_NONE && out[2] == 0 && out[3] == 1 && out[4] == 1 && out[5] == 0
+    // Host closing overrides completion with host_restart and preserves inputs.
+    assert task_settlement(0, 1, 1, STOP_CLOSING, RUN_COMPLETED, 0, 0, 0, 0, 1, 0, ROLE_EXECUTOR, 1, RUN_RUNNING, mut out.slice_mut(0, 6)) == 1
+    assert out[0] == RUN_FAILED && out[1] == ERR_HOST_RESTART && out[2] == 0 && out[3] == 0 && out[4] == 0 && out[5] == 0
+    // Bug review verify error fails with review_verify and never clears inputs.
+    assert task_settlement(0, 1, 0, STOP_NONE, RUN_COMPLETED, 0, 1, 0, 0, 1, 0, ROLE_BUG_REVIEW, 0, RUN_RUNNING, mut out.slice_mut(0, 6)) == 1
+    assert out[0] == RUN_FAILED && out[1] == ERR_REVIEW_VERIFY && out[3] == 0
+    // External interruption without error warns stopped_outside.
+    assert task_settlement(0, 1, 0, STOP_NONE, RUN_INTERRUPTED, 0, 0, 0, 0, 1, 0, ROLE_EXECUTOR, 1, RUN_RUNNING, mut out.slice_mut(0, 6)) == 1
+    assert out[0] == RUN_INTERRUPTED && out[1] == ERR_STOPPED_OUTSIDE && out[2] == 1
+    // Resumed gone running executor checks one-shot continuation.
+    assert task_settlement(1, 0, 0, STOP_NONE, RUN_INTERRUPTED, 1, 0, 0, 0, 1, 1, ROLE_EXECUTOR, 1, RUN_RUNNING, mut out.slice_mut(0, 6)) == 1
+    assert out[5] == 1
+    // Invalid enum codes or undersized out fail closed with INVALID_U32.
+    assert task_settlement(0, 1, 0, 9, RUN_COMPLETED, 0, 0, 0, 0, 1, 0, ROLE_EXECUTOR, 1, RUN_RUNNING, mut out.slice_mut(0, 6)) == INVALID_U32
+    assert task_settlement(0, 1, 0, STOP_NONE, RUN_RUNNING, 0, 0, 0, 0, 1, 0, ROLE_EXECUTOR, 1, RUN_RUNNING, mut out.slice_mut(0, 6)) == INVALID_U32
+    let short: Vec<u32> = [0, 0, 0]
+    assert task_settlement(0, 1, 0, STOP_NONE, RUN_COMPLETED, 0, 0, 0, 0, 1, 0, ROLE_EXECUTOR, 1, RUN_RUNNING, mut short.slice_mut(0, 3)) == INVALID_U32
+}
+
+test "manual workspace verdict enforces identity, re-occupation, and fail-closed facts" {
+    // Offline, re-occupied leftover, missing identity, running.
+    assert workspace_manual_verdict(0, 0, 0, 1, 0, FACTS_PRESENT, 1, 1, 0, 0, 0) == 2
+    assert workspace_manual_verdict(1, 1, 1, 1, 0, FACTS_PRESENT, 1, 1, 0, 1, 1) == 9
+    assert workspace_manual_verdict(0, 0, 1, 0, 0, FACTS_PRESENT, 1, 1, 0, 1, 1) == 4
+    assert workspace_manual_verdict(0, 0, 1, 1, 1, FACTS_PRESENT, 1, 1, 0, 1, 1) == 3
+    // Missing vs unreadable vs unknown facts_state (>= 4).
+    assert workspace_manual_verdict(0, 0, 1, 1, 0, FACTS_MISSING, 0, 1, 0, 1, 1) == 4
+    assert workspace_manual_verdict(1, 0, 1, 1, 0, FACTS_MISSING, 0, 1, 0, 0, 0) == 8
+    assert workspace_manual_verdict(0, 0, 1, 1, 0, FACTS_UNREADABLE, 0, 1, 0, 1, 1) == 5
+    assert workspace_manual_verdict(1, 0, 1, 1, 0, FACTS_UNREADABLE, 0, 1, 0, 0, 0) == 5
+    assert workspace_manual_verdict(1, 0, 1, 1, 0, FACTS_UNREADABLE, 0, 1, 0, 1, 0) == 1
+    assert workspace_manual_verdict(1, 0, 1, 1, 0, 0, 0, 1, 0, 1, 1) == 5
+    assert workspace_manual_verdict(1, 0, 1, 1, 0, 99, 0, 1, 0, 1, 1) == 5
+    // Uncommitted & ignored-files protections and explicit overrides.
+    assert workspace_manual_verdict(0, 0, 1, 1, 0, FACTS_PRESENT, 0, 1, 0, 0, 0) == 6
+    assert workspace_manual_verdict(0, 0, 1, 1, 0, FACTS_PRESENT, 0, 1, 0, 1, 0) == 0
+    assert workspace_manual_verdict(0, 0, 1, 1, 0, FACTS_PRESENT, 1, 1, 1, 1, 0) == 7
+    assert workspace_manual_verdict(0, 0, 1, 1, 0, FACTS_PRESENT, 1, 1, 1, 0, 1) == 0
+    assert workspace_manual_verdict(0, 0, 1, 1, 0, FACTS_PRESENT, 1, 0, 1, 0, 0) == 0
+}
+
+test "task graph edge state, derive, V-51 gate, propagation, and cycle detection" {
+    // Edge state rules & fail-closed unknown status.
+    assert task_graph_edge_state(TASK_CANCELLED, 0) == EDGE_CANCELLED
+    assert task_graph_edge_state(TASK_DONE, 1) == EDGE_RESOLVED
+    assert task_graph_edge_state(TASK_IN_REVIEW, 0) == EDGE_RESOLVED
+    assert task_graph_edge_state(TASK_IN_REVIEW, 1) == EDGE_WAITING
+    assert task_graph_edge_state(TASK_TODO, 0) == EDGE_WAITING
+    assert task_graph_edge_state(99, 0) == INVALID_U32
+
+    // Parent derivation rules.
+    let s_empty: Vec<u32> = []
+    assert task_graph_derive(s_empty.slice(0, 0)) == DERIVE_NONE
+    let s_all_cancel: Vec<u32> = [TASK_CANCELLED, TASK_CANCELLED]
+    assert task_graph_derive(s_all_cancel.slice(0, 2)) == DERIVE_ALL_CANCELLED
+    let s_all_later: Vec<u32> = [TASK_LATER, TASK_CANCELLED]
+    assert task_graph_derive(s_all_later.slice(0, 2)) == DERIVE_NONE
+    let s_done: Vec<u32> = [TASK_DONE, TASK_CANCELLED]
+    assert task_graph_derive(s_done.slice(0, 2)) == TASK_DONE
+    let s_rev: Vec<u32> = [TASK_IN_REVIEW, TASK_DONE]
+    assert task_graph_derive(s_rev.slice(0, 2)) == TASK_IN_REVIEW
+    let s_part: Vec<u32> = [TASK_DONE, TASK_TODO]
+    assert task_graph_derive(s_part.slice(0, 2)) == TASK_IN_PROGRESS
+    let s_blk: Vec<u32> = [TASK_BLOCKED, TASK_TODO]
+    assert task_graph_derive(s_blk.slice(0, 2)) == TASK_BLOCKED
+    let s_bad: Vec<u32> = [99]
+    assert task_graph_derive(s_bad.slice(0, 1)) == INVALID_U32
+
+    // V-51 gate dedup: own edge require_done=0 + ancestor edge require_done=1 -> require_done=1 -> waiting.
+    let gate_in: Vec<u32> = [3, TASK_IN_REVIEW, 0, 0, 3, TASK_IN_REVIEW, 1, 1]
+    let gate_out: Vec<u32> = [0, 0, 0, 0, 0, 0]
+    let gate_meta: Vec<u32> = [0, 0]
+    assert task_graph_gate(gate_in.slice(0, 8), mut gate_out.slice_mut(0, 6), mut gate_meta.slice_mut(0, 2)) == 1
+    assert gate_meta[0] == 1 && gate_meta[1] == GATE_WAITING
+    assert gate_out[0] == 0 && gate_out[1] == 1 && gate_out[2] == EDGE_WAITING
+
+    // Bottom-up propagation across 3-level tree: gp(todo) -> p(todo) -> c(done).
+    let p_parents: Vec<u32> = [NO_PARENT, 0, 1]
+    let p_statuses: Vec<u32> = [TASK_TODO, TASK_TODO, TASK_DONE]
+    let p_rwc: Vec<u32> = [0, 0, 0]
+    let p_moves: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert task_graph_propagate(p_parents.slice(0, 3), p_statuses.slice(0, 3), p_rwc.slice(0, 3), mut p_moves.slice_mut(0, 9)) == 2
+    assert p_moves[0] == 1 && p_moves[1] == TASK_DONE && p_moves[2] == 0
+    assert p_moves[3] == 0 && p_moves[4] == TASK_DONE && p_moves[5] == 0
+
+    // Cycle detection: 0 -> 1 -> 2, adding 2 -> 0 closes cycle [2, 0, 1, 2].
+    let c_parents: Vec<u32> = [NO_PARENT, NO_PARENT, NO_PARENT]
+    let c_rwc: Vec<u32> = [0, 0, 0]
+    let c_edges: Vec<u32> = [0, 1, 1, 2]
+    let cyc: Vec<u32> = [0, 0, 0, 0]
+    let cyc_len: Vec<u32> = [0]
+    assert task_graph_check_mutation(
+        c_parents.slice(0, 3),
+        c_rwc.slice(0, 3),
+        c_edges.slice(0, 4),
+        0,
+        2,
+        0,
+        mut cyc.slice_mut(0, 4),
+        mut cyc_len.slice_mut(0, 1),
+    ) == 5
+    assert cyc_len[0] == 4 && cyc[0] == 2 && cyc[1] == 0 && cyc[2] == 1 && cyc[3] == 2
+
+    // V-58 crossing check: gp(rwc=1) -> p(rwc=1), c -> gc, edge gp -> gc refuses checkParent(c, p).
+    let v_parents: Vec<u32> = [NO_PARENT, 0, NO_PARENT, 2]
+    let v_rwc: Vec<u32> = [1, 1, 0, 0]
+    let v_edges: Vec<u32> = [0, 3]
+    let v_cyc: Vec<u32> = [0, 0, 0, 0, 0]
+    let v_len: Vec<u32> = [0]
+    assert task_graph_check_mutation(
+        v_parents.slice(0, 4),
+        v_rwc.slice(0, 4),
+        v_edges.slice(0, 2),
+        1,
+        2,
+        1,
+        mut v_cyc.slice_mut(0, 5),
+        mut v_len.slice_mut(0, 1),
+    ) == 5
+    assert v_len[0] == 3 && v_cyc[0] == 0 && v_cyc[1] == 3 && v_cyc[2] == 0
 }

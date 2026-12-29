@@ -1823,4 +1823,312 @@ describe("TaskRunner lifecycle invariants (T1)", () => {
       error: null,
     });
   }, 20_000);
+
+  it("enforces exact launch, delivery, and settlement counts across concurrent retries, stop-during-probe, stale late results, and restart resume", async () => {
+    // 1. Concurrent identical tasks.create with same clientMutationId launches exactly 1 run and 1 turn.
+    let turnLaunches = 0;
+    const workerGate = gated();
+    const world = await World.start({
+      runtimes: registryOf(
+        runtimeOf("claude", async (ctx) => {
+          turnLaunches += 1;
+          return workerGate.turn(ctx);
+        }),
+      ),
+    });
+    try {
+      const { project } = await world.project();
+      const worker = await world.agent("Worker");
+      const req = {
+        projectId: project.id,
+        clientMutationId: "idempotent-create-count-test",
+        tasks: [{ title: "Single launch", assignee: worker.id }],
+      };
+      const [r1, r2, r3] = await Promise.all([
+        world.call<TaskResults["create"]>("tasks", "create", req),
+        world.call<TaskResults["create"]>("tasks", "create", req),
+        world.call<TaskResults["create"]>("tasks", "create", req),
+      ]);
+      const created = expectPresent(r1.tasks[0]);
+      expect(r2.tasks[0]?.id).toBe(created.id);
+      expect(r3.tasks[0]?.id).toBe(created.id);
+      expect(world.host.product.tasks.board.list()).toHaveLength(1);
+
+      await world.follow(`tasks.${created.id}`);
+      const running = await waitRun(world, created.id, "running");
+      workerGate.release();
+      const completed = await waitRun(world, created.id, "completed");
+      expect(completed.id).toBe(running.id);
+      expect(turnLaunches).toBe(1);
+      expect(taskRuns(world, created.id)).toHaveLength(1);
+
+      // Stale late finish on an already-settled run is strictly dropped (single settlement).
+      const runStore = new TaskRunStore(world.host.store);
+      const lateFinish = runStore.finish(
+        completed.id,
+        "failed",
+        "stale late callback",
+      );
+      expect(lateFinish).toBeUndefined();
+      expect(runStore.get(completed.id)?.status).toBe("completed");
+    } finally {
+      workerGate.release();
+      await world.stop();
+    }
+
+    // 2. Stopping a run while awaiting sessions.refusedOf aborts before opening any session (0 opens, 1 settlement).
+    const probeEntered = latch();
+    const allowProbe = latch();
+    let sessionOpenCount = 0;
+    let resumeCount = 0;
+    const probeWorld = await World.start({
+      runtimes: registryOf(CLAUDE),
+      taskRuns: false,
+    });
+    try {
+      const { project } = await probeWorld.project();
+      const worker = await probeWorld.agent("Worker");
+      const board = probeWorld.host.product.tasks.board;
+      const runs = new TaskRunStore(probeWorld.host.store);
+      const tasksStore = new TaskStore(probeWorld.host.store);
+      const reviews = new BugReviews(probeWorld.host.store);
+      const { tasks: probeCreated } = await probeWorld.call<
+        TaskResults["create"]
+      >("tasks", "create", {
+        projectId: project.id,
+        tasks: [{ title: "Stop during probe", assignee: worker.id }],
+      });
+      const task = expectPresent(probeCreated[0]);
+
+      let standing: "online" | "trying" | "down" = "trying";
+      const standingListeners = new Set<() => void>();
+      const baseSessions = probeWorld.host.product.sessions;
+      const localMachine = {
+        id: "primary-local",
+        kind: "primary" as const,
+        name: "Local",
+        status: "online" as const,
+        fingerprint: null,
+        home: null,
+        os: null,
+        createdAt: 0,
+        lastSeenAt: null,
+      };
+      const runner = new TaskRunner({
+        store: probeWorld.host.store,
+        dataDir: probeWorld.dataDir,
+        chats: {
+          reserveReply: (cid, agentId, runId) => {
+            const reply = probeWorld.host.product.engine.timeline.append({
+              conversationId: cid,
+              kind: "message",
+              author: "agent",
+              agentId,
+              text: "",
+              status: "queued",
+              data: { runId },
+            });
+            return { reply, seen: reply.seq };
+          },
+          reviewChat: () => "",
+        },
+        reviews,
+        engine: probeWorld.host.product.engine,
+        board,
+        tasks: tasksStore,
+        branchPrefix: () => "yuki",
+        cleanup: {
+          releaseTask: async () => ({
+            id: "noop",
+            trigger: "finished",
+            startedAt: 0,
+            finishedAt: 0,
+            counts: { removed: 0, kept: 0, failed: 0 },
+            rows: [],
+          }),
+          run: async () => ({
+            id: "noop",
+            trigger: "run-now",
+            startedAt: 0,
+            finishedAt: 0,
+            counts: { removed: 0, kept: 0, failed: 0 },
+            rows: [],
+          }),
+          taking: () => false,
+          schedule: () => undefined,
+        },
+        runs,
+        agents: {
+          get: (id) =>
+            id === worker.id
+              ? {
+                  id: worker.id,
+                  name: "Worker",
+                  instructions: "",
+                  persona: "",
+                  runtime: "claude",
+                  model: null,
+                  thinkingLevel: null,
+                  machineId: null,
+                  systemRole: null,
+                  avatarSeed: null,
+                  avatarSeeds: [],
+                  createdAt: 0,
+                  updatedAt: 0,
+                }
+              : undefined,
+        },
+        attachments: probeWorld.host.product.attachments,
+        machine: () => localMachine,
+        machineOf: (): never => {
+          throw new Error("unexpected machineOf");
+        },
+        projects: {
+          get: (id) =>
+            id === project.id
+              ? {
+                  id: project.id,
+                  name: project.name,
+                  mode: "local",
+                  machineId: localMachine.id,
+                  archived: false,
+                  description: "",
+                  directories: [
+                    {
+                      id: expectPresent(task.directoryIds?.[0]),
+                      machineId: localMachine.id,
+                      path: probeWorld.dataDir,
+                      git: false,
+                      position: 0,
+                      createdAt: 0,
+                      updatedAt: 0,
+                    },
+                  ],
+                  repos: [],
+                  checkouts: [],
+                }
+              : undefined,
+        },
+        conversations: probeWorld.host.product.engine.conversations,
+        sessions: {
+          ensure: baseSessions.ensure.bind(baseSessions),
+          open: async (...args) => {
+            sessionOpenCount += 1;
+            return baseSessions.open(...args);
+          },
+          get: baseSessions.get.bind(baseSessions),
+          resumeTask: async () => {
+            resumeCount += 1;
+            return { gone: true, why: "session exited on remote" };
+          },
+          recoverUsage: async () => undefined,
+          runOver: () => undefined,
+          detachRemote: () => () => undefined,
+          refusedOf: async () => {
+            probeEntered.open();
+            await allowProbe.wait;
+            return {};
+          },
+          takesImages: async () => false,
+          isDaemonHosted: (machineId) => machineId === "remote-ssh-1",
+          isLocalBrokerOnline: () => false,
+        },
+        ssh: {
+          machineOf: (id) =>
+            id === "remote-ssh-1" ? { id: "remote-ssh-1" } : undefined,
+          standing: () => standing,
+          onChange: (handler) => {
+            standingListeners.add(handler);
+            return () => {
+              standingListeners.delete(handler);
+            };
+          },
+        },
+        runtimeLabel: (id) => id,
+        isFreeChat: () => false,
+        alreadyDelivered: () => false,
+        post: () => undefined,
+        warn: () => undefined,
+        reactToResults: () => false,
+      });
+
+      const run = runs.create(task.id, localMachine.id);
+      runner.attach();
+      await probeEntered.wait;
+      runner.interrupt(task.id, run.id);
+      allowProbe.open();
+      await runner.settled(run.id);
+
+      expect(sessionOpenCount).toBe(0);
+      expect(runs.get(run.id)?.status).toBe("interrupted");
+      expect(runs.get(run.id)?.error).toBe("Stopped by the user.");
+
+      // Stale late submit on an already-settled run is refused without mutating task state.
+      await expect(
+        runner.submit(run.id, {
+          summary: "late duplicate report",
+          status: "in_review",
+        }),
+      ).rejects.toThrow(/not going/iu);
+
+      // 3. Restart resume on remote SSH host: trying -> wait (0 resumes), online -> exactly 1 resume.
+      const { tasks: remoteCreated } = await probeWorld.call<
+        TaskResults["create"]
+      >("tasks", "create", {
+        projectId: project.id,
+        tasks: [{ title: "Remote restart resume", assignee: worker.id }],
+      });
+      const remoteTask = expectPresent(remoteCreated[0]);
+      const remoteChatId = expectPresent(
+        probeWorld.host.product.engine.conversations.taskChatId(remoteTask.id),
+      );
+      const workerSnapshot = {
+        id: worker.id,
+        name: "Worker",
+        instructions: "",
+        persona: "",
+        runtime: "claude",
+        model: null,
+        thinkingLevel: null,
+        machineId: "remote-ssh-1",
+        systemRole: null,
+        avatarSeed: null,
+        avatarSeeds: [],
+        createdAt: 0,
+        updatedAt: 0,
+      };
+      const remoteSession = baseSessions.ensure(
+        workerSnapshot,
+        remoteChatId,
+        probeWorld.dataDir,
+        null,
+      );
+      const remoteRun = runs.create(remoteTask.id, "remote-ssh-1");
+      runs.start(remoteRun.id);
+      runs.running(remoteRun.id);
+      runs.setSession(remoteRun.id, remoteSession.id, probeWorld.dataDir);
+      await runner.detach();
+
+      runner.recover();
+      runner.attach();
+      // While standing is "trying", tracked run waits with 0 resume attempts.
+      expect(resumeCount).toBe(0);
+      expect(runs.get(remoteRun.id)?.status).toBe("running");
+
+      // Transition standing to "online": resumes exactly once and settles interrupted when remote session is gone.
+      standing = "online";
+      for (const listener of standingListeners) {
+        listener();
+      }
+      await until(
+        () => runs.get(remoteRun.id)?.status === "interrupted",
+        "remote run to settle after resume",
+      );
+      expect(resumeCount).toBe(1);
+      await runner.detach();
+    } finally {
+      allowProbe.open();
+      await probeWorld.stop();
+    }
+  }, 20_000);
 });

@@ -1716,29 +1716,17 @@ export class TaskBoard {
   reconcile(): string[] {
     const moved = this.#deps.store.transaction(() => {
       const out: Moved[] = [];
-      let graph = this.graph();
-      const depth = (id: string): number => graph.ancestorsOf(id).length;
-      const parents = this.#deps.tasks
-        .list()
-        .filter((task) => graph.derivesStatus(task.id))
-        .map((task) => task.id)
-        .sort((a, b) => depth(b) - depth(a));
-      for (const id of parents) {
-        const task = this.#deps.tasks.get(id);
+      for (const move of this.graph().propagate()) {
+        const task = this.#deps.tasks.get(move.id);
         if (task === undefined || task.status === "cancelled") {
           continue;
         }
-        const derived = graph.derive(id);
-        if (derived === undefined || derived.status === task.status) {
-          continue;
-        }
         this.#deps.tasks.update(
-          id,
-          { status: derived.status, statusReason: RECOMPUTED },
+          move.id,
+          { status: move.status, statusReason: RECOMPUTED },
           SYSTEM,
         );
-        out.push({ id, status: derived.status });
-        graph = this.graph();
+        out.push({ id: move.id, status: move.status });
       }
       return out;
     });

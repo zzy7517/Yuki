@@ -4,31 +4,21 @@ import type {
   TaskDependencyState,
   TaskWorkspaceMode,
 } from "@yuki/client-contracts";
-import { reviewedOrDone } from "./status";
+import {
+  taskGraphCheckMutation,
+  taskGraphDerive,
+  taskGraphEdgeState,
+  taskGraphGate,
+  taskGraphPropagate,
+  type TaskGraphMutationCheck,
+} from "@yuki/native";
 /**
  * The task graph: which task waits for which, which task is part of which, and what follows.
  *
- * Every rule about dependencies and subtasks is here and nowhere else: what an edge may be, when
- * it is resolved, whether a task may start, whether a change closes a cycle, what status a parent
- * takes from its subtasks, and which branch a task that builds on another starts from. It is pure:
- * it is handed the tasks and the edges as they are (`TaskBoard` reads them) and answers, so the
- * board, and the runner and the agents' tools once tasks run, all ask the same questions of the
- * same answers instead of each checking for themselves.
- *
- * - **An edge** says a task does not start before another is resolved. A task can wait for many,
- *   and many can wait for one.
- * - **Resolved** is the other task in review or done; an edge with `requireDone` takes done only.
- *   A manual plan's status is its subtasks' (`derive`), so waiting for a parent is waiting for all of
- *   its subtasks, the ones added later too.
- * - **Broken** is an edge whose task was cancelled: it will never resolve on its own, so the task
- *   that waits for it needs the user (remove the edge, or cancel the task).
- * - **A subtask inherits** what its parents wait for: a stage that waits for another holds all of
- *   its work back. A Worker that delegates keeps running.
- * - **No cycles**, counted the way the work really waits: a task waits for the subtasks of a parent
- *   it waits for, and for what its own parents wait for. So a subtask cannot wait for its own
- *   parent, and a parent cannot wait for its own subtask.
- * - Only the work's own start waits (a task's first run, a rerun); what the board does with the
- *   answer is the board's and the runner's.
+ * Pure graph algorithms (edge state, V-51 held/gate deduplication, parent status derivation and
+ * deepest-first propagation, and effective-wait cycle/crossing validation) are single-sourced in
+ * Blood (`native/core/tasks.blood`) over integer node indices (`0..N-1` ordered by `task.number`).
+ * This class builds the index snapshot and formats user-facing error messages.
  */
 
 /** The worktree a task has in one of the directories it works in. */
@@ -93,6 +83,13 @@ interface Derived {
   reason: "subtasks" | "all_cancelled";
 }
 
+/** One parent status change produced by bottom-up forest propagation. */
+export interface PropagatedMove {
+  readonly id: string;
+  readonly status: BoardTaskStatus;
+  readonly reason: "subtasks" | "all_cancelled";
+}
+
 /** Missing task references inside the graph, board and tools have no Wire problem code. */
 export function requireTask<T extends GraphTask>(
   reference: string,
@@ -139,25 +136,9 @@ export const branchKnown = (
 const TREE_HINT =
   " (a subtask waits for what its parents wait for, and waiting for a parent is waiting for its subtasks)";
 
-/**
- * A parent's status from its subtasks that are not cancelled, the first rule that holds: all done,
- * all past review, someone working, someone stuck, part done (the stage is under way), something
- * to do, else nothing started. One rule to a line, so changing one does not mean rereading all.
- */
-const DERIVATION: readonly [
-  (live: readonly BoardTaskStatus[]) => boolean,
-  BoardTaskStatus,
-][] = [
-  [(live) => live.every((s) => s === "done"), "done"],
-  [(live) => live.every(reviewedOrDone), "in_review"],
-  [(live) => live.includes("in_progress"), "in_progress"],
-  [(live) => live.includes("blocked"), "blocked"],
-  [(live) => live.some(reviewedOrDone), "in_progress"],
-  [(live) => live.includes("todo"), "todo"],
-  [() => true, "backlog"],
-];
-
 export class TaskGraph {
+  readonly #ordered: readonly GraphTask[];
+  readonly #index: Map<string, number>;
   readonly #tasks: Map<string, GraphTask>;
   readonly #edges: GraphEdge[] = [];
   /** Edges by the task that waits, in the order they were made. */
@@ -169,10 +150,13 @@ export class TaskGraph {
 
   constructor(tasks: Iterable<GraphTask>, edges: Iterable<GraphEdge>) {
     const all = [...tasks].sort((a, b) => a.number - b.number);
+    this.#ordered = all;
+    this.#index = new Map(all.map((task, idx) => [task.id, idx]));
     this.#tasks = new Map(all.map((task) => [task.id, task]));
     for (const task of all) {
-      if (task.parentId !== null && this.#tasks.has(task.parentId))
+      if (task.parentId !== null && this.#tasks.has(task.parentId)) {
         push(this.#children, task.parentId, task);
+      }
     }
     for (const edge of edges) {
       // An edge to a task this graph was not given is not one it can answer for.
@@ -247,17 +231,32 @@ export class TaskGraph {
     if (!this.derivesStatus(id)) {
       return undefined;
     }
-    const live: BoardTaskStatus[] = children
-      .map((child) => child.status)
-      .filter((status) => status !== "cancelled");
-    if (live.length === 0) {
-      return { status: "blocked", reason: "all_cancelled" };
+    return taskGraphDerive(children.map((child) => child.status));
+  }
+
+  /**
+   * Deepest-first parent-child status propagation across the entire task forest in one Blood pass.
+   * Cancelled parents are skipped; each returned move reflects already-propagated child statuses.
+   */
+  propagate(): PropagatedMove[] {
+    if (this.#ordered.length === 0) {
+      return [];
     }
-    if (live.every((status) => status === "later")) {
-      return undefined;
-    }
-    const status = DERIVATION.find(([holds]) => holds(live))![1];
-    return { status, reason: "subtasks" };
+    const moves = taskGraphPropagate(
+      this.#ordered.map((task) => ({
+        parentIndex:
+          task.parentId === null
+            ? null
+            : (this.#index.get(task.parentId) ?? null),
+        status: task.status,
+        runsWithChildren: task.runsWithChildren === true,
+      })),
+    );
+    return moves.map((move) => ({
+      id: this.#orderedAt(move.index).id,
+      status: move.status,
+      reason: move.reason,
+    }));
   }
 
   /* ---------------------------------------------------------------- the edges */
@@ -274,61 +273,46 @@ export class TaskGraph {
 
   /** What the task waits on: its own edges and its parents', each target once, its own first. */
   heldBy(id: string): HeldEdge[] {
-    const out: HeldEdge[] = [];
-    const byTarget = new Map<string, HeldEdge>();
-    for (const [owner, inherited] of [
-      [id, false] as const,
-      ...this.ancestorsOf(id).map((a) => [a.id, true] as const),
-    ]) {
-      for (const edge of this.dependenciesOf(owner)) {
-        const existing = byTarget.get(edge.dependsOnId);
-        if (existing !== undefined) {
-          if (edge.requireDone) existing.requireDone = true;
-          continue;
-        }
-        const held: HeldEdge = { ...edge, inherited };
-        byTarget.set(edge.dependsOnId, held);
-        out.push(held);
-      }
-    }
-    return out;
+    return this.#evaluateHeld(id).held;
   }
 
   /** Where one edge stands. A manual plan's status is its subtasks', so it answers for them. */
   stateOf(edge: GraphEdge): TaskDependencyState {
-    const target = this.#tasks.get(edge.dependsOnId)!;
-    if (target.status === "cancelled") {
-      return "cancelled";
-    }
-    if (target.status === "done") {
-      return "resolved";
-    }
-    if (target.status === "in_review" && !edge.requireDone) {
-      return "resolved";
-    }
-    return "waiting";
+    const target = requireTask(
+      edge.dependsOnId,
+      this.#tasks.get(edge.dependsOnId),
+    );
+    return taskGraphEdgeState(target.status, edge.requireDone);
   }
 
   /** Whether the task's work may start: what it and its parents wait for, all resolved. */
   gate(id: string): Gate {
+    const { state, held, states } = this.#evaluateHeld(id);
+    if (state === "resolved") {
+      return { state: "resolved" };
+    }
     const waitingOn: GraphTask[] = [];
     const cancelled: GraphTask[] = [];
-    for (const edge of this.heldBy(id)) {
-      const state = this.stateOf(edge);
-      const target = this.#tasks.get(edge.dependsOnId)!;
-      if (state === "waiting") {
+    for (let i = 0; i < held.length; i += 1) {
+      const edge = held[i];
+      if (edge === undefined) {
+        continue;
+      }
+      const edgeState = states[i];
+      const target = requireTask(
+        edge.dependsOnId,
+        this.#tasks.get(edge.dependsOnId),
+      );
+      if (edgeState === "waiting") {
         waitingOn.push(target);
-      } else if (state === "cancelled") {
+      } else if (edgeState === "cancelled") {
         cancelled.push(target);
       }
     }
-    if (cancelled.length > 0) {
+    if (state === "broken") {
       return { state: "broken", cancelled, waitingOn };
     }
-    if (waitingOn.length > 0) {
-      return { state: "waiting", waitingOn };
-    }
-    return { state: "resolved" };
+    return { state: "waiting", waitingOn };
   }
 
   /* ---------------------------------------------------------------- changes the graph allows */
@@ -351,23 +335,19 @@ export class TaskGraph {
       return;
     }
     checkNewDependency(target, task);
-    // The two cycles the tree makes by itself, said plainly.
-    if (this.ancestorsOf(taskId).some((t) => t.id === dependsOnId)) {
+    const check = this.#checkMutation("edge", taskId, dependsOnId);
+    if (check.kind === "ancestor") {
       throw new Error(
         `${nameOf(task)} cannot wait for ${nameOf(target)}: it is part of it, and waiting for a parent is waiting for all of its subtasks, itself included`,
       );
     }
-    if (this.descendantsOf(taskId).some((t) => t.id === dependsOnId)) {
+    if (check.kind === "descendant") {
       throw new Error(
         `${nameOf(task)} cannot wait for ${nameOf(target)}, its own subtask: a subtask waits for what its parents wait for, so it would wait for itself`,
       );
     }
-    const after = new TaskGraph(this.#tasks.values(), [
-      ...this.#edges,
-      { taskId, dependsOnId, requireDone: false },
-    ]);
-    const cycle = after.#cycle(taskId);
-    if (cycle !== undefined) {
+    if (check.kind === "cycle") {
+      const cycle = this.#formatCycle(check.cycle);
       throw new Error(
         `${nameOf(task)} cannot wait for ${nameOf(target)}: that would close a cycle, ${cycle}${
           this.hasChildren(dependsOnId) ||
@@ -390,48 +370,19 @@ export class TaskGraph {
   checkParent(taskId: string, parentId: string): void {
     const task = requireTask(taskId, this.#tasks.get(taskId));
     const parent = requireTask(parentId, this.#tasks.get(parentId));
-    if (task.parentId === parentId) {
+    const check = this.#checkMutation("parent", taskId, parentId);
+    if (check.kind === "ok" || check.kind === "already_present") {
       return;
     }
-    if (
-      taskId === parentId ||
-      this.descendantsOf(taskId).some((t) => t.id === parentId)
-    ) {
+    if (check.kind === "self" || check.kind === "descendant") {
       throw new Error(
         `${nameOf(parent)} cannot be the parent of ${nameOf(task)}: a task cannot be its own ancestor`,
       );
     }
-    // Match checkEdge's ancestor/descendant refusal rules even when `parent.runsWithChildren` is true.
-    const above = [parent, ...this.ancestorsOf(parentId)];
-    const below = [task, ...this.descendantsOf(taskId)];
-    const parentCycle = (cycle: string): Error =>
-      new Error(
-        `${nameOf(task)} cannot be a subtask of ${nameOf(parent)}: that would close a cycle, ${cycle}${TREE_HINT}`,
+    if (check.kind === "cycle") {
+      throw new Error(
+        `${nameOf(task)} cannot be a subtask of ${nameOf(parent)}: that would close a cycle, ${this.#formatCycle(check.cycle)}${TREE_HINT}`,
       );
-    const checkCrossing = (from: GraphTask[], to: GraphTask[]): void => {
-      const targets = new Map(to.map((target) => [target.id, target]));
-      for (const source of from) {
-        for (const edge of this.dependenciesOf(source.id)) {
-          const target = targets.get(edge.dependsOnId);
-          if (target) {
-            throw parentCycle(
-              `#${source.number} → #${target.number} → #${source.number}`,
-            );
-          }
-        }
-      }
-    };
-    checkCrossing(below, above);
-    checkCrossing(above, below);
-    const after = new TaskGraph(
-      [...this.#tasks.values()].map((t) =>
-        t.id === taskId ? { ...t, parentId } : t,
-      ),
-      this.#edges,
-    );
-    const cycle = after.#cycle(taskId);
-    if (cycle !== undefined) {
-      throw parentCycle(cycle);
     }
   }
 
@@ -445,10 +396,19 @@ export class TaskGraph {
   derivedBase(id: string, directoryId?: string | null): DerivedBase {
     const task = this.#tasks.get(id);
     const edges = this.dependenciesOf(id);
-    if (task === undefined || edges.length !== 1 || this.derivesStatus(id)) {
+    const firstEdge = edges[0];
+    if (
+      task === undefined ||
+      edges.length !== 1 ||
+      firstEdge === undefined ||
+      this.derivesStatus(id)
+    ) {
       return { kind: "none" };
     }
-    const target = this.#tasks.get(edges[0]!.dependsOnId)!;
+    const target = requireTask(
+      firstEdge.dependsOnId,
+      this.#tasks.get(firstEdge.dependsOnId),
+    );
     const where = directoryId ?? task.workspaces?.[0]?.directoryId;
     if (
       where === null ||
@@ -470,59 +430,127 @@ export class TaskGraph {
 
   /* ---------------------------------------------------------------- inside */
 
-  /**
-   * What a task really waits for: the tasks that do the work, which is the edge's task, or the
-   * subtasks at the bottom of it when it has some.
-   */
-  #waitsFor(id: string): string[] {
-    const out = new Set<string>();
-    const include = (target: string): void => {
-      if (!this.derivesStatus(target)) {
-        out.add(target);
-      } else {
-        for (const child of this.childrenOf(target)) {
-          include(child.id);
-        }
-      }
-    };
-    for (const edge of this.heldBy(id)) {
-      include(edge.dependsOnId);
+  #orderedAt(index: number): GraphTask {
+    const task = this.#ordered[index];
+    if (task === undefined) {
+      throw new RangeError(`TaskGraph node index out of range: ${index}`);
     }
-    return [...out];
+    return task;
   }
 
-  /** A cycle of waiting, as `#1 → #2 → #1`, if there is one anywhere; looked for from `from` first. */
-  #cycle(from: string): string | undefined {
-    const done = new Set<string>();
-    const path: string[] = [];
-    const onPath = new Set<string>();
-    const walk = (id: string): string[] | undefined => {
-      if (onPath.has(id)) {
-        return [...path.slice(path.indexOf(id)), id];
-      }
-      if (done.has(id)) {
-        return undefined;
-      }
-      path.push(id);
-      onPath.add(id);
-      for (const next of this.#waitsFor(id)) {
-        const found = walk(next);
-        if (found !== undefined) {
-          return found;
-        }
-      }
-      path.pop();
-      onPath.delete(id);
-      done.add(id);
-      return undefined;
-    };
-    for (const id of [from, ...this.#tasks.keys()]) {
-      const found = walk(id);
-      if (found !== undefined) {
-        return found.map((at) => `#${this.#tasks.get(at)!.number}`).join(" → ");
+  #indexOf(id: string): number {
+    const index = this.#index.get(id);
+    if (index === undefined) {
+      throw new Error(`no such task: ${id}`);
+    }
+    return index;
+  }
+
+  #evaluateHeld(id: string): {
+    state: "resolved" | "waiting" | "broken";
+    held: HeldEdge[];
+    states: TaskDependencyState[];
+  } {
+    const raw: HeldEdge[] = [];
+    const own = this.#out.get(id);
+    if (own !== undefined) {
+      for (const edge of own) {
+        raw.push({ ...edge, inherited: false });
       }
     }
-    return undefined;
+    let parent = this.#tasks.get(id)?.parentId ?? null;
+    if (parent !== null) {
+      const seen = new Set<string>([id]);
+      while (parent !== null && !seen.has(parent)) {
+        const ancestor = this.#tasks.get(parent);
+        if (ancestor === undefined) {
+          break;
+        }
+        seen.add(parent);
+        const ancestorEdges = this.#out.get(ancestor.id);
+        if (ancestorEdges !== undefined) {
+          for (const edge of ancestorEdges) {
+            raw.push({ ...edge, inherited: true });
+          }
+        }
+        parent = ancestor.parentId;
+      }
+    }
+    if (raw.length === 0) {
+      return { state: "resolved", held: [], states: [] };
+    }
+    if (raw.length === 1) {
+      const only = raw[0];
+      if (only === undefined) {
+        return { state: "resolved", held: [], states: [] };
+      }
+      const edgeState = taskGraphEdgeState(
+        requireTask(only.dependsOnId, this.#tasks.get(only.dependsOnId)).status,
+        only.requireDone,
+      );
+      let gateState: "resolved" | "waiting" | "broken" = "resolved";
+      if (edgeState === "cancelled") {
+        gateState = "broken";
+      } else if (edgeState === "waiting") {
+        gateState = "waiting";
+      }
+      return {
+        state: gateState,
+        held: raw,
+        states: [edgeState],
+      };
+    }
+    const evaluated = taskGraphGate(
+      raw.map((edge) => ({
+        targetIndex: this.#indexOf(edge.dependsOnId),
+        targetStatus: requireTask(
+          edge.dependsOnId,
+          this.#tasks.get(edge.dependsOnId),
+        ).status,
+        requireDone: edge.requireDone,
+        inherited: edge.inherited,
+      })),
+    );
+    const held: HeldEdge[] = [];
+    const states: TaskDependencyState[] = [];
+    for (const entry of evaluated.edges) {
+      const source = raw[entry.index];
+      if (source === undefined) {
+        throw new RangeError(
+          `TaskGraph gate index out of range: ${entry.index}`,
+        );
+      }
+      held.push({ ...source, requireDone: entry.requireDone });
+      states.push(entry.state);
+    }
+    return { state: evaluated.state, held, states };
+  }
+
+  #checkMutation(
+    mode: "edge" | "parent",
+    subjectId: string,
+    targetId: string,
+  ): TaskGraphMutationCheck {
+    return taskGraphCheckMutation({
+      nodes: this.#ordered.map((task) => ({
+        parentIndex:
+          task.parentId === null
+            ? null
+            : (this.#index.get(task.parentId) ?? null),
+        runsWithChildren: task.runsWithChildren === true,
+      })),
+      edges: this.#edges.map((edge) => ({
+        fromIndex: this.#indexOf(edge.taskId),
+        toIndex: this.#indexOf(edge.dependsOnId),
+      })),
+      mode,
+      subjectIndex: this.#indexOf(subjectId),
+      targetIndex: this.#indexOf(targetId),
+    });
+  }
+
+  #formatCycle(indices: readonly number[]): string {
+    return indices.map((idx) => `#${this.#orderedAt(idx).number}`).join(" → ");
   }
 }
 

@@ -41,7 +41,6 @@ import {
   type CommentDelivery,
   type TaskActor,
   type TaskBaseSyncView,
-  type TaskRunStatus,
   type MessageView,
 } from "@yuki/client-contracts";
 import {
@@ -49,7 +48,9 @@ import {
   taskPendingDecision,
   taskQueuedDecision,
   taskRecoveryDecision,
+  taskSettlementDecision,
   type TaskRecoveryDecision,
+  type TaskSettlementInput,
 } from "@yuki/native";
 import type { BugReviews } from "./bug-review";
 import type { TaskChats } from "./chats";
@@ -117,113 +118,6 @@ const capitalized = (text: string): string =>
 
 /** What a run says when the process died under it. */
 const RUN_RESTART_TEXT = "The host restarted before this run finished.";
-
-export interface RunSettlementInput {
-  readonly remote: boolean;
-  readonly opened: boolean;
-  readonly closing: boolean;
-  readonly stopped: "closing" | "failed" | "interrupt" | undefined;
-  readonly endedStatus: "completed" | "failed" | "interrupted";
-  readonly hasEndedError: boolean;
-  readonly hasReviewVerifyError: boolean;
-  readonly reported: boolean;
-  readonly asked: boolean;
-  readonly inputStarted: boolean;
-  readonly resumedGone: boolean;
-  readonly role: "executor" | "reviewer" | "bug_review";
-  readonly isExecutorLane: boolean;
-  readonly runStatus: TaskRunStatus;
-}
-
-type SettlementErrorSource =
-  | "review_verify"
-  | "host_restart"
-  | "stop_failed"
-  | "stop_interrupt"
-  | "stopped_outside"
-  | "ended"
-  | "none";
-
-export type RunSettlementDecision =
-  | { readonly action: "detach_leave_running" }
-  | {
-      readonly action: "finish";
-      readonly status: "completed" | "failed" | "interrupted";
-      readonly errorSource: SettlementErrorSource;
-      readonly warnStoppedOutside: boolean;
-      readonly clearInputs: boolean;
-      readonly clearInputsAsInterrupt: boolean;
-      readonly checkResumedContinuation: boolean;
-    };
-
-/**
- * Resolve interleaved stop, host-closing, and review-verification outcomes
- * against natural turn completion (`TaskRunner.#end`).
- */
-export function resolveRunSettlement(
-  input: RunSettlementInput,
-): RunSettlementDecision {
-  if (
-    input.remote &&
-    input.opened &&
-    input.endedStatus === "interrupted" &&
-    input.stopped === undefined &&
-    input.closing
-  ) {
-    return { action: "detach_leave_running" };
-  }
-
-  let status: "completed" | "failed" | "interrupted" = input.endedStatus;
-  let errorSource: SettlementErrorSource = input.hasEndedError
-    ? "ended"
-    : "none";
-
-  if (input.hasReviewVerifyError) {
-    status = "failed";
-    errorSource = "review_verify";
-  }
-
-  if (input.stopped === "closing") {
-    status = "failed";
-    errorSource = "host_restart";
-  } else if (input.stopped === "failed" && status !== "completed") {
-    status = "failed";
-    errorSource = "stop_failed";
-  } else if (input.stopped === "interrupt" && status !== "completed") {
-    status = "interrupted";
-    errorSource = "stop_interrupt";
-  }
-
-  const warnStoppedOutside = status === "interrupted" && errorSource === "none";
-  if (warnStoppedOutside) {
-    errorSource = "stopped_outside";
-  }
-
-  const clearInputs =
-    input.role !== "bug_review" &&
-    input.stopped !== "closing" &&
-    (input.stopped !== undefined || !input.inputStarted);
-
-  const checkResumedContinuation =
-    input.resumedGone &&
-    input.stopped === undefined &&
-    !input.closing &&
-    !input.reported &&
-    !input.asked &&
-    input.role === "executor" &&
-    input.isExecutorLane &&
-    input.runStatus === "running";
-
-  return {
-    action: "finish",
-    status,
-    errorSource,
-    warnStoppedOutside,
-    clearInputs,
-    clearInputsAsInterrupt: input.stopped === "interrupt",
-    checkResumedContinuation,
-  };
-}
 
 /** What a run on an SSH machine says when the host that started again cannot reach the machine. */
 const MACHINE_AWAY_TEXT =
@@ -1102,16 +996,17 @@ export class TaskRunner implements TaskRuns {
         this.#deps.engine.markNotJoined(input.id);
       }
     }
+    const currentOpen = this.#openIn(lane);
     const waitingForQuestion =
       lane.agentId === null &&
       (this.#deps.waitingForQuestion?.(lane.taskId) === true ||
-        (open.length > 0 &&
-          open.every(
+        (currentOpen.length > 0 &&
+          currentOpen.every(
             (run) => run.asked || this.#live.get(run.id)?.asked === true,
           )));
     if (
       !wake &&
-      !(delivery === "queue" && open.length > 0 && !waitingForQuestion)
+      !(delivery === "queue" && currentOpen.length > 0 && !waitingForQuestion)
     ) {
       return;
     }
@@ -1934,28 +1829,31 @@ export class TaskRunner implements TaskRuns {
     live: TaskConversation,
     ended: Ended,
   ): Promise<void> {
-    // Re-read live mutable fields on every evaluation so concurrent `detach()` or `#stop()`
-    // arriving while awaiting `this.#verify(reviewParentId)` are never lost.
+    // Re-read live mutable and DB run fields on every evaluation so concurrent
+    // `detach()`, `#stop()`, or `runs.running()` transitions across `await` are never stale.
     const settlementInput = (
       hasReviewVerifyError: boolean,
-    ): RunSettlementInput => ({
-      remote: live.remote,
-      opened: live.opened,
-      closing: this.#closing,
-      stopped: live.stopped,
-      endedStatus: ended.status,
-      hasEndedError: ended.error !== undefined,
-      hasReviewVerifyError,
-      reported: live.reported,
-      asked: live.asked,
-      inputStarted: live.inputStarted,
-      resumedGone: live.resumedGone,
-      role: run.role,
-      isExecutorLane: run.agentId === null,
-      runStatus: run.status,
-    });
+    ): TaskSettlementInput => {
+      const currentRun = this.#deps.runs.get(run.id);
+      return {
+        remote: live.remote,
+        opened: live.opened,
+        closing: this.#closing,
+        stopped: live.stopped,
+        endedStatus: ended.status,
+        hasEndedError: ended.error !== undefined,
+        hasReviewVerifyError,
+        reported: live.reported,
+        asked: live.asked,
+        inputStarted: live.inputStarted,
+        resumedGone: live.resumedGone,
+        role: run.role,
+        isExecutorLane: run.agentId === null,
+        runStatus: currentRun?.status ?? run.status,
+      };
+    };
     if (
-      resolveRunSettlement(settlementInput(false)).action ===
+      taskSettlementDecision(settlementInput(false)).action ===
       "detach_leave_running"
     ) {
       // The host stopped under a run that goes on on its machine: the run is left as it stands,
@@ -1972,7 +1870,7 @@ export class TaskRunner implements TaskRuns {
       this.#unwatch(run.id);
       reviewVerifyError = await this.#verify(reviewParentId);
     }
-    const settlement = resolveRunSettlement(
+    const settlement = taskSettlementDecision(
       settlementInput(
         reviewVerifyError !== undefined && reviewVerifyError !== "",
       ),
@@ -2216,20 +2114,42 @@ export class TaskRunner implements TaskRuns {
         cwd,
         this.#deps.machineOf,
       );
-      if (live.stopped) {
+      if (live.stopped !== undefined) {
         return { ended: { status: "interrupted" } };
       }
-      if (review.review_task_id === null) {
-        if (review.conversation_id === null) {
-          chats.reviewChat(parentTask, agent.id);
+      const liveParent = tasks.get(parentTaskId);
+      const liveReviewTask =
+        task.id === parentTaskId ? liveParent : tasks.get(task.id);
+      const liveReview = reviews.row(parentTaskId);
+      if (
+        liveParent === undefined ||
+        liveReviewTask === undefined ||
+        liveReview === undefined ||
+        liveParent.archivedAt !== null ||
+        (liveParent.status !== "in_progress" &&
+          liveParent.status !== "later") ||
+        (liveReviewTask.id !== parentTaskId &&
+          (liveReviewTask.archivedAt !== null ||
+            liveReviewTask.status === "cancelled")) ||
+        liveReview.phase === "cancelled" ||
+        liveReview.phase === "passed" ||
+        liveReview.phase === "escalated"
+      ) {
+        return {
+          ended: { status: "failed", error: "The review target changed." },
+        };
+      }
+      if (liveReview.review_task_id === null) {
+        if (liveReview.conversation_id === null) {
+          chats.reviewChat(liveParent, agent.id);
         }
       } else {
-        const reviewChatId = engine.conversations.taskChatId(task.id);
+        const reviewChatId = engine.conversations.taskChatId(liveReviewTask.id);
         if (reviewChatId !== undefined) {
-          reviews.setConversation(parentTask.id, reviewChatId);
+          reviews.setConversation(liveParent.id, reviewChatId);
         }
       }
-      return live.start(task, agent, {
+      return live.start(liveReviewTask, agent, {
         cwd,
         fixed: { prompt: reviewPrompt },
         started: started(cwd, parentTaskId),
@@ -2351,6 +2271,7 @@ export class TaskRunner implements TaskRuns {
         },
       };
     }
+    const isStopped = (): boolean => live.stopped !== undefined;
     if (
       refused.mcpServers !== undefined ||
       refused.mcpServerCredentials !== undefined
@@ -2360,6 +2281,22 @@ export class TaskRunner implements TaskRuns {
           status: "failed",
           error: `${this.#deps.runtimeLabel(agent.runtime, agent.machineId)} takes no tools from the host, so an agent on it cannot report on a task. Give the task to an agent on another runtime.`,
         },
+      };
+    }
+    if (isStopped()) {
+      return { ended: { status: "interrupted" } };
+    }
+    const taskAfterProbe = tasks.get(run.taskId);
+    if (taskAfterProbe === undefined) {
+      return { ended: { status: "failed", error: "The task is gone." } };
+    }
+    const projectAfterProbe =
+      taskAfterProbe.projectId === null
+        ? undefined
+        : projects.get(taskAfterProbe.projectId);
+    if (projectAfterProbe === undefined) {
+      return {
+        ended: { status: "failed", error: "The task's project is gone." },
       };
     }
 
@@ -2407,6 +2344,9 @@ export class TaskRunner implements TaskRuns {
     if (task.layerMachineId !== undefined && task.layerMachineId !== "") {
       const cwd = layerTaskDirectory(this.#deps.dataDir, task.id);
       await mkdir(cwd, { recursive: true, mode: 0o700 });
+      if (isStopped()) {
+        return { ended: { status: "interrupted" } };
+      }
       for (const one of where) {
         one.cwd = cwd;
         delete one.description;
@@ -2425,40 +2365,57 @@ export class TaskRunner implements TaskRuns {
         index,
         { directory, workspace, previous },
       ] of targets.entries()) {
-        if (live.stopped !== undefined) {
+        if (isStopped()) {
           return { ended: { status: "interrupted" } };
         }
-        const branchName = previous.allocatedBranch ?? suggestedName;
         const primary = index === 0;
         const description = primary ? undefined : workspace.name;
-        const requested = board.baseFor(task, workspace.directoryId);
         const repoId = project.checkouts.find(
           (one) => one.directoryId === workspace.directoryId,
         )?.repoId;
         const repository =
           project.repos.find((repo) => repo.id === repoId)?.canonicalKey ??
           workspace.directoryId;
+        let requestedWhy: string | undefined = undefined;
         const allocateAndPrepare = async (): Promise<Awaited<
           ReturnType<typeof prepareRunWorktree>
         > | null> => {
+          const preLockTask = tasks.get(task.id) ?? task;
+          const preLockPrev =
+            preLockTask.workspaces.find(
+              (w) => w.directoryId === workspace.directoryId,
+            ) ?? previous;
+          const branchName = preLockPrev.allocatedBranch ?? suggestedName;
           const outcome = await this.#allocations.run(
             repository,
             branchName,
             async () => {
-              if (live.stopped !== undefined) {
+              if (isStopped()) {
                 return null;
               }
+              const liveTask = tasks.get(task.id);
+              if (liveTask === undefined) {
+                return null;
+              }
+              const livePrevious =
+                liveTask.workspaces.find(
+                  (w) => w.directoryId === workspace.directoryId,
+                ) ?? previous;
+              const liveBranchName =
+                livePrevious.allocatedBranch ?? suggestedName;
+              const requested = board.baseFor(liveTask, workspace.directoryId);
+              requestedWhy = requested.why;
               const result = await prepareRunWorktree(machine, {
                 project,
                 directory,
-                number: task.number,
+                number: liveTask.number,
                 primary,
-                branchName,
-                ...(previous.path === null
+                branchName: liveBranchName,
+                ...(livePrevious.path === null
                   ? {
                       reservedBranches: tasks.reservedBranches(
                         workspace.directoryId,
-                        task.id,
+                        liveTask.id,
                       ),
                     }
                   : {}),
@@ -2466,26 +2423,29 @@ export class TaskRunner implements TaskRuns {
                 ...(requested.baseTaskNumber === undefined
                   ? {}
                   : { baseTaskNumber: requested.baseTaskNumber }),
-                previous,
+                previous: livePrevious,
                 upstreamMachine: (number) =>
                   tasks.find(`#${number}`)?.machineId,
               });
               if (result.kind === "ready") {
                 const { worktree } = result;
                 if (
-                  previous.path !== worktree.path ||
-                  previous.branch !== worktree.branch ||
+                  livePrevious.path !== worktree.path ||
+                  livePrevious.branch !== worktree.branch ||
                   worktree.baseSync !== undefined
                 ) {
                   board.setWorktree(
-                    task.id,
+                    liveTask.id,
                     workspace.directoryId,
                     worktree.path,
                     worktree.branch,
                     worktree.baseSync,
                     worktree.created &&
-                      previous.branch === null &&
-                      matchesTaskBranchAllocation(branchName, worktree.branch),
+                      livePrevious.branch === null &&
+                      matchesTaskBranchAllocation(
+                        liveBranchName,
+                        worktree.branch,
+                      ),
                   );
                 }
               }
@@ -2494,7 +2454,6 @@ export class TaskRunner implements TaskRuns {
           );
           return outcome;
         };
-        const isStopped = (): boolean => live.stopped !== undefined;
         const sshMachineId = this.#elsewhere(machineId) ? machineId : null;
         let prepared = await allocateAndPrepare();
         if (
@@ -2525,7 +2484,7 @@ export class TaskRunner implements TaskRuns {
           return {
             ended: this.#noWorktree(
               prepared.error,
-              requested.why,
+              requestedWhy,
               run,
               sshMachineId,
               description,
@@ -2558,7 +2517,7 @@ export class TaskRunner implements TaskRuns {
       // fill a worktree as it makes it. Nothing of it fails the run — an install that could not be
       // made is a line in the log, and the executor installs what it needs as it always did.
       for (const { directory, workspace: one } of targets) {
-        if (live.stopped !== undefined) {
+        if (isStopped()) {
           return { ended: { status: "interrupted" } };
         }
         await machine.deps({
@@ -2568,10 +2527,17 @@ export class TaskRunner implements TaskRuns {
         });
       }
     }
+    if (isStopped()) {
+      return { ended: { status: "interrupted" } };
+    }
+    const liveTaskForStart = tasks.get(run.taskId);
+    if (liveTaskForStart === undefined) {
+      return { ended: { status: "failed", error: "The task is gone." } };
+    }
     return this.#withCheckpoints(
       machineId,
       layers,
-      live.start.bind(live, task, agent, {
+      live.start.bind(live, liveTaskForStart, agent, {
         where,
         started: started(first.cwd),
       }),

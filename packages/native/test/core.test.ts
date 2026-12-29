@@ -45,7 +45,14 @@ import {
   taskPendingDecision,
   taskRecoveryDecision,
   taskAwayDecision,
+  taskSettlementDecision,
   workspaceCleanupVerdict,
+  workspaceManualVerdict,
+  taskGraphEdgeState,
+  taskGraphDerive,
+  taskGraphGate,
+  taskGraphPropagate,
+  taskGraphCheckMutation,
   type WorkspaceVerdictRawInput,
 } from "../src/runtime.mjs";
 
@@ -57,7 +64,10 @@ declare const WebAssembly: {
     readonly exports: {
       readonly blood_alloc?: (size: number, align: number) => number;
       readonly blood_free?: (ptr: number, size: number) => void;
+      readonly yuki_task_queued?: (...args: number[]) => number;
+      readonly yuki_task_pending?: (...args: number[]) => number;
       readonly yuki_task_away?: (...args: number[]) => number;
+      readonly yuki_task_settlement?: (...args: number[]) => number;
       readonly yuki_workspace_verdict?: (...args: number[]) => number;
       readonly yuki_compare_state?: (...args: number[]) => number;
       readonly yuki_compare_range?: (...args: number[]) => number;
@@ -73,6 +83,8 @@ declare const WebAssembly: {
       readonly yuki_ssh_status_flags?: (...args: number[]) => number;
       readonly yuki_ssh_parse_directive?: (...args: number[]) => number;
       readonly yuki_ssh_parse_g?: (...args: number[]) => number;
+      readonly yuki_workspace_manual_verdict?: (...args: number[]) => number;
+      readonly yuki_task_graph_edge_state?: (...args: number[]) => number;
     };
   };
 };
@@ -800,8 +812,30 @@ it("evaluates Blood task lifecycle & workspace cleanup verdicts and fails closed
         10,
       ),
     ).toBe(6);
+    // Unknown task_status (>= 8) fails closed to unreadable (6), never falls through to idle remove.
+    expect(
+      rawExports.yuki_workspace_verdict(
+        0,
+        1,
+        1,
+        1,
+        8,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        30,
+      ),
+    ).toBe(6);
   }
-
   // P4 workspace Blood exports fail closed on invalid enum/mode/OOB inputs and handle large batches cleanly.
   expect(() => {
     Reflect.apply(classifyComparisonDecision, undefined, [
@@ -984,4 +1018,232 @@ it("evaluates Blood task lifecycle & workspace cleanup verdicts and fails closed
       rawExports.blood_free(ptr, 64);
     }
   }
+
+  // Unknown dep_gate in raw task_queued / task_pending fails closed (never starts).
+  expect(typeof rawExports.yuki_task_queued).toBe("function");
+  if (typeof rawExports.yuki_task_queued === "function") {
+    expect(rawExports.yuki_task_queued(1, 0, 1, 99, 0, 0, 0, 1, 0, 0)).toBe(2);
+  }
+  expect(typeof rawExports.yuki_task_pending).toBe("function");
+  if (typeof rawExports.yuki_task_pending === "function") {
+    expect(rawExports.yuki_task_pending(0, 1, 0, 0, 0, 1, 0, 0, 99, 0)).toBe(5);
+  }
+  // Raw yuki_workspace_manual_verdict fails closed on unknown facts_state (>= 4) and re-occupied leftovers.
+  expect(typeof rawExports.yuki_workspace_manual_verdict).toBe("function");
+  if (typeof rawExports.yuki_workspace_manual_verdict === "function") {
+    expect(
+      rawExports.yuki_workspace_manual_verdict(
+        1,
+        0,
+        1,
+        1,
+        0,
+        99,
+        1,
+        0,
+        0,
+        1,
+        1,
+      ),
+    ).toBe(5);
+    expect(
+      rawExports.yuki_workspace_manual_verdict(1, 1, 1, 1, 0, 1, 1, 0, 0, 1, 1),
+    ).toBe(9);
+  }
+  // Raw yuki_task_settlement fails closed (0xFFFF_FFFF) on invalid enum codes or undersized output.
+  expect(typeof rawExports.yuki_task_settlement).toBe("function");
+  if (
+    typeof rawExports.yuki_task_settlement === "function" &&
+    typeof rawExports.blood_alloc === "function" &&
+    typeof rawExports.blood_free === "function"
+  ) {
+    const outPtr = rawExports.blood_alloc(24, 16) >>> 0;
+    try {
+      expect(
+        rawExports.yuki_task_settlement(
+          0,
+          1,
+          0,
+          99,
+          3,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          1,
+          2,
+          outPtr,
+          6,
+        ) >>> 0,
+      ).toBe(4_294_967_295);
+      expect(
+        rawExports.yuki_task_settlement(
+          0,
+          1,
+          0,
+          0,
+          3,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          1,
+          2,
+          outPtr,
+          3,
+        ) >>> 0,
+      ).toBe(4_294_967_295);
+    } finally {
+      rawExports.blood_free(outPtr, 24);
+    }
+  }
+  // Raw yuki_task_graph_edge_state fails closed on unknown status (>= 8).
+  expect(typeof rawExports.yuki_task_graph_edge_state).toBe("function");
+  if (typeof rawExports.yuki_task_graph_edge_state === "function") {
+    expect(rawExports.yuki_task_graph_edge_state(8, 0) >>> 0).toBe(
+      4_294_967_295,
+    );
+  }
+
+  // Adapter checks for new Track T exports (settlement, manual cleanup, task graph).
+  expect(
+    taskSettlementDecision({
+      remote: true,
+      opened: true,
+      closing: true,
+      stopped: undefined,
+      endedStatus: "interrupted",
+      hasEndedError: false,
+      hasReviewVerifyError: false,
+      reported: false,
+      asked: false,
+      inputStarted: true,
+      resumedGone: false,
+      role: "executor",
+      isExecutorLane: true,
+      runStatus: "running",
+    }),
+  ).toEqual({ action: "detach_leave_running" });
+  expect(() => {
+    Reflect.apply(taskSettlementDecision, undefined, [
+      {
+        remote: false,
+        opened: true,
+        closing: false,
+        stopped: "bogus",
+        endedStatus: "completed",
+        hasEndedError: false,
+        hasReviewVerifyError: false,
+        reported: false,
+        asked: false,
+        inputStarted: true,
+        resumedGone: false,
+        role: "executor",
+        isExecutorLane: true,
+        runStatus: "running",
+      },
+    ]);
+  }).toThrow(RangeError);
+
+  expect(
+    workspaceManualVerdict({
+      isLeftover: true,
+      claimedNow: true,
+      machineOnline: true,
+      identityKnown: true,
+      running: false,
+      factsState: "present",
+      clean: true,
+      keepIgnoredFiles: true,
+      ignoredAtRisk: false,
+      discardChanges: true,
+      discardIgnoredFiles: true,
+    }),
+  ).toEqual({ action: "forget_reclaimed" });
+  expect(() => {
+    Reflect.apply(workspaceManualVerdict, undefined, [
+      {
+        isLeftover: false,
+        claimedNow: true,
+        machineOnline: true,
+        identityKnown: true,
+        running: false,
+        factsState: "bogus",
+        clean: true,
+        keepIgnoredFiles: true,
+        ignoredAtRisk: false,
+        discardChanges: false,
+        discardIgnoredFiles: false,
+      },
+    ]);
+  }).toThrow(RangeError);
+
+  expect(taskGraphEdgeState("in_review", false)).toBe("resolved");
+  expect(taskGraphEdgeState("in_review", true)).toBe("waiting");
+  expect(taskGraphEdgeState("cancelled", false)).toBe("cancelled");
+  expect(taskGraphDerive(["done", "cancelled"])).toEqual({
+    status: "done",
+    reason: "subtasks",
+  });
+  expect(taskGraphDerive(["cancelled"])).toEqual({
+    status: "blocked",
+    reason: "all_cancelled",
+  });
+  expect(taskGraphDerive(["later", "cancelled"])).toBeUndefined();
+  expect(
+    taskGraphGate([
+      {
+        targetIndex: 2,
+        targetStatus: "in_review",
+        requireDone: false,
+        inherited: false,
+      },
+      {
+        targetIndex: 2,
+        targetStatus: "in_review",
+        requireDone: true,
+        inherited: true,
+      },
+    ]),
+  ).toEqual({
+    state: "waiting",
+    edges: [{ index: 0, requireDone: true, state: "waiting" }],
+  });
+  expect(
+    taskGraphPropagate([
+      { parentIndex: null, status: "todo", runsWithChildren: false },
+      { parentIndex: 0, status: "todo", runsWithChildren: false },
+      { parentIndex: 1, status: "done", runsWithChildren: false },
+    ]),
+  ).toEqual([
+    { index: 1, status: "done", reason: "subtasks" },
+    { index: 0, status: "done", reason: "subtasks" },
+  ]);
+  expect(
+    taskGraphCheckMutation({
+      nodes: [
+        { parentIndex: null, runsWithChildren: false },
+        { parentIndex: null, runsWithChildren: false },
+      ],
+      edges: [{ fromIndex: 0, toIndex: 1 }],
+      mode: "edge",
+      subjectIndex: 1,
+      targetIndex: 0,
+    }),
+  ).toEqual({ kind: "cycle", cycle: [1, 0, 1] });
+  expect(() => {
+    taskGraphCheckMutation({
+      nodes: [{ parentIndex: null, runsWithChildren: false }],
+      edges: [],
+      mode: "edge",
+      subjectIndex: 0,
+      targetIndex: 99,
+    });
+  }).toThrow(RangeError);
 });

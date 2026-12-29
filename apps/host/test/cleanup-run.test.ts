@@ -1210,4 +1210,221 @@ describe("the rules at work against a machine", () => {
     expect(here.taken).toHaveLength(1);
     expect(here.taken[0]).not.toHaveProperty("deleteBranch");
   });
+
+  it("aborts manual leftover removal when a task re-occupies the path during await inspect", async () => {
+    const leftoverPath = "/worktrees/p1/reoccupied";
+    const key = `leftover:here:${leftoverPath}`;
+    const tasks: TaskRecord[] = [];
+    let inspectCount = 0;
+    let removeDeadCount = 0;
+    const here = machine("here", async () => {
+      inspectCount += 1;
+      // During the manual-remove inspect call, a live task claims this exact path!
+      if (inspectCount === 2) {
+        tasks.push(
+          doneTask({
+            id: "t-live",
+            number: 99,
+            status: "in_progress",
+            workspaces: [
+              { directoryId: "p1", path: leftoverPath, branch: "yuki/live" },
+            ],
+          }),
+        );
+      }
+      return clean;
+    });
+    here.leftovers = async () => ({
+      leftovers: [{ path: leftoverPath, projectId: "p1", number: 99 }],
+    });
+    here.removeDead = async () => {
+      removeDeadCount += 1;
+    };
+    const { cleanup } = yard({ machines: [here], tasks });
+    await cleanup.scan();
+    expect(inspectCount).toBe(1);
+
+    const { rows } = await cleanup.remove([key], {
+      discardChanges: true,
+      discardIgnoredFiles: true,
+    });
+    expect(inspectCount).toBe(2);
+    expect(rows).toEqual([{ key, outcome: "kept", cause: "missing" }]);
+    expect(here.taken).toHaveLength(0);
+    expect(removeDeadCount).toBe(0);
+  });
+
+  it("re-reads live task status, workspace identity, settings, and machine standing across await in cleanup.run", async () => {
+    // 1. Task reopened from done -> in_progress (and touched) during read 2: must keep with 0 takes.
+    const reopenedTask = doneTask();
+    let reads = 0;
+    const reopenMachine = machine("here", async () => {
+      reads += 1;
+      if (reads === 2) {
+        reopenedTask.status = "in_progress";
+        reopenedTask.updatedAt = NOW;
+      }
+      return clean;
+    });
+    const r1 = await yard({
+      machines: [reopenMachine],
+      tasks: [reopenedTask],
+      settings: { finished: true, merged: null, idle: null },
+    }).run();
+    expect(reads).toBe(2);
+    expect(r1).toMatchObject({
+      counts: { removed: 0, kept: 1, failed: 0 },
+      rows: [{ key: KEY, outcome: "kept", cause: "no-rule-matched" }],
+    });
+    expect(reopenMachine.taken).toHaveLength(0);
+
+    // 1b. Task timestamp refreshed to NOW during read 2 under merged rule: must keep as waiting with 0 takes.
+    const refreshedTask = doneTask({ status: "in_review" });
+    let mergedReads = 0;
+    const mergedMachine = machine("here", async () => {
+      mergedReads += 1;
+      if (mergedReads === 2) {
+        refreshedTask.updatedAt = NOW;
+      }
+      return clean;
+    });
+    const r1b = await yard({
+      machines: [mergedMachine],
+      tasks: [refreshedTask],
+      settings: { finished: false, merged: 1, idle: null },
+    }).run();
+    expect(mergedReads).toBe(2);
+    expect(r1b).toMatchObject({
+      counts: { removed: 0, kept: 1, failed: 0 },
+      rows: [
+        {
+          key: KEY,
+          outcome: "kept",
+          cause: "waiting",
+          rule: "merged",
+          waiting: { elapsedDays: 0, afterDays: 1 },
+        },
+      ],
+    });
+    expect(mergedMachine.taken).toHaveLength(0);
+
+    // 2. Workspace path identity changed during read 1: must keep as missing with 0 takes & 0 clearWorktree.
+    const movedTask = doneTask();
+    const moveMachine = machine("here", async () => {
+      movedTask.workspaces = [
+        {
+          directoryId: "p1",
+          path: "/worktrees/p1/task-1-recreated",
+          branch: "yuki/task-1",
+        },
+      ];
+      return clean;
+    });
+    const moveYard = yard({ machines: [moveMachine], tasks: [movedTask] });
+    const r2 = await moveYard.run();
+    expect(r2).toMatchObject({
+      counts: { removed: 0, kept: 1, failed: 0 },
+      rows: [{ key: KEY, outcome: "kept", cause: "missing" }],
+    });
+    expect(moveMachine.taken).toHaveLength(0);
+    expect(moveYard.asked).toEqual([]);
+
+    // 3. Machine goes offline during read 1: must keep as machine-offline with 0 takes.
+    let offlineReads = 0;
+    let isOnline = true;
+    const baseOffline = machine("here", async () => {
+      offlineReads += 1;
+      isOnline = false;
+      return clean;
+    });
+    const offlineMachine: Machine = {
+      ...baseOffline,
+      get online(): boolean {
+        return isOnline;
+      },
+    };
+    const r3 = await yard({ machines: [offlineMachine] }).run();
+    expect(offlineReads).toBe(1);
+    expect(r3).toMatchObject({
+      counts: { removed: 0, kept: 1, failed: 0 },
+      rows: [{ key: KEY, outcome: "kept", cause: "machine-offline" }],
+    });
+    expect(offlineMachine.taken).toHaveLength(0);
+
+    // 4. Cleanup rules switched off during read 1: must keep as rules-off with 0 takes.
+    let offReads = 0;
+    const offMachine = machine("here", async () => {
+      offReads += 1;
+      offYard.cleanup.setSettings({
+        finished: false,
+        merged: null,
+        idle: null,
+      });
+      return clean;
+    });
+    const offYard = yard({ machines: [offMachine] });
+    const r4 = await offYard.run();
+    expect(offReads).toBe(1);
+    expect(r4).toMatchObject({
+      counts: { removed: 0, kept: 1, failed: 0 },
+      rows: [{ key: KEY, outcome: "kept", cause: "rules-off" }],
+    });
+    expect(offMachine.taken).toHaveLength(0);
+  });
+
+  it("re-verifies live task status across await unmountLayer during LayerFS slot reclamation", async () => {
+    const path1 = "/worktrees/task-601";
+    const path2 = "/worktrees/task-602";
+    const task1 = doneTask({
+      id: "t601",
+      number: 601,
+      status: "done",
+      updatedAt: NOW - 2 * DAY,
+      workspaces: [{ directoryId: "p1", path: path1, branch: "yuki/601" }],
+    });
+    const task2 = doneTask({
+      id: "t602",
+      number: 602,
+      status: "done",
+      updatedAt: NOW - DAY,
+      workspaces: [{ directoryId: "p1", path: path2, branch: "yuki/602" }],
+    });
+    const unmountCalls: string[] = [];
+    const hostMachine = machine("dev", async () => clean);
+    hostMachine.leftovers = async (claimed) => ({
+      leftovers: [],
+      layerSlots: { mountedCount: 2, maxWorkspaces: 16, daemonRunning: true },
+      layerMounted: Object.fromEntries(claimed.map((p) => [p, true])),
+    });
+    hostMachine.unmountLayer = async (path) => {
+      unmountCalls.push(path);
+      // While unmounting task1, task2 is reopened to in_progress!
+      if (path === path1) {
+        task2.status = "in_progress";
+      }
+      return { outcome: "unmounted" };
+    };
+    const cleanup = new WorkspaceCleanup({
+      machines: () => [hostMachine],
+      tasks: () => [task1, task2],
+      projects: () => [devProject()],
+      running: () => false,
+      hasChildren: () => false,
+      letGo: () => {},
+      clearWorktree: () => true,
+      settings: { get: () => null, set: () => {} },
+      store: { readAll: () => [], run: () => ({ changes: 0 }) },
+      localRoot: "/worktrees",
+      now: () => NOW,
+    });
+    const res = await cleanup.unmountFinished("dev");
+    expect(unmountCalls).toEqual([path1]);
+    expect(res.counts).toEqual({
+      unmounted: 1,
+      skippedRunning: 1,
+      skippedBusy: 0,
+      skippedOther: 0,
+      failed: 0,
+    });
+  });
 });

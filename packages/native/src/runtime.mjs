@@ -11,14 +11,6 @@ import { createWorkspace } from "./workspace.mjs";
 const instantiate = factory(core);
 const shared = instantiate();
 
-export const {
-  taskQueuedDecision,
-  taskPendingDecision,
-  taskRecoveryDecision,
-  taskAwayDecision,
-  workspaceCleanupVerdict,
-} = createTaskRules(shared);
-
 function allocate(api, length) {
   const ptr = api.blood_alloc(length, 16) >>> 0;
   if (!ptr) {
@@ -669,3 +661,18 @@ export const {
 
 export const { trimIncompleteUtf8Length, artifactPartPath, artifactLayout } =
   createArtifactLayout({ shared, withBuffer, scratch, liveView });
+
+export const {
+  taskQueuedDecision,
+  taskPendingDecision,
+  taskRecoveryDecision,
+  taskAwayDecision,
+  taskSettlementDecision,
+  workspaceCleanupVerdict,
+  workspaceManualVerdict,
+  taskGraphEdgeState,
+  taskGraphDerive,
+  taskGraphGate,
+  taskGraphPropagate,
+  taskGraphCheckMutation,
+} = createTaskRules({ shared, withBuffer, scratch });

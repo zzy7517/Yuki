@@ -757,6 +757,163 @@ export function taskRecoveryDecision(
   input: TaskRecoveryInput,
 ): TaskRecoveryDecision;
 export function taskAwayDecision(input: TaskAwayInput): TaskAwayDecision;
+
+export interface TaskSettlementInput {
+  readonly remote: boolean;
+  readonly opened: boolean;
+  readonly closing: boolean;
+  readonly stopped: "closing" | "failed" | "interrupt" | undefined;
+  readonly endedStatus: "completed" | "failed" | "interrupted";
+  readonly hasEndedError: boolean;
+  readonly hasReviewVerifyError: boolean;
+  readonly reported: boolean;
+  readonly asked: boolean;
+  readonly inputStarted: boolean;
+  readonly resumedGone: boolean;
+  readonly role: NativeRunRole;
+  readonly isExecutorLane: boolean;
+  readonly runStatus: NativeRunStatus;
+}
+
+export type TaskSettlementErrorSource =
+  | "review_verify"
+  | "host_restart"
+  | "stop_failed"
+  | "stop_interrupt"
+  | "stopped_outside"
+  | "ended"
+  | "none";
+
+export type TaskSettlementDecision =
+  | { readonly action: "detach_leave_running" }
+  | {
+      readonly action: "finish";
+      readonly status: "completed" | "failed" | "interrupted";
+      readonly errorSource: TaskSettlementErrorSource;
+      readonly warnStoppedOutside: boolean;
+      readonly clearInputs: boolean;
+      readonly clearInputsAsInterrupt: boolean;
+      readonly checkResumedContinuation: boolean;
+    };
+
+export function taskSettlementDecision(
+  input: TaskSettlementInput,
+): TaskSettlementDecision;
+
 export function workspaceCleanupVerdict(
   input: WorkspaceVerdictRawInput,
 ): WorkspaceVerdictRaw;
+
+export interface WorkspaceManualVerdictInput {
+  readonly isLeftover: boolean;
+  readonly claimedNow: boolean;
+  readonly machineOnline: boolean;
+  readonly identityKnown: boolean;
+  readonly running: boolean;
+  readonly factsState: "present" | "missing" | "unreadable" | null;
+  readonly clean: boolean;
+  readonly keepIgnoredFiles: boolean;
+  readonly ignoredAtRisk: boolean;
+  readonly discardChanges: boolean;
+  readonly discardIgnoredFiles: boolean;
+}
+
+export type WorkspaceManualVerdict =
+  | { readonly action: "remove" }
+  | { readonly action: "remove_dead" }
+  | { readonly action: "forget_and_remove" }
+  | { readonly action: "forget_reclaimed" }
+  | {
+      readonly action: "keep";
+      readonly cause:
+        | "machine-offline"
+        | "run-going"
+        | "missing"
+        | "unreadable"
+        | "uncommitted"
+        | "ignored-files";
+    };
+
+export function workspaceManualVerdict(
+  input: WorkspaceManualVerdictInput,
+): WorkspaceManualVerdict;
+
+export type NativeEdgeState = "resolved" | "waiting" | "cancelled";
+
+export function taskGraphEdgeState(
+  targetStatus: NativeTaskStatus,
+  requireDone: boolean,
+): NativeEdgeState;
+
+export interface TaskGraphDerived {
+  readonly status: NativeTaskStatus;
+  readonly reason: "subtasks" | "all_cancelled";
+}
+
+export function taskGraphDerive(
+  childStatuses: readonly NativeTaskStatus[],
+): TaskGraphDerived | undefined;
+
+export interface TaskGraphGateEdgeInput {
+  readonly targetIndex: number;
+  readonly targetStatus: NativeTaskStatus;
+  readonly requireDone: boolean;
+  readonly inherited: boolean;
+}
+
+export interface TaskGraphGateEdgeResult {
+  readonly index: number;
+  readonly requireDone: boolean;
+  readonly state: NativeEdgeState;
+}
+
+export interface TaskGraphGateResult {
+  readonly state: NativeDepGate;
+  readonly edges: TaskGraphGateEdgeResult[];
+}
+
+export function taskGraphGate(
+  edges: readonly TaskGraphGateEdgeInput[],
+): TaskGraphGateResult;
+
+export interface TaskGraphPropagateNodeInput {
+  readonly parentIndex: number | null;
+  readonly status: NativeTaskStatus;
+  readonly runsWithChildren: boolean;
+}
+
+export interface TaskGraphPropagateMove {
+  readonly index: number;
+  readonly status: NativeTaskStatus;
+  readonly reason: "subtasks" | "all_cancelled";
+}
+
+export function taskGraphPropagate(
+  nodes: readonly TaskGraphPropagateNodeInput[],
+): TaskGraphPropagateMove[];
+
+export interface TaskGraphMutationNodeInput {
+  readonly parentIndex: number | null;
+  readonly runsWithChildren: boolean;
+}
+
+export interface TaskGraphMutationEdgeInput {
+  readonly fromIndex: number;
+  readonly toIndex: number;
+}
+
+export type TaskGraphMutationCheck =
+  | { readonly kind: "ok" }
+  | { readonly kind: "self" }
+  | { readonly kind: "already_present" }
+  | { readonly kind: "ancestor" }
+  | { readonly kind: "descendant" }
+  | { readonly kind: "cycle"; readonly cycle: number[] };
+
+export function taskGraphCheckMutation(input: {
+  readonly nodes: readonly TaskGraphMutationNodeInput[];
+  readonly edges: readonly TaskGraphMutationEdgeInput[];
+  readonly mode: "edge" | "parent";
+  readonly subjectIndex: number;
+  readonly targetIndex: number;
+}): TaskGraphMutationCheck;

@@ -13,20 +13,26 @@ import { describe, expect, it } from "vitest";
 import { anyRuleOn, verdictOf, type VerdictInput } from "../src/tasks/cleanup";
 import {
   taskAwayDecision,
+  taskGraphCheckMutation,
+  taskGraphDerive,
+  taskGraphEdgeState,
+  taskGraphGate,
+  taskGraphPropagate,
   taskPendingDecision,
   taskQueuedDecision,
   taskRecoveryDecision,
+  taskSettlementDecision,
   workspaceCleanupVerdict,
+  workspaceManualVerdict,
   type TaskAwayInput,
   type TaskPendingInput,
   type TaskQueuedInput,
   type TaskRecoveryInput,
+  type TaskSettlementInput,
+  type WorkspaceManualVerdictInput,
   type WorkspaceVerdictRawInput,
 } from "@yuki/native";
-import {
-  resolveRunSettlement,
-  type RunSettlementInput,
-} from "../src/tasks/runner";
+import { TaskGraph, type GraphEdge, type GraphTask } from "../src/tasks/graph";
 
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = 1_800_000_000_000;
@@ -94,8 +100,8 @@ const baseAway = (over: Partial<TaskAwayInput> = {}): TaskAwayInput => ({
 });
 
 const baseSettlement = (
-  over: Partial<RunSettlementInput> = {},
-): RunSettlementInput => ({
+  over: Partial<TaskSettlementInput> = {},
+): TaskSettlementInput => ({
   remote: false,
   opened: true,
   closing: false,
@@ -144,10 +150,27 @@ describe("Track T dependency boundaries", () => {
     expect(runner).toMatch(/standing\(machineId:\s*string\)/u);
   });
 
-  it("keeps cleanup eligibility single-sourced in cleanup.ts via Blood workspaceCleanupVerdict", () => {
+  it("keeps cleanup eligibility single-sourced in cleanup.ts via Blood workspaceCleanupVerdict & workspaceManualVerdict", () => {
     const cleanup = readFileSync(join(tasksDir, "cleanup.ts"), "utf8");
     expect(cleanup).toMatch(/workspaceCleanupVerdict/u);
+    expect(cleanup).toMatch(/workspaceManualVerdict/u);
     expect(cleanup).not.toMatch(/cleanup-policy/u);
+  });
+
+  it("removes replaced TS branches from runner.ts, graph.ts, and status.ts", () => {
+    const runner = readFileSync(join(tasksDir, "runner.ts"), "utf8");
+    const graph = readFileSync(join(tasksDir, "graph.ts"), "utf8");
+    const status = readFileSync(join(tasksDir, "status.ts"), "utf8");
+    expect(runner).toMatch(/taskSettlementDecision/u);
+    expect(runner).not.toMatch(/function\s+resolveRunSettlement/u);
+    expect(graph).toMatch(/taskGraphCheckMutation/u);
+    expect(graph).toMatch(/taskGraphDerive/u);
+    expect(graph).toMatch(/taskGraphGate/u);
+    expect(graph).toMatch(/taskGraphPropagate/u);
+    expect(graph).not.toMatch(/const\s+DERIVATION\b/u);
+    expect(graph).not.toMatch(/#waitsFor\(/u);
+    expect(graph).not.toMatch(/#cycle\(/u);
+    expect(status).not.toMatch(/reviewedOrDone/u);
   });
 });
 
@@ -404,10 +427,10 @@ describe("restart recovery and remote resume (taskRecoveryDecision & taskAwayDec
   });
 });
 
-describe("interleaved cancel vs completion (resolveRunSettlement)", () => {
+describe("interleaved cancel vs completion (taskSettlementDecision)", () => {
   it("detaches opened remote runs untouched when host is closing", () => {
     expect(
-      resolveRunSettlement(
+      taskSettlementDecision(
         baseSettlement({
           remote: true,
           opened: true,
@@ -421,7 +444,7 @@ describe("interleaved cancel vs completion (resolveRunSettlement)", () => {
 
   it("lets completed win over interleaved user interrupt while overriding on closing or review verify error", () => {
     expect(
-      resolveRunSettlement(
+      taskSettlementDecision(
         baseSettlement({ stopped: "interrupt", endedStatus: "completed" }),
       ),
     ).toEqual({
@@ -435,7 +458,7 @@ describe("interleaved cancel vs completion (resolveRunSettlement)", () => {
     });
 
     expect(
-      resolveRunSettlement(
+      taskSettlementDecision(
         baseSettlement({ stopped: "interrupt", endedStatus: "interrupted" }),
       ),
     ).toMatchObject({
@@ -447,7 +470,7 @@ describe("interleaved cancel vs completion (resolveRunSettlement)", () => {
     });
 
     expect(
-      resolveRunSettlement(
+      taskSettlementDecision(
         baseSettlement({ stopped: "closing", endedStatus: "completed" }),
       ),
     ).toMatchObject({
@@ -459,7 +482,7 @@ describe("interleaved cancel vs completion (resolveRunSettlement)", () => {
     });
 
     expect(
-      resolveRunSettlement(
+      taskSettlementDecision(
         baseSettlement({
           role: "bug_review",
           hasReviewVerifyError: true,
@@ -474,7 +497,7 @@ describe("interleaved cancel vs completion (resolveRunSettlement)", () => {
     });
 
     expect(
-      resolveRunSettlement(
+      taskSettlementDecision(
         baseSettlement({
           endedStatus: "interrupted",
           hasEndedError: false,
@@ -489,7 +512,7 @@ describe("interleaved cancel vs completion (resolveRunSettlement)", () => {
     });
 
     expect(
-      resolveRunSettlement(
+      taskSettlementDecision(
         baseSettlement({
           endedStatus: "interrupted",
           hasEndedError: true,
@@ -692,5 +715,234 @@ describe("cleanup eligibility preservation when evidence is missing or stale", (
     expect(
       workspaceCleanupVerdict({ ...baseRaw, mergedDays: -1, quietDays: 0 }),
     ).toEqual({ action: "remove", rule: "merged" });
+  });
+});
+
+const baseManual = (
+  over: Partial<WorkspaceManualVerdictInput> = {},
+): WorkspaceManualVerdictInput => ({
+  isLeftover: false,
+  claimedNow: true,
+  machineOnline: true,
+  identityKnown: true,
+  running: false,
+  factsState: "present",
+  clean: true,
+  keepIgnoredFiles: true,
+  ignoredAtRisk: false,
+  discardChanges: false,
+  discardIgnoredFiles: false,
+  ...over,
+});
+
+const mkTask = (
+  id: string,
+  number: number,
+  over: Partial<GraphTask> = {},
+): GraphTask => ({
+  id,
+  number,
+  title: `Task ${number}`,
+  status: "todo",
+  projectId: "proj",
+  workspaceMode: "worktree",
+  parentId: null,
+  ...over,
+});
+
+describe("manual workspace cleanup eligibility (workspaceManualVerdict)", () => {
+  it("keeps workspaces on offline, unknown identity, running, re-occupied leftover, or unreadable facts", () => {
+    expect(
+      workspaceManualVerdict(baseManual({ machineOnline: false })),
+    ).toEqual({ action: "keep", cause: "machine-offline" });
+    expect(
+      workspaceManualVerdict(baseManual({ identityKnown: false })),
+    ).toEqual({ action: "keep", cause: "missing" });
+    expect(workspaceManualVerdict(baseManual({ running: true }))).toEqual({
+      action: "keep",
+      cause: "run-going",
+    });
+    expect(
+      workspaceManualVerdict(
+        baseManual({
+          isLeftover: true,
+          claimedNow: true,
+          discardChanges: true,
+          discardIgnoredFiles: true,
+        }),
+      ),
+    ).toEqual({ action: "forget_reclaimed" });
+    expect(
+      workspaceManualVerdict(
+        baseManual({ factsState: null, discardChanges: true }),
+      ),
+    ).toEqual({ action: "keep", cause: "unreadable" });
+    expect(
+      workspaceManualVerdict(
+        baseManual({
+          isLeftover: true,
+          claimedNow: false,
+          factsState: "unreadable",
+          discardChanges: false,
+        }),
+      ),
+    ).toEqual({ action: "keep", cause: "unreadable" });
+    expect(
+      workspaceManualVerdict(
+        baseManual({
+          isLeftover: true,
+          claimedNow: false,
+          factsState: "unreadable",
+          discardChanges: true,
+        }),
+      ),
+    ).toEqual({ action: "remove_dead" });
+    expect(
+      workspaceManualVerdict(
+        baseManual({
+          isLeftover: true,
+          claimedNow: false,
+          factsState: "missing",
+        }),
+      ),
+    ).toEqual({ action: "forget_and_remove" });
+    expect(
+      workspaceManualVerdict(
+        baseManual({ clean: false, discardChanges: false }),
+      ),
+    ).toEqual({ action: "keep", cause: "uncommitted" });
+    expect(
+      workspaceManualVerdict(
+        baseManual({
+          ignoredAtRisk: true,
+          keepIgnoredFiles: true,
+          discardIgnoredFiles: false,
+        }),
+      ),
+    ).toEqual({ action: "keep", cause: "ignored-files" });
+    expect(
+      workspaceManualVerdict(
+        baseManual({
+          clean: false,
+          ignoredAtRisk: true,
+          discardChanges: true,
+          discardIgnoredFiles: true,
+        }),
+      ),
+    ).toEqual({ action: "remove" });
+  });
+});
+
+describe("TaskGraph Blood algorithms (derive, propagate, gate, cycles)", () => {
+  it("detects direct, multi-hop, plan-expanded, inherited, and V-58 cycles without cloning", () => {
+    const tasks: GraphTask[] = [
+      mkTask("a", 1),
+      mkTask("b", 2),
+      mkTask("c", 3),
+      mkTask("p", 4),
+      mkTask("s1", 5, { parentId: "p" }),
+      mkTask("s2", 6, { parentId: "p" }),
+    ];
+    const edges: GraphEdge[] = [
+      { taskId: "a", dependsOnId: "b", requireDone: false },
+      { taskId: "b", dependsOnId: "c", requireDone: false },
+      { taskId: "s1", dependsOnId: "a", requireDone: false },
+    ];
+    const graph = new TaskGraph(tasks, edges);
+    expect(() => {
+      graph.checkEdge("c", "a");
+    }).toThrow(/that would close a cycle, #3 → #1 → #2 → #3$/u);
+    // c waiting on plan p expands to s1 -> a -> b -> c!
+    expect(() => {
+      graph.checkEdge("c", "p");
+    }).toThrow(/that would close a cycle, #3 → #5 → #1 → #2 → #3 \(a subtask/u);
+    // s2 cannot wait on its parent p, and p cannot wait on its child s2.
+    expect(() => {
+      graph.checkEdge("s2", "p");
+    }).toThrow(/it is part of it/u);
+    expect(() => {
+      graph.checkEdge("p", "s2");
+    }).toThrow(/its own subtask/u);
+    // Acyclic edge is permitted.
+    expect(() => {
+      graph.checkEdge("s2", "b");
+    }).not.toThrow();
+  });
+
+  it("propagates multi-level plan statuses deepest-first while preserving cancelled and runsWithChildren parents", () => {
+    const tasks: GraphTask[] = [
+      mkTask("root", 1, { status: "backlog" }),
+      mkTask("mid", 2, { parentId: "root", status: "todo" }),
+      mkTask("leaf1", 3, { parentId: "mid", status: "done" }),
+      mkTask("leaf2", 4, { parentId: "mid", status: "cancelled" }),
+      mkTask("workerParent", 5, {
+        status: "in_progress",
+        runsWithChildren: true,
+      }),
+      mkTask("workerChild", 6, { parentId: "workerParent", status: "done" }),
+      mkTask("cancelledParent", 7, { status: "cancelled" }),
+      mkTask("cancelledChild", 8, {
+        parentId: "cancelledParent",
+        status: "done",
+      }),
+      mkTask("allCancelledParent", 9, { status: "todo" }),
+      mkTask("goneChild", 10, {
+        parentId: "allCancelledParent",
+        status: "cancelled",
+      }),
+      mkTask("laterParent", 11, { status: "in_progress" }),
+      mkTask("laterChild", 12, { parentId: "laterParent", status: "later" }),
+    ];
+    const graph = new TaskGraph(tasks, []);
+    expect(graph.propagate()).toEqual([
+      { id: "mid", status: "done", reason: "subtasks" },
+      { id: "root", status: "done", reason: "subtasks" },
+      { id: "allCancelledParent", status: "blocked", reason: "all_cancelled" },
+    ]);
+    expect(taskGraphEdgeState("in_review", false)).toBe("resolved");
+    expect(taskGraphDerive(["in_review", "done"])).toEqual({
+      status: "in_review",
+      reason: "subtasks",
+    });
+    expect(
+      taskGraphGate([
+        {
+          targetIndex: 0,
+          targetStatus: "cancelled",
+          requireDone: false,
+          inherited: false,
+        },
+        {
+          targetIndex: 1,
+          targetStatus: "todo",
+          requireDone: false,
+          inherited: true,
+        },
+      ]),
+    ).toEqual({
+      state: "broken",
+      edges: [
+        { index: 0, requireDone: false, state: "cancelled" },
+        { index: 1, requireDone: false, state: "waiting" },
+      ],
+    });
+    expect(
+      taskGraphPropagate([
+        { parentIndex: null, status: "todo", runsWithChildren: false },
+        { parentIndex: 0, status: "done", runsWithChildren: false },
+      ]),
+    ).toEqual([{ index: 0, status: "done", reason: "subtasks" }]);
+    expect(
+      taskGraphCheckMutation({
+        nodes: [
+          { parentIndex: null, runsWithChildren: false },
+          { parentIndex: 0, runsWithChildren: false },
+        ],
+        edges: [],
+        mode: "parent",
+        subjectIndex: 0,
+        targetIndex: 1,
+      }),
+    ).toEqual({ kind: "descendant" });
   });
 });
