@@ -3,7 +3,7 @@
 - **Baseline commit**: `fd32486e` (`blood-migration-guide`)
 - **Blood toolchain**: `0.0.25` (`BLOOD_OFFLINE=1`, `BLOOD_CPU=generic`)
 - **Legacy dependency being retired**: `@botiverse/oar 0.159.1` (target state: **complete removal** from all workspaces, scripts, lockfiles, and runtime paths)
-- **Authoritative runtime sources**: [`packages/client-contracts/src/agent-runtime.ts`](../packages/client-contracts/src/agent-runtime.ts), [`packages/runtimes/src/offer.ts`](../packages/runtimes/src/offer.ts), [`packages/runtimes/src/cursor-cli.ts`](../packages/runtimes/src/cursor-cli.ts), [`packages/runtimes/src/agent-profiles.ts`](../packages/runtimes/src/agent-profiles.ts), [`packages/runtimes/src/leader.ts`](../packages/runtimes/src/leader.ts), [`packages/runtimes/src/native-library.ts`](../packages/runtimes/src/native-library.ts), and [`docs/oar-coverage.md`](oar-coverage.md).
+- **Authoritative runtime sources**: [`packages/client-contracts/src/agent-runtime.ts`](../packages/client-contracts/src/agent-runtime.ts), [`packages/runtimes/src/offer.ts`](../packages/runtimes/src/offer.ts), [`packages/runtimes/src/cursor-cli.ts`](../packages/runtimes/src/cursor-cli.ts), [`packages/runtimes/src/agent-profiles.ts`](../packages/runtimes/src/agent-profiles.ts), [`packages/runtimes/src/leader.ts`](../packages/runtimes/src/leader.ts), [`packages/runtimes/src/native-library.ts`](../packages/runtimes/src/native-library.ts), [`apps/host/src/runtime-adapters.ts`](../apps/host/src/runtime-adapters.ts), [`docs/acp-extensions.md`](acp-extensions.md), and [`docs/oar-coverage.md`](oar-coverage.md).
 
 ---
 
@@ -132,3 +132,12 @@ Each step below MUST pass isolated-directory offline/live verification against t
       - `packages/runtimes/package.json`
    5. Run `pnpm install` to regenerate `pnpm-lock.yaml` with **zero** `@botiverse/oar` records.
    6. Verify with `grep -rn "@botiverse/oar" apps/ packages/ scripts/ package.json pnpm-lock.yaml` returning 0 hits, and pass full `Commit gate` + `node scripts/native.mjs server:test` in a clean environment without OAR installed.
+
+---
+
+## 4. Lody Extension Protocol & External Adapter Discovery Wiring
+
+- **Authoritative Blood ACP + Lody Core 0.4.0 (`9fc8d81d`) protocol ledger**: see [`docs/acp-extensions.md`](acp-extensions.md) (covering `native/server/acp_{extensions,controls,input,subagents,usage}.blood`, unmodified `acp-extension-codex 1.12.0` & `acp-extension-claude 0.79.0` verification, differential Core tests, and `yuki-server broker` / `acp-run` integration).
+- **External Vendor Adapter & Tier-1 CLI discovery/isolation**: implemented in [`apps/host/src/runtime-adapters.ts`](../apps/host/src/runtime-adapters.ts) and verified by [`apps/host/test/blood-runtime-adapters-n2.test.ts`](../apps/host/test/blood-runtime-adapters-n2.test.ts):
+  - Maps `codex` -> `acp-extension-codex` (requiring `codex`, isolated via `CODEX_HOME`), `claude` -> `acp-extension-claude` (requiring `claude`, isolated via `CLAUDE_CONFIG_DIR`), Tier-1 native ACP CLIs (`opencode`, `antigravity`, `grok` via `GROK_HOME`, `vibe`, `codebuddy`, `devin`, `kimi`), and custom `acp.<slug>` (including `YUKI_ACP_COMMAND` / `YUKI_ACP_ARGS`).
+  - Validates regular executable files (`stat().isFile()` + `X_OK`) and `--version` output, scrubs ambient & `extraEnv` cross-account credentials and process-injection variables, rejects symlinked profile homes (including trailing slashes), enforces Leader eligibility/MCP filtering fail-closed, and reports exact missing dependencies with `fallbackToOar: false`.
