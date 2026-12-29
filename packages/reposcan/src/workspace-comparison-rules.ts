@@ -2,7 +2,10 @@ import {
   formatComparisonSnapshot,
   type WorkspaceComparison,
 } from "@yuki/client-contracts";
-import { isTaskBranchName, taskNumberFromBranch } from "./branches";
+import {
+  parseRemoteRefs as nativeParseRemoteRefs,
+  selectAutomaticComparisonTarget as nativeSelectAutomaticComparisonTarget,
+} from "@yuki/native";
 import { isValidBranchRef } from "./remote-git";
 import type { ComparisonOptions, WorkspaceGitResult } from "./workspace-types";
 
@@ -72,24 +75,10 @@ export function rowsOf(out: string): string[] {
 
 /**
  * Parse `git for-each-ref --format=%(refname)%09%(objectname)%09%(symref) refs/remotes/` output
- * into remote tracking ref OIDs and symbolic remote HEAD defaults.
+ * into remote tracking ref OIDs and symbolic remote HEAD defaults via Blood (`yuki_remote_refs`).
  */
 export function parseRemoteRefs(out: string): RemoteRefs {
-  const refs = new Map<string, string>();
-  const defaults = new Map<string, string>();
-  for (const row of rowsOf(out)) {
-    const [ref, oid, link] = row.split("\t");
-    if (ref === undefined || !ref.startsWith(REMOTE_PREFIX)) {
-      continue;
-    }
-    const name = ref.slice(REMOTE_PREFIX.length);
-    if (link !== undefined && link.startsWith(REMOTE_PREFIX)) {
-      defaults.set(name, link.slice(REMOTE_PREFIX.length));
-    } else if (oid !== undefined && oid !== "" && !name.endsWith("/HEAD")) {
-      refs.set(name, oid);
-    }
-  }
-  return { refs, defaults };
+  return nativeParseRemoteRefs(out);
 }
 
 export function automaticTarget(
@@ -100,10 +89,9 @@ export function automaticTarget(
 }
 
 /**
- * Shared automatic comparison branch selector used by both host and remote daemon.
- * Aligns with the project's default remote branch (`defaultBranch` / `origin/HEAD` / `<remote>/HEAD`
- * / `origin/main` / `origin/master`) ahead of non-explicit recorded base hints, and never lets a
- * task branch hijack the automatic baseline.
+ * Shared automatic comparison branch selector used by both host and remote daemon via Blood
+ * (`yuki_compare_target`). Aligns with the project's default remote branch ahead of non-explicit
+ * recorded base hints, and never lets a task branch hijack the automatic baseline.
  */
 export function selectAutomaticComparisonTarget(
   available: {
@@ -112,82 +100,7 @@ export function selectAutomaticComparisonTarget(
   },
   options?: AutomaticComparisonOptions,
 ): string | null {
-  const { defaults } = available;
-  const remote = options?.remoteName;
-  const refs =
-    remote !== undefined && remote !== ""
-      ? new Map(
-          [...available.refs].filter(([name]) => name.startsWith(`${remote}/`)),
-        )
-      : available.refs;
-  const branchOfRef = (name: string): string =>
-    available.refs.has(name) ? name.slice(name.indexOf("/") + 1) : name;
-  // An explicit or configured branch may share the task prefix. Legacy task references
-  // still encode a dependency in the branch name.
-  const baseline = (raw: string | null | undefined): string | undefined => {
-    const name = raw?.trim().replace(/^refs\/(heads|remotes)\//u, "") ?? "";
-    return name !== "" && taskNumberFromBranch(branchOfRef(name)) === undefined
-      ? name
-      : undefined;
-  };
-  const expand = (name: string | undefined): string[] => {
-    if (name === undefined || name === "") {
-      return [];
-    }
-    const list = [name];
-    if (refs.has(name)) {
-      return list;
-    }
-    const originCandidate = `origin/${name}`;
-    list.push(originCandidate);
-    for (const ref of refs.keys()) {
-      if (ref === originCandidate) {
-        continue;
-      }
-      const slash = ref.indexOf("/");
-      if (slash > 0 && ref.slice(slash + 1) === name) {
-        list.push(ref);
-      }
-    }
-    return list;
-  };
-  const hint = baseline(options?.base);
-  if (options?.explicitBase === true && hint !== undefined) {
-    const explicit = available.refs.has(hint)
-      ? hint
-      : expand(hint).find((name) => refs.has(name));
-    if (explicit !== undefined && explicit !== "") {
-      return explicit;
-    }
-  }
-  const configured = baseline(options?.defaultBranch);
-  if (configured !== undefined && configured !== "") {
-    return expand(configured).find((name) => refs.has(name)) ?? null;
-  }
-  const isTaskBranchRefName = (name: string): boolean =>
-    isTaskBranchName(branchOfRef(name), options?.taskBranchPrefix);
-  const safeHint =
-    hint !== undefined && !isTaskBranchRefName(hint) ? hint : undefined;
-  const candidates = [
-    defaults.get(`${remote ?? "origin"}/HEAD`),
-    ...defaults.values(),
-    "origin/main",
-    "origin/master",
-    ...[...refs.keys()].filter((name) => /^[^/]+\/(main|master)$/u.test(name)),
-    ...(safeHint !== undefined && safeHint !== "" ? expand(safeHint) : []),
-  ];
-  const chosen = candidates.find(
-    (name): name is string =>
-      name !== undefined &&
-      name !== "" &&
-      refs.has(name) &&
-      !isTaskBranchRefName(name),
-  );
-  if (chosen !== undefined && chosen !== "") {
-    return chosen;
-  }
-  const nonTask = [...refs.keys()].filter((name) => !isTaskBranchRefName(name));
-  return nonTask.length === 1 ? (nonTask[0] ?? null) : null;
+  return nativeSelectAutomaticComparisonTarget(available, options);
 }
 
 /** Prefer an explicit saved comparison selection ahead of automatic target selection. */

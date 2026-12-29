@@ -34,8 +34,8 @@ import {
   WORKTREE_DEFAULT_REMOTE_GOLDEN,
 } from "./fixtures/workspace-comparison-golden";
 
-describe("pure rule boundary isolation (G1)", () => {
-  it("keeps pure comparison and worktree-base rule modules free of Node I/O and Wasm imports", () => {
+describe("pure rule boundary isolation (G2)", () => {
+  it("delegates pure comparison and worktree-base rules to @yuki/native with zero Node I/O or async code", () => {
     for (const file of [
       "workspace-comparison-rules.ts",
       "worktree-base-rules.ts",
@@ -45,7 +45,7 @@ describe("pure rule boundary isolation (G1)", () => {
         "utf8",
       );
       expect(source).not.toMatch(/from\s+["']node:/u);
-      expect(source).not.toMatch(/from\s+["']@yuki\/native["']/u);
+      expect(source).toMatch(/from\s+["']@yuki\/native["']/u);
       expect(source).not.toMatch(/\basync\s+function\b/u);
     }
   });

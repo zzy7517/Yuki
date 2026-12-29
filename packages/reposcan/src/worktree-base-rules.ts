@@ -1,4 +1,9 @@
-import { isTaskBranchName, taskNumberFromBranch } from "./branches";
+import {
+  resolveDefaultRemoteCandidate as nativeResolveDefaultRemoteCandidate,
+  selectFallbackNonTaskRemote as nativeSelectFallbackNonTaskRemote,
+  splitRemoteShortName as nativeSplitRemoteShortName,
+} from "@yuki/native";
+import { taskNumberFromBranch } from "./branches";
 import {
   classifyRemoteGitOutput,
   hasAsciiControl,
@@ -90,32 +95,16 @@ export function parseUpstreamTrackingRef(
   return `${REMOTE_PREFIX}${remote}/${remoteBranch}`;
 }
 
-/** Split `<remote>/<branch>` against known remote names (longest match first for remotes with `/`). */
+/** Split `<remote>/<branch>` against known remote names (longest match first) via Blood (`yuki_worktree_base`). */
 export function splitRemoteShortName(
   remotes: readonly string[],
   shortName: string,
 ): DefaultRemoteCandidate | undefined {
-  const sorted = [...remotes].toSorted(
-    (left, right) => right.length - left.length,
-  );
-  const remote = sorted.find((name) => shortName.startsWith(`${name}/`));
-  if (remote === undefined) {
-    return undefined;
-  }
-  const remoteBranch = shortName.slice(remote.length + 1);
-  if (remoteBranch === "" || remoteBranch === "HEAD") {
-    return undefined;
-  }
-  return {
-    remote,
-    remoteBranch,
-    trackingRef: `${REMOTE_PREFIX}${remote}/${remoteBranch}`,
-    shortName: `${remote}/${remoteBranch}`,
-  };
+  return nativeSplitRemoteShortName(remotes, shortName);
 }
 
 /**
- * Select one remote branch before fetching when `base` is omitted:
+ * Select one remote branch before fetching when `base` is omitted via Blood (`yuki_worktree_base`):
  * 1. Project-configured `defaultBranch` (ignoring legacy task references)
  * 2. `origin/HEAD`, then any `<remote>/HEAD` symbolic ref
  * 3. `origin/main`, `origin/master`, then any `<remote>/(main|master)` tracking ref
@@ -127,60 +116,25 @@ export function resolveDefaultRemoteCandidate(
   configuredDefaultBranch?: string | null,
   taskBranchPrefix?: string,
 ): DefaultRemoteCandidate | undefined {
-  const preferred = remotes.includes("origin") ? "origin" : remotes[0];
-  if (preferred === undefined) {
-    return preferred;
-  }
-  const configured = configuredDefaultBranch
-    ?.trim()
-    .replace(/^refs\/(heads|remotes)\//u, "");
-  if (configured !== undefined && configured !== "" && configured !== "HEAD") {
-    const target =
-      splitRemoteShortName(remotes, configured) ??
-      splitRemoteShortName(remotes, `${preferred}/${configured}`);
-    // A user-selected baseline may share the task namespace, e.g. release/stable.
-    if (target && taskNumberFromBranch(target.remoteBranch) === undefined) {
-      return target;
-    }
-  }
-  for (const name of [
-    defaults.get("origin/HEAD"),
-    ...defaults.values(),
-    refs.has("origin/main") ? "origin/main" : undefined,
-    refs.has("origin/master") ? "origin/master" : undefined,
-    ...[...refs.keys()].filter((ref) => /^[^/]+\/(main|master)$/u.test(ref)),
-  ]) {
-    if (name === undefined || name === "") {
-      continue;
-    }
-    const target = splitRemoteShortName(remotes, name);
-    if (target && !isTaskBranchName(target.remoteBranch, taskBranchPrefix)) {
-      return target;
-    }
-  }
-  return undefined;
+  return nativeResolveDefaultRemoteCandidate(
+    remotes,
+    refs,
+    defaults,
+    configuredDefaultBranch,
+    taskBranchPrefix,
+  );
 }
 
 /**
  * When the main checkout sits on a task branch and no conventional default remote exists,
- * select the sole non-task remote-tracking branch if unique.
+ * select the sole non-task remote-tracking branch if unique via Blood (`yuki_worktree_base`).
  */
 export function selectFallbackNonTaskRemote(
   remotes: readonly string[],
   refs: ReadonlyMap<string, string>,
   taskBranchPrefix?: string,
 ): DefaultRemoteCandidate | undefined {
-  const nonTaskRemotes = [...refs.keys()].filter((name) => {
-    const parsed = splitRemoteShortName(remotes, name);
-    return (
-      parsed !== undefined &&
-      !isTaskBranchName(parsed.remoteBranch, taskBranchPrefix)
-    );
-  });
-  const [only] = nonTaskRemotes;
-  return nonTaskRemotes.length === 1 && only !== undefined
-    ? splitRemoteShortName(remotes, only)
-    : undefined;
+  return nativeSelectFallbackNonTaskRemote(remotes, refs, taskBranchPrefix);
 }
 
 /** Route an explicit or omitted `from` base specification into its resolution strategy. */

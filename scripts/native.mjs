@@ -91,6 +91,8 @@ if (mode === "test") {
       "packages/reposcan/test/native-scan.test.ts",
       "apps/host/test/nested.test.ts",
       "packages/reposcan/test/workspace-shared.test.ts",
+      "packages/reposcan/test/workspace-comparison-rules.test.ts",
+      "packages/reposcan/test/worktree.test.ts",
       "apps/host/test/native-pty.test.ts",
       "apps/host/test/terminal.test.ts",
       "apps/host/test/terminal-manager.test.ts",

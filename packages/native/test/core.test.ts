@@ -6,10 +6,13 @@ import { expect, it } from "vitest";
 import {
   eventPayloads,
   cell,
+  parseRemoteRefs,
   pathOrder,
   ptyStep,
   gitStatus,
+  resolveDefaultRemoteCandidate,
   searchLines,
+  selectAutomaticComparisonTarget,
   addUsage,
   quoteUsage,
   rasterFrame,
@@ -324,4 +327,29 @@ it("validates diffLineIds bounds and produces identical ops in scratch and heap 
     RangeError,
   );
   expect(() => diffLineIds(prev, curr, out, -1)).toThrow(RangeError);
+});
+
+it("parses large multi-batch remote ref sets and resolves workspace comparison & worktree-base rules in Blood", () => {
+  const lines = [
+    "refs/remotes/origin/HEAD\t0001\trefs/remotes/origin/main",
+    "refs/remotes/origin/main\t0001\t",
+    "refs/remotes/upstream/HEAD\t0002\trefs/remotes/upstream/develop",
+    "refs/remotes/upstream/develop\t0002\t",
+  ];
+  for (let i = 0; i < 600; i++) {
+    lines.push(`refs/remotes/origin/feat/中文-${String(i)}\t${String(i)}\t`);
+  }
+  const parsed = parseRemoteRefs(`${lines.join("\n")}\n`);
+  expect(parsed.refs.size).toBe(602);
+  expect(parsed.defaults.get("upstream/HEAD")).toBe("upstream/develop");
+  expect(
+    selectAutomaticComparisonTarget(parsed, { remoteName: "upstream" }),
+  ).toBe("upstream/develop");
+  expect(
+    resolveDefaultRemoteCandidate(
+      ["origin", "upstream"],
+      parsed.refs,
+      parsed.defaults,
+    ),
+  ).toMatchObject({ remote: "origin", remoteBranch: "main" });
 });

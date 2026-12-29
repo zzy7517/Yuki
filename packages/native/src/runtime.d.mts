@@ -198,3 +198,48 @@ export function rasterFrame(
       scanlines?: { data: Buffer; min: number; max: number } | undefined;
     }
   | undefined;
+
+export interface NativeRemoteCandidate {
+  readonly remote: string;
+  readonly remoteBranch: string;
+  readonly trackingRef: string;
+  readonly shortName: string;
+}
+
+export function parseRemoteRefs(text: string): {
+  refs: Map<string, string>;
+  defaults: Map<string, string>;
+};
+
+export function selectAutomaticComparisonTarget(
+  available: {
+    readonly refs: ReadonlyMap<string, string>;
+    readonly defaults: ReadonlyMap<string, string>;
+  },
+  options?: {
+    readonly remoteName?: string | undefined;
+    readonly defaultBranch?: string | null | undefined;
+    readonly base?: string | null | undefined;
+    readonly explicitBase?: boolean | undefined;
+    readonly taskBranchPrefix?: string | undefined;
+  },
+): string | null;
+
+export function splitRemoteShortName(
+  remotes: readonly string[],
+  shortName: string,
+): NativeRemoteCandidate | undefined;
+
+export function resolveDefaultRemoteCandidate(
+  remotes: readonly string[],
+  refs: ReadonlyMap<string, string>,
+  defaults: ReadonlyMap<string, string>,
+  configuredDefaultBranch?: string | null,
+  taskBranchPrefix?: string,
+): NativeRemoteCandidate | undefined;
+
+export function selectFallbackNonTaskRemote(
+  remotes: readonly string[],
+  refs: ReadonlyMap<string, string>,
+  taskBranchPrefix?: string,
+): NativeRemoteCandidate | undefined;

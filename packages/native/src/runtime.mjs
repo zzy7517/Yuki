@@ -1,6 +1,7 @@
 import { core } from "./core.gen.mjs";
 import { createMcpAria } from "./mcp-aria.mjs";
 import { factory } from "./wasm.mjs";
+import { createWorkspace } from "./workspace.mjs";
 
 const instantiate = factory(core);
 const shared = instantiate();
@@ -644,3 +645,11 @@ export function rasterFrame(bytes, mime, crc32) {
     }
   });
 }
+
+export const {
+  parseRemoteRefs,
+  selectAutomaticComparisonTarget,
+  splitRemoteShortName,
+  resolveDefaultRemoteCandidate,
+  selectFallbackNonTaskRemote,
+} = createWorkspace({ withText });
