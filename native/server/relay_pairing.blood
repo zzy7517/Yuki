@@ -47,6 +47,7 @@ pub enum RelayAuthResult {
     Committed { expires_at: i64 }
     DeviceRevoked
     HostNotFound
+    HostOffline
 }
 
 /// Outcome of verifying a paired device credential for host access.
@@ -129,7 +130,10 @@ pub fn relay_init_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError }
         "CREATE TABLE IF NOT EXISTS relay_hosts (relay_host_id TEXT PRIMARY KEY, host_x25519_pub TEXT NOT NULL, host_ed25519_pub TEXT NOT NULL, host_kind TEXT NOT NULL, relay_epoch INTEGER NOT NULL DEFAULT 1, registered_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS relay_invites (relay_host_id TEXT NOT NULL REFERENCES relay_hosts(relay_host_id) ON DELETE CASCADE, invite_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, uses_left INTEGER NOT NULL, cooldown_until INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, PRIMARY KEY (relay_host_id, invite_hash)); CREATE TABLE IF NOT EXISTS relay_device_credentials (relay_host_id TEXT NOT NULL REFERENCES relay_hosts(relay_host_id) ON DELETE CASCADE, device_id TEXT NOT NULL, device_name TEXT NOT NULL, device_pub_key TEXT NOT NULL, current_hash TEXT NOT NULL, current_expires_at INTEGER NOT NULL, grace_hash TEXT, grace_expires_at INTEGER, last_req_id TEXT, revoked_at INTEGER, updated_at INTEGER NOT NULL, PRIMARY KEY (relay_host_id, device_id));
          CREATE TEMP TABLE IF NOT EXISTS relay_live_hosts (
              relay_host_id TEXT PRIMARY KEY, conn_epoch INTEGER NOT NULL, connected_at INTEGER NOT NULL
-         );",
+         );
+         CREATE TEMP VIEW IF NOT EXISTS relay_online AS
+             SELECT h.relay_host_id FROM main.relay_hosts h JOIN relay_live_hosts l
+                 ON l.relay_host_id = h.relay_host_id AND l.conn_epoch = h.relay_epoch;",
     )?
 }
 
@@ -219,8 +223,7 @@ pub fn relay_disconnect_host(db: SqliteDb, relay_host_id: str, epoch: i64, now_m
 
 pub fn relay_is_host_online(db: SqliteDb, relay_host_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
-        "SELECT 1 FROM relay_hosts h JOIN temp.relay_live_hosts l
-         ON l.relay_host_id = h.relay_host_id AND l.conn_epoch = h.relay_epoch WHERE h.relay_host_id = ?1;",
+        "SELECT 1 FROM temp.relay_online WHERE relay_host_id = ?1;",
     )?
     defer stmt.finalize_quiet()
     stmt.bind_text(1, relay_host_id)?
@@ -254,8 +257,9 @@ pub fn relay_issue_invite(
         max_uses
     }
     db.with_transaction() {
-        if !relay_host_exists(db, relay_host_id)? {
-            fail ServerError.InvalidArg { detail: "host_not_found: $relay_host_id" }
+        if !relay_is_host_online(db, relay_host_id)? {
+            let reason = if relay_host_exists(db, relay_host_id)? { "host_offline" } else { "host_not_found" }
+            fail ServerError.InvalidArg { detail: "$reason: $relay_host_id" }
         }
         let del = db.prepare("DELETE FROM relay_invites WHERE relay_host_id = ?1 AND expires_at <= ?2;")?
         let derr: Option<ServerError> = try {
@@ -404,8 +408,8 @@ pub fn relay_authorize_device(
         fail ServerError.InvalidArg { detail: "device_id and resume_hash must be non-empty" }
     }
     db.with_transaction() {
-        if !relay_host_exists(db, req.relay_host_id)? {
-            return .HostNotFound
+        if !relay_is_host_online(db, req.relay_host_id)? {
+            return if relay_host_exists(db, req.relay_host_id)? { .HostOffline } else { .HostNotFound }
         }
         let sel = db.prepare(
             "SELECT current_hash, current_expires_at, grace_hash, grace_expires_at, last_req_id, revoked_at FROM relay_device_credentials WHERE relay_host_id = ?1 AND device_id = ?2;",
@@ -505,51 +509,23 @@ pub fn relay_revoke_device(
     now_ms: i64,
 ) -> bool needs { SqliteFfi } fails { ServerError } {
     db.with_transaction() {
-        if !relay_host_exists(db, relay_host_id)? {
+        if !relay_is_host_online(db, relay_host_id)? {
             return false
         }
-        let check = db.prepare(
-            "SELECT revoked_at FROM relay_device_credentials WHERE relay_host_id = ?1 AND device_id = ?2;",
-        )?
-        let already_revoked = false
-        let cerr: Option<ServerError> = try {
-            check.bind_text(1, relay_host_id)?
-            check.bind_text(2, device_id)?
-            if check.step()? is .Row {
-                if check.column_i64_opt(0)? is .Some(_) {
-                    already_revoked = true
-                }
-            }
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        check.finalize()?
-        if cerr is .Some(err) {
-            fail err
-        }
-        if already_revoked {
-            return false
-        }
-
         let stmt = db.prepare(
-            "INSERT INTO relay_device_credentials (relay_host_id, device_id, device_name, device_pub_key, current_hash, current_expires_at, grace_hash, grace_expires_at, last_req_id, revoked_at, updated_at) VALUES (?1, ?2, '', '', '', 0, NULL, NULL, NULL, ?3, ?4) ON CONFLICT(relay_host_id, device_id) DO UPDATE SET grace_hash = NULL, grace_expires_at = NULL, revoked_at = excluded.revoked_at, updated_at = excluded.updated_at WHERE relay_device_credentials.revoked_at IS NULL;",
+            "INSERT INTO relay_device_credentials
+                (relay_host_id, device_id, device_name, device_pub_key, current_hash, current_expires_at, revoked_at, updated_at)
+             VALUES (?1, ?2, '', '', '', 0, ?3, ?3)
+             ON CONFLICT(relay_host_id, device_id) DO UPDATE SET
+                grace_hash = NULL, grace_expires_at = NULL, revoked_at = excluded.revoked_at, updated_at = excluded.updated_at
+             WHERE relay_device_credentials.revoked_at IS NULL;",
         )?
-        let serr: Option<ServerError> = try {
-            stmt.bind_text(1, relay_host_id)?
-            stmt.bind_text(2, device_id)?
-            stmt.bind_i64(3, now_ms)?
-            stmt.bind_i64(4, now_ms)?
-            let _ = stmt.step()?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        stmt.finalize()?
-        if serr is .Some(err) {
-            fail err
-        }
-        true
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, relay_host_id)?
+        stmt.bind_text(2, device_id)?
+        stmt.bind_i64(3, now_ms)?
+        let _ = stmt.step()?
+        db.query_i64("SELECT changes()")? == 1
     }?
 }
 
@@ -564,57 +540,28 @@ pub fn relay_verify_device_access(
     if credential_hash.is_empty() {
         return .UnknownCredential
     }
-    if !relay_is_host_online(db, relay_host_id)? {
-        return .HostOffline
-    }
+    // Resolve the connection generation and the credential in one SQLite snapshot.
     let stmt = db.prepare(
-        "SELECT device_id, current_hash, current_expires_at, grace_hash, grace_expires_at, revoked_at FROM relay_device_credentials WHERE relay_host_id = ?1 AND (current_hash = ?2 OR grace_hash = ?2) LIMIT 1;",
+        "SELECT d.device_id, d.current_hash, d.current_expires_at, d.grace_hash, d.grace_expires_at, d.revoked_at
+         FROM temp.relay_online h LEFT JOIN relay_device_credentials d
+             ON d.relay_host_id = h.relay_host_id AND (d.current_hash = ?2 OR d.grace_hash = ?2)
+         WHERE h.relay_host_id = ?1 LIMIT 1;",
     )?
-    let decision: RelayAccessDecision = .UnknownCredential
-    let err_opt: Option<ServerError> = try {
-        stmt.bind_text(1, relay_host_id)?
-        stmt.bind_text(2, credential_hash)?
-        if stmt.step()? is .Row {
-            let dev_id = stmt.column_text(0)?
-            let cur_hash = stmt.column_text(1)?
-            let cur_exp = stmt.column_i64(2)
-            let g_hash = stmt.column_text_opt(3)?
-            let g_exp = stmt.column_i64_opt(4)?
-            let rev = stmt.column_i64_opt(5)?
-            if rev is .Some(_) {
-                decision = .DeviceRevoked
-            } else if cur_hash == credential_hash && cur_exp > now_ms {
-                decision = .AllowedCurrent { device_id: dev_id }
-            } else if g_hash is .Some(gh) {
-                if gh == credential_hash {
-                    match g_exp {
-                        .Some(ge) => {
-                            if ge > now_ms {
-                                decision = .AllowedGrace { device_id: dev_id }
-                            } else {
-                                decision = .CredentialExpired
-                            }
-                        },
-                        .None => {
-                            decision = .CredentialExpired
-                        },
-                    }
-                } else {
-                    decision = .CredentialExpired
-                }
-            } else {
-                decision = .CredentialExpired
-            }
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, relay_host_id)?
+    stmt.bind_text(2, credential_hash)?
+    if stmt.step()? is .Done { return .HostOffline }
+    let .Some(device_id) = stmt.column_text_opt(0)? else { return .UnknownCredential }
+    if !stmt.column_is_null(5)? { return .DeviceRevoked }
+    if stmt.column_text(1)? == credential_hash && stmt.column_i64(2) > now_ms {
+        return .AllowedCurrent { device_id }
+    }
+    if stmt.column_text_opt(3)? is .Some(grace) {
+        if grace == credential_hash && stmt.column_i64(4) > now_ms {
+            return .AllowedGrace { device_id }
         }
-        .None
-    } catch {
-        err => .Some(err),
     }
-    stmt.finalize()?
-    if err_opt is .Some(err) {
-        fail err
-    }
-    decision
+    .CredentialExpired
 }
 
 // --------------------------------------------------------------------------- Pair-Nonce Transport Isolation (Postmortem 128)
@@ -895,6 +842,7 @@ pub fn relay_run_probe(work_dir: str) -> (bool, bool, bool) needs { SqliteFfi } 
         // Register Mac Host and Standalone Devbox Host; take Mac Host OFFLINE.
         relay_register_host(db, "host-mac-1", "mac-x25519", "mac-ed25519", .MacHost, 1, 1000)?
         relay_register_host(db, "host-devbox-1", "dev-x25519", "dev-ed25519", .StandaloneDevbox, 1, 1000)?
+        relay_issue_invite(db, "host-mac-1", "inv-mac-1", 5000, 1, 1040)?
         relay_disconnect_host(db, "host-mac-1", 1, 1050)?
         if relay_is_host_online(db, "host-mac-1")? || !relay_is_host_online(db, "host-devbox-1")? {
             fail ServerError.Assertion { detail: "unexpected host online state" }
@@ -911,7 +859,6 @@ pub fn relay_run_probe(work_dir: str) -> (bool, bool, bool) needs { SqliteFfi } 
             fail ServerError.Assertion { detail: "host key mismatch must be rejected" }
         }
 
-        relay_issue_invite(db, "host-mac-1", "inv-mac-1", 5000, 1, 1100)?
         if relay_redeem_invite(db, "host-mac-1", "inv-mac-1", RELAY_INVITE_COOLDOWN_MS, 1200)? != .HostOffline {
             fail ServerError.Assertion { detail: "offline Mac host must reject invite redemption" }
         }
