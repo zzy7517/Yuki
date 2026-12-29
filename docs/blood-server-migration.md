@@ -1,10 +1,11 @@
 # Yuki 服务端 Blood 迁移手册
 
-**最终由 Blood Host 运行服务端，由 Blood 编写的 ACP 客户端驱动 Agent。Yuki 完全移除 `@botiverse/oar`。** 接手新一轮开发时，先读[第三阶段原生服务端计划](#native-server)。验收以生产入口、状态归属、旧实现退出和功能等价为准。第二阶段的 Wasm 规则和回放用例作为已有基础。
+**Blood Host 运行服务端。Yuki 用 Blood 实现 ACP Client 和 Lody 扩展协议，直接复用 LodyAI 的厂商 Adapter，最终彻底移除 `@botiverse/oar`。** 接手新一轮开发时，先读[第三阶段原生服务端计划](#native-server)。验收以生产入口、状态归属、旧实现退出和功能等价为准。第二阶段的 Wasm 规则和回放用例作为已有基础。
 
 **所有步骤以现有的 `blood-migration-guide` 为开发和集成分支。** 该分支已同步 #455–#459。开工时由 T01 按 N0 核验并发布实际开发基线 SHA。可直接在该分支开发，也可从这个 SHA 切出[临时 worktree](#native-branch) 并行开发。每项完成后都合回 `blood-migration-guide`，不单独向 `main` 交付。
 
 - [第三阶段 · 将 Yuki 服务端迁移到 Blood（N0–N7）](#native-server)
+- [N2 · Blood ACP Client、Lody 扩展与 Adapter 接入](#native-acp)
 - [13 个任务与联合验收](#native-parallel) · [按任务生成文件清单](#native-files)
 - [分支与临时 worktree](#native-branch) · [单项任务提示词](#native-prompt)
 - [第二阶段执行计划 P0 到 P6](#roadmap)
@@ -43,7 +44,10 @@ nsh 客户端 → 现有直连 / Relay → Blood Host
                                     ├─ 本机 Blood Broker
                                     └─ SSH → 远端 Blood daemon
 
-执行端 → Blood ACP 客户端 → Agent 的 ACP 入口
+本机或远端执行端 → Blood ACP Client（标准 ACP + 按需协商的 Lody 扩展）
+                    ├─ stdio → 原生支持 ACP 的 Agent
+                    ├─ stdio → acp-extension-codex → Codex App Server
+                    └─ stdio → acp-extension-claude → Claude Agent SDK
 插件调用 → 独立 JS 插件宿主（按需启动）
 ```
 
@@ -79,7 +83,7 @@ nsh 客户端 → 现有直连 / Relay → Blood Host
 | 任务              | 文件 | 拥有的状态与交付范围                                                                            | 首个验收场景与测试入口                                                                                     |
 | ----------------- | ---: | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | T01 主机与存储    |   55 | 进程、Broker 装配、鉴权、协议、数据库连接与迁移、构建发布。只提供事务能力，业务表由所属模块定义 | 并发启动只能有一个所有者，升级时旧会话可排空。`local-daemon`                                               |
-| T02 Agent Runtime |   45 | Blood ACP、OAR 退场、账号、安装能力、订阅读数、Agent 进程与取消回执                             | 同一会话只启动一个驱动，换账号不串用凭据。`runtime-bindings`                                               |
+| T02 Agent Runtime |   45 | Blood ACP Client、Lody 扩展、Adapter 进程与取消回执、账号、安装、订阅读数、OAR 退场             | 同一会话只启动一个驱动，换账号不串用凭据。`runtime-bindings`                                               |
 | T03 会话与记账    |   56 | 轮次、队列、子会话、事件折叠、游标、转录、请求与用量。记账模块仅消费显式增量                    | 回滚不前移游标，确认丢失不重复入账。`session-resilience`、`usage-transactions`                             |
 | T04 任务与蜂群    |   99 | 任务依赖、派发、工作区使用权、人工答复、蜂群协作与结算                                          | 依赖变化时阻止过期派发，并发清理与结算只生效一次。`task-invariants`、`swarms-integration`                  |
 | T05 项目与工作区  |   85 | 项目目录、仓库、Git、索引、Worktree、LayerFS 和磁盘操作                                         | 清理期间重新认领目录，旧请求不能删文件。`workspace-comparison`、`layerfs-slot-reclaim`                     |
@@ -296,22 +300,40 @@ cp -R native/transport "$work/probe"
 
 <a id="native-acp"></a>
 
-### N2 · 用 Blood 实现 ACP，逐个运行时移除 OAR（T02、T03）
+### N2 · 用 Blood 实现 ACP Client 和 Lody 扩展，复用厂商 Adapter（T02、T03）
 
 T02 负责 ACP 握手、能力协商、进程、输入输出和错误。T03 负责轮次、队列、提交位置与恢复。每个会话只允许一个驱动。启动结果未知时不得切换后端重试。
 
-**优先改造已有 Blood ACP 实现。** Yuki 是 ACP 客户端，连接外部 Agent。优先评估 [phil65/acp-blood](https://github.com/phil65/acp-blood) 的协议类型、编解码和客户端，参考 [phil65/agentblood](https://github.com/phil65/agentblood) 的进程连接、工具更新和权限交互。只引入服务端需要的部分，界面与会话调度留在 Yuki。两者均为候选，尚未引入依赖。
+#### 接入边界
+
+- **标准 ACP Client（Blood）**。T02 在执行机器上启动选定的 ACP 入口，通过 stdin/stdout 双向交换 JSON-RPC，统一处理分帧、请求关联、流式通知、审批、取消和退出。原生 ACP Agent 可直接连接。没有 Lody 扩展时，标准会话照常工作。
+- **Lody 扩展协议（Blood）**。按 [LodyAI/acp-extension-core](https://github.com/LodyAI/acp-extension-core/blob/main/README.zh.md) 实现客户端需要的能力协商、消息编解码和事件转换。优先使用标准 ACP 字段与方法，其次使用 `_meta.lody`，仅在契约规定时使用 `_lody/` 方法。扩展复用同一条 ACP 连接和请求表。Yuki 服务端无需加载上游 TypeScript Core。
+- **厂商 Adapter（外部进程）**。Codex 和 Claude 直接使用上游 [acp-extension-codex](https://github.com/LodyAI/acp-extension-codex) 和 [acp-extension-claude](https://github.com/LodyAI/acp-extension-claude)。由 Adapter 启动厂商服务或调用 SDK，维护私有协议转换。Yuki 只依赖其 ACP 接口，不移植厂商 SDK，不另写一层 Node 转发服务。Adapter 自身可使用 Node 或独立可执行文件。
+- **会话与记账（T03）**。T02 将协商结果和回执转换为 Yuki 的驱动能力与事件。T03 只消费这些事件，独占会话状态、恢复游标与用量账本。会话、任务和界面无须识别 `_lody/` 方法或按厂商名称判断能力。
+
+#### 实施与兼容性验证
+
+- [ ] 固定 [Core 0.4.0 参考提交](https://github.com/LodyAI/acp-extension-core/tree/9fc8d81d3bcda55a731d8ceea297b195f09b3109) 和各 Adapter 的实际版本。逐项记录扩展的声明方、版本、请求与回执、对应驱动事件和测试。用上游样例或脱敏录制帧做离线对照，升级时重放。
+- [ ] 先接通 Codex，再用 Claude 和纯标准 ACP Agent 验证同一客户端。分别测试双方支持、单方声明、无扩展和未知版本。按每项契约独立启用能力，未协商的扩展不发送。覆盖会话分叉、目标、压缩、额度和输入请求，按入口记录支持差异。
+- [ ] 子代理事件须双方声明 `subagentEvents`。用运行 ID 区分同一线程的不同执行，断流导致观测丢失时保留未知状态与输出不完整标记。列表、取消和读取输出各自协商。
+- [ ] 插话按协商的传输方式发送。用会话、轮次和 `steerId` 关联 `_lody/session/steer_applied`，区分请求已接收、实际注入和失败。换轮或重连后的迟到回执不得改变新一轮。见[驱动归属复盘](../postmortem/137-driver-turn-ownership.md)。
+- [ ] 用量按 `usageScopeId` 区分累计范围。`modelUsage` 已包含本次 `delta`，两者不能相加。向记账模块只交付一次增量，费用缺失保留未知。验证重复通知、重接和 Adapter 重启换范围，见[会话回放复盘](../postmortem/136-session-replay.md)。
+- [ ] 分别在本机和 SSH 目标机核对 Adapter 命令、版本、运行依赖、凭据归属及退出回收。保留现有 SSH 两文件部署，单独验证远端 Adapter 的安装与发现。依赖缺失时报告具体缺项，不切回 OAR。
+
+#### 标准 ACP 实现选型
+
+Yuki 是 ACP 客户端，连接外部 Agent。优先评估 [phil65/acp-blood](https://github.com/phil65/acp-blood) 的协议类型、编解码和客户端，参考 [phil65/agentblood](https://github.com/phil65/agentblood) 的进程连接、工具更新和权限交互。只引入服务端需要的部分，界面与会话调度留在 Yuki。两者均为候选，尚未引入依赖。
 
 - [ ] 对照现有 `native/server/acp_protocol.blood`、`acp_client.blood` 和 `acp_tests.blood`，列出可直接复用、需要修改和应删除的实现。选定上游后记录仓库、固定提交、许可证及署名要求、Blood 版本、本地补丁和同步方法。
 - [ ] 先用同一组 stdio 录制帧和离线 Agent 对照两版。覆盖协商、分片、流式输出、审批、取消、进程退出与恢复。沿用 T02 的驱动接口，替换重叠的编解码和请求管理，删除旧实现，避免同时维护两套 ACP 状态机。
 
-**现有路径与切换条件**
+#### 现有路径与 OAR 退出条件
 
 - [x] [Blood ACP 客户端](../native/server/acp_client.blood)与[协议实现](../native/server/acp_protocol.blood)已接入。用[离线进程](../native/server/acp_tests.blood)验证握手、分片、无效帧、乱序通知、审批归属和 stderr 限量脱敏。
 - [x] 过渡期从[执行端](../apps/remote/src/daemon/session-options.ts)分离 OAR 适配器，验证账号与 Leader 权限、启动参数及接回身份。当前 Blood 路径会拒绝显式图片输入。
-- [ ] 以[原运行时清单](oar-coverage.md)逐项记录可用的 ACP 命令、版本、认证、模型、图文、工具、审批、取消、子会话、用量和恢复。没有原生 ACP 入口的 Agent，先评估可用的独立 ACP 桥或实现缺失协议转换。保持账号隔离，未通过对照的运行时列明缺口，不静默降级或删除能力。
+- [ ] 以[原运行时清单](oar-coverage.md)逐项记录可用的 ACP 命令、版本、认证、模型、图文、工具、审批、取消、子会话、用量和恢复。对其余缺少原生 ACP 入口的 Agent，优先复用已有 Lody Adapter，未覆盖时再评估独立 ACP 桥。保持账号隔离，未通过对照的运行时列明缺口，不静默降级或删除能力。
 - [ ] 在隔离目录使用真实本地 ACP CLI 和模拟模型服务，按下方验收对照旧版本。核对流式输出、错误、进程退出、工具调用次数和恢复。无法离线验证的 CLI 单列。
-- [ ] 每个运行时切换后删除 OAR 注册、探测、启动、查询和类型引用。最后删除 `apps/remote/src/daemon/oar-adapter.ts`、Broker 的 OAR 分支、安装与打包脚本中的相关入口，以及 Host、Remote、`packages/runtimes` 等包的依赖和锁文件记录。历史对照使用旧提交，当前测试、基准和 CI 均须脱离 OAR。
+- [ ] 每个运行时切换后删除 OAR 注册、探测、启动、查询和类型引用。最后删除 `apps/remote/src/daemon/oar-adapter.ts`、Broker 的 OAR 分支、安装与打包脚本中的相关入口，以及 Host、Client、Remote、`packages/runtimes` 等包的依赖和锁文件记录。历史对照使用旧提交，当前测试、基准和 CI 均须脱离 OAR。
 
 **验收**。在未安装 OAR 且禁用旧会话入口的环境，从已有聊天入口和任务入口各跑一轮。授权后工具只在临时目录生成一份文件，拒绝后文件不存在。中途取消后没有遗留进程或挂起审批。核对实际由哪个进程处理每一步，确认没有绕回旧的 TS 会话主流程。
 
@@ -378,7 +400,7 @@ pnpm exec vitest run \
 - [x] [旧 Host 升级演练](blood-n7-sqlite-acceptance.md)验证同结构回滚保留已确认写入，结构或迁移校验值变化时停止自动降级。
 - [ ] 切换数据库前停止旧写入，排空或隔离旧代会话，验证备份可恢复。迁移失败不发布新服务。成功后核对行数、关联、游标及旧客户端行为。旧版本读不了新库时，先提供可验证的降级或数据转换方案，禁止用旧备份直接覆盖升级后新增的数据。
 - [ ] 桌面包逐架构检查签名、公证、安装后首次启动及升级。Linux 检查实际 libc 下限。若 SSH 远端随包增加原生文件，先提交版本协商、平台选择、校验、缓存与原子回滚方案并更新部署测试。保留未升级远端的两文件通道及中继体积约束。
-- [ ] 在无 OAR 的干净安装环境检查依赖树、桌面与 SSH 产物、进程树。关闭 Node Host 自动启动，经 Blood Host 和 Blood ACP 完成聊天、任务、工具审批、取消、重启和接回。终止 JS 插件宿主，确认无关会话继续。清除旧启动器、打包项、依赖和回退开关。
+- [ ] 在干净安装环境检查依赖树、桌面与 SSH 产物、进程树，确认无直接或间接 OAR 依赖、旧适配进程或回退入口。分别验证标准 ACP 直连和外部 Lody Adapter，记录实际启动命令及运行依赖。关闭 Node Host 自动启动，经 Blood Host 和 Blood ACP 完成聊天、任务、工具审批、取消、重启和接回。终止 JS 插件宿主，确认无关会话继续。清除旧启动器、打包项、依赖和回退开关。
 
 <a id="native-acceptance"></a>
 
@@ -414,7 +436,10 @@ blood-migration-guide 已同步 #455–#459。按 N0 核对 T01 发布的 [完�
 依赖方、失败语义、保留理由和待删符号。未分配文件、共享入口与契约变动先同 T01 协调。
 从真实入口到持久化、重启恢复和资源释放逐项验证。业务状态只由所属模块写入。
 在 Blood 接管完整行为后删除原实现、旧装配与重复缓存。禁止保留第二套业务判断。
-最终由 Blood ACP 驱动 Agent，移除 OAR 和适配进程。优先改造现有 Blood ACP 库，复用 T02 接口。旧版 OAR 仅供对照，禁止新增 OAR 依赖。浏览器实现延期。保留必要的 SDK 和平台边界，逐项说明用途。测试使用隔离目录。
+T02 用 Blood 实现 ACP Client 与 Lody 扩展，直接复用 LodyAI 的 Codex、Claude Adapter。
+按 N2 分别验证标准 ACP 和扩展路径。其他模块只依赖 T02 的驱动接口。
+逐个运行时移除 OAR，最终删除全部 OAR 依赖和 OAR 适配进程，保留独立的厂商 Adapter。
+浏览器实现延期。保留必要的 SDK 和平台边界，逐项说明用途。测试使用隔离目录。
 
 用相同输入比较基线与候选的结果、错误、顺序和副作用。真实调用方接通后禁用旧入口复验。
 交付基线和候选 SHA、调用链与删除清单、定向测试命令、实测性能、平台结果和回滚办法。
