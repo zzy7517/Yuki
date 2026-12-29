@@ -1,7 +1,7 @@
 import type { TaskRuntime } from "./task-runtime";
 import { messageOf } from "@yuki/host-core/store";
 import { DRAFT_ATTACHMENT_TTL } from "../attachments";
-import { anyRuleOn } from "./cleanup-policy";
+import { anyRuleOn } from "./cleanup";
 
 export function startMaintenance(runtime: TaskRuntime): void {
   const { offs } = runtime;

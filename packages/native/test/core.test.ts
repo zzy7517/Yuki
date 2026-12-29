@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { crc32 } from "node:zlib";
+import { crc32, inflateRawSync } from "node:zlib";
 import { expect, it } from "vitest";
 import {
   artifactLayout,
@@ -31,8 +31,20 @@ import {
   taskRecoveryDecision,
   taskAwayDecision,
   workspaceCleanupVerdict,
+  type WorkspaceVerdictRawInput,
 } from "../src/runtime.mjs";
-import { createTaskRules } from "../src/tasks.mjs";
+
+declare const WebAssembly: {
+  readonly Module: new (bytes: Uint8Array) => object;
+  readonly Instance: new (
+    mod: object,
+  ) => {
+    readonly exports: {
+      readonly yuki_task_away?: (...args: number[]) => number;
+      readonly yuki_workspace_verdict?: (...args: number[]) => number;
+    };
+  };
+};
 
 it("keeps line delivery and usage counters valid across nested memory growth", () => {
   const totals = new Float64Array(23);
@@ -478,72 +490,228 @@ it("evaluates Blood task lifecycle & workspace cleanup verdicts and fails closed
     }),
   ).toEqual({ action: "resume" });
 
-  expect(
-    workspaceCleanupVerdict({
-      isLeftover: false,
-      machineOnline: true,
-      factsState: "present",
-      hasTask: true,
-      taskStatus: "in_review",
-      archived: false,
-      hasChildren: false,
-      running: false,
-      finishedOn: false,
-      mergedDays: 3,
-      idleDays: null,
-      keepIgnoredFiles: true,
-      aheadZero: true,
-      clean: true,
-      ignoredAtRisk: false,
-      quietDays: 1,
-    }),
-  ).toEqual({
+  const baseVerdict: WorkspaceVerdictRawInput = {
+    isLeftover: false,
+    machineOnline: true,
+    factsState: "present",
+    hasTask: true,
+    taskStatus: "in_review",
+    archived: false,
+    hasChildren: false,
+    running: false,
+    finishedOn: false,
+    mergedDays: 3,
+    idleDays: null,
+    keepIgnoredFiles: true,
+    aheadZero: true,
+    clean: true,
+    ignoredAtRisk: false,
+    quietDays: 1,
+  };
+
+  expect(workspaceCleanupVerdict(baseVerdict)).toEqual({
     action: "keep",
     cause: "waiting",
     rule: "merged",
     waiting: { elapsedDays: 1, afterDays: 3 },
   });
 
-  // Unknown Wasm return codes must fail closed rather than silently allowing execution or removal.
-  const badRules = createTaskRules({
-    yuki_task_queued: () => 99,
-    yuki_task_pending: () => 99,
-    yuki_task_recovery: () => 99,
-    yuki_task_away: () => 99,
-    yuki_workspace_verdict: () => 99,
+  // Non-finite, fractional, negative non-null, and out-of-i32 day counts never coerce into false remove.
+  for (const quietDays of [
+    Number.NaN,
+    Number.NEGATIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+  ]) {
+    expect(
+      workspaceCleanupVerdict({ ...baseVerdict, mergedDays: 0, quietDays }),
+    ).toEqual({
+      action: "keep",
+      cause: "waiting",
+      rule: "merged",
+      waiting: { elapsedDays: quietDays, afterDays: 0 },
+    });
+    expect(
+      workspaceCleanupVerdict({
+        ...baseVerdict,
+        mergedDays: null,
+        idleDays: 0,
+        quietDays,
+      }),
+    ).toEqual({
+      action: "keep",
+      cause: "waiting",
+      rule: "idle",
+      waiting: { elapsedDays: quietDays, afterDays: 0 },
+    });
+  }
+  for (const mergedDays of [
+    Number.NaN,
+    Number.NEGATIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+  ]) {
+    expect(
+      workspaceCleanupVerdict({ ...baseVerdict, mergedDays, quietDays: 0 }),
+    ).toEqual({
+      action: "keep",
+      cause: "waiting",
+      rule: "merged",
+      waiting: { elapsedDays: 0, afterDays: mergedDays },
+    });
+  }
+  expect(
+    workspaceCleanupVerdict({ ...baseVerdict, mergedDays: 3.5, quietDays: 3 }),
+  ).toEqual({
+    action: "keep",
+    cause: "waiting",
+    rule: "merged",
+    waiting: { elapsedDays: 3, afterDays: 3.5 },
   });
-  expect(() =>
-    badRules.taskQueuedDecision({
-      isExecutorLane: true,
-      derivesStatus: false,
-      waitsForDeps: false,
-      depGate: "resolved",
-      laneBusy: false,
-      reviewGuarded: false,
-      cleanupTaking: false,
-      machineKnown: true,
-      isRemoteMachine: false,
-      machineStanding: "online",
+  expect(
+    workspaceCleanupVerdict({ ...baseVerdict, mergedDays: 3.5, quietDays: 4 }),
+  ).toEqual({ action: "remove", rule: "merged" });
+  expect(
+    workspaceCleanupVerdict({ ...baseVerdict, mergedDays: -1, quietDays: -2 }),
+  ).toEqual({
+    action: "keep",
+    cause: "waiting",
+    rule: "merged",
+    waiting: { elapsedDays: -2, afterDays: -1 },
+  });
+  expect(
+    workspaceCleanupVerdict({ ...baseVerdict, mergedDays: -1, quietDays: 0 }),
+  ).toEqual({ action: "remove", rule: "merged" });
+  expect(
+    workspaceCleanupVerdict({
+      ...baseVerdict,
+      mergedDays: 2_147_483_648,
+      quietDays: 7,
     }),
-  ).toThrow(RangeError);
-  expect(() =>
-    badRules.workspaceCleanupVerdict({
-      isLeftover: false,
-      machineOnline: true,
-      factsState: "present",
-      hasTask: true,
-      taskStatus: "done",
-      archived: false,
-      hasChildren: false,
-      running: false,
-      finishedOn: true,
-      mergedDays: null,
-      idleDays: null,
-      keepIgnoredFiles: true,
-      aheadZero: true,
-      clean: true,
-      ignoredAtRisk: false,
-      quietDays: 0,
+  ).toEqual({
+    action: "keep",
+    cause: "waiting",
+    rule: "merged",
+    waiting: { elapsedDays: 7, afterDays: 2_147_483_648 },
+  });
+  expect(
+    workspaceCleanupVerdict({
+      ...baseVerdict,
+      mergedDays: 3,
+      quietDays: -2_147_483_649,
     }),
-  ).toThrow(RangeError);
+  ).toEqual({
+    action: "keep",
+    cause: "waiting",
+    rule: "merged",
+    waiting: { elapsedDays: -2_147_483_649, afterDays: 3 },
+  });
+  expect(
+    workspaceCleanupVerdict({
+      ...baseVerdict,
+      mergedDays: 3,
+      quietDays: 2_147_483_648,
+    }),
+  ).toEqual({ action: "remove", rule: "merged" });
+
+  // Unknown input enums fail closed with RangeError.
+  expect(() => {
+    Reflect.apply(taskQueuedDecision, undefined, [
+      {
+        isExecutorLane: true,
+        derivesStatus: false,
+        waitsForDeps: false,
+        depGate: "bogus",
+        laneBusy: false,
+        reviewGuarded: false,
+        cleanupTaking: false,
+        machineKnown: true,
+        isRemoteMachine: false,
+        machineStanding: "online",
+      },
+    ]);
+  }).toThrow(RangeError);
+  expect(() => {
+    Reflect.apply(taskAwayDecision, undefined, [
+      {
+        runStatus: "running",
+        survivesRestart: true,
+        isRemoteMachine: true,
+        standing: "bogus",
+        role: "executor",
+        isExecutorLane: true,
+        hasSessionId: true,
+        reported: false,
+        asked: false,
+      },
+    ]);
+  }).toThrow(RangeError);
+  expect(() => {
+    Reflect.apply(workspaceCleanupVerdict, undefined, [
+      { ...baseVerdict, factsState: "bogus" },
+    ]);
+  }).toThrow(RangeError);
+
+  // Raw Wasm exports fail closed on unknown enum codes (standing >= 3 -> wait=1; facts_state >= 4 -> unreadable=6).
+  const coreSource = readFileSync(
+    join(import.meta.dirname, "../src/core.gen.mjs"),
+    "utf8",
+  );
+  const payloadMatch = /export const core =\s*"([^"]+)";/u.exec(coreSource);
+  expect(payloadMatch?.[1]).toBeDefined();
+  const wasmBytes = inflateRawSync(
+    Buffer.from(payloadMatch?.[1] ?? "", "base64"),
+  );
+  const rawExports = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes))
+    .exports;
+  expect(typeof rawExports.yuki_task_away).toBe("function");
+  expect(typeof rawExports.yuki_workspace_verdict).toBe("function");
+  if (typeof rawExports.yuki_task_away === "function") {
+    expect(rawExports.yuki_task_away(2, 1, 1, 3, 0, 1, 1, 0, 0)).toBe(1);
+    expect(rawExports.yuki_task_away(2, 1, 1, 99, 0, 1, 1, 0, 0)).toBe(1);
+  }
+  if (typeof rawExports.yuki_workspace_verdict === "function") {
+    expect(
+      rawExports.yuki_workspace_verdict(
+        0,
+        1,
+        4,
+        1,
+        5,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        0,
+        10,
+      ),
+    ).toBe(6);
+    expect(
+      rawExports.yuki_workspace_verdict(
+        0,
+        1,
+        99,
+        1,
+        5,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        0,
+        10,
+      ),
+    ).toBe(6);
+  }
 });

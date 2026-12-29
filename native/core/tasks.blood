@@ -28,9 +28,8 @@ priv const STANDING_TRYING: u32 = 1
 priv const STANDING_DOWN: u32 = 2
 
 // WorkspaceFactsState codes: 0=none, 1=present, 2=missing, 3=unreadable.
-priv const FACTS_NONE: u32 = 0
+priv const FACTS_PRESENT: u32 = 1
 priv const FACTS_MISSING: u32 = 2
-priv const FACTS_UNREADABLE: u32 = 3
 
 priv fn is_workable(status: u32) -> bool {
     status == TASK_TODO ||
@@ -140,6 +139,7 @@ pub fn task_recovery(
 }
 
 // Reaction of a tracked daemon/SSH run to its machine's standing.
+// Unknown standing codes (>= 3) fail closed to 1=wait instead of resuming.
 // Returns: 0=drop, 1=wait, 2=resume, 3=interrupt_away(continue=false), 4=interrupt_away(continue=true).
 @export("yuki_task_away")
 pub fn task_away(
@@ -154,7 +154,7 @@ pub fn task_away(
     asked: u32,
 ) -> u32 {
     if !is_executing(run_status) || survives == 0 { return 0 }
-    if standing == STANDING_TRYING { return 1 }
+    if standing == STANDING_ONLINE { return 2 }
     if standing == STANDING_DOWN {
         let check_cont = is_remote == 0 &&
             run_status == RUN_RUNNING &&
@@ -165,10 +165,12 @@ pub fn task_away(
             asked == 0
         return if check_cont { 4 } else { 3 }
     }
-    2
+    1
 }
 
 // Single-source workspace cleanup verdict shared by preview and execution passes.
+// Unknown facts_state codes (>= 4) fail closed to 6=unreadable.
+// Non-finite quiet_days or enabled day thresholds fail closed to waiting (16/17), never remove.
 // Returns:
 //   0..2  = remove (0=finished, 1=merged, 2=idle)
 //   3..9  = keep without rule (3=machine-offline, 4=missing, 5=run-going,
@@ -187,34 +189,36 @@ pub fn workspace_verdict(
     has_children: u32,
     running: u32,
     finished_on: u32,
-    merged_days: i32,
-    idle_days: i32,
+    has_merged: u32,
+    merged_days: f64,
+    has_idle: u32,
+    idle_days: f64,
     keep_ignored: u32,
     ahead_zero: u32,
     clean: u32,
     ignored_at_risk: u32,
-    quiet_days: i32,
+    quiet_days: f64,
 ) -> u32 {
     if machine_online == 0 { return 3 }
     if facts_state == FACTS_MISSING { return 4 }
     if has_task != 0 && running != 0 { return 5 }
-    if facts_state == FACTS_NONE || facts_state == FACTS_UNREADABLE { return 6 }
+    if facts_state != FACTS_PRESENT { return 6 }
     if is_leftover != 0 { return 7 }
-    if finished_on == 0 && merged_days < 0 && idle_days < 0 { return 8 }
+    if finished_on == 0 && has_merged == 0 && has_idle == 0 { return 8 }
     if has_task == 0 { return 9 }
 
     let finished_for_us = is_finished(task_status) && !(has_children != 0 && archived == 0)
     let rule: u32 = 99
     if finished_on != 0 && (finished_for_us || archived != 0) {
         rule = 0
-    } else if merged_days >= 0 && ahead_zero != 0 {
-        if quiet_days >= merged_days {
+    } else if has_merged != 0 && ahead_zero != 0 {
+        if quiet_days.is_finite() && merged_days.is_finite() && quiet_days >= merged_days {
             rule = 1
         } else {
             return 16
         }
-    } else if idle_days >= 0 {
-        if quiet_days >= idle_days {
+    } else if has_idle != 0 {
+        if quiet_days.is_finite() && idle_days.is_finite() && quiet_days >= idle_days {
             rule = 2
         } else {
             return 17
@@ -275,34 +279,57 @@ test "recovery and away standing rules" {
     assert task_recovery(RUN_RUNNING, 0, 1, 1, 0, 0, 2, 1, 1, 0, 0) == 3
     assert task_recovery(RUN_RUNNING, 0, 1, 1, 0, 0, 2, 1, 1, 1, 0) == 2
     assert task_recovery(RUN_RUNNING, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0) == 1
-    // Away standing transitions.
+    // Away standing transitions, including fail-closed on unknown standing codes (>= 3).
     assert task_away(RUN_RUNNING, 1, 1, STANDING_TRYING, 0, 1, 1, 0, 0) == 1
     assert task_away(RUN_RUNNING, 1, 1, STANDING_ONLINE, 0, 1, 1, 0, 0) == 2
     assert task_away(RUN_RUNNING, 1, 1, STANDING_DOWN, 0, 1, 1, 0, 0) == 3
     assert task_away(RUN_RUNNING, 1, 0, STANDING_DOWN, 0, 1, 1, 0, 0) == 4
+    assert task_away(RUN_RUNNING, 1, 1, 3, 0, 1, 1, 0, 0) == 1
+    assert task_away(RUN_RUNNING, 1, 1, 99, 0, 1, 1, 0, 0) == 1
     assert task_away(5, 1, 1, STANDING_ONLINE, 0, 1, 1, 0, 0) == 0
 }
 
 test "workspace cleanup verdict preserves on missing or unsafe evidence" {
-    // Offline, missing, running, unreadable, leftover, rules-off.
-    assert workspace_verdict(0, 0, 1, 1, TASK_DONE, 0, 0, 0, 1, -1, -1, 1, 1, 1, 0, 10) == 3
-    assert workspace_verdict(0, 1, 2, 1, TASK_DONE, 0, 0, 1, 1, -1, -1, 1, 1, 1, 0, 10) == 4
-    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 1, 1, -1, -1, 1, 1, 1, 0, 10) == 5
-    assert workspace_verdict(0, 1, 0, 1, TASK_DONE, 0, 0, 0, 1, -1, -1, 1, 1, 1, 0, 10) == 6
-    assert workspace_verdict(0, 1, 3, 1, TASK_DONE, 0, 0, 0, 1, -1, -1, 1, 1, 1, 0, 10) == 6
-    assert workspace_verdict(1, 1, 1, 0, 0, 0, 0, 0, 1, -1, -1, 1, 1, 1, 0, 10) == 7
-    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 0, 0, -1, -1, 1, 1, 1, 0, 10) == 8
+    // Offline, missing, running, unreadable (including unknown facts_state >= 4), leftover, rules-off.
+    assert workspace_verdict(0, 0, 1, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 3
+    assert workspace_verdict(0, 1, 2, 1, TASK_DONE, 0, 0, 1, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 4
+    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 1, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 5
+    assert workspace_verdict(0, 1, 0, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 6
+    assert workspace_verdict(0, 1, 3, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 6
+    assert workspace_verdict(0, 1, 4, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 6
+    assert workspace_verdict(0, 1, 99, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 6
+    assert workspace_verdict(1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 7
+    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 0, 0, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 8
     // Finished clean removes; uncommitted / ignored keep.
-    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 0, 1, -1, -1, 1, 1, 1, 0, 10) == 0
-    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 0, 1, -1, -1, 1, 1, 0, 0, 10) == 10
-    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 0, 1, -1, -1, 1, 1, 1, 1, 10) == 13
-    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 0, 1, -1, -1, 0, 1, 1, 1, 10) == 0
+    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 0
+    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 0, 0, 10.0) == 10
+    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 1, 10.0) == 13
+    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 0, 1, 1, 1, 10.0) == 0
     // Parent done with children waits for archive.
-    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 1, 0, 1, -1, -1, 1, 0, 1, 0, 10) == 9
-    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 1, 1, 0, 1, -1, -1, 1, 0, 1, 0, 10) == 0
+    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 1, 0, 1, 0, 0.0, 0, 0.0, 1, 0, 1, 0, 10.0) == 9
+    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 1, 1, 0, 1, 0, 0.0, 0, 0.0, 1, 0, 1, 0, 10.0) == 0
     // Merged waiting vs due, and idle waiting vs due.
-    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 3, -1, 1, 1, 1, 0, 1) == 16
-    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 3, -1, 1, 1, 1, 0, 3) == 1
-    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, -1, 7, 1, 0, 1, 0, 2) == 17
-    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, -1, 7, 1, 0, 1, 0, 7) == 2
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 3.0, 0, 0.0, 1, 1, 1, 0, 1.0) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 3.0, 0, 0.0, 1, 1, 1, 0, 3.0) == 1
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 0, 0.0, 1, 7.0, 1, 0, 1, 0, 2.0) == 17
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 0, 0.0, 1, 7.0, 1, 0, 1, 0, 7.0) == 2
+    // Non-finite, fractional, negative non-null, and out-of-i32 day counts never falsely remove.
+    let nan = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 0.0, 0, 0.0, 1, 1, 1, 0, nan) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 0.0, 0, 0.0, 1, 1, 1, 0, neg_inf) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 3.0, 0, 0.0, 1, 1, 1, 0, pos_inf) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, nan, 0, 0.0, 1, 1, 1, 0, 0.0) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, pos_inf, 0, 0.0, 1, 1, 1, 0, 0.0) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, neg_inf, 0, 0.0, 1, 1, 1, 0, 0.0) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 0, 0.0, 1, 0.0, 1, 0, 1, 0, nan) == 17
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 0, 0.0, 1, nan, 1, 0, 1, 0, 0.0) == 17
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 3.5, 0, 0.0, 1, 1, 1, 0, 3.0) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 3.5, 0, 0.0, 1, 1, 1, 0, 4.0) == 1
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, -1.0, 0, 0.0, 1, 1, 1, 0, -2.0) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, -1.0, 0, 0.0, 1, 1, 1, 0, 0.0) == 1
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 2147483648.0, 0, 0.0, 1, 1, 1, 0, 7.0) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 3.0, 0, 0.0, 1, 1, 1, 0, -2147483649.0) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 3.0, 0, 0.0, 1, 1, 1, 0, 2147483648.0) == 1
 }

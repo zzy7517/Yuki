@@ -41,6 +41,7 @@ import {
   type CommentDelivery,
   type TaskActor,
   type TaskBaseSyncView,
+  type TaskRunStatus,
   type MessageView,
 } from "@yuki/client-contracts";
 import {
@@ -50,7 +51,6 @@ import {
   taskRecoveryDecision,
   type TaskRecoveryDecision,
 } from "@yuki/native";
-import { resolveRunSettlement } from "./lifecycle";
 import type { BugReviews } from "./bug-review";
 import type { TaskChats } from "./chats";
 import { joinedReplyOf } from "../conversations/joined-replies";
@@ -117,6 +117,113 @@ const capitalized = (text: string): string =>
 
 /** What a run says when the process died under it. */
 const RUN_RESTART_TEXT = "The host restarted before this run finished.";
+
+export interface RunSettlementInput {
+  readonly remote: boolean;
+  readonly opened: boolean;
+  readonly closing: boolean;
+  readonly stopped: "closing" | "failed" | "interrupt" | undefined;
+  readonly endedStatus: "completed" | "failed" | "interrupted";
+  readonly hasEndedError: boolean;
+  readonly hasReviewVerifyError: boolean;
+  readonly reported: boolean;
+  readonly asked: boolean;
+  readonly inputStarted: boolean;
+  readonly resumedGone: boolean;
+  readonly role: "executor" | "reviewer" | "bug_review";
+  readonly isExecutorLane: boolean;
+  readonly runStatus: TaskRunStatus;
+}
+
+type SettlementErrorSource =
+  | "review_verify"
+  | "host_restart"
+  | "stop_failed"
+  | "stop_interrupt"
+  | "stopped_outside"
+  | "ended"
+  | "none";
+
+export type RunSettlementDecision =
+  | { readonly action: "detach_leave_running" }
+  | {
+      readonly action: "finish";
+      readonly status: "completed" | "failed" | "interrupted";
+      readonly errorSource: SettlementErrorSource;
+      readonly warnStoppedOutside: boolean;
+      readonly clearInputs: boolean;
+      readonly clearInputsAsInterrupt: boolean;
+      readonly checkResumedContinuation: boolean;
+    };
+
+/**
+ * Resolve interleaved stop, host-closing, and review-verification outcomes
+ * against natural turn completion (`TaskRunner.#end`).
+ */
+export function resolveRunSettlement(
+  input: RunSettlementInput,
+): RunSettlementDecision {
+  if (
+    input.remote &&
+    input.opened &&
+    input.endedStatus === "interrupted" &&
+    input.stopped === undefined &&
+    input.closing
+  ) {
+    return { action: "detach_leave_running" };
+  }
+
+  let status: "completed" | "failed" | "interrupted" = input.endedStatus;
+  let errorSource: SettlementErrorSource = input.hasEndedError
+    ? "ended"
+    : "none";
+
+  if (input.hasReviewVerifyError) {
+    status = "failed";
+    errorSource = "review_verify";
+  }
+
+  if (input.stopped === "closing") {
+    status = "failed";
+    errorSource = "host_restart";
+  } else if (input.stopped === "failed" && status !== "completed") {
+    status = "failed";
+    errorSource = "stop_failed";
+  } else if (input.stopped === "interrupt" && status !== "completed") {
+    status = "interrupted";
+    errorSource = "stop_interrupt";
+  }
+
+  const warnStoppedOutside = status === "interrupted" && errorSource === "none";
+  if (warnStoppedOutside) {
+    errorSource = "stopped_outside";
+  }
+
+  const clearInputs =
+    input.role !== "bug_review" &&
+    input.stopped !== "closing" &&
+    (input.stopped !== undefined || !input.inputStarted);
+
+  const checkResumedContinuation =
+    input.resumedGone &&
+    input.stopped === undefined &&
+    !input.closing &&
+    !input.reported &&
+    !input.asked &&
+    input.role === "executor" &&
+    input.isExecutorLane &&
+    input.runStatus === "running";
+
+  return {
+    action: "finish",
+    status,
+    errorSource,
+    warnStoppedOutside,
+    clearInputs,
+    clearInputsAsInterrupt: input.stopped === "interrupt",
+    checkResumedContinuation,
+  };
+}
 
 /** What a run on an SSH machine says when the host that started again cannot reach the machine. */
 const MACHINE_AWAY_TEXT =
@@ -1827,13 +1934,18 @@ export class TaskRunner implements TaskRuns {
     live: TaskConversation,
     ended: Ended,
   ): Promise<void> {
-    const settlementBase = {
+    // Re-read live mutable fields on every evaluation so concurrent `detach()` or `#stop()`
+    // arriving while awaiting `this.#verify(reviewParentId)` are never lost.
+    const settlementInput = (
+      hasReviewVerifyError: boolean,
+    ): RunSettlementInput => ({
       remote: live.remote,
       opened: live.opened,
       closing: this.#closing,
       stopped: live.stopped,
       endedStatus: ended.status,
       hasEndedError: ended.error !== undefined,
+      hasReviewVerifyError,
       reported: live.reported,
       asked: live.asked,
       inputStarted: live.inputStarted,
@@ -1841,12 +1953,10 @@ export class TaskRunner implements TaskRuns {
       role: run.role,
       isExecutorLane: run.agentId === null,
       runStatus: run.status,
-    } as const;
+    });
     if (
-      resolveRunSettlement({
-        ...settlementBase,
-        hasReviewVerifyError: false,
-      }).action === "detach_leave_running"
+      resolveRunSettlement(settlementInput(false)).action ===
+      "detach_leave_running"
     ) {
       // The host stopped under a run that goes on on its machine: the run is left as it stands,
       // going there, for the host that starts after to take up (`detach`, `recover`).
@@ -1862,11 +1972,11 @@ export class TaskRunner implements TaskRuns {
       this.#unwatch(run.id);
       reviewVerifyError = await this.#verify(reviewParentId);
     }
-    const settlement = resolveRunSettlement({
-      ...settlementBase,
-      hasReviewVerifyError:
+    const settlement = resolveRunSettlement(
+      settlementInput(
         reviewVerifyError !== undefined && reviewVerifyError !== "",
-    });
+      ),
+    );
     if (settlement.action === "detach_leave_running") {
       this.#live.delete(run.id);
       return;

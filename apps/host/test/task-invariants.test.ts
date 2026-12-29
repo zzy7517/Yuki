@@ -1546,4 +1546,281 @@ describe("TaskRunner lifecycle invariants (T1)", () => {
       await world.stop();
     }
   }, 20_000);
+
+  it("re-reads live detach() and #stop() state after awaiting #verify() on bug_review runs", async () => {
+    const runScenario = async (scenario: {
+      readonly remote: boolean;
+      readonly turnStatus: "completed" | "failed" | "interrupted";
+      readonly duringVerify: "detach" | "interrupt";
+    }): Promise<{
+      readonly status: string | undefined;
+      readonly error: string | null | undefined;
+    }> => {
+      const actor = puppet("claude");
+      actor.play((emit) => {
+        if (scenario.turnStatus === "completed") {
+          emit({ kind: "turn_ended", outcome: { kind: "completed" } });
+          return;
+        }
+        if (scenario.turnStatus === "failed") {
+          emit({
+            kind: "turn_ended",
+            outcome: { kind: "failed", message: "Review crashed" },
+          });
+          return;
+        }
+        emit({ kind: "turn_ended", outcome: { kind: "aborted" } });
+      });
+      const world = await World.start({
+        runtimes: registryOf(actor.runtime),
+        taskRuns: false,
+      });
+      const verifyEntered = latch();
+      const allowVerify = latch();
+      try {
+        const repoDir = join(
+          world.dataDir,
+          `repo-verify-${scenario.remote ? "remote" : "local"}-${scenario.duringVerify}`,
+        );
+        initGitRepo(repoDir);
+        const { project } = await world.project(repoDir);
+        const worker = await world.agent("Reviewer", "claude");
+        const board = world.host.product.tasks.board;
+        const tasks = new TaskStore(world.host.store);
+        const runs = new TaskRunStore(world.host.store);
+        const { tasks: createdList } = await world.call<TaskResults["create"]>(
+          "tasks",
+          "create",
+          {
+            projectId: project.id,
+            tasks: [{ title: "Bug review target", assignee: worker.id }],
+          },
+        );
+        const task = expectPresent(createdList[0]);
+        const conversationId = expectPresent(task.executionConversationId);
+        const dirId = expectPresent(task.directoryIds?.[0]);
+        board.update(
+          task.id,
+          { status: "in_progress" },
+          { kind: "user", agentId: null },
+        );
+        tasks.setWorktree(task.id, dirId, repoDir, "main");
+
+        const machineId = "primary-local";
+        const execRun = runs.create(task.id, machineId, null, null, false);
+        runs.start(execRun.id);
+        runs.setSession(execRun.id, "exec-session", repoDir);
+        runs.running(execRun.id);
+        runs.finish(execRun.id, "completed", null);
+
+        const reviews = new BugReviews(world.host.store);
+        reviews.create(task.id, {
+          agentId: worker.id,
+          label: "Reviewer",
+          spec: { enabled: true },
+        });
+        reviews.setConversation(task.id, conversationId);
+        reviews.begin(task.id, "Please verify this change.");
+        reviews.prepare = async () => "Review prompt.";
+        reviews.restore = async () => {
+          verifyEntered.open();
+          await allowVerify.wait;
+          return false;
+        };
+
+        const warnings: string[] = [];
+        const baseSessions = world.host.product.sessions;
+        const runner = new TaskRunner({
+          store: world.host.store,
+          dataDir: world.dataDir,
+          chats: {
+            reserveReply: (cid, agentId, runId) => {
+              const reply = world.host.product.engine.timeline.append({
+                conversationId: cid,
+                kind: "message",
+                author: "agent",
+                agentId,
+                text: "",
+                status: "queued",
+                data: { runId },
+              });
+              return { reply, seen: reply.seq };
+            },
+            reviewChat: () => conversationId,
+          },
+          reviews,
+          engine: world.host.product.engine,
+          board,
+          tasks,
+          branchPrefix: () => "yuki",
+          cleanup: {
+            releaseTask: async () => ({
+              id: "c",
+              trigger: "finished",
+              startedAt: 0,
+              finishedAt: 0,
+              counts: { removed: 0, kept: 0, failed: 0 },
+              rows: [],
+            }),
+            run: async () => ({
+              id: "c",
+              trigger: "linked",
+              startedAt: 0,
+              finishedAt: 0,
+              counts: { removed: 0, kept: 0, failed: 0 },
+              rows: [],
+            }),
+            taking: () => false,
+            schedule: () => undefined,
+          },
+          runs,
+          agents: {
+            get: (id) =>
+              id === worker.id
+                ? {
+                    id: worker.id,
+                    name: "Reviewer",
+                    instructions: "",
+                    persona: "",
+                    runtime: "claude",
+                    model: null,
+                    thinkingLevel: null,
+                    machineId: null,
+                    systemRole: null,
+                    avatarSeed: null,
+                    avatarSeeds: [],
+                    createdAt: 0,
+                    updatedAt: 0,
+                  }
+                : undefined,
+          },
+          attachments: world.host.product.attachments,
+          machine: () => ({
+            id: "primary-local",
+            kind: "primary",
+            name: "Local",
+            status: "online",
+            fingerprint: null,
+            home: null,
+            os: null,
+            createdAt: 0,
+            lastSeenAt: null,
+          }),
+          machineOf: (): never => {
+            throw new Error("unexpected machineOf");
+          },
+          projects: {
+            get: (id) =>
+              id === project.id
+                ? {
+                    id: project.id,
+                    name: project.name,
+                    mode: "local",
+                    machineId,
+                    archived: false,
+                    description: "",
+                    directories: [],
+                    repos: [],
+                    checkouts: [],
+                  }
+                : undefined,
+          },
+          conversations: {
+            get: (id) => world.host.product.engine.conversations.get(id),
+          },
+          sessions: {
+            ensure: baseSessions.ensure.bind(baseSessions),
+            open: baseSessions.open.bind(baseSessions),
+            get: baseSessions.get.bind(baseSessions),
+            resumeTask: baseSessions.resumeTask.bind(baseSessions),
+            recoverUsage: async () => undefined,
+            runOver: () => undefined,
+            detachRemote: () => () => undefined,
+            refusedOf: async () => ({}),
+            takesImages: async () => false,
+            isDaemonHosted: () => scenario.remote,
+            isLocalBrokerOnline: () => false,
+          },
+          ssh: {
+            machineOf: (id) =>
+              id === "remote-ssh-1" ? { id: "remote-ssh-1" } : undefined,
+            standing: () => "online",
+            onChange: () => () => undefined,
+          },
+          runtimeLabel: (id) => id,
+          isFreeChat: () => false,
+          alreadyDelivered: () => false,
+          post: () => undefined,
+          warn: (message) => {
+            warnings.push(message);
+          },
+          reactToResults: () => false,
+        });
+
+        const reviewRun = runs.create(
+          task.id,
+          machineId,
+          null,
+          worker.id,
+          false,
+          "bug_review",
+        );
+        runner.attach();
+        await verifyEntered.wait;
+
+        if (scenario.duringVerify === "detach") {
+          const detaching = runner.detach();
+          allowVerify.open();
+          await detaching;
+        } else {
+          runner.interrupt(task.id, reviewRun.id);
+          allowVerify.open();
+          await runner.settled(reviewRun.id);
+          await runner.detach();
+        }
+        const finalRun = runs.get(reviewRun.id);
+        expect(warnings).toEqual([]);
+        return { status: finalRun?.status, error: finalRun?.error };
+      } finally {
+        allowVerify.open();
+        await world.stop();
+      }
+    };
+
+    // 1. Local bug_review run receiving detach() during #verify must fail as host restart, not complete.
+    expect(
+      await runScenario({
+        remote: false,
+        turnStatus: "completed",
+        duringVerify: "detach",
+      }),
+    ).toEqual({
+      status: "failed",
+      error: "The host restarted before this run finished.",
+    });
+
+    // 2. Local bug_review run receiving #stop() during #verify must settle as interrupted by user.
+    expect(
+      await runScenario({
+        remote: false,
+        turnStatus: "failed",
+        duringVerify: "interrupt",
+      }),
+    ).toEqual({
+      status: "interrupted",
+      error: "Stopped by the user.",
+    });
+
+    // 3. Remote bug_review run with interrupted turn receiving detach() during #verify reaches detach_leave_running.
+    expect(
+      await runScenario({
+        remote: true,
+        turnStatus: "interrupted",
+        duringVerify: "detach",
+      }),
+    ).toEqual({
+      status: "running",
+      error: null,
+    });
+  }, 20_000);
 });

@@ -1,5 +1,5 @@
 // Scalar Wasm adapter for native/core/tasks.blood.
-// All inputs are flat enums/booleans/integers (zero heap allocations, zero string copies)
+// All inputs are flat enums/booleans/f64 counts (zero heap allocations, zero string copies)
 // and all unknown input enums or Wasm return codes fail closed with RangeError.
 
 const TASK_STATUS = {
@@ -194,8 +194,10 @@ export function createTaskRules(api) {
         input.taskStatus === null
           ? 0
           : codeOf(TASK_STATUS, input.taskStatus, "taskStatus");
-      const mergedDays = input.mergedDays === null ? -1 : input.mergedDays;
-      const idleDays = input.idleDays === null ? -1 : input.idleDays;
+      const hasMerged = input.mergedDays !== null;
+      const hasIdle = input.idleDays !== null;
+      const mergedDays = hasMerged ? input.mergedDays : 0;
+      const idleDays = hasIdle ? input.idleDays : 0;
       const code = api.yuki_workspace_verdict(
         Number(input.isLeftover),
         Number(input.machineOnline),
@@ -206,7 +208,9 @@ export function createTaskRules(api) {
         Number(input.hasChildren),
         Number(input.running),
         Number(input.finishedOn),
+        Number(hasMerged),
         mergedDays,
+        Number(hasIdle),
         idleDays,
         Number(input.keepIgnoredFiles),
         Number(input.aheadZero),

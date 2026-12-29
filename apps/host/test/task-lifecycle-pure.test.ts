@@ -7,32 +7,26 @@ import {
   type WorkspaceCleanupSettings,
   type WorkspaceFactsView,
 } from "@yuki/client-contracts";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import {
-  anyRuleOn,
-  evaluateManualLeftoverRemoval,
-  evaluateManualTaskRemoval,
-  nothingUncommitted,
-  ownsTaskBranch,
-  verdictOf,
-  type VerdictInput,
-} from "../src/tasks/cleanup-policy";
+import { anyRuleOn, verdictOf, type VerdictInput } from "../src/tasks/cleanup";
 import {
   taskAwayDecision,
   taskPendingDecision,
   taskQueuedDecision,
   taskRecoveryDecision,
+  workspaceCleanupVerdict,
   type TaskAwayInput,
   type TaskPendingInput,
   type TaskQueuedInput,
   type TaskRecoveryInput,
+  type WorkspaceVerdictRawInput,
 } from "@yuki/native";
 import {
   resolveRunSettlement,
   type RunSettlementInput,
-} from "../src/tasks/lifecycle";
+} from "../src/tasks/runner";
 
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = 1_800_000_000_000;
@@ -139,15 +133,9 @@ const baseSettings = (
 });
 
 describe("Track T dependency boundaries", () => {
-  it("keeps pure task lifecycle and cleanup-policy modules free of host/DB/SSH/Node I/O imports", () => {
-    for (const file of ["lifecycle.ts", "cleanup-policy.ts"]) {
-      const source = readFileSync(join(tasksDir, file), "utf8");
-      expect(source).not.toMatch(/from\s+["'][^"']*ssh\//u);
-      expect(source).not.toMatch(/from\s+["'][^"']*sessions\//u);
-      expect(source).not.toMatch(/from\s+["'][^"']*conversations\//u);
-      expect(source).not.toMatch(/from\s+["']@yuki\/host-core/u);
-      expect(source).not.toMatch(/from\s+["']node:/u);
-    }
+  it("keeps Track T collapsed without redundant lifecycle.ts or cleanup-policy.ts wrapper layers", () => {
+    expect(existsSync(join(tasksDir, "lifecycle.ts"))).toBe(false);
+    expect(existsSync(join(tasksDir, "cleanup-policy.ts"))).toBe(false);
   });
 
   it("ensures runner.ts consumes machine availability only via standing() and never imports ssh internals", () => {
@@ -156,11 +144,10 @@ describe("Track T dependency boundaries", () => {
     expect(runner).toMatch(/standing\(machineId:\s*string\)/u);
   });
 
-  it("keeps cleanup eligibility single-sourced in cleanup-policy.ts with no re-export shim in cleanup.ts", () => {
+  it("keeps cleanup eligibility single-sourced in cleanup.ts via Blood workspaceCleanupVerdict", () => {
     const cleanup = readFileSync(join(tasksDir, "cleanup.ts"), "utf8");
-    expect(cleanup).not.toMatch(/export\s+function\s+verdictOf\b/u);
-    expect(cleanup).not.toMatch(/export\s+const\s+anyRuleOn\b/u);
-    expect(cleanup).not.toMatch(/export\s*\{[^}]*\bverdictOf\b/u);
+    expect(cleanup).toMatch(/workspaceCleanupVerdict/u);
+    expect(cleanup).not.toMatch(/cleanup-policy/u);
   });
 });
 
@@ -533,7 +520,6 @@ describe("cleanup eligibility preservation when evidence is missing or stale", (
   });
 
   it("keeps the workspace whenever evidence is missing, unreadable, incomplete, or unknown", () => {
-    expect(nothingUncommitted(null)).toBe(false);
     expect(anyRuleOn(baseSettings({ finished: false, merged: null }))).toBe(
       false,
     );
@@ -589,88 +575,122 @@ describe("cleanup eligibility preservation when evidence is missing or stale", (
     });
   });
 
-  it("evaluates manual task removal, leftover removal, and branch ownership safety rules", () => {
-    expect(
-      evaluateManualTaskRemoval({
-        machineOnline: true,
-        running: false,
-        facts: null,
-        keepIgnoredFiles: true,
-        discardChanges: true,
-        discardIgnoredFiles: true,
-      }),
-    ).toEqual({ action: "keep", cause: "unreadable" });
-    expect(
-      evaluateManualTaskRemoval({
-        machineOnline: true,
-        running: true,
-        facts: cleanFacts(),
-        keepIgnoredFiles: false,
-        discardChanges: true,
-        discardIgnoredFiles: true,
-      }),
-    ).toEqual({ action: "keep", cause: "run-going" });
+  it("fails closed on non-finite, fractional, negative non-null, and out-of-i32 day values", () => {
+    const baseRaw: WorkspaceVerdictRawInput = {
+      isLeftover: false,
+      machineOnline: true,
+      factsState: "present",
+      hasTask: true,
+      taskStatus: "in_review",
+      archived: false,
+      hasChildren: false,
+      running: false,
+      finishedOn: false,
+      mergedDays: 0,
+      idleDays: null,
+      keepIgnoredFiles: true,
+      aheadZero: true,
+      clean: true,
+      ignoredAtRisk: false,
+      quietDays: 0,
+    };
+
+    for (const quietDays of [
+      Number.NaN,
+      Number.NEGATIVE_INFINITY,
+      Number.POSITIVE_INFINITY,
+    ]) {
+      expect(
+        workspaceCleanupVerdict({ ...baseRaw, mergedDays: 0, quietDays }),
+      ).toEqual({
+        action: "keep",
+        cause: "waiting",
+        rule: "merged",
+        waiting: { elapsedDays: quietDays, afterDays: 0 },
+      });
+      expect(
+        workspaceCleanupVerdict({
+          ...baseRaw,
+          mergedDays: null,
+          idleDays: 0,
+          quietDays,
+        }),
+      ).toEqual({
+        action: "keep",
+        cause: "waiting",
+        rule: "idle",
+        waiting: { elapsedDays: quietDays, afterDays: 0 },
+      });
+    }
+
+    for (const badThreshold of [
+      Number.NaN,
+      Number.NEGATIVE_INFINITY,
+      Number.POSITIVE_INFINITY,
+    ]) {
+      expect(
+        workspaceCleanupVerdict({
+          ...baseRaw,
+          mergedDays: badThreshold,
+          quietDays: 0,
+        }),
+      ).toEqual({
+        action: "keep",
+        cause: "waiting",
+        rule: "merged",
+        waiting: { elapsedDays: 0, afterDays: badThreshold },
+      });
+    }
 
     expect(
-      evaluateManualLeftoverRemoval({
-        machineOnline: true,
-        claimedByTask: true,
-        facts: cleanFacts(),
-        keepIgnoredFiles: false,
-        discardChanges: true,
-        discardIgnoredFiles: true,
-      }),
-    ).toEqual({ action: "keep", cause: "missing" });
+      workspaceCleanupVerdict({ ...baseRaw, mergedDays: 3.5, quietDays: 3 }),
+    ).toEqual({
+      action: "keep",
+      cause: "waiting",
+      rule: "merged",
+      waiting: { elapsedDays: 3, afterDays: 3.5 },
+    });
     expect(
-      evaluateManualLeftoverRemoval({
-        machineOnline: true,
-        claimedByTask: false,
-        facts: cleanFacts({ state: "unreadable" }),
-        keepIgnoredFiles: true,
-        discardChanges: false,
-        discardIgnoredFiles: false,
+      workspaceCleanupVerdict({
+        ...baseRaw,
+        mergedDays: 3,
+        quietDays: -2_147_483_649,
       }),
-    ).toEqual({ action: "keep", cause: "unreadable" });
+    ).toEqual({
+      action: "keep",
+      cause: "waiting",
+      rule: "merged",
+      waiting: { elapsedDays: -2_147_483_649, afterDays: 3 },
+    });
     expect(
-      evaluateManualLeftoverRemoval({
-        machineOnline: true,
-        claimedByTask: false,
-        facts: cleanFacts({ state: "unreadable" }),
-        keepIgnoredFiles: true,
-        discardChanges: true,
-        discardIgnoredFiles: false,
+      workspaceCleanupVerdict({
+        ...baseRaw,
+        mergedDays: 2_147_483_648,
+        quietDays: 7,
       }),
-    ).toEqual({ action: "remove_dead" });
-
+    ).toEqual({
+      action: "keep",
+      cause: "waiting",
+      rule: "merged",
+      waiting: { elapsedDays: 7, afterDays: 2_147_483_648 },
+    });
     expect(
-      ownsTaskBranch({
-        branchChanged: false,
-        branch: "yuki/fix-login",
-        allocatedBranch: "yuki/fix-login",
-        taskNumber: 1,
-        directoryId: "p1",
-        observedBranch: "yuki/fix-login",
+      workspaceCleanupVerdict({
+        ...baseRaw,
+        mergedDays: 3,
+        quietDays: 2_147_483_648,
       }),
-    ).toBe(true);
+    ).toEqual({ action: "remove", rule: "merged" });
     expect(
-      ownsTaskBranch({
-        branchChanged: false,
-        branch: "yuki/fix-login",
-        allocatedBranch: "yuki/fix-login",
-        taskNumber: 1,
-        directoryId: "p1",
-        observedBranch: "feature/manual-rename",
-      }),
-    ).toBe(false);
+      workspaceCleanupVerdict({ ...baseRaw, mergedDays: -1, quietDays: -2 }),
+    ).toEqual({
+      action: "keep",
+      cause: "waiting",
+      rule: "merged",
+      waiting: { elapsedDays: -2, afterDays: -1 },
+    });
     expect(
-      ownsTaskBranch({
-        branchChanged: true,
-        branch: "yuki/fix-login",
-        allocatedBranch: "yuki/fix-login",
-        taskNumber: 1,
-        directoryId: "p1",
-        observedBranch: "yuki/fix-login",
-      }),
-    ).toBe(false);
+      workspaceCleanupVerdict({ ...baseRaw, mergedDays: -1, quietDays: 0 }),
+    ).toEqual({ action: "remove", rule: "merged" });
   });
 });

@@ -16,11 +16,7 @@ import {
 } from "@yuki/client-contracts";
 
 import { describe, expect, it } from "vitest";
-import {
-  anyRuleOn,
-  type VerdictInput,
-  verdictOf,
-} from "../src/tasks/cleanup-policy";
+import { anyRuleOn, type VerdictInput, verdictOf } from "../src/tasks/cleanup";
 
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = 1_800_000_000_000;
@@ -406,5 +402,33 @@ describe("the order the rules are looked for", () => {
         NOW,
       ),
     ).toEqual({ action: "remove", rule: "merged" });
+  });
+
+  it("never falsely removes when task timestamps produce non-finite quiet days", () => {
+    const only = settings({ finished: false, merged: 1, idle: null });
+    const at = input({ settings: only });
+    for (const updatedAt of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      const verdict = verdictOf(
+        {
+          ...at,
+          task: {
+            ...expectPresent(at.task),
+            status: "in_review",
+            updatedAt,
+          },
+        },
+        NOW,
+      );
+      expect(verdict.action).toBe("keep");
+      expect(verdict).toMatchObject({
+        action: "keep",
+        cause: "waiting",
+        rule: "merged",
+      });
+    }
   });
 });
