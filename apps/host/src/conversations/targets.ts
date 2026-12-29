@@ -99,6 +99,9 @@ export function registerConversationTargets({
   for (const conversation of conversations.list()) {
     showConversation(conversation.id);
   }
+  for (const id of conversations.listSwarmWorkerIds()) {
+    showConversation(id);
+  }
   offs.push(
     registerChatArchive({
       wire,

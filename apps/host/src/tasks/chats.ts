@@ -406,7 +406,9 @@ export class TaskChats {
       if (
         candidate?.conversationId === conversationId &&
         (candidate.author === "user" ||
-          isInterruptedTurnContinuationMessage(candidate))
+          isInterruptedTurnContinuationMessage(candidate) ||
+          (candidate.author === "system" &&
+            candidate.data.event === "swarm_delivery"))
       ) {
         return candidate;
       }

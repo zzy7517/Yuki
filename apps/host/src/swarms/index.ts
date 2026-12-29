@@ -5,6 +5,8 @@ export {
   type SwarmAdapterMachine,
   type SwarmAdapterMachineOf,
   type SwarmAdapterPlaceOp,
+  type SwarmAdapterTaskRecord,
+  type SwarmAdapterTasksBridge,
   type SwarmResolveCwdInput,
 } from "./adapter";
 export {
@@ -37,6 +39,7 @@ export {
   sanitizePlan,
   stallTick,
   stateOf,
+  stripRuntimeModelPrefix,
   SWARM_LIMITS,
   SWARM_TIMINGS,
   SWARM_WORKSPACE_STRATEGIES,
@@ -49,7 +52,6 @@ export {
   type StallTickResult,
 } from "./core";
 export {
-  activeSwarmNote,
   formatMemberBrief,
   nudgeText,
   revivePrompt,
@@ -75,6 +77,7 @@ export {
 export { swarmTools, type SwarmToolCaller } from "./tools";
 export {
   SwarmError,
+  type EnsureTaskSwarmInput,
   type SwarmActor,
   type SwarmAddedMember,
   type SwarmAddError,
@@ -91,11 +94,14 @@ export {
   type SwarmDeliveryData,
   type SwarmDeliveryKind,
   type SwarmDeliveryPayload,
+  type SwarmDoneCallback,
+  type SwarmDoneEvent,
   type SwarmDoneRecord,
   type SwarmDoneView,
   type SwarmEndInput,
   type SwarmEndResult,
   type SwarmGetResult,
+  type SwarmInfoView,
   type SwarmKillInput,
   type SwarmKillResult,
   type SwarmLocation,

@@ -22,7 +22,7 @@ import { ModelSelect } from "../../components/host-model-picker";
 
 import { chromeBackdrop, chromeSurface } from "../../ui/desktop-frame";
 import { uiText } from "../../i18n";
-import { useHost } from "../../services/host";
+import { follow, useHost } from "../../services/host";
 import { useFeatures } from "../../services/features";
 import { LeaderMarket } from "../../plugins/market-watch/leader";
 import { Proposal, Question } from "./approvals";
@@ -61,6 +61,7 @@ import {
   countScopedArtifacts,
   type OpenArtifactInput,
 } from "../../services/artifacts";
+import { activeSwarmTaskIds } from "../../services/swarms";
 
 export type PanelTab = "NeedsYou" | "Tasks" | "Files" | "Artifacts";
 
@@ -161,6 +162,14 @@ export function ConversationPanel(props: {
     memoryScope(host, props.id, props.info);
   const c = colors();
   const features = useFeatures();
+  follow(() =>
+    props.global === true && features.swarms() ? "swarms" : undefined,
+  );
+  const activeSwarms = computed((): ReadonlySet<string> | undefined =>
+    props.global === true && features.swarms()
+      ? activeSwarmTaskIds(host.list("swarms"))
+      : undefined,
+  );
   const byItem = (): boolean =>
     Boolean(props.global) && host.can("inbox.review");
   const inbox = useLeaderInbox();
@@ -190,6 +199,7 @@ export function ConversationPanel(props: {
           inboxItems: host.list<InboxItemView>("inbox", "items"),
           pendingInteractions: host.pending(),
           progressOnly: byItem(),
+          activeSwarmTaskIds: activeSwarms(),
         })
       : undefined,
   );

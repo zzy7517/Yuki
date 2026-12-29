@@ -1,9 +1,6 @@
 /**
- * Swarm working copies (`inherit` / `share` / `branch`) across local and SSH machines.
- *
- * Parity reference: Alma `server-go/internal/swarm/service.go` (`workingCopy`) and
- * `git_workflow_test.go` (`TestGitWorkflowWorkerBranch`), adapted to Setsuna's unified
- * `MachineOf` abstraction (`apps/host/src/machine-work.ts`).
+ * Swarm working copies (`inherit` / `share` / `branch`) across local and SSH machines,
+ * built on Setsuna's unified `MachineOf` abstraction (`apps/host/src/machine-work.ts`).
  */
 import type {
   MachinePlaceOp,
@@ -90,7 +87,7 @@ export function isSwarmWorkspaceStrategy(
   return value === "inherit" || value === "share" || value === "branch";
 }
 
-/** Compute Alma's short prompt label and generated unique branch name for a swarm member. */
+/** Compute the short prompt label and generated unique branch name for a swarm member. */
 export function swarmBranchNames(
   swarmId: string,
   memberName: string,
@@ -512,7 +509,33 @@ export async function prepareSwarmWorkingCopy(
     };
   }
 
-  // `workspace === "branch"`: independent local clone without hardlinks + new branch.
+  // `workspace === "branch"`: independent local clone without hardlinks + new branch
+  // pinned to `repoRoot`'s exact HEAD commit (critical when `repoRoot` is a linked task
+  // git worktree whose branch differs from the main checkout's HEAD).
+  const headReply = await machine.git(
+    ["rev-parse", "--verify", "HEAD"],
+    repoRoot,
+    "swarm repo head",
+    SWARM_GIT_PROBE_TIMEOUT_MS,
+  );
+  if (!headReply.ok) {
+    throw new SwarmWorkingCopyError(
+      400,
+      "git_failed",
+      headReply.said !== ""
+        ? headReply.said
+        : "failed to resolve HEAD commit for working copy",
+    );
+  }
+  const headSha = headReply.stdout.trim();
+  if (headSha === "") {
+    throw new SwarmWorkingCopyError(
+      400,
+      "git_failed",
+      "failed to resolve HEAD commit for working copy",
+    );
+  }
+
   const cloneReply = await machine.git(
     ["clone", "--local", "--no-hardlinks", "--", repoRoot, dest],
     workParent,
@@ -528,7 +551,7 @@ export async function prepareSwarmWorkingCopy(
   }
 
   const checkoutReply = await machine.git(
-    ["checkout", "-b", branch],
+    ["checkout", "-b", branch, headSha],
     dest,
     "swarm checkout",
     SWARM_GIT_CREATE_TIMEOUT_MS,

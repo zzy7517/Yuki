@@ -14,7 +14,6 @@ import {
   isPictureType,
 } from "@yuki/client-contracts";
 import { bareCompact, runtimeSlash } from "./slash";
-import { activeSwarmNote, SWARM_COORDINATOR_SKILL } from "../swarms";
 
 interface PromptInput {
   conversation: ConversationRecord;
@@ -90,18 +89,6 @@ export async function composeReply(
         })
       : "";
   const swarmMember = runtime.state.deps.swarmMemberContext?.(conversation.id);
-  const isSwarmInvocation =
-    !verbatim &&
-    trigger.author === "user" &&
-    trigger.data.swarmInvocation === true;
-  const swarmPromptPrefix = isSwarmInvocation
-    ? `${[
-        SWARM_COORDINATOR_SKILL,
-        ...(swarmMember !== undefined
-          ? [activeSwarmNote(swarmMember.swarmId, swarmMember.swarmTitle)]
-          : []),
-      ].join("\n\n")}\n\n`
-    : "";
   // What the project shares of other agents' task reports, for a turn that is told its words
   // here: never for a slash command, which reaches the runtime as it was written, and never for
   // swarm workers whose context comes strictly from the shared swarm board.
@@ -190,7 +177,7 @@ export async function composeReply(
   return {
     prompt: verbatim
       ? told.text
-      : `${note}${leaderText}${factsDelta?.text ?? ""}${reports?.text ?? ""}${remembered}${swarmPromptPrefix}${told.text}`,
+      : `${note}${leaderText}${factsDelta?.text ?? ""}${reports?.text ?? ""}${remembered}${told.text}`,
     images: told.images,
     contextSources,
     verbatim,
@@ -228,9 +215,6 @@ export function commandFor(
   isContinuation: boolean,
   trigger: MessageRecord,
 ): string | undefined {
-  if (trigger.author === "user" && trigger.data.swarmInvocation === true) {
-    return undefined;
-  }
   return direct && !isContinuation && filesOfRow(trigger).length === 0
     ? runtimeSlash(trigger.text)
     : undefined;

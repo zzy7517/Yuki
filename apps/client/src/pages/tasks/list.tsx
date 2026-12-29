@@ -39,7 +39,7 @@ import {
   taskTime,
 } from "./facts";
 import { tokens } from "../../usage";
-import { statusName, TaskGlyph, TaskRunLine } from "./status";
+import { statusName, TaskGlyph, TaskRunLine, TaskSwarmMark } from "./status";
 import { TaskPinMark, TaskTriageBadges } from "./priority-badge";
 import {
   cardUsage,
@@ -234,6 +234,10 @@ export function PhoneTaskList(props: {
                           >
                             {entry().title}
                           </Label>
+                          <TaskSwarmMark
+                            executionMode={entry().executionMode}
+                            testID={`phone-task-swarm-mark-${entry().id}`}
+                          />
                           <TaskPinMark
                             pinned={entry().pinned}
                             testID={`phone-task-pin-mark-${entry().id}`}
@@ -531,6 +535,11 @@ export function TabletTaskList(props: {
                 >
                   {task().title}
                 </Label>
+                <TaskSwarmMark
+                  executionMode={task().executionMode}
+                  selected={task().id === props.selected}
+                  testID={`tablet-task-swarm-mark-${task().id}`}
+                />
                 <TaskPinMark
                   pinned={task().pinned}
                   selected={task().id === props.selected}
@@ -621,14 +630,29 @@ export function TaskTableRow(props: {
           width: desktop() ? columnWidth.number : columnWidth.numberTablet,
         }}
       >{`#${props.item.number}`}</Label>
-      <Label
-        variant="small"
-        weight={weight.medium}
-        lines={1}
-        style={{ flex: 1 }}
+      <View
+        style={{
+          ...row,
+          gap: space[8],
+          flex: 1,
+          minWidth: 0,
+          paddingRight: desktop() ? space[12] : 0,
+        }}
       >
-        {props.item.title}
-      </Label>
+        <Label
+          variant="small"
+          weight={weight.medium}
+          lines={1}
+          style={{ flexShrink: 1, minWidth: 0 }}
+        >
+          {props.item.title}
+        </Label>
+        <TaskSwarmMark
+          executionMode={props.item.executionMode}
+          labeled={desktop()}
+          testID={`table-task-swarm-mark-${props.item.id}`}
+        />
+      </View>
       <If when={!phone()}>
         <TaskTriageBadges
           pinned={props.item.pinned}

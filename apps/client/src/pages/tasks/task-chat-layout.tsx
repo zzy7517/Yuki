@@ -54,7 +54,10 @@ import {
   MAIN_TAB_ID,
   taskTabs,
   type CenterSessionTab,
+  type CenterSwarmWorkerTab,
 } from "../chat/center-tabs-state";
+import { TaskSwarmMark } from "../../components/task-marks";
+import { findSwarmForTask } from "../../services/swarms";
 import { StewardMenu } from "../chat/members";
 import { WorkspaceDock } from "../chat/workspace-dock";
 import {
@@ -81,12 +84,19 @@ export interface TaskCenterSlot {
       tab: CenterSessionTab,
       active: () => boolean,
     ) => JSX.Element,
+    renderSwarmWorker: (
+      tab: CenterSwarmWorkerTab,
+      active: () => boolean,
+    ) => JSX.Element,
     onArtifactDraftPrompt?: (text: string) => void,
   ) => JSX.Element;
   active: () => boolean;
   hasTabs: () => boolean;
   openFileInCenter: () => OpenReference | undefined;
   openSubagent: (child: NativeChildView, sessionId: string) => void;
+  openSwarmMember: (conversationId: string, memberName?: string) => void;
+  selectMain: () => void;
+  closeTab: (tabId: string) => void;
   openArtifact: ((input: OpenArtifactInput) => void) | undefined;
 }
 
@@ -394,6 +404,9 @@ export function TaskChatLayout(props: {
     const dispatch = state.task()?.dispatch;
     return [
       state.executor()?.name,
+      state.task()?.executionMode === "swarm"
+        ? uiText("swarmModeBadge")
+        : undefined,
       dispatch && dispatchLabel(dispatch),
       sessionTitle() !== state.task()?.title ? sessionTitle() : "",
       workspace(),
@@ -430,6 +443,7 @@ export function TaskChatLayout(props: {
                 focusVisibleStyle={focusRing(c(), "inset")}
                 style={{
                   ...row,
+                  gap: space[8],
                   minWidth: 0,
                   height: actionSize(),
                   cursor: "pointer",
@@ -442,6 +456,11 @@ export function TaskChatLayout(props: {
                 >
                   {title()}
                 </Label>
+                <TaskSwarmMark
+                  executionMode={state.task()?.executionMode}
+                  labeled={!compact()}
+                  testID="task-header-swarm-badge"
+                />
               </View>
             }
           >
@@ -468,6 +487,21 @@ export function TaskChatLayout(props: {
                     modelOverride={state.task()?.modelOverride}
                   />
                 )}
+              </If>
+              <If when={compact() && state.canEnableSwarm()}>
+                <Button
+                  testID="task-enable-swarm-popover-button"
+                  label={uiText("taskEnableSwarm")}
+                  icon="swarm"
+                  tone="ghost"
+                  size={actionSize()}
+                  disabled={state.enablingSwarm() || host.status() !== "open"}
+                  onPress={() => {
+                    details.set(false);
+                    state.enableSwarmError.set("");
+                    state.enableSwarmConfirm.set(true);
+                  }}
+                />
               </If>
               <If when={compact() && canPinTask()}>
                 <Button
@@ -535,6 +569,26 @@ export function TaskChatLayout(props: {
                     compact
                     align="end"
                   />
+                  <If when={!compact() && state.canEnableSwarm()}>
+                    <Button
+                      testID="task-enable-swarm-button"
+                      label={uiText("taskEnableSwarm")}
+                      tooltip={uiText("taskEnableSwarm")}
+                      icon="swarm"
+                      iconOnly
+                      tone="ghost"
+                      labelTone="muted"
+                      hoverTone="ink"
+                      size={actionSize()}
+                      disabled={
+                        state.enablingSwarm() || host.status() !== "open"
+                      }
+                      onPress={() => {
+                        state.enableSwarmError.set("");
+                        state.enableSwarmConfirm.set(true);
+                      }}
+                    />
+                  </If>
                   <If when={!compact() && canPinTask()}>
                     <Button
                       testID="task-pin-button"
@@ -740,14 +794,23 @@ export function TaskChatLayout(props: {
             <CenterTabBar
               controller={centerController}
               task
-              mainLabel={uiText("centerTaskChat")}
+              mainLabel={
+                state.task()?.executionMode === "swarm"
+                  ? uiText("swarmBackToCoordinator")
+                  : uiText("centerTaskChat")
+              }
               phone={state.phone()}
             />
           ),
-          tabBody: (renderSession, onArtifactDraftPrompt) => (
+          tabBody: (
+            renderSession,
+            renderSwarmWorker,
+            onArtifactDraftPrompt,
+          ) => (
             <CenterTabBody
               controller={centerController}
               renderSession={renderSession}
+              renderSwarmWorker={renderSwarmWorker}
               onOpenFile={links.open}
               onOpenFileInCenter={openFileInCenter}
               taskId={props.id}
@@ -770,6 +833,39 @@ export function TaskChatLayout(props: {
               conversationId:
                 state.task()?.executionConversationId ?? undefined,
             });
+          },
+          openSwarmMember: (conversationId, memberName) => {
+            if (conversationId === state.task()?.executionConversationId) {
+              centerController.select(MAIN_TAB_ID);
+              return;
+            }
+            const swarm = host.can("swarms.get")
+              ? findSwarmForTask(
+                  host.list("swarms"),
+                  props.id,
+                  state.task()?.executionConversationId,
+                )
+              : undefined;
+            let resolvedName = (memberName ?? "").trim();
+            if (resolvedName === "") {
+              resolvedName =
+                swarm?.members.find((m) => m.conversationId === conversationId)
+                  ?.name ?? "";
+            }
+            if (resolvedName === "") {
+              resolvedName = uiText("swarmWorkerContext");
+            }
+            centerController.openSwarmWorker({
+              taskId: props.id,
+              conversationId,
+              memberName: resolvedName,
+            });
+          },
+          selectMain: () => {
+            centerController.select(MAIN_TAB_ID);
+          },
+          closeTab: (tabId) => {
+            centerController.remove(tabId);
           },
           openArtifact: host.can("artifacts.list")
             ? openArtifactInCenter

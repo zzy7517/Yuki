@@ -44,6 +44,7 @@ import {
   type CenterArtifactTab,
   type CenterFileTab,
   type CenterSubagentTab,
+  type CenterSwarmWorkerTab,
   type CenterTab,
   type CenterTabsController,
 } from "./center-tabs-state";
@@ -53,7 +54,10 @@ import {
   type ViewCore,
   type NativeChildView,
   type BrowserTabState,
+  type SwarmSummaryMemberView,
 } from "@yuki/client-contracts";
+import { SwarmMemberDot, swarmStateLabel } from "../../components/swarm-dot";
+import { findSwarmForTask, formatRuntimeModel } from "../../services/swarms";
 
 /** Cap each tab pill's width so several tabs stay legible on one horizontal row. */
 // design-value: tab strip pill max width matches desktop tab bar density
@@ -81,7 +85,10 @@ export function CenterTabBar(props: {
   function pressTab(tab?: CenterTab): void {
     const id = tab?.id ?? MAIN_TAB_ID;
     props.controller.select(id);
-    if (!props.phone && (!tab || tab.kind === "session")) {
+    if (
+      !props.phone &&
+      (!tab || tab.kind === "session" || tab.kind === "swarmWorker")
+    ) {
       queueMicrotask(() => {
         if (props.controller.activeId() === id) areas?.focusComposer();
       });
@@ -125,19 +132,19 @@ export function CenterTabBar(props: {
       void props.controller.closeBrowser(tab);
       return;
     }
-    // Closing a temporary session or read-only subagent tab closes only the view.
+    // Closing a temporary session, Swarm worker, or read-only subagent tab closes only the view.
     props.controller.remove(tab.id);
   }
 
   // AppKit checks nsh bindings before the window's Close menu item. Leave
-  // the command unbound on the main chat and temporary sessions.
+  // the command unbound on the main chat, temporary sessions, and Swarm worker chats.
   effect(() => {
     if (platform.os !== "macos" && platform.os !== "web") {
       return;
     }
     const { activeId, tabs } = props.controller;
     const tab = tabs().find((item) => item.id === activeId());
-    if (!tab || tab.kind === "session") {
+    if (!tab || tab.kind === "session" || tab.kind === "swarmWorker") {
       return;
     }
     return keymap.bind(
@@ -193,6 +200,18 @@ export function CenterTabBar(props: {
     return artifactTabLabel(tab, meta?.title);
   };
 
+  const swarmWorkerMember = (
+    tab: CenterSwarmWorkerTab,
+  ): SwarmSummaryMemberView | undefined => {
+    if (!host.can("swarms.get")) {
+      return undefined;
+    }
+    const swarm = findSwarmForTask(host.list("swarms"), tab.taskId);
+    return swarm?.members.find(
+      (member) => member.conversationId === tab.conversationId,
+    );
+  };
+
   const tabLabel = (tab: CenterTab): string => {
     if (tab.kind === "file") {
       return fileTabLabel(tab, props.controller.tabs());
@@ -215,6 +234,10 @@ export function CenterTabBar(props: {
     }
     if (tab.kind === "artifact") {
       return artifactDisplayName(tab);
+    }
+    if (tab.kind === "swarmWorker") {
+      const live = swarmWorkerMember(tab);
+      return (live?.name ?? tab.memberName).trim() || tab.memberName;
     }
     return sessionDisplayName(tab);
   };
@@ -358,6 +381,20 @@ export function CenterTabBar(props: {
                         .filter(Boolean)
                         .join(" · ");
                     }
+                    if (item.kind === "swarmWorker") {
+                      const live = swarmWorkerMember(item);
+                      return [
+                        label(),
+                        live
+                          ? swarmStateLabel(live.state, live.done)
+                          : undefined,
+                        live
+                          ? formatRuntimeModel(live.runtime, live.model)
+                          : undefined,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ");
+                    }
                     return item.kind === "terminal" ? item.rootPath : label();
                   };
                   const dirty = (): boolean =>
@@ -497,6 +534,23 @@ export function CenterTabBar(props: {
                             size={icon.sm}
                             tone={active() ? "ink" : "muted"}
                           />
+                        </If>
+                        <If when={tab().kind === "swarmWorker"}>
+                          {() => {
+                            const current = tab();
+                            if (current.kind !== "swarmWorker") {
+                              return null;
+                            }
+                            const live = ():
+                              | SwarmSummaryMemberView
+                              | undefined => swarmWorkerMember(current);
+                            return (
+                              <SwarmMemberDot
+                                state={live()?.state ?? "waiting"}
+                                done={live()?.done}
+                              />
+                            );
+                          }}
                         </If>
                         <If when={tab().kind === "session"}>
                           {() => {

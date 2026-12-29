@@ -3,18 +3,22 @@ import type { ConversationAccess } from "../chat/conversation-policy";
 import {
   executorOf,
   isActiveRunStatus,
+  isTaskSwarmSwitchable,
   type BoardTaskDetail,
   type BoardTaskStatus,
   type BoardTaskView,
+  type SwarmSummaryView,
   type TaskActivityView,
   type AgentView,
 } from "@yuki/client-contracts";
 
 import { computed, effect, signal } from "nsh";
+import { showToast } from "../../components/toast";
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
 import { problemText } from "../../services/problem-text";
+import { findSwarmForTask, hasActiveSwarmWork } from "../../services/swarms";
 
 export type TaskDetailState = ReturnType<typeof createTaskDetailState>;
 
@@ -64,8 +68,20 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
   const host = useHost();
   const target = (): string => `tasks.${props.id}`;
   follow(target);
+  follow(() => (host.can("swarms.get") ? "swarms" : undefined));
   const task = (): BoardTaskDetail | undefined =>
     host.section<BoardTaskDetail>(target(), "task");
+  const taskSwarm = computed((): SwarmSummaryView | undefined => {
+    const item = task();
+    if (!host.can("swarms.get") || item?.executionMode !== "swarm") {
+      return undefined;
+    }
+    return findSwarmForTask(
+      host.list("swarms"),
+      props.id,
+      item.executionConversationId,
+    );
+  });
 
   // Historical databases may have replies reserved at `run_queued`; `run_started`
   // supplies their true execution start time for display compatibility.
@@ -130,7 +146,38 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
     load.failure() === "missing";
 
   const archive = signal(false);
+  const enableSwarmConfirm = signal(false);
+  const enablingSwarm = signal(false);
+  const enableSwarmError = signal("");
   const submitting = signal(false);
+  const canEnableSwarm = (): boolean => {
+    const item = task();
+    if (
+      !item ||
+      !host.can("tasks.enableSwarm") ||
+      !isTaskSwarmSwitchable(item)
+    ) {
+      return false;
+    }
+    const project = host.projects().find((p) => p.id === item.projectId);
+    return project?.archived !== true;
+  };
+  async function enableSwarmNow(): Promise<void> {
+    if (enablingSwarm() || host.status() !== "open" || !canEnableSwarm()) {
+      return;
+    }
+    enablingSwarm.set(true);
+    enableSwarmError.set("");
+    try {
+      await host.call("tasks", "enableSwarm", { taskId: props.id });
+      enableSwarmConfirm.set(false);
+      showToast({ title: uiText("taskSwarmEnabledToast") });
+    } catch (error) {
+      enableSwarmError.set(problemText(error));
+    } finally {
+      enablingSwarm.set(false);
+    }
+  }
   let lastStatusTarget: BoardTaskStatus | undefined;
   const phone = (): boolean => props.layout === "phone";
   const status = signal(false);
@@ -175,11 +222,14 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
     below().filter((item) => item.archivedAt == null);
   const activeArchiveTargets = (): BoardTaskView[] => {
     const item = task();
-    return item
-      ? [item, ...archiveChildren()].filter((t) =>
-          isActiveRunStatus(t.runStatus),
-        )
-      : [];
+    if (!item) {
+      return [];
+    }
+    return [item, ...archiveChildren()].filter(
+      (t) =>
+        isActiveRunStatus(t.runStatus) ||
+        (t.id === item.id && hasActiveSwarmWork(taskSwarm())),
+    );
   };
   const cancellation = signal<
     { id: string; children: BoardTaskView[] } | undefined
@@ -269,6 +319,12 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
   }
   return {
     task,
+    taskSwarm,
+    canEnableSwarm,
+    enableSwarmConfirm,
+    enablingSwarm,
+    enableSwarmError,
+    enableSwarmNow,
     runStarts,
     pendingRun,
     load,

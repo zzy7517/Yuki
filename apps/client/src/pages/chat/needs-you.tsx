@@ -51,6 +51,10 @@ import {
   resolveNeedSelection,
   type NeedPresentation,
 } from "./needs-you-preview";
+import {
+  findTaskSwarmMemberByConversation,
+  swarmPanelFocus,
+} from "../../services/swarms";
 
 const tooltipMaxWidth = 320;
 const HERO_COOLDOWN_MS = 350;
@@ -207,8 +211,35 @@ export function NeedsYou(props: Navigation): JSX.Element {
 
   function openSource(item: Need): void {
     const { conversationId = "", messageId = "", taskId = "" } = item;
+    if (item.kind === "swarm") {
+      swarmPanelFocus.set({
+        swarmId: item.swarmId,
+        taskId: item.taskId,
+        tab: "board",
+      });
+      props.onTask(item.taskId);
+      return;
+    }
     if (conversationId !== "" && messageId !== "") {
       rowFocus.set({ conversationId, messageId });
+    }
+    if (
+      item.kind === "decision" &&
+      conversationId !== "" &&
+      props.onConversation &&
+      host.can("swarms.get")
+    ) {
+      const workerMatch = findTaskSwarmMemberByConversation(
+        host.list("swarms"),
+        conversationId,
+      );
+      if (
+        workerMatch !== undefined &&
+        workerMatch.member.role !== "coordinator"
+      ) {
+        props.onConversation(conversationId);
+        return;
+      }
     }
     if (taskId !== "") {
       props.onTask(taskId);

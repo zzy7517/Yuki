@@ -96,6 +96,7 @@ export class ConversationState {
       changed: deps.changed,
       onAsks: deps.onAsks,
       onAnswered: deps.onAskAnswered,
+      taskIdOfConversation: deps.taskIdOfConversation,
     });
     this.runs = new ReplyRuns(deps, this.steers, this.questions);
   }

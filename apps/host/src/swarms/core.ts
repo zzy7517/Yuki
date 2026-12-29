@@ -179,6 +179,22 @@ export function validateModelName(raw: string): string {
   return model;
 }
 
+/** Strip an optional `<runtime>:` prefix from a scoped model identifier, returning null if blank. */
+export function stripRuntimeModelPrefix(
+  runtime: string,
+  model: string | null | undefined,
+): string | null {
+  if (model === null || model === undefined || model === "") {
+    return null;
+  }
+  const trimmed = model.trim();
+  if (trimmed === "") {
+    return null;
+  }
+  const prefix = `${runtime}:`;
+  return trimmed.startsWith(prefix) ? trimmed.slice(prefix.length) : trimmed;
+}
+
 /** Parse `@name`, `@#channel`, and `@all`/`@everyone` mentions from post text. */
 export function parseMentions(text: string): ParsedMentions {
   const names: string[] = [];
@@ -470,6 +486,23 @@ export function remapSnapshotState(
     return "stopped";
   }
   return rawState;
+}
+
+/** True when a probed member is actively running or blocked waiting on user input (excludes quota/disconnected stopped states). */
+export function isActiveMemberProbe(probe: SwarmMemberProbe | null): boolean {
+  if (probe === null) {
+    return false;
+  }
+  if (probe.laneBusy || probe.status === "working") {
+    return true;
+  }
+  if (probe.status === "blocked") {
+    return (
+      probe.blockedKind !== "usage_limit" &&
+      probe.blockedKind !== "disconnected"
+    );
+  }
+  return false;
 }
 
 /** Compute ascending sequence numbers of open `@you` asks (Alma §5.3). */

@@ -79,4 +79,8 @@ export interface EngineDeps extends TurnResources {
   onAsks?: (() => void) | undefined;
   /** A native runtime question in a conversation was answered (from either chat or Inbox). */
   onAskAnswered?: ((conversationId: string) => void) | undefined;
+  /** Resolve an owning task ID for conversations whose native asks route to a task (e.g. Swarm workers). */
+  taskIdOfConversation?:
+    | ((conversationId: string) => string | undefined)
+    | undefined;
 }

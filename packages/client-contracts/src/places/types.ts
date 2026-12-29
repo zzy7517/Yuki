@@ -136,6 +136,8 @@ export interface PlaceSearchResult {
 export interface PlaceResolved extends PlaceRef {
   exists: boolean;
   directory: boolean;
+  /** Physical directory path with symlinks resolved, when `directory` is true and resolvable. */
+  realPath?: string | undefined;
 }
 
 /** A repository a machine's `gh` can see. */

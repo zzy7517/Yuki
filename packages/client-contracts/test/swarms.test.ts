@@ -3,10 +3,14 @@ import { describe, expect, it } from "vitest";
 import {
   OPERATION_ACTIONS,
   STATE_TARGET_SECTIONS,
+  TASK_EXECUTION_MODES,
   isKnownStateTarget,
+  isTaskSwarmSwitchable,
   sectionsOfStateTarget,
   swarmDeliveryKinds,
   systemNoticeOf,
+  type BoardTaskDetail,
+  type BoardTaskView,
   type OperationArgsOf,
   type OperationCall,
   type OperationResultOf,
@@ -32,6 +36,9 @@ import {
   type SwarmSummaryMemberView,
   type SwarmSummaryView,
   type SwarmWorkspaceStrategy,
+  type TaskCardData,
+  type TaskDraftData,
+  type TaskExecutionMode,
 } from "../src/index";
 
 function describeGetResult(result: SwarmGetResult): string {
@@ -54,6 +61,9 @@ describe("swarm wire catalog and contract shapes", () => {
       "kill",
       "end",
     ]);
+    expect(OPERATION_ACTIONS.tasks).toContain("enableSwarm");
+    expect(OPERATION_ACTIONS.tasks).toContain("stop");
+    expect(TASK_EXECUTION_MODES).toEqual(["single", "swarm"]);
     expect(STATE_TARGET_SECTIONS.swarms).toEqual(["list"]);
     expect(isKnownStateTarget("swarms")).toBe(true);
     expect(sectionsOfStateTarget("swarms")).toEqual(["list"]);
@@ -167,6 +177,7 @@ describe("swarm wire catalog and contract shapes", () => {
     const summary: StateListItemOf<"swarms", "list"> = {
       id: "sw_0123456789",
       title: "Ship Swarm",
+      taskId: "task-42",
       coordinatorConversationId: "c-coord",
       conversationIds: ["c-coord", "c-api"],
       members: [summaryMember],
@@ -186,6 +197,7 @@ describe("swarm wire catalog and contract shapes", () => {
     const info: SwarmInfoView = {
       id: summary.id,
       title: summary.title,
+      taskId: "task-42",
       coordinatorConversationId: summary.coordinatorConversationId,
       createdAt: summary.createdAt,
       updatedAt: summary.updatedAt,
@@ -212,6 +224,7 @@ describe("swarm wire catalog and contract shapes", () => {
       brief: "Implement API routes",
       channels: ["main", "ops"],
       workdir: "/tmp/swarm/work/api",
+      branch: "swarm/api-012345",
       joinedAt: 1_700_000_100_000,
     };
     const post: SwarmPostView = {
@@ -288,6 +301,7 @@ describe("swarm wire catalog and contract shapes", () => {
     };
     const event: SwarmChangedEvent = {
       swarmId: summary.id,
+      taskId: "task-42",
       conversationIds: summary.conversationIds,
     };
     const summaryRoundTrip: SwarmSummaryView = summary;
@@ -298,6 +312,297 @@ describe("swarm wire catalog and contract shapes", () => {
       killResult,
       endResult,
       event,
+    ]) {
+      const encoded = JSON.stringify(payload);
+      expect(JSON.parse(encoded)).toEqual(payload);
+    }
+  });
+
+  it("supports Task Swarm executionMode on task, draft, and card views and evaluates isTaskSwarmSwitchable boundaries", () => {
+    const modes: readonly TaskExecutionMode[] = TASK_EXECUTION_MODES;
+    expect(modes).toEqual(["single", "swarm"]);
+
+    const baseTask: BoardTaskView = {
+      id: "task-1",
+      number: 1,
+      title: "Build search index",
+      status: "todo",
+      createdBy: { kind: "user", agentId: null },
+      assigneeAgentId: "agent-1",
+      conversationId: null,
+      projectId: "proj-1",
+      runStatus: null,
+      comments: 0,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    };
+    const baseDetail: BoardTaskDetail = {
+      ...baseTask,
+      description: "Implement inverted index",
+      artifacts: [],
+      projectId: "proj-1",
+      workspace: { mode: "worktree", base: null, path: null, branch: null },
+      originConversationId: null,
+      runs: [],
+      children: [],
+    };
+    const draft: TaskDraftData = {
+      title: "Parallelize indexing",
+      description: "Split by shard",
+      executionMode: "swarm",
+    };
+    const card: TaskCardData = {
+      taskId: "task-1",
+      number: 1,
+      title: "Parallelize indexing",
+      status: "todo",
+      runStatus: null,
+      conversationId: null,
+      comments: 0,
+      summary: "",
+      artifacts: [],
+      executionMode: "swarm",
+    };
+    expect(draft.executionMode).toBe("swarm");
+    expect(card.executionMode).toBe("swarm");
+
+    // Eligible statuses on leaf tasks (including backlog, later, in_progress, blocked, in_review).
+    for (const status of [
+      "backlog",
+      "todo",
+      "in_progress",
+      "blocked",
+      "in_review",
+      "later",
+    ] as const) {
+      expect(isTaskSwarmSwitchable({ ...baseTask, status })).toBe(true);
+      expect(isTaskSwarmSwitchable({ ...baseDetail, status })).toBe(true);
+    }
+
+    // Explicit single mode and creator-as-executor fallback are eligible.
+    expect(
+      isTaskSwarmSwitchable({ ...baseTask, executionMode: "single" }),
+    ).toBe(true);
+    expect(
+      isTaskSwarmSwitchable({
+        ...baseTask,
+        assigneeAgentId: null,
+        createdBy: { kind: "agent", agentId: "agent-maker" },
+      }),
+    ).toBe(true);
+    expect(
+      isTaskSwarmSwitchable({
+        ...baseTask,
+        subtasks: { total: 0, done: 0 },
+      }),
+    ).toBe(true);
+
+    // Ineligible cases.
+    expect(isTaskSwarmSwitchable({ ...baseTask, executionMode: "swarm" })).toBe(
+      false,
+    );
+    expect(isTaskSwarmSwitchable({ ...baseTask, status: "done" })).toBe(false);
+    expect(isTaskSwarmSwitchable({ ...baseTask, status: "cancelled" })).toBe(
+      false,
+    );
+    expect(
+      isTaskSwarmSwitchable({ ...baseTask, archivedAt: 1_700_000_100_000 }),
+    ).toBe(false);
+    expect(
+      isTaskSwarmSwitchable({
+        ...baseTask,
+        subtasks: { total: 1, done: 0 },
+      }),
+    ).toBe(false);
+    expect(
+      isTaskSwarmSwitchable({
+        ...baseDetail,
+        children: [
+          { taskId: "child-1", number: 2, title: "Sub", status: "todo" },
+        ],
+      }),
+    ).toBe(false);
+    // Attached system-managed Bug Review subtask does not disqualify a leaf task.
+    const bugReviewMeta: NonNullable<BoardTaskDetail["bugReview"]> = {
+      spec: { enabled: true },
+      agentId: "rev-1",
+      conversationId: null,
+      reviewTaskId: "rev-task-1",
+      reviewTaskNumber: 2,
+      phase: "idle",
+      round: 0,
+      maxRounds: 2,
+      verdict: null,
+      summary: null,
+      findings: [],
+      fixedCount: 0,
+      warning: null,
+    };
+    expect(
+      isTaskSwarmSwitchable({
+        ...baseDetail,
+        subtasks: { total: 1, done: 0 },
+        children: [
+          {
+            taskId: "rev-task-1",
+            number: 2,
+            title: "Bug Review #1",
+            status: "todo",
+          },
+        ],
+        bugReview: bugReviewMeta,
+      }),
+    ).toBe(true);
+    // Cancelled Bug Review subtask also keeps the leaf task switchable.
+    expect(
+      isTaskSwarmSwitchable({
+        ...baseDetail,
+        subtasks: { total: 0, done: 0 },
+        children: [
+          {
+            taskId: "rev-task-1",
+            number: 2,
+            title: "Bug Review #1",
+            status: "cancelled",
+          },
+        ],
+        bugReview: { ...bugReviewMeta, phase: "cancelled" },
+      }),
+    ).toBe(true);
+    // Attached Bug Review subtask plus a regular subtask disqualifies switching.
+    expect(
+      isTaskSwarmSwitchable({
+        ...baseDetail,
+        subtasks: { total: 2, done: 0 },
+        children: [
+          {
+            taskId: "rev-task-1",
+            number: 2,
+            title: "Bug Review #1",
+            status: "todo",
+          },
+          { taskId: "child-1", number: 3, title: "Sub", status: "todo" },
+        ],
+        bugReview: bugReviewMeta,
+      }),
+    ).toBe(false);
+    // Cancelled Bug Review subtask plus a regular subtask also disqualifies switching.
+    expect(
+      isTaskSwarmSwitchable({
+        ...baseDetail,
+        subtasks: { total: 1, done: 0 },
+        children: [
+          {
+            taskId: "rev-task-1",
+            number: 2,
+            title: "Bug Review #1",
+            status: "cancelled",
+          },
+          { taskId: "child-1", number: 3, title: "Sub", status: "todo" },
+        ],
+        bugReview: { ...bugReviewMeta, phase: "cancelled" },
+      }),
+    ).toBe(false);
+    // BoardTaskView-only fallback (no `children`) still allows switching when only the
+    // attached active Bug Review subtask is counted in `subtasks.total`.
+    expect(
+      isTaskSwarmSwitchable({
+        ...baseTask,
+        subtasks: { total: 1, done: 0 },
+        bugReview: { reviewTaskId: "rev-task-1", phase: "idle" },
+      }),
+    ).toBe(true);
+    expect(
+      isTaskSwarmSwitchable({
+        ...baseTask,
+        subtasks: { total: 1, done: 0 },
+        bugReview: { reviewTaskId: "rev-task-1", phase: "cancelled" },
+      }),
+    ).toBe(false);
+    expect(
+      isTaskSwarmSwitchable({
+        ...baseTask,
+        bugReviewTargetId: "parent-1",
+      }),
+    ).toBe(false);
+    expect(
+      isTaskSwarmSwitchable({
+        ...baseDetail,
+        bugReviewTarget: {
+          taskId: "parent-1",
+          number: 9,
+          title: "Parent",
+          review: {
+            spec: { enabled: true },
+            agentId: "rev-1",
+            conversationId: null,
+            phase: "reviewing",
+            round: 1,
+            maxRounds: 2,
+            verdict: null,
+            summary: null,
+            findings: [],
+            fixedCount: 0,
+            warning: null,
+          },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isTaskSwarmSwitchable({
+        ...baseTask,
+        assigneeAgentId: null,
+        createdBy: { kind: "user", agentId: null },
+      }),
+    ).toBe(false);
+    expect(
+      isTaskSwarmSwitchable({
+        ...baseTask,
+        assigneeAgentId: "",
+        createdBy: { kind: "user", agentId: null },
+      }),
+    ).toBe(false);
+    expect(isTaskSwarmSwitchable({ ...baseTask, projectId: null })).toBe(false);
+    expect(isTaskSwarmSwitchable({ ...baseTask, projectId: "" })).toBe(false);
+    expect(
+      isTaskSwarmSwitchable({
+        status: "todo",
+        assigneeAgentId: "agent-1",
+      }),
+    ).toBe(false);
+
+    const enableCall: OperationCall<"tasks"> = {
+      op: "call",
+      target: "tasks",
+      action: "enableSwarm",
+      requestId: "r-enable",
+      args: { taskId: "task-1" },
+    };
+    const stopCall: OperationCall<"tasks"> = {
+      op: "call",
+      target: "tasks",
+      action: "stop",
+      requestId: "r-stop",
+      args: { taskId: "task-1" },
+    };
+    const enableArgs: OperationArgsOf<"tasks", "enableSwarm"> = {
+      taskId: "task-1",
+    };
+    const stopArgs: OperationArgsOf<"tasks", "stop"> = { taskId: "task-1" };
+    const enableResult: OperationResultOf<"tasks", "enableSwarm"> = {
+      task: { ...baseDetail, executionMode: "swarm" },
+    };
+    const stopResult: OperationResultOf<"tasks", "stop"> = {
+      task: { ...baseDetail, executionMode: "swarm" },
+      stoppedWorkers: ["api", "web"],
+    };
+    for (const payload of [
+      enableCall,
+      stopCall,
+      enableArgs,
+      stopArgs,
+      enableResult,
+      stopResult,
     ]) {
       const encoded = JSON.stringify(payload);
       expect(JSON.parse(encoded)).toEqual(payload);

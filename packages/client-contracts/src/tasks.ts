@@ -104,6 +104,80 @@ export function computeTaskPriorityScore(input: {
   return pinnedBonus + downstream;
 }
 
+/** Execution mode of a task: one executor or a Swarm Coordinator with parallel workers. */
+export const TASK_EXECUTION_MODES = ["single", "swarm"] as const;
+export type TaskExecutionMode = (typeof TASK_EXECUTION_MODES)[number];
+
+/**
+ * Whether a task may be switched one-way from single mode into Swarm mode.
+ * Both host validation (which additionally checks live project/agent state) and client UI
+ * controls share this predicate.
+ */
+export function isTaskSwarmSwitchable(task: {
+  executionMode?: TaskExecutionMode | undefined;
+  status: BoardTaskStatus;
+  archivedAt?: number | null | undefined;
+  subtasks?: { total: number; done: number } | null | undefined;
+  children?:
+    | readonly ({
+        taskId?: string | undefined;
+        status?: BoardTaskStatus | undefined;
+      } & Partial<TaskRefView>)[]
+    | undefined;
+  bugReview?:
+    | {
+        reviewTaskId?: string | null | undefined;
+        phase?: BugReviewPhase | undefined;
+      }
+    | null
+    | undefined;
+  bugReviewTargetId?: string | null | undefined;
+  bugReviewTarget?: unknown;
+  assigneeAgentId?: string | null | undefined;
+  createdBy?: (Pick<TaskActor, "agentId"> & Partial<TaskActor>) | undefined;
+  projectId?: string | null | undefined;
+}): boolean {
+  const executor = executorOf(task);
+  const rawReviewTaskId = task.bugReview?.reviewTaskId;
+  const reviewTaskId =
+    rawReviewTaskId !== undefined &&
+    rawReviewTaskId !== null &&
+    rawReviewTaskId !== ""
+      ? rawReviewTaskId
+      : null;
+  const hasRegularChildren =
+    task.children?.some(
+      (child) => reviewTaskId === null || child.taskId !== reviewTaskId,
+    ) === true;
+  const bugReviewCountedInSubtasks =
+    reviewTaskId !== null &&
+    (task.children !== undefined
+      ? task.children.some(
+          (child) =>
+            child.taskId === reviewTaskId && child.status !== "cancelled",
+        )
+      : task.bugReview?.phase !== "cancelled");
+  const regularSubtaskTotal = Math.max(
+    0,
+    (task.subtasks?.total ?? 0) - (bugReviewCountedInSubtasks ? 1 : 0),
+  );
+  return (
+    task.executionMode !== "swarm" &&
+    (task.archivedAt === undefined || task.archivedAt === null) &&
+    task.status !== "done" &&
+    task.status !== "cancelled" &&
+    !hasRegularChildren &&
+    regularSubtaskTotal === 0 &&
+    (task.bugReviewTargetId === undefined || task.bugReviewTargetId === null) &&
+    (task.bugReviewTarget === undefined || task.bugReviewTarget === null) &&
+    executor !== null &&
+    executor !== "" &&
+    task.projectId !== undefined &&
+    task.projectId !== null &&
+    task.projectId !== ""
+  );
+}
+
 /**
  * Whether a task may be manually pinned. Archived, parked (`later`), completed, and cancelled
  * tasks are never pinnable; both host normalization and client controls share this predicate.
@@ -252,8 +326,8 @@ export interface TaskActor {
  * someone else's behalf), else the maker.
  */
 export function executorOf(task: {
-  assigneeAgentId?: string | null;
-  createdBy?: Pick<TaskActor, "agentId">;
+  assigneeAgentId?: string | null | undefined;
+  createdBy?: Pick<TaskActor, "agentId"> | undefined;
 }): string | null {
   return task.assigneeAgentId ?? task.createdBy?.agentId ?? null;
 }
@@ -342,6 +416,11 @@ export interface BoardTaskView {
    * than this field, which the page reads as not known.
    */
   workspaceMode?: TaskWorkspaceMode;
+  /**
+   * How this task executes: one executor (`"single"`, default when absent on older hosts) or a
+   * Swarm Coordinator managing parallel workers (`"swarm"`, one-way).
+   */
+  executionMode?: TaskExecutionMode;
   /** The Captain instruction that authorized this task, when it came from one. */
   captainAssignmentId?: string | null;
   captainMessageId?: string | null;

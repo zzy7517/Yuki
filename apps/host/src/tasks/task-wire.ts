@@ -193,6 +193,18 @@ export function registerTaskOps(
         args.string("runId"),
       ),
     })),
+    op(wire, "tasks", "stop", async (args): Promise<TaskResults["stop"]> => {
+      const result = await services.stopTaskAndSwarm(args.string("taskId"));
+      return result;
+    }),
+    op(
+      wire,
+      "tasks",
+      "enableSwarm",
+      async (args): Promise<TaskResults["enableSwarm"]> => ({
+        task: await services.enableTaskSwarm(args.string("taskId"), USER),
+      }),
+    ),
   );
 
   // A new run, in a session that remembers nothing, on the worktree the task already has.

@@ -5,7 +5,12 @@ import type {
 } from "@yuki/client-contracts";
 import { View, type ViewRef, type JSX } from "nsh";
 
-import { TaskGlyph, tones, progressColor } from "../../components/task-marks";
+import {
+  TaskGlyph,
+  TaskSwarmMark,
+  tones,
+  progressColor,
+} from "../../components/task-marks";
 
 import { uiText } from "../../i18n";
 import {
@@ -31,7 +36,12 @@ import { runStateText } from "../../services/task-run-state";
 import { UsageLine } from "./usage";
 import { statusName } from "../../services/task-facts";
 
-export { TaskGlyph, tones, progressColor } from "../../components/task-marks";
+export {
+  TaskGlyph,
+  TaskSwarmMark,
+  tones,
+  progressColor,
+} from "../../components/task-marks";
 export { statusName, taskNeedsAttention } from "../../services/task-facts";
 
 /** A task can stay in the in-progress column after its run ends. */
@@ -289,6 +299,11 @@ export function TaskSummary(props: {
               {props.task.title}
             </Label>
           </View>
+          <TaskSwarmMark
+            executionMode={props.task.executionMode}
+            labeled
+            testID={`task-card-swarm-${props.task.id}`}
+          />
           <TaskCardStatus task={props.task} />
         </Disclosure.Trigger>
         <If when={props.task.dispatch}>

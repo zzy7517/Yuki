@@ -93,6 +93,24 @@ export class TaskWorkspaces {
       machineOf: deps.machineOf,
       primaryId: deps.primary.id,
       warn: deps.warn,
+      ...(deps.swarms === undefined
+        ? {}
+        : {
+            swarmLocation: (
+              conversationId: string,
+            ):
+              | { readonly cwd: string; readonly taskId?: string | undefined }
+              | undefined => {
+              const loc = deps.swarms?.locationOfConversation(conversationId);
+              if (loc === undefined) {
+                return undefined;
+              }
+              const taskId = deps.swarms?.taskIdOfConversation(conversationId);
+              return taskId === undefined
+                ? { cwd: loc.cwd }
+                : { cwd: loc.cwd, taskId };
+            },
+          }),
     });
     // The workspaces' interactive terminals (`terminal.ts`): a person's shell in the bound
     // directory, on the machine the binding resolves to. Held whether or not a PTY can be

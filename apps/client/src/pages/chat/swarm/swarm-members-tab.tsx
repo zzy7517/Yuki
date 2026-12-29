@@ -21,6 +21,7 @@ import {
   ConfirmDialog,
   control,
   focusRing,
+  hint,
   hoverFade,
   Icon,
   icon,
@@ -68,6 +69,29 @@ function MemberRuntimeTag(props: {
         </If>
         <Label variant="caption" mono tone="muted" lines={1}>
           {text()}
+        </Label>
+      </View>
+    </If>
+  );
+}
+
+function MemberBranchTag(props: {
+  branch: string | null | undefined;
+  memberName: string;
+}): JSX.Element {
+  const c = colors();
+  const value = (): string => props.branch?.trim() ?? "";
+  return (
+    <If when={value() !== ""}>
+      <View
+        testID={`swarm-member-branch-${props.memberName}`}
+        accessibilityLabel={uiText("swarmWorkerBranch", { branch: value() })}
+        tooltip={hint(uiText("swarmWorkerBranch", { branch: value() }), c)}
+        style={{ ...row, gap: space[4], flexShrink: 1, minWidth: 0 }}
+      >
+        <Icon name="gitBranch" size={icon.sm} tone="muted" />
+        <Label variant="caption" mono tone="muted" lines={1}>
+          {value()}
         </Label>
       </View>
     </If>
@@ -265,18 +289,44 @@ export function SwarmMembersTab(props: SwarmMembersTabProps): JSX.Element {
                       </If>
 
                       <If when={!props.wide}>
-                        <MemberRuntimeTag
-                          runtime={member().runtime}
-                          model={member().model}
-                        />
+                        <View
+                          style={{
+                            ...row,
+                            flexWrap: "wrap",
+                            gap: space[8],
+                            minWidth: 0,
+                          }}
+                        >
+                          <MemberRuntimeTag
+                            runtime={member().runtime}
+                            model={member().model}
+                          />
+                          <MemberBranchTag
+                            branch={member().branch}
+                            memberName={member().name}
+                          />
+                        </View>
                       </If>
                     </View>
 
                     <If when={props.wide}>
-                      <MemberRuntimeTag
-                        runtime={member().runtime}
-                        model={member().model}
-                      />
+                      <View
+                        style={{
+                          ...row,
+                          gap: space[8],
+                          flexShrink: 1,
+                          minWidth: 0,
+                        }}
+                      >
+                        <MemberBranchTag
+                          branch={member().branch}
+                          memberName={member().name}
+                        />
+                        <MemberRuntimeTag
+                          runtime={member().runtime}
+                          model={member().model}
+                        />
+                      </View>
                     </If>
 
                     <If when={member().posts > 0}>

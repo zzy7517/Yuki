@@ -131,6 +131,11 @@ interface ComposerProps {
   busy?: BusyView | null;
   layout: Layout;
   writing: boolean;
+  /** Independent stop eligibility (e.g. Swarm workers running while coordinator is idle). */
+  stoppable?: boolean | undefined;
+  onStop?: (() => void) | undefined;
+  stopLabel?: string | undefined;
+  stopTooltip?: string | undefined;
   latest?: MessageView | undefined;
   blocked?: ComposerBlock;
   missingDirectory?: boolean;
@@ -427,6 +432,14 @@ function ComposerBody(
       host.call("conversations", "stop", { conversationId }),
     );
   }
+  const isStoppable = (): boolean => props.stoppable ?? props.writing;
+  const runStop = (): void => {
+    if (props.onStop) {
+      props.onStop();
+    } else {
+      stopConversation();
+    }
+  };
 
   const outboxSignal = signal<
     ReturnType<typeof createComposerOutboxController> | undefined
@@ -514,8 +527,8 @@ function ComposerBody(
       if (boxEmpty && currentOutbox?.heldQueue.canPullLatest() === true) {
         return () => void currentOutbox.heldQueue.pullLatest();
       }
-      if (props.writing && boxEmpty) {
-        return stopConversation;
+      if (isStoppable() && boxEmpty) {
+        return runStop;
       }
       return undefined;
     },
@@ -1181,7 +1194,7 @@ function ComposerBody(
             height={phone() && picker() ? control.touch : footHeight}
             blocked={blocked()}
             composing={editor.composing()}
-            writing={props.writing}
+            writing={isStoppable()}
             blank={state().blank && state().files === 0}
             canMention={!!props.group}
             hasAgentPicker={Boolean(picker())}
@@ -1233,7 +1246,9 @@ function ComposerBody(
             editingQueued={Boolean(outbox.editingQueued())}
             disabled={primaryActionDisabled()}
             onSend={outbox.send}
-            onStop={props.writing ? stopConversation : undefined}
+            onStop={isStoppable() ? runStop : undefined}
+            stopLabel={props.stopLabel}
+            stopTooltip={props.stopTooltip}
           >
             <If when={picker()}>
               {(selection) => (

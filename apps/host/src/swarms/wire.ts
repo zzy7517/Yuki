@@ -47,12 +47,13 @@ export function registerSwarmWire(
       });
       return result;
     }),
-    op(wire, "swarms", "end", (args) =>
-      service.end(YOU_ACTOR, {
+    op(wire, "swarms", "end", async (args) => {
+      const result = await service.end(YOU_ACTOR, {
         swarmId: args.string("swarmId"),
         summary: args.optionalString("summary"),
-      }),
-    ),
+      });
+      return result;
+    }),
     service.onChange((event: SwarmChangedEvent) => {
       wire.pushNow("swarms");
       wire.event("swarms", "swarm_changed", event, false);

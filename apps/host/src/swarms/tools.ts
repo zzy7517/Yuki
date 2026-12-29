@@ -298,7 +298,7 @@ export function swarmTools(
     {
       name: "swarm_add",
       description:
-        "Add a worker (or numbered group via `n` or `tasks`) to the swarm. The first call from an eligible chat creates the swarm and makes this chat the coordinator.",
+        "Add a worker (or numbered group via `n` or `tasks`) to this task's Swarm.",
       inputSchema: schema(
         {
           name: {
@@ -430,12 +430,12 @@ export function swarmTools(
         ["text"],
         true,
       ),
-      handler: (input) => {
+      handler: async (input) => {
         try {
           assertAllowedKeys(input, POST_ALLOWED_KEYS, "swarm_post");
           const text = requiredString(input, "text");
           const channel = optionalString(input, "channel");
-          const result = service.post(resolveActor(), {
+          const result = await service.postAndWait(resolveActor(), {
             text,
             ...(channel !== undefined ? { channel } : {}),
           });
@@ -698,7 +698,7 @@ export function swarmTools(
     {
       name: "swarm_model",
       description:
-        "Switch a single non-working member's model (allowed for yourself or a managed descendant; refuses codex and group names).",
+        "Switch a single non-working member's model (allowed for yourself or a managed descendant; refuses group names).",
       inputSchema: schema(
         {
           name: {

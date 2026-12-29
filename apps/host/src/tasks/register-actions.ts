@@ -18,6 +18,8 @@ export function registerTaskActions(
     attachments: runtime.deps.attachments,
     dedup: runtime.dedup,
     archiver: runtime.execution.archiver,
+    enableTaskSwarm: runtime.enableTaskSwarm.bind(runtime),
+    stopTaskAndSwarm: runtime.stopTaskAndSwarm.bind(runtime),
     workspaceFor: runtime.workspaceFor,
     resolveReview: runtime.dispatch.resolveReview,
     machineForAgent: runtime.placement.machineForAgent.bind(runtime.placement),

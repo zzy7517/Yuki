@@ -8,6 +8,7 @@ export const needKindLabel = {
   draftSource: "needsDraft",
   review: "needsReview",
   schedule: "inboxKindSchedule",
+  swarm: "swarmNeedsKind",
 } as const;
 
 export const needKindIcon: Record<Need["kind"], IconName> = {
@@ -16,6 +17,7 @@ export const needKindIcon: Record<Need["kind"], IconName> = {
   draftSource: "tasks",
   review: "check",
   schedule: "routines",
+  swarm: "swarm",
 };
 
 const TABLE_DELIMITER_ROW =
@@ -200,6 +202,14 @@ export function describeNeed(item: Need): NeedPresentation {
         isLong: item.body.length > 90 || item.body.includes("\n"),
       };
     }
+    case "swarm":
+      return {
+        eyebrowOrigin: item.origin,
+        title: item.title,
+        preview: item.body,
+        body: item.body,
+        isLong: false,
+      };
   }
 }
 

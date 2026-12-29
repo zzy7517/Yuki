@@ -76,6 +76,11 @@ function thinkingOnly(rows: readonly AgentMessage[]): boolean {
   );
 }
 
+export interface TaskConversationSwarmSkill {
+  needs(taskId: string): boolean;
+  markInjected(taskId: string): void;
+}
+
 /** Each scheduled run owns one reply, including any input steered into it. */
 export class TaskConversation {
   #execution?: Execution;
@@ -94,6 +99,7 @@ export class TaskConversation {
     private readonly briefing: TaskBriefing,
     private readonly closing: () => boolean,
     resume: boolean,
+    private readonly swarmSkill?: TaskConversationSwarmSkill,
   ) {
     this.asked = run.asked;
     this.remote = resume;
@@ -153,48 +159,56 @@ export class TaskConversation {
       run.continuesRunId !== null && run.continuesRunId !== ""
         ? (runs.get(run.continuesRunId)?.sessionId ?? null)
         : null;
-    let execution: Execution & { live: Live };
+    this.deps.sessions.beginRun?.(conversationId);
+    let sessionId: string | undefined = undefined;
     try {
-      const taken = await this.#open(
-        task,
-        !reviewing &&
-          task.modelOverride !== undefined &&
-          task.modelOverride !== ""
-          ? { ...agent, modelOverride: task.modelOverride }
-          : agent,
-        conversationId,
-        source,
-        previous,
-      );
-      if ("gone" in taken) {
-        this.resumedGone = true;
+      let execution: (Execution & { live: Live }) | undefined = undefined;
+      try {
+        const taken = await this.#open(
+          task,
+          !reviewing &&
+            task.modelOverride !== undefined &&
+            task.modelOverride !== ""
+            ? { ...agent, modelOverride: task.modelOverride }
+            : agent,
+          conversationId,
+          source,
+          previous,
+        );
+        if ("gone" in taken) {
+          this.resumedGone = true;
+          return {
+            ended: {
+              status: "interrupted",
+              error: `The host was restarted, and the run could not be read on from its machine (${taken.gone.replaceAll(/[{}[\]<>]/gu, "").slice(0, 120)}), so it is interrupted.`,
+            },
+          };
+        }
+        this.#execution = taken;
+        execution = taken;
+        sessionId = execution.session.id;
+      } catch (error) {
         return {
-          ended: {
-            status: "interrupted",
-            error: `The host was restarted, and the run could not be read on from its machine (${taken.gone.replaceAll(/[{}[\]<>]/gu, "").slice(0, 120)}), so it is interrupted.`,
-          },
+          ended: failedTaskTurn(
+            this.deps.warn,
+            error,
+            run,
+            this.deps.runtimeLabel(agent.runtime, agent.machineId),
+          ),
         };
       }
-      this.#execution = taken;
-      execution = taken;
-    } catch (error) {
-      return {
-        ended: failedTaskTurn(
-          this.deps.warn,
-          error,
-          run,
-          this.deps.runtimeLabel(agent.runtime, agent.machineId),
-        ),
-      };
-    }
-    try {
-      let through: number | undefined;
-      let bound = execution.session.id;
-      execution.onStart = (session): void => {
+      const openedExecution = execution;
+      let through: number | undefined = undefined;
+      let injectedSwarmSkill = false;
+      let bound = openedExecution.session.id;
+      openedExecution.onStart = (session): void => {
         if (!this.inputStarted) {
           this.inputStarted = true;
           if (through !== undefined) {
             engine.queue.consumed(conversationId, run.agentId, through);
+          }
+          if (injectedSwarmSkill) {
+            this.swarmSkill?.markInjected(task.id);
           }
         }
         if (session.id !== bound) {
@@ -204,7 +218,7 @@ export class TaskConversation {
       };
       const turn = this.#turn.bind(
         this,
-        execution,
+        openedExecution,
         conversationId,
         "started" in source ? source.started : undefined,
       );
@@ -223,7 +237,7 @@ export class TaskConversation {
       }
       if (isInterruptedTurnContinuationId(run.id)) {
         const history =
-          execution.session.id === previous
+          openedExecution.session.id === previous
             ? ""
             : engine.handoffBefore(
                 conversationId,
@@ -280,8 +294,8 @@ export class TaskConversation {
                 agent.id,
                 message,
                 {
-                  sessionId: execution.session.id,
-                  images: execution.live.takesImages,
+                  sessionId: openedExecution.session.id,
+                  images: openedExecution.live.takesImages,
                 },
               ),
             );
@@ -289,24 +303,35 @@ export class TaskConversation {
             words.push({ text: input.note });
           }
         }
+        const carriesOn = openedExecution.session.id === previous;
+        const needsSwarmSkill =
+          !reviewing &&
+          run.role !== "bug_review" &&
+          task.executionMode === "swarm" &&
+          (!carriesOn || this.swarmSkill?.needs(task.id) === true);
+        injectedSwarmSkill = needsSwarmSkill;
         const { prompt, images } = await this.briefing.initial(
           task,
           agent,
           source.where,
           reviewing,
-          execution.session.id === previous,
+          carriesOn,
           words,
-          execution.live.session.answerQuestion !== undefined,
+          openedExecution.live.session.answerQuestion !== undefined,
           {
-            sessionId: execution.session.id,
-            images: execution.live.takesImages,
+            sessionId: openedExecution.session.id,
+            images: openedExecution.live.takesImages,
+            swarmCoordinatorSkill: needsSwarmSkill,
           },
         );
         return { prompt, images, inputIds, through: nextThrough };
       };
       return await turn(prepare);
     } finally {
-      this.deps.sessions.runOver(execution.session.id);
+      this.deps.sessions.endRun?.(conversationId);
+      if (sessionId !== undefined) {
+        this.deps.sessions.runOver(sessionId);
+      }
     }
   }
 
@@ -559,6 +584,16 @@ export class TaskConversation {
       return { ended: { status: "completed" } };
     }
     if (this.reported || this.asked) {
+      return { ended: { status: "completed" } };
+    }
+    // Swarm Coordinator normal turns (including tool-only turns such as `swarm_add` +
+    // `swarm_wait`) stay `in_progress` and never emit `reviewReplyId` (ADR-0014).
+    if (
+      board.detail(run.taskId)?.executionMode === "swarm" &&
+      ((replyId !== undefined &&
+        (engine.timeline.get(replyId)?.text.trim() ?? "") !== "") ||
+        outcome.rows.length > 0)
+    ) {
       return { ended: { status: "completed" } };
     }
     // The runner may still fail while saving the workspace. Pass on only

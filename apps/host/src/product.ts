@@ -6,6 +6,7 @@
 import type { SessionMemoryScope } from "./plugins/types";
 import { type HostTool } from "@botiverse/oar/mcp";
 import {
+  isTaskBranchPrefix,
   type GlobalLeaderView,
   type MachineView,
   type UpgradeBusy,
@@ -60,6 +61,7 @@ import { type SshHosts } from "./ssh/hosts";
 import { shellQuote } from "./ssh/run";
 import { messageOf, type Store } from "@yuki/host-core/store";
 import { Tasks } from "./tasks";
+import { BRANCH_PREFIX_SETTING } from "./tasks/branch-name";
 import { type TaskBrowsersDeps } from "./tasks/browser";
 import { type LeaderReportBatchConfig } from "./tasks/leader-report-batcher";
 import { workspaceTaskLabels } from "./tasks/chats";
@@ -86,6 +88,7 @@ import {
   registerSwarmWire,
   SetsunaSwarmAdapter,
   SwarmService,
+  type SwarmAdapterTaskRecord,
   type SwarmLocation,
 } from "./swarms";
 
@@ -422,6 +425,7 @@ function assembleProduct(
   );
 
   let engineRef: Engine | undefined = undefined;
+  let tasksRef: Tasks | undefined = undefined;
   const requireEngine = (): Engine => {
     if (engineRef === undefined) {
       throw new Error("Engine not initialized");
@@ -458,8 +462,60 @@ function assembleProduct(
     sessions,
     bindings,
     machineOf,
-    globalLeader,
     sshOnline: (machineId): boolean => ssh.online(machineId),
+    branchPrefix: (_repoRoot, generated): string => {
+      const stored = settings.get(BRANCH_PREFIX_SETTING);
+      return isTaskBranchPrefix(stored) ? `${stored}/${generated}` : generated;
+    },
+    tasks: {
+      get: (taskId): SwarmAdapterTaskRecord | undefined => {
+        const found = tasksRef?.board.find(taskId);
+        if (found === undefined) {
+          return undefined;
+        }
+        return {
+          id: found.id,
+          status: found.status,
+          executionMode: found.executionMode,
+          archivedAt: found.archivedAt ?? null,
+          assigneeAgent: found.assigneeAgentId,
+          createdBy: found.createdBy,
+          projectId: found.projectId,
+          ...(found.modelOverride === undefined
+            ? {}
+            : { modelOverride: found.modelOverride }),
+          ...(found.layerMachineId === undefined
+            ? {}
+            : { layerMachineId: found.layerMachineId }),
+          workspaces: found.workspaces,
+        };
+      },
+      setModelOverride: (taskId, model): void => {
+        tasksRef?.board.setModelOverride(taskId, model);
+      },
+      onSwarmReopened: (taskId): void => {
+        tasksRef?.handleSwarmReopened(taskId);
+      },
+      waitingForQuestion: (taskId): boolean =>
+        tasksRef?.waitingForQuestion(taskId) === true,
+      hasOpenExecutorRun: (taskId): boolean =>
+        tasksRef?.hasOpenExecutorRun(taskId) === true,
+      isPlan: (taskId): boolean => tasksRef?.board.isPlan(taskId) === true,
+      isBugReviewTask: (taskId): boolean =>
+        tasksRef?.board.isBugReviewTask(taskId) === true,
+      deliverCoordinator: (
+        taskId,
+        conversationId,
+        payload,
+        commitDelivery,
+      ): boolean =>
+        tasksRef?.deliverSwarmCoordinatorMessage(
+          taskId,
+          conversationId,
+          payload,
+          commitDelivery,
+        ) === true,
+    },
     onConversationCreated: (conversationId): void => {
       requireEngine().publishConversation(conversationId);
     },
@@ -471,6 +527,9 @@ function assembleProduct(
     dataDir: deps.dataDir,
     adapter: swarmAdapter,
     warn: deps.warn,
+    onSwarmDone: async (event): Promise<void> => {
+      await tasksRef?.handleSwarmDone(event);
+    },
     ...clock,
     ...(deps.timer === undefined ? {} : { timer: deps.timer }),
   });
@@ -526,6 +585,9 @@ function assembleProduct(
     onAskAnswered: (conversationId): void => {
       swarms.onNativeAskAnswered(conversationId);
     },
+    taskIdOfConversation: (conversationId): string | undefined =>
+      conversations.get(conversationId)?.taskId ??
+      swarms.taskIdOfConversation(conversationId),
     globalLeader,
     leaderInstructions,
     factsDelta: (who) => {
@@ -748,6 +810,7 @@ function assembleProduct(
       moved([row.conversationId]);
     },
   });
+  tasksRef = tasks;
 
   offs.push(() => {
     tasks.dispose();
@@ -1237,6 +1300,7 @@ function assembleProduct(
       collaboration.recover();
       schedules.recover();
       sessions.recoverNativeChildren();
+      tasks.reconcileSwarms();
       swarms.recover();
     },
     interruptible: () =>

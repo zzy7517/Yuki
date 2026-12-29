@@ -34,8 +34,12 @@ type ProposalSource = "chat" | "worker";
 type ToolInput = Readonly<Record<string, unknown>>;
 
 /** Workers always delegate under their own task. Only a chat can name the parent or dependencies. */
-export function proposalSchema(source: ProposalSource) {
+export function proposalSchema(
+  source: ProposalSource,
+  options?: { allowSwarm?: boolean | undefined },
+): ReturnType<typeof schema> {
   const chat = source === "chat";
+  const allowSwarm = chat && options?.allowSwarm === true;
   return schema(
     {
       title: {
@@ -98,6 +102,16 @@ export function proposalSchema(source: ProposalSource) {
               items: { type: "string" },
               description:
                 "The tasks this one waits for, by #number or id: it starts once they are in review or done",
+            },
+          }
+        : {}),
+      ...(allowSwarm
+        ? {
+            execution_mode: {
+              type: "string",
+              enum: ["single", "swarm"],
+              description:
+                'Execution mode (Global Leader only): "single" (default) runs one executor, or "swarm" makes the task execution conversation a Swarm Coordinator spawning parallel workers. Swarm tasks must remain leaf tasks (no subtasks).',
             },
           }
         : {}),

@@ -19,7 +19,7 @@ export function ChatWorkTree(input: {
   const { props, tree, catalog, actions, tasks: taskState } = input.state;
   const { work, hasWork, showProjectWork } = taskState;
   const { folderOpen, projectDrag, contacts } = tree;
-  const { direct, single, running, live, phone, swarmChildren } = catalog;
+  const { direct, single, running, live, phone } = catalog;
   const { menu } = actions;
   const { rowOf, projectRows } = input.rows;
   /** Both layouts use the same rows and selection. Only classic sections own a folder. */
@@ -43,16 +43,11 @@ export function ChatWorkTree(input: {
           props.selectedTask !== undefined &&
           props.selectedTask !== "" &&
           tasks().some((task) => task.id === props.selectedTask);
-        const nestedMembers = (): ReturnType<typeof swarmChildren> =>
-          chats().flatMap((chat) => swarmChildren(chat.id));
-        const nestedChats = (): ConversationSummary[] =>
-          nestedMembers().map((entry) => entry.conversation);
         const hasSelectedChat = (): boolean =>
           (props.selectedTask === undefined ||
             props.selectedTask === "" ||
             !single()) &&
-          (chats().some((chat) => chat.id === props.selected) ||
-            nestedChats().some((chat) => chat.id === props.selected));
+          chats().some((chat) => chat.id === props.selected);
         // Only a folded project carries the selected highlight; expanded, the active child row does.
         const headingSelected = (): boolean =>
           !open() && (hasSelectedTask() || hasSelectedChat());
@@ -69,20 +64,12 @@ export function ChatWorkTree(input: {
               itemIds.has(chat.workspaceTask.taskId),
           );
         };
-        /** The row's pill: the folder's unread chats (including nested swarm workers and L2 task free chats), theirs to show once it is open. */
+        /** The row's pill: the folder's unread chats (including L2 task free chats), theirs to show once it is open. */
         const unread = (): number =>
-          chatUnreadTotal([...chats(), ...nestedChats(), ...taskChatList()]);
-        const isWorking = (): number => {
-          const chatWorking = [...chats(), ...taskChatList()].filter((chat) =>
-            running(chat),
-          ).length;
-          const swarmWorking = nestedMembers().filter(
-            (entry) =>
-              (!entry.member.killed && entry.member.state === "working") ||
-              running(entry.conversation),
-          ).length;
-          return chatWorking + swarmWorking;
-        };
+          chatUnreadTotal([...chats(), ...taskChatList()]);
+        const isWorking = (): number =>
+          [...chats(), ...taskChatList()].filter((chat) => running(chat))
+            .length;
         return (
           <>
             <If when={folder()}>

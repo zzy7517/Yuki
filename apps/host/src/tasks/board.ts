@@ -35,12 +35,13 @@ import {
   statusEntry,
   type TaskActivityKind,
   type TaskBaseSyncView,
+  type TaskExecutionMode,
+  isTaskSwarmSwitchable,
   statusData,
   type TaskArtifactEntry,
   artifactData,
   type TaskBaseBranch,
 } from "@yuki/client-contracts";
-import type { MessageRecord } from "../conversations/store";
 import type { TaskRecord, TaskInboxActivity } from "./store";
 import {
   type GraphTask,
@@ -57,7 +58,7 @@ import {
   workable,
   checkedTaskStatus,
 } from "./status";
-import type { TaskBoardDeps } from "./board-dependencies";
+import type { MessageRecord, TaskBoardDeps } from "./board-dependencies";
 import {
   legacyBase,
   planAssignment,
@@ -73,6 +74,7 @@ import {
 import { Refusal } from "@yuki/host-core/wire";
 import { canonicalReviewUrl } from "@yuki/reposcan/workspace-ops";
 import { viewOf as runViewOf } from "./runs";
+import { isActiveSwarmTask } from "../swarms/task-policy";
 
 /** What the system writes on a parent's status it found stale and made again (`reconcile`). */
 const RECOMPUTED = "recomputed";
@@ -120,6 +122,20 @@ export interface TaskRuns {
     message: MessageRecord,
     wake: boolean,
   ) => Promise<void>;
+}
+
+/**
+ * Lifecycle hooks for Task Swarm mode (`swarms/service.ts` via `TaskRuntime`). Attached after
+ * construction so `TaskBoard` stays decoupled from Swarm internals while enforcing ADR-0014 sync.
+ */
+export interface TaskSwarmHooks {
+  hasActiveWorkers(taskId: string): boolean;
+  markDone(taskId: string, summary: string): void;
+  reopen(taskId: string): boolean;
+  retire(taskId: string, reason: string): Promise<string[]>;
+  stopAll(taskId: string): Promise<string[]>;
+  ensureTaskSwarm(task: TaskRecord): void;
+  syncWorkspace(taskId: string, cwd: string): void;
 }
 
 /** Something a viewer of the board may want to read again. */
@@ -292,6 +308,9 @@ const viewOf = (
       ? {}
       : { directoryIds: task.workspaces.map((one) => one.directoryId) }),
     workspaceMode: task.workspaceMode,
+    ...(task.executionMode === "swarm"
+      ? { executionMode: task.executionMode }
+      : {}),
     ...(task.runId !== undefined ? { runId: task.runId } : {}),
     runStatus: task.runStatus,
     ...(task.runStartedAt !== undefined
@@ -339,6 +358,7 @@ export class TaskBoard {
   readonly #deps: TaskBoardDeps;
   readonly #listeners = new Set<(change: BoardChange) => void>();
   #runs: TaskRuns | undefined;
+  #swarm: TaskSwarmHooks | undefined;
   /** Settling the graph changes statuses, which asks for settling again: once is enough. */
   #settling = false;
   constructor(deps: TaskBoardDeps) {
@@ -348,6 +368,11 @@ export class TaskBoard {
   /** The runner that answers for the runs of tasks; until it is attached, tasks do not run. */
   attach(runs: TaskRuns): void {
     this.#runs = runs;
+  }
+
+  /** Attach Task Swarm lifecycle synchronization hooks (ADR-0014). */
+  attachSwarm(hooks: TaskSwarmHooks): void {
+    this.#swarm = hooks;
   }
 
   /** Be told of every change to the board, once the write that made it is in, until the returned function is called. */
@@ -548,6 +573,12 @@ export class TaskBoard {
     if (parent !== undefined && this.isBugReviewTask(parent.id)) {
       throw new Error("Cannot add subtasks to a Bug Review subtask.");
     }
+    if (parent !== undefined && parent.executionMode === "swarm") {
+      throw new Refusal(
+        "swarm_no_subtasks",
+        "Swarm tasks manage parallel work via Swarm workers and cannot have subtasks.",
+      );
+    }
     if (input.projectId !== undefined) {
       return projectPlacement(
         this.#deps.projects.require(input.projectId),
@@ -677,6 +708,12 @@ export class TaskBoard {
     if (parent !== undefined && this.isBugReviewTask(parent.id)) {
       throw new Error("Cannot add subtasks to a Bug Review subtask.");
     }
+    if (parent !== undefined && parent.executionMode === "swarm") {
+      throw new Refusal(
+        "swarm_no_subtasks",
+        "Swarm tasks manage parallel work via Swarm workers and cannot have subtasks.",
+      );
+    }
     const conversationId =
       this.#conversation(input.conversationId) ??
       parent?.conversationId ??
@@ -722,6 +759,17 @@ export class TaskBoard {
             `task ${index + 1} can only point at a task before it in the batch, not ${at + 1}`,
           );
       }
+      if (
+        entry.under !== undefined &&
+        input.tasks[entry.under]?.executionMode === "swarm"
+      ) {
+        throw new Refusal(
+          "swarm_no_subtasks",
+          "Swarm tasks manage parallel work via Swarm workers and cannot have subtasks.",
+        );
+      }
+      const executionMode: TaskExecutionMode | undefined =
+        entry.executionMode === "swarm" ? "swarm" : undefined;
       return {
         title,
         description,
@@ -730,6 +778,7 @@ export class TaskBoard {
         review: entry.review,
         modelOverride,
         dispatch: entry.dispatch,
+        ...(executionMode === undefined ? {} : { executionMode }),
         dependsOn: this.#dependenciesOf(entry.dependsOn),
         after: [...new Set(entry.after ?? [])],
         under: entry.under,
@@ -771,6 +820,9 @@ export class TaskBoard {
           machineId: machineId ?? null,
           directoryIds,
           workspaceMode: workspace,
+          ...(entry.executionMode === "swarm"
+            ? { executionMode: entry.executionMode }
+            : {}),
           baseBranch: entry.base,
           ...(input.chainDepth !== undefined && input.chainDepth > 0
             ? { origin: { chainDepth: input.chainDepth } }
@@ -1035,6 +1087,9 @@ export class TaskBoard {
           below.id,
           `The task is cancelled with #${before.number}.`,
         );
+        if (this.#deps.tasks.get(below.id)?.executionMode === "swarm") {
+          void this.#swarm?.retire(below.id, "Task was cancelled.");
+        }
       }
       const after = this.#existing(id);
       if (after.status !== before.status) {
@@ -1043,17 +1098,37 @@ export class TaskBoard {
         if (finished(after.status)) {
           this.#runs?.stop(id, `The task is ${after.status}.`);
           this.#runs?.release(after);
+          if (after.executionMode === "swarm") {
+            if (after.status === "cancelled") {
+              void this.#swarm?.retire(after.id, "Task was cancelled.");
+            } else {
+              this.#swarm?.markDone(after.id, "Task marked done.");
+              void this.#swarm?.stopAll(after.id);
+            }
+          }
           if (after.status === "done") {
             this.#deps.onCompleted?.(after);
           }
-        } else if (
-          workable(after.status) &&
-          !workable(before.status) &&
-          this.#deps.runs.ofTask(id).length === 0 &&
-          !graph.derivesStatus(id) &&
-          !this.isBugReviewTask(id)
-        ) {
-          this.#runs?.start(id);
+        } else {
+          if (
+            isActiveSwarmTask(after) &&
+            (before.status === "in_review" ||
+              finished(before.status) ||
+              (workable(after.status) && !workable(before.status))) &&
+            this.#swarm !== undefined &&
+            !this.#swarm.reopen(after.id)
+          ) {
+            this.#swarm.ensureTaskSwarm(after);
+          }
+          if (
+            workable(after.status) &&
+            !workable(before.status) &&
+            this.#deps.runs.ofTask(id).length === 0 &&
+            !graph.derivesStatus(id) &&
+            !this.isBugReviewTask(id)
+          ) {
+            this.#runs?.start(id);
+          }
         }
         // What waits for this task reads it again (above), and may start, block or unblock.
         this.#graphChanged();
@@ -1080,6 +1155,100 @@ export class TaskBoard {
       return { id: review.review_task_id, status: "cancelled" };
     }
     return undefined;
+  }
+
+  /**
+   * Switch an eligible non-archived, non-finished leaf task one-way into Swarm mode (ADR-0014).
+   * Never alters `task.status`; idempotent when already in Swarm mode and still active.
+   */
+  enableSwarm(idOrNumber: string): {
+    task: BoardTaskDetail;
+    changed: boolean;
+  } {
+    const task = this.#named(idOrNumber);
+    if (task.archivedAt !== null && task.archivedAt !== undefined) {
+      throw new Refusal(
+        "swarm_task_ineligible",
+        "Archived tasks cannot switch to Swarm mode.",
+      );
+    }
+    if (finished(task.status)) {
+      throw new Refusal(
+        "swarm_task_ineligible",
+        "Finished tasks cannot switch to Swarm mode.",
+      );
+    }
+    if (this.isBugReviewTask(task.id)) {
+      throw new Refusal(
+        "swarm_task_ineligible",
+        "Bug Review subtasks cannot switch to Swarm mode.",
+      );
+    }
+    const project =
+      task.projectId === null || task.projectId === ""
+        ? undefined
+        : this.#deps.projects.get(task.projectId);
+    if (
+      project === undefined ||
+      project.kind !== "project" ||
+      project.archived
+    ) {
+      throw new Refusal(
+        "swarm_task_ineligible",
+        "Swarm mode requires an active project.",
+      );
+    }
+    const executorId = executorOf(task);
+    const agent =
+      executorId === null || executorId === ""
+        ? undefined
+        : this.#deps.agents.get(executorId);
+    if (agent === undefined || agent.systemRole !== null) {
+      throw new Refusal(
+        "swarm_task_ineligible",
+        "Swarm mode requires an ordinary executor agent.",
+      );
+    }
+    if (isActiveSwarmTask(task)) {
+      return { task: this.#detailOf(task), changed: false };
+    }
+    const detail = this.#detailOf(task);
+    if (
+      this.graph()
+        .childrenOf(task.id)
+        .some((child) => !this.isBugReviewTask(child.id))
+    ) {
+      throw new Refusal(
+        "swarm_no_subtasks",
+        "Tasks with subtasks cannot switch to Swarm mode.",
+      );
+    }
+    if (!isTaskSwarmSwitchable(detail)) {
+      throw new Refusal(
+        "swarm_task_ineligible",
+        "This task is not eligible for Swarm mode.",
+      );
+    }
+    const changed = this.#commit(task.id, "changed", () =>
+      this.#deps.tasks.setExecutionMode(task.id, "swarm"),
+    );
+    return { task: this.#detailOf(this.#existing(task.id)), changed };
+  }
+
+  /** Update a task's persisted model override and notify board/task subscribers. */
+  setModelOverride(taskId: string, model: string | null): boolean {
+    const task = this.#deps.tasks.find(taskId);
+    if (task === undefined) {
+      return false;
+    }
+    const normalized =
+      model !== null && model.trim() !== "" ? model.trim() : null;
+    if ((task.modelOverride ?? null) === normalized) {
+      return false;
+    }
+    return this.#commit(task.id, "changed", () =>
+      this.#deps.tasks.setModelOverride(task.id, normalized),
+    );
   }
 
   /* ---------------------------------------------------------------- the graph */
@@ -1269,6 +1438,20 @@ export class TaskBoard {
     if (resumed) {
       this.#graphChanged();
     }
+    if (
+      isActiveSwarmTask(before) &&
+      actor.kind === "user" &&
+      message.data.delivery !== "record"
+    ) {
+      this.#deps.store.afterCommit(() => {
+        if (this.#swarm !== undefined && !this.#swarm.reopen(id)) {
+          const current = this.#deps.tasks.get(id);
+          if (current !== undefined) {
+            this.#swarm.ensureTaskSwarm(current);
+          }
+        }
+      });
+    }
     return message;
   }
 
@@ -1327,7 +1510,11 @@ export class TaskBoard {
    */
   remove(id: string): void {
     const task = this.#existing(id);
-    if (this.#runs?.active(id) === true) {
+    if (
+      this.#runs?.active(id) === true ||
+      (task.executionMode === "swarm" &&
+        this.#swarm?.hasActiveWorkers(id) === true)
+    ) {
       throw new Error("a run is working on this task; stop it before deleting");
     }
     const graph = this.graph();
@@ -1368,6 +1555,9 @@ export class TaskBoard {
     });
     for (const other of awaited) {
       this.#announce(other, "changed");
+    }
+    if (task.executionMode === "swarm") {
+      void this.#swarm?.retire(id, "Task was deleted.");
     }
     this.#graphChanged();
     this.#runs?.release(task);
@@ -1461,9 +1651,11 @@ export class TaskBoard {
     }
     // A user move during execution takes priority. The runner checks the
     // queue after this commit, with the new task and parent statuses.
+    // Swarm Coordinator normal turn ends stay `in_progress` until `[done]` or `finish_task` (ADR-0014).
     const review =
       event?.kind === "run_completed" &&
       event.reviewReplyId !== undefined &&
+      task.executionMode !== "swarm" &&
       task.status === "in_progress" &&
       task.archivedAt === null &&
       !this.isPlan(taskId) &&
@@ -1514,6 +1706,13 @@ export class TaskBoard {
       allocated,
     );
     this.#commit(id, "changed", () => undefined);
+    const current = this.#deps.tasks.get(id);
+    if (
+      current?.executionMode === "swarm" &&
+      current.workspaces[0]?.directoryId === directoryId
+    ) {
+      this.#swarm?.syncWorkspace(id, path);
+    }
   }
 
   /* ---------------------------------------------------------------- archiving */
@@ -1535,7 +1734,12 @@ export class TaskBoard {
     if (tree.length === 0) {
       return this.#detailOf(task);
     }
-    const running = tree.filter((t) => this.#deps.runs.openOf(t.id).length > 0);
+    const running = tree.filter(
+      (t) =>
+        this.#deps.runs.openOf(t.id).length > 0 ||
+        (t.executionMode === "swarm" &&
+          this.#swarm?.hasActiveWorkers(t.id) === true),
+    );
     if (running.length > 0 && options.stopRuns !== true) {
       throw new Error(
         `${running.map((t) => `#${t.number}`).join(", ")} ${running.length === 1 ? "has a run" : "have runs"} that has not ended; archiving stops ${running.length === 1 ? "it" : "them"} (stopRuns)`,
@@ -1583,6 +1787,9 @@ export class TaskBoard {
       this.#tellOf(parentId, "changed");
     }
     for (const t of tree) {
+      if (t.executionMode === "swarm") {
+        void this.#swarm?.retire(t.id, "Task was archived.");
+      }
       this.#runs?.release(this.#existing(t.id));
     }
     return this.#detailOf(this.#existing(task.id));
@@ -1595,7 +1802,10 @@ export class TaskBoard {
    */
   runningIfArchived(id: string): TaskRecord[] {
     return this.#archivable(this.#existing(id)).filter(
-      (t) => this.#deps.runs.openOf(t.id).length > 0,
+      (t) =>
+        this.#deps.runs.openOf(t.id).length > 0 ||
+        (t.executionMode === "swarm" &&
+          this.#swarm?.hasActiveWorkers(t.id) === true),
     );
   }
 
@@ -1613,6 +1823,7 @@ export class TaskBoard {
   unarchive(ids: readonly string[], actor: TaskActor): BoardTaskDetail[] {
     const roots = ids.map((id) => this.#named(id));
     const graph = this.graph();
+    const unarchivedIds: string[] = [];
     this.#deps.store.transaction(() => {
       for (const root of roots) {
         for (const t of [
@@ -1621,6 +1832,7 @@ export class TaskBoard {
         ]) {
           const now = this.#existing(t.id);
           if (now.archivedAt === null || now.archivedAt === undefined) continue;
+          unarchivedIds.push(t.id);
           this.#commit(t.id, "changed", () => {
             this.#deps.tasks.unarchive(t.id, actor, {
               cause: "manual",
@@ -1630,6 +1842,17 @@ export class TaskBoard {
         }
       }
     });
+    for (const id of unarchivedIds) {
+      const restored = this.#deps.tasks.get(id);
+      if (
+        restored !== undefined &&
+        isActiveSwarmTask(restored) &&
+        this.#swarm !== undefined &&
+        !this.#swarm.reopen(restored.id)
+      ) {
+        this.#swarm.ensureTaskSwarm(restored);
+      }
+    }
     return roots.map((root) => this.#detailOf(this.#existing(root.id)));
   }
 
@@ -1660,6 +1883,10 @@ export class TaskBoard {
         (finished(task.status) &&
           (last.get(task.id) ?? task.updatedAt) < cutoff &&
           this.#deps.runs.openOf(task.id).length === 0 &&
+          !(
+            task.executionMode === "swarm" &&
+            this.#swarm?.hasActiveWorkers(task.id) === true
+          ) &&
           graph
             .childrenOf(task.id)
             .every((child) => readyOf(byId.get(child.id)!)));
@@ -1701,6 +1928,9 @@ export class TaskBoard {
       }
     });
     for (const task of chosen) {
+      if (task.executionMode === "swarm") {
+        void this.#swarm?.retire(task.id, "Task was archived.");
+      }
       this.#runs?.release(task);
     }
     return chosen.map((task) => task.id);
@@ -1844,6 +2074,16 @@ export class TaskBoard {
     }
     if (parentId !== null && this.isBugReviewTask(parentId)) {
       throw new Error("Cannot add subtasks to a Bug Review subtask.");
+    }
+    if (
+      parentId !== null &&
+      this.#deps.tasks.get(parentId)?.executionMode === "swarm" &&
+      actor.kind !== "system"
+    ) {
+      throw new Refusal(
+        "swarm_no_subtasks",
+        "Swarm tasks manage parallel work via Swarm workers and cannot have subtasks.",
+      );
     }
     if (parentId !== null) {
       graph.checkParent(taskId, parentId);

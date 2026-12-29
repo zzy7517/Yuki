@@ -210,10 +210,23 @@ export class Places {
   async resolve(raw: string): Promise<PlaceResolved> {
     const path = this.#resolve(raw);
     const found = await this.#fs.stat(path);
+    const directory = found?.directory === true;
+    let realPath: string | undefined = undefined;
+    if (directory && this.#fs.realpath !== undefined) {
+      try {
+        const physical = await this.#fs.realpath(path);
+        if (physical !== "") {
+          realPath = physical;
+        }
+      } catch {
+        // Leave `realPath` unset when canonicalization fails.
+      }
+    }
     return {
       ...this.ref(path),
       exists: found !== undefined,
-      directory: found?.directory === true,
+      directory,
+      ...(realPath !== undefined ? { realPath } : {}),
     };
   }
 

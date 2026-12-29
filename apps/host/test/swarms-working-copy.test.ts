@@ -380,7 +380,7 @@ describe("prepareSwarmWorkingCopy", () => {
     expect(existsSync(expectedDest)).toBe(false);
   });
 
-  it("matches Alma TestGitWorkflowWorkerBranch: default label, custom branchPrefix, and reuse across share and branch", async () => {
+  it("handles default branch label, custom branchPrefix, and reuse across share and branch", async () => {
     const root = makeTempDir();
     const { repoRoot, subDir } = createRepoWithSubdir(root);
     const { dataDir, deps } = createLocalDeps(root);
@@ -587,7 +587,7 @@ describe("prepareSwarmWorkingCopy", () => {
             args[1] === "--verify" &&
             args[2] === "HEAD"
           ) {
-            if (hasExistingCheckout) {
+            if (cwd === remoteRepoRoot || hasExistingCheckout) {
               return { ok: true, stdout: "0123456789abcdef\n" };
             }
             return {
@@ -739,6 +739,12 @@ describe("prepareSwarmWorkingCopy", () => {
     expect(branchResult.promptBranch).toBe("team/swarm/clone-worker-99aabb");
     expect(branchMock.gitCalls.slice(3)).toEqual([
       {
+        args: ["rev-parse", "--verify", "HEAD"],
+        cwd: remoteRepoRoot,
+        what: "swarm repo head",
+        limitMs: SWARM_GIT_PROBE_TIMEOUT_MS,
+      },
+      {
         args: [
           "clone",
           "--local",
@@ -752,7 +758,12 @@ describe("prepareSwarmWorkingCopy", () => {
         limitMs: SWARM_GIT_CREATE_TIMEOUT_MS,
       },
       {
-        args: ["checkout", "-b", "team/swarm/clone-worker-99aabb"],
+        args: [
+          "checkout",
+          "-b",
+          "team/swarm/clone-worker-99aabb",
+          "0123456789abcdef",
+        ],
         cwd: expectedCloneDest,
         what: "swarm checkout",
         limitMs: SWARM_GIT_CREATE_TIMEOUT_MS,
@@ -1046,5 +1057,56 @@ describe("prepareSwarmWorkingCopy", () => {
     expect(
       existsSync(join(dataDir, "swarms", "sw_12345678", "work", "guarded")),
     ).toBe(false);
+  });
+
+  it("branches share and branch working copies off a linked task worktree's exact HEAD commit (not main repo HEAD)", async () => {
+    const root = makeTempDir();
+    const { repoRoot } = createRepoWithSubdir(root);
+    const { dataDir, deps } = createLocalDeps(root);
+
+    const mainHead = runGitSync(repoRoot, "rev-parse", "HEAD");
+    const taskWorktree = join(dataDir, "worktrees", "task-42");
+    runGitSync(
+      repoRoot,
+      "worktree",
+      "add",
+      "-b",
+      "feat/task-42",
+      "--",
+      taskWorktree,
+      "HEAD",
+    );
+    writeFileSync(join(taskWorktree, "task-only.txt"), "from-task-branch\n");
+    runGitSync(taskWorktree, "add", "task-only.txt");
+    runGitSync(
+      taskWorktree,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-m",
+      "task worktree commit",
+    );
+    const taskHead = runGitSync(taskWorktree, "rev-parse", "HEAD");
+    expect(taskHead).not.toBe(mainHead);
+
+    for (const workspace of ["share", "branch"] as const) {
+      const prepared = await prepareSwarmWorkingCopy(
+        {
+          swarmId: "sw_778899aa",
+          memberName: `w-${workspace}`,
+          machineId: PRIMARY_MACHINE_ID,
+          baseCwd: taskWorktree,
+          workspace,
+        },
+        deps,
+      );
+      expect(runGitSync(prepared.cwd, "rev-parse", "HEAD")).toBe(taskHead);
+      expect(readFileSync(join(prepared.cwd, "task-only.txt"), "utf8")).toBe(
+        "from-task-branch\n",
+      );
+      await prepared.cleanup?.();
+    }
   });
 });

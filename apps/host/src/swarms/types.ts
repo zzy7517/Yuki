@@ -1,5 +1,6 @@
 /** Internal domain models, runtime adapter contract, and error type for Swarm mode. */
 import type {
+  BoardTaskStatus,
   SwarmChannelView,
   SwarmDeliveryKind,
   SwarmDoneView,
@@ -17,6 +18,7 @@ export type {
   SwarmDeliveryKind,
   SwarmDoneView,
   SwarmGetResult,
+  SwarmInfoView,
   SwarmMemberRole,
   SwarmMemberState,
   SwarmPlanView,
@@ -92,6 +94,10 @@ export interface SwarmMemberRecord {
 export interface SwarmStateRecord {
   id: string;
   title: string;
+  /** Owning task ID when this swarm belongs to a Task Swarm (ADR-0014). */
+  taskId?: string | undefined;
+  /** Whether `SWARM_COORDINATOR_SKILL` has been injected into the task coordinator session. */
+  coordinatorSkillInjected?: boolean | undefined;
   /** ISO-8601 UTC string. */
   createdAt: string;
   /** ISO-8601 UTC string. */
@@ -155,6 +161,7 @@ export interface SwarmConversationInspection {
   readonly machineId: string;
   readonly cwd: string | null;
   readonly projectId: string | null;
+  readonly taskId?: string | null | undefined;
 }
 
 export interface SwarmStartChatInput {
@@ -208,9 +215,34 @@ export interface SwarmDeliveryPayload {
   readonly data: SwarmDeliveryData;
 }
 
+export interface EnsureTaskSwarmInput {
+  readonly taskId: string;
+  readonly title: string;
+  readonly executionConversationId: string;
+  readonly projectId: string | null;
+  readonly machineId?: string | undefined;
+  readonly cwd?: string | null | undefined;
+  readonly agentId: string;
+  readonly runtime: string;
+  readonly model?: string | null | undefined;
+}
+
+export interface SwarmDoneEvent {
+  readonly taskId: string;
+  readonly swarmId: string;
+  readonly summary: string;
+  readonly source: "coordinator" | "panel";
+}
+
+export type SwarmDoneCallback = (event: SwarmDoneEvent) => void | Promise<void>;
+
 export interface SwarmRuntimeAdapter {
-  /** Whether a conversation is eligible to initiate/join a swarm (`policy.canSwarm`). */
+  /** Whether a conversation is eligible for Swarm mode (active Swarm Task Coordinator or active Swarm worker). */
   canSwarm(conversationId: string): boolean;
+  /** Resolve the owning task's current board status (used to gate stall alerts for Task Swarms). */
+  taskStatus?: ((taskId: string) => BoardTaskStatus | undefined) | undefined;
+  /** Notify the host when a finished Task Swarm is reopened by a directed board post. */
+  onSwarmReopened?: ((taskId: string) => void) | undefined;
   /** Resolve initiating coordinator chat's agent, runtime, model, machineId, cwd, projectId. */
   inspectConversation(
     conversationId: string,
@@ -423,6 +455,7 @@ export interface SwarmLocation {
 export interface SwarmServiceOptions {
   readonly dataDir: string;
   readonly adapter: SwarmRuntimeAdapter;
+  readonly onSwarmDone?: SwarmDoneCallback | undefined;
   readonly now?: (() => number) | undefined;
   readonly warn?: ((message: string) => void) | undefined;
   /** Whether `recover()` arms the periodic background sweep timer (default `true`). */

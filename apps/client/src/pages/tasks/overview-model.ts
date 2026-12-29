@@ -85,6 +85,7 @@ export function overviewOf(
   archive: readonly BoardTaskView[],
   questions: LeaderTaskQuestionIndex,
   day: number,
+  activeSwarmTaskIds?: ReadonlySet<string>,
 ) {
   const tomorrow = new Date(day);
   const end = tomorrow.setDate(tomorrow.getDate() + 1);
@@ -100,7 +101,9 @@ export function overviewOf(
       return;
     }
     seen.add(task.id);
-    const entry = stored ? undefined : classifyLeaderTask(task, questions);
+    const entry = stored
+      ? undefined
+      : classifyLeaderTask(task, questions, false, activeSwarmTaskIds);
     if (entry) {
       board.push(entry);
       if (entry.group !== "history") {

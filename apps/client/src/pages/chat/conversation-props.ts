@@ -1,6 +1,9 @@
 import type { Layout } from "../../ui";
 import type { ConversationAccess } from "./conversation-policy";
-import type { NativeChildView } from "@yuki/client-contracts";
+import type {
+  NativeChildView,
+  TaskExecutionMode,
+} from "@yuki/client-contracts";
 import type { JSX, ViewRef } from "nsh";
 import type { PendingTaskRun } from "../tasks/task-detail-state";
 import type { OpenArtifactInput } from "../../services/artifacts";
@@ -24,6 +27,7 @@ export interface ConversationProps {
   /** Execution chats and historical task notes share the same header and run state. */
   taskSession?: {
     taskId: () => string;
+    executionMode?: (() => TaskExecutionMode | undefined) | undefined;
     header: () => JSX.Element;
     title: () => string;
     runStarts: () => ReadonlyMap<string, number>;
@@ -34,8 +38,16 @@ export interface ConversationProps {
     readOnlyFooter?: (() => JSX.Element) | undefined;
   };
   contextHeader?: () => JSX.Element;
-  /** A central temporary-session tab shows the directory strip instead of a page header. */
-  embedded?: { directory: string | undefined };
+  /** A central temporary-session or Swarm worker tab shows its context strip instead of a page header. */
+  embedded?: {
+    directory: string | undefined;
+    swarmWorker?:
+      | {
+          memberName: string;
+          onBackToCoordinator: () => void;
+        }
+      | undefined;
+  };
   /** Task layouts supply the complete tab set together. Ordinary chats own their tabs. */
   center?: ConversationCenter;
   /** A parent-owned workspace can disable links without falling back to the chat dock. */

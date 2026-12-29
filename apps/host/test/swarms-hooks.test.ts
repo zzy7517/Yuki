@@ -4,19 +4,17 @@ import { briefing, wakeupLabel } from "../src/conversations/briefing";
 import { Engine } from "../src/conversations/engine";
 import { ConversationQuestions } from "../src/conversations/questions";
 import { conversationRuntimes } from "../src/conversations/runtimes";
-import {
-  canSwarmConversation,
-  describeConversation,
-  isChannelBoundConversation,
-} from "../src/conversations/scope";
-import {
-  SWARM_SLASH_ENTRY,
-  runtimeSlash,
-  slashCatalog,
-  swarmSlash,
-} from "../src/conversations/slash";
+import { describeConversation } from "../src/conversations/scope";
+import { runtimeSlash, slashCatalog } from "../src/conversations/slash";
 import { Projects } from "../src/projects";
-import { type MessageView, World, registryOf, runtimeOf, until } from "./world";
+import {
+  type MessageView,
+  World,
+  registryOf,
+  runtimeOf,
+  section,
+  until,
+} from "./world";
 
 type ChatAsk = NonNullable<Parameters<ConversationQuestions["observe"]>[2]>;
 type EngineDeps = ConstructorParameters<typeof Engine>[0];
@@ -99,9 +97,15 @@ function buildEngineForWorld(
   world: World,
   primaryId: string,
   overrides?: Partial<
-    Pick<EngineDeps, "swarmLocation" | "swarmMemberContext" | "onAskAnswered">
+    Pick<
+      EngineDeps,
+      | "swarmLocation"
+      | "swarmMemberContext"
+      | "onAskAnswered"
+      | "taskIdOfConversation"
+    >
   >,
-) {
+): { engine: Engine; projects: Projects; agents: Agents } {
   const projects = new Projects(world.host.store);
   const agents = new Agents(world.host.store, projects, {
     primary: { id: primaryId },
@@ -129,9 +133,29 @@ function buildEngineForWorld(
   return { engine, projects, agents };
 }
 
-describe("describeConversation().canSwarm eligibility matrix", () => {
-  it("allows active single-agent project direct chats", () => {
-    const policy = describeConversation(
+describe("describeConversation() & conversation.swarm_id isolation", () => {
+  it("isolates swarm worker conversations from chat lists, channels, Leader, forking, and memory", () => {
+    const workerPolicy = describeConversation(
+      {
+        id: "conv-worker",
+        scope: "project",
+        kind: "group",
+        swarmId: "sw_0123456789",
+        ownContext: true,
+        stewardId: "agent-1",
+        archived: false,
+      },
+      { kind: "project" },
+    );
+    expect(workerPolicy.listed).toBe(false);
+    expect(workerPolicy.canUpdateMeta).toBe(false);
+    expect(workerPolicy.canBindChannel).toBe(false);
+    expect(workerPolicy.canBeGlobalLeader).toBe(false);
+    expect(workerPolicy.canFork).toBe(false);
+    expect(workerPolicy.memoryMode).toBe("none");
+    expect(workerPolicy.receivesSharedReports).toBe(false);
+
+    const ordinaryPolicy = describeConversation(
       {
         id: "conv-direct",
         scope: "project",
@@ -141,441 +165,406 @@ describe("describeConversation().canSwarm eligibility matrix", () => {
       },
       { kind: "project" },
     );
-    expect(policy.canSwarm).toBe(true);
+    expect(ordinaryPolicy.listed).toBe(true);
+    expect(ordinaryPolicy.canUpdateMeta).toBe(true);
+    expect(ordinaryPolicy.canBindChannel).toBe(true);
+    expect(ordinaryPolicy.receivesSharedReports).toBe(true);
   });
 
-  it("allows active forked single-agent project chats with ownContext and stewardId", () => {
-    const policy = describeConversation(
-      {
-        id: "conv-fork",
-        scope: "project",
-        kind: "group",
-        ownContext: true,
-        stewardId: "agent-1",
-        archived: false,
-      },
-      { kind: "project" },
-    );
-    expect(policy.canSwarm).toBe(true);
-
-    // Without an active steward, a forked/switched project chat cannot fall back to a stale directAgentId.
-    expect(
-      describeConversation(
-        {
-          id: "conv-fork-no-steward",
-          scope: "project",
-          kind: "group",
-          ownContext: true,
-          stewardId: null,
-          directAgentId: "old",
-          archived: false,
-        },
-        { kind: "project" },
-      ).canSwarm,
-    ).toBe(false);
-    expect(
-      describeConversation(
-        {
-          id: "conv-fork-empty-steward",
-          scope: "project",
-          kind: "group",
-          ownContext: true,
-          stewardId: "",
-          directAgentId: "old",
-          archived: false,
-        },
-        { kind: "project" },
-      ).canSwarm,
-    ).toBe(false);
-  });
-
-  it("allows active unbound agent_home free chats when not the global Leader door", () => {
-    const unbound = describeConversation(
-      {
-        id: "conv-free",
-        scope: "free",
-        kind: "group",
-        stewardId: "agent-1",
-        archived: false,
-      },
-      { kind: "agent_home" },
-      { globalLeaderId: "conv-leader-door" },
-    );
-    expect(unbound.canSwarm).toBe(true);
-    expect(unbound.workspace.kind).toBe("agent_home");
-  });
-
-  it("denies the global Leader door chat", () => {
-    const policy = describeConversation(
-      {
-        id: "conv-leader-door",
-        scope: "free",
-        kind: "group",
-        stewardId: "leader-1",
-        archived: false,
-      },
-      { kind: "agent_home" },
-      { globalLeaderId: "conv-leader-door" },
-    );
-    expect(policy.canSwarm).toBe(false);
-  });
-
-  it("denies task_execution and task_workspace conversations", () => {
-    expect(
-      describeConversation(
-        {
-          id: "conv-task-exec",
-          taskId: "task-1",
-          kind: "group",
-          directAgentId: "agent-1",
-          ownContext: true,
-          stewardId: "agent-1",
-        },
-        { kind: "project" },
-      ).canSwarm,
-    ).toBe(false);
-
-    expect(
-      describeConversation(
-        {
-          id: "conv-task-ws",
-          workspaceTaskId: "task-1",
-          kind: "group",
-          ownContext: true,
-          stewardId: "agent-1",
-        },
-        { kind: "project" },
-      ).canSwarm,
-    ).toBe(false);
-  });
-
-  it("denies historical multi-agent project topics", () => {
-    const policy = describeConversation(
-      {
-        id: "conv-topic",
-        scope: "project",
-        kind: "group",
-        ownContext: false,
-        stewardId: "agent-1",
-        archived: false,
-      },
-      { kind: "project" },
-    );
-    expect(policy.canSwarm).toBe(false);
-  });
-
-  it("denies archived chats, archived projects, and non-group chats", () => {
-    expect(
-      describeConversation(
-        {
-          id: "conv-archived-direct",
-          scope: "project",
-          kind: "group",
-          directAgentId: "agent-1",
-          archived: true,
-        },
-        { kind: "project" },
-      ).canSwarm,
-    ).toBe(false);
-
-    expect(
-      describeConversation(
-        {
-          id: "conv-archived-project",
-          scope: "project",
-          kind: "group",
-          directAgentId: "agent-1",
-          archived: false,
-        },
-        { kind: "project", archived: true },
-      ).canSwarm,
-    ).toBe(false);
-
-    expect(
-      describeConversation(
-        {
-          id: "conv-archived-home-project",
-          scope: "free",
-          kind: "group",
-          stewardId: "agent-1",
-          archived: false,
-        },
-        { kind: "agent_home", archived: true },
-      ).canSwarm,
-    ).toBe(false);
-
-    expect(
-      describeConversation(
-        {
-          id: "conv-archived-free",
-          scope: "free",
-          kind: "group",
-          archived: true,
-        },
-        { kind: "agent_home" },
-      ).canSwarm,
-    ).toBe(false);
-
-    expect(
-      describeConversation(
-        {
-          id: "conv-captain",
-          scope: "free",
-          kind: "captain",
-          archived: false,
-        },
-        { kind: "agent_home" },
-      ).canSwarm,
-    ).toBe(false);
-  });
-
-  it("checks channel and channel_chat bindings in isChannelBoundConversation without failing open", async () => {
-    const world = await World.start({
-      runtimes: registryOf(
-        runtimeOf("claude", (turn) => {
-          turn.say("ok");
-        }),
-      ),
-    });
-    try {
-      const store = world.host.store;
-      expect(isChannelBoundConversation(store, "conv-unbound")).toBe(false);
-
-      store.run(
-        "INSERT INTO channel (id, platform, name, conversation_id, allowed_senders, enabled, token, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        "chan-1",
-        "telegram",
-        "ops",
-        "conv-chan-main",
-        "[]",
-        1,
-        "tok",
-        1000,
-        1000,
-      );
-      store.run(
-        "INSERT INTO channel_chat (channel_id, sender_id, conversation_id) VALUES (?, ?, ?)",
-        "chan-1",
-        "user-42",
-        "conv-chan-dm",
-      );
-
-      expect(isChannelBoundConversation(store, "conv-chan-main")).toBe(true);
-      expect(isChannelBoundConversation(store, "conv-chan-dm")).toBe(true);
-      expect(isChannelBoundConversation(store, "conv-other")).toBe(false);
-
-      expect(() =>
-        isChannelBoundConversation(
-          {
-            value: () => {
-              throw new Error("db_closed");
-            },
-          },
-          "conv-other",
-        ),
-      ).toThrow("db_closed");
-    } finally {
-      await world.stop();
-    }
-  });
-
-  it("enforces policy, ordinary agent, incomingChannel, and channel bindings in canSwarmConversation", () => {
-    const boundIds = new Set<string>();
-    const store = {
-      value: (_sql: string, first: string, second: string): unknown =>
-        boundIds.has(first) || boundIds.has(second) ? 1 : undefined,
-    };
-    const agentsById = new Map<string, { readonly systemRole: string | null }>([
-      ["agent-1", { systemRole: null }],
-      ["captain-1", { systemRole: "captain" }],
-    ]);
-    const agentOf = (
-      id: string,
-    ): { readonly systemRole: string | null } | undefined => agentsById.get(id);
-
-    const directProjectChat = {
-      id: "conv-direct",
-      scope: "project" as const,
-      kind: "group" as const,
-      directAgentId: "agent-1",
-      ownContext: false,
-      stewardId: "agent-1",
-      archived: false,
-    };
-
-    expect(
-      canSwarmConversation({
-        conversation: directProjectChat,
-        project: { kind: "project", archived: false },
-        agentOf,
-        store,
-      }),
-    ).toBe(true);
-
-    // Incoming external channel mark is refused.
-    expect(
-      canSwarmConversation({
-        conversation: directProjectChat,
-        project: { kind: "project", archived: false },
-        agentOf,
-        store,
-        incomingChannel: { channelId: "chan-1" },
-      }),
-    ).toBe(false);
-
-    // Persisted channel binding is refused.
-    boundIds.add(directProjectChat.id);
-    expect(
-      canSwarmConversation({
-        conversation: directProjectChat,
-        project: { kind: "project", archived: false },
-        agentOf,
-        store,
-      }),
-    ).toBe(false);
-    boundIds.delete(directProjectChat.id);
-
-    // System-role agent or missing agent is refused.
-    expect(
-      canSwarmConversation({
-        conversation: directProjectChat,
-        project: { kind: "project", archived: false },
-        agentId: "captain-1",
-        agentOf,
-        store,
-      }),
-    ).toBe(false);
-    expect(
-      canSwarmConversation({
-        conversation: directProjectChat,
-        project: { kind: "project", archived: false },
-        agentId: "missing-agent",
-        agentOf,
-        store,
-      }),
-    ).toBe(false);
-
-    // Switched/forked project chat with deleted steward refuses even with stale directAgentId.
-    expect(
-      canSwarmConversation({
-        conversation: {
-          ...directProjectChat,
-          id: "conv-stale-direct",
-          ownContext: true,
-          stewardId: null,
-          directAgentId: "agent-1",
-        },
-        project: { kind: "project", archived: false },
-        agentOf,
-        store,
-      }),
-    ).toBe(false);
-
-    // Global Leader door is refused.
-    expect(
-      canSwarmConversation({
-        conversation: {
-          id: "conv-leader",
-          scope: "free",
-          kind: "group",
-          ownContext: true,
-          stewardId: "agent-1",
-          archived: false,
-        },
-        project: { kind: "agent_home", archived: false },
-        globalLeaderId: "conv-leader",
-        agentOf,
-        store,
-      }),
-    ).toBe(false);
-
-    // Archived project is refused even when the conversation itself is unarchived.
-    expect(
-      canSwarmConversation({
-        conversation: directProjectChat,
-        project: { kind: "project", archived: true },
-        agentOf,
-        store,
-      }),
-    ).toBe(false);
-
-    // Unbound agent_home free chat with ordinary agent succeeds.
-    expect(
-      canSwarmConversation({
-        conversation: {
-          id: "conv-free",
-          scope: "free",
-          kind: "group",
-          ownContext: true,
-          stewardId: "agent-1",
-          archived: false,
-        },
-        project: { kind: "agent_home", archived: false },
-        globalLeaderId: "conv-leader",
-        agentOf,
-        store,
-      }),
-    ).toBe(true);
-  });
-});
-
-describe("slash.ts swarm hooks", () => {
-  it("parses single-line, multi-line, case-insensitive, and bare /swarm goals", () => {
-    expect(swarmSlash("/swarm fix login bug")).toEqual({
-      goal: "fix login bug",
-    });
-    expect(swarmSlash("  /SWARM   Audit API  ")).toEqual({
-      goal: "Audit API",
-    });
-    expect(swarmSlash("/swarm line 1\nline 2\nline 3  ")).toEqual({
-      goal: "line 1\nline 2\nline 3",
-    });
-    expect(swarmSlash("/swarm\nfirst step\nsecond step")).toEqual({
-      goal: "first step\nsecond step",
-    });
-    expect(swarmSlash("/swarm")).toEqual({ goal: "" });
-    expect(swarmSlash("  /Swarm   ")).toEqual({ goal: "" });
-  });
-
-  it("rejects non-matching commands and prefixes like /swarmx", () => {
-    expect(swarmSlash("/swarmx foo")).toBeUndefined();
-    expect(swarmSlash("/swarm-mode foo")).toBeUndefined();
-    expect(swarmSlash("/swarm:run")).toBeUndefined();
-    expect(swarmSlash("please /swarm foo")).toBeUndefined();
-    expect(swarmSlash("plain message")).toBeUndefined();
-    expect(swarmSlash("")).toBeUndefined();
-  });
-
-  it("reserves /swarm in runtimeSlash so it is never forwarded verbatim to a CLI", () => {
-    expect(runtimeSlash("/swarm")).toBeUndefined();
-    expect(runtimeSlash("/swarm build feature")).toBeUndefined();
-    expect(runtimeSlash("/SWARM build feature")).toBeUndefined();
+  it("does not reserve /swarm in runtimeSlash or slashCatalog now that chats cannot start swarms", () => {
+    expect(runtimeSlash("/swarm")).toBe("/swarm");
+    expect(runtimeSlash("/swarm build feature")).toBe("/swarm build feature");
     expect(runtimeSlash("/compact")).toBe("/compact");
-    expect(runtimeSlash("/review diff")).toBe("/review diff");
-  });
-
-  it("filters reserved /swarm collisions out of slashCatalog while keeping SWARM_SLASH_ENTRY intact", () => {
-    expect(SWARM_SLASH_ENTRY).toEqual({
-      name: "swarm",
-      description: "Start or coordinate a multi-agent swarm on a shared board",
-      argumentHint: "<goal>",
-    });
+    expect(runtimeSlash("/clear")).toBeUndefined();
+    expect(runtimeSlash("/new")).toBeUndefined();
 
     const catalog = slashCatalog(
       [
         { name: "compact", description: "Compact context" },
-        { name: "swarm", description: "CLI swarm collision" },
+        { name: "swarm", description: "CLI swarm skill" },
       ],
-      [{ name: "swarm", description: "Skill collision", userInvocable: true }],
-      [
-        { name: "swarm", description: "Plugin swarm collision" },
-        { name: "review", description: "Host plugin review" },
-      ],
+      [],
+      [{ name: "review", description: "Host plugin review" }],
     );
     expect(catalog).toEqual([
       { name: "review", description: "Host plugin review" },
       { name: "compact", description: "Compact context" },
+      { name: "swarm", description: "CLI swarm skill" },
     ]);
+  });
+
+  it("excludes conversation.swarm_id from LISTED_CHAT lists, archive counts, and deleteArchived while publishing on startup", async () => {
+    const runtimes = registryOf(
+      runtimeOf("claude", (turn) => {
+        turn.say("ok");
+      }),
+    );
+    const first = await World.start({ runtimes, timer: false });
+    let workerId = "";
+    let ordinaryId = "";
+    let dataDir = "";
+    try {
+      dataDir = first.dataDir;
+      const { agent, project, conversation: ordinary } = await first.chat();
+      ordinaryId = ordinary.id;
+      const primaryId = requirePrimaryId(project.project.machineId);
+      const { projects, agents } = buildEngineForWorld(first, primaryId);
+      const projectRecord = projects.require(project.project.id);
+      const conversations = first.host.product.engine.conversations;
+      const worker = conversations.create(
+        {
+          name: "api",
+          agentIds: [agent.id],
+          stewardId: agent.id,
+          ownContext: true,
+          swarmId: "sw_aabbccddee",
+          directoryIds: projectRecord.directories.map((dir) => dir.id),
+        },
+        {
+          project: projectRecord,
+          directories: projectRecord.directories,
+          agentOf: (id) => agents.get(id),
+        },
+      );
+      workerId = worker.id;
+      first.host.product.engine.publishConversation(worker.id);
+
+      expect(conversations.get(workerId)?.swarmId).toBe("sw_aabbccddee");
+      expect(conversations.listSwarmWorkerIds()).toEqual([workerId]);
+      expect(first.host.product.engine.abilities(worker)).toEqual({
+        edit: false,
+        reset: "none",
+        retry: true,
+        slash: true,
+        switchAgent: false,
+        address: false,
+      });
+      expect(conversations.list().map((c) => c.id)).toContain(ordinaryId);
+      expect(conversations.list().map((c) => c.id)).not.toContain(workerId);
+
+      // Archive both: worker stays excluded from archived lists, archiveCounts, and deleteArchived.
+      conversations.update(workerId, { archived: true });
+      conversations.update(ordinaryId, { archived: true });
+      expect(conversations.list(true).map((c) => c.id)).toEqual([ordinaryId]);
+      expect(conversations.archiveCounts()).toEqual({ chat: 1, group: 0 });
+
+      const removed = conversations.deleteArchived({
+        through: Date.now() + 60_000,
+      });
+      expect(removed).toEqual([ordinaryId]);
+      expect(conversations.get(ordinaryId)).toBeUndefined();
+      expect(conversations.get(workerId)?.swarmId).toBe("sw_aabbccddee");
+      expect(conversations.listSwarmWorkerIds()).toEqual([workerId]);
+      expect(first.host.product.engine.abilities(worker)).toEqual({
+        edit: false,
+        reset: "none",
+        retry: true,
+        slash: true,
+        switchAgent: false,
+        address: false,
+      });
+    } finally {
+      await first.halt();
+    }
+
+    // Reopen on the same temp dataDir: worker target is republished automatically on startup.
+    const second = await World.start({
+      runtimes,
+      timer: false,
+      dataDir,
+    });
+    try {
+      await second.follow(`conversations.${workerId}`);
+      const info = section<{ id: string; name: string } | null>(
+        second.client,
+        `conversations.${workerId}`,
+        "info",
+      );
+      expect(info?.id).toBe(workerId);
+      expect(info?.name).toBe("api");
+    } finally {
+      await second.stop();
+    }
+  });
+});
+
+describe("ConversationQuestions taskIdOfConversation propagation", () => {
+  it("attaches owning taskId onto Swarm worker native Ask InteractionView while keeping conversationId", async () => {
+    const rows = new Map<string, MessageView>();
+    const questions = new ConversationQuestions({
+      timeline: {
+        get: (id) => rows.get(id),
+        setData: (id, data) => {
+          const current = rows.get(id);
+          if (current !== undefined) {
+            rows.set(id, { ...current, data });
+          }
+        },
+        transition: (id, from, to) => {
+          const current = rows.get(id);
+          if (current !== undefined && from.includes(current.status)) {
+            rows.set(id, { ...current, status: to });
+            return true;
+          }
+          return false;
+        },
+      },
+      conversations: {
+        get: () => undefined,
+      },
+      taskIdOfConversation: (conversationId) =>
+        conversationId === "conv-worker-1" ? "task-swarm-42" : undefined,
+      sessions: {
+        answerQuestion: async () => answeredOutcome("req-worker"),
+      },
+      sessionId: () => "sess-worker",
+      changed: () => undefined,
+      onAsks: undefined,
+    });
+
+    rows.set(
+      "reply-worker-1",
+      makeMessage({
+        id: "reply-worker-1",
+        conversationId: "conv-worker-1",
+        kind: "message",
+        author: "agent",
+        agentId: "agent-1",
+        status: "working",
+      }),
+    );
+    questions.observe("conv-worker-1", "reply-worker-1", makeAsk("req-worker"));
+    const pending = questions.pending();
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.conversationId).toBe("conv-worker-1");
+    expect(pending[0]?.taskId).toBe("task-swarm-42");
+
+    // Also verify wiring through EngineDeps.taskIdOfConversation -> ConversationState.
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const world = await World.start({
+      runtimes: registryOf(
+        runtimeOf("claude", async (turn) => {
+          turn.say("checking");
+          started.resolve();
+          await release.promise;
+          turn.say(" done");
+        }),
+      ),
+    });
+    try {
+      const { agent, conversation, project } = await world.chat();
+      const primaryId = requirePrimaryId(project.project.machineId);
+      const { engine } = buildEngineForWorld(world, primaryId, {
+        taskIdOfConversation: (id) =>
+          id === conversation.id ? "task-owner-99" : undefined,
+      });
+      const delivered = engine.deliver(conversation.id, agent.id, {
+        text: "Need confirmation",
+        data: {},
+      });
+      if (delivered === undefined) {
+        throw new Error("Expected delivery to start a turn");
+      }
+      await started.promise;
+
+      engine.questions.observe(
+        conversation.id,
+        delivered.reply.id,
+        makeAsk("req-engine"),
+      );
+      const item = engine.questions.pending()[0];
+      expect(item?.conversationId).toBe(conversation.id);
+      expect(item?.taskId).toBe("task-owner-99");
+
+      release.resolve();
+      await until(
+        () => engine.timeline.get(delivered.reply.id)?.status === "done",
+        "turn completes after releasing ask",
+      );
+    } finally {
+      release.resolve();
+      await world.stop();
+    }
+  });
+});
+
+describe("Sessions.releaseConversationOnIdle()", () => {
+  it("releases idle processes immediately and defers release of running processes until runOver while preserving nativeId", async () => {
+    const secondTurnStarted = Promise.withResolvers<void>();
+    const releaseSecondTurn = Promise.withResolvers<void>();
+    const resumeIds: (string | undefined)[] = [];
+    let turnCount = 0;
+
+    const world = await World.start({
+      runtimes: registryOf(
+        runtimeOf("claude", async (turn) => {
+          turnCount += 1;
+          resumeIds.push(turn.options.resume);
+          if (turnCount === 2) {
+            turn.say("working mid-turn");
+            secondTurnStarted.resolve();
+            await releaseSecondTurn.promise;
+            turn.say(" finished");
+            return;
+          }
+          turn.say(`reply-${String(turnCount)}`);
+        }),
+      ),
+    });
+    try {
+      const { agent, conversation } = await world.chat("Ada");
+      const sessions = world.host.product.sessions;
+
+      // 1. Run an initial turn so a live session with a nativeId exists.
+      const firstSent = await world.send({
+        conversationId: conversation.id,
+        text: "turn one",
+      });
+      await world.settled(
+        conversation.id,
+        firstSent.replies[0]?.id ?? "",
+        "done",
+      );
+      const participant = world.host.product.engine.conversations.participant(
+        conversation.id,
+        agent.id,
+      );
+      const sessionId = participant?.sessionId ?? "";
+      expect(sessionId).not.toBe("");
+      const nativeIdBefore = sessions.get(sessionId)?.nativeId ?? null;
+      expect(nativeIdBefore).not.toBeNull();
+      expect(sessions.live(sessionId)).toBeDefined();
+
+      // 2. Idle release closes the live process immediately while keeping the SQLite nativeId.
+      await sessions.releaseConversationOnIdle(conversation.id);
+      expect(sessions.live(sessionId)).toBeUndefined();
+      expect(sessions.get(sessionId)?.nativeId).toBe(nativeIdBefore);
+
+      // 3. Running release defers until `runOver(sessionId)` without interrupting the active turn.
+      const secondSent = await world.send({
+        conversationId: conversation.id,
+        text: "turn two",
+      });
+      await secondTurnStarted.promise;
+      expect(sessions.live(sessionId)?.running).toBe(true);
+
+      await sessions.releaseConversationOnIdle(conversation.id);
+      // Still running and alive mid-turn.
+      expect(sessions.live(sessionId)?.running).toBe(true);
+
+      releaseSecondTurn.resolve();
+      await world.settled(
+        conversation.id,
+        secondSent.replies[0]?.id ?? "",
+        "done",
+      );
+      // Simulate task runner's `finally { sessions.runOver(sessionId) }`.
+      sessions.runOver(sessionId);
+      await until(
+        () => sessions.live(sessionId) === undefined,
+        "deferred release after runOver",
+      );
+      expect(sessions.get(sessionId)?.nativeId).toBe(nativeIdBefore);
+
+      // 4. Subsequent turn resumes the exact same nativeId.
+      const thirdSent = await world.send({
+        conversationId: conversation.id,
+        text: "turn three",
+      });
+      await world.settled(
+        conversation.id,
+        thirdSent.replies[0]?.id ?? "",
+        "done",
+      );
+      expect(sessions.get(sessionId)?.nativeId).toBe(nativeIdBefore);
+      expect(resumeIds).toEqual([undefined, nativeIdBefore, nativeIdBefore]);
+    } finally {
+      releaseSecondTurn.resolve();
+      await world.stop();
+    }
+  });
+
+  it("defers release during in-flight sessions.open() and active beginRun() pre-prompt windows without aborting", async () => {
+    const openStarted = Promise.withResolvers<void>();
+    const allowOpen = Promise.withResolvers<void>();
+    let gateNextOpen = false;
+    const baseRuntime = runtimeOf("claude", (turn) => {
+      turn.say("ok");
+    });
+    const gatedRuntime: typeof baseRuntime = {
+      ...baseRuntime,
+      session: async (installation, options, context) => {
+        if (gateNextOpen) {
+          gateNextOpen = false;
+          openStarted.resolve();
+          await allowOpen.promise;
+        }
+        return baseRuntime.session(installation, options, context);
+      },
+    };
+    const world = await World.start({
+      runtimes: registryOf(gatedRuntime),
+      timer: false,
+    });
+    try {
+      const { agent, project, conversation } = await world.chat("Ada");
+      const sessions = world.host.product.sessions;
+      const primaryId = requirePrimaryId(project.project.machineId);
+      const { agents } = buildEngineForWorld(world, primaryId);
+      const agentSnapshot = agents.require(agent.id);
+
+      // 1. In-flight `sessions.open()`: `releaseConversationOnIdle` must NOT abort `#opening`.
+      const record = sessions.ensure(
+        agentSnapshot,
+        conversation.id,
+        project.project.path,
+      );
+      gateNextOpen = true;
+      const openPromise = sessions.open(record, agentSnapshot, "Open test");
+      await openStarted.promise;
+
+      await sessions.releaseConversationOnIdle(conversation.id);
+      allowOpen.resolve();
+
+      const live = await openPromise;
+      expect(sessions.live(record.id)).toBe(live);
+      const nativeId = sessions.get(record.id)?.nativeId ?? null;
+      expect(nativeId).not.toBeNull();
+
+      // Still alive for prompt; deferred release triggers once `runOver` fires.
+      const outcome = await live.prompt("after open");
+      expect(outcome.end.status).toBe("completed");
+      sessions.runOver(record.id);
+      await until(
+        () => sessions.live(record.id) === undefined,
+        "deferred release after in-flight open and runOver",
+      );
+      expect(sessions.get(record.id)?.nativeId).toBe(nativeId);
+
+      // 2. Pre-`prompt()` window (`live.running === false`, `beginRun()` active): must NOT release underneath run.
+      const reopened = await sessions.open(
+        record,
+        agentSnapshot,
+        "Pre-prompt test",
+      );
+      expect(reopened.running).toBe(false);
+      sessions.beginRun(conversation.id);
+      await sessions.releaseConversationOnIdle(conversation.id);
+      expect(sessions.live(record.id)).toBe(reopened);
+
+      const secondOutcome = await reopened.prompt("pre-prompt turn");
+      expect(secondOutcome.end.status).toBe("completed");
+      sessions.endRun(conversation.id);
+      await until(
+        () => sessions.live(record.id) === undefined,
+        "deferred release after endRun",
+      );
+      expect(sessions.get(record.id)?.nativeId).toBe(nativeId);
+    } finally {
+      allowOpen.resolve();
+      await world.stop();
+    }
   });
 });
 

@@ -70,6 +70,12 @@ export function registerTasks(
       chatId !== undefined && chatId !== ""
         ? services.showChat(chatId)
         : undefined;
+    if (mode === "new") {
+      const created = runtime.records.tasks.get(id);
+      if (created?.executionMode === "swarm") {
+        runtime.ensureTaskSwarmFor(created);
+      }
+    }
     // A failure publishing the task must not keep its chat subscribed.
     const registration: { closeTask?: () => void } = {};
     shown.set(id, () => {

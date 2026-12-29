@@ -18,6 +18,9 @@ export interface QuestionDeps {
   changed(conversationIds: readonly string[]): void;
   onAsks: (() => void) | undefined;
   onAnswered?: ((conversationId: string) => void) | undefined;
+  taskIdOfConversation?:
+    | ((conversationId: string) => string | undefined)
+    | undefined;
 }
 
 /** The chat and inbox answer the same runtime request. Only its reply owns the pending state. */
@@ -127,7 +130,9 @@ export class ConversationQuestions {
         sessionId,
         createdAt,
         revision,
-        taskId: this.deps.conversations.get(conversationId)?.taskId,
+        taskId:
+          this.deps.taskIdOfConversation?.(conversationId) ??
+          this.deps.conversations.get(conversationId)?.taskId,
       }),
     });
     this.deps.changed([conversationId]);

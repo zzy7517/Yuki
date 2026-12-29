@@ -388,6 +388,10 @@ export interface TaskArgs {
   archive: { taskId: string; stopRuns?: boolean };
   skipBugReview: { taskId: string };
   interrupt: { taskId: string; runId: string };
+  /** Full stop: stops the task's executor/Coordinator and every active Swarm worker. */
+  stop: { taskId: string };
+  /** One-way switch of an eligible leaf task from single mode into Swarm mode. */
+  enableSwarm: { taskId: string };
   rerun: { taskId: string; clientMutationId?: string };
   /** One id or a list of them, and at least one. */
   unarchive: { taskId?: string; taskIds?: string[] };
