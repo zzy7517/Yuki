@@ -116,6 +116,7 @@ if (mode === "test") {
       "apps/host/test/fold-usage.test.ts",
       "apps/host/test/memory-log-precheck-pure.test.ts",
       "apps/host/test/workspace-edit.test.ts",
+      "apps/host/test/ssh-config-lexer.test.ts",
       "apps/host/test/ssh-replay-connection.test.ts",
       "apps/remote/test/workspace-ops.test.ts",
       "packages/native/test",

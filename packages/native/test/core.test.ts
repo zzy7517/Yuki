@@ -26,6 +26,7 @@ import {
   scanMcpFrame,
   mcpFrameMode,
   diffLineIds,
+  splitSshArguments,
 } from "../src/runtime.mjs";
 
 it("keeps line delivery and usage counters valid across nested memory growth", () => {
@@ -370,4 +371,34 @@ it("keeps artifact UTF-8 tail and path scratch views valid across Wasm memory gr
     "conflicting_paths",
   );
   expect(artifactLayout("app", ["app/main.js"])).toBe("file_as_folder");
+});
+
+it("splits SSH arguments across scratch, >2048 overflow, memory growth, unicode, and rejects unknown modes", () => {
+  expect(
+    splitSshArguments(
+      String.raw`"C:\Users\a\*" "x\"y" # tail`,
+      "quoted-include",
+    ),
+  ).toEqual([String.raw`C:\Users\a\*`, 'x"y']);
+  expect(
+    splitSshArguments(String.raw`"C:\Users\a\*" "x\"y" # tail`, "open-ssh"),
+  ).toEqual(["C:Usersa*", 'x"y']);
+  // Non-ASCII whitespace (NBSP, ideographic space) and astral emoji after escape inside quotes.
+  expect(splitSshArguments('a\u00A0"\\🚀"\u3000b', "open-ssh")).toEqual([
+    "a",
+    "🚀",
+    "b",
+  ]);
+  // Exercise >2048-unit `withText` path AND confirm scratch views stay valid after Wasm memory growth.
+  const many = Array.from({ length: 600 }, (_, i) => `host-${i}`);
+  expect(splitSshArguments(many.join(" "), "open-ssh")).toEqual(many);
+  gitStatus(`?? ${"雪".repeat(400_000)}\0`);
+  expect(splitSshArguments("after growth", "open-ssh")).toEqual([
+    "after",
+    "growth",
+  ]);
+  // Fail closed on unknown mode even for empty input.
+  expect(() => {
+    Reflect.apply(splitSshArguments, undefined, ["", "unknown"]);
+  }).toThrow(RangeError);
 });

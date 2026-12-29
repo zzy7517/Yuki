@@ -2,6 +2,7 @@ import { createArtifactLayout } from "./artifact-layout.mjs";
 import { core } from "./core.gen.mjs";
 import { createMcpAria } from "./mcp-aria.mjs";
 import { createMemoryPrecheck } from "./memory.mjs";
+import { createSshLexer } from "./ssh-lexer.mjs";
 import { createUsageAdapters } from "./usage-counters.mjs";
 import { factory } from "./wasm.mjs";
 import { createWorkspace } from "./workspace.mjs";
@@ -617,6 +618,13 @@ export function validMediaHeader(bytes, contentType) {
     return api.yuki_media(ptr, n, format) === 1;
   });
 }
+
+export const splitSshArguments = createSshLexer({
+  shared,
+  allocate,
+  withText,
+  liveView,
+});
 
 export function rasterFrame(bytes, mime, crc32) {
   const format = mediaFormat(mime);

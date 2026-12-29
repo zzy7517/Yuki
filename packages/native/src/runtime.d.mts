@@ -261,6 +261,10 @@ export function diffRemaining(
 export function limitDiff(diff: GitDiff): GitDiff;
 
 export function validMediaHeader(bytes: Buffer, contentType: string): boolean;
+export function splitSshArguments(
+  input: string,
+  mode: "open-ssh" | "quoted-include",
+): string[];
 export function rasterFrame(
   bytes: Buffer,
   mime: string,

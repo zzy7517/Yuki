@@ -13,6 +13,7 @@
  *   double quotes, ONLY `\"` is unescaped to `"`; every other backslash (such as
  *   Windows paths `Include "C:\Users\alice\conf.d\*"`) stays literal.
  */
+import { splitSshArguments } from "@yuki/native";
 import path, { posix, win32 } from "node:path";
 
 /** An alias of the config, with what its own block says of it. */
@@ -128,42 +129,7 @@ export function parseScalarConfigValue(input: string): string {
  * quotes drops the remainder of the line.
  */
 export function splitOpenSshArguments(input: string): string[] {
-  const args: string[] = [];
-  let current = "";
-  let inQuotes = false;
-  let escaped = false;
-
-  for (const char of input) {
-    if (escaped) {
-      current += char;
-      escaped = false;
-      continue;
-    }
-    if (inQuotes && char === "\\") {
-      escaped = true;
-      continue;
-    }
-    if (char === '"') {
-      inQuotes = !inQuotes;
-      continue;
-    }
-    // Inline comments must not become aliases.
-    if (!inQuotes && char === "#") {
-      break;
-    }
-    if (!inQuotes && /\s/u.test(char)) {
-      if (current !== "") {
-        args.push(current);
-        current = "";
-      }
-      continue;
-    }
-    current += char;
-  }
-  if (current !== "") {
-    args.push(current);
-  }
-  return args;
+  return splitSshArguments(input, "open-ssh");
 }
 
 /**
@@ -173,39 +139,7 @@ export function splitOpenSshArguments(input: string): string[] {
  * quotes drops the remainder of the line.
  */
 export function splitQuotedArguments(input: string): string[] {
-  const args: string[] = [];
-  let current = "";
-  let inQuotes = false;
-  for (let i = 0; i < input.length; i += 1) {
-    const char = input[i];
-    if (char === undefined) {
-      continue;
-    }
-    if (inQuotes && char === "\\" && input[i + 1] === '"') {
-      current += '"';
-      i += 1;
-      continue;
-    }
-    if (char === '"') {
-      inQuotes = !inQuotes;
-      continue;
-    }
-    if (!inQuotes && char === "#") {
-      break;
-    }
-    if (!inQuotes && /\s/u.test(char)) {
-      if (current !== "") {
-        args.push(current);
-        current = "";
-      }
-      continue;
-    }
-    current += char;
-  }
-  if (current !== "") {
-    args.push(current);
-  }
-  return args;
+  return splitSshArguments(input, "quoted-include");
 }
 
 export function parseIncludeDirective(line: string): string[] | null {
