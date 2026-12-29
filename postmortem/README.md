@@ -183,3 +183,9 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 130  | 2026-12-29 | [会话重接在 `reconcile` 期间忽略身份变更，且提交失败会丢弃待提交数据并推进持久化游标](130-session-rejoin-reconcile-and-commit-rows.md) | PR #458           |
 | 131  | 2026-12-29 | [并发工作区清理可提前释放他人持有的锁，LayerFS 幽灵槽复用过期归属快照](131-cleanup-lock-and-layerfs-ghost-recheck.md)                  | PR #458           |
 | 132  | 2026-12-29 | [任务蜂群全停后又被唤醒，旧工作者回到项目主目录](132-task-swarm-ownership.md)                                                          | 本次修复          |
+| 133  | 2026-12-29 | [旧监听器退出时会删除同一路径上的新文件](133-native-socket-owner.md)                                                                   | N0 审查           |
+| 134  | 2026-12-29 | [N0 基准使用外部 Git 配置，还可能把完成时间计成首条消息时间](134-n0-benchmark-isolation.md)                                            | N0 审查           |
+| 135  | 2026-12-29 | [Broker 启动错误可能使宿主退出](135-broker-spawn-error.md)                                                                             | 原生服务审查      |
+| 136  | 2026-12-29 | [会话重连后旧释放、审批和用量仍可能生效](136-session-replay.md)                                                                        | 原生服务审查      |
+| 137  | 2026-12-29 | [迟到的驱动控制请求会影响后续轮次和重开的会话](137-driver-turn-ownership.md)                                                           | 原生服务审查      |
+| 138  | 2026-12-29 | [Broker 启动和退出时误删套接字路径上的普通文件](138-broker-socket-owner.md)                                                            | 原生服务审查      |

@@ -97,6 +97,7 @@ priv struct NativeChildEntry {
     child_key: str
     parent_key: Option<str>
     child_session_id: Option<str>
+    owner_session_id: str
     depth: u32
     name: str
     explicit_name: bool
@@ -733,6 +734,23 @@ priv fn SessionChildren.evict_if_full(mut c: SessionChildren) {
     }
 }
 
+/// Track derived usage with the same source sequence as other child events.
+pub fn SessionChildren.accept_derived(mut c: SessionChildren, id: str, seq: i64) -> Option<str> {
+    let .Some(key) = c.session_to_key.get_view(id) else { return .None }
+    let .Some(entry) = c.entries.remove(key) else { return .None }
+    let parent: Option<str> = .None
+    if seq > entry.source_seq {
+        entry.source_seq = seq
+        parent = .Some(entry.owner_session_id.clone())
+    }
+    c.entries.insert(key.to_owned(), move entry)
+    parent
+}
+
+pub fn SessionChildren.owns(c: SessionChildren, id: str) -> bool {
+    c.session_to_key.contains(id)
+}
+
 /// Registers a manual subagent slot respecting `SESSION_MAX_MANUAL_CHILDREN = 2`.
 pub fn SessionChildren.spawn_manual(mut c: SessionChildren, child_id: str) -> bool {
     if c.manual_active.len() >= SESSION_MAX_MANUAL_CHILDREN {
@@ -862,6 +880,9 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
                     existing.model = .Some(m.clone())
                 }
                 if child_session_id is .Some(csid) {
+                    if existing.child_session_id is .Some(old) && old != csid {
+                        let _ = c.session_to_key.remove(old)
+                    }
                     existing.child_session_id = .Some(csid.clone())
                     c.session_to_key.insert(csid.clone(), key.clone())
                 }
@@ -880,6 +901,7 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
                 c.session_to_key.insert(csid.clone(), key.clone())
             }
             let entry = NativeChildEntry {
+                owner_session_id: event.session_id.clone(),
                 child_key: key.clone(),
                 parent_key,
                 child_session_id: child_session_id.clone(),

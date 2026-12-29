@@ -120,7 +120,7 @@ function summarizeMs(samples) {
 function isolatedEnv(homeDir) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (key.startsWith("SSH_") || key.startsWith("YUKI_")) {
+    if (/^(?:SSH|YUKI|GIT)_/u.test(key)) {
       delete env[key];
     }
   }
@@ -139,6 +139,7 @@ function isolatedEnv(homeDir) {
   mkdirSync(join(homeDir, ".cache"), { recursive: true });
   return {
     ...env,
+    GIT_CONFIG_NOSYSTEM: "1",
     HOME: homeDir,
     XDG_CONFIG_HOME: join(homeDir, ".config"),
     XDG_DATA_HOME: join(homeDir, ".local", "share"),
@@ -619,7 +620,7 @@ module.exports = async function benchRuntime({ oar, kernel: kn }) {
   return runtimePath;
 }
 
-function makeTempGitRepo(repoDir) {
+function makeTempGitRepo(repoDir, env) {
   mkdirSync(repoDir, { recursive: true });
   const git = (...args) =>
     execFileSync(
@@ -633,7 +634,7 @@ function makeTempGitRepo(repoDir) {
         "user.email=bench@example.invalid",
         ...args,
       ],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+      { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
     );
   git("init", "--quiet", "-b", "main");
   writeFileSync(join(repoDir, "README.md"), "# Bench Repo\n");
@@ -642,13 +643,15 @@ function makeTempGitRepo(repoDir) {
   return repoDir;
 }
 
-function makeScenario(rootDir, name, { withRepo = false } = {}) {
+export function makeScenario(rootDir, name, { withRepo = false } = {}) {
   const dir = join(rootDir, name);
   const dataDir = join(dir, "data");
   const brokerRoot = join(dir, "broker");
   const homeDir = join(dir, "home");
   const sshConfigDir = join(dir, "ssh");
-  const repoDir = withRepo ? makeTempGitRepo(join(dir, "repo")) : null;
+  const repoDir = withRepo
+    ? makeTempGitRepo(join(dir, "repo"), isolatedEnv(homeDir))
+    : null;
   return {
     dir,
     dataDir,
@@ -977,6 +980,10 @@ function openWireClient(
     greeted: greetedDeferred.promise,
     call: (target, action, args) => wire.call(target, action, args),
     waitFor,
+    observe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
     follow: async (target) => {
       wire.subscribe(target);
       await waitFor(
@@ -1108,6 +1115,7 @@ async function openBrokerSocketClient(remoteProtocol, socketPath) {
           const entry = {
             sessionId: String(params.sessionId),
             seq: Number(params.seq),
+            receivedAt: performance.now(),
             record: params.record ?? {},
           };
           records.push(entry);
@@ -1222,12 +1230,7 @@ async function stopHostAndCheckOrphans(label, worker, scen, client = null) {
   return assertNoOrphans(label, scen.dir, scen.trackedPids);
 }
 
-function collectEnvironmentInfo() {
-  const bloodEnv = {
-    ...process.env,
-    PATH: `/tmp/yuki-blood-0.0.25:/tmp/yuki-llvm-21.1.8/usr/bin:/opt/alma-server/runtime:${process.env.PATH ?? ""}`,
-    LD_LIBRARY_PATH: `/tmp/yuki-llvm-21.1.8/usr/lib64${process.env.LD_LIBRARY_PATH ? `:${process.env.LD_LIBRARY_PATH}` : ""}`,
-  };
+function collectEnvironmentInfo(rootDir) {
   const osRelease = (() => {
     try {
       const m = /^PRETTY_NAME="?(.*?)"?$/mu.exec(
@@ -1241,7 +1244,11 @@ function collectEnvironmentInfo() {
   const cpuList = cpus();
   return {
     timestampUtc: new Date().toISOString(),
-    gitSha: runCommandText("git", ["rev-parse", "HEAD"]),
+    gitSha: runCommandText(
+      "git",
+      ["-C", repoRoot, "rev-parse", "HEAD"],
+      isolatedEnv(join(rootDir, "metadata")),
+    ),
     os: osRelease,
     kernel: runCommandText("uname", ["-srmo"]),
     glibc: runCommandText("ldd", ["--version"]).split("\n")[0] ?? "unknown",
@@ -1249,14 +1256,81 @@ function collectEnvironmentInfo() {
     cpuCores: cpuList.length,
     nodeVersion: process.version,
     pnpmVersion: runCommandText("pnpm", ["-v"]),
-    bloodVersion: runCommandText("blood", ["--version"], bloodEnv),
+    bloodVersion: runCommandText("blood", ["--version"]),
     clangVersion:
-      runCommandText("clang", ["--version"], bloodEnv).split("\n")[0] ??
-      "unavailable",
+      runCommandText(process.env.BLOOD_CC ?? "clang", ["--version"]).split(
+        "\n",
+      )[0] ?? "unavailable",
     pssSource: existsSync("/proc/self/smaps_rollup")
       ? "/proc/<pid>/smaps_rollup"
       : "unsupported",
   };
+}
+
+export async function measureStream(client, chatId, sessionId, tag) {
+  const marker = `[${tag}:p1/4]`;
+  let firstEventMs = null;
+  const t0 = performance.now();
+  // A push may precede the send response. Only count material visible to the WS client.
+  const stop = client.observe(() => {
+    const streaming = client.sessionCore(sessionId)?.streaming;
+    if (
+      JSON.stringify(streaming ?? "").includes(marker) ||
+      client.timeline(chatId).some((row) => row.text?.includes(marker))
+    ) {
+      firstEventMs = performance.now() - t0;
+      stop();
+    }
+  });
+  try {
+    const reply = await sendAndWaitDone(
+      client,
+      chatId,
+      `BENCH_STREAM tag=${tag} count=4 delay_ms=0 payload_bytes=64`,
+      `stream ${tag}`,
+    );
+    if (firstEventMs === null || !reply.text?.includes(marker)) {
+      throw new Error(`Missing WebSocket marker ${marker}`);
+    }
+    return { firstEventMs, doneMs: performance.now() - t0 };
+  } finally {
+    stop();
+  }
+}
+
+export function checkSessionPieces(sessions, participants, entries, count) {
+  const ids = new Map(
+    participants.map((row) => [row.conversation_id, row.session_id]),
+  );
+  const expected = new Map();
+  for (const { idx, chatId } of sessions) {
+    const id = ids.get(chatId);
+    if (!id || expected.has(id)) {
+      throw new Error(`Invalid session for ${chatId}`);
+    }
+    expected.set(id, { tag: `act-${sessions.length}-${idx}`, next: 1 });
+  }
+  for (const row of entries) {
+    const state = expected.get(row.session_id);
+    for (const [marker] of String(row.message).matchAll(
+      /\[act-\d+-\d+:p\d+\/\d+\]/gu,
+    )) {
+      if (!state || marker !== `[${state.tag}:p${state.next}/${count}]`) {
+        throw new Error(
+          `Unexpected marker ${marker} in session ${row.session_id}`,
+        );
+      }
+      state.next += 1;
+    }
+  }
+  let delivered = 0;
+  for (const { tag, next } of expected.values()) {
+    if (next !== count + 1) {
+      throw new Error(`Incomplete stream ${tag}: ${next - 1}/${count}`);
+    }
+    delivered += next - 1;
+  }
+  return delivered;
 }
 
 /** Scenario 1: Cold start to ready (Host + LocalDaemon SessionBroker + WS hello). */
@@ -1341,32 +1415,13 @@ async function benchLatencyAndTools({
     const fullTurnSamples = [];
     for (let i = 0; i < streamIterations; i += 1) {
       const tag = `s-${i}`;
-      const marker1 = `[${tag}:p1/4]`;
-      const t0 = performance.now();
-      let firstEventMs = null;
-      const sent = await client.call("conversations", "send", {
-        conversationId: streamChat.id,
-        text: `BENCH_STREAM tag=${tag} count=4 delay_ms=0 payload_bytes=64`,
-      });
-      const replyId = sent.replies[0].id;
-      await client.waitFor(() => {
-        const row = client
-          .timeline(streamChat.id)
-          .find((r) => r.id === replyId);
-        const streamingText = JSON.stringify(
-          client.sessionCore(streamSessionId)?.streaming ?? "",
-        );
-        if (
-          firstEventMs === null &&
-          (streamingText.includes(marker1) ||
-            (row !== undefined && String(row.text ?? "").includes(marker1)))
-        ) {
-          firstEventMs = performance.now() - t0;
-        }
-        return row !== undefined && row.status === "done";
-      }, `stream iter ${i}`);
-      const doneMs = performance.now() - t0;
-      firstEventSamples.push(firstEventMs ?? doneMs);
+      const { firstEventMs, doneMs } = await measureStream(
+        client,
+        streamChat.id,
+        streamSessionId,
+        tag,
+      );
+      firstEventSamples.push(firstEventMs);
       fullTurnSamples.push(doneMs);
     }
 
@@ -1435,7 +1490,7 @@ async function benchLatencyAndTools({
             recordTexts(r).includes(`[${tag}:p1/4]`),
           `broker stream ${i} p1`,
         );
-        brokerFirstEventSamples.push(performance.now() - t0);
+        brokerFirstEventSamples.push(firstRec.receivedAt - t0);
         const endRec = await brokerClient.waitRecord(
           (r) =>
             r.sessionId === brokerSessId &&
@@ -1599,7 +1654,10 @@ async function benchReconnectReattach({
       );
       const cutSeq = firstPiece.seq;
       const beforeTexts = cA.records
-        .filter((r) => r.sessionId === sessionId && r.seq > baselineSeq)
+        .filter(
+          (r) =>
+            r.sessionId === sessionId && r.seq > baselineSeq && r.seq <= cutSeq,
+        )
         .map((r) => recordTexts(r));
       cA.destroy();
       // Let >= 1 missed event buffer in the broker ring while disconnected.
@@ -1611,15 +1669,22 @@ async function benchReconnectReattach({
         sockWorker.socketPath,
       );
       await cB.ask("hello");
-      await cB.ask("session.attach", { sessionId, afterSeq: cutSeq });
-      const recovered = await cB.waitRecord(
+      const attached = await cB.ask("session.attach", {
+        sessionId,
+        afterSeq: cutSeq,
+      });
+      // The broker flushes replay records before answering attach. Later live records do not count.
+      const recovered = cB.records.find(
         (r) =>
           r.sessionId === sessionId &&
           r.seq > cutSeq &&
+          r.seq <= attached.toSeq &&
           recordTexts(r).includes(`[${tag}:p`),
-        `sock iter ${i} recovered`,
       );
-      brokerReattachSamples.push(performance.now() - t0);
+      if (!(attached.replayed > 0) || !recovered) {
+        throw new Error(`sock iter ${i}: no buffered marker replayed`);
+      }
+      brokerReattachSamples.push(recovered.receivedAt - t0);
 
       await cB.waitRecord(
         (r) =>
@@ -1889,23 +1954,15 @@ async function benchConcurrencyTier({
     await samplerPromise;
 
     const allEntries = await worker.command("all_entries", {}, 60_000);
-    const combinedAll = allEntries.rows
-      .map((r) => String(r.message ?? ""))
-      .join("\n");
+    const participants = await worker.command("session_info");
+    const deliveredEvents = checkSessionPieces(
+      sessions,
+      participants.rows,
+      allEntries.rows,
+      eventsPerSession,
+    );
     const totalExpectedEvents = sessionCount * eventsPerSession;
-    let droppedEvents = 0;
-    for (const s of sessions) {
-      droppedEvents += countMissingPieces(
-        combinedAll,
-        `act-${sessionCount}-${s.idx}`,
-        eventsPerSession,
-      );
-    }
-    if (droppedEvents !== 0) {
-      throw new Error(
-        `concurrency=${sessionCount} dropped ${droppedEvents}/${totalExpectedEvents} events`,
-      );
-    }
+    const droppedEvents = totalExpectedEvents - deliveredEvents;
 
     await worker.command("release_project", { projectId: project.id }, 60_000);
     const releaseDeadline = Date.now() + 30_000;
@@ -1923,9 +1980,11 @@ async function benchConcurrencyTier({
     await sleep(500);
 
     const postReleaseMem = trackTree(worker, scen);
-    if (postReleaseMem.childCount !== 0) {
+    const status = await worker.command("broker_status");
+    const live = status.sessions.filter((s) => s.live).length;
+    if (live !== 0 || postReleaseMem.childCount !== 0) {
       throw new Error(
-        `concurrency=${sessionCount} left ${postReleaseMem.childCount} child processes after release`,
+        `concurrency=${sessionCount} left ${live} live sessions and ${postReleaseMem.childCount} child processes after release`,
       );
     }
 
@@ -1940,7 +1999,7 @@ async function benchConcurrencyTier({
       sessionCount,
       eventsPerSession,
       totalExpectedEvents,
-      deliveredEvents: totalExpectedEvents - droppedEvents,
+      deliveredEvents,
       droppedEvents,
       openAllSessionsMs: Number(openAllMs.toFixed(2)),
       activeBurstMs: Number(activeWallMs.toFixed(2)),
@@ -2088,7 +2147,7 @@ async function runBenchmarkMain(argv) {
 
   const benchStart = performance.now();
   try {
-    const env = collectEnvironmentInfo();
+    const env = collectEnvironmentInfo(rootDir);
     const runtimePath = writeBenchRuntimeAdapter(join(rootDir, "fixtures"));
 
     const coldStart = await benchColdStart({
@@ -2162,17 +2221,19 @@ async function runBenchmarkMain(argv) {
   }
 }
 
-const argv = process.argv.slice(2);
-const workerIdx = argv.indexOf("--host-worker");
-if (argv.includes("--agent-worker")) {
-  runBenchAgent();
-} else if (workerIdx !== -1) {
-  const cfgPath = argv[workerIdx + 1];
-  if (cfgPath === undefined || cfgPath === "") {
-    process.stderr.write("--host-worker requires a config file path\n");
-    process.exit(2);
+if (import.meta.main) {
+  const argv = process.argv.slice(2);
+  const workerIdx = argv.indexOf("--host-worker");
+  if (argv.includes("--agent-worker")) {
+    runBenchAgent();
+  } else if (workerIdx !== -1) {
+    const cfgPath = argv[workerIdx + 1];
+    if (cfgPath === undefined || cfgPath === "") {
+      process.stderr.write("--host-worker requires a config file path\n");
+      process.exit(2);
+    }
+    await runHostWorker(cfgPath);
+  } else {
+    await runBenchmarkMain(argv);
   }
-  await runHostWorker(cfgPath);
-} else {
-  await runBenchmarkMain(argv);
 }

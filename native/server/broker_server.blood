@@ -284,7 +284,7 @@ pub fn broker_run_server(
             lock.release()
             return 0u8
         },
-        .LivingPidConflict { .. } => {
+        .LivingPidConflict { .. } | .PathConflict => {
             lock.release()
             return 3u8
         },
@@ -311,6 +311,27 @@ pub fn broker_run_server(
         },
     }
     let listener_raw = std.os.into_raw(move listener)
+    let st = match try std.sys.Fs.lstat(paths.socket_path) {
+        .Ok(st) => st,
+        .Err(err) => {
+            broker_close_fd(listener_raw)
+            broker_remove_pid_if_matches(paths.pid_file, pid_text)
+            lock.release()
+            fail io_err("broker.lstat", err)
+        },
+    }
+    let .Some(socket_id) = broker_socket_id(st) else {
+        broker_close_fd(listener_raw)
+        broker_remove_pid_if_matches(paths.pid_file, pid_text)
+        lock.release()
+        fail ServerError.Assertion { detail: "broker socket identity unavailable" }
+    }
+    if (st.mode & 511u16) != BROKER_FILE_MODE.to_u16() {
+        broker_close_fd(listener_raw)
+        broker_take_away(paths, pid_text, socket_id)
+        lock.release()
+        fail ServerError.Assertion { detail: "expected a private broker socket (0600)" }
+    }
 
     let nb_err: Option<ServerError> = {
         let l = std.os.from_raw(listener_raw)
@@ -325,22 +346,9 @@ pub fn broker_run_server(
     }
     if nb_err is .Some(err) {
         broker_close_fd(listener_raw)
-        broker_take_away(paths, pid_text)
+        broker_take_away(paths, pid_text, socket_id)
         lock.release()
         fail err
-    }
-
-    let mode_ok = try {
-        let st = std.sys.Fs.stat(paths.socket_path)?
-        (st.mode & 511u16) == (BROKER_FILE_MODE & 511u32).to_u16()
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !mode_ok {
-        broker_close_fd(listener_raw)
-        broker_take_away(paths, pid_text)
-        lock.release()
-        fail ServerError.Assertion { detail: "broker socket mode verification failed (expected 0600)" }
     }
 
     // 5. Listen succeeded! Now and ONLY NOW sweep orphaned journals from dead generations (094).
@@ -354,14 +362,14 @@ pub fn broker_run_server(
         .Ok(p) => p,
         .Err(err) => {
             broker_close_fd(listener_raw)
-            broker_take_away(paths, pid_text)
+            broker_take_away(paths, pid_text, socket_id)
             fail io_err("broker.poll_open", err)
         },
     }
     if !broker_watch(mut poll, listener_raw, BROKER_TOKEN_LISTENER, std.sys.Interest.of(.Readable)) {
         std.sys.Poll.close(mut poll) ?? ()
         broker_close_fd(listener_raw)
-        broker_take_away(paths, pid_text)
+        broker_take_away(paths, pid_text, socket_id)
         fail ServerError.Io { context: "broker.poll_register", detail: "failed to watch listener" }
     }
 
@@ -598,7 +606,7 @@ pub fn broker_run_server(
     }
     std.sys.Poll.close(mut poll) ?? ()
     broker_close_fd(listener_raw)
-    broker_take_away(state.paths, pid_text)
+    broker_take_away(state.paths, pid_text, socket_id)
     0u8
 }
 

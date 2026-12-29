@@ -21,6 +21,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
   rmSync,
   statSync,
 } from "node:fs";
@@ -33,13 +36,15 @@ import { RemoteProgram, RemoteRefusal } from "../src/ssh/remote";
 
 const migrationsDir = resolvePath(import.meta.dirname, "../src/migrations");
 const repoRoot = resolvePath(import.meta.dirname, "../../..");
-const bloodServerBin = join(
-  repoRoot,
-  "native",
-  "server",
-  "dist",
-  process.platform === "win32" ? "yuki-server.exe" : "yuki-server",
-);
+const bloodServerBin =
+  process.env.YUKI_TEST_SERVER_BIN ??
+  join(
+    repoRoot,
+    "native",
+    "server",
+    "dist",
+    process.platform === "win32" ? "yuki-server.exe" : "yuki-server",
+  );
 const tempBaseDir = process.env.TMPDIR ?? "/tmp";
 
 function readProp(target: unknown, key: string): unknown {
@@ -152,7 +157,36 @@ describe.skipIf(process.platform === "win32")(
       return daemon;
     }
 
-    it("1. interleaves two concurrent sessions, disconnects/reattaches reader losslessly from afterSeq, drains, and exits cleanly", async () => {
+    it("rejects a failed broker spawn without crashing the host", async () => {
+      const dir = makeTempDir("yuki-n1-spawn-");
+      const daemon = makeBloodDaemon(dir, "spawn-failure", {
+        bloodServerBin: dir,
+      });
+      await expect(daemon.ensureConnected()).rejects.toMatchObject({
+        code: "EACCES",
+      });
+    });
+
+    // server:test supplies a freshly compiled executable.
+    const test = it.skipIf(!existsSync(bloodServerBin));
+    test("leaves a replacement at the socket path intact on shutdown", async () => {
+      const dir = makeTempDir("yuki-n1-replace-");
+      const daemon = makeBloodDaemon(dir, "replace");
+      const program = await daemon.ensureConnected();
+      const pid = program.hello.pid;
+      pidsToKill.add(pid);
+      renameSync(daemon.socketPath, join(dir, "old.sock"));
+      writeFileSync(daemon.socketPath, "replacement");
+      await program.request("daemon.stop", { ifIdle: true });
+      program.close();
+      await vi.waitFor(() => {
+        expect(pidAlive(pid)).toBe(false);
+      });
+      pidsToKill.delete(pid);
+      expect(readFileSync(daemon.socketPath, "utf8")).toBe("replacement");
+    });
+
+    test("1. interleaves two concurrent sessions, disconnects/reattaches reader losslessly from afterSeq, drains, and exits cleanly", async () => {
       expect(existsSync(bloodServerBin)).toBe(true);
       const dir = makeTempDir("yuki-n1-stream-");
       const daemon = makeBloodDaemon(dir, "fp-n1-stream", {
@@ -217,12 +251,18 @@ describe.skipIf(process.platform === "win32")(
         primary.control({
           sessionId: s1.sessionId,
           op: "prompt",
-          args: { input: "alpha", options: streamOpts },
+          args: {
+            input: "alpha",
+            options: { inputId: crypto.randomUUID(), ...streamOpts },
+          },
         }),
         primary.control({
           sessionId: s2.sessionId,
           op: "prompt",
-          args: { input: "beta", options: streamOpts },
+          args: {
+            input: "beta",
+            options: { inputId: crypto.randomUUID(), ...streamOpts },
+          },
         }),
       ]);
 
@@ -300,7 +340,9 @@ describe.skipIf(process.platform === "win32")(
       const ping = await primary.request("ping", {});
       expect(ping.pid).toBe(hello1.pid);
 
-      const stopReply = await primary.request("daemon.stop", { ifIdle: true });
+      const stopReply = await primary.request("daemon.stop", {
+        ifIdle: true,
+      });
       expect(stopReply).toEqual({ stopping: true, sessions: 0 });
       primary.close();
 
@@ -313,7 +355,7 @@ describe.skipIf(process.platform === "win32")(
       );
     });
 
-    it("2. resolves concurrent broker startup races on the same root without deleting journals (094 / A-NEG-01)", async () => {
+    test("2. resolves concurrent broker startup races on the same root without deleting journals (094 / A-NEG-01)", async () => {
       const dir = makeTempDir("yuki-n1-race094-");
       const daemon = makeBloodDaemon(dir, "fp-race");
       const primary = await daemon.ensureConnected();
@@ -411,7 +453,7 @@ describe.skipIf(process.platform === "win32")(
       });
     });
 
-    it("3. cleans up resources on pre-publication failure, isolates colliding session IDs, and enforces already_exists (095 / A-NEG-02,03,13)", async () => {
+    test("3. cleans up resources on pre-publication failure, isolates colliding session IDs, and enforces already_exists (095 / A-NEG-02,03,13)", async () => {
       const dir = makeTempDir("yuki-n1-pub095-");
       const daemon = makeBloodDaemon(dir, "fp-pub095");
       const program = await daemon.ensureConnected();
@@ -520,7 +562,7 @@ describe.skipIf(process.platform === "win32")(
       expect(JSON.stringify(r2.records)).not.toContain("only-in-slash");
     });
 
-    it("4. legacy generation returns busy (-32007) while work exists without deleting directory, then drains cleanly once idle (099 / A-NEG-05)", async () => {
+    test("4. legacy generation returns busy (-32007) while work exists without deleting directory, then drains cleanly once idle (099 / A-NEG-05)", async () => {
       const dir = makeTempDir("yuki-n1-gen099-");
       const host1 = makeBloodDaemon(dir, "fp-v1");
       const p1 = await host1.ensureConnected();
@@ -579,7 +621,7 @@ describe.skipIf(process.platform === "win32")(
       );
     });
 
-    it("5. isolates slow clients, rejects oversized frames, substitutes left-out records, and enforces gap/idempotency rules (A-NEG-06..09,14)", async () => {
+    test("5. isolates slow clients, rejects oversized frames, substitutes left-out records, and enforces gap/idempotency rules (A-NEG-06..09,14)", async () => {
       const dir = makeTempDir("yuki-n1-bp-");
       const daemon = makeBloodDaemon(dir, "fp-bp", {
         ackWindow: 2,
@@ -681,12 +723,18 @@ describe.skipIf(process.platform === "win32")(
       await healthy.control({
         sessionId: sBp.sessionId,
         op: "prompt",
-        args: { input: "burst", options: bpOpts },
+        args: {
+          input: "burst",
+          options: { inputId: crypto.randomUUID(), ...bpOpts },
+        },
       });
       await healthy.control({
         sessionId: sHealthy.sessionId,
         op: "prompt",
-        args: { input: "sibling", options: siblingOpts },
+        args: {
+          input: "sibling",
+          options: { inputId: crypto.randomUUID(), ...siblingOpts },
+        },
       });
 
       // Sibling healthy session gets ALL its records immediately, while slow client is capped at ackWindow = 2!
@@ -714,7 +762,10 @@ describe.skipIf(process.platform === "win32")(
       await healthy.control({
         sessionId: sHealthy.sessionId,
         op: "prompt",
-        args: { input: "after-big", options: oversizedOpts },
+        args: {
+          input: "after-big",
+          options: { inputId: crypto.randomUUID(), ...oversizedOpts },
+        },
       });
       await vi.waitFor(() => {
         expect(leftOutNotices.length).toBe(1);

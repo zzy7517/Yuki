@@ -2,7 +2,7 @@
 
 This document records the fixed, repeatable N0 baseline for the existing Node.js Yuki server (`apps/host` + `apps/remote` local `SessionBroker`) prior to native Blood server cutover, following the acceptance criteria in [docs/blood-server-migration.md](blood-server-migration.md#native-acceptance).
 
-All measurements, test results, and fixture definitions below are anchored on the updated `origin/blood-migration-guide` baseline SHA **`cdd21c5315b018264ba52d2526715f40462159b8`** (including PRs `#455`–`#459`, sync commit `d626e135`, and SQLite migration `0084-swarm-delivery.sql`).
+The original two runs and targeted tests used the `origin/blood-migration-guide` baseline SHA **`cdd21c5315b018264ba52d2526715f40462159b8`** (including PRs `#455`–`#459`, sync commit `d626e135`, and SQLite migration `0084-swarm-delivery.sql`).
 
 ## 1. Environment & Baseline Identity
 
@@ -10,7 +10,7 @@ All measurements, test results, and fixture definitions below are anchored on th
 | ------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | Baseline Git SHA                      | `cdd21c5315b018264ba52d2526715f40462159b8` (`origin/blood-migration-guide`, sync `d626e135`, `#459` `ce8eb4f5`) |
 | Prior Sync Ancestry                   | `290ebbd4` (`#455`–`#458`), `e46ddc37` (`#458`), `ad244c85`                                                     |
-| SQLite Schema Head                    | `apps/host/src/migrations/0084-swarm-delivery.sql` (80 host migrations)                                         |
+| SQLite Schema Head                    | `apps/host/src/migrations/0084-swarm-delivery.sql` (80 host + 4 shared migrations)                              |
 | Operating System                      | Rocky Linux 9.7 (Blue Onyx)                                                                                     |
 | Kernel                                | `Linux 5.14.0-687.45.1.el9_8.x86_64 x86_64 GNU/Linux`                                                           |
 | glibc                                 | `ldd (GNU libc) 2.34`                                                                                           |
@@ -23,11 +23,11 @@ All measurements, test results, and fixture definitions below are anchored on th
 | Process Memory Source                 | Linux `/proc/<pid>/smaps_rollup` (`Pss` + `Rss`, whole process tree)                                            |
 | Benchmark Runner                      | [scripts/blood-n0-baseline.mjs](../scripts/blood-n0-baseline.mjs)                                               |
 
-Blood toolchain environment used for version verification:
+Use the installed toolchain on `PATH`. Set `BLOOD_CC` to select a specific compiler.
 
 ```bash
-export PATH="/tmp/yuki-blood-0.0.25:/tmp/yuki-llvm-21.1.8/usr/bin:/opt/alma-server/runtime:$PATH"
-export LD_LIBRARY_PATH="/tmp/yuki-llvm-21.1.8/usr/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+blood --version
+"${BLOOD_CC:-clang}" --version
 ```
 
 ## 2. Targeted N0–N3 Vitest Baseline Suite
@@ -63,10 +63,10 @@ pnpm exec vitest run \
 
 ### 3.1 Isolation & Real Production Paths
 
-- **Zero `~/.yuki` or live-config access:** Every spawned Host worker receives a sanitized environment stripping all `YUKI_*` (including `YUKI_DATA_DIR`, `YUKI_PI_IN_PROCESS`, `YUKI_SSH_ASKPASS`, `YUKI_PACKAGED`), `SSH_*`, and agent config vars (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCODE_CONFIG*`, `VIBE_HOME`, `PI_CODING_AGENT_DIR`), redirecting `HOME` and `XDG_*` inside the per-scenario temp directory, and passing explicit isolated `dataDir`, `localDaemon.root`, and `ssh.configDir`.
+- **Fixture isolation.** The fixture Git process and each Host worker discard inherited `GIT_*` settings, disable system Git configuration and use a temporary home. Each Host worker receives a sanitized environment stripping all `YUKI_*` (including `YUKI_DATA_DIR`, `YUKI_PI_IN_PROCESS`, `YUKI_SSH_ASKPASS`, `YUKI_PACKAGED`), `SSH_*`, and agent config vars (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCODE_CONFIG*`, `VIBE_HOME`, `PI_CODING_AGENT_DIR`), redirecting `HOME` and `XDG_*` inside the per-scenario temp directory, and passing explicit isolated `dataDir`, `localDaemon.root`, and `ssh.configDir`.
 - **Zero internet access:** Only loopback `127.0.0.1:0` (Host HTTP/WebSocket + local HTTP MCP server) and per-scenario Unix domain sockets (`<brokerRoot>/run/agent-1.sock`) are opened.
 - **Real Yuki server stack (no `--version` or synthetic no-ops):**
-  - Spawns a real cold Node.js Host subprocess (`node --import tsx scripts/blood-n0-baseline.mjs --host-worker`) invoking `startHost()` from [apps/host/src/host.ts](../apps/host/src/host.ts) against a fresh SQLite database (running all 80 migrations through `0084-swarm-delivery.sql`).
+  - Spawns a real cold Node.js Host subprocess (`node --import tsx scripts/blood-n0-baseline.mjs --host-worker`) invoking `startHost()` from [apps/host/src/host.ts](../apps/host/src/host.ts) against a fresh SQLite database (running all 84 migrations through `0084-swarm-delivery.sql`).
   - Spawns the real detached `SessionBroker` (`apps/host/src/local-daemon/broker-main.ts` -> `@yuki/remote/daemon`) via `LocalDaemon.ensureConnected()` over Unix domain socket framed JSON-RPC (`@yuki/remote-protocol`).
   - Connects the real `@yuki/client-transport` `Wire` WebSocket client (`ws://127.0.0.1:<port>/ws`) with an event-driven listener (zero polling jitter).
   - Routes MCP tool calls through the full production chain: mock agent -> `local-mcp-shim.mjs` (stdio) -> Unix socket `mcp.open`/`mcp.write` -> Broker `McpBridges` -> Host `RemoteRuntimes` -> Host `McpService` -> loopback HTTP MCP server (`127.0.0.1:<ephemeral>/mcp`).
@@ -85,7 +85,21 @@ pnpm exec vitest run \
 - **Wire `FramePacer` behavior:** `packages/host-core/src/pipe/pacer.ts` paces `wire.push("sessions.<id>")` at `BACKGROUND_INTERVAL_MS = 600 ms` after the turn-start user-row push until either the quiet window expires or `turn_ended` flushes via `pushNow`. Therefore Scenario 2 measures **both** (a) unpaced Broker-layer first valid streamed event (`session.control` -> `session.record` `text_delta`, with `delay_ms=5` between pieces 1..4 so piece 1 arrives mid-turn, explicitly disposing the broker session afterward) and (b) end-to-end Host WebSocket first valid streamed event (`count=4, delay_ms=0`, zero artificial sleep).
 - **Zero-loss & zero-orphan assertions:** Every scenario verifies `droppedEvents === 0` by checking all expected `[<tag>:p<i>/<N>]` markers in persisted SQLite `session_entry` rows (or broker stream records), and verifies `orphanCount === 0` via `/proc` scan after `stopBroker(true)` + `host.stop()`.
 
+The current harness registers the WebSocket observer before sending, requires the first marker, and timestamps Broker records at receipt. Reattach must replay a marker within the acknowledged sequence range. Concurrent streams must match their own session exactly once in order, and release must leave no live Broker sessions or child processes.
+
+### 3.4 Verification after [the harness correction](../postmortem/134-n0-benchmark-isolation.md)
+
+One full run used the revised harness with the Node server at `2c6b88db` on Linux x64, Node 24.22.3. It took 89.46 s. The 1, 20 and 100 session tiers delivered 20, 400 and 2,000 markers respectively in the expected session and order, with no orphan processes detected. All 20 MCP calls, 10 socket replays and 5 live Host restarts passed.
+
+| Metric                                |      p50 |      p95 |
+| ------------------------------------- | -------: | -------: |
+| Broker first event                    |  0.74 ms |  1.00 ms |
+| WebSocket first visible marker        | 18.88 ms | 34.45 ms |
+| First replayed marker after reconnect |  1.48 ms |  2.69 ms |
+
 ## 4. Recorded Baseline Measurements (Run 1 vs Run 2)
+
+These historical runs predate the stricter checks. The original harness could substitute turn completion for a missing first event and measured reattach after the RPC reply. Rerun both candidates with the same updated harness before comparing latency or delivery guarantees.
 
 Two back-to-back full runs were executed on the `cdd21c5315b018264ba52d2526715f40462159b8` server codebase with the cleaned harness to verify repeatability:
 
@@ -96,9 +110,9 @@ Two back-to-back full runs were executed on the `cdd21c5315b018264ba52d2526715f4
 
 | Metric                                                                 |   Run 1 p50 |   Run 1 p95 |        Run 1 min / max |   Run 2 p50 |   Run 2 p95 |        Run 2 min / max | Orphans |
 | ---------------------------------------------------------------------- | ----------: | ----------: | ---------------------: | ----------: | ----------: | ---------------------: | ------: |
-| Cold Host ready (`startHost` + 80 SQL migrations + HTTP/WS listen)     | 1,731.86 ms | 1,855.63 ms | 1,677.80 / 1,855.63 ms | 1,763.71 ms | 2,255.61 ms | 1,717.96 / 2,255.61 ms |       0 |
+| Cold Host ready (`startHost` + 84 SQL migrations + HTTP/WS listen)     | 1,731.86 ms | 1,855.63 ms | 1,677.80 / 1,855.63 ms | 1,763.71 ms | 2,255.61 ms | 1,717.96 / 2,255.61 ms |       0 |
 | Cold Host + LocalDaemon Broker ready (`ensureConnected` + UDS `hello`) | 2,751.88 ms | 3,078.65 ms | 2,695.88 / 3,078.65 ms | 2,866.67 ms | 3,271.53 ms | 2,834.84 / 3,271.53 ms |       0 |
-| Full stack ready + WS client `hello` + `GET /up`                       | 2,775.13 ms | 3,104.78 ms | 2,721.13 / 3,104.78 ms | 2,889.57 ms | 3,301.43 ms | 2,858.50 / 3,301.43 ms |       0 |
+| Full stack ready + WS client `hello` (before `GET /up`)                | 2,775.13 ms | 3,104.78 ms | 2,721.13 / 3,104.78 ms | 2,889.57 ms | 3,301.43 ms | 2,858.50 / 3,301.43 ms |       0 |
 
 ### 4.2 Streaming & Tool Call Round-Trip Latency (`n = 20` iterations per run)
 
@@ -166,9 +180,6 @@ Workload per tier: open `N` distinct agents & conversations (`1` session per age
 Run the full N0 baseline benchmark (default profile: 5 cold starts, 20 stream + 20 tool iterations, 10 socket + 5 live mid-stream full-host reattach iterations, and `N = 1, 20, 100` concurrent sessions):
 
 ```bash
-export PATH="/tmp/yuki-blood-0.0.25:/tmp/yuki-llvm-21.1.8/usr/bin:/opt/alma-server/runtime:$PATH"
-export LD_LIBRARY_PATH="/tmp/yuki-llvm-21.1.8/usr/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-
 pnpm exec node scripts/blood-n0-baseline.mjs
 ```
 
@@ -181,6 +192,7 @@ pnpm exec node scripts/blood-n0-baseline.mjs --json-out /tmp/yuki-n0-baseline.js
 Quick smoke check (`N = 1, 10` sessions, reduced iteration counts):
 
 ```bash
+pnpm exec node --test scripts/blood-n0-baseline.test.mjs
 pnpm exec node scripts/blood-n0-baseline.mjs --quick
 ```
 

@@ -21,6 +21,7 @@
  *   local agent sessions keep running untouched.
  */
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   existsSync,
   mkdirSync,
@@ -128,18 +129,11 @@ const GENERATIONS_FILE = "generations.json";
 const DRAIN_POLL_MS = 500;
 
 function resolveBloodBrokerBinary(explicit?: string): string | null {
-  const candidates = [
-    explicit,
-    process.env.YUKI_BLOOD_SERVER_BIN,
-    defaultBloodServerBin,
-  ];
-  for (const raw of candidates) {
-    const trimmed = raw?.trim();
-    if (trimmed !== undefined && trimmed !== "" && existsSync(trimmed)) {
-      return resolvePath(trimmed);
-    }
-  }
-  return null;
+  const bin =
+    explicit?.trim() ??
+    process.env.YUKI_BLOOD_SERVER_BIN?.trim() ??
+    defaultBloodServerBin;
+  return existsSync(bin) ? resolvePath(bin) : null;
 }
 
 function resolveBrokerBackend(
@@ -705,7 +699,7 @@ export class LocalDaemon {
       // Current generation broker not listening yet; spawn a detached one.
       this.#requireOpen();
     }
-    this.#spawnBroker();
+    await this.#spawnBroker();
     const deadline = Date.now() + 20_000;
     let lastError: unknown;
     while (Date.now() < deadline) {
@@ -727,7 +721,7 @@ export class LocalDaemon {
     );
   }
 
-  #spawnBroker(): void {
+  async #spawnBroker(): Promise<void> {
     mkdirSync(this.root, { recursive: true, mode: 0o700 });
     const backend = resolveBrokerBackend(this.#options);
     if (backend.kind === "blood") {
@@ -762,6 +756,7 @@ export class LocalDaemon {
         stdio: "ignore",
         env: { ...process.env },
       });
+      await once(child, "spawn");
       child.unref();
       return;
     }
@@ -803,6 +798,7 @@ export class LocalDaemon {
       stdio: "ignore",
       env: { ...process.env },
     });
+    await once(child, "spawn");
     child.unref();
   }
 

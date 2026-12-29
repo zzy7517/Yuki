@@ -1117,41 +1117,38 @@ pub fn acp_run_cli(
                         }
                     },
                     .Cancel { session_id, turn_id, abort, grace_ms } => {
-                        if abort {
-                            match acp_take_session(mut active_client, session_id.clone()) {
-                                .Some(cli) => {
+                        match move active_client {
+                            .None => {
+                                active_client = .None
+                                acp_cli_reply_err(id_raw, -32002, "unknown session '$session_id'")
+                            },
+                            .Some(cli) => {
+                                if cli.host_id != session_id && cli.machine.native_id != session_id {
+                                    active_client = .Some(move cli)
+                                    acp_cli_reply_err(id_raw, -32002, "unknown session '$session_id'")
+                                } else if turn_id.is_some() && cli.active_turn_id != turn_id {
+                                    active_client = .Some(move cli)
+                                    acp_cli_reply_err(id_raw, -32008, "cancel does not match the active turn")
+                                } else if abort {
+                                    active_client = .None
                                     let (receipt, evs) = AcpClient.cancel_and_reap(move cli, mut registry, "aborted", grace_ms)
                                     acp_cli_reply_ok(id_raw, receipt.to_json())
                                     acp_cli_emit_events(evs)
-                                },
-                                .None => acp_cli_reply_err(id_raw, -32002, "unknown session '$session_id'"),
-                            }
-                        } else {
-                            match move active_client {
-                                .Some(cli) => {
-                                    if cli.host_id != session_id && cli.machine.native_id != session_id {
-                                        active_client = .Some(move cli)
-                                        acp_cli_reply_err(id_raw, -32002, "unknown session '$session_id'")
-                                    } else {
-                                        let (cleared, evs) = cli.send_graceful_cancel()
-                                        active_client = .Some(move cli)
-                                        let s_json = std.json.encode<str>(session_id)
-                                        let t_json = match turn_id {
-                                            .Some(t) => std.json.encode<str>(t),
-                                            .None => "null",
-                                        }
-                                        acp_cli_reply_ok(
-                                            id_raw,
-                                            "{\"sessionId\":$s_json,\"turnId\":$t_json,\"status\":\"cancelled\",\"pendingApprovalsCleared\":$cleared}",
-                                        )
-                                        acp_cli_emit_events(evs)
+                                } else {
+                                    let t_json = match cli.active_turn_id {
+                                        .Some(t) => std.json.encode<str>(t),
+                                        .None => "null",
                                     }
-                                },
-                                .None => {
-                                    active_client = .None
-                                    acp_cli_reply_err(id_raw, -32002, "unknown session '$session_id'")
-                                },
-                            }
+                                    let (cleared, evs) = cli.send_graceful_cancel()
+                                    active_client = .Some(move cli)
+                                    let s_json = std.json.encode<str>(session_id)
+                                    acp_cli_reply_ok(
+                                        id_raw,
+                                        "{\"sessionId\":$s_json,\"turnId\":$t_json,\"status\":\"cancelled\",\"pendingApprovalsCleared\":$cleared}",
+                                    )
+                                    acp_cli_emit_events(evs)
+                                }
+                            },
                         }
                     },
                     .Dispose { session_id, grace_ms } => {

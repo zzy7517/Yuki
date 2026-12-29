@@ -13,6 +13,14 @@ import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import type { McpTransport } from "@yuki/client-contracts";
 import {
+  mcpCanonicalStdio,
+  mcpClusterFound,
+  mcpSameDefinition,
+  mcpSameLaunch,
+  mcpStripJsonc,
+  mcpTomlIncompleteFilter,
+} from "@yuki/native";
+import {
   nativeMcpFiles,
   type NativeMcpFile,
   type NativeMcpFormat,
@@ -74,68 +82,13 @@ function table(value: Json): Record<string, string> | undefined {
   return out;
 }
 
-function skipComments(source: string, offset: number): number {
-  let look = offset;
-  for (;;) {
-    while (look < source.length && /\s/u.test(source.charAt(look))) {
-      look += 1;
-    }
-    if (source[look] === "/" && source[look + 1] === "/") {
-      while (look < source.length && source[look] !== "\n") {
-        look += 1;
-      }
-    } else if (source[look] === "/" && source[look + 1] === "*") {
-      const end = source.indexOf("*/", look + 2);
-      look = end === -1 ? source.length : end + 2;
-    } else {
-      break;
-    }
-  }
-  return look;
-}
-
 /**
  * A settings file as JSON. Several runtimes allow comments and trailing commas,
- * which are stripped outside of string literals before parsing.
+ * which are stripped outside of string literals by Blood (`yuki_mcp_strip_jsonc`).
  */
 export function loose(source: string): Json {
-  let out = "";
-  let quote: string | undefined;
-  for (let at = 0; at < source.length; at += 1) {
-    const char = source[at]!;
-    const next = source[at + 1];
-    if (quote !== undefined) {
-      out += char;
-      if (char === "\\") {
-        out += next ?? "";
-        at += 1;
-      } else if (char === quote) {
-        quote = undefined;
-      }
-      continue;
-    }
-    if (char === '"' || char === "'") {
-      quote = char;
-      out += char;
-    } else if (char === "/" && next === "/") {
-      while (at < source.length && source[at] !== "\n") {
-        at += 1;
-      }
-      out += "\n";
-    } else if (char === "/" && next === "*") {
-      const end = source.indexOf("*/", at + 2);
-      at = end === -1 ? source.length : end + 1;
-    } else if (char === ",") {
-      const look = skipComments(source, at + 1);
-      const after = source[look];
-      if (after !== "}" && after !== "]") {
-        out += char;
-      }
-    } else {
-      out += char;
-    }
-  }
-  return JSON.parse(out) as Json;
+  const parsed: Json = JSON.parse(mcpStripJsonc(source));
+  return parsed;
 }
 
 export type Toml = string | number | boolean | Toml[] | { [key: string]: Toml };
@@ -404,55 +357,6 @@ export interface Found {
 
 export type Launch = Omit<Found, "key" | "from" | "others">;
 
-const WIN_EXE_SUFFIX = /\.(exe|cmd|bat|ps1)$/iu;
-
-/**
- * Normalize trivial cross-platform stdio launch wrappers (aligned with Magpie's `unwrapped`):
- * `cmd /c npx -y pkg` and `npx.cmd -y pkg` normalize to `npx -y pkg`.
- */
-function canonicalStdio(
-  command: string | null,
-  args: readonly string[],
-): { command: string | null; args: string[] } {
-  if (command === null) {
-    return { command: null, args: [...args] };
-  }
-  let cmd = command.trim();
-  let nextArgs = [...args];
-  const lower = cmd.toLowerCase();
-  if (
-    (lower === "cmd" || lower === "cmd.exe") &&
-    nextArgs.length >= 2 &&
-    nextArgs[0]?.toLowerCase() === "/c"
-  ) {
-    cmd = (nextArgs[1] ?? "").trim();
-    nextArgs = nextArgs.slice(2);
-  }
-  if (!cmd.includes("/") && !cmd.includes("\\")) {
-    cmd = cmd.replace(WIN_EXE_SUFFIX, "");
-  }
-  return { command: cmd, args: nextArgs };
-}
-
-function sameStringRecord(
-  left: Readonly<Record<string, string>> | undefined,
-  right: Readonly<Record<string, string>> | undefined,
-): boolean {
-  const a = left ?? {};
-  const b = right ?? {};
-  const aKeys = Object.keys(a);
-  const bKeys = Object.keys(b);
-  if (aKeys.length !== bKeys.length) {
-    return false;
-  }
-  for (const key of aKeys) {
-    if (a[key] !== b[key]) {
-      return false;
-    }
-  }
-  return true;
-}
-
 /** Whether two server definitions launch the same command/args (modulo Windows cmd wrapper) or target the same URL. */
 export const sameLaunch = (
   left: {
@@ -467,21 +371,7 @@ export const sameLaunch = (
     args: string[];
     url: string | null;
   },
-): boolean => {
-  if (left.transport !== right.transport) {
-    return false;
-  }
-  if (left.transport === "stdio") {
-    const a = canonicalStdio(left.command, left.args);
-    const b = canonicalStdio(right.command, right.args);
-    return (
-      a.command === b.command &&
-      a.args.length === b.args.length &&
-      a.args.every((arg, index) => arg === b.args[index])
-    );
-  }
-  return (left.url?.trim() ?? null) === (right.url?.trim() ?? null);
-};
+): boolean => mcpSameLaunch(left, right);
 
 /**
  * Whether two server definitions are substantively identical (same launch, env, and headers).
@@ -505,10 +395,7 @@ export const sameDefinition = (
     env?: Readonly<Record<string, string>>;
     headers?: Readonly<Record<string, string>>;
   },
-): boolean =>
-  sameLaunch(left, right) &&
-  sameStringRecord(left.env, right.env) &&
-  sameStringRecord(left.headers, right.headers);
+): boolean => mcpSameDefinition(left, right);
 
 export const launchKey = (one: {
   transport: string;
@@ -518,7 +405,7 @@ export const launchKey = (one: {
 }): string => {
   const canonical =
     one.transport === "stdio"
-      ? canonicalStdio(one.command, one.args)
+      ? mcpCanonicalStdio(one.command, one.args)
       : { command: one.command, args: one.args };
   return createHash("sha256")
     .update(
@@ -544,7 +431,7 @@ export const foundKey = (
 ): string => {
   const canonical =
     one.transport === "stdio"
-      ? canonicalStdio(one.command, one.args)
+      ? mcpCanonicalStdio(one.command, one.args)
       : { command: one.command, args: one.args };
   return createHash("sha256")
     .update(
@@ -647,29 +534,32 @@ function readTomlServers(raw: string): { servers: Launch[]; unread: boolean } {
     incomplete.header = header;
   });
   const open = incomplete.header;
-  const rows: [string, Toml][] = [];
+  const isArray = Array.isArray(doc.mcp_servers);
+  const rawRows: [string, Toml][] = [];
   if (Array.isArray(doc.mcp_servers)) {
-    const tables = doc.mcp_servers.filter(
-      (row) => tomlTable(row) !== undefined,
-    );
-    const whole = open?.length === 1 ? tables.slice(0, -1) : tables;
-    for (const row of whole) {
-      const name = text(tomlTable(row)?.name);
-      if (name !== undefined) {
-        rows.push([name, row]);
+    for (const row of doc.mcp_servers) {
+      const tbl = tomlTable(row);
+      if (tbl !== undefined) {
+        rawRows.push([text(tbl.name) ?? "", row]);
       }
     }
   } else {
-    for (const [name, value] of Object.entries(
-      tomlTable(doc.mcp_servers) ?? {},
-    )) {
-      if (open?.[0] !== "mcp_servers" || open[1] !== name) {
-        rows.push([name, value]);
-      }
+    for (const pair of Object.entries(tomlTable(doc.mcp_servers) ?? {})) {
+      rawRows.push(pair);
     }
   }
+  const filter = mcpTomlIncompleteFilter({
+    isArray,
+    openHeader: open,
+    rowNames: rawRows.map(([name]) => name),
+  });
   const servers: Launch[] = [];
-  for (const [name, value] of rows) {
+  for (let i = 0; i < rawRows.length; i += 1) {
+    const pair = rawRows[i];
+    if (filter.keep[i] !== true || pair === undefined) {
+      continue;
+    }
+    const [name, value] = pair;
     const row = tomlTable(value);
     if (row === undefined || name === "") {
       continue;
@@ -686,7 +576,7 @@ function readTomlServers(raw: string): { servers: Launch[]; unread: boolean } {
       servers.push(made);
     }
   }
-  return { servers, unread: open !== undefined };
+  return { servers, unread: filter.unread };
 }
 
 function readOpenCode(doc: Record<string, Json>): Launch[] {
@@ -772,41 +662,35 @@ export interface UnreadFile {
   file: string;
 }
 
-/**
- * Group multiple native definitions sharing the same server `name` into one primary `Found` entry
- * (largest agreeing cluster, tie-broken by input order) plus differing `others`.
- */
-export function mergeSameNameFound(
+function projectClusteredFound(
   name: string,
   entries: readonly { made: Launch; runtime: string; file: string }[],
+  group: {
+    readonly primaryIndex: number;
+    readonly fromIndices: readonly number[];
+    readonly otherIndices: readonly number[];
+  },
 ): Found {
-  interface Cluster {
-    representative: Launch;
-    members: { made: Launch; runtime: string; file: string }[];
+  const primaryEntry = entries[group.primaryIndex];
+  if (primaryEntry === undefined) {
+    throw new RangeError("Missing primary clustered MCP entry");
   }
-  const clusters: Cluster[] = [];
-  for (const item of entries) {
-    const match = clusters.find((cluster) =>
-      sameDefinition(cluster.representative, item.made),
-    );
-    if (match !== undefined) {
-      match.members.push(item);
-    } else {
-      clusters.push({ representative: item.made, members: [item] });
-    }
-  }
-  let best = clusters[0]!;
-  for (const cluster of clusters.slice(1)) {
-    if (cluster.members.length > best.members.length) {
-      best = cluster;
+  const primary = primaryEntry.made;
+  const from: FoundPlace[] = [];
+  for (const idx of group.fromIndices) {
+    const item = entries[idx];
+    if (item !== undefined) {
+      from.push({
+        runtime: item.runtime,
+        file: item.file,
+        name: item.made.name,
+      });
     }
   }
   const others: FoundOther[] = [];
-  for (const cluster of clusters) {
-    if (cluster === best) {
-      continue;
-    }
-    for (const item of cluster.members) {
+  for (const idx of group.otherIndices) {
+    const item = entries[idx];
+    if (item !== undefined) {
       others.push({
         runtime: item.runtime,
         file: item.file,
@@ -821,40 +705,54 @@ export function mergeSameNameFound(
     }
   }
   return {
-    ...best.representative,
-    key: foundKey(name, best.representative),
-    from: best.members.map((item) => ({
-      runtime: item.runtime,
-      file: item.file,
-      name: item.made.name,
-    })),
+    ...primary,
+    key: foundKey(name, primary),
+    from,
     others,
   };
+}
+
+/**
+ * Group multiple native definitions sharing the same server `name` into one primary `Found` entry
+ * (largest agreeing cluster, tie-broken by input order) plus differing `others`.
+ */
+export function mergeSameNameFound(
+  name: string,
+  entries: readonly { made: Launch; runtime: string; file: string }[],
+): Found {
+  const [group] = mcpClusterFound(
+    entries.map((item, idx) => ({
+      name,
+      // Entries passed here are already deduplicated per runtime; distinct synthetic ids
+      // preserve every caller-supplied entry for clustering.
+      runtime: `${item.runtime}\u0000${idx}`,
+      def: item.made,
+    })),
+  );
+  if (group === undefined) {
+    throw new RangeError("Expected at least one MCP entry to merge");
+  }
+  return projectClusteredFound(name, entries, group);
 }
 
 /**
  * Scan every built-in runtime's native MCP configuration files and merge by server name
  * (aligned with Magpie's `foundServersOf`).
  *
- * For each server name:
- * - Runtimes with equivalent definitions (`sameDefinition`) are merged into one entry's `from`.
- * - If runtimes disagree on the definition for the same name, the largest agreeing cluster
- *   (tie-broken by canonical runtime scan order) becomes the primary definition, and every
- *   differing runtime is attached under `others` instead of creating duplicate same-name rows.
- * - Optionally excludes entries recorded as Yuki-managed (`skip(runtime, name, file)`), so only
- *   user-owned native definitions are returned.
+ * All same-runtime deduplication, full-definition clustering, majority selection, and
+ * first-seen tie-breaking execute in a single batched Blood call (`yuki_mcp_cluster_found`).
  */
 export function foundServers(
   home: string,
   env: RuntimeEnv,
   skip?: (runtime: string, name: string, path: string) => boolean,
 ): { servers: Found[]; unread: UnreadFile[] } {
-  interface Discovered {
+  const discovered: {
     made: Launch;
     runtime: string;
     file: string;
-  }
-  const byName = new Map<string, Discovered[]>();
+    skip: boolean;
+  }[] = [];
   const unread: UnreadFile[] = [];
   for (const file of nativeMcpFiles(home, env)) {
     const read = serversInFile(file);
@@ -862,20 +760,28 @@ export function foundServers(
       unread.push({ runtime: file.runtime, file: file.path });
     }
     for (const made of read.servers) {
-      if (skip?.(file.runtime, made.name, file.path) === true) {
-        continue;
-      }
-      const list = byName.get(made.name) ?? [];
-      if (!list.some((one) => one.runtime === file.runtime)) {
-        list.push({ made, runtime: file.runtime, file: file.path });
-        byName.set(made.name, list);
-      }
+      discovered.push({
+        made,
+        runtime: file.runtime,
+        file: file.path,
+        skip: skip?.(file.runtime, made.name, file.path) === true,
+      });
     }
   }
-
+  const groups = mcpClusterFound(
+    discovered.map((item) => ({
+      name: item.made.name,
+      runtime: item.runtime,
+      def: item.made,
+      skip: item.skip,
+    })),
+  );
   const servers: Found[] = [];
-  for (const [name, entries] of byName) {
-    servers.push(mergeSameNameFound(name, entries));
+  for (const group of groups) {
+    const first = discovered[group.primaryIndex];
+    if (first !== undefined) {
+      servers.push(projectClusteredFound(first.made.name, discovered, group));
+    }
   }
   return { servers, unread };
 }

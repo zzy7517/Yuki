@@ -1305,7 +1305,10 @@ pub fn Fold.peek_commit_batch(
     native_id: str,
     opts: SessionCommitBatchOptions,
 ) -> Option<SessionCommitBatch> {
-    let cursor_seq: Option<i64> = if f.uncommitted_turn || f.cursor_permanently_frozen {
+    // Exactly one batch owns the pending prefixes until acknowledgement or disconnect.
+    if f.in_flight is .Some(_) { return .None }
+    let frozen = f.uncommitted_turn || f.cursor_permanently_frozen
+    let cursor_seq: Option<i64> = if frozen {
         .None
     } else if f.open is .Some(_) {
         f.before_open_seq
@@ -1327,8 +1330,12 @@ pub fn Fold.peek_commit_batch(
     f.next_batch_seq += 1
 
     let to_seq = f.last_seen_seq ?? -1
-    let from_seq = f.first_pending_seq ?? to_seq
-    let staged = f.staged_baseline()
+    // A derived child's sequence belongs to its own stream.
+    let from_seq = match f.first_pending_seq {
+        .Some(s) if s < to_seq => s,
+        _ => to_seq,
+    }
+    let staged: Option<SessionChargedBaseline> = if frozen { .None } else { f.staged_baseline() }
 
     let rows_copy: Vec<SessionMessage> = []
     for r in f.pending_rows {

@@ -437,8 +437,15 @@ priv fn broker_parse_pid_word(text: str) -> u64 {
     }
 }
 
+/// POSIX S_IFMT and S_IFSOCK distinguish sockets from other special files.
+pub fn broker_socket_id(st: std.sys.Stat) -> Option<std.sys.FileId> {
+    if (st.mode & 0xf000u16) != 0xc000u16 { return .None }
+    st.file_id()
+}
+
 /// Result of verifying whether this broker may take ownership of `paths.socket_path`.
 pub enum BrokerAddressCheck {
+    PathConflict
     Available
     AlreadyListening { pid: u64, sha256: str }
     LivingPidConflict { pid: u64 }
@@ -451,6 +458,16 @@ pub fn broker_check_address(
     own_pid: u32,
     own_hint: str,
 ) -> BrokerAddressCheck needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    // Snapshot before the asynchronous probe. Only a stale AF_UNIX socket may be removed.
+    let owner: Option<std.sys.FileId> = try {
+        let st = std.sys.Fs.lstat(paths.socket_path)?
+        let .Some(id) = broker_socket_id(st) else { return .PathConflict }
+        .Some(id)
+    } catch {
+        err => {
+            if err.kind is .NotFound { .None } else { return .PathConflict }
+        },
+    }
     if broker_probe_live_socket(paths.socket_path, 2000) is .Some(other) {
         return .AlreadyListening { pid: other.pid, sha256: other.sha256 }
     }
@@ -473,8 +490,9 @@ pub fn broker_check_address(
             },
         }
     }
-    // Stale socket left by a dead daemon: unlink safely now that we hold the startup lock.
-    std.sys.Fs.remove(paths.socket_path) ?? ()
+    if owner is .Some(id) {
+        if (try unlink_owned_socket(paths.socket_path, id)) is .Err(_) { return .PathConflict }
+    }
     .Available
 }
 
@@ -534,7 +552,7 @@ pub fn broker_sweep_journals(journal_root: str) needs { std.sys.Fs } {
 }
 
 /// On graceful exit, removes `pid_file` and `socket_path` ONLY if `pid_file` still belongs to us.
-pub fn broker_take_away(paths: BrokerPaths, expected_pid_text: str) needs { std.sys.Fs } {
+pub fn broker_take_away(paths: BrokerPaths, expected_pid_text: str, socket_id: std.sys.FileId) needs { std.sys.Fs } {
     let kept_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text(paths.pid_file)?)
     } catch {
@@ -548,8 +566,8 @@ pub fn broker_take_away(paths: BrokerPaths, expected_pid_text: str) needs { std.
         },
         .None => return,
     }
-    std.sys.Fs.remove(paths.pid_file) ?? ()
-    std.sys.Fs.remove(paths.socket_path) ?? ()
+    unlink_owned_socket(paths.socket_path, socket_id) ?? ()
+    broker_remove_pid_if_matches(paths.pid_file, expected_pid_text)
 }
 
 /// Atomic idle-drain gate for `daemon.stop({ ifIdle: true })` (postmortem 099, Contract A.3).

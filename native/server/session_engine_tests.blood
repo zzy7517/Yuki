@@ -114,6 +114,9 @@ test "Fold Peek-then-Ack freezes cursor on ok=false and preserves pending rows u
         return
     }
     assert b_open.commit_cursor_seq == .Some(10)
+    assert f.peek_commit_batch(1, "s-p", "nat-p", SessionCommitBatchOptions {
+        flush_cursor: true, is_final: true, end: .None,
+    }) is .None
     // Simulate DB rollback:
     let rb = f.apply_commit_ack(
         SessionCommitAck {
@@ -375,7 +378,11 @@ test "P0-1: rollback through turn_ended keeps remote_seq frozen across Turn 2 an
         let _ = eng.begin_turn(.Some("turn-2"), .Some("second prompt"), 2000)
         assert eng.cursor_permanently_frozen
         let _ = eng.ingest_event(1, "nat-x", test_event("nat-x", 16, 2001, .TextDelta { text: "turn 2 reply", message_id: .Some("m2") }))
-        let _ = eng.ingest_event(1, "nat-x", test_event("nat-x", 17, 2002, .TurnEnded {
+        let _ = eng.ingest_event(1, "nat-x", test_event("nat-x", 17, 2002, .Usage {
+            tokens: .Some(SessionTokenTotals { input: 1200, output: 100, cache_read: .None, cache_write: .None, reasoning: .None }),
+            total: .None, cache_write_1h: .None, context: .None,
+        }))
+        let _ = eng.ingest_event(1, "nat-x", test_event("nat-x", 18, 2003, .TurnEnded {
             end: SessionRunEnd.completed(),
             input_id: .None,
             input_ids: [],
@@ -581,4 +588,90 @@ test "P1-6: SessionContextState preserves Valid/Compacted/ModelChanged on partia
     assert ctx.reading.reason == .ModelChanged
     ctx.sample(.Some(SessionContextSample { tokens: .Some(500), context_window: .None, percent: .None }), 190)
     assert ctx.reading.reason == .ModelChanged
+}
+
+priv fn test_live_engine(gen: u64) -> SessionEngine {
+    SessionEngine.new(SessionEngineConfig {
+        identity: SessionIdentity { session_id: "s", native_id: "root", runtime: "codex", conn_gen: gen, instance_id: gen },
+        purpose: .Chat, restricted: true, capabilities: test_caps(true, true, false),
+        model: "gpt-5.4", scope: .Solo, persisted_committed_seq: .Some(20),
+        persisted_baseline: .None, charged_unknown: false, now_ms: 1000,
+    })
+}
+
+test "Rebinding cancels only the old owner's deferred release" {
+    let eng = test_live_engine(1)
+    let tid = eng.begin_turn(.None, .None, 1001)
+    eng.begin_deferred_op()
+    assert eng.apply_instance_release(1, "root", 1, 1010) == .Ok
+    assert eng.rebind_connection(2) == .Ok
+    assert !eng.end_deferred_op(1020)
+    assert eng.active_turn_id == .Some(tid)
+    eng.begin_deferred_op()
+    assert eng.apply_instance_release(2, "root", 1, 1030) == .Ok
+    assert eng.end_deferred_op(1040)
+    assert eng.phase == .Closed && eng.active_turn_id is .None
+}
+
+test "Recreating a session fences reused approval request IDs" {
+    let old = test_live_engine(1)
+    let current = test_live_engine(2)
+    let stale = old.begin_turn(.None, .None, 1001)
+    let tid = current.begin_turn(.None, .None, 1001)
+    assert current.register_approval("q", "allow", "new", 1005)
+    assert current.resolve_approval("s", stale, "q") is .StaleApproval { .. }
+    assert current.resolve_approval("s", tid, "q") is .Accepted { .. }
+}
+
+test "Only ordered usage from registered descendants is billed, without advancing root cursor" {
+    let eng = test_live_engine(1)
+    let _ = eng.begin_turn(.None, .None, 1001)
+    let _ = eng.ingest_event(1, "root", test_event("root", 21, 1001, .TaskStarted {
+        task_id: "task", task_type: "agent", description: .None, child_session_id: .Some("child"),
+        model: .None, background: true, ambient: false,
+    }))
+    let usage: SessionEventKind = .Usage {
+        tokens: .Some(SessionTokenTotals { input: 500, output: 100, cache_read: .None, cache_write: .None, reasoning: .None }),
+        total: .None, cache_write_1h: .None, context: .None,
+    }
+    let _ = eng.ingest_event(1, "root", test_event("other", 22, 1002, usage))
+    let _ = eng.ingest_event(1, "root", test_event("child", 22, 1002, usage))
+    let _ = eng.ingest_event(1, "root", test_event("child", 23, 1003, .ModelChanged { model: "other-model" }))
+    let _ = eng.ingest_event(1, "root", test_event("child", 22, 1002, usage))
+    let .Some(batch) = eng.peek_commit_batch(SessionCommitBatchOptions { flush_cursor: false, is_final: false, end: .None }) else { assert false; return }
+    assert batch.usage_deltas.len() == 1
+    assert batch.from_remote_seq <= batch.to_remote_seq
+    assert eng.last_root_seq == .Some(21)
+}
+
+test "Held input starts once on output and releases its idle blocker on turn end" {
+    let eng = test_live_engine(1)
+    let _ = eng.begin_turn(.None, .None, 1001)
+    assert eng.submit_input("hello", .ExplicitQueue, "h", false, 1002) is .Queued { .. }
+    eng.finish_active_turn(SessionRunEnd.completed(), 1003)
+    let _ = eng.ingest_event(1, "root", test_event("root", 21, 1004, .TextDelta { text: "hi", message_id: .None }))
+    assert eng.phase == .Running && eng.holds[0].started_turn_id == eng.active_turn_id
+    assert !eng.withdraw_hold("h")
+    let _ = eng.ingest_event(1, "root", test_event("root", 22, 1005, .TurnEnded {
+        end: SessionRunEnd.completed(), input_id: .None, input_ids: [], fork_anchor: .None, structured_output: .None,
+    }))
+    assert eng.holds.is_empty() && eng.can_retire_idle(500000000)
+}
+
+test "Replaying InputQueued cannot re-arm the Claude prompt filter" {
+    let eng = SessionEngine.new(SessionEngineConfig {
+        identity: SessionIdentity { session_id: "s", native_id: "root", runtime: "claude", conn_gen: 1, instance_id: 1 },
+        purpose: .Chat, restricted: true, capabilities: test_caps(true, true, false),
+        model: "claude", scope: .Solo, persisted_committed_seq: .Some(20),
+        persisted_baseline: .None, charged_unknown: false, now_ms: 1000,
+    })
+    let _ = eng.begin_turn(.None, .None, 1001)
+    let queue = test_event("root", 21, 1001, .InputQueued { input_id: "id" })
+    assert eng.ingest_event(1, "root", queue) == .Ok
+    assert eng.ingest_event(1, "root", test_event("root", 22, 1002, .TurnActive { input_id: .Some("id") })) == .Ok
+    assert eng.ingest_event(1, "root", queue) is .DuplicateIgnored { .. }
+    let _ = eng.ingest_event(1, "root", test_event("root", 23, 1003, .TurnEnded {
+        end: SessionRunEnd.completed(), input_id: .None, input_ids: [], fork_anchor: .None, structured_output: .None,
+    }))
+    assert eng.phase == .Idle
 }

@@ -47,6 +47,28 @@ function runServerCommand() {
     run("check");
     run("lint", "--dead", "--entry", "yuki_server.main");
     run("test");
+    if (process.platform !== "win32") {
+      const dir = mkdtempSync(join(tmpdir(), "ys-test-"));
+      try {
+        const bin = join(dir, "yuki-server");
+        run("build", "--release", "--emit", "exe", "-o", bin);
+        execFileSync(
+          process.execPath,
+          [
+            join(root, "node_modules/vitest/vitest.mjs"),
+            "run",
+            "apps/host/test/blood-",
+          ],
+          {
+            cwd: root,
+            env: { ...env, YUKI_TEST_SERVER_BIN: bin },
+            stdio: "inherit",
+          },
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
     return;
   }
   if (mode === "server:build") {

@@ -464,6 +464,7 @@ pub fn SessionEngine.rebind_connection(mut eng: SessionEngine, new_conn_gen: u64
             detail: "non-monotonic conn_gen $new_conn_gen <= ${eng.identity.conn_gen}",
         }
     }
+    eng.pending_release = false
     eng.identity.conn_gen = new_conn_gen
     .Ok
 }
@@ -525,7 +526,7 @@ pub fn SessionEngine.begin_turn(
         .None => {
             let n = eng.next_turn_seq
             eng.next_turn_seq += 1
-            "turn-${eng.identity.session_id}-$n"
+            "turn-${eng.identity.session_id}-${eng.identity.instance_id}-${eng.identity.conn_gen}-$at_ms-$n"
         },
     }
     let fold = Fold.new(
@@ -738,50 +739,47 @@ pub fn SessionEngine.ingest_event(
         return owner
     }
 
-    // Track execution-side produced_seq monotonically.
-    let cur_prod = eng.cursors.produced_seq ?? -1
-    if event.seq > cur_prod {
+    let root = event.session_id == eng.identity.native_id
+    if !root && !eng.children.owns(event.session_id) { return .Ok }
+    if root {
+        // Reject replay before even the prompt filter can change state.
+        if eng.skip_before_seq is .Some(skip) && event.seq <= skip {
+            return .DuplicateIgnored { key: "skip:${event.seq}" }
+        }
+        if eng.last_root_seq is .Some(prev) && event.seq <= prev {
+            if event.seq == prev { return .DuplicateIgnored { key: "seq:${event.seq}" } }
+            return .DuplicateIgnored { key: "out_of_order:${event.seq}" }
+        }
         eng.cursors.produced_seq = .Some(event.seq)
     }
-
-    // Observe native subagent work on full stream (independent of parent turn lifecycle;
-    // deduplicated per-child by `entry.source_seq` inside `SessionChildren`).
     let _ = eng.children.observe_event(event, eng.identity.native_id)
-
-    // Gate Claude background notification chatter via PromptFilter.
-    let .Some(filtered) = eng.prompt_filter.filter(event) else {
-        return .Ok
-    }
-
-    // Enforce `skip_before_seq` BEFORE any lifecycle, approval, context, or fold mutation!
-    if eng.skip_before_seq is .Some(skip) && filtered.seq <= skip {
-        return .DuplicateIgnored { key: "skip:${filtered.seq}" }
-    }
-
-    // Derived child session events (`filtered.session_id != eng.identity.native_id`):
-    // NEVER pollute root parent transcript or root `last_root_seq` (`live.ts:1696-1721`).
-    // Only route Codex-style derived child `ModelChanged` and `Usage` into `Fold.see_derived_child`.
-    if filtered.session_id != eng.identity.native_id {
-        if filtered.kind is .ModelChanged { .. } || filtered.kind is .Usage { .. } {
+    if !root {
+        if eng.identity.runtime == "codex" && eng.active_turn_id is .Some(_)
+            && (event.kind is .ModelChanged { .. } || event.kind is .Usage { .. })
+        {
+            let .Some(parent) = eng.children.accept_derived(event.session_id, event.seq) else { return .Ok }
             let cur_fold = std.mem.take(mut eng.fold)
             if cur_fold is .Some(f) {
-                f.see_derived_child(filtered, eng.identity.native_id)
+                f.see_derived_child(event, parent)
                 eng.fold = .Some(move f)
             }
         }
         return .Ok
     }
+    eng.last_root_seq = .Some(event.seq)
+    let .Some(filtered) = eng.prompt_filter.filter(event) else { return .Ok }
 
-    // Enforce strict monotonic `seq` on root session stream BEFORE lifecycle/approval/context handling!
-    if eng.last_root_seq is .Some(prev) {
-        if filtered.seq == prev {
-            return .DuplicateIgnored { key: "seq:${filtered.seq}" }
-        }
-        if filtered.seq < prev {
-            return .DuplicateIgnored { key: "out_of_order:${filtered.seq}" }
+    if eng.phase == .Idle && !eng.closing && !eng.holds.is_empty() && filtered.agent_path.is_empty() {
+        match filtered.kind {
+            .TextDelta { .. } | .Reasoning { .. } | .ToolCallStarted { .. } | .ToolCallInput { .. }
+            | .ToolCallEnded { .. } | .TurnEnded { .. } => {
+                let text = eng.holds[0].text.clone()
+                let tid = eng.begin_turn(.None, .Some(text), filtered.received_at_ms)
+                eng.holds[0].started_turn_id = .Some(tid)
+            },
+            _ => {},
         }
     }
-    eng.last_root_seq = .Some(filtered.seq)
 
     // Handle root lifecycle / interactive approval / context events (only after monotonic seq check).
     if filtered.agent_path.is_empty() {
@@ -876,6 +874,11 @@ pub fn SessionEngine.finish_active_turn(mut eng: SessionEngine, raw_end: Session
         eng.fold = .Some(move f)
     }
     eng.active_turn_id = .None
+    if !eng.holds.is_empty() && eng.holds[0].started_turn_id is .Some(started) && started == tid {
+        let remaining: Vec<SessionHeldInput> = []
+        for i in 1..eng.holds.len() { remaining.push(eng.holds[i].clone()) }
+        eng.holds = move remaining
+    }
     let _ = eng.context.end_run()
     // Converge ONLY `no_terminal_event` runtimes (Antigravity/Vibe); standard background children stay running!
     let settle_st: SessionChildStatus = if effective_end.status == .Completed { .Completed } else { .Stopped }
@@ -983,6 +986,7 @@ pub fn SessionEngine.end_deferred_op(mut eng: SessionEngine, at_ms: i64) -> bool
     if eng.deferred_ops == 0 && eng.pending_release {
         eng.pending_release = false
         eng.phase = .Closed
+        eng.active_turn_id = .None
         eng.pending_approvals.clear()
         let _ = eng.children.settle_active(.Stopped, false, at_ms)
         return true

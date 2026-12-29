@@ -429,6 +429,8 @@ export async function createOarAdapter(
         if (record.activeTurnId === null) {
           return;
         }
+        const requestKind =
+          raw.body.kind === "native" ? raw.body.type : raw.body.kind;
         record.pendingApprovals.set(raw.id, {
           turnId: record.activeTurnId,
           requestId: raw.id,
@@ -437,9 +439,9 @@ export async function createOarAdapter(
           kind: "app_request",
           turnId: record.activeTurnId,
           requestId: raw.id,
-          requestKind: raw.body.kind,
+          requestKind,
           callId: raw.id,
-          title: raw.body.kind,
+          title: requestKind,
           rawPayload: redactAdapterSecrets(JSON.stringify(raw.body)),
         });
         return;
@@ -524,7 +526,9 @@ export async function createOarAdapter(
       session.unsubscribeEvents();
       session.unsubscribeRaw();
       await closeMcp?.().catch(() => {});
-      managed.delete(session.hostId);
+      if (managed.get(session.hostId) === session) {
+        managed.delete(session.hostId);
+      }
     }
     if (turnId !== null && session.activeTurnId !== null) {
       session.activeTurnId = null;
@@ -835,14 +839,27 @@ export async function createOarAdapter(
           `unknown session '${sessionId}'`,
         );
       }
+      const turnId = session.activeTurnId;
+      if (params.turnId !== undefined && params.turnId !== turnId) {
+        throw badRequest("cancel does not match the active turn");
+      }
       if (abortFlag) {
         return disposeManaged(session, "aborted");
       }
-      const cleared = clearPendingApprovals(session);
-      await session.session.abort();
+      const cleared = session.pendingApprovals.size;
+      const result = await session.session.abort();
+      if (result.kind === "rejected") {
+        throw new Refused(
+          ErrorCode.runtime_error,
+          redactAdapterSecrets(result.reason),
+        );
+      }
+      if (session.activeTurnId === turnId) {
+        clearPendingApprovals(session);
+      }
       return {
         sessionId: session.hostId,
-        turnId: session.activeTurnId,
+        turnId,
         status: "cancelled",
         pendingApprovalsCleared: cleared,
       };

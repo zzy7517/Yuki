@@ -1,6 +1,12 @@
-# `native/server` — Yuki Native Blood Server (N0 Foundation)
+# `native/server` — Yuki Native Blood Server
 
-Standalone native Blood executable package (`yuki_server`) forming the N0 baseline and architectural foundation for N1 (LocalDaemon/Broker) and N2 (ACP stdio client).
+The `yuki_server` executable exposes three integration entry points alongside the N0 probes.
+
+- `broker --root <private-dir>` serves the local Broker protocol. The Host defaults to Node. The Blood broker currently advertises only `blood-echo` and `blood-script`.
+- `acp-run` handles driver requests over stdio. The OAR adapter runs separately in Node.
+- `session-probe` exercises the session engine against temporary SQLite data. Production chat and task sessions still use the existing Host path.
+
+Run `node scripts/native.mjs server:test` from the repository root to test a freshly built executable on POSIX. Without a binary, ordinary Vitest runs skip the cases that launch it.
 
 This package is isolated from the zero-import Wasm packages (`native/{core,frame,transport}`) and never introduces host imports into any Wasm artifact.
 
@@ -20,6 +26,8 @@ This package is isolated from the zero-import Wasm packages (`native/{core,frame
 | `main.blood`         | Native executable CLI (`version`, `probe [all\|sqlite\|unix\|async\|subprocess] [--dir <tmp>]`, `help`).                                                                                                                                                                                                                                                                                                                                 |
 | `server_tests.blood` | Automated `blood test` suite covering codecs, SQLite persistence/rollback/upgrade failure, AF_UNIX `0600` concurrent framing/unlink, async tasks/timers/poll, and subprocess pipes/stderr cap/reaping.                                                                                                                                                                                                                                   |
 
+The poll loop reads one chunk per client before flushing replies. Cleanup compares the current path identity with the one recorded after binding. Use a private directory and serialize listener handoff because the filesystem check and removal are separate calls. See [Postmortem 133](../../postmortem/133-native-socket-owner.md).
+
 ## Commands
 
 Requires Blood `0.0.25` and Clang (`BLOOD_CC`) on `PATH` (all commands set `BLOOD_OFFLINE=1` and `BLOOD_CPU=generic`):
@@ -28,7 +36,7 @@ Requires Blood `0.0.25` and Clang (`BLOOD_CC`) on `PATH` (all commands set `BLOO
 # Check + strict lint + dead-code check
 node scripts/native.mjs server:check
 
-# Check + lint + Blood unit & integration tests (all headless in TempDir)
+# Check + lint + Blood tests. On POSIX also build a temporary server and run the Host integration tests.
 node scripts/native.mjs server:test
 
 # Build release native executable (default: native/server/dist/yuki-server)
@@ -77,7 +85,7 @@ binary size: 67K (ldd: linux-vdso.so.1, libc.so.6, /lib64/ld-linux-x86-64.so.2)
 
 - `blood check`: `ok: check`
 - `blood lint --dead --entry yuki_server.main`: `ok: 0 lint findings`, `dead: none (0 definitions, 0 lines)`
-- `blood test`: `ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0`
+- `blood test` passed all 8 cases, including a replaced socket path and a half-closed connection carrying a frame larger than one read.
 - Release binary (`yuki-server probe all`):
 
 ```text

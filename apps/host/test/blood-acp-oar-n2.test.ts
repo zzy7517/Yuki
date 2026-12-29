@@ -9,7 +9,7 @@ import {
   type SessionKernel,
 } from "@botiverse/oar/kernel";
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -29,7 +29,12 @@ import {
 } from "../../remote/src/daemon/oar-adapter";
 
 const repoRoot = resolvePath(import.meta.dirname, "../../..");
-const bloodServerBin = join(repoRoot, "native/server/dist/yuki-server");
+const bloodServerBin =
+  process.env.YUKI_TEST_SERVER_BIN ??
+  join(repoRoot, "native/server/dist/yuki-server");
+const test = it.skipIf(
+  process.platform === "win32" || !existsSync(bloodServerBin),
+);
 const mockAcpAgentPath = join(
   repoRoot,
   "apps/host/test/fixtures/mock-acp-agent.mjs",
@@ -377,7 +382,7 @@ module.exports = async function offlineOar({ oar, kernel: kernelNs }) {
                     ],
                   });
                   const appReq = kernel.request("toApp", {
-                    kind: "approval",
+                    kind: "native", type: "approval",
                     native: { toolCallId: callId, filename },
                   });
                   const decisionPromise = new Promise((resolveDecision) => {
@@ -526,7 +531,7 @@ afterEach(async () => {
 });
 
 describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
-  it("Blood yuki-server acp-run drives mock-acp-agent end-to-end: approval creates 1 file, denial creates 0 files, handles fragmented/invalid/out-of-order/stale/duplicate approvals, and redacts stderr", async () => {
+  test("Blood yuki-server acp-run drives mock-acp-agent end-to-end: approval creates 1 file, denial creates 0 files, handles fragmented/invalid/out-of-order/stale/duplicate approvals, and redacts stderr", async () => {
     const binStat = await stat(bloodServerBin);
     expect(binStat.isFile()).toBe(true);
     const scratch = await mkdtemp(join(tmpdir(), "yuki-n2-acp-"));
@@ -709,7 +714,7 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
     await client.shutdown();
   });
 
-  it("Blood yuki-server acp-run mid-turn cancel leaves 0 orphan processes and 0 pending approvals", async () => {
+  test("Blood yuki-server acp-run mid-turn cancel leaves 0 orphan processes and 0 pending approvals", async () => {
     const scratch = await mkdtemp(join(tmpdir(), "yuki-n2-cancel-"));
     tempDirs.push(scratch);
     const pidFile = join(scratch, "grandchild.pid");
@@ -752,6 +757,14 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
     const beforeStatus = await client.call("driver.status", {});
     expect(beforeStatus.result?.pendingApprovals).toBe(1);
 
+    for (const abort of [false, true]) {
+      const stale = await client.call("driver.cancel", {
+        sessionId: "host-cancel-1",
+        turnId: "previous-turn",
+        abort,
+      });
+      expect(stale.error?.code).toBe(-32_008);
+    }
     const receiptRes = await client.call("driver.cancel", {
       sessionId: "host-cancel-1",
       turnId: "turn-slow",
@@ -774,7 +787,7 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
     await client.shutdown();
   });
 
-  it("On-demand Node oar-adapter runs tool approval/denial/cancel and killing it leaves an active Blood ACP session unaffected", async () => {
+  test("On-demand Node oar-adapter runs tool approval/denial/cancel and killing it leaves an active Blood ACP session unaffected", async () => {
     const scratch = await mkdtemp(join(tmpdir(), "yuki-n2-oar-"));
     tempDirs.push(scratch);
     const oarRoot = join(scratch, "oar-root");
@@ -905,6 +918,14 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
         ev.payload.kind === "app_request" &&
         ev.payload.turnId === "turn-oar-cancel",
     );
+    for (const abort of [false, true]) {
+      const stale = await oarClient.call("driver.cancel", {
+        sessionId: "host-oar-1",
+        turnId: "previous-turn",
+        abort,
+      });
+      expect(stale.error?.code).toBe(-32_008);
+    }
     const oarCancel = await oarClient.call("driver.cancel", {
       sessionId: "host-oar-1",
       turnId: "turn-oar-cancel",
@@ -1059,7 +1080,7 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
     });
 
     try {
-      const profileId = randomUUID();
+      const profileId = crypto.randomUUID();
       const opened = await adapter.handleRequest("driver.open", {
         hostId: "host-prof-1",
         runtimeId: "claude",
@@ -1100,7 +1121,7 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
         adapter.handleRequest("driver.open", {
           hostId: "host-prof-refuse",
           runtimeId: "codex",
-          profile: { id: randomUUID(), sharedHostAssets: false },
+          profile: { id: crypto.randomUUID(), sharedHostAssets: false },
           options: { cwd: workDir },
         }),
       ).rejects.toThrow(/env/iu);
@@ -1119,6 +1140,7 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
     let disposedCount = 0;
     let promptCalls = 0;
     const kernels: SessionKernel[] = [];
+    const releaseDispose = Promise.withResolvers<void>();
     const flakyRt = defineRuntime({
       id: "flaky-oar",
       brand: { name: "Flaky OAR", icon: null },
@@ -1149,7 +1171,8 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
             }
             return k.control({ kind: "prompt", input }, () => {
               k.request("toApp", {
-                kind: "approval",
+                kind: "native",
+                type: "approval",
                 native: { header: "Authorization: Bearer app_req_secret_77" },
               });
               k.frame({
@@ -1173,6 +1196,9 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
             k.control({ kind: "abort" }, () => ({ kind: "accepted" })),
           dispose: async () => {
             disposedCount++;
+            if (k === kernels[0]) {
+              await releaseDispose.promise;
+            }
             await k.dispose(async (req) => {
               k.respond(req.id, { kind: "accepted" });
             });
@@ -1235,13 +1261,22 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
 
       // Mark first session spontaneously exited (dead === true), then re-open same hostId cleanly.
       kernels[0]?.processExited(0, "done");
+      const oldDispose = adapter1.handleRequest("driver.dispose", {
+        sessionId: "host-flaky",
+      });
       const reopened = await adapter1.handleRequest("driver.open", {
         hostId: "host-flaky",
         runtimeId: "flaky-oar",
         options: { cwd: workDir },
       });
       expect(reopened.sessionId).toBe("host-flaky");
+      releaseDispose.resolve();
+      await oldDispose;
+      expect(await adapter1.handleRequest("driver.status", {})).toMatchObject({
+        reservedHostIds: ["host-flaky"],
+      });
     } finally {
+      releaseDispose.resolve();
       await adapter1.close();
     }
 

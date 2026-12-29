@@ -742,3 +742,15 @@ test "broker abort and dispose cancel pending scheduled chunks and prevent leak 
         }
     }
 }
+
+test "broker startup preserves a regular file occupying the socket path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("yb-path")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        std.sys.Fs.write(paths.socket_path, [42u8])?
+        let _ = broker_check_address(paths, 1, "test")
+        assert std.sys.Fs.exists(paths.socket_path)?
+    }
+}
