@@ -1,5 +1,6 @@
 import type {
   AgentView,
+  BoardTaskView,
   ConversationSummary,
   ProjectView,
   SwarmSnapshotView,
@@ -11,8 +12,12 @@ import { isRecord } from "@yuki/json";
 import { colorScheme, mount, signal, Storage, Text, View } from "nsh";
 import { palette } from "../../src/components";
 import { ChatList } from "../../src/navigation/chat-list";
+import type { TaskLinks, TaskTab } from "../../src/navigation/task-links";
 import { createHost, Host } from "../../src/services/host";
-import { createConversationSwarm } from "../../src/services/swarms";
+import {
+  createConversationSwarm,
+  swarmPanelFocus,
+} from "../../src/services/swarms";
 import { Button, Fonts, Palette, Screen, type Layout } from "../../src/ui";
 
 const now = 1_770_000_000_000;
@@ -116,6 +121,29 @@ function makeChat(
   };
 }
 
+function makeTask(
+  id: string,
+  number: number,
+  title: string,
+  extra: Partial<BoardTaskView> = {},
+): BoardTaskView {
+  return {
+    id,
+    number,
+    title,
+    status: "in_progress",
+    createdBy: { kind: "agent", agentId: "ada" },
+    assigneeAgentId: "ada",
+    conversationId: null,
+    projectId: "p-site",
+    runStatus: null,
+    comments: 0,
+    createdAt: minutes(20),
+    updatedAt: minutes(1),
+    ...extra,
+  };
+}
+
 function makeSummaryMember(
   name: string,
   conversationId: string,
@@ -140,13 +168,16 @@ function makeSummaryMember(
 function makeSwarmSummary(
   id: string,
   title: string,
+  taskId: string,
   coordinatorConversationId: string,
   members: SwarmSummaryMemberView[],
   updatedAt: number,
+  extra: Partial<SwarmSummaryView> = {},
 ): SwarmSummaryView {
   return {
     id,
     title,
+    taskId,
     coordinatorConversationId,
     conversationIds: members
       .filter((member) => !member.killed && member.conversationId !== "")
@@ -167,6 +198,7 @@ function makeSwarmSummary(
     stalls: 0,
     createdAt: updatedAt - 10_000,
     updatedAt,
+    ...extra,
   };
 }
 
@@ -174,6 +206,7 @@ function makeSnapshot(
   etag: string,
   seq: number,
   text: string,
+  done: boolean,
 ): SwarmSnapshotView {
   return {
     etag,
@@ -181,18 +214,19 @@ function makeSnapshot(
     swarm: {
       id: "sw-site",
       title: "Auth hardening",
+      taskId: "t-swarm",
       coordinatorConversationId: "conv-coord",
       createdAt: minutes(20),
       updatedAt: minutes(1),
-      done: null,
+      done: done ? { seq, at: minutes(1), summary: "Finished" } : null,
       counts: {
         members: 4,
-        working: 1,
+        working: done ? 0 : 1,
         waiting: 2,
         blocked: 1,
         starting: 0,
         stopped: 0,
-        done: 0,
+        done: done ? 3 : 0,
         workers: 3,
       },
       stalls: 0,
@@ -228,8 +262,8 @@ function makeSnapshot(
         model: "gpt-5",
         parent: "coordinator",
         group: null,
-        state: "working",
-        done: false,
+        state: done ? "waiting" : "working",
+        done,
         posts: seq,
         lastPostAt: minutes(1),
         activity: "Auditing token verifier",
@@ -266,13 +300,15 @@ const op = (target: string, action: string) => ({
 function SwarmSyncProbe(props: {
   host: ReturnType<typeof createHost>;
   conversationId: () => string;
+  allow: () => boolean;
   active: () => boolean;
   onEmitEvent: () => void;
-  onMode: (mode: "ok" | "unchanged" | "empty" | "error") => void;
+  onMode: (mode: "ok" | "done" | "unchanged" | "empty" | "error") => void;
 }) {
   const swarm = createConversationSwarm({
     host: props.host,
     conversationId: props.conversationId,
+    allow: props.allow,
     active: props.active,
   });
   const snapshotRef = () => swarm.snapshot();
@@ -290,7 +326,7 @@ function SwarmSyncProbe(props: {
     <View style={{ gap: 4, padding: 8 }}>
       <Text testID="sync-enabled">{`enabled:${String(swarm.enabled())}`}</Text>
       <Text testID="sync-etag">{`etag:${snapshotRef()?.etag ?? "none"}`}</Text>
-      <Text testID="sync-panel">{`panel:${String(swarm.panelOpen())}`}</Text>
+      <Text testID="sync-panel">{`panel:${String(swarm.panelOpen())}:${swarm.tab()}`}</Text>
       <Text testID="sync-refs">{`refs:${String(refChangeCount())}`}</Text>
       <Text testID="sync-arrivals">{`arrivals:${[...swarm.arrivedSeqs().keys()].join(",")}`}</Text>
       <Button
@@ -299,11 +335,27 @@ function SwarmSyncProbe(props: {
           swarm.openPanel("board");
         }}
       />
+      <Button
+        label="Focus board"
+        onPress={() => {
+          swarmPanelFocus.set({
+            swarmId: "sw-site",
+            taskId: "t-swarm",
+            tab: "board",
+          });
+        }}
+      />
       <Button label="Emit changed" onPress={props.onEmitEvent} />
       <Button
         label="Mode unchanged"
         onPress={() => {
           props.onMode("unchanged");
+        }}
+      />
+      <Button
+        label="Mode done"
+        onPress={() => {
+          props.onMode("done");
         }}
       />
       <Button
@@ -328,6 +380,19 @@ function SwarmSyncProbe(props: {
   );
 }
 
+function formatOpenedTab(taskId: string, tab: TaskTab | undefined): string {
+  if (tab === undefined || tab === "main") {
+    return `${taskId}:main`;
+  }
+  if (tab.kind === "swarmWorker") {
+    return `${taskId}:swarmWorker:${tab.conversationId}:${tab.memberName}`;
+  }
+  if (tab.kind === "session") {
+    return `${taskId}:session:${tab.chat.id}`;
+  }
+  return `${taskId}:subagent:${tab.child.id}`;
+}
+
 async function main() {
   const [storedLayout, storedScenario, storedSelected] = await Promise.all([
     Storage.getItem("layout"),
@@ -338,140 +403,99 @@ async function main() {
     storedLayout === "phone" || storedLayout === "tablet"
       ? storedLayout
       : "desktop";
-  const scenario = storedScenario ?? "nested";
+  const scenario = storedScenario ?? "task-swarm";
   const legacy = scenario === "legacy";
-  const orphan = scenario === "orphan";
   const syncMode = scenario === "sync";
-  const leaderSwarm = scenario === "leader-swarm";
 
-  const conversations: ConversationSummary[] = leaderSwarm
-    ? [
-        makeChat("conv-leader", "Leader", {
-          projectId: "home-ada",
-          type: "free",
-          lastMessageAt: minutes(1),
-          updatedAt: minutes(1),
-        }),
-        makeChat("conv-leader-worker", "Leader worker", {
-          projectId: "home-ada",
-          type: "free",
-          unread: 1,
-          participants: [
-            {
-              agentId: "bo",
-              sessionId: "s-lw",
-              lastSeq: 1,
-              status: "working",
-            },
-          ],
-          lastMessageAt: minutes(2),
-          updatedAt: minutes(2),
-        }),
-      ]
-    : [
-        makeChat("conv-coord", "Login audit", {
-          archived: orphan,
-          lastMessageAt: minutes(1),
-          updatedAt: minutes(1),
-        }),
-        makeChat("conv-api", "API audit", {
-          unread: 2,
-          participants: [
-            {
-              agentId: "bo",
-              sessionId: "s-api",
-              lastSeq: 2,
-              status: "working",
-            },
-          ],
-          lastMessageAt: minutes(2),
-          updatedAt: minutes(2),
-        }),
-        makeChat("conv-web", "Web audit", {
-          lastMessageAt: minutes(3),
-          updatedAt: minutes(3),
-        }),
-        makeChat("conv-helper", "CSS fix", {
-          lastMessageAt: minutes(4),
-          updatedAt: minutes(4),
-        }),
-        makeChat("conv-docs", "Docs", {
-          lastMessageAt: minutes(5),
-          updatedAt: minutes(5),
-        }),
-        makeChat("conv-free-lead", "Free lead", {
-          projectId: "home-ada",
-          type: "free",
-          lastMessageAt: minutes(6),
-          updatedAt: minutes(6),
-        }),
-        makeChat("conv-free-worker", "Research helper", {
-          projectId: "home-ada",
-          type: "free",
-          unread: 3,
-          participants: [
-            {
-              agentId: "ada",
-              sessionId: "s-free",
-              lastSeq: 3,
-              status: "working",
-            },
-          ],
-          lastMessageAt: minutes(7),
-          updatedAt: minutes(7),
-        }),
-        makeChat("conv-free-solo", "Quick note", {
-          projectId: "home-ada",
-          type: "free",
-          lastMessageAt: minutes(8),
-          updatedAt: minutes(8),
-        }),
-      ];
+  // Simulate ordinary chats plus leaked worker chats in `conversations.list` to prove
+  // defense-in-depth exclusion across desktop, tablet, phone, and Free Chats picker.
+  const conversations: ConversationSummary[] = [
+    makeChat("conv-direct", "Login audit", {
+      lastMessageAt: minutes(1),
+      updatedAt: minutes(1),
+    }),
+    makeChat("conv-api", "API worker chat", {
+      unread: 2,
+      participants: [
+        {
+          agentId: "bo",
+          sessionId: "s-api",
+          lastSeq: 2,
+          status: "working",
+        },
+      ],
+      lastMessageAt: minutes(2),
+      updatedAt: minutes(2),
+    }),
+    makeChat("conv-web", "Web worker chat", {
+      lastMessageAt: minutes(3),
+      updatedAt: minutes(3),
+    }),
+    makeChat("conv-helper", "CSS helper chat", {
+      lastMessageAt: minutes(4),
+      updatedAt: minutes(4),
+    }),
+    makeChat("conv-docs", "Docs", {
+      lastMessageAt: minutes(5),
+      updatedAt: minutes(5),
+    }),
+    makeChat("conv-free-lead", "Free lead", {
+      projectId: "home-ada",
+      type: "free",
+      lastMessageAt: minutes(6),
+      updatedAt: minutes(6),
+    }),
+    makeChat("conv-free-worker", "Hidden free worker", {
+      projectId: "home-ada",
+      type: "free",
+      unread: 3,
+      lastMessageAt: minutes(7),
+      updatedAt: minutes(7),
+    }),
+    makeChat("conv-free-solo", "Quick note", {
+      projectId: "home-ada",
+      type: "free",
+      lastMessageAt: minutes(8),
+      updatedAt: minutes(8),
+    }),
+  ];
 
-  const swarms: SwarmSummaryView[] = leaderSwarm
-    ? [
-        makeSwarmSummary(
-          "sw-leader",
-          "Leader dispatch",
-          "conv-leader",
-          [
-            makeSummaryMember("coordinator", "conv-leader"),
-            makeSummaryMember("scout", "conv-leader-worker", {
-              state: "working",
-            }),
-          ],
-          minutes(1),
-        ),
-      ]
-    : [
-        makeSwarmSummary(
-          "sw-site",
-          "Auth hardening",
-          "conv-coord",
-          [
-            makeSummaryMember("coordinator", "conv-coord"),
-            makeSummaryMember("api", "conv-api", { state: "working" }),
-            makeSummaryMember("web", "conv-web", { state: "waiting" }),
-            makeSummaryMember("web-css", "conv-helper", {
-              parent: "web",
-              state: "blocked",
-            }),
-          ],
-          minutes(1),
-        ),
-        makeSwarmSummary(
-          "sw-free",
-          "Research sprint",
-          "conv-free-lead",
-          [
-            makeSummaryMember("coordinator", "conv-free-lead"),
-            makeSummaryMember("research", "conv-free-worker", {
-              state: "working",
-            }),
-          ],
-          minutes(2),
-        ),
-      ];
+  const tasks: BoardTaskView[] = [
+    makeTask("t-swarm", 12, "Auth hardening", {
+      executionMode: "swarm",
+      status: "in_progress",
+      runStatus: null,
+    }),
+    makeTask("t-single", 13, "Write changelog", {
+      executionMode: "single",
+      status: "todo",
+      runStatus: null,
+    }),
+  ];
+
+  const swarms: SwarmSummaryView[] = [
+    makeSwarmSummary(
+      "sw-site",
+      "Auth hardening",
+      "t-swarm",
+      "conv-coord",
+      [
+        makeSummaryMember("coordinator", "conv-coord"),
+        makeSummaryMember("api", "conv-api", { state: "working" }),
+        makeSummaryMember("web", "conv-web", { state: "waiting" }),
+        makeSummaryMember("web-css", "conv-helper", {
+          parent: "web",
+          state: "blocked",
+        }),
+        makeSummaryMember("research", "conv-free-worker", {
+          state: "killed",
+          killed: true,
+        }),
+      ],
+      minutes(1),
+      { asks: [5] },
+    ),
+  ];
 
   const fonts = signal({ interface: "", mono: "" });
 
@@ -479,9 +503,12 @@ async function main() {
     const subscribed = signal<string[]>([]);
     const calls = signal<string[]>([]);
     const selected = signal(storedSelected ?? "");
+    const selectedTask = signal("");
+    const openedTaskTab = signal("");
+    const allow = signal(true);
     const active = signal(true);
     let deliverMessage: ((frame: string) => void) | undefined = undefined;
-    let replyMode: "ok" | "unchanged" | "empty" | "error" = "ok";
+    let replyMode: "ok" | "done" | "unchanged" | "empty" | "error" = "ok";
     let version = 1;
 
     const host = createHost({
@@ -494,12 +521,13 @@ async function main() {
             protocolVersion: PROTOCOL_VERSION,
             mounted: [],
             ops: legacy
-              ? [op("conversations", "update")]
+              ? [
+                  op("conversations", "update"),
+                  op("conversations", "openProjectChat"),
+                ]
               : [
                   op("conversations", "update"),
-                  ...(leaderSwarm
-                    ? [op("conversations", "ensureGlobalLeader")]
-                    : []),
+                  op("conversations", "openProjectChat"),
                   op("swarms", "list"),
                   op("swarms", "get"),
                   op("swarms", "post"),
@@ -515,19 +543,11 @@ async function main() {
               conversations: {
                 sections: {
                   list: conversations,
-                  ...(leaderSwarm
-                    ? {
-                        globalLeader: {
-                          agentId: "ada",
-                          conversationId: "conv-leader",
-                        },
-                      }
-                    : {}),
                 },
                 revisions: {},
               },
               inbox: { sections: { list: [] }, revisions: {} },
-              tasks: { sections: { list: [] }, revisions: {} },
+              tasks: { sections: { list: tasks }, revisions: {} },
               ...(legacy
                 ? {}
                 : {
@@ -614,6 +634,7 @@ async function main() {
                   nextTag,
                   version,
                   `Update ${String(version)}`,
+                  replyMode === "done",
                 );
                 version += 1;
                 events.message(
@@ -633,6 +654,16 @@ async function main() {
 
     host.start({ origin: "http://swarm-test.invalid" });
 
+    const taskLinks: TaskLinks = {
+      open(taskId, tab) {
+        selectedTask.set(taskId);
+        openedTaskTab.set(formatOpenedTab(taskId, tab));
+      },
+      active(taskId, tab) {
+        return openedTaskTab() === formatOpenedTab(taskId, tab);
+      },
+    };
+
     return (
       <Palette.Provider value={fixtureColors}>
         <Fonts.Provider value={fonts}>
@@ -648,6 +679,7 @@ async function main() {
                   }}
                 >
                   <Text testID="selected-id">{`selected:${selected()}`}</Text>
+                  <Text testID="opened-task-tab">{`tasktab:${openedTaskTab()}`}</Text>
                   <Text testID="wire-subs">{`subs:${subscribed().join(",")}`}</Text>
                   <Text testID="wire-calls">{`calls:${calls().join("|")}`}</Text>
                 </View>
@@ -658,6 +690,8 @@ async function main() {
                       <ChatList
                         layout={resolvedLayout}
                         selected={selected()}
+                        selectedTask={selectedTask()}
+                        taskLinks={taskLinks}
                         onConversation={(id) => {
                           selected.set(id);
                         }}
@@ -682,6 +716,12 @@ async function main() {
                       }}
                     />
                     <Button
+                      label="Toggle allow"
+                      onPress={() => {
+                        allow.set(!allow());
+                      }}
+                    />
+                    <Button
                       label="Toggle active"
                       onPress={() => {
                         active.set(!active());
@@ -690,6 +730,7 @@ async function main() {
                     <SwarmSyncProbe
                       host={host}
                       conversationId={selected}
+                      allow={allow}
                       active={active}
                       onEmitEvent={() => {
                         deliverMessage?.(
@@ -699,6 +740,7 @@ async function main() {
                             name: "swarm_changed",
                             data: {
                               swarmId: "sw-site",
+                              taskId: "t-swarm",
                               conversationIds: ["conv-coord", "conv-api"],
                             },
                           }),

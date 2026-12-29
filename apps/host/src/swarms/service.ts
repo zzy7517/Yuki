@@ -9,6 +9,7 @@ import type {
   SwarmDeliveryKind,
   SwarmDoneView,
   SwarmGetResult,
+  SwarmInfoView,
   SwarmMemberRole,
   SwarmMemberState,
   SwarmMemberView,
@@ -28,6 +29,7 @@ import {
   computeEtag,
   DEFAULT_SWARM_TITLE,
   doneSummary,
+  isActiveMemberProbe,
   isDonePost,
   isSwarmDone,
   isVisibleTo,
@@ -47,6 +49,7 @@ import {
   sanitizePlan,
   stallTick,
   stateOf,
+  stripRuntimeModelPrefix,
   SWARM_LIMITS,
   SWARM_TIMINGS,
   SWARM_WORKSPACE_STRATEGIES,
@@ -65,6 +68,7 @@ import {
 import { newSwarmId, SwarmStore, validateLocalCwd } from "./store";
 import {
   SwarmError,
+  type EnsureTaskSwarmInput,
   type SwarmActor,
   type SwarmAddedMember,
   type SwarmAddError,
@@ -72,6 +76,8 @@ import {
   type SwarmAddResult,
   type SwarmChannelInput,
   type SwarmChannelResult,
+  type SwarmDoneCallback,
+  type SwarmDoneEvent,
   type SwarmEndInput,
   type SwarmEndResult,
   type SwarmKillInput,
@@ -100,14 +106,18 @@ import {
   type SwarmWaitResult,
   type SwarmWorkingCopyResult,
 } from "./types";
-import { slice16, trimJS, truncate16 } from "./utf16";
+import { clipLine, slice16, trimJS, truncate16 } from "./utf16";
 
 interface SwarmLive {
   state: SwarmStateRecord;
   posts: SwarmPostRecord[];
   plan: SwarmPlanView | null;
+  /** Whether `swarm.json` has been persisted to disk (loaded or saved at least once). */
+  persisted: boolean;
   /** Monotonic in-memory save counter to prevent same-millisecond ETag collisions. */
   revision: number;
+  /** Monotonic counter incremented on Full Stop / worker stop to cancel in-flight launches. */
+  stopEpoch: number;
   readonly startedAt: Map<string, number>;
   readonly stoppedAt: Map<string, number>;
   readonly working: Map<string, number>;
@@ -120,6 +130,31 @@ interface SwarmLive {
   /** Member names and group base names reserved by in-flight `add()` calls. */
   readonly reservingMembers: Set<string>;
   readonly reservingGroups: Set<string>;
+}
+
+interface ParsedAddRequest {
+  readonly conversationId: string;
+  readonly baseName: string;
+  readonly cleanBrief: string;
+  readonly workspace: SwarmWorkspaceStrategy;
+  readonly cleanTasks: readonly string[];
+  readonly groupCount: number;
+  readonly names: readonly string[];
+  readonly explicitCwd: string;
+  readonly requestedRuntime: string | undefined;
+  readonly requestedAssignee: string | undefined;
+  readonly explicitModel: string | undefined;
+  readonly requestedTitle: string | undefined;
+}
+
+interface PreparedMemberLaunch {
+  readonly name: string;
+  readonly index: number;
+  readonly workCopy: SwarmWorkingCopyResult;
+  readonly conversationId: string;
+  readonly agentId: string;
+  readonly runtime: string;
+  readonly model: string | null;
 }
 
 interface DeliveryDispatch {
@@ -174,6 +209,7 @@ export class SwarmService {
   readonly #waiters = new Map<string, Set<WaitEntry>>();
   readonly #listeners = new Set<(event: SwarmChangedEvent) => void>();
 
+  #onSwarmDone: SwarmDoneCallback | undefined = undefined;
   #kickTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   #sweepTimer: ReturnType<typeof setInterval> | undefined = undefined;
   #sweeping = false;
@@ -183,6 +219,7 @@ export class SwarmService {
   constructor(options: SwarmServiceOptions) {
     this.#dataDir = options.dataDir;
     this.#adapter = options.adapter;
+    this.#onSwarmDone = options.onSwarmDone;
     this.#now = options.now ?? Date.now;
     this.#warn = options.warn ?? ((): void => {});
     this.#store = new SwarmStore(options.dataDir, this.#warn);
@@ -257,6 +294,11 @@ export class SwarmService {
     this.#listeners.clear();
   }
 
+  /** Attach or replace the host task-sync callback fired when a Task Swarm finishes. */
+  setOnSwarmDone(handler: SwarmDoneCallback | undefined): void {
+    this.#onSwarmDone = handler;
+  }
+
   /** Subscribe to swarm persistence/state changes (`swarm_changed`). */
   onChange(listener: (event: SwarmChangedEvent) => void): () => void {
     this.#listeners.add(listener);
@@ -288,13 +330,57 @@ export class SwarmService {
     return this.memberByConversation(conversationId) !== undefined;
   }
 
-  /** Return an overriding location when this member owns a `share`/`branch` copy or custom inherited `cwd`. */
+  /** True when `conversationId` is an active (non-killed, non-retired) Swarm worker chat. */
+  isSwarmWorkerConversation(conversationId: string): boolean {
+    const hit = this.#findLiveByConversation(conversationId);
+    if (hit === undefined || hit.member.role !== "worker") {
+      return false;
+    }
+    return this.#adapter.canSwarm(conversationId);
+  }
+
+  /** Resolve the owning task ID for any conversation belonging to a Task Swarm (coordinator or worker). */
+  taskIdOfConversation(conversationId: string): string | undefined {
+    if (conversationId === "") {
+      return undefined;
+    }
+    const active = this.#findLiveByConversation(conversationId);
+    if (active?.live.state.taskId !== undefined) {
+      return active.live.state.taskId;
+    }
+    let fallback:
+      | { readonly createdAt: string; readonly taskId: string }
+      | undefined = undefined;
+    for (const live of this.#swarms.values()) {
+      if (live.state.taskId === undefined || live.state.taskId === "") {
+        continue;
+      }
+      for (const member of live.state.members.values()) {
+        if (
+          member.conversationId === conversationId &&
+          (fallback === undefined || live.state.createdAt >= fallback.createdAt)
+        ) {
+          fallback = {
+            createdAt: live.state.createdAt,
+            taskId: live.state.taskId,
+          };
+        }
+      }
+    }
+    return fallback?.taskId;
+  }
+
+  /** Return an overriding location when this member owns a `share`/`branch` copy, custom inherited `cwd`, or Task Swarm workspace. */
   locationOfConversation(conversationId: string): SwarmLocation | undefined {
-    const hit = this.memberByConversation(conversationId);
+    const hit = this.#findLiveByConversation(conversationId);
     if (hit === undefined) {
       return undefined;
     }
-    const customCwd = hit.member.workdir ?? hit.member.cwd;
+    const taskFallbackCwd =
+      hit.member.role === "worker" && hit.live.state.taskId !== undefined
+        ? (hit.live.state.cwd ?? undefined)
+        : undefined;
+    const customCwd = hit.member.workdir ?? hit.member.cwd ?? taskFallbackCwd;
     if (customCwd === undefined || customCwd === "") {
       return undefined;
     }
@@ -303,6 +389,304 @@ export class SwarmService {
       additionalDirectories: [],
       note: "",
     };
+  }
+
+  /** Eagerly create (or idempotently return) the active non-retired Swarm for a Swarm task. */
+  ensureTaskSwarm(input: EnsureTaskSwarmInput): SwarmInfoView {
+    const existing = this.#findLiveByTask(input.taskId);
+    if (existing !== undefined) {
+      let dirty = false;
+      const coord = existing.state.members.get("coordinator");
+      if (
+        coord !== undefined &&
+        coord.conversationId !== input.executionConversationId &&
+        input.executionConversationId !== ""
+      ) {
+        coord.conversationId = input.executionConversationId;
+        dirty = true;
+      }
+      if (
+        input.cwd !== undefined &&
+        input.cwd !== null &&
+        input.cwd !== "" &&
+        existing.state.cwd !== input.cwd
+      ) {
+        existing.state.cwd = input.cwd;
+        dirty = true;
+      }
+      if (dirty) {
+        this.#save(existing);
+      }
+      return this.#infoOf(existing, this.#now());
+    }
+
+    const now = this.#now();
+    const nowIso = new Date(now).toISOString();
+    const inspected = this.#adapter.inspectConversation(
+      input.executionConversationId,
+    );
+    const clippedTitle = clipLine(input.title, SWARM_LIMITS.titleMax);
+    const title = clippedTitle !== "" ? clippedTitle : DEFAULT_SWARM_TITLE;
+    const resolvedMachineId =
+      input.machineId !== undefined && input.machineId !== ""
+        ? input.machineId
+        : (inspected?.machineId ?? "");
+    const resolvedCwd =
+      input.cwd !== undefined && input.cwd !== null && input.cwd !== ""
+        ? input.cwd
+        : (inspected?.cwd ?? null);
+    const resolvedModel = stripRuntimeModelPrefix(
+      input.runtime,
+      input.model ?? inspected?.model ?? null,
+    );
+    const coordinator: SwarmMemberRecord = {
+      name: "coordinator",
+      role: "coordinator",
+      conversationId: input.executionConversationId,
+      agentId: input.agentId,
+      runtime: input.runtime,
+      ...(resolvedModel !== null && resolvedModel !== ""
+        ? { model: resolvedModel }
+        : {}),
+      channels: [MAIN_CHANNEL],
+      lastReadSeq: 0,
+      joinedAt: nowIso,
+    };
+    const state: SwarmStateRecord = {
+      id: newSwarmId(),
+      title,
+      taskId: input.taskId,
+      coordinatorSkillInjected: false,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      projectId: input.projectId,
+      machineId: resolvedMachineId,
+      cwd: resolvedCwd,
+      members: new Map<string, SwarmMemberRecord>([
+        ["coordinator", coordinator],
+      ]),
+      channels: [{ name: MAIN_CHANNEL }],
+      monitor: { alerts: 0 },
+      nextSeq: 1,
+    };
+    const live = this.#createLive(state, [], null);
+    this.#swarms.set(live.state.id, live);
+    this.#save(live);
+    return this.#infoOf(live, now);
+  }
+
+  /** Keep a Task Swarm's base `cwd` synced when `TaskRunner` allocates its git worktree. */
+  syncTaskWorkspace(taskId: string, cwd: string | null): void {
+    const live = this.#findLiveByTask(taskId);
+    if (live === undefined) {
+      return;
+    }
+    const nextCwd = cwd !== null && cwd.trim() !== "" ? cwd.trim() : null;
+    if (nextCwd === null || live.state.cwd === nextCwd) {
+      return;
+    }
+    live.state.cwd = nextCwd;
+    this.#save(live);
+  }
+
+  /** Keep `swarm.json` in sync when a member's model override changes via Chat/Task UI. */
+  syncMemberModel(conversationId: string, model: string | null): void {
+    const hit = this.#findLiveByConversation(conversationId);
+    if (hit === undefined) {
+      return;
+    }
+    const normalized = stripRuntimeModelPrefix(hit.member.runtime, model);
+    const resolved =
+      normalized ??
+      stripRuntimeModelPrefix(
+        hit.member.runtime,
+        this.#adapter.inspectConversation(conversationId)?.model,
+      );
+    const nextModel =
+      resolved !== null && resolved !== "" ? resolved : undefined;
+    if (hit.member.model === nextModel) {
+      return;
+    }
+    if (nextModel === undefined) {
+      delete hit.member.model;
+    } else {
+      hit.member.model = nextModel;
+    }
+    this.#save(hit.live);
+  }
+
+  /** True when the Task Swarm Coordinator has not yet received `SWARM_COORDINATOR_SKILL`. */
+  needsCoordinatorSkill(taskId: string): boolean {
+    const live = this.#findLiveByTask(taskId);
+    if (live === undefined) {
+      return true;
+    }
+    return live.state.coordinatorSkillInjected !== true;
+  }
+
+  /** Persist whether `SWARM_COORDINATOR_SKILL` was injected (pass `false` on `tasks.rerun`). */
+  markCoordinatorSkillInjected(taskId: string, injected = true): void {
+    const live = this.#findLiveByTask(taskId);
+    if (live === undefined) {
+      return;
+    }
+    if (live.state.coordinatorSkillInjected === injected) {
+      return;
+    }
+    live.state.coordinatorSkillInjected = injected;
+    this.#save(live);
+  }
+
+  /**
+   * Idempotently mark a Task Swarm done from task lifecycle (`finish_task` or `task -> done`).
+   * Never re-invokes `onSwarmDone` to prevent feedback loops.
+   */
+  markDoneByTask(taskId: string, summary: string): boolean {
+    const live = this.#findLiveByTask(taskId);
+    if (live === undefined || live.state.done !== undefined) {
+      return false;
+    }
+    const clean = slice16(trimJS(summary), SWARM_LIMITS.doneSummaryMax);
+    const finalSummary = clean !== "" ? clean : "Task finished.";
+    for (const member of live.state.members.values()) {
+      this.#cancelWaitersForMember(live, member.name);
+    }
+    this.#append(
+      live,
+      "coordinator",
+      `[done] ${finalSummary}`,
+      undefined,
+      "system",
+      (appended) => {
+        live.state.done = {
+          seq: appended.seq,
+          at: appended.time,
+          summary: finalSummary,
+        };
+      },
+      { skipDoneCallback: true },
+    );
+    return true;
+  }
+
+  /** Reopen a done (non-retired) Task Swarm when its task returns to work. */
+  reopenByTask(taskId: string): boolean {
+    const live = this.#findLiveByTask(taskId);
+    if (live === undefined || live.state.done === undefined) {
+      return false;
+    }
+    live.state.done = undefined;
+    this.#save(live);
+    return true;
+  }
+
+  /** True when the Task Swarm currently has any live worker actively running or awaiting user input. */
+  hasActiveWorkers(taskId: string): boolean {
+    const live = this.#findLiveByTask(taskId);
+    if (live === undefined) {
+      return false;
+    }
+    for (const member of live.state.members.values()) {
+      if (member.role !== "worker" || member.killed === true) {
+        continue;
+      }
+      if (member.conversationId === "") {
+        continue;
+      }
+      const probe = this.#adapter.probeMember(
+        member.conversationId,
+        member.agentId,
+      );
+      if (isActiveMemberProbe(probe)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Stop all active/queued Swarm workers and cancel all `swarm_wait`s for `taskId` WITHOUT
+   * interrupting the Coordinator's own executing turn and WITHOUT killing workers.
+   * Returns the count of active workers stopped.
+   */
+  async stopWorkersByTask(taskId: string): Promise<number> {
+    const live = this.#findLiveByTask(taskId);
+    if (live === undefined) {
+      return 0;
+    }
+    const stopped = await this.#stopTaskWorkers(live);
+    return stopped.length;
+  }
+
+  /**
+   * Full Stop ("全停"): cancel all pending `swarm_wait`s and stop every non-killed worker chat
+   * WITHOUT killing, retiring, or marking the Swarm done. Returns names of workers that were active.
+   */
+  async stopAllByTask(taskId: string): Promise<string[]> {
+    const live = this.#findLiveByTask(taskId);
+    if (live === undefined) {
+      return [];
+    }
+    const stopped = await this.#stopTaskWorkers(live);
+    return stopped;
+  }
+
+  async #stopTaskWorkers(
+    live: SwarmLive,
+    options?: { readonly notify?: boolean | undefined },
+  ): Promise<string[]> {
+    live.stopEpoch += 1;
+    for (const member of live.state.members.values()) {
+      this.#cancelWaitersForMember(live, member.name);
+    }
+    const workers = [...live.state.members.values()].filter(
+      (member) =>
+        member.role === "worker" &&
+        member.killed !== true &&
+        member.conversationId !== "",
+    );
+    const stoppedWorkers: string[] = [];
+    await Promise.allSettled(
+      workers.map(async (worker) => {
+        const probe = this.#adapter.probeMember(
+          worker.conversationId,
+          worker.agentId,
+        );
+        const wasActive = isActiveMemberProbe(probe);
+        await this.#adapter.stopMemberChat(worker.conversationId);
+        if (wasActive) {
+          stoppedWorkers.push(worker.name);
+        }
+      }),
+    );
+
+    // After every worker has stopped, clear transient working/intro state and advance read cursors
+    // to board head so late worker posts or pre-stop mentions cannot auto-wake an idle Coordinator
+    // or auto-nudge stopped workers on the next sweep.
+    const head = Math.max(0, live.state.nextSeq - 1);
+    let stateDirty = false;
+    for (const member of live.state.members.values()) {
+      if (member.killed === true) {
+        continue;
+      }
+      live.working.delete(member.name);
+      if (member.intro !== undefined) {
+        member.intro = undefined;
+        stateDirty = true;
+      }
+      if (head > member.lastReadSeq) {
+        member.lastReadSeq = head;
+        stateDirty = true;
+      }
+    }
+    if (options?.notify !== false) {
+      if (stateDirty && live.persisted) {
+        this.#save(live);
+      } else {
+        this.#notifyChanged(live);
+      }
+    }
+    return stoppedWorkers;
   }
 
   /** Return up to `limit` (default 50) newest non-retired swarms sorted descending by `updatedAt`. */
@@ -369,6 +753,7 @@ export class SwarmService {
       out.push({
         id: live.state.id,
         title: live.state.title,
+        taskId: live.state.taskId ?? null,
         coordinatorConversationId,
         conversationIds,
         members,
@@ -456,6 +841,7 @@ export class SwarmService {
         brief: briefSummary,
         channels: liveChannels(live.state, member.channels),
         workdir: member.workdir ?? null,
+        branch: member.branch ?? null,
         joinedAt: parseIsoMs(member.joinedAt),
       });
     }
@@ -483,6 +869,7 @@ export class SwarmService {
       swarm: {
         id: live.state.id,
         title: live.state.title,
+        taskId: live.state.taskId ?? null,
         coordinatorConversationId:
           live.state.members.get("coordinator")?.conversationId ?? "",
         createdAt: parseIsoMs(live.state.createdAt),
@@ -501,8 +888,147 @@ export class SwarmService {
     };
   }
 
-  /** Add one worker or a numbered group (`n` / `tasks[]`); creates the swarm if caller is not in one. */
+  /** Add one worker or a numbered group (`n` / `tasks[]`) to an active Task Swarm. */
   async add(actor: SwarmActor, input: SwarmAddInput): Promise<SwarmAddResult> {
+    const req = this.#parseAddRequest(actor, input);
+    const existingHit = this.#findLiveByConversation(req.conversationId);
+    const createdNewSwarm = existingHit === undefined;
+    const { live, member: adder } =
+      existingHit ??
+      this.#rebuildTaskSwarm(req.conversationId, req.requestedTitle);
+
+    this.#validateNewNames(live, req.baseName, req.names);
+
+    const memberChannels = this.#resolveAddChannels(
+      live,
+      adder,
+      input.channels,
+    );
+    const homeChannel =
+      memberChannels.length > 1 ? memberChannels[1] : undefined;
+
+    // For Task Swarm Coordinators, always refresh `live.state.cwd` from the live task execution
+    // workspace so relative `cwd` resolves against the live worktree rather than a stale path.
+    if (existingHit !== undefined && adder.role === "coordinator") {
+      const latestCwd = this.#adapter.inspectConversation(
+        adder.conversationId,
+      )?.cwd;
+      if (latestCwd !== undefined && latestCwd !== null && latestCwd !== "") {
+        live.state.cwd = latestCwd;
+      }
+    }
+    let baseCwd =
+      req.explicitCwd !== ""
+        ? req.explicitCwd
+        : (adder.workdir ?? adder.cwd ?? live.state.cwd ?? "");
+    if (req.workspace !== "inherit" && baseCwd === "") {
+      throw new SwarmError(
+        400,
+        "no_cwd",
+        "working copy requires a working directory",
+      );
+    }
+
+    const sameRuntimeAndAgent =
+      req.requestedAssignee === undefined &&
+      (req.requestedRuntime === undefined ||
+        req.requestedRuntime === adder.runtime);
+    const requestedModel =
+      req.explicitModel ??
+      (sameRuntimeAndAgent && adder.model !== undefined && adder.model !== ""
+        ? adder.model
+        : undefined);
+
+    const startStopEpoch = live.stopEpoch;
+    const groupBaseName = req.groupCount > 0 ? req.baseName : undefined;
+    this.#reserveMemberSlots(live, createdNewSwarm, req.names, groupBaseName);
+
+    const errors: SwarmAddError[] = [];
+    const prepared: PreparedMemberLaunch[] = [];
+
+    try {
+      if (req.explicitCwd !== "") {
+        baseCwd = await this.#validateExplicitCwd(live, adder, req.explicitCwd);
+        if (this.#isInactiveForAdd(live, adder, startStopEpoch)) {
+          throw new SwarmError(
+            409,
+            "swarm_inactive",
+            "swarm is no longer active",
+          );
+        }
+      }
+
+      const results = await Promise.all(
+        req.names.map(async (memberName, index) => {
+          const outcome = await this.#prepareAndLaunchMember(
+            live,
+            adder,
+            startStopEpoch,
+            {
+              memberName,
+              index,
+              baseCwd,
+              workspace: req.workspace,
+              requestedRuntime: req.requestedRuntime,
+              requestedAssignee: req.requestedAssignee,
+              requestedModel,
+            },
+          );
+          return outcome;
+        }),
+      );
+
+      for (const item of results) {
+        if (item.ok) {
+          prepared.push(item.launch);
+        } else {
+          errors.push({ name: item.name, error: item.error });
+        }
+      }
+
+      if (this.#isInactiveForAdd(live, adder, startStopEpoch)) {
+        await Promise.allSettled(
+          prepared.map(async (launch) => {
+            await this.#rollbackMemberLaunch(launch);
+          }),
+        );
+        throw new SwarmError(
+          409,
+          "swarm_inactive",
+          "swarm is no longer active",
+        );
+      }
+
+      if (prepared.length === 0) {
+        return {
+          swarm: live.state.id,
+          title: live.state.title,
+          added: [],
+          errors,
+        };
+      }
+
+      const added = this.#registerLaunchedMembers(
+        live,
+        adder,
+        createdNewSwarm,
+        req,
+        prepared,
+        memberChannels,
+        homeChannel,
+      );
+      return {
+        swarm: live.state.id,
+        title: live.state.title,
+        added,
+        errors,
+      };
+    } finally {
+      this.#releaseMemberSlots(live, req.names, groupBaseName);
+    }
+  }
+
+  #parseAddRequest(actor: SwarmActor, input: SwarmAddInput): ParsedAddRequest {
     if (this.#disposed) {
       throw new SwarmError(409, "swarm_inactive", "swarm service is disposed");
     }
@@ -520,7 +1046,7 @@ export class SwarmService {
       throw new SwarmError(
         403,
         "swarm_not_allowed",
-        "Swarm mode is only available in a single-agent project or free chat.",
+        "Swarm mode is only available on an active Swarm task or its workers.",
       );
     }
 
@@ -538,7 +1064,6 @@ export class SwarmService {
         `invalid workspace strategy "${String(rawWorkspace)}"`,
       );
     }
-    const workspace: SwarmWorkspaceStrategy = rawWorkspace;
 
     if (
       input.tasks !== undefined &&
@@ -581,37 +1106,7 @@ export class SwarmService {
       );
     }
 
-    const existingHit = this.#findLiveByConversation(actor.conversationId);
-    const createdNewSwarm = existingHit === undefined;
-    const { live, member: adder } =
-      existingHit ?? this.#buildNewSwarm(actor.conversationId, input.title);
-
-    // Validate uniqueness, 40-member cap, and base-name/group collisions (including killed members & pending reservations).
-    this.#validateNewNames(live, baseName, names);
-
-    // Resolve member channel list and home channel.
-    const memberChannels = this.#resolveAddChannels(
-      live,
-      adder,
-      input.channels,
-    );
-    const homeChannel =
-      memberChannels.length > 1 ? memberChannels[1] : undefined;
-
-    // Resolve working directory (explicit `input.cwd` is validated & canonicalized inside try/finally).
     const explicitCwd = input.cwd === undefined ? "" : trimJS(input.cwd);
-    let baseCwd =
-      explicitCwd !== ""
-        ? explicitCwd
-        : (adder.workdir ?? adder.cwd ?? live.state.cwd ?? "");
-    if (workspace !== "inherit" && baseCwd === "") {
-      throw new SwarmError(
-        400,
-        "no_cwd",
-        "working copy requires a working directory",
-      );
-    }
-
     const requestedRuntime =
       input.runtime !== undefined && trimJS(input.runtime) !== ""
         ? trimJS(input.runtime)
@@ -624,321 +1119,351 @@ export class SwarmService {
       input.model !== undefined && trimJS(input.model) !== ""
         ? validateModelName(input.model)
         : undefined;
-    const sameRuntimeAndAgent =
-      requestedAssignee === undefined &&
-      (requestedRuntime === undefined || requestedRuntime === adder.runtime);
-    const requestedModel =
-      explicitModel ??
-      (sameRuntimeAndAgent && adder.model !== undefined && adder.model !== ""
-        ? adder.model
-        : undefined);
 
-    // Register new swarm immediately so concurrent adds see it, and reserve pending names.
+    return {
+      conversationId: actor.conversationId,
+      baseName,
+      cleanBrief,
+      workspace: rawWorkspace,
+      cleanTasks,
+      groupCount,
+      names,
+      explicitCwd,
+      requestedRuntime,
+      requestedAssignee,
+      explicitModel,
+      requestedTitle: input.title,
+    };
+  }
+
+  #reserveMemberSlots(
+    live: SwarmLive,
+    createdNewSwarm: boolean,
+    names: readonly string[],
+    groupBaseName: string | undefined,
+  ): void {
     if (createdNewSwarm) {
       this.#swarms.set(live.state.id, live);
     }
     for (const memberName of names) {
       live.reservingMembers.add(memberName);
     }
-    if (groupCount > 0) {
-      live.reservingGroups.add(baseName);
+    if (groupBaseName !== undefined) {
+      live.reservingGroups.add(groupBaseName);
     }
+  }
 
-    const added: SwarmAddedMember[] = [];
-    const errors: SwarmAddError[] = [];
+  #releaseMemberSlots(
+    live: SwarmLive,
+    names: readonly string[],
+    groupBaseName: string | undefined,
+  ): void {
+    for (const memberName of names) {
+      live.reservingMembers.delete(memberName);
+    }
+    if (groupBaseName !== undefined) {
+      live.reservingGroups.delete(groupBaseName);
+    }
+    if (
+      !live.persisted &&
+      live.state.members.size === 1 &&
+      live.reservingMembers.size === 0 &&
+      live.posts.length === 0
+    ) {
+      this.#swarms.delete(live.state.id);
+    }
+  }
 
-    interface PreparedLaunch {
-      readonly name: string;
+  async #prepareAndLaunchMember(
+    live: SwarmLive,
+    adder: SwarmMemberRecord,
+    startStopEpoch: number,
+    spec: {
+      readonly memberName: string;
       readonly index: number;
-      readonly workCopy: SwarmWorkingCopyResult;
-      readonly conversationId: string;
-      readonly agentId: string;
-      readonly runtime: string;
-      readonly model: string | null;
-    }
-
-    const prepared: PreparedLaunch[] = [];
-
+      readonly baseCwd: string;
+      readonly workspace: SwarmWorkspaceStrategy;
+      readonly requestedRuntime: string | undefined;
+      readonly requestedAssignee: string | undefined;
+      readonly requestedModel: string | undefined;
+    },
+  ): Promise<
+    | { readonly ok: true; readonly launch: PreparedMemberLaunch }
+    | { readonly ok: false; readonly name: string; readonly error: string }
+  > {
+    let workCopy: SwarmWorkingCopyResult | undefined = undefined;
     try {
-      if (explicitCwd !== "") {
-        baseCwd = await this.#validateExplicitCwd(live, adder, explicitCwd);
-        if (this.#isInactiveForAdd(live, adder)) {
-          throw new SwarmError(
-            409,
-            "swarm_inactive",
-            "swarm is no longer active",
-          );
-        }
-      }
-
-      const results = await Promise.all(
-        names.map(
-          async (
-            memberName,
-            index,
-          ): Promise<
-            | { readonly ok: true; readonly launch: PreparedLaunch }
-            | {
-                readonly ok: false;
-                readonly name: string;
-                readonly error: string;
-              }
-          > => {
-            let workCopy: SwarmWorkingCopyResult | undefined = undefined;
-            try {
-              workCopy = await this.#adapter.prepareWorkingCopy({
-                swarmId: live.state.id,
-                memberName,
-                machineId: live.state.machineId,
-                baseCwd,
-                workspace,
-              });
-              const chat = await this.#adapter.createMemberChat({
-                swarmId: live.state.id,
-                memberName,
-                parentConversationId: adder.conversationId,
-                parentAgentId: adder.agentId,
-                ...(requestedRuntime !== undefined ? { requestedRuntime } : {}),
-                ...(requestedAssignee !== undefined
-                  ? { requestedAssignee }
-                  : {}),
-                ...(requestedModel !== undefined ? { requestedModel } : {}),
-                cwd: workCopy.cwd,
-                ...(workCopy.workdir !== undefined
-                  ? { workdir: workCopy.workdir }
-                  : {}),
-              });
-              return {
-                ok: true,
-                launch: {
-                  name: memberName,
-                  index,
-                  workCopy,
-                  conversationId: chat.conversationId,
-                  agentId: chat.agentId,
-                  runtime: chat.runtime,
-                  model: chat.model,
-                },
-              };
-            } catch (error: unknown) {
-              if (workCopy?.cleanup !== undefined) {
-                try {
-                  await workCopy.cleanup();
-                } catch {
-                  // Best-effort cleanup of partially created working copy.
-                }
-              }
-              return {
-                ok: false,
-                name: memberName,
-                error: error instanceof Error ? error.message : String(error),
-              };
-            }
-          },
-        ),
-      );
-
-      for (const item of results) {
-        if (item.ok) {
-          prepared.push(item.launch);
-        } else {
-          errors.push({ name: item.name, error: item.error });
-        }
-      }
-
-      if (this.#isInactiveForAdd(live, adder)) {
-        await Promise.allSettled(
-          prepared.map(async (launch) => {
-            try {
-              await this.#adapter.stopMemberChat(launch.conversationId);
-            } catch {
-              // Best-effort stop of chat created before swarm became inactive.
-            }
-            if (launch.workCopy.cleanup !== undefined) {
-              try {
-                await launch.workCopy.cleanup();
-              } catch {
-                // Best-effort cleanup of working copy created before swarm became inactive.
-              }
-            }
-          }),
-        );
-        throw new SwarmError(
-          409,
-          "swarm_inactive",
-          "swarm is no longer active",
-        );
-      }
-
-      if (prepared.length === 0) {
-        return {
-          swarm: live.state.id,
-          title: live.state.title,
-          added,
-          errors,
-        };
-      }
-
-      // If caller passed a title on an existing swarm? Alma sets title on creation (or if coordinator passes title on first add).
-      if (
-        !createdNewSwarm &&
-        adder.role === "coordinator" &&
-        input.title !== undefined &&
-        trimJS(input.title) !== ""
-      ) {
-        live.state.title = slice16(trimJS(input.title), SWARM_LIMITS.titleMax);
-      }
-
-      const now = this.#now();
-      const nowIso = new Date(now).toISOString();
-      const briefSeq = live.state.nextSeq;
-
-      // Register all launched members before writing the brief post so `resolveRecipients`
-      // records all added member names in `board.jsonl` (`post.to`) durably.
-      const launchedMembers: {
-        readonly member: SwarmMemberRecord;
-        readonly launch: PreparedLaunch;
-      }[] = [];
-
-      for (const launch of prepared) {
-        const inheritedCustomCwd =
-          workspace === "inherit" &&
-          launch.workCopy.cwd !== "" &&
-          launch.workCopy.cwd !== (live.state.cwd ?? "")
-            ? launch.workCopy.cwd
-            : undefined;
-        const member: SwarmMemberRecord = {
-          name: launch.name,
-          role: "worker",
-          conversationId: launch.conversationId,
-          agentId: launch.agentId,
-          runtime: launch.runtime,
-          ...(launch.model !== null && launch.model !== ""
-            ? { model: launch.model }
-            : {}),
-          parent: adder.name,
-          ...(groupCount > 0 ? { group: baseName } : {}),
-          channels: [...memberChannels],
-          brief: briefSeq,
-          lastReadSeq: briefSeq,
-          wokeAt: briefSeq,
-          ...(inheritedCustomCwd !== undefined
-            ? { cwd: inheritedCustomCwd }
-            : {}),
-          ...(launch.workCopy.workdir !== undefined &&
-          launch.workCopy.workdir !== ""
-            ? { workdir: launch.workCopy.workdir }
-            : {}),
-          ...(launch.workCopy.branch !== undefined &&
-          launch.workCopy.branch !== ""
-            ? { branch: launch.workCopy.branch }
-            : {}),
-          joinedAt: nowIso,
-        };
-        live.state.members.set(member.name, member);
-        live.startedAt.set(member.name, now);
-        launchedMembers.push({ member, launch });
-        added.push({
-          name: member.name,
-          conversationId: member.conversationId,
-          runtime: member.runtime,
-          model: member.model ?? null,
-          ...(member.workdir !== undefined ? { workdir: member.workdir } : {}),
-        });
-      }
-
-      // Merge per-member tasks into plan.json BEFORE `#append` so synchronous `onChange`
-      // listeners immediately observe the updated plan (Alma §2.1).
-      if (cleanTasks.length > 0) {
-        const mergedTasks: Record<string, string> = {
-          ...live.plan?.tasks,
-        };
-        for (const { member, launch } of launchedMembers) {
-          const taskText = cleanTasks[launch.index];
-          if (taskText !== undefined && taskText !== "") {
-            mergedTasks[member.name] = slice16(
-              taskText,
-              SWARM_LIMITS.planTextMax,
-            );
+      workCopy = await this.#adapter.prepareWorkingCopy({
+        swarmId: live.state.id,
+        memberName: spec.memberName,
+        machineId: live.state.machineId,
+        baseCwd: spec.baseCwd,
+        workspace: spec.workspace,
+      });
+      if (this.#isInactiveForAdd(live, adder, startStopEpoch)) {
+        if (workCopy.cleanup !== undefined) {
+          try {
+            await workCopy.cleanup();
+          } catch {
+            // Best-effort cleanup of working copy aborted by stop/retire.
           }
         }
-        const nextPlan: SwarmPlanView = {
-          ...live.plan,
-          tasks: mergedTasks,
+        return {
+          ok: false,
+          name: spec.memberName,
+          error: "swarm is no longer active",
         };
-        live.plan = nextPlan;
-        this.#store.savePlan(live.state.id, nextPlan);
       }
-
-      // Write the single public brief post (`kind: "brief"`).
-      this.#append(
-        live,
-        adder.name,
-        `@${baseName} ${cleanBrief}`,
-        homeChannel,
-        "brief",
-      );
-
-      // Deliver initial intro prompts to every newly added member.
-      for (const { member, launch } of launchedMembers) {
-        const ownBrief = formatMemberBrief({
-          brief: cleanBrief,
-          memberName: member.name,
-          groupSize: groupCount,
-          task: cleanTasks[launch.index],
-          workdir: member.workdir,
-          workspace,
-          promptBranch: launch.workCopy.promptBranch ?? launch.workCopy.branch,
-          adder: adder.name,
-        });
-        const introText = workerPrompt(
-          live.state,
-          member,
-          briefSeq,
-          ownBrief,
-          adder.name,
-        );
-        this.#dispatchDelivery(live, member, now, {
-          kind: "intro",
-          text: introText,
-          postSeqs: [briefSeq],
-          from: adder.name,
-          logLabel: "intro",
-          onCommit: () => {
-            // Brief cursor is already initialized to `briefSeq` and persisted by `#append`.
-          },
-          onFailure: () => {
-            member.intro = introText;
-            this.#safePersistState(live, "intro failure");
-          },
-        });
-      }
-
+      const chat = await this.#adapter.createMemberChat({
+        swarmId: live.state.id,
+        memberName: spec.memberName,
+        parentConversationId: adder.conversationId,
+        parentAgentId: adder.agentId,
+        ...(spec.requestedRuntime !== undefined
+          ? { requestedRuntime: spec.requestedRuntime }
+          : {}),
+        ...(spec.requestedAssignee !== undefined
+          ? { requestedAssignee: spec.requestedAssignee }
+          : {}),
+        ...(spec.requestedModel !== undefined
+          ? { requestedModel: spec.requestedModel }
+          : {}),
+        cwd: workCopy.cwd,
+        ...(workCopy.workdir !== undefined
+          ? { workdir: workCopy.workdir }
+          : {}),
+      });
       return {
-        swarm: live.state.id,
-        title: live.state.title,
-        added,
-        errors,
+        ok: true,
+        launch: {
+          name: spec.memberName,
+          index: spec.index,
+          workCopy,
+          conversationId: chat.conversationId,
+          agentId: chat.agentId,
+          runtime: chat.runtime,
+          model: chat.model,
+        },
       };
-    } finally {
-      for (const memberName of names) {
-        live.reservingMembers.delete(memberName);
+    } catch (error: unknown) {
+      if (workCopy?.cleanup !== undefined) {
+        try {
+          await workCopy.cleanup();
+        } catch {
+          // Best-effort cleanup of partially created working copy.
+        }
       }
-      if (groupCount > 0) {
-        live.reservingGroups.delete(baseName);
-      }
-      if (
-        live.state.members.size === 1 &&
-        live.reservingMembers.size === 0 &&
-        live.posts.length === 0
-      ) {
-        this.#swarms.delete(live.state.id);
+      return {
+        ok: false,
+        name: spec.memberName,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  async #rollbackMemberLaunch(launch: PreparedMemberLaunch): Promise<void> {
+    try {
+      await this.#adapter.stopMemberChat(launch.conversationId);
+    } catch {
+      // Best-effort stop of chat created before swarm stopped or became inactive.
+    }
+    try {
+      this.#adapter.archiveMemberChat(launch.conversationId);
+    } catch {
+      // Best-effort archive of aborted worker chat.
+    }
+    if (launch.workCopy.cleanup !== undefined) {
+      try {
+        await launch.workCopy.cleanup();
+      } catch {
+        // Best-effort cleanup of working copy created before swarm stopped or became inactive.
       }
     }
   }
 
+  #registerLaunchedMembers(
+    live: SwarmLive,
+    adder: SwarmMemberRecord,
+    createdNewSwarm: boolean,
+    req: ParsedAddRequest,
+    prepared: readonly PreparedMemberLaunch[],
+    memberChannels: readonly string[],
+    homeChannel: string | undefined,
+  ): SwarmAddedMember[] {
+    if (
+      !createdNewSwarm &&
+      adder.role === "coordinator" &&
+      req.requestedTitle !== undefined &&
+      trimJS(req.requestedTitle) !== ""
+    ) {
+      live.state.title = slice16(
+        trimJS(req.requestedTitle),
+        SWARM_LIMITS.titleMax,
+      );
+    }
+
+    const now = this.#now();
+    const nowIso = new Date(now).toISOString();
+    const briefSeq = live.state.nextSeq;
+    const added: SwarmAddedMember[] = [];
+    const launchedMembers: {
+      readonly member: SwarmMemberRecord;
+      readonly launch: PreparedMemberLaunch;
+    }[] = [];
+
+    // Register all launched members before writing the brief post so `resolveRecipients`
+    // records all added member names in `board.jsonl` (`post.to`) durably.
+    for (const launch of prepared) {
+      const inheritedCustomCwd =
+        req.workspace === "inherit" &&
+        launch.workCopy.cwd !== "" &&
+        (live.state.taskId !== undefined ||
+          launch.workCopy.cwd !== (live.state.cwd ?? ""))
+          ? launch.workCopy.cwd
+          : undefined;
+      const member: SwarmMemberRecord = {
+        name: launch.name,
+        role: "worker",
+        conversationId: launch.conversationId,
+        agentId: launch.agentId,
+        runtime: launch.runtime,
+        ...(launch.model !== null && launch.model !== ""
+          ? { model: launch.model }
+          : {}),
+        parent: adder.name,
+        ...(req.groupCount > 0 ? { group: req.baseName } : {}),
+        channels: [...memberChannels],
+        brief: briefSeq,
+        lastReadSeq: briefSeq,
+        wokeAt: briefSeq,
+        ...(inheritedCustomCwd !== undefined
+          ? { cwd: inheritedCustomCwd }
+          : {}),
+        ...(launch.workCopy.workdir !== undefined &&
+        launch.workCopy.workdir !== ""
+          ? { workdir: launch.workCopy.workdir }
+          : {}),
+        ...(launch.workCopy.branch !== undefined &&
+        launch.workCopy.branch !== ""
+          ? { branch: launch.workCopy.branch }
+          : {}),
+        joinedAt: nowIso,
+      };
+      live.state.members.set(member.name, member);
+      live.startedAt.set(member.name, now);
+      launchedMembers.push({ member, launch });
+      added.push({
+        name: member.name,
+        conversationId: member.conversationId,
+        runtime: member.runtime,
+        model: member.model ?? null,
+        ...(member.workdir !== undefined ? { workdir: member.workdir } : {}),
+      });
+    }
+
+    // Merge per-member tasks into plan.json BEFORE `#append` so synchronous `onChange`
+    // listeners immediately observe the updated plan.
+    if (req.cleanTasks.length > 0) {
+      const mergedTasks: Record<string, string> = {
+        ...live.plan?.tasks,
+      };
+      for (const { member, launch } of launchedMembers) {
+        const taskText = req.cleanTasks[launch.index];
+        if (taskText !== undefined && taskText !== "") {
+          mergedTasks[member.name] = slice16(
+            taskText,
+            SWARM_LIMITS.planTextMax,
+          );
+        }
+      }
+      const nextPlan: SwarmPlanView = {
+        ...live.plan,
+        tasks: mergedTasks,
+      };
+      live.plan = nextPlan;
+      this.#store.savePlan(live.state.id, nextPlan);
+    }
+
+    // Write the single public brief post (`kind: "brief"`).
+    this.#append(
+      live,
+      adder.name,
+      `@${req.baseName} ${req.cleanBrief}`,
+      homeChannel,
+      "brief",
+    );
+
+    // Deliver initial intro prompts to every newly added member.
+    for (const { member, launch } of launchedMembers) {
+      const ownBrief = formatMemberBrief({
+        brief: req.cleanBrief,
+        memberName: member.name,
+        groupSize: req.groupCount,
+        task: req.cleanTasks[launch.index],
+        workdir: member.workdir,
+        workspace: req.workspace,
+        promptBranch: launch.workCopy.promptBranch ?? launch.workCopy.branch,
+        adder: adder.name,
+      });
+      const introText = workerPrompt(
+        live.state,
+        member,
+        briefSeq,
+        ownBrief,
+        adder.name,
+      );
+      this.#dispatchDelivery(live, member, now, {
+        kind: "intro",
+        text: introText,
+        postSeqs: [briefSeq],
+        from: adder.name,
+        logLabel: "intro",
+        onCommit: () => {
+          // Brief cursor is already initialized to `briefSeq` and persisted by `#append`.
+        },
+        onFailure: () => {
+          member.intro = introText;
+          this.#safePersistState(live, "intro failure");
+        },
+      });
+    }
+
+    return added;
+  }
+
   /** Append a post to the shared board as an authenticated member or `"you"`. */
   post(actor: SwarmActor, input: SwarmPostInput): SwarmPostResult {
+    return this.#postInternal(actor, input).result;
+  }
+
+  /**
+   * Append a post and await any Coordinator `[done]` worker-stop & `onSwarmDone` sync it triggers.
+   * Used by the `swarm_post` MCP tool so Coordinator turns never finish before workers stop and
+   * Bug Review / task reporting submit against the open run.
+   */
+  async postAndWait(
+    actor: SwarmActor,
+    input: SwarmPostInput,
+  ): Promise<SwarmPostResult> {
+    const { result, live, doneSync } = this.#postInternal(actor, input);
+    if (doneSync !== undefined) {
+      await doneSync;
+      return {
+        post: result.post,
+        etag: this.#currentEtag(live),
+      };
+    }
+    return result;
+  }
+
+  #postInternal(
+    actor: SwarmActor,
+    input: SwarmPostInput,
+  ): {
+    readonly result: SwarmPostResult;
+    readonly live: SwarmLive;
+    readonly doneSync?: Promise<void> | undefined;
+  } {
     const { live, from } = this.#resolveActor(actor, input.swarmId);
     const text = trimJS(input.text);
     if (text === "") {
@@ -963,10 +1488,14 @@ export class SwarmService {
       }
     }
 
-    const post = this.#append(live, from, text, channel);
+    const { post, doneSync } = this.#appendWithSync(live, from, text, channel);
     return {
-      post: postToView(post),
-      etag: this.#currentEtag(live),
+      result: {
+        post: postToView(post),
+        etag: this.#currentEtag(live),
+      },
+      live,
+      doneSync,
     };
   }
 
@@ -999,10 +1528,14 @@ export class SwarmService {
       this.#save(live);
     }
 
-    const text = filtered
-      .map((post) => postLine(post, SWARM_LIMITS.readPostLineMax))
-      .join("\n\n");
-    return { text, last };
+    const header = `Swarm "${live.state.title}" — you are @${member.name}.`;
+    const body =
+      filtered.length === 0
+        ? "(nothing new)"
+        : filtered
+            .map((post) => postLine(post, SWARM_LIMITS.readPostLineMax))
+            .join("\n\n");
+    return { text: `${header}\n${body}`, last };
   }
 
   /** Wait until a matching post arrives, timeout elapses (default 240s, [5,280]s), or `signal` aborts. */
@@ -1126,7 +1659,7 @@ export class SwarmService {
 
   /** Format a human/agent-readable status summary of the swarm. */
   status(actor: SwarmActor, swarmId?: string): SwarmStatusResult {
-    const { live } = this.#resolveActor(actor, swarmId);
+    const { live, from } = this.#resolveActor(actor, swarmId);
     const now = this.#now();
     const probed = this.#probeSwarm(live, now);
     const asks = openAsks(live.state, live.posts, probed.rawStates);
@@ -1136,9 +1669,16 @@ export class SwarmService {
       postCounts.set(post.agent, (postCounts.get(post.agent) ?? 0) + 1);
     }
 
+    const lastSeq = live.state.nextSeq - 1;
+    const openChannels = live.state.channels
+      .filter((ch) => ch.archived !== true)
+      .map((ch) => `#${ch.name}`)
+      .join(", ");
+
     const lines: string[] = [
-      `Swarm "${live.state.title}" (${live.state.id})${live.state.done !== undefined ? ` [done: ${live.state.done.summary}]` : ""}`,
+      `Swarm "${live.state.title}" (${live.state.id}) · ${String(live.posts.length)} posts (last #${String(lastSeq)})${live.state.done !== undefined ? ` [done: ${live.state.done.summary}]` : ""}`,
       `Members: ${String(counts.members)} (${String(counts.working)} working, ${String(counts.waiting)} waiting, ${String(counts.blocked)} blocked, ${String(counts.starting)} starting, ${String(counts.stopped)} stopped; ${String(counts.done)}/${String(counts.workers)} workers done)`,
+      `Channels: ${openChannels !== "" ? openChannels : "#main"}`,
     ];
 
     for (const member of live.state.members.values()) {
@@ -1152,8 +1692,24 @@ export class SwarmService {
       const modelSuffix =
         member.model !== undefined ? ` · ${member.model}` : "";
       const doneFlag = member.done === true ? ", done" : "";
+      const youTag = member.name === from ? " (you)" : "";
+      const helperTag =
+        member.parent !== undefined && member.parent !== ""
+          ? ` helper of @${member.parent}`
+          : "";
+      const workdirTag =
+        member.workdir !== undefined && member.workdir !== ""
+          ? ` workdir=${member.workdir}`
+          : "";
+      const branchTag =
+        member.branch !== undefined && member.branch !== ""
+          ? ` branch=${member.branch}`
+          : "";
+      const planTask = live.plan?.tasks?.[member.name];
+      const taskTag =
+        planTask !== undefined && planTask !== "" ? ` task: ${planTask}` : "";
       lines.push(
-        `- @${member.name} (${member.role}, ${state}${doneFlag}) [${member.runtime}${modelSuffix}] posts=${String(postCounts.get(member.name) ?? 0)} channels=${channels}`,
+        `- @${member.name}${youTag} (${member.role}, ${state}${doneFlag})${helperTag} [${member.runtime}${modelSuffix}] posts=${String(postCounts.get(member.name) ?? 0)} channels=${channels}${workdirTag}${branchTag}${taskTag}`,
       );
     }
 
@@ -1199,6 +1755,16 @@ export class SwarmService {
       );
     }
     const sanitized = sanitizePlan(input);
+    if (
+      (live.state.title === DEFAULT_SWARM_TITLE || live.state.title === "") &&
+      sanitized.goal?.title !== undefined &&
+      sanitized.goal.title !== ""
+    ) {
+      const promoted = clipLine(sanitized.goal.title, SWARM_LIMITS.titleMax);
+      if (promoted !== "") {
+        live.state.title = promoted;
+      }
+    }
     live.plan = sanitized;
     this.#store.savePlan(live.state.id, sanitized);
     this.#save(live);
@@ -1435,7 +2001,7 @@ export class SwarmService {
     };
   }
 
-  /** Switch a single non-working member's model (refuses codex & group names). */
+  /** Switch a single non-working member's model (refuses group names). */
   async model(
     actor: SwarmActor,
     input: SwarmModelInput,
@@ -1455,13 +2021,6 @@ export class SwarmService {
     }
 
     const cleanModel = validateModelName(input.model);
-    if (target.runtime === "codex") {
-      throw new SwarmError(
-        400,
-        "unsupported",
-        "switching models is not supported for codex",
-      );
-    }
 
     const now = this.#now();
     const probe = this.#adapter.probeMember(
@@ -1494,7 +2053,7 @@ export class SwarmService {
   }
 
   /** End the swarm from the panel (`you`) or `coordinator`, leaving chats unkilled & reopenable. */
-  end(actor: SwarmActor, input?: SwarmEndInput): SwarmEndResult {
+  async end(actor: SwarmActor, input?: SwarmEndInput): Promise<SwarmEndResult> {
     const { live, from } = this.#resolveActor(actor, input?.swarmId);
     if (from !== "you" && from !== "coordinator") {
       throw new SwarmError(
@@ -1510,6 +2069,14 @@ export class SwarmService {
         ? slice16(rawSummary, SWARM_LIMITS.doneSummaryMax)
         : "Ended from the swarm panel.";
 
+    for (const member of live.state.members.values()) {
+      this.#cancelWaitersForMember(live, member.name);
+    }
+
+    if (live.state.taskId !== undefined && live.state.taskId !== "") {
+      await this.#stopTaskWorkers(live, { notify: false });
+    }
+
     const post = this.#append(
       live,
       from,
@@ -1523,7 +2090,17 @@ export class SwarmService {
           summary,
         };
       },
+      { skipDoneCallback: true },
     );
+
+    if (live.state.taskId !== undefined && live.state.taskId !== "") {
+      await this.#invokeOnSwarmDone({
+        taskId: live.state.taskId,
+        swarmId: live.state.id,
+        summary,
+        source: from === "you" ? "panel" : "coordinator",
+      });
+    }
 
     return {
       done: {
@@ -1603,14 +2180,15 @@ export class SwarmService {
   }
 
   /**
-   * Retire any active swarm whose coordinator chat was manually archived (Postmortem #483).
-   * Kills all live workers so future posts cannot revive them, marks swarm done,
-   * stops worker turns, and best-effort archives each worker conversation.
+   * Retire every active Swarm owned by `taskId` (when the task is cancelled, archived, or deleted).
+   * Cancels all pending waiters, marks all live workers killed so future posts can never revive
+   * them, marks the Swarm retired & done, stops worker chats, and archives each worker chat.
    */
-  async retireByCoordinatorConversation(
-    coordinatorConversationId: string,
+  async retireByTask(
+    taskId: string,
+    reason = "The task was archived or cancelled.",
   ): Promise<string[]> {
-    if (coordinatorConversationId === "") {
+    if (taskId === "") {
       return [];
     }
     const matching: SwarmLive[] = [];
@@ -1618,8 +2196,7 @@ export class SwarmService {
       if (live.state.retired === true) {
         continue;
       }
-      const coord = live.state.members.get("coordinator");
-      if (coord?.conversationId === coordinatorConversationId) {
+      if (live.state.taskId === taskId) {
         matching.push(live);
       }
     }
@@ -1629,6 +2206,10 @@ export class SwarmService {
 
     const archivedWorkerIds: string[] = [];
     const nowIso = new Date(this.#now()).toISOString();
+    const summary =
+      trimJS(reason) !== ""
+        ? slice16(trimJS(reason), SWARM_LIMITS.doneSummaryMax)
+        : "The task was archived or cancelled.";
 
     for (const live of matching) {
       const workers: SwarmMemberRecord[] = [];
@@ -1643,7 +2224,7 @@ export class SwarmService {
       live.state.done ??= {
         seq: Math.max(0, live.state.nextSeq - 1),
         at: nowIso,
-        summary: "The coordinator's chat was archived.",
+        summary,
       };
       this.#save(live);
 
@@ -1674,7 +2255,7 @@ export class SwarmService {
     return archivedWorkerIds;
   }
 
-  #buildNewSwarm(
+  #rebuildTaskSwarm(
     conversationId: string,
     requestedTitle: string | undefined,
   ): { readonly live: SwarmLive; readonly member: SwarmMemberRecord } {
@@ -1682,7 +2263,7 @@ export class SwarmService {
       throw new SwarmError(
         403,
         "swarm_not_allowed",
-        "Swarm mode is only available in a single-agent project or free chat.",
+        "Swarm mode is only available on an active Swarm task or its workers.",
       );
     }
     const inspected = this.#adapter.inspectConversation(conversationId);
@@ -1691,6 +2272,17 @@ export class SwarmService {
         404,
         "no_chat",
         `conversation "${conversationId}" not found`,
+      );
+    }
+    const taskId =
+      inspected.taskId !== undefined && inspected.taskId !== null
+        ? trimJS(inspected.taskId)
+        : "";
+    if (taskId === "") {
+      throw new SwarmError(
+        400,
+        "swarm_task_required",
+        "Swarm mode requires an active Swarm task.",
       );
     }
     const nowIso = new Date(this.#now()).toISOString();
@@ -1718,6 +2310,8 @@ export class SwarmService {
     const state: SwarmStateRecord = {
       id: newSwarmId(),
       title,
+      taskId,
+      coordinatorSkillInjected: true,
       createdAt: nowIso,
       updatedAt: nowIso,
       projectId: inspected.projectId,
@@ -1729,7 +2323,7 @@ export class SwarmService {
       nextSeq: 1,
     };
     return {
-      live: this.#createLive(state, [], null),
+      live: this.#createLive(state, [], null, false),
       member: coordinator,
     };
   }
@@ -1738,12 +2332,15 @@ export class SwarmService {
     state: SwarmStateRecord,
     posts: SwarmPostRecord[],
     plan: SwarmPlanView | null,
+    persisted = true,
   ): SwarmLive {
     return {
       state,
       posts,
       plan,
+      persisted,
       revision: 0,
+      stopEpoch: 0,
       startedAt: new Map(),
       stoppedAt: new Map(),
       working: new Map(),
@@ -1755,6 +2352,63 @@ export class SwarmService {
       reservingMembers: new Set(),
       reservingGroups: new Set(),
     };
+  }
+
+  #findLiveByTask(taskId: string): SwarmLive | undefined {
+    if (taskId === "") {
+      return undefined;
+    }
+    let best: SwarmLive | undefined = undefined;
+    for (const live of this.#swarms.values()) {
+      if (live.state.retired === true || live.state.taskId !== taskId) {
+        continue;
+      }
+      if (best === undefined || live.state.createdAt >= best.state.createdAt) {
+        best = live;
+      }
+    }
+    return best;
+  }
+
+  #infoOf(live: SwarmLive, now: number): SwarmInfoView {
+    const probed = this.#probeSwarm(live, now);
+    const asks = openAsks(live.state, live.posts, probed.rawStates);
+    const counts = computeCounts(live.state, probed.states);
+    const doneView: SwarmDoneView | null =
+      live.state.done === undefined
+        ? null
+        : {
+            seq: live.state.done.seq,
+            at: parseIsoMs(live.state.done.at),
+            summary: live.state.done.summary,
+          };
+    return {
+      id: live.state.id,
+      title: live.state.title,
+      taskId: live.state.taskId ?? null,
+      coordinatorConversationId:
+        live.state.members.get("coordinator")?.conversationId ?? "",
+      createdAt: parseIsoMs(live.state.createdAt),
+      updatedAt: parseIsoMs(live.state.updatedAt),
+      done: doneView,
+      counts,
+      stalls: live.state.monitor.alerts,
+      asks,
+    };
+  }
+
+  async #invokeOnSwarmDone(event: SwarmDoneEvent): Promise<void> {
+    const handler = this.#onSwarmDone;
+    if (handler === undefined) {
+      return;
+    }
+    try {
+      await handler(event);
+    } catch (error: unknown) {
+      this.#warn(
+        `swarm ${event.swarmId}: onSwarmDone failed for task ${event.taskId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 
   #findLiveByConversation(
@@ -1807,7 +2461,7 @@ export class SwarmService {
       throw new SwarmError(
         403,
         "swarm_not_allowed",
-        "Swarm mode is only available in a single-agent project or free chat.",
+        "Swarm mode is only available on an active Swarm task or its workers.",
       );
     }
     const hit = this.#findLiveByConversation(conversationId);
@@ -1892,9 +2546,16 @@ export class SwarmService {
     return caller;
   }
 
-  #isInactiveForAdd(live: SwarmLive, adder: SwarmMemberRecord): boolean {
+  #isInactiveForAdd(
+    live: SwarmLive,
+    adder: SwarmMemberRecord,
+    startStopEpoch: number,
+  ): boolean {
     return (
-      this.#disposed || live.state.retired === true || adder.killed === true
+      this.#disposed ||
+      live.state.retired === true ||
+      adder.killed === true ||
+      live.stopEpoch !== startStopEpoch
     );
   }
 
@@ -1909,6 +2570,7 @@ export class SwarmService {
         rawCwd,
         machineId: live.state.machineId,
         conversationId: adder.conversationId,
+        taskId: live.state.taskId ?? null,
         projectId: live.state.projectId,
         swarmCwd: live.state.cwd,
         anchorCwd,
@@ -1922,10 +2584,19 @@ export class SwarmService {
     if (adder.cwd !== undefined && adder.cwd !== "") {
       allowedRoots.push(adder.cwd);
     }
+    const trustedTaskWorkspaceRoots =
+      live.state.taskId !== undefined &&
+      live.state.cwd !== null &&
+      live.state.cwd !== ""
+        ? [live.state.cwd]
+        : undefined;
     return validateLocalCwd({
       rawCwd,
       dataDir: this.#dataDir,
       allowedRoots,
+      ...(trustedTaskWorkspaceRoots !== undefined
+        ? { trustedTaskWorkspaceRoots }
+        : {}),
       anchorCwd,
     });
   }
@@ -2091,6 +2762,7 @@ export class SwarmService {
     live.revision += 1;
     live.state.updatedAt = new Date(this.#now()).toISOString();
     this.#store.saveState(live.state);
+    live.persisted = true;
   }
 
   #safePersistState(live: SwarmLive, context: string): void {
@@ -2112,6 +2784,7 @@ export class SwarmService {
     }
     const event: SwarmChangedEvent = {
       swarmId: live.state.id,
+      taskId: live.state.taskId ?? null,
       conversationIds,
     };
     const listeners = [...this.#listeners];
@@ -2138,7 +2811,31 @@ export class SwarmService {
     channel?: string,
     kind?: SwarmPostKind,
     beforeSave?: (post: SwarmPostRecord) => void,
+    options?: { readonly skipDoneCallback?: boolean | undefined },
   ): SwarmPostRecord {
+    return this.#appendWithSync(
+      live,
+      from,
+      rawText,
+      channel,
+      kind,
+      beforeSave,
+      options,
+    ).post;
+  }
+
+  #appendWithSync(
+    live: SwarmLive,
+    from: string,
+    rawText: string,
+    channel?: string,
+    kind?: SwarmPostKind,
+    beforeSave?: (post: SwarmPostRecord) => void,
+    options?: { readonly skipDoneCallback?: boolean | undefined },
+  ): {
+    readonly post: SwarmPostRecord;
+    readonly doneSync?: Promise<void> | undefined;
+  } {
     // 1. Truncate to 16,000 UTF-16 code units BEFORE mention / [done] parsing.
     const body = truncate16(rawText, SWARM_LIMITS.postTextMax);
     const { to, all } = resolveRecipients(live.state, from, body);
@@ -2173,7 +2870,7 @@ export class SwarmService {
       live.posts.splice(0, live.posts.length - SWARM_LIMITS.postsMax);
     }
 
-    // 2. Self-cursor advance & worker [done] (preserves Alma §4.3 self-post cursor behavior).
+    // 2. Self-cursor advance & worker [done].
     const author = live.state.members.get(from);
     if (author !== undefined) {
       author.lastReadSeq = Math.max(author.lastReadSeq, post.seq);
@@ -2183,16 +2880,21 @@ export class SwarmService {
     }
 
     // 3. Coordinator `[done]` without leading `@mention` finishes the swarm.
+    let coordinatorDoneSummary: string | undefined = undefined;
     if (
       from === "coordinator" &&
       isSwarmDone(body) &&
       live.state.done === undefined
     ) {
+      const summary = doneSummary(body);
       live.state.done = {
         seq: post.seq,
         at: post.time,
-        summary: doneSummary(body),
+        summary,
       };
+      if (options?.skipDoneCallback !== true) {
+        coordinatorDoneSummary = summary;
+      }
     }
 
     // 4. Addressing a finished member (by non-monitor) reopens that member.
@@ -2206,6 +2908,7 @@ export class SwarmService {
     }
 
     // 5. Directed post by `you` or non-done directed post by `coordinator` reopens a done (non-retired) swarm.
+    let reopenedSwarm = false;
     if (
       live.state.retired !== true &&
       live.state.done !== undefined &&
@@ -2214,6 +2917,7 @@ export class SwarmService {
       (from === "you" || (from === "coordinator" && !isSwarmDone(body)))
     ) {
       live.state.done = undefined;
+      reopenedSwarm = true;
     }
 
     // 6. Any non-monitor post resets stall alerts & quietSince (preserving lastAlertAt).
@@ -2227,16 +2931,66 @@ export class SwarmService {
 
     beforeSave?.(post);
     this.#save(live);
+    if (
+      reopenedSwarm &&
+      live.state.taskId !== undefined &&
+      live.state.taskId !== ""
+    ) {
+      try {
+        this.#adapter.onSwarmReopened?.(live.state.taskId);
+      } catch (error: unknown) {
+        this.#warn(
+          `swarm ${live.state.id}: onSwarmReopened failed for task ${live.state.taskId}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
     this.#kick(this.#kickDebounceMs);
     this.#notifyWaiters(live, post);
-    return post;
+
+    let doneSync: Promise<void> | undefined = undefined;
+    if (coordinatorDoneSummary !== undefined) {
+      for (const member of live.state.members.values()) {
+        this.#cancelWaitersForMember(live, member.name);
+      }
+      if (live.state.taskId !== undefined && live.state.taskId !== "") {
+        doneSync = this.#completeCoordinatorSwarm(
+          live,
+          live.state.taskId,
+          coordinatorDoneSummary,
+        );
+      }
+    }
+    return { post, doneSync };
+  }
+
+  async #completeCoordinatorSwarm(
+    live: SwarmLive,
+    taskId: string,
+    summary: string,
+  ): Promise<void> {
+    try {
+      await this.#stopTaskWorkers(live);
+    } catch (error: unknown) {
+      this.#warn(
+        `swarm ${live.state.id}: failed to stop workers before done sync for task ${taskId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (live.state.done === undefined || live.state.retired === true) {
+      return;
+    }
+    await this.#invokeOnSwarmDone({
+      taskId,
+      swarmId: live.state.id,
+      summary,
+      source: "coordinator",
+    });
   }
 
   #kick(delayMs: number): void {
     if (this.#disposed || !this.#useTimers) {
       return;
     }
-    // Leading debounce: ignore if a kick timer is already armed (Alma §1).
+    // Leading debounce: ignore if a kick timer is already armed.
     if (this.#kickTimer !== undefined) {
       return;
     }
@@ -2516,31 +3270,68 @@ export class SwarmService {
     }
 
     // 7. Stall monitor evaluation (uses remapped states so usage_limit/disconnected count as stopped).
+    // For Task Swarms (ADR-0014), gate stall monitoring on having at least one live worker AND
+    // the owning task being `in_progress`, so 0-worker / `backlog` / `later` / `in_review` Swarm
+    // tasks never fire bogus 3-minute stall alerts.
     const prevMonitor = live.state.monitor;
-    const tick = stallTick({
-      done: live.state.done !== undefined,
-      states: probed.states,
-      pending: pendingCounts,
-      monitor: prevMonitor,
-      now,
-      silenceMs: this.#stallSilenceMs,
-      repeatMs: this.#stallRepeatMs,
-      maxAlerts: this.#stallMax,
-    });
-    if (
-      tick.monitor.alerts !== prevMonitor.alerts ||
-      tick.monitor.lastAlertAt !== prevMonitor.lastAlertAt ||
-      tick.monitor.quietSince !== prevMonitor.quietSince
-    ) {
-      live.state.monitor = tick.monitor;
-      dirty = true;
+    let suppressStall = false;
+    if (live.state.taskId !== undefined && live.state.taskId !== "") {
+      let liveWorkers = 0;
+      for (const member of live.state.members.values()) {
+        if (member.role === "worker" && member.killed !== true) {
+          liveWorkers += 1;
+        }
+      }
+      const owningStatus = this.#adapter.taskStatus?.(live.state.taskId);
+      if (
+        liveWorkers === 0 ||
+        (this.#adapter.taskStatus !== undefined &&
+          owningStatus !== "in_progress")
+      ) {
+        suppressStall = true;
+      }
+    }
+
+    let shouldAlertStall = false;
+    if (suppressStall) {
+      if (prevMonitor.quietSince !== undefined || prevMonitor.alerts !== 0) {
+        const keepLastAlert =
+          prevMonitor.lastAlertAt === undefined
+            ? {}
+            : { lastAlertAt: prevMonitor.lastAlertAt };
+        live.state.monitor = {
+          alerts: 0,
+          ...keepLastAlert,
+        };
+        dirty = true;
+      }
+    } else {
+      const tick = stallTick({
+        done: live.state.done !== undefined,
+        states: probed.states,
+        pending: pendingCounts,
+        monitor: prevMonitor,
+        now,
+        silenceMs: this.#stallSilenceMs,
+        repeatMs: this.#stallRepeatMs,
+        maxAlerts: this.#stallMax,
+      });
+      if (
+        tick.monitor.alerts !== prevMonitor.alerts ||
+        tick.monitor.lastAlertAt !== prevMonitor.lastAlertAt ||
+        tick.monitor.quietSince !== prevMonitor.quietSince
+      ) {
+        live.state.monitor = tick.monitor;
+        dirty = true;
+      }
+      shouldAlertStall = tick.alert;
     }
 
     if (dirty) {
       this.#save(live);
     }
 
-    if (tick.alert) {
+    if (shouldAlertStall) {
       const coord = live.state.members.get("coordinator");
       if (
         coord !== undefined &&
@@ -2752,6 +3543,7 @@ export class SwarmService {
       live.state.members.get(member.parent ?? "coordinator") ??
       live.state.members.get("coordinator");
 
+    const startStopEpoch = live.stopEpoch;
     try {
       // Omit `requestedRuntime` so custom agents are preserved via `parentAgentId: member.agentId`.
       const created = await this.#adapter.createMemberChat({
@@ -2764,8 +3556,17 @@ export class SwarmService {
         ...(member.workdir !== undefined ? { workdir: member.workdir } : {}),
       });
 
-      if (member.killed === true || live.state.retired === true) {
+      if (
+        member.killed === true ||
+        live.state.retired === true ||
+        live.stopEpoch !== startStopEpoch
+      ) {
         await this.#adapter.stopMemberChat(created.conversationId);
+        try {
+          this.#adapter.archiveMemberChat(created.conversationId);
+        } catch {
+          // Best-effort archive of aborted revival chat.
+        }
         return;
       }
 

@@ -26,45 +26,25 @@ export function useChatSections(
   query: () => string,
   byTask: () => boolean,
 ): ChatSections {
-  const {
-    host,
-    live,
-    topLevelLive,
-    attention,
-    recentAt,
-    swarmChildren,
-    matchesSwarm,
-  } = catalog;
+  const { host, live, attention, recentAt } = catalog;
   /** What the search leaves of them: a few rows by name, not the list's places. */
   const matches = (): ConversationSummary[] => {
     const wanted = query().trim().toLowerCase();
     return arrangeGroups(
-      live().filter(
-        (group) =>
-          group.name.toLowerCase().includes(wanted) ||
-          matchesSwarm(group.id, wanted),
-      ),
+      live().filter((group) => group.name.toLowerCase().includes(wanted)),
       groupsSortMode(),
       groupsOrder(),
       recentAt,
     );
   };
-  /** The phone retains its working section. Nested swarm members stay under their coordinator. */
+  /** The phone retains its working section. */
   const placed = computed(() =>
-    sectionGroups(topLevelLive(), groupsSortMode(), groupsOrder(), attention()),
+    sectionGroups(live(), groupsSortMode(), groupsOrder(), attention()),
   );
   const working = (): ConversationSummary[] => placed().working;
   const shownWorking = computed(() =>
     sectionFolded("working")
-      ? working().filter(
-          (group) =>
-            shownWhenFolded(group, props.selected) ||
-            swarmChildren(group.id).some(
-              (child) =>
-                child.conversation.id === props.selected ||
-                child.conversation.unread > 0,
-            ),
-        )
+      ? working().filter((group) => shownWhenFolded(group, props.selected))
       : working(),
   );
   /** The live groups that are not at work, under no heading. */

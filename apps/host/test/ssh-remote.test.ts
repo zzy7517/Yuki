@@ -20,6 +20,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -630,6 +631,7 @@ esac
         display: "~/srv",
         exists: true,
         directory: true,
+        realPath: realpathSync(join(lab.home, "srv")),
       });
       await expect(
         world.call("places", "resolve", {

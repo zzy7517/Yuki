@@ -66,7 +66,7 @@ export interface LoadedSwarm {
   readonly plan: SwarmPlanView | null;
 }
 
-/** Whether `id` matches Alma's `"sw_" + 10 lowercase hex chars` format. */
+/** Whether `id` matches the `"sw_" + 10 lowercase hex chars` Swarm ID format. */
 export function isValidSwarmId(id: string): boolean {
   return SWARM_ID_RE.test(id);
 }
@@ -107,12 +107,175 @@ export function isPathWithin(
   );
 }
 
-function tryRealpathSync(target: string): string | undefined {
-  try {
-    return realpathSync(target);
-  } catch {
-    return undefined;
+export interface ValidateContainedCwdInput {
+  readonly candidate: string;
+  readonly flavor: PathFlavor;
+  readonly dataDir: string;
+  readonly allowedRoots: readonly string[];
+  readonly trustedRoots?: readonly string[] | undefined;
+  readonly resolveRealDirectory: (path: string) => Promise<string | null>;
+}
+
+function resolveLocalRealDirectorySync(target: string): string | null {
+  if (target.includes("\0")) {
+    return null;
   }
+  const trimmed = target.trim();
+  if (trimmed === "") {
+    return null;
+  }
+  const resolved = path.resolve(trimmed);
+  try {
+    const canonical = realpathSync(resolved);
+    return statSync(canonical).isDirectory() ? canonical : null;
+  } catch {
+    return null;
+  }
+}
+
+function checkContainedCwd(input: {
+  readonly realCandidate: string | null;
+  readonly flavor: PathFlavor;
+  readonly dataDir: string;
+  readonly realDataDir: string | null;
+  readonly realAllowedRoots: readonly string[];
+  readonly realTrustedRoots: readonly string[];
+}): string {
+  if (
+    input.realCandidate === null ||
+    input.realCandidate === "" ||
+    input.realCandidate.includes("\0")
+  ) {
+    throw new SwarmError(
+      403,
+      "bad_cwd",
+      "working directory must be an existing directory",
+    );
+  }
+
+  const { realCandidate, flavor } = input;
+  // Explicit task worktree / LayerFS directories live under `<dataDir>/worktrees` or
+  // `<dataDir>/layerfs-tasks`. Allow ONLY paths physically contained inside THIS task's own
+  // trusted workspace root(s), while keeping every other path inside `dataDir` blocked.
+  const inTrusted = input.realTrustedRoots.some((root) =>
+    isPathWithin(realCandidate, root, flavor),
+  );
+
+  const cleanDataDir = input.dataDir.trim();
+  const realDataDir = input.realDataDir ?? cleanDataDir;
+  if (
+    !inTrusted &&
+    ((realDataDir !== "" && isPathWithin(realCandidate, realDataDir, flavor)) ||
+      (cleanDataDir !== "" &&
+        isPathWithin(realCandidate, cleanDataDir, flavor)))
+  ) {
+    throw new SwarmError(
+      403,
+      "bad_cwd",
+      "working directory cannot be inside the host data directory",
+    );
+  }
+
+  if (
+    !inTrusted &&
+    !input.realAllowedRoots.some((root) =>
+      isPathWithin(realCandidate, root, flavor),
+    )
+  ) {
+    throw new SwarmError(
+      403,
+      "bad_cwd",
+      "working directory must stay inside the swarm's allowed project directories",
+    );
+  }
+  return realCandidate;
+}
+
+/**
+ * Validate and canonicalize a candidate working directory against allowed project
+ * directories and host data-directory exclusion using physical directory resolution.
+ */
+export async function validateContainedCwd(
+  input: ValidateContainedCwdInput,
+): Promise<string> {
+  if (input.candidate.includes("\0")) {
+    throw new SwarmError(
+      403,
+      "bad_cwd",
+      "working directory contains invalid characters",
+    );
+  }
+  const candidate = input.candidate.trim();
+  if (candidate === "") {
+    throw new SwarmError(403, "bad_cwd", "working directory cannot be empty");
+  }
+
+  const resolveOne = async (clean: string): Promise<string | null> => {
+    try {
+      const resolved = await input.resolveRealDirectory(clean);
+      return resolved !== null && resolved !== "" && !resolved.includes("\0")
+        ? resolved
+        : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const cache = new Map<string, Promise<string | null>>();
+  const resolveDir = async (raw: string): Promise<string | null> => {
+    const clean = raw.trim();
+    if (clean === "" || clean.includes("\0")) {
+      return null;
+    }
+    let pending = cache.get(clean);
+    if (pending === undefined) {
+      pending = resolveOne(clean);
+      cache.set(clean, pending);
+    }
+    const resolved = await pending;
+    return resolved;
+  };
+
+  const realCandidate = await resolveDir(candidate);
+  if (realCandidate === null) {
+    throw new SwarmError(
+      403,
+      "bad_cwd",
+      "working directory must be an existing directory",
+    );
+  }
+
+  const [realDataDir, rawTrusted, rawAllowed] = await Promise.all([
+    resolveDir(input.dataDir),
+    Promise.all(
+      (input.trustedRoots ?? []).map(async (root) => {
+        const resolved = await resolveDir(root);
+        return resolved;
+      }),
+    ),
+    Promise.all(
+      input.allowedRoots.map(async (root) => {
+        const resolved = await resolveDir(root);
+        return resolved;
+      }),
+    ),
+  ]);
+
+  const realTrustedRoots = rawTrusted.filter(
+    (root): root is string => root !== null,
+  );
+  const realAllowedRoots = rawAllowed.filter(
+    (root): root is string => root !== null,
+  );
+
+  return checkContainedCwd({
+    realCandidate,
+    flavor: input.flavor,
+    dataDir: input.dataDir,
+    realDataDir,
+    realAllowedRoots,
+    realTrustedRoots,
+  });
 }
 
 /** Validate and canonicalize an explicit `cwd` on the primary (local) machine. */
@@ -120,6 +283,7 @@ export function validateLocalCwd(input: {
   readonly rawCwd: string;
   readonly dataDir: string;
   readonly allowedRoots: readonly string[];
+  readonly trustedTaskWorkspaceRoots?: readonly string[] | undefined;
   readonly anchorCwd: string | null;
 }): string {
   if (input.rawCwd.includes("\0")) {
@@ -155,66 +319,28 @@ export function validateLocalCwd(input: {
     );
   }
 
-  const canonical = tryRealpathSync(resolved);
-  if (canonical === undefined) {
-    throw new SwarmError(
-      403,
-      "bad_cwd",
-      "working directory must be an existing directory",
-    );
-  }
-  let isDir = false;
-  try {
-    isDir = statSync(canonical).isDirectory();
-  } catch {
-    isDir = false;
-  }
-  if (!isDir) {
-    throw new SwarmError(
-      403,
-      "bad_cwd",
-      "working directory must be an existing directory",
-    );
-  }
-
   const flavor: PathFlavor = path.sep === "\\" ? "win32" : "posix";
   const resolvedDataDir = path.resolve(input.dataDir);
-  const canonicalDataDir = tryRealpathSync(resolvedDataDir) ?? resolvedDataDir;
-  if (
-    isPathWithin(canonical, canonicalDataDir, flavor) ||
-    isPathWithin(canonical, resolvedDataDir, flavor)
-  ) {
-    throw new SwarmError(
-      403,
-      "bad_cwd",
-      "working directory cannot be inside the host data directory",
-    );
-  }
+  const realCandidate = resolveLocalRealDirectorySync(resolved);
+  const realDataDir = resolveLocalRealDirectorySync(resolvedDataDir);
+  const realTrustedRoots = (input.trustedTaskWorkspaceRoots ?? [])
+    .map((root) => resolveLocalRealDirectorySync(root))
+    .filter((root): root is string => root !== null);
+  const realAllowedRoots = input.allowedRoots
+    .map((root) => resolveLocalRealDirectorySync(root))
+    .filter((root): root is string => root !== null);
 
-  let allowed = false;
-  for (const rawRoot of input.allowedRoots) {
-    const cleanRoot = rawRoot.trim();
-    if (cleanRoot === "" || cleanRoot.includes("\0")) {
-      continue;
-    }
-    const resolvedRoot = path.resolve(cleanRoot);
-    const canonicalRoot = tryRealpathSync(resolvedRoot) ?? resolvedRoot;
-    if (isPathWithin(canonical, canonicalRoot, flavor)) {
-      allowed = true;
-      break;
-    }
-  }
-  if (!allowed) {
-    throw new SwarmError(
-      403,
-      "bad_cwd",
-      "working directory must stay inside the swarm's allowed project directories",
-    );
-  }
-  return canonical;
+  return checkContainedCwd({
+    realCandidate,
+    flavor,
+    dataDir: resolvedDataDir,
+    realDataDir,
+    realAllowedRoots,
+    realTrustedRoots,
+  });
 }
 
-/** Generate a Swarm ID matching Alma's `"sw_" + 10 lowercase hex chars`. */
+/** Generate a Swarm ID in the `"sw_" + 10 lowercase hex chars` format. */
 export function newSwarmId(): string {
   return `sw_${randomBytes(5).toString("hex")}`;
 }
@@ -382,6 +508,11 @@ function decodeState(raw: unknown): SwarmStateRecord | undefined {
     typeof raw.title === "string" && raw.title !== ""
       ? raw.title
       : DEFAULT_SWARM_TITLE;
+  const taskId = optionalString(raw.taskId);
+  const coordinatorSkillInjected =
+    typeof raw.coordinatorSkillInjected === "boolean"
+      ? raw.coordinatorSkillInjected
+      : undefined;
   const createdAt =
     typeof raw.createdAt === "string"
       ? raw.createdAt
@@ -400,6 +531,10 @@ function decodeState(raw: unknown): SwarmStateRecord | undefined {
   return {
     id,
     title,
+    ...(taskId !== undefined ? { taskId } : {}),
+    ...(coordinatorSkillInjected !== undefined
+      ? { coordinatorSkillInjected }
+      : {}),
     createdAt,
     updatedAt,
     projectId,
@@ -553,6 +688,10 @@ function serializeState(state: SwarmStateRecord): Record<string, unknown> {
   return {
     id: state.id,
     title: state.title,
+    ...(state.taskId !== undefined ? { taskId: state.taskId } : {}),
+    ...(state.coordinatorSkillInjected !== undefined
+      ? { coordinatorSkillInjected: state.coordinatorSkillInjected }
+      : {}),
     createdAt: state.createdAt,
     updatedAt: state.updatedAt,
     projectId: state.projectId,

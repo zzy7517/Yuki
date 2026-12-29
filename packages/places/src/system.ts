@@ -6,7 +6,7 @@ import { classifyRemoteGitOutput } from "@yuki/reposcan/remote-git";
 import type { PlaceFailure } from "@yuki/client-contracts";
 import nodeFsModule, { type Dirent } from "node:fs";
 import { isRecord } from "@yuki/json";
-import { mkdir, readdir, rmdir, stat } from "node:fs/promises";
+import { mkdir, readdir, realpath, rmdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { execa } from "execa";
 
@@ -22,6 +22,8 @@ export interface PlaceFs {
   list: (path: string) => Promise<FsEntry[]>;
   /** What is at `path`, following links; undefined when nothing is. */
   stat: (path: string) => Promise<{ directory: boolean } | undefined>;
+  /** Physical path with symlinks resolved, when available on this filesystem adapter. */
+  realpath?: ((path: string) => Promise<string>) | undefined;
   /** Make one directory, its parent already there. */
   mkdir: (path: string) => Promise<void>;
   /** Remove a reserved clone destination only if it is empty. */
@@ -128,6 +130,10 @@ export const nodeFs: PlaceFs = {
       throw failure;
     });
     return info === null ? undefined : { directory: info.isDirectory() };
+  },
+  async realpath(path) {
+    const physical = await realpath(path);
+    return physical;
   },
   async mkdir(path) {
     try {

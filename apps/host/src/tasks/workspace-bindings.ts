@@ -1,13 +1,13 @@
 import type { Checkout } from "./workspace-git";
 import type { WorkspaceReply } from "@yuki/reposcan/workspace-file";
 import { Refusal } from "@yuki/host-core/wire";
-import type { Settings } from "../settings";
 import type { MachineOf } from "../machine-work";
 import { executorOf } from "@yuki/client-contracts";
 import { layerTaskDirectory } from "./layerfs";
 import { describeConversation } from "../conversations/scope";
 import { projectDefaultBranch } from "../git-remotes";
 import { branchPrefix } from "./branch-name";
+import { matchSwarmDirectoryId } from "./swarm-workspace-match";
 
 /** A task as this module reads it: where it works, nothing else of it. */
 interface TaskWithWorkspaces {
@@ -102,7 +102,10 @@ export function checked(
 
 export interface TaskWorkspaceDeps {
   dataDir?: string;
-  settings?: Pick<Settings, "get" | "set">;
+  settings?: {
+    get(key: string): unknown;
+    set(key: string, value: unknown): void;
+  };
   chat?: (id: string) => Chat | undefined;
   machineForAgent?: (id: string) => string | undefined;
   task: (id: string) => TaskWithWorkspaces | undefined;
@@ -111,6 +114,15 @@ export interface TaskWorkspaceDeps {
     readOnly: boolean;
   };
   projects: () => ProjectOnMachine[];
+  /** Optional Swarm worker working-copy override (`share`/`branch`/task worktree). */
+  swarmLocation?:
+    | ((conversationId: string) =>
+        | {
+            readonly cwd: string;
+            readonly taskId?: string | undefined;
+          }
+        | undefined)
+    | undefined;
   /** The machine a workspace is on, as every rule asks of it. */
   machineOf: MachineOf;
   /** This host's own machine: whose files are read from the disk as they are. */
@@ -182,14 +194,14 @@ export class WorkspaceBindings {
       typeof owner === "string"
         ? this.#deps.resolveWorkspaceTaskId?.(owner)
         : undefined;
-    const select = (): {
+    const select = async (): Promise<{
       project: ProjectOnMachine;
       directory: WorkspaceDirectory;
       path: string;
       agents: string[];
       base: string | null;
       explicitBase: boolean;
-    } => {
+    }> => {
       let base: string | null = null;
       let explicitBase = false;
       if (typeof owner === "string") {
@@ -299,7 +311,27 @@ export class WorkspaceBindings {
       ) {
         throw unavailableWorkspace();
       }
-      const id = directoryId ?? chat.directoryIds[0];
+      const swarmLoc = this.#deps.swarmLocation?.(owner.conversationId);
+      const hasSwarmCwd = swarmLoc !== undefined && swarmLoc.cwd !== "";
+      let matchedSwarmDirId: string | undefined = undefined;
+      if (bound !== undefined && hasSwarmCwd) {
+        const chatDirs = chat.directoryIds
+          .map((dirId) => directoryOf(bound, dirId))
+          .filter((dir): dir is WorkspaceDirectory => dir !== undefined);
+        const ownerTask =
+          swarmLoc.taskId !== undefined && swarmLoc.taskId !== ""
+            ? this.#deps.task(swarmLoc.taskId)
+            : undefined;
+        matchedSwarmDirId = await matchSwarmDirectoryId({
+          swarmCwd: swarmLoc.cwd,
+          directories: chatDirs,
+          taskWorkspaces: ownerTask?.workspaces ?? [],
+          primaryId: this.#deps.primaryId,
+          machineOf: this.#deps.machineOf,
+        });
+      }
+      const swarmTargetDirId = matchedSwarmDirId ?? chat.directoryIds[0];
+      const id = directoryId ?? swarmTargetDirId;
       const found = id === undefined ? undefined : directoryOf(bound, id);
       if (
         bound === undefined ||
@@ -308,16 +340,18 @@ export class WorkspaceBindings {
       ) {
         throw unavailableWorkspace();
       }
+      const useSwarmCwd = hasSwarmCwd && found.id === swarmTargetDirId;
       return {
         project: bound,
         directory: found,
         agents: chat.members,
-        path: found.path,
+        path: useSwarmCwd ? swarmLoc.cwd : found.path,
         base,
         explicitBase,
       };
     };
-    const { project, directory, agents, path, base, explicitBase } = select();
+    const { project, directory, agents, path, base, explicitBase } =
+      await select();
     if (
       project.kind === "agent_home" &&
       (agents.length !== 1 || agents[0] !== project.ownerAgentId)

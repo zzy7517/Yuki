@@ -60,6 +60,13 @@ function stripSummaryText(snapshot: SwarmSnapshotView, phone: boolean): string {
   if (snapshot.swarm.done !== null) {
     return uiText("swarmStateDone");
   }
+  if (swarmLiveWorkers(snapshot.members).length === 0) {
+    if (snapshot.swarm.counts.working > 0) {
+      const activity = !phone ? primaryActivityText(snapshot) : "";
+      return activity || uiText("swarmStateWorking");
+    }
+    return uiText("swarmReadyNoWorkers");
+  }
   const parts: string[] = [];
   if (snapshot.swarm.counts.working > 0) {
     parts.push(

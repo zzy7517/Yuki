@@ -112,13 +112,19 @@ import { PhoneNavigation } from "../navigation/phone-tabs";
 import { DesktopSidebar } from "../navigation/sidebar";
 import { TabletRail } from "../navigation/tablet-rail";
 import { markTaskRead } from "../services/inbox-trail";
-import { Attention } from "../services/attention";
+import { Attention, swarmAttentionItems } from "../services/attention";
 import {
   hasLeaderInbox,
   hasNeeds,
   LeaderInbox,
   needsYou,
 } from "../services/needs-you";
+import {
+  findSwarmForTask,
+  findTaskSwarmMemberByConversation,
+  swarmPanelFocus,
+  swarmWorkerConversationIds,
+} from "../services/swarms";
 import { Conversation } from "../pages/chat/conversation";
 import { GlobalLeaderHome } from "../pages/chat/global-leader-home";
 import { ConversationEmpty } from "../pages/chat/conversation-empty";
@@ -397,7 +403,7 @@ export function Workspace(props: {
     openChatTask(id, true);
   }
   const taskLinks = createTaskLinks(host, openChatTask);
-  /** Opens a conversation by id, routing task-workspace temp sessions into their task's center tabs. */
+  /** Opens a conversation by id, routing task-workspace temp sessions and Swarm members into their task's center tabs. */
   function openConversationTarget(id: string, write = false): void {
     const target = host.conversation(id);
     if (target?.workspaceTask) {
@@ -408,6 +414,31 @@ export function Workspace(props: {
         openChatTask(wt.taskId);
       }
       return;
+    }
+    if (features.swarms()) {
+      const swarmMatch = findTaskSwarmMemberByConversation(
+        host.list("swarms"),
+        id,
+      );
+      if (swarmMatch !== undefined) {
+        if (
+          features.tasks() &&
+          !(`tasks.${swarmMatch.taskId}` in host.state().missing)
+        ) {
+          if (swarmMatch.member.role === "coordinator") {
+            taskLinks.open(swarmMatch.taskId, "main");
+          } else {
+            taskLinks.open(swarmMatch.taskId, {
+              kind: "swarmWorker",
+              conversationId: id,
+              memberName: swarmMatch.member.name,
+            });
+          }
+        } else {
+          openChatTask(swarmMatch.taskId);
+        }
+        return;
+      }
     }
     chatTabs(host, id).select(MAIN_TAB_ID);
     open(id, write);
@@ -928,6 +959,7 @@ export function Workspace(props: {
   follow(() => "machines");
   follow(() => (features.pending() ? "inbox" : undefined));
   follow(() => (features.tasks() ? "tasks" : undefined));
+  follow(() => (features.swarms() ? "swarms" : undefined));
   follow(() => (host.can("plugins.invokeAction") ? "plugins" : undefined));
   follow(() => (features.artifacts() ? "artifacts" : undefined));
   follow(() => (host.can("sshHosts.add") ? "sshHosts" : undefined));
@@ -1360,6 +1392,8 @@ export function Workspace(props: {
   // notice, the first message, or a button of the chat that is open.
   const viewingChat = (): boolean =>
     page() === "chat" && !settings() && (!phone() || mobileOpen());
+  const visibleTaskId = (): string | undefined =>
+    !settings() ? task() || undefined : undefined;
   const listStatus = (): boolean =>
     phone() &&
     page() === "chat" &&
@@ -1475,15 +1509,48 @@ export function Workspace(props: {
       compact={taskStatus() && Boolean(task())}
       conversations={() => {
         const chats = host.conversations();
+        const workerIds = features.swarms()
+          ? swarmWorkerConversationIds(host.list("swarms"))
+          : undefined;
         // Keep unread counts intact. The open chat already has its own unread marker.
         const visible = viewingChat() && !pendingPage() ? conversation() : "";
-        return visible
-          ? chats.filter((candidateChat) => candidateChat.id !== visible)
-          : chats;
+        return chats.filter(
+          (candidateChat) =>
+            candidateChat.id !== visible &&
+            (workerIds === undefined || !workerIds.has(candidateChat.id)),
+        );
       }}
-      inbox={() => host.list<InboxItemView>("inbox", "items")}
+      inbox={() => {
+        const rows = host.list<InboxItemView>("inbox", "items");
+        if (!features.swarms()) {
+          return rows;
+        }
+        const alerts = swarmAttentionItems(
+          host.list("swarms"),
+          host.tasks(),
+          visibleTaskId(),
+          host.hasTarget("projects") ? host.projects() : undefined,
+        );
+        return alerts.length > 0 ? [...rows, ...alerts] : rows;
+      }}
       onOpenConversation={openConversationTarget}
-      onOpenTask={openTaskMain}
+      onOpenTask={(id) => {
+        if (features.swarms()) {
+          const swarm = findSwarmForTask(host.list("swarms"), id);
+          if (
+            swarm !== undefined &&
+            swarm.done === null &&
+            (swarm.asks.length > 0 || swarm.stalls > 0)
+          ) {
+            swarmPanelFocus.set({
+              swarmId: swarm.id,
+              taskId: id,
+              tab: "board",
+            });
+          }
+        }
+        openTaskMain(id);
+      }}
     />
   );
   // Keep navigation reactive without re-creating the whole workspace and its subscriptions.
@@ -1990,6 +2057,7 @@ export function Workspace(props: {
                 {(native) => <WindowResizeEdges win={native()} />}
               </If>
               <Attention
+                activeTaskId={visibleTaskId()}
                 onTitle={windowTitle.set}
                 onOpenConversation={openConversationTarget}
                 onOpenTask={openTaskMain}
@@ -2001,6 +2069,9 @@ export function Workspace(props: {
                   palette.set(false);
                 }}
                 groups={() => {
+                  const workerIds = features.swarms()
+                    ? swarmWorkerConversationIds(host.list("swarms"))
+                    : new Set<string>();
                   const names = new Map(
                     host
                       .projects()
@@ -2015,8 +2086,9 @@ export function Workspace(props: {
                     .conversations()
                     .filter(
                       (one) =>
-                        !hasGlobalHome() ||
-                        one.id !== globalLeader()?.conversationId,
+                        !workerIds.has(one.id) &&
+                        (!hasGlobalHome() ||
+                          one.id !== globalLeader()?.conversationId),
                     )
                     .map((one) => {
                       const wt = one.workspaceTask;

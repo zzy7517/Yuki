@@ -482,9 +482,7 @@ export function useComposerSlash(options: {
     if (!entry || entry.kind !== "prompt" || entry.disabled) {
       return false;
     }
-    const reserved =
-      RESERVED_BUILTIN_COMMANDS.has(current.query) ||
-      (current.query === "swarm" && host.can("swarms.get"));
+    const reserved = RESERVED_BUILTIN_COMMANDS.has(current.query);
     if (!userNavigated() && current.trigger === "/" && reserved) {
       return false;
     }

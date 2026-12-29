@@ -247,6 +247,9 @@ export function NewTask(props: {
           task.status !== "cancelled" &&
           (!pickedProject() || task.projectId === pickedProject()),
       );
+  /** Swarm tasks remain leaf tasks and cannot be chosen as a parent task. */
+  const parentCandidates = (): BoardTaskView[] =>
+    tasks().filter((task) => task.executionMode !== "swarm");
   const titleOf = (id: string): string =>
     host.tasks().find((task) => task.id === id)?.title ?? "";
   const titleField = createFieldValidation(() =>
@@ -726,7 +729,7 @@ export function NewTask(props: {
                   parent.set("");
                 }}
               />
-              <Each of={tasks()} key={(task) => task.id}>
+              <Each of={parentCandidates()} key={(task) => task.id}>
                 {(task) => (
                   <ActionItem
                     label={`#${task().number} ${task().title}`}

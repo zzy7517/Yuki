@@ -1,4 +1,4 @@
-import { colors, Header, Label, row, control, icon, space } from "../../ui";
+import { colors, control, Header, icon, Label, row, space } from "../../ui";
 import { type JSX, View } from "nsh";
 import { uiText, useText } from "../../i18n";
 import { RailButton } from "../../navigation/rail-controls";
@@ -7,12 +7,14 @@ import { CenterTabBar } from "./center-tab-bar";
 import { CenterTabBody } from "./center-tab-body";
 import type { ConversationViewProps } from "./conversation-controller";
 import { ConversationTools } from "./conversation-tools";
+import { SwarmWorkerBar } from "./swarm/swarm-worker-bar";
 
 export function ConversationHeader(view: ConversationViewProps): JSX.Element {
   const {
     session: { props, host, phone, title },
     navigation: { canBrowse },
     tabs: { ownCenterEnabled, ownCenter, ownCenterTarget, ownCenterRoot },
+    swarm,
   } = view.chat;
   const text = useText();
   const c = colors();
@@ -69,7 +71,21 @@ export function ConversationHeader(view: ConversationViewProps): JSX.Element {
           </If>
         </Header>
       </If>
-      <If when={props.embedded}>
+      <If when={props.embedded?.swarmWorker}>
+        {(worker) => (
+          <SwarmWorkerBar
+            conversationId={props.id}
+            memberName={worker().memberName}
+            fallbackDirectory={props.embedded?.directory}
+            phone={phone()}
+            swarm={swarm}
+            onBackToCoordinator={() => {
+              worker().onBackToCoordinator();
+            }}
+          />
+        )}
+      </If>
+      <If when={props.embedded && !props.embedded.swarmWorker}>
         <View
           testID="temp-session-bar"
           style={{

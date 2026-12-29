@@ -1,3 +1,4 @@
+import type { BoardTaskDetail, TaskActor } from "@yuki/client-contracts";
 import type { TasksDeps } from "./dependencies";
 import type { TaskPlacementChecks } from "./placement-checks";
 import type { TaskBoard } from "./board";
@@ -16,6 +17,11 @@ export interface TaskOperationServices extends TaskPlacementChecks {
   attachments: Attachments;
   dedup: MutationDedup;
   archiver: Pick<TaskArchiver, "sweep">;
+  enableTaskSwarm(taskId: string, actor: TaskActor): Promise<BoardTaskDetail>;
+  stopTaskAndSwarm(taskId: string): Promise<{
+    task: BoardTaskDetail;
+    stoppedWorkers: string[];
+  }>;
   updateDispatch(settings: ReturnType<typeof saveBoardSettings>): void;
 }
 
@@ -33,4 +39,5 @@ export type TaskWireDeps = Pick<
   | "sessions"
   | "settings"
   | "store"
+  | "swarms"
 >;

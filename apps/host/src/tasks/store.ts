@@ -15,6 +15,7 @@ import {
   type TaskBaseSyncStatus,
   type TaskBaseSyncView,
   type TaskCommentKind,
+  type TaskExecutionMode,
   type TaskQueueReason,
   type TaskRunStatus,
   type TaskWaitPeriod,
@@ -90,6 +91,7 @@ export interface TaskRecord extends BoardTaskView {
   workspaces: TaskWorkspaceRecord[];
   layerMachineId?: string;
   workspaceMode: TaskWorkspaceMode;
+  executionMode: TaskExecutionMode;
   /** The branch or commit the worktree starts at, as the proposer named it; null is the checkout's HEAD. */
   baseBranch: string | null;
   /** The task it is a subtask of. */
@@ -127,6 +129,7 @@ export interface NewTask {
   /** Every directory it works in, the first one first; absent is none. */
   directoryIds?: string[] | undefined;
   workspaceMode?: TaskWorkspaceMode | undefined;
+  executionMode?: TaskExecutionMode | undefined;
   /** More for the `created` entry. */
   origin?: Record<string, unknown> | undefined;
 }
@@ -191,6 +194,7 @@ const readTaskRow = rowOf({
   machine_id: sqlNullableText,
   layerfs_machine_id: sqlNullableText,
   workspace_mode: sqlText,
+  execution_mode: sqlText,
   base_branch: sqlNullableText,
   branch_slug: sqlNullableText,
   base_task_number: sqlNullableNumber,
@@ -418,6 +422,7 @@ const recordOf = (
     ? { layerMachineId: row.layerfs_machine_id }
     : {}),
   workspaceMode: row.workspace_mode as TaskWorkspaceMode,
+  executionMode: row.execution_mode === "swarm" ? "swarm" : "single",
   baseBranch: row.upstream_branch ?? row.base_branch,
   ...(row.base_task_number === null
     ? {}
@@ -626,8 +631,8 @@ export class TaskStore {
       this.#store.run(
         `INSERT INTO task
            (id, title, description, description_attachments, status, created_by_agent, assignee_agent, model_override, dispatch, conversation_id, origin_conversation_id,
-            project_id, machine_id, workspace_mode, base_branch, base_task_number, branch_slug, parent_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            project_id, machine_id, workspace_mode, execution_mode, base_branch, base_task_number, branch_slug, parent_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id,
         input.title,
         input.description ?? "",
@@ -642,6 +647,7 @@ export class TaskStore {
         projectId,
         input.machineId ?? null,
         input.workspaceMode ?? "local",
+        input.executionMode === "swarm" ? "swarm" : "single",
         typeof input.baseBranch === "string" ? input.baseBranch : null,
         typeof input.baseBranch === "number" ? input.baseBranch : null,
         branchSlug(input.branchSlug) ?? null,
@@ -745,6 +751,42 @@ export class TaskStore {
       .map((row) =>
         recordOf(row, workspaces.get(row.id) ?? [], this.#unreadableOf(row.id)),
       );
+  }
+
+  /** Non-archived, non-finished Swarm tasks (used to reconcile eager SwarmState on startup). */
+  listActiveSwarmTasks(): TaskRecord[] {
+    const workspaces = this.#workspacesByTask();
+    return this.#store
+      .readAll(
+        readTaskRow,
+        `${SELECT_TASK} WHERE t.execution_mode = 'swarm' AND t.archived_at IS NULL AND t.status NOT IN (${FINISHED_SQL}) ORDER BY t.updated_at DESC, t.number DESC`,
+      )
+      .map((row) =>
+        recordOf(row, workspaces.get(row.id) ?? [], this.#unreadableOf(row.id)),
+      );
+  }
+
+  /** Switch a task one-way from single mode into Swarm mode. */
+  setExecutionMode(id: string, mode: "swarm"): boolean {
+    const { changes } = this.#store.run(
+      "UPDATE task SET execution_mode = ?, updated_at = ? WHERE id = ? AND execution_mode != ?",
+      mode,
+      Date.now(),
+      id,
+      mode,
+    );
+    return changes > 0;
+  }
+
+  /** Update a task's persisted model override (`task.model_override`). */
+  setModelOverride(id: string, model: string | null): boolean {
+    const { changes } = this.#store.run(
+      "UPDATE task SET model_override = ?, updated_at = ? WHERE id = ?",
+      model,
+      Date.now(),
+      id,
+    );
+    return changes > 0;
   }
 
   /** One indexed read for the client list. Edits and background runs never move a status boundary. */

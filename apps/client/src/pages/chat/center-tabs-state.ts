@@ -150,6 +150,14 @@ export interface CenterArtifactTab {
   jumpSeq: number;
 }
 
+export interface CenterSwarmWorkerTab {
+  kind: "swarmWorker";
+  id: string;
+  taskId: string;
+  conversationId: string;
+  memberName: string;
+}
+
 export type CenterTab =
   | CenterFileTab
   | CenterChangesTab
@@ -157,7 +165,8 @@ export type CenterTab =
   | CenterBrowserTab
   | CenterSessionTab
   | CenterSubagentTab
-  | CenterArtifactTab;
+  | CenterArtifactTab
+  | CenterSwarmWorkerTab;
 
 type OpenFileInput = Omit<CenterFileTab, "kind" | "id" | "jumpSeq">;
 
@@ -223,6 +232,10 @@ export function subagentTabId(sessionId: string, childKey: string): string {
 
 export function artifactTabId(artifactId: string): string {
   return `artifact:${artifactId}`;
+}
+
+export function swarmWorkerTabId(conversationId: string): string {
+  return `swarmWorker:${conversationId}`;
 }
 
 /** Full display path for the file tab's header bar. */
@@ -706,6 +719,44 @@ export function upsertArtifactTab(
   return { tabs: [...tabs, next], activeId: id, existed: false };
 }
 
+/** Pure upsert for opening or focusing a Swarm worker conversation tab inside a task. */
+export function upsertSwarmWorkerTab(
+  tabs: readonly CenterTab[],
+  input: {
+    taskId: string;
+    conversationId: string;
+    memberName: string;
+  },
+): { tabs: CenterTab[]; activeId: string; existed: boolean } {
+  const id = swarmWorkerTabId(input.conversationId);
+  const trimmedName = input.memberName.trim();
+  const existing = tabs.find((one) => one.id === id);
+  if (existing && existing.kind === "swarmWorker") {
+    const nextName = trimmedName || existing.memberName;
+    if (nextName === existing.memberName && existing.taskId === input.taskId) {
+      return { tabs: [...tabs], activeId: id, existed: true };
+    }
+    const updated: CenterSwarmWorkerTab = {
+      ...existing,
+      taskId: input.taskId,
+      memberName: nextName,
+    };
+    return {
+      tabs: tabs.map((one) => (one.id === id ? updated : one)),
+      activeId: id,
+      existed: true,
+    };
+  }
+  const next: CenterSwarmWorkerTab = {
+    kind: "swarmWorker",
+    id,
+    taskId: input.taskId,
+    conversationId: input.conversationId,
+    memberName: trimmedName || input.conversationId,
+  };
+  return { tabs: [...tabs, next], activeId: id, existed: false };
+}
+
 /** Remove one tab (never main) and compute the next active tab id. */
 export function closeCenterTab(
   tabs: readonly CenterTab[],
@@ -1110,6 +1161,18 @@ export function createCenterTabsController(
     return next.activeId;
   }
 
+  function openSwarmWorker(input: {
+    taskId: string;
+    conversationId: string;
+    memberName: string;
+  }): string {
+    const next = upsertSwarmWorkerTab(record.tabs(), input);
+    // Match `openSession`: set activeId before tabs so a newly mounted editor reads active focus once.
+    record.activeId.set(next.activeId);
+    record.tabs.set(next.tabs);
+    return next.activeId;
+  }
+
   function select(id: string): void {
     if (id === MAIN_TAB_ID || record.tabs().some((one) => one.id === id)) {
       record.activeId.set(id);
@@ -1142,6 +1205,7 @@ export function createCenterTabsController(
     openSession,
     openSubagent,
     openArtifact,
+    openSwarmWorker,
     select,
     remove,
     actions: {

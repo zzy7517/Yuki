@@ -49,6 +49,13 @@ export class Tasks {
   readonly pendingMemberStatus;
   readonly scheduleFor;
   readonly waitingOnUser;
+  readonly enableTaskSwarm;
+  readonly handleSwarmDone;
+  readonly handleSwarmReopened;
+  readonly deliverSwarmCoordinatorMessage;
+  readonly hasOpenExecutorRun;
+  readonly waitingForQuestion;
+  readonly reconcileSwarms;
 
   constructor(deps: TasksDeps) {
     const runtime = new TaskRuntime(deps, this.workspaceFor.bind(this));
@@ -79,6 +86,14 @@ export class Tasks {
     this.waitingOnUser = runtime.execution.inbox.waitingOnUser.bind(
       runtime.execution.inbox,
     );
+    this.enableTaskSwarm = runtime.enableTaskSwarm.bind(runtime);
+    this.handleSwarmDone = runtime.handleSwarmDone.bind(runtime);
+    this.handleSwarmReopened = runtime.handleSwarmReopened.bind(runtime);
+    this.deliverSwarmCoordinatorMessage =
+      runtime.deliverSwarmCoordinatorMessage.bind(runtime);
+    this.hasOpenExecutorRun = runtime.hasOpenExecutorRun.bind(runtime);
+    this.waitingForQuestion = runtime.waitingForQuestion.bind(runtime);
+    this.reconcileSwarms = runtime.reconcileSwarms.bind(runtime);
   }
 
   /**

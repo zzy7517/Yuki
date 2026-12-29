@@ -10,7 +10,6 @@ import {
   computed,
   effect,
   type JSX,
-  type ScrollRef,
   signal,
   Text,
   untracked,
@@ -61,7 +60,265 @@ const CLAMPED_POST_LINES = 5;
 const ESTIMATE_CHARS_PER_LINE = 72;
 const MAX_MENTION_RESULTS = 6;
 const MAIN_CHANNEL_LABEL = "#main";
+const BOARD_BOTTOM_SLACK = space[48];
+const UPWARD_SCROLL_EPSILON = 1;
+const JUMP_SETTLE_MS = 250;
 const TRAILING_MENTION_RE = /(?:^|\s)@([#A-Za-z0-9_-]*)$/u;
+
+export type BoardScrollMode = "pinned" | "free" | "jumping";
+
+export interface BoardScrollEvent {
+  offsetY: number;
+  contentHeight: number;
+  viewportHeight: number;
+}
+
+export interface BoardScrollTarget {
+  scrollTo: (options: { y?: number; animated?: boolean }) => void;
+  scrollToEnd: (options?: { animated?: boolean }) => void;
+}
+
+export interface BoardScrollMachine {
+  mode: () => BoardScrollMode;
+  attach: (node: BoardScrollTarget | null) => void;
+  onChannelChange: () => void;
+  pinToBottom: (animated: boolean) => void;
+  notifyPostsChanged: (newestSeq: number) => void;
+  onViewportLayout: (viewportHeight: number) => void;
+  onContentLayout: (originY: number, contentHeight: number) => void;
+  onPostLayout: (seq: number, y: number) => void;
+  onScroll: (event: BoardScrollEvent) => void;
+  onScrollEnd: () => void;
+  jumpToSeq: (seq: number, inVisible: boolean) => void;
+  dispose: () => void;
+}
+
+/**
+ * Crisp 3-state scroll machine for `SwarmBoardTab` (`pinned` | `free` | `jumping`):
+ * - `pinned`: follows bottom on initial layout, live arrivals, tall-post reflows, expands, and
+ *   viewport shrinks; any explicit upward user scroll (`effectiveUp > 1`) unpins immediately.
+ * - `free`: pauses auto-follow until the user scrolls back within `BOARD_BOTTOM_SLACK` of bottom,
+ *   posts a message, or switches channels.
+ * - `jumping`: scrolls to a `#ref` target (even across a channel reset) and settles into `free`.
+ */
+export function createBoardScrollMachine(options?: {
+  slack?: number;
+  jumpInset?: number;
+  jumpSettleMs?: number;
+}): BoardScrollMachine {
+  const slack = options?.slack ?? BOARD_BOTTOM_SLACK;
+  const jumpInset = options?.jumpInset ?? space[16];
+  const jumpSettleMs = options?.jumpSettleMs ?? JUMP_SETTLE_MS;
+
+  let mode: BoardScrollMode = "pinned";
+  let target: BoardScrollTarget | null = null;
+  let pendingJumpSeq: number | null = null;
+  let lastScrollY: number | undefined = undefined;
+  let lastContentHeight = 0;
+  let lastScrollViewportHeight = 0;
+  let lastLayoutHeight = 0;
+  let contentOriginY = 0;
+  let lastViewportHeight = 0;
+  let lastNewestSeq = 0;
+  let followScheduled = false;
+  let pendingAnimated = false;
+  let jumpSettleTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+  let disposed = false;
+  const postOffsets = new Map<number, number>();
+
+  function clearJumpTimer(): void {
+    if (jumpSettleTimer !== undefined) {
+      clearTimeout(jumpSettleTimer);
+      jumpSettleTimer = undefined;
+    }
+  }
+
+  function scheduleFollow(animated: boolean): void {
+    if (disposed || mode !== "pinned" || target === null) {
+      return;
+    }
+    pendingAnimated ||= animated;
+    if (followScheduled) {
+      return;
+    }
+    followScheduled = true;
+    queueMicrotask(() => {
+      followScheduled = false;
+      const useAnimated = pendingAnimated;
+      pendingAnimated = false;
+      if (!disposed && mode === "pinned" && target !== null) {
+        target.scrollToEnd({ animated: useAnimated });
+      }
+    });
+  }
+
+  function scrollToPostOffset(y: number): void {
+    target?.scrollTo({
+      y: Math.max(0, contentOriginY + y - jumpInset),
+      animated: true,
+    });
+    clearJumpTimer();
+    jumpSettleTimer = setTimeout(() => {
+      jumpSettleTimer = undefined;
+      if (!disposed && mode === "jumping" && pendingJumpSeq === null) {
+        mode = "free";
+      }
+    }, jumpSettleMs);
+  }
+
+  return {
+    mode: (): BoardScrollMode => mode,
+
+    attach(node: BoardScrollTarget | null): void {
+      target = node;
+      if (node !== null && mode === "pinned" && lastLayoutHeight > 0) {
+        scheduleFollow(pendingAnimated);
+      }
+    },
+
+    onChannelChange(): void {
+      postOffsets.clear();
+      lastScrollY = undefined;
+      lastContentHeight = 0;
+      lastScrollViewportHeight = 0;
+      lastLayoutHeight = 0;
+      if (mode === "jumping" && pendingJumpSeq !== null) {
+        return;
+      }
+      clearJumpTimer();
+      pendingJumpSeq = null;
+      mode = "pinned";
+      lastNewestSeq = 0;
+      pendingAnimated = false;
+      scheduleFollow(false);
+    },
+
+    pinToBottom(animated: boolean): void {
+      clearJumpTimer();
+      pendingJumpSeq = null;
+      mode = "pinned";
+      pendingAnimated = animated;
+      scheduleFollow(animated);
+    },
+
+    notifyPostsChanged(newestSeq: number): void {
+      const prevSeq = lastNewestSeq;
+      lastNewestSeq = newestSeq;
+      if (mode !== "pinned" || newestSeq === 0) {
+        return;
+      }
+      if (prevSeq > 0 && newestSeq > prevSeq) {
+        pendingAnimated = true;
+        scheduleFollow(true);
+      }
+    },
+
+    onViewportLayout(viewportHeight: number): void {
+      if (viewportHeight <= 0) {
+        return;
+      }
+      const shrank =
+        lastViewportHeight > 0 && viewportHeight < lastViewportHeight;
+      lastViewportHeight = viewportHeight;
+      if (mode === "pinned" && shrank) {
+        scheduleFollow(false);
+      }
+    },
+
+    onContentLayout(originY: number, contentHeight: number): void {
+      contentOriginY = originY;
+      const prevLayoutHeight = lastLayoutHeight;
+      lastLayoutHeight = contentHeight;
+      if (mode === "pinned" && contentHeight > prevLayoutHeight) {
+        const useAnimated = prevLayoutHeight > 0 && pendingAnimated;
+        pendingAnimated = false;
+        scheduleFollow(useAnimated);
+      }
+    },
+
+    onPostLayout(seq: number, y: number): void {
+      postOffsets.set(seq, y);
+      if (mode === "jumping" && pendingJumpSeq === seq) {
+        pendingJumpSeq = null;
+        scrollToPostOffset(y);
+      }
+    },
+
+    onScroll(event: BoardScrollEvent): void {
+      if (event.contentHeight <= 0 || event.viewportHeight <= 0) {
+        return;
+      }
+      const y = event.offsetY;
+      const contentH = event.contentHeight;
+      const viewH = event.viewportHeight;
+      const distance = Math.max(0, contentH - (y + viewH));
+      const prevY = lastScrollY;
+      const prevContentH = lastContentHeight;
+      const prevViewH = lastScrollViewportHeight;
+      lastScrollY = y;
+      lastContentHeight = contentH;
+      lastScrollViewportHeight = viewH;
+
+      if (mode === "jumping") {
+        return;
+      }
+
+      if (prevY !== undefined) {
+        const prevMaxY = Math.max(0, prevContentH - prevViewH);
+        const clampedPrevY = Math.min(prevY, prevMaxY);
+        const contentShrink = Math.max(0, prevContentH - contentH);
+        const viewportClamp =
+          viewH > prevViewH
+            ? Math.max(0, clampedPrevY - Math.max(0, prevContentH - viewH))
+            : 0;
+        const effectiveUp = clampedPrevY - y - contentShrink - viewportClamp;
+        if (effectiveUp > UPWARD_SCROLL_EPSILON) {
+          mode = "free";
+          pendingAnimated = false;
+          return;
+        }
+      }
+
+      if (
+        mode === "free" &&
+        distance <= slack &&
+        (prevY === undefined || y > prevY)
+      ) {
+        mode = "pinned";
+      }
+    },
+
+    onScrollEnd(): void {
+      if (mode === "jumping" && pendingJumpSeq === null) {
+        clearJumpTimer();
+        mode = "free";
+      }
+    },
+
+    jumpToSeq(seq: number, inVisible: boolean): void {
+      clearJumpTimer();
+      pendingAnimated = false;
+      mode = "jumping";
+      if (!inVisible) {
+        pendingJumpSeq = seq;
+        return;
+      }
+      const y = postOffsets.get(seq);
+      if (y !== undefined) {
+        pendingJumpSeq = null;
+        scrollToPostOffset(y);
+      } else {
+        pendingJumpSeq = seq;
+      }
+    },
+
+    dispose(): void {
+      disposed = true;
+      pendingJumpSeq = null;
+      clearJumpTimer();
+    },
+  };
+}
 
 interface MentionCandidate {
   id: string;
@@ -688,13 +945,11 @@ export function SwarmBoardTab(props: SwarmBoardTabProps): JSX.Element {
   const highlightedSeq = signal<number | null>(null);
   const expandedSeqs = signal<ReadonlySet<number>>(new Set());
 
-  let scrollRef: ScrollRef | null = null;
+  const scroll = createBoardScrollMachine();
   let highlightTimer: ReturnType<typeof setTimeout> | undefined = undefined;
-  let pendingScrollSeq: number | null = null;
-  const postOffsets = new Map<number, number>();
 
   cleanup(() => {
-    pendingScrollSeq = null;
+    scroll.dispose();
     if (highlightTimer !== undefined) {
       clearTimeout(highlightTimer);
       highlightTimer = undefined;
@@ -709,10 +964,10 @@ export function SwarmBoardTab(props: SwarmBoardTabProps): JSX.Element {
       ),
   );
 
-  // Clear stale row Y offsets whenever the channel filter changes so cross-channel jumps scroll cleanly.
+  // Clear stale row offsets whenever the channel filter changes; snap to latest unless jumping to a `#ref`.
   effect(() => {
     selectedChannel();
-    postOffsets.clear();
+    scroll.onChannelChange();
   });
 
   // Reset channel filter back to All if the selected channel disappears or is archived.
@@ -756,8 +1011,14 @@ export function SwarmBoardTab(props: SwarmBoardTabProps): JSX.Element {
     (): ReadonlySet<number> => new Set(props.snapshot().swarm.asks),
   );
 
-  function scrollToOffset(y: number): void {
-    scrollRef?.scrollTo({ y: Math.max(0, y - space[16]), animated: true });
+  effect(() => {
+    const posts = visiblePosts();
+    scroll.notifyPostsChanged(posts.at(-1)?.seq ?? 0);
+  });
+
+  function selectChannel(channel: string): void {
+    scroll.pinToBottom(false);
+    selectedChannel.set(channel);
   }
 
   function jumpToSeq(seq: number): void {
@@ -778,17 +1039,9 @@ export function SwarmBoardTab(props: SwarmBoardTabProps): JSX.Element {
       highlightTimer = undefined;
       highlightedSeq.set(null);
     }, motion.highlight.hold);
+    scroll.jumpToSeq(seq, inVisible);
     if (!inVisible) {
-      pendingScrollSeq = seq;
       selectedChannel.set("");
-      return;
-    }
-    const y = postOffsets.get(seq);
-    if (y !== undefined) {
-      pendingScrollSeq = null;
-      scrollToOffset(y);
-    } else {
-      pendingScrollSeq = seq;
     }
   }
 
@@ -800,14 +1053,6 @@ export function SwarmBoardTab(props: SwarmBoardTabProps): JSX.Element {
       next.add(seq);
     }
     expandedSeqs.set(next);
-  }
-
-  function recordPostOffset(seq: number, y: number): void {
-    postOffsets.set(seq, y);
-    if (pendingScrollSeq === seq) {
-      pendingScrollSeq = null;
-      scrollToOffset(y);
-    }
   }
 
   const showTruncationNotice = (): boolean =>
@@ -833,14 +1078,14 @@ export function SwarmBoardTab(props: SwarmBoardTabProps): JSX.Element {
             label={uiText("swarmAllChannels")}
             selected={selectedChannel() === ""}
             onPress={() => {
-              selectedChannel.set("");
+              selectChannel("");
             }}
           />
           <Chip
             label={MAIN_CHANNEL_LABEL}
             selected={selectedChannel() === "main"}
             onPress={() => {
-              selectedChannel.set("main");
+              selectChannel("main");
             }}
           />
           <Each of={openChannels()} key={(channel) => channel.name}>
@@ -849,7 +1094,7 @@ export function SwarmBoardTab(props: SwarmBoardTabProps): JSX.Element {
                 label={`#${channel().name}`}
                 selected={selectedChannel() === channel().name}
                 onPress={() => {
-                  selectedChannel.set(channel().name);
+                  selectChannel(channel().name);
                 }}
               />
             )}
@@ -858,66 +1103,91 @@ export function SwarmBoardTab(props: SwarmBoardTabProps): JSX.Element {
       </If>
 
       <SmoothScroll
+        testID="swarm-board-scroll"
         ref={(node) => {
-          scrollRef = node;
+          scroll.attach(node);
+        }}
+        onLayout={(event) => {
+          scroll.onViewportLayout(event.bounds.size.height);
+        }}
+        onScroll={(event) => {
+          scroll.onScroll({
+            offsetY: event.offset.y,
+            contentHeight: event.contentSize.height,
+            viewportHeight: event.size.height,
+          });
+        }}
+        onScrollEnd={() => {
+          scroll.onScrollEnd();
         }}
         style={{ flex: 1 }}
         contentStyle={{
           padding: props.phone ? space[16] : space[20],
-          gap: space[8],
         }}
         scrollbar={false}
       >
-        <If when={showTruncationNotice()}>
-          <Label
-            variant="caption"
-            tone="muted"
-            style={{ textAlign: "center", paddingBottom: space[4] }}
-          >
-            {uiText("swarmEarlierPostsOmitted", {
-              shown: props.snapshot().posts.length,
-              total: props.snapshot().total,
-            })}
-          </Label>
-        </If>
-
-        <If
-          when={visiblePosts().length > 0}
-          else={
-            <Empty
-              testID="swarm-board-empty"
-              title={uiText("swarmNoPosts")}
-              style={{ paddingVertical: space[32] }}
-            />
-          }
+        <View
+          onLayout={(event) => {
+            scroll.onContentLayout(
+              event.bounds.origin.y,
+              event.bounds.size.height,
+            );
+          }}
+          style={{ gap: space[8] }}
         >
-          <Each of={visiblePosts()} key={(entry) => entry.seq}>
-            {(entry, index) => (
-              <SwarmBoardPostRow
-                post={entry}
-                grouped={() =>
-                  isGroupedSwarmPost(
-                    index() > 0 ? visiblePosts()[index() - 1] : undefined,
-                    entry(),
-                  )
-                }
-                mentionsUser={() =>
-                  entry().to.includes("you") || askSeqs().has(entry().seq)
-                }
-                highlighted={() => highlightedSeq() === entry().seq}
-                expanded={() => expandedSeqs().has(entry().seq)}
-                authorChatId={() =>
-                  liveMemberByName().get(entry().agent)?.conversationId ?? ""
-                }
-                members={() => props.snapshot().members}
-                onLayoutY={recordPostOffset}
-                onOpenConversation={props.onOpenConversation}
-                onToggleExpanded={toggleExpanded}
-                onJumpToSeq={jumpToSeq}
+          <If when={showTruncationNotice()}>
+            <Label
+              variant="caption"
+              tone="muted"
+              style={{ textAlign: "center", paddingBottom: space[4] }}
+            >
+              {uiText("swarmEarlierPostsOmitted", {
+                shown: props.snapshot().posts.length,
+                total: props.snapshot().total,
+              })}
+            </Label>
+          </If>
+
+          <If
+            when={visiblePosts().length > 0}
+            else={
+              <Empty
+                testID="swarm-board-empty"
+                title={uiText("swarmNoPosts")}
+                style={{ paddingVertical: space[32] }}
               />
-            )}
-          </Each>
-        </If>
+            }
+          >
+            <Each of={visiblePosts()} key={(entry) => entry.seq}>
+              {(entry, index) => (
+                <SwarmBoardPostRow
+                  post={entry}
+                  grouped={() =>
+                    isGroupedSwarmPost(
+                      index() > 0 ? visiblePosts()[index() - 1] : undefined,
+                      entry(),
+                    )
+                  }
+                  mentionsUser={() =>
+                    entry().to.includes("you") || askSeqs().has(entry().seq)
+                  }
+                  highlighted={() => highlightedSeq() === entry().seq}
+                  expanded={() => expandedSeqs().has(entry().seq)}
+                  authorChatId={() =>
+                    liveMemberByName().get(entry().agent)?.conversationId ?? ""
+                  }
+                  members={() => props.snapshot().members}
+                  onLayoutY={(seq, y) => {
+                    scroll.onPostLayout(seq, y);
+                  }}
+                  onOpenConversation={props.onOpenConversation}
+                  onToggleExpanded={toggleExpanded}
+                  onJumpToSeq={jumpToSeq}
+                />
+              )}
+            </Each>
+          </If>
+        </View>
       </SmoothScroll>
 
       <If when={props.swarm.canPost()}>
@@ -928,9 +1198,7 @@ export function SwarmBoardTab(props: SwarmBoardTabProps): JSX.Element {
           swarm={props.swarm}
           phone={props.phone}
           onPosted={() => {
-            queueMicrotask(() => {
-              scrollRef?.scrollToEnd({ animated: true });
-            });
+            scroll.pinToBottom(true);
           }}
         />
       </If>

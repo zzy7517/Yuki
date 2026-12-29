@@ -23,6 +23,7 @@ import {
   type SetsunaSwarmAdapterDeps,
   type SwarmAdapterMachine,
   type SwarmAdapterPlaceOp,
+  type SwarmAdapterTaskRecord,
   type SwarmConversationInspection,
   type SwarmDeliveryPayload,
   type SwarmMemberProbe,
@@ -48,6 +49,8 @@ class ToolTestAdapter implements SwarmRuntimeAdapter {
     model: string;
   }[] = [];
   nextChat = 1;
+  stopChatHook: ((conversationId: string) => Promise<void>) | undefined =
+    undefined;
 
   constructor() {
     this.inspections.set("coord-conv", {
@@ -57,6 +60,7 @@ class ToolTestAdapter implements SwarmRuntimeAdapter {
       machineId: "primary",
       cwd: "/repo",
       projectId: "proj-1",
+      taskId: "task-1",
     });
     this.probes.set("coord-conv", idleProbe());
   }
@@ -114,6 +118,9 @@ class ToolTestAdapter implements SwarmRuntimeAdapter {
   }
 
   async stopMemberChat(conversationId: string): Promise<void> {
+    if (this.stopChatHook !== undefined) {
+      await this.stopChatHook(conversationId);
+    }
     this.stopped.push(conversationId);
   }
 
@@ -258,6 +265,10 @@ describe("swarmTools (yuki MCP server)", () => {
         }
       }
     }
+
+    const modelTool = tools.find((tool) => tool.name === "swarm_model");
+    expect(modelTool?.description).toBeTruthy();
+    expect((modelTool?.description ?? "").toLowerCase()).not.toContain("codex");
   });
 
   test("rejects spoofed extra fields and enforces host-closure caller identity", async () => {
@@ -446,6 +457,101 @@ describe("swarmTools (yuki MCP server)", () => {
     });
     expect(tooManyTasks.isError).toBe(true);
     expect(tooManyTasks.text).toContain("at most 40 members");
+  });
+
+  test("swarm_post [done] awaits async worker stop and onSwarmDone before resolving, without deadlocking concurrent worker posts", async () => {
+    const { service, adapter } = createTestService();
+    const events: string[] = [];
+    const stopGate = Promise.withResolvers<void>();
+    const stopStarted = Promise.withResolvers<void>();
+    const doneGate = Promise.withResolvers<void>();
+    const doneStarted = Promise.withResolvers<void>();
+
+    service.setOnSwarmDone(async () => {
+      events.push("onSwarmDone:start");
+      doneStarted.resolve();
+      await doneGate.promise;
+      events.push("onSwarmDone:end");
+    });
+
+    const coordTools = swarmTools(service, {
+      conversationId: "coord-conv",
+      agentId: "agent-coord",
+    });
+    const addOut = await callTool(coordTools, "swarm_add", {
+      name: "editor",
+      brief: "edit task workspace",
+    });
+    expect(addOut.isError).toBe(false);
+    const addedObj = parseJsonObject(addOut.text);
+    const addedMembers = Array.isArray(addedObj.added) ? addedObj.added : [];
+    const firstMember = isRecord(addedMembers[0]) ? addedMembers[0] : undefined;
+    const editorConv =
+      typeof firstMember?.conversationId === "string"
+        ? firstMember.conversationId
+        : "";
+    expect(editorConv).not.toBe("");
+
+    adapter.probes.set(editorConv, {
+      ...idleProbe(),
+      status: "working",
+      laneBusy: true,
+    });
+    adapter.stopChatHook = async (convId) => {
+      events.push(`stop:start:${convId}`);
+      stopStarted.resolve();
+      await stopGate.promise;
+      events.push(`stop:end:${convId}`);
+    };
+
+    let postResolved = false;
+    const donePromise = (async () => {
+      const res = await callTool(coordTools, "swarm_post", {
+        text: "[done] Ready for Bug Review",
+      });
+      postResolved = true;
+      events.push("tool:resolved");
+      return res;
+    })();
+
+    // While worker stop is still pending, neither onSwarmDone nor swarm_post has resolved.
+    await stopStarted.promise;
+    expect(postResolved).toBe(false);
+    expect(events).toEqual([`stop:start:${editorConv}`]);
+
+    // A concurrent worker swarm_post while Coordinator's [done] is stopping workers must NOT deadlock.
+    const workerTools = swarmTools(service, {
+      conversationId: editorConv,
+      agentId: "agent-editor",
+    });
+    const concurrentWorkerPost = await callTool(workerTools, "swarm_post", {
+      text: "@coordinator final log",
+    });
+    expect(concurrentWorkerPost.isError).toBe(false);
+    expect(postResolved).toBe(false);
+
+    // Finish worker stop -> onSwarmDone starts, swarm_post STILL waits for onSwarmDone to finish.
+    stopGate.resolve();
+    await doneStarted.promise;
+    expect(postResolved).toBe(false);
+    expect(events).toEqual([
+      `stop:start:${editorConv}`,
+      `stop:end:${editorConv}`,
+      "onSwarmDone:start",
+    ]);
+
+    // Finish onSwarmDone -> swarm_post resolves ONLY now, with workers stopped & Bug Review submitted.
+    doneGate.resolve();
+    const doneRes = await donePromise;
+    expect(doneRes.isError).toBe(false);
+    expect(events).toEqual([
+      `stop:start:${editorConv}`,
+      `stop:end:${editorConv}`,
+      "onSwarmDone:start",
+      "onSwarmDone:end",
+      "tool:resolved",
+    ]);
+    expect(adapter.stopped).toEqual([editorConv]);
   });
 });
 
@@ -758,12 +864,21 @@ describe("SetsunaSwarmAdapter", () => {
       [homeProject.id, homeProject],
     ]);
     const convsMap = new Map<string, AdapterConv>();
+    const tasksMap = new Map<string, SwarmAdapterTaskRecord>();
+    const waitingQuestions = new Set<string>();
+    const openExecutorRuns = new Set<string>();
+    const coordinatorDeliveries: {
+      taskId: string;
+      conversationId: string;
+      payload: SwarmDeliveryPayload;
+    }[] = [];
+    const taskModelOverrides: { taskId: string; model: string | null }[] = [];
+    const reopenedTasks: string[] = [];
     const participantsMap = new Map<string, AdapterPart>();
     const activeMessages = new Map<string, AdapterMsg[]>();
     const recentMessages = new Map<string, AdapterMsg[]>();
     const pendingQuestions: { conversationId?: string | null }[] = [];
     const busyLanes = new Set<string>();
-    const channelBoundConvs = new Set<string>(["conv-channel"]);
     const sqlRuns: { sql: string; params: unknown[] }[] = [];
     const releasedIdle: string[] = [];
     const createdNotified: string[] = [];
@@ -771,6 +886,29 @@ describe("SetsunaSwarmAdapter", () => {
     const stoppedConvs: string[] = [];
     let sshIsOnline = true;
     let convSeq = 1;
+
+    const taskWorktree = path.join(dir, "worktrees", "task-swarm");
+    mkdirSync(taskWorktree, { recursive: true });
+    tasksMap.set("task-single", {
+      id: "task-single",
+      status: "in_progress",
+      executionMode: "single",
+      archivedAt: null,
+      assigneeAgent: claudeAgent.id,
+      createdBy: { agentId: null },
+      projectId: project.id,
+      workspaces: [{ directoryId: projectDir.id, path: null }],
+    });
+    tasksMap.set("task-swarm", {
+      id: "task-swarm",
+      status: "in_progress",
+      executionMode: "swarm",
+      archivedAt: null,
+      assigneeAgent: claudeAgent.id,
+      createdBy: { agentId: null },
+      projectId: project.id,
+      workspaces: [{ directoryId: projectDir.id, path: taskWorktree }],
+    });
 
     const projectDirectChat: AdapterConv = {
       id: "conv-direct",
@@ -797,7 +935,13 @@ describe("SetsunaSwarmAdapter", () => {
       ...projectDirectChat,
       id: "conv-task",
       scope: "task",
-      taskId: "task-1",
+      taskId: "task-single",
+    };
+    const swarmTaskChat: AdapterConv = {
+      ...projectDirectChat,
+      id: "conv-task-swarm",
+      scope: "task",
+      taskId: "task-swarm",
     };
     const leaderChat: AdapterConv = {
       ...projectDirectChat,
@@ -812,6 +956,7 @@ describe("SetsunaSwarmAdapter", () => {
     };
     convsMap.set(projectDirectChat.id, projectDirectChat);
     convsMap.set(taskChat.id, taskChat);
+    convsMap.set(swarmTaskChat.id, swarmTaskChat);
     convsMap.set(leaderChat.id, leaderChat);
     convsMap.set(channelChat.id, channelChat);
 
@@ -819,15 +964,34 @@ describe("SetsunaSwarmAdapter", () => {
       dataDir: dir,
       primary: { id: "primary" },
       store: {
-        value: (_sql, ...params) => {
-          const convId = params[0];
-          return convId !== undefined && channelBoundConvs.has(convId)
-            ? 1
-            : undefined;
-        },
         run: (sql, ...params) => {
           sqlRuns.push({ sql, params });
           return { changes: 1, lastInsertRowid: 0 };
+        },
+      },
+      tasks: {
+        get: (id) => tasksMap.get(id),
+        waitingForQuestion: (id) => waitingQuestions.has(id),
+        hasOpenExecutorRun: (id) => openExecutorRuns.has(id),
+        deliverCoordinator: (
+          taskId,
+          conversationId,
+          payload,
+          commitDelivery,
+        ) => {
+          coordinatorDeliveries.push({ taskId, conversationId, payload });
+          commitDelivery?.();
+          return true;
+        },
+        setModelOverride: (taskId, model) => {
+          taskModelOverrides.push({ taskId, model });
+          const current = tasksMap.get(taskId);
+          if (current !== undefined) {
+            tasksMap.set(taskId, { ...current, modelOverride: model });
+          }
+        },
+        onSwarmReopened: (taskId) => {
+          reopenedTasks.push(taskId);
         },
       },
       engine: {
@@ -882,6 +1046,9 @@ describe("SetsunaSwarmAdapter", () => {
             stewardId: input.stewardId ?? input.agentIds[0] ?? null,
             main: false,
             ownContext: input.ownContext === true,
+            ...(input.swarmId !== undefined && input.swarmId !== ""
+              ? { swarmId: input.swarmId }
+              : {}),
             archived: false,
             readSeq: 0,
             lastSeq: 0,
@@ -956,13 +1123,9 @@ describe("SetsunaSwarmAdapter", () => {
       machineOf: (): SwarmAdapterMachine => ({
         rules: async () => new PathRules("posix", "/home/remote"),
         place: defaultFakePlace,
-        directoryAt: async (raw) => ({ path: raw, repository: true }),
+        realpath: async (raw) => raw,
         git: async () => ({ ok: false, why: "refused", said: "not a repo" }),
         discard: async () => {},
-      }),
-      globalLeader: () => ({
-        conversationId: "conv-leader",
-        agentId: "agent-claude",
       }),
       sshOnline: () => sshIsOnline,
       onConversationCreated: (id) => {
@@ -975,7 +1138,15 @@ describe("SetsunaSwarmAdapter", () => {
 
     return {
       adapter: new SetsunaSwarmAdapter(deps),
+      dir,
+      taskWorktree,
       convsMap,
+      tasksMap,
+      waitingQuestions,
+      openExecutorRuns,
+      coordinatorDeliveries,
+      taskModelOverrides,
+      reopenedTasks,
       participantsMap,
       activeMessages,
       recentMessages,
@@ -992,36 +1163,142 @@ describe("SetsunaSwarmAdapter", () => {
     };
   }
 
-  test("enforces canSwarm eligibility, creates worker chats, probes all states, and switches models", async () => {
+  test("enforces Task-only canSwarm eligibility, creates swarm_id-stamped worker chats, probes task/worker states, routes coordinator deliveries, and switches models (including codex)", async () => {
     const f = makeAdapterFixture();
 
-    // canSwarm: allows direct project chat, rejects task chat, global Leader door, and channel-bound chat.
-    expect(f.adapter.canSwarm("conv-direct")).toBe(true);
+    // canSwarm: allows ONLY Swarm leaf task chats and Swarm worker chats; refuses ALL ordinary chats & single tasks!
+    expect(f.adapter.canSwarm("conv-task-swarm")).toBe(true);
+    expect(f.adapter.canSwarm("conv-direct")).toBe(false);
     expect(f.adapter.canSwarm("conv-task")).toBe(false);
     expect(f.adapter.canSwarm("conv-leader")).toBe(false);
     expect(f.adapter.canSwarm("conv-channel")).toBe(false);
 
-    expect(f.adapter.inspectConversation("conv-direct")).toEqual({
+    // Task Coordinator inspectConversation resolves allocated task worktree cwd & taskId dynamically.
+    expect(f.adapter.inspectConversation("conv-task-swarm")).toEqual({
       agentId: "agent-claude",
       runtime: "claude",
       model: "sonnet",
       machineId: "primary",
-      cwd: "/repo",
+      cwd: f.taskWorktree,
       projectId: "proj-1",
+      taskId: "task-swarm",
     });
 
-    // createMemberChat reuses parentAgent when runtime/assignee omitted, sets ownContext & user name.
+    // P1 #8: Task Coordinator reads/writes task.modelOverride (preferring it over conv.modelOverride)
+    // and forwards onSwarmReopened to tasks bridge.
+    const switchedCoord = await f.adapter.switchMemberModel(
+      "conv-task-swarm",
+      "agent-claude",
+      "opus",
+    );
+    expect(switchedCoord).toEqual({ model: "opus" });
+    expect(f.taskModelOverrides).toEqual([
+      { taskId: "task-swarm", model: "claude:opus" },
+    ]);
+    expect(f.sqlRuns).toEqual([]);
+    expect(f.adapter.inspectConversation("conv-task-swarm")?.model).toBe(
+      "opus",
+    );
+    // Worker spawned from Coordinator inherits task.modelOverride ("claude:opus").
+    const inheritedFromTask = await f.adapter.createMemberChat({
+      swarmId: "sw_0123456789",
+      memberName: "task-inherit",
+      parentConversationId: "conv-task-swarm",
+      parentAgentId: "agent-claude",
+      cwd: f.taskWorktree,
+    });
+    expect(inheritedFromTask.model).toBe("opus");
+    expect(f.sqlRuns).toHaveLength(1);
+    expect(f.sqlRuns[0]?.params).toEqual([
+      "claude:opus",
+      inheritedFromTask.conversationId,
+    ]);
+    f.sqlRuns.length = 0;
+    f.createdNotified.length = 0;
+
+    // Clearing task.modelOverride to null restores agent base model ("sonnet") even if conv.modelOverride is stale.
+    const staleCoord = f.convsMap.get("conv-task-swarm");
+    if (staleCoord !== undefined) {
+      f.convsMap.set("conv-task-swarm", {
+        ...staleCoord,
+        modelOverride: "claude:haiku",
+      });
+    }
+    const currentTask = f.tasksMap.get("task-swarm");
+    if (currentTask !== undefined) {
+      f.tasksMap.set("task-swarm", { ...currentTask, modelOverride: null });
+    }
+    expect(f.adapter.inspectConversation("conv-task-swarm")?.model).toBe(
+      "sonnet",
+    );
+    // Even when task.modelOverride is omitted (undefined), task chat ignores stale conv.modelOverride.
+    if (currentTask !== undefined) {
+      const { modelOverride: _omitted, ...withoutOverride } = currentTask;
+      f.tasksMap.set("task-swarm", withoutOverride);
+    }
+    expect(f.adapter.inspectConversation("conv-task-swarm")?.model).toBe(
+      "sonnet",
+    );
+    f.adapter.onSwarmReopened("task-swarm");
+    expect(f.reopenedTasks).toEqual(["task-swarm"]);
+
+    // Task Coordinator probeMember: 0-turn eager coordinator probes as "idle" (NOT "missing");
+    // open executor run -> "working"; waitingForQuestion -> "blocked(ask)".
+    expect(
+      f.adapter.probeMember("conv-task-swarm", "agent-claude").status,
+    ).toBe("idle");
+    f.openExecutorRuns.add("task-swarm");
+    expect(
+      f.adapter.probeMember("conv-task-swarm", "agent-claude").status,
+    ).toBe("working");
+    f.openExecutorRuns.delete("task-swarm");
+    f.waitingQuestions.add("task-swarm");
+    const taskAskProbe = f.adapter.probeMember(
+      "conv-task-swarm",
+      "agent-claude",
+    );
+    expect(taskAskProbe.status).toBe("blocked");
+    expect(taskAskProbe.blockedKind).toBe("ask");
+    f.waitingQuestions.delete("task-swarm");
+
+    // Task Coordinator deliverMessage routes through tasks.deliverCoordinator.
+    let committedCoord = false;
+    expect(
+      f.adapter.deliverMessage(
+        "conv-task-swarm",
+        "agent-claude",
+        {
+          text: "[#2 @api] ready",
+          data: {
+            event: "swarm_delivery",
+            swarmId: "sw_0123456789",
+            swarmTitle: "Test",
+            deliveryKind: "wake",
+            postSeqs: [2],
+          },
+        },
+        () => {
+          committedCoord = true;
+        },
+      ),
+    ).toBe(true);
+    expect(committedCoord).toBe(true);
+    expect(f.coordinatorDeliveries).toHaveLength(1);
+    expect(f.coordinatorDeliveries[0]?.taskId).toBe("task-swarm");
+
+    // createMemberChat reuses parentAgent when runtime/assignee omitted, sets ownContext, user name & swarmId.
     const created = await f.adapter.createMemberChat({
       swarmId: "sw_0123456789",
       memberName: "parser",
-      parentConversationId: "conv-direct",
+      parentConversationId: "conv-task-swarm",
       parentAgentId: "agent-claude",
-      cwd: "/repo",
+      cwd: f.taskWorktree,
     });
     expect(created.agentId).toBe("agent-claude");
     expect(f.createdNotified).toEqual([created.conversationId]);
     const workerConv = f.convsMap.get(created.conversationId);
     expect(workerConv?.ownContext).toBe(true);
+    expect(workerConv?.swarmId).toBe("sw_0123456789");
     expect(workerConv?.name).toBe("parser");
     expect(workerConv?.nameSource).toBe("user");
     expect(f.adapter.canSwarm(created.conversationId)).toBe(true);
@@ -1098,7 +1375,7 @@ describe("SetsunaSwarmAdapter", () => {
     expect(offlineProbe.blockedKind).toBe("disconnected");
     f.setSshOnline(true);
 
-    // switchMemberModel persists model_override & releases idle session; refuses codex.
+    // switchMemberModel persists model_override & releases idle session (including codex — Gap 4a!).
     const switched = await f.adapter.switchMemberModel(
       created.conversationId,
       "agent-claude",
@@ -1111,20 +1388,16 @@ describe("SetsunaSwarmAdapter", () => {
     ]);
     expect(f.releasedIdle).toContain(created.conversationId);
 
-    let codexErr: unknown = undefined;
-    try {
-      await f.adapter.switchMemberModel(
-        created.conversationId,
-        "agent-codex",
-        "gpt-5",
-      );
-    } catch (error: unknown) {
-      codexErr = error;
-    }
-    expect(codexErr).toBeInstanceOf(SwarmError);
-    if (codexErr instanceof SwarmError) {
-      expect(codexErr.code).toBe("unsupported");
-    }
+    const switchedCodex = await f.adapter.switchMemberModel(
+      created.conversationId,
+      "agent-codex",
+      "gpt-5",
+    );
+    expect(switchedCodex).toEqual({ model: "gpt-5" });
+    expect(f.sqlRuns[1]?.params).toEqual([
+      "codex:gpt-5",
+      created.conversationId,
+    ]);
 
     // stopMemberChat + archiveMemberChat + inherit working copy.
     await f.adapter.stopMemberChat(created.conversationId);
@@ -1305,6 +1578,16 @@ describe("SetsunaSwarmAdapter", () => {
       createdAt: 1,
       updatedAt: 1,
     };
+    const dirSshNonGit: AdapterDir = {
+      id: "d-ssh-nongit",
+      machineId: "ssh-1",
+      path: "/srv/nongit",
+      git: false,
+      defaultBranch: null,
+      position: 3,
+      createdAt: 1,
+      updatedAt: 1,
+    };
     const multiProject: AdapterProject = {
       id: "proj-multi",
       name: "Multi",
@@ -1316,7 +1599,7 @@ describe("SetsunaSwarmAdapter", () => {
       rustAcceleration: "inherit",
       description: "",
       archived: false,
-      directories: [dirA, dirB, dirSsh],
+      directories: [dirA, dirB, dirSsh, dirSshNonGit],
       primary: dirA,
       repos: [],
       checkouts: [],
@@ -1325,32 +1608,27 @@ describe("SetsunaSwarmAdapter", () => {
       updatedAt: 1,
     };
 
-    const sshResolveMap = new Map<
-      string,
-      { exists: boolean; directory: boolean; path?: string }
-    >([
-      ["/srv/repo/packages/api", { exists: true, directory: true }],
-      ["/srv/repo/file.txt", { exists: true, directory: false }],
-      ["/srv/repo/missing", { exists: false, directory: false }],
-      ["/srv/repo/link-other", { exists: true, directory: true }],
-      ["/srv/repo/link-etc", { exists: true, directory: true }],
-      ["/etc", { exists: true, directory: true }],
-    ]);
-    const sshDirectoryAtMap = new Map<
-      string,
-      { path: string; repository: boolean }
-    >([
-      ["/srv/repo", { path: "/srv/repo", repository: true }],
-      ["/srv/repo/packages/api", { path: "/srv/repo", repository: true }],
-      ["/srv/repo/link-other", { path: "/srv/other-repo", repository: true }],
-      ["/srv/repo/link-etc", { path: "/srv/repo/link-etc", repository: false }],
+    const sshRealpathMap = new Map<string, string | null>([
+      ["/home/remote/.yuki-remote", "/home/remote/.yuki-remote"],
+      ["/home/remote/.yuki-remote/swarms", "/home/remote/.yuki-remote/swarms"],
+      ["/srv/repo", "/srv/repo"],
+      ["/srv/repo/packages/api", "/srv/repo/packages/api"],
+      ["/srv/repo/file.txt", null],
+      ["/srv/repo/missing", null],
+      ["/srv/repo/link-other", "/srv/other-repo"],
+      ["/srv/repo/link-etc", "/etc"],
+      ["/srv/nongit", "/srv/nongit"],
+      ["/srv/nongit/sub", "/srv/nongit/sub"],
+      ["/srv/nongit/link-etc", "/etc"],
+      ["/srv/nongit/link-ssh", "/home/remote/.ssh"],
+      ["/srv/nongit/link-data", "/home/remote/.yuki-remote/swarms"],
+      ["/etc", "/etc"],
     ]);
 
     const cwdAdapter = new SetsunaSwarmAdapter({
       dataDir,
       primary: { id: "primary" },
       store: {
-        value: () => undefined,
         run: () => ({ changes: 1 }),
       },
       engine: {
@@ -1392,43 +1670,13 @@ describe("SetsunaSwarmAdapter", () => {
       bindings: {
         resolve: async () => ({ id: "unused" }),
       },
-      machineOf: (): SwarmAdapterMachine => {
-        function place(op: FakePlaceMkdirOp): Promise<FakePlaceMkdirResult>;
-        function place(op: FakePlaceResolveOp): Promise<FakePlaceResolveResult>;
-        async function place(
-          op: SwarmAdapterPlaceOp,
-        ): Promise<FakePlaceMkdirResult | FakePlaceResolveResult> {
-          if (op.op === "resolve") {
-            const hit = sshResolveMap.get(op.path) ?? {
-              exists: false,
-              directory: false,
-            };
-            return {
-              path: hit.path ?? op.path,
-              display: hit.path ?? op.path,
-              exists: hit.exists,
-              directory: hit.directory,
-            };
-          }
-          return {
-            path: "/home/remote/.yuki-remote",
-            display: "~/.yuki-remote",
-          };
-        }
-        return {
-          rules: async () => new PathRules("posix", "/home/remote"),
-          place,
-          directoryAt: async (raw) => {
-            const hit = sshDirectoryAtMap.get(raw);
-            if (hit === undefined) {
-              throw new Error(`unexpected directoryAt(${raw})`);
-            }
-            return hit;
-          },
-          git: async () => ({ ok: false, why: "refused", said: "unused" }),
-          discard: async () => {},
-        };
-      },
+      machineOf: (): SwarmAdapterMachine => ({
+        rules: async () => new PathRules("posix", "/home/remote"),
+        place: defaultFakePlace,
+        realpath: async (raw) => sshRealpathMap.get(raw) ?? null,
+        git: async () => ({ ok: false, why: "refused", said: "unused" }),
+        discard: async () => {},
+      }),
     });
 
     // Primary: second project dir subdir allowed, outside / file / symlink / dataDir refused.
@@ -1463,7 +1711,8 @@ describe("SetsunaSwarmAdapter", () => {
       }
     }
 
-    // SSH: valid subdir allowed; non-dir, missing, remote data dir, outside, symlink-to-other-repo, symlink-to-non-repo refused.
+    // SSH: valid git subdir AND non-git subdir allowed; non-dir, missing, remote data dir, outside,
+    // symlink-to-other-repo, and non-git symlink escapes to /etc, ~/.ssh, or ~/.yuki-remote refused.
     const okSsh = await cwdAdapter.resolveAllowedCwd({
       rawCwd: "/srv/repo/packages/./api",
       machineId: "ssh-1",
@@ -1474,6 +1723,16 @@ describe("SetsunaSwarmAdapter", () => {
     });
     expect(okSsh).toBe("/srv/repo/packages/api");
 
+    const okSshNonGit = await cwdAdapter.resolveAllowedCwd({
+      rawCwd: "sub",
+      machineId: "ssh-1",
+      conversationId: "c1",
+      projectId: multiProject.id,
+      swarmCwd: "/srv/nongit",
+      anchorCwd: "/srv/nongit",
+    });
+    expect(okSshNonGit).toBe("/srv/nongit/sub");
+
     for (const badSsh of [
       "/srv/repo\0bad",
       "/srv/repo/file.txt",
@@ -1482,6 +1741,9 @@ describe("SetsunaSwarmAdapter", () => {
       "/etc",
       "/srv/repo/link-other",
       "/srv/repo/link-etc",
+      "/srv/nongit/link-etc",
+      "/srv/nongit/link-ssh",
+      "/srv/nongit/link-data",
     ]) {
       let err: unknown = undefined;
       try {
@@ -1501,6 +1763,42 @@ describe("SetsunaSwarmAdapter", () => {
         expect(err.status).toBe(403);
         expect(err.code).toBe("bad_cwd");
       }
+    }
+
+    // Task worktree containment: owning task's own worktree under dataDir is allowed,
+    // while sibling task worktrees and `<dataDir>/swarms` remain blocked (403 bad_cwd).
+    const ownSub = path.join(f.taskWorktree, "src");
+    const otherTaskWorktree = path.join(f.dir, "worktrees", "task-other");
+    mkdirSync(ownSub, { recursive: true });
+    mkdirSync(otherTaskWorktree, { recursive: true });
+    const okTaskWorktree = await f.adapter.resolveAllowedCwd({
+      rawCwd: ownSub,
+      machineId: "primary",
+      conversationId: "conv-task-swarm",
+      taskId: "task-swarm",
+      projectId: "proj-1",
+      swarmCwd: f.taskWorktree,
+      anchorCwd: f.taskWorktree,
+    });
+    expect(okTaskWorktree.endsWith(path.join("task-swarm", "src"))).toBe(true);
+    let siblingErr: unknown = undefined;
+    try {
+      await f.adapter.resolveAllowedCwd({
+        rawCwd: otherTaskWorktree,
+        machineId: "primary",
+        conversationId: "conv-task-swarm",
+        taskId: "task-swarm",
+        projectId: "proj-1",
+        swarmCwd: f.taskWorktree,
+        anchorCwd: f.taskWorktree,
+      });
+    } catch (error: unknown) {
+      siblingErr = error;
+    }
+    expect(siblingErr).toBeInstanceOf(SwarmError);
+    if (siblingErr instanceof SwarmError) {
+      expect(siblingErr.status).toBe(403);
+      expect(siblingErr.code).toBe("bad_cwd");
     }
   });
 });

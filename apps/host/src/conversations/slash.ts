@@ -14,7 +14,7 @@
  * otherwise. Anything after the name stays text: `compact` takes no instructions.
  */
 
-const HOST_COMMANDS = new Set(["clear", "new", "swarm"]);
+const HOST_COMMANDS = new Set(["clear", "new"]);
 const SLASH_NAME = /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]*$/u;
 
 function usableSlashName(
@@ -32,7 +32,7 @@ function usableSlashName(
 /**
  * The prompt to give the runtime, when `text` is one slash command and nothing
  * else. Undefined when it is ordinary talk, more than one line, `/clear` /
- * `/new` / `/swarm`, or an active host-intercepted plugin slash command.
+ * `/new`, or an active host-intercepted plugin slash command.
  */
 export function runtimeSlash(
   text: string,
@@ -80,18 +80,6 @@ export function pluginSlash(
   return { name, args: match[2]?.trim() ?? "" };
 }
 
-/**
- * Match a host-handled `/swarm [goal]` invocation (case-insensitive, supports single-line and
- * multi-line goals). Returns `undefined` for non-matching text or prefixes like `/swarmx`.
- */
-export function swarmSlash(text: string): { goal: string } | undefined {
-  const match = /^\/swarm(?:\s+([\s\S]*))?$/iu.exec(text.trim());
-  if (match === null) {
-    return undefined;
-  }
-  return { goal: (match[1] ?? "").trim() };
-}
-
 /** `/compact` with no argument: `Session.compact`, not a prompt that happens to start that way. */
 export function bareCompact(command: string): boolean {
   return command.trim().toLowerCase() === "/compact";
@@ -105,19 +93,11 @@ export interface SlashEntry {
   uncertain?: boolean;
 }
 
-/** Built-in host slash entry advertised in eligible single-agent chats. */
-export const SWARM_SLASH_ENTRY: Readonly<SlashEntry> = {
-  name: "swarm",
-  description: "Start or coordinate a multi-agent swarm on a shared board",
-  argumentHint: "<goal>",
-};
-
 /**
  * Slash names a person can type: host plugin commands (highest precedence), then the runtime's
- * commands, then skills a person may invoke. Reserved host built-ins (such as `/swarm`) are
- * filtered out here and prepended by `conversations.commands` when eligible. A skill the runtime
- * marked `userInvocable: false` stays out. A name already offered is not listed twice. Names are
- * stored without a leading slash.
+ * commands, then skills a person may invoke. Reserved host built-ins (`/clear`, `/new`) are
+ * filtered out here. A skill the runtime marked `userInvocable: false` stays out. A name already
+ * offered is not listed twice. Names are stored without a leading slash.
  */
 export function slashCatalog(
   commands: readonly {

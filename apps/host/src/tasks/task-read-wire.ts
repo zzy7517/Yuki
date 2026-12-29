@@ -107,6 +107,16 @@ export function registerAgentSwitch(
           "Finish the pending work before switching agents.",
         );
       }
+      if (
+        previous !== next &&
+        (task.executionMode === "swarm" ||
+          deps.swarms?.isSwarmConversation(id) === true)
+      ) {
+        throw new Refusal(
+          "swarm_active",
+          "Cannot switch executor agent while a Swarm is active on this task.",
+        );
+      }
       if (agents.require(next).systemRole) {
         throw new Refusal("unknown_agent", "Choose a project agent.");
       }
@@ -126,6 +136,9 @@ export function registerAgentSwitch(
             engine.conversations.switchProjectAgent(id, next);
           }
         });
+        if (previous === next && override !== undefined) {
+          deps.swarms?.syncMemberModel(id, model ?? null);
+        }
         wire.pushNow("tasks");
         wire.pushNow(`tasks.${task.id}`);
         wire.pushNow(`conversations.${id}`);

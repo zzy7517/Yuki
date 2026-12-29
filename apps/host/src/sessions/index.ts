@@ -84,17 +84,17 @@ export class Sessions {
   readonly turnRows;
   readonly onTaskOutput;
   readonly observedCommands;
-  readonly open;
-  readonly run;
-  readonly compact;
+  readonly open: SessionTurns["open"];
+  readonly run: SessionTurns["run"];
+  readonly compact: SessionTurns["compact"];
   readonly forTurn;
   readonly of;
   ensure: SessionContexts["ensure"];
   readonly prepareHandoff;
   readonly markTold;
   readonly oneshot;
-  readonly resumeTask;
-  readonly resumeChat;
+  readonly resumeTask: SessionRecovery["resumeTask"];
+  readonly resumeChat: SessionRecovery["resumeChat"];
   readonly rejoinBackground;
   readonly detachRemote;
   readonly answerQuestion;
@@ -121,6 +121,10 @@ export class Sessions {
   readonly releaseAgent;
   readonly releaseProfile;
   readonly releaseIdleConversation;
+  readonly releaseConversationOnIdle;
+  readonly beginRun;
+  readonly endRun;
+  readonly flushDeferredRelease;
   readonly releaseProject;
   readonly clearConversation;
   readonly retireIdleConversation;
@@ -200,17 +204,127 @@ export class Sessions {
     );
     this.onTaskOutput = connections.onTaskOutput.bind(connections);
     this.observedCommands = connections.observedCommands.bind(connections);
-    this.open = turns.open.bind(turns);
-    this.run = turns.run.bind(turns);
-    this.compact = turns.compact.bind(turns);
+    this.open = async (
+      ...args: Parameters<SessionTurns["open"]>
+    ): ReturnType<SessionTurns["open"]> => {
+      const record = args[0];
+      const convId =
+        record.purpose === "chat" && record.conversationId !== null
+          ? record.conversationId
+          : null;
+      if (convId !== null) {
+        retirement.beginOpen(convId);
+      }
+      let failed = false;
+      try {
+        return await turns.open(...args);
+      } catch (error) {
+        failed = true;
+        throw error;
+      } finally {
+        if (convId !== null) {
+          retirement.endOpen(convId, { failed });
+        }
+      }
+    };
+    this.run = async (
+      ...args: Parameters<SessionTurns["run"]>
+    ): ReturnType<SessionTurns["run"]> => {
+      const record = args[0];
+      const convId =
+        record.purpose === "chat" && record.conversationId !== null
+          ? record.conversationId
+          : null;
+      if (convId !== null) {
+        retirement.beginRun(convId);
+      }
+      try {
+        return await turns.run(...args);
+      } finally {
+        if (convId !== null) {
+          retirement.endRun(convId);
+        }
+      }
+    };
+    this.compact = async (
+      ...args: Parameters<SessionTurns["compact"]>
+    ): ReturnType<SessionTurns["compact"]> => {
+      const record = args[0];
+      const convId =
+        record.purpose === "chat" && record.conversationId !== null
+          ? record.conversationId
+          : null;
+      if (convId !== null) {
+        retirement.beginRun(convId);
+      }
+      try {
+        return await turns.compact(...args);
+      } finally {
+        if (convId !== null) {
+          retirement.endRun(convId);
+        }
+      }
+    };
     this.forTurn = contexts.forTurn.bind(contexts);
     this.of = contexts.of.bind(contexts);
     this.ensure = contexts.ensure.bind(contexts);
     this.prepareHandoff = contexts.prepareHandoff.bind(contexts);
     this.markTold = contexts.markTold.bind(contexts);
     this.oneshot = contexts.oneshot.bind(contexts);
-    this.resumeTask = recovery.resumeTask.bind(recovery);
-    this.resumeChat = recovery.resumeChat.bind(recovery);
+    this.resumeTask = async (
+      ...args: Parameters<SessionRecovery["resumeTask"]>
+    ): ReturnType<SessionRecovery["resumeTask"]> => {
+      const record = args[0];
+      const convId =
+        record.purpose === "chat" && record.conversationId !== null
+          ? record.conversationId
+          : null;
+      if (convId !== null) {
+        retirement.beginOpen(convId);
+      }
+      let failed = false;
+      try {
+        const result = await recovery.resumeTask(...args);
+        if ("gone" in result) {
+          failed = true;
+        }
+        return result;
+      } catch (error) {
+        failed = true;
+        throw error;
+      } finally {
+        if (convId !== null) {
+          retirement.endOpen(convId, { failed });
+        }
+      }
+    };
+    this.resumeChat = async (
+      ...args: Parameters<SessionRecovery["resumeChat"]>
+    ): ReturnType<SessionRecovery["resumeChat"]> => {
+      const record = args[0];
+      const convId =
+        record.purpose === "chat" && record.conversationId !== null
+          ? record.conversationId
+          : null;
+      if (convId !== null) {
+        retirement.beginOpen(convId);
+      }
+      let failed = false;
+      try {
+        const result = await recovery.resumeChat(...args);
+        if ("gone" in result) {
+          failed = true;
+        }
+        return result;
+      } catch (error) {
+        failed = true;
+        throw error;
+      } finally {
+        if (convId !== null) {
+          retirement.endOpen(convId, { failed });
+        }
+      }
+    };
     this.rejoinBackground = recovery.rejoinBackground.bind(recovery);
     this.detachRemote = recovery.detachRemote.bind(recovery);
     this.answerQuestion = controls.answerQuestion.bind(controls);
@@ -239,6 +353,12 @@ export class Sessions {
     this.releaseProfile = retirement.releaseProfile.bind(retirement);
     this.releaseIdleConversation =
       retirement.releaseIdleConversation.bind(retirement);
+    this.releaseConversationOnIdle =
+      retirement.releaseConversationOnIdle.bind(retirement);
+    this.beginRun = retirement.beginRun.bind(retirement);
+    this.endRun = retirement.endRun.bind(retirement);
+    this.flushDeferredRelease =
+      retirement.flushDeferredRelease.bind(retirement);
     this.releaseProject = retirement.releaseProject.bind(retirement);
     this.clearConversation = retirement.clearConversation.bind(retirement);
     this.retireIdleConversation =

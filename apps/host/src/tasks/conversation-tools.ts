@@ -10,7 +10,9 @@ import type { WorkerRuntime } from "./worker-runtime";
 import {
   type BoardTaskDetail,
   type BoardTaskView,
+  type TaskActor,
   type TaskDraftData,
+  type TaskExecutionMode,
   askedDelivery,
   COMMENT_DELIVERIES,
   INBOX_ITEM_KINDS,
@@ -199,7 +201,15 @@ export interface ConversationToolDeps {
         request: () => string | null;
       }) => HostTool[])
     | undefined;
+  /** Switch an eligible leaf task one-way into Swarm mode (Global Leader only). */
+  enableSwarm?:
+    | ((taskId: string, actor: TaskActor) => Promise<BoardTaskDetail>)
+    | undefined;
 }
+
+/** Global Leader-only supplement mounted only when `enable_task_swarm` is present. */
+export const GLOBAL_LEADER_SWARM_INSTRUCTIONS =
+  'For parallelizable leaf tasks that benefit from multi-agent coordination, pass `execution_mode: "swarm"` on `draft_task`, or call `enable_task_swarm` on an eligible existing non-archived, non-finished leaf task (no subtasks) to switch it one-way into Swarm mode.';
 
 /**
  * Concise cross-tool supplement sent on the MCP server once per session.
@@ -347,6 +357,16 @@ export function conversationTools(
         ? undefined
         : deps.projects.get(who.projectId);
   };
+  const role = (): "global" | undefined =>
+    leaderRole(
+      {
+        agentId: who.agentId,
+        project: boundProject(),
+        conversationId: maybeConversation()?.id ?? null,
+      },
+      deps.globalLeader?.() ?? null,
+    );
+  const leaderAtOpen = role();
   /** A general chat lives in its agent's own `agent_home` rather than in a code project. */
   const isGeneralChat = (): boolean => {
     const project = boundProject();
@@ -919,7 +939,9 @@ export function conversationTools(
       "draft the user confirms or, when they have turned drafts off in the settings, the task " +
       "itself. Write the goal, known facts/boundaries, and acceptance for a reader who knows " +
       `nothing else. ${PROPOSAL_CONSTRAINTS_RULE}`,
-    inputSchema: proposalSchema("chat"),
+    inputSchema: proposalSchema("chat", {
+      allowSwarm: leaderAtOpen === "global",
+    }),
     async handler(input) {
       try {
         const source = conversation().id;
@@ -931,8 +953,27 @@ export function conversationTools(
         currentBudget();
         const { title, description, askedAssignee, askedProject } =
           proposalText(input, "chat");
+        const rawExecutionMode =
+          stringOf(input, "execution_mode")?.trim() ?? "";
+        if (
+          rawExecutionMode !== "" &&
+          rawExecutionMode !== "single" &&
+          rawExecutionMode !== "swarm"
+        ) {
+          throw new Error('execution_mode must be "single" or "swarm"');
+        }
+        const executionMode: TaskExecutionMode | undefined =
+          rawExecutionMode === "swarm" ? "swarm" : undefined;
+        if (executionMode === "swarm" && role() !== "global") {
+          throw new Error("Only the global Leader can create a Swarm task.");
+        }
         const askedParent = stringOf(input, "parent")?.trim() ?? "";
         const parent = askedParent === "" ? undefined : taskOf(askedParent);
+        if (parent !== undefined && parent.executionMode === "swarm") {
+          throw new Error(
+            "Swarm tasks manage parallel work via Swarm workers and cannot have subtasks.",
+          );
+        }
         let targetProject: ProjectRecord | undefined;
         if (askedProject !== "") {
           targetProject = resolveProject(askedProject);
@@ -1018,6 +1059,7 @@ export function conversationTools(
         }
         const data: TaskDraftData = {
           ...proposalExecution(input, selected),
+          ...(executionMode === undefined ? {} : { executionMode }),
           title,
           description,
           ...start,
@@ -1326,22 +1368,48 @@ export function conversationTools(
     },
   };
 
+  const enableTaskSwarmTool: HostTool = {
+    name: "enable_task_swarm",
+    description:
+      "Switch an eligible non-archived, non-finished leaf task (no subtasks) one-way from single mode into Swarm mode so its execution conversation becomes a Swarm Coordinator. Global Leader only.",
+    inputSchema: schema(
+      {
+        task: {
+          type: "string",
+          description: "The task's number (12 or #12) or id",
+        },
+      },
+      ["task"],
+      true,
+    ),
+    async handler(input) {
+      try {
+        if (role() !== "global") {
+          throw new Error(
+            "Only the global Leader can switch a task to Swarm mode.",
+          );
+        }
+        const task = taskOf(stringOf(input, "task") ?? "");
+        const updated = await deps.enableSwarm?.(task.id, {
+          kind: "agent",
+          agentId: who.agentId,
+        });
+        if (updated === undefined) {
+          throw new Error("Swarm mode is unavailable on this host.");
+        }
+        return `Switched #${updated.number} "${updated.title}" to Swarm mode. Its execution conversation is now the Swarm Coordinator.`;
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  };
+
   const here = {
     agentId: who.agentId,
     conversation: maybeConversation,
     project: boundProject,
     request: () => who.request?.() ?? null,
   };
-  const role = (): "global" | undefined =>
-    leaderRole(
-      {
-        agentId: who.agentId,
-        project: boundProject(),
-        conversationId: maybeConversation()?.id ?? null,
-      },
-      deps.globalLeader?.() ?? null,
-    );
-  const leaderAtOpen = role();
   const canLocate =
     leaderAtOpen === "global" && deps.sessionLocator !== undefined;
 
@@ -1400,6 +1468,9 @@ export function conversationTools(
         ]
       : []),
     draftTask,
+    ...(leaderAtOpen === "global" && deps.enableSwarm !== undefined
+      ? [enableTaskSwarmTool]
+      : []),
     commentTask,
     listInbox,
     inboxUnread,

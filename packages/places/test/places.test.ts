@@ -487,6 +487,7 @@ describe("resolve", () => {
       display: "~",
       exists: true,
       directory: true,
+      realPath: at,
     });
     expect(await places.resolve("~/f")).toMatchObject({
       exists: true,
@@ -508,6 +509,58 @@ describe("resolve", () => {
     });
     await expect(win.resolve("/home/ada")).rejects.toMatchObject({
       failure: { code: "invalid" },
+    });
+  });
+
+  it("populates physical realPath for symlinked directories and omits it for files or missing paths", async () => {
+    const at = await home();
+    const external = await home();
+    await dirs(at, ["project"]);
+    await writeFile(join(at, "note.txt"), "hi");
+    await symlink(external, join(at, "project", "escape"));
+    await symlink(join(at, "note.txt"), join(at, "project", "file-link"));
+    await symlink(join(at, "does-not-exist"), join(at, "project", "broken"));
+
+    const places = new Places({ home: at, os: "linux", run: programs().run });
+    expect(await places.resolve("~/project/escape")).toEqual({
+      path: join(at, "project", "escape"),
+      display: "~/project/escape",
+      exists: true,
+      directory: true,
+      realPath: external,
+    });
+    const fileResolved = await places.resolve("~/project/file-link");
+    expect(fileResolved).toEqual({
+      path: join(at, "project", "file-link"),
+      display: "~/project/file-link",
+      exists: true,
+      directory: false,
+    });
+    expect(fileResolved.realPath).toBeUndefined();
+
+    const brokenResolved = await places.resolve("~/project/broken");
+    expect(brokenResolved.exists).toBe(false);
+    expect(brokenResolved.directory).toBe(false);
+    expect(brokenResolved.realPath).toBeUndefined();
+
+    // When the filesystem adapter's realpath throws, resolve still succeeds without realPath.
+    const throwingFs = {
+      ...fakeFs("posix", ["/home/ada/project"]),
+      async realpath() {
+        throw new Error("EACCES");
+      },
+    };
+    const fallback = new Places({
+      home: "/home/ada",
+      os: "linux",
+      fs: throwingFs,
+      run: programs().run,
+    });
+    expect(await fallback.resolve("~/project")).toEqual({
+      path: "/home/ada/project",
+      display: "~/project",
+      exists: true,
+      directory: true,
     });
   });
 });

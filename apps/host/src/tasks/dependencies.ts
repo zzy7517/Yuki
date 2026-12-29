@@ -16,6 +16,12 @@ export interface TaskServices {
 }
 
 export interface TasksDeps extends TaskMachineHost, TaskConversationHost {
+  sessions: TaskConversationHost["sessions"] & {
+    releaseConversationOnIdle(
+      conversationId: string,
+      options?: { readonly defer?: boolean | undefined },
+    ): Promise<void>;
+  };
   store: Store;
   wire: Wire;
   settings: Settings;

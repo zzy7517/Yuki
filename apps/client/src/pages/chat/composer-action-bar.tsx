@@ -175,6 +175,8 @@ export interface ComposerActionBarProps {
   editingQueued?: boolean;
   onSend: () => void;
   onStop?: () => void;
+  stopLabel?: string | undefined;
+  stopTooltip?: string | undefined;
   children?: JSX.Element;
 }
 
@@ -395,8 +397,8 @@ export function ComposerActionBar(props: ComposerActionBarProps): JSX.Element {
       >
         <If when={inlineStop()}>
           <Button
-            label={uiText("composerStopReply")}
-            tooltip={uiText("composerStopReplyShortcut")}
+            label={props.stopLabel ?? uiText("composerStopReply")}
+            tooltip={props.stopTooltip ?? uiText("composerStopReplyShortcut")}
             icon="stop"
             iconOnly
             tone="plain"
@@ -440,8 +442,8 @@ export function ComposerActionBar(props: ComposerActionBarProps): JSX.Element {
           }
         >
           <Button
-            label={uiText("composerStopReply")}
-            tooltip={uiText("composerStopReplyShortcut")}
+            label={props.stopLabel ?? uiText("composerStopReply")}
+            tooltip={props.stopTooltip ?? uiText("composerStopReplyShortcut")}
             icon="stop"
             iconOnly
             size={control.lg}

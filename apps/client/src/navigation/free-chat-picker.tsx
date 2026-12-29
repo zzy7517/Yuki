@@ -20,7 +20,6 @@ import {
 } from "../ui";
 import { GroupRow } from "./chat-list-rows";
 import { GroupMenu } from "./group-actions";
-import { SwarmNestedMembers } from "./swarm-members";
 import type { ChatActions } from "./chat-actions";
 import type { FreeChatsProps } from "./chat-list-props";
 import type { FreeChatList } from "./free-chat-list";
@@ -38,8 +37,7 @@ export function FreeChatPicker(input: {
   const { menu, renaming, resetting, archive } = input.actions;
   const { phone, createLabel, running, recentAt, door, host } =
     input.list.catalog;
-  const { drag, draggable, subtitleOf, chats, filtered, query, swarmChildren } =
-    input.list;
+  const { drag, draggable, subtitleOf, chats, filtered, query } = input.list;
   const c = colors();
   const text = useText();
   function startNew(): void {
@@ -127,58 +125,33 @@ export function FreeChatPicker(input: {
             )}
           </If>
         );
-        const nestedMembers = (): ReturnType<typeof swarmChildren> =>
-          swarmChildren(chat().id);
         return (
-          <>
-            <GroupRow
-              testID={`free-chat-${chat().id}`}
-              group={chat()}
-              subtitle={subtitleOf(chat())}
-              layout={props.layout}
-              running={!phone() && running(chat())}
-              activityAt={recentAt(chat())}
-              note={door() === chat().id ? leaderName(host) : undefined}
-              selected={props.selected === chat().id}
-              onPress={() => {
-                openItem(chat());
-              }}
-              onMenu={(at) => {
-                menu.set({ id: chat().id, at });
-              }}
-              drag={{
-                active: () => drag.active() === chat().id,
-                enabled: draggable,
-                register: (view) => {
-                  drag.register(chat().id, view);
-                },
-                gesture: held,
-              }}
-            >
-              {renderGroupMenu(chat())}
-            </GroupRow>
-            <If when={query().trim() === "" && nestedMembers().length > 0}>
-              <SwarmNestedMembers
-                coordinatorId={chat().id}
-                children={nestedMembers()}
-                selected={props.selected}
-                layout={props.layout}
-                onConversation={(id) => {
-                  const found = chats().find((item) => item.id === id);
-                  if (found !== undefined) {
-                    openItem(found);
-                  } else {
-                    show(false);
-                    props.onConversation(id);
-                  }
-                }}
-                onMenu={(chatId, at) => {
-                  menu.set({ id: chatId, at });
-                }}
-                renderMenu={renderGroupMenu}
-              />
-            </If>
-          </>
+          <GroupRow
+            testID={`free-chat-${chat().id}`}
+            group={chat()}
+            subtitle={subtitleOf(chat())}
+            layout={props.layout}
+            running={!phone() && running(chat())}
+            activityAt={recentAt(chat())}
+            note={door() === chat().id ? leaderName(host) : undefined}
+            selected={props.selected === chat().id}
+            onPress={() => {
+              openItem(chat());
+            }}
+            onMenu={(at) => {
+              menu.set({ id: chat().id, at });
+            }}
+            drag={{
+              active: () => drag.active() === chat().id,
+              enabled: draggable,
+              register: (view) => {
+                drag.register(chat().id, view);
+              },
+              gesture: held,
+            }}
+          >
+            {renderGroupMenu(chat())}
+          </GroupRow>
         );
       }}
     </Each>

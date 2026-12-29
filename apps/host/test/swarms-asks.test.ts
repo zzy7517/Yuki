@@ -35,6 +35,7 @@ class AsksFakeAdapter implements SwarmRuntimeAdapter {
       machineId: "primary",
       cwd: "/repo",
       projectId: "proj-1",
+      taskId: "task-1",
     });
     this.probes.set("coord-conv", makeProbe("idle"));
   }
@@ -331,7 +332,7 @@ describe("OpenAsks & noteAnswer parity (Alma asks_test.go #25-#31)", () => {
     expect(h.asksOf(added.swarm)).toEqual([question.post.seq]);
 
     // End() clears open asks.
-    h.service.end(youActor, { swarmId: added.swarm });
+    await h.service.end(youActor, { swarmId: added.swarm });
     expect(h.asksOf(added.swarm)).toEqual([]);
   });
 

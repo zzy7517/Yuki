@@ -5,16 +5,11 @@
 import {
   isAgentRuntime,
   type AgentFields,
+  type BoardTaskStatus,
   type MachinePlaceOp,
-  type MachinePlaceResults,
+  type TaskExecutionMode,
 } from "@yuki/client-contracts";
-import { isList, isRecord } from "@yuki/json";
 import { scopedModel, type AgentSnapshot, type Agents } from "../agents";
-import {
-  canSwarmConversation,
-  directRecipient,
-  type ConversationStoreValueReader,
-} from "../conversations/scope";
 import type {
   ConversationRecord,
   Conversations,
@@ -28,12 +23,13 @@ import {
   type Projects,
 } from "../projects";
 import { resolveAssignee } from "../tasks/assignee";
+import { stripRuntimeModelPrefix } from "./core";
 import {
-  isPathWithin,
-  normalizePathForCompare,
   resolvePathAgainst,
+  validateContainedCwd,
   validateLocalCwd,
 } from "./store";
+import { isActiveSwarmTask, resolveTaskExecutionCwd } from "./task-policy";
 import {
   SwarmError,
   type SwarmBlockedKind,
@@ -73,17 +69,7 @@ export type SwarmAdapterPlaceOp = Extract<
 >;
 
 export interface SwarmAdapterMachine extends SwarmWorkingCopyMachine {
-  readonly place: {
-    (
-      op: Extract<MachinePlaceOp, { op: "mkdir" }>,
-    ): Promise<MachinePlaceResults["mkdir"]>;
-    (
-      op: Extract<MachinePlaceOp, { op: "resolve" }>,
-    ): Promise<MachinePlaceResults["resolve"]>;
-  };
-  readonly directoryAt: (
-    raw: string,
-  ) => Promise<{ path: string; repository: boolean }>;
+  readonly realpath: (raw: string) => Promise<string | null>;
 }
 
 export type SwarmAdapterMachineOf = (machineId: string) => SwarmAdapterMachine;
@@ -92,17 +78,53 @@ export interface SwarmResolveCwdInput {
   readonly rawCwd: string;
   readonly machineId: string;
   readonly conversationId: string;
+  readonly taskId?: string | null | undefined;
   readonly projectId: string | null;
   readonly swarmCwd: string | null;
   readonly anchorCwd: string | null;
 }
 
+export interface SwarmAdapterTaskRecord {
+  readonly id: string;
+  readonly status: BoardTaskStatus;
+  readonly executionMode: TaskExecutionMode;
+  readonly archivedAt: number | null;
+  readonly assigneeAgent: string | null;
+  readonly modelOverride?: string | null | undefined;
+  readonly createdBy: { readonly agentId: string | null };
+  readonly projectId: string | null;
+  readonly layerMachineId?: string | undefined;
+  readonly workspaces: readonly {
+    readonly directoryId: string;
+    readonly path: string | null;
+  }[];
+}
+
+export interface SwarmAdapterTasksBridge {
+  readonly get: (taskId: string) => SwarmAdapterTaskRecord | undefined;
+  readonly waitingForQuestion: (taskId: string) => boolean;
+  readonly hasOpenExecutorRun: (taskId: string) => boolean;
+  readonly deliverCoordinator: (
+    taskId: string,
+    conversationId: string,
+    payload: SwarmDeliveryPayload,
+    commitDelivery?: () => void,
+  ) => boolean;
+  readonly setModelOverride?:
+    | ((taskId: string, model: string | null) => void)
+    | undefined;
+  readonly onSwarmReopened?: ((taskId: string) => void) | undefined;
+  readonly isPlan?: ((taskId: string) => boolean) | undefined;
+  readonly isBugReviewTask?: ((taskId: string) => boolean) | undefined;
+}
+
 export interface SetsunaSwarmAdapterDeps {
   readonly dataDir: string;
   readonly primary: { readonly id: string };
-  readonly store: ConversationStoreValueReader & {
+  readonly store: {
     run(sql: string, ...params: unknown[]): unknown;
   };
+  readonly tasks?: SwarmAdapterTasksBridge | undefined;
   readonly engine: {
     isLaneBusy(conversationId: string, agentId: string): boolean;
     deliver(
@@ -135,12 +157,6 @@ export interface SetsunaSwarmAdapterDeps {
     resolve(input: Partial<AgentFields>): Promise<{ readonly id: string }>;
   };
   readonly machineOf: SwarmAdapterMachineOf;
-  readonly globalLeader?:
-    | (() => {
-        readonly conversationId: string;
-        readonly agentId: string;
-      } | null)
-    | undefined;
   readonly sshOnline?: ((machineId: string) => boolean) | undefined;
   readonly branchPrefix?: SwarmBranchPrefixHook | undefined;
   /** Publishes newly created worker conversations so clients see them immediately. */
@@ -206,17 +222,6 @@ function tryScopedModel(
   }
 }
 
-function stripRuntimePrefix(
-  runtime: string,
-  model: string | null | undefined,
-): string | null {
-  if (model === null || model === undefined || model === "") {
-    return null;
-  }
-  const prefix = `${runtime}:`;
-  return model.startsWith(prefix) ? model.slice(prefix.length) : model;
-}
-
 function normalizeScopedModel(runtime: string, rawModel: string): string {
   const trimmed = rawModel.trim();
   const prefix = `${runtime}:`;
@@ -224,11 +229,12 @@ function normalizeScopedModel(runtime: string, rawModel: string): string {
 }
 
 function extractActivityFromEntry(entry: unknown): string | null {
-  if (!isRecord(entry)) {
+  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
     return null;
   }
+  const fields = new Map<string, unknown>(Object.entries(entry));
   for (const key of ["title", "label", "tool", "name", "summary"]) {
-    const value = entry[key];
+    const value = fields.get(key);
     if (typeof value === "string" && value.trim() !== "") {
       return clipActivity(value);
     }
@@ -237,17 +243,19 @@ function extractActivityFromEntry(entry: unknown): string | null {
 }
 
 function extractRowActivity(row: MessageRecord): string | null {
-  if (isList(row.data.activity) && row.data.activity.length > 0) {
-    for (let i = row.data.activity.length - 1; i >= 0; i -= 1) {
-      const label = extractActivityFromEntry(row.data.activity[i]);
+  const activity = row.data.activity;
+  if (Array.isArray(activity) && activity.length > 0) {
+    for (let i = activity.length - 1; i >= 0; i -= 1) {
+      const label = extractActivityFromEntry(activity[i]);
       if (label !== null) {
         return label;
       }
     }
   }
-  if (isList(row.data.process) && row.data.process.length > 0) {
-    for (let i = row.data.process.length - 1; i >= 0; i -= 1) {
-      const label = extractActivityFromEntry(row.data.process[i]);
+  const process = row.data.process;
+  if (Array.isArray(process) && process.length > 0) {
+    for (let i = process.length - 1; i >= 0; i -= 1) {
+      const label = extractActivityFromEntry(process[i]);
       if (label !== null) {
         return label;
       }
@@ -322,6 +330,34 @@ function resolveConversationDirectories(
   return matched.length > 0 ? matched : all;
 }
 
+function taskExecutorOf(
+  task: SwarmAdapterTaskRecord | undefined,
+): string | null {
+  if (task === undefined) {
+    return null;
+  }
+  if (task.assigneeAgent !== null && task.assigneeAgent !== "") {
+    return task.assigneeAgent;
+  }
+  return task.createdBy.agentId;
+}
+
+function effectiveModelOverrideOf(
+  conv: ConversationRecord | undefined,
+  task: SwarmAdapterTaskRecord | undefined,
+): string | undefined {
+  if (task !== undefined) {
+    return task.modelOverride !== undefined &&
+      task.modelOverride !== null &&
+      task.modelOverride !== ""
+      ? task.modelOverride
+      : undefined;
+  }
+  return conv?.modelOverride !== undefined && conv.modelOverride !== ""
+    ? conv.modelOverride
+    : undefined;
+}
+
 /** Setsuna host adapter implementing `SwarmRuntimeAdapter`. */
 export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
   readonly #deps: SetsunaSwarmAdapterDeps;
@@ -330,19 +366,58 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
     this.#deps = deps;
   }
 
+  taskStatus(taskId: string): BoardTaskStatus | undefined {
+    return this.#deps.tasks?.get(taskId)?.status;
+  }
+
+  onSwarmReopened(taskId: string): void {
+    this.#deps.tasks?.onSwarmReopened?.(taskId);
+  }
+
   canSwarm(conversationId: string): boolean {
     const conv = this.#deps.conversations.get(conversationId);
-    if (conv === undefined) {
+    if (conv === undefined || conv.archived) {
       return false;
     }
     const project = this.#deps.projects.get(conv.projectId);
-    return canSwarmConversation({
-      conversation: conv,
-      project,
-      globalLeaderId: this.#deps.globalLeader?.()?.conversationId ?? null,
-      agentOf: (id) => this.#deps.agents.get(id),
-      store: this.#deps.store,
-    });
+
+    // 1. Task Swarm Coordinator (`scope === "task"` on an active Swarm leaf task).
+    if (conv.taskId !== undefined && conv.taskId !== "") {
+      const task = this.#deps.tasks?.get(conv.taskId);
+      if (
+        task === undefined ||
+        !isActiveSwarmTask(task) ||
+        this.#deps.tasks?.isPlan?.(task.id) === true ||
+        this.#deps.tasks?.isBugReviewTask?.(task.id) === true
+      ) {
+        return false;
+      }
+      if (project === undefined || project.archived) {
+        return false;
+      }
+      const executorId = taskExecutorOf(task);
+      if (executorId === null || executorId === "") {
+        return false;
+      }
+      const agent = this.#deps.agents.get(executorId);
+      return agent !== undefined && agent.systemRole === null;
+    }
+
+    // 2. Active Swarm worker conversation (`conversation.swarmId` stamped at spawn).
+    if (conv.swarmId !== undefined && conv.swarmId !== "") {
+      if (project?.archived === true) {
+        return false;
+      }
+      const agentId = conv.stewardId;
+      if (agentId === null || agentId === "") {
+        return false;
+      }
+      const agent = this.#deps.agents.get(agentId);
+      return agent !== undefined && agent.systemRole === null;
+    }
+
+    // 3. Ordinary chats cannot start or participate in Swarm mode (ADR-0014).
+    return false;
   }
 
   inspectConversation(
@@ -352,7 +427,14 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
     if (conv === undefined) {
       return undefined;
     }
-    const agentId = directRecipient(conv) ?? conv.stewardId;
+    const taskId =
+      conv.taskId !== undefined && conv.taskId !== "" ? conv.taskId : undefined;
+    const task =
+      taskId !== undefined ? this.#deps.tasks?.get(taskId) : undefined;
+    const fallbackRecipient = conv.ownContext
+      ? conv.stewardId
+      : (conv.directAgentId ?? conv.stewardId);
+    const agentId = taskExecutorOf(task) ?? fallbackRecipient;
     if (agentId === null || agentId === "") {
       return undefined;
     }
@@ -362,8 +444,15 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
     }
     const machineId = agent.machineId ?? this.#deps.primary.id;
     const project = this.#deps.projects.get(conv.projectId);
-    let cwd: string | null = null;
-    if (project !== undefined) {
+    let cwd: string | null =
+      task !== undefined
+        ? resolveTaskExecutionCwd(
+            task,
+            this.#deps.primary.id,
+            this.#deps.dataDir,
+          )
+        : null;
+    if (cwd === null && project !== undefined) {
       const dirs = resolveConversationDirectories(
         conv,
         project,
@@ -372,11 +461,9 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
       );
       cwd = dirs[0]?.path ?? null;
     }
-    const effectiveModel = stripRuntimePrefix(
+    const effectiveModel = stripRuntimeModelPrefix(
       agent.runtime,
-      conv.modelOverride !== undefined && conv.modelOverride !== ""
-        ? conv.modelOverride
-        : agent.model,
+      effectiveModelOverrideOf(conv, task) ?? agent.model,
     );
     return {
       agentId: agent.id,
@@ -385,6 +472,7 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
       machineId,
       cwd,
       projectId: project?.kind === "project" ? project.id : null,
+      ...(taskId !== undefined ? { taskId } : {}),
     };
   }
 
@@ -402,6 +490,23 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
         archived: conv?.archived === true,
         machineOnline,
         agentExists: agent !== undefined,
+        laneBusy: false,
+        hasActiveSession: false,
+        hasCompletedTurn: false,
+        status: "missing",
+      };
+    }
+
+    const isTaskCoord = conv.taskId !== undefined && conv.taskId !== "";
+    const task = isTaskCoord
+      ? this.#deps.tasks?.get(conv.taskId ?? "")
+      : undefined;
+    if (isTaskCoord && (task === undefined || task.archivedAt !== null)) {
+      return {
+        exists: false,
+        archived: task?.archivedAt !== null,
+        machineOnline,
+        agentExists: true,
         laneBusy: false,
         hasActiveSession: false,
         hasCompletedTurn: false,
@@ -431,10 +536,17 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
     const waitingRow = activeRows.find(
       (row) => row.status === "waiting_for_input",
     );
-    if (waitingRow !== undefined) {
-      const hasAsk = this.#deps.engine.questions
-        .pending()
-        .some((question) => question.conversationId === conversationId);
+    if (
+      waitingRow !== undefined ||
+      (task !== undefined &&
+        this.#deps.tasks?.waitingForQuestion(task.id) === true)
+    ) {
+      const hasAsk =
+        (task !== undefined &&
+          this.#deps.tasks?.waitingForQuestion(task.id) === true) ||
+        this.#deps.engine.questions
+          .pending()
+          .some((question) => question.conversationId === conversationId);
       return {
         exists: true,
         archived: false,
@@ -445,11 +557,15 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
         hasCompletedTurn: false,
         status: "blocked",
         blockedKind: hasAsk ? "ask" : "approve",
-        activity: extractRowActivity(waitingRow),
+        activity:
+          waitingRow !== undefined ? extractRowActivity(waitingRow) : null,
       };
     }
 
-    if (laneBusy || activeRows.length > 0) {
+    const openTaskExec =
+      task !== undefined &&
+      this.#deps.tasks?.hasOpenExecutorRun(task.id) === true;
+    if (openTaskExec || laneBusy || activeRows.length > 0) {
       const latestActive = activeRows.at(-1);
       return {
         exists: true,
@@ -509,7 +625,10 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
       }
     }
 
-    if (!hasActiveSession && !hasCompletedTurn) {
+    // An eager or `backlog` Task Swarm Coordinator has not run its first turn yet,
+    // but its execution chat already exists and is ready to wake — report `"idle"`
+    // (`"waiting"`), never `"missing"` (`"starting"` / `"stopped"`).
+    if (!isTaskCoord && !hasActiveSession && !hasCompletedTurn) {
       return {
         exists: true,
         archived: false,
@@ -555,10 +674,14 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
       input.requestedModel !== undefined && input.requestedModel.trim() !== ""
         ? input.requestedModel.trim()
         : undefined;
-    const parentModelOverride =
-      parentConv?.modelOverride !== undefined && parentConv.modelOverride !== ""
-        ? parentConv.modelOverride
+    const parentTask =
+      parentConv?.taskId !== undefined && parentConv.taskId !== ""
+        ? this.#deps.tasks?.get(parentConv.taskId)
         : undefined;
+    const parentModelOverride = effectiveModelOverrideOf(
+      parentConv,
+      parentTask,
+    );
 
     if (
       input.requestedAssignee !== undefined &&
@@ -702,6 +825,7 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
           agentIds: [targetAgent.id],
           stewardId: targetAgent.id,
           ownContext: true,
+          swarmId: input.swarmId,
           directoryIds: dirs.map((dir) => dir.id),
         },
         {
@@ -719,6 +843,7 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
           agentIds: [targetAgent.id],
           stewardId: targetAgent.id,
           ownContext: true,
+          swarmId: input.swarmId,
           directoryIds: [primaryDir.id],
         },
         {
@@ -739,7 +864,7 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
 
     this.#deps.onConversationCreated?.(created.id);
 
-    const effectiveModel = stripRuntimePrefix(
+    const effectiveModel = stripRuntimeModelPrefix(
       targetAgent.runtime,
       applyModelOverride ?? targetAgent.model,
     );
@@ -758,6 +883,18 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
     payload: SwarmDeliveryPayload,
     commitDelivery?: () => void,
   ): boolean {
+    const conv = this.#deps.conversations.get(conversationId);
+    if (conv?.taskId !== undefined && conv.taskId !== "") {
+      if (this.#deps.tasks === undefined) {
+        return false;
+      }
+      return this.#deps.tasks.deliverCoordinator(
+        conv.taskId,
+        conversationId,
+        payload,
+        commitDelivery,
+      );
+    }
     const placed = this.#deps.engine.deliver(
       conversationId,
       agentId,
@@ -807,25 +944,31 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
     if (agent === undefined) {
       throw new SwarmError(404, "no_member", `agent "${agentId}" not found`);
     }
-    if (agent.runtime === "codex") {
-      throw new SwarmError(
-        400,
-        "unsupported",
-        "switching models is not supported for codex",
+    const validated = requireScopedModel(agent, model);
+    const taskId =
+      conv.taskId !== undefined && conv.taskId !== "" ? conv.taskId : undefined;
+    if (taskId !== undefined && this.#deps.tasks?.get(taskId) !== undefined) {
+      if (this.#deps.tasks.setModelOverride !== undefined) {
+        this.#deps.tasks.setModelOverride(taskId, validated);
+      } else {
+        this.#deps.store.run(
+          "UPDATE task SET model_override = ? WHERE id = ?",
+          validated,
+          taskId,
+        );
+      }
+    } else {
+      this.#deps.store.run(
+        "UPDATE conversation SET model_override = ? WHERE id = ?",
+        validated,
+        conversationId,
       );
     }
-    const validated = requireScopedModel(agent, model);
-
-    this.#deps.store.run(
-      "UPDATE conversation SET model_override = ? WHERE id = ?",
-      validated,
-      conversationId,
-    );
     await this.#deps.sessions.releaseIdleConversation(conversationId);
     this.#deps.onConversationChanged?.([conversationId]);
 
     return {
-      model: stripRuntimePrefix(agent.runtime, validated) ?? model,
+      model: stripRuntimeModelPrefix(agent.runtime, validated) ?? model,
     };
   }
 
@@ -839,6 +982,7 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
       );
     }
     const allowedRoots = this.#allowedCwdRoots(input);
+    const trustedTaskWorkspaceRoots = this.#trustedTaskWorkspaceRoots(input);
     const isPrimary =
       input.machineId === "" || input.machineId === this.#deps.primary.id;
     if (isPrimary) {
@@ -846,6 +990,7 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
         rawCwd: input.rawCwd,
         dataDir: this.#deps.dataDir,
         allowedRoots,
+        trustedTaskWorkspaceRoots,
         anchorCwd: input.anchorCwd,
       });
     }
@@ -880,113 +1025,69 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
       );
     }
 
+    const resolveRoots = (rawRoots: readonly string[]): string[] => {
+      const out: string[] = [];
+      for (const rawRoot of rawRoots) {
+        if (rawRoot.includes("\0")) {
+          continue;
+        }
+        const cleanRoot = rawRoot.trim();
+        if (cleanRoot === "") {
+          continue;
+        }
+        const normalizedRoot = rules.resolve(cleanRoot);
+        if (normalizedRoot.ok) {
+          out.push(normalizedRoot.path);
+        }
+      }
+      return out;
+    };
+
     const remoteDataDir = rules.join(rules.home, ".yuki-remote");
-    if (isPathWithin(resolved.path, remoteDataDir, flavor)) {
-      throw new SwarmError(
-        403,
-        "bad_cwd",
-        "working directory cannot be inside the host data directory",
-      );
-    }
+    return validateContainedCwd({
+      candidate: resolved.path,
+      flavor,
+      dataDir: remoteDataDir,
+      allowedRoots: resolveRoots(allowedRoots),
+      trustedRoots: resolveRoots(trustedTaskWorkspaceRoots),
+      resolveRealDirectory: async (target) => {
+        const real = await machine.realpath(target);
+        return real;
+      },
+    });
+  }
 
-    let placeInfo: MachinePlaceResults["resolve"] | undefined = undefined;
-    try {
-      placeInfo = await machine.place({ op: "resolve", path: resolved.path });
-    } catch {
-      throw new SwarmError(
-        403,
-        "bad_cwd",
-        "working directory could not be resolved on this machine",
-      );
+  #trustedTaskWorkspaceRoots(input: SwarmResolveCwdInput): string[] {
+    const conv = this.#deps.conversations.get(input.conversationId);
+    const resolvedTaskId =
+      input.taskId !== undefined && input.taskId !== null && input.taskId !== ""
+        ? input.taskId
+        : conv?.taskId;
+    if (resolvedTaskId === undefined || resolvedTaskId === "") {
+      return [];
     }
-    if (!placeInfo.exists || !placeInfo.directory) {
-      throw new SwarmError(
-        403,
-        "bad_cwd",
-        "working directory must be an existing directory",
-      );
+    const task = this.#deps.tasks?.get(resolvedTaskId);
+    if (task === undefined) {
+      return [];
     }
-    const canonical = placeInfo.path;
-    if (isPathWithin(canonical, remoteDataDir, flavor)) {
-      throw new SwarmError(
-        403,
-        "bad_cwd",
-        "working directory cannot be inside the host data directory",
-      );
-    }
-
-    const matchingRoots: string[] = [];
-    for (const rawRoot of allowedRoots) {
-      const normalizedRoot = rules.resolve(rawRoot);
-      if (
-        normalizedRoot.ok &&
-        isPathWithin(canonical, normalizedRoot.path, flavor)
-      ) {
-        matchingRoots.push(normalizedRoot.path);
+    const roots: string[] = [];
+    const seen = new Set<string>();
+    const addRoot = (dirPath: string | null | undefined): void => {
+      if (dirPath !== null && dirPath !== undefined && dirPath.trim() !== "") {
+        const clean = dirPath.trim();
+        if (!seen.has(clean)) {
+          seen.add(clean);
+          roots.push(clean);
+        }
       }
+    };
+    addRoot(
+      resolveTaskExecutionCwd(task, this.#deps.primary.id, this.#deps.dataDir),
+    );
+    for (const workspace of task.workspaces) {
+      addRoot(workspace.path);
     }
-    if (matchingRoots.length === 0) {
-      throw new SwarmError(
-        403,
-        "bad_cwd",
-        "working directory must stay inside the swarm's allowed project directories",
-      );
-    }
-
-    let candidateDir:
-      | { readonly path: string; readonly repository: boolean }
-      | undefined = undefined;
-    try {
-      candidateDir = await machine.directoryAt(canonical);
-    } catch {
-      throw new SwarmError(
-        403,
-        "bad_cwd",
-        "working directory could not be verified on this machine",
-      );
-    }
-    if (isPathWithin(candidateDir.path, remoteDataDir, flavor)) {
-      throw new SwarmError(
-        403,
-        "bad_cwd",
-        "working directory cannot be inside the host data directory",
-      );
-    }
-
-    let contained = false;
-    for (const root of matchingRoots) {
-      let rootDir:
-        | { readonly path: string; readonly repository: boolean }
-        | undefined = undefined;
-      try {
-        rootDir = await machine.directoryAt(root);
-      } catch {
-        rootDir = undefined;
-      }
-      if (rootDir?.repository === true && !candidateDir.repository) {
-        continue;
-      }
-      if (isPathWithin(candidateDir.path, root, flavor)) {
-        contained = true;
-        break;
-      }
-      if (
-        rootDir !== undefined &&
-        normalizePathForCompare(candidateDir.path, flavor) ===
-          normalizePathForCompare(rootDir.path, flavor)
-      ) {
-        contained = true;
-        break;
-      }
-    }
-    if (!contained) {
-      throw new SwarmError(
-        403,
-        "bad_cwd",
-        "working directory must stay inside the swarm's allowed project directories",
-      );
-    }
-    return canonical;
+    return roots;
   }
 
   #allowedCwdRoots(input: SwarmResolveCwdInput): string[] {

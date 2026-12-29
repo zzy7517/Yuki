@@ -42,10 +42,9 @@ export function useChatFolders(
     projects,
     direct,
     host,
-    topLevelLive,
+    live,
     recentAt,
     single,
-    swarmNesting,
   } = catalog;
   let followed = "";
   effect(() => {
@@ -67,12 +66,7 @@ export function useChatFolders(
     if ((!phone() || direct()) && !foldedProjects.loaded()) {
       return;
     }
-    const swarm = swarmNesting().swarmOfConversation.get(id);
-    const coordinator =
-      swarm && swarm.coordinatorConversationId !== id
-        ? named(swarm.coordinatorConversationId)
-        : undefined;
-    const folder = chatFolderId(coordinator ?? item, projects());
+    const folder = chatFolderId(item, projects());
     if (folder === freeChats) {
       return;
     }
@@ -99,7 +93,7 @@ export function useChatFolders(
   const tree = computed(() => {
     const mode = groupsSortMode();
     return chatFolders(
-      arrangeGroups(topLevelLive(), mode, groupsOrder(), recentAt),
+      arrangeGroups(live(), mode, groupsOrder(), recentAt),
       projects(),
       mode,
       projectOrder.get(),

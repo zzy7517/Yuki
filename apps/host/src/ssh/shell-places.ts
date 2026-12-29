@@ -3,6 +3,7 @@
  * and listing, and place refusal translation for SSH hosts where `yuki-remote`
  * is not yet joined or cannot run (`ssh/hosts.ts`).
  */
+import { randomBytes } from "node:crypto";
 import type {
   MachinePlaceOp,
   PlaceFailure,
@@ -149,20 +150,100 @@ export async function resolveShellPlace(
     [
       `printf '%s\\n' ${shellQuote(FENCE)}`,
       `p=${shellQuote(resolved.path)}`,
-      String.raw`if [ -d "$p" ]; then printf "d\n"; elif [ -e "$p" ] || [ -L "$p" ]; then printf "f\n"; else printf "n\n"; fi`,
+      String.raw`if [ -d "$p" ]; then printf "d\n"; (cd -P -- "$p" >/dev/null 2>&1 && pwd -P) || true; elif [ -e "$p" ] || [ -L "$p" ]; then printf "f\n"; else printf "n\n"; fi`,
     ].join("\n"),
   );
   const lines = placeReply(answered);
   const [there] = lines;
-  if (lines.length !== 1 || (there !== "d" && there !== "f" && there !== "n")) {
+  if (there !== "d" && there !== "f" && there !== "n") {
+    throw placeRefusal({ code: "other" });
+  }
+  if (there !== "d") {
+    if (lines.length !== 1) {
+      throw placeRefusal({ code: "other" });
+    }
+    return {
+      path: resolved.path,
+      display: rules.display(resolved.path),
+      exists: there === "f",
+      directory: false,
+    };
+  }
+
+  // Inspect raw lines after the fence (dropping at most one trailing newline)
+  // so physical paths with embedded or trailing newlines cannot spoof `realPath`.
+  const rawLines = answered.stdout.split("\n");
+  const fenceIdx = rawLines.indexOf(FENCE);
+  const rawAfter =
+    fenceIdx === -1
+      ? []
+      : rawLines.slice(
+          fenceIdx + 1,
+          answered.stdout.endsWith("\n") ? -1 : undefined,
+        );
+  let realPath: string | undefined = undefined;
+  if (rawAfter.length === 2) {
+    const candidate = rawAfter[1];
+    const physical = reportedPath(candidate);
+    if (physical !== null) {
+      realPath = physical;
+    } else if (candidate?.startsWith("/") !== true) {
+      throw placeRefusal({ code: "other" });
+    }
+  } else if (rawAfter.length > 2 && rawAfter[1]?.startsWith("/") !== true) {
     throw placeRefusal({ code: "other" });
   }
   return {
     path: resolved.path,
     display: rules.display(resolved.path),
-    exists: there === "d" || there === "f",
-    directory: there === "d",
+    exists: true,
+    directory: true,
+    ...(realPath !== undefined ? { realPath } : {}),
   };
+}
+
+/**
+ * Resolve the physical path of an existing directory over POSIX `sh -c` using a
+ * per-call unique start/end fence. Returns `null` on any failure or unverified output.
+ */
+export async function resolveShellRealpath(
+  resolvedPath: string,
+  run: (script: string) => Promise<SshRun>,
+): Promise<string | null> {
+  const token = randomBytes(8).toString("hex");
+  const startFence = `@@yuki-rp-start-${token}@@`;
+  const endFence = `@@yuki-rp-end-${token}@@`;
+  try {
+    const answered = await run(
+      [
+        `p=${shellQuote(resolvedPath)}`,
+        '[ -d "$p" ] || exit 1',
+        'cd -P -- "$p" >/dev/null 2>&1 || exit 1',
+        `printf '%s\\n' ${shellQuote(startFence)}`,
+        "pwd -P || exit 1",
+        `printf '%s\\n' ${shellQuote(endFence)}`,
+      ].join("\n"),
+    );
+    if (answered.code !== 0) {
+      return null;
+    }
+    const rawLines = answered.stdout.split("\n");
+    const startIdx = rawLines.indexOf(startFence);
+    if (startIdx === -1) {
+      return null;
+    }
+    const endIdx = rawLines.indexOf(endFence, startIdx + 1);
+    if (endIdx === -1) {
+      return null;
+    }
+    const between = rawLines.slice(startIdx + 1, endIdx);
+    if (between.length !== 1) {
+      return null;
+    }
+    return reportedPath(between[0]);
+  } catch {
+    return null;
+  }
 }
 
 /** Mirrors the marker checks in @yuki/reposcan on machines with no daemon.

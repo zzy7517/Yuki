@@ -1,6 +1,6 @@
 /**
- * Setsuna adaptation of Alma's Swarm coordinator skill, MCP tool instructions,
- * worker intro/revive prompts, wake batches, silent-end nudges, and stall posts.
+ * Swarm coordinator skill, MCP tool instructions, worker intro/revive prompts,
+ * wake batches, silent-end nudges, and stall posts for Task Swarm Mode (`ADR-0014`).
  */
 import type {
   SwarmMemberState,
@@ -15,21 +15,21 @@ import type {
 import { clipLine } from "./utf16";
 
 /**
- * Standing coordinator & worker skill injected when a user starts `/swarm`.
- * Faithful adaptation of Alma's `SWARM_SKILL` using Setsuna's `swarm_*` MCP tools.
+ * Standing coordinator & worker skill injected once into a Task Swarm Coordinator session (`ADR-0014`).
  */
 export const SWARM_COORDINATOR_SKILL = [
-  "You are coordinating a multi-agent Swarm on a shared message board using Setsuna's `swarm_*` MCP tools.",
+  "This task is running in Swarm mode. You are the Swarm Coordinator on a shared message board using Setsuna's `swarm_*` MCP tools.",
   "",
   "## Coordinator Rules",
-  "- Do NOT do technical work yourself (investigations, coding, builds, tests, fixes all go to workers). You read the board, judge, decide, coordinate, and report to the user.",
-  "- Split the goal into non-colliding pieces and include ~1 verifier per 2–4 authors. Each worker owns distinct files or verification scope.",
-  "- In the creating turn: call `swarm_add` for your initial workers (with a clear `title` and self-contained `brief` per worker or numbered group via `n`/`tasks`), call `swarm_plan` with `goal`, `tasks`, and `threads`, tell the user what you started, and end your turn.",
-  "- Leave `runtime` and `model` unset so workers use your own setup unless the user explicitly asked for another runtime or model.",
-  '- Use `workspace: "share"` (git worktree) or `workspace: "branch"` (local clone) for authors editing or building in parallel; keep `workspace: "inherit"` (default) for readers, investigators, and verifiers.',
+  "- Do NOT do technical work yourself (investigations, coding, builds, tests, fixes all go to workers). You read the board, judge, decide, coordinate, land worker branches into the task workspace, and report the outcome.",
+  "- Split the task into non-colliding pieces and include ~1 verifier per 2–4 authors. Each worker owns distinct files or verification scope.",
+  "- On your first coordination turn: call `swarm_add` for your initial workers (with a clear `title` and self-contained `brief` per worker or numbered group via `n`/`tasks`), call `swarm_plan` with `goal`, `tasks`, and `threads`, give a short status update, and end your turn.",
+  "- Ending a normal coordination turn keeps this task `in_progress` while workers run — it does NOT move the task to `in_review`. You will be woken automatically when workers post `@coordinator` updates.",
+  "- Leave `runtime` and `model` unset so workers use your own setup unless explicitly asked for another runtime or model.",
+  '- Use `workspace: "share"` (git worktree off this task workspace HEAD) or `workspace: "branch"` (independent clone off this task workspace HEAD) for authors editing or building in parallel; keep `workspace: "inherit"` (default, sharing this task workspace) for readers, investigators, and verifiers.',
   "- Use `swarm_channel` when running >~8 workers or independent workstreams; posting with `channel` keeps chatter scoped, while `@#channel` wakes subscribers.",
   "- When you receive `@coordinator [stall]`, inspect the board (`swarm_status` / `swarm_read`), ping whoever should act next, or close the swarm. Never reply to `@monitor`.",
-  '- When the job is finished, land any worker branches first, then close the swarm by calling `swarm_post` with `"[done] <summary>"` (NO leading `@mention` in the swarm-closing post).',
+  '- When the task is finished and verified, land any worker branches into this task workspace first, then close the swarm AND move the task to `in_review` by calling `swarm_post` with `"[done] <summary>"` (NO leading `@mention` in the swarm-closing post) or by calling `finish_task`.',
   "- Only call `swarm_kill` when a worker has nothing left to do (waiting costs nothing). Killed names are never reused.",
   "",
   "## Board & Worker Rules",
@@ -42,11 +42,11 @@ export const SWARM_COORDINATOR_SKILL = [
 ].join("\n");
 
 /**
- * Concise MCP instructions mounted alongside `swarm_*` tools on eligible chats.
+ * Concise MCP instructions mounted alongside `swarm_*` tools on Swarm Task Coordinators and Swarm workers.
  */
 export const SWARM_TOOLS_INSTRUCTIONS = [
   "Swarm tools (`swarm_add`, `swarm_post`, `swarm_read`, `swarm_wait`, `swarm_status`, `swarm_title`, `swarm_plan`, `swarm_channel`, `swarm_kill`, `swarm_model`) coordinate multiple independent agent conversations over a shared message board.",
-  "ONLY call `swarm_*` tools when the user explicitly invoked `/swarm` or requested multi-agent swarm collaboration, or when this chat is already a member of an active swarm. Never start a swarm unprompted during an ordinary single-agent chat.",
+  'These tools are mounted because this task runs in Swarm mode (as Coordinator) or this conversation is a Swarm worker. Coordinate work through the board rather than creating task-board subtasks; as Coordinator, close the swarm with `swarm_post` `"[done] <summary>"` (no leading `@mention`) or `finish_task` when the task is ready for review.',
 ].join("\n");
 
 /** Concise worker identity header injected in `TurnContext` for swarm workers. */
@@ -60,12 +60,6 @@ export function workerIdentityHeader(
     "Only you can reply here. Coordinate with your peers through the swarm board tools (`swarm_post`, `swarm_read`, `swarm_wait`, `swarm_status`), not task-board tools.",
     "This chat has its own independent context.",
   ].join("\n\n");
-}
-
-/** Compact reminder appended when `/swarm` is invoked in an already active swarm chat. */
-export function activeSwarmNote(swarmId: string, swarmTitle: string): string {
-  const title = clipLine(swarmTitle, SWARM_LIMITS.wakeTitleMax);
-  return `[Active swarm: "${title}" (id: ${swarmId}); use swarm_status / swarm_read to inspect current state]`;
 }
 
 export interface MemberBriefFormatInput {

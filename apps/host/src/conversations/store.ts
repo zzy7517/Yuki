@@ -52,6 +52,8 @@ export interface ConversationRecord {
   /** Authoritative classification from `conversation.scope`. */
   scope: ConversationScope;
   taskId?: string;
+  /** Owning Swarm ID for independent Swarm worker conversations (hidden from ordinary chat lists). */
+  swarmId?: string;
   /** Task whose working directory this independent free chat runs in. */
   workspaceTaskId?: string;
   /** Directory ID within `workspaceTaskId` (never written to `conversation_directory`). */
@@ -116,10 +118,11 @@ export interface TimelineDigest {
 export type MessageRecord = MessageView;
 
 const CONVERSATION_COLUMNS =
-  "id, scope, task_id, workspace_task_id, workspace_directory_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, model_override, main, own_context, archived, archived_at, read_seq, last_seq, created_at, updated_at";
+  "id, scope, task_id, swarm_id, workspace_task_id, workspace_directory_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, model_override, main, own_context, archived, archived_at, read_seq, last_seq, created_at, updated_at";
 
-/** Both lists and archive actions include every non-task chat (project + all free chats) and exclude hidden records. */
-const LISTED_CHAT = "scope != 'task' AND deleted_at IS NULL";
+/** Both lists and archive actions include every non-task, non-swarm-worker chat and exclude hidden records. */
+const LISTED_CHAT =
+  "scope != 'task' AND swarm_id IS NULL AND deleted_at IS NULL";
 
 const MESSAGE_COLUMNS =
   "id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at";
@@ -140,6 +143,9 @@ function conversationOf(
     id: row.id as string,
     scope,
     ...(typeof row.task_id === "string" ? { taskId: row.task_id } : {}),
+    ...(typeof row.swarm_id === "string" && row.swarm_id !== ""
+      ? { swarmId: row.swarm_id }
+      : {}),
     ...(typeof row.workspace_task_id === "string"
       ? { workspaceTaskId: row.workspace_task_id }
       : {}),
@@ -217,6 +223,8 @@ interface NewConversation {
   directAgentId?: string | undefined;
   /** This chat's agent keeps a context of its own here (a chat forked from a reply). */
   ownContext?: boolean | undefined;
+  /** Owning Swarm ID when creating an independent Swarm worker conversation. */
+  swarmId?: string | undefined;
   /**
    * Who a message that names nobody goes to: one of `agentIds`, or null for none. Left out, a
    * conversation of one has its only member answer, and one of several has no steward.
@@ -346,7 +354,7 @@ export class Conversations {
     });
   }
 
-  /** Execution conversations (`scope = 'task'`) are opened only through their task. */
+  /** Execution conversations (`scope = 'task'`) and Swarm worker chats are opened through their task. */
   list(archived?: boolean): ConversationRecord[] {
     // The links of every conversation in one read: `list` is asked often, and a read for each
     // conversation would be a query for each row of the list.
@@ -362,6 +370,16 @@ export class Conversations {
         `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE ${LISTED_CHAT}${filter} ORDER BY created_at`,
       )
       .map((row) => conversationOf(row, links.get(row.id as string) ?? []));
+  }
+
+  /** Every non-deleted Swarm worker conversation ID, oldest first (published on startup). */
+  listSwarmWorkerIds(): string[] {
+    return this.#store
+      .readAll(
+        rowOf({ id: sqlText }),
+        "SELECT id FROM conversation WHERE swarm_id IS NOT NULL AND deleted_at IS NULL ORDER BY created_at, rowid",
+      )
+      .map((row) => row.id);
   }
 
   /**
@@ -618,6 +636,9 @@ export class Conversations {
       ...(deps.taskId !== undefined && deps.taskId !== ""
         ? { taskId: deps.taskId }
         : {}),
+      ...(input.swarmId !== undefined && input.swarmId !== ""
+        ? { swarmId: input.swarmId }
+        : {}),
       ...(deps.workspaceTaskId !== undefined && deps.workspaceTaskId !== ""
         ? { workspaceTaskId: deps.workspaceTaskId }
         : {}),
@@ -656,10 +677,11 @@ export class Conversations {
     const now = record.createdAt;
     this.#store.transaction(() => {
       this.#store.run(
-        "INSERT INTO conversation (id, scope, task_id, workspace_task_id, workspace_directory_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, main, own_context, archived, read_seq, last_seq, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'group', ?, ?, 0, '', '', ?, ?, ?, ?, 0, 0, 0, ?, ?)",
+        "INSERT INTO conversation (id, scope, task_id, swarm_id, workspace_task_id, workspace_directory_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, main, own_context, archived, read_seq, last_seq, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'group', ?, ?, 0, '', '', ?, ?, ?, ?, 0, 0, 0, ?, ?)",
         record.id,
         record.scope,
         record.taskId ?? null,
+        record.swarmId ?? null,
         record.workspaceTaskId ?? null,
         record.workspaceDirectoryId ?? null,
         record.projectId,

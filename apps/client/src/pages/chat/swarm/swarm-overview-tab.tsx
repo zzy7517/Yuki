@@ -24,6 +24,7 @@ import {
   colors,
   ConfirmDialog,
   control,
+  Empty,
   focusRing,
   hoverFade,
   Icon,
@@ -346,6 +347,15 @@ export function SwarmOverviewTab(props: SwarmOverviewTabProps): JSX.Element {
                     count: props.snapshot().swarm.stalls,
                   })
             }
+          />
+        </If>
+
+        <If
+          when={workers().length === 0 && props.snapshot().swarm.done === null}
+        >
+          <Empty
+            testID="swarm-overview-empty"
+            title={uiText("swarmNoWorkersYet")}
           />
         </If>
 
