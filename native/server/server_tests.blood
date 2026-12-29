@@ -157,7 +157,7 @@ test "unix socket half-close drains unread frames before closing and rejects mis
                     socket_path: hc_sock.clone(),
                     backlog: 16,
                     mode: 384,
-                    max_frame_bytes: 256,
+                    max_frame_bytes: 32_768,
                     framing: .Binary,
                 }
                 let bound = match try bind_unix_server(move cfg) {
@@ -189,8 +189,10 @@ test "unix socket half-close drains unread frames before closing and rejects mis
                 let fd = unix_connect(hc_sock)?
                 defer std.sys.Net.close_quiet(move fd)
                 let msg = std.bytes.Bytes.new()
-                msg.push_str("half-close-payload")
-                unix_send_wire_frame(fd, FRAME_TYPE_REGULAR, 7, 0, msg.view_of(), 256)?
+                for _ in 0..1_024 {
+                    msg.push_str("half-close-payload")
+                }
+                unix_send_wire_frame(fd, FRAME_TYPE_REGULAR, 7, 0, msg.view_of(), 32_768)?
                 // Immediately half-close write end before reading reply!
                 try {
                     std.sys.Net.shutdown_write(fd)?
@@ -198,9 +200,9 @@ test "unix socket half-close drains unread frames before closing and rejects mis
                     err => fail io_err("hc.shutdown_write", err),
                 }
                 let inbox = std.bytes.Bytes.with_capacity(256)
-                let reply = unix_recv_wire_frame(fd, mut inbox, 256)?
+                let reply = unix_recv_wire_frame(fd, mut inbox, 32_768)?
                 let body = reply.payload.into_str_lossy()
-                if reply.id != 7 || reply.ack != 7 || body != "ack:half-close-payload" {
+                if reply.id != 7 || reply.ack != 7 || body != "ack:${msg.into_str_lossy()}" {
                     fail ServerError.Assertion { detail: "half-close reply mismatch: '$body'" }
                 }
                 true
@@ -324,5 +326,26 @@ test "subprocess bidirectional pipes, bounded stderr cap, and orphan-free proces
         assert r.normal_exit_code == 0
         assert r.child_reaped
         assert r.grandchild_reaped
+    }
+}
+
+test "stopping a Unix listener preserves a replacement at the old socket path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-owner")?
+        defer tmp.close_quiet()
+        let path = std.path.join(tmp.path(), "broker.sock")
+        let (server, shutdown) = bind_unix_server(UnixServerConfig { socket_path: path.clone() })?
+        let changed = try {
+            std.sys.Fs.rename(path, std.path.join(tmp.path(), "old.sock"))?
+            std.sys.Fs.write(path, [42u8])?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        shutdown.request()
+        shutdown.close()
+        let _ = server.serve()?
+        assert changed
+        assert std.sys.Fs.exists(path)?
     }
 }

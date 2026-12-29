@@ -20,6 +20,8 @@ This package is isolated from the zero-import Wasm packages (`native/{core,frame
 | `main.blood`         | Native executable CLI (`version`, `probe [all\|sqlite\|unix\|async\|subprocess] [--dir <tmp>]`, `help`).                                                                                                                                                                                                                                                                                                                                 |
 | `server_tests.blood` | Automated `blood test` suite covering codecs, SQLite persistence/rollback/upgrade failure, AF_UNIX `0600` concurrent framing/unlink, async tasks/timers/poll, and subprocess pipes/stderr cap/reaping.                                                                                                                                                                                                                                   |
 
+The poll loop reads one chunk per client before flushing replies. Cleanup compares the current path identity with the one recorded after binding. Use a private directory and serialize listener handoff because the filesystem check and removal are separate calls. See [Postmortem 133](../../postmortem/133-native-socket-owner.md).
+
 ## Commands
 
 Requires Blood `0.0.25` and Clang (`BLOOD_CC`) on `PATH` (all commands set `BLOOD_OFFLINE=1` and `BLOOD_CPU=generic`):
@@ -77,7 +79,7 @@ binary size: 67K (ldd: linux-vdso.so.1, libc.so.6, /lib64/ld-linux-x86-64.so.2)
 
 - `blood check`: `ok: check`
 - `blood lint --dead --entry yuki_server.main`: `ok: 0 lint findings`, `dead: none (0 definitions, 0 lines)`
-- `blood test`: `ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0`
+- `blood test` passed all 8 cases, including a replaced socket path and a half-closed connection carrying a frame larger than one read.
 - Release binary (`yuki-server probe all`):
 
 ```text
