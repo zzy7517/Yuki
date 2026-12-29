@@ -145,6 +145,7 @@ function yard(over: {
   machines: Machine[];
   tasks?: TaskRecord[];
   settings?: Record<string, unknown>;
+  bloodTasks?: ConstructorParameters<typeof WorkspaceCleanup>[0]["bloodTasks"];
   /** Whether a run of the task is going, each time the rules ask. */
   running?: () => boolean;
 }): Yard {
@@ -152,6 +153,7 @@ function yard(over: {
   let saved: unknown = over.settings ?? null;
   const cleanup = new WorkspaceCleanup({
     machines: () => over.machines,
+    bloodTasks: over.bloodTasks,
     tasks: () => over.tasks ?? [doneTask()],
     // The directories the tasks work in, by id: a project is a piece of work with its own name.
     projects: () =>
@@ -209,6 +211,64 @@ function yard(over: {
 }
 
 describe("the rules at work against a machine", () => {
+  it("keeps a leftover reclaimed after inspection even with discardChanges", async () => {
+    const tasks: TaskRecord[] = [];
+    const here = machine("here", async () => clean);
+    here.leftovers = async () => ({
+      leftovers: [{ path: PATH, projectId: "p1", number: 77 }],
+    });
+    const { cleanup } = yard({
+      machines: [here],
+      tasks,
+      running: () => tasks.length > 0,
+    });
+    await cleanup.scan();
+    const inspect = Promise.withResolvers<WorktreeFacts>();
+    here.inspect = vi.fn<Machine["inspect"]>().mockReturnValue(inspect.promise);
+    const key = `leftover:here:${PATH}`;
+    const result = cleanup.remove([key], { discardChanges: true });
+    inspect.resolve(clean);
+    // The inspection's catch handler and removeLeftover resume before the policy resolves.
+    await Promise.resolve();
+    await Promise.resolve();
+    tasks.push(doneTask({ status: "in_progress" }));
+    expect(await result).toEqual({
+      rows: [{ key, outcome: "kept", cause: "missing" }],
+    });
+    expect(here.taken).toEqual([]);
+  });
+
+  it("rechecks claimed worktrees after the policy RPC and releases the lock when ownership changed", async () => {
+    const tasks = [doneTask()];
+    const here = machine("here", async () => clean);
+    const entered = Promise.withResolvers<void>();
+    const policy = Promise.withResolvers<boolean>();
+    const lockRelease = vi.fn(async () => true);
+    const setup = yard({
+      machines: [here],
+      tasks,
+      bloodTasks: {
+        closed: false,
+        lockTryAcquire: async () => ({ acquired: true, token: 23 }),
+        lockRelease,
+        effectiveKeepIgnored: async () => {
+          entered.resolve();
+          return policy.promise;
+        },
+      },
+    });
+    const result = setup.remove({ discardChanges: true });
+    await entered.promise;
+    tasks[0] = doneTask({ id: "another", status: "in_progress" });
+    policy.resolve(false);
+    expect(await result).toEqual({
+      rows: [{ key: KEY, outcome: "kept", cause: "missing" }],
+    });
+    expect(here.taken).toEqual([]);
+    expect(lockRelease).toHaveBeenCalledWith("t1", 23);
+    expect(setup.cleanup.taking("t1")).toBe(false);
+  });
+
   it("does not delete a branch just because its name looks like a task suggestion", async () => {
     const branch = "yuki/fix-login";
     const here = machine("here", async () => ({ ...clean, branch }));

@@ -61,6 +61,7 @@ import { type SshHosts } from "./ssh/hosts";
 import { shellQuote } from "./ssh/run";
 import { messageOf, type Store } from "@yuki/host-core/store";
 import { Tasks } from "./tasks";
+import { startBloodTaskServices } from "./tasks/blood-services";
 import { BRANCH_PREFIX_SETTING } from "./tasks/branch-name";
 import { type TaskBrowsersDeps } from "./tasks/browser";
 import { type LeaderReportBatchConfig } from "./tasks/leader-report-batcher";
@@ -200,7 +201,7 @@ export async function registerProduct(deps: ProductDeps): Promise<Product> {
     await (releasing ??= release());
   };
   try {
-    return assembleProduct(deps, offs, dispose);
+    return await assembleProduct(deps, offs, dispose);
   } catch (error) {
     await dispose();
     throw error;
@@ -208,17 +209,22 @@ export async function registerProduct(deps: ProductDeps): Promise<Product> {
 }
 
 /** Construct services, connect collaborators, then publish operations. Recovery runs separately. */
-function assembleProduct(
+async function assembleProduct(
   deps: ProductDeps,
   offs: ProductRelease[],
   dispose: () => Promise<void>,
-): Product {
+): Promise<Product> {
   let releaseSsh = (): void => {
     deps.ssh.dispose();
   };
   offs.push(() => {
     releaseSsh();
   });
+  const blood = await startBloodTaskServices(
+    deps.localDaemon?.bloodServerBin,
+    deps.warn,
+  );
+  offs.push(blood.shutdown.bind(blood));
   const { store, wire, agents, projects, sessions, runtimes, primary, ssh } =
     deps;
   const agentOf = (agentId: string): AgentSnapshot | undefined =>
@@ -433,6 +439,7 @@ function assembleProduct(
     return engineRef;
   };
   const swarmAdapter = new SetsunaSwarmAdapter({
+    bloodTasks: blood.bloodTasks,
     dataDir: deps.dataDir,
     primary,
     store,
@@ -732,6 +739,8 @@ function assembleProduct(
   sessions.useChatTitles(titles);
   const pricing = deps.pricing ?? new PriceCatalog();
   const tasks = new Tasks({
+    bloodTasks: blood.bloodTasks,
+    bloodWorkspace: blood.bloodWorkspace,
     bindings,
     swarms,
     conversationDrafts: drafts,

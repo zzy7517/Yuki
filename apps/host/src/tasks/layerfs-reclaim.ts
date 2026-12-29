@@ -423,11 +423,30 @@ export async function reclaimMachineLayerSlots(
           );
         }
       } else {
-        rows.push(
-          await unmountSlot(candidate.key, candidate.path, () => {
-            ctx.onClearMountedFlag(candidate.key);
-          }),
+        // The service selected a leftover from a snapshot. Its path (or canonical
+        // alias) may have been claimed, or creation started, during that RPC.
+        const slot = slotEntries.find((item) => item.path === candidate.path);
+        const owner = liveClaimed().find(
+          (item) =>
+            item.path === candidate.path || item.path === slot?.claimedPath,
         );
+        if (owner !== undefined) {
+          rows.push(skipRow(candidate.key, "running"));
+        } else if (
+          slot === undefined ||
+          slot.retained ||
+          (slot.directoryId !== undefined &&
+            !ctx.hasDirectory(slot.directoryId)) ||
+          (!slot.ghost && !isProvenHostOrphan(slot, liveTasks(), ctx))
+        ) {
+          rows.push(skipRow(candidate.key, "busy"));
+        } else {
+          rows.push(
+            await unmountSlot(candidate.key, candidate.path, () => {
+              ctx.onClearMountedFlag(candidate.key);
+            }),
+          );
+        }
       }
       if (stopAfterFreeingOne && freed > 0) {
         break;

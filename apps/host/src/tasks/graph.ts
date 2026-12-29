@@ -358,6 +358,17 @@ export class TaskGraph {
     return taskGraphEdgeState(target.status, edge.requireDone);
   }
 
+  /** Copy raw direct and inherited edges before yielding. The packed buffer is shared. */
+  gateInputs(id: string): [number, number, number, number][] {
+    const { sources, ownCount } = this.#collectGateEdges(id);
+    return sources.map((edge, index) => [
+      edge.targetIndex,
+      edge.targetStatusCode,
+      edge.requireDoneBit,
+      index < ownCount ? 0 : 1,
+    ]);
+  }
+
   /** Whether the task's work may start: what it and its parents wait for, all resolved. */
   gate(id: string): Gate {
     const collected = this.#collectGateEdges(id);

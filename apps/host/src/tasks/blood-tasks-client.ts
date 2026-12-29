@@ -1,6 +1,11 @@
+import {
+  defaultBloodServerBin,
+  resolveBloodServiceBinary as resolveBloodTasksBinary,
+} from "../blood-server";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join, resolve as resolvePath } from "node:path";
+import { resolve as resolvePath } from "node:path";
+
+export { resolveBloodServiceBinary as resolveBloodTasksBinary } from "../blood-server";
 
 export type TasksBackendMode = "ts" | "blood" | "auto";
 
@@ -261,34 +266,6 @@ const TERM_GRACE_MS = 1000;
 const MAX_STDERR_BYTES = 16_384;
 const MAX_UNEXPECTED_RESPAWNS = 3;
 
-const repoRootDir = resolvePath(import.meta.dirname, "..", "..", "..", "..");
-const defaultBloodServerBin = join(
-  repoRootDir,
-  "native",
-  "server",
-  "dist",
-  process.platform === "win32" ? "yuki-server.exe" : "yuki-server",
-);
-
-/** Resolve the compiled `yuki-server` binary path if present on disk. */
-export function resolveBloodTasksBinary(explicit?: string): string | null {
-  const explicitTrimmed = explicit?.trim();
-  if (explicitTrimmed !== undefined && explicitTrimmed !== "") {
-    return existsSync(explicitTrimmed) ? resolvePath(explicitTrimmed) : null;
-  }
-  const testBin = process.env.YUKI_TEST_SERVER_BIN?.trim();
-  if (testBin !== undefined && testBin !== "") {
-    return existsSync(testBin) ? resolvePath(testBin) : null;
-  }
-  const bloodBin = process.env.YUKI_BLOOD_SERVER_BIN?.trim();
-  if (bloodBin !== undefined && bloodBin !== "") {
-    return existsSync(bloodBin) ? resolvePath(bloodBin) : null;
-  }
-  return existsSync(defaultBloodServerBin)
-    ? resolvePath(defaultBloodServerBin)
-    : null;
-}
-
 /** Resolve whether Host tasks/swarms should run on `yuki-server tasks-serve` or clean TS fallback. */
 export function resolveBloodTasksBackend(
   config?: BloodTasksBackendConfig,
@@ -324,7 +301,7 @@ export function resolveBloodTasksBackend(
   if (binPath === null) {
     if (requested === "blood") {
       throw new Error(
-        `Blood tasks-serve binary not found (checked binPath, YUKI_TEST_SERVER_BIN, YUKI_BLOOD_SERVER_BIN, and ${defaultBloodServerBin})`,
+        `Blood tasks-serve binary not found (checked binPath, YUKI_TEST_SERVER_BIN, YUKI_BLOOD_SERVER_BIN, and ${defaultBloodServerBin()})`,
       );
     }
     return { kind: "ts" };
@@ -443,7 +420,7 @@ export class BloodTasksClient {
   #stderrTail = "";
   #nextId = 1;
   #nextLockToken = 1;
-  readonly #acquiringLocks = new Set<string>();
+  readonly #mutatingLocks = new Set<string>();
   readonly #heldLocks = new Map<
     string,
     { readonly clientToken: number; childToken: number }
@@ -488,11 +465,11 @@ export class BloodTasksClient {
     if (this.#closed) {
       throw new Error("BloodTasksClient is already shut down");
     }
-    if (this.running) {
-      return this.status();
-    }
     if (this.#starting !== null) {
       return this.#starting;
+    }
+    if (this.running) {
+      return this.status();
     }
     const task = this.#spawnAndVerify();
     this.#starting = task;
@@ -835,10 +812,10 @@ export class BloodTasksClient {
     }
     // Fail-closed synchronous fence: an active or in-flight lock held by this client can
     // NEVER be duplicated even across concurrent microtasks or child crash/respawn.
-    if (this.#heldLocks.has(taskId) || this.#acquiringLocks.has(taskId)) {
+    if (this.#heldLocks.has(taskId) || this.#mutatingLocks.has(taskId)) {
       return { acquired: false, token: null };
     }
-    this.#acquiringLocks.add(taskId);
+    this.#mutatingLocks.add(taskId);
     try {
       const raw = await this.#request("tasks.lockTryAcquire", { taskId });
       if (!isObjectRecord(raw)) {
@@ -856,7 +833,7 @@ export class BloodTasksClient {
       this.#heldLocks.set(taskId, { clientToken, childToken });
       return { acquired: true, token: clientToken };
     } finally {
-      this.#acquiringLocks.delete(taskId);
+      this.#mutatingLocks.delete(taskId);
     }
   }
 
@@ -870,24 +847,27 @@ export class BloodTasksClient {
     if (held === undefined || held.clientToken !== token) {
       return false;
     }
-    await this.#ensureRunningFor("tasks.lockRelease");
-    const current = this.#heldLocks.get(taskId);
-    if (current === undefined || current.clientToken !== token) {
+    if (this.#mutatingLocks.has(taskId)) {
       return false;
     }
-    const raw = await this.#requestRaw(
-      "tasks.lockRelease",
-      { taskId, token: current.childToken },
-      this.#cfg.timeoutMs,
-    );
-    if (!isObjectRecord(raw)) {
-      throw new Error("blood tasks-serve: invalid tasks.lockRelease response");
-    }
-    const released = readBool(raw, "released");
-    if (released) {
+    this.#mutatingLocks.add(taskId);
+    try {
+      await this.#ensureRunningFor("tasks.lockRelease");
+      const raw = await this.#requestRaw(
+        "tasks.lockRelease",
+        { taskId, token: held.childToken },
+        this.#cfg.timeoutMs,
+      );
+      if (!isObjectRecord(raw)) {
+        throw new Error(
+          "blood tasks-serve: invalid tasks.lockRelease response",
+        );
+      }
+      return readBool(raw, "released");
+    } finally {
       this.#heldLocks.delete(taskId);
+      this.#mutatingLocks.delete(taskId);
     }
-    return released;
   }
 
   async lockIsTaking(taskId: string): Promise<boolean> {
@@ -1091,9 +1071,11 @@ export class BloodTasksClient {
     };
   }
 
-  async swarmReadDirIdentity(
-    path: string,
-  ): Promise<{ readonly dev: number; readonly ino: number } | null> {
+  async swarmReadDirIdentity(path: string): Promise<{
+    readonly dev: number;
+    readonly ino: number;
+    readonly key: string;
+  } | null> {
     const raw = await this.#request("swarm.readDirIdentity", { path });
     if (!isObjectRecord(raw)) {
       throw new Error(
@@ -1109,6 +1091,8 @@ export class BloodTasksClient {
       );
     }
     return {
+      // u64 device and inode identifiers may exceed Number.MAX_SAFE_INTEGER.
+      key: readStr(raw.identity, "key"),
       dev: readNum(raw.identity, "dev"),
       ino: readNum(raw.identity, "ino"),
     };
@@ -1202,23 +1186,21 @@ export class BloodTasksClient {
     if (this.#closed) {
       throw new Error(`BloodTasksClient is shut down (${method})`);
     }
-    if (!this.running) {
-      if (this.#starting !== null) {
-        await this.#starting;
-      } else {
-        if (this.#startedOnce) {
-          if (this.#respawnCount >= MAX_UNEXPECTED_RESPAWNS) {
-            throw new Error(
-              `yuki-server tasks-serve exceeded unexpected respawn limit (${MAX_UNEXPECTED_RESPAWNS})`,
-            );
-          }
-          this.#respawnCount += 1;
-          this.#warn(
-            `[tasks:blood] respawning yuki-server tasks-serve after unexpected exit (attempt ${this.#respawnCount}/${MAX_UNEXPECTED_RESPAWNS})`,
+    if (this.#starting !== null) {
+      await this.#starting;
+    } else if (!this.running) {
+      if (this.#startedOnce) {
+        if (this.#respawnCount >= MAX_UNEXPECTED_RESPAWNS) {
+          throw new Error(
+            `yuki-server tasks-serve exceeded unexpected respawn limit (${MAX_UNEXPECTED_RESPAWNS})`,
           );
         }
-        await this.start();
+        this.#respawnCount += 1;
+        this.#warn(
+          `[tasks:blood] respawning yuki-server tasks-serve after unexpected exit (attempt ${this.#respawnCount}/${MAX_UNEXPECTED_RESPAWNS})`,
+        );
       }
+      await this.start();
     }
   }
 
@@ -1258,12 +1240,19 @@ export class BloodTasksClient {
 
     const response = await new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.#pending.delete(id);
-        reject(
-          new Error(
-            `yuki-server tasks-serve timed out after ${timeoutMs}ms (${method})`,
-          ),
+        const error = new Error(
+          `yuki-server tasks-serve timed out after ${timeoutMs}ms (${method})`,
         );
+        this.#pending.delete(id);
+        // An unacknowledged lock mutation may have succeeded. Retire this process
+        // before any retry and restore only known live holders on its successor.
+        if (
+          method === "tasks.lockTryAcquire" ||
+          method === "tasks.lockRelease"
+        ) {
+          this.#detachBrokenChild(child, error);
+        }
+        reject(error);
       }, timeoutMs);
       timer.unref();
 

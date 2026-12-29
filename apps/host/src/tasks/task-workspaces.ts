@@ -30,6 +30,8 @@ export class TaskWorkspaces {
     // The worktrees of every machine, and the rules that take them away (`cleanup.ts`): what was
     // the runner's own cleanup, now on the wire, with the rules the user switches on.
     this.cleanup = new WorkspaceCleanup({
+      bloodTasks: deps.bloodTasks,
+      bloodWorkspace: deps.bloodWorkspace,
       machines: (): WorkspaceMachine[] => workspaceMachines(deps),
       tasks: tasks.list.bind(tasks),
       projects: (): ProjectRecord[] => deps.projects.list(),

@@ -34,7 +34,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BLOOD_TASKS_MAX_LINE_BYTES,
   BloodTasksClient,
@@ -224,6 +224,113 @@ describe("Wave 5 Track 4: N4 Tasks/Swarms & N5 Workspaces/LayerFS Production Blo
       resolveBloodWorkspaceBackend({ backend: "blood", binPath: missing }),
     ).toThrow(/binary not found/iu);
   });
+
+  bloodBinTest(
+    "a lock timeout retires uncertain mutations, restores other locks and fences stale releases",
+    async () => {
+      const cfg = {
+        kind: "blood",
+        binPath: bloodServerBin,
+        timeoutMs: 400,
+      } as const;
+      const tasks = new BloodTasksClient({
+        ...cfg,
+        dbPath: null,
+        busyTimeoutMs: 2000,
+      });
+      const workspace = new BloodWorkspaceClient(cfg);
+      tasksClients.push(tasks);
+      workspaceClients.push(workspace);
+      for (const client of [tasks, workspace]) {
+        await client.start();
+        await client.lockTryAcquire("held");
+        const first = requireNonNull(client.pid, "first pid");
+        process.kill(first, "SIGSTOP");
+        await expect(client.lockTryAcquire("lost")).rejects.toThrow(
+          /timed out/u,
+        );
+        expect(await waitPidGone(first)).toBe(true);
+        const [held, lost] = await Promise.all([
+          client.lockIsTaking("held"),
+          client.lockIsTaking("lost"),
+        ]);
+        expect([held, lost]).toEqual([true, false]);
+        const acquired = await client.lockTryAcquire("lost");
+        const token =
+          typeof acquired === "boolean"
+            ? 0
+            : requireNonNull(acquired.token, "holder");
+        const second = requireNonNull(client.pid, "second pid");
+        process.kill(second, "SIGSTOP");
+        await expect(client.lockRelease("lost", token)).rejects.toThrow(
+          /timed out/u,
+        );
+        expect(await waitPidGone(second)).toBe(true);
+        const retry = await client.lockTryAcquire("lost");
+        expect(typeof retry === "boolean" ? retry : retry.acquired).toBe(true);
+        if (client === tasks) {
+          expect(await tasks.lockRelease("lost", token)).toBe(false);
+        }
+        expect(await client.lockIsTaking("lost")).toBe(true);
+        expect(await client.lockIsTaking("held")).toBe(true);
+      }
+    },
+    15_000,
+  );
+
+  bloodBinTest(
+    "a running task can claim a ghost during the workspace-serve query",
+    async () => {
+      const bloodWorkspace = new BloodWorkspaceClient({
+        kind: "blood",
+        binPath: bloodServerBin,
+        timeoutMs: 3000,
+      });
+      workspaceClients.push(bloodWorkspace);
+      await bloodWorkspace.start();
+      const path = "/worktrees/task-1";
+      const task = makeTaskRecord("live", 1, "in_progress", path);
+      let live = false;
+      const unmountLayer = vi.fn(
+        async () => ({ outcome: "unmounted" }) as const,
+      );
+      const result = reclaimMachineLayerSlots({
+        machine: { id: "primary", unmountLayer },
+        tasks: [],
+        getTasks: () => (live ? [task] : []),
+        claimed: [],
+        getClaimed: () =>
+          live ? [{ task, directoryId: "p1", path, branch: null }] : [],
+        inventory: {
+          leftovers: [],
+          layerSlotEntries: [
+            {
+              workspace: "host:g",
+              branch: "g",
+              path,
+              directoryId: "p1",
+              ghost: true,
+              retained: false,
+            },
+          ],
+        },
+        stopAfterFreeingOne: false,
+        hasDirectory: () => true,
+        running: () => live,
+        isTaking: () => false,
+        beginTake: () => undefined,
+        endTake: () => undefined,
+        onUnmountedClaimed: () => undefined,
+        onClearMountedFlag: () => undefined,
+        warn: () => undefined,
+        bloodWorkspace,
+      });
+      live = true;
+      const { rows } = await result;
+      expect(rows).toMatchObject([{ outcome: "skipped", reason: "running" }]);
+      expect(unmountLayer).not.toHaveBeenCalled();
+    },
+  );
 
   bloodBinTest(
     "verifies lazy single-flight spawn/respawn, 4 MiB line cap, line resync, and clean SIGTERM/EOF exit 0",

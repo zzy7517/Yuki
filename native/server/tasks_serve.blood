@@ -993,7 +993,7 @@ priv fn tasks_serve_handle_read_dir_id(params_opt: Option<std.json.Cursor>) -> s
         fail ServerError.InvalidArg { detail: "swarm.readDirIdentity requires path" }
     }
     match swarm_read_dir_identity(path) {
-        .Some(id) => "{\"identity\":{\"dev\":${id.dev},\"ino\":${id.ino}}}",
+        .Some(id) => "{\"identity\":{\"dev\":${id.dev},\"ino\":${id.ino},\"key\":\"${id.dev}:${id.ino}\"}}",
         .None => "{\"identity\":null}",
     }
 }

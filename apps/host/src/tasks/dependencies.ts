@@ -1,3 +1,4 @@
+import type { BloodTaskServices } from "./blood-services";
 import type { HostSchedules } from "../schedules";
 import type { ConversationToolDeps } from "./conversation-tools";
 import type { TaskMachineHost } from "./machine-host";
@@ -7,7 +8,6 @@ import type { Wire } from "@yuki/host-core/pipe/wire-service";
 import type { Settings } from "../settings";
 import type { PriceCatalog } from "../usage/pricing";
 import type { LeaderReportBatchConfig } from "./leader-report-batcher";
-import type { SwarmService } from "../swarms";
 
 export interface TaskServices {
   schedules: HostSchedules;
@@ -15,7 +15,10 @@ export interface TaskServices {
   showChat(id: string): () => void;
 }
 
-export interface TasksDeps extends TaskMachineHost, TaskConversationHost {
+export interface TasksDeps
+  extends TaskMachineHost,
+    TaskConversationHost,
+    Partial<Pick<BloodTaskServices, "bloodTasks" | "bloodWorkspace">> {
   sessions: TaskConversationHost["sessions"] & {
     releaseConversationOnIdle(
       conversationId: string,
@@ -40,6 +43,4 @@ export interface TasksDeps extends TaskMachineHost, TaskConversationHost {
   factsDelta?:
     | { markTaskRead(conversationId: string, taskId: string): void }
     | undefined;
-  /** Optional Swarm service for mounting authenticated `swarm_*` MCP tools on eligible chats. */
-  swarms?: SwarmService | undefined;
 }

@@ -9,6 +9,7 @@ import type {
 } from "@yuki/client-contracts";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { join, normalize, posix, resolve, sep, win32 } from "node:path";
+import type { BloodTasksClient } from "../tasks/blood-tasks-client";
 import type { Machine } from "../machine-work";
 import { SwarmError, type SwarmWorkingCopyResult } from "./types";
 
@@ -75,6 +76,9 @@ export interface PrepareSwarmWorkingCopyInput {
 }
 
 export interface PrepareSwarmWorkingCopyDeps {
+  readonly bloodTasks?:
+    | Pick<BloodTasksClient, "swarmReadDirIdentity">
+    | undefined;
   readonly dataDir: string;
   readonly primaryMachineId: string;
   readonly machineOf: SwarmWorkingCopyMachineOf;
@@ -470,6 +474,10 @@ export async function prepareSwarmWorkingCopy(
   const identity = async (): Promise<string | null> => {
     if (!isPrimary) {
       return machine.directoryIdentity?.(dest) ?? null;
+    }
+    if (deps.bloodTasks !== undefined) {
+      const info = await deps.bloodTasks.swarmReadDirIdentity(dest);
+      return info?.key ?? null;
     }
     const info = await lstat(dest, { bigint: true });
     return info.isDirectory() ? `${info.dev}:${info.ino}` : null;

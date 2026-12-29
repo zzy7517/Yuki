@@ -170,7 +170,7 @@ interface WorkspaceCleanupDeps {
   warn?: ((message: string) => void) | undefined;
   /** Optional compiled Blood `tasks-serve` client owning non-reentrant cleanup locks & policy. */
   bloodTasks?: BloodTasksCleanupClient | null | undefined;
-  /** Optional compiled Blood `workspace-serve` client owning LayerFS reclaim & live pre-delete rechecks. */
+  /** Optional compiled Blood `workspace-serve` client selecting LayerFS reclaim candidates. */
   bloodWorkspace?: BloodWorkspaceClient | null | undefined;
 }
 
@@ -473,20 +473,21 @@ export class WorkspaceCleanup {
     this.#deps.settled?.(taskId);
   }
 
-  /** Resolve effective `keepIgnoredFiles` policy via Blood `tasks-serve` when wired. */
-  async #effectiveKeepIgnored(
-    settingKeepIgnored: boolean,
+  /** A settings change during the RPC invalidates its answer. Resolve that case synchronously. */
+  async #keepIgnoredPolicy(
     discardIgnoredFiles: boolean,
-  ): Promise<boolean> {
+  ): Promise<(setting: boolean) => boolean> {
     const bloodTasks = this.#deps.bloodTasks;
-    if (bloodTasks !== undefined && bloodTasks !== null && !bloodTasks.closed) {
-      const keep = await bloodTasks.effectiveKeepIgnored(
-        settingKeepIgnored,
-        discardIgnoredFiles,
-      );
-      return keep;
+    if (bloodTasks === undefined || bloodTasks === null) {
+      return (setting) => setting && !discardIgnoredFiles;
     }
-    return settingKeepIgnored && !discardIgnoredFiles;
+    const snapshot = this.settings().keepIgnoredFiles;
+    const keep = await bloodTasks.effectiveKeepIgnored(
+      snapshot,
+      discardIgnoredFiles,
+    );
+    return (setting) =>
+      setting === snapshot ? keep : setting && !discardIgnoredFiles;
   }
 
   /**
@@ -1269,47 +1270,8 @@ export class WorkspaceCleanup {
     discardIgnoredFiles: boolean,
   ): Promise<WorkspaceCleanupRunRow> {
     const key = taskKey(one.task.id, one.directoryId);
-    // Synchronously re-verify live target identity, machine online state, and occupancy right
-    // before claiming the `#taking` lock so nothing changed across prior awaits slips through.
-    const liveOne = this.#liveClaimed(one.task.id, one.directoryId, one.path);
-    if (liveOne === undefined) {
-      return { key, outcome: "kept", cause: "missing" };
-    }
-    const liveMachine = this.#machine(machine.id);
-    if (liveMachine === undefined || !liveMachine.online) {
-      return { key, outcome: "kept", cause: "machine-offline" };
-    }
-    const directory = this.#directory(liveOne.directoryId);
-    const nowhere = this.#leavesNowhere(liveOne);
-    if (this.#deps.running(liveOne.task.id)) {
-      return { key, outcome: "kept", cause: "run-going" };
-    }
-    const liveSettings = this.settings();
-    if (rule !== undefined) {
-      const liveVerdict = verdictOf(
-        {
-          kind: "task",
-          machineOnline: true,
-          facts,
-          task: {
-            status: liveOne.task.status,
-            archived:
-              liveOne.task.archivedAt !== null &&
-              liveOne.task.archivedAt !== undefined,
-            updatedAt: liveOne.task.updatedAt,
-            hasChildren: this.#deps.hasChildren(liveOne.task.id),
-            running: false,
-          },
-          settings: liveSettings,
-        },
-        this.#now(),
-      );
-      if (liveVerdict.action === "keep") {
-        return keptRow(key, liveVerdict);
-      }
-    }
     // Non-reentrant lock: only the caller that acquires `#taking` (+ Blood token) may release it.
-    const lock = await this.#tryAcquireTaskLock(liveOne.task.id);
+    const lock = await this.#tryAcquireTaskLock(one.task.id);
     if (!lock.acquired) {
       return {
         key,
@@ -1319,18 +1281,62 @@ export class WorkspaceCleanup {
       };
     }
     try {
-      const keepIgnoredFiles = await this.#effectiveKeepIgnored(
-        liveSettings.keepIgnoredFiles,
-        discardIgnoredFiles,
-      );
+      const policy = await this.#keepIgnoredPolicy(discardIgnoredFiles);
+      // No more awaits until take. The lock and policy RPCs can both outlive the claim.
+      const liveOne = this.#liveClaimed(one.task.id, one.directoryId, one.path);
+      if (liveOne === undefined) {
+        return { key, outcome: "kept", cause: "missing" };
+      }
+      const liveMachine = this.#machine(machine.id);
+      if (liveMachine === undefined || !liveMachine.online) {
+        return { key, outcome: "kept", cause: "machine-offline" };
+      }
+      const directory = this.#directory(liveOne.directoryId);
+      if (directory?.machineId !== machine.id) {
+        return { key, outcome: "kept", cause: "missing" };
+      }
+      const nowhere = this.#leavesNowhere(liveOne);
+      if (this.#deps.running(liveOne.task.id)) {
+        return { key, outcome: "kept", cause: "run-going" };
+      }
+      const liveSettings = this.settings();
+      if (rule !== undefined) {
+        const liveVerdict = verdictOf(
+          {
+            kind: "task",
+            machineOnline: true,
+            facts,
+            task: {
+              status: liveOne.task.status,
+              archived:
+                liveOne.task.archivedAt !== null &&
+                liveOne.task.archivedAt !== undefined,
+              updatedAt: liveOne.task.updatedAt,
+              hasChildren: this.#deps.hasChildren(liveOne.task.id),
+              running: false,
+            },
+            settings: liveSettings,
+          },
+          this.#now(),
+        );
+        if (liveVerdict.action === "keep") {
+          return keptRow(key, liveVerdict);
+        }
+      }
+      const keepIgnoredFiles = policy(liveSettings.keepIgnoredFiles);
+      if (keepIgnoredFiles && keptForIgnoredFiles(facts.atRisk)) {
+        return { key, outcome: "kept", cause: "ignored-files" };
+      }
       const took = await liveMachine.take({
         path: liveOne.path,
-        ...(directory === undefined ? {} : { projectPath: directory.path }),
+        projectPath: directory.path,
         ...(liveOne.branch === null ? {} : { branch: liveOne.branch }),
         ...(liveOne.base === null ? {} : { base: liveOne.base }),
         ...(discardChanges ? { discardChanges: true } : {}),
         ...(keepIgnoredFiles ? { keepIgnoredFiles: true } : {}),
-        ...(deleteBranch && ownsBranch(liveOne, facts)
+        ...((rule === undefined
+          ? deleteBranch
+          : liveSettings.deleteMergedBranch) && ownsBranch(liveOne, facts)
           ? { deleteBranch: true }
           : {}),
       });
@@ -1364,7 +1370,7 @@ export class WorkspaceCleanup {
       };
     } catch (error: unknown) {
       const said = error instanceof Error ? error.message : String(error);
-      this.#warn(`[workspaces] could not take ${liveOne.path} away: ${said}`);
+      this.#warn(`[workspaces] could not take ${one.path} away: ${said}`);
       return {
         key,
         outcome: "failed",
@@ -1372,7 +1378,7 @@ export class WorkspaceCleanup {
         error: said,
       };
     } finally {
-      await this.#releaseTaskLock(liveOne.task.id, lock.bloodToken);
+      await this.#releaseTaskLock(one.task.id, lock.bloodToken);
     }
   }
 
@@ -1707,6 +1713,9 @@ export class WorkspaceCleanup {
     if (view !== null) {
       this.#facts.set(key, { facts: view, checkedAt: this.#now() });
     }
+    const policy = await this.#keepIgnoredPolicy(
+      options.discardIgnoredFiles === true,
+    );
     // Re-check occupancy, machine online state, and settings post-await before deleting!
     const liveMachine = this.#machine(leftover.machineId);
     const claimedNow = this.#claimed().some(
@@ -1753,10 +1762,7 @@ export class WorkspaceCleanup {
         return { key, outcome: "failed", error: said };
       }
     }
-    const keepIgnoredFiles = await this.#effectiveKeepIgnored(
-      liveSettings.keepIgnoredFiles,
-      options.discardIgnoredFiles === true,
-    );
+    const keepIgnoredFiles = policy(liveSettings.keepIgnoredFiles);
     try {
       const took = await liveMachine.take({
         path: leftover.path,

@@ -7,8 +7,11 @@ import type { HostTool } from "@botiverse/oar/mcp";
 import type { RunSessions } from "./task-turn";
 import type { Sessions } from "../sessions";
 import type { ConversationDrafts } from "../conversations/drafts";
+import type { SwarmService } from "../swarms";
 
 export interface TaskConversationHost {
+  /** Optional Swarm service for mounting authenticated `swarm_*` MCP tools on eligible chats. */
+  swarms?: SwarmService | undefined;
   engine: Engine;
   /** The files a comment carries (`attachments.ts`): claimed by the board, told by the runner. */
   attachments: Attachments;

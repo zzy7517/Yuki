@@ -92,6 +92,8 @@ import { isDeliveryRun } from "./delivery-policy";
 import type { TaskDelivery } from "./delivery";
 import { executorOf, type TaskRecord, type TaskStore } from "./store";
 import type { TaskBoard, TaskRuns } from "./board";
+import { isDeepStrictEqual } from "node:util";
+import type { BloodTasksClient } from "./blood-tasks-client";
 import type { TaskGraph } from "./graph";
 import type { RunRecord, TaskRunStore } from "./runs";
 import { WorktreeFailure } from "./workspace";
@@ -200,7 +202,13 @@ function isLayerCapacityWorktreeError(
   return failure !== undefined && isLayerCapacityDetail(failure.said);
 }
 
+interface LaunchGate {
+  readonly inputs: ReturnType<TaskGraph["gateInputs"]>;
+  readonly state: ReturnType<TaskGraph["gate"]>["state"];
+}
+
 interface TaskRunnerDeps extends ReportDelivery {
+  readonly bloodTasks?: Pick<BloodTasksClient, "gate"> | undefined;
   delivery?: Pick<TaskDelivery, "prepare" | "close">;
   store: Pick<Store, "transaction">;
   dataDir: string;
@@ -1727,8 +1735,20 @@ export class TaskRunner implements TaskRuns {
     }
   }
 
-  #queuedDecision(run: RunRecord, graph: TaskGraph): TaskQueuedDecision {
-    const gate = run.waitsForDeps ? graph.gate(run.taskId) : undefined;
+  #queuedDecision(
+    run: RunRecord,
+    graph: TaskGraph,
+    gate?: LaunchGate,
+  ): TaskQueuedDecision {
+    // A dependency can be added, cancelled or tightened while tasks-serve is answering.
+    let depGate: LaunchGate["state"] = "resolved";
+    if (run.waitsForDeps) {
+      depGate =
+        gate !== undefined &&
+        isDeepStrictEqual(gate.inputs, graph.gateInputs(run.taskId))
+          ? gate.state
+          : graph.gate(run.taskId).state;
+    }
     const machine = this.#machineOf(run.machineId);
     const isRemoteMachine =
       machine !== undefined && this.#elsewhere(machine.id);
@@ -1739,7 +1759,7 @@ export class TaskRunner implements TaskRuns {
       isExecutorLane: run.agentId === null,
       derivesStatus: graph.derivesStatus(run.taskId),
       waitsForDeps: run.waitsForDeps,
-      depGate: gate?.state ?? "resolved",
+      depGate,
       laneBusy: this.#deps.runs.busy(run, sharedTaskIds),
       reviewGuarded: this.#deps.reviews.guarded(ownerId),
       cleanupTaking: this.#deps.cleanup.taking(ownerId),
@@ -1756,7 +1776,10 @@ export class TaskRunner implements TaskRuns {
    * Re-verify live run identity and live queued eligibility right before the first
    * runtime launch after any async pre-launch probe or workspace preparation.
    */
-  #verifyPreLaunch(run: RunRecord): DeferredLaunch | undefined {
+  #verifyPreLaunch(
+    run: RunRecord,
+    gate?: LaunchGate,
+  ): DeferredLaunch | undefined {
     const current = this.#deps.runs.get(run.id);
     if (
       current === undefined ||
@@ -1772,7 +1795,11 @@ export class TaskRunner implements TaskRuns {
     ) {
       return undefined;
     }
-    const decision = this.#queuedDecision(current, this.#deps.board.graph());
+    const decision = this.#queuedDecision(
+      current,
+      this.#deps.board.graph(),
+      gate,
+    );
     if (decision.kind === "start") {
       return undefined;
     }
@@ -2791,11 +2818,27 @@ export class TaskRunner implements TaskRuns {
     if (isStopped()) {
       return { ended: { status: "interrupted" } };
     }
+    let gate: LaunchGate | undefined = undefined;
+    const blood = this.#deps.bloodTasks;
+    if (blood !== undefined && run.waitsForDeps) {
+      const inputs = board.graph().gateInputs(run.taskId);
+      if (inputs.length > 0) {
+        const { gateState } = await blood.gate(inputs);
+        if (isStopped()) {
+          return { ended: { status: "interrupted" } };
+        }
+        const state = (["resolved", "waiting", "broken"] as const)[gateState];
+        if (state === undefined) {
+          throw new Error("tasks.gate returned an invalid dependency state");
+        }
+        gate = { inputs, state };
+      }
+    }
     const liveTaskForStart = tasks.get(run.taskId);
     if (liveTaskForStart === undefined) {
       return { ended: { status: "failed", error: "The task is gone." } };
     }
-    const deferredBeforeStart = this.#verifyPreLaunch(run);
+    const deferredBeforeStart = this.#verifyPreLaunch(run, gate);
     if (deferredBeforeStart !== undefined) {
       return { deferred: deferredBeforeStart };
     }

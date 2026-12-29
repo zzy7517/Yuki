@@ -44,6 +44,7 @@ import {
 } from "./types";
 import {
   prepareSwarmWorkingCopy,
+  type PrepareSwarmWorkingCopyDeps,
   type SwarmBranchPrefixHook,
   type SwarmWorkingCopyMachine,
 } from "./working-copy";
@@ -119,6 +120,7 @@ export interface SwarmAdapterTasksBridge {
 }
 
 export interface SetsunaSwarmAdapterDeps {
+  readonly bloodTasks?: PrepareSwarmWorkingCopyDeps["bloodTasks"];
   readonly dataDir: string;
   readonly primary: { readonly id: string };
   readonly store: {
@@ -1145,6 +1147,7 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
     input: SwarmWorkingCopyInput,
   ): Promise<SwarmWorkingCopyResult> {
     const result = await prepareSwarmWorkingCopy(input, {
+      bloodTasks: this.#deps.bloodTasks,
       dataDir: this.#deps.dataDir,
       primaryMachineId: this.#deps.primary.id,
       machineOf: this.#deps.machineOf,

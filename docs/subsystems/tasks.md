@@ -40,6 +40,8 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [任务运行时](../../apps/host/src/tasks/task-runtime.ts)把[记录与看板](../../apps/host/src/tasks/task-records.ts)、[工作区](../../apps/host/src/tasks/task-workspaces.ts)和[执行](../../apps/host/src/tasks/task-execution.ts)连在一起。工作区和执行器通过延迟调用取得对方提供的操作，构造期间不开始执行。
 
+[Host 装配](../../apps/host/src/product.ts)按[后端配置](../../apps/host/src/tasks/blood-services.ts)启动并回收两个策略进程。可用的 Blood 二进制默认启用它们，`YUKI_TASKS_BACKEND` 与 `YUKI_WORKSPACE_BACKEND` 可分别设为 `ts`、`auto` 或 `blood`。任务启动前有依赖时，`tasks-serve` 判断直接与继承依赖。等回包时依赖输入若变化，主机按最新任务图同步重判。清理时该进程负责锁和忽略文件策略，`workspace-serve` 逐次选择 LayerFS 回收候选。最终删除、卸载前由主机同步复核归属，执行机仍按原规则操作。见[正式启动测试](../../apps/host/test/blood-n4-n5-host.test.ts)和[复盘 182](../../postmortem/182-workspace-cleanup-stale-ownership.md)。
+
 任务状态、汇报和审核记录在最外层事务提交后才产生对外通知。异步核实工作区后，委派仍须核实当前 Worker 及其运行实例。工作树创建失败的可展示说明沿活动与会话记录传递，原始 Git 输出留在主机日志和 SSH 详情。见[任务回归](../../apps/host/test/task-runs.test.ts)和[展示规则](../../apps/client/src/pages/chat/reply-failure.ts)。
 
 [Tasks](../../apps/host/src/tasks/index.ts) 负责装配。启动时先校正父任务、恢复执行记录和任务页，再由 [TaskInbox](../../apps/host/src/tasks/inbox.ts) 同步任务与待确认草稿。

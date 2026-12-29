@@ -1,6 +1,10 @@
+import {
+  defaultBloodServerBin,
+  resolveBloodServiceBinary as resolveBloodWorkspaceBinary,
+} from "../blood-server";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join, resolve as resolvePath } from "node:path";
+
+export { resolveBloodServiceBinary as resolveBloodWorkspaceBinary } from "../blood-server";
 
 export type WorkspaceBackendMode = "ts" | "blood" | "auto";
 
@@ -179,34 +183,6 @@ const TERM_GRACE_MS = 1000;
 const MAX_STDERR_BYTES = 16_384;
 const MAX_UNEXPECTED_RESPAWNS = 3;
 
-const repoRootDir = resolvePath(import.meta.dirname, "..", "..", "..", "..");
-const defaultBloodServerBin = join(
-  repoRootDir,
-  "native",
-  "server",
-  "dist",
-  process.platform === "win32" ? "yuki-server.exe" : "yuki-server",
-);
-
-/** Resolve the compiled `yuki-server` binary path if present on disk. */
-export function resolveBloodWorkspaceBinary(explicit?: string): string | null {
-  const explicitTrimmed = explicit?.trim();
-  if (explicitTrimmed !== undefined && explicitTrimmed !== "") {
-    return existsSync(explicitTrimmed) ? resolvePath(explicitTrimmed) : null;
-  }
-  const testBin = process.env.YUKI_TEST_SERVER_BIN?.trim();
-  if (testBin !== undefined && testBin !== "") {
-    return existsSync(testBin) ? resolvePath(testBin) : null;
-  }
-  const bloodBin = process.env.YUKI_BLOOD_SERVER_BIN?.trim();
-  if (bloodBin !== undefined && bloodBin !== "") {
-    return existsSync(bloodBin) ? resolvePath(bloodBin) : null;
-  }
-  return existsSync(defaultBloodServerBin)
-    ? resolvePath(defaultBloodServerBin)
-    : null;
-}
-
 /** Resolve whether Host workspaces/LayerFS should run on `yuki-server workspace-serve` or clean TS fallback. */
 export function resolveBloodWorkspaceBackend(
   config?: BloodWorkspaceBackendConfig,
@@ -242,7 +218,7 @@ export function resolveBloodWorkspaceBackend(
   if (binPath === null) {
     if (requested === "blood") {
       throw new Error(
-        `Blood workspace-serve binary not found (checked binPath, YUKI_TEST_SERVER_BIN, YUKI_BLOOD_SERVER_BIN, and ${defaultBloodServerBin})`,
+        `Blood workspace-serve binary not found (checked binPath, YUKI_TEST_SERVER_BIN, YUKI_BLOOD_SERVER_BIN, and ${defaultBloodServerBin()})`,
       );
     }
     return { kind: "ts" };
@@ -335,7 +311,7 @@ export class BloodWorkspaceClient {
   #stdoutBuf = "";
   #stderrTail = "";
   #nextId = 1;
-  readonly #acquiringLocks = new Set<string>();
+  readonly #mutatingLocks = new Set<string>();
   readonly #heldLocks = new Set<string>();
   readonly #pending = new Map<number, PendingRpc>();
   #exitPromise: Promise<void> | null = null;
@@ -377,11 +353,11 @@ export class BloodWorkspaceClient {
     if (this.#closed) {
       throw new Error("BloodWorkspaceClient is already shut down");
     }
-    if (this.running) {
-      return this.status();
-    }
     if (this.#starting !== null) {
       return this.#starting;
+    }
+    if (this.running) {
+      return this.status();
     }
     const task = this.#spawnAndVerify();
     this.#starting = task;
@@ -510,10 +486,10 @@ export class BloodWorkspaceClient {
         "BloodWorkspaceClient is shut down (workspace.lockTryAcquire)",
       );
     }
-    if (this.#heldLocks.has(taskId) || this.#acquiringLocks.has(taskId)) {
+    if (this.#heldLocks.has(taskId) || this.#mutatingLocks.has(taskId)) {
       return false;
     }
-    this.#acquiringLocks.add(taskId);
+    this.#mutatingLocks.add(taskId);
     try {
       const raw = await this.#request("workspace.lockTryAcquire", { taskId });
       if (!isObjectRecord(raw)) {
@@ -527,7 +503,7 @@ export class BloodWorkspaceClient {
       }
       return acquired;
     } finally {
-      this.#acquiringLocks.delete(taskId);
+      this.#mutatingLocks.delete(taskId);
     }
   }
 
@@ -540,17 +516,22 @@ export class BloodWorkspaceClient {
     if (!this.#heldLocks.has(taskId)) {
       return false;
     }
-    const raw = await this.#request("workspace.lockRelease", { taskId });
-    if (!isObjectRecord(raw)) {
-      throw new Error(
-        "blood workspace-serve: invalid workspace.lockRelease response",
-      );
+    if (this.#mutatingLocks.has(taskId)) {
+      return false;
     }
-    const released = readBool(raw, "released");
-    if (released) {
+    this.#mutatingLocks.add(taskId);
+    try {
+      const raw = await this.#request("workspace.lockRelease", { taskId });
+      if (!isObjectRecord(raw)) {
+        throw new Error(
+          "blood workspace-serve: invalid workspace.lockRelease response",
+        );
+      }
+      return readBool(raw, "released");
+    } finally {
       this.#heldLocks.delete(taskId);
+      this.#mutatingLocks.delete(taskId);
     }
-    return released;
   }
 
   async lockIsTaking(taskId: string): Promise<boolean> {
@@ -840,23 +821,21 @@ export class BloodWorkspaceClient {
     if (this.#closed) {
       throw new Error(`BloodWorkspaceClient is shut down (${method})`);
     }
-    if (!this.running) {
-      if (this.#starting !== null) {
-        await this.#starting;
-      } else {
-        if (this.#startedOnce) {
-          if (this.#respawnCount >= MAX_UNEXPECTED_RESPAWNS) {
-            throw new Error(
-              `yuki-server workspace-serve exceeded unexpected respawn limit (${MAX_UNEXPECTED_RESPAWNS})`,
-            );
-          }
-          this.#respawnCount += 1;
-          this.#warn(
-            `[workspaces:blood] respawning yuki-server workspace-serve after unexpected exit (attempt ${this.#respawnCount}/${MAX_UNEXPECTED_RESPAWNS})`,
+    if (this.#starting !== null) {
+      await this.#starting;
+    } else if (!this.running) {
+      if (this.#startedOnce) {
+        if (this.#respawnCount >= MAX_UNEXPECTED_RESPAWNS) {
+          throw new Error(
+            `yuki-server workspace-serve exceeded unexpected respawn limit (${MAX_UNEXPECTED_RESPAWNS})`,
           );
         }
-        await this.start();
+        this.#respawnCount += 1;
+        this.#warn(
+          `[workspaces:blood] respawning yuki-server workspace-serve after unexpected exit (attempt ${this.#respawnCount}/${MAX_UNEXPECTED_RESPAWNS})`,
+        );
       }
+      await this.start();
     }
     const result = await this.#requestRaw(method, params, timeoutMs);
     return result;
@@ -888,12 +867,19 @@ export class BloodWorkspaceClient {
 
     const response = await new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.#pending.delete(id);
-        reject(
-          new Error(
-            `yuki-server workspace-serve timed out after ${timeoutMs}ms (${method})`,
-          ),
+        const error = new Error(
+          `yuki-server workspace-serve timed out after ${timeoutMs}ms (${method})`,
         );
+        this.#pending.delete(id);
+        // An unacknowledged lock mutation may have succeeded. Retire this process
+        // before any retry and restore only known live holders on its successor.
+        if (
+          method === "workspace.lockTryAcquire" ||
+          method === "workspace.lockRelease"
+        ) {
+          this.#detachBrokenChild(child, error);
+        }
+        reject(error);
       }, timeoutMs);
       timer.unref();
 

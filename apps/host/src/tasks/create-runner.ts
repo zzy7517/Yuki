@@ -15,6 +15,7 @@ export function createRunner(
   const { tasks, runs } = records;
   const { ssh } = deps;
   return new TaskRunner({
+    bloodTasks: deps.bloodTasks,
     delivery: workspaces.delivery,
     branchPrefix: (): string => branchPrefix(deps.settings),
     reviews: records.reviews,
