@@ -11,7 +11,7 @@ import {
   type AgentRuntime,
   type IsolatedProfileRuntime,
 } from "@yuki/client-contracts";
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { access, constants, lstat, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 
@@ -227,6 +227,7 @@ export interface BloodAcpStartOptions {
   readonly driverProtocol: "acp";
   readonly acpCommand: string;
   readonly acpArgs: readonly string[];
+  readonly restricted?: boolean;
   readonly timeoutMs?: number;
 }
 
@@ -336,8 +337,7 @@ const CROSS_ACCOUNT_SCRUB_PATTERNS: readonly RegExp[] = [
   /^(MODEL_PROVIDER|DEFAULT_AUTH_REQUEST|AWS_BEARER_TOKEN_BEDROCK|CLOUD_ML_REGION)$/iu,
 ];
 
-const PROCESS_INJECTION_PATTERN =
-  /^(DYLD_|NODE_OPTIONS$|LD_PRELOAD$|LD_LIBRARY_PATH$)/iu;
+const PROCESS_INJECTION_PATTERN = /^(DYLD_|LD_|NODE_OPTIONS$|BASH_ENV$|ENV$)/iu;
 
 const LEADER_ELIGIBLE_RUNTIMES: ReadonlySet<string> = new Set([
   "claude",
@@ -364,12 +364,13 @@ function shouldScrubEnvKey(
   explicitScrubUpper: ReadonlySet<string>,
   scrubInjection: boolean,
   platform: NodeJS.Platform,
+  allowPreservedLocators: boolean,
 ): boolean {
   const upper = key.toUpperCase();
   if (scrubInjection && PROCESS_INJECTION_PATTERN.test(key)) {
     return true;
   }
-  if (policy.preservedLocators.has(upper)) {
+  if (allowPreservedLocators && policy.preservedLocators.has(upper)) {
     return false;
   }
   if (explicitScrubUpper.has(upper) || policy.prefixPattern.test(key)) {
@@ -382,6 +383,50 @@ function shouldScrubEnvKey(
     return true;
   }
   return false;
+}
+
+async function assertNoSymlinkAncestors(
+  runtime: string,
+  normalizedPath: string,
+  platform: NodeJS.Platform,
+): Promise<void> {
+  const parsed = path.parse(normalizedPath);
+  const rel = normalizedPath.slice(parsed.root.length);
+  const segments = rel.split(/[\\/]+/u).filter((seg) => seg !== "");
+  let current = parsed.root;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (seg === undefined) {
+      continue;
+    }
+    current = path.join(current, seg);
+    const st = await lstat(current).catch(() => null);
+    if (st === null) {
+      throw new AdapterDependencyError(
+        "isolation_error",
+        runtime,
+        `Isolated profileHome '${normalizedPath}' does not exist`,
+      );
+    }
+    const isDarwinSystemAlias =
+      platform === "darwin" &&
+      i === 0 &&
+      (seg === "var" || seg === "tmp" || seg === "etc");
+    if (st.isSymbolicLink() && !isDarwinSystemAlias) {
+      throw new AdapterDependencyError(
+        "isolation_error",
+        runtime,
+        `Isolated profileHome '${normalizedPath}' contains a symlink component at '${current}' (symlinks rejected)`,
+      );
+    }
+    if (!st.isDirectory() && !isDarwinSystemAlias) {
+      throw new AdapterDependencyError(
+        "isolation_error",
+        runtime,
+        `Isolated profileHome '${normalizedPath}' component '${current}' is not a directory`,
+      );
+    }
+  }
 }
 
 /**
@@ -438,26 +483,36 @@ export async function buildIsolatedAdapterEnv(
       `Runtime '${runtime}' does not support isolated account profiles (only codex, claude, grok)`,
     );
   }
-  if (profileHome.trim() === "") {
+  if (profileHome.trim() === "" || profileHome.includes("\0")) {
     throw new AdapterDependencyError(
       "isolation_error",
       runtime,
-      `Isolated profileHome for '${runtime}' must not be empty`,
+      `Isolated profileHome for '${runtime}' must be a non-empty path without NUL bytes`,
+    );
+  }
+  if (!path.isAbsolute(profileHome)) {
+    throw new AdapterDependencyError(
+      "isolation_error",
+      runtime,
+      `Isolated profileHome '${profileHome}' must be an absolute path`,
+    );
+  }
+  if (profileHome.split(/[\\/]+/u).includes("..")) {
+    throw new AdapterDependencyError(
+      "isolation_error",
+      runtime,
+      `Isolated profileHome '${profileHome}' must not contain '..' traversal segments`,
     );
   }
 
-  // Strip trailing separators BEFORE `lstat` so `"/tmp/.../symlink/"` is never
-  // dereferenced by POSIX `lstat` (fixes symlink-with-trailing-slash bypass).
+  const platform = options.platform ?? process.platform;
+  // Strip trailing separators BEFORE `lstat` and verify EVERY path component
+  // so neither final symlinks (`"/tmp/.../link/"`) nor ancestor symlinks
+  // (`"/tmp/.../symlink-parent/sub/profile"`) can bypass isolation.
   const normalizedTarget = stripTrailingSeparators(profileHome);
+  await assertNoSymlinkAncestors(runtime, normalizedTarget, platform);
   const info = await lstat(normalizedTarget).catch(() => null);
-  if (info === null) {
-    throw new AdapterDependencyError(
-      "isolation_error",
-      runtime,
-      `Isolated profileHome '${profileHome}' does not exist`,
-    );
-  }
-  if (info.isSymbolicLink() || !info.isDirectory()) {
+  if (info === null || info.isSymbolicLink() || !info.isDirectory()) {
     throw new AdapterDependencyError(
       "isolation_error",
       runtime,
@@ -470,7 +525,6 @@ export async function buildIsolatedAdapterEnv(
   );
   const policy = ISOLATION_POLICIES[runtime];
   const inherited = options.inherited ?? process.env;
-  const platform = options.platform ?? process.platform;
   const scrubInjection = options.scrubProcessInjection ?? true;
 
   const envMap: Record<string, string> = {};
@@ -489,6 +543,7 @@ export async function buildIsolatedAdapterEnv(
         explicitScrubUpper,
         scrubInjection,
         platform,
+        true,
       )
     ) {
       continue;
@@ -507,6 +562,7 @@ export async function buildIsolatedAdapterEnv(
           explicitScrubUpper,
           scrubInjection,
           platform,
+          false,
         )
       ) {
         continue;
@@ -592,49 +648,122 @@ function parseVersionString(stdout: string, stderr: string): string | null {
   return null;
 }
 
+function killProcessGroup(child: ReturnType<typeof spawn>): void {
+  const pid = child.pid;
+  if (process.platform !== "win32" && pid !== undefined && pid > 0) {
+    try {
+      process.kill(-pid, "SIGKILL");
+      return;
+    } catch {
+      // Fall through to direct child kill if group is already gone.
+    }
+  }
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    // Already exited.
+  }
+}
+
 async function probeExecutableVersion(
   executablePath: string,
   versionArgs: readonly string[],
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
 ): Promise<{ ok: true; version: string } | { ok: false; detail: string }> {
-  try {
-    const { stdout, stderr } = await new Promise<{
-      readonly stdout: string;
-      readonly stderr: string;
-    }>((resolve, reject) => {
-      execFile(
-        executablePath,
-        [...versionArgs],
-        {
-          env,
-          timeout: timeoutMs,
-          maxBuffer: 64 * 1024,
-        },
-        (error, out, errOut) => {
-          if (error !== null) {
-            reject(new Error(error.message));
-            return;
-          }
-          resolve({ stdout: out, stderr: errOut });
-        },
-      );
+  const maxBytes = 64 * 1024;
+  const result = await new Promise<
+    { ok: true; version: string } | { ok: false; detail: string }
+  >((resolve) => {
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    let totalBytes = 0;
+
+    const child = spawn(executablePath, [...versionArgs], {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
     });
-    const version = parseVersionString(stdout, stderr);
-    if (version === null) {
-      return {
-        ok: false,
-        detail: `executable '${executablePath}' returned empty version output`,
-      };
-    }
-    return { ok: true, version };
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    return {
-      ok: false,
-      detail: `version check failed for '${executablePath}': ${msg}`,
+
+    const finish = (
+      outcome: { ok: true; version: string } | { ok: false; detail: string },
+    ): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      child.stdout.destroy();
+      child.stderr.destroy();
+      resolve(outcome);
     };
-  }
+
+    const timer = setTimeout(
+      () => {
+        killProcessGroup(child);
+        finish({
+          ok: false,
+          detail: `version check timed out after ${timeoutMs}ms for '${executablePath}'`,
+        });
+      },
+      Math.max(1, timeoutMs),
+    );
+
+    const appendChunk = (target: "stdout" | "stderr", chunk: Buffer): void => {
+      if (settled) {
+        return;
+      }
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        killProcessGroup(child);
+        finish({
+          ok: false,
+          detail: `version check exceeded ${maxBytes} bytes for '${executablePath}'`,
+        });
+        return;
+      }
+      const text = chunk.toString("utf8");
+      if (target === "stdout") {
+        stdout += text;
+      } else {
+        stderr += text;
+      }
+    };
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      appendChunk("stdout", chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      appendChunk("stderr", chunk);
+    });
+    child.on("error", (error) => {
+      killProcessGroup(child);
+      finish({
+        ok: false,
+        detail: `version check failed for '${executablePath}': ${error.message}`,
+      });
+    });
+    child.on("close", (code, signal) => {
+      if (code !== 0) {
+        finish({
+          ok: false,
+          detail: `version check exited with code=${String(code)} signal=${String(signal)} for '${executablePath}'`,
+        });
+        return;
+      }
+      const version = parseVersionString(stdout, stderr);
+      if (version === null) {
+        finish({
+          ok: false,
+          detail: `executable '${executablePath}' returned empty version output`,
+        });
+        return;
+      }
+      finish({ ok: true, version });
+    });
+  });
+  return result;
 }
 
 function parseEnvAcpOverride(
@@ -912,6 +1041,7 @@ export async function resolveAdapterLaunchPlan(
     driverProtocol: "acp",
     acpCommand: found.executable,
     acpArgs: [...found.args],
+    ...(restricted ? { restricted: true } : {}),
     ...(options.startTimeoutMs === undefined
       ? {}
       : { timeoutMs: options.startTimeoutMs }),
@@ -942,7 +1072,20 @@ export async function resolveAdapterLaunchPlan(
     };
   }
 
-  const envPairs = Object.entries(leaderExtraEnv)
+  const scrubInjection = options.scrubProcessInjection ?? true;
+  const mergedNonProfileEnv: Record<string, string> = {};
+  if (options.extraEnv !== undefined) {
+    for (const [key, value] of Object.entries(options.extraEnv)) {
+      if (scrubInjection && PROCESS_INJECTION_PATTERN.test(key)) {
+        continue;
+      }
+      mergedNonProfileEnv[key] = value;
+    }
+  }
+  for (const [key, value] of Object.entries(leaderExtraEnv)) {
+    mergedNonProfileEnv[key] = value;
+  }
+  const envPairs = Object.entries(mergedNonProfileEnv)
     .toSorted(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => `${k}=${v}`);
 

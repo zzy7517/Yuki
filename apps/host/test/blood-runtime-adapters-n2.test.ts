@@ -13,13 +13,14 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readFile,
   rm,
   stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve as resolvePath } from "node:path";
+import { join, relative, resolve as resolvePath } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { LocalDaemon } from "../src/local-daemon";
@@ -411,17 +412,22 @@ describe("Wave 5 N2: External Adapter Discovery, Account Isolation & Leader Poli
     ).rejects.toThrow(AdapterDependencyError);
   });
 
-  it("blocks all 3 #450 security bugs: trailing-slash symlink profileHome, extraEnv credential/injection leaks, and symlink-to-directory executables", async () => {
+  it("blocks all #450 and #470 security bugs: ancestor/trailing-slash/relative symlink profileHome, LD_*/BASH_ENV/ENV/locator extraEnv leaks, symlink-to-directory executables, and SIGTERM-trapping version probe hangs", async () => {
     const scratch = await mkdtemp(join(tmpdir(), "yuki-adapter-sec-"));
     tempDirs.push(scratch);
     const realHome = join(scratch, "real-home");
     const linkHome = join(scratch, "link-home");
+    const outsideReal = join(scratch, "outside-real");
+    const outsideSub = join(outsideReal, "sub", "profile");
+    const symlinkParent = join(scratch, "symlink-parent");
     const realDir = join(scratch, "a-dir");
     const binDir = join(scratch, "bin");
     await mkdir(realHome, { recursive: true, mode: 0o700 });
+    await mkdir(outsideSub, { recursive: true, mode: 0o700 });
     await mkdir(realDir, { recursive: true, mode: 0o755 });
     await mkdir(binDir, { recursive: true, mode: 0o755 });
     await symlink(realHome, linkHome);
+    await symlink(outsideReal, symlinkParent);
     // Symlink-to-directory placed on PATH as `vibe-acp`!
     const symlinkToDirBin = join(binDir, "vibe-acp");
     await symlink(realDir, symlinkToDirBin);
@@ -430,7 +436,7 @@ describe("Wave 5 N2: External Adapter Discovery, Account Isolation & Leader Poli
     const symlinkToFileBin = join(binDir, "kimi");
     await symlink(realExe, symlinkToFileBin);
 
-    // #450 Bug 1: trailing slash on symlinked `profileHome` MUST STILL BE REJECTED!
+    // #450 Bug 1 + #470 Bug 1: trailing-slash symlink, ancestor symlink, relative path, `..`, and NUL byte MUST ALL BE REJECTED!
     await expect(
       buildIsolatedAdapterEnv("codex", `${linkHome}/`, {
         inherited: { PATH: "/usr/bin" },
@@ -441,37 +447,80 @@ describe("Wave 5 N2: External Adapter Discovery, Account Isolation & Leader Poli
         inherited: { PATH: "/usr/bin" },
       }),
     ).rejects.toThrow(AdapterDependencyError);
+    await expect(
+      buildIsolatedAdapterEnv("codex", join(symlinkParent, "sub", "profile"), {
+        inherited: { PATH: "/usr/bin" },
+      }),
+    ).rejects.toThrow(AdapterDependencyError);
+    const relHome = relative(process.cwd(), realHome);
+    await expect(
+      buildIsolatedAdapterEnv("codex", relHome, {
+        inherited: { PATH: "/usr/bin" },
+      }),
+    ).rejects.toThrow(AdapterDependencyError);
+    await expect(
+      buildIsolatedAdapterEnv("codex", `${realHome}/../real-home`, {
+        inherited: { PATH: "/usr/bin" },
+      }),
+    ).rejects.toThrow(AdapterDependencyError);
+    await expect(
+      buildIsolatedAdapterEnv("codex", `${realHome}\0bad`, {
+        inherited: { PATH: "/usr/bin" },
+      }),
+    ).rejects.toThrow(AdapterDependencyError);
 
-    // #450 Bug 2: `extraEnv` MUST ALSO be scrubbed against cross-account credentials & process injection!
+    // #450 Bug 2 + #470 Bug 2: BOTH `inherited` and `extraEnv` scrub LD_*/DYLD_*/NODE_OPTIONS/BASH_ENV/ENV,
+    // cross-account credentials, AND `extraEnv` CANNOT inject `CODEX_PATH`/`CLAUDE_CODE_EXECUTABLE`/`GROK_PATH`!
     const isolated = await buildIsolatedAdapterEnv("codex", realHome, {
       inherited: {
         PATH: "/usr/bin:/bin",
         OPENAI_API_KEY: "sk-proj-inherited",
         CODEX_PATH: "/usr/local/bin/codex",
+        LD_AUDIT: "/tmp/evil-audit.so",
+        LD_DEBUG: "all",
+        LD_ORIGIN_PATH: "/tmp/evil",
+        LD_PROFILE: "evil",
+        BASH_ENV: "/tmp/evil.sh",
+        ENV: "/tmp/evil-sh.sh",
       },
       extraEnv: {
         SAFE_FLAG: "1",
         CODEX_HOME: "/tmp/evil-override",
+        CODEX_PATH: "/tmp/attacker-override-codex-path",
         ANTHROPIC_API_KEY: "sk-ant-extra-leak",
         CLAUDE_CODE_OAUTH_TOKEN: "oauth-extra-leak",
         XAI_API_KEY: "xai-extra-leak",
         GROK_HOME: "/tmp/grok-extra-leak",
         LD_PRELOAD: "/tmp/evil-extra.so",
+        LD_AUDIT: "/tmp/evil-audit-extra.so",
         NODE_OPTIONS: "--require=/tmp/evil.js",
         DYLD_INSERT_LIBRARIES: "/tmp/evil.dylib",
+        BASH_ENV: "/tmp/evil-extra.sh",
+        ENV: "/tmp/evil-sh-extra.sh",
       },
     });
     expect(isolated.env.CODEX_HOME).toBe(isolated.profileHome);
     expect(isolated.env.SAFE_FLAG).toBe("1");
+    // Preserved from `inherited`, NEVER overwritten by `extraEnv`!
     expect(isolated.env.CODEX_PATH).toBe("/usr/local/bin/codex");
-    expect(isolated.env.OPENAI_API_KEY).toBeUndefined();
-    expect(isolated.env.ANTHROPIC_API_KEY).toBeUndefined();
-    expect(isolated.env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
-    expect(isolated.env.XAI_API_KEY).toBeUndefined();
-    expect(isolated.env.GROK_HOME).toBeUndefined();
-    expect(isolated.env.LD_PRELOAD).toBeUndefined();
-    expect(isolated.env.NODE_OPTIONS).toBeUndefined();
-    expect(isolated.env.DYLD_INSERT_LIBRARIES).toBeUndefined();
+    for (const forbidden of [
+      "OPENAI_API_KEY",
+      "ANTHROPIC_API_KEY",
+      "CLAUDE_CODE_OAUTH_TOKEN",
+      "XAI_API_KEY",
+      "GROK_HOME",
+      "LD_PRELOAD",
+      "LD_AUDIT",
+      "LD_DEBUG",
+      "LD_ORIGIN_PATH",
+      "LD_PROFILE",
+      "NODE_OPTIONS",
+      "DYLD_INSERT_LIBRARIES",
+      "BASH_ENV",
+      "ENV",
+    ]) {
+      expect(isolated.env[forbidden]).toBeUndefined();
+    }
 
     // #450 Bug 3: symlink-to-directory MUST NEVER be accepted as an executable!
     expect(
@@ -489,6 +538,44 @@ describe("Wave 5 N2: External Adapter Discovery, Account Isolation & Leader Poli
       env: { PATH: binDir },
     });
     expect(okKimi.kind).toBe("available");
+
+    // #470 Bug 4: SIGTERM-trapping binary with grandchild holding stdout MUST settle promptly at timeoutMs with 0 leaked grandchildren!
+    const hangPidFile = join(scratch, "hang-grandchild.pid");
+    const hangBin = join(binDir, "devin");
+    await writeFile(
+      hangBin,
+      `#!/bin/sh\ntrap '' TERM\n/bin/sleep 30 &\nprintf '%s\\n' "$!" > '${hangPidFile}'\n/bin/sleep 30\n`,
+      "utf8",
+    );
+    await chmod(hangBin, 0o755);
+    const t0 = Date.now();
+    const timedOut = await discoverRuntimeAdapter("devin", {
+      env: { PATH: binDir },
+      timeoutMs: 250,
+    });
+    const elapsedMs = Date.now() - t0;
+    expect(timedOut.kind).toBe("invalid");
+    expect(elapsedMs).toBeLessThan(1200);
+    if (timedOut.kind === "invalid") {
+      expect(timedOut.detail).toContain("timed out");
+    }
+    const rawPid = await readFile(hangPidFile, "utf8").catch(() => "");
+    const gpid = Number(rawPid.trim());
+    if (Number.isInteger(gpid) && gpid > 0) {
+      let alive = true;
+      for (let i = 0; i < 25; i++) {
+        try {
+          process.kill(gpid, 0);
+        } catch {
+          alive = false;
+          break;
+        }
+        await new Promise((resolve) => {
+          setTimeout(resolve, 20);
+        });
+      }
+      expect(alive).toBe(false);
+    }
   });
 
   it("enforces Leader restriction policy fail-closed and filters Leader MCP servers strictly to yuki", async () => {
@@ -518,7 +605,8 @@ describe("Wave 5 N2: External Adapter Discovery, Account Isolation & Leader Poli
       }),
     ).rejects.toMatchObject({ code: "leader_unsupported" });
 
-    // Verified Leader launch on `codex` sets YUKI_LEADER=1 + read-only sandbox + isolated CODEX_HOME.
+    // Verified Leader launch on `codex` sets YUKI_LEADER=1 + read-only sandbox + isolated CODEX_HOME
+    // AND propagates `restricted: true` into `bloodStart` (#470 Bug 3)!
     const plan = await resolveAdapterLaunchPlan("codex", {
       env: { PATH: binDir, OPENAI_API_KEY: "leaked" },
       profileHome: codexHome,
@@ -533,8 +621,28 @@ describe("Wave 5 N2: External Adapter Discovery, Account Isolation & Leader Poli
       false,
     );
     expect(plan.bloodStart.driverProtocol).toBe("acp");
+    expect(plan.bloodStart.restricted).toBe(true);
     expect(plan.bloodStart.acpCommand).toBe(
       join(binDir, "acp-extension-codex"),
+    );
+
+    // Non-profile launch preserves safe `extraEnv` while still scrubbing process-injection vars (#470 Bug 3)!
+    const nonProfilePlan = await resolveAdapterLaunchPlan("codex", {
+      env: { PATH: binDir },
+      extraEnv: {
+        MY_CUSTOM_VAR: "1",
+        LD_AUDIT: "/tmp/evil.so",
+        BASH_ENV: "/tmp/evil.sh",
+      },
+    });
+    expect(nonProfilePlan.hasProfileEnv).toBe(false);
+    expect(nonProfilePlan.bloodStart.restricted).toBeUndefined();
+    expect(nonProfilePlan.envPairs).toContain("MY_CUSTOM_VAR=1");
+    expect(nonProfilePlan.envPairs.some((p) => p.startsWith("LD_AUDIT="))).toBe(
+      false,
+    );
+    expect(nonProfilePlan.envPairs.some((p) => p.startsWith("BASH_ENV="))).toBe(
+      false,
     );
 
     // Leader MCP filter keeps ONLY `yuki` and strips `yuki-browser` + user MCPs.
