@@ -180,3 +180,5 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 127  | 2026-12-29 | [SSH 控制主进程静默卡死时，建连超时不会触发](127-ssh-ready-clock-stopped-on-poll.md)                                                 | `ccd6d854`        |
 | 128  | 2026-12-29 | [配对签名异步校验后，认领 pairNonce 漏查直连与中继通道一致](128-relay-pair-nonce-transport-recheck.md)                               | `aac529bb`        |
 | 129  | 2026-12-29 | [中继转发高水位为 0 时，零积压快路径绕过队列背压规则](129-relay-splice-zero-highwater-bypass.md)                                     | `aac529bb`        |
+| 130  | 2026-12-29 | [会话重接在 `reconcile` 期间忽略身份变更，且提交失败会污染本轮已提交行](130-session-rejoin-reconcile-and-commit-rows.md)             | PR #458           |
+| 131  | 2026-12-29 | [并发工作区清理可提前释放他人持有的锁，LayerFS 幽灵槽复用过期归属快照](131-cleanup-lock-and-layerfs-ghost-recheck.md)                | PR #458           |
