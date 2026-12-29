@@ -115,6 +115,7 @@ async function dialRelayedHost(options: {
     "relayHostId" | "hostX25519PubB64" | "hostEd25519PubB64" | "pairNonce"
   > & { relay?: { url: string } };
   tunnel?: string;
+  expectedRelayUrl?: string;
   deviceId: string;
   deviceKeyPair: Awaited<ReturnType<typeof generateEd25519KeyPair>>;
   credential: string;
@@ -287,6 +288,16 @@ async function dialRelayedHost(options: {
   ws.send(await cipher.encrypt(E2eePayloadType.WireText, clientHello()), {
     binary: true,
   });
+  // An already connected relay is advertised on the SSH leg before Wire hello.
+  if (options.expectedRelayUrl !== undefined) {
+    const notification = await nextFrame();
+    const frame = await cipher.decrypt(notification.data);
+    expect(frame.payloadType).toBe(E2eePayloadType.AuthJson);
+    expect(parseJson(cipher.decodeText(frame))).toEqual({
+      type: "e2ee-relay-available",
+      url: options.expectedRelayUrl,
+    });
+  }
   const wireHelloRaw = await nextFrame();
   const wireHelloDec = await cipher.decrypt(wireHelloRaw.data);
   const wireHello = JSON.parse(cipher.decodeText(wireHelloDec)) as Record<
@@ -355,7 +366,7 @@ async function dialRelayedHost(options: {
           }),
         ),
       );
-      let notified = false;
+      let notified = options.expectedRelayUrl !== undefined;
       for (;;) {
         const raw = await nextFrame();
         const frame = await cipher.decrypt(raw.data);
@@ -385,6 +396,19 @@ async function dialRelayedHost(options: {
       ws.close();
     },
   };
+}
+
+function installDevboxHelper(home: string): void {
+  const dir = join(home, ".local", "bin");
+  mkdirSync(dir, { recursive: true });
+  const script = fileURLToPath(
+    new URL("../../../scripts/devbox.mjs", import.meta.url),
+  );
+  writeFileSync(
+    join(dir, "yuki-devbox"),
+    `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`,
+    { mode: 0o700 },
+  );
 }
 
 describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
@@ -420,16 +444,7 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       let started = 0;
       let finished = 0;
       try {
-        const dir = join(lab.home, ".local", "bin");
-        mkdirSync(dir, { recursive: true });
-        const script = fileURLToPath(
-          new URL("../../../scripts/devbox.mjs", import.meta.url),
-        );
-        writeFileSync(
-          join(dir, "yuki-devbox"),
-          `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`,
-          { mode: 0o700 },
-        );
+        installDevboxHelper(lab.home);
         const { host: target } = await lab.lab();
         const options = {
           devbox: true,
@@ -786,6 +801,184 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         lab.ssh.plan({});
       } finally {
         running.release();
+        for (const active of activeHosts.splice(0)) {
+          await active.stop();
+        }
+        await lab.close();
+      }
+    },
+    30_000,
+  );
+
+  test.runIf(process.platform === "linux")(
+    "phone pairs after desktop Host exits and resumes the same chat after Devbox restarts",
+    async () => {
+      const lab = await yard();
+      try {
+        installDevboxHelper(lab.home);
+        const { host: target } = await lab.lab();
+        const relay = await startRelayServer({
+          port: 0,
+          dbPath: join(tempDir("devbox-relay-"), "db"),
+        });
+        activeRelays.push(relay);
+        const options = {
+          devbox: true,
+          dataDir: join(lab.home, ".yuki-devbox"),
+          port: 0,
+          timer: false,
+          runtimes: registryOf(
+            runtimeOf("claude", (turn) => {
+              turn.say("Answered on Devbox");
+            }),
+          ),
+        };
+        const devbox = await startHost(options);
+        activeHosts.push(devbox);
+        const bridge = expectPresent(devbox.relay);
+        bridge.configure(relay.wsUrl);
+        await waitUntil(() => bridge.status().status === "connected");
+
+        const route = await lab.world.call<DevboxRoute>("relay", "devbox", {
+          hostId: target.id,
+          fallback: true,
+        });
+        const offer = expectPresent(route.offer);
+        const desktop = {
+          offer,
+          expectedRelayUrl: relay.wsUrl,
+          deviceId: randomTokenB64Url(12),
+          deviceKeyPair: await generateEd25519KeyPair(),
+        };
+        const tunnel = (port: number): string =>
+          `ws://127.0.0.1:${port}/devbox/${offer.relayHostId}`;
+        const mac = await dialRelayedHost({
+          ...desktop,
+          tunnel: tunnel(lab.world.host.port),
+          credential: route.ticket,
+          mode: "pair",
+          resumeToken: randomTokenB64Url(32),
+        });
+        expect(relay.activeSplices()).toBe(0);
+        await mac.installRelay(randomTokenB64Url(32));
+        const agent = await mac.call("agents", "create", {
+          name: "Worker",
+          runtime: "claude",
+        });
+        if (!isRecord(agent.result) || !isRecord(agent.result.agent)) {
+          throw new Error("Missing Devbox agent");
+        }
+        const chat = await mac.call("conversations", "create", {
+          agentIds: [agent.result.agent.id],
+        });
+        if (
+          !isRecord(chat.result) ||
+          !isRecord(chat.result.conversation) ||
+          typeof chat.result.conversation.id !== "string"
+        ) {
+          throw new Error("Missing Devbox conversation");
+        }
+        const conversationId = chat.result.conversation.id;
+        const code = await lab.world.call<{ uri: string }>(
+          "relay",
+          "devboxPair",
+          {
+            hostId: target.id,
+            updatedAt: target.updatedAt,
+          },
+        );
+        const invite = expectPresent(parsePairingOffer(code.uri));
+        expect(invite.relayHostId).toBe(offer.relayHostId);
+        expect(invite.relay.url).toBe(relay.wsUrl);
+        expect(invite.mode).toBe("relay-only");
+        expect(invite.directOrigins).toEqual([]);
+
+        // Shut down the connector itself, including its active SSH tunnel.
+        await lab.world.halt();
+        await mac.waitClose();
+        await waitUntil(() => bridge.status().activeClients === 0);
+        const calls = lab.ssh.calls().length;
+        const phone = {
+          offer: invite,
+          deviceId: randomTokenB64Url(12),
+          deviceKeyPair: await generateEd25519KeyPair(),
+        };
+        const resumeToken = randomTokenB64Url(32);
+        const paired = await dialRelayedHost({
+          ...phone,
+          credential: invite.relay.inviteToken,
+          mode: "pair",
+          resumeToken,
+        });
+        expect(paired.auth.resumeCommitted).toBe(true);
+        expect(relay.activeSplices()).toBe(1);
+        await devbox.stop();
+        activeHosts.pop();
+        await paired.waitClose();
+        await waitUntil(() => relay.activeSplices() === 0);
+
+        // No fresh offer or relay configuration on either side.
+        const restored = await startHost(options);
+        activeHosts.push(restored);
+        const online = expectPresent(restored.relay);
+        await waitUntil(() => online.status().status === "connected");
+        const resumed = await dialRelayedHost({
+          ...phone,
+          credential: resumeToken,
+          mode: "device",
+        });
+        expect(online.deviceViews()).toHaveLength(2);
+        expect(online.deviceViews()).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ id: desktop.deviceId, connected: false }),
+            expect.objectContaining({ id: phone.deviceId, connected: true }),
+          ]),
+        );
+        const text = "Continue while the desktop is off";
+        expect(
+          await resumed.call("conversations", "send", { conversationId, text }),
+        ).toMatchObject({ ok: true });
+        await waitUntil(
+          () =>
+            restored.store.value(
+              "SELECT count(*) FROM message WHERE conversation_id = ? AND text = ?",
+              conversationId,
+              "Answered on Devbox",
+            ) === 1,
+        );
+        const thread = `conversations.${conversationId}`;
+        const snapshot = await resumed.snapshot(thread);
+        expect(JSON.stringify(snapshot.timeline)).toContain(
+          "Answered on Devbox",
+        );
+        expect(lab.ssh.calls()).toHaveLength(calls);
+
+        // The returning desktop needs a fresh local ticket, but keeps its device.
+        const local = await lab.again();
+        expect(expectPresent(local.host.relay).deviceViews()).toEqual([]);
+        expect(
+          local.host.store.value(
+            "SELECT count(*) FROM conversation WHERE id = ?",
+            conversationId,
+          ),
+        ).toBe(0);
+        const next = await local.call<DevboxRoute>("relay", "devbox", {
+          hostId: target.id,
+          pairedHostId: offer.relayHostId,
+          fallback: true,
+        });
+        const direct = await dialRelayedHost({
+          ...desktop,
+          tunnel: tunnel(local.host.port),
+          credential: next.ticket,
+          mode: "device",
+        });
+        const seen = await direct.snapshot(thread);
+        expect(JSON.stringify(seen.timeline)).toContain(text);
+        expect(JSON.stringify(seen.timeline)).toContain("Answered on Devbox");
+        expect(online.status().activeClients).toBe(2);
+        expect(relay.activeSplices()).toBe(1);
+      } finally {
         for (const active of activeHosts.splice(0)) {
           await active.stop();
         }
