@@ -485,3 +485,36 @@ test "pty only signals pinned survivors and never broadcasts across mismatched i
         assert pid == 20 || pid == 1000
     }
 }
+
+// Same observations as apps/host/test/terminal.test.ts, using the native PTY.
+test "pty interactive shell keeps its cwd, size, Ctrl-C status and output tail" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-pty-shell")?
+        defer tmp.close_quiet()
+        let pty = PtySession.spawn("/bin/sh", [], tmp.path(), 90, 30)?
+        defer { let _ = pty.cancel_and_close() }
+        let output = std.bytes.Bytes.new()
+        pty.write_str("stty -echo; test -t 0 && pwd; stty size\n")?
+        assert read_pty_until_contains(pty, mut output, "30 90", 3000)?
+        assert contains_bytes_str(output, tmp.path())
+        assert !pty.resize(90, 30)?
+        assert pty.resize(132, 43)?
+        pty.write_str("PS1='AFTER-$?'; stty size; sh -c 'echo READY; exec sleep 30'\n")?
+        assert read_pty_until_contains(pty, mut output, "READY", 3000)?
+        assert contains_bytes_str(output, "43 132")
+        pty.write_str("\u{3}")?
+        assert read_pty_until_contains(pty, mut output, "AFTER-130", 3000)?
+        pty.write_str("printf '终端尾部'; exit 42\n")?
+
+        let deadline = std.sys.Clock.now() + 3_000_000_000u64
+        let status = loop {
+            if pty.try_exit() is .Some(code) { break code }
+            if std.sys.Clock.now() >= deadline { break -1 }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert status == 42
+        assert pty.try_exit() is .None
+        assert !pty.resize(100, 30)?
+        assert read_pty_until_contains(pty, mut output, "终端尾部", 3000)?
+    }
+}
