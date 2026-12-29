@@ -201,3 +201,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 148  | 2026-12-29 | [原生蜂群工作者回复无法恢复，计划删除漏查晚到回执](148-swarm-reply-schedule-receipt.md)                                                | 原生服务审查      |
 | 149  | 2026-12-29 | [中继接管与插件升级后旧凭据仍然有效](149-relay-plugin-generation.md)                                                                   | N5/N6 复审        |
 | 150  | 2026-12-29 | [记忆日志换行后漏脱敏，长文本仅保存了前缀](150-memory-event-text.md)                                                                   | N5 复审           |
+| 154  | 2026-12-29 | [远端计划预留期间仍能被迟到的更新覆盖](154-schedule-write-during-reservation.md)                                                       | 原生服务联调      |

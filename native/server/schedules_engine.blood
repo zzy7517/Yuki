@@ -688,7 +688,7 @@ priv struct SchedHeldReservation {
 /// Owns live schedule definitions + pending run receipts so `apply` executes real pause/delete
 /// mutations and persists them across offline, reconnect, and daemon restart (ADR-0013).
 pub struct SchedRemoteGuardState {
-    pub schedules: Vec<SchedDaemonRecord>
+    priv schedules: Vec<SchedDaemonRecord>
     pub pending_runs: Vec<SchedDaemonRun>
     priv held: Vec<SchedHeldReservation>
 }
@@ -697,19 +697,26 @@ pub fn SchedRemoteGuardState.new() -> SchedRemoteGuardState {
     SchedRemoteGuardState { schedules: [], pending_runs: [], held: [] }
 }
 
-pub fn SchedRemoteGuardState.upsert_schedule(mut st: SchedRemoteGuardState, rec: SchedDaemonRecord) {
-    let sid = rec.schedule_id.clone()
-    let updated = for i in 0..st.schedules.len() {
-        if st.schedules[i].schedule_id == sid {
+/// Match ScheduleStore's write barrier. A delayed sync must not replace the
+/// definition between prepare and apply, or claim an ID with unacknowledged runs.
+pub fn SchedRemoteGuardState.upsert_schedule(mut st: SchedRemoteGuardState, rec: SchedDaemonRecord) -> bool {
+    for i in 0..st.held.len() {
+        if st.held[i].scope == rec.owner_scope { return false }
+    }
+    if st.is_guarded(rec.schedule_id) { return false }
+    for i in 0..st.pending_runs.len() {
+        let run = st.pending_runs[i]
+        if run.schedule_id == rec.schedule_id && run.owner_scope != rec.owner_scope { return false }
+    }
+    for i in 0..st.schedules.len() {
+        if st.schedules[i].schedule_id == rec.schedule_id {
+            if st.schedules[i].owner_scope != rec.owner_scope { return false }
             st.schedules[i] = rec.clone()
-            break true
+            return true
         }
-    } else {
-        false
     }
-    if !updated {
-        st.schedules.push(rec.clone())
-    }
+    st.schedules.push(rec.clone())
+    true
 }
 
 pub fn SchedRemoteGuardState.add_run(mut st: SchedRemoteGuardState, run: SchedDaemonRun) {
@@ -1779,7 +1786,7 @@ pub fn task_run_n4_probe(
     }
 
     let daemon_guard = SchedRemoteGuardState.new()
-    daemon_guard.upsert_schedule(SchedDaemonRecord {
+    let _ = daemon_guard.upsert_schedule(SchedDaemonRecord {
         schedule_id: "sch-1",
         owner_scope: "host-1:ssh-devbox",
         profile_id: .Some("prof-new"),
