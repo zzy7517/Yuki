@@ -1,0 +1,623 @@
+namespace yuki_server
+
+// ============================================================================
+// N6 / T13: Native Blood Supervisor for Isolated On-Demand JS Plugin Host
+//
+// Communicates with the isolated JS plugin host child process (`blood-plugin-host.ts --worker`)
+// via framed NDJSON JSON-RPC 2.0 over stdin/stdout pipes, backed by `extensions_engine.blood`
+// SQLite tables (`ext_plugins`, `ext_subscriptions`, `ext_plugin_generations`).
+//
+// Guarantees:
+// - On-demand lazy startup: child process is NEVER spawned until a plugin is activated/invoked.
+// - Monotonic generation tokens across disable/uninstall/reinstall (postmortems 144/149).
+// - Uninstall tears down all subscriptions (0 residual) without touching sibling plugins.
+// - Isolated failure boundary: throwing inside a plugin OR SIGKILLing the JS plugin host
+//   returns `ExtHookOutcome.Faulted` (recording fault_count in SQLite and reaping the dead child)
+//   and NEVER terminates Blood server or interrupts active ACP sessions.
+// ============================================================================
+
+pub const EXT_SERVE_MAX_LINE_BYTES: u64 = 1_048_576
+pub const EXT_SERVE_STDERR_CAP_BYTES: u64 = 4_096
+
+/// Registered worker plugin specification synced to the isolated JS host on spawn/respawn.
+pub struct ExtServePluginSpec {
+    pub plugin_id: str
+    pub name: str
+    pub version: str
+    pub behavior: str
+    pub error_message: str
+    pub delay_ms: i64
+}
+
+/// On-demand supervisor for the isolated JS Plugin Host child process.
+pub struct ExtServeHost {
+    pub command: str
+    pub base_args: Vec<str>
+    pub cwd: str
+    pub next_req_id: u64
+    pub crash_count: u64
+    pub last_crash: Option<str>
+    pub specs: Vec<ExtServePluginSpec>
+    pub child: Vec<std.sys.IoChild>
+    pub stdout_buf: std.bytes.Bytes
+    pub stderr_buf: BoundedStderr
+}
+
+/// Summary reported by `ext_serve_probe`.
+@derive(Copy)
+pub struct ExtServeProbeReport {
+    pub lazy_before_start: bool
+    pub echo_ok: bool
+    pub throw_fault_isolated: bool
+    pub sibling_ok_after_throw: bool
+    pub sigkill_fault_isolated: bool
+    pub respawn_after_sigkill_ok: bool
+    pub uninstall_residual_subs: i64
+    pub stale_token_rejected_after_reinstall: bool
+    pub crash_count: u64
+}
+
+/// Creates an unstarted (lazy) isolated JS plugin host supervisor.
+pub fn ext_serve_new(command: str, base_args: Vec<str>, cwd: str) -> ExtServeHost {
+    let owned_args: Vec<str> = []
+    for a in base_args {
+        owned_args.push(a.clone())
+    }
+    ExtServeHost {
+        command: command.clone(),
+        base_args: owned_args,
+        cwd: cwd.clone(),
+        next_req_id: 1,
+        crash_count: 0,
+        last_crash: .None,
+        specs: [],
+        child: [],
+        stdout_buf: std.bytes.Bytes.with_capacity(4096),
+        stderr_buf: BoundedStderr.new(EXT_SERVE_STDERR_CAP_BYTES),
+    }
+}
+
+/// Returns the live child PID if the isolated JS plugin host has been started.
+pub fn ext_serve_pid(host: ExtServeHost) -> Option<u32> {
+    if host.child.len() > 0 {
+        .Some(host.child[0].pid())
+    } else {
+        .None
+    }
+}
+
+priv fn ext_serve_upsert_spec(mut host: ExtServeHost, spec: ExtServePluginSpec) {
+    let i: u64 = 0
+    while i < host.specs.len() {
+        if host.specs[i].plugin_id == spec.plugin_id {
+            host.specs[i] = spec.clone()
+            return
+        }
+        i += 1
+    }
+    host.specs.push(spec.clone())
+}
+
+priv fn ext_serve_remove_spec(mut host: ExtServeHost, plugin_id: str) {
+    let kept: Vec<ExtServePluginSpec> = []
+    for s in host.specs {
+        if s.plugin_id != plugin_id {
+            kept.push(s.clone())
+        }
+    }
+    host.specs = kept
+}
+
+priv fn ext_serve_spawn_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+}
+
+priv fn ext_serve_drain_stderr(mut host: ExtServeHost) {
+    if host.child.len() == 0 {
+        return
+    }
+    let scratch = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        scratch.clear()
+        let n = try {
+            host.child[0].read_stderr_within(mut scratch, 0)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 {
+            break
+        }
+        host.stderr_buf.push(scratch.view_of())
+        continue
+    }
+}
+
+priv fn ext_serve_teardown_dead_child(mut host: ExtServeHost, reason: str) needs { std.sys.Process } {
+    while host.child.len() > 0 {
+        let popped: Option<std.sys.IoChild> = try {
+            .Some(host.child.pop()?)
+        } catch {
+            std.NotFound => .None,
+        }
+        match move popped {
+            .Some(c) => c.abort(),
+            .None => (),
+        }
+    }
+    host.stdout_buf.clear()
+    host.crash_count += 1
+    host.last_crash = .Some(reason.clone())
+}
+
+priv fn ext_serve_rpc_roundtrip(
+    mut host: ExtServeHost,
+    req_json: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Clock } fails { ServerError } {
+    if host.child.len() == 0 {
+        fail ServerError.Process { detail: "plugin host process not running" }
+    }
+    let wire = std.bytes.Bytes.with_capacity(req_json.len() + 1)
+    encode_line_frame(mut wire, req_json, EXT_SERVE_MAX_LINE_BYTES)?
+    try {
+        host.child[0].write_all(wire.view_of())?
+    } catch {
+        err => fail io_err("ext_serve.write_stdin", err),
+    }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        match decode_line_frame(host.stdout_buf, EXT_SERVE_MAX_LINE_BYTES)? {
+            .Ready { line, consumed } => {
+                host.stdout_buf.consume(consumed)
+                return line
+            },
+            .Incomplete => {
+                ext_serve_drain_stderr(mut host)
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    fail ServerError.Timeout { context: "ext_serve.read_stdout" }
+                }
+                let rem = deadline - now
+                let step = if rem > 50_000_000 { 50_000_000 } else { rem }
+                let got: i64 = try {
+                    host.child[0].read_stdout_within(mut host.stdout_buf, step)?.to_i64()
+                } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => -1,
+                    err => fail io_err("ext_serve.read_stdout", err),
+                }
+                if got == 0 {
+                    fail ServerError.Process { detail: "plugin host EOF (process exited or killed)" }
+                }
+                continue
+            },
+        }
+    }
+}
+
+priv fn ext_serve_sync_spec(
+    mut host: ExtServeHost,
+    spec: ExtServePluginSpec,
+    generation: i64,
+    active: bool,
+) needs { std.sys.Clock } fails { ServerError } {
+    let rid = host.next_req_id
+    host.next_req_id += 1
+    let reg_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.register\",\"params\":{\"pluginId\":${std.json.encode<str>(spec.plugin_id)},\"name\":${std.json.encode<str>(spec.name)},\"version\":${std.json.encode<str>(spec.version)},\"behavior\":${std.json.encode<str>(spec.behavior)},\"errorMessage\":${std.json.encode<str>(spec.error_message)},\"delayMs\":${spec.delay_ms}}}"
+    let _ = ext_serve_rpc_roundtrip(mut host, reg_json, 5000)?
+    if active {
+        let aid = host.next_req_id
+        host.next_req_id += 1
+        let act_json = "{\"jsonrpc\":\"2.0\",\"id\":$aid,\"method\":\"plugin.activate\",\"params\":{\"pluginId\":${std.json.encode<str>(spec.plugin_id)},\"generation\":$generation}}"
+        let _ = ext_serve_rpc_roundtrip(mut host, act_json, 5000)?
+    }
+}
+
+priv fn ext_serve_find_spec(host: ExtServeHost, plugin_id: str) -> Option<ExtServePluginSpec> {
+    for s in host.specs {
+        if s.plugin_id == plugin_id {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+/// Lazily spawns the isolated JS plugin host process if not running, and resyncs active plugins.
+/// Returns `true` when a fresh worker was spawned and synced, `false` if already running.
+pub fn ext_serve_ensure_started(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+) -> bool needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if host.child.len() > 0 {
+        return false
+    }
+    let cmd = std.sys.command(host.command)
+    for a in host.base_args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, host.cwd)
+    let child = try {
+        std.sys.spawn_io(cmd, ext_serve_spawn_options())?
+    } catch {
+        err => fail io_err("ext_serve.spawn", err),
+    }
+    host.stdout_buf.clear()
+    host.child.push(move child)
+
+    // Resync all currently enabled plugins from authoritative SQLite state to the fresh worker.
+    let stmt = db.prepare("SELECT plugin_id, generation FROM ext_plugins WHERE enabled = 1 ORDER BY plugin_id ASC;")?
+    defer stmt.finalize_quiet()
+    let active_ids: Vec<str> = []
+    let active_gens: Vec<i64> = []
+    while stmt.step()? is .Row {
+        active_ids.push(stmt.column_text(0)?)
+        active_gens.push(stmt.column_i64(1))
+    }
+    for i in 0..active_ids.len() {
+        let pid = active_ids[i]
+        let gen = active_gens[i]
+        if ext_serve_find_spec(host, pid) is .Some(spec) {
+            ext_serve_sync_spec(mut host, spec, gen, true)?
+        }
+    }
+    true
+}
+
+/// Registers a plugin in SQLite (`ext_plugins`, preserving generation high-water) without spawning the worker.
+pub fn ext_serve_register(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    spec: ExtServePluginSpec,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    ext_register_plugin(db, spec.plugin_id, spec.name, spec.version, now_ms)?
+    ext_serve_upsert_spec(mut host, spec)
+}
+
+/// Activates a plugin in SQLite (monotonic generation token) and syncs it to the lazy JS worker.
+pub fn ext_serve_activate(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    plugin_id: str,
+    now_ms: i64,
+) -> ExtActivationToken needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let token = ext_activate_plugin(db, plugin_id, now_ms)?
+    let freshly_spawned = ext_serve_ensure_started(db, mut host)?
+    if !freshly_spawned {
+        if ext_serve_find_spec(host, plugin_id) is .Some(spec) {
+            ext_serve_sync_spec(mut host, spec, token.generation, true)?
+        }
+    }
+    token
+}
+
+/// Registers a subscription owned by `token` in SQLite and notifies the worker if running.
+pub fn ext_serve_subscribe(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    token: ExtActivationToken,
+    sub_id: str,
+    kind: str,
+    target: str,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    ext_subscribe(db, token, sub_id, kind, target, now_ms)?
+    if host.child.len() > 0 {
+        let sid = host.next_req_id
+        host.next_req_id += 1
+        let sub_json = "{\"jsonrpc\":\"2.0\",\"id\":$sid,\"method\":\"plugin.subscribe\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"subId\":${std.json.encode<str>(sub_id)},\"kind\":${std.json.encode<str>(kind)},\"target\":${std.json.encode<str>(target)}}}"
+        let _ = ext_serve_rpc_roundtrip(mut host, sub_json, 5000)?
+    }
+}
+
+priv fn ext_serve_record_fault(
+    db: SqliteDb,
+    token: ExtActivationToken,
+    msg: str,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        if !ext_verify_token(db, token)? {
+            return false
+        }
+        let upd = db.prepare(
+            "UPDATE ext_plugins SET fault_count = fault_count + 1, last_error = ?1, updated_at = ?2 WHERE plugin_id = ?3 AND enabled = 1 AND generation = ?4;",
+        )?
+        defer upd.finalize_quiet()
+        upd.bind_text(1, msg)?
+        upd.bind_i64(2, now_ms)?
+        upd.bind_text(3, token.plugin_id)?
+        upd.bind_i64(4, token.generation)?
+        let _ = upd.step()?
+        true
+    }?
+}
+
+/// Dispatches `plugin.invoke` to the isolated JS plugin host process inside a strict fault boundary.
+/// - Rejects stale generation tokens without touching the worker.
+/// - Traps both in-plugin exceptions AND worker process crashes / SIGKILL, recording only this
+///   plugin's fault_count in SQLite and returning `.Faulted` without interrupting Blood or sessions.
+pub fn ext_serve_invoke(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    token: ExtActivationToken,
+    action: str,
+    payload: str,
+    now_ms: i64,
+    timeout_ms: u64,
+) -> ExtHookOutcome needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if !ext_verify_token(db, token)? {
+        return .RejectedStale
+    }
+    let start_err: Option<ServerError> = try {
+        let _ = ext_serve_ensure_started(db, mut host)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if start_err is .Some(err) {
+        let msg = err.format()
+        ext_serve_teardown_dead_child(mut host, msg)
+        let _ = ext_serve_record_fault(db, token, msg, now_ms)?
+        return .Faulted { plugin_id: token.plugin_id.clone(), error: msg }
+    }
+
+    let rid = host.next_req_id
+    host.next_req_id += 1
+    let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.invoke\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"action\":${std.json.encode<str>(action)},\"payload\":${std.json.encode<str>(payload)}}}"
+
+    let resp_res: Result<str, ServerError> = try {
+        .Ok(ext_serve_rpc_roundtrip(mut host, req_json, timeout_ms)?)
+    } catch {
+        err => .Err(err),
+    }
+
+    match resp_res {
+        .Err(err) => {
+            let msg = err.format()
+            ext_serve_teardown_dead_child(mut host, msg)
+            if !ext_serve_record_fault(db, token, msg, now_ms)? {
+                return .RejectedStale
+            }
+            .Faulted { plugin_id: token.plugin_id.clone(), error: msg }
+        },
+        .Ok(line) => {
+            if !ext_verify_token(db, token)? {
+                return .RejectedStale
+            }
+            let bytes = std.bytes.Bytes.with_capacity(line.len())
+            bytes.push_str(line)
+            let cur = std.json.Cursor.new(bytes.view_of())
+            if acp_json_opt_field(cur, "error") is .Some(err_obj) {
+                let err_msg = match acp_json_opt_str(err_obj, "message") {
+                    .Some(m) => m,
+                    .None => "plugin host error",
+                }
+                if acp_json_opt_field(err_obj, "data") is .Some(data_obj) {
+                    if acp_json_opt_str(data_obj, "code") is .Some(code) && code == "stale_generation" {
+                        return .RejectedStale
+                    }
+                }
+                if !ext_serve_record_fault(db, token, err_msg, now_ms)? {
+                    return .RejectedStale
+                }
+                return .Faulted { plugin_id: token.plugin_id.clone(), error: err_msg }
+            }
+            let output = match acp_json_opt_field(cur, "result") {
+                .Some(res_obj) => {
+                    match acp_json_opt_str(res_obj, "output") {
+                        .Some(o) => o,
+                        .None => "",
+                    }
+                },
+                .None => "",
+            }
+            .Ok { output }
+        },
+    }
+}
+
+/// Uninstalls a plugin in SQLite (0 residual subscriptions, generation high-water preserved)
+/// and notifies the worker if running.
+pub fn ext_serve_uninstall(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    plugin_id: str,
+) -> i64 needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let removed = ext_uninstall_plugin(db, plugin_id)?
+    ext_serve_remove_spec(mut host, plugin_id)
+    if host.child.len() > 0 {
+        let rid = host.next_req_id
+        host.next_req_id += 1
+        let json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.uninstall\",\"params\":{\"pluginId\":${std.json.encode<str>(plugin_id)}}}"
+        let _ = match try ext_serve_rpc_roundtrip(mut host, json, 2000) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+    removed
+}
+
+/// Stops and reaps the isolated JS plugin host child process cleanly, consuming `host`.
+pub fn ext_serve_stop(move host: ExtServeHost) needs { std.sys.Process } {
+    let ExtServeHost {
+        command: _,
+        base_args: _,
+        cwd: _,
+        next_req_id,
+        crash_count: _,
+        last_crash: _,
+        specs: _,
+        child,
+        stdout_buf: _,
+        stderr_buf: _,
+    } = move host
+    for c in move child {
+        c.abort()
+    }
+}
+
+/// End-to-end native Blood supervisor probe exercising lazy spawn, isolated plugin throw,
+/// real SIGKILL crash isolation + respawn, uninstall 0-residual subs, and reinstall stale-token rejection.
+pub fn ext_serve_probe(
+    work_dir: str,
+    command: str,
+    base_args: Vec<str>,
+) -> ExtServeProbeReport needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let db_path = std.path.join(work_dir, "n6-ext-serve.sqlite")
+    let db = SqliteDb.open(db_path, 5000)?
+    defer db.close_quiet()
+    ext_init_schema(db)?
+
+    let host = ext_serve_new(command, base_args, work_dir)
+    defer ext_serve_stop(move host)
+    let lazy_before_start = ext_serve_pid(host) is .None
+
+    ext_serve_register(
+        db,
+        mut host,
+        ExtServePluginSpec {
+            plugin_id: "plug.echo",
+            name: "Echo Plugin",
+            version: "1.0.0",
+            behavior: "echo",
+            error_message: "",
+            delay_ms: 0,
+        },
+        1000,
+    )?
+    ext_serve_register(
+        db,
+        mut host,
+        ExtServePluginSpec {
+            plugin_id: "plug.boom",
+            name: "Faulty Plugin",
+            version: "1.0.0",
+            behavior: "throw",
+            error_message: "simulated plugin exception",
+            delay_ms: 0,
+        },
+        1000,
+    )?
+
+    // Still lazy after register-only!
+    let lazy_after_reg = ext_serve_pid(host) is .None
+    let tok_echo = ext_serve_activate(db, mut host, "plug.echo", 1010)?
+    let tok_boom = ext_serve_activate(db, mut host, "plug.boom", 1011)?
+    ext_serve_subscribe(db, mut host, tok_echo, "sub-e1", "wire:op", "echo.ping", 1012)?
+    ext_serve_subscribe(db, mut host, tok_boom, "sub-b1", "wire:op", "boom.op", 1013)?
+
+    let echo_ok = match ext_serve_invoke(db, mut host, tok_echo, "ping", "hello", 1020, 5000)? {
+        .Ok { output } => output == "ok:plug.echo:ping:hello",
+        _ => false,
+    }
+    let throw_fault_isolated = match ext_serve_invoke(db, mut host, tok_boom, "run", "x", 1021, 5000)? {
+        .Faulted { plugin_id, .. } => plugin_id == "plug.boom" && ext_plugin_fault_count(db, "plug.boom")? == 1,
+        _ => false,
+    }
+    let sibling_ok_after_throw = match ext_serve_invoke(db, mut host, tok_echo, "ping", "still-alive", 1022, 5000)? {
+        .Ok { output } => output == "ok:plug.echo:ping:still-alive" && ext_plugin_fault_count(db, "plug.echo")? == 0,
+        _ => false,
+    }
+
+    // SIGKILL the isolated plugin host process and verify fault isolation + clean respawn!
+    let pid_before_kill = match ext_serve_pid(host) {
+        .Some(p) => p,
+        .None => fail ServerError.Assertion { detail: "expected live plugin host pid before SIGKILL" },
+    }
+    std.sys.Process.kill(pid_before_kill.to_u64(), std.sys.SIGKILL) ?? ()
+    std.sys.Clock.sleep(std.time.millis(50))
+
+    let sigkill_fault_isolated = match ext_serve_invoke(db, mut host, tok_echo, "ping", "after-kill", 1030, 5000)? {
+        .Faulted { plugin_id, .. } => plugin_id == "plug.echo" && host.crash_count >= 1,
+        _ => false,
+    }
+
+    // Next invoke lazily respawns a clean isolated worker and succeeds!
+    let respawn_after_sigkill_ok = match ext_serve_invoke(db, mut host, tok_echo, "ping", "recovered", 1040, 5000)? {
+        .Ok { output } => {
+            let new_pid = match ext_serve_pid(host) {
+                .Some(p) => p,
+                .None => 0u32,
+            }
+            output == "ok:plug.echo:ping:recovered" && new_pid != 0 && new_pid != pid_before_kill
+        },
+        _ => false,
+    }
+
+    // Uninstall -> 0 residual subscriptions; reinstall -> stale generation token rejected (PM 144/149).
+    let _ = ext_serve_uninstall(db, mut host, "plug.boom")?
+    let uninstall_residual_subs = ext_subscription_count(db, "plug.boom")?
+    ext_serve_register(
+        db,
+        mut host,
+        ExtServePluginSpec {
+            plugin_id: "plug.boom",
+            name: "Reinstalled Plugin",
+            version: "2.0.0",
+            behavior: "echo",
+            error_message: "",
+            delay_ms: 0,
+        },
+        1050,
+    )?
+    let tok_boom_v2 = ext_serve_activate(db, mut host, "plug.boom", 1051)?
+    let stale_rejected = match ext_serve_invoke(db, mut host, tok_boom, "run", "old", 1052, 5000)? {
+        .RejectedStale => tok_boom_v2.generation > tok_boom.generation,
+        _ => false,
+    }
+    let crash_count = host.crash_count
+
+    ExtServeProbeReport {
+        lazy_before_start: lazy_before_start && lazy_after_reg,
+        echo_ok,
+        throw_fault_isolated,
+        sibling_ok_after_throw,
+        sigkill_fault_isolated,
+        respawn_after_sigkill_ok,
+        uninstall_residual_subs,
+        stale_token_rejected_after_reinstall: stale_rejected,
+        crash_count,
+    }
+}
+
+/// Self-contained shell mock probe invoked by `yuki-server library-probe` when no Node script path is supplied,
+/// keeping every `ext_serve_*` symbol exercised from `yuki_server.main` with zero external runtime assumptions.
+pub fn ext_serve_self_check(
+    work_dir: str,
+) -> ExtServeProbeReport needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    // Minimal POSIX /bin/sh JSON-RPC worker implementing the exact isolated plugin host protocol.
+    let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"host.shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      exit 0
+      ;;
+    *'"method":"plugin.invoke"'*)
+      case "$line" in
+        *'"pluginId":"plug.boom"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"plugin_fault: simulated","data":{"code":"plugin_fault","pluginId":"plug.boom"}}}\n' "$id"
+          ;;
+        *)
+          payload=$(printf '%s' "$line" | sed -n 's/.*"payload":"\([^"]*\)".*/\1/p')
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"output":"ok:plug.echo:ping:%s"}}\n' "$id" "$payload"
+          ;;
+      esac
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+  esac
+done
+"#
+    let args: Vec<str> = ["-c", script]
+    ext_serve_probe(work_dir, "/bin/sh", args)?
+}

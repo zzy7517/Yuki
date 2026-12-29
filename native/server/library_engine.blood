@@ -1,0 +1,4133 @@
+namespace yuki_server
+
+// ============================================================================
+// N6 / T09: Per-Machine Native Blood Machine Library Service (`Lib*` / `lib_*`)
+//
+// Strictly separates MCP vs Skills ownership models and isolates every machine
+// by `machine_id` (both SQLite primary keys and filesystem roots) with zero
+// Wasm FFI marshaling.
+//
+// Preserves all L1/L2 & Postmortem invariants:
+// - Postmortem 075: MCP path-identity ownership, never claim after path switch,
+//   preserve user-owned entries, retain failed retract records for retry.
+// - Postmortem 086: Skill preview walks every intermediate directory component
+//   with `lstat` to reject symlink escapes.
+// - Postmortem 103: Skill copy fallback stages in an isolated temp dir with
+//   `.yuki-skill.json` marker, rechecks standing before publish, requires backup
+//   before replacing own copy, and never touches user files or swapped symlinks.
+// ============================================================================
+
+pub const LIB_SKILL_MARKER: str = ".yuki-skill.json"
+
+// ----------------------------------------------------------------------------
+// Part 1: Per-Machine SQLite Schema (Strictly Separated MCP vs Skills Tables)
+// ----------------------------------------------------------------------------
+
+/// Initializes per-machine MCP (`lib_mcp_*`) and Skills (`lib_skill_*`) tables
+/// as strictly separate SQLite schemas keyed by `machine_id`.
+pub fn lib_init_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS lib_mcp_servers (
+            machine_id TEXT NOT NULL,
+            server_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            transport TEXT NOT NULL,
+            command TEXT,
+            args_json TEXT NOT NULL DEFAULT '[]',
+            env_json TEXT NOT NULL DEFAULT '[]',
+            url TEXT,
+            headers_json TEXT NOT NULL DEFAULT '[]',
+            targets_json TEXT NOT NULL DEFAULT '[]',
+            disabled_tools_json TEXT NOT NULL DEFAULT '[]',
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (machine_id, server_id),
+            UNIQUE (machine_id, name)
+        );
+        CREATE TABLE IF NOT EXISTS lib_mcp_applied (
+            machine_id TEXT NOT NULL,
+            runtime TEXT NOT NULL,
+            server_name TEXT NOT NULL,
+            server_id TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (machine_id, runtime, server_name)
+        );
+        CREATE TABLE IF NOT EXISTS lib_mcp_tools (
+            machine_id TEXT NOT NULL,
+            server_id TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (machine_id, server_id, tool_name),
+            FOREIGN KEY (machine_id, server_id) REFERENCES lib_mcp_servers(machine_id, server_id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS lib_skills (
+            machine_id TEXT NOT NULL,
+            skill_id TEXT NOT NULL,
+            folder_name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            source_kind TEXT NOT NULL,
+            source_path TEXT NOT NULL,
+            edited INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (machine_id, skill_id),
+            UNIQUE (machine_id, folder_name)
+        );
+        CREATE TABLE IF NOT EXISTS lib_skill_placements (
+            machine_id TEXT NOT NULL,
+            skill_id TEXT NOT NULL,
+            placement_key TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            runtime TEXT,
+            target_dir TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (machine_id, skill_id, placement_key),
+            FOREIGN KEY (machine_id, skill_id) REFERENCES lib_skills(machine_id, skill_id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS lib_skill_kept (
+            machine_id TEXT NOT NULL,
+            skill_id TEXT NOT NULL,
+            placement_key TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (machine_id, skill_id, placement_key)
+        );",
+    )?
+}
+
+/// Verifies via `sqlite_master` that MCP and Skills tables are strictly separated.
+pub fn lib_verify_table_separation(db: SqliteDb) -> bool needs { SqliteFfi } fails { ServerError } {
+    let mcp_tables = db.query_i64(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('lib_mcp_servers', 'lib_mcp_applied', 'lib_mcp_tools');",
+    )?
+    let skill_tables = db.query_i64(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('lib_skills', 'lib_skill_placements', 'lib_skill_kept');",
+    )?
+    mcp_tables == 3 && skill_tables == 3
+}
+
+// ----------------------------------------------------------------------------
+// Shared ASCII / UTF-8 String & JSON Encoding Helpers
+// ----------------------------------------------------------------------------
+
+priv fn lib_is_ws_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn lib_trim_str(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n && lib_is_ws_byte(s.byte(start)) {
+        start += 1
+    }
+    let end = n
+    while end > start && lib_is_ws_byte(s.byte(end - 1)) {
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+priv fn lib_ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(std.text.ascii_lower(s.byte(i)))
+    }
+    out.into_str_lossy()
+}
+
+priv fn lib_ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if std.text.ascii_lower(s.byte(off + i)) != std.text.ascii_lower(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lib_contains_str(list: Vec<str>, target: str) -> bool {
+    for item in list {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lib_encode_str_vec(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str(std.json.encode<str>(items[i]))
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn lib_decode_str_vec(raw: str) -> Vec<str> {
+    let bytes = std.bytes.Bytes.with_capacity(raw.len())
+    bytes.push_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let out: Vec<str> = []
+    loop {
+        match acp_json_next_elem(mut cur) {
+            .Some(el) => {
+                let s: Option<str> = try {
+                    .Some(el.as_str()?)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if s is .Some(v) {
+                    out.push(v)
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn lib_split_lines(src: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n = src.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while true {
+        let is_end = i >= n
+        let is_lf = !is_end && src.byte(i) == 10
+        let is_crlf = !is_end && src.byte(i) == 13 && i + 1 < n && src.byte(i + 1) == 10
+        if is_end || is_lf || is_crlf {
+            lines.push(src[start..i].clone())
+            if is_end {
+                break
+            }
+            i += if is_crlf { 2 } else { 1 }
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    lines
+}
+
+priv fn lib_has_crlf(src: str) -> bool {
+    let n = src.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if src.byte(i) == 13 && src.byte(i + 1) == 10 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn lib_sort_str_vec(mut items: Vec<str>) {
+    let n = items.len()
+    let i: u64 = 1
+    while i < n {
+        let key = items[i].clone()
+        let j = i
+        while j > 0 && items[j - 1] > key {
+            items[j] = items[j - 1].clone()
+            j -= 1
+        }
+        items[j] = key
+        i += 1
+    }
+}
+
+priv fn lib_str_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+// ============================================================================
+// Part 2: MCP Machine Library Engine (Discovery, Clustering, Ownership PM 075)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum LibMcpTransport {
+    Stdio
+    Http
+    Sse
+}
+
+pub struct LibMcpKv {
+    pub key: str
+    pub value: str
+}
+
+pub struct LibMcpDef {
+    pub transport: LibMcpTransport
+    pub command: Option<str>
+    pub args: Vec<str>
+    pub url: Option<str>
+    pub env: Vec<LibMcpKv>
+    pub headers: Vec<LibMcpKv>
+}
+
+pub struct LibMcpDiscoveredEntry {
+    pub runtime: str
+    pub file_path: str
+    pub name: str
+    pub def: LibMcpDef
+}
+
+pub struct LibMcpDiscoverResult {
+    pub entries: Vec<LibMcpDiscoveredEntry>
+    pub unread: bool
+    pub refuse_overwrite: bool
+}
+
+pub struct LibMcpCluster {
+    pub name: str
+    pub primary: LibMcpDiscoveredEntry
+    pub from_runtimes: Vec<str>
+    pub others: Vec<LibMcpDiscoveredEntry>
+}
+
+pub struct LibMcpCatalogMatch {
+    pub server_id: str
+    pub native_runtimes: Vec<str>
+    pub diff_runtimes: Vec<str>
+}
+
+pub struct LibMcpRuntimeTarget {
+    pub runtime: str
+    pub file_path: str
+    pub format: str
+    pub writable: bool
+}
+
+pub struct LibMcpServerRec {
+    pub machine_id: str
+    pub server_id: str
+    pub name: str
+    pub enabled: bool
+    pub def: LibMcpDef
+    pub targets: Vec<str>
+    pub disabled_tools: Vec<str>
+}
+
+pub struct LibMcpAppliedRec {
+    pub machine_id: str
+    pub runtime: str
+    pub server_name: str
+    pub server_id: str
+    pub file_path: str
+    pub updated_at: i64
+}
+
+pub struct LibMcpSyncOutcome {
+    pub written_runtimes: Vec<str>
+    pub retracted_runtimes: Vec<str>
+    pub preserved_user_runtimes: Vec<str>
+    pub retained_failed_retracts: Vec<str>
+    pub conflicts: Vec<str>
+    pub errors: Vec<str>
+}
+
+pub struct LibMcpAgentBinding {
+    pub agent_id: str
+    pub runtime: str
+    pub on_this_machine: bool
+}
+
+priv fn lib_mcp_transport_to_str(t: LibMcpTransport) -> str {
+    match t {
+        .Stdio => "stdio",
+        .Http => "http",
+        .Sse => "sse",
+    }
+}
+
+priv fn lib_mcp_transport_from_str(s: str) -> LibMcpTransport {
+    let low = lib_ascii_lower_str(lib_trim_str(s))
+    if low == "http" || low == "streamable-http" || low == "streamable_http" {
+        .Http
+    } else if low == "sse" {
+        .Sse
+    } else {
+        .Stdio
+    }
+}
+
+priv fn lib_mcp_encode_kv_vec(kvs: Vec<LibMcpKv>) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_byte('[')
+    for i in 0..kvs.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"k\":")
+        out.push_str(std.json.encode<str>(kvs[i].key))
+        out.push_str(",\"v\":")
+        out.push_str(std.json.encode<str>(kvs[i].value))
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn lib_mcp_decode_kv_vec(raw: str) -> Vec<LibMcpKv> {
+    let bytes = lib_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let out: Vec<LibMcpKv> = []
+    loop {
+        match acp_json_next_elem(mut cur) {
+            .Some(el) => {
+                if acp_json_opt_str(el, "k") is .Some(k) {
+                    let v = match acp_json_opt_str(el, "v") {
+                        .Some(sv) => sv,
+                        .None => "",
+                    }
+                    out.push(LibMcpKv { key: k, value: v })
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn lib_mcp_clone_kv(kvs: Vec<LibMcpKv>) -> Vec<LibMcpKv> {
+    let out: Vec<LibMcpKv> = []
+    for kv in kvs {
+        out.push(LibMcpKv { key: kv.key.clone(), value: kv.value.clone() })
+    }
+    out
+}
+
+priv fn lib_mcp_clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs {
+        out.push(x.clone())
+    }
+    out
+}
+
+priv fn lib_mcp_clone_def(d: LibMcpDef) -> LibMcpDef {
+    LibMcpDef {
+        transport: d.transport,
+        command: match d.command {
+            .Some(c) => .Some(c.clone()),
+            .None => .None,
+        },
+        args: lib_mcp_clone_str_vec(d.args),
+        url: match d.url {
+            .Some(u) => .Some(u.clone()),
+            .None => .None,
+        },
+        env: lib_mcp_clone_kv(d.env),
+        headers: lib_mcp_clone_kv(d.headers),
+    }
+}
+
+priv fn lib_mcp_clone_entry(e: LibMcpDiscoveredEntry) -> LibMcpDiscoveredEntry {
+    LibMcpDiscoveredEntry {
+        runtime: e.runtime.clone(),
+        file_path: e.file_path.clone(),
+        name: e.name.clone(),
+        def: lib_mcp_clone_def(e.def),
+    }
+}
+
+// --- JSONC Comment & Trailing-Comma Stripping ---
+
+priv fn lib_mcp_skip_jsonc_comments(src: str, offset: u64) -> u64 {
+    let look = offset
+    let n = src.len()
+    while look < n {
+        while look < n && lib_is_ws_byte(src.byte(look)) {
+            look += 1
+        }
+        if look + 1 < n && src.byte(look) == 47 && src.byte(look + 1) == 47 {
+            while look < n && src.byte(look) != 10 {
+                look += 1
+            }
+        } else if look + 1 < n && src.byte(look) == 47 && src.byte(look + 1) == 42 {
+            let p = look + 2
+            let found = false
+            while p + 1 < n {
+                if src.byte(p) == 42 && src.byte(p + 1) == 47 {
+                    look = p + 2
+                    found = true
+                    break
+                }
+                p += 1
+            }
+            if !found {
+                return n
+            }
+        } else {
+            break
+        }
+    }
+    look
+}
+
+/// Strips `//`, `/* */` comments and trailing commas before `}` / `]` outside quoted strings.
+pub fn lib_mcp_strip_jsonc(src: str) -> str {
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n + 1)
+    let quote: u8 = 0
+    let at: u64 = 0
+    while at < n {
+        let ch = src.byte(at)
+        let has_next = at + 1 < n
+        let next: u8 = if has_next { src.byte(at + 1) } else { 0 }
+        if quote != 0 {
+            out.push_byte(ch)
+            if ch == 92 {
+                if has_next {
+                    out.push_byte(next)
+                }
+                at += 2
+            } else {
+                if ch == quote {
+                    quote = 0
+                }
+                at += 1
+            }
+            continue
+        }
+        if ch == 34 || ch == 39 {
+            quote = ch
+            out.push_byte(ch)
+            at += 1
+        } else if ch == 47 && has_next && next == 47 {
+            while at < n && src.byte(at) != 10 {
+                at += 1
+            }
+            out.push_byte(10)
+            at += 1
+        } else if ch == 47 && has_next && next == 42 {
+            let p = at + 2
+            let found = false
+            while p + 1 < n {
+                if src.byte(p) == 42 && src.byte(p + 1) == 47 {
+                    at = p + 2
+                    found = true
+                    break
+                }
+                p += 1
+            }
+            if !found {
+                at = n
+            }
+        } else if ch == 44 {
+            let look = lib_mcp_skip_jsonc_comments(src, at + 1)
+            if look >= n || (src.byte(look) != 125 && src.byte(look) != 93) {
+                out.push_byte(ch)
+            }
+            at += 1
+        } else {
+            out.push_byte(ch)
+            at += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+// --- JSON / JSONC & Fault-Tolerant TOML Discovery ---
+
+priv fn lib_mcp_parse_kv_object(mut c: std.json.Cursor) -> Vec<LibMcpKv> {
+    let out: Vec<LibMcpKv> = []
+    loop {
+        let next_f: Option<std.json.Field> = try {
+            c.next_field()?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match next_f {
+            .Some(f) => {
+                let k_opt: Option<str> = try {
+                    .Some(f.key_str()?)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                let v_opt: Option<str> = try {
+                    .Some(f.value.as_str()?)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if k_opt is .Some(k) && v_opt is .Some(v) {
+                    out.push(LibMcpKv { key: k, value: v })
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn lib_mcp_parse_json_def(obj: std.json.Cursor) -> Option<LibMcpDef> {
+    let cmd = acp_json_opt_str(obj, "command")
+    let args: Vec<str> = []
+    if acp_json_opt_field(obj, "args") is .Some(arr_init) {
+        let arr = arr_init
+        loop {
+            match acp_json_next_elem(mut arr) {
+                .Some(el) => {
+                    let s: Option<str> = try {
+                        .Some(el.as_str()?)
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    if s is .Some(v) {
+                        args.push(v)
+                    }
+                },
+                .None => break,
+            }
+        }
+    }
+    let url: Option<str> = match acp_json_opt_str(obj, "url") {
+        .Some(u) => .Some(u),
+        .None => match acp_json_opt_str(obj, "httpUrl") {
+            .Some(u) => .Some(u),
+            .None => acp_json_opt_str(obj, "serverUrl"),
+        },
+    }
+    let env: Vec<LibMcpKv> = match acp_json_opt_field(obj, "env") {
+        .Some(eo_init) => {
+            let eo = eo_init
+            lib_mcp_parse_kv_object(mut eo)
+        },
+        .None => match acp_json_opt_field(obj, "environment") {
+            .Some(eo_init) => {
+                let eo = eo_init
+                lib_mcp_parse_kv_object(mut eo)
+            },
+            .None => [],
+        },
+    }
+    let headers: Vec<LibMcpKv> = match acp_json_opt_field(obj, "headers") {
+        .Some(ho_init) => {
+            let ho = ho_init
+            lib_mcp_parse_kv_object(mut ho)
+        },
+        .None => match acp_json_opt_field(obj, "http_headers") {
+            .Some(ho_init) => {
+                let ho = ho_init
+                lib_mcp_parse_kv_object(mut ho)
+            },
+            .None => [],
+        },
+    }
+    let raw_type: Option<str> = match acp_json_opt_str(obj, "type") {
+        .Some(t) => .Some(t),
+        .None => acp_json_opt_str(obj, "transport"),
+    }
+    let transport: LibMcpTransport = match raw_type {
+        .Some(t) => lib_mcp_transport_from_str(t),
+        .None => if url is .Some(_) && cmd is .None { LibMcpTransport.Http } else { LibMcpTransport.Stdio },
+    }
+    if transport == .Stdio && cmd is .None {
+        return .None
+    }
+    if transport != .Stdio && url is .None {
+        return .None
+    }
+    .Some(LibMcpDef { transport, command: cmd, args, url, env, headers })
+}
+
+/// Discovers MCP server entries from a JSON or JSONC config string.
+/// Marks `unread = true, refuse_overwrite = true` on malformed input.
+pub fn lib_mcp_discover_json(runtime: str, file_path: str, raw: str) -> LibMcpDiscoverResult {
+    let stripped = lib_mcp_strip_jsonc(raw)
+    let trimmed = lib_trim_str(stripped)
+    if trimmed.is_empty() {
+        return LibMcpDiscoverResult { entries: [], unread: false, refuse_overwrite: false }
+    }
+    let bytes = lib_str_bytes(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let root_ok: bool = try {
+        let _ = cur.raw()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !root_ok {
+        return LibMcpDiscoverResult { entries: [], unread: true, refuse_overwrite: true }
+    }
+    let table_opt: Option<std.json.Cursor> = match acp_json_opt_field(cur, "mcpServers") {
+        .Some(t) => .Some(t),
+        .None => acp_json_opt_field(cur, "mcp"),
+    }
+    let entries: Vec<LibMcpDiscoveredEntry> = []
+    if table_opt is .Some(tbl_init) {
+        let tbl = tbl_init
+        loop {
+            let nf: Option<std.json.Field> = try {
+                tbl.next_field()?
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            match nf {
+                .Some(f) => {
+                    let name_opt: Option<str> = try {
+                        .Some(f.key_str()?)
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    if name_opt is .Some(name) && !name.is_empty() {
+                        if lib_mcp_parse_json_def(f.value) is .Some(def) {
+                            entries.push(LibMcpDiscoveredEntry {
+                                runtime: runtime.clone(),
+                                file_path: file_path.clone(),
+                                name,
+                                def,
+                            })
+                        }
+                    }
+                },
+                .None => break,
+            }
+        }
+    }
+    LibMcpDiscoverResult { entries, unread: false, refuse_overwrite: false }
+}
+
+priv fn lib_mcp_toml_unquote(raw: str) -> Option<str> {
+    let s = lib_trim_str(raw)
+    if s.len() < 2 {
+        return .None
+    }
+    let q = s.byte(0)
+    if q != 34 && q != 39 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 1
+    while i < s.len() {
+        let ch = s.byte(i)
+        if q == 34 && ch == 92 {
+            if i + 1 >= s.len() {
+                return .None
+            }
+            let nx = s.byte(i + 1)
+            if nx == 110 { out.push_byte(10) }
+            else if nx == 116 { out.push_byte(9) }
+            else if nx == 114 { out.push_byte(13) }
+            else { out.push_byte(nx) }
+            i += 2
+            continue
+        }
+        if ch == q {
+            // Trailing comment or whitespace allowed after closing quote.
+            let rest = lib_trim_str(s[i + 1..s.len()])
+            if rest.is_empty() || rest.byte(0) == 35 {
+                return .Some(out.into_str_lossy())
+            }
+            return .None
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    .None
+}
+
+priv fn lib_mcp_toml_parse_str_array(raw: str) -> Option<Vec<str>> {
+    let s = lib_trim_str(raw)
+    if s.len() < 2 || s.byte(0) != 91 {
+        return .None
+    }
+    let items: Vec<str> = []
+    let i: u64 = 1
+    let n = s.len()
+    let closed = false
+    while i < n {
+        while i < n && (lib_is_ws_byte(s.byte(i)) || s.byte(i) == 44) {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        if s.byte(i) == 93 {
+            closed = true
+            break
+        }
+        let q = s.byte(i)
+        if q != 34 && q != 39 {
+            return .None
+        }
+        let item = std.bytes.Bytes.with_capacity(16)
+        i += 1
+        let item_closed = false
+        while i < n {
+            let ch = s.byte(i)
+            if q == 34 && ch == 92 {
+                if i + 1 >= n {
+                    return .None
+                }
+                item.push_byte(s.byte(i + 1))
+                i += 2
+                continue
+            }
+            if ch == q {
+                item_closed = true
+                i += 1
+                break
+            }
+            item.push_byte(ch)
+            i += 1
+        }
+        if !item_closed {
+            return .None
+        }
+        items.push(item.into_str_lossy())
+    }
+    if !closed {
+        return .None
+    }
+    .Some(items)
+}
+
+priv fn lib_mcp_parse_toml_header_parts(line: str) -> Option<Vec<str>> {
+    let s = lib_trim_str(line)
+    if s.len() < 3 || s.byte(0) != 91 {
+        return .None
+    }
+    let many = s.byte(1) == 91
+    let start: u64 = if many { 2 } else { 1 }
+    let close_at = s.len()
+    let quote: u8 = 0
+    let i = start
+    while i < s.len() {
+        let ch = s.byte(i)
+        if quote != 0 {
+            if quote == 34 && ch == 92 {
+                i += 2
+            } else {
+                if ch == quote { quote = 0 }
+                i += 1
+            }
+            continue
+        }
+        if ch == 34 || ch == 39 {
+            quote = ch
+            i += 1
+        } else if ch == 35 {
+            break
+        } else if ch == 93 {
+            if !many {
+                close_at = i
+                break
+            } else if i + 1 < s.len() && s.byte(i + 1) == 93 {
+                close_at = i
+                break
+            }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if close_at >= s.len() {
+        return .None
+    }
+    let inner = lib_trim_str(s[start..close_at])
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    while at < inner.len() {
+        while at < inner.len() && (inner.byte(at) == 32 || inner.byte(at) == 9) {
+            at += 1
+        }
+        if at >= inner.len() {
+            break
+        }
+        let ch = inner.byte(at)
+        let seg = std.bytes.Bytes.with_capacity(16)
+        if ch == 34 || ch == 39 {
+            at += 1
+            while at < inner.len() && inner.byte(at) != ch {
+                if ch == 34 && inner.byte(at) == 92 && at + 1 < inner.len() {
+                    at += 1
+                    seg.push_byte(inner.byte(at))
+                } else {
+                    seg.push_byte(inner.byte(at))
+                }
+                at += 1
+            }
+            if at >= inner.len() {
+                return .None
+            }
+            at += 1
+        } else {
+            let b0 = at
+            while at < inner.len() {
+                let c = inner.byte(at)
+                let bare = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                    || (c >= 48 && c <= 57) || c == 95 || c == 45
+                if !bare {
+                    break
+                }
+                seg.push_byte(c)
+                at += 1
+            }
+            if at == b0 {
+                return .None
+            }
+        }
+        parts.push(seg.into_str_lossy())
+        while at < inner.len() && (inner.byte(at) == 32 || inner.byte(at) == 9) {
+            at += 1
+        }
+        if at < inner.len() && inner.byte(at) == 46 {
+            at += 1
+        }
+    }
+    if parts.len() == 0 { .None } else { .Some(parts) }
+}
+
+priv fn lib_mcp_find_or_add_toml_entry(
+    mut entries: Vec<LibMcpDiscoveredEntry>,
+    runtime: str,
+    file_path: str,
+    name: str,
+) -> u64 {
+    for i in 0..entries.len() {
+        if entries[i].name == name {
+            return i
+        }
+    }
+    let idx = entries.len()
+    entries.push(LibMcpDiscoveredEntry {
+        runtime: runtime.clone(),
+        file_path: file_path.clone(),
+        name: name.clone(),
+        def: LibMcpDef {
+            transport: .Stdio,
+            command: .None,
+            args: [],
+            url: .None,
+            env: [],
+            headers: [],
+        },
+    })
+    idx
+}
+
+/// Fault-tolerant TOML discovery for `[mcp_servers.<name>]` configs.
+/// Truncated/malformed files keep all complete prior servers, drop ONLY the incomplete
+/// open `[mcp_servers.<name>]` section, and set `unread = true, refuse_overwrite = true`.
+pub fn lib_mcp_discover_toml(runtime: str, file_path: str, raw: str) -> LibMcpDiscoverResult {
+    let lines = lib_split_lines(raw)
+    let entries: Vec<LibMcpDiscoveredEntry> = []
+    let cur_server: Option<str> = .None
+    let cur_sub: str = ""
+    let unread = false
+    let open_truncated_server: Option<str> = .None
+
+    for line in lines {
+        let s = lib_trim_str(line)
+        if s.is_empty() || s.byte(0) == 35 {
+            continue
+        }
+        if s.byte(0) == 91 {
+            match lib_mcp_parse_toml_header_parts(s) {
+                .Some(parts) => {
+                    if parts.len() >= 2 && parts[0] == "mcp_servers" {
+                        cur_server = .Some(parts[1].clone())
+                        cur_sub = if parts.len() >= 3 { parts[2].clone() } else { "" }
+                        let _ = lib_mcp_find_or_add_toml_entry(mut entries, runtime, file_path, parts[1])
+                    } else {
+                        cur_server = .None
+                        cur_sub = ""
+                    }
+                },
+                .None => {
+                    unread = true
+                    open_truncated_server = cur_server
+                    break
+                },
+            }
+            continue
+        }
+        // Key = value assignment
+        let eq: u64 = 0
+        let found_eq = false
+        while eq < s.len() {
+            if s.byte(eq) == 61 {
+                found_eq = true
+                break
+            }
+            eq += 1
+        }
+        if !found_eq || eq == 0 {
+            unread = true
+            open_truncated_server = cur_server
+            break
+        }
+        let key = lib_trim_str(s[0..eq])
+        let val_raw = lib_trim_str(s[eq + 1..s.len()])
+        if val_raw.is_empty() {
+            unread = true
+            open_truncated_server = cur_server
+            break
+        }
+        if cur_server is .Some(srv_name) {
+            let idx = lib_mcp_find_or_add_toml_entry(mut entries, runtime, file_path, srv_name)
+            if cur_sub == "env" {
+                match lib_mcp_toml_unquote(val_raw) {
+                    .Some(v) => entries[idx].def.env.push(LibMcpKv { key, value: v }),
+                    .None => {
+                        unread = true
+                        open_truncated_server = .Some(srv_name.clone())
+                        break
+                    },
+                }
+            } else if cur_sub == "http_headers" || cur_sub == "headers" {
+                match lib_mcp_toml_unquote(val_raw) {
+                    .Some(v) => entries[idx].def.headers.push(LibMcpKv { key, value: v }),
+                    .None => {
+                        unread = true
+                        open_truncated_server = .Some(srv_name.clone())
+                        break
+                    },
+                }
+            } else if cur_sub.is_empty() {
+                if key == "command" {
+                    match lib_mcp_toml_unquote(val_raw) {
+                        .Some(v) => entries[idx].def.command = .Some(v),
+                        .None => {
+                            unread = true
+                            open_truncated_server = .Some(srv_name.clone())
+                            break
+                        },
+                    }
+                } else if key == "url" {
+                    match lib_mcp_toml_unquote(val_raw) {
+                        .Some(v) => {
+                            entries[idx].def.url = .Some(v)
+                            if entries[idx].def.command is .None {
+                                entries[idx].def.transport = .Http
+                            }
+                        },
+                        .None => {
+                            unread = true
+                            open_truncated_server = .Some(srv_name.clone())
+                            break
+                        },
+                    }
+                } else if key == "type" || key == "transport" {
+                    match lib_mcp_toml_unquote(val_raw) {
+                        .Some(v) => entries[idx].def.transport = lib_mcp_transport_from_str(v),
+                        .None => {
+                            unread = true
+                            open_truncated_server = .Some(srv_name.clone())
+                            break
+                        },
+                    }
+                } else if key == "args" {
+                    match lib_mcp_toml_parse_str_array(val_raw) {
+                        .Some(arr) => entries[idx].def.args = arr,
+                        .None => {
+                            unread = true
+                            open_truncated_server = .Some(srv_name.clone())
+                            break
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    let kept: Vec<LibMcpDiscoveredEntry> = []
+    for e in entries {
+        let drop_it = match open_truncated_server {
+            .Some(bad) => e.name == bad,
+            .None => false,
+        }
+        if drop_it {
+            continue
+        }
+        let valid = if e.def.transport == .Stdio {
+            e.def.command is .Some(_)
+        } else {
+            e.def.url is .Some(_)
+        }
+        if valid {
+            kept.push(lib_mcp_clone_entry(e))
+        }
+    }
+    LibMcpDiscoverResult {
+        entries: kept,
+        unread,
+        refuse_overwrite: unread,
+    }
+}
+
+/// Discovers MCP entries from a config file on disk (`"json"`, `"jsonc"`, or `"toml"`).
+pub fn lib_mcp_discover_file(
+    runtime: str,
+    file_path: str,
+    format: str,
+) -> LibMcpDiscoverResult needs { std.sys.Fs } {
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(file_path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return LibMcpDiscoverResult {
+            entries: [],
+            unread: false,
+            refuse_overwrite: false,
+        },
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match text_opt {
+        .None => LibMcpDiscoverResult { entries: [], unread: true, refuse_overwrite: true },
+        .Some(raw) => {
+            if format == "toml" {
+                lib_mcp_discover_toml(runtime, file_path, raw)
+            } else {
+                lib_mcp_discover_json(runtime, file_path, raw)
+            }
+        },
+    }
+}
+
+// --- Canonical Launch vs Full-Definition Equivalence & Clustering ---
+
+/// Canonicalizes stdio `(command, args)`: unwraps `cmd[.exe] /c <real> ...`
+/// and strips `.exe`/`.cmd`/`.bat`/`.ps1` when command has no path separator.
+pub fn lib_mcp_canonical_stdio(command: str, args: Vec<str>) -> (str, Vec<str>) {
+    let cmd = lib_trim_str(command)
+    let start_arg: u64 = 0
+    let low_cmd = lib_ascii_lower_str(cmd)
+    if args.len() >= 2 && (low_cmd == "cmd" || low_cmd == "cmd.exe") {
+        if lib_ascii_lower_str(lib_trim_str(args[0])) == "/c" {
+            cmd = lib_trim_str(args[1])
+            start_arg = 2
+        }
+    }
+    let has_sep = for i in 0..cmd.len() {
+        let b = cmd.byte(i)
+        if b == 47 || b == 92 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_sep && cmd.len() >= 4 {
+        if lib_ends_with_ci(cmd, ".exe")
+            || lib_ends_with_ci(cmd, ".cmd")
+            || lib_ends_with_ci(cmd, ".bat")
+            || lib_ends_with_ci(cmd, ".ps1")
+        {
+            cmd = cmd[0..cmd.len() - 4].clone()
+        }
+    }
+    let rest: Vec<str> = []
+    let i = start_arg
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1
+    }
+    (cmd, rest)
+}
+
+priv fn lib_mcp_kv_equal(a: Vec<LibMcpKv>, b: Vec<LibMcpKv>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for akv in a {
+        let matched = false
+        for bkv in b {
+            if akv.key == bkv.key {
+                if akv.value == bkv.value {
+                    matched = true
+                }
+                break
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks whether two MCP definitions share the same canonical launch (ignoring env/headers).
+pub fn lib_mcp_same_launch(a: LibMcpDef, b: LibMcpDef) -> bool {
+    if a.transport != b.transport {
+        return false
+    }
+    if a.transport == .Stdio {
+        match (a.command, b.command) {
+            (.None, .None) => a.args.len() == b.args.len(),
+            (.Some(ca), .Some(cb)) => {
+                let (ka, aa) = lib_mcp_canonical_stdio(ca, a.args)
+                let (kb, ab) = lib_mcp_canonical_stdio(cb, b.args)
+                if ka != kb || aa.len() != ab.len() {
+                    return false
+                }
+                for i in 0..aa.len() {
+                    if aa[i] != ab[i] {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        }
+    } else {
+        match (a.url, b.url) {
+            (.None, .None) => true,
+            (.Some(ua), .Some(ub)) => lib_trim_str(ua) == lib_trim_str(ub),
+            _ => false,
+        }
+    }
+}
+
+/// Checks full MCP definition equivalence: same launch AND order-independent env & headers.
+pub fn lib_mcp_same_definition(a: LibMcpDef, b: LibMcpDef) -> bool {
+    lib_mcp_same_launch(a, b)
+        && lib_mcp_kv_equal(a.env, b.env)
+        && lib_mcp_kv_equal(a.headers, b.headers)
+}
+
+/// Groups discovered entries by name (first-seen order), deduplicates same-runtime duplicates,
+/// clusters by `lib_mcp_same_definition`, and selects the majority cluster (tie-break first-seen).
+pub fn lib_mcp_cluster_found(entries: Vec<LibMcpDiscoveredEntry>) -> Vec<LibMcpCluster> {
+    let group_names: Vec<str> = []
+    let group_members: Vec<Vec<LibMcpDiscoveredEntry>> = []
+
+    for e in entries {
+        let g_idx: i64 = -1
+        for g in 0..group_names.len() {
+            if group_names[g] == e.name {
+                g_idx = g.to_i64()
+                break
+            }
+        }
+        if g_idx < 0 {
+            group_names.push(e.name.clone())
+            let members: Vec<LibMcpDiscoveredEntry> = [lib_mcp_clone_entry(e)]
+            group_members.push(members)
+        } else {
+            let gi = g_idx.to_u64()
+            let dup = for m in group_members[gi] {
+                if m.runtime == e.runtime {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                group_members[gi].push(lib_mcp_clone_entry(e))
+            }
+        }
+    }
+
+    let clusters: Vec<LibMcpCluster> = []
+    for g in 0..group_names.len() {
+        let members = group_members[g]
+        let rep_defs: Vec<LibMcpDef> = []
+        let sizes: Vec<u64> = []
+        let membership: Vec<u64> = []
+        for m in members {
+            let matched = for c in 0..rep_defs.len() {
+                if lib_mcp_same_definition(rep_defs[c], m.def) {
+                    sizes[c] = sizes[c] + 1
+                    membership.push(c)
+                    break true
+                }
+            } else {
+                false
+            }
+            if !matched {
+                membership.push(rep_defs.len())
+                rep_defs.push(lib_mcp_clone_def(m.def))
+                sizes.push(1)
+            }
+        }
+        let best_c: u64 = 0
+        for c in 1..sizes.len() {
+            if sizes[c] > sizes[best_c] {
+                best_c = c
+            }
+        }
+        let from_runtimes: Vec<str> = []
+        let primary_opt: Option<LibMcpDiscoveredEntry> = .None
+        for i in 0..members.len() {
+            if membership[i] == best_c {
+                if primary_opt is .None {
+                    primary_opt = .Some(lib_mcp_clone_entry(members[i]))
+                }
+                from_runtimes.push(members[i].runtime.clone())
+            }
+        }
+        let others: Vec<LibMcpDiscoveredEntry> = []
+        for c in 0..sizes.len() {
+            if c != best_c {
+                for i in 0..members.len() {
+                    if membership[i] == c {
+                        others.push(lib_mcp_clone_entry(members[i]))
+                    }
+                }
+            }
+        }
+        if primary_opt is .Some(primary) {
+            clusters.push(LibMcpCluster {
+                name: group_names[g].clone(),
+                primary,
+                from_runtimes,
+                others,
+            })
+        }
+    }
+    clusters
+}
+
+/// Matches catalog servers against discovered clusters:
+/// - Same name: consumes all runtimes into `native_runtimes` (identical def) or `diff_runtimes`.
+/// - Different name: merges ONLY identical full definitions (`same_definition`), leaving differing
+///   runtimes visible in the returned unmatched clusters.
+pub fn lib_mcp_match_catalog(
+    servers: Vec<LibMcpServerRec>,
+    clusters: Vec<LibMcpCluster>,
+) -> (Vec<LibMcpCatalogMatch>, Vec<LibMcpCluster>) {
+    let consumed_from: Vec<Vec<bool>> = []
+    let consumed_other: Vec<Vec<bool>> = []
+    for cl in clusters {
+        let cf: Vec<bool> = []
+        for _ in cl.from_runtimes { cf.push(false) }
+        consumed_from.push(cf)
+        let co: Vec<bool> = []
+        for _ in cl.others { co.push(false) }
+        consumed_other.push(co)
+    }
+
+    let matches: Vec<LibMcpCatalogMatch> = []
+    for srv in servers {
+        let native_rts: Vec<str> = []
+        let diff_rts: Vec<str> = []
+        for ci in 0..clusters.len() {
+            let cl = clusters[ci]
+            let same_name = cl.name == srv.name
+            let primary_same = lib_mcp_same_definition(srv.def, cl.primary.def)
+            if same_name {
+                for pi in 0..cl.from_runtimes.len() {
+                    let rt = cl.from_runtimes[pi]
+                    consumed_from[ci][pi] = true
+                    if primary_same {
+                        if !lib_contains_str(native_rts, rt) {
+                            native_rts.push(rt.clone())
+                        }
+                    } else if !lib_contains_str(native_rts, rt) && !lib_contains_str(diff_rts, rt) {
+                        diff_rts.push(rt.clone())
+                    }
+                }
+                for oi in 0..cl.others.len() {
+                    let o = cl.others[oi]
+                    consumed_other[ci][oi] = true
+                    if lib_mcp_same_definition(srv.def, o.def) {
+                        if !lib_contains_str(native_rts, o.runtime) {
+                            native_rts.push(o.runtime.clone())
+                        }
+                    } else if !lib_contains_str(native_rts, o.runtime) && !lib_contains_str(diff_rts, o.runtime) {
+                        diff_rts.push(o.runtime.clone())
+                    }
+                }
+            } else {
+                if primary_same {
+                    for pi in 0..cl.from_runtimes.len() {
+                        let rt = cl.from_runtimes[pi]
+                        consumed_from[ci][pi] = true
+                        if !lib_contains_str(native_rts, rt) {
+                            native_rts.push(rt.clone())
+                        }
+                    }
+                }
+                for oi in 0..cl.others.len() {
+                    let o = cl.others[oi]
+                    if lib_mcp_same_definition(srv.def, o.def) {
+                        consumed_other[ci][oi] = true
+                        if !lib_contains_str(native_rts, o.runtime) {
+                            native_rts.push(o.runtime.clone())
+                        }
+                    }
+                }
+            }
+        }
+        matches.push(LibMcpCatalogMatch {
+            server_id: srv.server_id.clone(),
+            native_runtimes: native_rts,
+            diff_runtimes: diff_rts,
+        })
+    }
+
+    let remaining: Vec<LibMcpCluster> = []
+    for ci in 0..clusters.len() {
+        let cl = clusters[ci]
+        let rem_from: Vec<str> = []
+        for pi in 0..cl.from_runtimes.len() {
+            if !consumed_from[ci][pi] {
+                rem_from.push(cl.from_runtimes[pi].clone())
+            }
+        }
+        let rem_other: Vec<LibMcpDiscoveredEntry> = []
+        for oi in 0..cl.others.len() {
+            if !consumed_other[ci][oi] {
+                rem_other.push(lib_mcp_clone_entry(cl.others[oi]))
+            }
+        }
+        if rem_from.len() > 0 {
+            remaining.push(LibMcpCluster {
+                name: cl.name.clone(),
+                primary: lib_mcp_clone_entry(cl.primary),
+                from_runtimes: rem_from,
+                others: rem_other,
+            })
+        } else if rem_other.len() > 0 {
+            let first = lib_mcp_clone_entry(rem_other[0])
+            let promoted_from: Vec<str> = [first.runtime.clone()]
+            let rest_other: Vec<LibMcpDiscoveredEntry> = []
+            for k in 1..rem_other.len() {
+                rest_other.push(lib_mcp_clone_entry(rem_other[k]))
+            }
+            remaining.push(LibMcpCluster {
+                name: cl.name.clone(),
+                primary: first,
+                from_runtimes: promoted_from,
+                others: rest_other,
+            })
+        }
+    }
+    (matches, remaining)
+}
+
+// --- SQLite MCP Persistence & Path-Identity Ownership (Postmortem 075) ---
+
+/// Verifies path-identity ownership (Postmortem 075): runtime AND file_path must match
+/// AND the target must be writable.
+pub fn lib_mcp_owns_file(rec: LibMcpAppliedRec, target: Option<LibMcpRuntimeTarget>) -> bool {
+    match target {
+        .Some(t) => t.writable && t.runtime == rec.runtime && t.file_path == rec.file_path,
+        .None => false,
+    }
+}
+
+pub fn lib_mcp_upsert_server(
+    db: SqliteDb,
+    rec: LibMcpServerRec,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if rec.machine_id.is_empty() || rec.server_id.is_empty() || rec.name.is_empty() {
+        fail ServerError.InvalidArg { detail: "machine_id, server_id, and name must be non-empty" }
+    }
+    let stmt = db.prepare(
+        "INSERT INTO lib_mcp_servers (machine_id, server_id, name, enabled, transport, command, args_json, env_json, url, headers_json, targets_json, disabled_tools_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(machine_id, server_id) DO UPDATE SET
+           name = excluded.name,
+           enabled = excluded.enabled,
+           transport = excluded.transport,
+           command = excluded.command,
+           args_json = excluded.args_json,
+           env_json = excluded.env_json,
+           url = excluded.url,
+           headers_json = excluded.headers_json,
+           targets_json = excluded.targets_json,
+           disabled_tools_json = excluded.disabled_tools_json,
+           updated_at = excluded.updated_at;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, rec.machine_id)?
+    stmt.bind_text(2, rec.server_id)?
+    stmt.bind_text(3, rec.name)?
+    stmt.bind_i64(4, if rec.enabled { 1 } else { 0 })?
+    stmt.bind_text(5, lib_mcp_transport_to_str(rec.def.transport))?
+    match rec.def.command {
+        .Some(c) => stmt.bind_text(6, c)?,
+        .None => stmt.bind_null(6)?,
+    }
+    stmt.bind_text(7, lib_encode_str_vec(rec.def.args))?
+    stmt.bind_text(8, lib_mcp_encode_kv_vec(rec.def.env))?
+    match rec.def.url {
+        .Some(u) => stmt.bind_text(9, u)?,
+        .None => stmt.bind_null(9)?,
+    }
+    stmt.bind_text(10, lib_mcp_encode_kv_vec(rec.def.headers))?
+    stmt.bind_text(11, lib_encode_str_vec(rec.targets))?
+    stmt.bind_text(12, lib_encode_str_vec(rec.disabled_tools))?
+    stmt.bind_i64(13, now_ms)?
+    let _ = stmt.step()?
+}
+
+pub fn lib_mcp_set_server_tools(
+    db: SqliteDb,
+    machine_id: str,
+    server_id: str,
+    tools: Vec<str>,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let del = db.prepare("DELETE FROM lib_mcp_tools WHERE machine_id = ?1 AND server_id = ?2;")?
+        defer del.finalize_quiet()
+        del.bind_text(1, machine_id)?
+        del.bind_text(2, server_id)?
+        let _ = del.step()?
+
+        let ins = db.prepare(
+            "INSERT OR REPLACE INTO lib_mcp_tools (machine_id, server_id, tool_name, enabled) VALUES (?1, ?2, ?3, 1);",
+        )?
+        defer ins.finalize_quiet()
+        for t in tools {
+            ins.bind_text(1, machine_id)?
+            ins.bind_text(2, server_id)?
+            ins.bind_text(3, t)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }?
+}
+
+pub fn lib_mcp_list_servers(
+    db: SqliteDb,
+    machine_id: str,
+) -> Vec<LibMcpServerRec> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT server_id, name, enabled, transport, command, args_json, env_json, url, headers_json, targets_json, disabled_tools_json
+         FROM lib_mcp_servers WHERE machine_id = ?1 ORDER BY name ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    let out: Vec<LibMcpServerRec> = []
+    while stmt.step()? is .Row {
+        out.push(LibMcpServerRec {
+            machine_id: machine_id.clone(),
+            server_id: stmt.column_text(0)?,
+            name: stmt.column_text(1)?,
+            enabled: stmt.column_i64(2) != 0,
+            def: LibMcpDef {
+                transport: lib_mcp_transport_from_str(stmt.column_text(3)?),
+                command: stmt.column_text_opt(4)?,
+                args: lib_decode_str_vec(stmt.column_text(5)?),
+                url: stmt.column_text_opt(7)?,
+                env: lib_mcp_decode_kv_vec(stmt.column_text(6)?),
+                headers: lib_mcp_decode_kv_vec(stmt.column_text(8)?),
+            },
+            targets: lib_decode_str_vec(stmt.column_text(9)?),
+            disabled_tools: lib_decode_str_vec(stmt.column_text(10)?),
+        })
+    }
+    out
+}
+
+pub fn lib_mcp_list_applied(
+    db: SqliteDb,
+    machine_id: str,
+) -> Vec<LibMcpAppliedRec> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT runtime, server_name, server_id, file_path, updated_at
+         FROM lib_mcp_applied WHERE machine_id = ?1 ORDER BY runtime ASC, server_name ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    let out: Vec<LibMcpAppliedRec> = []
+    while stmt.step()? is .Row {
+        out.push(LibMcpAppliedRec {
+            machine_id: machine_id.clone(),
+            runtime: stmt.column_text(0)?,
+            server_name: stmt.column_text(1)?,
+            server_id: stmt.column_text(2)?,
+            file_path: stmt.column_text(3)?,
+            updated_at: stmt.column_i64(4),
+        })
+    }
+    out
+}
+
+priv fn lib_mcp_find_server(
+    db: SqliteDb,
+    machine_id: str,
+    server_id: str,
+) -> Option<LibMcpServerRec> needs { SqliteFfi } fails { ServerError } {
+    for s in lib_mcp_list_servers(db, machine_id)? {
+        if s.server_id == server_id {
+            return .Some(LibMcpServerRec {
+                machine_id: s.machine_id.clone(),
+                server_id: s.server_id.clone(),
+                name: s.name.clone(),
+                enabled: s.enabled,
+                def: lib_mcp_clone_def(s.def),
+                targets: lib_mcp_clone_str_vec(s.targets),
+                disabled_tools: lib_mcp_clone_str_vec(s.disabled_tools),
+            })
+        }
+    }
+    .None
+}
+
+priv fn lib_mcp_record_applied(
+    db: SqliteDb,
+    rec: LibMcpAppliedRec,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "INSERT INTO lib_mcp_applied (machine_id, runtime, server_name, server_id, file_path, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(machine_id, runtime, server_name) DO UPDATE SET
+           server_id = excluded.server_id,
+           file_path = excluded.file_path,
+           updated_at = excluded.updated_at;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, rec.machine_id)?
+    stmt.bind_text(2, rec.runtime)?
+    stmt.bind_text(3, rec.server_name)?
+    stmt.bind_text(4, rec.server_id)?
+    stmt.bind_text(5, rec.file_path)?
+    stmt.bind_i64(6, rec.updated_at)?
+    let _ = stmt.step()?
+}
+
+priv fn lib_mcp_forget_applied(
+    db: SqliteDb,
+    machine_id: str,
+    runtime: str,
+    server_name: str,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "DELETE FROM lib_mcp_applied WHERE machine_id = ?1 AND runtime = ?2 AND server_name = ?3;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    stmt.bind_text(2, runtime)?
+    stmt.bind_text(3, server_name)?
+    let _ = stmt.step()?
+}
+
+priv fn lib_mcp_find_target(
+    targets: Vec<LibMcpRuntimeTarget>,
+    runtime: str,
+) -> Option<LibMcpRuntimeTarget> {
+    for t in targets {
+        if t.runtime == runtime {
+            return .Some(LibMcpRuntimeTarget {
+                runtime: t.runtime.clone(),
+                file_path: t.file_path.clone(),
+                format: t.format.clone(),
+                writable: t.writable,
+            })
+        }
+    }
+    .None
+}
+
+priv fn lib_mcp_encode_json_entry(def: LibMcpDef, preserved_extra: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    let first = true
+    for kv in preserved_extra {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str(std.json.encode<str>(kv.0))
+        out.push_byte(':')
+        out.push_str(kv.1)
+    }
+    if def.transport == .Stdio {
+        if def.command is .Some(cmd) {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("\"command\":")
+            out.push_str(std.json.encode<str>(cmd))
+        }
+        if def.args.len() > 0 {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("\"args\":")
+            out.push_str(lib_encode_str_vec(def.args))
+        }
+        if def.env.len() > 0 {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("\"env\":{")
+            for i in 0..def.env.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str(std.json.encode<str>(def.env[i].key))
+                out.push_byte(':')
+                out.push_str(std.json.encode<str>(def.env[i].value))
+            }
+            out.push_byte('}')
+        }
+    } else {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"type\":")
+        out.push_str(std.json.encode<str>(lib_mcp_transport_to_str(def.transport)))
+        if def.url is .Some(u) {
+            out.push_str(",\"url\":")
+            out.push_str(std.json.encode<str>(u))
+        }
+        if def.headers.len() > 0 {
+            out.push_str(",\"headers\":{")
+            for i in 0..def.headers.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str(std.json.encode<str>(def.headers[i].key))
+                out.push_byte(':')
+                out.push_str(std.json.encode<str>(def.headers[i].value))
+            }
+            out.push_byte('}')
+        }
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn lib_mcp_is_managed_json_key(key: str) -> bool {
+    key == "type" || key == "transport" || key == "command" || key == "args"
+        || key == "env" || key == "environment" || key == "url"
+        || key == "httpUrl" || key == "serverUrl" || key == "headers" || key == "http_headers"
+}
+
+priv fn lib_mcp_collect_unmanaged_fields(mut obj: std.json.Cursor) -> Vec<(str, str)> {
+    let extras: Vec<(str, str)> = []
+    loop {
+        let nf: Option<std.json.Field> = try {
+            obj.next_field()?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match nf {
+            .Some(f) => {
+                let k_opt: Option<str> = try {
+                    .Some(f.key_str()?)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if k_opt is .Some(k) && !lib_mcp_is_managed_json_key(k) {
+                    let raw_opt: Option<str> = try {
+                        let r = f.value.raw()?
+                        let b = std.bytes.Bytes.with_capacity(r.len)
+                        b.push_bytes(r)
+                        .Some(b.into_str_lossy())
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    if raw_opt is .Some(rv) {
+                        extras.push((k, rv))
+                    }
+                }
+            },
+            .None => break,
+        }
+    }
+    extras
+}
+
+/// Strips `[mcp_servers.<server_name>]` and `[mcp_servers.<server_name>.*]` from TOML while
+/// preserving comments and all other sections.
+pub fn lib_mcp_toml_strip_server(raw: str, server_name: str) -> str {
+    let crlf = lib_has_crlf(raw)
+    let lines = lib_split_lines(raw)
+    let kept: Vec<str> = []
+    let skipping = false
+    for line in lines {
+        let s = lib_trim_str(line)
+        if !s.is_empty() && s.byte(0) == 91 {
+            match lib_mcp_parse_toml_header_parts(s) {
+                .Some(parts) => {
+                    if parts.len() >= 2 && parts[0] == "mcp_servers" && parts[1] == server_name {
+                        skipping = true
+                        continue
+                    } else {
+                        skipping = false
+                    }
+                },
+                .None => (),
+            }
+        }
+        if !skipping {
+            kept.push(line.clone())
+        }
+    }
+    while kept.len() > 1 && kept[kept.len() - 1].is_empty() && kept[kept.len() - 2].is_empty() {
+        let _ = kept.pop() ?? ""
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..kept.len() {
+        if i > 0 {
+            if crlf { out.push_byte(13) }
+            out.push_byte(10)
+        }
+        out.push_str(kept[i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn lib_mcp_format_toml_entry(name: str, def: LibMcpDef) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("[mcp_servers.")
+    out.push_str(std.json.encode<str>(name))
+    out.push_str("]\n")
+    if def.transport == .Stdio {
+        if def.command is .Some(cmd) {
+            out.push_str("command = ")
+            out.push_str(std.json.encode<str>(cmd))
+            out.push_byte('\n')
+        }
+        if def.args.len() > 0 {
+            out.push_str("args = ")
+            out.push_str(lib_encode_str_vec(def.args))
+            out.push_byte('\n')
+        }
+        if def.env.len() > 0 {
+            out.push_str("[mcp_servers.")
+            out.push_str(std.json.encode<str>(name))
+            out.push_str(".env]\n")
+            for kv in def.env {
+                out.push_str(kv.key)
+                out.push_str(" = ")
+                out.push_str(std.json.encode<str>(kv.value))
+                out.push_byte('\n')
+            }
+        }
+    } else {
+        out.push_str("type = ")
+        out.push_str(std.json.encode<str>(lib_mcp_transport_to_str(def.transport)))
+        out.push_byte('\n')
+        if def.url is .Some(u) {
+            out.push_str("url = ")
+            out.push_str(std.json.encode<str>(u))
+            out.push_byte('\n')
+        }
+        if def.headers.len() > 0 {
+            out.push_str("[mcp_servers.")
+            out.push_str(std.json.encode<str>(name))
+            out.push_str(".http_headers]\n")
+            for kv in def.headers {
+                out.push_str(kv.key)
+                out.push_str(" = ")
+                out.push_str(std.json.encode<str>(kv.value))
+                out.push_byte('\n')
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn lib_mcp_mutate_json_file(
+    file_path: str,
+    server_name: str,
+    new_def: Option<LibMcpDef>,
+) needs { std.sys.Fs } fails { ServerError } {
+    let existing_raw = try {
+        std.sys.Fs.read_text(file_path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => "{}",
+        std.sys.IoError { kind, .. } => fail ServerError.Io { context: "lib_mcp.read_json", detail: kind.message() },
+        std.Malformed { .. } => fail ServerError.InvalidArg { detail: "unreadable_config: invalid UTF-8 in $file_path" },
+    }
+    let stripped = lib_trim_str(lib_mcp_strip_jsonc(existing_raw))
+    let base_text = if stripped.is_empty() { "{}" } else { stripped }
+    let bytes = lib_str_bytes(base_text)
+    let root = std.json.Cursor.new(bytes.view_of())
+
+    let top_fields: Vec<(str, str)> = []
+    let srv_fields: Vec<(str, str)> = []
+    let existing_extras: Vec<(str, str)> = []
+    let had_mcp_key = false
+
+    let parse_ok: bool = try {
+        loop {
+            match root.next_field()? {
+                .Some(f) => {
+                    let k = f.key_str()?
+                    if k == "mcpServers" {
+                        had_mcp_key = true
+                        let tbl = f.value
+                        loop {
+                            match tbl.next_field()? {
+                                .Some(sf) => {
+                                    let sk = sf.key_str()?
+                                    if sk == server_name {
+                                        let sf_val = sf.value
+                                        existing_extras = lib_mcp_collect_unmanaged_fields(mut sf_val)
+                                    } else {
+                                        let sr = sf.value.raw()?
+                                        let sb = std.bytes.Bytes.with_capacity(sr.len)
+                                        sb.push_bytes(sr)
+                                        srv_fields.push((sk, sb.into_str_lossy()))
+                                    }
+                                },
+                                .None => break,
+                            }
+                        }
+                    } else {
+                        let r = f.value.raw()?
+                        let b = std.bytes.Bytes.with_capacity(r.len)
+                        b.push_bytes(r)
+                        top_fields.push((k, b.into_str_lossy()))
+                    }
+                },
+                .None => break,
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !parse_ok {
+        fail ServerError.InvalidArg { detail: "unreadable_config: refusing to overwrite $file_path" }
+    }
+
+    if new_def is .Some(d) {
+        srv_fields.push((server_name.clone(), lib_mcp_encode_json_entry(d, existing_extras)))
+        had_mcp_key = true
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    let first_top = true
+    for tf in top_fields {
+        if !first_top { out.push_byte(',') }
+        first_top = false
+        out.push_str(std.json.encode<str>(tf.0))
+        out.push_byte(':')
+        out.push_str(tf.1)
+    }
+    if had_mcp_key {
+        if !first_top { out.push_byte(',') }
+        out.push_str("\"mcpServers\":{")
+        for i in 0..srv_fields.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(std.json.encode<str>(srv_fields[i].0))
+            out.push_byte(':')
+            out.push_str(srv_fields[i].1)
+        }
+        out.push_byte('}')
+    }
+    out.push_str("}\n")
+
+    match try std.path.parent(file_path) {
+        .Ok(parent) => {
+            if !parent.is_empty() {
+                try {
+                    std.sys.Fs.make_dir_all(parent)?
+                } catch {
+                    err => fail io_err("lib_mcp.mkdir", err),
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+    try {
+        std.sys.Fs.write(file_path, std.bytes.of_str(out.into_str_lossy()))?
+    } catch {
+        err => fail io_err("lib_mcp.write_json", err),
+    }
+}
+
+priv fn lib_read_optional_text(path: str, context: str) -> Option<str> needs { std.sys.Fs } fails { ServerError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        err => fail io_err(context, err),
+    }
+    if !exists {
+        return .None
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ServerError.Io { context: context.clone(), detail: kind.message() },
+        std.Malformed { .. } => fail ServerError.InvalidArg { detail: "invalid UTF-8 in $path" },
+    }
+    .Some(text)
+}
+
+priv fn lib_mcp_mutate_toml_file(
+    runtime: str,
+    file_path: str,
+    server_name: str,
+    new_def: Option<LibMcpDef>,
+) needs { std.sys.Fs } fails { ServerError } {
+    let existing = match lib_read_optional_text(file_path, "lib_mcp.read_toml")? {
+        .Some(t) => t,
+        .None => "",
+    }
+    if !existing.is_empty() {
+        let probe = lib_mcp_discover_toml(runtime, file_path, existing)
+        if probe.refuse_overwrite {
+            fail ServerError.InvalidArg { detail: "unreadable_toml: refusing to overwrite $file_path" }
+        }
+    }
+    let stripped = lib_mcp_toml_strip_server(existing, server_name)
+    let out = std.bytes.Bytes.with_capacity(stripped.len() + 128)
+    out.push_str(stripped)
+    if new_def is .Some(d) {
+        if out.len() > 0 && out.byte(out.len() - 1) != 10 {
+            out.push_byte(10)
+        }
+        out.push_str(lib_mcp_format_toml_entry(server_name, d))
+    }
+    match try std.path.parent(file_path) {
+        .Ok(parent) => {
+            if !parent.is_empty() {
+                try {
+                    std.sys.Fs.make_dir_all(parent)?
+                } catch {
+                    err => fail io_err("lib_mcp.mkdir", err),
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+    try {
+        std.sys.Fs.write(file_path, std.bytes.of_str(out.into_str_lossy()))?
+    } catch {
+        err => fail io_err("lib_mcp.write_toml", err),
+    }
+}
+
+priv fn lib_mcp_resolve_wanted_runtimes(
+    targets: Vec<str>,
+    agents: Vec<LibMcpAgentBinding>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in targets {
+        if t.starts_with("runtime:") {
+            let rt = t[8..t.len()].clone()
+            if !rt.is_empty() && !lib_contains_str(out, rt) {
+                out.push(rt)
+            }
+        } else {
+            for a in agents {
+                if a.agent_id == t && a.on_this_machine && !lib_contains_str(out, a.runtime) {
+                    out.push(a.runtime.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Synchronizes one MCP server for `machine_id` to native runtime config files, enforcing
+/// Postmortem 075: path-identity ownership, preserving user-owned entries, refusing unreadable
+/// configs, and retaining failed retract records so switchback can retry cleanly.
+pub fn lib_mcp_sync_server(
+    db: SqliteDb,
+    machine_id: str,
+    server_id: str,
+    runtime_targets: Vec<LibMcpRuntimeTarget>,
+    agents: Vec<LibMcpAgentBinding>,
+    now_ms: i64,
+) -> LibMcpSyncOutcome needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    let outcome = LibMcpSyncOutcome {
+        written_runtimes: [],
+        retracted_runtimes: [],
+        preserved_user_runtimes: [],
+        retained_failed_retracts: [],
+        conflicts: [],
+        errors: [],
+    }
+    let srv = match lib_mcp_find_server(db, machine_id, server_id)? {
+        .Some(s) => s,
+        .None => fail ServerError.InvalidArg { detail: "mcp_server_not_found: $machine_id/$server_id" },
+    }
+    let wanted = if srv.enabled {
+        lib_mcp_resolve_wanted_runtimes(srv.targets, agents)
+    } else {
+        []
+    }
+    let all_applied = lib_mcp_list_applied(db, machine_id)?
+
+    // Phase 1: Withdraw applied entries no longer wanted, disabled, or renamed.
+    for rec in all_applied {
+        if rec.server_id != server_id {
+            continue
+        }
+        let still_wanted = srv.enabled
+            && rec.server_name == srv.name
+            && lib_contains_str(wanted, rec.runtime)
+        if still_wanted {
+            continue
+        }
+        let cur_target = lib_mcp_find_target(runtime_targets, rec.runtime)
+        if !lib_mcp_owns_file(rec, cur_target) {
+            // Postmortem 075: config path changed or unwritable -> RETAIN record for switchback retry!
+            outcome.retained_failed_retracts.push(rec.runtime.clone())
+            outcome.errors.push("location_changed:${rec.runtime}")
+            continue
+        }
+        if cur_target is .Some(t) {
+            let del_res: Option<ServerError> = try {
+                if t.format == "toml" {
+                    lib_mcp_mutate_toml_file(t.runtime, t.file_path, rec.server_name, .None)?
+                } else {
+                    lib_mcp_mutate_json_file(t.file_path, rec.server_name, .None)?
+                }
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            if del_res is .Some(err) {
+                outcome.retained_failed_retracts.push(rec.runtime.clone())
+                outcome.errors.push(err.format())
+            } else {
+                lib_mcp_forget_applied(db, machine_id, rec.runtime, rec.server_name)?
+                outcome.retracted_runtimes.push(rec.runtime.clone())
+            }
+        }
+    }
+
+    // Phase 2: Apply wanted runtimes when server is enabled.
+    if srv.enabled {
+        let fresh_applied = lib_mcp_list_applied(db, machine_id)?
+        for rt in wanted {
+            let cur_target = lib_mcp_find_target(runtime_targets, rt)
+            let existing_owner: Option<LibMcpAppliedRec> = .None
+            for rec in fresh_applied {
+                if rec.runtime == rt && rec.server_name == srv.name {
+                    existing_owner = .Some(LibMcpAppliedRec {
+                        machine_id: rec.machine_id.clone(),
+                        runtime: rec.runtime.clone(),
+                        server_name: rec.server_name.clone(),
+                        server_id: rec.server_id.clone(),
+                        file_path: rec.file_path.clone(),
+                        updated_at: rec.updated_at,
+                    })
+                    break
+                }
+            }
+            if existing_owner is .Some(owner) {
+                if owner.server_id != srv.server_id || !lib_mcp_owns_file(owner, cur_target) {
+                    // Postmortem 075: never claim a new file after path switch!
+                    outcome.errors.push("location_changed:$rt")
+                    continue
+                }
+            }
+            let target = match cur_target {
+                .Some(t) => t,
+                .None => continue,
+            }
+            if !target.writable {
+                continue
+            }
+            if existing_owner is .None {
+                // Check disk before writing to avoid overwriting user-owned entries or unreadable configs.
+                let disk = lib_mcp_discover_file(target.runtime, target.file_path, target.format)
+                if disk.refuse_overwrite {
+                    outcome.errors.push("unreadable_config:$rt")
+                    continue
+                }
+                let matched_disk: Option<LibMcpDef> = .None
+                for de in disk.entries {
+                    if de.name == srv.name {
+                        matched_disk = .Some(lib_mcp_clone_def(de.def))
+                        break
+                    }
+                }
+                if matched_disk is .Some(disk_def) {
+                    if lib_mcp_same_definition(srv.def, disk_def) {
+                        // Preserve user ownership without claiming or rewriting.
+                        outcome.preserved_user_runtimes.push(rt.clone())
+                    } else {
+                        outcome.conflicts.push(rt.clone())
+                    }
+                    continue
+                }
+            }
+            let write_res: Option<ServerError> = try {
+                if target.format == "toml" {
+                    lib_mcp_mutate_toml_file(target.runtime, target.file_path, srv.name, .Some(lib_mcp_clone_def(srv.def)))?
+                } else {
+                    lib_mcp_mutate_json_file(target.file_path, srv.name, .Some(lib_mcp_clone_def(srv.def)))?
+                }
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            if write_res is .Some(err) {
+                outcome.errors.push(err.format())
+            } else {
+                lib_mcp_record_applied(
+                    db,
+                    LibMcpAppliedRec {
+                        machine_id: machine_id.clone(),
+                        runtime: rt.clone(),
+                        server_name: srv.name.clone(),
+                        server_id: srv.server_id.clone(),
+                        file_path: target.file_path.clone(),
+                        updated_at: now_ms,
+                    },
+                )?
+                outcome.written_runtimes.push(rt.clone())
+            }
+        }
+    }
+    outcome
+}
+
+/// Removes/retracts an MCP server for `machine_id`, retaining failed retract records (PM 075)
+/// so switching back to the original config path can retry cleanly.
+pub fn lib_mcp_remove_server(
+    db: SqliteDb,
+    machine_id: str,
+    server_id: str,
+    runtime_targets: Vec<LibMcpRuntimeTarget>,
+) -> LibMcpSyncOutcome needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    let outcome = LibMcpSyncOutcome {
+        written_runtimes: [],
+        retracted_runtimes: [],
+        preserved_user_runtimes: [],
+        retained_failed_retracts: [],
+        conflicts: [],
+        errors: [],
+    }
+    let all_applied = lib_mcp_list_applied(db, machine_id)?
+    for rec in all_applied {
+        if rec.server_id != server_id {
+            continue
+        }
+        let cur_target = lib_mcp_find_target(runtime_targets, rec.runtime)
+        if !lib_mcp_owns_file(rec, cur_target) {
+            outcome.retained_failed_retracts.push(rec.runtime.clone())
+            outcome.errors.push("location_changed:${rec.runtime}")
+            continue
+        }
+        if cur_target is .Some(t) {
+            let del_res: Option<ServerError> = try {
+                if t.format == "toml" {
+                    lib_mcp_mutate_toml_file(t.runtime, t.file_path, rec.server_name, .None)?
+                } else {
+                    lib_mcp_mutate_json_file(t.file_path, rec.server_name, .None)?
+                }
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            if del_res is .Some(err) {
+                outcome.retained_failed_retracts.push(rec.runtime.clone())
+                outcome.errors.push(err.format())
+            } else {
+                lib_mcp_forget_applied(db, machine_id, rec.runtime, rec.server_name)?
+                outcome.retracted_runtimes.push(rec.runtime.clone())
+            }
+        }
+    }
+    // Remove server catalog row ONLY if no pending retracts remain (or caller retries retract).
+    if outcome.retained_failed_retracts.len() == 0 {
+        let del = db.prepare("DELETE FROM lib_mcp_servers WHERE machine_id = ?1 AND server_id = ?2;")?
+        defer del.finalize_quiet()
+        del.bind_text(1, machine_id)?
+        del.bind_text(2, server_id)?
+        let _ = del.step()?
+    }
+    outcome
+}
+
+/// Computes the deterministic sorted effective MCP tool list (`<server_name>/<tool_name>`)
+/// for `(machine_id, runtime, agent_id)`, strictly scoped to `machine_id`.
+pub fn lib_mcp_effective_tools(
+    db: SqliteDb,
+    machine_id: str,
+    runtime: str,
+    agent_id: str,
+) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let servers = lib_mcp_list_servers(db, machine_id)?
+    let rt_target = "runtime:$runtime"
+    let tools_out: Vec<str> = []
+
+    let stmt = db.prepare(
+        "SELECT tool_name FROM lib_mcp_tools WHERE machine_id = ?1 AND server_id = ?2 AND enabled = 1 ORDER BY tool_name ASC;",
+    )?
+    defer stmt.finalize_quiet()
+
+    for srv in servers {
+        if !srv.enabled {
+            continue
+        }
+        let assigned = lib_contains_str(srv.targets, rt_target)
+            || (!agent_id.is_empty() && lib_contains_str(srv.targets, agent_id))
+        if !assigned {
+            continue
+        }
+        stmt.bind_text(1, machine_id)?
+        stmt.bind_text(2, srv.server_id)?
+        while stmt.step()? is .Row {
+            let tname = stmt.column_text(0)?
+            if !lib_contains_str(srv.disabled_tools, tname) {
+                let full = "${srv.name}/$tname"
+                if !lib_contains_str(tools_out, full) {
+                    tools_out.push(full)
+                }
+            }
+        }
+        stmt.reset()?
+    }
+    lib_sort_str_vec(mut tools_out)
+    tools_out
+}
+
+// ============================================================================
+// Part 3: Skills Machine Library Engine (Strictly Separate from MCP!)
+// ============================================================================
+
+pub struct LibSkillFrontmatter {
+    pub status: u8 // 0 = no block, 1 = ok, 2 = unreadable
+    pub name: Option<str>
+    pub description: Option<str>
+}
+
+pub enum LibSkillStanding {
+    Absent
+    Linked
+    Copied
+    ConflictLink
+    ConflictFile
+    ConflictFolder
+    Error { detail: str }
+}
+
+pub struct LibSkillNativeEntry {
+    pub where_key: str
+    pub runtime: Option<str>
+    pub is_agents_shared: bool
+    pub target_path: str
+    pub real_path: str
+}
+
+pub struct LibSkillNativeGroup {
+    pub real_path: str
+    pub first_path: str
+    pub in_shared: bool
+    pub native_runtimes: Vec<str>
+    pub places: Vec<str>
+}
+
+pub struct LibSkillAgentTarget {
+    pub target: str
+    pub runtime: str
+    pub on_this_machine: bool
+    pub exists: bool
+}
+
+pub struct LibSkillRuntimeRoot {
+    pub runtime: str
+    pub dir: str
+    pub reads_shared: bool
+}
+
+pub struct LibSkillProjectTarget {
+    pub project_id: str
+    pub on_this_machine: bool
+    pub work_dirs: Vec<str>
+}
+
+pub struct LibSkillPlacementPlan {
+    pub user_roots: Vec<LibSkillRuntimeRoot>
+    pub project_dirs: Vec<str>
+    pub skipped_shared_runtimes: Vec<str>
+    pub skipped_cross_machine_targets: Vec<str>
+}
+
+pub struct LibSkillPlaceResult {
+    pub standing: LibSkillStanding
+    pub backed_up_to: Option<str>
+}
+
+pub enum LibSkillPreviewResult {
+    Ok { content: str }
+    Rejected { reason: str }
+}
+
+// --- SKILL.md Frontmatter Parser & Unicode Identity ---
+
+priv fn lib_skill_is_fence_close(line: str) -> bool {
+    if line.len() < 3 {
+        return false
+    }
+    if line.byte(0) != 45 || line.byte(1) != 45 || line.byte(2) != 45 {
+        return false
+    }
+    for i in 3..line.len() {
+        let b = line.byte(i)
+        if b != 32 && b != 9 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lib_skill_parse_plain_val(raw: str) -> Option<str> {
+    let limit = raw.len()
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        let b = raw.byte(i)
+        if (b == 32 || b == 9) && raw.byte(i + 1) == 35 {
+            limit = i
+            break
+        }
+        i += 1
+    }
+    let trimmed = lib_trim_str(raw[0..limit])
+    if trimmed.len() > 0 && trimmed.byte(trimmed.len() - 1) == 58 {
+        return .None
+    }
+    i = 0
+    while i + 1 < trimmed.len() {
+        if trimmed.byte(i) == 58 && trimmed.byte(i + 1) == 32 {
+            return .None
+        }
+        i += 1
+    }
+    .Some(trimmed)
+}
+
+priv fn lib_skill_parse_single_quoted(raw: str) -> Option<str> {
+    if raw.len() < 2 || raw.byte(0) != 39 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 1
+    let closed = false
+    while i < raw.len() {
+        if raw.byte(i) == 39 {
+            if i + 1 < raw.len() && raw.byte(i + 1) == 39 {
+                out.push_byte(39)
+                i += 2
+            } else {
+                closed = true
+                i += 1
+                break
+            }
+        } else {
+            out.push_byte(raw.byte(i))
+            i += 1
+        }
+    }
+    if !closed {
+        return .None
+    }
+    let rest = lib_trim_str(raw[i..raw.len()])
+    if rest.is_empty() || rest.byte(0) == 35 {
+        .Some(out.into_str_lossy())
+    } else {
+        .None
+    }
+}
+
+priv fn lib_skill_parse_double_quoted(raw: str) -> Option<str> {
+    if raw.len() < 2 || raw.byte(0) != 34 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 1
+    let closed = false
+    while i < raw.len() {
+        let ch = raw.byte(i)
+        if ch == 34 {
+            closed = true
+            i += 1
+            break
+        }
+        if ch != 92 {
+            out.push_byte(ch)
+            i += 1
+            continue
+        }
+        if i + 1 >= raw.len() {
+            return .None
+        }
+        let nx = raw.byte(i + 1)
+        if nx == 110 { out.push_byte(10); i += 2 }
+        else if nx == 116 { out.push_byte(9); i += 2 }
+        else if nx == 114 { out.push_byte(13); i += 2 }
+        else if nx == 92 { out.push_byte(92); i += 2 }
+        else if nx == 34 { out.push_byte(34); i += 2 }
+        else if nx == 47 { out.push_byte(47); i += 2 }
+        else if nx == 32 { out.push_byte(32); i += 2 }
+        else { return .None }
+    }
+    if !closed {
+        return .None
+    }
+    let rest = lib_trim_str(raw[i..raw.len()])
+    if rest.is_empty() || rest.byte(0) == 35 {
+        .Some(out.into_str_lossy())
+    } else {
+        .None
+    }
+}
+
+priv fn lib_skill_valid_block_hdr(s: str) -> bool {
+    let i: u64 = 1
+    if i < s.len() {
+        let c = s.byte(i)
+        if c == 43 || c == 45 {
+            i += 1
+            if i < s.len() && s.byte(i) >= 49 && s.byte(i) <= 57 { i += 1 }
+        } else if c >= 49 && c <= 57 {
+            i += 1
+            if i < s.len() && (s.byte(i) == 43 || s.byte(i) == 45) { i += 1 }
+        }
+    }
+    while i < s.len() && (s.byte(i) == 32 || s.byte(i) == 9) { i += 1 }
+    i == s.len() || s.byte(i) == 35
+}
+
+/// Parses `SKILL.md` YAML-subset frontmatter (multiline, `|`/`>` blocks, quotes, nested skip).
+pub fn lib_skill_parse_frontmatter(src: str) -> LibSkillFrontmatter {
+    let body = if src.len() >= 3 && src.byte(0) == 0xEF && src.byte(1) == 0xBB && src.byte(2) == 0xBF {
+        src[3..src.len()].clone()
+    } else {
+        src.clone()
+    }
+    let lines = lib_split_lines(body)
+    if lines.len() == 0 || lib_trim_str(lines[0]) != "---" {
+        return LibSkillFrontmatter { status: 0, name: .None, description: .None }
+    }
+    let name_opt: Option<str> = .None
+    let desc_opt: Option<str> = .None
+    let at: u64 = 1
+    while at < lines.len() {
+        let line = lines[at]
+        if lib_skill_is_fence_close(line) {
+            return LibSkillFrontmatter {
+                status: 1,
+                name: match name_opt {
+                    .Some(n) => .Some(lib_trim_str(n)),
+                    .None => .None,
+                },
+                description: match desc_opt {
+                    .Some(d) => .Some(lib_trim_str(d)),
+                    .None => .None,
+                },
+            }
+        }
+        let trimmed = lib_trim_str(line)
+        if trimmed.is_empty() || trimmed.byte(0) == 35 {
+            at += 1
+            continue
+        }
+        if lib_is_ws_byte(line.byte(0)) || line.byte(0) == 35 {
+            return LibSkillFrontmatter { status: 2, name: .None, description: .None }
+        }
+        let colon: u64 = 0
+        while colon < line.len() && line.byte(colon) != 58 {
+            colon += 1
+        }
+        if colon >= line.len() || colon == 0 {
+            return LibSkillFrontmatter { status: 2, name: .None, description: .None }
+        }
+        let key = lib_trim_str(line[0..colon])
+        if key.is_empty() {
+            return LibSkillFrontmatter { status: 2, name: .None, description: .None }
+        }
+        let rest_start = colon + 1
+        if rest_start < line.len() {
+            if line.byte(rest_start) != 32 {
+                return LibSkillFrontmatter { status: 2, name: .None, description: .None }
+            }
+        }
+        let val_raw = lib_trim_str(line[rest_start..line.len()])
+        at += 1
+
+        let val_str = ""
+        if val_raw.is_empty() || val_raw.byte(0) == 35 {
+            // Skip nested block lines
+            while at < lines.len() {
+                let nl = lines[at]
+                if !lib_trim_str(nl).is_empty() && nl.byte(0) != 32 && nl.byte(0) != 9 {
+                    break
+                }
+                at += 1
+            }
+        } else {
+            let first = val_raw.byte(0)
+            if first == 124 || first == 62 {
+                if !lib_skill_valid_block_hdr(val_raw) {
+                    return LibSkillFrontmatter { status: 2, name: .None, description: .None }
+                }
+                let blk: Vec<str> = []
+                while at < lines.len() {
+                    let nl = lines[at]
+                    if lib_trim_str(nl).is_empty() {
+                        blk.push("")
+                        at += 1
+                        continue
+                    }
+                    if nl.byte(0) != 32 && nl.byte(0) != 9 {
+                        break
+                    }
+                    if nl.byte(0) == 9 {
+                        return LibSkillFrontmatter { status: 2, name: .None, description: .None }
+                    }
+                    blk.push(nl.clone())
+                    at += 1
+                }
+                let indent: u64 = 0
+                for bl in blk {
+                    if !bl.is_empty() {
+                        while indent < bl.len() && bl.byte(indent) == 32 {
+                            indent += 1
+                        }
+                        break
+                    }
+                }
+                let stripped_blk: Vec<str> = []
+                for bl in blk {
+                    if bl.is_empty() {
+                        stripped_blk.push("")
+                    } else {
+                        let lead: u64 = 0
+                        while lead < bl.len() && bl.byte(lead) == 32 {
+                            lead += 1
+                        }
+                        let cut = if indent < lead { indent } else { lead }
+                        stripped_blk.push(bl[cut..bl.len()].clone())
+                    }
+                }
+                let assembled = std.bytes.Bytes.with_capacity(64)
+                for bi in 0..stripped_blk.len() {
+                    let cur = stripped_blk[bi]
+                    if first == 124 {
+                        if bi > 0 { assembled.push_byte(10) }
+                        assembled.push_str(cur)
+                    } else {
+                        if bi == 0 {
+                            assembled.push_str(cur)
+                        } else if cur.is_empty() {
+                            assembled.push_byte(10)
+                        } else {
+                            let prev = stripped_blk[bi - 1]
+                            if !prev.is_empty() {
+                                let sep_nl = cur.byte(0) == 32 || prev.byte(0) == 32
+                                assembled.push_byte(if sep_nl { 10 } else { 32 })
+                            }
+                            assembled.push_str(cur)
+                        }
+                    }
+                }
+                val_str = assembled.into_str_lossy()
+            } else if first == 39 {
+                match lib_skill_parse_single_quoted(val_raw) {
+                    .Some(v) => val_str = v,
+                    .None => return LibSkillFrontmatter { status: 2, name: .None, description: .None },
+                }
+            } else if first == 34 {
+                match lib_skill_parse_double_quoted(val_raw) {
+                    .Some(v) => val_str = v,
+                    .None => return LibSkillFrontmatter { status: 2, name: .None, description: .None },
+                }
+            } else if first == 123 || first == 91 || first == 42 || first == 38 || first == 33
+                || first == 37 || first == 64 || first == 96
+            {
+                return LibSkillFrontmatter { status: 2, name: .None, description: .None }
+            } else {
+                match lib_skill_parse_plain_val(val_raw) {
+                    .Some(v) => {
+                        let acc = std.bytes.Bytes.with_capacity(v.len() + 32)
+                        acc.push_str(v)
+                        while at < lines.len() {
+                            let nl = lines[at]
+                            if lib_trim_str(nl).is_empty() || (nl.byte(0) != 32 && nl.byte(0) != 9) {
+                                break
+                            }
+                            match lib_skill_parse_plain_val(lib_trim_str(nl)) {
+                                .Some(cont) => {
+                                    acc.push_byte(32)
+                                    acc.push_str(cont)
+                                },
+                                .None => return LibSkillFrontmatter { status: 2, name: .None, description: .None },
+                            }
+                            at += 1
+                        }
+                        val_str = acc.into_str_lossy()
+                    },
+                    .None => return LibSkillFrontmatter { status: 2, name: .None, description: .None },
+                }
+            }
+        }
+        if key == "name" {
+            name_opt = .Some(val_str)
+        } else if key == "description" {
+            desc_opt = .Some(val_str)
+        }
+    }
+    LibSkillFrontmatter { status: 2, name: .None, description: .None }
+}
+
+priv fn lib_skill_is_non_ascii_ln(cp: u32) -> bool {
+    if cp < 128 { return false }
+    if cp == 0xAA || cp == 0xB2 || cp == 0xB3 || cp == 0xB5 || cp == 0xB9 || cp == 0xBA
+        || (cp >= 0xBC && cp <= 0xBE)
+        || (cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xF6) || (cp >= 0xF8 && cp <= 0xFF)
+    {
+        return true
+    }
+    if (cp >= 0x0100 && cp <= 0x02AF) || (cp >= 0x0370 && cp <= 0x052F)
+        || (cp >= 0x0531 && cp <= 0x0587) || (cp >= 0x05D0 && cp <= 0x06FF)
+        || (cp >= 0x0900 && cp <= 0x109F) || (cp >= 0x10A0 && cp <= 0x13FF)
+        || (cp >= 0x1E00 && cp <= 0x1FFF)
+    {
+        return true
+    }
+    if (cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x30A1 && cp <= 0x30FA)
+        || (cp >= 0x3130 && cp <= 0x318F) || (cp >= 0x3400 && cp <= 0x4DBF)
+        || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7AF)
+        || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFF10 && cp <= 0xFF19)
+        || (cp >= 0xFF21 && cp <= 0xFF3A) || (cp >= 0xFF41 && cp <= 0xFF5A)
+        || (cp >= 0x20000 && cp <= 0x2FA1F)
+    {
+        return true
+    }
+    false
+}
+
+/// Replaces every Unicode code point outside `[A-Za-z0-9_-]` with one `-`.
+pub fn lib_skill_folder_name(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at: u64 = 0
+    while at < raw.len() {
+        let dec = std.text.decode_char(raw, at)
+        let cp = dec.c
+        let is_ident = (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+            || (cp >= 48 && cp <= 57) || cp == 95 || cp == 45
+        if is_ident {
+            out.push_byte(cp.to_u8())
+        } else {
+            out.push_byte(45)
+        }
+        at += dec.len
+    }
+    out.into_str_lossy()
+}
+
+/// Resolves canonical skill folder identity with Unicode fallback & invalid name rejection.
+pub fn lib_skill_resolve_identity(
+    fm: LibSkillFrontmatter,
+    fallback_folder: str,
+) -> str fails { ServerError } {
+    let use_asked = false
+    let asked_trimmed = ""
+    if fm.status != 2 {
+        if fm.name is .Some(n) {
+            asked_trimmed = lib_trim_str(n)
+            if !asked_trimmed.is_empty() {
+                let loses_ln = false
+                let keeps_something = false
+                let at: u64 = 0
+                while at < asked_trimmed.len() {
+                    let dec = std.text.decode_char(asked_trimmed, at)
+                    let cp = dec.c
+                    if lib_skill_is_non_ascii_ln(cp) {
+                        loses_ln = true
+                    }
+                    if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+                        || (cp >= 48 && cp <= 57) || cp == 95
+                    {
+                        keeps_something = true
+                    }
+                    at += dec.len
+                }
+                if !loses_ln && keeps_something {
+                    use_asked = true
+                }
+            }
+        }
+    }
+    let resolved = if use_asked {
+        lib_skill_folder_name(asked_trimmed)
+    } else {
+        lib_skill_folder_name(fallback_folder)
+    }
+    if resolved.is_empty() || resolved == "." || resolved == ".." {
+        fail ServerError.InvalidArg { detail: "invalid_skill_name" }
+    }
+    resolved
+}
+
+// --- Realpath Dedup & Multi-Agent / Shared-Dir / Cross-Machine Planning ---
+
+/// Deduplicates native skill entries by canonical `real_path` (keeping same-named skills
+/// with distinct realpaths separate) and recognizes `~/.agents/skills` shared coverage.
+pub fn lib_skill_dedup_native(entries: Vec<LibSkillNativeEntry>) -> Vec<LibSkillNativeGroup> {
+    let groups: Vec<LibSkillNativeGroup> = []
+    for e in entries {
+        let g_idx: i64 = -1
+        for i in 0..groups.len() {
+            if groups[i].real_path == e.real_path {
+                g_idx = i.to_i64()
+                break
+            }
+        }
+        if g_idx < 0 {
+            let rts: Vec<str> = []
+            if !e.is_agents_shared {
+                if e.runtime is .Some(rt) {
+                    rts.push(rt.clone())
+                }
+            }
+            groups.push(LibSkillNativeGroup {
+                real_path: e.real_path.clone(),
+                first_path: e.target_path.clone(),
+                in_shared: e.is_agents_shared,
+                native_runtimes: rts,
+                places: [e.where_key.clone()],
+            })
+        } else {
+            let gi = g_idx.to_u64()
+            if e.is_agents_shared {
+                groups[gi].in_shared = true
+            }
+            if !lib_contains_str(groups[gi].places, e.where_key) {
+                groups[gi].places.push(e.where_key.clone())
+            }
+            if !e.is_agents_shared {
+                if e.runtime is .Some(rt) && !lib_contains_str(groups[gi].native_runtimes, rt) {
+                    groups[gi].native_runtimes.push(rt.clone())
+                }
+            }
+        }
+    }
+    groups
+}
+
+/// Scans disk skill directories across roots and shared dir using `std.sys.Fs.resolve`
+/// to deduplicate symlinks by canonical realpath.
+pub fn lib_skill_scan_native(
+    roots: Vec<LibSkillRuntimeRoot>,
+    shared_dir: Option<str>,
+) -> Vec<LibSkillNativeGroup> needs { std.sys.Fs } {
+    let entries: Vec<LibSkillNativeEntry> = []
+    if shared_dir is .Some(sdir) {
+        match try std.sys.Fs.list(sdir) {
+            .Ok(dir_entries) => {
+                for de in dir_entries {
+                    let target = std.path.join(sdir, de.name)
+                    match try std.sys.Fs.resolve(target) {
+                        .Ok(rp) => {
+                            entries.push(LibSkillNativeEntry {
+                                where_key: "shared:$target",
+                                runtime: .None,
+                                is_agents_shared: true,
+                                target_path: target,
+                                real_path: rp,
+                            })
+                        },
+                        .Err(_) => (),
+                    }
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    for root in roots {
+        match try std.sys.Fs.list(root.dir) {
+            .Ok(dir_entries) => {
+                for de in dir_entries {
+                    let target = std.path.join(root.dir, de.name)
+                    match try std.sys.Fs.resolve(target) {
+                        .Ok(rp) => {
+                            let is_shared = match shared_dir {
+                                .Some(sd) => match try std.sys.Fs.resolve(sd) {
+                                    .Ok(rsd) => rp.starts_with(rsd),
+                                    .Err(_) => false,
+                                },
+                                .None => false,
+                            }
+                            entries.push(LibSkillNativeEntry {
+                                where_key: "user:${root.runtime}:$target",
+                                runtime: .Some(root.runtime.clone()),
+                                is_agents_shared: is_shared,
+                                target_path: target,
+                                real_path: rp,
+                            })
+                        },
+                        .Err(_) => (),
+                    }
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    lib_skill_dedup_native(entries)
+}
+
+/// Plans user and project placements for a catalog skill on the current machine:
+/// - Multiple agents sharing one runtime collapse to a SINGLE placement.
+/// - Runtimes that read shared dir skip placement when `in_shared` is true.
+/// - Cross-machine agents/projects produce ZERO disk placements on this machine.
+pub fn lib_skill_plan_placements(
+    agents: Vec<LibSkillAgentTarget>,
+    roots: Vec<LibSkillRuntimeRoot>,
+    in_shared: bool,
+    projects: Vec<LibSkillProjectTarget>,
+) -> LibSkillPlacementPlan {
+    let user_roots: Vec<LibSkillRuntimeRoot> = []
+    let skipped_shared: Vec<str> = []
+    let skipped_cross: Vec<str> = []
+
+    for a in agents {
+        if a.exists && !a.on_this_machine && !lib_contains_str(skipped_cross, a.target) {
+            skipped_cross.push(a.target.clone())
+        }
+    }
+
+    for r in roots {
+        let wanted_here = for a in agents {
+            if a.exists && a.on_this_machine && a.runtime == r.runtime {
+                break true
+            }
+        } else {
+            false
+        }
+        if !wanted_here {
+            continue
+        }
+        if in_shared && r.reads_shared {
+            if !lib_contains_str(skipped_shared, r.runtime) {
+                skipped_shared.push(r.runtime.clone())
+            }
+            continue
+        }
+        let dup = for ur in user_roots {
+            if ur.runtime == r.runtime {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            user_roots.push(LibSkillRuntimeRoot {
+                runtime: r.runtime.clone(),
+                dir: r.dir.clone(),
+                reads_shared: r.reads_shared,
+            })
+        }
+    }
+
+    let project_dirs: Vec<str> = []
+    for p in projects {
+        if !p.on_this_machine {
+            skipped_cross.push("project:${p.project_id}")
+            continue
+        }
+        for d in p.work_dirs {
+            if !lib_contains_str(project_dirs, d) {
+                project_dirs.push(d.clone())
+            }
+        }
+    }
+
+    LibSkillPlacementPlan {
+        user_roots,
+        project_dirs,
+        skipped_shared_runtimes: skipped_shared,
+        skipped_cross_machine_targets: skipped_cross,
+    }
+}
+
+// --- Project `.git/info/exclude` (NEVER touches `.gitignore`) ---
+
+/// Escapes git exclude pattern metacharacters and trailing whitespace.
+pub fn lib_skill_escape_exclude_pattern(path: str) -> str {
+    let n = path.len()
+    let trail = n
+    while trail > 0 && lib_is_ws_byte(path.byte(trail - 1)) {
+        trail -= 1
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 8)
+    let i: u64 = 0
+    while i < trail {
+        let c = path.byte(i)
+        let esc = (i == 0 && (c == 35 || c == 33))
+            || c == 92 || c == 42 || c == 63 || c == 91 || c == 93
+        if esc {
+            out.push_byte(92)
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    while i < n {
+        out.push_byte(92)
+        out.push_byte(path.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Updates only the `# yuki:skills:begin` .. `# yuki:skills:end` managed block,
+/// preserving all user lines and cleanly restoring when `entries` is empty.
+pub fn lib_skill_update_exclude_text(existing: str, entries: Vec<str>) -> str {
+    let crlf = lib_has_crlf(existing)
+    let eol = if crlf { "\r\n" } else { "\n" }
+    let lines: Vec<str> = if existing.is_empty() { [] } else { lib_split_lines(existing) }
+
+    let begin_idx: i64 = -1
+    let end_idx: i64 = -1
+    for i in 0..lines.len() {
+        if begin_idx < 0 {
+            if lines[i] == "# yuki:skills:begin" {
+                begin_idx = i.to_i64()
+            }
+        } else if lines[i] == "# yuki:skills:end" {
+            end_idx = i.to_i64()
+            break
+        }
+    }
+
+    let block: Vec<str> = []
+    if entries.len() > 0 {
+        block.push("# yuki:skills:begin")
+        for e in entries {
+            block.push(lib_skill_escape_exclude_pattern(e))
+        }
+        block.push("# yuki:skills:end")
+    }
+
+    let result: Vec<str> = []
+    if begin_idx >= 0 && end_idx >= 0 {
+        let bi = begin_idx.to_u64()
+        let ei = end_idx.to_u64()
+        let from = if entries.len() == 0 && bi > 0 && lines[bi - 1].is_empty() {
+            bi - 1
+        } else {
+            bi
+        }
+        for i in 0..from {
+            result.push(lines[i].clone())
+        }
+        for b in block {
+            result.push(b.clone())
+        }
+        let k = ei + 1
+        while k < lines.len() {
+            result.push(lines[k].clone())
+            k += 1
+        }
+    } else if entries.len() > 0 {
+        for l in lines {
+            result.push(l.clone())
+        }
+        if result.len() > 0 && !result[result.len() - 1].is_empty() {
+            result.push("")
+        }
+        for b in block {
+            result.push(b.clone())
+        }
+    } else {
+        for l in lines {
+            result.push(l.clone())
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(existing.len() + 128)
+    for i in 0..result.len() {
+        if i > 0 {
+            out.push_str(eol)
+        }
+        out.push_str(result[i])
+    }
+    let ended = existing.is_empty() || existing.byte(existing.len() - 1) == 10
+    if entries.len() > 0 && ended && (out.len() == 0 || out.byte(out.len() - 1) != 10) {
+        out.push_str(eol)
+    }
+    out.into_str_lossy()
+}
+
+/// Syncs `.git/info/exclude` inside `repo_dir` without ever creating or modifying `.gitignore`.
+pub fn lib_skill_sync_project_exclude(
+    repo_dir: str,
+    entries: Vec<str>,
+) needs { std.sys.Fs } fails { ServerError } {
+    let info_dir = std.path.join(std.path.join(repo_dir, ".git"), "info")
+    let exclude_path = std.path.join(info_dir, "exclude")
+    let existing = match lib_read_optional_text(exclude_path, "lib_skill.read_exclude")? {
+        .Some(t) => t,
+        .None => "",
+    }
+    let updated = lib_skill_update_exclude_text(existing, entries)
+    try {
+        std.sys.Fs.make_dir_all(info_dir)?
+        std.sys.Fs.write(exclude_path, std.bytes.of_str(updated))?
+    } catch {
+        err => fail io_err("lib_skill.write_exclude", err),
+    }
+}
+
+// --- Intermediate Symlink Guard (Postmortem 086) ---
+
+/// Reads a preview file relative to `skill_root`, checking EVERY path component with `lstat`:
+/// every intermediate component MUST be a real `.Dir` (never `.Symlink`) and the leaf MUST be
+/// a real `.File` within `max_bytes` and containing no NUL bytes (Postmortem 086).
+pub fn lib_skill_preview_file(
+    skill_root: str,
+    rel_path: str,
+    max_bytes: u64,
+) -> LibSkillPreviewResult needs { std.sys.Fs } {
+    if rel_path.is_empty() || rel_path.byte(0) == 47 {
+        return .Rejected { reason: "bad_path" }
+    }
+    let segs: Vec<str> = []
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i <= rel_path.len() {
+        if i == rel_path.len() || rel_path.byte(i) == 47 {
+            let seg_len = i - seg_start
+            if seg_len == 0 {
+                return .Rejected { reason: "bad_path" }
+            }
+            let seg = rel_path[seg_start..i].clone()
+            if seg == "." || seg == ".." {
+                return .Rejected { reason: "bad_path" }
+            }
+            segs.push(seg)
+            seg_start = i + 1
+        } else {
+            let b = rel_path.byte(i)
+            if b == 92 || b == 0 {
+                return .Rejected { reason: "bad_path" }
+            }
+        }
+        i += 1
+    }
+
+    let cur = skill_root.clone()
+    for si in 0..segs.len() {
+        cur = std.path.join(cur, segs[si])
+        let is_leaf = si + 1 == segs.len()
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.lstat(cur)?)
+        } catch {
+            err => .Err(err),
+        }
+        match st_res {
+            .Err(_) => return .Rejected { reason: "not_a_file" },
+            .Ok(st) => {
+                if st.kind is .Symlink {
+                    return .Rejected { reason: "symlink_blocked" }
+                }
+                if !is_leaf {
+                    if !(st.kind is .Dir) {
+                        return .Rejected { reason: "not_a_dir" }
+                    }
+                } else {
+                    if !(st.kind is .File) {
+                        return .Rejected { reason: "not_a_file" }
+                    }
+                    if st.len > max_bytes {
+                        return .Rejected { reason: "too_large" }
+                    }
+                }
+            },
+        }
+    }
+
+    let raw_res: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(cur)?)
+    } catch {
+        err => .Err(err),
+    }
+    match raw_res {
+        .Err(_) => .Rejected { reason: "read_failed" },
+        .Ok(bytes) => {
+            for k in 0..bytes.len() {
+                if bytes[k] == 0 {
+                    return .Rejected { reason: "not_text" }
+                }
+            }
+            let text_res: Result<str, ()> = try {
+                .Ok(std.bytes.to_str(bytes)?)
+            } catch {
+                std.Malformed { .. } => .Err(()),
+            }
+            match text_res {
+                .Ok(content) => .Ok { content },
+                .Err(_) => .Rejected { reason: "not_utf8" },
+            }
+        },
+    }
+}
+
+// --- Copy-Marker, Staged Fallback & Ownership-Verified Retract (Postmortem 103) ---
+
+/// Request to upsert a skill row in `lib_skills`.
+pub struct LibSkillUpsertReq {
+    pub machine_id: str
+    pub skill_id: str
+    pub folder_name: str
+    pub description: str
+    pub source_kind: str
+    pub source_path: str
+    pub now_ms: i64
+}
+
+/// Registers a skill row in `lib_skills` for `req.machine_id`.
+pub fn lib_skill_upsert(db: SqliteDb, req: LibSkillUpsertReq) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "INSERT INTO lib_skills (machine_id, skill_id, folder_name, description, source_kind, source_path, edited, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
+         ON CONFLICT(machine_id, skill_id) DO UPDATE SET
+           folder_name = excluded.folder_name,
+           description = excluded.description,
+           source_kind = excluded.source_kind,
+           source_path = excluded.source_path,
+           updated_at = excluded.updated_at;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, req.machine_id)?
+    stmt.bind_text(2, req.skill_id)?
+    stmt.bind_text(3, req.folder_name)?
+    stmt.bind_text(4, req.description)?
+    stmt.bind_text(5, req.source_kind)?
+    stmt.bind_text(6, req.source_path)?
+    stmt.bind_i64(7, req.now_ms)?
+    let _ = stmt.step()?
+}
+
+pub fn lib_skill_count_for_machine(
+    db: SqliteDb,
+    machine_id: str,
+) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT COUNT(*) FROM lib_skills WHERE machine_id = ?1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    if stmt.step()? is .Row { stmt.column_i64(0) } else { 0 }
+}
+
+priv fn lib_skill_copy_dir_recursive(
+    src_dir: str,
+    dst_dir: str,
+) needs { std.sys.Fs } fails { ServerError } {
+    try {
+        std.sys.Fs.make_dir_all(dst_dir)?
+    } catch {
+        err => fail io_err("lib_skill.mkdir_dst", err),
+    }
+    let dir_entries = try {
+        std.sys.Fs.list(src_dir)?
+    } catch {
+        err => fail io_err("lib_skill.list_src", err),
+    }
+    for de in dir_entries {
+        let from = std.path.join(src_dir, de.name)
+        let to = std.path.join(dst_dir, de.name)
+        let st = try {
+            std.sys.Fs.lstat(from)?
+        } catch {
+            err => fail io_err("lib_skill.lstat_src", err),
+        }
+        if st.kind is .Dir {
+            lib_skill_copy_dir_recursive(from, to)?
+        } else if st.kind is .File {
+            let data = try {
+                std.sys.Fs.read(from)?
+            } catch {
+                err => fail io_err("lib_skill.read_src", err),
+            }
+            try {
+                std.sys.Fs.write(to, data)?
+            } catch {
+                err => fail io_err("lib_skill.write_dst", err),
+            }
+        }
+    }
+}
+
+/// Inspects what stands at `target_path`: absent, our symlink to `library_dir`,
+/// our copy bearing `.yuki-skill.json` with matching `skill_id`, or a user conflict.
+pub fn lib_skill_standing_at(
+    skill_id: str,
+    library_dir: str,
+    target_path: str,
+) -> LibSkillStanding needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(target_path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Absent,
+        err => .Err(err),
+    }
+    let st = match st_res {
+        .Ok(s) => s,
+        .Err(err) => return .Error { detail: err.kind.message() },
+    }
+    if st.kind is .Symlink {
+        let link_target = match try std.sys.Fs.read_link(target_path) {
+            .Ok(t) => t,
+            .Err(err) => return .Error { detail: err.kind.message() },
+        }
+        let parent = match try std.path.parent(target_path) {
+            .Ok(p) => p,
+            .Err(_) => "",
+        }
+        let joined = if !link_target.is_empty() && link_target.byte(0) == 47 {
+            link_target
+        } else {
+            std.path.join(parent, link_target)
+        }
+        let left = match try std.sys.Fs.resolve(joined) {
+            .Ok(r) => r,
+            .Err(_) => std.path.normalize(joined),
+        }
+        let right = match try std.sys.Fs.resolve(library_dir) {
+            .Ok(r) => r,
+            .Err(_) => std.path.normalize(library_dir),
+        }
+        return if left == right { .Linked } else { .ConflictLink }
+    }
+    if !(st.kind is .Dir) {
+        return .ConflictFile
+    }
+    let marker_path = std.path.join(target_path, LIB_SKILL_MARKER)
+    let marker_text = try {
+        std.sys.Fs.read_text(marker_path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .ConflictFolder,
+        std.sys.IoError { kind, .. } => return .Error { detail: kind.message() },
+        std.Malformed { .. } => return .ConflictFolder,
+    }
+    let bytes = lib_str_bytes(marker_text)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    match acp_json_opt_str(cur, "id") {
+        .Some(id) => if id == skill_id { .Copied } else { .ConflictFolder },
+        .None => .ConflictFolder,
+    }
+}
+
+/// Placement strategy for `lib_skill_place`.
+@derive(Copy, Eq)
+pub enum LibSkillPlaceStrategy {
+    SymlinkFirst
+    CopyFallback
+}
+
+/// Request to place a skill at `target_path` for `machine_id` (Postmortem 103).
+pub struct LibSkillPlaceReq {
+    pub machine_id: str
+    pub skill_id: str
+    pub placement_key: str
+    pub scope: str
+    pub runtime: Option<str>
+    pub library_dir: str
+    pub target_path: str
+    pub backup_dir: Option<str>
+    pub strategy: LibSkillPlaceStrategy
+    pub rewrite: bool
+    pub now_ms: i64
+}
+
+/// Request to retract a skill placement with ownership verification (Postmortem 103).
+pub struct LibSkillRetractReq {
+    pub machine_id: str
+    pub skill_id: str
+    pub placement_key: str
+    pub library_dir: str
+    pub target_path: str
+    pub backup_dir: str
+    pub now_ms: i64
+}
+
+priv fn lib_skill_record_placement(
+    db: SqliteDb,
+    req: LibSkillPlaceReq,
+    mode: str,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "INSERT INTO lib_skill_placements (machine_id, skill_id, placement_key, scope, runtime, target_dir, mode, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(machine_id, skill_id, placement_key) DO UPDATE SET
+           target_dir = excluded.target_dir,
+           mode = excluded.mode,
+           updated_at = excluded.updated_at;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, req.machine_id)?
+    stmt.bind_text(2, req.skill_id)?
+    stmt.bind_text(3, req.placement_key)?
+    stmt.bind_text(4, req.scope)?
+    match req.runtime {
+        .Some(r) => stmt.bind_text(5, r)?,
+        .None => stmt.bind_null(5)?,
+    }
+    stmt.bind_text(6, req.target_path)?
+    stmt.bind_text(7, mode)?
+    stmt.bind_i64(8, req.now_ms)?
+    let _ = stmt.step()?
+}
+
+priv fn lib_skill_forget_placement(
+    db: SqliteDb,
+    machine_id: str,
+    skill_id: str,
+    placement_key: str,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "DELETE FROM lib_skill_placements WHERE machine_id = ?1 AND skill_id = ?2 AND placement_key = ?3;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    stmt.bind_text(2, skill_id)?
+    stmt.bind_text(3, placement_key)?
+    let _ = stmt.step()?
+}
+
+/// Places a skill at `req.target_path` for `req.machine_id`, enforcing Postmortem 103:
+/// - Verifies source `library_dir` exists first.
+/// - Never overwrites user files, directories, or foreign links.
+/// - Replacing an existing own copy requires `backup_dir` and backs it up first.
+/// - Copy fallback stages inside an isolated sibling temp dir with `.yuki-skill.json`,
+///   rechecks standing right before publish, and cleans ONLY the temp dir on conflict.
+pub fn lib_skill_place(
+    db: SqliteDb,
+    req: LibSkillPlaceReq,
+) -> LibSkillPlaceResult needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    let lib_ok = match try std.sys.Fs.lstat(req.library_dir) {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+    if !lib_ok {
+        return LibSkillPlaceResult {
+            standing: .Error { detail: "library_source_missing" },
+            backed_up_to: .None,
+        }
+    }
+
+    let initial = lib_skill_standing_at(req.skill_id, req.library_dir, req.target_path)
+    let backed_up: Option<str> = .None
+
+    match initial {
+        .Copied => {
+            if !req.rewrite {
+                lib_skill_record_placement(db, req, "copied")?
+                return LibSkillPlaceResult { standing: .Copied, backed_up_to: .None }
+            }
+            let bdir = match req.backup_dir {
+                .Some(b) => if !b.is_empty() { b } else {
+                    return LibSkillPlaceResult {
+                        standing: .Error { detail: "backup_required" },
+                        backed_up_to: .None,
+                    }
+                },
+                .None => return LibSkillPlaceResult {
+                    standing: .Error { detail: "backup_required" },
+                    backed_up_to: .None,
+                },
+            }
+            let bdest = std.path.join(bdir, "${req.skill_id}-backup-${req.now_ms}")
+            let backup_res: Option<ServerError> = try {
+                std.sys.Fs.make_dir_all(bdir)?
+                std.sys.Fs.rename(req.target_path, bdest)?
+                .None
+            } catch {
+                err => .Some(io_err("lib_skill.backup", err)),
+            }
+            if backup_res is .Some(err) {
+                return LibSkillPlaceResult {
+                    standing: .Error { detail: err.format() },
+                    backed_up_to: .None,
+                }
+            }
+            backed_up = .Some(bdest)
+        },
+        .Absent => (),
+        .Linked => {
+            lib_skill_record_placement(db, req, "linked")?
+            return LibSkillPlaceResult { standing: .Linked, backed_up_to: .None }
+        },
+        other => return LibSkillPlaceResult { standing: other, backed_up_to: .None },
+    }
+
+    let parent = match try std.path.parent(req.target_path) {
+        .Ok(p) => p,
+        .Err(_) => fail ServerError.InvalidArg { detail: "target_path lacks parent: ${req.target_path}" },
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        err => fail io_err("lib_skill.mkdir_parent", err),
+    }
+
+    if req.strategy == .SymlinkFirst {
+        let link_res = try {
+            std.sys.Fs.symlink(req.library_dir, req.target_path)?
+            0u8
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => 1u8,
+            std.sys.IoError { .. } => 2u8,
+        }
+        if link_res == 0 {
+            lib_skill_record_placement(db, req, "linked")?
+            return LibSkillPlaceResult { standing: .Linked, backed_up_to: backed_up }
+        }
+        if link_res == 1 {
+            // Concurrent competitor created target_path: recheck standing, NEVER overwrite!
+            return LibSkillPlaceResult {
+                standing: lib_skill_standing_at(req.skill_id, req.library_dir, req.target_path),
+                backed_up_to: backed_up,
+            }
+        }
+    }
+
+    // Staged copy fallback (Postmortem 103): copy + write marker in isolated temp dir,
+    // re-check standing right before publish, clean ONLY staging dir on conflict.
+    let stage_dir = std.path.join(parent, ".yuki-stage-${req.skill_id}-${req.now_ms}")
+    let stage_err: Option<ServerError> = try {
+        std.sys.Fs.remove_tree(stage_dir) ?? ()
+        lib_skill_copy_dir_recursive(req.library_dir, stage_dir)?
+        let marker_json = "{\"id\":${std.json.encode<str>(req.skill_id)}}\n"
+        try {
+            std.sys.Fs.write(std.path.join(stage_dir, LIB_SKILL_MARKER), std.bytes.of_str(marker_json))?
+        } catch {
+            ioe => fail io_err("lib_skill.write_marker", ioe),
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if stage_err is .Some(err) {
+        std.sys.Fs.remove_tree(stage_dir) ?? ()
+        return LibSkillPlaceResult {
+            standing: .Error { detail: err.format() },
+            backed_up_to: backed_up,
+        }
+    }
+
+    let pre_publish = lib_skill_standing_at(req.skill_id, req.library_dir, req.target_path)
+    if !(pre_publish is .Absent) {
+        std.sys.Fs.remove_tree(stage_dir) ?? ()
+        return LibSkillPlaceResult { standing: pre_publish, backed_up_to: backed_up }
+    }
+
+    let pub_err: Option<ServerError> = try {
+        std.sys.Fs.rename(stage_dir, req.target_path)?
+        .None
+    } catch {
+        err => .Some(io_err("lib_skill.publish_stage", err)),
+    }
+    if pub_err is .Some(_) {
+        std.sys.Fs.remove_tree(stage_dir) ?? ()
+        return LibSkillPlaceResult {
+            standing: lib_skill_standing_at(req.skill_id, req.library_dir, req.target_path),
+            backed_up_to: backed_up,
+        }
+    }
+    lib_skill_record_placement(db, req, "copied")?
+    LibSkillPlaceResult { standing: .Copied, backed_up_to: backed_up }
+}
+
+/// Ownership-verified skill retract (Postmortem 103):
+/// - Unlinks ONLY our own symlink pointing to `library_dir`.
+/// - Moves ONLY our own marked copy (`.yuki-skill.json` matching `skill_id`) to `backup_dir`.
+/// - NEVER touches user files, user directories, or swapped symlinks!
+pub fn lib_skill_retract(
+    db: SqliteDb,
+    req: LibSkillRetractReq,
+) -> LibSkillPlaceResult needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    let standing = lib_skill_standing_at(req.skill_id, req.library_dir, req.target_path)
+    match standing {
+        .Linked => {
+            try {
+                std.sys.Fs.remove(req.target_path)?
+            } catch {
+                err => fail io_err("lib_skill.unlink", err),
+            }
+            lib_skill_forget_placement(db, req.machine_id, req.skill_id, req.placement_key)?
+            LibSkillPlaceResult { standing: .Absent, backed_up_to: .None }
+        },
+        .Copied => {
+            let bdest = std.path.join(req.backup_dir, "${req.skill_id}-retract-${req.now_ms}")
+            try {
+                std.sys.Fs.make_dir_all(req.backup_dir)?
+                std.sys.Fs.rename(req.target_path, bdest)?
+            } catch {
+                err => fail io_err("lib_skill.backup_retract", err),
+            }
+            lib_skill_forget_placement(db, req.machine_id, req.skill_id, req.placement_key)?
+            LibSkillPlaceResult { standing: .Absent, backed_up_to: .Some(bdest) }
+        },
+        other => {
+            // Absent, ConflictLink (swapped symlink!), ConflictFile, ConflictFolder -> NEVER touch disk!
+            lib_skill_forget_placement(db, req.machine_id, req.skill_id, req.placement_key)?
+            LibSkillPlaceResult { standing: other, backed_up_to: .None }
+        },
+    }
+}
+
+// ============================================================================
+// Part 4: Unified N6 Machine Library Probe & CLI Entrypoint (`library-probe`)
+// ============================================================================
+
+@derive(Copy)
+pub struct LibProbeReport {
+    pub tables_separated: bool
+    pub machine_isolation_ok: bool
+    pub mcp_discovery_cluster_ok: bool
+    pub mcp_pm075_path_retry_ok: bool
+    pub mcp_effective_tools_ok: bool
+    pub skill_identity_dedup_ok: bool
+    pub skill_placements_exclude_ok: bool
+    pub skill_pm086_symlink_blocked: bool
+    pub skill_pm103_copy_retract_ok: bool
+    pub ext_serve_crash_isolated: bool
+}
+
+/// Runs the complete N6 Machine Library + Isolated Plugin Host proof suite in `work_dir`
+/// (strictly temp-dir isolated, NEVER touches `~/.yuki`).
+pub fn lib_run_probe(work_dir: str) -> LibProbeReport needs {
+    SqliteFfi,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} fails { ServerError } {
+    let db_path = std.path.join(work_dir, "n6-library.sqlite")
+    let db = SqliteDb.open(db_path, 5000)?
+    defer db.close_quiet()
+    lib_init_schema(db)?
+
+    let tables_separated = lib_verify_table_separation(db)?
+    if !tables_separated {
+        fail ServerError.Assertion { detail: "MCP and Skills tables must be strictly separated" }
+    }
+
+    // 1. MCP Discovery (JSONC + truncated TOML), Clustering & Catalog Matching
+    let ma_dir = std.path.join(work_dir, "machine-a")
+    let mb_dir = std.path.join(work_dir, "machine-b")
+    try {
+        std.sys.Fs.make_dir_all(ma_dir)?
+        std.sys.Fs.make_dir_all(mb_dir)?
+    } catch {
+        err => fail io_err("lib_probe.mkdir", err),
+    }
+
+    let jsonc_path = std.path.join(ma_dir, "claude.json")
+    let jsonc_raw = "{\n  // user comment\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n    \"alpha\": { \"command\": \"npx\", \"args\": [\"-y\", \"pkg-a\",], \"env\": {\"A\": \"1\", \"B\": \"2\"} },\n    \"user-only\": { \"command\": \"node\", \"args\": [\"keep.js\"], \"customTag\": \"preserve-me\" },\n  },\n}\n"
+    try {
+        std.sys.Fs.write(jsonc_path, std.bytes.of_str(jsonc_raw))?
+    } catch {
+        err => fail io_err("lib_probe.write_jsonc", err),
+    }
+
+    let trunc_toml_path = std.path.join(ma_dir, "codex-truncated.toml")
+    let trunc_toml_raw = "# keep comment\n[mcp_servers.alpha]\ncommand = \"cmd.exe\"\nargs = [\"/C\", \"npx.cmd\", \"-y\", \"pkg-a\"]\n[mcp_servers.alpha.env]\nB = \"2\"\nA = \"1\"\n[mcp_servers.broken]\ncommand = \"unterminated\n"
+    try {
+        std.sys.Fs.write(trunc_toml_path, std.bytes.of_str(trunc_toml_raw))?
+    } catch {
+        err => fail io_err("lib_probe.write_toml", err),
+    }
+
+    let d_json = lib_mcp_discover_file("claude", jsonc_path, "jsonc")
+    let d_toml = lib_mcp_discover_file("codex", trunc_toml_path, "toml")
+    let all_found: Vec<LibMcpDiscoveredEntry> = []
+    for e in d_json.entries { all_found.push(lib_mcp_clone_entry(e)) }
+    for e in d_toml.entries { all_found.push(lib_mcp_clone_entry(e)) }
+    let clusters = lib_mcp_cluster_found(all_found)
+
+    let alpha_def_a = LibMcpDef {
+        transport: .Stdio,
+        command: .Some("npx"),
+        args: ["-y", "pkg-a"],
+        url: .None,
+        env: [LibMcpKv { key: "A", value: "1" }, LibMcpKv { key: "B", value: "2" }],
+        headers: [],
+    }
+    let srv_a = LibMcpServerRec {
+        machine_id: "machine-a",
+        server_id: "srv-shared",
+        name: "shared-mcp",
+        enabled: true,
+        def: lib_mcp_clone_def(alpha_def_a),
+        targets: ["runtime:claude", "agent-a1"],
+        disabled_tools: ["secret_tool"],
+    }
+    let (cat_matches, unmatched) = lib_mcp_match_catalog([srv_a], clusters)
+    // `shared-mcp` has a different name from `alpha`, yet IDENTICAL full definition -> merges `alpha` places!
+    // `user-only` has different name AND different definition -> stays in `unmatched`!
+    let mcp_discovery_cluster_ok = !d_json.unread
+        && d_toml.unread
+        && d_toml.refuse_overwrite
+        && d_toml.entries.len() == 1
+        && cat_matches.len() == 1
+        && cat_matches[0].native_runtimes.len() == 2
+        && unmatched.len() == 1
+        && unmatched[0].name == "user-only"
+
+    // 2. Per-Machine Isolation + Postmortem 075 (path switch, user-owned preservation, failed retract retry)
+    lib_mcp_upsert_server(
+        db,
+        LibMcpServerRec {
+            machine_id: "machine-a",
+            server_id: "srv-shared",
+            name: "shared-mcp",
+            enabled: true,
+            def: lib_mcp_clone_def(alpha_def_a),
+            targets: ["runtime:claude"],
+            disabled_tools: ["disabled_a"],
+        },
+        1000,
+    )?
+    lib_mcp_set_server_tools(db, "machine-a", "srv-shared", ["read_a", "disabled_a", "write_a"])?
+
+    // Machine B has SAME server name ("shared-mcp") with different command & different tools!
+    let beta_def_b = LibMcpDef {
+        transport: .Http,
+        command: .None,
+        args: [],
+        url: .Some("https://machine-b.local/mcp"),
+        env: [],
+        headers: [LibMcpKv { key: "X-Machine", value: "B" }],
+    }
+    lib_mcp_upsert_server(
+        db,
+        LibMcpServerRec {
+            machine_id: "machine-b",
+            server_id: "srv-shared",
+            name: "shared-mcp",
+            enabled: true,
+            def: lib_mcp_clone_def(beta_def_b),
+            targets: ["runtime:claude"],
+            disabled_tools: [],
+        },
+        1000,
+    )?
+    lib_mcp_set_server_tools(db, "machine-b", "srv-shared", ["only_b"])?
+
+    let ma_cfg_1 = std.path.join(ma_dir, "cfg-v1.json")
+    let ma_cfg_2 = std.path.join(ma_dir, "cfg-v2.json")
+    let mb_cfg_1 = std.path.join(mb_dir, "cfg-b.json")
+    // Seed cfg-v2 with a USER-OWNED server named "shared-mcp" (PM 075!)
+    try {
+        std.sys.Fs.write(
+            ma_cfg_2,
+            std.bytes.of_str("{\"mcpServers\":{\"shared-mcp\":{\"command\":\"user-custom\",\"args\":[]}}}\n"),
+        )?
+    } catch {
+        err => fail io_err("lib_probe.seed_v2", err),
+    }
+
+    let targets_a_v1: Vec<LibMcpRuntimeTarget> = [
+        LibMcpRuntimeTarget { runtime: "claude", file_path: ma_cfg_1, format: "json", writable: true },
+        LibMcpRuntimeTarget { runtime: "codex", file_path: trunc_toml_path, format: "toml", writable: true },
+    ]
+    let targets_b_v1: Vec<LibMcpRuntimeTarget> = [
+        LibMcpRuntimeTarget { runtime: "claude", file_path: mb_cfg_1.clone(), format: "json", writable: true },
+    ]
+    let sync_a1 = lib_mcp_sync_server(db, "machine-a", "srv-shared", targets_a_v1, [], 1010)?
+    let sync_b1 = lib_mcp_sync_server(db, "machine-b", "srv-shared", targets_b_v1, [], 1010)?
+
+    // Switch Machine A config path to cfg-v2 -> sync MUST NOT claim/overwrite user entry,
+    // and remove MUST RETAIN failed retract record so switchback to cfg-v1 succeeds!
+    let targets_a_v2: Vec<LibMcpRuntimeTarget> = [
+        LibMcpRuntimeTarget { runtime: "claude", file_path: ma_cfg_2.clone(), format: "json", writable: true },
+    ]
+    let sync_a_switched = lib_mcp_sync_server(db, "machine-a", "srv-shared", targets_a_v2, [], 1020)?
+    let remove_switched = lib_mcp_remove_server(db, "machine-a", "srv-shared", targets_a_v2)?
+    let v2_after = try {
+        std.sys.Fs.read_text(ma_cfg_2)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ServerError.Io { context: "lib_probe.read_v2", detail: kind.message() },
+        std.Malformed { .. } => fail ServerError.Assertion { detail: "invalid utf-8 in v2" },
+    }
+    let applied_retained = lib_mcp_list_applied(db, "machine-a")?.len() == 1
+
+    // Switch back to cfg-v1 -> retry remove succeeds and cleans up cfg-v1 AND applied row!
+    let remove_retry = lib_mcp_remove_server(db, "machine-a", "srv-shared", targets_a_v1)?
+    let applied_after_retry = lib_mcp_list_applied(db, "machine-a")?.len() == 0
+    // Machine B's applied row and config file MUST remain completely untouched!
+    let mb_still_applied = lib_mcp_list_applied(db, "machine-b")?.len() == 1
+    let mb_disk_after = lib_mcp_discover_file("claude", mb_cfg_1, "json")
+
+    let mcp_pm075_path_retry_ok = sync_a1.written_runtimes.len() == 1
+        && sync_b1.written_runtimes.len() == 1
+        && sync_a_switched.written_runtimes.len() == 0
+        && sync_a_switched.errors.len() == 1
+        && remove_switched.retained_failed_retracts.len() == 1
+        && applied_retained
+        && v2_after.contains("user-custom")
+        && remove_retry.retracted_runtimes.len() == 1
+        && applied_after_retry
+
+    // Re-insert Machine A server to verify per-machine effective tools isolation
+    lib_mcp_upsert_server(
+        db,
+        LibMcpServerRec {
+            machine_id: "machine-a",
+            server_id: "srv-shared",
+            name: "shared-mcp",
+            enabled: true,
+            def: lib_mcp_clone_def(alpha_def_a),
+            targets: ["runtime:claude"],
+            disabled_tools: ["disabled_a"],
+        },
+        1030,
+    )?
+    lib_mcp_set_server_tools(db, "machine-a", "srv-shared", ["read_a", "disabled_a", "write_a"])?
+    let tools_a = lib_mcp_effective_tools(db, "machine-a", "claude", "agent-a1")?
+    let tools_b = lib_mcp_effective_tools(db, "machine-b", "claude", "agent-b1")?
+    let mcp_effective_tools_ok = tools_a.len() == 2
+        && tools_a[0] == "shared-mcp/read_a"
+        && tools_a[1] == "shared-mcp/write_a"
+        && tools_b.len() == 1
+        && tools_b[0] == "shared-mcp/only_b"
+
+    // 3. Skills: SKILL.md frontmatter + Unicode fallback + realpath dedup
+    let fm_cjk = lib_skill_parse_frontmatter("---\nname: CTF•密码学\ndescription: >\n  Line one\n  line two.\n---\n# body\n")
+    let id_cjk = lib_skill_resolve_identity(fm_cjk, "ctf-tools")?
+    let fm_bad = lib_skill_parse_frontmatter("---\nname:\tbad-tab\n---\n")
+
+    let skill_src_a = std.path.join(ma_dir, "lib-skill-a")
+    let skill_src_b = std.path.join(mb_dir, "lib-skill-b")
+    let shared_skills = std.path.join(ma_dir, "shared-skills")
+    let claude_skills = std.path.join(ma_dir, "claude-skills")
+    let codex_skills = std.path.join(ma_dir, "codex-skills")
+    let backups_a = std.path.join(ma_dir, "backups")
+    try {
+        std.sys.Fs.make_dir_all(skill_src_a)?
+        std.sys.Fs.make_dir_all(skill_src_b)?
+        std.sys.Fs.make_dir_all(shared_skills)?
+        std.sys.Fs.make_dir_all(claude_skills)?
+        std.sys.Fs.make_dir_all(codex_skills)?
+        std.sys.Fs.write(std.path.join(skill_src_a, "SKILL.md"), std.bytes.of_str("---\nname: shared-skill\ndescription: A\n---\n"))?
+        std.sys.Fs.write(std.path.join(skill_src_b, "SKILL.md"), std.bytes.of_str("---\nname: shared-skill\ndescription: B\n---\n"))?
+        std.sys.Fs.symlink(skill_src_a, std.path.join(shared_skills, "shared-skill"))?
+        std.sys.Fs.symlink(skill_src_a, std.path.join(claude_skills, "shared-skill"))?
+    } catch {
+        err => fail io_err("lib_probe.setup_skills", err),
+    }
+
+    let scan_roots: Vec<LibSkillRuntimeRoot> = [
+        LibSkillRuntimeRoot { runtime: "claude", dir: claude_skills.clone(), reads_shared: false },
+        LibSkillRuntimeRoot { runtime: "codex", dir: codex_skills.clone(), reads_shared: true },
+    ]
+    let deduped = lib_skill_scan_native(scan_roots, .Some(shared_skills))
+    let skill_identity_dedup_ok = id_cjk == "ctf-tools"
+        && fm_bad.status == 2
+        && deduped.len() == 1
+        && deduped[0].in_shared
+
+    // 4. Multi-agent single placement, shared-dir skip, cross-machine no-disk-write, .git/info/exclude
+    let plan = lib_skill_plan_placements(
+        [
+            LibSkillAgentTarget { target: "ag-1", runtime: "claude", on_this_machine: true, exists: true },
+            LibSkillAgentTarget { target: "ag-2", runtime: "claude", on_this_machine: true, exists: true },
+            LibSkillAgentTarget { target: "ag-3", runtime: "codex", on_this_machine: true, exists: true },
+            LibSkillAgentTarget { target: "ag-remote", runtime: "cursor", on_this_machine: false, exists: true },
+        ],
+        [
+            LibSkillRuntimeRoot { runtime: "claude", dir: claude_skills, reads_shared: false },
+            LibSkillRuntimeRoot { runtime: "codex", dir: codex_skills, reads_shared: true },
+            LibSkillRuntimeRoot { runtime: "cursor", dir: std.path.join(ma_dir, "cursor-skills"), reads_shared: false },
+        ],
+        true,
+        [
+            LibSkillProjectTarget { project_id: "proj-local", on_this_machine: true, work_dirs: [std.path.join(ma_dir, "repo")] },
+            LibSkillProjectTarget { project_id: "proj-remote", on_this_machine: false, work_dirs: [std.path.join(mb_dir, "repo")] },
+        ],
+    )
+    let repo_dir = std.path.join(ma_dir, "repo")
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(repo_dir, ".git"))?
+    } catch {
+        err => fail io_err("lib_probe.mkdir_repo", err),
+    }
+    lib_skill_sync_project_exclude(repo_dir, [".claude/skills/shared-skill", ".agents/skills/shared-skill"])?
+    let gitignore_exists = try {
+        std.sys.Fs.exists(std.path.join(repo_dir, ".gitignore"))?
+    } catch {
+        err => fail io_err("lib_probe.check_gitignore", err),
+    }
+    let gitignore_untouched = !gitignore_exists
+    let exclude_content = try {
+        std.sys.Fs.read_text(std.path.join(std.path.join(repo_dir, ".git"), "info/exclude"))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ServerError.Io { context: "lib_probe.read_exclude", detail: kind.message() },
+        std.Malformed { .. } => fail ServerError.Assertion { detail: "invalid utf-8 in exclude" },
+    }
+    let skill_placements_exclude_ok = plan.user_roots.len() == 1
+        && plan.user_roots[0].runtime == "claude"
+        && plan.skipped_shared_runtimes.len() == 1
+        && plan.skipped_shared_runtimes[0] == "codex"
+        && plan.skipped_cross_machine_targets.len() == 2
+        && plan.project_dirs.len() == 1
+        && gitignore_untouched
+        && exclude_content.contains("# yuki:skills:begin")
+
+    // 5. Postmortem 086: intermediate symlink dir blocked in skill preview
+    let outside_dir = std.path.join(work_dir, "outside-secret")
+    let sub_dir = std.path.join(skill_src_a, "sub")
+    try {
+        std.sys.Fs.make_dir_all(outside_dir)?
+        std.sys.Fs.write(std.path.join(outside_dir, "secret.txt"), std.bytes.of_str("TOP_SECRET"))?
+        std.sys.Fs.make_dir_all(sub_dir)?
+        std.sys.Fs.symlink(outside_dir, std.path.join(sub_dir, "escape"))?
+    } catch {
+        err => fail io_err("lib_probe.setup_pm086", err),
+    }
+    let pm086_res = lib_skill_preview_file(skill_src_a, "sub/escape/secret.txt", 65536)
+    let ok_preview = lib_skill_preview_file(skill_src_a, "SKILL.md", 65536)
+    let skill_pm086_symlink_blocked = match (pm086_res, ok_preview) {
+        (.Rejected { reason }, .Ok { content }) => reason == "symlink_blocked" && content.contains("shared-skill"),
+        _ => false,
+    }
+
+    // 6. Postmortem 103 + Per-Machine Skill Isolation (copy-marker, conflict protection, swapped link retract)
+    lib_skill_upsert(
+        db,
+        LibSkillUpsertReq {
+            machine_id: "machine-a",
+            skill_id: "sk-shared",
+            folder_name: "shared-skill",
+            description: "A",
+            source_kind: "local",
+            source_path: skill_src_a.clone(),
+            now_ms: 2000,
+        },
+    )?
+    lib_skill_upsert(
+        db,
+        LibSkillUpsertReq {
+            machine_id: "machine-b",
+            skill_id: "sk-shared",
+            folder_name: "shared-skill",
+            description: "B",
+            source_kind: "local",
+            source_path: skill_src_b.clone(),
+            now_ms: 2000,
+        },
+    )?
+
+    let copy_target = std.path.join(ma_dir, "placed-copy")
+    let copy_res = lib_skill_place(
+        db,
+        LibSkillPlaceReq {
+            machine_id: "machine-a",
+            skill_id: "sk-shared",
+            placement_key: "user:copy",
+            scope: "user",
+            runtime: .Some("claude"),
+            library_dir: skill_src_a.clone(),
+            target_path: copy_target.clone(),
+            backup_dir: .Some(backups_a.clone()),
+            strategy: .CopyFallback,
+            rewrite: false,
+            now_ms: 2010,
+        },
+    )?
+    // Replacing own copy WITHOUT backup_dir MUST fail cleanly without touching target!
+    let no_backup_res = lib_skill_place(
+        db,
+        LibSkillPlaceReq {
+            machine_id: "machine-a",
+            skill_id: "sk-shared",
+            placement_key: "user:copy",
+            scope: "user",
+            runtime: .Some("claude"),
+            library_dir: skill_src_a.clone(),
+            target_path: copy_target.clone(),
+            backup_dir: .None,
+            strategy: .CopyFallback,
+            rewrite: true,
+            now_ms: 2011,
+        },
+    )?
+    // Retract own copy moves it to backup_dir cleanly!
+    let retract_copy = lib_skill_retract(
+        db,
+        LibSkillRetractReq {
+            machine_id: "machine-a",
+            skill_id: "sk-shared",
+            placement_key: "user:copy",
+            library_dir: skill_src_a.clone(),
+            target_path: copy_target.clone(),
+            backup_dir: backups_a.clone(),
+            now_ms: 2012,
+        },
+    )?
+    // User-owned folder at target MUST be preserved as ConflictFolder and NEVER deleted on retract!
+    let user_folder = std.path.join(ma_dir, "user-folder")
+    try {
+        std.sys.Fs.make_dir_all(user_folder)?
+        std.sys.Fs.write(std.path.join(user_folder, "keep.txt"), std.bytes.of_str("user-owned"))?
+    } catch {
+        err => fail io_err("lib_probe.setup_pm103", err),
+    }
+    let conflict_place = lib_skill_place(
+        db,
+        LibSkillPlaceReq {
+            machine_id: "machine-a",
+            skill_id: "sk-shared",
+            placement_key: "user:conflict",
+            scope: "user",
+            runtime: .Some("claude"),
+            library_dir: skill_src_a.clone(),
+            target_path: user_folder.clone(),
+            backup_dir: .Some(backups_a.clone()),
+            strategy: .CopyFallback,
+            rewrite: false,
+            now_ms: 2020,
+        },
+    )?
+    let conflict_retract = lib_skill_retract(
+        db,
+        LibSkillRetractReq {
+            machine_id: "machine-a",
+            skill_id: "sk-shared",
+            placement_key: "user:conflict",
+            library_dir: skill_src_a.clone(),
+            target_path: user_folder.clone(),
+            backup_dir: backups_a.clone(),
+            now_ms: 2021,
+        },
+    )?
+    let user_file_text = try {
+        std.sys.Fs.read_text(std.path.join(user_folder, "keep.txt"))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ServerError.Io { context: "lib_probe.read_keep", detail: kind.message() },
+        std.Malformed { .. } => fail ServerError.Assertion { detail: "invalid utf-8 in user keep.txt" },
+    }
+    let user_file_intact = user_file_text == "user-owned"
+    let skill_pm103_copy_retract_ok = (copy_res.standing is .Copied)
+        && (no_backup_res.standing is .Error { .. })
+        && (retract_copy.standing is .Absent)
+        && (retract_copy.backed_up_to is .Some(_))
+        && (conflict_place.standing is .ConflictFolder)
+        && (conflict_retract.standing is .ConflictFolder)
+        && user_file_intact
+
+    let machine_isolation_ok = mb_still_applied
+        && mb_disk_after.entries.len() == 1
+        && mb_disk_after.entries[0].name == "shared-mcp"
+        && lib_skill_count_for_machine(db, "machine-a")? == 1
+        && lib_skill_count_for_machine(db, "machine-b")? == 1
+
+    // 7. Isolated Plugin Host self-check (exercises `ext_serve_*` from `yuki_server.main`)
+    let ext_rep = ext_serve_self_check(work_dir)?
+    let ext_serve_crash_isolated = ext_rep.lazy_before_start
+        && ext_rep.echo_ok
+        && ext_rep.throw_fault_isolated
+        && ext_rep.sibling_ok_after_throw
+        && ext_rep.sigkill_fault_isolated
+        && ext_rep.respawn_after_sigkill_ok
+        && ext_rep.uninstall_residual_subs == 0
+        && ext_rep.stale_token_rejected_after_reinstall
+
+    if !tables_separated || !machine_isolation_ok || !mcp_discovery_cluster_ok
+        || !mcp_pm075_path_retry_ok || !mcp_effective_tools_ok
+        || !skill_identity_dedup_ok || !skill_placements_exclude_ok
+        || !skill_pm086_symlink_blocked || !skill_pm103_copy_retract_ok
+        || !ext_serve_crash_isolated
+    {
+        fail ServerError.Assertion { detail: "library-probe invariant failed" }
+    }
+
+    LibProbeReport {
+        tables_separated,
+        machine_isolation_ok,
+        mcp_discovery_cluster_ok,
+        mcp_pm075_path_retry_ok,
+        mcp_effective_tools_ok,
+        skill_identity_dedup_ok,
+        skill_placements_exclude_ok,
+        skill_pm086_symlink_blocked,
+        skill_pm103_copy_retract_ok,
+        ext_serve_crash_isolated,
+    }
+}
+
+/// CLI entrypoint for `yuki-server library-probe [--dir <dir>]` and
+/// `yuki-server library-probe --ext-serve --cmd <bin> [--arg <arg>...] [--dir <dir>]`.
+pub fn lib_run_cli(args: Vec<str>) -> u8 needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let dir_override: Option<str> = .None
+    let ext_serve_mode = false
+    let ext_cmd: Option<str> = .None
+    let ext_args: Vec<str> = []
+    let idx: u64 = 1
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "--dir" && idx + 1 < args.len() {
+            dir_override = .Some(args[idx + 1].clone())
+            idx += 2
+        } else if a == "--ext-serve" {
+            ext_serve_mode = true
+            idx += 1
+        } else if a == "--cmd" && idx + 1 < args.len() {
+            ext_cmd = .Some(args[idx + 1].clone())
+            idx += 2
+        } else if a == "--arg" && idx + 1 < args.len() {
+            ext_args.push(args[idx + 1].clone())
+            idx += 2
+        } else {
+            idx += 1
+        }
+    }
+
+    let tmp = match dir_override {
+        .Some(base) => {
+            try {
+                std.r#test.TempDir.new_in(base, "ys-n6")?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("yuki-server: failed to create temp dir in $base: ${err.kind.message()}")
+                    return 1
+                },
+            }
+        },
+        .None => {
+            try {
+                std.r#test.TempDir.with_prefix("ys-n6")?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("yuki-server: failed to create temp dir: ${err.kind.message()}")
+                    return 1
+                },
+            }
+        },
+    }
+
+    let outcome: u8 = if ext_serve_mode {
+        try {
+            let r = match ext_cmd {
+                .Some(cmd) => ext_serve_probe(tmp.path(), cmd, ext_args)?,
+                .None => ext_serve_self_check(tmp.path())?,
+            }
+            let summary = "lazy=${r.lazy_before_start} echo=${r.echo_ok} throw_iso=${r.throw_fault_isolated} sibling=${r.sibling_ok_after_throw} sigkill_iso=${r.sigkill_fault_isolated} respawn=${r.respawn_after_sigkill_ok} residual=${r.uninstall_residual_subs} stale_rej=${r.stale_token_rejected_after_reinstall} crashes=${r.crash_count}"
+            if !r.lazy_before_start || !r.echo_ok || !r.throw_fault_isolated
+                || !r.sibling_ok_after_throw || !r.sigkill_fault_isolated
+                || !r.respawn_after_sigkill_ok || r.uninstall_residual_subs != 0
+                || !r.stale_token_rejected_after_reinstall
+            {
+                fail ServerError.Assertion { detail: "ext-serve probe invariant failed: $summary" }
+            }
+            write_line("ok ext-serve-probe $summary")
+            0
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("yuki-server: ext-serve probe failed: ${err.format()}")
+                1
+            },
+        }
+    } else {
+        try {
+            let r = lib_run_probe(tmp.path())?
+            write_line(
+                "ok library-probe tables_sep=${r.tables_separated} machine_iso=${r.machine_isolation_ok} mcp_cluster=${r.mcp_discovery_cluster_ok} pm075=${r.mcp_pm075_path_retry_ok} tools=${r.mcp_effective_tools_ok} skill_dedup=${r.skill_identity_dedup_ok} exclude=${r.skill_placements_exclude_ok} pm086=${r.skill_pm086_symlink_blocked} pm103=${r.skill_pm103_copy_retract_ok} ext_serve=${r.ext_serve_crash_isolated}",
+            )
+            0
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("yuki-server: library-probe failed: ${err.format()}")
+                1
+            },
+        }
+    }
+    tmp.close_quiet()
+    outcome
+}
