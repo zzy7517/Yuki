@@ -124,6 +124,7 @@ if (mode === "test") {
       "apps/host/test/cleanup.test.ts",
       "apps/host/test/workspace-edit.test.ts",
       "apps/host/test/ssh-config-lexer.test.ts",
+      "apps/host/test/ssh-connection-policy.test.ts",
       "apps/host/test/ssh-replay-connection.test.ts",
       "apps/remote/test/workspace-ops.test.ts",
       "packages/native/test",

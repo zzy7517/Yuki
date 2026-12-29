@@ -41,9 +41,11 @@ import {
   type SshConfigHostView,
   type SshCredentialPrompt,
   type SshFailure,
+  type SshFailureKind,
   type SshHostView,
   type SshRemoteSession,
 } from "@yuki/client-contracts";
+import { sshStatusFlags } from "@yuki/native";
 import { PathRules } from "@yuki/places";
 import type {
   WorkspaceOp,
@@ -584,19 +586,41 @@ export class SshHosts {
    * which is what a machine that is not this host's is too.
    */
   standing(machineId: string): "online" | "trying" | "down" {
+    return this.availability(machineId).standing;
+  }
+
+  /**
+   * Narrow H -> T machine availability snapshot: exposes only machineId, standing,
+   * connection generation, and failure category (never SSH process, keys, ladder, or tickets).
+   */
+  availability(machineId: string): {
+    readonly machineId: string;
+    readonly standing: "online" | "trying" | "down";
+    readonly generation: number;
+    readonly failureKind: SshFailureKind | null;
+  } {
     const record = this.byMachine(machineId);
     if (record === undefined) {
-      return "down";
+      return {
+        machineId,
+        standing: "down",
+        generation: 0,
+        failureKind: null,
+      };
     }
+    const link = this.#links.get(record);
+    let standing: "online" | "trying" | "down" = "down";
     if (this.#joined(record) !== null) {
-      return "online";
+      standing = "online";
+    } else if (sshStatusFlags(link.status).beingMade) {
+      standing = "trying";
     }
-    const status = this.#links.get(record).status;
-    return status === "connecting" ||
-      status === "reconnecting" ||
-      status === "deploying"
-      ? "trying"
-      : "down";
+    return {
+      machineId,
+      standing,
+      generation: link.generation,
+      failureKind: link.failure?.kind ?? null,
+    };
   }
 
   /** Told before a session is ended from the page, by the machine's id of it; what it returns stops that. */

@@ -5,7 +5,10 @@
  * or OpenSSH I/O.
  */
 import { splitSshArguments } from "@yuki/native";
-import { posix, win32 } from "node:path";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, posix, win32 } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   compareCodePoints,
@@ -128,6 +131,11 @@ describe("OpenSSH config directives, aliases, and Include parsing", () => {
       rawValue: "alice",
     });
     expect(parseConfigDirective("LonelyToken")).toBeNull();
+    expect(parseConfigDirective("HostName foo\nbar")).toBeNull();
+    expect(parseConfigDirective("HostName foo\rbar")).toBeNull();
+    expect(parseConfigDirective("HostName foo\u2028bar")).toBeNull();
+    expect(parseConfigDirective("HostName foo\u2029bar")).toBeNull();
+    expect(parseIncludeDirective("Include conf.d/*\nsecond")).toBeNull();
 
     expect(parseScalarConfigValue('"10.0.0.1" # primary')).toBe("10.0.0.1");
     expect(parseScalarConfigValue("  # only comment")).toBe("");
@@ -423,4 +431,116 @@ describe("pure ssh -G parsing and IdentityFile token expansion", () => {
       ),
     ).toBe("/fallback/home/id_ed25519");
   });
+
+  it("handles large ssh -G overflow (>6144 units), proxy reset to none, absent port token, and Windows quotes", () => {
+    const padding = Array.from(
+      { length: 220 },
+      (_, i) => `sendenv EXTRA_VAR_${String(i)}_${"x".repeat(24)}`,
+    ).join("\n");
+    const stdout = [
+      padding,
+      "identityfile %p/unset-port.pem",
+      "proxycommand ssh bastion",
+      "proxycommand none",
+      "proxyjump jump1",
+      "proxyjump none",
+      "hostname 10.9.8.7",
+      "user ops",
+      "userknownhostsfile   ",
+      "stricthostkeychecking yes",
+      "stricthostkeychecking bogus",
+    ].join("\n");
+    const parsed = parseSshGOutputPure(stdout, WORLD, { pathApi: posix });
+    expect(parsed).toEqual({
+      hostname: "10.9.8.7",
+      user: "ops",
+      port: 22,
+      identityFiles: ["%p/unset-port.pem"],
+      proxyCommand: "",
+      proxyJump: "",
+      knownHostsFiles: [],
+      strictHostKeyChecking: "ask",
+    });
+
+    // Windows Include quoting + Host block edge cases (empty value, wildcard-only block, surrogate pairs).
+    expect(
+      parseSshConfig(
+        [
+          "Host *",
+          "  User wildcard-ignored",
+          'Host "🚀-box" plain',
+          "  HostName =",
+          String.raw`  IdentityFile "C:\Users\alice\my key"`,
+          "Host next",
+          "  Port -1",
+        ].join("\n"),
+        String.raw`C:\Users\alice`,
+        win32,
+      ),
+    ).toEqual([
+      {
+        host: "🚀-box",
+        hostname: "",
+        identityFile: "C:Usersalicemy key",
+      },
+      {
+        host: "plain",
+        hostname: "",
+        identityFile: "C:Usersalicemy key",
+      },
+      {
+        host: "next",
+        port: -1,
+      },
+    ]);
+  });
+
+  const sshBin = "/usr/bin/ssh";
+  it.runIf(existsSync(sshBin))(
+    "parses real isolated OpenSSH `ssh -F <temp> -G <alias>` output without touching ~/.ssh or ~/.yuki",
+    () => {
+      const dir = mkdtempSync(join(tmpdir(), "yuki-ssh-g-real-"));
+      try {
+        const cfgPath = join(dir, "config");
+        const khA = join(dir, "kh_a");
+        const khB = join(dir, "kh_b");
+        const keyPath = join(dir, "id_isolated_demo");
+        writeFileSync(
+          cfgPath,
+          [
+            "Host isolated-devbox",
+            "  HostName 192.0.2.42",
+            "  Port 2229",
+            "  User testuser",
+            `  IdentityFile ${keyPath}`,
+            "  StrictHostKeyChecking accept-new",
+            `  UserKnownHostsFile ${khA} ${khB}`,
+            "",
+          ].join("\n"),
+        );
+        const stdout = execFileSync(
+          sshBin,
+          ["-F", cfgPath, "-G", "isolated-devbox"],
+          {
+            encoding: "utf8",
+            env: { HOME: dir, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+          },
+        );
+        const parsed = parseSshGOutputPure(stdout, {
+          home: dir,
+          username: "testuser",
+          hostname: "localhost",
+          uid: "1000",
+        });
+        expect(parsed.hostname).toBe("192.0.2.42");
+        expect(parsed.port).toBe(2229);
+        expect(parsed.user).toBe("testuser");
+        expect(parsed.strictHostKeyChecking).toBe("accept-new");
+        expect(parsed.knownHostsFiles).toEqual([khA, khB]);
+        expect(parsed.identityFiles).toContain(keyPath);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

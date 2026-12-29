@@ -249,6 +249,132 @@ export function splitSshArguments(
   input: string,
   mode: "open-ssh" | "quoted-include",
 ): string[];
+export function parseSshConfigDirective(
+  line: string,
+): { key: string; rawValue: string } | null;
+export function parseSshIncludeDirective(line: string): string[] | null;
+export interface NativeSshConfigBlock {
+  aliases: string[];
+  hostname?: string;
+  port?: number;
+  user?: string;
+  identityFile?: string;
+  proxyCommand?: string;
+  proxyJump?: string;
+}
+export function parseSshConfigBlocks(content: string): NativeSshConfigBlock[];
+export interface NativeSshGRaw {
+  host: string | undefined;
+  hostname: string | undefined;
+  user: string | undefined;
+  rawPort: string | undefined;
+  port: number;
+  proxyCommand: string;
+  proxyJump: string;
+  rawIdentityFiles: string[];
+  knownHostsFiles: string[] | null;
+  strictHostKeyChecking: "ask" | "accept-new" | "yes" | "no";
+}
+export function parseSshGOutputRaw(stdout: string): NativeSshGRaw;
+
+type NativeSshFailureKind =
+  | "host-key"
+  | "auth"
+  | "refused"
+  | "host-name"
+  | "unreachable"
+  | "timeout"
+  | "other";
+type NativeSshConnectionStatus =
+  | "disconnected"
+  | "connecting"
+  | "deploying"
+  | "connected"
+  | "reconnecting"
+  | "reconnection-failed"
+  | "auth-failed"
+  | "error";
+
+export function sshIsRetryableFailureKind(kind: NativeSshFailureKind): boolean;
+export function sshNextLadderDelayMs(
+  delayIndex: number,
+  ladder: readonly number[],
+): number;
+export type NativeSshAttemptFailureDecision =
+  | {
+      readonly action: "stop";
+      readonly nextStatus: "auth-failed" | "error";
+      readonly attempts: number;
+    }
+  | {
+      readonly action: "exhausted";
+      readonly nextStatus: "reconnection-failed";
+      readonly attempts: number;
+    }
+  | {
+      readonly action: "retry";
+      readonly nextStatus: "reconnecting";
+      readonly attempts: number;
+      readonly nextDelayIndex: number;
+      readonly waitMs: number;
+    };
+export function sshAttemptFailure(input: {
+  readonly attempts: number;
+  readonly delayIndex: number;
+  readonly retryable: boolean;
+  readonly kind: NativeSshFailureKind;
+  readonly ladder: readonly number[];
+}): NativeSshAttemptFailureDecision;
+
+export type NativeSshConnectionDropDecision =
+  | { readonly action: "ignore" }
+  | { readonly action: "torn-down"; readonly nextGeneration: number }
+  | {
+      readonly action: "retry";
+      readonly nextGeneration: number;
+      readonly nextDelayIndex: number;
+      readonly waitMs: number;
+    };
+export function sshConnectionDrop(input: {
+  readonly eventGeneration: number;
+  readonly currentGeneration: number;
+  readonly want: boolean;
+  readonly delayIndex: number;
+  readonly ladder: readonly number[];
+}): NativeSshConnectionDropDecision;
+
+export function sshClockRemainingMs(
+  leftMs: number,
+  sinceMs: number,
+  running: boolean,
+  nowMs: number,
+): number;
+
+export type NativeSshReadyPollDecision =
+  | { readonly action: "stale" }
+  | { readonly action: "ready" }
+  | { readonly action: "declined" }
+  | { readonly action: "master-ended" }
+  | { readonly action: "timeout" }
+  | { readonly action: "sleep"; readonly sleepMs: number };
+export function sshReadyPoll(input: {
+  readonly eventGeneration: number;
+  readonly currentGeneration: number;
+  readonly checkOk: boolean;
+  readonly declined: boolean;
+  readonly masterEnded: boolean;
+  readonly clockLeftMs: number;
+  readonly clockSinceMs: number;
+  readonly clockRunning: boolean;
+  readonly nowMs: number;
+  readonly pollMs: number;
+}): NativeSshReadyPollDecision;
+
+export function sshStatusFlags(status: NativeSshConnectionStatus): {
+  readonly kept: boolean;
+  readonly beingMade: boolean;
+  readonly promotesToDeploying: boolean;
+};
 export function rasterFrame(
   bytes: Buffer,
   mime: string,

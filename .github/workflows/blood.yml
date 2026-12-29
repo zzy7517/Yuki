@@ -34,7 +34,11 @@ on:
       - "apps/host/src/plugins/memory-log/**"
       - "apps/host/test/memory-log-precheck-pure.test.ts"
       - "apps/host/src/ssh/config.ts"
+      - "apps/host/src/ssh/connection.ts"
+      - "apps/host/src/ssh/connection-policy.ts"
+      - "apps/host/src/ssh/hosts.ts"
       - "apps/host/test/ssh-config-lexer.test.ts"
+      - "apps/host/test/ssh-connection-policy.test.ts"
       - "apps/host/src/tasks/cleanup.ts"
       - "apps/host/src/tasks/runner.ts"
       - "apps/host/test/task-lifecycle-pure.test.ts"
@@ -99,6 +103,7 @@ jobs:
           apps/host/test/artifact-layout.test.ts
           apps/host/test/memory-log-precheck-pure.test.ts
           apps/host/test/ssh-config-lexer.test.ts
+          apps/host/test/ssh-connection-policy.test.ts
           apps/host/test/task-lifecycle-pure.test.ts
           apps/host/test/cleanup.test.ts
           apps/host/test/native-usage.test.ts

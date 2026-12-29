@@ -556,4 +556,46 @@ describe("SshHosts decomposed modules, git subcommand detection, and session SQL
     await inFlight;
     expect(runtimes.inventory("claude")).toBeUndefined();
   });
+
+  it("exposes narrow H -> T availability (machineId, standing, generation, failureKind) and resets generation on host target swap", () => {
+    const { db, hosts } = makeTestHost();
+    try {
+      expect(hosts.availability("missing-machine")).toEqual({
+        machineId: "missing-machine",
+        standing: "down",
+        generation: 0,
+        failureKind: null,
+      });
+
+      const { record } = hosts.add({
+        host: "box-a.example",
+        username: "dev",
+        label: "Box A",
+      });
+      expect(hosts.availability(record.machineId)).toEqual({
+        machineId: record.machineId,
+        standing: "down",
+        generation: 0,
+        failureKind: null,
+      });
+
+      // Renaming label alone preserves the machine identity and link; swapping host target forgets old link cleanly.
+      const renamed = hosts.update(record.id, { label: "Box A Renamed" });
+      expect(renamed.machineId).toBe(record.machineId);
+      expect(renamed.updatedAt).toBeGreaterThanOrEqual(record.updatedAt);
+
+      const swapped = hosts.update(record.id, { host: "box-b.example" });
+      expect(swapped.host).toBe("box-b.example");
+      expect(hosts.standing(swapped.machineId)).toBe("down");
+      expect(hosts.availability(swapped.machineId)).toEqual({
+        machineId: swapped.machineId,
+        standing: "down",
+        generation: 0,
+        failureKind: null,
+      });
+    } finally {
+      hosts.dispose();
+      db.close();
+    }
+  });
 });

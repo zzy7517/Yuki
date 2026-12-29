@@ -32,6 +32,15 @@ import {
   scanMcpFrame,
   diffLineIds,
   splitSshArguments,
+  parseSshConfigDirective,
+  parseSshIncludeDirective,
+  parseSshConfigBlocks,
+  parseSshGOutputRaw,
+  sshAttemptFailure,
+  sshConnectionDrop,
+  sshIsRetryableFailureKind,
+  sshReadyPoll,
+  sshStatusFlags,
   taskQueuedDecision,
   taskPendingDecision,
   taskRecoveryDecision,
@@ -46,6 +55,8 @@ declare const WebAssembly: {
     mod: object,
   ) => {
     readonly exports: {
+      readonly blood_alloc?: (size: number, align: number) => number;
+      readonly blood_free?: (ptr: number, size: number) => void;
       readonly yuki_task_away?: (...args: number[]) => number;
       readonly yuki_workspace_verdict?: (...args: number[]) => number;
       readonly yuki_compare_state?: (...args: number[]) => number;
@@ -55,6 +66,13 @@ declare const WebAssembly: {
       readonly yuki_ignored_filter?: (...args: number[]) => number;
       readonly yuki_rank_at_risk?: (...args: number[]) => number;
       readonly yuki_cleanup_counts?: (...args: number[]) => number;
+      readonly yuki_ssh_is_retryable_kind?: (...args: number[]) => number;
+      readonly yuki_ssh_attempt_failure?: (...args: number[]) => number;
+      readonly yuki_ssh_connection_drop?: (...args: number[]) => number;
+      readonly yuki_ssh_ready_poll?: (...args: number[]) => number;
+      readonly yuki_ssh_status_flags?: (...args: number[]) => number;
+      readonly yuki_ssh_parse_directive?: (...args: number[]) => number;
+      readonly yuki_ssh_parse_g?: (...args: number[]) => number;
     };
   };
 };
@@ -440,6 +458,62 @@ it("splits SSH arguments across scratch, >2048 overflow, memory growth, unicode,
   expect(() => {
     Reflect.apply(splitSshArguments, undefined, ["", "unknown"]);
   }).toThrow(RangeError);
+
+  // Exercise SSH config, ssh -G, and connection policy exports across Wasm memory growth.
+  expect(parseSshConfigDirective("HostName = 10.0.0.1")).toEqual({
+    key: "hostname",
+    rawValue: "10.0.0.1",
+  });
+  expect(parseSshConfigDirective("HostName foo\nbar")).toBeNull();
+  expect(
+    parseSshIncludeDirective(String.raw`Include "C:\Users\a\*" extra`),
+  ).toEqual([String.raw`C:\Users\a\*`, "extra"]);
+  expect(
+    parseSshConfigBlocks("Host a b\n  Port 2222\n  HostName 10.0.0.1\n"),
+  ).toEqual([{ aliases: ["a", "b"], port: 2222, hostname: "10.0.0.1" }]);
+  expect(
+    parseSshGOutputRaw(
+      "hostname 10.0.0.1\nport 2200\nstricthostkeychecking yes\n",
+    ),
+  ).toMatchObject({
+    hostname: "10.0.0.1",
+    port: 2200,
+    strictHostKeyChecking: "yes",
+  });
+  expect(
+    sshAttemptFailure({
+      attempts: 0,
+      delayIndex: 0,
+      retryable: true,
+      kind: "auth",
+      ladder: [1000],
+    }),
+  ).toEqual({ action: "stop", nextStatus: "auth-failed", attempts: 1 });
+  expect(
+    sshConnectionDrop({
+      eventGeneration: 1,
+      currentGeneration: 2,
+      want: true,
+      delayIndex: 0,
+      ladder: [1000],
+    }),
+  ).toEqual({ action: "ignore" });
+  expect(
+    sshReadyPoll({
+      eventGeneration: 1,
+      currentGeneration: 1,
+      checkOk: false,
+      declined: false,
+      masterEnded: false,
+      clockLeftMs: 500,
+      clockSinceMs: 1000,
+      clockRunning: true,
+      nowMs: 1100,
+      pollMs: 250,
+    }),
+  ).toEqual({ action: "sleep", sleepMs: 250 });
+  expect(sshStatusFlags("deploying").promotesToDeploying).toBe(true);
+  expect(sshIsRetryableFailureKind("host-key")).toBe(false);
 });
 
 it("evaluates Blood task lifecycle & workspace cleanup verdicts and fails closed on unknown codes", () => {
@@ -792,5 +866,122 @@ it("evaluates Blood task lifecycle & workspace cleanup verdicts and fails closed
   }
   if (typeof rawExports.yuki_cleanup_counts === "function") {
     expect(rawExports.yuki_cleanup_counts(16, 0, 16, 2)).toBe(-1);
+  }
+
+  // Raw Wasm SSH exports fail closed on unknown enums, u32 overflow, NaN/Infinity, and tiny output buffers.
+  expect(typeof rawExports.yuki_ssh_is_retryable_kind).toBe("function");
+  expect(typeof rawExports.yuki_ssh_attempt_failure).toBe("function");
+  expect(typeof rawExports.yuki_ssh_connection_drop).toBe("function");
+  expect(typeof rawExports.yuki_ssh_ready_poll).toBe("function");
+  expect(typeof rawExports.yuki_ssh_status_flags).toBe("function");
+  expect(typeof rawExports.yuki_ssh_parse_directive).toBe("function");
+  expect(typeof rawExports.yuki_ssh_parse_g).toBe("function");
+  if (typeof rawExports.yuki_ssh_is_retryable_kind === "function") {
+    expect(rawExports.yuki_ssh_is_retryable_kind(0)).toBe(0);
+    expect(rawExports.yuki_ssh_is_retryable_kind(1)).toBe(0);
+    expect(rawExports.yuki_ssh_is_retryable_kind(7)).toBe(0);
+    expect(rawExports.yuki_ssh_is_retryable_kind(99)).toBe(0);
+  }
+  if (typeof rawExports.yuki_ssh_attempt_failure === "function") {
+    // Unknown kind -> stop(error)=1; u32::MAX attempts -> exhausted=2 (no wraparound).
+    expect(rawExports.yuki_ssh_attempt_failure(0, 1, 7, 9)).toBe(1);
+    expect(rawExports.yuki_ssh_attempt_failure(4_294_967_295, 1, 2, 9)).toBe(2);
+    expect(rawExports.yuki_ssh_attempt_failure(0, 1, 1, 9)).toBe(0);
+  }
+  if (typeof rawExports.yuki_ssh_connection_drop === "function") {
+    expect(rawExports.yuki_ssh_connection_drop(Number.NaN, Number.NaN, 1)).toBe(
+      0,
+    );
+    expect(
+      rawExports.yuki_ssh_connection_drop(
+        Number.POSITIVE_INFINITY,
+        Number.POSITIVE_INFINITY,
+        1,
+      ),
+    ).toBe(0);
+  }
+  if (typeof rawExports.yuki_ssh_status_flags === "function") {
+    expect(rawExports.yuki_ssh_status_flags(8)).toBe(0);
+    expect(rawExports.yuki_ssh_status_flags(99)).toBe(0);
+  }
+  if (
+    typeof rawExports.blood_alloc === "function" &&
+    typeof rawExports.blood_free === "function"
+  ) {
+    const ptr = rawExports.blood_alloc(64, 16) >>> 0;
+    try {
+      if (typeof rawExports.yuki_ssh_ready_poll === "function") {
+        // Undersized out_sleep (len 0) fails closed with SSH_ERR instead of returning sleep.
+        expect(
+          rawExports.yuki_ssh_ready_poll(
+            1,
+            1,
+            0,
+            0,
+            0,
+            1000,
+            0,
+            1,
+            100,
+            250,
+            ptr,
+            0,
+          ) >>> 0,
+        ).toBe(4_294_967_295);
+        expect(
+          rawExports.yuki_ssh_ready_poll(
+            Number.NaN,
+            Number.NaN,
+            1,
+            0,
+            0,
+            1000,
+            0,
+            0,
+            0,
+            250,
+            ptr,
+            1,
+          ),
+        ).toBe(0);
+        expect(
+          rawExports.yuki_ssh_ready_poll(
+            1,
+            1,
+            0,
+            0,
+            0,
+            Number.NaN,
+            0,
+            1,
+            100,
+            250,
+            ptr,
+            1,
+          ),
+        ).toBe(4);
+      }
+      if (typeof rawExports.yuki_ssh_parse_directive === "function") {
+        expect(
+          rawExports.yuki_ssh_parse_directive(ptr, 0, ptr + 16, 2) >>> 0,
+        ).toBe(4_294_967_295);
+      }
+      if (typeof rawExports.yuki_ssh_parse_g === "function") {
+        expect(
+          rawExports.yuki_ssh_parse_g(
+            ptr,
+            0,
+            ptr + 16,
+            4,
+            ptr + 32,
+            1,
+            ptr + 40,
+            0,
+          ) >>> 0,
+        ).toBe(4_294_967_295);
+      }
+    } finally {
+      rawExports.blood_free(ptr, 64);
+    }
   }
 });

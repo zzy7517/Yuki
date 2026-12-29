@@ -3,9 +3,10 @@
  * when the user asks (`sshHosts.connect`), kept up while they do not say else, made again when
  * it goes, and how that stands told on the host's `connection` (`SshConnection`).
  *
- * Pure recovery rules (bounded ladder, failure/drop decisions, readiness poll priority, and
- * pauseable readiness clock) live in `./connection-policy.ts`. This module owns OpenSSH
- * processes, control sockets, askpass wiring, timers, and SQLite persistence.
+ * Pure recovery, readiness poll, clock-budget, and phase rules live in Blood
+ * (`native/core/ssh.blood`) via `@yuki/native`; timing defaults and the pauseable clock state
+ * holder live in `./connection-policy.ts`. This module owns OpenSSH processes, control sockets,
+ * askpass wiring, timers, and SQLite persistence.
  */
 import type {
   SshConnection,
@@ -15,15 +16,17 @@ import type {
   SshProgram,
   SshRemoteInfo,
 } from "@yuki/client-contracts";
+import {
+  sshAttemptFailure,
+  sshConnectionDrop,
+  sshIsRetryableFailureKind,
+  sshReadyPoll,
+  sshStatusFlags,
+} from "@yuki/native";
 import { rmSync } from "node:fs";
 import { messageOf, type Row, type Store } from "@yuki/host-core/store";
 import type { Channel } from "./askpass";
 import {
-  decideAttemptFailure,
-  decideConnectionDrop,
-  decideReadyPostCheck,
-  isKeptStatus,
-  isRetryableFailureKind,
   isSshConnectionStatus,
   isSshFailureKind,
   PauseableClock,
@@ -62,13 +65,6 @@ import {
   spawnSshStream,
   type SshStream,
 } from "./run";
-
-/** The statuses in which a connection is being made, and a command waits for it. */
-const BEING_MADE: ReadonlySet<SshConnectionStatus> = new Set([
-  "connecting",
-  "deploying",
-  "reconnecting",
-]);
 
 /**
  * The name a kept connection's master gives its socket (`run.ts`, `controlSocket`): tells the
@@ -249,6 +245,11 @@ export class Link {
     return this.#record;
   }
 
+  /** Monotonic connection generation for stale-event fencing and H -> T availability reporting. */
+  get generation(): number {
+    return this.#generation;
+  }
+
   /** A kept connection can be made for this host on this machine: there is somewhere for its socket. */
   get supported(): boolean {
     const dir = this.deps.socketDir();
@@ -366,7 +367,7 @@ export class Link {
    * is not said of the host then, by the caller).
    */
   async run<T>(ways: { over(): Promise<T>; once(): Promise<T> }): Promise<T> {
-    while (BEING_MADE.has(this.status) && this.#want) {
+    while (sshStatusFlags(this.status).beingMade && this.#want) {
       await new Promise<void>((resolve) => {
         this.#waiting.add(resolve);
       });
@@ -466,7 +467,7 @@ export class Link {
   /** What is being done to bring the connection up (`deploying`), told as the stage moves. */
   deploying(stage: SshConnectionStage): void {
     this.stage = stage;
-    if (this.status === "connected" || this.status === "deploying") {
+    if (sshStatusFlags(this.status).promotesToDeploying) {
       this.#set("deploying");
       return;
     }
@@ -501,7 +502,7 @@ export class Link {
   /** The host is stopping: the connection is taken down (`halt`), and what is kept of it says how it stood. */
   resting(): void {
     this.halt();
-    if (isKeptStatus(this.status)) {
+    if (sshStatusFlags(this.status).kept) {
       this.#save();
       return;
     }
@@ -702,15 +703,16 @@ export class Link {
         }
         return undefined;
       });
-      const step = decideReadyPostCheck({
+      const step = sshReadyPoll({
         eventGeneration: generation,
         currentGeneration: this.#generation,
         checkOk: check?.code === 0,
         declined: declined(),
         masterEnded: master.ended(),
-        clockExpired: clock.expired(),
+        ...clock.snapshot(),
+        pollMs: deps.timings.pollMs,
       });
-      switch (step) {
+      switch (step.action) {
         case "stale":
         case "ready":
           return;
@@ -720,12 +722,9 @@ export class Link {
           throw await this.#trouble(await master.done);
         case "timeout":
           throw new SshRefused(TOO_SLOW);
-        case "sleep": {
-          const remaining = clock.remainingMs();
-          const sleepMs = Math.max(1, Math.min(deps.timings.pollMs, remaining));
-          await sleep(sleepMs);
+        case "sleep":
+          await sleep(step.sleepMs);
           break;
-        }
       }
     }
   }
@@ -737,7 +736,7 @@ export class Link {
       await this.#noteKey(run.stderr);
     }
     this.#note(`ssh ended (${failure.kind})${lastLines(run.stderr)}`);
-    return new SshRefused(failure, isRetryableFailureKind(failure.kind));
+    return new SshRefused(failure, sshIsRetryableFailureKind(failure.kind));
   }
 
   /** The commands that forget the old key of the host, for the Details, as OpenSSH names the files that have it. */
@@ -770,7 +769,7 @@ export class Link {
     if (refusal === undefined) {
       deps.warn(`[ssh] bringing up ${this.#record.host}: ${messageOf(error)}`);
     }
-    const decision = decideAttemptFailure({
+    const decision = sshAttemptFailure({
       attempts: this.attempts,
       delayIndex: this.#delay,
       retryable: refusal?.retry ?? false,
@@ -805,7 +804,7 @@ export class Link {
 
   /** The master ended while it was kept: the connection is gone, and is made again. */
   #dropped(generation: number, run: SshRun): void {
-    const decision = decideConnectionDrop({
+    const decision = sshConnectionDrop({
       eventGeneration: generation,
       currentGeneration: this.#generation,
       want: this.#want,
@@ -966,7 +965,7 @@ export class Links {
         record,
         row !== undefined &&
           isSshConnectionStatus(row.status) &&
-          isKeptStatus(row.status)
+          sshStatusFlags(row.status).kept
           ? savedOf(row)
           : undefined,
       );

@@ -2,7 +2,7 @@ import { createArtifactLayout } from "./artifact-layout.mjs";
 import { core } from "./core.gen.mjs";
 import { createMcpAria } from "./mcp-aria.mjs";
 import { createMemoryPrecheck } from "./memory.mjs";
-import { createSshLexer } from "./ssh-lexer.mjs";
+import { createSsh } from "./ssh.mjs";
 import { createTaskRules } from "./tasks.mjs";
 import { createUsageAdapters } from "./usage-counters.mjs";
 import { factory } from "./wasm.mjs";
@@ -580,11 +580,25 @@ export function validMediaHeader(bytes, contentType) {
   });
 }
 
-export const splitSshArguments = createSshLexer({
+export const {
+  splitSshArguments,
+  parseSshConfigDirective,
+  parseSshIncludeDirective,
+  parseSshConfigBlocks,
+  parseSshGOutputRaw,
+  sshIsRetryableFailureKind,
+  sshNextLadderDelayMs,
+  sshAttemptFailure,
+  sshConnectionDrop,
+  sshClockRemainingMs,
+  sshReadyPoll,
+  sshStatusFlags,
+} = createSsh({
   shared,
   allocate,
   withText,
   liveView,
+  scratch,
 });
 
 export function rasterFrame(bytes, mime, crc32) {

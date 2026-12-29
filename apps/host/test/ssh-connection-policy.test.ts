@@ -1,22 +1,22 @@
 /*
- * Pure unit & golden-fixture tests for SSH management connection recovery rules
- * (`ssh/connection-policy.ts`) and their boundary against OpenSSH failure classification
- * (`ssh/failure.ts`) and Devbox direct-to-Relay routing (`native/transport/route.blood`).
+ * Pure unit & golden-fixture tests for Blood SSH management connection recovery,
+ * readiness poll/clock, and status phase rules (`native/core/ssh.blood` via `@yuki/native`),
+ * Host clock holder (`ssh/connection-policy.ts`), OpenSSH failure classification
+ * (`ssh/failure.ts`), and Devbox direct-to-Relay routing (`native/transport/route.blood`).
  *
  * Runs completely headless without OpenSSH, Host, SQLite, filesystem, or wall-clock timers.
  */
+import {
+  sshAttemptFailure,
+  sshConnectionDrop,
+  sshIsRetryableFailureKind,
+  sshNextLadderDelayMs,
+  sshReadyPoll,
+  sshStatusFlags,
+} from "@yuki/native";
 import { transport } from "@yuki/native/transport";
 import { describe, expect, it } from "vitest";
-import {
-  decideAttemptFailure,
-  decideConnectionDrop,
-  decideReadyPostCheck,
-  isKeptStatus,
-  isRetryableFailureKind,
-  LADDER,
-  nextLadderDelayMs,
-  PauseableClock,
-} from "../src/ssh/connection-policy";
+import { LADDER, PauseableClock } from "../src/ssh/connection-policy";
 import {
   classify,
   DECLINED,
@@ -36,14 +36,14 @@ function isDevboxNetworkFallback(exitCode: number, stderr: string): boolean {
   return transport.yuki_route(1, 0, Number(network)) === 1;
 }
 
-describe("SSH recovery ladder, exhaustion, and kept statuses", () => {
+describe("SSH recovery ladder, exhaustion, and status phase flags", () => {
   it("climbs the 9-rung deterministic ladder and gives up on the 9th consecutive failure", () => {
     let attempts = 0;
     let delayIndex = 0;
     const waits: number[] = [];
 
     for (let i = 1; i < LADDER.length; i += 1) {
-      const decision = decideAttemptFailure({
+      const decision = sshAttemptFailure({
         attempts,
         delayIndex,
         retryable: true,
@@ -63,7 +63,7 @@ describe("SSH recovery ladder, exhaustion, and kept statuses", () => {
       1000, 2000, 5000, 5000, 10_000, 10_000, 10_000, 30_000,
     ]);
 
-    const exhausted = decideAttemptFailure({
+    const exhausted = sshAttemptFailure({
       attempts,
       delayIndex,
       retryable: true,
@@ -75,22 +75,85 @@ describe("SSH recovery ladder, exhaustion, and kept statuses", () => {
       nextStatus: "reconnection-failed",
       attempts: 9,
     });
-    expect(nextLadderDelayMs(99, LADDER)).toBe(30_000);
-    expect(nextLadderDelayMs(0, [])).toBe(0);
+    expect(sshNextLadderDelayMs(-5, LADDER)).toBe(1000);
+    expect(sshNextLadderDelayMs(99, LADDER)).toBe(30_000);
+    expect(sshNextLadderDelayMs(0, [])).toBe(0);
+    // Empty ladder exhausts immediately rather than looping at 0ms.
+    expect(
+      sshAttemptFailure({
+        attempts: 0,
+        delayIndex: 0,
+        retryable: true,
+        kind: "timeout",
+        ladder: [],
+      }),
+    ).toEqual({
+      action: "exhausted",
+      nextStatus: "reconnection-failed",
+      attempts: 1,
+    });
+    // Huge attempts past u32::MAX saturate to exhausted, never wrap back to retry.
+    expect(
+      sshAttemptFailure({
+        attempts: 4_294_967_295,
+        delayIndex: 0,
+        retryable: true,
+        kind: "refused",
+        ladder: LADDER,
+      }),
+    ).toEqual({
+      action: "exhausted",
+      nextStatus: "reconnection-failed",
+      attempts: 4_294_967_296,
+    });
   });
 
-  it("identifies terminal statuses preserved across host restarts", () => {
-    expect(isKeptStatus("auth-failed")).toBe(true);
-    expect(isKeptStatus("reconnection-failed")).toBe(true);
-    expect(isKeptStatus("error")).toBe(true);
-    expect(isKeptStatus("connected")).toBe(false);
-    expect(isKeptStatus("reconnecting")).toBe(false);
-    expect(isKeptStatus("disconnected")).toBe(false);
+  it("classifies status phase flags across all connection statuses", () => {
+    expect(sshStatusFlags("auth-failed")).toEqual({
+      kept: true,
+      beingMade: false,
+      promotesToDeploying: false,
+    });
+    expect(sshStatusFlags("reconnection-failed")).toEqual({
+      kept: true,
+      beingMade: false,
+      promotesToDeploying: false,
+    });
+    expect(sshStatusFlags("error")).toEqual({
+      kept: true,
+      beingMade: false,
+      promotesToDeploying: false,
+    });
+    expect(sshStatusFlags("connecting")).toEqual({
+      kept: false,
+      beingMade: true,
+      promotesToDeploying: false,
+    });
+    expect(sshStatusFlags("deploying")).toEqual({
+      kept: false,
+      beingMade: true,
+      promotesToDeploying: true,
+    });
+    expect(sshStatusFlags("connected")).toEqual({
+      kept: false,
+      beingMade: false,
+      promotesToDeploying: true,
+    });
+    expect(sshStatusFlags("reconnecting")).toEqual({
+      kept: false,
+      beingMade: true,
+      promotesToDeploying: false,
+    });
+    expect(sshStatusFlags("disconnected")).toEqual({
+      kept: false,
+      beingMade: false,
+      promotesToDeploying: false,
+    });
   });
 });
 
 describe("silent timeout and askpass-paused readiness clock", () => {
-  it("keeps counting across multiple expired() polls and freezes while paused for askpass", () => {
+  it("keeps counting across multiple expired() polls, freezes while paused for askpass, and clamps sleepMs", () => {
     let now = 10_000;
     const clock = new PauseableClock(1000, () => now);
     clock.start();
@@ -99,10 +162,22 @@ describe("silent timeout and askpass-paused readiness clock", () => {
     expect(clock.expired()).toBe(false);
     expect(clock.remainingMs()).toBe(750);
 
-    // Polling expired() repeatedly MUST NOT stop a running clock.
+    // Polling expired() repeatedly MUST NOT stop a running clock (Postmortem 127).
     now = 10_600;
     expect(clock.expired()).toBe(false);
     expect(clock.remainingMs()).toBe(400);
+
+    expect(
+      sshReadyPoll({
+        eventGeneration: 1,
+        currentGeneration: 1,
+        checkOk: false,
+        declined: false,
+        masterEnded: false,
+        ...clock.snapshot(),
+        pollMs: 250,
+      }),
+    ).toEqual({ action: "sleep", sleepMs: 250 });
 
     // Pause for askpass: arbitrarily long user wait consumes zero readiness budget.
     clock.stop();
@@ -110,26 +185,53 @@ describe("silent timeout and askpass-paused readiness clock", () => {
     expect(clock.expired()).toBe(false);
     expect(clock.remainingMs()).toBe(400);
 
-    // Resume after user answers: expires once the remaining 400ms elapses.
+    // Resume after user answers: sleep clamps to remaining (< pollMs) and expires at 0.
     clock.start();
-    now = 1_000_398;
-    expect(clock.expired()).toBe(false);
-    now = 1_000_399;
-    expect(clock.expired()).toBe(true);
-
+    now = 1_000_350;
     expect(
-      decideReadyPostCheck({
+      sshReadyPoll({
         eventGeneration: 1,
         currentGeneration: 1,
         checkOk: false,
         declined: false,
         masterEnded: false,
-        clockExpired: true,
+        ...clock.snapshot(),
+        pollMs: 250,
       }),
-    ).toBe("timeout");
+    ).toEqual({ action: "sleep", sleepMs: 49 });
+
+    now = 1_000_399;
+    expect(clock.expired()).toBe(true);
+    expect(
+      sshReadyPoll({
+        eventGeneration: 1,
+        currentGeneration: 1,
+        checkOk: false,
+        declined: false,
+        masterEnded: false,
+        ...clock.snapshot(),
+        pollMs: 250,
+      }),
+    ).toEqual({ action: "timeout" });
+
+    // Non-finite clock budget fails closed to timeout so a master never hangs silently.
+    expect(
+      sshReadyPoll({
+        eventGeneration: 1,
+        currentGeneration: 1,
+        checkOk: false,
+        declined: false,
+        masterEnded: false,
+        clockLeftMs: Number.NaN,
+        clockSinceMs: 0,
+        clockRunning: true,
+        nowMs: 100,
+        pollMs: 250,
+      }),
+    ).toEqual({ action: "timeout" });
 
     expect(
-      decideAttemptFailure({
+      sshAttemptFailure({
         attempts: 0,
         delayIndex: 0,
         retryable: true,
@@ -159,10 +261,10 @@ describe("auth rejection and host identity change never retry or fall back to pu
     (stderr) => {
       const failure = classify(stderr);
       expect(failure.kind).toBe("auth");
-      expect(isRetryableFailureKind(failure.kind)).toBe(false);
+      expect(sshIsRetryableFailureKind(failure.kind)).toBe(false);
       // Even if a caller passes retryable: true, auth NEVER retries.
       expect(
-        decideAttemptFailure({
+        sshAttemptFailure({
           attempts: 0,
           delayIndex: 0,
           retryable: true,
@@ -176,7 +278,7 @@ describe("auth rejection and host identity change never retry or fall back to pu
 
   it("stops declined askpass as auth-failed and host identity change as error without relay fallback", () => {
     expect(
-      decideAttemptFailure({
+      sshAttemptFailure({
         attempts: 0,
         delayIndex: 0,
         retryable: false,
@@ -196,9 +298,9 @@ describe("auth rejection and host identity change never retry or fall back to pu
       "/home/alice/.yuki/ssh/known_hosts",
     );
     expect(failure.kind).toBe("host-key");
-    expect(isRetryableFailureKind(failure.kind)).toBe(false);
+    expect(sshIsRetryableFailureKind(failure.kind)).toBe(false);
     expect(
-      decideAttemptFailure({
+      sshAttemptFailure({
         attempts: 0,
         delayIndex: 0,
         retryable: true,
@@ -241,15 +343,15 @@ describe("auth rejection and host identity change never retry or fall back to pu
   });
 });
 
-describe("post-established disconnect and stale-generation fencing", () => {
-  it("ignores stale generations and reconnects wanted links from the current ladder rung", () => {
+describe("post-established disconnect, user cancel, stale-generation fencing, and fail-closed inputs", () => {
+  it("ignores stale and non-finite generations, tears down on user cancel, and reconnects wanted links", () => {
     expect(failureOfDrop("Timeout, server box not responding.\n").kind).toBe(
       "timeout",
     );
 
-    // Stale drop from an earlier generation is ignored.
+    // Stale or non-finite generation drop is ignored.
     expect(
-      decideConnectionDrop({
+      sshConnectionDrop({
         eventGeneration: 1,
         currentGeneration: 2,
         want: true,
@@ -257,10 +359,28 @@ describe("post-established disconnect and stale-generation fencing", () => {
         ladder: LADDER,
       }),
     ).toEqual({ action: "ignore" });
-
-    // Unwanted drop tears down and bumps generation without scheduling retry.
     expect(
-      decideConnectionDrop({
+      sshConnectionDrop({
+        eventGeneration: Number.NaN,
+        currentGeneration: Number.NaN,
+        want: true,
+        delayIndex: 0,
+        ladder: LADDER,
+      }),
+    ).toEqual({ action: "ignore" });
+    expect(
+      sshConnectionDrop({
+        eventGeneration: Number.POSITIVE_INFINITY,
+        currentGeneration: Number.POSITIVE_INFINITY,
+        want: true,
+        delayIndex: 0,
+        ladder: LADDER,
+      }),
+    ).toEqual({ action: "ignore" });
+
+    // Unwanted drop (user cancel/disconnect) tears down and bumps generation without scheduling retry.
+    expect(
+      sshConnectionDrop({
         eventGeneration: 2,
         currentGeneration: 2,
         want: false,
@@ -271,7 +391,7 @@ describe("post-established disconnect and stale-generation fencing", () => {
 
     // Early post-established drop preserves ladder rung (delayIndex=2 -> 5000ms) and bumps generation.
     expect(
-      decideConnectionDrop({
+      sshConnectionDrop({
         eventGeneration: 2,
         currentGeneration: 2,
         want: true,
@@ -287,34 +407,69 @@ describe("post-established disconnect and stale-generation fencing", () => {
 
     // Stale readiness poll takes priority over ready/declined/timeout.
     expect(
-      decideReadyPostCheck({
+      sshReadyPoll({
         eventGeneration: 1,
         currentGeneration: 2,
         checkOk: true,
         declined: true,
         masterEnded: true,
-        clockExpired: true,
+        clockLeftMs: 0,
+        clockSinceMs: 0,
+        clockRunning: false,
+        nowMs: 0,
+        pollMs: 250,
       }),
-    ).toBe("stale");
+    ).toEqual({ action: "stale" });
     expect(
-      decideReadyPostCheck({
+      sshReadyPoll({
         eventGeneration: 2,
         currentGeneration: 2,
         checkOk: true,
         declined: false,
         masterEnded: false,
-        clockExpired: true,
+        clockLeftMs: 0,
+        clockSinceMs: 0,
+        clockRunning: false,
+        nowMs: 0,
+        pollMs: 250,
       }),
-    ).toBe("ready");
+    ).toEqual({ action: "ready" });
     expect(
-      decideReadyPostCheck({
+      sshReadyPoll({
         eventGeneration: 2,
         currentGeneration: 2,
         checkOk: false,
         declined: true,
         masterEnded: true,
-        clockExpired: true,
+        clockLeftMs: 0,
+        clockSinceMs: 0,
+        clockRunning: false,
+        nowMs: 0,
+        pollMs: 250,
       }),
-    ).toBe("declined");
+    ).toEqual({ action: "declined" });
+    expect(
+      sshReadyPoll({
+        eventGeneration: 2,
+        currentGeneration: 2,
+        checkOk: false,
+        declined: false,
+        masterEnded: true,
+        clockLeftMs: 0,
+        clockSinceMs: 0,
+        clockRunning: false,
+        nowMs: 0,
+        pollMs: 250,
+      }),
+    ).toEqual({ action: "master-ended" });
+  });
+
+  it("rejects unknown enum values fail-closed with RangeError", () => {
+    expect(() => {
+      Reflect.apply(sshIsRetryableFailureKind, undefined, ["bogus"]);
+    }).toThrow(RangeError);
+    expect(() => {
+      Reflect.apply(sshStatusFlags, undefined, ["bogus"]);
+    }).toThrow(RangeError);
   });
 });
