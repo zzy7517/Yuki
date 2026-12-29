@@ -129,6 +129,12 @@ pub fn task_derive_status(statuses: [u32]) -> u32 {
     TASK_STATUS_BACKLOG
 }
 
+pub fn task_gate_add_edge(gate: u32, edge: u32) -> u32 {
+    if edge == TASK_EDGE_CANCELLED { return TASK_GATE_BROKEN }
+    if gate == TASK_GATE_RESOLVED && edge == TASK_EDGE_WAITING { return TASK_GATE_WAITING }
+    gate
+}
+
 /// O(E) open-addressed hash-table dependency gate deduplication and evaluation (reused from
 /// `native/core/tasks.blood`, preserving first-seen order and V-51 `require_done` OR-merge).
 /// Input `edges`: 4 u32 per edge `[target_idx, target_status, require_done, inherited]`.
@@ -156,13 +162,7 @@ pub fn task_graph_gate(
         out_edges[1] = if req { 1 } else { 0 }
         out_edges[2] = state
         out_meta[0] = 1
-        out_meta[1] = if state == TASK_EDGE_CANCELLED {
-            TASK_GATE_BROKEN
-        } else if state == TASK_EDGE_WAITING {
-            TASK_GATE_WAITING
-        } else {
-            TASK_GATE_RESOLVED
-        }
+        out_meta[1] = task_gate_add_edge(TASK_GATE_RESOLVED, state)
         return 1
     }
 
@@ -230,14 +230,12 @@ pub fn task_graph_gate(
         }
     }
 
-    let has_cancelled = false
-    let has_waiting = false
+    let gate = TASK_GATE_RESOLVED
     let ucount = uniq_target.len()
     for j in 0..ucount {
         let state = task_edge_state(uniq_status[j], uniq_req[j] != 0)
         if state == TASK_INVALID_U32 { return TASK_INVALID_U32 }
-        if state == TASK_EDGE_CANCELLED { has_cancelled = true }
-        if state == TASK_EDGE_WAITING { has_waiting = true }
+        gate = task_gate_add_edge(gate, state)
         let ob = j * 3
         out_edges[ob] = uniq_orig[j]
         out_edges[ob + 1] = uniq_req[j]
@@ -245,13 +243,7 @@ pub fn task_graph_gate(
     }
 
     out_meta[0] = ucount.to_u32()
-    out_meta[1] = if has_cancelled {
-        TASK_GATE_BROKEN
-    } else if has_waiting {
-        TASK_GATE_WAITING
-    } else {
-        TASK_GATE_RESOLVED
-    }
+    out_meta[1] = gate
     ucount.to_u32()
 }
 

@@ -339,6 +339,45 @@ priv fn subs_task_status_to_u32(status: str) -> u32 {
     TASK_STATUS_TODO
 }
 
+pub struct HostTaskGate {
+    pub waiting_on: Vec<str>
+    pub broken_by: Vec<str>
+    pub count: u64
+    pub code: u32
+}
+
+// The primary key already deduplicates direct edges. Read only this task's
+// dependencies, using the same edge rule for the inspector and the executor.
+pub fn host_task_gate(db: SqliteDb, task_id: str) -> HostTaskGate needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT d.depends_on_id, t.status, d.require_done
+         FROM task_dependency d LEFT JOIN task t ON t.id = d.depends_on_id
+         WHERE d.task_id = ?1 ORDER BY d.depends_on_id;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    let waiting_on: Vec<str> = []
+    let broken_by: Vec<str> = []
+    let code = TASK_GATE_RESOLVED
+    let count = 0u64
+    while stmt.step()? is .Row {
+        let status = subs_task_status_to_u32(stmt.column_text(1)?)
+        let state = task_edge_state(status, stmt.column_i64(2) != 0)
+        code = task_gate_add_edge(code, state)
+        if state == TASK_EDGE_WAITING { waiting_on.push(stmt.column_text(0)?) }
+        if state == TASK_EDGE_CANCELLED { broken_by.push(stmt.column_text(0)?) }
+        count += 1
+    }
+    HostTaskGate { waiting_on, broken_by, count, code }
+}
+
+pub fn host_task_running(db: SqliteDb, task_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT 1 FROM task_run WHERE task_id=?1 AND status IN ('queued','starting','running') LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    stmt.step()? is .Row
+}
+
 priv fn subs_handle_tasks_gate(
     db: SqliteDb,
     doc: std.json.Cursor,
@@ -415,42 +454,11 @@ priv fn subs_handle_tasks_gate(
         }
     }
 
-    let all_deps = match try host_db_list_task_dependencies(db) {
-        .Ok(d) => d,
+    let gate = match try host_task_gate(db, task_id) {
+        .Ok(g) => g,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let subject_dep_ids: Vec<str> = []
-    let gate_edges: Vec<u32> = []
-    for i in 0..all_deps.len() {
-        let d = all_deps[i]
-        if d.task_id != task_id {
-            continue
-        }
-        if idx_by_id.lookup(d.depends_on_id) is .Some(t_idx) {
-            let st_u32 = subs_task_status_to_u32(tasks[t_idx.to_u64()].status)
-            gate_edges.push(t_idx)
-            gate_edges.push(st_u32)
-            gate_edges.push(if d.require_done { 1u32 } else { 0u32 })
-            gate_edges.push(0u32)
-            subject_dep_ids.push(d.depends_on_id.clone())
-        }
-    }
-
-    let edge_count = subject_dep_ids.len()
-    let out_edges: Vec<u32> = Vec.with_capacity(if edge_count > 0 { edge_count * 3 } else { 3 })
-    for _ in 0..(if edge_count > 0 { edge_count * 3 } else { 3 }) {
-        out_edges.push(0u32)
-    }
-    let out_meta: Vec<u32> = [0u32, 0u32]
-    let unique_n = task_graph_gate(
-        gate_edges.slice(0, gate_edges.len()),
-        mut out_edges.slice_mut(0, out_edges.len()),
-        mut out_meta.slice_mut(0, 2),
-    )
-    if unique_n == TASK_INVALID_U32 {
-        return .Err { message: "failed to evaluate task gate", problem_code: .Some("gate_error") }
-    }
-    let gate_code = out_meta[1]
+    let HostTaskGate { waiting_on, broken_by, count, code: gate_code } = move gate
     let gate_label = if gate_code == TASK_GATE_BROKEN {
         "broken"
     } else if gate_code == TASK_GATE_WAITING {
@@ -458,26 +466,13 @@ priv fn subs_handle_tasks_gate(
     } else {
         "resolved"
     }
-    let waiting_on: Vec<str> = []
-    let broken_by: Vec<str> = []
-    for j in 0..unique_n.to_u64() {
-        let orig = out_edges[j * 3].to_u64()
-        let est = out_edges[j * 3 + 2]
-        if orig < subject_dep_ids.len() {
-            if est == TASK_EDGE_WAITING {
-                waiting_on.push(subject_dep_ids[orig].clone())
-            } else if est == TASK_EDGE_CANCELLED {
-                broken_by.push(subject_dep_ids[orig].clone())
-            }
-        }
-    }
 
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
     w.field_str("taskId", task_id)
     w.field_str("gate", gate_label)
     w.field_u64("gateCode", gate_code.to_u64())
-    w.field_u64("dependencyCount", unique_n.to_u64())
+    w.field_u64("dependencyCount", count)
     w.key("waitingOn")
     w.begin_array()
     for i in 0..waiting_on.len() { w.str(waiting_on[i]) }
@@ -491,9 +486,10 @@ priv fn subs_handle_tasks_gate(
 }
 
 priv fn subs_handle_tasks_cleanup_lock(
+    db: SqliteDb,
     mut subs: HostSubsystemsState,
     doc: std.json.Cursor,
-) -> HostApiCallResult {
+) -> HostApiCallResult needs { SqliteFfi } {
     let task_id = acp_json_opt_str(doc, "taskId") ?? ""
     if task_id.is_empty() {
         return .Err { message: "tasks.cleanupLock requires taskId", problem_code: .Some("invalid_args") }
@@ -508,6 +504,11 @@ priv fn subs_handle_tasks_cleanup_lock(
         return .Ok { result_json: w.finish(), events: [] }
     }
     if mode == "acquire" {
+        match try host_task_running(db, task_id) {
+            .Ok(true) => return .Err { message: "task '$task_id' is running", problem_code: .Some("task_busy") },
+            .Ok(false) => (),
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
         match subs.cleanup_lock.try_acquire(task_id) {
             .Some(tok) => {
                 let w = std.json.Writer.with_capacity(128)
@@ -2470,7 +2471,7 @@ pub fn host_subsystems_try_dispatch(
         return .Some(subs_handle_tasks_gate(db, doc, now_ms))
     }
     if target == "tasks" && action == "cleanupLock" {
-        return .Some(subs_handle_tasks_cleanup_lock(mut subs, doc))
+        return .Some(subs_handle_tasks_cleanup_lock(db, mut subs, doc))
     }
     if target == "swarms" && action == "post" {
         return .Some(subs_handle_swarms_post(mut subs, doc, now_ms))

@@ -677,6 +677,27 @@ describe.skipIf(process.platform === "win32")(
         ok: true,
         result: { gate: "waiting", waitingOn: ["task-base"] },
       });
+      expect(
+        await client.call("tasks", "run", { taskId: "task-dep" }),
+      ).toMatchObject({
+        ok: false,
+        problem: { code: "dependency_waiting" },
+      });
+      const depLock = await client.callOk("tasks", "cleanupLock", {
+        taskId: "task-dep",
+        mode: "acquire",
+      });
+      expect(
+        await client.call("tasks", "run", { taskId: "task-dep" }),
+      ).toMatchObject({
+        ok: false,
+        problem: { code: "cleanup_locked" },
+      });
+      await client.callOk("tasks", "cleanupLock", {
+        taskId: "task-dep",
+        mode: "release",
+        token: numberField(recordField(depLock, "result"), "token"),
+      });
       // Cycle must be rejected!
       const gateCycle = await client.call("tasks", "gate", {
         taskId: "task-base",
@@ -705,6 +726,12 @@ describe.skipIf(process.platform === "win32")(
       });
       expect(lockAcq.ok).toBe(true);
       const lockToken = numberField(recordField(lockAcq, "result"), "token");
+      expect(
+        await client.call("tasks", "run", { taskId: "task-base" }),
+      ).toMatchObject({
+        ok: false,
+        problem: { code: "cleanup_locked" },
+      });
       const lockDup = await client.call("tasks", "cleanupLock", {
         taskId: "task-base",
         mode: "acquire",

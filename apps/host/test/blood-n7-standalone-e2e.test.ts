@@ -1073,6 +1073,24 @@ describe.skipIf(process.platform === "win32")(
         problem: { code: "session_busy" },
       });
 
+      const taskId = "task-standalone-1";
+      expect(
+        await client.call("tasks", "run", {
+          taskId,
+          sessionId: "other",
+          cwd: workDir,
+        }),
+      ).toMatchObject({
+        ok: false,
+        problem: { code: "task_busy" },
+      });
+      expect(
+        await client.call("tasks", "cleanupLock", { taskId, mode: "acquire" }),
+      ).toMatchObject({
+        ok: false,
+        problem: { code: "task_busy" },
+      });
+
       const taskDoneEv = await client.waitForFrame(
         (f) =>
           f.type === "event" &&

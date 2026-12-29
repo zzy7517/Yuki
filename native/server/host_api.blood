@@ -1873,6 +1873,17 @@ pub fn host_api_dispatch_call(
         let .Some(task_row) = task_opt else {
             return .Err { message: "task '$tid' not found", problem_code: .Some("not_found") }
         }
+        if rt.subs.cleanup_lock.is_taking(tid) {
+            return .Err { message: "task '$tid' is being cleaned up", problem_code: .Some("cleanup_locked") }
+        }
+        let gate = match try host_task_gate(db, tid) {
+            .Ok(g) => g,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if gate.code != TASK_GATE_RESOLVED {
+            let reason = if gate.code == TASK_GATE_BROKEN { "dependency_cancelled" } else { "dependency_waiting" }
+            return .Err { message: "task '$tid' has unresolved dependencies", problem_code: .Some(reason) }
+        }
         let agent_id: Option<str> = match task_row.assignee_agent {
             .Some(owner) => {
                 if acp_json_opt_str(doc, "agentId") is .Some(id) && id != owner {
@@ -1895,6 +1906,11 @@ pub fn host_api_dispatch_call(
         }
         if rt_session_is_busy(rt, sid) {
             return .Err { message: "a turn is already active on session '$sid'", problem_code: .Some("session_busy") }
+        }
+        match try host_task_running(db, tid) {
+            .Ok(true) => return .Err { message: "task '$tid' is running", problem_code: .Some("task_busy") },
+            .Ok(false) => {},
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
         }
         let session_row = match api_prepare_session(
             db, mut rt,

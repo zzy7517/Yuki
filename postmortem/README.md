@@ -234,3 +234,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 183  | 2026-12-30 | [两个进程可同时写入同一个机器资源库](183-library-writer-lifecycle.md)                                                                  | Wave 5 复审       |
 | 184  | 2026-12-30 | [定时任务超时后会话尚未释放就允许再次运行](184-schedule-timeout-release.md)                                                            | Wave 5 复审       |
 | 185  | 2026-12-30 | [SSH 并发部署失败后覆盖已生效的新版本](185-ssh-deployment-ownership.md)                                                                | Wave 6 验收       |
+| 186  | 2026-12-30 | [独立主机在依赖未完成或清理时启动任务](186-standalone-task-start.md)                                                                   | Wave 6 验收       |
