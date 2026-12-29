@@ -3170,3 +3170,533 @@ pub fn host_db_fail_task_run(
         }
     }?
 }
+
+// ============================================================================
+// Wave 6 N7 Full-Surface SQLite Helpers (Settings, Task Dependencies, Schedules)
+// ============================================================================
+
+/// Persisted key/value entry from the `setting` table (migration 0001).
+pub struct HostSettingRow {
+    pub key: str
+    pub value: str
+    pub updated_at: i64
+}
+
+/// Persisted task dependency edge from `task_dependency` (migration 0002).
+pub struct HostTaskDepRow {
+    pub task_id: str
+    pub depends_on_id: str
+    pub require_done: bool
+}
+
+/// Persisted schedule row from `schedule` (migrations 0054 / 0071).
+pub struct HostScheduleRow {
+    pub id: str
+    pub name: str
+    pub prompt: str
+    pub project_id: str
+    pub directory_id: str
+    pub machine_id: str
+    pub agent_id: Option<str>
+    pub runtime_id: Option<str>
+    pub model: Option<str>
+    pub cron: str
+    pub timezone: str
+    pub max_runs: Option<i64>
+    pub status: str
+    pub next_run_at: Option<i64>
+    pub last_run_at: Option<i64>
+    pub paused_at: Option<i64>
+    pub last_error: Option<str>
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Persisted schedule execution row from `schedule_run` (migration 0054).
+pub struct HostScheduleRunRow {
+    pub id: str
+    pub schedule_id: str
+    pub trigger: str
+    pub scheduled_for: i64
+    pub started_at: i64
+    pub finished_at: Option<i64>
+    pub status: str
+    pub conversation_id: Option<str>
+    pub agent_id: Option<str>
+    pub runtime_id: Option<str>
+    pub cwd: Option<str>
+    pub output: Option<str>
+    pub error: Option<str>
+}
+
+/// Named parameters for inserting a real `schedule` row.
+pub struct HostCreateScheduleInput {
+    pub id: str
+    pub name: str
+    pub prompt: str
+    pub project_id: str
+    pub directory_id: str
+    pub machine_id: str
+    pub agent_id: Option<str>
+    pub runtime_id: Option<str>
+    pub model: Option<str>
+    pub cron: str
+    pub timezone: str
+    pub max_runs: Option<i64>
+    pub next_run_at: Option<i64>
+    pub at: i64
+}
+
+/// Named parameters for inserting a real `schedule_run` row.
+pub struct HostCreateScheduleRunInput {
+    pub run_id: str
+    pub schedule_id: str
+    pub trigger: str
+    pub scheduled_for: i64
+    pub agent_id: Option<str>
+    pub runtime_id: Option<str>
+    pub cwd: Option<str>
+    pub at: i64
+}
+
+/// Reads a single key from the `setting` table.
+pub fn host_db_get_setting(
+    db: SqliteDb,
+    key: str,
+) -> Option<HostSettingRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT key, value, updated_at FROM setting WHERE key = ?1 LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, key)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(HostSettingRow {
+            key: stmt.column_text(0)?,
+            value: stmt.column_text(1)?,
+            updated_at: stmt.column_i64(2),
+        }),
+    }
+}
+
+/// Lists all rows from the `setting` table ordered by key.
+pub fn host_db_list_settings(db: SqliteDb) -> Vec<HostSettingRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT key, value, updated_at FROM setting ORDER BY key ASC;")?
+    defer stmt.finalize_quiet()
+    let out: Vec<HostSettingRow> = []
+    while stmt.step()? is .Row {
+        out.push(HostSettingRow {
+            key: stmt.column_text(0)?,
+            value: stmt.column_text(1)?,
+            updated_at: stmt.column_i64(2),
+        })
+    }
+    out
+}
+
+/// Upserts a `(key, value, updated_at)` row in the `setting` table.
+pub fn host_db_set_setting(
+    db: SqliteDb,
+    key: str,
+    value: str,
+    at: i64,
+) -> HostSettingRow needs { SqliteFfi } fails { ServerError } {
+    if key.is_empty() {
+        fail ServerError.InvalidArg { detail: "setting key must be non-empty" }
+    }
+    let stmt = db.prepare(
+        "INSERT INTO setting (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, key)?
+    stmt.bind_text(2, value)?
+    stmt.bind_i64(3, at)?
+    let _ = stmt.step()?
+    HostSettingRow { key: key.clone(), value: value.clone(), updated_at: at }
+}
+
+/// Inserts or updates a `task_dependency` edge in `yuki.sqlite`.
+pub fn host_db_add_task_dependency(
+    db: SqliteDb,
+    task_id: str,
+    depends_on_id: str,
+    require_done: bool,
+    at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if task_id.is_empty() || depends_on_id.is_empty() {
+        fail ServerError.InvalidArg { detail: "taskId and dependsOnId must be non-empty" }
+    }
+    if task_id == depends_on_id {
+        fail ServerError.InvalidArg { detail: "task cannot depend on itself" }
+    }
+    let stmt = db.prepare(
+        "INSERT INTO task_dependency (task_id, depends_on_id, require_done, created_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(task_id, depends_on_id) DO UPDATE SET require_done = excluded.require_done;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    stmt.bind_text(2, depends_on_id)?
+    stmt.bind_i64(3, if require_done { 1 } else { 0 })?
+    stmt.bind_i64(4, at)?
+    let _ = stmt.step()?
+}
+
+/// Lists all rows from `task_dependency`.
+pub fn host_db_list_task_dependencies(db: SqliteDb) -> Vec<HostTaskDepRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT task_id, depends_on_id, require_done FROM task_dependency ORDER BY task_id ASC, depends_on_id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    let out: Vec<HostTaskDepRow> = []
+    while stmt.step()? is .Row {
+        out.push(HostTaskDepRow {
+            task_id: stmt.column_text(0)?,
+            depends_on_id: stmt.column_text(1)?,
+            require_done: stmt.column_i64(2) != 0,
+        })
+    }
+    out
+}
+
+priv fn host_db_read_schedule_row(stmt: SqliteStmt) -> HostScheduleRow needs { SqliteFfi } fails { ServerError } {
+    HostScheduleRow {
+        id: stmt.column_text(0)?,
+        name: stmt.column_text(1)?,
+        prompt: stmt.column_text(2)?,
+        project_id: stmt.column_text(3)?,
+        directory_id: stmt.column_text(4)?,
+        machine_id: stmt.column_text(5)?,
+        agent_id: stmt.column_text_opt(6)?,
+        runtime_id: stmt.column_text_opt(7)?,
+        model: stmt.column_text_opt(8)?,
+        cron: stmt.column_text(9)?,
+        timezone: stmt.column_text(10)?,
+        max_runs: stmt.column_i64_opt(11)?,
+        status: stmt.column_text(12)?,
+        next_run_at: stmt.column_i64_opt(13)?,
+        last_run_at: stmt.column_i64_opt(14)?,
+        paused_at: stmt.column_i64_opt(15)?,
+        last_error: stmt.column_text_opt(16)?,
+        created_at: stmt.column_i64(17),
+        updated_at: stmt.column_i64(18),
+    }
+}
+
+priv fn host_db_read_schedule_run_row(stmt: SqliteStmt) -> HostScheduleRunRow needs { SqliteFfi } fails { ServerError } {
+    HostScheduleRunRow {
+        id: stmt.column_text(0)?,
+        schedule_id: stmt.column_text(1)?,
+        trigger: stmt.column_text(2)?,
+        scheduled_for: stmt.column_i64(3),
+        started_at: stmt.column_i64(4),
+        finished_at: stmt.column_i64_opt(5)?,
+        status: stmt.column_text(6)?,
+        conversation_id: stmt.column_text_opt(7)?,
+        agent_id: stmt.column_text_opt(8)?,
+        runtime_id: stmt.column_text_opt(9)?,
+        cwd: stmt.column_text_opt(10)?,
+        output: stmt.column_text_opt(11)?,
+        error: stmt.column_text_opt(12)?,
+    }
+}
+
+/// Inserts a new `schedule` row into `yuki.sqlite`.
+pub fn host_db_create_schedule(
+    db: SqliteDb,
+    inp: HostCreateScheduleInput,
+) -> HostScheduleRow needs { SqliteFfi } fails { ServerError } {
+    if inp.id.is_empty() || inp.name.is_empty() || inp.prompt.is_empty() || inp.cron.is_empty() {
+        fail ServerError.InvalidArg { detail: "schedule id, name, prompt, and cron must be non-empty" }
+    }
+    let stmt = db.prepare(
+        "INSERT INTO schedule (
+           id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id, model,
+           cron, timezone, max_runs, status, next_run_at, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'active', ?13, ?14, ?15);",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, inp.id)?
+    stmt.bind_text(2, inp.name)?
+    stmt.bind_text(3, inp.prompt)?
+    stmt.bind_text(4, inp.project_id)?
+    stmt.bind_text(5, inp.directory_id)?
+    stmt.bind_text(6, inp.machine_id)?
+    match inp.agent_id {
+        .Some(v) if !v.is_empty() => stmt.bind_text(7, v)?,
+        _ => stmt.bind_null(7)?,
+    }
+    match inp.runtime_id {
+        .Some(v) if !v.is_empty() => stmt.bind_text(8, v)?,
+        _ => stmt.bind_null(8)?,
+    }
+    match inp.model {
+        .Some(v) if !v.is_empty() => stmt.bind_text(9, v)?,
+        _ => stmt.bind_null(9)?,
+    }
+    stmt.bind_text(10, inp.cron)?
+    stmt.bind_text(11, inp.timezone)?
+    match inp.max_runs {
+        .Some(m) => stmt.bind_i64(12, m)?,
+        .None => stmt.bind_null(12)?,
+    }
+    match inp.next_run_at {
+        .Some(t) => stmt.bind_i64(13, t)?,
+        .None => stmt.bind_null(13)?,
+    }
+    stmt.bind_i64(14, inp.at)?
+    stmt.bind_i64(15, inp.at)?
+    let _ = stmt.step()?
+    match host_db_get_schedule(db, inp.id)? {
+        .Some(row) => row,
+        .None => fail ServerError.Assertion { detail: "schedule '${inp.id}' missing after insert" },
+    }
+}
+
+/// Reads a single `schedule` row by `id`.
+pub fn host_db_get_schedule(
+    db: SqliteDb,
+    schedule_id: str,
+) -> Option<HostScheduleRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id, model,
+                cron, timezone, max_runs, status, next_run_at, last_run_at, paused_at, last_error,
+                created_at, updated_at
+         FROM schedule WHERE id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, schedule_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(host_db_read_schedule_row(stmt)?),
+    }
+}
+
+/// Lists all `schedule` rows ordered by creation time.
+pub fn host_db_list_schedules(db: SqliteDb) -> Vec<HostScheduleRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id, model,
+                cron, timezone, max_runs, status, next_run_at, last_run_at, paused_at, last_error,
+                created_at, updated_at
+         FROM schedule ORDER BY created_at ASC, id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    let out: Vec<HostScheduleRow> = []
+    while stmt.step()? is .Row {
+        out.push(host_db_read_schedule_row(stmt)?)
+    }
+    out
+}
+
+/// Marks a `schedule` row as `'paused'` with `paused_at = at`.
+pub fn host_db_pause_schedule(
+    db: SqliteDb,
+    schedule_id: str,
+    at: i64,
+) -> Option<HostScheduleRow> needs { SqliteFfi } fails { ServerError } {
+    let upd = db.prepare(
+        "UPDATE schedule SET status = 'paused', paused_at = ?1, updated_at = ?2 WHERE id = ?3;",
+    )?
+    defer upd.finalize_quiet()
+    upd.bind_i64(1, at)?
+    upd.bind_i64(2, at)?
+    upd.bind_text(3, schedule_id)?
+    let _ = upd.step()?
+    host_db_get_schedule(db, schedule_id)?
+}
+
+/// Deletes a `schedule` row (cascades `schedule_run`). Returns `true` if a row existed.
+pub fn host_db_delete_schedule(
+    db: SqliteDb,
+    schedule_id: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let existed = host_db_get_schedule(db, schedule_id)?.is_some()
+    if !existed {
+        return false
+    }
+    let del = db.prepare("DELETE FROM schedule WHERE id = ?1;")?
+    defer del.finalize_quiet()
+    del.bind_text(1, schedule_id)?
+    let _ = del.step()?
+    true
+}
+
+/// Reads a single `schedule_run` row by `run_id`.
+pub fn host_db_get_schedule_run(
+    db: SqliteDb,
+    run_id: str,
+) -> Option<HostScheduleRunRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, schedule_id, trigger, scheduled_for, started_at, finished_at, status,
+                conversation_id, agent_id, runtime_id, cwd, output, error
+         FROM schedule_run WHERE id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, run_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(host_db_read_schedule_run_row(stmt)?),
+    }
+}
+
+/// Finds an existing `schedule_run` for `(schedule_id, scheduled_for)` (idempotency check).
+pub fn host_db_find_schedule_run_by_slot(
+    db: SqliteDb,
+    schedule_id: str,
+    scheduled_for: i64,
+) -> Option<HostScheduleRunRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, schedule_id, trigger, scheduled_for, started_at, finished_at, status,
+                conversation_id, agent_id, runtime_id, cwd, output, error
+         FROM schedule_run WHERE schedule_id = ?1 AND scheduled_for = ?2 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, schedule_id)?
+    stmt.bind_i64(2, scheduled_for)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(host_db_read_schedule_run_row(stmt)?),
+    }
+}
+
+/// Returns `true` if `schedule_id` currently has an in-flight `'running'` row in `schedule_run`.
+pub fn host_db_has_running_schedule_run(
+    db: SqliteDb,
+    schedule_id: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT COUNT(*) FROM schedule_run WHERE schedule_id = ?1 AND status = 'running';",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, schedule_id)?
+    if stmt.step()? is .Row { stmt.column_i64(0) > 0 } else { false }
+}
+
+/// Counts completed `schedule_run` rows for `schedule_id`.
+pub fn host_db_count_completed_schedule_runs(
+    db: SqliteDb,
+    schedule_id: str,
+) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT COUNT(*) FROM schedule_run WHERE schedule_id = ?1 AND status = 'completed';",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, schedule_id)?
+    if stmt.step()? is .Row { stmt.column_i64(0) } else { 0 }
+}
+
+/// Lists all `schedule_run` rows for `schedule_id` newest first.
+pub fn host_db_list_schedule_runs(
+    db: SqliteDb,
+    schedule_id: str,
+) -> Vec<HostScheduleRunRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, schedule_id, trigger, scheduled_for, started_at, finished_at, status,
+                conversation_id, agent_id, runtime_id, cwd, output, error
+         FROM schedule_run WHERE schedule_id = ?1 ORDER BY started_at DESC, id DESC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, schedule_id)?
+    let out: Vec<HostScheduleRunRow> = []
+    while stmt.step()? is .Row {
+        out.push(host_db_read_schedule_run_row(stmt)?)
+    }
+    out
+}
+
+/// Inserts a new `'running'` `schedule_run` row in `yuki.sqlite`.
+pub fn host_db_create_schedule_run(
+    db: SqliteDb,
+    inp: HostCreateScheduleRunInput,
+) -> HostScheduleRunRow needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "INSERT INTO schedule_run (
+           id, schedule_id, trigger, scheduled_for, started_at, status, agent_id, runtime_id, cwd
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7, ?8);",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, inp.run_id)?
+    stmt.bind_text(2, inp.schedule_id)?
+    stmt.bind_text(3, inp.trigger)?
+    stmt.bind_i64(4, inp.scheduled_for)?
+    stmt.bind_i64(5, inp.at)?
+    match inp.agent_id {
+        .Some(v) if !v.is_empty() => stmt.bind_text(6, v)?,
+        _ => stmt.bind_null(6)?,
+    }
+    match inp.runtime_id {
+        .Some(v) if !v.is_empty() => stmt.bind_text(7, v)?,
+        _ => stmt.bind_null(7)?,
+    }
+    match inp.cwd {
+        .Some(v) if !v.is_empty() => stmt.bind_text(8, v)?,
+        _ => stmt.bind_null(8)?,
+    }
+    let _ = stmt.step()?
+    match host_db_get_schedule_run(db, inp.run_id)? {
+        .Some(row) => row,
+        .None => fail ServerError.Assertion { detail: "schedule_run '${inp.run_id}' missing after insert" },
+    }
+}
+
+/// Atomically settles a `schedule_run` and updates its parent `schedule` row's `last_run_at`,
+/// `next_run_at`, and `status` (honoring any concurrent pause/delete — never unpausing a paused schedule!).
+pub fn host_db_finish_schedule_run(
+    db: SqliteDb,
+    schedule_id: str,
+    run_id: str,
+    run_status: str,
+    output: Option<str>,
+    error_msg: Option<str>,
+    next_status: Option<str>,
+    next_run_at: Option<i64>,
+    at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let ru = db.prepare(
+            "UPDATE schedule_run SET status = ?1, finished_at = ?2, output = ?3, error = ?4
+             WHERE id = ?5 AND schedule_id = ?6;",
+        )?
+        defer ru.finalize_quiet()
+        ru.bind_text(1, run_status)?
+        ru.bind_i64(2, at)?
+        match output {
+            .Some(v) => ru.bind_text(3, v)?,
+            .None => ru.bind_null(3)?,
+        }
+        match error_msg {
+            .Some(e) => ru.bind_text(4, e)?,
+            .None => ru.bind_null(4)?,
+        }
+        ru.bind_text(5, run_id)?
+        ru.bind_text(6, schedule_id)?
+        let _ = ru.step()?
+
+        // Only advance `status` / `next_run_at` if the schedule still exists and is still `'active'`.
+        let su = db.prepare(
+            "UPDATE schedule
+             SET last_run_at = ?1,
+                 last_error = ?2,
+                 status = CASE WHEN status = 'active' AND ?3 IS NOT NULL THEN ?3 ELSE status END,
+                 next_run_at = CASE WHEN status = 'active' THEN ?4 ELSE next_run_at END,
+                 updated_at = ?5
+             WHERE id = ?6;",
+        )?
+        defer su.finalize_quiet()
+        su.bind_i64(1, at)?
+        match error_msg {
+            .Some(e) => su.bind_text(2, e)?,
+            .None => su.bind_null(2)?,
+        }
+        match next_status {
+            .Some(ns) => su.bind_text(3, ns)?,
+            .None => su.bind_null(3)?,
+        }
+        match next_run_at {
+            .Some(nt) => su.bind_i64(4, nt)?,
+            .None => su.bind_null(4)?,
+        }
+        su.bind_i64(5, at)?
+        su.bind_text(6, schedule_id)?
+        let _ = su.step()?
+    }?
+}

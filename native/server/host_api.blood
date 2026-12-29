@@ -20,6 +20,8 @@ priv struct HostLiveSession {
     conversation_id: Option<str>
     task_id: Option<str>
     task_run_id: Option<str>
+    schedule_id: Option<str>
+    schedule_run_id: Option<str>
     agent_id: str
     provider: str
     model: str
@@ -39,11 +41,13 @@ priv struct HostLiveSession {
 }
 
 /// Shared standalone Blood Host runtime state owned by `host_boot.blood`.
-/// Linear because it owns live `AcpClient` child process groups, guaranteeing clean reaping on shutdown.
+/// Owns live `AcpClient` child process groups plus all in-process subsystems (PTY, JS plugin host,
+/// Memory/Library/Extensions SQLite handles, Tasks/Swarms), guaranteeing clean reaping on shutdown.
 pub struct HostRuntimeState {
     pub driver_registry: DriverRegistry
     priv sessions: Vec<HostLiveSession>
     priv recovered_events: Vec<HostWireOutboundEvent>
+    pub subs: HostSubsystemsState
     priv next_id: u64
     pub auth_required: bool
     pub default_acp_cmd: Option<str>
@@ -56,6 +60,8 @@ pub fn HostRuntimeState.new(
     default_acp_cmd: Option<str>,
     default_acp_args: Vec<str>,
     default_cwd: str,
+    plugin_cmd: Option<str>,
+    plugin_args: Vec<str>,
 ) -> HostRuntimeState {
     let args_copy: Vec<str> = Vec.with_capacity(default_acp_args.len())
     for i in 0..default_acp_args.len() {
@@ -65,6 +71,7 @@ pub fn HostRuntimeState.new(
         driver_registry: DriverRegistry.new(),
         sessions: [],
         recovered_events: [],
+        subs: HostSubsystemsState.new(default_cwd, default_cwd, plugin_cmd, plugin_args),
         next_id: 1,
         auth_required,
         default_acp_cmd: match default_acp_cmd {
@@ -77,7 +84,7 @@ pub fn HostRuntimeState.new(
 }
 
 pub fn HostRuntimeState.has_active_sessions(rt: HostRuntimeState) -> bool {
-    !rt.sessions.is_empty() || !rt.recovered_events.is_empty()
+    !rt.sessions.is_empty() || !rt.recovered_events.is_empty() || rt.subs.has_active_ptys()
 }
 
 priv fn rt_contains_session(rt: HostRuntimeState, session_id: str) -> bool {
@@ -132,7 +139,7 @@ priv fn api_now_ms() -> i64 needs { std.sys.Clock } {
 /// Returns the EXACT, HONEST list of Wire ops implemented by standalone `yuki-server host` (ADR-0012).
 /// Every op published here is implemented in `host_api_dispatch_call`; zero unimplemented ops are advertised.
 pub fn host_api_ops() -> Vec<HostWireOpDesc> {
-    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(20)
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(47)
     ops.push(HostWireOpDesc { name: "auth.status", target: "auth", action: "status", description: "Return authentication and protocol status" })
     ops.push(HostWireOpDesc { name: "devices.list", target: "devices", action: "list", description: "List paired devices" })
     ops.push(HostWireOpDesc { name: "devices.register", target: "devices", action: "register", description: "Register a paired device" })
@@ -153,6 +160,33 @@ pub fn host_api_ops() -> Vec<HostWireOpDesc> {
     ops.push(HostWireOpDesc { name: "tasks.list", target: "tasks", action: "list", description: "List tasks" })
     ops.push(HostWireOpDesc { name: "tasks.run", target: "tasks", action: "run", description: "Run a task via in-process Blood ACP session" })
     ops.push(HostWireOpDesc { name: "tasks.complete", target: "tasks", action: "complete", description: "Update or complete a task" })
+    ops.push(HostWireOpDesc { name: "tasks.gate", target: "tasks", action: "gate", description: "Evaluate task dependency gate and cycle-checked dependency edges" })
+    ops.push(HostWireOpDesc { name: "tasks.cleanupLock", target: "tasks", action: "cleanupLock", description: "Acquire, inspect, or release non-reentrant per-task cleanup lock" })
+    ops.push(HostWireOpDesc { name: "swarms.post", target: "swarms", action: "post", description: "Append a board post to a task swarm with PM 132 delivery tracking" })
+    ops.push(HostWireOpDesc { name: "swarms.stopAll", target: "swarms", action: "stopAll", description: "Stop a task swarm with PM 132 board-tail fence and reap worker ACP sessions" })
+    ops.push(HostWireOpDesc { name: "schedules.create", target: "schedules", action: "create", description: "Create a cron-validated schedule persisted in yuki.sqlite" })
+    ops.push(HostWireOpDesc { name: "schedules.list", target: "schedules", action: "list", description: "List schedules and execution runs" })
+    ops.push(HostWireOpDesc { name: "schedules.pause", target: "schedules", action: "pause", description: "Pause a schedule and revoke future launches" })
+    ops.push(HostWireOpDesc { name: "schedules.delete", target: "schedules", action: "delete", description: "Delete a schedule and revoke future launches" })
+    ops.push(HostWireOpDesc { name: "schedules.trigger", target: "schedules", action: "trigger", description: "Trigger an idempotent in-process Blood ACP run for an active schedule" })
+    ops.push(HostWireOpDesc { name: "memory.sync", target: "memory", action: "sync", description: "Sync committed session entries into single-writer Blood memory engine with secret redaction" })
+    ops.push(HostWireOpDesc { name: "memory.search", target: "memory", action: "search", description: "Run scope-isolated FTS5/LIKE memory precheck search" })
+    ops.push(HostWireOpDesc { name: "memory.status", target: "memory", action: "status", description: "Return Blood memory engine cursor and index statistics" })
+    ops.push(HostWireOpDesc { name: "library.mcp.upsert", target: "library.mcp", action: "upsert", description: "Upsert a per-machine isolated MCP server definition" })
+    ops.push(HostWireOpDesc { name: "library.mcp.list", target: "library.mcp", action: "list", description: "List MCP servers isolated to a specific machineId" })
+    ops.push(HostWireOpDesc { name: "library.skills.upsert", target: "library.skills", action: "upsert", description: "Upsert a per-machine isolated skill record" })
+    ops.push(HostWireOpDesc { name: "library.skills.list", target: "library.skills", action: "list", description: "List skills isolated to a specific machineId" })
+    ops.push(HostWireOpDesc { name: "terminal.open", target: "terminal", action: "open", description: "Open a native Linux PTY terminal session" })
+    ops.push(HostWireOpDesc { name: "terminal.write", target: "terminal", action: "write", description: "Write data to a live PTY terminal with non-blocking 1 KiB slicing" })
+    ops.push(HostWireOpDesc { name: "terminal.resize", target: "terminal", action: "resize", description: "Resize a live PTY terminal via TIOCSWINSZ/SIGWINCH" })
+    ops.push(HostWireOpDesc { name: "terminal.close", target: "terminal", action: "close", description: "Close a PTY terminal and reap its verified process group" })
+    ops.push(HostWireOpDesc { name: "plugins.activate", target: "plugins", action: "activate", description: "Activate a plugin and lazily start the isolated JS plugin worker on demand" })
+    ops.push(HostWireOpDesc { name: "plugins.invoke", target: "plugins", action: "invoke", description: "Invoke an isolated JS plugin behind crash/exception fault isolation" })
+    ops.push(HostWireOpDesc { name: "plugins.disable", target: "plugins", action: "disable", description: "Disable a plugin and tear down all of its subscriptions" })
+    ops.push(HostWireOpDesc { name: "plugins.status", target: "plugins", action: "status", description: "Return isolated JS plugin worker and plugin registry status" })
+    ops.push(HostWireOpDesc { name: "settings.get", target: "settings", action: "get", description: "Read one or all host settings from yuki.sqlite" })
+    ops.push(HostWireOpDesc { name: "settings.set", target: "settings", action: "set", description: "Persist a host setting in yuki.sqlite" })
+    ops.push(HostWireOpDesc { name: "workspaces.status", target: "workspaces", action: "status", description: "Evaluate live pre-delete workspace status and keepIgnoredFiles recheck" })
     ops
 }
 
@@ -538,6 +572,8 @@ priv fn api_open_live_session(
     cwd: str,
     purpose: SessionPurpose,
     task_run_id: Option<str>,
+    schedule_id: Option<str>,
+    schedule_run_id: Option<str>,
     now_ms: i64,
 ) -> HostLiveSession needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
     if row.last_seq > 0 && row.native_id.is_none() {
@@ -641,6 +677,14 @@ priv fn api_open_live_session(
             .Some(r) => .Some(r.clone()),
             .None => .None,
         },
+        schedule_id: match schedule_id {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        schedule_run_id: match schedule_run_id {
+            .Some(r) => .Some(r.clone()),
+            .None => .None,
+        },
         agent_id: row.agent_id.clone(),
         provider: row.runtime.clone(),
         model: model_name,
@@ -681,6 +725,8 @@ priv fn api_flush_commit(
     w.field_i64("output", c.output)
     if c.task_id is .Some(tid) { w.field_str("taskId", tid) }
     if c.task_run_id is .Some(rid) { w.field_str("taskRunId", rid) }
+    if sess.schedule_id is .Some(sch_id) { w.field_str("scheduleId", sch_id) }
+    if sess.schedule_run_id is .Some(srun_id) { w.field_str("scheduleRunId", srun_id) }
     match outcome {
         .Ok(cr) => {
             sess.remote_seq = cr.remote_seq
@@ -708,9 +754,79 @@ priv fn api_flush_commit(
         out.push(HostWireOutboundEvent {
             target: "tasks",
             name: "task:completed",
-            data_json: done_json,
+            data_json: done_json.clone(),
             at_ms: at,
         })
+    }
+    if sess.schedule_id is .Some(sch_id) {
+        if sess.schedule_run_id is .Some(srun_id) {
+            let run_status = if c.status == "completed" { "completed" } else { "failed" }
+            let next_status: Option<str> = .None
+            let next_run_at: Option<i64> = .None
+            if (try host_db_get_schedule(db, sch_id)) is .Ok(.Some(srow)) {
+                let completed_so_far = match try host_db_count_completed_schedule_runs(db, sch_id) {
+                    .Ok(n) => n,
+                    .Err(_) => 0,
+                }
+                let completed_after = completed_so_far + (if run_status == "completed" { 1 } else { 0 })
+                let st_enum: SchedStatus = if srow.status == "paused" {
+                    .Paused
+                } else if srow.status == "completed" {
+                    .Completed
+                } else {
+                    .Active
+                }
+                let plan = SchedPlan {
+                    id: srow.id.clone(),
+                    machine_id: srow.machine_id.clone(),
+                    project_id: srow.project_id.clone(),
+                    profile_id: .None,
+                    cron_expr: srow.cron.clone(),
+                    tz_offset_min: 0i32,
+                    status: st_enum,
+                    next_run_at: srow.next_run_at,
+                    run_count: completed_so_far,
+                    max_runs: srow.max_runs,
+                    in_flight: false,
+                    guarded: false,
+                }
+                if (try sched_after_run(plan, srow.cron, 0i32, .Schedule, completed_after, c.at, srow.next_run_at)) is .Ok(prog) {
+                    next_status = .Some(match prog.status {
+                        .Active => "active",
+                        .Paused => "paused",
+                        .Completed => "completed",
+                    })
+                    next_run_at = prog.next_run_at
+                }
+            }
+            let _ = match try host_db_finish_schedule_run(
+                db,
+                sch_id,
+                srun_id,
+                run_status,
+                .Some(c.assistant_text.clone()),
+                c.error,
+                next_status,
+                next_run_at,
+                c.at,
+            ) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            out.push(HostWireOutboundEvent {
+                target: "schedules",
+                name: "schedule:run_completed",
+                data_json: done_json.clone(),
+                at_ms: at,
+            })
+            out.push(HostWireOutboundEvent {
+                target: "schedules.$sch_id",
+                name: "schedule:run_completed",
+                data_json: done_json,
+                at_ms: at,
+            })
+            sess.schedule_run_id = .None
+        }
     }
     sess.pending_commit = .None
     .None
@@ -907,41 +1023,47 @@ priv fn api_process_driver_events(
     }
 }
 
-/// Non-blocking poll of all live in-process Blood ACP sessions.
+/// Non-blocking poll of all live in-process Blood ACP sessions and PTY terminals.
 /// Returns outbound Wire events to fan out to subscribed WebSocket clients.
 pub fn host_api_poll_live_sessions(
     db: SqliteDb,
     mut rt: HostRuntimeState,
-) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let out = std.mem.replace(mut rt.recovered_events, [])
-    if rt.sessions.is_empty() {
-        return out
-    }
-    let now_ms = api_now_ms()
-    let active = std.mem.replace(mut rt.sessions, [])
-    for sess in move active {
-        let evs = sess.client.poll_events(1u64)
-        if evs.len() > 0 {
-            api_process_driver_events(db, mut sess, move evs, now_ms, mut out)
+    if !rt.sessions.is_empty() {
+        let now_ms = api_now_ms()
+        let active = std.mem.replace(mut rt.sessions, [])
+        for sess in move active {
+            let evs = sess.client.poll_events(1u64)
+            if evs.len() > 0 {
+                api_process_driver_events(db, mut sess, move evs, now_ms, mut out)
+            }
+            if sess.client.exited && sess.pending_commit.is_none() {
+                let sid = sess.session_id.clone()
+                let HostLiveSession { client, .. } = move sess
+                let _ = client.cancel_and_reap(mut rt.driver_registry, "exited", 10u64)
+                let _ = rt.driver_registry.release(sid)
+            } else {
+                rt.sessions.push(move sess)
+            }
         }
-        if sess.client.exited && sess.pending_commit.is_none() {
-            let sid = sess.session_id.clone()
-            let HostLiveSession { client, .. } = move sess
-            let _ = client.cancel_and_reap(mut rt.driver_registry, "exited", 10u64)
-            let _ = rt.driver_registry.release(sid)
-        } else {
-            rt.sessions.push(move sess)
+    }
+    if rt.subs.has_active_ptys() {
+        let pty_evs = host_subsystems_poll_ptys(mut rt.subs)
+        for ev in move pty_evs {
+            out.push(move ev)
         }
     }
     out
 }
 
-/// Gracefully cancels and reaps all live in-process ACP child process groups on host shutdown.
+/// Gracefully cancels and reaps all live in-process ACP child process groups, PTY process groups,
+/// optional JS plugin worker, and checkpoints/closes all subsystem SQLite DBs on host shutdown.
 pub fn host_api_shutdown_all(
     db: SqliteDb,
     move rt: HostRuntimeState,
-) -> Option<ServerError> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
-    let HostRuntimeState { driver_registry, sessions, .. } = move rt
+) -> Option<ServerError> needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let HostRuntimeState { driver_registry, sessions, subs, .. } = move rt
     let failure: Option<ServerError> = .None
     for sess in move sessions {
         if sess.pending_commit is .Some(c) {
@@ -950,6 +1072,7 @@ pub fn host_api_shutdown_all(
         let HostLiveSession { client, .. } = move sess
         let _ = client.cancel_and_reap(mut driver_registry, "host_shutdown", 200u64)
     }
+    host_subsystems_shutdown_all(move subs)
     failure
 }
 
@@ -1000,6 +1123,8 @@ priv fn api_start_acp_turn(
     prompt_text: str,
     purpose: SessionPurpose,
     task_run_id: Option<str>,
+    schedule_id: Option<str>,
+    schedule_run_id: Option<str>,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let sid = session_row.id.clone()
@@ -1022,6 +1147,8 @@ priv fn api_start_acp_turn(
                 return .Err { message: "a turn is already active on session '$sid'", problem_code: .Some("session_busy") }
             }
             existing.task_run_id = match task_run_id { .Some(id) => .Some(id.clone()), .None => .None }
+            existing.schedule_id = match schedule_id { .Some(s) => .Some(s.clone()), .None => .None }
+            existing.schedule_run_id = match schedule_run_id { .Some(r) => .Some(r.clone()), .None => .None }
             move existing
         },
         .None => {
@@ -1032,7 +1159,7 @@ priv fn api_start_acp_turn(
                 }
             }
             let cwd = acp_json_opt_str(doc, "cwd") ?? session_row.cwd.clone()
-            match try api_open_live_session(db, mut rt, session_row, program, args, cwd, purpose, task_run_id, now_ms) {
+            match try api_open_live_session(db, mut rt, session_row, program, args, cwd, purpose, task_run_id, schedule_id, schedule_run_id, now_ms) {
                 .Ok(s) => move s,
                 .Err(err) => {
                     let code = if session_row.native_id.is_some() || session_row.last_seq > 0 { "resume_failed" } else { "spawn_failed" }
@@ -1040,6 +1167,27 @@ priv fn api_start_acp_turn(
                 },
             }
         },
+    }
+
+    // PM 179 `canStart` live revocation recheck: if this is a schedule run, re-verify the
+    // schedule row was NOT paused or deleted while ACP was opening before sending the prompt!
+    let live_sched_id: Option<str> = match sess.schedule_id {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    if live_sched_id is .Some(sch_id) {
+        let still_active = match try host_db_get_schedule(db, sch_id) {
+            .Ok(.Some(srow)) => srow.status == "active",
+            _ => false,
+        }
+        if !still_active {
+            sess.schedule_run_id = .None
+            rt_put_session(mut rt, move sess)
+            return .Err {
+                message: "schedule '$sch_id' was paused or deleted before prompt start",
+                problem_code: .Some("schedule_revoked"),
+            }
+        }
     }
 
     let tseq = sess.turn_seq
@@ -1058,6 +1206,7 @@ priv fn api_start_acp_turn(
         .Err(err) => {
             sess.active_turn_id = .None
             sess.task_run_id = .None
+            sess.schedule_run_id = .None
             sess.engine.phase = .Idle
             sess.engine.active_turn_id = .None
             rt_put_session(mut rt, move sess)
@@ -1082,6 +1231,14 @@ priv fn api_start_acp_turn(
         .Some(r) => .Some(r.clone()),
         .None => .None,
     }
+    let sc_id: Option<str> = match sess.schedule_id {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    let sr_id: Option<str> = match schedule_run_id {
+        .Some(r) => .Some(r.clone()),
+        .None => .None,
+    }
     rt_put_session(mut rt, move sess)
 
     let w = std.json.Writer.with_capacity(256)
@@ -1093,6 +1250,11 @@ priv fn api_start_acp_turn(
     if conv_id is .Some(c) { w.field_str("conversationId", c) }
     if t_id is .Some(t) { w.field_str("taskId", t) }
     if tr_id is .Some(r) { w.field_str("taskRunId", r) }
+    if sc_id is .Some(s) { w.field_str("scheduleId", s) }
+    if sr_id is .Some(r) {
+        w.field_str("scheduleRunId", r)
+        w.field_bool("deduplicated", false)
+    }
     w.end_object()
     .Ok { result_json: w.finish(), events: move out_events }
 }
@@ -1104,7 +1266,7 @@ pub fn host_api_dispatch_call(
     target: str,
     action: str,
     args_raw: str,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let now_ms = api_now_ms()
     let args_bytes = api_str_bytes(args_raw)
     let args_cur = std.json.Cursor.new(args_bytes.view_of())
@@ -1361,7 +1523,7 @@ pub fn host_api_dispatch_call(
             .Ok(s) => s,
             .Err(reply) => return reply,
         }
-        return api_start_acp_turn(db, mut rt, session_row, doc, text, .Chat, .None, now_ms)
+        return api_start_acp_turn(db, mut rt, session_row, doc, text, .Chat, .None, .None, .None, now_ms)
     }
 
     if target == "chat" && action == "approve" {
@@ -1669,7 +1831,7 @@ pub fn host_api_dispatch_call(
         )) is .Err(err) {
             return .Err { message: err.format(), problem_code: .Some("db_error") }
         }
-        let res = api_start_acp_turn(db, mut rt, session_row, doc, prompt_text, .Task, .Some(run_id.clone()), now_ms)
+        let res = api_start_acp_turn(db, mut rt, session_row, doc, prompt_text, .Task, .Some(run_id.clone()), .None, .None, now_ms)
         if res is .Err { message, .. } {
             let _ = match try host_db_fail_task_run(db, tid, run_id, message, now_ms) {
                 .Ok(_) => true,
@@ -1700,6 +1862,215 @@ pub fn host_api_dispatch_call(
         return .Ok { result_json: json, events: move evs }
     }
 
+    // ---- swarms.stopAll (PM 132 board-tail fence + reap any active worker ACP sessions) ----
+    if target == "swarms" && action == "stopAll" {
+        let stop_out = match host_subsystems_swarm_stop_all(mut rt.subs, doc) {
+            .Ok(o) => o,
+            .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+        }
+        let reaped_sessions: u64 = 0
+        let prev_sessions = std.mem.replace(mut rt.sessions, [])
+        for sess in move prev_sessions {
+            let should_reap = match sess.conversation_id {
+                .Some(cid) => {
+                    for k in 0..stop_out.active_worker_conv_ids.len() {
+                        if stop_out.active_worker_conv_ids[k] == cid {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                },
+                .None => false,
+            }
+            if should_reap {
+                let HostLiveSession { client, .. } = move sess
+                let _ = client.cancel_and_reap(mut rt.driver_registry, "swarm_stop_all", 200u64)
+                reaped_sessions += 1
+            } else {
+                rt.sessions.push(move sess)
+            }
+        }
+
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("swarmId", stop_out.swarm_id)
+        w.field_str("taskId", stop_out.task_id)
+        w.field_bool("paused", true)
+        w.field_i64("boardTail", stop_out.board_tail)
+        w.field_u64("stopEpoch", stop_out.stop_epoch)
+        w.field_u64("stoppedWorkers", stop_out.active_worker_conv_ids.len())
+        w.field_u64("reapedSessions", reaped_sessions)
+        w.end_object()
+        let json = w.finish()
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent {
+                target: "swarms.${stop_out.swarm_id}",
+                name: "swarm:stopped",
+                data_json: json.clone(),
+                at_ms: now_ms,
+            },
+            HostWireOutboundEvent {
+                target: "swarms",
+                name: "swarm:stopped",
+                data_json: json.clone(),
+                at_ms: now_ms,
+            },
+        ]
+        return .Ok { result_json: json, events: move evs }
+    }
+
+    // ---- schedules.trigger (in-process Blood ACP without OAR; honors pause/delete & idempotency) ----
+    if target == "schedules" && action == "trigger" {
+        let sched_id = acp_json_opt_str(doc, "scheduleId") ?? ""
+        if sched_id.is_empty() {
+            return .Err { message: "schedules.trigger requires scheduleId", problem_code: .Some("invalid_args") }
+        }
+        let srow_opt = match try host_db_get_schedule(db, sched_id) {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let .Some(srow) = srow_opt else {
+            return .Err { message: "schedule '$sched_id' not found", problem_code: .Some("not_found") }
+        }
+        if srow.status == "paused" {
+            return .Err {
+                message: "schedule '$sched_id' is paused",
+                problem_code: .Some("schedule_paused"),
+            }
+        }
+        if srow.status != "active" {
+            return .Err {
+                message: "schedule '$sched_id' is not active (status=${srow.status})",
+                problem_code: .Some("schedule_inactive"),
+            }
+        }
+        let trigger_kind = acp_json_opt_str(doc, "trigger") ?? "manual"
+        let scheduled_for = acp_json_opt_i64(doc, "scheduledFor") ?? (srow.next_run_at ?? now_ms)
+        let idemp_key = acp_json_opt_str(doc, "idempotencyKey")
+        let run_id = match idemp_key {
+            .Some(k) if !k.is_empty() => "srun-$sched_id-$k",
+            _ => acp_json_opt_str(doc, "runId") ?? "srun-$sched_id-$scheduled_for",
+        }
+        // Idempotency check by run_id or explicit `(schedule_id, scheduled_for)` slot.
+        let existing_run: Option<HostScheduleRunRow> = match try host_db_get_schedule_run(db, run_id) {
+            .Ok(.Some(r)) => .Some(r),
+            .Ok(.None) => if acp_json_opt_i64(doc, "scheduledFor").is_some() {
+                match try host_db_find_schedule_run_by_slot(db, sched_id, scheduled_for) {
+                    .Ok(r) => r,
+                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+                }
+            } else {
+                .None
+            },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if existing_run is .Some(prev) {
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.field_bool("deduplicated", true)
+            w.field_str("scheduleId", sched_id)
+            w.field_str("scheduleRunId", prev.id)
+            w.field_str("status", prev.status)
+            w.field_i64("scheduledFor", prev.scheduled_for)
+            match prev.output {
+                .Some(o) => w.field_str("output", o),
+                .None => w.field_null("output"),
+            }
+            w.end_object()
+            return .Ok { result_json: w.finish(), events: [] }
+        }
+        let already_running = match try host_db_has_running_schedule_run(db, sched_id) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if already_running {
+            return .Err {
+                message: "schedule '$sched_id' already has a run in flight",
+                problem_code: .Some("schedule_busy"),
+            }
+        }
+        let agent_id = acp_json_opt_str(doc, "agentId") ?? (srow.agent_id ?? "agent-blood-default")
+        let runtime_name = acp_json_opt_str(doc, "runtime") ?? (srow.runtime_id ?? "acp")
+        let model_name = acp_json_opt_str(doc, "model") ?? (srow.model ?? "acp-default")
+        let cwd = acp_json_opt_str(doc, "cwd") ?? rt.default_cwd.clone()
+        let prompt_text = acp_json_opt_str(doc, "prompt") ?? srow.prompt.clone()
+        if (try host_db_ensure_default_agent(db, agent_id, "Blood ACP Agent", runtime_name, now_ms)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let sid = "sess-sched-$sched_id"
+        if rt_session_is_busy(rt, sid) {
+            return .Err { message: "a turn is already active on session '$sid'", problem_code: .Some("session_busy") }
+        }
+        let session_row = match try host_db_ensure_session(
+            db,
+            HostEnsureSessionInput {
+                session_id: sid.clone(),
+                agent_id: agent_id.clone(),
+                conversation_id: .None,
+                project_id: .None,
+                task_id: .None,
+                runtime: runtime_name.clone(),
+                cwd: cwd.clone(),
+                model: model_name,
+                purpose: "chat",
+                at: now_ms,
+            },
+        ) {
+            .Ok(s) => s,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if (try host_db_create_schedule_run(
+            db,
+            HostCreateScheduleRunInput {
+                run_id: run_id.clone(),
+                schedule_id: sched_id.clone(),
+                trigger: trigger_kind,
+                scheduled_for,
+                agent_id: .Some(agent_id),
+                runtime_id: .Some(runtime_name),
+                cwd: .Some(cwd),
+                at: now_ms,
+            },
+        )) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let res = api_start_acp_turn(
+            db,
+            mut rt,
+            session_row,
+            doc,
+            prompt_text,
+            .Chat,
+            .None,
+            .Some(sched_id.clone()),
+            .Some(run_id.clone()),
+            now_ms,
+        )
+        if res is .Err { message, .. } {
+            let _ = match try host_db_finish_schedule_run(
+                db,
+                sched_id,
+                run_id,
+                "failed",
+                .None,
+                .Some(message.clone()),
+                .None,
+                srow.next_run_at,
+                now_ms,
+            ) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+        return res
+    }
+
+    // ---- Modular in-process subsystems (`host_subsystems.blood`) ----
+    if host_subsystems_try_dispatch(db, mut rt.subs, target, action, doc, now_ms) is .Some(res) {
+        return res
+    }
+
     .Err { message: "unknown op: $target.$action", problem_code: .Some("unknown_op") }
 }
 
@@ -1712,7 +2083,7 @@ pub fn host_api_try_http(
     path: str,
     body: str,
     mut out_events: Vec<HostWireOutboundEvent>,
-) -> Option<(u16, str, str)> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+) -> Option<(u16, str, str)> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if method == "GET" && path == "/api/v1/ops" {
         let ops = host_api_ops()
         let out = std.bytes.Bytes.with_capacity(1024)

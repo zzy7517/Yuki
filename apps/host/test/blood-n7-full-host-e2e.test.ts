@@ -1,0 +1,1298 @@
+/*
+ * Wave 6 Track 4 (`w6-n7-host-full-surface`):
+ * Full-Surface Standalone Blood Host (`yuki-server host`) E2E Suite
+ * ZERO Node Host, ZERO `@botiverse/oar`!
+ *
+ * Boots ONE compiled `yuki-server host` process and drives EVERY embedded
+ * Blood domain engine over real RFC 6455 WebSocket Wire:
+ *   1. Auth gate (`/up` open, HTTP & WS fail-closed 401) + ADR-0012 `hello` +
+ *      verification of EVERY op in honest `hello.ops` (zero unimplemented ops).
+ *   2. Chat (`chat.send`, interactive `chat.approve`, mid-turn `chat.cancel`, 0 orphans).
+ *   3. Tasks (`tasks.create`, `tasks.gate` cycle check + resolution, `tasks.cleanupLock`
+ *      non-reentrant PM 131) + Swarms (`swarms.post`, `swarms.stopAll` PM 132 board-tail fence).
+ *   4. Schedules (`schedules.create`, `schedules.list`, `schedules.trigger` via in-process
+ *      Blood ACP without OAR, idempotency dedup, `schedules.pause`/`schedules.delete` revocation).
+ *   5. Memory (`memory.sync`, `memory.search` with project scope isolation & secret redaction,
+ *      `memory.status`) in single-writer `<data-dir>/memory.sqlite`.
+ *   6. Machine Library (`library.mcp.upsert`/`list`, `library.skills.upsert`/`list`) with
+ *      strict Machine A vs Machine B SQLite isolation.
+ *   7. Live interactive PTY terminal (`terminal.open`, `stty raw -echo`, `terminal.resize`,
+ *      `terminal.write`, streaming `terminal:data` / `terminal:exit`, `terminal.close`, 0 zombies).
+ *   8. Isolated on-demand JS Plugin Host (`plugins.status` lazy before activate, `plugins.activate`
+ *      spawning `blood-plugin-host.ts --worker`, `SIGKILL` worker mid-flight during a live Blood
+ *      ACP chat turn proving isolated plugin fault + uninterrupted chat completion + lazy respawn,
+ *      `plugins.disable` tearing down subscriptions & rejecting stale generation).
+ *   9. Settings & Workspaces (`settings.set`/`get` + `workspaces.status` live pre-delete
+ *      `keepIgnoredFiles` recheck).
+ *  10. Graceful `SIGTERM` reaping ALL ACP/PTY/JS-plugin children (0 orphans!), restart recovery
+ *      reading back all persisted state, and Node `db.ts` cross-read (`integrity_check = ok`,
+ *      `foreign_key_check = []`, `applyMigrations = []`).
+ *
+ * Uses isolated temporary directories and loopback TCP only. NEVER touches `~/.yuki`.
+ */
+import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { WebSocket } from "ws";
+import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+
+const repoRoot = new URL("../../..", import.meta.url).pathname.replace(
+  /\/$/u,
+  "",
+);
+const migrationsDir = `${repoRoot}/apps/host/src/migrations`;
+const mockAcpAgentPath = `${repoRoot}/apps/host/test/fixtures/mock-acp-agent.mjs`;
+const pluginHostScriptPath = `${repoRoot}/apps/host/src/plugins/blood-plugin-host.ts`;
+const bloodServerBin =
+  process.env.YUKI_TEST_SERVER_BIN ??
+  `${repoRoot}/native/server/dist/yuki-server`;
+const requireBloodBin =
+  process.env.YUKI_REQUIRE_BLOOD_BIN === "1" ||
+  process.env.YUKI_TEST_SERVER_BIN !== undefined;
+const localSqlite350 = "/tmp/yuki-sqlite-3.50.2/libsqlite3.so.0";
+const tempBaseDir = process.env.TMPDIR ?? "/tmp";
+
+const EXPECTED_HONEST_OPS: readonly string[] = [
+  "auth.status",
+  "devices.list",
+  "devices.register",
+  "devices.revoke",
+  "agents.create",
+  "agents.list",
+  "projects.create",
+  "projects.list",
+  "conversations.create",
+  "conversations.list",
+  "conversations.history",
+  "chat.send",
+  "chat.approve",
+  "chat.cancel",
+  "sessions.list",
+  "sessions.history",
+  "tasks.create",
+  "tasks.list",
+  "tasks.run",
+  "tasks.complete",
+  "tasks.gate",
+  "tasks.cleanupLock",
+  "swarms.post",
+  "swarms.stopAll",
+  "schedules.create",
+  "schedules.list",
+  "schedules.pause",
+  "schedules.delete",
+  "schedules.trigger",
+  "memory.sync",
+  "memory.search",
+  "memory.status",
+  "library.mcp.upsert",
+  "library.mcp.list",
+  "library.skills.upsert",
+  "library.skills.list",
+  "terminal.open",
+  "terminal.write",
+  "terminal.resize",
+  "terminal.close",
+  "plugins.activate",
+  "plugins.invoke",
+  "plugins.disable",
+  "plugins.status",
+  "settings.get",
+  "settings.set",
+  "workspaces.status",
+];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseJsonRecord(text: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(text);
+  if (!isRecord(parsed)) {
+    throw new TypeError(`expected JSON object, got ${typeof parsed}`);
+  }
+  return parsed;
+}
+
+function stringField(obj: Record<string, unknown>, key: string): string {
+  const v = obj[key];
+  if (typeof v !== "string") {
+    throw new TypeError(`expected string field '${key}', got ${typeof v}`);
+  }
+  return v;
+}
+
+function numberField(obj: Record<string, unknown>, key: string): number {
+  const v = obj[key];
+  if (typeof v !== "number") {
+    throw new TypeError(`expected numeric field '${key}', got ${typeof v}`);
+  }
+  return v;
+}
+
+function recordField(
+  obj: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> {
+  const v = obj[key];
+  if (!isRecord(v)) {
+    throw new TypeError(`expected object field '${key}', got ${typeof v}`);
+  }
+  return v;
+}
+
+function arrayField(obj: Record<string, unknown>, key: string): unknown[] {
+  const v = obj[key];
+  if (!Array.isArray(v)) {
+    throw new TypeError(`expected array field '${key}', got ${typeof v}`);
+  }
+  return v;
+}
+
+function rawDataToUtf8(data: unknown): string {
+  if (Buffer.isBuffer(data)) {
+    return data.toString("utf8");
+  }
+  if (Array.isArray(data)) {
+    const bufs: Buffer[] = [];
+    for (const part of data) {
+      if (Buffer.isBuffer(part)) {
+        bufs.push(part);
+      }
+    }
+    return Buffer.concat(bufs).toString("utf8");
+  }
+  if (data instanceof ArrayBuffer) {
+    return Buffer.from(data).toString("utf8");
+  }
+  if (typeof data === "string") {
+    return data;
+  }
+  throw new TypeError(`unexpected WebSocket payload: ${typeof data}`);
+}
+
+function bloodEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (env.YUKI_SQLITE_LIB === undefined && existsSync(localSqlite350)) {
+    env.YUKI_SQLITE_LIB = localSqlite350;
+  }
+  return env;
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+class FullHostWireClient {
+  readonly ws: WebSocket;
+  readonly frames: Record<string, unknown>[] = [];
+  readonly #waiters: {
+    pred: (f: Record<string, unknown>) => boolean;
+    resolve: (f: Record<string, unknown>) => void;
+  }[] = [];
+  #nextReq = 1;
+  readonly closePromise: Promise<{ code: number; reason: string }>;
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    this.closePromise = new Promise((resolve) => {
+      ws.once("close", (code, reasonBuf) => {
+        resolve({ code, reason: reasonBuf.toString("utf8") });
+      });
+    });
+    ws.on("message", (data) => {
+      const frame = parseJsonRecord(rawDataToUtf8(data));
+      this.frames.push(frame);
+      for (let i = this.#waiters.length - 1; i >= 0; i--) {
+        const w = this.#waiters[i];
+        if (w !== undefined && w.pred(frame)) {
+          this.#waiters.splice(i, 1);
+          w.resolve(frame);
+        }
+      }
+    });
+  }
+
+  static async connect(
+    url: string,
+    token?: string,
+  ): Promise<FullHostWireClient> {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(
+        url,
+        token === undefined
+          ? undefined
+          : { headers: { authorization: `Bearer ${token}` } },
+      );
+      ws.once("open", () => {
+        resolve(new FullHostWireClient(ws));
+      });
+      ws.once("error", (err) => {
+        reject(err);
+      });
+    });
+  }
+
+  send(obj: Record<string, unknown>): void {
+    this.ws.send(JSON.stringify(obj));
+  }
+
+  async waitForFrame(
+    pred: (f: Record<string, unknown>) => boolean,
+    timeoutMs = 10_000,
+    startIndex = 0,
+  ): Promise<Record<string, unknown>> {
+    for (let i = startIndex; i < this.frames.length; i++) {
+      const f = this.frames[i];
+      if (f !== undefined && pred(f)) {
+        return f;
+      }
+    }
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        pred,
+        resolve: (f: Record<string, unknown>) => {
+          clearTimeout(timer);
+          resolve(f);
+        },
+      };
+      const timer = setTimeout(() => {
+        const idx = this.#waiters.indexOf(waiter);
+        if (idx !== -1) {
+          this.#waiters.splice(idx, 1);
+        }
+        const tail = JSON.stringify(this.frames.slice(-6));
+        reject(
+          new Error(
+            `timed out waiting for wire frame (received ${String(this.frames.length)}: ${tail})`,
+          ),
+        );
+      }, timeoutMs);
+      this.#waiters.push(waiter);
+    });
+  }
+
+  async hello(): Promise<Record<string, unknown>> {
+    this.send({ op: "hello", protocolVersion: PROTOCOL_VERSION });
+    return this.waitForFrame((f) => f.type === "hello" || f.type === "error");
+  }
+
+  async call(
+    target: string,
+    action: string,
+    args?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const requestId = `req-${String(this.#nextReq++)}`;
+    this.send({
+      op: "call",
+      target,
+      action,
+      ...(args === undefined ? {} : { args }),
+      requestId,
+    });
+    return this.waitForFrame(
+      (f) => f.type === "reply" && f.requestId === requestId,
+    );
+  }
+
+  async callOk(
+    target: string,
+    action: string,
+    args?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const reply = await this.call(target, action, args);
+    expect(reply.ok).toBe(true);
+    return reply;
+  }
+
+  subscribe(target: string): void {
+    this.send({ op: "subscribe", target });
+  }
+
+  async close(): Promise<void> {
+    if (this.ws.readyState === WebSocket.OPEN) {
+      this.ws.close(1000, "done");
+    }
+    await this.closePromise;
+  }
+}
+
+describe.skipIf(process.platform === "win32")(
+  "N7 Full-Surface Standalone Blood Host E2E (zero Node Host, zero OAR)",
+  () => {
+    const dirs: string[] = [];
+    const children: ChildProcess[] = [];
+
+    afterEach(async () => {
+      for (const child of children.splice(0)) {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+          await new Promise<void>((resolve) => {
+            child.once("exit", () => {
+              resolve();
+            });
+          });
+        }
+      }
+      for (const dir of dirs.splice(0)) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    function makeTempDir(prefix: string): string {
+      const dir = mkdtempSync(`${tempBaseDir}/${prefix}`);
+      dirs.push(dir);
+      return dir;
+    }
+
+    async function bootFullBloodHost(opts: {
+      dataDir: string;
+      readyFile: string;
+      authToken: string;
+    }): Promise<{
+      child: ChildProcess;
+      port: number;
+      exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+      output: () => string;
+    }> {
+      const args: string[] = [
+        "host",
+        "--data-dir",
+        opts.dataDir,
+        "--migrations-dir",
+        migrationsDir,
+        "--port",
+        "0",
+        "--ready-file",
+        opts.readyFile,
+        "--auth-token",
+        opts.authToken,
+        "--acp-cmd",
+        process.execPath,
+        "--acp-arg",
+        mockAcpAgentPath,
+        "--acp-arg",
+        "--load-session",
+        "--plugin-cmd",
+        process.execPath,
+        "--plugin-arg",
+        "--experimental-strip-types",
+        "--plugin-arg",
+        pluginHostScriptPath,
+        "--plugin-arg",
+        "--worker",
+      ];
+
+      const child = spawn(bloodServerBin, args, {
+        cwd: repoRoot,
+        env: bloodEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      children.push(child);
+      let combined = "";
+      child.stdout.on("data", (chunk: Buffer) => {
+        combined += chunk.toString("utf8");
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        combined += chunk.toString("utf8");
+      });
+      const exited = new Promise<{
+        code: number | null;
+        signal: NodeJS.Signals | null;
+      }>((resolve) => {
+        child.once("exit", (code, signal) => {
+          resolve({ code, signal });
+        });
+      });
+
+      await vi.waitFor(
+        () => {
+          if (child.exitCode !== null) {
+            throw new Error(
+              `yuki-server host exited early (${String(child.exitCode)}): ${combined}`,
+            );
+          }
+          expect(existsSync(opts.readyFile)).toBe(true);
+        },
+        { timeout: 10_000, interval: 25 },
+      );
+
+      const ready = parseJsonRecord(readFileSync(opts.readyFile, "utf8"));
+      return {
+        child,
+        port: numberField(ready, "port"),
+        exited,
+        output: () => combined,
+      };
+    }
+
+    const test = it.skipIf(!requireBloodBin && !existsSync(bloodServerBin));
+
+    test("Full single-binary Blood Host converges Chat, Tasks/Swarms, Schedules, Memory, Library, PTY, Isolated JS Plugins (SIGKILL mid-chat!), Settings/Workspaces, SIGTERM reap & restart recovery", async () => {
+      expect(existsSync(bloodServerBin)).toBe(true);
+      const dataDir = makeTempDir("yuki-n7-full-data-");
+      const workDir = makeTempDir("yuki-n7-full-work-");
+      const gitRepoDir = makeTempDir("yuki-n7-full-git-");
+      const secretToken = "yuki-full-surface-secret-token-2026";
+
+      // Prepare a real temporary git repo with an ignored file for live `keepIgnoredFiles` recheck.
+      execFileSync("git", ["init", "-q"], { cwd: gitRepoDir });
+      execFileSync("git", ["config", "user.email", "test@yuki.local"], {
+        cwd: gitRepoDir,
+      });
+      execFileSync("git", ["config", "user.name", "Yuki Test"], {
+        cwd: gitRepoDir,
+      });
+      writeFileSync(`${gitRepoDir}/.gitignore`, "secret.local\n");
+      writeFileSync(`${gitRepoDir}/README.md`, "clean\n");
+      execFileSync("git", ["add", ".gitignore", "README.md"], {
+        cwd: gitRepoDir,
+      });
+      execFileSync("git", ["commit", "-q", "-m", "init"], {
+        cwd: gitRepoDir,
+      });
+      writeFileSync(`${gitRepoDir}/secret.local`, "do-not-lose\n");
+
+      // ------------------------------------------------------------------
+      // 1. Boot ONE compiled `yuki-server host` (ZERO Node Host, ZERO OAR!)
+      // ------------------------------------------------------------------
+      const host1 = await bootFullBloodHost({
+        dataDir,
+        readyFile: `${dataDir}/ready-1.json`,
+        authToken: secretToken,
+      });
+      const httpBase = `http://127.0.0.1:${String(host1.port)}`;
+      const wsUrl = `ws://127.0.0.1:${String(host1.port)}/ws`;
+
+      // Auth gate: `/up` open, `/api/v1/ops` & `/ws` fail-closed 401 without valid token.
+      const upRes = await fetch(`${httpBase}/up`);
+      expect(upRes.status).toBe(200);
+      const opsNoAuth = await fetch(`${httpBase}/api/v1/ops`);
+      expect(opsNoAuth.status).toBe(401);
+      await expect(FullHostWireClient.connect(wsUrl)).rejects.toThrow(/401/u);
+
+      // Connect over RFC 6455 WebSocket Wire -> verify EVERY op in honest `hello.ops`.
+      const client = await FullHostWireClient.connect(wsUrl, secretToken);
+      const hello = await client.hello();
+      expect(hello).toMatchObject({
+        type: "hello",
+        protocolVersion: PROTOCOL_VERSION,
+        heartbeat: true,
+      });
+      const advertisedOps = arrayField(hello, "ops").map((entry) => {
+        if (!isRecord(entry)) {
+          throw new TypeError("op descriptor must be object");
+        }
+        return stringField(entry, "name");
+      });
+      expect(advertisedOps).toHaveLength(EXPECTED_HONEST_OPS.length);
+      for (const opName of EXPECTED_HONEST_OPS) {
+        expect(advertisedOps).toContain(opName);
+      }
+      // Unimplemented Node-only ops MUST NEVER be advertised.
+      expect(advertisedOps).not.toContain("upgrade.apply");
+      expect(advertisedOps).not.toContain("ssh.connect");
+
+      // ------------------------------------------------------------------
+      // 2. Projects, Conversations, Chat + Tool Approval + Mid-Turn Cancel
+      // ------------------------------------------------------------------
+      await client.callOk("projects", "create", {
+        id: "proj-a",
+        name: "Project Alpha",
+      });
+      await client.callOk("projects", "create", {
+        id: "proj-b",
+        name: "Project Beta",
+      });
+      await client.callOk("conversations", "create", {
+        id: "conv-a",
+        projectId: "proj-a",
+        name: "Alpha Chat",
+      });
+      await client.callOk("conversations", "create", {
+        id: "conv-b",
+        projectId: "proj-b",
+        name: "Beta Chat",
+      });
+
+      client.subscribe("conversations.conv-a");
+      client.subscribe("conversations.conv-b");
+      client.subscribe("schedules");
+      client.subscribe("terminals");
+
+      // Approved tool call on Project A
+      const mark1 = client.frames.length;
+      const send1 = await client.call("chat", "send", {
+        conversationId: "conv-a",
+        text: "usage-tool:full-approved.txt:110:40",
+        cwd: workDir,
+      });
+      expect(send1.ok).toBe(true);
+      const sessA = stringField(recordField(send1, "result"), "sessionId");
+      const turn1Id = stringField(recordField(send1, "result"), "turnId");
+
+      const permEv = await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "conversations.conv-a" &&
+          f.name === "permission:request",
+        8000,
+        mark1,
+      );
+      const reqId = stringField(recordField(permEv, "data"), "requestId");
+      await client.callOk("chat", "approve", {
+        sessionId: sessA,
+        turnId: turn1Id,
+        requestId: reqId,
+        decision: "allow_once",
+      });
+      const turn1Done = await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "conversations.conv-a" &&
+          f.name === "chat:turn_ended",
+        8000,
+        mark1,
+      );
+      expect(recordField(turn1Done, "data")).toMatchObject({
+        status: "completed",
+        committed: true,
+      });
+      expect(existsSync(`${workDir}/full-approved.txt`)).toBe(true);
+
+      // Chat turns with distinctive searchable markers & secret for Memory sync/redaction test
+      const secretValue = "sk-proj-abc1234567890SECRETTOKEN9876543210";
+      const memMarkA = client.frames.length;
+      await client.callOk("chat", "send", {
+        conversationId: "conv-a",
+        text: `delayed-turn:15:30:10:zephyr-alpha-9142 token=${secretValue}`,
+        cwd: workDir,
+      });
+      await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "conversations.conv-a" &&
+          f.name === "chat:turn_ended",
+        8000,
+        memMarkA,
+      );
+
+      const memMarkB = client.frames.length;
+      await client.callOk("chat", "send", {
+        conversationId: "conv-b",
+        text: "delayed-turn:15:30:10:zephyr-beta-7731 confidential-beta",
+        cwd: workDir,
+      });
+      await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "conversations.conv-b" &&
+          f.name === "chat:turn_ended",
+        8000,
+        memMarkB,
+      );
+
+      // Mid-turn cancel -> 0 orphan ACP children
+      const gcPidFile = `${workDir}/cancel-gc.pid`;
+      const cancelMark = client.frames.length;
+      const sendCancel = await client.call("chat", "send", {
+        conversationId: "conv-b",
+        text: `slow-subchild:${gcPidFile}`,
+        cwd: workDir,
+      });
+      expect(sendCancel.ok).toBe(true);
+      const sessB = stringField(recordField(sendCancel, "result"), "sessionId");
+      const acpChildPid = numberField(
+        recordField(sendCancel, "result"),
+        "childPid",
+      );
+      await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "conversations.conv-b" &&
+          f.name === "permission:request",
+        8000,
+        cancelMark,
+      );
+      await vi.waitFor(
+        () => {
+          expect(existsSync(gcPidFile)).toBe(true);
+        },
+        { timeout: 5000, interval: 25 },
+      );
+      const gcPid = Number(readFileSync(gcPidFile, "utf8").trim());
+      const cancelRes = await client.call("chat", "cancel", {
+        sessionId: sessB,
+      });
+      expect(cancelRes.ok).toBe(true);
+      await vi.waitFor(
+        () => {
+          expect(isPidAlive(acpChildPid)).toBe(false);
+          expect(isPidAlive(gcPid)).toBe(false);
+        },
+        { timeout: 5000, interval: 25 },
+      );
+
+      // ------------------------------------------------------------------
+      // 3. Tasks (`tasks.gate`, `tasks.cleanupLock`) & Swarms (`swarms.post`, `swarms.stopAll`)
+      // ------------------------------------------------------------------
+      await client.callOk("tasks", "create", {
+        id: "task-base",
+        projectId: "proj-a",
+        title: "Base Task",
+      });
+      await client.callOk("tasks", "create", {
+        id: "task-dep",
+        projectId: "proj-a",
+        title: "Dependent Task",
+      });
+
+      const gateWaiting = await client.call("tasks", "gate", {
+        taskId: "task-dep",
+        addDependsOnId: "task-base",
+        requireDone: true,
+      });
+      expect(gateWaiting).toMatchObject({
+        ok: true,
+        result: { gate: "waiting", waitingOn: ["task-base"] },
+      });
+      // Cycle must be rejected!
+      const gateCycle = await client.call("tasks", "gate", {
+        taskId: "task-base",
+        addDependsOnId: "task-dep",
+      });
+      expect(gateCycle).toMatchObject({
+        ok: false,
+        problem: { code: "invalid_dependency" },
+      });
+      await client.callOk("tasks", "complete", {
+        taskId: "task-base",
+        status: "done",
+      });
+      const gateResolved = await client.call("tasks", "gate", {
+        taskId: "task-dep",
+      });
+      expect(gateResolved).toMatchObject({
+        ok: true,
+        result: { gate: "resolved", waitingOn: [] },
+      });
+
+      // Non-reentrant cleanup lock (PM 131)
+      const lockAcq = await client.call("tasks", "cleanupLock", {
+        taskId: "task-base",
+        mode: "acquire",
+      });
+      expect(lockAcq.ok).toBe(true);
+      const lockToken = numberField(recordField(lockAcq, "result"), "token");
+      const lockDup = await client.call("tasks", "cleanupLock", {
+        taskId: "task-base",
+        mode: "acquire",
+      });
+      expect(lockDup).toMatchObject({
+        ok: false,
+        problem: { code: "cleanup_locked" },
+      });
+      const lockWrongRel = await client.call("tasks", "cleanupLock", {
+        taskId: "task-base",
+        mode: "release",
+        token: lockToken + 999,
+      });
+      expect(lockWrongRel).toMatchObject({
+        ok: false,
+        problem: { code: "invalid_lock_token" },
+      });
+      await client.callOk("tasks", "cleanupLock", {
+        taskId: "task-base",
+        mode: "release",
+        token: lockToken,
+      });
+
+      // Swarm board-tail fence (PM 132)
+      const swPost1 = await client.call("swarms", "post", {
+        swarmId: "swarm-1",
+        taskId: "task-dep",
+        agent: "coordinator",
+        to: ["worker-1"],
+        text: "pre-stop instruction",
+      });
+      expect(swPost1).toMatchObject({
+        ok: true,
+        result: {
+          seq: 1,
+          paused: false,
+          pending: { "worker-1": [1] },
+        },
+      });
+      const swStop = await client.call("swarms", "stopAll", {
+        swarmId: "swarm-1",
+      });
+      expect(swStop).toMatchObject({
+        ok: true,
+        result: { paused: true, boardTail: 1, stopEpoch: 1 },
+      });
+      // Post-stop human ("you") post unpauses and delivers ONLY seq 2 (seq 1 suppressed forever!)
+      const swPost2 = await client.call("swarms", "post", {
+        swarmId: "swarm-1",
+        agent: "you",
+        to: ["worker-1"],
+        text: "resume with new scope",
+      });
+      expect(swPost2).toMatchObject({
+        ok: true,
+        result: {
+          seq: 2,
+          paused: false,
+          pending: { "worker-1": [2] },
+        },
+      });
+
+      // ------------------------------------------------------------------
+      // 4. Schedules (in-process Blood ACP, zero OAR, idempotency, pause/delete revocation)
+      // ------------------------------------------------------------------
+      const schCreate = await client.call("schedules", "create", {
+        id: "sched-nightly",
+        name: "Nightly Blood Check",
+        prompt: "delayed-turn:25:60:15:schedule-blood-acp-ok",
+        cron: "0 * * * *",
+        projectId: "proj-a",
+      });
+      expect(schCreate).toMatchObject({
+        ok: true,
+        result: { id: "sched-nightly", status: "active" },
+      });
+
+      const schMark = client.frames.length;
+      const schTrig1 = await client.call("schedules", "trigger", {
+        scheduleId: "sched-nightly",
+        idempotencyKey: "slot-001",
+        cwd: workDir,
+      });
+      expect(schTrig1).toMatchObject({
+        ok: true,
+        result: {
+          scheduleId: "sched-nightly",
+          scheduleRunId: "srun-sched-nightly-slot-001",
+          deduplicated: false,
+        },
+      });
+      const schDoneEv = await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "schedules" &&
+          f.name === "schedule:run_completed",
+        8000,
+        schMark,
+      );
+      expect(recordField(schDoneEv, "data")).toMatchObject({
+        scheduleId: "sched-nightly",
+        scheduleRunId: "srun-sched-nightly-slot-001",
+        status: "completed",
+      });
+      expect(stringField(recordField(schDoneEv, "data"), "text")).toContain(
+        "schedule-blood-acp-ok",
+      );
+
+      // Idempotent replay with same `idempotencyKey` MUST NOT spawn a second ACP run!
+      const schTrigDup = await client.call("schedules", "trigger", {
+        scheduleId: "sched-nightly",
+        idempotencyKey: "slot-001",
+        cwd: workDir,
+      });
+      expect(schTrigDup).toMatchObject({
+        ok: true,
+        result: {
+          deduplicated: true,
+          scheduleRunId: "srun-sched-nightly-slot-001",
+          status: "completed",
+        },
+      });
+
+      // Pause revocation + Delete revocation
+      await client.callOk("schedules", "pause", {
+        scheduleId: "sched-nightly",
+      });
+      expect(
+        await client.call("schedules", "trigger", {
+          scheduleId: "sched-nightly",
+          idempotencyKey: "slot-002",
+        }),
+      ).toMatchObject({
+        ok: false,
+        problem: { code: "schedule_paused" },
+      });
+      // Create a second active schedule that stays persisted across restart, delete the first.
+      await client.callOk("schedules", "create", {
+        id: "sched-persisted",
+        name: "Persisted Schedule",
+        prompt: "ping",
+        cron: "*/15 * * * *",
+        projectId: "proj-a",
+      });
+      await client.callOk("schedules", "delete", {
+        scheduleId: "sched-nightly",
+      });
+      expect(
+        await client.call("schedules", "trigger", {
+          scheduleId: "sched-nightly",
+        }),
+      ).toMatchObject({
+        ok: false,
+        problem: { code: "not_found" },
+      });
+
+      // ------------------------------------------------------------------
+      // 5. Memory (`memory.sync`, `memory.search` scope isolation + redaction, `memory.status`)
+      // ------------------------------------------------------------------
+      const memSync = await client.call("memory", "sync");
+      expect(memSync.ok).toBe(true);
+      expect(
+        numberField(recordField(memSync, "result"), "syncedEvents"),
+      ).toBeGreaterThanOrEqual(4);
+
+      const memSearchA = await client.call("memory", "search", {
+        query: "zephyr-alpha-9142",
+        authorizedScopes: ["project:proj-a"],
+      });
+      expect(memSearchA.ok).toBe(true);
+      const searchARes = recordField(memSearchA, "result");
+      expect(arrayField(searchARes, "clues").length).toBeGreaterThanOrEqual(1);
+      const searchAText = stringField(searchARes, "text");
+      expect(searchAText).toContain("zephyr-alpha-9142");
+      // Raw secret MUST be redacted before storage!
+      expect(searchAText).not.toContain(secretValue);
+
+      // Strict project scope isolation: Project A cannot see Project B's memory!
+      const memSearchCross = await client.call("memory", "search", {
+        query: "zephyr-beta-7731",
+        authorizedScopes: ["project:proj-a"],
+      });
+      expect(memSearchCross.ok).toBe(true);
+      expect(
+        arrayField(recordField(memSearchCross, "result"), "clues"),
+      ).toHaveLength(0);
+
+      const memStatus = await client.call("memory", "status");
+      expect(memStatus.ok).toBe(true);
+      expect(
+        numberField(recordField(memStatus, "result"), "redactedEvents"),
+      ).toBeGreaterThanOrEqual(1);
+
+      // ------------------------------------------------------------------
+      // 6. Machine Library (Machine A vs Machine B strict SQLite isolation)
+      // ------------------------------------------------------------------
+      await client.callOk("library.mcp", "upsert", {
+        machineId: "machine-a",
+        serverId: "mcp-a1",
+        name: "postgres-alpha",
+        command: "npx",
+        args: ["-y", "mcp-pg"],
+      });
+      await client.callOk("library.mcp", "upsert", {
+        machineId: "machine-b",
+        serverId: "mcp-b1",
+        name: "redis-beta",
+        command: "npx",
+        args: ["-y", "mcp-redis"],
+      });
+      await client.callOk("library.skills", "upsert", {
+        machineId: "machine-a",
+        skillId: "skill-alpha",
+        folderName: "skill-alpha",
+        description: "Alpha machine skill",
+      });
+      await client.callOk("library.skills", "upsert", {
+        machineId: "machine-b",
+        skillId: "skill-beta",
+        folderName: "skill-beta",
+        description: "Beta machine skill",
+      });
+
+      const mcpA = await client.call("library.mcp", "list", {
+        machineId: "machine-a",
+      });
+      expect(mcpA).toMatchObject({
+        ok: true,
+        result: {
+          machineId: "machine-a",
+          tablesSeparated: true,
+          servers: [{ serverId: "mcp-a1", name: "postgres-alpha" }],
+        },
+      });
+      const mcpB = await client.call("library.mcp", "list", {
+        machineId: "machine-b",
+      });
+      expect(mcpB).toMatchObject({
+        ok: true,
+        result: {
+          machineId: "machine-b",
+          tablesSeparated: true,
+          servers: [{ serverId: "mcp-b1", name: "redis-beta" }],
+        },
+      });
+      const skillsA = await client.call("library.skills", "list", {
+        machineId: "machine-a",
+      });
+      expect(skillsA).toMatchObject({
+        ok: true,
+        result: {
+          machineId: "machine-a",
+          count: 1,
+          tablesSeparated: true,
+          skills: [{ skillId: "skill-alpha" }],
+        },
+      });
+      const skillsB = await client.call("library.skills", "list", {
+        machineId: "machine-b",
+      });
+      expect(skillsB).toMatchObject({
+        ok: true,
+        result: {
+          machineId: "machine-b",
+          count: 1,
+          tablesSeparated: true,
+          skills: [{ skillId: "skill-beta" }],
+        },
+      });
+
+      // ------------------------------------------------------------------
+      // 7. Live Interactive PTY Terminal (`stty raw -echo`, resize, Wire data/exit, 0 zombies)
+      // ------------------------------------------------------------------
+      const ptyMark = client.frames.length;
+      const ptyOpen = await client.call("terminal", "open", {
+        terminalId: "pty-main",
+        command: "/bin/sh",
+        cwd: workDir,
+        cols: 80,
+        rows: 24,
+      });
+      expect(ptyOpen.ok).toBe(true);
+      const ptyPid = numberField(recordField(ptyOpen, "result"), "pid");
+      expect(isPidAlive(ptyPid)).toBe(true);
+
+      await client.callOk("terminal", "write", {
+        terminalId: "pty-main",
+        data: "stty raw -echo\n",
+      });
+      await client.callOk("terminal", "resize", {
+        terminalId: "pty-main",
+        cols: 112,
+        rows: 34,
+      });
+      await client.callOk("terminal", "write", {
+        terminalId: "pty-main",
+        data: "printf 'SZ=%s;PTY_OK_77\\n' \"$(stty size)\"\n",
+      });
+
+      let ptyAccum = "";
+      await vi.waitFor(
+        () => {
+          ptyAccum = client.frames
+            .slice(ptyMark)
+            .filter(
+              (f) =>
+                f.type === "event" &&
+                f.target === "terminals" &&
+                f.name === "terminal:data",
+            )
+            .map((f) => stringField(recordField(f, "data"), "data"))
+            .join("");
+          expect(ptyAccum).toContain("SZ=34 112;PTY_OK_77");
+        },
+        { timeout: 8000, interval: 25 },
+      );
+
+      const ptyClose = await client.call("terminal", "close", {
+        terminalId: "pty-main",
+      });
+      expect(ptyClose).toMatchObject({
+        ok: true,
+        result: { terminalId: "pty-main", reaped: true },
+      });
+      await vi.waitFor(
+        () => {
+          expect(isPidAlive(ptyPid)).toBe(false);
+        },
+        { timeout: 5000, interval: 25 },
+      );
+
+      // ------------------------------------------------------------------
+      // 8. Isolated JS Plugin Host: lazy spawn -> SIGKILL MID-CHAT -> chat finishes cleanly -> respawn!
+      // ------------------------------------------------------------------
+      const plugStatusBefore = await client.call("plugins", "status");
+      expect(plugStatusBefore).toMatchObject({
+        ok: true,
+        result: { running: false, workerPid: null, crashCount: 0 },
+      });
+
+      const plugAct = await client.call("plugins", "activate", {
+        pluginId: "plug.echo",
+        name: "Echo Plugin",
+        version: "1.0.0",
+        behavior: "echo",
+        subId: "sub-echo-1",
+        subKind: "wire:op",
+        subTarget: "echo.ping",
+      });
+      expect(plugAct.ok).toBe(true);
+      const plugActRes = recordField(plugAct, "result");
+      const workerPid1 = numberField(plugActRes, "workerPid");
+      const gen1 = numberField(plugActRes, "generation");
+      expect(workerPid1).toBeGreaterThan(0);
+      expect(isPidAlive(workerPid1)).toBe(true);
+
+      const plugInv1 = await client.call("plugins", "invoke", {
+        pluginId: "plug.echo",
+        action: "ping",
+        payload: "before-kill",
+      });
+      expect(plugInv1).toMatchObject({
+        ok: true,
+        result: {
+          status: "ok",
+          output: "ok:plug.echo:ping:before-kill",
+          workerPid: workerPid1,
+        },
+      });
+
+      // Start a LIVE Blood ACP chat turn (400ms delay), then SIGKILL the JS plugin worker mid-turn!
+      const midChatMark = client.frames.length;
+      const midChatSend = await client.call("chat", "send", {
+        conversationId: "conv-a",
+        text: "delayed-turn:350:55:25:chat-survived-plugin-sigkill",
+        cwd: workDir,
+      });
+      expect(midChatSend.ok).toBe(true);
+
+      // Kill ONLY the isolated JS plugin worker while Blood ACP chat turn is actively running!
+      process.kill(workerPid1, "SIGKILL");
+      // Wait for kernel to deliver SIGKILL (child enters zombie 'Z' state or disappears).
+      await vi.waitFor(
+        () => {
+          if (!isPidAlive(workerPid1)) {
+            return;
+          }
+          const stat = readFileSync(`/proc/${String(workerPid1)}/stat`, "utf8");
+          const closeParen = stat.lastIndexOf(")");
+          const stateChar = stat.slice(closeParen + 2, closeParen + 3);
+          expect(stateChar).toBe("Z");
+        },
+        { timeout: 3000, interval: 15 },
+      );
+
+      // Plugin invoke faults cleanly inside the fault boundary and reaps the killed worker;
+      // Blood Host stays 100% alive!
+      const plugFault = await client.call("plugins", "invoke", {
+        pluginId: "plug.echo",
+        action: "ping",
+        payload: "after-kill",
+      });
+      expect(plugFault).toMatchObject({
+        ok: false,
+        problem: { code: "plugin_fault" },
+      });
+      await vi.waitFor(
+        () => {
+          expect(isPidAlive(workerPid1)).toBe(false);
+        },
+        { timeout: 3000, interval: 15 },
+      );
+
+      // Prove the in-flight Blood ACP chat turn COMPLETED CLEANLY without interruption!
+      const midChatDone = await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "conversations.conv-a" &&
+          f.name === "chat:turn_ended",
+        8000,
+        midChatMark,
+      );
+      expect(recordField(midChatDone, "data")).toMatchObject({
+        sessionId: sessA,
+        status: "completed",
+        committed: true,
+      });
+      expect(stringField(recordField(midChatDone, "data"), "text")).toContain(
+        "chat-survived-plugin-sigkill",
+      );
+
+      // Next plugin invoke lazily respawns a BRAND-NEW worker PID and succeeds!
+      const plugRespawn = await client.call("plugins", "invoke", {
+        pluginId: "plug.echo",
+        action: "ping",
+        payload: "recovered",
+      });
+      expect(plugRespawn.ok).toBe(true);
+      const respawnRes = recordField(plugRespawn, "result");
+      const workerPid2 = numberField(respawnRes, "workerPid");
+      expect(workerPid2).toBeGreaterThan(0);
+      expect(workerPid2).not.toBe(workerPid1);
+      expect(stringField(respawnRes, "output")).toBe(
+        "ok:plug.echo:ping:recovered",
+      );
+      expect(numberField(respawnRes, "crashCount")).toBeGreaterThanOrEqual(1);
+
+      // Disable tears down subscriptions & rejects stale generation token
+      const plugDisable = await client.call("plugins", "disable", {
+        pluginId: "plug.echo",
+      });
+      expect(plugDisable).toMatchObject({
+        ok: true,
+        result: { disabled: true, removedSubscriptions: 1 },
+      });
+      expect(
+        await client.call("plugins", "invoke", {
+          pluginId: "plug.echo",
+          generation: gen1,
+          action: "ping",
+          payload: "stale",
+        }),
+      ).toMatchObject({
+        ok: false,
+        problem: { code: "stale_generation" },
+      });
+
+      // ------------------------------------------------------------------
+      // 9. Settings & Workspaces (live pre-delete `keepIgnoredFiles` recheck)
+      // ------------------------------------------------------------------
+      await client.callOk("settings", "set", {
+        key: "keepIgnoredFiles",
+        value: true,
+      });
+      const wsKept = await client.call("workspaces", "status", {
+        path: gitRepoDir,
+      });
+      expect(wsKept).toMatchObject({
+        ok: true,
+        result: {
+          exists: true,
+          clean: true,
+          settingKeepIgnored: true,
+          effectiveKeepIgnored: true,
+          verdict: "ignored_files",
+          canRemove: false,
+        },
+      });
+      expect(
+        numberField(recordField(wsKept, "result"), "ignoredAtRiskCount"),
+      ).toBeGreaterThanOrEqual(1);
+
+      // Toggle live setting to false -> immediate pre-delete recheck allows removal!
+      await client.callOk("settings", "set", {
+        key: "keepIgnoredFiles",
+        value: false,
+      });
+      const wsAllow = await client.call("workspaces", "status", {
+        path: gitRepoDir,
+      });
+      expect(wsAllow).toMatchObject({
+        ok: true,
+        result: {
+          settingKeepIgnored: false,
+          effectiveKeepIgnored: false,
+          verdict: "remove",
+          canRemove: true,
+        },
+      });
+
+      // Open a live PTY right before SIGTERM to verify SIGTERM reaps BOTH PTY AND JS plugin worker (0 orphans!)
+      const ptyBeforeStop = await client.call("terminal", "open", {
+        terminalId: "pty-sigterm",
+        command: "/bin/sh",
+        cwd: workDir,
+        cols: 80,
+        rows: 24,
+      });
+      const ptySigtermPid = numberField(
+        recordField(ptyBeforeStop, "result"),
+        "pid",
+      );
+      expect(isPidAlive(ptySigtermPid)).toBe(true);
+      expect(isPidAlive(workerPid2)).toBe(true);
+
+      // ------------------------------------------------------------------
+      // 10. Graceful SIGTERM reap (0 orphans!) -> Restart Recovery -> Node db.ts Cross-Read
+      // ------------------------------------------------------------------
+      await client.close();
+      host1.child.kill("SIGTERM");
+      expect(await host1.exited).toEqual({ code: 0, signal: null });
+
+      await vi.waitFor(
+        () => {
+          expect(isPidAlive(ptySigtermPid)).toBe(false);
+          expect(isPidAlive(workerPid2)).toBe(false);
+        },
+        { timeout: 5000, interval: 25 },
+      );
+
+      // Restart `yuki-server host` on the EXACT SAME `dataDir` and verify ALL persisted state!
+      const host2 = await bootFullBloodHost({
+        dataDir,
+        readyFile: `${dataDir}/ready-2.json`,
+        authToken: secretToken,
+      });
+      const client2 = await FullHostWireClient.connect(
+        `ws://127.0.0.1:${String(host2.port)}/ws`,
+        secretToken,
+      );
+      const hello2 = await client2.hello();
+      expect(hello2.type).toBe("hello");
+
+      const persistedSetting = await client2.call("settings", "get", {
+        key: "keepIgnoredFiles",
+      });
+      expect(persistedSetting).toMatchObject({
+        ok: true,
+        result: { exists: true, value: "false" },
+      });
+      const persistedSchedules = await client2.call("schedules", "list");
+      const schedulesResult = recordField(persistedSchedules, "result");
+      expect(arrayField(schedulesResult, "schedules")).toHaveLength(1);
+      const persistedMcp = await client2.call("library.mcp", "list", {
+        machineId: "machine-a",
+      });
+      expect(persistedMcp).toMatchObject({
+        ok: true,
+        result: { servers: [{ serverId: "mcp-a1" }] },
+      });
+      const persistedMemory = await client2.call("memory", "search", {
+        query: "zephyr-alpha-9142",
+        authorizedScopes: ["project:proj-a"],
+      });
+      const persistedMemRes = recordField(persistedMemory, "result");
+      expect(
+        arrayField(persistedMemRes, "clues").length,
+      ).toBeGreaterThanOrEqual(1);
+
+      await client2.close();
+      host2.child.kill("SIGTERM");
+      expect(await host2.exited).toEqual({ code: 0, signal: null });
+
+      // Node `db.ts` cross-read verification on `yuki.sqlite` (84 migrations, integrity_check=ok, fk_check=[])
+      const db = openDatabase(`${dataDir}/yuki.sqlite`);
+      try {
+        expect(db.prepare("PRAGMA integrity_check").get()).toEqual({
+          integrity_check: "ok",
+        });
+        expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        expect(applyMigrations(db, loadMigrations(migrationsDir))).toEqual([]);
+      } finally {
+        db.close();
+      }
+    }, 45_000);
+  },
+);

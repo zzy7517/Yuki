@@ -21,6 +21,8 @@ pub struct HostBootConfig {
     pub auth_token: Option<str> = .None
     pub acp_cmd: Option<str> = .None
     pub acp_args: Vec<str> = []
+    pub plugin_cmd: Option<str> = .None
+    pub plugin_args: Vec<str> = []
 }
 
 @derive(Copy, Eq)
@@ -482,7 +484,7 @@ priv fn host_dispatch_http(
     body: str,
     mut out: std.bytes.Bytes,
     mut out_events: Vec<HostWireOutboundEvent>,
-) needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if method == "GET" && path == "/up" {
         host_write_http_response(mut out, 200u16, "OK", "text/plain; charset=utf-8", "ok\n")
         return
@@ -649,7 +651,7 @@ priv fn host_ws_handle_text(
     mut conn: HostHttpConn,
     text: str,
     mut out_events: Vec<HostWireOutboundEvent>,
-) -> bool needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let max_out = meta.ws_max_outbox_bytes
     let parsed = match try host_wire_decode_client_frame(text) {
         .Ok(f) => f,
@@ -679,7 +681,14 @@ priv fn host_ws_handle_text(
                 conn.ws_negotiated = true
                 let ops = host_api_ops()
                 let hello = host_wire_encode_hello(ops, state_json)
-                return host_ws_queue_text(mut conn.outbox, hello, max_out)
+                // Allow the one-time initial `hello` catalog + state snapshot up to at least 64 KiB
+                // when the outbox is empty, while every subsequent frame enforces `max_out` strictly.
+                let hello_cap = if conn.outbox.len() == 0 && max_out < 65_536u64 {
+                    65_536u64
+                } else {
+                    max_out
+                }
+                return host_ws_queue_text(mut conn.outbox, hello, hello_cap)
             },
             _ => {
                 let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_protocol_mismatch(), max_out)
@@ -735,7 +744,7 @@ priv fn host_process_ws_frames(
     meta: HostHttpMeta,
     mut conn: HostHttpConn,
     mut out_events: Vec<HostWireOutboundEvent>,
-) -> bool needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     loop {
         if conn.ws_closing {
             return true
@@ -788,7 +797,7 @@ priv fn host_try_handle_http(
     meta: HostHttpMeta,
     mut conn: HostHttpConn,
     mut out_events: Vec<HostWireOutboundEvent>,
-) -> bool needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if conn.mode == .WebSocket {
         return host_process_ws_frames(db, mut rt, meta, mut conn, mut out_events)
     }
@@ -1049,6 +1058,7 @@ pub fn host_boot_server(
     config: HostBootConfig,
 ) -> u8 needs {
     SqliteFfi,
+    PtyFfi,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
@@ -1231,6 +1241,8 @@ pub fn host_boot_server(
         config.acp_cmd,
         config.acp_args,
         config.data_dir,
+        config.plugin_cmd,
+        config.plugin_args,
     )
     let conns: Map<i32, HostHttpConn> = Map.new()
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
@@ -1451,11 +1463,12 @@ pub fn host_boot_server(
     0u8
 }
 
-/// CLI entrypoint for `yuki-server host --data-dir <dir> --migrations-dir <dir> --port <0|port> [--ready-file <path>] [--auth-token <tok>] [--acp-cmd <prog> --acp-arg <arg>...]`.
+/// CLI entrypoint for `yuki-server host --data-dir <dir> --migrations-dir <dir> --port <0|port> [--ready-file <path>] [--auth-token <tok>] [--acp-cmd <prog> --acp-arg <arg>...] [--plugin-cmd <prog> --plugin-arg <arg>...]`.
 pub fn host_run_cli(
     args: Vec<str>,
 ) -> u8 needs {
     SqliteFfi,
+    PtyFfi,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
@@ -1477,6 +1490,8 @@ pub fn host_run_cli(
     let auth_token: Option<str> = .None
     let acp_cmd: Option<str> = .None
     let acp_args: Vec<str> = []
+    let plugin_cmd: Option<str> = .None
+    let plugin_args: Vec<str> = []
 
     let parse_err: Option<ServerError> = try {
         let idx: u64 = 1
@@ -1608,6 +1623,18 @@ pub fn host_run_cli(
                 }
                 acp_args.push(args[idx + 1].clone())
                 idx += 2
+            } else if a == "--plugin-cmd" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--plugin-cmd requires a program path" }
+                }
+                plugin_cmd = .Some(args[idx + 1].clone())
+                idx += 2
+            } else if a == "--plugin-arg" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--plugin-arg requires a value" }
+                }
+                plugin_args.push(args[idx + 1].clone())
+                idx += 2
             } else {
                 fail ServerError.InvalidArg { detail: "unknown host argument '$a'" }
             }
@@ -1643,6 +1670,8 @@ pub fn host_run_cli(
         auth_token,
         acp_cmd,
         acp_args,
+        plugin_cmd,
+        plugin_args,
     }
     try {
         host_boot_server(cfg)?

@@ -178,6 +178,62 @@ pub fn host_base64_encode(src: [u8]) -> str {
     out.into_str_lossy()
 }
 
+priv fn host_b64_val(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_i32() + 26 }
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() + 52 }
+    if b == '+' { return 62 }
+    if b == '/' { return 63 }
+    -1
+}
+
+/// Decodes standard RFC 4648 Base64 into raw bytes in pure Blood.
+pub fn host_base64_decode(src: str) -> std.bytes.Bytes fails { ServerError } {
+    let n = src.len()
+    if n == 0 {
+        return std.bytes.Bytes.new()
+    }
+    if n % 4 != 0 {
+        fail ServerError.InvalidArg { detail: "invalid base64 length" }
+    }
+    let out = std.bytes.Bytes.with_capacity((n / 4) * 3)
+    let i: u64 = 0
+    while i < n {
+        let c0 = src.byte(i)
+        let c1 = src.byte(i + 1)
+        let c2 = src.byte(i + 2)
+        let c3 = src.byte(i + 3)
+        let v0 = host_b64_val(c0)
+        let v1 = host_b64_val(c1)
+        if v0 < 0 || v1 < 0 {
+            fail ServerError.InvalidArg { detail: "invalid base64 character" }
+        }
+        let pad2 = c2 == '='
+        let pad3 = c3 == '='
+        if pad2 && !pad3 {
+            fail ServerError.InvalidArg { detail: "invalid base64 padding" }
+        }
+        if (pad2 || pad3) && i + 4 != n {
+            fail ServerError.InvalidArg { detail: "base64 padding before end" }
+        }
+        let v2 = if pad2 { 0 } else { host_b64_val(c2) }
+        let v3 = if pad3 { 0 } else { host_b64_val(c3) }
+        if v2 < 0 || v3 < 0 {
+            fail ServerError.InvalidArg { detail: "invalid base64 character" }
+        }
+        let triple = (v0.to_u32() << 18) | (v1.to_u32() << 12) | (v2.to_u32() << 6) | v3.to_u32()
+        out.push_byte(((triple >> 16) & 0xFFu32).to_u8())
+        if !pad2 {
+            out.push_byte(((triple >> 8) & 0xFFu32).to_u8())
+        }
+        if !pad3 {
+            out.push_byte((triple & 0xFFu32).to_u8())
+        }
+        i += 4
+    }
+    out
+}
+
 /// Computes RFC 6455 `Sec-WebSocket-Accept` = `Base64(SHA-1(key || GUID))`.
 pub fn host_ws_accept_key(sec_ws_key: str) -> str {
     let trimmed = sec_ws_key.trim()

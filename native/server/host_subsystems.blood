@@ -1,0 +1,2284 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 6 N7 Full-Surface In-Process Subsystems (`host_subsystems.blood`)
+//
+// Embeds ALL real Blood domain engines inside standalone `yuki-server host`:
+// - Tasks & Swarms: `tasks_engine.blood` (`task_graph_gate`, `task_graph_check_edge`,
+//   `TaskCleanupLock` PM 131) + `swarms_engine.blood` (`SwarmRegistry`, `swarm_append_post`,
+//   `swarm_stop_all` PM 132 board-tail fence).
+// - Schedules: `schedules_engine.blood` (`sched_parse_cron`, `sched_next_run_utc`,
+//   `sched_after_run`) persisted in `yuki.sqlite` `schedule`/`schedule_run`.
+// - Memory: `memory_engine.blood` (`mem_init_schema`, `mem_sync_from_host`,
+//   `mem_precheck`, `mem_read_cursor`) in single-writer `<data-dir>/memory.sqlite`.
+// - Machine Library: `library_engine.blood` (`lib_init_schema`, `lib_mcp_upsert_server`,
+//   `lib_mcp_list_servers`, `lib_skill_upsert`, `lib_verify_table_separation`)
+//   in single-writer `<data-dir>/library.sqlite`.
+// - PTY Terminal: `pty_monitor.blood` (`PtySession`, non-blocking 1 KiB writes,
+//   `TIOCSWINSZ`/`SIGWINCH`, PM 169 exit drain deadline, verified process-group reap).
+// - Isolated JS Plugin Host: `extensions_serve.blood` + `extensions_engine.blood`
+//   on-demand supervisor (`blood-plugin-host.ts --worker`) in `<data-dir>/extensions.sqlite`.
+// - Workspaces & Settings: `setting` table in `yuki.sqlite` + live `keepIgnoredFiles`
+//   pre-delete recheck via `workspace_engine.blood` + `tasks_engine.blood`.
+// ============================================================================
+
+priv const HOST_PTY_WRITE_SLICE_BYTES: u64 = 1024
+priv const HOST_PTY_MAX_DRAIN_CHUNKS: u64 = 16
+priv const HOST_PTY_EXIT_DRAIN_NS: u64 = 150_000_000
+
+/// Live in-process PTY terminal tracked by `HostSubsystemsState`.
+priv struct HostLivePty {
+    terminal_id: str
+    pty: PtySession
+    write_buf: std.bytes.Bytes
+    cwd: str
+    cols: u16
+    rows: u16
+    exited_code: Option<i32>
+    exit_drain_deadline_ns: Option<u64>
+}
+
+/// Owned in-process subsystem state embedded inside `HostRuntimeState`.
+/// Owns live PTYs, optional JS plugin worker, and subsystem SQLite DBs,
+/// guaranteeing deterministic reaping, WAL checkpointing, and closing on shutdown.
+pub struct HostSubsystemsState {
+    pub data_dir: str
+    pub default_cwd: str
+    priv next_id: u64
+    pub cleanup_lock: TaskCleanupLock
+    pub swarms: SwarmRegistry
+    priv mem_db: Vec<SqliteDb>
+    priv lib_db: Vec<SqliteDb>
+    priv ext_db: Vec<SqliteDb>
+    priv ext_host: Vec<ExtServeHost>
+    priv ptys: Vec<HostLivePty>
+    pub plugin_cmd: Option<str>
+    pub plugin_args: Vec<str>
+}
+
+pub fn HostSubsystemsState.new(
+    data_dir: str,
+    default_cwd: str,
+    plugin_cmd: Option<str>,
+    plugin_args: Vec<str>,
+) -> HostSubsystemsState {
+    let pargs: Vec<str> = Vec.with_capacity(plugin_args.len())
+    for i in 0..plugin_args.len() {
+        pargs.push(plugin_args[i].clone())
+    }
+    HostSubsystemsState {
+        data_dir: data_dir.clone(),
+        default_cwd: default_cwd.clone(),
+        next_id: 1,
+        cleanup_lock: TaskCleanupLock.new(),
+        swarms: SwarmRegistry.new(),
+        mem_db: [],
+        lib_db: [],
+        ext_db: [],
+        ext_host: [],
+        ptys: [],
+        plugin_cmd: match plugin_cmd {
+            .Some(c) => .Some(c.clone()),
+            .None => .None,
+        },
+        plugin_args: pargs,
+    }
+}
+
+pub fn HostSubsystemsState.has_active_ptys(subs: HostSubsystemsState) -> bool {
+    !subs.ptys.is_empty()
+}
+
+priv fn subs_next_id(mut subs: HostSubsystemsState, prefix: str, now_ms: i64) -> str {
+    let n = subs.next_id
+    subs.next_id += 1
+    "$prefix-$now_ms-$n"
+}
+
+priv fn subs_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn subs_parse_str_array(doc: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if acp_json_opt_field(doc, key) is .Some(arr_c) {
+        let arr = arr_c
+        loop {
+            let .Some(item) = acp_json_next_elem(mut arr) else { break }
+            match try item.as_str() {
+                .Ok(s) => out.push(s),
+                .Err(_) => (),
+            }
+            continue
+        }
+    }
+    out
+}
+
+priv fn subs_opt_bool(doc: std.json.Cursor, key: str) -> Option<bool> {
+    try {
+        doc.opt_bool(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+// ============================================================================
+// Lazy Single-Writer Subsystem SQLite Openers (keeps yuki.sqlite 84-migration pure)
+// ============================================================================
+
+priv fn subs_ensure_mem_db(mut subs: HostSubsystemsState) needs { SqliteFfi } fails { ServerError } {
+    if subs.mem_db.len() > 0 {
+        return
+    }
+    let path = std.path.join(subs.data_dir, "memory.sqlite")
+    let db = SqliteDb.open(path, 5000)?
+    if (try mem_init_schema(db)) is .Err(err) {
+        db.close_quiet()
+        fail err
+    }
+    subs.mem_db.push(move db)
+}
+
+priv fn subs_ensure_lib_db(mut subs: HostSubsystemsState) needs { SqliteFfi } fails { ServerError } {
+    if subs.lib_db.len() > 0 {
+        return
+    }
+    let path = std.path.join(subs.data_dir, "library.sqlite")
+    let db = SqliteDb.open(path, 5000)?
+    if (try lib_init_schema(db)) is .Err(err) {
+        db.close_quiet()
+        fail err
+    }
+    subs.lib_db.push(move db)
+}
+
+priv fn subs_ensure_ext_db(mut subs: HostSubsystemsState) needs { SqliteFfi } fails { ServerError } {
+    if subs.ext_db.len() > 0 {
+        return
+    }
+    let path = std.path.join(subs.data_dir, "extensions.sqlite")
+    let db = SqliteDb.open(path, 5000)?
+    let init_err: Option<ServerError> = try {
+        ext_init_schema(db)?
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS host_plugin_specs (
+               plugin_id TEXT PRIMARY KEY,
+               name TEXT NOT NULL,
+               version TEXT NOT NULL,
+               behavior TEXT NOT NULL,
+               error_message TEXT NOT NULL,
+               delay_ms INTEGER NOT NULL
+             );",
+        )?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if init_err is .Some(err) {
+        db.close_quiet()
+        fail err
+    }
+    subs.ext_db.push(move db)
+}
+
+priv fn subs_ensure_ext_host(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+) fails { ServerError } {
+    if subs.ext_host.len() > 0 {
+        return
+    }
+    let cmd_opt: Option<str> = match acp_json_opt_str(doc, "pluginCmd") {
+        .Some(c) if !c.is_empty() => .Some(c),
+        _ => match subs.plugin_cmd {
+            .Some(c) if !c.is_empty() => .Some(c.clone()),
+            _ => .None,
+        },
+    }
+    let .Some(cmd) = cmd_opt else {
+        fail ServerError.InvalidArg {
+            detail: "no isolated JS plugin host configured (pass --plugin-cmd or args.pluginCmd)",
+        }
+    }
+    let args = if acp_json_opt_field(doc, "pluginArgs").is_some() {
+        subs_parse_str_array(doc, "pluginArgs")
+    } else {
+        let copy: Vec<str> = Vec.with_capacity(subs.plugin_args.len())
+        for i in 0..subs.plugin_args.len() {
+            copy.push(subs.plugin_args[i].clone())
+        }
+        copy
+    }
+    let cwd = acp_json_opt_str(doc, "cwd") ?? subs.default_cwd.clone()
+    let host = ext_serve_new(cmd, args, cwd)
+    subs.ext_host.push(move host)
+}
+
+priv fn subs_load_persisted_plugin_specs(
+    ext_db: SqliteDb,
+    mut host: ExtServeHost,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = ext_db.prepare(
+        "SELECT plugin_id, name, version, behavior, error_message, delay_ms FROM host_plugin_specs ORDER BY plugin_id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    while stmt.step()? is .Row {
+        let pid = stmt.column_text(0)?
+        let has_it = for i in 0..host.specs.len() {
+            if host.specs[i].plugin_id == pid {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_it {
+            host.specs.push(ExtServePluginSpec {
+                plugin_id: pid,
+                name: stmt.column_text(1)?,
+                version: stmt.column_text(2)?,
+                behavior: stmt.column_text(3)?,
+                error_message: stmt.column_text(4)?,
+                delay_ms: stmt.column_i64(5),
+            })
+        }
+    }
+}
+
+priv fn subs_save_plugin_spec(
+    ext_db: SqliteDb,
+    spec: ExtServePluginSpec,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = ext_db.prepare(
+        "INSERT INTO host_plugin_specs (plugin_id, name, version, behavior, error_message, delay_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(plugin_id) DO UPDATE SET
+           name = excluded.name,
+           version = excluded.version,
+           behavior = excluded.behavior,
+           error_message = excluded.error_message,
+           delay_ms = excluded.delay_ms;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, spec.plugin_id)?
+    stmt.bind_text(2, spec.name)?
+    stmt.bind_text(3, spec.version)?
+    stmt.bind_text(4, spec.behavior)?
+    stmt.bind_text(5, spec.error_message)?
+    stmt.bind_i64(6, spec.delay_ms)?
+    let _ = stmt.step()?
+}
+
+// ============================================================================
+// Tasks Gate & Non-Reentrant Cleanup Lock (`tasks_engine.blood`)
+// ============================================================================
+
+priv fn subs_task_status_to_u32(status: str) -> u32 {
+    if status == "backlog" { return TASK_STATUS_BACKLOG }
+    if status == "todo" { return TASK_STATUS_TODO }
+    if status == "in_progress" { return TASK_STATUS_IN_PROGRESS }
+    if status == "in_review" { return TASK_STATUS_IN_REVIEW }
+    if status == "later" { return TASK_STATUS_LATER }
+    if status == "done" { return TASK_STATUS_DONE }
+    if status == "blocked" { return TASK_STATUS_BLOCKED }
+    if status == "cancelled" { return TASK_STATUS_CANCELLED }
+    TASK_STATUS_TODO
+}
+
+priv fn subs_handle_tasks_gate(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let task_id = acp_json_opt_str(doc, "taskId") ?? ""
+    if task_id.is_empty() {
+        return .Err { message: "tasks.gate requires taskId", problem_code: .Some("invalid_args") }
+    }
+    let tasks = match try host_db_list_tasks(db) {
+        .Ok(t) => t,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let idx_by_id: Map<str, u32> = Map.new()
+    for i in 0..tasks.len() {
+        idx_by_id.insert(tasks[i].id.clone(), i.to_u32())
+    }
+    let .Some(subject_idx) = idx_by_id.lookup(task_id) else {
+        return .Err { message: "task '$task_id' not found", problem_code: .Some("not_found") }
+    }
+
+    // Optional edge insertion validated via `task_graph_check_edge` (rejects self-dep & cycles).
+    if acp_json_opt_str(doc, "addDependsOnId") is .Some(dep_id) {
+        if !dep_id.is_empty() {
+            let .Some(target_idx) = idx_by_id.lookup(dep_id) else {
+                return .Err { message: "dependency task '$dep_id' not found", problem_code: .Some("not_found") }
+            }
+            let existing_deps = match try host_db_list_task_dependencies(db) {
+                .Ok(d) => d,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+            let n = tasks.len()
+            let parents: Vec<u32> = Vec.with_capacity(n)
+            let runs_with_children: Vec<u32> = Vec.with_capacity(n)
+            for _ in 0..n {
+                parents.push(TASK_NO_PARENT)
+                runs_with_children.push(0u32)
+            }
+            let graph_edges: Vec<u32> = []
+            for i in 0..existing_deps.len() {
+                if idx_by_id.lookup(existing_deps[i].task_id) is .Some(si) {
+                    if idx_by_id.lookup(existing_deps[i].depends_on_id) is .Some(ti) {
+                        graph_edges.push(si)
+                        graph_edges.push(ti)
+                    }
+                }
+            }
+            let out_cycle: Vec<u32> = Vec.with_capacity(n + 2)
+            for _ in 0..(n + 2) { out_cycle.push(0u32) }
+            let out_len: Vec<u32> = [0u32]
+            let mut_rc = task_graph_check_edge(
+                parents.slice(0, parents.len()),
+                runs_with_children.slice(0, runs_with_children.len()),
+                graph_edges.slice(0, graph_edges.len()),
+                subject_idx,
+                target_idx,
+                mut out_cycle.slice_mut(0, out_cycle.len()),
+                mut out_len.slice_mut(0, 1),
+            )
+            if mut_rc != TASK_MUT_OK && mut_rc != TASK_MUT_ALREADY {
+                let reason = if mut_rc == TASK_MUT_CYCLE {
+                    "dependency would introduce a cycle"
+                } else if mut_rc == TASK_MUT_SELF {
+                    "task cannot depend on itself"
+                } else {
+                    "invalid task dependency edge"
+                }
+                return .Err { message: reason, problem_code: .Some("invalid_dependency") }
+            }
+            let req_done = subs_opt_bool(doc, "requireDone") ?? false
+            if (try host_db_add_task_dependency(db, task_id, dep_id, req_done, now_ms)) is .Err(err) {
+                return .Err { message: err.format(), problem_code: .Some("db_error") }
+            }
+        }
+    }
+
+    let all_deps = match try host_db_list_task_dependencies(db) {
+        .Ok(d) => d,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let subject_dep_ids: Vec<str> = []
+    let gate_edges: Vec<u32> = []
+    for i in 0..all_deps.len() {
+        let d = all_deps[i]
+        if d.task_id != task_id {
+            continue
+        }
+        if idx_by_id.lookup(d.depends_on_id) is .Some(t_idx) {
+            let st_u32 = subs_task_status_to_u32(tasks[t_idx.to_u64()].status)
+            gate_edges.push(t_idx)
+            gate_edges.push(st_u32)
+            gate_edges.push(if d.require_done { 1u32 } else { 0u32 })
+            gate_edges.push(0u32)
+            subject_dep_ids.push(d.depends_on_id.clone())
+        }
+    }
+
+    let edge_count = subject_dep_ids.len()
+    let out_edges: Vec<u32> = Vec.with_capacity(if edge_count > 0 { edge_count * 3 } else { 3 })
+    for _ in 0..(if edge_count > 0 { edge_count * 3 } else { 3 }) {
+        out_edges.push(0u32)
+    }
+    let out_meta: Vec<u32> = [0u32, 0u32]
+    let unique_n = task_graph_gate(
+        gate_edges.slice(0, gate_edges.len()),
+        mut out_edges.slice_mut(0, out_edges.len()),
+        mut out_meta.slice_mut(0, 2),
+    )
+    if unique_n == TASK_INVALID_U32 {
+        return .Err { message: "failed to evaluate task gate", problem_code: .Some("gate_error") }
+    }
+    let gate_code = out_meta[1]
+    let gate_label = if gate_code == TASK_GATE_BROKEN {
+        "broken"
+    } else if gate_code == TASK_GATE_WAITING {
+        "waiting"
+    } else {
+        "resolved"
+    }
+    let waiting_on: Vec<str> = []
+    let broken_by: Vec<str> = []
+    for j in 0..unique_n.to_u64() {
+        let orig = out_edges[j * 3].to_u64()
+        let est = out_edges[j * 3 + 2]
+        if orig < subject_dep_ids.len() {
+            if est == TASK_EDGE_WAITING {
+                waiting_on.push(subject_dep_ids[orig].clone())
+            } else if est == TASK_EDGE_CANCELLED {
+                broken_by.push(subject_dep_ids[orig].clone())
+            }
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("taskId", task_id)
+    w.field_str("gate", gate_label)
+    w.field_u64("gateCode", gate_code.to_u64())
+    w.field_u64("dependencyCount", unique_n.to_u64())
+    w.key("waitingOn")
+    w.begin_array()
+    for i in 0..waiting_on.len() { w.str(waiting_on[i]) }
+    w.end_array()
+    w.key("brokenBy")
+    w.begin_array()
+    for i in 0..broken_by.len() { w.str(broken_by[i]) }
+    w.end_array()
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn subs_handle_tasks_cleanup_lock(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult {
+    let task_id = acp_json_opt_str(doc, "taskId") ?? ""
+    if task_id.is_empty() {
+        return .Err { message: "tasks.cleanupLock requires taskId", problem_code: .Some("invalid_args") }
+    }
+    let mode = acp_json_opt_str(doc, "mode") ?? "acquire"
+    if mode == "status" {
+        let w = std.json.Writer.with_capacity(96)
+        w.begin_object()
+        w.field_str("taskId", task_id)
+        w.field_bool("taking", subs.cleanup_lock.is_taking(task_id))
+        w.end_object()
+        return .Ok { result_json: w.finish(), events: [] }
+    }
+    if mode == "acquire" {
+        match subs.cleanup_lock.try_acquire(task_id) {
+            .Some(tok) => {
+                let w = std.json.Writer.with_capacity(128)
+                w.begin_object()
+                w.field_bool("acquired", true)
+                w.field_str("taskId", task_id)
+                w.field_u64("token", tok)
+                w.field_bool("taking", true)
+                w.end_object()
+                return .Ok { result_json: w.finish(), events: [] }
+            },
+            .None => return .Err {
+                message: "cleanup lock already held for task '$task_id'",
+                problem_code: .Some("cleanup_locked"),
+            },
+        }
+    }
+    if mode == "release" {
+        let .Some(tok) = acp_json_opt_u64(doc, "token") else {
+            return .Err { message: "tasks.cleanupLock release requires numeric token", problem_code: .Some("invalid_args") }
+        }
+        if subs.cleanup_lock.release(task_id, tok) {
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_bool("released", true)
+            w.field_str("taskId", task_id)
+            w.field_bool("taking", false)
+            w.end_object()
+            return .Ok { result_json: w.finish(), events: [] }
+        }
+        return .Err {
+            message: "cleanup lock token mismatch or not held for task '$task_id'",
+            problem_code: .Some("invalid_lock_token"),
+        }
+    }
+    .Err { message: "tasks.cleanupLock mode must be acquire, release, or status", problem_code: .Some("invalid_args") }
+}
+
+// ============================================================================
+// Swarms (`swarms_engine.blood` — PM 132 Board-Tail Fence)
+// ============================================================================
+
+priv fn subs_find_swarm_index(subs: HostSubsystemsState, swarm_id: str) -> Option<u64> {
+    for i in 0..subs.swarms.swarms.len() {
+        if subs.swarms.swarms[i].id == swarm_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn subs_ensure_swarm_member(
+    mut state: SwarmState,
+    name: str,
+    role: SwarmMemberRole,
+    conv_id: str,
+    cwd: str,
+) {
+    for i in 0..state.members.len() {
+        if state.members[i].name == name {
+            if !conv_id.is_empty() {
+                state.members[i].conversation_id = conv_id.clone()
+            }
+            return
+        }
+    }
+    state.members.push(SwarmMember {
+        name: name.clone(),
+        role,
+        conversation_id: conv_id.clone(),
+        agent_id: "agent-$name",
+        cwd: cwd.clone(),
+        workdir: .None,
+        killed: false,
+        done: false,
+        last_read_seq: 0,
+        woke_at: 0,
+        nudged_at: 0,
+        has_intro: false,
+        intro_through: 0,
+    })
+}
+
+priv fn subs_handle_swarms_post(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult {
+    let swarm_id = acp_json_opt_str(doc, "swarmId") ?? ""
+    let agent = acp_json_opt_str(doc, "agent") ?? "you"
+    let text = acp_json_opt_str(doc, "text") ?? ""
+    if swarm_id.is_empty() || text.is_empty() {
+        return .Err { message: "swarms.post requires swarmId and text", problem_code: .Some("invalid_args") }
+    }
+    let task_id = acp_json_opt_str(doc, "taskId") ?? "task-$swarm_id"
+    let title = acp_json_opt_str(doc, "title") ?? swarm_id.clone()
+    let kind = acp_json_opt_str(doc, "kind") ?? "message"
+    let to = subs_parse_str_array(doc, "to")
+    let member_names = subs_parse_str_array(doc, "members")
+
+    let state = match subs_find_swarm_index(subs, swarm_id) {
+        .Some(idx) => subs.swarms.swarms[idx].clone(),
+        .None => SwarmState {
+            id: swarm_id.clone(),
+            task_id: task_id.clone(),
+            title: title.clone(),
+            project_cwd: subs.default_cwd.clone(),
+            task_cwd: subs.default_cwd.clone(),
+            paused: false,
+            retired: false,
+            done_seq: .None,
+            next_seq: 1,
+            stop_epoch: 0,
+            members: [],
+            posts: [],
+        },
+    }
+
+    for i in 0..member_names.len() {
+        let m = member_names[i]
+        let role: SwarmMemberRole = if m == "coordinator" { .Coordinator } else { .Worker }
+        subs_ensure_swarm_member(mut state, m, role, "conv-$swarm_id-$m", subs.default_cwd)
+    }
+    for i in 0..to.len() {
+        let m = to[i]
+        let role: SwarmMemberRole = if m == "coordinator" { .Coordinator } else { .Worker }
+        subs_ensure_swarm_member(mut state, m, role, "conv-$swarm_id-$m", subs.default_cwd)
+    }
+    if agent != "you" {
+        let role: SwarmMemberRole = if agent == "coordinator" { .Coordinator } else { .Worker }
+        subs_ensure_swarm_member(mut state, agent, role, "conv-$swarm_id-$agent", subs.default_cwd)
+    }
+
+    let seq = swarm_append_post(mut state, agent, text, to, kind)
+    subs.swarms.register(state)
+
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"swarmId\":")
+    out.push_str(std.json.encode<str>(state.id))
+    out.push_str(",\"taskId\":")
+    out.push_str(std.json.encode<str>(state.task_id))
+    out.push_str(",\"seq\":")
+    out.push_i64(seq)
+    out.push_str(",\"paused\":")
+    out.push_str(if state.paused { "true" } else { "false" })
+    out.push_str(",\"stopEpoch\":")
+    out.push_u64(state.stop_epoch)
+    out.push_str(",\"pending\":{")
+    for i in 0..state.members.len() {
+        if i > 0 { out.push_byte(',') }
+        let mname = state.members[i].name
+        let pend = swarm_pending_for(state, mname)
+        out.push_str(std.json.encode<str>(mname))
+        out.push_str(":[")
+        for j in 0..pend.len() {
+            if j > 0 { out.push_byte(',') }
+            out.push_i64(pend[j])
+        }
+        out.push_byte(']')
+    }
+    out.push_str("}}")
+    let json = out.into_str_lossy()
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "swarms.$swarm_id", name: "swarm:posted", data_json: json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "swarms", name: "swarm:posted", data_json: json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: json, events: move evs }
+}
+
+/// Outcome of `host_subsystems_swarm_stop_all` so `host_api` can also reap any active ACP sessions
+/// tied to stopped worker conversations.
+pub struct HostSwarmStopOutcome {
+    pub swarm_id: str
+    pub task_id: str
+    pub board_tail: i64
+    pub stop_epoch: u64
+    pub active_worker_conv_ids: Vec<str>
+}
+
+pub fn host_subsystems_swarm_stop_all(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+) -> Result<HostSwarmStopOutcome, (str, str)> {
+    let swarm_id = acp_json_opt_str(doc, "swarmId") ?? ""
+    if swarm_id.is_empty() {
+        return .Err(("swarms.stopAll requires swarmId", "invalid_args"))
+    }
+    let .Some(idx) = subs_find_swarm_index(subs, swarm_id) else {
+        return .Err(("swarm '$swarm_id' not found", "not_found"))
+    }
+    let state = subs.swarms.swarms[idx].clone()
+    let plan = swarm_stop_all(mut state)
+    subs.swarms.register(state)
+    .Ok(HostSwarmStopOutcome {
+        swarm_id: state.id.clone(),
+        task_id: state.task_id.clone(),
+        board_tail: plan.board_tail,
+        stop_epoch: plan.stop_epoch,
+        active_worker_conv_ids: plan.active_worker_conv_ids,
+    })
+}
+
+// ============================================================================
+// Schedules (`schedules_engine.blood` + `yuki.sqlite` `schedule`/`schedule_run`)
+// ============================================================================
+
+priv fn subs_encode_schedule_run(r: HostScheduleRunRow) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("id", r.id)
+    w.field_str("scheduleId", r.schedule_id)
+    w.field_str("trigger", r.trigger)
+    w.field_i64("scheduledFor", r.scheduled_for)
+    w.field_i64("startedAt", r.started_at)
+    match r.finished_at {
+        .Some(v) => w.field_i64("finishedAt", v),
+        .None => w.field_null("finishedAt"),
+    }
+    w.field_str("status", r.status)
+    match r.agent_id {
+        .Some(v) => w.field_str("agentId", v),
+        .None => w.field_null("agentId"),
+    }
+    match r.runtime_id {
+        .Some(v) => w.field_str("runtimeId", v),
+        .None => w.field_null("runtimeId"),
+    }
+    match r.cwd {
+        .Some(v) => w.field_str("cwd", v),
+        .None => w.field_null("cwd"),
+    }
+    match r.output {
+        .Some(v) => w.field_str("output", v),
+        .None => w.field_null("output"),
+    }
+    match r.error {
+        .Some(v) => w.field_str("error", v),
+        .None => w.field_null("error"),
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn host_subsystems_encode_schedule(s: HostScheduleRow, runs: Vec<HostScheduleRunRow>) -> str {
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"id\":")
+    out.push_str(std.json.encode<str>(s.id))
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode<str>(s.name))
+    out.push_str(",\"prompt\":")
+    out.push_str(std.json.encode<str>(s.prompt))
+    out.push_str(",\"projectId\":")
+    out.push_str(std.json.encode<str>(s.project_id))
+    out.push_str(",\"directoryId\":")
+    out.push_str(std.json.encode<str>(s.directory_id))
+    out.push_str(",\"machineId\":")
+    out.push_str(std.json.encode<str>(s.machine_id))
+    out.push_str(",\"agentId\":")
+    match s.agent_id {
+        .Some(v) => out.push_str(std.json.encode<str>(v)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"runtimeId\":")
+    match s.runtime_id {
+        .Some(v) => out.push_str(std.json.encode<str>(v)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"cron\":")
+    out.push_str(std.json.encode<str>(s.cron))
+    out.push_str(",\"timezone\":")
+    out.push_str(std.json.encode<str>(s.timezone))
+    out.push_str(",\"status\":")
+    out.push_str(std.json.encode<str>(s.status))
+    out.push_str(",\"nextRunAt\":")
+    match s.next_run_at {
+        .Some(v) => out.push_i64(v),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"lastRunAt\":")
+    match s.last_run_at {
+        .Some(v) => out.push_i64(v),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"pausedAt\":")
+    match s.paused_at {
+        .Some(v) => out.push_i64(v),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"maxRuns\":")
+    match s.max_runs {
+        .Some(v) => out.push_i64(v),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"runs\":[")
+    for i in 0..runs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(subs_encode_schedule_run(runs[i]))
+    }
+    out.push_str("],\"createdAt\":")
+    out.push_i64(s.created_at)
+    out.push_str(",\"updatedAt\":")
+    out.push_i64(s.updated_at)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn subs_handle_schedules_create(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let id = acp_json_opt_str(doc, "id") ?? subs_next_id(mut subs, "sched", now_ms)
+    let name = acp_json_opt_str(doc, "name") ?? ""
+    let prompt = acp_json_opt_str(doc, "prompt") ?? ""
+    let cron_expr = acp_json_opt_str(doc, "cron") ?? ""
+    let project_id = acp_json_opt_str(doc, "projectId") ?? "proj-default"
+    let directory_id = acp_json_opt_str(doc, "directoryId") ?? "dir-default"
+    let machine_id = acp_json_opt_str(doc, "machineId") ?? "primary"
+    let agent_id = acp_json_opt_str(doc, "agentId")
+    let runtime_id = acp_json_opt_str(doc, "runtimeId") ?? "acp"
+    let model = acp_json_opt_str(doc, "model")
+    let timezone = acp_json_opt_str(doc, "timezone") ?? "UTC"
+    let max_runs = acp_json_opt_i64(doc, "maxRuns")
+
+    if name.is_empty() || prompt.is_empty() || cron_expr.is_empty() {
+        return .Err { message: "schedules.create requires name, prompt, and cron", problem_code: .Some("invalid_args") }
+    }
+    let parsed_cron = match try sched_parse_cron(cron_expr) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_cron") },
+    }
+    let next_run_at = sched_next_run_utc(parsed_cron, now_ms, 0i32)
+
+    let row = match try host_db_create_schedule(
+        db,
+        HostCreateScheduleInput {
+            id,
+            name,
+            prompt,
+            project_id,
+            directory_id,
+            machine_id,
+            agent_id,
+            runtime_id: .Some(runtime_id),
+            model,
+            cron: cron_expr,
+            timezone,
+            max_runs,
+            next_run_at,
+            at: now_ms,
+        },
+    ) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_args") },
+    }
+    let json = host_subsystems_encode_schedule(row, [])
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "schedules", name: "schedule:created", data_json: json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: json, events: move evs }
+}
+
+priv fn subs_handle_schedules_list(db: SqliteDb) -> HostApiCallResult needs { SqliteFfi } {
+    let rows = match try host_db_list_schedules(db) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"schedules\":[")
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(',') }
+        let runs = match try host_db_list_schedule_runs(db, rows[i].id) {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        out.push_str(host_subsystems_encode_schedule(rows[i], runs))
+    }
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn subs_handle_schedules_pause(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let sid = acp_json_opt_str(doc, "scheduleId") ?? ""
+    if sid.is_empty() {
+        return .Err { message: "schedules.pause requires scheduleId", problem_code: .Some("invalid_args") }
+    }
+    let row_opt = match try host_db_pause_schedule(db, sid, now_ms) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(row) = row_opt else {
+        return .Err { message: "schedule '$sid' not found", problem_code: .Some("not_found") }
+    }
+    let runs = match try host_db_list_schedule_runs(db, sid) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let json = host_subsystems_encode_schedule(row, runs)
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "schedules", name: "schedule:paused", data_json: json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "schedules.$sid", name: "schedule:paused", data_json: json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: json, events: move evs }
+}
+
+priv fn subs_handle_schedules_delete(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let sid = acp_json_opt_str(doc, "scheduleId") ?? ""
+    if sid.is_empty() {
+        return .Err { message: "schedules.delete requires scheduleId", problem_code: .Some("invalid_args") }
+    }
+    let deleted = match try host_db_delete_schedule(db, sid) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if !deleted {
+        return .Err { message: "schedule '$sid' not found", problem_code: .Some("not_found") }
+    }
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    w.field_str("scheduleId", sid)
+    w.field_bool("deleted", true)
+    w.end_object()
+    let json = w.finish()
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "schedules", name: "schedule:deleted", data_json: json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: json, events: move evs }
+}
+
+// ============================================================================
+// Memory (`memory_engine.blood` — Single-Writer `<data-dir>/memory.sqlite`)
+// ============================================================================
+
+priv fn subs_handle_memory_sync(
+    host_db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    if (try subs_ensure_mem_db(mut subs)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("memory_db_error") }
+    }
+    let global_leader_conv = acp_json_opt_str(doc, "globalLeaderConvId")
+    let rep = match try mem_sync_from_host(host_db, subs.mem_db[0], global_leader_conv) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_sync_error") },
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_u64("syncedEvents", rep.synced_events)
+    w.field_u64("skippedDuplicates", rep.skipped_duplicates)
+    w.field_u64("touchedSessions", rep.touched_sessions)
+    w.field_i64("cursorRowid", rep.cursor_rowid)
+    w.field_bool("repairPending", rep.repair_pending)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn subs_handle_memory_search(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let query = acp_json_opt_str(doc, "query") ?? ""
+    if query.is_empty() {
+        return .Err { message: "memory.search requires query", problem_code: .Some("invalid_args") }
+    }
+    let authorized_scopes = subs_parse_str_array(doc, "authorizedScopes")
+    if (try subs_ensure_mem_db(mut subs)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("memory_db_error") }
+    }
+    let max_clues = (acp_json_opt_u64(doc, "maxClues") ?? 5u64).to_u32()
+    let max_tokens = (acp_json_opt_u64(doc, "maxTokens") ?? 400u64).to_u32()
+    let exclude_recent = (acp_json_opt_u64(doc, "excludeRecent") ?? 0u64).to_u32()
+    let current_sid = acp_json_opt_str(doc, "currentSessionId")
+    let exclude_src = acp_json_opt_str(doc, "excludeSourceId")
+
+    let res = match try mem_precheck(
+        subs.mem_db[0],
+        MemPrecheckOptions {
+            authorized_scopes: authorized_scopes.clone(),
+            query: query.clone(),
+            current_session_id: current_sid,
+            exclude_source_id: exclude_src,
+            exclude_recent,
+            max_clues,
+            max_tokens,
+        },
+    ) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_search_error") },
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"query\":")
+    out.push_str(std.json.encode<str>(query))
+    out.push_str(",\"authorizedScopes\":[")
+    for i in 0..authorized_scopes.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode<str>(authorized_scopes[i]))
+    }
+    out.push_str("],\"recallCueDetected\":")
+    out.push_str(if res.recall_cue_detected { "true" } else { "false" })
+    out.push_str(",\"estimatedTokens\":")
+    out.push_u64(res.estimated_tokens.to_u64())
+    out.push_str(",\"text\":")
+    out.push_str(std.json.encode<str>(res.text))
+    out.push_str(",\"clues\":[")
+    for i in 0..res.clues.len() {
+        let c = res.clues[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"eventId\":")
+        out.push_i64(c.event_id)
+        out.push_str(",\"sessionId\":")
+        out.push_str(std.json.encode<str>(c.session_id))
+        out.push_str(",\"scope\":")
+        out.push_str(std.json.encode<str>(c.scope))
+        out.push_str(",\"seq\":")
+        out.push_i64(c.seq)
+        out.push_str(",\"ts\":")
+        out.push_i64(c.ts)
+        out.push_str(",\"snippet\":")
+        out.push_str(std.json.encode<str>(c.snippet))
+        out.push_str(",\"originalLen\":")
+        out.push_u64(c.original_len)
+        out.push_str(",\"truncated\":")
+        out.push_str(if c.truncated { "true" } else { "false" })
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn subs_handle_memory_status(
+    mut subs: HostSubsystemsState,
+) -> HostApiCallResult needs { SqliteFfi } {
+    if (try subs_ensure_mem_db(mut subs)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("memory_db_error") }
+    }
+    let mdb = subs.mem_db[0]
+    let cur = match try mem_read_cursor(mdb, "session_entry") {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_db_error") },
+    }
+    let sessions_n = match try mdb.query_i64("SELECT COUNT(*) FROM memory_sessions WHERE archived = 0 AND deleted = 0;") {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_db_error") },
+    }
+    let events_n = match try mdb.query_i64("SELECT COUNT(*) FROM memory_events;") {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_db_error") },
+    }
+    let redacted_n = match try mdb.query_i64("SELECT COUNT(*) FROM memory_events WHERE redacted = 1;") {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_db_error") },
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("engine", "blood")
+    w.field_i64("sessions", sessions_n)
+    w.field_i64("events", events_n)
+    w.field_i64("redactedEvents", redacted_n)
+    w.field_i64("cursorRowid", cur.last_rowid)
+    w.field_bool("repairPending", cur.repair_through > 0)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+// ============================================================================
+// Machine Library (`library_engine.blood` — Per-Machine Isolated Tables)
+// ============================================================================
+
+priv fn subs_parse_mcp_transport(raw: str) -> LibMcpTransport {
+    if raw == "http" { .Http } else if raw == "sse" { .Sse } else { .Stdio }
+}
+
+priv fn subs_mcp_transport_str(t: LibMcpTransport) -> str {
+    match t {
+        .Stdio => "stdio",
+        .Http => "http",
+        .Sse => "sse",
+    }
+}
+
+priv fn subs_handle_library_mcp_upsert(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let machine_id = acp_json_opt_str(doc, "machineId") ?? ""
+    let server_id = acp_json_opt_str(doc, "serverId") ?? ""
+    let name = acp_json_opt_str(doc, "name") ?? ""
+    if machine_id.is_empty() || server_id.is_empty() || name.is_empty() {
+        return .Err {
+            message: "library.mcp.upsert requires machineId, serverId, and name",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    if (try subs_ensure_lib_db(mut subs)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("library_db_error") }
+    }
+    let enabled = subs_opt_bool(doc, "enabled") ?? true
+    let transport_str = acp_json_opt_str(doc, "transport") ?? "stdio"
+    let transport = subs_parse_mcp_transport(transport_str)
+    let command = acp_json_opt_str(doc, "command")
+    let url = acp_json_opt_str(doc, "url")
+    let args = subs_parse_str_array(doc, "args")
+    let targets = subs_parse_str_array(doc, "targets")
+    let disabled_tools = subs_parse_str_array(doc, "disabledTools")
+    let tools = subs_parse_str_array(doc, "tools")
+
+    let rec = LibMcpServerRec {
+        machine_id: machine_id.clone(),
+        server_id: server_id.clone(),
+        name: name.clone(),
+        enabled,
+        def: LibMcpDef {
+            transport,
+            command,
+            args,
+            url,
+            env: [],
+            headers: [],
+        },
+        targets,
+        disabled_tools,
+    }
+    if (try lib_mcp_upsert_server(subs.lib_db[0], rec, now_ms)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("invalid_args") }
+    }
+    if tools.len() > 0 {
+        if (try lib_mcp_set_server_tools(subs.lib_db[0], machine_id, server_id, tools)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("library_db_error") }
+        }
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("machineId", machine_id)
+    w.field_str("serverId", server_id)
+    w.field_str("name", name)
+    w.field_bool("enabled", enabled)
+    w.field_str("transport", subs_mcp_transport_str(transport))
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn subs_handle_library_mcp_list(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let machine_id = acp_json_opt_str(doc, "machineId") ?? ""
+    if machine_id.is_empty() {
+        return .Err { message: "library.mcp.list requires machineId", problem_code: .Some("invalid_args") }
+    }
+    if (try subs_ensure_lib_db(mut subs)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("library_db_error") }
+    }
+    let rows = match try lib_mcp_list_servers(subs.lib_db[0], machine_id) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("library_db_error") },
+    }
+    let separated = match try lib_verify_table_separation(subs.lib_db[0]) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"machineId\":")
+    out.push_str(std.json.encode<str>(machine_id))
+    out.push_str(",\"tablesSeparated\":")
+    out.push_str(if separated { "true" } else { "false" })
+    out.push_str(",\"servers\":[")
+    for i in 0..rows.len() {
+        let s = rows[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"machineId\":")
+        out.push_str(std.json.encode<str>(s.machine_id))
+        out.push_str(",\"serverId\":")
+        out.push_str(std.json.encode<str>(s.server_id))
+        out.push_str(",\"name\":")
+        out.push_str(std.json.encode<str>(s.name))
+        out.push_str(",\"enabled\":")
+        out.push_str(if s.enabled { "true" } else { "false" })
+        out.push_str(",\"transport\":")
+        out.push_str(std.json.encode<str>(subs_mcp_transport_str(s.def.transport)))
+        out.push_str(",\"command\":")
+        match s.def.command {
+            .Some(c) => out.push_str(std.json.encode<str>(c)),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"url\":")
+        match s.def.url {
+            .Some(u) => out.push_str(std.json.encode<str>(u)),
+            .None => out.push_str("null"),
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn subs_handle_library_skills_upsert(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let machine_id = acp_json_opt_str(doc, "machineId") ?? ""
+    let skill_id = acp_json_opt_str(doc, "skillId") ?? ""
+    let folder_name = acp_json_opt_str(doc, "folderName") ?? skill_id.clone()
+    if machine_id.is_empty() || skill_id.is_empty() || folder_name.is_empty() {
+        return .Err {
+            message: "library.skills.upsert requires machineId and skillId",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    if (try subs_ensure_lib_db(mut subs)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("library_db_error") }
+    }
+    let description = acp_json_opt_str(doc, "description") ?? ""
+    let source_kind = acp_json_opt_str(doc, "sourceKind") ?? "folder"
+    let source_path = acp_json_opt_str(doc, "sourcePath") ?? "."
+    if (try lib_skill_upsert(
+        subs.lib_db[0],
+        LibSkillUpsertReq {
+            machine_id: machine_id.clone(),
+            skill_id: skill_id.clone(),
+            folder_name: folder_name.clone(),
+            description: description.clone(),
+            source_kind: source_kind.clone(),
+            source_path: source_path.clone(),
+            now_ms,
+        },
+    )) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("invalid_args") }
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("machineId", machine_id)
+    w.field_str("skillId", skill_id)
+    w.field_str("folderName", folder_name)
+    w.field_str("description", description)
+    w.field_str("sourceKind", source_kind)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn subs_handle_library_skills_list(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let machine_id = acp_json_opt_str(doc, "machineId") ?? ""
+    if machine_id.is_empty() {
+        return .Err { message: "library.skills.list requires machineId", problem_code: .Some("invalid_args") }
+    }
+    if (try subs_ensure_lib_db(mut subs)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("library_db_error") }
+    }
+    let ldb = subs.lib_db[0]
+    let separated = match try lib_verify_table_separation(ldb) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    let count = match try lib_skill_count_for_machine(ldb, machine_id) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("library_db_error") },
+    }
+    let stmt = match try ldb.prepare(
+        "SELECT skill_id, folder_name, description, source_kind, source_path, updated_at
+         FROM lib_skills WHERE machine_id = ?1 ORDER BY folder_name ASC;",
+    ) {
+        .Ok(s) => s,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("library_db_error") },
+    }
+    defer stmt.finalize_quiet()
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"machineId\":")
+    out.push_str(std.json.encode<str>(machine_id))
+    out.push_str(",\"count\":")
+    out.push_i64(count)
+    out.push_str(",\"tablesSeparated\":")
+    out.push_str(if separated { "true" } else { "false" })
+    out.push_str(",\"skills\":[")
+    let first = true
+    let q_err: Option<ServerError> = try {
+        stmt.bind_text(1, machine_id)?
+        while stmt.step()? is .Row {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("{\"machineId\":")
+            out.push_str(std.json.encode<str>(machine_id))
+            out.push_str(",\"skillId\":")
+            out.push_str(std.json.encode<str>(stmt.column_text(0)?))
+            out.push_str(",\"folderName\":")
+            out.push_str(std.json.encode<str>(stmt.column_text(1)?))
+            out.push_str(",\"description\":")
+            out.push_str(std.json.encode<str>(stmt.column_text(2)?))
+            out.push_str(",\"sourceKind\":")
+            out.push_str(std.json.encode<str>(stmt.column_text(3)?))
+            out.push_str(",\"sourcePath\":")
+            out.push_str(std.json.encode<str>(stmt.column_text(4)?))
+            out.push_str(",\"updatedAt\":")
+            out.push_i64(stmt.column_i64(5))
+            out.push_byte('}')
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if q_err is .Some(err) {
+        return .Err { message: err.format(), problem_code: .Some("library_db_error") }
+    }
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+// ============================================================================
+// Live PTY Terminal (`pty_monitor.blood` + 1 KiB Non-Blocking Writes + Wire Stream)
+// ============================================================================
+
+priv fn subs_emit_pty_data(
+    terminal_id: str,
+    chunk: [u8],
+    at_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) {
+    if chunk.len == 0 {
+        return
+    }
+    let tmp = std.bytes.Bytes.with_capacity(chunk.len)
+    tmp.push_bytes(chunk)
+    let text = tmp.into_str_lossy()
+    let b64 = host_base64_encode(chunk)
+    let w = std.json.Writer.with_capacity(128 + text.len() + b64.len())
+    w.begin_object()
+    w.field_str("terminalId", terminal_id)
+    w.field_str("data", text)
+    w.field_str("dataB64", b64)
+    w.end_object()
+    let json = w.finish()
+    out.push(HostWireOutboundEvent {
+        target: "terminals.$terminal_id",
+        name: "terminal:data",
+        data_json: json.clone(),
+        at_ms,
+    })
+    out.push(HostWireOutboundEvent {
+        target: "terminals",
+        name: "terminal:data",
+        data_json: json,
+        at_ms,
+    })
+}
+
+priv fn subs_emit_pty_exit(
+    terminal_id: str,
+    rep: PtyCloseReport,
+    observed_code: Option<i32>,
+    at_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) {
+    let final_code: Option<i32> = match observed_code {
+        .Some(c) => .Some(c),
+        .None => rep.exit_code,
+    }
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("terminalId", terminal_id)
+    w.field_u64("childPid", rep.child_pid.to_u64())
+    match final_code {
+        .Some(c) => w.field_i64("exitCode", c.to_i64()),
+        .None => w.field_null("exitCode"),
+    }
+    w.field_bool("reaped", rep.reaped)
+    w.field_u64("membersSignaled", rep.members_signaled)
+    w.end_object()
+    let json = w.finish()
+    out.push(HostWireOutboundEvent {
+        target: "terminals.$terminal_id",
+        name: "terminal:exit",
+        data_json: json.clone(),
+        at_ms,
+    })
+    out.push(HostWireOutboundEvent {
+        target: "terminals",
+        name: "terminal:exit",
+        data_json: json,
+        at_ms,
+    })
+}
+
+priv fn subs_take_pty(mut subs: HostSubsystemsState, terminal_id: str) -> Option<HostLivePty> {
+    let old = std.mem.replace(mut subs.ptys, [])
+    let found: Option<HostLivePty> = .None
+    for entry in move old {
+        if found.is_none() && entry.terminal_id == terminal_id {
+            let prev = std.mem.replace(mut found, .Some(move entry))
+            if move prev is .Some(dup) {
+                subs.ptys.push(move dup)
+            }
+        } else {
+            subs.ptys.push(move entry)
+        }
+    }
+    move found
+}
+
+/// Drains up to `HOST_PTY_MAX_DRAIN_CHUNKS` readable chunks and writes <= 1 KiB non-blocking slices
+/// between reads so kernel `n_tty` echo buffers never deadlock.
+/// Returns `true` if master fd hit EOF.
+priv fn subs_step_pty_io(
+    mut entry: HostLivePty,
+    at_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) -> bool needs { PtyFfi } {
+    let scratch = std.bytes.Bytes.with_capacity(4096)
+    let hit_eof = false
+    for _ in 0..HOST_PTY_MAX_DRAIN_CHUNKS {
+        // 1. Non-blocking <= 1 KiB write slice.
+        if entry.write_buf.len() > 0 && entry.exited_code.is_none() {
+            let slice_len = if entry.write_buf.len() > HOST_PTY_WRITE_SLICE_BYTES {
+                HOST_PTY_WRITE_SLICE_BYTES
+            } else {
+                entry.write_buf.len()
+            }
+            let wrote = match try entry.pty.try_write_bytes(entry.write_buf.view_range(0, slice_len)) {
+                .Ok(.Some(n)) => n,
+                .Ok(.None) => 0u64,
+                .Err(_) => 0u64,
+            }
+            if wrote > 0 {
+                entry.write_buf.consume(wrote)
+            }
+        }
+        // 2. Non-blocking read from master fd.
+        scratch.clear()
+        let step: PtyReadOutcome = match try entry.pty.read_within(mut scratch, 0) {
+            .Ok(o) => o,
+            .Err(_) => .Eof,
+        }
+        match step {
+            .Data { n } => {
+                if n > 0 {
+                    subs_emit_pty_data(entry.terminal_id, scratch.view_of(), at_ms, mut out)
+                }
+            },
+            .Timeout => {
+                if entry.write_buf.len() == 0 {
+                    break
+                }
+                // Check if another non-blocking write slice can proceed; stop if blocked.
+                let next_len = if entry.write_buf.len() > HOST_PTY_WRITE_SLICE_BYTES {
+                    HOST_PTY_WRITE_SLICE_BYTES
+                } else {
+                    entry.write_buf.len()
+                }
+                match try entry.pty.try_write_bytes(entry.write_buf.view_range(0, next_len)) {
+                    .Ok(.Some(n)) if n > 0 => {
+                        entry.write_buf.consume(n)
+                        continue
+                    },
+                    _ => break,
+                }
+            },
+            .Eof => {
+                hit_eof = true
+                break
+            },
+        }
+    }
+    hit_eof
+}
+
+priv fn subs_handle_terminal_open(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { PtyFfi, std.sys.Fs } {
+    let tid = acp_json_opt_str(doc, "terminalId") ?? subs_next_id(mut subs, "term", now_ms)
+    for i in 0..subs.ptys.len() {
+        if subs.ptys[i].terminal_id == tid {
+            return .Err { message: "terminal '$tid' already exists", problem_code: .Some("already_exists") }
+        }
+    }
+    let command = acp_json_opt_str(doc, "command") ?? "/bin/sh"
+    let args = subs_parse_str_array(doc, "args")
+    let cwd = acp_json_opt_str(doc, "cwd") ?? subs.default_cwd.clone()
+    let raw_cols = (acp_json_opt_u64(doc, "cols") ?? 80u64).to_u32()
+    let raw_rows = (acp_json_opt_u64(doc, "rows") ?? 24u64).to_u32()
+    let .Some(cols) = pty_validate_cell(raw_cols, 2u32, 500u32) else {
+        return .Err { message: "invalid cols: $raw_cols", problem_code: .Some("invalid_args") }
+    }
+    let .Some(rows) = pty_validate_cell(raw_rows, 1u32, 200u32) else {
+        return .Err { message: "invalid rows: $raw_rows", problem_code: .Some("invalid_args") }
+    }
+
+    let pty = match try PtySession.spawn(command, args, cwd, cols, rows) {
+        .Ok(p) => move p,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("spawn_failed") },
+    }
+    let pid_info = pty.proc_id()
+    let entry = HostLivePty {
+        terminal_id: tid.clone(),
+        pty: move pty,
+        write_buf: std.bytes.Bytes.with_capacity(2048),
+        cwd: cwd.clone(),
+        cols,
+        rows,
+        exited_code: .None,
+        exit_drain_deadline_ns: .None,
+    }
+    let out_events: Vec<HostWireOutboundEvent> = []
+    let _ = subs_step_pty_io(mut entry, now_ms, mut out_events)
+    subs.ptys.push(move entry)
+
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("terminalId", tid)
+    w.field_u64("pid", pid_info.pid.to_u64())
+    w.field_u64("starttime", pid_info.starttime_ticks)
+    w.field_u64("cols", cols.to_u64())
+    w.field_u64("rows", rows.to_u64())
+    w.field_str("cwd", cwd)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move out_events }
+}
+
+priv fn subs_handle_terminal_write(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { PtyFfi } {
+    let tid = acp_json_opt_str(doc, "terminalId") ?? ""
+    if tid.is_empty() {
+        return .Err { message: "terminal.write requires terminalId", problem_code: .Some("invalid_args") }
+    }
+    let payload = std.bytes.Bytes.new()
+    if acp_json_opt_str(doc, "dataB64") is .Some(b64) {
+        match try host_base64_decode(b64) {
+            .Ok(decoded) => payload.push_bytes(decoded.view_of()),
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_args") },
+        }
+    } else if acp_json_opt_str(doc, "data") is .Some(txt) {
+        payload.push_str(txt)
+    } else {
+        return .Err { message: "terminal.write requires data or dataB64", problem_code: .Some("invalid_args") }
+    }
+
+    let .Some(entry) = subs_take_pty(mut subs, tid) else {
+        return .Err { message: "terminal '$tid' not found", problem_code: .Some("not_found") }
+    }
+    let added = payload.len()
+    entry.write_buf.push_bytes(payload.view_of())
+    let before = entry.write_buf.len()
+    let out_events: Vec<HostWireOutboundEvent> = []
+    let _ = subs_step_pty_io(mut entry, now_ms, mut out_events)
+    let remaining = entry.write_buf.len()
+    let written = if before >= remaining { before - remaining } else { 0u64 }
+    subs.ptys.push(move entry)
+
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("terminalId", tid)
+    w.field_u64("queuedBytes", added)
+    w.field_u64("writtenBytes", written)
+    w.field_u64("pendingBytes", remaining)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move out_events }
+}
+
+priv fn subs_handle_terminal_resize(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { PtyFfi } {
+    let tid = acp_json_opt_str(doc, "terminalId") ?? ""
+    if tid.is_empty() {
+        return .Err { message: "terminal.resize requires terminalId", problem_code: .Some("invalid_args") }
+    }
+    let raw_cols = (acp_json_opt_u64(doc, "cols") ?? 0u64).to_u32()
+    let raw_rows = (acp_json_opt_u64(doc, "rows") ?? 0u64).to_u32()
+    let .Some(cols) = pty_validate_cell(raw_cols, 2u32, 500u32) else {
+        return .Err { message: "invalid cols: $raw_cols", problem_code: .Some("invalid_args") }
+    }
+    let .Some(rows) = pty_validate_cell(raw_rows, 1u32, 200u32) else {
+        return .Err { message: "invalid rows: $raw_rows", problem_code: .Some("invalid_args") }
+    }
+    let .Some(entry) = subs_take_pty(mut subs, tid) else {
+        return .Err { message: "terminal '$tid' not found", problem_code: .Some("not_found") }
+    }
+    let res = try entry.pty.resize(cols, rows)
+    match res {
+        .Ok(changed) => {
+            entry.cols = cols
+            entry.rows = rows
+            subs.ptys.push(move entry)
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_str("terminalId", tid)
+            w.field_u64("cols", cols.to_u64())
+            w.field_u64("rows", rows.to_u64())
+            w.field_bool("resized", changed)
+            w.end_object()
+            .Ok { result_json: w.finish(), events: [] }
+        },
+        .Err(err) => {
+            subs.ptys.push(move entry)
+            .Err { message: err.format(), problem_code: .Some("resize_failed") }
+        },
+    }
+}
+
+priv fn subs_handle_terminal_close(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tid = acp_json_opt_str(doc, "terminalId") ?? ""
+    if tid.is_empty() {
+        return .Err { message: "terminal.close requires terminalId", problem_code: .Some("invalid_args") }
+    }
+    let .Some(entry) = subs_take_pty(mut subs, tid) else {
+        return .Err { message: "terminal '$tid' not found", problem_code: .Some("not_found") }
+    }
+    let out_events: Vec<HostWireOutboundEvent> = []
+    let _ = subs_step_pty_io(mut entry, now_ms, mut out_events)
+    let obs = entry.exited_code
+    let HostLivePty { pty, .. } = move entry
+    let rep = pty.cancel_and_close()
+    subs_emit_pty_exit(tid, rep, obs, now_ms, mut out_events)
+
+    let final_code: Option<i32> = match obs {
+        .Some(c) => .Some(c),
+        .None => rep.exit_code,
+    }
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("terminalId", tid)
+    w.field_u64("childPid", rep.child_pid.to_u64())
+    match final_code {
+        .Some(c) => w.field_i64("exitCode", c.to_i64()),
+        .None => w.field_null("exitCode"),
+    }
+    w.field_bool("reaped", rep.reaped)
+    w.field_u64("membersSignaled", rep.members_signaled)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move out_events }
+}
+
+/// Non-blocking poll of all live in-process PTY terminals (1 KiB write slices + read drain + PM 169 exit reap).
+pub fn host_subsystems_poll_ptys(
+    mut subs: HostSubsystemsState,
+) -> Vec<HostWireOutboundEvent> needs { PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<HostWireOutboundEvent> = []
+    if subs.ptys.is_empty() {
+        return out
+    }
+    let now_ms = subs_now_ms()
+    let now_ns = std.sys.Clock.now()
+    let active = std.mem.replace(mut subs.ptys, [])
+    for entry in move active {
+        let eof = subs_step_pty_io(mut entry, now_ms, mut out)
+        if entry.exited_code.is_none() {
+            if entry.pty.try_exit() is .Some(code) {
+                entry.exited_code = .Some(code)
+                entry.exit_drain_deadline_ns = .Some(now_ns + HOST_PTY_EXIT_DRAIN_NS)
+            }
+        }
+        // Postmortem 169: enforce 150ms post-exit drain deadline even under continuous background output.
+        let deadline_hit = match entry.exit_drain_deadline_ns {
+            .Some(dl) => now_ns >= dl,
+            .None => false,
+        }
+        if eof || deadline_hit {
+            let tid = entry.terminal_id.clone()
+            let obs = entry.exited_code
+            let HostLivePty { pty, .. } = move entry
+            let rep = pty.cancel_and_close()
+            subs_emit_pty_exit(tid, rep, obs, now_ms, mut out)
+        } else {
+            subs.ptys.push(move entry)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Isolated On-Demand JS Plugin Host (`extensions_serve.blood` + `extensions_engine.blood`)
+// ============================================================================
+
+priv fn subs_handle_plugins_activate(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let plugin_id = acp_json_opt_str(doc, "pluginId") ?? ""
+    if plugin_id.is_empty() {
+        return .Err { message: "plugins.activate requires pluginId", problem_code: .Some("invalid_args") }
+    }
+    if (try subs_ensure_ext_db(mut subs)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("plugin_db_error") }
+    }
+    if (try subs_ensure_ext_host(mut subs, doc)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("plugin_runtime_unavailable") }
+    }
+    let name = acp_json_opt_str(doc, "name") ?? plugin_id.clone()
+    let version = acp_json_opt_str(doc, "version") ?? "1.0.0"
+    let behavior = acp_json_opt_str(doc, "behavior") ?? "echo"
+    let error_message = acp_json_opt_str(doc, "errorMessage") ?? ""
+    let delay_ms = acp_json_opt_i64(doc, "delayMs") ?? 0
+
+    let spec = ExtServePluginSpec {
+        plugin_id: plugin_id.clone(),
+        name: name.clone(),
+        version: version.clone(),
+        behavior: behavior.clone(),
+        error_message: error_message.clone(),
+        delay_ms,
+    }
+    let edb = subs.ext_db[0]
+    let exists_n = match try {
+        let s = edb.prepare("SELECT COUNT(*) FROM ext_plugins WHERE plugin_id = ?1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, plugin_id)?
+        if s.step()? is .Row { s.column_i64(0) } else { 0 }
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("plugin_db_error") },
+    }
+    if (try subs_save_plugin_spec(edb, spec)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("plugin_db_error") }
+    }
+    if (try subs_load_persisted_plugin_specs(edb, mut subs.ext_host[0])) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("plugin_db_error") }
+    }
+    if exists_n == 0 {
+        if (try ext_serve_register(edb, mut subs.ext_host[0], spec, now_ms)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("plugin_register_failed") }
+        }
+    } else {
+        // Update existing spec in memory and metadata in `ext_plugins` before re-activating.
+        let replaced = for i in 0..subs.ext_host[0].specs.len() {
+            if subs.ext_host[0].specs[i].plugin_id == plugin_id {
+                subs.ext_host[0].specs[i] = spec.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            subs.ext_host[0].specs.push(spec.clone())
+        }
+        let upd_err: Option<ServerError> = try {
+            let u = edb.prepare("UPDATE ext_plugins SET name = ?1, version = ?2, updated_at = ?3 WHERE plugin_id = ?4;")?
+            defer u.finalize_quiet()
+            u.bind_text(1, name)?
+            u.bind_text(2, version)?
+            u.bind_i64(3, now_ms)?
+            u.bind_text(4, plugin_id)?
+            let _ = u.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if upd_err is .Some(err) {
+            return .Err { message: err.format(), problem_code: .Some("plugin_db_error") }
+        }
+    }
+
+    let token = match try ext_serve_activate(edb, mut subs.ext_host[0], plugin_id, now_ms) {
+        .Ok(t) => t,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("plugin_activate_failed") },
+    }
+    let sub_id = acp_json_opt_str(doc, "subId")
+    if sub_id is .Some(sid) {
+        if !sid.is_empty() {
+            let skind = acp_json_opt_str(doc, "subKind") ?? "wire:op"
+            let starget = acp_json_opt_str(doc, "subTarget") ?? plugin_id.clone()
+            if (try ext_serve_subscribe(edb, mut subs.ext_host[0], token, sid, skind, starget, now_ms)) is .Err(err) {
+                return .Err { message: err.format(), problem_code: .Some("plugin_subscribe_failed") }
+            }
+        }
+    }
+
+    let wpid = ext_serve_pid(subs.ext_host[0])
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_bool("active", true)
+    w.field_str("pluginId", token.plugin_id)
+    w.field_i64("generation", token.generation)
+    match wpid {
+        .Some(p) => w.field_u64("workerPid", p.to_u64()),
+        .None => w.field_null("workerPid"),
+    }
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn subs_handle_plugins_invoke(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let plugin_id = acp_json_opt_str(doc, "pluginId") ?? ""
+    if plugin_id.is_empty() {
+        return .Err { message: "plugins.invoke requires pluginId", problem_code: .Some("invalid_args") }
+    }
+    let action = acp_json_opt_str(doc, "action") ?? "ping"
+    let payload = acp_json_opt_str(doc, "payload") ?? ""
+    let timeout_ms = acp_json_opt_u64(doc, "timeoutMs") ?? 5000u64
+
+    if (try subs_ensure_ext_db(mut subs)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("plugin_db_error") }
+    }
+    if (try subs_ensure_ext_host(mut subs, doc)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("plugin_runtime_unavailable") }
+    }
+    let edb = subs.ext_db[0]
+    if (try subs_load_persisted_plugin_specs(edb, mut subs.ext_host[0])) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("plugin_db_error") }
+    }
+
+    let gen = match acp_json_opt_i64(doc, "generation") {
+        .Some(g) => g,
+        .None => match try {
+            let s = edb.prepare("SELECT generation FROM ext_plugins WHERE plugin_id = ?1 AND enabled = 1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, plugin_id)?
+            if s.step()? is .Row { s.column_i64(0) } else { 0 }
+        } {
+            .Ok(g) => g,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("plugin_db_error") },
+        },
+    }
+    let token = ExtActivationToken { plugin_id: plugin_id.clone(), generation: gen }
+
+    let outcome = match try ext_serve_invoke(edb, mut subs.ext_host[0], token, action, payload, now_ms, timeout_ms) {
+        .Ok(o) => o,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("plugin_invoke_error") },
+    }
+    match outcome {
+        .Ok { output } => {
+            let wpid = ext_serve_pid(subs.ext_host[0])
+            let w = std.json.Writer.with_capacity(256 + output.len())
+            w.begin_object()
+            w.field_str("status", "ok")
+            w.field_str("pluginId", plugin_id)
+            w.field_i64("generation", gen)
+            w.field_str("output", output)
+            w.field_u64("crashCount", subs.ext_host[0].crash_count)
+            match wpid {
+                .Some(p) => w.field_u64("workerPid", p.to_u64()),
+                .None => w.field_null("workerPid"),
+            }
+            w.end_object()
+            .Ok { result_json: w.finish(), events: [] }
+        },
+        .RejectedStale => .Err {
+            message: "plugin_disabled: stale activation token for '$plugin_id'",
+            problem_code: .Some("stale_generation"),
+        },
+        .Faulted { plugin_id: fid, error } => .Err {
+            message: "plugin_fault ($fid): $error",
+            problem_code: .Some("plugin_fault"),
+        },
+    }
+}
+
+priv fn subs_handle_plugins_disable(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let plugin_id = acp_json_opt_str(doc, "pluginId") ?? ""
+    if plugin_id.is_empty() {
+        return .Err { message: "plugins.disable requires pluginId", problem_code: .Some("invalid_args") }
+    }
+    if (try subs_ensure_ext_db(mut subs)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("plugin_db_error") }
+    }
+    let removed = match try ext_disable_plugin(subs.ext_db[0], plugin_id, now_ms) {
+        .Ok(n) => n,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("plugin_db_error") },
+    }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("pluginId", plugin_id)
+    w.field_bool("disabled", true)
+    w.field_i64("removedSubscriptions", removed)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn subs_handle_plugins_status(
+    mut subs: HostSubsystemsState,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let wpid: Option<u32> = if subs.ext_host.len() > 0 { ext_serve_pid(subs.ext_host[0]) } else { .None }
+    let crash_count: u64 = if subs.ext_host.len() > 0 { subs.ext_host[0].crash_count } else { 0 }
+    let last_crash: Option<str> = if subs.ext_host.len() > 0 {
+        match subs.ext_host[0].last_crash {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"running\":")
+    out.push_str(if wpid.is_some() { "true" } else { "false" })
+    out.push_str(",\"workerPid\":")
+    match wpid {
+        .Some(p) => out.push_u64(p.to_u64()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"crashCount\":")
+    out.push_u64(crash_count)
+    out.push_str(",\"lastCrash\":")
+    match last_crash {
+        .Some(s) => out.push_str(std.json.encode<str>(s)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"plugins\":[")
+
+    let ext_path = std.path.join(subs.data_dir, "extensions.sqlite")
+    let has_db = subs.ext_db.len() > 0 || (try { std.sys.Fs.exists(ext_path)? } catch { std.sys.IoError { .. } => false })
+    if has_db {
+        if (try subs_ensure_ext_db(mut subs)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("plugin_db_error") }
+        }
+        let edb = subs.ext_db[0]
+        let stmt = match try edb.prepare(
+            "SELECT plugin_id, name, version, enabled, generation, fault_count, last_error
+             FROM ext_plugins ORDER BY plugin_id ASC;",
+        ) {
+            .Ok(s) => s,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("plugin_db_error") },
+        }
+        defer stmt.finalize_quiet()
+        let first = true
+        let q_err: Option<ServerError> = try {
+            while stmt.step()? is .Row {
+                if !first { out.push_byte(',') }
+                first = false
+                let pid = stmt.column_text(0)?
+                let sub_n = ext_subscription_count(edb, pid)?
+                out.push_str("{\"pluginId\":")
+                out.push_str(std.json.encode<str>(pid))
+                out.push_str(",\"name\":")
+                out.push_str(std.json.encode<str>(stmt.column_text(1)?))
+                out.push_str(",\"version\":")
+                out.push_str(std.json.encode<str>(stmt.column_text(2)?))
+                out.push_str(",\"enabled\":")
+                out.push_str(if stmt.column_i64(3) != 0 { "true" } else { "false" })
+                out.push_str(",\"generation\":")
+                out.push_i64(stmt.column_i64(4))
+                out.push_str(",\"faultCount\":")
+                out.push_i64(stmt.column_i64(5))
+                out.push_str(",\"subscriptions\":")
+                out.push_i64(sub_n)
+                out.push_str(",\"lastError\":")
+                match stmt.column_text_opt(6)? {
+                    .Some(e) => out.push_str(std.json.encode<str>(e)),
+                    .None => out.push_str("null"),
+                }
+                out.push_byte('}')
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if q_err is .Some(err) {
+            return .Err { message: err.format(), problem_code: .Some("plugin_db_error") }
+        }
+    }
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+// ============================================================================
+// Settings & Workspaces (`setting` table + Live Pre-Delete `keepIgnoredFiles` Recheck)
+// ============================================================================
+
+priv fn subs_handle_settings_get(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    if acp_json_opt_str(doc, "key") is .Some(key) {
+        if !key.is_empty() {
+            let row_opt = match try host_db_get_setting(db, key) {
+                .Ok(r) => r,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+            let w = std.json.Writer.with_capacity(192)
+            w.begin_object()
+            w.field_str("key", key)
+            match row_opt {
+                .Some(r) => {
+                    w.field_bool("exists", true)
+                    w.field_str("value", r.value)
+                    w.field_i64("updatedAt", r.updated_at)
+                },
+                .None => {
+                    w.field_bool("exists", false)
+                    w.field_null("value")
+                    w.field_null("updatedAt")
+                },
+            }
+            w.end_object()
+            return .Ok { result_json: w.finish(), events: [] }
+        }
+    }
+    let rows = match try host_db_list_settings(db) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"settings\":{")
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode<str>(rows[i].key))
+        out.push_byte(':')
+        out.push_str(std.json.encode<str>(rows[i].value))
+    }
+    out.push_str("}}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn subs_handle_settings_set(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let key = acp_json_opt_str(doc, "key") ?? ""
+    if key.is_empty() {
+        return .Err { message: "settings.set requires key", problem_code: .Some("invalid_args") }
+    }
+    let value_opt: Option<str> = match acp_json_opt_str(doc, "value") {
+        .Some(s) => .Some(s),
+        .None => match subs_opt_bool(doc, "value") {
+            .Some(b) => .Some(if b { "true" } else { "false" }),
+            .None => match acp_json_opt_i64(doc, "value") {
+                .Some(n) => .Some("$n"),
+                .None => .None,
+            },
+        },
+    }
+    let .Some(value) = value_opt else {
+        return .Err { message: "settings.set requires value", problem_code: .Some("invalid_args") }
+    }
+    let row = match try host_db_set_setting(db, key, value, now_ms) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("key", row.key)
+    w.field_str("value", row.value)
+    w.field_i64("updatedAt", row.updated_at)
+    w.end_object()
+    let json = w.finish()
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "settings", name: "settings:updated", data_json: json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: json, events: move evs }
+}
+
+priv fn subs_manual_verdict_label(v: u32) -> str {
+    if v == 0 { return "remove" }
+    if v == 1 { return "remove_dead" }
+    if v == 2 { return "offline" }
+    if v == 3 { return "running" }
+    if v == 4 { return "missing" }
+    if v == 5 { return "unreadable" }
+    if v == 6 { return "uncommitted" }
+    if v == 7 { return "ignored_files" }
+    if v == 8 { return "forget_missing_leftover" }
+    "forget_reclaimed_leftover"
+}
+
+priv fn subs_handle_workspaces_status(
+    db: SqliteDb,
+    subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let path = acp_json_opt_str(doc, "path") ?? ""
+    if path.is_empty() {
+        return .Err { message: "workspaces.status requires path", problem_code: .Some("invalid_args") }
+    }
+    let project_path = acp_json_opt_str(doc, "projectPath")
+    let task_id = acp_json_opt_str(doc, "taskId") ?? ""
+    let discard_changes = subs_opt_bool(doc, "discardChanges") ?? false
+    let discard_ignored = subs_opt_bool(doc, "discardIgnored") ?? false
+    let running = subs_opt_bool(doc, "running") ?? false
+
+    // Live pre-delete `keepIgnoredFiles` recheck directly from `setting` table in `yuki.sqlite` (PM 131/147).
+    let live_setting_opt = match try host_db_get_setting(db, "keepIgnoredFiles") {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let setting_keep_ignored = match live_setting_opt {
+        .Some(row) => row.value != "false" && row.value != "0",
+        .None => subs_opt_bool(doc, "keepIgnoredFiles") ?? true,
+    }
+    let effective_keep_ignored = task_effective_keep_ignored(TaskKeepIgnoredPolicy {
+        setting_keep_ignored,
+        discard_ignored_files: discard_ignored,
+    })
+
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    let dir_id = ws_directory_identity(path)
+    let cleanup_taking = if !task_id.is_empty() { subs.cleanup_lock.is_taking(task_id) } else { false }
+
+    let facts_state = TASK_FACTS_MISSING
+    let clean = true
+    let uncommitted_count: u64 = 0
+    let ignored_count: u64 = 0
+    let ignored_samples: Vec<str> = []
+
+    if exists && dir_id.is_some() {
+        let status_args: Vec<str> = ["status", "--porcelain"]
+        match try ws_git_run(path, status_args, 5000u64) {
+            .Ok(res) if res.exit_code == 0 => {
+                facts_state = TASK_FACTS_PRESENT
+                let counts = ws_cleanup_counts(res.stdout.into_str_lossy())
+                uncommitted_count = (counts.staged + counts.unstaged + counts.untracked).to_u64()
+                clean = uncommitted_count == 0
+                match try ws_at_risk_ignored_files(path, project_path, 5000u64) {
+                    .Ok(risk) => {
+                        ignored_count = risk.count
+                        ignored_samples = risk.sample_paths
+                    },
+                    .Err(_) => {
+                        facts_state = TASK_FACTS_UNREADABLE
+                    },
+                }
+            },
+            _ => {
+                facts_state = TASK_FACTS_UNREADABLE
+            },
+        }
+    }
+
+    let verdict_code = task_workspace_manual_verdict(TaskManualCleanupInput {
+        is_leftover: false,
+        claimed_now: false,
+        machine_online: true,
+        identity_known: dir_id.is_some(),
+        running: running || cleanup_taking,
+        facts_state,
+        clean,
+        keep_ignored: setting_keep_ignored,
+        ignored_at_risk: ignored_count > 0,
+        discard_changes,
+        discard_ignored,
+    })
+    let verdict_label = subs_manual_verdict_label(verdict_code)
+
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_str("path", path)
+    w.field_bool("exists", exists)
+    match dir_id {
+        .Some(did) => w.field_str("dirIdentity", did),
+        .None => w.field_null("dirIdentity"),
+    }
+    w.field_bool("clean", clean)
+    w.field_u64("uncommittedCount", uncommitted_count)
+    w.field_u64("ignoredAtRiskCount", ignored_count)
+    w.key("ignoredSamplePaths")
+    w.begin_array()
+    for i in 0..ignored_samples.len() { w.str(ignored_samples[i]) }
+    w.end_array()
+    w.field_bool("settingKeepIgnored", setting_keep_ignored)
+    w.field_bool("effectiveKeepIgnored", effective_keep_ignored)
+    w.field_bool("cleanupTaking", cleanup_taking)
+    w.field_u64("verdictCode", verdict_code.to_u64())
+    w.field_str("verdict", verdict_label)
+    w.field_bool("canRemove", verdict_code == 0 || verdict_code == 1)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+// ============================================================================
+// Unified Subsystem Dispatcher & Graceful Shutdown
+// ============================================================================
+
+/// Dispatches all modular subsystem ops. Returns `.None` if `(target, action)` is handled by `host_api.blood`.
+pub fn host_subsystems_try_dispatch(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    target: str,
+    action: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs {
+    SqliteFfi,
+    PtyFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    if target == "tasks" && action == "gate" {
+        return .Some(subs_handle_tasks_gate(db, doc, now_ms))
+    }
+    if target == "tasks" && action == "cleanupLock" {
+        return .Some(subs_handle_tasks_cleanup_lock(mut subs, doc))
+    }
+    if target == "swarms" && action == "post" {
+        return .Some(subs_handle_swarms_post(mut subs, doc, now_ms))
+    }
+    if target == "schedules" && action == "create" {
+        return .Some(subs_handle_schedules_create(db, mut subs, doc, now_ms))
+    }
+    if target == "schedules" && action == "list" {
+        return .Some(subs_handle_schedules_list(db))
+    }
+    if target == "schedules" && action == "pause" {
+        return .Some(subs_handle_schedules_pause(db, doc, now_ms))
+    }
+    if target == "schedules" && action == "delete" {
+        return .Some(subs_handle_schedules_delete(db, doc, now_ms))
+    }
+    if target == "memory" && action == "sync" {
+        return .Some(subs_handle_memory_sync(db, mut subs, doc))
+    }
+    if target == "memory" && action == "search" {
+        return .Some(subs_handle_memory_search(mut subs, doc))
+    }
+    if target == "memory" && action == "status" {
+        return .Some(subs_handle_memory_status(mut subs))
+    }
+    if target == "library.mcp" && action == "upsert" {
+        return .Some(subs_handle_library_mcp_upsert(mut subs, doc, now_ms))
+    }
+    if target == "library.mcp" && action == "list" {
+        return .Some(subs_handle_library_mcp_list(mut subs, doc))
+    }
+    if target == "library.skills" && action == "upsert" {
+        return .Some(subs_handle_library_skills_upsert(mut subs, doc, now_ms))
+    }
+    if target == "library.skills" && action == "list" {
+        return .Some(subs_handle_library_skills_list(mut subs, doc))
+    }
+    if target == "terminal" && action == "open" {
+        return .Some(subs_handle_terminal_open(mut subs, doc, now_ms))
+    }
+    if target == "terminal" && action == "write" {
+        return .Some(subs_handle_terminal_write(mut subs, doc, now_ms))
+    }
+    if target == "terminal" && action == "resize" {
+        return .Some(subs_handle_terminal_resize(mut subs, doc))
+    }
+    if target == "terminal" && action == "close" {
+        return .Some(subs_handle_terminal_close(mut subs, doc, now_ms))
+    }
+    if target == "plugins" && action == "activate" {
+        return .Some(subs_handle_plugins_activate(mut subs, doc, now_ms))
+    }
+    if target == "plugins" && action == "invoke" {
+        return .Some(subs_handle_plugins_invoke(mut subs, doc, now_ms))
+    }
+    if target == "plugins" && action == "disable" {
+        return .Some(subs_handle_plugins_disable(mut subs, doc, now_ms))
+    }
+    if target == "plugins" && action == "status" {
+        return .Some(subs_handle_plugins_status(mut subs))
+    }
+    if target == "settings" && action == "get" {
+        return .Some(subs_handle_settings_get(db, doc))
+    }
+    if target == "settings" && action == "set" {
+        return .Some(subs_handle_settings_set(db, doc, now_ms))
+    }
+    if target == "workspaces" && action == "status" {
+        return .Some(subs_handle_workspaces_status(db, subs, doc))
+    }
+    .None
+}
+
+/// Gracefully reaps ALL live PTY process groups, stops the isolated JS plugin worker (0 orphans!),
+/// checkpoints WAL (`TRUNCATE`), and closes ALL subsystem SQLite databases cleanly.
+pub fn host_subsystems_shutdown_all(
+    move subs: HostSubsystemsState,
+) needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let HostSubsystemsState {
+        mem_db,
+        lib_db,
+        ext_db,
+        ext_host,
+        ptys,
+        ..
+    } = move subs
+
+    for entry in move ptys {
+        let HostLivePty { pty, .. } = move entry
+        let _ = pty.cancel_and_close()
+    }
+    for h in move ext_host {
+        ext_serve_stop(move h)
+    }
+    for db in move mem_db {
+        let _ = match try host_checkpoint_wal(db) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        db.close_quiet()
+    }
+    for db in move lib_db {
+        let _ = match try host_checkpoint_wal(db) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        db.close_quiet()
+    }
+    for db in move ext_db {
+        let _ = match try host_checkpoint_wal(db) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        db.close_quiet()
+    }
+}

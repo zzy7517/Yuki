@@ -511,14 +511,20 @@ test "host_wire auth gate, WebSocket upgrade check, RFC 6455 frames, fragmentati
     }
 }
 
-test "host_api honest hello.ops and standalone 84-migration SQLite CRUD" {
-    provide { std.sys.Host, SqliteFfi } {
+test "host_api honest hello.ops and standalone 84-migration SQLite CRUD + full-surface subsystems" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
         let ver_num = sqlite_version_number()?
         if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
             return
         }
+        // Pure Blood Base64 roundtrip check.
+        let b64_dec = host_base64_decode("YWJj")?
+        assert b64_dec.into_str_lossy() == "abc"
+        let b64_dec2 = host_base64_decode("SGVsbG8h")?
+        assert b64_dec2.into_str_lossy() == "Hello!"
+
         let ops = host_api_ops()
-        assert ops.len() == 20
+        assert ops.len() == 47
         for i in 0..ops.len() {
             assert ops[i].name == "${ops[i].target}.${ops[i].action}"
         }
@@ -531,7 +537,7 @@ test "host_api honest hello.ops and standalone 84-migration SQLite CRUD" {
         defer db.close_quiet()
         let _ = host_apply_migrations(db, migs)?
 
-        let rt = HostRuntimeState.new(true, .None, [], tmp.path())
+        let rt = HostRuntimeState.new(true, .None, [], tmp.path(), .None, [])
         defer { let _ = host_api_shutdown_all(db, move rt) }
 
         assert host_api_dispatch_call(db, mut rt, "auth", "status", "{}") is .Ok { .. }
@@ -541,7 +547,81 @@ test "host_api honest hello.ops and standalone 84-migration SQLite CRUD" {
         assert host_api_dispatch_call(db, mut rt, "projects", "create", "{\"id\":\"p1\",\"name\":\"Standalone\"}") is .Ok { .. }
         assert host_api_dispatch_call(db, mut rt, "conversations", "create", "{\"id\":\"c1\",\"projectId\":\"p1\",\"name\":\"Main\"}") is .Ok { .. }
         assert host_api_dispatch_call(db, mut rt, "tasks", "create", "{\"id\":\"t1\",\"projectId\":\"p1\",\"title\":\"Ship N7\"}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "tasks", "create", "{\"id\":\"t2\",\"projectId\":\"p1\",\"title\":\"Verify N7\"}") is .Ok { .. }
+
+        // tasks.gate: t2 depends on t1 (waiting -> complete t1 -> resolved), cycle rejected!
+        match host_api_dispatch_call(db, mut rt, "tasks", "gate", "{\"taskId\":\"t2\",\"addDependsOnId\":\"t1\",\"requireDone\":true}") {
+            .Ok { result_json, .. } => assert result_json.contains("\"gate\":\"waiting\""),
+            _ => assert false,
+        }
+        assert host_api_dispatch_call(db, mut rt, "tasks", "gate", "{\"taskId\":\"t1\",\"addDependsOnId\":\"t2\"}") is .Err { problem_code: .Some("invalid_dependency"), .. }
         assert host_api_dispatch_call(db, mut rt, "tasks", "complete", "{\"taskId\":\"t1\",\"status\":\"done\"}") is .Ok { .. }
+        match host_api_dispatch_call(db, mut rt, "tasks", "gate", "{\"taskId\":\"t2\"}") {
+            .Ok { result_json, .. } => assert result_json.contains("\"gate\":\"resolved\""),
+            _ => assert false,
+        }
+
+        // tasks.cleanupLock: non-reentrant lock (PM 131).
+        assert host_api_dispatch_call(db, mut rt, "tasks", "cleanupLock", "{\"taskId\":\"t1\",\"mode\":\"acquire\"}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "tasks", "cleanupLock", "{\"taskId\":\"t1\",\"mode\":\"acquire\"}") is .Err { problem_code: .Some("cleanup_locked"), .. }
+        assert host_api_dispatch_call(db, mut rt, "tasks", "cleanupLock", "{\"taskId\":\"t1\",\"mode\":\"release\",\"token\":9999}") is .Err { problem_code: .Some("invalid_lock_token"), .. }
+        assert host_api_dispatch_call(db, mut rt, "tasks", "cleanupLock", "{\"taskId\":\"t1\",\"mode\":\"release\",\"token\":1}") is .Ok { .. }
+
+        // swarms.post + swarms.stopAll (PM 132 board-tail fence).
+        assert host_api_dispatch_call(db, mut rt, "swarms", "post", "{\"swarmId\":\"sw1\",\"taskId\":\"t1\",\"agent\":\"coordinator\",\"to\":[\"w1\"],\"text\":\"pre-stop\"}") is .Ok { .. }
+        match host_api_dispatch_call(db, mut rt, "swarms", "stopAll", "{\"swarmId\":\"sw1\"}") {
+            .Ok { result_json, .. } => assert result_json.contains("\"boardTail\":1") && result_json.contains("\"paused\":true"),
+            _ => assert false,
+        }
+        match host_api_dispatch_call(db, mut rt, "swarms", "post", "{\"swarmId\":\"sw1\",\"agent\":\"you\",\"to\":[\"w1\"],\"text\":\"post-stop\"}") {
+            .Ok { result_json, .. } => assert result_json.contains("\"paused\":false") && result_json.contains("\"w1\":[2]"),
+            _ => assert false,
+        }
+
+        // schedules.create + list + pause + trigger refusal + delete.
+        assert host_api_dispatch_call(db, mut rt, "schedules", "create", "{\"id\":\"sch1\",\"name\":\"Nightly\",\"prompt\":\"ping\",\"cron\":\"0 * * * *\",\"projectId\":\"p1\"}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "schedules", "list", "{}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "schedules", "pause", "{\"scheduleId\":\"sch1\"}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "schedules", "trigger", "{\"scheduleId\":\"sch1\"}") is .Err { problem_code: .Some("schedule_paused"), .. }
+        assert host_api_dispatch_call(db, mut rt, "schedules", "delete", "{\"scheduleId\":\"sch1\"}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "schedules", "trigger", "{\"scheduleId\":\"sch1\"}") is .Err { problem_code: .Some("not_found"), .. }
+
+        // memory.sync + status + search.
+        assert host_api_dispatch_call(db, mut rt, "memory", "sync", "{}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "memory", "status", "{}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "memory", "search", "{\"query\":\"hello\",\"authorizedScopes\":[\"project:p1\"]}") is .Ok { .. }
+
+        // library per-machine isolation (Machine A vs B).
+        assert host_api_dispatch_call(db, mut rt, "library.mcp", "upsert", "{\"machineId\":\"mA\",\"serverId\":\"sA\",\"name\":\"alpha\",\"command\":\"echo\"}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "library.mcp", "upsert", "{\"machineId\":\"mB\",\"serverId\":\"sB\",\"name\":\"beta\",\"command\":\"echo\"}") is .Ok { .. }
+        match host_api_dispatch_call(db, mut rt, "library.mcp", "list", "{\"machineId\":\"mA\"}") {
+            .Ok { result_json, .. } => assert result_json.contains("\"alpha\"") && !result_json.contains("\"beta\""),
+            _ => assert false,
+        }
+        assert host_api_dispatch_call(db, mut rt, "library.skills", "upsert", "{\"machineId\":\"mA\",\"skillId\":\"sk-a\",\"folderName\":\"sk-a\"}") is .Ok { .. }
+        match host_api_dispatch_call(db, mut rt, "library.skills", "list", "{\"machineId\":\"mB\"}") {
+            .Ok { result_json, .. } => assert result_json.contains("\"count\":0"),
+            _ => assert false,
+        }
+
+        // settings.set + get + workspaces.status + plugins.status (lazy, not running).
+        assert host_api_dispatch_call(db, mut rt, "settings", "set", "{\"key\":\"keepIgnoredFiles\",\"value\":true}") is .Ok { .. }
+        match host_api_dispatch_call(db, mut rt, "settings", "get", "{\"key\":\"keepIgnoredFiles\"}") {
+            .Ok { result_json, .. } => assert result_json.contains("\"value\":\"true\""),
+            _ => assert false,
+        }
+        assert host_api_dispatch_call(db, mut rt, "workspaces", "status", "{\"path\":${std.json.encode<str>(tmp.path())}}") is .Ok { .. }
+        match host_api_dispatch_call(db, mut rt, "plugins", "status", "{}") {
+            .Ok { result_json, .. } => assert result_json.contains("\"running\":false"),
+            _ => assert false,
+        }
+
+        // live PTY terminal open + resize + write + close (0 zombies).
+        assert host_api_dispatch_call(db, mut rt, "terminal", "open", "{\"terminalId\":\"term1\",\"command\":\"/bin/sh\",\"cols\":80,\"rows\":24}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "terminal", "resize", "{\"terminalId\":\"term1\",\"cols\":100,\"rows\":30}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "terminal", "write", "{\"terminalId\":\"term1\",\"data\":\"echo hi\\n\"}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "terminal", "close", "{\"terminalId\":\"term1\"}") is .Ok { .. }
+
         assert host_api_dispatch_call(db, mut rt, "fake", "op", "{}") is .Err { problem_code: .Some("unknown_op"), .. }
         assert host_api_dispatch_call(db, mut rt, "auth", "status", "123") is .Err { problem_code: .Some("invalid_args"), .. }
         assert (try host_wire_decode_client_frame("{\"op\":\"ping\"} {\"extra\":1}")) is .Err(_)
