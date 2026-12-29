@@ -442,6 +442,12 @@ export class BloodTasksClient {
   #stdoutBuf = "";
   #stderrTail = "";
   #nextId = 1;
+  #nextLockToken = 1;
+  readonly #acquiringLocks = new Set<string>();
+  readonly #heldLocks = new Map<
+    string,
+    { readonly clientToken: number; childToken: number }
+  >();
   readonly #pending = new Map<number, PendingRpc>();
   #exitPromise: Promise<void> | null = null;
   #starting: Promise<BloodTasksStatus> | null = null;
@@ -520,18 +526,18 @@ export class BloodTasksClient {
 
     this.#exitPromise = new Promise<void>((resolve) => {
       child.once("exit", (code, signal) => {
-        const detail = this.#stderrTail.trim();
-        const reason = `yuki-server tasks-serve exited (code=${String(code)}, signal=${String(signal)})${detail ? `: ${detail}` : ""}`;
-        this.#rejectAllPending(new Error(reason));
         if (this.#child === child) {
           this.#child = null;
+          const detail = this.#stderrTail.trim();
+          const reason = `yuki-server tasks-serve exited (code=${String(code)}, signal=${String(signal)})${detail ? `: ${detail}` : ""}`;
+          this.#rejectAllPending(new Error(reason));
         }
         resolve();
       });
       child.once("error", (err) => {
-        this.#rejectAllPending(err);
         if (this.#child === child) {
           this.#child = null;
+          this.#rejectAllPending(err);
         }
         resolve();
       });
@@ -549,11 +555,17 @@ export class BloodTasksClient {
 
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
+      if (this.#child !== child) {
+        return;
+      }
       this.#onStdout(child, chunk);
     });
 
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
+      if (this.#child !== child) {
+        return;
+      }
       this.#stderrTail += chunk;
       if (this.#stderrTail.length > MAX_STDERR_BYTES) {
         this.#stderrTail = this.#stderrTail.slice(-MAX_STDERR_BYTES);
@@ -565,7 +577,28 @@ export class BloodTasksClient {
       if (this.#closed) {
         throw new Error("BloodTasksClient shut down during startup");
       }
-      return this.#parseStatus(raw);
+      const st = this.#parseStatus(raw);
+      // Re-hydrate every active cleanup lock on the fresh child BEFORE resolving `#starting`
+      // so queued RPCs (e.g. `lockIsTaking`, `lockTryAcquire`, `recheckLayerfsGhost`) never
+      // observe an empty lock table after an unexpected child crash/respawn.
+      for (const [taskId, held] of this.#heldLocks) {
+        const lockRaw = await this.#requestRaw(
+          "tasks.lockTryAcquire",
+          { taskId },
+          this.#cfg.timeoutMs,
+        );
+        if (
+          !isObjectRecord(lockRaw) ||
+          !readBool(lockRaw, "acquired") ||
+          typeof lockRaw.token !== "number"
+        ) {
+          throw new Error(
+            `blood tasks-serve failed to re-hydrate cleanup lock for ${taskId} after respawn`,
+          );
+        }
+        held.childToken = lockRaw.token;
+      }
+      return st;
     } catch (error) {
       if (this.#child === child) {
         try {
@@ -797,24 +830,64 @@ export class BloodTasksClient {
   async lockTryAcquire(
     taskId: string,
   ): Promise<{ readonly acquired: boolean; readonly token: number | null }> {
-    const raw = await this.#request("tasks.lockTryAcquire", { taskId });
-    if (!isObjectRecord(raw)) {
-      throw new Error(
-        "blood tasks-serve: invalid tasks.lockTryAcquire response",
-      );
+    if (this.#closed) {
+      throw new Error("BloodTasksClient is shut down (tasks.lockTryAcquire)");
     }
-    return {
-      acquired: readBool(raw, "acquired"),
-      token: typeof raw.token === "number" ? raw.token : null,
-    };
+    // Fail-closed synchronous fence: an active or in-flight lock held by this client can
+    // NEVER be duplicated even across concurrent microtasks or child crash/respawn.
+    if (this.#heldLocks.has(taskId) || this.#acquiringLocks.has(taskId)) {
+      return { acquired: false, token: null };
+    }
+    this.#acquiringLocks.add(taskId);
+    try {
+      const raw = await this.#request("tasks.lockTryAcquire", { taskId });
+      if (!isObjectRecord(raw)) {
+        throw new Error(
+          "blood tasks-serve: invalid tasks.lockTryAcquire response",
+        );
+      }
+      const acquired = readBool(raw, "acquired");
+      const childToken = typeof raw.token === "number" ? raw.token : null;
+      if (!acquired || childToken === null) {
+        return { acquired: false, token: null };
+      }
+      const clientToken = this.#nextLockToken;
+      this.#nextLockToken += 1;
+      this.#heldLocks.set(taskId, { clientToken, childToken });
+      return { acquired: true, token: clientToken };
+    } finally {
+      this.#acquiringLocks.delete(taskId);
+    }
   }
 
   async lockRelease(taskId: string, token: number): Promise<boolean> {
-    const raw = await this.#request("tasks.lockRelease", { taskId, token });
+    if (this.#closed) {
+      throw new Error("BloodTasksClient is shut down (tasks.lockRelease)");
+    }
+    const held = this.#heldLocks.get(taskId);
+    // Monotonic client-generation token fence: stale tokens from earlier holders or dead
+    // child processes are rejected without touching the current holder's live lock.
+    if (held === undefined || held.clientToken !== token) {
+      return false;
+    }
+    await this.#ensureRunningFor("tasks.lockRelease");
+    const current = this.#heldLocks.get(taskId);
+    if (current === undefined || current.clientToken !== token) {
+      return false;
+    }
+    const raw = await this.#requestRaw(
+      "tasks.lockRelease",
+      { taskId, token: current.childToken },
+      this.#cfg.timeoutMs,
+    );
     if (!isObjectRecord(raw)) {
       throw new Error("blood tasks-serve: invalid tasks.lockRelease response");
     }
-    return readBool(raw, "released");
+    const released = readBool(raw, "released");
+    if (released) {
+      this.#heldLocks.delete(taskId);
+    }
+    return released;
   }
 
   async lockIsTaking(taskId: string): Promise<boolean> {
@@ -1125,11 +1198,7 @@ export class BloodTasksClient {
     await task;
   }
 
-  async #request(
-    method: string,
-    params: Record<string, unknown>,
-    timeoutMs = this.#cfg.timeoutMs,
-  ): Promise<unknown> {
+  async #ensureRunningFor(method: string): Promise<void> {
     if (this.#closed) {
       throw new Error(`BloodTasksClient is shut down (${method})`);
     }
@@ -1151,6 +1220,14 @@ export class BloodTasksClient {
         await this.start();
       }
     }
+  }
+
+  async #request(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = this.#cfg.timeoutMs,
+  ): Promise<unknown> {
+    await this.#ensureRunningFor(method);
     const result = await this.#requestRaw(method, params, timeoutMs);
     return result;
   }
@@ -1285,13 +1362,14 @@ export class BloodTasksClient {
     child: ChildProcessWithoutNullStreams,
     error: Error,
   ): void {
-    if (this.#child === child) {
-      this.#child = null;
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Already exited.
-      }
+    if (this.#child !== child) {
+      return;
+    }
+    this.#child = null;
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already exited.
     }
     this.#rejectAllPending(error);
   }

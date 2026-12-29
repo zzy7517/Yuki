@@ -335,6 +335,8 @@ export class BloodWorkspaceClient {
   #stdoutBuf = "";
   #stderrTail = "";
   #nextId = 1;
+  readonly #acquiringLocks = new Set<string>();
+  readonly #heldLocks = new Set<string>();
   readonly #pending = new Map<number, PendingRpc>();
   #exitPromise: Promise<void> | null = null;
   #starting: Promise<BloodWorkspaceStatus> | null = null;
@@ -405,18 +407,18 @@ export class BloodWorkspaceClient {
 
     this.#exitPromise = new Promise<void>((resolve) => {
       child.once("exit", (code, signal) => {
-        const detail = this.#stderrTail.trim();
-        const reason = `yuki-server workspace-serve exited (code=${String(code)}, signal=${String(signal)})${detail ? `: ${detail}` : ""}`;
-        this.#rejectAllPending(new Error(reason));
         if (this.#child === child) {
           this.#child = null;
+          const detail = this.#stderrTail.trim();
+          const reason = `yuki-server workspace-serve exited (code=${String(code)}, signal=${String(signal)})${detail ? `: ${detail}` : ""}`;
+          this.#rejectAllPending(new Error(reason));
         }
         resolve();
       });
       child.once("error", (err) => {
-        this.#rejectAllPending(err);
         if (this.#child === child) {
           this.#child = null;
+          this.#rejectAllPending(err);
         }
         resolve();
       });
@@ -434,11 +436,17 @@ export class BloodWorkspaceClient {
 
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
+      if (this.#child !== child) {
+        return;
+      }
       this.#onStdout(child, chunk);
     });
 
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
+      if (this.#child !== child) {
+        return;
+      }
       this.#stderrTail += chunk;
       if (this.#stderrTail.length > MAX_STDERR_BYTES) {
         this.#stderrTail = this.#stderrTail.slice(-MAX_STDERR_BYTES);
@@ -450,7 +458,22 @@ export class BloodWorkspaceClient {
       if (this.#closed) {
         throw new Error("BloodWorkspaceClient shut down during startup");
       }
-      return this.#parseStatus(raw);
+      const st = this.#parseStatus(raw);
+      // Re-hydrate every active cleanup lock on the fresh child BEFORE resolving `#starting`
+      // so crash/respawn never drops held locks or permits duplicate acquisition.
+      for (const taskId of this.#heldLocks) {
+        const lockRaw = await this.#requestRaw(
+          "workspace.lockTryAcquire",
+          { taskId },
+          this.#cfg.timeoutMs,
+        );
+        if (!isObjectRecord(lockRaw) || !readBool(lockRaw, "acquired")) {
+          throw new Error(
+            `blood workspace-serve failed to re-hydrate cleanup lock for ${taskId} after respawn`,
+          );
+        }
+      }
+      return st;
     } catch (error) {
       if (this.#child === child) {
         try {
@@ -482,23 +505,52 @@ export class BloodWorkspaceClient {
   }
 
   async lockTryAcquire(taskId: string): Promise<boolean> {
-    const raw = await this.#request("workspace.lockTryAcquire", { taskId });
-    if (!isObjectRecord(raw)) {
+    if (this.#closed) {
       throw new Error(
-        "blood workspace-serve: invalid workspace.lockTryAcquire response",
+        "BloodWorkspaceClient is shut down (workspace.lockTryAcquire)",
       );
     }
-    return readBool(raw, "acquired");
+    if (this.#heldLocks.has(taskId) || this.#acquiringLocks.has(taskId)) {
+      return false;
+    }
+    this.#acquiringLocks.add(taskId);
+    try {
+      const raw = await this.#request("workspace.lockTryAcquire", { taskId });
+      if (!isObjectRecord(raw)) {
+        throw new Error(
+          "blood workspace-serve: invalid workspace.lockTryAcquire response",
+        );
+      }
+      const acquired = readBool(raw, "acquired");
+      if (acquired) {
+        this.#heldLocks.add(taskId);
+      }
+      return acquired;
+    } finally {
+      this.#acquiringLocks.delete(taskId);
+    }
   }
 
   async lockRelease(taskId: string): Promise<boolean> {
+    if (this.#closed) {
+      throw new Error(
+        "BloodWorkspaceClient is shut down (workspace.lockRelease)",
+      );
+    }
+    if (!this.#heldLocks.has(taskId)) {
+      return false;
+    }
     const raw = await this.#request("workspace.lockRelease", { taskId });
     if (!isObjectRecord(raw)) {
       throw new Error(
         "blood workspace-serve: invalid workspace.lockRelease response",
       );
     }
-    return readBool(raw, "released");
+    const released = readBool(raw, "released");
+    if (released) {
+      this.#heldLocks.delete(taskId);
+    }
+    return released;
   }
 
   async lockIsTaking(taskId: string): Promise<boolean> {
@@ -940,13 +992,14 @@ export class BloodWorkspaceClient {
     child: ChildProcessWithoutNullStreams,
     error: Error,
   ): void {
-    if (this.#child === child) {
-      this.#child = null;
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Already exited.
-      }
+    if (this.#child !== child) {
+      return;
+    }
+    this.#child = null;
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already exited.
     }
     this.#rejectAllPending(error);
   }

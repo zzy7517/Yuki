@@ -1318,4 +1318,223 @@ describe("Wave 5 Track 4: N4 Tasks/Swarms & N5 Workspaces/LayerFS Production Blo
     },
     30_000,
   );
+
+  bloodBinTest(
+    "Regression #460: preserves cleanup locks + monotonic tokens across SIGKILL respawn, keeps DELETE/read-only DB zero-mutation on startup, and deduplicates shared claimedPath LayerFS slots",
+    async () => {
+      const sandbox = new Cp1Sandbox();
+      sandboxes.push(sandbox);
+      const root = sandbox.makeTempDir("ys-reg460-");
+
+      // 1. [P0] Cleanup lock durability & monotonic token fencing across SIGKILL respawn.
+      const tasksBackend = resolveBloodTasksBackend({
+        backend: "blood",
+        binPath: bloodServerBin,
+      });
+      const wsBackend = resolveBloodWorkspaceBackend({
+        backend: "blood",
+        binPath: bloodServerBin,
+      });
+      if (tasksBackend.kind !== "blood" || wsBackend.kind !== "blood") {
+        throw new Error("Expected resolved blood backends");
+      }
+      const bloodTasks = new BloodTasksClient(tasksBackend);
+      const bloodWorkspace = new BloodWorkspaceClient(wsBackend);
+      tasksClients.push(bloodTasks);
+      workspaceClients.push(bloodWorkspace);
+
+      const l1 = await bloodTasks.lockTryAcquire("task-crash-1");
+      expect(l1).toEqual({ acquired: true, token: 1 });
+      const tPid1 = requireNonNull(bloodTasks.pid, "bloodTasks pid1");
+      process.kill(tPid1, "SIGKILL");
+      expect(await waitPidGone(tPid1, 3000)).toBe(true);
+
+      // Next RPC respawns child and re-hydrates "task-crash-1" lock BEFORE answering!
+      expect(await bloodTasks.lockIsTaking("task-crash-1")).toBe(true);
+      expect(bloodTasks.pid).not.toBe(tPid1);
+      // Ghost recheck sees the re-hydrated lock and skips as busy!
+      const ghostBusy = await bloodTasks.recheckLayerfsGhost({
+        slot: {
+          path: "/layer/crash-1",
+          directoryId: "d1",
+          ghost: true,
+          retained: false,
+        },
+        initialClaimed: [],
+        liveClaimed: [
+          {
+            taskId: "task-crash-1",
+            directoryId: "d1",
+            path: "/layer/crash-1",
+            finished: true,
+            running: false,
+          },
+        ],
+        hostHasDir: true,
+      });
+      expect(ghostBusy).toEqual({ action: "skip", reason: "busy" });
+      // Concurrent Caller B cannot acquire a duplicate lock!
+      expect(await bloodTasks.lockTryAcquire("task-crash-1")).toEqual({
+        acquired: false,
+        token: null,
+      });
+      // Caller A releases with original token -> succeeds on respawned child.
+      const l1Token = requireNonNull(l1.token, "l1.token");
+      expect(await bloodTasks.lockRelease("task-crash-1", l1Token)).toBe(true);
+      expect(await bloodTasks.lockIsTaking("task-crash-1")).toBe(false);
+      // Caller B now acquires a strictly monotonic token (2 !== 1); stale l1.token cannot release it!
+      const l2 = await bloodTasks.lockTryAcquire("task-crash-1");
+      expect(l2.acquired).toBe(true);
+      expect(l2.token).not.toBeNull();
+      expect(l2.token).not.toBe(l1Token);
+      expect(await bloodTasks.lockRelease("task-crash-1", l1Token)).toBe(false);
+      expect(await bloodTasks.lockIsTaking("task-crash-1")).toBe(true);
+      expect(
+        await bloodTasks.lockRelease(
+          "task-crash-1",
+          requireNonNull(l2.token, "l2.token"),
+        ),
+      ).toBe(true);
+
+      // Same durability check on `BloodWorkspaceClient`.
+      expect(await bloodWorkspace.lockTryAcquire("task-ws-crash")).toBe(true);
+      const wPid1 = requireNonNull(bloodWorkspace.pid, "bloodWorkspace pid1");
+      process.kill(wPid1, "SIGKILL");
+      expect(await waitPidGone(wPid1, 3000)).toBe(true);
+      expect(await bloodWorkspace.lockIsTaking("task-ws-crash")).toBe(true);
+      expect(bloodWorkspace.pid).not.toBe(wPid1);
+      expect(await bloodWorkspace.lockTryAcquire("task-ws-crash")).toBe(false);
+      expect(await bloodWorkspace.lockRelease("task-ws-crash")).toBe(true);
+      expect(await bloodWorkspace.lockIsTaking("task-ws-crash")).toBe(false);
+
+      // 2. [P1] Zero-mutation `tasks-serve --db` on DELETE-journal DB & read-only chmod 444/555 DB.
+      const roDir = join(root, "ro-db-dir");
+      mkdirSync(roDir, { recursive: true });
+      const delDbPath = join(roDir, "delete-mode.sqlite");
+      const roHost = sandbox.openHost(roDir, delDbPath, "fp-reg460");
+      roHost.store.run("PRAGMA journal_mode = DELETE");
+      const jmBefore = roHost.store.get("PRAGMA journal_mode");
+      expect(jmBefore).toEqual({ journal_mode: "delete" });
+      roHost.db.close();
+
+      const bytesBefore = readFileSync(delDbPath);
+      const delRun = await runProcessExit(
+        bloodServerBin,
+        ["tasks-serve", "--db", delDbPath],
+        (p) => {
+          p.stdin?.write(
+            '{"jsonrpc":"2.0","id":1,"method":"status"}\n{"jsonrpc":"2.0","id":2,"method":"shutdown"}\n',
+          );
+          p.stdin?.end();
+        },
+      );
+      expect(delRun.code).toBe(0);
+      expect(delRun.stdout).toContain('"hasDb":true');
+      expect(existsSync(`${delDbPath}-wal`)).toBe(false);
+      expect(existsSync(`${delDbPath}-shm`)).toBe(false);
+      expect(readFileSync(delDbPath).equals(bytesBefore)).toBe(true);
+
+      if (process.getuid?.() !== 0) {
+        chmodSync(delDbPath, 0o444);
+        chmodSync(roDir, 0o555);
+        try {
+          const roRun = await runProcessExit(
+            bloodServerBin,
+            ["tasks-serve", "--db", delDbPath],
+            (p) => {
+              p.stdin?.write(
+                '{"jsonrpc":"2.0","id":10,"method":"status"}\n{"jsonrpc":"2.0","id":11,"method":"swarm.register","params":{"id":"sw_ro","taskId":"t_ro","title":"RO","projectCwd":"/p","taskCwd":"/w","members":[{"name":"w1","role":"worker","conversationId":"c1","agentId":"a1","cwd":"/w"}]}}\n{"jsonrpc":"2.0","id":12,"method":"swarm.restoreDeliveries","params":{"swarmId":"sw_ro"}}\n{"jsonrpc":"2.0","id":13,"method":"shutdown"}\n',
+              );
+              p.stdin?.end();
+            },
+          );
+          expect(roRun.code).toBe(0);
+          expect(roRun.stdout).toContain('"id":10');
+          expect(roRun.stdout).toContain('"id":12');
+          expect(roRun.stdout).toContain('"members"');
+        } finally {
+          chmodSync(roDir, 0o755);
+          chmodSync(delDbPath, 0o644);
+        }
+      }
+
+      // 3. [P1] `reclaimMachineLayerSlots` + `workspace.reclaimLayerStep` never re-emits
+      //    an already-handled finished task when a second slot shares `claimedPath`.
+      const dupPath = join(root, "layer-t1");
+      const twoPath = join(root, "layer-t2");
+      const tDup = makeTaskRecord("t-dup", 1, "done", dupPath, "d1");
+      const tTwo = makeTaskRecord("t-two", 2, "done", twoPath, "d1");
+      const unmountCalls: string[] = [];
+
+      const dedupRes = await reclaimMachineLayerSlots({
+        machine: {
+          id: "m-dedup",
+          unmountLayer: async (path) => {
+            unmountCalls.push(path);
+            return { outcome: "unmounted" };
+          },
+        },
+        tasks: [tDup, tTwo],
+        getTasks: () => [tDup, tTwo],
+        claimed: [
+          { task: tDup, directoryId: "d1", path: dupPath, branch: "yuki/1" },
+          { task: tTwo, directoryId: "d1", path: twoPath, branch: "yuki/2" },
+        ],
+        getClaimed: () => [
+          { task: tDup, directoryId: "d1", path: dupPath, branch: "yuki/1" },
+          { task: tTwo, directoryId: "d1", path: twoPath, branch: "yuki/2" },
+        ],
+        inventory: {
+          leftovers: [],
+          layerMounted: { [dupPath]: true, [twoPath]: true },
+          layerSlotEntries: [
+            {
+              workspace: "host:g1",
+              branch: "g1",
+              path: dupPath,
+              claimedPath: dupPath,
+              directoryId: "d1",
+              ghost: true,
+              retained: false,
+            },
+            {
+              workspace: "host:g1-dup",
+              branch: "g1-dup",
+              path: dupPath,
+              claimedPath: dupPath,
+              directoryId: "d1",
+              ghost: false,
+              retained: false,
+            },
+          ],
+        },
+        stopAfterFreeingOne: false,
+        hasDirectory: (d) => d === "d1",
+        running: () => false,
+        isTaking: (tid) => tid === "t-dup",
+        beginTake: () => undefined,
+        endTake: () => undefined,
+        onUnmountedClaimed: () => undefined,
+        onClearMountedFlag: () => undefined,
+        warn: () => undefined,
+        bloodWorkspace,
+      });
+
+      expect(unmountCalls).toEqual([twoPath]);
+      expect(dedupRes.rows).toEqual([
+        {
+          key: "task:t-dup:d1",
+          machineId: "m-dedup",
+          outcome: "skipped",
+          reason: "busy",
+        },
+        {
+          key: "task:t-two:d1",
+          machineId: "m-dedup",
+          outcome: "unmounted",
+        },
+      ]);
+    },
+    45_000,
+  );
 });

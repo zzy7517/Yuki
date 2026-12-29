@@ -556,15 +556,30 @@ priv fn ws_serve_handle_reclaim_layer_step(
             let _ = mounted_paths.insert(list[i].clone())
         }
     }
-    // Remove already-handled finished task paths from `mounted_paths` so Priority 3 never
-    // re-emits a task handled in an earlier step while preserving `live_tasks` for Priority 1/2.
+    // Remove already-handled finished task paths from `mounted_paths` AND strip any remaining
+    // slot sharing a handled claimed path so Priority 1/3 never re-emits an already-handled task
+    // across steps (even when multiple slots share the same `claimedPath`), while preserving
+    // `live_tasks` intact for Priority 1/2 live ownership & orphan checks.
+    let handled_claimed_paths: Set<str> = Set.new()
     for i in 0..live_tasks.len() {
         let t = live_tasks[i]
         let key = "task:${t.task_id}:${t.directory_id}"
         if handled_claimed_keys.contains(key) {
             if t.path is .Some(tp) {
                 let _ = mounted_paths.remove(tp)
+                let _ = handled_claimed_paths.insert(tp.clone())
             }
+        }
+    }
+    let filtered_slots: Vec<WsLayerSlot> = []
+    for i in 0..slots.len() {
+        let s = slots[i]
+        let already_handled_claim = match s.claimed_path {
+            .Some(cp) => handled_claimed_paths.contains(cp),
+            .None => !s.path.is_empty() && handled_claimed_paths.contains(s.path),
+        }
+        if !already_handled_claim {
+            filtered_slots.push(s.clone())
         }
     }
     let owned_dirs: Set<str> = Set.new()
@@ -586,7 +601,7 @@ priv fn ws_serve_handle_reclaim_layer_step(
     let live = WsLayerLiveState { tasks: live_tasks, cleanup_guard: step_guard }
     let rep = ws_reclaim_layer_slots(
         machine_id,
-        slots,
+        filtered_slots,
         initial_claims,
         mounted_paths,
         owned_dirs,

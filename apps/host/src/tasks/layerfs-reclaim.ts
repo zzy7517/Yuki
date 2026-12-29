@@ -352,7 +352,6 @@ export async function reclaimMachineLayerSlots(
           leftoverKey(machine.id, slot.path || slot.workspace) === key
         ) {
           handledSlotIndices.add(i);
-          break;
         }
       }
     };
