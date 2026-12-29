@@ -666,6 +666,27 @@ priv fn broker_session_closed_params_json(session_id: str, reason: str, last_seq
     w.finish()
 }
 
+/// Broadcasts `session.record_left_out` to all attached host clients for an oversized record.
+pub fn broker_broadcast_left_out(
+    mut state: BrokerState,
+    session_id: str,
+    seq: i64,
+    bytes: u64,
+    kind: str,
+) {
+    let params = broker_record_left_out_params_json(session_id, seq, bytes, kind)
+    let fds = state.clients.keys()
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if state.clients.remove(fd) is .Some(cli) {
+            if !cli.closed && cli.kind == "host" && cli.attached.contains(session_id) {
+                broker_send_notify(mut state, mut cli, "session.record_left_out", params)
+            }
+            state.clients.insert(fd, move cli)
+        }
+    }
+}
+
 /// Pushes a record into `session_id`'s ring, notifying attached host clients if `left_out` occurred.
 pub fn broker_push_session_record(
     mut state: BrokerState,
@@ -684,17 +705,7 @@ pub fn broker_push_session_record(
         state.sessions.insert(session_id.clone(), move session)
     }
     if left_out_info is .Some((lseq, lbytes, lkind)) {
-        let params = broker_record_left_out_params_json(session_id, lseq, lbytes, lkind)
-        let fds = state.clients.keys()
-        for i in 0..fds.len() {
-            let fd = fds[i]
-            if state.clients.remove(fd) is .Some(cli) {
-                if !cli.closed && cli.kind == "host" && cli.attached.contains(session_id) {
-                    broker_send_notify(mut state, mut cli, "session.record_left_out", params)
-                }
-                state.clients.insert(fd, move cli)
-            }
-        }
+        broker_broadcast_left_out(mut state, session_id, lseq, lbytes, lkind)
     }
     seq
 }
@@ -1151,6 +1162,26 @@ priv fn broker_ping_result_json(state: BrokerState, now_ms: i64) -> str {
     w.finish()
 }
 
+/// Returns true when `s` still holds uncommitted, in-flight, or frozen Blood `SessionEngine`
+/// rows/billing deltas awaiting `session.commitAck(ok: true)` (Contract A.5).
+priv fn broker_session_has_uncommitted_engine(s: BrokerSession) -> bool {
+    if s.pending_final_end.is_some() {
+        return true
+    }
+    match s.engine {
+        .Some(eng) => {
+            if eng.uncommitted_turn {
+                return true
+            }
+            match eng.fold {
+                .Some(f) => f.has_in_flight() || f.has_pending(),
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
 /// Counts `(live_sessions, unread_sessions, pending_requests)` across all sessions.
 pub fn broker_work_counts(state: BrokerState) -> (u64, u64, u64) {
     let live: u64 = 0
@@ -1160,7 +1191,7 @@ pub fn broker_work_counts(state: BrokerState) -> (u64, u64, u64) {
         if !s.dead {
             live += 1
         }
-        if s.read_to < s.ring.last_seq {
+        if s.read_to < s.ring.last_seq || broker_session_has_uncommitted_engine(s) {
             unread += 1
         }
         pending += s.pending_requests.len()
@@ -1217,7 +1248,7 @@ priv fn broker_status_result_json(state: BrokerState, active_client: BrokerClien
         if !s.dead && s.pending_requests.len() > 0 {
             w.field_u64("pendingRequests", s.pending_requests.len())
         }
-        w.field_bool("unread", s.read_to < s.ring.last_seq)
+        w.field_bool("unread", s.read_to < s.ring.last_seq || broker_session_has_uncommitted_engine(s))
         match s.reason {
             .Some(r) => w.field_str("reason", r),
             .None => w.field_null("reason"),
@@ -1709,24 +1740,7 @@ priv fn broker_handle_session_start(
             prev.ring.forget()
         }
         let acp_pid = acp_cli.child_pid
-        match drivers.insert_acp(native_id, move acp_cli) {
-            .Ok(()) => (),
-            .Err(rejected_acp) => {
-                let _ = rejected_acp.cancel_and_reap(mut state.driver_registry, "disposed", 100u64)
-                ring.forget()
-                broker_send_error(
-                    mut state,
-                    mut client,
-                    req_id,
-                    BrokerRpcError {
-                        code: BROKER_ERR_BUSY,
-                        message: "maximum concurrent ACP sessions reached",
-                        data_json: .None,
-                    },
-                )
-                return
-            },
-        }
+        drivers.insert_acp(native_id, move acp_cli)
         let session = BrokerSession {
             session_id: native_id.clone(),
             host_id: host_id.clone(),
@@ -1755,6 +1769,9 @@ priv fn broker_handle_session_start(
             engine: .Some(move eng),
             pending_final_end: .None,
             in_flight_final: false,
+        }
+        if state.sessions.remove(native_id) is .Some(prev) {
+            prev.ring.forget()
         }
         state.sessions.insert(native_id.clone(), move session)
         client.attached.insert(native_id.clone(), -1)
@@ -1884,6 +1901,33 @@ priv fn broker_handle_session_start(
             )
             return
         }
+        let dup_live_oar = match state.sessions.get_view(native_id) {
+            .Some(existing) => !existing.dead,
+            .None => false,
+        }
+        if dup_live_oar {
+            let dw = std.json.Writer.with_capacity(96)
+            dw.begin_object()
+            dw.field_str("sessionId", host_id)
+            dw.end_object()
+            if std.mem.replace(mut drivers.oar_adapter, .None) is .Some(oa) {
+                let _ = oa.call_rpc("driver.dispose", dw.finish(), 5_000u64)
+                let old = std.mem.replace(mut drivers.oar_adapter, .Some(move oa))
+                match move old { .Some(x) => x.shutdown(), .None => () }
+            }
+            let _ = state.driver_registry.release(host_id)
+            broker_send_error(
+                mut state,
+                mut client,
+                req_id,
+                BrokerRpcError {
+                    code: BROKER_ERR_ALREADY_EXISTS,
+                    message: "OAR session '$native_id' is already live",
+                    data_json: .None,
+                },
+            )
+            return
+        }
         let _ = state.driver_registry.activate(host_id, native_id)
         let inst_id = state.next_instance_id
         state.next_instance_id += 1
@@ -1960,6 +2004,9 @@ priv fn broker_handle_session_start(
             engine: .Some(move eng),
             pending_final_end: .None,
             in_flight_final: false,
+        }
+        if state.sessions.remove(native_id) is .Some(prev) {
+            prev.ring.forget()
         }
         state.sessions.insert(native_id.clone(), move session)
         client.attached.insert(native_id.clone(), -1)
@@ -2549,6 +2596,24 @@ priv fn broker_handle_session_control(
                 )
                 return
             }
+            let eng_running = match session.engine {
+                .Some(eng) => eng.phase == .Running,
+                .None => false,
+            }
+            if op == "prompt" && (session.running || eng_running) {
+                state.sessions.insert(session_id.clone(), move session)
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError {
+                        code: BROKER_ERR_BUSY,
+                        message: "a turn is already running on session $session_id",
+                        data_json: .None,
+                    },
+                )
+                return
+            }
             let turn_id_opt: Option<str> = match args_opt {
                 .Some(ac) => match acp_json_opt_field(ac, "options") {
                     .Some(oc) => acp_json_opt_str(oc, "turnId"),
@@ -2556,14 +2621,24 @@ priv fn broker_handle_session_control(
                 },
                 .None => .None,
             }
+            // Rebind connGen and compute deterministic turnId BEFORE driver dispatch,
+            // but DO NOT call `eng.begin_turn` until driver dispatch succeeds so a failed
+            // dispatch never leaves a phantom running turn or frozen cursor!
             let turn_id = match std.mem.take(mut session.engine) {
                 .Some(eng) => {
                     if client.conn_gen > eng.identity.conn_gen {
                         let _ = eng.rebind_connection(client.conn_gen)
                     }
-                    let tid = eng.begin_turn(turn_id_opt, .Some(input.clone()), now_ms)
+                    let preview_tid = match turn_id_opt {
+                        .Some(t) if !t.is_empty() => t,
+                        _ => {
+                            let n = eng.next_turn_seq
+                            eng.next_turn_seq += 1
+                            "turn-${eng.identity.session_id}-${eng.identity.instance_id}-${eng.identity.conn_gen}-$now_ms-$n"
+                        },
+                    }
                     session.engine = .Some(move eng)
-                    tid
+                    preview_tid
                 },
                 .None => turn_id_opt ?? "turn-${session.next_req_seq}",
             }
@@ -2572,10 +2647,7 @@ priv fn broker_handle_session_control(
                 let start_res: Result<Vec<DriverEvent>, ServerError> = match drivers.take_acp(session_id) {
                     .Some(acp) => {
                         let r = try { .Ok(acp.start_prompt(turn_id, input)?) } catch { err => .Err(err) }
-                        match drivers.insert_acp(session_id, move acp) {
-                            .Ok(()) => (),
-                            .Err(c) => { let _ = c.cancel_and_reap(mut state.driver_registry, "disposed", 100u64) },
-                        }
+                        drivers.insert_acp(session_id, move acp)
                         r
                     },
                     .None => .Err(ServerError.Process { detail: "ACP client closed" }),
@@ -2622,6 +2694,11 @@ priv fn broker_handle_session_control(
                     broker_send_error(mut state, mut client, req_id, err)
                     return
                 }
+            }
+
+            if std.mem.take(mut session.engine) is .Some(eng) {
+                let _ = eng.begin_turn(.Some(turn_id.clone()), .Some(input.clone()), now_ms)
+                session.engine = .Some(move eng)
             }
 
             let rseq = session.next_seq
@@ -2743,10 +2820,7 @@ priv fn broker_handle_session_control(
                                     decision: decision.clone(),
                                 }
                                 let r = try { .Ok(acp.answer_approval(reply)?) } catch { err => .Err(err) }
-                                match drivers.insert_acp(session_id, move acp) {
-                                    .Ok(()) => (),
-                                    .Err(c) => { let _ = c.cancel_and_reap(mut state.driver_registry, "disposed", 100u64) },
-                                }
+                                drivers.insert_acp(session_id, move acp)
                                 r
                             },
                             .None => .Err(ServerError.Process { detail: "ACP client closed" }),
@@ -2864,10 +2938,7 @@ priv fn broker_handle_session_control(
                     }
                 } else if drivers.take_acp(session_id) is .Some(acp) {
                     let (cleared, evs) = acp.send_graceful_cancel()
-                    match drivers.insert_acp(session_id, move acp) {
-                        .Ok(()) => (),
-                        .Err(c) => { let _ = c.cancel_and_reap(mut state.driver_registry, "disposed", 100u64) },
-                    }
+                    drivers.insert_acp(session_id, move acp)
                     produced_driver_events = move evs
                     let rw = std.json.Writer.with_capacity(128)
                     rw.begin_object()
@@ -3754,7 +3825,8 @@ pub fn broker_maintenance_tick(mut state: BrokerState, now_ms: i64) needs { std.
     for i in 0..sids.len() {
         let sid = sids[i]
         if state.sessions.remove(sid) is .Some(s) {
-            let is_unread = s.read_to < s.ring.last_seq
+            let has_uncommitted = broker_session_has_uncommitted_engine(s)
+            let is_unread = s.read_to < s.ring.last_seq || has_uncommitted
             if s.dead && !is_unread {
                 if s.died_at_ms is .Some(died_at) {
                     if now_ms > died_at && (now_ms - died_at).to_u64() > forget_after {
@@ -3764,7 +3836,7 @@ pub fn broker_maintenance_tick(mut state: BrokerState, now_ms: i64) needs { std.
                 }
             }
             if !s.dead {
-                if host_count > 0 || s.running || s.pending_requests.len() > 0 {
+                if host_count > 0 || s.running || s.pending_requests.len() > 0 || has_uncommitted {
                     s.quiet_since_ms = .None
                 } else {
                     match s.quiet_since_ms {

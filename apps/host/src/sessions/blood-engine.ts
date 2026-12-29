@@ -581,7 +581,7 @@ export class BloodSessionClient {
   readonly #taskRuns = new Map<string, string | null>();
   readonly #approvalHandlers = new Map<
     string,
-    (req: BloodApprovalRequest) => void | Promise<void>
+    ((req: BloodApprovalRequest) => void | Promise<void>)[]
   >();
   readonly #pendingApprovals = new Map<
     string,
@@ -708,7 +708,8 @@ export class BloodSessionClient {
         }
         map.set(req.requestId, req);
         this.#onStateChange?.(req.sessionId);
-        const handler = this.#approvalHandlers.get(req.sessionId);
+        const handlers = this.#approvalHandlers.get(req.sessionId);
+        const handler = handlers?.at(-1);
         if (handler !== undefined) {
           void this.#invokeApprovalHandler(handler, req);
         }
@@ -750,16 +751,34 @@ export class BloodSessionClient {
     }
     this.#program = null;
     this.#connGen = 0;
+    const disconnectError = new Error("Blood broker disconnected");
+    for (const [sessionId, list] of this.#waiters) {
+      this.#running.set(sessionId, false);
+      for (const waiter of list) {
+        waiter.reject(disconnectError);
+      }
+    }
+    this.#waiters.clear();
   }
 
-  /** Register an interactive approval callback for a session. */
+  /** Register an interactive approval callback for a session (stacked so prompt-scoped handlers restore prior handlers). */
   onApproval(
     sessionId: string,
     handler: (req: BloodApprovalRequest) => void | Promise<void>,
   ): () => void {
-    this.#approvalHandlers.set(sessionId, handler);
+    const stack = this.#approvalHandlers.get(sessionId) ?? [];
+    stack.push(handler);
+    this.#approvalHandlers.set(sessionId, stack);
     return () => {
-      if (this.#approvalHandlers.get(sessionId) === handler) {
+      const current = this.#approvalHandlers.get(sessionId);
+      if (current === undefined) {
+        return;
+      }
+      const idx = current.lastIndexOf(handler);
+      if (idx !== -1) {
+        current.splice(idx, 1);
+      }
+      if (current.length === 0) {
         this.#approvalHandlers.delete(sessionId);
       }
     };
@@ -901,10 +920,9 @@ export class BloodSessionClient {
     if (options.onApproval !== undefined) {
       offApproval = this.onApproval(record.id, options.onApproval);
     }
-    const turnDone = this.#registerTurnWaiter(
-      record.id,
-      options.turnId ?? null,
-    ).promise;
+    const { promise: turnDone, cancel: cancelWaiter } =
+      this.#registerTurnWaiter(record.id, options.turnId ?? null);
+    const wasRunning = this.#running.get(record.id) === true;
     this.#running.set(record.id, true);
     this.#onStateChange?.(record.id);
     try {
@@ -917,8 +935,16 @@ export class BloodSessionClient {
       });
       return await turnDone;
     } catch (error) {
-      this.#running.set(record.id, false);
-      this.#onStateChange?.(record.id);
+      cancelWaiter();
+      const isBusyRefusal =
+        typeof error === "object" &&
+        error !== null &&
+        "remoteCode" in error &&
+        error.remoteCode === -32_007;
+      if (!isBusyRefusal && !wasRunning) {
+        this.#running.set(record.id, false);
+        this.#onStateChange?.(record.id);
+      }
       throw error;
     } finally {
       offApproval?.();
@@ -1075,16 +1101,35 @@ export class BloodSessionClient {
   #registerTurnWaiter(
     sessionId: string,
     turnId: string | null,
-  ): { readonly promise: Promise<BloodTurnResult> } {
+  ): {
+    readonly promise: Promise<BloodTurnResult>;
+    readonly cancel: () => void;
+  } {
     const deferred = Promise.withResolvers<BloodTurnResult>();
-    const list = this.#waiters.get(sessionId) ?? [];
-    list.push({
+    const waiter: TurnWaiter = {
       turnId,
       resolve: deferred.resolve,
       reject: deferred.reject,
-    });
+    };
+    const list = this.#waiters.get(sessionId) ?? [];
+    list.push(waiter);
     this.#waiters.set(sessionId, list);
-    return { promise: deferred.promise };
+    return {
+      promise: deferred.promise,
+      cancel: () => {
+        const cur = this.#waiters.get(sessionId);
+        if (cur === undefined) {
+          return;
+        }
+        const idx = cur.indexOf(waiter);
+        if (idx !== -1) {
+          cur.splice(idx, 1);
+        }
+        if (cur.length === 0) {
+          this.#waiters.delete(sessionId);
+        }
+      },
+    };
   }
 
   #resolveTurnWaiters(sessionId: string, result: BloodTurnResult): void {

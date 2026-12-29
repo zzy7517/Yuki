@@ -19,13 +19,15 @@ import { projectRows } from "./project-rows";
 const repoRoot = resolvePath(import.meta.dirname, "../../..");
 const migrationsDir = resolvePath(import.meta.dirname, "../src/migrations");
 
-export const bloodServerBin = join(
-  repoRoot,
-  "native",
-  "server",
-  "dist",
-  process.platform === "win32" ? "yuki-server.exe" : "yuki-server",
-);
+export const bloodServerBin =
+  process.env.YUKI_TEST_SERVER_BIN ??
+  join(
+    repoRoot,
+    "native",
+    "server",
+    "dist",
+    process.platform === "win32" ? "yuki-server.exe" : "yuki-server",
+  );
 export const mockAcpAgentPath = join(
   repoRoot,
   "apps/host/test/fixtures/mock-acp-agent.mjs",

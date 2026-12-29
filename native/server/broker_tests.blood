@@ -756,3 +756,265 @@ test "broker startup preserves a regular file occupying the socket path" {
         assert std.sys.Fs.exists(paths.socket_path)?
     }
 }
+
+test "broker daemon.stop ifIdle refuses busy while SessionEngine holds uncommitted commitBatch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("yb-unack")?
+        defer tmp.close_quiet()
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-unack")
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let now_ms = broker_now_ms()
+        let state = BrokerState.new(move cfg, move paths, 12345u32, now_ms, std.sys.Clock.now())
+        let client = BrokerClient.new(1, 100, now_ms)
+        client.conn_gen = 1u64
+        client.kind = "host"
+
+        // Create a dead session whose ring records are ALL read (`read_to == last_seq`),
+        // but whose `SessionEngine` holds an in-flight unacknowledged `commitBatch`.
+        let eng = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity {
+                session_id: "host-unack",
+                native_id: "nat-unack",
+                runtime: "acp.mock",
+                conn_gen: 1u64,
+                instance_id: 1u64,
+            },
+            purpose: .Chat,
+            restricted: false,
+            capabilities: SessionCapabilities {
+                steer: false,
+                queue: false,
+                withdraw: false,
+                stop_task: false,
+                resume: false,
+                images: .Some(true),
+                subagent_no_terminal: false,
+            },
+            model: "mock",
+            scope: .Solo,
+            persisted_committed_seq: .None,
+            persisted_baseline: .None,
+            charged_unknown: false,
+            now_ms,
+        })
+        let tid = eng.begin_turn(.Some("turn-unack-1"), .Some("hello"), now_ms)
+        let batch_opt = eng.peek_commit_batch(SessionCommitBatchOptions {
+            flush_cursor: true,
+            is_final: true,
+            end: .Some(SessionRunEnd.completed()),
+        })
+        let batch_seq = match batch_opt {
+            .Some(b) => b.batch_seq,
+            .None => 0u64,
+        }
+        assert batch_seq > 0u64
+
+        let ring = BrokerRing.new(state.config.retain_bytes, .None, 0, state.config.segment_bytes)
+        let _ = ring.push(0, "{\"seq\":0}")
+        let sess = BrokerSession {
+            session_id: "nat-unack",
+            host_id: "host-unack",
+            runtime_id: "acp.mock",
+            driver_kind: .Acp,
+            cwd: .Some(tmp.path()),
+            profile_id: .None,
+            restricted: false,
+            additional_directories: [],
+            rust_signature: "off",
+            started_at_ms: now_ms,
+            next_seq: 1,
+            next_req_seq: 1,
+            ring,
+            ops: [],
+            pending_requests: Map.new(),
+            gaps: Map.new(),
+            running: false,
+            goal: .None,
+            dead: true,
+            died_at_ms: .Some(now_ms),
+            reason: .Some("disposed"),
+            quiet_since_ms: .None,
+            read_to: 0,
+            acp_child_pid: .None,
+            engine: .Some(move eng),
+            pending_final_end: .Some(SessionRunEnd.completed()),
+            in_flight_final: true,
+        }
+        state.sessions.insert("nat-unack", move sess)
+
+        // 1. broker_work_counts MUST count uncommitted SessionEngine as unread!
+        let (live1, unread1, _) = broker_work_counts(state)
+        assert live1 == 0
+        assert unread1 == 1
+
+        // 2. daemon.stop({ ifIdle: true }) MUST refuse with -32007 busy!
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"daemon.stop\",\"params\":{\"ifIdle\":true}}",
+        )
+        let frames1 = test_drain_outbox_frames(mut client)?
+        assert frames1.len() == 1
+        assert test_frame_has_error_code(frames1[0], BROKER_ERR_BUSY)
+        assert !state.stopping
+
+        // 3. Maintenance tick far in the future MUST NOT forget the session or stop broker!
+        broker_maintenance_tick(mut state, now_ms + 999_999)
+        assert state.sessions.contains("nat-unack")
+        assert !state.stopping
+
+        // 4. Send session.commitAck(ok: true) -> unread drops to 0 and daemon.stop({ ifIdle: true }) succeeds!
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.commitAck\",\"params\":{\"connGen\":1,\"sessionId\":\"host-unack\",\"nativeId\":\"nat-unack\",\"turnId\":\"$tid\",\"batchSeq\":$batch_seq,\"ok\":true,\"committedRemoteSeq\":0,\"committedEntrySeq\":1}}",
+        )
+        let _ = test_drain_outbox_frames(mut client)?
+        let (_, unread2, _) = broker_work_counts(state)
+        assert unread2 == 0
+
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"daemon.stop\",\"params\":{\"ifIdle\":true}}",
+        )
+        let frames3 = test_drain_outbox_frames(mut client)?
+        assert frames3.len() == 1
+        assert !test_frame_has_error_code(frames3[0], BROKER_ERR_BUSY)
+        assert state.stopping
+    }
+}
+
+test "broker dynamic BrokerDrivers holds and reaps 12 concurrent ACP sessions without 8-slot cap" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("yb-12acp")?
+        defer tmp.close_quiet()
+        let drivers = BrokerDrivers.new()
+        let reg = DriverRegistry.new()
+        let n_sessions: u64 = 12
+        for i in 0..n_sessions {
+            let sid = "sh-12-$i"
+            let script = "while IFS= read -r line; do case \"$$line\" in *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":false}}}\\n' ;; *'\"method\":\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"$sid\"}}\\n' ;; esac; done"
+            let req = DriverOpenRequest {
+                host_id: "host-12-$i",
+                runtime_id: "acp.mock",
+                cwd: tmp.path(),
+                additional_directories: [],
+                model: .None,
+                effort: .None,
+                resume_native_id: .None,
+                append_system_prompt: .None,
+                user_questions: true,
+                goals: false,
+                end_turn_processes_on_abort: false,
+                has_profile_env: false,
+                has_injected_env: false,
+                has_given_env: false,
+                restricted: false,
+                env_pairs: [],
+            }
+            let spawn_res = try AcpClient.spawn(mut reg, req, "/bin/sh", ["-c", script], 5000)
+            match move spawn_res {
+                .Ok((cli, _)) => {
+                    assert cli.machine.native_id == sid
+                    drivers.insert_acp(sid, move cli)
+                },
+                .Err(err) => {
+                    drivers.shutdown_all(mut reg)
+                    fail err
+                },
+            }
+        }
+        assert drivers.has_live()
+
+        // Verify ALL 12 sessions (well past old 8-slot cap!) are retrievable and re-insertable.
+        for i in 0..n_sessions {
+            let sid = "sh-12-$i"
+            let taken = drivers.take_acp(sid)
+            assert taken.is_some()
+            if move taken is .Some(cli) {
+                drivers.insert_acp(sid, move cli)
+            }
+        }
+        drivers.shutdown_all(mut reg)
+    }
+}
+
+test "broker_ingest_driver_events broadcasts session.record_left_out for oversized driver event" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("yb-lo")?
+        defer tmp.close_quiet()
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-lo")
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let now_ms = broker_now_ms()
+        let state = BrokerState.new(move cfg, move paths, 12346u32, now_ms, std.sys.Clock.now())
+
+        let ring = BrokerRing.new(state.config.retain_bytes, .None, 0, state.config.segment_bytes)
+        let _ = ring.push(0, "{\"seq\":0}")
+        let sess = BrokerSession {
+            session_id: "nat-lo",
+            host_id: "host-lo",
+            runtime_id: "acp.mock",
+            driver_kind: .Acp,
+            cwd: .Some(tmp.path()),
+            profile_id: .None,
+            restricted: false,
+            additional_directories: [],
+            rust_signature: "off",
+            started_at_ms: now_ms,
+            next_seq: 1,
+            next_req_seq: 1,
+            ring,
+            ops: [],
+            pending_requests: Map.new(),
+            gaps: Map.new(),
+            running: true,
+            goal: .None,
+            dead: false,
+            died_at_ms: .None,
+            reason: .None,
+            quiet_since_ms: .None,
+            read_to: 0,
+            acp_child_pid: .None,
+            engine: .None,
+            pending_final_end: .None,
+            in_flight_final: false,
+        }
+        state.sessions.insert("nat-lo", move sess)
+
+        let host_cli = BrokerClient.new(1, 200, now_ms)
+        host_cli.conn_gen = 1u64
+        host_cli.kind = "host"
+        host_cli.attached.insert("nat-lo", 0)
+        state.clients.insert(200, move host_cli)
+
+        // Build a text delta exceeding `BROKER_RECORD_MAX` so ring substitutes `yuki/record-left-out`.
+        let big: Vec<u8> = Vec.with_capacity(BROKER_RECORD_MAX + 512)
+        for _ in 0..(BROKER_RECORD_MAX + 512) {
+            big.push(120u8)
+        }
+        let big_str = std.text.from_utf8(big) ?? ""
+        let ev = DriverEvent {
+            session_id: "host-lo",
+            native_id: "nat-lo",
+            seq: 1,
+            received_at_ms: now_ms.to_u64(),
+            payload: .TextDelta { text: big_str },
+        }
+        broker_ingest_driver_events(mut state, "nat-lo", [ev])
+
+        let saw_left_out = false
+        if state.clients.remove(200) is .Some(cli) {
+            let frames = test_drain_outbox_frames(mut cli)?
+            for fi in 0..frames.len() {
+                if test_frame_method(frames[fi]) == "session.record_left_out" {
+                    saw_left_out = true
+                }
+            }
+            state.clients.insert(200, move cli)
+        }
+        assert saw_left_out
+    }
+}

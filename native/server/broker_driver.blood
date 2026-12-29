@@ -23,31 +23,17 @@ pub struct BrokerLiveAcp {
 }
 
 /// Linear owner of all live external driver subprocesses managed by `yuki-server broker`:
-/// - Up to 8 concurrent Blood Native ACP CLI processes (zero Node.js!)
+/// - Unbounded dynamic list of concurrent Blood Native ACP CLI processes (zero Node.js!)
 /// - One lazily-spawned on-demand Node.js OAR adapter process (created ONLY when an OAR session starts)
 /// Blood's linear type system guarantees every live child process group is reaped on shutdown.
 pub struct BrokerDrivers {
-    priv s0: Option<BrokerLiveAcp>
-    priv s1: Option<BrokerLiveAcp>
-    priv s2: Option<BrokerLiveAcp>
-    priv s3: Option<BrokerLiveAcp>
-    priv s4: Option<BrokerLiveAcp>
-    priv s5: Option<BrokerLiveAcp>
-    priv s6: Option<BrokerLiveAcp>
-    priv s7: Option<BrokerLiveAcp>
+    priv acp: Vec<BrokerLiveAcp>
     pub oar_adapter: Option<BrokerOarAdapter>
 }
 
 pub fn BrokerDrivers.new() -> BrokerDrivers {
     BrokerDrivers {
-        s0: .None,
-        s1: .None,
-        s2: .None,
-        s3: .None,
-        s4: .None,
-        s5: .None,
-        s6: .None,
-        s7: .None,
+        acp: [],
         oar_adapter: .None,
     }
 }
@@ -56,14 +42,7 @@ pub fn BrokerDrivers.has_live(d: BrokerDrivers) -> bool {
     if d.oar_adapter is .Some(oa) && oa.alive {
         return true
     }
-    d.s0.is_some()
-        || d.s1.is_some()
-        || d.s2.is_some()
-        || d.s3.is_some()
-        || d.s4.is_some()
-        || d.s5.is_some()
-        || d.s6.is_some()
-        || d.s7.is_some()
+    !d.acp.is_empty()
 }
 
 priv fn unwrap_live_acp(move entry: BrokerLiveAcp) -> AcpClient {
@@ -75,109 +54,36 @@ pub fn BrokerDrivers.insert_acp(
     mut d: BrokerDrivers,
     session_id: str,
     move client: AcpClient,
-) -> Result<(), AcpClient> {
-    if d.s0.is_none() {
-        let old = std.mem.replace(mut d.s0, .Some(BrokerLiveAcp { session_id: session_id.clone(), client }))
-        match move old { .None => return .Ok(()), .Some(x) => return .Err(unwrap_live_acp(move x)) }
-    }
-    if d.s1.is_none() {
-        let old = std.mem.replace(mut d.s1, .Some(BrokerLiveAcp { session_id: session_id.clone(), client }))
-        match move old { .None => return .Ok(()), .Some(x) => return .Err(unwrap_live_acp(move x)) }
-    }
-    if d.s2.is_none() {
-        let old = std.mem.replace(mut d.s2, .Some(BrokerLiveAcp { session_id: session_id.clone(), client }))
-        match move old { .None => return .Ok(()), .Some(x) => return .Err(unwrap_live_acp(move x)) }
-    }
-    if d.s3.is_none() {
-        let old = std.mem.replace(mut d.s3, .Some(BrokerLiveAcp { session_id: session_id.clone(), client }))
-        match move old { .None => return .Ok(()), .Some(x) => return .Err(unwrap_live_acp(move x)) }
-    }
-    if d.s4.is_none() {
-        let old = std.mem.replace(mut d.s4, .Some(BrokerLiveAcp { session_id: session_id.clone(), client }))
-        match move old { .None => return .Ok(()), .Some(x) => return .Err(unwrap_live_acp(move x)) }
-    }
-    if d.s5.is_none() {
-        let old = std.mem.replace(mut d.s5, .Some(BrokerLiveAcp { session_id: session_id.clone(), client }))
-        match move old { .None => return .Ok(()), .Some(x) => return .Err(unwrap_live_acp(move x)) }
-    }
-    if d.s6.is_none() {
-        let old = std.mem.replace(mut d.s6, .Some(BrokerLiveAcp { session_id: session_id.clone(), client }))
-        match move old { .None => return .Ok(()), .Some(x) => return .Err(unwrap_live_acp(move x)) }
-    }
-    if d.s7.is_none() {
-        let old = std.mem.replace(mut d.s7, .Some(BrokerLiveAcp { session_id: session_id.clone(), client }))
-        match move old { .None => return .Ok(()), .Some(x) => return .Err(unwrap_live_acp(move x)) }
-    }
-    .Err(client)
-}
-
-priv fn take_slot_if_match(mut slot: Option<BrokerLiveAcp>, session_id: str) -> Option<AcpClient> {
-    let matches = match slot {
-        .Some(entry) => entry.session_id == session_id,
-        .None => false,
-    }
-    if !matches {
-        return .None
-    }
-    match std.mem.replace(mut slot, .None) {
-        .Some(entry) => .Some(unwrap_live_acp(move entry)),
-        .None => .None,
-    }
+) {
+    d.acp.push(BrokerLiveAcp { session_id: session_id.clone(), client })
 }
 
 pub fn BrokerDrivers.take_acp(mut d: BrokerDrivers, session_id: str) -> Option<AcpClient> {
-    if take_slot_if_match(mut d.s0, session_id) is .Some(c) { return .Some(move c) }
-    if take_slot_if_match(mut d.s1, session_id) is .Some(c) { return .Some(move c) }
-    if take_slot_if_match(mut d.s2, session_id) is .Some(c) { return .Some(move c) }
-    if take_slot_if_match(mut d.s3, session_id) is .Some(c) { return .Some(move c) }
-    if take_slot_if_match(mut d.s4, session_id) is .Some(c) { return .Some(move c) }
-    if take_slot_if_match(mut d.s5, session_id) is .Some(c) { return .Some(move c) }
-    if take_slot_if_match(mut d.s6, session_id) is .Some(c) { return .Some(move c) }
-    if take_slot_if_match(mut d.s7, session_id) is .Some(c) { return .Some(move c) }
-    .None
-}
-
-priv fn poll_acp_slot(
-    mut slot: Option<BrokerLiveAcp>,
-    mut state: BrokerState,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    if std.mem.replace(mut slot, .None) is .Some(entry) {
-        let BrokerLiveAcp { session_id: sid, client: cli } = move entry
-        let evs = cli.poll_events(0u64)
-        let prev = std.mem.replace(mut slot, .Some(BrokerLiveAcp { session_id: sid.clone(), client: move cli }))
-        reap_acp_slot(move prev, mut state.driver_registry)
-        if !evs.is_empty() {
-            broker_ingest_driver_events(mut state, sid, evs)
+    let old = std.mem.replace(mut d.acp, [])
+    let found: Option<AcpClient> = .None
+    for entry in move old {
+        if found.is_none() && entry.session_id == session_id {
+            let prev = std.mem.replace(mut found, .Some(unwrap_live_acp(move entry)))
+            match move prev {
+                .None => (),
+                .Some(dup) => d.acp.push(BrokerLiveAcp { session_id: session_id.clone(), client: move dup }),
+            }
+        } else {
+            d.acp.push(move entry)
         }
     }
-}
-
-priv fn reap_acp_slot(
-    move slot: Option<BrokerLiveAcp>,
-    mut registry: DriverRegistry,
-) needs { std.sys.Process, std.sys.Clock } {
-    match move slot {
-        .Some(entry) => {
-            let cli = unwrap_live_acp(move entry)
-            let _ = cli.cancel_and_reap(mut registry, "disposed", 150u64)
-        },
-        .None => (),
-    }
+    move found
 }
 
 pub fn BrokerDrivers.shutdown_all(
     move d: BrokerDrivers,
     mut registry: DriverRegistry,
 ) needs { std.sys.Process, std.sys.Clock } {
-    let BrokerDrivers { s0, s1, s2, s3, s4, s5, s6, s7, oar_adapter } = move d
-    reap_acp_slot(move s0, mut registry)
-    reap_acp_slot(move s1, mut registry)
-    reap_acp_slot(move s2, mut registry)
-    reap_acp_slot(move s3, mut registry)
-    reap_acp_slot(move s4, mut registry)
-    reap_acp_slot(move s5, mut registry)
-    reap_acp_slot(move s6, mut registry)
-    reap_acp_slot(move s7, mut registry)
+    let BrokerDrivers { acp, oar_adapter } = move d
+    for entry in move acp {
+        let cli = unwrap_live_acp(move entry)
+        let _ = cli.cancel_and_reap(mut registry, "disposed", 150u64)
+    }
     match move oar_adapter {
         .Some(oa) => oa.shutdown(),
         .None => (),
@@ -1196,6 +1102,7 @@ pub fn broker_ingest_driver_events(
     }
     let now_ms = broker_now_ms()
     let approvals_to_notify: Vec<(u64, str)> = []
+    let left_outs: Vec<(i64, u64, str)> = []
     let became_dead_reason: Option<(str, i64)> = .None
     let saw_final = false
 
@@ -1211,7 +1118,10 @@ pub fn broker_ingest_driver_events(
         let rseq = session.next_seq
         session.next_seq += 1
         let rec_json = driver_event_to_ring_record_json(session_id, rseq, now_ms, ev)
-        let _ = session.ring.push(rseq, rec_json)
+        let push_res = session.ring.push(rseq, rec_json)
+        if push_res.left_out {
+            left_outs.push((rseq, push_res.left_out_bytes, push_res.left_out_kind))
+        }
 
         match ev.payload {
             .AppRequest { turn_id, request_id, kind, call_id, title, .. } => {
@@ -1290,6 +1200,12 @@ pub fn broker_ingest_driver_events(
         }
     }
 
+    // Emit `session.record_left_out` for any oversized driver events replaced in ring (Contract A.1).
+    for li in 0..left_outs.len() {
+        let (lseq, lbytes, lkind) = left_outs[li]
+        broker_broadcast_left_out(mut state, session_id, lseq, lbytes, lkind)
+    }
+
     // Emit `session.commitBatch` if Fold has pending rows/deltas (and retry recovery on final turn_ended).
     broker_emit_commit_batch_if_ready(mut state, session_id, saw_final)
     broker_pump_all(mut state)
@@ -1364,15 +1280,21 @@ pub fn broker_poll_live_drivers(
     mut state: BrokerState,
     mut drivers: BrokerDrivers,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    // 1. Poll every live Blood Native ACP client session.
-    poll_acp_slot(mut drivers.s0, mut state)
-    poll_acp_slot(mut drivers.s1, mut state)
-    poll_acp_slot(mut drivers.s2, mut state)
-    poll_acp_slot(mut drivers.s3, mut state)
-    poll_acp_slot(mut drivers.s4, mut state)
-    poll_acp_slot(mut drivers.s5, mut state)
-    poll_acp_slot(mut drivers.s6, mut state)
-    poll_acp_slot(mut drivers.s7, mut state)
+    // 1. Poll every live Blood Native ACP client session (unbounded concurrent sessions).
+    let old_acp = std.mem.replace(mut drivers.acp, [])
+    let collected_acp: Vec<(str, Vec<DriverEvent>)> = []
+    for entry in move old_acp {
+        let BrokerLiveAcp { session_id: sid, client: cli } = move entry
+        let evs = cli.poll_events(0u64)
+        if !evs.is_empty() {
+            collected_acp.push((sid.clone(), move evs))
+        }
+        drivers.acp.push(BrokerLiveAcp { session_id: move sid, client: move cli })
+    }
+    for ci in 0..collected_acp.len() {
+        let (sid, evs) = collected_acp[ci]
+        broker_ingest_driver_events(mut state, sid, evs)
+    }
 
     // 2. Poll the on-demand Node OAR adapter (if lazily spawned).
     if std.mem.replace(mut drivers.oar_adapter, .None) is .Some(oa) {

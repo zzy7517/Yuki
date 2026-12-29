@@ -15,10 +15,12 @@ import { expectPresent } from "../../../test/expect-present";
 import {
   BLOOD_COMMIT_BATCH_CAPABILITY,
   BLOOD_ENGINE_CAPABILITY,
+  type BloodCommitBatch,
   Live,
 } from "../src/sessions";
 import { Fold } from "../src/sessions/fold";
 import { SessionStore } from "../src/sessions/store";
+import { PriceCatalog } from "../src/usage/pricing";
 import {
   bloodServerBin,
   Cp1Sandbox,
@@ -662,6 +664,219 @@ describe.skipIf(process.platform === "win32")(
       });
 
       await host.sessions.blood.dispose(acpRec);
+    }, 30_000);
+
+    it("5. Audit regressions: extraUsage + identical same-ms rows idempotency (P0-2), concurrent prompt busy refusal + approval handler restoration + disconnect waiter rejection (P1-2), and unacked commitBatch blocks daemon.stop ifIdle (P0-1)", async () => {
+      const dir = sandbox.makeTempDir("yuki-cp1-reg-");
+      const workDir = join(dir, "work");
+      mkdirSync(workDir, { recursive: true });
+      const dbPath = join(dir, "reg.sqlite");
+
+      const host = sandbox.openHost(dir, dbPath, "fp-cp1-reg");
+      const program = await host.daemon.ensureConnected();
+      sandbox.trackPid(program.hello.pid);
+
+      // --- P0-2: SessionStore.applyCommitBatch persists identical same-ms rows AND extraUsage idempotently ---
+      const storeRec = insertSessionRow(host.store, {
+        id: "sess-cp1-extra",
+        agentId: "agent-acp",
+        runtime: "acp.mock",
+        cwd: workDir,
+        purpose: "task",
+        taskId: "task-1",
+      });
+      host.store.run(
+        "UPDATE session SET native_id = ? WHERE id = ?",
+        "nat-extra-1",
+        storeRec.id,
+      );
+      const sameTs = 1_700_000_000_123;
+      const batch: BloodCommitBatch = {
+        connGen: 1,
+        sessionId: storeRec.id,
+        nativeId: "nat-extra-1",
+        turnId: "turn-extra-1",
+        batchSeq: 1,
+        fromRemoteSeq: 10,
+        toRemoteSeq: 12,
+        commitCursorSeq: 12,
+        rows: [
+          {
+            role: "user",
+            content: [{ type: "text", text: "repeat-me" }],
+            timestamp: sameTs,
+          },
+          {
+            role: "user",
+            content: [{ type: "text", text: "repeat-me" }],
+            timestamp: sameTs,
+          },
+        ],
+        usageDeltas: [],
+        extraUsage: [
+          {
+            model: "mock-model",
+            usage: {
+              input: 111,
+              output: 22,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 133,
+              cost: {
+                input: 0,
+                output: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+                total: 0,
+              },
+            },
+            cacheReported: false,
+            cacheWrite1h: null,
+            status: "ok",
+            error: null,
+            at: sameTs,
+          },
+        ],
+        chargedBaseline: null,
+        final: true,
+        end: { status: "completed" },
+      };
+      const sessionStore = new SessionStore(
+        host.store,
+        () => Date.now(),
+        new PriceCatalog(),
+        undefined,
+      );
+      const ack1 = sessionStore.applyCommitBatch(batch, "task-run-1");
+      expect(ack1.ok).toBe(true);
+      expect(ack1.committedEntrySeq).toBe(2);
+      expect(
+        host.store.value(
+          "SELECT COUNT(*) FROM session_entry WHERE session_id = ?",
+          storeRec.id,
+        ),
+      ).toBe(2);
+      expect(
+        host.store.value(
+          "SELECT COUNT(*) FROM usage WHERE session_id = ? AND task_run_id = ?",
+          storeRec.id,
+          "task-run-1",
+        ),
+      ).toBe(1);
+      const extraUsageView = host.sessions.usage(
+        expectPresent(host.sessions.get(storeRec.id)),
+      );
+      expect(extraUsageView.input).toBe(111);
+      expect(extraUsageView.output).toBe(22);
+
+      // Replay exact same batch -> idempotent dedupe (still 2 rows, still 1 usage row)!
+      const ack2 = sessionStore.applyCommitBatch(batch, "task-run-1");
+      expect(ack2.ok).toBe(true);
+      expect(
+        host.store.value(
+          "SELECT COUNT(*) FROM session_entry WHERE session_id = ?",
+          storeRec.id,
+        ),
+      ).toBe(2);
+      expect(
+        host.store.value(
+          "SELECT COUNT(*) FROM usage WHERE session_id = ?",
+          storeRec.id,
+        ),
+      ).toBe(1);
+
+      // --- P1-2: Concurrent prompt refused (-32007), prior approval handler restored, and detachProgram rejects waiters ---
+      const concRec = insertSessionRow(host.store, {
+        id: "sess-cp1-conc",
+        agentId: "agent-acp",
+        runtime: "acp.mock",
+        cwd: workDir,
+        purpose: "chat",
+        conversationId: "conv-chat-1",
+      });
+      const concStart = await host.sessions.blood.startSession(concRec, {
+        driverProtocol: "acp",
+        acpCommand: process.execPath,
+        acpArgs: [mockAcpAgentPath, "--session-id", "acp-cp1-conc-1"],
+      });
+      sandbox.trackPid(concStart.childPid);
+
+      // Register a session-level approval handler; prompt-scoped handler must NOT clobber it!
+      let sessionHandlerCalls = 0;
+      const offSessionApproval = host.sessions.blood.onApproval(
+        concRec.id,
+        async (req) => {
+          sessionHandlerCalls += 1;
+          await host.sessions.blood.answerApproval(
+            concRec,
+            req.requestId,
+            req.turnId,
+            "allow_once",
+          );
+        },
+      );
+      let scopedHandlerCalls = 0;
+      const scopedTurn = await host.sessions.blood.prompt(
+        concRec,
+        "create-file:scoped-ok.txt",
+        {
+          onApproval: async (req) => {
+            scopedHandlerCalls += 1;
+            await host.sessions.blood.answerApproval(
+              concRec,
+              req.requestId,
+              req.turnId,
+              "allow_once",
+            );
+          },
+        },
+      );
+      expect(scopedTurn.end.status).toBe("completed");
+      expect(scopedHandlerCalls).toBe(1);
+      expect(sessionHandlerCalls).toBe(0);
+
+      // Next prompt without options.onApproval MUST invoke the restored session-level handler!
+      const restoredTurn = await host.sessions.blood.prompt(
+        concRec,
+        "create-file:restored-ok.txt",
+      );
+      expect(restoredTurn.end.status).toBe("completed");
+      expect(sessionHandlerCalls).toBe(1);
+      offSessionApproval();
+
+      // Start delayed turn, then attempt concurrent second prompt -> rejected with -32007 without breaking first turn!
+      const firstTurn = host.sessions.blood.prompt(
+        concRec,
+        "delayed-turn:300:100:25:first-turn-wins",
+        { turnId: "turn-conc-1" },
+      );
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 60);
+      });
+      await expect(
+        host.sessions.blood.prompt(concRec, "second-concurrent", {
+          turnId: "turn-conc-2",
+        }),
+      ).rejects.toMatchObject({ remoteCode: -32_007 });
+      const firstRes = await firstTurn;
+      expect(firstRes.end.status).toBe("completed");
+      const concSaved = expectPresent(host.sessions.get(concRec.id));
+      const concTranscript = host.sessions.transcript(concSaved);
+      expect(JSON.stringify(concTranscript.messages)).toContain(
+        "first-turn-wins",
+      );
+
+      // Detaching mid-turn MUST reject pending prompt waiter instead of hanging forever!
+      const detachedTurn = host.sessions.blood.prompt(
+        concRec,
+        "delayed-turn:600:10:5:will-detach",
+        { turnId: "turn-detach-waiter" },
+      );
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 50);
+      });
+      host.sessions.blood.detachProgram();
+      await expect(detachedTurn).rejects.toThrow("Blood broker disconnected");
     }, 30_000);
   },
 );

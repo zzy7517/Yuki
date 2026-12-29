@@ -109,7 +109,12 @@ export interface BloodCommitAck {
   readonly error: string | null;
 }
 
-function bloodEntryIdFor(turnId: string, row: AgentMessage): string {
+function bloodEntryIdFor(
+  turnId: string,
+  fromRemoteSeq: number,
+  rowIndex: number,
+  row: AgentMessage,
+): string {
   if (row.role === "toolResult") {
     return `blood:${turnId}:toolResult:${row.toolCallId}`;
   }
@@ -117,7 +122,7 @@ function bloodEntryIdFor(turnId: string, row: AgentMessage): string {
     .update(JSON.stringify(row))
     .digest("hex")
     .slice(0, 16);
-  return `blood:${turnId}:${row.role}:${String(row.timestamp)}:${digest}`;
+  return `blood:${turnId}:${String(fromRemoteSeq)}:${String(rowIndex)}:${row.role}:${String(row.timestamp)}:${digest}`;
 }
 
 /** Rows of a transcript a client is sent; older ones are paged for with `sessions.history`. */
@@ -662,8 +667,13 @@ export class SessionStore {
         const owner = usageAttributionOf(current);
         let seq = current.lastSeq;
         let model = current.model;
-        for (const row of batch.rows) {
-          const entryId = bloodEntryIdFor(batch.turnId, row);
+        for (const [rowIndex, row] of batch.rows.entries()) {
+          const entryId = bloodEntryIdFor(
+            batch.turnId,
+            batch.fromRemoteSeq,
+            rowIndex,
+            row,
+          );
           const already = this.#store.value(
             "SELECT 1 FROM session_entry WHERE session_id = ? AND entry_id = ? LIMIT 1",
             current.id,
@@ -702,6 +712,30 @@ export class SessionStore {
             source: delta.aggregate ? "delta" : "live",
             key: delta.idempotencyKey,
             runId: taskRunId,
+          });
+          if (inserted > 0) {
+            charged = true;
+          }
+        }
+        for (const [idx, extra] of batch.extraUsage.entries()) {
+          if (taskRunId !== null) {
+            this.linkRun(current.id, batch.nativeId, batch.turnId, taskRunId);
+          }
+          const inserted = charge(this.#store, this.#pricing, owner, {
+            model: extra.model,
+            usage: extra.usage,
+            cacheReported: extra.cacheReported,
+            cacheWrite1h: extra.cacheWrite1h,
+            aggregate: false,
+            thread: batch.nativeId,
+            parent: null,
+            turn: batch.turnId,
+            at: extra.at,
+            source: "live",
+            key: `extra:${batch.turnId}:${String(batch.fromRemoteSeq)}:${String(idx)}`,
+            runId: taskRunId,
+            status: extra.status,
+            error: extra.error,
           });
           if (inserted > 0) {
             charged = true;
