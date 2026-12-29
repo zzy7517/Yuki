@@ -231,12 +231,18 @@ describe.skipIf(process.platform === "win32")(
         primary.control({
           sessionId: s1.sessionId,
           op: "prompt",
-          args: { input: "alpha", options: streamOpts },
+          args: {
+            input: "alpha",
+            options: { inputId: crypto.randomUUID(), ...streamOpts },
+          },
         }),
         primary.control({
           sessionId: s2.sessionId,
           op: "prompt",
-          args: { input: "beta", options: streamOpts },
+          args: {
+            input: "beta",
+            options: { inputId: crypto.randomUUID(), ...streamOpts },
+          },
         }),
       ]);
 
@@ -697,12 +703,18 @@ describe.skipIf(process.platform === "win32")(
       await healthy.control({
         sessionId: sBp.sessionId,
         op: "prompt",
-        args: { input: "burst", options: bpOpts },
+        args: {
+          input: "burst",
+          options: { inputId: crypto.randomUUID(), ...bpOpts },
+        },
       });
       await healthy.control({
         sessionId: sHealthy.sessionId,
         op: "prompt",
-        args: { input: "sibling", options: siblingOpts },
+        args: {
+          input: "sibling",
+          options: { inputId: crypto.randomUUID(), ...siblingOpts },
+        },
       });
 
       // Sibling healthy session gets ALL its records immediately, while slow client is capped at ackWindow = 2!
@@ -730,7 +742,10 @@ describe.skipIf(process.platform === "win32")(
       await healthy.control({
         sessionId: sHealthy.sessionId,
         op: "prompt",
-        args: { input: "after-big", options: oversizedOpts },
+        args: {
+          input: "after-big",
+          options: { inputId: crypto.randomUUID(), ...oversizedOpts },
+        },
       });
       await vi.waitFor(() => {
         expect(leftOutNotices.length).toBe(1);

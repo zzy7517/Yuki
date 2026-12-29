@@ -130,8 +130,8 @@ const DRAIN_POLL_MS = 500;
 
 function resolveBloodBrokerBinary(explicit?: string): string | null {
   const bin =
-    explicit?.trim() ||
-    process.env.YUKI_BLOOD_SERVER_BIN?.trim() ||
+    explicit?.trim() ??
+    process.env.YUKI_BLOOD_SERVER_BIN?.trim() ??
     defaultBloodServerBin;
   return existsSync(bin) ? resolvePath(bin) : null;
 }
