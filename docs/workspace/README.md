@@ -119,7 +119,7 @@
 
 ## 和远端分支比较
 
-「更改」页签顶部的「比较分支」选一个远端分支，[主机](../../apps/host/src/tasks/workspace-comparison.ts)、[工作区比较](../../packages/reposcan/src/workspace-comparison.ts)与[远端工作区服务](../../packages/reposcan/src/workspace-ops.ts)共用由 [Blood](../../native/core/comparison.blood) 实现的远端引用解析与 `selectAutomaticComparisonTarget` 决定自动比较基准，[工作树基线解析](../../packages/reposcan/src/worktree-base.ts)亦共用同一模块执行多斜杠远端切分与默认/回退候选选择（见[比较规则测试](../../packages/reposcan/test/workspace-comparison-rules.test.ts)）。显式指定的 Git 基线分支优先，其次用项目配置的默认分支。即使基线名与任务前缀重合（如 `release/stable` 和 `release`），也保留显式选择。`#N` 依赖和历史 `yuki/task-N` 引用继续按项目规则选择比较目标，改前缀不会把依赖变成显式比较基线。没有该分支的远端跟踪引用时提示刷新。没有配置时按远端 `HEAD`、`main`、`master` 等候选项选择。Git 项目只在该机绑定的远端自动选择，本地项目优先使用 `origin`。用选中分支的远端跟踪快照和 HEAD 比，并返回 `ahead` / `behind` 提交计数。常态下同行右侧仅以紧凑的 `↑N ↓M` 展示领先/落后提交数，不再在下方展示本地快照 OID 或常态比较结论长句；仅在手动点「刷新远端」失败时提示「刷新失败 · 远端状态未知」（已读到的改动留着），或在存在阻断对比的异常状态（远端引用不可用、尚无 HEAD 提交、找不到共同祖先、共同祖先不止一个、无法比较分支）时在下方给出简短提示。分支比较只有手动点「刷新远端」才访问网络。
+「更改」页签顶部的「比较分支」选一个远端分支，[主机](../../apps/host/src/tasks/workspace-comparison.ts)、[工作区比较](../../packages/reposcan/src/workspace-comparison.ts)与[远端工作区服务](../../packages/reposcan/src/workspace-ops.ts)共用由 [Blood](../../native/core/comparison.blood) 实现的远端引用解析、`selectAutomaticComparisonTarget`、`classifyComparisonDecision` 与比较范围判定（HEAD/共同祖先/拉取远端选择），[工作树基线解析](../../packages/reposcan/src/worktree-base.ts)与[忽略文件筛选](../../packages/reposcan/src/ignored-files.ts)亦共用同一模块执行多斜杠远端切分、默认/回退候选、分支祖先关系分类及忽略文件批量过滤与风险排序（见[比较规则测试](../../packages/reposcan/test/workspace-comparison-rules.test.ts)）。显式指定的 Git 基线分支优先，其次用项目配置的默认分支。即使基线名与任务前缀重合（如 `release/stable` 和 `release`），也保留显式选择。`#N` 依赖和历史 `yuki/task-N` 引用继续按项目规则选择比较目标，改前缀不会把依赖变成显式比较基线。没有该分支的远端跟踪引用时提示刷新。没有配置时按远端 `HEAD`、`main`、`master` 等候选项选择。Git 项目只在该机绑定的远端自动选择，本地项目优先使用 `origin`。用选中分支的远端跟踪快照和 HEAD 比，并返回 `ahead` / `behind` 提交计数。常态下同行右侧仅以紧凑的 `↑N ↓M` 展示领先/落后提交数，不再在下方展示本地快照 OID 或常态比较结论长句；仅在手动点「刷新远端」失败时提示「刷新失败 · 远端状态未知」（已读到的改动留着），或在存在阻断对比的异常状态（远端引用不可用、尚无 HEAD 提交、找不到共同祖先、共同祖先不止一个、无法比较分支）时在下方给出简短提示。分支比较只有手动点「刷新远端」才访问网络。
 
 工作区面板在「文件」页签头部保留紧凑的手动刷新按钮，并继续随面板打开、切回前台（`lifecycle() === "active"`）、重连恢复、智能体运行或工具步骤结束、保存文件、提交与刷新远端自动刷新。
 
@@ -140,7 +140,7 @@
 
 ### 检出机器上的 Git 状态与差异
 
-[Blood](../../native/core/git.blood) 批量解析 Git 的 NUL 分隔记录，选择需要读取的新文件，按旧路径取删除行数、按新路径取增加行数。缺少新文件计数、计数被截断或列表超限时，汇总标记为不完整。分支比较按顺序对齐 raw 和 numstat，改名占用两个路径字段。二进制文件保留 -1，汇总不加负数。[宿主](../../packages/reposcan/src/workspace-status.ts) 检查路径和文件类型并分块读取，Blood 检查前 8192 字节的 NUL，计数到 2000 行或 4 MiB，超出才标记不完整。见[边界测试](../../packages/reposcan/test/native-git.test.ts)和[真实仓库测试](../../packages/reposcan/test/workspace-summary.test.ts)。
+[Blood](../../native/core/git.blood) 批量解析 Git 的 NUL 分隔记录，选择需要读取的新文件，按旧路径取删除行数、按新路径取增加行数，并批量统计清理前 `git status --porcelain` 的暂存/未暂存/未跟踪计数。缺少新文件计数、计数被截断或列表超限时，汇总标记为不完整。分支比较按顺序对齐 raw 和 numstat，改名占用两个路径字段。二进制文件保留 -1，汇总不加负数。[宿主](../../packages/reposcan/src/workspace-status.ts) 检查路径和文件类型并分块读取，Blood 检查前 8192 字节的 NUL，计数到 2000 行或 4 MiB，超出才标记不完整。见[边界测试](../../packages/reposcan/test/native-git.test.ts)和[真实仓库测试](../../packages/reposcan/test/workspace-summary.test.ts)。
 
 [差异解析](../../native/core/diff.blood) 用同一套规则读取工作区和 PR 的统一差异。PR 接口可省略 Git 文件头，文件身份仍取平台字段。Blood 按截取后的 UTF-16 正文计算 JSON 转义和 UTF-8 字节数，宿主提供对象实际序列化后的大小，Blood 计入结构和分隔符成本。超过 1792 KiB 单文件预算时只保留完整行并重算增删数。工作区批量从首项开始扣除转义后的键、值和分隔符，PR 另用其契约上限。见[特殊路径与预算测试](../../packages/reposcan/test/native-diff.test.ts)及[远端帧测试](../../apps/remote/test/workspace-ops.test.ts)。
 
