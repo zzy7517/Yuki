@@ -145,13 +145,15 @@ pub fn remote_refs(s: [u16], mut r: [u32], mut rows: [u32]) -> u32 {
         let t2 = until_end(s, oid_start, end, 9)
         let link_start = if t2 < end { t2 + 1 } else { end }
         let t3 = until_end(s, link_start, end, 9)
-        if t2 < end && span_ascii_starts(s, link_start, t3, b"refs/remotes/") {
-            rows[at] = 2
-            rows[at + 1] = name_start.to_u32()
-            rows[at + 2] = t1.to_u32()
-            rows[at + 3] = (link_start + 13).to_u32()
-            rows[at + 4] = t3.to_u32()
-            at += 5
+        if t2 < end && link_start < t3 {
+            if span_ascii_starts(s, link_start, t3, b"refs/remotes/") {
+                rows[at] = 2
+                rows[at + 1] = name_start.to_u32()
+                rows[at + 2] = t1.to_u32()
+                rows[at + 3] = (link_start + 13).to_u32()
+                rows[at + 4] = t3.to_u32()
+                at += 5
+            }
         } else if t1 < end && oid_start < t2 && !span_ascii_ends(s, name_start, t1, b"/HEAD") {
             rows[at] = 1
             rows[at + 1] = name_start.to_u32()
@@ -191,10 +193,14 @@ priv fn find_ref_ascii(text: [u16], offsets: [u32], ref_count: u64, word: [u8],
     -1
 }
 
-priv fn branch_start_of(text: [u16], offsets: [u32], ref_count: u64, a0: u64, a1: u64) -> u64 {
-    if find_ref(text, offsets, ref_count, a0, a1, 0, 0, false) < 0 { return a0 }
+priv fn known_ref_branch_start(text: [u16], a0: u64, a1: u64) -> u64 {
     let sl = until_end(text, a0, a1, 47)
     if sl < a1 { sl + 1 } else { a0 }
+}
+
+priv fn branch_start_of(text: [u16], offsets: [u32], ref_count: u64, a0: u64, a1: u64) -> u64 {
+    if find_ref(text, offsets, ref_count, a0, a1, 0, 0, false) < 0 { return a0 }
+    known_ref_branch_start(text, a0, a1)
 }
 
 priv fn is_task_ref(text: [u16], offsets: [u32], ref_count: u64, a0: u64, a1: u64,
@@ -202,11 +208,14 @@ priv fn is_task_ref(text: [u16], offsets: [u32], ref_count: u64, a0: u64, a1: u6
     is_task_branch(text, branch_start_of(text, offsets, ref_count, a0, a1), a1, p0, p1)
 }
 
-priv fn is_valid_ref_candidate(text: [u16], offsets: [u32], ref_count: u64, idx: i32,
+// O(1) candidate check when `idx` is already a validated index into `0..ref_count`.
+priv fn is_valid_ref_candidate(text: [u16], offsets: [u32], idx: i32,
                                p0: u64, p1: u64) -> bool {
     if idx < 0 { return false }
     let i = idx.to_u64()
-    !is_task_ref(text, offsets, ref_count, item_s(offsets, i), item_e(offsets, i), p0, p1)
+    let s0 = item_s(offsets, i)
+    let s1 = item_e(offsets, i)
+    !is_task_branch(text, known_ref_branch_start(text, s0, s1), s1, p0, p1)
 }
 
 priv fn expand_find(text: [u16], offsets: [u32], ref_count: u64, n0: u64, n1: u64,
@@ -214,7 +223,7 @@ priv fn expand_find(text: [u16], offsets: [u32], ref_count: u64, n0: u64, n1: u6
     if n1 <= n0 { return -1 }
     let direct = find_ref(text, offsets, ref_count, n0, n1, r0, r1, true)
     if direct >= 0 {
-        return if !reject_task || is_valid_ref_candidate(text, offsets, ref_count, direct, p0, p1) {
+        return if !reject_task || is_valid_ref_candidate(text, offsets, direct, p0, p1) {
             direct
         } else { -1 }
     }
@@ -224,7 +233,7 @@ priv fn expand_find(text: [u16], offsets: [u32], ref_count: u64, n0: u64, n1: u6
         let s0 = item_s(offsets, i)
         let s1 = item_e(offsets, i)
         if s1 - s0 == 7 + nlen && span_ascii_starts(text, s0, s1, b"origin/") && span_eq(text, s0 + 7, s1, n0, n1) {
-            if !reject_task || is_valid_ref_candidate(text, offsets, ref_count, i.to_i32(), p0, p1) {
+            if !reject_task || is_valid_ref_candidate(text, offsets, i.to_i32(), p0, p1) {
                 return i.to_i32()
             }
         }
@@ -238,7 +247,7 @@ priv fn expand_find(text: [u16], offsets: [u32], ref_count: u64, n0: u64, n1: u6
         }
         let sl = until_end(text, s0, s1, 47)
         if sl > s0 && sl < s1 && span_eq(text, sl + 1, s1, n0, n1) {
-            if !reject_task || is_valid_ref_candidate(text, offsets, ref_count, i.to_i32(), p0, p1) {
+            if !reject_task || is_valid_ref_candidate(text, offsets, i.to_i32(), p0, p1) {
                 return i.to_i32()
             }
         }
@@ -299,7 +308,7 @@ pub fn compare_target(text: [u16], offsets: [u32], ref_count: u32, default_count
         if match_preferred_head(text, item_s(offsets, k_idx), item_e(offsets, k_idx), r0, r1, use_origin_head) {
             let v_idx = k_idx + 1
             let found = find_ref(text, offsets, rc, item_s(offsets, v_idx), item_e(offsets, v_idx), r0, r1, true)
-            if is_valid_ref_candidate(text, offsets, rc, found, p0, p1) { return found }
+            if is_valid_ref_candidate(text, offsets, found, p0, p1) { return found }
             break
         }
     }
@@ -307,19 +316,19 @@ pub fn compare_target(text: [u16], offsets: [u32], ref_count: u32, default_count
     for d in 0..dc {
         let v_idx = rc + d * 2 + 1
         let found = find_ref(text, offsets, rc, item_s(offsets, v_idx), item_e(offsets, v_idx), r0, r1, true)
-        if is_valid_ref_candidate(text, offsets, rc, found, p0, p1) { return found }
+        if is_valid_ref_candidate(text, offsets, found, p0, p1) { return found }
     }
 
     let om = find_ref_ascii(text, offsets, rc, b"origin/main", r0, r1)
-    if is_valid_ref_candidate(text, offsets, rc, om, p0, p1) { return om }
+    if is_valid_ref_candidate(text, offsets, om, p0, p1) { return om }
     let omas = find_ref_ascii(text, offsets, rc, b"origin/master", r0, r1)
-    if is_valid_ref_candidate(text, offsets, rc, omas, p0, p1) { return omas }
+    if is_valid_ref_candidate(text, offsets, omas, p0, p1) { return omas }
 
     for i in 0..rc {
         if !in_remote_scope(text, offsets, i, r0, r1) { continue }
         let s0 = item_s(offsets, i)
         let s1 = item_e(offsets, i)
-        if is_any_remote_main_or_master(text, s0, s1) && is_valid_ref_candidate(text, offsets, rc, i.to_i32(), p0, p1) {
+        if is_any_remote_main_or_master(text, s0, s1) && is_valid_ref_candidate(text, offsets, i.to_i32(), p0, p1) {
             return i.to_i32()
         }
     }
@@ -333,7 +342,7 @@ pub fn compare_target(text: [u16], offsets: [u32], ref_count: u32, default_count
     let only: i32 = -1
     for i in 0..rc {
         if !in_remote_scope(text, offsets, i, r0, r1) { continue }
-        if is_valid_ref_candidate(text, offsets, rc, i.to_i32(), p0, p1) {
+        if is_valid_ref_candidate(text, offsets, i.to_i32(), p0, p1) {
             count += 1
             if count > 1 { return -1 }
             only = i.to_i32()
@@ -538,6 +547,19 @@ test "remote_refs parses defaults, tracking refs, pagination, and Unicode spans"
     let second = remote_refs(text.slice(0, text.len()), mut state.slice_mut(0, 1), mut rows.slice_mut(0, 5))
     assert second == 5 && rows[0] == 1 && rows[2] - rows[1] == 10
     assert remote_refs(text.slice(0, text.len()), mut state.slice_mut(0, 1), mut rows.slice_mut(0, 5)) == 0
+}
+
+test "remote_refs skips cross-namespace symrefs instead of misclassifying them as tracking branches" {
+    let text: Vec<u16> = []
+    for b in b"refs/remotes/origin/main\t111\trefs/heads/main\nrefs/remotes/origin/trunk\t222\t\n" {
+        text.push(b.to_u16())
+    }
+    let state: Vec<u32> = [0]
+    let rows: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let emitted = remote_refs(text.slice(0, text.len()), mut state.slice_mut(0, 1), mut rows.slice_mut(0, 10))
+    assert emitted == 5 && rows[0] == 1
+    assert span_ascii_eq(text.slice(0, text.len()), rows[1].to_u64(), rows[2].to_u64(), b"origin/trunk")
+    assert span_ascii_eq(text.slice(0, text.len()), rows[3].to_u64(), rows[4].to_u64(), b"222")
 }
 
 test "compare_target enforces priority, task filtering, missing defaultBranch, and bounds" {

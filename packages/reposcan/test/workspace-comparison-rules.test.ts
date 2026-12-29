@@ -107,6 +107,18 @@ describe("workspace-comparison-rules (pure)", () => {
     },
   );
 
+  it("resolves target in linear time with 5,000 task branches and one non-task ref", () => {
+    const refs = new Map<string, string>();
+    for (let i = 1; i <= 5000; i++) {
+      refs.set(`origin/yuki/task-${String(i)}`, String(i).padStart(40, "0"));
+    }
+    refs.set("origin/trunk", "f".repeat(40));
+    const available = { refs, defaults: new Map<string, string>() };
+    const started = performance.now();
+    expect(selectAutomaticComparisonTarget(available, {})).toBe("origin/trunk");
+    expect(performance.now() - started).toBeLessThan(100);
+  });
+
   it("selects the fetch remote and validates refspec-safe branch names", () => {
     const remotes = "upstream\norigin\n-bad\nbad name\nfork\n";
     expect(selectFetchRemote(remotes, "fork/release/v1", "upstream")).toEqual({

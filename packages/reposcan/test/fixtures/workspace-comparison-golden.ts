@@ -76,16 +76,19 @@ export const PARSE_REMOTE_REFS_GOLDEN: readonly ParseRemoteRefsCase[] = [
     ],
   },
   {
-    name: "ignores detached remote HEAD without symref and non-remote lines",
+    name: "ignores detached remote HEAD without symref, cross-namespace symrefs, and non-remote lines",
     stdout: [
       "refs/heads/main\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\t",
       "refs/remotes/origin/HEAD\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\t",
       "refs/remotes/origin/HEAD\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/heads/main",
-      "refs/remotes/origin/main\tcccccccccccccccccccccccccccccccccccccccc\t",
+      "refs/remotes/origin/main\tdddddddddddddddddddddddddddddddddddddddd\trefs/heads/main",
+      "refs/remotes/origin/trunk\tcccccccccccccccccccccccccccccccccccccccc\t",
       "\t\t",
       "refs/remotes/origin/empty-oid\t\t",
     ].join("\n"),
-    expectedRefs: [["origin/main", "cccccccccccccccccccccccccccccccccccccccc"]],
+    expectedRefs: [
+      ["origin/trunk", "cccccccccccccccccccccccccccccccccccccccc"],
+    ],
     expectedDefaults: [],
   },
 ];
