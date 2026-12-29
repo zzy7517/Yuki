@@ -557,6 +557,22 @@ pub fn conv_draft_promote(
             fail err
         }
         let seq = db.query_i64("SELECT last_insert_rowid();")?
+        let touch = db.prepare(
+            "UPDATE conv_participants SET last_seq = MAX(last_seq, ?1) WHERE conversation_id = ?2 AND agent_id = ?3;",
+        )?
+        let terr: Option<ServerError> = try {
+            touch.bind_i64(1, seq)?
+            touch.bind_text(2, req.conversation_id)?
+            touch.bind_text(3, target)?
+            let _ = touch.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        touch.finalize()?
+        if terr is .Some(err) {
+            fail err
+        }
         ConvSubmitResult {
             seq,
             target_agent_id: target,
@@ -640,6 +656,25 @@ pub fn conv_mutex_acquire(mut m: ConvAgentMutex, req: ConvTurnRequest) -> ConvAc
     }
 }
 
+priv fn conv_slot_matches_lease(slot: ConvAgentSlot, lease: ConvTurnLease) -> bool {
+    if slot.generation != lease.generation {
+        return false
+    }
+    match slot.active_conversation_id {
+        .Some(c) => {
+            if c != lease.conversation_id {
+                false
+            } else {
+                match slot.active_turn_id {
+                    .Some(t) => t == lease.turn_id,
+                    .None => false,
+                }
+            }
+        },
+        .None => false,
+    }
+}
+
 /// Validates whether a steer input from `conversation_id` may join the active turn owned by `lease`.
 /// Rejects cross-conversation steers, stale generations, and stopped turns (V-36 invariant).
 pub fn conv_mutex_can_steer(m: ConvAgentMutex, lease: ConvTurnLease, conversation_id: str) -> bool {
@@ -648,22 +683,7 @@ pub fn conv_mutex_can_steer(m: ConvAgentMutex, lease: ConvTurnLease, conversatio
     }
     for s in m.slots {
         if s.agent_id == lease.agent_id {
-            if s.stopped || s.generation != lease.generation {
-                return false
-            }
-            return match s.active_conversation_id {
-                .Some(c) => {
-                    if c != conversation_id {
-                        false
-                    } else {
-                        match s.active_turn_id {
-                            .Some(t) => t == lease.turn_id,
-                            .None => false,
-                        }
-                    }
-                },
-                .None => false,
-            }
+            return !s.stopped && conv_slot_matches_lease(s, lease)
         }
     }
     false
@@ -674,7 +694,7 @@ pub fn conv_mutex_mark_stopping(mut m: ConvAgentMutex, lease: ConvTurnLease) -> 
     let i: u64 = 0
     while i < m.slots.len() {
         if m.slots[i].agent_id == lease.agent_id {
-            if m.slots[i].generation != lease.generation {
+            if !conv_slot_matches_lease(m.slots[i], lease) {
                 return false
             }
             m.slots[i].stopped = true
@@ -685,13 +705,13 @@ pub fn conv_mutex_mark_stopping(mut m: ConvAgentMutex, lease: ConvTurnLease) -> 
     false
 }
 
-/// Releases `lease` if its generation matches the active holder and promotes the next queued
-/// turn (if any) atomically under a fresh generation token (O(1) head-index dequeue).
+/// Releases `lease` if its identity and generation match the active holder and promotes the next
+/// queued turn (if any) atomically under a fresh generation token (O(1) head-index dequeue).
 pub fn conv_mutex_release(mut m: ConvAgentMutex, lease: ConvTurnLease) -> Option<ConvNextTurn> {
     let i: u64 = 0
     while i < m.slots.len() {
         if m.slots[i].agent_id == lease.agent_id {
-            if m.slots[i].generation != lease.generation {
+            if !conv_slot_matches_lease(m.slots[i], lease) {
                 return .None
             }
             let head = m.slots[i].queue_head
@@ -839,7 +859,8 @@ pub fn conv_channel_poll_undelivered(
     out
 }
 
-/// Atomically records delivery of `message_seq` and advances `delivery_cursor`.
+/// Atomically records delivery of `message_seq` (verified to belong to `channel_id`'s conversation)
+/// and advances `delivery_cursor` ONLY across the contiguous delivered prefix (never skipping unacked gaps).
 /// Returns `true` on first delivery, or `false` if already delivered (duplicate ack / replay).
 pub fn conv_channel_ack_delivery(
     db: SqliteDb,
@@ -848,6 +869,28 @@ pub fn conv_channel_ack_delivery(
     now_ms: i64,
 ) -> bool needs { SqliteFfi } fails { ServerError } {
     db.with_transaction() {
+        let belongs = db.prepare(
+            "SELECT 1 FROM conv_messages m JOIN conv_channels c ON c.conversation_id = m.conversation_id WHERE c.channel_id = ?1 AND m.seq = ?2;",
+        )?
+        let valid_msg = false
+        let berr: Option<ServerError> = try {
+            belongs.bind_text(1, channel_id)?
+            belongs.bind_i64(2, message_seq)?
+            if belongs.step()? is .Row {
+                valid_msg = true
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        belongs.finalize()?
+        if berr is .Some(err) {
+            fail err
+        }
+        if !valid_msg {
+            fail ServerError.InvalidArg { detail: "message_not_in_channel_conversation: seq=$message_seq" }
+        }
+
         let check = db.prepare(
             "SELECT 1 FROM conv_channel_deliveries WHERE channel_id = ?1 AND message_seq = ?2;",
         )?
@@ -887,11 +930,30 @@ pub fn conv_channel_ack_delivery(
             fail err
         }
 
+        // Advance delivery_cursor ONLY across the contiguous delivered prefix with zero unacked gaps.
+        let cur_q = db.prepare(
+            "SELECT COALESCE(MAX(m.seq), c.delivery_cursor) FROM conv_channels c LEFT JOIN conv_messages m ON m.conversation_id = c.conversation_id AND m.seq > c.delivery_cursor AND EXISTS (SELECT 1 FROM conv_channel_deliveries d WHERE d.channel_id = c.channel_id AND d.message_seq = m.seq) AND NOT EXISTS (SELECT 1 FROM conv_messages g WHERE g.conversation_id = c.conversation_id AND g.seq > c.delivery_cursor AND g.seq < m.seq AND NOT EXISTS (SELECT 1 FROM conv_channel_deliveries dg WHERE dg.channel_id = c.channel_id AND dg.message_seq = g.seq)) WHERE c.channel_id = ?1;",
+        )?
+        let next_cursor: i64 = 0
+        let qerr: Option<ServerError> = try {
+            cur_q.bind_text(1, channel_id)?
+            if cur_q.step()? is .Row {
+                next_cursor = cur_q.column_i64(0)
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        cur_q.finalize()?
+        if qerr is .Some(err) {
+            fail err
+        }
+
         let upd = db.prepare(
             "UPDATE conv_channels SET delivery_cursor = MAX(delivery_cursor, ?1), updated_at = ?2 WHERE channel_id = ?3;",
         )?
         let uerr: Option<ServerError> = try {
-            upd.bind_i64(1, message_seq)?
+            upd.bind_i64(1, next_cursor)?
             upd.bind_i64(2, now_ms)?
             upd.bind_text(3, channel_id)?
             let _ = upd.step()?
@@ -981,6 +1043,10 @@ pub fn conv_run_probe(work_dir: str) -> (u64, i64, i64) needs {
         )?
         if promoted.deduplicated || promoted.target_agent_id != "agent-1" || conv_draft_has(drafts, "draft-keep") {
             fail ServerError.Assertion { detail: "draft promotion mismatch" }
+        }
+        let draft_parts = conv_list_participants(db, "draft-keep")?
+        if draft_parts.len() != 1 || draft_parts[0].last_seq != promoted.seq {
+            fail ServerError.Assertion { detail: "draft promotion must update participant last_seq" }
         }
 
         // 2. Create two conversations contending for the same agent ("agent-shared") + a group chat.

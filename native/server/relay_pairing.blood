@@ -126,7 +126,7 @@ priv fn relay_host_kind_str(kind: RelayHostKind) -> str {
 /// Initializes SQLite tables for T11 Relay Ledger, Invites, and Device Credentials.
 pub fn relay_init_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
     db.exec(
-        "CREATE TABLE IF NOT EXISTS relay_hosts (relay_host_id TEXT PRIMARY KEY, host_x25519_pub TEXT NOT NULL, host_ed25519_pub TEXT NOT NULL, host_kind TEXT NOT NULL, relay_epoch INTEGER NOT NULL DEFAULT 1, online INTEGER NOT NULL DEFAULT 1, registered_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS relay_invites (invite_hash TEXT PRIMARY KEY, relay_host_id TEXT NOT NULL REFERENCES relay_hosts(relay_host_id) ON DELETE CASCADE, expires_at INTEGER NOT NULL, uses_left INTEGER NOT NULL, cooldown_until INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS relay_device_credentials (relay_host_id TEXT NOT NULL REFERENCES relay_hosts(relay_host_id) ON DELETE CASCADE, device_id TEXT NOT NULL, device_name TEXT NOT NULL, device_pub_key TEXT NOT NULL, current_hash TEXT NOT NULL, current_expires_at INTEGER NOT NULL, grace_hash TEXT, grace_expires_at INTEGER, last_req_id TEXT, revoked_at INTEGER, updated_at INTEGER NOT NULL, PRIMARY KEY (relay_host_id, device_id));",
+         "CREATE TABLE IF NOT EXISTS relay_hosts (relay_host_id TEXT PRIMARY KEY, host_x25519_pub TEXT NOT NULL, host_ed25519_pub TEXT NOT NULL, host_kind TEXT NOT NULL, relay_epoch INTEGER NOT NULL DEFAULT 1, online INTEGER NOT NULL DEFAULT 1, registered_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS relay_invites (relay_host_id TEXT NOT NULL REFERENCES relay_hosts(relay_host_id) ON DELETE CASCADE, invite_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, uses_left INTEGER NOT NULL, cooldown_until INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, PRIMARY KEY (relay_host_id, invite_hash)); CREATE TABLE IF NOT EXISTS relay_device_credentials (relay_host_id TEXT NOT NULL REFERENCES relay_hosts(relay_host_id) ON DELETE CASCADE, device_id TEXT NOT NULL, device_name TEXT NOT NULL, device_pub_key TEXT NOT NULL, current_hash TEXT NOT NULL, current_expires_at INTEGER NOT NULL, grace_hash TEXT, grace_expires_at INTEGER, last_req_id TEXT, revoked_at INTEGER, updated_at INTEGER NOT NULL, PRIMARY KEY (relay_host_id, device_id));",
     )?
 }
 
@@ -307,6 +307,9 @@ pub fn relay_issue_invite(
         max_uses
     }
     db.with_transaction() {
+        if !relay_host_exists(db, relay_host_id)? {
+            fail ServerError.InvalidArg { detail: "host_not_found: $relay_host_id" }
+        }
         let del = db.prepare("DELETE FROM relay_invites WHERE relay_host_id = ?1 AND expires_at <= ?2;")?
         let derr: Option<ServerError> = try {
             del.bind_text(1, relay_host_id)?
@@ -409,12 +412,13 @@ pub fn relay_redeem_invite(
         if now_ms < cooldown_until {
             return .Cooldown
         }
+        let eff_cooldown = if cooldown_ms < 0 { 0 } else { cooldown_ms }
         let upd = db.prepare(
             "UPDATE relay_invites SET uses_left = ?1, cooldown_until = ?2 WHERE relay_host_id = ?3 AND invite_hash = ?4;",
         )?
         let uerr: Option<ServerError> = try {
             upd.bind_i64(1, uses_left - 1)?
-            upd.bind_i64(2, now_ms + cooldown_ms)?
+            upd.bind_i64(2, now_ms + eff_cooldown)?
             upd.bind_text(3, relay_host_id)?
             upd.bind_text(4, invite_hash)?
             let _ = upd.step()?
