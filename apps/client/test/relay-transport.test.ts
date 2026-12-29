@@ -1,4 +1,4 @@
-import { openDevboxSocket } from "../src/services/devbox";
+import { openPairedSocket } from "../src/services/paired-connection";
 import { delayedCloseSocket } from "./fixtures/delayed-close-socket";
 import { readOverWire } from "../src/services/downloads";
 import { expectPresent } from "../../../test/expect-present";
@@ -33,7 +33,7 @@ import {
   type RelayClientHelloFrame,
 } from "@yuki/relay-contract";
 import { platform } from "nsh";
-import { openAutoRelaySocket, type HostAddress } from "../src/services/host";
+import type { HostAddress } from "../src/services/host";
 import { diagnose } from "../src/pages/connection/diagnostics";
 import {
   createRelayProfileFromOffer,
@@ -223,7 +223,7 @@ test("a cancelled relay cannot discard the next attempt's pending credential", a
   });
 });
 
-test("openAutoRelaySocket suppresses stale direct socket close/message on fallback without leaking relay socket", async () => {
+test("automatic LAN routing suppresses stale direct socket close/message on fallback without leaking relay socket", async () => {
   const offer = await makeValidOffer({ mode: "auto" });
   const built = await createRelayProfileFromOffer(offer, "Auto Test");
 
@@ -236,9 +236,8 @@ test("openAutoRelaySocket suppresses stale direct socket close/message on fallba
   let openedCount = 0;
   let closedCount = 0;
 
-  const wrapper = openAutoRelaySocket(
+  const wrapper = openPairedSocket(
     built,
-    built.relay,
     {
       open: () => {
         openedCount += 1;
@@ -250,29 +249,31 @@ test("openAutoRelaySocket suppresses stale direct socket close/message on fallba
         closedCount += 1;
       },
     },
-    (_addr, events): WireSocket => {
-      directEvents = events;
-      return {
-        send: () => {},
-        close: () => {
-          directClosed += 1;
-          // Simulate a socket that fires close synchronously when closed during fallback.
-          events.close();
-        },
-      };
+    {
+      direct: (_addr, events): WireSocket => {
+        directEvents = events;
+        return {
+          send: () => {},
+          close: () => {
+            directClosed += 1;
+            // Simulate a socket that fires close synchronously when closed during fallback.
+            events.close();
+          },
+        };
+      },
+      dial: (_profile, events): WireSocket => {
+        relayEvents = events;
+        return {
+          send: (text) => {
+            relaySent.push(text);
+          },
+          close: () => {
+            relayClosed += 1;
+          },
+        };
+      },
+      fallbackMs: 25,
     },
-    (_profile, events): WireSocket => {
-      relayEvents = events;
-      return {
-        send: (text) => {
-          relaySent.push(text);
-        },
-        close: () => {
-          relayClosed += 1;
-        },
-      };
-    },
-    25,
   );
 
   // Wait for auto-mode fallback timer to fire.
@@ -789,17 +790,23 @@ test("Devbox redirects once on network refusal and ignores late SSH events, neve
     relay: { pair: _pair, ...profile },
   } = await createRelayProfileFromOffer(await makeValidOffer());
   const tunnel = { ticket: "local-only", url: "ws://localhost/devbox/one" };
-  for (const [code, attached, redirect] of [
-    [4410, false, true],
-    [4401, false, false],
-    [4410, true, false],
+  for (const [code, attached, redirect, reason, issue] of [
+    [4410, false, true, "", undefined],
+    [4401, false, false, "ssh_auth", "ssh"],
+    [4401, false, false, "ssh_timeout", undefined],
+    [4401, false, false, "unknown_credential", "denied"],
+    [4401, false, false, "host_key_mismatch", "identity"],
+    [4401, false, false, "invite_cooldown", undefined],
+    [4401, false, false, "credential_expired", "expired"],
+    [4401, true, false, "device_revoked", "denied"],
+    [4410, true, false, "", undefined],
   ] as const) {
     const calls: string[] = [];
+    const issues: string[] = [];
     const attempts: WireSocketEvents[] = [];
     const codes: ((value: number | null, reason: string) => void)[] = [];
-    const socket = openDevboxSocket(
-      profile,
-      tunnel,
+    const socket = openPairedSocket(
+      { origin: "https://fixture.invalid", relay: profile, tunnel },
       {
         open() {
           calls.push("open");
@@ -811,28 +818,37 @@ test("Devbox redirects once on network refusal and ignores late SSH events, neve
           calls.push("close");
         },
       },
-      undefined,
-      (_profile, events, options) => {
-        attempts.push(events);
-        if (options?.onCloseCode) {
-          codes.push(options.onCloseCode);
-        }
-        const target = options?.tunnel ? "ssh" : "relay";
-        calls.push(target);
-        return {
-          send(text) {
-            calls.push(target + text);
-          },
-          close() {},
-        };
+      {
+        direct() {
+          throw new Error("unexpected LAN attempt");
+        },
+        onIssue(value) {
+          issues.push(value);
+        },
+        dial: (_profile, events, options) => {
+          attempts.push(events);
+          if (options?.onCloseCode) {
+            codes.push(options.onCloseCode);
+          }
+          const target = options?.tunnel ? "ssh" : "relay";
+          calls.push(target);
+          return {
+            send(text) {
+              calls.push(target + text);
+            },
+            close() {},
+          };
+        },
       },
     );
     const ssh = expectPresent(attempts[0]);
     if (attached) {
       ssh.open();
     }
-    expectPresent(codes[0])(code, "");
+    expectPresent(codes[0])(code, reason);
     ssh.close();
+    expectPresent(codes[0])(4401, "device_revoked");
+    expect(issues).toEqual(issue ? [issue] : []);
     ssh.message("late");
     ssh.close();
     if (redirect) {
@@ -846,4 +862,35 @@ test("Devbox redirects once on network refusal and ignores late SSH events, neve
     }
     socket.close();
   }
+});
+
+test("a rejected current credential still permits a grace retry", async () => {
+  const {
+    relay: { pair: _pair, ...base },
+  } = await createRelayProfileFromOffer(await makeValidOffer());
+  const expiresAt = Date.now() + 600_000;
+  const profile = {
+    ...base,
+    resumeBundle: {
+      current: { token: "current", expiresAt },
+      grace: { token: "grace", expiresAt },
+    },
+  };
+  const { DelayedSocket, listening } = delayedCloseSocket();
+  await withPatchedWebSocket(DelayedSocket, async () => {
+    const reasons: string[] = [];
+    openRelaySocket(
+      profile,
+      { open() {}, message() {}, close() {} },
+      {
+        onCloseCode: (_code, reason) => {
+          reasons.push(reason);
+        },
+      },
+    );
+    const closed = await listening;
+    closed({ code: 4401, reason: "unknown_credential" });
+    expect(selectDialCredential(profile)?.candidateKind).toBe("grace");
+    expect(reasons).toEqual(["retry_credential"]);
+  });
 });

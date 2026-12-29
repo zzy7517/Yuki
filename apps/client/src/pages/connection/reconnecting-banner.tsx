@@ -5,6 +5,7 @@ import { useHost } from "../../services/host";
 
 import { uiText } from "../../i18n";
 
+import { pairingMessages } from "./diagnostics";
 import { WindowChrome } from "../../ui/desktop-frame";
 /**
  * The strip that says the connection is down, over the top of the workspace (#380): it covers
@@ -18,6 +19,10 @@ export function ReconnectingBanner(props: { phone: boolean }): JSX.Element {
     if (incompatible()) {
       return uiText("connectUpdateBoth");
     }
+    const issue = host.pairingIssue();
+    if (issue) {
+      return uiText(pairingMessages[issue][0]);
+    }
     return props.phone
       ? uiText("connectionLostReconnectingWhatYouSee")
       : uiText("connectionLostReconnecting");
@@ -29,7 +34,7 @@ export function ReconnectingBanner(props: { phone: boolean }): JSX.Element {
       polite
       phone={props.phone}
       action={
-        incompatible() ? (
+        incompatible() || host.pairingIssue() ? (
           <Button label={uiText("retry")} onPress={host.reconnect} />
         ) : undefined
       }

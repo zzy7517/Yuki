@@ -174,3 +174,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 121  | 2026-12-28 | [Windows 进程采样用例在第一轮查询时失败](121-windows-cim-first-sample.md)                                                            | PR #449           |
 | 122  | 2026-12-29 | [撤销设备后，待接入的连接仍在等待主机](122-relay-pending-revoke.md)                                                                  | 本次修复          |
 | 123  | 2026-12-29 | [Devbox 独占锁挡住了普通 Host 的重启恢复](123-devbox-host-lease.md)                                                                  | PR #453           |
+| 124  | 2026-12-29 | [桌面端重试时切回了本机](124-paired-host-retry.md)                                                                                   | PR #453           |

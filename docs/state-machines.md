@@ -40,7 +40,7 @@ type WireStatus = "connecting" | "open" | "reconnecting" | "incompatible";
 | `paused`        | 已暂停自动重试，唤醒条件取决于连接方式       | host.ts `createHost` |
 | `disconnected`  | 掉线超过 2 s 宽限后给用户看的提示            | host.ts:213-228      |
 
-[Connection.tla](../tools/tla/Connection.tla) 和下表描述默认连接策略，把暂停抽象为第五个状态 `givenUp`。手机中转另有依赖网络和前后台状态的暂停条件，见下文。
+[Connection.tla](../tools/tla/Connection.tla) 和下表描述默认连接策略，把暂停抽象为第五个状态 `givenUp`。已配对主机另有依赖网络和前后台状态的暂停条件，见下文。
 
 ### 事件与转移
 
@@ -57,15 +57,16 @@ type WireStatus = "connecting" | "open" | "reconnecting" | "incompatible";
 
 [协议版本](adr/0012-client-protocol.md)不一致或握手损坏时，传输层会清空旧操作和状态，进入 `incompatible`。自动退避、定时唤醒和手机网络变化都不能恢复业务连接。用户更新后可显式重连。下方的 TLC 模型只描述版本匹配时的网络故障。
 
-### 手机中转
+### 已配对主机
 
-[createHost](../apps/client/src/services/host.ts) 对原生端的中转连接监听 nsh 的 `network` 和 `lifecycle`。前台恢复联网、网络类型改变、蜂窝数据限制解除或应用回到前台时，会调用 [Wire.wake](../packages/client-transport/src/index.ts)。等待重试时立即连接。已配对的连接若在握手，最多再等 5 秒。已经收到 `hello` 且主机支持心跳时，立即通过加密连接检查主机，5 秒内收到任何主机帧就保留连接。已有心跳的期限只能缩短。首次配对仍有完整的握手时间。
+[createHost](../apps/client/src/services/host.ts) 对桌面、移动和 Web 端的已配对连接监听 nsh 的 `network` 和 `lifecycle`。前台恢复联网、网络类型改变、蜂窝数据限制解除或应用回到前台时，会调用 [Wire.wake](../packages/client-transport/src/index.ts)。等待重试时立即连接。已配对的连接若在握手，最多再等 5 秒。已经收到 `hello` 且主机支持心跳时，立即通过加密连接检查主机，5 秒内收到任何主机帧就保留连接。已有心跳的期限只能缩短。首次配对和 SSH 建连保留完整的握手时间。
 
 - 前台短暂断开后，重试间隔从 500 毫秒逐步增加到 10 秒，连上后重置。使用邀请码时自动重试至少等到中转规定的冷却间隔。
-- 系统明确离线时暂停重试。后台连续失败 5 次也暂停，主机更新进行中除外。等前台联网后继续，期间不启动 60 秒定时器。
+- 系统明确离线时暂停重试。SSH 可能仍能访问内网，交给本机连接器判断。后台连续失败 5 次也暂停，主机更新进行中除外。等前台联网后继续，期间不启动 60 秒定时器。
+- 设备撤销、身份校验失败、凭据耗尽、SSH 登录或指纹错误时暂停，网络变化不触发重试。用户可核实授权后手动重试。当前令牌被拒绝时，仍可使用同一设备的有效宽限令牌。
 - 暂停只取消排队的重试，保留当前工作区、聊天列表和订阅。恢复时重新订阅，断线时未收到答复的调用仍会失败，不自动重发。
 
-验证见[手机唤醒测试](../apps/client/test/mobile-wake.test.tsx)和 [Wire 测试](../packages/client-transport/test/wire.test.ts)。下方 TLC 结论只覆盖默认策略。
+验证见[跨端唤醒测试](../apps/client/test/mobile-wake.test.tsx)和 [Wire 测试](../packages/client-transport/test/wire.test.ts)。下方 TLC 结论只覆盖默认策略。
 
 ### TLC 结论
 

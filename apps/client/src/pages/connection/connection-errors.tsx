@@ -1,3 +1,4 @@
+import { SavedHosts } from "./saved-hosts";
 import {
   Button,
   Fonts,
@@ -53,6 +54,7 @@ function lastSeen(address?: HostAddress, lastOnline?: number | null): string {
 }
 
 interface RetryProps {
+  onSelect: (address: HostAddress) => void;
   address?: HostAddress;
   onRetry: () => void;
   onChange?: () => void;
@@ -61,6 +63,7 @@ interface RetryProps {
 export function ConnectionDialog(
   props: RetryProps & {
     message: readonly string[];
+    changeLabel?: string;
     problem?: ConnectionFailure;
     error: string;
     busy?: boolean;
@@ -131,6 +134,9 @@ export function ConnectionDialog(
             </Disclosure.Content>
           </Disclosure.Root>
         </If>
+        <If when={props.address?.relay && props.busy !== true}>
+          <SavedHosts onSelect={props.onSelect} />
+        </If>
       </View>
       <View
         style={{
@@ -144,7 +150,7 @@ export function ConnectionDialog(
         <If when={props.onChange}>
           {(change) => (
             <Button
-              label={uiText("connectScanAnotherHost")}
+              label={props.changeLabel ?? uiText("connectScanAnotherHost")}
               tone="ghost"
               size={lost() ? control.touch : control.md}
               onPress={change()}
@@ -195,6 +201,7 @@ export function LostPhoneConnection(
           gap: space[8],
         }}
       >
+        <SavedHosts onSelect={props.onSelect} />
         <Button
           label={uiText("retry")}
           tone="primary"

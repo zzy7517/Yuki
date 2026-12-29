@@ -8,6 +8,7 @@ import {
 } from "../src/services/remembered-host";
 import { expect, test } from "nsh/test";
 import {
+  canUsePairings,
   hostDisplayHost,
   hostDisplayOrigin,
   hostIdentity,
@@ -239,3 +240,16 @@ asyncTest(
     expect(await rememberedHost()).toEqual(second);
   },
 );
+
+test("web pairing reads and writes require a trusted site", () => {
+  const os = "web";
+  const pageUrl = "https://app.example.com/";
+  expect(canUsePairings({ os, pageUrl })).toBe(true);
+  expect(canUsePairings({ os, pageUrl, secureContext: false })).toBe(false);
+  expect(canUsePairings({ os })).toBe(false);
+  expect(canUsePairings({ os, pageUrl: "http://localhost:8788" })).toBe(true);
+  expect(canUsePairings({ os, pageUrl: "http://app.example.com/" })).toBe(
+    false,
+  );
+  expect(canUsePairings({ os, pageUrl: "yuki://localhost/" })).toBe(false);
+});

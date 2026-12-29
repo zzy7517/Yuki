@@ -43,8 +43,13 @@ import {
   type Signal,
 } from "nsh";
 
-import { openDevboxSocket } from "./devbox";
-import { RELAY_LIMITS } from "@yuki/relay-contract";
+import {
+  isPaired,
+  openPairedSocket,
+  pairedRetryDelay,
+  waitingForNetwork,
+  type PairingIssue,
+} from "./paired-connection";
 
 import { AUTHED_GET_TIMEOUTS } from "./authed-fetch";
 import { setLru } from "./bounded-lru";
@@ -66,7 +71,6 @@ import {
   problemText,
 } from "./problem-text";
 import { createMacUpdate, type MacInstaller } from "./mac-update";
-import { openRelaySocket, type RelayHostProfile } from "./relay-transport";
 import { createTaskOutput } from "./task-output";
 import {
   createUpgradeWatch,
@@ -148,142 +152,11 @@ export function defaultAddress(): HostAddress | null {
   }
 }
 
-/**
- * In "auto" mode, give the direct LAN origin a short head start and fall back to Relay.
- * Suppresses callbacks from the superseded direct socket once fallback begins so closing
- * the direct socket cannot tear down the relay socket or leak an orphan connection.
- */
-export function openAutoRelaySocket(
-  address: HostAddress,
-  relayProfile: RelayHostProfile,
-  events: WireSocketEvents,
-  openDirect: (
-    directAddress: HostAddress,
-    directEvents: WireSocketEvents,
-  ) => WireSocket,
-  openRelay: (
-    profile: RelayHostProfile,
-    relayEvents: WireSocketEvents,
-  ) => WireSocket,
-  fallbackMs = 2000,
-): WireSocket {
-  const directOrigin = relayProfile.directOrigins[0];
-  if (!directOrigin) {
-    return openRelay(relayProfile, events);
-  }
-  let active: WireSocket | undefined;
-  let directSocket: WireSocket | undefined;
-  let settled = false;
-  let usingRelay = false;
-  let closed = false;
-  const directAddress: HostAddress = {
-    origin: directOrigin,
-    ...(address.token !== undefined && address.token !== ""
-      ? { token: address.token }
-      : {}),
-  };
-  const startRelay = (): void => {
-    if (closed || settled) {
-      return;
-    }
-    settled = true;
-    usingRelay = true;
-    clearTimeout(fallbackTimer);
-    const oldDirect = directSocket;
-    active = openRelay(relayProfile, events);
-    oldDirect?.close();
-  };
-  const fallbackTimer = setTimeout(startRelay, fallbackMs);
-  directSocket = openDirect(directAddress, {
-    open: () => {
-      if (closed || settled || usingRelay) {
-        return;
-      }
-      settled = true;
-      clearTimeout(fallbackTimer);
-      events.open();
-    },
-    message: (text) => {
-      if (!closed && !usingRelay) {
-        events.message(text);
-      }
-    },
-    close: () => {
-      clearTimeout(fallbackTimer);
-      if (closed || usingRelay) {
-        return;
-      }
-      if (!settled) {
-        startRelay();
-        return;
-      }
-      if (active !== directSocket) {
-        return;
-      }
-      events.close();
-    },
-  });
-  if (!usingRelay && !closed) {
-    active = directSocket;
-  } else if (active !== directSocket) {
-    directSocket.close();
-  }
-  return {
-    send: (text) => {
-      if (!active || closed) {
-        throw new Error("Not connected.");
-      }
-      active.send(text);
-    },
-    close: () => {
-      closed = true;
-      clearTimeout(fallbackTimer);
-      active?.close();
-      if (directSocket && directSocket !== active) {
-        directSocket.close();
-      }
-    },
-  };
-}
-
-function openSocket(
+function openDirectSocket(
   address: HostAddress,
   events: WireSocketEvents,
-  deferList = false,
-  onProfileChange?: (next: RelayHostProfile) => void,
+  deferList: boolean,
 ): WireSocket {
-  if (address.relay) {
-    const relayProfile = address.relay;
-    if (address.tunnel) {
-      return openDevboxSocket(
-        relayProfile,
-        address.tunnel,
-        events,
-        onProfileChange,
-      );
-    }
-    // In "relay-only" mode (or with no direct origin), route strictly through the E2EE Relay.
-    if (
-      relayProfile.mode === "relay-only" ||
-      relayProfile.directOrigins.length === 0
-    ) {
-      return openRelaySocket(relayProfile, events, {
-        ...(onProfileChange ? { onProfileChange } : {}),
-      });
-    }
-    return openAutoRelaySocket(
-      address,
-      relayProfile,
-      events,
-      (directAddress, directEvents) =>
-        openSocket(directAddress, directEvents, deferList),
-      (profile, relayEvents) =>
-        openRelaySocket(profile, relayEvents, {
-          ...(onProfileChange ? { onProfileChange } : {}),
-        }),
-    );
-  }
-
   const url = `${address.origin.replace(/^http/u, "ws")}/ws${
     deferList ? "?defer=conversations" : ""
   }`;
@@ -378,19 +251,7 @@ const RECONNECT_GRACE_MS = 2000;
  */
 const GIVEN_UP_RETRY_MS = 60_000;
 
-// Try often during a brief route change, then stay at one attempt every ten seconds.
-const RELAY_RETRY_MS = [500, 700, 1000, 1000, 2000, 3000, 6000];
-const RELAY_WAKE_MS = 5000;
-
-function nativeRelay(
-  address: HostAddress | null,
-): address is HostAddress & { relay: RelayHostProfile } {
-  return (
-    platform.os !== "web" &&
-    address?.relay !== undefined &&
-    address.tunnel === undefined
-  );
-}
+const PAIRED_WAKE_MS = 5000;
 
 // upgrade.check and upgrade.start each include a Git fetch of up to 60 s.
 export const upgradeTimeout = { timeoutMs: 120_000 };
@@ -544,6 +405,7 @@ export function createHost(options: HostOptions = {}) {
   const everConnected = signal(false);
   const failures = signal(0);
   const paused = signal(false);
+  const pairingIssue = signal<PairingIssue | undefined>();
   const lastOnline = signal<number | null>(null);
   const upgrades = createUpgradeWatch(recheckUpgrade, async (abortSignal) => {
     const isAborted = (): boolean => abortSignal.aborted;
@@ -661,37 +523,41 @@ export function createHost(options: HostOptions = {}) {
   let active = untracked(lifecycle) === "active";
   let route = untracked(network);
 
-  function relayRetryDelay(retry: number): number {
-    const delay = RELAY_RETRY_MS[retry] ?? 10_000;
-    const relay = untracked(address)?.relay;
-    return relay?.pair && !relay.resumeBundle.pending
-      ? Math.max(delay, RELAY_LIMITS.inviteCooldownMs)
-      : delay;
-  }
-
-  function pauseRelayIfNeeded(): void {
+  function pausePairIfNeeded(): void {
     const idle =
       !active &&
       untracked(failures) >= 5 &&
       untracked(upgrades.status)?.state !== "running";
-    if ((!untracked(network).online || idle) && wire?.pauseRetries() === true) {
+    if (
+      (untracked(pairingIssue) !== undefined ||
+        waitingForNetwork(untracked(address), untracked(network).online) ||
+        idle) &&
+      wire?.pauseRetries() === true
+    ) {
       paused.set(true);
     }
   }
 
   function wake(): void {
     const at = untracked(address);
-    if (nativeRelay(at)) {
-      if (!untracked(network).online) {
+    if (isPaired(at)) {
+      if (
+        untracked(pairingIssue) !== undefined ||
+        waitingForNetwork(at, untracked(network).online)
+      ) {
         return;
       }
       if (untracked(paused)) {
         failures.set(0);
         paused.set(false);
       }
-      // Give a new pairing its full handshake window. For a paired phone the ping
-      // travels through the encrypted pipe, so it checks the computer as well as the relay.
-      wire?.wake(at.relay.pair ? undefined : RELAY_WAKE_MS);
+      // Allow pairing and SSH startup their full handshake window. Once open,
+      // the ping travels through the encrypted pipe to the Host.
+      wire?.wake(
+        at.relay.pair || (at.tunnel && untracked(statusSignal) !== "open")
+          ? undefined
+          : PAIRED_WAKE_MS,
+      );
     } else if (untracked(paused) && at) {
       start(at, { keepWorkspace: true });
     } else {
@@ -711,10 +577,11 @@ export function createHost(options: HostOptions = {}) {
     route = link;
     active = now;
     untracked(() => {
-      const mobile = nativeRelay(address());
-      if (mobile && (!now || !link.online)) {
-        pauseRelayIfNeeded();
-      } else if (resumed || (mobile && routeChanged)) {
+      const at = address();
+      const paired = isPaired(at);
+      if (paired && (!now || waitingForNetwork(at, link.online))) {
+        pausePairIfNeeded();
+      } else if (resumed || (paired && routeChanged)) {
         wake();
       }
       if (leaving) {
@@ -734,7 +601,7 @@ export function createHost(options: HostOptions = {}) {
       return;
     }
     const at = untracked(address);
-    if (!at || nativeRelay(at)) {
+    if (!at || isPaired(at)) {
       return;
     }
     revive = setTimeout(() => {
@@ -773,6 +640,7 @@ export function createHost(options: HostOptions = {}) {
       recheckPending = false;
       mac.reset();
     }
+    pairingIssue.set(undefined);
     address.set(next);
     state.set(initialWireState());
     if (
@@ -812,28 +680,50 @@ export function createHost(options: HostOptions = {}) {
     }
     const preview = createChatCache(next);
     cache = preview;
-    const mobile = nativeRelay(next);
+    const paired = isPaired(next);
     const connection = new Wire({
       compactState: (target): boolean => taskTarget.test(target),
-      ...(mobile ? { retryDelayMs: relayRetryDelay } : {}),
+      ...(paired
+        ? {
+            retryDelayMs: (retry: number): number =>
+              pairedRetryDelay(retry, untracked(address)),
+          }
+        : {}),
       open: (events) => {
         const current = untracked(address) ?? next;
-        if (mobile && !untracked(network).online) {
+        if (waitingForNetwork(current, untracked(network).online)) {
           events.close();
           return { send(): void {}, close(): void {} };
         }
-        return open
-          ? open(current, events)
-          : openSocket(current, events, preview.hasList(), (updatedRelay) => {
-              const latest = untracked(address);
-              if (
-                wire === connection &&
-                latest?.relay?.deviceId === updatedRelay.deviceId &&
-                latest.relay.relayHostId === updatedRelay.relayHostId
-              ) {
-                address.set({ ...latest, relay: updatedRelay });
-              }
-            });
+        if (open) {
+          return open(current, events);
+        }
+        const direct = (
+          target: HostAddress,
+          socketEvents: WireSocketEvents,
+        ): WireSocket =>
+          openDirectSocket(target, socketEvents, preview.hasList());
+        if (!isPaired(current)) {
+          return direct(current, events);
+        }
+        return openPairedSocket(current, events, {
+          direct,
+          onIssue(issue) {
+            if (wire === connection) {
+              pairingIssue.set(issue);
+            }
+          },
+          onProfileChange(updatedRelay) {
+            const latest = untracked(address);
+            if (
+              wire === connection &&
+              latest?.relay?.deviceId === updatedRelay.deviceId &&
+              latest.relay.relayHostId === updatedRelay.relayHostId
+            ) {
+              address.set({ ...latest, relay: updatedRelay });
+            }
+          },
+        });
       },
       store: {
         getState: () => untracked(state),
@@ -878,6 +768,7 @@ export function createHost(options: HostOptions = {}) {
         hello: () => {
           taskOutput.reset();
           lastOnline.set(Date.now());
+          pairingIssue.set(undefined);
           hasConnected.set(true);
           everConnected.set(true);
           paused.set(false);
@@ -894,8 +785,8 @@ export function createHost(options: HostOptions = {}) {
           }
         },
         dropped: () => {
-          if (mobile) {
-            pauseRelayIfNeeded();
+          if (paired) {
+            pausePairIfNeeded();
           }
           openedSessions.delete(connection);
           dropKept(connection);
@@ -908,8 +799,8 @@ export function createHost(options: HostOptions = {}) {
             lastOnline.set(Date.now());
           }
           failures.set(count);
-          if (mobile) {
-            pauseRelayIfNeeded();
+          if (paired) {
+            pausePairIfNeeded();
             return;
           }
           if (
@@ -1310,6 +1201,7 @@ export function createHost(options: HostOptions = {}) {
     errorDetail,
     errorMachine,
     failures,
+    pairingIssue,
     paused,
     lastOnline,
     hasConnected,
@@ -1356,7 +1248,8 @@ export function createHost(options: HostOptions = {}) {
     refreshUpgrade: upgrades.refresh,
     retry: () => {
       const at = untracked(address);
-      if (nativeRelay(at) && untracked(paused)) {
+      if (isPaired(at) && untracked(paused)) {
+        pairingIssue.set(undefined);
         wake();
       } else if (at) {
         start(at);
@@ -1366,7 +1259,8 @@ export function createHost(options: HostOptions = {}) {
       const at = untracked(address);
       if (at && untracked(statusSignal) === "incompatible") {
         start(at, { keepWorkspace: true });
-      } else if (nativeRelay(at)) {
+      } else if (isPaired(at)) {
+        pairingIssue.set(undefined);
         wake();
       } else {
         wire?.retryNow();

@@ -1,11 +1,25 @@
 /** Device storage can contain partial writes or credentials from earlier releases. */
 import { isRecord, isStringArray, parseJson } from "@yuki/json";
 import type { RelayHostProfile } from "./relay-transport";
-import type { HostAddress } from "./host-storage-key";
+import { canUsePairings, type HostAddress } from "./host-storage-key";
 import { readStored, storedKeys } from "./stored";
-import { Storage } from "nsh";
+import { Storage, platform, UrlScheme } from "nsh";
 
 const key = "yuki.host";
+
+export function secureContext(page: object): boolean | undefined {
+  return "isSecureContext" in page && typeof page.isSecureContext === "boolean"
+    ? page.isSecureContext
+    : undefined;
+}
+
+export function canPairHere(): boolean {
+  return canUsePairings({
+    os: platform.os,
+    pageUrl: UrlScheme.url(),
+    secureContext: secureContext(globalThis),
+  });
+}
 
 function hasToken(entry: unknown): boolean {
   return (
@@ -134,6 +148,9 @@ function isPair(value: unknown): value is SavedPair {
 }
 
 export async function pairedHosts(): Promise<SavedPair[]> {
+  if (!canPairHere()) {
+    return [];
+  }
   await writes;
   const hosts = new Map<string, SavedPair>();
   const last = await rememberedHost();

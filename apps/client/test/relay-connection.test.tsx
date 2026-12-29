@@ -155,3 +155,64 @@ test("Connection hides .relay.yuki.invalid for relay-only offers, retries safely
     `text:connected:${initial.origin}|relay:${initial.relay.url}`,
   );
 });
+
+test("desktop Retry reconnects the selected host instead of booting the local service", async () => {
+  const initial = await createRelayProfileFromOffer(
+    await makeOffer({ directOrigins: [] }),
+  );
+  const app = await open(fixture, {
+    width: 1200,
+    height: 820,
+    locale: "en-US",
+    platform: "macos",
+    storage: { initial: JSON.stringify(initial), paused: "1" },
+  });
+  await app.press("label:Retry");
+  expect(app.shows("text:retries:0")).toBe(true);
+  expect(
+    app.shows(`text:connected:${initial.origin}|relay:${initial.relay.url}`),
+  ).toBe(true);
+});
+
+for (const platform of ["android", "ios", "macos", "web"] as const) {
+  test(`${platform} only offers stored hosts in a trusted context`, async () => {
+    const initial = await createRelayProfileFromOffer(await makeOffer());
+    const {
+      origin,
+      relay: { pair: _pair, ...profile },
+    } = await createRelayProfileFromOffer(
+      await makeOffer({ directOrigins: [], hostName: "Other" }),
+    );
+    const other = {
+      origin,
+      relay: {
+        ...profile,
+        resumeBundle: {
+          current: { token: "current", expiresAt: Date.now() + 600_000 },
+        },
+      },
+    };
+    const app = await open(fixture, {
+      width: platform === "android" ? 390 : 1024,
+      height: 844,
+      locale: "en-US",
+      platform,
+      storage: {
+        initial: JSON.stringify(initial),
+        paused: "1",
+        [`yuki.paired.${profile.relayHostId}`]: JSON.stringify(other),
+      },
+    });
+    const label = `label:Switch host · Other · ${profile.relayHostId.slice(-8)}`;
+    if (platform === "web") {
+      // This headless web view has no trusted page origin.
+      await app.waitFor("label:Retry");
+      expect(app.shows(label)).toBe(false);
+      return;
+    }
+    await app.waitFor(label);
+    expect(app.shows("text:connected:none")).toBe(true);
+    await app.press(label);
+    await app.waitFor(`text:connected:${origin}|relay:${profile.url}`);
+  });
+}

@@ -1,6 +1,15 @@
+import type { PairingIssue } from "../../services/paired-connection";
 import type { HostAddress } from "../../services/host";
 
+export const pairingMessages = {
+  identity: ["devboxIdentity", "devboxIdentityHint"],
+  denied: ["devboxAccess", "devboxAccessHint"],
+  ssh: ["devboxSshError", "devboxSshHint"],
+  expired: ["connectPairingExpired", "devboxAccessHint"],
+} as const;
+
 export type ConnectionFailure =
+  | PairingIssue
   | "token"
   | "address"
   | "not-yuki"

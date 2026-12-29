@@ -1,62 +1,51 @@
-import { cleanup, effect, platform, signal, type JSX } from "nsh";
+import { platform, signal, type JSX } from "nsh";
 import { uiText } from "../../i18n";
-import { type HostAddress, useHost } from "../../services/host";
+import { defaultAddress, type HostAddress, useHost } from "../../services/host";
 import { openDevbox } from "../../services/devbox";
 import {
+  canPairHere,
   forgetPair,
-  pairedHosts,
   type SavedPair,
 } from "../../services/remembered-host";
 import {
   Button,
+  Field,
+  settingFieldStyle,
   Callout,
   ConfirmDialog,
   SettingGroup,
   SettingRow,
 } from "../../ui";
+import { createSavedHosts } from "../connection/saved-hosts";
+import { createPairingInput } from "../connection/pairing-input";
+import { connectionMode } from "../connection/mode";
 import { startLocalHost } from "../connection/local-host";
 
 /** Stored pairings belong to the device, not to the currently selected Host. */
 export function PairedHosts(props: { phone: boolean }): JSX.Element {
   const host = useHost();
-  const saved = signal<SavedPair[]>([]);
-  const failed = signal(false);
+  const { saved, failed } = createSavedHosts();
   const forgetting = signal<SavedPair | undefined>();
-  const desktop = ["macos", "linux", "windows"].includes(platform.os);
-  effect(() => {
-    const current = host.address();
-    let live = true;
-    cleanup(() => {
-      live = false;
-    });
-    const local = current?.local === true && host.can("relay.devbox");
-    async function load(): Promise<void> {
-      try {
-        const items = await pairedHosts();
-        if (!live) {
-          return;
-        }
-        failed.set(false);
-        saved.set(
-          items.filter(
-            (item) =>
-              item.relay.pair === undefined &&
-              item.relay.relayHostId !== current?.relay?.relayHostId &&
-              (item.relay.url !== "" ||
-                (local && item.sshHostId !== undefined)),
-          ),
-        );
-      } catch {
-        if (live) {
-          failed.set(true);
-        }
-      }
-    }
-    void load();
+  const mode = connectionMode(platform.os);
+  const canReturn = mode !== "mobile-pair";
+  const pairing = createPairingInput((target) => {
+    host.start(target);
   });
-
+  const add = (): boolean => host.can("relay.status") && canPairHere();
+  const submit = (): void => {
+    if (add() && pairing.pairingLink().trim()) {
+      void pairing.pair(pairing.pairingLink().trim(), false);
+    }
+  };
   async function back(): Promise<void> {
     const current = host.address();
+    if (mode === "web") {
+      const site = defaultAddress();
+      if (site) {
+        host.start(site);
+      }
+      return;
+    }
     const local = await startLocalHost();
     if (host.address() === current) {
       host.start({ ...local, local: true });
@@ -94,23 +83,21 @@ export function PairedHosts(props: { phone: boolean }): JSX.Element {
   }
 
   return (
-    <If
-      when={
-        saved().length > 0 || failed() || (desktop && host.address()?.relay)
-      }
-    >
+    <If when={add() || saved().length > 0 || failed() || host.address()?.relay}>
       <SettingGroup title={uiText("devboxHosts")}>
-        <If when={desktop && host.address()?.relay}>
+        <If when={host.address()?.relay}>
           <SettingRow
             name={host.address()?.relay?.hostName ?? ""}
             hint={uiText("devboxConnected")}
           >
-            <Button
-              label={uiText("devboxLocal")}
-              onPress={() => {
-                void host.action(back);
-              }}
-            />
+            <If when={canReturn}>
+              <Button
+                label={uiText(mode === "web" ? "devboxSite" : "devboxLocal")}
+                onPress={() => {
+                  void host.action(back);
+                }}
+              />
+            </If>
           </SettingRow>
         </If>
         <If when={failed()}>
@@ -153,6 +140,39 @@ export function PairedHosts(props: { phone: boolean }): JSX.Element {
             </SettingRow>
           )}
         </Each>
+        <If when={add()}>
+          <SettingRow wide name={uiText("connectPairingLink")}>
+            <If
+              when={pairing.pasteOpen()}
+              else={
+                <Button
+                  label={uiText("connectPastePairingLink")}
+                  onPress={() => {
+                    pairing.pasteOpen.set(true);
+                  }}
+                />
+              }
+            >
+              <Field
+                label={uiText("connectPairingLink")}
+                placeholder={uiText("connectPairingLinkPlaceholder")}
+                value={pairing.pairingLink()}
+                onChange={pairing.editPairingLink}
+                onSubmit={submit}
+                style={settingFieldStyle()}
+              />
+              <Button
+                label={uiText("connect")}
+                onPress={submit}
+                disabled={!pairing.pairingLink().trim() || pairing.preparing()}
+                busy={pairing.preparing()}
+              />
+            </If>
+          </SettingRow>
+          <If when={pairing.formError()}>
+            <Callout tone="danger" title={pairing.formError()} />
+          </If>
+        </If>
         <If when={forgetting()}>
           {(target) => (
             <ConfirmDialog

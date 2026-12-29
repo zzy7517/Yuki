@@ -1,3 +1,5 @@
+import { SavedHosts } from "./saved-hosts";
+import type { HostAddress } from "../../services/host";
 import {
   Button,
   colors,
@@ -24,7 +26,8 @@ import {
 /** The least room the intro over the form takes. */
 const introHeight = 192;
 
-export function PhonePairingForm(props: {
+interface PairingFormProps {
+  onSelect: (address: HostAddress) => void;
   remoteFailure: boolean;
   remoteReason: string;
   canRetry: boolean;
@@ -41,8 +44,10 @@ export function PhonePairingForm(props: {
   onTogglePaste: () => void;
   onPairingLink: (value: string) => void;
   onSubmitLink: () => void;
-  onDismissScan: () => void;
-}): JSX.Element {
+}
+export function PhonePairingForm(
+  props: PairingFormProps & { onDismissScan: () => void },
+): JSX.Element {
   const c = colors();
   const retryPrimary = (): boolean =>
     !props.pasteOpen && props.remoteFailure && props.canRetry;
@@ -77,6 +82,9 @@ export function PhonePairingForm(props: {
         </If>
       </View>
       <View>
+        <If when={!props.busy && !props.pasteOpen}>
+          <SavedHosts onSelect={props.onSelect} />
+        </If>
         <If when={props.pasteOpen}>
           <View
             style={{
@@ -180,24 +188,7 @@ export function PhonePairingForm(props: {
   );
 }
 
-export function TabletPairingDialog(props: {
-  remoteFailure: boolean;
-  remoteReason: string;
-  canRetry: boolean;
-  connecting: boolean;
-  busy: boolean;
-  scanFailure: boolean;
-  scanNotice: string;
-  scanLabel: string;
-  pasteOpen: boolean;
-  pairingLink: string;
-  error: string;
-  onScan: () => void;
-  onRetry: () => void;
-  onTogglePaste: () => void;
-  onPairingLink: (value: string) => void;
-  onSubmitLink: () => void;
-}): JSX.Element {
+export function TabletPairingDialog(props: PairingFormProps): JSX.Element {
   const retryPrimary = (): boolean =>
     !props.pasteOpen && props.remoteFailure && props.canRetry;
   const scanPrimary = (): boolean => !props.pasteOpen && !retryPrimary();
@@ -215,6 +206,9 @@ export function TabletPairingDialog(props: {
             ? props.remoteReason
             : uiText("thePhoneIsOnlyAScreen")}
         </Label>
+        <If when={!props.busy && !props.pasteOpen}>
+          <SavedHosts onSelect={props.onSelect} />
+        </If>
         <If when={props.pasteOpen}>
           <View style={{ gap: space[8] }}>
             <Label variant="caption" tone="muted">

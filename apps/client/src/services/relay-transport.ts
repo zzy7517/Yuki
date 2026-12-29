@@ -284,6 +284,7 @@ async function connectNative(channel: RelayChannel): Promise<void> {
     await writes;
   };
 
+  let gotHello = false;
   channel.bind(send, () => {
     void closeNative(ws);
   });
@@ -293,6 +294,7 @@ async function connectNative(channel: RelayChannel): Promise<void> {
       channel.closed(ws.closeCode, false, ws.closeReason ?? "");
       return;
     }
+    gotHello = true;
     await channel.hello(first, send);
 
     while (!channel.isClosed()) {
@@ -306,7 +308,7 @@ async function connectNative(channel: RelayChannel): Promise<void> {
     }
     channel.closed(ws.closeCode, true, ws.closeReason ?? "");
   } catch {
-    channel.end(ws.closeCode, ws.closeReason ?? "");
+    channel.closed(ws.closeCode, gotHello, ws.closeReason ?? "");
   }
 }
 
@@ -365,7 +367,9 @@ function connectBrowser(channel: RelayChannel): void {
   browserWs.addEventListener("close", (event: unknown) => {
     const code =
       isRecord(event) && typeof event.code === "number" ? event.code : null;
-    channel.closed(code, gotHello, "");
+    const reason =
+      isRecord(event) && typeof event.reason === "string" ? event.reason : "";
+    channel.closed(code, gotHello, reason);
   });
   browserWs.addEventListener("error", () => {
     browserWs.close();
@@ -731,8 +735,7 @@ export function openRelaySocket(
       code: number | null,
       gotHello: boolean,
     ): void => {
-      // An earlier attempt may finish closing after a replacement has begun using this token.
-      if (closed || code !== RelayCloseCode.BadCredential) {
+      if (code !== RelayCloseCode.BadCredential) {
         return;
       }
       if (
@@ -773,7 +776,32 @@ export function openRelaySocket(
       frame: handleEncryptedFrame,
       end,
       closed(code, gotHello, reason): void {
-        handleBadCredentialClose(code, gotHello);
+        if (closed) {
+          return;
+        }
+        const rejected =
+          reason === "unknown_credential" ||
+          reason === "credential_expired" ||
+          reason === "";
+        if (rejected) {
+          handleBadCredentialClose(code, gotHello);
+        }
+        // A rejected pending/current credential may leave an invite or grace
+        // token to try. Keep the same device until the candidates are exhausted.
+        if (
+          !tunnel &&
+          code === RelayCloseCode.BadCredential &&
+          !gotHello &&
+          (dial.candidateKind === "pending" ||
+            dial.candidateKind === "current") &&
+          rejected
+        ) {
+          const next = selectDialCredential(profile);
+          if (next && next.credential !== dial.credential) {
+            end(code, "retry_credential");
+            return;
+          }
+        }
         end(code, reason);
       },
     };

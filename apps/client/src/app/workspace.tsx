@@ -1520,6 +1520,7 @@ export function Workspace(props: {
               <If
                 when={
                   host.status() === "incompatible" ||
+                  host.pairingIssue() !== undefined ||
                   (host.disconnected() &&
                     (!phone() ||
                       !(page() === "chat" && mobileOpen() && conversation())))

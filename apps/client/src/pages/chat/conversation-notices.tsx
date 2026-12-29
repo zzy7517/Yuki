@@ -76,7 +76,7 @@ export function ConversationNotices(view: ConversationViewProps): JSX.Element {
           </View>
         </View>
       </If>
-      <If when={offline()}>
+      <If when={offline() && !host.pairingIssue()}>
         <Banner
           tone="warning"
           text={uiText("connectionLostReconnectingWhatYouSee")}

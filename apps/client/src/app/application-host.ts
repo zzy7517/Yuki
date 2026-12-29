@@ -8,16 +8,10 @@ import {
 import { hasArtifactDrafts } from "../services/artifacts";
 import { hasWorkspaceDrafts } from "../pages/chat/workspace-state";
 import { shouldPersistHostAddress } from "../services/host-storage-key";
-import { rememberHost } from "../services/remembered-host";
+import { rememberHost, secureContext } from "../services/remembered-host";
 
 /** How long after the host said hello the app looks for an update once: past its own start. */
 const updateLookMs = 60_000;
-
-function secureContext(page: object): boolean | undefined {
-  return "isSecureContext" in page && typeof page.isSecureContext === "boolean"
-    ? page.isSecureContext
-    : undefined;
-}
 
 export function createApplicationHost(): ReturnType<typeof createHost> {
   const host = createHost();
