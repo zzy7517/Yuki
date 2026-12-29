@@ -1,0 +1,1872 @@
+namespace yuki_server
+
+pub const SCHED_MINUTE_MS: i64 = 60_000
+pub const SCHED_DEFAULT_MAX_CONCURRENT: i64 = 2
+pub const SCHED_AGENT_MIN_INTERVAL_MINUTES: i64 = 5
+
+@derive(Copy, std.Eq)
+pub enum SchedStatus {
+    Active
+    Paused
+    Completed
+}
+
+@derive(Copy, std.Eq)
+pub enum SchedTrigger {
+    Schedule
+    Manual
+}
+
+/// Compact 64-bit bitset cron field (fits 0..59, 0..23, 1..31, 1..12, 0..6 with zero heap allocs).
+@derive(Copy)
+pub struct SchedCronField {
+    pub is_wildcard: bool
+    pub bits: u64
+}
+
+/// Parsed 5-field cron expression.
+pub struct SchedCron {
+    pub minute: SchedCronField
+    pub hour: SchedCronField
+    pub dom: SchedCronField
+    pub month: SchedCronField
+    pub dow: SchedCronField
+}
+
+priv fn sched_field_has(f: SchedCronField, val: i64) -> bool {
+    if val < 0 || val > 63 { return false }
+    ((f.bits >> val.to_u64()) & 1u64) != 0u64
+}
+
+priv fn sched_parse_uint(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    let acc: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10 + (b - 48u8).to_i64()
+        if acc > 1_000_000 {
+            return .None
+        }
+    }
+    .Some(acc)
+}
+
+priv fn sched_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8 || s.byte(i) == 10u8 || s.byte(i) == 13u8) {
+            i += 1
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 && s.byte(i) != 10u8 && s.byte(i) != 13u8 {
+            i += 1
+        }
+        let buf = std.bytes.Bytes.with_capacity(i - start)
+        for k in start..i { buf.push_byte(s.byte(k)) }
+        out.push(buf.into_str_lossy())
+    }
+    out
+}
+
+priv fn sched_split_char(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let n = s.len()
+    for i in 0..n {
+        if s.byte(i) == sep {
+            let buf = std.bytes.Bytes.with_capacity(i - start)
+            for k in start..i { buf.push_byte(s.byte(k)) }
+            out.push(buf.into_str_lossy())
+            start = i + 1
+        }
+    }
+    let tail = std.bytes.Bytes.with_capacity(n - start)
+    for k in start..n { tail.push_byte(s.byte(k)) }
+    out.push(tail.into_str_lossy())
+    out
+}
+
+priv fn sched_parse_field(
+    raw: str,
+    name: str,
+    min_val: i64,
+    max_val: i64,
+    wrap_seven: bool,
+) -> SchedCronField fails { ServerError } {
+    if raw.is_empty() {
+        fail ServerError.InvalidArg { detail: "empty $name field" }
+    }
+    let is_wildcard = raw == "*"
+    let bits: u64 = 0
+    let parts = sched_split_char(raw, 44u8) // ','
+    for pi in 0..parts.len() {
+        let part = parts[pi]
+        if part.is_empty() {
+            fail ServerError.InvalidArg { detail: "empty list entry in $name field" }
+        }
+        let slash_parts = sched_split_char(part, 47u8) // '/'
+        if slash_parts.len() > 2 {
+            fail ServerError.InvalidArg { detail: "invalid step syntax '$part' in $name field" }
+        }
+        let base = slash_parts[0]
+        let step: i64 = 1
+        if slash_parts.len() == 2 {
+            match sched_parse_uint(slash_parts[1]) {
+                .Some(v) => if v <= 0 {
+                    fail ServerError.InvalidArg { detail: "invalid step in $name field" }
+                } else {
+                    step = v
+                },
+                .None => fail ServerError.InvalidArg { detail: "invalid step in $name field" },
+            }
+        }
+        let range_start: i64 = 0
+        let range_end: i64 = 0
+        if base == "*" {
+            range_start = min_val
+            range_end = if wrap_seven { 6 } else { max_val }
+        } else {
+            let dash_parts = sched_split_char(base, 45u8) // '-'
+            if dash_parts.len() == 2 {
+                let lo = match sched_parse_uint(dash_parts[0]) {
+                    .Some(v) => v,
+                    .None => fail ServerError.InvalidArg { detail: "invalid range '$base' in $name field" },
+                }
+                let hi = match sched_parse_uint(dash_parts[1]) {
+                    .Some(v) => v,
+                    .None => fail ServerError.InvalidArg { detail: "invalid range '$base' in $name field" },
+                }
+                if lo < min_val || hi > max_val || lo > hi {
+                    fail ServerError.InvalidArg { detail: "range '$base' out of bounds in $name field" }
+                }
+                range_start = lo
+                range_end = hi
+            } else if dash_parts.len() == 1 {
+                if slash_parts.len() == 2 {
+                    fail ServerError.InvalidArg { detail: "step '$part' requires '*' or a range in $name field" }
+                }
+                let single = match sched_parse_uint(base) {
+                    .Some(v) => v,
+                    .None => fail ServerError.InvalidArg { detail: "invalid value '$base' in $name field" },
+                }
+                if single < min_val || single > max_val {
+                    fail ServerError.InvalidArg { detail: "value '$base' out of bounds in $name field" }
+                }
+                range_start = single
+                range_end = single
+            } else {
+                fail ServerError.InvalidArg { detail: "invalid range '$base' in $name field" }
+            }
+        }
+        let cur = range_start
+        while cur <= range_end {
+            let bit_idx = if wrap_seven && cur == 7 { 0 } else { cur }
+            bits = bits | (1u64 << bit_idx.to_u64())
+            cur += step
+        }
+    }
+    if bits == 0u64 {
+        fail ServerError.InvalidArg { detail: "no matching values in $name field" }
+    }
+    SchedCronField { is_wildcard, bits }
+}
+
+/// Parse and validate a 5-field cron expression (`minute hour dom month dow`).
+pub fn sched_parse_cron(expr: str) -> SchedCron fails { ServerError } {
+    let tokens = sched_split_ws(expr)
+    if tokens.len() != 5 {
+        fail ServerError.InvalidArg { detail: "cron expression must have 5 fields (got ${tokens.len()})" }
+    }
+    let minute = sched_parse_field(tokens[0], "minute", 0, 59, false)?
+    let hour = sched_parse_field(tokens[1], "hour", 0, 23, false)?
+    let dom = sched_parse_field(tokens[2], "day-of-month", 1, 31, false)?
+    let month = sched_parse_field(tokens[3], "month", 1, 12, false)?
+    let dow = sched_parse_field(tokens[4], "day-of-week", 0, 7, true)?
+    SchedCron { minute, hour, dom, month, dow }
+}
+
+priv fn sched_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+/// Howard Hinnant's civil-from-days algorithm: returns `(year, month 1..12, day 1..31, dow 0=Sun..6=Sat)`.
+priv fn sched_civil_from_days(z_in: i64) -> (i64, i64, i64, i64) {
+    let dow_raw = (z_in + 4) % 7
+    let dow = if dow_raw < 0 { dow_raw + 7 } else { dow_raw }
+    let z = z_in + 719468
+    let era = sched_floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m, d, dow)
+}
+
+priv fn sched_date_matches(cron: SchedCron, month: i64, day: i64, dow: i64) -> bool {
+    if !sched_field_has(cron.month, month) {
+        return false
+    }
+    let dom_ok = sched_field_has(cron.dom, day)
+    let dow_ok = sched_field_has(cron.dow, dow)
+    if cron.dom.is_wildcard || cron.dow.is_wildcard {
+        dom_ok && dow_ok
+    } else {
+        dom_ok || dow_ok
+    }
+}
+
+/// Deterministic next UTC epoch ms strictly after `after_ms` matching `cron` at fixed offset
+/// `tz_offset_min` (e.g. `0` for UTC, `480` for UTC+8). Searches up to 400-year Gregorian cycle.
+pub fn sched_next_run_utc(cron: SchedCron, after_ms: i64, tz_offset_min: i32) -> Option<i64> {
+    let offset_ms = tz_offset_min.to_i64() * SCHED_MINUTE_MS
+    let local_after = after_ms + offset_ms
+    let start_min = sched_floor_div(local_after, SCHED_MINUTE_MS) + 1
+    let start_day = sched_floor_div(start_min, 1440)
+    let first_min_of_day = start_min - start_day * 1440
+
+    // Scan day by day up to GREGORIAN_CYCLE_DAYS + 2 (146,099 days) so a start past
+    // today's matching minute still completes a full 400-year leap cycle wrap.
+    for d_off in 0..146099 {
+        let day_num = start_day + d_off.to_i64()
+        let (_, month, day, dow) = sched_civil_from_days(day_num)
+        if !sched_date_matches(cron, month, day, dow) {
+            continue
+        }
+        let min_lo: i64 = if d_off == 0 { first_min_of_day } else { 0 }
+        let start_h = min_lo / 60
+        for h in start_h..24 {
+            if !sched_field_has(cron.hour, h) {
+                continue
+            }
+            let m_lo = if h == start_h { min_lo % 60 } else { 0 }
+            for m in m_lo..60 {
+                if sched_field_has(cron.minute, m) {
+                    let local_ms = (day_num * 1440 + h * 60 + m) * SCHED_MINUTE_MS
+                    return .Some(local_ms - offset_ms)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Exact minimum interval in wall-clock minutes between any two consecutive occurrences
+/// across a full 400-year Gregorian cycle (146,097 days), matching `minCronIntervalMinutes`
+/// in `packages/client-contracts/src/schedules.ts`. Returns `.None` for impossible dates (e.g. Feb 30).
+pub fn sched_min_interval_minutes(cron: SchedCron) -> Option<i64> {
+    let minutes_of_day: Vec<i64> = []
+    for h in 0..24 {
+        if !sched_field_has(cron.hour, h.to_i64()) {
+            continue
+        }
+        for m in 0..60 {
+            if sched_field_has(cron.minute, m.to_i64()) {
+                minutes_of_day.push(h.to_i64() * 60 + m.to_i64())
+            }
+        }
+    }
+    if minutes_of_day.len() == 0 {
+        return .None
+    }
+
+    // 10957 days since 1970-01-01 = 2000-01-01 (GREGORIAN_EPOCH_MS).
+    let first_match: Option<i64> = .None
+    let prev_match: Option<i64> = .None
+    let min_day_gap: i64 = 146097
+    for day in 0..146097 {
+        let d = day.to_i64()
+        let (_, month, dom, dow) = sched_civil_from_days(10957 + d)
+        if !sched_date_matches(cron, month, dom, dow) {
+            continue
+        }
+        if first_match is .None {
+            first_match = .Some(d)
+        } else if prev_match is .Some(prev) {
+            let gap = d - prev
+            if gap < min_day_gap {
+                min_day_gap = gap
+            }
+            if min_day_gap == 1 {
+                prev_match = .Some(d)
+                break
+            }
+        }
+        prev_match = .Some(d)
+    }
+    let first_day = match first_match {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let last_day = match prev_match {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if min_day_gap > 1 {
+        let cycle_wrap = 146097 - last_day + first_day
+        if cycle_wrap < min_day_gap {
+            min_day_gap = cycle_wrap
+        }
+    }
+
+    let cross_day_gap = min_day_gap * 1440 - minutes_of_day[minutes_of_day.len() - 1] + minutes_of_day[0]
+    let min_gap = cross_day_gap
+    for i in 1..minutes_of_day.len() {
+        let intra = minutes_of_day[i] - minutes_of_day[i - 1]
+        if intra < min_gap {
+            min_gap = intra
+        }
+    }
+    .Some(min_gap)
+}
+
+/// Schedule plan evaluated by trigger/compensation/guard logic.
+pub struct SchedPlan {
+    pub id: str
+    pub machine_id: str
+    pub project_id: str
+    pub profile_id: Option<str>
+    pub cron_expr: str
+    pub tz_offset_min: i32
+    pub status: SchedStatus
+    pub next_run_at: Option<i64>
+    pub run_count: i64
+    pub max_runs: Option<i64>
+    pub in_flight: bool
+    pub guarded: bool
+}
+
+@derive(Copy, std.Eq)
+pub struct SchedProgress {
+    pub status: SchedStatus
+    pub next_run_at: Option<i64>
+}
+
+@derive(Copy, std.Eq)
+pub enum SchedTickDecision {
+    Skip
+    Complete
+    Full
+    Run { scheduled_for: i64 }
+}
+
+priv fn sched_reached_limit(max_runs: Option<i64>, completed: i64) -> bool {
+    match max_runs {
+        .Some(lim) => completed >= lim,
+        .None => false,
+    }
+}
+
+/// Deterministic tick decision with overlap prevention (`in_flight` / `guarded`),
+/// concurrency limit enforcement, and `max_runs` retirement.
+pub fn sched_tick_decision(
+    plan: SchedPlan,
+    now_ms: i64,
+    active_running: i64,
+    max_concurrent: i64,
+) -> SchedTickDecision {
+    if plan.status != .Active || plan.in_flight || plan.guarded {
+        return .Skip
+    }
+    if sched_reached_limit(plan.max_runs, plan.run_count) {
+        return .Complete
+    }
+    let due = match plan.next_run_at {
+        .Some(t) => t,
+        .None => return .Skip,
+    }
+    if due > now_ms {
+        return .Skip
+    }
+    let limit = if max_concurrent >= 1 { max_concurrent } else { SCHED_DEFAULT_MAX_CONCURRENT }
+    if active_running >= limit {
+        return .Full
+    }
+    .Run { scheduled_for: due }
+}
+
+/// Reserve next slot on claim (overlap & catch-up prevention: missed slots never replay).
+pub fn sched_next_after_claim(
+    plan: SchedPlan,
+    scheduled_for: i64,
+    now_ms: i64,
+) -> Option<i64> fails { ServerError } {
+    if sched_reached_limit(plan.max_runs, plan.run_count + 1) {
+        return .None
+    }
+    let cron = sched_parse_cron(plan.cron_expr)?
+    let floor = if scheduled_for > now_ms { scheduled_for } else { now_ms }
+    sched_next_run_utc(cron, floor, plan.tz_offset_min)
+}
+
+/// Startup compensation: fast-forward stale `next_run_at <= now_ms` past `now_ms` without
+/// replaying missed windows, or retire to `Completed` if `max_runs` reached.
+pub fn sched_on_startup(plan: SchedPlan, now_ms: i64) -> Option<SchedProgress> fails { ServerError } {
+    if plan.status != .Active {
+        return .None
+    }
+    let stale = match plan.next_run_at {
+        .Some(t) => t <= now_ms,
+        .None => true,
+    }
+    let at_limit = sched_reached_limit(plan.max_runs, plan.run_count)
+    if !stale && !at_limit {
+        return .None
+    }
+    if at_limit {
+        return .Some(SchedProgress { status: .Completed, next_run_at: .None })
+    }
+    let cron = sched_parse_cron(plan.cron_expr)?
+    match sched_next_run_utc(cron, now_ms, plan.tz_offset_min) {
+        .Some(next) => .Some(SchedProgress { status: .Active, next_run_at: .Some(next) }),
+        .None => .Some(SchedProgress { status: .Completed, next_run_at: .None }),
+    }
+}
+
+/// Post-run progression preserving claim floor on unchanged cadence.
+pub fn sched_after_run(
+    latest: SchedPlan,
+    claimed_cron: str,
+    claimed_tz_offset: i32,
+    trigger: SchedTrigger,
+    completed: i64,
+    finished_at: i64,
+    claim_floor: Option<i64>,
+) -> SchedProgress fails { ServerError } {
+    if trigger == .Manual || latest.status != .Active {
+        return SchedProgress { status: latest.status, next_run_at: latest.next_run_at }
+    }
+    if sched_reached_limit(latest.max_runs, completed) {
+        return SchedProgress { status: .Completed, next_run_at: .None }
+    }
+    let cron = sched_parse_cron(latest.cron_expr)?
+    let next = match sched_next_run_utc(cron, finished_at, latest.tz_offset_min) {
+        .Some(t) => t,
+        .None => return SchedProgress { status: .Completed, next_run_at: .None },
+    }
+    let same_cadence = latest.cron_expr == claimed_cron && latest.tz_offset_min == claimed_tz_offset
+    let floor_opt = if same_cadence { claim_floor } else { latest.next_run_at }
+    let final_next = match floor_opt {
+        .Some(f) => if f > next { f } else { next },
+        .None => next,
+    }
+    SchedProgress { status: .Active, next_run_at: .Some(final_next) }
+}
+
+/// Operations subject to ADR-0013 online remote verification (`schedules.guard`).
+@derive(Copy, std.Eq)
+pub enum SchedGuardOp {
+    ArchiveProject
+    DeleteProject
+    DeleteAccount
+    PauseSchedule
+    DeleteSchedule
+}
+
+/// Live state of a remote SSH machine observed by the host guard evaluator.
+pub struct SchedRemoteMachine {
+    pub machine_id: str
+    pub online: bool
+    pub conn_gen: u64
+    pub has_bind_cap: bool
+    pub has_guard_cap: bool
+    pub held_by_other: bool
+    pub in_flight_schedule_ids: Vec<str>
+    pub in_flight_profile_ids: Vec<str>
+}
+
+/// Expected connection generation snapshot captured at guard start.
+pub struct SchedConnExpectation {
+    pub machine_id: str
+    pub expected_conn_gen: u64
+}
+
+/// Fail-closed verdict of `sched_evaluate_guard`. `queued_for_later` is always `false` (ADR-0013).
+pub enum SchedGuardVerdict {
+    Allowed { verified_machines: Vec<str>, local_only: bool }
+    Refused { code: str, machine_id: str, reason: str, queued_for_later: bool }
+}
+
+priv fn sched_vec_has(items: [str], needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+/// ADR-0013 Fail-Closed Remote Schedule Guard:
+/// Rejects project archive/delete, account delete, or schedule pause/delete whenever ANY affected
+/// remote machine is offline, connection-generation drifted, missing `schedules.bind`/`schedules.guard`
+/// capability, concurrently guarded, or has in-flight work on delete. NEVER queues deferred changes.
+/// Unrelated local-only work (`machine_id == primary_machine_id`) succeeds without SSH.
+pub fn sched_evaluate_guard(
+    op: SchedGuardOp,
+    primary_machine_id: str,
+    affected_plans: [SchedPlan],
+    target_profile_machine: Option<str>,
+    target_profile_id: Option<str>,
+    remotes: [SchedRemoteMachine],
+    expected_gens: [SchedConnExpectation],
+) -> SchedGuardVerdict {
+    let target_machines: Vec<str> = []
+    for i in 0..affected_plans.len() {
+        let mid = affected_plans[i].machine_id
+        if mid != primary_machine_id && !sched_vec_has(target_machines.slice(0, target_machines.len()), mid) {
+            target_machines.push(mid.clone())
+        }
+    }
+    if target_profile_machine is .Some(pmid) {
+        if pmid != primary_machine_id && !sched_vec_has(target_machines.slice(0, target_machines.len()), pmid) {
+            target_machines.push(pmid.clone())
+        }
+    }
+
+    if target_machines.len() == 0 {
+        return .Allowed { verified_machines: [], local_only: true }
+    }
+
+    let is_destructive = op == .DeleteProject || op == .DeleteAccount || op == .DeleteSchedule
+    let busy_code = match op {
+        .DeleteProject => "project_in_use",
+        .DeleteAccount => "profile_in_use",
+        _ => "busy",
+    }
+
+    let verified: Vec<str> = []
+    for ti in 0..target_machines.len() {
+        let mid = target_machines[ti]
+        let found_idx: Option<u64> = .None
+        for ri in 0..remotes.len() {
+            if remotes[ri].machine_id == mid {
+                found_idx = .Some(ri)
+                break
+            }
+        }
+        let remote = match found_idx {
+            .Some(idx) => remotes[idx],
+            .None => return .Refused {
+                code: "machine_offline",
+                machine_id: mid.clone(),
+                reason: "target SSH machine is offline; reconnect to verify scheduled work",
+                queued_for_later: false,
+            },
+        }
+        if !remote.online {
+            return .Refused {
+                code: "machine_offline",
+                machine_id: mid.clone(),
+                reason: "target SSH machine is offline; reconnect to verify scheduled work",
+                queued_for_later: false,
+            }
+        }
+        // Fail closed (ADR-0013 / Postmortem 140): every affected remote machine MUST have
+        // an explicit, non-zero connection generation snapshot matching its live `conn_gen`.
+        let matched_gen: Option<u64> = for ei in 0..expected_gens.len() {
+            if expected_gens[ei].machine_id == mid {
+                break .Some(expected_gens[ei].expected_conn_gen)
+            }
+        } else {
+            .None
+        }
+        let gen_ok = match matched_gen {
+            .Some(exp_gen) => exp_gen > 0 && exp_gen == remote.conn_gen,
+            .None => false,
+        }
+        if !gen_ok {
+            return .Refused {
+                code: "machine_offline",
+                machine_id: mid.clone(),
+                reason: "SSH connection generation missing or changed during schedule verification",
+                queued_for_later: false,
+            }
+        }
+        if !remote.has_bind_cap || !remote.has_guard_cap {
+            return .Refused {
+                code: "remote_upgrade_required",
+                machine_id: mid.clone(),
+                reason: "remote daemon lacks schedules.bind/schedules.guard verification capability",
+                queued_for_later: false,
+            }
+        }
+        if remote.held_by_other {
+            return .Refused {
+                code: "version_conflict",
+                machine_id: mid.clone(),
+                reason: "another protected schedule change is already pending on this machine",
+                queued_for_later: false,
+            }
+        }
+        if is_destructive {
+            for pi in 0..affected_plans.len() {
+                let p = affected_plans[pi]
+                if p.machine_id == mid &&
+                    (p.in_flight || sched_vec_has(remote.in_flight_schedule_ids.slice(0, remote.in_flight_schedule_ids.len()), p.id))
+                {
+                    return .Refused {
+                        code: busy_code,
+                        machine_id: mid.clone(),
+                        reason: "a remote schedule is currently running; wait for completion before deleting",
+                        queued_for_later: false,
+                    }
+                }
+            }
+            if target_profile_id is .Some(prof_id) {
+                if sched_vec_has(remote.in_flight_profile_ids.slice(0, remote.in_flight_profile_ids.len()), prof_id) {
+                    return .Refused {
+                        code: "profile_in_use",
+                        machine_id: mid.clone(),
+                        reason: "account profile is bound to an in-flight remote schedule run",
+                        queued_for_later: false,
+                    }
+                }
+            }
+        }
+        verified.push(mid.clone())
+    }
+
+    .Allowed { verified_machines: verified, local_only: false }
+}
+
+/// Daemon-side schedule definition persisted on the remote machine and mutated by `schedules.guard`.
+pub struct SchedDaemonRecord {
+    pub schedule_id: str
+    pub owner_scope: str
+    pub profile_id: Option<str>
+    pub cron_expr: str
+    pub tz_offset_min: i32
+    pub status: SchedStatus
+    pub next_run_at: Option<i64>
+    pub run_count: i64
+    pub max_runs: Option<i64>
+    pub aborted_claim: bool
+}
+
+/// Daemon-side pending/running schedule receipt checked by `schedules.guard` (ADR-0013:
+/// launch-time `profile_id` binding governs `DeleteAccount` even if the schedule later switched accounts).
+pub struct SchedDaemonRun {
+    pub run_id: str
+    pub schedule_id: str
+    pub owner_scope: str
+    pub profile_id: Option<str>
+    pub running: bool
+    pub valid_receipt: bool
+}
+
+/// Input parameters for daemon-side `schedules.guard` phase 1 (`prepare`).
+pub struct SchedGuardPrepareReq {
+    pub scope: str
+    pub client_id: u64
+    pub token: str
+    pub is_delete: bool
+    pub ids: Vec<str>
+    pub profile_id: Option<str>
+}
+
+/// Daemon-side reservation for two-phase `schedules.guard` (`prepare` -> `apply` -> `release`).
+priv struct SchedHeldReservation {
+    scope: str
+    client_id: u64
+    token: str
+    is_delete: bool
+    ids: Vec<str>
+    applied: bool
+}
+
+/// Daemon-side two-phase `schedules.guard` & schedule store (matches `apps/remote/src/daemon/schedule-store.ts`).
+/// Owns live schedule definitions + pending run receipts so `apply` executes real pause/delete
+/// mutations and persists them across offline, reconnect, and daemon restart (ADR-0013).
+pub struct SchedRemoteGuardState {
+    pub schedules: Vec<SchedDaemonRecord>
+    pub pending_runs: Vec<SchedDaemonRun>
+    priv held: Vec<SchedHeldReservation>
+}
+
+pub fn SchedRemoteGuardState.new() -> SchedRemoteGuardState {
+    SchedRemoteGuardState { schedules: [], pending_runs: [], held: [] }
+}
+
+pub fn SchedRemoteGuardState.upsert_schedule(mut st: SchedRemoteGuardState, rec: SchedDaemonRecord) {
+    let sid = rec.schedule_id.clone()
+    let updated = for i in 0..st.schedules.len() {
+        if st.schedules[i].schedule_id == sid {
+            st.schedules[i] = rec.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        st.schedules.push(rec.clone())
+    }
+}
+
+pub fn SchedRemoteGuardState.add_run(mut st: SchedRemoteGuardState, run: SchedDaemonRun) {
+    let rid = run.run_id.clone()
+    let updated = for i in 0..st.pending_runs.len() {
+        if st.pending_runs[i].run_id == rid {
+            st.pending_runs[i] = run.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        st.pending_runs.push(run.clone())
+    }
+}
+
+pub fn SchedRemoteGuardState.get_schedule(st: SchedRemoteGuardState, schedule_id: str) -> Option<SchedDaemonRecord> {
+    for i in 0..st.schedules.len() {
+        if st.schedules[i].schedule_id == schedule_id {
+            return .Some(st.schedules[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn SchedRemoteGuardState.is_guarded(st: SchedRemoteGuardState, schedule_id: str) -> bool {
+    for i in 0..st.held.len() {
+        if sched_vec_has(st.held[i].ids.slice(0, st.held[i].ids.len()), schedule_id) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sched_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(av) => match b {
+            .Some(bv) => av == bv,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn sched_status_to_i64(s: SchedStatus) -> i64 {
+    match s {
+        .Active => 0,
+        .Paused => 1,
+        .Completed => 2,
+    }
+}
+
+priv fn sched_status_from_i64(v: i64) -> SchedStatus {
+    if v == 1 {
+        .Paused
+    } else if v == 2 {
+        .Completed
+    } else {
+        .Active
+    }
+}
+
+/// Phase 1 (`prepare`): expands guarded IDs by daemon `profile_id` bindings, verifies per-item
+/// ownership (`"unknown"` on mismatch), and refuses `"busy"` on delete whenever any matched
+/// schedule or launch-time `profile_id`-bound run is in flight (ADR-0013).
+/// Returns `"ready"`, `"busy"`, or `"unknown"`.
+pub fn SchedRemoteGuardState.prepare(
+    mut st: SchedRemoteGuardState,
+    req: SchedGuardPrepareReq,
+    in_flight_ids: [str],
+) -> str {
+    for i in 0..st.held.len() {
+        if st.held[i].scope == req.scope {
+            return "busy"
+        }
+    }
+    let guard_ids = req.ids.clone()
+    if req.profile_id is .Some(_) {
+        for bi in 0..st.schedules.len() {
+            let b = st.schedules[bi]
+            if sched_opt_str_eq(b.profile_id, req.profile_id) &&
+                !sched_vec_has(guard_ids.slice(0, guard_ids.len()), b.schedule_id)
+            {
+                guard_ids.push(b.schedule_id.clone())
+            }
+        }
+    }
+    for k in 0..guard_ids.len() {
+        let id = guard_ids[k]
+        for bi in 0..st.schedules.len() {
+            if st.schedules[bi].schedule_id == id && st.schedules[bi].owner_scope != req.scope {
+                return "unknown"
+            }
+        }
+        if st.is_guarded(id) {
+            return "busy"
+        }
+        if req.is_delete && sched_vec_has(in_flight_ids, id) {
+            return "busy"
+        }
+    }
+    for ri in 0..st.pending_runs.len() {
+        let run = st.pending_runs[ri]
+        let linked = sched_vec_has(guard_ids.slice(0, guard_ids.len()), run.schedule_id)
+        let prof_match = sched_opt_str_eq(req.profile_id, run.profile_id)
+        if !linked && !prof_match {
+            continue
+        }
+        if !run.valid_receipt || run.owner_scope != req.scope {
+            return "unknown"
+        }
+        if req.is_delete && run.running {
+            return "busy"
+        }
+    }
+    st.held.push(SchedHeldReservation {
+        scope: req.scope.clone(),
+        client_id: req.client_id,
+        token: req.token.clone(),
+        is_delete: req.is_delete,
+        ids: guard_ids,
+        applied: false,
+    })
+    "ready"
+}
+
+/// Phase 2 (`apply`): verifies matching `(scope, client_id, token)` and ACTUALLY executes the
+/// requested pause or delete mutation on `st.schedules` (idempotent on duplicate apply).
+/// Pause sets `status = .Paused`, `next_run_at = .None`, `aborted_claim = true`.
+/// Delete removes the schedule definition while keeping unacknowledged `pending_runs` receipts.
+pub fn SchedRemoteGuardState.apply(
+    mut st: SchedRemoteGuardState,
+    scope: str,
+    client_id: u64,
+    token: str,
+) -> str {
+    let hit_idx: Option<u64> = .None
+    for i in 0..st.held.len() {
+        if st.held[i].scope == scope {
+            if st.held[i].client_id != client_id || st.held[i].token != token {
+                return "unknown"
+            }
+            hit_idx = .Some(i)
+            break
+        }
+    }
+    let idx = match hit_idx {
+        .Some(v) => v,
+        .None => return "unknown",
+    }
+    if st.held[idx].applied {
+        return "applied"
+    }
+    let is_delete = st.held[idx].is_delete
+    let ids = st.held[idx].ids.clone()
+    if is_delete {
+        let kept: Vec<SchedDaemonRecord> = []
+        for si in 0..st.schedules.len() {
+            if !sched_vec_has(ids.slice(0, ids.len()), st.schedules[si].schedule_id) {
+                kept.push(st.schedules[si].clone())
+            }
+        }
+        st.schedules = kept
+    } else {
+        for si in 0..st.schedules.len() {
+            if sched_vec_has(ids.slice(0, ids.len()), st.schedules[si].schedule_id) {
+                st.schedules[si].status = .Paused
+                st.schedules[si].next_run_at = .None
+                st.schedules[si].aborted_claim = true
+            }
+        }
+    }
+    st.held[idx].applied = true
+    "applied"
+}
+
+/// Initialize daemon-side durable schedule tables for restart/reconnect persistence tests.
+pub fn sched_daemon_init_db(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS remote_schedule (
+           schedule_id TEXT PRIMARY KEY,
+           owner_scope TEXT NOT NULL,
+           profile_id TEXT,
+           cron_expr TEXT NOT NULL,
+           tz_offset_min INTEGER NOT NULL,
+           status INTEGER NOT NULL,
+           next_run_at INTEGER,
+           run_count INTEGER NOT NULL,
+           max_runs INTEGER
+         );
+         CREATE TABLE IF NOT EXISTS remote_schedule_run (
+           run_id TEXT PRIMARY KEY,
+           schedule_id TEXT NOT NULL,
+           owner_scope TEXT NOT NULL,
+           profile_id TEXT,
+           running INTEGER NOT NULL,
+           valid_receipt INTEGER NOT NULL
+         );",
+    )?
+}
+
+/// Persist daemon schedules + pending receipts atomically in one SQLite transaction.
+pub fn sched_daemon_persist(
+    db: SqliteDb,
+    st: SchedRemoteGuardState,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        db.exec("DELETE FROM remote_schedule; DELETE FROM remote_schedule_run;")?
+        let ins_s = db.prepare(
+            "INSERT INTO remote_schedule (schedule_id, owner_scope, profile_id, cron_expr, tz_offset_min, status, next_run_at, run_count, max_runs) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+        )?
+        let s_err: Option<ServerError> = try {
+            for i in 0..st.schedules.len() {
+                let rec = st.schedules[i]
+                ins_s.reset()?
+                ins_s.bind_text(1, rec.schedule_id)?
+                ins_s.bind_text(2, rec.owner_scope)?
+                match rec.profile_id {
+                    .Some(pid) => ins_s.bind_text(3, pid)?,
+                    .None => ins_s.bind_null(3)?,
+                }
+                ins_s.bind_text(4, rec.cron_expr)?
+                ins_s.bind_i64(5, rec.tz_offset_min.to_i64())?
+                ins_s.bind_i64(6, sched_status_to_i64(rec.status))?
+                match rec.next_run_at {
+                    .Some(t) => ins_s.bind_i64(7, t)?,
+                    .None => ins_s.bind_null(7)?,
+                }
+                ins_s.bind_i64(8, rec.run_count)?
+                match rec.max_runs {
+                    .Some(m) => ins_s.bind_i64(9, m)?,
+                    .None => ins_s.bind_null(9)?,
+                }
+                let _ = ins_s.step()?
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        ins_s.finalize()?
+        if s_err is .Some(err) {
+            fail err
+        }
+
+        let ins_r = db.prepare(
+            "INSERT INTO remote_schedule_run (run_id, schedule_id, owner_scope, profile_id, running, valid_receipt) VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+        )?
+        let r_err: Option<ServerError> = try {
+            for i in 0..st.pending_runs.len() {
+                let run = st.pending_runs[i]
+                ins_r.reset()?
+                ins_r.bind_text(1, run.run_id)?
+                ins_r.bind_text(2, run.schedule_id)?
+                ins_r.bind_text(3, run.owner_scope)?
+                match run.profile_id {
+                    .Some(pid) => ins_r.bind_text(4, pid)?,
+                    .None => ins_r.bind_null(4)?,
+                }
+                ins_r.bind_i64(5, if run.running { 1 } else { 0 })?
+                ins_r.bind_i64(6, if run.valid_receipt { 1 } else { 0 })?
+                let _ = ins_r.step()?
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        ins_r.finalize()?
+        if r_err is .Some(err) {
+            fail err
+        }
+    }?
+}
+
+/// Phase 2 (`apply`) + atomic durable persistence to SQLite (matches `ScheduleStore.#applyChange`).
+pub fn sched_daemon_apply_and_persist(
+    db: SqliteDb,
+    mut st: SchedRemoteGuardState,
+    scope: str,
+    client_id: u64,
+    token: str,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let res = st.apply(scope, client_id, token)
+    if res == "applied" {
+        sched_daemon_persist(db, st)?
+    }
+    res
+}
+
+/// Daemon restart recovery (`ScheduleStore.init`): reloads persisted schedules & receipts,
+/// converts any stale `running = true` receipts to failed (`running = false`), and fast-forwards
+/// stale active schedules via `sched_on_startup` without replaying missed runs.
+pub fn sched_daemon_load(
+    db: SqliteDb,
+    now_ms: i64,
+) -> SchedRemoteGuardState needs { SqliteFfi } fails { ServerError } {
+    let st = SchedRemoteGuardState.new()
+    let sel_s = db.prepare(
+        "SELECT schedule_id, owner_scope, profile_id, cron_expr, tz_offset_min, status, next_run_at, run_count, max_runs FROM remote_schedule ORDER BY schedule_id ASC;",
+    )?
+    let s_err: Option<ServerError> = try {
+        while true {
+            match sel_s.step()? {
+                .Row => {
+                    let rec = SchedDaemonRecord {
+                        schedule_id: sel_s.column_text(0)?,
+                        owner_scope: sel_s.column_text(1)?,
+                        profile_id: sel_s.column_text_opt(2)?,
+                        cron_expr: sel_s.column_text(3)?,
+                        tz_offset_min: sel_s.column_i64(4).to_i32(),
+                        status: sched_status_from_i64(sel_s.column_i64(5)),
+                        next_run_at: sel_s.column_i64_opt(6)?,
+                        run_count: sel_s.column_i64(7),
+                        max_runs: sel_s.column_i64_opt(8)?,
+                        aborted_claim: false,
+                    }
+                    let plan = SchedPlan {
+                        id: rec.schedule_id.clone(),
+                        machine_id: "remote",
+                        project_id: "",
+                        profile_id: rec.profile_id.clone(),
+                        cron_expr: rec.cron_expr.clone(),
+                        tz_offset_min: rec.tz_offset_min,
+                        status: rec.status,
+                        next_run_at: rec.next_run_at,
+                        run_count: rec.run_count,
+                        max_runs: rec.max_runs,
+                        in_flight: false,
+                        guarded: false,
+                    }
+                    if sched_on_startup(plan, now_ms)? is .Some(prog) {
+                        rec.status = prog.status
+                        rec.next_run_at = prog.next_run_at
+                    }
+                    st.schedules.push(rec)
+                },
+                .Done => break,
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    sel_s.finalize()?
+    if s_err is .Some(err) {
+        fail err
+    }
+
+    let sel_r = db.prepare(
+        "SELECT run_id, schedule_id, owner_scope, profile_id, running, valid_receipt FROM remote_schedule_run ORDER BY run_id ASC;",
+    )?
+    let r_err: Option<ServerError> = try {
+        while true {
+            match sel_r.step()? {
+                .Row => {
+                    // Restart marks any previously running receipt as failed (`running = false`).
+                    st.pending_runs.push(SchedDaemonRun {
+                        run_id: sel_r.column_text(0)?,
+                        schedule_id: sel_r.column_text(1)?,
+                        owner_scope: sel_r.column_text(2)?,
+                        profile_id: sel_r.column_text_opt(3)?,
+                        running: false,
+                        valid_receipt: sel_r.column_i64(5) != 0,
+                    })
+                },
+                .Done => break,
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    sel_r.finalize()?
+    if r_err is .Some(err) {
+        fail err
+    }
+    st
+}
+
+/// Phase 3 (`release`): releases reservation for matching `(scope, client_id, token)`.
+pub fn SchedRemoteGuardState.release(
+    mut st: SchedRemoteGuardState,
+    scope: str,
+    client_id: u64,
+    token: str,
+) -> str {
+    let idx: Option<u64> = .None
+    for i in 0..st.held.len() {
+        if st.held[i].scope == scope {
+            if st.held[i].client_id != client_id || st.held[i].token != token {
+                return "unknown"
+            }
+            idx = .Some(i)
+            break
+        }
+    }
+    match idx {
+        .Some(pos) => {
+            let last = st.held.len() - 1
+            if pos != last {
+                st.held[pos] = st.held[last].clone()
+            }
+            st.held.truncate(last)
+            "released"
+        },
+        .None => "unknown",
+    }
+}
+
+/// Connection-drop cleanup: releases all reservations held by a disconnected `client_id`.
+pub fn SchedRemoteGuardState.release_for_client(mut st: SchedRemoteGuardState, client_id: u64) -> u64 {
+    let kept: Vec<SchedHeldReservation> = []
+    let removed: u64 = 0
+    for i in 0..st.held.len() {
+        if st.held[i].client_id == client_id {
+            removed += 1
+        } else {
+            kept.push(st.held[i].clone())
+        }
+    }
+    st.held = kept
+    removed
+}
+
+/// Summary produced by `yuki-server tasks-probe` proving all N4 (T04 + T12) invariants.
+@derive(Copy)
+pub struct TaskSchedulesProbeReport {
+    pub fanin_edges: u32
+    pub fanin_unique: u32
+    pub fanin_elapsed_us: u64
+    pub prelaunch_deferred_inputs: u64
+    pub pm131_lock_rejected: bool
+    pub pm131_ghost_protected: bool
+    pub pm131_keep_ignored_enforced: bool
+    pub pm132_stop_all_suppressed: bool
+    pub pm132_tx_rollback_zero: bool
+    pub pm132_tx_commit_cursor: i64
+    pub pm132_startup_cursor_max: i64
+    pub pm132_unbound_rejected: bool
+    pub pm132_panel_stale_rejected: bool
+    pub pm132_devino_preserved: bool
+    pub adr13_offline_refused: bool
+    pub adr13_busy_refused: bool
+    pub adr13_local_allowed: bool
+    pub adr13_two_phase_ok: bool
+}
+
+priv fn task_make_probe_swarm(swarm_id: str, task_id: str, task_cwd: str) -> SwarmState {
+    SwarmState {
+        id: swarm_id.clone(),
+        task_id: task_id.clone(),
+        title: "N4 Probe Swarm",
+        project_cwd: "/proj/main",
+        task_cwd: task_cwd.clone(),
+        paused: false,
+        retired: false,
+        done_seq: .None,
+        next_seq: 1,
+        stop_epoch: 0,
+        members: [
+            SwarmMember {
+                name: "coordinator",
+                role: .Coordinator,
+                conversation_id: "conv-coord",
+                agent_id: "ag-coord",
+                cwd: task_cwd.clone(),
+                workdir: .None,
+                killed: false,
+                done: false,
+                last_read_seq: 0,
+                woke_at: 0,
+                nudged_at: 0,
+                has_intro: false,
+                intro_through: 0,
+            },
+            SwarmMember {
+                name: "worker-a",
+                role: .Worker,
+                conversation_id: "conv-wa",
+                agent_id: "ag-wa",
+                cwd: task_cwd.clone(),
+                workdir: .Some("/work/sw_a/worker-a"),
+                killed: false,
+                done: false,
+                last_read_seq: 0,
+                woke_at: 0,
+                nudged_at: 0,
+                has_intro: true,
+                intro_through: 1,
+            },
+        ],
+        posts: [],
+    }
+}
+
+/// End-to-end native probe for N4 (T04 Tasks & Swarms + T12 Schedules) running inside an
+/// isolated temp directory against real SQLite and real filesystem `dev:ino` metadata.
+pub fn task_run_n4_probe(
+    work_dir: str,
+) -> TaskSchedulesProbeReport needs { SqliteFfi, std.sys.Clock, std.sys.Fs } fails { ServerError } {
+    // 1. High-fan-in 3,000-dep task_graph_gate timing + graph algorithms
+    let fanin_total: u64 = 3000
+    let fanin_in: Vec<u32> = []
+    for k in 0..2500 {
+        fanin_in.push(k.to_u32())
+        fanin_in.push(TASK_STATUS_IN_REVIEW)
+        fanin_in.push(0)
+        fanin_in.push(0)
+    }
+    for k in 0..500 {
+        fanin_in.push((k * 5).to_u32())
+        fanin_in.push(TASK_STATUS_IN_REVIEW)
+        fanin_in.push(if k == 10 { 1 } else { 0 })
+        fanin_in.push(1)
+    }
+    let fanin_out: Vec<u32> = []
+    for _ in 0..(fanin_total * 3) { fanin_out.push(0) }
+    let fanin_meta: Vec<u32> = [0, 0]
+
+    let t0 = std.sys.Clock.now()
+    let uniq = task_graph_gate(
+        fanin_in.slice(0, fanin_in.len()),
+        mut fanin_out.slice_mut(0, fanin_out.len()),
+        mut fanin_meta.slice_mut(0, 2),
+    )
+    let elapsed_us = (std.sys.Clock.now() - t0) / 1000
+    if uniq != 2500 || fanin_meta[0] != 2500 || fanin_meta[1] != TASK_GATE_WAITING {
+        fail ServerError.Assertion { detail: "3000-dep gate mismatch: uniq=$uniq gate=${fanin_meta[1]}" }
+    }
+    if fanin_out[50 * 3 + 1] != 1 || fanin_out[50 * 3 + 2] != TASK_EDGE_WAITING || fanin_out[3 + 2] != TASK_EDGE_RESOLVED {
+        fail ServerError.Assertion { detail: "V-51 require_done OR-merge failed in 3000-dep gate" }
+    }
+
+    let parents: Vec<u32> = [TASK_NO_PARENT, 0, TASK_NO_PARENT, 2]
+    let rwc: Vec<u32> = [1, 1, 0, 0]
+    let edges: Vec<u32> = [0, 3]
+    let cyc: Vec<u32> = [0, 0, 0, 0, 0]
+    let cyc_len: Vec<u32> = [0]
+    if task_graph_check_parent(
+        parents.slice(0, 4),
+        rwc.slice(0, 4),
+        edges.slice(0, 2),
+        2,
+        1,
+        mut cyc.slice_mut(0, 5),
+        mut cyc_len.slice_mut(0, 1),
+    ) != TASK_MUT_CYCLE {
+        fail ServerError.Assertion { detail: "V-58 check_parent crossing was not rejected" }
+    }
+    let e_parents: Vec<u32> = [TASK_NO_PARENT, TASK_NO_PARENT, TASK_NO_PARENT]
+    let e_rwc: Vec<u32> = [0, 0, 0]
+    let e_edges: Vec<u32> = [0, 1, 1, 2]
+    if task_graph_check_edge(
+        e_parents.slice(0, 3),
+        e_rwc.slice(0, 3),
+        e_edges.slice(0, 4),
+        2,
+        0,
+        mut cyc.slice_mut(0, 4),
+        mut cyc_len.slice_mut(0, 1),
+    ) != TASK_MUT_CYCLE || cyc_len[0] != 4 {
+        fail ServerError.Assertion { detail: "check_edge cycle detection failed" }
+    }
+    let p_parents: Vec<u32> = [TASK_NO_PARENT, 0, 1]
+    let p_statuses: Vec<u32> = [TASK_STATUS_TODO, TASK_STATUS_TODO, TASK_STATUS_DONE]
+    let p_moves: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if task_graph_propagate(
+        p_parents.slice(0, 3),
+        p_statuses.slice(0, 3),
+        e_rwc.slice(0, 3),
+        mut p_moves.slice_mut(0, 9),
+    ) != 2 || p_moves[1] != TASK_STATUS_DONE || p_moves[4] != TASK_STATUS_DONE {
+        fail ServerError.Assertion { detail: "bottom-up propagation failed" }
+    }
+    let settle = task_settlement_decision(TaskSettlementInput {
+        remote: false,
+        opened: true,
+        closing: false,
+        stopped: TASK_STOP_INTERRUPT,
+        ended_status: TASK_RUN_COMPLETED,
+        has_ended_error: false,
+        has_review_verify_error: false,
+        reported: false,
+        asked: false,
+        input_started: true,
+        resumed_gone: false,
+        role: TASK_ROLE_EXECUTOR,
+        is_executor_lane: true,
+        run_status: TASK_RUN_RUNNING,
+    })
+    let settle_ok = match settle {
+        .Finish { status, clear_inputs, clear_inputs_as_interrupt, .. } =>
+            status == TASK_RUN_COMPLETED && clear_inputs && clear_inputs_as_interrupt,
+        _ => false,
+    }
+    if !settle_ok {
+        fail ServerError.Assertion { detail: "task_settlement_decision mismatch" }
+    }
+
+    // 2. Pre-launch dependency race (#verifyPreLaunch + #defer preserving inputs)
+    let new_dep_gate = task_edge_state(TASK_STATUS_IN_REVIEW, true)
+    let pre = task_verify_pre_launch(
+        "run-1",
+        "task-9",
+        .Some(TaskRunSnapshot {
+            run_id: "run-1",
+            task_id: "task-9",
+            status: TASK_RUN_STARTING,
+            role: TASK_ROLE_EXECUTOR,
+            is_delivery_run: false,
+            is_interrupted_continuation: false,
+        }),
+        TaskPreLaunchCheck {
+            derives_status: false,
+            waits_for_deps: true,
+            dep_gate: if new_dep_gate == TASK_EDGE_WAITING { TASK_GATE_WAITING } else { TASK_GATE_RESOLVED },
+            lane_busy: false,
+            review_guarded: false,
+            cleanup_taking: false,
+            machine_known: true,
+            is_remote: false,
+            standing: TASK_STANDING_ONLINE,
+        },
+    )
+    if task_queued_decision(TaskQueuedInput {
+        is_executor: true,
+        derives_status: false,
+        waits_for_deps: false,
+        dep_gate: TASK_GATE_RESOLVED,
+        lane_busy: false,
+        review_guarded: false,
+        cleanup_taking: false,
+        machine_known: true,
+        is_remote: true,
+        standing: TASK_STANDING_DOWN,
+    }) != TASK_QUEUE_WAIT_OFFLINE {
+        fail ServerError.Assertion { detail: "remote down standing did not wait as machine_offline" }
+    }
+    let deferred = task_apply_defer(pre, ["user follow-up A", "leader note B"], false)
+    if !deferred.finish_as_interrupted ||
+        !deferred.create_queued_replacement ||
+        deferred.queue_reason != TASK_QUEUE_WAIT_DEPS ||
+        deferred.preserved_inputs.len() != 2
+    {
+        fail ServerError.Assertion { detail: "pre-launch defer did not requeue and preserve inputs" }
+    }
+
+    // 3. Postmortem 131: Non-reentrant lock + live LayerFS ghost recheck + keepIgnoredFiles
+    let lock = TaskCleanupLock.new()
+    let tok1 = match lock.try_acquire("task-131") {
+        .Some(t) => t,
+        .None => fail ServerError.Assertion { detail: "first cleanup lock acquire failed" },
+    }
+    let second_rejected = lock.try_acquire("task-131") is .None
+    let wrong_release = lock.release("task-131", tok1 + 999)
+    let still_locked = lock.is_taking("task-131")
+    if !second_rejected || wrong_release || !still_locked {
+        fail ServerError.Assertion { detail: "Postmortem 131 cleanup lock invariant violated" }
+    }
+
+    let ghost_slot = TaskLayerSlot {
+        path: "/layer/slot-7",
+        claimed_path: .None,
+        directory_id: .Some("dir-1"),
+        ghost: true,
+        retained: false,
+    }
+    let init_claims: Vec<TaskClaimedWorktree> = []
+    let live_claims: Vec<TaskClaimedWorktree> = [
+        TaskClaimedWorktree {
+            task_id: "task-new",
+            directory_id: "dir-1",
+            path: "/layer/slot-7",
+            finished: false,
+            running: false,
+        },
+    ]
+    let ghost_verdict = task_recheck_layerfs_ghost(
+        ghost_slot,
+        init_claims.slice(0, 0),
+        live_claims.slice(0, 1),
+        true,
+        lock,
+    )
+    let ghost_protected = match ghost_verdict {
+        .Skip { reason } => reason == "running",
+        _ => false,
+    }
+    if !ghost_protected {
+        fail ServerError.Assertion { detail: "Postmortem 131 live ghost recheck failed to protect newly claimed task" }
+    }
+    if !lock.release("task-131", tok1) || lock.is_taking("task-131") {
+        fail ServerError.Assertion { detail: "legitimate holder failed to release cleanup lock" }
+    }
+
+    let auto_kept = task_workspace_auto_verdict(TaskAutoCleanupInput {
+        is_leftover: false,
+        machine_online: true,
+        facts_state: TASK_FACTS_PRESENT,
+        has_task: true,
+        task_status: TASK_STATUS_DONE,
+        archived: false,
+        has_children: false,
+        running: false,
+        finished_on: true,
+        has_merged: false,
+        merged_days: 0.0,
+        has_idle: false,
+        idle_days: 0.0,
+        keep_ignored: true,
+        ahead_zero: true,
+        clean: true,
+        ignored_at_risk: true,
+        quiet_days: 10.0,
+    })
+    let manual_kept = task_workspace_manual_verdict(TaskManualCleanupInput {
+        is_leftover: false,
+        claimed_now: false,
+        machine_online: true,
+        identity_known: true,
+        running: false,
+        facts_state: TASK_FACTS_PRESENT,
+        clean: true,
+        keep_ignored: true,
+        ignored_at_risk: true,
+        discard_changes: false,
+        discard_ignored: false,
+    })
+    let manual_override = task_workspace_manual_verdict(TaskManualCleanupInput {
+        is_leftover: false,
+        claimed_now: false,
+        machine_online: true,
+        identity_known: true,
+        running: false,
+        facts_state: TASK_FACTS_PRESENT,
+        clean: true,
+        keep_ignored: true,
+        ignored_at_risk: true,
+        discard_changes: false,
+        discard_ignored: true,
+    })
+    let keep_ignored_ok = auto_kept == 13 && manual_kept == 7 && manual_override == 0 &&
+        task_effective_keep_ignored(TaskKeepIgnoredPolicy { setting_keep_ignored: true, discard_ignored_files: false }) &&
+        !task_effective_keep_ignored(TaskKeepIgnoredPolicy { setting_keep_ignored: true, discard_ignored_files: true })
+    if !keep_ignored_ok {
+        fail ServerError.Assertion { detail: "keepIgnoredFiles enforcement mismatch" }
+    }
+
+    // 4. Postmortem 132 + 0084 SQLite: stop-all, same-tx rollback/commit, startup cursor,
+    //    strict worker routing, stale panel guard, and real FS dev:ino rollback guard
+    let db_path = std.path.join(work_dir, "n4-swarm.sqlite")
+    let db = SqliteDb.open(db_path, 5000)?
+    let swarm_err: Option<ServerError> = try {
+        swarm_init_sqlite_schema(db)?
+        db.exec("INSERT INTO conversation (id, task_id, swarm_id) VALUES ('conv-coord', 'task-42', NULL), ('conv-wa', NULL, 'sw_0000000001');")?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if swarm_err is .Some(err) {
+        db.close_quiet()
+        fail err
+    }
+
+    let sw = task_make_probe_swarm("sw_0000000001", "task-42", "/work/task-42")
+    let pre_seq = swarm_append_post(mut sw, "coordinator", "@worker-a pre-stop work", ["worker-a"], "brief")
+    if pre_seq != 1 {
+        db.close_quiet()
+        fail ServerError.Assertion { detail: "expected pre-stop seq=1" }
+    }
+
+    let stop_plan = swarm_stop_all(mut sw)
+    if stop_plan.board_tail != 1 || !sw.paused || stop_plan.active_worker_conv_ids.len() != 1 {
+        db.close_quiet()
+        fail ServerError.Assertion { detail: "stop-all did not record board_tail and paused synchronously" }
+    }
+    let pending_paused = swarm_pending_for(sw, "worker-a")
+    let post_seq = swarm_append_post(mut sw, "you", "@worker-a fresh post-stop ask", ["worker-a"], "")
+    let pending_after = swarm_pending_for(sw, "worker-a")
+    let stop_all_ok = pending_paused.len() == 0 && !sw.paused &&
+        pending_after.len() == 1 && pending_after[0] == post_seq
+    if !stop_all_ok {
+        db.close_quiet()
+        fail ServerError.Assertion { detail: "stop-all pre/post boundary failed" }
+    }
+
+    let rb_ok = try {
+        // Stale stop_epoch is rejected with 0 writes before touching SQLite.
+        let stale_epoch_rejected = !swarm_commit_delivery_tx_guarded(db, mut sw, sw.stop_epoch + 99, "worker-a", "stale epoch", post_seq, 0, false)?
+        let rb = !swarm_commit_delivery_tx(db, mut sw, "worker-a", "wake #2", post_seq, 0, true)?
+        stale_epoch_rejected && rb
+    } catch {
+        err => {
+            db.close_quiet()
+            fail err
+        },
+    }
+    let rb_msgs = try { db.query_i64("SELECT COUNT(*) FROM message;")? } catch { err => { db.close_quiet(); fail err } }
+    let rb_q = try { db.query_i64("SELECT COUNT(*) FROM conversation_input;")? } catch { err => { db.close_quiet(); fail err } }
+    let rb_del = try { db.query_i64("SELECT COUNT(*) FROM swarm_delivery;")? } catch { err => { db.close_quiet(); fail err } }
+    let tx_rb_zero = rb_ok && rb_msgs == 0 && rb_q == 0 && rb_del == 0 && sw.members[1].woke_at == 0
+    if !tx_rb_zero {
+        db.close_quiet()
+        fail ServerError.Assertion { detail: "delivery tx rollback leaked rows or advanced cursor" }
+    }
+
+    let cm_ok = try {
+        swarm_commit_delivery_tx(db, mut sw, "worker-a", "wake #2", post_seq, 0, false)?
+    } catch {
+        err => {
+            db.close_quiet()
+            fail err
+        },
+    }
+    let cm_msgs = try { db.query_i64("SELECT COUNT(*) FROM message;")? } catch { err => { db.close_quiet(); fail err } }
+    let cm_q = try { db.query_i64("SELECT COUNT(*) FROM conversation_input;")? } catch { err => { db.close_quiet(); fail err } }
+    let cm_woke = try { db.query_i64("SELECT woke_at FROM swarm_delivery WHERE swarm_id = 'sw_0000000001' AND conversation_id = 'conv-wa';")? } catch { err => { db.close_quiet(); fail err } }
+    if !cm_ok || cm_msgs != 1 || cm_q != 1 || cm_woke != post_seq || sw.members[1].woke_at != post_seq {
+        db.close_quiet()
+        fail ServerError.Assertion { detail: "same-tx swarm delivery commit mismatch" }
+    }
+
+    let stale_file_sw = task_make_probe_swarm("sw_0000000001", "task-42", "/work/task-42")
+    stale_file_sw.members[1].last_read_seq = 1
+    stale_file_sw.members[1].woke_at = 0
+    let restore_err: Option<ServerError> = try {
+        swarm_restore_deliveries(db, mut stale_file_sw)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    db.close()?
+    if restore_err is .Some(err) {
+        fail err
+    }
+    let startup_max = stale_file_sw.members[1].last_read_seq
+    if startup_max != post_seq || stale_file_sw.members[1].woke_at != post_seq {
+        fail ServerError.Assertion { detail: "startup cursor merge failed: got $startup_max expected $post_seq" }
+    }
+
+    let reg = SwarmRegistry.new()
+    sw.retired = true
+    reg.register(sw)
+    let sw2 = task_make_probe_swarm("sw_0000000002", "task-42", "/work/task-42-v2")
+    sw2.members[1].conversation_id = "conv-wb"
+    reg.register(sw2)
+
+    let unbound_res = swarm_resolve_worker_route(reg, "conv-orphan", true)
+    let retired_res = swarm_resolve_worker_route(reg, "conv-wa", true)
+    let active_res = swarm_resolve_worker_route(reg, "conv-wb", true)
+    let unbound_rejected = unbound_res is .Rejected { .. } &&
+        retired_res is .Rejected { .. } &&
+        match active_res {
+            .Routed { swarm_id, cwd, .. } => swarm_id == "sw_0000000002" && cwd == "/work/sw_a/worker-a",
+            _ => false,
+        }
+    let stale_panel = swarm_verify_panel_op(reg, "sw_0000000001", "task-42", 1, 3)
+    let current_panel = swarm_verify_panel_op(reg, "sw_0000000002", "task-42", 0, 1)
+    let panel_stale_rejected = stale_panel is .Rejected { .. } && current_panel is .Allowed
+    if !unbound_rejected || !panel_stale_rejected {
+        fail ServerError.Assertion { detail: "Postmortem 132 worker route or panel guard failed" }
+    }
+
+    let wc_dir = std.path.join(work_dir, "wc-worker")
+    let moved_dir = std.path.join(work_dir, "wc-worker-moved")
+    let draft_file = std.path.join(wc_dir, "draft.txt")
+    try {
+        std.sys.Fs.create_dir_mode(wc_dir, 448u32)?
+    } catch {
+        err => fail io_err("probe.mkdir_wc", err),
+    }
+    let reserved_id = match swarm_read_dir_identity(wc_dir) {
+        .Some(id) => id,
+        .None => fail ServerError.Assertion { detail: "failed to read initial dev:ino" },
+    }
+    try {
+        std.sys.Fs.rename(wc_dir, moved_dir)?
+        std.sys.Fs.create_dir_mode(wc_dir, 448u32)?
+        let draft_bytes: Vec<u8> = [100u8, 114u8, 97u8, 102u8, 116u8]
+        std.sys.Fs.write(draft_file, draft_bytes)?
+    } catch {
+        err => fail io_err("probe.replace_wc", err),
+    }
+    let rb_mismatch = swarm_safe_rollback_dir(wc_dir, reserved_id)?
+    let draft_still_exists = try {
+        std.sys.Fs.exists(draft_file)?
+    } catch {
+        err => fail io_err("probe.exists_draft", err),
+    }
+    let rb_owned = swarm_safe_rollback_dir(moved_dir, reserved_id)?
+    let moved_gone = try {
+        !std.sys.Fs.exists(moved_dir)?
+    } catch {
+        err => fail io_err("probe.exists_moved", err),
+    }
+    let devino_ok = rb_mismatch == .PreservedIdentityMismatch && draft_still_exists &&
+        rb_owned == .Removed && moved_gone
+    if !devino_ok {
+        fail ServerError.Assertion { detail: "Postmortem 132 dev:ino rollback guard failed" }
+    }
+
+    // 5. ADR-0013 Schedules: cron, overlap/startup, fail-closed guard + two-phase daemon guard
+    let cron = sched_parse_cron("*/15 9-17 * * 1-5")?
+    let min_gap = match sched_min_interval_minutes(cron) {
+        .Some(v) => v,
+        .None => fail ServerError.Assertion { detail: "expected cron min interval" },
+    }
+    if min_gap != 15 || min_gap < SCHED_AGENT_MIN_INTERVAL_MINUTES {
+        fail ServerError.Assertion { detail: "unexpected cron min interval $min_gap" }
+    }
+    let plan = SchedPlan {
+        id: "sch-1",
+        machine_id: "ssh-devbox",
+        project_id: "proj-1",
+        profile_id: .Some("prof-1"),
+        cron_expr: "*/15 * * * *",
+        tz_offset_min: 0,
+        status: .Active,
+        next_run_at: .Some(1_735_689_600_000),
+        run_count: 0,
+        max_runs: .Some(5),
+        in_flight: false,
+        guarded: false,
+    }
+    if !(sched_tick_decision(plan, 1_735_689_600_000, 0, 2) is .Run { .. }) {
+        fail ServerError.Assertion { detail: "due schedule did not fire" }
+    }
+    let claim_next = sched_next_after_claim(plan, 1_735_689_600_000, 1_735_689_600_000)?
+    let startup_prog = sched_on_startup(plan, 1_735_693_200_000)?
+    let after_prog = sched_after_run(plan, "*/15 * * * *", 0, .Schedule, 1, 1_735_689_660_000, claim_next)?
+    if claim_next is .None || startup_prog is .None || after_prog.status != .Active {
+        fail ServerError.Assertion { detail: "schedule progression check failed" }
+    }
+
+    let plans_remote: Vec<SchedPlan> = [plan]
+    let offline_rem: Vec<SchedRemoteMachine> = [
+        SchedRemoteMachine {
+            machine_id: "ssh-devbox",
+            online: false,
+            conn_gen: 3,
+            has_bind_cap: true,
+            has_guard_cap: true,
+            held_by_other: false,
+            in_flight_schedule_ids: [],
+            in_flight_profile_ids: [],
+        },
+    ]
+    let exp_gens: Vec<SchedConnExpectation> = [
+        SchedConnExpectation { machine_id: "ssh-devbox", expected_conn_gen: 3 },
+    ]
+    let v_off = sched_evaluate_guard(
+        .ArchiveProject,
+        "local",
+        plans_remote.slice(0, 1),
+        .None,
+        .None,
+        offline_rem.slice(0, 1),
+        exp_gens.slice(0, 1),
+    )
+    let adr13_offline_refused = match v_off {
+        .Refused { code, queued_for_later, .. } => code == "machine_offline" && !queued_for_later,
+        _ => false,
+    }
+
+    let busy_rem: Vec<SchedRemoteMachine> = [
+        SchedRemoteMachine {
+            machine_id: "ssh-devbox",
+            online: true,
+            conn_gen: 3,
+            has_bind_cap: true,
+            has_guard_cap: true,
+            held_by_other: false,
+            in_flight_schedule_ids: ["sch-1"],
+            in_flight_profile_ids: ["prof-1"],
+        },
+    ]
+    let v_busy = sched_evaluate_guard(
+        .DeleteAccount,
+        "local",
+        plans_remote.slice(0, 0),
+        .Some("ssh-devbox"),
+        .Some("prof-1"),
+        busy_rem.slice(0, 1),
+        exp_gens.slice(0, 1),
+    )
+    let adr13_busy_refused = match v_busy {
+        .Refused { code, queued_for_later, .. } => code == "profile_in_use" && !queued_for_later,
+        _ => false,
+    }
+
+    let local_plan = SchedPlan {
+        id: "sch-local",
+        machine_id: "local",
+        project_id: "proj-local",
+        profile_id: .None,
+        cron_expr: "0 * * * *",
+        tz_offset_min: 0,
+        status: .Active,
+        next_run_at: .Some(1_735_689_600_000),
+        run_count: 0,
+        max_runs: .None,
+        in_flight: false,
+        guarded: false,
+    }
+    let plans_local: Vec<SchedPlan> = [local_plan]
+    let v_local = sched_evaluate_guard(
+        .ArchiveProject,
+        "local",
+        plans_local.slice(0, 1),
+        .None,
+        .None,
+        offline_rem.slice(0, 1),
+        exp_gens.slice(0, 1),
+    )
+    let adr13_local_allowed = match v_local {
+        .Allowed { local_only, .. } => local_only,
+        _ => false,
+    }
+
+    // Also verify missing connection generation snapshot fails closed (ADR-0013 / Postmortem 140).
+    let v_no_gen = sched_evaluate_guard(
+        .DeleteSchedule,
+        "local",
+        plans_remote.slice(0, 1),
+        .None,
+        .None,
+        busy_rem.slice(0, 1),
+        exp_gens.slice(0, 0),
+    )
+    let no_gen_refused = match v_no_gen {
+        .Refused { code, queued_for_later, .. } => code == "machine_offline" && !queued_for_later,
+        _ => false,
+    }
+
+    let daemon_db_path = std.path.join(work_dir, "n4-daemon-sched.sqlite")
+    let daemon_db = SqliteDb.open(daemon_db_path, 5000)?
+    let daemon_init_err: Option<ServerError> = try {
+        sched_daemon_init_db(daemon_db)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if daemon_init_err is .Some(err) {
+        daemon_db.close_quiet()
+        fail err
+    }
+
+    let daemon_guard = SchedRemoteGuardState.new()
+    daemon_guard.upsert_schedule(SchedDaemonRecord {
+        schedule_id: "sch-1",
+        owner_scope: "host-1:ssh-devbox",
+        profile_id: .Some("prof-new"),
+        cron_expr: "*/15 * * * *",
+        tz_offset_min: 0,
+        status: .Active,
+        next_run_at: .Some(1_735_689_600_000),
+        run_count: 0,
+        max_runs: .Some(5),
+        aborted_claim: false,
+    })
+    daemon_guard.add_run(SchedDaemonRun {
+        run_id: "run-old-1",
+        schedule_id: "sch-1",
+        owner_scope: "host-1:ssh-devbox",
+        profile_id: .Some("prof-old"),
+        running: true,
+        valid_receipt: true,
+    })
+    let empty_inflight: Vec<str> = []
+    // Mid-run account switch: deleting launch-time `prof-old` MUST be refused as "busy".
+    let prep_switched = daemon_guard.prepare(
+        SchedGuardPrepareReq {
+            scope: "host-1:ssh-devbox",
+            client_id: 9,
+            token: "tok-0",
+            is_delete: true,
+            ids: [],
+            profile_id: .Some("prof-old"),
+        },
+        empty_inflight.slice(0, 0),
+    )
+    // Pause `sch-1` -> apply_and_persist actually sets status=Paused, next_run_at=None on disk!
+    let prep = daemon_guard.prepare(
+        SchedGuardPrepareReq {
+            scope: "host-1:ssh-devbox",
+            client_id: 10,
+            token: "tok-1",
+            is_delete: false,
+            ids: ["sch-1"],
+            profile_id: .None,
+        },
+        empty_inflight.slice(0, 0),
+    )
+    let is_g = daemon_guard.is_guarded("sch-1")
+    let app = try {
+        sched_daemon_apply_and_persist(daemon_db, mut daemon_guard, "host-1:ssh-devbox", 10, "tok-1")?
+    } catch {
+        err => {
+            daemon_db.close_quiet()
+            fail err
+        },
+    }
+    let rel = daemon_guard.release("host-1:ssh-devbox", 10, "tok-1")
+    let paused_in_mem = match daemon_guard.get_schedule("sch-1") {
+        .Some(rec) => rec.status == .Paused && rec.next_run_at is .None && rec.aborted_claim,
+        .None => false,
+    }
+    // Reload from disk (simulated daemon restart): sch-1 MUST remain Paused with next_run_at=None.
+    let reloaded = try {
+        sched_daemon_load(daemon_db, 1_735_693_200_000)?
+    } catch {
+        err => {
+            daemon_db.close_quiet()
+            fail err
+        },
+    }
+    daemon_db.close()?
+    let paused_after_restart = match reloaded.get_schedule("sch-1") {
+        .Some(rec) => rec.status == .Paused && rec.next_run_at is .None,
+        .None => false,
+    }
+    let prep2 = daemon_guard.prepare(
+        SchedGuardPrepareReq {
+            scope: "host-1:ssh-devbox",
+            client_id: 11,
+            token: "tok-2",
+            is_delete: false,
+            ids: ["sch-1"],
+            profile_id: .None,
+        },
+        empty_inflight.slice(0, 0),
+    )
+    let dropped = daemon_guard.release_for_client(11)
+    let adr13_two_phase_ok = no_gen_refused && prep_switched == "busy" && prep == "ready" && is_g &&
+        app == "applied" && rel == "released" && paused_in_mem && paused_after_restart &&
+        prep2 == "ready" && dropped == 1 && !daemon_guard.is_guarded("sch-1")
+    if !adr13_offline_refused || !adr13_busy_refused || !adr13_local_allowed || !adr13_two_phase_ok {
+        fail ServerError.Assertion { detail: "ADR-0013 guard verification failed" }
+    }
+
+    TaskSchedulesProbeReport {
+        fanin_edges: 3000,
+        fanin_unique: uniq,
+        fanin_elapsed_us: elapsed_us,
+        prelaunch_deferred_inputs: deferred.preserved_inputs.len(),
+        pm131_lock_rejected: second_rejected && !wrong_release && still_locked,
+        pm131_ghost_protected: ghost_protected,
+        pm131_keep_ignored_enforced: keep_ignored_ok,
+        pm132_stop_all_suppressed: stop_all_ok,
+        pm132_tx_rollback_zero: tx_rb_zero,
+        pm132_tx_commit_cursor: cm_woke,
+        pm132_startup_cursor_max: startup_max,
+        pm132_unbound_rejected: unbound_rejected,
+        pm132_panel_stale_rejected: panel_stale_rejected,
+        pm132_devino_preserved: devino_ok,
+        adr13_offline_refused,
+        adr13_busy_refused,
+        adr13_local_allowed,
+        adr13_two_phase_ok,
+    }
+}

@@ -152,6 +152,29 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
         return outcome
     } else if cmd == "acp-run" {
         return acp_run_cli(args)
+    } else if cmd == "tasks-probe" {
+        let tmp = try {
+            std.r#test.TempDir.with_prefix("ys-n4")?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("yuki-server: failed to create temp dir: ${err.kind.message()}")
+                return 1
+            },
+        }
+        let outcome: u8 = try {
+            let r = task_run_n4_probe(tmp.path())?
+            write_line(
+                "ok tasks-probe fanin=${r.fanin_edges}->${r.fanin_unique}(${r.fanin_elapsed_us}us) defer_inputs=${r.prelaunch_deferred_inputs} pm131=${r.pm131_lock_rejected}/${r.pm131_ghost_protected}/${r.pm131_keep_ignored_enforced} pm132=${r.pm132_stop_all_suppressed}/${r.pm132_tx_rollback_zero}/${r.pm132_tx_commit_cursor}/${r.pm132_startup_cursor_max}/${r.pm132_unbound_rejected}/${r.pm132_panel_stale_rejected}/${r.pm132_devino_preserved} adr13=${r.adr13_offline_refused}/${r.adr13_busy_refused}/${r.adr13_local_allowed}/${r.adr13_two_phase_ok}",
+            )
+            0
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("yuki-server: tasks-probe failed: ${err.format()}")
+                1
+            },
+        }
+        tmp.close_quiet()
+        return outcome
     }
     if cmd != "probe" {
         std.sys.Stdio.eprintln("yuki-server: unknown subcommand '$cmd'")
