@@ -81,6 +81,10 @@
 
 ## 主要运行路径
 
+本机启用 Blood Broker 且具备 `session.engineV1` 时，[会话入口](../../apps/host/src/sessions/turns.ts)通过 [BloodSessionClient](../../apps/host/src/sessions/blood-engine.ts) 优先按已持久化的运行时会话与游标接回。仅在会话尚未创建或 Broker 明确报告不存在时启动驱动。运行中的取消须携带轮次标识。终批回滚后，Host 自动请求一次补交，持续失败会结束本次等待并保留待交账目。下次输入前先补账，不能重发工具调用。[Broker](../../native/server/broker_rpc.blood) 在旧轮未结清时拒绝会启动新轮的输入。通过 `node scripts/native.mjs server:test` 验证客户端重启接回、账本恢复和取消归属。
+
+以下流程描述使用 Live 的会话。
+
 [任务调度器](../../apps/host/src/tasks/schedule.ts)通过 `acceptsInput` 单独判断一轮能否接收插话和普通重试。[PR 交付](tasks.md#任务-pr-交付)的独立动作与用户消息分开，两者沿用相同的运行结果和错误处理。
 
 1. 聊天或任务需要一个执行者时，`Sessions` 按智能体的运行时和机器打开会话。本机用装在这台机器上的 CLI；SSH 主机用 `ThinRuntime`，进程在那边。

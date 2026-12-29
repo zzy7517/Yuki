@@ -398,9 +398,8 @@ describe.skipIf(process.platform === "win32")(
           ),
         ).toBe(0);
 
-        // Recover SQLite -> drop trigger -> tell Blood Broker to retry recovery batch!
+        // A serial chat cannot submit another prompt until this one has settled.
         host1.db.exec("DROP TRIGGER fail_cp1_session_update;");
-        host1.sessions.blood.flushCommit(rbRec);
 
         const rbDone = await rbPrompt;
         expect(rbDone.end.status).toBe("completed");
@@ -995,14 +994,15 @@ describe.skipIf(process.platform === "win32")(
         );
         expect(existsSync(join(workDir, "rb-once.txt"))).toBe(true);
 
-        // Raw broker MUST refuse a second prompt while Turn 1 is uncommitted (-32007)!
-        await expect(
-          prog.control({
-            sessionId: started.nativeId,
-            op: "prompt",
-            args: { input: "raw-overwrite-attempt" },
-          }),
-        ).rejects.toMatchObject({ remoteCode: -32_007 });
+        for (const op of ["prompt", "queue", "steer"] as const) {
+          await expect(
+            prog.control({
+              sessionId: started.nativeId,
+              op,
+              args: { input: "raw-overwrite-attempt" },
+            }),
+          ).rejects.toMatchObject({ remoteCode: -32_007 });
+        }
 
         // Recover SQLite and run Turn 2 through BloodSessionClient -> Turn 1 commits FIRST, then Turn 2!
         host.db.exec("DROP TRIGGER fail_cp1_rb_t2;");
@@ -1024,6 +1024,26 @@ describe.skipIf(process.platform === "win32")(
         expect(saved.remoteSeq).toBeGreaterThan(0);
         const msgs = host.sessions.transcript(saved).messages;
         expect(msgs.length).toBeGreaterThanOrEqual(6);
+
+        // A persistent outage releases the caller, but keeps billing frozen until recovery.
+        host.db.exec(`
+          CREATE TEMP TRIGGER no_usage BEFORE INSERT ON usage
+          BEGIN SELECT RAISE(ABORT, 'persistent failure'); END;
+        `);
+        const failed = await host.sessions.blood.prompt(
+          rec,
+          "delayed-turn:25:30:3:failed",
+        );
+        expect(failed.end.status).toBe("failed");
+        expect(host.sessions.blood.isRunning(rec.id)).toBe(false);
+        host.db.exec("DROP TRIGGER no_usage;");
+        const next = await host.sessions.blood.prompt(
+          rec,
+          "delayed-turn:25:2:1:next",
+        );
+        expect(next.end.status).toBe("completed");
+        const afterOutage = expectPresent(host.sessions.get(rec.id));
+        expect(host.sessions.usage(afterOutage).totalTokens).toBe(661);
         await host.sessions.blood.dispose(rec);
       },
       30_000,
@@ -1112,10 +1132,25 @@ describe.skipIf(process.platform === "win32")(
         expect(reattached.attached.running).toBe(true);
 
         // Stale Client 1 cancel MUST be rejected (`stale_owner`), leaving Client 2's turn & approval intact!
+        await expect(host1.sessions.blood.reattach(rec)).rejects.toMatchObject({
+          remoteCode: -32_008,
+        });
         const staleCancel = await host1.sessions.blood.cancel(rec);
         expect(staleCancel.kind).toBe("rejected");
         expect(staleCancel.code).toBe("stale_owner");
         expect(host2.sessions.blood.isRunning(rec.id)).toBe(true);
+        expect(host2.sessions.blood.pendingApprovals(rec.id)).toHaveLength(1);
+
+        await expect(
+          host1.sessions.blood.prompt(rec, "stale input"),
+        ).rejects.toThrow("stale_owner");
+        await expect(
+          host2.sessions.blood.program?.control({
+            sessionId: started.nativeId,
+            op: "abort",
+            args: {},
+          }),
+        ).rejects.toMatchObject({ remoteCode: -32_008 });
         expect(host2.sessions.blood.pendingApprovals(rec.id)).toHaveLength(1);
 
         // Client 2 explicitly rejects the pending approval -> turn finishes cleanly with 0 files written!
@@ -1180,6 +1215,14 @@ describe.skipIf(process.platform === "win32")(
             startStopRec.id,
           ),
         ).toBe(0);
+        const again = await host2.sessions.run(
+          startStopRec,
+          acpAgent,
+          "delayed-turn:50:10:1:next",
+          "chat",
+          { go: () => true },
+        );
+        expect(again.end.status).toBe("completed");
         await host2.sessions.blood.dispose(startStopRec);
       },
       30_000,

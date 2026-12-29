@@ -195,5 +195,6 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 142  | 2026-12-29 | [原生 Blood 记忆引擎入库未脱敏、漏查任务单独归档且全局 Leader 与蜂群授权范围漂移](142-n5-memory-redaction-and-auth-scope.md)           | Wave 2/3 审查     |
 | 143  | 2026-12-29 | [清理工作树在 Git 检查期间被替换或重认领时仍会发起删除，非超时管道读错被当成正常 EOF](143-t05-worktree-predelete-recheck.md)           | Wave 3 T05 审查   |
 | 144  | 2026-12-29 | [草稿首发丢回执无法幂等重试、中继重开误判主机在线、插件卸载重装复活旧代次令牌](144-t10-t11-t13-idempotency-liveness-gen.md)            | 原生服务审查      |
+| 145  | 2026-12-29 | [重启后聊天无法继续，回滚后下一轮可能覆盖旧账](145-broker-restart-and-final-commit.md)                                                 | CP1 复审          |
 | 149  | 2026-12-29 | [中继接管与插件升级后旧凭据仍然有效](149-relay-plugin-generation.md)                                                                   | N5/N6 复审        |
 | 150  | 2026-12-29 | [记忆日志换行后漏脱敏，长文本仅保存了前缀](150-memory-event-text.md)                                                                   | N5 复审           |

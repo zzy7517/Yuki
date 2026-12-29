@@ -140,14 +140,7 @@ export class SessionTurns {
       return null;
     }
     const active = this.#state.records.get(record.id) ?? record;
-    if (!this.#state.blood.isManaged(active.id)) {
-      await this.#state.blood.startSession(active, {
-        ...bloodLaunch,
-        ...(active.nativeId !== null && active.nativeId !== ""
-          ? { resumeNativeId: active.nativeId }
-          : {}),
-      });
-    }
+    await this.#state.blood.ensureSession(active, bloodLaunch);
     return this.#state.records.get(record.id) ?? active;
   }
 

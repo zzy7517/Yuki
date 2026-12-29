@@ -386,15 +386,12 @@ describe.skipIf(process.platform === "win32")(
         );
         const task = requirePresent(madeTask.tasks[0], "created task");
         await until(
-          () => {
-            const count = Number(
-              host1.store.value(
-                "SELECT COUNT(*) FROM usage u JOIN task_run tr ON tr.id = u.task_run_id WHERE tr.task_id = ?",
-                task.id,
-              ) ?? 0,
-            );
-            return count >= 1;
-          },
+          () =>
+            host1.store.value(
+              `SELECT 1 FROM usage u JOIN task_run tr ON tr.id = u.task_run_id
+              JOIN session s ON s.id = tr.session_id WHERE tr.task_id = ? AND s.remote_seq > 0`,
+              task.id,
+            ) === 1,
           "formal task Blood usage committed with task_run_id",
           20_000,
         );
@@ -460,11 +457,20 @@ describe.skipIf(process.platform === "win32")(
           client2.close();
         });
         await followTarget(client2, `conversations.${chat.id}`);
-        const reattachedChat = requirePresent(
+        const beforeRestart = requirePresent(
           host2.product.sessions.get(chatSessionId),
           "reloaded chat session",
         );
-        await host2.product.sessions.blood.reattach(reattachedChat);
+        // Fail the first usage insert after reconnect. The chat must finish without
+        // a second send, and retry only the frozen database batch.
+        let inserts = 0;
+        host2.store.db.function("fail_first_usage", () =>
+          ++inserts === 1 ? 1 : 0,
+        );
+        host2.store.db.exec(`
+          CREATE TEMP TRIGGER fail_usage BEFORE INSERT ON usage
+          WHEN fail_first_usage() BEGIN SELECT RAISE(ABORT,'temporary failure'); END;
+        `);
         const sentAfterRestart = await client2.call<
           ConversationResults["send"]
         >("conversations", "send", {
@@ -494,6 +500,10 @@ describe.skipIf(process.platform === "win32")(
           ) ?? -1,
         );
         expect(remoteSeqAfterRestart).toBeGreaterThan(chatRemoteSeq);
+        expect(inserts).toBe(2);
+        expect(host2.product.sessions.get(chatSessionId)?.nativeId).toBe(
+          beforeRestart.nativeId,
+        );
       },
       60_000,
     );

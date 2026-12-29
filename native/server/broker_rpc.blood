@@ -2249,6 +2249,22 @@ priv fn broker_handle_session_attach(
         },
     }
 
+    // Reject stale or misbound sessions before transferring ownership or replaying rows.
+    let owner_gen = match session.engine {
+        .Some(eng) => eng.identity.conn_gen,
+        .None => 0u64,
+    }
+    if client.conn_gen < owner_gen
+        || (acp_json_opt_str(params, "hostId") ?? session.host_id) != session.host_id
+        || (acp_json_opt_str(params, "runtimeId") ?? session.runtime_id) != session.runtime_id {
+        state.sessions.insert(session_id.clone(), move session)
+        broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+            code: BROKER_ERR_BAD_REQUEST,
+            message: "session.attach does not match the session owner",
+            data_json: .None,
+        })
+        return
+    }
     if after_seq > session.ring.last_seq {
         let last = session.ring.last_seq
         state.sessions.insert(session_id.clone(), move session)
@@ -2346,6 +2362,9 @@ priv fn broker_handle_session_attach(
         .None => w.field_null("reason"),
     }
     w.field_bool("running", !session.dead && session.running)
+    if session.engine is .Some(eng) && eng.active_turn_id is .Some(turn_id) {
+        w.field_str("turnId", turn_id)
+    }
     w.key("capabilities")
     broker_session_capabilities_json(mut w)
     w.field_str("placement", "isolated")
@@ -2644,7 +2663,7 @@ priv fn broker_handle_session_control(
             // Contract A.5 / R2: NEVER start a new turn while a previous turn still holds
             // uncommitted/failed rows or billing deltas. Re-emit the pending recovery batch
             // immediately and refuse the new prompt with -32007 busy!
-            if op == "prompt" && broker_session_has_uncommitted_engine(session) {
+            if broker_session_has_uncommitted_engine(session) {
                 state.sessions.insert(session_id.clone(), move session)
                 broker_emit_commit_batch_to_client(mut state, mut client, session_id, true)
                 broker_send_error(
@@ -2663,7 +2682,7 @@ priv fn broker_handle_session_control(
                 .Some(eng) => eng.phase == .Running,
                 .None => false,
             }
-            if op == "prompt" && (session.running || eng_running) {
+            if session.running || eng_running {
                 state.sessions.insert(session_id.clone(), move session)
                 broker_send_error(
                     mut state,
@@ -2959,26 +2978,23 @@ priv fn broker_handle_session_control(
                 .Some(ac) => acp_json_opt_str(ac, "turnId"),
                 .None => .None,
             }
-            // Postmortem 137: verify turn ownership when caller supplies turnId before mutating state.
-            if req_turn_id is .Some(want_tid) && !want_tid.is_empty() {
-                let active_matches = match session.engine {
-                    .Some(eng) => eng.active_turn_id == .Some(want_tid),
-                    .None => false,
-                }
-                if !active_matches {
-                    state.sessions.insert(session_id.clone(), move session)
-                    broker_send_error(
-                        mut state,
-                        mut client,
-                        req_id,
-                        BrokerRpcError {
-                            code: BROKER_ERR_BAD_REQUEST,
-                            message: "cancel does not match the active turn",
-                            data_json: .None,
-                        },
-                    )
-                    return
-                }
+            let active_matches = match session.engine {
+                .Some(eng) => req_turn_id.is_some() && eng.active_turn_id == req_turn_id,
+                .None => false,
+            }
+            if !active_matches {
+                state.sessions.insert(session_id.clone(), move session)
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError {
+                        code: BROKER_ERR_BAD_REQUEST,
+                        message: "cancel does not match the active turn",
+                        data_json: .None,
+                    },
+                )
+                return
             }
             if std.mem.take(mut session.engine) is .Some(eng) {
                 let _ = eng.cancel_active_turn()

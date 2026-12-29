@@ -390,6 +390,8 @@ export interface Methods extends BrowserMethods {
     {
       readonly sessionId: string;
       readonly afterSeq: number;
+      readonly hostId?: string;
+      readonly runtimeId?: string;
       /** When true, the daemon waits for `mcp.claim` before flushing held bridge traffic. */
       readonly claimBridges?: boolean;
     },
@@ -1142,7 +1144,7 @@ interface Controls {
   readonly queue: Method<TextArgs<InputOptions>, ToldOutcome>;
   readonly withdraw: Method<{ readonly value: string }, ToldOutcome>;
   readonly stopTask: Method<{ readonly value: string }, ToldOutcome>;
-  readonly abort: Method<NoArgs, ToldOutcome>;
+  readonly abort: Method<{ readonly turnId?: string }, ToldOutcome>;
   readonly dispose: Method<NoArgs, ToldOutcome>;
   readonly goalSet: Method<{ readonly options: GoalSetOptions }, ToldOutcome>;
   readonly goalRead: Method<NoArgs, ToldOutcome>;
@@ -1164,8 +1166,8 @@ export type ControlAnswers = {
 };
 
 export type ControlCommand<O extends ControlOp> = {
-  [K in O]: { readonly op: K } & (ControlArgs[K] extends NoArgs
-    ? { readonly args?: NoArgs }
+  [K in O]: { readonly op: K } & (NoArgs extends ControlArgs[K]
+    ? { readonly args?: ControlArgs[K] }
     : { readonly args: ControlArgs[K] });
 }[O];
 
