@@ -148,8 +148,9 @@ describe("Session resilience & recovery invariants", () => {
         ),
       ).toBe(2);
 
-      // Drop trigger and end turn cleanly to inspect `RunOutcome.rows`:
-      // failed commit rows (assistant + toolResult from seq 11..14) MUST NOT leak into `outcome.rows`!
+      // Drop trigger before turn_ended so DB recovers: because pending rows & usage requests were NOT
+      // consumed when the earlier commit failed, turn_ended atomically commits ALL unsaved rows (seq 11..14)
+      // + usage (seq 12) + remote_seq (15) + charged_usage together — zero dropped messages or usage!
       db.exec("DROP TRIGGER fail_session_update;");
       fake.emit(
         { kind: "turn_ended", outcome: { kind: "completed" } },
@@ -157,10 +158,184 @@ describe("Session resilience & recovery invariants", () => {
       );
       const outcome = await outcomePromise;
       expect(outcome.end).toEqual({ status: "completed" });
-      // Only the successfully committed prompt user row is in `outcome.rows`.
-      expect(outcome.rows).toHaveLength(1);
-      expect(outcome.rows[0]?.role).toBe("user");
+      expect(outcome.rows.map((r) => r.role)).toEqual([
+        "user",
+        "assistant",
+        "toolResult",
+      ]);
+      const recovered = expectPresent(sessions.get("sess-tx-fail"));
+      expect(recovered.lastSeq).toBe(4);
+      expect(recovered.remoteSeq).toBe(15);
+      expect(recovered.usageSeq).toBe(12);
+      expect(recovered.chargedUsage).toEqual({
+        root: { input: 500, output: 100, cacheRead: 50 },
+      });
+      expect(store.value("SELECT COUNT(*) FROM usage")).toBe(1);
+      expect(
+        store.value(
+          "SELECT COUNT(*) FROM session_entry WHERE session_id = 'sess-tx-fail'",
+        ),
+      ).toBe(4);
       await live.release();
+    } finally {
+      db.close();
+      database.cleanup();
+    }
+  });
+
+  it("keeps persisted remote_seq and charged_usage frozen when commit fails through turn_ended so restart replay recovers events 11-15 cleanly", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(BASE_TIME);
+
+    const { database, db, store, sessions } = openReplayStore();
+    try {
+      const record = insertReplaySession(sessions, {
+        id: "sess-tx-restart",
+        runtime: "claude",
+        nativeId: "native-tx-restart",
+        model: "claude-opus-5",
+      });
+
+      const seedFold = new Fold("claude", "claude-opus-5", undefined, false);
+      sessions.append(
+        record,
+        [seedFold.user("seed", BASE_TIME)],
+        seedFold,
+        10,
+        [],
+        null,
+      );
+      expect(record.lastSeq).toBe(1);
+      expect(record.remoteSeq).toBe(10);
+
+      const warnings: string[] = [];
+      const daemon = createFakeSession("native-tx-restart");
+      const live1 = new Live({
+        record,
+        session: daemon.session,
+        resumed: false,
+        instructed: true,
+        warn: (msg) => {
+          warnings.push(msg);
+        },
+        onCommit: (open, rows, fold, seq, requests, runId) => {
+          sessions.append(open.record, rows, fold, seq, requests, runId);
+        },
+        onChange: () => {},
+        onIdle: () => {},
+        onContext: () => {},
+      });
+
+      const run1 = live1.prompt("run during db outage");
+      await Promise.resolve();
+      expect(record.lastSeq).toBe(2);
+
+      // DB outage lasts through the entire remainder of the turn (seq 11..15).
+      db.exec(`
+        CREATE TRIGGER fail_session_outage
+        BEFORE UPDATE ON session
+        BEGIN
+          SELECT RAISE(ABORT, 'db unavailable through turn end');
+        END;
+      `);
+
+      daemon.emit(
+        { kind: "text_delta", text: "Checking files", messageId: "m1" },
+        { seq: 11, receivedAt: BASE_TIME + 11 },
+      );
+      daemon.emit(
+        {
+          kind: "usage",
+          usage: { tokens: { input: 500, output: 100, cacheRead: 50 } },
+        },
+        { seq: 12, receivedAt: BASE_TIME + 12 },
+      );
+      daemon.emit(
+        { kind: "tool_call_started", callId: "c1", tool: "Bash", input: "{}" },
+        { seq: 13, receivedAt: BASE_TIME + 13 },
+      );
+      daemon.emit(
+        {
+          kind: "tool_call_ended",
+          callId: "c1",
+          result: "ok",
+          content: [{ type: "text", text: "ran" }],
+        },
+        { seq: 14, receivedAt: BASE_TIME + 14 },
+      );
+      daemon.emit(
+        { kind: "turn_ended", outcome: { kind: "completed" } },
+        { seq: 15, receivedAt: BASE_TIME + 15 },
+      );
+
+      const outcome1 = await run1;
+      expect(outcome1.end).toEqual({ status: "completed" });
+      // Failed commits must NEVER pollute outcome.rows or advance persisted cursor/baseline.
+      expect(outcome1.rows).toHaveLength(1);
+      expect(outcome1.rows[0]?.role).toBe("user");
+      expect(
+        warnings.some((w) => w.includes("db unavailable through turn end")),
+      ).toBe(true);
+
+      const frozen = expectPresent(sessions.get("sess-tx-restart"));
+      expect(frozen.lastSeq).toBe(2);
+      expect(frozen.remoteSeq).toBe(10);
+      expect(frozen.usageSeq).toBeNull();
+      expect(frozen.chargedUsage).toBeNull();
+      expect(store.value("SELECT COUNT(*) FROM usage")).toBe(0);
+      expect(
+        store.value(
+          "SELECT COUNT(*) FROM session_entry WHERE session_id = 'sess-tx-restart'",
+        ),
+      ).toBe(2);
+
+      live1.detach();
+
+      // DB recovers and host restarts/reattaches from persisted `remoteSeq` (10).
+      db.exec("DROP TRIGGER fail_session_outage;");
+      const reloaded = expectPresent(sessions.get("sess-tx-restart"));
+      expect(reloaded.remoteSeq).toBe(10);
+
+      const live2 = new Live({
+        record: reloaded,
+        session: daemon.session,
+        resumed: true,
+        instructed: true,
+        skipBefore: reloaded.remoteSeq ?? -1,
+        underWay: true,
+        warn: () => {},
+        onCommit: (open, rows, fold, seq, requests, runId) => {
+          sessions.append(open.record, rows, fold, seq, requests, runId);
+        },
+        onChange: () => {},
+        onIdle: () => {},
+        onContext: () => {},
+      });
+
+      const resumedOutcome = await expectPresent(live2.rejoined);
+      expect(resumedOutcome.end).toEqual({ status: "completed" });
+
+      // All events 11..15 are recovered into SQLite with zero skipped messages and exactly 1 usage row.
+      const finalRecord = expectPresent(sessions.get("sess-tx-restart"));
+      expect(finalRecord.lastSeq).toBe(4);
+      expect(finalRecord.remoteSeq).toBe(15);
+      expect(finalRecord.usageSeq).toBe(12);
+      expect(finalRecord.chargedUsage).toEqual({
+        root: { input: 500, output: 100, cacheRead: 50 },
+      });
+      expect(
+        sessions.turnRows("sess-tx-restart", 0).map((r) => r.role),
+      ).toEqual(["user", "user", "assistant", "toolResult"]);
+      expect(
+        store.value(
+          "SELECT COUNT(*) FROM usage WHERE session_id = 'sess-tx-restart'",
+        ),
+      ).toBe(1);
+      const totalUsage = sessions.usage(finalRecord);
+      expect(totalUsage.input + totalUsage.cacheRead).toBe(500);
+      expect(totalUsage.output).toBe(100);
+
+      await live2.release();
     } finally {
       db.close();
       database.cleanup();
