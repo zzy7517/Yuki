@@ -22,7 +22,7 @@
  * 5. `stopping`: the supervisor (`apps/host/supervisor.mjs`, which started this host) is asked
  *    for the restart and this host stops. The rest is the supervisor's: the new builds are
  *    swapped in, the database is backed up, the new host is started and verified, and when the
- *    new host does not hold everything is put back.
+ *    new host does not hold the old code can resume on a compatible live database.
  *
  * A failure before the stop leaves the old host serving and the checkout as it was: it is put
  * back (`git reset --keep`) and the dependencies are installed again. A stop of the host while

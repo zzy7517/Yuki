@@ -29,6 +29,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { UpgradeStatusView } from "@yuki/client-contracts";
 import { afterEach, describe, expect, it } from "vitest";
 import { connect, until } from "./client";
@@ -285,10 +286,13 @@ async function nextPort(was: number): Promise<number> {
 }
 
 /** The agents the database holds, read from beside the host: what must be the same after a way back. */
-async function agentsOf(dataDir: string): Promise<string[]> {
-  const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(join(dataDir, "yuki.sqlite"), { readOnly: true });
+function agentsOf(dataDir: string, file = "yuki.sqlite"): string[] {
+  const db = new DatabaseSync(join(dataDir, file), { readOnly: true });
   try {
+    expect(db.prepare("PRAGMA quick_check").get()).toEqual({
+      quick_check: "ok",
+    });
+    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     return db
       .prepare("SELECT name FROM agent ORDER BY name")
       .all()
@@ -379,7 +383,7 @@ describe("an update through the supervisor", () => {
         expect(existsSync(join(one.checkout, dir, left))).toBe(false);
     }
     // The old host's own is still there, and its socket takes a client.
-    expect(await agentsOf(run.dataDir)).toEqual(["Kept"]);
+    expect(agentsOf(run.dataDir)).toEqual(["Kept"]);
     const again = await run.client();
     again.close();
     client.close();
@@ -420,7 +424,7 @@ describe("an update through the supervisor", () => {
     });
     // The data is from before the update, the builds too (none were there), and the old host
     // serves: a client is taken.
-    expect(await agentsOf(run.dataDir)).toEqual(["Kept"]);
+    expect(agentsOf(run.dataDir)).toEqual(["Kept"]);
     expect(one.head()).toBe(first);
     expect(existsSync(built(one).page)).toBe(false);
     expect(existsSync(built(one).program)).toBe(false);
@@ -481,7 +485,7 @@ describe("an update through the supervisor", () => {
       version: "0.1.0",
       commit: first,
     });
-    expect(await agentsOf(run.dataDir)).toEqual(["Kept"]);
+    expect(agentsOf(run.dataDir)).toEqual(["Kept"]);
     expect(one.head()).toBe(first);
     // Started, then built and tried for the new commit and started; then installed again and
     // started: the old one.
@@ -526,27 +530,97 @@ describe("an update through the supervisor", () => {
     expect(await up(was)).toBe(0);
   }, 180_000);
 
-  it("a new host that comes up and does not hold: put back the same way", async () => {
-    const one = lab();
-    labs.push(one);
-    const first = one.head();
-    const second = one.publish({ "README.md": "two\n" }, "the second commit");
-    one.mark("die-after-ready", second);
-    const run = await supervised(one);
-    const was = run.port();
-    const client = await run.client();
-    await client.wire.call("upgrade", "start", { force: true });
-    const end = await settled(run);
-    expect(end.state).toBe("rolled-back");
-    expect(end.error).toContain("it ended as it was checked");
-    const now = await nextPort(was);
-    expect(await version(now)).toEqual({
-      name: "yuki",
-      version: "0.1.0",
-      commit: first,
-    });
-    client.close();
-  }, 180_000);
+  it.each([
+    { label: "unchanged schema", change: "" },
+    {
+      label: "unrecorded DDL",
+      change: "CREATE TABLE candidate_only (id INTEGER)",
+    },
+    {
+      label: "changed migration",
+      change:
+        "UPDATE schema_migration SET checksum = 'changed' WHERE id = '0001-init'",
+    },
+  ])(
+    "keeps writes acknowledged during verification ($label)",
+    async ({ change }) => {
+      const one = lab();
+      labs.push(one);
+      one.env.YUKI_SUPERVISOR_HOLD_MS = "10000";
+      const first = one.head();
+      const second = one.publish({ "README.md": "two\n" }, "the second commit");
+      const run = await supervised(one);
+      const client = await run.client();
+      await client.call("agents", "create", {
+        name: "Before",
+        runtime: "claude",
+      });
+      const { id } = await client.call<{ id: string }>("upgrade", "start", {
+        force: true,
+      });
+      client.close();
+
+      await until(
+        () => statusOf(run)?.phase === "verifying",
+        "verification",
+        150_000,
+      );
+      const [old, next] = one.hosts();
+      const pid = expectPresent(next).pid;
+      expect(commandLine(expectPresent(old).pid)).toBe("");
+      expect(await version(run.port())).toMatchObject({ commit: second });
+      const backup = join("backups", `yuki-${id}.sqlite`);
+      expect(agentsOf(run.dataDir, backup)).toEqual(["Before"]);
+      const candidate = await run.client();
+      await candidate.call("agents", "create", {
+        name: "During",
+        runtime: "claude",
+      });
+      candidate.close();
+      expect(agentsOf(run.dataDir)).toEqual(["Before", "During"]);
+
+      if (change) {
+        const db = new DatabaseSync(join(run.dataDir, "yuki.sqlite"));
+        try {
+          db.exec(change);
+        } finally {
+          db.close();
+        }
+      }
+      // Crash only this lab's candidate, after observing the commit independently.
+      expect(statusOf(run)).toMatchObject({
+        state: "running",
+        phase: "verifying",
+      });
+      expect(leftBehind(one)).toEqual([pid]);
+      process.kill(pid, "SIGKILL");
+
+      const end = await settled(run);
+      expect(end.failedPhase).toBe("verifying");
+      expect(end.error).toContain("it ended as it was checked");
+      expect(commandLine(pid)).toBe("");
+      expect(agentsOf(run.dataDir, backup)).toEqual(["Before"]);
+      expect(agentsOf(run.dataDir)).toEqual(["Before", "During"]);
+      if (change) {
+        expect(end.state).toBe("broken");
+        expect(one.head()).toBe(second);
+        expect(one.hosts()).toHaveLength(2);
+        expect(await up(run.port())).toBe(0);
+        return;
+      }
+
+      expect(end.state).toBe("rolled-back");
+      expect(await version(run.port())).toMatchObject({ commit: first });
+      const recovered = await run.client();
+      await recovered.call("agents", "create", {
+        name: "Recovered",
+        runtime: "claude",
+      });
+      recovered.close();
+      expect(agentsOf(run.dataDir)).toEqual(["Before", "During", "Recovered"]);
+    },
+    180_000,
+  );
 
   it("an install that fails: failed, the old host never went down, the checkout on the old commit", async () => {
     const one = lab();

@@ -34,10 +34,9 @@
  * 4. `verifying`: `/up` answers, the same process goes on answering for five seconds, and the
  *    commit it says it runs is the one the update brought. Then the status is `done`.
  *
- * When any of that fails the old commit is put back: the new host stopped, the builds swapped
- * back, `git reset --keep`, the dependencies installed again, the database from the backup, the
- * old host started and verified: `rolled-back`. When that fails too the status is `broken`, and
- * the terminal is told the commit, the backup, and the commands to run by hand.
+ * On failure stop the candidate and check the live database against the backup. Only with
+ * an intact, unchanged schema can we put the old builds and commit back, reinstall and start
+ * the old host on the live data: `rolled-back`. Otherwise stop at `broken` for manual recovery.
  *
  * While the restart is under way the supervisor holds the signals that would stop it (a Ctrl-C,
  * a terminal closing): until the new host or the old one is back there is nothing to stop
@@ -46,7 +45,6 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
-  copyFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -60,6 +58,8 @@ import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import process from "node:process";
+import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
 
 /* ------------------------------------------------------------------ what it is told */
@@ -261,8 +261,7 @@ function statusOf(dataDir) {
 /* ------------------------------------------------------------------ the database */
 
 /** The database as it is, closed or not, in one file that is checked: `VACUUM INTO`. */
-async function backupDatabase(dataDir, id) {
-  const { DatabaseSync } = await import("node:sqlite");
+function backupDatabase(dataDir, id) {
   const source = join(dataDir, "yuki.sqlite");
   const dir = join(dataDir, "backups");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -276,16 +275,12 @@ async function backupDatabase(dataDir, id) {
   } finally {
     db.close();
   }
-  const copy = new DatabaseSync(path, { readOnly: true });
-  let check;
+  let schema = null;
   try {
-    check = copy.prepare("PRAGMA quick_check").get();
-  } finally {
-    copy.close();
-  }
-  if (check?.quick_check !== "ok") {
+    schema = checkedSchema(path);
+  } catch (error) {
     rmSync(path, { force: true });
-    throw new Error(`the backup did not check out (${JSON.stringify(check)})`);
+    throw error;
   }
   for (const old of readdirSync(dir)
     .filter((name) => name.startsWith("yuki-") && name.endsWith(".sqlite"))
@@ -297,15 +292,32 @@ async function backupDatabase(dataDir, id) {
     .slice(TIME.backups)) {
     rmSync(old.path, { force: true });
   }
-  return path;
+  return { path, schema };
 }
 
-/** The database as it was before the update, in its place again. */
-function restoreDatabase(dataDir, backup) {
-  const source = join(dataDir, "yuki.sqlite");
-  copyFileSync(backup, source);
-  for (const suffix of ["-wal", "-shm"]) {
-    rmSync(`${source}${suffix}`, { force: true });
+// Migrations can change data without DDL. Compare their IDs and checksums as well as the
+// actual definitions, ignoring physical page numbers that VACUUM INTO can change.
+function checkedSchema(path) {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    if (
+      db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok" ||
+      db.prepare("PRAGMA foreign_key_check").get() !== undefined
+    ) {
+      throw new Error(`database integrity check failed: ${path}`);
+    }
+    return {
+      migrations: db
+        .prepare("SELECT id, checksum FROM schema_migration ORDER BY id")
+        .all(),
+      definitions: db
+        .prepare(
+          "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name",
+        )
+        .all(),
+    };
+  } finally {
+    db.close();
   }
 }
 
@@ -795,11 +807,15 @@ function tellHowBack(request, backup, why) {
   say(
     `  the database from before the update: ${backup ?? "(none was made: the database was not touched)"}`,
   );
+  if (backup) {
+    say(
+      "  Keep the live database and its WAL. Reconcile newer writes and verify schema compatibility before restarting the old host.",
+    );
+    return;
+  }
   say("  to put it back by hand, in the checkout:");
   say(`    git reset --keep ${request.from}`);
-  say(
-    `    pnpm install --frozen-lockfile${backup ? `\n    cp ${backup} ${join(request.dataDir, "yuki.sqlite")}` : ""}`,
-  );
+  say("    pnpm install --frozen-lockfile");
   say("    pnpm start");
   say("");
 }
@@ -832,8 +848,8 @@ async function restart(request) {
       }
       log("the new builds are in place");
       status.phase("backing-up");
-      backup = await backupDatabase(dataDir, request.id);
-      log(`the database is backed up in ${backup}`);
+      backup = backupDatabase(dataDir, request.id);
+      log(`the database is backed up in ${backup.path}`);
       status.phase("restarting");
       const started = startHost();
       startedNew = true;
@@ -860,6 +876,19 @@ async function restart(request) {
       log(`${why}; going back to ${short(request.from)}`);
       status.phase("rolling-back");
       await stopHost();
+      // The candidate can accept writes before /ready. Never rewind the database or switch
+      // the checkout to an older writer until the live database has been checked.
+      if (
+        startedNew &&
+        !isDeepStrictEqual(
+          checkedSchema(join(dataDir, "yuki.sqlite")),
+          backup.schema,
+        )
+      ) {
+        throw new Error(
+          "database schema or migration history changed; refusing automatic downgrade",
+        );
+      }
       if (swapped) {
         for (const dir of request.swaps) {
           swapBack(dir);
@@ -892,11 +921,8 @@ async function restart(request) {
           `the dependencies of ${short(request.from)} were not installed again (exit ${installed.code})`,
         );
       }
-      if (backup !== undefined) {
-        restoreDatabase(dataDir, backup);
-      }
       log(
-        `the checkout and the data are back on ${short(request.from)}; starting the old host`,
+        `the checkout is back on ${short(request.from)}; starting the old host with the live data`,
       );
       const started = startHost();
       await ready(started, TIME.readyMs);
@@ -906,13 +932,14 @@ async function restart(request) {
       }
       status.finish(
         "rolled-back",
-        `${why}; the checkout and the data are back on ${short(request.from)}`,
+        `${why}; the checkout is back on ${short(request.from)} with the live data`,
       );
       log(`update went back: Yuki is on ${short(request.from)} again`);
     } catch (error) {
       const also = error instanceof Error ? error.message : String(error);
-      status.finish("broken", `${why}; and going back failed: ${also}`);
-      tellHowBack(request, backup, why);
+      const failure = `${why}; and going back failed: ${also}`;
+      status.finish("broken", failure);
+      tellHowBack(request, backup?.path, failure);
     }
   } finally {
     held = false;

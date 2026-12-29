@@ -1,6 +1,6 @@
 # N7 SQLite 升级与回滚验收
 
-**阻断上线。** 在 `blood-migration-guide` 的 `3b631664` 上，候选 Node Host 已确认的写入在自动回滚时丢失。即使两代使用相同 schema，也违反了 [C.3](blood-n0-contracts.md#c3-n7-数据库切换与降级回滚不变量)。本次只增加验收，未修改回滚逻辑。
+**Node Host 同结构回滚通过，N7 仍未达到上线条件。** 旧监督进程在验证期回滚会丢掉客户端已确认的写入。现按 [C.3](blood-n0-contracts.md#c3-n7-数据库切换与降级回滚不变量) 保留当前数据库，仅在结构和迁移历史一致且完整性检查通过时自动重启旧 Host。详见[复盘 161](../postmortem/161-upgrade-rollback-lost-writes.md)。
 
 ## 复现
 
@@ -14,20 +14,22 @@
   export HOME="$root" TMPDIR="$root" USERPROFILE="$root"
   export XDG_CONFIG_HOME="$root/config" XDG_CACHE_HOME="$root/cache" XDG_DATA_HOME="$root/data"
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
-  node node_modules/vitest/vitest.mjs run apps/host/test/n7-sqlite-migrations.test.ts
-  (cd apps/host && node --import tsx test/n7-sqlite-rollback.ts)
+  node node_modules/vitest/vitest.mjs run --no-cache apps/host/test/n7-sqlite-migrations.test.ts apps/host/test/upgrade-supervisor.test.ts
 )
 ```
 
-[监督进程验收](../apps/host/test/n7-sqlite-rollback.ts)独立执行，当前退出码为 1。它复用 [upgrade-lab](../apps/host/test/upgrade-lab.ts) 的本地提交和 pnpm 替身。安装和构建为夹具，两个提交运行同一工作树的 [Host 入口](../apps/host/src/main.ts)。监督进程、WebSocket、SQLite、进程退出与恢复均走真实路径。
+[监督进程测试](../apps/host/test/upgrade-supervisor.test.ts)复用 [upgrade-lab](../apps/host/test/upgrade-lab.ts) 的本地仓库和 pnpm 替身。安装与构建由夹具完成，两个提交运行同一工作树的 [Host 入口](../apps/host/src/main.ts)。监督进程、WebSocket、SQLite、进程退出与恢复均走真实路径。
 
 ## Linux x64 实测
 
-1. 旧 Host 经客户端创建 `Before`，发起升级。进入 `verifying` 后旧 PID 已退出，备份仅含 `Before`，只读检查 `quick_check` 与 `foreign_key_check` 均通过。
-2. 按 `/version` 确认候选提交。客户端创建 `During` 成功，独立只读连接看到 `[Before, During]`。确认仍处于验证期并核对进程的临时数据目录后，向候选 PID 发送 `SIGKILL`。
-3. 监督进程报告 `rolled-back`，失败阶段为 `verifying`，候选 PID 已退出。再次写入前库中只有 `[Before]`。旧提交恢复后创建 `Recovered` 成功，库中为 `[Before, Recovered]`。验收要求两次检查都保留 `During`。
+Node 24.22.3 上两个测试文件共 12 项通过。将新回归测试放回 `ed6a9b04`，旧监督进程回滚后只剩 `Before`。
 
-[supervisor.mjs](../apps/host/supervisor.mjs) 的 `restart` 在回退时只要存在备份就调用 `restoreDatabase`，覆盖主库并删除 WAL、SHM，未核对备份之后的提交。原有 [upgrade-supervisor](../apps/host/test/upgrade-supervisor.test.ts) 覆盖候选进程退出和恢复版本，未在验证期提交新记录。
+1. 客户端创建 `Before` 后发起升级。进入 `verifying`，确认旧进程退出、备份仅含 `Before`，并通过 `/version` 核对候选提交。
+2. 客户端创建 `During` 后，独立连接读到两条记录。核对验证阶段及临时数据目录所属 PID 后发送 `SIGKILL`。
+3. 同结构时回到旧提交，状态为 `rolled-back`。读回 `[Before, During]`，继续创建 `Recovered` 后三条记录齐全，备份不变。
+4. 分别注入未登记的建表语句和迁移摘要变化，均进入 `broken`，保留候选检出、两条记录和原备份，未启动旧 Host。另在临时副本中让 `During` 引用不存在的机器，外键检查同样阻止了降级。
+
+[Host](../apps/host/src/host.ts) 先开放端口，再异步上报 `/ready`。因此[监督进程](../apps/host/supervisor.mjs)只要启动过候选就先等其退出，再用只读连接检查主库的 `quick_check`、`foreign_key_check`，并与备份时记录的 `sqlite_schema` 定义、迁移 ID 和摘要逐项比对。失败时在切回旧代码之前停止，保留当前库和 WAL，需人工核对并转换数据。候选无法启动且数据库未变化时仍自动恢复旧版。
 
 ## C.3 的其他证据与缺口
 

@@ -3,7 +3,7 @@
  *
  * A file, because whoever reads it (the page, through `/upgrade/status`) comes and goes while the
  * upgrade lives through the restart, and the second half of it is written by another process
- * (`supervisor.mjs`). Not in the database, because that is what a roll-back puts back. Written by
+ * (`supervisor.mjs`). Independent of SQLite so a failed database check can still be reported. Written by
  * renaming a whole file over it, so a reader never sees half of one.
  *
  * The same file is written by the supervisor, in plain JavaScript (`apps/host/supervisor.mjs`,
