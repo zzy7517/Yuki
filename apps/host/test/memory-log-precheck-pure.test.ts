@@ -102,7 +102,7 @@ describe("memory-log pure precheck boundary & golden replay", () => {
   it("keeps terms.ts and precheck-rules.ts free of SQLite, Host, and Node I/O dependencies", () => {
     expect(
       collectImportSpecifiers("../src/plugins/memory-log/terms.ts"),
-    ).toEqual([]);
+    ).toEqual(["@yuki/native"]);
     expect(
       collectImportSpecifiers(
         "../src/plugins/memory-log/precheck-rules.ts",
@@ -428,7 +428,23 @@ describe("memory-log pure precheck boundary & golden replay", () => {
       expect(hasRecallCue("排查过这个问题吗")).toBe(true);
       expect(hasRecallCue("What did we decide about LayerFS?")).toBe(true);
       expect(hasRecallCue("last   time we talked about it")).toBe(true);
+      expect(hasRecallCue("hi\u017Ftory")).toBe(true);
+      expect(hasRecallCue("bac\u212A when we shipped")).toBe(true);
       expect(hasRecallCue("Deploy staging cluster")).toBe(false);
+    });
+
+    it("handles exotic Unicode quotes, U+0130 case folding, astral code-point bounds, and non-letter CJK", () => {
+      const terms = extractPrecheckTerms(
+        "`Café` `café` `İstanbul` `i\u0307stanbul` `🚀x` `🚀` `---` ・・",
+      );
+      expect(terms.map((t) => [t.term, t.normalized, t.isEntity])).toEqual([
+        ["Café", "café", true],
+        ["İstanbul", "i\u0307stanbul", true],
+        ["🚀x", "🚀x", true],
+      ]);
+      // Empty needle terminates cleanly without hanging.
+      expect(identifierIndex("abc", "")).toBe(-1);
+      expect(identifierIndex("   ", "")).toBe(0);
     });
   });
 
@@ -659,8 +675,8 @@ describe("memory-log pure precheck boundary & golden replay", () => {
 
       // Short untruncated content vs archived blob (hasFullText=true)
       const shortClean = buildPrecheckSnippet(
-        "Short   line\nwith   spaces",
-        26,
+        "Short   line\n\u3000\u00A0with   spaces\uFEFF",
+        29,
         false,
         ["Short"],
         180,

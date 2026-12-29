@@ -556,6 +556,26 @@ export function artifactLayout(
   paths: readonly string[],
 ): ArtifactLayoutError | null;
 
+export interface MemoryExtractedTerm {
+  readonly term: string;
+  readonly normalized: string;
+  readonly start: number;
+  readonly end: number;
+  readonly isEntity: boolean;
+  readonly mode: "u61" | "tri" | "like";
+  readonly subTerms?: readonly MemoryExtractedTerm[];
+}
+export interface MemoryFormatClueInput {
+  readonly prefix: string;
+  readonly tail: string;
+  readonly snippet: string;
+  readonly truncated: boolean;
+  readonly focus?: string;
+  readonly matchedTerms: readonly string[];
+}
+export type MemoryFormatClueDecision =
+  | { readonly changed: false }
+  | { readonly changed: true; readonly snippet: string };
 export interface MemoryRankTermInput {
   readonly normId: number;
   readonly start: number;
@@ -579,6 +599,35 @@ export interface MemoryRankedWinner {
   readonly independentCount: number;
 }
 export function memoryEstimateTokens(text: string): number;
+export function memoryHasRecallCue(text: string): boolean;
+export function memoryFilterMandatoryIdentifiers(
+  lowerTerms: readonly string[],
+): number[];
+export function memoryFindIdentifier(
+  content: string,
+  lowerTerms: readonly string[],
+  caseInsensitive?: boolean,
+): { readonly index: number; readonly pos: number } | null;
+export function memoryExtractTerms(
+  text: string,
+  globalLeader?: boolean,
+): MemoryExtractedTerm[];
+export function memoryBuildSnippet(input: {
+  readonly content: string;
+  readonly originalLength: number;
+  readonly hasFullText: boolean;
+  readonly matchedTerms: readonly string[];
+  readonly maxChars: number;
+  readonly focus?: string;
+}): { readonly snippet: string; readonly truncated: boolean };
+export function memoryFormatClues(input: {
+  readonly header: string;
+  readonly clues: readonly MemoryFormatClueInput[];
+  readonly maxTokens: number;
+}): {
+  readonly entries: readonly MemoryFormatClueDecision[];
+  readonly estimatedTokens: number;
+};
 export function memoryCountIndependentHits(
   hits: readonly {
     readonly normId: number;

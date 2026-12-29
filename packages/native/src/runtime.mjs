@@ -556,9 +556,15 @@ function fitDiff(diff, items) {
 
 export const {
   memoryEstimateTokens,
+  memoryHasRecallCue,
+  memoryFilterMandatoryIdentifiers,
+  memoryFindIdentifier,
+  memoryExtractTerms,
+  memoryBuildSnippet,
+  memoryFormatClues,
   memoryCountIndependentHits,
   memoryRankCandidates,
-} = createMemoryPrecheck({ withBuffer, withText });
+} = createMemoryPrecheck({ shared, allocate, withBuffer, liveView });
 
 function mediaFormat(mime) {
   return withText(0, mime, "", (api, ptr) => api.yuki_format(ptr, mime.length));
