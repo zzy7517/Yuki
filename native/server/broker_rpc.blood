@@ -1066,6 +1066,7 @@ priv fn broker_capabilities_json(mut w: std.json.Writer) {
     if std.os.target() is .Linux { w.str("machine.resources") }
     w.str("session.engineV1")
     w.str("session.driverConfigV1")
+    w.str("session.acpEnvV1")
     w.str("session.taskMcpV1")
     w.str("session.commitBatchV1")
     w.str("session.commitAck")
@@ -1575,10 +1576,13 @@ priv fn broker_handle_session_start(
     }
     let _ = state.starting_host_ids.insert(host_id.clone())
     state.starting_or_controlling += 1
+    let handoff_async = false
     defer {
-        let _ = state.starting_host_ids.remove(host_id)
-        if state.starting_or_controlling > 0 {
-            state.starting_or_controlling -= 1
+        if !handoff_async {
+            let _ = state.starting_host_ids.remove(host_id)
+            if state.starting_or_controlling > 0 {
+                state.starting_or_controlling -= 1
+            }
         }
     }
 
@@ -1608,6 +1612,9 @@ priv fn broker_handle_session_start(
     let purpose_str: Option<str> = .None
     let persisted_remote_seq: Option<i64> = .None
     let driver_timeout_ms: u64 = 15_000
+    let has_profile_env = false
+    let env_pairs: Vec<str> = []
+    let leader_enforcement: Option<str> = .None
 
     try {
         profile_id = params.opt_str("profileId")?
@@ -1685,6 +1692,16 @@ priv fn broker_handle_session_start(
                 if bopts.bool_or("restricted", false)? {
                     restricted = true
                 }
+                if bopts.bool_or("hasProfileEnv", false)? {
+                    has_profile_env = true
+                }
+                let b_env_pairs = broker_parse_str_array_opt(bopts, "envPairs")
+                if !b_env_pairs.is_empty() {
+                    env_pairs = move b_env_pairs
+                }
+                if bopts.opt_str("leaderEnforcement")? is .Some(v) {
+                    leader_enforcement = .Some(v)
+                }
                 if bopts.opt_i64("persistedRemoteSeq")? is .Some(v) {
                     persisted_remote_seq = .Some(v)
                 }
@@ -1738,13 +1755,26 @@ priv fn broker_handle_session_start(
             })
             return
         }
-        if restricted || profile_id.is_some() {
+        if (profile_id.is_some() && !(has_profile_env && !env_pairs.is_empty()))
+            || (restricted && leader_enforcement != .Some("verified"))
+        {
             broker_send_error(mut state, mut client, req_id, BrokerRpcError {
                 code: BROKER_ERR_BAD_REQUEST,
                 message: "Native ACP cannot enforce Leader restrictions or isolated profiles",
                 data_json: .None,
             })
             return
+        }
+        for ei in 0..env_pairs.len() {
+            let pair = env_pairs[ei]
+            if pair.is_empty() || !pair.contains("=") || pair.starts_with("=") {
+                broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                    code: BROKER_ERR_BAD_REQUEST,
+                    message: "ACP envPairs entries must be KEY=VALUE",
+                    data_json: .None,
+                })
+                return
+            }
         }
         let cmd_str = match acp_command {
             .Some(c) if !c.is_empty() => c,
@@ -1778,19 +1808,19 @@ priv fn broker_handle_session_start(
             user_questions: true,
             goals: false,
             end_turn_processes_on_abort: true,
-            has_profile_env: false,
+            has_profile_env,
             has_injected_env: false,
-            has_given_env: false,
+            has_given_env: !has_profile_env && !env_pairs.is_empty(),
             restricted,
-            env_pairs: [],
+            env_pairs,
         }
-        let spawned: Result<(AcpClient, Vec<DriverEvent>), ServerError> = try {
-            .Ok(AcpClient.spawn(mut state.driver_registry, open_req, cmd_str, acp_args, driver_timeout_ms)?)
+        let opening_res: Result<AcpOpening, ServerError> = try {
+            .Ok(AcpOpening.start(mut state.driver_registry, open_req, cmd_str, acp_args, driver_timeout_ms)?)
         } catch {
             err => .Err(err),
         }
-        let (acp_cli, init_events) = match move spawned {
-            .Ok((c, evs)) => (move c, evs),
+        let opening = match move opening_res {
+            .Ok(o) => move o,
             .Err(err) => {
                 broker_send_error(
                     mut state,
@@ -1805,139 +1835,29 @@ priv fn broker_handle_session_start(
                 return
             },
         }
-        let native_id = acp_cli.machine.native_id.clone()
-        let dup_live_acp = match state.sessions.get_view(native_id) {
-            .Some(prev) => !prev.dead,
-            .None => false,
-        }
-        if dup_live_acp {
-            let _ = acp_cli.cancel_and_reap(mut state.driver_registry, "disposed", 100u64)
-            broker_send_error(
-                mut state,
-                mut client,
+        let acp_child = broker_child_identity(opening.child_pid)
+        drivers.insert_pending_acp(BrokerPendingAcpOpen {
+            meta: BrokerPendingAcpMeta {
+                client_fd: client.fd,
+                client_id: client.id,
                 req_id,
-                BrokerRpcError {
-                    code: BROKER_ERR_ALREADY_EXISTS,
-                    message: "The ACP runtime returned a session id '$native_id' that is still active.",
-                    data_json: .None,
-                },
-            )
-            return
-        }
-        // session.control accepts text only, regardless of the CLI handshake.
-        acp_cli.machine.capabilities.images = .Unsupported
-        // Queue withdrawal belongs to the broker, independent of driver steering.
-        acp_cli.machine.capabilities.withdraw = true
-        let acp_goal = acp_cli.machine.capabilities.goal
-        let acp_caps_json = acp_cli.machine.capabilities.to_json()
-        let eng_caps = SessionCapabilities {
-            steer: acp_cli.machine.capabilities.steer,
-            queue: true,
-            withdraw: true,
-            stop_task: acp_cli.machine.capabilities.stop_task,
-            resume: acp_cli.machine.capabilities.resume,
-            images: .Some(false),
-            subagent_no_terminal: acp_cli.machine.capabilities.subagent_terminal_semantics == .NoTerminalEvent,
-        }
-        let inst_id = state.next_instance_id
-        state.next_instance_id += 1
-        let eng = SessionEngine.new(SessionEngineConfig {
-            identity: SessionIdentity {
-                session_id: host_id.clone(),
-                native_id: native_id.clone(),
-                runtime: runtime_id.clone(),
-                conn_gen: client.conn_gen,
-                instance_id: inst_id,
+                host_id: host_id.clone(),
+                runtime_id: runtime_id.clone(),
+                cwd,
+                profile_id,
+                restricted,
+                additional_directories: add_dirs,
+                rust_signature: rust_sig,
+                model_opt,
+                purpose_str,
+                persisted_remote_seq,
+                started_at_ms: now_ms,
+                acp_child,
             },
-            purpose: broker_session_purpose_from_str(purpose_str),
-            restricted,
-            capabilities: eng_caps,
-            model: model_opt.clone() ?? "default",
-            scope: .Solo,
-            persisted_committed_seq: persisted_remote_seq,
-            persisted_baseline: .None,
-            charged_unknown: false,
-            now_ms,
+            opening: move opening,
         })
-
-        eng.supports_goal = acp_goal
-        let jroot: Option<str> = if state.config.journal_bytes > 0 {
-            .Some(state.paths.journal_dir.clone())
-        } else {
-            .None
-        }
-        let ring = BrokerRing.new(
-            state.config.retain_bytes,
-            jroot,
-            state.config.journal_bytes,
-            state.config.segment_bytes,
-        )
-        let rec0 = broker_raw_frame_json(native_id, 0, now_ms, "blood/init", "[{\"kind\":\"session_opened\"}]")
-        let _ = ring.push(0, rec0)
-        let target_seq = ring.last_seq
-
-        if state.sessions.remove(native_id) is .Some(prev) {
-            if drivers.take_acp(native_id) is .Some(old_acp) {
-                let _ = old_acp.cancel_and_reap(mut state.driver_registry, "disposed", 100u64)
-            }
-            prev.ring.forget()
-        }
-        let acp_pid = acp_cli.child_pid
-        drivers.insert_acp(native_id, move acp_cli)
-        let session = BrokerSession {
-            session_id: native_id.clone(),
-            host_id: host_id.clone(),
-            runtime_id: runtime_id.clone(),
-            driver_kind: .Acp,
-            cwd,
-            profile_id,
-            restricted,
-            additional_directories: add_dirs,
-            rust_signature: rust_sig,
-            started_at_ms: now_ms,
-            next_seq: 1,
-            next_req_seq: 1,
-            ring,
-            ops: [],
-            pending_requests: Map.new(),
-            gaps: Map.new(),
-            running: false,
-            goal: .None,
-            dead: false,
-            died_at_ms: .None,
-            reason: .None,
-            quiet_since_ms: .None,
-            read_to: -1,
-            acp_child: .Some(broker_child_identity(acp_pid)),
-            engine: .Some(move eng),
-            pending_final_end: .None,
-            in_flight_final: false,
-        }
-        if state.sessions.remove(native_id) is .Some(prev) {
-            prev.ring.forget()
-        }
-        state.sessions.insert(native_id.clone(), move session)
-        client.attached.insert(native_id.clone(), -1)
+        handoff_async = true
         state.idle_since_ms = .None
-
-        if !init_events.is_empty() {
-            broker_ingest_driver_events(mut state, native_id, init_events)
-        }
-
-        let w = std.json.Writer.with_capacity(512)
-        w.begin_object()
-        w.field_str("sessionId", native_id)
-        w.field_str("hostId", host_id)
-        w.field_str("runtimeId", runtime_id)
-        w.field_str("driverKind", "acp")
-        w.field_u64("childPid", acp_pid.to_u64())
-        w.field_raw("capabilities", acp_caps_json) ?? w.field_null("capabilities")
-        w.field_str("placement", "isolated")
-        w.key("members")
-        broker_engine_members_flags_json(mut w, eng_caps, false, acp_goal)
-        w.field_i64("lastSeq", target_seq)
-        w.end_object()
-        broker_respond_after(mut state, mut client, req_id, w.finish(), native_id, target_seq)
         return
     }
 
@@ -2350,6 +2270,211 @@ priv fn broker_handle_session_start(
     let reply_json = w.finish()
 
     broker_respond_after(mut state, mut client, req_id, reply_json, session_id, target_seq)
+}
+
+/// Returns `true` when the client identified by `(client_fd, client_id)` is still connected.
+pub fn broker_client_is_alive(state: BrokerState, client_fd: i32, client_id: u64) -> bool {
+    match state.clients.get_view(client_fd) {
+        .Some(c) => !c.closed && c.id == client_id,
+        .None => false,
+    }
+}
+
+priv fn broker_release_pending_start_slot(mut state: BrokerState, host_id: str) {
+    let _ = state.starting_host_ids.remove(host_id)
+    if state.starting_or_controlling > 0 {
+        state.starting_or_controlling -= 1
+    }
+}
+
+/// Releases start-slot bookkeeping after an in-flight ACP open was aborted due to client disconnect.
+pub fn broker_cancel_pending_acp_open(mut state: BrokerState, meta: BrokerPendingAcpMeta) {
+    broker_release_pending_start_slot(mut state, meta.host_id)
+}
+
+/// Releases start-slot bookkeeping and delivers the error reply for a failed/timed-out ACP open.
+pub fn broker_fail_pending_acp_open(
+    mut state: BrokerState,
+    meta: BrokerPendingAcpMeta,
+    err_msg: str,
+) needs { std.sys.Fs } {
+    broker_release_pending_start_slot(mut state, meta.host_id)
+    if state.clients.remove(meta.client_fd) is .Some(cli) {
+        if !cli.closed && cli.id == meta.client_id {
+            broker_send_error(
+                mut state,
+                mut cli,
+                meta.req_id,
+                BrokerRpcError {
+                    code: BROKER_ERR_RUNTIME_ERROR,
+                    message: err_msg.clone(),
+                    data_json: .None,
+                },
+            )
+            broker_pump_client(mut state, mut cli)
+        }
+        state.clients.insert(meta.client_fd, move cli)
+    }
+}
+
+/// Publishes a completed non-blocking ACP `session.start`, preserving Postmortem 095 / 168 /
+/// Lody capability / `availableCommands` / `connGen` / `respondAfter` invariants.
+pub fn broker_complete_pending_acp_open(
+    mut state: BrokerState,
+    mut drivers: BrokerDrivers,
+    move meta: BrokerPendingAcpMeta,
+    move acp_cli: AcpClient,
+    init_events: Vec<DriverEvent>,
+) needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    broker_release_pending_start_slot(mut state, meta.host_id)
+    let client = match state.clients.remove(meta.client_fd) {
+        .Some(c) if !c.closed && c.id == meta.client_id => move c,
+        .Some(other) => {
+            state.clients.insert(meta.client_fd, move other)
+            let _ = acp_cli.cancel_and_reap(mut state.driver_registry, "disposed", 100u64)
+            return
+        },
+        .None => {
+            let _ = acp_cli.cancel_and_reap(mut state.driver_registry, "disposed", 100u64)
+            return
+        },
+    }
+
+    let native_id = acp_cli.machine.native_id.clone()
+    let dup_live_acp = match state.sessions.get_view(native_id) {
+        .Some(prev) => !prev.dead,
+        .None => false,
+    }
+    if dup_live_acp {
+        let _ = acp_cli.cancel_and_reap(mut state.driver_registry, "disposed", 100u64)
+        broker_send_error(
+            mut state,
+            mut client,
+            meta.req_id,
+            BrokerRpcError {
+                code: BROKER_ERR_ALREADY_EXISTS,
+                message: "The ACP runtime returned a session id '$native_id' that is still active.",
+                data_json: .None,
+            },
+        )
+        broker_pump_client(mut state, mut client)
+        state.clients.insert(meta.client_fd, move client)
+        return
+    }
+
+    // session.control accepts text only, regardless of the CLI handshake.
+    acp_cli.machine.capabilities.images = .Unsupported
+    // Queue withdrawal belongs to the broker, independent of driver steering.
+    acp_cli.machine.capabilities.withdraw = true
+    let acp_goal = acp_cli.machine.capabilities.goal
+    let acp_caps_json = acp_cli.machine.capabilities.to_json()
+    let eng_caps = SessionCapabilities {
+        steer: acp_cli.machine.capabilities.steer,
+        queue: true,
+        withdraw: true,
+        stop_task: acp_cli.machine.capabilities.stop_task,
+        resume: acp_cli.machine.capabilities.resume,
+        images: .Some(false),
+        subagent_no_terminal: acp_cli.machine.capabilities.subagent_terminal_semantics == .NoTerminalEvent,
+    }
+    let inst_id = state.next_instance_id
+    state.next_instance_id += 1
+    let now_ms = broker_now_ms()
+    let eng = SessionEngine.new(SessionEngineConfig {
+        identity: SessionIdentity {
+            session_id: meta.host_id.clone(),
+            native_id: native_id.clone(),
+            runtime: meta.runtime_id.clone(),
+            conn_gen: client.conn_gen,
+            instance_id: inst_id,
+        },
+        purpose: broker_session_purpose_from_str(meta.purpose_str),
+        restricted: meta.restricted,
+        capabilities: eng_caps,
+        model: meta.model_opt.clone() ?? "default",
+        scope: .Solo,
+        persisted_committed_seq: meta.persisted_remote_seq,
+        persisted_baseline: .None,
+        charged_unknown: false,
+        now_ms,
+    })
+
+    eng.supports_goal = acp_goal
+    let jroot: Option<str> = if state.config.journal_bytes > 0 {
+        .Some(state.paths.journal_dir.clone())
+    } else {
+        .None
+    }
+    let ring = BrokerRing.new(
+        state.config.retain_bytes,
+        jroot,
+        state.config.journal_bytes,
+        state.config.segment_bytes,
+    )
+    let rec0 = broker_raw_frame_json(native_id, 0, now_ms, "blood/init", "[{\"kind\":\"session_opened\"}]")
+    let _ = ring.push(0, rec0)
+    let target_seq = ring.last_seq
+
+    if state.sessions.remove(native_id) is .Some(prev) {
+        if drivers.take_acp(native_id) is .Some(old_acp) {
+            let _ = old_acp.cancel_and_reap(mut state.driver_registry, "disposed", 100u64)
+        }
+        prev.ring.forget()
+    }
+    let acp_pid = acp_cli.child_pid
+    drivers.insert_acp(native_id, move acp_cli)
+    let session = BrokerSession {
+        session_id: native_id.clone(),
+        host_id: meta.host_id.clone(),
+        runtime_id: meta.runtime_id.clone(),
+        driver_kind: .Acp,
+        cwd: meta.cwd,
+        profile_id: meta.profile_id,
+        restricted: meta.restricted,
+        additional_directories: meta.additional_directories,
+        rust_signature: meta.rust_signature,
+        started_at_ms: meta.started_at_ms,
+        next_seq: 1,
+        next_req_seq: 1,
+        ring,
+        ops: [],
+        pending_requests: Map.new(),
+        gaps: Map.new(),
+        running: false,
+        goal: .None,
+        dead: false,
+        died_at_ms: .None,
+        reason: .None,
+        quiet_since_ms: .None,
+        read_to: -1,
+        acp_child: .Some(meta.acp_child),
+        engine: .Some(move eng),
+        pending_final_end: .None,
+        in_flight_final: false,
+    }
+    state.sessions.insert(native_id.clone(), move session)
+    client.attached.insert(native_id.clone(), -1)
+    state.idle_since_ms = .None
+
+    if !init_events.is_empty() {
+        broker_ingest_driver_events(mut state, native_id, init_events)
+    }
+
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("sessionId", native_id)
+    w.field_str("hostId", meta.host_id)
+    w.field_str("runtimeId", meta.runtime_id)
+    w.field_str("driverKind", "acp")
+    w.field_u64("childPid", acp_pid.to_u64())
+    w.field_raw("capabilities", acp_caps_json) ?? w.field_null("capabilities")
+    w.field_str("placement", "isolated")
+    w.key("members")
+    broker_engine_members_flags_json(mut w, eng_caps, false, acp_goal)
+    w.field_i64("lastSeq", target_seq)
+    w.end_object()
+    broker_respond_after(mut state, mut client, meta.req_id, w.finish(), native_id, target_seq)
+    state.clients.insert(meta.client_fd, move client)
 }
 
 priv fn broker_handle_session_attach(
@@ -4664,7 +4789,7 @@ priv fn broker_handle_daemon_stop(
         )
         return
     }
-    if live_count > 0 && !force && !if_idle {
+    if (live_count > 0 || state.starting_host_ids.len() > 0) && !force && !if_idle {
         let w = std.json.Writer.with_capacity(128)
         w.begin_object()
         w.key("sessions")

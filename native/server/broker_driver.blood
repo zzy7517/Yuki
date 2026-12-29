@@ -22,18 +22,46 @@ pub struct BrokerLiveAcp {
     pub client: AcpClient
 }
 
+/// Non-linear metadata for an in-flight asynchronous ACP `session.start`.
+pub struct BrokerPendingAcpMeta {
+    pub client_fd: i32
+    pub client_id: u64
+    pub req_id: i64
+    pub host_id: str
+    pub runtime_id: str
+    pub cwd: Option<str>
+    pub profile_id: Option<str>
+    pub restricted: bool
+    pub additional_directories: Vec<str>
+    pub rust_signature: str
+    pub model_opt: Option<str>
+    pub purpose_str: Option<str>
+    pub persisted_remote_seq: Option<i64>
+    pub started_at_ms: i64
+    pub acp_child: SysmonProcId
+}
+
+/// One in-flight non-blocking ACP `session.start` handshake owned by `BrokerDrivers`.
+pub struct BrokerPendingAcpOpen {
+    pub meta: BrokerPendingAcpMeta
+    pub opening: AcpOpening
+}
+
 /// Linear owner of all live external driver subprocesses managed by `yuki-server broker`:
 /// - Unbounded dynamic list of concurrent Blood Native ACP CLI processes (zero Node.js!)
+/// - Unbounded dynamic list of in-flight non-blocking ACP `session.start` handshakes
 /// - One lazily-spawned on-demand Node.js OAR adapter process (created ONLY when an OAR session starts)
 /// Blood's linear type system guarantees every live child process group is reaped on shutdown.
 pub struct BrokerDrivers {
     priv acp: Vec<BrokerLiveAcp>
+    priv pending_acp: Vec<BrokerPendingAcpOpen>
     pub oar_adapter: Option<BrokerOarAdapter>
 }
 
 pub fn BrokerDrivers.new() -> BrokerDrivers {
     BrokerDrivers {
         acp: [],
+        pending_acp: [],
         oar_adapter: .None,
     }
 }
@@ -42,7 +70,11 @@ pub fn BrokerDrivers.has_live(d: BrokerDrivers) -> bool {
     if d.oar_adapter is .Some(oa) && oa.alive {
         return true
     }
-    !d.acp.is_empty()
+    !d.acp.is_empty() || !d.pending_acp.is_empty()
+}
+
+pub fn BrokerDrivers.insert_pending_acp(mut d: BrokerDrivers, move entry: BrokerPendingAcpOpen) {
+    d.pending_acp.push(move entry)
 }
 
 priv fn unwrap_live_acp(move entry: BrokerLiveAcp) -> AcpClient {
@@ -79,10 +111,14 @@ pub fn BrokerDrivers.shutdown_all(
     move d: BrokerDrivers,
     mut registry: DriverRegistry,
 ) needs { std.sys.Process, std.sys.Clock } {
-    let BrokerDrivers { acp, oar_adapter } = move d
+    let BrokerDrivers { acp, pending_acp, oar_adapter } = move d
     for entry in move acp {
         let cli = unwrap_live_acp(move entry)
         let _ = cli.cancel_and_reap(mut registry, "disposed", 150u64)
+    }
+    for pend in move pending_acp {
+        let BrokerPendingAcpOpen { meta: _, opening } = move pend
+        opening.abort(mut registry)
     }
     match move oar_adapter {
         .Some(oa) => oa.shutdown(),
@@ -1913,13 +1949,38 @@ pub fn broker_dispatch_next_hold(
     }
 }
 
-/// Non-blockingly polls all live Blood ACP clients and (if spawned) the on-demand OAR adapter.
+/// Non-blockingly advances all pending ACP `session.start` handshakes and polls all live
+/// Blood ACP clients and (if spawned) the on-demand OAR adapter.
 /// Handles OAR adapter crash/SIGKILL isolation: ONLY OAR sessions are marked dead; active ACP
 /// sessions remain untouched and continue to completion.
 pub fn broker_poll_live_drivers(
     mut state: BrokerState,
     mut drivers: BrokerDrivers,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    // 0. Advance every pending non-blocking ACP `session.start` handshake in parallel.
+    // Client disconnects abort & reap immediately without publishing (Postmortem 095);
+    // deadlines are strictly enforced per-open (Postmortem 168).
+    let old_pending = std.mem.replace(mut drivers.pending_acp, [])
+    for pend in move old_pending {
+        let BrokerPendingAcpOpen { meta, opening } = move pend
+        if !broker_client_is_alive(state, meta.client_fd, meta.client_id) {
+            opening.abort(mut state.driver_registry)
+            broker_cancel_pending_acp_open(mut state, meta)
+            continue
+        }
+        match opening.poll(mut state.driver_registry, 0u64) {
+            .Pending { opening: next } => {
+                drivers.pending_acp.push(BrokerPendingAcpOpen { meta, opening: move next })
+            },
+            .Ready { client: acp_cli, events: init_events } => {
+                broker_complete_pending_acp_open(mut state, mut drivers, move meta, move acp_cli, init_events)
+            },
+            .Failed { error } => {
+                broker_fail_pending_acp_open(mut state, meta, "ACP spawn failed: ${error.format()}")
+            },
+        }
+    }
+
     // 1. Poll every live Blood Native ACP client session (unbounded concurrent sessions).
     let old_acp = std.mem.replace(mut drivers.acp, [])
     let collected_acp: Vec<(str, Vec<DriverEvent>)> = []

@@ -81,43 +81,30 @@ priv fn acp_reply_unhandled_request(mut child: std.sys.IoChild, id_raw: str, met
     let _ = acp_try_write_line(mut child, reply)
 }
 
-priv fn acp_read_line_until(
-    mut child: std.sys.IoChild,
-    mut stdout_buf: std.bytes.Bytes,
-    mut stderr_buf: AcpRedactedStderr,
-    deadline: u64,
-) -> str needs { std.sys.Clock } fails { ServerError } {
-    loop {
-        if std.sys.Clock.now() >= deadline {
-            fail ServerError.Timeout { context: "acp.read_stdout_line" }
-        }
-        match decode_line_frame(stdout_buf, ACP_MAX_LINE_BYTES)? {
-            .Ready { line, consumed } => {
-                stdout_buf.consume(consumed)
-                return line
-            },
-            .Incomplete => {
-                acp_drain_stderr(mut child, mut stderr_buf)
-                let now = std.sys.Clock.now()
-                if now >= deadline {
-                    fail ServerError.Timeout { context: "acp.read_stdout_line" }
-                }
-                let remaining = deadline - now
-                let step = if remaining > 25_000_000u64 { 25_000_000u64 } else { remaining }
-                let got: i64 = try {
-                    child.read_stdout_within(mut stdout_buf, step)?.to_i64()
-                } catch {
-                    std.sys.IoError { kind: .TimedOut, .. } => -1,
-                    err => fail io_err("acp.read_stdout", err),
-                }
-                if got == 0 {
-                    acp_drain_stderr(mut child, mut stderr_buf)
-                    fail ServerError.Process { detail: "unexpected EOF on ACP agent stdout" }
-                }
-                continue
-            },
-        }
-    }
+/// Result of one non-blocking handshake step on an in-flight `AcpOpening`.
+pub enum AcpOpenStep {
+    Pending { opening: AcpOpening }
+    Ready { client: AcpClient, events: Vec<DriverEvent> }
+    Failed { error: ServerError }
+}
+
+/// Non-blocking in-flight ACP process handshake (`initialize` -> `session/new` | `session/load`
+/// with deterministic refusal-retry and single shared deadline — Postmortem 168).
+/// Linearly owns the spawned `IoChild` until transitioned to `AcpClient` or aborted/reaped.
+pub struct AcpOpening {
+    pub host_id: str
+    pub child_pid: u32
+    pub deadline_ns: u64
+    priv child: std.sys.IoChild
+    priv stdout_buf: std.bytes.Bytes
+    priv stderr_buf: AcpRedactedStderr
+    priv req: DriverOpenRequest
+    priv early_raw: Vec<(str, str)>
+    priv machine: Option<AcpSessionMachine>
+    priv init_commands: Option<Vec<str>>
+    priv next_rpc_id: u64
+    priv open_rpc_id_str: str
+    priv attempts: u64
 }
 
 priv fn acp_extract_unsupported_option(error_data_raw: Option<str>) -> Option<str> {
@@ -207,16 +194,15 @@ priv fn acp_extract_session_id(result_raw: str) -> str fails { ServerError } {
     }
 }
 
-/// Spawns an ACP CLI process in its own process group (`own_group: true`), enforces
-/// single-driver reservation on `host_id`, negotiates `initialize` capabilities, and opens
-/// the session (`session/new` or gated `session/load` with deterministic option-refusal retry).
-pub fn AcpClient.spawn(
+/// Reserves `req.host_id` in `registry`, spawns the ACP child in its own process group,
+/// writes `initialize`, and returns a non-blocking `AcpOpening` handle sharing one open deadline.
+pub fn AcpOpening.start(
     mut registry: DriverRegistry,
     req: DriverOpenRequest,
     program: str,
     args: Vec<str>,
     timeout_ms: u64,
-) -> (AcpClient, Vec<DriverEvent>) needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> AcpOpening needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
     match registry.reserve(req.host_id, .Acp) {
         .Reserved => (),
         .AlreadyReserved { protocol, .. } => {
@@ -259,187 +245,324 @@ pub fn AcpClient.spawn(
     }
 
     let child_pid = child.pid()
-    let stdout_buf = std.bytes.Bytes.with_capacity(4096)
-    let stderr_buf = AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES)
-    let early_raw: Vec<(str,str)> = Vec.new()
-
     // Notifications and option retries share one budget through session/new or session/load.
-    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
-    // 1. Handshake: `initialize`
-    let init_id: u64 = 1
-    let init_id_str = "1"
-    let init_res: Result<(DriverCapabilities, Option<Vec<str>>), ServerError> = try {
-        acp_write_line(mut child, acp_encode_initialize(init_id, ACP_CLIENT_PROTOCOL_VERSION))?
-        let got_init = loop {
-            let line = acp_read_line_until(mut child, mut stdout_buf, mut stderr_buf, deadline)?
-            match acp_parse_frame(line)? {
-                .Response { id_raw, result_raw, error_code, error_message, .. } => {
-                    if id_raw == init_id_str {
-                        if error_code.is_some() || error_message.is_some() {
-                            let msg = match error_message {
-                                .Some(m) => m,
-                                .None => "initialize RPC error",
-                            }
-                            fail ServerError.Process { detail: "ACP initialize failed: $msg" }
-                        }
-                        let raw = match result_raw {
-                            .Some(r) => r,
-                            .None => fail ServerError.Framing { detail: "ACP initialize missing result" },
-                        }
-                        let parsed_caps = acp_parse_initialize_result(raw)?
-                        let parsed_cmds = acp_parse_available_commands_json(raw)
-                        break (move parsed_caps, move parsed_cmds)
-                    }
-                    continue
-                },
-                .Notification { method, params_raw } => {
-                    if method == "session/update" || method.starts_with("_lody/") {
-                        early_raw.push((method,params_raw))
-                    }
-                    continue
-                },
-                .Request { id_raw, method, .. } => {
-                    acp_reply_unhandled_request(mut child, id_raw, method)
-                    continue
-                },
-            }
-        }
-        .Ok(move got_init)
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let init_write_err: Option<ServerError> = try {
+        acp_write_line(mut child, acp_encode_initialize(1u64, ACP_CLIENT_PROTOCOL_VERSION))?
+        .None
     } catch {
-        err => .Err(err),
+        err => .Some(err),
+    }
+    if init_write_err is .Some(err) {
+        child.abort()
+        let _ = wait_pid_gone(child_pid, 1000)
+        let _ = registry.release(req.host_id)
+        fail err
     }
 
-    let (caps, init_commands) = match move init_res {
-        .Ok(c) => move c,
-        .Err(err) => {
-            child.abort()
-            let _ = wait_pid_gone(child_pid, 1000)
-            let _ = registry.release(req.host_id)
-            fail err
-        },
-    }
-
-    let machine = AcpSessionMachine.new(req.host_id.clone(), move caps)
-    machine.early_notifications = move early_raw
-
-    // 2. Open session (`session/new` or gated `session/load`) with deterministic option-refusal retry.
-    let cur_req = req.clone_req()
-    let next_rpc_id: u64 = 2
-    let open_res: Result<(str, Vec<DriverEvent>), ServerError> = try {
-        let attempts: u64 = 0
-        loop {
-            if attempts >= 8 {
-                fail ServerError.Process { detail: "ACP session open exceeded refusal retry bound" }
-            }
-            attempts += 1
-            let rpc_id = next_rpc_id
-            next_rpc_id += 1
-            let rpc_id_str = "$rpc_id"
-            let open_line = machine.plan_open_request(rpc_id, cur_req)?
-            acp_write_line(mut child, open_line)?
-
-            let attempt_outcome: Result<(str, Option<Vec<str>>), Option<str>> = loop {
-                let line = acp_read_line_until(mut child, mut stdout_buf, mut stderr_buf, deadline)?
-                match acp_parse_frame(line)? {
-                    .Response { id_raw, result_raw, error_code, error_message, error_data_raw } => {
-                        if id_raw == rpc_id_str {
-                            if error_code.is_some() || error_message.is_some() {
-                                if acp_extract_unsupported_option(error_data_raw) is .Some(refused_opt) {
-                                    break .Err(.Some(refused_opt))
-                                }
-                                let msg = match error_message {
-                                    .Some(m) => m,
-                                    .None => "session open RPC error",
-                                }
-                                fail ServerError.Process { detail: "ACP session open failed: $msg" }
-                            }
-                            let raw = match result_raw {
-                                .Some(r) => r,
-                                .None => fail ServerError.Framing { detail: "ACP session open missing result" },
-                            }
-                            let open_cmds = acp_parse_available_commands_json(raw)
-                            machine.config_options(std.json.Cursor.new(raw))
-                            let sid = match cur_req.resume_native_id {
-                                .Some(resume_id) => acp_extract_load_session_id(raw, resume_id)?,
-                                .None => acp_extract_session_id(raw)?,
-                            }
-                            break .Ok((sid, move open_cmds))
-                        }
-                        continue
-                    },
-                    .Notification { method, params_raw } => {
-                        let _ = machine.on_notification(method,params_raw,acp_now_ms())?
-                        continue
-                    },
-                    .Request { id_raw, method, .. } => {
-                        acp_reply_unhandled_request(mut child, id_raw, method)
-                        continue
-                    },
-                }
-            }
-
-            match move attempt_outcome {
-                .Ok((native_id, open_commands)) => {
-                    let open_now = acp_now_ms()
-                    let all_init = machine.bind_native_id(
-                        native_id.clone(),
-                        move init_commands,
-                        open_now,
-                    )?
-                    if move open_commands is .Some(ocmds) {
-                        all_init.push(machine.emit(.CommandsUpdated { commands: ocmds }, open_now))
-                    }
-                    break .Ok((native_id, all_init))
-                },
-                .Err(.Some(refused_opt)) => {
-                    match cur_req.plan_refusal_retry(refused_opt) {
-                        .Retry { next, .. } => {
-                            machine.early_notifications.clear()
-                            cur_req = next
-                            continue
-                        },
-                        .Refuse { reason } => {
-                            fail ServerError.InvalidArg { detail: "refused option '$refused_opt': $reason" }
-                        },
-                    }
-                },
-                .Err(.None) => {
-                    fail ServerError.Process { detail: "ACP session open failed" }
-                },
-            }
-        }
-    } catch {
-        err => .Err(err),
-    }
-
-    let (native_id, initial_events) = match move open_res {
-        .Ok(v) => v,
-        .Err(err) => {
-            child.abort()
-            let _ = wait_pid_gone(child_pid, 1000)
-            let _ = registry.release(req.host_id)
-            fail err
-        },
-    }
-
-    let _ = registry.activate(req.host_id, native_id)
-    let client = AcpClient {
+    AcpOpening {
         host_id: req.host_id.clone(),
         child_pid,
-        machine,
-        stderr_buf,
-        exited: false,
-        last_exit_code: .None,
-        last_signal: .None,
+        deadline_ns,
         child,
-        stdout_buf,
-        next_rpc_id,
-        pending: Map.new(),
-        next_expiry_ms: 0,
-        latest_goal_request: "",
-        active_turn_id: .None,
+        stdout_buf: std.bytes.Bytes.with_capacity(4096),
+        stderr_buf: AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES),
+        req: req.clone_req(),
+        early_raw: Vec.new(),
+        machine: .None,
+        init_commands: .None,
+        next_rpc_id: 2u64,
+        open_rpc_id_str: "",
+        attempts: 0u64,
     }
-    (move client, initial_events)
+}
+
+/// Aborts an in-flight `AcpOpening`, killing and reaping its process group and releasing its
+/// single-driver `DriverRegistry` reservation.
+pub fn AcpOpening.abort(
+    move opening: AcpOpening,
+    mut registry: DriverRegistry,
+) needs { std.sys.Process, std.sys.Clock } {
+    let AcpOpening {
+        host_id,
+        child_pid,
+        deadline_ns: _,
+        child,
+        stdout_buf: _,
+        stderr_buf: _,
+        req: _,
+        early_raw: _,
+        machine: _,
+        init_commands: _,
+        next_rpc_id: _,
+        open_rpc_id_str: _,
+        attempts: _,
+    } = move opening
+    child.abort()
+    let _ = wait_pid_gone(child_pid, 1000)
+    let _ = registry.release(host_id)
+}
+
+/// Advances an in-flight `AcpOpening` (`initialize` -> `session/new` | `session/load` + retries).
+/// Pass `wait_ns = 0` for strictly non-blocking event-loop polling. Enforces the single shared
+/// open deadline even under continuous notification floods (Postmortem 168), and on any error or
+/// timeout reaps the child process group and releases `registry`.
+pub fn AcpOpening.poll(
+    move opening: AcpOpening,
+    mut registry: DriverRegistry,
+    wait_ns: u64,
+) -> AcpOpenStep needs { std.sys.Process, std.sys.Clock } {
+    let first_read = true
+    let outcome: Result<Option<(str, Vec<DriverEvent>)>, ServerError> = try {
+        loop {
+            if std.sys.Clock.now() >= opening.deadline_ns {
+                fail ServerError.Timeout { context: "acp.read_stdout_line" }
+            }
+            match decode_line_frame(opening.stdout_buf, ACP_MAX_LINE_BYTES)? {
+                .Ready { line, consumed } => {
+                    opening.stdout_buf.consume(consumed)
+                    let frame = acp_parse_frame(line)?
+                    if opening.machine is .None {
+                        match frame {
+                            .Response { id_raw, result_raw, error_code, error_message, .. } => {
+                                if id_raw == "1" {
+                                    if error_code.is_some() || error_message.is_some() {
+                                        let msg = match error_message {
+                                            .Some(m) => m,
+                                            .None => "initialize RPC error",
+                                        }
+                                        fail ServerError.Process { detail: "ACP initialize failed: $msg" }
+                                    }
+                                    let raw = match result_raw {
+                                        .Some(r) => r,
+                                        .None => fail ServerError.Framing { detail: "ACP initialize missing result" },
+                                    }
+                                    let parsed_caps = acp_parse_initialize_result(raw)?
+                                    let parsed_cmds = acp_parse_available_commands_json(raw)
+                                    let machine = AcpSessionMachine.new(opening.req.host_id.clone(), move parsed_caps)
+                                    machine.early_notifications = std.mem.take(mut opening.early_raw)
+                                    opening.init_commands = move parsed_cmds
+                                    opening.attempts = 1
+                                    let rpc_id = opening.next_rpc_id
+                                    opening.next_rpc_id += 1
+                                    opening.open_rpc_id_str = "$rpc_id"
+                                    let open_line = machine.plan_open_request(rpc_id, opening.req)?
+                                    acp_write_line(mut opening.child, open_line)?
+                                    opening.machine = .Some(move machine)
+                                }
+                                continue
+                            },
+                            .Notification { method, params_raw } => {
+                                if method == "session/update" || method.starts_with("_lody/") {
+                                    opening.early_raw.push((method, params_raw))
+                                }
+                                continue
+                            },
+                            .Request { id_raw, method, .. } => {
+                                acp_reply_unhandled_request(mut opening.child, id_raw, method)
+                                continue
+                            },
+                        }
+                    } else {
+                        let .Some(machine) = std.mem.take(mut opening.machine) else {
+                            fail ServerError.Assertion { detail: "missing ACP session machine" }
+                        }
+                        match frame {
+                            .Response { id_raw, result_raw, error_code, error_message, error_data_raw } => {
+                                if id_raw == opening.open_rpc_id_str {
+                                    if error_code.is_some() || error_message.is_some() {
+                                        if acp_extract_unsupported_option(error_data_raw) is .Some(refused_opt) {
+                                            match opening.req.plan_refusal_retry(refused_opt) {
+                                                .Retry { next, .. } => {
+                                                    if opening.attempts >= 8 {
+                                                        opening.machine = .Some(move machine)
+                                                        fail ServerError.Process { detail: "ACP session open exceeded refusal retry bound" }
+                                                    }
+                                                    opening.attempts += 1
+                                                    machine.early_notifications.clear()
+                                                    opening.req = next
+                                                    let rpc_id = opening.next_rpc_id
+                                                    opening.next_rpc_id += 1
+                                                    opening.open_rpc_id_str = "$rpc_id"
+                                                    let open_line = machine.plan_open_request(rpc_id, opening.req)?
+                                                    acp_write_line(mut opening.child, open_line)?
+                                                    opening.machine = .Some(move machine)
+                                                    continue
+                                                },
+                                                .Refuse { reason } => {
+                                                    opening.machine = .Some(move machine)
+                                                    fail ServerError.InvalidArg { detail: "refused option '$refused_opt': $reason" }
+                                                },
+                                            }
+                                        }
+                                        let msg = match error_message {
+                                            .Some(m) => m,
+                                            .None => "session open RPC error",
+                                        }
+                                        opening.machine = .Some(move machine)
+                                        fail ServerError.Process { detail: "ACP session open failed: $msg" }
+                                    }
+                                    let raw = match result_raw {
+                                        .Some(r) => r,
+                                        .None => {
+                                            opening.machine = .Some(move machine)
+                                            fail ServerError.Framing { detail: "ACP session open missing result" }
+                                        },
+                                    }
+                                    let open_cmds = acp_parse_available_commands_json(raw)
+                                    machine.config_options(std.json.Cursor.new(raw))
+                                    let native_id = match opening.req.resume_native_id {
+                                        .Some(resume_id) => acp_extract_load_session_id(raw, resume_id)?,
+                                        .None => acp_extract_session_id(raw)?,
+                                    }
+                                    let open_now = acp_now_ms()
+                                    let all_init = machine.bind_native_id(
+                                        native_id.clone(),
+                                        std.mem.take(mut opening.init_commands),
+                                        open_now,
+                                    )?
+                                    if move open_cmds is .Some(ocmds) {
+                                        all_init.push(machine.emit(.CommandsUpdated { commands: ocmds }, open_now))
+                                    }
+                                    opening.machine = .Some(move machine)
+                                    break .Ok(.Some((native_id, all_init)))
+                                }
+                                opening.machine = .Some(move machine)
+                                continue
+                            },
+                            .Notification { method, params_raw } => {
+                                let notif_res: Result<(), ServerError> = try {
+                                    let _ = machine.on_notification(method, params_raw, acp_now_ms())?
+                                    .Ok(())
+                                } catch {
+                                    err => .Err(err),
+                                }
+                                opening.machine = .Some(move machine)
+                                match notif_res {
+                                    .Ok(()) => continue,
+                                    .Err(err) => fail err,
+                                }
+                            },
+                            .Request { id_raw, method, .. } => {
+                                acp_reply_unhandled_request(mut opening.child, id_raw, method)
+                                opening.machine = .Some(move machine)
+                                continue
+                            },
+                        }
+                    }
+                },
+                .Incomplete => {
+                    acp_drain_stderr(mut opening.child, mut opening.stderr_buf)
+                    let now = std.sys.Clock.now()
+                    if now >= opening.deadline_ns {
+                        fail ServerError.Timeout { context: "acp.read_stdout_line" }
+                    }
+                    let step = if first_read {
+                        first_read = false
+                        let remaining = opening.deadline_ns - now
+                        if wait_ns > remaining { remaining } else { wait_ns }
+                    } else {
+                        0u64
+                    }
+                    let got: i64 = try {
+                        opening.child.read_stdout_within(mut opening.stdout_buf, step)?.to_i64()
+                    } catch {
+                        std.sys.IoError { kind: .TimedOut, .. } => -1,
+                        err => fail io_err("acp.read_stdout", err),
+                    }
+                    if got == 0 {
+                        acp_drain_stderr(mut opening.child, mut opening.stderr_buf)
+                        fail ServerError.Process { detail: "unexpected EOF on ACP agent stdout" }
+                    }
+                    if got < 0 {
+                        break .Ok(.None)
+                    }
+                    continue
+                },
+            }
+        }
+    } catch {
+        err => .Err(err),
+    }
+
+    match move outcome {
+        .Err(err) => {
+            opening.abort(mut registry)
+            .Failed { error: err }
+        },
+        .Ok(.None) => .Pending { opening: move opening },
+        .Ok(.Some((native_id, init_events))) => {
+            let AcpOpening {
+                host_id,
+                child_pid,
+                deadline_ns: _,
+                child,
+                stdout_buf,
+                stderr_buf,
+                req: _,
+                early_raw: _,
+                machine: machine_opt,
+                init_commands: _,
+                next_rpc_id,
+                open_rpc_id_str: _,
+                attempts: _,
+            } = move opening
+            let .Some(machine) = move machine_opt else {
+                child.abort()
+                let _ = wait_pid_gone(child_pid, 1000)
+                let _ = registry.release(host_id)
+                return .Failed { error: ServerError.Assertion { detail: "missing ACP session machine on ready" } }
+            }
+            let _ = registry.activate(host_id, native_id)
+            let client = AcpClient {
+                host_id,
+                child_pid,
+                machine,
+                stderr_buf,
+                exited: false,
+                last_exit_code: .None,
+                last_signal: .None,
+                child,
+                stdout_buf,
+                next_rpc_id,
+                pending: Map.new(),
+                next_expiry_ms: 0,
+                latest_goal_request: "",
+                active_turn_id: .None,
+            }
+            .Ready { client: move client, events: init_events }
+        },
+    }
+}
+
+/// Spawns an ACP CLI process in its own process group (`own_group: true`), enforces
+/// single-driver reservation on `host_id`, negotiates `initialize` capabilities, and opens
+/// the session (`session/new` or gated `session/load` with deterministic option-refusal retry).
+pub fn AcpClient.spawn(
+    mut registry: DriverRegistry,
+    req: DriverOpenRequest,
+    program: str,
+    args: Vec<str>,
+    timeout_ms: u64,
+) -> (AcpClient, Vec<DriverEvent>) needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let opening = AcpOpening.start(mut registry, req, program, args, timeout_ms)?
+    loop {
+        let now = std.sys.Clock.now()
+        let step = if now >= opening.deadline_ns {
+            0u64
+        } else {
+            let remaining = opening.deadline_ns - now
+            if remaining > 25_000_000u64 { 25_000_000u64 } else { remaining }
+        }
+        match opening.poll(mut registry, step) {
+            .Pending { opening: next } => {
+                opening = move next
+                continue
+            },
+            .Ready { client, events } => return (move client, events),
+            .Failed { error } => fail error,
+        }
+    }
 }
 
 /// Dispatches an ACP `session/prompt` turn with optional multimodal image blocks.

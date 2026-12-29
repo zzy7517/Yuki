@@ -2,10 +2,10 @@
 /**
  * N0 Baseline & N3 Paired Benchmark Harness for Yuki Server (Node vs Blood).
  * - Default mode: full N0 Node.js baseline.
- * - `--backend node|blood|both [--quick] [--json] [--json-out <file>]`: paired Node vs Blood
- *   benchmark driving the EXACT same mock ACP agent fixture (`--acp-worker`) on the same
- *   machine and temp root (cold startup, first meaningful event latency, 1 & 20 concurrent
- *   sessions idle/active, full process-tree Linux PSS in KiB/MiB, 0 dropped events, 0 orphans).
+ * - `--backend node|blood|both [--sessions 1,20,100] [--quick] [--json] [--json-out <file>]`:
+ *   paired Node vs Blood benchmark driving the EXACT same mock ACP agent fixture (`--acp-worker`)
+ *   on the same machine and temp root (cold startup, first meaningful event latency, 1 / 20 / 100
+ *   concurrent sessions idle/active, full process-tree Linux PSS in KiB/MiB, 0 dropped, 0 orphans).
  * - `--compare [--rounds 2] [--sessions 1] [--acp]`: round-interleaved Node vs Blood-OAR
  *   (and optional Blood-ACP) comparison. Build "node scripts/native.mjs server:build" first.
  *
@@ -2269,7 +2269,7 @@ async function benchConcurrencyTier({
     const droppedEvents = totalExpectedEvents - deliveredEvents;
 
     await worker.command("release_project", { projectId: project.id }, 60_000);
-    const releaseDeadline = Date.now() + 30_000;
+    const releaseDeadline = Date.now() + 60_000;
     while (Date.now() < releaseDeadline) {
       const st = await worker.command("broker_status");
       const snapNow = trackTree(worker, scen);
@@ -2416,6 +2416,39 @@ export function parseBackendFlag(argv) {
     );
   }
   return value;
+}
+
+export function parsePairedSessionsFlag(argv) {
+  const idx = argv.indexOf("--sessions");
+  if (idx === -1) {
+    return null;
+  }
+  const raw = argv[idx + 1];
+  if (raw === undefined || raw.trim() === "") {
+    throw new Error(
+      "Expected comma-separated positive integers for --sessions (e.g. --sessions 1,20,100)",
+    );
+  }
+  const parts = raw.split(",").map((part) => part.trim());
+  const tiers = [];
+  const seen = new Set();
+  for (const part of parts) {
+    if (!/^\d+$/u.test(part)) {
+      throw new Error(`Invalid --sessions entry ${JSON.stringify(part)}`);
+    }
+    const n = Number(part);
+    if (!Number.isSafeInteger(n) || n < 1) {
+      throw new Error(`Expected positive integer in --sessions, got ${part}`);
+    }
+    if (!seen.has(n)) {
+      seen.add(n);
+      tiers.push(n);
+    }
+  }
+  if (tiers.length === 0) {
+    throw new Error("Expected at least one session tier for --sessions");
+  }
+  return tiers;
 }
 
 async function benchPairedColdStart({
@@ -2715,7 +2748,7 @@ async function benchPairedConcurrencyTier({
       totalExpectedEvents - Math.min(deliveredEvents, wireDelivered);
 
     await worker.command("release_project", { projectId: project.id }, 60_000);
-    const releaseDeadline = Date.now() + 30_000;
+    const releaseDeadline = Date.now() + 60_000;
     while (Date.now() < releaseDeadline) {
       const st = await worker.command("broker_status");
       const snapNow = trackTree(worker, scen);
@@ -2828,14 +2861,16 @@ function printPairedBackendSummary(report) {
   }
   console.log("");
 
+  const tiersLabel = report.profile.concurrencyTiers.join(", ");
   console.log(
-    "[3] Concurrent Sessions (1 & 20) — Whole Process-Tree Linux PSS",
+    `[3] Concurrent Sessions (${tiersLabel}) — Whole Process-Tree Linux PSS`,
   );
   for (const tier of concurrency) {
     const b = tier.backend;
     console.log(
-      `  ${b.padEnd(5)} N=${String(tier.sessionCount).padStart(2)} | ` +
-        `Procs=${String(tier.idle.processCount).padStart(2)} | ` +
+      `  ${b.padEnd(5)} N=${String(tier.sessionCount).padStart(3)} | ` +
+        `Procs=${String(tier.idle.processCount).padStart(3)} | ` +
+        `OpenAll=${tier.openAllSessionsMs} ms | ` +
         `Idle=${tier.idle.totalPssMb} MiB (${tier.idle.totalPssKb} KiB) [Host=${tier.idle.hostPssMb} | Broker=${tier.idle.brokerPssMb} (${tier.idle.brokerPssKb} KiB) | Children=${tier.idle.childrenPssMb} (${tier.idle.childrenPssKb} KiB)] | ` +
         `Peak=${tier.activePeak.totalPssMb} MiB (${tier.activePeak.totalPssKb} KiB) | ` +
         `Burst=${tier.activeBurstMs} ms (${tier.throughputEventsPerSec} ev/s) | ` +
@@ -3143,11 +3178,12 @@ async function runBenchmarkMain(argv) {
       const acpRuntimePath = writeBenchAcpRuntimeAdapter(
         join(rootDir, "fixtures"),
       );
+      const explicitSessions = parsePairedSessionsFlag(argv);
       const pairedProfile = quick
         ? {
             coldStartIterations: 2,
             warmIterations: 5,
-            concurrencyTiers: [1, 5],
+            concurrencyTiers: explicitSessions ?? [1, 5],
             eventsPerSession: 10,
             streamDelayMs: 25,
             payloadBytes: 128,
@@ -3155,7 +3191,7 @@ async function runBenchmarkMain(argv) {
         : {
             coldStartIterations: 5,
             warmIterations: 20,
-            concurrencyTiers: [1, 20],
+            concurrencyTiers: explicitSessions ?? [1, 20, 100],
             eventsPerSession: 20,
             streamDelayMs: 25,
             payloadBytes: 128,

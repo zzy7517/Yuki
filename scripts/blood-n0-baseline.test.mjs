@@ -13,6 +13,7 @@ import {
   checkSessionPieces,
   compareOptions,
   ownsProcess,
+  parsePairedSessionsFlag,
   verifyRoute,
   makeScenario,
   measureStream,
@@ -185,4 +186,26 @@ test("process tree and cleanup ignore commands reading the scenario and other ro
   assert.equal(ownsProcess([...agent.slice(0, 3), `${dir}0/repo`], dir), false);
   assert.equal(ownsProcess(["bash", "-c", `cat ${dir}/data/log`], dir), false);
   assert.equal(ownsProcess(["cat", script, join(dir, "data/log")], dir), false);
+});
+
+test("paired benchmark parses --sessions 1,20,100 tiers and rejects invalid lists", () => {
+  assert.equal(parsePairedSessionsFlag([]), null);
+  assert.deepEqual(
+    parsePairedSessionsFlag(["--sessions", "1,20,100"]),
+    [1, 20, 100],
+  );
+  assert.deepEqual(
+    parsePairedSessionsFlag(["--sessions", "20, 1, 20"]),
+    [20, 1],
+  );
+  for (const args of [
+    ["--sessions"],
+    ["--sessions", ""],
+    ["--sessions", "0"],
+    ["--sessions", "1,abc"],
+    ["--sessions", "1,-5"],
+    ["--sessions", "1.5"],
+  ]) {
+    assert.throws(() => parsePairedSessionsFlag(args), /sessions/iu);
+  }
 });
