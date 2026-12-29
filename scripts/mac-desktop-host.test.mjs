@@ -622,6 +622,47 @@ test("the relocated host loads its real entry and local broker outside the works
   renameSync(runtime, moved);
   const version = checkHostEntry(process.execPath, moved, dir);
   assert.match(version, /^\d+\.\d+\.\d+/u);
+  const shim = spawnSync(
+    process.execPath,
+    [join(moved, "src/sessions/blood/task-shim.mjs"), join(dir, "unused.sock")],
+    {
+      cwd: dir,
+      env: { HOME: dir, PATH: "/usr/bin:/bin" },
+      input: "",
+      encoding: "utf8",
+      timeout: 10_000,
+    },
+  );
+  assert.equal(shim.status, 0, shim.stderr);
+  if (process.platform !== "win32") {
+    const fallback = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "--input-type=module",
+        "-e",
+        `
+        import { pathToFileURL } from "node:url";
+        import { LocalDaemon } from "./src/local-daemon/index.ts";
+        const daemon = new LocalDaemon({
+          dataDir: process.env.HOME, primaryId: "host", store: { run: () => ({changes: 0}) },
+          options: { backend: "blood", bloodServerBin: process.execPath, fingerprint: "packaged", runtimeAdapters: {mode: "auto",env:{PATH:""}} },
+        });
+        const launch = await daemon.resolveBloodLaunch({runtime:"codex",model:null}, {machineId:null,model:null});
+        if (launch?.driverProtocol !== "oar") throw new Error("Missing adapter fallback");
+        await import(pathToFileURL(launch.oarArgs[2]).href);
+      `,
+      ],
+      {
+        cwd: moved,
+        env: { HOME: dir, PATH: "/usr/bin:/bin" },
+        encoding: "utf8",
+        timeout: 10_000,
+      },
+    );
+    assert.equal(fallback.status, 0, fallback.stderr);
+  }
 });
 
 test("desktop launch keeps the first startup error before a long stack trace", (t) => {

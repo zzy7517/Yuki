@@ -580,6 +580,36 @@ describe.skipIf(process.platform === "win32")(
       45_000,
     );
 
+    it("isolates the version probe as well as startup in auto and forced ACP mode", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "yuki-probe-"));
+      cleanups.push(() => {
+        rmSync(dir, { recursive: true, force: true });
+      });
+      writeWrapperCli(dir, "codex", "codex 0.114.0");
+      writeFileSync(
+        join(dir, "acp-extension-codex"),
+        `#!/bin/sh
+[ "$1" = --version ] && [ "$CODEX_HOME" = "$EXPECTED_PROFILE" ] && [ -z "$OPENAI_API_KEY" ] || exit 1
+echo "acp-extension-codex 1.12.0"
+`,
+        { mode: 0o755 },
+      );
+      for (const mode of ["auto", "acp"] as const) {
+        const launch = await resolveHostBloodAdapterLaunch("codex", {
+          profileHome: dir,
+          config: {
+            mode,
+            env: {
+              PATH: dir,
+              EXPECTED_PROFILE: dir,
+              OPENAI_API_KEY: "host-only",
+            },
+          },
+        });
+        expect(launch?.hasProfileEnv).toBe(true);
+      }
+    });
+
     bloodTest(
       "account switching (profileId A -> B) isolates CODEX_HOME & CLAUDE_CONFIG_DIR through Blood ACP with zero credential bleed, and Leader restricted: true enforces yuki-only MCP + fails closed when unverified",
       async () => {
@@ -914,6 +944,19 @@ describe.skipIf(process.platform === "win32")(
         "bare-acp-peer 1.0.0",
         { command: process.execPath, args: [mockAcpAgentPath] },
       );
+      await expect(
+        resolveHostBloodAdapterLaunch("codex", {
+          config: {
+            mode: "auto",
+            env: emptyEnv,
+            overrides: { codex: { command: acpPeerBin } },
+          },
+          restricted: true,
+        }),
+      ).rejects.toMatchObject({
+        code: "leader_unsupported",
+        fallbackToOar: false,
+      });
       const bareResolved = await resolveHostBloodAdapterLaunch("acp", {
         config: {
           mode: "acp",

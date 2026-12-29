@@ -127,7 +127,7 @@ export class SessionToolServers {
     return names;
   }
 
-  /** The Blood adapter needs only the task's own credential-free Yuki bridge. */
+  /** Only a task, swarm or actual Leader chat gets the private Yuki bridge. */
   async acquireTaskBridge(
     record: SessionRecord,
     leader: boolean,
@@ -140,6 +140,7 @@ export class SessionToolServers {
   > {
     if (
       record.taskId === null &&
+      !(leader && record.purpose === "chat" && this.isLeader(record)) &&
       (record.conversationId === null ||
         this.store.value(
           "SELECT 1 FROM conversation WHERE id = ? AND swarm_id IS NOT NULL",

@@ -93,6 +93,10 @@ Blood Broker 收到运行时的取消确认后才清除当前轮和待审批项�
 
 本机启用 Blood Broker 且具备 `session.engineV1` 时，[会话入口](../../apps/host/src/sessions/turns.ts)通过 [BloodSessionClient](../../apps/host/src/sessions/blood-engine.ts) 优先按已持久化的运行时会话与游标接回。仅在会话尚未创建或 Broker 明确报告不存在时启动驱动。运行中的取消须携带轮次标识。终批回滚后，Host 自动请求一次补交，持续失败会结束本次等待并保留待交账目。下次输入前先补账，不能重发工具调用。[Broker](../../native/server/broker_rpc.blood) 在旧轮未结清时拒绝会启动新轮的输入。通过 `node scripts/native.mjs server:test` 验证客户端重启接回、账本恢复和取消归属。
 
+[本机驱动选择](../../apps/host/src/local-daemon/index.ts)对聊天、任务和[定时计划](../../apps/host/src/schedules/blood-runner.ts)使用同一入口。计划仅检查本机归属，由会话按账号与权限选择实际驱动。默认自动模式下，未验证 Leader 权限的 ACP Adapter 不参与受限驱动选择，仍由原驱动强制检查沙箱。其余自动探测只在可执行文件缺失时回退。强制 ACP 或显式指定 Adapter 时，无法保证权限则拒绝启动。[版本探测](../../apps/host/src/runtime-adapters.ts)与正式启动使用相同的隔离账号环境。
+
+任务、蜂群和全局 Leader 聊天的原生 ACP 驱动要求 Broker 声明 `session.acpTaskMcpV1`。Host 保管 HTTP 凭据，Broker 通过 ACP 的 `mcpServers` 只注入本次会话的 `yuki` 工具。接回时先核对身份和游标，再切换私有套接字链接。[工具中继](../../apps/host/src/sessions/blood/task-shim.mjs)在断开时拒绝未决请求，不重发已提交的操作。驱动退出时释放链接。见[正式入口回归](../../apps/host/test/blood-cp1-formal-host.test.ts)。
+
 Host 在 [BloodSessionClient](../../apps/host/src/sessions/blood-engine.ts) 统一校验连接代次，组织启动、接回与释放。各模块按状态的存续时间划分。
 
 - [驱动](../../apps/host/src/sessions/blood/drivers.ts)保存启动身份和任务工具的连接。即使数据库级联删除了会话，仍能按原作用域回收驱动。

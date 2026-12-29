@@ -146,6 +146,7 @@ if (args.includes("--acp")) {
           networkAccess: false,
         },
         approvalPolicy: params.approvalPolicy,
+        reasoningEffort: params.config?.model_reasoning_effort,
         approvalsReviewer: params.approvalsReviewer,
       };
     } else if (method === "turn/start") {
@@ -154,6 +155,32 @@ if (args.includes("--acp")) {
       send({ method: "turn/started", params: { threadId, turn } });
       const input = JSON.stringify(params.input);
       const rejoined = input.includes("BLOOD_TASK_REBIND");
+      const greeting = input.includes("你好");
+      if (
+        greeting &&
+        (!taskTools ||
+          process.env.OPENAI_API_KEY ||
+          !process.env.CODEX_HOME ||
+          !args.includes('sandbox_mode="read-only"'))
+      ) {
+        throw new Error("Leader lost its private tools, profile or sandbox");
+      }
+      if (greeting) {
+        await reportTask(taskTools, true);
+        send({
+          method: "item/completed",
+          params: {
+            threadId,
+            turnId: turn.id,
+            item: {
+              id: "leader-answer",
+              type: "agentMessage",
+              text: "你好，Leader",
+              phase: "final_answer",
+            },
+          },
+        });
+      }
       if (taskTools && (rejoined || input.includes("BLOOD_TASK_MCP"))) {
         await reportTask(taskTools, rejoined);
       }

@@ -1015,7 +1015,26 @@ export async function resolveAdapterLaunchPlan(
     assertAdapterLeaderAllowed(runtime, options.leaderEnforcement);
   }
 
-  const found = await discoverRuntimeAdapter(runtime, options);
+  const leaderExtraEnv: Record<string, string> = restricted
+    ? {
+        [LEADER_ENV_MARKER]: "1",
+        ...(runtime === "codex" ? { YUKI_CODEX_SANDBOX: "read-only" } : {}),
+      }
+    : {};
+
+  // A version probe executes adapter code and must use the launch profile too.
+  const isolated =
+    options.profileHome === undefined
+      ? undefined
+      : await buildIsolatedAdapterEnv(runtime, options.profileHome, {
+          inherited: options.env,
+          extraEnv: { ...options.extraEnv, ...leaderExtraEnv },
+          scrubProcessInjection: options.scrubProcessInjection,
+        });
+  const found = await discoverRuntimeAdapter(
+    runtime,
+    isolated === undefined ? options : { ...options, env: isolated.env },
+  );
   if (found.kind === "missing") {
     throw new AdapterDependencyError(
       "adapter_missing",
@@ -1028,15 +1047,6 @@ export async function resolveAdapterLaunchPlan(
     throw new AdapterDependencyError("adapter_invalid", runtime, found.detail);
   }
 
-  const leaderExtraEnv: Record<string, string> = restricted
-    ? {
-        [LEADER_ENV_MARKER]: "1",
-        ...(found.runtime === "codex"
-          ? { YUKI_CODEX_SANDBOX: "read-only" }
-          : {}),
-      }
-    : {};
-
   const bloodStart: BloodAcpStartOptions = {
     driverProtocol: "acp",
     acpCommand: found.executable,
@@ -1047,16 +1057,7 @@ export async function resolveAdapterLaunchPlan(
       : { timeoutMs: options.startTimeoutMs }),
   };
 
-  if (options.profileHome !== undefined) {
-    const isolated = await buildIsolatedAdapterEnv(
-      runtime,
-      options.profileHome,
-      {
-        inherited: options.env,
-        extraEnv: { ...options.extraEnv, ...leaderExtraEnv },
-        scrubProcessInjection: options.scrubProcessInjection,
-      },
-    );
+  if (isolated !== undefined) {
     return {
       runtime: found.runtime,
       transport: found.transport,
@@ -1112,7 +1113,7 @@ export interface RuntimeAdapterRoutingConfig extends AdapterDiscoveryOptions {
    *   (`opencode`, `antigravity`, `grok`, `vibe`, `codebuddy`, `devin`, `kimi`), and
    *   `acp.<slug>` runtimes directly through Blood ACP when their adapter/CLI is
    *   installed or explicitly overridden; leaves unmigrated Tier-2/3 or uninstalled
-   *   adapters on the existing path.
+   *   adapters and Leaders without verified ACP restrictions on the existing path.
    * - `"acp"`: fail-closed Blood ACP mode — missing/invalid adapters throw
    *   `AdapterDependencyError` (`fallbackToOar: false`) and NEVER fall back to OAR.
    * - `"oar"`: explicitly disables adapter routing (emergency rollback).
@@ -1238,44 +1239,33 @@ export async function resolveHostBloodAdapterLaunch(
   const leaderEnforcement =
     options.leaderEnforcement ?? config?.leaderEnforcement;
 
-  if (mode === "acp" || hasExplicitOverride) {
-    const plan = await resolveAdapterLaunchPlan(runtime, {
+  if (mode === "auto" && !hasExplicitOverride) {
+    // Installation alone cannot attest a Leader sandbox. Keep this launch on
+    // the existing restricted driver, which verifies the runtime's policy.
+    if (
+      options.restricted === true &&
+      leaderEnforcement !== "verified" &&
+      LEADER_ELIGIBLE_RUNTIMES.has(runtime)
+    ) {
+      return null;
+    }
+    // Check paths without executing unisolated code.
+    const found = await discoverRuntimeAdapter(runtime, {
       ...config,
       env,
-      profileHome: options.profileHome,
-      extraEnv: options.extraEnv,
-      restricted: options.restricted,
-      leaderEnforcement,
-      startTimeoutMs: config?.startTimeoutMs,
+      probeVersion: false,
     });
-    return toHostBloodAdapterLaunch(plan, options.model, leaderEnforcement);
+    if (found.kind === "missing") {
+      return null;
+    }
   }
-
-  const found = await discoverRuntimeAdapter(runtime, {
-    ...config,
-    env,
-  });
-  if (found.kind === "missing") {
-    return null;
-  }
-  if (found.kind === "invalid") {
-    throw new AdapterDependencyError("adapter_invalid", runtime, found.detail);
-  }
-
-  // Adapter is installed & verified: never silently downgrade to OAR on isolation/Leader checks.
   const plan = await resolveAdapterLaunchPlan(runtime, {
     ...config,
     env,
-    probeVersion: false,
     profileHome: options.profileHome,
     extraEnv: options.extraEnv,
     restricted: options.restricted,
     leaderEnforcement,
-    startTimeoutMs: config?.startTimeoutMs,
   });
-  return toHostBloodAdapterLaunch(
-    { ...plan, version: found.version },
-    options.model,
-    leaderEnforcement,
-  );
+  return toHostBloodAdapterLaunch(plan, options.model, leaderEnforcement);
 }

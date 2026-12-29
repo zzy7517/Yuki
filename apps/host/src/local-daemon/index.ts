@@ -132,7 +132,6 @@ interface LegacyGeneration {
 
 const hereDir = dirname(fileURLToPath(import.meta.url));
 const hostRootDir = resolvePath(hereDir, "..", "..");
-const repoRootDir = resolvePath(hostRootDir, "..", "..");
 const brokerEntry = join(hereDir, "broker-main.ts");
 const tsxLoader = ((): string => {
   try {
@@ -568,11 +567,7 @@ export class LocalDaemon {
       };
     }
     const oarAdapterPath = join(
-      repoRootDir,
-      "apps",
-      "remote",
-      "src",
-      "daemon",
+      dirname(createRequire(import.meta.url).resolve("@yuki/remote/daemon")),
       "oar-adapter.ts",
     );
     const oarArgs = [

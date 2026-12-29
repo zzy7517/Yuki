@@ -239,3 +239,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 188  | 2026-12-30 | [独立主机遗漏自动调度且可能串用计划结果](188-standalone-schedule-ownership.md)                                                         | Wave 6 验收       |
 | 189  | 2026-12-30 | [仅设置自定义 ACP 命令时计划与聊天选择了不同驱动](189-schedule-runtime-selection.md)                                                   | Wave 6 验收       |
 | 190  | 2026-12-30 | [原生 ACP 任务未收到所属会话的 Yuki 工具](190-acp-task-tool-bridge.md)                                                                 | Wave 6 验收       |
+| 191  | 2026-12-30 | [自动选路让 Codex Leader 的首条回复无法启动](191-codex-leader-launch.md)                                                               | Wave 6 验收       |

@@ -315,6 +315,7 @@ describe.skipIf(process.platform === "win32")(
             backend: "blood",
             bloodServerBin,
             loginShell: false,
+            runtimeAdapters: { mode: "auto", env: { PATH: dir } },
             root: join(dir, "broker"),
           },
         });
@@ -449,10 +450,57 @@ describe.skipIf(process.platform === "win32")(
         const { attached } = await sessions.blood.reattach(restricted.record);
         expect(attached).toMatchObject({ profileId: b, restricted: true });
         await sessions.blood.dispose(restricted.record);
-        writeFileSync(join(cwd, "unsafe"), "");
+        // An installed but unattested adapter cannot replace Codex's verified
+        // read-only path. A Leader must retain its profile and private tools.
+        await client.call<AgentResults["update"]>("agents", "update", {
+          agentId: agent.id,
+          model: "codex:gpt-5.6-luna",
+          thinkingLevel: "high",
+        });
         const { globalLeader } = await client.call<
           ConversationResults["ensureGlobalLeader"]
         >("conversations", "ensureGlobalLeader", { agentId: agent.id });
+        const conversationId = globalLeader.conversationId;
+        const target = `conversations.${conversationId}`;
+        await followTarget(client, target);
+        for (const installed of [false, true]) {
+          if (installed) {
+            writeFileSync(
+              join(dir, "acp-extension-codex"),
+              "#!/bin/sh\nexit 1\n",
+              { mode: 0o755 },
+            );
+          }
+          const sent = await client.call<ConversationResults["send"]>(
+            "conversations",
+            "send",
+            { conversationId, text: "你好" },
+          );
+          const replyId = requirePresent(sent.replies[0], "Leader reply").id;
+          await vi.waitFor(
+            () => {
+              const reply = section<TimelineSection>(
+                client,
+                target,
+                "timeline",
+              )?.messages.find((row) => row.id === replyId);
+              expect(reply).toMatchObject({
+                status: "done",
+                text: "你好，Leader",
+              });
+            },
+            { timeout: 10_000 },
+          );
+          expect(sessions.blood.drivers.list()).toContainEqual(
+            expect.objectContaining({
+              conversationId,
+              profileId: b,
+              restricted: true,
+            }),
+          );
+          await sessions.clearConversation(conversationId);
+        }
+        writeFileSync(join(cwd, "unsafe"), "");
         const leader = sessions.ensure(
           second,
           globalLeader.conversationId,
