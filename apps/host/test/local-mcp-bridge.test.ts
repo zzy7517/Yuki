@@ -14,12 +14,12 @@ import {
   type Runtime,
   type SessionOptions,
 } from "@botiverse/oar";
-import { serveMcpTools } from "@botiverse/oar/mcp";
 import { scriptedRuntime } from "@botiverse/oar/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   bridgeLocalMcpServers,
   bridgeLocalTools,
+  serveMcpTools,
   type LocalMcpServerConfig,
 } from "@yuki/mcp-bridge";
 import { World, registryOf } from "./world";

@@ -1,6 +1,6 @@
 import type { TaskRuntime } from "./task-runtime";
 import type { TaskToolServer } from "../sessions";
-import { serveMcpTools } from "@botiverse/oar/mcp";
+import { serveMcpTools } from "@yuki/mcp-bridge";
 import { TOOLS_SERVER } from "./tools";
 import { reviewTool } from "./bug-review";
 import { LeaderRoundBudget } from "./leader-round-budget";

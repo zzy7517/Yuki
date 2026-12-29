@@ -15,7 +15,7 @@ import {
   type HostTool,
   type HostToolResult,
   type ServedMcpTools,
-} from "@botiverse/oar/mcp";
+} from "@yuki/mcp-bridge";
 import {
   BROWSER_MAX_EVALUATE_CHARS,
   BROWSER_MAX_WAIT_TIMEOUT_MS,

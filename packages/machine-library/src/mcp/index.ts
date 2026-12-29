@@ -12,7 +12,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import type { McpServer } from "@botiverse/oar";
+import type { McpServer } from "@yuki/runtimes";
 import type { McpServerView, McpTransport } from "@yuki/client-contracts";
 import type { Wire } from "@yuki/host-core/pipe/wire-service";
 import type { Store } from "@yuki/host-core/store";

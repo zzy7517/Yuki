@@ -12,7 +12,7 @@
  * host/daemon process and never cross in arguments, environment variables, or
  * headers.
  */
-import type { McpServer } from "@botiverse/oar";
+import type { McpServer } from "./serve-tools";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdtempSync, rmSync } from "node:fs";

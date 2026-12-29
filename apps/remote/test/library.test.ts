@@ -242,7 +242,7 @@ it("upgrades a legacy v1 remote catalog without losing records or secrets, and s
 it.skipIf(process.platform === "win32")(
   "bridges remote library HTTP Hub MCP servers over a credential-free local socket for runtimes refusing mcpServerCredentials",
   async () => {
-    const { serveMcpTools } = await import("@botiverse/oar/mcp");
+    const { serveMcpTools } = await import("@yuki/mcp-bridge");
     const backendServed = await serveMcpTools({
       name: "remote-kb",
       tools: [

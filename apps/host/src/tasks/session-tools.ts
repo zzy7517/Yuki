@@ -1,4 +1,4 @@
-import { serveMcpTools, type HostTool } from "@botiverse/oar/mcp";
+import { serveMcpTools, type HostTool } from "@yuki/mcp-bridge";
 import type { TaskDispatchTier } from "@yuki/client-contracts";
 import { ARTIFACT_TOOLS_INSTRUCTIONS } from "../artifacts/tools";
 import { SCHEDULE_TOOLS_INSTRUCTIONS } from "../schedules/tools";

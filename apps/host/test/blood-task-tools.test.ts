@@ -1,7 +1,10 @@
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline";
-import { serveMcpTools } from "@botiverse/oar/mcp";
-import { bridgeLocalTools, relayLocalTools } from "@yuki/mcp-bridge";
+import {
+  bridgeLocalTools,
+  relayLocalTools,
+  serveMcpTools,
+} from "@yuki/mcp-bridge";
 import { expect, it } from "vitest";
 
 it("rebinding a task MCP shim fails unanswered calls without replaying them on the next Host", async () => {

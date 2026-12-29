@@ -48,32 +48,36 @@ import type {
  * named once for both programs, and the refusals' codes (`ErrorCode`).
  */
 import type {
+  AnswerQuestionOutcome,
   AuthStatus,
   CommandEntry,
+  CompactionOutcomeKind,
   ContextBreakdown,
+  GoalSetOptions,
+  InputOptions,
   InstallationProbeOptions,
   InstallationSnapshot,
   InventoryResult,
   ListModelsResult,
-  InputOptions,
-  PromptOptions,
-  GoalSetOptions,
-  McpToolsListChanged,
   ManualCompaction,
+  McpServerEntry,
+  McpToolsListChanged,
+  NativeWorkPrefixEvent,
   PlacementRequest,
+  PromptOptions,
   RawEvent,
   ResumedSessionOptions,
   RuntimeBrand,
   RuntimePlatform,
-  Session,
   SessionCapabilities,
   SessionCapabilityDeclaration,
   SessionOptions,
+  SessionPlacement,
   SessionResources,
   SkillEntry,
   ToolEntry,
-  McpServerEntry,
-} from "@botiverse/oar";
+  UserQuestionAnswer,
+} from "./protocol-types";
 import type {
   BrowserCloseReason,
   BrowserCommandResult,
@@ -1040,7 +1044,7 @@ export interface Started {
   readonly hostId: string;
   readonly runtimeId: string;
   readonly capabilities: SessionCapabilities;
-  readonly placement: Session["placement"];
+  readonly placement: SessionPlacement | null;
   readonly members: Members;
   readonly lastSeq: number;
   /** Whether Rust build acceleration actually took effect on this execution machine. */
@@ -1068,15 +1072,12 @@ export interface Attached {
   /** Isolated account profile id bound to the live session (absent for host default). */
   readonly profileId?: string | null;
   /** Outstanding tasks that predate the retained stream. Never transcript or usage. */
-  readonly nativeWorkPrefix?: readonly Extract<
-    import("@botiverse/oar").Event,
-    { kind: "task_started" | "task_updated" }
-  >[];
+  readonly nativeWorkPrefix?: readonly NativeWorkPrefixEvent[];
   readonly sessionId: string;
   readonly hostId: string;
   readonly runtimeId: string;
   readonly capabilities: SessionCapabilities;
-  readonly placement: Session["placement"];
+  readonly placement: SessionPlacement | null;
   readonly members: Members;
   readonly fromSeq: number;
   readonly toSeq: number;
@@ -1131,15 +1132,13 @@ export interface ToldOutcome {
 
 /** What `compact` answers: which way the compaction went, and why where it did not. */
 export interface Compacted {
-  readonly kind: Awaited<ReturnType<NonNullable<Session["compact"]>>>["kind"];
+  readonly kind: CompactionOutcomeKind;
   readonly code?: string;
   readonly reason?: string;
 }
 
-/** What answering the question a session is held on says (`Session["answerQuestion"]`). */
-export type AnswerOutcome = Awaited<
-  ReturnType<NonNullable<Session["answerQuestion"]>>
->;
+/** What answering the question a session is held on says. */
+export type AnswerOutcome = AnswerQuestionOutcome;
 
 type TextArgs<Options> = {
   readonly input: string;
@@ -1163,7 +1162,7 @@ interface Controls {
   readonly answerQuestion: Method<
     {
       readonly requestId: string;
-      readonly answer: Parameters<NonNullable<Session["answerQuestion"]>>[1];
+      readonly answer: UserQuestionAnswer;
     },
     AnswerOutcome
   >;
