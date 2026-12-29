@@ -1,5 +1,6 @@
 import { createArtifactLayout } from "./artifact-layout.mjs";
 import { core } from "./core.gen.mjs";
+import { createMachineLibrary } from "./machine-library.mjs";
 import { createMcpAria } from "./mcp-aria.mjs";
 import { createMemoryPrecheck } from "./memory.mjs";
 import { createSsh } from "./ssh.mjs";
@@ -683,3 +684,38 @@ export const {
   taskGraphPropagate,
   taskGraphCheckMutation,
 } = createTaskRules({ shared, withBuffer, scratch });
+
+export const {
+  mcpStripJsonc,
+  mcpCanonicalStdio,
+  mcpCompareDefs,
+  mcpSameLaunch,
+  mcpSameDefinition,
+  mcpClusterFound,
+  mcpMatchCatalog,
+  mcpTomlIncompleteFilter,
+  mcpTomlStripServer,
+  mcpOwnsFile,
+  mcpResolveTargets,
+  mcpPlanSync,
+  mcpPlanRemove,
+  mcpDiskWriteDecision,
+  mcpIsManagedKey,
+  skillReadFrontMatter,
+  skillAsFolderName,
+  skillIdentityOf,
+  skillSameFolder,
+  skillClassifyStanding,
+  skillPlacementViewState,
+  skillPlaceStep,
+  skillRetractAction,
+  skillDedupNative,
+  skillPlanNativeSync,
+  skillPlanPlacements,
+  skillKeptSurvivors,
+  skillExcludePattern,
+  skillExcludeBlock,
+  skillPreviewPathCheck,
+  skillPreviewEntryCheck,
+  skillUpdateDecision,
+} = createMachineLibrary({ shared, withBuffer, withText });

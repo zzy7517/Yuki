@@ -21,11 +21,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { gitEnv } from "@yuki/reposcan";
 import { ASK_MS } from "@yuki/host-core/git";
+import { skillExcludeBlock, skillExcludePattern } from "@yuki/native";
 import type { RunGit } from "./git-source";
-
-/** The lines the block is written between. */
-const BEGIN = "# yuki:skills:begin";
-const END = "# yuki:skills:end";
 
 /** Where a project's exclude file is. */
 export interface ExcludeFile {
@@ -71,52 +68,9 @@ export async function excludeFileOf(
   };
 }
 
-/** A path as an exclude pattern names that path and no other: what git would read as a wildcard or a mark is escaped. */
+/** A path as an exclude pattern names that path and no other (Blood `yuki_skill_exclude_pattern`). */
 export function patternOf(path: string): string {
-  return path
-    .replaceAll(/[\\*?[\]]/gu, String.raw`\$&`)
-    .replace(/^[#!]/u, String.raw`\$&`)
-    .replace(/\s+$/u, (tail) =>
-      Array.from(tail, (space) => `\\${space}`).join(""),
-    );
-}
-
-/** The text of an exclude file with the block as `entries` want it. */
-function withBlock(
-  text: string,
-  prefix: string,
-  entries: readonly string[],
-): string {
-  const eol = text.includes("\r\n") ? "\r\n" : "\n";
-  // An empty file has no lines to keep (a new line before the block would be its first).
-  const lines = text === "" ? [] : text.split(/\r?\n/u);
-  const block =
-    entries.length === 0
-      ? []
-      : [BEGIN, ...entries.map((entry) => patternOf(`${prefix}${entry}`)), END];
-  const begin = lines.indexOf(BEGIN);
-  const end = lines.indexOf(END, begin + 1);
-  if (begin !== -1 && end !== -1) {
-    // When the block goes altogether, the blank line put before it, to set it apart from what
-    // is the user's, goes with it.
-    const from =
-      block.length === 0 && begin > 0 && lines[begin - 1] === ""
-        ? begin - 1
-        : begin;
-    lines.splice(from, end - from + 1, ...block);
-  } else if (block.length > 0) {
-    if (lines.length > 0 && lines.at(-1) !== "") {
-      lines.push("");
-    }
-    lines.push(...block);
-  }
-  // A file that ended with a line break still does.
-  const ended = text === "" || text.endsWith("\n");
-  let next = lines.join(eol);
-  if (block.length > 0 && ended && !next.endsWith(eol)) {
-    next += eol;
-  }
-  return next;
+  return skillExcludePattern(path);
 }
 
 /**
@@ -133,7 +87,7 @@ export async function writeBlock(
   } catch {
     // There is no exclude file yet.
   }
-  const next = withBlock(text ?? "", file.prefix, entries);
+  const next = skillExcludeBlock(text ?? "", file.prefix, entries);
   if (next === text || (text === undefined && next === "")) {
     return;
   }

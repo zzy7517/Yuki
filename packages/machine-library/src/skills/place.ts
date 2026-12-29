@@ -31,6 +31,13 @@ import {
 } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { messageOf } from "@yuki/host-core/store";
+import {
+  skillClassifyStanding,
+  skillPlacementViewState,
+  skillPlaceStep,
+  skillRetractAction,
+  skillSameFolder,
+} from "@yuki/native";
 import { copyFolder } from "./files";
 
 export type Env = RuntimeEnv;
@@ -98,11 +105,11 @@ const isErrno = (error: unknown, code: string): boolean =>
  * intact here, since distinct names can share a repository display key.
  */
 export function sameFolder(left: string, right: string): boolean {
-  const fold = (path: string): string => {
-    const plain = resolve(path).replace(/^\\\\\?\\/u, "");
-    return process.platform === "win32" ? plain.toLowerCase() : plain;
-  };
-  return fold(left) === fold(right);
+  return skillSameFolder(
+    resolve(left),
+    resolve(right),
+    process.platform === "win32",
+  );
 }
 
 /** What the view says of a wanted placement when nothing is there. */
@@ -110,51 +117,80 @@ export const NOTHING_THERE = "nothing is placed there";
 
 /**
  * Inspect what stands at `target`: Yuki's own link to `library`, Yuki's own marked copy for `id`,
- * absent, a user-owned conflict, or an IO error.
+ * absent, a user-owned conflict, or an IO error. Classification executes in Blood (`yuki_skill_standing`).
  */
 export function standingAt(
   id: string,
   library: string,
   target: string,
 ): Standing {
-  let entry;
+  let lstatKind: "enoent" | "error" | "symlink" | "dir" | "file" = "error";
+  let errDetail = "";
+  let linkReadOk = false;
+  let linkMatchesLibrary = false;
+  let markerState: "unchecked" | "enoent" | "error" | "ok" | "invalid" =
+    "unchecked";
+  let markerIdMatches = false;
+
   try {
-    entry = lstatSync(target);
-  } catch (error) {
-    return isErrno(error, "ENOENT")
-      ? { state: "absent" }
-      : { state: "error", detail: said(error) };
-  }
-  if (entry.isSymbolicLink()) {
-    let text;
-    try {
-      text = readlinkSync(target);
-    } catch (error) {
-      return { state: "error", detail: said(error) };
+    const entry = lstatSync(target);
+    if (entry.isSymbolicLink()) {
+      lstatKind = "symlink";
+      try {
+        const text = readlinkSync(target);
+        linkReadOk = true;
+        linkMatchesLibrary = sameFolder(
+          resolve(dirname(target), text),
+          library,
+        );
+      } catch (error) {
+        errDetail = said(error);
+      }
+    } else if (entry.isDirectory()) {
+      lstatKind = "dir";
+      try {
+        const marker = readFileSync(join(target, MARKER), "utf8");
+        try {
+          const holder: unknown = JSON.parse(marker);
+          markerState = "ok";
+          markerIdMatches =
+            typeof holder === "object" &&
+            holder !== null &&
+            "id" in holder &&
+            holder.id === id;
+        } catch {
+          markerState = "invalid";
+        }
+      } catch (error) {
+        if (isErrno(error, "ENOENT")) {
+          markerState = "enoent";
+        } else {
+          markerState = "error";
+          errDetail = said(error);
+        }
+      }
+    } else {
+      lstatKind = "file";
     }
-    return sameFolder(resolve(dirname(target), text), library)
-      ? { state: "linked" }
-      : { state: "conflict", conflict: "link" };
-  }
-  if (!entry.isDirectory()) {
-    return { state: "conflict", conflict: "file" };
-  }
-  let marker;
-  try {
-    marker = readFileSync(join(target, MARKER), "utf8");
   } catch (error) {
-    return isErrno(error, "ENOENT")
-      ? { state: "conflict", conflict: "folder" }
-      : { state: "error", detail: said(error) };
+    if (isErrno(error, "ENOENT")) {
+      lstatKind = "enoent";
+    } else {
+      lstatKind = "error";
+      errDetail = said(error);
+    }
   }
-  try {
-    const holder = JSON.parse(marker) as { id?: unknown };
-    return holder.id === id
-      ? { state: "copied" }
-      : { state: "conflict", conflict: "folder" };
-  } catch {
-    return { state: "conflict", conflict: "folder" };
-  }
+
+  const classified = skillClassifyStanding({
+    lstatKind,
+    linkReadOk,
+    linkMatchesLibrary,
+    markerState,
+    markerIdMatches,
+  });
+  return classified.state === "error"
+    ? { state: "error", detail: errDetail }
+    : classified;
 }
 
 /** A placement as the page sees it, from what stands there and whether the user chose to leave it. */
@@ -163,25 +199,22 @@ export function placementView(
   standing: Standing,
   kept: boolean,
 ): SkillPlacementView {
+  const projected = skillPlacementViewState(standing, kept);
+  let detail: string | null = null;
+  if (projected.detailKind === "error") {
+    detail = standing.state === "error" ? standing.detail : null;
+  } else if (projected.detailKind === "nothing_there") {
+    detail = NOTHING_THERE;
+  }
   return {
     where: placement.where,
     scope: placement.scope,
     runtime: placement.runtime,
     directory: placement.directory,
     agents: [...placement.agents],
-    state:
-      standing.state === "absent"
-        ? "error"
-        : standing.state === "conflict" && kept
-          ? "kept"
-          : standing.state,
-    conflict: standing.state === "conflict" && !kept ? standing.conflict : null,
-    detail:
-      standing.state === "error"
-        ? standing.detail
-        : standing.state === "absent"
-          ? NOTHING_THERE
-          : null,
+    state: projected.state,
+    conflict: projected.conflict,
+    detail,
   };
 }
 
@@ -251,24 +284,47 @@ export async function ensurePlaced(input: Placing): Promise<Standing> {
 
 async function place(input: Placing): Promise<Standing> {
   const { id, library, target } = input;
+  const isWindows = input.windows ?? process.platform === "win32";
   let standing = standingAt(id, library, target);
-  const replacing = standing.state === "copied" && input.rewrite === true;
-  if (!replacing && standing.state !== "absent") {
+  const libOk =
+    (standing.state === "absent" ||
+      (standing.state === "copied" && input.rewrite === true)) &&
+    (await isFolder(library));
+  const withinOk =
+    input.within !== undefined && libOk ? await isFolder(input.within) : false;
+
+  const preflight = skillPlaceStep({
+    phase: "preflight",
+    standing,
+    rewrite: input.rewrite === true,
+    libraryOk: libOk,
+    hasWithin: input.within !== undefined,
+    withinOk,
+    hasAside: input.aside !== undefined,
+    isWindows,
+  });
+  if (preflight === "return_standing") {
     return standing;
   }
-  if (!(await isFolder(library))) {
+  if (preflight === "error_lib_gone") {
     return {
       state: "error",
       detail: "the library's folder of the skill is gone",
     };
   }
-  if (input.within !== undefined && !(await isFolder(input.within))) {
+  if (preflight === "error_within_gone") {
     return {
       state: "error",
       detail: `${input.within} is not a folder: the project's folder is gone`,
     };
   }
-  if (replacing) {
+  if (preflight === "error_backup_required") {
+    return {
+      state: "error",
+      detail: "a skill backup is required before replacing a copy",
+    };
+  }
+  if (preflight === "backup_and_recheck") {
     if (input.aside === undefined) {
       return {
         state: "error",
@@ -277,21 +333,31 @@ async function place(input: Placing): Promise<Standing> {
     }
     await input.aside(target);
     standing = standingAt(id, library, target);
-    if (standing.state !== "absent") {
+    if (
+      skillPlaceStep({ phase: "after_backup", standing, isWindows }) ===
+      "return_standing"
+    ) {
       return standing;
     }
   }
   await mkdir(dirname(target), { recursive: true });
   try {
-    await link(
-      library,
-      target,
-      input.symlink,
-      input.windows ?? process.platform === "win32",
-    );
+    await link(library, target, input.symlink, isWindows);
     return { state: "linked" };
   } catch (error) {
+    let errKind: "eexist" | "eperm" | "other" = "other";
     if (isErrno(error, "EEXIST")) {
+      errKind = "eexist";
+    } else if (isErrno(error, "EPERM")) {
+      errKind = "eperm";
+    }
+    const step = skillPlaceStep({
+      phase: "after_symlink_error",
+      standing,
+      isWindows,
+      errKind,
+    });
+    if (step === "recheck_standing") {
       return standingAt(id, library, target);
     }
   }
@@ -304,7 +370,10 @@ async function place(input: Placing): Promise<Standing> {
     await copyFolder(library, staging);
     await mark(staging, id);
     const current = standingAt(id, library, target);
-    if (current.state !== "absent") {
+    if (
+      skillPlaceStep({ phase: "pre_publish", standing: current, isWindows }) !==
+      "publish_rename"
+    ) {
       return current;
     }
     try {
@@ -312,7 +381,13 @@ async function place(input: Placing): Promise<Standing> {
       published = true;
     } catch (error) {
       const conflict = standingAt(id, library, target);
-      if (conflict.state !== "absent") {
+      if (
+        skillPlaceStep({
+          phase: "pre_publish",
+          standing: conflict,
+          isWindows,
+        }) !== "publish_rename"
+      ) {
         return conflict;
       }
       throw error;
@@ -327,7 +402,7 @@ async function place(input: Placing): Promise<Standing> {
 
 /**
  * Take away what this host's own is at a placement: its link is unlinked, its copy goes to
- * `aside`. User-owned originals are never touched.
+ * `aside`. User-owned originals are never touched (Blood `yuki_skill_retract_action`).
  */
 export async function takeAway(
   id: string,
@@ -336,9 +411,10 @@ export async function takeAway(
   aside: (target: string) => Promise<void>,
 ): Promise<boolean> {
   const standing = standingAt(id, library, target);
-  if (standing.state === "linked") {
+  const action = skillRetractAction(standing);
+  if (action === "unlink") {
     await unlink(target);
-  } else if (standing.state === "copied") {
+  } else if (action === "backup_copy") {
     await aside(target);
   } else {
     return false;

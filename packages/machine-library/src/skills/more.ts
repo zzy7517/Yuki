@@ -10,6 +10,7 @@ import type {
 } from "@yuki/client-contracts";
 import { messageOf } from "@yuki/host-core/store";
 import { Refusal } from "@yuki/host-core/wire";
+import { skillPreviewEntryCheck, skillPreviewPathCheck } from "@yuki/native";
 import type { NewSkill, SkillRow } from "./catalog";
 import { identityOf } from "./frontmatter";
 import { probeFolders, skillFile, withHome } from "./files";
@@ -119,14 +120,7 @@ export async function probe(
 }
 
 function safeKey(key: string): void {
-  const parts = key.split("/");
-  const bad =
-    key.includes("\\") ||
-    key.includes("\0") ||
-    (key !== "" &&
-      (key.startsWith("/") ||
-        parts.some((part) => part === "" || part === "." || part === "..")));
-  if (bad) {
+  if (skillPreviewPathCheck(key, true) !== "ok") {
     throw new Refusal("badPath", `${key} does not name a folder inside it`, {
       key,
     });
@@ -257,9 +251,18 @@ export async function readFileOf(
   path: string,
 ): Promise<SkillLibraryResults["readFile"]> {
   const relative = path.replaceAll("\\", "/");
-  safeKey(relative);
-  if (relative === "") {
+  const pathStatus = skillPreviewPathCheck(relative, false);
+  if (pathStatus === "empty") {
     throw new Refusal("badPath", "write which file of the skill", { path });
+  }
+  if (pathStatus !== "ok") {
+    throw new Refusal(
+      "badPath",
+      `${relative} does not name a folder inside it`,
+      {
+        key: relative,
+      },
+    );
   }
   const parts = relative.split("/");
   const file = resolve(folder, ...parts);
@@ -268,31 +271,58 @@ export async function readFileOf(
       path,
     });
   }
-  // lstat(file) alone follows directory links. Check every component below the
-  // chosen root, including links that happen to point back into the skill.
+  // lstat(file) alone follows directory links (postmortem 086). Check every component
+  // below the chosen root via Blood (`yuki_skill_preview_entry_check`).
   let directory = folder;
   for (const part of parts.slice(0, -1)) {
     directory = join(directory, part);
     const parent = await lstat(directory).catch(() => {});
-    if (parent?.isDirectory() !== true || parent.isSymbolicLink()) {
+    const dirCheck = skillPreviewEntryCheck({
+      isLeaf: false,
+      exists: parent !== undefined,
+      isSymlink: parent?.isSymbolicLink() === true,
+      isDirectory: parent?.isDirectory() === true,
+      isFile: false,
+    });
+    if (dirCheck !== "ok") {
       throw new Refusal("notAFile", `${path} is not a file of the skill`, {
         path,
       });
     }
   }
   const entry = await lstat(file).catch(() => undefined);
-  if (entry === undefined || entry.isSymbolicLink() || !entry.isFile()) {
+  const preReadCheck = skillPreviewEntryCheck({
+    isLeaf: true,
+    exists: entry !== undefined,
+    isSymlink: entry?.isSymbolicLink() === true,
+    isDirectory: entry?.isDirectory() === true,
+    isFile: entry?.isFile() === true,
+    sizeBytes: entry?.size ?? 0,
+    maxBytes: MAX_TEXT_BYTES,
+    hasNul: false,
+  });
+  if (preReadCheck === "not_a_file") {
     throw new Refusal("notAFile", `${path} is not a file of the skill`, {
       path,
     });
   }
-  if (entry.size > MAX_TEXT_BYTES) {
+  if (preReadCheck === "too_large") {
     throw new Refusal("tooLarge", `${path} is larger than a page shows`, {
       path,
     });
   }
   const text = await readFile(file, "utf8");
-  if (text.includes("\0")) {
+  const textCheck = skillPreviewEntryCheck({
+    isLeaf: true,
+    exists: true,
+    isSymlink: false,
+    isDirectory: false,
+    isFile: true,
+    sizeBytes: entry?.size ?? 0,
+    maxBytes: MAX_TEXT_BYTES,
+    hasNul: text.includes("\0"),
+  });
+  if (textCheck === "not_text") {
     throw new Refusal("notText", `${path} is not a text file`, { path });
   }
   return { path: relative, text };
