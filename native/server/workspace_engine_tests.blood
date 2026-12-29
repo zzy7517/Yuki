@@ -427,6 +427,183 @@ test "project archive and delete enforce injected ADR-0013 remote schedule guard
     assert p_deleted.deleted
 }
 
+test "trailing-slash symlink bypass, root path, trailing-slash live_claims, and project-root deletion are rejected" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ws-sec")?
+        defer tmp.close_quiet()
+        let repo = std.path.join(tmp.path(), "repo")
+        let wt = std.path.join(tmp.path(), "task-1")
+        let target_dir = std.path.join(tmp.path(), "real-target")
+        let sym_path = std.path.join(tmp.path(), "sym-wt")
+        ws_test_init_repo(repo)?
+        ws_test_git(repo, ["worktree", "add", "-qb", "yuki/task-1", wt.clone()])?
+        std.sys.Fs.make_dir_all(target_dir)?
+        ws_test_write(std.path.join(target_dir, "keep.txt"), "precious\n")?
+        std.sys.Fs.symlink(target_dir, sym_path)?
+
+        let target_id = match ws_directory_identity(target_dir) {
+            .Some(id) => id,
+            .None => { assert false; return },
+        }
+        // Root path "/" and trailing-slash symlink "$sym/" MUST return .None!
+        assert ws_directory_identity("/") is .None
+        assert ws_directory_identity("///") is .None
+        assert ws_directory_identity(sym_path) is .None
+        assert ws_directory_identity("$sym_path/") is .None
+
+        // Rollback with trailing-slash symlink MUST abort and leave target_dir intact!
+        assert ws_safe_rollback_directory("$sym_path/", target_id)? == .AbortedIdentityChanged
+        assert ws_safe_rollback_directory("/", target_id)? == .AbortedIdentityChanged
+        assert std.sys.Fs.exists(std.path.join(target_dir, "keep.txt"))?
+
+        let guard = WsCleanupGuard.new()
+        let wt_id = match ws_directory_identity(wt) {
+            .Some(id) => id,
+            .None => { assert false; return },
+        }
+        // Trailing-slash live_claim MUST still trigger AbortedReclaimed!
+        let trailing_claim: Vec<WsClaim> = [
+            WsClaim { task_id: "task-other", directory_id: "dir-1", path: "$wt/", finished: false, running: false },
+        ]
+        let req = WsTakeRequest {
+            task_id: "task-1",
+            directory_id: "dir-1",
+            worktree_path: "$wt/",
+            project_path: .Some(repo.clone()),
+            expected_dir_identity: .Some(wt_id),
+            discard_changes: false,
+            keep_ignored_files: true,
+            delete_branch: false,
+            branch: .Some("yuki/task-1"),
+        }
+        assert ws_safe_take_away_worktree(mut guard, req, trailing_claim, 15_000)? == .AbortedReclaimed
+
+        // Trailing-slash symlink passed as worktree_path MUST abort (not delete target)!
+        let sym_req = WsTakeRequest {
+            worktree_path: "$sym_path/",
+            expected_dir_identity: .Some(target_id),
+            ..req.clone()
+        }
+        assert ws_safe_take_away_worktree(mut guard, sym_req, [], 15_000)? == .AbortedIdentityChanged
+        assert std.sys.Fs.exists(std.path.join(target_dir, "keep.txt"))?
+
+        // worktree_path == project_path (including with trailing slash) MUST abort as AbortedProjectRoot!
+        let proj_req = WsTakeRequest {
+            worktree_path: "$repo/",
+            project_path: .Some(repo.clone()),
+            expected_dir_identity: .None,
+            ..req
+        }
+        assert ws_safe_take_away_worktree(mut guard, proj_req, [], 15_000)? == .AbortedProjectRoot
+        assert std.sys.Fs.exists(std.path.join(repo, "README.md"))?
+    }
+}
+
+test "absent project_path falls back cleanly in at-risk scan and worktree removal with delete_branch=true" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ws-abs")?
+        defer tmp.close_quiet()
+        let repo = std.path.join(tmp.path(), "repo")
+        let wt = std.path.join(tmp.path(), "task-absent")
+        let missing_project = std.path.join(tmp.path(), "deleted-checkout")
+        ws_test_init_repo(repo)?
+        ws_test_git(repo, ["worktree", "add", "-qb", "yuki/task-absent", wt.clone()])?
+        ws_test_write(std.path.join(wt, ".env.local"), "ONLY_HERE=1\n")?
+
+        // Nonexistent checkout_path MUST NOT crash with ENOENT; treats .env.local as unsaved/at-risk.
+        let risk = ws_at_risk_ignored_files(wt, .Some(missing_project.clone()), 15_000)?
+        assert risk.count == 1 && risk.complete && risk.sample_paths[0] == ".env.local"
+
+        let guard = WsCleanupGuard.new()
+        let wt_id = match ws_directory_identity(wt) {
+            .Some(id) => id,
+            .None => { assert false; return },
+        }
+        // With missing project_path + delete_branch=true + keep_ignored_files=false,
+        // removes worktree cleanly via `--` and returns Removed { branch_deleted: false } without ENOENT!
+        let req = WsTakeRequest {
+            task_id: "task-absent",
+            directory_id: "dir-1",
+            worktree_path: wt.clone(),
+            project_path: .Some(missing_project),
+            expected_dir_identity: .Some(wt_id),
+            discard_changes: false,
+            keep_ignored_files: false,
+            delete_branch: true,
+            branch: .Some("yuki/task-absent"),
+        }
+        assert ws_safe_take_away_worktree(mut guard, req, [], 15_000)? == .Removed { branch_deleted: false }
+        assert !std.sys.Fs.exists(wt)?
+    }
+}
+
+test "LayerFS Priority 3 handles live.tasks shrinking/reordering inside unmount callback without OOB" {
+    let p1 = "/tmp/wt/task-10"
+    let p2 = "/tmp/wt/task-11"
+    let p3 = "/tmp/wt/task-12"
+    let mounted: Set<str> = Set.new()
+    let _ = mounted.insert(p1.clone())
+    let _ = mounted.insert(p2.clone())
+    let _ = mounted.insert(p3.clone())
+    let owned: Set<str> = Set.new()
+    let _ = owned.insert("d1")
+
+    let live = WsLayerLiveState {
+        tasks: [
+            WsLayerTask { task_id: "t12", number: 12, directory_id: "d1", path: .Some(p3.clone()), finished: true, running: false, updated_at: 30 },
+            WsLayerTask { task_id: "t10", number: 10, directory_id: "d1", path: .Some(p1.clone()), finished: true, running: false, updated_at: 10 },
+            WsLayerTask { task_id: "t11", number: 11, directory_id: "d1", path: .Some(p2.clone()), finished: true, running: false, updated_at: 20 },
+        ],
+        cleanup_guard: WsCleanupGuard.new(),
+    }
+
+    let rep = ws_reclaim_layer_slots(
+        "m1",
+        [],
+        [],
+        mounted,
+        owned,
+        false,
+        mut live,
+        { mut st, path =>
+            // Shrink live.tasks mid-loop (dropping t11) when t10 unmounts!
+            if path == p1 {
+                st.tasks = [
+                    WsLayerTask { task_id: "t12", number: 12, directory_id: "d1", path: .Some(p3.clone()), finished: true, running: false, updated_at: 30 },
+                ]
+            }
+            WsLayerUnmountOutcome.Unmounted
+        },
+    )
+    // t10 unmounts, t11 is gone so cleanly SkippedNotMounted (no OOB!), t12 unmounts cleanly!
+    assert rep.unmounted == 2
+    assert rep.skipped_other == 1
+    assert rep.rows.len() == 3
+    assert rep.rows[0].outcome == .Unmounted
+    assert rep.rows[1].outcome == .SkippedNotMounted
+    assert rep.rows[2].outcome == .Unmounted
+}
+
+test "main-checkout symlink pointing back into worktree is still at-risk under keep_ignored_files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ws-sym-copy")?
+        defer tmp.close_quiet()
+        let repo = std.path.join(tmp.path(), "repo")
+        let wt = std.path.join(tmp.path(), "task-sym")
+        ws_test_init_repo(repo)?
+        ws_test_git(repo, ["worktree", "add", "-qb", "yuki/task-sym", wt.clone()])?
+
+        let wt_env = std.path.join(wt, ".env.local")
+        let repo_env_link = std.path.join(repo, ".env.local")
+        ws_test_write(wt_env, "SELF_LINKED=1\n")?
+        // Symlink in main checkout pointing back into the worktree is NOT a surviving copy!
+        std.sys.Fs.symlink(wt_env, repo_env_link)?
+
+        let risk = ws_at_risk_ignored_files("$wt/", .Some("$repo/"), 15_000)?
+        assert risk.count == 1 && risk.complete && risk.sample_paths[0] == ".env.local"
+    }
+}
+
 test "end-to-end workspace probe runs cleanly in isolated temp directory" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-ws-probe")?

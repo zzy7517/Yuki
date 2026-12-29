@@ -894,11 +894,29 @@ pub fn ws_git_run(
     }
 }
 
+/// Normalize a non-root directory path by stripping trailing `/`.
+/// Returns `.None` for empty strings or root-only paths (`"/"`, `"///"`).
+priv fn ws_normalize_dir_path(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == 47 {
+        end -= 1
+    }
+    if end == 0 {
+        return .None
+    }
+    .Some(path[0..end].clone())
+}
+
 /// Fail-closed `dev:ino` directory identity via `lstat` (`std.sys.Fs.stat`).
-/// Rejects symlinks, regular files, and missing paths (Postmortem 132 / #459).
+/// Strips trailing `/` first so POSIX `lstat` never follows a symlinked directory path,
+/// and rejects empty/`"/"`, symlinks, regular files, and missing paths (Postmortem 132 / #459).
 pub fn ws_directory_identity(path: str) -> Option<str> needs { std.sys.Fs } {
+    let norm = match ws_normalize_dir_path(path) {
+        .Some(p) => p,
+        .None => return .None,
+    }
     try {
-        let st = std.sys.Fs.stat(path)?
+        let st = std.sys.Fs.stat(norm)?
         if st.kind == .Dir { .Some("${st.dev}:${st.inode}") } else { .None }
     } catch {
         std.sys.IoError { .. } => .None,
@@ -938,7 +956,15 @@ priv fn ws_bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
 }
 
 priv fn ws_is_under_dir(path: str, dir: str) -> bool {
-    path == dir || ws_span_starts_with_slash(path, 0, path.len(), dir)
+    let norm_path = match ws_normalize_dir_path(path) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let norm_dir = match ws_normalize_dir_path(dir) {
+        .Some(d) => d,
+        .None => return !dir.is_empty() && norm_path.starts_with("/"),
+    }
+    norm_path == norm_dir || ws_span_starts_with_slash(norm_path, 0, norm_path.len(), norm_dir)
 }
 
 priv fn ws_file_verdict(
@@ -1059,14 +1085,20 @@ pub fn ws_at_risk_ignored_files(
         return WsAtRiskFiles { count: 0, sample_paths: [], complete: !filtered.truncated }
     }
     let main_top: Option<str> = match checkout_path {
-        .Some(cp) => {
-            let top_res = ws_git_run(cp, ["rev-parse", "--show-toplevel"], timeout_ms)?
-            if top_res.ok {
-                let s = top_res.stdout.into_str_lossy().trim()
-                if s.is_empty() { .None } else { .Some(s) }
-            } else {
-                .None
-            }
+        .Some(cp) => match ws_directory_identity(cp) {
+            .Some(_) => try {
+                let top_res = ws_git_run(cp, ["rev-parse", "--show-toplevel"], timeout_ms)?
+                if top_res.ok {
+                    let s = top_res.stdout.into_str_lossy().trim()
+                    if s.is_empty() { .None } else { .Some(s) }
+                } else {
+                    .None
+                }
+            } catch {
+                ServerError.Io { .. } | ServerError.Process { .. } | ServerError.Timeout { .. } => .None,
+                err => fail err,
+            },
+            .None => .None,
         },
         .None => .None,
     }
@@ -1365,6 +1397,7 @@ pub enum WsTakeOutcome {
     AbortedReclaimed,
     AbortedRunning,
     AbortedIdentityChanged,
+    AbortedProjectRoot,
     KeptUncommitted,
     KeptUnreadable,
     KeptIgnoredFiles { count: u64, sample_paths: Vec<str>, complete: bool },
@@ -1372,11 +1405,12 @@ pub enum WsTakeOutcome {
 
 /// Pre-delete live re-check & real `git worktree remove` (NEVER relies on scan-time snapshot):
 /// 1. Non-reentrant cleanup lock (Postmortem 131).
-/// 2. Live claim & running re-check (re-claimed path during cleanup aborts deletion).
-/// 3. Live `dev:ino` directory identity re-check (Postmortem 132).
-/// 4. Live `git status --porcelain --untracked-files=normal` dirty/untracked re-check.
-/// 5. Live ignored-file re-check under `keep_ignored_files` (late `.env.local` preserves worktree).
-/// 6. Real `git worktree remove` (+ optional safe `git branch -d`).
+/// 2. Path normalization + project-root guard (never deletes `"/"`, symlinks, or project checkout).
+/// 3. Live claim & running re-check (re-claimed path during cleanup aborts deletion).
+/// 4. Live `dev:ino` directory identity re-check (Postmortem 132).
+/// 5. Live `git status --porcelain --untracked-files=normal` dirty/untracked re-check.
+/// 6. Live ignored-file re-check under `keep_ignored_files` (fail-closed; late `.env.local` preserves worktree).
+/// 7. Real `git worktree remove -- <path>` (+ non-fatal safe `git branch -d` when checkout exists).
 pub fn ws_safe_take_away_worktree(
     mut guard: WsCleanupGuard,
     req: WsTakeRequest,
@@ -1387,11 +1421,42 @@ pub fn ws_safe_take_away_worktree(
         return .SkippedBusy
     }
     let outcome: WsTakeOutcome = try {
-        // Live re-check of ownership & running state right before touching disk.
+        let wt_path = match ws_normalize_dir_path(req.worktree_path) {
+            .Some(p) => p,
+            .None => {
+                ws_release_cleanup_lock(mut guard, req.task_id)
+                return .AbortedIdentityChanged
+            },
+        }
+
+        // Guard against ever removing the project's main checkout.
+        let checkout: Option<str> = match req.project_path {
+            .Some(pp) => match ws_normalize_dir_path(pp) {
+                .Some(norm_pp) => {
+                    if norm_pp == wt_path {
+                        ws_release_cleanup_lock(mut guard, req.task_id)
+                        return .AbortedProjectRoot
+                    }
+                    if ws_directory_identity(norm_pp) is .Some(_) {
+                        .Some(norm_pp)
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            },
+            .None => .None,
+        }
+
+        // Live re-check of ownership & running state right before touching disk (normalized paths).
         let aborted: Option<WsTakeOutcome> = .None
         for i in 0..live_claims.len() {
             let c = live_claims[i]
-            if c.path == req.worktree_path {
+            let same_path = match ws_normalize_dir_path(c.path) {
+                .Some(cp) => cp == wt_path,
+                .None => false,
+            }
+            if same_path {
                 if c.task_id != req.task_id || c.directory_id != req.directory_id {
                     aborted = .Some(.AbortedReclaimed)
                     break
@@ -1411,7 +1476,7 @@ pub fn ws_safe_take_away_worktree(
         }
 
         let exists = try {
-            std.sys.Fs.exists(req.worktree_path)?
+            std.sys.Fs.exists(wt_path)?
         } catch {
             std.sys.IoError { .. } => false,
         }
@@ -1420,8 +1485,8 @@ pub fn ws_safe_take_away_worktree(
             return .Absent
         }
 
-        // Live dev:ino identity verification (Postmortem 132).
-        let live_id = ws_directory_identity(req.worktree_path)
+        // Live dev:ino identity verification (Postmortem 132; rejects symlinks & trailing-slash symlinks).
+        let live_id = ws_directory_identity(wt_path)
         if req.expected_dir_identity is .Some(expected) {
             let matched = match live_id {
                 .Some(actual) => actual == expected,
@@ -1433,11 +1498,23 @@ pub fn ws_safe_take_away_worktree(
             }
         } else if live_id is .None {
             ws_release_cleanup_lock(mut guard, req.task_id)
-            return .KeptUnreadable
+            return .AbortedIdentityChanged
+        }
+
+        // Also guard against worktree path resolving to the same (dev, ino) as project checkout.
+        if checkout is .Some(co) {
+            if live_id is .Some(wt_dev_ino) {
+                if ws_directory_identity(co) is .Some(co_dev_ino) {
+                    if wt_dev_ino == co_dev_ino {
+                        ws_release_cleanup_lock(mut guard, req.task_id)
+                        return .AbortedProjectRoot
+                    }
+                }
+            }
         }
 
         // Live dirty / untracked re-check.
-        let status_res = ws_git_run(req.worktree_path, ["status", "--porcelain", "--untracked-files=normal"], timeout_ms)?
+        let status_res = ws_git_run(wt_path, ["status", "--porcelain", "--untracked-files=normal"], timeout_ms)?
         if !status_res.ok {
             ws_release_cleanup_lock(mut guard, req.task_id)
             return .KeptUnreadable
@@ -1448,9 +1525,15 @@ pub fn ws_safe_take_away_worktree(
             return .KeptUncommitted
         }
 
-        // Live ignored-file re-check under `keep_ignored_files`.
+        // Live ignored-file re-check under `keep_ignored_files` (fail-closed on any error).
         if req.keep_ignored_files {
-            let at_risk = ws_at_risk_ignored_files(req.worktree_path, req.project_path, timeout_ms)?
+            let at_risk = try {
+                ws_at_risk_ignored_files(wt_path, checkout, timeout_ms)?
+            } catch {
+                ServerError.Io { .. } | ServerError.Process { .. } | ServerError.Timeout { .. } =>
+                    WsAtRiskFiles { count: 0, sample_paths: [], complete: false },
+                err => fail err,
+            }
             if at_risk.count > 0 || !at_risk.complete {
                 ws_release_cleanup_lock(mut guard, req.task_id)
                 return .KeptIgnoredFiles {
@@ -1461,10 +1544,10 @@ pub fn ws_safe_take_away_worktree(
             }
         }
 
-        // Execute real `git worktree remove`.
-        let git_cwd = match req.project_path {
-            .Some(p) => p,
-            .None => req.worktree_path.clone(),
+        // Execute real `git worktree remove -- <path>`.
+        let git_cwd = match checkout {
+            .Some(p) => p.clone(),
+            .None => wt_path.clone(),
         }
         let rm_args: Vec<str> = [
             "-c",
@@ -1475,19 +1558,28 @@ pub fn ws_safe_take_away_worktree(
         if req.discard_changes {
             rm_args.push("--force")
         }
-        rm_args.push(req.worktree_path.clone())
+        rm_args.push("--")
+        rm_args.push(wt_path.clone())
         let rm_res = ws_git_run(git_cwd, rm_args, timeout_ms)?
         if !rm_res.ok {
             fail ServerError.Process { detail: "git worktree remove failed: ${rm_res.stderr_retained}" }
         }
 
+        // Branch deletion runs ONLY when a live project checkout exists and is non-fatal (cleanup.ts).
         let branch_deleted = false
         if req.delete_branch {
-            if req.branch is .Some(br) {
-                let b = br.trim()
-                if !b.is_empty() && !b.starts_with("-") && ws_is_valid_branch_ref(b) {
-                    let del_res = ws_git_run(git_cwd, ["branch", "-d", "--", b], timeout_ms)?
-                    branch_deleted = del_res.ok
+            if checkout is .Some(co_cwd) {
+                if req.branch is .Some(br) {
+                    let b = br.trim()
+                    if !b.is_empty() && !b.starts_with("-") && ws_is_valid_branch_ref(b) {
+                        branch_deleted = try {
+                            let del_res = ws_git_run(co_cwd, ["branch", "-d", "--", b], timeout_ms)?
+                            del_res.ok
+                        } catch {
+                            ServerError.Io { .. } | ServerError.Process { .. } | ServerError.Timeout { .. } => false,
+                            err => fail err,
+                        }
+                    }
                 }
             }
         }
@@ -1510,17 +1602,22 @@ pub enum WsRollbackOutcome {
 }
 
 /// Fail-closed working-copy rollback guarded by `dev:ino` identity (Postmortem 132).
-/// Never removes a replacement directory or draft placed at the same path after creation failed.
+/// Normalizes trailing `/` first so symlinked paths can never bypass `lstat`, and never
+/// removes root `"/"` or a replacement directory/draft placed at the same path.
 pub fn ws_safe_rollback_directory(path: str, expected_identity: str) -> WsRollbackOutcome needs { std.sys.Fs } fails { ServerError } {
+    let norm = match ws_normalize_dir_path(path) {
+        .Some(p) => p,
+        .None => return .AbortedIdentityChanged,
+    }
     let exists = try {
-        std.sys.Fs.exists(path)?
+        std.sys.Fs.exists(norm)?
     } catch {
         std.sys.IoError { .. } => false,
     }
     if !exists {
         return .Absent
     }
-    let live_id = ws_directory_identity(path)
+    let live_id = ws_directory_identity(norm)
     let matched = match live_id {
         .Some(actual) => actual == expected_identity,
         .None => false,
@@ -1529,7 +1626,7 @@ pub fn ws_safe_rollback_directory(path: str, expected_identity: str) -> WsRollba
         return .AbortedIdentityChanged
     }
     try {
-        std.sys.Fs.remove_tree(path)?
+        std.sys.Fs.remove_tree(norm)?
     } catch {
         err => fail io_err("ws_safe_rollback_directory.remove_tree", err),
     }
@@ -1636,14 +1733,24 @@ priv fn ws_parse_worktree_dir_number(name: str) -> Option<u64> {
     .Some(num)
 }
 
+priv struct WsFinishedCandidate {
+    task_id: str
+    directory_id: str
+    path: str
+    updated_at: u64
+}
+
 priv fn ws_find_live_owner_by_path(tasks: Vec<WsLayerTask>, path: str) -> Option<u64> {
-    if path.is_empty() {
-        return .None
+    let target = match ws_normalize_dir_path(path) {
+        .Some(p) => p,
+        .None => return .None,
     }
     for i in 0..tasks.len() {
         if tasks[i].path is .Some(p) {
-            if p == path {
-                return .Some(i)
+            if ws_normalize_dir_path(p) is .Some(np) {
+                if np == target {
+                    return .Some(i)
+                }
             }
         }
     }
@@ -1651,12 +1758,18 @@ priv fn ws_find_live_owner_by_path(tasks: Vec<WsLayerTask>, path: str) -> Option
 }
 
 priv fn ws_find_live_task_exact(tasks: Vec<WsLayerTask>, task_id: str, dir_id: str, path: str) -> Option<u64> {
+    let target = match ws_normalize_dir_path(path) {
+        .Some(p) => p,
+        .None => return .None,
+    }
     for i in 0..tasks.len() {
         let t = tasks[i]
         if t.task_id == task_id && t.directory_id == dir_id {
             if t.path is .Some(p) {
-                if p == path {
-                    return .Some(i)
+                if ws_normalize_dir_path(p) is .Some(np) {
+                    if np == target {
+                        return .Some(i)
+                    }
                 }
             }
         }
@@ -1870,7 +1983,7 @@ pub fn ws_reclaim_layer_slots(
         }
     }
 
-    let candidates: Vec<u64> = []
+    let candidates: Vec<WsFinishedCandidate> = []
     for i in 0..live.tasks.len() {
         let t = live.tasks[i]
         if !t.finished {
@@ -1885,25 +1998,25 @@ pub fn ws_reclaim_layer_slots(
             continue
         }
         if mounted_paths.contains(p) || slot_claimed_paths.contains(p) {
-            candidates.push(i)
+            candidates.push(WsFinishedCandidate {
+                task_id: t.task_id.clone(),
+                directory_id: t.directory_id.clone(),
+                path: p.clone(),
+                updated_at: t.updated_at,
+            })
         }
     }
-    candidates.sort_by { a, b => live.tasks[a].updated_at.cmp(live.tasks[b].updated_at) }
+    candidates.sort_by { a, b => a.updated_at.cmp(b.updated_at) }
 
     for ci in 0..candidates.len() {
-        let tid = live.tasks[candidates[ci]].task_id.clone()
-        let did = live.tasks[candidates[ci]].directory_id.clone()
-        let p = match live.tasks[candidates[ci]].path {
-            .Some(tp) => tp.clone(),
-            .None => continue,
-        }
-        let key = "task:$tid:$did"
-        let out = if retained_by_path.contains(p) {
+        let cand = candidates[ci]
+        let key = "task:${cand.task_id}:${cand.directory_id}"
+        let out = if retained_by_path.contains(cand.path) {
             WsLayerUnmountOutcome.SkippedRetained
         } else {
-            ws_unmount_claimed_live(mut live, tid, did, p, true, unmount)
+            ws_unmount_claimed_live(mut live, cand.task_id, cand.directory_id, cand.path, true, unmount)
         }
-        ws_record_layer_row(mut rep, key, p, out)
+        ws_record_layer_row(mut rep, key, cand.path, out)
         if stop_after_freeing_one && rep.unmounted > 0 {
             break
         }
@@ -2320,12 +2433,14 @@ pub fn ws_run_workspace_probe(
         fail ServerError.Assertion { detail: "re-claimed worktree was not aborted: $rec_out" }
     }
 
-    // 2b: Directory identity mismatch MUST abort deletion.
+    // 2b: Directory identity mismatch & project-root guard MUST abort deletion.
     let wrong_id_req = WsTakeRequest { expected_dir_identity: .Some("0:0"), ..base_req.clone() }
     let id_out = ws_safe_take_away_worktree(mut guard, wrong_id_req, [], 15_000)?
-    let identity_aborted = id_out == .AbortedIdentityChanged
+    let root_req = WsTakeRequest { worktree_path: repo_dir.clone(), expected_dir_identity: .None, ..base_req.clone() }
+    let root_out = ws_safe_take_away_worktree(mut guard, root_req, [], 15_000)?
+    let identity_aborted = id_out == .AbortedIdentityChanged && root_out == .AbortedProjectRoot
     if !identity_aborted {
-        fail ServerError.Assertion { detail: "mismatched dev:ino identity was not aborted" }
+        fail ServerError.Assertion { detail: "mismatched dev:ino or project-root guard was not aborted" }
     }
 
     // 2c: Late `.env.local` under `keep_ignored_files: true` MUST preserve worktree (while ignoring `node_modules/`).
