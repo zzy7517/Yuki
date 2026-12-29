@@ -11,6 +11,9 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   checkSessionPieces,
+  compareOptions,
+  ownsProcess,
+  verifyRoute,
   makeScenario,
   measureStream,
 } from "./blood-n0-baseline.mjs";
@@ -65,6 +68,7 @@ test("stream latency observes a push before send resolves and rejects a missing 
     },
   };
   const sample = await measureStream(client, "chat", "session", "sample");
+  assert.equal(sample.firstSource, "streaming");
   assert.ok(sample.firstEventMs <= sample.doneMs);
   assert.equal(listener, undefined);
   received = false;
@@ -103,4 +107,82 @@ test("stream markers must arrive in their own session, once and in order", () =>
   assert.throws(() => check(first + first + second, other), /Unexpected/u);
   assert.throws(() => check(second + first, other), /Unexpected/u);
   assert.throws(() => check(first, other), /Incomplete/u);
+});
+
+test("a finished reply is reported separately from a streaming push", async () => {
+  let notify = null;
+  let reply = null;
+  const client = {
+    observe(fn) {
+      notify = fn;
+      return () => {};
+    },
+    sessionCore: () => {},
+    timeline: () => (reply ? [reply] : []),
+    call() {
+      reply = { id: 1, status: "done", text: "[cold:p1/4]" };
+      notify();
+      return { replies: [{ id: 1 }] };
+    },
+    waitFor: (check) => assert.ok(check()),
+  };
+  const sample = await measureStream(client, "a", null, "cold");
+  assert.equal(sample.firstSource, "done");
+});
+
+test("paired runs reject fallbacks, missing sessions and shared session IDs", () => {
+  const sessions = [{ chatId: "a" }, { chatId: "b" }];
+  const rows = sessions.map(({ chatId }) => ({
+    conversation_id: chatId,
+    session_id: chatId,
+    bloodManaged: true,
+  }));
+  verifyRoute("blood", sessions, rows);
+  verifyRoute("blood-acp", sessions, rows);
+  assert.throws(() => verifyRoute("node", sessions, rows), /route/u);
+  assert.throws(() => verifyRoute("blood", sessions, rows.slice(1)), /route/u);
+  rows[1].session_id = "a";
+  assert.throws(() => verifyRoute("blood", sessions, rows), /route/u);
+  rows[1].session_id = "b";
+  rows[0].bloodManaged = false;
+  assert.throws(() => verifyRoute("blood", sessions, rows), /route/u);
+});
+
+test("comparison defaults to small paired runs and requires explicit ACP opt-in", () => {
+  assert.deepEqual(compareOptions([]), {
+    rounds: 2,
+    sessions: 1,
+    backends: ["node", "blood"],
+  });
+  assert.deepEqual(
+    compareOptions(["--acp", "--rounds", "3", "--sessions", "20"]),
+    {
+      rounds: 3,
+      sessions: 20,
+      backends: ["node", "blood", "blood-acp"],
+    },
+  );
+  for (const args of [
+    ["--rounds", "0"],
+    ["--sessions"],
+    ["--sessions", "1.5"],
+  ]) {
+    assert.throws(() => compareOptions(args), /positive integer/u);
+  }
+});
+
+test("process tree and cleanup ignore commands reading the scenario and other rounds", () => {
+  const dir = "/tmp/example/node-1";
+  const script = join(import.meta.dirname, "blood-n0-baseline.mjs");
+  const agent = [process.execPath, script, "--agent-worker", join(dir, "repo")];
+  assert.ok(ownsProcess(agent, dir));
+  assert.ok(
+    ownsProcess(
+      ["/bin/yuki-server", "broker", "--root", join(dir, "broker")],
+      dir,
+    ),
+  );
+  assert.equal(ownsProcess([...agent.slice(0, 3), `${dir}0/repo`], dir), false);
+  assert.equal(ownsProcess(["bash", "-c", `cat ${dir}/data/log`], dir), false);
+  assert.equal(ownsProcess(["cat", script, join(dir, "data/log")], dir), false);
 });

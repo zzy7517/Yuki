@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 /**
  * N0 Baseline Benchmark Harness for the Node.js Yuki Server.
+ * --compare [--rounds 2] [--sessions 1] [--acp] runs the Linux broker
+ * comparison. Build "node scripts/native.mjs server:build" first.
  *
  * Exercises REAL Yuki Host (`apps/host/src/host.ts`), LocalDaemon (`apps/host/src/local-daemon`),
  * SessionBroker (`@yuki/remote/daemon`), OAR session kernel, SQLite store, MCP HTTP-to-stdio
@@ -27,7 +29,7 @@ import {
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
 import { createRequire } from "node:module";
-import { cpus, tmpdir } from "node:os";
+import { cpus, tmpdir, loadavg } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
@@ -181,26 +183,59 @@ function snapshotProcTable() {
         continue;
       }
       const rest = stat.slice(rparen + 2).split(" ");
-      let cmdline = "";
-      try {
-        cmdline = readFileSync(`/proc/${name}/cmdline`, "utf8").replaceAll(
-          "\0",
-          " ",
-        );
-      } catch {
-        cmdline = "";
-      }
+      const argv = readFileSync(`/proc/${name}/cmdline`, "utf8").split("\0");
       entries.set(pid, {
         pid,
         ppid: Number(rest[1] ?? 0),
         state: rest[0] ?? "?",
-        cmdline,
+        argv,
+        started: rest[19],
       });
     } catch {
       // Process exited between readdir and readFile.
     }
   }
   return entries;
+}
+
+// Match actual worker arguments. Inspecting a log in the scenario directory
+// must never add the inspecting shell/editor to the sample or the kill list.
+function processRole(argv) {
+  if (argv[0]?.endsWith("/yuki-server") && argv[1] === "broker") {
+    return "bloodBroker";
+  }
+  if (argv[0] !== process.execPath) {
+    return null;
+  }
+  if (argv.includes(scriptPath)) {
+    if (argv.includes("--host-worker")) {
+      return "host";
+    }
+    if (argv.includes("--agent-worker")) {
+      return "agent";
+    }
+    if (argv.includes("--acp-worker")) {
+      return "acpAgent";
+    }
+  }
+  if (argv.some((arg) => arg.endsWith("/broker-main.ts"))) {
+    return "nodeBroker";
+  }
+  if (argv.some((arg) => arg.endsWith("/oar-adapter.ts"))) {
+    return "adapter";
+  }
+  if (argv.some((arg) => arg.endsWith("/local-mcp-shim.mjs"))) {
+    return "shim";
+  }
+  return null;
+}
+
+export function ownsProcess(argv, marker) {
+  return Boolean(
+    marker &&
+      argv.some((arg) => arg.startsWith(`${marker}/`)) &&
+      processRole(argv),
+  );
 }
 
 function sampleProcessTree({ hostPid, brokerPid, scenarioMarker }) {
@@ -231,7 +266,7 @@ function sampleProcessTree({ hostPid, brokerPid, scenarioMarker }) {
   enqueue(brokerPid);
   if (scenarioMarker) {
     for (const info of table.values()) {
-      if (info.pid !== process.pid && info.cmdline.includes(scenarioMarker)) {
+      if (info.pid !== process.pid && ownsProcess(info.argv, scenarioMarker)) {
         enqueue(info.pid);
       }
     }
@@ -250,6 +285,8 @@ function sampleProcessTree({ hostPid, brokerPid, scenarioMarker }) {
   let childrenPssKb = 0;
   let childCount = 0;
   const pids = [];
+  const roles = {};
+  let unreadable = 0;
   for (const pid of treePids) {
     const info = table.get(pid);
     if (info === undefined || info.state === "Z") {
@@ -257,9 +294,12 @@ function sampleProcessTree({ hostPid, brokerPid, scenarioMarker }) {
     }
     const mem = readProcMemoryKb(pid);
     if (mem === null) {
+      unreadable++;
       continue;
     }
-    pids.push(pid);
+    const role = processRole(info.argv) ?? "other";
+    roles[role] = (roles[role] ?? 0) + 1;
+    pids.push(`${pid}:${info.started}`);
     totalPssKb += mem.pssKb;
     totalRssKb += mem.rssKb;
     if (pid === hostPid) {
@@ -281,6 +321,8 @@ function sampleProcessTree({ hostPid, brokerPid, scenarioMarker }) {
     processCount: pids.length,
     childCount,
     pids,
+    roles,
+    unreadable,
   };
 }
 
@@ -291,15 +333,11 @@ function findOrphans(scenarioMarker, trackedPids) {
     if (info.pid === process.pid || info.state === "Z") {
       continue;
     }
-    const matchesMarker =
-      scenarioMarker !== "" && info.cmdline.includes(scenarioMarker);
-    const matchesTracked =
-      trackedPids.has(info.pid) &&
-      (info.cmdline.includes("blood-n0-baseline") ||
-        info.cmdline.includes("broker-main") ||
-        info.cmdline.includes("local-mcp-shim"));
-    if (matchesMarker || matchesTracked) {
-      orphans.push({ pid: info.pid, ppid: info.ppid, cmdline: info.cmdline });
+    if (
+      ownsProcess(info.argv, scenarioMarker) ||
+      (trackedPids.has(`${info.pid}:${info.started}`) && processRole(info.argv))
+    ) {
+      orphans.push({ pid: info.pid, ppid: info.ppid, started: info.started });
     }
   }
   return orphans;
@@ -308,7 +346,12 @@ function findOrphans(scenarioMarker, trackedPids) {
 function forceKillOrphans(orphans) {
   for (const one of orphans) {
     try {
-      process.kill(one.pid, "SIGKILL");
+      const stat = readFileSync(`/proc/${one.pid}/stat`, "utf8");
+      if (
+        stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] === one.started
+      ) {
+        process.kill(one.pid, "SIGKILL");
+      }
     } catch {
       // Already exited.
     }
@@ -385,6 +428,68 @@ async function connectAgentMcp(server) {
   return { name: server.name, request };
 }
 
+// Same stream generator as the OAR fixture, framed as ACP v1 over stdio.
+function runAcpBenchAgent() {
+  const sessionId = process.argv[process.argv.indexOf("--session-id") + 1];
+  const update = (payload) =>
+    emitJsonLine({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId, update: payload },
+    });
+  onJsonLines(process.stdin, async ({ id, method, params }) => {
+    const respond = (result) => emitJsonLine({ jsonrpc: "2.0", id, result });
+    if (method === "initialize") {
+      respond({
+        protocolVersion: 1,
+        agentCapabilities: {},
+        agentInfo: { name: "bench", version: "1.0.0-bench" },
+      });
+    } else if (method === "session/new") {
+      respond({ sessionId });
+    } else if (method === "session/prompt") {
+      const text = params.prompt.map((block) => block.text).join("\n");
+      await streamPieces(
+        parseAgentDirective(text),
+        () => false,
+        (piece) => {
+          update({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: piece },
+          });
+        },
+      );
+      update({
+        sessionUpdate: "usage_update",
+        used: 320,
+        size: 200_000,
+        inputTokens: 256,
+        outputTokens: 64,
+      });
+      respond({ stopReason: "end_turn" });
+    } else if (id !== undefined) {
+      emitJsonLine({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32_601, message: "Unknown method" },
+      });
+    }
+  });
+}
+
+async function streamPieces(spec, cancelled, send) {
+  const pad = spec.payloadBytes > 0 ? ` ${"x".repeat(spec.payloadBytes)}` : "";
+  for (let i = 1; i <= spec.count; i++) {
+    if (i > 1 && spec.delayMs > 0) {
+      await sleep(spec.delayMs);
+    }
+    if (cancelled()) {
+      break;
+    }
+    send(`[${spec.tag}:p${i}/${spec.count}]${pad} `);
+  }
+}
+
 function runBenchAgent() {
   const servers = [];
   const pendingMcp = [];
@@ -452,24 +557,13 @@ function runBenchAgent() {
         });
       }
     } else {
-      const pad =
-        spec.payloadBytes > 0 ? ` ${"x".repeat(spec.payloadBytes)}` : "";
-      for (let i = 1; i <= spec.count; i += 1) {
-        if (aborted || activeTurn !== mine) {
-          break;
-        }
-        if (i > 1 && spec.delayMs > 0) {
-          await sleep(spec.delayMs);
-        }
-        if (aborted || activeTurn !== mine) {
-          break;
-        }
-        emitJsonLine({
-          n: "text",
-          text: `[${spec.tag}:p${i}/${spec.count}]${pad} `,
-          messageId,
-        });
-      }
+      await streamPieces(
+        spec,
+        () => aborted || activeTurn !== mine,
+        (piece) => {
+          emitJsonLine({ n: "text", text: piece, messageId });
+        },
+      );
     }
 
     if (activeTurn !== mine) {
@@ -729,9 +823,16 @@ async function runHostWorker(configPath) {
     warn: noop,
     ssh: { configDir: cfg.sshConfigDir },
     localDaemon: {
+      backend: cfg.backend === "blood-acp" ? "blood" : cfg.backend,
+      ...(cfg.backend === "blood-acp"
+        ? {
+            acpCommand: process.execPath,
+            acpArgs: [scriptPath, "--acp-worker", cfg.dataDir],
+          }
+        : {}),
       root: cfg.brokerRoot,
       fingerprint: cfg.fingerprint,
-      withRuntimes: cfg.runtimePath,
+      withRuntimes: cfg.backend === "blood-acp" ? undefined : cfg.runtimePath,
       loginShell: false,
       idleMs: 300_000,
       unattendedMs: 300_000,
@@ -773,6 +874,11 @@ async function runHostWorker(configPath) {
           (row) => row,
           "SELECT p.conversation_id, p.session_id FROM participant p",
         );
+        for (const row of rows) {
+          row.bloodManaged = host.product.sessions.blood.isManaged(
+            row.session_id,
+          );
+        }
         emitJsonLine({ id, ok: true, result: { rows } });
       } else if (op === "session_entries") {
         const rows = host.store.readAll(
@@ -812,7 +918,12 @@ async function runHostWorker(configPath) {
   }
 }
 
-async function spawnHostProcess(scen, runtimePath, fingerprint) {
+async function spawnHostProcess(
+  scen,
+  runtimePath,
+  fingerprint,
+  backend = "node",
+) {
   mkdirSync(scen.dataDir, { recursive: true });
   mkdirSync(scen.sshConfigDir, { recursive: true });
   const cfgPath = join(
@@ -827,6 +938,7 @@ async function spawnHostProcess(scen, runtimePath, fingerprint) {
       sshConfigDir: scen.sshConfigDir,
       runtimePath,
       fingerprint,
+      backend,
     }),
     "utf8",
   );
@@ -911,12 +1023,10 @@ async function spawnHostProcess(scen, runtimePath, fingerprint) {
       child.stdin.write(`${JSON.stringify({ id, op, ...payload })}\n`);
     });
 
-  const hostReady = await hostReadyDeferred.promise;
-  const brokerReady = await brokerReadyDeferred.promise;
-  scen.trackedPids.add(hostReady.hostPid);
-  if (brokerReady.brokerPid !== null) {
-    scen.trackedPids.add(brokerReady.brokerPid);
-  }
+  const [hostReady, brokerReady] = await Promise.all([
+    hostReadyDeferred.promise,
+    brokerReadyDeferred.promise,
+  ]);
   return {
     hostPid: hostReady.hostPid,
     brokerPid: brokerReady.brokerPid,
@@ -1000,10 +1110,16 @@ function openWireClient(
   };
 }
 
-async function createAgentChat(client, projectId, name, mcpUrl = null) {
+async function createAgentChat(
+  client,
+  projectId,
+  name,
+  mcpUrl = null,
+  runtime = "bench",
+) {
   const { agent } = await client.call("agents", "create", {
     name: `${name}Agent`,
-    runtime: "bench",
+    runtime,
   });
   if (mcpUrl !== null) {
     await client.call("mcp", "add", {
@@ -1255,7 +1371,11 @@ function collectEnvironmentInfo(rootDir) {
     cpuModel: cpuList[0]?.model?.trim() ?? "unknown",
     cpuCores: cpuList.length,
     nodeVersion: process.version,
-    pnpmVersion: runCommandText("pnpm", ["-v"]),
+    pnpmVersion: runCommandText("pnpm", ["-v"], {
+      ...isolatedEnv(join(rootDir, "metadata")),
+      COREPACK_ENABLE_NETWORK: "0",
+      npm_config_offline: "true",
+    }),
     bloodVersion: runCommandText("blood", ["--version"]),
     clangVersion:
       runCommandText(process.env.BLOOD_CC ?? "clang", ["--version"]).split(
@@ -1267,17 +1387,25 @@ function collectEnvironmentInfo(rootDir) {
   };
 }
 
-export async function measureStream(client, chatId, sessionId, tag) {
+export async function measureStream(
+  client,
+  chatId,
+  sessionId,
+  tag,
+  delayMs = 0,
+) {
   const marker = `[${tag}:p1/4]`;
   let firstEventMs = null;
+  let firstSource = null;
   const t0 = performance.now();
   // A push may precede the send response. Only count material visible to the WS client.
   const stop = client.observe(() => {
-    const streaming = client.sessionCore(sessionId)?.streaming;
-    if (
-      JSON.stringify(streaming ?? "").includes(marker) ||
-      client.timeline(chatId).some((row) => row.text?.includes(marker))
-    ) {
+    const streaming =
+      sessionId === null ? undefined : client.sessionCore(sessionId)?.streaming;
+    const inStream = JSON.stringify(streaming ?? "").includes(marker);
+    const row = client.timeline(chatId).find((r) => r.text?.includes(marker));
+    if (inStream || row) {
+      firstSource = inStream ? "streaming" : row.status;
       firstEventMs = performance.now() - t0;
       stop();
     }
@@ -1286,13 +1414,13 @@ export async function measureStream(client, chatId, sessionId, tag) {
     const reply = await sendAndWaitDone(
       client,
       chatId,
-      `BENCH_STREAM tag=${tag} count=4 delay_ms=0 payload_bytes=64`,
+      `BENCH_STREAM tag=${tag} count=4 delay_ms=${delayMs} payload_bytes=64`,
       `stream ${tag}`,
     );
     if (firstEventMs === null || !reply.text?.includes(marker)) {
       throw new Error(`Missing WebSocket marker ${marker}`);
     }
-    return { firstEventMs, doneMs: performance.now() - t0 };
+    return { firstEventMs, firstSource, doneMs: performance.now() - t0 };
   } finally {
     stop();
   }
@@ -2089,6 +2217,236 @@ function printHumanSummary(report) {
   }
 }
 
+/**
+ * Linux, Node 24. Build with "node scripts/native.mjs server:build", then run
+ * "node scripts/blood-n0-baseline.mjs --compare --rounds 2 --sessions 1".
+ * Both paths use the formal Node Host and the same offline OAR runtime. The
+ * Blood path includes the production adapter. Each round starts fresh DBs.
+ * --acp adds a separate native ACP arm with the same payload and pacing.
+ * First turn observes the chat timeline. Warm turns also observe session
+ * streaming. firstSource="done" means no earlier visible output was seen.
+ * PSS is in MiB, including Agent, adapter and shim processes. The 1 s sample
+ * reports live sessions even when project release did not close them.
+ */
+export function compareOptions(argv) {
+  const number = (flag, fallback) => {
+    const index = argv.indexOf(flag);
+    const value = index === -1 ? fallback : Number(argv[index + 1]);
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw new Error(`Expected a positive integer for ${flag}`);
+    }
+    return value;
+  };
+  return {
+    backends: argv.includes("--acp")
+      ? ["node", "blood", "blood-acp"]
+      : ["node", "blood"],
+    rounds: number("--rounds", 2),
+    sessions: number("--sessions", 1),
+  };
+}
+
+export function verifyRoute(backend, sessions, rows) {
+  const ids = new Set();
+  for (const { chatId } of sessions) {
+    const row = rows.find((r) => r.conversation_id === chatId);
+    if (
+      !row?.session_id ||
+      ids.has(row.session_id) ||
+      row.bloodManaged !== (backend !== "node")
+    ) {
+      throw new Error(`Unexpected ${backend} route for ${chatId}`);
+    }
+    ids.add(row.session_id);
+  }
+}
+
+async function compareRun({
+  rootDir,
+  runtimePath,
+  wireDeps,
+  backend,
+  round,
+  sessions: count,
+}) {
+  const label = `${backend}-${round}`;
+  const scen = makeScenario(rootDir, label, { withRepo: true });
+  const start = performance.now();
+  const worker = await spawnHostProcess(
+    scen,
+    runtimePath,
+    "n0-compare",
+    backend,
+  );
+  const client = openWireClient(wireDeps, `ws://127.0.0.1:${worker.port}/ws`);
+  const snapshot = () => {
+    const snap = trackTree(worker, scen);
+    if (snap.unreadable || !snap.hostPssMb || !snap.brokerPssMb) {
+      throw new Error("Missing Host or Broker PSS");
+    }
+    return { ...summarizeTreeMem(snap, true), roles: snap.roles };
+  };
+  const result = {
+    backend,
+    round,
+    load1: loadavg()[0],
+    hostMs: worker.hostWallMs,
+    brokerReadyMs: worker.fullWallMs,
+  };
+  try {
+    await client.greeted;
+    result.helloMs = performance.now() - start;
+    result.baseline = snapshot();
+    const { project } = await client.call("projects", "add", {
+      path: scen.repoDir,
+      name: "Compare",
+    });
+    const sessions = [];
+    for (let idx = 0; idx < count; idx++) {
+      const { chat } = await createAgentChat(
+        client,
+        project.id,
+        `Bench${idx}`,
+        null,
+        backend === "blood-acp" ? "acp" : "bench",
+      );
+      sessions.push({ idx, chatId: chat.id });
+    }
+    const first = sessions[0];
+    const setupMs = performance.now() - start;
+    result.firstTurn = await measureStream(client, first.chatId, null, "cold");
+    result.startToOutputMs = setupMs + result.firstTurn.firstEventMs;
+    for (const session of sessions.slice(1)) {
+      await sendAndWaitDone(
+        client,
+        session.chatId,
+        "BENCH_STREAM tag=open count=1",
+        "open",
+      );
+    }
+    const { rows } = await worker.command("session_info");
+    verifyRoute(backend, sessions, rows);
+    const id = rows.find((r) => r.conversation_id === first.chatId).session_id;
+    await client.follow(`sessions.${id}`);
+    result.warmTurns = [];
+    for (let i = 0; i < 3; i++) {
+      result.warmTurns.push(
+        await measureStream(client, first.chatId, id, `warm-${i}`),
+      );
+    }
+    // Keep the artificial 3 x 100 ms gap out of the latency distributions.
+    result.pacedTurn = await measureStream(
+      client,
+      first.chatId,
+      id,
+      "paced",
+      100,
+    );
+    await sleep(300);
+    result.idle = snapshot();
+    const roles = result.idle.roles;
+    if (
+      roles[backend === "node" ? "nodeBroker" : "bloodBroker"] !== 1 ||
+      roles[backend === "blood-acp" ? "acpAgent" : "agent"] !== count ||
+      Boolean(roles.adapter) !== (backend === "blood")
+    ) {
+      throw new Error(
+        `Unexpected ${backend} process tree: ${JSON.stringify(roles)}`,
+      );
+    }
+    const events = 10;
+    let peak = null;
+    const sampler = setInterval(() => {
+      const snap = trackTree(worker, scen);
+      if (!peak || snap.totalPssKb > peak.totalPssKb) {
+        peak = snap;
+      }
+    }, 80);
+    const burst = performance.now();
+    let replies = [];
+    try {
+      replies = await Promise.all(
+        sessions.map(({ idx, chatId }) =>
+          sendAndWaitDone(
+            client,
+            chatId,
+            `BENCH_STREAM tag=act-${count}-${idx} count=${events} delay_ms=25 payload_bytes=128`,
+            "active",
+          ),
+        ),
+      );
+      result.burstMs = performance.now() - burst;
+    } finally {
+      clearInterval(sampler);
+    }
+    if (!peak?.hostPssMb || !peak.brokerPssMb || peak.unreadable) {
+      throw new Error("Missing active PSS");
+    }
+    result.activePeak = { ...summarizeTreeMem(peak, true), roles: peak.roles };
+    const entries = await worker.command("all_entries");
+    result.storedMarkers = checkSessionPieces(
+      sessions,
+      rows,
+      entries.rows,
+      events,
+    );
+    result.wireMarkers = checkSessionPieces(
+      sessions,
+      rows,
+      replies.map((reply, i) => ({
+        session_id: rows.find((r) => r.conversation_id === sessions[i].chatId)
+          .session_id,
+        message: reply.text,
+      })),
+      events,
+    );
+    result.eventsPerSecond = (result.storedMarkers * 1000) / result.burstMs;
+    await worker.command("release_project", { projectId: project.id });
+    await sleep(1000);
+    result.afterRelease1s = snapshot();
+    const status = await worker.command("broker_status");
+    result.liveAfterRelease1s = status.sessions.filter((s) => s.live).length;
+  } finally {
+    result.orphans = await stopHostAndCheckOrphans(label, worker, scen, client);
+  }
+  const exit = await worker.exited;
+  if (exit.code !== 0) {
+    throw new Error(`${label} exited with ${exit.signal ?? exit.code}`);
+  }
+  return result;
+}
+
+async function fileHash(path) {
+  const digest = await crypto.subtle.digest("SHA-256", readFileSync(path));
+  return Buffer.from(digest).toString("hex");
+}
+
+async function compareBrokers(options) {
+  const { rounds, sessions, backends } = options;
+  const runs = [];
+  for (let round = 0; round < rounds; round++) {
+    for (let i = 0; i < backends.length; i++) {
+      const backend = backends[(round + i) % backends.length];
+      runs.push(await compareRun({ ...options, backend, round }));
+    }
+  }
+  const summary = {};
+  for (const backend of backends) {
+    const group = runs.filter((run) => run.backend === backend);
+    summary[backend] = {
+      startToOutputMs: summarizeMs(group.map((run) => run.startToOutputMs)),
+      helloMs: summarizeMs(group.map((run) => run.helloMs)),
+      firstTurnOutputMs: summarizeMs(
+        group.map((run) => run.firstTurn.firstEventMs),
+      ),
+      warmOutputMs: summarizeMs(
+        group.flatMap((run) => run.warmTurns.map((t) => t.firstEventMs)),
+      ),
+    };
+  }
+  return { rounds, sessions, summary, runs };
+}
+
 async function runBenchmarkMain(argv) {
   const quick = argv.includes("--quick");
   const jsonOnly = argv.includes("--json");
@@ -2150,6 +2508,25 @@ async function runBenchmarkMain(argv) {
     const env = collectEnvironmentInfo(rootDir);
     const runtimePath = writeBenchRuntimeAdapter(join(rootDir, "fixtures"));
 
+    if (argv.includes("--compare")) {
+      env.brokerSha256 = await fileHash(
+        join(repoRoot, "native/server/dist/yuki-server"),
+      );
+      env.harnessSha256 = await fileHash(scriptPath);
+      env.agentVersion = "1.0.0-bench";
+      const comparison = await compareBrokers({
+        rootDir,
+        runtimePath,
+        wireDeps,
+        ...compareOptions(argv),
+      });
+      const json = JSON.stringify({ env, ...comparison }, null, 2);
+      if (jsonOutPath) {
+        writeFileSync(jsonOutPath, `${json}\n`);
+      }
+      console.log(json);
+      return;
+    }
     const coldStart = await benchColdStart({
       rootDir,
       runtimePath,
@@ -2224,7 +2601,9 @@ async function runBenchmarkMain(argv) {
 if (import.meta.main) {
   const argv = process.argv.slice(2);
   const workerIdx = argv.indexOf("--host-worker");
-  if (argv.includes("--agent-worker")) {
+  if (argv.includes("--acp-worker")) {
+    runAcpBenchAgent();
+  } else if (argv.includes("--agent-worker")) {
     runBenchAgent();
   } else if (workerIdx !== -1) {
     const cfgPath = argv[workerIdx + 1];
