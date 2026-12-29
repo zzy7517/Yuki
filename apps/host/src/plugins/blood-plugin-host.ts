@@ -321,7 +321,9 @@ export class BloodPluginHost {
         throw new Error("BloodPluginHost is stopped");
       }
       if (!this.#isCurrent(rec, nextGen)) {
-        throw new Error("plugin_disabled: generation revoked during activation");
+        throw new Error(
+          "plugin_disabled: generation revoked during activation",
+        );
       }
       rec.enabled = true;
       rec.lastError = null;

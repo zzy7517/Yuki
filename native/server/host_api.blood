@@ -547,6 +547,7 @@ priv fn api_open_live_session(
             .None => .None,
         },
         effort: .None,
+        open_options: "",
         resume_native_id: .None,
         append_system_prompt: .None,
         user_questions: true,
