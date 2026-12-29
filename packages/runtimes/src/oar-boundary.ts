@@ -18,6 +18,7 @@ import {
   createPiRuntime,
   createQwenProviderAuth,
   defaultRuntimes,
+  UnsupportedOptionError as OarUnsupportedOptionError,
   utcInstantFromDate,
   type AccountUsageReader as OarAccountUsageReader,
   type AccountUsageSnapshot as OarAccountUsageSnapshot,
@@ -35,21 +36,22 @@ import {
   type UtcInstant as OarUtcInstant,
 } from "@botiverse/oar";
 import { createVibeRuntime } from "@botiverse/oar/community";
-import type {
-  AccountUsageReader,
-  AccountUsageSnapshot,
-  AgentStatus,
-  AvailableInstallation,
-  ControlOutcome,
-  DeliverResult,
-  LocalRuntime,
-  LocalSession,
-  ProviderLoginInteraction,
-  RawEvent,
-  RuntimeEventBody,
-  SessionEvent,
-  SteerOrQueueResult,
-  TurnOutcome,
+import {
+  UnsupportedOptionError,
+  type AccountUsageReader,
+  type AccountUsageSnapshot,
+  type AgentStatus,
+  type AvailableInstallation,
+  type ControlOutcome,
+  type DeliverResult,
+  type LocalRuntime,
+  type LocalSession,
+  type ProviderLoginInteraction,
+  type RawEvent,
+  type RuntimeEventBody,
+  type SessionEvent,
+  type SteerOrQueueResult,
+  type TurnOutcome,
 } from "./contracts";
 
 export type {
@@ -308,6 +310,54 @@ export function toOarAccountUsageReader(
   };
 }
 
+type OarUnsupportedOptionName = ConstructorParameters<
+  typeof OarUnsupportedOptionError
+>[0];
+
+const OAR_OPTION_NAMES: ReadonlySet<string> = new Set<OarUnsupportedOptionName>(
+  [
+    "placement",
+    "telemetry",
+    "resumeCwdPageTimeoutMs",
+    "modelRequests",
+    "retainedBytes",
+    "retainedRecords",
+    "ephemeral",
+    "goals",
+    "endTurnProcessesOnAbort",
+    "cwd",
+    "additionalDirectories",
+    "model",
+    "maxTokens",
+    "effort",
+    "effortFallback",
+    "serviceTier",
+    "serviceTierFallback",
+    "outputSchema",
+    "name",
+    "resume",
+    "fork",
+    "env",
+    "userConfiguration",
+    "systemPrompt",
+    "appendSystemPrompt",
+    "mcpServers",
+    "disallowedTools",
+    "launchArgs",
+    "nativeMemoryDefault",
+    "sessionLogUpload",
+    "nativePermissions",
+    "userQuestions",
+    "approvals",
+  ],
+);
+
+function isOarUnsupportedOptionName(
+  option: string,
+): option is OarUnsupportedOptionName {
+  return OAR_OPTION_NAMES.has(option);
+}
+
 /** Adapt a locally defined Yuki runtime to the legacy OAR `Runtime` registry contract. */
 export function toOarRuntime(runtime: LocalRuntime): OarRuntime {
   const probeInstallation = runtime.installation;
@@ -336,9 +386,19 @@ export function toOarRuntime(runtime: LocalRuntime): OarRuntime {
     withPlacement: (placement) =>
       toOarRuntime(runtime.withPlacement(placement)),
     async session(installation, options, context) {
-      return toOarSession(
-        await runtime.session(installation, options, context),
-      );
+      try {
+        return toOarSession(
+          await runtime.session(installation, options, context),
+        );
+      } catch (error) {
+        if (
+          error instanceof UnsupportedOptionError &&
+          isOarUnsupportedOptionName(error.option)
+        ) {
+          throw new OarUnsupportedOptionError(error.option, error.message);
+        }
+        throw error;
+      }
     },
     ...(probeInstallation === undefined
       ? {}

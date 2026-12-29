@@ -611,6 +611,14 @@ export class UnsupportedOptionError extends Error {
     super(message);
     this.option = option;
   }
+
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    if (!(value instanceof Error) || value.name !== "UnsupportedOptionError") {
+      return false;
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(value, "option");
+    return typeof descriptor?.value === "string";
+  }
 }
 
 export interface RecordEnvelope {

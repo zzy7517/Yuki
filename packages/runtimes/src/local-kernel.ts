@@ -616,6 +616,34 @@ function sessionPlacementOf(session: AdapterSession): SessionPlacement | null {
   return null;
 }
 
+interface ActivityWindow {
+  readonly since: number;
+  readonly lastEventAt: number;
+}
+
+function noteActivity(
+  current: ActivityWindow | null,
+  at: number,
+): ActivityWindow {
+  return {
+    since: current?.since ?? at,
+    lastEventAt: at,
+  };
+}
+
+function nextToolInputPhase(
+  phase: RunningPhase,
+  callId: string,
+  writing: boolean,
+): RunningPhase {
+  if (typeof phase !== "object" || phase.callId !== callId) {
+    return phase;
+  }
+  return writing
+    ? { tool: phase.tool, callId: phase.callId, writing: true }
+    : { tool: phase.tool, callId: phase.callId };
+}
+
 function foldStatus(
   records: readonly RawEvent[],
   sessionId: string,
@@ -623,78 +651,191 @@ function foldStatus(
   let seq = -1;
   let running = false;
   let sinceSeq = 0;
-  let requestId: string | undefined = undefined;
-  let inputId: string | undefined = undefined;
+  let requestId: string | null = null;
+  let inputId: string | null = null;
   let phase: RunningPhase = "waiting_model";
   let lastEventAt = 0;
-  let lastTurnOutcome: TurnOutcome | undefined = undefined;
+  let lastTurnOutcome: TurnOutcome | null = null;
+  let activity: ActivityWindow | null = null;
   let released = false;
-  const promptIds = new Set<string>();
-  const requests = new Map<string, RequestRecord>();
+  let abortAccepted = false;
+  const pendingAbortIds = new Set<string>();
 
   for (const record of records) {
     seq = record.seq;
+    if (released) {
+      continue;
+    }
     const isRoot =
       record.sessionId === sessionId && record.agentPath.length === 0;
-    if (record.kind === "request") {
-      requests.set(record.id, record);
-      if (
-        isRoot &&
-        record.direction === "toRuntime" &&
-        record.body.kind === "prompt"
-      ) {
-        promptIds.add(record.id);
-        running = true;
-        sinceSeq = record.seq;
-        requestId = record.id;
-        inputId = record.body.inputId;
-        phase = "waiting_model";
+    if (!isRoot) {
+      if (running) {
         lastEventAt = record.receivedAt;
       }
       continue;
     }
-    if (record.kind === "response") {
-      if (!isRoot) {
-        continue;
-      }
-      if (record.body.kind === "released") {
-        running = false;
-        released = true;
-      } else if (record.body.kind === "exited") {
-        running = false;
-      } else if (
-        record.body.kind === "rejected" &&
-        promptIds.has(record.requestId) &&
-        requestId === record.requestId
-      ) {
-        running = false;
-        requestId = undefined;
-        inputId = undefined;
+    if (record.kind === "request") {
+      if (record.direction === "toRuntime") {
+        if (record.body.kind === "prompt" && !running) {
+          running = true;
+          sinceSeq = record.seq;
+          requestId = record.id;
+          inputId =
+            record.body.inputId ??
+            (record.body.carries?.length === 1
+              ? (record.body.carries[0] ?? null)
+              : null);
+          phase = "waiting_model";
+          lastEventAt = record.receivedAt;
+          activity = null;
+          abortAccepted = false;
+          pendingAbortIds.clear();
+        } else if (record.body.kind === "abort" && running) {
+          pendingAbortIds.add(record.id);
+        } else if (record.body.kind === "dispose" && running) {
+          abortAccepted = true;
+        }
       }
       continue;
     }
-    if (!isRoot) {
+    if (record.kind === "response") {
+      if (
+        record.body.kind === "accepted" &&
+        pendingAbortIds.delete(record.requestId)
+      ) {
+        abortAccepted = true;
+      } else if (record.body.kind === "rejected") {
+        pendingAbortIds.delete(record.requestId);
+        if (running && requestId === record.requestId) {
+          running = false;
+          requestId = null;
+          inputId = null;
+          abortAccepted = false;
+          pendingAbortIds.clear();
+        }
+      } else if (record.body.kind === "released") {
+        if (running) {
+          lastTurnOutcome = abortAccepted
+            ? { kind: "aborted" }
+            : {
+                kind: "failed",
+                failure: "runtime_exited",
+                reason: "session released",
+              };
+        }
+        running = false;
+        requestId = null;
+        inputId = null;
+        released = true;
+      } else if (record.body.kind === "exited") {
+        if (running) {
+          lastTurnOutcome = abortAccepted
+            ? { kind: "aborted" }
+            : {
+                kind: "failed",
+                failure: "runtime_exited",
+                reason: record.body.reason ?? "runtime exited",
+              };
+        }
+        running = false;
+        requestId = null;
+        inputId = null;
+        activity = null;
+      }
+      continue;
+    }
+    if (record.body.events.length === 0) {
+      if (running) {
+        lastEventAt = record.receivedAt;
+      }
       continue;
     }
     for (const ev of record.body.events) {
-      lastEventAt = record.receivedAt;
       if (ev.kind === "turn_active") {
-        running = true;
-        sinceSeq = record.seq;
-        inputId = ev.inputId;
-        phase = "waiting_model";
+        if (!running) {
+          running = true;
+          sinceSeq = record.seq;
+          requestId = null;
+          inputId = ev.inputId ?? null;
+          phase = "waiting_model";
+          activity = null;
+          abortAccepted = false;
+          pendingAbortIds.clear();
+        }
+        lastEventAt = record.receivedAt;
       } else if (ev.kind === "reasoning") {
-        phase = "thinking";
+        if (running) {
+          phase = "thinking";
+          lastEventAt = record.receivedAt;
+        } else {
+          activity = noteActivity(activity, record.receivedAt);
+        }
       } else if (ev.kind === "text_delta") {
-        phase = "responding";
+        if (running) {
+          phase = "responding";
+          lastEventAt = record.receivedAt;
+        } else {
+          activity = noteActivity(activity, record.receivedAt);
+        }
       } else if (ev.kind === "compaction_started") {
-        phase = "compacting";
+        if (running) {
+          phase = "compacting";
+          lastEventAt = record.receivedAt;
+        } else {
+          activity = noteActivity(activity, record.receivedAt);
+        }
       } else if (ev.kind === "tool_call_started") {
-        phase = { tool: ev.tool, callId: ev.callId };
+        if (running) {
+          phase = { tool: ev.tool, callId: ev.callId };
+          lastEventAt = record.receivedAt;
+        } else {
+          activity = noteActivity(activity, record.receivedAt);
+        }
+      } else if (
+        ev.kind === "tool_call_ended" ||
+        ev.kind === "retry" ||
+        ev.kind === "compaction_ended"
+      ) {
+        if (running) {
+          phase = "waiting_model";
+          lastEventAt = record.receivedAt;
+        } else {
+          activity = noteActivity(activity, record.receivedAt);
+        }
+      } else if (
+        ev.kind === "tool_call_input_delta" ||
+        ev.kind === "tool_call_input"
+      ) {
+        if (running) {
+          phase = nextToolInputPhase(
+            phase,
+            ev.callId,
+            ev.kind === "tool_call_input_delta",
+          );
+          lastEventAt = record.receivedAt;
+        } else {
+          activity = noteActivity(activity, record.receivedAt);
+        }
+      } else if (ev.kind === "tool_call_progress") {
+        if (running) {
+          lastEventAt = record.receivedAt;
+        } else {
+          activity = noteActivity(activity, record.receivedAt);
+        }
+      } else if (
+        ev.kind === "task_started" ||
+        ev.kind === "task_updated" ||
+        ev.kind === "task_ended"
+      ) {
+        if (running) {
+          lastEventAt = record.receivedAt;
+        }
       } else if (ev.kind === "turn_ended") {
         running = false;
-        requestId = undefined;
-        inputId = undefined;
+        requestId = null;
+        inputId = null;
+        abortAccepted = false;
+        pendingAbortIds.clear();
         lastTurnOutcome = ev.outcome;
       }
     }
@@ -706,8 +847,8 @@ function foldStatus(
       value: {
         kind: "running",
         sinceSeq,
-        ...(requestId === undefined ? {} : { requestId }),
-        ...(inputId === undefined ? {} : { inputId }),
+        ...(requestId === null ? {} : { requestId }),
+        ...(inputId === null ? {} : { inputId }),
         phase,
         lastEventAt,
       },
@@ -717,8 +858,9 @@ function foldStatus(
     seq,
     value: {
       kind: "idle",
-      ...(lastTurnOutcome === undefined ? {} : { lastTurnOutcome }),
+      ...(lastTurnOutcome === null ? {} : { lastTurnOutcome }),
       ...(released ? { released: true as const } : {}),
+      ...(activity === null ? {} : { activity }),
     },
   };
 }
@@ -984,59 +1126,132 @@ export function sealSession(adapterSession: AdapterSession): LocalSession {
       input: string,
       options: DeliverOptions = {},
     ): Promise<DeliverResult> {
-      const identified = identify(options);
-      const current = sealed.status().value;
-      if (current.kind === "idle") {
-        const result = await prompt(input, identified);
-        if (result.kind === "accepted") {
-          return { landed: "prompted", inputId: identified.inputId, result };
-        }
-        if (result.code !== "busy") {
-          return {
-            landed: "rejected",
-            inputId: identified.inputId,
-            code: result.code,
-            reason: result.reason,
-            ...(result.failure === undefined
-              ? {}
-              : { failure: result.failure }),
-            result,
-          };
-        }
+      const when = options.when ?? "now";
+      if (
+        options.when === "interrupt" &&
+        (!Number.isFinite(options.maxWaitMs) || options.maxWaitMs < 0)
+      ) {
+        throw new RangeError("interrupt maxWaitMs must be finite and >= 0");
       }
-      if (options.when === "after_turn") {
-        const queued = await queue(input, identified);
-        return queued.kind === "accepted"
-          ? { landed: "queued", inputId: identified.inputId, result: queued }
+      const identified = identify({
+        ...(options.inputId === undefined ? {} : { inputId: options.inputId }),
+        ...(options.images === undefined ? {} : { images: options.images }),
+        ...(options.origin === undefined ? {} : { origin: options.origin }),
+      });
+
+      const waitUntilIdle = async (): Promise<void> => {
+        if (sealed.status().value.kind === "idle") {
+          return;
+        }
+        await new Promise<void>((resolve) => {
+          let done = false;
+          let off: Unsubscribe | null = null;
+          const check = (): void => {
+            if (!done && sealed.status().value.kind === "idle") {
+              done = true;
+              off?.();
+              resolve();
+            }
+          };
+          off = sealed.rawEvents(() => {
+            check();
+          });
+          check();
+        });
+      };
+
+      const rejected = (outcome: ControlOutcome): DeliverResult =>
+        outcome.kind === "rejected"
+          ? {
+              landed: "rejected",
+              inputId: identified.inputId,
+              code: outcome.code,
+              reason: outcome.reason,
+              ...(outcome.failure === undefined
+                ? {}
+                : { failure: outcome.failure }),
+              result: outcome,
+            }
           : {
               landed: "rejected",
               inputId: identified.inputId,
-              code: queued.code,
-              reason: queued.reason,
-              ...(queued.failure === undefined
-                ? {}
-                : { failure: queued.failure }),
-              result: queued,
+              code: "unsupported",
+              reason: "accepted",
+              result: outcome,
             };
+
+      const maxAttempts = 4;
+      let last: ControlOutcome | null = null;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        if (when === "when_idle") {
+          await waitUntilIdle();
+        }
+        if (sealed.status().value.kind === "idle") {
+          last = await prompt(input, identified);
+          if (last.kind === "accepted") {
+            return {
+              landed: "prompted",
+              inputId: identified.inputId,
+              result: last,
+            };
+          }
+          if (last.code !== "busy") {
+            return rejected(last);
+          }
+        }
+        if (when === "when_idle") {
+          continue;
+        }
+        if (when === "interrupt" && steer === undefined) {
+          const aborted = await abort();
+          if (
+            aborted.kind === "rejected" &&
+            aborted.code !== "no_active_turn"
+          ) {
+            return rejected(aborted);
+          }
+          await waitUntilIdle();
+          continue;
+        }
+        if (when !== "after_turn" && steer !== undefined) {
+          const beforeStatus = sealed.status().value;
+          const targetSince =
+            beforeStatus.kind === "running" ? beforeStatus.sinceSeq : null;
+          const steered = await steer(input, identified);
+          if (steered.kind === "accepted") {
+            return {
+              landed: "steered",
+              inputId: identified.inputId,
+              result: steered,
+            };
+          }
+          const afterStatus = sealed.status().value;
+          const runningSince =
+            afterStatus.kind === "running" ? afterStatus.sinceSeq : null;
+          if (runningSince === null || runningSince !== targetSince) {
+            continue;
+          }
+          if (
+            steered.code !== "unsupported" &&
+            steered.code !== "no_active_turn"
+          ) {
+            return rejected(steered);
+          }
+        }
+        const queued = await queue(input, identified);
+        return queued.kind === "accepted"
+          ? { landed: "queued", inputId: identified.inputId, result: queued }
+          : rejected(queued);
       }
-      const outcome = await steerOrQueue(input, identified);
-      if (outcome.landed === "rejected") {
-        return {
-          landed: "rejected",
-          inputId: identified.inputId,
-          code: outcome.code,
-          reason: outcome.reason,
-          ...(outcome.failure === undefined
-            ? {}
-            : { failure: outcome.failure }),
-          result: outcome.result,
-        };
-      }
-      return {
-        landed: outcome.landed,
-        inputId: identified.inputId,
-        result: outcome.result,
-      };
+
+      return last === null
+        ? {
+            landed: "rejected",
+            inputId: identified.inputId,
+            code: "busy",
+            reason: "the session kept changing state; nothing was delivered",
+          }
+        : rejected(last);
     },
   };
   return sealed;
