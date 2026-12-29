@@ -153,20 +153,25 @@ priv fn subs_now_ms() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000i64
 }
 
-priv fn subs_parse_str_array(doc: std.json.Cursor, key: str) -> Vec<str> {
+priv fn subs_parse_str_array(doc: std.json.Cursor, key: str) -> Result<Vec<str>, str> {
     let out: Vec<str> = []
-    if acp_json_opt_field(doc, key) is .Some(arr_c) {
-        let arr = arr_c
-        loop {
-            let .Some(item) = acp_json_next_elem(mut arr) else { break }
-            match try item.as_str() {
-                .Ok(s) => out.push(s),
-                .Err(_) => (),
-            }
-            continue
-        }
+    let .Some(arr) = acp_json_opt_field(doc, key) else { return .Ok(out) }
+    if acp_json_kind_or_null(arr) != .Array {
+        return .Err("$key must be an array of strings")
     }
-    out
+    loop {
+        let item = match try arr.next_elem() {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => break,
+            .Err(_) => return .Err("invalid $key array"),
+        }
+        match try item.as_str() {
+            .Ok(s) => out.push(s),
+            .Err(_) => return .Err("$key[${out.len()}] must be a string"),
+        }
+        continue
+    }
+    .Ok(out)
 }
 
 priv fn subs_opt_bool(doc: std.json.Cursor, key: str) -> Option<bool> {
@@ -256,7 +261,10 @@ priv fn subs_ensure_ext_host(
         }
     }
     let args = if acp_json_opt_field(doc, "pluginArgs").is_some() {
-        subs_parse_str_array(doc, "pluginArgs")
+        match subs_parse_str_array(doc, "pluginArgs") {
+            .Ok(values) => values,
+            .Err(detail) => fail ServerError.InvalidArg { detail },
+        }
     } else {
         let copy: Vec<str> = Vec.with_capacity(subs.plugin_args.len())
         for i in 0..subs.plugin_args.len() {
@@ -606,8 +614,14 @@ priv fn subs_handle_swarms_post(
     let task_id = acp_json_opt_str(doc, "taskId") ?? "task-$swarm_id"
     let title = acp_json_opt_str(doc, "title") ?? swarm_id.clone()
     let kind = acp_json_opt_str(doc, "kind") ?? "message"
-    let to = subs_parse_str_array(doc, "to")
-    let member_names = subs_parse_str_array(doc, "members")
+    let to = match subs_parse_str_array(doc, "to") {
+        .Ok(values) => values,
+        .Err(message) => return .Err { message, problem_code: .Some("invalid_args") },
+    }
+    let member_names = match subs_parse_str_array(doc, "members") {
+        .Ok(values) => values,
+        .Err(message) => return .Err { message, problem_code: .Some("invalid_args") },
+    }
 
     let state = match subs_find_swarm_index(subs, swarm_id) {
         .Some(idx) => subs.swarms.swarms[idx].clone(),
@@ -983,7 +997,10 @@ priv fn subs_handle_memory_search(
     if query.is_empty() {
         return .Err { message: "memory.search requires query", problem_code: .Some("invalid_args") }
     }
-    let authorized_scopes = subs_parse_str_array(doc, "authorizedScopes")
+    let authorized_scopes = match subs_parse_str_array(doc, "authorizedScopes") {
+        .Ok(values) => values,
+        .Err(message) => return .Err { message, problem_code: .Some("invalid_args") },
+    }
     if (try subs_ensure_mem_db(mut subs)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("memory_db_error") }
     }
@@ -1134,10 +1151,22 @@ priv fn subs_handle_library_mcp_upsert(
     let transport = subs_parse_mcp_transport(transport_str)
     let command = acp_json_opt_str(doc, "command")
     let url = acp_json_opt_str(doc, "url")
-    let args = subs_parse_str_array(doc, "args")
-    let targets = subs_parse_str_array(doc, "targets")
-    let disabled_tools = subs_parse_str_array(doc, "disabledTools")
-    let tools = subs_parse_str_array(doc, "tools")
+    let args = match subs_parse_str_array(doc, "args") {
+        .Ok(values) => values,
+        .Err(message) => return .Err { message, problem_code: .Some("invalid_args") },
+    }
+    let targets = match subs_parse_str_array(doc, "targets") {
+        .Ok(values) => values,
+        .Err(message) => return .Err { message, problem_code: .Some("invalid_args") },
+    }
+    let disabled_tools = match subs_parse_str_array(doc, "disabledTools") {
+        .Ok(values) => values,
+        .Err(message) => return .Err { message, problem_code: .Some("invalid_args") },
+    }
+    let tools = match subs_parse_str_array(doc, "tools") {
+        .Ok(values) => values,
+        .Err(message) => return .Err { message, problem_code: .Some("invalid_args") },
+    }
 
     let rec = LibMcpServerRec {
         machine_id: machine_id.clone(),
@@ -1517,7 +1546,10 @@ priv fn subs_handle_terminal_open(
         }
     }
     let command = acp_json_opt_str(doc, "command") ?? "/bin/sh"
-    let args = subs_parse_str_array(doc, "args")
+    let args = match subs_parse_str_array(doc, "args") {
+        .Ok(values) => values,
+        .Err(message) => return .Err { message, problem_code: .Some("invalid_args") },
+    }
     let cwd = acp_json_opt_str(doc, "cwd") ?? subs.default_cwd.clone()
     let cols_u64 = match subs_parse_bounded_u64(doc, "cols", .Some(80u64), 2u64, 500u64) {
         .Ok(v) => v,

@@ -897,6 +897,16 @@ describe.skipIf(process.platform === "win32")(
         numberField(recordField(memSync, "result"), "syncedEvents"),
       ).toBeGreaterThanOrEqual(4);
 
+      expect(
+        await client.call("memory", "search", {
+          query: "zephyr-alpha-9142",
+          authorizedScopes: ["project:proj-a", 1],
+        }),
+      ).toMatchObject({
+        ok: false,
+        problem: { code: "invalid_args" },
+        error: expect.stringContaining("authorizedScopes[1]"),
+      });
       const memSearchA = await client.call("memory", "search", {
         query: "zephyr-alpha-9142",
         authorizedScopes: ["project:proj-a"],
@@ -928,6 +938,15 @@ describe.skipIf(process.platform === "win32")(
       // ------------------------------------------------------------------
       // 6. Machine Library (Machine A vs Machine B strict SQLite isolation)
       // ------------------------------------------------------------------
+      expect(
+        await client.call("library.mcp", "upsert", {
+          machineId: "machine-a",
+          serverId: "bad",
+          name: "bad",
+          command: "npx",
+          disabledTools: "write",
+        }),
+      ).toMatchObject({ ok: false, problem: { code: "invalid_args" } });
       await client.callOk("library.mcp", "upsert", {
         machineId: "machine-a",
         serverId: "mcp-a1",
