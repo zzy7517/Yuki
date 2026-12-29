@@ -3887,7 +3887,11 @@ priv fn broker_handle_session_control(
             // Enforce Blood SessionEngine turn-scoped approval gate FIRST (Contract C R4).
             let verdict: SessionApprovalVerdict = match std.mem.take(mut session.engine) {
                 .Some(eng) => {
-                    let v = eng.resolve_approval(host_id, turn_id, qid)
+                    // The ACP form driver validates the fields before consuming the request.
+                    let v = match eng.pending_approvals.get_view(qid) {
+                        .Some(p) if dkind == .Acp && p.kind == "input" => .StaleApproval { reason: "input requires a form reply" },
+                        _ => eng.resolve_approval(host_id, turn_id, qid),
+                    }
                     session.engine = .Some(move eng)
                     v
                 },

@@ -96,7 +96,7 @@ Host 在 [BloodSessionClient](../../apps/host/src/sessions/blood-engine.ts) 统�
 - [驱动](../../apps/host/src/sessions/blood/drivers.ts)保存启动身份和任务工具的连接。即使数据库级联删除了会话，仍能按原作用域回收驱动。
 - [提交](../../apps/host/src/sessions/blood/turn-commits.ts)负责 SQLite 确认、终批重试和等待结果。提交失败时任务归属随未交批次保留。Host 不留存已提交的批次历史。
 - [排队输入](../../apps/host/src/sessions/blood/holds.ts)按输入 ID 管理等待者。Blood 决定出队顺序，Host 只在收到开始确认后记录对应轮次。
-- [控制](../../apps/host/src/sessions/blood/controls.ts)关联在途请求与回执。目标操作采用 [Blood 协商](../../native/server/acp_extensions.blood)给出的传输方式。[审批](../../apps/host/src/sessions/blood/approvals.ts)负责展示和回复。
+- [控制](../../apps/host/src/sessions/blood/controls.ts)关联在途请求与回执。目标操作采用 [Blood 协商](../../native/server/acp_extensions.blood)给出的传输方式。[审批](../../apps/host/src/sessions/blood/approvals.ts)负责展示和回复，Broker 在消费请求前区分工具审批与输入表单，见[复盘 180](../../postmortem/180-acp-form-approval-mismatch.md)。
 
 以下流程描述使用 Live 的会话。
 

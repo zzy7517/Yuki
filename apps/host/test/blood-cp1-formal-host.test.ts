@@ -862,6 +862,32 @@ describe.skipIf(process.platform === "win32")(
           readAskRequestId(pendingForm),
           "form request id",
         );
+        // A permission reply must not consume a form before the next Host attaches.
+        const sessions = approvalHost.product.sessions;
+        const sessionId = String(
+          approvalHost.store.value(
+            "SELECT session_id FROM participant WHERE conversation_id = ? AND agent_id = ?",
+            chat.id,
+            agent.id,
+          ),
+        );
+        const approvals = sessions.blood.approvals;
+        const formRequest = requirePresent(
+          approvals
+            .pendingApprovals(sessionId)
+            .find((r) => r.requestId === requestId),
+          "pending form",
+        );
+        const wrongReply = await approvals.answerApproval(
+          requirePresent(sessions.get(sessionId), "form session"),
+          requestId,
+          formRequest.turnId,
+          "allow_once",
+        );
+        expect(wrongReply).toMatchObject({
+          kind: "rejected",
+          code: "stale_approval",
+        });
         approvalClient.close();
         await approvalHost.stop();
         const { host: host1, client: client1 } = await boot();
