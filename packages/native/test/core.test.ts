@@ -6,12 +6,18 @@ import { expect, it } from "vitest";
 import {
   artifactLayout,
   artifactPartPath,
+  classifyComparisonDecision,
+  classifyLocalBranchAncestry,
   eventPayloads,
   cell,
+  filterIgnoredFiles,
+  gitCleanupCounts,
+  isValidBranchRef,
   parseRemoteRefs,
   pathOrder,
   ptyStep,
   gitStatus,
+  rankAtRiskPaths,
   resolveDefaultRemoteCandidate,
   searchLines,
   selectAutomaticComparisonTarget,
@@ -26,11 +32,28 @@ import {
   scanMcpFrame,
   diffLineIds,
   splitSshArguments,
+  parseSshConfigDirective,
+  parseSshIncludeDirective,
+  parseSshConfigBlocks,
+  parseSshGOutputRaw,
+  sshAttemptFailure,
+  sshConnectionDrop,
+  sshIsRetryableFailureKind,
+  sshReadyPoll,
+  sshStatusFlags,
   taskQueuedDecision,
   taskPendingDecision,
   taskRecoveryDecision,
   taskAwayDecision,
+  taskSettlementDecision,
   workspaceCleanupVerdict,
+  workspaceManualVerdict,
+  taskGraphEdgeState,
+  taskGraphDerive,
+  taskGraphGate,
+  taskGraphGatePacked,
+  taskGraphPropagate,
+  taskGraphCheckMutation,
   type WorkspaceVerdictRawInput,
 } from "../src/runtime.mjs";
 
@@ -40,8 +63,29 @@ declare const WebAssembly: {
     mod: object,
   ) => {
     readonly exports: {
+      readonly blood_alloc?: (size: number, align: number) => number;
+      readonly blood_free?: (ptr: number, size: number) => void;
+      readonly yuki_task_queued?: (...args: number[]) => number;
+      readonly yuki_task_pending?: (...args: number[]) => number;
       readonly yuki_task_away?: (...args: number[]) => number;
+      readonly yuki_task_settlement?: (...args: number[]) => number;
       readonly yuki_workspace_verdict?: (...args: number[]) => number;
+      readonly yuki_compare_state?: (...args: number[]) => number;
+      readonly yuki_compare_range?: (...args: number[]) => number;
+      readonly yuki_worktree_rule?: (...args: number[]) => number;
+      readonly yuki_local_branch_ancestry?: (...args: number[]) => number;
+      readonly yuki_ignored_filter?: (...args: number[]) => number;
+      readonly yuki_rank_at_risk?: (...args: number[]) => number;
+      readonly yuki_cleanup_counts?: (...args: number[]) => number;
+      readonly yuki_ssh_is_retryable_kind?: (...args: number[]) => number;
+      readonly yuki_ssh_attempt_failure?: (...args: number[]) => number;
+      readonly yuki_ssh_connection_drop?: (...args: number[]) => number;
+      readonly yuki_ssh_ready_poll?: (...args: number[]) => number;
+      readonly yuki_ssh_status_flags?: (...args: number[]) => number;
+      readonly yuki_ssh_parse_directive?: (...args: number[]) => number;
+      readonly yuki_ssh_parse_g?: (...args: number[]) => number;
+      readonly yuki_workspace_manual_verdict?: (...args: number[]) => number;
+      readonly yuki_task_graph_edge_state?: (...args: number[]) => number;
     };
   };
 };
@@ -427,6 +471,62 @@ it("splits SSH arguments across scratch, >2048 overflow, memory growth, unicode,
   expect(() => {
     Reflect.apply(splitSshArguments, undefined, ["", "unknown"]);
   }).toThrow(RangeError);
+
+  // Exercise SSH config, ssh -G, and connection policy exports across Wasm memory growth.
+  expect(parseSshConfigDirective("HostName = 10.0.0.1")).toEqual({
+    key: "hostname",
+    rawValue: "10.0.0.1",
+  });
+  expect(parseSshConfigDirective("HostName foo\nbar")).toBeNull();
+  expect(
+    parseSshIncludeDirective(String.raw`Include "C:\Users\a\*" extra`),
+  ).toEqual([String.raw`C:\Users\a\*`, "extra"]);
+  expect(
+    parseSshConfigBlocks("Host a b\n  Port 2222\n  HostName 10.0.0.1\n"),
+  ).toEqual([{ aliases: ["a", "b"], port: 2222, hostname: "10.0.0.1" }]);
+  expect(
+    parseSshGOutputRaw(
+      "hostname 10.0.0.1\nport 2200\nstricthostkeychecking yes\n",
+    ),
+  ).toMatchObject({
+    hostname: "10.0.0.1",
+    port: 2200,
+    strictHostKeyChecking: "yes",
+  });
+  expect(
+    sshAttemptFailure({
+      attempts: 0,
+      delayIndex: 0,
+      retryable: true,
+      kind: "auth",
+      ladder: [1000],
+    }),
+  ).toEqual({ action: "stop", nextStatus: "auth-failed", attempts: 1 });
+  expect(
+    sshConnectionDrop({
+      eventGeneration: 1,
+      currentGeneration: 2,
+      want: true,
+      delayIndex: 0,
+      ladder: [1000],
+    }),
+  ).toEqual({ action: "ignore" });
+  expect(
+    sshReadyPoll({
+      eventGeneration: 1,
+      currentGeneration: 1,
+      checkOk: false,
+      declined: false,
+      masterEnded: false,
+      clockLeftMs: 500,
+      clockSinceMs: 1000,
+      clockRunning: true,
+      nowMs: 1100,
+      pollMs: 250,
+    }),
+  ).toEqual({ action: "sleep", sleepMs: 250 });
+  expect(sshStatusFlags("deploying").promotesToDeploying).toBe(true);
+  expect(sshIsRetryableFailureKind("host-key")).toBe(false);
 });
 
 it("evaluates Blood task lifecycle & workspace cleanup verdicts and fails closed on unknown codes", () => {
@@ -713,5 +813,480 @@ it("evaluates Blood task lifecycle & workspace cleanup verdicts and fails closed
         10,
       ),
     ).toBe(6);
+    // Unknown task_status (>= 8) fails closed to unreadable (6), never falls through to idle remove.
+    expect(
+      rawExports.yuki_workspace_verdict(
+        0,
+        1,
+        1,
+        1,
+        8,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        30,
+      ),
+    ).toBe(6);
   }
+  // P4 workspace Blood exports fail closed on invalid enum/mode/OOB inputs and handle large batches cleanly.
+  expect(() => {
+    Reflect.apply(classifyComparisonDecision, undefined, [
+      {
+        freshness: "bogus",
+        branch: "topic",
+        target: "origin/main",
+        base: "111",
+        head: "222",
+        oid: "333",
+      },
+    ]);
+  }).toThrow(RangeError);
+  expect(() => filterIgnoredFiles(".env\0", -1)).toThrow(RangeError);
+  expect(() => rankAtRiskPaths([".env"], -1)).toThrow(RangeError);
+  expect(rankAtRiskPaths(["b", "a"], 2 ** 32)).toEqual(["a", "b"]);
+  expect(rankAtRiskPaths(["b", ".env"], Number.MAX_SAFE_INTEGER)).toEqual([
+    ".env",
+    "b",
+  ]);
+  expect(isValidBranchRef("feature/中文-🌳")).toBe(true);
+  expect(isValidBranchRef("bad:refspec")).toBe(false);
+  expect(
+    classifyLocalBranchAncestry({
+      localOid: "aaa",
+      remoteOid: "bbb",
+      localIsAncestorOfRemote: true,
+      remoteIsAncestorOfLocal: false,
+    }),
+  ).toBe("fast_forwarded");
+  expect(gitCleanupCounts("?? a\nMM b\n!! c\n")).toEqual({
+    staged: 1,
+    unstaged: 1,
+    untracked: 1,
+  });
+
+  if (typeof rawExports.yuki_compare_state === "function") {
+    expect(rawExports.yuki_compare_state(16, 0, 16, 0, 3)).toBe(-1);
+  }
+  if (typeof rawExports.yuki_compare_range === "function") {
+    expect(rawExports.yuki_compare_range(16, 0, 16, 0, 9, 0, 16, 4)).toBe(-1);
+    expect(rawExports.yuki_compare_range(16, 0, 16, 0, 0, 0, 16, 2)).toBe(-1);
+  }
+  if (typeof rawExports.yuki_worktree_rule === "function") {
+    expect(rawExports.yuki_worktree_rule(16, 0, 16, 0, 5, 0, 16, 0)).toBe(-1);
+    expect(rawExports.yuki_worktree_rule(16, 0, 16, 0, 9, 0, 16, 0)).toBe(-1);
+  }
+  if (typeof rawExports.yuki_local_branch_ancestry === "function") {
+    expect(rawExports.yuki_local_branch_ancestry(2, 0, 0)).toBe(-1);
+    expect(rawExports.yuki_local_branch_ancestry(0, 9, 0)).toBe(-1);
+  }
+  if (typeof rawExports.yuki_ignored_filter === "function") {
+    expect(
+      rawExports.yuki_ignored_filter(16, 0, 16, 0, 9, 0, 16, 2, 32, 0),
+    ).toBe(-1);
+    expect(
+      rawExports.yuki_ignored_filter(16, 0, 16, 0, 0, 4, 16, 1, 32, 8),
+    ).toBe(-1);
+  }
+  if (typeof rawExports.yuki_rank_at_risk === "function") {
+    expect(rawExports.yuki_rank_at_risk(16, 0, 16, 0, 2, 2, 32, 1)).toBe(-1);
+  }
+  if (typeof rawExports.yuki_cleanup_counts === "function") {
+    expect(rawExports.yuki_cleanup_counts(16, 0, 16, 2)).toBe(-1);
+  }
+
+  // Raw Wasm SSH exports fail closed on unknown enums, u32 overflow, NaN/Infinity, and tiny output buffers.
+  expect(typeof rawExports.yuki_ssh_is_retryable_kind).toBe("function");
+  expect(typeof rawExports.yuki_ssh_attempt_failure).toBe("function");
+  expect(typeof rawExports.yuki_ssh_connection_drop).toBe("function");
+  expect(typeof rawExports.yuki_ssh_ready_poll).toBe("function");
+  expect(typeof rawExports.yuki_ssh_status_flags).toBe("function");
+  expect(typeof rawExports.yuki_ssh_parse_directive).toBe("function");
+  expect(typeof rawExports.yuki_ssh_parse_g).toBe("function");
+  if (typeof rawExports.yuki_ssh_is_retryable_kind === "function") {
+    expect(rawExports.yuki_ssh_is_retryable_kind(0)).toBe(0);
+    expect(rawExports.yuki_ssh_is_retryable_kind(1)).toBe(0);
+    expect(rawExports.yuki_ssh_is_retryable_kind(7)).toBe(0);
+    expect(rawExports.yuki_ssh_is_retryable_kind(99)).toBe(0);
+  }
+  if (typeof rawExports.yuki_ssh_attempt_failure === "function") {
+    // Unknown kind -> stop(error)=1; u32::MAX attempts -> exhausted=2 (no wraparound).
+    expect(rawExports.yuki_ssh_attempt_failure(0, 1, 7, 9)).toBe(1);
+    expect(rawExports.yuki_ssh_attempt_failure(4_294_967_295, 1, 2, 9)).toBe(2);
+    expect(rawExports.yuki_ssh_attempt_failure(0, 1, 1, 9)).toBe(0);
+  }
+  if (typeof rawExports.yuki_ssh_connection_drop === "function") {
+    expect(rawExports.yuki_ssh_connection_drop(Number.NaN, Number.NaN, 1)).toBe(
+      0,
+    );
+    expect(
+      rawExports.yuki_ssh_connection_drop(
+        Number.POSITIVE_INFINITY,
+        Number.POSITIVE_INFINITY,
+        1,
+      ),
+    ).toBe(0);
+  }
+  if (typeof rawExports.yuki_ssh_status_flags === "function") {
+    expect(rawExports.yuki_ssh_status_flags(8)).toBe(0);
+    expect(rawExports.yuki_ssh_status_flags(99)).toBe(0);
+  }
+  if (
+    typeof rawExports.blood_alloc === "function" &&
+    typeof rawExports.blood_free === "function"
+  ) {
+    const ptr = rawExports.blood_alloc(64, 16) >>> 0;
+    try {
+      if (typeof rawExports.yuki_ssh_ready_poll === "function") {
+        // Undersized out_sleep (len 0) fails closed with SSH_ERR instead of returning sleep.
+        expect(
+          rawExports.yuki_ssh_ready_poll(
+            1,
+            1,
+            0,
+            0,
+            0,
+            1000,
+            0,
+            1,
+            100,
+            250,
+            ptr,
+            0,
+          ) >>> 0,
+        ).toBe(4_294_967_295);
+        expect(
+          rawExports.yuki_ssh_ready_poll(
+            Number.NaN,
+            Number.NaN,
+            1,
+            0,
+            0,
+            1000,
+            0,
+            0,
+            0,
+            250,
+            ptr,
+            1,
+          ),
+        ).toBe(0);
+        expect(
+          rawExports.yuki_ssh_ready_poll(
+            1,
+            1,
+            0,
+            0,
+            0,
+            Number.NaN,
+            0,
+            1,
+            100,
+            250,
+            ptr,
+            1,
+          ),
+        ).toBe(4);
+      }
+      if (typeof rawExports.yuki_ssh_parse_directive === "function") {
+        expect(
+          rawExports.yuki_ssh_parse_directive(ptr, 0, ptr + 16, 2) >>> 0,
+        ).toBe(4_294_967_295);
+      }
+      if (typeof rawExports.yuki_ssh_parse_g === "function") {
+        expect(
+          rawExports.yuki_ssh_parse_g(
+            ptr,
+            0,
+            ptr + 16,
+            4,
+            ptr + 32,
+            1,
+            ptr + 40,
+            0,
+          ) >>> 0,
+        ).toBe(4_294_967_295);
+      }
+    } finally {
+      rawExports.blood_free(ptr, 64);
+    }
+  }
+
+  // Unknown dep_gate in raw task_queued / task_pending fails closed (never starts).
+  expect(typeof rawExports.yuki_task_queued).toBe("function");
+  if (typeof rawExports.yuki_task_queued === "function") {
+    expect(rawExports.yuki_task_queued(1, 0, 1, 99, 0, 0, 0, 1, 0, 0)).toBe(2);
+  }
+  expect(typeof rawExports.yuki_task_pending).toBe("function");
+  if (typeof rawExports.yuki_task_pending === "function") {
+    expect(rawExports.yuki_task_pending(0, 1, 0, 0, 0, 1, 0, 0, 99, 0)).toBe(5);
+  }
+  // Raw yuki_workspace_manual_verdict fails closed on unknown facts_state (>= 4) and re-occupied leftovers.
+  expect(typeof rawExports.yuki_workspace_manual_verdict).toBe("function");
+  if (typeof rawExports.yuki_workspace_manual_verdict === "function") {
+    expect(
+      rawExports.yuki_workspace_manual_verdict(
+        1,
+        0,
+        1,
+        1,
+        0,
+        99,
+        1,
+        0,
+        0,
+        1,
+        1,
+      ),
+    ).toBe(5);
+    expect(
+      rawExports.yuki_workspace_manual_verdict(1, 1, 1, 1, 0, 1, 1, 0, 0, 1, 1),
+    ).toBe(9);
+  }
+  // Raw yuki_task_settlement fails closed (0xFFFF_FFFF) on invalid enum codes or undersized output.
+  expect(typeof rawExports.yuki_task_settlement).toBe("function");
+  if (
+    typeof rawExports.yuki_task_settlement === "function" &&
+    typeof rawExports.blood_alloc === "function" &&
+    typeof rawExports.blood_free === "function"
+  ) {
+    const outPtr = rawExports.blood_alloc(24, 16) >>> 0;
+    try {
+      expect(
+        rawExports.yuki_task_settlement(
+          0,
+          1,
+          0,
+          99,
+          3,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          1,
+          2,
+          outPtr,
+          6,
+        ) >>> 0,
+      ).toBe(4_294_967_295);
+      expect(
+        rawExports.yuki_task_settlement(
+          0,
+          1,
+          0,
+          0,
+          3,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          1,
+          2,
+          outPtr,
+          3,
+        ) >>> 0,
+      ).toBe(4_294_967_295);
+    } finally {
+      rawExports.blood_free(outPtr, 24);
+    }
+  }
+  // Raw yuki_task_graph_edge_state fails closed on unknown status (>= 8).
+  expect(typeof rawExports.yuki_task_graph_edge_state).toBe("function");
+  if (typeof rawExports.yuki_task_graph_edge_state === "function") {
+    expect(rawExports.yuki_task_graph_edge_state(8, 0) >>> 0).toBe(
+      4_294_967_295,
+    );
+  }
+
+  // Adapter checks for new Track T exports (settlement, manual cleanup, task graph).
+  expect(
+    taskSettlementDecision({
+      remote: true,
+      opened: true,
+      closing: true,
+      stopped: undefined,
+      endedStatus: "interrupted",
+      hasEndedError: false,
+      hasReviewVerifyError: false,
+      reported: false,
+      asked: false,
+      inputStarted: true,
+      resumedGone: false,
+      role: "executor",
+      isExecutorLane: true,
+      runStatus: "running",
+    }),
+  ).toEqual({ action: "detach_leave_running" });
+  expect(() => {
+    Reflect.apply(taskSettlementDecision, undefined, [
+      {
+        remote: false,
+        opened: true,
+        closing: false,
+        stopped: "bogus",
+        endedStatus: "completed",
+        hasEndedError: false,
+        hasReviewVerifyError: false,
+        reported: false,
+        asked: false,
+        inputStarted: true,
+        resumedGone: false,
+        role: "executor",
+        isExecutorLane: true,
+        runStatus: "running",
+      },
+    ]);
+  }).toThrow(RangeError);
+
+  expect(
+    workspaceManualVerdict({
+      isLeftover: true,
+      claimedNow: true,
+      machineOnline: true,
+      identityKnown: true,
+      running: false,
+      factsState: "present",
+      clean: true,
+      keepIgnoredFiles: true,
+      ignoredAtRisk: false,
+      discardChanges: true,
+      discardIgnoredFiles: true,
+    }),
+  ).toEqual({ action: "forget_reclaimed" });
+  expect(() => {
+    Reflect.apply(workspaceManualVerdict, undefined, [
+      {
+        isLeftover: false,
+        claimedNow: true,
+        machineOnline: true,
+        identityKnown: true,
+        running: false,
+        factsState: "bogus",
+        clean: true,
+        keepIgnoredFiles: true,
+        ignoredAtRisk: false,
+        discardChanges: false,
+        discardIgnoredFiles: false,
+      },
+    ]);
+  }).toThrow(RangeError);
+
+  expect(taskGraphEdgeState("in_review", false)).toBe("resolved");
+  expect(taskGraphEdgeState("in_review", true)).toBe("waiting");
+  expect(taskGraphEdgeState("cancelled", false)).toBe("cancelled");
+  expect(taskGraphDerive(["done", "cancelled"])).toEqual({
+    status: "done",
+    reason: "subtasks",
+  });
+  expect(taskGraphDerive(["cancelled"])).toEqual({
+    status: "blocked",
+    reason: "all_cancelled",
+  });
+  expect(taskGraphDerive(["later", "cancelled"])).toBeUndefined();
+  expect(
+    taskGraphGate([
+      {
+        targetIndex: 2,
+        targetStatus: "in_review",
+        requireDone: false,
+        inherited: false,
+      },
+      {
+        targetIndex: 2,
+        targetStatus: "in_review",
+        requireDone: true,
+        inherited: true,
+      },
+    ]),
+  ).toEqual({
+    state: "waiting",
+    edges: [{ index: 0, requireDone: true, state: "waiting" }],
+  });
+  // High-fan-in packed gate (>64 edges exercises hash dedup + heap path) with V-51 override.
+  const packedFanIn = new Uint32Array(256 * 4);
+  for (let i = 0; i < 200; i += 1) {
+    const base = i * 4;
+    packedFanIn[base] = i;
+    packedFanIn[base + 1] = 3; // in_review
+    packedFanIn[base + 2] = 0;
+    packedFanIn[base + 3] = 0;
+  }
+  for (let i = 0; i < 56; i += 1) {
+    const base = (200 + i) * 4;
+    packedFanIn[base] = i * 2;
+    packedFanIn[base + 1] = 3; // in_review
+    packedFanIn[base + 2] = 1; // inherited requireDone=true
+    packedFanIn[base + 3] = 1;
+  }
+  const packedRes = taskGraphGatePacked(packedFanIn, 256, true);
+  expect(packedRes.state).toBe("waiting");
+  expect(packedRes.count).toBe(200);
+  expect(packedRes.out?.[0]).toBe(0);
+  expect(packedRes.out?.[1]).toBe(1);
+  expect(packedRes.out?.[2]).toBe(1);
+  expect(packedRes.out?.[3]).toBe(1);
+  expect(packedRes.out?.[4]).toBe(0);
+  expect(packedRes.out?.[5]).toBe(0);
+  // Resolved fast path with needEdges=false returns out=null.
+  const packedResolved = new Uint32Array(20 * 4);
+  for (let i = 0; i < 20; i += 1) {
+    packedResolved[i * 4] = i;
+    packedResolved[i * 4 + 1] = 5; // done
+  }
+  expect(taskGraphGatePacked(packedResolved, 20, false)).toEqual({
+    state: "resolved",
+    count: 20,
+    out: null,
+  });
+  // Unknown status code in packed buffer fails closed with RangeError.
+  const packedBad = new Uint32Array([0, 99, 0, 0, 1, 5, 0, 0]);
+  expect(() => taskGraphGatePacked(packedBad, 2, false)).toThrow(RangeError);
+  expect(() => taskGraphGatePacked(new Uint32Array(2), 2, false)).toThrow(
+    RangeError,
+  );
+  expect(
+    taskGraphPropagate([
+      { parentIndex: null, status: "todo", runsWithChildren: false },
+      { parentIndex: 0, status: "todo", runsWithChildren: false },
+      { parentIndex: 1, status: "done", runsWithChildren: false },
+    ]),
+  ).toEqual([
+    { index: 1, status: "done", reason: "subtasks" },
+    { index: 0, status: "done", reason: "subtasks" },
+  ]);
+  expect(
+    taskGraphCheckMutation({
+      nodes: [
+        { parentIndex: null, runsWithChildren: false },
+        { parentIndex: null, runsWithChildren: false },
+      ],
+      edges: [{ fromIndex: 0, toIndex: 1 }],
+      mode: "edge",
+      subjectIndex: 1,
+      targetIndex: 0,
+    }),
+  ).toEqual({ kind: "cycle", cycle: [1, 0, 1] });
+  expect(() => {
+    taskGraphCheckMutation({
+      nodes: [{ parentIndex: null, runsWithChildren: false }],
+      edges: [],
+      mode: "edge",
+      subjectIndex: 0,
+      targetIndex: 99,
+    });
+  }).toThrow(RangeError);
 });

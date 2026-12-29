@@ -3,8 +3,14 @@ import {
   type WorkspaceComparison,
   type WorkspaceChangeView,
 } from "@yuki/client-contracts";
-import { parseRemoteRefs, selectAutomaticComparisonTarget } from "@yuki/native";
-import { isValidBranchRef } from "./remote-git";
+import {
+  classifyComparisonDecision,
+  classifyComparisonHead,
+  classifyMergeBaseOutput,
+  parseRemoteRefs,
+  selectAutomaticComparisonTarget,
+  selectFetchRemote,
+} from "@yuki/native";
 
 import type {
   ComparisonOptions,
@@ -18,6 +24,8 @@ import {
   parseRawAndNumstat,
   rowsOf,
 } from "./workspace-output";
+
+export { classifyComparisonHead, selectFetchRemote } from "@yuki/native";
 
 export const REMOTE_PREFIX = "refs/remotes/";
 
@@ -67,46 +75,12 @@ export interface ComparisonStateInput {
   readonly treesEqual: boolean;
 }
 
-export function automaticTarget(
-  available: RemoteRefs,
-  base: string | null | undefined,
-): string | null {
-  return selectAutomaticComparisonTarget(available, { base });
-}
-
 /** Prefer an explicit saved comparison selection ahead of automatic target selection. */
 export function chooseComparisonTarget(
   available: RemoteRefs,
   req: ComparisonOptions,
 ): string | null {
   return req.savedComparison ?? selectAutomaticComparisonTarget(available, req);
-}
-
-/** Select the remote and validated branch name to fetch before re-reading comparison status. */
-export function selectFetchRemote(
-  remotesStdout: string,
-  target: string | null,
-  remoteName?: string,
-): FetchRemoteSelection | undefined {
-  const remotes = rowsOf(remotesStdout).filter((name) =>
-    /^[\w.][\w.-]*$/u.test(name),
-  );
-  let remote = remotes.includes("origin") ? "origin" : remotes[0];
-  if (target !== null && target !== "") {
-    remote = remotes.find((name) => target.startsWith(`${name}/`));
-  } else if (remoteName !== undefined && remoteName !== "") {
-    remote = remotes.find((name) => name === remoteName);
-  }
-  if (remote === undefined || remote === "") {
-    return undefined;
-  }
-  const targetBranch =
-    target !== null && target !== "" ? target.slice(remote.length + 1) : null;
-  const safeBranch =
-    targetBranch !== null && isValidBranchRef(targetBranch)
-      ? targetBranch
-      : null;
-  return { remote, safeBranch };
 }
 
 /** Resolve the branch list, active comparison target, and target commit OID from parsed remote refs. */
@@ -121,19 +95,6 @@ export function resolveComparisonTarget(
   return { branches, target, oid };
 }
 
-/** Interpret `git rev-parse --verify --quiet HEAD^{commit}` without confusing unborn HEAD with generic errors. */
-export function classifyComparisonHead(
-  headReply: WorkspaceGitResult,
-): ComparisonHeadClassification {
-  if (!headReply.ok) {
-    return {
-      ok: false,
-      state: headReply.said === "reading HEAD (exit 1)" ? "unborn" : "error",
-    };
-  }
-  return { ok: true, head: headReply.stdout.trim() };
-}
-
 /** Interpret `git merge-base --all <oid> <head>` and construct the comparison snapshot token when unique. */
 export function classifyMergeBase(
   forkReply: WorkspaceGitResult,
@@ -141,30 +102,22 @@ export function classifyMergeBase(
   oid: string,
   head: string,
 ): MergeBaseClassification {
-  if (!forkReply.ok) {
-    return {
-      ok: false,
-      state:
-        forkReply.said === "finding common ancestor (exit 1)"
-          ? "unrelated"
-          : "error",
-    };
-  }
-  const bases = rowsOf(forkReply.stdout);
-  const base = bases[0];
-  if (bases.length !== 1 || base === undefined) {
-    if (bases.length > 1) {
-      return { ok: false, state: "error", cause: "crossed" };
-    }
-    return { ok: false, state: "error" };
+  const classified = classifyMergeBaseOutput(forkReply);
+  if (!classified.ok) {
+    return classified;
   }
   return {
     ok: true,
     range: {
-      base,
+      base: classified.base,
       head,
       oid,
-      snapshot: formatComparisonSnapshot({ target, oid, base, head }),
+      snapshot: formatComparisonSnapshot({
+        target,
+        oid,
+        base: classified.base,
+        head,
+      }),
     },
   };
 }
@@ -173,39 +126,14 @@ export function classifyMergeBase(
 export function needsTreeComparison(
   input: Omit<ComparisonStateInput, "hasCommittedChanges" | "treesEqual">,
 ): boolean {
-  const targetBranch = input.target.slice(input.target.indexOf("/") + 1);
-  return (
-    input.freshness !== "failed" &&
-    input.branch !== null &&
-    input.branch !== "" &&
-    input.branch !== targetBranch &&
-    input.base !== input.head &&
-    input.base !== input.oid
-  );
+  return classifyComparisonDecision(input).needsTree;
 }
 
 /** Classify the comparison state from freshness, checkout branch, merge-base ancestry, and tree equality. */
 export function classifyComparisonState(
   input: ComparisonStateInput,
 ): WorkspaceComparison["state"] {
-  if (input.freshness === "failed") {
-    return "error";
-  }
-  if (input.branch === null || input.branch === "") {
-    return "detached";
-  }
-  if (input.branch === input.target.slice(input.target.indexOf("/") + 1)) {
-    return "same";
-  }
-  if (input.base === input.head) {
-    return "merged";
-  }
-  if (input.base === input.oid) {
-    return "ahead";
-  }
-  return input.hasCommittedChanges && input.treesEqual
-    ? "equivalent"
-    : "diverged";
+  return classifyComparisonDecision(input).state;
 }
 
 export const COMPARE_DIFF_ARGS = [

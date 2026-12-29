@@ -38,6 +38,10 @@ import {
   type WorkspaceOpsDeps,
 } from "../src/workspace-ops";
 import {
+  comparisonInputs,
+  compareWorkspace,
+} from "../src/workspace-comparison";
+import {
   PARSE_REMOTE_REFS_GOLDEN,
   TARGET_SELECTION_GOLDEN,
 } from "./fixtures/workspace-comparison-golden";
@@ -904,5 +908,45 @@ describe("shared golden workspace comparison & diff regressions (G1)", () => {
         diff: { truncated: true },
       });
     }
+  });
+
+  it("ignores cross-namespace symrefs under refs/remotes/ during comparisonInputs + compareWorkspace", async () => {
+    const deps = makeLocalDeps();
+    const baseDir = tempDir("yuki-reposcan-cross-symref-");
+    const repo = join(baseDir, "repo");
+    mkdirSync(repo, { recursive: true });
+    git(repo, "init", "-q", "-b", "trunk");
+    writeFileSync(join(repo, "base.ts"), "export const v = 1;\n");
+    git(repo, "add", ".");
+    git(repo, "commit", "-qm", "base");
+    const baseOid = git(repo, "rev-parse", "HEAD");
+
+    git(repo, "checkout", "-q", "-b", "topic");
+    writeFileSync(join(repo, "feature.ts"), "export const f = 2;\n");
+    git(repo, "add", ".");
+    git(repo, "commit", "-qm", "topic work");
+    git(repo, "branch", "main", "HEAD");
+
+    // Seed an ordinary remote tracking branch `origin/trunk` at base, plus a cross-namespace
+    // symref `refs/remotes/origin/main -> refs/heads/main` that must NOT be misclassified as a remote branch.
+    git(repo, "update-ref", "refs/remotes/origin/trunk", baseOid);
+    git(repo, "symbolic-ref", "refs/remotes/origin/main", "refs/heads/main");
+
+    const req = { root: repo, scope: "g1" };
+    const [refsReply, headReply] = await comparisonInputs(req, deps);
+    const compared = await compareWorkspace(
+      { req, deps, refsReply, headReply },
+      "topic",
+      "cached",
+    );
+    expect(compared.comparison.branches).toEqual(["origin/trunk"]);
+    expect(compared.comparison).toMatchObject({
+      target: "origin/trunk",
+      state: "ahead",
+      ahead: 1,
+      behind: 0,
+    });
+    expect(compared.comparison.committed?.changes).toHaveLength(1);
+    expect(compared.comparison.committed?.changes[0]?.path).toBe("feature.ts");
   });
 });

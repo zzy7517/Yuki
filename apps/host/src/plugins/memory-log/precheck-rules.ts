@@ -2,8 +2,11 @@ import {
   type MemoryRankCandidateInput,
   type MemoryRankHitInput,
   type MemoryRankTermInput,
+  memoryBuildSnippet,
   memoryCountIndependentHits,
-  memoryEstimateTokens,
+  memoryFilterMandatoryIdentifiers,
+  memoryFindIdentifier,
+  memoryFormatClues,
   memoryRankCandidates,
 } from "@yuki/native";
 import type { ExtractedTerm } from "./terms";
@@ -18,9 +21,6 @@ export const PRECHECK_MIN_SNIPPET_CHARS = 24;
 
 const PRECHECK_HEADER =
   "Historical clues (call memory_read with session_id + around_seq to read full original text if relevant):";
-
-const MANDATORY_IDENTIFIER_PATTERN =
-  /^(?:#\d+|task-\d+|[a-z0-9_./-]+\.[a-z][a-z0-9]*)$/u;
 
 export interface PrecheckCandidateEvent {
   id: number;
@@ -128,47 +128,38 @@ export function extractMandatoryIdentifiers(
   extracted: readonly ExtractedTerm[],
   globalLeader: boolean,
 ): ExtractedTerm[] {
-  if (!globalLeader) {
+  if (!globalLeader || extracted.length === 0) {
     return [];
   }
-  return extracted.filter(({ normalized }) =>
-    MANDATORY_IDENTIFIER_PATTERN.test(normalized),
+  const indices = memoryFilterMandatoryIdentifiers(
+    extracted.map((term) => term.normalized),
   );
+  const result: ExtractedTerm[] = [];
+  for (const idx of indices) {
+    const term = extracted[idx];
+    if (term !== undefined) {
+      result.push(term);
+    }
+  }
+  return result;
 }
 
 /**
  * Find a boundary-safe occurrence of `lowerTerm` inside `lowerContent`.
- * Keeps punctuation literal and allows adjacent CJK prose, while rejecting
- * false-positive extensions such as `p1.cn2`, `old-p1.cn`, `p1.cn.example.org`, or `#4500`.
+ * Delegates boundary matching to Blood (`yuki_mem_find_identifier`).
  */
 export function identifierIndex(
   lowerContent: string,
   lowerTerm: string,
 ): number {
-  let index = lowerContent.indexOf(lowerTerm);
-  while (index !== -1) {
-    if (
-      (lowerTerm.startsWith("#") ||
-        !/[a-z0-9_.-]/u.test(lowerContent.charAt(index - 1))) &&
-      !/^(?:[a-z0-9_-]|\.[a-z0-9-])/u.test(
-        lowerContent.slice(
-          index + lowerTerm.length,
-          index + lowerTerm.length + 2,
-        ),
-      )
-    ) {
-      return index;
-    }
-    index = lowerContent.indexOf(lowerTerm, index + 1);
-  }
-  return -1;
+  return memoryFindIdentifier(lowerContent, [lowerTerm])?.pos ?? -1;
 }
 
 /**
  * Qualify, score, deterministically rank, and cap candidate events returned by FTS5/LIKE lookups.
  * Blood executes batch qualification, overlap deduplication, scoring, and tie-breaking in a single
- * Wasm call (`yuki_mem_rank_candidates`); JS checks Unicode mandatory-identifier boundaries lazily
- * only on passing winners in score order.
+ * Wasm call (`yuki_mem_rank_candidates`), then confirms Global Leader mandatory identifier boundaries
+ * via `yuki_mem_find_identifier` only on passing winners in score order.
  */
 export function rankPrecheckCandidates(
   candidates: readonly PrecheckCandidateInput[],
@@ -181,6 +172,7 @@ export function rankPrecheckCandidates(
     options.extracted,
     options.globalLeader,
   );
+  const identifierNorms = identifiers.map((term) => term.normalized);
   const normIds = new Map<string, number>();
   const termIds = new Map<ExtractedTerm, number>();
   const packedTerms: MemoryRankTermInput[] = [];
@@ -225,7 +217,7 @@ export function rankPrecheckCandidates(
     recallCue: options.recallCueDetected,
     maxDf: PRECHECK_MAX_TERM_DF,
     ultraDf: PRECHECK_ULTRA_RARE_MAX_DF,
-    maxClues: identifiers.length > 0 ? candidates.length : options.maxClues,
+    maxClues: identifierNorms.length > 0 ? candidates.length : options.maxClues,
   });
 
   const ranked: RankedPrecheckCandidate[] = [];
@@ -237,15 +229,16 @@ export function rankPrecheckCandidates(
     // A frequent identifier cannot retrieve or score a row on its own,
     // but it can still confirm a passing candidate found by another, rarer term.
     let focus: string | undefined = undefined;
-    if (identifiers.length > 0) {
-      const lower = candidate.event.content.toLowerCase();
-      const matched = identifiers.find(
-        (term) => identifierIndex(lower, term.normalized) !== -1,
+    if (identifierNorms.length > 0) {
+      const found = memoryFindIdentifier(
+        candidate.event.content,
+        identifierNorms,
+        true,
       );
-      if (matched === undefined) {
+      if (found === null) {
         continue;
       }
-      focus = matched.normalized;
+      focus = identifierNorms[found.index];
     }
     const matchedTerms = [
       ...new Set(
@@ -272,6 +265,7 @@ export function rankPrecheckCandidates(
 /**
  * Build a single-line clue snippet centered on `focus` (or the earliest matched term),
  * tracking whether the text was truncated relative to `originalLength` or archived blob state.
+ * Delegates whitespace collapsing, windowing, and truncation to Blood (`yuki_mem_build_snippet`).
  */
 export function buildPrecheckSnippet(
   content: string,
@@ -281,43 +275,14 @@ export function buildPrecheckSnippet(
   maxChars: number,
   focus?: string,
 ): { snippet: string; truncated: boolean } {
-  const clean = content.replaceAll(/\s+/gu, " ").trim();
-  const cappedMax = Math.max(PRECHECK_MIN_SNIPPET_CHARS, maxChars);
-  if (clean.length <= cappedMax && !hasFullText) {
-    return { snippet: clean, truncated: false };
-  }
-  const lower = clean.toLowerCase();
-  let hitIdx =
-    focus !== undefined && focus !== "" ? identifierIndex(lower, focus) : -1;
-  if (hitIdx === -1) {
-    for (const term of matchedTerms) {
-      const idx = lower.indexOf(term.toLowerCase());
-      if (idx !== -1 && (hitIdx === -1 || idx < hitIdx)) {
-        hitIdx = idx;
-      }
-    }
-  }
-  const lead = Math.min(
-    Math.floor(cappedMax / 3),
-    Math.max(0, cappedMax - (focus?.length ?? 0)),
-  );
-  const start =
-    hitIdx === -1
-      ? 0
-      : Math.max(
-          0,
-          Math.min(hitIdx - lead, Math.max(0, clean.length - cappedMax)),
-        );
-  const end = Math.min(clean.length, start + cappedMax);
-  const prefix = start > 0 ? "…" : "";
-  const suffix = end < clean.length || hasFullText ? "…" : "";
-  const snippet = `${prefix}${clean.slice(start, end).trim()}${suffix}`;
-  const truncated =
-    hasFullText ||
-    start > 0 ||
-    end < clean.length ||
-    originalLength > clean.length;
-  return { snippet, truncated };
+  return memoryBuildSnippet({
+    content,
+    originalLength,
+    hasFullText,
+    matchedTerms,
+    maxChars,
+    ...(focus !== undefined ? { focus } : {}),
+  });
 }
 
 /** Materialize a ranked candidate and its resolved original length into a `PrecheckClue`. */
@@ -362,19 +327,10 @@ function formatUtcTimestamp(ts: number): string {
   return `${year}-${month}-${day} ${hour}:${minute}Z`;
 }
 
-function formatClueLine(
-  clue: PrecheckClue,
-  snippet: string,
-  truncated: boolean,
-): string {
-  const time = formatUtcTimestamp(clue.ts);
-  const tail = truncated ? `（原文 ${clue.originalLength} 字）` : "";
-  return `- ${clue.sessionId} (${time}, seq ${clue.seq}): ${snippet}${tail}`;
-}
-
 /**
  * Format ranked precheck clues within the strict approximate token budget (`maxTokens`).
- * Appends `（原文 N 字）` whenever a clue snippet is truncated relative to its full text.
+ * Executes all token-budget checks and snippet shrinking in a single Blood batch call
+ * (`yuki_mem_format_clues`), appending `（原文 N 字）` whenever a clue snippet is truncated.
  */
 export function formatPrecheckClues(
   clues: readonly PrecheckClue[],
@@ -383,85 +339,45 @@ export function formatPrecheckClues(
   if (clues.length === 0 || maxTokens <= 0) {
     return { text: "", clues: [], estimatedTokens: 0 };
   }
-  const headerTokens = memoryEstimateTokens(PRECHECK_HEADER);
-  if (headerTokens >= maxTokens) {
+  const metadata = clues.map((clue) => ({
+    prefix: `- ${clue.sessionId} (${formatUtcTimestamp(clue.ts)}, seq ${clue.seq}): `,
+    tail: `（原文 ${clue.originalLength} 字）`,
+    snippet: clue.snippet,
+    truncated: clue.truncated,
+    matchedTerms: clue.matchedTerms,
+    ...(clue.focus !== undefined ? { focus: clue.focus } : {}),
+  }));
+
+  const { entries, estimatedTokens } = memoryFormatClues({
+    header: PRECHECK_HEADER,
+    clues: metadata,
+    maxTokens,
+  });
+  if (entries.length === 0) {
     return { text: "", clues: [], estimatedTokens: 0 };
   }
 
   const lines: string[] = [PRECHECK_HEADER];
   const kept: PrecheckClue[] = [];
-  let currentText = PRECHECK_HEADER;
-
-  for (const clue of clues) {
-    let snippet = clue.snippet;
-    let truncated = clue.truncated;
-    let line = formatClueLine(clue, snippet, truncated);
-    let candidate = `${currentText}\n${line}`;
-    let tokens = memoryEstimateTokens(candidate);
-
-    if (tokens > maxTokens) {
-      // Shrink snippet to fit remaining token budget; if it cannot fit a minimal snippet, stop.
-      const baseLine = formatClueLine(clue, "", true);
-      const overheadTokens = memoryEstimateTokens(
-        `${currentText}\n${baseLine}`,
-      );
-      const remainingTokens = maxTokens - overheadTokens;
-      if (remainingTokens < 16) {
-        break;
-      }
-      let targetChars = Math.min(
-        snippet.length,
-        Math.max(PRECHECK_MIN_SNIPPET_CHARS, Math.floor(remainingTokens * 1.4)),
-      );
-      let fitted = false;
-      while (targetChars >= PRECHECK_MIN_SNIPPET_CHARS) {
-        if (
-          clue.focus !== undefined &&
-          clue.focus !== "" &&
-          targetChars < clue.focus.length
-        ) {
-          break;
-        }
-        const shortened = buildPrecheckSnippet(
-          clue.snippet.replaceAll(/^…|…$/gu, ""),
-          clue.originalLength,
-          true,
-          clue.matchedTerms,
-          targetChars,
-          clue.focus,
-        );
-        line = formatClueLine(clue, shortened.snippet, true);
-        candidate = `${currentText}\n${line}`;
-        tokens = memoryEstimateTokens(candidate);
-        if (tokens <= maxTokens) {
-          snippet = shortened.snippet;
-          truncated = true;
-          fitted = true;
-          break;
-        }
-        targetChars = Math.floor(targetChars * 0.75);
-      }
-      if (!fitted) {
-        break;
-      }
+  for (let i = 0; i < entries.length; i += 1) {
+    const decision = entries[i];
+    const clue = clues[i];
+    const meta = metadata[i];
+    if (decision === undefined || clue === undefined || meta === undefined) {
+      continue;
     }
-
-    lines.push(line);
-    currentText = candidate;
+    const snippet = decision.changed ? decision.snippet : clue.snippet;
+    const truncated = decision.changed ? true : clue.truncated;
+    lines.push(`${meta.prefix}${snippet}${truncated ? meta.tail : ""}`);
     kept.push(
       snippet === clue.snippet && truncated === clue.truncated
         ? clue
         : { ...clue, snippet, truncated },
     );
   }
-
-  if (kept.length === 0) {
-    return { text: "", clues: [], estimatedTokens: 0 };
-  }
-  const text = lines.join("\n");
   return {
-    text,
+    text: lines.join("\n"),
     clues: kept,
-    estimatedTokens: memoryEstimateTokens(text),
+    estimatedTokens,
   };
 }

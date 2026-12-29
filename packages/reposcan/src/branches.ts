@@ -1,5 +1,7 @@
 import { isTaskBranchPrefix } from "@yuki/client-contracts";
 
+export { isTaskBranchName } from "@yuki/native";
+
 /** Validate a proposed ref independently of the legacy task-number layout. */
 export function isValidTaskBranchName(name: string): boolean {
   const slash = name.lastIndexOf("/");
@@ -27,14 +29,6 @@ function withoutNamespaceSuffix(name: string): string {
   return slash === -1
     ? name
     : withoutSuffix(name.slice(0, slash)) + name.slice(slash);
-}
-
-/** For automatic base selection only. A namespace never proves ownership. */
-export function isTaskBranchName(name: string, prefix?: string): boolean {
-  const matches = (branch: string): boolean =>
-    branch.startsWith("yuki/") ||
-    (prefix !== undefined && prefix !== "" && branch.startsWith(`${prefix}/`));
-  return matches(name) || matches(withoutNamespaceSuffix(name));
 }
 
 /** Verify the allocating machine's response before recording the new branch as managed. */

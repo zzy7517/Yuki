@@ -3,14 +3,19 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { formatComparisonSnapshot } from "@yuki/client-contracts";
 import {
+  classifyComparisonDecision,
+  filterIgnoredFiles,
+  gitCleanupCounts,
+  isRegenerableIgnoredEntry,
   parseRemoteRefs,
+  rankAtRiskPaths,
   resolveDefaultRemoteCandidate,
   selectAutomaticComparisonTarget,
   selectFallbackNonTaskRemote,
   splitRemoteShortName,
 } from "@yuki/native";
+import { keptForIgnoredFiles } from "../src/ignored-files";
 import {
-  automaticTarget,
   chooseComparisonTarget,
   classifyComparisonHead,
   classifyComparisonState,
@@ -30,14 +35,17 @@ import {
   parseUpstreamTrackingRef,
 } from "../src/worktree-base";
 import {
+  AT_RISK_RANK_GOLDEN,
   COMPARISON_STATE_GOLDEN,
+  IGNORED_FILTER_GOLDEN,
+  IGNORED_RETENTION_GOLDEN,
   PARSE_REMOTE_REFS_GOLDEN,
   TARGET_SELECTION_GOLDEN,
   WORKTREE_DEFAULT_REMOTE_GOLDEN,
 } from "./fixtures/workspace-comparison-golden";
 
-describe("pure rule boundary isolation (G2)", () => {
-  it("calls @yuki/native directly from workspace-comparison, worktree-base, and workspace-ops with no pass-through *-rules files", () => {
+describe("pure rule boundary isolation (G2/P4)", () => {
+  it("calls @yuki/native directly across reposcan modules with no pass-through *-rules files or dead automaticTarget", () => {
     for (const removed of [
       "workspace-comparison-rules.ts",
       "worktree-base-rules.ts",
@@ -50,12 +58,27 @@ describe("pure rule boundary isolation (G2)", () => {
       "workspace-comparison.ts",
       "worktree-base.ts",
       "workspace-ops.ts",
+      "remote-git.ts",
+      "branches.ts",
+      "ignored-files.ts",
+      "cleanup.ts",
     ]) {
       const source = readFileSync(
         join(import.meta.dirname, "..", "src", file),
         "utf8",
       );
       expect(source).toMatch(/from\s+["']@yuki\/native["']/u);
+    }
+    for (const file of [
+      "workspace-comparison.ts",
+      "workspace-ops.ts",
+      "index.ts",
+    ]) {
+      const source = readFileSync(
+        join(import.meta.dirname, "..", "src", file),
+        "utf8",
+      );
+      expect(source).not.toContain("automaticTarget");
     }
   });
 });
@@ -84,16 +107,16 @@ describe("workspace-comparison-rules (pure)", () => {
     },
   );
 
-  it("keeps automaticTarget aligned with selectAutomaticComparisonTarget({ base })", () => {
-    const available = {
-      refs: new Map([
-        ["origin/develop", "111"],
-        ["origin/trunk", "222"],
-      ]),
-      defaults: new Map<string, string>(),
-    };
-    expect(automaticTarget(available, "develop")).toBe("origin/develop");
-    expect(automaticTarget(available, "yuki/task-5")).toBeNull();
+  it("resolves target in linear time with 5,000 task branches and one non-task ref", () => {
+    const refs = new Map<string, string>();
+    for (let i = 1; i <= 5000; i++) {
+      refs.set(`origin/yuki/task-${String(i)}`, String(i).padStart(40, "0"));
+    }
+    refs.set("origin/trunk", "f".repeat(40));
+    const available = { refs, defaults: new Map<string, string>() };
+    const started = performance.now();
+    expect(selectAutomaticComparisonTarget(available, {})).toBe("origin/trunk");
+    expect(performance.now() - started).toBeLessThan(100);
   });
 
   it("selects the fetch remote and validates refspec-safe branch names", () => {
@@ -439,5 +462,72 @@ describe("worktree-base-rules (pure)", () => {
         hasCachedOid: false,
       }),
     ).toBe(false);
+  });
+});
+
+describe("ignored-files, cleanup counting, and worktree lifecycle retention rules (P4)", () => {
+  it.each(IGNORED_FILTER_GOLDEN)(
+    "filterIgnoredFiles: $name",
+    ({ stdout, maxRows, expectedRows, expectedTruncated }) => {
+      expect(filterIgnoredFiles(stdout, maxRows)).toEqual({
+        rows: [...expectedRows],
+        truncated: expectedTruncated,
+      });
+    },
+  );
+
+  it("matches single-entry regenerable checks for directories, custom hooks, and file lookalikes", () => {
+    expect(isRegenerableIgnoredEntry("node_modules", undefined, true)).toBe(
+      true,
+    );
+    expect(isRegenerableIgnoredEntry(".umi-production", "front", true)).toBe(
+      true,
+    );
+    expect(isRegenerableIgnoredEntry(".umi-production", "front", false)).toBe(
+      false,
+    );
+    expect(isRegenerableIgnoredEntry("_", ".husky", true)).toBe(true);
+    expect(isRegenerableIgnoredEntry("_", ".husky", false)).toBe(false);
+    expect(isRegenerableIgnoredEntry("_", "other", true)).toBe(false);
+    expect(isRegenerableIgnoredEntry("pre-commit", ".husky", false)).toBe(
+      false,
+    );
+    expect(isRegenerableIgnoredEntry(".env", undefined, false)).toBe(false);
+    expect(isRegenerableIgnoredEntry("app.log", undefined, false)).toBe(true);
+  });
+
+  it.each(AT_RISK_RANK_GOLDEN)(
+    "rankAtRiskPaths: $name",
+    ({ paths, sampleLimit, expected }) => {
+      expect(rankAtRiskPaths(paths, sampleLimit)).toEqual([...expected]);
+    },
+  );
+
+  it("enforces conservative ignored-file retention, comparison decisions, and cleanup counting", () => {
+    for (const c of IGNORED_RETENTION_GOLDEN) {
+      expect(keptForIgnoredFiles(c.input), c.name).toBe(c.expected);
+    }
+    expect(
+      classifyComparisonDecision({
+        freshness: "fetched",
+        branch: "topic",
+        target: "origin/main",
+        base: "111",
+        head: "222",
+        oid: "333",
+        hasCommittedChanges: true,
+        treesEqual: true,
+      }),
+    ).toEqual({ state: "equivalent", needsTree: true });
+    expect(gitCleanupCounts("")).toEqual({
+      staged: 0,
+      unstaged: 0,
+      untracked: 0,
+    });
+    expect(gitCleanupCounts("?? .hidden\n!! ignored\nMM both\n")).toEqual({
+      staged: 1,
+      unstaged: 1,
+      untracked: 1,
+    });
   });
 });

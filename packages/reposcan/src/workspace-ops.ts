@@ -57,7 +57,6 @@ export {
   parseRemoteRefs,
   selectAutomaticComparisonTarget,
 } from "@yuki/native";
-export { automaticTarget } from "./workspace-comparison";
 export {
   COUNT_LINES_MAX,
   countFileLinesLocal,

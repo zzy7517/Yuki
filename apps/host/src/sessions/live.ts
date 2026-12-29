@@ -522,6 +522,8 @@ export class Live {
   #beforeOpen: number | null;
   /** True only during synchronous cursor replay in the constructor; replayed text never triggers live output signals. */
   #replaying = false;
+  /** True when a prior turn failed its final commit, preventing later pre-prompt cursor flushes from skipping unsaved events. */
+  #uncommittedTurn = false;
   /** Let go of without being ended: the host is stopping, and the session goes on where it is. */
   #detached = false;
   /** The turn taken up with the session (a host that started again): its end; null where none was under way. */
@@ -1243,7 +1245,11 @@ export class Live {
     // `turn_ended` on a tool-only turn) before dispatching the new prompt, without ever
     // advancing past events belonging to the new turn.
     const prePromptSeq = this.#remoteSeq;
-    if (prePromptSeq !== null && prePromptSeq !== this.record.remoteSeq) {
+    if (
+      !this.#uncommittedTurn &&
+      prePromptSeq !== null &&
+      prePromptSeq !== this.record.remoteSeq
+    ) {
       this.#onCommit(this, [], fold, prePromptSeq, [], null);
     }
     this.#turn = turn;
@@ -1836,12 +1842,40 @@ export class Live {
 
   /** Hand what the fold committed since last time to the store, in order, with where the machine's stream stands. */
   #commit(turn: Turn, flushRemoteSeq = false): void {
-    const rows = turn.fold.take();
-    const requests = turn.fold.takeRequests();
-    // A message that committed is over: how fast it was written is a fact now, not an estimate.
-    for (const row of rows) {
-      if (row.role === "assistant" && row === this.#measuring)
-        this.#measure(turn.fold, row);
+    const rows = [...turn.fold.peekRows()];
+    const requests = [...turn.fold.peekRequests()];
+    let cursorSeq: number | null = null;
+    if (!this.#uncommittedTurn) {
+      cursorSeq =
+        turn.fold.open === undefined ? this.#remoteSeq : this.#beforeOpen;
+    }
+    const remoteSeqAdvanced =
+      flushRemoteSeq &&
+      cursorSeq !== null &&
+      cursorSeq !== this.record.remoteSeq;
+    if (rows.length > 0 || requests.length > 0 || remoteSeqAdvanced) {
+      // Where the transcript stands for the store: through the record just folded when no message
+      // is being written, and before the one being written otherwise. What went into that one is in
+      // no row yet, so a host taking the session up again is to hear it from there: neither a piece
+      // of it lost (the record skipped as folded), nor one folded twice.
+      // Only consume pending fold rows/requests after the SQLite transaction succeeds so a commit
+      // failure can never drop unsaved messages or let a later commit advance `remote_seq` past them.
+      this.#onCommit(
+        this,
+        rows,
+        turn.fold,
+        cursorSeq,
+        requests,
+        turn.taskRunId,
+      );
+      turn.fold.commitPending(rows.length, requests.length);
+      turn.rows.push(...rows);
+      // A message that committed is over: how fast it was written is a fact now, not an estimate.
+      for (const row of rows) {
+        if (row.role === "assistant" && row === this.#measuring) {
+          this.#measure(turn.fold, row);
+        }
+      }
     }
     const open = turn.fold.open;
     if (open !== this.#measuring) {
@@ -1852,21 +1886,6 @@ export class Live {
         this.#restart();
       }
     }
-    const cursorSeq =
-      turn.fold.open === undefined ? this.#remoteSeq : this.#beforeOpen;
-    const remoteSeqAdvanced =
-      flushRemoteSeq &&
-      cursorSeq !== null &&
-      cursorSeq !== this.record.remoteSeq;
-    if (rows.length === 0 && requests.length === 0 && !remoteSeqAdvanced) {
-      return;
-    }
-    turn.rows.push(...rows);
-    // Where the transcript stands for the store: through the record just folded when no message
-    // is being written, and before the one being written otherwise. What went into that one is in
-    // no row yet, so a host taking the session up again is to hear it from there: neither a piece
-    // of it lost (the record skipped as folded), nor one folded twice.
-    this.#onCommit(this, rows, turn.fold, cursorSeq, requests, turn.taskRunId);
   }
 
   #dropHold(holdId: string, outcome: RunOutcome): void {
@@ -2013,7 +2032,14 @@ export class Live {
       end = { status: "aborted" };
     }
     turn.fold.end(end);
-    this.#commit(turn, true);
+    let committed = true;
+    try {
+      this.#commit(turn, true);
+    } catch (error) {
+      committed = false;
+      this.#uncommittedTurn = true;
+      this.#warn(`[sessions] committing turn end failed: ${messageOf(error)}`);
+    }
     if (this.#stopping === turn) {
       this.#stopping = undefined;
     }
@@ -2021,10 +2047,12 @@ export class Live {
       return;
     }
     this.#turn = undefined;
-    this.#charged = turn.fold.chargedBaseline;
-    // A turn that said where the count stands ended not knowing: the turns after count from there.
-    if (this.#charged !== undefined) {
-      this.#chargedUnknown = false;
+    if (committed) {
+      this.#charged = turn.fold.chargedBaseline;
+      // A turn that said where the count stands ended not knowing: the turns after count from there.
+      if (this.#charged !== undefined) {
+        this.#chargedUnknown = false;
+      }
     }
     this.#context.end();
     this.#restart();

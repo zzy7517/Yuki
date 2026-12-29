@@ -1,9 +1,15 @@
 /*
  * OpenSSH configuration parsing, `Include` expansion, token expansion, and `ssh -G`
- * output parsing. Argument tokenization (`open-ssh` vs `quoted-include`) runs in
- * Blood (`native/core/ssh_lexer.blood`) via `@yuki/native`.
+ * output parsing. Pure lexing, directive/Include parsing, config block parsing, and
+ * `ssh -G` output parsing run in Blood (`native/core/ssh.blood`) via `@yuki/native`;
+ * file I/O, `realpath` cycle detection, env/os lookups, and globbing stay here.
  */
-import { splitSshArguments } from "@yuki/native";
+import {
+  parseSshConfigBlocks,
+  parseSshGOutputRaw,
+  parseSshIncludeDirective,
+  splitSshArguments,
+} from "@yuki/native";
 import {
   existsSync,
   globSync,
@@ -126,50 +132,17 @@ export function configWorld(home: string): ConfigWorld {
 
 /* ---------------------------------------------------------------- lexing */
 
-export function parseConfigDirective(
-  line: string,
-): { key: string; rawValue: string } | null {
-  const match = /^([^=\s]+)(?:\s*=\s*|\s+)(.*)$/u.exec(line);
-  if (match?.[1] === undefined || match[2] === undefined) {
-    return null;
-  }
-  return { key: match[1].toLowerCase(), rawValue: match[2].trim() };
-}
+export {
+  parseSshConfigDirective as parseConfigDirective,
+  parseSshIncludeDirective as parseIncludeDirective,
+} from "@yuki/native";
 
 export function parseScalarConfigValue(input: string): string {
   // OpenSSH scalar values discard wrapping quotes and inline comments.
   return splitSshArguments(input, "open-ssh")[0] ?? "";
 }
 
-export function parseIncludeDirective(line: string): string[] | null {
-  const trimmed = line.trimStart();
-  if (trimmed === "" || trimmed.startsWith("#")) {
-    return null;
-  }
-  const directive = parseConfigDirective(trimmed);
-  if (directive?.key !== "include") {
-    return null;
-  }
-  const args = splitSshArguments(directive.rawValue, "quoted-include");
-  return args.length > 0 ? args : null;
-}
-
 /* ---------------------------------------------------------------- parsing */
-
-function parseDecimalInt(raw: string): number {
-  const match = /^\s*([+-]?\d+)/u.exec(raw);
-  if (match?.[1] === undefined) {
-    return Number.NaN;
-  }
-  return Math.trunc(Number(match[1]));
-}
-
-function appendHosts(target: SshConfigHost[], entries: SshConfigHost[]): void {
-  // One by one: a `Host` line may name very many aliases, too many to spread.
-  for (const entry of entries) {
-    target.push(entry);
-  }
-}
 
 /**
  * The concrete OpenSSH aliases of a config's text, a `Host` line with many patterns being one
@@ -182,91 +155,34 @@ export function parseSshConfig(
   pathApi: PathApi = path,
 ): SshConfigHost[] {
   const hosts: SshConfigHost[] = [];
-  let current: SshConfigHost[] = [];
-
-  for (const rawLine of content.split("\n")) {
-    const line = rawLine.trim();
-    if (line === "" || line.startsWith("#")) {
-      continue;
-    }
-
-    const directive = parseConfigDirective(line);
-    if (directive === null) {
-      continue;
-    }
-    const { key, rawValue } = directive;
-
-    if (key === "host") {
-      appendHosts(hosts, current);
-      const patterns = splitSshArguments(rawValue, "open-ssh");
-      const concrete = patterns.filter(
-        (pattern) =>
-          !pattern.startsWith("!") &&
-          !pattern.includes("*") &&
-          !pattern.includes("?"),
-      );
-      current =
-        concrete.length === 0
-          ? []
-          : concrete.map((pattern) => ({ host: pattern }));
-      continue;
-    }
-
-    // A `Match` block depends on how the connection is made: nothing in it is read.
-    if (key === "match") {
-      appendHosts(hosts, current);
-      current = [];
-      continue;
-    }
-
-    if (current.length === 0) {
-      continue;
-    }
-    const value = parseScalarConfigValue(rawValue);
-
-    // Why: OpenSSH uses the first obtained value for single-valued parameters.
-    switch (key) {
-      case "hostname":
-        for (const host of current) {
-          host.hostname ??= value;
-        }
-        break;
-      case "port": {
-        const parsed = parseDecimalInt(value);
-        const port = Number.isNaN(parsed) || parsed === 0 ? 22 : parsed;
-        for (const host of current) {
-          host.port ??= port;
-        }
-        break;
+  for (const block of parseSshConfigBlocks(content)) {
+    const identityFile =
+      block.identityFile === undefined
+        ? undefined
+        : resolveSshConfigHomePath(block.identityFile, home, pathApi);
+    for (const alias of block.aliases) {
+      const entry: SshConfigHost = { host: alias };
+      if (block.hostname !== undefined) {
+        entry.hostname = block.hostname;
       }
-      case "user":
-        for (const host of current) {
-          host.user ??= value;
-        }
-        break;
-      case "identityfile":
-        // The last one is kept: it is what a form shows, and ssh tries every one of them.
-        for (const host of current) {
-          host.identityFile = resolveSshConfigHomePath(value, home, pathApi);
-        }
-        break;
-      // ProxyCommand is a shell snippet; preserve its quotes and # characters.
-      case "proxycommand":
-        for (const host of current) {
-          host.proxyCommand ??= rawValue.trim();
-        }
-        break;
-      case "proxyjump":
-        for (const host of current) {
-          host.proxyJump ??= value;
-        }
-        break;
-      default:
-        break;
+      if (block.port !== undefined) {
+        entry.port = block.port;
+      }
+      if (block.user !== undefined) {
+        entry.user = block.user;
+      }
+      if (identityFile !== undefined) {
+        entry.identityFile = identityFile;
+      }
+      if (block.proxyCommand !== undefined) {
+        entry.proxyCommand = block.proxyCommand;
+      }
+      if (block.proxyJump !== undefined) {
+        entry.proxyJump = block.proxyJump;
+      }
+      hosts.push(entry);
     }
   }
-
-  appendHosts(hosts, current);
   return hosts;
 }
 
@@ -450,7 +366,7 @@ function expandSshConfigFile(
   const nextStack = [...activeStack, canonicalPath];
 
   for (const line of rawContent.split(/\r?\n/u)) {
-    const includeArgs = parseIncludeDirective(line);
+    const includeArgs = parseSshIncludeDirective(line);
     if (includeArgs === null) {
       expandedLines.push(line);
       continue;
@@ -634,37 +550,6 @@ export function expandIdentityFileTokens(
   return expanded;
 }
 
-function parseKnownHostsFiles(
-  map: ReadonlyMap<string, string>,
-): string[] | null {
-  if (!map.has("userknownhostsfile")) {
-    return null;
-  }
-  const known = (map.get("userknownhostsfile") ?? "").trim();
-  if (known === "" || known.toLowerCase() === "none") {
-    return [];
-  }
-  return known.split(/\s+/u).filter(Boolean);
-}
-
-function parseStrictHostKeyChecking(
-  map: ReadonlyMap<string, string>,
-): "ask" | "accept-new" | "yes" | "no" {
-  const strict = (map.get("stricthostkeychecking") ?? "ask")
-    .trim()
-    .toLowerCase();
-  if (strict === "true" || strict === "yes") {
-    return "yes";
-  }
-  if (strict === "false" || strict === "no" || strict === "off") {
-    return "no";
-  }
-  if (strict === "accept-new") {
-    return "accept-new";
-  }
-  return "ask";
-}
-
 /**
  * Pure parser for the text `ssh -G <alias>` printed: one `key value` a line, the effective config.
  * `IdentityFile` comes as many lines; `none` is how ssh says a proxy is not set; lines containing
@@ -676,52 +561,46 @@ export function parseSshGOutputPure(
   options: ParseSshGOptions = {},
 ): SshResolvedConfig {
   const pathApi = options.pathApi ?? path;
-  const map = new Map<string, string>();
-  const rawIdentityFiles: string[] = [];
-  for (const line of stdout.split("\n")) {
-    const space = line.indexOf(" ");
-    if (space === -1) {
-      continue;
-    }
-    // What ssh prints has no NUL in it: a line with one is not ssh's word, and is not read.
-    if (line.includes("\0")) {
-      continue;
-    }
-    const key = line.slice(0, space).toLowerCase();
-    const value = line.slice(space + 1).trim();
-    if (key === "identityfile") {
-      // `IdentityFile none` loads no key; it is not a path.
-      if (value.toLowerCase() !== "none") {
-        rawIdentityFiles.push(value);
-      }
-    } else {
-      map.set(key, value);
-    }
-  }
+  const raw = parseSshGOutputRaw(stdout);
+  let tokenMap: Map<string, string> | undefined = undefined;
   // Tokens need hostname/user/port, which ssh -G may print after the identityfile lines.
-  const identityFiles = rawIdentityFiles.map((value) => {
+  const identityFiles = raw.rawIdentityFiles.map((value) => {
+    if (!value.includes("%") && !value.includes("${")) {
+      return resolveSshConfigHomePath(value, world.home, pathApi);
+    }
+    if (tokenMap === undefined) {
+      tokenMap = new Map();
+      if (raw.host !== undefined) {
+        tokenMap.set("host", raw.host);
+      }
+      if (raw.hostname !== undefined) {
+        tokenMap.set("hostname", raw.hostname);
+      }
+      if (raw.user !== undefined) {
+        tokenMap.set("user", raw.user);
+      }
+      if (raw.rawPort !== undefined) {
+        tokenMap.set("port", raw.rawPort);
+      }
+    }
     const expanded = expandIdentityFileTokens(
       value,
-      map,
+      tokenMap,
       world,
       options.lookupEnv,
       options.fallbackHome,
     );
     return resolveSshConfigHomePath(expanded, world.home, pathApi);
   });
-  const proxy = (name: string): string => {
-    const raw = map.get(name);
-    return raw !== undefined && raw !== "" && raw !== "none" ? raw : "";
-  };
   return {
-    hostname: map.get("hostname") ?? "",
-    user: map.get("user") ?? "",
-    port: parseDecimalInt(map.get("port") ?? "22"),
+    hostname: raw.hostname ?? "",
+    user: raw.user ?? "",
+    port: raw.port,
     identityFiles,
-    proxyCommand: proxy("proxycommand"),
-    proxyJump: proxy("proxyjump"),
-    knownHostsFiles: parseKnownHostsFiles(map),
-    strictHostKeyChecking: parseStrictHostKeyChecking(map),
+    proxyCommand: raw.proxyCommand,
+    proxyJump: raw.proxyJump,
+    knownHostsFiles: raw.knownHostsFiles,
+    strictHostKeyChecking: raw.strictHostKeyChecking,
   };
 }
 

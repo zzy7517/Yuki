@@ -59,10 +59,10 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 ## 事实来源
 
 - 任务的登记、状态和工具：`Tasks`（`apps/host/src/tasks/index.ts`）。
-- 一次运行：`apps/host/src/tasks/runner.ts`（排队准入、启动前守卫、重启恢复与远端在线态反应规则位于 [Blood](../../native/core/tasks.blood)，结算规则 `resolveRunSettlement` 位于 `runner.ts`）。
+- 一次运行：`apps/host/src/tasks/runner.ts`（排队准入、启动前守卫、重启恢复、远端在线态反应与运行结算 `taskSettlementDecision` 均位于 [Blood](../../native/core/tasks.blood)，旧 TS `resolveRunSettlement` 已删除；`runner.ts` 保留宿主编排并在每次 `await` 后重读实时运行/依赖状态）。
 - 本机 worktree：`apps/host/src/tasks/workspace.ts`，git 环境用 `@yuki/reposcan` 的 `gitEnv`。
-- 分支名和清理事实：`packages/reposcan` 的 `worktree.ts`、`cleanup.ts`、`branches.ts`（远端引用解析与自动比较/工作树基线规则位于 [Blood](../../native/core/comparison.blood)）。主机侧什么时候删：`apps/host/src/tasks/cleanup.ts`（`verdictOf` 直接调用 [Blood](../../native/core/tasks.blood) 的 `workspaceCleanupVerdict`，两阶段磁盘复核与互斥锁留在 `cleanup.ts`）。
-- 看板上的一行：`apps/host/src/tasks/board.ts`。
+- 分支名和清理事实：`packages/reposcan` 的 `worktree.ts`、`cleanup.ts`、`branches.ts`、`ignored-files.ts`（远端引用解析、比较状态/范围、工作树基线与祖先关系、忽略文件过滤与风险排序位于 [Blood](../../native/core/comparison.blood)，`git status --porcelain` 批量计数位于 [Blood](../../native/core/git.blood)）。主机侧什么时候删：`apps/host/src/tasks/cleanup.ts`（自动与手动清理判定分别调用 [Blood](../../native/core/tasks.blood) 的 `workspaceCleanupVerdict` 与 `workspaceManualVerdict`，跨 `await` 实时身份/重占用复查与两阶段磁盘复核留在 `cleanup.ts` 与 `layerfs-reclaim.ts`）。
+- 看板与任务图：`apps/host/src/tasks/board.ts` 与 `apps/host/src/tasks/graph.ts`（边状态、子任务派生、依赖门禁、整树传播与迭代 DFS 成环/跨层校验均位于 [Blood](../../native/core/tasks.blood)）。
 
 根 [README](../../README.md) 里「任务由智能体执行」那几节是给人读的长说明。这一页只标边界和符号。
 

@@ -158,6 +158,26 @@ export class Fold {
   takeRequests(): UsageDelta[] {
     return this.#requests.splice(0);
   }
+
+  /** Inspect uncommitted rows without consuming them (cleared only via `commitPending` after commit succeeds). */
+  peekRows(): readonly AgentMessage[] {
+    return this.#rows;
+  }
+
+  /** Inspect uncommitted usage deltas without consuming them (cleared only via `commitPending` after commit succeeds). */
+  peekRequests(): readonly UsageDelta[] {
+    return this.#requests;
+  }
+
+  /** Acknowledge rows and usage deltas after the host's SQLite transaction commits. */
+  commitPending(rowCount: number, requestCount: number): void {
+    if (rowCount > 0) {
+      this.#rows.splice(0, rowCount);
+    }
+    if (requestCount > 0) {
+      this.#requests.splice(0, requestCount);
+    }
+  }
   /**
    * The assistant messages that committed with a usage report, whether that report told the
    * cache counters apart from the rest of the input, and any 1h cache-write split.

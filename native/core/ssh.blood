@@ -1,0 +1,857 @@
+namespace yuki
+
+// Pure SSH configuration parsing (`Host` blocks, directives, `Include`, `ssh -G` output)
+// and SSH management connection recovery, readiness clock, and status-phase rules.
+// Zero global mutable state across hosts; every unknown code or undersized output
+// buffer fails closed.
+
+priv const SSH_ERR: u32 = 4294967295
+
+// Failure kind codes: 0=host-key, 1=auth, 2=refused, 3=host-name, 4=unreachable, 5=timeout, 6=other.
+priv const KIND_HOST_KEY: u32 = 0
+priv const KIND_AUTH: u32 = 1
+priv const KIND_OTHER: u32 = 6
+
+// Connection status codes:
+// 0=disconnected, 1=connecting, 2=deploying, 3=connected,
+// 4=reconnecting, 5=reconnection-failed, 6=auth-failed, 7=error.
+priv const STATUS_CONNECTING: u32 = 1
+priv const STATUS_DEPLOYING: u32 = 2
+priv const STATUS_CONNECTED: u32 = 3
+priv const STATUS_RECONNECTING: u32 = 4
+priv const STATUS_RECONNECTION_FAILED: u32 = 5
+priv const STATUS_AUTH_FAILED: u32 = 6
+priv const STATUS_ERROR: u32 = 7
+
+// Config block field presence bits.
+priv const CFG_HOSTNAME: u32 = 1
+priv const CFG_PORT: u32 = 2
+priv const CFG_USER: u32 = 4
+priv const CFG_IDENTITY: u32 = 8
+priv const CFG_PROXY_CMD: u32 = 16
+priv const CFG_PROXY_JUMP: u32 = 32
+
+// `ssh -G` field presence bits.
+priv const G_HOST: u32 = 1
+priv const G_HOSTNAME: u32 = 2
+priv const G_USER: u32 = 4
+priv const G_PORT: u32 = 8
+priv const G_PROXY_CMD: u32 = 16
+priv const G_PROXY_JUMP: u32 = 32
+priv const G_KNOWN_HOSTS: u32 = 64
+
+priv fn lower_ascii_u16(c: u16) -> u16 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+priv fn eq_ascii_ci(s: [u16], start: u64, end: u64, word: [u8]) -> bool {
+    let len = end - start
+    if len != word.len() { return false }
+    let i: u64 = 0
+    while i < len {
+        if lower_ascii_u16(s[start + i]) != word[i].to_u16() { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn eq_ascii_exact(s: [u16], start: u64, end: u64, word: [u8]) -> bool {
+    let len = end - start
+    if len != word.len() { return false }
+    let i: u64 = 0
+    while i < len {
+        if s[start + i] != word[i].to_u16() { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn trim_left(s: [u16], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && whitespace(s[i]) { i += 1 }
+    i
+}
+
+priv fn trim_right(s: [u16], start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start && whitespace(s[e - 1]) { e -= 1 }
+    e
+}
+
+priv fn parse_decimal_int(s: [u16], start: u64, end: u64) -> f64 {
+    let i = trim_left(s, start, end)
+    if i >= end { return 0.0 / 0.0 }
+    let neg = false
+    if s[i] == 45 {
+        neg = true
+        i += 1
+    } else if s[i] == 43 {
+        i += 1
+    }
+    if i >= end || s[i] < 48 || s[i] > 57 { return 0.0 / 0.0 }
+    let val: f64 = 0.0
+    while i < end && s[i] >= 48 && s[i] <= 57 {
+        val = val * 10.0 + (s[i] - 48).to_f64()
+        i += 1
+    }
+    if neg { -val } else { val }
+}
+
+priv fn is_line_terminator(c: u16) -> bool {
+    c == 10 || c == 13 || c == 8232 || c == 8233
+}
+
+// Parse `^([^=\s]+)(?:\s*=\s*|\s+)(.*)$` on `s[start..end]`, trimming `rawValue`.
+// Rejects any embedded line terminator (`\n`, `\r`, `\u2028`, `\u2029`) to match JS `.`.
+// Writes `[key_start, key_end, val_start, val_end]` into `out[0..4]`.
+priv fn parse_directive_bounds(s: [u16], start: u64, end: u64, mut out: [u32]) -> bool {
+    if out.len() < 4 { return false }
+    let t = start
+    while t < end {
+        if is_line_terminator(s[t]) { return false }
+        t += 1
+    }
+    let k = start
+    while k < end && s[k] != 61 && !whitespace(s[k]) { k += 1 }
+    if k == start { return false }
+    let p = k
+    while p < end && whitespace(s[p]) { p += 1 }
+    if p < end && s[p] == 61 {
+        p += 1
+        while p < end && whitespace(s[p]) { p += 1 }
+    } else if p == k {
+        return false
+    }
+    let vs = trim_left(s, p, end)
+    let ve = trim_right(s, vs, end)
+    out[0] = start.to_u32()
+    out[1] = k.to_u32()
+    out[2] = vs.to_u32()
+    out[3] = ve.to_u32()
+    true
+}
+
+// Single-pass OpenSSH argument lexer on `s[start..end]`, compacting tokens in place.
+// `mode`: 0=`open-ssh` (`\` escapes any next unit inside quotes),
+//         1=`quoted-include` (only `\"` unescaped inside quotes, preserving Windows paths).
+// When `emit_spans` is true, writes `(start, len)` pairs starting at `out[out_at..]`;
+// otherwise writes token lengths starting at `out[out_at..]`.
+priv fn split_args_range(
+    mut s: [u16],
+    start: u64,
+    end: u64,
+    mode: u32,
+    mut out: [u32],
+    out_at: u64,
+    emit_spans: bool,
+) -> u32 {
+    if mode > 1 { return SSH_ERR }
+    let i = start
+    let pos = start
+    let token_start = start
+    let count: u64 = 0
+    let in_quotes = false
+    let escaped = false
+
+    while i < end {
+        let c = s[i]
+        if mode == 0 {
+            if escaped {
+                s[pos] = c
+                pos += 1
+                escaped = false
+                i += 1
+                continue
+            }
+            if in_quotes && c == 92 {
+                escaped = true
+                i += 1
+                continue
+            }
+        } else if in_quotes && c == 92 && i + 1 < end && s[i + 1] == 34 {
+            s[pos] = 34
+            pos += 1
+            i += 2
+            continue
+        }
+        if c == 34 {
+            in_quotes = !in_quotes
+            i += 1
+            continue
+        }
+        if !in_quotes && c == 35 {
+            break
+        }
+        if !in_quotes && whitespace(c) {
+            if pos > token_start {
+                if emit_spans {
+                    let slot = out_at + count * 2
+                    if slot + 2 > out.len() { return SSH_ERR }
+                    out[slot] = token_start.to_u32()
+                    out[slot + 1] = (pos - token_start).to_u32()
+                } else {
+                    let slot = out_at + count
+                    if slot >= out.len() { return SSH_ERR }
+                    out[slot] = (pos - token_start).to_u32()
+                }
+                count += 1
+                token_start = pos
+            }
+            i += 1
+            continue
+        }
+        s[pos] = c
+        pos += 1
+        i += 1
+    }
+
+    if pos > token_start {
+        if emit_spans {
+            let slot = out_at + count * 2
+            if slot + 2 > out.len() { return SSH_ERR }
+            out[slot] = token_start.to_u32()
+            out[slot + 1] = (pos - token_start).to_u32()
+        } else {
+            let slot = out_at + count
+            if slot >= out.len() { return SSH_ERR }
+            out[slot] = (pos - token_start).to_u32()
+        }
+        count += 1
+    }
+    count.to_u32()
+}
+
+// Extract only the first `open-ssh` scalar token from `s[start..end]`, compacting in place.
+// Writes `[tok_start, tok_len]` into `dst[dst_at..dst_at+2]`.
+priv fn first_scalar_in_place(
+    mut s: [u16],
+    start: u64,
+    end: u64,
+    mut dst: [u32],
+    dst_at: u64,
+) {
+    let i = start
+    let pos = start
+    let in_quotes = false
+    let escaped = false
+    while i < end {
+        let c = s[i]
+        if escaped {
+            s[pos] = c
+            pos += 1
+            escaped = false
+            i += 1
+            continue
+        }
+        if in_quotes && c == 92 {
+            escaped = true
+            i += 1
+            continue
+        }
+        if c == 34 {
+            in_quotes = !in_quotes
+            i += 1
+            continue
+        }
+        if !in_quotes && c == 35 {
+            break
+        }
+        if !in_quotes && whitespace(c) {
+            if pos > start { break }
+            i += 1
+            continue
+        }
+        s[pos] = c
+        pos += 1
+        i += 1
+    }
+    dst[dst_at] = start.to_u32()
+    dst[dst_at + 1] = (pos - start).to_u32()
+}
+
+priv fn is_concrete_alias(s: [u16], start: u64, len: u64) -> bool {
+    if len == 0 || s[start] == 33 { return false }
+    let i: u64 = 0
+    while i < len {
+        let c = s[start + i]
+        if c == 42 || c == 63 { return false }
+        i += 1
+    }
+    true
+}
+
+// Exported argument lexer (preserves existing ABI for `@yuki/native` `splitSshArguments`).
+@export("yuki_ssh_split_args")
+pub fn ssh_split_args(mut s: [u16], mode: u32, mut lens: [u32]) -> u32 {
+    let n = s.len()
+    split_args_range(mut s, 0, n, mode, mut lens, 0, false)
+}
+
+// Parse one directive line `key [=] rawValue` without skipping leading whitespace.
+// Writes `[key_start, key_end, val_start, val_end]` into `out[0..4]`.
+// Returns 1 if matched, 0 if not, SSH_ERR if `out.len() < 4`.
+@export("yuki_ssh_parse_directive")
+pub fn ssh_parse_directive(s: [u16], mut out: [u32]) -> u32 {
+    if out.len() < 4 { return SSH_ERR }
+    if parse_directive_bounds(s, 0, s.len(), mut out) { 1 } else { 0 }
+}
+
+// Parse an `Include` directive line using `quoted-include` mode (preserving Windows backslashes).
+// Writes `(start, len)` spans into `out_spans` (2 u32s per argument).
+// Returns argument count (0 if not an Include or empty), or SSH_ERR on `out_spans` overflow.
+@export("yuki_ssh_parse_include")
+pub fn ssh_parse_include(mut s: [u16], mut out_spans: [u32]) -> u32 {
+    let n = s.len()
+    let start = trim_left(s, 0, n)
+    if start >= n || s[start] == 35 { return 0 }
+    let bounds: Vec<u32> = [0, 0, 0, 0]
+    if !parse_directive_bounds(s, start, n, mut bounds.slice_mut(0, 4)) { return 0 }
+    let ks = bounds[0].to_u64()
+    let ke = bounds[1].to_u64()
+    if !eq_ascii_ci(s, ks, ke, b"include") { return 0 }
+    let vs = bounds[2].to_u64()
+    let ve = bounds[3].to_u64()
+    split_args_range(mut s, vs, ve, 1, mut out_spans, 0, true)
+}
+
+// Single-pass OpenSSH config file parser (`parseSshConfig`).
+// Emits consecutive block records into `out_u32`:
+//   [0] flags bitmask (CFG_*), [1] alias_count,
+//   [2..4] hostname (start, len), [4..6] user (start, len),
+//   [6..8] identityFile (start, len), [8..10] proxyCommand (start, len),
+//   [10..12] proxyJump (start, len),
+//   followed by `alias_count` pairs of `(alias_start, alias_len)`.
+// Port value for block `b` (when `(flags & CFG_PORT) != 0`) is written to `out_ports[b]`.
+// Returns block count on success, or SSH_ERR on output buffer overflow.
+@export("yuki_ssh_parse_config")
+pub fn ssh_parse_config(
+    mut s: [u16],
+    mut out_u32: [u32],
+    mut out_ports: [f64],
+) -> u32 {
+    let n = s.len()
+    let pos: u64 = 0
+    let out_pos: u64 = 0
+    let block_count: u64 = 0
+    let block_open = false
+    let block_hdr: u64 = 0
+    let cur_block: u64 = 0
+    let flags: u32 = 0
+    let bounds: Vec<u32> = [0, 0, 0, 0]
+    let scalar: Vec<u32> = [0, 0]
+
+    while pos <= n {
+        let line_end = pos
+        while line_end < n && s[line_end] != 10 { line_end += 1 }
+        let ls = trim_left(s, pos, line_end)
+        let le = trim_right(s, ls, line_end)
+        pos = line_end + 1
+
+        if ls >= le || s[ls] == 35 { continue }
+        if !parse_directive_bounds(s, ls, le, mut bounds.slice_mut(0, 4)) { continue }
+        let ks = bounds[0].to_u64()
+        let ke = bounds[1].to_u64()
+        let vs = bounds[2].to_u64()
+        let ve = bounds[3].to_u64()
+
+        if eq_ascii_ci(s, ks, ke, b"host") {
+            if block_open {
+                out_u32[block_hdr] = flags
+                block_open = false
+            }
+            if out_pos + 12 > out_u32.len() || block_count >= out_ports.len() {
+                return SSH_ERR
+            }
+            let raw_count = split_args_range(mut s, vs, ve, 0, mut out_u32, out_pos + 12, true)
+            if raw_count == SSH_ERR { return SSH_ERR }
+            let kept: u64 = 0
+            let raw_n = raw_count.to_u64()
+            let r: u64 = 0
+            while r < raw_n {
+                let ts = out_u32[out_pos + 12 + r * 2].to_u64()
+                let tl = out_u32[out_pos + 12 + r * 2 + 1].to_u64()
+                if is_concrete_alias(s, ts, tl) {
+                    out_u32[out_pos + 12 + kept * 2] = ts.to_u32()
+                    out_u32[out_pos + 12 + kept * 2 + 1] = tl.to_u32()
+                    kept += 1
+                }
+                r += 1
+            }
+            if kept > 0 {
+                let z: u64 = 0
+                while z < 12 {
+                    out_u32[out_pos + z] = 0
+                    z += 1
+                }
+                out_u32[out_pos + 1] = kept.to_u32()
+                out_ports[block_count] = 0.0
+                block_hdr = out_pos
+                cur_block = block_count
+                block_count += 1
+                out_pos = out_pos + 12 + kept * 2
+                flags = 0
+                block_open = true
+            }
+            continue
+        }
+
+        if eq_ascii_ci(s, ks, ke, b"match") {
+            if block_open {
+                out_u32[block_hdr] = flags
+                block_open = false
+            }
+            continue
+        }
+
+        if !block_open { continue }
+
+        if eq_ascii_ci(s, ks, ke, b"hostname") {
+            if (flags & CFG_HOSTNAME) == 0 {
+                first_scalar_in_place(mut s, vs, ve, mut out_u32, block_hdr + 2)
+                flags = flags | CFG_HOSTNAME
+            }
+        } else if eq_ascii_ci(s, ks, ke, b"port") {
+            if (flags & CFG_PORT) == 0 {
+                first_scalar_in_place(mut s, vs, ve, mut scalar.slice_mut(0, 2), 0)
+                let ps = scalar[0].to_u64()
+                let pl = scalar[1].to_u64()
+                let parsed = parse_decimal_int(s, ps, ps + pl)
+                out_ports[cur_block] = if parsed != parsed || parsed == 0.0 { 22.0 } else { parsed }
+                flags = flags | CFG_PORT
+            }
+        } else if eq_ascii_ci(s, ks, ke, b"user") {
+            if (flags & CFG_USER) == 0 {
+                first_scalar_in_place(mut s, vs, ve, mut out_u32, block_hdr + 4)
+                flags = flags | CFG_USER
+            }
+        } else if eq_ascii_ci(s, ks, ke, b"identityfile") {
+            // Last-wins: always overwrite.
+            first_scalar_in_place(mut s, vs, ve, mut out_u32, block_hdr + 6)
+            flags = flags | CFG_IDENTITY
+        } else if eq_ascii_ci(s, ks, ke, b"proxycommand") {
+            // Shell snippet: preserve quotes and `#` verbatim (already trimmed).
+            if (flags & CFG_PROXY_CMD) == 0 {
+                out_u32[block_hdr + 8] = vs.to_u32()
+                out_u32[block_hdr + 9] = (ve - vs).to_u32()
+                flags = flags | CFG_PROXY_CMD
+            }
+        } else if eq_ascii_ci(s, ks, ke, b"proxyjump") {
+            if (flags & CFG_PROXY_JUMP) == 0 {
+                first_scalar_in_place(mut s, vs, ve, mut out_u32, block_hdr + 10)
+                flags = flags | CFG_PROXY_JUMP
+            }
+        }
+    }
+
+    if block_open {
+        out_u32[block_hdr] = flags
+    }
+    block_count.to_u32()
+}
+
+// Single-pass `ssh -G` output parser (`parseSshGOutputPure`).
+// `header` (len >= 16):
+//   [0] flags (G_*), [1] strictHostKeyChecking (0=ask, 1=accept-new, 2=yes, 3=no),
+//   [2..4] host, [4..6] hostname, [6..8] user, [8..10] raw port,
+//   [10..12] proxycommand, [12..14] proxyjump,
+//   [14] identity_count, [15] known_hosts_count.
+// `port_out[0]`: parsed decimal port (22.0 when absent, NaN when unparseable).
+// `lists`: `identity_count` `(start, len)` pairs followed by `known_hosts_count` `(start, len)` pairs.
+// Returns 0 on success, SSH_ERR on invalid/overflow buffers.
+@export("yuki_ssh_parse_g")
+pub fn ssh_parse_g(
+    s: [u16],
+    mut header: [u32],
+    mut port_out: [f64],
+    mut lists: [u32],
+) -> u32 {
+    if header.len() < 16 || port_out.len() < 1 { return SSH_ERR }
+    let z: u64 = 0
+    while z < 16 {
+        header[z] = 0
+        z += 1
+    }
+    port_out[0] = 22.0
+
+    let n = s.len()
+    let pos: u64 = 0
+    let flags: u32 = 0
+    let strict: u32 = 0
+    let id_count: u64 = 0
+    let kh_start: u64 = 0
+    let kh_end: u64 = 0
+
+    while pos <= n {
+        let line_end = pos
+        let space: u64 = 0
+        let has_space = false
+        let has_nul = false
+        while line_end < n && s[line_end] != 10 {
+            let c = s[line_end]
+            if c == 0 { has_nul = true }
+            if !has_space && c == 32 {
+                space = line_end
+                has_space = true
+            }
+            line_end += 1
+        }
+        let ls = pos
+        pos = line_end + 1
+        if !has_space || has_nul { continue }
+
+        let vs = trim_left(s, space + 1, line_end)
+        let ve = trim_right(s, vs, line_end)
+        let vlen = ve - vs
+
+        if eq_ascii_ci(s, ls, space, b"identityfile") {
+            if !eq_ascii_ci(s, vs, ve, b"none") {
+                if (id_count + 1) * 2 > lists.len() { return SSH_ERR }
+                lists[id_count * 2] = vs.to_u32()
+                lists[id_count * 2 + 1] = vlen.to_u32()
+                id_count += 1
+            }
+        } else if eq_ascii_ci(s, ls, space, b"host") {
+            flags = flags | G_HOST
+            header[2] = vs.to_u32()
+            header[3] = vlen.to_u32()
+        } else if eq_ascii_ci(s, ls, space, b"hostname") {
+            flags = flags | G_HOSTNAME
+            header[4] = vs.to_u32()
+            header[5] = vlen.to_u32()
+        } else if eq_ascii_ci(s, ls, space, b"user") {
+            flags = flags | G_USER
+            header[6] = vs.to_u32()
+            header[7] = vlen.to_u32()
+        } else if eq_ascii_ci(s, ls, space, b"port") {
+            flags = flags | G_PORT
+            header[8] = vs.to_u32()
+            header[9] = vlen.to_u32()
+            port_out[0] = parse_decimal_int(s, vs, ve)
+        } else if eq_ascii_ci(s, ls, space, b"proxycommand") {
+            if vlen > 0 && !eq_ascii_exact(s, vs, ve, b"none") {
+                flags = flags | G_PROXY_CMD
+                header[10] = vs.to_u32()
+                header[11] = vlen.to_u32()
+            } else if (flags & G_PROXY_CMD) != 0 {
+                flags -= G_PROXY_CMD
+            }
+        } else if eq_ascii_ci(s, ls, space, b"proxyjump") {
+            if vlen > 0 && !eq_ascii_exact(s, vs, ve, b"none") {
+                flags = flags | G_PROXY_JUMP
+                header[12] = vs.to_u32()
+                header[13] = vlen.to_u32()
+            } else if (flags & G_PROXY_JUMP) != 0 {
+                flags -= G_PROXY_JUMP
+            }
+        } else if eq_ascii_ci(s, ls, space, b"userknownhostsfile") {
+            flags = flags | G_KNOWN_HOSTS
+            kh_start = vs
+            kh_end = ve
+        } else if eq_ascii_ci(s, ls, space, b"stricthostkeychecking") {
+            if eq_ascii_ci(s, vs, ve, b"true") || eq_ascii_ci(s, vs, ve, b"yes") {
+                strict = 2
+            } else if eq_ascii_ci(s, vs, ve, b"false") || eq_ascii_ci(s, vs, ve, b"no") || eq_ascii_ci(s, vs, ve, b"off") {
+                strict = 3
+            } else if eq_ascii_ci(s, vs, ve, b"accept-new") {
+                strict = 1
+            } else {
+                strict = 0
+            }
+        }
+    }
+
+    let kh_count: u64 = 0
+    if (flags & G_KNOWN_HOSTS) != 0 && kh_end > kh_start && !eq_ascii_ci(s, kh_start, kh_end, b"none") {
+        let p = kh_start
+        while p < kh_end {
+            while p < kh_end && whitespace(s[p]) { p += 1 }
+            if p >= kh_end { break }
+            let ts = p
+            while p < kh_end && !whitespace(s[p]) { p += 1 }
+            let slot = (id_count + kh_count) * 2
+            if slot + 2 > lists.len() { return SSH_ERR }
+            lists[slot] = ts.to_u32()
+            lists[slot + 1] = (p - ts).to_u32()
+            kh_count += 1
+        }
+    }
+
+    header[0] = flags
+    header[1] = strict
+    header[14] = id_count.to_u32()
+    header[15] = kh_count.to_u32()
+    0
+}
+
+// ---------------------------------------------------------------- connection & phase rules
+
+// Whether a failure kind may be retried.
+// Auth (1), host-key (0), and any unknown kind (>= 7) fail closed (0 = never retry).
+@export("yuki_ssh_is_retryable_kind")
+pub fn ssh_is_retryable_kind(kind: u32) -> u32 {
+    if kind >= 2 && kind <= KIND_OTHER { 1 } else { 0 }
+}
+
+// Clamp delay_index into [0, ladder_len - 1]. Returns SSH_ERR when ladder_len == 0.
+@export("yuki_ssh_ladder_index")
+pub fn ssh_ladder_index(delay_index: i32, ladder_len: u32) -> u32 {
+    if ladder_len == 0 { return SSH_ERR }
+    if delay_index <= 0 { return 0 }
+    let idx = delay_index.to_u32()
+    if idx >= ladder_len { ladder_len - 1 } else { idx }
+}
+
+// Decide outcome after a pre-connect attempt fails.
+// Auth and host-key NEVER retry (even if retryable != 0).
+// Unknown failure kinds (>= 7) fail closed to stop(error).
+// Saturates `attempts + 1` so raw u32 overflow can never wrap back below `ladder_len`.
+// Returns: 0=stop(auth-failed), 1=stop(error), 2=exhausted(reconnection-failed), 3=retry(reconnecting).
+@export("yuki_ssh_attempt_failure")
+pub fn ssh_attempt_failure(attempts: u32, retryable: u32, kind: u32, ladder_len: u32) -> u32 {
+    let next_attempts: u32 = if attempts == SSH_ERR { SSH_ERR } else { attempts + 1 }
+    if kind == KIND_AUTH { return 0 }
+    if kind == KIND_HOST_KEY || kind > KIND_OTHER || retryable == 0 { return 1 }
+    if ladder_len == 0 || next_attempts >= ladder_len { return 2 }
+    3
+}
+
+// Decide outcome when an established master or remote program ends.
+// Stale or non-finite generations fail closed to 0=ignore.
+// Returns: 0=ignore, 1=torn-down, 2=retry.
+@export("yuki_ssh_connection_drop")
+pub fn ssh_connection_drop(event_gen: f64, current_gen: f64, want: u32) -> u32 {
+    if !event_gen.is_finite() || !current_gen.is_finite() || event_gen != current_gen {
+        return 0
+    }
+    if want == 0 { 1 } else { 2 }
+}
+
+// Pure, side-effect-free readiness budget calculation (prevents Postmortem #127).
+// Non-finite clock inputs fail closed to 0.0 (expired) so a master never hangs silently.
+@export("yuki_ssh_clock_remaining")
+pub fn ssh_clock_remaining(left_ms: f64, since_ms: f64, running: u32, now_ms: f64) -> f64 {
+    if !left_ms.is_finite() { return 0.0 }
+    if running == 0 { return left_ms }
+    if !since_ms.is_finite() || !now_ms.is_finite() { return 0.0 }
+    left_ms - (now_ms - since_ms)
+}
+
+// Priority order after `-O check` during master startup, combining generation fencing,
+// pauseable readiness clock budget, and clamped sleep duration.
+// Returns: 0=stale, 1=ready, 2=declined, 3=master-ended, 4=timeout, 5=sleep (writes out_sleep[0]),
+// or SSH_ERR when `out_sleep.len() < 1`.
+@export("yuki_ssh_ready_poll")
+pub fn ssh_ready_poll(
+    event_gen: f64,
+    current_gen: f64,
+    check_ok: u32,
+    declined: u32,
+    master_ended: u32,
+    left_ms: f64,
+    since_ms: f64,
+    running: u32,
+    now_ms: f64,
+    poll_ms: f64,
+    mut out_sleep: [f64],
+) -> u32 {
+    if out_sleep.len() < 1 { return SSH_ERR }
+    if !event_gen.is_finite() || !current_gen.is_finite() || event_gen != current_gen {
+        return 0
+    }
+    if check_ok != 0 { return 1 }
+    if declined != 0 { return 2 }
+    if master_ended != 0 { return 3 }
+    let rem = ssh_clock_remaining(left_ms, since_ms, running, now_ms)
+    if !rem.is_finite() || rem <= 0.0 { return 4 }
+    let clamped_poll = if poll_ms.is_finite() && poll_ms >= 1.0 { poll_ms } else { 1.0 }
+    let wait = if rem < clamped_poll { rem } else { clamped_poll }
+    out_sleep[0] = if wait < 1.0 { 1.0 } else { wait }
+    5
+}
+
+// Status phase bitmask (unknown status >= 8 fails closed to 0):
+//   bit 0 (1): kept across host restarts (reconnection-failed | auth-failed | error)
+//   bit 1 (2): being made / commands wait (connecting | deploying | reconnecting)
+//   bit 2 (4): deploying(stage) transitions status to deploying (deploying | connected)
+@export("yuki_ssh_status_flags")
+pub fn ssh_status_flags(status: u32) -> u32 {
+    if status == STATUS_CONNECTING || status == STATUS_RECONNECTING { return 2 }
+    if status == STATUS_DEPLOYING { return 6 }
+    if status == STATUS_CONNECTED { return 4 }
+    if status == STATUS_RECONNECTION_FAILED || status == STATUS_AUTH_FAILED || status == STATUS_ERROR {
+        return 1
+    }
+    0
+}
+
+// ---------------------------------------------------------------- unit tests
+
+priv fn to_u16s(bytes: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for b in bytes { out.push(b.to_u16()) }
+    out
+}
+
+test "open_ssh and quoted_include diverge on backslashes inside double quotes" {
+    let w1 = to_u16s(b"\"C:\\Users\\a\"")
+    let n1 = w1.len()
+    let lens1: Vec<u32> = [0, 0]
+    assert ssh_split_args(mut w1.slice_mut(0, n1), 1, mut lens1.slice_mut(0, 2)) == 1
+    assert lens1[0] == 10
+    assert ascii_at(w1.slice(0, n1), 0, b"C:\\Users\\a")
+
+    let w0 = to_u16s(b"\"C:\\Users\\a\"")
+    let n0 = w0.len()
+    let lens0: Vec<u32> = [0, 0]
+    assert ssh_split_args(mut w0.slice_mut(0, n0), 0, mut lens0.slice_mut(0, 2)) == 1
+    assert lens0[0] == 8
+    assert ascii_at(w0.slice(0, n0), 0, b"C:Usersa")
+
+    let d0 = to_u16s(b"\"foo\\\\\" bar")
+    let dn0 = d0.len()
+    let dl0: Vec<u32> = [0, 0, 0]
+    assert ssh_split_args(mut d0.slice_mut(0, dn0), 0, mut dl0.slice_mut(0, 3)) == 2
+    assert dl0[0] == 4 && dl0[1] == 3
+    assert ascii_at(d0.slice(0, dn0), 0, b"foo\\bar")
+
+    let d1 = to_u16s(b"\"foo\\\\\" bar")
+    let dn1 = d1.len()
+    let dl1: Vec<u32> = [0, 0, 0]
+    assert ssh_split_args(mut d1.slice_mut(0, dn1), 1, mut dl1.slice_mut(0, 3)) == 1
+    assert dl1[0] == 9
+    assert ascii_at(d1.slice(0, dn1), 0, b"foo\\\" bar")
+}
+
+test "inline comments, empty quotes, unicode whitespace, trailing backslash, and overflow" {
+    let s = to_u16s(b"\"\" lab \"has # hash\" # tail")
+    let n = s.len()
+    let lens: Vec<u32> = [0, 0, 0, 0]
+    assert ssh_split_args(mut s.slice_mut(0, n), 0, mut lens.slice_mut(0, 4)) == 2
+    assert lens[0] == 3 && lens[1] == 10
+    assert ascii_at(s.slice(0, n), 0, b"labhas # hash")
+
+    let t0 = to_u16s(b"\"abc\\")
+    let tn0 = t0.len()
+    let tl0: Vec<u32> = [0]
+    assert ssh_split_args(mut t0.slice_mut(0, tn0), 0, mut tl0.slice_mut(0, 1)) == 1
+    assert tl0[0] == 3
+
+    let t1 = to_u16s(b"\"abc\\")
+    let tn1 = t1.len()
+    let tl1: Vec<u32> = [0]
+    assert ssh_split_args(mut t1.slice_mut(0, tn1), 1, mut tl1.slice_mut(0, 1)) == 1
+    assert tl1[0] == 4
+
+    let u: Vec<u16> = [97, 160, 98, 12288, 99]
+    let ul: Vec<u32> = [0, 0, 0]
+    assert ssh_split_args(mut u.slice_mut(0, 5), 0, mut ul.slice_mut(0, 3)) == 3
+    assert ul[0] == 1 && ul[1] == 1 && ul[2] == 1
+
+    let ov = to_u16s(b"a b c")
+    let ovn = ov.len()
+    let ovl: Vec<u32> = [0, 0]
+    assert ssh_split_args(mut ov.slice_mut(0, ovn), 2, mut ovl.slice_mut(0, 2)) == SSH_ERR
+    assert ssh_split_args(mut ov.slice_mut(0, ovn), 0, mut ovl.slice_mut(0, 2)) == SSH_ERR
+}
+
+test "directive, Include, config blocks, and ssh -G parsing" {
+    let dir_line = to_u16s(b"HostName = 10.0.0.1  ")
+    let dir_out: Vec<u32> = [0, 0, 0, 0]
+    assert ssh_parse_directive(dir_line.slice(0, dir_line.len()), mut dir_out.slice_mut(0, 4)) == 1
+    assert dir_out[0] == 0 && dir_out[1] == 8 && dir_out[2] == 11 && dir_out[3] == 19
+    let tiny: Vec<u32> = [0, 0]
+    assert ssh_parse_directive(dir_line.slice(0, dir_line.len()), mut tiny.slice_mut(0, 2)) == SSH_ERR
+    // Embedded line terminators (\n, \r, \u2028, \u2029) fail to match, matching JS regex `.`.
+    let nl_line = to_u16s(b"HostName foo\nbar")
+    assert ssh_parse_directive(nl_line.slice(0, nl_line.len()), mut dir_out.slice_mut(0, 4)) == 0
+    let cr_line = to_u16s(b"HostName foo\rbar")
+    assert ssh_parse_directive(cr_line.slice(0, cr_line.len()), mut dir_out.slice_mut(0, 4)) == 0
+    let ls_line: Vec<u16> = [72, 111, 115, 116, 32, 97, 8232, 98]
+    assert ssh_parse_directive(ls_line.slice(0, ls_line.len()), mut dir_out.slice_mut(0, 4)) == 0
+    let ps_line: Vec<u16> = [72, 111, 115, 116, 32, 97, 8233, 98]
+    assert ssh_parse_directive(ps_line.slice(0, ps_line.len()), mut dir_out.slice_mut(0, 4)) == 0
+
+    let inc = to_u16s(b"  Include conf.d/* \"C:\\Users\\a\\*\" # local")
+    let inc_n = inc.len()
+    let inc_spans: Vec<u32> = [0, 0, 0, 0, 0, 0]
+    assert ssh_parse_include(mut inc.slice_mut(0, inc_n), mut inc_spans.slice_mut(0, 6)) == 2
+    assert ascii_at(inc.slice(0, inc_n), inc_spans[0].to_u64(), b"conf.d/*")
+    assert ascii_at(inc.slice(0, inc_n), inc_spans[2].to_u64(), b"C:\\Users\\a\\*")
+
+    let cfg = to_u16s(b"Host lab *.wild !neg nas\n  HostName \"10.1.2.3\" # c\n  HostName 9.9.9.9\n  Port=2222\n  IdentityFile ~/.ssh/a\n  IdentityFile ~/.ssh/b\n  ProxyCommand ssh -W \"%h:%p\" # keep\nMatch host *\n  User ignored\nHost zero\n  Port 0\n")
+    let cfg_n = cfg.len()
+    let out_u32: Vec<u32> = []
+    for _ in 0..128 { out_u32.push(0) }
+    let out_ports: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    assert ssh_parse_config(mut cfg.slice_mut(0, cfg_n), mut out_u32.slice_mut(0, 128), mut out_ports.slice_mut(0, 4)) == 2
+    // Block 0: lab, nas; flags = hostname|port|identity|proxycmd = 1+2+8+16 = 27
+    assert out_u32[0] == 27 && out_u32[1] == 2 && out_ports[0] == 2222.0
+    assert ascii_at(cfg.slice(0, cfg_n), out_u32[2].to_u64(), b"10.1.2.3")
+    assert ascii_at(cfg.slice(0, cfg_n), out_u32[6].to_u64(), b"~/.ssh/b")
+    assert ascii_at(cfg.slice(0, cfg_n), out_u32[12].to_u64(), b"lab")
+    assert ascii_at(cfg.slice(0, cfg_n), out_u32[14].to_u64(), b"nas")
+    // Block 1: zero; port 0 -> 22
+    assert out_u32[16] == CFG_PORT && out_u32[17] == 1 && out_ports[1] == 22.0
+
+    let g = to_u16s(b"identityfile ~/.ssh/a\nidentityfile none\nhostname 10.0.0.1\nport 2222\nproxycommand none\nuserknownhostsfile ~/.ssh/kh1  /etc/kh2\nstricthostkeychecking true\nhostname \x00poison\n")
+    let g_hdr: Vec<u32> = []
+    for _ in 0..16 { g_hdr.push(0) }
+    let g_port: Vec<f64> = [0.0]
+    let g_lists: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0]
+    assert ssh_parse_g(g.slice(0, g.len()), mut g_hdr.slice_mut(0, 16), mut g_port.slice_mut(0, 1), mut g_lists.slice_mut(0, 8)) == 0
+    assert g_hdr[1] == 2 && g_port[0] == 2222.0 && g_hdr[14] == 1 && g_hdr[15] == 2
+    assert (g_hdr[0] & G_PROXY_CMD) == 0 && (g_hdr[0] & G_KNOWN_HOSTS) != 0
+}
+
+test "connection recovery, readiness clock, and status flags fail closed" {
+    // Auth and host-key NEVER retry; unknown kind fails closed to stop(error).
+    assert ssh_is_retryable_kind(KIND_HOST_KEY) == 0
+    assert ssh_is_retryable_kind(KIND_AUTH) == 0
+    assert ssh_is_retryable_kind(2) == 1
+    assert ssh_is_retryable_kind(7) == 0
+    assert ssh_attempt_failure(0, 1, KIND_AUTH, 9) == 0
+    assert ssh_attempt_failure(0, 1, KIND_HOST_KEY, 9) == 1
+    assert ssh_attempt_failure(0, 1, 99, 9) == 1
+    assert ssh_attempt_failure(7, 1, 2, 9) == 3
+    assert ssh_attempt_failure(8, 1, 2, 9) == 2
+    // u32 saturation prevents wraparound back below ladder_len.
+    assert ssh_attempt_failure(SSH_ERR, 1, 2, 9) == 2
+    assert ssh_attempt_failure(0, 1, 2, 0) == 2
+
+    assert ssh_ladder_index(-5, 9) == 0
+    assert ssh_ladder_index(99, 9) == 8
+    assert ssh_ladder_index(0, 0) == SSH_ERR
+
+    // Drop generation fencing including NaN / Infinity fail-closed.
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    assert ssh_connection_drop(1.0, 2.0, 1) == 0
+    assert ssh_connection_drop(nan, nan, 1) == 0
+    assert ssh_connection_drop(inf, inf, 1) == 0
+    assert ssh_connection_drop(2.0, 2.0, 0) == 1
+    assert ssh_connection_drop(2.0, 2.0, 1) == 2
+
+    // Readiness poll priority + side-effect-free clock + sleep clamping + undersized output fail-closed.
+    let out_sleep: Vec<f64> = [0.0]
+    let empty_sleep: Vec<f64> = []
+    assert ssh_ready_poll(1.0, 1.0, 0, 0, 0, 1000.0, 0.0, 1, 100.0, 250.0, mut empty_sleep.slice_mut(0, 0)) == SSH_ERR
+    assert ssh_ready_poll(1.0, 2.0, 1, 1, 1, 1000.0, 0.0, 1, 500.0, 250.0, mut out_sleep.slice_mut(0, 1)) == 0
+    assert ssh_ready_poll(2.0, 2.0, 1, 1, 1, 0.0, 0.0, 1, 500.0, 250.0, mut out_sleep.slice_mut(0, 1)) == 1
+    assert ssh_ready_poll(2.0, 2.0, 0, 1, 1, 0.0, 0.0, 1, 500.0, 250.0, mut out_sleep.slice_mut(0, 1)) == 2
+    assert ssh_ready_poll(2.0, 2.0, 0, 0, 1, 0.0, 0.0, 1, 500.0, 250.0, mut out_sleep.slice_mut(0, 1)) == 3
+    assert ssh_ready_poll(2.0, 2.0, 0, 0, 0, 1000.0, 10000.0, 1, 11000.0, 250.0, mut out_sleep.slice_mut(0, 1)) == 4
+    // Non-finite clock fails closed to timeout (never hangs silently).
+    assert ssh_ready_poll(2.0, 2.0, 0, 0, 0, nan, 0.0, 1, 100.0, 250.0, mut out_sleep.slice_mut(0, 1)) == 4
+    // Paused clock preserves remaining budget across arbitrarily late now_ms.
+    assert ssh_ready_poll(2.0, 2.0, 0, 0, 0, 400.0, 10000.0, 0, 999999.0, 250.0, mut out_sleep.slice_mut(0, 1)) == 5
+    assert out_sleep[0] == 250.0
+    // Remaining < poll_ms clamps down to remaining (and >= 1.0).
+    assert ssh_ready_poll(2.0, 2.0, 0, 0, 0, 400.0, 10000.0, 1, 10350.0, 250.0, mut out_sleep.slice_mut(0, 1)) == 5
+    assert out_sleep[0] == 50.0
+
+    // Status flags fail closed on unknown status (>= 8).
+    assert ssh_status_flags(STATUS_AUTH_FAILED) == 1
+    assert ssh_status_flags(STATUS_DEPLOYING) == 6
+    assert ssh_status_flags(STATUS_CONNECTED) == 4
+    assert ssh_status_flags(99) == 0
+}

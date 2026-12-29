@@ -34,12 +34,26 @@ on:
       - "apps/host/src/plugins/memory-log/**"
       - "apps/host/test/memory-log-precheck-pure.test.ts"
       - "apps/host/src/ssh/config.ts"
+      - "apps/host/src/ssh/connection.ts"
+      - "apps/host/src/ssh/connection-policy.ts"
+      - "apps/host/src/ssh/hosts.ts"
       - "apps/host/test/ssh-config-lexer.test.ts"
+      - "apps/host/test/ssh-connection-policy.test.ts"
+      - "apps/host/test/ssh-hosts-unit.test.ts"
+      - "apps/host/src/tasks/board.ts"
       - "apps/host/src/tasks/cleanup.ts"
+      - "apps/host/src/tasks/graph.ts"
+      - "apps/host/src/tasks/layerfs-reclaim.ts"
       - "apps/host/src/tasks/runner.ts"
+      - "apps/host/src/tasks/status.ts"
       - "apps/host/test/task-lifecycle-pure.test.ts"
       - "apps/host/test/cleanup.test.ts"
+      - "apps/host/test/p6-module-boundaries.test.ts"
+      - "apps/host/test/p6-ssh-disconnect-replay.test.ts"
       - "apps/host/src/sessions/fold.ts"
+      - "apps/host/src/sessions/live.ts"
+      - "apps/host/src/sessions/rejoin.ts"
+      - "apps/host/test/session-resilience.test.ts"
       - "apps/host/src/usage/**"
       - "apps/host/test/fold-usage.test.ts"
       - "apps/host/test/native-*.test.ts"
@@ -99,8 +113,13 @@ jobs:
           apps/host/test/artifact-layout.test.ts
           apps/host/test/memory-log-precheck-pure.test.ts
           apps/host/test/ssh-config-lexer.test.ts
+          apps/host/test/ssh-connection-policy.test.ts
+          apps/host/test/ssh-hosts-unit.test.ts
           apps/host/test/task-lifecycle-pure.test.ts
           apps/host/test/cleanup.test.ts
+          apps/host/test/session-resilience.test.ts
+          apps/host/test/p6-module-boundaries.test.ts
+          apps/host/test/p6-ssh-disconnect-replay.test.ts
           apps/host/test/native-usage.test.ts
           apps/host/test/usage-counters.test.ts
           apps/host/test/fold-usage.test.ts

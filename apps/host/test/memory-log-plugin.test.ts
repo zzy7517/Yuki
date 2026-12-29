@@ -2339,6 +2339,79 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       );
       expect(emojiCli.clues).toHaveLength(1);
       expect(emojiCli.clues[0]?.snippet).toContain("MirageRouter_905");
+
+      // 5. End-to-end Global Leader URL rewrite + ZWJ emoji + candidate order, provenance & tight token budget.
+      store.journal.upsertSession({
+        id: "conv:pa-order-a",
+        scope: "project-a",
+        title: "Order A",
+        startedAt: baseTs + 20_000,
+      });
+      store.journal.upsertSession({
+        id: "conv:pa-order-b",
+        scope: "project-a",
+        title: "Order B",
+        startedAt: baseTs + 25_000,
+      });
+      store.journal.appendEvent({
+        sessionId: "conv:pa-order-a",
+        ts: baseTs + 21_000,
+        role: "assistant",
+        kind: "assistant_msg",
+        content: `${"前置排查说明 ".repeat(14)} fixed api.p5test.dev with QuantumGate_910 ${"补充日志详情 ".repeat(14)}`,
+      });
+      store.journal.appendEvent({
+        sessionId: "conv:pa-order-b",
+        ts: baseTs + 26_000,
+        role: "assistant",
+        kind: "assistant_msg",
+        content: `${"最新记录摘要 ".repeat(14)} verified api.p5test.dev with QuantumGate_910 and PhotonQueue_911 ${"后续观察说明 ".repeat(14)}`,
+      });
+      // Archived session with matching identifier must NEVER surface even for Global Leader.
+      store.journal.upsertSession({
+        id: "conv:pa-arch-910",
+        scope: "project-a",
+        title: "Archived 910",
+        archived: true,
+        startedAt: baseTs + 30_000,
+      });
+      store.journal.appendEvent({
+        sessionId: "conv:pa-arch-910",
+        ts: baseTs + 31_000,
+        role: "assistant",
+        kind: "assistant_msg",
+        content: "archived api.p5test.dev QuantumGate_910 PhotonQueue_911",
+      });
+
+      const leaderE2e = store.directory.precheck(
+        ["personal", "project-a"],
+        "👨‍👩‍👧‍👦 上次聊的 https://api.p5test.dev:8443/v2 和 QuantumGate_910 PhotonQueue_911",
+        { maxTokens: 160 },
+      );
+      expect(leaderE2e.recallCueDetected).toBe(true);
+      expect(leaderE2e.clues.map((c) => c.sessionId)).toEqual([
+        "conv:pa-order-b",
+        "conv:pa-order-a",
+      ]);
+      expect(leaderE2e.clues[0]?.focus).toBe("api.p5test.dev");
+      expect(leaderE2e.clues[0]?.snippet).toContain("api.p5test.dev");
+      expect(leaderE2e.clues[0]?.truncated).toBe(true);
+      expect(leaderE2e.clues[0]?.seq).toBe(1);
+      expect(leaderE2e.text).toContain("conv:pa-order-b");
+      expect(leaderE2e.text).not.toContain("conv:pa-arch-910");
+      expect(leaderE2e.estimatedTokens).toBeLessThanOrEqual(160);
+      expect(memoryEstimateTokens(leaderE2e.text)).toBe(
+        leaderE2e.estimatedTokens,
+      );
+
+      // Empty/impossible budget fails closed cleanly with zero clues.
+      expect(
+        store.directory.precheck(
+          ["personal", "project-a"],
+          "QuantumGate_910 https://api.p5test.dev",
+          { maxTokens: 10 },
+        ).clues,
+      ).toEqual([]);
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });

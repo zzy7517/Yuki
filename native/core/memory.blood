@@ -6,17 +6,50 @@ priv fn is_cjk(c: u16) -> bool {
     (c >= 0xAC00 && c <= 0xD7AF)
 }
 
-// Local token estimator matching JS `for (const ch of text)` code points:
-// valid UTF-16 surrogate pairs count as one non-CJK character.
-@export("yuki_mem_estimate_tokens")
-pub fn mem_estimate_tokens(text: [u16]) -> u32 {
-    if text.len() == 0 { return 0 }
+// Code points inside `is_cjk` ranges that satisfy ECMAScript `/[\p{L}\p{N}]/u`
+// (excludes the 21 unassigned/punctuation/combining code points in 0x3040..0x30FF and 0xD7A4..0xD7AF).
+priv fn is_cjk_letter(c: u16) -> bool {
+    if !is_cjk(c) { return false }
+    if c == 0x3040 || (c >= 0x3097 && c <= 0x309C) || c == 0x30A0 || c == 0x30FB || c >= 0xD7A4 {
+        return false
+    }
+    true
+}
+
+priv fn is_digit(c: u16) -> bool { c >= 48 && c <= 57 }
+priv fn is_upper(c: u16) -> bool { c >= 65 && c <= 90 }
+priv fn is_lower(c: u16) -> bool { c >= 97 && c <= 122 }
+priv fn is_alpha(c: u16) -> bool { is_upper(c) || is_lower(c) }
+priv fn is_alnum(c: u16) -> bool { is_alpha(c) || is_digit(c) }
+priv fn is_hex(c: u16) -> bool { is_digit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) }
+priv fn lower_ascii_only(c: u16) -> u16 { if is_upper(c) { c + 32 } else { c } }
+
+// ECMAScript `/iu` case folding and `\b` word character classification.
+priv fn lower_iu(c: u16) -> u16 {
+    if is_upper(c) {
+        c + 32
+    } else if c == 0x017F {
+        115
+    } else if c == 0x212A {
+        107
+    } else {
+        c
+    }
+}
+
+priv fn is_word_iu(c: u16) -> bool {
+    is_alnum(c) || c == 95 || c == 0x017F || c == 0x212A
+}
+
+// Return `(cjk << 32) | other` in a single u64 register (zero heap allocation).
+// Both counts are bounded by Wasm32 linear memory (<= 2^31 UTF-16 code units < 2^32).
+priv fn count_token_units(text: [u16], start: u64, end: u64) -> u64 {
     let cjk: u64 = 0
     let other: u64 = 0
-    let i: u64 = 0
-    while i < text.len() {
+    let i = start
+    while i < end {
         let c = text[i]
-        if c >= 0xD800 && c <= 0xDBFF && i + 1 < text.len() {
+        if c >= 0xD800 && c <= 0xDBFF && i + 1 < end {
             let next = text[i + 1]
             if next >= 0xDC00 && next <= 0xDFFF {
                 other += 1
@@ -27,9 +60,1491 @@ pub fn mem_estimate_tokens(text: [u16]) -> u32 {
         if is_cjk(c) { cjk += 1 } else { other += 1 }
         i += 1
     }
+    (cjk << 32) | other
+}
+
+priv fn tokens_from_counts(cjk: u64, other: u64) -> u32 {
+    if cjk == 0 && other == 0 { return 0 }
     let raw = cjk.to_f64() * 1.2 + other.to_f64() / 3.5
     let base = raw.to_u64()
     if raw > base.to_f64() { (base + 1).to_u32() } else { base.to_u32() }
+}
+
+// Local token estimator matching JS `for (const ch of text)` code points:
+// valid UTF-16 surrogate pairs count as one non-CJK character.
+@export("yuki_mem_estimate_tokens")
+pub fn mem_estimate_tokens(text: [u16]) -> u32 {
+    if text.len() == 0 { return 0 }
+    let packed = count_token_units(text, 0, text.len())
+    tokens_from_counts(packed >> 32, packed & 0xFFFF_FFFF)
+}
+
+// Sorted fixed-width binary search over big-endian UTF-16 byte tables (`stride = len * 2`).
+priv fn bsearch_u16_be(tbl: [u8], s: [u16], start: u64, len: u64) -> bool {
+    let stride = len * 2
+    let lo: u64 = 0
+    let hi = tbl.len() / stride
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let off = mid * stride
+        let cmp: i32 = 0
+        for k in 0..len {
+            let tv = (tbl[off + k * 2].to_u16() << 8) | tbl[off + k * 2 + 1].to_u16()
+            let sv = s[start + k]
+            if tv != sv {
+                cmp = if tv < sv { -1 } else { 1 }
+                break
+            }
+        }
+        if cmp == 0 { return true }
+        if cmp < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+// Sorted fixed-width binary search over lowercase ASCII byte tables (`stride = len`).
+priv fn bsearch_ascii_ci(tbl: [u8], s: [u16], start: u64, len: u64) -> bool {
+    let lo: u64 = 0
+    let hi = tbl.len() / len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let off = mid * len
+        let cmp: i32 = 0
+        for k in 0..len {
+            let tv = tbl[off + k].to_u16()
+            let sv = lower_ascii_only(s[start + k])
+            if tv != sv {
+                cmp = if tv < sv { -1 } else { 1 }
+                break
+            }
+        }
+        if cmp == 0 { return true }
+        if cmp < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+priv fn is_recall_zh_2(s: [u16], start: u64) -> bool {
+    // 上周 上次 之前 以前 修过 做过 先前 写过 历史 原话 去年 回忆 回想 定过 当初 当时 忘了
+    // 忘记 提过 改过 旧版 早先 早前 曾经 测过 碰过 聊过 记得 讲过 说过 跑过 踩过 那天 那次
+    bsearch_u16_be(
+        b"\x4e\x0a\x54\x68\x4e\x0a\x6b\x21\x4e\x4b\x52\x4d\x4e\xe5\x52\x4d\x4f\xee\x8f\xc7\x50\x5a\x8f\xc7\x51\x48\x52\x4d\x51\x99\x8f\xc7\x53\x86\x53\xf2\x53\x9f\x8b\xdd\x53\xbb\x5e\x74\x56\xde\x5f\xc6\x56\xde\x60\xf3\x5b\x9a\x8f\xc7\x5f\x53\x52\x1d\x5f\x53\x65\xf6\x5f\xd8\x4e\x86\x5f\xd8\x8b\xb0\x63\xd0\x8f\xc7\x65\x39\x8f\xc7\x65\xe7\x72\x48\x65\xe9\x51\x48\x65\xe9\x52\x4d\x66\xfe\x7e\xcf\x6d\x4b\x8f\xc7\x78\xb0\x8f\xc7\x80\x4a\x8f\xc7\x8b\xb0\x5f\x97\x8b\xb2\x8f\xc7\x8b\xf4\x8f\xc7\x8d\xd1\x8f\xc7\x8e\x29\x8f\xc7\x90\xa3\x59\x29\x90\xa3\x6b\x21",
+        s,
+        start,
+        2,
+    )
+}
+
+priv fn is_recall_zh_3(s: [u16], start: u64) -> bool {
+    // 上个月 前几天 前阵子 商量过 排查过 约定过 老版本 讨论过 遇到过
+    bsearch_u16_be(
+        b"\x4e\x0a\x4e\x2a\x67\x08\x52\x4d\x51\xe0\x59\x29\x52\x4d\x96\x35\x5b\x50\x55\x46\x91\xcf\x8f\xc7\x63\x92\x67\xe5\x8f\xc7\x7e\xa6\x5b\x9a\x8f\xc7\x80\x01\x72\x48\x67\x2c\x8b\xa8\x8b\xba\x8f\xc7\x90\x47\x52\x30\x8f\xc7",
+        s,
+        start,
+        3,
+    )
+}
+
+priv fn is_chinese_stopword(s: [u16], start: u64, end: u64) -> bool {
+    let len = end - start
+    if len == 2 {
+        if is_recall_zh_2(s, start) { return true }
+        // 一下..马上 (159 sorted 2-char Chinese stopwords)
+        return bsearch_u16_be(
+            b"\x4e\x00\x4e\x0b\x4e\x00\x4e\x2a\x4e\x00\x4e\x9b\x4e\x00\x68\x37\x4e\x00\x70\xb9\x4e\x00\x76\xf4\x4e\x00\x79\xcd\x4e\x00\x8d\x77\x4e\x0d\x4f\x1a\x4e\x0d\x66\x2f\x4e\x0d\x75\x28\x4e\x0d\x80\xfd\x4e\x0d\x89\x81\x4e\x0d\x8f\xc7\x4e\x1c\x89\x7f\x4e\x8b\x60\xc5\x4e\xc0\x4e\x48\x4e\xca\x59\x29\x4e\xd6\x4e\xec\x4e\xe3\x78\x01\x4e\xe5\x53\xca\x4e\xfb\x52\xa1\x4f\x18\x53\x16\x4f\x1a\x8b\xdd\x4f\x46\x66\x2f\x4f\x60\x4e\xec\x4f\x7f\x75\x28\x4f\xdd\x75\x59\x4f\xe1\x60\x6f\x4f\xee\x59\x0d\x4f\xee\x65\x39\x50\x4f\x59\x7d\x51\x73\x4e\x8e\x51\x85\x5b\xb9\x51\xe0\x4e\x2a\x52\x06\x67\x90\x52\x1a\x52\x1a\x52\x1a\x62\x4d\x52\x20\x96\x64\x52\x9f\x80\xfd\x53\x9f\x56\xe0\x53\xbb\x63\x89\x53\xe6\x59\x16\x53\xef\x4e\xe5\x53\xef\x80\xfd\x54\x08\x5e\x76\x54\x0c\x65\xf6\x54\x4a\x8b\xc9\x54\x7d\x4e\xe4\x54\xea\x4e\x2a\x54\xea\x4e\x9b\x54\xea\x51\x3f\x54\xea\x91\xcc\x56\xe0\x4e\x3a\x58\x9e\x52\xa0\x59\x04\x74\x06\x59\x1a\x5c\x11\x59\x27\x5b\xb6\x59\x7d\x76\x84\x59\x82\x4f\x55\x59\x82\x67\x9c\x5b\x83\x4e\xec\x5b\x8c\x62\x10\x5b\x9a\x4f\x4d\x5b\x9e\x73\xb0\x5b\xf9\x8b\xdd\x5d\xf2\x7e\xcf\x5e\x0c\x67\x1b\x5e\x2e\x5f\xd9\x5e\x2e\x62\x11\x5e\x76\x4e\x14\x5e\x94\x8b\xe5\x5f\x00\x59\xcb\x5f\x02\x5e\x38\x5f\xc5\x98\x7b\x60\x0e\x4e\x48\x60\x3b\x7e\xd3\x60\xc5\x51\xb5\x62\x11\x4e\xec\x62\x16\x80\x05\x62\x40\x4e\xe5\x62\x67\x88\x4c\x62\xa5\x95\x19\x63\x92\x67\xe5\x63\xa5\x77\x40\x63\xd0\x4e\xa4\x64\x1c\x7d\x22\x65\x2f\x63\x01\x65\x70\x63\x6e\x65\x87\x4e\xf6\x65\x87\x68\x63\x65\xb9\x5f\x0f\x65\xb9\x68\x48\x65\xb9\x6c\xd5\x65\xf6\x50\x19\x65\xf6\x95\xf4\x66\x0e\x59\x29\x66\x0e\x76\x7d\x66\x28\x59\x29\x66\xf4\x65\xb0\x67\xe5\x77\x0b\x67\xe5\x8b\xe2\x68\xc0\x67\xe5\x6b\x64\x59\x16\x6c\xa1\x67\x09\x6d\x4b\x8b\xd5\x6d\x88\x60\x6f\x6d\xfb\x52\xa0\x71\x36\x54\x0e\x72\xb6\x60\x01\x73\xb0\x57\x28\x74\x06\x89\xe3\x76\xee\x52\x4d\x77\x0b\x77\x0b\x77\xe5\x90\x53\x78\x6e\x8b\xa4\x7a\xcb\x52\x3b\x7c\xfb\x7e\xdf\x7e\xa6\x5b\x9a\x7e\xc6\x82\x82\x7e\xd3\x67\x5f\x7e\xd3\x67\x9c\x7e\xd3\x8b\xba\x7e\xe7\x7e\xed\x80\x0c\x4e\x14\x80\x4a\x80\x4a\x81\xea\x5d\xf1\x86\x7d\x71\x36\x89\xc4\x52\x19\x89\xc9\x5f\x97\x89\xe3\x91\xca\x8b\xa4\x4e\x3a\x8b\xa8\x8b\xba\x8b\xb0\x5f\x55\x8b\xf4\x66\x0e\x8b\xf4\x8b\xf4\x8b\xf7\x95\xee\x8c\x22\x8c\x22\x8f\xd0\x88\x4c\x8f\xd9\x4e\x2a\x8f\xd9\x4e\x9b\x8f\xd9\x8f\xb9\x8f\xd9\x91\xcc\x8f\xdb\x5e\xa6\x8f\xdb\x88\x4c\x90\x1a\x8f\xc7\x90\xa3\x4e\x2a\x90\xa3\x4e\x9b\x90\xa3\x8f\xb9\x90\xa3\x91\xcc\x90\xe8\x7f\x72\x91\x4d\x7f\x6e\x91\xcd\x67\x84\x94\x88\x5b\xf9\x95\x19\x8b\xef\x95\xee\x98\x98\x97\x00\x89\x81\x98\x79\x76\xee\x9a\x6c\x4e\x0a",
+            s,
+            start,
+            2,
+        )
+    }
+    if len == 3 {
+        if is_recall_zh_3(s, start) { return true }
+        // 为什么 会不会 可以吗 怎么样 找一下 是不是 有没有 查一下 没问题 看一下 能不能 行不行 要不要
+        return bsearch_u16_be(
+            b"\x4e\x3a\x4e\xc0\x4e\x48\x4f\x1a\x4e\x0d\x4f\x1a\x53\xef\x4e\xe5\x54\x17\x60\x0e\x4e\x48\x68\x37\x62\x7e\x4e\x00\x4e\x0b\x66\x2f\x4e\x0d\x66\x2f\x67\x09\x6c\xa1\x67\x09\x67\xe5\x4e\x00\x4e\x0b\x6c\xa1\x95\xee\x98\x98\x77\x0b\x4e\x00\x4e\x0b\x80\xfd\x4e\x0d\x80\xfd\x88\x4c\x4e\x0d\x88\x4c\x89\x81\x4e\x0d\x89\x81",
+            s,
+            start,
+            3,
+        )
+    }
+    false
+}
+
+priv fn is_english_stopword(s: [u16], start: u64, end: u64) -> bool {
+    let len = end - start
+    if len == 3 {
+        return bsearch_ascii_ci(
+            b"addallandanyareaskbutcandidfewfixforgetgothadhasherhimhishowitsletnotnowoffouroutputrunsayseesetshethetootryusewaswhowhyyou",
+            s,
+            start,
+            3,
+        )
+    }
+    if len == 4 {
+        return bsearch_ascii_ci(
+            b"alsobeenbothcantchatcodedatadoesdonedonteacheditevenfilefindfromgavegivegoodhavehelphereinfointoisntitemjustkeepkeptknewknowlastlinelistlookmademakemanymoremostmuchnameneednextnullokayonlyontoopenoursoverpartreadsaidsamesendshowsomestepstopsuchsuretaketasktelltesttextthanthatthemthentheythistimetoldtooktrueturntypeusedveryvoidwantwellwerewhatwhenwhomwillwithwontworkyeahyour",
+            s,
+            start,
+            4,
+        )
+    }
+    if len == 5 {
+        return bsearch_ascii_ci(
+            b"aboutagainagentarentarrayaskedasyncawaitbuildcheckclasscloseconstcoulddoingerrorfalsefilesfirstfoundhelloinputissueitemslinesmaybemodelneverotherstartstilltasksteststhanktheirtherethinkthirdtodayunderusingvaluewasntwherewhichwhosewouldwriteyours",
+            s,
+            start,
+            5,
+        )
+    }
+    if len == 6 {
+        return bsearch_ascii_ci(
+            b"agreedalwaysanswerbeforecannotcreatedeleteerrorsexportfollowimportissuesmemorynumberobjectothersoutputpleasereallyrecallremoveresultreturnsecondshouldstatusstringtalkedthankstheirsupdatewerent",
+            s,
+            start,
+            6,
+        )
+    }
+    if len == 7 {
+        return bsearch_ascii_ci(
+            b"alreadybooleandecidedearlierhistorymessageproblemprojectsessionthoughtworking",
+            s,
+            start,
+            7,
+        )
+    }
+    if len == 8 {
+        return bsearch_ascii_ci(
+            b"actuallycontinuefunctionmessagespreviousprojectsquestionrecentlyremembersessionstomorrow",
+            s,
+            start,
+            8,
+        )
+    }
+    if len == 9 {
+        return bsearch_ascii_ci(
+            b"currentlydecisionsdiscussedinterfacementionedundefinedyesterday",
+            s,
+            start,
+            9,
+        )
+    }
+    if len == 10 {
+        return bsearch_ascii_ci(b"previously", s, start, 10)
+    }
+    if len == 11 {
+        return bsearch_ascii_ci(b"conventionspreferences", s, start, 11)
+    }
+    false
+}
+
+priv fn cjk_split_match_len(s: [u16], pos: u64, run_end: u64) -> u64 {
+    let rem = run_end - pos
+    if rem >= 3 {
+        // 为什么 会不会 告诉我 商量过 怎么样 找一下 排查过 是不是 有没有 查一下 看一下 约定过 能不能 要不要 讨论过 说一下 遇到过 问一下
+        if bsearch_u16_be(
+            b"\x4e\x3a\x4e\xc0\x4e\x48\x4f\x1a\x4e\x0d\x4f\x1a\x54\x4a\x8b\xc9\x62\x11\x55\x46\x91\xcf\x8f\xc7\x60\x0e\x4e\x48\x68\x37\x62\x7e\x4e\x00\x4e\x0b\x63\x92\x67\xe5\x8f\xc7\x66\x2f\x4e\x0d\x66\x2f\x67\x09\x6c\xa1\x67\x09\x67\xe5\x4e\x00\x4e\x0b\x77\x0b\x4e\x00\x4e\x0b\x7e\xa6\x5b\x9a\x8f\xc7\x80\xfd\x4e\x0d\x80\xfd\x89\x81\x4e\x0d\x89\x81\x8b\xa8\x8b\xba\x8f\xc7\x8b\xf4\x4e\x00\x4e\x0b\x90\x47\x52\x30\x8f\xc7\x95\xee\x4e\x00\x4e\x0b",
+            s,
+            pos,
+            3,
+        ) {
+            return 3
+        }
+    }
+    if rem >= 2 {
+        // 93 sorted 2-char Chinese filler splitters
+        if bsearch_u16_be(
+            b"\x4e\x00\x4e\x0b\x4e\x0a\x6b\x21\x4e\x0d\x4f\x1a\x4e\x0d\x66\x2f\x4e\x0d\x80\xfd\x4e\x0d\x89\x81\x4e\x4b\x52\x4d\x4e\xc0\x4e\x48\x4e\xca\x59\x29\x4e\xd6\x4e\xec\x4e\xe5\x52\x4d\x4e\xe5\x53\xca\x4f\x46\x66\x2f\x4f\x60\x4e\xec\x4f\x7f\x75\x28\x4f\xee\x59\x0d\x4f\xee\x8f\xc7\x50\x5a\x8f\xc7\x51\x73\x4e\x8e\x51\x99\x8f\xc7\x52\x1a\x62\x4d\x53\x86\x53\xf2\x53\xef\x4e\xe5\x54\x4a\x8b\xc9\x54\x7d\x4e\xe4\x54\xea\x4e\x2a\x54\xea\x4e\x9b\x54\xea\x91\xcc\x56\xe0\x4e\x3a\x59\x82\x4f\x55\x59\x82\x67\x9c\x5d\xf2\x7e\xcf\x5e\x2e\x5f\xd9\x5e\x2e\x62\x11\x5e\x94\x8b\xe5\x5f\x00\x59\xcb\x5f\x53\x65\xf6\x5f\xd8\x4e\x86\x5f\xd8\x8b\xb0\x60\x0e\x4e\x48\x62\x11\x4e\xec\x62\x16\x80\x05\x62\x40\x4e\xe5\x62\x7e\x4e\x0b\x62\xa5\x95\x19\x63\x92\x67\xe5\x63\xd0\x8f\xc7\x65\x39\x8f\xc7\x65\x87\x68\x63\x65\xb9\x5f\x0f\x65\xb9\x68\x48\x65\xb9\x6c\xd5\x66\x0e\x59\x29\x66\x28\x59\x29\x66\xfe\x7e\xcf\x67\xe5\x4e\x0b\x67\xe5\x77\x0b\x68\xc0\x67\xe5\x6c\xa1\x67\x09\x6d\x4b\x8b\xd5\x71\x36\x54\x0e\x72\xb6\x60\x01\x73\xb0\x57\x28\x76\xee\x52\x4d\x77\x0b\x4e\x0b\x77\x0b\x77\x0b\x78\x6e\x8b\xa4\x7e\xc6\x82\x82\x7e\xd3\x8b\xba\x7e\xe7\x7e\xed\x80\x4a\x8f\xc7\x8b\xa8\x8b\xba\x8b\xb0\x5f\x55\x8b\xb0\x5f\x97\x8b\xb2\x8f\xc7\x8b\xf4\x4e\x0b\x8b\xf4\x8f\xc7\x8b\xf7\x95\xee\x8f\xd9\x4e\x2a\x8f\xd9\x4e\x9b\x8f\xdb\x5e\xa6\x8f\xdb\x88\x4c\x90\x1a\x8f\xc7\x90\xa3\x4e\x2a\x90\xa3\x4e\x9b\x90\xa3\x6b\x21\x90\xe8\x7f\x72\x91\x4d\x7f\x6e\x94\x88\x5b\xf9\x95\x19\x8b\xef\x95\xee\x4e\x0b\x95\xee\x98\x98\x97\x00\x89\x81",
+            s,
+            pos,
+            2,
+        ) {
+            return 2
+        }
+    }
+    // 28 sorted 1-char Chinese structural particles
+    if bsearch_u16_be(
+        b"\x4e\x0e\x4e\x5f\x4e\x86\x4f\x46\x54\x17\x54\x27\x54\x40\x54\x62\x54\x8c\x54\xe6\x55\x4a\x56\x1b\x59\x2a\x5c\x31\x5f\x88\x62\x16\x62\x8a\x66\xf4\x67\x00\x76\x84\x7e\xd9\x80\x0c\x88\xab\x8b\xa9\x8b\xf7\x8d\xdf\x8f\xd8\x90\xfd",
+        s,
+        pos,
+        1,
+    ) {
+        return 1
+    }
+    0
+}
+
+priv fn match_word_iu(s: [u16], pos: u64, word: [u8]) -> bool {
+    if pos + word.len() > s.len() { return false }
+    for k in 0..word.len() {
+        if lower_iu(s[pos + k]) != word[k].to_u16() { return false }
+    }
+    true
+}
+
+priv fn match_word_end_iu(s: [u16], pos: u64, word: [u8]) -> bool {
+    if !match_word_iu(s, pos, word) { return false }
+    let end = pos + word.len()
+    end == s.len() || !is_word_iu(s[end])
+}
+
+priv fn skip_ws_plus(s: [u16], pos: u64) -> u64 {
+    if pos >= s.len() || !whitespace(s[pos]) { return s.len() + 1 }
+    let i = pos + 1
+    while i < s.len() && whitespace(s[i]) { i += 1 }
+    i
+}
+
+// Detect explicit ZH (43 phrases) or EN (`/iu` with exact `\b`) historical recall cues.
+@export("yuki_mem_has_recall_cue")
+pub fn mem_has_recall_cue(text: [u16]) -> u32 {
+    let n = text.len()
+    if n == 0 { return 0 }
+    for i in 0..n {
+        let c = text[i]
+        if is_cjk(c) {
+            if i + 3 <= n && is_recall_zh_3(text, i) { return 1 }
+            if i + 2 <= n && is_recall_zh_2(text, i) { return 1 }
+            continue
+        }
+        if !is_word_iu(c) { continue }
+        if i > 0 && is_word_iu(text[i - 1]) { continue }
+        let lc = lower_iu(c)
+        if lc == 97 { // 'a'
+            if match_word_end_iu(text, i, b"ago") { return 1 }
+        } else if lc == 98 { // 'b'
+            if match_word_end_iu(text, i, b"before") { return 1 }
+            if match_word_iu(text, i, b"back") {
+                let p = skip_ws_plus(text, i + 4)
+                if p <= n && match_word_end_iu(text, p, b"when") { return 1 }
+            }
+        } else if lc == 101 { // 'e'
+            if match_word_end_iu(text, i, b"earlier") { return 1 }
+        } else if lc == 104 { // 'h'
+            if match_word_end_iu(text, i, b"history") { return 1 }
+            if match_word_iu(text, i, b"how") {
+                let p = skip_ws_plus(text, i + 3)
+                if p <= n && match_word_iu(text, p, b"did") {
+                    let q = skip_ws_plus(text, p + 3)
+                    if q <= n && match_word_end_iu(text, q, b"we") { return 1 }
+                }
+            }
+        } else if lc == 108 { // 'l'
+            if match_word_iu(text, i, b"last") {
+                let p = skip_ws_plus(text, i + 4)
+                if p <= n && match_word_end_iu(text, p, b"time") { return 1 }
+            }
+        } else if lc == 109 { // 'm'
+            if match_word_end_iu(text, i, b"mentioned") { return 1 }
+        } else if lc == 112 { // 'p'
+            if match_word_end_iu(text, i, b"previous") || match_word_end_iu(text, i, b"previously") {
+                return 1
+            }
+        } else if lc == 114 { // 'r'
+            if match_word_end_iu(text, i, b"remember") || match_word_end_iu(text, i, b"recall") {
+                return 1
+            }
+        } else if lc == 117 { // 'u'
+            if match_word_iu(text, i, b"used") {
+                let p = skip_ws_plus(text, i + 4)
+                if p <= n && match_word_end_iu(text, p, b"to") { return 1 }
+            }
+        } else if lc == 119 { // 'w'
+            if match_word_iu(text, i, b"we") {
+                let p = skip_ws_plus(text, i + 2)
+                if p <= n && (
+                    match_word_end_iu(text, p, b"discussed") ||
+                    match_word_end_iu(text, p, b"talked") ||
+                    match_word_end_iu(text, p, b"agreed") ||
+                    match_word_end_iu(text, p, b"decided")
+                ) {
+                    return 1
+                }
+            }
+            if match_word_iu(text, i, b"what") {
+                let p = skip_ws_plus(text, i + 4)
+                if p <= n && match_word_iu(text, p, b"did") {
+                    let q = skip_ws_plus(text, p + 3)
+                    if q <= n && match_word_end_iu(text, q, b"we") { return 1 }
+                }
+            }
+        }
+    }
+    0
+}
+
+// Match `/^(?:#\d+|task-\d+|[a-z0-9_./-]+\.[a-z][a-z0-9]*)$/u` on lowercased UTF-16 text.
+priv fn is_mandatory_id_slice(s: [u16], start: u64, end: u64) -> bool {
+    let len = end - start
+    if len < 2 { return false }
+    if s[start] == 35 { // '#'
+        for i in (start + 1)..end {
+            if !is_digit(s[i]) { return false }
+        }
+        return true
+    }
+    if len >= 6 &&
+        s[start] == 116 && s[start + 1] == 97 && s[start + 2] == 115 &&
+        s[start + 3] == 107 && s[start + 4] == 45 {
+        let all_digits = for i in (start + 5)..end {
+            if !is_digit(s[i]) { break false }
+        } else { true }
+        if all_digits { return true }
+    }
+    // `[a-z0-9_./-]+\.[a-z][a-z0-9]*` — find last '.'
+    let last_dot = end
+    let k = end
+    while k > start {
+        k -= 1
+        if s[k] == 46 {
+            last_dot = k
+            break
+        }
+    }
+    if last_dot == end || last_dot == start || last_dot + 1 >= end { return false }
+    for i in start..last_dot {
+        let c = s[i]
+        if !(is_lower(c) || is_digit(c) || c == 95 || c == 46 || c == 47 || c == 45) {
+            return false
+        }
+    }
+    if !is_lower(s[last_dot + 1]) { return false }
+    for i in (last_dot + 2)..end {
+        let c = s[i]
+        if !(is_lower(c) || is_digit(c)) { return false }
+    }
+    true
+}
+
+// Batch-check which packed lowercased terms `text[offsets[i]..offsets[i+1]]` are mandatory
+// identifiers (`/^(?:#\d+|task-\d+|[a-z0-9_./-]+\.[a-z][a-z0-9]*)$/u`).
+// Writes 1 (mandatory) or 0 into `out[i]`. Returns count of mandatory ids, or 4294967295 on error.
+@export("yuki_mem_filter_mandatory_ids")
+pub fn mem_filter_mandatory_ids(
+    text: [u16],
+    offsets: [u32],
+    mut out: [u32],
+) -> u32 {
+    if offsets.len() == 0 { return 4294967295 }
+    let prev: u64 = 0
+    for i in 0..offsets.len() {
+        let cur = offsets[i].to_u64()
+        if cur < prev || cur > text.len() { return 4294967295 }
+        prev = cur
+    }
+    let count = offsets.len() - 1
+    if out.len() < count { return 4294967295 }
+    let matched: u32 = 0
+    for i in 0..count {
+        let s = offsets[i].to_u64()
+        let e = offsets[i + 1].to_u64()
+        if is_mandatory_id_slice(text, s, e) {
+            out[i] = 1
+            matched += 1
+        } else {
+            out[i] = 0
+        }
+    }
+    matched
+}
+
+priv fn is_id_left_char(c: u16) -> bool {
+    is_lower(c) || is_digit(c) || c == 95 || c == 46 || c == 45
+}
+
+priv fn is_id_right_char(c: u16) -> bool {
+    is_lower(c) || is_digit(c) || c == 95 || c == 45
+}
+
+priv fn is_id_dot_next(c: u16) -> bool {
+    is_lower(c) || is_digit(c) || c == 45
+}
+
+priv fn slice_u16_eq(a: [u16], a0: u64, b: [u16], b0: u64, len: u64) -> bool {
+    for k in 0..len {
+        if a[a0 + k] != b[b0 + k] { return false }
+    }
+    true
+}
+
+priv fn slice_u16_eq_fold(
+    a: [u16],
+    a0: u64,
+    b: [u16],
+    b0: u64,
+    len: u64,
+    fold_ascii: bool,
+) -> bool {
+    if fold_ascii {
+        for k in 0..len {
+            if lower_ascii_only(a[a0 + k]) != b[b0 + k] { return false }
+        }
+        return true
+    }
+    for k in 0..len {
+        if a[a0 + k] != b[b0 + k] { return false }
+    }
+    true
+}
+
+// Boundary-safe occurrence of `needle[n0..n1]` inside `content[c0..c1]`.
+// When `fold_ascii` is true, folds ASCII A-Z -> a-z on `content` on the fly.
+// Returns UTF-16 offset relative to `c0`, or 4294967295 if not found.
+priv fn identifier_index_slice(
+    content: [u16],
+    c0: u64,
+    c1: u64,
+    needle: [u16],
+    n0: u64,
+    n1: u64,
+    fold_ascii: bool,
+) -> u64 {
+    let clen = c1 - c0
+    let nlen = n1 - n0
+    if nlen > clen { return 4294967295 }
+    let max_pos = clen - nlen
+    let has_first = nlen > 0
+    let first: u16 = if has_first { needle[n0] } else { 0 }
+    let pos: u64 = 0
+    while pos <= max_pos {
+        let first_ok = if !has_first {
+            true
+        } else {
+            let ch = content[c0 + pos]
+            (if fold_ascii { lower_ascii_only(ch) } else { ch }) == first
+        }
+        if first_ok && slice_u16_eq_fold(content, c0 + pos, needle, n0, nlen, fold_ascii) {
+            let left_ok = if (nlen > 0 && needle[n0] == 35) || pos == 0 {
+                true
+            } else {
+                let lc = content[c0 + pos - 1]
+                !is_id_left_char(if fold_ascii { lower_ascii_only(lc) } else { lc })
+            }
+            let after = pos + nlen
+            let right_ok = if after >= clen {
+                true
+            } else {
+                let raw0 = content[c0 + after]
+                let r0 = if fold_ascii { lower_ascii_only(raw0) } else { raw0 }
+                if is_id_right_char(r0) {
+                    false
+                } else if r0 == 46 && after + 1 < clen {
+                    let raw1 = content[c0 + after + 1]
+                    let r1 = if fold_ascii { lower_ascii_only(raw1) } else { raw1 }
+                    !is_id_dot_next(r1)
+                } else {
+                    true
+                }
+            }
+            if left_ok && right_ok { return pos }
+        }
+        pos += 1
+    }
+    4294967295
+}
+
+priv fn find_substr_slice(
+    content: [u16],
+    c0: u64,
+    c1: u64,
+    needle: [u16],
+    n0: u64,
+    n1: u64,
+    fold_ascii: bool,
+) -> u64 {
+    let clen = c1 - c0
+    let nlen = n1 - n0
+    if nlen > clen { return 4294967295 }
+    if nlen == 0 { return 0 }
+    let first = needle[n0]
+    let max_pos = clen - nlen
+    let pos: u64 = 0
+    while pos <= max_pos {
+        let ch = content[c0 + pos]
+        let fch = if fold_ascii { lower_ascii_only(ch) } else { ch }
+        if fch == first && slice_u16_eq_fold(content, c0 + pos, needle, n0, nlen, fold_ascii) {
+            return pos
+        }
+        pos += 1
+    }
+    4294967295
+}
+
+// Search `content` for the first boundary-safe match among packed identifiers
+// `id_text[id_offsets[i]..id_offsets[i+1]]`. When `fold_ascii == 1`, folds ASCII A-Z -> a-z
+// on `content` on the fly (fast path when `content` has no exotic non-ASCII case-folding chars).
+// Writes `[id_idx, match_pos]` into `out`.
+// Returns 1 if matched, 0 if none matched, or 4294967295 on malformed input.
+@export("yuki_mem_find_identifier")
+pub fn mem_find_identifier(
+    content: [u16],
+    id_text: [u16],
+    id_offsets: [u32],
+    fold_ascii: u32,
+    mut out: [u32],
+) -> u32 {
+    if fold_ascii > 1 || id_offsets.len() == 0 || out.len() < 2 { return 4294967295 }
+    let prev: u64 = 0
+    for i in 0..id_offsets.len() {
+        let cur = id_offsets[i].to_u64()
+        if cur < prev || cur > id_text.len() { return 4294967295 }
+        prev = cur
+    }
+    if id_offsets.len() == 1 { return 0 }
+    let fold = fold_ascii != 0
+    let count = id_offsets.len() - 1
+    for i in 0..count {
+        let s = id_offsets[i].to_u64()
+        let e = id_offsets[i + 1].to_u64()
+        let pos = identifier_index_slice(content, 0, content.len(), id_text, s, e, fold)
+        if pos != 4294967295 {
+            out[0] = i.to_u32()
+            out[1] = pos.to_u32()
+            return 1
+        }
+    }
+    0
+}
+
+// Normalize comparison between two spans in `text` (using `lower` when provided, with exact
+// U+0130 -> ['i', 0x0307] expansion matching ECMAScript `String.prototype.toLowerCase()`).
+priv fn norm_span_eq(
+    text: [u16],
+    lower: [u16],
+    s1: u64,
+    e1: u64,
+    s2: u64,
+    e2: u64,
+) -> bool {
+    if lower.len() == 0 {
+        if e1 - s1 != e2 - s2 { return false }
+        let len = e1 - s1
+        for k in 0..len {
+            if lower_ascii_only(text[s1 + k]) != lower_ascii_only(text[s2 + k]) {
+                return false
+            }
+        }
+        return true
+    }
+    let i1 = s1
+    let p1: u32 = 0 // 1 means pending 0x0307 after 0x0130
+    let i2 = s2
+    let p2: u32 = 0
+    while true {
+        let done1 = i1 >= e1 && p1 == 0
+        let done2 = i2 >= e2 && p2 == 0
+        if done1 && done2 { return true }
+        if done1 != done2 { return false }
+
+        let c1: u16 = if p1 != 0 {
+            p1 = 0
+            0x0307
+        } else {
+            let v = lower[i1]
+            i1 += 1
+            if v == 0x0130 {
+                p1 = 1
+                105
+            } else {
+                v
+            }
+        }
+        let c2: u16 = if p2 != 0 {
+            p2 = 0
+            0x0307
+        } else {
+            let v = lower[i2]
+            i2 += 1
+            if v == 0x0130 {
+                p2 = 1
+                105
+            } else {
+                v
+            }
+        }
+        if c1 != c2 { return false }
+    }
+    false
+}
+
+priv fn has_ln_span(text: [u16], ln_bits: [u32], start: u64, end: u64) -> bool {
+    if ln_bits.len() == 0 {
+        for i in start..end {
+            let c = text[i]
+            if is_alnum(c) || is_cjk_letter(c) { return true }
+        }
+        return false
+    }
+    let one: u32 = 1
+    for i in start..end {
+        let word = ln_bits[i >> 5]
+        let bit = one << ((i & 31).to_u32())
+        if (word & bit) != 0 { return true }
+    }
+    false
+}
+
+priv fn lookup_mode_slice(text: [u16], start: u64, end: u64) -> u32 {
+    for i in start..end {
+        if is_cjk(text[i]) {
+            return if end - start >= 3 { 1 } else { 2 }
+        }
+    }
+    if end - start >= 3 && text[start] == 35 { return 1 }
+    0
+}
+
+priv fn is_ascii_hash_char(c: u16) -> bool { is_alnum(c) || c == 95 || c == 45 }
+priv fn is_ascii_tok_char(c: u16) -> bool {
+    is_alnum(c) || c == 95 || c == 46 || c == 47 || c == 58 || c == 45
+}
+priv fn is_trailing_punct(c: u16) -> bool { c == 46 || c == 58 || c == 47 || c == 45 }
+priv fn is_struct_punct(c: u16) -> bool { c == 95 || c == 47 || c == 58 || c == 46 || c == 45 }
+priv fn is_sentence_end(c: u16) -> bool {
+    c == 46 || c == 33 || c == 63 || c == 0x3002 || c == 0xFF01 || c == 0xFF1F || c == 10
+}
+
+priv fn classify_ascii_entity(
+    text: [u16],
+    start: u64,
+    end: u64,
+    query_has_cjk: bool,
+) -> bool {
+    let len = end - start
+    if len < 2 { return false }
+
+    // 1. `#` + 2+ `[0-9a-zA-Z_-]`
+    if text[start] == 35 && len >= 3 {
+        let ok = for i in (start + 1)..end {
+            if !is_ascii_hash_char(text[i]) { break false }
+        } else { true }
+        if ok { return true }
+    }
+
+    let has_struct = false
+    let has_alpha = false
+    let has_digit = false
+    let has_camel = false
+    let all_caps = is_upper(text[start])
+    let all_hex = true
+    let cap_lower_tail = is_upper(text[start]) && len >= 4
+
+    for i in start..end {
+        let c = text[i]
+        if is_struct_punct(c) { has_struct = true }
+        if is_alpha(c) { has_alpha = true }
+        if is_digit(c) { has_digit = true }
+        if i > start && is_lower(text[i - 1]) && is_upper(c) { has_camel = true }
+        if i > start && !(is_upper(c) || is_digit(c)) { all_caps = false }
+        if !is_hex(c) { all_hex = false }
+        if i > start && !is_lower(c) { cap_lower_tail = false }
+    }
+
+    // 2. Structured delimiter with alnum, len >= 3
+    if has_struct && (has_alpha || has_digit) && len >= 3 { return true }
+    // 3. CamelCase / PascalCase / internal uppercase
+    if has_camel { return true }
+    // 4. ALL_CAPS acronym/constant (len >= 3)
+    if all_caps && len >= 3 { return true }
+    // 5. Mixed alpha+digit (len >= 3) or hex SHA (len 7..40)
+    if (has_alpha && has_digit && len >= 3) || (all_hex && len >= 7 && len <= 40) {
+        return true
+    }
+    // 6. Capitalized proper noun (len >= 4) mid-sentence or embedded in CJK query
+    if cap_lower_tail {
+        let p = start
+        while p > 0 && whitespace(text[p - 1]) { p -= 1 }
+        if p > 0 && !is_sentence_end(text[p - 1]) { return true }
+        if query_has_cjk { return true }
+    }
+    false
+}
+
+priv fn inside_quoted(ranges: [u32], start: u64, end: u64) -> bool {
+    let i: u64 = 0
+    while i + 1 < ranges.len() {
+        let qs = ranges[i].to_u64()
+        let qe = ranges[i + 1].to_u64()
+        if start >= qs && end <= qe { return true }
+        i += 2
+    }
+    false
+}
+
+priv fn quote_closer_and_max(c: u16) -> u64 {
+    // Pack `(max_cp << 16) | closer` or 0 if not an opener.
+    if c == 96 { return (48 << 16) | 96 }
+    if c == 0x300C { return (32 << 16) | 0x300D }
+    if c == 0x300A { return (32 << 16) | 0x300B }
+    if c == 0x300E { return (32 << 16) | 0x300F }
+    if c == 34 { return (48 << 16) | 34 }
+    0
+}
+
+priv fn is_dup_term(
+    text: [u16],
+    lower: [u16],
+    out_terms: [u32],
+    count: u64,
+    s: u64,
+    e: u64,
+) -> bool {
+    for k in 0..count {
+        let base = k * 7
+        let ps = out_terms[base].to_u64()
+        let pe = out_terms[base + 1].to_u64()
+        if norm_span_eq(text, lower, ps, pe, s, e) { return true }
+    }
+    false
+}
+
+priv fn push_cjk_sub(
+    text: [u16],
+    sub_s: u64,
+    sub_e: u64,
+    sub_base: u64,
+    existing: u64,
+    mut out_subs: [u32],
+) -> u64 {
+    let slen = sub_e - sub_s
+    if slen < 3 || is_chinese_stopword(text, sub_s, sub_e) { return existing }
+    for k in 0..existing {
+        let off = (sub_base + k) * 2
+        let ps = out_subs[off].to_u64()
+        let pe = out_subs[off + 1].to_u64()
+        if pe - ps == slen && slice_u16_eq(text, ps, text, sub_s, slen) {
+            return existing
+        }
+    }
+    let idx = (sub_base + existing) * 2
+    out_subs[idx] = sub_s.to_u32()
+    out_subs[idx + 1] = sub_e.to_u32()
+    existing + 1
+}
+
+// Extract up to 16 candidate terms + CJK sub-terms from a prepared UTF-16 query.
+//   out_terms: 7 u32 / term (len >= 112):
+//     [slice_start, slice_end, span_start, span_end, term_flags, sub_offset, sub_count]
+//     term_flags: bit 0 = is_entity, bits 1..2 = mode (0=u61, 1=tri, 2=like)
+//   out_subs:  2 u32 / sub  (len >= 256): [start, end]
+// Returns term count (0..16), or 4294967295 on malformed input.
+@export("yuki_mem_extract_terms")
+pub fn mem_extract_terms(
+    text: [u16],
+    lower: [u16],
+    ln_bits: [u32],
+    flags: u32,
+    mut out_terms: [u32],
+    mut out_subs: [u32],
+) -> u32 {
+    if flags > 1 { return 4294967295 }
+    if lower.len() != 0 && lower.len() != text.len() { return 4294967295 }
+    if ln_bits.len() != 0 && ln_bits.len() * 32 < text.len() { return 4294967295 }
+    if out_terms.len() < 112 || out_subs.len() < 256 { return 4294967295 }
+
+    let n = text.len()
+    if n == 0 { return 0 }
+    let global_leader = (flags & 1) != 0
+
+    let query_has_cjk = for i in 0..n {
+        if is_cjk(text[i]) { break true }
+    } else { false }
+
+    let term_count: u64 = 0
+    let total_subs: u64 = 0
+    let quoted_ranges: Vec<u32> = []
+
+    // Pass 1: Quoted or backticked spans -> strong entities.
+    let qi: u64 = 0
+    while qi < n {
+        let qinfo = quote_closer_and_max(text[qi])
+        if qinfo == 0 {
+            qi += 1
+            continue
+        }
+        let closer = (qinfo & 0xFFFF).to_u16()
+        let max_cp = qinfo >> 16
+        let j = qi + 1
+        let cp: u64 = 0
+        let matched = false
+        while j < n {
+            let c = text[j]
+            if c == closer {
+                if cp >= 2 && cp <= max_cp { matched = true }
+                break
+            }
+            if c == 10 || c == 13 || cp >= max_cp { break }
+            if c >= 0xD800 && c <= 0xDBFF && j + 1 < n {
+                let lo = text[j + 1]
+                if lo >= 0xDC00 && lo <= 0xDFFF {
+                    j += 2
+                    cp += 1
+                    continue
+                }
+            }
+            j += 1
+            cp += 1
+        }
+        if !matched {
+            qi += 1
+            continue
+        }
+        let match_start = qi
+        let match_end = j + 1
+        qi = match_end
+
+        let rs = match_start + 1
+        let re = j
+        while rs < re && whitespace(text[rs]) { rs += 1 }
+        while re > rs && whitespace(text[re - 1]) { re -= 1 }
+        if rs >= re { continue }
+        if is_english_stopword(text, rs, re) || is_chinese_stopword(text, rs, re) {
+            continue
+        }
+        quoted_ranges.push(match_start.to_u32())
+        quoted_ranges.push(match_end.to_u32())
+        if term_count >= 16 { continue }
+        if !has_ln_span(text, ln_bits, rs, re) { continue }
+        if is_dup_term(text, lower, out_terms, term_count, rs, re) {
+            continue
+        }
+        let span_s = match_start + 1
+        let span_e = span_s + (re - rs)
+        let mode = lookup_mode_slice(text, rs, re)
+        let base = term_count * 7
+        out_terms[base] = rs.to_u32()
+        out_terms[base + 1] = re.to_u32()
+        out_terms[base + 2] = span_s.to_u32()
+        out_terms[base + 3] = span_e.to_u32()
+        out_terms[base + 4] = 1 | (mode << 1)
+        out_terms[base + 5] = 0
+        out_terms[base + 6] = 0
+        term_count += 1
+    }
+
+    // Pass 2: ASCII / code / identifier / issue-number tokens.
+    let ai: u64 = 0
+    while ai < n {
+        let c = text[ai]
+        let m_start = ai
+        let m_end = ai
+        if c == 35 { // '#'
+            let k = ai + 1
+            while k < n && k - ai <= 32 && is_ascii_hash_char(text[k]) { k += 1 }
+            if k - ai >= 3 {
+                m_end = k
+            } else if ai + 1 < n && is_digit(text[ai + 1]) {
+                m_end = ai + 2
+            } else {
+                ai += 1
+                continue
+            }
+        } else if is_alnum(c) {
+            let k = ai + 1
+            while k < n && k - ai < 64 && is_ascii_tok_char(text[k]) { k += 1 }
+            if k - ai >= 2 {
+                m_end = k
+            } else {
+                ai += 1
+                continue
+            }
+        } else {
+            ai += 1
+            continue
+        }
+        ai = m_end
+
+        // Strip trailing `.` `:` `/` `-`.
+        let re = m_end
+        while re > m_start && is_trailing_punct(text[re - 1]) { re -= 1 }
+        let rlen = re - m_start
+        if rlen < 2 { continue }
+        if inside_quoted(quoted_ranges.slice(0, quoted_ranges.len()), m_start, re) {
+            continue
+        }
+        // Ignore pure digits.
+        let pure_digits = for k in m_start..re {
+            if !is_digit(text[k]) { break false }
+        } else { true }
+        if pure_digits { continue }
+        if is_english_stopword(text, m_start, re) { continue }
+        let is_ent = (global_leader && rlen == 2 && text[m_start] == 35 && is_digit(text[m_start + 1])) ||
+            classify_ascii_entity(text, m_start, re, query_has_cjk)
+        if rlen < 3 && !is_ent { continue }
+        if term_count >= 16 { continue }
+        // Require at least one ASCII alnum (equivalent to /[\p{L}\p{N}]/u on ASCII tokens).
+        let has_an = for k in m_start..re {
+            if is_alnum(text[k]) { break true }
+        } else { false }
+        if !has_an { continue }
+        if is_dup_term(text, lower, out_terms, term_count, m_start, re) {
+            continue
+        }
+        let mode: u32 = if rlen >= 3 && text[m_start] == 35 { 1 } else { 0 }
+        let base = term_count * 7
+        out_terms[base] = m_start.to_u32()
+        out_terms[base + 1] = re.to_u32()
+        out_terms[base + 2] = m_start.to_u32()
+        out_terms[base + 3] = re.to_u32()
+        out_terms[base + 4] = (if is_ent { 1 } else { 0 }) | (mode << 1)
+        out_terms[base + 5] = 0
+        out_terms[base + 6] = 0
+        term_count += 1
+    }
+
+    // Pass 3: CJK runs segmented on structural particles & filler words.
+    let short_cjk_count: u32 = 0
+    let ci: u64 = 0
+    while ci < n && term_count < 16 {
+        if !is_cjk(text[ci]) {
+            ci += 1
+            continue
+        }
+        let run_s = ci
+        while ci < n && is_cjk(text[ci]) { ci += 1 }
+        let run_e = ci
+        if run_e - run_s < 2 { continue }
+        if inside_quoted(quoted_ranges.slice(0, quoted_ranges.len()), run_s, run_e) {
+            continue
+        }
+
+        let seg_spans: Vec<u32> = []
+        let cursor = run_s
+        let pos = run_s
+        while pos < run_e {
+            let mlen = cjk_split_match_len(text, pos, run_e)
+            if mlen > 0 {
+                if pos > cursor {
+                    seg_spans.push(cursor.to_u32())
+                    seg_spans.push(pos.to_u32())
+                }
+                pos += mlen
+                cursor = pos
+            } else {
+                pos += 1
+            }
+        }
+        if cursor < run_e {
+            seg_spans.push(cursor.to_u32())
+            seg_spans.push(run_e.to_u32())
+        }
+
+        let seg_count = seg_spans.len() / 2
+        for si in 0..seg_count {
+            if term_count >= 16 { break }
+            let ss = seg_spans[si * 2].to_u64()
+            let se = seg_spans[si * 2 + 1].to_u64()
+            let slen = se - ss
+            if slen < 2 || is_chinese_stopword(text, ss, se) { continue }
+            if slen == 2 {
+                if short_cjk_count >= 2 { continue }
+                short_cjk_count += 1
+                let has_cl = is_cjk_letter(text[ss]) || is_cjk_letter(text[ss + 1])
+                if !has_cl { continue }
+                if is_dup_term(text, lower, out_terms, term_count, ss, se) {
+                    continue
+                }
+                let base = term_count * 7
+                out_terms[base] = ss.to_u32()
+                out_terms[base + 1] = se.to_u32()
+                out_terms[base + 2] = ss.to_u32()
+                out_terms[base + 3] = se.to_u32()
+                out_terms[base + 4] = 2 << 1 // mode = like (2), is_entity = 0
+                out_terms[base + 5] = 0
+                out_terms[base + 6] = 0
+                term_count += 1
+                continue
+            }
+
+            let capped_len = if slen > 12 { 12 } else { slen }
+            let ce = ss + capped_len
+            let has_cl = for k in ss..ce {
+                if is_cjk_letter(text[k]) { break true }
+            } else { false }
+            if !has_cl { continue }
+            if is_dup_term(text, lower, out_terms, term_count, ss, ce) {
+                continue
+            }
+
+            let sub_off = total_subs
+            let added_subs: u64 = 0
+            if capped_len > 4 {
+                let k: u64 = 0
+                while k <= capped_len - 4 && added_subs < 6 {
+                    added_subs = push_cjk_sub(text, ss + k, ss + k + 4, sub_off, added_subs, mut out_subs)
+                    k += 2
+                }
+                added_subs = push_cjk_sub(text, ce - 4, ce, sub_off, added_subs, mut out_subs)
+                added_subs = push_cjk_sub(text, ss, ss + 3, sub_off, added_subs, mut out_subs)
+                added_subs = push_cjk_sub(text, ce - 3, ce, sub_off, added_subs, mut out_subs)
+            }
+            total_subs += added_subs
+
+            let base = term_count * 7
+            out_terms[base] = ss.to_u32()
+            out_terms[base + 1] = ce.to_u32()
+            out_terms[base + 2] = ss.to_u32()
+            out_terms[base + 3] = ce.to_u32()
+            out_terms[base + 4] = 1 << 1 // mode = tri (1), is_entity = 0
+            out_terms[base + 5] = sub_off.to_u32()
+            out_terms[base + 6] = added_subs.to_u32()
+            term_count += 1
+        }
+    }
+
+    term_count.to_u32()
+}
+
+// Collapse ECMAScript whitespace into `dst` in place (returns collapsed length <= end - start).
+priv fn collapse_ws_into(src: [u16], start: u64, end: u64, mut dst: [u16]) -> u64 {
+    let i = start
+    while i < end && whitespace(src[i]) { i += 1 }
+    let last = end
+    while last > i && whitespace(src[last - 1]) { last -= 1 }
+    let out: u64 = 0
+    let in_ws = false
+    while i < last {
+        let c = src[i]
+        if whitespace(c) {
+            if !in_ws {
+                dst[out] = 32
+                out += 1
+                in_ws = true
+            }
+        } else {
+            dst[out] = c
+            out += 1
+            in_ws = false
+        }
+        i += 1
+    }
+    out
+}
+
+// Collapse runs of ECMAScript whitespace into a single ASCII space and trim edges.
+priv fn collapse_ws(src: [u16], start: u64, end: u64) -> Vec<u16> {
+    let dst: Vec<u16> = []
+    let i = start
+    while i < end && whitespace(src[i]) { i += 1 }
+    let last = end
+    while last > i && whitespace(src[last - 1]) { last -= 1 }
+    let in_ws = false
+    while i < last {
+        let c = src[i]
+        if whitespace(c) {
+            if !in_ws {
+                dst.push(32)
+                in_ws = true
+            }
+        } else {
+            dst.push(c)
+            in_ws = false
+        }
+        i += 1
+    }
+    dst
+}
+
+// Find focus (boundary-safe) or earliest matched term in `haystack` (either `lower_clean` with
+// `fold_ascii = false`, or `clean` directly with `fold_ascii = true` on the ASCII+CJK fast path).
+priv fn find_snippet_hit(
+    haystack: [u16],
+    fold_ascii: bool,
+    terms_text: [u16],
+    focus_off: u64,
+    focus_len: u64,
+    term_spans: [u32],
+    terms_first: u64,
+    terms_count: u64,
+) -> u64 {
+    let hit_idx: u64 = 4294967295
+    if focus_len > 0 {
+        hit_idx = identifier_index_slice(
+            haystack,
+            0,
+            haystack.len(),
+            terms_text,
+            focus_off,
+            focus_off + focus_len,
+            fold_ascii,
+        )
+    }
+    if hit_idx == 4294967295 {
+        for ti in 0..terms_count {
+            let t_off = term_spans[(terms_first + ti) * 2].to_u64()
+            let t_len = term_spans[(terms_first + ti) * 2 + 1].to_u64()
+            let idx = find_substr_slice(
+                haystack,
+                0,
+                haystack.len(),
+                terms_text,
+                t_off,
+                t_off + t_len,
+                fold_ascii,
+            )
+            if idx != 4294967295 && (hit_idx == 4294967295 || idx < hit_idx) {
+                hit_idx = idx
+            }
+        }
+    }
+    hit_idx
+}
+
+// Compute trimmed window [win[0], win[1]) and flags (win[2]: bit0=prefix_ell, bit1=suffix_ell, bit2=truncated).
+priv fn compute_window(
+    clean: [u16],
+    hit_idx: u64,
+    focus_len: u64,
+    capped_max: u64,
+    has_full_text: bool,
+    original_len: f64,
+    mut win: [u32],
+) {
+    let clen = clean.len()
+    let third = capped_max / 3
+    let rem = if capped_max > focus_len { capped_max - focus_len } else { 0 }
+    let lead = if third < rem { third } else { rem }
+    let start: u64 = if hit_idx == 4294967295 {
+        0
+    } else {
+        let desired = if hit_idx > lead { hit_idx - lead } else { 0 }
+        let max_start = if clen > capped_max { clen - capped_max } else { 0 }
+        if desired < max_start { desired } else { max_start }
+    }
+    let end = if start + capped_max < clen { start + capped_max } else { clen }
+    let ts = start
+    let te = end
+    while ts < te && whitespace(clean[ts]) { ts += 1 }
+    while te > ts && whitespace(clean[te - 1]) { te -= 1 }
+    let prefix_ell: u32 = if start > 0 { 1 } else { 0 }
+    let suffix_ell: u32 = if end < clen || has_full_text { 2 } else { 0 }
+    let trunc: u32 = if has_full_text || start > 0 || end < clen || original_len > clen.to_f64() {
+        4
+    } else {
+        0
+    }
+    win[0] = ts.to_u32()
+    win[1] = te.to_u32()
+    win[2] = prefix_ell | suffix_ell | trunc
+}
+
+// Build a single-line clue snippet centered on `focus` or earliest matched term.
+//   terms_text: packed [focus (if focus_len > 0), ...lower_matched_terms]
+//   term_spans: 2 u32 / term: [off, len] into `terms_text`
+//   out_meta:   2 u32: [written_len, truncated(0|1)]
+// Returns 1 on success, or 4294967295 on malformed/undersized input.
+@export("yuki_mem_build_snippet")
+pub fn mem_build_snippet(
+    content: [u16],
+    lower_content: [u16],
+    terms_text: [u16],
+    focus_off: u32,
+    focus_len: u32,
+    term_spans: [u32],
+    has_full_text: u32,
+    original_len: f64,
+    max_chars: u32,
+    mut out_text: [u16],
+    mut out_meta: [u32],
+) -> u32 {
+    if has_full_text > 1 || term_spans.len() % 2 != 0 || out_meta.len() < 2 {
+        return 4294967295
+    }
+    if !original_len.is_finite() || original_len < 0.0 { return 4294967295 }
+    let f_off = focus_off.to_u64()
+    let f_len = focus_len.to_u64()
+    if f_off > terms_text.len() || f_len > terms_text.len() - f_off { return 4294967295 }
+    let t_count = term_spans.len() / 2
+    for i in 0..t_count {
+        let off = term_spans[i * 2].to_u64()
+        let len = term_spans[i * 2 + 1].to_u64()
+        if off > terms_text.len() || len > terms_text.len() - off { return 4294967295 }
+    }
+
+    if out_text.len() < content.len() + 2 { return 4294967295 }
+    let clean_len = collapse_ws_into(content, 0, content.len(), mut out_text)
+    let capped_max: u64 = if max_chars < 24 { 24 } else { max_chars.to_u64() }
+    let full = has_full_text != 0
+
+    if clean_len <= capped_max && !full {
+        out_meta[0] = clean_len.to_u32()
+        out_meta[1] = 0
+        return 1
+    }
+
+    let hit_idx = if lower_content.len() == 0 {
+        find_snippet_hit(
+            out_text[0..clean_len],
+            true,
+            terms_text,
+            f_off,
+            f_len,
+            term_spans,
+            0,
+            t_count,
+        )
+    } else {
+        let lower_clean = collapse_ws(lower_content, 0, lower_content.len())
+        find_snippet_hit(
+            lower_clean.slice(0, lower_clean.len()),
+            false,
+            terms_text,
+            f_off,
+            f_len,
+            term_spans,
+            0,
+            t_count,
+        )
+    }
+    let win: Vec<u32> = [0, 0, 0]
+    compute_window(
+        out_text[0..clean_len],
+        hit_idx,
+        f_len,
+        capped_max,
+        full,
+        original_len,
+        mut win.slice_mut(0, 3),
+    )
+    let ts = win[0].to_u64()
+    let te = win[1].to_u64()
+    let wflags = win[2]
+    let has_pre = (wflags & 1) != 0
+    let has_suf = (wflags & 2) != 0
+    let body_len = te - ts
+    let pre_off: u64 = if has_pre { 1 } else { 0 }
+    if pre_off < ts {
+        for i in 0..body_len { out_text[pre_off + i] = out_text[ts + i] }
+    } else if pre_off > ts {
+        let k = body_len
+        while k > 0 {
+            k -= 1
+            out_text[pre_off + k] = out_text[ts + k]
+        }
+    }
+    if has_pre { out_text[0] = 0x2026 }
+    let pos = pre_off + body_len
+    if has_suf {
+        out_text[pos] = 0x2026
+        pos += 1
+    }
+    out_meta[0] = pos.to_u32()
+    out_meta[1] = if (wflags & 4) != 0 { 1 } else { 0 }
+    1
+}
+
+// Single-call batched token-budget clue selection and snippet shrinking.
+//   text:       contiguous UTF-16 buffer (header at [0..header_len], followed by per-clue strings)
+//   clue_meta:  14 u32 / clue:
+//                 [0..2]  prefix_off, prefix_len
+//                 [2..4]  tail_off, tail_len
+//                 [4..6]  snip_off, snip_len
+//                 [6..8]  lower_snip_off, lower_snip_len
+//                 [8..10] focus_off, focus_len
+//                 [10..12] terms_first, terms_count
+//                 [12]    flags (bit 0 = initial_truncated)
+//                 [13]    reserved (0)
+//   term_spans: 2 u32 / term: [off, len] into `text`
+//   out_clues:  3 u32 / kept clue: [changed(0|1), out_text_off, out_text_len]
+//   out_text:   UTF-16 buffer for shortened snippets
+//   out_summary: 2 u32: [kept_count, estimated_tokens]
+// Returns 1 on success, or 4294967295 on malformed/OOB input.
+@export("yuki_mem_format_clues")
+pub fn mem_format_clues(
+    text: [u16],
+    header_len: u32,
+    clue_meta: [u32],
+    term_spans: [u32],
+    max_tokens: u32,
+    mut out_clues: [u32],
+    mut out_text: [u16],
+    mut out_summary: [u32],
+) -> u32 {
+    if clue_meta.len() % 14 != 0 || term_spans.len() % 2 != 0 || out_summary.len() < 2 {
+        return 4294967295
+    }
+    let hlen = header_len.to_u64()
+    if hlen > text.len() { return 4294967295 }
+    let num_clues = clue_meta.len() / 14
+    let num_terms = term_spans.len() / 2
+    if out_clues.len() < num_clues * 3 { return 4294967295 }
+
+    for ti in 0..num_terms {
+        let off = term_spans[ti * 2].to_u64()
+        let len = term_spans[ti * 2 + 1].to_u64()
+        if off > text.len() || len > text.len() - off { return 4294967295 }
+    }
+    for ci in 0..num_clues {
+        let b = ci * 14
+        let cflags = clue_meta[b + 12]
+        if cflags > 1 || clue_meta[b + 13] != 0 { return 4294967295 }
+        for pair in 0..5 {
+            let off = clue_meta[b + pair * 2].to_u64()
+            let len = clue_meta[b + pair * 2 + 1].to_u64()
+            if off > text.len() || len > text.len() - off { return 4294967295 }
+        }
+        let tf = clue_meta[b + 10].to_u64()
+        let tc = clue_meta[b + 11].to_u64()
+        if tf > num_terms || tc > num_terms - tf { return 4294967295 }
+    }
+
+    if num_clues == 0 || max_tokens == 0 {
+        out_summary[0] = 0
+        out_summary[1] = 0
+        return 1
+    }
+
+    let header_packed = count_token_units(text, 0, hlen)
+    let cur_cjk = header_packed >> 32
+    let cur_other = header_packed & 0xFFFF_FFFF
+    let header_tokens = tokens_from_counts(cur_cjk, cur_other)
+    if header_tokens >= max_tokens {
+        out_summary[0] = 0
+        out_summary[1] = 0
+        return 1
+    }
+
+    let kept: u64 = 0
+    let out_pos: u64 = 0
+    let win: Vec<u32> = [0, 0, 0]
+
+    for ci in 0..num_clues {
+        let b = ci * 14
+        let pre_off = clue_meta[b].to_u64()
+        let pre_len = clue_meta[b + 1].to_u64()
+        let tail_off = clue_meta[b + 2].to_u64()
+        let tail_len = clue_meta[b + 3].to_u64()
+        let snip_off = clue_meta[b + 4].to_u64()
+        let snip_len = clue_meta[b + 5].to_u64()
+        let ls_off = clue_meta[b + 6].to_u64()
+        let ls_len = clue_meta[b + 7].to_u64()
+        let foc_off = clue_meta[b + 8].to_u64()
+        let foc_len = clue_meta[b + 9].to_u64()
+        let t_first = clue_meta[b + 10].to_u64()
+        let t_cnt = clue_meta[b + 11].to_u64()
+        let init_trunc = (clue_meta[b + 12] & 1) != 0
+
+        let pre_p = count_token_units(text, pre_off, pre_off + pre_len)
+        let pre_cjk = pre_p >> 32
+        let pre_other = pre_p & 0xFFFF_FFFF
+        let tail_p = count_token_units(text, tail_off, tail_off + tail_len)
+        let tail_cjk = tail_p >> 32
+        let tail_other = tail_p & 0xFFFF_FFFF
+        let snip_p = count_token_units(text, snip_off, snip_off + snip_len)
+        let snip_cjk = snip_p >> 32
+        let snip_other = snip_p & 0xFFFF_FFFF
+
+        // Account for '\n' (+1 other) + prefix + snippet + (tail if init_trunc).
+        let cand_cjk = cur_cjk + pre_cjk + snip_cjk + (if init_trunc { tail_cjk } else { 0 })
+        let cand_other = cur_other + 1 + pre_other + snip_other + (if init_trunc { tail_other } else { 0 })
+        if tokens_from_counts(cand_cjk, cand_other) <= max_tokens {
+            cur_cjk = cand_cjk
+            cur_other = cand_other
+            let ob = kept * 3
+            out_clues[ob] = 0
+            out_clues[ob + 1] = 0
+            out_clues[ob + 2] = 0
+            kept += 1
+            continue
+        }
+
+        // Compute overhead tokens for `\n${prefix}${tail}` (truncated = true, empty snippet).
+        let over_cjk = cur_cjk + pre_cjk + tail_cjk
+        let over_other = cur_other + 1 + pre_other + tail_other
+        let over_tokens = tokens_from_counts(over_cjk, over_other)
+        if over_tokens + 16 > max_tokens { break }
+        let rem_tokens = (max_tokens - over_tokens).to_u64()
+        let scaled = (rem_tokens.to_f64() * 1.4).to_u64()
+        let min_scaled = if scaled < 24 { 24 } else { scaled }
+        let target_chars = if snip_len < min_scaled { snip_len } else { min_scaled }
+
+        // Strip at most one leading '…' and one trailing '…' before collapsing whitespace.
+        let ss = snip_off
+        let se = snip_off + snip_len
+        if ss < se && text[ss] == 0x2026 { ss += 1 }
+        if ss < se && text[se - 1] == 0x2026 { se -= 1 }
+        let clean = collapse_ws(text, ss, se)
+        let hit_idx = if ls_len == 0 {
+            find_snippet_hit(
+                clean.slice(0, clean.len()),
+                true,
+                text,
+                foc_off,
+                foc_len,
+                term_spans,
+                t_first,
+                t_cnt,
+            )
+        } else {
+            let lss = ls_off
+            let lse = ls_off + ls_len
+            if lss < lse && text[lss] == 0x2026 { lss += 1 }
+            if lss < lse && text[lse - 1] == 0x2026 { lse -= 1 }
+            let lower_clean = collapse_ws(text, lss, lse)
+            find_snippet_hit(
+                lower_clean.slice(0, lower_clean.len()),
+                false,
+                text,
+                foc_off,
+                foc_len,
+                term_spans,
+                t_first,
+                t_cnt,
+            )
+        }
+
+        let fitted = false
+        while target_chars >= 24 {
+            if foc_len > 0 && target_chars < foc_len { break }
+            compute_window(
+                clean.slice(0, clean.len()),
+                hit_idx,
+                foc_len,
+                target_chars,
+                true,
+                0.0,
+                mut win.slice_mut(0, 3),
+            )
+            let ts = win[0].to_u64()
+            let te = win[1].to_u64()
+            let has_pre = (win[2] & 1) != 0
+            // has_full_text is always true during shrinking, so suffix '…' is always emitted.
+            let sh_p = count_token_units(clean.slice(0, clean.len()), ts, te)
+            let extra_other: u64 = if has_pre { 2 } else { 1 }
+            let try_cjk = over_cjk + (sh_p >> 32)
+            let try_other = over_other + (sh_p & 0xFFFF_FFFF) + extra_other
+            if tokens_from_counts(try_cjk, try_other) <= max_tokens {
+                let needed = (te - ts) + extra_other
+                if out_pos + needed > out_text.len() { return 4294967295 }
+                let start_pos = out_pos
+                if has_pre {
+                    out_text[out_pos] = 0x2026
+                    out_pos += 1
+                }
+                for k in ts..te {
+                    out_text[out_pos] = clean[k]
+                    out_pos += 1
+                }
+                out_text[out_pos] = 0x2026
+                out_pos += 1
+
+                cur_cjk = try_cjk
+                cur_other = try_other
+                let ob = kept * 3
+                out_clues[ob] = 1
+                out_clues[ob + 1] = start_pos.to_u32()
+                out_clues[ob + 2] = needed.to_u32()
+                kept += 1
+                fitted = true
+                break
+            }
+            target_chars = (target_chars * 3) / 4
+        }
+        if !fitted { break }
+    }
+
+    out_summary[0] = kept.to_u32()
+    out_summary[1] = if kept == 0 { 0 } else { tokens_from_counts(cur_cjk, cur_other) }
+    1
 }
 
 // Maximum non-overlapping half-open UTF-16 spans in a flat 4-u32 hit table:
@@ -241,6 +1756,12 @@ pub fn mem_rank_candidates(
     limit.to_u32()
 }
 
+priv fn ascii_u16(b: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0..b.len() { out.push(b[i].to_u16()) }
+    out
+}
+
 test "estimate tokens matches CJK, ASCII, surrogate pairs, and lone surrogates" {
     let empty: Vec<u16> = []
     assert mem_estimate_tokens(empty) == 0
@@ -252,6 +1773,152 @@ test "estimate tokens matches CJK, ASCII, surrogate pairs, and lone surrogates" 
     assert mem_estimate_tokens(mixed) == 4
     let lone: Vec<u16> = [0xD83D, 97, 98, 99]
     assert mem_estimate_tokens(lone) == 2
+}
+
+test "recall cue detection covers ZH phrases, EN /iu word boundaries, and U+017F/U+212A" {
+    let empty: Vec<u16> = []
+    assert mem_has_recall_cue(empty) == 0
+    let zh: Vec<u16> = [0x4E0A, 0x6B21, 0x804A] // 上次聊
+    assert mem_has_recall_cue(zh) == 1
+    let zh3: Vec<u16> = [0x6392, 0x67E5, 0x8FC7] // 排查过
+    assert mem_has_recall_cue(zh3) == 1
+    assert mem_has_recall_cue(ascii_u16(b"What did we decide?")) == 1
+    assert mem_has_recall_cue(ascii_u16(b"last   time we talked")) == 1
+    assert mem_has_recall_cue(ascii_u16(b"Deploy staging cluster")) == 0
+    assert mem_has_recall_cue(ascii_u16(b"historically")) == 0
+    // U+017F (ſ) folds to 's' and U+212A (K) folds to 'k' in /iu
+    let long_s: Vec<u16> = [104, 105, 0x017F, 116, 111, 114, 121]
+    assert mem_has_recall_cue(long_s) == 1
+    let kelvin: Vec<u16> = [98, 97, 99, 0x212A, 32, 119, 104, 101, 110]
+    assert mem_has_recall_cue(kelvin) == 1
+}
+
+test "mandatory identifier recognition and boundary-safe finder" {
+    let packed_ids = ascii_u16(b"#450task-450p1.cnapps/host/src/precheck.ts12:30p1.123")
+    let packed_offs: Vec<u32> = [0, 4, 12, 17, 42, 47, 53]
+    let packed_out: Vec<u32> = [0, 0, 0, 0, 0, 0]
+    assert mem_filter_mandatory_ids(packed_ids, packed_offs, mut packed_out.slice_mut(0, 6)) == 4
+    assert packed_out[0] == 1 && packed_out[1] == 1 && packed_out[2] == 1 && packed_out[3] == 1
+    assert packed_out[4] == 0 && packed_out[5] == 0
+
+    let content = ascii_u16(b"operation bot fixed P1.CN yesterday")
+    let bad = ascii_u16(b"operation bot old-p1.cn and p1.cn2 and p1.cn.org")
+    let ids = ascii_u16(b"p1.cn")
+    let offs: Vec<u32> = [0, 5]
+    let out: Vec<u32> = [0, 0]
+    assert mem_find_identifier(content, ids, offs, 0, mut out.slice_mut(0, 2)) == 0
+    assert mem_find_identifier(content, ids, offs, 1, mut out.slice_mut(0, 2)) == 1
+    assert out[0] == 0 && out[1] == 20
+    assert mem_find_identifier(bad, ids, offs, 1, mut out.slice_mut(0, 2)) == 0
+    // Malformed offsets or unknown fold flag fail closed
+    let bad_offs: Vec<u32> = [5, 2]
+    assert mem_find_identifier(content, ids, bad_offs, 0, mut out.slice_mut(0, 2)) == 4294967295
+    assert mem_find_identifier(content, ids, offs, 2, mut out.slice_mut(0, 2)) == 4294967295
+}
+
+test "term extraction handles quotes, ASCII entities, CJK splitting/subterms, and fail-closed guards" {
+    let empty_u16: Vec<u16> = []
+    let empty_u32: Vec<u32> = []
+    let out_terms: Vec<u32> = []
+    for _ in 0..112 { out_terms.push(0) }
+    let out_subs: Vec<u32> = []
+    for _ in 0..256 { out_subs.push(0) }
+
+    // Quoted + ASCII entities + stopwords
+    let q = ascii_u16(b"check `  NebulaCore  ` Deploy Tailscale #450 2026")
+    let n = mem_extract_terms(q, empty_u16, empty_u32, 0, mut out_terms.slice_mut(0, 112), mut out_subs.slice_mut(0, 256))
+    assert n == 4
+    // Term 0: NebulaCore (slice 9..19, span 7..17, entity=1, mode=u61=0)
+    assert out_terms[0] == 9 && out_terms[1] == 19 && out_terms[2] == 7 && out_terms[3] == 17 && out_terms[4] == 1
+    // Term 1: Deploy (mid-sentence after quoted text -> entity=1)
+    assert out_terms[7] == 23 && out_terms[8] == 29 && out_terms[11] == 1
+    // Term 2: Tailscale (entity=1)
+    assert out_terms[14] == 30 && out_terms[15] == 39 && out_terms[18] == 1
+    // Term 3: #450 (entity=1, mode=tri=1 -> flags=3)
+    assert out_terms[21] == 40 && out_terms[22] == 44 && out_terms[25] == 3
+
+    // CJK 5-char chunk -> 1 main term + 4 sub-terms
+    let cjk5: Vec<u16> = [0x7384, 0x6B66, 0x9650, 0x5236, 0x5668] // 玄武限制器
+    let nc = mem_extract_terms(cjk5, empty_u16, empty_u32, 0, mut out_terms.slice_mut(0, 112), mut out_subs.slice_mut(0, 256))
+    assert nc == 1
+    assert out_terms[0] == 0 && out_terms[1] == 5 && out_terms[4] == 2 && out_terms[5] == 0 && out_terms[6] == 4
+    assert out_subs[0] == 0 && out_subs[1] == 4
+    assert out_subs[2] == 1 && out_subs[3] == 5
+    assert out_subs[4] == 0 && out_subs[5] == 3
+    assert out_subs[6] == 2 && out_subs[7] == 5
+
+    // Fail closed on unknown flags or undersized output buffers
+    assert mem_extract_terms(q, empty_u16, empty_u32, 9, mut out_terms.slice_mut(0, 112), mut out_subs.slice_mut(0, 256)) == 4294967295
+    assert mem_extract_terms(q, empty_u16, empty_u32, 0, mut out_terms.slice_mut(0, 10), mut out_subs.slice_mut(0, 256)) == 4294967295
+}
+
+test "build snippet collapses whitespace, centers on focus, and reports truncation" {
+    let raw = ascii_u16(b"Short   line\nwith   spaces")
+    let low = ascii_u16(b"short   line\nwith   spaces")
+    let terms = ascii_u16(b"short")
+    let spans: Vec<u32> = [0, 5]
+    let out_t: Vec<u16> = []
+    for _ in 0..64 { out_t.push(0) }
+    let meta: Vec<u32> = [0, 0]
+    assert mem_build_snippet(raw, low, terms, 0, 0, spans, 0, 26.0, 180, mut out_t.slice_mut(0, 64), mut meta.slice_mut(0, 2)) == 1
+    assert meta[0] == 22 && meta[1] == 0
+
+    // Archived blob with short preview still appends ellipsis and sets truncated=1
+    let preview = ascii_u16(b"Head preview text")
+    let preview_l = ascii_u16(b"head preview text")
+    assert mem_build_snippet(preview, preview_l, terms, 0, 0, spans, 1, 24000.0, 180, mut out_t.slice_mut(0, 64), mut meta.slice_mut(0, 2)) == 1
+    assert meta[0] == 18 && meta[1] == 1 && out_t[17] == 0x2026
+
+    // Malformed flags fail closed
+    assert mem_build_snippet(preview, preview_l, terms, 0, 0, spans, 2, 100.0, 180, mut out_t.slice_mut(0, 64), mut meta.slice_mut(0, 2)) == 4294967295
+}
+
+test "format clues selects and shrinks within strict token budget in one batch" {
+    // Build a single buffer: header + prefix + tail + snippet(60 chars) + lower(60 chars) + term("shard")
+    let buf: Vec<u16> = []
+    let h = b"Header:"
+    for i in 0..h.len() { buf.push(h[i].to_u16()) }
+    let pre_off = buf.len().to_u32()
+    let pre = b"- s1: "
+    for i in 0..pre.len() { buf.push(pre[i].to_u16()) }
+    let tail_off = buf.len().to_u32()
+    let tail = b"(orig 200)"
+    for i in 0..tail.len() { buf.push(tail[i].to_u16()) }
+    let snip_off = buf.len().to_u32()
+    let snip = b"aaaa bbbb cccc dddd eeee ffff gggg hhhh shard iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq"
+    for i in 0..snip.len() { buf.push(snip[i].to_u16()) }
+    let ls_off = buf.len().to_u32()
+    for i in 0..snip.len() { buf.push(snip[i].to_u16()) }
+    let term_off = buf.len().to_u32()
+    let term = b"shard"
+    for i in 0..term.len() { buf.push(term[i].to_u16()) }
+
+    let meta: Vec<u32> = [
+        pre_off, pre.len().to_u32(),
+        tail_off, tail.len().to_u32(),
+        snip_off, snip.len().to_u32(),
+        ls_off, snip.len().to_u32(),
+        0, 0,
+        0, 1,
+        0, 0,
+    ]
+    let term_spans: Vec<u32> = [term_off, term.len().to_u32()]
+    let out_clues: Vec<u32> = [0, 0, 0]
+    let out_text: Vec<u16> = []
+    for _ in 0..128 { out_text.push(0) }
+    let summary: Vec<u32> = [0, 0]
+
+    // Generous budget keeps snippet unchanged
+    assert mem_format_clues(buf, h.len().to_u32(), meta, term_spans, 100, mut out_clues.slice_mut(0, 3), mut out_text.slice_mut(0, 128), mut summary.slice_mut(0, 2)) == 1
+    assert summary[0] == 1 && out_clues[0] == 0 && summary[1] <= 100
+
+    // Tight budget (25 tokens: unshrunk=30 > 25, overhead=7, rem=18 >= 16) forces shrink loop while staying <= 25
+    assert mem_format_clues(buf, h.len().to_u32(), meta, term_spans, 25, mut out_clues.slice_mut(0, 3), mut out_text.slice_mut(0, 128), mut summary.slice_mut(0, 2)) == 1
+    assert summary[0] == 1 && out_clues[0] == 1 && summary[1] <= 25 && out_clues[2] >= 24
+
+    // Impossible budget returns 0 clues
+    assert mem_format_clues(buf, h.len().to_u32(), meta, term_spans, 2, mut out_clues.slice_mut(0, 3), mut out_text.slice_mut(0, 128), mut summary.slice_mut(0, 2)) == 1
+    assert summary[0] == 0 && summary[1] == 0
 }
 
 test "independent hits dedup overlapping subterms and fail closed on malformed input" {

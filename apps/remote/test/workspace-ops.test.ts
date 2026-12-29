@@ -37,7 +37,12 @@ import {
   type WorkspaceOpsDeps,
   type WorkspaceStatusRequest,
 } from "@yuki/reposcan/workspace-ops";
+import { filterIgnoredFiles, rankAtRiskPaths } from "@yuki/native";
+import { keptForIgnoredFiles } from "@yuki/reposcan";
 import {
+  AT_RISK_RANK_GOLDEN,
+  IGNORED_FILTER_GOLDEN,
+  IGNORED_RETENTION_GOLDEN,
   PARSE_REMOTE_REFS_GOLDEN,
   TARGET_SELECTION_GOLDEN,
 } from "../../../packages/reposcan/test/fixtures/workspace-comparison-golden";
@@ -881,8 +886,26 @@ describe("daemon workspace RPC capabilities", () => {
         fixture.name,
       ).toBe(fixture.expectedAutomatic);
     }
+    for (const fixture of IGNORED_FILTER_GOLDEN) {
+      expect(
+        filterIgnoredFiles(fixture.stdout, fixture.maxRows),
+        fixture.name,
+      ).toEqual({
+        rows: [...fixture.expectedRows],
+        truncated: fixture.expectedTruncated,
+      });
+    }
+    for (const fixture of AT_RISK_RANK_GOLDEN) {
+      expect(
+        rankAtRiskPaths(fixture.paths, fixture.sampleLimit),
+        fixture.name,
+      ).toEqual([...fixture.expected]);
+    }
+    for (const c of IGNORED_RETENTION_GOLDEN) {
+      expect(keptForIgnoredFiles(c.input), c.name).toBe(c.expected);
+    }
 
-    // Add a second remote `upstream` with its own HEAD (`develop`) and a deleted branch candidate.
+    // Add a second remote `upstream` with its own HEAD (`develop`) and a same-name tag shadowing check.
     const upstream = join(root, "upstream");
     git(root, "init", "-q", "-b", "develop", upstream);
     writeFileSync(join(upstream, "u.ts"), "export const u = 1;\n");
@@ -891,6 +914,30 @@ describe("daemon workspace RPC capabilities", () => {
     git(work, "remote", "add", "upstream", upstream);
     git(work, "fetch", "-q", "upstream");
     git(work, "remote", "set-head", "upstream", "develop");
+
+    // Same-name tag `main` pointing to base commit.
+    git(work, "tag", "main");
+
+    // Shallow clone with incomplete history (depth=1) for local/remote parity.
+    const deepOrigin = join(root, "deep-origin");
+    const shallowRepo = join(root, "shallow-repo");
+    git(root, "init", "-q", "-b", "main", deepOrigin);
+    writeFileSync(join(deepOrigin, "f.txt"), "1\n");
+    git(deepOrigin, "add", ".");
+    git(deepOrigin, "commit", "-qm", "c1");
+    writeFileSync(join(deepOrigin, "f.txt"), "2\n");
+    git(deepOrigin, "commit", "-qam", "c2");
+    git(root, "clone", "-q", "--depth=1", `file://${deepOrigin}`, shallowRepo);
+    git(shallowRepo, "checkout", "-q", "-b", "shallow-topic");
+    writeFileSync(join(shallowRepo, "s.txt"), "s\n");
+    git(shallowRepo, "add", ".");
+    git(shallowRepo, "commit", "-qm", "shallow-commit");
+    // Advance origin beyond shallow boundary without fetching ancestor.
+    writeFileSync(join(deepOrigin, "f.txt"), "3\n");
+    git(deepOrigin, "commit", "-qam", "c3");
+    writeFileSync(join(deepOrigin, "f.txt"), "4\n");
+    git(deepOrigin, "commit", "-qam", "c4");
+    git(shallowRepo, "fetch", "-q", "--depth=1", "origin", "main");
 
     // Unicode rename + heavy-escape oversized diff + detached HEAD.
     git(work, "config", "core.quotePath", "true");
@@ -912,6 +959,9 @@ describe("daemon workspace RPC capabilities", () => {
     git(work, "add", ".");
     git(work, "commit", "-qm", "rename unicode");
     git(work, "checkout", "-q", "--detach");
+    git(work, "config", "status.showUntrackedFiles", "no");
+    const hiddenFile = ".hidden-draft";
+    writeFileSync(join(work, hiddenFile), "hidden\ndraft\n");
     const heavyFile = "oversized.txt";
     writeFileSync(
       join(work, heavyFile),
@@ -973,12 +1023,41 @@ describe("daemon workspace RPC capabilities", () => {
         { root: work, scope: "g1" },
         { root: work, scope: "g1", remoteName: "upstream" },
         { root: work, scope: "g1", savedComparison: "origin/deleted-branch" },
+        { root: shallowRepo, scope: "g1" },
       ];
       for (const params of queries) {
         const localReply = await workspaceStatus(params, localDeps);
         const remoteReply = await call("workspace.status", { ...params });
         expect(remoteReply).toEqual(localReply);
       }
+
+      const localShallow = await workspaceStatus(
+        { root: shallowRepo, scope: "g1" },
+        localDeps,
+      );
+      expect(
+        "status" in localShallow && localShallow.status.comparison,
+      ).toMatchObject({
+        target: "origin/main",
+        state: "unrelated",
+      });
+
+      const localHiddenDiff = await workspaceDiff(
+        { root: work, scope: "g1", path: hiddenFile },
+        localDeps,
+      );
+      const remoteHiddenDiff = await call("workspace.diff", {
+        root: work,
+        scope: "g1",
+        path: hiddenFile,
+      });
+      expect(remoteHiddenDiff).toEqual(localHiddenDiff);
+      expect("diff" in localHiddenDiff && localHiddenDiff.diff).toMatchObject({
+        path: hiddenFile,
+        change: "untracked",
+        plus: 2,
+        minus: 0,
+      });
 
       const localDetached = await workspaceStatus(
         { root: work, scope: "g1" },

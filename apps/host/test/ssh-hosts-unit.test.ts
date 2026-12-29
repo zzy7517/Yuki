@@ -46,54 +46,58 @@ const shellReply = (body: string) => async () => ({
 describe("SSH shell place replies", () => {
   const rules = new PathRules("posix", "/home/dev");
 
-  it("checks a Git marker before treating a parent as the root without Git", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "yuki-ssh-markers-"));
-    const probe = async (script: string): Promise<SshRun> => ({
-      stdout: execFileSync("/bin/sh", ["-c", script], {
-        encoding: "utf8",
-        timeout: 2000,
-        env: { HOME: dir, PATH: dir },
-      }),
-      code: 0,
-      stderr: "",
-    });
-    try {
-      symlinkSync(
-        execFileSync("sh", ["-c", "command -v dirname"], {
+  // Runs `/bin/sh` with POSIX temp paths against `PathRules("posix")`.
+  it.skipIf(process.platform === "win32")(
+    "checks a Git marker before treating a parent as the root without Git",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "yuki-ssh-markers-"));
+      const probe = async (script: string): Promise<SshRun> => ({
+        stdout: execFileSync("/bin/sh", ["-c", script], {
           encoding: "utf8",
-        }).trim(),
-        join(dir, "dirname"),
-      );
-      const nested = join(dir, "nested");
-      mkdirSync(nested);
-      mkdirSync(join(dir, ".git"));
-      await expect(probeShellRepository(rules, nested, probe)).resolves.toEqual(
-        {
+          timeout: 2000,
+          env: { HOME: dir, PATH: dir },
+        }),
+        code: 0,
+        stderr: "",
+      });
+      try {
+        symlinkSync(
+          execFileSync("sh", ["-c", "command -v dirname"], {
+            encoding: "utf8",
+          }).trim(),
+          join(dir, "dirname"),
+        );
+        const nested = join(dir, "nested");
+        mkdirSync(nested);
+        mkdirSync(join(dir, ".git"));
+        await expect(
+          probeShellRepository(rules, nested, probe),
+        ).resolves.toEqual({
           root: nested,
           repository: false,
-        },
-      );
-      for (const name of ["refs", "objects"]) {
-        mkdirSync(join(dir, ".git", name));
-      }
-      writeFileSync(join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
-      await expect(probeShellRepository(rules, nested, probe)).resolves.toEqual(
-        {
+        });
+        for (const name of ["refs", "objects"]) {
+          mkdirSync(join(dir, ".git", name));
+        }
+        writeFileSync(join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
+        await expect(
+          probeShellRepository(rules, nested, probe),
+        ).resolves.toEqual({
           root: dir,
           repository: true,
-        },
-      );
-      writeFileSync(join(nested, ".git"), "gitdir: ../.git\n");
-      await expect(probeShellRepository(rules, nested, probe)).resolves.toEqual(
-        {
+        });
+        writeFileSync(join(nested, ".git"), "gitdir: ../.git\n");
+        await expect(
+          probeShellRepository(rules, nested, probe),
+        ).resolves.toEqual({
           root: nested,
           repository: true,
-        },
-      );
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+        });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it.each([
     { code: 1, stdout: `${FENCE}\nn\n` },
@@ -149,158 +153,168 @@ describe("SSH shell place replies", () => {
     expect(listing.truncated).toBe(true);
   });
 
-  it("resolveShellPlace returns physical realPath for symlinked directories and omits it for files, missing paths, and newline paths", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "yuki-ssh-resolve-"));
-    const outside = mkdtempSync(join(tmpdir(), "yuki-ssh-outside-"));
-    const realDir = realpathSync(dir);
-    const realOutside = realpathSync(outside);
-    const localRules = new PathRules("posix", dir);
-    const runSh = async (script: string): Promise<SshRun> => ({
-      stdout: `login banner\n${execFileSync("/bin/sh", ["-c", script], {
-        encoding: "utf8",
-        timeout: 2000,
-        env: { HOME: dir, PATH: process.env.PATH },
-      })}`,
-      code: 0,
-      stderr: "",
-    });
-    try {
-      const project = join(dir, "project");
-      mkdirSync(project);
-      symlinkSync(outside, join(project, "escape"));
-      writeFileSync(join(project, "file.txt"), "hello\n");
-      symlinkSync(join(project, "file.txt"), join(project, "file-link"));
-      symlinkSync(join(dir, "nowhere"), join(project, "broken"));
-      mkdirSync(join(dir, "line\nbreak"));
-      mkdirSync(join(dir, "trail\n"));
-      symlinkSync(join(dir, "trail\n"), join(dir, "link-to-trail"));
-
-      expect(
-        await resolveShellPlace(localRules, "~/project/escape", runSh),
-      ).toEqual({
-        path: join(dir, "project", "escape"),
-        display: "~/project/escape",
-        exists: true,
-        directory: true,
-        realPath: realOutside,
-      });
-
-      expect(await resolveShellPlace(localRules, "~/project", runSh)).toEqual({
-        path: project,
-        display: "~/project",
-        exists: true,
-        directory: true,
-        realPath: join(realDir, "project"),
-      });
-
-      for (const nonDir of [
-        "~/project/file.txt",
-        "~/project/file-link",
-        "~/project/broken",
-      ]) {
-        const res = await resolveShellPlace(localRules, nonDir, runSh);
-        expect(res.exists, nonDir).toBe(true);
-        expect(res.directory, nonDir).toBe(false);
-        expect(res.realPath, nonDir).toBeUndefined();
-      }
-
-      const missing = await resolveShellPlace(localRules, "~/missing", runSh);
-      expect(missing).toEqual({
-        path: join(dir, "missing"),
-        display: "~/missing",
-        exists: false,
-        directory: false,
-      });
-
-      // Directories with embedded or trailing newlines still resolve as directories
-      // while leaving `realPath` unset (fail closed for physical containment).
-      const embeddedNl = await resolveShellPlace(
-        localRules,
-        "~/line\nbreak",
-        runSh,
-      );
-      expect(embeddedNl).toEqual({
-        path: join(dir, "line\nbreak"),
-        display: "~/line\nbreak",
-        exists: true,
-        directory: true,
-      });
-      const trailingNl = await resolveShellPlace(
-        localRules,
-        "~/link-to-trail",
-        runSh,
-      );
-      expect(trailingNl).toEqual({
-        path: join(dir, "link-to-trail"),
-        display: "~/link-to-trail",
-        exists: true,
-        directory: true,
-      });
-
-      // Malformed non-path second line is rejected.
-      await expect(
-        resolveShellPlace(localRules, "~", shellReply("d\nnot-a-path\n")),
-      ).rejects.toMatchObject({ problem: { code: "other" } });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-      rmSync(outside, { recursive: true, force: true });
-    }
-  });
-
-  it("resolveShellRealpath resolves symlinks past banners and fails closed on files, errors, or newline paths", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "yuki-ssh-realpath-"));
-    const outside = mkdtempSync(join(tmpdir(), "yuki-ssh-rp-outside-"));
-    const realOutside = realpathSync(outside);
-    const runSh = async (script: string): Promise<SshRun> => {
-      try {
-        const stdout = execFileSync("/bin/sh", ["-c", script], {
+  // Runs `/bin/sh` with POSIX symlinks and newline filenames against `PathRules("posix")`.
+  it.skipIf(process.platform === "win32")(
+    "resolveShellPlace returns physical realPath for symlinked directories and omits it for files, missing paths, and newline paths",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "yuki-ssh-resolve-"));
+      const outside = mkdtempSync(join(tmpdir(), "yuki-ssh-outside-"));
+      const realDir = realpathSync(dir);
+      const realOutside = realpathSync(outside);
+      const localRules = new PathRules("posix", dir);
+      const runSh = async (script: string): Promise<SshRun> => ({
+        stdout: `login banner\n${execFileSync("/bin/sh", ["-c", script], {
           encoding: "utf8",
           timeout: 2000,
           env: { HOME: dir, PATH: process.env.PATH },
-        });
-        return {
-          stdout: `welcome banner\n${stdout}logout\n`,
-          code: 0,
-          stderr: "",
-        };
-      } catch (error) {
-        const status =
-          typeof error === "object" &&
-          error !== null &&
-          "status" in error &&
-          typeof error.status === "number"
-            ? error.status
-            : 1;
-        return { stdout: "", code: status, stderr: "" };
-      }
-    };
-    try {
-      const link = join(dir, "escape");
-      symlinkSync(outside, link);
-      const file = join(dir, "file.txt");
-      writeFileSync(file, "x");
-      const embedded = join(dir, "line\nbreak");
-      mkdirSync(embedded);
-      const trailing = join(dir, "trail\n");
-      mkdirSync(trailing);
+        })}`,
+        code: 0,
+        stderr: "",
+      });
+      try {
+        const project = join(dir, "project");
+        mkdirSync(project);
+        symlinkSync(outside, join(project, "escape"));
+        writeFileSync(join(project, "file.txt"), "hello\n");
+        symlinkSync(join(project, "file.txt"), join(project, "file-link"));
+        symlinkSync(join(dir, "nowhere"), join(project, "broken"));
+        mkdirSync(join(dir, "line\nbreak"));
+        mkdirSync(join(dir, "trail\n"));
+        symlinkSync(join(dir, "trail\n"), join(dir, "link-to-trail"));
 
-      expect(await resolveShellRealpath(link, runSh)).toBe(realOutside);
-      expect(await resolveShellRealpath(file, runSh)).toBeNull();
-      expect(
-        await resolveShellRealpath(join(dir, "missing"), runSh),
-      ).toBeNull();
-      expect(await resolveShellRealpath(embedded, runSh)).toBeNull();
-      expect(await resolveShellRealpath(trailing, runSh)).toBeNull();
-      expect(
-        await resolveShellRealpath(link, async () => {
-          throw new Error("ssh offline");
-        }),
-      ).toBeNull();
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-      rmSync(outside, { recursive: true, force: true });
-    }
-  });
+        expect(
+          await resolveShellPlace(localRules, "~/project/escape", runSh),
+        ).toEqual({
+          path: join(dir, "project", "escape"),
+          display: "~/project/escape",
+          exists: true,
+          directory: true,
+          realPath: realOutside,
+        });
+
+        expect(await resolveShellPlace(localRules, "~/project", runSh)).toEqual(
+          {
+            path: project,
+            display: "~/project",
+            exists: true,
+            directory: true,
+            realPath: join(realDir, "project"),
+          },
+        );
+
+        for (const nonDir of [
+          "~/project/file.txt",
+          "~/project/file-link",
+          "~/project/broken",
+        ]) {
+          const res = await resolveShellPlace(localRules, nonDir, runSh);
+          expect(res.exists, nonDir).toBe(true);
+          expect(res.directory, nonDir).toBe(false);
+          expect(res.realPath, nonDir).toBeUndefined();
+        }
+
+        const missing = await resolveShellPlace(localRules, "~/missing", runSh);
+        expect(missing).toEqual({
+          path: join(dir, "missing"),
+          display: "~/missing",
+          exists: false,
+          directory: false,
+        });
+
+        // Directories with embedded or trailing newlines still resolve as directories
+        // while leaving `realPath` unset (fail closed for physical containment).
+        const embeddedNl = await resolveShellPlace(
+          localRules,
+          "~/line\nbreak",
+          runSh,
+        );
+        expect(embeddedNl).toEqual({
+          path: join(dir, "line\nbreak"),
+          display: "~/line\nbreak",
+          exists: true,
+          directory: true,
+        });
+        const trailingNl = await resolveShellPlace(
+          localRules,
+          "~/link-to-trail",
+          runSh,
+        );
+        expect(trailingNl).toEqual({
+          path: join(dir, "link-to-trail"),
+          display: "~/link-to-trail",
+          exists: true,
+          directory: true,
+        });
+
+        // Malformed non-path second line is rejected.
+        await expect(
+          resolveShellPlace(localRules, "~", shellReply("d\nnot-a-path\n")),
+        ).rejects.toMatchObject({ problem: { code: "other" } });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(outside, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // Runs `/bin/sh` with POSIX symlinks and newline filenames against `PathRules("posix")`.
+  it.skipIf(process.platform === "win32")(
+    "resolveShellRealpath resolves symlinks past banners and fails closed on files, errors, or newline paths",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "yuki-ssh-realpath-"));
+      const outside = mkdtempSync(join(tmpdir(), "yuki-ssh-rp-outside-"));
+      const realOutside = realpathSync(outside);
+      const runSh = async (script: string): Promise<SshRun> => {
+        try {
+          const stdout = execFileSync("/bin/sh", ["-c", script], {
+            encoding: "utf8",
+            timeout: 2000,
+            env: { HOME: dir, PATH: process.env.PATH },
+          });
+          return {
+            stdout: `welcome banner\n${stdout}logout\n`,
+            code: 0,
+            stderr: "",
+          };
+        } catch (error) {
+          const status =
+            typeof error === "object" &&
+            error !== null &&
+            "status" in error &&
+            typeof error.status === "number"
+              ? error.status
+              : 1;
+          return { stdout: "", code: status, stderr: "" };
+        }
+      };
+      try {
+        const link = join(dir, "escape");
+        symlinkSync(outside, link);
+        const file = join(dir, "file.txt");
+        writeFileSync(file, "x");
+        const embedded = join(dir, "line\nbreak");
+        mkdirSync(embedded);
+        const trailing = join(dir, "trail\n");
+        mkdirSync(trailing);
+
+        expect(await resolveShellRealpath(link, runSh)).toBe(realOutside);
+        expect(await resolveShellRealpath(file, runSh)).toBeNull();
+        expect(
+          await resolveShellRealpath(join(dir, "missing"), runSh),
+        ).toBeNull();
+        expect(await resolveShellRealpath(embedded, runSh)).toBeNull();
+        expect(await resolveShellRealpath(trailing, runSh)).toBeNull();
+        expect(
+          await resolveShellRealpath(link, async () => {
+            throw new Error("ssh offline");
+          }),
+        ).toBeNull();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(outside, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe("SshHosts decomposed modules, git subcommand detection, and session SQL", () => {
@@ -715,125 +729,171 @@ describe("SshHosts decomposed modules, git subcommand detection, and session SQL
     expect(runtimes.inventory("claude")).toBeUndefined();
   });
 
-  it("Machine.realpath resolves symlinks locally and over SSH (daemon realPath + legacy shell fallback)", async () => {
-    const { dir, db, store, hosts } = makeTestHost();
-    const realDir = realpathSync(dir);
-    const wire = createWire({ warn: () => undefined });
-    const projects = new Projects(store);
-    const primary: MachineDeps["primary"] = {
-      id: "primary",
-      kind: "primary",
-      name: "local",
-      status: "online",
-      fingerprint: null,
-      home: realDir,
-      os: "linux",
-      createdAt: 0,
-      lastSeenAt: 0,
-    };
-    const places = new Places({
-      store,
-      wire,
-      projects,
-      machineId: primary.id,
-      home: realDir,
-      os: "linux",
-      ssh: hosts,
-    });
-    const deps: MachineDeps = {
-      primary,
-      places,
-      projects,
-      git: "git",
-      worktreesDir: join(realDir, "worktrees"),
-      agentsHome: join(realDir, "agents"),
-      ssh: hosts,
-      warn: () => undefined,
-    };
+  it("exposes narrow H -> T availability (machineId, standing, generation, failureKind) and resets generation on host target swap", () => {
+    const { db, hosts } = makeTestHost();
     try {
-      const target = join(realDir, "target");
-      const project = join(realDir, "project");
-      mkdirSync(target, { recursive: true });
-      mkdirSync(project, { recursive: true });
-      const linkDir = join(project, "escape");
-      symlinkSync(target, linkDir);
-      const regularFile = join(project, "file.txt");
-      writeFileSync(regularFile, "x");
-      const brokenLink = join(project, "broken");
-      symlinkSync(join(realDir, "missing-target"), brokenLink);
-
-      // 1. Local machine realpath
-      const localMachine = machineAt(primary.id, deps);
-      expect(await localMachine.realpath("~/project/escape")).toBe(target);
-      expect(await localMachine.realpath(regularFile)).toBeNull();
-      expect(await localMachine.realpath(brokenLink)).toBeNull();
-      expect(await localMachine.realpath(join(realDir, "nope"))).toBeNull();
-      expect(await localMachine.realpath("relative/path")).toBeNull();
-      expect(await localMachine.realpath(`${linkDir}\0`)).toBeNull();
-
-      // 2. SSH machine: daemon/shell fast path with realPath (zero ssh.run fallback calls)
-      const { record } = hosts.add({ host: "box.example", username: "dev" });
-      vi.spyOn(hosts, "rules").mockResolvedValue(
-        new PathRules("posix", realDir),
-      );
-      const placeSpy = vi.spyOn(places, "place").mockResolvedValue({
-        path: linkDir,
-        display: "~/project/escape",
-        exists: true,
-        directory: true,
-        realPath: target,
+      expect(hosts.availability("missing-machine")).toEqual({
+        machineId: "missing-machine",
+        standing: "down",
+        generation: 0,
+        failureKind: null,
       });
-      const runSpy = vi
-        .spyOn(hosts, "run")
-        .mockImplementation(async (_rec, script) => {
-          const stdout = execFileSync("/bin/sh", ["-c", script], {
-            encoding: "utf8",
-            timeout: 2000,
-            env: { HOME: realDir, PATH: process.env.PATH },
-          });
-          return { code: 0, stdout: `banner\n${stdout}`, stderr: "" };
-        });
 
-      const sshMachine = machineAt(record.machineId, deps);
-      expect(await sshMachine.realpath("~/project/escape")).toBe(target);
-      expect(runSpy).not.toHaveBeenCalled();
+      const { record } = hosts.add({
+        host: "box-a.example",
+        username: "dev",
+        label: "Box A",
+      });
+      expect(hosts.availability(record.machineId)).toEqual({
+        machineId: record.machineId,
+        standing: "down",
+        generation: 0,
+        failureKind: null,
+      });
 
-      // 3. SSH machine returns null when place.resolve says file/missing (no ssh.run call)
-      placeSpy.mockResolvedValueOnce({
-        path: regularFile,
-        display: "~/project/file.txt",
-        exists: true,
-        directory: false,
-      });
-      expect(await sshMachine.realpath("~/project/file.txt")).toBeNull();
-      expect(runSpy).not.toHaveBeenCalled();
+      // Renaming label alone preserves the machine identity and link; swapping host target forgets old link cleanly.
+      const renamed = hosts.update(record.id, { label: "Box A Renamed" });
+      expect(renamed.machineId).toBe(record.machineId);
+      expect(renamed.updatedAt).toBeGreaterThanOrEqual(record.updatedAt);
 
-      // 4. Older SSH daemon omitting realPath: falls back to fenced `cd -P && pwd -P`
-      placeSpy.mockResolvedValueOnce({
-        path: linkDir,
-        display: "~/project/escape",
-        exists: true,
-        directory: true,
+      const swapped = hosts.update(record.id, { host: "box-b.example" });
+      expect(swapped.host).toBe("box-b.example");
+      expect(hosts.standing(swapped.machineId)).toBe("down");
+      expect(hosts.availability(swapped.machineId)).toEqual({
+        machineId: swapped.machineId,
+        standing: "down",
+        generation: 0,
+        failureKind: null,
       });
-      expect(await sshMachine.realpath("~/project/escape")).toBe(target);
-      expect(runSpy).toHaveBeenCalledTimes(1);
-
-      // 5. Fallback fails closed when ssh.run prints no valid fence or fails
-      placeSpy.mockResolvedValueOnce({
-        path: linkDir,
-        display: "~/project/escape",
-        exists: true,
-        directory: true,
-      });
-      runSpy.mockResolvedValueOnce({
-        code: 0,
-        stdout: "untrusted banner only\n",
-        stderr: "",
-      });
-      expect(await sshMachine.realpath("~/project/escape")).toBeNull();
     } finally {
       hosts.dispose();
       db.close();
     }
   });
+
+  // Runs `/bin/sh` with POSIX symlinks and `PathRules("posix")`.
+  it.skipIf(process.platform === "win32")(
+    "Machine.realpath resolves symlinks locally and over SSH (daemon realPath + legacy shell fallback)",
+    async () => {
+      const { dir, db, store, hosts } = makeTestHost();
+      const realDir = realpathSync(dir);
+      const wire = createWire({ warn: () => undefined });
+      const projects = new Projects(store);
+      const primary: MachineDeps["primary"] = {
+        id: "primary",
+        kind: "primary",
+        name: "local",
+        status: "online",
+        fingerprint: null,
+        home: realDir,
+        os: "linux",
+        createdAt: 0,
+        lastSeenAt: 0,
+      };
+      const places = new Places({
+        store,
+        wire,
+        projects,
+        machineId: primary.id,
+        home: realDir,
+        os: "linux",
+        ssh: hosts,
+      });
+      const deps: MachineDeps = {
+        primary,
+        places,
+        projects,
+        git: "git",
+        worktreesDir: join(realDir, "worktrees"),
+        agentsHome: join(realDir, "agents"),
+        ssh: hosts,
+        warn: () => undefined,
+      };
+      try {
+        const target = join(realDir, "target");
+        const project = join(realDir, "project");
+        mkdirSync(target, { recursive: true });
+        mkdirSync(project, { recursive: true });
+        const linkDir = join(project, "escape");
+        symlinkSync(target, linkDir);
+        const regularFile = join(project, "file.txt");
+        writeFileSync(regularFile, "x");
+        const brokenLink = join(project, "broken");
+        symlinkSync(join(realDir, "missing-target"), brokenLink);
+
+        // 1. Local machine realpath
+        const localMachine = machineAt(primary.id, deps);
+        expect(await localMachine.realpath("~/project/escape")).toBe(target);
+        expect(await localMachine.realpath(regularFile)).toBeNull();
+        expect(await localMachine.realpath(brokenLink)).toBeNull();
+        expect(await localMachine.realpath(join(realDir, "nope"))).toBeNull();
+        expect(await localMachine.realpath("relative/path")).toBeNull();
+        expect(await localMachine.realpath(`${linkDir}\0`)).toBeNull();
+
+        // 2. SSH machine: daemon/shell fast path with realPath (zero ssh.run fallback calls)
+        const { record } = hosts.add({ host: "box.example", username: "dev" });
+        vi.spyOn(hosts, "rules").mockResolvedValue(
+          new PathRules("posix", realDir),
+        );
+        const placeSpy = vi.spyOn(places, "place").mockResolvedValue({
+          path: linkDir,
+          display: "~/project/escape",
+          exists: true,
+          directory: true,
+          realPath: target,
+        });
+        const runSpy = vi
+          .spyOn(hosts, "run")
+          .mockImplementation(async (_rec, script) => {
+            const stdout = execFileSync("/bin/sh", ["-c", script], {
+              encoding: "utf8",
+              timeout: 2000,
+              env: { HOME: realDir, PATH: process.env.PATH },
+            });
+            return { code: 0, stdout: `banner\n${stdout}`, stderr: "" };
+          });
+
+        const sshMachine = machineAt(record.machineId, deps);
+        expect(await sshMachine.realpath("~/project/escape")).toBe(target);
+        expect(runSpy).not.toHaveBeenCalled();
+
+        // 3. SSH machine returns null when place.resolve says file/missing (no ssh.run call)
+        placeSpy.mockResolvedValueOnce({
+          path: regularFile,
+          display: "~/project/file.txt",
+          exists: true,
+          directory: false,
+        });
+        expect(await sshMachine.realpath("~/project/file.txt")).toBeNull();
+        expect(runSpy).not.toHaveBeenCalled();
+
+        // 4. Older SSH daemon omitting realPath: falls back to fenced `cd -P && pwd -P`
+        placeSpy.mockResolvedValueOnce({
+          path: linkDir,
+          display: "~/project/escape",
+          exists: true,
+          directory: true,
+        });
+        expect(await sshMachine.realpath("~/project/escape")).toBe(target);
+        expect(runSpy).toHaveBeenCalledTimes(1);
+
+        // 5. Fallback fails closed when ssh.run prints no valid fence or fails
+        placeSpy.mockResolvedValueOnce({
+          path: linkDir,
+          display: "~/project/escape",
+          exists: true,
+          directory: true,
+        });
+        runSpy.mockResolvedValueOnce({
+          code: 0,
+          stdout: "untrusted banner only\n",
+          stderr: "",
+        });
+        expect(await sshMachine.realpath("~/project/escape")).toBeNull();
+      } finally {
+        hosts.dispose();
+        db.close();
+      }
+    },
+  );
 });

@@ -2,7 +2,7 @@ import { createArtifactLayout } from "./artifact-layout.mjs";
 import { core } from "./core.gen.mjs";
 import { createMcpAria } from "./mcp-aria.mjs";
 import { createMemoryPrecheck } from "./memory.mjs";
-import { createSshLexer } from "./ssh-lexer.mjs";
+import { createSsh } from "./ssh.mjs";
 import { createTaskRules } from "./tasks.mjs";
 import { createUsageAdapters } from "./usage-counters.mjs";
 import { factory } from "./wasm.mjs";
@@ -10,14 +10,6 @@ import { createWorkspace } from "./workspace.mjs";
 
 const instantiate = factory(core);
 const shared = instantiate();
-
-export const {
-  taskQueuedDecision,
-  taskPendingDecision,
-  taskRecoveryDecision,
-  taskAwayDecision,
-  workspaceCleanupVerdict,
-} = createTaskRules(shared);
 
 function allocate(api, length) {
   const ptr = api.blood_alloc(length, 16) >>> 0;
@@ -564,9 +556,15 @@ function fitDiff(diff, items) {
 
 export const {
   memoryEstimateTokens,
+  memoryHasRecallCue,
+  memoryFilterMandatoryIdentifiers,
+  memoryFindIdentifier,
+  memoryExtractTerms,
+  memoryBuildSnippet,
+  memoryFormatClues,
   memoryCountIndependentHits,
   memoryRankCandidates,
-} = createMemoryPrecheck({ withBuffer, withText });
+} = createMemoryPrecheck({ shared, allocate, withBuffer, liveView });
 
 function mediaFormat(mime) {
   return withText(0, mime, "", (api, ptr) => api.yuki_format(ptr, mime.length));
@@ -580,11 +578,25 @@ export function validMediaHeader(bytes, contentType) {
   });
 }
 
-export const splitSshArguments = createSshLexer({
+export const {
+  splitSshArguments,
+  parseSshConfigDirective,
+  parseSshIncludeDirective,
+  parseSshConfigBlocks,
+  parseSshGOutputRaw,
+  sshIsRetryableFailureKind,
+  sshNextLadderDelayMs,
+  sshAttemptFailure,
+  sshConnectionDrop,
+  sshClockRemainingMs,
+  sshReadyPoll,
+  sshStatusFlags,
+} = createSsh({
   shared,
   allocate,
   withText,
   liveView,
+  scratch,
 });
 
 export function rasterFrame(bytes, mime, crc32) {
@@ -637,7 +649,37 @@ export const {
   splitRemoteShortName,
   resolveDefaultRemoteCandidate,
   selectFallbackNonTaskRemote,
-} = createWorkspace({ withText });
+  classifyComparisonDecision,
+  classifyComparisonHead,
+  classifyMergeBaseOutput,
+  selectFetchRemote,
+  isValidBranchRef,
+  isValidRemoteFetchTarget,
+  isTaskBranchName,
+  classifyBaseSyncKind,
+  parseUpstreamTrackingRef,
+  classifyLocalBranchAncestry,
+  filterIgnoredFiles,
+  isRegenerableIgnoredEntry,
+  rankAtRiskPaths,
+  gitCleanupCounts,
+} = createWorkspace({ shared, withText });
 
 export const { trimIncompleteUtf8Length, artifactPartPath, artifactLayout } =
   createArtifactLayout({ shared, withBuffer, scratch, liveView });
+
+export const {
+  taskQueuedDecision,
+  taskPendingDecision,
+  taskRecoveryDecision,
+  taskAwayDecision,
+  taskSettlementDecision,
+  workspaceCleanupVerdict,
+  workspaceManualVerdict,
+  taskGraphEdgeState,
+  taskGraphDerive,
+  taskGraphGate,
+  taskGraphGatePacked,
+  taskGraphPropagate,
+  taskGraphCheckMutation,
+} = createTaskRules({ shared, withBuffer, scratch });

@@ -1,16 +1,22 @@
 import {
+  classifyBaseSyncKind,
+  classifyLocalBranchAncestry,
+  isTaskBranchName,
+  isValidBranchRef,
+  isValidRemoteFetchTarget,
   parseRemoteRefs,
+  parseUpstreamTrackingRef,
   resolveDefaultRemoteCandidate,
   selectFallbackNonTaskRemote,
   splitRemoteShortName,
+  type NativeBaseSyncKind,
+  type NativeLocalBranchAncestry,
   type NativeRemoteCandidate,
 } from "@yuki/native";
-import { isTaskBranchName, taskNumberFromBranch } from "./branches";
+import { taskNumberFromBranch } from "./branches";
 import {
   classifyRemoteGitFailure,
   classifyRemoteGitOutput,
-  hasAsciiControl,
-  isValidBranchRef,
   nonInteractiveRemoteGitArgs,
 } from "./remote-git";
 import { REMOTE_PREFIX, type RemoteRefs } from "./workspace-comparison";
@@ -27,19 +33,15 @@ import type {
   WorktreeBaseSync,
 } from "./worktree-types";
 
-export type BaseSyncInputKind =
-  | "default"
-  | "task_branch"
-  | "tag_ref"
-  | "local_ref"
-  | "remote_ref"
-  | "unqualified";
+export type BaseSyncInputKind = NativeBaseSyncKind;
+export type LocalBranchAncestry = NativeLocalBranchAncestry;
 
-export type LocalBranchAncestry =
-  | "up_to_date"
-  | "fast_forwarded"
-  | "local_ahead"
-  | "diverged";
+export {
+  classifyBaseSyncKind,
+  classifyLocalBranchAncestry,
+  isValidRemoteFetchTarget,
+  parseUpstreamTrackingRef,
+} from "@yuki/native";
 
 /** Parse `git remote` stdout into trimmed, non-empty remote names. */
 export function parseRemoteNames(stdout: string): string[] {
@@ -59,90 +61,6 @@ export function parseRemoteTrackingRefs(
     return { remotes, refs: new Map(), defaults: new Map() };
   }
   return { remotes, ...parseRemoteRefs(refsStdout) };
-}
-
-/** Validate a remote fetch target before interpolating it into a Git refspec. */
-export function isValidRemoteFetchTarget(target: {
-  readonly remote: string;
-  readonly remoteBranch: string;
-  readonly trackingRef: string;
-}): boolean {
-  const { remote, remoteBranch, trackingRef } = target;
-  return (
-    remote !== "" &&
-    !remote.startsWith("-") &&
-    !hasAsciiControl(remote) &&
-    isValidBranchRef(remoteBranch) &&
-    trackingRef.startsWith(REMOTE_PREFIX) &&
-    isValidBranchRef(trackingRef.slice(REMOTE_PREFIX.length))
-  );
-}
-
-/** Parse `git for-each-ref --format=%(refname)\t%(upstream) refs/heads/<branch>` or fall back to default tracking ref. */
-export function parseUpstreamTrackingRef(
-  stdout: string,
-  localBranch: string,
-  remote: string,
-  remoteBranch: string,
-): string {
-  const fullHead = `refs/heads/${localBranch}`;
-  for (const line of stdout.split("\n")) {
-    const [name, upstream] = line.split("\t");
-    if (
-      name === fullHead &&
-      upstream !== undefined &&
-      upstream !== "" &&
-      upstream.startsWith(REMOTE_PREFIX)
-    ) {
-      return upstream;
-    }
-  }
-  return `${REMOTE_PREFIX}${remote}/${remoteBranch}`;
-}
-
-/** Route an explicit or omitted `from` base specification into its resolution strategy. */
-export function classifyBaseSyncKind(
-  from: string | undefined,
-  baseTaskNumber?: number,
-): BaseSyncInputKind {
-  if (from === undefined || from === "") {
-    return "default";
-  }
-  if (
-    baseTaskNumber !== undefined ||
-    taskNumberFromBranch(from) !== undefined
-  ) {
-    return "task_branch";
-  }
-  if (from.startsWith("refs/tags/")) {
-    return "tag_ref";
-  }
-  if (from.startsWith("refs/heads/")) {
-    return "local_ref";
-  }
-  if (from.startsWith(REMOTE_PREFIX)) {
-    return "remote_ref";
-  }
-  return "unqualified";
-}
-
-/** Classify local vs remote commit ancestry for `pull --ff-only` worktree start semantics. */
-export function classifyLocalBranchAncestry(input: {
-  readonly localOid: string;
-  readonly remoteOid: string;
-  readonly localIsAncestorOfRemote: boolean;
-  readonly remoteIsAncestorOfLocal: boolean;
-}): LocalBranchAncestry {
-  if (input.localOid === input.remoteOid) {
-    return "up_to_date";
-  }
-  if (input.localIsAncestorOfRemote) {
-    return "fast_forwarded";
-  }
-  if (input.remoteIsAncestorOfLocal) {
-    return "local_ahead";
-  }
-  return "diverged";
 }
 
 /**

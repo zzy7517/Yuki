@@ -139,7 +139,11 @@ export function worktreeHandlers(
           : { base: String(params.base) }),
         discardChanges: flag(params.discardChanges),
         deleteBranch: flag(params.deleteBranch),
+        keepIgnoredFiles: flag(params.keepIgnoredFiles),
       });
+      if (taken.result === "kept" && taken.why === "ignored-files") {
+        return { result: "kept", why: "ignored-files" };
+      }
       // Return branch details only for a requested deletion.
       return taken.result === "removed" && params.deleteBranch === true
         ? taken

@@ -32,7 +32,10 @@ const git = (cwd: string, ...args: string[]) =>
 let root: string, web: string, work: string, api: string;
 let db: ReturnType<typeof openDatabase>;
 const chat = { conversationId: "portal" };
-function start(base?: { baseBranch: string; baseTaskNumber?: number }) {
+function start(
+  base?: { baseBranch: string; baseTaskNumber?: number },
+  extraDir?: { id: string; path: string },
+) {
   db = openDatabase(join(root, "settings.sqlite"));
   applyMigrations(
     db,
@@ -41,6 +44,7 @@ function start(base?: { baseBranch: string; baseTaskNumber?: number }) {
   const directories = [
     { id: "web", machineId: "local", path: web },
     { id: "api", machineId: "ssh", path: api },
+    ...(extraDir ? [{ ...extraDir, machineId: "local" }] : []),
   ];
   return new TaskWorkspace({
     settings: new Settings(new Store(db)),
@@ -49,7 +53,12 @@ function start(base?: { baseBranch: string; baseTaskNumber?: number }) {
       projectId: "portal",
       ...base,
       workspaceMode: "worktree",
-      workspaces: [{ directoryId: "web", path: work }],
+      workspaces: [
+        { directoryId: "web", path: work },
+        ...(extraDir
+          ? [{ directoryId: extraDir.id, path: extraDir.path }]
+          : []),
+      ],
     }),
     chat: (id) => ({
       projectId: id,
@@ -483,5 +492,62 @@ it("aligns automatic comparison to project default remote branch even if recorde
     state: "merged",
     ahead: 0,
     behind: 0,
+  });
+});
+
+it("handles same-name tags, hidden untracked files under showUntrackedFiles=no, and shallow history consistently on host", async () => {
+  // Same-name tag `main` pointing at an earlier commit must not shadow `origin/main`.
+  git(work, "tag", "main");
+  commit(work, "a", "ahead of main");
+  git(work, "config", "status.showUntrackedFiles", "no");
+  writeFileSync(join(work, ".hidden-note"), "secret\nline2\n");
+
+  const snap = await panel.status("task", "web", false);
+  expect(snap.comparison).toMatchObject({
+    target: "origin/main",
+    state: "ahead",
+    ahead: 1,
+    behind: 0,
+  });
+  expect(snap.changes).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        path: ".hidden-note",
+        change: "untracked",
+        plus: 2,
+        minus: 0,
+      }),
+    ]),
+  );
+  const hiddenDiff = await panel.diff("task", ".hidden-note", undefined, "web");
+  expect(hiddenDiff).toMatchObject({
+    path: ".hidden-note",
+    change: "untracked",
+    plus: 2,
+    minus: 0,
+  });
+
+  // Shallow clone with disjoint tip beyond depth=1 reports `unrelated`, never falsely `merged`.
+  const shallow = join(root, "shallow-web");
+  commit(web, "b", "move main forward 1");
+  git(root, "clone", "-q", "--depth=1", `file://${web}`, shallow);
+  git(shallow, "checkout", "-q", "-b", "shallow-topic");
+  commit(shallow, "s", "shallow commit");
+  commit(web, "c", "move main forward 2");
+  commit(web, "d", "move main forward 3");
+  git(
+    shallow,
+    "fetch",
+    "-q",
+    "--depth=1",
+    "origin",
+    "+refs/heads/main:refs/remotes/origin/main",
+  );
+  db.close();
+  panel = start(undefined, { id: "shallow", path: shallow });
+  const shallowSnap = await panel.status("task", "shallow", false);
+  expect(shallowSnap.comparison).toMatchObject({
+    target: "origin/main",
+    state: "unrelated",
   });
 });
