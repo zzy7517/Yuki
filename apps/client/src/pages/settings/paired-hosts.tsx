@@ -1,4 +1,3 @@
-import type { PairedAddress } from "../../services/paired-connection";
 import { platform, signal, type JSX } from "nsh";
 import { uiText } from "../../i18n";
 import { defaultAddress, type HostAddress, useHost } from "../../services/host";
@@ -22,7 +21,7 @@ import { startLocalHost } from "../connection/local-host";
 export function PairedHosts(props: { phone: boolean }): JSX.Element {
   const host = useHost();
   const { saved, failed } = createSavedHosts();
-  const forgetting = signal<PairedAddress | undefined>();
+  const forgetting = signal<string>();
   const mode = connectionMode(platform.os);
   const canReturn = mode !== "mobile-pair";
   const pairing = createPairingInput((target) => {
@@ -49,14 +48,10 @@ export function PairedHosts(props: { phone: boolean }): JSX.Element {
     }
   }
 
-  async function forget(target: PairedAddress): Promise<void> {
+  async function forget(hostId: string): Promise<void> {
     try {
-      await forgetPair(target.relay.relayHostId);
-      saved.set(
-        saved().filter(
-          (item) => item.relay.relayHostId !== target.relay.relayHostId,
-        ),
-      );
+      await forgetPair(hostId);
+      saved.set(saved().filter((item) => item.relay.relayHostId !== hostId));
     } catch {
       failed.set(true);
     } finally {
@@ -109,7 +104,7 @@ export function PairedHosts(props: { phone: boolean }): JSX.Element {
               <Button
                 label={uiText("devboxForget")}
                 onPress={() => {
-                  forgetting.set(item());
+                  forgetting.set(item().relay.relayHostId);
                 }}
               />
               <If
@@ -171,14 +166,14 @@ export function PairedHosts(props: { phone: boolean }): JSX.Element {
           </If>
         </If>
         <If when={forgetting()}>
-          {(target) => (
+          {(hostId) => (
             <ConfirmDialog
               title={uiText("devboxForget")}
               description={uiText("devboxForgetHint")}
               confirmLabel={uiText("devboxForget")}
               tone="danger"
               phone={props.phone}
-              onConfirm={() => void forget(target())}
+              onConfirm={() => void forget(hostId())}
               onClose={() => {
                 forgetting.set(undefined);
               }}
