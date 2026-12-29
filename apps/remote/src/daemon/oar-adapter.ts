@@ -757,6 +757,216 @@ export async function createOarAdapter(
       return { accepted: true, sessionId: session.hostId, turnId };
     }
 
+    if (method === "driver.steer") {
+      const sessionId =
+        typeof params.sessionId === "string" ? params.sessionId : "";
+      const text = typeof params.text === "string" ? params.text : "";
+      const session = findManaged(sessionId);
+      if (session === undefined) {
+        throw new Refused(
+          ErrorCode.unknown_session,
+          `unknown session '${sessionId}'`,
+        );
+      }
+      if (text === "") {
+        throw badRequest("driver.steer requires non-empty text");
+      }
+      if (session.session.steer === undefined) {
+        return {
+          kind: "rejected",
+          code: "unsupported",
+          reason: "runtime session does not support steer",
+        };
+      }
+      if (session.activeTurnId === null) {
+        return {
+          kind: "rejected",
+          code: "not_running",
+          reason: "no active turn to steer",
+        };
+      }
+      try {
+        const res = await session.session.steer(text);
+        if (res.kind === "rejected") {
+          return {
+            kind: "rejected",
+            code: res.code,
+            reason: redactAdapterSecrets(res.reason),
+          };
+        }
+        return {
+          kind: "accepted",
+          sessionId: session.hostId,
+          turnId: session.activeTurnId,
+        };
+      } catch (error) {
+        return {
+          kind: "rejected",
+          code: "runtime_error",
+          reason: redactAdapterSecrets(
+            error instanceof Error ? error.message : String(error),
+          ),
+        };
+      }
+    }
+
+    if (method === "driver.compact") {
+      const sessionId =
+        typeof params.sessionId === "string" ? params.sessionId : "";
+      const session = findManaged(sessionId);
+      if (session === undefined) {
+        throw new Refused(
+          ErrorCode.unknown_session,
+          `unknown session '${sessionId}'`,
+        );
+      }
+      if (session.session.compact === undefined) {
+        return {
+          kind: "rejected",
+          code: "unsupported",
+          reason: "runtime session does not support compact",
+        };
+      }
+      if (session.activeTurnId !== null) {
+        return {
+          kind: "rejected",
+          code: "busy",
+          reason: "cannot compact while a turn is running",
+        };
+      }
+      try {
+        const outcome = await session.session.compact();
+        if (outcome.kind === "rejected") {
+          return {
+            kind: "rejected",
+            code: outcome.code,
+            reason: redactAdapterSecrets(outcome.reason),
+          };
+        }
+        return {
+          kind: outcome.kind,
+          sessionId: session.hostId,
+        };
+      } catch (error) {
+        return {
+          kind: "rejected",
+          code: "runtime_error",
+          reason: redactAdapterSecrets(
+            error instanceof Error ? error.message : String(error),
+          ),
+        };
+      }
+    }
+
+    if (method === "driver.stopTask") {
+      const sessionId =
+        typeof params.sessionId === "string" ? params.sessionId : "";
+      const taskId = typeof params.taskId === "string" ? params.taskId : "";
+      const session = findManaged(sessionId);
+      if (session === undefined) {
+        throw new Refused(
+          ErrorCode.unknown_session,
+          `unknown session '${sessionId}'`,
+        );
+      }
+      if (taskId === "") {
+        throw badRequest("driver.stopTask requires taskId");
+      }
+      if (session.session.stopTask === undefined) {
+        return {
+          kind: "rejected",
+          code: "unsupported",
+          reason: "runtime session does not support stopTask",
+        };
+      }
+      try {
+        const outcome = await session.session.stopTask(taskId);
+        if (outcome.kind === "rejected") {
+          return {
+            kind: "rejected",
+            code: outcome.code,
+            reason: redactAdapterSecrets(outcome.reason),
+          };
+        }
+        return {
+          kind: "accepted",
+          sessionId: session.hostId,
+          taskId,
+        };
+      } catch (error) {
+        return {
+          kind: "rejected",
+          code: "runtime_error",
+          reason: redactAdapterSecrets(
+            error instanceof Error ? error.message : String(error),
+          ),
+        };
+      }
+    }
+
+    if (
+      method === "driver.goalSet" ||
+      method === "driver.goalRead" ||
+      method === "driver.goalClear"
+    ) {
+      const sessionId =
+        typeof params.sessionId === "string" ? params.sessionId : "";
+      const session = findManaged(sessionId);
+      if (session === undefined) {
+        throw new Refused(
+          ErrorCode.unknown_session,
+          `unknown session '${sessionId}'`,
+        );
+      }
+      if (session.session.goal === undefined) {
+        return {
+          kind: "rejected",
+          code: "unsupported",
+          reason: "runtime session does not support goals",
+        };
+      }
+      try {
+        const goal = session.session.goal;
+        let outcome =
+          method === "driver.goalSet"
+            ? await goal.set({
+                objective:
+                  typeof params.objective === "string" ? params.objective : "",
+                ...(typeof params.status === "string" &&
+                params.status.trim() !== ""
+                  ? { status: params.status.trim() }
+                  : {}),
+                ...(typeof params.tokenBudget === "number" &&
+                Number.isInteger(params.tokenBudget) &&
+                params.tokenBudget > 0
+                  ? { tokenBudget: params.tokenBudget }
+                  : {}),
+              })
+            : null;
+        outcome ??=
+          method === "driver.goalRead" ? await goal.read() : await goal.clear();
+        if (outcome.kind === "rejected") {
+          return {
+            kind: "rejected",
+            code: outcome.code,
+            reason: redactAdapterSecrets(outcome.reason),
+          };
+        }
+        return {
+          kind: "accepted",
+          sessionId: session.hostId,
+        };
+      } catch (error) {
+        return {
+          kind: "rejected",
+          code: "runtime_error",
+          reason: redactAdapterSecrets(
+            error instanceof Error ? error.message : String(error),
+          ),
+        };
+      }
+    }
+
     if (method === "driver.answerApproval") {
       const sessionId =
         typeof params.sessionId === "string" ? params.sessionId : "";

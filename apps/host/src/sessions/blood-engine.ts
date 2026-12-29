@@ -635,9 +635,9 @@ function parseBloodCapabilities(raw: unknown): BloodSessionCapabilities {
       steer: false,
       queue: true,
       withdraw: true,
-      stopTask: true,
-      compact: true,
-      goal: true,
+      stopTask: false,
+      compact: false,
+      goal: false,
       resume: false,
     };
   }
@@ -645,9 +645,9 @@ function parseBloodCapabilities(raw: unknown): BloodSessionCapabilities {
     steer: readBool(raw, "steer") === true,
     queue: readBool(raw, "queue") !== false,
     withdraw: readBool(raw, "withdraw") !== false,
-    stopTask: readBool(raw, "stopTask") !== false,
-    compact: readBool(raw, "compact") !== false,
-    goal: readBool(raw, "goal") !== false,
+    stopTask: readBool(raw, "stopTask") === true,
+    compact: readBool(raw, "compact") === true,
+    goal: readBool(raw, "goal") === true,
     resume: readBool(raw, "resume") === true,
   };
 }
@@ -1349,6 +1349,30 @@ export class BloodSessionClient {
         }
         this.#onStateChange?.(sessionId);
       }),
+      program.on("session.heldFailed", (params) => {
+        if (this.#program !== program) {
+          return;
+        }
+        const connGen = readNum(params, "connGen");
+        if (
+          connGen !== null &&
+          this.#connGen > 0 &&
+          connGen !== this.#connGen
+        ) {
+          return;
+        }
+        const sessionId = readStr(params, "sessionId");
+        const holdId = readStr(params, "holdId");
+        if (sessionId === null || holdId === null) {
+          return;
+        }
+        const error = readStr(params, "error") ?? "failed to dispatch hold";
+        this.#dropHeldWaiter(sessionId, holdId, {
+          end: { status: "failed", error },
+          rows: [],
+        });
+        this.#onStateChange?.(sessionId);
+      }),
       program.on("session.goalUpdated", (params) => {
         if (this.#program !== program) {
           return;
@@ -2020,6 +2044,7 @@ export class BloodSessionClient {
     text: string,
     holdId: string,
     hooks: {
+      readonly holdOnly?: boolean | undefined;
       readonly onStart?:
         | ((start: { runFrom: number; sessionId: string }) => void)
         | undefined;
@@ -2057,11 +2082,21 @@ export class BloodSessionClient {
     }
     map.set(holdId, waiter);
     try {
-      const reply: unknown = await program.control({
-        sessionId: nativeId,
-        op: "queue",
-        args: { input: text, options: { inputId: holdId } },
-      });
+      const reply: unknown = await callExtensionRpc(
+        program,
+        "session.control",
+        {
+          sessionId: nativeId,
+          op: "queue",
+          args: {
+            input: text,
+            options: {
+              inputId: holdId,
+              ...(hooks.holdOnly === true ? { holdOnly: true } : {}),
+            },
+          },
+        },
+      );
       const parsed = isPlainRecord(reply) ? reply : {};
       if (readStr(parsed, "kind") !== "accepted") {
         this.#dropHeldWaiter(record.id, holdId, {

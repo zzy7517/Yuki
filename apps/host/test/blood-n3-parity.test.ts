@@ -826,77 +826,91 @@ describe.skipIf(process.platform === "win32")(
           5000,
         );
 
-        // 2. Goals (`sessions.setGoal` / `readGoal` / `sessions.clearGoal` + `/goal` command).
-        const setRes = await client.call<{ set: boolean }>(
+        // 2. Honest fail-closed capabilities on ACP across `session.start`, `session.attach`, AND `session.members`:
+        //    ACP lacks `steer`, `compact`, `stopTask`, and `goal` -> MUST advertise `false` everywhere and
+        //    fail closed with ZERO fake in-memory success and ZERO RPCs sent to the ACP subprocess!
+        const acpCaps = requirePresent(
+          sessions.blood.capabilitiesOf(sessionId),
+          "acp caps",
+        );
+        expect(acpCaps.steer).toBe(false);
+        expect(acpCaps.compact).toBe(false);
+        expect(acpCaps.stopTask).toBe(false);
+        expect(acpCaps.goal).toBe(false);
+
+        const brokerProg = requirePresent(
+          host.localDaemon?.program,
+          "broker prog",
+        );
+        const acpNativeId = requirePresent(record.nativeId, "acp nativeId");
+        const membersReply = await rawBrokerRequest(
+          brokerProg,
+          "session.members",
+          { sessionId: acpNativeId },
+        );
+        expect(membersReply).toMatchObject({
+          capabilities: {
+            steer: false,
+            compact: false,
+            stopTask: false,
+            goal: false,
+          },
+        });
+        const attachStatus = await brokerProg.request("daemon.status", {});
+        const acpEntry = requirePresent(
+          attachStatus.sessions.find((s) => s.sessionId === acpNativeId),
+          "acp broker entry",
+        );
+        const attachReply = await brokerProg.request("session.attach", {
+          sessionId: acpNativeId,
+          hostId: sessionId,
+          runtimeId: "acp",
+          afterSeq: Number(Reflect.get(acpEntry, "lastSeq") ?? 0),
+        });
+        expect(attachReply).toMatchObject({
+          capabilities: {
+            steer: false,
+            compact: false,
+            stopTask: false,
+            goal: false,
+          },
+          members: {
+            steer: false,
+            compact: false,
+            stopTask: false,
+            goal: false,
+          },
+        });
+
+        const acpCountBeforeUnsupported = readJsonLines(acpLog).length;
+        const acpGoalRes = await client.call<{ set: boolean }>(
           "sessions",
           "setGoal",
-          {
-            session: sessionId,
-            objective: "Ship N3 Parity",
-            status: "active",
-            tokenBudget: 50_000,
-          },
+          { session: sessionId, objective: "Must reject on ACP" },
         );
-        expect(setRes.set).toBe(true);
-        const readGoal = await sessions.blood.readGoal(record);
-        expect(readGoal).toEqual({
-          objective: "Ship N3 Parity",
-          status: "active",
-          tokenBudget: 50_000,
-        });
-        expect(sessions.blood.goalOf(sessionId)?.objective).toBe(
-          "Ship N3 Parity",
-        );
-
-        const clearRes = await client.call<{ cleared: boolean }>(
-          "sessions",
-          "clearGoal",
-          { session: sessionId },
-        );
-        expect(clearRes.cleared).toBe(true);
-        expect(await sessions.blood.readGoal(record)).toBeNull();
+        expect(acpGoalRes.set).toBe(false);
         expect(sessions.blood.goalOf(sessionId)).toBeNull();
 
-        // Also test `/goal` interception via `sessions.run(..., { verbatim: true, hostQuestions: true })`.
-        const goalReadEmpty = await sessions.run(
-          record,
-          agent,
-          "/goal",
-          "goal",
-          {
-            verbatim: true,
-            hostQuestions: true,
-          },
-        );
-        expect(goalReadEmpty.controlText).toContain("No active goal");
-        const goalSetTurn = await sessions.run(
-          record,
-          agent,
-          "/goal Finish Blood N3",
-          "goal",
-          { verbatim: true, hostQuestions: true },
-        );
-        expect(goalSetTurn.end.status).toBe("completed");
-        const readGoalAfterSet = await sessions.blood.readGoal(record);
-        expect(readGoalAfterSet?.objective).toBe("Finish Blood N3");
-
-        // 3. Compact via `sessions.compact` (zero legacy Live/open!) -> invalidates context with `compacted`.
-        const compactRes = await sessions.compact(
+        const acpCompactRes = await sessions.compact(
           record,
           agent,
           "/compact",
           "N3Chat",
         );
-        expect(compactRes.end.status).toBe("completed");
-        const ctxAfterCompact = requirePresent(
-          sessions.get(sessionId)?.context,
-          "compacted context",
-        );
-        expect(ctxAfterCompact.reason).toBe("compacted");
-        expect(ctxAfterCompact.used).toBeNull();
-        expect(ctxAfterCompact.compactedAt).toBeGreaterThan(0);
+        expect(acpCompactRes.end.status).toBe("failed");
+        expect(sessions.get(sessionId)?.context?.used).toBe(1200);
+        expect(sessions.get(sessionId)?.context?.reason).toBeNull();
 
-        // 4. Steer (ADR-0001 fallback on non-steer ACP) + Queue / Withdraw + Auto-Drain!
+        const acpStopRes = await client.call<{ stopped: boolean }>(
+          "sessions",
+          "stopTask",
+          { session: sessionId, taskId: "nonexistent-acp-task" },
+        );
+        expect(acpStopRes.stopped).toBe(false);
+        // Zero RPCs leaked to ACP subprocess during rejected unsupported ops!
+        expect(readJsonLines(acpLog).length).toBe(acpCountBeforeUnsupported);
+
+        // 3. Steer (ADR-0001 fallback on non-steer ACP) + Queue / Withdraw + Auto-Drain + Idle `sendHeld`!
         const runningTurn = sessions.run(
           requirePresent(sessions.get(sessionId), "rec"),
           agent,
@@ -949,7 +963,27 @@ describe.skipIf(process.platform === "win32")(
         expect(hold2Started).toBe(true);
         expect(turn2Outcome.end.status).toBe("completed");
 
-        // Verify ACP agent received Turn 2 and NEVER received the withdrawn input!
+        // Idle `sendHeld` MUST actually dispatch to the live ACP subprocess & resolve HeldWaiter!
+        let idleHoldStarted = false;
+        const heldIdle = await sessions.blood.enqueue(
+          requirePresent(sessions.get(sessionId), "rec for idle hold"),
+          "delayed-turn:30:20:10:idle-sendheld-acp-ok",
+          "hold-idle-acp",
+          {
+            holdOnly: true,
+            onStart: () => {
+              idleHoldStarted = true;
+            },
+          },
+        );
+        expect(heldIdle).toBeDefined();
+        const idleLanded = await sessions.sendHeld(sessionId, "hold-idle-acp");
+        expect(idleLanded).toBe("prompted");
+        const idleOutcome = await requirePresent(heldIdle, "heldIdle").done;
+        expect(idleHoldStarted).toBe(true);
+        expect(idleOutcome.end.status).toBe("completed");
+
+        // Verify ACP agent received Turn 2 and idle sendHeld, and NEVER received the withdrawn input!
         const acpEvents = readJsonLines(acpLog);
         const promptTexts = acpEvents
           .filter((e) => e.kind === "prompt")
@@ -957,20 +991,33 @@ describe.skipIf(process.platform === "win32")(
         expect(promptTexts.some((t) => t.includes("queued-turn-2-ok"))).toBe(
           true,
         );
-        // 4. Steer-capable driver (`steer: true` via Blood OAR): mid-turn `sessions.steer` succeeds
-        //    and commits the user steer row directly through Blood `SessionEngine` + `Fold`!
+        expect(
+          promptTexts.some((t) => t.includes("idle-sendheld-acp-ok")),
+        ).toBe(true);
+        expect(
+          promptTexts.some((t) => t.includes("withdrawn-input-never-sent")),
+        ).toBe(false);
+
+        // 4. Full-capability OAR driver (`steer: true, compact: true, stopTask: true, goal: true`):
+        //    EVERY control RPC MUST reach the live OAR driver subprocess (verified via oar-calls.jsonl)!
         const steerDir = join(dir, "steer-oar");
         mkdirSync(steerDir, { recursive: true });
+        const oarCallsLog = join(steerDir, "oar-driver-calls.jsonl");
         const steerOarMod = join(steerDir, "steer-oar-runtime.cjs");
         writeFileSync(
           steerOarMod,
           `"use strict";
-module.exports = async function offlineOarSteer({ oar, kernel: kernelNs }) {
+const fs = require("node:fs");
+const CALLS_LOG = ${JSON.stringify(oarCallsLog)};
+function logCall(entry) {
+  fs.appendFileSync(CALLS_LOG, JSON.stringify(entry) + "\\n");
+}
+module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
   const { defineRuntime } = oar;
   const { createSessionKernel, sealSession } = kernelNs;
   const rt = defineRuntime({
     id: "oar-steer",
-    brand: { name: "Offline OAR Steer", icon: null },
+    brand: { name: "Offline OAR Full", icon: null },
     execution: "in-process",
     placement: "isolated",
     credentials: {
@@ -989,27 +1036,70 @@ module.exports = async function offlineOarSteer({ oar, kernel: kernelNs }) {
     session: async (_inst, _options, context) => {
       const kernel = createSessionKernel();
       kernel.opened(context ?? { requested: "auto", placement: "isolated" });
+      let currentGoal = null;
       const base = {
         id: kernel.sessionId,
         capabilities: { queue: { durable: false }, attribution: "none", images: false },
         steer: async (input) =>
-          kernel.control({ kind: "steer", input }, () => ({ kind: "accepted" })),
+          kernel.control({ kind: "steer", input }, () => {
+            logCall({ op: "steer", input });
+            return { kind: "accepted" };
+          }),
+        compact: async () => {
+          logCall({ op: "compact" });
+          const req = kernel.request("compact");
+          const resp = kernel.respond(req.id, { kind: "accepted" });
+          return { kind: "compacted", request: req, response: resp };
+        },
+        stopTask: async (taskId) =>
+          kernel.control({ kind: "stopTask", taskId }, () => {
+            logCall({ op: "stopTask", taskId });
+            return { kind: "accepted" };
+          }),
+        goal: {
+          set: async (opts) =>
+            kernel.control({ kind: "goalSet", options: opts }, () => {
+              currentGoal = opts;
+              logCall({ op: "goalSet", options: opts });
+              return { kind: "accepted" };
+            }),
+          read: async () =>
+            kernel.control({ kind: "goalRead" }, () => {
+              logCall({ op: "goalRead", goal: currentGoal });
+              return { kind: "accepted" };
+            }),
+          clear: async () =>
+            kernel.control({ kind: "goalClear" }, () => {
+              currentGoal = null;
+              logCall({ op: "goalClear" });
+              return { kind: "accepted" };
+            }),
+        },
         prompt: async (input) =>
           kernel.control({ kind: "prompt", input }, () => {
+            logCall({ op: "prompt", input });
+            if (String(input).includes("reject-hold-prompt")) {
+              return {
+                kind: "rejected",
+                code: "busy",
+                reason: "simulated driver prompt rejection",
+              };
+            }
+            const delayMs = String(input).includes("initial-steer-turn") ? 350 : 60;
             setTimeout(() => {
               kernel.frame({
                 type: "mock",
                 native: {},
                 events: [{ kind: "text_delta", text: "steer-base:" + input }],
               });
-            }, 30);
+            }, 25);
             setTimeout(() => {
               kernel.frame({
                 type: "mock",
                 native: {},
                 events: [{ kind: "turn_ended", outcome: { kind: "completed" } }],
               });
-            }, 350);
+            }, delayMs);
             return { kind: "accepted" };
           }),
         queue: async (input) =>
@@ -1052,13 +1142,10 @@ module.exports = async function offlineOarSteer({ oar, kernel: kernelNs }) {
           name: "SteerChat",
           agentIds: [agent.id],
         });
-        const steerRec = sessions.ensure(
-          { ...agent, runtime: "oar-steer" },
-          steerChat.id,
-          projectDir,
-        );
-        await sessions.blood.startSession(steerRec, {
-          driverProtocol: "oar",
+        const steerAgent = { ...agent, runtime: "oar-steer" };
+        const steerRec = sessions.ensure(steerAgent, steerChat.id, projectDir);
+        const oarLaunch = {
+          driverProtocol: "oar" as const,
           oarCommand: process.execPath,
           oarArgs: [
             "--import",
@@ -1070,8 +1157,53 @@ module.exports = async function offlineOarSteer({ oar, kernel: kernelNs }) {
             steerOarMod,
             "--no-login-shell",
           ],
+        };
+        const oarStart = await sessions.blood.startSession(steerRec, oarLaunch);
+        const oarCaps = requirePresent(
+          sessions.blood.capabilitiesOf(steerRec.id),
+          "oar caps",
+        );
+        expect(oarCaps.steer).toBe(true);
+        expect(oarCaps.compact).toBe(true);
+        expect(oarCaps.stopTask).toBe(true);
+        expect(oarCaps.goal).toBe(true);
+
+        // Verify `session.attach` and `session.members` match `session.start` 100%!
+        const oarMembers = await rawBrokerRequest(
+          brokerProg,
+          "session.members",
+          { sessionId: oarStart.nativeId },
+        );
+        expect(oarMembers).toMatchObject({
+          capabilities: {
+            steer: true,
+            compact: true,
+            stopTask: true,
+            goal: true,
+          },
         });
-        expect(sessions.blood.capabilitiesOf(steerRec.id)?.steer).toBe(true);
+        const oarAttach = await brokerProg.request("session.attach", {
+          sessionId: oarStart.nativeId,
+          hostId: steerRec.id,
+          runtimeId: "oar-steer",
+          afterSeq: oarStart.lastSeq,
+        });
+        expect(oarAttach).toMatchObject({
+          capabilities: {
+            steer: true,
+            compact: true,
+            stopTask: true,
+            goal: true,
+          },
+          members: {
+            steer: true,
+            compact: true,
+            stopTask: true,
+            goal: true,
+          },
+        });
+
+        // 4a. Real mid-turn `steer` + `sendHeld` steered branch + rejected queued hold (`session.heldFailed`)!
         const steerTurn = sessions.blood.prompt(steerRec, "initial-steer-turn");
         await until(
           () => sessions.blood.isRunning(steerRec.id),
@@ -1081,8 +1213,147 @@ module.exports = async function offlineOarSteer({ oar, kernel: kernelNs }) {
         expect(
           await sessions.steer(steerRec.id, "mid-turn-steer-injection"),
         ).toBe(true);
+
+        const heldToSteer = await sessions.enqueue(
+          steerRec.id,
+          "held-steer-injection",
+          "hold-oar-steer",
+          { chat: steerChat.id },
+        );
+        expect(heldToSteer).toBeDefined();
+        expect(await sessions.sendHeld(steerRec.id, "hold-oar-steer")).toBe(
+          "steered",
+        );
+        const heldSteerOut = await requirePresent(heldToSteer, "heldToSteer")
+          .done;
+        expect(heldSteerOut.end.status).toBe("aborted");
+
+        // Enqueue a hold whose driver prompt will be rejected on auto-dispatch -> MUST NOT wedge HeldWaiter!
+        const heldReject = await sessions.enqueue(
+          steerRec.id,
+          "reject-hold-prompt",
+          "hold-oar-reject",
+          { chat: steerChat.id },
+        );
+        expect(heldReject).toBeDefined();
+
         const steerDone = await steerTurn;
         expect(steerDone.end.status).toBe("completed");
+        const rejectedOutcome = await requirePresent(heldReject, "heldReject")
+          .done;
+        expect(rejectedOutcome.end.status).toBe("failed");
+
+        // 4b. Idle `sendHeld` on OAR dispatches real `driver.prompt` & completes cleanly!
+        let oarIdleStarted = false;
+        const heldOarIdle = await sessions.blood.enqueue(
+          steerRec,
+          "idle-oar-sendheld",
+          "hold-oar-idle",
+          {
+            holdOnly: true,
+            onStart: () => {
+              oarIdleStarted = true;
+            },
+          },
+        );
+        expect(heldOarIdle).toBeDefined();
+        expect(await sessions.sendHeld(steerRec.id, "hold-oar-idle")).toBe(
+          "prompted",
+        );
+        const oarIdleOut = await requirePresent(heldOarIdle, "heldOarIdle")
+          .done;
+        expect(oarIdleStarted).toBe(true);
+        expect(oarIdleOut.end.status).toBe("completed");
+
+        // 4c. Real Goals (`setGoal`/`readGoal`/`clearGoal` + `/goal`) forwarded to OAR driver!
+        const setRes = await client.call<{ set: boolean }>(
+          "sessions",
+          "setGoal",
+          {
+            session: steerRec.id,
+            objective: "Ship N3 Parity",
+            status: "active",
+            tokenBudget: 50_000,
+          },
+        );
+        expect(setRes.set).toBe(true);
+        expect(await sessions.blood.readGoal(steerRec)).toEqual({
+          objective: "Ship N3 Parity",
+          status: "active",
+          tokenBudget: 50_000,
+        });
+        expect(sessions.blood.goalOf(steerRec.id)?.objective).toBe(
+          "Ship N3 Parity",
+        );
+        const clearRes = await client.call<{ cleared: boolean }>(
+          "sessions",
+          "clearGoal",
+          { session: steerRec.id },
+        );
+        expect(clearRes.cleared).toBe(true);
+        expect(await sessions.blood.readGoal(steerRec)).toBeNull();
+        const goalReadEmpty = await sessions.blood.goalCommand(steerRec, "");
+        expect(
+          "controlText" in goalReadEmpty ? goalReadEmpty.controlText : "",
+        ).toContain("No active goal");
+        const goalSetCmd = await sessions.blood.goalCommand(
+          steerRec,
+          "Finish Blood N3",
+        );
+        expect("objective" in goalSetCmd ? goalSetCmd.objective : "").toBe(
+          "Finish Blood N3",
+        );
+        const readAfterCmd = await sessions.blood.readGoal(steerRec);
+        expect(readAfterCmd?.objective).toBe("Finish Blood N3");
+
+        // 4d. Real `compact` forwarded to OAR driver -> invalidates Blood context with `compacted`!
+        const compactRes = await sessions.blood.compact(
+          requirePresent(sessions.get(steerRec.id), "steer saved"),
+          "/compact",
+          oarLaunch,
+        );
+        expect(compactRes.end.status).toBe("completed");
+        const ctxAfterCompact = requirePresent(
+          sessions.get(steerRec.id)?.context,
+          "compacted context",
+        );
+        expect(ctxAfterCompact.reason).toBe("compacted");
+        expect(ctxAfterCompact.used).toBeNull();
+        expect(ctxAfterCompact.compactedAt).toBeGreaterThan(0);
+
+        // 4e. Real `stopTask` forwarded to OAR driver!
+        const oarStopRes = await client.call<{ stopped: boolean }>(
+          "sessions",
+          "stopTask",
+          { session: steerRec.id, taskId: "oar-bg-1" },
+        );
+        expect(oarStopRes.stopped).toBe(true);
+
+        // Verify ALL driver calls ACTUALLY reached the live OAR subprocess (zero fake in-memory success)!
+        const oarCalls = readJsonLines(oarCallsLog);
+        expect(
+          oarCalls.some(
+            (c) => c.op === "steer" && c.input === "mid-turn-steer-injection",
+          ),
+        ).toBe(true);
+        expect(
+          oarCalls.some(
+            (c) => c.op === "steer" && c.input === "held-steer-injection",
+          ),
+        ).toBe(true);
+        expect(
+          oarCalls.some(
+            (c) => c.op === "prompt" && c.input === "idle-oar-sendheld",
+          ),
+        ).toBe(true);
+        expect(oarCalls.some((c) => c.op === "compact")).toBe(true);
+        expect(
+          oarCalls.some((c) => c.op === "stopTask" && c.taskId === "oar-bg-1"),
+        ).toBe(true);
+        expect(oarCalls.some((c) => c.op === "goalSet")).toBe(true);
+        expect(oarCalls.some((c) => c.op === "goalRead")).toBe(true);
+        expect(oarCalls.some((c) => c.op === "goalClear")).toBe(true);
+
         const steerSaved = requirePresent(
           sessions.get(steerRec.id),
           "steer rec",
@@ -1091,10 +1362,7 @@ module.exports = async function offlineOarSteer({ oar, kernel: kernelNs }) {
           sessions.transcript(steerSaved).messages,
         );
         expect(steerTranscript).toContain("mid-turn-steer-injection");
-
-        expect(
-          promptTexts.some((t) => t.includes("withdrawn-input-never-sent")),
-        ).toBe(false);
+        expect(steerTranscript).toContain("held-steer-injection");
       },
       60_000,
     );
@@ -2393,7 +2661,7 @@ module.exports = async function offlineOarSteer({ oar, kernel: kernelNs }) {
         expect(detail.child.status).toBe("completed");
         expect(detail.steps.length).toBeGreaterThanOrEqual(2);
 
-        // Also verify formal Host RPC `sessions.stopTask` stops a running background child!
+        // Also verify `sessions.stopTask` fails closed on ACP (`stopTask: false`) without faking child convergence!
         const sentStop = await client.call<ConversationResults["send"]>(
           "conversations",
           "send",
@@ -2419,14 +2687,10 @@ module.exports = async function offlineOarSteer({ oar, kernel: kernelNs }) {
           "stopTask",
           { session: sessionId, taskId: "stop-me-1" },
         );
-        expect(stoppedRes.stopped).toBe(true);
-        await until(
-          () =>
-            childrenAfterT1().find((c) => c.name === "Long Worker")?.status ===
-            "stopped",
-          "stoppable child converged to stopped",
-          5000,
-        );
+        expect(stoppedRes.stopped).toBe(false);
+        expect(
+          childrenAfterT1().find((c) => c.name === "Long Worker")?.status,
+        ).toBe("running");
       },
       60_000,
     );

@@ -1463,12 +1463,16 @@ pub fn broker_ingest_driver_events(
                 let _ = session.pending_requests.remove(request_id)
             },
             .TurnEnded { status, error, .. } => {
-                session.running = false
-                session.pending_requests.clear()
-                session.pending_final_end = .Some(run_end_from_status(status, error))
-                saw_final = true
-                context_dirty = true
-                children_dirty = true
+                if session.running {
+                    session.running = false
+                    session.pending_requests.clear()
+                    session.pending_final_end = .Some(run_end_from_status(status, error))
+                    saw_final = true
+                    context_dirty = true
+                    children_dirty = true
+                } else {
+                    skip_fold_for_idle_child = true
+                }
             },
             .Exited { reason, .. } => {
                 if !session.dead {
@@ -1628,23 +1632,57 @@ pub fn broker_handle_commit_ack(
     (accepted, outcome_label, cleared_final)
 }
 
-/// Automatically starts the next queued hold from `SessionEngine.holds` once the prior turn
-/// has ended and been confirmed by SQLite `commitAck(ok: true)`.
-pub fn broker_dispatch_next_hold(
+/// Parses an OAR JSON-RPC reply body and accepts ONLY explicit acceptance (`accepted == true`,
+/// `kind == "accepted"`, or `kind == "compacted"`). Any rejection or invalid JSON returns `.Err((code, reason))`.
+pub fn broker_oar_reply_accepted(raw: str) -> Result<(), (str, str)> {
+    let rb = std.bytes.Bytes.with_capacity(raw.len())
+    rb.push_str(raw)
+    let rc = std.json.Cursor.new(rb.view_of())
+    let doc_opt = try { rc.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else {
+        return .Err(("runtime_error", "invalid OAR JSON response"))
+    }
+    if acp_json_bool_or(doc, "accepted", false) {
+        return .Ok(())
+    }
+    let kind = acp_json_opt_str(doc, "kind") ?? ""
+    if kind == "accepted" || kind == "compacted" {
+        return .Ok(())
+    }
+    let code = acp_json_opt_str(doc, "code") ?? "rejected"
+    let reason = acp_json_opt_str(doc, "reason") ?? "driver rejected control request"
+    .Err((code, reason))
+}
+
+/// Dispatches either a specific unstarted hold (`target_hold_id = .Some(id)`) or the next
+/// unstarted hold (`target_hold_id = .None`) to the real ACP/OAR driver subprocess.
+/// On dispatch failure, withdraws the failed hold and emits `session.heldFailed` so
+/// `BloodSessionClient`'s `HeldWaiter` never wedges.
+pub fn broker_dispatch_hold(
     mut state: BrokerState,
     mut drivers: BrokerDrivers,
     mut client: BrokerClient,
     session_id: str,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let .Some(session) = state.sessions.remove(session_id) else { return }
+    target_hold_id: Option<str>,
+) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(session) = state.sessions.remove(session_id) else {
+        return .Err("session not found")
+    }
     if session.dead || session.running || session.driver_kind == .Synthetic || broker_session_has_uncommitted_engine(session) {
         state.sessions.insert(session_id.clone(), move session)
-        return
+        return .Err("session is not idle")
     }
     let now_ms = broker_now_ms()
     let next_hold: Option<(str, str, str, u64)> = match std.mem.take(mut session.engine) {
         .Some(eng) => {
-            let info: Option<(str, str, str, u64)> = match eng.next_unstarted_hold() {
+            let picked: Option<(str, str)> = match target_hold_id {
+                .Some(want_id) => match eng.unstarted_hold_text(want_id) {
+                    .Some(htxt) => .Some((want_id.clone(), htxt)),
+                    .None => .None,
+                },
+                .None => eng.next_unstarted_hold(),
+            }
+            let info: Option<(str, str, str, u64)> = match picked {
                 .Some((hid, htxt)) => {
                     let n = eng.next_turn_seq
                     eng.next_turn_seq += 1
@@ -1660,12 +1698,12 @@ pub fn broker_dispatch_next_hold(
     }
     let .Some((hold_id, hold_text, turn_id, owner_gen)) = next_hold else {
         state.sessions.insert(session_id.clone(), move session)
-        return
+        return .Err("hold is not waiting")
     }
     let host_id = session.host_id.clone()
     let dkind = session.driver_kind
     let produced_events: Vec<DriverEvent> = []
-    let dispatched = if dkind == .Acp {
+    let dispatch_err: Option<str> = if dkind == .Acp {
         let start_res: Result<Vec<DriverEvent>, ServerError> = match drivers.take_acp(session_id) {
             .Some(acp) => {
                 let r = try { .Ok(acp.start_prompt(turn_id, hold_text)?) } catch { err => .Err(err) }
@@ -1677,9 +1715,9 @@ pub fn broker_dispatch_next_hold(
         match move start_res {
             .Ok(evs) => {
                 produced_events = move evs
-                true
+                .None
             },
-            .Err(_) => false,
+            .Err(err) => .Some(err.format()),
         }
     } else {
         let pw = std.json.Writer.with_capacity(hold_text.len() + 128)
@@ -1697,11 +1735,35 @@ pub fn broker_dispatch_next_hold(
             },
             .None => .Err(BrokerRpcError { code: BROKER_ERR_RUNTIME_ERROR, message: "OAR adapter closed", data_json: .None }),
         }
-        oar_res is .Ok(_)
+        match oar_res {
+            .Ok(raw) => match broker_oar_reply_accepted(raw) {
+                .Ok(()) => .None,
+                .Err((_, reason)) => .Some(reason),
+            },
+            .Err(err) => .Some(err.message),
+        }
     }
-    if !dispatched {
+    if dispatch_err is .Some(err_msg) {
+        if std.mem.take(mut session.engine) is .Some(eng) {
+            let _ = eng.withdraw_hold(hold_id)
+            session.engine = .Some(move eng)
+        }
         state.sessions.insert(session_id.clone(), move session)
-        return
+        let fw = std.json.Writer.with_capacity(err_msg.len() + 192)
+        fw.begin_object()
+        fw.field_u64("connGen", owner_gen)
+        fw.field_str("sessionId", host_id)
+        fw.field_str("nativeId", session_id)
+        fw.field_str("holdId", hold_id)
+        fw.field_str("error", err_msg)
+        fw.end_object()
+        let fail_note = fw.finish()
+        if !client.closed && client.conn_gen == owner_gen {
+            broker_send_notify(mut state, mut client, "session.heldFailed", fail_note)
+        } else if owner_gen > 0 {
+            let _ = broker_notify_conn_gen(mut state, owner_gen, "session.heldFailed", fail_note)
+        }
+        return .Err(err_msg)
     }
 
     if std.mem.take(mut session.engine) is .Some(eng) {
@@ -1733,6 +1795,18 @@ pub fn broker_dispatch_next_hold(
     if !produced_events.is_empty() {
         broker_ingest_driver_events(mut state, session_id, produced_events)
     }
+    .Ok((hold_id, turn_id))
+}
+
+/// Automatically starts the next queued hold from `SessionEngine.holds` once the prior turn
+/// has ended and been confirmed by SQLite `commitAck(ok: true)`.
+pub fn broker_dispatch_next_hold(
+    mut state: BrokerState,
+    mut drivers: BrokerDrivers,
+    mut client: BrokerClient,
+    session_id: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = broker_dispatch_hold(mut state, mut drivers, mut client, session_id, .None)
 }
 
 /// Non-blockingly polls all live Blood ACP clients and (if spawned) the on-demand OAR adapter.

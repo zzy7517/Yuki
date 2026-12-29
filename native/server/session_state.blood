@@ -334,6 +334,8 @@ pub struct SessionEngine {
     pub goal: Option<str>
     pub goal_status: Option<str>
     pub goal_token_budget: Option<i64>
+    pub supports_compact: bool
+    pub supports_goal: bool
     pub subagent_calls: Map<str, str>
     pub subagent_pending_spawns: Map<str, str>
     priv dedupe_order: Vec<str>
@@ -380,6 +382,8 @@ pub fn SessionEngine.new(cfg: SessionEngineConfig) -> SessionEngine {
         goal: .None,
         goal_status: .None,
         goal_token_budget: .None,
+        supports_compact: false,
+        supports_goal: false,
         subagent_calls: Map.new(),
         subagent_pending_spawns: Map.new(),
         dedupe_order: [],
