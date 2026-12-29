@@ -407,93 +407,19 @@ pub struct ArtAttachmentRecord {
     pub content_sha256: str
 }
 
-/// Initializes artifact tables (`artifacts`, `artifact_versions`, `artifact_attachments`),
-/// strictly separated from plugin tables.
+/// Isolated native schema. The product database uses artifact / artifact_version
+/// with an embedded manifest and remains owned by Host.
 pub fn art_init_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
     db.exec(
-        "CREATE TABLE IF NOT EXISTS artifacts (artifact_id TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL, current_version INTEGER NOT NULL, project_id TEXT, task_id TEXT, conversation_id TEXT, owner_agent_id TEXT, archived_project INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS artifact_versions (artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id) ON DELETE CASCADE, version INTEGER NOT NULL, filename TEXT NOT NULL, content_type TEXT NOT NULL, content TEXT NOT NULL, size_bytes INTEGER NOT NULL, content_sha256 TEXT NOT NULL, summary TEXT NOT NULL, author_agent_id TEXT, created_at INTEGER NOT NULL, PRIMARY KEY (artifact_id, version)); CREATE TABLE IF NOT EXISTS artifact_attachments (attachment_id TEXT PRIMARY KEY, artifact_id TEXT NOT NULL, version INTEGER NOT NULL, rel_path TEXT NOT NULL, content_type TEXT NOT NULL, size_bytes INTEGER NOT NULL, content_sha256 TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE (artifact_id, version, rel_path), FOREIGN KEY (artifact_id, version) REFERENCES artifact_versions(artifact_id, version) ON DELETE CASCADE);",
+        "CREATE TABLE IF NOT EXISTS artifacts (artifact_id TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL, current_version INTEGER NOT NULL, project_id TEXT, task_id TEXT, conversation_id TEXT, owner_agent_id TEXT, archived_project INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS artifact_versions (artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id) ON DELETE CASCADE, version INTEGER NOT NULL, filename TEXT NOT NULL, content_type TEXT NOT NULL, content TEXT NOT NULL, size_bytes INTEGER NOT NULL, content_sha256 TEXT NOT NULL, summary TEXT NOT NULL, author_agent_id TEXT, created_at INTEGER NOT NULL, PRIMARY KEY (artifact_id, version)); CREATE TABLE IF NOT EXISTS artifact_attachments (attachment_id TEXT NOT NULL, artifact_id TEXT NOT NULL, version INTEGER NOT NULL, rel_path TEXT NOT NULL, content_type TEXT NOT NULL, size_bytes INTEGER NOT NULL, content_sha256 TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (artifact_id, version, attachment_id), UNIQUE (artifact_id, version, rel_path), FOREIGN KEY (artifact_id, version) REFERENCES artifact_versions(artifact_id, version) ON DELETE CASCADE);",
     )?
 }
 
-// --- Portable path & layout validation (reused verbatim in semantics from `native/core/artifact_layout.blood`) ---
+// --- Portable paths & layout validation ---
 
-priv fn art_lower_ascii(b: u8) -> u8 {
-    if b >= 65 && b <= 90 { b + 32 } else { b }
-}
-
-priv fn art_is_ws(b: u8) -> bool {
-    b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13
-}
-
-/// Checks for ASCII or Unicode whitespace at the start of `[start, end)` (matching `native/core/artifact_layout.blood`).
-priv fn art_has_leading_ws(s: str, start: u64, end: u64) -> bool {
-    if start >= end {
-        return false
-    }
-    let b0 = s.byte(start)
-    if art_is_ws(b0) {
-        return true
-    }
-    if start + 1 < end && b0 == 0xC2 {
-        let b1 = s.byte(start + 1)
-        if b1 == 0x85 || b1 == 0xA0 {
-            return true
-        }
-    }
-    if start + 2 < end {
-        let b1 = s.byte(start + 1)
-        let b2 = s.byte(start + 2)
-        if b0 == 0xE1 && b1 == 0x9A && b2 == 0x80 {
-            return true
-        }
-        if b0 == 0xE2 && b1 == 0x80 && ((b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xA8 || b2 == 0xA9 || b2 == 0xAF) {
-            return true
-        }
-        if b0 == 0xE2 && b1 == 0x81 && b2 == 0x9F {
-            return true
-        }
-        if b0 == 0xE3 && b1 == 0x80 && b2 == 0x80 {
-            return true
-        }
-        if b0 == 0xEF && b1 == 0xBB && b2 == 0xBF {
-            return true
-        }
-    }
-    false
-}
-
-/// Checks for ASCII or Unicode whitespace at the end of `[start, end)`.
-priv fn art_has_trailing_ws(s: str, start: u64, end: u64) -> bool {
-    if start >= end {
-        return false
-    }
-    let last = s.byte(end - 1)
-    if art_is_ws(last) {
-        return true
-    }
-    if end - start >= 2 && s.byte(end - 2) == 0xC2 && (last == 0x85 || last == 0xA0) {
-        return true
-    }
-    if end - start >= 3 {
-        let b0 = s.byte(end - 3)
-        let b1 = s.byte(end - 2)
-        if b0 == 0xE1 && b1 == 0x9A && last == 0x80 {
-            return true
-        }
-        if b0 == 0xE2 && b1 == 0x80 && ((last >= 0x80 && last <= 0x8A) || last == 0xA8 || last == 0xA9 || last == 0xAF) {
-            return true
-        }
-        if b0 == 0xE2 && b1 == 0x81 && last == 0x9F {
-            return true
-        }
-        if b0 == 0xE3 && b1 == 0x80 && last == 0x80 {
-            return true
-        }
-        if b0 == 0xEF && b1 == 0xBB && last == 0xBF {
-            return true
-        }
-    }
-    false
+priv fn art_edge_space(path: str, at: u64) -> bool {
+    let c = std.text.decode_char(path, at).c
+    std.text.is_whitespace(c) || c == 0xFEFF
 }
 
 priv fn art_is_forbidden(b: u8) -> bool {
@@ -516,7 +442,7 @@ priv fn art_ci_prefix(s: str, start: u64, end: u64, word: [u8]) -> Option<u64> {
             }
             pos += 2
         } else {
-            if art_lower_ascii(b) != word[k] {
+            if std.text.ascii_lower(b) != word[k] {
                 return .None
             }
             pos += 1
@@ -592,7 +518,7 @@ pub fn art_validate_part_path(path: str) -> bool {
             }
             let first = path.byte(seg_start)
             let last = path.byte(i - 1)
-            if first == 46 || last == 46 || art_has_leading_ws(path, seg_start, i) || art_has_trailing_ws(path, seg_start, i) {
+            if first == 46 || last == 46 || art_edge_space(path, seg_start) || art_edge_space(path, path.floor_char_boundary(i - 1)) {
                 return false
             }
             if art_is_windows_device(path, seg_start, i) {
@@ -621,60 +547,29 @@ pub fn art_validate_part_path(path: str) -> bool {
     true
 }
 
-priv fn art_ci_equal_prefix(a: str, b: str, len: u64) -> bool {
-    for k in 0..len {
-        if art_lower_ascii(a.byte(k)) != art_lower_ascii(b.byte(k)) {
-            return false
-        }
-    }
-    true
-}
-
-/// Validates an artifact package layout (`entry_path` + companion files), matching
-/// `native/core/artifact_layout.blood::artifact_layout` collision and companion-cap rules.
+/// Compare each folded name once with earlier paths. The Host also normalizes
+/// to NFC before the Wasm call. Blood's simple lowercase does not provide NFC.
 pub fn art_validate_layout(entry_path: str, companions: Vec<str>) -> ArtLayoutError {
-    if companions.len() > 255 {
-        return .TooManyCompanions
+    if companions.len() > 255 { return .TooManyCompanions }
+    if !art_validate_part_path(entry_path) { return .InvalidPartPath }
+    let names: Vec<str> = [std.text.lower(entry_path)]
+    for path in companions {
+        if !art_validate_part_path(path) { return .InvalidPartPath }
+        names.push(std.text.lower(path))
     }
-    if !art_validate_part_path(entry_path) {
-        return .InvalidPartPath
-    }
-    for c in companions {
-        if !art_validate_part_path(c) {
-            return .InvalidPartPath
-        }
-    }
-    let all: Vec<str> = [entry_path.clone()]
-    for c in companions {
-        all.push(c.clone())
-    }
-    let total = all.len()
-    let k: u64 = 0
-    while k < total {
-        let ks = all[k]
-        let klen = ks.len()
-        let j: u64 = 0
-        while j < k {
-            let js = all[j]
-            let jlen = js.len()
-            if jlen == klen && art_ci_equal_prefix(js, ks, klen) {
+    for i in 1..names.len() {
+        let name = names[i]
+        let folder = false
+        for j in 0..i {
+            let prior = names[j]
+            if prior == name || (prior.len() > name.len() && prior.byte(name.len()) == 47 && prior.starts_with(name)) {
                 return .ConflictingPaths
             }
-            if jlen > klen && js.byte(klen) == 47 && art_ci_equal_prefix(js, ks, klen) {
-                return .ConflictingPaths
+            if name.len() > prior.len() && name.byte(prior.len()) == 47 && name.starts_with(prior) {
+                folder = true
             }
-            j += 1
         }
-        j = 0
-        while j < k {
-            let js = all[j]
-            let jlen = js.len()
-            if klen > jlen && ks.byte(jlen) == 47 && art_ci_equal_prefix(js, ks, jlen) {
-                return .FileAsFolder
-            }
-            j += 1
-        }
-        k += 1
+        if folder { return .FileAsFolder }
     }
     .Ok
 }
@@ -842,14 +737,36 @@ priv fn art_load_record(db: SqliteDb, artifact_id: str) -> Option<ArtRecord> nee
     found
 }
 
+priv fn art_validate_snapshot(filename: str, size: u64, files: Vec<ArtAttachmentRecord>) fails { ServerError } {
+    let remaining: i64 = 64 * 1024 * 1024 - size.to_i64()
+    if remaining < 0 {
+        fail ServerError.InvalidArg { detail: "artifact_too_large: $filename" }
+    }
+    let paths: Vec<str> = []
+    for file in files {
+        if file.size_bytes < 0 {
+            fail ServerError.InvalidArg { detail: "invalid_attachment_size: ${file.rel_path}" }
+        }
+        if file.size_bytes > remaining {
+            fail ServerError.InvalidArg { detail: "artifact_too_large: ${file.rel_path}" }
+        }
+        remaining -= file.size_bytes
+        paths.push(file.rel_path.clone())
+    }
+    match art_validate_layout(filename, paths) {
+        .Ok => (),
+        .InvalidPartPath => fail ServerError.InvalidArg { detail: "bad_path: $filename" },
+        .TooManyCompanions => fail ServerError.InvalidArg { detail: "artifact_too_large: too many companions" },
+        .FileAsFolder | .ConflictingPaths => fail ServerError.InvalidArg { detail: "invalid_artifact_layout: $filename" },
+    }
+}
+
 /// Creates a new artifact and its immutable v1 row in `artifact_versions`.
 pub fn art_create(db: SqliteDb, req: ArtCreateRequest) -> i64 needs { SqliteFfi } fails { ServerError } {
     if req.artifact_id.is_empty() || req.title.is_empty() {
         fail ServerError.InvalidArg { detail: "artifact_id and title must be non-empty" }
     }
-    if !art_validate_part_path(req.filename) {
-        fail ServerError.InvalidArg { detail: "bad_path: ${req.filename}" }
-    }
+    art_validate_snapshot(req.filename, req.content.len(), [])?
     db.with_transaction() {
         let ins_a = db.prepare(
             "INSERT INTO artifacts (artifact_id, title, kind, current_version, project_id, task_id, conversation_id, owner_agent_id, archived_project, created_at, updated_at) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
@@ -923,9 +840,15 @@ pub fn art_publish_version(
     caller: ArtScopeCaller,
     req: ArtPublishRequest,
 ) -> i64 needs { SqliteFfi } fails { ServerError } {
-    if !art_validate_part_path(req.filename) {
-        fail ServerError.InvalidArg { detail: "bad_path: ${req.filename}" }
-    }
+    art_publish_snapshot(db, caller, req, .None)?
+}
+
+priv fn art_publish_snapshot(
+    db: SqliteDb,
+    caller: ArtScopeCaller,
+    req: ArtPublishRequest,
+    added: Option<ArtAttachmentRecord>,
+) -> i64 needs { SqliteFfi } fails { ServerError } {
     db.with_transaction() {
         let meta = match art_load_record(db, req.artifact_id)? {
             .Some(m) => m,
@@ -940,46 +863,55 @@ pub fn art_publish_version(
             }
         }
         let next_version = meta.current_version + 1
+        let files = art_load_attachments(db, req.artifact_id, meta.current_version)?
+        if added is .Some(file) {
+            files.push(file.clone())
+        }
+        art_validate_snapshot(req.filename, req.content.len(), files)?
+
         let ins_v = db.prepare(
             "INSERT INTO artifact_versions (artifact_id, version, filename, content_type, content, size_bytes, content_sha256, summary, author_agent_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
         )?
-        let verr: Option<ServerError> = try {
-            ins_v.bind_text(1, req.artifact_id)?
-            ins_v.bind_i64(2, next_version)?
-            ins_v.bind_text(3, req.filename)?
-            ins_v.bind_text(4, req.content_type)?
-            ins_v.bind_text(5, req.content)?
-            ins_v.bind_i64(6, req.content.len().to_i64())?
-            ins_v.bind_text(7, req.content_sha256)?
-            ins_v.bind_text(8, req.summary)?
-            ins_v.bind_text(9, caller.agent_id)?
-            ins_v.bind_i64(10, req.now_ms)?
-            let _ = ins_v.step()?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        ins_v.finalize()?
-        if verr is .Some(err) {
-            fail err
+        defer ins_v.finalize_quiet()
+        ins_v.bind_text(1, req.artifact_id)?
+        ins_v.bind_i64(2, next_version)?
+        ins_v.bind_text(3, req.filename)?
+        ins_v.bind_text(4, req.content_type)?
+        ins_v.bind_text(5, req.content)?
+        ins_v.bind_i64(6, req.content.len().to_i64())?
+        ins_v.bind_text(7, req.content_sha256)?
+        ins_v.bind_text(8, req.summary)?
+        ins_v.bind_text(9, caller.agent_id)?
+        ins_v.bind_i64(10, req.now_ms)?
+        let _ = ins_v.step()?
+
+        if files.len() > 0 {
+            let stmt = db.prepare(
+                "INSERT INTO artifact_attachments (attachment_id, artifact_id, version, rel_path, content_type, size_bytes, content_sha256, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+            )?
+            defer stmt.finalize_quiet()
+            for file in files {
+                stmt.bind_text(1, file.attachment_id)?
+                stmt.bind_text(2, req.artifact_id)?
+                stmt.bind_i64(3, next_version)?
+                stmt.bind_text(4, file.rel_path)?
+                stmt.bind_text(5, file.content_type)?
+                stmt.bind_i64(6, file.size_bytes)?
+                stmt.bind_text(7, file.content_sha256)?
+                stmt.bind_i64(8, req.now_ms)?
+                let _ = stmt.step()?
+                stmt.reset()?
+            }
         }
 
         let upd = db.prepare(
             "UPDATE artifacts SET current_version = ?1, updated_at = ?2 WHERE artifact_id = ?3;",
         )?
-        let uerr: Option<ServerError> = try {
-            upd.bind_i64(1, next_version)?
-            upd.bind_i64(2, req.now_ms)?
-            upd.bind_text(3, req.artifact_id)?
-            let _ = upd.step()?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        upd.finalize()?
-        if uerr is .Some(err) {
-            fail err
-        }
+        defer upd.finalize_quiet()
+        upd.bind_i64(1, next_version)?
+        upd.bind_i64(2, req.now_ms)?
+        upd.bind_text(3, req.artifact_id)?
+        let _ = upd.step()?
         next_version
     }?
 }
@@ -1039,7 +971,7 @@ pub fn art_read_version(
     }
 }
 
-/// Request to attach companion metadata to the current immutable artifact version.
+/// Publish a new snapshot with one additional companion, based on version.
 pub struct ArtAddAttachmentRequest {
     pub artifact_id: str
     pub version: i64
@@ -1052,99 +984,35 @@ pub struct ArtAddAttachmentRequest {
     pub now_ms: i64
 }
 
-/// Attaches companion/attachment metadata to the current artifact version after verifying:
-/// 1. Caller write scope (`art_can_write`)
-/// 2. Version immutability (`req.version == meta.current_version`, preventing mutation of superseded versions)
-/// 3. Package layout validation (`art_validate_layout` against the version's entry filename and existing companions)
+/// The base is immutable. The transaction rechecks both write scope and the
+/// expected version before copying the manifest and advancing the head.
 pub fn art_add_attachment(
     db: SqliteDb,
     caller: ArtScopeCaller,
     req: ArtAddAttachmentRequest,
-) needs { SqliteFfi } fails { ServerError } {
-    if !art_validate_part_path(req.rel_path) {
-        fail ServerError.InvalidArg { detail: "bad_path: ${req.rel_path}" }
+) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let base = art_read_version(db, caller, req.artifact_id, .Some(req.version), false)?
+    let entry = ArtPublishRequest {
+        artifact_id: req.artifact_id.clone(),
+        expected_version: .Some(req.version),
+        task_is_open: req.task_is_open,
+        filename: base.filename,
+        content_type: base.content_type,
+        content: base.content,
+        content_sha256: base.content_sha256,
+        summary: "",
+        now_ms: req.now_ms,
     }
-    db.with_transaction() {
-        let meta = match art_load_record(db, req.artifact_id)? {
-            .Some(m) => m,
-            .None => fail ServerError.InvalidArg { detail: "artifact_not_found: ${req.artifact_id}" },
-        }
-        if !art_can_write(meta, caller, req.task_is_open) {
-            fail ServerError.InvalidArg { detail: "permission_denied: attach ${req.artifact_id}" }
-        }
-        if req.version != meta.current_version {
-            fail ServerError.InvalidArg { detail: "immutable_version: cannot attach to v${req.version} when current is v${meta.current_version}" }
-        }
-
-        let vq = db.prepare("SELECT filename FROM artifact_versions WHERE artifact_id = ?1 AND version = ?2;")?
-        let entry_name = ""
-        let vfound = false
-        let verr: Option<ServerError> = try {
-            vq.bind_text(1, req.artifact_id)?
-            vq.bind_i64(2, req.version)?
-            if vq.step()? is .Row {
-                vfound = true
-                entry_name = vq.column_text(0)?
-            }
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        vq.finalize()?
-        if verr is .Some(err) {
-            fail err
-        }
-        if !vfound {
-            fail ServerError.InvalidArg { detail: "version_not_found: ${req.artifact_id} v${req.version}" }
-        }
-
-        let companions: Vec<str> = []
-        let eq = db.prepare("SELECT rel_path FROM artifact_attachments WHERE artifact_id = ?1 AND version = ?2;")?
-        let eerr: Option<ServerError> = try {
-            eq.bind_text(1, req.artifact_id)?
-            eq.bind_i64(2, req.version)?
-            while true {
-                match eq.step()? {
-                    .Row => companions.push(eq.column_text(0)?),
-                    .Done => break,
-                }
-            }
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        eq.finalize()?
-        if eerr is .Some(err) {
-            fail err
-        }
-        companions.push(req.rel_path.clone())
-        let layout_err = art_validate_layout(entry_name, companions)
-        if layout_err != .Ok {
-            fail ServerError.InvalidArg { detail: "invalid_artifact_layout: ${req.rel_path}" }
-        }
-
-        let stmt = db.prepare(
-            "INSERT INTO artifact_attachments (attachment_id, artifact_id, version, rel_path, content_type, size_bytes, content_sha256, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
-        )?
-        let res: Option<ServerError> = try {
-            stmt.bind_text(1, req.attachment_id)?
-            stmt.bind_text(2, req.artifact_id)?
-            stmt.bind_i64(3, req.version)?
-            stmt.bind_text(4, req.rel_path)?
-            stmt.bind_text(5, req.content_type)?
-            stmt.bind_i64(6, req.size_bytes)?
-            stmt.bind_text(7, req.content_sha256)?
-            stmt.bind_i64(8, req.now_ms)?
-            let _ = stmt.step()?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        stmt.finalize()?
-        if res is .Some(err) {
-            fail err
-        }
-    }?
+    let file = ArtAttachmentRecord {
+        artifact_id: req.artifact_id.clone(),
+        version: req.version + 1,
+        attachment_id: req.attachment_id.clone(),
+        rel_path: req.rel_path.clone(),
+        content_type: req.content_type.clone(),
+        size_bytes: req.size_bytes,
+        content_sha256: req.content_sha256.clone(),
+    }
+    art_publish_snapshot(db, caller, entry, .Some(file))?
 }
 
 /// Lists attachment metadata rows for a given `(artifact_id, version)` after enforcing `art_can_read`.
@@ -1162,36 +1030,31 @@ pub fn art_list_attachments(
     if !art_can_read(meta, caller, .Direct { cited }) {
         fail ServerError.InvalidArg { detail: "permission_denied: list attachments $artifact_id" }
     }
+    art_load_attachments(db, artifact_id, version)?
+}
+
+priv fn art_load_attachments(
+    db: SqliteDb,
+    artifact_id: str,
+    version: i64,
+) -> Vec<ArtAttachmentRecord> needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
-        "SELECT attachment_id, artifact_id, version, rel_path, content_type, size_bytes, content_sha256 FROM artifact_attachments WHERE artifact_id = ?1 AND version = ?2 ORDER BY rel_path ASC;",
+        "SELECT attachment_id, rel_path, content_type, size_bytes, content_sha256 FROM artifact_attachments WHERE artifact_id = ?1 AND version = ?2 ORDER BY rel_path ASC;",
     )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, artifact_id)?
+    stmt.bind_i64(2, version)?
     let out: Vec<ArtAttachmentRecord> = []
-    let err_opt: Option<ServerError> = try {
-        stmt.bind_text(1, artifact_id)?
-        stmt.bind_i64(2, version)?
-        while true {
-            match stmt.step()? {
-                .Row => {
-                    out.push(ArtAttachmentRecord {
-                        attachment_id: stmt.column_text(0)?,
-                        artifact_id: stmt.column_text(1)?,
-                        version: stmt.column_i64(2),
-                        rel_path: stmt.column_text(3)?,
-                        content_type: stmt.column_text(4)?,
-                        size_bytes: stmt.column_i64(5),
-                        content_sha256: stmt.column_text(6)?,
-                    })
-                },
-                .Done => break,
-            }
-        }
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    stmt.finalize()?
-    if err_opt is .Some(err) {
-        fail err
+    while stmt.step()? is .Row {
+        out.push(ArtAttachmentRecord {
+            attachment_id: stmt.column_text(0)?,
+            artifact_id: artifact_id.clone(),
+            version,
+            rel_path: stmt.column_text(1)?,
+            content_type: stmt.column_text(2)?,
+            size_bytes: stmt.column_i64(3),
+            content_sha256: stmt.column_text(4)?,
+        })
     }
     out
 }
@@ -1336,7 +1199,7 @@ pub fn ext_run_probe(work_dir: str) -> (i64, bool, bool, bool) needs { SqliteFfi
             task_id: .Some("task-1"),
             conversation_id: .Some("conv-1"),
         }
-        art_add_attachment(
+        let v2 = art_add_attachment(
             db,
             worker_caller,
             ArtAddAttachmentRequest {
@@ -1351,24 +1214,11 @@ pub fn ext_run_probe(work_dir: str) -> (i64, bool, bool, bool) needs { SqliteFfi
                 now_ms: 2001,
             },
         )?
-        if art_list_attachments(db, worker_caller, "art-plan-1", v1, false)?.len() != 1 {
-            fail ServerError.Assertion { detail: "expected 1 attachment on v1" }
+        if art_list_attachments(db, worker_caller, "art-plan-1", v1, false)?.len() != 0
+            || art_list_attachments(db, worker_caller, "art-plan-1", v2, false)?.len() != 1
+        {
+            fail ServerError.Assertion { detail: "attachment must appear only from v2" }
         }
-        let v2 = art_publish_version(
-            db,
-            worker_caller,
-            ArtPublishRequest {
-                artifact_id: "art-plan-1",
-                expected_version: .Some(1),
-                task_is_open: true,
-                filename: "plan.md",
-                content_type: "text/markdown",
-                content: "# Plan v2\nUpdated content",
-                content_sha256: "sha-v2",
-                summary: "v2 revision",
-                now_ms: 2100,
-            },
-        )?
         let v3 = art_publish_version(
             db,
             worker_caller,

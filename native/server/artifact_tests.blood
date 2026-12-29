@@ -1,0 +1,105 @@
+namespace yuki_server
+
+test "T13: attachment publishes a snapshot, rejects a stale writer and survives an entry update" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-art")?
+        defer tmp.close_quiet()
+        let path = std.path.join(tmp.path(), "art.sqlite")
+        let db = SqliteDb.open(path, 5000)?
+        defer db.close_quiet()
+        art_init_schema(db)?
+        let worker = ArtScopeCaller {
+            role: .Worker, agent_id: "worker", task_id: .Some("task"),
+            project_id: .None, conversation_id: .None,
+        }
+        let v1 = art_create(db, ArtCreateRequest {
+            artifact_id: "page", title: "Page", kind: "html", filename: "index.html",
+            content_type: "text/html", content: "one", content_sha256: "h1", summary: "",
+            project_id: .None, task_id: .Some("task"), conversation_id: .None,
+            owner_agent_id: .Some("worker"), archived_project: false, now_ms: 1,
+        })?
+        let peer = SqliteDb.open(path, 5000)?
+        defer peer.close_quiet()
+        let base = art_read_version(peer, worker, "page", .None, false)?
+        art_add_attachment(db, worker, ArtAddAttachmentRequest {
+            artifact_id: "page", version: v1, task_is_open: true, attachment_id: "a",
+            rel_path: "Café.js", content_type: "text/javascript", size_bytes: 1,
+            content_sha256: "ha", now_ms: 2,
+        })?
+        assert art_list_attachments(peer, worker, "page", v1, false)?.len() == 0
+        let current = art_read_version(peer, worker, "page", .None, false)?
+        assert current.version == 2 && current.content == base.content
+        let other = ArtAddAttachmentRequest {
+            artifact_id: "page", version: base.version, task_is_open: true, attachment_id: "b",
+            rel_path: "other.js", content_type: "text/javascript", size_bytes: 1,
+            content_sha256: "hb", now_ms: 3,
+        }
+        let stale = try {
+            art_add_attachment(peer, worker, other)?
+            false
+        } catch {
+            ServerError.InvalidArg { detail } => detail.starts_with("version_conflict"),
+            err => fail err,
+        }
+        assert stale
+
+        // Fail the second INSERT after the entry and inherited file were staged.
+        other.version = current.version
+        other.attachment_id = "a"
+        let rolled_back = try {
+            art_add_attachment(peer, worker, other)?
+            false
+        } catch {
+            ServerError.Sqlite { .. } => true,
+            err => fail err,
+        }
+        assert rolled_back
+        assert db.query_i64("SELECT count(*) FROM artifact_versions")? == 2
+        assert db.query_i64("SELECT count(*) FROM artifact_attachments")? == 1
+        let update = ArtPublishRequest {
+            artifact_id: "page", expected_version: .Some(2), task_is_open: true,
+            filename: "CAFÉ.js", content_type: "text/html", content: "three",
+            content_sha256: "h3", summary: "", now_ms: 4,
+        }
+        let conflict = try {
+            let _ = art_publish_version(db, worker, update)?
+            false
+        } catch {
+            ServerError.InvalidArg { detail } => detail.starts_with("invalid_artifact_layout"),
+            err => fail err,
+        }
+        assert conflict
+        update.filename = "index.html"
+        assert art_publish_version(db, worker, update)? == 3
+        for version in 2..4 {
+            let files = art_list_attachments(peer, worker, "page", version.to_i64(), false)?
+            assert files.len() == 1 && files[0].version == version.to_i64()
+            assert files[0].rel_path == "Café.js" && files[0].content_sha256 == "ha"
+        }
+        assert art_read_version(peer, worker, "page", .Some(2), false)?.content == "one"
+        assert art_read_version(peer, worker, "page", .None, false)?.content == "three"
+
+        other.version = 3
+        other.attachment_id = "b"
+        other.size_bytes = 64 * 1024 * 1024 - 5
+        let oversized = try {
+            art_add_attachment(peer, worker, other)?
+            false
+        } catch {
+            ServerError.InvalidArg { detail } => detail.starts_with("artifact_too_large"),
+            err => fail err,
+        }
+        assert oversized
+        other.size_bytes -= 1
+        art_add_attachment(peer, worker, other)?
+        assert art_list_attachments(db, worker, "page", 4, false)?.len() == 2
+        assert art_list_attachments(db, worker, "page", 3, false)?.len() == 1
+    }
+}
+
+test "T13: publication checks portable entry paths and Unicode case collisions" {
+    assert art_validate_layout("con.html", []) == .InvalidPartPath
+    assert art_validate_layout("Café.js", ["CAFÉ.js"]) == .ConflictingPaths
+    assert art_validate_layout("Café", ["CAFÉ.js"]) == .Ok
+    assert art_validate_layout("Café", ["CAFÉ/app.js"]) == .FileAsFolder
+}

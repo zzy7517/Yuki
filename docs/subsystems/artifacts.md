@@ -44,6 +44,7 @@
 
 ## 约束
 
+- 新建或改名的 HTML 入口与伴生文件共用 Blood 的便携路径检查。显式文件名经 `storedName` 清洗后仍不合法时，发布返回 `bad_path`，不占用版本号。仅从标题派生的名称不合法时保留标题，入口改用 `index.html`。沿用旧版入口和恢复旧版仍保留原名。见[工具回归](../../apps/host/test/artifact-check.test.ts)。
 - 标题属于产物元数据。[`Artifacts.write`](../../apps/host/src/artifacts/index.ts) 发布正文时，只有显式传入非空标题才改名，否则提交时保留 SQLite 的当前标题。[`restoreVersion`](../../apps/host/src/artifacts/index.ts) 使用历史版本的内容与文件名，保留当前标题。即使在读写版本文件期间通过 `artifacts.updateMeta` 改名，新版本也沿用改后的名称。[模板工具](../../apps/host/src/artifacts/tools.ts)只在新建时填入默认标题，更新时保留调用者省略标题的意图。验证见[并发改名测试](../../apps/host/test/artifacts.test.ts)和[模板更新测试](../../apps/host/test/artifact-check.test.ts)。
 - 文本产物上限 2 MiB，二进制/图片上限 20 MiB（对齐 `MAX_ATTACHMENT_BYTES`）；单产物 KV 上限 256 KiB、单 key 128 字符、单值 64 KiB，清空走原子 `artifacts.kvClear`。
 - HTTP `/artifacts/<id>/v<N>/<name>` 必须核对 `<name>` 与版本文件名一致（不匹配返回 404），`HEAD` 仅 `stat` 不读正文；返回 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 与 `Cross-Origin-Resource-Policy`（dev `allowedOrigin` 放行 `cross-origin`，其余 `same-origin`）；仅 `kind === "image"` 的纯栅格图片（不含 `image/svg+xml`）允许内联，其余类型强制 `Content-Type: application/octet-stream`、`Content-Security-Policy: default-src 'none'; sandbox` 与 `Content-Disposition: attachment`。
@@ -54,8 +55,13 @@
 
 - Agent 的检查、附件、伴生文件和文档库复用四角色范围检查。Worker 限本任务，Reviewer 的迭代还限本人所建，普通聊天受会话、项目与任务状态限制，全局 Leader 只能迭代本会话的非任务产物。页面授权不扩大 Agent 权限。
 
+## 原生服务端迁移边界
+
+[原生引擎](../../native/server/extensions_engine.blood)在隔离库中用同一事务发布正文和伴生文件元数据。追加文件会生成新版本，后续正文更新继承清单。它仅有 Unicode 简单小写比较，尚缺 Host 的 NFC 规范化与完整小写转换。现有 Broker 未提供产物操作，产品库和版本目录仍由 Host 独占写入。生产发布使用 `@yuki/native` 的 Blood Wasm 校验。隔离表不用于升级产品库。
+
 ## 现有验证命令
 
+- 原生快照与版本竞争：`(cd native/server && blood test -k T13)`
 - 契约与后端：`pnpm exec vitest run apps/host/test/artifact*.test.ts apps/host/test/project-leader-migration.test.ts apps/remote/test/artifacts.test.ts packages/client-contracts/test/operations.test.ts packages/client-contracts/test/state-targets.test.ts apps/host/test/architecture-boundaries.test.ts`
 - 客户端：`pnpm typecheck:client && pnpm lint:client && pnpm test:client test/artifacts.test.tsx && pnpm test:client test/artifact-runtime.test.tsx && pnpm test:client test/artifact-annotation.test.ts && pnpm test:client test/leader-panel.test.tsx && pnpm test:client test/i18n-messages.test.ts`
 - 断网 Chromium（本机已安装 Chromium，可用 `CHROMIUM` 指定路径）运行 `pnpm --filter @yuki/host exec node --import tsx --test ../client/test/artifact-webview-browser.cjs ../client/test/artifact-annotation-browser.cjs`

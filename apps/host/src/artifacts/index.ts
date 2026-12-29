@@ -390,6 +390,15 @@ async function packageOf(
       base?.filename ??
       (changes.length > 0 ? "index.html" : undefined),
   );
+  // The batch layout check only validates raw companion paths. Check new HTML
+  // entries here too, before a script may be moved into the companion set.
+  if (kind === "html" && filename !== base?.filename) {
+    if ((input.filename?.trim() ?? "") !== "") {
+      validatePartPath(filename);
+    } else if (!artifactPartPath(filename)) {
+      filename = "index.html";
+    }
+  }
   let bytes = input.bytes;
   const limit = isTextArtifactKind(kind)
     ? MAX_TEXT_ARTIFACT_BYTES
@@ -473,7 +482,6 @@ async function packageOf(
     if (touched.has("index.html")) {
       throw new Refusal("bad_args", "entry was supplied twice");
     }
-    validatePartPath(filename);
     setFile(filename, bytes, partMime(filename));
     bytes =
       component === undefined

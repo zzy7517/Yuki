@@ -99,6 +99,52 @@ function text(result: HostToolResult): string {
         .join("\n");
 }
 
+it("keeps the title when it cannot serve as an HTML entry name", async () => {
+  const { write, artifacts, id } = fixture();
+  const page = { kind: "html", title: "Page #1", content: "one" };
+  await write(page);
+  expect(artifacts.get(id())).toMatchObject({
+    title: page.title,
+    filename: "index.html",
+  });
+});
+
+it("validates the entry before publishing and isolates concurrent companion changes", async () => {
+  const { write, artifacts, id, call } = fixture();
+  await write({
+    kind: "html",
+    title: "Page",
+    content: "one",
+    filename: "index.html",
+  });
+  const artifact_id = id();
+  const base = { artifact_id, expected_version: 1 };
+  const [invalid, added, stale] = await Promise.all([
+    write({ ...base, filename: "con.html", content: "bad" }),
+    write({ ...base, files: [{ path: "Café.js", content: "const a = 1" }] }),
+    write({ ...base, files: [{ path: "other.js", content: "b" }] }),
+  ]);
+  expect(text(invalid)).toContain("safe relative artifact path");
+  expect(text(added)).toContain("v2");
+  expect(text(stale)).toContain("version_conflict");
+  expect(
+    await write({ artifact_id, filename: "CAFÉ.js", content: "collision" }),
+  ).toMatchObject({ isError: true });
+  expect(artifacts.get(artifact_id)?.currentVersion).toBe(2);
+  await write({ artifact_id, content: "three" });
+  const read = async (version: number): Promise<HostToolResult> =>
+    call("read_artifact", { artifact_id, version, path: "Café.js" });
+  expect(await read(1)).toMatchObject({ isError: true });
+  expect(text(await read(2))).toContain("const a = 1");
+  expect(text(await read(3))).toContain("const a = 1");
+  await expect(artifacts.readText(artifact_id, 2)).resolves.toMatchObject({
+    text: "one",
+  });
+  await expect(artifacts.readText(artifact_id, 3)).resolves.toMatchObject({
+    text: "three",
+  });
+});
+
 it("keeps companion paths in summary and pagination hints", async () => {
   const { write, id, call } = fixture();
   await write({
