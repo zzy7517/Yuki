@@ -7,7 +7,18 @@ import type {
   HostPluginContext,
   SessionMemoryScope,
 } from "../types";
+import {
+  BloodMemoryClient,
+  resolveBloodMemoryBackend,
+  type BloodHotCacheRecord,
+  type BloodMemoryBackendConfig,
+  type BloodMemoryStatus,
+  type BloodMemorySyncReport,
+  type ResolvedBloodMemoryBackend,
+} from "./blood-memory";
 import { MEMORY_LOG_MANIFEST, MEMORY_LOG_PLUGIN_ID } from "./manifest";
+import type { PrecheckOptions } from "./precheck";
+import type { PrecheckResult } from "./precheck-rules";
 import {
   MemoryLogStore,
   type EventFullSliceResult,
@@ -22,6 +33,22 @@ import {
 } from "./store";
 import { buildMemoryLogTools, MEMORY_LOG_TOOL_INSTRUCTIONS } from "./tools";
 
+export {
+  BloodMemoryClient,
+  fromBloodMemoryScope,
+  resolveBloodMemoryBackend,
+  resolveBloodMemoryBinary,
+  toBloodMemoryScope,
+} from "./blood-memory";
+export type {
+  BloodHotCacheRecord,
+  BloodMemoryBackendConfig,
+  BloodMemoryStatus,
+  BloodMemorySyncReport,
+  MemoryBackendMode,
+  ResolvedBloodMemoryBackend,
+  ResolvedMemoryBackend,
+} from "./blood-memory";
 export { MEMORY_LOG_MANIFEST, MEMORY_LOG_PLUGIN_ID } from "./manifest";
 export { MEMORY_LOG_TOOL_INSTRUCTIONS } from "./tools";
 export {
@@ -52,12 +79,20 @@ export interface MemoryLogPluginDeps {
   source: MemoryLogSource;
   resolvers: HostSyncResolvers | (() => HostSyncResolvers);
   warn: (line: string) => void;
+  blood?: BloodMemoryBackendConfig;
   refine?: (
     sessionId: string,
     transcript: string,
     signal: AbortSignal,
   ) => Promise<string | null>;
 }
+
+const EMPTY_PRECHECK_RESULT: PrecheckResult = {
+  clues: [],
+  text: "",
+  estimatedTokens: 0,
+  recallCueDetected: false,
+};
 
 /**
  * Built-in Yuki host plugin implementing Hatchery's three-tier memory architecture:
@@ -68,14 +103,23 @@ export interface MemoryLogPluginDeps {
 export class MemoryLogPlugin implements HostPlugin {
   readonly manifest = MEMORY_LOG_MANIFEST;
   readonly #deps: MemoryLogPluginDeps;
+  readonly #bloodConfig: BloodMemoryBackendConfig | undefined;
   readonly #dbPath: string;
   #store: MemoryLogStore | null = null;
+  #blood: BloodMemoryClient | null = null;
+  #closingBlood: Promise<void> | null = null;
+  #backend: "ts" | "blood" = "ts";
   #repairTimer: ReturnType<typeof setTimeout> | undefined;
   #signal: AbortSignal | undefined;
 
   constructor(deps: MemoryLogPluginDeps) {
     this.#deps = deps;
-    this.#dbPath = join(deps.dataDir, "memory-log.db");
+    this.#bloodConfig = deps.blood;
+    const customMemPath = deps.blood?.memoryDbPath?.trim();
+    this.#dbPath =
+      customMemPath !== undefined && customMemPath !== ""
+        ? customMemPath
+        : join(deps.dataDir, "memory-log.db");
   }
 
   get id(): string {
@@ -84,6 +128,14 @@ export class MemoryLogPlugin implements HostPlugin {
 
   get active(): boolean {
     return this.#signal?.aborted === false;
+  }
+
+  get backend(): "ts" | "blood" {
+    return this.#backend;
+  }
+
+  get bloodPid(): number | null {
+    return this.#blood?.pid ?? null;
   }
 
   get dbPath(): string {
@@ -105,7 +157,16 @@ export class MemoryLogPlugin implements HostPlugin {
     return `conv:${conversationId}`;
   }
 
-  activate(ctx: HostPluginContext): void {
+  activate(ctx: HostPluginContext): void | Promise<void> {
+    const resolved = resolveBloodMemoryBackend(
+      this.#deps.dataDir,
+      this.#bloodConfig,
+    );
+    if (resolved.kind === "blood") {
+      return this.#activateBlood(ctx, resolved);
+    }
+
+    this.#backend = "ts";
     this.#signal = ctx.signal;
     ctx.track(() => {
       this.#release();
@@ -175,12 +236,113 @@ export class MemoryLogPlugin implements HostPlugin {
     });
   }
 
+  async #activateBlood(
+    ctx: HostPluginContext,
+    resolved: ResolvedBloodMemoryBackend,
+  ): Promise<void> {
+    this.#store?.close();
+    this.#store = null;
+    this.#signal = ctx.signal;
+    this.#backend = "blood";
+    this.#closingBlood = null;
+
+    const client = new BloodMemoryClient(resolved, (line) => {
+      ctx.warn(line);
+    });
+    this.#blood = client;
+    ctx.track(() => {
+      this.#release();
+    });
+
+    try {
+      await client.start();
+    } catch (error) {
+      if (this.#blood === client) {
+        this.#blood = null;
+      }
+      this.#backend = "ts";
+      this.#signal = undefined;
+      throw error;
+    }
+
+    if (ctx.signal.aborted || this.#blood !== client) {
+      await client.shutdown();
+      return;
+    }
+
+    try {
+      await this.syncStrictAsync();
+    } catch (error) {
+      ctx.warn(
+        `initial blood host sync failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    if (!this.active) {
+      return;
+    }
+
+    ctx.registerPromptNote(async (scope, query) => {
+      if (!this.active) {
+        return "";
+      }
+      const note = await this.promptNoteAsync(
+        scope,
+        query.trim() && scope.role !== "task_worker"
+          ? { precheck: { query } }
+          : undefined,
+      );
+      return note;
+    });
+  }
+
+  async deactivate(): Promise<void> {
+    if (this.#closingBlood !== null) {
+      await this.#closingBlood;
+      return;
+    }
+    await this.#shutdownBlood();
+  }
+
   #release(): void {
     clearTimeout(this.#repairTimer);
     this.#repairTimer = undefined;
     this.#signal = undefined;
     this.#store?.close();
     this.#store = null;
+    if (this.#blood !== null) {
+      this.#closingBlood ??= this.#shutdownBloodQuiet();
+      void this.#closingBlood;
+    } else {
+      this.#backend = "ts";
+    }
+  }
+
+  async #shutdownBloodQuiet(): Promise<void> {
+    try {
+      await this.#shutdownBlood();
+    } catch {
+      // Best-effort teardown when released synchronously via ctx.track.
+    }
+  }
+
+  async #shutdownBlood(): Promise<void> {
+    const client = this.#blood;
+    this.#blood = null;
+    try {
+      if (client !== null) {
+        await client.shutdown();
+      }
+    } finally {
+      this.#closingBlood = null;
+      this.#backend = "ts";
+    }
+  }
+
+  #resolveGlobalLeaderConvId(): string | null {
+    const raw = this.#bloodConfig?.globalLeaderConvId;
+    const val = typeof raw === "function" ? raw() : raw;
+    return typeof val === "string" && val.trim() !== "" ? val.trim() : null;
   }
 
   /** Sync new host records into L2/L1 and propagate errors to callers tracking sync health. */
@@ -503,6 +665,175 @@ export class MemoryLogPlugin implements HostPlugin {
     );
   }
 
+  /** Sync new host records through the active backend (Blood `memory-serve` or TS fallback), propagating errors. */
+  async syncStrictAsync(): Promise<BloodMemorySyncReport> {
+    if (!this.active) {
+      return {
+        syncedEvents: 0,
+        skippedDuplicates: 0,
+        touchedSessions: 0,
+        cursorRowid: 0,
+        repairPending: false,
+      };
+    }
+    if (this.#blood !== null) {
+      const report = await this.#blood.sync(this.#resolveGlobalLeaderConvId());
+      return report;
+    }
+    const res = this.syncStrict();
+    return {
+      syncedEvents: res.syncedEvents,
+      skippedDuplicates: 0,
+      touchedSessions: res.touchedSessions.length,
+      cursorRowid: 0,
+      repairPending: this.#ensureStore().repairPending(),
+    };
+  }
+
+  /** Sync new host records through the active backend, warning on failure. */
+  async syncAsync(): Promise<BloodMemorySyncReport> {
+    if (!this.active) {
+      return {
+        syncedEvents: 0,
+        skippedDuplicates: 0,
+        touchedSessions: 0,
+        cursorRowid: 0,
+        repairPending: false,
+      };
+    }
+    try {
+      return await this.syncStrictAsync();
+    } catch (error) {
+      this.#deps.warn(
+        `[plugin:${this.id}] sync failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return {
+        syncedEvents: 0,
+        skippedDuplicates: 0,
+        touchedSessions: 0,
+        cursorRowid: 0,
+        repairPending: false,
+      };
+    }
+  }
+
+  /** Run 0-token rare-word historical precheck through Blood `memory-serve` (or TS fallback). */
+  async precheckAsync(
+    scopes: readonly string[],
+    query: string,
+    options?: Omit<PrecheckOptions, "scopes" | "query">,
+  ): Promise<PrecheckResult> {
+    if (!this.active) {
+      return EMPTY_PRECHECK_RESULT;
+    }
+    if (this.#blood !== null) {
+      const result = await this.#blood.precheck({
+        scopes,
+        query,
+        ...(options?.currentSessionId !== undefined
+          ? { currentSessionId: options.currentSessionId }
+          : {}),
+        ...(options?.excludeMessageId !== undefined
+          ? { excludeMessageId: options.excludeMessageId }
+          : {}),
+        ...(options?.excludeRecent !== undefined
+          ? { excludeRecent: options.excludeRecent }
+          : {}),
+        ...(options?.maxClues !== undefined
+          ? { maxClues: options.maxClues }
+          : {}),
+        ...(options?.maxTokens !== undefined
+          ? { maxTokens: options.maxTokens }
+          : {}),
+      });
+      return result;
+    }
+    return this.#ensureStore().directory.precheck(scopes, query, options);
+  }
+
+  /** Format prompt note through Blood `memory-serve` (or TS fallback) after syncing committed host records. */
+  async promptNoteAsync(
+    scope: SessionMemoryScope,
+    options?: PromptNoteOptions & { readonly maxChars?: number },
+  ): Promise<string> {
+    if (!this.active) {
+      return "";
+    }
+    if (this.#blood !== null) {
+      await this.syncAsync();
+      const note = await this.#blood.promptNote(scope.scopes, options);
+      return note;
+    }
+    return this.promptNote(scope, options);
+  }
+
+  /** Upsert an active L0 hot-cache fact through Blood `memory-serve` (or TS fallback). */
+  async setHotCacheAsync(
+    scope: string,
+    input: {
+      readonly id?: string | undefined;
+      readonly key: string;
+      readonly value: string;
+      readonly sourceEventIds?: readonly number[] | undefined;
+      readonly nowMs?: number | undefined;
+    },
+  ): Promise<BloodHotCacheRecord> {
+    if (this.#blood !== null) {
+      const record = await this.#blood.setHotCache(scope, input);
+      return record;
+    }
+    const saved = this.setCache(scope, {
+      key: input.key,
+      value: input.value,
+      ...(input.sourceEventIds !== undefined
+        ? { sourceEventIds: input.sourceEventIds }
+        : {}),
+    });
+    return {
+      id: saved.id,
+      scope: saved.scope,
+      key: saved.key,
+      value: saved.value,
+      sourceEventIds: saved.sourceEventIds,
+      status: "active",
+      updatedAt: saved.updatedAt,
+    };
+  }
+
+  /** Read redacted event text (including >16KB full text) with live scope re-check. */
+  async readEventTextAsync(
+    scopes: readonly string[],
+    eventId: number,
+  ): Promise<string | null> {
+    if (this.#blood !== null) {
+      const text = await this.#blood.readEventText(scopes, eventId);
+      return text;
+    }
+    return this.readEventFull(scopes, eventId)?.text ?? null;
+  }
+
+  /** Return live backend status, cursor, and table counts from Blood `memory-serve` (or TS status). */
+  async statusAsync(): Promise<
+    | BloodMemoryStatus
+    | {
+        readonly ok: true;
+        readonly backend: "ts";
+        readonly active: boolean;
+        readonly memoryDbPath: string;
+      }
+  > {
+    if (this.#blood !== null) {
+      const status = await this.#blood.status();
+      return status;
+    }
+    return {
+      ok: true,
+      backend: "ts",
+      active: this.active,
+      memoryDbPath: this.#dbPath,
+    };
+  }
+
   /** Format prompt note directly for a given host-resolved scope. */
   promptNote(scope: SessionMemoryScope, options?: PromptNoteOptions): string {
     if (!this.active) {
@@ -516,6 +847,9 @@ export class MemoryLogPlugin implements HostPlugin {
   }
 
   test(): boolean {
+    if (this.#backend === "blood") {
+      return this.#blood?.running === true;
+    }
     return this.#withReadableStore((store) => store.selfTest());
   }
 
@@ -525,6 +859,11 @@ export class MemoryLogPlugin implements HostPlugin {
   }
 
   #ensureStore(): MemoryLogStore {
+    if (this.#backend === "blood" || this.#blood !== null) {
+      throw new Error(
+        "Legacy TS MemoryLogStore is disabled while Blood memory backend is active",
+      );
+    }
     if (!this.#store) {
       this.#store = new MemoryLogStore(this.#dbPath);
     }
