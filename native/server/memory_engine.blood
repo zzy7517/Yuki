@@ -147,17 +147,29 @@ pub struct MemReplayEntry {
     pub content: str
 }
 
+/// Maximum stored event text length before clipping (matches `apps/host/src/plugins/memory-log/redact.ts`).
+pub const MEM_MAX_EVENT_CHARS: u64 = 16_000
+
+/// Result of pre-storage secret redaction (`mem_redact_secrets`).
+pub struct MemRedactedText {
+    pub text: str
+    pub redacted: bool
+}
+
 pub struct MemScopeInput {
     pub conv_id: str
     pub conv_scope: Option<str>
     pub project_id: str
     pub project_kind: str
     pub task_id: Option<str>
+    pub swarm_id: Option<str>
+    pub workspace_task_id: Option<str>
     pub is_main: bool
     pub archived: bool
     pub deleted: bool
     pub project_archived: bool
     pub project_deleted: bool
+    pub task_archived: bool
     pub global_leader_conv_id: Option<str>
 }
 
@@ -1208,23 +1220,356 @@ pub fn mem_fit_prompt_directory(
 }
 
 // ---------------------------------------------------------------------------
+// Pre-Storage Secret Redaction (ADR-0010, exact parity with `apps/host/src/redact.ts`)
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+priv fn is_ascii_upper_or_digit(b: u8) -> bool { (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+priv fn is_ascii_alnum_dash(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+}
+priv fn is_ascii_word_dash(b: u8) -> bool { is_ascii_word_byte(b) || b == '-' }
+priv fn is_ascii_scheme_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '.' || b == '-'
+}
+priv fn is_ascii_ws_byte(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 || b == 11 }
+priv fn is_bearer_tok_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '.' || b == '_' || b == '~' || b == '+' || b == '/' || b == '=' || b == '-'
+}
+priv fn lower_byte(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn starts_bytes_exact(s: str, pos: u64, lit: [u8]) -> bool {
+    if pos + lit.len() > s.len() { return false }
+    for k in 0..lit.len() { if s.byte(pos + k) != lit[k] { return false } }
+    true
+}
+
+priv fn starts_bytes_ci(s: str, pos: u64, lit_lower: [u8]) -> bool {
+    if pos + lit_lower.len() > s.len() { return false }
+    for k in 0..lit_lower.len() { if lower_byte(s.byte(pos + k)) != lit_lower[k] { return false } }
+    true
+}
+
+priv fn match_pem_header_end(s: str, pos: u64, marker: [u8]) -> u64 {
+    if !starts_bytes_exact(s, pos, marker) { return 0 }
+    let p = pos + marker.len()
+    let n = s.len()
+    while p < n {
+        let b = s.byte(p)
+        if starts_bytes_exact(s, p, b"PRIVATE KEY-----") { return p + 16 }
+        if !is_ascii_upper_or_digit(b) && b != ' ' { return 0 }
+        p += 1
+    }
+    0
+}
+
+priv fn redact_pem_keys(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let hend = match_pem_header_end(s, i, b"-----BEGIN ")
+        if hend > 0 {
+            let p = hend
+            let end_pos = n
+            while p < n {
+                let fend = match_pem_header_end(s, p, b"-----END ")
+                if fend > 0 { end_pos = fend; break }
+                p += 1
+            }
+            out.push_str("[REDACTED_PRIVATE_KEY]")
+            i = end_pos
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn redact_url_creds(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            let p = i + 1
+            while p < n && is_ascii_scheme_byte(s.byte(p)) { p += 1 }
+            if starts_bytes_exact(s, p, b"://") {
+                let user_start = p + 3
+                let u = user_start
+                while u < n {
+                    let ub = s.byte(u)
+                    if ub == ':' || ub == '@' || ub == '/' || is_ascii_ws_byte(ub) { break }
+                    u += 1
+                }
+                if u < n && s.byte(u) == ':' {
+                    let pass_start = u + 1
+                    let q = pass_start
+                    while q < n {
+                        let qb = s.byte(q)
+                        if qb == '@' || qb == '/' || is_ascii_ws_byte(qb) { break }
+                        q += 1
+                    }
+                    if q > pass_start && q < n && s.byte(q) == '@' {
+                        for k in i..(u + 1) { out.push_byte(s.byte(k)) }
+                        out.push_str("[REDACTED]@")
+                        i = q + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn redact_prefixed_tokens(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let at_wb = i == 0 || !is_ascii_word_byte(s.byte(i - 1))
+        if at_wb {
+            // AWS access key: (AKIA|ASIA)[0-9A-Z]{16}
+            if (starts_bytes_exact(s, i, b"AKIA") || starts_bytes_exact(s, i, b"ASIA")) && i + 20 <= n {
+                let ok = for k in (i + 4)..(i + 20) { if !is_ascii_upper_or_digit(s.byte(k)) { break false } } else { true }
+                if ok && (i + 20 == n || !is_ascii_word_byte(s.byte(i + 20))) {
+                    out.push_str("[REDACTED_AWS_KEY]"); i += 20; continue
+                }
+            }
+            // Slack token: xox[a-z](.xox[a-z])?-[0-9A-Za-z-]{10,}
+            if starts_bytes_exact(s, i, b"xox") && i + 4 < n && s.byte(i + 3) >= 'a' && s.byte(i + 3) <= 'z' {
+                let p = i + 4
+                if p + 5 < n && s.byte(p) == '.' && starts_bytes_exact(s, p + 1, b"xox") && s.byte(p + 4) >= 'a' && s.byte(p + 4) <= 'z' {
+                    p += 5
+                }
+                if p < n && s.byte(p) == '-' {
+                    let q = p + 1
+                    while q < n && is_ascii_alnum_dash(s.byte(q)) { q += 1 }
+                    if q - (p + 1) >= 10 && (q == n || !is_ascii_word_byte(s.byte(q))) {
+                        out.push_str("[REDACTED_SLACK_TOKEN]"); i = q; continue
+                    }
+                }
+            }
+            // (sk|pk|rk)-(proj-|live-|test-)?[\w-]{12,}
+            if starts_bytes_exact(s, i, b"sk-") || starts_bytes_exact(s, i, b"pk-") || starts_bytes_exact(s, i, b"rk-") {
+                let p = i + 3
+                if starts_bytes_exact(s, p, b"proj-") || starts_bytes_exact(s, p, b"live-") || starts_bytes_exact(s, p, b"test-") {
+                    p += 5
+                }
+                let q = p
+                while q < n && is_ascii_word_dash(s.byte(q)) { q += 1 }
+                if q - p >= 12 && (q == n || !is_ascii_word_byte(s.byte(q))) {
+                    out.push_str("[REDACTED_KEY]"); i = q; continue
+                }
+            }
+            // GitHub tokens: (ghp|gho|ghu|ghs|ghr)_[\w]{16,}
+            if starts_bytes_exact(s, i, b"ghp_") || starts_bytes_exact(s, i, b"gho_") || starts_bytes_exact(s, i, b"ghu_")
+                || starts_bytes_exact(s, i, b"ghs_") || starts_bytes_exact(s, i, b"ghr_")
+            {
+                let q = i + 4
+                while q < n && is_ascii_word_byte(s.byte(q)) { q += 1 }
+                if q - (i + 4) >= 16 { out.push_str("[REDACTED_GH_TOKEN]"); i = q; continue }
+            }
+            // GitHub fine-grained PAT: github_pat_[\w]{16,}
+            if starts_bytes_exact(s, i, b"github_pat_") {
+                let q = i + 11
+                while q < n && is_ascii_word_byte(s.byte(q)) { q += 1 }
+                if q - (i + 11) >= 16 { out.push_str("[REDACTED_GH_PAT]"); i = q; continue }
+            }
+            // Bearer <token>
+            if starts_bytes_ci(s, i, b"bearer") && i + 6 < n && is_ascii_ws_byte(s.byte(i + 6)) {
+                let p = i + 6
+                while p < n && is_ascii_ws_byte(s.byte(p)) { p += 1 }
+                let q = p
+                while q < n && is_bearer_tok_byte(s.byte(q)) { q += 1 }
+                if q - p >= 12 && (q == n || !is_ascii_word_byte(s.byte(q))) {
+                    out.push_str("Bearer [REDACTED]"); i = q; continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn match_secret_kw_len(s: str, pos: u64, limit: u64) -> u64 {
+    if pos + 6 <= limit && (starts_bytes_ci(s, pos, b"apikey") || starts_bytes_ci(s, pos, b"secret") || starts_bytes_ci(s, pos, b"passwd")) {
+        return 6
+    }
+    if pos + 7 <= limit && (starts_bytes_ci(s, pos, b"api_key") || starts_bytes_ci(s, pos, b"api-key") || starts_bytes_ci(s, pos, b"api key")) {
+        return 7
+    }
+    if pos + 8 <= limit && starts_bytes_ci(s, pos, b"password") { return 8 }
+    if pos + 9 <= limit && starts_bytes_ci(s, pos, b"accesskey") { return 9 }
+    if pos + 10 <= limit && (starts_bytes_ci(s, pos, b"access_key") || starts_bytes_ci(s, pos, b"access-key") || starts_bytes_ci(s, pos, b"access key")) {
+        return 10
+    }
+    if pos + 5 <= limit && starts_bytes_ci(s, pos, b"token") { return 5 }
+    // UTF-8 "密码" (E5 AF 86 E7 A0 81)
+    if pos + 6 <= limit && starts_bytes_exact(s, pos, b"\xe5\xaf\x86\xe7\xa0\x81") { return 6 }
+    0
+}
+
+priv fn redact_quoted_kv(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let q = s.byte(i)
+        if q == '"' || q == '\'' {
+            let p = i + 1
+            let valid_key = true
+            while p < n && s.byte(p) != q {
+                let kb = s.byte(p)
+                if kb == '\\' || kb == ':' || kb == '\r' || kb == '\n' || p - i > 80 { valid_key = false; break }
+                p += 1
+            }
+            if valid_key && p < n && s.byte(p) == q {
+                let has_kw = for k in (i + 1)..p {
+                    if match_secret_kw_len(s, k, p) > 0 { break true }
+                } else { false }
+                if has_kw {
+                    let c = p + 1
+                    while c < n && is_ascii_ws_byte(s.byte(c)) { c += 1 }
+                    if c < n && s.byte(c) == ':' {
+                        c += 1
+                        while c < n && is_ascii_ws_byte(s.byte(c)) { c += 1 }
+                        if c < n && s.byte(c) == q {
+                            let vstart = c + 1
+                            let v = vstart
+                            while v < n && s.byte(v) != q {
+                                let vb = s.byte(v)
+                                if vb == '\r' || vb == '\n' { v = n; break }
+                                if vb == '\\' && v + 1 < n { v += 2 } else { v += 1 }
+                            }
+                            if v > vstart && v < n && s.byte(v) == q {
+                                for k in i..(vstart) { out.push_byte(s.byte(k)) }
+                                out.push_str("[REDACTED]")
+                                out.push_byte(q)
+                                i = v + 1
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push_byte(q)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn redact_inline_kv(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let kw_len = match_secret_kw_len(s, i, n)
+        if kw_len > 0 {
+            let p = i + kw_len
+            while p < n && (s.byte(p) == ' ' || s.byte(p) == '\t') { p += 1 }
+            let sep_len: u64 = if p < n && (s.byte(p) == ':' || s.byte(p) == '=') {
+                1
+            } else if starts_bytes_exact(s, p, b"\xef\xbc\x9a") {
+                3
+            } else {
+                0
+            }
+            if sep_len > 0 {
+                let q = p + sep_len
+                while q < n && (s.byte(q) == ' ' || s.byte(q) == '\t') { q += 1 }
+                let v = q
+                while v < n && !is_ascii_ws_byte(s.byte(v)) { v += 1 }
+                if v > q {
+                    for k in i..q { out.push_byte(s.byte(k)) }
+                    out.push_str("[REDACTED]")
+                    i = v
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Redacts inline secrets (PEM private keys, URL credentials, AWS/Slack/API/GitHub/Bearer tokens,
+/// quoted & inline secret key-value pairs) and normalizes CRLF -> LF per ADR-0010.
+pub fn mem_redact_secrets(raw: str) -> MemRedactedText {
+    let norm_b = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == '\r' && i + 1 < raw.len() && raw.byte(i + 1) == '\n' {
+            norm_b.push_byte('\n'); i += 2
+        } else {
+            norm_b.push_byte(raw.byte(i)); i += 1
+        }
+    }
+    let normalized = norm_b.into_str_lossy()
+    let s1 = redact_pem_keys(normalized)
+    let s2 = redact_url_creds(s1)
+    let s3 = redact_prefixed_tokens(s2)
+    let s4 = redact_quoted_kv(s3)
+    let s5 = redact_inline_kv(s4)
+    let changed = s5 != normalized
+    MemRedactedText { text: s5, redacted: changed }
+}
+
+// ---------------------------------------------------------------------------
 // Scope Authorization & SQLite Memory Log Engine (Contract C / R7)
 // ---------------------------------------------------------------------------
 
-/// Resolves the authorized memory scope for a host conversation (Postmortem 093 + fail-closed guard).
+/// Resolves the authorized memory scope for a host conversation, aligned 100% with
+/// `apps/host/src/conversations/scope.ts` (`describeConversation`), `product.ts`, and Postmortem 093.
 pub fn mem_resolve_scope(input: MemScopeInput) -> Option<str> {
-    if input.archived || input.deleted || input.project_archived || input.project_deleted { return .None }
-    if input.conv_scope is .Some("free") { return .None }
-    if input.global_leader_conv_id is .Some(lid) {
-        if lid == input.conv_id { return .Some("personal") }
+    if input.archived || input.deleted || input.project_archived || input.project_deleted || input.task_archived {
+        return .None
     }
+    if input.swarm_id is .Some(sw) {
+        if !sw.is_empty() { return .None }
+    }
+    // Fail closed on explicit non-standard scopes (e.g. "direct", "channel").
+    if input.conv_scope is .Some(sc) {
+        if sc != "project" && sc != "task" && sc != "free" { return .None }
+    }
+    let has_task = match input.task_id { .Some(t) => !t.is_empty(), .None => false }
+    let has_ws_task = match input.workspace_task_id { .Some(w) => !w.is_empty(), .None => false }
+
+    // 1. Task execution conversation (`workspace.kind === "task_execution"`).
+    if has_task {
+        return if input.project_kind == "project" && !input.project_id.is_empty() {
+            .Some("project:${input.project_id}")
+        } else {
+            .None
+        }
+    }
+    // 2. Task temporary workspace conversation (`workspace.kind === "task_workspace"`) -> never indexed.
+    if has_ws_task {
+        return .None
+    }
+    // 3. Global Leader door (legitimately has `scope = "free"` in `agent_home`!).
+    if input.global_leader_conv_id is .Some(lid) {
+        if !lid.is_empty() && lid == input.conv_id {
+            return .Some("personal")
+        }
+    }
+    // 4. Ordinary project chats (Postmortem 093: explicit `free` scope NEVER enters project memory).
     if input.project_kind != "project" || input.project_id.is_empty() { return .None }
     match input.conv_scope {
-        .Some(sc) => if sc == "project" || sc == "task" { .Some("project:${input.project_id}") } else { .None },
-        .None => {
-            let has_task = match input.task_id { .Some(t) => !t.is_empty(), .None => false }
-            if has_task || input.is_main { .Some("project:${input.project_id}") } else { .None }
-        },
+        .Some("project") => .Some("project:${input.project_id}"),
+        .Some(_) => .None,
+        .None => if input.is_main || !input.project_id.is_empty() { .Some("project:${input.project_id}") } else { .None },
     }
 }
 
@@ -1271,6 +1616,7 @@ pub fn mem_init_schema(mem_db: SqliteDb) needs { SqliteFfi } fails { ServerError
             source_session_id TEXT NOT NULL,
             source_entry_seq INTEGER NOT NULL,
             source_revision INTEGER NOT NULL DEFAULT 0,
+            redacted INTEGER NOT NULL DEFAULT 0,
             has_full_text INTEGER NOT NULL DEFAULT 0,
             original_len INTEGER NOT NULL DEFAULT 0,
             UNIQUE (session_id, seq),
@@ -1455,14 +1801,27 @@ priv fn insert_fts_row(mem_db: SqliteDb, sql: str, event_id: i64, content: str, 
     let _ = stmt.step()?
 }
 
-// Replay-idempotent insert into `memory_events` + dual FTS5 indexes. Returns true if newly inserted.
+// Replay-idempotent insert into `memory_events` + dual FTS5 indexes with ADR-0010 pre-storage redaction.
 priv fn append_memory_event(
     mem_db: SqliteDb, session_id: str, ts: i64, role: str, kind: str, tool_name: Option<str>,
-    content: str, source_table: str, source_session_id: str, source_entry_seq: i64, source_revision: i64,
+    raw_content: str, source_table: str, source_session_id: str, source_entry_seq: i64, source_revision: i64,
 ) -> bool needs { SqliteFfi } fails { ServerError } {
-    let content_u = mem_utf8_to_utf16(content)
-    if collapse_ws_vec(content_u.slice(0, content_u.len())).len() == 0 { return false }
+    let scrubbed = mem_redact_secrets(raw_content)
+    let raw_u = mem_utf8_to_utf16(scrubbed.text)
+    if collapse_ws_vec(raw_u.slice(0, raw_u.len())).len() == 0 { return false }
     if event_source_exists(mem_db, source_table, source_session_id, source_entry_seq, source_revision)? { return false }
+
+    let orig_len = raw_u.len()
+    let was_clipped = orig_len > MEM_MAX_EVENT_CHARS
+    let stored_content = if was_clipped {
+        let take = safe_u16_prefix_len(raw_u.slice(0, orig_len), MEM_MAX_EVENT_CHARS)
+        let prefix = mem_utf16_to_utf8(raw_u.slice(0, take))
+        "$prefix\n[truncated ${orig_len - take} chars]"
+    } else {
+        scrubbed.text
+    }
+    let is_redacted: i64 = if scrubbed.redacted || was_clipped { 1 } else { 0 }
+    let has_full: i64 = if was_clipped { 1 } else { 0 }
 
     let seq = next_event_seq(mem_db, session_id)?
     {
@@ -1470,8 +1829,8 @@ priv fn append_memory_event(
             "INSERT INTO memory_events (
                 session_id, seq, ts, role, kind, tool_name, file_path, is_error,
                 content, source_table, source_session_id, source_entry_seq,
-                source_revision, has_full_text, original_len
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, ?7, ?8, ?9, ?10, ?11, 0, ?12);",
+                source_revision, redacted, has_full_text, original_len
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);",
         )?
         defer ins.finalize_quiet()
         ins.bind_text(1, session_id)?
@@ -1480,19 +1839,21 @@ priv fn append_memory_event(
         ins.bind_text(4, role)?
         ins.bind_text(5, kind)?
         bind_text_opt(ins, 6, tool_name)?
-        ins.bind_text(7, content)?
+        ins.bind_text(7, stored_content)?
         ins.bind_text(8, source_table)?
         ins.bind_text(9, source_session_id)?
         ins.bind_i64(10, source_entry_seq)?
         ins.bind_i64(11, source_revision)?
-        ins.bind_i64(12, content_u.len().to_i64())?
+        ins.bind_i64(12, is_redacted)?
+        ins.bind_i64(13, has_full)?
+        ins.bind_i64(14, orig_len.to_i64())?
         let _ = ins.step()?
     }
 
     let event_id = mem_db.query_i64("SELECT last_insert_rowid();")?
     let tool_str = match tool_name { .Some(t) => t, .None => "" }
-    insert_fts_row(mem_db, "INSERT INTO memory_events_fts_u61 (rowid, content, tool_name) VALUES (?1, ?2, ?3);", event_id, content, tool_str)?
-    insert_fts_row(mem_db, "INSERT INTO memory_events_fts_tri (rowid, content, tool_name) VALUES (?1, ?2, ?3);", event_id, content, tool_str)?
+    insert_fts_row(mem_db, "INSERT INTO memory_events_fts_u61 (rowid, content, tool_name) VALUES (?1, ?2, ?3);", event_id, stored_content, tool_str)?
+    insert_fts_row(mem_db, "INSERT INTO memory_events_fts_tri (rowid, content, tool_name) VALUES (?1, ?2, ?3);", event_id, stored_content, tool_str)?
 
     let upd = mem_db.prepare(
         "UPDATE memory_sessions SET event_count = event_count + 1, updated_at = MAX(updated_at, ?1) WHERE id = ?2;",
@@ -1702,6 +2063,9 @@ priv struct HostConvRow {
     project_archived: bool
     project_deleted: bool
     task_id: Option<str>
+    swarm_id: Option<str>
+    workspace_task_id: Option<str>
+    task_archived: bool
     is_main: bool
     name: str
     archived: bool
@@ -1721,11 +2085,33 @@ priv struct HostEntryRow {
     purpose: Option<str>
 }
 
+priv fn host_table_has_col(host_db: SqliteDb, table: str, col: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = host_db.prepare("PRAGMA table_info($table);")?
+    defer stmt.finalize_quiet()
+    while stmt.step()? is .Row {
+        if stmt.column_text(1)? == col { return true }
+    }
+    false
+}
+
 priv fn load_host_conversations(host_db: SqliteDb) -> Vec<HostConvRow> needs { SqliteFfi } fails { ServerError } {
+    let scope_col = if host_table_has_col(host_db, "conversation", "scope")? { "c.scope" } else { "NULL" }
+    let pname_col = if host_table_has_col(host_db, "project", "name")? { "p.name" } else { "NULL" }
+    let pdel_col = if host_table_has_col(host_db, "project", "deleted_at")? { "p.deleted_at" } else { "NULL" }
+    let task_col = if host_table_has_col(host_db, "conversation", "task_id")? { "c.task_id" } else { "NULL" }
+    let swarm_col = if host_table_has_col(host_db, "conversation", "swarm_id")? { "c.swarm_id" } else { "NULL" }
+    let ws_task_col = if host_table_has_col(host_db, "conversation", "workspace_task_id")? { "c.workspace_task_id" } else { "NULL" }
+    let main_col = if host_table_has_col(host_db, "conversation", "main")? { "c.main" } else { "0" }
+    let cdel_col = if host_table_has_col(host_db, "conversation", "deleted_at")? { "c.deleted_at" } else { "NULL" }
+    let has_task_arch = host_table_has_col(host_db, "task", "archived_at")?
+    let task_arch_col = if has_task_arch { "et.archived_at" } else { "NULL" }
+    let task_join = if has_task_arch { " LEFT JOIN task et ON et.id = c.task_id" } else { "" }
+
     let stmt = host_db.prepare(
-        "SELECT c.id, c.scope, c.project_id, p.name, p.kind, p.archived, p.deleted_at,
-                c.task_id, c.main, c.name, c.archived, c.deleted_at, c.created_at, c.updated_at
-         FROM conversation c JOIN project p ON p.id = c.project_id;",
+        "SELECT c.id, $scope_col, c.project_id, $pname_col, p.kind, p.archived, $pdel_col,
+                $task_col, $main_col, c.name, c.archived, $cdel_col, c.created_at, c.updated_at,
+                $swarm_col, $ws_task_col, $task_arch_col
+         FROM conversation c JOIN project p ON p.id = c.project_id$task_join;",
     )?
     defer stmt.finalize_quiet()
     let rows: Vec<HostConvRow> = []
@@ -1737,6 +2123,8 @@ priv fn load_host_conversations(host_db: SqliteDb) -> Vec<HostConvRow> needs { S
             task_id: stmt.column_text_opt(7)?, is_main: stmt.column_i64(8) != 0, name: stmt.column_text(9)?,
             archived: stmt.column_i64(10) != 0, deleted: !stmt.column_is_null(11)?,
             created_at: stmt.column_i64(12), updated_at: stmt.column_i64(13),
+            swarm_id: stmt.column_text_opt(14)?, workspace_task_id: stmt.column_text_opt(15)?,
+            task_archived: !stmt.column_is_null(16)?,
         })
     }
     rows
@@ -1893,9 +2281,11 @@ pub fn mem_sync_from_host(
             let sid = "conv:${c.id}"
             let scope_opt = mem_resolve_scope(MemScopeInput {
                 conv_id: c.id.clone(), conv_scope: c.scope.clone(), project_id: c.project_id.clone(),
-                project_kind: c.project_kind.clone(), task_id: c.task_id.clone(), is_main: c.is_main,
-                archived: c.archived, deleted: c.deleted, project_archived: c.project_archived,
-                project_deleted: c.project_deleted, global_leader_conv_id: global_leader_conv_id.clone(),
+                project_kind: c.project_kind.clone(), task_id: c.task_id.clone(),
+                swarm_id: c.swarm_id.clone(), workspace_task_id: c.workspace_task_id.clone(),
+                is_main: c.is_main, archived: c.archived, deleted: c.deleted,
+                project_archived: c.project_archived, project_deleted: c.project_deleted,
+                task_archived: c.task_archived, global_leader_conv_id: global_leader_conv_id.clone(),
             })
             match scope_opt {
                 .Some(scope) => {
@@ -1910,8 +2300,9 @@ pub fn mem_sync_from_host(
                     )?
                 },
                 .None => {
-                    // Fail closed: any unscoped conversation is marked hidden (matching host-sync.ts).
-                    hide_memory_session(mem_db, sid, c.archived || c.project_archived, true)?
+                    // Fail closed: mark individually archived tasks as archived and any unscoped/deleted/swarm chat as deleted.
+                    let is_arch = c.archived || c.project_archived || c.task_archived
+                    hide_memory_session(mem_db, sid, is_arch, c.deleted || c.project_deleted || !is_arch)?
                 },
             }
         }
@@ -1990,8 +2381,9 @@ pub fn mem_replay_session_entries(mem_db: SqliteDb, entries: [MemReplayEntry]) -
     inserted_count
 }
 
-/// Upserts an active L0 hot-cache fact in `scope`, superseding prior active entries with the same key.
+/// Upserts an active L0 hot-cache fact in `scope` (redacting secrets per ADR-0010).
 pub fn mem_set_hot_cache(mem_db: SqliteDb, input: MemHotCacheInput) needs { SqliteFfi } fails { ServerError } {
+    let clean_val = mem_redact_secrets(input.value).text
     mem_db.with_transaction() {
         {
             let sup = mem_db.prepare(
@@ -2012,7 +2404,7 @@ pub fn mem_set_hot_cache(mem_db: SqliteDb, input: MemHotCacheInput) needs { Sqli
         ins.bind_text(1, input.id)?
         ins.bind_text(2, input.scope)?
         ins.bind_text(3, input.key)?
-        ins.bind_text(4, input.value)?
+        ins.bind_text(4, clean_val)?
         ins.bind_text(5, input.source_event_ids)?
         ins.bind_i64(6, input.now_ms)?
         let _ = ins.step()?

@@ -550,19 +550,22 @@ test "memory audit regressions: L1 re-scope isolation, fail-closed scopes, FTS5/
         // P1-2a: Explicit non-project conv_scope (`direct`/`channel`) must fail closed even if main=true or task_id is set.
         assert mem_resolve_scope(MemScopeInput {
             conv_id: "c-dir", conv_scope: .Some("direct"), project_id: "proj-a", project_kind: "project",
-            task_id: .Some("t1"), is_main: true, archived: false, deleted: false,
-            project_archived: false, project_deleted: false, global_leader_conv_id: .None,
+            task_id: .Some("t1"), swarm_id: .None, workspace_task_id: .None, is_main: true,
+            archived: false, deleted: false, project_archived: false, project_deleted: false,
+            task_archived: false, global_leader_conv_id: .None,
         }) is .None
         assert mem_resolve_scope(MemScopeInput {
             conv_id: "c-ch", conv_scope: .Some("channel"), project_id: "proj-a", project_kind: "project",
-            task_id: .None, is_main: true, archived: false, deleted: false,
-            project_archived: false, project_deleted: false, global_leader_conv_id: .None,
+            task_id: .None, swarm_id: .None, workspace_task_id: .None, is_main: true,
+            archived: false, deleted: false, project_archived: false, project_deleted: false,
+            task_archived: false, global_leader_conv_id: .None,
         }) is .None
-        // Legacy NULL conv_scope still uses is_main/task_id fallback.
+        // Legacy NULL conv_scope still resolves to project scope for active projects.
         assert mem_resolve_scope(MemScopeInput {
             conv_id: "c-leg", conv_scope: .None, project_id: "proj-a", project_kind: "project",
-            task_id: .None, is_main: true, archived: false, deleted: false,
-            project_archived: false, project_deleted: false, global_leader_conv_id: .None,
+            task_id: .None, swarm_id: .None, workspace_task_id: .None, is_main: true,
+            archived: false, deleted: false, project_archived: false, project_deleted: false,
+            task_archived: false, global_leader_conv_id: .None,
         }) is .Some("project:proj-a")
 
         // Build a 119-ASCII-char + emoji string so boundary 120 falls mid-surrogate pair.
@@ -697,5 +700,201 @@ test "memory-probe runs end-to-end against real temp SQLite" {
         assert r.budget_tokens <= 80
         assert r.prompt_note_chars > 0
         assert r.remote_seq_intact
+    }
+}
+test "spec-review redact" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ym-rb")?
+        defer tmp.close_quiet()
+        let host_path = std.path.join(tmp.path(), "host.sqlite")
+        let mem_path = std.path.join(tmp.path(), "mem.sqlite")
+
+        let hw = SqliteDb.open(host_path, 5000)?
+        defer hw.close_quiet()
+        let hr = SqliteDb.open(host_path, 5000)?
+        defer hr.close_quiet()
+        let mem = SqliteDb.open(mem_path, 5000)?
+        defer mem.close_quiet()
+
+        setup_test_host_db(hw)?
+        mem_init_schema(mem)?
+        hw.with_transaction() {
+            hw.exec(
+                "INSERT INTO project (id, kind, name) VALUES ('p1', 'project', 'One');
+                 INSERT INTO conversation (id, project_id, scope, name, created_at, updated_at)
+                   VALUES ('c1', 'p1', 'project', 'C1', 1000, 1000);
+                 INSERT INTO session (id, conversation_id, purpose, remote_seq, created_at, updated_at)
+                   VALUES ('s1', 'c1', 'chat', 77, 1000, 1000);",
+            )?
+        }?
+
+        hw.exec("CREATE TABLE task(id TEXT PRIMARY KEY, archived_at INTEGER); INSERT INTO task VALUES('t', NULL); UPDATE conversation SET task_id='t', scope='task'; UPDATE session SET purpose='task'; INSERT INTO session_entry VALUES('s1', 1, 'e1', '{\"role\":\"toolResult\",\"text\":\"password=fixture_value\"}', 1200);")?
+        let first = mem_sync_from_host(hr, mem, .None)?
+        assert first.synced_events == 1
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events WHERE instr(content, 'fixture_value') > 0;")? == 0
+    }
+}
+test "spec-review archived" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ym-rb")?
+        defer tmp.close_quiet()
+        let host_path = std.path.join(tmp.path(), "host.sqlite")
+        let mem_path = std.path.join(tmp.path(), "mem.sqlite")
+
+        let hw = SqliteDb.open(host_path, 5000)?
+        defer hw.close_quiet()
+        let hr = SqliteDb.open(host_path, 5000)?
+        defer hr.close_quiet()
+        let mem = SqliteDb.open(mem_path, 5000)?
+        defer mem.close_quiet()
+
+        setup_test_host_db(hw)?
+        mem_init_schema(mem)?
+        hw.with_transaction() {
+            hw.exec(
+                "INSERT INTO project (id, kind, name) VALUES ('p1', 'project', 'One');
+                 INSERT INTO conversation (id, project_id, scope, name, created_at, updated_at)
+                   VALUES ('c1', 'p1', 'project', 'C1', 1000, 1000);
+                 INSERT INTO session (id, conversation_id, purpose, remote_seq, created_at, updated_at)
+                   VALUES ('s1', 'c1', 'chat', 77, 1000, 1000);",
+            )?
+        }?
+
+        hw.exec("CREATE TABLE task(id TEXT PRIMARY KEY, archived_at INTEGER); INSERT INTO task VALUES('t', NULL); UPDATE conversation SET task_id='t', scope='task'; UPDATE session SET purpose='task'; INSERT INTO session_entry VALUES('s1', 1, 'e1', '{\"role\":\"toolResult\",\"text\":\"password=fixture_value\"}', 1200);")?
+        let first = mem_sync_from_host(hr, mem, .None)?
+        assert first.synced_events == 1
+        hw.exec("UPDATE task SET archived_at=1800;")?
+        let _ = mem_sync_from_host(hr, mem, .None)?
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_sessions WHERE archived=0 AND deleted=0;")? == 0
+    }
+}
+
+test "memory ADR-0010 redaction across L2/FTS5/L1/L0 and Host auth parity (Global Leader free, swarm_id, workspace_task_id, task archive)" {
+    provide { std.sys.Host, SqliteFfi } {
+        // 1. Direct secret redaction coverage matching apps/host/src/redact.ts.
+        let r_pem = mem_redact_secrets("key: -----BEGIN RSA PRIVATE KEY-----\nMIIE_RAW_KEY_BODY\n-----END RSA PRIVATE KEY----- end")
+        assert r_pem.redacted && r_pem.text == "key: [REDACTED_PRIVATE_KEY] end"
+
+        let r_url = mem_redact_secrets("db https://alice:super_secret_pw@db.internal:5432/app")
+        assert r_url.redacted && r_url.text == "db https://alice:[REDACTED]@db.internal:5432/app"
+
+        let r_tok = mem_redact_secrets("aws AKIA1234567890ABCDEF slack xoxb-1234567890-abcdef api sk-proj-1234567890abcdef gh ghp_1234567890abcdef1234 pat github_pat_1234567890abcdef1234 hdr Bearer eyJhbGciOiJIUzI1NiJ9.payload")
+        assert r_tok.redacted
+        assert mem_find_identifier(r_tok.text, ["akia1234567890abcdef", "xoxb-1234567890-abcdef", "sk-proj-1234567890abcdef", "ghp_1234567890abcdef1234", "github_pat_1234567890abcdef1234"]) is .None
+
+        let r_kv = mem_redact_secrets("{\"api_key\": \"json_secret_99\"} password=inline_pw_88 密码：zh_secret_77")
+        assert r_kv.redacted
+        assert mem_find_identifier(r_kv.text, ["json_secret_99", "inline_pw_88", "zh_secret_77"]) is .None
+
+        // 2. Host DB end-to-end: Global Leader (`scope='free'` in `agent_home`), `swarm_id`, `workspace_task_id`, individual task archive & unarchive.
+        let tmp = std.r#test.TempDir.with_prefix("ym-auth")?
+        defer tmp.close_quiet()
+        let host_path = std.path.join(tmp.path(), "host.sqlite")
+        let mem_path = std.path.join(tmp.path(), "mem.sqlite")
+
+        let host = SqliteDb.open(host_path, 5000)?
+        defer host.close_quiet()
+        let mem = SqliteDb.open(mem_path, 5000)?
+        defer mem.close_quiet()
+        mem_init_schema(mem)?
+
+        host.exec(
+            "CREATE TABLE project (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT, archived INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER);
+             CREATE TABLE task (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, archived_at INTEGER);
+             CREATE TABLE conversation (
+               id TEXT PRIMARY KEY, project_id TEXT NOT NULL, scope TEXT, task_id TEXT,
+               swarm_id TEXT, workspace_task_id TEXT, main INTEGER NOT NULL DEFAULT 0,
+               name TEXT NOT NULL DEFAULT '', archived INTEGER NOT NULL DEFAULT 0,
+               deleted_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE session (
+               id TEXT PRIMARY KEY, conversation_id TEXT, purpose TEXT NOT NULL,
+               remote_seq INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE session_entry (
+               session_id TEXT NOT NULL, seq INTEGER NOT NULL, entry_id TEXT NOT NULL,
+               message TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (session_id, seq)
+             );
+             INSERT INTO project (id, kind, name) VALUES
+               ('home-leader', 'agent_home', 'Home'),
+               ('proj-a', 'project', 'Alpha');
+             INSERT INTO task (id, project_id, archived_at) VALUES
+               ('task-1', 'proj-a', NULL);
+             INSERT INTO conversation (id, project_id, scope, task_id, swarm_id, workspace_task_id, name, created_at, updated_at) VALUES
+               ('conv-leader', 'home-leader', 'free', NULL, NULL, NULL, 'Leader Door', 1700000000000, 1700000000000),
+               ('conv-free-a', 'proj-a',      'free', NULL, NULL, NULL, 'Free Alpha',  1700000000000, 1700000000000),
+               ('conv-swarm',  'proj-a',      'project', NULL, 'sw-1', NULL, 'Swarm Wk', 1700000000000, 1700000000000),
+               ('conv-wstmp',  'proj-a',      'free', NULL, NULL, 'task-1', 'Temp WS', 1700000000000, 1700000000000),
+               ('conv-task1',  'proj-a',      'task', 'task-1', NULL, NULL, 'Task 1',  1700000000000, 1700000000000);
+             INSERT INTO session (id, conversation_id, purpose, remote_seq, created_at, updated_at) VALUES
+               ('sl', 'conv-leader', 'chat', 1, 1700000000000, 1700000000000),
+               ('sf', 'conv-free-a', 'chat', 2, 1700000000000, 1700000000000),
+               ('sw', 'conv-swarm',  'chat', 3, 1700000000000, 1700000000000),
+               ('st', 'conv-wstmp',  'chat', 4, 1700000000000, 1700000000000),
+               ('sk', 'conv-task1',  'task', 5, 1700000000000, 1700000000000);
+             INSERT INTO session_entry VALUES
+               ('sl', 1, 'e1', '{\"role\":\"user\",\"text\":\"LeaderPreference_Z99 token=secret_leader_val\"}', 1700000001000),
+               ('sf', 1, 'e2', '{\"role\":\"user\",\"text\":\"FreeProjectPrivate_Z99\"}', 1700000002000),
+               ('sw', 1, 'e3', '{\"role\":\"user\",\"text\":\"SwarmWorkerPrivate_Z99\"}', 1700000003000),
+               ('st', 1, 'e4', '{\"role\":\"user\",\"text\":\"WorkspaceTempPrivate_Z99\"}', 1700000004000),
+               ('sk', 1, 'e5', '{\"role\":\"toolResult\",\"text\":\"TaskExecEntity_Z99 password=raw_task_pw\"}', 1700000005000);",
+        )?
+
+        let rep = mem_sync_from_host(host, mem, .Some("conv-leader"))?
+        // Only `conv-leader` (personal, despite scope='free'!) and `conv-task1` (project:proj-a) are authorized.
+        assert rep.synced_events == 2
+        assert mem.query_text("SELECT scope FROM memory_sessions WHERE id = 'conv:conv-leader';")? == "personal"
+        assert mem.query_text("SELECT scope FROM memory_sessions WHERE id = 'conv:conv-task1';")? == "project:proj-a"
+
+        // Secrets must NOT exist anywhere in L2, FTS5 u61, FTS5 tri, or L1 summary.
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events WHERE instr(content, 'secret_leader_val') > 0 OR instr(content, 'raw_task_pw') > 0;")? == 0
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events_fts_u61 WHERE memory_events_fts_u61 MATCH '\"raw_task_pw\"';")? == 0
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events_fts_tri WHERE memory_events_fts_tri MATCH '\"raw_task_pw\"';")? == 0
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_session_index WHERE instr(summary, 'raw_task_pw') > 0;")? == 0
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events WHERE redacted = 1;")? == 2
+
+        // L0 hot cache also redacts secrets before storage.
+        mem_set_hot_cache(mem, MemHotCacheInput {
+            scope: "personal", id: "hc-sec", key: "ci-auth", value: "token=hotcache_secret_99",
+            source_event_ids: "[1]", now_ms: 1700000006000,
+        })?
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_hot_cache WHERE instr(value, 'hotcache_secret_99') > 0;")? == 0
+
+        // Global Leader personal memory (`scope='free'` door) recalls `LeaderPreference_Z99`; swarm/free/wstmp never surface.
+        let r_leader = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["personal", "project:proj-a"], query: "LeaderPreference_Z99",
+            current_session_id: .None, exclude_source_id: .None, exclude_recent: 10, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_leader.clues.len() == 1 && r_leader.clues[0].scope == "personal"
+
+        let r_blocked = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["personal", "project:proj-a"],
+            query: "FreeProjectPrivate_Z99 SwarmWorkerPrivate_Z99 WorkspaceTempPrivate_Z99",
+            current_session_id: .None, exclude_source_id: .None, exclude_recent: 10, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_blocked.clues.len() == 0
+
+        // Archiving task-1 individually hides `conv-task1` from both recall AND L1 prompt note while `proj-a` stays active.
+        host.exec("UPDATE task SET archived_at = 1700000009000 WHERE id = 'task-1';")?
+        let _ = mem_sync_from_host(host, mem, .Some("conv-leader"))?
+        let r_arch = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["project:proj-a"], query: "TaskExecEntity_Z99",
+            current_session_id: .None, exclude_source_id: .None, exclude_recent: 10, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_arch.clues.len() == 0
+        let note_arch = mem_format_prompt_note(mem, MemPromptNoteOptions {
+            authorized_scopes: ["project:proj-a"], exclude_session_id: .None, max_chars: 4000,
+            precheck_query: .None, precheck_max_clues: 3, precheck_max_tokens: 400,
+        })?
+        assert note_arch.is_empty()
+
+        // Unarchiving task-1 restores visibility on next sync.
+        host.exec("UPDATE task SET archived_at = NULL WHERE id = 'task-1';")?
+        let _ = mem_sync_from_host(host, mem, .Some("conv-leader"))?
+        let r_unarch = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["project:proj-a"], query: "TaskExecEntity_Z99",
+            current_session_id: .None, exclude_source_id: .None, exclude_recent: 10, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_unarch.clues.len() == 1
     }
 }

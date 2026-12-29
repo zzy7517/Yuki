@@ -189,3 +189,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 136  | 2026-12-29 | [会话重连后旧释放、审批和用量仍可能生效](136-session-replay.md)                                                                        | 原生服务审查      |
 | 137  | 2026-12-29 | [迟到的驱动控制请求会影响后续轮次和重开的会话](137-driver-turn-ownership.md)                                                           | 原生服务审查      |
 | 138  | 2026-12-29 | [Broker 启动和退出时误删套接字路径上的普通文件](138-broker-socket-owner.md)                                                            | 原生服务审查      |
+| 142  | 2026-12-29 | [原生 Blood 记忆引擎入库未脱敏、漏查任务单独归档且全局 Leader 与蜂群授权范围漂移](142-n5-memory-redaction-and-auth-scope.md)           | Wave 2/3 审查     |
