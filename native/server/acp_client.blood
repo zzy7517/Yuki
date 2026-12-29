@@ -14,7 +14,7 @@ pub struct AcpClient {
     priv child: std.sys.IoChild
     priv stdout_buf: std.bytes.Bytes
     priv next_rpc_id: u64
-    priv active_prompt_rpc_id: Option<str>
+    priv pending: Map<str,AcpPending>
     priv active_turn_id: Option<str>
 }
 
@@ -259,7 +259,7 @@ pub fn AcpClient.spawn(
     let child_pid = child.pid()
     let stdout_buf = std.bytes.Bytes.with_capacity(4096)
     let stderr_buf = AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES)
-    let early_raw: Vec<str> = Vec.new()
+    let early_raw: Vec<(str,str)> = Vec.new()
 
     // Notifications and option retries share one budget through session/new or session/load.
     let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
@@ -291,8 +291,8 @@ pub fn AcpClient.spawn(
                     continue
                 },
                 .Notification { method, params_raw } => {
-                    if method == "session/update" {
-                        early_raw.push(params_raw)
+                    if method == "session/update" || method.starts_with("_lody/") {
+                        early_raw.push((method,params_raw))
                     }
                     continue
                 },
@@ -318,13 +318,7 @@ pub fn AcpClient.spawn(
     }
 
     let machine = AcpSessionMachine.new(req.host_id.clone(), move caps)
-    let now_ms = acp_now_ms()
-    for i in 0..early_raw.len() {
-        let _ = match try machine.handle_update_params(early_raw[i], now_ms) {
-            .Ok(evs) => evs.len(),
-            .Err(_) => 0u64,
-        }
-    }
+    machine.early_notifications = move early_raw
 
     // 2. Open session (`session/new` or gated `session/load`) with deterministic option-refusal retry.
     let cur_req = req.clone_req()
@@ -362,6 +356,7 @@ pub fn AcpClient.spawn(
                                 .None => fail ServerError.Framing { detail: "ACP session open missing result" },
                             }
                             let open_cmds = acp_parse_available_commands_json(raw)
+                            machine.config_options(std.json.Cursor.new(raw))
                             let sid = match cur_req.resume_native_id {
                                 .Some(resume_id) => acp_extract_load_session_id(raw, resume_id)?,
                                 .None => acp_extract_session_id(raw)?,
@@ -371,9 +366,7 @@ pub fn AcpClient.spawn(
                         continue
                     },
                     .Notification { method, params_raw } => {
-                        if method == "session/update" {
-                            let _ = machine.handle_update_params(params_raw, acp_now_ms())?
-                        }
+                        let _ = machine.on_notification(method,params_raw,acp_now_ms())?
                         continue
                     },
                     .Request { id_raw, method, .. } => {
@@ -399,6 +392,7 @@ pub fn AcpClient.spawn(
                 .Err(.Some(refused_opt)) => {
                     match cur_req.plan_refusal_retry(refused_opt) {
                         .Retry { next, .. } => {
+                            machine.early_notifications.clear()
                             cur_req = next
                             continue
                         },
@@ -438,7 +432,7 @@ pub fn AcpClient.spawn(
         child,
         stdout_buf,
         next_rpc_id,
-        active_prompt_rpc_id: .None,
+        pending: Map.new(),
         active_turn_id: .None,
     }
     (move client, initial_events)
@@ -452,6 +446,7 @@ pub fn AcpClient.start_prompt_with_images(
     turn_id: str,
     text: str,
     images: Vec<AcpImageBlock>,
+    args: std.json.Cursor,
 ) -> Vec<DriverEvent> needs { std.sys.Clock } fails { ServerError } {
     if client.exited {
         fail ServerError.Process { detail: "ACP agent has already exited" }
@@ -460,17 +455,14 @@ pub fn AcpClient.start_prompt_with_images(
         fail ServerError.InvalidArg { detail: "a turn is already active on session '${client.host_id}'" }
     }
     let rpc_id = client.next_rpc_id
+    let meta = acp_prompt_metadata(client.machine.capabilities,args)?
     let line = acp_encode_session_prompt_blocks(
-        rpc_id,
-        client.machine.native_id,
-        text,
-        images.view_of(),
-        client.machine.capabilities.images,
+        rpc_id, client.machine.native_id, text, images.view_of(), client.machine.capabilities.images, meta,
     )?
     acp_write_line(mut client.child, line)?
     client.next_rpc_id += 1
     let events = client.machine.begin_turn(turn_id, acp_now_ms())
-    client.active_prompt_rpc_id = .Some("$rpc_id")
+    client.pending.insert("$rpc_id",AcpPending { op: "prompt",turn: turn_id.clone(),token: "" })
     client.active_turn_id = .Some(turn_id.clone())
     events
 }
@@ -481,7 +473,42 @@ pub fn AcpClient.start_prompt(
     turn_id: str,
     text: str,
 ) -> Vec<DriverEvent> needs { std.sys.Clock } fails { ServerError } {
-    client.start_prompt_with_images(turn_id, text, Vec.new())?
+    client.start_prompt_with_images(turn_id,text,Vec.new(),std.json.Cursor.new("{}"))?
+}
+
+/// Keep the prompt (and hence its terminal response) across a Host takeover.
+pub fn AcpClient.invalidate_controls(mut client: AcpClient, takeover: bool) {
+    client.machine.steers = Map.new()
+    let old = std.mem.replace(mut client.pending, Map.new())
+    let keys = old.keys()
+    for i in 0..keys.len() {
+        if old.remove(keys[i]) is .Some(p) && (p.op == "prompt" || (!takeover && p.turn.is_empty())) {
+            client.pending.insert(keys[i].clone(),p)
+        }
+    }
+}
+
+pub fn AcpClient.control(
+    mut client: AcpClient, op: str, args: std.json.Cursor,
+) -> (str,Vec<DriverEvent>) needs { std.sys.Clock } fails { ServerError } {
+    if client.exited || client.pending.len() >= 256 {
+        fail ServerError.Process { detail: "ACP client closed or busy" }
+    }
+    let id = client.next_rpc_id
+    if op == "answerInput" {
+        let (reply,event) = client.machine.input_reply(args,acp_now_ms())?
+        acp_write_line(mut client.child,reply)?
+        return ("{\"kind\":\"answered\"}",[event])
+    }
+    let (line,pending) = client.machine.plan_control(id,op,args)?
+    client.next_rpc_id += 1
+    acp_write_line(mut client.child,line)?
+    let token = std.json.encode<str>(pending.token)
+    if op == "steer" {
+        client.machine.steers.insert(pending.token.clone(),(pending.turn.clone(),ext_str(args,"input")))
+    }
+    client.pending.insert("$id",pending)
+    ("{\"kind\":\"accepted\",\"requestId\":$token}",[])
 }
 
 /// Answers a pending permission request scoped strictly to `(sessionId, turnId, requestId)`.
@@ -490,6 +517,9 @@ pub fn AcpClient.answer_approval(
     reply: DriverApprovalReply,
 ) -> (DriverApprovalOutcome, Vec<DriverEvent>) needs { std.sys.Clock } fails { ServerError } {
     let events: Vec<DriverEvent> = Vec.new()
+    if client.machine.forms.contains(reply.request_id) {
+        fail ServerError.InvalidArg { detail: "input requires a form reply" }
+    }
     let outcome = client.machine.approval_gate.resolve(reply)
     if outcome is .Accepted { request_id: rid, rpc_id_raw, cancelled, selected_option_id } {
         let reply_line = acp_encode_permission_reply(rpc_id_raw, cancelled, selected_option_id)
@@ -513,6 +543,8 @@ pub fn AcpClient.send_graceful_cancel(
     mut client: AcpClient,
 ) -> (u64, Vec<DriverEvent>) needs { std.sys.Clock } {
     let events: Vec<DriverEvent> = Vec.new()
+    client.invalidate_controls(false)
+    client.machine.forms = Map.new()
     let cancelled_reqs = client.machine.approval_gate.end_turn()
     let cleared = cancelled_reqs.len()
     let now = acp_now_ms()
@@ -572,9 +604,9 @@ pub fn AcpClient.poll_events(
         }
         match parsed {
             .Notification { method, params_raw } => {
-                if method == "session/update" {
+                if method == "session/update" || method.starts_with("_lody/") {
                     let projected = try {
-                        client.machine.handle_update_params(params_raw, now)?
+                        client.machine.on_notification(method,params_raw,now)?
                     } catch {
                         err => {
                             events.push(client.machine.emit(.ProtocolError { detail: err.format() }, now))
@@ -587,7 +619,13 @@ pub fn AcpClient.poll_events(
                 }
             },
             .Request { id_raw, method, params_raw } => {
-                if method == "session/request_permission" {
+                if method == "elicitation/create" {
+                    if client.machine.input_request(id_raw,params_raw,now) is .Some(event) {
+                        events.push(move event)
+                    } else {
+                        let _ = acp_try_write_line(mut client.child,"{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"action\":\"cancel\"}}")
+                    }
+                } else if method == "session/request_permission" {
                     let ev_opt = try {
                         client.machine.handle_permission_request(id_raw, params_raw, now)?
                     } catch {
@@ -608,16 +646,14 @@ pub fn AcpClient.poll_events(
                 }
             },
             .Response { id_raw, result_raw, error_code, error_message, .. } => {
-                let matches_prompt = match client.active_prompt_rpc_id {
-                    .Some(pid) => pid == id_raw,
-                    .None => false,
-                }
-                if matches_prompt {
-                    let tid = match client.active_turn_id {
-                        .Some(t) => t.clone(),
-                        .None => "turn",
-                    }
-                    client.active_prompt_rpc_id = .None
+                let .Some(pending) = client.pending.remove(id_raw) else { continue }
+                if pending.op != "prompt" {
+                    let result: Option<str> = if error_code.is_some() || error_message.is_some() { .None } else { result_raw }
+                    let replies = client.machine.control_response(pending,result,now)
+                    for ev in move replies { events.push(move ev) }
+                } else if client.active_turn_id == .Some(pending.turn.clone()) {
+                    let tid = pending.turn.clone()
+                    client.invalidate_controls(false)
                     client.active_turn_id = .None
                     if error_code.is_some() || error_message.is_some() {
                         let msg = match error_message {
@@ -652,6 +688,7 @@ pub fn AcpClient.poll_events(
             client.stdout_buf = std.bytes.Bytes.new()
             events.push(client.machine.emit(.ProtocolError { detail: "unterminated ACP frame before EOF: $tail" }, now))
         }
+        client.machine.disconnect_runs(now,mut events)
         client.exited = true
         // Wait briefly (bounded 250ms) so a child exiting right after closing stdout is
         // reaped immediately and its exit code/signal is preserved without leaving a zombie.
@@ -673,7 +710,7 @@ pub fn AcpClient.poll_events(
         }
         if active_tid is .Some(tid) {
             client.active_turn_id = .None
-            client.active_prompt_rpc_id = .None
+            client.pending = Map.new()
             let end_evs = client.machine.finish_turn(tid, "failed", .Some("agent exited before turn completed"), now)
             for ev in move end_evs {
                 events.push(move ev)
@@ -709,7 +746,7 @@ pub fn AcpClient.cancel_and_reap(
         child,
         stdout_buf: _,
         next_rpc_id: _,
-        active_prompt_rpc_id: _,
+        pending: _,
         active_turn_id,
     } = move client
 
@@ -721,6 +758,7 @@ pub fn AcpClient.cancel_and_reap(
         events.push(machine.emit(.AppRequestCancelled { request_id: cancelled_reqs[i].clone() }, now))
     }
 
+    machine.disconnect_runs(now,mut events)
     let was_exited = exited
     let exit_code = last_exit_code
     let signal = last_signal
@@ -876,6 +914,7 @@ priv fn acp_parse_open_params(params_raw: str) -> (DriverOpenRequest, str, Vec<s
         additional_directories: add_dirs,
         model,
         effort,
+        open_options: acp_open_options(doc),
         resume_native_id,
         append_system_prompt,
         user_questions,
@@ -1148,6 +1187,28 @@ pub fn acp_run_cli(
                         }
                     },
                 }
+            } else if method == "driver.control" {
+                let args = std.json.Cursor.new(params_raw)
+                match move active_client {
+                    .None => {
+                        active_client = .None
+                        acp_cli_reply_err(id_raw,-32002,"no active session")
+                    },
+                    .Some(cli) => {
+                        if ext_str(args,"sessionId") != cli.host_id {
+                            acp_cli_reply_err(id_raw,-32002,"wrong session")
+                        } else {
+                            match try cli.control(ext_str(args,"op"),args) {
+                                .Ok((reply,events)) => {
+                                    acp_cli_reply_ok(id_raw,reply)
+                                    acp_cli_emit_events(events)
+                                },
+                                .Err(err) => acp_cli_reply_err(id_raw,-32602,err.format()),
+                            }
+                        }
+                        active_client = .Some(move cli)
+                    },
+                }
             } else if method == "driver.prompt" || method == "driver.answerApproval" || method == "driver.cancel" || method == "driver.dispose" {
                 let ctrl = match try acp_parse_control(method, params_raw) {
                     .Ok(c) => c,
@@ -1171,7 +1232,7 @@ pub fn acp_run_cli(
                                     active_client = .Some(move cli)
                                     acp_cli_reply_err(id_raw, -32002, "unknown session '$session_id'")
                                 } else {
-                                    let res = try cli.start_prompt_with_images(turn_id, text, prompt_images)
+                                    let res = try cli.start_prompt_with_images(turn_id,text,prompt_images,std.json.Cursor.new(params_raw))
                                     active_client = .Some(move cli)
                                     match res {
                                         .Ok(evs) => {

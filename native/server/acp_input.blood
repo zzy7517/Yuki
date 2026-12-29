@@ -1,0 +1,99 @@
+namespace yuki_server
+
+// Preserve form fields (including arbitrary property names) and lift only
+// versioned Core elicitation annotations into the driver schema.
+priv fn acp_form_value(c: std.json.Cursor, properties: bool) -> str {
+    let kind = acp_json_kind_or_null(c)
+    if kind != .Object && kind != .Array { return ext_raw(c) }
+    let items = c
+    let w = std.json.Writer.with_capacity(128)
+    if kind == .Array {
+        w.begin_array()
+        loop {
+            let .Some(item) = acp_json_next_elem(mut items) else { break }
+            w.raw(acp_form_value(item,false)) ?? ()
+        }
+        w.end_array()
+    } else {
+        w.begin_object()
+        loop {
+            let .Some(field) = (items.next_field() ?? .None) else { break }
+            let key = field.key_str() ?? ""
+            if !properties && key == "_meta" {
+                if ext_meta(c) is .Some(meta) && acp_json_opt_field(meta,"elicitation") is .Some(form) && ext_v1(form) {
+                    w.field_raw("elicitation",ext_raw(form)) ?? ()
+                }
+            } else {
+                w.field_raw(key,acp_form_value(field.value,!properties && key == "properties")) ?? ()
+            }
+        }
+        w.end_object()
+    }
+    w.finish()
+}
+
+pub fn AcpSessionMachine.input_request(mut m: AcpSessionMachine, rpc: str, raw: str, now: u64) -> Option<DriverEvent> {
+    let c = std.json.Cursor.new(raw)
+    let .Some(turn) = m.approval_gate.active_turn_id else { return .None }
+    if ext_str(c,"sessionId") != m.native_id || (acp_json_opt_str(c,"mode") ?? "form") != "form" { return .None }
+    let .Some(schema) = acp_json_opt_field(c,"requestedSchema") else { return .None }
+    let .Some(props) = acp_json_opt_field(schema,"properties") else { return .None }
+    if acp_json_kind_or_null(props) != .Object { return .None }
+    let call = ext_str(c,"toolCallId")
+    let request = "input/$rpc"
+    if !m.approval_gate.register(request,rpc,call,.None,.None,[]) { return .None }
+    let data = acp_form_value(c,false)
+    m.forms.insert(request.clone(),data.clone())
+    .Some(m.emit(.AppRequest {
+        turn_id: turn.clone(),request_id: request,kind: "input",call_id: call,
+        title: ext_str(c,"message"),raw_payload: data,
+    },now))
+}
+
+pub fn AcpSessionMachine.input_reply(mut m: AcpSessionMachine, args: std.json.Cursor, now: u64) -> (str,DriverEvent) fails { ServerError } {
+    let request = ext_str(args,"requestId")
+    let .Some(form) = m.forms.lookup(request) else { fail ServerError.InvalidArg { detail: "unknown input request" } }
+    let action = ext_str(args,"action")
+    if !ext_member(args,"action",["accept","decline","cancel"]) { fail ServerError.InvalidArg { detail: "invalid input action" } }
+    let w = std.json.Writer.with_capacity(196)
+    w.begin_object()
+    w.field_str("action",action)
+    if action == "accept" {
+        let .Some(content) = acp_json_opt_field(args,"content") else { fail ServerError.InvalidArg { detail: "missing input content" } }
+        if acp_json_kind_or_null(content) != .Object { fail ServerError.InvalidArg { detail: "invalid form content" } }
+        let .Some(schema) = acp_json_opt_field(std.json.Cursor.new(form),"requestedSchema") else { fail ServerError.InvalidArg { detail: "missing input schema" } }
+        let .Some(props) = acp_json_opt_field(schema,"properties") else { fail ServerError.InvalidArg { detail: "missing input fields" } }
+        let answers = content
+        w.key("content")
+        w.begin_object()
+        loop {
+            let .Some(field) = (answers.next_field() ?? .None) else { break }
+            let key = field.key_str() ?? ""
+            let .Some(prop) = acp_json_opt_field(props,key) else { fail ServerError.InvalidArg { detail: "unknown input field" } }
+            if acp_json_opt_field(prop,"elicitation") is .Some(e) && ext_field(e,"noteFor").is_some() {
+                let target = ext_str(e,"noteFor")
+                let .Some(question) = acp_json_opt_field(props,target) else { fail ServerError.InvalidArg { detail: "missing note target" } }
+                if target == key || ext_field(e,"customAnswerFor").is_some() || ext_str(prop,"type") != "string" {
+                    fail ServerError.InvalidArg { detail: "invalid answer note" }
+                }
+                if acp_json_opt_field(question,"elicitation") is .Some(q)
+                    && (ext_field(q,"customAnswerFor").is_some() || ext_field(q,"noteFor").is_some()) {
+                    fail ServerError.InvalidArg { detail: "note must reference a question" }
+                }
+                let .Some(note) = acp_json_as_str_opt(field.value) else { fail ServerError.InvalidArg { detail: "expected text note" } }
+                if note.is_empty() { continue }
+            }
+            w.field_raw(key,ext_raw(field.value)) ?? ()
+        }
+        w.end_object()
+    }
+    w.end_object()
+    let outcome = m.approval_gate.resolve(DriverApprovalReply {
+        session_id: m.session_id.clone(),turn_id: ext_str(args,"turnId"),request_id: request.clone(),decision: "cancel",
+    })
+    let .Accepted { rpc_id_raw, .. } = outcome else { fail ServerError.InvalidArg { detail: "stale input reply" } }
+    let _ = m.forms.remove(request)
+    let result = w.finish()
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id_raw,\"result\":$result}"
+    (line,m.emit(.AppAnswered { request_id: request,outcome: action },now))
+}

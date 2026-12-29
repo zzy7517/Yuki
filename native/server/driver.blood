@@ -49,6 +49,7 @@ pub struct DriverCapabilities {
     pub protocol: DriverProtocol
     pub acp_protocol_version: Option<str>
     pub images: DriverImageSupport
+    pub features: Map<str, str>
     pub steer: bool
     pub withdraw: bool
     pub stop_task: bool
@@ -79,6 +80,7 @@ pub fn DriverCapabilities.default_acp(
         protocol: .Acp,
         acp_protocol_version: .Some(version.clone()),
         images,
+        features: Map.new(),
         steer: false,
         withdraw: false,
         stop_task: false,
@@ -108,7 +110,15 @@ pub fn DriverCapabilities.to_json(c: DriverCapabilities) -> str {
     }
     out.push_str(",\"images\":")
     out.push_str(c.images.to_json())
-    out.push_str(",\"steer\":")
+    out.push_str(",\"features\":{")
+    let names = c.features.keys_view()
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode<str>(names[i]))
+        out.push_byte(':')
+        out.push_str(c.features.lookup(names[i]) ?? "null")
+    }
+    out.push_str("},\"steer\":")
     out.push_str(if c.steer { "true" } else { "false" })
     out.push_str(",\"withdraw\":")
     out.push_str(if c.withdraw { "true" } else { "false" })
@@ -168,6 +178,7 @@ pub struct DriverOpenRequest {
     pub additional_directories: Vec<str>
     pub model: Option<str>
     pub effort: Option<str>
+    pub open_options: str
     pub resume_native_id: Option<str>
     pub append_system_prompt: Option<str>
     pub user_questions: bool
@@ -202,6 +213,7 @@ pub fn DriverOpenRequest.clone_req(r: DriverOpenRequest) -> DriverOpenRequest {
             .Some(v) => .Some(v.clone()),
             .None => .None,
         },
+        open_options: r.open_options.clone(),
         resume_native_id: match r.resume_native_id {
             .Some(v) => .Some(v.clone()),
             .None => .None,
@@ -448,7 +460,7 @@ pub fn DriverApprovalGate.register(
     move reject_option_id: Option<str>,
     move all_option_ids: Vec<str>,
 ) -> bool {
-    if gate.active_turn_id.is_none() {
+    if gate.active_turn_id.is_none() || gate.pending.contains(request_id) {
         return false
     }
     gate.pending.insert(
@@ -562,6 +574,9 @@ pub fn DriverApprovalGate.resolve(
 
 /// Normalized Contract B event payloads.
 pub enum DriverEventPayload {
+    SteerApplied { turn_id: str, steer_id: str, text: str }
+    Signal { name: str, data: str }
+    Metered { totals: SessionTokenTotals, delta: str }
     TurnStarted { turn_id: str }
     TextDelta { text: str }
     ThinkingDelta { text: str }
@@ -607,6 +622,17 @@ pub fn DriverEvent.to_json(ev: DriverEvent) -> str {
     out.push_u64(ev.received_at_ms)
     out.push_str(",\"payload\":")
     match ev.payload {
+        .SteerApplied { turn_id, steer_id, .. } => {
+            let turn = std.json.encode<str>(turn_id)
+            let id = std.json.encode<str>(steer_id)
+            out.push_str("{\"kind\":\"steer_receipt\",\"data\":{\"turnId\":$turn,\"steerId\":$id,\"outcome\":\"applied\"}}")
+        },
+        .Signal { name, data } => {
+            out.push_str("{\"kind\":")
+            out.push_str(std.json.encode<str>(name))
+            out.push_str(",\"data\":$data}")
+        },
+        .Metered { delta, .. } => out.push_str("{\"kind\":\"usage_delta\",\"data\":$delta}"),
         .TurnStarted { turn_id } => {
             out.push_str("{\"kind\":\"turn_started\",\"turnId\":")
             out.push_str(std.json.encode<str>(turn_id))

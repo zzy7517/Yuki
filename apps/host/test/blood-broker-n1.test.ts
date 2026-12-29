@@ -250,6 +250,100 @@ describe.skipIf(process.platform === "win32")(
       ).rejects.toThrow(/images/u);
     });
 
+    test("ACP preserves negotiated controls on takeover and only applies a steer to its owner", async () => {
+      const dir = makeTempDir("n2-");
+      const daemon = makeBloodDaemon(dir, "n2", {
+        acpCommand: process.execPath,
+        acpArgs: [
+          join(repoRoot, "apps/host/test/fixtures/acp-extensions/agent.mjs"),
+        ],
+      });
+      const program = await daemon.ensureConnected();
+      const blood = daemon.bloodLaunchFor(
+        { id: "chat", runtime: "acp", model: null },
+        { machineId: null, model: null },
+      );
+      const opening = {
+        hostId: "chat",
+        runtimeId: "acp",
+        installation: null,
+        options: { cwd: dir },
+        blood: { ...blood },
+      };
+      const started = await program.request("session.start", opening);
+      expect(started.members.steer).toBe(true);
+      expect(started.members.withdraw).toBe(true);
+      expect(started.members.goal).toBe(true);
+      const sessionId = started.sessionId;
+      const options = { turnId: "one", inputId: "input" };
+      const prompt = {
+        input: "goal",
+        turnId: "one",
+        options,
+        goal: { action: "set", objective: "work" },
+      };
+      await program.control({ sessionId, op: "prompt", args: prompt });
+      const previous = { input: "delayed", turnId: "one" };
+      const delayed = await program.control({
+        sessionId,
+        op: "steer",
+        args: previous,
+      });
+      expect(delayed.kind).toBe("accepted");
+      const other = await openDirectProgram(daemon.socketPath);
+      programs.push(other);
+      const records: string[] = [];
+      other.on("session.record", (frame) => {
+        records.push(JSON.stringify(frame));
+      });
+      other.on("session.commitBatch", (batch) => {
+        other.notify("session.commitAck", {
+          connGen: batch.connGen,
+          sessionId: batch.sessionId,
+          nativeId: batch.nativeId,
+          turnId: batch.turnId,
+          batchSeq: batch.batchSeq,
+          ok: true,
+          committedRemoteSeq: batch.commitCursorSeq ?? batch.toRemoteSeq,
+          committedEntrySeq: 1,
+        });
+      });
+      const attached = await other.request("session.attach", {
+        sessionId,
+        afterSeq: -1,
+        hostId: "chat",
+        runtimeId: "acp",
+      });
+      expect(attached.capabilities).toEqual(started.capabilities);
+      await vi.waitFor(() => {
+        expect(records.join(" ")).toContain("session_metadata");
+      });
+      const goal = await other.control({ sessionId, op: "goalRead" });
+      expect(goal).toMatchObject({
+        goal: { objective: "work", status: "active" },
+      });
+      const args = { input: "steered", turnId: "one" };
+      const steer = { sessionId, op: "steer" as const, args };
+      const stale = await program.control(steer);
+      expect(stale.kind).toBe("rejected");
+      const old = { ...args, turnId: "old" };
+      await expect(other.control({ ...steer, args: old })).rejects.toThrow(
+        /active turn/u,
+      );
+      const accepted = await other.control(steer);
+      expect(accepted.kind).toBe("accepted");
+      await vi.waitFor(() => {
+        expect(records.join(" ")).toContain("turn_ended");
+      });
+      expect(
+        records.filter((r) => r.includes('"outcome":"applied"')),
+      ).toHaveLength(1);
+      expect(
+        records.filter((r) => r.includes('"kind":"usage_delta"')),
+      ).toHaveLength(1);
+      await other.control({ sessionId, op: "dispose" });
+    });
+
     test("leaves a replacement at the socket path intact on shutdown", async () => {
       expect(existsSync(bloodServerBin)).toBe(true);
       const dir = makeTempDir("yuki-n1-replace-");

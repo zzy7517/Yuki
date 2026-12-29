@@ -270,6 +270,7 @@ export class SessionTurns {
           (record.taskId === null || record.taskId === "")
             ? /^\/goal(?:\s+(.+))?$/iu.exec(rawPrompt)
             : null;
+        let goalAction: string | undefined = undefined;
         let finalPrompt = rawPrompt;
         if (goal) {
           await this.#state.blood.ensureSession(record, bloodLaunch);
@@ -289,8 +290,10 @@ export class SessionTurns {
             return { end: { status: "aborted" }, rows: [], record };
           }
           finalPrompt = result.objective;
+          goalAction = result.goalAction;
         }
         return this.#state.blood.runTurn(record, finalPrompt, bloodLaunch, {
+          goalAction,
           go: hooks.go,
           taskRunId: hooks.taskRunId ?? null,
           onAsk: hooks.onAsk,

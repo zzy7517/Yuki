@@ -1,0 +1,151 @@
+namespace yuki_server
+
+// Mirrors the closed Core 0.4.0 receive guards (MIT, see docs/acp-core-LICENSE).
+pub fn ext_strings(c: std.json.Cursor, keys: [str], nullable: bool) -> bool {
+    for key in keys {
+        if ext_field(c, key) is .Some(v) {
+            let k = acp_json_kind_or_null(v)
+            if k != .Str && !(nullable && k == .Null) { return false }
+        }
+    }
+    true
+}
+
+pub fn ext_numbers(c: std.json.Cursor, keys: [str], nullable: bool) -> bool {
+    for key in keys {
+        if ext_field(c, key) is .Some(v) {
+            if nullable && acp_json_kind_or_null(v) == .Null { continue }
+            if (v.as_f64() ?? -1.0) < 0.0 { return false }
+        }
+    }
+    true
+}
+
+pub fn ext_array(arr: std.json.Cursor, choices: [str]) -> bool {
+    if acp_json_kind_or_null(arr) != .Array { return false }
+    let items = arr
+    loop {
+        let .Some(item) = acp_json_next_elem(mut items) else { return true }
+        let .Some(s) = acp_json_as_str_opt(item) else { return false }
+        let found = choices.len == 0
+        for choice in choices {
+            if choice == s { found = true }
+        }
+        if !found { return false }
+    }
+}
+
+pub fn ext_record(c: std.json.Cursor) -> bool {
+    if acp_json_kind_or_null(c) != .Object { return false }
+    if acp_json_opt_field(c, "_meta") is .Some(meta) { return acp_json_kind_or_null(meta) == .Object }
+    true
+}
+
+pub fn ext_snapshot(c: std.json.Cursor) -> bool {
+    if !ext_member(c, "state", ["pending","running","completed","failed","cancelled","unknown"]) { return false }
+    let .Some(s) = acp_json_opt_field(c, "support") else { return false }
+    let .Some(stream) = acp_json_opt_field(s, "stream") else { return false }
+    if ext_field(c, "reason") is .Some(reason) {
+        if !ext_member(reason, "code", ["error","timeout","cancelled","disconnected","lost"])
+            || !ext_strings(reason, ["message"], false) { return false }
+    }
+    ext_array(stream, ["text","thought","tool","plan"]) && acp_json_opt_bool(s, "progress").is_some()
+        && acp_json_opt_bool(s, "cancel").is_some() && ext_member(s, "outputRead", ["none","live_tail","final_tail"])
+        && ext_strings(c, ["parentRunId"], true)
+        && ext_strings(c, ["parentToolCallId","name","description","modelId","reasoningEffort","summary"], false)
+        && ext_numbers(c, ["startedAtEpochSeconds","endedAtEpochSeconds"], false)
+        && (ext_field(c, "outputIncomplete").is_none() || acp_json_bool_or(c, "outputIncomplete", false))
+}
+
+pub fn ext_progress(c: std.json.Cursor) -> bool {
+    if acp_json_opt_field(c, "toolsUsed") is .Some(arr) && !ext_array(arr, []) { return false }
+    acp_json_kind_or_null(c) == .Object && ext_strings(c, ["summary","lastToolName"], true)
+        && ext_numbers(c, ["durationMs","turnCount","toolCallCount","errorCount","totalTokens",
+            "contextTokens","contextWindowTokens","contextUsagePercent"], true)
+}
+
+pub fn ext_content(c: std.json.Cursor) -> bool {
+    if !ext_record(c) { return false }
+    if acp_json_opt_field(c, "annotations") is .Some(a) {
+        if !ext_record(a) || !ext_strings(a, ["lastModified"], true) { return false }
+        if acp_json_opt_field(a, "priority") is .Some(p) && (try p.as_f64()) is .Err(_) { return false }
+        if acp_json_opt_field(a, "audience") is .Some(arr) && !ext_array(arr, ["user","assistant"]) { return false }
+    }
+    let kind = ext_str(c, "type")
+    if kind == "text" { return acp_json_opt_str(c, "text").is_some() }
+    if kind == "image" || kind == "audio" {
+        return acp_json_opt_str(c, "data").is_some() && acp_json_opt_str(c, "mimeType").is_some()
+            && (kind == "audio" || ext_strings(c, ["uri"], true))
+    }
+    if kind == "resource_link" {
+        let size = acp_json_opt_i64(c,"size") ?? 0
+        return acp_json_opt_str(c, "uri").is_some() && acp_json_opt_str(c, "name").is_some()
+            && ext_strings(c, ["description","mimeType","title"], true)
+            && (acp_json_opt_field(c,"size").is_none() || acp_json_opt_i64(c,"size").is_some())
+            && size >= -9007199254740991 && size <= 9007199254740991
+    }
+    if kind == "resource" && acp_json_opt_field(c, "resource") is .Some(r) {
+        return ext_record(r) && acp_json_opt_str(r,"uri").is_some() && ext_strings(r, ["mimeType"], true)
+            && (acp_json_opt_str(r,"text").is_some() || acp_json_opt_str(r,"blob").is_some())
+    }
+    false
+}
+
+pub fn ext_entries(arr: std.json.Cursor, field: str) -> bool {
+    if acp_json_kind_or_null(arr) != .Array { return false }
+    let items = arr
+    loop {
+        let .Some(e) = acp_json_next_elem(mut items) else { return true }
+        if !ext_record(e) { return false }
+        if field == "entries" {
+            if acp_json_opt_str(e,"content").is_none() || !ext_member(e,"priority",["high","medium","low"])
+                || !ext_member(e,"status",["pending","in_progress","completed"]) { return false }
+        } else if field == "locations" {
+            if acp_json_opt_str(e,"path").is_none() || (acp_json_opt_field(e,"line").is_some()
+                && acp_json_u64_or(e,"line",9007199254740992) > 9007199254740991) { return false }
+        } else if ext_str(e,"type") == "content" {
+            let .Some(block) = acp_json_opt_field(e,"content") else { return false }
+            if !ext_content(block) { return false }
+        } else if ext_str(e,"type") == "terminal" {
+            if acp_json_opt_str(e,"terminalId").is_none() { return false }
+        } else if ext_str(e,"type") != "diff" || acp_json_opt_str(e,"path").is_none()
+            || acp_json_opt_str(e,"newText").is_none() || !ext_strings(e,["oldText"],true) { return false }
+    }
+}
+
+pub fn ext_output(c: std.json.Cursor) -> bool {
+    if !ext_record(c) { return false }
+    let kind = ext_str(c,"sessionUpdate")
+    if kind == "agent_message_chunk" || kind == "agent_thought_chunk" {
+        let .Some(block) = acp_json_opt_field(c,"content") else { return false }
+        return ext_content(block) && ext_strings(c,["messageId"],true)
+    }
+    if kind == "plan" {
+        let .Some(entries) = acp_json_opt_field(c,"entries") else { return false }
+        return ext_entries(entries,"entries")
+    }
+    if kind != "tool_call" && kind != "tool_call_update" { return false }
+    if kind == "tool_call" {
+        if acp_json_opt_str(c,"title").is_none() { return false }
+        for key in ["status","kind","locations","content"] {
+            if ext_field(c,key) is .Some(v) && acp_json_kind_or_null(v) == .Null { return false }
+        }
+    }
+    for key in ["locations","content"] {
+        if acp_json_opt_field(c,key) is .Some(arr) && !ext_entries(arr,key) { return false }
+    }
+    !ext_str(c,"toolCallId").is_empty() && ext_strings(c,["title","name"],true)
+        && (acp_json_opt_field(c,"status").is_none() || ext_member(c,"status",["pending","in_progress","completed","failed"]))
+        && (acp_json_opt_field(c,"kind").is_none() || ext_member(c,"kind",["read","edit","delete","move","search","execute","think","fetch","switch_mode","other"]))
+}
+
+pub fn ext_subagent(c: std.json.Cursor) -> bool {
+    if !ext_v1(c) || ext_str(c,"runId").is_empty() || ext_str(c,"sessionId").is_empty() { return false }
+    let kind = ext_str(c,"type")
+    if kind == "snapshot" && acp_json_opt_field(c,"snapshot") is .Some(s) { return ext_snapshot(s) }
+    if kind == "progress" && acp_json_opt_field(c,"progress") is .Some(p) { return ext_progress(p) }
+    if kind == "output" && acp_json_opt_field(c,"update") is .Some(u) {
+        return ext_output(u) && ext_strings(c,["nativeTurnId","messageId"],false)
+    }
+    false
+}

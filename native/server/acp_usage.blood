@@ -1,0 +1,103 @@
+namespace yuki_server
+
+// Core counters are disjoint per scope/model. Fold takes one cumulative
+// stream per session and expects both cache buckets inside input.
+pub struct AcpMeter {
+    counts: SessionTokenTotals
+    searches: i64
+    cost: Option<f64>
+}
+
+pub fn acp_empty_counts() -> SessionTokenTotals {
+    SessionTokenTotals { input: 0, output: 0, cache_read: .None, cache_write: .None, reasoning: .None }
+}
+
+pub fn acp_meter(c: std.json.Cursor) -> Option<AcpMeter> {
+    for key in ["inputTokens","outputTokens","cacheReadInputTokens","cacheCreationInputTokens",
+        "reasoningOutputTokens","webSearchRequests"] {
+        if ext_field(c,key).is_some() && acp_json_u64_or(c,key,9007199254740992) > 9007199254740991 { return .None }
+    }
+    let .Some(input) = acp_json_opt_i64(c,"inputTokens") else { return .None }
+    let .Some(output) = acp_json_opt_i64(c,"outputTokens") else { return .None }
+    let .Some(read) = acp_json_opt_i64(c,"cacheReadInputTokens") else { return .None }
+    let cost: Option<f64> = .None
+    if ext_field(c,"costUSD") is .Some(v) {
+        let n = v.as_f64() ?? -1.0
+        if n < 0.0 { return .None }
+        cost = .Some(n)
+    }
+    .Some(AcpMeter {
+        counts: SessionTokenTotals {
+            input, output, cache_read: .Some(read),
+            cache_write: acp_json_opt_i64(c,"cacheCreationInputTokens"),
+            reasoning: acp_json_opt_i64(c,"reasoningOutputTokens"),
+        },
+        searches: acp_json_opt_i64(c,"webSearchRequests") ?? 0,
+        cost,
+    })
+}
+
+pub fn AcpSessionMachine.meter_usage(mut m: AcpSessionMachine, c: std.json.Cursor, now: u64, mut events: Vec<DriverEvent>) {
+    let scope_id = ""
+    if ext_meta(c) is .Some(meta) && ext_field(meta,"usageScopeId").is_some() {
+        scope_id = ext_str(meta,"usageScopeId")
+        if scope_id.is_empty() || scope_id.len() > 256 { return }
+    }
+    // The operation may carry a context window that is absent in model totals.
+    if acp_json_opt_field(c,"usage") is .Some(last) && acp_meter(last).is_some() {
+        events.push(m.signal("operation_usage",ext_raw(last),now))
+    }
+    let .Some(rows) = acp_json_opt_field(c,"modelUsage") else { return }
+    if acp_json_kind_or_null(rows) != .Object { return }
+    let batch: Map<str,AcpMeter> = Map.new()
+    loop {
+        let .Some(field) = (rows.next_field() ?? .None) else { break }
+        let model = field.key_str() ?? ""
+        if model.is_empty() || batch.contains(model) { return }
+        let .Some(row) = acp_meter(field.value) else { return }
+        batch.insert(model, row)
+    }
+    let names = batch.keys_view()
+    for i in 0..names.len() {
+        let model = names[i]
+        let .Some(row) = batch.lookup(model) else { continue }
+        let n = scope_id.len()
+        let key = "$n:$scope_id$model"
+        let prev = m.meters.lookup(key) ?? AcpMeter { counts: acp_empty_counts(), searches: 0, cost: .Some(0.0) }
+        let before = prev.counts
+        let after = row.counts
+        let input = after.input - before.input
+        let output = after.output - before.output
+        let read = (after.cache_read ?? 0) - (before.cache_read ?? 0)
+        let write = (after.cache_write ?? 0) - (before.cache_write ?? 0)
+        let reasoning = (after.reasoning ?? 0) - (before.reasoning ?? 0)
+        let searches = row.searches - prev.searches
+        if input < 0 || output < 0 || read < 0 || write < 0 || reasoning < 0 || searches < 0 { continue }
+        let cost = (row.cost ?? 0.0) - (prev.cost ?? 0.0)
+        if row.cost.is_some() && cost < 0.0 { continue }
+        let totals = m.meter_totals
+        if totals.input + input + read + write > 9007199254740991 || totals.output + output > 9007199254740991
+            || (totals.reasoning ?? 0) + reasoning > 9007199254740991 { continue }
+        m.meters.insert(key, row.clone())
+        if input + output + read + write + reasoning + searches == 0 && cost <= 0.0 { continue }
+        totals.input += input + read + write
+        totals.output += output
+        totals.cache_read = .Some((totals.cache_read ?? 0) + read)
+        if after.cache_write.is_some() { totals.cache_write = .Some((totals.cache_write ?? 0) + write) }
+        if after.reasoning.is_some() { totals.reasoning = .Some((totals.reasoning ?? 0) + reasoning) }
+        m.meter_totals = totals
+        let w = std.json.Writer.with_capacity(196)
+        w.begin_object()
+        w.field_str("model",model)
+        if !scope_id.is_empty() { w.field_str("scopeId",scope_id) }
+        w.field_i64("input",input)
+        w.field_i64("output",output)
+        w.field_i64("cacheRead",read)
+        if after.cache_write.is_some() { w.field_i64("cacheWrite",write) }
+        if after.reasoning.is_some() { w.field_i64("reasoning",reasoning) }
+        w.field_i64("webSearchRequests",searches)
+        if prev.cost.is_some() && row.cost.is_some() { w.field_f64("costUSD",cost) }
+        w.end_object()
+        events.push(m.emit(.Metered { totals, delta: w.finish() }, now))
+    }
+}

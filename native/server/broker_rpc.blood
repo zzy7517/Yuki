@@ -1703,7 +1703,7 @@ priv fn broker_handle_session_start(
     }
 
     // =========================================================================
-    // Real Blood Native ACP Session (zero Node.js spawned by broker!)
+    // Native ACP session. The configured adapter is the only child entry point.
     // =========================================================================
     if is_acp {
         if restricted || profile_id.is_some() {
@@ -1738,6 +1738,9 @@ priv fn broker_handle_session_start(
             additional_directories: add_dirs.clone(),
             model: model_opt.clone(),
             effort: effort_opt.clone(),
+            open_options: match acp_json_opt_field(params,"options") {
+                .Some(opts) => acp_open_options(opts), .None => "{}",
+            },
             resume_native_id: resume_native_id.clone(),
             append_system_prompt: .None,
             user_questions: true,
@@ -1791,6 +1794,9 @@ priv fn broker_handle_session_start(
         }
         // session.control accepts text only, regardless of the CLI handshake.
         acp_cli.machine.capabilities.images = .Unsupported
+        // Queue withdrawal belongs to the broker, independent of driver steering.
+        acp_cli.machine.capabilities.withdraw = true
+        let acp_goal = acp_cli.machine.capabilities.goal
         let acp_caps_json = acp_cli.machine.capabilities.to_json()
         let eng_caps = SessionCapabilities {
             steer: acp_cli.machine.capabilities.steer,
@@ -1822,6 +1828,7 @@ priv fn broker_handle_session_start(
             now_ms,
         })
 
+        eng.supports_goal = acp_goal
         let jroot: Option<str> = if state.config.journal_bytes > 0 {
             .Some(state.paths.journal_dir.clone())
         } else {
@@ -1895,7 +1902,7 @@ priv fn broker_handle_session_start(
         w.field_raw("capabilities", acp_caps_json) ?? w.field_null("capabilities")
         w.field_str("placement", "isolated")
         w.key("members")
-        broker_engine_members_flags_json(mut w, eng_caps, false, false)
+        broker_engine_members_flags_json(mut w, eng_caps, false, acp_goal)
         w.field_i64("lastSeq", target_seq)
         w.end_object()
         broker_respond_after(mut state, mut client, req_id, w.finish(), native_id, target_seq)
@@ -2311,6 +2318,7 @@ priv fn broker_handle_session_start(
 }
 
 priv fn broker_handle_session_attach(
+    mut drivers: BrokerDrivers,
     mut state: BrokerState,
     mut client: BrokerClient,
     req_id: i64,
@@ -2473,6 +2481,16 @@ priv fn broker_handle_session_attach(
     let attach_commands_json: Option<str> = .None
     let attach_context_json: Option<str> = .None
     let attach_children_json: Option<str> = .None
+    let current_caps: Option<str> = .None
+    let forms: Map<str,str> = Map.new()
+    if drivers.take_acp(session_id) is .Some(cli) {
+        current_caps = .Some(cli.machine.capabilities.to_json())
+        forms = cli.machine.forms.clone()
+        if session.engine is .Some(owner) && client.conn_gen > owner.identity.conn_gen {
+            cli.invalidate_controls(true)
+        }
+        drivers.insert_acp(session_id,move cli)
+    }
     if std.mem.take(mut session.engine) is .Some(eng) {
         has_engine = true
         if client.conn_gen > eng.identity.conn_gen {
@@ -2503,6 +2521,7 @@ priv fn broker_handle_session_attach(
             pw.field_str("kind", pa.kind)
             pw.field_str("callId", pa.request_id)
             pw.field_str("title", pa.summary)
+            if forms.lookup(pa.request_id) is .Some(form) { pw.field_raw("form",form) ?? () }
             pw.end_object()
             pending_approvals_json.push(pw.finish())
         }
@@ -2545,10 +2564,10 @@ priv fn broker_handle_session_attach(
         w.field_str("turnId", turn_id)
     }
     w.key("capabilities")
-    match eng_caps_opt {
+    if current_caps is .Some(caps) { w.raw(caps) ?? () } else { match eng_caps_opt {
         .Some((ec, sc, sg)) => broker_engine_capabilities_json(mut w, ec, sc, sg),
         .None => broker_session_capabilities_json(mut w),
-    }
+    } }
     w.field_raw("goal", attach_goal_json) ?? w.field_null("goal")
     if attach_title is .Some(t) {
         w.field_str("title", t)
@@ -2844,7 +2863,44 @@ priv fn broker_handle_session_control(
         let emit_commit_after = false
         let control_notifies: Vec<(str, str)> = []
 
-        if op == "prompt" {
+        let form_reply = op == "answerQuestion" && ext_str(std.json.Cursor.new(args_raw),"action") != ""
+        let live_steer = op == "steer" && session.pending_final_end.is_none() && match session.engine {
+            .Some(eng) => eng.phase == .Running && eng.capabilities.steer && eng.stopping_turn_id.is_none() && !eng.uncommitted_turn,
+            .None => false,
+        }
+        if dkind == .Acp && op == "goalRead" {
+            let goal = match session.engine {
+                .Some(eng) => broker_goal_json(eng.goal,eng.goal_status,eng.goal_token_budget),
+                .None => "null",
+            }
+            result_json = "{\"kind\":\"accepted\",\"goal\":$goal}"
+        } else if dkind == .Acp && (form_reply || live_steer || op == "goal" || op == "history" || op == "rateLimits"
+            || op == "listSubagents" || op == "cancelSubagent" || op == "subagentOutput"
+            || op == "loadApp" || op == "callAppTool" || op == "readAppResource"
+            || op == "planMode" || op == "archive" || op == "unarchive" || op == "answerInput") {
+            let result: Result<(str,Vec<DriverEvent>),ServerError> = match drivers.take_acp(session_id) {
+                .Some(acp) => {
+                    let command = if form_reply { "answerInput" } else { op }
+                    let r = try { .Ok(acp.control(command,std.json.Cursor.new(args_raw))?) } catch { err => .Err(err) }
+                    drivers.insert_acp(session_id,move acp)
+                    r
+                },
+                .None => .Err(ServerError.Process { detail: "ACP client closed" }),
+            }
+            match move result {
+                .Ok((reply,evs)) => {
+                    result_json = reply
+                    produced_driver_events = move evs
+                },
+                .Err(err) => {
+                    state.sessions.insert(session_id.clone(),move session)
+                    broker_send_error(mut state,mut client,req_id,BrokerRpcError {
+                        code: BROKER_ERR_BAD_REQUEST, message: err.format(), data_json: .None,
+                    })
+                    return
+                },
+            }
+        } else if op == "prompt" {
             let input = match args_opt {
                 .Some(ac) => acp_json_opt_str(ac, "input") ?? "",
                 .None => "",
@@ -2933,7 +2989,7 @@ priv fn broker_handle_session_control(
             if dkind == .Acp {
                 let start_res: Result<Vec<DriverEvent>, ServerError> = match drivers.take_acp(session_id) {
                     .Some(acp) => {
-                        let r = try { .Ok(acp.start_prompt(turn_id, input)?) } catch { err => .Err(err) }
+                        let r = try { .Ok(acp.start_prompt_with_images(turn_id,input,[],std.json.Cursor.new(args_raw))?) } catch { err => .Err(err) }
                         drivers.insert_acp(session_id, move acp)
                         r
                     },
@@ -4713,7 +4769,7 @@ pub fn broker_dispatch_json_frame(
     } else if method == "session.start" {
         broker_handle_session_start(mut state, mut drivers, mut client, req_id, params, now_ms)
     } else if method == "session.attach" {
-        broker_handle_session_attach(mut state, mut client, req_id, params, now_ms)
+        broker_handle_session_attach(mut drivers,mut state, mut client, req_id, params, now_ms)
     } else if method == "session.control" {
         broker_handle_session_control(mut state, mut drivers, mut client, req_id, params, now_ms, now_ns)
     } else if method == "session.commitAck" {

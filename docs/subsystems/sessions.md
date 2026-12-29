@@ -85,6 +85,8 @@ Blood Broker 收到运行时的取消确认后才清除当前轮和待审批项�
 
 ## 主要运行路径
 
+[Blood ACP 扩展](../acp-extensions.md)按握手逐项开放。插话请求写入后，只有匹配当前会话、轮次及请求 ID 的注入确认才进入转录。新 Host 接管后废弃旧控制回执，保留正在执行的 prompt 和用量水位。输入表单沿用审批归属，选择和备注分别传递。见[接管回归](../../apps/host/test/blood-broker-n1.test.ts)和[正式 Host 测试](../../apps/host/test/blood-cp1-formal-host.test.ts)。
+
 本机启用 Blood Broker 且具备 `session.engineV1` 时，[会话入口](../../apps/host/src/sessions/turns.ts)通过 [BloodSessionClient](../../apps/host/src/sessions/blood-engine.ts) 优先按已持久化的运行时会话与游标接回。仅在会话尚未创建或 Broker 明确报告不存在时启动驱动。运行中的取消须携带轮次标识。终批回滚后，Host 自动请求一次补交，持续失败会结束本次等待并保留待交账目。下次输入前先补账，不能重发工具调用。[Broker](../../native/server/broker_rpc.blood) 在旧轮未结清时拒绝会启动新轮的输入。通过 `node scripts/native.mjs server:test` 验证客户端重启接回、账本恢复和取消归属。
 
 以下流程描述使用 Live 的会话。

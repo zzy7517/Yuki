@@ -29,6 +29,7 @@ let sessionCwd = process.cwd();
 let refusedOnce = false;
 let nextReqId = 100;
 let activeChild = null;
+let formPrompt = undefined;
 
 /** @type {Map<string, (outcome: { outcome: string; optionId?: string }) => void>} */
 const pendingPermissions = new Map();
@@ -439,6 +440,26 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === undefined && msg.id !== undefined) {
+    if (msg.id === "question" && formPrompt !== undefined) {
+      const ok =
+        msg.result?.action === "accept" &&
+        msg.result.content?.choice === "b" &&
+        msg.result.content?.note === "extra";
+      sendUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: {
+          type: "text",
+          text: ok ? "input-received" : "missing-input",
+        },
+      });
+      sendFrame({
+        jsonrpc: "2.0",
+        id: formPrompt,
+        result: { stopReason: "end_turn" },
+      });
+      formPrompt = undefined;
+      return;
+    }
     const key = String(msg.id);
     const resolve = pendingPermissions.get(key);
     if (resolve !== undefined) {
@@ -539,6 +560,36 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "session/prompt") {
+    if (extractPromptText(msg.params).includes("ask-for-selection")) {
+      formPrompt = msg.id;
+      sendFrame({
+        jsonrpc: "2.0",
+        method: "elicitation/create",
+        id: "question",
+        params: {
+          sessionId,
+          mode: "form",
+          message: "Select",
+          requestedSchema: {
+            type: "object",
+            properties: {
+              choice: {
+                type: "string",
+                oneOf: [{ const: "a" }, { const: "b" }],
+              },
+              note: {
+                type: "string",
+                title: "Note",
+                _meta: {
+                  lody: { elicitation: { version: 1, noteFor: "choice" } },
+                },
+              },
+            },
+          },
+        },
+      });
+      return;
+    }
     void handlePrompt(msg.id, msg.params);
     return;
   }

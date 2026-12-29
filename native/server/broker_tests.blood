@@ -903,6 +903,7 @@ test "broker dynamic BrokerDrivers holds and reaps 12 concurrent ACP sessions wi
                 additional_directories: [],
                 model: .None,
                 effort: .None,
+                open_options: "{}",
                 resume_native_id: .None,
                 append_system_prompt: .None,
                 user_questions: true,
