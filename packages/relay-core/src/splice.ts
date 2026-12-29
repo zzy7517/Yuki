@@ -48,6 +48,29 @@ interface DirectionState {
   lastBufferedAmount: number;
 }
 
+const FORWARDED_HOST_AUTH_REASONS: ReadonlySet<string> = new Set([
+  "device_revoked",
+  "bad_device_signature",
+  "invalid_pair_nonce",
+  "transcript_mismatch",
+]);
+
+/** Only forward explicit Host authentication failures; map everything else to peer_closed. */
+export function resolveSpliceClose(
+  fromHost: boolean,
+  code: number,
+  reason: string,
+): { readonly code: number; readonly reason: string } {
+  if (
+    fromHost &&
+    code === RelayCloseCode.BadCredential &&
+    FORWARDED_HOST_AUTH_REASONS.has(reason)
+  ) {
+    return { code, reason };
+  }
+  return { code: RelayCloseCode.PeerGone, reason: "peer_closed" };
+}
+
 function toBuffer(data: RawData): Buffer {
   if (Buffer.isBuffer(data)) {
     return data;
@@ -194,6 +217,8 @@ export function spliceSockets(
       stallMinBps,
     );
     switch (action) {
+      case 0:
+        break;
       case 1:
         pauseDirection(dir);
         break;
@@ -208,6 +233,7 @@ export function spliceSockets(
         dir.drainedBytesDuringStall = 0;
         break;
       case 4:
+      default:
         endBoth(RelayCloseCode.OverloadedOrWedged, "wedged_relay_link");
         break;
     }
@@ -266,7 +292,7 @@ export function spliceSockets(
       const open = dir.target.readyState === OPEN;
       const buffered = dir.target.bufferedAmount;
       const action =
-        open && buffered === 0 && dir.queue.length === 0
+        open && buffered === 0 && dir.queue.length === 0 && highWater > 0
           ? 0
           : transport.yuki_relay_queue(
               Number(open),
@@ -279,10 +305,6 @@ export function spliceSockets(
               maxQueueBytes,
               options.budget.maxBytes - options.budget.usedBytes,
             );
-      if (action === 2) {
-        endBoth(RelayCloseCode.OverloadedOrWedged, "backpressure_limit");
-        return;
-      }
       if (action === 0) {
         if (dir.paused) {
           creditDrain(dir);
@@ -291,11 +313,14 @@ export function spliceSockets(
         if (dir.lastBufferedAmount === 0 || isClosed()) {
           return;
         }
-      } else {
+      } else if (action === 1) {
         dir.queue.push({ data, isBinary });
         dir.queuedBytes += data.byteLength;
         options.budget.usedBytes += data.byteLength;
         ensureFlushTimer();
+      } else {
+        endBoth(RelayCloseCode.OverloadedOrWedged, "backpressure_limit");
+        return;
       }
       if (!dir.paused) {
         flow(dir, 0);
@@ -305,21 +330,12 @@ export function spliceSockets(
     dir.source.on("close", (code, detail) => {
       // A host may report a terminal authentication failure. Never forward
       // arbitrary peer text or local connector codes through the relay.
-      if (dir.source === hostLeg && code === RelayCloseCode.BadCredential) {
-        const reason = detail.toString("utf8");
-        if (
-          [
-            "device_revoked",
-            "bad_device_signature",
-            "invalid_pair_nonce",
-            "transcript_mismatch",
-          ].includes(reason)
-        ) {
-          endBoth(code, reason);
-          return;
-        }
-      }
-      endBoth(RelayCloseCode.PeerGone, "peer_closed");
+      const resolved = resolveSpliceClose(
+        dir.source === hostLeg,
+        code,
+        detail.toString("utf8"),
+      );
+      endBoth(resolved.code, resolved.reason);
     });
     dir.source.on("error", () => {
       endBoth(RelayCloseCode.PeerGone, "peer_error");
