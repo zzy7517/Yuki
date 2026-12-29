@@ -555,6 +555,77 @@ priv fn mem_serve_parse_args(args: Vec<str>) -> MemServeConfig fails { ServerErr
     MemServeConfig { host_db_path, memory_db_path, busy_timeout_ms }
 }
 
+priv struct MemServeDrainResult {
+    replies: Vec<str>
+    should_shutdown: bool
+    discard_until_newline: bool
+}
+
+priv fn mem_serve_drain_buffer(
+    host_db: SqliteDb,
+    mem_db: SqliteDb,
+    host_db_path: str,
+    memory_db_path: str,
+    mut stdin_buf: std.bytes.Bytes,
+    discard_in: bool,
+) -> MemServeDrainResult needs { SqliteFfi, std.sys.Clock } {
+    let replies: Vec<str> = Vec.new()
+    let discard_until_newline = discard_in
+    let should_shutdown = false
+
+    loop {
+        if discard_until_newline {
+            let nl = std.bytes.find_byte(stdin_buf, 0, stdin_buf.len(), '\n')
+            if nl == stdin_buf.len() {
+                stdin_buf.clear()
+                break
+            }
+            stdin_buf.consume(nl + 1)
+            discard_until_newline = false
+            continue
+        }
+
+        let dec = try {
+            decode_line_frame(stdin_buf, MEM_SERVE_MAX_LINE_BYTES)?
+        } catch {
+            err => {
+                replies.push(mem_serve_err_json("null", -32700, err.format()))
+                let nl = std.bytes.find_byte(stdin_buf, 0, stdin_buf.len(), '\n')
+                if nl < stdin_buf.len() {
+                    stdin_buf.consume(nl + 1)
+                    continue
+                }
+                stdin_buf.clear()
+                discard_until_newline = true
+                break
+            },
+        }
+        let .Ready { line, consumed } = dec else { break }
+        stdin_buf.consume(consumed)
+        if line.trim().is_empty() {
+            continue
+        }
+        let outcome = mem_serve_dispatch_line(
+            host_db,
+            mem_db,
+            host_db_path,
+            memory_db_path,
+            line,
+        )
+        replies.push(outcome.reply_json)
+        if outcome.should_shutdown {
+            should_shutdown = true
+            break
+        }
+    }
+
+    MemServeDrainResult {
+        replies: move replies,
+        should_shutdown,
+        discard_until_newline,
+    }
+}
+
 priv fn mem_serve_run_loop(cfg: MemServeConfig) needs {
     SqliteFfi,
     std.sys.Clock,
@@ -570,9 +641,8 @@ priv fn mem_serve_run_loop(cfg: MemServeConfig) needs {
         fail ServerError.InvalidArg { detail: "host database does not exist: ${cfg.host_db_path}" }
     }
 
-    let host_db = SqliteDb.open(cfg.host_db_path, cfg.busy_timeout_ms)?
+    let host_db = SqliteDb.open_readonly(cfg.host_db_path, cfg.busy_timeout_ms)?
     defer host_db.close_quiet()
-    host_db.exec("PRAGMA query_only = ON;")?
     if host_db.query_i64("PRAGMA query_only;")? != 1 {
         fail ServerError.Assertion { detail: "failed to enable PRAGMA query_only on host_db" }
     }
@@ -583,36 +653,22 @@ priv fn mem_serve_run_loop(cfg: MemServeConfig) needs {
 
     let stdin_buf = std.bytes.Bytes.with_capacity(4096)
     let shutdown_requested = false
+    let discard_until_newline = false
     while !shutdown_requested {
-        loop {
-            let dec = try {
-                decode_line_frame(stdin_buf, MEM_SERVE_MAX_LINE_BYTES)?
-            } catch {
-                err => {
-                    stdin_buf.clear()
-                    mem_serve_write_line(mem_serve_err_json("null", -32700, err.format()))
-                    break
-                },
-            }
-            let .Ready { line, consumed } = dec else { break }
-            stdin_buf.consume(consumed)
-            if line.trim().is_empty() {
-                continue
-            }
-            let outcome = mem_serve_dispatch_line(
-                host_db,
-                mem_db,
-                cfg.host_db_path,
-                cfg.memory_db_path,
-                line,
-            )
-            mem_serve_write_line(outcome.reply_json)
-            if outcome.should_shutdown {
-                shutdown_requested = true
-                break
-            }
+        let drained = mem_serve_drain_buffer(
+            host_db,
+            mem_db,
+            cfg.host_db_path,
+            cfg.memory_db_path,
+            mut stdin_buf,
+            discard_until_newline,
+        )
+        discard_until_newline = drained.discard_until_newline
+        for i in 0..drained.replies.len() {
+            mem_serve_write_line(drained.replies[i])
         }
-        if shutdown_requested {
+        if drained.should_shutdown {
+            shutdown_requested = true
             break
         }
         let got = try {
@@ -677,9 +733,8 @@ test "memory-serve RPC dispatches status, sync, precheck, promptNote, setHotCach
              INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES ('s1', 1, 'e1', '{\"role\":\"user\",\"text\":\"QuantumShard_Serve1 password=topsecret_val\"}', 1700000010000);",
         )?
 
-        let hr = SqliteDb.open(host_path, 5000)?
+        let hr = SqliteDb.open_readonly(host_path, 5000)?
         defer hr.close_quiet()
-        hr.exec("PRAGMA query_only = ON;")?
         let mem = SqliteDb.open(mem_path, 5000)?
         defer mem.close_quiet()
         mem_init_schema(mem)?
@@ -737,5 +792,59 @@ test "memory-serve RPC dispatches status, sync, precheck, promptNote, setHotCach
         assert sd.reply_json.contains("\"ok\":true")
 
         assert hr.query_i64("SELECT remote_seq FROM session WHERE id = 's1';")? == 42
+    }
+}
+
+test "memory-serve line resync preserves pipelined requests after invalid UTF-8 and suppresses duplicate errors on chunked oversized lines" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ym-resync")?
+        defer tmp.close_quiet()
+        let host_path = std.path.join(tmp.path(), "host.sqlite")
+        let mem_path = std.path.join(tmp.path(), "memory.sqlite")
+
+        {
+            let hw = SqliteDb.open(host_path, 5000)?
+            defer hw.close_quiet()
+            hw.exec("PRAGMA journal_mode = DELETE; CREATE TABLE project (id TEXT PRIMARY KEY);")?
+        }
+        let hr = SqliteDb.open_readonly(host_path, 5000)?
+        defer hr.close_quiet()
+        assert hr.query_text("PRAGMA journal_mode;")? == "delete"
+        let mem = SqliteDb.open(mem_path, 5000)?
+        defer mem.close_quiet()
+        mem_init_schema(mem)?
+
+        // Case 1: invalid UTF-8 line pipelined with valid status + shutdown in one buffer.
+        let buf1 = std.bytes.Bytes.new()
+        buf1.push_byte(0xFF)
+        buf1.push_byte(0xFE)
+        buf1.push_byte('\n')
+        buf1.push_str("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"status\",\"params\":{}}\n")
+        buf1.push_str("{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"shutdown\"}\n")
+
+        let d1 = mem_serve_drain_buffer(hr, mem, host_path, mem_path, mut buf1, false)
+        assert d1.replies.len() == 3
+        assert d1.replies[0].contains("-32700")
+        assert d1.replies[1].contains("\"id\":21") && d1.replies[1].contains("\"hostReadOnly\":true")
+        assert d1.replies[2].contains("\"id\":22") && d1.should_shutdown
+        assert !d1.discard_until_newline
+
+        // Case 2: chunked oversized unterminated line emits exactly ONE -32700 and discards tail until '\n'.
+        let buf2 = std.bytes.Bytes.with_capacity(MEM_SERVE_MAX_LINE_BYTES + 128)
+        for _ in 0..(MEM_SERVE_MAX_LINE_BYTES + 64) {
+            buf2.push_byte('a')
+        }
+        let d2a = mem_serve_drain_buffer(hr, mem, host_path, mem_path, mut buf2, false)
+        assert d2a.replies.len() == 1
+        assert d2a.replies[0].contains("-32700")
+        assert d2a.discard_until_newline
+        assert !d2a.should_shutdown
+
+        // Second chunk finishes the oversized line with '\n' and immediately pipelines a valid status request.
+        buf2.push_str("remaining_oversized_tail\n{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"status\",\"params\":{}}\n")
+        let d2b = mem_serve_drain_buffer(hr, mem, host_path, mem_path, mut buf2, d2a.discard_until_newline)
+        assert d2b.replies.len() == 1
+        assert d2b.replies[0].contains("\"id\":31") && d2b.replies[0].contains("\"hostReadOnly\":true")
+        assert !d2b.discard_until_newline
     }
 }

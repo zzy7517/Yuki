@@ -12,7 +12,7 @@
  * 4. Poisoning legacy TS `sync`/`precheck`/`formatPromptNote`/`MemoryLogSource` paths proves 100%
  *    execution through compiled Blood with zero dual writable state.
  */
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -777,11 +777,6 @@ describe.skipIf(skipBloodSuite)(
         expect(plugin.backend).toBe("blood");
         expect(plugin.test()).toBe(true);
 
-        // Guard prevents opening legacy TS store while Blood backend is active (zero dual writable state).
-        expect(() => plugin.store()).toThrow(
-          /Legacy TS MemoryLogStore is disabled while Blood memory backend is active/u,
-        );
-
         // Exercise the REAL HostPluginManager promptNotes hook + direct async sync/precheck/setHotCache!
         await plugin.setHotCacheAsync(projectScope("proj-p"), {
           key: "runtime-proof",
@@ -810,13 +805,50 @@ describe.skipIf(skipBloodSuite)(
         expect(managerNotes[0]).toContain("native-blood-active");
         expect(managerNotes[0]).toContain("BloodOnlyEntity_N5");
 
-        // Verify ZERO poisoned TS methods were ever invoked.
+        // Verify ZERO poisoned TS methods were ever invoked by any Blood operation.
         expect(spyStoreSync).not.toHaveBeenCalled();
         expect(spyDirPrecheck).not.toHaveBeenCalled();
         expect(spyDirNote).not.toHaveBeenCalled();
         expect(spySourceConvs).not.toHaveBeenCalled();
         expect(spyPluginSync).not.toHaveBeenCalled();
         expect(spyPluginNote).not.toHaveBeenCalled();
+
+        // Restore spies and verify EVERY legacy TS store read/write method fails closed in Blood mode.
+        vi.restoreAllMocks();
+        const disabledPattern =
+          /Legacy TS MemoryLogStore is disabled while Blood memory backend is active/u;
+        expect(() => plugin.store()).toThrow(disabledPattern);
+        expect(() => plugin.syncStrict()).toThrow(disabledPattern);
+        expect(() => plugin.scopeStats([projectScope("proj-p")])).toThrow(
+          disabledPattern,
+        );
+        expect(() =>
+          plugin.setCache(projectScope("proj-p"), {
+            key: "ts_dual_write",
+            value: "POLLUTED_BY_TS",
+          }),
+        ).toThrow(disabledPattern);
+        expect(() =>
+          plugin.search([projectScope("proj-p")], "BloodOnlyEntity_N5"),
+        ).toThrow(disabledPattern);
+        expect(() => plugin.listCache([projectScope("proj-p")])).toThrow(
+          disabledPattern,
+        );
+        expect(() => plugin.inspect([projectScope("proj-p")])).toThrow(
+          disabledPattern,
+        );
+        expect(() =>
+          plugin.readScope(projectScope("proj-p"), {
+            includeInactive: false,
+            sessionLimit: 10,
+          }),
+        ).toThrow(disabledPattern);
+        expect(() =>
+          plugin.invalidateCache([projectScope("proj-p")], "hc-1"),
+        ).toThrow(disabledPattern);
+        expect(() =>
+          plugin.restoreCache([projectScope("proj-p")], "hc-1"),
+        ).toThrow(disabledPattern);
 
         // Verify memory DB contains ONLY Blood tables and ZERO legacy TS tables.
         const inspectDb = new DatabaseSync(fx.memoryDbPath, {
@@ -838,11 +870,223 @@ describe.skipIf(skipBloodSuite)(
           expect(tables.has("sessions")).toBe(false);
           expect(tables.has("meta")).toBe(false);
           expect(tables.has("event_blobs")).toBe(false);
+          expect(tables.has("session_index")).toBe(false);
+          expect(tables.has("topic_pointers")).toBe(false);
+          expect(tables.has("hot_cache")).toBe(false);
         } finally {
           inspectDb.close();
         }
       } finally {
         await fx.cleanup();
+      }
+    }, 25_000);
+
+    it("fails fast on oversized requests, survives SIGKILL during write without EPIPE crash, lazily respawns, and never respawns after shutdown", async () => {
+      expect(
+        hasBloodBin,
+        `compiled yuki-server required at ${bloodServerBin}`,
+      ).toBe(true);
+      const fx = createMigratedHostFixture("yuki-n5-resilience-");
+      const uncaught: Error[] = [];
+      const onUncaught = (err: Error): void => {
+        uncaught.push(err);
+      };
+      process.on("uncaughtException", onUncaught);
+      try {
+        fx.hostDb.exec(`
+          INSERT INTO project (id, project_mode, machine_id, name, kind, created_at, updated_at)
+            VALUES ('proj-k', 'git', NULL, 'CrashProof', 'project', 1700000000000, 1700000000000);
+          INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at)
+            VALUES ('conv-k', 'proj-k', 'group', 'Crash Chat', 'project', 1700000000000, 1700000000000);
+          INSERT INTO session (id, agent_id, conversation_id, runtime, cwd, purpose, remote_seq, created_at, updated_at)
+            VALUES ('rt-k', 'agent-1', 'conv-k', 'acp.mock', '.', 'chat', 19, 1700000000000, 1700000000000);
+          INSERT INTO session_entry (session_id, seq, entry_id, message, created_at)
+            VALUES ('rt-k', 1, 'e-k1', '{"role":"user","text":"CrashResilienceEntity_N5 persisted cleanly"}', 1700000010000);
+        `);
+
+        const plugin = new MemoryLogPlugin({
+          dataDir: fx.dir,
+          source: new MemoryLogSource(fx.hostDb),
+          warn: (line) => {
+            fx.warnings.push(line);
+          },
+          resolvers: {
+            conversationScope: poisonLegacyTsPath,
+            taskScope: poisonLegacyTsPath,
+          },
+          blood: {
+            backend: "blood",
+            binPath: bloodServerBin,
+            hostDbPath: fx.hostDbPath,
+            memoryDbPath: fx.memoryDbPath,
+          },
+        });
+        fx.manager.register(plugin);
+        await fx.manager.enable(plugin.id);
+
+        const oldPid = plugin.bloodPid;
+        expect(oldPid).toBeTypeOf("number");
+
+        // 1. Oversized request (> 4 MiB line cap) fails fast without waiting for RPC timeout.
+        const startedAt = Date.now();
+        await expect(
+          plugin.precheckAsync([projectScope("proj-k")], "x".repeat(4_300_000)),
+        ).rejects.toThrow(/byte line cap/u);
+        expect(Date.now() - startedAt).toBeLessThan(3000);
+
+        // Worker remains healthy after client-rejected oversized call.
+        const beforeKill = await plugin.precheckAsync(
+          [projectScope("proj-k")],
+          "CrashResilienceEntity_N5",
+        );
+        expect(beforeKill.clues).toHaveLength(1);
+
+        // 2. SIGKILL child and immediately issue a write before exit drains -> zero unhandled EPIPE.
+        if (oldPid !== null) {
+          process.kill(oldPid, "SIGKILL");
+        }
+        try {
+          await plugin.precheckAsync(
+            [projectScope("proj-k")],
+            "CrashResilienceEntity_N5",
+          );
+        } catch {
+          // Expected if the write raced the killed pipe; must NOT emit uncaughtException.
+        }
+
+        // Wait briefly for child exit event to finish draining, then verify single-flight lazy respawn succeeds.
+        const [recovered, st] = await Promise.all([
+          plugin.precheckAsync(
+            [projectScope("proj-k")],
+            "CrashResilienceEntity_N5",
+          ),
+          plugin.statusAsync(),
+        ]);
+        expect(recovered.clues).toHaveLength(1);
+        expect(recovered.text).toContain("CrashResilienceEntity_N5");
+        expect(st.backend).toBe("blood");
+        if (st.backend === "blood") {
+          expect(st.hostReadOnly).toBe(true);
+          expect(st.pid).toBeTypeOf("number");
+          expect(st.pid).not.toBe(oldPid);
+          expect(st.pid).toBe(plugin.bloodPid);
+        }
+        const respawnedPid = plugin.bloodPid;
+        expect(respawnedPid).toBeTypeOf("number");
+        expect(respawnedPid).not.toBe(oldPid);
+
+        // 3. After clean shutdown/disable, worker is reaped and never respawns.
+        await fx.manager.disable(plugin.id);
+        expect(plugin.bloodPid).toBeNull();
+        if (respawnedPid !== null) {
+          expect(isProcessAlive(respawnedPid)).toBe(false);
+        }
+        const postDisableStatus = await plugin.statusAsync();
+        expect(postDisableStatus.backend).toBe("ts");
+        expect(plugin.bloodPid).toBeNull();
+        expect(uncaught).toEqual([]);
+      } finally {
+        process.off("uncaughtException", onUncaught);
+        await fx.cleanup();
+      }
+    }, 25_000);
+
+    it("opens DELETE-journal and chmod 0444 read-only Host SQLite DBs without mutating journal mode or failing", async () => {
+      expect(
+        hasBloodBin,
+        `compiled yuki-server required at ${bloodServerBin}`,
+      ).toBe(true);
+      const dir = mkdtempSync(join(tmpdir(), "yuki-n5-ro-"));
+      const hostDbPath = join(dir, "yuki.sqlite");
+      const memoryDbPath = join(dir, "memory-log.db");
+      const manager = new HostPluginManager({ dataDir: dir, warn: () => {} });
+
+      // Build a real migrated Host DB switched to DELETE journal mode, then chmod 0444 read-only.
+      const seedDb = new DatabaseSync(hostDbPath);
+      try {
+        seedDb.exec("PRAGMA foreign_keys = ON;");
+        applyMigrations(seedDb, migrations);
+        seedDb.exec(`
+          INSERT INTO machine (id, kind, name, created_at)
+            VALUES ('m-primary', 'primary', 'Primary', 1700000000000);
+          INSERT INTO agent (id, name, runtime, created_at, updated_at)
+            VALUES ('agent-1', 'Yuki', 'acp.mock', 1700000000000, 1700000000000);
+          INSERT INTO project (id, project_mode, machine_id, name, kind, created_at, updated_at)
+            VALUES ('proj-ro', 'git', NULL, 'ReadOnlyProj', 'project', 1700000000000, 1700000000000);
+          INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at)
+            VALUES ('conv-ro', 'proj-ro', 'group', 'RO Chat', 'project', 1700000000000, 1700000000000);
+          INSERT INTO session (id, agent_id, conversation_id, runtime, cwd, purpose, remote_seq, created_at, updated_at)
+            VALUES ('rt-ro', 'agent-1', 'conv-ro', 'acp.mock', '.', 'chat', 55, 1700000000000, 1700000000000);
+          INSERT INTO session_entry (session_id, seq, entry_id, message, created_at)
+            VALUES ('rt-ro', 1, 'e-ro1', '{"role":"user","text":"ReadOnlyHostEntity_N5 synced from chmod444"}', 1700000010000);
+          PRAGMA journal_mode = DELETE;
+        `);
+      } finally {
+        seedDb.close();
+      }
+      chmodSync(hostDbPath, 0o444);
+
+      const dummySourceDb = new DatabaseSync(":memory:");
+      try {
+        const plugin = new MemoryLogPlugin({
+          dataDir: dir,
+          source: new MemoryLogSource(dummySourceDb),
+          warn: () => {},
+          resolvers: {
+            conversationScope: poisonLegacyTsPath,
+            taskScope: poisonLegacyTsPath,
+          },
+          blood: {
+            backend: "blood",
+            binPath: bloodServerBin,
+            hostDbPath,
+            memoryDbPath,
+          },
+        });
+        manager.register(plugin);
+        await manager.enable(plugin.id);
+
+        const st = await plugin.statusAsync();
+        expect(st.backend).toBe("blood");
+        if (st.backend === "blood") {
+          expect(st.hostReadOnly).toBe(true);
+          expect(st.counts.events).toBe(1);
+        }
+
+        const hits = await plugin.precheckAsync(
+          [projectScope("proj-ro")],
+          "check ReadOnlyHostEntity_N5",
+        );
+        expect(hits.clues).toHaveLength(1);
+        expect(hits.text).toContain("ReadOnlyHostEntity_N5");
+
+        await manager.disable(plugin.id);
+
+        // Verify the read-only host DB still has DELETE journal mode (never mutated to WAL) and remote_seq intact.
+        const verifyDb = new DatabaseSync(hostDbPath, { readOnly: true });
+        try {
+          const modeRow = verifyDb.prepare("PRAGMA journal_mode;").get();
+          const mode =
+            modeRow !== undefined && "journal_mode" in modeRow
+              ? Reflect.get(modeRow, "journal_mode")
+              : undefined;
+          expect(mode).toBe("delete");
+          expect(
+            readNumberColumn(
+              verifyDb
+                .prepare("SELECT remote_seq FROM session WHERE id = 'rt-ro'")
+                .get(),
+              "remote_seq",
+            ),
+          ).toBe(55);
+        } finally {
+          verifyDb.close();
+        }
+      } finally {
+        await manager.stop();
+        dummySourceDb.close();
+        chmodSync(hostDbPath, 0o644);
+        rmSync(dir, { recursive: true, force: true });
       }
     }, 25_000);
   },

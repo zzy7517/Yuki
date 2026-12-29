@@ -858,12 +858,20 @@ export class MemoryLogPlugin implements HostPlugin {
     return this.#ensureStore();
   }
 
-  #ensureStore(): MemoryLogStore {
-    if (this.#backend === "blood" || this.#blood !== null) {
+  #assertTsStoreAllowed(): void {
+    if (
+      this.#backend === "blood" ||
+      this.#blood !== null ||
+      this.#closingBlood !== null
+    ) {
       throw new Error(
         "Legacy TS MemoryLogStore is disabled while Blood memory backend is active",
       );
     }
+  }
+
+  #ensureStore(): MemoryLogStore {
+    this.#assertTsStoreAllowed();
     if (!this.#store) {
       this.#store = new MemoryLogStore(this.#dbPath);
     }
@@ -874,6 +882,7 @@ export class MemoryLogPlugin implements HostPlugin {
     fallback: T,
     fn: (store: MemoryLogStore) => T,
   ): T {
+    this.#assertTsStoreAllowed();
     if (this.#store) {
       return fn(this.#store);
     }
@@ -884,6 +893,7 @@ export class MemoryLogPlugin implements HostPlugin {
   }
 
   #withReadableStore<T>(fn: (store: MemoryLogStore) => T): T {
+    this.#assertTsStoreAllowed();
     if (this.#store) {
       return fn(this.#store);
     }

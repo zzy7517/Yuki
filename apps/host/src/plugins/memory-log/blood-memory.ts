@@ -86,6 +86,8 @@ const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const SHUTDOWN_TIMEOUT_MS = 2000;
 const TERM_GRACE_MS = 1000;
 const MAX_STDERR_BYTES = 16_384;
+const MAX_LINE_BYTES = 4_194_304;
+const MAX_UNEXPECTED_RESPAWNS = 3;
 
 const repoRootDir = resolvePath(
   import.meta.dirname,
@@ -305,7 +307,10 @@ export class BloodMemoryClient {
   #nextId = 1;
   readonly #pending = new Map<number, PendingRpc>();
   #exitPromise: Promise<void> | null = null;
+  #starting: Promise<BloodMemoryStatus> | null = null;
   #shuttingDown: Promise<void> | null = null;
+  #respawnCount = 0;
+  #startedOnce = false;
   #closed = false;
 
   constructor(cfg: ResolvedBloodMemoryBackend, warn: (line: string) => void) {
@@ -330,10 +335,27 @@ export class BloodMemoryClient {
     if (this.#closed) {
       throw new Error("BloodMemoryClient is already shut down");
     }
-    if (this.#child !== null) {
+    if (this.running) {
       return this.status();
     }
+    if (this.#starting !== null) {
+      const status = await this.#starting;
+      return status;
+    }
+    const task = this.#spawnAndVerify();
+    this.#starting = task;
+    try {
+      const status = await task;
+      this.#startedOnce = true;
+      return status;
+    } finally {
+      if (this.#starting === task) {
+        this.#starting = null;
+      }
+    }
+  }
 
+  async #spawnAndVerify(): Promise<BloodMemoryStatus> {
     const child = spawn(
       this.#cfg.binPath,
       [
@@ -371,6 +393,16 @@ export class BloodMemoryClient {
       });
     });
 
+    child.stdin.on("error", (err) => {
+      this.#rejectAllPending(err);
+    });
+    child.stdout.on("error", (err) => {
+      this.#rejectAllPending(err);
+    });
+    child.stderr.on("error", () => {
+      // Ignore transient stderr pipe errors during child shutdown.
+    });
+
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
       this.#onStdout(chunk);
@@ -385,7 +417,7 @@ export class BloodMemoryClient {
     });
 
     try {
-      const st = await this.status();
+      const st = await this.#sendStatusDirect();
       if (!st.hostReadOnly) {
         throw new Error(
           "yuki-server memory-serve did not confirm read-only host SQLite mode",
@@ -393,7 +425,14 @@ export class BloodMemoryClient {
       }
       return st;
     } catch (error) {
-      await this.shutdown();
+      if (this.#child === child) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+        this.#child = null;
+      }
       throw error;
     }
   }
@@ -615,6 +654,15 @@ export class BloodMemoryClient {
 
   async status(): Promise<BloodMemoryStatus> {
     const raw = await this.#request("status", {});
+    return this.#parseStatus(raw);
+  }
+
+  async #sendStatusDirect(): Promise<BloodMemoryStatus> {
+    const raw = await this.#requestRaw("status", {}, this.#cfg.timeoutMs);
+    return this.#parseStatus(raw);
+  }
+
+  #parseStatus(raw: unknown): BloodMemoryStatus {
     if (
       !isObjectRecord(raw) ||
       !isObjectRecord(raw.cursor) ||
@@ -663,7 +711,7 @@ export class BloodMemoryClient {
     const task = (async (): Promise<void> => {
       try {
         if (isAlive()) {
-          await this.#request("shutdown", {}, SHUTDOWN_TIMEOUT_MS);
+          await this.#requestRaw("shutdown", {}, SHUTDOWN_TIMEOUT_MS);
         }
       } catch {
         // Best effort: fall through to closing stdin / signal termination.
@@ -709,6 +757,37 @@ export class BloodMemoryClient {
     params: Record<string, unknown>,
     timeoutMs = this.#cfg.timeoutMs,
   ): Promise<unknown> {
+    if (this.#closed) {
+      throw new Error(`BloodMemoryClient is shut down (${method})`);
+    }
+    if (!this.running) {
+      if (!this.#startedOnce) {
+        throw new Error(`yuki-server memory-serve is not started (${method})`);
+      }
+      if (this.#starting !== null) {
+        await this.#starting;
+      } else {
+        if (this.#respawnCount >= MAX_UNEXPECTED_RESPAWNS) {
+          throw new Error(
+            `yuki-server memory-serve exceeded unexpected respawn limit (${MAX_UNEXPECTED_RESPAWNS})`,
+          );
+        }
+        this.#respawnCount += 1;
+        this.#warn(
+          `[memory-log:blood] respawning yuki-server memory-serve after unexpected exit (attempt ${this.#respawnCount}/${MAX_UNEXPECTED_RESPAWNS})`,
+        );
+        await this.start();
+      }
+    }
+    const result = await this.#requestRaw(method, params, timeoutMs);
+    return result;
+  }
+
+  async #requestRaw(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+  ): Promise<unknown> {
     const child = this.#child;
     if (
       child === null ||
@@ -719,7 +798,14 @@ export class BloodMemoryClient {
     }
     const id = this.#nextId;
     this.#nextId += 1;
-    const payload = `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`;
+    const line = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+    const lineBytes = Buffer.byteLength(line, "utf8");
+    if (lineBytes > MAX_LINE_BYTES) {
+      throw new Error(
+        `yuki-server memory-serve request exceeds ${MAX_LINE_BYTES} byte line cap (${lineBytes} bytes, ${method})`,
+      );
+    }
+    const payload = `${line}\n`;
 
     const response = await new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {

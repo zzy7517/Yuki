@@ -1,6 +1,7 @@
 namespace yuki_server
 
 /// SQLite open flags (standard SQLite 3 ABI constants).
+pub const SQLITE_OPEN_READONLY: i32 = 1
 pub const SQLITE_OPEN_READWRITE: i32 = 2
 pub const SQLITE_OPEN_CREATE: i32 = 4
 pub const SQLITE_OPEN_FULLMUTEX: i32 = 65536
@@ -113,6 +114,38 @@ pub fn SqliteDb.open(path: str, busy_timeout_ms: i32) -> SqliteDb needs { Sqlite
     }
     try {
         db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?
+    } catch {
+        err => {
+            SqliteDb.close_quiet(move db)
+            fail err
+        },
+    }
+    db
+}
+
+/// Opens an existing SQLite database strictly read-only (`SQLITE_OPEN_READONLY` +
+/// `PRAGMA query_only = ON`) without creating files or mutating journal mode on disk.
+pub fn SqliteDb.open_readonly(path: str, busy_timeout_ms: i32) -> SqliteDb needs { SqliteFfi } fails { ServerError } {
+    let init_rc = SqliteFfi.init()
+    if init_rc != SQLITE_OK {
+        fail ServerError.Sqlite { code: init_rc, detail: "failed to load libsqlite3 via dlopen" }
+    }
+    let pbytes = str_to_bytes(path)
+    let out_db: Vec<u64> = [0]
+    let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
+    let rc = SqliteFfi.open(pbytes.view_of(), flags, mut out_db.slice_mut(0, 1))
+    if rc != SQLITE_OK || out_db[0] == 0 {
+        fail ServerError.Sqlite { code: rc, detail: "sqlite3_open_v2(READONLY) failed for $path" }
+    }
+    let db = SqliteDb { raw: out_db[0] }
+    let timeout_rc = SqliteFfi.busy_timeout(db.raw, busy_timeout_ms)
+    if timeout_rc != SQLITE_OK {
+        let msg = read_errmsg_raw(db.raw)
+        SqliteDb.close_quiet(move db)
+        fail ServerError.Sqlite { code: timeout_rc, detail: "busy_timeout failed: $msg" }
+    }
+    try {
+        db.exec("PRAGMA query_only = ON;")?
     } catch {
         err => {
             SqliteDb.close_quiet(move db)
