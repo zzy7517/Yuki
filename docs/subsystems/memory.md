@@ -79,3 +79,9 @@
 - `pnpm test:client test/memory-panel.test.tsx --release`
 
 使用临时数据目录、本地 libSQL、脚本化模型、模拟 SSH 和模拟云端响应。不验证真实模型的提炼质量或云端配额。
+
+### 原生日志的长文本
+
+[Blood 日志引擎](../../native/server/memory_engine.blood)在脱敏后按 UTF-16 单位截取检索正文，最多 16,000。较长的正文在同一事务另存至 `memory_event_texts`，最多 512,000 单位并注明省略长度。按事件 ID 读取时再次核对授权范围，已归档、删除或缺失的正文不会返回。见[重启读取测试](../../native/server/memory_engine_tests.blood)。
+
+原生引擎使用独立的 SQLite 文本表。现有 Host 日志插件仍读写自己的压缩表。升级存量库需要单独验证转换和回滚，旧版已截去的内容无法从摘要还原。

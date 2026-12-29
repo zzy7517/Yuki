@@ -149,6 +149,7 @@ pub struct MemReplayEntry {
 
 /// Maximum stored event text length before clipping (matches `apps/host/src/plugins/memory-log/redact.ts`).
 pub const MEM_MAX_EVENT_CHARS: u64 = 16_000
+priv const MEM_MAX_FULL_CHARS: u64 = 512_000
 
 /// Result of pre-storage secret redaction (`mem_redact_secrets`).
 pub struct MemRedactedText {
@@ -1477,7 +1478,7 @@ priv fn redact_inline_kv(s: str) -> str {
         let kw_len = match_secret_kw_len(s, i, n)
         if kw_len > 0 {
             let p = i + kw_len
-            while p < n && (s.byte(p) == ' ' || s.byte(p) == '\t') { p += 1 }
+            while p < n && is_ascii_ws_byte(s.byte(p)) { p += 1 }
             let sep_len: u64 = if p < n && (s.byte(p) == ':' || s.byte(p) == '=') {
                 1
             } else if starts_bytes_exact(s, p, b"\xef\xbc\x9a") {
@@ -1487,7 +1488,7 @@ priv fn redact_inline_kv(s: str) -> str {
             }
             if sep_len > 0 {
                 let q = p + sep_len
-                while q < n && (s.byte(q) == ' ' || s.byte(q) == '\t') { q += 1 }
+                while q < n && is_ascii_ws_byte(s.byte(q)) { q += 1 }
                 let v = q
                 while v < n && !is_ascii_ws_byte(s.byte(v)) { v += 1 }
                 if v > q {
@@ -1621,6 +1622,10 @@ pub fn mem_init_schema(mem_db: SqliteDb) needs { SqliteFfi } fails { ServerError
             original_len INTEGER NOT NULL DEFAULT 0,
             UNIQUE (session_id, seq),
             UNIQUE (source_table, source_session_id, source_entry_seq, source_revision)
+        );
+        CREATE TABLE IF NOT EXISTS memory_event_texts (
+            event_id INTEGER PRIMARY KEY REFERENCES memory_events (id) ON DELETE CASCADE,
+            content TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS memory_events_session_seq ON memory_events (session_id, seq);
         CREATE VIRTUAL TABLE IF NOT EXISTS memory_events_fts_u61
@@ -1854,6 +1859,21 @@ priv fn append_memory_event(
     let tool_str = match tool_name { .Some(t) => t, .None => "" }
     insert_fts_row(mem_db, "INSERT INTO memory_events_fts_u61 (rowid, content, tool_name) VALUES (?1, ?2, ?3);", event_id, stored_content, tool_str)?
     insert_fts_row(mem_db, "INSERT INTO memory_events_fts_tri (rowid, content, tool_name) VALUES (?1, ?2, ?3);", event_id, stored_content, tool_str)?
+
+    if was_clipped {
+        let full = if orig_len <= MEM_MAX_FULL_CHARS {
+            scrubbed.text
+        } else {
+            let take = safe_u16_prefix_len(raw_u.slice(0, orig_len), MEM_MAX_FULL_CHARS)
+            let prefix = mem_utf16_to_utf8(raw_u.slice(0, take))
+            "$prefix\n[blob capped: omitted ${orig_len - take} chars]"
+        }
+        let cold = mem_db.prepare("INSERT INTO memory_event_texts (event_id, content) VALUES (?1, ?2);")?
+        defer cold.finalize_quiet()
+        cold.bind_i64(1, event_id)?
+        cold.bind_text(2, full)?
+        let _ = cold.step()?
+    }
 
     let upd = mem_db.prepare(
         "UPDATE memory_sessions SET event_count = event_count + 1, updated_at = MAX(updated_at, ?1) WHERE id = ?2;",
@@ -2449,6 +2469,26 @@ priv fn build_placeholders(start_idx: i32, count: u64) -> str {
     b.into_str_lossy()
 }
 
+/// Resolve the scope at read time, including when a caller retained an old event ID.
+pub fn mem_read_event_text(
+    db: SqliteDb, authorized_scopes: [str], event_id: i64,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    if authorized_scopes.len() == 0 { return .None }
+    let scopes = build_placeholders(2, authorized_scopes.len())
+    let stmt = db.prepare(
+        "SELECT CASE WHEN e.has_full_text THEN t.content ELSE e.content END
+         FROM memory_events e JOIN memory_sessions s ON s.id = e.session_id
+         LEFT JOIN memory_event_texts t ON t.event_id = e.id
+         WHERE e.id = ?1 AND s.scope IN ($scopes) AND s.archived = 0 AND s.deleted = 0;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_i64(1, event_id)?
+    for i in 0..authorized_scopes.len() {
+        stmt.bind_text(2 + i.to_i32(), authorized_scopes[i])?
+    }
+    if stmt.step()? is .Row { stmt.column_text_opt(0)? } else { .None }
+}
+
 @derive(Copy)
 priv struct ExclusionCutoff {
     exclude_all_current: bool
@@ -2909,6 +2949,12 @@ pub fn mem_run_probe(work_dir: str) -> MemProbeReport needs { SqliteFfi } fails 
     for i in 0..recall_b.clues.len() { if recall_b.clues[i].scope != "project:proj-b" { leaks += 1 } }
     if recall_a.clues.len() != 1 || recall_b.clues.len() != 1 || leaks != 0 {
         fail ServerError.Assertion { detail: "scope isolation failed: a=${recall_a.clues.len()} b=${recall_b.clues.len()} leaks=$leaks" }
+    }
+
+    let alpha_id = recall_a.clues[0].event_id
+    if mem_read_event_text(mem_db, ["project:proj-a"], alpha_id)? is .None ||
+        mem_read_event_text(mem_db, ["project:proj-b"], alpha_id)? is .Some(_) {
+        fail ServerError.Assertion { detail: "event access differs from recall scope" }
     }
 
     let recall_leader = mem_precheck(mem_db, MemPrecheckOptions {

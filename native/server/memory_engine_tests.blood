@@ -728,12 +728,15 @@ test "spec-review redact" {
             )?
         }?
 
-        hw.exec("CREATE TABLE task(id TEXT PRIMARY KEY, archived_at INTEGER); INSERT INTO task VALUES('t', NULL); UPDATE conversation SET task_id='t', scope='task'; UPDATE session SET purpose='task'; INSERT INTO session_entry VALUES('s1', 1, 'e1', '{\"role\":\"toolResult\",\"text\":\"password=fixture_value\"}', 1200);")?
+        hw.exec("CREATE TABLE task(id TEXT PRIMARY KEY, archived_at INTEGER); INSERT INTO task VALUES('t', NULL); UPDATE conversation SET task_id='t', scope='task'; UPDATE session SET purpose='task'; INSERT INTO session_entry VALUES('s1', 1, 'e1', '{\"role\":\"toolResult\",\"text\":\"password=fixture_value password:\\nsecond_fixture\"}', 1200);")?
         let first = mem_sync_from_host(hr, mem, .None)?
         assert first.synced_events == 1
         assert mem.query_i64("SELECT COUNT(*) FROM memory_events WHERE instr(content, 'fixture_value') > 0;")? == 0
+        assert mem.query_i64("SELECT COUNT(*) FROM memory_events WHERE instr(content, 'second_fixture') > 0;")? == 0
+        assert mem_redact_secrets("密码\r\n：\tvalue").text == "密码\n：\t[REDACTED]"
     }
 }
+
 test "spec-review archived" {
     provide { std.sys.Host, SqliteFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ym-rb")?
@@ -896,5 +899,40 @@ test "memory ADR-0010 redaction across L2/FTS5/L1/L0 and Host auth parity (Globa
             current_session_id: .None, exclude_source_id: .None, exclude_recent: 10, max_clues: 3, max_tokens: 400,
         })?
         assert r_unarch.clues.len() == 1
+    }
+}
+
+test "memory long tool results survive restart within their authorized scope" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("mem-cold")?
+        defer tmp.close_quiet()
+        let path = std.path.join(tmp.path(), "journal.sqlite")
+        let b = std.bytes.Bytes.new()
+        for _ in 0..15_999 { b.push_byte('x') }
+        let prefix = b.into_str_lossy()
+        {
+            let db = SqliteDb.open(path, 5000)?
+            defer db.close_quiet()
+            mem_init_schema(db)?
+            let added = mem_replay_session_entries(db, [
+                MemReplayEntry {
+                    scope: "project:p", project_id: .Some("p"), project_name: .Some("Project"),
+                    conversation_id: "c", session_title: "Test", source_session_id: "s",
+                    source_entry_seq: 1, ts: 1000, role: "tool", kind: "tool_result", tool_name: .None,
+                    content: "${prefix}🚀 password:\nfixture_value tail",
+                },
+            ])?
+            assert added == 1
+        }
+        let db = SqliteDb.open(path, 5000)?
+        defer db.close_quiet()
+        mem_init_schema(db)?
+        assert db.query_i64("SELECT count(*) FROM memory_events WHERE has_full_text = 1 AND instr(content, 'tail') = 0;")? == 1
+        let id = db.query_i64("SELECT id FROM memory_events;")?
+        assert mem_read_event_text(db, ["project:q"], id)? is .None
+        let text = mem_read_event_text(db, ["project:p"], id)?
+        assert text == .Some("${prefix}🚀 password:\n[REDACTED] tail")
+        db.exec("UPDATE memory_sessions SET archived = 1;")?
+        assert mem_read_event_text(db, ["project:p"], id)? is .None
     }
 }
