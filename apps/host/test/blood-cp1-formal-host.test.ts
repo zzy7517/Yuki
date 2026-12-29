@@ -16,6 +16,7 @@ import type {
   ConversationResults,
   MessageView,
   ProjectResults,
+  RuntimeProfileResults,
   TaskResults,
   TimelineSection,
 } from "@yuki/client-contracts";
@@ -25,6 +26,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
@@ -115,6 +117,186 @@ describe.skipIf(process.platform === "win32")(
     }, 60_000);
 
     bloodTest(
+      "Blood starts real OAR Codex in the selected profile and enforces Leader and restrictFork",
+      async () => {
+        const dir = mkdtempSync(join(tmpdir(), "yuki-f6-"));
+        const dataDir = join(dir, "data");
+        const cwd = join(dir, "project");
+        mkdirSync(cwd);
+        cleanups.push(() => {
+          vi.unstubAllEnvs();
+          rmSync(dir, { recursive: true, force: true });
+        });
+        const cli = join(import.meta.dirname, "fixtures/blood-codex.mjs");
+        const bin = join(dir, "codex");
+        writeFileSync(
+          bin,
+          `#!/bin/sh\nexec "${process.execPath}" "${cli}" "$@"\n`,
+          { mode: 0o755 },
+        );
+        vi.stubEnv("HOME", dir);
+        vi.stubEnv("PATH", `${dir}:${process.env.PATH ?? ""}`);
+        vi.stubEnv("CODEX_PATH", bin);
+        vi.stubEnv("OPENAI_API_KEY", "fixture-key");
+        const host = await startHost({
+          dataDir,
+          port: 0,
+          timer: false,
+          localDaemon: {
+            backend: "blood",
+            bloodServerBin,
+            loginShell: false,
+            root: join(dir, "broker"),
+          },
+        });
+        cleanups.push(async () => {
+          await host.localDaemon?.stopBroker(true);
+          await host.stop();
+        });
+        const client = await openPipeClient(host.port, host.token);
+        cleanups.push(() => {
+          client.close();
+        });
+        const profile = async (label: string): Promise<string> => {
+          const created = await client.call<RuntimeProfileResults["create"]>(
+            "runtimeProfiles",
+            "create",
+            { label, runtime: "codex" },
+          );
+          return created.profile.id;
+        };
+        const a = await profile("First");
+        const b = await profile("Second");
+        const { agent } = await client.call<AgentResults["create"]>(
+          "agents",
+          "create",
+          { name: "Profile", runtime: "codex", profileId: a },
+        );
+        const { project } = await client.call<ProjectResults["add"]>(
+          "projects",
+          "add",
+          { path: cwd, name: "Profiles" },
+        );
+        const { conversation } = await client.call<
+          ConversationResults["create"]
+        >("conversations", "create", {
+          projectId: project.id,
+          name: "Profiles",
+          agentIds: [agent.id],
+        });
+        const sessions = host.product.sessions;
+        vi.spyOn(sessions, "open").mockImplementation(forbidLegacy);
+        vi.spyOn(Live.prototype, "prompt").mockImplementation(forbidLegacy);
+        const first = agent;
+        const record = sessions.ensure(first, conversation.id, cwd);
+        const opened = await sessions.ensureBloodSession(record, first);
+        expect(opened?.nativeId).toBeTruthy();
+        expect(await sessions.imageSupport("codex", null, record.id)).toBe(
+          false,
+        );
+        const images = [{ path: join(cwd, "unread.png") }];
+        await expect(
+          sessions.run(record, first, "image", "image", { images }),
+        ).rejects.toThrow(/image input/u);
+        await expect(
+          sessions.run(
+            record,
+            first,
+            async () => ({ prompt: "image", images }),
+            "image",
+          ),
+        ).rejects.toThrow(/image input/u);
+        const one = await sessions.run(
+          record,
+          first,
+          async (live) => {
+            expect(live.takesImages).toBe(false);
+            return { prompt: "first", images: [] };
+          },
+          "first",
+        );
+        expect(one.end.status).toBe("completed");
+        const { agent: second } = await client.call<AgentResults["update"]>(
+          "agents",
+          "update",
+          { agentId: agent.id, profileId: b },
+        );
+        const two = await sessions.run(one.record, second, "second", "second");
+        expect(two.end.status).toBe("completed");
+        expect(two.record.nativeId).not.toBe(one.record.nativeId);
+        const restricted = await sessions.run(
+          two.record,
+          second,
+          "read",
+          "read",
+          { restrictFork: true },
+        );
+        expect(restricted.end.status).toBe("completed");
+        const home = (id: string): string =>
+          join(dataDir, "agent-profiles", "codex", id, "home");
+        const opens = readFileSync(join(cwd, "opens.jsonl"), "utf8")
+          .trim()
+          .split("\n")
+          .map((line): unknown => JSON.parse(line));
+        expect(opens).toMatchObject([
+          {
+            method: "thread/start",
+            home: home(a),
+            scrubbed: true,
+            params: { approvalPolicy: "on-request", approvalsReviewer: "user" },
+          },
+          { method: "thread/start", home: home(b), scrubbed: true },
+          {
+            method: "thread/start",
+            home: home(b),
+            scrubbed: true,
+            params: {
+              approvalPolicy: "never",
+              config: { mcp_servers: { writer: { enabled: false } } },
+            },
+          },
+        ]);
+        expect(opens[2]).toHaveProperty(
+          "args",
+          expect.arrayContaining([
+            'sandbox_mode="read-only"',
+            "shell_tool",
+            "multi_agent",
+          ]),
+        );
+        // Simulate a stale persisted account binding against the running broker.
+        const setProfile = (id: string): void => {
+          host.store.run(
+            "UPDATE session SET context_sources_json = json_set(context_sources_json, '$.launch.profileId', ?) WHERE id = ?",
+            id,
+            record.id,
+          );
+        };
+        setProfile(a);
+        await expect(
+          sessions.blood.reattach(restricted.record),
+        ).rejects.toThrow(/identity mismatch/u);
+        setProfile(b);
+        const { attached } = await sessions.blood.reattach(restricted.record);
+        expect(attached).toMatchObject({ profileId: b, restricted: true });
+        await sessions.blood.dispose(restricted.record);
+        writeFileSync(join(cwd, "unsafe"), "");
+        const { globalLeader } = await client.call<
+          ConversationResults["ensureGlobalLeader"]
+        >("conversations", "ensureGlobalLeader", { agentId: agent.id });
+        const leader = sessions.ensure(
+          second,
+          globalLeader.conversationId,
+          cwd,
+        );
+        await expect(
+          sessions.run(leader, second, "blocked", "blocked"),
+        ).rejects.toThrow(/Leader read-only sandbox/u);
+      },
+      40_000,
+    );
+
+    bloodTest(
       "formal startHost drives Chat (lazy prepare, approval, denial, cancel) + Task + Host restart reconnect through Blood yuki-server with legacy TS Fold/Live/open hard-disabled",
       async () => {
         expect(existsSync(bloodServerBin)).toBe(true);
@@ -141,7 +323,7 @@ describe.skipIf(process.platform === "win32")(
           backend: "blood" as const,
           bloodServerBin,
           acpCommand: process.execPath,
-          acpArgs: [mockAcpAgentPath],
+          acpArgs: [mockAcpAgentPath, "--unique-session"],
           root: join(dir, "brokers"),
           fingerprint: "fp-formal-cp1",
           idleMs: 60_000,

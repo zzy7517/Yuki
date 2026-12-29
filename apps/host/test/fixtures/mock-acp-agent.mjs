@@ -19,7 +19,12 @@ const earlyNotification = hasFlag("--early-notification");
 const refuseOption = flagValue("--refuse-option");
 const emitSecretStderr = hasFlag("--emit-secret-stderr");
 
-let sessionId = flagValue("--session-id") ?? "mock-acp-sess-1";
+if (hasFlag("--unique-session") && hasFlag("--session-id")) {
+  throw new Error("Unexpected --session-id argument");
+}
+let sessionId = hasFlag("--unique-session")
+  ? crypto.randomUUID()
+  : (flagValue("--session-id") ?? "mock-acp-sess-1");
 let sessionCwd = process.cwd();
 let refusedOnce = false;
 let nextReqId = 100;

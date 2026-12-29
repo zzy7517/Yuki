@@ -1063,6 +1063,7 @@ priv fn broker_capabilities_json(mut w: std.json.Writer) {
     w.str("session.records")
     if std.os.target() is .Linux { w.str("machine.resources") }
     w.str("session.engineV1")
+    w.str("session.driverConfigV1")
     w.str("session.commitBatchV1")
     w.str("session.commitAck")
     w.end_array()
@@ -1233,6 +1234,7 @@ priv fn broker_status_result_json(state: BrokerState, active_client: BrokerClien
         w.field_str("hostId", s.host_id)
         w.field_str("runtimeId", s.runtime_id)
         w.field_str("driverKind", s.driver_kind.as_str())
+        w.field_bool("restricted", s.restricted)
         if s.acp_child is .Some(cpid) {
             w.field_u64("childPid", cpid.pid.to_u64())
         }
@@ -1466,21 +1468,8 @@ priv fn broker_handle_session_start(
     } catch {
         std.json.Bad { .. } => "off",
     }
-    let profile_id: Option<str> = try {
-        match params.opt_str("profileId")? {
-            .Some(p) => if p.is_empty() { .None } else { .Some(p) },
-            .None => match params.opt_field("profile")? {
-                .Some(pf) => match pf.opt_str("id")? {
-                    .Some(pid) => if pid.is_empty() { .None } else { .Some(pid) },
-                    .None => .None,
-                },
-                .None => .None,
-            },
-        }
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
-
+    let profile_id: Option<str> = .None
+    let shared_host_assets = false
     let cwd: Option<str> = .None
     let restricted = false
     let requested_session_id: Option<str> = .None
@@ -1501,6 +1490,18 @@ priv fn broker_handle_session_start(
     let driver_timeout_ms: u64 = 15_000
 
     try {
+        profile_id = params.opt_str("profileId")?
+        if params.opt_field("profile")? is .Some(pf) {
+            let id = pf.str_or("id", "")?
+            if id.is_empty() || (profile_id.is_some() && profile_id != .Some(id.clone())) {
+                broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                    code: BROKER_ERR_BAD_REQUEST, message: "invalid profile reference", data_json: .None,
+                })
+                return
+            }
+            profile_id = .Some(id)
+            shared_host_assets = pf.bool_or("sharedHostAssets", false)?
+        }
         if params.opt_field("options")? is .Some(opts) {
             if opts.kind()? is .Object {
                 cwd = opts.opt_str("cwd")?
@@ -1610,6 +1611,14 @@ priv fn broker_handle_session_start(
     // Real Blood Native ACP Session (zero Node.js spawned by broker!)
     // =========================================================================
     if is_acp {
+        if restricted || profile_id.is_some() {
+            broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                code: BROKER_ERR_BAD_REQUEST,
+                message: "Native ACP cannot enforce Leader restrictions or isolated profiles",
+                data_json: .None,
+            })
+            return
+        }
         let cmd_str = match acp_command {
             .Some(c) if !c.is_empty() => c,
             _ => {
@@ -1685,6 +1694,8 @@ priv fn broker_handle_session_start(
             )
             return
         }
+        // session.control accepts text only, regardless of the CLI handshake.
+        acp_cli.machine.capabilities.images = .Unsupported
         let acp_caps_json = acp_cli.machine.capabilities.to_json()
         let eng_caps = SessionCapabilities {
             steer: acp_cli.machine.capabilities.steer,
@@ -1692,11 +1703,7 @@ priv fn broker_handle_session_start(
             withdraw: acp_cli.machine.capabilities.withdraw,
             stop_task: acp_cli.machine.capabilities.stop_task,
             resume: acp_cli.machine.capabilities.resume,
-            images: match acp_cli.machine.capabilities.images {
-                .Supported => .Some(true),
-                .Unsupported => .Some(false),
-                .Unknown => .None,
-            },
+            images: .Some(false),
             subagent_no_terminal: acp_cli.machine.capabilities.subagent_terminal_semantics == .NoTerminalEvent,
         }
         let inst_id = state.next_instance_id
@@ -1848,13 +1855,31 @@ priv fn broker_handle_session_start(
         ow.begin_object()
         ow.field_str("hostId", host_id)
         ow.field_str("runtimeId", runtime_id)
+        ow.field_bool("restricted", restricted)
+        if profile_id is .Some(pid) {
+            ow.key("profile")
+            ow.begin_object()
+            ow.field_str("id", pid)
+            ow.field_bool("sharedHostAssets", shared_host_assets)
+            ow.end_object()
+        }
         ow.key("options")
         ow.begin_object()
         ow.field_str("cwd", cwd_str)
         if model_opt is .Some(m) {
             ow.field_str("model", m)
         }
-        ow.field_str("approvals", "host")
+        if effort_opt is .Some(e) {
+            ow.field_str("effort", e)
+        }
+        if resume_native_id is .Some(sid) {
+            ow.field_str("resume", sid)
+        }
+        // Codex Leader must confirm read-only, no network and approvalPolicy=never.
+        // Interactive host approval would request on-request and allow escalation.
+        if !restricted || runtime_id != "codex" {
+            ow.field_str("approvals", "host")
+        }
         ow.end_object()
         ow.end_object()
         let open_params = ow.finish()
@@ -1949,7 +1974,7 @@ priv fn broker_handle_session_start(
                 withdraw: false,
                 stop_task: false,
                 resume: false,
-                images: .Some(true),
+                images: .Some(false),
                 subagent_no_terminal: false,
             },
             model: model_opt.clone() ?? "default",
@@ -2267,6 +2292,23 @@ priv fn broker_handle_session_attach(
         })
         return
     }
+    let launch_matches = try {
+        match params.opt_field("expectedLaunch")? {
+            .Some(expected) => expected.opt_str("profileId")? == session.profile_id
+                && expected.opt_bool("restricted")? == .Some(session.restricted),
+            .None => true,
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !launch_matches {
+        state.sessions.insert(session_id.clone(), move session)
+        broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+            code: BROKER_ERR_BAD_REQUEST, message: "Blood session launch identity mismatch", data_json: .None,
+        })
+        return
+    }
+
     if after_seq > session.ring.last_seq {
         let last = session.ring.last_seq
         state.sessions.insert(session_id.clone(), move session)
@@ -2352,6 +2394,7 @@ priv fn broker_handle_session_attach(
     }
     w.end_array()
     w.field_str("rustSignature", session.rust_signature)
+    w.field_bool("restricted", session.restricted)
     if session.profile_id is .Some(pid) {
         w.field_str("profileId", pid)
     }
@@ -2653,13 +2696,19 @@ priv fn broker_handle_session_control(
                 .Some(ac) => acp_json_opt_str(ac, "input") ?? "",
                 .None => "",
             }
-            if input.is_empty() {
+            let has_images = false
+            if args_opt is .Some(ac) && acp_json_opt_field(ac, "options") is .Some(opts)
+                && acp_json_opt_field(opts, "images") is .Some(images) {
+                let cur = images
+                has_images = try { cur.next_elem()?.is_some() } catch { std.json.Bad { .. } => true }
+            }
+            if input.is_empty() || has_images {
                 state.sessions.insert(session_id.clone(), move session)
                 broker_send_error(
                     mut state,
                     mut client,
                     req_id,
-                    BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: "Expected non-empty text input", data_json: .None },
+                    BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: "Expected non-empty text input without images", data_json: .None },
                 )
                 return
             }

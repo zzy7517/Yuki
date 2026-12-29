@@ -6,6 +6,7 @@ import type {
   Session,
   SessionOptions,
 } from "@botiverse/oar";
+import { parseRemoteProfileRef } from "./rpc";
 import { machineLibrary } from "@yuki/machine-library";
 import { ErrorCode, type SessionOpening } from "@yuki/remote-protocol";
 import { resolve } from "node:path";
@@ -13,7 +14,6 @@ import { createInterface } from "node:readline";
 import { paths } from "../self";
 import { badRequest, Refused, shapeOf } from "./errors";
 import { makeServices, type ServiceOptions, type Services } from "./services";
-import { runtimeCapabilities } from "./session-capabilities";
 import { prepareSession } from "./session-options";
 
 type LoginCapture = ServiceOptions["login"];
@@ -192,6 +192,7 @@ function parseSessionOptions(params: Record<string, unknown>): SessionOptions {
   return {
     cwd,
     ...(typeof src.model === "string" ? { model: src.model } : {}),
+    ...(typeof src.resume === "string" ? { resume: src.resume } : {}),
     ...(typeof src.effort === "string" ? { effort: src.effort } : {}),
     ...(typeof src.appendSystemPrompt === "string"
       ? { appendSystemPrompt: src.appendSystemPrompt }
@@ -199,20 +200,6 @@ function parseSessionOptions(params: Record<string, unknown>): SessionOptions {
     ...(dirs === undefined ? {} : { additionalDirectories: dirs }),
     ...(env === undefined ? {} : { env }),
     ...(src.approvals === "host" ? { approvals: "host" } : {}),
-  };
-}
-
-function parseProfileParam(
-  raw: unknown,
-): SessionOpening["profile"] | undefined {
-  if (!isRecord(raw) || typeof raw.id !== "string") {
-    return undefined;
-  }
-  return {
-    id: raw.id,
-    ...(typeof raw.sharedHostAssets === "boolean"
-      ? { sharedHostAssets: raw.sharedHostAssets }
-      : {}),
   };
 }
 
@@ -615,7 +602,13 @@ export async function createOarAdapter(
         installation = probed;
       }
 
-      const profile = parseProfileParam(params.profile);
+      const profile = parseRemoteProfileRef(params.profile);
+      if (
+        params.restricted !== undefined &&
+        typeof params.restricted !== "boolean"
+      ) {
+        throw badRequest("Invalid Leader restriction");
+      }
       const mcp = parseMcpParam(params.mcp);
       const rustAcceleration = parseRustParam(params.rustAcceleration);
       const opening: SessionOpening = {
@@ -623,6 +616,7 @@ export async function createOarAdapter(
         runtimeId,
         installation,
         options: parseSessionOptions(params),
+        blood: { restricted: params.restricted === true },
         ...(params.placement === "auto" ||
         params.placement === "shared" ||
         params.placement === "isolated"
@@ -639,7 +633,6 @@ export async function createOarAdapter(
         machine: machineView,
         params: opening,
       };
-      const capInfo = runtimeCapabilities(prepInput);
       const plan = await prepareSession(prepInput);
       let openedSession: Session | undefined = undefined;
       try {
@@ -664,8 +657,8 @@ export async function createOarAdapter(
           capabilities: normalizedCapabilities(
             runtimeId,
             openedSession,
-            capInfo.refused,
-            capInfo.supportsStdio,
+            plan.capabilities.refused,
+            plan.capabilities.supportsStdio,
           ),
         };
       } catch (error) {

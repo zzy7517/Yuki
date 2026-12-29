@@ -173,6 +173,67 @@ describe.skipIf(process.platform === "win32")(
       process.env.YUKI_REQUIRE_BLOOD_BIN === "1" ||
       process.env.YUKI_TEST_SERVER_BIN !== undefined;
     const test = it.skipIf(!requireBloodBin && !existsSync(bloodServerBin));
+    test("ACP rejects unsupported launch policy and image input even if the CLI advertises images", async () => {
+      const dir = makeTempDir("yuki-f6-acp-");
+      const daemon = makeBloodDaemon(dir, "acp-policy", {
+        acpCommand: process.execPath,
+        acpArgs: [
+          join(import.meta.dirname, "fixtures/mock-acp-agent.mjs"),
+          "--images",
+          "true",
+        ],
+      });
+      const program = await daemon.ensureConnected();
+      const blood = daemon.bloodLaunchFor(
+        { id: "chat", runtime: "acp", model: null },
+        { machineId: null, model: null },
+      );
+      const opening = {
+        hostId: "chat",
+        runtimeId: "acp",
+        installation: null,
+        options: { cwd: dir },
+        blood: { ...blood },
+      };
+      await expect(
+        program.request("session.start", {
+          ...opening,
+          blood: { ...blood, restricted: true },
+        }),
+      ).rejects.toThrow(/Leader/u);
+      await expect(
+        program.request("session.start", {
+          ...opening,
+          profile: { id: crypto.randomUUID() },
+        }),
+      ).rejects.toThrow(/profile/u);
+      const started = await program.request("session.start", opening);
+      expect(started.capabilities.images).toBe(false);
+      expect(started.sessionId).toBe("mock-acp-sess-1");
+      const other = await openDirectProgram(daemon.socketPath);
+      programs.push(other);
+      await expect(
+        other.request("session.attach", {
+          sessionId: started.sessionId,
+          afterSeq: -1,
+          hostId: "chat",
+          runtimeId: "acp",
+          expectedLaunch: { restricted: true },
+        }),
+      ).rejects.toThrow(/identity mismatch/u);
+      // The original owner can still exercise input validation after the refused takeover.
+      await expect(
+        program.control({
+          sessionId: started.sessionId,
+          op: "prompt",
+          args: {
+            input: "caption",
+            options: { images: [{ path: join(dir, "unread.png") }] },
+          },
+        }),
+      ).rejects.toThrow(/images/u);
+    });
+
     test("leaves a replacement at the socket path intact on shutdown", async () => {
       expect(existsSync(bloodServerBin)).toBe(true);
       const dir = makeTempDir("yuki-n1-replace-");

@@ -201,6 +201,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 148  | 2026-12-29 | [原生蜂群工作者回复无法恢复，计划删除漏查晚到回执](148-swarm-reply-schedule-receipt.md)                                                | 原生服务审查      |
 | 149  | 2026-12-29 | [中继接管与插件升级后旧凭据仍然有效](149-relay-plugin-generation.md)                                                                   | N5/N6 复审        |
 | 150  | 2026-12-29 | [记忆日志换行后漏脱敏，长文本仅保存了前缀](150-memory-event-text.md)                                                                   | N5 复审           |
+| 151  | 2026-12-29 | [Blood 会话换号后沿用旧进程，受限请求和图片在驱动边界丢失](151-blood-driver-launch-identity.md)                                        | Wave 2/3 复查 F6  |
 | 153  | 2026-12-29 | [追加伴生文件改写已发布版本，正文更新又丢失清单](153-artifact-snapshots.md)                                                            | T13 迁移审查      |
 | 154  | 2026-12-29 | [远端计划预留期间仍能被迟到的更新覆盖](154-schedule-write-during-reservation.md)                                                       | 原生服务联调      |
 | 155  | 2026-12-29 | [Blood Broker 声明支持资源查询却只返回空会话](155-broker-resources.md)                                                                 | T07 原生服务接入  |

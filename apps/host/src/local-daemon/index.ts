@@ -340,11 +340,11 @@ export class LocalDaemon {
     },
   ): {
     readonly driverProtocol: "acp" | "oar";
-    readonly acpCommand?: string | undefined;
-    readonly acpArgs?: readonly string[] | undefined;
-    readonly oarCommand?: string | undefined;
-    readonly oarArgs?: readonly string[] | undefined;
-    readonly model?: string | undefined;
+    readonly acpCommand?: string;
+    readonly acpArgs?: readonly string[];
+    readonly oarCommand?: string;
+    readonly oarArgs?: readonly string[];
+    readonly model?: string;
   } | null {
     if (this.backendKind !== "blood") {
       return null;
@@ -362,12 +362,9 @@ export class LocalDaemon {
         return null;
       }
       const envArgsRaw = process.env.YUKI_ACP_ARGS?.trim() ?? "";
-      const baseArgs =
+      const acpArgs =
         this.#options.acpArgs ??
         (envArgsRaw === "" ? [] : envArgsRaw.split(/\s+/u));
-      const acpArgs = baseArgs.some((arg) => arg === "--session-id")
-        ? baseArgs
-        : [...baseArgs, "--session-id", `acp-${record.id}`];
       return {
         driverProtocol: "acp",
         acpCommand,
@@ -383,14 +380,12 @@ export class LocalDaemon {
       "daemon",
       "oar-adapter.ts",
     );
-    const oarRoot = join(this.#dataDir, "oar-adapter");
-    mkdirSync(oarRoot, { recursive: true });
     const oarArgs = [
       "--import",
       tsxLoader,
       oarAdapterPath,
       "--root",
-      oarRoot,
+      this.#dataDir, // Same agent-profiles directory as RuntimeProfiles.prepareLocal.
       ...(this.#options.withRuntimes === undefined
         ? []
         : ["--with-runtimes", this.#options.withRuntimes]),

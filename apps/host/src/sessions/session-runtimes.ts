@@ -81,6 +81,13 @@ export class SessionRuntimes {
       }
     }
     const machine = this.machineNamed(machineId);
+    if (
+      machine === null &&
+      this.#state.options.localDaemon?.backendKind === "blood"
+    ) {
+      // The Blood session.control input is text-only, even for image-capable CLIs.
+      return false;
+    }
     const key = `${machine ?? "here"}:${runtimeId}`;
     const cached = this.#imageCap.get(key);
     if (cached !== undefined) {

@@ -22,7 +22,7 @@ import type {
   UserQuestionAnswer,
 } from "@botiverse/oar";
 import type { ChargedBaseline } from "../usage/counters";
-import { ErrorCode } from "@yuki/remote-protocol";
+import { ErrorCode, type RemoteProfileRef } from "@yuki/remote-protocol";
 import { RemoteRefusal, type RemoteProgram } from "../ssh/remote";
 import type { RunEnd } from "./fold";
 import type { RunOutcome } from "./live";
@@ -36,6 +36,7 @@ import type {
 } from "./store";
 
 export const BLOOD_ENGINE_CAPABILITY = "session.engineV1";
+const BLOOD_DRIVER_CONFIG = "session.driverConfigV1";
 export const BLOOD_COMMIT_BATCH_CAPABILITY = "session.commitBatchV1";
 
 export interface BloodApprovalRequest {
@@ -59,6 +60,7 @@ export interface BloodSessionStartOptions {
   readonly effort?: string | undefined;
   readonly resumeNativeId?: string | undefined;
   readonly restricted?: boolean | undefined;
+  readonly profile?: RemoteProfileRef | undefined;
   readonly timeoutMs?: number | undefined;
 }
 
@@ -623,7 +625,14 @@ export class BloodSessionClient {
   #connGen = 0;
   readonly #offs: (() => void)[] = [];
   readonly #running = new Map<string, string>();
-  readonly #managed = new Set<string>();
+  readonly #managed = new Map<
+    string,
+    {
+      nativeId: string;
+      profileId: string | null;
+      restricted: boolean;
+    }
+  >();
   readonly #starting = new Map<string, { stopped: boolean }>();
   readonly #failedSessions = new Map<
     string,
@@ -885,19 +894,31 @@ export class BloodSessionClient {
     };
   }
 
-  /** Prefer a live broker session. Only an explicit absence permits a new driver. */
+  #canReuse(record: SessionRecord, launch: BloodSessionStartOptions): boolean {
+    const live = this.#managed.get(record.id);
+    return (
+      live !== undefined &&
+      live.nativeId === record.nativeId &&
+      live.profileId === (launch.profile?.id ?? null) &&
+      live.restricted === (launch.restricted === true)
+    );
+  }
+
+  /** A native context belongs to the account and role which opened it. */
   async ensureSession(
     record: SessionRecord,
     launch: BloodSessionStartOptions,
   ): Promise<void> {
-    if (this.#managed.has(record.id)) {
-      return;
-    }
     const program = this.#requireProgram();
-    if (record.nativeId !== null && record.nativeId !== "") {
+    let resumeNativeId: string | undefined = undefined;
+    // A restarted Host may have no local handle while the old driver is still alive.
+    if (
+      !this.isManaged(record.id) &&
+      record.nativeId !== null &&
+      record.nativeId !== ""
+    ) {
       try {
         await this.reattach(record);
-        return;
       } catch (error) {
         if (
           !(
@@ -909,12 +930,29 @@ export class BloodSessionClient {
         ) {
           throw error;
         }
+        const saved = this.#records.readPersistedContext(record.id).sources
+          ?.launch;
+        if (
+          saved?.profileId === (launch.profile?.id ?? null) &&
+          (saved.restriction === "leader") === (launch.restricted === true)
+        ) {
+          resumeNativeId = record.nativeId;
+        }
       }
     }
-    await this.startSession(record, {
-      ...launch,
-      resumeNativeId: record.nativeId ?? undefined,
-    });
+    if (this.#canReuse(record, launch)) {
+      return;
+    }
+    if (this.isManaged(record.id)) {
+      if (this.isRunning(record.id) || this.#failedSessions.has(record.id)) {
+        throw new Error("Cannot change account or role during a pending turn");
+      }
+      await this.dispose(record);
+      if (this.isManaged(record.id)) {
+        throw new Error("Previous account or role is still active");
+      }
+    }
+    await this.startSession(record, { ...launch, resumeNativeId });
   }
 
   /** Start a Blood-backed ACP or on-demand OAR session and persist its launch metadata. */
@@ -923,7 +961,14 @@ export class BloodSessionClient {
     options: BloodSessionStartOptions,
   ): Promise<BloodSessionStartResult> {
     const program = this.#requireProgram();
+    if (
+      (options.profile !== undefined || options.restricted === true) &&
+      !program.hello.capabilities.includes(BLOOD_DRIVER_CONFIG)
+    ) {
+      throw new Error("Blood broker cannot enforce account or Leader options");
+    }
     const rawStarted: unknown = await program.request("session.start", {
+      ...(options.profile === undefined ? {} : { profile: options.profile }),
       hostId: record.id,
       runtimeId: record.runtime,
       installation: null,
@@ -949,7 +994,7 @@ export class BloodSessionClient {
           ? {}
           : { resumeNativeId: options.resumeNativeId }),
         ...(options.restricted === true ? { restricted: true } : {}),
-        ...(record.remoteSeq === null
+        ...(record.remoteSeq === null || options.resumeNativeId === undefined
           ? {}
           : { persistedRemoteSeq: record.remoteSeq }),
         ...(options.timeoutMs === undefined
@@ -968,13 +1013,18 @@ export class BloodSessionClient {
     if (nativeId === null || nativeId === "") {
       throw new Error("Blood broker session.start missing sessionId");
     }
-    this.#nativeToHost.set(nativeId, record.id);
-    this.#managed.add(record.id);
     this.#records.saveLaunch(record, nativeId, lastSeq, {
+      profileId: options.profile?.id ?? null,
       runtime: record.runtime,
       additionalDirectories: [],
       disallowedTools: [],
       ...(options.restricted === true ? { restriction: "leader" } : {}),
+    });
+    this.#nativeToHost.set(nativeId, record.id);
+    this.#managed.set(record.id, {
+      nativeId,
+      profileId: options.profile?.id ?? null,
+      restricted: options.restricted === true,
     });
     return {
       nativeId,
@@ -1026,7 +1076,7 @@ export class BloodSessionClient {
     if (hooks?.go?.() === false) {
       return { end: { status: "aborted" }, rows: [], record: active };
     }
-    if (!this.#managed.has(active.id)) {
+    if (!this.#canReuse(active, launch)) {
       const start = { stopped: false };
       this.#starting.set(active.id, start);
       try {
@@ -1052,6 +1102,9 @@ export class BloodSessionClient {
       }
     } else {
       promptText = textOrPrepare;
+    }
+    if (!this.#canReuse(active, launch)) {
+      throw new Error("Blood session changed while preparing input");
     }
     const beforeSeq = active.lastSeq;
     hooks?.onStart?.({
@@ -1335,6 +1388,14 @@ export class BloodSessionClient {
     if (nativeId === null || nativeId === "") {
       throw new Error(`Session ${record.id} has no persisted nativeId`);
     }
+    const saved = this.#records.readPersistedContext(persisted.id).sources
+      ?.launch;
+    if (
+      saved?.profileId === undefined ||
+      !program.hello.capabilities.includes(BLOOD_DRIVER_CONFIG)
+    ) {
+      throw new Error("Cannot verify Blood session launch identity");
+    }
     const waiter =
       options?.waitForFinal === true
         ? this.#registerTurnWaiter(persisted.id, null)
@@ -1349,6 +1410,10 @@ export class BloodSessionClient {
         hostId: persisted.id,
         runtimeId: persisted.runtime,
         afterSeq: persisted.remoteSeq ?? -1,
+        expectedLaunch: {
+          restricted: saved.restriction === "leader",
+          ...(saved.profileId === null ? {} : { profileId: saved.profileId }),
+        },
       });
       if (
         this.#program !== program ||
@@ -1374,7 +1439,11 @@ export class BloodSessionClient {
     }
     const finalResult = idle ? null : (waiter?.promise ?? null);
     this.#nativeToHost.set(nativeId, persisted.id);
-    this.#managed.add(persisted.id);
+    this.#managed.set(persisted.id, {
+      nativeId,
+      profileId: saved.profileId,
+      restricted: saved.restriction === "leader",
+    });
     const turnId = readStr(attached, "turnId");
     if (turnId !== null && attached.running === true) {
       this.#running.set(persisted.id, turnId);

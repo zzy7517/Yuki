@@ -15,6 +15,8 @@ const MAX_DETAIL_ITEMS = 32;
 const MAX_ITEM_NAME_CHARS = 200;
 
 export interface StoredLaunchContextSources {
+  /** Blood launch identity. Null means the default account, absent means unverified. */
+  readonly profileId?: string | null;
   readonly observedAt: number;
   readonly runtime: string;
   readonly supportsBreakdown?: boolean | undefined;
@@ -222,6 +224,9 @@ function parseLaunch(raw: unknown): StoredLaunchContextSources | undefined {
   return {
     observedAt: raw.observedAt,
     runtime: raw.runtime,
+    ...(raw.profileId === null || typeof raw.profileId === "string"
+      ? { profileId: raw.profileId }
+      : {}),
     ...(typeof raw.supportsBreakdown === "boolean"
       ? { supportsBreakdown: raw.supportsBreakdown }
       : {}),

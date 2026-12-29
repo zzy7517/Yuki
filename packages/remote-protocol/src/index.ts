@@ -392,6 +392,11 @@ export interface Methods extends BrowserMethods {
       readonly afterSeq: number;
       readonly hostId?: string;
       readonly runtimeId?: string;
+      /** Blood checks the persisted launch before transferring ownership or replaying records. */
+      readonly expectedLaunch?: {
+        readonly profileId?: string;
+        readonly restricted: boolean;
+      };
       /** When true, the daemon waits for `mcp.claim` before flushing held bridge traffic. */
       readonly claimBridges?: boolean;
     },
@@ -1052,6 +1057,8 @@ export interface SessionAlreadyExistsData {
 
 /** What `session.attach` answers: the same of a session the host takes up again, and how far its records were replayed. */
 export interface Attached {
+  /** Blood broker reports the role actually applied at launch. */
+  readonly restricted?: boolean;
   /** Preserve the launch settings used to decide whether the process can be reused. */
   readonly additionalDirectories?: readonly string[];
   readonly rustSignature?: string;

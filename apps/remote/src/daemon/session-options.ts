@@ -6,7 +6,7 @@ import {
 
 import { isRecord } from "@yuki/json";
 import { bridgeLocalMcpServers } from "@yuki/mcp-bridge";
-import { isLeaderLaunch } from "@yuki/runtimes";
+import { isLeaderLaunch, leaderOptions } from "@yuki/runtimes";
 import { isBundledBuild, selfPath } from "../self";
 import { badRequest } from "./errors";
 import { hostMcpServers } from "./mcp-bridges";
@@ -36,11 +36,11 @@ async function prepareMcp(
 ): Promise<LocalMcp> {
   const {
     runtimeId,
-    options: given = { cwd: process.cwd() },
+    options: requested = { cwd: process.cwd() },
     mcp = [],
   } = params;
   if (
-    !isRecord(given) ||
+    !isRecord(requested) ||
     !Array.isArray(mcp) ||
     !mcp.every(
       (bridge) =>
@@ -50,6 +50,18 @@ async function prepareMcp(
     )
   ) {
     throw badRequest("Invalid session options or MCP bridges");
+  }
+  let given = requested;
+  if (params.blood?.restricted === true) {
+    // Check installed capabilities before selecting MCP servers or preparing the profile.
+    const policy = leaderOptions(runtimeId, refused, false);
+    given = {
+      ...requested,
+      ...policy,
+      ...(policy.env === undefined
+        ? {}
+        : { env: { ...requested.env, ...policy.env } }),
+    };
   }
   const bridged = hostMcpServers(
     mcp,
@@ -153,6 +165,7 @@ async function launch(
 }
 
 export interface SessionPlan {
+  capabilities: Capabilities;
   profile: PreparedEnvironment["profile"];
   closeLocalMcp: (() => Promise<void>) | undefined;
   open: () => Promise<Opened>;
@@ -166,6 +179,7 @@ export async function prepareSession(
   try {
     const env = await prepareEnvironment(input, capabilities.refused, options);
     return {
+      capabilities,
       profile: env.profile,
       closeLocalMcp,
       open: launch.bind(null, input, capabilities, env, options),

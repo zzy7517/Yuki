@@ -116,6 +116,40 @@ export class SessionTurns {
     return live;
   }
 
+  #bloodLaunch(
+    record: SessionRecord,
+    agent: AgentSnapshot,
+    turn?: TurnOpen,
+  ): ReturnType<NonNullable<SessionState["options"]["bloodLaunch"]>> {
+    const { options } = this.#state;
+    const launch = options.bloodLaunch?.(record, agent);
+    if (launch === null || launch === undefined) {
+      return null;
+    }
+    const restricted =
+      launch.restricted === true ||
+      this.#state.isLeader(record) ||
+      turn?.restrictFork === true;
+    if (agent.profileId === undefined || agent.profileId === null) {
+      return { ...launch, restricted };
+    }
+    const profile = options.runtimeProfiles?.requireFor(
+      agent.profileId,
+      agent.machineId ?? options.primary.id,
+      record.runtime,
+    );
+    if (profile === undefined) {
+      throw new Unavailable(
+        "Isolated account profiles are unavailable on this host.",
+      );
+    }
+    return {
+      ...launch,
+      restricted,
+      profile: { id: profile.id, sharedHostAssets: profile.sharedHostAssets },
+    };
+  }
+
   /**
    * When `record` + `agent` route to a `session.engineV1` Blood Broker, ensures the broker is
    * connected and the session is opened on Blood without instantiating legacy TS `Live`/`Fold`.
@@ -125,8 +159,7 @@ export class SessionTurns {
     record: SessionRecord,
     agent: AgentSnapshot,
   ): Promise<SessionRecord | null> {
-    const bloodLaunch =
-      this.#state.options.bloodLaunch?.(record, agent) ?? null;
+    const bloodLaunch = this.#bloodLaunch(record, agent);
     if (bloodLaunch === null) {
       return null;
     }
@@ -137,7 +170,7 @@ export class SessionTurns {
       await this.#state.options.localDaemon.ensureConnected();
     }
     if (!this.#state.blood.ready) {
-      return null;
+      throw new Unavailable("Blood session engine unavailable");
     }
     const active = this.#state.records.get(record.id) ?? record;
     await this.#state.blood.ensureSession(active, bloodLaunch);
@@ -185,8 +218,7 @@ export class SessionTurns {
 
     // Blood `session.engineV1` production cutover: route directly through Blood `SessionEngine`
     // for BOTH plain string and lazy/function-generated inputs without instantiating legacy TS `Live` or `Fold`.
-    const bloodLaunch =
-      this.#state.options.bloodLaunch?.(record, agent) ?? null;
+    const bloodLaunch = this.#bloodLaunch(record, agent, hooks);
     if (bloodLaunch !== null) {
       if (
         !this.#state.blood.ready &&
@@ -198,12 +230,20 @@ export class SessionTurns {
         if (hooks.go !== undefined && !hooks.go()) {
           return { end: { status: "aborted" }, rows: [], record };
         }
+        if ((hooks.images?.length ?? 0) > 0) {
+          throw new Unavailable("Blood sessions do not support image input");
+        }
         let preparedContextSources: StoredTurnContextSources | undefined =
           hooks.contextSources;
         const textOrPrepare =
           typeof text === "function"
             ? async (): Promise<{ readonly prompt: string }> => {
-                const built = await text({ takesImages: true });
+                const built = await text({ takesImages: false });
+                if (built.images.length > 0) {
+                  throw new Unavailable(
+                    "Blood sessions do not support image input",
+                  );
+                }
                 preparedContextSources =
                   built.contextSources ?? hooks.contextSources;
                 return { prompt: built.prompt };
@@ -214,6 +254,12 @@ export class SessionTurns {
           taskRunId: hooks.taskRunId ?? null,
           onAsk: hooks.onAsk,
           onStart: (start) => {
+            if (
+              this.#bloodLaunch(record, agent, hooks)?.restricted !==
+              bloodLaunch.restricted
+            ) {
+              throw new Unavailable("Leader changed while opening. Retry.");
+            }
             if (preparedContextSources !== undefined) {
               this.#state.records.saveTurnContextSources(
                 start.sessionId,
@@ -224,6 +270,7 @@ export class SessionTurns {
           },
         });
       }
+      throw new Unavailable("Blood session engine unavailable");
     }
 
     let first = await this.open(record, agent, name, hooks);

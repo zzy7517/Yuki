@@ -295,7 +295,7 @@ export class TaskConversation {
                 message,
                 {
                   sessionId: openedExecution.session.id,
-                  images: openedExecution.live?.takesImages ?? true,
+                  images: openedExecution.live?.takesImages ?? false,
                 },
               ),
             );
@@ -322,7 +322,7 @@ export class TaskConversation {
             : openedExecution.live.session.answerQuestion !== undefined,
           {
             sessionId: openedExecution.session.id,
-            images: openedExecution.live?.takesImages ?? true,
+            images: openedExecution.live?.takesImages ?? false,
             swarmCoordinatorSkill: needsSwarmSkill,
           },
         );
