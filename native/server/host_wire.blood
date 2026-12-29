@@ -25,6 +25,7 @@ pub const HOST_WS_CLOSE_NORMAL: u16 = 1000
 pub const HOST_WS_CLOSE_GOING_AWAY: u16 = 1001
 pub const HOST_WS_CLOSE_PROTOCOL_ERROR: u16 = 1002
 pub const HOST_WS_CLOSE_UNSUPPORTED: u16 = 1003
+pub const HOST_WS_CLOSE_INVALID_PAYLOAD: u16 = 1007
 pub const HOST_WS_CLOSE_TOO_BIG: u16 = 1009
 
 priv const HOST_B64_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -512,6 +513,96 @@ pub enum HostWsEvent {
     Error { close_code: u16, reason: str }
 }
 
+/// Strict RFC 3629 UTF-8 validator (rejects overlong encodings, UTF-16 surrogates, > U+10FFFF, and truncated sequences).
+pub fn host_is_valid_utf8(data: [u8]) -> bool {
+    let n = data.len
+    let i: u64 = 0
+    while i < n {
+        let b0 = data[i]
+        if b0 <= 0x7Fu8 {
+            i += 1
+            continue
+        }
+        if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1 >= n { return false }
+            let b1 = data[i + 1]
+            if (b1 & 0xC0u8) != 0x80u8 { return false }
+            i += 2
+            continue
+        }
+        if b0 == 0xE0u8 {
+            if i + 2 >= n { return false }
+            let b1 = data[i + 1]
+            let b2 = data[i + 2]
+            if b1 < 0xA0u8 || b1 > 0xBFu8 || (b2 & 0xC0u8) != 0x80u8 { return false }
+            i += 3
+            continue
+        }
+        if (b0 >= 0xE1u8 && b0 <= 0xECu8) || (b0 >= 0xEEu8 && b0 <= 0xEFu8) {
+            if i + 2 >= n { return false }
+            let b1 = data[i + 1]
+            let b2 = data[i + 2]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return false }
+            i += 3
+            continue
+        }
+        if b0 == 0xEDu8 {
+            if i + 2 >= n { return false }
+            let b1 = data[i + 1]
+            let b2 = data[i + 2]
+            if b1 < 0x80u8 || b1 > 0x9Fu8 || (b2 & 0xC0u8) != 0x80u8 { return false }
+            i += 3
+            continue
+        }
+        if b0 == 0xF0u8 {
+            if i + 3 >= n { return false }
+            let b1 = data[i + 1]
+            let b2 = data[i + 2]
+            let b3 = data[i + 3]
+            if b1 < 0x90u8 || b1 > 0xBFu8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            i += 4
+            continue
+        }
+        if b0 >= 0xF1u8 && b0 <= 0xF3u8 {
+            if i + 3 >= n { return false }
+            let b1 = data[i + 1]
+            let b2 = data[i + 2]
+            let b3 = data[i + 3]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            i += 4
+            continue
+        }
+        if b0 == 0xF4u8 {
+            if i + 3 >= n { return false }
+            let b1 = data[i + 1]
+            let b2 = data[i + 2]
+            let b3 = data[i + 3]
+            if b1 < 0x80u8 || b1 > 0x8Fu8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            i += 4
+            continue
+        }
+        return false
+    }
+    true
+}
+
+/// Validates RFC 6455 §7.4.1 / §7.4.2 wire close status codes.
+priv fn host_ws_is_valid_close_code(code: u16) -> bool {
+    if code >= 1000u16 && code <= 1003u16 {
+        return true
+    }
+    if code >= 1007u16 && code <= 1014u16 {
+        return true
+    }
+    code >= 3000u16 && code <= 4999u16
+}
+
 pub fn HostWsFragmenter.feed(
     mut frag: HostWsFragmenter,
     fin: bool,
@@ -526,10 +617,27 @@ pub fn HostWsFragmenter.feed(
         return .Pong
     }
     if opcode == HOST_WS_OP_CLOSE {
-        let code: u16 = if payload.len() >= 2 {
-            ((payload.byte(0).to_u16() << 8) | payload.byte(1).to_u16())
-        } else {
-            HOST_WS_CLOSE_NORMAL
+        if payload.len() == 0 {
+            return .Close { code: HOST_WS_CLOSE_NORMAL }
+        }
+        if payload.len() == 1 {
+            return .Error {
+                close_code: HOST_WS_CLOSE_PROTOCOL_ERROR,
+                reason: "invalid 1-byte close payload",
+            }
+        }
+        let code: u16 = (payload.byte(0).to_u16() << 8) | payload.byte(1).to_u16()
+        if !host_ws_is_valid_close_code(code) {
+            return .Error {
+                close_code: HOST_WS_CLOSE_PROTOCOL_ERROR,
+                reason: "invalid close status code",
+            }
+        }
+        if payload.len() > 2 && !host_is_valid_utf8(payload.view_range(2, payload.len())) {
+            return .Error {
+                close_code: HOST_WS_CLOSE_INVALID_PAYLOAD,
+                reason: "invalid UTF-8 in close reason",
+            }
         }
         return .Close { code }
     }
@@ -547,6 +655,12 @@ pub fn HostWsFragmenter.feed(
             }
         }
         if fin {
+            if !host_is_valid_utf8(payload.view_of()) {
+                return .Error {
+                    close_code: HOST_WS_CLOSE_INVALID_PAYLOAD,
+                    reason: "invalid UTF-8 in text frame",
+                }
+            }
             return .Text { text: payload.into_str_lossy() }
         }
         frag.in_progress = true
@@ -572,6 +686,13 @@ pub fn HostWsFragmenter.feed(
         frag.buf.push_bytes(payload.view_of())
         if fin {
             frag.in_progress = false
+            if !host_is_valid_utf8(frag.buf.view_of()) {
+                frag.buf.clear()
+                return .Error {
+                    close_code: HOST_WS_CLOSE_INVALID_PAYLOAD,
+                    reason: "invalid UTF-8 in fragmented text message",
+                }
+            }
             let out = std.bytes.Bytes.with_capacity(frag.buf.len())
             out.push_bytes(frag.buf.view_of())
             frag.buf.clear()
@@ -639,6 +760,16 @@ pub fn host_ws_queue_text(mut outbox: std.bytes.Bytes, text: str, max_outbox: u6
         return false
     }
     host_ws_encode_text(mut outbox, text)
+    true
+}
+
+/// Queues a WebSocket Pong frame into `outbox` if within `max_outbox` backpressure cap.
+/// Returns `false` if a slow client's Ping flood would overflow the outbox cap.
+pub fn host_ws_queue_pong(mut outbox: std.bytes.Bytes, payload: [u8], max_outbox: u64) -> bool {
+    if outbox.len() + payload.len + 14u64 > max_outbox {
+        return false
+    }
+    host_ws_encode_pong(mut outbox, payload)
     true
 }
 

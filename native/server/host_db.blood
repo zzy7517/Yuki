@@ -3125,3 +3125,47 @@ pub fn host_db_complete_task(
         .None => fail ServerError.Assertion { detail: "task '$task_id' disappeared after update" },
     }
 }
+
+/// Marks a newly created `task_run` as `'failed'` when ACP spawn/prompt fails before starting,
+/// preventing leaked `'running'` rows in `task_run`.
+pub fn host_db_fail_task_run(
+    db: SqliteDb,
+    task_id: str,
+    run_id: str,
+    error_msg: str,
+    at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let ru = db.prepare(
+            "UPDATE task_run SET status = 'failed', error = ?1, finished_at = ?2, last_event_at = ?3 WHERE id = ?4 AND task_id = ?5;",
+        )?
+        let rerr: Option<ServerError> = try {
+            ru.bind_text(1, error_msg)?
+            ru.bind_i64(2, at)?
+            ru.bind_i64(3, at)?
+            ru.bind_text(4, run_id)?
+            ru.bind_text(5, task_id)?
+            let _ = ru.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        ru.finalize_quiet()
+        if rerr is .Some(err) {
+            fail err
+        }
+        let tu = db.prepare("UPDATE task SET status = 'blocked', updated_at = ?1 WHERE id = ?2;")?
+        let terr: Option<ServerError> = try {
+            tu.bind_i64(1, at)?
+            tu.bind_text(2, task_id)?
+            let _ = tu.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        tu.finalize_quiet()
+        if terr is .Some(err) {
+            fail err
+        }
+    }?
+}

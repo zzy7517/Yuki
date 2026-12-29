@@ -17,6 +17,7 @@ pub struct HostBootConfig {
     pub http_timeout_ms: u64 = HOST_HTTP_DEFAULT_TIMEOUT_MS
     pub ws_idle_timeout_ms: u64 = HOST_WS_DEFAULT_IDLE_TIMEOUT_MS
     pub ws_max_frame_bytes: u64 = HOST_WS_DEFAULT_MAX_FRAME_BYTES
+    pub ws_max_outbox_bytes: u64 = HOST_WS_MAX_OUTBOX_BYTES
     pub auth_token: Option<str> = .None
     pub acp_cmd: Option<str> = .None
     pub acp_args: Vec<str> = []
@@ -67,6 +68,7 @@ priv struct HostHttpMeta {
     probe_token: str
     auth_token: Option<str>
     ws_max_frame_bytes: u64
+    ws_max_outbox_bytes: u64
 }
 
 @derive(Copy)
@@ -643,20 +645,22 @@ priv fn host_ws_matches_sub(conn: HostHttpConn, target: str, event_name: str) ->
 priv fn host_ws_handle_text(
     db: SqliteDb,
     mut rt: HostRuntimeState,
+    meta: HostHttpMeta,
     mut conn: HostHttpConn,
     text: str,
     mut out_events: Vec<HostWireOutboundEvent>,
 ) -> bool needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let max_out = meta.ws_max_outbox_bytes
     let parsed = match try host_wire_decode_client_frame(text) {
         .Ok(f) => f,
         .Err(_) => {
             if !conn.ws_negotiated {
-                let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_protocol_mismatch(), HOST_WS_MAX_OUTBOX_BYTES)
+                let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_protocol_mismatch(), max_out)
                 host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_PROTOCOL_ERROR, "protocol_mismatch")
                 conn.ws_closing = true
                 return true
             }
-            return host_ws_queue_text(mut conn.outbox, host_wire_encode_error("bad frame"), HOST_WS_MAX_OUTBOX_BYTES)
+            return host_ws_queue_text(mut conn.outbox, host_wire_encode_error("bad frame"), max_out)
         },
     }
 
@@ -666,7 +670,7 @@ priv fn host_ws_handle_text(
                 let state_json = match try host_api_initial_state_json(db) {
                     .Ok(s) => s,
                     .Err(err) => {
-                        let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_error(err.format()), HOST_WS_MAX_OUTBOX_BYTES)
+                        let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_error(err.format()), max_out)
                         host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "db_error")
                         conn.ws_closing = true
                         return true
@@ -675,10 +679,10 @@ priv fn host_ws_handle_text(
                 conn.ws_negotiated = true
                 let ops = host_api_ops()
                 let hello = host_wire_encode_hello(ops, state_json)
-                return host_ws_queue_text(mut conn.outbox, hello, HOST_WS_MAX_OUTBOX_BYTES)
+                return host_ws_queue_text(mut conn.outbox, hello, max_out)
             },
             _ => {
-                let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_protocol_mismatch(), HOST_WS_MAX_OUTBOX_BYTES)
+                let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_protocol_mismatch(), max_out)
                 host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_PROTOCOL_ERROR, "protocol_mismatch")
                 conn.ws_closing = true
                 return true
@@ -688,10 +692,10 @@ priv fn host_ws_handle_text(
 
     match parsed {
         .Hello { .. } => {
-            host_ws_queue_text(mut conn.outbox, host_wire_encode_error("bad frame"), HOST_WS_MAX_OUTBOX_BYTES)
+            host_ws_queue_text(mut conn.outbox, host_wire_encode_error("bad frame"), max_out)
         },
         .Ping => {
-            host_ws_queue_text(mut conn.outbox, host_wire_encode_pong(), HOST_WS_MAX_OUTBOX_BYTES)
+            host_ws_queue_text(mut conn.outbox, host_wire_encode_pong(), max_out)
         },
         .Subscribe { target, filter } => {
             conn.ws_subs.insert(target, filter ?? "")
@@ -709,16 +713,16 @@ priv fn host_ws_handle_text(
                     }
                     if request_id is .Some(rid) {
                         let reply = host_wire_encode_reply_ok(rid, result_json)
-                        return host_ws_queue_text(mut conn.outbox, reply, HOST_WS_MAX_OUTBOX_BYTES)
+                        return host_ws_queue_text(mut conn.outbox, reply, max_out)
                     }
                     true
                 },
                 .Err { message, problem_code } => {
                     if request_id is .Some(rid) {
                         let reply = host_wire_encode_reply_err(rid, message, problem_code)
-                        return host_ws_queue_text(mut conn.outbox, reply, HOST_WS_MAX_OUTBOX_BYTES)
+                        return host_ws_queue_text(mut conn.outbox, reply, max_out)
                     }
-                    host_ws_queue_text(mut conn.outbox, host_wire_encode_error(message), HOST_WS_MAX_OUTBOX_BYTES)
+                    host_ws_queue_text(mut conn.outbox, host_wire_encode_error(message), max_out)
                 },
             }
         },
@@ -748,7 +752,10 @@ priv fn host_process_ws_frames(
                 match conn.ws_frag.feed(fin, opcode, move payload, meta.ws_max_frame_bytes) {
                     .NeedMore => continue,
                     .Ping { payload: p } => {
-                        host_ws_encode_pong(mut conn.outbox, p.view_of())
+                        if !host_ws_queue_pong(mut conn.outbox, p.view_of(), meta.ws_max_outbox_bytes) {
+                            // Slow-client Pong flood exceeded outbox backpressure cap -> drop cleanly.
+                            return false
+                        }
                         continue
                     },
                     .Pong => continue,
@@ -763,7 +770,7 @@ priv fn host_process_ws_frames(
                         return true
                     },
                     .Text { text } => {
-                        if !host_ws_handle_text(db, mut rt, mut conn, text, mut out_events) {
+                        if !host_ws_handle_text(db, mut rt, meta, mut conn, text, mut out_events) {
                             // Slow-client outbox cap exceeded -> drop connection cleanly.
                             return false
                         }
@@ -959,6 +966,7 @@ priv fn host_fanout_events(
     mut poll: std.sys.Poller,
     mut conns: Map<i32, HostHttpConn>,
     events: Vec<HostWireOutboundEvent>,
+    max_outbox: u64,
     now_ns: u64,
 ) needs { std.sys.Poll, std.sys.Net } {
     if events.len() == 0 || conns.len() == 0 {
@@ -975,7 +983,7 @@ priv fn host_fanout_events(
                     let ev = events[j]
                     if host_ws_matches_sub(conn, ev.target, ev.name) {
                         let frame = host_wire_encode_event(ev.target, ev.name, ev.data_json, ev.at_ms)
-                        if !host_ws_queue_text(mut conn.outbox, frame, HOST_WS_MAX_OUTBOX_BYTES) {
+                        if !host_ws_queue_text(mut conn.outbox, frame, max_outbox) {
                             keep = false
                             break
                         }
@@ -1191,6 +1199,7 @@ pub fn host_boot_server(
             .None => .None,
         },
         ws_max_frame_bytes: config.ws_max_frame_bytes,
+        ws_max_outbox_bytes: config.ws_max_outbox_bytes,
     }
 
     if config.ready_file is .Some(rf) {
@@ -1373,7 +1382,7 @@ pub fn host_boot_server(
 
         // Fan out all outbound Wire events to subscribed WebSocket connections.
         if !stopping && pending_events.len() > 0 {
-            host_fanout_events(mut poll, mut conns, pending_events, now_ns)
+            host_fanout_events(mut poll, mut conns, pending_events, meta.ws_max_outbox_bytes, now_ns)
         }
 
         // Evict idle / slowloris connections that exceed their mode timeout.
@@ -1463,6 +1472,7 @@ pub fn host_run_cli(
     let http_timeout_ms: u64 = HOST_HTTP_DEFAULT_TIMEOUT_MS
     let ws_idle_timeout_ms: u64 = HOST_WS_DEFAULT_IDLE_TIMEOUT_MS
     let ws_max_frame_bytes: u64 = HOST_WS_DEFAULT_MAX_FRAME_BYTES
+    let ws_max_outbox_bytes: u64 = HOST_WS_MAX_OUTBOX_BYTES
     let auth_token: Option<str> = .None
     let acp_cmd: Option<str> = .None
     let acp_args: Vec<str> = []
@@ -1558,6 +1568,23 @@ pub fn host_run_cli(
                 }
                 ws_max_frame_bytes = cap
                 idx += 2
+            } else if a == "--ws-max-outbox-bytes" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--ws-max-outbox-bytes requires byte count" }
+                }
+                let raw_o = args[idx + 1]
+                let ocap = try {
+                    std.num.parse_u64(raw_o)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
+                        detail: "invalid --ws-max-outbox-bytes '$raw_o'",
+                    },
+                }
+                if ocap < 128 {
+                    fail ServerError.InvalidArg { detail: "--ws-max-outbox-bytes must be >= 128" }
+                }
+                ws_max_outbox_bytes = ocap
+                idx += 2
             } else if a == "--auth-token" {
                 if idx + 1 >= args.len() {
                     fail ServerError.InvalidArg { detail: "--auth-token requires a token" }
@@ -1611,6 +1638,7 @@ pub fn host_run_cli(
         http_timeout_ms,
         ws_idle_timeout_ms,
         ws_max_frame_bytes,
+        ws_max_outbox_bytes,
         auth_token,
         acp_cmd,
         acp_args,

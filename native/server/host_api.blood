@@ -86,6 +86,16 @@ priv fn rt_contains_session(rt: HostRuntimeState, session_id: str) -> bool {
     false
 }
 
+priv fn rt_session_is_busy(rt: HostRuntimeState, session_id: str) -> bool {
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if s.session_id == session_id && !s.client.exited && s.active_turn_id.is_some() {
+            return true
+        }
+    }
+    false
+}
+
 priv fn rt_put_session(mut rt: HostRuntimeState, move sess: HostLiveSession) {
     rt.sessions.push(move sess)
 }
@@ -945,6 +955,11 @@ priv fn api_start_acp_turn(
     let live_opt = rt_take_session(mut rt, sid)
     let sess = match move live_opt {
         .Some(existing) => {
+            if !existing.client.exited && existing.active_turn_id.is_some() {
+                // Reject busy BEFORE mutating `existing.task_run_id`!
+                rt_put_session(mut rt, move existing)
+                return .Err { message: "a turn is already active on session '$sid'", problem_code: .Some("session_busy") }
+            }
             if existing.client.exited {
                 let HostLiveSession { client, .. } = move existing
                 let _ = client.cancel_and_reap(mut rt.driver_registry, "reopen", 10u64)
@@ -982,11 +997,6 @@ priv fn api_start_acp_turn(
         },
     }
 
-    if sess.active_turn_id.is_some() {
-        rt_put_session(mut rt, move sess)
-        return .Err { message: "a turn is already active on session '$sid'", problem_code: .Some("session_busy") }
-    }
-
     let tseq = sess.turn_seq
     sess.turn_seq += 1
     let turn_id = acp_json_opt_str(doc, "turnId") ?? "turn-$sid-$now_ms-$tseq"
@@ -1002,6 +1012,7 @@ priv fn api_start_acp_turn(
         .Ok(evs) => move evs,
         .Err(err) => {
             sess.active_turn_id = .None
+            sess.task_run_id = .None
             sess.engine.phase = .Idle
             sess.engine.active_turn_id = .None
             rt_put_session(mut rt, move sess)
@@ -1332,18 +1343,19 @@ pub fn host_api_dispatch_call(
         let .Some(sess) = move sess_opt else {
             return .Err { message: "session '$sid' is not active", problem_code: .Some("stale_approval") }
         }
-        // Strict Contract C R4 approval scoping via Blood SessionEngine BEFORE touching ACP child!
-        let eng_verdict = sess.engine.resolve_approval(sid, turn_id, request_id)
-        match eng_verdict {
-            .Accepted { .. } => (),
-            .StaleApproval { reason } => {
-                rt_put_session(mut rt, move sess)
-                return .Err { message: reason, problem_code: .Some("stale_approval") }
-            },
-            .UnknownRequest { request_id: rid } => {
-                rt_put_session(mut rt, move sess)
-                return .Err { message: "unknown approval request '$rid'", problem_code: .Some("stale_approval") }
-            },
+        // Strict Contract C R4 approval scoping check (read-only) BEFORE touching ACP child,
+        // so an invalid/unsupported `decision` NEVER consumes the pending approval!
+        let scope_ok = sess.engine.identity.session_id == sid
+            && sess.engine.phase == .Running
+            && (sess.engine.active_turn_id is .Some(at) && at == turn_id)
+            && !(sess.engine.stopping_turn_id is .Some(st) && st == turn_id)
+            && sess.engine.pending_approvals.contains(request_id)
+        if !scope_ok {
+            rt_put_session(mut rt, move sess)
+            return .Err {
+                message: "approval '$request_id' is not pending for active session '$sid' turn '$turn_id'",
+                problem_code: .Some("stale_approval"),
+            }
         }
         let reply = DriverApprovalReply {
             session_id: sid.clone(),
@@ -1364,9 +1376,10 @@ pub fn host_api_dispatch_call(
             .Ok((outcome, evs)) => {
                 let out_events: Vec<HostWireOutboundEvent> = []
                 api_process_driver_events(db, mut sess, move evs, now_ms, mut out_events)
-                rt_put_session(mut rt, move sess)
                 match outcome {
                     .Accepted { request_id: rid, cancelled, selected_option_id, .. } => {
+                        let _ = sess.engine.resolve_approval(sid, turn_id, rid)
+                        rt_put_session(mut rt, move sess)
                         let label = if cancelled {
                             "cancelled"
                         } else {
@@ -1386,6 +1399,7 @@ pub fn host_api_dispatch_call(
                         return .Ok { result_json: w.finish(), events: move out_events }
                     },
                     .Rejected { code, reason } => {
+                        rt_put_session(mut rt, move sess)
                         return .Err { message: reason, problem_code: .Some(code) }
                     },
                 }
@@ -1569,6 +1583,10 @@ pub fn host_api_dispatch_call(
             return .Err { message: err.format(), problem_code: .Some("db_error") }
         }
         let sid = acp_json_opt_str(doc, "sessionId") ?? "sess-task-$tid"
+        // Guard busy session BEFORE inserting a new `task_run` row into SQLite!
+        if rt_session_is_busy(rt, sid) {
+            return .Err { message: "a turn is already active on session '$sid'", problem_code: .Some("session_busy") }
+        }
         let session_row = match try host_db_ensure_session(
             db,
             HostEnsureSessionInput {
@@ -1592,7 +1610,7 @@ pub fn host_api_dispatch_call(
             db,
             HostCreateTaskRunInput {
                 run_id: run_id.clone(),
-                task_id: tid,
+                task_id: tid.clone(),
                 agent_id,
                 session_id: sid,
                 workspace: cwd,
@@ -1601,7 +1619,14 @@ pub fn host_api_dispatch_call(
         )) is .Err(err) {
             return .Err { message: err.format(), problem_code: .Some("db_error") }
         }
-        return api_start_acp_turn(db, mut rt, session_row, doc, prompt_text, .Task, .Some(run_id), now_ms)
+        let res = api_start_acp_turn(db, mut rt, session_row, doc, prompt_text, .Task, .Some(run_id.clone()), now_ms)
+        if res is .Err { message, .. } {
+            let _ = match try host_db_fail_task_run(db, tid, run_id, message, now_ms) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+        return res
     }
     if target == "tasks" && action == "complete" {
         let tid = acp_json_opt_str(doc, "taskId") ?? ""

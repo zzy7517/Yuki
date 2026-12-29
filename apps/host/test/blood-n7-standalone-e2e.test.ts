@@ -613,7 +613,19 @@ describe.skipIf(process.platform === "win32")(
         problem: { code: "stale_approval" },
       });
 
-      // Approve Turn 1 tool call!
+      // Invalid decision MUST return error WITHOUT consuming the pending approval!
+      const bogusApprove = await client.call("chat", "approve", {
+        sessionId,
+        turnId: turn1Id,
+        requestId: req1Id,
+        decision: "bogus_invalid_decision",
+      });
+      expect(bogusApprove).toMatchObject({
+        ok: false,
+        problem: { code: "unsupported" },
+      });
+
+      // Immediate retry with valid decision MUST succeed and complete Turn 1!
       const approve1 = await client.call("chat", "approve", {
         sessionId,
         turnId: turn1Id,
@@ -770,13 +782,13 @@ describe.skipIf(process.platform === "win32")(
         problem: { code: "stale_approval" },
       });
 
-      // 1h. Task create + run + complete via in-process Blood ACP!
+      // 1h. Task create + run + concurrent-busy guard + complete via in-process Blood ACP!
       const taskMark = client.frames.length;
       const taskCreate = await client.call("tasks", "create", {
         id: "task-standalone-1",
         projectId: "proj-standalone",
         title: "Verify Blood Task Runner",
-        description: "delayed-turn:30:210:45:task-finished-ok",
+        description: "delayed-turn:150:210:45:task-finished-ok",
       });
       expect(taskCreate).toMatchObject({
         ok: true,
@@ -791,6 +803,17 @@ describe.skipIf(process.platform === "win32")(
       const taskRunResult = recordField(taskRun, "result");
       const taskRunId = stringField(taskRunResult, "taskRunId");
       const taskSessionId = stringField(taskRunResult, "sessionId");
+
+      // Concurrent `tasks.run` while busy MUST fail with `session_busy` WITHOUT inserting a second `task_run`
+      // or overwriting the active `task_run_id`!
+      const busyTaskRun = await client.call("tasks", "run", {
+        taskId: "task-standalone-1",
+        cwd: workDir,
+      });
+      expect(busyTaskRun).toMatchObject({
+        ok: false,
+        problem: { code: "session_busy" },
+      });
 
       const taskDoneEv = await client.waitForFrame(
         (f) =>
@@ -816,10 +839,19 @@ describe.skipIf(process.platform === "win32")(
       expect(tasksList.ok).toBe(true);
       const tasksArr = arrayField(recordField(tasksList, "result"), "tasks");
       expect(tasksArr).toHaveLength(1);
-      expect(tasksArr[0]).toMatchObject({
+      const taskEntry = asRecord(tasksArr[0], "task 0");
+      expect(taskEntry).toMatchObject({
         id: "task-standalone-1",
         status: "done",
       });
+      // Exactly 1 `task_run` row (completed, non-null finishedAt) — zero leaked `running` rows!
+      const taskRuns = arrayField(taskEntry, "runs");
+      expect(taskRuns).toHaveLength(1);
+      expect(taskRuns[0]).toMatchObject({
+        id: taskRunId,
+        status: "completed",
+      });
+      expect(asRecord(taskRuns[0], "run 0").finishedAt).not.toBeNull();
 
       // 1i. Oversized WebSocket frame rejection (`1009` Message Too Big).
       const bigClient = await WireTestClient.connect(wsUrl, secretToken);
@@ -1069,6 +1101,194 @@ describe.skipIf(process.platform === "win32")(
       expect(bodyAfterHdr[11]).toBe(0x81);
       expect(bodyAfterHdr.toString("utf8")).toContain('"type":"hello"');
       expect(bodyAfterHdr.toString("utf8")).toContain('"protocolVersion":1');
+
+      host.child.kill("SIGTERM");
+      expect(await host.exited).toEqual({ code: 0, signal: null });
+    });
+
+    test("3. RFC 6455 strict UTF-8 (1007), malformed Close codes (1002/1007), and Ping-flood outbox backpressure drop", async () => {
+      const dataDir = makeTempDir("yuki-n7-ws-harden-");
+      const readyFile = `${dataDir}/ready.json`;
+      const host = await bootStandaloneBloodHost({
+        dataDir,
+        readyFile,
+        extraArgs: ["--ws-max-outbox-bytes", "4096"],
+      });
+
+      async function sendRawFramesAndReadCloseCode(
+        frames: readonly Buffer[],
+      ): Promise<number> {
+        return new Promise((resolve, reject) => {
+          const sock = connect(host.port, "127.0.0.1");
+          const chunks: Buffer[] = [];
+          let upgraded = false;
+          let afterHdr = Buffer.alloc(0);
+          const timer = setTimeout(() => {
+            sock.destroy();
+            reject(new Error("timed out waiting for close frame"));
+          }, 5000);
+
+          sock.once("error", (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+          sock.once("connect", () => {
+            sock.write(
+              [
+                "GET /ws HTTP/1.1",
+                `Host: 127.0.0.1:${String(host.port)}`,
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+                "Sec-WebSocket-Version: 13",
+                "",
+                "",
+              ].join("\r\n"),
+            );
+          });
+          sock.on("data", (chunk: Buffer) => {
+            chunks.push(chunk);
+            const joined = Buffer.concat(chunks);
+            if (!upgraded) {
+              const hdrEnd = joined.indexOf("\r\n\r\n");
+              if (hdrEnd === -1) {
+                return;
+              }
+              upgraded = true;
+              afterHdr = joined.subarray(hdrEnd + 4);
+              sock.write(Buffer.concat(frames));
+            } else {
+              afterHdr = joined.subarray(joined.indexOf("\r\n\r\n") + 4);
+            }
+            // Scan server frames for opcode 8 (Close = 136).
+            let off = 0;
+            while (off + 2 <= afterHdr.length) {
+              const op = (afterHdr[off] ?? 0) & 15;
+              let len = (afterHdr[off + 1] ?? 0) & 127;
+              let hlen = 2;
+              if (len === 126) {
+                if (off + 4 > afterHdr.length) {
+                  break;
+                }
+                len = afterHdr.readUInt16BE(off + 2);
+                hlen = 4;
+              }
+              if (off + hlen + len > afterHdr.length) {
+                break;
+              }
+              if (op === 8 && len >= 2) {
+                const code = afterHdr.readUInt16BE(off + hlen);
+                clearTimeout(timer);
+                sock.end();
+                resolve(code);
+                return;
+              }
+              off += hlen + len;
+            }
+          });
+        });
+      }
+
+      // 3a. Invalid UTF-8 in Text frame closes 1007 and NEVER persists corrupt data into SQLite!
+      const badTextPayload = Buffer.concat([
+        Buffer.from(
+          '{"op":"call","target":"projects","action":"create","args":{"id":"p-bad","name":"bad-',
+        ),
+        Buffer.from([255, 254]),
+        Buffer.from('"},"requestId":"r-bad"}'),
+      ]);
+      const helloFrame = encodeMaskedClientWsFrame(
+        true,
+        1,
+        Buffer.from('{"op":"hello","protocolVersion":1}'),
+      );
+      const badUtf8Close = await sendRawFramesAndReadCloseCode([
+        helloFrame,
+        encodeMaskedClientWsFrame(true, 1, badTextPayload),
+      ]);
+      expect(badUtf8Close).toBe(1007);
+
+      // Verify zero corrupt projects were persisted.
+      const projRes = await fetch(
+        `http://127.0.0.1:${String(host.port)}/api/v1/projects`,
+      );
+      expect(projRes.status).toBe(200);
+      const projJson = parseJsonRecord(await projRes.text());
+      expect(arrayField(projJson, "projects")).toHaveLength(0);
+
+      // 3b. 1-byte Close payload -> 1002; reserved Close code 1006 -> 1002; Close with bad UTF-8 reason -> 1007.
+      const oneByteClose = encodeMaskedClientWsFrame(true, 8, Buffer.from([3]));
+      const reservedClose = encodeMaskedClientWsFrame(
+        true,
+        8,
+        Buffer.from([3, 238]),
+      );
+      const badUtf8ReasonClose = encodeMaskedClientWsFrame(
+        true,
+        8,
+        Buffer.from([3, 232, 255, 254]),
+      );
+      expect(await sendRawFramesAndReadCloseCode([oneByteClose])).toBe(1002);
+      expect(await sendRawFramesAndReadCloseCode([reservedClose])).toBe(1002);
+      expect(await sendRawFramesAndReadCloseCode([badUtf8ReasonClose])).toBe(
+        1007,
+      );
+
+      // 3c. Ping flood on slow/non-reading client exceeds `--ws-max-outbox-bytes 4096` and is dropped cleanly!
+      const pingDropped = await new Promise<boolean>((resolve, reject) => {
+        const sock = connect(host.port, "127.0.0.1");
+        let upgraded = false;
+        const chunks: Buffer[] = [];
+        const timer = setTimeout(() => {
+          sock.destroy();
+          reject(new Error("timed out waiting for Ping-flood drop"));
+        }, 5000);
+
+        sock.once("close", () => {
+          clearTimeout(timer);
+          resolve(true);
+        });
+        sock.once("error", () => {
+          clearTimeout(timer);
+          resolve(true);
+        });
+        sock.once("connect", () => {
+          sock.write(
+            [
+              "GET /ws HTTP/1.1",
+              `Host: 127.0.0.1:${String(host.port)}`,
+              "Upgrade: websocket",
+              "Connection: Upgrade",
+              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+              "Sec-WebSocket-Version: 13",
+              "",
+              "",
+            ].join("\r\n"),
+          );
+        });
+        sock.on("data", (chunk: Buffer) => {
+          if (upgraded) {
+            return;
+          }
+          chunks.push(chunk);
+          const joined = Buffer.concat(chunks);
+          if (joined.includes("\r\n\r\n")) {
+            upgraded = true;
+            // Blast 80 masked 100-byte Ping frames in a single write (8000+ bytes of Pong > 4096 outbox cap)!
+            const pingBuf = encodeMaskedClientWsFrame(
+              true,
+              9,
+              Buffer.alloc(100, 65),
+            );
+            const burst: Buffer[] = [];
+            for (let i = 0; i < 80; i++) {
+              burst.push(pingBuf);
+            }
+            sock.write(Buffer.concat(burst));
+          }
+        });
+      });
+      expect(pingDropped).toBe(true);
 
       host.child.kill("SIGTERM");
       expect(await host.exited).toEqual({ code: 0, signal: null });

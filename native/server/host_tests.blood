@@ -455,9 +455,60 @@ test "host_wire auth gate, WebSocket upgrade check, RFC 6455 frames, fragmentati
         _ => assert false,
     }
 
-    // Backpressure cap rejects oversized outbox queueing.
+    // Backpressure cap rejects oversized outbox queueing for BOTH Text and Pong frames.
     let small_out = std.bytes.Bytes.new()
     assert !host_ws_queue_text(mut small_out, "0123456789abcdef", 16)
+    let ping_data = std.bytes.Bytes.new()
+    ping_data.push_str("0123456789abcdef")
+    assert !host_ws_queue_pong(mut small_out, ping_data.view_of(), 16)
+
+    // Strict RFC 3629 UTF-8 validation & RFC 6455 §7.4 close code/reason validation.
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_byte(0xFFu8)
+    bad_utf8.push_byte(0xFEu8)
+    assert !host_is_valid_utf8(bad_utf8.view_of())
+
+    let overlong = std.bytes.Bytes.new()
+    overlong.push_byte(0xC0u8)
+    overlong.push_byte(0xAFu8)
+    assert !host_is_valid_utf8(overlong.view_of())
+
+    let surrogate = std.bytes.Bytes.new()
+    surrogate.push_byte(0xEDu8)
+    surrogate.push_byte(0xA0u8)
+    surrogate.push_byte(0x80u8)
+    assert !host_is_valid_utf8(surrogate.view_of())
+
+    let valid_u8 = std.bytes.Bytes.new()
+    valid_u8.push_str("hello 世界 🚀")
+    assert host_is_valid_utf8(valid_u8.view_of())
+
+    let frag2 = HostWsFragmenter.new()
+    match frag2.feed(true, HOST_WS_OP_TEXT, move bad_utf8, 4096) {
+        .Error { close_code, .. } => assert close_code == HOST_WS_CLOSE_INVALID_PAYLOAD,
+        _ => assert false,
+    }
+    let one_byte_close = std.bytes.Bytes.new()
+    one_byte_close.push_byte(0x03u8)
+    match frag2.feed(true, HOST_WS_OP_CLOSE, move one_byte_close, 4096) {
+        .Error { close_code, .. } => assert close_code == HOST_WS_CLOSE_PROTOCOL_ERROR,
+        _ => assert false,
+    }
+    let bad_close_code = std.bytes.Bytes.new()
+    bad_close_code.push_byte(0x03u8)
+    bad_close_code.push_byte(0xEEu8) // 1006 reserved
+    match frag2.feed(true, HOST_WS_OP_CLOSE, move bad_close_code, 4096) {
+        .Error { close_code, .. } => assert close_code == HOST_WS_CLOSE_PROTOCOL_ERROR,
+        _ => assert false,
+    }
+    let bad_close_utf8 = std.bytes.Bytes.new()
+    bad_close_utf8.push_byte(0x03u8)
+    bad_close_utf8.push_byte(0xE8u8) // 1000
+    bad_close_utf8.push_byte(0xFFu8)
+    match frag2.feed(true, HOST_WS_OP_CLOSE, move bad_close_utf8, 4096) {
+        .Error { close_code, .. } => assert close_code == HOST_WS_CLOSE_INVALID_PAYLOAD,
+        _ => assert false,
+    }
 }
 
 test "host_api honest hello.ops and standalone 84-migration SQLite CRUD" {
