@@ -642,6 +642,26 @@ export function sshFakeHost(variant: string): {
   host.call = scriptedCall(async (target, action, args) => {
     log(target, action, args);
     if (target === "relay" && action === "devboxPair") {
+      if (variant.includes("pair-moved")) {
+        setTimeout(() => {
+          hosts = hosts.map((item) =>
+            item.id === build.id
+              ? {
+                  ...item,
+                  name: "new-build",
+                  host: "other.internal",
+                  updatedAt: item.updatedAt + 1,
+                }
+              : item,
+          );
+          publish();
+        }, 1000);
+        if (variant.includes("late")) {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 2000);
+          });
+        }
+      }
       if (variant.includes("relay-offline")) {
         throw new WireError("server", "Relay offline", {
           code: "devbox_pair_failed",

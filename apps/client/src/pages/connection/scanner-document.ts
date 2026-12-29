@@ -12,14 +12,7 @@ function escapeHtml(text: string): string {
     .replaceAll('"', "&quot;");
 }
 
-export function scannerDocument(
-  source: string,
-  copy: ScannerCopy = {
-    title: "Scan the code on your computer",
-    hint: "Settings → Remote access",
-    close: "Close",
-  },
-): string {
+export function scannerDocument(source: string, copy: ScannerCopy): string {
   const title = escapeHtml(copy.title);
   const hint = escapeHtml(copy.hint);
   const close = escapeHtml(copy.close);
@@ -47,7 +40,7 @@ video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover 
 .instructions { position: fixed; top: calc(50% + min(120px, 38vw) + 24px); width: 100%;
   text-align: center; padding: 0 16px; display: grid; gap: 6px }
 strong { font-size: 14px; line-height: 18px; font-weight: 400 }
-small { color: #ffffffb3; font-size: 12px; line-height: 16px }
+small { color: #ffffffb3; font-size: 12px; line-height: 16px; white-space: pre-line }
 button { position: fixed; top: max(12px, env(safe-area-inset-top)); left: 6px;
   border: 0; background: transparent; color: white;
   font: inherit; min-height: 44px; padding: 0 10px; cursor: pointer }

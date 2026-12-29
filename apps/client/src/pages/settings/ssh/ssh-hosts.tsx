@@ -511,8 +511,7 @@ function SshHostRow(props: {
       </SettingCell>
       <If when={dialog() === "pair" && canPairPhone()}>
         <DevboxPairing
-          hostId={item().id}
-          name={item().name}
+          item={item()}
           onClose={() => {
             dialog.set("");
           }}

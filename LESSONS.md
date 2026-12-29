@@ -26,7 +26,7 @@ Setsuna 的代码由 agent 写、审、合。每条教训是一条规则，然�
 - **首次读取与用户操作并发**（见过 2 天，2026-12-27、2026-12-28，[060](postmortem/060-preferences-hydration-write-race.md)、[101](postmortem/101-appearance-restore-race.md)、[104](postmortem/104-duplicate-workspace-status.md)）。较晚返回的初始值不能覆盖新选择，写入集合前要合并旧条目。多个视图同时打开同一工作区时共享首次查询。
 - **每个草稿入口都要等到读取成功才允许编辑**（见过 3 天，2026-12-26、2026-12-27、2026-12-28，[013](postmortem/013-draft-storage-read-failure.md)、[098](postmortem/098-malformed-outbox-recipients.md)、[102](postmortem/102-insert-draft-overwrite.md)）。已写入[代码规范](docs/code-standards.md#一次改动里有什么)。
 - **刷新中断后要能继续阅读**（见过 1 天，2026-12-28，[113](postmortem/113-linked-review-host-switch.md)、[117](postmortem/117-linked-review-refresh-progress.md)）。逐阶段模拟换机和超时，验证原标签页结束等待，保留上次成功的版本并能重试。
-- **同一行操作的有效期可能不同**（见过 1 天，2026-12-28，[118](postmortem/118-pr-picker-head-change.md)）。本地 HEAD 改变应撤销交付确认，任务关联的选择跟随工作区目标。
+- **同一行操作的有效期可能不同**（见过 2 天，2026-12-28、2026-12-29，[118](postmortem/118-pr-picker-head-change.md)、[126](postmortem/126-devbox-pairing-target.md)）。本地 HEAD 改变应撤销交付确认，任务关联的选择跟随工作区目标。SSH 条目指向的机器可能改变，配对码要随条目版本失效。
 - **完整审查要核对输入和输出**（见过 2 天，2026-12-27、2026-12-28，[069](postmortem/069-incomplete-review-cache.md)、[111](postmortem/111-incomplete-linked-review-cache.md)、[116](postmortem/116-linked-review-missing-findings.md)）。用跨越单批上限的多来源样本，分别检查最后一个来源的导览和建议能否写入、重读、显示，缺失时能否重试。
 - **外层时限要覆盖所有串行批次**（见过 1 天，2026-12-28，[112](postmortem/112-linked-pr-read-timeout.md)）。用允许的最大请求量检查客户端等待时间，单独核对下一阶段的时限。
 - **系统投递也要验证用户看到的消息**（见过 2 天，2026-12-27、2026-12-28，[061](postmortem/061-worker-leader-system-notice-raw-dump.md)、[114](postmortem/114-missing-pr-delivery-message.md)、[115](postmortem/115-delivery-recovery-queued-message.md)）。在执行者回复前检查聊天订阅和历史，内部提示词只交给执行者。中断后核对回复目标和实际消费的输入。

@@ -521,8 +521,15 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         }
         const desktopTaskId = created.result.tasks[0].id;
         await waitUntil(() => started === 1);
+        const selection = { hostId: target.id, updatedAt: target.updatedAt };
         await expect(
-          lab.world.call("relay", "devboxPair", { hostId: target.id }),
+          lab.world.call("relay", "devboxPair", {
+            ...selection,
+            updatedAt: target.updatedAt - 1,
+          }),
+        ).rejects.toMatchObject({ problem: { code: "ssh_host_changed" } });
+        await expect(
+          lab.world.call("relay", "devboxPair", selection),
         ).rejects.toMatchObject({ problem: { code: "devbox_pair_failed" } });
         const bridge = expectPresent(devbox.relay);
         const relay = await startRelayServer({
@@ -535,7 +542,7 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         const code = await lab.world.call<{ uri: string; expiresAt: number }>(
           "relay",
           "devboxPair",
-          { hostId: target.id },
+          selection,
         );
         const invite = expectPresent(parsePairingOffer(code.uri));
         expect(invite.relayHostId).toBe(offer.relayHostId);

@@ -1,6 +1,6 @@
-import type { RelayResults } from "@yuki/client-contracts";
+import type { RelayResults, SshHostView } from "@yuki/client-contracts";
 import { WireError } from "@yuki/client-transport";
-import { cleanup, signal, View, type JSX } from "nsh";
+import { cleanup, effect, signal, View, type JSX } from "nsh";
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
@@ -8,11 +8,16 @@ import { Button, CopyButton, Label, Modal, space } from "../../../ui";
 import { PairingQr } from "../pairing-qr";
 
 export function DevboxPairing(props: {
-  hostId: string;
-  name: string;
+  item: SshHostView;
   onClose: () => void;
 }): JSX.Element {
   const host = useHost();
+  const target = props.item;
+  effect(() => {
+    if (props.item.updatedAt !== target.updatedAt) {
+      props.onClose();
+    }
+  });
   const code = signal<RelayResults["devboxPair"]>();
   const failure = signal("");
   let closed = false;
@@ -28,7 +33,7 @@ export function DevboxPairing(props: {
       const invite = await host.call<RelayResults["devboxPair"]>(
         "relay",
         "devboxPair",
-        { hostId: props.hostId },
+        { hostId: target.id, updatedAt: target.updatedAt },
       );
       if (closed) {
         return;
@@ -59,7 +64,7 @@ export function DevboxPairing(props: {
   return (
     <Modal
       title={uiText("devboxPairPhone")}
-      subtitle={props.name}
+      subtitle={target.name}
       modalFocus
       onClose={props.onClose}
     >

@@ -1,4 +1,5 @@
 import { expect, test } from "nsh/test";
+import { connectionMessages } from "../src/i18n/messages/connection";
 import {
   localHostDetail,
   LocalHostError,
@@ -90,18 +91,23 @@ test("shouldShowLoadingSkeleton holds skeleton during desktop auto-start, deep-l
   ).toBe(false);
 });
 
-test("scannerDocument renders updated Remote access path and escapes HTML", () => {
-  const defaultHtml = scannerDocument("/*jsqr*/");
+test("scannerDocument distinguishes local and Devbox codes and escapes HTML", () => {
+  const defaultHtml = scannerDocument("/*jsqr*/", {
+    title: connectionMessages.connectScanComputerCode[0],
+    hint: connectionMessages.connectScannerPathHint[0],
+    close: "Close",
+  });
   expect(defaultHtml).toContain("Settings → Remote access");
-  expect(defaultHtml).not.toContain("Settings → Machines → Connect phone");
+  expect(defaultHtml).toContain("Settings → Machines → ⋯ → Pair phone");
 
   const localizedHtml = scannerDocument("/*jsqr*/", {
-    title: "扫描电脑上的二维码",
-    hint: "设置 → 手机远程连接",
+    title: connectionMessages.connectScanComputerCode[1],
+    hint: connectionMessages.connectScannerPathHint[1],
     close: "关闭",
   });
   expect(localizedHtml).toContain("<strong>扫描电脑上的二维码</strong>");
-  expect(localizedHtml).toContain("<small>设置 → 手机远程连接</small>");
+  expect(localizedHtml).toContain("设置 → 手机远程连接");
+  expect(localizedHtml).toContain("设置 → 机器 → ⋯ → 配对手机");
   expect(localizedHtml).toContain('<button type="button">关闭</button>');
 
   const escaped = scannerDocument("/*jsqr*/", {

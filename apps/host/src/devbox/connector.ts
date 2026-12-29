@@ -92,8 +92,20 @@ export function createDevboxConnector(
     if (context.deviceId !== undefined) {
       throw new Refusal("local_only", "Pair a phone from the local desktop");
     }
-    const target = await command(args.string("hostId"));
+    const hostId = args.string("hostId");
+    const updatedAt = args.integer("updatedAt");
+    function checkTarget(): void {
+      if (ssh.require(hostId).updatedAt !== updatedAt) {
+        throw new Refusal(
+          "ssh_host_changed",
+          "SSH host changed. Open pairing again.",
+        );
+      }
+    }
+    checkTarget();
+    const target = await command(hostId);
     const offer = parsePairingOffer(await requestOffer(target, "pair"));
+    checkTarget();
     if (!offer) {
       throw new Refusal("invalid_pairing", "Invalid Devbox pairing link");
     }

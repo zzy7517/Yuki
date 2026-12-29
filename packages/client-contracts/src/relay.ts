@@ -44,7 +44,7 @@ export interface DevboxRoute {
 }
 
 export interface RelayArgs {
-  devboxPair: { hostId: string };
+  devboxPair: { hostId: string; updatedAt: number };
   devbox: { hostId: string; pairedHostId?: string; fallback: boolean };
   status: Record<string, never>;
   devices: Record<string, never>;

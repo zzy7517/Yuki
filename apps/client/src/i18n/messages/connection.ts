@@ -71,7 +71,10 @@ export const connectionMessages = {
     "This device can't scan. Paste the pairing link from your computer.",
     "此设备无法扫码，请粘贴电脑上的配对链接。",
   ],
-  connectScannerPathHint: ["Settings → Remote access", "设置 → 手机远程连接"],
+  connectScannerPathHint: [
+    "This computer · Settings → Remote access\nDevbox · Settings → Machines → ⋯ → Pair phone",
+    "本机 · 设置 → 手机远程连接\nDevbox · 设置 → 机器 → ⋯ → 配对手机",
+  ],
   connectPastePairingLink: ["Paste pairing link", "粘贴配对链接"],
   connectPairingLink: ["Pairing link", "配对链接"],
   connectPairingLinkPlaceholder: ["yuki://pair?v=2...", "yuki://pair?v=2..."],
