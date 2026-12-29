@@ -197,19 +197,36 @@ test "DriverApprovalGate scopes approvals to (sessionId, turnId, requestId) and 
 }
 
 test "AcpRedactedStderr strips secrets and enforces 64 KiB cap" {
-    let raw = "Authorization: Bearer super_secret_jwt_12345\nCookie: sid=topsecret; csrftoken=abc\nSet-Cookie: session=xyz987\nkey=sk-proj-abcdefgh12345678\ntoken: \"my_secret_token\"\n{\"api_key\":\"json_secret_999\",\"authorization\":\"Bearer json_jwt_888\"}\nBearer another_tok_999\napi_key=ghp_1234567890abcdef\npat=github_pat_1234567890abcdef\n"
+    let raw = "Authorization: Bearer super_secret_jwt~tail_12345\nProxy-Authorization: Basic dXNlcjpwYXNz\nX-Api-Key: xak_secret_value\nCookie: sid=topsecret; csrftoken=abc\nSet-Cookie: session=xyz987\nhttps://alice:url_pass_999@example.com/api\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretpembody\n-----END RSA PRIVATE KEY-----\nkey=sk-proj-abcdefgh12345678\ntoken: \"my_secret\\\"escaped_tail\"\n{\"api_key\":\"json_secret_999\",\"x-api-key\":\"hdr_sec\",\"private-key\":\"pk_sec\",\"passwd\":\"pw_sec\",\"access_key\":\"ak_sec\"}\nBearer another_tok~999\napi_key=ghp_1234567890abcdef\npat=github_pat_1234567890abcdef\n"
     let clean = acp_redact_text(raw)
-    assert !clean.contains("super_secret_jwt_12345")
+    assert !clean.contains("super_secret_jwt")
+    assert !clean.contains("tail_12345")
+    assert !clean.contains("dXNlcjpwYXNz")
+    assert !clean.contains("xak_secret_value")
     assert !clean.contains("topsecret")
     assert !clean.contains("xyz987")
+    assert !clean.contains("url_pass_999")
+    assert !clean.contains("secretpembody")
     assert !clean.contains("sk-proj-abcdefgh12345678")
-    assert !clean.contains("my_secret_token")
+    assert !clean.contains("my_secret")
+    assert !clean.contains("escaped_tail")
     assert !clean.contains("json_secret_999")
-    assert !clean.contains("json_jwt_888")
-    assert !clean.contains("another_tok_999")
+    assert !clean.contains("hdr_sec")
+    assert !clean.contains("pk_sec")
+    assert !clean.contains("pw_sec")
+    assert !clean.contains("ak_sec")
+    assert !clean.contains("another_tok")
+    assert !clean.contains("~999")
     assert !clean.contains("ghp_1234567890abcdef")
     assert !clean.contains("github_pat_1234567890abcdef")
     assert clean.contains("[REDACTED]")
+    assert clean.contains("[REDACTED_PRIVATE_KEY]")
+    assert clean.contains("://[REDACTED]@example.com/api")
+
+    // Truncated PEM private key (no END marker) must also be redacted.
+    let trunc_pem = acp_redact_text("prefix\n-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0")
+    assert !trunc_pem.contains("MIIEvAIBADANBgkqhkiG9w0")
+    assert trunc_pem.contains("[REDACTED_PRIVATE_KEY]")
 
     // Verify 64 KiB hard cap.
     let buf = AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES)
@@ -346,5 +363,76 @@ done
         assert wait_pid_gone(grandchild_pid, 1500)
         // HostId reservation is released after reap.
         assert reg.reserved_host_ids().is_empty()
+    }
+}
+
+test "AcpClient answers stale permission and unknown agent RPC requests without deadlock and reaps child on clean EOF" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-rpc")?
+        defer tmp.close_quiet()
+
+        // Agent that sends:
+        // 1. An unknown agent->client request (`vendor/ping`) and blocks until it receives `-32601`.
+        // 2. A `session/request_permission` with mismatched sessionId and blocks until it receives `cancelled`.
+        // 3. Then completes the prompt and exits cleanly with code 0.
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"rpc-sess-1"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":"unk-1","method":"vendor/ping","params":{}}\n'
+      IFS= read -r r1
+      case "$r1" in
+        *'-32601'*)
+          printf '{"jsonrpc":"2.0","id":"bad-perm","method":"session/request_permission","params":{"sessionId":"other-session","toolCall":{"toolCallId":"tc-x","title":"x"},"options":[{"optionId":"allow","kind":"allow_once"}]}}\n'
+          IFS= read -r r2
+          case "$r2" in
+            *'"cancelled"'*)
+              printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+              exit 0
+              ;;
+          esac
+          ;;
+      esac
+      exit 7
+      ;;
+  esac
+done
+"#
+        let reg = DriverRegistry.new()
+        let req = acp_test_base_req("host-rpc", tmp.path())
+        let (cli, _) = AcpClient.spawn(mut reg, req, "/bin/sh", ["-c", script], 5000)?
+        let pid = cli.child_pid
+        let prompt_res = try cli.start_prompt("turn-rpc", "go")
+        if prompt_res is .Err(err) {
+            let (_, _) = AcpClient.cancel_and_reap(move cli, mut reg, "aborted", 100)
+            fail err
+        }
+
+        let saw_turn_end = false
+        let saw_exit_zero = false
+        let deadline = std.sys.Clock.now() + 4_000_000_000u64
+        while (!saw_turn_end || !saw_exit_zero) && std.sys.Clock.now() < deadline {
+            let evs = cli.poll_events(40)
+            for i in 0..evs.len() {
+                match evs[i].payload {
+                    .TurnEnded { status: "completed", .. } => saw_turn_end = true,
+                    .Exited { code: .Some(0), .. } => saw_exit_zero = true,
+                    _ => (),
+                }
+            }
+        }
+        assert saw_turn_end
+        assert saw_exit_zero
+        // Child was already reaped on EOF (no zombie).
+        assert wait_pid_gone(pid, 500)
+        let (receipt, _) = AcpClient.cancel_and_reap(move cli, mut reg, "disposed", 100)
+        assert receipt.status == "already_exited"
+        assert receipt.exit_code == .Some(0)
     }
 }

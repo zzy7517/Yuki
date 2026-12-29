@@ -49,8 +49,7 @@ priv fn acp_write_line(mut child: std.sys.IoChild, line: str) fails { ServerErro
     }
 }
 
-priv fn acp_try_send_cancel(mut child: std.sys.IoChild, native_id: str) -> bool {
-    let line = acp_encode_session_cancel(native_id)
+priv fn acp_try_write_line(mut child: std.sys.IoChild, line: str) -> bool {
     try {
         acp_write_line(mut child, line)?
         true
@@ -64,6 +63,19 @@ priv fn acp_try_send_cancel(mut child: std.sys.IoChild, native_id: str) -> bool 
         ServerError.Assertion { .. } => false,
         ServerError.Sqlite { .. } => false,
     }
+}
+
+priv fn acp_try_send_cancel(mut child: std.sys.IoChild, native_id: str) -> bool {
+    acp_try_write_line(mut child, acp_encode_session_cancel(native_id))
+}
+
+priv fn acp_reply_unhandled_request(mut child: std.sys.IoChild, id_raw: str, method: str) {
+    let reply = if method == "session/request_permission" {
+        acp_encode_permission_reply(id_raw, true, .None)
+    } else {
+        acp_encode_method_not_found(id_raw, method)
+    }
+    let _ = acp_try_write_line(mut child, reply)
 }
 
 priv fn acp_read_line_timeout(
@@ -231,7 +243,10 @@ pub fn AcpClient.spawn(
                     }
                     continue
                 },
-                .Request { .. } => continue,
+                .Request { id_raw, method, .. } => {
+                    acp_reply_unhandled_request(mut child, id_raw, method)
+                    continue
+                },
             }
         }
         .Ok(move got_caps)
@@ -312,7 +327,10 @@ pub fn AcpClient.spawn(
                         }
                         continue
                     },
-                    .Request { .. } => continue,
+                    .Request { id_raw, method, .. } => {
+                        acp_reply_unhandled_request(mut child, id_raw, method)
+                        continue
+                    },
                 }
             }
 
@@ -505,7 +523,13 @@ pub fn AcpClient.poll_events(
                     }
                     if move ev_opt is .Some(ev) {
                         events.push(move ev)
+                    } else {
+                        // Never leave an ACP agent blocked waiting for a permission reply when
+                        // there is no active turn or the sessionId does not match.
+                        acp_reply_unhandled_request(mut client.child, id_raw, method)
                     }
+                } else {
+                    acp_reply_unhandled_request(mut client.child, id_raw, method)
                 }
             },
             .Response { id_raw, result_raw, error_code, error_message, .. } => {
@@ -554,8 +578,10 @@ pub fn AcpClient.poll_events(
             events.push(client.machine.emit(.ProtocolError { detail: "unterminated ACP frame before EOF: $tail" }, now))
         }
         client.exited = true
+        // Wait briefly (bounded 250ms) so a child exiting right after closing stdout is
+        // reaped immediately and its exit code/signal is preserved without leaving a zombie.
         let exit_opt = try {
-            client.child.try_wait()?
+            client.child.wait_within(250_000_000u64)?
         } catch {
             std.sys.IoError { .. } => .None,
         }
@@ -973,30 +999,38 @@ pub fn acp_run_cli(
                         continue
                     },
                 }
-                match try AcpClient.spawn(mut registry, req, cmd_prog, cmd_args, timeout_ms) {
-                    .Ok((cli, init_evs)) => {
-                        let caps_json = cli.machine.capabilities.to_json()
-                        let sid_json = std.json.encode<str>(cli.host_id)
-                        let nid_json = std.json.encode<str>(cli.machine.native_id)
-                        let pid_val = cli.child_pid
-                        match move active_client {
-                            .Some(prev) => {
-                                let (_, prev_evs) = AcpClient.cancel_and_reap(move prev, mut registry, "disposed", 100u64)
-                                acp_cli_emit_events(prev_evs)
-                            },
-                            .None => (),
+                // Guard against silently killing an unrelated active session before spawning.
+                match move active_client {
+                    .Some(prev) => {
+                        let existing_id = prev.host_id.clone()
+                        active_client = .Some(move prev)
+                        if existing_id == req.host_id {
+                            acp_cli_reply_err(id_raw, -32006, "already_exists: hostId '$existing_id' already active")
+                        } else {
+                            acp_cli_reply_err(id_raw, -32007, "busy: session '$existing_id' is already active; dispose it first")
                         }
-                        active_client = .Some(move cli)
-                        acp_cli_reply_ok(
-                            id_raw,
-                            "{\"sessionId\":$sid_json,\"nativeId\":$nid_json,\"pid\":$pid_val,\"capabilities\":$caps_json}",
-                        )
-                        acp_cli_emit_events(init_evs)
                     },
-                    .Err(err) => {
-                        let msg = err.format()
-                        let code: i64 = if msg.contains("already_exists") { -32006 } else { -32005 }
-                        acp_cli_reply_err(id_raw, code, msg)
+                    .None => {
+                        match try AcpClient.spawn(mut registry, req, cmd_prog, cmd_args, timeout_ms) {
+                            .Ok((cli, init_evs)) => {
+                                let caps_json = cli.machine.capabilities.to_json()
+                                let sid_json = std.json.encode<str>(cli.host_id)
+                                let nid_json = std.json.encode<str>(cli.machine.native_id)
+                                let pid_val = cli.child_pid
+                                active_client = .Some(move cli)
+                                acp_cli_reply_ok(
+                                    id_raw,
+                                    "{\"sessionId\":$sid_json,\"nativeId\":$nid_json,\"pid\":$pid_val,\"capabilities\":$caps_json}",
+                                )
+                                acp_cli_emit_events(init_evs)
+                            },
+                            .Err(err) => {
+                                active_client = .None
+                                let msg = err.format()
+                                let code: i64 = if msg.contains("already_exists") { -32006 } else { -32005 }
+                                acp_cli_reply_err(id_raw, code, msg)
+                            },
+                        }
                     },
                 }
             } else if method == "driver.prompt" || method == "driver.answerApproval" || method == "driver.cancel" || method == "driver.dispose" {

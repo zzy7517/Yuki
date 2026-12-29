@@ -87,6 +87,40 @@ function writeJsonLine(payload: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
 }
 
+/** Strips bearer tokens, headers, PEM keys, URL credentials, API keys, and secret KV pairs. */
+export function redactAdapterSecrets(input: string): string {
+  return input
+    .replaceAll(
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gu,
+      "[REDACTED_PRIVATE_KEY]",
+    )
+    .replaceAll(/:\/\/[^/\s:@"'?#]+:[^/\s@"'?#]+@/gu, "://[REDACTED]@")
+    .replaceAll(
+      /\b(Proxy-Authorization|Authorization|X-Api-Key|Set-Cookie|Cookie)\s*:\s*[^\r\n]+/giu,
+      "$1: [REDACTED]",
+    )
+    .replaceAll(/\bBearer\s+[A-Za-z0-9._~+/=-]+/giu, "Bearer [REDACTED]")
+    .replaceAll(
+      /\b(?:sk-ant-|sk-proj-|sk-|github_pat_|gh[pousr]_|xox[baprs]-|AIza|AKIA|ASIA)[A-Za-z0-9._~+/=-]{6,}/gu,
+      "[REDACTED]",
+    )
+    .replaceAll(
+      /\b(proxy-authorization|authorization|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id_token|client[_-]?secret|private[_-]?key|access_key|secret|password|passwd|token)(["']?\s*[:=]\s*)(?:"(?:\\.|[^"\r\n])*"|'(?:\\.|[^'\r\n])*'|[A-Za-z0-9._~+/=-]+)/giu,
+      "$1$2[REDACTED]",
+    );
+}
+
+function sanitizeErrorShape(error: unknown): {
+  readonly code: number;
+  readonly message: string;
+} {
+  const shaped = shapeOf(error);
+  return {
+    code: shaped.code,
+    message: redactAdapterSecrets(shaped.message),
+  };
+}
+
 function toApprovalDecision(raw: unknown): ApprovalDecision {
   if (typeof raw === "string") {
     if (raw === "allow_once" || raw === "allow" || raw === "approve") {
@@ -331,6 +365,7 @@ export async function createOarAdapter(
   const startingHostIds = new Set<string>();
   const managed = new Map<string, ManagedSession>();
   let stopping = false;
+  const isStopping = (): boolean => stopping;
 
   const emitEvent = (
     session: ManagedSession,
@@ -405,7 +440,7 @@ export async function createOarAdapter(
           requestKind: raw.body.kind,
           callId: raw.id,
           title: raw.body.kind,
-          rawPayload: JSON.stringify(raw.body),
+          rawPayload: redactAdapterSecrets(JSON.stringify(raw.body)),
         });
         return;
       }
@@ -460,7 +495,10 @@ export async function createOarAdapter(
         } else if (ev.outcome.kind === "failed") {
           status = "failed";
         }
-        const error = ev.outcome.kind === "failed" ? ev.outcome.reason : null;
+        const error =
+          ev.outcome.kind === "failed"
+            ? redactAdapterSecrets(ev.outcome.reason)
+            : null;
         emitEvent(record, { kind: "turn_ended", turnId, status, error });
       }
     };
@@ -512,7 +550,7 @@ export async function createOarAdapter(
   const handleOpen = async (
     params: Record<string, unknown>,
   ): Promise<Record<string, unknown>> => {
-    if (stopping) {
+    if (isStopping()) {
       throw new Refused(ErrorCode.busy, "Adapter is stopping.");
     }
     const hostId = typeof params.hostId === "string" ? params.hostId : "";
@@ -538,6 +576,19 @@ export async function createOarAdapter(
     }
     startingHostIds.add(hostId);
     try {
+      // Clean up any stale dead entry before re-opening the same hostId so listeners & bridges never leak.
+      if (existing !== undefined && existing.dead) {
+        const oldCloseMcp = existing.closeLocalMcp;
+        existing.closeLocalMcp = undefined;
+        existing.unsubscribeEvents();
+        existing.unsubscribeRaw();
+        managed.delete(hostId);
+        await oldCloseMcp?.().catch(() => {});
+      }
+      if (isStopping()) {
+        throw new Refused(ErrorCode.busy, "Adapter is stopping.");
+      }
+
       let installation = parseInstallationParam(params.installation);
       if (installation === undefined) {
         const rt = services.registry.get(runtimeId);
@@ -548,6 +599,9 @@ export async function createOarAdapter(
           );
         }
         const probed = await rt.installation?.();
+        if (isStopping()) {
+          throw new Refused(ErrorCode.busy, "Adapter is stopping.");
+        }
         if (probed?.kind !== "available") {
           throw new Refused(
             ErrorCode.runtime_error,
@@ -585,8 +639,14 @@ export async function createOarAdapter(
       const plan = await prepareSession(prepInput);
       let openedSession: Session | undefined = undefined;
       try {
+        if (isStopping()) {
+          throw new Refused(ErrorCode.busy, "Adapter is stopping.");
+        }
         const launched = await plan.open();
         openedSession = launched.session;
+        if (isStopping()) {
+          throw new Refused(ErrorCode.busy, "Adapter is stopping.");
+        }
         const m = attachObservers(
           hostId,
           runtimeId,
@@ -661,12 +721,40 @@ export async function createOarAdapter(
       clearPendingApprovals(session);
       session.activeTurnId = turnId;
       emitEvent(session, { kind: "turn_started", turnId });
-      const res = await session.session.prompt(text);
+      let res: Awaited<ReturnType<Session["prompt"]>> | null = null;
+      try {
+        res = await session.session.prompt(text);
+      } catch (error) {
+        if (session.activeTurnId === turnId) {
+          session.activeTurnId = null;
+        }
+        clearPendingApprovals(session);
+        const safeMsg = redactAdapterSecrets(
+          error instanceof Error ? error.message : String(error),
+        );
+        emitEvent(session, {
+          kind: "turn_ended",
+          turnId,
+          status: "failed",
+          error: safeMsg,
+        });
+        throw new Refused(ErrorCode.runtime_error, safeMsg);
+      }
       if (res.kind === "rejected") {
-        session.activeTurnId = null;
+        if (session.activeTurnId === turnId) {
+          session.activeTurnId = null;
+        }
+        clearPendingApprovals(session);
+        const safeReason = redactAdapterSecrets(res.reason);
+        emitEvent(session, {
+          kind: "turn_ended",
+          turnId,
+          status: "failed",
+          error: safeReason,
+        });
         throw new Refused(
           ErrorCode.runtime_error,
-          `prompt rejected: ${res.reason}`,
+          `prompt rejected: ${safeReason}`,
         );
       }
       return { accepted: true, sessionId: session.hostId, turnId };
@@ -869,7 +957,7 @@ export async function runOarAdapterStdio(
         break;
       }
     } catch (error) {
-      writeJsonLine({ jsonrpc: "2.0", id, error: shapeOf(error) });
+      writeJsonLine({ jsonrpc: "2.0", id, error: sanitizeErrorShape(error) });
     }
   }
   await shutdown();

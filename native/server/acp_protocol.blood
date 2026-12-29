@@ -112,6 +112,7 @@ priv fn acp_is_token_char(b: u8) -> bool {
         || b == '_'
         || b == '-'
         || b == '.'
+        || b == '~'
         || b == '+'
         || b == '/'
         || b == '='
@@ -186,7 +187,30 @@ priv fn acp_match_kv_secret(src: str, pos: u64) -> Option<u64> {
     if pos > 0 && acp_is_ident_char(src.byte(pos - 1)) {
         return .None
     }
-    let keys: Vec<str> = ["authorization", "api_key", "apikey", "access_token", "refresh_token", "auth_token", "client_secret", "secret", "password", "token"]
+    let keys: Vec<str> = [
+        "proxy-authorization",
+        "authorization",
+        "x-api-key",
+        "api_key",
+        "api-key",
+        "apikey",
+        "access_token",
+        "access-token",
+        "refresh_token",
+        "refresh-token",
+        "auth_token",
+        "auth-token",
+        "id_token",
+        "client_secret",
+        "client-secret",
+        "private_key",
+        "private-key",
+        "access_key",
+        "secret",
+        "password",
+        "passwd",
+        "token",
+    ]
     for i in 0..keys.len() {
         let k = keys[i]
         if acp_match_ci_at(src, pos, k) {
@@ -205,16 +229,106 @@ priv fn acp_match_kv_secret(src: str, pos: u64) -> Option<u64> {
     .None
 }
 
-/// Redacts bearer tokens, Authorization headers, Cookie/Set-Cookie headers, API keys, and
-/// secret key-value assignments from diagnostic text.
+priv fn acp_match_pem_end(src: str, pos: u64) -> u64 {
+    if !acp_match_exact_at(src, pos, "-----BEGIN ") {
+        return 0
+    }
+    let line_end = acp_find_line_end(src, pos)
+    let hdr = src[pos..line_end]
+    if !hdr.contains("PRIVATE KEY-----") {
+        return 0
+    }
+    // Find matching `-----END ... PRIVATE KEY-----` or redact to end of buffer if truncated.
+    let i = line_end
+    while i < src.len() {
+        if acp_match_exact_at(src, i, "-----END ") {
+            let end_line = acp_find_line_end(src, i)
+            if src[i..end_line].contains("PRIVATE KEY-----") {
+                return end_line
+            }
+        }
+        i += 1
+    }
+    src.len()
+}
+
+priv fn acp_match_url_creds_end(src: str, pos: u64) -> u64 {
+    if !acp_match_exact_at(src, pos, "://") {
+        return 0
+    }
+    let i = pos + 3
+    let saw_colon = false
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '@' {
+            return if saw_colon && i > pos + 3 { i + 1 } else { 0 }
+        }
+        if b == ':' {
+            saw_colon = true
+            i += 1
+            continue
+        }
+        if b == '/' || b == '?' || b == '#' || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '"' || b == '\'' {
+            return 0
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn acp_find_closing_quote(src: str, start: u64, quote_ch: u8) -> u64 {
+    let q = start
+    while q < src.len() {
+        let b = src.byte(q)
+        if b == '\n' || b == '\r' {
+            break
+        }
+        if b == '\\' && q + 1 < src.len() {
+            q += 2
+            continue
+        }
+        if b == quote_ch {
+            break
+        }
+        q += 1
+    }
+    q
+}
+
+/// Redacts PEM private keys, URL credentials, bearer tokens, Authorization/Proxy-Authorization/
+/// X-Api-Key/Cookie/Set-Cookie headers, prefixed API keys, and secret key-value assignments.
 pub fn acp_redact_text(input: str) -> str {
     let out = std.bytes.Bytes.with_capacity(input.len())
     let n = input.len()
     let i: u64 = 0
     while i < n {
+        // PEM private key block (full or truncated)
+        let pem_end = acp_match_pem_end(input, i)
+        if pem_end > i {
+            out.push_str("[REDACTED_PRIVATE_KEY]")
+            i = pem_end
+            continue
+        }
+        // URL credentials: `://user:pass@` -> `://[REDACTED]@`
+        let url_end = acp_match_url_creds_end(input, i)
+        if url_end > i {
+            out.push_str("://[REDACTED]@")
+            i = url_end
+            continue
+        }
+        if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "proxy-authorization:") {
+            out.push_str("Proxy-Authorization: [REDACTED]")
+            i = acp_find_line_end(input, i + 20)
+            continue
+        }
         if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "authorization:") {
             out.push_str("Authorization: [REDACTED]")
             i = acp_find_line_end(input, i + 14)
+            continue
+        }
+        if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "x-api-key:") {
+            out.push_str("X-Api-Key: [REDACTED]")
+            i = acp_find_line_end(input, i + 10)
             continue
         }
         if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "set-cookie:") {
@@ -261,11 +375,7 @@ pub fn acp_redact_text(input: str) -> str {
                 j += 1
             }
             let val_end = if quoted {
-                let q = j
-                while q < n && input.byte(q) != quote_ch && input.byte(q) != '\n' && input.byte(q) != '\r' {
-                    q += 1
-                }
-                q
+                acp_find_closing_quote(input, j, quote_ch)
             } else {
                 acp_skip_token(input, j)
             }
@@ -594,6 +704,17 @@ pub fn acp_encode_permission_reply(rpc_id_raw: str, cancelled: bool, selected_op
             .None => out.push_str("{\"outcome\":\"cancelled\"}"),
         }
     }
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Encodes JSON-RPC `-32601 Method not found` error response for unsupported agent requests.
+pub fn acp_encode_method_not_found(rpc_id_raw: str, method: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(rpc_id_raw)
+    out.push_str(",\"error\":{\"code\":-32601,\"message\":")
+    out.push_str(std.json.encode<str>("unsupported agent request method '$method'"))
     out.push_str("}}")
     out.into_str_lossy()
 }
@@ -1011,6 +1132,12 @@ pub fn AcpSessionMachine.handle_permission_request(
     let .Some(doc) = doc_opt else {
         fail ServerError.Framing { detail: "empty permission request params" }
     }
+    // Reject permission requests explicitly addressed to a different native session.
+    if acp_json_opt_str(doc, "sessionId") is .Some(sid) {
+        if !sid.is_empty() && sid != m.native_id {
+            return .None
+        }
+    }
     let call_id = ""
     let title = ""
     if acp_json_opt_field(doc, "toolCall") is .Some(tc) {
@@ -1065,7 +1192,7 @@ pub fn AcpSessionMachine.handle_permission_request(
         kind: "approval",
         call_id,
         title,
-        raw_payload: params_raw.clone(),
+        raw_payload: acp_redact_text(params_raw),
     }, now_ms))
 }
 

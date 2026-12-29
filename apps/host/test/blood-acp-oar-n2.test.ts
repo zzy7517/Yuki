@@ -3,7 +3,11 @@ import {
   UnsupportedOptionError,
   type Runtime,
 } from "@botiverse/oar";
-import { createSessionKernel, sealSession } from "@botiverse/oar/kernel";
+import {
+  createSessionKernel,
+  sealSession,
+  type SessionKernel,
+} from "@botiverse/oar/kernel";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -19,7 +23,10 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createOarAdapter } from "../../remote/src/daemon/oar-adapter";
+import {
+  createOarAdapter,
+  redactAdapterSecrets,
+} from "../../remote/src/daemon/oar-adapter";
 
 const repoRoot = resolvePath(import.meta.dirname, "../../..");
 const bloodServerBin = join(repoRoot, "native/server/dist/yuki-server");
@@ -570,6 +577,17 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
     });
     expect(dupOpen.error?.code).toBe(-32_006);
 
+    // Opening a DIFFERENT hostId while a session is active must return -32007 (busy)
+    // and MUST NOT kill the active session.
+    const busyOpen = await client.call("driver.open", {
+      hostId: "host-acp-other",
+      runtimeId: "acp.mock",
+      cwd: workDir,
+      command: process.execPath,
+      args: [mockAcpAgentPath],
+    });
+    expect(busyOpen.error?.code).toBe(-32_007);
+
     const p1 = await client.call("driver.prompt", {
       sessionId: "host-acp-1",
       turnId: "turn-approve",
@@ -1089,5 +1107,222 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
     } finally {
       await adapter.close();
     }
+  });
+
+  it("oar-adapter handles shutdown-during-open, dead-session reopen, prompt throw recovery, and secret redaction", async () => {
+    const scratch = await mkdtemp(join(tmpdir(), "yuki-n2-oar-races-"));
+    tempDirs.push(scratch);
+    const workDir = join(scratch, "work");
+    await mkdir(workDir, { recursive: true });
+
+    // 1. Prompt throw unlocks activeTurnId, redacts secrets in error & rawPayload, and allows dead-session reopen.
+    let disposedCount = 0;
+    let promptCalls = 0;
+    const kernels: SessionKernel[] = [];
+    const flakyRt = defineRuntime({
+      id: "flaky-oar",
+      brand: { name: "Flaky OAR", icon: null },
+      execution: "in-process",
+      placement: "isolated",
+      installation: async () => ({
+        kind: "available",
+        via: "executable",
+        command: "flaky-oar",
+      }),
+      session: async (_inst, _options, context) => {
+        const k = createSessionKernel();
+        k.opened(context ?? { requested: "auto", placement: "isolated" });
+        kernels.push(k);
+        return sealSession({
+          id: k.sessionId,
+          capabilities: {
+            queue: { durable: false },
+            attribution: "none",
+            images: false,
+          },
+          prompt: async (input) => {
+            promptCalls++;
+            if (input === "throw-secret") {
+              throw new Error(
+                "upstream failed with Bearer tok~secret123 and https://u:pass99@host/x",
+              );
+            }
+            return k.control({ kind: "prompt", input }, () => {
+              k.request("toApp", {
+                kind: "approval",
+                native: { header: "Authorization: Bearer app_req_secret_77" },
+              });
+              k.frame({
+                type: "mock",
+                native: {},
+                events: [
+                  { kind: "text_delta", text: `ok:${input}` },
+                  { kind: "turn_ended", outcome: { kind: "completed" } },
+                ],
+              });
+              return { kind: "accepted" };
+            });
+          },
+          queue: async (input) =>
+            k.control({ kind: "queue", input }, () => ({
+              kind: "rejected",
+              code: "unsupported",
+              reason: "unused",
+            })),
+          abort: async () =>
+            k.control({ kind: "abort" }, () => ({ kind: "accepted" })),
+          dispose: async () => {
+            disposedCount++;
+            await k.dispose(async (req) => {
+              k.respond(req.id, { kind: "accepted" });
+            });
+          },
+          rawEvents: (obs, cur) => k.rawEvents(obs, cur),
+          records: () => k.records(),
+          graph: () => k.graph(),
+        });
+      },
+    });
+
+    const adapterEvents: Record<string, unknown>[] = [];
+    const adapter1 = await createOarAdapter({
+      root: join(scratch, "root-1"),
+      loginShell: false,
+      registry: {
+        get: (id) => (id === "flaky-oar" ? flakyRt : undefined),
+        list: () => [flakyRt],
+      },
+      onEvent: (ev) => {
+        adapterEvents.push(ev.payload);
+      },
+    });
+
+    try {
+      await adapter1.handleRequest("driver.open", {
+        hostId: "host-flaky",
+        runtimeId: "flaky-oar",
+        options: { cwd: workDir },
+      });
+      await expect(
+        adapter1.handleRequest("driver.prompt", {
+          sessionId: "host-flaky",
+          turnId: "turn-throw",
+          text: "throw-secret",
+        }),
+      ).rejects.toThrow(/Bearer \[REDACTED\]/u);
+
+      // Failed turn error emitted to observers must be redacted and activeTurnId must be unlocked.
+      const failedEnd = adapterEvents.find(
+        (p) => p.kind === "turn_ended" && p.turnId === "turn-throw",
+      );
+      expect(failedEnd?.status).toBe("failed");
+      expect(asString(failedEnd?.error)).not.toContain("tok~secret123");
+      expect(asString(failedEnd?.error)).not.toContain("pass99");
+
+      // Next prompt on the SAME session succeeds (proving activeTurnId was NOT stuck!).
+      const nextOk = await adapter1.handleRequest("driver.prompt", {
+        sessionId: "host-flaky",
+        turnId: "turn-recover",
+        text: "recovered",
+      });
+      expect(nextOk.accepted).toBe(true);
+      expect(promptCalls).toBe(2);
+
+      // Approval rawPayload must redact embedded Bearer tokens.
+      const appReq = adapterEvents.find((p) => p.kind === "app_request");
+      expect(asString(appReq?.rawPayload)).not.toContain("app_req_secret_77");
+      expect(asString(appReq?.rawPayload)).toContain("[REDACTED]");
+
+      // Mark first session spontaneously exited (dead === true), then re-open same hostId cleanly.
+      kernels[0]?.processExited(0, "done");
+      const reopened = await adapter1.handleRequest("driver.open", {
+        hostId: "host-flaky",
+        runtimeId: "flaky-oar",
+        options: { cwd: workDir },
+      });
+      expect(reopened.sessionId).toBe("host-flaky");
+    } finally {
+      await adapter1.close();
+    }
+
+    // 2. Shutdown-during-open MUST dispose the late-opened session without leaking.
+    const openEntered = Promise.withResolvers<void>();
+    const openRelease = Promise.withResolvers<void>();
+    let lateDisposed = false;
+    const slowOpenRt = defineRuntime({
+      id: "slow-open",
+      brand: { name: "Slow Open", icon: null },
+      execution: "in-process",
+      placement: "isolated",
+      installation: async () => ({
+        kind: "available",
+        via: "executable",
+        command: "slow-open",
+      }),
+      session: async (_inst, _options, context) => {
+        openEntered.resolve();
+        await openRelease.promise;
+        const k = createSessionKernel();
+        k.opened(context ?? { requested: "auto", placement: "isolated" });
+        return sealSession({
+          id: k.sessionId,
+          capabilities: {
+            queue: { durable: false },
+            attribution: "none",
+            images: false,
+          },
+          prompt: async (input) =>
+            k.control({ kind: "prompt", input }, () => ({ kind: "accepted" })),
+          queue: async (input) =>
+            k.control({ kind: "queue", input }, () => ({
+              kind: "rejected",
+              code: "unsupported",
+              reason: "unused",
+            })),
+          abort: async () =>
+            k.control({ kind: "abort" }, () => ({ kind: "accepted" })),
+          dispose: async () => {
+            lateDisposed = true;
+            await k.dispose(async (req) => {
+              k.respond(req.id, { kind: "accepted" });
+            });
+          },
+          rawEvents: (obs, cur) => k.rawEvents(obs, cur),
+          records: () => k.records(),
+          graph: () => k.graph(),
+        });
+      },
+    });
+
+    const adapter2 = await createOarAdapter({
+      root: join(scratch, "root-2"),
+      loginShell: false,
+      registry: {
+        get: (id) => (id === "slow-open" ? slowOpenRt : undefined),
+        list: () => [slowOpenRt],
+      },
+    });
+
+    const openPromise = adapter2.handleRequest("driver.open", {
+      hostId: "host-slow-open",
+      runtimeId: "slow-open",
+      options: { cwd: workDir },
+    });
+    await openEntered.promise;
+    await adapter2.close();
+    openRelease.resolve();
+    await expect(openPromise).rejects.toThrow(/stopping/iu);
+    expect(lateDisposed).toBe(true);
+    expect(disposedCount).toBeGreaterThanOrEqual(1);
+
+    // Verify helper redacts PEM, URL creds, Proxy-Authorization, X-Api-Key, and Bearer ~ tail.
+    const clean = redactAdapterSecrets(
+      "https://bob:pw123@h/p\n-----BEGIN PRIVATE KEY-----\nSECRET_KEY\n-----END PRIVATE KEY-----\nProxy-Authorization: Basic abc\nX-Api-Key: k999\nBearer a~b",
+    );
+    expect(clean).not.toContain("pw123");
+    expect(clean).not.toContain("SECRET_KEY");
+    expect(clean).not.toContain("Basic abc");
+    expect(clean).not.toContain("k999");
+    expect(clean).not.toContain("a~b");
   });
 });
