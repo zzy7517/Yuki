@@ -22,13 +22,18 @@ import { assert, describe, expect, it, vi } from "vitest";
 import { taskFromDraft } from "../src/tasks/creation";
 import { landingStatus, TaskDrafts } from "../src/tasks/drafts";
 import { TaskGraph, type GraphEdge, type GraphTask } from "../src/tasks/graph";
+import { BugReviews } from "../src/tasks/bug-review";
 import { TaskQuestions } from "../src/tasks/questions";
 import { TaskRunStore } from "../src/tasks/runs";
+import { TaskRunner } from "../src/tasks/runner";
+import { TaskStore } from "../src/tasks/store";
+import type { SessionRecord } from "../src/sessions/record";
 import { toolsOf } from "./tools";
 import {
   CLAUDE,
   World,
   gated,
+  puppet,
   registryOf,
   runtimeOf,
   section,
@@ -1068,6 +1073,476 @@ describe("TaskRunner ask_user wake guard (V-53)", () => {
       parentAsked.open();
       allowParentEnd.open();
       peerReported.open();
+      await world.stop();
+    }
+  }, 20_000);
+});
+
+describe("TaskRunner lifecycle invariants (T1)", () => {
+  it("keeps identical tasks.create and tasks.rerun requests idempotent by clientMutationId", async () => {
+    let runAttempts = 0;
+    const world = await World.start({
+      runtimes: registryOf(
+        runtimeOf("claude", (turn) => {
+          runAttempts += 1;
+          turn.say(`Attempt ${String(runAttempts)}.`);
+        }),
+      ),
+    });
+    try {
+      const repoDir = join(world.dataDir, "repo-t1-idempotent");
+      initGitRepo(repoDir);
+      const { project } = await world.project(repoDir);
+      const worker = await world.agent("Worker", "claude");
+
+      const createArgs = {
+        projectId: project.id,
+        clientMutationId: "t1-create-once",
+        tasks: [{ title: "Idempotent task", assignee: worker.id }],
+      };
+      const [firstCreate, secondCreate] = await Promise.all([
+        world.call<TaskResults["create"]>("tasks", "create", createArgs),
+        world.call<TaskResults["create"]>("tasks", "create", createArgs),
+      ]);
+      const created = expectPresent(firstCreate.tasks[0]);
+      expect(expectPresent(secondCreate.tasks[0]).id).toBe(created.id);
+      const replayCreate = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        createArgs,
+      );
+      expect(expectPresent(replayCreate.tasks[0]).id).toBe(created.id);
+
+      await world.follow(`tasks.${created.id}`);
+      const run1 = await waitRun(world, created.id, "completed", 0);
+
+      const rerunArgs = {
+        taskId: created.id,
+        clientMutationId: "t1-rerun-once",
+      };
+      const firstRerun = await world.call<TaskResults["rerun"]>(
+        "tasks",
+        "rerun",
+        rerunArgs,
+      );
+      const replayRerun = await world.call<TaskResults["rerun"]>(
+        "tasks",
+        "rerun",
+        rerunArgs,
+      );
+      expect(replayRerun.run.id).toBe(firstRerun.run.id);
+
+      const run2 = await waitRun(world, created.id, "completed", 1);
+      expect(run2.id).toBe(firstRerun.run.id);
+      expect(run2.id).not.toBe(run1.id);
+      expect(taskRuns(world, created.id)).toHaveLength(2);
+      expect(runAttempts).toBe(2);
+    } finally {
+      await world.stop();
+    }
+  }, 20_000);
+
+  it("drops stale late transitions and late tool submissions from an older or ended run", async () => {
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+    });
+    try {
+      const repoDir = join(world.dataDir, "repo-t1-stale");
+      initGitRepo(repoDir);
+      const { project } = await world.project(repoDir);
+      const worker = await world.agent("Worker", "claude");
+
+      const { tasks } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [{ title: "Stale run guard", assignee: worker.id }],
+        },
+      );
+      const created = expectPresent(tasks[0]);
+      await world.follow(`tasks.${created.id}`);
+      const run1 = await waitRun(world, created.id, "completed", 0);
+
+      const runs = new TaskRunStore(world.host.store);
+      // Forward-only terminal guards drop every late write from the older run.
+      expect(runs.start(run1.id)).toBe(false);
+      expect(runs.running(run1.id)).toBe(false);
+      expect(
+        runs.finish(run1.id, "failed", "stale late error"),
+      ).toBeUndefined();
+      expect(
+        runs.finish(run1.id, "interrupted", "stale cancel"),
+      ).toBeUndefined();
+      expect(runs.get(run1.id)).toMatchObject({
+        id: run1.id,
+        status: "completed",
+        error: null,
+      });
+
+      // Interrupting an already-ended run is refused without altering task/run state.
+      await expect(
+        world.call("tasks", "interrupt", {
+          taskId: created.id,
+          runId: run1.id,
+        }),
+      ).rejects.toThrow(/already ended/iu);
+
+      // A newer run gets a distinct run ID and completes cleanly while run #1 stays intact.
+      const rerun = await world.call<TaskResults["rerun"]>("tasks", "rerun", {
+        taskId: created.id,
+      });
+      const run2 = await waitRun(world, created.id, "completed", 1);
+      expect(run2.id).toBe(rerun.run.id);
+      expect(run2.id).not.toBe(run1.id);
+      expect(run2.sessionId).not.toBe(run1.sessionId);
+      expect(runs.get(run1.id)?.status).toBe("completed");
+    } finally {
+      await world.stop();
+    }
+  }, 20_000);
+
+  it("handles interleaved cancel vs completion cleanly without double-finishing or leaking auto-review", async () => {
+    const turnStarted = latch();
+    const allowFinish = latch();
+    const actor = puppet("claude");
+    actor.play(async (emit) => {
+      emit({
+        type: "message_start",
+        messageId: "m-1",
+        role: "assistant",
+      });
+      emit({
+        type: "text_delta",
+        messageId: "m-1",
+        delta: "Working on deliverable.",
+      });
+      turnStarted.open();
+      await allowFinish.wait;
+      emit({
+        type: "message_end",
+        messageId: "m-1",
+        role: "assistant",
+        stopReason: "stop",
+      });
+      emit({ type: "turn_end", status: "completed" });
+    });
+    const world = await World.start({
+      runtimes: registryOf(actor.runtime),
+    });
+    try {
+      const repoDir = join(world.dataDir, "repo-t1-interleaved");
+      initGitRepo(repoDir);
+      const { project } = await world.project(repoDir);
+      const worker = await world.agent("Worker", "claude");
+
+      const { tasks } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [{ title: "Interleaved cancel", assignee: worker.id }],
+        },
+      );
+      const created = expectPresent(tasks[0]);
+      await world.follow(`tasks.${created.id}`);
+      const run1 = await waitRun(world, created.id, "running", 0);
+      await turnStarted.wait;
+
+      // User interrupts while the turn is active; runtime rejects abort and emits completed right after.
+      await world.call("tasks", "interrupt", {
+        taskId: created.id,
+        runId: run1.id,
+      });
+      allowFinish.open();
+
+      await until(() => {
+        const current = taskRuns(world, created.id)[0];
+        return (
+          current !== undefined &&
+          (current.status === "completed" || current.status === "interrupted")
+        );
+      }, "run #1 to settle once");
+
+      const settled = expectPresent(taskRuns(world, created.id)[0]);
+      const board = world.host.product.tasks.board;
+      const terminalEvents = board
+        .activity(created.id)
+        .filter(
+          (entry) =>
+            entry.runId === run1.id &&
+            (entry.kind === "run_completed" ||
+              entry.kind === "run_interrupted" ||
+              entry.kind === "run_failed"),
+        );
+      expect(terminalEvents).toHaveLength(1);
+      // Interrupted turn must never auto-promote to in_review even if the runtime completed concurrently.
+      expect(board.detail(created.id)?.status).toBe("in_progress");
+      expect(settled.status).toBe("interrupted");
+      await expect(
+        world.call("tasks", "interrupt", {
+          taskId: created.id,
+          runId: run1.id,
+        }),
+      ).rejects.toThrow(/already ended/iu);
+    } finally {
+      allowFinish.open();
+      await world.stop();
+    }
+  }, 20_000);
+
+  it("waits on machine_offline via standing(machineId) and resumes remote runs after restart", async () => {
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+      taskRuns: false,
+    });
+    try {
+      const repoDir = join(world.dataDir, "repo-t1-remote");
+      initGitRepo(repoDir);
+      const { project } = await world.project(repoDir);
+      const worker = await world.agent("Worker", "claude");
+      const board = world.host.product.tasks.board;
+      const runs = new TaskRunStore(world.host.store);
+      const { tasks } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [{ title: "Remote standing task", assignee: worker.id }],
+        },
+      );
+      const task = expectPresent(tasks[0]);
+      const conversationId = expectPresent(task.executionConversationId);
+
+      let remoteStanding: "online" | "trying" | "down" = "down";
+      const standingListeners = new Set<() => void>();
+      const setStanding = (next: "online" | "trying" | "down"): void => {
+        remoteStanding = next;
+        for (const listener of standingListeners) {
+          listener();
+        }
+      };
+
+      const resumedRunIds: string[] = [];
+      const resumedSessionIds: string[] = [];
+      const startedSessions: string[] = [];
+      const remoteSessionRecord: SessionRecord = {
+        id: "sess-remote-1",
+        agentId: worker.id,
+        conversationId,
+        projectId: null,
+        taskId: task.id,
+        purpose: "task",
+        runtime: "claude",
+        nativeId: "native-remote-1",
+        cwd: repoDir,
+        model: null,
+        retired: false,
+        createdAt: 0,
+        updatedAt: 0,
+        lastSeq: 0,
+        context: null,
+        remoteSeq: null,
+      };
+      const baseSessions = world.host.product.sessions;
+
+      const runner = new TaskRunner({
+        store: world.host.store,
+        dataDir: world.dataDir,
+        chats: {
+          reserveReply: () => undefined,
+          reviewChat: () => {
+            throw new Error("unused");
+          },
+        },
+        reviews: new BugReviews(world.host.store),
+        engine: world.host.product.engine,
+        board,
+        tasks: new TaskStore(world.host.store),
+        branchPrefix: () => "yuki",
+        cleanup: {
+          releaseTask: async () => ({
+            id: "c",
+            trigger: "finished",
+            startedAt: 0,
+            finishedAt: 0,
+            counts: { removed: 0, kept: 0, failed: 0 },
+            rows: [],
+          }),
+          run: async () => ({
+            id: "c",
+            trigger: "linked",
+            startedAt: 0,
+            finishedAt: 0,
+            counts: { removed: 0, kept: 0, failed: 0 },
+            rows: [],
+          }),
+          taking: () => false,
+          schedule: () => undefined,
+        },
+        runs,
+        agents: {
+          get: (id) =>
+            id === worker.id
+              ? {
+                  id: worker.id,
+                  name: "Worker",
+                  instructions: "",
+                  persona: "",
+                  runtime: "claude",
+                  model: null,
+                  thinkingLevel: null,
+                  machineId: "remote-ssh-1",
+                  systemRole: null,
+                  avatarSeed: null,
+                  avatarSeeds: [],
+                  createdAt: 0,
+                  updatedAt: 0,
+                }
+              : undefined,
+        },
+        attachments: world.host.product.attachments,
+        machine: () => ({
+          id: "primary-local",
+          kind: "primary",
+          name: "Local",
+          status: "online",
+          fingerprint: null,
+          home: null,
+          os: null,
+          createdAt: 0,
+          lastSeenAt: null,
+        }),
+        machineOf: (): never => {
+          throw new Error("unexpected machineOf");
+        },
+        projects: {
+          get: (id) =>
+            id === project.id
+              ? {
+                  id: project.id,
+                  name: project.name,
+                  mode: "local",
+                  machineId: "remote-ssh-1",
+                  archived: false,
+                  description: "",
+                  directories: [],
+                  repos: [],
+                  checkouts: [],
+                }
+              : undefined,
+        },
+        conversations: {
+          get: (id) => world.host.product.engine.conversations.get(id),
+        },
+        sessions: {
+          ensure: baseSessions.ensure.bind(baseSessions),
+          open: baseSessions.open.bind(baseSessions),
+          get: (id) =>
+            id === remoteSessionRecord.id ? remoteSessionRecord : undefined,
+          resumeTask: async (session, _agent, runId) => {
+            resumedRunIds.push(runId);
+            resumedSessionIds.push(session.id);
+            return { gone: true, why: "session-ended-on-remote" };
+          },
+          recoverUsage: async () => undefined,
+          runOver: () => undefined,
+          detachRemote: () => () => undefined,
+          refusedOf: async () => {
+            startedSessions.push("refusedOf");
+            return { mcpServers: "unsupported" };
+          },
+          takesImages: async () => false,
+          isDaemonHosted: () => false,
+          isLocalBrokerOnline: () => false,
+        },
+        ssh: {
+          machineOf: (machineId) =>
+            machineId === "remote-ssh-1" ? { id: machineId } : undefined,
+          standing: (machineId) =>
+            machineId === "remote-ssh-1" ? remoteStanding : "down",
+          onChange: (handler) => {
+            standingListeners.add(handler);
+            return () => {
+              standingListeners.delete(handler);
+            };
+          },
+        },
+        runtimeLabel: (id) => id,
+        isFreeChat: () => false,
+        alreadyDelivered: () => false,
+        post: () => undefined,
+        warn: () => undefined,
+        reactToResults: () => false,
+      });
+
+      // 1. Offline wait: queued run on remote machine waits while standing is "down" or "trying".
+      const offlineRun = runs.create(
+        task.id,
+        "remote-ssh-1",
+        null,
+        null,
+        false,
+      );
+      runner.attach();
+      expect(runs.get(offlineRun.id)).toMatchObject({
+        status: "queued",
+        queueReason: "machine_offline",
+      });
+      setStanding("trying");
+      expect(runs.get(offlineRun.id)).toMatchObject({
+        status: "queued",
+        queueReason: "machine_offline",
+      });
+      runner.interrupt(task.id, offlineRun.id);
+      expect(runs.get(offlineRun.id)?.status).toBe("interrupted");
+      expect(startedSessions).toEqual([]);
+
+      // 2. Remote resume after restart: running SSH run survives recover(), waits on "trying",
+      // and reattaches via resumeTask once standing becomes "online".
+      await runner.detach();
+      const remoteRun = runs.create(task.id, "remote-ssh-1", null, null, false);
+      runs.start(remoteRun.id);
+      runs.setSession(remoteRun.id, remoteSessionRecord.id, repoDir);
+      runs.running(remoteRun.id);
+
+      setStanding("trying");
+      runner.recover();
+      expect(runs.get(remoteRun.id)?.status).toBe("running");
+
+      runner.attach();
+      expect(resumedRunIds).toEqual([]);
+      expect(runs.get(remoteRun.id)?.status).toBe("running");
+
+      setStanding("online");
+      await until(
+        () => resumedRunIds.includes(remoteRun.id),
+        "remote run to be resumed after SSH standing becomes online",
+      );
+      expect(resumedRunIds).toEqual([remoteRun.id]);
+      expect(resumedSessionIds).toEqual([remoteSessionRecord.id]);
+      await runner.settled(remoteRun.id);
+      await runner.detach();
+
+      // 3. Remote run whose SSH machine goes "down" after restart settles as interrupted.
+      const unreachableRun = runs.create(
+        task.id,
+        "remote-ssh-1",
+        null,
+        null,
+        false,
+      );
+      runs.start(unreachableRun.id);
+      runs.setSession(unreachableRun.id, remoteSessionRecord.id, repoDir);
+      runs.running(unreachableRun.id);
+      setStanding("trying");
+      runner.recover();
+      runner.attach();
+      setStanding("down");
+      expect(runs.get(unreachableRun.id)?.status).toBe("interrupted");
+      expect(resumedRunIds).toEqual([remoteRun.id]);
+      await runner.detach();
+    } finally {
       await world.stop();
     }
   }, 20_000);

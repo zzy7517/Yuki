@@ -42,9 +42,15 @@ import {
   type TaskActor,
   type TaskBaseSyncView,
   type MessageView,
-  type TaskQueueReason,
 } from "@yuki/client-contracts";
-import { workspaceBusy } from "./bug-review-gate";
+import {
+  evaluateAwayStanding,
+  evaluatePendingStart,
+  evaluateQueuedRun,
+  evaluateRecovery,
+  resolveRunSettlement,
+  type RecoveryDecision,
+} from "./lifecycle";
 import type { BugReviews } from "./bug-review";
 import type { TaskChats } from "./chats";
 import { joinedReplyOf } from "../conversations/joined-replies";
@@ -362,27 +368,32 @@ export class TaskRunner implements TaskRuns {
         continue;
       }
       const machineId = run.machineId;
-      if (!this.#survivesRestart(machineId)) {
-        this.#away.delete(runId);
-        continue;
-      }
-      const standing = this.#elsewhere(machineId)
+      const survivesRestart = this.#survivesRestart(machineId);
+      const isRemoteMachine = this.#elsewhere(machineId);
+      const standing = isRemoteMachine
         ? (this.#deps.ssh?.standing(machineId) ?? "down")
         : (this.#deps.localDaemon?.standing() ??
           (this.#deps.sessions.isLocalBrokerOnline() ? "online" : "down"));
-      if (standing === "trying") {
+      const decision = evaluateAwayStanding({
+        runStatus: run.status,
+        survivesRestart,
+        isRemoteMachine,
+        standing,
+        role: run.role,
+        isExecutorLane: run.agentId === null,
+        hasSessionId: run.sessionId !== null,
+        reported: run.reported,
+        asked: run.asked,
+      });
+      if (decision.action === "drop") {
+        this.#away.delete(runId);
+        continue;
+      }
+      if (decision.action === "wait") {
         continue;
       }
       this.#away.delete(runId);
-      if (standing === "down") {
-        const continuable =
-          !this.#elsewhere(machineId) &&
-          run.status === "running" &&
-          run.role === "executor" &&
-          run.agentId === null &&
-          run.sessionId !== null &&
-          !run.reported &&
-          !run.asked;
+      if (decision.action === "interrupt_away") {
         if (
           this.#deps.runs.finish(run.id, "interrupted", MACHINE_AWAY_TEXT) !==
           undefined
@@ -394,7 +405,7 @@ export class TaskRunner implements TaskRuns {
             body: MACHINE_AWAY_TEXT,
           });
         }
-        if (continuable) {
+        if (decision.checkContinuation) {
           this.#maybeContinueInterruptedTask(run.id);
         }
         continue;
@@ -449,43 +460,36 @@ export class TaskRunner implements TaskRuns {
    * their machines are linked (`#lookAgain`).
    */
   recover(): void {
-    const goesOn = (run: RunRecord): boolean => {
-      if (!this.#survivesRestart(run.machineId)) {
-        return false;
-      }
-      // On primary machine with local broker, only keep runs if the existing broker is alive or connecting.
-      if (
-        !this.#elsewhere(run.machineId) &&
-        !this.#deps.sessions.isLocalBrokerOnline() &&
-        this.#deps.localDaemon?.standing() !== "trying"
-      ) {
-        return false;
-      }
-      if (run.status === "running") {
-        return true;
-      }
-      // A daemon-hosted `starting` run can only resume if its daemon session already opened.
-      if (run.status === "starting" && run.sessionId !== null) {
-        const session = this.#deps.sessions.get(run.sessionId);
-        return session?.nativeId != null;
-      }
-      return false;
+    const recoveryOf = (run: RunRecord): RecoveryDecision => {
+      const hasSessionId = run.sessionId !== null;
+      const nativeId =
+        run.sessionId === null
+          ? null
+          : (this.#deps.sessions.get(run.sessionId)?.nativeId ?? null);
+      const hasNativeSession = nativeId !== null;
+      return evaluateRecovery({
+        runStatus: run.status,
+        role: run.role,
+        isExecutorLane: run.agentId === null,
+        survivesRestart: this.#survivesRestart(run.machineId),
+        isRemoteMachine: this.#elsewhere(run.machineId),
+        localDaemonOnline: this.#deps.sessions.isLocalBrokerOnline(),
+        localDaemonStanding: this.#deps.localDaemon?.standing() ?? "down",
+        hasSessionId,
+        hasNativeSession,
+        reported: run.reported,
+        asked: run.asked,
+      });
     };
+    const goesOn = (run: RunRecord): boolean =>
+      recoveryOf(run).action === "track_away";
     // Capture crashed daemon-hosted running executor runs (e.g. local SessionBroker
     // killed or machine rebooted) before `runs.recover()` settles them as failed.
     // Non-daemon in-process runs settle as failed without spawning an automatic rerun.
     const crashedRunIds: string[] = [];
     for (const run of this.#deps.runs.open()) {
-      if (
-        !goesOn(run) &&
-        this.#survivesRestart(run.machineId) &&
-        run.status === "running" &&
-        run.role === "executor" &&
-        run.agentId === null &&
-        run.sessionId !== null &&
-        !run.reported &&
-        !run.asked
-      ) {
+      const decision = recoveryOf(run);
+      if (decision.action === "fail_restart" && decision.checkContinuation) {
         crashedRunIds.push(run.id);
       }
     }
@@ -1027,44 +1031,34 @@ export class TaskRunner implements TaskRuns {
     lane: Lane & { fresh: number },
     graph: TaskGraph,
   ): "hold" | "discard" | { continuation: RunRecord | undefined } {
-    if (this.#openIn(lane).length > 0) {
-      return "hold";
-    }
-    const task = this.#deps.tasks.get(lane.taskId);
-    if (task === undefined || task.archivedAt !== null) {
-      return "discard";
-    }
-    const { agentId } = lane;
-    const continuation = lane.fresh
+    const hasOpenRunInLane = this.#openIn(lane).length > 0;
+    const task = hasOpenRunInLane
       ? undefined
-      : this.#deps.runs.lastSessionOf(task.id, agentId);
-    // Reviewers may answer regardless of task status.
-    if (agentId !== null) {
-      return { continuation };
+      : this.#deps.tasks.get(lane.taskId);
+    const { agentId } = lane;
+    const continuation =
+      task === undefined || lane.fresh !== 0
+        ? undefined
+        : this.#deps.runs.lastSessionOf(task.id, agentId);
+    const decision = evaluatePendingStart({
+      hasOpenRunInLane,
+      taskExists: task !== undefined,
+      taskArchived: task !== undefined && task.archivedAt !== null,
+      isReviewerLane: agentId !== null,
+      derivesStatus: task !== undefined && graph.derivesStatus(task.id),
+      taskStatus: task?.status ?? "backlog",
+      waitingForQuestion:
+        task !== undefined && this.#deps.waitingForQuestion?.(task.id) === true,
+      blockedByDependency:
+        task !== undefined && this.#deps.board.blockedByDependency(task),
+      depGate: task === undefined ? "resolved" : graph.gate(task.id).state,
+      hasContinuationSession: continuation !== undefined,
+    });
+    if (decision.action === "hold") {
+      return "hold";
     }
-    if (graph.derivesStatus(task.id)) {
+    if (decision.action === "discard") {
       return "discard";
-    }
-    if (task.status === "later") {
-      return "hold";
-    }
-    if (!workable(task.status)) {
-      return "discard";
-    }
-    if (this.#deps.waitingForQuestion?.(task.id) === true) {
-      return "hold";
-    }
-    // Several blocks can lift in one pass. Leave each restart to the board until
-    // its own status has changed; a manually blocked task can have a broken gate too.
-    if (this.#deps.board.blockedByDependency(task)) {
-      return "hold";
-    }
-    if (
-      !continuation &&
-      task.status === "blocked" &&
-      graph.gate(task.id).state === "broken"
-    ) {
-      return "hold";
     }
     return { continuation };
   }
@@ -1633,46 +1627,41 @@ export class TaskRunner implements TaskRuns {
       if (run.role === "bug_review") {
         this.#watchReview(run);
       }
-      if (run.agentId === null && graph.derivesStatus(run.taskId)) {
+      const gate = run.waitsForDeps ? graph.gate(run.taskId) : undefined;
+      const machine = this.#machineOf(run.machineId);
+      const isRemoteMachine =
+        machine !== undefined && this.#elsewhere(machine.id);
+      const { ownerId, sharedTaskIds } = this.#deps.reviews.workspaceScope(
+        run.taskId,
+      );
+      const decision = evaluateQueuedRun({
+        isExecutorLane: run.agentId === null,
+        derivesStatus: graph.derivesStatus(run.taskId),
+        waitsForDeps: run.waitsForDeps,
+        depGate: gate?.state ?? "resolved",
+        laneBusy: runs.busy(run, sharedTaskIds),
+        reviewGuarded: this.#deps.reviews.guarded(ownerId),
+        cleanupTaking: this.#deps.cleanup.taking(ownerId),
+        machineKnown: machine !== undefined,
+        isRemoteMachine,
+        machineStanding:
+          machine !== undefined && isRemoteMachine
+            ? (this.#deps.ssh?.standing(machine.id) ?? "down")
+            : "online",
+      });
+      if (decision.kind === "withdraw_plan") {
         // An executor queued before a task became a plan should have been withdrawn
         // (its `subtask` entries say why).
         this.withdraw(run.taskId, "plan");
         continue;
       }
-      const gate = run.waitsForDeps ? graph.gate(run.taskId) : undefined;
-      if (gate?.state === "broken") {
+      if (decision.kind === "block_cancelled_dep") {
         // It will never start on its own: the board blocks the task and withdraws this run.
         board.blockOnCancelled(run.taskId);
         continue;
       }
-      const machine = this.#machineOf(run.machineId);
-      let reason: TaskQueueReason | null = null;
-      // Busy is a run of the lane going, and a worktree of the task being taken away under it:
-      // `runs.start` is what the rules' own question (`running`) reads, and this question and
-      // that one are each asked and answered in one breath (`cleanup.ts`, `#takeOne`), so a run
-      // and a removal never find the worktree free at the same time.
-      const { ownerId, sharedTaskIds } = this.#deps.reviews.workspaceScope(
-        run.taskId,
-      );
-      if (
-        workspaceBusy(
-          runs.busy(run, sharedTaskIds),
-          this.#deps.reviews.guarded(ownerId),
-          this.#deps.cleanup.taking(ownerId),
-        )
-      ) {
-        reason = "task_busy";
-      } else if (gate?.state === "waiting") {
-        reason = "waiting_deps";
-      } else if (
-        machine === undefined ||
-        (this.#elsewhere(machine.id) &&
-          this.#deps.ssh?.standing(machine.id) !== "online")
-      ) {
-        reason = "machine_offline";
-      }
-      if (reason !== null) {
-        if (runs.setQueueReason(run.id, reason)) {
+      if (decision.kind === "wait") {
+        if (runs.setQueueReason(run.id, decision.reason)) {
           board.runEvent(run.taskId);
         }
         continue;
@@ -1838,12 +1827,26 @@ export class TaskRunner implements TaskRuns {
     live: TaskConversation,
     ended: Ended,
   ): Promise<void> {
+    const settlementBase = {
+      remote: live.remote,
+      opened: live.opened,
+      closing: this.#closing,
+      stopped: live.stopped,
+      endedStatus: ended.status,
+      hasEndedError: ended.error !== undefined,
+      reported: live.reported,
+      asked: live.asked,
+      inputStarted: live.inputStarted,
+      resumedGone: live.resumedGone,
+      role: run.role,
+      isExecutorLane: run.agentId === null,
+      runStatus: run.status,
+    } as const;
     if (
-      live.remote &&
-      live.opened &&
-      ended.status === "interrupted" &&
-      live.stopped === undefined &&
-      this.#closing
+      resolveRunSettlement({
+        ...settlementBase,
+        hasReviewVerifyError: false,
+      }).action === "detach_leave_running"
     ) {
       // The host stopped under a run that goes on on its machine: the run is left as it stands,
       // going there, for the host that starts after to take up (`detach`, `recover`).
@@ -1854,30 +1857,50 @@ export class TaskRunner implements TaskRuns {
       run.role === "bug_review"
         ? (this.#deps.reviews.parentOf(run.taskId) ?? run.taskId)
         : undefined;
+    let reviewVerifyError: string | undefined = undefined;
     if (reviewParentId !== undefined) {
       this.#unwatch(run.id);
-      const error = await this.#verify(reviewParentId);
-      if (error !== undefined && error !== "") {
-        ended = { status: "failed", error };
-      }
+      reviewVerifyError = await this.#verify(reviewParentId);
     }
-    if (live.stopped === "closing") {
-      ended = { status: "failed", error: RUN_RESTART_TEXT };
-    } else if (live.stopped === "failed" && ended.status !== "completed") {
-      ended = { status: "failed", error: live.stopError ?? "The run failed." };
-    } else if (live.stopped === "interrupt" && ended.status !== "completed") {
-      ended = {
-        status: "interrupted",
-        error: live.stopError ?? "Stopped by the user.",
-      };
+    const settlement = resolveRunSettlement({
+      ...settlementBase,
+      hasReviewVerifyError:
+        reviewVerifyError !== undefined && reviewVerifyError !== "",
+    });
+    if (settlement.action === "detach_leave_running") {
+      this.#live.delete(run.id);
+      return;
     }
-    // A run's end says why, always. A turn that ended as stopped while nothing here stopped the
-    // run (the user and the host each say so above) is said to be what it is.
-    if (ended.status === "interrupted" && ended.error === undefined) {
+    if (settlement.warnStoppedOutside) {
       this.#deps.warn(
         `[tasks] run ${run.id} of task ${run.taskId} was interrupted: its session's turn was stopped, and nothing here stopped the run`,
       );
-      ended = { status: "interrupted", error: STOPPED_OUTSIDE };
+    }
+    switch (settlement.errorSource) {
+      case "review_verify":
+        ended = { status: settlement.status, error: reviewVerifyError };
+        break;
+      case "host_restart":
+        ended = { status: settlement.status, error: RUN_RESTART_TEXT };
+        break;
+      case "stop_failed":
+        ended = {
+          status: settlement.status,
+          error: live.stopError ?? "The run failed.",
+        };
+        break;
+      case "stop_interrupt":
+        ended = {
+          status: settlement.status,
+          error: live.stopError ?? "Stopped by the user.",
+        };
+        break;
+      case "stopped_outside":
+        ended = { status: settlement.status, error: STOPPED_OUTSIDE };
+        break;
+      case "ended":
+      case "none":
+        break;
     }
     this.#live.delete(run.id);
     const lane = laneOf(run);
@@ -1935,27 +1958,18 @@ export class TaskRunner implements TaskRuns {
         this.#deps.board.runEvent(reviewParentId);
       }
     }
-    const continueResumedGone =
-      live.resumedGone &&
-      live.stopped === undefined &&
-      !this.#closing &&
-      !live.reported &&
-      !live.asked &&
-      run.role === "executor" &&
-      run.agentId === null &&
-      run.status === "running";
     // Closing preserves undelivered messages. An explicit stop freezes
     // `clearThroughSeq` at the moment stop was requested so newly queued
     // messages arriving during stop unwind (or a `delivery: "restart"` follow-up)
     // are never wiped; an unstopped startup failure claims inputs up to failure time.
-    if (
-      run.role !== "bug_review" &&
-      live.stopped !== "closing" &&
-      (live.stopped || !live.inputStarted)
-    ) {
-      this.#inputs.clear(lane, live.stopped === "interrupt", clearThroughSeq);
+    if (settlement.clearInputs) {
+      this.#inputs.clear(
+        lane,
+        settlement.clearInputsAsInterrupt,
+        clearThroughSeq,
+      );
     }
-    if (continueResumedGone) {
+    if (settlement.checkResumedContinuation) {
       this.#maybeContinueInterruptedTask(run.id);
     }
     // A comment left unread, a run that has now ended, a task still being worked on: that is a run.

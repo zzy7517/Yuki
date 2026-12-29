@@ -16,7 +16,11 @@ import {
 } from "@yuki/client-contracts";
 
 import { describe, expect, it } from "vitest";
-import { anyRuleOn, type VerdictInput, verdictOf } from "../src/tasks/cleanup";
+import {
+  anyRuleOn,
+  type VerdictInput,
+  verdictOf,
+} from "../src/tasks/cleanup-policy";
 
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = 1_800_000_000_000;

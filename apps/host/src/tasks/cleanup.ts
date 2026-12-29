@@ -21,9 +21,7 @@
  * of a removed task are let go with it.
  */
 import {
-  type BoardTaskStatus,
   type LayerMountSlots,
-  type WorkspaceChanges,
   type WorkspaceCleanupRun,
   type WorkspaceCleanupRunRow,
   type WorkspaceCleanupSettings,
@@ -44,9 +42,14 @@ import {
 
 import { finished } from "./status";
 import {
-  branchNames,
+  anyRuleOn,
+  evaluateManualLeftoverRemoval,
+  evaluateManualTaskRemoval,
+  ownsTaskBranch,
+  verdictOf,
+} from "./cleanup-policy";
+import {
   isValidBranchRef,
-  keptForIgnoredFiles,
   type LayerUnmountResult,
   type Leftover,
   type WorktreeInventory,
@@ -74,171 +77,6 @@ import {
 import type { Settings } from "../settings";
 import { basename } from "node:path";
 import type { TaskRecord, TaskStore } from "./store";
-
-/** What a rule that counts days needs of a task: when it last moved. */
-const daysSince = (from: number, now: number): number =>
-  Math.floor((now - from) / (24 * 60 * 60 * 1000));
-
-/** What the cleanup asks of one worktree to judge it. */
-export interface VerdictInput {
-  /** A task's worktree, or a directory under a machine's root that no task claims. */
-  readonly kind: "task" | "leftover";
-  /** Whether the machine it is on is linked: nothing is asked of one that is not. */
-  readonly machineOnline: boolean;
-  /** What its machine last said of it; null until a scan has asked. */
-  readonly facts: WorkspaceFactsView | null;
-  /** The task it belongs to; null for a leftover. */
-  readonly task: {
-    readonly status: BoardTaskStatus;
-    readonly archived: boolean;
-    /** When the task last moved: what a rule that counts days measures from. */
-    readonly updatedAt: number;
-    /**
-     * It has subtasks of its own. A task that is done only because they all are waits for its
-     * archive before its worktree goes — the work in it is the thing being reviewed (`README.md`).
-     */
-    readonly hasChildren: boolean;
-    /** A run is going in it, on any lane. */
-    readonly running: boolean;
-  } | null;
-  readonly settings: WorkspaceCleanupSettings;
-}
-
-/** Whether nothing in the worktree is uncommitted. */
-const nothingUncommitted = (changes: WorkspaceChanges | null): boolean =>
-  changes !== null &&
-  changes.staged === 0 &&
-  changes.unstaged === 0 &&
-  changes.untracked === 0;
-
-/**
- * The rules in the order they are looked for, and the first that matches is the one. `finished` is
- * what this host has always done; the other two count quiet days from the task's own last move.
- */
-const matchedRule = (
-  input: VerdictInput,
-  now: number,
-): { rule: WorkspaceRule } | { waiting: WorkspaceVerdict } | null => {
-  const task = input.task;
-  const facts = input.facts;
-  if (task === null || facts === null) {
-    return null;
-  }
-
-  // A parent that is done because its subtasks are has nothing to take away yet: its work is the
-  // thing being reviewed, and only archiving ends that.
-  const finishedForUs =
-    finished(task.status) && !(task.hasChildren && !task.archived);
-  if (input.settings.finished && (finishedForUs || task.archived)) {
-    return { rule: "finished" };
-  }
-
-  const quiet = daysSince(task.updatedAt, now);
-
-  // Its work has landed: every commit of its branch is in the project's checkout, so nothing in the
-  // worktree is the only copy of anything. A branch with no commits of its own counts — git cannot
-  // tell "landed" from "never started", and neither loses anything.
-  const mergedDays = input.settings.merged;
-  if (mergedDays !== null && facts.ahead === 0) {
-    if (quiet >= mergedDays) {
-      return { rule: "merged" };
-    }
-    return {
-      waiting: {
-        action: "keep",
-        cause: "waiting",
-        rule: "merged",
-        waiting: { elapsedDays: quiet, afterDays: mergedDays },
-      },
-    };
-  }
-
-  const idleDays = input.settings.idle;
-  if (idleDays !== null) {
-    if (quiet >= idleDays) {
-      return { rule: "idle" };
-    }
-    return {
-      waiting: {
-        action: "keep",
-        cause: "waiting",
-        rule: "idle",
-        waiting: { elapsedDays: quiet, afterDays: idleDays },
-      },
-    };
-  }
-
-  return null;
-};
-
-/** Whether any rule is switched on at all. */
-export const anyRuleOn = (settings: WorkspaceCleanupSettings): boolean =>
-  settings.finished || settings.merged !== null || settings.idle !== null;
-
-/**
- * What to do with one worktree, and why. Pure: the page's preview and the run that follows both
- * call this, so they cannot disagree.
- */
-export function verdictOf(
-  input: VerdictInput,
-  now: number = Date.now(),
-): WorkspaceVerdict {
-  // 1. Nothing is asked of a machine that is not linked: even its leftovers are its own to list.
-  if (!input.machineOnline) {
-    return { action: "keep", cause: "machine-offline" };
-  }
-
-  // 2. The directory is gone. Not kept — the host drops the path it had for it — and not removed.
-  if (input.facts !== null && input.facts.state === "missing") {
-    return { action: "keep", cause: "missing" };
-  }
-
-  // 3. A run is working in it, on any lane.
-  if (input.task !== null && input.task.running) {
-    return { action: "keep", cause: "run-going" };
-  }
-
-  // 4. Git would not say of it, so nothing is known of what is inside.
-  if (input.facts === null || input.facts.state === "unreadable") {
-    return { action: "keep", cause: "unreadable" };
-  }
-
-  // 5. A directory no task claims: listed, and removed by hand alone.
-  if (input.kind === "leftover") {
-    return { action: "keep", cause: "leftover" };
-  }
-
-  // 6. No rule switched on: nothing is ever taken automatically.
-  if (!anyRuleOn(input.settings)) {
-    return { action: "keep", cause: "rules-off" };
-  }
-
-  // 7. The first rule that matches, one that counts days saying how far it has got.
-  const matched = matchedRule(input, now);
-  if (matched === null) {
-    return { action: "keep", cause: "no-rule-matched" };
-  }
-  if ("waiting" in matched) {
-    return matched.waiting;
-  }
-  const rule = matched.rule;
-
-  // 9. A rule matched: the two protections are what still keeps it.
-  if (!nothingUncommitted(input.facts.changes)) {
-    return { action: "keep", cause: "uncommitted", rule };
-  }
-
-  // The rule of the ignored files is `@yuki/reposcan`'s (`keptForIgnoredFiles`), read here
-  // rather than again: doubt keeps the worktree in one place.
-  if (
-    input.settings.keepIgnoredFiles &&
-    keptForIgnoredFiles(input.facts.atRisk)
-  ) {
-    return { action: "keep", cause: "ignored-files", rule };
-  }
-
-  return { action: "remove", rule };
-}
 
 /* ------------------------------------------------------------------ the machines */
 
@@ -358,14 +196,14 @@ interface Claimed {
 
 /** A name recorded on a run is not proof that a branch still belongs to the task. */
 function ownsBranch(one: Claimed, facts: WorkspaceFactsView): boolean {
-  return (
-    !one.branchChanged &&
-    one.branch !== null &&
-    one.branch === facts.branch &&
-    (one.allocatedBranch !== undefined
-      ? one.allocatedBranch === one.branch
-      : branchNames(one.task.number, one.directoryId).includes(one.branch))
-  );
+  return ownsTaskBranch({
+    branchChanged: one.branchChanged,
+    branch: one.branch,
+    allocatedBranch: one.allocatedBranch,
+    taskNumber: one.task.number,
+    directoryId: one.directoryId,
+    observedBranch: facts.branch,
+  });
 }
 
 /** What a worktree no task claims is, as a scan found it. */
@@ -1542,36 +1380,27 @@ export class WorkspaceCleanup {
       return { key, outcome: "kept", cause: "run-going" };
     }
     const looked = await this.#look(one, machine, settings);
-    // A machine that would not answer is not a removal refused: nothing is known of the worktree
-    // now, so it stays.
-    if (looked === null) {
-      return { key, outcome: "kept", cause: "unreadable" };
-    }
-    const { facts, verdict } = looked;
-    if (
-      verdict.action === "keep" &&
-      (verdict.cause === "missing" || verdict.cause === "unreadable")
-    ) {
-      return { key, outcome: "kept", cause: verdict.cause };
-    }
     const discard = options.discardChanges === true;
-    if (!discard && !nothingUncommitted(facts.changes)) {
-      return { key, outcome: "kept", cause: "uncommitted" };
-    }
-    // The protection of the ignored files holds by hand as it does by rule, until the user says
-    // to take them too: git removes them without a word, and nothing else would say they were there.
-    if (
-      settings.keepIgnoredFiles &&
-      options.discardIgnoredFiles !== true &&
-      keptForIgnoredFiles(facts.atRisk)
-    ) {
-      return { key, outcome: "kept", cause: "ignored-files" };
+    const decision = evaluateManualTaskRemoval({
+      machineOnline: true,
+      running: this.#deps.running(one.task.id),
+      facts: looked?.facts ?? null,
+      keepIgnoredFiles: settings.keepIgnoredFiles,
+      discardChanges: discard,
+      discardIgnoredFiles: options.discardIgnoredFiles === true,
+    });
+    if (decision.action === "keep" || looked === null) {
+      return {
+        key,
+        outcome: "kept",
+        cause: decision.action === "keep" ? decision.cause : "unreadable",
+      };
     }
     return this.#takeOne(
       one,
       machine,
       undefined,
-      facts,
+      looked.facts,
       options.deleteBranches === true,
       discard,
     );
@@ -1598,24 +1427,26 @@ export class WorkspaceCleanup {
     const facts = await machine
       .inspect({ path: leftover.path })
       .catch(() => undefined);
-    if (facts === undefined) {
-      return { key, outcome: "kept", cause: "unreadable" };
+    const view = facts === undefined ? null : asView(facts);
+    if (view !== null) {
+      this.#facts.set(key, { facts: view, checkedAt: this.#now() });
     }
-    const view = asView(facts);
-    this.#facts.set(key, { facts: view, checkedAt: this.#now() });
-    if (view.state === "present") {
-      if (!discard && !nothingUncommitted(view.changes)) {
-        return { key, outcome: "kept", cause: "uncommitted" };
-      }
-      // No project to look for a copy in, so every ignored file of it counts as one that would
-      // be lost: the protection holds here until the user says to take them too.
-      if (
-        settings.keepIgnoredFiles &&
-        options.discardIgnoredFiles !== true &&
-        keptForIgnoredFiles(view.atRisk)
-      ) {
-        return { key, outcome: "kept", cause: "ignored-files" };
-      }
+    const decision = evaluateManualLeftoverRemoval({
+      machineOnline: true,
+      claimedByTask: false,
+      facts: view,
+      keepIgnoredFiles: settings.keepIgnoredFiles,
+      discardChanges: discard,
+      discardIgnoredFiles: options.discardIgnoredFiles === true,
+    });
+    if (decision.action === "keep") {
+      return { key, outcome: "kept", cause: decision.cause };
+    }
+    if (decision.action === "drop_missing") {
+      this.#forgetLeftover(key, leftover);
+      return { key, outcome: "removed", branch: "none" };
+    }
+    if (decision.action === "remove_worktree") {
       try {
         const took = await machine.take({
           path: leftover.path,
@@ -1637,14 +1468,6 @@ export class WorkspaceCleanup {
         );
         return { key, outcome: "failed", error: said };
       }
-    }
-    if (view.state === "missing") {
-      this.#forgetLeftover(key, leftover);
-      return { key, outcome: "removed", branch: "none" };
-    }
-    // Git would not say of it: as plain files, and only when the user said so.
-    if (!discard) {
-      return { key, outcome: "kept", cause: "unreadable" };
     }
     try {
       await machine.removeDead(leftover.path);
