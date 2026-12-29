@@ -13,6 +13,7 @@ import {
   checkSessionPieces,
   compareOptions,
   ownsProcess,
+  processRole,
   parsePairedSessionsFlag,
   verifyRoute,
   makeScenario,
@@ -208,4 +209,12 @@ test("paired benchmark parses --sessions 1,20,100 tiers and rejects invalid list
   ]) {
     assert.throws(() => parsePairedSessionsFlag(args), /sessions/iu);
   }
+});
+
+test("persistent Host helpers are distinct from session processes", () => {
+  const binary = "/tmp/bin/yuki-server";
+  assert.equal(processRole([binary, "workspace-serve"]), "hostService");
+  assert.equal(processRole([binary, "broker"]), "bloodBroker");
+  assert.equal(processRole([binary, "pty-serve"]), null);
+  assert.equal(processRole(["node", "tasks-serve"]), null);
 });

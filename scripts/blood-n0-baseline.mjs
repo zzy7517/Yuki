@@ -205,9 +205,22 @@ function snapshotProcTable() {
 
 // Match actual worker arguments. Inspecting a log in the scenario directory
 // must never add the inspecting shell/editor to the sample or the kill list.
-function processRole(argv) {
-  if (argv[0]?.endsWith("/yuki-server") && argv[1] === "broker") {
-    return "bloodBroker";
+export function processRole(argv) {
+  if (argv[0]?.endsWith("/yuki-server")) {
+    if (argv[1] === "broker") {
+      return "bloodBroker";
+    }
+    if (
+      [
+        "library-serve",
+        "tasks-serve",
+        "workspace-serve",
+        "memory-serve",
+      ].includes(argv[1])
+    ) {
+      return "hostService";
+    }
+    return null;
   }
   if (argv[0] !== process.execPath) {
     return null;
@@ -289,6 +302,7 @@ function sampleProcessTree({ hostPid, brokerPid, scenarioMarker }) {
   let brokerPssKb = 0;
   let childrenPssKb = 0;
   let childCount = 0;
+  let hostServices = 0;
   const pids = [];
   const roles = {};
   const rolePssKb = {};
@@ -315,6 +329,9 @@ function sampleProcessTree({ hostPid, brokerPid, scenarioMarker }) {
       brokerPssKb = mem.pssKb;
     } else {
       childCount += 1;
+      if (info.ppid === hostPid && role === "hostService") {
+        hostServices++;
+      }
       childrenPssKb += mem.pssKb;
     }
   }
@@ -332,6 +349,8 @@ function sampleProcessTree({ hostPid, brokerPid, scenarioMarker }) {
     rolePssKb,
     processCount: pids.length,
     childCount,
+    // Persistent Host services remain in PSS and the post-shutdown orphan check.
+    sessionChildren: childCount - hostServices,
     pids,
     roles,
     unreadable,
@@ -469,16 +488,43 @@ function runAcpBenchAgent() {
     } else if (method === "session/prompt") {
       cancelled = false;
       const text = params.prompt.map((block) => block.text).join("\n");
-      await streamPieces(
-        parseAgentDirective(text),
-        () => cancelled,
-        (piece) => {
-          update({
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: piece },
-          });
-        },
-      );
+      const spec = parseAgentDirective(text);
+      const send = (piece) =>
+        update({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: piece },
+        });
+      if (spec.mode === "tool") {
+        const port = /\bport=(\d+)\b/u.exec(text)?.[1];
+        const toolCallId = spec.tag;
+        update({
+          sessionUpdate: "tool_call",
+          toolCallId,
+          title: "bench_echo",
+          status: "in_progress",
+        });
+        const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
+          method: "POST",
+          redirect: "error",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method: "tools/call",
+            params: { name: "bench_echo", arguments: { tag: spec.tag } },
+          }),
+        });
+        const { result } = await response.json();
+        update({
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          status: "completed",
+          rawOutput: result,
+        });
+        send(result.content[0].text);
+      } else {
+        await streamPieces(spec, () => cancelled, send);
+      }
       update({
         sessionUpdate: "usage_update",
         used: 320,
@@ -1042,7 +1088,7 @@ async function runHostWorker(configPath) {
           "SELECT p.conversation_id, p.session_id FROM participant p",
         );
         for (const row of rows) {
-          row.bloodManaged = host.product.sessions.blood.isManaged(
+          row.bloodManaged = host.product.sessions.blood.drivers.has(
             row.session_id,
           );
         }
@@ -2014,6 +2060,32 @@ async function benchReconnectReattach({
     throw new Error(`socket reattach dropped ${brokerDropped} events`);
   }
 
+  return {
+    brokerSocketReattach: {
+      iterations: socketIterations,
+      recoveryMs: summarizeMs(brokerReattachSamples),
+      droppedEvents: brokerDropped,
+      orphanCount: 0,
+    },
+    fullHostRestartReattach: await benchHostRestart({
+      rootDir,
+      runtimePath,
+      wireDeps,
+      hostRestartIterations,
+      backend: "node",
+      runtime: "bench",
+    }),
+  };
+}
+
+async function benchHostRestart({
+  rootDir,
+  runtimePath,
+  wireDeps,
+  hostRestartIterations,
+  backend,
+  runtime,
+}) {
   // Part B: Full Host restart mid-stream -> live Broker reattach + completion.
   const hostRestartSamples = [];
   let hostRestartDropped = 0;
@@ -2023,11 +2095,11 @@ async function benchReconnectReattach({
   const restartDelayMs = 150;
 
   for (let i = 0; i < hostRestartIterations; i += 1) {
-    const scen = makeScenario(rootDir, `reconnect-host-${i}`, {
+    const scen = makeScenario(rootDir, `restart-${backend}-${i}`, {
       withRepo: true,
     });
     const fp = `n0-restart-${i}`;
-    const host1 = await spawnHostProcess(scen, runtimePath, fp);
+    const host1 = await spawnHostProcess(scen, runtimePath, fp, backend);
     const originalBrokerPid = host1.brokerPid;
     let c1 = null;
     let c2 = null;
@@ -2040,7 +2112,13 @@ async function benchReconnectReattach({
         path: scen.repoDir,
         name: `RestartRepo${i}`,
       });
-      const { chat } = await createAgentChat(c1, project.id, `Restart${i}`);
+      const { chat } = await createAgentChat(
+        c1,
+        project.id,
+        `Restart${i}`,
+        null,
+        runtime,
+      );
       await sendAndWaitDone(
         c1,
         chat.id,
@@ -2059,12 +2137,16 @@ async function benchReconnectReattach({
         text: `BENCH_STREAM tag=${tag} count=${restartPieces} delay_ms=${restartDelayMs} payload_bytes=64`,
       });
       const replyId = sent.replies[0].id;
+      // The paired ACP path exposes the active turn on both hosts, but only
+      // the legacy Fold path publishes partial text in core.streaming.
       await c1.waitFor(
         () =>
-          JSON.stringify(c1.sessionCore(sessionId)?.streaming ?? "").includes(
-            `[${tag}:p1/${restartPieces}]`,
-          ),
-        `host restart ${i} p1`,
+          runtime === "acp"
+            ? c1.sessionCore(sessionId)?.running === true
+            : JSON.stringify(
+                c1.sessionCore(sessionId)?.streaming ?? "",
+              ).includes(`[${tag}:p1/${restartPieces}]`),
+        `host restart ${i} active prompt`,
       );
 
       // Stop Host #1 ONLY — Broker and Agent keep streaming live!
@@ -2074,7 +2156,7 @@ async function benchReconnectReattach({
       await host1.exited;
 
       const t0 = performance.now();
-      host2 = await spawnHostProcess(scen, runtimePath, fp);
+      host2 = await spawnHostProcess(scen, runtimePath, fp, backend);
       if (host2.brokerPid !== originalBrokerPid) {
         throw new Error(
           `expected reattach to broker pid ${originalBrokerPid}, got ${host2.brokerPid}`,
@@ -2086,7 +2168,7 @@ async function benchReconnectReattach({
       await c2.follow(`conversations.${chat.id}`);
       await c2.follow(`sessions.${sessionId}`);
 
-      // Verify Host #2 reattaches while the turn is STILL streaming (piece 2..24 while working).
+      // Require live reattachment. Final text alone is insufficient.
       const midPiecePattern = new RegExp(
         `\\[${tag}:p(?:[2-9]|1\\d|2[0-4])/${restartPieces}\\]`,
         "u",
@@ -2100,7 +2182,9 @@ async function benchReconnectReattach({
         if (
           row !== undefined &&
           row.status === "working" &&
-          midPiecePattern.test(streamingText)
+          (runtime === "acp"
+            ? c2.sessionCore(sessionId)?.running === true
+            : midPiecePattern.test(streamingText))
         ) {
           observedMidStream = true;
           return true;
@@ -2127,6 +2211,9 @@ async function benchReconnectReattach({
         .map((r) => String(r.message ?? ""))
         .join("\n");
       hostRestartDropped += countMissingPieces(combined, tag, restartPieces);
+      if (combined.split(`[${tag}:p`).length - 1 !== restartPieces) {
+        throw new Error(`host restart ${i}: missing or replayed pieces`);
+      }
       trackTree(host2, scen);
     } finally {
       c1?.close();
@@ -2145,19 +2232,11 @@ async function benchReconnectReattach({
   }
 
   return {
-    brokerSocketReattach: {
-      iterations: socketIterations,
-      recoveryMs: summarizeMs(brokerReattachSamples),
-      droppedEvents: brokerDropped,
-      orphanCount: 0,
-    },
-    fullHostRestartReattach: {
-      iterations: hostRestartIterations,
-      liveMidStreamConfirmed,
-      recoveryMs: summarizeMs(hostRestartSamples),
-      droppedEvents: hostRestartDropped,
-      orphanCount: hostRestartOrphans,
-    },
+    iterations: hostRestartIterations,
+    liveMidStreamConfirmed,
+    recoveryMs: summarizeMs(hostRestartSamples),
+    droppedEvents: hostRestartDropped,
+    orphanCount: hostRestartOrphans,
   };
 }
 
@@ -2275,7 +2354,7 @@ async function benchConcurrencyTier({
       const snapNow = trackTree(worker, scen);
       if (
         st.sessions.filter((s) => s.live).length === 0 &&
-        snapNow.childCount === 0
+        snapNow.sessionChildren === 0
       ) {
         break;
       }
@@ -2286,9 +2365,9 @@ async function benchConcurrencyTier({
     const postReleaseMem = trackTree(worker, scen);
     const status = await worker.command("broker_status");
     const live = status.sessions.filter((s) => s.live).length;
-    if (live !== 0 || postReleaseMem.childCount !== 0) {
+    if (live !== 0 || postReleaseMem.sessionChildren !== 0) {
       throw new Error(
-        `concurrency=${sessionCount} left ${live} live sessions and ${postReleaseMem.childCount} child processes after release`,
+        `concurrency=${sessionCount} left ${live} live sessions and ${postReleaseMem.sessionChildren} session processes after release`,
       );
     }
 
@@ -2521,6 +2600,38 @@ async function benchPairedColdStart({
   return out;
 }
 
+// Both brokers drive the same ACP worker. This times a turn with a loopback
+// tool, not the Host's separate stdio-to-HTTP bridge measured by N0.
+async function measureAcpToolTurns(client, chatId, iterations) {
+  const server = await startLocalMcpServer();
+  const samples = [];
+  try {
+    const port = new URL(server.url).port;
+    for (let i = 0; i <= iterations; i++) {
+      const tag = `paired-${i}`;
+      const start = performance.now();
+      const row = await sendAndWaitDone(
+        client,
+        chatId,
+        `BENCH_TOOL tag=${tag} port=${port}`,
+        tag,
+      );
+      if (i > 0) {
+        samples.push(performance.now() - start);
+      }
+      if (
+        !String(row?.text).includes(`echo:${tag}:${i + 1}`) ||
+        server.calls() !== i + 1
+      ) {
+        throw new Error(`Missing or duplicated tool result for ${tag}`);
+      }
+    }
+    return summarizeMs(samples);
+  } finally {
+    await server.close();
+  }
+}
+
 async function benchPairedFirstEvent({
   rootDir,
   acpRuntimePath,
@@ -2587,6 +2698,7 @@ async function benchPairedFirstEvent({
     }
     trackTree(worker, scen);
     result = {
+      toolTurnMs: await measureAcpToolTurns(client, chat.id, warmIterations),
       backend,
       warmIterations,
       coldFirstEventMs: Number(coldTurn.firstEventMs.toFixed(2)),
@@ -2656,21 +2768,17 @@ async function benchPairedConcurrencyTier({
     }
 
     const tOpenStart = performance.now();
-    for (let start = 0; start < sessions.length; start += 10) {
-      await Promise.all(
-        sessions
-          .slice(start, start + 10)
-          .map((s) =>
-            sendAndWaitDone(
-              client,
-              s.chatId,
-              `BENCH_STREAM tag=open-${s.idx} count=1 delay_ms=0 payload_bytes=16`,
-              `open ${backend} session ${s.idx}`,
-              60_000,
-            ),
-          ),
-      );
-    }
+    await Promise.all(
+      sessions.map((s) =>
+        sendAndWaitDone(
+          client,
+          s.chatId,
+          `BENCH_STREAM tag=open-${s.idx} count=1 delay_ms=0 payload_bytes=16`,
+          `open ${backend} session ${s.idx}`,
+          60_000,
+        ),
+      ),
+    );
     const openAllMs = performance.now() - tOpenStart;
 
     const participants = await worker.command("session_info");
@@ -2754,7 +2862,7 @@ async function benchPairedConcurrencyTier({
       const snapNow = trackTree(worker, scen);
       if (
         st.sessions.filter((s) => s.live).length === 0 &&
-        snapNow.childCount === 0
+        snapNow.sessionChildren === 0
       ) {
         break;
       }
@@ -2767,9 +2875,9 @@ async function benchPairedConcurrencyTier({
     const liveAfterRelease = statusAfterRelease.sessions.filter(
       (s) => s.live,
     ).length;
-    if (liveAfterRelease !== 0 || postReleaseMem.childCount !== 0) {
+    if (liveAfterRelease !== 0 || postReleaseMem.sessionChildren !== 0) {
       throw new Error(
-        `${backend} N=${sessionCount} left ${liveAfterRelease} live sessions and ${postReleaseMem.childCount} child processes after release`,
+        `${backend} N=${sessionCount} left ${liveAfterRelease} live sessions and ${postReleaseMem.sessionChildren} session processes after release`,
       );
     }
 
@@ -2860,6 +2968,14 @@ function printPairedBackendSummary(report) {
     );
   }
   console.log("");
+
+  for (const backend of backends) {
+    const tools = report.firstEvent[backend].toolTurnMs;
+    const restart = report.recovery[backend].recoveryMs;
+    console.log(
+      `  ${backend} MCP turn p50/p95=${tools.p50}/${tools.p95} ms | ACP restart p50/p95=${restart.p50}/${restart.p95} ms`,
+    );
+  }
 
   const tiersLabel = report.profile.concurrencyTiers.join(", ");
   console.log(
@@ -3197,6 +3313,17 @@ async function runBenchmarkMain(argv) {
             payloadBytes: 128,
           };
 
+      const recovery = {};
+      for (const backend of backends) {
+        recovery[backend] = await benchHostRestart({
+          rootDir,
+          runtimePath: acpRuntimePath,
+          wireDeps,
+          backend: backend === "blood" ? "blood-acp" : "node",
+          runtime: "acp",
+          hostRestartIterations: profile.hostRestartIterations,
+        });
+      }
       const coldStart = await benchPairedColdStart({
         rootDir,
         acpRuntimePath,
@@ -3234,6 +3361,7 @@ async function runBenchmarkMain(argv) {
       const report = {
         schemaVersion: 2,
         mode: "paired-acp",
+        recovery,
         backendMode,
         backends,
         profile: pairedProfile,

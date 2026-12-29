@@ -1,6 +1,30 @@
 # Yuki N1–N3 Blood Broker Cutover: Paired Node vs Blood Benchmark & Deletion Ledger
 
-This report documents the Wave 5 Track 3 (`w5-n1-n3-cutover`) Linux x64 default broker cutover from Node.js `SessionBroker` to compiled native Blood `yuki-server broker`, the Wave 6 Track 2 (`w6-n3-broker-parallel`) non-blocking concurrent ACP `session.start` refactor that eliminated the `N = 20` open-all regression, the paired head-to-head Node vs Blood benchmark across **`N = 1`, `N = 20`, and `N = 100`** concurrent sessions executed on the same machine against the identical offline mock ACP agent fixture, and the honest symbol-deletion and remaining-boundary ledger for `apps/host/src/local-daemon/` and `apps/host/src/sessions/`.
+## Wave 6 acceptance rerun · 2026-12-30
+
+Linux x64, Node 24.22.3, Blood 0.0.25, working tree based on `d326a21b` with the acceptance fixes. Server SHA-256 `e340510f4f071b98081302d794373a885374c105d94ed8b8fe2fbb1b8924abe3`. Reproduce with `node scripts/blood-n0-baseline.mjs --backend both --sessions 1,20,100 --json-out /tmp/yuki-paired.json` after building the server.
+
+The [harness](../scripts/blood-n0-baseline.mjs) issues all N requests together and times the last first-turn completion. This includes launching the offline agents and handling replies. Each burst sends 20 markers per session. Persistent Host services count toward PSS and are checked for orphans after shutdown. All runs delivered every marker in order on the wire and in storage. No session processes remained after release or tracked workers after shutdown.
+
+| Sessions | Node open (ms) | Blood open (ms) | Node events/s | Blood events/s | Node idle MiB | Blood idle MiB |
+| -------: | -------------: | --------------: | ------------: | -------------: | ------------: | -------------: |
+|        1 |         152.81 |          137.73 |          39.8 |           39.5 |        341.87 |         230.27 |
+|       20 |         615.17 |          615.41 |         555.3 |          539.3 |        728.93 |         581.84 |
+|      100 |        3012.32 |         2527.59 |        1155.3 |         1118.1 |       2120.02 |        1981.74 |
+
+| Latency, ms                              | Samples per backend |    Node p50 / p95 |   Blood p50 / p95 |
+| ---------------------------------------- | ------------------: | ----------------: | ----------------: |
+| First visible reply, warm                |                  20 |     19.15 / 22.77 |     19.17 / 23.00 |
+| ACP turn including one loopback MCP echo |                  20 |     18.23 / 20.96 |     20.15 / 25.98 |
+| Host restart and live reattach           |                   5 | 1847.30 / 1903.02 | 1721.27 / 1845.78 |
+
+Both backends first exposed the marker on completion in this sample. The mock ACP worker calls the same loopback tool directly. The task-specific Host bridge has [separate functional coverage](../apps/host/test/blood-cp1-formal-host.test.ts). All ten restarts kept the broker PID, observed the reply still working with an active session, and delivered the final 25 markers exactly once.
+
+Blood reduced idle PSS and finished the 100-session launch sooner. Open times at 20 were nearly equal. Burst throughput was lower and tool turns took longer. The machine was shared with other tests. A shorter 10-marker smoke run showed an outlier of 88.1 Blood events/s at 100 sessions, so a single run cannot establish sustained throughput or a latency guarantee.
+
+## Historical measurements
+
+Sections 1–6 below refer to the earlier Wave 5 and Wave 6 snapshots. Their launch benchmark used batches of ten. Use the results above for simultaneous launch.
 
 ## 1. Environment & Cutover Identity
 
@@ -121,18 +145,18 @@ To keep this benchmark completely honest for non-ACP OAR runtimes (which still l
 | `blood` (Blood + `oar-adapter.ts`) | **1,825.39 ms** |           1,125.13 ms |         3,002.62 ms |    **18.97 ms** |     334.95 / 333.95 MiB (4 procs) |        **4.96 MiB** | 111.56 / 109.43 MiB (1× adapter) | 3 procs (adapter warm) / 0 live |       0 |
 | `blood-acp` (Blood Native ACP)     | **1,859.84 ms** |         **117.61 ms** |     **2,036.04 ms** |    **19.12 ms** | **227.27 / 232.32 MiB** (3 procs) | **5.06 / 5.04 MiB** |                     **0.00 MiB** |                2 procs / 0 live |       0 |
 
-## 5. Honest Analysis: Wins, Parity, and Regressions / Remaining Bottlenecks
+## 5. Historical performance analysis
 
 ### Measured Wins
 
 1. **Broker cold boot is 10.2× faster (`110.33 ms` vs `1,123.20 ms` p50):** Eliminating Node + `tsx` + `@yuki/remote/daemon` startup saves **`~1,052 ms`** on every cold Host+Broker launch (`1,981.43 ms` vs `3,033.32 ms` p50).
-2. **Concurrent ACP open-all regression eliminated — Blood now beats Node at `N = 1`, `N = 20`, AND `N = 100`:** Non-blocking `AcpOpening` cut `N = 20` open-all time by **3.93× (`461.73 ms` vs `1,816.49 ms` before)**, beating Node (`604.88 ms`) by **23.7%**; at `N = 100`, Blood opens all 100 ACP sessions in **`1,997.37 ms` vs `2,634.82 ms` Node (-24.2%)** while keeping active sessions streaming uninterrupted.
-3. **`N = 100` burst throughput beats Node (+4.8%):** Across 100 simultaneously streaming sessions (`2,000` markers), Blood completes the burst in **`1,561.59 ms` (`1,280.7 ev/s`, `64.04 turns/s`)** vs Node **`1,635.85 ms` (`1,222.6 ev/s`, `61.13 turns/s`)**.
+2. **Batched ACP launch was faster on Blood at `N = 1`, `N = 20`, AND `N = 100`:** Non-blocking `AcpOpening` cut `N = 20` open-all time by **3.93× (`461.73 ms` vs `1,816.49 ms` before)**, beating Node (`604.88 ms`) by **23.7%**; at `N = 100`, Blood opens all 100 ACP sessions in **`1,997.37 ms` vs `2,634.82 ms` Node (-24.2%)** while keeping active sessions streaming uninterrupted.
+3. **`N = 100` burst throughput exceeded Node in this sample (+4.8%):** Across 100 simultaneously streaming sessions (`2,000` markers), Blood completes the burst in **`1,561.59 ms` (`1,280.7 ev/s`, `64.04 turns/s`)** vs Node **`1,635.85 ms` (`1,222.6 ev/s`, `61.13 turns/s`)**.
 4. **Broker memory footprint stays 11×–29× smaller even at 100 live sessions:** Native Blood `yuki-server broker` holds `4,584 KiB` (`4.48 MiB`) PSS at 0 sessions, `6,761 KiB` (`6.60 MiB`) at 20 sessions, and only **`9,495 KiB` (`9.27 MiB`) idle / `11,895 KiB` (`11.62 MiB`) peak at 100 concurrent sessions** — saving **`~111–134 MiB` Broker PSS** relative to Node's `117–146 MiB`.
 5. **Post-release retained tree PSS drops `-226 MiB` (-40.9%) at `N = 100` (`327.53 MiB` vs `553.99 MiB`)** and `-127 MiB` (-31.3%) at `N = 20` (`279.61 MiB` vs `406.74 MiB`) with `0` leaked broker sessions and `0` orphan processes.
 6. **Reliability:** `0` dropped events across every scenario (including `20/20` at `N = 1`, `400/400` at `N = 20`, and `2,000/2,000` at `N = 100` in exact per-session order in BOTH SQLite and WebSocket replies), `0` errors, `0` leaked sessions after `releaseProject`, and `0` post-shutdown orphan processes.
 
-### Honest Regressions & Remaining Bottlenecks
+### Regressions and remaining bottlenecks
 
 1. **Small warm single-session latency & `N = 20` burst overhead (`20.22 ms` vs `17.35 ms` warm p50; `757.17 ms` vs `676.41 ms` at `N = 20`):** Blood's `session.commitBatch` -> Node Host SQLite `COMMIT` -> `session.commitAck` handshake crosses the Unix domain socket per batch, and `broker_server.blood`'s 10 ms driver poll interval adds a few milliseconds of wake jitter on single-session turns. At `N = 100` high fan-out, Blood's native event loop overtakes Node (`1,280.7` vs `1,222.6 ev/s`), and the IPC hop disappears completely once N7 standalone Blood Host runs SQLite in-process with `SessionEngine`.
 2. **Node Host process still accounts for `194–422 MiB` PSS (and `~81–108 MiB` post-release V8 heap retention after `N = 20 / 100`):** N1–N3 replaces only the Broker and SessionEngine; eliminating the ~200–400 MiB Host PSS floor requires N7 standalone Blood Host cutover.
