@@ -688,6 +688,16 @@ priv fn host_ws_handle_text(
     }
 
     if !conn.ws_negotiated {
+        if conn.auth_device_id is .Some(dev_id) {
+            let check_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            if !host_subsystems_is_device_still_active(db, mut rt.subs, dev_id, check_now_ms) {
+                host_api_drop_conn_invokes(mut rt, conn.conn_id)
+                let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_error("device_revoked"), max_out)
+                host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "device_revoked")
+                conn.ws_closing = true
+                return true
+            }
+        }
         match parsed {
             .Hello { protocol_version } if protocol_version == HOST_WIRE_PROTOCOL_VERSION => {
                 let state_json = match try host_api_initial_state_json(db) {
@@ -720,6 +730,30 @@ priv fn host_ws_handle_text(
         }
     }
 
+    // Enforce live device revocation on EVERY post-handshake frame (Ping, Subscribe, Unsubscribe, Call).
+    if conn.auth_device_id is .Some(dev_id) {
+        let check_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        if !host_subsystems_is_device_still_active(db, mut rt.subs, dev_id, check_now_ms) {
+            host_api_drop_conn_invokes(mut rt, conn.conn_id)
+            match parsed {
+                .Call { request_id: .Some(rid), .. } => {
+                    let reply = host_wire_encode_reply_err(
+                        rid,
+                        "paired device '$dev_id' has been revoked",
+                        .Some("device_revoked"),
+                    )
+                    let _ = host_ws_queue_text(mut conn.outbox, reply, max_out)
+                },
+                _ => {
+                    let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_error("device_revoked"), max_out)
+                },
+            }
+            host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "device_revoked")
+            conn.ws_closing = true
+            return true
+        }
+    }
+
     match parsed {
         .Hello { .. } => {
             host_ws_queue_text(mut conn.outbox, host_wire_encode_error("bad frame"), max_out)
@@ -728,6 +762,15 @@ priv fn host_ws_handle_text(
             host_ws_queue_text(mut conn.outbox, host_wire_encode_pong(), max_out)
         },
         .Subscribe { target, filter } => {
+            if conn.auth_scopes is .Some(scopes) {
+                if target != "*" && !host_subsystems_check_event_scope(scopes, target) {
+                    return host_ws_queue_text(
+                        mut conn.outbox,
+                        host_wire_encode_error("insufficient_scope: cannot subscribe to $target"),
+                        max_out,
+                    )
+                }
+            }
             conn.ws_subs.insert(target, filter ?? "")
             true
         },
@@ -736,25 +779,6 @@ priv fn host_ws_handle_text(
             true
         },
         .Call { target, action, args_raw, request_id } => {
-            // Enforce live device revocation & scope authorization for paired device tokens.
-            if conn.auth_device_id is .Some(dev_id) {
-                let check_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-                if !host_subsystems_is_device_still_active(db, mut rt.subs, dev_id, check_now_ms) {
-                    if request_id is .Some(rid) {
-                        let reply = host_wire_encode_reply_err(
-                            rid,
-                            "paired device '$dev_id' has been revoked",
-                            .Some("device_revoked"),
-                        )
-                        let _ = host_ws_queue_text(mut conn.outbox, reply, max_out)
-                    } else {
-                        let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_error("device_revoked"), max_out)
-                    }
-                    host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "device_revoked")
-                    conn.ws_closing = true
-                    return true
-                }
-            }
             if conn.auth_scopes is .Some(scopes) {
                 if !host_subsystems_check_scope(scopes, target, action) {
                     let msg = "device token scope does not permit $target.$action"
@@ -1087,14 +1111,68 @@ priv fn host_flush_conn(
     }
 }
 
+/// Actively closes open WebSocket connections belonging to newly revoked device IDs and drops
+/// any pending in-flight async plugin invocations owned by those connections.
+priv fn host_evict_revoked_conns(
+    mut poll: std.sys.Poller,
+    mut rt: HostRuntimeState,
+    mut conns: Map<i32, HostHttpConn>,
+    now_ns: u64,
+) needs { std.sys.Poll, std.sys.Net } {
+    let revoked = host_subsystems_take_revoked_devices(mut rt.subs)
+    if revoked.is_empty() || conns.is_empty() {
+        return
+    }
+    let fds = conns.keys()
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if conns.remove(fd) is .Some(conn) {
+            let is_revoked = match conn.auth_device_id {
+                .Some(dev_id) => {
+                    for r in 0..revoked.len() {
+                        if revoked[r] == dev_id {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                },
+                .None => false,
+            }
+            if is_revoked {
+                host_api_drop_conn_invokes(mut rt, conn.conn_id)
+                if conn.mode == .WebSocket && !conn.ws_closing {
+                    host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "device_revoked")
+                    conn.ws_closing = true
+                    let before_out = conn.outbox.len()
+                    if host_flush_conn(mut poll, fd, mut conn) {
+                        if conn.outbox.len() < before_out {
+                            conn.last_activity_ns = now_ns
+                        }
+                        conns.insert(fd, move conn)
+                    } else {
+                        host_close_conn(mut poll, mut rt, fd, conn.conn_id)
+                    }
+                } else {
+                    host_close_conn(mut poll, mut rt, fd, conn.conn_id)
+                }
+            } else {
+                conns.insert(fd, move conn)
+            }
+        }
+    }
+}
+
 priv fn host_fanout_events(
+    db: SqliteDb,
     mut poll: std.sys.Poller,
     mut rt: HostRuntimeState,
     mut conns: Map<i32, HostHttpConn>,
     events: Vec<HostWireOutboundEvent>,
     max_outbox: u64,
     now_ns: u64,
-) needs { std.sys.Poll, std.sys.Net } {
+    wall_ms: i64,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Poll, std.sys.Net } {
     if events.len() == 0 || conns.len() == 0 {
         return
     }
@@ -1104,23 +1182,38 @@ priv fn host_fanout_events(
         if conns.remove(fd) is .Some(conn) {
             let keep = true
             if conn.mode == .WebSocket && conn.ws_negotiated && !conn.ws_closing {
-                let queued_any = false
-                for j in 0..events.len() {
-                    let ev = events[j]
-                    if host_ws_matches_sub(conn, ev.target, ev.name) {
-                        let frame = host_wire_encode_event(ev.target, ev.name, ev.data_json, ev.at_ms)
-                        if !host_ws_queue_text(mut conn.outbox, frame, max_outbox) {
-                            keep = false
-                            break
-                        }
-                        queued_any = true
-                    }
+                let revoked_now = match conn.auth_device_id {
+                    .Some(dev_id) => !host_subsystems_is_device_still_active(db, mut rt.subs, dev_id, wall_ms),
+                    .None => false,
                 }
-                if keep && queued_any {
-                    let before_out = conn.outbox.len()
+                if revoked_now {
+                    host_api_drop_conn_invokes(mut rt, conn.conn_id)
+                    host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "device_revoked")
+                    conn.ws_closing = true
                     keep = host_flush_conn(mut poll, fd, mut conn)
-                    if conn.outbox.len() < before_out {
-                        conn.last_activity_ns = now_ns
+                } else {
+                    let queued_any = false
+                    for j in 0..events.len() {
+                        let ev = events[j]
+                        let scope_ok = match conn.auth_scopes {
+                            .Some(scopes) => host_subsystems_check_event_scope(scopes, ev.target),
+                            .None => true,
+                        }
+                        if scope_ok && host_ws_matches_sub(conn, ev.target, ev.name) {
+                            let frame = host_wire_encode_event(ev.target, ev.name, ev.data_json, ev.at_ms)
+                            if !host_ws_queue_text(mut conn.outbox, frame, max_outbox) {
+                                keep = false
+                                break
+                            }
+                            queued_any = true
+                        }
+                    }
+                    if keep && queued_any {
+                        let before_out = conn.outbox.len()
+                        keep = host_flush_conn(mut poll, fd, mut conn)
+                        if conn.outbox.len() < before_out {
+                            conn.last_activity_ns = now_ns
+                        }
                     }
                 }
             }
@@ -1514,6 +1607,12 @@ pub fn host_boot_server(
             }
         }
 
+        // Immediately evict any live WebSocket connections whose device was just revoked,
+        // BEFORE delivering deferred async replies or fanning out Wire events!
+        if !stopping {
+            host_evict_revoked_conns(mut poll, mut runtime, mut conns, now_ns)
+        }
+
         if !stopping && now_ns >= next_schedule_poll {
             let at = if schedules_starting { boot_now_ms } else { std.sys.Clock.wall().ns / 1_000_000i64 }
             if (try host_api_tick_schedules(db, mut runtime, at, schedules_starting)) is .Err(err) {
@@ -1530,12 +1629,22 @@ pub fn host_boot_server(
                 pending_events.push(move ev)
             }
             let plugin_replies = host_api_poll_plugin_invokes(mut runtime)
+            let rep_wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
             for r_idx in 0..plugin_replies.len() {
                 let rep = plugin_replies[r_idx]
                 if conns.remove(rep.conn_fd) is .Some(c) {
                     let keep_c = true
                     if c.conn_id == rep.conn_id && c.mode == .WebSocket && c.ws_negotiated && !c.ws_closing {
-                        if !host_ws_queue_text(mut c.outbox, rep.frame_text, meta.ws_max_outbox_bytes) {
+                        let revoked_c = match c.auth_device_id {
+                            .Some(dev_id) => !host_subsystems_is_device_still_active(db, mut runtime.subs, dev_id, rep_wall_ms),
+                            .None => false,
+                        }
+                        if revoked_c {
+                            host_api_drop_conn_invokes(mut runtime, c.conn_id)
+                            host_ws_encode_close(mut c.outbox, HOST_WS_CLOSE_GOING_AWAY, "device_revoked")
+                            c.ws_closing = true
+                            keep_c = host_flush_conn(mut poll, rep.conn_fd, mut c)
+                        } else if !host_ws_queue_text(mut c.outbox, rep.frame_text, meta.ws_max_outbox_bytes) {
                             keep_c = false
                         } else {
                             let before_out = c.outbox.len()
@@ -1554,9 +1663,10 @@ pub fn host_boot_server(
             }
         }
 
-        // Fan out all outbound Wire events to subscribed WebSocket connections.
+        // Fan out all outbound Wire events to subscribed WebSocket connections (enforcing live revocation & scopes).
         if !stopping && pending_events.len() > 0 {
-            host_fanout_events(mut poll, mut runtime, mut conns, pending_events, meta.ws_max_outbox_bytes, now_ns)
+            let fanout_wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            host_fanout_events(db, mut poll, mut runtime, mut conns, pending_events, meta.ws_max_outbox_bytes, now_ns, fanout_wall_ms)
         }
 
         // Evict idle / slowloris connections that exceed their mode timeout.

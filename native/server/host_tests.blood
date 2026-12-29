@@ -708,11 +708,15 @@ test "wave 8 N7 wire ops: artifacts PM 153, attachments safety/symlink, channels
             .Ok { result_json, .. } => assert result_json.contains("\"version\":1") && result_json.contains("Café.js"),
             _ => assert false,
         }
-        // Unicode case collision against carried-forward companion MUST fail WITHOUT burning v2!
+        // Unicode case collision & NFD decomposed canonical-equivalent path MUST fail WITHOUT burning v2!
         assert host_api_dispatch_call(
             db, mut rt, "artifacts", "publish",
             "{\"artifactId\":\"art1\",\"filename\":\"CAFÉ.js\",\"content\":\"<h1>collide</h1>\"}",
         ) is .Err { problem_code: .Some("invalid_artifact_layout"), .. }
+        assert host_api_dispatch_call(
+            db, mut rt, "artifacts", "publish",
+            "{\"artifactId\":\"art1\",\"content\":\"<h1>nfd</h1>\",\"companions\":[{\"path\":\"Cafe\\u0301.js\",\"content\":\"nfd\"}]}",
+        ) is .Err { problem_code: .Some("bad_path"), .. }
         assert host_api_dispatch_call(
             db, mut rt, "artifacts", "publish",
             "{\"artifactId\":\"art1\",\"filename\":\"con.html\",\"content\":\"<h1>reserved</h1>\"}",
@@ -846,6 +850,14 @@ test "wave 8 N7 wire ops: artifacts PM 153, attachments safety/symlink, channels
             db, mut rt, "pairing", "createInvite",
             "{\"label\":\"Bad\",\"scopes\":[\"client\",99]}",
         ) is .Err { problem_code: .Some("invalid_args"), .. }
+        assert host_api_dispatch_call(
+            db, mut rt, "pairing", "createInvite",
+            "{\"label\":\"BadTtl\",\"ttlSeconds\":9007199254740991}",
+        ) is .Err { problem_code: .Some("invalid_args"), .. }
+        assert host_api_dispatch_call(
+            db, mut rt, "pairing", "createInvite",
+            "{\"label\":\"ZeroTtl\",\"ttlSeconds\":0}",
+        ) is .Err { problem_code: .Some("invalid_args"), .. }
         let inv_json = match host_api_dispatch_call(
             db, mut rt, "pairing", "createInvite",
             "{\"label\":\"Laptop\",\"ttlMs\":60000,\"maxUses\":1,\"scopes\":[\"read\",\"artifacts.read\"]}",
@@ -892,6 +904,10 @@ test "wave 8 N7 wire ops: artifacts PM 153, attachments safety/symlink, channels
                 assert did == "dev-lap-1"
                 assert host_subsystems_check_scope(sc, "artifacts", "read")
                 assert !host_subsystems_check_scope(sc, "artifacts", "publish")
+                assert host_subsystems_check_event_scope(sc, "artifacts.art1")
+                let chat_only: Vec<str> = ["chat"]
+                assert !host_subsystems_check_event_scope(chat_only, "settings")
+                assert !host_subsystems_check_event_scope(chat_only, "pairing")
             },
             .None => assert false,
         }

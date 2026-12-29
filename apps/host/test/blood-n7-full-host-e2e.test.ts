@@ -1409,6 +1409,23 @@ describe.skipIf(process.platform === "win32")(
         ok: false,
         problem: { code: "invalid_artifact_layout" },
       });
+      // NFD decomposed canonical equivalent (`Cafe\u0301.js`) MUST also be rejected without burning v2!
+      expect(
+        await client.call("artifacts", "publish", {
+          artifactId: "art-dash",
+          content: "<h1>nfd-collide</h1>",
+          companions: [
+            {
+              path: "Cafe\u0301.js",
+              content: "export const nfd = 1;",
+              contentType: "text/javascript",
+            },
+          ],
+        }),
+      ).toMatchObject({
+        ok: false,
+        problem: { code: "bad_path" },
+      });
       expect(
         await client.call("artifacts", "publish", {
           artifactId: "art-dash",
@@ -1811,18 +1828,135 @@ describe.skipIf(process.platform === "win32")(
         }),
       ).toMatchObject({ ok: false, problem: { code: "insufficient_scope" } });
 
-      // Revoke paired device -> immediately blocks open WS & rejects new connections with 401!
+      // Subscribe on pairedClient, then revoke via `pairing.revoke`:
+      // open WS MUST be actively evicted (1001 device_revoked) and receive ZERO post-revoke events!
+      pairedClient.subscribe("*");
+      await delayMs(25);
       await client.callOk("pairing", "revoke", {
         deviceId: "dev-paired-tablet",
       });
-      expect(await pairedClient.call("auth", "status", {})).toMatchObject({
-        ok: false,
-        problem: { code: "device_revoked" },
+      const revokedClose = await pairedClient.closePromise;
+      expect(revokedClose).toEqual({ code: 1001, reason: "device_revoked" });
+      await client.callOk("settings", "set", {
+        key: "post_revoke_secret",
+        value: "must-not-leak",
       });
-      await pairedClient.close();
+      await delayMs(40);
+      expect(
+        pairedClient.frames.some((f) =>
+          JSON.stringify(f).includes("post_revoke_secret"),
+        ),
+      ).toBe(false);
       await expect(
         FullHostWireClient.connect(wsUrl, pairedDeviceToken),
       ).rejects.toThrow(/401/u);
+
+      // Verify scoped WS `subscribe` isolation (#562 P1-2): `["chat"]` token CANNOT receive `settings:updated`!
+      const chatScopeInv = await client.callOk("pairing", "createInvite", {
+        label: "Chat Only",
+        ttlSeconds: 60,
+        maxUses: 1,
+        scopes: ["chat"],
+      });
+      const chatScopeRedeem = await client.callOk("pairing", "redeem", {
+        inviteToken: stringField(
+          recordField(chatScopeInv, "result"),
+          "inviteToken",
+        ),
+        deviceId: "dev-chat-only",
+        deviceName: "Chat Scoped",
+        pubKey: "ed25519:chat-only",
+      });
+      const chatOnlyClient = await FullHostWireClient.connect(
+        wsUrl,
+        stringField(recordField(chatScopeRedeem, "result"), "deviceToken"),
+      );
+      const chatOnlyHello = await chatOnlyClient.hello();
+      expect(chatOnlyHello.type).toBe("hello");
+      // Direct out-of-scope subscribe emits error frame; wildcard `*` filters out-of-scope events!
+      const subErrMark = chatOnlyClient.frames.length;
+      chatOnlyClient.subscribe("settings");
+      const subErr = await chatOnlyClient.waitForFrame(
+        (f) => f.type === "error",
+        3000,
+        subErrMark,
+      );
+      expect(stringField(subErr, "message")).toContain("insufficient_scope");
+      chatOnlyClient.subscribe("*");
+      await delayMs(25);
+      await client.callOk("settings", "set", {
+        key: "chat_scope_secret_probe",
+        value: "top-secret-42",
+      });
+      await delayMs(60);
+      expect(
+        chatOnlyClient.frames.some((f) =>
+          JSON.stringify(f).includes("chat_scope_secret_probe"),
+        ),
+      ).toBe(false);
+      // Revoking via `devices.revoke` also actively closes open WS immediately!
+      await client.callOk("devices", "revoke", { id: "dev-chat-only" });
+      expect(await chatOnlyClient.closePromise).toEqual({
+        code: 1001,
+        reason: "device_revoked",
+      });
+
+      // Verify in-flight async `plugins.invoke` reply is dropped & socket closed when device is revoked mid-flight (#562 P1-1)!
+      await client.callOk("plugins", "activate", {
+        pluginId: "plug.revoke-slow",
+        name: "Slow Revoke Probe",
+        version: "1.0.0",
+        behavior: "slow",
+        delayMs: 350,
+      });
+      const asyncRevInv = await client.callOk("pairing", "createInvite", {
+        label: "Async Revoke",
+        ttlMs: 60_000,
+        maxUses: 1,
+        scopes: ["*"],
+      });
+      const asyncRevRedeem = await client.callOk("pairing", "redeem", {
+        inviteToken: stringField(
+          recordField(asyncRevInv, "result"),
+          "inviteToken",
+        ),
+        deviceId: "dev-async-rev",
+        deviceName: "Async Revoked",
+        pubKey: "ed25519:async-rev",
+      });
+      const asyncRevClient = await FullHostWireClient.connect(
+        wsUrl,
+        stringField(recordField(asyncRevRedeem, "result"), "deviceToken"),
+      );
+      const asyncRevHello = await asyncRevClient.hello();
+      expect(asyncRevHello.type).toBe("hello");
+      asyncRevClient.send({
+        op: "call",
+        target: "plugins",
+        action: "invoke",
+        requestId: "rev-async-req-1",
+        args: {
+          pluginId: "plug.revoke-slow",
+          action: "ping",
+          payload: "MUST_NOT_DELIVER",
+          timeoutMs: 5000,
+        },
+      });
+      await delayMs(60);
+      await client.callOk("pairing", "revoke", { deviceId: "dev-async-rev" });
+      expect(await asyncRevClient.closePromise).toEqual({
+        code: 1001,
+        reason: "device_revoked",
+      });
+      await delayMs(400);
+      expect(
+        asyncRevClient.frames.some((f) =>
+          JSON.stringify(f).includes("MUST_NOT_DELIVER"),
+        ),
+      ).toBe(false);
+      await client.callOk("plugins", "disable", {
+        pluginId: "plug.revoke-slow",
+      });
 
       const pairStatus = await client.callOk("pairing", "status", {});
       expect(

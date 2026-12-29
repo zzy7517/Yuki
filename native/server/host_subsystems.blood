@@ -85,6 +85,7 @@ pub struct HostSubsystemsState {
     priv ext_db: Vec<SqliteDb>
     priv pairing_db: Vec<SqliteDb>
     priv pairing_fail_times: Vec<i64>
+    priv revoked_device_ids: Vec<str>
     priv ext_host: Vec<ExtServeHost>
     priv pending_plugin_invokes: Vec<HostPendingPluginWsInvoke>
     priv ptys: Vec<HostLivePty>
@@ -113,6 +114,7 @@ pub fn HostSubsystemsState.new(
         ext_db: [],
         pairing_db: [],
         pairing_fail_times: [],
+        revoked_device_ids: [],
         ext_host: [],
         pending_plugin_invokes: [],
         ptys: [],
@@ -2535,6 +2537,36 @@ priv fn subs_handle_workspaces_status(
 // Wave 8: Artifacts (PM 153), Attachments, Channels/Collab, & Pairing Tokens
 // ============================================================================
 
+/// Rejects decomposed NFD combining marks and canonical-singleton non-NFC code points so
+/// canonical-equivalent paths (e.g. NFC `Café.js` vs NFD `Cafe\u0301.js`) can never coexist
+/// or collide on macOS APFS/HFS+ in standalone Blood Host (PM 153).
+priv fn subs_is_nfc_portable_path(path: str) -> bool {
+    let i: u64 = 0
+    while i < path.len() {
+        let dec = std.text.decode_char(path, i)
+        let cp = dec.c
+        // Combining Diacritical Marks & Extended/Supplement/Symbols/Half Marks (NFD combiners)
+        if (cp >= 0x0300u32 && cp <= 0x036Fu32)
+            || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
+            || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
+            || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
+            || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+            // Hangul Jamo decomposed sequence (macOS NFD Hangul)
+            || (cp >= 0x1100u32 && cp <= 0x11FFu32)
+            // Common canonical-singleton non-NFC code points (Ohm, Kelvin, Angstrom, CJK compat, Hebrew compat)
+            || cp == 0x2126u32
+            || cp == 0x212Au32
+            || cp == 0x212Bu32
+            || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+            || (cp >= 0xFB1Du32 && cp <= 0xFB4Eu32)
+        {
+            return false
+        }
+        i += if dec.len > 0 { dec.len } else { 1u64 }
+    }
+    true
+}
+
 priv fn subs_is_safe_id(s: str, max_len: u64) -> bool {
     if s.is_empty() || s.len() > max_len {
         return false
@@ -3088,10 +3120,10 @@ priv fn subs_handle_artifacts_publish(
             .None => return .Err { message: "artifacts.publish requires filename", problem_code: .Some("invalid_args") },
         },
     }
-    // PM 153: validate entry filename BEFORE any version mutation or disk write!
-    if !art_validate_part_path(filename) {
+    // PM 153: validate entry filename & NFC portability BEFORE any version mutation or disk write!
+    if !art_validate_part_path(filename) || !subs_is_nfc_portable_path(filename) {
         return .Err {
-            message: "bad_path: invalid artifact entry filename '$filename'",
+            message: "bad_path: invalid or non-NFC artifact entry filename '$filename'",
             problem_code: .Some("bad_path"),
         }
     }
@@ -3194,9 +3226,9 @@ priv fn subs_handle_artifacts_publish(
                 }
             }
             let cpath = acp_json_opt_str(item, "path") ?? ""
-            if cpath.is_empty() || !art_validate_part_path(cpath) {
+            if cpath.is_empty() || !art_validate_part_path(cpath) || !subs_is_nfc_portable_path(cpath) {
                 return .Err {
-                    message: "bad_path: invalid companion path '$cpath'",
+                    message: "bad_path: invalid or non-NFC companion path '$cpath'",
                     problem_code: .Some("bad_path"),
                 }
             }
@@ -3603,7 +3635,7 @@ priv fn subs_is_safe_attachment_name(name: str) -> bool {
             return false
         }
     }
-    art_validate_part_path(name)
+    art_validate_part_path(name) && subs_is_nfc_portable_path(name)
 }
 
 priv fn subs_attachment_rel_path(row: HostAttachmentRow) -> Result<str, (str, str)> {
@@ -4573,13 +4605,14 @@ pub fn host_subsystems_is_device_still_active(
     }
 }
 
-/// Revokes a device token inside `<data-dir>/pairing.sqlite` (if present). Called by BOTH
-/// `pairing.revoke` and `devices.revoke` so either path immediately invalidates the device token.
+/// Revokes a device token inside `<data-dir>/pairing.sqlite` (if present) and queues the
+/// device ID for immediate live WebSocket eviction. Called by BOTH `pairing.revoke` and `devices.revoke`.
 pub fn host_subsystems_revoke_device_token(
     mut subs: HostSubsystemsState,
     device_id: str,
     now_ms: i64,
 ) needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    subs.revoked_device_ids.push(device_id.clone())
     let ppath = std.path.join(subs.data_dir, "pairing.sqlite")
     let has_db = subs.pairing_db.len() > 0
         || (try { std.sys.Fs.exists(ppath)? } catch { std.sys.IoError { .. } => false })
@@ -4595,6 +4628,39 @@ pub fn host_subsystems_revoke_device_token(
     stmt.bind_i64(1, now_ms)?
     stmt.bind_text(2, device_id)?
     let _ = stmt.step()?
+}
+
+/// Drains device IDs revoked since the last poll so `host_boot.blood` can actively close their
+/// open WebSocket connections and drop any in-flight deferred replies immediately.
+pub fn host_subsystems_take_revoked_devices(mut subs: HostSubsystemsState) -> Vec<str> {
+    std.mem.replace(mut subs.revoked_device_ids, [])
+}
+
+priv fn subs_event_target_root(event_target: str) -> str {
+    let dot = event_target.len()
+    for i in 0..event_target.len() {
+        if event_target.byte(i) == '.' {
+            dot = i
+            break
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(dot)
+    for i in 0..dot {
+        out.push_byte(event_target.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+/// Checks whether a scoped device token's `scopes` permit subscribing to or receiving events for `event_target`.
+pub fn host_subsystems_check_event_scope(scopes: Vec<str>, event_target: str) -> bool {
+    let root = subs_event_target_root(event_target)
+    if root.is_empty() {
+        return false
+    }
+    let op_target = if root == "terminals" { "terminal" } else { root }
+    host_subsystems_check_scope(scopes, op_target, "read")
+        || host_subsystems_check_scope(scopes, op_target, "list")
+        || host_subsystems_check_scope(scopes, op_target, "status")
 }
 
 /// Checks whether a scoped device token's `scopes` permit invoking `(target, action)`.
@@ -4636,15 +4702,29 @@ priv fn subs_handle_pairing_create_invite(
     if label.is_empty() || label.len() > 128 {
         return .Err { message: "label must be 1..128 bytes", problem_code: .Some("invalid_args") }
     }
-    let ttl_ms = match subs_parse_bounded_u64(
-        doc,
-        "ttlMs",
-        .Some(HOST_PAIRING_DEFAULT_TTL_MS),
-        HOST_PAIRING_MIN_TTL_MS,
-        HOST_PAIRING_MAX_TTL_MS,
-    ) {
-        .Ok(v) => v,
-        .Err(detail) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+    let ttl_ms = if acp_json_opt_field(doc, "ttlMs").is_some() {
+        match subs_parse_bounded_u64(
+            doc,
+            "ttlMs",
+            .None,
+            HOST_PAIRING_MIN_TTL_MS,
+            HOST_PAIRING_MAX_TTL_MS,
+        ) {
+            .Ok(v) => v,
+            .Err(detail) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+        }
+    } else if acp_json_opt_field(doc, "ttlSeconds").is_some() {
+        match subs_parse_bounded_u64(doc, "ttlSeconds", .None, 1u64, HOST_PAIRING_MAX_TTL_MS / 1000u64) {
+            .Ok(secs) => secs * 1000u64,
+            .Err(detail) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+        }
+    } else if acp_json_opt_field(doc, "expiresInSec").is_some() {
+        match subs_parse_bounded_u64(doc, "expiresInSec", .None, 1u64, HOST_PAIRING_MAX_TTL_MS / 1000u64) {
+            .Ok(secs) => secs * 1000u64,
+            .Err(detail) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+        }
+    } else {
+        HOST_PAIRING_DEFAULT_TTL_MS
     }
     let max_uses = match subs_parse_bounded_u64(
         doc,
@@ -4973,6 +5053,7 @@ priv fn subs_handle_pairing_revoke(
 
     let device_revoked = false
     if device_id_opt is .Some(did) {
+        subs.revoked_device_ids.push(did.clone())
         let yuki_rev = match try host_db_revoke_device(db, did, now_ms) {
             .Ok(v) => v,
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
