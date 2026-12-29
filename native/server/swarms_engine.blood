@@ -86,17 +86,27 @@ pub fn SwarmRegistry.register(mut reg: SwarmRegistry, state: SwarmState) {
     if !replaced {
         reg.swarms.push(state.clone())
     }
-    if !is_retired && !tid.is_empty() {
-        let updated = for j in 0..reg.current_by_task.len() {
-            if reg.current_by_task[j].task_id == tid {
-                reg.current_by_task[j].swarm_id = sid.clone()
-                break true
+    if !tid.is_empty() {
+        if is_retired {
+            let kept: Vec<SwarmTaskBinding> = []
+            for j in 0..reg.current_by_task.len() {
+                if !(reg.current_by_task[j].task_id == tid && reg.current_by_task[j].swarm_id == sid) {
+                    kept.push(reg.current_by_task[j].clone())
+                }
             }
+            reg.current_by_task = kept
         } else {
-            false
-        }
-        if !updated {
-            reg.current_by_task.push(SwarmTaskBinding { task_id: tid, swarm_id: sid })
+            let updated = for j in 0..reg.current_by_task.len() {
+                if reg.current_by_task[j].task_id == tid {
+                    reg.current_by_task[j].swarm_id = sid.clone()
+                    break true
+                }
+            } else {
+                false
+            }
+            if !updated {
+                reg.current_by_task.push(SwarmTaskBinding { task_id: tid, swarm_id: sid })
+            }
         }
     }
 }
@@ -502,11 +512,36 @@ pub enum SwarmRollbackResult {
     PreservedUnverifiable
 }
 
-/// Capture non-following directory identity (`dev`, `ino`) — rejects symlinks and non-directories.
+/// Strip trailing `/` separators and reject empty or root-only (`"/"`) paths so POSIX
+/// `readlink`/`lstat` cannot be tricked into following a trailing-slash symlink.
+priv fn swarm_normalize_dir_path(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == 47u8 {
+        end -= 1
+    }
+    if end == 0 {
+        return .None
+    }
+    if end == path.len() {
+        return .Some(path.clone())
+    }
+    let buf = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        buf.push_byte(path.byte(i))
+    }
+    .Some(buf.into_str_lossy())
+}
+
+/// Capture non-following directory identity (`dev`, `ino`) — rejects empty/root paths,
+/// trailing-slash symlinks, symlinks, and non-directories.
 pub fn swarm_read_dir_identity(path: str) -> Option<SwarmDirIdentity> needs { std.sys.Fs } {
-    // `read_link` succeeds iff `path` is a symlink; refuse symlinks explicitly.
+    let norm = match swarm_normalize_dir_path(path) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    // `read_link` succeeds iff `norm` is a symlink; refuse symlinks explicitly.
     let is_link = try {
-        let _ = std.sys.Fs.read_link(path)?
+        let _ = std.sys.Fs.read_link(norm)?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -515,7 +550,7 @@ pub fn swarm_read_dir_identity(path: str) -> Option<SwarmDirIdentity> needs { st
         return .None
     }
     let st = try {
-        std.sys.Fs.stat(path)?
+        std.sys.Fs.stat(norm)?
     } catch {
         std.sys.IoError { .. } => return .None,
     }
@@ -531,7 +566,11 @@ pub fn swarm_safe_rollback_dir(
     path: str,
     expected: SwarmDirIdentity,
 ) -> SwarmRollbackResult needs { std.sys.Fs } fails { ServerError } {
-    let live = match swarm_read_dir_identity(path) {
+    let norm = match swarm_normalize_dir_path(path) {
+        .Some(p) => p,
+        .None => return .PreservedUnverifiable,
+    }
+    let live = match swarm_read_dir_identity(norm) {
         .Some(id) => id,
         .None => return .PreservedUnverifiable,
     }
@@ -539,7 +578,7 @@ pub fn swarm_safe_rollback_dir(
         return .PreservedIdentityMismatch
     }
     try {
-        std.sys.Fs.remove_tree(path)?
+        std.sys.Fs.remove_tree(norm)?
     } catch {
         err => fail io_err("swarm.rollback_remove_tree", err),
     }

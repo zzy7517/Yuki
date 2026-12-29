@@ -237,22 +237,34 @@ test "postmortem 132 & 0084: full N4 probe against real temp SQLite and filesyst
     }
 }
 
-test "postmortem 132: swarm symlink rollback rejected and cwd-less worker refuses project root" {
+test "postmortem 132: swarm trailing-slash symlink rollback, retire pruning, and cwd-less worker" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-sw")?
         defer tmp.close_quiet()
         let real_dir = std.path.join(tmp.path(), "real")
+        let sentinel = std.path.join(real_dir, "keep.txt")
         let link_path = std.path.join(tmp.path(), "sym-wc")
         std.sys.Fs.create_dir_mode(real_dir, 448u32)?
+        let keep_bytes: Vec<u8> = [107u8, 101u8, 101u8, 112u8]
+        std.sys.Fs.write(sentinel, keep_bytes)?
+        let real_id = match swarm_read_dir_identity(real_dir) {
+            .Some(id) => id,
+            .None => { assert false; return },
+        }
         std.sys.Fs.symlink(real_dir, link_path)?
-        // Symlink MUST return None for directory identity and never be deleted by rollback.
+        // Plain symlink, trailing-slash symlink, empty path, and "/" MUST all return None
+        // and NEVER follow the symlink even when given the target's real (dev, ino) (P1-4).
         assert swarm_read_dir_identity(link_path) is .None
-        let res = swarm_safe_rollback_dir(link_path, SwarmDirIdentity { dev: 1, ino: 1 })?
-        assert res == .PreservedUnverifiable
-        assert std.sys.Fs.exists(real_dir)?
+        assert swarm_read_dir_identity("$link_path/") is .None
+        assert swarm_read_dir_identity("$link_path///") is .None
+        assert swarm_read_dir_identity("") is .None
+        assert swarm_read_dir_identity("/") is .None
+        assert swarm_safe_rollback_dir("$link_path/", real_id)? == .PreservedUnverifiable
+        assert swarm_safe_rollback_dir("/", real_id)? == .PreservedUnverifiable
+        assert std.sys.Fs.exists(sentinel)?
     }
 
-    // Worker with empty workdir/cwd/task_cwd MUST NOT fall back to project_cwd.
+    // Retiring a swarm without registering a replacement must prune current_by_task (P1-3).
     let reg = SwarmRegistry.new()
     let sw = SwarmState {
         id: "sw_0000000009",
@@ -285,9 +297,13 @@ test "postmortem 132: swarm symlink rollback rejected and cwd-less worker refuse
         posts: [],
     }
     reg.register(sw)
+    assert reg.current_swarm_for_task("t-9") is .Some(_)
     assert swarm_resolve_worker_route(reg, "conv-nocwd", true) is .Rejected { .. }
-    // Ordinary non-swarm chat with conv_has_swarm_id=false routes as OrdinaryChat.
     assert swarm_resolve_worker_route(reg, "conv-plain", false) is .OrdinaryChat
+    sw.retired = true
+    reg.register(sw)
+    assert reg.current_swarm_for_task("t-9") is .None
+    assert swarm_verify_panel_op(reg, "sw_0000000009", "t-9", 0, 1) is .Rejected { .. }
 }
 
 test "schedules engine & ADR-0013: cron boundaries, overlap prevention, and remote guard refusals" {
@@ -308,6 +324,23 @@ test "schedules engine & ADR-0013: cron boundaries, overlap prevention, and remo
         .Some(t) => assert t == 1_736_035_200_000,
         .None => assert false,
     }
+
+    // P1-1: Full 400-year Gregorian cycle min interval catches adjacent Mon 14 -> Tue 15 1-min gap!
+    let overlap_cron = sched_parse_cron("0,30,59 0,12,23 15 * 1")?
+    assert sched_min_interval_minutes(overlap_cron) == .Some(1)
+
+    // P1-1: Leap year Feb 29 (2028->2032, and 2096->2104 skipping non-leap 2100) + Feb 30 impossible.
+    let feb29 = sched_parse_cron("0 0 29 2 *")?
+    let y2028_feb29: i64 = 1_835_395_200_000 // 2028-02-29T00:00:00Z
+    let y2032_feb29: i64 = 1_961_625_600_000 // 2032-02-29T00:00:00Z
+    let y2096_feb29: i64 = 3_981_312_000_000 // 2096-02-29T00:00:00Z
+    let y2104_feb29: i64 = 4_233_686_400_000 // 2104-02-29T00:00:00Z
+    assert sched_next_run_utc(feb29, y2028_feb29, 0) == .Some(y2032_feb29)
+    assert sched_next_run_utc(feb29, y2096_feb29, 0) == .Some(y2104_feb29)
+
+    let feb30 = sched_parse_cron("0 0 30 2 *")?
+    assert sched_next_run_utc(feb30, sat_ms, 0) is .None
+    assert sched_min_interval_minutes(feb30) is .None
 
     // Overlap prevention: in-flight or guarded plan skips even when due.
     let busy_plan = SchedPlan {
@@ -361,9 +394,52 @@ test "schedules engine & ADR-0013: cron boundaries, overlap prevention, and remo
         _ => false,
     }
 
-    // Daemon-side guard rejects delete when schedule is in-flight, and rejects wrong token on apply.
+    // P1-2: Daemon-side guard enforces launch-time profile_id binding, ownership scope, and in-flight delete busy.
     let dg = SchedRemoteGuardState.new()
     let inflight: Vec<str> = ["s-overlap"]
+    let empty_if: Vec<str> = []
+    let bindings: Vec<SchedDaemonBinding> = [
+        SchedDaemonBinding { schedule_id: "s-overlap", owner_scope: "h1:ssh-1", profile_id: .Some("prof-new") },
+        SchedDaemonBinding { schedule_id: "s-other", owner_scope: "h2:ssh-1", profile_id: .Some("prof-foreign") },
+    ]
+    let running_switched: Vec<SchedDaemonRun> = [
+        SchedDaemonRun {
+            schedule_id: "s-overlap",
+            owner_scope: "h1:ssh-1",
+            profile_id: .Some("prof-old"),
+            running: true,
+            valid_receipt: true,
+        },
+    ]
+    // Mid-run account switch: schedule now bound to prof-new, but active run launched under prof-old -> DeleteAccount busy!
+    assert dg.prepare(
+        SchedGuardPrepareReq {
+            scope: "h1:ssh-1",
+            client_id: 1,
+            token: "tok-prof",
+            is_delete: true,
+            ids: [],
+            profile_id: .Some("prof-old"),
+        },
+        bindings.slice(0, 2),
+        running_switched.slice(0, 1),
+        empty_if.slice(0, 0),
+    ) == "busy"
+    // Foreign owner scope returns "unknown".
+    assert dg.prepare(
+        SchedGuardPrepareReq {
+            scope: "h1:ssh-1",
+            client_id: 1,
+            token: "tok-for",
+            is_delete: false,
+            ids: ["s-other"],
+            profile_id: .None,
+        },
+        bindings.slice(0, 2),
+        running_switched.slice(0, 0),
+        empty_if.slice(0, 0),
+    ) == "unknown"
+    // Direct in-flight schedule delete returns "busy", pause returns "ready".
     assert dg.prepare(
         SchedGuardPrepareReq {
             scope: "h1:ssh-1",
@@ -371,8 +447,10 @@ test "schedules engine & ADR-0013: cron boundaries, overlap prevention, and remo
             token: "tok-a",
             is_delete: true,
             ids: ["s-overlap"],
-            owner_ok: true,
+            profile_id: .None,
         },
+        bindings.slice(0, 2),
+        running_switched.slice(0, 0),
         inflight.slice(0, 1),
     ) == "busy"
     assert dg.prepare(
@@ -382,10 +460,36 @@ test "schedules engine & ADR-0013: cron boundaries, overlap prevention, and remo
             token: "tok-a",
             is_delete: false,
             ids: ["s-overlap"],
-            owner_ok: true,
+            profile_id: .None,
         },
+        bindings.slice(0, 2),
+        running_switched.slice(0, 0),
         inflight.slice(0, 1),
     ) == "ready"
     assert dg.apply("h1:ssh-1", 1, "wrong-tok") == "unknown"
     assert dg.release("h1:ssh-1", 1, "tok-a") == "released"
+    // Once the launch-time prof-old run finishes (running=false), DeleteAccount succeeds ("ready").
+    let finished_switched: Vec<SchedDaemonRun> = [
+        SchedDaemonRun {
+            schedule_id: "s-overlap",
+            owner_scope: "h1:ssh-1",
+            profile_id: .Some("prof-old"),
+            running: false,
+            valid_receipt: true,
+        },
+    ]
+    assert dg.prepare(
+        SchedGuardPrepareReq {
+            scope: "h1:ssh-1",
+            client_id: 1,
+            token: "tok-done",
+            is_delete: true,
+            ids: [],
+            profile_id: .Some("prof-old"),
+        },
+        bindings.slice(0, 2),
+        finished_switched.slice(0, 1),
+        empty_if.slice(0, 0),
+    ) == "ready"
+    assert dg.release("h1:ssh-1", 1, "tok-done") == "released"
 }

@@ -236,8 +236,9 @@ pub fn sched_next_run_utc(cron: SchedCron, after_ms: i64, tz_offset_min: i32) ->
     let start_day = sched_floor_div(start_min, 1440)
     let first_min_of_day = start_min - start_day * 1440
 
-    // Scan day by day up to 146,097 days (full 400-year leap cycle).
-    for d_off in 0..146097 {
+    // Scan day by day up to GREGORIAN_CYCLE_DAYS + 2 (146,099 days) so a start past
+    // today's matching minute still completes a full 400-year leap cycle wrap.
+    for d_off in 0..146099 {
         let day_num = start_day + d_off.to_i64()
         let (_, month, day, dow) = sched_civil_from_days(day_num)
         if !sched_date_matches(cron, month, day, dow) {
@@ -261,25 +262,73 @@ pub fn sched_next_run_utc(cron: SchedCron, after_ms: i64, tz_offset_min: i32) ->
     .None
 }
 
-/// Minimum interval in minutes between consecutive occurrences (used for 5-minute agent loop guard).
-pub fn sched_min_interval_minutes(cron: SchedCron) -> i64 {
-    let cursor: i64 = 1_735_689_600_000 // 2025-01-01T00:00:00Z
-    let prev = match sched_next_run_utc(cron, cursor, 0) {
-        .Some(t) => t,
-        .None => return 0,
-    }
-    let min_gap: i64 = 1_000_000_000
-    for _ in 0..64 {
-        match sched_next_run_utc(cron, prev, 0) {
-            .Some(next) => {
-                let gap = (next - prev) / SCHED_MINUTE_MS
-                if gap < min_gap { min_gap = gap }
-                prev = next
-            },
-            .None => break,
+/// Exact minimum interval in wall-clock minutes between any two consecutive occurrences
+/// across a full 400-year Gregorian cycle (146,097 days), matching `minCronIntervalMinutes`
+/// in `packages/client-contracts/src/schedules.ts`. Returns `.None` for impossible dates (e.g. Feb 30).
+pub fn sched_min_interval_minutes(cron: SchedCron) -> Option<i64> {
+    let minutes_of_day: Vec<i64> = []
+    for h in 0..24 {
+        if !sched_field_has(cron.hour, h.to_i64()) {
+            continue
+        }
+        for m in 0..60 {
+            if sched_field_has(cron.minute, m.to_i64()) {
+                minutes_of_day.push(h.to_i64() * 60 + m.to_i64())
+            }
         }
     }
-    min_gap
+    if minutes_of_day.len() == 0 {
+        return .None
+    }
+
+    // 10957 days since 1970-01-01 = 2000-01-01 (GREGORIAN_EPOCH_MS).
+    let first_match: Option<i64> = .None
+    let prev_match: Option<i64> = .None
+    let min_day_gap: i64 = 146097
+    for day in 0..146097 {
+        let d = day.to_i64()
+        let (_, month, dom, dow) = sched_civil_from_days(10957 + d)
+        if !sched_date_matches(cron, month, dom, dow) {
+            continue
+        }
+        if first_match is .None {
+            first_match = .Some(d)
+        } else if prev_match is .Some(prev) {
+            let gap = d - prev
+            if gap < min_day_gap {
+                min_day_gap = gap
+            }
+            if min_day_gap == 1 {
+                prev_match = .Some(d)
+                break
+            }
+        }
+        prev_match = .Some(d)
+    }
+    let first_day = match first_match {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let last_day = match prev_match {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if min_day_gap > 1 {
+        let cycle_wrap = 146097 - last_day + first_day
+        if cycle_wrap < min_day_gap {
+            min_day_gap = cycle_wrap
+        }
+    }
+
+    let cross_day_gap = min_day_gap * 1440 - minutes_of_day[minutes_of_day.len() - 1] + minutes_of_day[0]
+    let min_gap = cross_day_gap
+    for i in 1..minutes_of_day.len() {
+        let intra = minutes_of_day[i] - minutes_of_day[i - 1]
+        if intra < min_gap {
+            min_gap = intra
+        }
+    }
+    .Some(min_gap)
 }
 
 /// Schedule plan evaluated by trigger/compensation/guard logic.
@@ -606,6 +655,23 @@ pub fn SchedRemoteGuardState.is_guarded(st: SchedRemoteGuardState, schedule_id: 
     false
 }
 
+/// Daemon-side schedule definition ownership & profile binding checked by `schedules.guard`.
+pub struct SchedDaemonBinding {
+    pub schedule_id: str
+    pub owner_scope: str
+    pub profile_id: Option<str>
+}
+
+/// Daemon-side pending/running schedule receipt checked by `schedules.guard` (ADR-0013:
+/// launch-time `profile_id` binding governs `DeleteAccount` even if the schedule later switched accounts).
+pub struct SchedDaemonRun {
+    pub schedule_id: str
+    pub owner_scope: str
+    pub profile_id: Option<str>
+    pub running: bool
+    pub valid_receipt: bool
+}
+
 /// Input parameters for daemon-side `schedules.guard` phase 1 (`prepare`).
 pub struct SchedGuardPrepareReq {
     pub scope: str
@@ -613,31 +679,71 @@ pub struct SchedGuardPrepareReq {
     pub token: str
     pub is_delete: bool
     pub ids: Vec<str>
-    pub owner_ok: bool
+    pub profile_id: Option<str>
 }
 
-/// Phase 1 (`prepare`): verifies no conflicting reservation and no in-flight run on delete,
-/// then locks the schedule IDs against new triggers until `apply` + `release` or disconnect.
+priv fn sched_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(av) => match b {
+            .Some(bv) => av == bv,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// Phase 1 (`prepare`): expands guarded IDs by daemon `profile_id` bindings, verifies per-item
+/// ownership (`"unknown"` on mismatch), and refuses `"busy"` on delete whenever any matched
+/// schedule or launch-time `profile_id`-bound run is in flight (ADR-0013).
 /// Returns `"ready"`, `"busy"`, or `"unknown"`.
 pub fn SchedRemoteGuardState.prepare(
     mut st: SchedRemoteGuardState,
     req: SchedGuardPrepareReq,
+    bindings: [SchedDaemonBinding],
+    pending_runs: [SchedDaemonRun],
     in_flight_ids: [str],
 ) -> str {
-    if !req.owner_ok {
-        return "unknown"
-    }
     for i in 0..st.held.len() {
         if st.held[i].scope == req.scope {
             return "busy"
         }
     }
-    for k in 0..req.ids.len() {
-        let id = req.ids[k]
+    let guard_ids = req.ids.clone()
+    if req.profile_id is .Some(_) {
+        for bi in 0..bindings.len() {
+            let b = bindings[bi]
+            if sched_opt_str_eq(b.profile_id, req.profile_id) &&
+                !sched_vec_has(guard_ids.slice(0, guard_ids.len()), b.schedule_id)
+            {
+                guard_ids.push(b.schedule_id.clone())
+            }
+        }
+    }
+    for k in 0..guard_ids.len() {
+        let id = guard_ids[k]
+        for bi in 0..bindings.len() {
+            if bindings[bi].schedule_id == id && bindings[bi].owner_scope != req.scope {
+                return "unknown"
+            }
+        }
         if st.is_guarded(id) {
             return "busy"
         }
         if req.is_delete && sched_vec_has(in_flight_ids, id) {
+            return "busy"
+        }
+    }
+    for ri in 0..pending_runs.len() {
+        let run = pending_runs[ri]
+        let linked = sched_vec_has(guard_ids.slice(0, guard_ids.len()), run.schedule_id)
+        let prof_match = sched_opt_str_eq(req.profile_id, run.profile_id)
+        if !linked && !prof_match {
+            continue
+        }
+        if !run.valid_receipt || run.owner_scope != req.scope {
+            return "unknown"
+        }
+        if req.is_delete && run.running {
             return "busy"
         }
     }
@@ -646,7 +752,7 @@ pub fn SchedRemoteGuardState.prepare(
         client_id: req.client_id,
         token: req.token.clone(),
         is_delete: req.is_delete,
-        ids: req.ids.clone(),
+        ids: guard_ids,
         applied: false,
     })
     "ready"
@@ -1192,7 +1298,10 @@ pub fn task_run_n4_probe(
 
     // 5. ADR-0013 Schedules: cron, overlap/startup, fail-closed guard + two-phase daemon guard
     let cron = sched_parse_cron("*/15 9-17 * * 1-5")?
-    let min_gap = sched_min_interval_minutes(cron)
+    let min_gap = match sched_min_interval_minutes(cron) {
+        .Some(v) => v,
+        .None => fail ServerError.Assertion { detail: "expected cron min interval" },
+    }
     if min_gap != 15 || min_gap < SCHED_AGENT_MIN_INTERVAL_MINUTES {
         fail ServerError.Assertion { detail: "unexpected cron min interval $min_gap" }
     }
@@ -1307,6 +1416,36 @@ pub fn task_run_n4_probe(
 
     let daemon_guard = SchedRemoteGuardState.new()
     let empty_inflight: Vec<str> = []
+    let daemon_bindings: Vec<SchedDaemonBinding> = [
+        SchedDaemonBinding {
+            schedule_id: "sch-1",
+            owner_scope: "host-1:ssh-devbox",
+            profile_id: .Some("prof-new"),
+        },
+    ]
+    let daemon_runs: Vec<SchedDaemonRun> = [
+        SchedDaemonRun {
+            schedule_id: "sch-1",
+            owner_scope: "host-1:ssh-devbox",
+            profile_id: .Some("prof-old"),
+            running: true,
+            valid_receipt: true,
+        },
+    ]
+    // Mid-run account switch: deleting launch-time `prof-old` MUST be refused as "busy".
+    let prep_switched = daemon_guard.prepare(
+        SchedGuardPrepareReq {
+            scope: "host-1:ssh-devbox",
+            client_id: 9,
+            token: "tok-0",
+            is_delete: true,
+            ids: [],
+            profile_id: .Some("prof-old"),
+        },
+        daemon_bindings.slice(0, 1),
+        daemon_runs.slice(0, 1),
+        empty_inflight.slice(0, 0),
+    )
     let prep = daemon_guard.prepare(
         SchedGuardPrepareReq {
             scope: "host-1:ssh-devbox",
@@ -1314,8 +1453,10 @@ pub fn task_run_n4_probe(
             token: "tok-1",
             is_delete: false,
             ids: ["sch-1"],
-            owner_ok: true,
+            profile_id: .None,
         },
+        daemon_bindings.slice(0, 1),
+        daemon_runs.slice(0, 1),
         empty_inflight.slice(0, 0),
     )
     let is_g = daemon_guard.is_guarded("sch-1")
@@ -1328,12 +1469,15 @@ pub fn task_run_n4_probe(
             token: "tok-2",
             is_delete: false,
             ids: ["sch-1"],
-            owner_ok: true,
+            profile_id: .None,
         },
+        daemon_bindings.slice(0, 1),
+        daemon_runs.slice(0, 0),
         empty_inflight.slice(0, 0),
     )
     let dropped = daemon_guard.release_for_client(11)
-    let adr13_two_phase_ok = prep == "ready" && is_g && app == "applied" && rel == "released" &&
+    let adr13_two_phase_ok = prep_switched == "busy" && prep == "ready" && is_g &&
+        app == "applied" && rel == "released" &&
         prep2 == "ready" && dropped == 1 && !daemon_guard.is_guarded("sch-1")
     if !adr13_offline_refused || !adr13_busy_refused || !adr13_local_allowed || !adr13_two_phase_ok {
         fail ServerError.Assertion { detail: "ADR-0013 guard verification failed" }
