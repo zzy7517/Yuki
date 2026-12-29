@@ -28,10 +28,12 @@ export class SessionRecovery {
     runId: string,
     onAsk?: (ask: ChatAsk | null) => void,
   ): Promise<Attachment | { outcome: Promise<RunOutcome> | null }> {
-    if (
+    const useBlood =
       this.#state.blood.ready &&
-      this.#state.options.bloodLaunch?.(record, agent)
-    ) {
+      (this.#state.options.isBloodSession !== undefined
+        ? this.#state.options.isBloodSession(record, agent)
+        : Boolean(await this.#state.options.bloodLaunch?.(record, agent)));
+    if (useBlood) {
       return this.#state.blood.resume(record, runId, onAsk);
     }
     const result = await this.#attach(record, agent, {
@@ -49,10 +51,12 @@ export class SessionRecovery {
     agent: AgentSnapshot,
     onAsk?: (ask: ChatAsk | null) => void,
   ): Promise<Attachment | { outcome: Promise<RunOutcome> | null }> {
-    if (
+    const useBlood =
       this.#state.blood.ready &&
-      this.#state.options.bloodLaunch?.(record, agent)
-    ) {
+      (this.#state.options.isBloodSession !== undefined
+        ? this.#state.options.isBloodSession(record, agent)
+        : Boolean(await this.#state.options.bloodLaunch?.(record, agent)));
+    if (useBlood) {
       return this.#state.blood.resume(record, null, onAsk);
     }
     const result = await this.#attach(record, agent, {

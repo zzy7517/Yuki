@@ -1,4 +1,4 @@
-import type { InputImage } from "@botiverse/oar";
+import type { InputImage } from "@yuki/runtimes";
 import type { ChatAsk } from "@yuki/client-contracts";
 import type { RemoteProgram } from "../../ssh/remote";
 import type { HeldLanding, HeldTurn, RunOutcome } from "../live";

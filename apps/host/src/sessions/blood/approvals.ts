@@ -1,4 +1,4 @@
-import type { AnswerQuestionOutcome, UserQuestionAnswer } from "@botiverse/oar";
+import type { AnswerQuestionOutcome, UserQuestionAnswer } from "@yuki/runtimes";
 import type { ChatAsk } from "@yuki/client-contracts";
 import type { RemoteProgram } from "../../ssh/remote";
 import type { SessionRecord } from "../store";

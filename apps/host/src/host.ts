@@ -497,10 +497,14 @@ async function assembleHost(
     runtimeProfiles,
     warn,
     pricing,
+    isBloodSession:
+      localDaemon === undefined
+        ? undefined
+        : (_record, agent): boolean => localDaemon.ownsBloodSession(agent),
     bloodLaunch:
       localDaemon === undefined
         ? undefined
-        : localDaemon.bloodLaunchFor.bind(localDaemon),
+        : localDaemon.resolveBloodLaunch.bind(localDaemon),
     projectSettings: async (record) => {
       const pid = projectIdForSession(record);
       const project = pid === null ? null : (projects.get(pid) ?? null);

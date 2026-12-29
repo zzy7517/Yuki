@@ -5,7 +5,7 @@
  * tool payloads, credentials, or file read permissions, and never guesses a native file path
  * from a runtime's `nativeId`.
  */
-import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
+import type { HostTool, HostToolResult } from "@yuki/runtimes";
 import {
   AGENT_RUNTIMES,
   isExecutingRunStatus,

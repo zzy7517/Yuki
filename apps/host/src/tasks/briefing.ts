@@ -1,4 +1,4 @@
-import type { InputImage } from "@botiverse/oar";
+import type { InputImage } from "@yuki/runtimes";
 import type { AgentSnapshot } from "../agents";
 import { AgentFiles } from "../agent-files";
 import { MAX_IMAGES, type Attachments } from "../attachments";

@@ -54,6 +54,7 @@ import {
   type TaskRecoveryDecision,
   type TaskSettlementInput,
 } from "@yuki/native";
+import type { RefusedSessionOptions } from "@yuki/runtimes";
 import type { BugReviews } from "./bug-review";
 import type { TaskChats } from "./chats";
 import { joinedReplyOf } from "../conversations/joined-replies";
@@ -66,7 +67,6 @@ import {
 } from "./conversation";
 import { deliverReport, type ReportDelivery, type Submission } from "./report";
 import { TaskBriefing, type Where } from "./briefing";
-import type { RefusedSessionOptions } from "@botiverse/oar";
 import { basename } from "node:path";
 import { layerTaskDirectory } from "./layerfs";
 import { mkdir } from "node:fs/promises";

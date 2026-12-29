@@ -37,6 +37,15 @@ export interface SessionHost extends SessionRuntimeHost {
     | undefined;
 
   /**
+   * Optional fast synchronous predicate indicating whether `record`/`agent` is hosted by
+   * the connected Blood Broker (used by recovery/reattach & fast-path short-circuiting
+   * without probing adapter binaries or performing profile disk I/O).
+   */
+  isBloodSession?:
+    | ((record: SessionRecord, agent: AgentSnapshot) => boolean)
+    | undefined;
+
+  /**
    * Optional Blood `session.engineV1` launch resolver: when connected to a Blood Broker
    * advertising `session.engineV1`, `Sessions.run()` routes turns directly through
    * compiled Blood `yuki-server` instead of legacy TS `Live` / `Fold`.
@@ -45,6 +54,14 @@ export interface SessionHost extends SessionRuntimeHost {
     | ((
         record: SessionRecord,
         agent: AgentSnapshot,
-      ) => BloodSessionStartOptions | null)
+        context?: {
+          readonly profileHome?: string | undefined;
+          readonly restricted?: boolean | undefined;
+          readonly leaderEnforcement?: "unverified" | "verified" | undefined;
+        },
+      ) =>
+        | BloodSessionStartOptions
+        | null
+        | Promise<BloodSessionStartOptions | null>)
     | undefined;
 }

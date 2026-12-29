@@ -4,7 +4,7 @@
  * with the efforts there are hanging on that choice; opening a session maps the
  * family and an effort back to Cursor's id (as magpie's `cursor_models.go` does).
  */
-import type { ModelEntry } from "@botiverse/oar";
+import type { ModelEntry } from "./contracts";
 
 /** Effort words in Cursor's ids, the level we name them, and the words names use. */
 const CURSOR_EFFORTS = [

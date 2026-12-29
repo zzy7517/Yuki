@@ -177,7 +177,7 @@ export interface AdapterDiscoveryOptions {
 export type AdapterDiscoveryResult =
   | {
       readonly kind: "available";
-      readonly runtime: AgentRuntime;
+      readonly runtime: AgentRuntime | "acp";
       readonly transport: AdapterTransportKind;
       readonly executable: string;
       readonly args: readonly string[];
@@ -232,7 +232,7 @@ export interface BloodAcpStartOptions {
 }
 
 export interface AdapterLaunchPlan {
-  readonly runtime: AgentRuntime;
+  readonly runtime: AgentRuntime | "acp";
   readonly transport: AdapterTransportKind;
   readonly command: string;
   readonly args: readonly string[];
@@ -792,7 +792,7 @@ export async function discoverRuntimeAdapter(
   const checkDeps = options.checkDependencies ?? true;
   const timeoutMs = options.timeoutMs ?? 5000;
 
-  if (!isAgentRuntime(runtime)) {
+  if (runtime !== "acp" && !isAgentRuntime(runtime)) {
     return {
       kind: "missing",
       runtime,
@@ -802,7 +802,7 @@ export async function discoverRuntimeAdapter(
           name: runtime,
           kind: "config",
           expectedExecutable: runtime,
-          hint: `Unknown runtime '${runtime}'. Expected codex, claude, a Tier-1 native ACP CLI, or acp.<slug>.`,
+          hint: `Unknown runtime '${runtime}'. Expected codex, claude, a Tier-1 native ACP CLI, acp, or acp.<slug>.`,
         },
       ],
       detail: `Unknown runtime '${runtime}' (OAR fallback disabled)`,
@@ -810,8 +810,8 @@ export async function discoverRuntimeAdapter(
     };
   }
 
-  // Handle user-defined `acp.<slug>` runtimes (including `YUKI_ACP_COMMAND`/`YUKI_ACP_ARGS`).
-  if (runtime.startsWith("acp.")) {
+  // Handle bare `acp` and user-defined `acp.<slug>` runtimes (including `YUKI_ACP_COMMAND`/`YUKI_ACP_ARGS`).
+  if (runtime === "acp" || runtime.startsWith("acp.")) {
     const custom =
       options.overrides?.[runtime] ??
       options.customAcpCommands?.[runtime] ??
@@ -1102,4 +1102,180 @@ export async function resolveAdapterLaunchPlan(
     envPairs,
     bloodStart,
   };
+}
+
+export type RuntimeAdapterMode = "auto" | "acp" | "oar";
+
+export interface RuntimeAdapterRoutingConfig extends AdapterDiscoveryOptions {
+  /**
+   * - `"auto"` (default): routes Lody-adapter (`codex`, `claude`), Tier-1 native ACP
+   *   (`opencode`, `antigravity`, `grok`, `vibe`, `codebuddy`, `devin`, `kimi`), and
+   *   `acp.<slug>` runtimes directly through Blood ACP when their adapter/CLI is
+   *   installed or explicitly overridden; leaves unmigrated Tier-2/3 or uninstalled
+   *   adapters on the existing path.
+   * - `"acp"`: fail-closed Blood ACP mode — missing/invalid adapters throw
+   *   `AdapterDependencyError` (`fallbackToOar: false`) and NEVER fall back to OAR.
+   * - `"oar"`: explicitly disables adapter routing (emergency rollback).
+   */
+  readonly mode?: RuntimeAdapterMode | undefined;
+  /** Explicit Leader enforcement attestation for Blood ACP launches. */
+  readonly leaderEnforcement?: "unverified" | "verified" | undefined;
+  /** Optional start timeout forwarded into Blood `session.start`. */
+  readonly startTimeoutMs?: number | undefined;
+}
+
+export interface ResolvedHostBloodAdapterLaunch {
+  readonly driverProtocol: "acp";
+  readonly acpCommand: string;
+  readonly acpArgs: readonly string[];
+  readonly hasProfileEnv: boolean;
+  readonly envPairs: readonly string[];
+  readonly restricted?: boolean;
+  readonly leaderEnforcement?: "unverified" | "verified";
+  readonly timeoutMs?: number;
+  readonly model?: string;
+  readonly transport: AdapterTransportKind;
+  readonly lodyExtensions: boolean;
+  readonly version: string | null;
+}
+
+/** Whether `runtime` is covered by Lody vendor adapters or Tier-1 / custom native ACP. */
+export function isBloodAcpAdapterRuntime(runtime: string): boolean {
+  return (
+    runtime === "acp" ||
+    runtime.startsWith("acp.") ||
+    Object.hasOwn(RUNTIME_ADAPTER_SPECS, runtime)
+  );
+}
+
+/** Resolves effective adapter routing mode (`config.mode` > `YUKI_RUNTIME_ADAPTERS` > `"auto"`). */
+export function resolveRuntimeAdapterMode(
+  config?: RuntimeAdapterRoutingConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): RuntimeAdapterMode {
+  if (config?.mode !== undefined) {
+    return config.mode;
+  }
+  const raw = env.YUKI_RUNTIME_ADAPTERS?.trim().toLowerCase();
+  if (raw === undefined || raw === "") {
+    return "auto";
+  }
+  if (raw === "acp" || raw === "auto" || raw === "oar") {
+    return raw;
+  }
+  throw new AdapterDependencyError(
+    "adapter_invalid",
+    "acp",
+    `Invalid YUKI_RUNTIME_ADAPTERS=${JSON.stringify(env.YUKI_RUNTIME_ADAPTERS)}; expected "auto", "acp", or "oar" (OAR fallback disabled)`,
+  );
+}
+
+function toHostBloodAdapterLaunch(
+  plan: AdapterLaunchPlan,
+  model: string | undefined,
+  leaderEnforcement: "unverified" | "verified" | undefined,
+): ResolvedHostBloodAdapterLaunch {
+  return {
+    driverProtocol: "acp",
+    acpCommand: plan.bloodStart.acpCommand,
+    acpArgs: plan.bloodStart.acpArgs,
+    hasProfileEnv: plan.hasProfileEnv,
+    envPairs: plan.envPairs,
+    ...(plan.restricted ? { restricted: true } : {}),
+    ...(plan.restricted && leaderEnforcement === "verified"
+      ? { leaderEnforcement: "verified" as const }
+      : {}),
+    ...(plan.bloodStart.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: plan.bloodStart.timeoutMs }),
+    ...(model === undefined ? {} : { model }),
+    transport: plan.transport,
+    lodyExtensions: plan.lodyExtensions,
+    version: plan.version,
+  };
+}
+
+/**
+ * Resolves Host Blood ACP launch options from `runtime-adapters.ts` for production
+ * session startup (`LocalDaemon.resolveBloodLaunch`).
+ *
+ * - In `"acp"` mode (or when an explicit override is configured for `runtime`), missing
+ *   or invalid adapters and unverified Leader launches ALWAYS throw `AdapterDependencyError`
+ *   (`fallbackToOar: false`) and NEVER fall back to OAR.
+ * - In `"auto"` mode, installed Lody adapters (`codex`, `claude`) and Tier-1 / `acp.<slug>`
+ *   CLIs route directly to Blood ACP (zero OAR); missing optional adapters return `null` so
+ *   unmigrated runtimes remain functional.
+ */
+export async function resolveHostBloodAdapterLaunch(
+  runtime: string,
+  options: {
+    readonly config?: RuntimeAdapterRoutingConfig | undefined;
+    readonly model?: string | undefined;
+    readonly profileHome?: string | undefined;
+    readonly restricted?: boolean | undefined;
+    readonly leaderEnforcement?: "unverified" | "verified" | undefined;
+    readonly extraEnv?: Readonly<Record<string, string>> | undefined;
+  } = {},
+): Promise<ResolvedHostBloodAdapterLaunch | null> {
+  const config = options.config;
+  const env = config?.env ?? process.env;
+  const mode = resolveRuntimeAdapterMode(config, env);
+  if (mode === "oar") {
+    return null;
+  }
+
+  const hasExplicitOverride =
+    config?.overrides?.[runtime] !== undefined ||
+    config?.customAcpCommands?.[runtime] !== undefined;
+  if (
+    mode === "auto" &&
+    !hasExplicitOverride &&
+    !isBloodAcpAdapterRuntime(runtime)
+  ) {
+    return null;
+  }
+
+  const leaderEnforcement =
+    options.leaderEnforcement ?? config?.leaderEnforcement;
+
+  if (mode === "acp" || hasExplicitOverride) {
+    const plan = await resolveAdapterLaunchPlan(runtime, {
+      ...config,
+      env,
+      profileHome: options.profileHome,
+      extraEnv: options.extraEnv,
+      restricted: options.restricted,
+      leaderEnforcement,
+      startTimeoutMs: config?.startTimeoutMs,
+    });
+    return toHostBloodAdapterLaunch(plan, options.model, leaderEnforcement);
+  }
+
+  const found = await discoverRuntimeAdapter(runtime, {
+    ...config,
+    env,
+  });
+  if (found.kind === "missing") {
+    return null;
+  }
+  if (found.kind === "invalid") {
+    throw new AdapterDependencyError("adapter_invalid", runtime, found.detail);
+  }
+
+  // Adapter is installed & verified: never silently downgrade to OAR on isolation/Leader checks.
+  const plan = await resolveAdapterLaunchPlan(runtime, {
+    ...config,
+    env,
+    probeVersion: false,
+    profileHome: options.profileHome,
+    extraEnv: options.extraEnv,
+    restricted: options.restricted,
+    leaderEnforcement,
+    startTimeoutMs: config?.startTimeoutMs,
+  });
+  return toHostBloodAdapterLaunch(
+    { ...plan, version: found.version },
+    options.model,
+    leaderEnforcement,
+  );
 }

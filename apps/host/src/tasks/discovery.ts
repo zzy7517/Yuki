@@ -3,7 +3,7 @@
  * chat sessions (`conversation-tools.ts`) and task Workers (`tools.ts`), so both name projects,
  * hosts and agents the same way and apply the same active-project checks.
  */
-import type { HostTool } from "@botiverse/oar/mcp";
+import type { HostTool } from "@yuki/runtimes";
 import { failure } from "./tool-input";
 import type { AgentRuntimeInfo } from "@yuki/client-contracts";
 import type { Agents } from "../agents";

@@ -11,7 +11,7 @@
  *   attaches one concise reminder suggesting `draft_task` delegation, never blocks or throws,
  *   preserves non-text and JSON structured tool outputs, and resets automatically on a new turn.
  */
-import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
+import type { HostTool, HostToolResult } from "@yuki/runtimes";
 
 /** Default maximum read-only survey rounds per global Leader turn before reminding once. */
 export const DEFAULT_SURVEY_ROUND_THRESHOLD = 3;

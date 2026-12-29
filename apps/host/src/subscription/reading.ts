@@ -10,11 +10,11 @@
  * - A runtime's own text, its account email and its credentials never reach the wire. What a page
  *   needs is a code (`reason`) and the runtime's names for its own pools and windows.
  */
-import type { AccountRead } from "@yuki/runtimes";
 import type {
+  AccountRead,
   AccountUsageUnsupportedReason,
   AccountUsageWindow,
-} from "@botiverse/oar";
+} from "@yuki/runtimes";
 import type {
   SubscriptionPool,
   SubscriptionReading,

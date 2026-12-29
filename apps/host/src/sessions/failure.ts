@@ -13,7 +13,7 @@
  * The sentence says what happened, to whom, and what to do, and it never invents a reason the
  * provider did not give.
  */
-import type { CredentialProblem, FailureClass } from "@botiverse/oar";
+import type { CredentialProblem, FailureClass } from "@yuki/runtimes";
 import type { RunEnd } from "./fold";
 
 /**

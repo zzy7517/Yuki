@@ -1,4 +1,4 @@
-import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
+import type { HostTool, HostToolResult } from "@yuki/runtimes";
 import {
   YUKI_OPENUI_LIBRARY,
   evaluateOpenUiProgram,

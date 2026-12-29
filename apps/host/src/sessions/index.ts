@@ -55,6 +55,7 @@ export type {
   SessionRecord,
 } from "./store";
 export {
+  BLOOD_ACP_ENV_CAPABILITY,
   BLOOD_COMMIT_BATCH_CAPABILITY,
   BLOOD_ENGINE_CAPABILITY,
   supportsBloodSessionEngine,

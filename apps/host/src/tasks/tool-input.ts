@@ -1,4 +1,4 @@
-import type { HostToolResult } from "@botiverse/oar/mcp";
+import type { HostToolResult } from "@yuki/runtimes";
 
 /** Tools return the refusal text. Wire callers also receive a problem code and params. */
 export const failure = (error: unknown): HostToolResult => ({

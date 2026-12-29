@@ -1,4 +1,4 @@
-import type { UserQuestionAnswer } from "@botiverse/oar";
+import type { UserQuestionAnswer } from "@yuki/runtimes";
 import type {
   ChatAnswer,
   ChatAsk,

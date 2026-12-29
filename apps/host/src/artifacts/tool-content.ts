@@ -1,9 +1,5 @@
 /** Bounded content operations shared by the artifact MCP tools. */
-import type {
-  HostTool,
-  HostToolContent,
-  HostToolResult,
-} from "@botiverse/oar/mcp";
+import type { HostTool, HostToolContent, HostToolResult } from "@yuki/runtimes";
 import {
   MAX_TEXT_ARTIFACT_BYTES,
   type ArtifactKind,

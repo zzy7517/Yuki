@@ -5,7 +5,7 @@
  * - `manage_schedule`: `action: "create" | "update" | "pause" | "resume" | "delete"` backed
  *   by the same schedule operations as the client.
  */
-import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
+import type { HostTool, HostToolResult } from "@yuki/runtimes";
 import {
   previewNextCronRuns,
   SCHEDULE_ISOLATIONS,

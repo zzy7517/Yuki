@@ -7,7 +7,7 @@ import type {
 } from "../sessions";
 import type { AttachmentOwner } from "../attachments";
 import type { MessageRecord } from "./store";
-import type { InputImage } from "@botiverse/oar";
+import type { InputImage } from "@yuki/runtimes";
 import type { AgentSnapshot } from "../agents";
 
 /** Optional scheduling for a conversation whose replies must wait for

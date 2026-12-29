@@ -1,3 +1,4 @@
+import type { BloodSessionStartOptions } from "./blood/drivers";
 import type { SessionState } from "./session-state";
 import type { SessionConnections } from "./connections";
 import { SessionOpening } from "./opening";
@@ -12,7 +13,7 @@ import {
   Gone,
 } from "./live";
 import { modelIdOf } from "./model-id";
-import type { InputImage, InputOrigin } from "@botiverse/oar";
+import type { InputImage, InputOrigin } from "@yuki/runtimes";
 import type { StoredTurnContextSources } from "./context-sources";
 import { sessionInstructions } from "./launch";
 
@@ -116,50 +117,92 @@ export class SessionTurns {
     return live;
   }
 
-  #bloodLaunch(
+  #isRestricted(record: SessionRecord, turn?: TurnOpen): boolean {
+    return this.#state.isLeader(record) || turn?.restrictFork === true;
+  }
+
+  async #bloodLaunch(
     record: SessionRecord,
     agent: AgentSnapshot,
     turn?: TurnOpen,
-  ): ReturnType<NonNullable<SessionState["options"]["bloodLaunch"]>> {
+  ): Promise<BloodSessionStartOptions | null> {
     const { options } = this.#state;
+    if (options.bloodLaunch === undefined) {
+      return null;
+    }
+    if (
+      options.isBloodSession !== undefined &&
+      !options.isBloodSession(record, agent)
+    ) {
+      return null;
+    }
     const modelOverride =
       agent.modelOverride === "" ? null : (agent.modelOverride ?? null);
     const model =
       modelOverride !== null || (record.modelOverride ?? null) !== null
         ? modelIdOf(modelOverride ?? agent.model)
         : record.model;
-    const launch = options.bloodLaunch?.({ ...record, model }, agent);
-    if (launch === null || launch === undefined) {
-      return null;
-    }
     if (
       modelOverride !== null &&
       !modelOverride.startsWith(`${agent.runtime}:`)
     ) {
       throw new Unavailable("The agent runtime changed. Choose another model.");
     }
-    const restricted =
-      launch.restricted === true ||
-      this.#state.isLeader(record) ||
-      turn?.restrictFork === true;
-    if (agent.profileId === undefined || agent.profileId === null) {
-      return { ...launch, restricted, modelOverride };
-    }
-    const profile = options.runtimeProfiles?.requireFor(
-      agent.profileId,
-      agent.machineId ?? options.primary.id,
-      record.runtime,
-    );
-    if (profile === undefined) {
-      throw new Unavailable(
-        "Isolated account profiles are unavailable on this host.",
+    const requestedRestricted = this.#isRestricted(record, turn);
+    let profileRef:
+      | { readonly id: string; readonly sharedHostAssets: boolean }
+      | undefined = undefined;
+    let profileHome: string | undefined = undefined;
+    if (agent.profileId !== undefined && agent.profileId !== null) {
+      const profile = options.runtimeProfiles?.requireFor(
+        agent.profileId,
+        agent.machineId ?? options.primary.id,
+        record.runtime,
       );
+      if (profile === undefined) {
+        throw new Unavailable(
+          "Isolated account profiles are unavailable on this host.",
+        );
+      }
+      profileRef = {
+        id: profile.id,
+        sharedHostAssets: profile.sharedHostAssets,
+      };
+      if ((agent.machineId ?? options.primary.id) === options.primary.id) {
+        const prepared = await options.runtimeProfiles?.prepareLocal(profile);
+        profileHome = prepared?.home;
+      }
+    }
+    const launch = await options.bloodLaunch({ ...record, model }, agent, {
+      profileHome,
+      restricted: requestedRestricted,
+    });
+    if (launch === null) {
+      return null;
+    }
+    const restricted = launch.restricted === true || requestedRestricted;
+    if (launch.driverProtocol === "acp") {
+      if (
+        profileRef !== undefined &&
+        (launch.hasProfileEnv !== true ||
+          launch.envPairs === undefined ||
+          launch.envPairs.length === 0)
+      ) {
+        throw new Unavailable(
+          "Native ACP isolated profiles require verified hasProfileEnv and envPairs.",
+        );
+      }
+      if (restricted && launch.leaderEnforcement !== "verified") {
+        throw new Unavailable(
+          "Native ACP Leader restrictions require verified leaderEnforcement.",
+        );
+      }
     }
     return {
       ...launch,
       restricted,
       modelOverride,
-      profile: { id: profile.id, sharedHostAssets: profile.sharedHostAssets },
+      ...(profileRef === undefined ? {} : { profile: profileRef }),
     };
   }
 
@@ -172,7 +215,7 @@ export class SessionTurns {
     record: SessionRecord,
     agent: AgentSnapshot,
   ): Promise<SessionRecord | null> {
-    const bloodLaunch = this.#bloodLaunch(record, agent);
+    const bloodLaunch = await this.#bloodLaunch(record, agent);
     if (bloodLaunch === null) {
       return null;
     }
@@ -231,7 +274,8 @@ export class SessionTurns {
 
     // Blood `session.engineV1` production cutover: route directly through Blood `SessionEngine`
     // for BOTH plain string and lazy/function-generated inputs without instantiating legacy TS `Live` or `Fold`.
-    const bloodLaunch = this.#bloodLaunch(record, agent, hooks);
+    const requestedRestricted = this.#isRestricted(record, hooks);
+    const bloodLaunch = await this.#bloodLaunch(record, agent, hooks);
     if (bloodLaunch !== null) {
       if (
         !this.#state.blood.ready &&
@@ -296,10 +340,7 @@ export class SessionTurns {
           taskRunId: hooks.taskRunId ?? null,
           onAsk: hooks.onAsk,
           onStart: (start) => {
-            if (
-              this.#bloodLaunch(record, agent, hooks)?.restricted !==
-              bloodLaunch.restricted
-            ) {
+            if (this.#isRestricted(record, hooks) !== requestedRestricted) {
               throw new Unavailable("Leader changed while opening. Retry.");
             }
             if (preparedContextSources !== undefined) {
@@ -441,7 +482,7 @@ export class SessionTurns {
       origin?: InputOrigin;
     } = {},
   ): Promise<RunOutcome & { record: SessionRecord }> {
-    const bloodLaunch = this.#bloodLaunch(record, agent, hooks);
+    const bloodLaunch = await this.#bloodLaunch(record, agent, hooks);
     if (bloodLaunch !== null) {
       if (
         !this.#state.blood.ready &&

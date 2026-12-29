@@ -19,7 +19,7 @@
  *   once, with why, and is not queued behind a turn the one asking cannot see. A turn answering a
  *   request holds the agent as any turn does, until it has ended.
  */
-import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
+import type { HostTool, HostToolResult } from "@yuki/runtimes";
 import type { Agents, AgentRecord } from "../agents";
 import type { ConversationRecord } from "../conversations/store";
 import type { ProjectRecord } from "../projects";

@@ -1,4 +1,4 @@
-import type { Runtime } from "@botiverse/oar";
+import type { DictationRuntime } from "./contracts";
 import {
   type DictationInput,
   type DictationReply,
@@ -33,7 +33,7 @@ export function validRecording(data: string): boolean {
 }
 
 export async function dictate(
-  runtime: Runtime,
+  runtime: DictationRuntime,
   cwd: string,
   input: DictationInput,
 ): Promise<DictationReply> {

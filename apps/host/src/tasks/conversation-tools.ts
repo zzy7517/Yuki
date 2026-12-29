@@ -21,7 +21,7 @@ import {
   TASK_STATUSES,
 } from "@yuki/client-contracts";
 
-import type { HostTool } from "@botiverse/oar/mcp";
+import type { HostTool } from "@yuki/runtimes";
 import { failure, schema, stringOf } from "./tool-input";
 import { requireTask } from "./graph";
 import type { Agents } from "../agents";

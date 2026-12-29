@@ -6,11 +6,11 @@
  * Every private root and child directory is enforced to mode `0o700` with symlinks
  * rejected. Credentials and filesystem paths never cross the wire.
  */
-import type { Runtime, SessionOptions } from "@botiverse/oar";
 import {
   isIsolatedProfileRuntime,
   type IsolatedProfileRuntime,
 } from "@yuki/client-contracts";
+import type { ProfileLogoutRuntime, SessionEnvOverlay } from "./contracts";
 import { lstat, mkdir, readFile, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 import { syncAgentProfileSharedAssets } from "./agent-profile-shared-assets";
@@ -209,7 +209,7 @@ export function buildProfileEnvOverlay(
  * LayerFS or Rust build acceleration) and key ordering on Windows.
  */
 export function applyProfileEnvOverlay(
-  base: SessionOptions["env"],
+  base: SessionEnvOverlay | undefined,
   profileOverlay: ProfileEnvOverlay,
   platform: NodeJS.Platform = process.platform,
 ): ProfileEnvOverlay {
@@ -539,7 +539,7 @@ export class AgentProfileStore {
     runtime: IsolatedProfileRuntime,
     profileId: string,
     options: {
-      readonly runtimeImpl?: Runtime;
+      readonly runtimeImpl?: ProfileLogoutRuntime;
       readonly timeoutMs?: number;
       readonly force?: boolean;
     } = {},

@@ -50,6 +50,12 @@ import {
   type SocketRemoteOptions,
 } from "../ssh/remote";
 import { RemoteRuntimes } from "../ssh/runtimes";
+import {
+  isBloodAcpAdapterRuntime,
+  resolveHostBloodAdapterLaunch,
+  resolveRuntimeAdapterMode,
+  type RuntimeAdapterRoutingConfig,
+} from "../runtime-adapters";
 import { defaultBrokerFingerprint, localBrokerPaths } from "./broker-main";
 
 export { resolveBloodServerBinary as resolveBloodBrokerBinary } from "../blood-server";
@@ -80,6 +86,8 @@ export interface LocalDaemonOptions {
   readonly acpCommand?: string | undefined;
   /** Optional ACP CLI arguments forwarded when launching Blood Native ACP runtimes. */
   readonly acpArgs?: readonly string[] | undefined;
+  /** Optional Blood ACP / Lody external adapter routing configuration (`runtime-adapters.ts`). */
+  readonly runtimeAdapters?: RuntimeAdapterRoutingConfig | undefined;
   /** Optional per-client unacknowledged record window forwarded to `yuki-server broker`. */
   readonly ackWindow?: number | undefined;
   /** Socket/hello timeouts (shortened in tests). */
@@ -378,13 +386,129 @@ export class LocalDaemon {
     if (this.#backend.kind !== "blood") {
       return false;
     }
+    const adapters = this.#options.runtimeAdapters;
     if (runtime === "acp" || runtime.startsWith("acp.")) {
       const cmd =
         nonEmpty(this.#options.acpCommand) ??
-        nonEmpty(process.env.YUKI_ACP_COMMAND);
+        nonEmpty(process.env.YUKI_ACP_COMMAND) ??
+        nonEmpty(adapters?.overrides?.[runtime]?.command) ??
+        nonEmpty(adapters?.customAcpCommands?.[runtime]?.command);
       return cmd !== undefined;
     }
+    if (
+      isBloodAcpAdapterRuntime(runtime) &&
+      (adapters?.overrides?.[runtime] !== undefined ||
+        resolveRuntimeAdapterMode(adapters, adapters?.env) === "acp")
+    ) {
+      return true;
+    }
     return this.#options.withRuntimes !== undefined && runtime !== "";
+  }
+
+  /**
+   * Cheap synchronous ownership predicate for session recovery & fast-path checks:
+   * true iff this daemon runs the Blood backend and owns `agent`'s machine.
+   * Never probes PATH or spawns subprocesses, so reattach survives temporarily absent CLIs.
+   */
+  ownsBloodSession(agent: { readonly machineId: string | null }): boolean {
+    return (
+      this.backendKind === "blood" &&
+      (agent.machineId === null || agent.machineId === this.machineId)
+    );
+  }
+
+  /**
+   * Async production Blood `session.engineV1` launch resolver:
+   * - Routes Lody vendor adapters (`codex` -> `acp-extension-codex`, `claude` -> `acp-extension-claude`),
+   *   Tier-1 native ACP CLIs (`opencode`, `antigravity`, `grok`, `vibe`, `codebuddy`, `devin`, `kimi`),
+   *   and `acp.<slug>` directly through Blood ACP Client (`runtime-adapters.ts`, zero OAR) when
+   *   installed or configured.
+   * - Preserves `CODEX_HOME`/`CLAUDE_CONFIG_DIR`/`GROK_HOME` account isolation & fail-closed Leader
+   *   restriction enforcement; in `"acp"` mode missing adapters throw `AdapterDependencyError`
+   *   with `fallbackToOar: false`.
+   * - Leaves unmigrated Tier-2/3 runtimes or uninstalled `"auto"` adapters on `bloodLaunchFor`.
+   */
+  async resolveBloodLaunch(
+    record: {
+      readonly id: string;
+      readonly runtime: string;
+      readonly model: string | null;
+    },
+    agent: {
+      readonly machineId: string | null;
+      readonly thinkingLevel?: string | null | undefined;
+      readonly model: string | null;
+    },
+    context?: {
+      readonly profileHome?: string | undefined;
+      readonly restricted?: boolean | undefined;
+      readonly leaderEnforcement?: "unverified" | "verified" | undefined;
+    },
+  ): Promise<{
+    readonly driverProtocol: "acp" | "oar";
+    readonly acpCommand?: string;
+    readonly acpArgs?: readonly string[];
+    readonly hasProfileEnv?: boolean;
+    readonly envPairs?: readonly string[];
+    readonly restricted?: boolean;
+    readonly leaderEnforcement?: "unverified" | "verified";
+    readonly timeoutMs?: number;
+    readonly oarCommand?: string;
+    readonly oarArgs?: readonly string[];
+    readonly model?: string;
+    readonly effort?: string;
+  } | null> {
+    if (!this.ownsBloodSession(agent)) {
+      return null;
+    }
+    const model = record.model ?? agent.model ?? undefined;
+    const effort = nonEmpty(agent.thinkingLevel ?? undefined);
+    const baseAdapters = this.#options.runtimeAdapters;
+    const explicitAcpCmd = nonEmpty(this.#options.acpCommand);
+    const isCustomAcpRuntime =
+      record.runtime === "acp" || record.runtime.startsWith("acp.");
+    const usesLegacyAcpCommand =
+      isCustomAcpRuntime &&
+      explicitAcpCmd !== undefined &&
+      baseAdapters?.overrides?.[record.runtime] === undefined &&
+      baseAdapters?.customAcpCommands?.[record.runtime] === undefined;
+    const customAcpCommands = usesLegacyAcpCommand
+      ? {
+          ...baseAdapters?.customAcpCommands,
+          [record.runtime]: {
+            command: explicitAcpCmd,
+            ...(this.#options.acpArgs === undefined
+              ? {}
+              : { args: this.#options.acpArgs }),
+          },
+        }
+      : baseAdapters?.customAcpCommands;
+    const mergedConfig: RuntimeAdapterRoutingConfig | undefined =
+      baseAdapters === undefined && customAcpCommands === undefined
+        ? undefined
+        : {
+            ...baseAdapters,
+            // Legacy `LocalDaemonOptions.acpCommand` may point at a bare ACP script
+            // without a `--version` flag; keep version probing enabled whenever
+            // `runtimeAdapters` is explicitly configured (or `probeVersion` is set).
+            ...(usesLegacyAcpCommand && baseAdapters === undefined
+              ? { probeVersion: false }
+              : {}),
+            ...(customAcpCommands === undefined ? {} : { customAcpCommands }),
+          };
+    const adapterLaunch = await resolveHostBloodAdapterLaunch(record.runtime, {
+      config: mergedConfig,
+      model,
+      profileHome: context?.profileHome,
+      restricted: context?.restricted,
+      leaderEnforcement: context?.leaderEnforcement,
+    });
+    if (adapterLaunch !== null) {
+      return effort === undefined
+        ? adapterLaunch
+        : { ...adapterLaunch, effort };
+    }
+    return this.bloodLaunchFor(record, agent);
   }
 
   /**

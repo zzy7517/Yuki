@@ -26,7 +26,7 @@
  * a copy pushed there. One that cannot be handed over is still named, with why, so it is not read
  * as a message that carried nothing.
  */
-import type { InputImage } from "@botiverse/oar";
+import type { InputImage } from "@yuki/runtimes";
 import {
   type AttachmentView,
   ATTACH_CHUNK_BYTES,

@@ -1,6 +1,6 @@
 import { isRecord, isList, parseJson } from "@yuki/json";
 import { reviewPhase, BUG_REVIEW_TOOL } from "./bug-review-gate";
-import type { HostTool } from "@botiverse/oar/mcp";
+import type { HostTool } from "@yuki/runtimes";
 import type {
   BugReviewFinding,
   BugReviewVerdict,

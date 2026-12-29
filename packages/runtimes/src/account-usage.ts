@@ -7,11 +7,11 @@
  * observes, and a sign-in that is stale is reported, never renewed (`AccountUsageSnapshot`).
  */
 import type {
+  AccountUsageRuntime,
   AccountUsageSnapshot,
   AccountUsageWindow,
-  Runtime,
-  SessionOptions,
-} from "@botiverse/oar";
+  SessionEnvOverlay,
+} from "./contracts";
 
 /** Why a reader could not answer, in words a page can act on and nothing of the runtime's own. */
 export type AccountUsageFailureReason =
@@ -59,8 +59,8 @@ const PROBE_MS = 20_000;
  * machine's default-account usage.
  */
 export function supportsIsolatedAccountUsage(
-  runtime: Runtime,
-  env: SessionOptions["env"] | undefined,
+  runtime: AccountUsageRuntime,
+  env: SessionEnvOverlay | undefined,
 ): boolean {
   const dirEnv = runtime.credentials?.usageDirectoryEnv;
   if (dirEnv === undefined || dirEnv === "" || !env) {
@@ -72,10 +72,10 @@ export function supportsIsolatedAccountUsage(
 
 /** One runtime's account usage, from the machine this runs on. */
 export async function accountUsageOf(
-  runtime: Runtime,
+  runtime: AccountUsageRuntime,
   options: {
     timeoutMs: number;
-    env?: SessionOptions["env"];
+    env?: SessionEnvOverlay;
     /** True when reading an isolated account profile rather than the host default home. */
     isolatedProfile?: boolean;
   },

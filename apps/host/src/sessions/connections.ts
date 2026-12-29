@@ -1,5 +1,5 @@
 import type { SessionState } from "./session-state";
-import type { CommandEntry } from "@botiverse/oar";
+import type { CommandEntry } from "@yuki/runtimes";
 import type { SessionTaskOutputSignal } from "../tasks/output";
 import { SessionRuntimes } from "./session-runtimes";
 import { SessionAccounting } from "./accounting";

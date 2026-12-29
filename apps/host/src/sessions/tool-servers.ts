@@ -1,6 +1,6 @@
 /** Tool selection follows the active turn. A shared project's session can change
  * conversations without restarting its MCP servers. */
-import type { McpServer } from "@botiverse/oar";
+import type { McpServer } from "@yuki/runtimes";
 import { bridgeLocalMcpServers, bridgeLocalTools } from "@yuki/mcp-bridge";
 import type { SessionMcp } from "@yuki/machine-library/mcp/session";
 import type { Store } from "@yuki/host-core/store";

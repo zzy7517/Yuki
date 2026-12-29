@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type {
   ProviderLoginInteraction,
   ProviderLoginPrompt,
-} from "@botiverse/oar";
+} from "./contracts";
 import type { RuntimeAdminResult } from "@yuki/client-contracts";
 
 type Pending = Extract<RuntimeAdminResult, { kind: "pending" }>;

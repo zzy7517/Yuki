@@ -1,4 +1,7 @@
-import type { RefusedSessionOptions, SessionOptions } from "@botiverse/oar";
+import type {
+  RefusedSessionOptions,
+  RuntimeSessionOptionsPatch,
+} from "./contracts";
 import { AGENT_RUNTIMES } from "@yuki/client-contracts";
 
 type BuiltinRuntime = (typeof AGENT_RUNTIMES)[number];
@@ -121,7 +124,7 @@ export function leaderOptions(
   runtime: string,
   refused: RefusedSessionOptions,
   asks: boolean,
-): Partial<SessionOptions> {
+): RuntimeSessionOptionsPatch {
   const refusal = leaderRefusal(runtime, refused);
   if (refusal !== undefined) {
     throw new Error(refusal);
@@ -183,7 +186,9 @@ export function leaderOptions(
 }
 
 /** Recognize only the per-process switches sent by the host over session.start. */
-export function isLeaderLaunch(options: SessionOptions): boolean {
+export function isLeaderLaunch(
+  options: RuntimeSessionOptionsPatch & { readonly cwd?: string },
+): boolean {
   return (
     options.launchArgs?.includes("--restricted") === true ||
     options.disallowedTools?.includes(leaderDeny) === true ||

@@ -26,7 +26,7 @@
  * - Nothing is said of published artifacts, in a description or on a timeline: this host has none.
  */
 import type { RunRecord } from "./runs";
-import { YUKI_MCP_BRIDGE_NAME } from "@yuki/runtimes";
+import type { HostTool } from "@yuki/runtimes";
 import { dispatchText, type WorkerRuntime } from "./worker-runtime";
 import {
   type BoardTaskDetail,
@@ -49,7 +49,6 @@ import {
   type TaskMessageData,
 } from "@yuki/client-contracts";
 
-import type { HostTool } from "@botiverse/oar/mcp";
 import { failure, schema, stringOf } from "./tool-input";
 import { requireTask } from "./graph";
 import { baseTaskNumber } from "./creation";
@@ -122,7 +121,7 @@ function requireDelegationDepth(
 }
 
 /** The MCP server the task tools are served under: what a runtime builds its spellings from. */
-export const TOOLS_SERVER = YUKI_MCP_BRIDGE_NAME;
+export { YUKI_MCP_BRIDGE_NAME as TOOLS_SERVER } from "@yuki/runtimes";
 
 /**
  * What the tools that read the board need: the board's rules, and a name for an agent. Kept apart

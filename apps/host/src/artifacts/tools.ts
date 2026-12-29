@@ -7,7 +7,7 @@
  * - `check_artifact`: static HTML diagnostics and offline headless preview.
  * - `list_artifacts`: scoped discovery (`current`, `task`, `project`, `all`) enforcing Worker / Reviewer / Chat / Global Leader boundaries.
  */
-import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
+import type { HostTool, HostToolResult } from "@yuki/runtimes";
 import {
   ARTIFACT_KINDS,
   ARTIFACT_CAPABILITIES,

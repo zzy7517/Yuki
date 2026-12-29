@@ -1,4 +1,4 @@
-import type { GoalSetOptions, InputImage } from "@botiverse/oar";
+import type { GoalSetOptions, InputImage } from "@yuki/runtimes";
 import { ErrorCode, type ControlCommand } from "@yuki/remote-protocol";
 import { RemoteRefusal, type RemoteProgram } from "../../ssh/remote";
 import { executeGoalCommand, parseGoalObjective } from "../commands";

@@ -1,9 +1,10 @@
-import type { CommandEntry } from "@botiverse/oar";
+import type { CommandEntry } from "@yuki/runtimes";
 import { parseBloodCommands } from "../commands";
 import { ErrorCode, type RemoteProfileRef } from "@yuki/remote-protocol";
 import { RemoteRefusal, type RemoteProgram } from "../../ssh/remote";
 import type { SessionRecord, SessionStore } from "../store";
 import {
+  BLOOD_ACP_ENV_CAPABILITY,
   isPlainRecord,
   readStr,
   readNum,
@@ -26,6 +27,9 @@ export interface BloodSessionStartOptions {
   readonly driverProtocol?: "acp" | "oar" | undefined;
   readonly acpCommand?: string | undefined;
   readonly acpArgs?: readonly string[] | undefined;
+  readonly hasProfileEnv?: boolean | undefined;
+  readonly envPairs?: readonly string[] | undefined;
+  readonly leaderEnforcement?: "unverified" | "verified" | undefined;
   readonly oarCommand?: string | undefined;
   readonly oarArgs?: readonly string[] | undefined;
   readonly model?: string | undefined;
@@ -220,6 +224,45 @@ export class BloodDrivers {
     ) {
       throw new Error("Blood broker cannot enforce account or Leader options");
     }
+    const isAcpLaunch =
+      options.driverProtocol === "acp" ||
+      (options.driverProtocol === undefined &&
+        (record.runtime === "acp" ||
+          record.runtime.startsWith("acp.") ||
+          (options.acpCommand !== undefined && options.acpCommand !== "")));
+    if (isAcpLaunch) {
+      const hasEnvPairs =
+        options.envPairs !== undefined && options.envPairs.length > 0;
+      const needsAcpEnv =
+        options.profile !== undefined ||
+        options.hasProfileEnv === true ||
+        hasEnvPairs ||
+        options.restricted === true;
+      if (
+        needsAcpEnv &&
+        !program.hello.capabilities.includes(BLOOD_ACP_ENV_CAPABILITY)
+      ) {
+        throw new Error(
+          "Blood broker lacks session.acpEnvV1 capability required for Native ACP Leader restrictions or isolated profiles",
+        );
+      }
+      if (
+        (options.profile !== undefined || options.hasProfileEnv === true) &&
+        (options.hasProfileEnv !== true || !hasEnvPairs)
+      ) {
+        throw new Error(
+          "Native ACP isolated profiles require verified hasProfileEnv=true and non-empty envPairs",
+        );
+      }
+      if (
+        options.restricted === true &&
+        options.leaderEnforcement !== "verified"
+      ) {
+        throw new Error(
+          "Native ACP Leader restrictions require verified leaderEnforcement (refusing unrestricted launch)",
+        );
+      }
+    }
     const bridge =
       options.driverProtocol === "oar"
         ? await this.acquireTaskBridge?.(record, options.restricted === true)
@@ -256,6 +299,13 @@ export class BloodDrivers {
           ...(options.acpArgs === undefined
             ? {}
             : { acpArgs: options.acpArgs }),
+          ...(options.hasProfileEnv === true ? { hasProfileEnv: true } : {}),
+          ...(options.envPairs !== undefined && options.envPairs.length > 0
+            ? { envPairs: options.envPairs }
+            : {}),
+          ...(options.leaderEnforcement === undefined
+            ? {}
+            : { leaderEnforcement: options.leaderEnforcement }),
           ...(options.oarCommand === undefined
             ? {}
             : { oarCommand: options.oarCommand }),

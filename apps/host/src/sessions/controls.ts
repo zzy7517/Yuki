@@ -6,7 +6,7 @@ import type {
   InputOrigin,
   InputImage,
   GoalSetOptions,
-} from "@botiverse/oar";
+} from "@yuki/runtimes";
 import type {
   ChatAsk,
   SessionBreakdownResult,

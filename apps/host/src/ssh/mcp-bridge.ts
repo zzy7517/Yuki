@@ -5,7 +5,7 @@ import {
   jsonRpcIdsOf,
 } from "@yuki/mcp-bridge/jsonrpc";
 import { mcpToolCacheLine, mcpToolPrefix, mcpToolReplay } from "@yuki/native";
-import type { McpServer } from "@botiverse/oar";
+import type { McpServer } from "@yuki/runtimes";
 import { createHash } from "node:crypto";
 import { ErrorCode } from "@yuki/remote-protocol";
 import { isList, isRecord, parseJson } from "@yuki/json";

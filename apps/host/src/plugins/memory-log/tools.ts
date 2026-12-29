@@ -1,4 +1,4 @@
-import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
+import type { HostTool, HostToolResult } from "@yuki/runtimes";
 import type { SessionMemoryScope } from "../types";
 import type { MemoryLogStore } from "./store";
 

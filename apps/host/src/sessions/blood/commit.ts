@@ -1,5 +1,5 @@
 /** Decode Broker commit payloads. The native Fold owns accounting and sequence transitions. */
-import type { TokenTotals } from "@botiverse/oar";
+import type { TokenTotals } from "@yuki/runtimes";
 import type {
   AgentMessage,
   AssistantMessage,

@@ -1,4 +1,4 @@
-import type { InputImage } from "@botiverse/oar";
+import type { InputImage } from "@yuki/runtimes";
 import type { ChatAsk } from "@yuki/client-contracts";
 import type { AgentSnapshot } from "../agents";
 import type {

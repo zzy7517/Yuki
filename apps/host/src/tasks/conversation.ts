@@ -21,7 +21,7 @@ import {
   isInterruptedTurnContinuationId,
   INTERRUPTED_TURN_CONTINUATION_TEXT,
 } from "../sessions/interrupted-turn-continuation";
-import type { InputImage } from "@botiverse/oar";
+import type { InputImage } from "@yuki/runtimes";
 
 /** What the session said last, for a run that did not say it on the task: the words of its last message. */
 function lastSaid(rows: readonly AgentMessage[]): string {

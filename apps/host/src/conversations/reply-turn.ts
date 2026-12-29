@@ -1,4 +1,4 @@
-import type { InputOrigin } from "@botiverse/oar";
+import type { InputOrigin } from "@yuki/runtimes";
 import type { ReplyRuntime } from "./reply-runtime";
 import { RESTART_TEXT } from "./store";
 import { describeConversation, isSoloChat } from "./scope";

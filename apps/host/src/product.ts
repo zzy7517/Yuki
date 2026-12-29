@@ -4,7 +4,6 @@
  * register each disposer as soon as its resource is available.
  */
 import type { SessionMemoryScope } from "./plugins/types";
-import { type HostTool } from "@botiverse/oar/mcp";
 import {
   isTaskBranchPrefix,
   type GlobalLeaderView,
@@ -36,7 +35,7 @@ import { Places } from "./places";
 import { type Projects } from "./projects";
 import { type RustAccelerationService } from "./rust-acceleration";
 import { RuntimeProfiles } from "./runtime-profiles";
-import { RUNTIME_UNNAMED, type Offering } from "@yuki/runtimes";
+import { RUNTIME_UNNAMED, type HostTool, type Offering } from "@yuki/runtimes";
 import { type Sessions, spokeIn } from "./sessions";
 
 import { machineInSentence } from "./sessions/failure";

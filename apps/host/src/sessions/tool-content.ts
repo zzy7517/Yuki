@@ -1,6 +1,6 @@
 import type { ToolResultMessage, JsonValue } from "@yuki/client-contracts";
 import { parseJson } from "@yuki/json";
-import type { ToolOutputPart } from "@botiverse/oar";
+import type { ToolOutputPart } from "@yuki/runtimes";
 
 export type ToolResultContent = ToolResultMessage["content"];
 

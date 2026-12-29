@@ -4,6 +4,7 @@ import type { RemoteProgram } from "../../ssh/remote";
 export { isRecord as isPlainRecord } from "@yuki/json";
 
 export const BLOOD_ENGINE_CAPABILITY = "session.engineV1";
+export const BLOOD_ACP_ENV_CAPABILITY = "session.acpEnvV1";
 export const BLOOD_COMMIT_BATCH_CAPABILITY = "session.commitBatchV1";
 
 export interface BloodSessionCapabilities {

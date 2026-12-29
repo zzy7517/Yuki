@@ -6,7 +6,7 @@
  * `pane`, `as`, or `sender` from the model, and every handler validates input
  * keys against its closed allowlist at runtime (since OAR passes raw JSON).
  */
-import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
+import type { HostTool, HostToolResult } from "@yuki/runtimes";
 import { isList, isOneOf, isRecord } from "@yuki/json";
 import { failure, schema } from "../tasks/tool-input";
 import { SWARM_LIMITS, SWARM_WORKSPACE_STRATEGIES } from "./core";

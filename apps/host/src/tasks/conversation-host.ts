@@ -3,7 +3,7 @@ import type { Attachments } from "../attachments";
 import type { Artifacts } from "../artifacts";
 import type { Conversations } from "../conversations/store";
 import type { TaskDrafts } from "./drafts";
-import type { HostTool } from "@botiverse/oar/mcp";
+import type { HostTool } from "@yuki/runtimes";
 import type { RunSessions } from "./task-turn";
 import type { Sessions } from "../sessions";
 import type { ConversationDrafts } from "../conversations/drafts";

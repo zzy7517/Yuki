@@ -4,7 +4,7 @@
  * Keeps persistence parsing, baseline derivation for cold/pre-upgrade sessions, and view assembly
  * in one pure module so `sessions/index.ts` stays focused on session lifecycle.
  */
-import type { ContextBreakdown } from "@botiverse/oar";
+import type { ContextBreakdown } from "@yuki/runtimes";
 import type {
   HostContextSourceDetail,
   HostContextSourceItem,

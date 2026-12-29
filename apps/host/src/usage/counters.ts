@@ -1,4 +1,4 @@
-import type { TokenTotals } from "@botiverse/oar";
+import type { TokenTotals } from "@yuki/runtimes";
 import type { Usage } from "@yuki/client-contracts";
 import { counterDiff, counterReset } from "@yuki/native";
 

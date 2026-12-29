@@ -2,7 +2,7 @@ import type { ConversationState } from "./conversation-state";
 import { AgentFiles, type Handing } from "../agent-files";
 import type { ConversationRecord, MessageRecord } from "./store";
 import { type Briefing, filesOfRow, briefing } from "./briefing";
-import type { InputImage } from "@botiverse/oar";
+import type { InputImage } from "@yuki/runtimes";
 import type { AgentSnapshot } from "../agents";
 import {
   messageArtifactCitationsOf,

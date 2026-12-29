@@ -1,9 +1,9 @@
-import type { HostTool } from "@botiverse/oar/mcp";
 import type {
   PluginActionContext,
   PluginActionResult,
   PluginActionView,
 } from "@yuki/client-contracts";
+import type { HostTool } from "@yuki/runtimes";
 import type { SlashEntry } from "../conversations/slash";
 import type { OpMeta } from "@yuki/host-core/pipe/types";
 import type { Wire } from "@yuki/host-core/pipe/wire-service";

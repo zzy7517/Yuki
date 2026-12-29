@@ -5,7 +5,7 @@ import type {
 } from "./store";
 import type { AgentSnapshot } from "../agents";
 import type { ProjectRecord } from "../projects";
-import type { InputImage } from "@botiverse/oar";
+import type { InputImage } from "@yuki/runtimes";
 import type { StoredTurnContextSources } from "../sessions";
 import type { ReplyRuntime } from "./reply-runtime";
 import { filesOfRow } from "./briefing";

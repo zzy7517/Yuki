@@ -1,6 +1,5 @@
 /** Session records and their durable transcript, runtime cursors, context and usage. */
 import { createHash } from "node:crypto";
-import type { ContextBreakdown } from "@botiverse/oar";
 import type {
   AgentMessage,
   ChildView,
@@ -46,7 +45,7 @@ import type { ContextSaved } from "./context";
 import type { SessionPurpose, SessionRecord } from "./record";
 import type { Fold, RunEnd } from "./fold";
 import { spokeIn } from "./spoke-in";
-import type { NativeUsage } from "@yuki/runtimes";
+import type { ContextBreakdown, NativeUsage } from "@yuki/runtimes";
 
 export type { SessionPurpose, SessionRecord } from "./record";
 

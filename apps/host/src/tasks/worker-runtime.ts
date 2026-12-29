@@ -1,4 +1,4 @@
-import type { HostTool } from "@botiverse/oar/mcp";
+import type { HostTool } from "@yuki/runtimes";
 import type { HostRuntimesReader } from "./discovery";
 import {
   configuredTiers,
