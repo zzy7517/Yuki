@@ -945,8 +945,9 @@ pub fn lib_mcp_discover_toml(runtime: str, file_path: str, raw: str) -> LibMcpDi
                     }
                 },
                 .None => {
+                    // Malformed/truncated header starts a NEW section; keep all prior completed sections!
                     unread = true
-                    open_truncated_server = cur_server
+                    open_truncated_server = .None
                     break
                 },
             }
@@ -2794,6 +2795,29 @@ pub fn lib_skill_dedup_native(entries: Vec<LibSkillNativeEntry>) -> Vec<LibSkill
     groups
 }
 
+priv fn lib_path_within(path: str, root: str) -> bool {
+    if path == root {
+        return true
+    }
+    if !path.starts_with(root) || root.is_empty() {
+        return false
+    }
+    root.byte(root.len() - 1) == 47 || path.byte(root.len()) == 47
+}
+
+priv fn lib_skill_id_safe(skill_id: str) -> bool {
+    if skill_id.is_empty() || skill_id == "." || skill_id == ".." {
+        return false
+    }
+    for i in 0..skill_id.len() {
+        let b = skill_id.byte(i)
+        if b == 47 || b == 92 || b == 0 {
+            return false
+        }
+    }
+    true
+}
+
 /// Scans disk skill directories across roots and shared dir using `std.sys.Fs.resolve`
 /// to deduplicate symlinks by canonical realpath.
 pub fn lib_skill_scan_native(
@@ -2832,7 +2856,7 @@ pub fn lib_skill_scan_native(
                         .Ok(rp) => {
                             let is_shared = match shared_dir {
                                 .Some(sd) => match try std.sys.Fs.resolve(sd) {
-                                    .Ok(rsd) => rp.starts_with(rsd),
+                                    .Ok(rsd) => lib_path_within(rp, rsd),
                                     .Err(_) => false,
                                 },
                                 .None => false,
@@ -3166,6 +3190,9 @@ pub struct LibSkillUpsertReq {
 
 /// Registers a skill row in `lib_skills` for `req.machine_id`.
 pub fn lib_skill_upsert(db: SqliteDb, req: LibSkillUpsertReq) needs { SqliteFfi } fails { ServerError } {
+    if !lib_skill_id_safe(req.skill_id) {
+        fail ServerError.InvalidArg { detail: "invalid_skill_id: ${req.skill_id}" }
+    }
     let stmt = db.prepare(
         "INSERT INTO lib_skills (machine_id, skill_id, folder_name, description, source_kind, source_path, edited, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
@@ -3281,6 +3308,21 @@ pub fn lib_skill_standing_at(
         return .ConflictFile
     }
     let marker_path = std.path.join(target_path, LIB_SKILL_MARKER)
+    let marker_st: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(marker_path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .ConflictFolder,
+        err => .Err(err),
+    }
+    match marker_st {
+        .Err(err) => return .Error { detail: err.kind.message() },
+        .Ok(mst) => {
+            // Never follow a symlinked `.yuki-skill.json` marker inside a user directory!
+            if !(mst.kind is .File) {
+                return .ConflictFolder
+            }
+        },
+    }
     let marker_text = try {
         std.sys.Fs.read_text(marker_path)?
     } catch {
@@ -3383,6 +3425,9 @@ pub fn lib_skill_place(
     db: SqliteDb,
     req: LibSkillPlaceReq,
 ) -> LibSkillPlaceResult needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    if !lib_skill_id_safe(req.skill_id) {
+        fail ServerError.InvalidArg { detail: "invalid_skill_id: ${req.skill_id}" }
+    }
     let lib_ok = match try std.sys.Fs.lstat(req.library_dir) {
         .Ok(st) => st.kind is .Dir,
         .Err(_) => false,
@@ -3525,6 +3570,9 @@ pub fn lib_skill_retract(
     db: SqliteDb,
     req: LibSkillRetractReq,
 ) -> LibSkillPlaceResult needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    if !lib_skill_id_safe(req.skill_id) {
+        fail ServerError.InvalidArg { detail: "invalid_skill_id: ${req.skill_id}" }
+    }
     let standing = lib_skill_standing_at(req.skill_id, req.library_dir, req.target_path)
     match standing {
         .Linked => {

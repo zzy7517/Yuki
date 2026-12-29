@@ -441,6 +441,51 @@ describe("Wave 4 Track 6 (N6): Native Blood Machine Library & Isolated JS Plugin
     });
   });
 
+  it("(c-hardening) subscribe rollback on worker SIGKILL leaves 0 residual subscriptions and back-to-back large valid frames avoid false SIGKILL", async () => {
+    const dir = makeTempDir("yuki-n6-p1-regressions-");
+    cleanups.push(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const pluginHost = new BloodPluginHost({ cwd: dir });
+    cleanups.push(async () => {
+      await pluginHost.stop();
+    });
+
+    pluginHost.register({
+      pluginId: "plug.large",
+      name: "Large Frame Plugin",
+      version: "1.0.0",
+      behavior: "echo",
+    });
+    const tok = await pluginHost.activate("plug.large");
+    const pidBefore = requirePresent(pluginHost.pid, "large frame worker pid");
+
+    // P1 #2 regression: two valid frames (~600 KiB each, combined > 1 MiB cap) arriving back-to-back
+    // MUST succeed without falsely SIGKILLing the healthy worker!
+    const chunkA = "a".repeat(600_000);
+    const chunkB = "b".repeat(600_000);
+    const [resA, resB] = await Promise.all([
+      pluginHost.invoke(tok, "big", chunkA),
+      pluginHost.invoke(tok, "big", chunkB),
+    ]);
+    expect(resA).toMatchObject({ status: "ok", generation: tok.generation });
+    expect(resB).toMatchObject({ status: "ok", generation: tok.generation });
+    expect(pluginHost.crashCount).toBe(0);
+    expect(pluginHost.pid).toBe(pidBefore);
+
+    // P1 #3 regression: SIGKILLing the worker before/during subscribe() MUST reject AND leave 0 residual subscriptions!
+    process.kill(pidBefore, "SIGKILL");
+    await expect(
+      pluginHost.subscribe(tok, {
+        subId: "sub-during-sigkill",
+        kind: "wire:op",
+        target: "large.op",
+      }),
+    ).rejects.toThrow(/exited|not running|write failed/iu);
+    expect(pluginHost.subscriptionCount("plug.large")).toBe(0);
+  });
+
   bloodTest(
     "(c-native) native Blood surface-probe confirms SQLite generation ledger & table separation (PM 144/149/153)",
     () => {

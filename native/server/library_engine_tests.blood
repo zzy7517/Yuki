@@ -355,3 +355,143 @@ test "T13 ExtServe: lazy spawn, plugin throw isolation, SIGKILL crash recovery &
         assert rep.crash_count >= 1
     }
 }
+
+test "T13 ExtServe P1-1 regression: skips stray stdout and mismatched JSON-RPC id without desync" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ext-stray")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "stray.sqlite"), 5000)?
+        defer db.close_quiet()
+        ext_init_schema(db)?
+
+        // Worker emits stray non-JSON stdout AND a mismatched-id JSON frame before every real response.
+        let noisy_script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  printf 'STRAY CONSOLE LOG BEFORE REPLY\n'
+  printf '{"jsonrpc":"2.0","id":999999,"result":{"ok":true,"output":"wrong-id"}}\n'
+  case "$line" in
+    *'"method":"host.shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      exit 0
+      ;;
+    *'"method":"plugin.invoke"'*)
+      payload=$(printf '%s' "$line" | sed -n 's/.*"payload":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"output":"synced:%s"}}\n' "$id" "$payload"
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        let host = ext_serve_new("/bin/sh", ["-c", noisy_script], tmp.path())
+        defer ext_serve_stop(move host)
+        ext_serve_register(
+            db,
+            mut host,
+            ExtServePluginSpec {
+                plugin_id: "plug.noisy",
+                name: "Noisy",
+                version: "1.0.0",
+                behavior: "echo",
+                error_message: "",
+                delay_ms: 0,
+            },
+            100,
+        )?
+        let tok = ext_serve_activate(db, mut host, "plug.noisy", 101)?
+        let r1 = ext_serve_invoke(db, mut host, tok, "ping", "first", 102, 5000)?
+        let r2 = ext_serve_invoke(db, mut host, tok, "ping", "second", 103, 5000)?
+        assert r1 is .Ok { output: "synced:first" }
+        assert r2 is .Ok { output: "synced:second" }
+    }
+}
+
+test "T09 P1-4 regressions: truncated TOML header preserves prior section, symlinked marker rejected, skill_id traversal blocked, shared-dir prefix boundary" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-p14")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "p14.sqlite"), 5000)?
+        defer db.close_quiet()
+        lib_init_schema(db)?
+
+        // 1. Truncated TOML header `[mcp_servers.broken` MUST keep prior complete `[mcp_servers.good]`.
+        let toml = "[mcp_servers.good]\ncommand = \"node\"\nargs = [\"good.js\"]\n[mcp_servers.broken\n"
+        let parsed = lib_mcp_discover_toml("codex", "/m/codex.toml", toml)
+        assert parsed.unread && parsed.refuse_overwrite
+        assert parsed.entries.len() == 1
+        assert parsed.entries[0].name == "good"
+
+        // 2. Symlinked `.yuki-skill.json` inside user folder MUST be classified ConflictFolder & never moved on retract.
+        let lib_dir = std.path.join(tmp.path(), "lib-sk")
+        let managed_marker_dir = std.path.join(tmp.path(), "managed-marker")
+        let user_dir = std.path.join(tmp.path(), "user-dir")
+        let backups = std.path.join(tmp.path(), "backups")
+        std.sys.Fs.make_dir_all(lib_dir)?
+        std.sys.Fs.make_dir_all(managed_marker_dir)?
+        std.sys.Fs.make_dir_all(user_dir)?
+        let marker_src = std.path.join(managed_marker_dir, LIB_SKILL_MARKER)
+        std.sys.Fs.write(marker_src, std.bytes.of_str("{\"id\":\"sk-real\"}\n"))?
+        std.sys.Fs.symlink(marker_src, std.path.join(user_dir, LIB_SKILL_MARKER))?
+        std.sys.Fs.write(std.path.join(user_dir, "keep.txt"), std.bytes.of_str("do-not-move"))?
+
+        let st = lib_skill_standing_at("sk-real", lib_dir, user_dir)
+        assert st is .ConflictFolder
+        let ret = lib_skill_retract(
+            db,
+            LibSkillRetractReq {
+                machine_id: "m1",
+                skill_id: "sk-real",
+                placement_key: "user:claude",
+                library_dir: lib_dir.clone(),
+                target_path: user_dir.clone(),
+                backup_dir: backups.clone(),
+                now_ms: 10,
+            },
+        )?
+        assert ret.standing is .ConflictFolder
+        assert std.sys.Fs.read_text(std.path.join(user_dir, "keep.txt"))? == "do-not-move"
+
+        // 3. Traversal `skill_id` (`../escape`, `a/b`) MUST fail closed before touching FS.
+        let bad_place = try {
+            let _ = lib_skill_place(
+                db,
+                LibSkillPlaceReq {
+                    machine_id: "m1",
+                    skill_id: "../escape",
+                    placement_key: "user:claude",
+                    scope: "user",
+                    runtime: .Some("claude"),
+                    library_dir: lib_dir.clone(),
+                    target_path: std.path.join(tmp.path(), "out/t"),
+                    backup_dir: .Some(backups.clone()),
+                    strategy: .CopyFallback,
+                    rewrite: false,
+                    now_ms: 20,
+                },
+            )?
+            false
+        } catch {
+            ServerError.InvalidArg { detail } => detail.starts_with("invalid_skill_id"),
+            err => fail err,
+        }
+        assert bad_place
+
+        // 4. Shared-dir prefix boundary: `/tmp/.../shared-evil/sk` MUST NOT match `/tmp/.../shared`!
+        let shared = std.path.join(tmp.path(), "shared")
+        let shared_evil = std.path.join(tmp.path(), "shared-evil")
+        let claude_root = std.path.join(tmp.path(), "claude-root")
+        std.sys.Fs.make_dir_all(shared)?
+        std.sys.Fs.make_dir_all(std.path.join(shared_evil, "evil-sk"))?
+        std.sys.Fs.make_dir_all(claude_root)?
+        std.sys.Fs.symlink(std.path.join(shared_evil, "evil-sk"), std.path.join(claude_root, "evil-sk"))?
+
+        let groups = lib_skill_scan_native(
+            [LibSkillRuntimeRoot { runtime: "claude", dir: claude_root, reads_shared: false }],
+            .Some(shared),
+        )
+        assert groups.len() == 1
+        assert !groups[0].in_shared
+    }
+}

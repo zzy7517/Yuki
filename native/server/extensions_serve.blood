@@ -156,8 +156,28 @@ priv fn ext_serve_teardown_dead_child(mut host: ExtServeHost, reason: str) needs
     host.last_crash = .Some(reason.clone())
 }
 
+priv fn ext_serve_line_matches_id(line: str, expected_id: u64) -> bool {
+    let bytes = std.bytes.Bytes.with_capacity(line.len())
+    bytes.push_str(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let valid_obj: bool = try {
+        let _ = cur.raw()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid_obj {
+        return false
+    }
+    match acp_json_opt_u64(cur, "id") {
+        .Some(got_id) => got_id == expected_id,
+        .None => false,
+    }
+}
+
 priv fn ext_serve_rpc_roundtrip(
     mut host: ExtServeHost,
+    expected_id: u64,
     req_json: str,
     timeout_ms: u64,
 ) -> str needs { std.sys.Clock } fails { ServerError } {
@@ -176,7 +196,11 @@ priv fn ext_serve_rpc_roundtrip(
         match decode_line_frame(host.stdout_buf, EXT_SERVE_MAX_LINE_BYTES)? {
             .Ready { line, consumed } => {
                 host.stdout_buf.consume(consumed)
-                return line
+                // Skip stray non-JSON stdout (e.g. console.log) or mismatched JSON-RPC ids.
+                if ext_serve_line_matches_id(line, expected_id) {
+                    return line
+                }
+                continue
             },
             .Incomplete => {
                 ext_serve_drain_stderr(mut host)
@@ -210,12 +234,12 @@ priv fn ext_serve_sync_spec(
     let rid = host.next_req_id
     host.next_req_id += 1
     let reg_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.register\",\"params\":{\"pluginId\":${std.json.encode<str>(spec.plugin_id)},\"name\":${std.json.encode<str>(spec.name)},\"version\":${std.json.encode<str>(spec.version)},\"behavior\":${std.json.encode<str>(spec.behavior)},\"errorMessage\":${std.json.encode<str>(spec.error_message)},\"delayMs\":${spec.delay_ms}}}"
-    let _ = ext_serve_rpc_roundtrip(mut host, reg_json, 5000)?
+    let _ = ext_serve_rpc_roundtrip(mut host, rid, reg_json, 5000)?
     if active {
         let aid = host.next_req_id
         host.next_req_id += 1
         let act_json = "{\"jsonrpc\":\"2.0\",\"id\":$aid,\"method\":\"plugin.activate\",\"params\":{\"pluginId\":${std.json.encode<str>(spec.plugin_id)},\"generation\":$generation}}"
-        let _ = ext_serve_rpc_roundtrip(mut host, act_json, 5000)?
+        let _ = ext_serve_rpc_roundtrip(mut host, aid, act_json, 5000)?
     }
 }
 
@@ -312,7 +336,7 @@ pub fn ext_serve_subscribe(
         let sid = host.next_req_id
         host.next_req_id += 1
         let sub_json = "{\"jsonrpc\":\"2.0\",\"id\":$sid,\"method\":\"plugin.subscribe\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"subId\":${std.json.encode<str>(sub_id)},\"kind\":${std.json.encode<str>(kind)},\"target\":${std.json.encode<str>(target)}}}"
-        let _ = ext_serve_rpc_roundtrip(mut host, sub_json, 5000)?
+        let _ = ext_serve_rpc_roundtrip(mut host, sid, sub_json, 5000)?
     }
 }
 
@@ -373,7 +397,7 @@ pub fn ext_serve_invoke(
     let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.invoke\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"action\":${std.json.encode<str>(action)},\"payload\":${std.json.encode<str>(payload)}}}"
 
     let resp_res: Result<str, ServerError> = try {
-        .Ok(ext_serve_rpc_roundtrip(mut host, req_json, timeout_ms)?)
+        .Ok(ext_serve_rpc_roundtrip(mut host, rid, req_json, timeout_ms)?)
     } catch {
         err => .Err(err),
     }
@@ -436,7 +460,7 @@ pub fn ext_serve_uninstall(
         let rid = host.next_req_id
         host.next_req_id += 1
         let json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.uninstall\",\"params\":{\"pluginId\":${std.json.encode<str>(plugin_id)}}}"
-        let _ = match try ext_serve_rpc_roundtrip(mut host, json, 2000) {
+        let _ = match try ext_serve_rpc_roundtrip(mut host, rid, json, 2000) {
             .Ok(_) => true,
             .Err(_) => false,
         }

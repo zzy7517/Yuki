@@ -281,7 +281,6 @@ export class BloodPluginHost {
     if (!rec) {
       throw new Error("plugin_disabled: stale activation token");
     }
-    rec.subscriptions.set(sub.subId, { ...sub });
     if (this.#child !== null) {
       const resp = await this.#sendRpc(
         "plugin.subscribe",
@@ -295,10 +294,13 @@ export class BloodPluginHost {
         token.pluginId,
       );
       if ("error" in resp) {
-        rec.subscriptions.delete(sub.subId);
         throw new Error(resp.error.message);
       }
+      if (!this.verifyToken(token)) {
+        throw new Error("plugin_disabled: generation revoked during subscribe");
+      }
     }
+    rec.subscriptions.set(sub.subId, { ...sub });
   }
 
   /**
@@ -446,7 +448,7 @@ export class BloodPluginHost {
     return removed;
   }
 
-  /** Cleanly shut down the isolated worker process (if running) and fail any pending RPCs. */
+  /** Cleanly shut down the isolated worker process (if running), reap it, and fail any pending RPCs. */
   async stop(): Promise<void> {
     this.#stopped = true;
     const child = this.#child;
@@ -454,6 +456,16 @@ export class BloodPluginHost {
       this.#rejectAllPending(new Error("plugin host stopped"));
       return;
     }
+    const exited =
+      child.exitCode !== null || child.signalCode !== null
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 1000);
+            child.once("exit", () => {
+              clearTimeout(timer);
+              resolve();
+            });
+          });
     try {
       await this.#sendRpc("host.shutdown", {}, null, 1000);
     } catch {
@@ -461,6 +473,7 @@ export class BloodPluginHost {
     }
     if (this.#child === child) {
       this.#child = null;
+      this.#syncing = null;
       this.#rejectAllPending(new Error("plugin host stopped"));
       if (child.exitCode === null && child.signalCode === null) {
         try {
@@ -470,6 +483,7 @@ export class BloodPluginHost {
         }
       }
     }
+    await exited;
   }
 
   async #ensureWorkerAndSyncPlugin(rec: SupervisorPluginRecord): Promise<void> {
@@ -526,6 +540,24 @@ export class BloodPluginHost {
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
       stdoutRemainder += chunk;
+      let nl = stdoutRemainder.indexOf("\n");
+      while (nl !== -1) {
+        const line = stdoutRemainder.slice(0, nl).replace(/\r$/u, "");
+        stdoutRemainder = stdoutRemainder.slice(nl + 1);
+        if (Buffer.byteLength(line, "utf8") > PLUGIN_HOST_MAX_LINE_BYTES) {
+          this.#onWarn(
+            "plugin host stdout exceeded frame cap; terminating worker",
+          );
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        this.#handleWorkerLine(line);
+        nl = stdoutRemainder.indexOf("\n");
+      }
       if (
         Buffer.byteLength(stdoutRemainder, "utf8") > PLUGIN_HOST_MAX_LINE_BYTES
       ) {
@@ -537,14 +569,6 @@ export class BloodPluginHost {
         } catch {
           // ignore
         }
-        return;
-      }
-      let nl = stdoutRemainder.indexOf("\n");
-      while (nl !== -1) {
-        const line = stdoutRemainder.slice(0, nl).replace(/\r$/u, "");
-        stdoutRemainder = stdoutRemainder.slice(nl + 1);
-        this.#handleWorkerLine(line);
-        nl = stdoutRemainder.indexOf("\n");
       }
     });
 
