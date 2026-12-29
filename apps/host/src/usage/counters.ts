@@ -1,5 +1,6 @@
 import type { TokenTotals } from "@botiverse/oar";
 import type { Usage } from "@yuki/client-contracts";
+import { counterDiff, counterReset } from "@yuki/native";
 
 /**
  * Persisted cumulative usage baseline for a session across turns, idle releases, and restarts.
@@ -101,6 +102,12 @@ export function emptyUsage(): Usage {
   };
 }
 
+export interface CounterStep {
+  readonly reset: boolean;
+  readonly aligned: boolean;
+  readonly usage: Usage;
+}
+
 /**
  * Whether a cumulative token report has reset below the previous baseline (for example after
  * context compaction or switching to a fresh native session).
@@ -112,10 +119,24 @@ export function isCounterReset(
   before: TokenTotals | undefined,
   after: TokenTotals | undefined,
 ): boolean {
-  if (before === undefined || after === undefined) {
-    return false;
-  }
-  return after.input < before.input || after.output < before.output;
+  return counterReset(before, after);
+}
+
+/**
+ * Compute one cumulative counter step via Blood, handling unknown/corrupted baselines (first
+ * observation aligns without billing) and counter resets in a single boundary call.
+ */
+export function stepUsageCounter(
+  before: TokenTotals | undefined,
+  after: TokenTotals,
+  unknownBefore = false,
+): CounterStep {
+  const step = counterDiff(before, after, unknownBefore);
+  return {
+    reset: step.reset,
+    aligned: step.aligned,
+    usage: step.usage,
+  };
 }
 
 /**
@@ -138,25 +159,5 @@ export function usageBetween(
   before: TokenTotals | undefined,
   after: TokenTotals | undefined,
 ): Usage | undefined {
-  if (after === undefined) {
-    return undefined;
-  }
-  const base = isCounterReset(before, after) ? undefined : before;
-  const grew = (
-    key: "input" | "output" | "reasoning" | "cacheRead" | "cacheWrite",
-  ): number => Math.max(0, (after[key] ?? 0) - (base?.[key] ?? 0));
-  const cacheRead = grew("cacheRead");
-  const cacheWrite = grew("cacheWrite");
-  // oar counts cache reads and writes as part of input; the clients count them beside it.
-  const input = Math.max(0, grew("input") - cacheRead - cacheWrite);
-  const output = grew("output");
-  return {
-    ...emptyUsage(),
-    input,
-    output,
-    cacheRead,
-    cacheWrite,
-    ...(after.reasoning === undefined ? {} : { reasoning: grew("reasoning") }),
-    totalTokens: input + output + cacheRead + cacheWrite,
-  };
+  return counterDiff(before, after, false).usage;
 }

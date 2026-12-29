@@ -67,6 +67,67 @@ export function quoteUsage(
   rates: Counts | undefined,
   reported?: number,
 ): Priced;
+interface CounterSnapshot {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead?: number | undefined;
+  readonly cacheWrite?: number | undefined;
+  readonly reasoning?: number | undefined;
+}
+interface UsageDeltaValue {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  reasoning?: number;
+  totalTokens: number;
+  cost: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    total: number;
+  };
+}
+export type CounterDiffResult =
+  | {
+      readonly status: "unreported";
+      readonly reset: false;
+      readonly aligned: false;
+      readonly usage: undefined;
+    }
+  | {
+      readonly status: "delta";
+      readonly reset: false;
+      readonly aligned: false;
+      readonly usage: UsageDeltaValue;
+    }
+  | {
+      readonly status: "reset";
+      readonly reset: true;
+      readonly aligned: false;
+      readonly usage: UsageDeltaValue;
+    }
+  | {
+      readonly status: "aligned";
+      readonly reset: false;
+      readonly aligned: true;
+      readonly usage: UsageDeltaValue;
+    };
+export function counterReset(
+  before: CounterSnapshot | undefined,
+  after: CounterSnapshot | undefined,
+): boolean;
+export function counterDiff(
+  before: CounterSnapshot | undefined,
+  after: CounterSnapshot,
+  unknownBefore?: boolean,
+): Exclude<CounterDiffResult, { readonly status: "unreported" }>;
+export function counterDiff(
+  before: CounterSnapshot | undefined,
+  after: CounterSnapshot | undefined,
+  unknownBefore?: boolean,
+): CounterDiffResult;
 export function addUsage(
   totals: Float64Array,
   row: Counts & {

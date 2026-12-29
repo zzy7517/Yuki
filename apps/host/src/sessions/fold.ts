@@ -17,8 +17,8 @@ import type {
 import {
   type ChargedBaseline,
   emptyUsage,
-  isCounterReset,
   isTokenTotals,
+  stepUsageCounter,
   type UsageDelta,
   usageBetween,
 } from "../usage/counters";
@@ -467,35 +467,32 @@ export class Fold {
       const previous = child
         ? this.#chargedChildren.get(childKey)
         : this.#chargedRoot;
-      // Not known where this counter stood: what it says now is where it stood.
-      const unknownBefore = this.#unknownBefore && previous === undefined;
-      const reset = !unknownBefore && isCounterReset(previous, tokens);
-      if (reset && !child && !this.#chargedTotal) {
+      const step = stepUsageCounter(previous, tokens, this.#unknownBefore);
+      if (step.reset && !child && !this.#chargedTotal) {
         this.#billedSinceTotal = zeroBilled();
       }
-      const next = unknownBefore || reset ? tokens : { ...previous, ...tokens };
+      const next =
+        step.aligned || step.reset ? tokens : { ...previous, ...tokens };
       if (child) {
         this.#chargedChildren.set(childKey, next);
       } else {
         this.#chargedRoot = next;
       }
-      const usage = unknownBefore
-        ? emptyUsage()
-        : usageBetween(previous, tokens);
-      addBilled(this.#billedSinceTotal, usage);
-      record(usage, tokens);
+      addBilled(this.#billedSinceTotal, step.usage);
+      record(step.usage, tokens);
     }
     // A session total can include earlier requests on other paths. Only
     // the unaccounted portion is extra, and it cannot establish a price tier.
     if (report.total) {
       const total = report.total;
-      const unknownBefore =
-        this.#unknownBefore && this.#chargedTotal === undefined;
-      const usage = unknownBefore
-        ? emptyUsage()
-        : usageBetween(this.#chargedTotal, total);
+      const step = stepUsageCounter(
+        this.#chargedTotal,
+        total,
+        this.#unknownBefore,
+      );
+      const usage = step.usage;
       this.#chargedTotal =
-        unknownBefore || isCounterReset(this.#chargedTotal, total)
+        step.aligned || step.reset
           ? total
           : { ...this.#chargedTotal, ...total };
       for (const key of [

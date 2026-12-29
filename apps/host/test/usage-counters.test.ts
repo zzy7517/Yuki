@@ -5,6 +5,7 @@ import {
   isCounterReset,
   isTokenTotals,
   parseChargedBaseline,
+  stepUsageCounter,
   usageBetween,
 } from "../src/usage/counters";
 
@@ -146,6 +147,55 @@ describe("pure usage counter rules (no Host or SQLite)", () => {
       cacheRead: 4000,
       cacheWrite: 1000,
       totalTokens: 13_000,
+    });
+  });
+
+  it("steps cumulative counters through unknown-baseline alignment, growth, and reset via Blood", () => {
+    const aligned = stepUsageCounter(
+      undefined,
+      { input: 230_000, output: 15_000, cacheWrite: 10_000, reasoning: 500 },
+      true,
+    );
+    expect(aligned).toEqual({
+      reset: false,
+      aligned: true,
+      usage: emptyUsage(),
+    });
+    expect("reasoning" in aligned.usage).toBe(false);
+
+    const grown = stepUsageCounter(
+      { input: 230_000, output: 15_000, cacheWrite: 10_000, reasoning: 500 },
+      { input: 260_000, output: 20_000, cacheWrite: 10_000, reasoning: 900 },
+      true,
+    );
+    expect(grown).toMatchObject({
+      reset: false,
+      aligned: false,
+      usage: {
+        input: 30_000,
+        output: 5000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        reasoning: 400,
+        totalTokens: 35_000,
+      },
+    });
+
+    const reset = stepUsageCounter(
+      { input: 260_000, output: 20_000, cacheRead: 80_000 },
+      { input: 9000, output: 1000, cacheRead: 3000 },
+      false,
+    );
+    expect(reset).toMatchObject({
+      reset: true,
+      aligned: false,
+      usage: {
+        input: 6000,
+        output: 1000,
+        cacheRead: 3000,
+        cacheWrite: 0,
+        totalTokens: 10_000,
+      },
     });
   });
 
