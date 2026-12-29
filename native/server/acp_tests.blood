@@ -436,3 +436,405 @@ done
         assert receipt.exit_code == .Some(0)
     }
 }
+
+test "ACP image blocks enforce strict promptCapabilities.image=true gating and input validation" {
+    let img = AcpImageBlock { mime_type: "image/png", data: "iVBORw0KGgo=" }
+    let img_vec: Vec<AcpImageBlock> = [img]
+
+    // Unknown and Unsupported MUST fail closed.
+    let refused_unknown = try {
+        let _ = acp_encode_session_prompt_blocks(5, "s1", "describe", img_vec.view_of(), .Unknown)?
+        false
+    } catch {
+        ServerError.InvalidArg { .. } => true,
+        _ => ?,
+    }
+    assert refused_unknown
+
+    let refused_unsupported = try {
+        let _ = acp_encode_session_prompt_blocks(5, "s1", "describe", img_vec.view_of(), .Unsupported)?
+        false
+    } catch {
+        ServerError.InvalidArg { .. } => true,
+        _ => ?,
+    }
+    assert refused_unsupported
+
+    // Supported encodes text + image content blocks.
+    let wire = acp_encode_session_prompt_blocks(5, "s1", "describe", img_vec.view_of(), .Supported)?
+    assert wire.contains("\"type\":\"text\",\"text\":\"describe\"")
+    assert wire.contains("\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"")
+
+    // Empty text with image omits empty text block and emits image block cleanly.
+    let img_only = acp_encode_session_prompt_blocks(6, "s1", "", img_vec.view_of(), .Supported)?
+    assert !img_only.contains("\"type\":\"text\"")
+    assert img_only.contains("\"type\":\"image\",\"mimeType\":\"image/png\"")
+
+    // Malformed MIME or empty base64 data MUST fail closed even when Supported.
+    let bad_mime_vec: Vec<AcpImageBlock> = [AcpImageBlock { mime_type: "text/plain", data: "abc" }]
+    let bad_mime_refused = try {
+        let _ = acp_encode_session_prompt_blocks(7, "s1", "hi", bad_mime_vec.view_of(), .Supported)?
+        false
+    } catch {
+        ServerError.InvalidArg { .. } => true,
+        _ => ?,
+    }
+    assert bad_mime_refused
+
+    let empty_data_vec: Vec<AcpImageBlock> = [AcpImageBlock { mime_type: "image/jpeg", data: "" }]
+    let empty_data_refused = try {
+        let _ = acp_encode_session_prompt_blocks(8, "s1", "hi", empty_data_vec.view_of(), .Supported)?
+        false
+    } catch {
+        ServerError.InvalidArg { .. } => true,
+        _ => ?,
+    }
+    assert empty_data_refused
+}
+
+test "ACP availableCommands normalizes handshake and live updates and projects bounded redacted subagent updates" {
+    // Handshake availableCommands normalization: strips leading slashes, deduplicates, drops control chars.
+    let parsed_cmds = acp_parse_available_commands_json(
+        "{\"availableCommands\":[{\"name\":\"/compact\"},{\"name\":\"  //review \"},{\"name\":\"compact\"},{\"name\":\"bad\\nline\"},\"/help\"]}",
+    )
+    let .Some(cmd_list) = parsed_cmds else { assert false; return }
+    assert cmd_list.len() == 3
+    assert cmd_list[0] == "compact"
+    assert cmd_list[1] == "review"
+    assert cmd_list[2] == "help"
+
+    // Explicit empty array -> Some([]), unparseable non-empty array -> None.
+    let explicit_empty = acp_parse_available_commands_json("{\"availableCommands\":[]}")
+    assert explicit_empty is .Some(empty_v) && empty_v.is_empty()
+    let all_invalid = acp_parse_available_commands_json("{\"availableCommands\":[{\"name\":\"/\"},{\"name\":\"\"}]}")
+    assert all_invalid.is_none()
+
+    // Live available_commands_update + subagent/tool propagation with redaction & 4000-byte cap.
+    let caps = acp_parse_initialize_result("{\"protocolVersion\":1}")?
+    let m = AcpSessionMachine.new("host-sub", move caps)
+    let _ = m.bind_native_id("nat-sub", 10)?
+
+    let cmd_evs = m.handle_update_params(
+        "{\"sessionId\":\"nat-sub\",\"update\":{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"name\":\"/plan\"},{\"name\":\"test\"}]}}",
+        11,
+    )?
+    assert cmd_evs.len() == 1
+    assert cmd_evs[0].payload is .CommandsUpdated { commands } && commands.len() == 2 && commands[0] == "plan" && commands[1] == "test"
+
+    // Oversized + secret-bearing subagent tool_call + non-terminal progress + terminal completion.
+    let big_body = std.bytes.Bytes.with_capacity(5000)
+    big_body.push_str("Authorization: Bearer subagent_secret_999\n")
+    for _ in 0..4800 {
+        big_body.push_byte('A')
+    }
+    let big_str = big_body.into_str_lossy()
+    let big_json = std.json.encode<str>(big_str)
+
+    let sub_start = m.handle_update_params(
+        "{\"sessionId\":\"nat-sub\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"sub-1\",\"name\":\"agents.spawn\",\"kind\":\"subagent\",\"_meta\":{\"effect_kind\":\"subagent\",\"childSessionId\":\"child-42\",\"parentToolCallId\":\"root-0\"},\"rawInput\":{\"prompt\":$big_json}}}",
+        12,
+    )?
+    assert sub_start.len() == 1
+    match sub_start[0].payload {
+        .ToolCallStarted { call_id: "sub-1", name: "agents.spawn", raw_input } => {
+            assert raw_input.len() <= ACP_TOOL_PAYLOAD_CAP_BYTES
+            assert !raw_input.contains("subagent_secret_999")
+            assert raw_input.contains("[REDACTED]")
+        },
+        _ => assert false,
+    }
+
+    let sub_prog = m.handle_update_params(
+        "{\"sessionId\":\"nat-sub\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"sub-1\",\"status\":\"in_progress\",\"content\":{\"type\":\"text\",\"text\":\"step 1 api_key=sk-proj-secret12345678\"}}}",
+        13,
+    )?
+    assert sub_prog.len() == 1
+    match sub_prog[0].payload {
+        .ToolCallInput { call_id: "sub-1", delta } => {
+            assert delta.contains("step 1")
+            assert !delta.contains("sk-proj-secret12345678")
+            assert delta.contains("[REDACTED]")
+        },
+        _ => assert false,
+    }
+
+    let sub_done = m.handle_update_params(
+        "{\"sessionId\":\"nat-sub\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"sub-1\",\"status\":\"completed\",\"rawOutput\":$big_json}}",
+        14,
+    )?
+    assert sub_done.len() == 1
+    match sub_done[0].payload {
+        .ToolCallFinished { call_id: "sub-1", result, is_error: false } => {
+            assert result.len() <= ACP_TOOL_PAYLOAD_CAP_BYTES
+            assert !result.contains("subagent_secret_999")
+            assert result.contains("[REDACTED]")
+            assert result.ends_with("...[truncated]")
+        },
+        _ => assert false,
+    }
+
+    // Explicit task_started / task_progress / task_completed subagent updates.
+    let t_start = m.handle_update_params(
+        "{\"sessionId\":\"nat-sub\",\"update\":{\"sessionUpdate\":\"task_started\",\"taskId\":\"bg-9\",\"role\":\"reviewer\",\"childSessionId\":\"child-9\",\"summary\":\"Checking Bearer tok_hidden_123\"}}",
+        15,
+    )?
+    assert t_start.len() == 1
+    match t_start[0].payload {
+        .ToolCallStarted { call_id: "bg-9", name: "subagent:reviewer", raw_input } => {
+            assert raw_input.contains("child-9")
+            assert !raw_input.contains("tok_hidden_123")
+            assert raw_input.contains("[REDACTED]")
+        },
+        _ => assert false,
+    }
+
+    let t_done = m.handle_update_params(
+        "{\"sessionId\":\"nat-sub\",\"update\":{\"sessionUpdate\":\"task_completed\",\"taskId\":\"bg-9\",\"summary\":\"done\"}}",
+        16,
+    )?
+    assert t_done.len() == 1
+    assert t_done[0].payload is .ToolCallFinished { call_id: "bg-9", result: "done", is_error: false }
+}
+
+test "AcpClient subprocess verifies image allow/refuse gating, handshake availableCommands, and session/load resume" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-acp-parity")?
+        defer tmp.close_quiet()
+
+        // 1. Agent with loadSession=false and promptCapabilities.image=false:
+        //    - session/load MUST be refused before sending load, reaping child + releasing registry.
+        //    - session/new succeeds with handshake availableCommands; image prompt is refused fail-closed
+        //      without breaking a subsequent text prompt.
+        let no_img_script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{"image":false}},"availableCommands":[{"name":"/init-cmd"}]}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"noimg-1","availableCommands":[{"name":"/compact"},{"name":"review"}]}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"noimg-1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"/live-cmd"}]}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"noimg-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"text-ok"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+      ;;
+  esac
+done
+"#
+        let reg = DriverRegistry.new()
+        let bad_resume = acp_test_base_req("host-no-load", tmp.path())
+        bad_resume.resume_native_id = .Some("old-sess-99")
+        let load_rejected = try {
+            let (c, _) = AcpClient.spawn(mut reg, bad_resume, "/bin/sh", ["-c", no_img_script.clone()], 4000)?
+            let (_, _) = AcpClient.cancel_and_reap(move c, mut reg, "disposed", 100)
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            _ => ?,
+        }
+        assert load_rejected
+        assert reg.reserved_host_ids().is_empty()
+
+        let req_noimg = acp_test_base_req("host-noimg", tmp.path())
+        let (cli1, init_evs1) = AcpClient.spawn(mut reg, req_noimg, "/bin/sh", ["-c", no_img_script], 4000)?
+        assert cli1.machine.capabilities.images == .Unsupported
+        let saw_init_cmd = false
+        let saw_open_cmds = false
+        for i in 0..init_evs1.len() {
+            if init_evs1[i].payload is .CommandsUpdated { commands } {
+                if commands.len() == 1 && commands[0] == "init-cmd" {
+                    saw_init_cmd = true
+                }
+                if commands.len() == 2 && commands[0] == "compact" && commands[1] == "review" {
+                    saw_open_cmds = true
+                }
+            }
+        }
+        assert saw_init_cmd
+        assert saw_open_cmds
+
+        // Refuses image prompt fail-closed WITHOUT mutating active turn state.
+        let img_refused = match try cli1.start_prompt_with_images(
+            "turn-img-refused",
+            "see this",
+            [AcpImageBlock { mime_type: "image/png", data: "AAAA" }],
+        ) {
+            .Ok(_) => false,
+            .Err(ServerError.InvalidArg { .. }) => true,
+            .Err(_) => false,
+        }
+        assert img_refused
+
+        // Subsequent text-only prompt succeeds cleanly and receives live available_commands_update.
+        let p1_res = try cli1.start_prompt("turn-text-ok", "hello")
+        if p1_res is .Err(err) {
+            let (_, _) = AcpClient.cancel_and_reap(move cli1, mut reg, "aborted", 100)
+            fail err
+        }
+        let saw_live_cmd = false
+        let saw_text_ok = false
+        let saw_end = false
+        let dl1 = std.sys.Clock.now() + 4_000_000_000u64
+        while (!saw_live_cmd || !saw_text_ok || !saw_end) && std.sys.Clock.now() < dl1 {
+            let evs = cli1.poll_events(40)
+            for i in 0..evs.len() {
+                match evs[i].payload {
+                    .CommandsUpdated { commands } => {
+                        if commands.len() == 1 && commands[0] == "live-cmd" {
+                            saw_live_cmd = true
+                        }
+                    },
+                    .TextDelta { text: "text-ok" } => saw_text_ok = true,
+                    .TurnEnded { status: "completed", .. } => saw_end = true,
+                    _ => (),
+                }
+            }
+        }
+        assert saw_live_cmd
+        assert saw_text_ok
+        assert saw_end
+        let (_, _) = AcpClient.cancel_and_reap(move cli1, mut reg, "disposed", 100)
+
+        // 2. Agent with loadSession=true and promptCapabilities.image=true:
+        //    - session/load resumes exact sessionId, replays history + availableCommands,
+        //      and accepts multimodal image prompt blocks.
+        let resume_img_script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true}}}}\n'
+      ;;
+    *'"method":"session/load"'*)
+      case "$line" in
+        *'"sessionId":"resumed-77"'*)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"resumed-77","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replayed-history"}}}}\n'
+          printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"resumed-77","availableCommands":[{"name":"/resume-cmd"}]}}\n'
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"wrong-id"}}\n'
+          ;;
+      esac
+      ;;
+    *'"method":"session/prompt"'*)
+      case "$line" in
+        *'"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="'*)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"resumed-77","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"image-accepted"}}}}\n'
+          printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"missing image block"}}\n'
+          ;;
+      esac
+      ;;
+  esac
+done
+"#
+        // Mismatched sessionId from session/load MUST fail closed and clean up.
+        let mismatch_req = acp_test_base_req("host-mismatch", tmp.path())
+        mismatch_req.resume_native_id = .Some("expected-99")
+        let mismatch_rejected = try {
+            let (c, _) = AcpClient.spawn(mut reg, mismatch_req, "/bin/sh", ["-c", resume_img_script.clone()], 4000)?
+            let (_, _) = AcpClient.cancel_and_reap(move c, mut reg, "disposed", 100)
+            false
+        } catch {
+            ServerError.Framing { .. } => true,
+            _ => ?,
+        }
+        assert mismatch_rejected
+        assert reg.reserved_host_ids().is_empty()
+
+        // Valid session/load resumes, flushes replayed history + handshake commands, and accepts image prompt!
+        let resume_req = acp_test_base_req("host-resume-img", tmp.path())
+        resume_req.resume_native_id = .Some("resumed-77")
+        let (cli2, init_evs2) = AcpClient.spawn(mut reg, resume_req, "/bin/sh", ["-c", resume_img_script], 4000)?
+        assert cli2.machine.native_id == "resumed-77"
+        assert cli2.machine.capabilities.resume
+        assert cli2.machine.capabilities.images == .Supported
+        let saw_replayed = false
+        let saw_resume_cmd = false
+        for i in 0..init_evs2.len() {
+            match init_evs2[i].payload {
+                .TextDelta { text: "replayed-history" } => saw_replayed = true,
+                .CommandsUpdated { commands } => {
+                    if commands.len() == 1 && commands[0] == "resume-cmd" {
+                        saw_resume_cmd = true
+                    }
+                },
+                _ => (),
+            }
+        }
+        assert saw_replayed
+        assert saw_resume_cmd
+
+        let p2_res = try cli2.start_prompt_with_images(
+            "turn-img-ok",
+            "caption",
+            [AcpImageBlock { mime_type: "image/png", data: "iVBORw0KGgo=" }],
+        )
+        if p2_res is .Err(err) {
+            let (_, _) = AcpClient.cancel_and_reap(move cli2, mut reg, "aborted", 100)
+            fail err
+        }
+        let saw_img_ack = false
+        let saw_img_end = false
+        let dl2 = std.sys.Clock.now() + 4_000_000_000u64
+        while (!saw_img_ack || !saw_img_end) && std.sys.Clock.now() < dl2 {
+            let evs = cli2.poll_events(40)
+            for i in 0..evs.len() {
+                match evs[i].payload {
+                    .TextDelta { text: "image-accepted" } => saw_img_ack = true,
+                    .TurnEnded { status: "completed", .. } => saw_img_end = true,
+                    _ => (),
+                }
+            }
+        }
+        assert saw_img_ack
+        assert saw_img_end
+        let (_, _) = AcpClient.cancel_and_reap(move cli2, mut reg, "disposed", 100)
+        assert reg.reserved_host_ids().is_empty()
+    }
+}
+
+test "AcpClient handshake timeout reaps entire process group and releases DriverRegistry (095)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-acp-timeout")?
+        defer tmp.close_quiet()
+        let pid_file = "${tmp.path()}/grandchild.pid"
+
+        // Stalled ACP agent: spawns a background sleep 60 grandchild, records its PID, and NEVER replies to initialize.
+        let stall_script = "sleep 60 &\nprintf '%s\\n' \"$!\" > \"$1\"\nwait\n"
+        let reg = DriverRegistry.new()
+        let req = acp_test_base_req("host-stall-095", tmp.path())
+        let timed_out = try {
+            let (c, _) = AcpClient.spawn(mut reg, req, "/bin/sh", ["-c", stall_script, "sh", pid_file.clone()], 250)?
+            let (_, _) = AcpClient.cancel_and_reap(move c, mut reg, "disposed", 100)
+            false
+        } catch {
+            ServerError.Timeout { .. } => true,
+            _ => ?,
+        }
+        assert timed_out
+        // Reservation MUST be released so the same hostId can be retried immediately.
+        assert reg.reserved_host_ids().is_empty()
+        assert reg.reserve("host-stall-095", .Acp) is .Reserved
+        assert reg.release("host-stall-095")
+
+        // If the grandchild started before the timeout, it MUST have been reaped with the process group.
+        let pid_bytes_opt: Option<std.bytes.Bytes> = try {
+            let v = std.sys.Fs.read(pid_file)?
+            .Some(std.bytes.Bytes.from_vec(move v))
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if pid_bytes_opt is .Some(pb) {
+            let pid_txt = pb.into_str_lossy().trim()
+            if !pid_txt.is_empty() {
+                let parsed: Option<u64> = try std.num.parse_u64(pid_txt)
+                if parsed is .Some(gpid) && gpid > 0 {
+                    assert wait_pid_gone(gpid.to_u32(), 1500)
+                }
+            }
+        }
+    }
+}

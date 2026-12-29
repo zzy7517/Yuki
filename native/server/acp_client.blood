@@ -215,9 +215,9 @@ pub fn AcpClient.spawn(
     // 1. Handshake: `initialize`
     let init_id: u64 = 1
     let init_id_str = "1"
-    let init_res: Result<DriverCapabilities, ServerError> = try {
+    let init_res: Result<(DriverCapabilities, Option<Vec<str>>), ServerError> = try {
         acp_write_line(mut child, acp_encode_initialize(init_id, ACP_CLIENT_PROTOCOL_VERSION))?
-        let got_caps = loop {
+        let got_init = loop {
             let line = acp_read_line_timeout(mut child, mut stdout_buf, mut stderr_buf, timeout_ms)?
             match acp_parse_frame(line)? {
                 .Response { id_raw, result_raw, error_code, error_message, .. } => {
@@ -233,7 +233,9 @@ pub fn AcpClient.spawn(
                             .Some(r) => r,
                             .None => fail ServerError.Framing { detail: "ACP initialize missing result" },
                         }
-                        break acp_parse_initialize_result(raw)?
+                        let parsed_caps = acp_parse_initialize_result(raw)?
+                        let parsed_cmds = acp_parse_available_commands_json(raw)
+                        break (move parsed_caps, move parsed_cmds)
                     }
                     continue
                 },
@@ -249,13 +251,13 @@ pub fn AcpClient.spawn(
                 },
             }
         }
-        .Ok(move got_caps)
+        .Ok(move got_init)
     } catch {
         err => .Err(err),
     }
 
-    let caps = match move init_res {
-        .Ok(c) => c,
+    let (caps, init_commands) = match move init_res {
+        .Ok(c) => move c,
         .Err(err) => {
             child.abort()
             let _ = wait_pid_gone(child_pid, 1000)
@@ -289,7 +291,7 @@ pub fn AcpClient.spawn(
             let open_line = machine.plan_open_request(rpc_id, cur_req)?
             acp_write_line(mut child, open_line)?
 
-            let attempt_outcome: Result<str, Option<str>> = loop {
+            let attempt_outcome: Result<(str, Option<Vec<str>>), Option<str>> = loop {
                 let line = acp_read_line_timeout(mut child, mut stdout_buf, mut stderr_buf, timeout_ms)?
                 match acp_parse_frame(line)? {
                     .Response { id_raw, result_raw, error_code, error_message, error_data_raw } => {
@@ -308,16 +310,24 @@ pub fn AcpClient.spawn(
                                 .Some(r) => r,
                                 .None => fail ServerError.Framing { detail: "ACP session open missing result" },
                             }
+                            let open_cmds = acp_parse_available_commands_json(raw)
                             let sid = match cur_req.resume_native_id {
                                 .Some(resume_id) => {
                                     match try acp_extract_session_id(raw) {
-                                        .Ok(s) => s,
+                                        .Ok(s) => {
+                                            if s != resume_id {
+                                                fail ServerError.Framing {
+                                                    detail: "ACP session/load returned mismatched sessionId '$s' (expected '$resume_id')",
+                                                }
+                                            }
+                                            s
+                                        },
                                         .Err(_) => resume_id.clone(),
                                     }
                                 },
                                 .None => acp_extract_session_id(raw)?,
                             }
-                            break .Ok(sid)
+                            break .Ok((sid, move open_cmds))
                         }
                         continue
                     },
@@ -334,10 +344,21 @@ pub fn AcpClient.spawn(
                 }
             }
 
-            match attempt_outcome {
-                .Ok(native_id) => {
-                    let flushed = machine.bind_native_id(native_id.clone(), acp_now_ms())?
-                    break .Ok((native_id, flushed))
+            match move attempt_outcome {
+                .Ok((native_id, open_commands)) => {
+                    let open_now = acp_now_ms()
+                    let flushed = machine.bind_native_id(native_id.clone(), open_now)?
+                    let all_init: Vec<DriverEvent> = Vec.new()
+                    if move init_commands is .Some(icmds) {
+                        all_init.push(machine.emit(.CommandsUpdated { commands: icmds }, open_now))
+                    }
+                    for ev in move flushed {
+                        all_init.push(move ev)
+                    }
+                    if move open_commands is .Some(ocmds) {
+                        all_init.push(machine.emit(.CommandsUpdated { commands: ocmds }, open_now))
+                    }
+                    break .Ok((native_id, all_init))
                 },
                 .Err(.Some(refused_opt)) => {
                     match cur_req.plan_refusal_retry(refused_opt) {
@@ -387,11 +408,14 @@ pub fn AcpClient.spawn(
     (move client, initial_events)
 }
 
-/// Dispatches an ACP `session/prompt` turn and returns initial `TurnStarted` event(s).
-pub fn AcpClient.start_prompt(
+/// Dispatches an ACP `session/prompt` turn with optional multimodal image blocks.
+/// Strictly gates images on advertised `promptCapabilities.image == true` (fail-closed BEFORE
+/// mutating active turn state).
+pub fn AcpClient.start_prompt_with_images(
     mut client: AcpClient,
     turn_id: str,
     text: str,
+    images: Vec<AcpImageBlock>,
 ) -> Vec<DriverEvent> needs { std.sys.Clock } fails { ServerError } {
     if client.exited {
         fail ServerError.Process { detail: "ACP agent has already exited" }
@@ -400,13 +424,28 @@ pub fn AcpClient.start_prompt(
         fail ServerError.InvalidArg { detail: "a turn is already active on session '${client.host_id}'" }
     }
     let rpc_id = client.next_rpc_id
+    let line = acp_encode_session_prompt_blocks(
+        rpc_id,
+        client.machine.native_id,
+        text,
+        images.view_of(),
+        client.machine.capabilities.images,
+    )?
+    acp_write_line(mut client.child, line)?
     client.next_rpc_id += 1
     let events = client.machine.begin_turn(turn_id, acp_now_ms())
-    let line = acp_encode_session_prompt(rpc_id, client.machine.native_id, text)
-    acp_write_line(mut client.child, line)?
     client.active_prompt_rpc_id = .Some("$rpc_id")
     client.active_turn_id = .Some(turn_id.clone())
     events
+}
+
+/// Dispatches a text-only ACP `session/prompt` turn and returns initial `TurnStarted` event(s).
+pub fn AcpClient.start_prompt(
+    mut client: AcpClient,
+    turn_id: str,
+    text: str,
+) -> Vec<DriverEvent> needs { std.sys.Clock } fails { ServerError } {
+    client.start_prompt_with_images(turn_id, text, Vec.new())?
 }
 
 /// Answers a pending permission request scoped strictly to `(sessionId, turnId, requestId)`.
@@ -815,6 +854,46 @@ priv fn acp_parse_open_params(params_raw: str) -> (DriverOpenRequest, str, Vec<s
     (req, command, cmd_args, timeout_ms)
 }
 
+priv fn acp_parse_prompt_images(params_raw: str) -> Vec<AcpImageBlock> fails { ServerError } {
+    let out: Vec<AcpImageBlock> = Vec.new()
+    let bytes = std.bytes.Bytes.with_capacity(params_raw.len())
+    bytes.push_str(params_raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "invalid driver.prompt params: ${err.format()}" },
+    }
+    let .Some(doc) = doc_opt else { return out }
+    let .Some(imgs_c) = acp_json_opt_field(doc, "images") else { return out }
+    let kind = try {
+        imgs_c.kind()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "invalid images field: ${err.format()}" },
+    }
+    if kind == .Null {
+        return out
+    }
+    if kind != .Array {
+        fail ServerError.InvalidArg { detail: "driver.prompt images must be an array" }
+    }
+    let arr = imgs_c
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        let .Some(mime_type) = acp_json_opt_str(item, "mimeType") else {
+            fail ServerError.InvalidArg { detail: "each image block requires string mimeType" }
+        }
+        let .Some(data) = acp_json_opt_str(item, "data") else {
+            fail ServerError.InvalidArg { detail: "each image block requires string data" }
+        }
+        let blk = AcpImageBlock { mime_type, data }
+        acp_validate_image_block(blk)?
+        out.push(blk)
+        continue
+    }
+    out
+}
+
 priv fn acp_parse_control(method: str, params_raw: str) -> DriverControl fails { ServerError } {
     let bytes = std.bytes.Bytes.with_capacity(params_raw.len())
     bytes.push_str(params_raw)
@@ -1043,13 +1122,20 @@ pub fn acp_run_cli(
                 }
                 match ctrl {
                     .Prompt { session_id, turn_id, text } => {
+                        let prompt_images = match try acp_parse_prompt_images(params_raw) {
+                            .Ok(imgs) => imgs,
+                            .Err(err) => {
+                                acp_cli_reply_err(id_raw, -32602, err.format())
+                                continue
+                            },
+                        }
                         match move active_client {
                             .Some(cli) => {
                                 if cli.host_id != session_id && cli.machine.native_id != session_id {
                                     active_client = .Some(move cli)
                                     acp_cli_reply_err(id_raw, -32002, "unknown session '$session_id'")
                                 } else {
-                                    let res = try cli.start_prompt(turn_id, text)
+                                    let res = try cli.start_prompt_with_images(turn_id, text, prompt_images)
                                     active_client = .Some(move cli)
                                     match res {
                                         .Ok(evs) => {

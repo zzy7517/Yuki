@@ -27,7 +27,12 @@ import {
   rmSync,
   statSync,
 } from "node:fs";
-import { createConnection, type Socket } from "node:net";
+import {
+  createConnection,
+  createServer,
+  type Server,
+  type Socket,
+} from "node:net";
 import { join, resolve as resolvePath } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
@@ -90,6 +95,7 @@ describe.skipIf(process.platform === "win32")(
     const daemons: LocalDaemon[] = [];
     const programs: RemoteProgram[] = [];
     const sockets: Socket[] = [];
+    const servers: Server[] = [];
     const dbs: { close(): void }[] = [];
     const pidsToKill = new Set<number>();
 
@@ -100,6 +106,16 @@ describe.skipIf(process.platform === "win32")(
       for (const s of sockets.splice(0)) {
         s.destroy();
       }
+      await Promise.all(
+        servers.splice(0).map(
+          async (srv) =>
+            new Promise<void>((resolve) => {
+              srv.close(() => {
+                resolve();
+              });
+            }),
+        ),
+      );
       for (const d of daemons.splice(0)) {
         await d.stopBroker(true).catch(() => undefined);
         d.detach();
@@ -918,6 +934,416 @@ describe.skipIf(process.platform === "win32")(
       expect(st.sessions.find((s) => s.sessionId === sBp.sessionId)?.live).toBe(
         true,
       );
+    });
+
+    test("6. cleans up sockets, handles, process groups, journals, and hostId locks on handshake timeout (095)", async () => {
+      const dir = makeTempDir("yuki-n1-hstimeout-");
+
+      // Part A: Host <-> Broker socket handshake timeout destroys client & peer sockets with zero leaked handles.
+      const stallSockPath = join(dir, "stalled-broker.sock");
+      let peerClosed = false;
+      const peerSockets: Socket[] = [];
+      const stalledServer = createServer((peer) => {
+        peerSockets.push(peer);
+        sockets.push(peer);
+        peer.resume();
+        peer.once("close", () => {
+          peerClosed = true;
+        });
+        // Intentionally never reply to `client.hello` / `hello`.
+      });
+      servers.push(stalledServer);
+      await new Promise<void>((resolve, reject) => {
+        stalledServer.once("error", reject);
+        stalledServer.listen(stallSockPath, () => {
+          resolve();
+        });
+      });
+
+      const clientSock = await dialRaw(stallSockPath);
+      sockets.push(clientSock);
+      await expect(
+        RemoteProgram.openSocket(clientSock, {
+          helloMs: 120,
+          requestMs: 500,
+        }),
+      ).rejects.toThrow(/timed out|hello/iu);
+      expect(clientSock.destroyed).toBe(true);
+      await vi.waitFor(
+        () => {
+          expect(peerClosed).toBe(true);
+        },
+        { timeout: 2000 },
+      );
+      expect(peerSockets).toHaveLength(1);
+
+      // Part B: Blood Broker <-> ACP subprocess handshake timeout reaps process group,
+      // leaves zero sessions/journals, and releases hostId reservation for immediate retry (Postmortem 095).
+      const grandchildPidFile = join(dir, "stalled-acp-grandchild.pid");
+      const stallScript = join(dir, "stalled-acp.sh");
+      writeFileSync(
+        stallScript,
+        `#!/bin/sh
+sleep 60 &
+printf '%s\\n' "$!" > ${JSON.stringify(grandchildPidFile)}
+wait
+`,
+        { mode: 0o755 },
+      );
+
+      const daemon = makeBloodDaemon(dir, "fp-hstimeout-095", {
+        acpCommand: "/bin/sh",
+        acpArgs: [stallScript],
+      });
+      const program = await daemon.ensureConnected();
+      pidsToKill.add(program.hello.pid);
+
+      const stalledLaunch = daemon.bloodLaunchFor(
+        { id: "host-timeout-095", runtime: "acp", model: null },
+        { machineId: null, model: null },
+      );
+      if (stalledLaunch === null) {
+        throw new Error("expected ACP bloodLaunchFor payload");
+      }
+
+      await expect(
+        program.request("session.start", {
+          hostId: "host-timeout-095",
+          runtimeId: "acp",
+          installation: null,
+          options: { cwd: dir },
+          blood: { ...stalledLaunch, timeoutMs: 250 },
+        }),
+      ).rejects.toMatchObject({
+        remoteCode: ErrorCode.runtime_error,
+      });
+
+      const statusAfterTimeout = await program.request("daemon.status", {});
+      expect(statusAfterTimeout.sessions).toHaveLength(0);
+      const journalDir = join(daemon.root, "journal");
+      expect(readdirSync(journalDir)).toHaveLength(0);
+
+      if (existsSync(grandchildPidFile)) {
+        const gpid = Number(readFileSync(grandchildPidFile, "utf8").trim());
+        if (Number.isInteger(gpid) && gpid > 0) {
+          pidsToKill.add(gpid);
+          await vi.waitFor(
+            () => {
+              expect(pidAlive(gpid)).toBe(false);
+            },
+            { timeout: 2500 },
+          );
+          pidsToKill.delete(gpid);
+        }
+      }
+
+      // Retrying the exact same hostId against a healthy ACP CLI succeeds (DriverRegistry released cleanly).
+      const healthyStart = await program.request("session.start", {
+        hostId: "host-timeout-095",
+        runtimeId: "acp",
+        installation: null,
+        options: { cwd: dir },
+        blood: {
+          driverProtocol: "acp",
+          acpCommand: process.execPath,
+          acpArgs: [join(import.meta.dirname, "fixtures/mock-acp-agent.mjs")],
+          timeoutMs: 4000,
+        },
+      });
+      expect(healthyStart.sessionId).toBe("mock-acp-sess-1");
+      await program.control({
+        sessionId: healthyStart.sessionId,
+        op: "dispose",
+      });
+    });
+
+    test("7. keeps client wire version, Broker PROTOCOL+capabilities, and ACP protocol version independent across generation upgrade & drain", async () => {
+      const dir = makeTempDir("yuki-n1-versions-");
+
+      // Axis 1 (Client <-> Host wire protocol, ADR-0012): explicit integer version independent of Broker & ACP.
+      const { PROTOCOL_VERSION: clientWireProtocolVersion } = await import(
+        "@yuki/client-wire-proto"
+      );
+      expect(clientWireProtocolVersion).toBeGreaterThanOrEqual(1);
+
+      // Axis 2 (Broker transport PROTOCOL): mismatched Broker protocol version MUST be rejected cleanly.
+      const mismatchSockPath = join(dir, "bad-proto.sock");
+      const mismatchServer = createServer((peer) => {
+        sockets.push(peer);
+        const decoder = new FrameDecoder();
+        peer.on("data", (chunk: Buffer) => {
+          for (const frame of [...decoder.feed(chunk), ...decoder.flush()]) {
+            if (frame.type !== FrameType.Regular) {
+              continue;
+            }
+            const msg = parseJson(frame.payload);
+            if ("method" in msg && msg.method === "hello" && "id" in msg) {
+              peer.write(
+                encodeJson(
+                  {
+                    jsonrpc: "2.0",
+                    id: msg.id,
+                    result: {
+                      name: "yuki-broker-blood",
+                      version: "0.0.0",
+                      protocol: PROTOCOL + 1,
+                      sha256: "fp-incompatible",
+                      pid: process.pid,
+                      capabilities: ["hello"],
+                    },
+                  },
+                  1,
+                  1,
+                ),
+              );
+            }
+          }
+        });
+      });
+      servers.push(mismatchServer);
+      await new Promise<void>((resolve, reject) => {
+        mismatchServer.once("error", reject);
+        mismatchServer.listen(mismatchSockPath, () => {
+          resolve();
+        });
+      });
+
+      const badSock = await dialRaw(mismatchSockPath);
+      sockets.push(badSock);
+      await expect(
+        RemoteProgram.openSocket(badSock, { helloMs: 1000, requestMs: 1000 }),
+      ).rejects.toThrow(/protocol mismatch/iu);
+      expect(badSock.destroyed).toBe(true);
+
+      // Axis 3 (ACP protocol version): Gen-1 speaks numeric ACP protocolVersion=1 while upgraded Gen-2
+      // speaks date-string ACP protocolVersion="2025-03-26", both over Broker PROTOCOL=1 + hello.capabilities.
+      const makeVersionedAcpScript = (
+        fileName: string,
+        protocolVersionLiteral: string,
+        sessionId: string,
+        tag: string,
+      ): string => {
+        const scriptPath = join(dir, fileName);
+        writeFileSync(
+          scriptPath,
+          `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: ${protocolVersionLiteral},
+        agentCapabilities: { loadSession: false, promptCapabilities: { image: false } },
+        agentInfo: { name: "acp-${tag}", version: "1.0.0" },
+      },
+    }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: ${JSON.stringify(sessionId)} },
+    }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: ${JSON.stringify(sessionId)},
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ${JSON.stringify(tag)} } },
+      },
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { stopReason: "end_turn" },
+    }) + "\\n");
+  }
+});
+`,
+          { mode: 0o755 },
+        );
+        return scriptPath;
+      };
+
+      const acpV1Script = makeVersionedAcpScript(
+        "acp-v1.mjs",
+        "1",
+        "ver-acp-v1",
+        "acp-v1-ok",
+      );
+      const acpV2Script = makeVersionedAcpScript(
+        "acp-v2.mjs",
+        '"2025-03-26"',
+        "ver-acp-v2",
+        "acp-v2-ok",
+      );
+
+      // Start Gen-1 broker with ACP protocolVersion=1.
+      const host1 = makeBloodDaemon(dir, "fp-ver-v1", {
+        acpCommand: process.execPath,
+        acpArgs: [acpV1Script],
+      });
+      const p1 = await host1.ensureConnected();
+      const v1Pid = p1.hello.pid;
+      const v1Root = host1.root;
+      pidsToKill.add(v1Pid);
+      expect(p1.hello.protocol).toBe(PROTOCOL);
+      expect(p1.hello.sha256).toBe("fp-ver-v1");
+      expect(p1.hello.capabilities).toEqual(
+        expect.arrayContaining([
+          "hello",
+          "session.start",
+          "session.attach",
+          "session.control",
+          "session.engineV1",
+          "session.commitBatchV1",
+          "session.commitAck",
+        ]),
+      );
+
+      const launch1 = host1.bloodLaunchFor(
+        { id: "host-ver-v1", runtime: "acp", model: null },
+        { machineId: null, model: null },
+      );
+      if (launch1 === null) {
+        throw new Error("expected Gen-1 ACP bloodLaunchFor");
+      }
+      const s1 = await p1.request("session.start", {
+        hostId: "host-ver-v1",
+        runtimeId: "acp",
+        installation: null,
+        options: { cwd: dir },
+        blood: launch1,
+      });
+      expect(s1.sessionId).toBe("ver-acp-v1");
+      expect(readProp(s1.capabilities, "acpProtocolVersion")).toBe("1");
+
+      // Host 1 detaches; Gen-1 stays alive holding s1.
+      host1.detach();
+      expect(pidAlive(v1Pid)).toBe(true);
+
+      // Host 2 upgrades to Gen-2 (fp-ver-v2) with ACP protocolVersion="2025-03-26".
+      const host2 = makeBloodDaemon(dir, "fp-ver-v2", {
+        acpCommand: process.execPath,
+        acpArgs: [acpV2Script],
+      });
+      const joinedLegacy = await host2.tryConnectExisting();
+      expect(joinedLegacy).toBe(true);
+      expect(host2.legacyGenerations()).toHaveLength(1);
+      expect(host2.legacyGenerations()[0]?.pid).toBe(v1Pid);
+
+      const p2 = await host2.ensureConnected();
+      const v2Pid = p2.hello.pid;
+      pidsToKill.add(v2Pid);
+      expect(v2Pid).not.toBe(v1Pid);
+      expect(p2.hello.protocol).toBe(PROTOCOL);
+      expect(p2.hello.sha256).toBe("fp-ver-v2");
+      expect(p2.hello.capabilities).toEqual(
+        expect.arrayContaining([
+          "hello",
+          "session.start",
+          "session.engineV1",
+          "session.commitBatchV1",
+        ]),
+      );
+
+      const launch2 = host2.bloodLaunchFor(
+        { id: "host-ver-v2", runtime: "acp", model: null },
+        { machineId: null, model: null },
+      );
+      if (launch2 === null) {
+        throw new Error("expected Gen-2 ACP bloodLaunchFor");
+      }
+      const s2 = await p2.request("session.start", {
+        hostId: "host-ver-v2",
+        runtimeId: "acp",
+        installation: null,
+        options: { cwd: dir },
+        blood: launch2,
+      });
+      expect(s2.sessionId).toBe("ver-acp-v2");
+      expect(readProp(s2.capabilities, "acpProtocolVersion")).toBe(
+        "2025-03-26",
+      );
+
+      // Reattach Host 2 to Gen-1's session (transferring connGen ownership) and acknowledge
+      // committed batches so Gen-1 can drain cleanly once s1 is disposed.
+      const legacyProgram = host2
+        .allPrograms()
+        .find((prog) => prog.hello.sha256 === "fp-ver-v1");
+      if (legacyProgram === undefined) {
+        throw new Error("expected legacy Gen-1 program");
+      }
+      legacyProgram.on("session.commitBatch", (batch) => {
+        legacyProgram.notify("session.commitAck", {
+          connGen: batch.connGen,
+          sessionId: batch.sessionId,
+          nativeId: batch.nativeId,
+          turnId: batch.turnId,
+          batchSeq: batch.batchSeq,
+          ok: true,
+          committedRemoteSeq: batch.commitCursorSeq ?? batch.toRemoteSeq,
+          committedEntrySeq: 1,
+        });
+      });
+      await legacyProgram.request("session.attach", {
+        sessionId: s1.sessionId,
+        afterSeq: s1.lastSeq,
+        hostId: "host-ver-v1",
+        runtimeId: "acp",
+      });
+      const ctrl1 = await legacyProgram.control({
+        sessionId: s1.sessionId,
+        op: "prompt",
+        args: { input: "ping-v1" },
+      });
+      const ctrl2 = await p2.control({
+        sessionId: s2.sessionId,
+        op: "prompt",
+        args: { input: "ping-v2" },
+      });
+      expect(ctrl1.kind).toBe("accepted");
+      expect(ctrl2.kind).toBe("accepted");
+      await vi.waitFor(
+        async () => {
+          const r1 = await legacyProgram.request("session.records", {
+            sessionId: s1.sessionId,
+          });
+          const r2 = await p2.request("session.records", {
+            sessionId: s2.sessionId,
+          });
+          expect(JSON.stringify(r1.records)).toContain("acp-v1-ok");
+          expect(JSON.stringify(r2.records)).toContain("acp-v2-ok");
+        },
+        { timeout: 5000 },
+      );
+
+      // Dispose Gen-1 session and drain: Gen-1 exits and its root is removed while Gen-2 stays alive.
+      await legacyProgram.control({
+        sessionId: s1.sessionId,
+        op: "dispose",
+      });
+      host2.triggerDrain();
+      await vi.waitFor(
+        () => {
+          expect(host2.legacyGenerations()).toHaveLength(0);
+          expect(pidAlive(v1Pid)).toBe(false);
+          expect(existsSync(v1Root)).toBe(false);
+        },
+        { timeout: 6000 },
+      );
+      pidsToKill.delete(v1Pid);
+
+      // Gen-2 remains completely unaffected and responsive after Gen-1 drain.
+      expect(pidAlive(v2Pid)).toBe(true);
+      const ping2 = await p2.request("ping", {});
+      expect(ping2.pid).toBe(v2Pid);
+      await p2.control({ sessionId: s2.sessionId, op: "dispose" });
     });
   },
 );

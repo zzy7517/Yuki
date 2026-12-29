@@ -6,6 +6,12 @@ pub const ACP_STDERR_CAP_BYTES: u64 = 65_536
 /// Maximum ACP JSON-RPC line frame size (4 MiB).
 pub const ACP_MAX_LINE_BYTES: u64 = 4_194_304
 
+/// Maximum bounded byte length for redacted tool/subagent/approval payloads (aligned with docs/oar-coverage.md 4000-char cap).
+pub const ACP_TOOL_PAYLOAD_CAP_BYTES: u64 = 4_000
+
+/// Maximum slash commands retained per ACP session catalog (aligned with apps/host/src/sessions/commands.ts).
+pub const ACP_MAX_COMMANDS: u64 = 512
+
 /// Default ACP protocol version advertised by Yuki's native client.
 pub const ACP_CLIENT_PROTOCOL_VERSION: u64 = 1
 
@@ -396,6 +402,24 @@ pub fn acp_redact_text(input: str) -> str {
     out.into_str_lossy()
 }
 
+/// Redacts secrets first, then bounds the payload to `max_bytes` on a UTF-8 char boundary.
+pub fn acp_bound_redacted_payload(raw: str, max_bytes: u64) -> str {
+    let clean = acp_redact_text(raw)
+    if max_bytes == 0 || clean.len() <= max_bytes {
+        return clean
+    }
+    let suffix = "...[truncated]"
+    if max_bytes <= suffix.len() {
+        let cut = clean.floor_char_boundary(max_bytes)
+        return clean[0..cut].clone()
+    }
+    let cut = clean.floor_char_boundary(max_bytes - suffix.len())
+    let out = std.bytes.Bytes.with_capacity(cut + suffix.len())
+    out.push_str(clean[0..cut])
+    out.push_str(suffix)
+    out.into_str_lossy()
+}
+
 /// Bounded 64 KiB redacted stderr accumulator for ACP agent processes.
 pub struct AcpRedactedStderr {
     priv inner: BoundedStderr
@@ -664,7 +688,7 @@ pub fn acp_encode_session_load(id: u64, native_session_id: str, cwd: str) -> str
     out.into_str_lossy()
 }
 
-/// Encodes ACP `session/prompt` request.
+/// Encodes ACP `session/prompt` request (text-only convenience wrapper).
 pub fn acp_encode_session_prompt(id: u64, native_session_id: str, text: str) -> str {
     let out = std.bytes.Bytes.with_capacity(256 + text.len())
     out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
@@ -674,6 +698,83 @@ pub fn acp_encode_session_prompt(id: u64, native_session_id: str, text: str) -> 
     out.push_str(",\"prompt\":[{\"type\":\"text\",\"text\":")
     out.push_str(std.json.encode<str>(text))
     out.push_str("}]}}")
+    out.into_str_lossy()
+}
+
+/// Base64-encoded image content block for ACP `session/prompt` multimodal requests.
+pub struct AcpImageBlock {
+    pub mime_type: str
+    pub data: str
+}
+
+/// Validates an ACP image content block (fail-closed on empty/non-image MIME or empty data).
+pub fn acp_validate_image_block(img: AcpImageBlock) fails { ServerError } {
+    if !img.mime_type.starts_with("image/") || img.mime_type.len() <= 6 {
+        fail ServerError.InvalidArg {
+            detail: "invalid ACP image mimeType '${img.mime_type}' (expected image/*)",
+        }
+    }
+    for i in 0..img.mime_type.len() {
+        let b = img.mime_type.byte(i)
+        if b <= 32 || b == 127 {
+            fail ServerError.InvalidArg {
+                detail: "ACP image mimeType contains invalid whitespace or control character",
+            }
+        }
+    }
+    if img.data.is_empty() {
+        fail ServerError.InvalidArg { detail: "ACP image block requires non-empty base64 data" }
+    }
+}
+
+/// Encodes ACP `session/prompt` request with optional multimodal image content blocks.
+/// Strictly gated on `image_support == .Supported` (`promptCapabilities.image == true`);
+/// fails closed whenever images are supplied to an agent that did not advertise support.
+pub fn acp_encode_session_prompt_blocks(
+    id: u64,
+    native_session_id: str,
+    text: str,
+    images: [AcpImageBlock],
+    image_support: DriverImageSupport,
+) -> str fails { ServerError } {
+    if images.len == 0 {
+        return acp_encode_session_prompt(id, native_session_id, text)
+    }
+    if image_support != .Supported {
+        fail ServerError.InvalidArg {
+            detail: "agent did not advertise promptCapabilities.image=true; refusing image prompt input",
+        }
+    }
+    let total_img_bytes: u64 = 0
+    for i in 0..images.len {
+        acp_validate_image_block(images[i])?
+        total_img_bytes += images[i].mime_type.len() + images[i].data.len() + 48
+    }
+    let out = std.bytes.Bytes.with_capacity(256 + text.len() + total_img_bytes)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"session/prompt\",\"params\":{\"sessionId\":")
+    out.push_str(std.json.encode<str>(native_session_id))
+    out.push_str(",\"prompt\":[")
+    let wrote: u64 = 0
+    if !text.is_empty() {
+        out.push_str("{\"type\":\"text\",\"text\":")
+        out.push_str(std.json.encode<str>(text))
+        out.push_byte('}')
+        wrote += 1
+    }
+    for i in 0..images.len {
+        if wrote > 0 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"type\":\"image\",\"mimeType\":")
+        out.push_str(std.json.encode<str>(images[i].mime_type))
+        out.push_str(",\"data\":")
+        out.push_str(std.json.encode<str>(images[i].data))
+        out.push_byte('}')
+        wrote += 1
+    }
+    out.push_str("]}}")
     out.into_str_lossy()
 }
 
@@ -794,6 +895,186 @@ pub fn acp_parse_initialize_result(result_raw: str) -> DriverCapabilities fails 
     DriverCapabilities.default_acp(version, load_session, images, move mcp_transports, subagent_sem)
 }
 
+priv fn acp_clean_command_name(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '\r' || b == '\n' {
+            return .None
+        }
+    }
+    let start: u64 = 0
+    while start < trimmed.len() && trimmed.byte(start) == '/' {
+        start += 1
+    }
+    if start >= trimmed.len() {
+        return .None
+    }
+    .Some(trimmed[start..trimmed.len()].clone())
+}
+
+/// Extracts a normalized, deduplicated, bounded `availableCommands` catalog from an ACP
+/// `initialize`, `session/new`, `session/load`, or `available_commands_update` JSON object.
+/// Mirrors `apps/host/src/sessions/commands.ts`: explicit `[]` yields `.Some([])`, while a
+/// non-empty array with zero parseable entries or a missing/non-array field yields `.None`.
+pub fn acp_extract_available_commands(doc: std.json.Cursor) -> Option<Vec<str>> {
+    let .Some(arr_c) = acp_json_opt_field(doc, "availableCommands") else {
+        return .None
+    }
+    if acp_json_kind_or_null(arr_c) != .Array {
+        return .None
+    }
+    let cmds: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    let raw_count: u64 = 0
+    let arr = arr_c
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        raw_count += 1
+        if cmds.len() >= ACP_MAX_COMMANDS {
+            continue
+        }
+        let kind = acp_json_kind_or_null(item)
+        let candidate: Option<str> = if kind == .Object {
+            acp_json_opt_str(item, "name")
+        } else if kind == .Str {
+            acp_json_as_str_opt(item)
+        } else {
+            .None
+        }
+        if candidate is .Some(raw_name) {
+            if acp_clean_command_name(raw_name) is .Some(clean) {
+                if !seen.contains(clean) {
+                    seen.insert(clean.clone())
+                    cmds.push(clean)
+                }
+            }
+        }
+        continue
+    }
+    if raw_count > 0 && cmds.is_empty() {
+        return .None
+    }
+    .Some(cmds)
+}
+
+/// Parses `availableCommands` from a raw JSON object string (e.g. ACP handshake responses).
+pub fn acp_parse_available_commands_json(raw: str) -> Option<Vec<str>> {
+    let bytes = std.bytes.Bytes.with_capacity(raw.len())
+    bytes.push_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(doc) = doc_opt else { return .None }
+    if acp_json_kind_or_null(doc) != .Object {
+        return .None
+    }
+    acp_extract_available_commands(doc)
+}
+
+priv fn acp_extract_subagent_meta(update: std.json.Cursor) -> Option<str> {
+    let kind_opt = acp_json_opt_str(update, "kind")
+    let parent_tc = acp_json_opt_str(update, "parentToolCallId")
+    let child_sid = acp_json_opt_str(update, "childSessionId")
+    let subagent_id = acp_json_opt_str(update, "subagentId")
+    let task_id = acp_json_opt_str(update, "taskId")
+    let role_opt = acp_json_opt_str(update, "role")
+    let model_opt = acp_json_opt_str(update, "model")
+    let effect_kind: Option<str> = .None
+    let is_subagent = match kind_opt {
+        .Some(k) => k == "subagent" || k == "agent" || k == "task",
+        .None => false,
+    }
+    if acp_json_opt_field(update, "_meta") is .Some(meta) {
+        if acp_json_kind_or_null(meta) == .Object {
+            if acp_json_opt_str(meta, "effect_kind") is .Some(ek) {
+                if ek == "subagent" {
+                    is_subagent = true
+                }
+                effect_kind = .Some(ek)
+            }
+            if acp_json_opt_field(meta, "subagent") is .Some(sub_c) {
+                is_subagent = true
+                if acp_json_kind_or_null(sub_c) == .Object {
+                    if child_sid.is_none() {
+                        child_sid = acp_json_opt_str(sub_c, "sessionId")
+                    }
+                    if child_sid.is_none() {
+                        child_sid = acp_json_opt_str(sub_c, "childSessionId")
+                    }
+                    if subagent_id.is_none() {
+                        subagent_id = acp_json_opt_str(sub_c, "id")
+                    }
+                    if role_opt.is_none() {
+                        role_opt = acp_json_opt_str(sub_c, "role")
+                    }
+                    if model_opt.is_none() {
+                        model_opt = acp_json_opt_str(sub_c, "model")
+                    }
+                }
+            }
+            if parent_tc.is_none() {
+                parent_tc = acp_json_opt_str(meta, "parentToolCallId")
+            }
+            if child_sid.is_none() {
+                child_sid = acp_json_opt_str(meta, "childSessionId")
+            }
+            if task_id.is_none() {
+                task_id = acp_json_opt_str(meta, "taskId")
+            }
+        }
+    }
+    if !is_subagent && parent_tc.is_none() && child_sid.is_none() && subagent_id.is_none() && task_id.is_none() {
+        return .None
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_bool("subagent", true)
+    if effect_kind is .Some(v) {
+        w.field_str("effectKind", v)
+    }
+    if parent_tc is .Some(v) {
+        w.field_str("parentToolCallId", v)
+    }
+    if child_sid is .Some(v) {
+        w.field_str("childSessionId", v)
+    }
+    if subagent_id is .Some(v) {
+        w.field_str("subagentId", v)
+    }
+    if task_id is .Some(v) {
+        w.field_str("taskId", v)
+    }
+    if role_opt is .Some(v) {
+        w.field_str("role", v)
+    }
+    if model_opt is .Some(v) {
+        w.field_str("model", v)
+    }
+    w.end_object()
+    .Some(w.finish())
+}
+
+priv fn acp_merge_tool_payload(raw_in: str, subagent_meta: Option<str>) -> str {
+    let combined = match subagent_meta {
+        .None => raw_in,
+        .Some(meta) => {
+            if raw_in.is_empty() {
+                meta
+            } else {
+                "{\"input\":$raw_in,\"subagentMeta\":$meta}"
+            }
+        },
+    }
+    acp_bound_redacted_payload(combined, ACP_TOOL_PAYLOAD_CAP_BYTES)
+}
+
 priv fn acp_extract_content_text(c: std.json.Cursor) -> Option<str> {
     let kind = acp_json_kind_or_null(c)
     if kind == .Str {
@@ -842,6 +1123,7 @@ pub struct AcpSessionMachine {
     pub next_seq: u64
     pub approval_gate: DriverApprovalGate
     priv tool_inputs: Map<str, str>
+    priv tool_progress: Map<str, str>
     priv tool_ended: Set<str>
     priv early_notifications: Vec<str>
 }
@@ -854,6 +1136,7 @@ pub fn AcpSessionMachine.new(session_id: str, move capabilities: DriverCapabilit
         next_seq: 1,
         approval_gate: DriverApprovalGate.new(session_id),
         tool_inputs: Map.new(),
+        tool_progress: Map.new(),
         tool_ended: Set.new(),
         early_notifications: Vec.new(),
     }
@@ -868,6 +1151,11 @@ pub fn AcpSessionMachine.plan_open_request(
 ) -> str fails { ServerError } {
     match req.resume_native_id {
         .Some(resume_id) => {
+            if resume_id.is_empty() {
+                fail ServerError.InvalidArg {
+                    detail: "resumeNativeId must not be empty",
+                }
+            }
             if !m.capabilities.resume {
                 fail ServerError.InvalidArg {
                     detail: "agent did not advertise loadSession capability; refusing session/load for '$resume_id'",
@@ -1007,10 +1295,12 @@ pub fn AcpSessionMachine.handle_update_params(
         }
     } else if kind == "tool_call" || kind == "tool_call_update" {
         if acp_json_opt_str(update, "toolCallId") is .Some(call_id) {
+            let subagent_meta = acp_extract_subagent_meta(update)
             let raw_in = match acp_json_opt_field(update, "rawInput") {
                 .Some(ri) => acp_cursor_raw_str(ri)?,
                 .None => "",
             }
+            let bounded_in = acp_merge_tool_payload(raw_in, subagent_meta)
             match m.tool_inputs.lookup(call_id) {
                 .None => {
                     let tname = match acp_json_opt_str(update, "name") {
@@ -1019,30 +1309,34 @@ pub fn AcpSessionMachine.handle_update_params(
                             .Some(t) => t,
                             .None => match acp_json_opt_str(update, "kind") {
                                 .Some(k) => k,
-                                .None => "tool",
+                                .None => if subagent_meta.is_some() { "subagent" } else { "tool" },
                             },
                         },
                     }
-                    m.tool_inputs.insert(call_id.clone(), raw_in.clone())
+                    m.tool_inputs.insert(call_id.clone(), bounded_in.clone())
                     events.push(m.emit(.ToolCallStarted {
                         call_id: call_id.clone(),
                         name: tname,
-                        raw_input: raw_in.clone(),
+                        raw_input: bounded_in.clone(),
                     }, now_ms))
                 },
                 .Some(prev) => {
-                    if !m.tool_ended.contains(call_id) && !raw_in.is_empty() && prev != raw_in {
-                        m.tool_inputs.insert(call_id.clone(), raw_in.clone())
+                    if !m.tool_ended.contains(call_id) && !bounded_in.is_empty() && prev != bounded_in {
+                        m.tool_inputs.insert(call_id.clone(), bounded_in.clone())
                         events.push(m.emit(.ToolCallInput {
                             call_id: call_id.clone(),
-                            delta: raw_in.clone(),
+                            delta: bounded_in.clone(),
                         }, now_ms))
                     }
                 },
             }
-            if acp_json_opt_str(update, "status") is .Some(st) {
-                let terminal = st == "completed" || st == "failed" || st == "cancelled"
-                if terminal && !m.tool_ended.contains(call_id) {
+            let status_opt = acp_json_opt_str(update, "status")
+            let is_terminal = match status_opt {
+                .Some(st) => st == "completed" || st == "failed" || st == "cancelled",
+                .None => false,
+            }
+            if is_terminal {
+                if status_opt is .Some(st) && !m.tool_ended.contains(call_id) {
                     m.tool_ended.insert(call_id.clone())
                     let res_text = match acp_json_opt_field(update, "content") {
                         .Some(cf) => match acp_extract_content_text(cf) {
@@ -1057,12 +1351,136 @@ pub fn AcpSessionMachine.handle_update_params(
                             .None => st.clone(),
                         },
                     }
+                    let bounded_res = acp_bound_redacted_payload(res_text, ACP_TOOL_PAYLOAD_CAP_BYTES)
                     events.push(m.emit(.ToolCallFinished {
                         call_id: call_id.clone(),
-                        result: res_text,
+                        result: bounded_res,
                         is_error: st == "failed" || st == "cancelled",
                     }, now_ms))
                 }
+            } else if !m.tool_ended.contains(call_id) {
+                let progress_raw = match acp_json_opt_field(update, "content") {
+                    .Some(cf) => match acp_extract_content_text(cf) {
+                        .Some(t) => t,
+                        .None => acp_cursor_raw_str(cf)?,
+                    },
+                    .None => match acp_json_opt_field(update, "rawOutput") {
+                        .Some(ro) => match acp_extract_content_text(ro) {
+                            .Some(t) => t,
+                            .None => acp_cursor_raw_str(ro)?,
+                        },
+                        .None => "",
+                    },
+                }
+                if !progress_raw.is_empty() {
+                    let bounded_prog = acp_bound_redacted_payload(progress_raw, ACP_TOOL_PAYLOAD_CAP_BYTES)
+                    let changed = match m.tool_progress.lookup(call_id) {
+                        .Some(prev_p) => prev_p != bounded_prog,
+                        .None => true,
+                    }
+                    if changed {
+                        m.tool_progress.insert(call_id.clone(), bounded_prog.clone())
+                        events.push(m.emit(.ToolCallInput {
+                            call_id: call_id.clone(),
+                            delta: bounded_prog,
+                        }, now_ms))
+                    }
+                }
+            }
+        }
+    } else if kind == "subagent_update"
+        || kind == "task_started"
+        || kind == "task_progress"
+        || kind == "task_completed"
+        || kind == "task_failed"
+        || kind == "task_cancelled"
+    {
+        let call_id_opt: Option<str> = match acp_json_opt_str(update, "taskId") {
+            .Some(v) => .Some(v),
+            .None => match acp_json_opt_str(update, "subagentId") {
+                .Some(v) => .Some(v),
+                .None => match acp_json_opt_str(update, "toolCallId") {
+                    .Some(v) => .Some(v),
+                    .None => acp_json_opt_str(update, "childSessionId"),
+                },
+            },
+        }
+        if call_id_opt is .Some(call_id) && !call_id.is_empty() {
+            let subagent_meta = acp_extract_subagent_meta(update)
+            let summary_raw = match acp_json_opt_str(update, "summary") {
+                .Some(s) => s,
+                .None => match acp_json_opt_field(update, "content") {
+                    .Some(cf) => match acp_extract_content_text(cf) {
+                        .Some(t) => t,
+                        .None => acp_cursor_raw_str(cf)?,
+                    },
+                    .None => match acp_json_opt_str(update, "message") {
+                        .Some(msg) => msg,
+                        .None => "",
+                    },
+                },
+            }
+            let bounded_summary = acp_bound_redacted_payload(summary_raw, ACP_TOOL_PAYLOAD_CAP_BYTES)
+            let started_input = if !bounded_summary.is_empty() {
+                acp_merge_tool_payload(std.json.encode<str>(bounded_summary), subagent_meta)
+            } else {
+                acp_merge_tool_payload("", subagent_meta)
+            }
+            let status_str = match acp_json_opt_str(update, "status") {
+                .Some(st) => st,
+                .None => if kind == "task_completed" {
+                    "completed"
+                } else if kind == "task_failed" {
+                    "failed"
+                } else if kind == "task_cancelled" {
+                    "cancelled"
+                } else {
+                    ""
+                },
+            }
+            let terminal = status_str == "completed" || status_str == "failed" || status_str == "cancelled"
+            if m.tool_inputs.lookup(call_id).is_none() {
+                let sname = match acp_json_opt_str(update, "title") {
+                    .Some(t) => t,
+                    .None => match acp_json_opt_str(update, "role") {
+                        .Some(r) => "subagent:$r",
+                        .None => "subagent",
+                    },
+                }
+                m.tool_inputs.insert(call_id.clone(), started_input.clone())
+                events.push(m.emit(.ToolCallStarted {
+                    call_id: call_id.clone(),
+                    name: sname,
+                    raw_input: started_input,
+                }, now_ms))
+            } else if !terminal && !m.tool_ended.contains(call_id) && !bounded_summary.is_empty() {
+                let changed = match m.tool_progress.lookup(call_id) {
+                    .Some(prev_p) => prev_p != bounded_summary,
+                    .None => true,
+                }
+                if changed {
+                    m.tool_progress.insert(call_id.clone(), bounded_summary.clone())
+                    events.push(m.emit(.ToolCallInput {
+                        call_id: call_id.clone(),
+                        delta: bounded_summary.clone(),
+                    }, now_ms))
+                }
+            }
+            if terminal && !m.tool_ended.contains(call_id) {
+                m.tool_ended.insert(call_id.clone())
+                let res_raw = if !summary_raw.is_empty() {
+                    summary_raw
+                } else {
+                    match acp_json_opt_str(update, "error") {
+                        .Some(err_s) => err_s,
+                        .None => status_str.clone(),
+                    }
+                }
+                events.push(m.emit(.ToolCallFinished {
+                    call_id: call_id.clone(),
+                    result: acp_bound_redacted_payload(res_raw, ACP_TOOL_PAYLOAD_CAP_BYTES),
+                    is_error: status_str == "failed" || status_str == "cancelled",
+                }, now_ms))
             }
         }
     } else if kind == "usage_update" {
@@ -1088,18 +1506,9 @@ pub fn AcpSessionMachine.handle_update_params(
             }, now_ms))
         }
     } else if kind == "available_commands_update" {
-        let cmds: Vec<str> = Vec.new()
-        if acp_json_opt_field(update, "availableCommands") is .Some(arr_c) {
-            let arr = arr_c
-            loop {
-                let .Some(item) = acp_json_next_elem(mut arr) else { break }
-                if acp_json_opt_str(item, "name") is .Some(cname) {
-                    cmds.push(cname)
-                }
-                continue
-            }
+        if acp_extract_available_commands(update) is .Some(cmds) {
+            events.push(m.emit(.CommandsUpdated { commands: cmds }, now_ms))
         }
-        events.push(m.emit(.CommandsUpdated { commands: cmds }, now_ms))
     } else if kind == "session_info_update" {
         if acp_json_opt_str(update, "title") is .Some(title) {
             if !title.is_empty() {
@@ -1204,7 +1613,7 @@ pub fn AcpSessionMachine.handle_permission_request(
         kind: "approval",
         call_id,
         title,
-        raw_payload: acp_redact_text(params_raw),
+        raw_payload: acp_bound_redacted_payload(params_raw, ACP_TOOL_PAYLOAD_CAP_BYTES),
     }, now_ms))
 }
 
