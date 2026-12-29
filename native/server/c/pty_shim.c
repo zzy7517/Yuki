@@ -2,14 +2,16 @@
  * Minimal POSIX PTY & kernel constant shim for Yuki's native Blood server.
  *
  * Uses pure libc interfaces (`posix_openpt`, `grantpt`, `unlockpt`, `ptsname_r`,
- * `setsid`, `ioctl(TIOCSCTTY/TIOCSWINSZ)`, `poll`, `waitpid`, `kill`, `sysconf`)
- * so `DT_NEEDED` on Linux stays strictly `[libc.so.6]` with no `libutil`.
+ * `setsid`, `ioctl(TIOCSCTTY/TIOCSWINSZ)`, `poll`, `waitpid`, `kill`, `sysconf`,
+ * `execve`, `SYS_close_range`) so `DT_NEEDED` on Linux stays strictly `[libc.so.6]`
+ * with no `libutil`, and the `fork()` child executes ONLY async-signal-safe syscalls.
  */
 
 #define _GNU_SOURCE
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stddef.h>
@@ -17,13 +19,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
+extern char **environ;
+
 #define YUKI_PTY_READ_TIMEOUT (-1)
 #define YUKI_PTY_READ_ERROR (-2)
+
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC (1U << 2)
+#endif
 
 static int set_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFD);
@@ -58,6 +67,156 @@ static void write_child_errno(int fd, int err) {
 }
 
 /*
+ * Resolves `file` against `PATH` in the parent BEFORE `fork()` so the child can
+ * call async-signal-safe `execve` without touching heap or `getenv`.
+ */
+static char *resolve_exec_path(const char *file, int *err_out) {
+    *err_out = 0;
+    if (strchr(file, '/') != NULL) {
+        char *copy = strdup(file);
+        if (copy == NULL) {
+            *err_out = ENOMEM;
+        }
+        return copy;
+    }
+
+    const char *path_env = getenv("PATH");
+    if (path_env == NULL || path_env[0] == '\0') {
+        path_env = "/usr/bin:/bin";
+    }
+
+    size_t flen = strlen(file);
+    const char *p = path_env;
+    int last_err = ENOENT;
+    while (1) {
+        const char *colon = strchr(p, ':');
+        size_t dlen = colon != NULL ? (size_t)(colon - p) : strlen(p);
+        const char *dir = dlen == 0 ? "." : p;
+        size_t eff_dlen = dlen == 0 ? 1 : dlen;
+
+        char *cand = (char *)malloc(eff_dlen + 1 + flen + 1);
+        if (cand == NULL) {
+            *err_out = ENOMEM;
+            return NULL;
+        }
+        memcpy(cand, dir, eff_dlen);
+        cand[eff_dlen] = '/';
+        memcpy(cand + eff_dlen + 1, file, flen + 1);
+
+        if (access(cand, X_OK) == 0) {
+            return cand;
+        }
+        if (errno == EACCES) {
+            last_err = EACCES;
+        }
+        free(cand);
+
+        if (colon == NULL) {
+            break;
+        }
+        p = colon + 1;
+    }
+
+    *err_out = last_err;
+    return NULL;
+}
+
+/*
+ * Prepares child `envp` BEFORE `fork()`, ensuring `TERM=xterm-256color` is set if
+ * absent without calling `getenv`/`setenv` inside the forked child.
+ * Sets `*owns_out = 1` if the returned array must be `free()`d by the caller.
+ */
+static char **prepare_child_env(int *owns_out, int *err_out) {
+    *owns_out = 0;
+    *err_out = 0;
+    char **base = environ;
+    size_t count = 0;
+    if (base != NULL) {
+        for (; base[count] != NULL; ++count) {
+            if (strncmp(base[count], "TERM=", 5) == 0) {
+                return base;
+            }
+        }
+    }
+
+    char **copy = (char **)malloc((count + 2) * sizeof(char *));
+    if (copy == NULL) {
+        *err_out = ENOMEM;
+        return NULL;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        copy[i] = base[i];
+    }
+    static char default_term[] = "TERM=xterm-256color";
+    copy[count] = default_term;
+    copy[count + 1] = NULL;
+    *owns_out = 1;
+    return copy;
+}
+
+static int open_pty_master_cloexec(void) {
+#if defined(O_CLOEXEC) && !defined(__APPLE__)
+    int fd = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (fd >= 0) {
+        return fd;
+    }
+    if (errno != EINVAL) {
+        return -1;
+    }
+#endif
+    int fd2 = posix_openpt(O_RDWR | O_NOCTTY);
+    if (fd2 < 0) {
+        return -1;
+    }
+    if (set_cloexec(fd2) < 0) {
+        int err = errno;
+        close(fd2);
+        errno = err;
+        return -1;
+    }
+    return fd2;
+}
+
+static int open_err_pipe_cloexec(int fds[2]) {
+#if defined(__linux__)
+    return pipe2(fds, O_CLOEXEC);
+#else
+    if (pipe(fds) < 0) {
+        return -1;
+    }
+    if (set_cloexec(fds[0]) < 0 || set_cloexec(fds[1]) < 0) {
+        int err = errno;
+        close(fds[0]);
+        close(fds[1]);
+        errno = err;
+        return -1;
+    }
+    return 0;
+#endif
+}
+
+/*
+ * Async-signal-safe FD hygiene in the `fork()` child: ensures NO inherited FD >= 3
+ * leaks past `execve` while keeping `keep_err_fd` open until `execve` succeeds.
+ */
+static void close_inherited_fds_async_safe(int keep_err_fd, int max_fd_fallback) {
+#if defined(__linux__) && defined(SYS_close_range)
+    if (syscall(SYS_close_range, 3U, ~0U, CLOSE_RANGE_CLOEXEC) == 0) {
+        /*
+         * CLOSE_RANGE_CLOEXEC marks every FD >= 3 (including `keep_err_fd`)
+         * close-on-exec atomically in the kernel without touching userspace heap.
+         */
+        return;
+    }
+#endif
+    for (int fd = 3; fd < max_fd_fallback; ++fd) {
+        if (fd != keep_err_fd) {
+            (void)close(fd);
+        }
+    }
+}
+
+/*
  * Spawns `file` with NUL-delimited `args` inside a fresh controlling PTY.
  * `argv_nul` encodes each argument (excluding argv[0]) terminated by '\0'.
  * Child runs in its own session (`setsid`) and process group (`pgid == pid`).
@@ -85,10 +244,19 @@ int32_t yuki_pty_spawn(
     if (cfile == NULL) {
         return -EINVAL;
     }
+
+    int resolve_err = 0;
+    char *exec_path = resolve_exec_path(cfile, &resolve_err);
+    if (exec_path == NULL) {
+        free(cfile);
+        return -(resolve_err != 0 ? resolve_err : ENOENT);
+    }
+
     char *ccwd = NULL;
     if (cwd_len > 0) {
         ccwd = dup_checked(cwd, cwd_len);
         if (ccwd == NULL) {
+            free(exec_path);
             free(cfile);
             return -EINVAL;
         }
@@ -98,6 +266,7 @@ int32_t yuki_pty_spawn(
     size_t argc = 1;
     if (argv_len > 0) {
         if (argv_nul == NULL || argv_nul[argv_len - 1] != '\0') {
+            free(exec_path);
             free(cfile);
             free(ccwd);
             return -EINVAL;
@@ -113,6 +282,7 @@ int32_t yuki_pty_spawn(
     if (argv_len > 0) {
         arg_copy = (char *)malloc(argv_len);
         if (arg_copy == NULL) {
+            free(exec_path);
             free(cfile);
             free(ccwd);
             return -ENOMEM;
@@ -123,6 +293,7 @@ int32_t yuki_pty_spawn(
     char **argv = (char **)malloc((argc + 1) * sizeof(char *));
     if (argv == NULL) {
         free(arg_copy);
+        free(exec_path);
         free(cfile);
         free(ccwd);
         return -ENOMEM;
@@ -140,43 +311,67 @@ int32_t yuki_pty_spawn(
     }
     argv[slot] = NULL;
 
-    int master = posix_openpt(O_RDWR | O_NOCTTY);
-    if (master < 0) {
-        int err = errno;
+    int owns_env = 0;
+    int env_err = 0;
+    char **child_envp = prepare_child_env(&owns_env, &env_err);
+    if (child_envp == NULL && env_err != 0) {
         free(argv);
         free(arg_copy);
+        free(exec_path);
+        free(cfile);
+        free(ccwd);
+        return -env_err;
+    }
+
+    /* Compute bounded fallback FD upper limit BEFORE `fork()`. */
+    long open_max = sysconf(_SC_OPEN_MAX);
+    int max_fd_fallback = (open_max > 0 && open_max <= 65536) ? (int)open_max : 4096;
+
+    int master = open_pty_master_cloexec();
+    if (master < 0) {
+        int err = errno;
+        if (owns_env) free(child_envp);
+        free(argv);
+        free(arg_copy);
+        free(exec_path);
         free(cfile);
         free(ccwd);
         return -err;
     }
-    if (set_cloexec(master) < 0 || grantpt(master) < 0 || unlockpt(master) < 0) {
+    if (grantpt(master) < 0 || unlockpt(master) < 0) {
         int err = errno;
         close(master);
+        if (owns_env) free(child_envp);
         free(argv);
         free(arg_copy);
+        free(exec_path);
         free(cfile);
         free(ccwd);
         return -err;
     }
 
     char slave_name[256];
+    memset(slave_name, 0, sizeof(slave_name));
 #if defined(__APPLE__)
-    const char *pts = ptsname(master);
-    if (pts == NULL || strlen(pts) >= sizeof(slave_name)) {
+    if (ioctl(master, TIOCPTYGNAME, slave_name) < 0 || slave_name[0] == '\0') {
+        int err = errno != 0 ? errno : EIO;
         close(master);
+        if (owns_env) free(child_envp);
         free(argv);
         free(arg_copy);
+        free(exec_path);
         free(cfile);
         free(ccwd);
-        return -EIO;
+        return -err;
     }
-    memcpy(slave_name, pts, strlen(pts) + 1);
 #else
     if (ptsname_r(master, slave_name, sizeof(slave_name)) != 0) {
         int err = errno;
         close(master);
+        if (owns_env) free(child_envp);
         free(argv);
         free(arg_copy);
+        free(exec_path);
         free(cfile);
         free(ccwd);
         return -err;
@@ -190,13 +385,13 @@ int32_t yuki_pty_spawn(
     (void)ioctl(master, TIOCSWINSZ, &ws);
 
     int err_pipe[2] = { -1, -1 };
-    if (pipe(err_pipe) < 0 || set_cloexec(err_pipe[0]) < 0 || set_cloexec(err_pipe[1]) < 0) {
+    if (open_err_pipe_cloexec(err_pipe) < 0) {
         int err = errno;
-        if (err_pipe[0] >= 0) close(err_pipe[0]);
-        if (err_pipe[1] >= 0) close(err_pipe[1]);
         close(master);
+        if (owns_env) free(child_envp);
         free(argv);
         free(arg_copy);
+        free(exec_path);
         free(cfile);
         free(ccwd);
         return -err;
@@ -208,29 +403,40 @@ int32_t yuki_pty_spawn(
         close(err_pipe[0]);
         close(err_pipe[1]);
         close(master);
+        if (owns_env) free(child_envp);
         free(argv);
         free(arg_copy);
+        free(exec_path);
         free(cfile);
         free(ccwd);
         return -err;
     }
 
     if (pid == 0) {
-        close(master);
-        close(err_pipe[0]);
+        /* Async-signal-safe zone ONLY: no malloc, no getenv/setenv, no stdio. */
+        int err_wr = err_pipe[1];
+        if (err_wr <= STDERR_FILENO) {
+            int moved = fcntl(err_wr, F_DUPFD_CLOEXEC, 3);
+            if (moved >= 0) {
+                (void)close(err_wr);
+                err_wr = moved;
+            }
+        }
+        (void)close(master);
+        (void)close(err_pipe[0]);
 
         if (setsid() < 0) {
-            write_child_errno(err_pipe[1], errno);
+            write_child_errno(err_wr, errno);
             _exit(127);
         }
 
         int slave = open(slave_name, O_RDWR);
         if (slave < 0) {
-            write_child_errno(err_pipe[1], errno);
+            write_child_errno(err_wr, errno);
             _exit(127);
         }
         if (ioctl(slave, TIOCSCTTY, 0) < 0) {
-            write_child_errno(err_pipe[1], errno);
+            write_child_errno(err_wr, errno);
             _exit(127);
         }
         (void)ioctl(slave, TIOCSWINSZ, &ws);
@@ -238,12 +444,14 @@ int32_t yuki_pty_spawn(
         if (dup2(slave, STDIN_FILENO) < 0 ||
             dup2(slave, STDOUT_FILENO) < 0 ||
             dup2(slave, STDERR_FILENO) < 0) {
-            write_child_errno(err_pipe[1], errno);
+            write_child_errno(err_wr, errno);
             _exit(127);
         }
         if (slave > STDERR_FILENO) {
-            close(slave);
+            (void)close(slave);
         }
+
+        close_inherited_fds_async_safe(err_wr, max_fd_fallback);
 
         signal(SIGPIPE, SIG_DFL);
         signal(SIGINT, SIG_DFL);
@@ -251,22 +459,21 @@ int32_t yuki_pty_spawn(
         signal(SIGHUP, SIG_DFL);
         signal(SIGQUIT, SIG_DFL);
 
-        if (getenv("TERM") == NULL) {
-            (void)setenv("TERM", "xterm-256color", 0);
-        }
         if (ccwd != NULL && chdir(ccwd) < 0) {
-            write_child_errno(err_pipe[1], errno);
+            write_child_errno(err_wr, errno);
             _exit(127);
         }
 
-        execvp(cfile, argv);
-        write_child_errno(err_pipe[1], errno);
+        execve(exec_path, argv, child_envp);
+        write_child_errno(err_wr, errno);
         _exit(127);
     }
 
     close(err_pipe[1]);
+    if (owns_env) free(child_envp);
     free(argv);
     free(arg_copy);
+    free(exec_path);
     free(cfile);
     free(ccwd);
 
@@ -366,7 +573,7 @@ int32_t yuki_pty_read(int32_t master_fd, uint8_t *buf, size_t cap, int32_t timeo
 }
 
 int32_t yuki_pty_write(int32_t master_fd, const uint8_t *data, size_t len) {
-    if (master_fd < 0 || (len > 0 && data == NULL)) {
+    if (master_fd < 0 || (len > 0 && data == NULL) || len > (size_t)INT32_MAX) {
         return -EINVAL;
     }
     size_t sent = 0;

@@ -389,17 +389,17 @@ priv fn to_ascii_lower(s: str) -> str {
     out.into_str_lossy()
 }
 
-priv fn contains_ascii(hay: str, needle: str) -> bool {
+priv fn find_ascii_from(hay: str, needle: str, from: u64) -> Option<u64> {
     let hlen = hay.len()
     let nlen = needle.len()
     if nlen == 0 {
-        return true
+        return if from <= hlen { .Some(from) } else { .None }
     }
-    if nlen > hlen {
-        return false
+    if from + nlen > hlen {
+        return .None
     }
     let last = hlen - nlen
-    let i: u64 = 0
+    let i = from
     while i <= last {
         let j: u64 = 0
         let matched = true
@@ -411,11 +411,81 @@ priv fn contains_ascii(hay: str, needle: str) -> bool {
             j += 1
         }
         if matched {
-            return true
+            return .Some(i)
         }
         i += 1
     }
-    false
+    .None
+}
+
+priv fn contains_ascii(hay: str, needle: str) -> bool {
+    find_ascii_from(hay, needle, 0) is .Some(_)
+}
+
+/// Matches `<prefix><non-empty non-whitespace token><suffix>` in `text`.
+priv fn has_single_token_between(text: str, prefix: str, suffix: str) -> bool {
+    let pos: u64 = 0
+    loop {
+        let .Some(at) = find_ascii_from(text, prefix, pos) else { return false }
+        let tok = at + prefix.len()
+        let end = tok
+        while end < text.len() && !is_ascii_ws(text.byte(end)) {
+            end += 1
+        }
+        if end > tok && end + suffix.len() <= text.len() && eq_exact(text, end, end + suffix.len(), suffix) {
+            return true
+        }
+        pos = at + 1
+        continue
+    }
+}
+
+/// Matches `<first><1+ non-newline chars><second>` in order on the same line.
+priv fn contains_ordered_on_line(text: str, first: str, second: str) -> bool {
+    let pos: u64 = 0
+    loop {
+        let .Some(at) = find_ascii_from(text, first, pos) else { return false }
+        let after = at + first.len()
+        let line_end = after
+        while line_end < text.len() && text.byte(line_end) != '\n' && text.byte(line_end) != '\r' {
+            line_end += 1
+        }
+        if find_ascii_from(text[0..line_end], second, after) is .Some(s_at) {
+            if s_at > after {
+                return true
+            }
+        }
+        pos = at + 1
+        continue
+    }
+}
+
+/// Matches OpenSSH `permission denied (<methods>)` where `<methods>` contains a real
+/// OpenSSH auth method (preventing false positives on e.g. `Permission denied (os error 13)`).
+priv fn has_permission_denied_auth(text: str) -> bool {
+    let needle = "permission denied ("
+    let pos: u64 = 0
+    loop {
+        let .Some(at) = find_ascii_from(text, needle, pos) else { return false }
+        let inside_start = at + needle.len()
+        let close = inside_start
+        while close < text.len() && text.byte(close) != ')' {
+            close += 1
+        }
+        if close < text.len() && text.byte(close) == ')' {
+            let inner = text[inside_start..close]
+            if contains_ascii(inner, "publickey")
+                || contains_ascii(inner, "password")
+                || contains_ascii(inner, "keyboard-interactive")
+                || contains_ascii(inner, "gssapi")
+                || contains_ascii(inner, "hostbased")
+            {
+                return true
+            }
+        }
+        pos = at + 1
+        continue
+    }
 }
 
 /// Classifies OpenSSH stderr into a typed `SshFailureKind` (matching `apps/host/src/ssh/failure.ts`).
@@ -423,13 +493,13 @@ pub fn ssh_classify_failure(stderr: str) -> SshFailureKind {
     let text = to_ascii_lower(stderr)
     if contains_ascii(text, "host key verification failed")
         || contains_ascii(text, "remote host identification has changed")
-        || contains_ascii(text, "offending ")
-        || (contains_ascii(text, "host key for ") && contains_ascii(text, " has changed"))
-        || (contains_ascii(text, "no ") && contains_ascii(text, " host key is known"))
+        || has_single_token_between(text, "offending ", " key")
+        || contains_ordered_on_line(text, "host key for ", " has changed")
+        || has_single_token_between(text, "no ", " host key is known")
     {
         return .HostKey
     }
-    if contains_ascii(text, "permission denied (")
+    if has_permission_denied_auth(text)
         || contains_ascii(text, "permission denied, please try again")
         || contains_ascii(text, "all configured authentication methods failed")
         || contains_ascii(text, "authentication failed")
@@ -437,8 +507,8 @@ pub fn ssh_classify_failure(stderr: str) -> SshFailureKind {
         || contains_ascii(text, "no more authentication methods")
         || contains_ascii(text, "no supported authentication methods")
         || contains_ascii(text, "sign_and_send_pubkey")
-        || (contains_ascii(text, "load key ")
-            && (contains_ascii(text, ": invalid format") || contains_ascii(text, ": permission denied")))
+        || contains_ordered_on_line(text, "load key ", ": invalid format")
+        || contains_ordered_on_line(text, "load key ", ": permission denied")
     {
         return .Auth
     }
@@ -663,7 +733,15 @@ priv fn expand_tilde_home(filepath: str, home: str) -> str {
         return home.clone()
     }
     if filepath.starts_with("~/") || filepath.starts_with("~\\") {
-        let rest = filepath[2..filepath.len()].clone()
+        // Strip repeated leading separators so `~//.ssh/id` joins under `home`, never root `/`.
+        let start: u64 = 2
+        while start < filepath.len() && (filepath.byte(start) == '/' || filepath.byte(start) == '\\') {
+            start += 1
+        }
+        if start >= filepath.len() {
+            return home.clone()
+        }
+        let rest = filepath[start..filepath.len()].clone()
         return std.path.join(home, rest)
     }
     filepath.clone()

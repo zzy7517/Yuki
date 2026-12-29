@@ -730,9 +730,24 @@ pub fn PtySession.try_exit(mut s: PtySession) -> Option<i32> needs { PtyFfi } {
     .None
 }
 
+/// Signals a single process ONLY if `/proc/<pid>/stat` still proves the exact
+/// `(pid, starttime_ticks)` identity (prevents signaling a recycled PID).
+priv fn signal_member_if_same_starttime(
+    m: SysmonProcId,
+    sig: i32,
+) -> bool needs { PtyFfi, std.sys.Fs, std.sys.Process } {
+    if sysmon_read_proc_stat(m.pid) is .Some(cur) {
+        if cur.id.starttime_ticks == m.starttime_ticks {
+            std.sys.Process.kill(m.pid.to_u64(), sig) ?? ()
+            return true
+        }
+    }
+    false
+}
+
 /// Cancels and closes the PTY, signaling the entire process group & session members
-/// (guarded by `(pid, starttime_ticks)` to prevent killing recycled PIDs), escalating
-/// to `SIGKILL` if needed, and reaping the session leader with zero orphans.
+/// (guarded by `(pid, starttime_ticks)` before BOTH soft and hard signals to prevent
+/// hitting recycled PIDs), even when `try_exit()` already reaped the session leader.
 pub fn PtySession.cancel_and_close(
     move s: PtySession,
 ) -> PtyCloseReport needs { PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -741,30 +756,49 @@ pub fn PtySession.cancel_and_close(
     let exit_code: Option<i32> = .None
     let is_exited = exited
 
-    // Snapshot session/tree members with their starttime BEFORE sending signals so
-    // any SIGKILL escalation verifies `(pid, starttime_ticks)` and never hits a recycled PID.
+    // Snapshot session/tree members with their starttime BEFORE sending signals.
+    // Even if `try_exit()` already reaped the session leader (`is_exited == true`),
+    // background jobs may still hold `pgid == pid_u32 || sid == pid_u32`.
     let members: Vec<SysmonProcId> = []
-    if !is_exited && child_starttime > 0 {
+    let leader_recycled = false
+    if child_starttime > 0 {
         let root_id = SysmonProcId { pid: pid_u32, starttime_ticks: child_starttime }
         let table = sysmon_read_proc_table()
-        for pid in table.keys_view() {
-            if pid == pid_u32 {
-                continue
+        if is_exited {
+            if table.lookup(pid_u32) is .Some(cur) {
+                if cur.id.starttime_ticks != child_starttime {
+                    leader_recycled = true
+                }
             }
-            let .Some(item) = table.lookup(pid) else { continue }
-            if proc_belongs_to_root(item, root_id, table) {
-                members.push(item.id)
+        }
+        if !leader_recycled {
+            for pid in table.keys_view() {
+                if pid == pid_u32 {
+                    continue
+                }
+                let .Some(item) = table.lookup(pid) else { continue }
+                let in_session = if !is_exited {
+                    proc_belongs_to_root(item, root_id, table)
+                } else {
+                    item.id.starttime_ticks >= child_starttime
+                        && (item.pgid == pid_u32 || item.sid == pid_u32)
+                }
+                if in_session {
+                    members.push(item.id)
+                }
             }
         }
     }
 
     let members_signaled: u64 = 0
-    if !is_exited {
+    if !is_exited || (!leader_recycled && !members.is_empty()) {
         let _ = PtyFfi.kill_group(child_pid, PTY_SIG_HUP)
         let _ = PtyFfi.kill_group(child_pid, PTY_SIG_TERM)
-        for i in 0..members.len() {
-            std.sys.Process.kill(members[i].pid.to_u64(), PTY_SIG_HUP) ?? ()
-            std.sys.Process.kill(members[i].pid.to_u64(), PTY_SIG_TERM) ?? ()
+    }
+    for i in 0..members.len() {
+        let sent_hup = signal_member_if_same_starttime(members[i], PTY_SIG_HUP)
+        let sent_term = signal_member_if_same_starttime(members[i], PTY_SIG_TERM)
+        if sent_hup || sent_term {
             members_signaled += 1
         }
     }
@@ -774,34 +808,42 @@ pub fn PtySession.cancel_and_close(
     let code_out: Vec<i32> = [0]
     let sig_out: Vec<i32> = [0]
     let soft_deadline = std.sys.Clock.now() + 250_000_000u64
-    while !is_exited {
-        let rc = PtyFfi.try_wait(child_pid, mut code_out.slice_mut(0, 1), mut sig_out.slice_mut(0, 1))
-        if rc == 1 {
-            is_exited = true
-            exit_code = .Some(if sig_out[0] != 0 { 128 + sig_out[0] } else { code_out[0] })
-            break
+    loop {
+        if !is_exited {
+            let rc = PtyFfi.try_wait(child_pid, mut code_out.slice_mut(0, 1), mut sig_out.slice_mut(0, 1))
+            if rc == 1 {
+                is_exited = true
+                exit_code = .Some(if sig_out[0] != 0 { 128 + sig_out[0] } else { code_out[0] })
+            } else if rc < 0 {
+                is_exited = true
+            }
         }
-        if rc < 0 {
-            is_exited = true
+        let any_member_alive = for i in 0..members.len() {
+            let m = members[i]
+            if sysmon_read_proc_stat(m.pid) is .Some(cur) {
+                if cur.id.starttime_ticks == m.starttime_ticks {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if is_exited && !any_member_alive {
             break
         }
         if std.sys.Clock.now() >= soft_deadline {
             break
         }
         std.sys.Clock.sleep(std.time.millis(10))
+        continue
     }
 
-    if !is_exited {
+    if !is_exited || (!leader_recycled && !members.is_empty()) {
         let _ = PtyFfi.kill_group(child_pid, PTY_SIG_KILL)
     }
     // PID-reuse-safe SIGKILL escalation for any still-living session member.
     for i in 0..members.len() {
-        let m = members[i]
-        if sysmon_read_proc_stat(m.pid) is .Some(cur) {
-            if cur.id.starttime_ticks == m.starttime_ticks {
-                std.sys.Process.kill(m.pid.to_u64(), PTY_SIG_KILL) ?? ()
-            }
-        }
+        let _ = signal_member_if_same_starttime(members[i], PTY_SIG_KILL)
     }
 
     let hard_deadline = std.sys.Clock.now() + 1_200_000_000u64
@@ -822,7 +864,7 @@ pub fn PtySession.cancel_and_close(
         std.sys.Clock.sleep(std.time.millis(10))
     }
 
-    let reaped = wait_pid_gone(pid_u32, 1000)
+    let reaped = if leader_recycled { true } else { wait_pid_gone(pid_u32, 1000) }
     PtyCloseReport {
         child_pid: pid_u32,
         exit_code,

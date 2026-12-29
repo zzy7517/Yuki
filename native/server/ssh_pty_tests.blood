@@ -46,6 +46,18 @@ test "ssh config, Include directive, and ssh -G parsing match OpenSSH rules" {
     assert g.strict_host_key_checking == .Yes
     let .Some(kh) = g.known_hosts_files else { assert false; return }
     assert kh.len() == 2 && kh[0] == "~/.ssh/kh1" && kh[1] == "/etc/kh2"
+
+    // Regression: `~//...` and `~///` must keep `home` prefix (never drop to `/...`).
+    let slash_cfg = ssh_parse_config(
+        "Host slash\n  IdentityFile ~//.ssh/id_ed25519\nHost onlyhome\n  IdentityFile ~///\n",
+        "/home/alice",
+    )
+    assert slash_cfg.len() == 2
+    assert slash_cfg[0].identity_file == .Some("/home/alice/.ssh/id_ed25519")
+    assert slash_cfg[1].identity_file == .Some("/home/alice")
+    let slash_g = ssh_parse_g_output("identityfile ~//.ssh/id_ed25519\n", "/home/alice")
+    assert slash_g.identity_files.len() == 1
+    assert slash_g.identity_files[0] == "/home/alice/.ssh/id_ed25519"
 }
 
 test "ssh ready clock stays running across expired() polls (Postmortem 127) and pauses for askpass" {
@@ -114,7 +126,14 @@ test "ssh generation fence ignores stale disconnect (Postmortem 083), separates 
 
     // Failure classification and retry policy: auth and host-key NEVER retry; 9th attempt exhausts.
     assert ssh_classify_failure("Permission denied (publickey).") == .Auth
+    assert ssh_classify_failure("Permission denied (publickey,password).") == .Auth
+    // Non-auth parenthesized errors (e.g. ProxyCommand `os error 13`) MUST NOT be classified as Auth.
+    assert ssh_classify_failure("ProxyCommand failed: Permission denied (os error 13)") == .Other
     assert ssh_classify_failure("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!") == .HostKey
+    assert ssh_classify_failure("Offending ED25519 key in /tmp/known_hosts:1") == .HostKey
+    assert ssh_classify_failure("No ECDSA host key is known for devbox") == .HostKey
+    // Unrelated phrases containing "no" and "host key is known" or "offending" MUST NOT false-positive.
+    assert ssh_classify_failure("no extra error; offending line in proxy") == .Other
     assert ssh_classify_failure("ssh: connect to host box port 22: Connection refused") == .Refused
     assert !ssh_is_retryable_kind(.Auth)
     assert !ssh_is_retryable_kind(.HostKey)
@@ -216,5 +235,133 @@ test "real native Linux PTY stdin/stdout, TIOCSWINSZ resize, orphan-free cancel,
         assert r.sysmon_pid_reuse_rejected
         assert r.sysmon_machine_cores >= 1
         assert r.sysmon_machine_mem_total > 0
+    }
+}
+
+test "pty closes inherited non-CLOEXEC FDs across fork/execve" {
+    provide { std.sys.Host, PtyFfi, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-fdleak")?
+        defer tmp.close_quiet()
+        let sentinel = std.path.join(tmp.path(), "sentinel.txt")
+        let fd = std.sys.Fs.open(sentinel, .ReadWriteCreate)?
+        let raw = std.os.into_raw(move fd)
+        // Explicitly clear FD_CLOEXEC so this FD WOULD leak without child FD hygiene.
+        let _ = std.os.Libc.fcntl(raw, std.os.F_SETFD, 0)?
+        let script = "if [ -e /proc/$$/fd/$raw ]; then printf 'FD_LEAKED\\n'; else printf 'FD_CLOSED\\n'; fi"
+        let pty = PtySession.spawn("/bin/sh", ["-c", script], tmp.path(), 80, 24)?
+        let out = std.bytes.Bytes.with_capacity(256)
+        let deadline = std.sys.Clock.now() + 3_000_000_000u64
+        let read_err: Option<ServerError> = try {
+            loop {
+                match pty.read_within(mut out, 50)? {
+                    .Data { .. } | .Timeout => {
+                        if std.sys.Clock.now() >= deadline {
+                            break
+                        }
+                        continue
+                    },
+                    .Eof => break,
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        let _ = pty.cancel_and_close()
+        std.sys.Fs.close_quiet(std.os.from_raw(raw))
+        if read_err is .Some(err) {
+            fail err
+        }
+        let text = out.into_str_lossy()
+        assert text.contains("FD_CLOSED")
+        assert !text.contains("FD_LEAKED")
+    }
+}
+
+test "pty cancel_and_close reaps background grandchild even after try_exit() reaps leader" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-exited-gc")?
+        defer tmp.close_quiet()
+        let pty = PtySession.spawn(
+            "/bin/sh",
+            ["-c", r#"sleep 60 & gpid=$!; printf 'GC:%s\n' "$gpid"; exit 0"#],
+            tmp.path(),
+            80,
+            24,
+        )?
+        // Read grandchild PID from PTY output.
+        let out = std.bytes.Bytes.with_capacity(256)
+        let deadline = std.sys.Clock.now() + 3_000_000_000u64
+        let read_err: Option<ServerError> = try {
+            loop {
+                let s_now = out.clone().into_str_lossy()
+                if s_now.contains("GC:") && s_now.contains("\n") {
+                    break
+                }
+                if std.sys.Clock.now() >= deadline {
+                    break
+                }
+                match pty.read_within(mut out, 50)? {
+                    .Data { .. } | .Timeout => continue,
+                    .Eof => break,
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if read_err is .Some(err) {
+            let _ = pty.cancel_and_close()
+            fail err
+        }
+        let text = out.into_str_lossy()
+        let gc_pid: u32 = 0
+        let i: u64 = 0
+        while i + 3 < text.len() {
+            if text.byte(i) == 'G' && text.byte(i + 1) == 'C' && text.byte(i + 2) == ':' {
+                let ds = i + 3
+                let de = ds
+                while de < text.len() && text.byte(de) >= '0' && text.byte(de) <= '9' {
+                    de += 1
+                }
+                if de > ds {
+                    let parsed: Option<u64> = try {
+                        .Some(std.num.parse_u64(text[ds..de])?)
+                    } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => .None,
+                    }
+                    if parsed is .Some(v) {
+                        gc_pid = v.to_u32()
+                        break
+                    }
+                }
+            }
+            i += 1
+        }
+
+        // Wait until try_exit() reaps the leader FIRST (setting s.exited = true).
+        let exit_code: Option<i32> = .None
+        let drain = std.bytes.Bytes.with_capacity(64)
+        let exit_deadline = std.sys.Clock.now() + 3_000_000_000u64
+        while std.sys.Clock.now() < exit_deadline {
+            if pty.try_exit() is .Some(c) {
+                exit_code = .Some(c)
+                break
+            }
+            let _ = try { pty.read_within(mut drain, 20)? } catch { ServerError.Io { .. } | ServerError.Sqlite { .. } | ServerError.Framing { .. } | ServerError.Timeout { .. } | ServerError.Cancelled { .. } | ServerError.Process { .. } | ServerError.InvalidArg { .. } | ServerError.Assertion { .. } => PtyReadOutcome.Timeout }
+        }
+        let gc_alive_before_close = gc_pid > 1 && !pid_is_gone(gc_pid)
+
+        // cancel_and_close() MUST still discover and reap the surviving background grandchild.
+        let rep = pty.cancel_and_close()
+        let gc_gone = if gc_pid > 1 { wait_pid_gone(gc_pid, 1500) } else { false }
+        if gc_pid > 1 && !gc_gone {
+            std.sys.Process.kill(gc_pid.to_u64(), 9) ?? ()
+        }
+        assert gc_pid > 1
+        assert exit_code == .Some(0)
+        assert gc_alive_before_close
+        assert rep.reaped
+        assert gc_gone
     }
 }
