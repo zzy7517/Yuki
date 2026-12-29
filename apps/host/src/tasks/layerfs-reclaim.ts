@@ -123,11 +123,6 @@ export async function reclaimMachineLayerSlots(
   let touched = false;
   let freed = 0;
 
-  const claimedByPath = new Map<string, ClaimedLayerWorktree>();
-  for (const one of claimed) {
-    claimedByPath.set(one.path, one);
-  }
-
   const handledClaimed = new Set<string>();
   const handledSlotPaths = new Set<string>();
 
@@ -240,17 +235,31 @@ export async function reclaimMachineLayerSlots(
     if (!slot.ghost || slotOwnedByOtherHost(slot)) {
       continue;
     }
-    const owner =
-      slot.claimedPath !== undefined
-        ? claimedByPath.get(slot.claimedPath)
-        : undefined;
+    const owner = liveClaimed().find(
+      (item) =>
+        (slot.claimedPath !== undefined && item.path === slot.claimedPath) ||
+        (slot.path !== "" && item.path === slot.path),
+    );
     if (owner !== undefined) {
       const key = taskKey(owner.task.id, owner.directoryId);
       handledClaimed.add(key);
+      if (slot.path !== "") {
+        handledSlotPaths.add(slot.path);
+      }
+      // If this slot was not bound to this exact task when the inventory was captured, a task may
+      // have mounted and claimed the path since the scan; require it to be finished too.
+      const initiallyOwnedBySameTask =
+        slot.claimedPath !== undefined &&
+        claimed.some(
+          (item) =>
+            item.path === slot.claimedPath &&
+            item.task.id === owner.task.id &&
+            item.directoryId === owner.directoryId,
+        );
       rows.push(
         slot.retained
           ? skipRow(key, "retained")
-          : await unmountClaimed(owner, false),
+          : await unmountClaimed(owner, !initiallyOwnedBySameTask),
       );
     } else {
       if (slot.path !== "") {

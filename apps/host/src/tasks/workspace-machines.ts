@@ -1,3 +1,4 @@
+import type { ParamsOf } from "@yuki/remote-protocol";
 import type { TasksDeps } from "./dependencies";
 import type { WorkspaceMachine } from "./cleanup";
 import { gitHere } from "./workspace";
@@ -10,12 +11,42 @@ import {
   unmountLayer,
 } from "@yuki/reposcan";
 
+type LocalTakeInput = Parameters<typeof takeAwayWorktree>[1] & {
+  readonly keepIgnoredFiles?: boolean | undefined;
+};
+
+type RemoteTakeParams = ParamsOf<"worktree.remove"> & {
+  readonly keepIgnoredFiles?: boolean;
+};
+
+export interface WorkspaceMachinesDeps<
+  TRecord = ReturnType<NonNullable<TasksDeps["ssh"]>["list"]>[number],
+> {
+  readonly primary: Pick<TasksDeps["primary"], "id" | "name">;
+  readonly worktreesDir: string;
+  readonly git?: string | undefined;
+  readonly ssh?:
+    | {
+        list(): readonly TRecord[];
+        machineView(record: TRecord): {
+          readonly id: string;
+          readonly name: string;
+          readonly status: string;
+        };
+        worktree: NonNullable<TasksDeps["ssh"]>["worktree"];
+        program: NonNullable<TasksDeps["ssh"]>["program"];
+      }
+    | undefined;
+}
+
 /**
  * The machines the worktrees are on, as the cleanup asks of them: this one, whose git is asked
  * here in a child process, and every SSH host, whose git its remote program asks by the same
  * rules (`apps/remote`). A host that is not linked says so, and nothing is asked of it.
  */
-export function workspaceMachines(deps: TasksDeps): WorkspaceMachine[] {
+export function workspaceMachines<TRecord>(
+  deps: WorkspaceMachinesDeps<TRecord>,
+): WorkspaceMachine[] {
   const git = gitHere(deps.git ?? GIT);
   const root = deps.worktreesDir;
   const out: WorkspaceMachine[] = [
@@ -35,7 +66,7 @@ export function workspaceMachines(deps: TasksDeps): WorkspaceMachine[] {
       },
       leftovers: worktreeInventory.bind(undefined, root),
       take: async (input) => {
-        const result = await takeAwayWorktree(git, {
+        const params: LocalTakeInput = {
           path: input.path,
           ...(input.projectPath === undefined
             ? {}
@@ -44,7 +75,11 @@ export function workspaceMachines(deps: TasksDeps): WorkspaceMachine[] {
           ...(input.base === undefined ? {} : { base: input.base }),
           ...(input.discardChanges === true ? { discardChanges: true } : {}),
           ...(input.deleteBranch === true ? { deleteBranch: true } : {}),
-        });
+          ...(input.keepIgnoredFiles === true
+            ? { keepIgnoredFiles: true }
+            : {}),
+        };
+        const result = await takeAwayWorktree(git, params);
         return result;
       },
       // Asked of git again here, as the remote program asks on its own machine: nothing git can
@@ -94,7 +129,7 @@ export function workspaceMachines(deps: TasksDeps): WorkspaceMachine[] {
         return inventory;
       },
       take: async (input) => {
-        const answer = await ssh.worktree(id, "worktree.remove", {
+        const params: RemoteTakeParams = {
           path: input.path,
           ...(input.projectPath === undefined
             ? {}
@@ -103,17 +138,28 @@ export function workspaceMachines(deps: TasksDeps): WorkspaceMachine[] {
           ...(input.base === undefined ? {} : { base: input.base }),
           ...(input.discardChanges === true ? { discardChanges: true } : {}),
           ...(input.deleteBranch === true ? { deleteBranch: true } : {}),
-        });
-        // The program's words are the rule's own (`WorktreeTaking`): kept for work not committed,
-        // gone, or not there. A worktree it kept is the one way of `kept`.
-        const result: unknown = answer.result;
-        if (result === "kept") {
-          return { result: "kept", why: "uncommitted" };
+          ...(input.keepIgnoredFiles === true
+            ? { keepIgnoredFiles: true }
+            : {}),
+        };
+        const answer: {
+          readonly result: unknown;
+          readonly why?: unknown;
+          readonly branch?: unknown;
+        } = await ssh.worktree(id, "worktree.remove", params);
+        // The program's words are the rule's own (`WorktreeTaking`): kept for uncommitted work or
+        // protected ignored files, gone, or not there.
+        if (answer.result === "kept") {
+          return {
+            result: "kept",
+            why:
+              answer.why === "ignored-files" ? "ignored-files" : "uncommitted",
+          };
         }
-        if (result === "absent") {
+        if (answer.result === "absent") {
           return { result: "absent" };
         }
-        if (result !== "removed") {
+        if (answer.result !== "removed") {
           throw new Error(`${view.name} did not take ${input.path} away`);
         }
         return {

@@ -16,6 +16,8 @@ import type { WorktreeFacts } from "@yuki/reposcan";
 import { describe, expect, it, vi } from "vitest";
 import { until } from "./client";
 import { WorkspaceCleanup, type WorkspaceMachine } from "../src/tasks/cleanup";
+import { reclaimMachineLayerSlots } from "../src/tasks/layerfs-reclaim";
+import { workspaceMachines } from "../src/tasks/workspace-machines";
 import type { ProjectRecord } from "../src/projects";
 import type { TaskRecord } from "../src/tasks/store";
 
@@ -1426,5 +1428,419 @@ describe("the rules at work against a machine", () => {
       skippedOther: 0,
       failed: 0,
     });
+  });
+
+  it("prevents concurrent manual cleanup from double-taking or releasing another caller's #taking lock early", async () => {
+    const gate = latch();
+    const here = machine("here", async () => clean);
+    here.take = async (input) => {
+      here.taken.push(input);
+      // Only block the first take() so a buggy second caller that slips through would finish and
+      // release the first caller's `#taking` lock early.
+      if (here.taken.length === 1) {
+        await gate.wait;
+      }
+      return { result: "removed", branch: "none" };
+    };
+    const { cleanup, asked } = yard({ machines: [here] });
+
+    const first = cleanup.remove([KEY]);
+    await until(
+      () => here.taken.length === 1,
+      "first manual cleanup to enter take()",
+    );
+    expect(cleanup.taking("t1")).toBe(true);
+    expect(asked).toEqual([]);
+
+    // Concurrent second manual cleanup on the same task must not call take(),
+    // must not delete #taking, and must not emit settled early.
+    const second = await cleanup.remove([KEY]);
+    expect(second).toEqual({
+      rows: [{ key: KEY, outcome: "kept", cause: "run-going" }],
+    });
+    expect(here.taken).toHaveLength(1);
+    expect(cleanup.taking("t1")).toBe(true);
+    expect(asked).toEqual([]);
+
+    gate.open();
+    expect(await first).toEqual({
+      rows: [{ key: KEY, outcome: "removed", branch: "none" }],
+    });
+    expect(cleanup.taking("t1")).toBe(false);
+    expect(asked).toEqual(["clearWorktree t1 p1", "letGo t1", "settled t1"]);
+  });
+
+  it("keeps #taking lock intact across interleaved automatic and manual cleanup on the same task", async () => {
+    const blockFirstTake = (gate: { wait: Promise<void> }): Machine => {
+      const m = machine("here", async () => clean);
+      m.take = async (input) => {
+        m.taken.push(input);
+        if (m.taken.length === 1) {
+          await gate.wait;
+        }
+        return { result: "removed", branch: "none" };
+      };
+      return m;
+    };
+
+    // 1. Automatic cleanup holds #taking while manual cleanup arrives concurrently.
+    const autoGate = latch();
+    const autoMachine = blockFirstTake(autoGate);
+    const autoYard = yard({ machines: [autoMachine] });
+
+    const autoRun = autoYard.run();
+    await until(
+      () => autoMachine.taken.length === 1,
+      "automatic cleanup to enter take()",
+    );
+    expect(autoYard.cleanup.taking("t1")).toBe(true);
+
+    const manualDuringAuto = await autoYard.remove();
+    expect(manualDuringAuto).toEqual({
+      rows: [{ key: KEY, outcome: "kept", cause: "run-going" }],
+    });
+    expect(autoMachine.taken).toHaveLength(1);
+    expect(autoYard.cleanup.taking("t1")).toBe(true);
+    expect(autoYard.asked).toEqual([]);
+
+    autoGate.open();
+    const autoFinished = await autoRun;
+    expect(autoFinished.counts).toEqual({ removed: 1, kept: 0, failed: 0 });
+    expect(autoYard.cleanup.taking("t1")).toBe(false);
+    expect(autoYard.asked).toEqual([
+      "clearWorktree t1 p1",
+      "letGo t1",
+      "settled t1",
+    ]);
+
+    // 2. Manual cleanup holds #taking while automatic cleanup arrives concurrently.
+    const manualGate = latch();
+    const manualMachine = blockFirstTake(manualGate);
+    const manualYard = yard({ machines: [manualMachine] });
+
+    const manualRemove = manualYard.remove();
+    await until(
+      () => manualMachine.taken.length === 1,
+      "manual cleanup to enter take()",
+    );
+    expect(manualYard.cleanup.taking("t1")).toBe(true);
+
+    const autoDuringManual = await manualYard.run();
+    expect(autoDuringManual).toMatchObject({
+      counts: { removed: 0, kept: 1, failed: 0 },
+      rows: [
+        { key: KEY, outcome: "kept", cause: "run-going", rule: "finished" },
+      ],
+    });
+    expect(manualMachine.taken).toHaveLength(1);
+    expect(manualYard.cleanup.taking("t1")).toBe(true);
+    expect(manualYard.asked).toEqual([]);
+
+    manualGate.open();
+    expect(await manualRemove).toEqual({
+      rows: [{ key: KEY, outcome: "removed", branch: "none" }],
+    });
+    expect(manualYard.cleanup.taking("t1")).toBe(false);
+    expect(manualYard.asked).toEqual([
+      "clearWorktree t1 p1",
+      "letGo t1",
+      "settled t1",
+    ]);
+  });
+
+  it("re-checks live claimed ownership in LayerFS ghost branch before unmounting", async () => {
+    const ghostPath1 = "/worktrees/task-1";
+    const ghostPath2 = "/worktrees/task-2";
+    const runningTask = doneTask({
+      id: "t1",
+      number: 1,
+      status: "in_progress",
+      workspaces: [{ directoryId: "p1", path: ghostPath1, branch: "yuki/1" }],
+    });
+    const unmountCalls: string[] = [];
+
+    // 1. Initial claimed is empty, but live getClaimed() now shows a running task at ghostPath1.
+    const direct = await reclaimMachineLayerSlots({
+      machine: {
+        id: "dev",
+        unmountLayer: async (path) => {
+          unmountCalls.push(path);
+          return { outcome: "unmounted" };
+        },
+      },
+      tasks: [runningTask],
+      getTasks: () => [runningTask],
+      claimed: [],
+      getClaimed: () => [
+        {
+          task: runningTask,
+          directoryId: "p1",
+          path: ghostPath1,
+          branch: "yuki/1",
+        },
+      ],
+      inventory: {
+        leftovers: [],
+        layerSlotEntries: [
+          {
+            workspace: "host:w1",
+            branch: "w1",
+            path: ghostPath1,
+            directoryId: "p1",
+            ghost: true,
+            retained: false,
+          },
+        ],
+      },
+      stopAfterFreeingOne: false,
+      hasDirectory: (directoryId) => directoryId === "p1",
+      running: (taskId) => taskId === "t1",
+      isTaking: () => false,
+      beginTake: () => {},
+      endTake: () => {},
+      onUnmountedClaimed: () => {},
+      onClearMountedFlag: () => {},
+      warn: () => {},
+    });
+
+    expect(unmountCalls).toEqual([]);
+    expect(direct.touched).toBe(false);
+    expect(direct.rows).toEqual([
+      {
+        key: "task:t1:p1",
+        machineId: "dev",
+        outcome: "skipped",
+        reason: "running",
+      },
+    ]);
+
+    // 2. Across await unmountLayer(ghostPath1), a new active task claims ghostPath2.
+    const activeTask2 = doneTask({
+      id: "t2",
+      number: 2,
+      status: "in_progress",
+      workspaces: [{ directoryId: "p1", path: ghostPath2, branch: "yuki/2" }],
+    });
+    const liveClaimedList: {
+      task: TaskRecord;
+      directoryId: string;
+      path: string;
+      branch: string | null;
+    }[] = [];
+    const acrossAwaitCalls: string[] = [];
+
+    const acrossAwait = await reclaimMachineLayerSlots({
+      machine: {
+        id: "dev",
+        unmountLayer: async (path) => {
+          acrossAwaitCalls.push(path);
+          if (path === ghostPath1) {
+            liveClaimedList.push({
+              task: activeTask2,
+              directoryId: "p1",
+              path: ghostPath2,
+              branch: "yuki/2",
+            });
+          }
+          return { outcome: "unmounted" };
+        },
+      },
+      tasks: [],
+      getTasks: () => (liveClaimedList.length > 0 ? [activeTask2] : []),
+      claimed: [],
+      getClaimed: () => liveClaimedList,
+      inventory: {
+        leftovers: [],
+        layerSlotEntries: [
+          {
+            workspace: "host:w1",
+            branch: "w1",
+            path: ghostPath1,
+            directoryId: "p1",
+            ghost: true,
+            retained: false,
+          },
+          {
+            workspace: "host:w2",
+            branch: "w2",
+            path: ghostPath2,
+            directoryId: "p1",
+            ghost: true,
+            retained: false,
+          },
+        ],
+      },
+      stopAfterFreeingOne: false,
+      hasDirectory: (directoryId) => directoryId === "p1",
+      running: () => false,
+      isTaking: () => false,
+      beginTake: () => {},
+      endTake: () => {},
+      onUnmountedClaimed: () => {},
+      onClearMountedFlag: () => {},
+      warn: () => {},
+    });
+
+    expect(acrossAwaitCalls).toEqual([ghostPath1]);
+    expect(acrossAwait.rows).toEqual([
+      {
+        key: `leftover:dev:${ghostPath1}`,
+        machineId: "dev",
+        outcome: "unmounted",
+      },
+      {
+        key: "task:t2:p1",
+        machineId: "dev",
+        outcome: "skipped",
+        reason: "running",
+      },
+    ]);
+  });
+
+  it("forwards keepIgnoredFiles policy to machine.take and preserves workspace when .env.local appears before take executes", async () => {
+    const envAppearsAfterInspect = (): Machine => {
+      const m = machine("here", async () => clean);
+      m.take = async (input) => {
+        m.taken.push(input);
+        // Simulate `.env.local` created after safety inspect() and before take() runs:
+        // only when `keepIgnoredFiles: true` is forwarded does take() refuse deletion.
+        if (input.keepIgnoredFiles === true) {
+          return { result: "kept", why: "ignored-files" };
+        }
+        return { result: "removed", branch: "none" };
+      };
+      return m;
+    };
+
+    // 1. Automatic cleanup with default keepIgnoredFiles: true preserves the workspace.
+    const autoMachine = envAppearsAfterInspect();
+    const autoYard = yard({ machines: [autoMachine] });
+    const autoRes = await autoYard.run();
+    expect(autoMachine.taken).toHaveLength(1);
+    expect(autoMachine.taken[0]?.keepIgnoredFiles).toBe(true);
+    expect(autoRes).toMatchObject({
+      counts: { removed: 0, kept: 1, failed: 0 },
+      rows: [
+        {
+          key: KEY,
+          outcome: "kept",
+          cause: "ignored-files",
+          rule: "finished",
+        },
+      ],
+    });
+    // Worktree is preserved: clearWorktree & letGo must NOT be called.
+    expect(autoYard.asked).toEqual(["settled t1"]);
+
+    // 2. Manual cleanup forwards keepIgnoredFiles unless discardIgnoredFiles: true is passed.
+    const manualMachine = envAppearsAfterInspect();
+    const manualYard = yard({ machines: [manualMachine] });
+    expect(await manualYard.remove()).toEqual({
+      rows: [{ key: KEY, outcome: "kept", cause: "ignored-files" }],
+    });
+    expect(manualMachine.taken).toHaveLength(1);
+    expect(manualMachine.taken[0]?.keepIgnoredFiles).toBe(true);
+    expect(manualYard.asked).toEqual(["settled t1"]);
+
+    expect(await manualYard.remove({ discardIgnoredFiles: true })).toEqual({
+      rows: [{ key: KEY, outcome: "removed", branch: "none" }],
+    });
+    expect(manualMachine.taken).toHaveLength(2);
+    expect(manualMachine.taken[1]?.keepIgnoredFiles).toBeUndefined();
+    expect(manualYard.asked).toEqual([
+      "settled t1",
+      "clearWorktree t1 p1",
+      "letGo t1",
+      "settled t1",
+    ]);
+
+    // 3. Manual leftover cleanup also forwards keepIgnoredFiles and keeps with ignored-files cause.
+    const leftoverPath = "/worktrees/p1/leftover-env";
+    const leftoverKey = `leftover:here:${leftoverPath}`;
+    const leftoverMachine = envAppearsAfterInspect();
+    leftoverMachine.leftovers = async () => ({
+      leftovers: [{ path: leftoverPath, projectId: "p1", number: 77 }],
+    });
+    const leftoverYard = yard({ machines: [leftoverMachine], tasks: [] });
+    await leftoverYard.cleanup.scan();
+    expect(await leftoverYard.cleanup.remove([leftoverKey])).toEqual({
+      rows: [{ key: leftoverKey, outcome: "kept", cause: "ignored-files" }],
+    });
+    expect(leftoverMachine.taken).toHaveLength(1);
+    expect(leftoverMachine.taken[0]?.keepIgnoredFiles).toBe(true);
+
+    // 4. When keepIgnoredFiles setting is off, automatic cleanup does not set keepIgnoredFiles.
+    const offMachine = envAppearsAfterInspect();
+    const offYard = yard({
+      machines: [offMachine],
+      settings: { keepIgnoredFiles: false },
+    });
+    const offRes = await offYard.run();
+    expect(offRes.counts).toEqual({
+      removed: 1,
+      kept: 0,
+      failed: 0,
+    });
+    expect(offMachine.taken).toHaveLength(1);
+    expect(offMachine.taken[0]?.keepIgnoredFiles).toBeUndefined();
+  });
+
+  it("forwards keepIgnoredFiles and maps kept-for-ignored-files reply across workspaceMachines SSH adapter", async () => {
+    const rpcCalls: {
+      id: string;
+      method: string;
+      params: Record<string, unknown>;
+    }[] = [];
+    let reply: Record<string, unknown> = {
+      result: "kept",
+      why: "ignored-files",
+    };
+
+    const worktreeMock = vi.fn();
+    worktreeMock.mockImplementation(
+      async (id: string, method: string, params: Record<string, unknown>) => {
+        rpcCalls.push({ id, method, params });
+        return reply;
+      },
+    );
+
+    const machines = workspaceMachines({
+      primary: { id: "local", name: "Local" },
+      worktreesDir: "/worktrees",
+      ssh: {
+        list: () => [{ id: "ssh-1" }],
+        machineView: () => ({ id: "ssh-1", name: "Remote", status: "online" }),
+        worktree: worktreeMock,
+        program: () => null,
+      },
+    });
+
+    const remote = expectPresent(machines.find((m) => m.id === "ssh-1"));
+    const keptIgnored = await remote.take({
+      path: "/remote/wt/task-1",
+      projectPath: "/remote/repo",
+      keepIgnoredFiles: true,
+    });
+    expect(rpcCalls).toEqual([
+      {
+        id: "ssh-1",
+        method: "worktree.remove",
+        params: {
+          path: "/remote/wt/task-1",
+          projectPath: "/remote/repo",
+          keepIgnoredFiles: true,
+        },
+      },
+    ]);
+    expect(keptIgnored).toEqual({ result: "kept", why: "ignored-files" });
+
+    // Legacy remote reply `{ result: "kept" }` (without `why`) maps to uncommitted.
+    reply = { result: "kept" };
+    const keptLegacy = await remote.take({
+      path: "/remote/wt/task-1",
+      projectPath: "/remote/repo",
+    });
+    expect(rpcCalls[1]?.params).not.toHaveProperty("keepIgnoredFiles");
+    expect(keptLegacy).toEqual({ result: "kept", why: "uncommitted" });
   });
 });

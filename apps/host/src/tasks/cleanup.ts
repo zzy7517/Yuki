@@ -78,6 +78,11 @@ import type { TaskRecord, TaskStore } from "./store";
 
 /* ------------------------------------------------------------------ the machines */
 
+/** What became of taking a worktree away, including kept-for-ignored-files refusals. */
+export type WorkspaceTakeResult =
+  | WorktreeTaking
+  | { readonly result: "kept"; readonly why: "ignored-files" };
+
 /** What one machine can be asked of its worktrees. Built for this host by `tasks/index.ts`. */
 export interface WorkspaceMachine {
   readonly id: string;
@@ -100,7 +105,8 @@ export interface WorkspaceMachine {
     base?: string | undefined;
     discardChanges?: boolean | undefined;
     deleteBranch?: boolean | undefined;
-  }): Promise<WorktreeTaking>;
+    keepIgnoredFiles?: boolean | undefined;
+  }): Promise<WorkspaceTakeResult>;
   /**
    * Take away a leftover whose repository is gone (`removeDeadWorktree`), as plain files: git has
    * nothing to say of one, so nothing is checked and everything in it goes. Only when the user
@@ -1009,6 +1015,7 @@ export class WorkspaceCleanup {
               looked.facts,
               liveSettings.deleteMergedBranch,
               false,
+              false,
             );
             rows.push(row);
             if (row.outcome === "removed" && this.#layerSlots.has(machine.id)) {
@@ -1107,7 +1114,11 @@ export class WorkspaceCleanup {
       };
     }
     const running = this.#deps.running(liveOne.task.id);
-    if (view.state === "missing" && !running) {
+    if (
+      view.state === "missing" &&
+      !running &&
+      !this.#taking.has(liveOne.task.id)
+    ) {
       this.#deps.clearWorktree(liveOne.task.id, liveOne.directoryId, liveOne);
     }
     const verdict = verdictOf(
@@ -1167,6 +1178,7 @@ export class WorkspaceCleanup {
     facts: WorkspaceFactsView,
     deleteBranch: boolean,
     discardChanges: boolean,
+    discardIgnoredFiles: boolean,
   ): Promise<WorkspaceCleanupRunRow> {
     const key = taskKey(one.task.id, one.directoryId);
     // Synchronously re-verify live target identity, machine online state, and occupancy right
@@ -1184,6 +1196,7 @@ export class WorkspaceCleanup {
     if (this.#deps.running(liveOne.task.id)) {
       return { key, outcome: "kept", cause: "run-going" };
     }
+    const liveSettings = this.settings();
     if (rule !== undefined) {
       const liveVerdict = verdictOf(
         {
@@ -1199,7 +1212,7 @@ export class WorkspaceCleanup {
             hasChildren: this.#deps.hasChildren(liveOne.task.id),
             running: false,
           },
-          settings: this.settings(),
+          settings: liveSettings,
         },
         this.#now(),
       );
@@ -1207,6 +1220,17 @@ export class WorkspaceCleanup {
         return keptRow(key, liveVerdict);
       }
     }
+    // Non-reentrant lock: only the caller that acquires `#taking` may delete it and emit `settled`.
+    if (this.#taking.has(liveOne.task.id)) {
+      return {
+        key,
+        outcome: "kept",
+        cause: "run-going",
+        ...(rule === undefined ? {} : { rule }),
+      };
+    }
+    const keepIgnoredFiles =
+      liveSettings.keepIgnoredFiles && !discardIgnoredFiles;
     this.#taking.add(liveOne.task.id);
     try {
       const took = await liveMachine.take({
@@ -1215,6 +1239,7 @@ export class WorkspaceCleanup {
         ...(liveOne.branch === null ? {} : { branch: liveOne.branch }),
         ...(liveOne.base === null ? {} : { base: liveOne.base }),
         ...(discardChanges ? { discardChanges: true } : {}),
+        ...(keepIgnoredFiles ? { keepIgnoredFiles: true } : {}),
         ...(deleteBranch && ownsBranch(liveOne, facts)
           ? { deleteBranch: true }
           : {}),
@@ -1223,7 +1248,7 @@ export class WorkspaceCleanup {
         return {
           key,
           outcome: "kept",
-          cause: "uncommitted",
+          cause: took.why,
           ...(rule === undefined ? {} : { rule }),
         };
       }
@@ -1562,6 +1587,7 @@ export class WorkspaceCleanup {
       looked.facts,
       options.deleteBranches === true,
       discard,
+      options.discardIgnoredFiles === true,
     );
   }
 
@@ -1635,13 +1661,16 @@ export class WorkspaceCleanup {
         return { key, outcome: "failed", error: said };
       }
     }
+    const keepIgnoredFiles =
+      liveSettings.keepIgnoredFiles && options.discardIgnoredFiles !== true;
     try {
       const took = await liveMachine.take({
         path: leftover.path,
         ...(discard ? { discardChanges: true } : {}),
+        ...(keepIgnoredFiles ? { keepIgnoredFiles: true } : {}),
       });
       if (took.result === "kept") {
-        return { key, outcome: "kept", cause: "uncommitted" };
+        return { key, outcome: "kept", cause: took.why };
       }
       this.#forgetLeftover(key, leftover);
       return {
