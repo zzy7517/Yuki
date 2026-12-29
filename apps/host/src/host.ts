@@ -20,7 +20,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import type { Runtime } from "@botiverse/oar";
+import type { Runtime } from "./sessions/runtime-contracts";
 import type { UpgradeBusy, UpgradeRemoteView } from "@yuki/client-contracts";
 import { createAccess, isLoopback } from "./access";
 import { Agents } from "./agents";

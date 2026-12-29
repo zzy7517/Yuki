@@ -1,4 +1,4 @@
-import type { McpServer, Runtime, Session } from "@botiverse/oar";
+import type { McpServer, Runtime, Session } from "./runtime-contracts";
 import type { SessionMcp } from "@yuki/machine-library/mcp/session";
 import { promptEvents } from "./prompt-events";
 import type { RemoteRuntimes, Taken } from "../ssh/runtimes";

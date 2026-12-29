@@ -1,6 +1,6 @@
 /** One native child's sanitized step history. sourceSeq belongs to the
  * transport and may reset on reconnect; seq here tracks visible changes. */
-import type { Event } from "@botiverse/oar";
+import type { Event } from "./runtime-contracts";
 import type {
   NativeChildStep,
   NativeChildTruncationReason,

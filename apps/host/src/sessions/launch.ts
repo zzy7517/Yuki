@@ -1,14 +1,14 @@
 /** Pick only the options this runtime supports. */
 import {
   installedSessionCapabilities,
-  UnsupportedOptionError,
+  isUnsupportedOptionError,
   type AvailableInstallation,
   type McpServer,
   type RefusedSessionOptions,
   type Runtime,
   type Session,
   type SessionOptions,
-} from "@botiverse/oar";
+} from "./runtime-contracts";
 import {
   applyProfileEnvOverlay,
   bugReviewRuntimeOptions,
@@ -67,11 +67,9 @@ export function refusalsOf(
   installation: AvailableInstallation,
 ): RefusedSessionOptions {
   const declared = runtime.sessionCapabilities;
-  // The helper reads only these members; its parameter asks for a `sessionCapabilities` that a
-  // runtime built without `defineRuntime` may lack.
   return declared === undefined
     ? (runtime.refusedSessionOptions ?? {})
-    : (installedSessionCapabilities(runtime as never, installation)
+    : (installedSessionCapabilities(runtime, installation)
         .refusedSessionOptions ?? {});
 }
 
@@ -522,7 +520,7 @@ export class SessionLauncher {
         const refusedEnv =
           options.canDropOptionalEnv &&
           kept.env &&
-          error instanceof UnsupportedOptionError &&
+          isUnsupportedOptionError(error) &&
           error.option === "env";
         if (refusedEnv) {
           kept.env = false;
@@ -544,7 +542,7 @@ export class SessionLauncher {
         const refusedEffort =
           kept.effort &&
           effort !== undefined &&
-          (error instanceof UnsupportedOptionError
+          (isUnsupportedOptionError(error)
             ? error.option === "effort"
             : error instanceof Error && error.message.includes(effort));
         if (refusedEffort) {
@@ -558,7 +556,7 @@ export class SessionLauncher {
         // it was opened with, and a new one is told them in the turn's words instead.
         const refusedCleanup =
           kept.endTurnProcessesOnAbort &&
-          error instanceof UnsupportedOptionError &&
+          isUnsupportedOptionError(error) &&
           error.option === "endTurnProcessesOnAbort";
         if (refusedCleanup) {
           kept.endTurnProcessesOnAbort = false;
@@ -569,7 +567,7 @@ export class SessionLauncher {
         }
         const refusedDirectories =
           kept.additionalDirectories &&
-          error instanceof UnsupportedOptionError &&
+          isUnsupportedOptionError(error) &&
           error.option === "additionalDirectories";
         if (refusedDirectories) {
           kept.additionalDirectories = false;
@@ -580,7 +578,7 @@ export class SessionLauncher {
         }
         const refusedGoals =
           kept.goals &&
-          error instanceof UnsupportedOptionError &&
+          isUnsupportedOptionError(error) &&
           error.option === "goals";
         if (refusedGoals) {
           kept.goals = false;
@@ -591,7 +589,7 @@ export class SessionLauncher {
         }
         const refusedQuestions =
           kept.userQuestions &&
-          error instanceof UnsupportedOptionError &&
+          isUnsupportedOptionError(error) &&
           error.option === "userQuestions";
         if (refusedQuestions) {
           kept.userQuestions = false;
@@ -603,7 +601,7 @@ export class SessionLauncher {
         const refusedInstructions =
           kept.appendSystemPrompt &&
           options.instructed &&
-          error instanceof UnsupportedOptionError &&
+          isUnsupportedOptionError(error) &&
           error.option === "appendSystemPrompt";
         if (!refusedInstructions) {
           throw error;

@@ -14,7 +14,7 @@
  * What is taken, what is refused, and the reasons are kept on the session's row.
  */
 import { contextReason, type ContextReading } from "@yuki/client-contracts";
-import type { ContextUsage, RawEvent } from "@botiverse/oar";
+import type { ContextUsage, RawEvent } from "./runtime-contracts";
 
 type Reason = NonNullable<ContextReading["reason"]>;
 

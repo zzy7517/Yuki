@@ -1,4 +1,4 @@
-import type { RawEvent } from "@botiverse/oar";
+import type { RawEvent } from "./runtime-contracts";
 
 function object(value: unknown): Record<string, unknown> | undefined {
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {

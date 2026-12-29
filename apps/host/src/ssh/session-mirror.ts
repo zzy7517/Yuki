@@ -1,5 +1,8 @@
-import { createSessionKernel, type SessionKernel } from "@botiverse/oar/kernel";
-import type { RawEvent, ControlResult } from "@botiverse/oar";
+import {
+  createSessionKernel,
+  type SessionKernel,
+} from "../sessions/session-kernel";
+import type { RawEvent, ControlResult } from "../sessions/runtime-contracts";
 
 import { GapError } from "./session-record";
 

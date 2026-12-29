@@ -1,4 +1,8 @@
-import type { CommandEntry, GoalSetOptions, RawEvent } from "@botiverse/oar";
+import type {
+  CommandEntry,
+  GoalSetOptions,
+  RawEvent,
+} from "./runtime-contracts";
 import { UnavailableError } from "./failure";
 
 const MAX_SESSION_COMMANDS = 512;

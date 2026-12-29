@@ -15,8 +15,8 @@ import {
   type SessionOptions,
   type SessionUsage,
   type TurnOutcome,
-} from "@botiverse/oar";
-import { userQuestionOf } from "@botiverse/oar/observe";
+} from "./runtime-contracts";
+import { userQuestionOf } from "./oar-helpers";
 import { SessionWork } from "@yuki/runtimes";
 import type {
   AgentMessage,

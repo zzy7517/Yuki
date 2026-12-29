@@ -1,8 +1,8 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import { openVoyage, type Session } from "@botiverse/oar";
-import { redactRecord } from "@botiverse/oar/observe";
+import { openVoyage, redactRecord } from "./oar-helpers";
+import type { Session } from "./runtime-contracts";
 import type { SessionRecord } from "./record";
 
 /** Snapshot only the records retained at the instant of the request. */

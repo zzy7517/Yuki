@@ -4,7 +4,7 @@ import type { AgentSnapshot } from "../agents";
 import type { ProjectTurn, SessionRecord } from "./store";
 import { newId, sqlNullableText } from "@yuki/host-core/store";
 import { modelIdOf } from "./model-id";
-import type { SessionOptions } from "@botiverse/oar";
+import type { SessionOptions } from "./runtime-contracts";
 import type { RunEnd } from "./fold";
 import type { AgentMessage } from "@yuki/client-contracts";
 

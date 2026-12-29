@@ -27,7 +27,20 @@
 
 **目标架构**。Blood 负责启动、客户端连接、存储、会话、任务、远端执行和恢复。仅使用 ACP Agent 时，关闭 Yuki 的 Node Host 仍能聊天、执行工具和任务、重启续聊。JS 插件可按需使用独立进程，插件进程退出不能中断其他会话。外部 Agent 自身的运行时与 Yuki 的服务端分开核算。
 
-**进度快照 · 2026-12-29 · [`cd3e2e47`](https://github.com/zzy7517/Yuki/tree/cd3e2e47bd22044421c1508fdc1a443652e56ee5)**。N0 已有工程、契约和性能基线。N1–N3 已用正式 Host 跑通选用 Blood Broker 的路径，默认仍为 Node。N4–N6 的隔离测试和局部接入见各节。N7 已验证现有 Host 的同结构回滚，主进程和主库尚未切换。**首批联合验收尚未通过。** 勾选只表示该条所列范围有证据。第一、二阶段的 Wasm 成果与第三阶段原生接管分别记录。
+**进度快照 · 2026-12-29 · [`d326a21b`](https://github.com/zzy7517/Yuki/tree/d326a21b)**（Linux x64 临时目录 + 离线夹具 + 本机回环实测）。
+
+- **已验证并接入生产路径（Linux x64）**：
+  - **N0–N1**：Linux x64 `LocalDaemon` 默认选用 Blood `yuki-server broker`（`ece59c47`），已补齐并发 ACP `session.start` 与 `N=1/20/100` 配对基准（`f99ad500`、[运行基线](blood-n0-baseline.md)）、版本代次隔离及握手超时回收测试（[blood-broker-n1.test.ts](../apps/host/test/blood-broker-n1.test.ts)、[blood-cutover-default-n3.test.ts](../apps/host/test/blood-cutover-default-n3.test.ts)）。
+  - **N2**：正式 `startHost()` 已将 Lody 厂商 Adapter（`codex`、`claude`）、Tier-1 原生 ACP CLI（`opencode`、`antigravity`、`grok`、`vibe`、`codebuddy`、`devin`、`kimi`）及 `acp` / `acp.<slug>` 路由到 Blood ACP Client + Lody 扩展（`52edc06c`、`778b15cf`，见[blood-oar-exit-n2.test.ts](../apps/host/test/blood-oar-exit-n2.test.ts) 与[OAR 退场台账](blood-oar-exit-ledger.md)）；缺依赖失败关闭且不回退 OAR。
+  - **N3**：完成正式 Host 会话语义对照、6 行故障注入矩阵、任务审批重启恢复与 `sessions/blood/*` 拆分（`27544391`、`8838aaeb`，见[blood-n3-parity.test.ts](../apps/host/test/blood-n3-parity.test.ts)、[blood-cp1-formal-host.test.ts](../apps/host/test/blood-cp1-formal-host.test.ts)）。
+  - **N4–N6**：Linux x64 Host 生产装配已接入 `yuki-server` 的 `tasks-serve`、`workspace-serve`、`pty-serve`、`memory-serve`、`library-serve`、`remote-daemon`（含 SSH 原子部署）及按需隔离的 `blood-plugin-host.ts`（见[blood-n4-n5-prod-wire.test.ts](../apps/host/test/blood-n4-n5-prod-wire.test.ts)、[blood-n5-remote-ssh.test.ts](../apps/host/test/blood-n5-remote-ssh.test.ts)、[blood-n6-prod-wire.test.ts](../apps/host/test/blood-n6-prod-wire.test.ts)、[blood-terminal-n5.test.ts](../apps/host/test/blood-terminal-n5.test.ts)、[blood-memory-n5.test.ts](../apps/host/test/blood-memory-n5.test.ts)、[blood-schedules-t12.test.ts](../apps/host/test/blood-schedules-t12.test.ts)、[blood-cross-path-e2e.test.ts](../apps/host/test/blood-cross-path-e2e.test.ts)）。
+  - **N7**：独立 `yuki-server host` 已在 84 个迁移的 `yuki.sqlite` 上收口 RFC 6455 WebSocket Wire 与 47 项诚实 `hello.ops`（聊天、任务、蜂群、定时、记忆、资源库、PTY 终端、隔离 JS 插件、设置、工作区），支持零 Node Host / 零 OAR 独立启动与优雅停机重启恢复（`6ee2895a`、`d6b69fa2`、`d326a21b`，见[blood-n7-full-host-e2e.test.ts](../apps/host/test/blood-n7-full-host-e2e.test.ts)、[blood-n7-host-db.test.ts](../apps/host/test/blood-n7-host-db.test.ts)、[blood-n7-standalone-e2e.test.ts](../apps/host/test/blood-n7-standalone-e2e.test.ts)），并提供可选的 `YUKI_HOST_BACKEND=blood` 独立启动器（[blood-host-launcher.ts](../apps/host/src/blood-host-launcher.ts)、[blood-host-launcher-n7.test.ts](../apps/host/test/blood-host-launcher-n7.test.ts)）。
+- **尚未完成 / 尚未真机验证的边界**：
+  - 默认主机入口仍为 `YUKI_HOST_BACKEND=node`：独立 `yuki-server host` 目前诚实声明 47 项 `hello.ops`，尚未覆盖全量 nsh 客户端操作，故默认主进程尚未切换。
+  - `@botiverse/oar` 尚未从 `package.json` 与 `pnpm-lock.yaml` 彻底卸载（剩余 Tier-2/3 运行时、远端 OAR 适配路径与测试夹具见[OAR 退场台账](blood-oar-exit-ledger.md)）。
+  - 真实在线厂商 CLI、真实远端 OpenSSH 机器（`YUKI_SSH_LAB`）、真实手机 Relay 配对、macOS Apple Silicon / Intel Mac / Linux arm64 / Windows 原生编译与签名/公证/升级包均**未实测**。**首批跨平台与全量切主联合验收尚未通过。**
+
+勾选只表示该条所列范围有证据。第一、二阶段的 Wasm 成果与第三阶段原生接管分别记录。
 
 先按[任务表](#native-parallel)分配负责人，再用[单项任务提示词](#native-prompt)交接。T01–T13 是可以并行推进的工作，N0–N7 是原生服务端的验收阶段。第二阶段的 [P0–P6](#roadmap) 仅用于追溯已有 Wasm 行为。
 
@@ -289,12 +302,12 @@ cp -R native/transport "$work/probe"
 ### N1 · 让 Yuki 真正连上 Blood 服务（T01、T03）
 
 - [x] 对照 [本地 Broker](../apps/host/src/local-daemon/index.ts) 和 [执行协议](../packages/remote-protocol/src/index.ts) 接入启动、握手、能力、请求取消、事件、关闭。
-- [ ] 验证版本升级。沿用现有操作和错误语义。客户端连接版本、执行端能力协商、ACP 版本各自独立。
+- [x] 验证版本升级。沿用现有操作和错误语义。客户端连接版本、执行端能力协商、ACP 版本各自独立（见[blood-broker-n1.test.ts](../apps/host/test/blood-broker-n1.test.ts) 用例 7）。
 - [x] 同一用户、同一兼容版本复用服务。在 Linux 限制本机套接字访问，拒绝不匹配的调用者。两个启动者竞争只能有一个取得所有权。
 - [x] 旧代仍有会话或未读结果时先排空，绝不删另一个实例的目录。[并发与排空测试](../apps/host/test/blood-broker-n1.test.ts)复现[事故 094](../postmortem/094-daemon-startup-ownership.md)和[事故 099](../postmortem/099-local-daemon-lifetime.md)。
 - [x] 验证 `session.start`、`session.control`、`session.attach` 与 `session.record` 的真实调用。限制帧大小、队列字节和未确认窗口，慢客户端不能拖住其他会话。
 - [x] 启动失败不导致 Host 崩溃，会话发布失败时清理本次取得的资源。
-- [ ] 补齐握手超时后的资源回收测试，见[事故 095](../postmortem/095-daemon-session-publication.md)。
+- [x] 补齐握手超时后的资源回收测试，见[事故 095](../postmortem/095-daemon-session-publication.md)与[blood-broker-n1.test.ts](../apps/host/test/blood-broker-n1.test.ts) 用例 6。
 
 **验收**。从 Yuki 现有调用方连接新进程，两个并发会话交错输出，断开其中一个读者、恢复、排空、退出。记录 PID、连接代次、事件序号和最后一条确认。仅用自写 CLI 调自写服务还不够。
 
@@ -346,7 +359,7 @@ Yuki 是 ACP 客户端，连接外部 Agent。优先评估 [phil65/acp-blood](ht
 - [ ] 明确持久会话 ID、运行时会话 ID、运行 ID、连接代次和事件序号的作用域。传输按批交付增量，保留流式显示和取消响应。禁止逐事件往返整份会话或在 JS 与 Blood 各维护一份可写状态。
 - [x] [事务回归](../apps/host/test/blood-cp1-e2e.test.ts)验证终批回滚时冻结游标、补交原批次、确认丢失后去重。等待补交期间禁止后续输入覆盖旧批次。
 - [ ] 区分执行端已产生、主机已收到、数据库已提交三个位置。只有事务成功才能推进持久化游标。提交后确认丢失时按同一实例与序号去重，读回已提交结果。已发出的外部动作若无法核实结果，标明不确定，不能自动重发。
-- [ ] 用下表逐步注入故障。比较事件顺序、最终转录、请求账本、计费基线、调用次数、磁盘副作用和存活的进程。复现[重接归属事故 083](../postmortem/083-stale-ssh-session-replay.md)与[事务回滚事故 130](https://github.com/zzy7517/Yuki/blob/e46ddc37857031341ba4b5e9e1d6d634b9ea5dd8/postmortem/130-session-rejoin-reconcile-and-commit-rows.md)。
+- [x] 用下表逐步注入故障（Linux x64 离线夹具 6 行矩阵已由[blood-n3-parity.test.ts](../apps/host/test/blood-n3-parity.test.ts) 覆盖，复现[重接归属事故 083](../postmortem/083-stale-ssh-session-replay.md)与[事务回滚事故 130](../postmortem/130-session-rejoin-reconcile-and-commit-rows.md)；真实远端 OpenSSH 硬件与非 Linux 平台仍待实测）。比较事件顺序、最终转录、请求账本、计费基线、调用次数、磁盘副作用和存活的进程。
 
 | 注入点                                   | 必须观察到的结果                                                         |
 | ---------------------------------------- | ------------------------------------------------------------------------ |
@@ -383,6 +396,7 @@ pnpm exec vitest run \
 #### N5 · 执行机器、终端、工作区、用量与记忆（T03、T05–T08、T11）
 
 - [x] Linux 上通过 [Host 资源服务](../apps/host/test/blood-resources.test.ts)调用 Blood `machine.resources`，核对 ACP 进程树归属。原生 PTY 已用真实 shell 验证交互、取消和退出，正式终端入口仍待接通。
+- [x] Linux x64 Host 生产装配已将任务/蜂群（`tasks-serve`）、工作区/LayerFS（`workspace-serve`）、PTY 终端（`pty-serve`）与记忆日志（`memory-serve`）接入编译版 `yuki-server`，并提供独立 `remote-daemon` 与原子 SSH 部署路径（离线夹具验证见[blood-n4-n5-prod-wire.test.ts](../apps/host/test/blood-n4-n5-prod-wire.test.ts)、[blood-n5-remote-ssh.test.ts](../apps/host/test/blood-n5-remote-ssh.test.ts)、[blood-terminal-n5.test.ts](../apps/host/test/blood-terminal-n5.test.ts)、[blood-memory-n5.test.ts](../apps/host/test/blood-memory-n5.test.ts)；真实 SSH 宿主机、真实手机与非 Linux 平台未测）。
 - [ ] **机器与远端执行**。接管机器注册、SSH 配置、部署、直连、重试、接回、PTY、进程树与资源统计。验证 Mac 直连 Devbox、断开 SSH 后续跑、独立 Devbox Host 经 Relay 接入手机。区分远端 daemon 和可独立接受配对的 Host。真实 SSH 与手机验证单独记证据。
 - [x] 原生 Git 清理补扫后复查丢弃授权，读取中途发生 EIO 时停止。见[复盘 147](../postmortem/147-worktree-final-policy.md)。
 - [ ] **Git 与工作区**。覆盖发现、索引、分支、比较、工作树、LayerFS 创建及回收。沿实际执行入口核对文件、未跟踪及忽略项。删除前重新读取占用与保留规则，不能靠扫描时的快照删除用户目录。
@@ -404,6 +418,7 @@ pnpm exec vitest run \
 
 #### N7 · 切换主进程、存储与发布链路（T01 牵头，全体复验）
 
+- [x] [独立 Blood Host 端到端验收](../apps/host/test/blood-n7-full-host-e2e.test.ts)与[独立启动器](../apps/host/src/blood-host-launcher.ts)（`YUKI_HOST_BACKEND=blood`，[blood-host-launcher-n7.test.ts](../apps/host/test/blood-host-launcher-n7.test.ts)）已在 Linux x64 离线夹具上验证零 Node Host / 零 OAR 启动 84 迁移 `yuki.sqlite`、RFC 6455 WebSocket、47 项诚实 `hello.ops`、隔离插件崩溃不中断会话及 `SIGTERM` 零孤儿退出；默认仍保持 `YUKI_HOST_BACKEND=node` 直到补齐剩余客户端 ops 并在真机完成切主验证。
 - [ ] 从 [main.ts](../apps/host/src/main.ts)、[host.ts](../apps/host/src/host.ts) 和 [product.ts](../apps/host/src/product.ts) 逐项追踪启动与退出。接管设置、设备、账号、服务注册、迁移、数据库、HTTP、Wire、事件订阅、升级和资源释放。核对[客户端协议](adr/0012-client-protocol.md)与[中继](subsystems/relay.md)。不能遗漏仍由旧主机定时触发的后台任务。
 - [x] [旧 Host 升级演练](blood-n7-sqlite-acceptance.md)验证同结构回滚保留已确认写入，结构或迁移校验值变化时停止自动降级。
 - [ ] 切换数据库前停止旧写入，排空或隔离旧代会话，验证备份可恢复。迁移失败不发布新服务。成功后核对行数、关联、游标及旧客户端行为。旧版本读不了新库时，先提供可验证的降级或数据转换方案，禁止用旧备份直接覆盖升级后新增的数据。

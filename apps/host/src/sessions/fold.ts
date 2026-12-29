@@ -4,7 +4,7 @@ import type {
   TokenTotals,
   Event,
   ToolOutputPart,
-} from "@botiverse/oar";
+} from "./runtime-contracts";
 import type {
   Usage,
   AssistantMessage,

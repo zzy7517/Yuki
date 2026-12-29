@@ -99,9 +99,9 @@ export function defaultBrokerFingerprint(baseDir = hereDir): string {
         "utf8",
       ),
     );
-    // pnpm may install different adapter code under the same published OAR version.
-    // Hash executable files in the installed distribution, including local patches.
-    if (name === "@botiverse/oar") {
+    // pnpm may install patched external runtime adapter code under the same version.
+    // Hash executable files in its installed distribution without recursing into transitive deps.
+    if (!name.startsWith("@yuki/")) {
       if (existsSync(join(pkg, "dist"))) {
         sources(`${name}/dist`, join(pkg, "dist"));
       }
@@ -110,8 +110,10 @@ export function defaultBrokerFingerprint(baseDir = hereDir): string {
     if (existsSync(join(pkg, "src"))) {
       sources(`${name}/src`, join(pkg, "src"));
     }
+    const includeRuntimeAdapters =
+      name === "@yuki/remote" || name === "@yuki/runtimes";
     for (const dep of Object.keys(manifest.dependencies ?? {}).sort()) {
-      if (dep.startsWith("@yuki/") || dep === "@botiverse/oar") {
+      if (dep.startsWith("@yuki/") || includeRuntimeAdapters) {
         dependency(dep, pkg);
       }
     }

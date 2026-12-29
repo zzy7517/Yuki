@@ -1,4 +1,4 @@
-import type { RawEvent } from "@botiverse/oar";
+import type { RawEvent } from "../sessions/runtime-contracts";
 import { isRecord, isStringArray } from "@yuki/json";
 
 /** Check the record envelope before advancing the transport cursor. The

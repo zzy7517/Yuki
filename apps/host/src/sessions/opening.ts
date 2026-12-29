@@ -1,8 +1,8 @@
 import {
-  SessionNotFoundError,
-  SessionUnavailableError,
+  isSessionNotFoundError,
+  isSessionUnavailableError,
   type Session,
-} from "@botiverse/oar";
+} from "./runtime-contracts";
 import type { SessionRecord } from "./store";
 import type { AgentSnapshot } from "../agents";
 import {
@@ -23,8 +23,8 @@ import { modelForLaunch } from "./model-id";
 function isUnlistedResume(error: unknown): boolean {
   // Kept but held by another process is another matter, and not this one.
   return (
-    error instanceof SessionNotFoundError ||
-    (error instanceof SessionUnavailableError && error.reason === "archived")
+    isSessionNotFoundError(error) ||
+    (isSessionUnavailableError(error) && error.reason === "archived")
   );
 }
 async function refreshGoal(goal: NonNullable<Session["goal"]>): Promise<void> {

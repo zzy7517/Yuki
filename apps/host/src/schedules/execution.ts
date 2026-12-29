@@ -1,4 +1,4 @@
-import type { Runtime } from "@botiverse/oar";
+import type { Runtime } from "../sessions/runtime-contracts";
 import type { ScheduledPromptOutcome } from "@yuki/runtimes";
 import type { LocalDaemon } from "../local-daemon";
 import type { RuntimeBindings } from "../runtime-bindings";

@@ -1,7 +1,7 @@
 import type { ProfileEnvOverlay } from "@yuki/runtimes";
 import type { RemoteProfileRef } from "@yuki/remote-protocol";
 import type { SessionState } from "./session-state";
-import type { Runtime, RefusedSessionOptions } from "@botiverse/oar";
+import type { Runtime, RefusedSessionOptions } from "./runtime-contracts";
 import type { SessionRecord } from "./store";
 import { ThinRuntime } from "../ssh/thin-runtime";
 import { Unavailable } from "./live";

@@ -33,7 +33,7 @@ import type {
   Session,
   SessionCapabilityDeclaration,
   SessionOptions,
-} from "@botiverse/oar";
+} from "../sessions/runtime-contracts";
 
 export interface SessionLaunch {
   readonly rustSignature?: string;

@@ -35,7 +35,7 @@ import { promptEvents } from "../sessions/prompt-events";
 import { ThinRuntime, type SessionLaunch } from "./thin-runtime";
 import { McpBridge } from "./mcp-bridge";
 import { createHash, randomUUID } from "node:crypto";
-import { sealSession } from "@botiverse/oar/kernel";
+import { sealSession } from "../sessions/session-kernel";
 import type { Mirror } from "./session-mirror";
 import { SessionReplay } from "./session-replay";
 import type {
@@ -55,7 +55,7 @@ import type {
   Session,
   SessionOptions,
   SessionResources,
-} from "@botiverse/oar";
+} from "../sessions/runtime-contracts";
 import type {
   AgentRuntimeInfo,
   RustSessionActivation,

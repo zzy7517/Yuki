@@ -9,7 +9,7 @@ import {
 import type { RustSessionActivation } from "@yuki/client-contracts";
 import { Settings } from "../settings";
 import type { SessionRecord } from "./store";
-import type { RefusedSessionOptions, Runtime } from "@botiverse/oar";
+import type { RefusedSessionOptions, Runtime } from "./runtime-contracts";
 import type { RemoteRuntimes } from "../ssh/runtimes";
 import type { AgentSnapshot } from "../agents";
 import { Unavailable } from "./live";

@@ -2,7 +2,7 @@ import type {
   AvailableInstallation,
   CommandEntry,
   Runtime,
-} from "@botiverse/oar";
+} from "../sessions/runtime-contracts";
 import type {
   InventoryKind,
   InventoryItem,

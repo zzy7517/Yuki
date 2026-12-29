@@ -1,4 +1,4 @@
-import type { Event } from "@botiverse/oar";
+import type { Event } from "./runtime-contracts";
 import type {
   NativeChildCapability,
   NativeChildDetail,

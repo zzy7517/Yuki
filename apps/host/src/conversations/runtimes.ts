@@ -1,4 +1,4 @@
-import type { Runtime } from "@botiverse/oar";
+import type { Runtime } from "../sessions/runtime-contracts";
 import type { Offering } from "@yuki/runtimes";
 import type { Agents, AgentSnapshot } from "../agents";
 import {

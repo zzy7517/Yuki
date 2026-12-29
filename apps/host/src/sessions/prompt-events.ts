@@ -1,4 +1,4 @@
-import type { Cursor, EventObserver, Session } from "@botiverse/oar";
+import type { Cursor, EventObserver, Session } from "./runtime-contracts";
 
 /**
  * Claude can run a background notification before a prompt it has accepted.

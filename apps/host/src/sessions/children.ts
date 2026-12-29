@@ -5,8 +5,8 @@ import {
   type Subagent,
   type Subagents,
   type SubagentReport,
-} from "@botiverse/oar/agents";
-import type { Runtime } from "@botiverse/oar";
+} from "./oar-helpers";
+import type { Runtime } from "./runtime-contracts";
 import type { ChildView } from "@yuki/client-contracts";
 import { Refusal } from "@yuki/host-core/wire";
 

@@ -6,7 +6,7 @@ import type { RemoteRuntimes } from "../ssh/runtimes";
 import type { AgentMessage } from "@yuki/client-contracts";
 import type { Fold, RunEnd } from "./fold";
 import type { UsageDelta } from "../usage/counters";
-import type { Session } from "@botiverse/oar";
+import type { Session } from "./runtime-contracts";
 import { nativeUsage } from "@yuki/runtimes";
 
 export class SessionAccounting {
