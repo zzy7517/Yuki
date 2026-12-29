@@ -1,0 +1,220 @@
+namespace yuki_server
+
+// Comprehensive tests for N5-A (T06 + T07):
+// 1. Native Blood SSH config, `ssh -G`, ready clock (Postmortem #127), generation
+//    fencing & disconnect/task separation (Postmortem #083), and `dev:ino` dir identity.
+// 2. Real native Linux PTY spawn, interactive stdin/stdout, live `TIOCSWINSZ` resize
+//    verified via `stty size`, and orphan-free process-group/session reaping.
+// 3. Real Linux `/proc` process-tree & machine sysmon with `(pid, starttime_ticks)`
+//    PID-reuse protection and `/proc/<pid>/smaps_rollup` PSS/RSS.
+
+test "ssh config, Include directive, and ssh -G parsing match OpenSSH rules" {
+    let inc = ssh_parse_include_directive("  Include conf.d/* \"C:\\Users\\a\\*\" # comment")
+    let .Some(inc_args) = inc else { assert false; return }
+    assert inc_args.len() == 2
+    assert inc_args[0] == "conf.d/*"
+    assert inc_args[1] == "C:\\Users\\a\\*"
+    assert ssh_parse_include_directive("Host foo") is .None
+
+    let cfg = ssh_parse_config(
+        "Host lab *.wild !neg nas\n  HostName \"10.1.2.3\" # inline\n  HostName 9.9.9.9\n  Port=2222\n  User deploy\n  IdentityFile ~/.ssh/a\n  IdentityFile ~/.ssh/b\n  ProxyCommand ssh -W \"%h:%p\" # keep\nMatch host *\n  User ignored\nHost zero\n  Port 0\n",
+        "/home/alice",
+    )
+    assert cfg.len() == 3
+    assert cfg[0].host == "lab"
+    assert cfg[1].host == "nas"
+    assert cfg[0].hostname == .Some("10.1.2.3")
+    assert cfg[0].port == .Some(2222u16)
+    assert cfg[0].user == .Some("deploy")
+    assert cfg[0].identity_file == .Some("/home/alice/.ssh/b")
+    assert cfg[0].proxy_command == .Some("ssh -W \"%h:%p\" # keep")
+    assert cfg[2].host == "zero"
+    assert cfg[2].port == .Some(22u16)
+
+    let g = ssh_parse_g_output(
+        "host lab\nhostname 10.0.0.1\nuser alice\nport 2200\nidentityfile ~/.ssh/id_ed25519\nidentityfile none\nproxycommand ssh -W %h:%p jump\nproxycommand none\nproxyjump bastion\nuserknownhostsfile ~/.ssh/kh1  /etc/kh2\nstricthostkeychecking true\nhostname \0poison\n",
+        "/home/alice",
+    )
+    assert g.host == "lab"
+    assert g.hostname == "10.0.0.1"
+    assert g.user == "alice"
+    assert g.port == 2200u16
+    assert g.identity_files.len() == 1
+    assert g.identity_files[0] == "/home/alice/.ssh/id_ed25519"
+    assert g.proxy_command == ""
+    assert g.proxy_jump == "bastion"
+    assert g.strict_host_key_checking == .Yes
+    let .Some(kh) = g.known_hosts_files else { assert false; return }
+    assert kh.len() == 2 && kh[0] == "~/.ssh/kh1" && kh[1] == "/etc/kh2"
+}
+
+test "ssh ready clock stays running across expired() polls (Postmortem 127) and pauses for askpass" {
+    let clk = SshReadyClock.new(1000.0)
+    clk.start(10_000.0)
+
+    assert !clk.expired(10_250.0)
+    assert clk.remaining_ms(10_250.0) == 750.0
+
+    // Repeated expired() polls MUST NOT stop a running clock (Postmortem #127).
+    assert !clk.expired(10_600.0)
+    assert clk.remaining_ms(10_600.0) == 400.0
+
+    // Pause while askpass waits for user: budget freezes regardless of elapsed time.
+    clk.stop(10_600.0)
+    assert !clk.expired(999_999.0)
+    assert clk.remaining_ms(999_999.0) == 400.0
+
+    // Resume after user answers: sleeps clamp to remaining and expire cleanly at 0.
+    clk.start(1_000_000.0)
+    let fence = SshConnectionFence.new()
+    let gen = fence.begin_connect()
+    let idle = SshReadySignals { check_ok: false, declined: false, master_ended: false }
+    assert fence.poll_ready(gen, idle, clk, 1_000_350.0, 250.0) == .Sleep { sleep_ms: 50.0 }
+    assert clk.expired(1_000_400.0)
+    assert fence.poll_ready(gen, idle, clk, 1_000_400.0, 250.0) == .Timeout
+
+    // Non-finite clock budget fails closed to expired/timeout.
+    let nan_clk = SshReadyClock.new(0.0 / 0.0)
+    nan_clk.start(0.0)
+    assert nan_clk.expired(100.0)
+    assert fence.poll_ready(gen, idle, nan_clk, 100.0, 250.0) == .Timeout
+}
+
+test "ssh generation fence ignores stale disconnect (Postmortem 083), separates task cancel, and stops auth/host-key retries" {
+    let ladder = ssh_default_ladder_ms()
+    let fence = SshConnectionFence.new()
+    fence.active_remote_tasks = 3
+
+    let gen1 = fence.begin_connect()
+    let gen2 = fence.begin_connect()
+    assert fence.mark_connected(gen2)
+    assert !fence.mark_connected(gen1)
+
+    // Stale disconnect callback from gen1 MUST return Ignore and leave gen2 Connected intact.
+    assert fence.on_disconnect(gen1, ladder.slice(0, ladder.len())) == .Ignore
+    assert fence.conn_gen == gen2
+    assert fence.status == .Connected
+    assert fence.active_remote_tasks == 3
+
+    // Current-generation disconnect schedules retry without cancelling remote tasks.
+    let drop = fence.on_disconnect(gen2, ladder.slice(0, ladder.len()))
+    assert drop == .Retry {
+        next_gen: gen2 + 1,
+        next_delay_index: 1,
+        wait_ms: 1000,
+        cancels_remote_tasks: false,
+    }
+    assert fence.active_remote_tasks == 3
+
+    // Explicit user disconnect tears down link cleanly without cancelling remote tasks.
+    let gen3 = fence.request_disconnect()
+    assert gen3 > gen2 + 1
+    assert fence.status == .Disconnected
+    assert fence.active_remote_tasks == 3
+
+    // Failure classification and retry policy: auth and host-key NEVER retry; 9th attempt exhausts.
+    assert ssh_classify_failure("Permission denied (publickey).") == .Auth
+    assert ssh_classify_failure("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!") == .HostKey
+    assert ssh_classify_failure("ssh: connect to host box port 22: Connection refused") == .Refused
+    assert !ssh_is_retryable_kind(.Auth)
+    assert !ssh_is_retryable_kind(.HostKey)
+    assert ssh_is_retryable_kind(.Refused)
+    assert ssh_attempt_failure(0, 0, true, .Auth, ladder.slice(0, ladder.len()))
+        == .Stop { next_status: .AuthFailed, attempts: 1 }
+    assert ssh_attempt_failure(0, 0, true, .HostKey, ladder.slice(0, ladder.len()))
+        == .Stop { next_status: .Error, attempts: 1 }
+    assert ssh_attempt_failure(8, 8, true, .Refused, ladder.slice(0, ladder.len()))
+        == .Exhausted { next_status: .ReconnectionFailed, attempts: 9 }
+}
+
+test "ssh directory identity (dev:ino) detects replaced directory at same path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dirid")?
+        defer tmp.close_quiet()
+        let dir = std.path.join(tmp.path(), "slot")
+        std.sys.Fs.create_dir(dir)?
+        let id1 = ssh_dir_identity(dir)?
+        assert ssh_dir_identity_matches(dir, id1)
+
+        // Delete and recreate a brand-new directory at the exact same path -> inode changes.
+        std.sys.Fs.remove_tree(dir)?
+        assert !ssh_dir_identity_matches(dir, id1)
+        std.sys.Fs.create_dir(dir)?
+        let id2 = ssh_dir_identity(dir)?
+        assert id1 != id2
+        assert !ssh_dir_identity_matches(dir, id1)
+        assert ssh_dir_identity_matches(dir, id2)
+    }
+}
+
+test "sysmon parses /proc/stat with parens in comm, smaps_rollup PSS, and rejects reused PIDs" {
+    // Process comm with spaces AND nested parentheses must not shift field 22 (starttime).
+    let raw_stat = "4242 (my (weird) proc) S 100 4242 4242 0 -1 4194304 10 0 0 0 15 25 0 0 20 0 1 0 987654 1000000 512 18446744073709551615\n"
+    let .Some(parsed) = sysmon_parse_proc_stat(raw_stat, 100, 4096) else { assert false; return }
+    assert parsed.id.pid == 4242
+    assert parsed.id.starttime_ticks == 987_654
+    assert parsed.ppid == 100
+    assert parsed.pgid == 4242
+    assert parsed.sid == 4242
+    assert parsed.cpu_ticks == 40
+    assert parsed.cpu_micros == 400_000
+    assert parsed.rss_bytes == 512 * 4096
+
+    let (pss_opt, rss_opt) = sysmon_parse_smaps_rollup("55d-7ff ---p 00000000 00:00 0 [rollup]\nRss:                4096 kB\nPss:                2048 kB\n")
+    assert pss_opt == .Some(2048 * 1024)
+    assert rss_opt == .Some(4096 * 1024)
+
+    // PID-reuse protection on both root `(pid, starttime)` and intermediate parent `parent.starttime > child.starttime`.
+    let table: Map<u32, SysmonProcEntry> = Map.new()
+    table.insert(10, SysmonProcEntry {
+        id: SysmonProcId { pid: 10, starttime_ticks: 500 },
+        ppid: 1, pgid: 10, sid: 10, cpu_ticks: 10, cpu_micros: 100_000, rss_bytes: 1000, pss_bytes: 800, has_pss: true,
+    })
+    table.insert(11, SysmonProcEntry {
+        id: SysmonProcId { pid: 11, starttime_ticks: 510 },
+        ppid: 10, pgid: 10, sid: 10, cpu_ticks: 5, cpu_micros: 50_000, rss_bytes: 2000, pss_bytes: 1200, has_pss: true,
+    })
+    // Unrelated older process claiming ppid=10 (started BEFORE pid 10 was reused at 500).
+    table.insert(12, SysmonProcEntry {
+        id: SysmonProcId { pid: 12, starttime_ticks: 400 },
+        ppid: 10, pgid: 12, sid: 12, cpu_ticks: 99, cpu_micros: 990_000, rss_bytes: 9999, pss_bytes: 9999, has_pss: true,
+    })
+
+    let valid = sysmon_aggregate_tree(table, SysmonProcId { pid: 10, starttime_ticks: 500 })
+    assert valid.root_alive && !valid.pid_reused
+    assert valid.process_count == 2
+    assert valid.rss_bytes == 3000
+    assert valid.pss_bytes == 2000
+    assert valid.cpu_ticks == 15
+
+    // Querying pid 10 with the OLD session's starttime (100 != 500) MUST reject as PID reuse!
+    let reused = sysmon_aggregate_tree(table, SysmonProcId { pid: 10, starttime_ticks: 100 })
+    assert !reused.root_alive && reused.pid_reused
+    assert reused.process_count == 0
+    assert reused.rss_bytes == 0
+    assert reused.pss_bytes == 0
+    assert reused.cpu_ticks == 0
+}
+
+test "real native Linux PTY stdin/stdout, TIOCSWINSZ resize, orphan-free cancel, and live /proc sysmon" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ptytest")?
+        defer tmp.close_quiet()
+        let r = run_ssh_pty_sysmon_probe(tmp.path())?
+        assert r.ssh_config_hosts == 1
+        assert r.ssh_g_port == 2222
+        assert r.ssh_stale_ignored
+        assert r.ssh_clock_ok
+        assert r.ssh_dir_id_checked
+        assert r.pty_initial_size_ok
+        assert r.pty_resized_size_ok
+        assert r.pty_child_reaped
+        assert r.pty_grandchild_reaped
+        assert r.sysmon_tree_procs >= 2
+        assert r.sysmon_tree_rss_bytes > 0
+        assert r.sysmon_tree_pss_bytes > 0
+        assert r.sysmon_pid_reuse_rejected
+        assert r.sysmon_machine_cores >= 1
+        assert r.sysmon_machine_mem_total > 0
+    }
+}
