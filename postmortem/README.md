@@ -210,3 +210,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 159  | 2026-12-29 | [已被接管的连接还能授权设备](159-relay-stale-writes.md)                                                                                | N5 复审           |
 | 160  | 2026-12-29 | [蜂群唤醒消息被客户端当作普通文本](160-swarm-delivery-notice.md)                                                                       | N4 集成复审       |
 | 161  | 2026-12-29 | [升级验证期间确认的写入在自动回滚后消失](161-upgrade-rollback-lost-writes.md)                                                          | N7 SQLite 验收    |
+| 162  | 2026-12-29 | [等待审批时重启 Host，Blood 任务无法接回并丢弃待答审批](162-blood-task-restart-recovery.md)                                            | Wave 4 N3/N6 联调 |
