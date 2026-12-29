@@ -570,14 +570,25 @@ pub fn sched_evaluate_guard(
                 queued_for_later: false,
             }
         }
-        for ei in 0..expected_gens.len() {
-            if expected_gens[ei].machine_id == mid && expected_gens[ei].expected_conn_gen != remote.conn_gen {
-                return .Refused {
-                    code: "machine_offline",
-                    machine_id: mid.clone(),
-                    reason: "SSH connection changed during schedule verification",
-                    queued_for_later: false,
-                }
+        // Fail closed (ADR-0013 / Postmortem 140): every affected remote machine MUST have
+        // an explicit, non-zero connection generation snapshot matching its live `conn_gen`.
+        let matched_gen: Option<u64> = for ei in 0..expected_gens.len() {
+            if expected_gens[ei].machine_id == mid {
+                break .Some(expected_gens[ei].expected_conn_gen)
+            }
+        } else {
+            .None
+        }
+        let gen_ok = match matched_gen {
+            .Some(exp_gen) => exp_gen > 0 && exp_gen == remote.conn_gen,
+            .None => false,
+        }
+        if !gen_ok {
+            return .Refused {
+                code: "machine_offline",
+                machine_id: mid.clone(),
+                reason: "SSH connection generation missing or changed during schedule verification",
+                queued_for_later: false,
             }
         }
         if !remote.has_bind_cap || !remote.has_guard_cap {
@@ -627,44 +638,24 @@ pub fn sched_evaluate_guard(
     .Allowed { verified_machines: verified, local_only: false }
 }
 
-/// Daemon-side reservation for two-phase `schedules.guard` (`prepare` -> `apply` -> `release`).
-priv struct SchedHeldReservation {
-    scope: str
-    client_id: u64
-    token: str
-    is_delete: bool
-    ids: Vec<str>
-    applied: bool
-}
-
-/// Daemon-side two-phase `schedules.guard` state (matches `apps/remote/src/daemon/schedule-store.ts`).
-pub struct SchedRemoteGuardState {
-    priv held: Vec<SchedHeldReservation>
-}
-
-pub fn SchedRemoteGuardState.new() -> SchedRemoteGuardState {
-    SchedRemoteGuardState { held: [] }
-}
-
-pub fn SchedRemoteGuardState.is_guarded(st: SchedRemoteGuardState, schedule_id: str) -> bool {
-    for i in 0..st.held.len() {
-        if sched_vec_has(st.held[i].ids.slice(0, st.held[i].ids.len()), schedule_id) {
-            return true
-        }
-    }
-    false
-}
-
-/// Daemon-side schedule definition ownership & profile binding checked by `schedules.guard`.
-pub struct SchedDaemonBinding {
+/// Daemon-side schedule definition persisted on the remote machine and mutated by `schedules.guard`.
+pub struct SchedDaemonRecord {
     pub schedule_id: str
     pub owner_scope: str
     pub profile_id: Option<str>
+    pub cron_expr: str
+    pub tz_offset_min: i32
+    pub status: SchedStatus
+    pub next_run_at: Option<i64>
+    pub run_count: i64
+    pub max_runs: Option<i64>
+    pub aborted_claim: bool
 }
 
 /// Daemon-side pending/running schedule receipt checked by `schedules.guard` (ADR-0013:
 /// launch-time `profile_id` binding governs `DeleteAccount` even if the schedule later switched accounts).
 pub struct SchedDaemonRun {
+    pub run_id: str
     pub schedule_id: str
     pub owner_scope: str
     pub profile_id: Option<str>
@@ -682,6 +673,77 @@ pub struct SchedGuardPrepareReq {
     pub profile_id: Option<str>
 }
 
+/// Daemon-side reservation for two-phase `schedules.guard` (`prepare` -> `apply` -> `release`).
+priv struct SchedHeldReservation {
+    scope: str
+    client_id: u64
+    token: str
+    is_delete: bool
+    ids: Vec<str>
+    applied: bool
+}
+
+/// Daemon-side two-phase `schedules.guard` & schedule store (matches `apps/remote/src/daemon/schedule-store.ts`).
+/// Owns live schedule definitions + pending run receipts so `apply` executes real pause/delete
+/// mutations and persists them across offline, reconnect, and daemon restart (ADR-0013).
+pub struct SchedRemoteGuardState {
+    pub schedules: Vec<SchedDaemonRecord>
+    pub pending_runs: Vec<SchedDaemonRun>
+    priv held: Vec<SchedHeldReservation>
+}
+
+pub fn SchedRemoteGuardState.new() -> SchedRemoteGuardState {
+    SchedRemoteGuardState { schedules: [], pending_runs: [], held: [] }
+}
+
+pub fn SchedRemoteGuardState.upsert_schedule(mut st: SchedRemoteGuardState, rec: SchedDaemonRecord) {
+    let sid = rec.schedule_id.clone()
+    let updated = for i in 0..st.schedules.len() {
+        if st.schedules[i].schedule_id == sid {
+            st.schedules[i] = rec.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        st.schedules.push(rec.clone())
+    }
+}
+
+pub fn SchedRemoteGuardState.add_run(mut st: SchedRemoteGuardState, run: SchedDaemonRun) {
+    let rid = run.run_id.clone()
+    let updated = for i in 0..st.pending_runs.len() {
+        if st.pending_runs[i].run_id == rid {
+            st.pending_runs[i] = run.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        st.pending_runs.push(run.clone())
+    }
+}
+
+pub fn SchedRemoteGuardState.get_schedule(st: SchedRemoteGuardState, schedule_id: str) -> Option<SchedDaemonRecord> {
+    for i in 0..st.schedules.len() {
+        if st.schedules[i].schedule_id == schedule_id {
+            return .Some(st.schedules[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn SchedRemoteGuardState.is_guarded(st: SchedRemoteGuardState, schedule_id: str) -> bool {
+    for i in 0..st.held.len() {
+        if sched_vec_has(st.held[i].ids.slice(0, st.held[i].ids.len()), schedule_id) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn sched_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
     match a {
         .Some(av) => match b {
@@ -692,6 +754,24 @@ priv fn sched_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
     }
 }
 
+priv fn sched_status_to_i64(s: SchedStatus) -> i64 {
+    match s {
+        .Active => 0,
+        .Paused => 1,
+        .Completed => 2,
+    }
+}
+
+priv fn sched_status_from_i64(v: i64) -> SchedStatus {
+    if v == 1 {
+        .Paused
+    } else if v == 2 {
+        .Completed
+    } else {
+        .Active
+    }
+}
+
 /// Phase 1 (`prepare`): expands guarded IDs by daemon `profile_id` bindings, verifies per-item
 /// ownership (`"unknown"` on mismatch), and refuses `"busy"` on delete whenever any matched
 /// schedule or launch-time `profile_id`-bound run is in flight (ADR-0013).
@@ -699,8 +779,6 @@ priv fn sched_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
 pub fn SchedRemoteGuardState.prepare(
     mut st: SchedRemoteGuardState,
     req: SchedGuardPrepareReq,
-    bindings: [SchedDaemonBinding],
-    pending_runs: [SchedDaemonRun],
     in_flight_ids: [str],
 ) -> str {
     for i in 0..st.held.len() {
@@ -710,8 +788,8 @@ pub fn SchedRemoteGuardState.prepare(
     }
     let guard_ids = req.ids.clone()
     if req.profile_id is .Some(_) {
-        for bi in 0..bindings.len() {
-            let b = bindings[bi]
+        for bi in 0..st.schedules.len() {
+            let b = st.schedules[bi]
             if sched_opt_str_eq(b.profile_id, req.profile_id) &&
                 !sched_vec_has(guard_ids.slice(0, guard_ids.len()), b.schedule_id)
             {
@@ -721,8 +799,8 @@ pub fn SchedRemoteGuardState.prepare(
     }
     for k in 0..guard_ids.len() {
         let id = guard_ids[k]
-        for bi in 0..bindings.len() {
-            if bindings[bi].schedule_id == id && bindings[bi].owner_scope != req.scope {
+        for bi in 0..st.schedules.len() {
+            if st.schedules[bi].schedule_id == id && st.schedules[bi].owner_scope != req.scope {
                 return "unknown"
             }
         }
@@ -733,8 +811,8 @@ pub fn SchedRemoteGuardState.prepare(
             return "busy"
         }
     }
-    for ri in 0..pending_runs.len() {
-        let run = pending_runs[ri]
+    for ri in 0..st.pending_runs.len() {
+        let run = st.pending_runs[ri]
         let linked = sched_vec_has(guard_ids.slice(0, guard_ids.len()), run.schedule_id)
         let prof_match = sched_opt_str_eq(req.profile_id, run.profile_id)
         if !linked && !prof_match {
@@ -758,23 +836,256 @@ pub fn SchedRemoteGuardState.prepare(
     "ready"
 }
 
-/// Phase 2 (`apply`): verifies matching `(scope, client_id, token)` and marks change applied.
+/// Phase 2 (`apply`): verifies matching `(scope, client_id, token)` and ACTUALLY executes the
+/// requested pause or delete mutation on `st.schedules` (idempotent on duplicate apply).
+/// Pause sets `status = .Paused`, `next_run_at = .None`, `aborted_claim = true`.
+/// Delete removes the schedule definition while keeping unacknowledged `pending_runs` receipts.
 pub fn SchedRemoteGuardState.apply(
     mut st: SchedRemoteGuardState,
     scope: str,
     client_id: u64,
     token: str,
 ) -> str {
+    let hit_idx: Option<u64> = .None
     for i in 0..st.held.len() {
         if st.held[i].scope == scope {
             if st.held[i].client_id != client_id || st.held[i].token != token {
                 return "unknown"
             }
-            st.held[i].applied = true
-            return "applied"
+            hit_idx = .Some(i)
+            break
         }
     }
-    "unknown"
+    let idx = match hit_idx {
+        .Some(v) => v,
+        .None => return "unknown",
+    }
+    if st.held[idx].applied {
+        return "applied"
+    }
+    let is_delete = st.held[idx].is_delete
+    let ids = st.held[idx].ids.clone()
+    if is_delete {
+        let kept: Vec<SchedDaemonRecord> = []
+        for si in 0..st.schedules.len() {
+            if !sched_vec_has(ids.slice(0, ids.len()), st.schedules[si].schedule_id) {
+                kept.push(st.schedules[si].clone())
+            }
+        }
+        st.schedules = kept
+    } else {
+        for si in 0..st.schedules.len() {
+            if sched_vec_has(ids.slice(0, ids.len()), st.schedules[si].schedule_id) {
+                st.schedules[si].status = .Paused
+                st.schedules[si].next_run_at = .None
+                st.schedules[si].aborted_claim = true
+            }
+        }
+    }
+    st.held[idx].applied = true
+    "applied"
+}
+
+/// Initialize daemon-side durable schedule tables for restart/reconnect persistence tests.
+pub fn sched_daemon_init_db(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS remote_schedule (
+           schedule_id TEXT PRIMARY KEY,
+           owner_scope TEXT NOT NULL,
+           profile_id TEXT,
+           cron_expr TEXT NOT NULL,
+           tz_offset_min INTEGER NOT NULL,
+           status INTEGER NOT NULL,
+           next_run_at INTEGER,
+           run_count INTEGER NOT NULL,
+           max_runs INTEGER
+         );
+         CREATE TABLE IF NOT EXISTS remote_schedule_run (
+           run_id TEXT PRIMARY KEY,
+           schedule_id TEXT NOT NULL,
+           owner_scope TEXT NOT NULL,
+           profile_id TEXT,
+           running INTEGER NOT NULL,
+           valid_receipt INTEGER NOT NULL
+         );",
+    )?
+}
+
+/// Persist daemon schedules + pending receipts atomically in one SQLite transaction.
+pub fn sched_daemon_persist(
+    db: SqliteDb,
+    st: SchedRemoteGuardState,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        db.exec("DELETE FROM remote_schedule; DELETE FROM remote_schedule_run;")?
+        let ins_s = db.prepare(
+            "INSERT INTO remote_schedule (schedule_id, owner_scope, profile_id, cron_expr, tz_offset_min, status, next_run_at, run_count, max_runs) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+        )?
+        let s_err: Option<ServerError> = try {
+            for i in 0..st.schedules.len() {
+                let rec = st.schedules[i]
+                ins_s.reset()?
+                ins_s.bind_text(1, rec.schedule_id)?
+                ins_s.bind_text(2, rec.owner_scope)?
+                match rec.profile_id {
+                    .Some(pid) => ins_s.bind_text(3, pid)?,
+                    .None => ins_s.bind_null(3)?,
+                }
+                ins_s.bind_text(4, rec.cron_expr)?
+                ins_s.bind_i64(5, rec.tz_offset_min.to_i64())?
+                ins_s.bind_i64(6, sched_status_to_i64(rec.status))?
+                match rec.next_run_at {
+                    .Some(t) => ins_s.bind_i64(7, t)?,
+                    .None => ins_s.bind_null(7)?,
+                }
+                ins_s.bind_i64(8, rec.run_count)?
+                match rec.max_runs {
+                    .Some(m) => ins_s.bind_i64(9, m)?,
+                    .None => ins_s.bind_null(9)?,
+                }
+                let _ = ins_s.step()?
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        ins_s.finalize()?
+        if s_err is .Some(err) {
+            fail err
+        }
+
+        let ins_r = db.prepare(
+            "INSERT INTO remote_schedule_run (run_id, schedule_id, owner_scope, profile_id, running, valid_receipt) VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+        )?
+        let r_err: Option<ServerError> = try {
+            for i in 0..st.pending_runs.len() {
+                let run = st.pending_runs[i]
+                ins_r.reset()?
+                ins_r.bind_text(1, run.run_id)?
+                ins_r.bind_text(2, run.schedule_id)?
+                ins_r.bind_text(3, run.owner_scope)?
+                match run.profile_id {
+                    .Some(pid) => ins_r.bind_text(4, pid)?,
+                    .None => ins_r.bind_null(4)?,
+                }
+                ins_r.bind_i64(5, if run.running { 1 } else { 0 })?
+                ins_r.bind_i64(6, if run.valid_receipt { 1 } else { 0 })?
+                let _ = ins_r.step()?
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        ins_r.finalize()?
+        if r_err is .Some(err) {
+            fail err
+        }
+    }?
+}
+
+/// Phase 2 (`apply`) + atomic durable persistence to SQLite (matches `ScheduleStore.#applyChange`).
+pub fn sched_daemon_apply_and_persist(
+    db: SqliteDb,
+    mut st: SchedRemoteGuardState,
+    scope: str,
+    client_id: u64,
+    token: str,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let res = st.apply(scope, client_id, token)
+    if res == "applied" {
+        sched_daemon_persist(db, st)?
+    }
+    res
+}
+
+/// Daemon restart recovery (`ScheduleStore.init`): reloads persisted schedules & receipts,
+/// converts any stale `running = true` receipts to failed (`running = false`), and fast-forwards
+/// stale active schedules via `sched_on_startup` without replaying missed runs.
+pub fn sched_daemon_load(
+    db: SqliteDb,
+    now_ms: i64,
+) -> SchedRemoteGuardState needs { SqliteFfi } fails { ServerError } {
+    let st = SchedRemoteGuardState.new()
+    let sel_s = db.prepare(
+        "SELECT schedule_id, owner_scope, profile_id, cron_expr, tz_offset_min, status, next_run_at, run_count, max_runs FROM remote_schedule ORDER BY schedule_id ASC;",
+    )?
+    let s_err: Option<ServerError> = try {
+        while true {
+            match sel_s.step()? {
+                .Row => {
+                    let rec = SchedDaemonRecord {
+                        schedule_id: sel_s.column_text(0)?,
+                        owner_scope: sel_s.column_text(1)?,
+                        profile_id: sel_s.column_text_opt(2)?,
+                        cron_expr: sel_s.column_text(3)?,
+                        tz_offset_min: sel_s.column_i64(4).to_i32(),
+                        status: sched_status_from_i64(sel_s.column_i64(5)),
+                        next_run_at: sel_s.column_i64_opt(6)?,
+                        run_count: sel_s.column_i64(7),
+                        max_runs: sel_s.column_i64_opt(8)?,
+                        aborted_claim: false,
+                    }
+                    let plan = SchedPlan {
+                        id: rec.schedule_id.clone(),
+                        machine_id: "remote",
+                        project_id: "",
+                        profile_id: rec.profile_id.clone(),
+                        cron_expr: rec.cron_expr.clone(),
+                        tz_offset_min: rec.tz_offset_min,
+                        status: rec.status,
+                        next_run_at: rec.next_run_at,
+                        run_count: rec.run_count,
+                        max_runs: rec.max_runs,
+                        in_flight: false,
+                        guarded: false,
+                    }
+                    if sched_on_startup(plan, now_ms)? is .Some(prog) {
+                        rec.status = prog.status
+                        rec.next_run_at = prog.next_run_at
+                    }
+                    st.schedules.push(rec)
+                },
+                .Done => break,
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    sel_s.finalize()?
+    if s_err is .Some(err) {
+        fail err
+    }
+
+    let sel_r = db.prepare(
+        "SELECT run_id, schedule_id, owner_scope, profile_id, running, valid_receipt FROM remote_schedule_run ORDER BY run_id ASC;",
+    )?
+    let r_err: Option<ServerError> = try {
+        while true {
+            match sel_r.step()? {
+                .Row => {
+                    // Restart marks any previously running receipt as failed (`running = false`).
+                    st.pending_runs.push(SchedDaemonRun {
+                        run_id: sel_r.column_text(0)?,
+                        schedule_id: sel_r.column_text(1)?,
+                        owner_scope: sel_r.column_text(2)?,
+                        profile_id: sel_r.column_text_opt(3)?,
+                        running: false,
+                        valid_receipt: sel_r.column_i64(5) != 0,
+                    })
+                },
+                .Done => break,
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    sel_r.finalize()?
+    if r_err is .Some(err) {
+        fail err
+    }
+    st
 }
 
 /// Phase 3 (`release`): releases reservation for matching `(scope, client_id, token)`.
@@ -1152,7 +1463,7 @@ pub fn task_run_n4_probe(
     let db = SqliteDb.open(db_path, 5000)?
     let swarm_err: Option<ServerError> = try {
         swarm_init_sqlite_schema(db)?
-        db.exec("INSERT INTO conversation (id, swarm_id) VALUES ('conv-coord', NULL), ('conv-wa', 'sw_0000000001');")?
+        db.exec("INSERT INTO conversation (id, task_id, swarm_id) VALUES ('conv-coord', 'task-42', NULL), ('conv-wa', NULL, 'sw_0000000001');")?
         .None
     } catch {
         err => .Some(err),
@@ -1185,7 +1496,10 @@ pub fn task_run_n4_probe(
     }
 
     let rb_ok = try {
-        !swarm_commit_delivery_tx(db, mut sw, "worker-a", "wake #2", post_seq, 0, true)?
+        // Stale stop_epoch is rejected with 0 writes before touching SQLite.
+        let stale_epoch_rejected = !swarm_commit_delivery_tx_guarded(db, mut sw, sw.stop_epoch + 99, "worker-a", "stale epoch", post_seq, 0, false)?
+        let rb = !swarm_commit_delivery_tx(db, mut sw, "worker-a", "wake #2", post_seq, 0, true)?
+        stale_epoch_rejected && rb
     } catch {
         err => {
             db.close_quiet()
@@ -1414,24 +1728,56 @@ pub fn task_run_n4_probe(
         _ => false,
     }
 
+    // Also verify missing connection generation snapshot fails closed (ADR-0013 / Postmortem 140).
+    let v_no_gen = sched_evaluate_guard(
+        .DeleteSchedule,
+        "local",
+        plans_remote.slice(0, 1),
+        .None,
+        .None,
+        busy_rem.slice(0, 1),
+        exp_gens.slice(0, 0),
+    )
+    let no_gen_refused = match v_no_gen {
+        .Refused { code, queued_for_later, .. } => code == "machine_offline" && !queued_for_later,
+        _ => false,
+    }
+
+    let daemon_db_path = std.path.join(work_dir, "n4-daemon-sched.sqlite")
+    let daemon_db = SqliteDb.open(daemon_db_path, 5000)?
+    let daemon_init_err: Option<ServerError> = try {
+        sched_daemon_init_db(daemon_db)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if daemon_init_err is .Some(err) {
+        daemon_db.close_quiet()
+        fail err
+    }
+
     let daemon_guard = SchedRemoteGuardState.new()
+    daemon_guard.upsert_schedule(SchedDaemonRecord {
+        schedule_id: "sch-1",
+        owner_scope: "host-1:ssh-devbox",
+        profile_id: .Some("prof-new"),
+        cron_expr: "*/15 * * * *",
+        tz_offset_min: 0,
+        status: .Active,
+        next_run_at: .Some(1_735_689_600_000),
+        run_count: 0,
+        max_runs: .Some(5),
+        aborted_claim: false,
+    })
+    daemon_guard.add_run(SchedDaemonRun {
+        run_id: "run-old-1",
+        schedule_id: "sch-1",
+        owner_scope: "host-1:ssh-devbox",
+        profile_id: .Some("prof-old"),
+        running: true,
+        valid_receipt: true,
+    })
     let empty_inflight: Vec<str> = []
-    let daemon_bindings: Vec<SchedDaemonBinding> = [
-        SchedDaemonBinding {
-            schedule_id: "sch-1",
-            owner_scope: "host-1:ssh-devbox",
-            profile_id: .Some("prof-new"),
-        },
-    ]
-    let daemon_runs: Vec<SchedDaemonRun> = [
-        SchedDaemonRun {
-            schedule_id: "sch-1",
-            owner_scope: "host-1:ssh-devbox",
-            profile_id: .Some("prof-old"),
-            running: true,
-            valid_receipt: true,
-        },
-    ]
     // Mid-run account switch: deleting launch-time `prof-old` MUST be refused as "busy".
     let prep_switched = daemon_guard.prepare(
         SchedGuardPrepareReq {
@@ -1442,10 +1788,9 @@ pub fn task_run_n4_probe(
             ids: [],
             profile_id: .Some("prof-old"),
         },
-        daemon_bindings.slice(0, 1),
-        daemon_runs.slice(0, 1),
         empty_inflight.slice(0, 0),
     )
+    // Pause `sch-1` -> apply_and_persist actually sets status=Paused, next_run_at=None on disk!
     let prep = daemon_guard.prepare(
         SchedGuardPrepareReq {
             scope: "host-1:ssh-devbox",
@@ -1455,13 +1800,36 @@ pub fn task_run_n4_probe(
             ids: ["sch-1"],
             profile_id: .None,
         },
-        daemon_bindings.slice(0, 1),
-        daemon_runs.slice(0, 1),
         empty_inflight.slice(0, 0),
     )
     let is_g = daemon_guard.is_guarded("sch-1")
-    let app = daemon_guard.apply("host-1:ssh-devbox", 10, "tok-1")
+    let app = try {
+        sched_daemon_apply_and_persist(daemon_db, mut daemon_guard, "host-1:ssh-devbox", 10, "tok-1")?
+    } catch {
+        err => {
+            daemon_db.close_quiet()
+            fail err
+        },
+    }
     let rel = daemon_guard.release("host-1:ssh-devbox", 10, "tok-1")
+    let paused_in_mem = match daemon_guard.get_schedule("sch-1") {
+        .Some(rec) => rec.status == .Paused && rec.next_run_at is .None && rec.aborted_claim,
+        .None => false,
+    }
+    // Reload from disk (simulated daemon restart): sch-1 MUST remain Paused with next_run_at=None.
+    let reloaded = try {
+        sched_daemon_load(daemon_db, 1_735_693_200_000)?
+    } catch {
+        err => {
+            daemon_db.close_quiet()
+            fail err
+        },
+    }
+    daemon_db.close()?
+    let paused_after_restart = match reloaded.get_schedule("sch-1") {
+        .Some(rec) => rec.status == .Paused && rec.next_run_at is .None,
+        .None => false,
+    }
     let prep2 = daemon_guard.prepare(
         SchedGuardPrepareReq {
             scope: "host-1:ssh-devbox",
@@ -1471,13 +1839,11 @@ pub fn task_run_n4_probe(
             ids: ["sch-1"],
             profile_id: .None,
         },
-        daemon_bindings.slice(0, 1),
-        daemon_runs.slice(0, 0),
         empty_inflight.slice(0, 0),
     )
     let dropped = daemon_guard.release_for_client(11)
-    let adr13_two_phase_ok = prep_switched == "busy" && prep == "ready" && is_g &&
-        app == "applied" && rel == "released" &&
+    let adr13_two_phase_ok = no_gen_refused && prep_switched == "busy" && prep == "ready" && is_g &&
+        app == "applied" && rel == "released" && paused_in_mem && paused_after_restart &&
         prep2 == "ready" && dropped == 1 && !daemon_guard.is_guarded("sch-1")
     if !adr13_offline_refused || !adr13_busy_refused || !adr13_local_allowed || !adr13_two_phase_ok {
         fail ServerError.Assertion { detail: "ADR-0013 guard verification failed" }
