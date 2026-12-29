@@ -657,11 +657,26 @@ pub fn mem_find_identifier(content: str, ids_lower: [str]) -> Option<MemIdMatch>
     .None
 }
 
-priv fn lookup_mode_slice(text: [u16], start: u64, end: u64) -> MemLookupMode {
-    for i in start..end {
-        if is_cjk(text[i]) { return if end - start >= 3 { .Tri } else { .Like } }
+priv fn count_codepoints(text: [u16], start: u64, end: u64) -> u64 {
+    let cp: u64 = 0
+    let i = start
+    while i < end {
+        if text[i] >= 0xD800 && text[i] <= 0xDBFF && i + 1 < end && text[i + 1] >= 0xDC00 && text[i + 1] <= 0xDFFF {
+            i += 2
+        } else {
+            i += 1
+        }
+        cp += 1
     }
-    if end - start >= 3 && text[start] == 35 { .Tri } else { .U61 }
+    cp
+}
+
+priv fn lookup_mode_slice(text: [u16], start: u64, end: u64) -> MemLookupMode {
+    let cps = count_codepoints(text, start, end)
+    for i in start..end {
+        if is_cjk(text[i]) { return if cps >= 3 { .Tri } else { .Like } }
+    }
+    if cps >= 3 && text[start] == 35 { .Tri } else { .U61 }
 }
 
 priv fn classify_ascii_entity(text: [u16], start: u64, end: u64, query_has_cjk: bool) -> bool {
@@ -1196,7 +1211,7 @@ pub fn mem_fit_prompt_directory(
 // Scope Authorization & SQLite Memory Log Engine (Contract C / R7)
 // ---------------------------------------------------------------------------
 
-/// Resolves the authorized memory scope for a host conversation (Postmortem 093 + archive/delete guard).
+/// Resolves the authorized memory scope for a host conversation (Postmortem 093 + fail-closed guard).
 pub fn mem_resolve_scope(input: MemScopeInput) -> Option<str> {
     if input.archived || input.deleted || input.project_archived || input.project_deleted { return .None }
     if input.conv_scope is .Some("free") { return .None }
@@ -1204,9 +1219,13 @@ pub fn mem_resolve_scope(input: MemScopeInput) -> Option<str> {
         if lid == input.conv_id { return .Some("personal") }
     }
     if input.project_kind != "project" || input.project_id.is_empty() { return .None }
-    let has_task = match input.task_id { .Some(t) => !t.is_empty(), .None => false }
-    let proj_scoped = match input.conv_scope { .Some(sc) => sc == "project" || sc == "task", .None => false }
-    if proj_scoped || has_task || input.is_main { .Some("project:${input.project_id}") } else { .None }
+    match input.conv_scope {
+        .Some(sc) => if sc == "project" || sc == "task" { .Some("project:${input.project_id}") } else { .None },
+        .None => {
+            let has_task = match input.task_id { .Some(t) => !t.is_empty(), .None => false }
+            if has_task || input.is_main { .Some("project:${input.project_id}") } else { .None }
+        },
+    }
 }
 
 /// Initializes the standalone SQLite memory log schema (independent cursor, L2 events, dual FTS5, L1, L0).
@@ -1332,33 +1351,41 @@ priv fn upsert_memory_session(
     conversation_id: Option<str>, task_id: Option<str>, title: str, kind: str,
     started_at: i64, updated_at: i64, archived: bool, deleted: bool,
 ) needs { SqliteFfi } fails { ServerError } {
-    let stmt = mem_db.prepare(
-        "INSERT INTO memory_sessions (
-            id, scope, project_id, project_name, conversation_id, task_id,
-            title, kind, started_at, updated_at, archived, deleted
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-         ON CONFLICT(id) DO UPDATE SET
-            scope = excluded.scope, project_id = excluded.project_id,
-            project_name = CASE WHEN excluded.scope = 'personal' THEN NULL ELSE excluded.project_name END,
-            conversation_id = excluded.conversation_id, task_id = excluded.task_id,
-            title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE memory_sessions.title END,
-            updated_at = MAX(memory_sessions.updated_at, excluded.updated_at),
-            archived = excluded.archived, deleted = excluded.deleted;",
-    )?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, id)?
-    stmt.bind_text(2, scope)?
-    bind_text_opt(stmt, 3, project_id)?
-    bind_text_opt(stmt, 4, if scope == "personal" { .None } else { project_name })?
-    bind_text_opt(stmt, 5, conversation_id)?
-    bind_text_opt(stmt, 6, task_id)?
-    stmt.bind_text(7, title)?
-    stmt.bind_text(8, kind)?
-    stmt.bind_i64(9, started_at)?
-    stmt.bind_i64(10, updated_at)?
-    stmt.bind_i64(11, if archived { 1 } else { 0 })?
-    stmt.bind_i64(12, if deleted { 1 } else { 0 })?
-    let _ = stmt.step()?
+    {
+        let stmt = mem_db.prepare(
+            "INSERT INTO memory_sessions (
+                id, scope, project_id, project_name, conversation_id, task_id,
+                title, kind, started_at, updated_at, archived, deleted
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                scope = excluded.scope, project_id = excluded.project_id,
+                project_name = CASE WHEN excluded.scope = 'personal' THEN NULL ELSE excluded.project_name END,
+                conversation_id = excluded.conversation_id, task_id = excluded.task_id,
+                title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE memory_sessions.title END,
+                updated_at = MAX(memory_sessions.updated_at, excluded.updated_at),
+                archived = excluded.archived, deleted = excluded.deleted;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, id)?
+        stmt.bind_text(2, scope)?
+        bind_text_opt(stmt, 3, project_id)?
+        bind_text_opt(stmt, 4, if scope == "personal" { .None } else { project_name })?
+        bind_text_opt(stmt, 5, conversation_id)?
+        bind_text_opt(stmt, 6, task_id)?
+        stmt.bind_text(7, title)?
+        stmt.bind_text(8, kind)?
+        stmt.bind_i64(9, started_at)?
+        stmt.bind_i64(10, updated_at)?
+        stmt.bind_i64(11, if archived { 1 } else { 0 })?
+        stmt.bind_i64(12, if deleted { 1 } else { 0 })?
+        let _ = stmt.step()?
+    }
+    // Keep L1 directory scope synchronized atomically even when 0 new events arrive.
+    let idx_upd = mem_db.prepare("UPDATE memory_session_index SET scope = ?1 WHERE session_id = ?2 AND scope != ?1;")?
+    defer idx_upd.finalize_quiet()
+    idx_upd.bind_text(1, scope)?
+    idx_upd.bind_text(2, id)?
+    let _ = idx_upd.step()?
 }
 
 priv fn hide_memory_session(mem_db: SqliteDb, id: str, archived: bool, deleted: bool) needs { SqliteFfi } fails { ServerError } {
@@ -1477,6 +1504,30 @@ priv fn append_memory_event(
     true
 }
 
+priv fn safe_u16_prefix_len(units: [u16], max_units: u64) -> u64 {
+    if units.len() <= max_units { return units.len() }
+    let take = max_units
+    if take > 0 && units[take - 1] >= 0xD800 && units[take - 1] <= 0xDBFF { take - 1 } else { take }
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { (b - '0').to_i32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_i32() }
+    else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_i32() }
+    else { -1 }
+}
+
+priv fn parse_hex4(s: str, pos: u64) -> Option<u32> {
+    if pos + 4 > s.len() { return .None }
+    let acc: u32 = 0
+    for k in 0..4 {
+        let d = hex_val(s.byte(pos + k))
+        if d < 0 { return .None }
+        acc = (acc << 4) | d.to_u32()
+    }
+    .Some(acc)
+}
+
 priv fn rebuild_session_index(mem_db: SqliteDb, session_id: str) needs { SqliteFfi } fails { ServerError } {
     let srow: Option<(str, str)> = {
         let sstmt = mem_db.prepare("SELECT scope, title, archived, deleted FROM memory_sessions WHERE id = ?1;")?
@@ -1515,10 +1566,10 @@ priv fn rebuild_session_index(mem_db: SqliteDb, session_id: str) needs { SqliteF
 
     let fu = mem_utf8_to_utf16(first_text)
     let fc = collapse_ws_vec(fu.slice(0, fu.len()))
-    let open_snip = mem_utf16_to_utf8(fc.slice(0, if fc.len() > 120 { 120 } else { fc.len() }))
+    let open_snip = mem_utf16_to_utf8(fc.slice(0, safe_u16_prefix_len(fc.slice(0, fc.len()), 120)))
     let lu = mem_utf8_to_utf16(last_text)
     let lc = collapse_ws_vec(lu.slice(0, lu.len()))
-    let close_snip = mem_utf16_to_utf8(lc.slice(0, if lc.len() > 120 { 120 } else { lc.len() }))
+    let close_snip = mem_utf16_to_utf8(lc.slice(0, safe_u16_prefix_len(lc.slice(0, lc.len()), 120)))
 
     let sb = std.bytes.Bytes.new()
     if !title.is_empty() { sb.push_str(title) }
@@ -1582,11 +1633,35 @@ priv fn extract_json_string_field(json: str, key: str) -> Option<str> {
             if c == '"' { return .Some(out.into_str_lossy()) }
             if c == '\\' && q + 1 < n {
                 let esc = json.byte(q + 1)
-                if esc == 'n' { out.push_byte('\n') }
-                else if esc == 'r' { out.push_byte('\r') }
-                else if esc == 't' { out.push_byte('\t') }
-                else { out.push_byte(esc) }
-                q += 2
+                if esc == 'n' { out.push_byte('\n'); q += 2 }
+                else if esc == 'r' { out.push_byte('\r'); q += 2 }
+                else if esc == 't' { out.push_byte('\t'); q += 2 }
+                else if esc == 'b' { out.push_byte(8); q += 2 }
+                else if esc == 'f' { out.push_byte(12); q += 2 }
+                else if esc == 'u' {
+                    match parse_hex4(json, q + 2) {
+                        .Some(u1) => {
+                            q += 6
+                            if u1 >= 0xD800 && u1 <= 0xDBFF && q + 6 <= n && json.byte(q) == '\\' && json.byte(q + 1) == 'u' {
+                                match parse_hex4(json, q + 2) {
+                                    .Some(u2) => if u2 >= 0xDC00 && u2 <= 0xDFFF {
+                                        let cp = 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00))
+                                        push_utf8_cp(mut out, cp)
+                                        q += 6
+                                    } else {
+                                        push_utf8_cp(mut out, 0xFFFD)
+                                    },
+                                    .None => push_utf8_cp(mut out, 0xFFFD),
+                                }
+                            } else if u1 >= 0xD800 && u1 <= 0xDFFF {
+                                push_utf8_cp(mut out, 0xFFFD)
+                            } else {
+                                push_utf8_cp(mut out, u1)
+                            }
+                        },
+                        .None => { out.push_byte(esc); q += 2 },
+                    }
+                } else { out.push_byte(esc); q += 2 }
             } else { out.push_byte(c); q += 1 }
         }
         return .None
@@ -1835,10 +1910,8 @@ pub fn mem_sync_from_host(
                     )?
                 },
                 .None => {
-                    hide_memory_session(
-                        mem_db, sid, c.archived || c.project_archived,
-                        c.deleted || c.project_deleted || c.scope is .Some("free"),
-                    )?
+                    // Fail closed: any unscoped conversation is marked hidden (matching host-sync.ts).
+                    hide_memory_session(mem_db, sid, c.archived || c.project_archived, true)?
                 },
             }
         }
@@ -1955,6 +2028,7 @@ priv fn build_fts_literal(term: str) -> str {
     b.push_byte('"')
     for i in 0..term.len() {
         let c = term.byte(i)
+        if c == 0 { continue }
         if c == '"' { b.push_byte('"'); b.push_byte('"') } else { b.push_byte(c) }
     }
     b.push_byte('"')
@@ -1966,6 +2040,7 @@ priv fn escape_like_pattern(term: str) -> str {
     b.push_byte('%')
     for i in 0..term.len() {
         let c = term.byte(i)
+        if c == 0 { continue }
         if c == '%' || c == '_' || c == '\\' { b.push_byte('\\') }
         b.push_byte(c)
     }
@@ -1988,24 +2063,31 @@ priv struct ExclusionCutoff {
     cutoff_seq: i64
 }
 
-priv fn resolve_exclusion_cutoff(mem_db: SqliteDb, current_session_id: Option<str>, exclude_recent: u32) -> ExclusionCutoff needs { SqliteFfi } fails { ServerError } {
+priv fn resolve_exclusion_cutoff(
+    mem_db: SqliteDb, current_session_id: Option<str>, exclude_source_id: Option<str>, exclude_recent: u32,
+) -> ExclusionCutoff needs { SqliteFfi } fails { ServerError } {
     let .Some(cur_sid) = current_session_id else { return ExclusionCutoff { exclude_all_current: false, cutoff_seq: 0 } }
     if cur_sid.is_empty() || exclude_recent == 0 { return ExclusionCutoff { exclude_all_current: false, cutoff_seq: 0 } }
+    let has_excl = match exclude_source_id { .Some(s) => !s.is_empty(), .None => false }
+    let trig_clause = if has_excl { " AND (source_session_id || ':' || source_entry_seq) != ?2" } else { "" }
     let has_chat = {
-        let s = mem_db.prepare("SELECT 1 FROM memory_events WHERE session_id = ?1 AND kind IN ('user_msg', 'assistant_msg') LIMIT 1;")?
+        let s = mem_db.prepare(
+            "SELECT 1 FROM memory_events WHERE session_id = ?1 AND kind IN ('user_msg', 'assistant_msg')$trig_clause LIMIT 1;",
+        )?
         defer s.finalize_quiet()
         s.bind_text(1, cur_sid)?
+        if has_excl { if exclude_source_id is .Some(es) { s.bind_text(2, es)? } }
         s.step()? is .Row
     }
-    let sql = if has_chat {
-        "SELECT seq FROM memory_events WHERE session_id = ?1 AND kind IN ('user_msg', 'assistant_msg') ORDER BY seq DESC LIMIT 1 OFFSET ?2;"
-    } else {
-        "SELECT seq FROM memory_events WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2;"
-    }
-    let stmt = mem_db.prepare(sql)?
+    let off_idx: i32 = if has_excl { 3 } else { 2 }
+    let kind_clause = if has_chat { " AND kind IN ('user_msg', 'assistant_msg')" } else { "" }
+    let stmt = mem_db.prepare(
+        "SELECT seq FROM memory_events WHERE session_id = ?1$kind_clause$trig_clause ORDER BY seq DESC LIMIT 1 OFFSET ?$off_idx;",
+    )?
     defer stmt.finalize_quiet()
     stmt.bind_text(1, cur_sid)?
-    stmt.bind_i64(2, (exclude_recent - 1).to_i64())?
+    if has_excl { if exclude_source_id is .Some(es) { stmt.bind_text(2, es)? } }
+    stmt.bind_i64(off_idx, (exclude_recent - 1).to_i64())?
     match stmt.step()? {
         .Row => ExclusionCutoff { exclude_all_current: false, cutoff_seq: stmt.column_i64(0) },
         .Done => ExclusionCutoff { exclude_all_current: true, cutoff_seq: 0 },
@@ -2055,26 +2137,31 @@ priv fn lookup_term_candidates(
     }
     let param1 = match term.mode { .Like => escape_like_pattern(term.term), _ => build_fts_literal(term.term) }
 
-    let stmt = mem_db.prepare(sql)?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, param1)?
-    for i in 0..scopes.len() { stmt.bind_text(2 + i.to_i32(), scopes[i])? }
-    if has_excl_src { if exclude_source_id is .Some(s) { stmt.bind_text(excl_src_idx, s)? } }
-    if has_cur_sid {
-        if current_session_id is .Some(cs) { stmt.bind_text(cur_sid_idx, cs)? }
-        if !cutoff.exclude_all_current { stmt.bind_i64(cutoff_idx, cutoff.cutoff_seq)? }
+    let is_fts = !(term.mode is .Like)
+    try {
+        let stmt = mem_db.prepare(sql)?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, param1)?
+        for i in 0..scopes.len() { stmt.bind_text(2 + i.to_i32(), scopes[i])? }
+        if has_excl_src { if exclude_source_id is .Some(s) { stmt.bind_text(excl_src_idx, s)? } }
+        if has_cur_sid {
+            if current_session_id is .Some(cs) { stmt.bind_text(cur_sid_idx, cs)? }
+            if !cutoff.exclude_all_current { stmt.bind_i64(cutoff_idx, cutoff.cutoff_seq)? }
+        }
+        stmt.bind_i64(limit_idx, limit)?
+        let out: Vec<MemCandidateEvent> = []
+        while stmt.step()? is .Row {
+            out.push(MemCandidateEvent {
+                id: stmt.column_i64(0), session_id: stmt.column_text(1)?, scope: stmt.column_text(2)?,
+                seq: stmt.column_i64(3), ts: stmt.column_i64(4), role: stmt.column_text(5)?,
+                kind: stmt.column_text(6)?, content: stmt.column_text(7)?, has_full_text: stmt.column_i64(8) != 0,
+                original_len: stmt.column_i64(9).to_u64(), session_title: stmt.column_text(10)?,
+            })
+        }
+        out
+    } catch {
+        err => if is_fts { [] } else { fail err },
     }
-    stmt.bind_i64(limit_idx, limit)?
-    let out: Vec<MemCandidateEvent> = []
-    while stmt.step()? is .Row {
-        out.push(MemCandidateEvent {
-            id: stmt.column_i64(0), session_id: stmt.column_text(1)?, scope: stmt.column_text(2)?,
-            seq: stmt.column_i64(3), ts: stmt.column_i64(4), role: stmt.column_text(5)?,
-            kind: stmt.column_text(6)?, content: stmt.column_text(7)?, has_full_text: stmt.column_i64(8) != 0,
-            original_len: stmt.column_i64(9).to_u64(), session_title: stmt.column_text(10)?,
-        })
-    }
-    out
 }
 
 priv fn intern_norm_id(mut norms: Vec<str>, norm: str) -> u32 {
@@ -2194,7 +2281,7 @@ pub fn mem_precheck(mem_db: SqliteDb, opts: MemPrecheckOptions) -> MemPrecheckRe
     }
     let max_clues = if opts.max_clues == 0 { MEM_DEFAULT_MAX_CLUES } else if opts.max_clues > 10 { 10 } else { opts.max_clues }
     let max_tokens = if opts.max_tokens == 0 { MEM_DEFAULT_MAX_TOKENS } else { opts.max_tokens }
-    let cutoff = resolve_exclusion_cutoff(mem_db, opts.current_session_id, opts.exclude_recent)?
+    let cutoff = resolve_exclusion_cutoff(mem_db, opts.current_session_id, opts.exclude_source_id, opts.exclude_recent)?
     let probe_limit = (MEM_MAX_TERM_DF + 1).to_i64()
 
     let buckets: Vec<CandidateBucket> = []
@@ -2243,7 +2330,7 @@ pub fn mem_format_prompt_note(mem_db: SqliteDb, opts: MemPromptNoteOptions) -> s
         let stmt = mem_db.prepare(
             "SELECT i.session_id, s.project_name, i.summary, i.start_seq, i.end_seq, i.updated_at
              FROM memory_session_index i JOIN memory_sessions s ON s.id = i.session_id
-             WHERE i.scope IN ($scope_ph) AND s.archived = 0 AND s.deleted = 0$excl_sql
+             WHERE s.scope IN ($scope_ph) AND s.archived = 0 AND s.deleted = 0$excl_sql
              ORDER BY i.updated_at DESC LIMIT 8;",
         )?
         defer stmt.finalize_quiet()

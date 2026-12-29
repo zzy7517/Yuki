@@ -533,6 +533,152 @@ test "memory recall: deterministic total-order ranking, CJK sub-term fallback, U
     }
 }
 
+test "memory audit regressions: L1 re-scope isolation, fail-closed scopes, FTS5/surrogate safety, exclude_source_id cutoff, and JSON unicode escapes" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ym-aud")?
+        defer tmp.close_quiet()
+        let host_path = std.path.join(tmp.path(), "host.sqlite")
+        let mem_path = std.path.join(tmp.path(), "mem.sqlite")
+
+        let host = SqliteDb.open(host_path, 5000)?
+        defer host.close_quiet()
+        let mem = SqliteDb.open(mem_path, 5000)?
+        defer mem.close_quiet()
+        setup_test_host_db(host)?
+        mem_init_schema(mem)?
+
+        // P1-2a: Explicit non-project conv_scope (`direct`/`channel`) must fail closed even if main=true or task_id is set.
+        assert mem_resolve_scope(MemScopeInput {
+            conv_id: "c-dir", conv_scope: .Some("direct"), project_id: "proj-a", project_kind: "project",
+            task_id: .Some("t1"), is_main: true, archived: false, deleted: false,
+            project_archived: false, project_deleted: false, global_leader_conv_id: .None,
+        }) is .None
+        assert mem_resolve_scope(MemScopeInput {
+            conv_id: "c-ch", conv_scope: .Some("channel"), project_id: "proj-a", project_kind: "project",
+            task_id: .None, is_main: true, archived: false, deleted: false,
+            project_archived: false, project_deleted: false, global_leader_conv_id: .None,
+        }) is .None
+        // Legacy NULL conv_scope still uses is_main/task_id fallback.
+        assert mem_resolve_scope(MemScopeInput {
+            conv_id: "c-leg", conv_scope: .None, project_id: "proj-a", project_kind: "project",
+            task_id: .None, is_main: true, archived: false, deleted: false,
+            project_archived: false, project_deleted: false, global_leader_conv_id: .None,
+        }) is .Some("project:proj-a")
+
+        // Build a 119-ASCII-char + emoji string so boundary 120 falls mid-surrogate pair.
+        let b119 = std.bytes.Bytes.new()
+        for _ in 0..119 { b119.push_byte('a') }
+        let s119 = b119.into_str_lossy()
+
+        host.with_transaction() {
+            host.exec(
+                "INSERT INTO project (id, kind, name) VALUES
+                   ('proj-a', 'project', 'Alpha'),
+                   ('proj-b', 'project', 'Beta');
+                 INSERT INTO conversation (id, project_id, scope, main, name, created_at, updated_at) VALUES
+                   ('c-move', 'proj-a', 'project', 0, 'Movable Chat', 1700000000000, 1700000000000),
+                   ('c-hide', 'proj-a', 'project', 0, 'Hideable Chat', 1700000000000, 1700000000000),
+                   ('c-esc',  'proj-b', 'project', 0, 'Escape Chat', 1700000000000, 1700000000000);
+                 INSERT INTO session (id, conversation_id, purpose, remote_seq, created_at, updated_at) VALUES
+                   ('sm', 'c-move', 'chat', 1, 1700000000000, 1700000000000),
+                   ('sh', 'c-hide', 'chat', 2, 1700000000000, 1700000000000),
+                   ('se', 'c-esc',  'chat', 3, 1700000000000, 1700000000000);
+                 INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES
+                   ('sm', 1, 'm1', '{\"role\":\"user\",\"text\":\"RescopedSecret_P0_AlphaToBeta\"}', 1700000001000),
+                   ('sh', 1, 'h1', '{\"role\":\"user\",\"text\":\"DirectHideSecret_P1_2\"}', 1700000002000),
+                   ('se', 1, 'e1', '{\"role\":\"user\",\"text\":\"\\u4e2d\\u6587\\uD83D\\uDE80 🚀中 JSONEscapeEntity_P1_5\"}', 1700000003000),
+                   ('se', 2, 'e2', '{\"role\":\"user\",\"text\":\"${s119}\\uD83D\\uDE80 tail after emoji\"}', 1700000004000),
+                   ('se', 3, 'e3', '{\"role\":\"user\",\"text\":\"CutoffMsgOne_P1_4\"}', 1700000005000),
+                   ('se', 4, 'e4', '{\"role\":\"user\",\"text\":\"CutoffMsgTwo_P1_4\"}', 1700000006000),
+                   ('se', 5, 'e5', '{\"role\":\"user\",\"text\":\"CutoffTrigger_P1_4\"}', 1700000007000);",
+            )?
+        }?
+
+        let synced = mem_sync_from_host(host, mem, .None)?
+        assert synced.synced_events == 7
+
+        // P0: Re-scope `c-move` from `proj-a` -> `proj-b` with 0 new entries.
+        // Neither L1 prompt note nor recall for `proj-a` may leak `c-move`!
+        host.exec("UPDATE conversation SET project_id = 'proj-b' WHERE id = 'c-move';")?
+        let resync = mem_sync_from_host(host, mem, .None)?
+        assert resync.synced_events == 0
+        assert mem.query_text("SELECT scope FROM memory_session_index WHERE session_id = 'conv:c-move';")? == "project:proj-b"
+        let note_a = mem_format_prompt_note(mem, MemPromptNoteOptions {
+            authorized_scopes: ["project:proj-a"], exclude_session_id: .None, max_chars: 4000,
+            precheck_query: .None, precheck_max_clues: 3, precheck_max_tokens: 400,
+        })?
+        let note_b = mem_format_prompt_note(mem, MemPromptNoteOptions {
+            authorized_scopes: ["project:proj-b"], exclude_session_id: .None, max_chars: 4000,
+            precheck_query: .None, precheck_max_clues: 3, precheck_max_tokens: 400,
+        })?
+        assert mem_find_identifier(note_a, ["rescopedsecret_p0_alphatobeta"]) is .None
+        assert mem_find_identifier(note_b, ["rescopedsecret_p0_alphatobeta"]) is .Some(_)
+
+        // P1-2b: Changing `c-hide` to `scope = 'direct'` must mark it hidden (`deleted = 1`) and stop recall.
+        host.exec("UPDATE conversation SET scope = 'direct' WHERE id = 'c-hide';")?
+        let _ = mem_sync_from_host(host, mem, .None)?
+        assert mem.query_i64("SELECT deleted FROM memory_sessions WHERE id = 'conv:c-hide';")? == 1
+        let r_hidden = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["project:proj-a"], query: "DirectHideSecret_P1_2",
+            current_session_id: .None, exclude_source_id: .None, exclude_recent: 10, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_hidden.clues.len() == 0
+
+        // P1-3: 2-codepoint surrogate+CJK (`🚀中`) must route to `.Like` and match; hostile FTS5 operators must not error.
+        let r_surr = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["project:proj-b"], query: "remember `🚀中`",
+            current_session_id: .None, exclude_source_id: .None, exclude_recent: 10, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_surr.clues.len() == 1
+        let r_hostile = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["project:proj-b"],
+            query: "remember \"NEAR\" * - : OR NOT AND ^ ( ) JSONEscapeEntity_P1_5",
+            current_session_id: .None, exclude_source_id: .None, exclude_recent: 10, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_hostile.clues.len() == 1
+
+        // P1-5a: `\u4e2d\u6587\uD83D\uDE80` JSON escapes decoded cleanly to `中文🚀` and indexed in FTS5/LIKE.
+        let decoded_e1 = mem.query_text("SELECT content FROM memory_events WHERE source_session_id = 'se' AND source_entry_seq = 1;")?
+        assert mem_find_identifier(decoded_e1, ["中文🚀"]) is .Some(_)
+        let r_zh_esc = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["project:proj-b"], query: "remember 中文🚀",
+            current_session_id: .None, exclude_source_id: .None, exclude_recent: 10, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_zh_esc.clues.len() == 1
+
+        // P1-5b: `rebuild_session_index` must NOT split a surrogate pair at boundary 120 (zero U+FFFD).
+        let added_surr = mem_replay_session_entries(mem, [
+            MemReplayEntry {
+                scope: "project:proj-b", project_id: .Some("proj-b"), project_name: .Some("Beta"),
+                conversation_id: "c-surr120", session_title: "Surr120", source_session_id: "ss120",
+                source_entry_seq: 1, ts: 1700000009000, role: "user", kind: "user_msg", tool_name: .None,
+                content: "${s119}🚀 tail after emoji",
+            },
+        ])?
+        assert added_surr == 1
+        let idx_sum = mem.query_text("SELECT summary FROM memory_session_index WHERE session_id = 'conv:c-surr120';")?
+        let idx_u = mem_utf8_to_utf16(idx_sum)
+        for i in 0..idx_u.len() { assert idx_u[i] != 0xFFFD }
+        // Confirm truncation happened cleanly at 119 'a's before the emoji (`Start: <119 a's>`).
+        assert idx_sum == "Surr120 | Start: $s119"
+
+        // P1-4: `resolve_exclusion_cutoff` must exclude `exclude_source_id` (`se:5`) BEFORE counting `exclude_recent = 1`,
+        // so `se:4` (`CutoffMsgTwo_P1_4`) is excluded while `se:3` (`CutoffMsgOne_P1_4`) remains recallable!
+        let r_cut_two = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["project:proj-b"], query: "CutoffMsgTwo_P1_4",
+            current_session_id: .Some("conv:c-esc"), exclude_source_id: .Some("se:5"),
+            exclude_recent: 1, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_cut_two.clues.len() == 0
+        let r_cut_one = mem_precheck(mem, MemPrecheckOptions {
+            authorized_scopes: ["project:proj-b"], query: "CutoffMsgOne_P1_4",
+            current_session_id: .Some("conv:c-esc"), exclude_source_id: .Some("se:5"),
+            exclude_recent: 1, max_clues: 3, max_tokens: 400,
+        })?
+        assert r_cut_one.clues.len() == 1
+    }
+}
+
 test "memory-probe runs end-to-end against real temp SQLite" {
     provide { std.sys.Host, SqliteFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ym-e2e")?
