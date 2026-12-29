@@ -1,0 +1,253 @@
+namespace yuki_server
+
+priv fn host_test_migrations_dir() -> str needs { std.sys.Fs } {
+    let up = "../../apps/host/src/migrations"
+    let has_up = try {
+        std.sys.Fs.exists(up)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if has_up { up } else { "apps/host/src/migrations" }
+}
+
+test "host_sha256_str matches exact SHA-256 test vectors" {
+    assert host_sha256_str("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert host_sha256_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "host_load_migrations loads all 84 real product + library migrations and rejects malformed names" {
+    provide { std.sys.Host } {
+        let dir = host_test_migrations_dir()
+        let migs = host_load_migrations(dir)?
+        assert migs.len() >= 84
+        assert migs[0].id == "0001-init"
+        assert migs[0].checksum.len() == 64
+        // Verify shared library migrations were merged in numeric order.
+        let found_0025 = false
+        let found_0062 = false
+        let found_0084 = false
+        for i in 0..migs.len() {
+            if migs[i].id == "0025-mcp-catalog" { found_0025 = true }
+            if migs[i].id == "0062-library-sync-applied" { found_0062 = true }
+            if migs[i].id == "0084-swarm-delivery" { found_0084 = true }
+            if i > 0 {
+                assert migs[i - 1].id < migs[i].id
+            }
+        }
+        assert found_0025
+        assert found_0062
+        assert found_0084
+
+        // Malformed filename must be rejected, never silently skipped.
+        let tmp = std.r#test.TempDir.with_prefix("ys-hbad")?
+        defer tmp.close_quiet()
+        let bad_file = std.path.join(tmp.path(), "not-a-migration.sql")
+        let b = std.bytes.Bytes.new()
+        b.push_str("SELECT 1;\n")
+        std.sys.Fs.write_atomic(bad_file, b.view_of())?
+        let rejected = try {
+            let _ = host_load_migrations(tmp.path())?
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+
+        // Duplicate 4-digit prefix must be rejected.
+        let dup_dir = std.r#test.TempDir.with_prefix("ys-hdup")?
+        defer dup_dir.close_quiet()
+        std.sys.Fs.write_atomic(std.path.join(dup_dir.path(), "0001-alpha.sql"), b.view_of())?
+        std.sys.Fs.write_atomic(std.path.join(dup_dir.path(), "0001-beta.sql"), b.view_of())?
+        let dup_rejected = try {
+            let _ = host_load_migrations(dup_dir.path())?
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            _ => ?,
+        }
+        assert dup_rejected
+    }
+}
+
+test "host_acquire_exclusive_lock enforces mutual exclusion on host.lock" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-hlock")?
+        defer tmp.close_quiet()
+        let lock_path = std.path.join(tmp.path(), "host.lock")
+
+        {
+            let lock1 = host_acquire_exclusive_lock(lock_path)?
+            defer lock1.release()
+            let second_blocked = match try host_acquire_exclusive_lock(lock_path) {
+                .Ok(lock2) => {
+                    lock2.release()
+                    false
+                },
+                .Err(ServerError.Sqlite { code, .. }) => code == HOST_SQLITE_BUSY,
+                .Err(_) => false,
+            }
+            assert second_blocked
+        }
+
+        // After release, a new holder can acquire immediately.
+        let lock3 = host_acquire_exclusive_lock(lock_path)?
+        lock3.release()
+    }
+}
+
+test "host_apply_migrations, tamper/unknown refusal, product writes, and downgrade snapshot guard" {
+    provide { std.sys.Host, SqliteFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            // On hosts with system SQLite < 3.38 (e.g. EL9 without YUKI_SQLITE_LIB), verify the version guard refuses cleanly.
+            let refused = try {
+                let _ = host_require_product_sqlite()?
+                false
+            } catch {
+                ServerError.Sqlite { code, .. } => code == -9,
+                _ => ?,
+            }
+            assert refused
+            return
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("ys-hdb")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let mig_dir = host_test_migrations_dir()
+        let migs = host_load_migrations(mig_dir)?
+
+        // 1. Fresh DB migrated across all 84 real product migrations.
+        {
+            let db = SqliteDb.open(db_path, 5000)?
+            defer db.close_quiet()
+            let r1 = host_apply_migrations(db, migs)?
+            assert r1.total_migrations >= 84
+            assert r1.applied_now.len() == r1.total_migrations
+            assert r1.latest_id == "0084-swarm-delivery"
+            assert r1.latest_checksum.len() == 64
+
+            // Re-applying is idempotent.
+            let r2 = host_apply_migrations(db, migs)?
+            assert r2.applied_now.len() == 0
+            assert r2.migrations_digest == r1.migrations_digest
+
+            // 2. Tampered checksum is refused WITHOUT mutating DB.
+            let tampered: Vec<HostMigration> = []
+            for i in 0..migs.len() {
+                if migs[i].id == "0025-mcp-catalog" {
+                    let sql = "${migs[i].sql}\n-- drift"
+                    tampered.push(HostMigration {
+                        id: migs[i].id.clone(),
+                        checksum: host_sha256_str(sql),
+                        sql,
+                    })
+                } else {
+                    tampered.push(HostMigration {
+                        id: migs[i].id.clone(),
+                        sql: migs[i].sql.clone(),
+                        checksum: migs[i].checksum.clone(),
+                    })
+                }
+            }
+            let tamper_refused = try {
+                let _ = host_apply_migrations(db, tampered)?
+                false
+            } catch {
+                ServerError.Assertion { .. } => true,
+                _ => ?,
+            }
+            assert tamper_refused
+
+            // 3. Real product table writes & reads: project, conversation, agent, session, session_entry, usage, usage_turn.
+            db.exec(
+                "INSERT INTO agent (id, name, runtime, created_at, updated_at) VALUES ('a1', 'BloodAgent', 'claude', 100, 100);",
+            )?
+            host_create_project_conversation(
+                db,
+                HostProjectSeed {
+                    project_id: "p1",
+                    project_name: "N7 Project",
+                    conversation_id: "c1",
+                    conversation_name: "N7 Chat",
+                    at: 100,
+                },
+            )?
+            db.exec(
+                "INSERT INTO session (id, agent_id, conversation_id, project_id, runtime, native_id, cwd, created_at, updated_at) VALUES ('s1', 'a1', 'c1', 'p1', 'claude', 'nat-1', '.', 100, 100);",
+            )?
+
+            let commit = HostTurnCommit {
+                session_id: "s1",
+                entry_id: "entry-1",
+                text: "hello from blood",
+                turn_id: "turn-1",
+                thread_id: "nat-1",
+                task_run_id: "run-1",
+                request_key: "req-1",
+                provider: "claude",
+                model: "model",
+                input: 12,
+                output: 3,
+                remote_seq: 2,
+                usage_seq: 2,
+                charged_input: 12,
+                charged_output: 3,
+                at: 200,
+            }
+            let cr1 = host_commit_session_turn(db, commit)?
+            assert cr1.entry_seq == 1
+            assert cr1.remote_seq == 2
+            assert cr1.usage_inserted == 1
+
+            // Replaying the exact same turn commit is idempotent (0 duplicate rows).
+            let cr2 = host_commit_session_turn(db, commit)?
+            assert cr2.entry_seq == 1
+            assert cr2.usage_inserted == 0
+
+            let counts = host_read_product_counts(db)?
+            assert counts.schema_migrations >= 84
+            assert counts.agents == 1
+            assert counts.projects == 1
+            assert counts.conversations == 1
+            assert counts.sessions == 1
+            assert counts.session_entries == 1
+            assert counts.usage_rows == 1
+            assert counts.usage_turns == 1
+
+            host_checkpoint_wal(db)?
+        }
+
+        // 4. Downgrade compatibility check: capture snapshot -> same-schema passes -> extra DDL hard-blocks!
+        let snap_path = std.path.join(tmp.path(), "pre-upgrade.snapshot.json")
+        let chk_ok = host_verify_downgrade_compatibility(db_path, mig_dir, .None)?
+        assert chk_ok.ok && chk_ok.downgrade_safe && chk_ok.integrity_ok && chk_ok.foreign_keys_ok
+        host_write_snapshot_file(snap_path, chk_ok.snapshot)?
+
+        let chk_same = host_verify_downgrade_compatibility(db_path, mig_dir, .Some(snap_path.clone()))?
+        assert chk_same.ok && chk_same.downgrade_safe && chk_same.snapshot_matched
+
+        // Inject an extra table -> automatic downgrade MUST be blocked!
+        {
+            let db2 = SqliteDb.open(db_path, 5000)?
+            defer db2.close_quiet()
+            db2.exec("CREATE TABLE candidate_only (id INTEGER PRIMARY KEY);")?
+            host_checkpoint_wal(db2)?
+        }
+
+        let chk_blocked = host_verify_downgrade_compatibility(db_path, mig_dir, .Some(snap_path))?
+        assert !chk_blocked.ok && !chk_blocked.downgrade_safe && !chk_blocked.snapshot_matched
+
+        // An uninitialized DB with no schema_migration table must also be rejected by db-check.
+        let empty_path = std.path.join(tmp.path(), "empty.sqlite")
+        {
+            let edb = SqliteDb.open(empty_path, 5000)?
+            defer edb.close_quiet()
+            edb.exec("CREATE TABLE dummy (id INTEGER PRIMARY KEY);")?
+            host_checkpoint_wal(edb)?
+        }
+        let chk_empty = host_verify_downgrade_compatibility(empty_path, mig_dir, .None)?
+        assert !chk_empty.ok && !chk_empty.downgrade_safe && !chk_empty.migrations_valid
+    }
+}

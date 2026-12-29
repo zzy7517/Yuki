@@ -3,7 +3,7 @@ namespace yuki_server
 pub const SERVER_VERSION: str = "0.1.0-n0"
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    let text = "yuki-server $SERVER_VERSION\nUsage:\n  yuki-server version\n  yuki-server probe [all|sqlite|unix|async|subprocess] [--dir <temp-dir>]\n  yuki-server broker --root <dir> [--fingerprint <fp>]\n  yuki-server acp-run\n  yuki-server session-probe [--dir <temp-dir>]\n  yuki-server tasks-probe\n  yuki-server pty-probe [--dir <temp-dir>]\n  yuki-server memory-probe [--dir <temp-dir>]\n  yuki-server memory-serve --host-db <path> --memory-db <path>\n  yuki-server workspace-probe [--dir <temp-dir>]\n  yuki-server surface-probe\n  yuki-server help\n"
+    let text = "yuki-server $SERVER_VERSION\nUsage:\n  yuki-server version\n  yuki-server probe [all|sqlite|unix|async|subprocess] [--dir <temp-dir>]\n  yuki-server broker --root <dir> [--fingerprint <fp>]\n  yuki-server host --data-dir <dir> --migrations-dir <dir> --port <0|port> [--ready-file <path>]\n  yuki-server db-check --db <path> --migrations-dir <dir> [--snapshot <path>] [--write-snapshot <path>]\n  yuki-server acp-run\n  yuki-server session-probe [--dir <temp-dir>]\n  yuki-server tasks-probe\n  yuki-server pty-probe [--dir <temp-dir>]\n  yuki-server pty-serve\n  yuki-server memory-probe [--dir <temp-dir>]\n  yuki-server memory-serve --host-db <path> --memory-db <path>\n  yuki-server workspace-probe [--dir <temp-dir>]\n  yuki-server surface-probe\n  yuki-server library-probe [--ext-serve]\n  yuki-server help\n"
     std.sys.Stdio.write_out(str_to_bytes_out(text).view_of()) ?? ()
 }
 
@@ -189,6 +189,10 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
         return ext_surface_run_cli()
     } else if cmd == "library-probe" {
         return lib_run_cli(args)
+    } else if cmd == "host" {
+        return host_run_cli(args)
+    } else if cmd == "db-check" {
+        return host_db_check_cli(args)
     }
     if cmd != "probe" {
         std.sys.Stdio.eprintln("yuki-server: unknown subcommand '$cmd'")

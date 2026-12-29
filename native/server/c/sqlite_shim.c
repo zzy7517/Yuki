@@ -17,11 +17,17 @@
  */
 
 #include <dlfcn.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#else
+#include <unistd.h>
+#endif
 
 typedef struct sqlite3 sqlite3;
 typedef struct sqlite3_stmt sqlite3_stmt;
@@ -40,6 +46,7 @@ typedef void (*sqlite3_destructor_type)(void *);
 #define YUKI_SQLITE_ERR_NULL_COLUMN (-7)
 
 typedef const char *(*fn_libversion)(void);
+typedef int (*fn_libversion_number)(void);
 typedef int (*fn_open_v2)(const char *, sqlite3 **, int, const char *);
 typedef int (*fn_close_v2)(sqlite3 *);
 typedef int (*fn_busy_timeout)(sqlite3 *, int);
@@ -63,6 +70,7 @@ typedef struct {
     void *handle;
     int ready;
     fn_libversion libversion;
+    fn_libversion_number libversion_number;
     fn_open_v2 open_v2;
     fn_close_v2 close_v2;
     fn_busy_timeout busy_timeout;
@@ -100,6 +108,7 @@ static int try_load_candidate(const char *path) {
     memset(&tmp, 0, sizeof(tmp));
     tmp.handle = h;
     tmp.libversion = (fn_libversion)load_sym(h, "sqlite3_libversion");
+    tmp.libversion_number = (fn_libversion_number)load_sym(h, "sqlite3_libversion_number");
     tmp.open_v2 = (fn_open_v2)load_sym(h, "sqlite3_open_v2");
     tmp.close_v2 = (fn_close_v2)load_sym(h, "sqlite3_close_v2");
     tmp.busy_timeout = (fn_busy_timeout)load_sym(h, "sqlite3_busy_timeout");
@@ -119,7 +128,7 @@ static int try_load_candidate(const char *path) {
     tmp.column_bytes = (fn_column_bytes)load_sym(h, "sqlite3_column_bytes");
     tmp.errmsg = (fn_errmsg)load_sym(h, "sqlite3_errmsg");
 
-    if (tmp.libversion && tmp.open_v2 && tmp.close_v2 &&
+    if (tmp.libversion && tmp.libversion_number && tmp.open_v2 && tmp.close_v2 &&
         tmp.busy_timeout && tmp.exec && tmp.free &&
         tmp.prepare_v2 && tmp.step && tmp.reset &&
         tmp.clear_bindings && tmp.finalize &&
@@ -136,21 +145,78 @@ static int try_load_candidate(const char *path) {
     return 0;
 }
 
-static void init_sqlite_api_impl(void) {
+static int build_sibling_lib_path(char *out, size_t out_cap, const char *lib_name) {
+    char exe_buf[PATH_MAX];
+    size_t exe_len = 0;
 #if defined(__APPLE__)
+    uint32_t sz = (uint32_t)sizeof(exe_buf);
+    if (_NSGetExecutablePath(exe_buf, &sz) != 0) {
+        return 0;
+    }
+    exe_len = strlen(exe_buf);
+#else
+    ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n <= 0 || (size_t)n >= sizeof(exe_buf)) {
+        return 0;
+    }
+    exe_buf[n] = '\0';
+    exe_len = (size_t)n;
+#endif
+    const char *slash = NULL;
+    for (size_t i = exe_len; i > 0; --i) {
+        if (exe_buf[i - 1] == '/') {
+            slash = &exe_buf[i - 1];
+            break;
+        }
+    }
+    if (slash == NULL) {
+        return 0;
+    }
+    size_t dir_len = (size_t)(slash - exe_buf) + 1;
+    size_t name_len = strlen(lib_name);
+    if (dir_len + name_len + 1 > out_cap) {
+        return 0;
+    }
+    memcpy(out, exe_buf, dir_len);
+    memcpy(out + dir_len, lib_name, name_len);
+    out[dir_len + name_len] = '\0';
+    return 1;
+}
+
+static void init_sqlite_api_impl(void) {
+    memset(&g_api, 0, sizeof(g_api));
+
+    /* 1. Explicit override: strictly fail-closed (never silently fall back). */
+    const char *env_lib = getenv("YUKI_SQLITE_LIB");
+    if (env_lib != NULL && env_lib[0] != '\0') {
+        (void)try_load_candidate(env_lib);
+        return;
+    }
+
+    /* 2. Bundled sibling library beside the yuki-server executable. */
+    char sibling[PATH_MAX];
+#if defined(__APPLE__)
+    if (build_sibling_lib_path(sibling, sizeof(sibling), "libsqlite3.dylib") &&
+        try_load_candidate(sibling)) {
+        return;
+    }
     static const char *const candidates[] = {
         "/usr/lib/libsqlite3.dylib",
         "libsqlite3.dylib",
         NULL
     };
 #else
+    if (build_sibling_lib_path(sibling, sizeof(sibling), "libsqlite3.so.0") &&
+        try_load_candidate(sibling)) {
+        return;
+    }
     static const char *const candidates[] = {
         "libsqlite3.so.0",
         "libsqlite3.so",
         NULL
     };
 #endif
-    memset(&g_api, 0, sizeof(g_api));
+    /* 3. System libsqlite3 fallback. */
     for (size_t i = 0; candidates[i] != NULL; ++i) {
         if (try_load_candidate(candidates[i])) {
             return;
@@ -230,6 +296,13 @@ int32_t yuki_sqlite_version(uint8_t *out, size_t out_cap) {
         return YUKI_SQLITE_ERR_UNAVAILABLE;
     }
     return copy_cstr_out(g_api.libversion(), out, out_cap);
+}
+
+int32_t yuki_sqlite_libversion_number(void) {
+    if (!ensure_api()) {
+        return YUKI_SQLITE_ERR_UNAVAILABLE;
+    }
+    return (int32_t)g_api.libversion_number();
 }
 
 int32_t yuki_sqlite_open(

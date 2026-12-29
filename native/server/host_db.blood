@@ -1,0 +1,1461 @@
+namespace yuki_server
+
+/// SQLite read-only open flag (`SQLITE_OPEN_READONLY = 1`).
+pub const HOST_SQLITE_OPEN_READONLY: i32 = 1
+/// SQLite `SQLITE_BUSY` result code.
+pub const HOST_SQLITE_BUSY: i32 = 5
+/// Private directory mode (`0o700`) for Host data directories.
+pub const HOST_DIR_MODE: u32 = 448
+/// First line of a migration that rebuilds a table with foreign keys temporarily disabled.
+pub const HOST_REBUILD_HEADER: str = "-- rebuild: foreign keys off"
+/// Minimum SQLite version required by real product migrations (0009/0033 DROP COLUMN, 0049 unixepoch, 0081 ->> JSON operator).
+pub const HOST_MIN_SQLITE_VERSION_NUMBER: i32 = 3_038_000
+
+/// Enforces that the loaded SQLite library is >= 3.38.0 (3038000) before touching a product DB.
+pub fn host_require_product_sqlite() -> str needs { SqliteFfi } fails { ServerError } {
+    let num = sqlite_version_number()?
+    let ver = sqlite_version()?
+    if num < HOST_MIN_SQLITE_VERSION_NUMBER {
+        fail ServerError.Sqlite {
+            code: -9,
+            detail: "product SQLite schema requires SQLite >= 3.38.0 (3038000), loaded $ver ($num); set YUKI_SQLITE_LIB or place libsqlite3.so.0 (>= 3.38) beside yuki-server",
+        }
+    }
+    ver
+}
+
+/// One product SQL migration loaded from disk with its exact SHA-256 hex checksum.
+pub struct HostMigration {
+    pub id: str
+    pub sql: str
+    pub checksum: str
+}
+
+/// Summary of applying and validating product SQLite migrations on startup.
+pub struct HostMigrationReport {
+    pub total_migrations: u64
+    pub applied_now: Vec<str>
+    pub latest_id: str
+    pub latest_checksum: str
+    pub migrations_digest: str
+}
+
+/// Canonical schema + migration snapshot used to guard automatic rollback (Postmortem 161, C.3).
+pub struct HostSchemaSnapshot {
+    pub schema_digest: str
+    pub migrations_digest: str
+    pub migration_count: u64
+    pub latest_migration_id: str
+    pub latest_migration_checksum: str
+    pub definition_count: u64
+}
+
+/// Result of `yuki-server db-check` read-only integrity and downgrade-compatibility verification.
+pub struct HostDbCheckReport {
+    pub ok: bool
+    pub downgrade_safe: bool
+    pub integrity_ok: bool
+    pub foreign_keys_ok: bool
+    pub migrations_valid: bool
+    pub snapshot_matched: bool
+    pub snapshot: HostSchemaSnapshot
+    pub reason: str
+}
+
+/// Live counts across core product tables exposed by `/api/n7/status`.
+pub struct HostProductCounts {
+    pub schema_migrations: i64
+    pub agents: i64
+    pub projects: i64
+    pub conversations: i64
+    pub sessions: i64
+    pub session_entries: i64
+    pub usage_rows: i64
+    pub usage_turns: i64
+    pub latest_migration_id: str
+    pub latest_migration_checksum: str
+    pub migrations_digest: str
+}
+
+/// Parameters for one atomic Blood-side product session turn + usage ledger commit.
+pub struct HostTurnCommit {
+    pub session_id: str
+    pub entry_id: str
+    pub text: str
+    pub turn_id: str
+    pub thread_id: str
+    pub task_run_id: str
+    pub request_key: str
+    pub provider: str
+    pub model: str
+    pub input: i64
+    pub output: i64
+    pub remote_seq: i64
+    pub usage_seq: i64
+    pub charged_input: i64
+    pub charged_output: i64
+    pub at: i64
+}
+
+/// Committed cursors and row counters returned after `host_commit_session_turn`.
+pub struct HostTurnCommitResult {
+    pub session_id: str
+    pub entry_seq: i64
+    pub remote_seq: i64
+    pub usage_seq: i64
+    pub usage_inserted: i64
+}
+
+/// Exclusive OS-level Host data-directory ownership lock (`host.lock` via SQLite `BEGIN EXCLUSIVE`).
+/// Prevents concurrent Node Host or Blood Host processes from writing the same product database.
+pub linear struct HostExclusiveLock {
+    priv raw_db: u64
+    pub path: str
+}
+
+/// Read-only SQLite connection wrapper used by `db-check` so verification NEVER mutates or creates a DB.
+priv linear struct HostRoDb {
+    priv raw: u64
+}
+
+priv linear struct HostRoStmt {
+    priv raw: u64
+    priv db_raw: u64
+}
+
+priv fn host_str_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+priv fn host_map_get(m: Map<str, str>, key: str) -> Option<str> {
+    try {
+        .Some(m.get(key)?.clone())
+    } catch {
+        std.NotFound {} => .None,
+    }
+}
+
+priv fn host_hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+/// Computes the exact lowercase hex SHA-256 digest of `data` (matching Node `crypto.createHash("sha256")`).
+pub fn host_sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0u64..32u64 {
+        let byte = digest[i]
+        out.push_byte(host_hex_nibble((byte >> 4) & 15u8))
+        out.push_byte(host_hex_nibble(byte & 15u8))
+    }
+    out.into_str_lossy()
+}
+
+/// Computes the exact lowercase hex SHA-256 digest of UTF-8 string `text`.
+pub fn host_sha256_str(text: str) -> str {
+    let b = host_str_bytes(text)
+    host_sha256_hex(b.view_of())
+}
+
+priv fn host_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn host_starts_with(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if text.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn host_ends_with(text: str, suffix: str) -> bool {
+    if text.len() < suffix.len() {
+        return false
+    }
+    let off = text.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if text.byte(off + i) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn host_slice_str(text: str, start: u64, end: u64) -> str {
+    if end <= start || start >= text.len() {
+        return ""
+    }
+    let capped = if end > text.len() { text.len() } else { end }
+    let out = std.bytes.Bytes.with_capacity(capped - start)
+    for i in start..capped {
+        out.push_byte(text.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+/// Validates `/^(\d{4})-([a-z0-9-]+)\.sql$/` (exact parity with `apps/host/src/db.ts`)
+/// and returns the migration `id` (filename without `.sql`).
+priv fn host_parse_migration_filename(dir: str, file: str) -> str fails { ServerError } {
+    if file.len() < 10 || !host_ends_with(file, ".sql") {
+        fail ServerError.InvalidArg { detail: "$dir: not a migration: $file" }
+    }
+    for i in 0u64..4u64 {
+        let c = file.byte(i)
+        if c < '0' || c > '9' {
+            fail ServerError.InvalidArg { detail: "$dir: not a migration: $file" }
+        }
+    }
+    if file.byte(4) != '-' {
+        fail ServerError.InvalidArg { detail: "$dir: not a migration: $file" }
+    }
+    let slug_end = file.len() - 4
+    if slug_end <= 5 {
+        fail ServerError.InvalidArg { detail: "$dir: not a migration: $file" }
+    }
+    for i in 5u64..slug_end {
+        let c = file.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok {
+            fail ServerError.InvalidArg { detail: "$dir: not a migration: $file" }
+        }
+    }
+    host_slice_str(file, 0, slug_end)
+}
+
+/// Earlier PR builds shipped identical SQL under these exact names (matches `apps/host/src/db.ts`).
+priv fn host_preview_alias(id: str) -> Option<str> {
+    if id == "0036-project-directories" {
+        .Some("0035-project-directories")
+    } else if id == "0068-task-bug-review" {
+        .Some("0066-task-bug-review")
+    } else if id == "0074-interactive-artifacts" {
+        .Some("0073-interactive-artifacts")
+    } else if id == "0075-message-history-revisions" {
+        .Some("0074-message-history-revisions")
+    } else {
+        .None
+    }
+}
+
+priv fn host_read_migration_file(path: str) -> str needs { std.sys.Fs } fails { ServerError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ServerError.Io { context: "host_db.read_migration", detail: path.clone() },
+        std.Malformed { at } => fail ServerError.InvalidArg { detail: "malformed UTF-8 in migration $path at byte $at" },
+    }
+}
+
+/// Strips trailing `/` characters for path-suffix matching.
+priv fn host_trim_trailing_slash(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    host_slice_str(path, 0, end)
+}
+
+/// Loads shared machine-library migrations (`packages/machine-library/src/migrations/*.sql`)
+/// when `migrations_dir` points at the repository's `apps/host/src/migrations` directory,
+/// matching `apps/host/src/db.ts` (`loadLibraryMigrations()`).
+priv fn host_maybe_load_library_migrations(
+    migrations_dir: str,
+    mut out: Vec<HostMigration>,
+) needs { std.sys.Fs } fails { ServerError } {
+    let trimmed = host_trim_trailing_slash(migrations_dir)
+    if !host_ends_with(trimmed, "apps/host/src/migrations") {
+        return
+    }
+    let manifest_path = std.path.join(
+        trimmed,
+        "../../../../packages/machine-library/src/library-migrations.json",
+    )
+    let has_manifest = try {
+        std.sys.Fs.exists(manifest_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !has_manifest {
+        return
+    }
+    let raw = host_read_migration_file(manifest_path)?
+    let lib_dir = std.path.join(
+        trimmed,
+        "../../../../packages/machine-library/src/migrations",
+    )
+    let raw_bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    let names: Vec<str> = []
+    let parse_err: Option<ServerError> = try {
+        loop {
+            match cur.next_elem()? {
+                .None => break,
+                .Some(elem) => {
+                    names.push(elem.as_str()?)
+                    continue
+                },
+            }
+        }
+        .None
+    } catch {
+        err => .Some(ServerError.InvalidArg {
+            detail: "invalid library-migrations.json: ${err.format()}",
+        }),
+    }
+    if parse_err is .Some(err) {
+        fail err
+    }
+    for i in 0..names.len() {
+        let name = names[i]
+        let file_path = std.path.join(lib_dir, "$name.sql")
+        let sql = host_read_migration_file(file_path)?
+        let checksum = host_sha256_str(sql)
+        out.push(HostMigration { id: name.clone(), sql, checksum })
+    }
+}
+
+/// Loads, validates, hashes (SHA-256), and sorts all product SQL migrations from `migrations_dir`.
+/// Matches `apps/host/src/db.ts` byte-for-byte.
+pub fn host_load_migrations(
+    migrations_dir: str,
+) -> Vec<HostMigration> needs { std.sys.Fs } fails { ServerError } {
+    let entries = try {
+        std.sys.Fs.list(migrations_dir)?
+    } catch {
+        err => fail io_err("host_db.list_migrations", err),
+    }
+    let migrations: Vec<HostMigration> = []
+    for i in 0..entries.len() {
+        let file = entries[i].name
+        let id = host_parse_migration_filename(migrations_dir, file)?
+        let full = std.path.join(migrations_dir, file)
+        let sql = host_read_migration_file(full)?
+        let checksum = host_sha256_str(sql)
+        migrations.push(HostMigration { id, sql, checksum })
+    }
+    host_maybe_load_library_migrations(migrations_dir, mut migrations)?
+    if migrations.len() == 0 {
+        fail ServerError.InvalidArg { detail: "$migrations_dir: no migrations found" }
+    }
+    let numbers: Map<str, str> = Map.new()
+    for i in 0..migrations.len() {
+        let id = migrations[i].id
+        let num = host_slice_str(id, 0, 4)
+        if host_map_get(numbers, num) is .Some(also) {
+            fail ServerError.InvalidArg {
+                detail: "$migrations_dir: $also and $id claim one number",
+            }
+        }
+        numbers.insert(num, id.clone())
+    }
+    migrations.sort_by { left, right => left.id.cmp(right.id) }
+    migrations
+}
+
+/// Ensures `path` (and its parents) exists with `0o700` permissions.
+pub fn host_ensure_private_dir(path: str) needs { std.sys.Fs } fails { ServerError } {
+    if path.is_empty() {
+        fail ServerError.InvalidArg { detail: "empty data directory path" }
+    }
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        err => fail io_err("host_db.exists", err),
+    }
+    if exists {
+        return
+    }
+    let parent_opt = std.path.OsPath.from_str(path).parent()
+    if parent_opt is .Some(parent_bytes) {
+        let pb = std.bytes.Bytes.with_capacity(parent_bytes.len)
+        pb.push_bytes(parent_bytes)
+        let parent_str = pb.into_str_lossy()
+        if !parent_str.is_empty() && parent_str != path {
+            let pexists = try {
+                std.sys.Fs.exists(parent_str)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !pexists {
+                try {
+                    std.sys.Fs.make_dir_all(parent_str)?
+                } catch {
+                    err => fail io_err("host_db.make_dir_all", err),
+                }
+            }
+        }
+    }
+    let _created = try {
+        std.sys.Fs.create_dir_mode(path, HOST_DIR_MODE)?
+        true
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => false,
+        err => fail io_err("host_db.create_dir_mode", err),
+    }
+}
+
+/// Acquires an exclusive OS-level SQLite lock (`BEGIN EXCLUSIVE` with zero busy wait) on `lock_path`.
+/// Mutually excludes BOTH other Blood Hosts and Node Hosts (`host.ts` uses `host.lock`).
+pub fn host_acquire_exclusive_lock(
+    lock_path: str,
+) -> HostExclusiveLock needs { SqliteFfi } fails { ServerError } {
+    let init_rc = SqliteFfi.init()
+    if init_rc != SQLITE_OK {
+        fail ServerError.Sqlite { code: init_rc, detail: "failed to initialize SQLite for host.lock" }
+    }
+    let pbytes = host_str_bytes(lock_path)
+    let out_db: Vec<u64> = [0]
+    let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+    let rc = SqliteFfi.open(pbytes.view_of(), flags, mut out_db.slice_mut(0, 1))
+    if rc == HOST_SQLITE_BUSY {
+        fail ServerError.Sqlite {
+            code: HOST_SQLITE_BUSY,
+            detail: "Another Yuki host is using this data directory ($lock_path)",
+        }
+    }
+    if rc != SQLITE_OK || out_db[0] == 0 {
+        fail ServerError.Sqlite { code: rc, detail: "failed to open host.lock at $lock_path" }
+    }
+    let raw = out_db[0]
+    let _ = SqliteFfi.busy_timeout(raw, 0)
+    let sql = host_str_bytes("BEGIN EXCLUSIVE")
+    let err_buf = std.bytes.Bytes.new()
+    err_buf.resize(256, 0)
+    let err_len: Vec<u32> = [0]
+    let exec_rc = SqliteFfi.exec(raw, sql.view_of(), mut err_buf.slice_mut(0, 256), mut err_len.slice_mut(0, 1))
+    if exec_rc != SQLITE_OK {
+        let _ = SqliteFfi.close(raw)
+        if exec_rc == HOST_SQLITE_BUSY {
+            fail ServerError.Sqlite {
+                code: HOST_SQLITE_BUSY,
+                detail: "Another Yuki host holds exclusive lock on $lock_path",
+            }
+        }
+        let n = if err_len[0].to_u64() > 256 { 256 } else { err_len[0].to_u64() }
+        err_buf.truncate(n)
+        let msg = err_buf.into_str_lossy()
+        fail ServerError.Sqlite { code: exec_rc, detail: "host.lock BEGIN EXCLUSIVE failed: $msg" }
+    }
+    HostExclusiveLock { raw_db: raw, path: lock_path.clone() }
+}
+
+/// Releases the exclusive `host.lock` cleanly.
+pub fn HostExclusiveLock.release(move lock: HostExclusiveLock) needs { SqliteFfi } {
+    let HostExclusiveLock { raw_db, path: _ } = move lock
+    let sql = host_str_bytes("ROLLBACK")
+    let err_buf = std.bytes.Bytes.new()
+    err_buf.resize(64, 0)
+    let err_len: Vec<u32> = [0]
+    let _ = SqliteFfi.exec(raw_db, sql.view_of(), mut err_buf.slice_mut(0, 64), mut err_len.slice_mut(0, 1))
+    let _ = SqliteFfi.close(raw_db)
+}
+
+priv fn host_ro_errmsg(db_raw: u64) -> str needs { SqliteFfi } {
+    let buf = std.bytes.Bytes.new()
+    buf.resize(512, 0)
+    let n = SqliteFfi.errmsg(db_raw, mut buf.slice_mut(0, 512))
+    if n <= 0 {
+        return "unknown sqlite error"
+    }
+    let len = if n.to_u64() > 512 { 512 } else { n.to_u64() }
+    buf.truncate(len)
+    buf.into_str_lossy()
+}
+
+priv fn HostRoDb.open(path: str) -> HostRoDb needs { SqliteFfi } fails { ServerError } {
+    let init_rc = SqliteFfi.init()
+    if init_rc != SQLITE_OK {
+        fail ServerError.Sqlite { code: init_rc, detail: "failed to load sqlite3" }
+    }
+    let pbytes = host_str_bytes(path)
+    let out_db: Vec<u64> = [0]
+    let flags = HOST_SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
+    let rc = SqliteFfi.open(pbytes.view_of(), flags, mut out_db.slice_mut(0, 1))
+    if rc != SQLITE_OK || out_db[0] == 0 {
+        fail ServerError.Sqlite { code: rc, detail: "read-only open failed for $path" }
+    }
+    let raw = out_db[0]
+    let _ = SqliteFfi.busy_timeout(raw, 5000)
+    let ro = HostRoDb { raw }
+    let q_sql = host_str_bytes("PRAGMA query_only = ON;")
+    let ebuf = std.bytes.Bytes.new()
+    ebuf.resize(256, 0)
+    let elen: Vec<u32> = [0]
+    let qrc = SqliteFfi.exec(ro.raw, q_sql.view_of(), mut ebuf.slice_mut(0, 256), mut elen.slice_mut(0, 1))
+    if qrc != SQLITE_OK {
+        let msg = host_ro_errmsg(ro.raw)
+        ro.close_quiet()
+        fail ServerError.Sqlite { code: qrc, detail: "PRAGMA query_only failed: $msg" }
+    }
+    ro
+}
+
+priv fn HostRoDb.close_quiet(move db: HostRoDb) needs { SqliteFfi } {
+    let HostRoDb { raw } = move db
+    let _ = SqliteFfi.close(raw)
+}
+
+priv fn HostRoDb.prepare(db: HostRoDb, sql: str) -> HostRoStmt needs { SqliteFfi } fails { ServerError } {
+    let sbytes = host_str_bytes(sql)
+    let out_stmt: Vec<u64> = [0]
+    let rc = SqliteFfi.prepare(db.raw, sbytes.view_of(), mut out_stmt.slice_mut(0, 1))
+    if rc != SQLITE_OK || out_stmt[0] == 0 {
+        let msg = host_ro_errmsg(db.raw)
+        fail ServerError.Sqlite { code: rc, detail: "read-only prepare failed: $msg" }
+    }
+    HostRoStmt { raw: out_stmt[0], db_raw: db.raw }
+}
+
+priv fn HostRoStmt.step(stmt: HostRoStmt) -> StepResult needs { SqliteFfi } fails { ServerError } {
+    let rc = SqliteFfi.step(stmt.raw)
+    if rc == SQLITE_ROW {
+        .Row
+    } else if rc == SQLITE_DONE {
+        .Done
+    } else {
+        fail ServerError.Sqlite { code: rc, detail: host_ro_errmsg(stmt.db_raw) }
+    }
+}
+
+priv fn HostRoStmt.column_text_or_empty(stmt: HostRoStmt, col: i32) -> str needs { SqliteFfi } fails { ServerError } {
+    let is_null = SqliteFfi.column_is_null(stmt.raw, col)
+    if is_null < 0 {
+        fail ServerError.Sqlite { code: is_null, detail: "column_type failed" }
+    }
+    if is_null == 1 {
+        return ""
+    }
+    let needed = SqliteFfi.column_bytes(stmt.raw, col)
+    if needed < 0 {
+        fail ServerError.Sqlite { code: needed, detail: "column_bytes failed" }
+    }
+    if needed == 0 {
+        return ""
+    }
+    let cap = needed.to_u64()
+    let buf = std.bytes.Bytes.new()
+    buf.resize(cap, 0)
+    let got = SqliteFfi.column_text(stmt.raw, col, mut buf.slice_mut(0, cap))
+    if got < 0 {
+        fail ServerError.Sqlite { code: got, detail: "column_text failed" }
+    }
+    let len = if got.to_u64() > cap { cap } else { got.to_u64() }
+    buf.truncate(len)
+    buf.into_str_lossy()
+}
+
+priv fn HostRoStmt.column_i64(stmt: HostRoStmt, col: i32) -> i64 needs { SqliteFfi } {
+    SqliteFfi.column_int64(stmt.raw, col)
+}
+
+priv fn HostRoStmt.finalize_quiet(move stmt: HostRoStmt) needs { SqliteFfi } {
+    let HostRoStmt { raw, db_raw: _ } = move stmt
+    let _ = SqliteFfi.finalize(raw)
+}
+
+/// Checks `PRAGMA foreign_key_check` on a read-write `SqliteDb` and fails with up to 5 offending rows.
+priv fn host_check_foreign_keys_rw(db: SqliteDb, context: str) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("PRAGMA foreign_key_check;")?
+    let violations: Vec<str> = []
+    let total: u64 = 0
+    let scan_err: Option<ServerError> = try {
+        loop {
+            match stmt.step()? {
+                .Done => break,
+                .Row => {
+                    total += 1
+                    if violations.len() < 5 {
+                        let tbl = stmt.column_text_opt(0)? ?? "?"
+                        let rowid = stmt.column_i64(1)
+                        let parent = stmt.column_text_opt(2)? ?? "?"
+                        violations.push("$tbl#$rowid -> $parent")
+                    }
+                    continue
+                },
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize_quiet()
+    if scan_err is .Some(err) {
+        fail err
+    }
+    if total > 0 {
+        let joined = std.bytes.Bytes.new()
+        for i in 0..violations.len() {
+            if i > 0 {
+                joined.push_str(", ")
+            }
+            joined.push_str(violations[i])
+        }
+        fail ServerError.Assertion {
+            detail: "$context left $total row(s) pointing at nothing: ${joined.into_str_lossy()}",
+        }
+    }
+}
+
+/// Verifies `PRAGMA quick_check` returns `"ok"` and `PRAGMA foreign_key_check` returns zero violations.
+pub fn host_verify_integrity(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("PRAGMA quick_check;")?
+    let rows: Vec<str> = []
+    let scan_err: Option<ServerError> = try {
+        loop {
+            match stmt.step()? {
+                .Done => break,
+                .Row => {
+                    rows.push(stmt.column_text(0)?)
+                    continue
+                },
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize_quiet()
+    if scan_err is .Some(err) {
+        fail err
+    }
+    if rows.len() != 1 || rows[0] != "ok" {
+        let detail = if rows.len() > 0 { rows[0].clone() } else { "empty quick_check" }
+        fail ServerError.Assertion { detail: "PRAGMA quick_check failed: $detail" }
+    }
+    host_check_foreign_keys_rw(db, "PRAGMA foreign_key_check")?
+}
+
+priv struct HostAppliedRow {
+    id: str
+    checksum: str
+}
+
+priv fn host_read_applied_rows_rw(db: SqliteDb) -> Vec<HostAppliedRow> needs { SqliteFfi } fails { ServerError } {
+    let has_table = db.query_i64(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='schema_migration';",
+    )?
+    let out: Vec<HostAppliedRow> = []
+    if has_table == 0 {
+        return out
+    }
+    let stmt = db.prepare("SELECT id, checksum FROM schema_migration ORDER BY id;")?
+    let scan_err: Option<ServerError> = try {
+        loop {
+            match stmt.step()? {
+                .Done => break,
+                .Row => {
+                    let id = stmt.column_text(0)?
+                    let checksum = stmt.column_text(1)?
+                    out.push(HostAppliedRow { id, checksum })
+                    continue
+                },
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize_quiet()
+    if scan_err is .Some(err) {
+        fail err
+    }
+    out
+}
+
+priv fn host_compute_migrations_digest(rows: Vec<HostAppliedRow>) -> str {
+    let buf = std.bytes.Bytes.with_capacity(rows.len() * 80)
+    for i in 0..rows.len() {
+        buf.push_str(rows[i].id)
+        buf.push_byte(0u8)
+        buf.push_str(rows[i].checksum)
+        buf.push_byte('\n')
+    }
+    host_sha256_hex(buf.view_of())
+}
+
+/// Validates ALL existing `schema_migration` rows against `migrations` BEFORE mutating the DB
+/// (refusing tampered checksums AND unknown/newer migrations immediately!), applies pending
+/// migrations atomically inside transactions (honoring `-- rebuild: foreign keys off`), and
+/// runs `PRAGMA quick_check` + `PRAGMA foreign_key_check` after migration.
+pub fn host_apply_migrations(
+    db: SqliteDb,
+    migrations: Vec<HostMigration>,
+) -> HostMigrationReport needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let _ = host_require_product_sqlite()?
+    // 1. Pre-validate every already-applied row BEFORE creating tables or running any pending DDL.
+    let existing = host_read_applied_rows_rw(db)?
+    let expected_by_id: Map<str, str> = Map.new()
+    for i in 0..migrations.len() {
+        expected_by_id.insert(migrations[i].id.clone(), migrations[i].checksum.clone())
+        if host_preview_alias(migrations[i].id) is .Some(alias) {
+            expected_by_id.insert(alias, migrations[i].checksum.clone())
+        }
+    }
+    let applied: Map<str, str> = Map.new()
+    for i in 0..existing.len() {
+        let row_id = existing[i].id
+        let row_sum = existing[i].checksum
+        match host_map_get(expected_by_id, row_id) {
+            .None => fail ServerError.Assertion {
+                detail: "unknown migration '$row_id' already applied in database (refusing startup without mutating DB)",
+            },
+            .Some(expected_sum) => {
+                if row_sum != expected_sum {
+                    fail ServerError.Assertion {
+                        detail: "migration $row_id changed after it was applied",
+                    }
+                }
+            },
+        }
+        applied.insert(row_id.clone(), row_sum.clone())
+    }
+
+    // 2. Ensure schema_migration ledger exists (safe on fresh DBs).
+    if existing.len() == 0 {
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS schema_migration (id TEXT PRIMARY KEY, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL);",
+        )?
+    }
+
+    // 3. Apply pending migrations atomically, one transaction per migration.
+    let applied_now: Vec<str> = []
+    for i in 0..migrations.len() {
+        let m = migrations[i]
+        let already = if host_map_get(applied, m.id) is .Some(_) {
+            true
+        } else if host_preview_alias(m.id) is .Some(alias) {
+            host_map_get(applied, alias) is .Some(_)
+        } else {
+            false
+        }
+        if already {
+            continue
+        }
+        let rebuild = host_starts_with(m.sql, HOST_REBUILD_HEADER)
+        if rebuild {
+            db.exec("PRAGMA foreign_keys = OFF;")?
+        }
+        let tx_err: Option<ServerError> = try {
+            db.exec("BEGIN IMMEDIATE;")?
+            let body_err: Option<ServerError> = try {
+                db.exec(m.sql)?
+                if rebuild {
+                    host_check_foreign_keys_rw(db, "the rebuild")?
+                }
+                let ins = db.prepare(
+                    "INSERT INTO schema_migration (id, checksum, applied_at) VALUES (?1, ?2, ?3);",
+                )?
+                let ins_err: Option<ServerError> = try {
+                    ins.bind_text(1, m.id)?
+                    ins.bind_text(2, m.checksum)?
+                    ins.bind_i64(3, host_now_ms())?
+                    let _ = ins.step()?
+                    .None
+                } catch {
+                    err => .Some(err),
+                }
+                ins.finalize_quiet()
+                if ins_err is .Some(err) {
+                    fail err
+                }
+                db.exec("COMMIT;")?
+                .None
+            } catch {
+                err => {
+                    db.exec("ROLLBACK;") ?? ()
+                    .Some(err)
+                },
+            }
+            if body_err is .Some(err) {
+                fail err
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if rebuild {
+            db.exec("PRAGMA foreign_keys = ON;")?
+        }
+        if tx_err is .Some(err) {
+            fail ServerError.Assertion { detail: "migration ${m.id}: ${err.format()}" }
+        }
+        applied_now.push(m.id.clone())
+    }
+
+    // 4. Post-migration integrity + foreign key gate.
+    host_verify_integrity(db)?
+
+    let final_rows = host_read_applied_rows_rw(db)?
+    let latest_id = if final_rows.len() > 0 { final_rows[final_rows.len() - 1].id.clone() } else { "" }
+    let latest_checksum = if final_rows.len() > 0 { final_rows[final_rows.len() - 1].checksum.clone() } else { "" }
+    let digest = host_compute_migrations_digest(final_rows)
+
+    HostMigrationReport {
+        total_migrations: final_rows.len(),
+        applied_now,
+        latest_id,
+        latest_checksum,
+        migrations_digest: digest,
+    }
+}
+
+/// Flushes committed WAL frames back into the main SQLite database file cleanly on shutdown.
+pub fn host_checkpoint_wal(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("PRAGMA wal_checkpoint(TRUNCATE);")?
+    let step_err: Option<ServerError> = try {
+        let _ = stmt.step()?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize_quiet()
+    if step_err is .Some(err) {
+        fail err
+    }
+}
+
+priv fn host_ro_quick_check(db: HostRoDb) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("PRAGMA quick_check;")?
+    let rows: Vec<str> = []
+    let err_opt: Option<ServerError> = try {
+        loop {
+            match stmt.step()? {
+                .Done => break,
+                .Row => {
+                    rows.push(stmt.column_text_or_empty(0)?)
+                    continue
+                },
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize_quiet()
+    if err_opt is .Some(err) {
+        fail err
+    }
+    rows.len() == 1 && rows[0] == "ok"
+}
+
+priv fn host_ro_fk_check(db: HostRoDb) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("PRAGMA foreign_key_check;")?
+    let first: Option<str> = .None
+    let total: u64 = 0
+    let err_opt: Option<ServerError> = try {
+        loop {
+            match stmt.step()? {
+                .Done => break,
+                .Row => {
+                    total += 1
+                    if first is .None {
+                        let tbl = stmt.column_text_or_empty(0)?
+                        let rowid = stmt.column_i64(1)
+                        let parent = stmt.column_text_or_empty(2)?
+                        first = .Some("$tbl#$rowid -> $parent")
+                    }
+                    continue
+                },
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize_quiet()
+    if err_opt is .Some(err) {
+        fail err
+    }
+    if total == 0 {
+        .None
+    } else {
+        let sample = first ?? "unknown"
+        .Some("foreign_key_check found $total violation(s) (first: $sample)")
+    }
+}
+
+priv fn host_ro_capture_snapshot(db: HostRoDb) -> (HostSchemaSnapshot, Vec<HostAppliedRow>) needs { SqliteFfi } fails { ServerError } {
+    let mig_rows: Vec<HostAppliedRow> = []
+    let has_mig_stmt = db.prepare(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='schema_migration';",
+    )?
+    let has_mig: i64 = try {
+        match has_mig_stmt.step()? {
+            .Row => has_mig_stmt.column_i64(0),
+            .Done => 0,
+        }
+    } catch {
+        err => {
+            has_mig_stmt.finalize_quiet()
+            fail err
+        },
+    }
+    has_mig_stmt.finalize_quiet()
+
+    if has_mig > 0 {
+        let mstmt = db.prepare("SELECT id, checksum FROM schema_migration ORDER BY id;")?
+        let merr: Option<ServerError> = try {
+            loop {
+                match mstmt.step()? {
+                    .Done => break,
+                    .Row => {
+                        let id = mstmt.column_text_or_empty(0)?
+                        let checksum = mstmt.column_text_or_empty(1)?
+                        mig_rows.push(HostAppliedRow { id, checksum })
+                        continue
+                    },
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        mstmt.finalize_quiet()
+        if merr is .Some(err) {
+            fail err
+        }
+    }
+
+    let schema_buf = std.bytes.Bytes.with_capacity(4096)
+    let def_count: u64 = 0
+    let sstmt = db.prepare(
+        "SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_schema ORDER BY type, name;",
+    )?
+    let serr: Option<ServerError> = try {
+        loop {
+            match sstmt.step()? {
+                .Done => break,
+                .Row => {
+                    schema_buf.push_str(sstmt.column_text_or_empty(0)?)
+                    schema_buf.push_byte(0u8)
+                    schema_buf.push_str(sstmt.column_text_or_empty(1)?)
+                    schema_buf.push_byte(0u8)
+                    schema_buf.push_str(sstmt.column_text_or_empty(2)?)
+                    schema_buf.push_byte(0u8)
+                    schema_buf.push_str(sstmt.column_text_or_empty(3)?)
+                    schema_buf.push_byte('\n')
+                    def_count += 1
+                    continue
+                },
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    sstmt.finalize_quiet()
+    if serr is .Some(err) {
+        fail err
+    }
+
+    let mig_digest = host_compute_migrations_digest(mig_rows)
+    let schema_digest = host_sha256_hex(schema_buf.view_of())
+    let latest_id = if mig_rows.len() > 0 { mig_rows[mig_rows.len() - 1].id.clone() } else { "" }
+    let latest_sum = if mig_rows.len() > 0 { mig_rows[mig_rows.len() - 1].checksum.clone() } else { "" }
+
+    let snap = HostSchemaSnapshot {
+        schema_digest,
+        migrations_digest: mig_digest,
+        migration_count: mig_rows.len(),
+        latest_migration_id: latest_id,
+        latest_migration_checksum: latest_sum,
+        definition_count: def_count,
+    }
+    (snap, mig_rows)
+}
+
+/// Atomically writes a schema + migration snapshot JSON file (used before upgrades to guard rollbacks).
+pub fn host_write_snapshot_file(
+    path: str,
+    snap: HostSchemaSnapshot,
+) needs { std.sys.Fs } fails { ServerError } {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("schemaDigest", snap.schema_digest)
+    w.field_str("migrationsDigest", snap.migrations_digest)
+    w.field_u64("migrationCount", snap.migration_count)
+    w.field_str("latestMigrationId", snap.latest_migration_id)
+    w.field_str("latestMigrationSha256", snap.latest_migration_checksum)
+    w.field_u64("definitionCount", snap.definition_count)
+    w.end_object()
+    let bytes = w.finish_bytes()
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        err => fail io_err("host_db.write_snapshot", err),
+    }
+}
+
+/// Reads a pre-upgrade `HostSchemaSnapshot` JSON file.
+pub fn host_read_snapshot_file(
+    path: str,
+) -> HostSchemaSnapshot needs { std.sys.Fs } fails { ServerError } {
+    let raw = host_read_migration_file(path)?
+    let raw_bytes = host_str_bytes(raw)
+    let c = std.json.Cursor.new(raw_bytes.view_of())
+    try {
+        let schema_digest = c.field("schemaDigest")?.as_str()?
+        let migrations_digest = c.field("migrationsDigest")?.as_str()?
+        let migration_count = c.field("migrationCount")?.as_u64()?
+        let latest_migration_id = c.str_or("latestMigrationId", "")?
+        let latest_migration_checksum = c.str_or("latestMigrationSha256", "")?
+        let definition_count = c.field("definitionCount")?.as_u64()?
+        HostSchemaSnapshot {
+            schema_digest,
+            migrations_digest,
+            migration_count,
+            latest_migration_id,
+            latest_migration_checksum,
+            definition_count,
+        }
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "invalid snapshot file $path: ${err.format()}" },
+    }
+}
+
+/// Read-only verification of product DB integrity, foreign keys, migration checksums, and
+/// schema-compatibility downgrade safety against an optional pre-upgrade snapshot (Postmortem 161, C.3).
+/// Explicitly blocks automatic downgrade if schema definitions OR migration digests changed,
+/// preserving live post-upgrade data instead of overwriting it with an old backup.
+pub fn host_verify_downgrade_compatibility(
+    db_path: str,
+    migrations_dir: str,
+    snapshot_path: Option<str>,
+) -> HostDbCheckReport needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    let _ = host_require_product_sqlite()?
+    let expected = host_load_migrations(migrations_dir)?
+    let expected_by_id: Map<str, str> = Map.new()
+    for i in 0..expected.len() {
+        expected_by_id.insert(expected[i].id.clone(), expected[i].checksum.clone())
+        if host_preview_alias(expected[i].id) is .Some(alias) {
+            expected_by_id.insert(alias, expected[i].checksum.clone())
+        }
+    }
+
+    let ro = HostRoDb.open(db_path)?
+    let integrity_ok = try {
+        host_ro_quick_check(ro)?
+    } catch {
+        err => {
+            ro.close_quiet()
+            fail err
+        },
+    }
+    let fk_err = try {
+        host_ro_fk_check(ro)?
+    } catch {
+        err => {
+            ro.close_quiet()
+            fail err
+        },
+    }
+    let (snap, applied_rows) = try {
+        host_ro_capture_snapshot(ro)?
+    } catch {
+        err => {
+            ro.close_quiet()
+            fail err
+        },
+    }
+    ro.close_quiet()
+
+    let foreign_keys_ok = fk_err is .None
+    let migrations_valid = true
+    let reason = ""
+    if !integrity_ok {
+        reason = "PRAGMA quick_check failed"
+    } else if fk_err is .Some(fmsg) {
+        reason = fmsg
+    }
+
+    if applied_rows.len() == 0 {
+        migrations_valid = false
+        if reason.is_empty() {
+            reason = "database has no schema_migration history; refusing downgrade verification"
+        }
+    }
+    for i in 0..applied_rows.len() {
+        let rid = applied_rows[i].id
+        let rsum = applied_rows[i].checksum
+        match host_map_get(expected_by_id, rid) {
+            .None => {
+                migrations_valid = false
+                if reason.is_empty() {
+                    reason = "unknown migration '$rid' present in database; automatic downgrade blocked (do NOT overwrite live DB with old backup; run explicit schema export/convert)"
+                }
+            },
+            .Some(exp_sum) => {
+                if rsum != exp_sum {
+                    migrations_valid = false
+                    if reason.is_empty() {
+                        reason = "migration checksum drift for '$rid'; automatic downgrade blocked"
+                    }
+                }
+            },
+        }
+    }
+
+    let snapshot_matched = true
+    if snapshot_path is .Some(sp) {
+        let baseline = host_read_snapshot_file(sp)?
+        if snap.migrations_digest != baseline.migrations_digest || snap.migration_count != baseline.migration_count {
+            snapshot_matched = false
+            if reason.is_empty() {
+                reason = "migration digest changed (${baseline.migration_count} -> ${snap.migration_count}); automatic downgrade blocked to protect post-upgrade writes (do NOT overwrite live DB with old backup; use explicit verified schema export/convert)"
+            }
+        } else if snap.schema_digest != baseline.schema_digest || snap.definition_count != baseline.definition_count {
+            snapshot_matched = false
+            if reason.is_empty() {
+                reason = "sqlite_schema definitions changed (${baseline.definition_count} -> ${snap.definition_count} objects); automatic downgrade blocked to protect post-upgrade writes (do NOT overwrite live DB with old backup; use explicit verified schema export/convert)"
+            }
+        }
+    }
+
+    let ok = integrity_ok && foreign_keys_ok && migrations_valid && snapshot_matched
+    HostDbCheckReport {
+        ok,
+        downgrade_safe: ok,
+        integrity_ok,
+        foreign_keys_ok,
+        migrations_valid,
+        snapshot_matched,
+        snapshot: snap,
+        reason,
+    }
+}
+
+/// Reads live product table counts and migration metadata from an open product SQLite DB.
+pub fn host_read_product_counts(db: SqliteDb) -> HostProductCounts needs { SqliteFfi } fails { ServerError } {
+    let schema_migrations = db.query_i64("SELECT COUNT(*) FROM schema_migration;")?
+    let agents = db.query_i64("SELECT COUNT(*) FROM agent WHERE deleted_at IS NULL;")?
+    let projects = db.query_i64("SELECT COUNT(*) FROM project WHERE deleted_at IS NULL;")?
+    let conversations = db.query_i64("SELECT COUNT(*) FROM conversation WHERE deleted_at IS NULL;")?
+    let sessions = db.query_i64("SELECT COUNT(*) FROM session;")?
+    let session_entries = db.query_i64("SELECT COUNT(*) FROM session_entry;")?
+    let usage_rows = db.query_i64("SELECT COUNT(*) FROM usage;")?
+    let usage_turns = db.query_i64("SELECT COUNT(*) FROM usage_turn;")?
+    let rows = host_read_applied_rows_rw(db)?
+    let latest_id = if rows.len() > 0 { rows[rows.len() - 1].id.clone() } else { "" }
+    let latest_sum = if rows.len() > 0 { rows[rows.len() - 1].checksum.clone() } else { "" }
+    let digest = host_compute_migrations_digest(rows)
+    HostProductCounts {
+        schema_migrations,
+        agents,
+        projects,
+        conversations,
+        sessions,
+        session_entries,
+        usage_rows,
+        usage_turns,
+        latest_migration_id: latest_id,
+        latest_migration_checksum: latest_sum,
+        migrations_digest: digest,
+    }
+}
+
+/// Parameters for creating a `project` + `conversation` pair atomically.
+pub struct HostProjectSeed {
+    pub project_id: str
+    pub project_name: str
+    pub conversation_id: str
+    pub conversation_name: str
+    pub at: i64
+}
+
+/// Inserts a real `project` (git mode) and `conversation` row atomically with exact Node Host schema compatibility.
+pub fn host_create_project_conversation(
+    db: SqliteDb,
+    seed: HostProjectSeed,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let ps = db.prepare(
+            "INSERT INTO project (id, project_mode, machine_id, name, kind, created_at, updated_at) VALUES (?1, 'git', NULL, ?2, 'project', ?3, ?4);",
+        )?
+        let perr: Option<ServerError> = try {
+            ps.bind_text(1, seed.project_id)?
+            ps.bind_text(2, seed.project_name)?
+            ps.bind_i64(3, seed.at)?
+            ps.bind_i64(4, seed.at)?
+            let _ = ps.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        ps.finalize_quiet()
+        if perr is .Some(err) {
+            fail err
+        }
+
+        let cs = db.prepare(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES (?1, ?2, 'group', ?3, 'project', ?4, ?5);",
+        )?
+        let cerr: Option<ServerError> = try {
+            cs.bind_text(1, seed.conversation_id)?
+            cs.bind_text(2, seed.project_id)?
+            cs.bind_text(3, seed.conversation_name)?
+            cs.bind_i64(4, seed.at)?
+            cs.bind_i64(5, seed.at)?
+            let _ = cs.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        cs.finalize_quiet()
+        if cerr is .Some(err) {
+            fail err
+        }
+    }?
+}
+
+/// Builds a Node `AgentMessage` JSON payload compatible with `apps/host/src/sessions/store.ts`.
+priv fn host_build_assistant_message_json(commit: HostTurnCommit) -> str {
+    let total = commit.input + commit.output
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", commit.text)
+    w.end_object()
+    w.end_array()
+    w.field_str("api", "messages")
+    w.field_str("provider", commit.provider)
+    w.field_str("model", commit.model)
+    w.key("usage")
+    w.begin_object()
+    w.field_i64("input", commit.input)
+    w.field_i64("output", commit.output)
+    w.field_i64("cacheRead", 0)
+    w.field_i64("cacheWrite", 0)
+    w.field_i64("totalTokens", total)
+    w.key("cost")
+    w.begin_object()
+    w.field_i64("input", 0)
+    w.field_i64("output", 0)
+    w.field_i64("cacheRead", 0)
+    w.field_i64("cacheWrite", 0)
+    w.field_i64("total", 0)
+    w.end_object()
+    w.end_object()
+    w.field_str("stopReason", "stop")
+    w.field_i64("timestamp", commit.at)
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a `session.charged_usage` JSON baseline compatible with `parseChargedBaseline` (`counters.ts`).
+priv fn host_build_charged_usage_json(input: i64, output: i64) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.key("root")
+    w.begin_object()
+    w.field_i64("input", input)
+    w.field_i64("output", output)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Atomically commits a Blood-side session transcript entry (`session_entry`), turn attribution
+/// (`usage_turn`), request usage row (`usage`), and updated session cursors (`last_seq`,
+/// `remote_seq`, `usage_seq`, `charged_usage`) inside a single SQLite IMMEDIATE transaction.
+/// Exact schema parity with Node Host `SessionStore.append` / `applyCommitBatch`.
+pub fn host_commit_session_turn(
+    db: SqliteDb,
+    commit: HostTurnCommit,
+) -> HostTurnCommitResult needs { SqliteFfi } fails { ServerError } {
+    if commit.session_id.is_empty() || commit.entry_id.is_empty() || commit.request_key.is_empty() {
+        fail ServerError.InvalidArg { detail: "sessionId, entryId, and requestKey must be non-empty" }
+    }
+    db.with_transaction() {
+        // 1. Read authoritative session metadata inside transaction.
+        let sel = db.prepare(
+            "SELECT agent_id, conversation_id, task_id, native_id, last_seq FROM session WHERE id = ?1;",
+        )?
+        let (agent_id, conv_id, task_id, native_id, last_seq) = try {
+            sel.bind_text(1, commit.session_id)?
+            match sel.step()? {
+                .Done => fail ServerError.InvalidArg { detail: "session '${commit.session_id}' not found" },
+                .Row => {
+                    let a = sel.column_text(0)?
+                    let c = sel.column_text_opt(1)?
+                    let t = sel.column_text_opt(2)?
+                    let n = sel.column_text_opt(3)?
+                    let s = sel.column_i64(4)
+                    (a, c, t, n, s)
+                },
+            }
+        } catch {
+            err => {
+                sel.finalize_quiet()
+                fail err
+            },
+        }
+        sel.finalize_quiet()
+
+        // 2. Deduplicate entry by (session_id, entry_id) or append at last_seq + 1.
+        let dup_stmt = db.prepare(
+            "SELECT seq FROM session_entry WHERE session_id = ?1 AND entry_id = ?2 LIMIT 1;",
+        )?
+        let existing_seq: Option<i64> = try {
+            dup_stmt.bind_text(1, commit.session_id)?
+            dup_stmt.bind_text(2, commit.entry_id)?
+            match dup_stmt.step()? {
+                .Row => .Some(dup_stmt.column_i64(0)),
+                .Done => .None,
+            }
+        } catch {
+            err => {
+                dup_stmt.finalize_quiet()
+                fail err
+            },
+        }
+        dup_stmt.finalize_quiet()
+
+        let next_seq = match existing_seq {
+            .Some(seq) => seq,
+            .None => {
+                let s = last_seq + 1
+                let msg_json = host_build_assistant_message_json(commit)
+                let ins_e = db.prepare(
+                    "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+                )?
+                let e_err: Option<ServerError> = try {
+                    ins_e.bind_text(1, commit.session_id)?
+                    ins_e.bind_i64(2, s)?
+                    ins_e.bind_text(3, commit.entry_id)?
+                    ins_e.bind_text(4, msg_json)?
+                    ins_e.bind_i64(5, commit.at)?
+                    let _ = ins_e.step()?
+                    .None
+                } catch {
+                    err => .Some(err),
+                }
+                ins_e.finalize_quiet()
+                if e_err is .Some(err) {
+                    fail err
+                }
+                s
+            },
+        }
+
+        // 3. Insert usage_turn attribution when task_run_id & turn_id are provided.
+        let thread = if !commit.thread_id.is_empty() {
+            commit.thread_id.clone()
+        } else {
+            match native_id {
+                .Some(n) => n.clone(),
+                .None => "root",
+            }
+        }
+        if !commit.turn_id.is_empty() && !commit.task_run_id.is_empty() {
+            let ut = db.prepare(
+                "INSERT INTO usage_turn (session_id, thread_id, turn_id, task_run_id) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(session_id, thread_id, turn_id) DO NOTHING;",
+            )?
+            let ut_err: Option<ServerError> = try {
+                ut.bind_text(1, commit.session_id)?
+                ut.bind_text(2, thread)?
+                ut.bind_text(3, commit.turn_id)?
+                ut.bind_text(4, commit.task_run_id)?
+                let _ = ut.step()?
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            ut.finalize_quiet()
+            if ut_err is .Some(err) {
+                fail err
+            }
+        }
+
+        // 4. Insert idempotent usage row matching Node `usage/requests.ts`.
+        let before_usage = db.query_i64("SELECT COUNT(*) FROM usage;")?
+        let total = commit.input + commit.output
+        let u_stmt = db.prepare(
+            "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost, price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id, request_key, usage_source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, NULL, ?11, 0, 0, 0, NULL, 'ok', NULL, ?12, ?13, NULL, ?14, ?15, 'live') ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
+        )?
+        let u_err: Option<ServerError> = try {
+            u_stmt.bind_i64(1, commit.at)?
+            u_stmt.bind_text(2, commit.session_id)?
+            u_stmt.bind_text(3, agent_id)?
+            match conv_id {
+                .Some(cid) => u_stmt.bind_text(4, cid)?,
+                .None => u_stmt.bind_null(4)?,
+            }
+            match task_id {
+                .Some(tid) => u_stmt.bind_text(5, tid)?,
+                .None => u_stmt.bind_null(5)?,
+            }
+            if commit.task_run_id.is_empty() {
+                u_stmt.bind_null(6)?
+            } else {
+                u_stmt.bind_text(6, commit.task_run_id)?
+            }
+            u_stmt.bind_text(7, commit.provider)?
+            u_stmt.bind_text(8, commit.model)?
+            u_stmt.bind_i64(9, commit.input)?
+            u_stmt.bind_i64(10, commit.output)?
+            u_stmt.bind_i64(11, total)?
+            match native_id {
+                .Some(nid) => u_stmt.bind_text(12, nid)?,
+                .None => u_stmt.bind_null(12)?,
+            }
+            u_stmt.bind_text(13, thread)?
+            if commit.turn_id.is_empty() {
+                u_stmt.bind_null(14)?
+            } else {
+                u_stmt.bind_text(14, commit.turn_id)?
+            }
+            u_stmt.bind_text(15, commit.request_key)?
+            let _ = u_stmt.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        u_stmt.finalize_quiet()
+        if u_err is .Some(err) {
+            fail err
+        }
+        let after_usage = db.query_i64("SELECT COUNT(*) FROM usage;")?
+
+        // 5. Advance session cursors and persisted charged_usage baseline atomically.
+        let charged_json = host_build_charged_usage_json(commit.charged_input, commit.charged_output)
+        let final_last_seq = if next_seq > last_seq { next_seq } else { last_seq }
+        let upd = db.prepare(
+            "UPDATE session SET last_seq = ?1, updated_at = ?2, remote_seq = ?3, usage_seq = ?4, charged_usage = ?5 WHERE id = ?6;",
+        )?
+        let upd_err: Option<ServerError> = try {
+            upd.bind_i64(1, final_last_seq)?
+            upd.bind_i64(2, commit.at)?
+            upd.bind_i64(3, commit.remote_seq)?
+            upd.bind_i64(4, commit.usage_seq)?
+            upd.bind_text(5, charged_json)?
+            upd.bind_text(6, commit.session_id)?
+            let _ = upd.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        upd.finalize_quiet()
+        if upd_err is .Some(err) {
+            fail err
+        }
+
+        HostTurnCommitResult {
+            session_id: commit.session_id.clone(),
+            entry_seq: final_last_seq,
+            remote_seq: commit.remote_seq,
+            usage_seq: commit.usage_seq,
+            usage_inserted: after_usage - before_usage,
+        }
+    }?
+}

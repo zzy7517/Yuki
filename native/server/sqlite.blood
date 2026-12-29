@@ -19,6 +19,7 @@ pub const SQLITE_ERR_NULL_COLUMN: i32 = -7
 shareable extern service SqliteFfi {
     fn init() -> i32 = "yuki_sqlite_init"
     fn version(mut out: [u8]) -> i32 = "yuki_sqlite_version"
+    fn libversion_number() -> i32 = "yuki_sqlite_libversion_number"
     fn open(path: [u8], flags: i32, @ptr mut out_db: [u64]) -> i32 = "yuki_sqlite_open"
     fn close(db: u64) -> i32 = "yuki_sqlite_close"
     fn busy_timeout(db: u64, ms: i32) -> i32 = "yuki_sqlite_busy_timeout"
@@ -89,6 +90,19 @@ pub fn sqlite_version() -> str needs { SqliteFfi } fails { ServerError } {
     let len = if n.to_u64() > 128 { 128 } else { n.to_u64() }
     buf.truncate(len)
     buf.into_str_lossy()
+}
+
+/// Returns the loaded SQLite library numeric version (`sqlite3_libversion_number`, e.g. 3050002 for 3.50.2).
+pub fn sqlite_version_number() -> i32 needs { SqliteFfi } fails { ServerError } {
+    let init_rc = SqliteFfi.init()
+    if init_rc != SQLITE_OK {
+        fail ServerError.Sqlite { code: init_rc, detail: "failed to load libsqlite3 via dlopen" }
+    }
+    let num = SqliteFfi.libversion_number()
+    if num < 0 {
+        fail ServerError.Sqlite { code: num, detail: "sqlite3_libversion_number failed" }
+    }
+    num
 }
 
 /// Opens a SQLite database at `path` and configures Yuki server defaults:
