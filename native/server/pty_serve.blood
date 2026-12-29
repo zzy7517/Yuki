@@ -18,7 +18,7 @@ priv const PTY_SERVE_MAX_LINE_BYTES: u64 = 2_097_152
 priv const PTY_SERVE_TOKEN_STDIN: u64 = 1
 priv const PTY_SERVE_TOKEN_MASTER: u64 = 2
 priv const PTY_SERVE_MAX_DRAIN_CHUNKS: u64 = 64
-priv const PTY_SERVE_MAX_WRITE_STEPS: u64 = 64
+priv const PTY_SERVE_WRITE_SLICE_BYTES: u64 = 1024
 priv const PTY_SERVE_EOF_EXIT_WAIT_NS: u64 = 2_000_000_000
 priv const PTY_SERVE_POST_EXIT_DRAIN_NS: u64 = 150_000_000
 
@@ -415,36 +415,39 @@ priv fn pty_serve_flush_writes(
     pty: PtySession,
     mut write_buf: std.bytes.Bytes,
 ) -> PtyServeWriteResult needs { PtyFfi } {
-    let total: u64 = 0
-    for _ in 0..PTY_SERVE_MAX_WRITE_STEPS {
-        if write_buf.len() == 0 {
-            return .Progress { bytes_written: total }
-        }
-        let step: Option<u64> = try {
-            pty.try_write_bytes(write_buf.view_of())?
-        } catch {
-            ServerError.Process { .. }
-            | ServerError.Io { .. }
-            | ServerError.Framing { .. }
-            | ServerError.Sqlite { .. }
-            | ServerError.Timeout { .. }
-            | ServerError.Cancelled { .. }
-            | ServerError.InvalidArg { .. }
-            | ServerError.Assertion { .. } => return .Closed,
-        }
-        match step {
-            .Some(n) => {
-                if n > 0 {
-                    write_buf.consume(n)
-                    total += n
-                } else {
-                    return .WouldBlock { bytes_written: total }
-                }
-            },
-            .None => return .WouldBlock { bytes_written: total },
-        }
+    if write_buf.len() == 0 {
+        return .Progress { bytes_written: 0 }
     }
-    .Progress { bytes_written: total }
+    // Cap each write slice to <= 1 KiB before re-draining master_fd so kernel n_tty
+    // echo/output buffers stay drained in full-duplex interactive sessions.
+    let slice_len = if write_buf.len() > PTY_SERVE_WRITE_SLICE_BYTES {
+        PTY_SERVE_WRITE_SLICE_BYTES
+    } else {
+        write_buf.len()
+    }
+    let step: Option<u64> = try {
+        pty.try_write_bytes(write_buf.view_range(0, slice_len))?
+    } catch {
+        ServerError.Process { .. }
+        | ServerError.Io { .. }
+        | ServerError.Framing { .. }
+        | ServerError.Sqlite { .. }
+        | ServerError.Timeout { .. }
+        | ServerError.Cancelled { .. }
+        | ServerError.InvalidArg { .. }
+        | ServerError.Assertion { .. } => return .Closed,
+    }
+    match step {
+        .Some(n) => {
+            if n > 0 {
+                write_buf.consume(n)
+                .Progress { bytes_written: n }
+            } else {
+                .WouldBlock { bytes_written: 0 }
+            }
+        },
+        .None => .WouldBlock { bytes_written: 0 },
+    }
 }
 
 priv fn pty_serve_finalize(

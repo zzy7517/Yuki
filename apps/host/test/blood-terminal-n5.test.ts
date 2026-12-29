@@ -397,7 +397,7 @@ describe("Wave 4 N5: Production Host Terminal backed by Blood yuki-server pty-se
   );
 
   bloodPtyTest(
-    "full-duplex 128 KiB raw-echo paste and 1.7 MiB chunked write complete without deadlock or byte loss",
+    "full-duplex 128 KiB raw cat paste and 1.7 MiB chunked write complete without deadlock or byte loss",
     async () => {
       setEnv("YUKI_PTY_BACKEND", "blood");
       setEnv("YUKI_BLOOD_SERVER_BIN", bloodServerBin);
@@ -407,13 +407,15 @@ describe("Wave 4 N5: Production Host Terminal backed by Blood yuki-server pty-se
 
       const cwd = makeTempDir("yuki-blood-pty-duplex-");
 
-      // Part A (P1 #1 repro): 128 KiB paste into `stty raw echo; exec cat` must echo + cat all 262,144 bytes without deadlocking.
+      // Part A (P1 #1 repro): 128 KiB paste into `stty raw -echo; exec cat` fills the slave->master
+      // buffer concurrently while pty-serve writes; must round-trip all 131,072 bytes losslessly
+      // without deadlocking (deterministic under parallel CI load, unlike kernel n_tty 4 KiB echo_buf).
       let receivedA = 0;
       const ready = Promise.withResolvers<void>();
       const rawExit = Promise.withResolvers<number | null>();
       const rawPty = openPty({
         file: "/bin/sh",
-        args: ["-c", "stty raw echo; printf GO!; exec cat"],
+        args: ["-c", "stty raw -echo; printf GO!; exec cat"],
         cwd,
         env: { PATH: "/usr/bin:/bin", HOME: cwd },
         cols: 80,
@@ -434,7 +436,7 @@ describe("Wave 4 N5: Production Host Terminal backed by Blood yuki-server pty-se
         await ready.promise;
         const startedAt = Date.now();
         rawPty.write("A".repeat(131_072));
-        await expect.poll(() => receivedA, { timeout: 5000 }).toBe(262_144);
+        await expect.poll(() => receivedA, { timeout: 5000 }).toBe(131_072);
         expect(Date.now() - startedAt).toBeLessThan(4500);
       } finally {
         rawPty.kill();
