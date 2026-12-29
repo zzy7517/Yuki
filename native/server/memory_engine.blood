@@ -1235,7 +1235,22 @@ priv fn is_ascii_word_dash(b: u8) -> bool { is_ascii_word_byte(b) || b == '-' }
 priv fn is_ascii_scheme_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '.' || b == '-'
 }
-priv fn is_ascii_ws_byte(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 || b == 11 }
+// Byte scans can land inside a UTF-8 scalar. All ECMAScript whitespace fits in the BMP.
+priv fn secret_ws_width(s: str, i: u64) -> u64 {
+    if i >= s.len() || !s.is_char_boundary(i) { return 0 }
+    let ch = std.text.decode_char(s, i)
+    if ch.c <= 0xffff && is_ecmascript_ws(ch.c.to_u16()) { ch.len } else { 0 }
+}
+
+priv fn skip_secret_ws(s: str, start: u64) -> u64 {
+    let i = start
+    loop {
+        let width = secret_ws_width(s, i)
+        if width == 0 { return i }
+        i += width
+    }
+}
+
 priv fn is_bearer_tok_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
         || b == '.' || b == '_' || b == '~' || b == '+' || b == '/' || b == '=' || b == '-'
@@ -1305,7 +1320,7 @@ priv fn redact_url_creds(s: str) -> str {
                 let u = user_start
                 while u < n {
                     let ub = s.byte(u)
-                    if ub == ':' || ub == '@' || ub == '/' || is_ascii_ws_byte(ub) { break }
+                    if ub == ':' || ub == '@' || ub == '/' || secret_ws_width(s, u) > 0 { break }
                     u += 1
                 }
                 if u < n && s.byte(u) == ':' {
@@ -1313,7 +1328,7 @@ priv fn redact_url_creds(s: str) -> str {
                     let q = pass_start
                     while q < n {
                         let qb = s.byte(q)
-                        if qb == '@' || qb == '/' || is_ascii_ws_byte(qb) { break }
+                        if qb == '@' || qb == '/' || secret_ws_width(s, q) > 0 { break }
                         q += 1
                     }
                     if q > pass_start && q < n && s.byte(q) == '@' {
@@ -1386,9 +1401,8 @@ priv fn redact_prefixed_tokens(s: str) -> str {
                 if q - (i + 11) >= 16 { out.push_str("[REDACTED_GH_PAT]"); i = q; continue }
             }
             // Bearer <token>
-            if starts_bytes_ci(s, i, b"bearer") && i + 6 < n && is_ascii_ws_byte(s.byte(i + 6)) {
-                let p = i + 6
-                while p < n && is_ascii_ws_byte(s.byte(p)) { p += 1 }
+            if starts_bytes_ci(s, i, b"bearer") && secret_ws_width(s, i + 6) > 0 {
+                let p = skip_secret_ws(s, i + 6)
                 let q = p
                 while q < n && is_bearer_tok_byte(s.byte(q)) { q += 1 }
                 if q - p >= 12 && (q == n || !is_ascii_word_byte(s.byte(q))) {
@@ -1439,11 +1453,9 @@ priv fn redact_quoted_kv(s: str) -> str {
                     if match_secret_kw_len(s, k, p) > 0 { break true }
                 } else { false }
                 if has_kw {
-                    let c = p + 1
-                    while c < n && is_ascii_ws_byte(s.byte(c)) { c += 1 }
+                    let c = skip_secret_ws(s, p + 1)
                     if c < n && s.byte(c) == ':' {
-                        c += 1
-                        while c < n && is_ascii_ws_byte(s.byte(c)) { c += 1 }
+                        c = skip_secret_ws(s, c + 1)
                         if c < n && s.byte(c) == q {
                             let vstart = c + 1
                             let v = vstart
@@ -1477,8 +1489,7 @@ priv fn redact_inline_kv(s: str) -> str {
     while i < n {
         let kw_len = match_secret_kw_len(s, i, n)
         if kw_len > 0 {
-            let p = i + kw_len
-            while p < n && is_ascii_ws_byte(s.byte(p)) { p += 1 }
+            let p = skip_secret_ws(s, i + kw_len)
             let sep_len: u64 = if p < n && (s.byte(p) == ':' || s.byte(p) == '=') {
                 1
             } else if starts_bytes_exact(s, p, b"\xef\xbc\x9a") {
@@ -1487,10 +1498,9 @@ priv fn redact_inline_kv(s: str) -> str {
                 0
             }
             if sep_len > 0 {
-                let q = p + sep_len
-                while q < n && is_ascii_ws_byte(s.byte(q)) { q += 1 }
+                let q = skip_secret_ws(s, p + sep_len)
                 let v = q
-                while v < n && !is_ascii_ws_byte(s.byte(v)) { v += 1 }
+                while v < n && secret_ws_width(s, v) == 0 { v += 1 }
                 if v > q {
                     for k in i..q { out.push_byte(s.byte(k)) }
                     out.push_str("[REDACTED]")

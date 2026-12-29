@@ -702,6 +702,15 @@ test "memory-probe runs end-to-end against real temp SQLite" {
         assert r.remote_seq_intact
     }
 }
+
+test "memory redaction follows ECMAScript whitespace" {
+    let spaces = "\t\n\u{b}\u{c}\r \u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}"
+    assert mem_redact_secrets("密码${spaces}：${spaces}🔑value　tail").text == "密码${spaces}：${spaces}[REDACTED]　tail"
+    assert mem_redact_secrets("\"token\"${spaces}:${spaces}\"demo value\"").text == "\"token\"${spaces}:${spaces}\"[REDACTED]\""
+    assert mem_redact_secrets("Bearer${spaces}fixturetoken1234").text == "Bearer [REDACTED]"
+    assert !mem_redact_secrets("token\u{200b}:visible https://user:two　words@host").redacted
+}
+
 test "spec-review redact" {
     provide { std.sys.Host, SqliteFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ym-rb")?
@@ -919,7 +928,7 @@ test "memory long tool results survive restart within their authorized scope" {
                     scope: "project:p", project_id: .Some("p"), project_name: .Some("Project"),
                     conversation_id: "c", session_title: "Test", source_session_id: "s",
                     source_entry_seq: 1, ts: 1000, role: "tool", kind: "tool_result", tool_name: .None,
-                    content: "${prefix}🚀 password:\nfixture_value tail",
+                    content: "${prefix}🚀 password:\nfixture_value 密码　：fixture tail",
                 },
             ])?
             assert added == 1
@@ -931,7 +940,7 @@ test "memory long tool results survive restart within their authorized scope" {
         let id = db.query_i64("SELECT id FROM memory_events;")?
         assert mem_read_event_text(db, ["project:q"], id)? is .None
         let text = mem_read_event_text(db, ["project:p"], id)?
-        assert text == .Some("${prefix}🚀 password:\n[REDACTED] tail")
+        assert text == .Some("${prefix}🚀 password:\n[REDACTED] 密码　：[REDACTED] tail")
         db.exec("UPDATE memory_sessions SET archived = 1;")?
         assert mem_read_event_text(db, ["project:p"], id)? is .None
     }
