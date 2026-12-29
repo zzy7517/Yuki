@@ -118,21 +118,90 @@ priv struct NativeChildEntry {
     updated_at_ms: i64
 }
 
-priv fn is_token_char(b: u8) -> bool {
-    (b >= 'a' && b <= 'z')
-        || (b >= 'A' && b <= 'Z')
-        || (b >= '0' && b <= '9')
-        || b == '_'
-        || b == '-'
-        || b == '.'
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
-priv fn redact_prefix_tokens(s: str, prefix: str) -> str {
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_upper_alnum(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_ci_starts_at(s: str, pos: u64, needle_lower: str) -> bool {
+    if pos + needle_lower.len() > s.len() {
+        return false
+    }
+    for i in 0..needle_lower.len() {
+        if to_lower_ascii(s.byte(pos + i)) != needle_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_word_boundary_before(s: str, pos: u64) -> bool {
+    if pos == 0 {
+        return true
+    }
+    let prev = s.byte(pos - 1)
+    !(is_ascii_alnum(prev) || prev == '_')
+}
+
+priv fn is_bearer_token_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '.' || b == '_' || b == '~' || b == '+' || b == '/' || b == '=' || b == '-'
+}
+
+priv fn is_key_token_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+priv fn is_whitespace_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_secret_key_name_lower(key_lower: str) -> bool {
+    key_lower.contains("api_key")
+        || key_lower.contains("api-key")
+        || key_lower.contains("apikey")
+        || key_lower.contains("api key")
+        || key_lower.contains("access_key")
+        || key_lower.contains("access-key")
+        || key_lower.contains("access_token")
+        || key_lower.contains("refresh_token")
+        || key_lower.contains("id_token")
+        || key_lower.contains("auth_token")
+        || key_lower.contains("secret")
+        || key_lower.contains("password")
+        || key_lower.contains("passwd")
+        || key_lower.contains("private_key")
+        || key_lower.contains("token")
+        || key_lower == "authorization"
+        || key_lower == "proxy-authorization"
+        || key_lower == "cookie"
+        || key_lower == "set-cookie"
+}
+
+priv fn to_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(to_lower_ascii(s.byte(i)))
+    }
+    out.into_str_lossy()
+}
+
+priv fn redact_pem_private_keys(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     let pos: u64 = 0
     while pos < s.len() {
         let found: Option<u64> = try {
-            .Some(s.find_from(prefix, pos)?)
+            .Some(s.find_from("-----BEGIN ", pos)?)
         } catch {
             std.NotFound { .. } => .None,
         }
@@ -140,27 +209,344 @@ priv fn redact_prefix_tokens(s: str, prefix: str) -> str {
             out.push_str(s[pos..s.len()])
             break
         }
-        out.push_str(s[pos..hit])
-        out.push_str(prefix)
-        out.push_str("[REDACTED]")
-        let after = hit + prefix.len()
-        while after < s.len() && is_token_char(s.byte(after)) {
-            after += 1
+        let hdr_end: Option<u64> = try {
+            .Some(s.find_from("PRIVATE KEY-----", hit)?)
+        } catch {
+            std.NotFound { .. } => .None,
         }
-        pos = after
+        let .Some(pk_pos) = hdr_end else {
+            out.push_str(s[pos..(hit + 11)])
+            pos = hit + 11
+            continue
+        }
+        // Ensure no newline between "-----BEGIN " and "PRIVATE KEY-----".
+        let has_nl = for k in hit..pk_pos {
+            if s.byte(k) == '\n' || s.byte(k) == '\r' {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_nl {
+            out.push_str(s[pos..(hit + 11)])
+            pos = hit + 11
+            continue
+        }
+        out.push_str(s[pos..hit])
+        out.push_str("[REDACTED_PRIVATE_KEY]")
+        let after_hdr = pk_pos + 16
+        let end_found: Option<u64> = try {
+            .Some(s.find_from("-----END ", after_hdr)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match end_found {
+            .Some(ef) => {
+                let tail_found: Option<u64> = try {
+                    .Some(s.find_from("PRIVATE KEY-----", ef)?)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+                match tail_found {
+                    .Some(tf) => { pos = tf + 16 },
+                    .None => { pos = s.len() },
+                }
+            },
+            .None => { pos = s.len() },
+        }
     }
     out.into_str_lossy()
 }
 
-/// Redacts common bearer tokens, API keys, and credential parameters so raw secrets never enter
-/// native child snapshots or logs.
+priv fn redact_url_credentials(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pos: u64 = 0
+    while pos < s.len() {
+        let found: Option<u64> = try {
+            .Some(s.find_from("://", pos)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(sep) = found else {
+            out.push_str(s[pos..s.len()])
+            break
+        }
+        let auth_start = sep + 3
+        let scan = auth_start
+        let colon_pos: Option<u64> = .None
+        let at_pos: Option<u64> = .None
+        while scan < s.len() {
+            let b = s.byte(scan)
+            if b == '/' || is_whitespace_byte(b) {
+                break
+            }
+            if b == ':' && colon_pos is .None {
+                colon_pos = .Some(scan)
+            } else if b == '@' {
+                at_pos = .Some(scan)
+                break
+            }
+            scan += 1
+        }
+        match (colon_pos, at_pos) {
+            (.Some(cpos), .Some(apos)) if apos > cpos + 1 => {
+                out.push_str(s[pos..(cpos + 1)])
+                out.push_str("[REDACTED]@")
+                pos = apos + 1
+            },
+            _ => {
+                out.push_str(s[pos..auth_start])
+                pos = auth_start
+            },
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn redact_quoted_secret_fields(s: str, quote: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pos: u64 = 0
+    while pos < s.len() {
+        if s.byte(pos) != quote {
+            out.push_byte(s.byte(pos))
+            pos += 1
+            continue
+        }
+        let key_start = pos + 1
+        let kscan = key_start
+        while kscan < s.len() && kscan - key_start <= 64 {
+            let b = s.byte(kscan)
+            if b == quote || b == '\\' || b == ':' || b == '\n' || b == '\r' {
+                break
+            }
+            kscan += 1
+        }
+        if kscan >= s.len() || s.byte(kscan) != quote {
+            out.push_byte(s.byte(pos))
+            pos += 1
+            continue
+        }
+        let key_lower = to_lower_str(s[key_start..kscan])
+        if !is_secret_key_name_lower(key_lower) {
+            out.push_str(s[pos..(kscan + 1)])
+            pos = kscan + 1
+            continue
+        }
+        let after_key = kscan + 1
+        while after_key < s.len() && (s.byte(after_key) == ' ' || s.byte(after_key) == '\t') {
+            after_key += 1
+        }
+        if after_key >= s.len() || s.byte(after_key) != ':' {
+            out.push_str(s[pos..(kscan + 1)])
+            pos = kscan + 1
+            continue
+        }
+        let val_q = after_key + 1
+        while val_q < s.len() && (s.byte(val_q) == ' ' || s.byte(val_q) == '\t') {
+            val_q += 1
+        }
+        if val_q >= s.len() || s.byte(val_q) != quote {
+            out.push_str(s[pos..(kscan + 1)])
+            pos = kscan + 1
+            continue
+        }
+        let vscan = val_q + 1
+        while vscan < s.len() {
+            let b = s.byte(vscan)
+            if b == '\\' && vscan + 1 < s.len() {
+                vscan += 2
+                continue
+            }
+            if b == quote || b == '\n' || b == '\r' {
+                break
+            }
+            vscan += 1
+        }
+        if vscan < s.len() && s.byte(vscan) == quote && vscan > val_q + 1 {
+            out.push_str(s[pos..(val_q + 1)])
+            out.push_str("[REDACTED]")
+            out.push_byte(quote)
+            pos = vscan + 1
+        } else {
+            out.push_str(s[pos..(kscan + 1)])
+            pos = kscan + 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn redact_prefixed_secrets(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pos: u64 = 0
+    while pos < s.len() {
+        // 1. Case-insensitive "Bearer <base64/token>" (including +, /, =).
+        if is_word_boundary_before(s, pos) && ascii_ci_starts_at(s, pos, "bearer") {
+            let sp = pos + 6
+            if sp < s.len() && (s.byte(sp) == ' ' || s.byte(sp) == '\t') {
+                while sp < s.len() && (s.byte(sp) == ' ' || s.byte(sp) == '\t') {
+                    sp += 1
+                }
+                let end = sp
+                while end < s.len() && is_bearer_token_char(s.byte(end)) {
+                    end += 1
+                }
+                if end > sp {
+                    out.push_str("Bearer [REDACTED]")
+                    pos = end
+                    continue
+                }
+            }
+        }
+        // 2. AWS access key IDs: AKIA/ASIA + 16 uppercase alphanumeric chars.
+        if is_word_boundary_before(s, pos) && pos + 20 <= s.len()
+            && (s[pos..(pos + 4)] == "AKIA" || s[pos..(pos + 4)] == "ASIA")
+        {
+            let all_ok = for k in (pos + 4)..(pos + 20) {
+                if !is_upper_alnum(s.byte(k)) {
+                    break false
+                }
+            } else {
+                true
+            }
+            let after_ok = pos + 20 == s.len() || !(is_ascii_alnum(s.byte(pos + 20)) || s.byte(pos + 20) == '_')
+            if all_ok && after_ok {
+                out.push_str("[REDACTED_AWS_KEY]")
+                pos += 20
+                continue
+            }
+        }
+        // 3. Slack tokens: xox[a-z](.xox[a-z])?-[0-9A-Za-z-]{10,}
+        if is_word_boundary_before(s, pos) && pos + 5 <= s.len()
+            && s[pos..(pos + 3)] == "xox" && is_ascii_alpha(s.byte(pos + 3))
+        {
+            let dash = pos + 4
+            if dash + 5 <= s.len() && s.byte(dash) == '.' && s[(dash + 1)..(dash + 4)] == "xox" && is_ascii_alpha(s.byte(dash + 4)) {
+                dash += 5
+            }
+            if dash < s.len() && s.byte(dash) == '-' {
+                let end = dash + 1
+                while end < s.len() && (is_ascii_alnum(s.byte(end)) || s.byte(end) == '-') {
+                    end += 1
+                }
+                if end - (dash + 1) >= 10 {
+                    out.push_str("[REDACTED_SLACK_TOKEN]")
+                    pos = end
+                    continue
+                }
+            }
+        }
+        // 4. GitHub PAT (`github_pat_...`) and classic tokens (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`).
+        if is_word_boundary_before(s, pos) && pos + 11 < s.len() && s[pos..(pos + 11)] == "github_pat_" {
+            let end = pos + 11
+            while end < s.len() && (is_ascii_alnum(s.byte(end)) || s.byte(end) == '_') {
+                end += 1
+            }
+            if end > pos + 11 {
+                out.push_str("[REDACTED_GH_PAT]")
+                pos = end
+                continue
+            }
+        }
+        if is_word_boundary_before(s, pos) && pos + 4 < s.len()
+            && (s[pos..(pos + 4)] == "ghp_"
+                || s[pos..(pos + 4)] == "gho_"
+                || s[pos..(pos + 4)] == "ghu_"
+                || s[pos..(pos + 4)] == "ghs_"
+                || s[pos..(pos + 4)] == "ghr_")
+        {
+            let end = pos + 4
+            while end < s.len() && (is_ascii_alnum(s.byte(end)) || s.byte(end) == '_') {
+                end += 1
+            }
+            if end > pos + 4 {
+                out.push_str("[REDACTED_GH_TOKEN]")
+                pos = end
+                continue
+            }
+        }
+        // 5. Provider keys (`sk-`/`pk-`/`rk-`).
+        if is_word_boundary_before(s, pos) && pos + 3 < s.len()
+            && (s[pos..(pos + 3)] == "sk-" || s[pos..(pos + 3)] == "pk-" || s[pos..(pos + 3)] == "rk-")
+        {
+            let end = pos + 3
+            while end < s.len() && is_key_token_char(s.byte(end)) {
+                end += 1
+            }
+            if end - (pos + 3) >= 6 {
+                out.push_str("[REDACTED_KEY]")
+                pos = end
+                continue
+            }
+        }
+        out.push_byte(s.byte(pos))
+        pos += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn redact_kv_secrets(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pos: u64 = 0
+    while pos < s.len() {
+        if is_word_boundary_before(s, pos) {
+            let matched_len: u64 = if ascii_ci_starts_at(s, pos, "authorization") {
+                13
+            } else if ascii_ci_starts_at(s, pos, "password") {
+                8
+            } else if ascii_ci_starts_at(s, pos, "api_key") || ascii_ci_starts_at(s, pos, "api-key") {
+                7
+            } else if ascii_ci_starts_at(s, pos, "apikey") || ascii_ci_starts_at(s, pos, "secret") || ascii_ci_starts_at(s, pos, "passwd") {
+                6
+            } else if ascii_ci_starts_at(s, pos, "token") {
+                5
+            } else {
+                0
+            }
+            if matched_len > 0 {
+                let sep = pos + matched_len
+                while sep < s.len() && (s.byte(sep) == ' ' || s.byte(sep) == '\t') {
+                    sep += 1
+                }
+                if sep < s.len() && (s.byte(sep) == '=' || s.byte(sep) == ':') {
+                    let vstart = sep + 1
+                    while vstart < s.len() && (s.byte(vstart) == ' ' || s.byte(vstart) == '\t') {
+                        vstart += 1
+                    }
+                    // If already redacted as `Bearer [REDACTED]`, preserve it untouched.
+                    if vstart + 17 <= s.len() && s[vstart..(vstart + 17)] == "Bearer [REDACTED]" {
+                        out.push_str(s[pos..(vstart + 17)])
+                        pos = vstart + 17
+                        continue
+                    }
+                    let vend = vstart
+                    while vend < s.len() && !is_whitespace_byte(s.byte(vend)) && s.byte(vend) != ',' && s.byte(vend) != ';' {
+                        vend += 1
+                    }
+                    if vend > vstart && !s[vstart..vend].starts_with("[REDACTED") {
+                        out.push_str(s[pos..vstart])
+                        out.push_str("[REDACTED]")
+                        pos = vend
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(s.byte(pos))
+        pos += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Redacts PEM private keys, URL credentials, AWS/Slack/GitHub/API keys, case-insensitive
+/// Bearer tokens (including base64 `+`, `/`, `=`), JSON/quoted secret fields, and inline
+/// `key=value` secrets — matching `apps/host/src/redact.ts`.
 pub fn session_redact_secret_text(raw: str) -> str {
-    let s = redact_prefix_tokens(raw, "Bearer ")
-    s = redact_prefix_tokens(s, "sk-")
-    s = redact_prefix_tokens(s, "ghp_")
-    s = redact_prefix_tokens(s, "api_key=")
-    s = redact_prefix_tokens(s, "token=")
-    s
+    let s = redact_pem_private_keys(raw)
+    s = redact_url_credentials(s)
+    s = redact_quoted_secret_fields(s, '"')
+    s = redact_quoted_secret_fields(s, '\'')
+    s = redact_prefixed_secrets(s)
+    redact_kv_secrets(s)
 }
 
 priv fn clip_utf8_bytes(s: str, max_bytes: u64) -> (str, bool) {
@@ -259,13 +645,39 @@ priv fn is_terminal_child_status(s: SessionChildStatus) -> bool {
     s == .Completed || s == .Failed || s == .Stopped
 }
 
-priv fn child_key_of(root_session_id: str, task_id: str) -> str {
-    "[\"$root_session_id\",\"$task_id\"]"
+priv fn child_key_of(session_id: str, agent_path: [str], task_id: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    std.json.push_str(mut b, session_id)
+    for seg in agent_path {
+        b.push_byte(',')
+        std.json.push_str(mut b, seg)
+    }
+    b.push_byte(',')
+    std.json.push_str(mut b, task_id)
+    b.push_byte(']')
+    b.into_str_lossy()
+}
+
+priv fn child_parent_key_of(session_id: str, agent_path: [str]) -> Option<str> {
+    if agent_path.is_empty() {
+        return .None
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    std.json.push_str(mut b, session_id)
+    for seg in agent_path {
+        b.push_byte(',')
+        std.json.push_str(mut b, seg)
+    }
+    b.push_byte(']')
+    .Some(b.into_str_lossy())
 }
 
 /// Parent/child & native subagent lifecycle manager (`native-children.ts` + `native-child-steps.ts`).
 pub struct SessionChildren {
     pub runtime: str
+    pub no_terminal_default: bool
     pub max_children: u64
     pub max_steps: u64
     pub max_bytes: u64
@@ -275,9 +687,11 @@ pub struct SessionChildren {
     priv session_to_key: Map<str, str>
 }
 
-pub fn SessionChildren.new(runtime: str) -> SessionChildren {
+pub fn SessionChildren.new(runtime: str, no_terminal_default: bool) -> SessionChildren {
+    let no_term = no_terminal_default || runtime == "vibe" || runtime == "antigravity"
     SessionChildren {
         runtime: runtime.clone(),
+        no_terminal_default: no_term,
         max_children: SESSION_MAX_NATIVE_CHILDREN,
         max_steps: SESSION_MAX_CHILD_STEPS,
         max_bytes: SESSION_MAX_CHILD_BYTES,
@@ -289,8 +703,10 @@ pub fn SessionChildren.new(runtime: str) -> SessionChildren {
 }
 
 pub fn SessionChildren.with_limits(runtime: str, max_children: u64, max_steps: u64, max_bytes: u64) -> SessionChildren {
+    let no_term = runtime == "vibe" || runtime == "antigravity"
     SessionChildren {
         runtime: runtime.clone(),
+        no_terminal_default: no_term,
         max_children,
         max_steps,
         max_bytes,
@@ -375,33 +791,43 @@ priv fn SessionChildren.resolve_key_for_event(c: SessionChildren, event: Session
         }
     }
     if !event.agent_path.is_empty() {
-        let leaf = event.agent_path[event.agent_path.len() - 1]
-        let candidate = child_key_of(root_session_id, leaf)
-        if c.entries.contains(candidate) {
-            return .Some(candidate)
+        let full_key = child_parent_key_of(event.session_id, event.agent_path.view_of())
+        if full_key is .Some(fk) && c.entries.contains(fk) {
+            return .Some(fk)
+        }
+        let root_full = child_parent_key_of(root_session_id, event.agent_path.view_of())
+        if root_full is .Some(rk) && c.entries.contains(rk) {
+            return .Some(rk)
         }
     }
     .None
 }
 
+priv fn clip_tail_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let start = s.len() - max_bytes
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1
+    }
+    s[start..s.len()].clone()
+}
+
 /// Observes a session event to update native child lifecycles, steps, and redacted summaries.
+/// Deduplicates replayed events per-child via `entry.source_seq`.
 /// Returns `true` if any child state changed.
 pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent, root_session_id: str) -> bool {
-    let is_no_terminal = c.runtime == "vibe" || c.runtime == "antigravity"
+    let is_no_terminal = c.no_terminal_default || c.runtime == "vibe" || c.runtime == "antigravity"
     let cap: SessionChildCapability = if is_no_terminal { .SummaryOnly } else { .LiveStream }
 
     match event.kind {
         .TaskStarted { task_id, task_type, description, child_session_id, model, background, ambient } => {
-            if ambient {
+            if ambient || task_type != "agent" {
                 return false
             }
-            let key = child_key_of(root_session_id, task_id)
-            let parent_key: Option<str> = if !event.agent_path.is_empty() {
-                let p_leaf = event.agent_path[event.agent_path.len() - 1]
-                .Some(child_key_of(root_session_id, p_leaf))
-            } else {
-                .None
-            }
+            let key = child_key_of(event.session_id, event.agent_path.view_of(), task_id)
+            let parent_key = child_parent_key_of(event.session_id, event.agent_path.view_of())
             let depth = event.agent_path.len().to_u32()
             let clean_desc: Option<str> = match description {
                 .Some(d) => {
@@ -414,14 +840,21 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
             let display_name = clean_desc.clone() ?? task_type.clone()
 
             if c.entries.remove(key) is .Some(existing) {
-                // Multi-round Codex child reopen: completed -> running appends a new round without erasing prior steps.
-                let next_rounds = if is_terminal_child_status(existing.status) {
-                    existing.rounds + 1
-                } else {
-                    existing.rounds
+                // Replay deduplication: ignore already-processed seqs so reconnect never duplicates steps or bumps rounds!
+                if event.seq <= existing.source_seq {
+                    c.entries.insert(key.clone(), move existing)
+                    return false
+                }
+                // Multi-round Codex child reopen: completed -> running appends a new round and clears prior output/summary.
+                let reopened = is_terminal_child_status(existing.status)
+                if reopened {
+                    existing.rounds += 1
+                    existing.output = .None
+                    existing.summary = clean_desc.clone()
+                } else if clean_desc is .Some(cd) {
+                    existing.summary = .Some(cd)
                 }
                 existing.status = .Running
-                existing.rounds = next_rounds
                 existing.seq += 1
                 existing.source_seq = event.seq
                 existing.updated_at_ms = event.received_at_ms
@@ -436,7 +869,7 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
                     seq: existing.seq,
                     round: existing.rounds,
                     at_ms: event.received_at_ms,
-                    kind: .Status { status: .Running, summary: clean_desc.clone(), model: existing.model.clone() },
+                    kind: .Status { status: .Running, summary: existing.summary.clone(), model: existing.model.clone() },
                 }
                 let _ = existing.try_push_step(move step, c.max_steps, c.max_bytes)
                 c.entries.insert(key.clone(), move existing)
@@ -483,8 +916,12 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
             true
         },
         .TaskUpdated { task_id, status, description, summary } => {
-            let key = child_key_of(root_session_id, task_id)
+            let key = child_key_of(event.session_id, event.agent_path.view_of(), task_id)
             let .Some(entry) = c.entries.remove(key) else { return false }
+            if event.seq <= entry.source_seq {
+                c.entries.insert(key.clone(), move entry)
+                return false
+            }
             let changed = false
             // Never overwrite an established explicit `task_started` title with transient progress text.
             if !entry.explicit_name {
@@ -510,9 +947,9 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
                     changed = true
                 }
             }
+            entry.source_seq = event.seq
             if changed {
                 entry.seq += 1
-                entry.source_seq = event.seq
                 entry.updated_at_ms = event.received_at_ms
                 let step = SessionChildStep {
                     seq: entry.seq,
@@ -526,8 +963,12 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
             changed
         },
         .TaskEnded { task_id, status, output, summary } => {
-            let key = child_key_of(root_session_id, task_id)
+            let key = child_key_of(event.session_id, event.agent_path.view_of(), task_id)
             let .Some(entry) = c.entries.remove(key) else { return false }
+            if event.seq <= entry.source_seq {
+                c.entries.insert(key.clone(), move entry)
+                return false
+            }
             let next_st = child_status_of_str(status)
             entry.status = if is_terminal_child_status(next_st) { next_st } else { .Completed }
             if summary is .Some(s) {
@@ -562,25 +1003,75 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
                 return false
             }
             let .Some(entry) = c.entries.remove(key) else { return false }
+            if event.seq <= entry.source_seq {
+                c.entries.insert(key.clone(), move entry)
+                return false
+            }
             let clean = session_redact_secret_text(text)
-            let (clipped, local_trunc) = clip_utf8_bytes(clean, SESSION_MAX_CHILD_TEXT_CHARS)
-            entry.seq += 1
             entry.source_seq = event.seq
             entry.updated_at_ms = event.received_at_ms
-            // Local step truncation is recorded on the step without triggering global `SizeLimit`.
-            let step = SessionChildStep {
-                seq: entry.seq,
-                round: entry.rounds,
-                at_ms: event.received_at_ms,
-                kind: .Text { text: clipped, truncated: local_trunc },
+            // Update bounded tail preview on the child view (`native-children.ts`).
+            let next_preview = match entry.output {
+                .Some(prev_out) => {
+                    let combined = prev_out.clone()
+                    combined.push(clean)
+                    clip_tail_utf8(combined, 4096)
+                },
+                .None => clip_tail_utf8(clean, 4096),
             }
-            let _ = entry.try_push_step(move step, c.max_steps, c.max_bytes)
+            entry.output = .Some(next_preview)
+
+            // Merge consecutive text deltas in the same round (`native-child-steps.ts`).
+            let merged = false
+            if !entry.steps.is_empty() {
+                let last_idx = entry.steps.len() - 1
+                let cur_last = entry.steps[last_idx].clone()
+                if cur_last.round == entry.rounds {
+                    if cur_last.kind is .Text { text: prev_txt, truncated: prev_trunc } {
+                        let old_cost = approx_step_bytes(cur_last)
+                        let base_bytes = if entry.approx_bytes > old_cost { entry.approx_bytes - old_cost } else { 0 }
+                        let combined = prev_txt.clone()
+                        combined.push(clean)
+                        let (clipped, clipped_step) = clip_utf8_bytes(combined, SESSION_MAX_CHILD_TEXT_CHARS)
+                        entry.seq += 1
+                        let cand = SessionChildStep {
+                            seq: entry.seq,
+                            round: entry.rounds,
+                            at_ms: event.received_at_ms,
+                            kind: .Text { text: clipped, truncated: prev_trunc || clipped_step },
+                        }
+                        let new_cost = approx_step_bytes(cand)
+                        if base_bytes + new_cost <= c.max_bytes {
+                            entry.steps[last_idx] = move cand
+                            entry.approx_bytes = base_bytes + new_cost
+                        } else {
+                            entry.add_truncation(.SizeLimit)
+                        }
+                        merged = true
+                    }
+                }
+            }
+            if !merged {
+                let (clipped, local_trunc) = clip_utf8_bytes(clean, SESSION_MAX_CHILD_TEXT_CHARS)
+                entry.seq += 1
+                let step = SessionChildStep {
+                    seq: entry.seq,
+                    round: entry.rounds,
+                    at_ms: event.received_at_ms,
+                    kind: .Text { text: clipped, truncated: local_trunc },
+                }
+                let _ = entry.try_push_step(move step, c.max_steps, c.max_bytes)
+            }
             c.entries.insert(key.clone(), move entry)
             true
         },
         .ToolCallStarted { call_id, tool, input } => {
             let .Some(key) = c.resolve_key_for_event(event, root_session_id) else { return false }
             let .Some(entry) = c.entries.remove(key) else { return false }
+            if event.seq <= entry.source_seq {
+                c.entries.insert(key.clone(), move entry)
+                return false
+            }
             let clean_in: Option<str> = match input {
                 .Some(raw) => {
                     let red = session_redact_secret_text(raw)
@@ -610,9 +1101,115 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
             c.entries.insert(key.clone(), move entry)
             true
         },
+        .ToolCallInput { call_id, input } => {
+            let .Some(key) = c.resolve_key_for_event(event, root_session_id) else { return false }
+            let .Some(entry) = c.entries.remove(key) else { return false }
+            if event.seq <= entry.source_seq {
+                c.entries.insert(key.clone(), move entry)
+                return false
+            }
+            entry.source_seq = event.seq
+            let red = session_redact_secret_text(input)
+            let (clipped, _) = clip_utf8_bytes(red, SESSION_MAX_CHILD_OUTPUT_CHARS)
+            let idx = entry.steps.len()
+            let updated = false
+            while idx > 0 {
+                idx -= 1
+                let cur_step = entry.steps[idx].clone()
+                if cur_step.round == entry.rounds {
+                    if cur_step.kind is .Tool { call_id: cid, name, status, output, output_truncated, exit_code, .. } && cid == call_id {
+                        let old_cost = approx_step_bytes(cur_step)
+                        let base_bytes = if entry.approx_bytes > old_cost { entry.approx_bytes - old_cost } else { 0 }
+                        entry.seq += 1
+                        entry.updated_at_ms = event.received_at_ms
+                        let next_step = SessionChildStep {
+                            seq: entry.seq,
+                            round: entry.rounds,
+                            at_ms: event.received_at_ms,
+                            kind: .Tool {
+                                call_id: cid.clone(),
+                                name: name.clone(),
+                                input: .Some(clipped.clone()),
+                                status,
+                                output: output.clone(),
+                                output_truncated,
+                                exit_code,
+                            },
+                        }
+                        let new_cost = approx_step_bytes(next_step)
+                        if base_bytes + new_cost <= c.max_bytes {
+                            entry.steps[idx] = move next_step
+                            entry.approx_bytes = base_bytes + new_cost
+                        } else {
+                            entry.add_truncation(.SizeLimit)
+                        }
+                        updated = true
+                        break
+                    }
+                }
+            }
+            c.entries.insert(key.clone(), move entry)
+            updated
+        },
+        .ToolCallInputDelta { call_id, delta } => {
+            let .Some(key) = c.resolve_key_for_event(event, root_session_id) else { return false }
+            let .Some(entry) = c.entries.remove(key) else { return false }
+            if event.seq <= entry.source_seq {
+                c.entries.insert(key.clone(), move entry)
+                return false
+            }
+            entry.source_seq = event.seq
+            let idx = entry.steps.len()
+            let updated = false
+            while idx > 0 {
+                idx -= 1
+                let cur_step = entry.steps[idx].clone()
+                if cur_step.round == entry.rounds {
+                    if cur_step.kind is .Tool { call_id: cid, name, input, status, output, output_truncated, exit_code } && cid == call_id {
+                        let old_cost = approx_step_bytes(cur_step)
+                        let base_bytes = if entry.approx_bytes > old_cost { entry.approx_bytes - old_cost } else { 0 }
+                        let combined = input.clone() ?? ""
+                        combined.push(delta)
+                        let red = session_redact_secret_text(combined)
+                        let (clipped, _) = clip_utf8_bytes(red, SESSION_MAX_CHILD_OUTPUT_CHARS)
+                        entry.seq += 1
+                        entry.updated_at_ms = event.received_at_ms
+                        let next_step = SessionChildStep {
+                            seq: entry.seq,
+                            round: entry.rounds,
+                            at_ms: event.received_at_ms,
+                            kind: .Tool {
+                                call_id: cid.clone(),
+                                name: name.clone(),
+                                input: .Some(clipped),
+                                status,
+                                output: output.clone(),
+                                output_truncated,
+                                exit_code,
+                            },
+                        }
+                        let new_cost = approx_step_bytes(next_step)
+                        if base_bytes + new_cost <= c.max_bytes {
+                            entry.steps[idx] = move next_step
+                            entry.approx_bytes = base_bytes + new_cost
+                        } else {
+                            entry.add_truncation(.SizeLimit)
+                        }
+                        updated = true
+                        break
+                    }
+                }
+            }
+            c.entries.insert(key.clone(), move entry)
+            updated
+        },
         .ToolCallEnded { call_id, parts, failed, exit_code } => {
             let .Some(key) = c.resolve_key_for_event(event, root_session_id) else { return false }
             let .Some(entry) = c.entries.remove(key) else { return false }
+            if event.seq <= entry.source_seq {
+                c.entries.insert(key.clone(), move entry)
+                return false
+            }
             let joined = ""
             let first = true
             for p in parts {
@@ -728,7 +1325,7 @@ pub fn SessionChildren.settle_active(
 
 /// Explicitly stops a single native child task by `task_id` (`controls.ts` `stopTask`).
 pub fn SessionChildren.stop_task(mut c: SessionChildren, root_session_id: str, task_id: str, at_ms: i64) -> bool {
-    let key = child_key_of(root_session_id, task_id)
+    let key = child_key_of(root_session_id, [], task_id)
     let .Some(entry) = c.entries.remove(key) else { return false }
     let changed = entry.status == .Running
     if changed {

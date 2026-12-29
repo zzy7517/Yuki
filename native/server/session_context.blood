@@ -315,6 +315,8 @@ pub fn SessionContextState.end_run(mut ctx: SessionContextState) -> Option<Sessi
 }
 
 /// Records a context sample during an active run (`context.ts` `sample`).
+/// Validates bounds (`used >= 0`, `window > 0`, `used <= window`) and preserves existing
+/// `.Valid` / `.Compacted` / `.ModelChanged` / `.NativeSession` readings against partial/empty samples.
 pub fn SessionContextState.sample(mut ctx: SessionContextState, sample_opt: Option<SessionContextSample>, at_ms: i64) {
     if ctx.active_run_id is .None || at_ms < ctx.latest_report_at_ms {
         return
@@ -332,16 +334,34 @@ pub fn SessionContextState.sample(mut ctx: SessionContextState, sample_opt: Opti
         s.tokens
     }
     let window = s.context_window
-    let inconsistent = match (s.percent, used, window) {
+    let out_of_bounds = match (used, window) {
+        (.Some(u), _) if u < 0 => true,
+        (_, .Some(w)) if w <= 0 => true,
+        (.Some(u), .Some(w)) if u > w => true,
+        _ => false,
+    }
+    let pct_mismatch = match (s.percent, used, window) {
         (.Some(pct), .Some(u), .Some(w)) if w > 0 => pct != round_percent_i64(u, w),
         _ => false,
     }
+    let inconsistent = out_of_bounds || pct_mismatch
     let model = ctx.reading.model.clone()
     if ctx.run_model is .Some(rm) && rm != model {
         return
     }
     ctx.latest_report_at_ms = at_ms
     ctx.run_model = .Some(model.clone())
+
+    // An empty/partial report carries no replacement for a compatible valid observation (`context.ts:448`).
+    if !inconsistent
+        && ctx.reading.reason == .Valid
+        && ctx.reading.model == model
+        && (used is .None || window is .None)
+        && (used is .None || used == ctx.reading.used)
+        && (window is .None || window == ctx.reading.window)
+    {
+        return
+    }
 
     let reason: SessionContextReason = if inconsistent {
         .Inconsistent
@@ -350,10 +370,20 @@ pub fn SessionContextState.sample(mut ctx: SessionContextState, sample_opt: Opti
     } else {
         .Valid
     }
+
+    // Do not overwrite boundary invalidations (`.Compacted`, `.ModelChanged`, `.NativeSession`) with `.Missing`.
+    if reason == .Missing
+        && (ctx.reading.reason == .Compacted
+            || ctx.reading.reason == .ModelChanged
+            || ctx.reading.reason == .NativeSession)
+    {
+        return
+    }
+
     ctx.reading = SessionContextSaved {
         model,
-        used,
-        window,
+        used: if reason == .Valid { used } else { .None },
+        window: if reason == .Valid { window } else { .None },
         observed_at_ms: at_ms,
         compacted_at_ms: ctx.reading.compacted_at_ms,
         reason,

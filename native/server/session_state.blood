@@ -313,6 +313,10 @@ pub struct SessionEngine {
     pub closing: bool
     pub capabilities: SessionCapabilities
     pub cursors: SessionCursors
+    pub skip_before_seq: Option<i64>
+    pub last_root_seq: Option<i64>
+    pub uncommitted_turn: bool
+    pub cursor_permanently_frozen: bool
     pub active_turn_id: Option<str>
     pub stopping_turn_id: Option<str>
     pub fold: Option<Fold>
@@ -350,6 +354,10 @@ pub fn SessionEngine.new(cfg: SessionEngineConfig) -> SessionEngine {
         closing: false,
         capabilities: cfg.capabilities,
         cursors,
+        skip_before_seq: cfg.persisted_committed_seq,
+        last_root_seq: cfg.persisted_committed_seq,
+        uncommitted_turn: false,
+        cursor_permanently_frozen: false,
         active_turn_id: .None,
         stopping_turn_id: .None,
         fold: .None,
@@ -362,7 +370,7 @@ pub fn SessionEngine.new(cfg: SessionEngineConfig) -> SessionEngine {
         idle_timeout_ms: SESSION_DEFAULT_IDLE_MS,
         deferred_ops: 0,
         pending_release: false,
-        children: SessionChildren.new(runtime),
+        children: SessionChildren.new(runtime, cfg.capabilities.subagent_no_terminal),
         context: SessionContextState.new(session_id, runtime, cfg.scope, cfg.model, .None, cfg.now_ms),
         dedupe_order: [],
         dedupe_ops: Map.new(),
@@ -487,12 +495,31 @@ pub fn SessionEngine.check_control_idempotency(
 }
 
 /// Begins a new turn (or attaches to an in-progress resumed turn).
+/// Preserves cross-turn `uncommitted_turn` / frozen cursor semantics (Postmortem 130 / R2):
+/// if a prior turn left uncommitted rows/deltas, the cursor stays permanently frozen for this
+/// live instance so Turn 2 can NEVER advance persisted `remote_seq` past Turn 1's lost rows.
 pub fn SessionEngine.begin_turn(
     mut eng: SessionEngine,
     turn_id_opt: Option<str>,
     initial_user_text: Option<str>,
     at_ms: i64,
 ) -> str {
+    // Check if the previous turn left uncommitted rows/deltas or a failed commit.
+    let prior_fold = std.mem.take(mut eng.fold)
+    if prior_fold is .Some(pf) {
+        if pf.uncommitted_turn
+            || pf.cursor_permanently_frozen
+            || pf.pending_row_count() > 0
+            || pf.pending_delta_count() > 0
+        {
+            eng.uncommitted_turn = true
+            eng.cursor_permanently_frozen = true
+        }
+    }
+    if eng.uncommitted_turn {
+        eng.cursor_permanently_frozen = true
+    }
+
     let tid = match turn_id_opt {
         .Some(t) => t.clone(),
         .None => {
@@ -509,9 +536,16 @@ pub fn SessionEngine.begin_turn(
         eng.charged_unknown,
         eng.cursors.committed_seq,
     )
+    if eng.uncommitted_turn {
+        fold.uncommitted_turn = true
+    }
+    if eng.cursor_permanently_frozen {
+        fold.cursor_permanently_frozen = true
+    }
     if initial_user_text is .Some(txt) {
         let _ = fold.user(txt, at_ms)
     }
+    eng.pending_approvals.clear()
     eng.fold = .Some(move fold)
     eng.active_turn_id = .Some(tid.clone())
     eng.stopping_turn_id = .None
@@ -554,6 +588,8 @@ pub fn SessionEngine.submit_input(
         }
         let reason = if mode == .ExplicitQueue {
             "explicit_queue"
+        } else if mode == .Prompt {
+            "turn_already_running"
         } else if !eng.capabilities.steer {
             "runtime_no_steer"
         } else if has_non_steerable_attachment {
@@ -688,8 +724,9 @@ pub fn SessionEngine.note_transport_ack(mut eng: SessionEngine, seq: i64) {
     }
 }
 
-/// Ingests one sequenced normalized event through `conn_gen` fencing, `PromptFilter`,
-/// `NativeChildren`, `SessionContext`, `Fold`, and approval tracking.
+/// Ingests one sequenced normalized event through `conn_gen` fencing, `NativeChildren`,
+/// `PromptFilter`, `skip_before_seq` & monotonic `seq` gating, derived-child isolation,
+/// `SessionContext`, `Fold`, and approval tracking.
 pub fn SessionEngine.ingest_event(
     mut eng: SessionEngine,
     conn_gen: u64,
@@ -707,7 +744,8 @@ pub fn SessionEngine.ingest_event(
         eng.cursors.produced_seq = .Some(event.seq)
     }
 
-    // Observe native subagent work on full stream (independent of parent turn lifecycle!).
+    // Observe native subagent work on full stream (independent of parent turn lifecycle;
+    // deduplicated per-child by `entry.source_seq` inside `SessionChildren`).
     let _ = eng.children.observe_event(event, eng.identity.native_id)
 
     // Gate Claude background notification chatter via PromptFilter.
@@ -715,8 +753,38 @@ pub fn SessionEngine.ingest_event(
         return .Ok
     }
 
-    // Handle root lifecycle / interactive approval / context events.
-    if filtered.agent_path.is_empty() && filtered.session_id == eng.identity.native_id {
+    // Enforce `skip_before_seq` BEFORE any lifecycle, approval, context, or fold mutation!
+    if eng.skip_before_seq is .Some(skip) && filtered.seq <= skip {
+        return .DuplicateIgnored { key: "skip:${filtered.seq}" }
+    }
+
+    // Derived child session events (`filtered.session_id != eng.identity.native_id`):
+    // NEVER pollute root parent transcript or root `last_root_seq` (`live.ts:1696-1721`).
+    // Only route Codex-style derived child `ModelChanged` and `Usage` into `Fold.see_derived_child`.
+    if filtered.session_id != eng.identity.native_id {
+        if filtered.kind is .ModelChanged { .. } || filtered.kind is .Usage { .. } {
+            let cur_fold = std.mem.take(mut eng.fold)
+            if cur_fold is .Some(f) {
+                f.see_derived_child(filtered, eng.identity.native_id)
+                eng.fold = .Some(move f)
+            }
+        }
+        return .Ok
+    }
+
+    // Enforce strict monotonic `seq` on root session stream BEFORE lifecycle/approval/context handling!
+    if eng.last_root_seq is .Some(prev) {
+        if filtered.seq == prev {
+            return .DuplicateIgnored { key: "seq:${filtered.seq}" }
+        }
+        if filtered.seq < prev {
+            return .DuplicateIgnored { key: "out_of_order:${filtered.seq}" }
+        }
+    }
+    eng.last_root_seq = .Some(filtered.seq)
+
+    // Handle root lifecycle / interactive approval / context events (only after monotonic seq check).
+    if filtered.agent_path.is_empty() {
         match filtered.kind {
             .AppRequest { request_id, kind, summary } => {
                 let _ = eng.register_approval(request_id, kind, summary, filtered.received_at_ms)
@@ -739,6 +807,14 @@ pub fn SessionEngine.ingest_event(
                 let _ = eng.context.compacted(filtered.received_at_ms, completed)
             },
             .Exited { code, reason } => {
+                let cur_fold = std.mem.take(mut eng.fold)
+                if cur_fold is .Some(f) {
+                    let prev_s = f.last_seen_seq ?? -1
+                    if filtered.seq > prev_s {
+                        f.last_seen_seq = .Some(filtered.seq)
+                    }
+                    eng.fold = .Some(move f)
+                }
                 let err_msg = match reason {
                     .Some(r) => "runtime exited: $r",
                     .None => match code {
@@ -767,13 +843,17 @@ pub fn SessionEngine.ingest_event(
         }
     }
 
-    // Fold into active turn if present (note: child events after parent turn ends do NOT pollute parent transcript!).
+    // Fold root session event (including subagent `agent_path` tool steps inside root tool calls).
+    let ev_seq = filtered.seq
     let cur_fold = std.mem.take(mut eng.fold)
     if cur_fold is .Some(f) {
         let res = f.see(filtered)
         eng.fold = .Some(move f)
         if res == .IgnoredDuplicate {
-            return .DuplicateIgnored { key: "seq:${eng.cursors.produced_seq ?? -1}" }
+            return .DuplicateIgnored { key: "seq:$ev_seq" }
+        }
+        if res == .IgnoredOutOfOrder {
+            return .DuplicateIgnored { key: "out_of_order:$ev_seq" }
         }
     }
     .Ok
@@ -854,14 +934,25 @@ pub fn SessionEngine.apply_commit_ack(mut eng: SessionEngine, ack: SessionCommit
         eng.identity.session_id,
         eng.identity.native_id,
     )
-    if outcome is .Accepted { committed_remote_seq, .. } {
-        if committed_remote_seq is .Some(cs) {
-            eng.cursors.committed_seq = .Some(cs)
-        }
-        if f.confirmed_baseline() is .Some(cb) {
-            eng.charged_baseline = .Some(cb)
-            eng.charged_unknown = false
-        }
+    match outcome {
+        .Accepted { committed_remote_seq, .. } => {
+            if !eng.cursor_permanently_frozen {
+                if committed_remote_seq is .Some(cs) {
+                    eng.cursors.committed_seq = .Some(cs)
+                }
+                if f.confirmed_baseline() is .Some(cb) {
+                    eng.charged_baseline = .Some(cb)
+                    eng.charged_unknown = false
+                }
+                if !f.uncommitted_turn {
+                    eng.uncommitted_turn = false
+                }
+            }
+        },
+        .RejectedRollback { .. } => {
+            eng.uncommitted_turn = true
+        },
+        _ => {},
     }
     eng.fold = .Some(move f)
     outcome
@@ -873,6 +964,9 @@ pub fn SessionEngine.on_host_disconnect(mut eng: SessionEngine) {
     let cur_fold = std.mem.take(mut eng.fold)
     if cur_fold is .Some(f) {
         f.on_disconnect_unacked()
+        if f.uncommitted_turn {
+            eng.uncommitted_turn = true
+        }
         eng.fold = .Some(move f)
     }
 }
@@ -1130,12 +1224,14 @@ pub fn session_sqlite_apply_batch(
                 .None => db_remote_seq,
             }
 
+            let has_root_baseline = false
             let ch_in: i64 = 0
             let ch_out: i64 = 0
             let ch_read: i64 = 0
             let ch_write: i64 = 0
             if batch.charged_baseline is .Some(cb) {
                 if cb.root is .Some(rt) {
+                    has_root_baseline = true
                     ch_in = rt.input
                     ch_out = rt.output
                     ch_read = rt.cache_read ?? 0
@@ -1144,7 +1240,7 @@ pub fn session_sqlite_apply_batch(
             }
 
             let upd = db.prepare(
-                "UPDATE session SET remote_seq = ?1, last_seq = ?2, usage_seq = ?3, charged_input = ?4, charged_output = ?5, charged_cache_read = ?6, charged_cache_write = ?7 WHERE id = ?8;",
+                "UPDATE session SET remote_seq = ?1, last_seq = ?2, usage_seq = ?3, charged_input = COALESCE(?4, charged_input), charged_output = COALESCE(?5, charged_output), charged_cache_read = COALESCE(?6, charged_cache_read), charged_cache_write = COALESCE(?7, charged_cache_write) WHERE id = ?8;",
             )?
             let upd_err: Option<ServerError> = try {
                 match next_remote_seq {
@@ -1156,10 +1252,17 @@ pub fn session_sqlite_apply_batch(
                     .Some(us) => upd.bind_i64(3, us)?,
                     .None => upd.bind_null(3)?,
                 }
-                upd.bind_i64(4, ch_in)?
-                upd.bind_i64(5, ch_out)?
-                upd.bind_i64(6, ch_read)?
-                upd.bind_i64(7, ch_write)?
+                if has_root_baseline {
+                    upd.bind_i64(4, ch_in)?
+                    upd.bind_i64(5, ch_out)?
+                    upd.bind_i64(6, ch_read)?
+                    upd.bind_i64(7, ch_write)?
+                } else {
+                    upd.bind_null(4)?
+                    upd.bind_null(5)?
+                    upd.bind_null(6)?
+                    upd.bind_null(7)?
+                }
                 upd.bind_text(8, batch.session_id)?
                 let _ = upd.step()?
                 .None
@@ -1639,8 +1742,9 @@ pub fn run_session_probe(work_dir: str) -> SessionProbeReport needs { SqliteFfi 
         }
         let s1_rb_cursor = db.query_i64("SELECT remote_seq FROM session WHERE id = 's1';")?
         let s1_rb_usage = db.query_i64("SELECT COUNT(*) FROM session_usage_delta WHERE session_id = 's1';")?
-        if s1_rb_cursor != 10 || s1_rb_usage != 0 {
-            fail ServerError.Assertion { detail: "S1: rollback leaked cursor=$s1_rb_cursor usage=$s1_rb_usage" }
+        let s1_rb_entries = db.query_i64("SELECT COUNT(*) FROM session_entry WHERE session_id = 's1';")?
+        if s1_rb_cursor != 10 || s1_rb_usage != 0 || s1_rb_entries != 2 {
+            fail ServerError.Assertion { detail: "S1: rollback leaked cursor=$s1_rb_cursor usage=$s1_rb_usage entries=$s1_rb_entries" }
         }
 
         // DB recovers -> drop trigger -> turn ends at 15 -> pending 11-14 + 15 commit atomically!
@@ -1666,8 +1770,9 @@ pub fn run_session_probe(work_dir: str) -> SessionProbeReport needs { SqliteFfi 
         let s1_rec_cursor = db.query_i64("SELECT remote_seq FROM session WHERE id = 's1';")?
         let s1_rec_usage_rows = db.query_i64("SELECT COUNT(*) FROM session_usage_delta WHERE session_id = 's1';")?
         let s1_rec_tokens = db.query_i64("SELECT COALESCE(SUM(total_tokens), 0) FROM session_usage_delta WHERE session_id = 's1';")?
-        if s1_rec_cursor != 15 || s1_rec_usage_rows != 1 || s1_rec_tokens != 600 {
-            fail ServerError.Assertion { detail: "S1 recovery mismatch: cursor=$s1_rec_cursor usage=$s1_rec_usage_rows tokens=$s1_rec_tokens" }
+        let s1_rec_entries = db.query_i64("SELECT COUNT(*) FROM session_entry WHERE session_id = 's1';")?
+        if s1_rec_cursor != 15 || s1_rec_usage_rows != 1 || s1_rec_tokens != 600 || s1_rec_entries != 4 {
+            fail ServerError.Assertion { detail: "S1 recovery mismatch: cursor=$s1_rec_cursor usage=$s1_rec_usage_rows tokens=$s1_rec_tokens entries=$s1_rec_entries" }
         }
 
         // =========================================================================
@@ -1953,6 +2058,14 @@ pub fn run_session_probe(work_dir: str) -> SessionProbeReport needs { SqliteFfi 
         let valid_t2_ok = valid_t2_verdict is .Accepted { .. }
 
         let _ = eng6.ingest_event(1, "nat-s6", session_probe_event("child-s6-1", 6, 6012, .TextDelta { text: "Post-parent finding", message_id: .None }))
+        // Verify derived child text NEVER polluted active parent turn-6-2's streaming assistant message or root seq!
+        let parent_polluted = match eng6.fold {
+            .Some(f6) => f6.streaming() is .Some(_) || f6.last_seen_seq == .Some(6),
+            .None => false,
+        }
+        if parent_polluted {
+            fail ServerError.Assertion { detail: "S6: derived child text polluted parent turn-6-2 transcript" }
+        }
         let _ = eng6.ingest_event(1, "nat-s6", session_probe_event("nat-s6", 7, 6013, .TaskEnded {
             task_id: "bg-normal",
             status: "completed",

@@ -355,6 +355,7 @@ pub fn SessionPromptFilter.filter(mut pf: SessionPromptFilter, event: SessionEve
 }
 
 priv struct FoldOpenMessage {
+    open_id: u64
     message: SessionMessage
     native_id: Option<str>
 }
@@ -428,6 +429,7 @@ pub struct Fold {
     pub before_open_seq: Option<i64>
     pub committed_seq: Option<i64>
     pub uncommitted_turn: bool
+    pub cursor_permanently_frozen: bool
     pub unknown_before: bool
     pub next_batch_seq: u64
     pub committed_rows: Vec<SessionMessage>
@@ -438,6 +440,7 @@ pub struct Fold {
     priv billed_since_total: FoldBilledAcc
     priv had_usage_in_turn: bool
     priv open: Option<FoldOpenMessage>
+    priv next_open_id: u64
     priv pending_calls: Map<str, FoldPendingCall>
     priv pending_rows: Vec<SessionMessage>
     priv pending_deltas: Vec<SessionUsageDelta>
@@ -491,6 +494,7 @@ pub fn Fold.new(
         before_open_seq: skip_before_seq,
         committed_seq: skip_before_seq,
         uncommitted_turn: false,
+        cursor_permanently_frozen: false,
         unknown_before,
         next_batch_seq: 1,
         committed_rows: [],
@@ -501,6 +505,7 @@ pub fn Fold.new(
         billed_since_total: billed,
         had_usage_in_turn: false,
         open: .None,
+        next_open_id: 1,
         pending_calls: Map.new(),
         pending_rows: [],
         pending_deltas: [],
@@ -561,9 +566,9 @@ pub fn Fold.pending_delta_count(f: Fold) -> u64 {
     f.pending_deltas.len()
 }
 
-/// True iff pre-prompt cursor flushing is permitted (Postmortem 130 R2: blocked when uncommitted_turn).
+/// True iff pre-prompt cursor flushing is permitted (Postmortem 130 R2: blocked when uncommitted_turn or frozen).
 pub fn Fold.can_flush_pre_prompt_cursor(f: Fold) -> bool {
-    if f.uncommitted_turn {
+    if f.uncommitted_turn || f.cursor_permanently_frozen {
         return false
     }
     match (f.last_seen_seq, f.committed_seq) {
@@ -647,6 +652,7 @@ priv fn Fold.ensure_open(mut f: Fold, native_id: Option<str>, at_ms: i64) {
             let cur = std.mem.take(mut f.open)
             if cur is .Some(om) {
                 f.open = .Some(FoldOpenMessage {
+                    open_id: om.open_id,
                     message: om.message,
                     native_id: .Some(owned_nid),
                 })
@@ -655,6 +661,8 @@ priv fn Fold.ensure_open(mut f: Fold, native_id: Option<str>, at_ms: i64) {
         return
     }
     let ts = f.stamp(at_ms)
+    let oid = f.next_open_id
+    f.next_open_id += 1
     let msg = SessionMessage {
         role: .Assistant,
         content: [],
@@ -674,7 +682,7 @@ priv fn Fold.ensure_open(mut f: Fold, native_id: Option<str>, at_ms: i64) {
         cache_write_1h: .None,
         timestamp_ms: ts,
     }
-    f.open = .Some(FoldOpenMessage { message: move msg, native_id: native_id.clone() })
+    f.open = .Some(FoldOpenMessage { open_id: oid, message: move msg, native_id: native_id.clone() })
 }
 
 /// Inserts a user/steer message, cutting any open streaming assistant message first (`fold.ts` `user`).
@@ -873,7 +881,7 @@ priv fn Fold.append_text(mut f: Fold, text: str, message_id: Option<str>, at_ms:
     if !merged {
         msg.content.push(.Text { text: text.clone() })
     }
-    f.open = .Some(FoldOpenMessage { message: move msg, native_id: om.native_id })
+    f.open = .Some(FoldOpenMessage { open_id: om.open_id, message: move msg, native_id: om.native_id })
 }
 
 priv fn Fold.append_thinking(mut f: Fold, text: str, redacted: bool, message_id: Option<str>, at_ms: i64) {
@@ -894,7 +902,7 @@ priv fn Fold.append_thinking(mut f: Fold, text: str, redacted: bool, message_id:
     if !merged {
         msg.content.push(.Thinking { thinking: text.clone(), redacted })
     }
-    f.open = .Some(FoldOpenMessage { message: move msg, native_id: om.native_id })
+    f.open = .Some(FoldOpenMessage { open_id: om.open_id, message: move msg, native_id: om.native_id })
 }
 
 priv fn Fold.call_started(mut f: Fold, call_id: str, tool: str, input: Option<str>, at_ms: i64) {
@@ -909,7 +917,7 @@ priv fn Fold.call_started(mut f: Fold, call_id: str, tool: str, input: Option<st
         name: norm_name.clone(),
         arguments_json: norm_args,
     })
-    f.open = .Some(FoldOpenMessage { message: move msg, native_id: om.native_id })
+    f.open = .Some(FoldOpenMessage { open_id: om.open_id, message: move msg, native_id: om.native_id })
     f.pending_calls.insert(call_id.clone(), FoldPendingCall {
         raw_name: tool.clone(),
         name: norm_name,
@@ -944,7 +952,7 @@ priv fn Fold.call_input(mut f: Fold, call_id: str, input: str) {
             break
         }
     }
-    f.open = .Some(FoldOpenMessage { message: move msg, native_id: om.native_id })
+    f.open = .Some(FoldOpenMessage { open_id: om.open_id, message: move msg, native_id: om.native_id })
 }
 
 priv fn Fold.open_has_call(f: Fold, call_id: str) -> bool {
@@ -1124,7 +1132,10 @@ pub fn Fold.see(mut f: Fold, event: SessionEvent) -> FoldSeeResult {
     }
     let before = f.last_seen_seq
     f.last_seen_seq = .Some(event.seq)
-    let was_open = f.open is .Some(_)
+    let open_id_before: Option<u64> = match f.open {
+        .Some(o) => .Some(o.open_id),
+        .None => .None,
+    }
 
     if !event.agent_path.is_empty() {
         match event.kind {
@@ -1199,7 +1210,11 @@ pub fn Fold.see(mut f: Fold, event: SessionEvent) -> FoldSeeResult {
         _ => {},
     }
 
-    if !was_open && f.open is .Some(_) {
+    let open_id_after: Option<u64> = match f.open {
+        .Some(o) => .Some(o.open_id),
+        .None => .None,
+    }
+    if open_id_after is .Some(_) && open_id_after != open_id_before {
         f.before_open_seq = before
     }
     .Applied
@@ -1290,7 +1305,7 @@ pub fn Fold.peek_commit_batch(
     native_id: str,
     opts: SessionCommitBatchOptions,
 ) -> Option<SessionCommitBatch> {
-    let cursor_seq: Option<i64> = if f.uncommitted_turn {
+    let cursor_seq: Option<i64> = if f.uncommitted_turn || f.cursor_permanently_frozen {
         .None
     } else if f.open is .Some(_) {
         f.before_open_seq
@@ -1365,6 +1380,10 @@ pub fn Fold.peek_recovery_batch(
     is_final: bool,
     end: Option<SessionRunEnd>,
 ) -> Option<SessionCommitBatch> {
+    if f.cursor_permanently_frozen {
+        let opts = SessionCommitBatchOptions { flush_cursor: false, is_final, end: end.clone() }
+        return f.peek_commit_batch(conn_gen, session_id, native_id, opts)
+    }
     let was_uncommitted = f.uncommitted_turn
     f.uncommitted_turn = false
     let opts = SessionCommitBatchOptions { flush_cursor: true, is_final, end: end.clone() }
@@ -1458,19 +1477,23 @@ pub fn Fold.apply_commit_ack(
     drop_prefix_deltas(mut f.pending_deltas, inflight.delta_count)
     drop_prefix_extra(mut f.pending_extra_usage, inflight.extra_count)
 
-    let new_cursor: Option<i64> = match ack.committed_remote_seq {
-        .Some(s) => .Some(s),
-        .None => inflight.commit_cursor_seq,
-    }
-    if new_cursor is .Some(s) {
-        f.committed_seq = .Some(s)
-    }
-    if inflight.staged_baseline is .Some(sb) {
-        f.committed_baseline = .Some(sb.clone())
+    if !f.cursor_permanently_frozen {
+        let new_cursor: Option<i64> = match ack.committed_remote_seq {
+            .Some(s) => .Some(s),
+            .None => inflight.commit_cursor_seq,
+        }
+        if new_cursor is .Some(s) {
+            f.committed_seq = .Some(s)
+        }
+        if inflight.staged_baseline is .Some(sb) {
+            f.committed_baseline = .Some(sb.clone())
+        }
     }
     if f.pending_rows.is_empty() && f.pending_deltas.is_empty() && f.pending_extra_usage.is_empty() {
         f.first_pending_seq = .None
-        f.uncommitted_turn = false
+        if !f.cursor_permanently_frozen {
+            f.uncommitted_turn = false
+        }
     }
 
     .Accepted {
