@@ -1,6 +1,10 @@
+import {
+  filterIgnoredFiles,
+  isRegenerableIgnoredEntry,
+  rankAtRiskPaths,
+} from "@yuki/native";
 import { lstat, opendir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { byName } from "./scan";
 import { type GitRunner } from "./worktree-types";
 
 /** Ignored files that are nowhere else: how many, a few names, and whether that is all of them. */
@@ -31,78 +35,6 @@ const LIST_IGNORED = [
   "--directory",
   "--no-empty-directory",
 ] as const;
-
-/**
- * What a fresh checkout or a build makes again, by the name of a directory anywhere on the path
- * or of the entry itself; and files nobody keeps (orca's lists, less what names a machine of
- * its own). `.env` is not among them: it is the one people lose.
- */
-const REGENERABLE: ReadonlySet<string> = new Set([
-  "node_modules",
-  "bower_components",
-  ".pnpm-store",
-  ".yarn",
-  "dist",
-  "build",
-  "out",
-  ".next",
-  ".nuxt",
-  ".svelte-kit",
-  ".angular",
-  ".expo",
-  ".output",
-  ".vite",
-  ".turbo",
-  ".parcel-cache",
-  ".cache",
-  ".nsh",
-  ".tools",
-  "target",
-  ".gradle",
-  ".dart_tool",
-  "Pods",
-  "vendor",
-  "_build",
-  ".terraform",
-  "DerivedData",
-  ".build",
-  ".venv",
-  "venv",
-  "__pycache__",
-  ".pytest_cache",
-  ".mypy_cache",
-  ".ruff_cache",
-  ".tox",
-  "coverage",
-  ".nyc_output",
-]);
-const DISPOSABLE: ReadonlySet<string> = new Set([
-  ".DS_Store",
-  "Thumbs.db",
-  "desktop.ini",
-  ".eslintcache",
-]);
-const DISPOSABLE_ENDING = [".pyc", ".pyo", ".tsbuildinfo", ".log"];
-
-// Husky generates helpers under .husky/_/; the hooks beside it belong to the user.
-const isRegenerableEntry = (
-  name: string,
-  parent: string | undefined,
-  directory: boolean,
-): boolean =>
-  (directory &&
-    (name === ".umi-production" || (parent === ".husky" && name === "_"))) ||
-  REGENERABLE.has(name) ||
-  DISPOSABLE.has(name) ||
-  DISPOSABLE_ENDING.some((ending) => name.endsWith(ending));
-
-/** A row of the listing (a directory ends in `/`): anything on its path that is made again makes it not at risk. */
-const isRegenerable = (row: string): boolean =>
-  row
-    .split("/")
-    .some((name, index, parts) =>
-      isRegenerableEntry(name, parts[index - 1], index < parts.length - 1),
-    );
 
 /** How many names of ignored files at risk are said. */
 export const AT_RISK_SAMPLE = 3;
@@ -149,11 +81,9 @@ export async function atRiskFiles(
   if (!answer.ok) {
     return { ...none, complete: false };
   }
-  const rows = answer.stdout
-    .split("\0")
-    .filter((row) => row !== "" && !isRegenerable(row));
-  if (rows.length === 0) {
-    return { ...none, complete: true };
+  const filtered = filterIgnoredFiles(answer.stdout, MAX_ROWS);
+  if (filtered.rows.length === 0) {
+    return { ...none, complete: !filtered.truncated };
   }
   // The project's copy is looked for from the root of its work tree, as the rows are of the
   // worktree's: the project may be a folder of the repository.
@@ -176,8 +106,8 @@ export async function atRiskFiles(
     real: await realpath(input.path).catch(() => input.path),
   };
   const atRisk: string[] = [];
-  let complete = rows.length <= MAX_ROWS;
-  for (const row of rows.slice(0, MAX_ROWS)) {
+  let complete = !filtered.truncated;
+  for (const row of filtered.rows) {
     if (Date.now() > budget.until) {
       complete = false;
       break;
@@ -193,17 +123,9 @@ export async function atRiskFiles(
       complete = false;
     }
   }
-  // `.env` first, then what lies shallowest: the names a page shows are the ones a person knows.
-  const env = /(^|\/)\.env[^/]*$/u;
-  atRisk.sort(
-    (left, right) =>
-      Number(!env.test(left)) - Number(!env.test(right)) ||
-      left.split("/").length - right.split("/").length ||
-      byName(left, right),
-  );
   return {
     count: atRisk.length,
-    samplePaths: atRisk.slice(0, AT_RISK_SAMPLE),
+    samplePaths: rankAtRiskPaths(atRisk, AT_RISK_SAMPLE),
     complete,
   };
 }
@@ -250,7 +172,7 @@ async function directoryVerdict(
       // A directory made again is passed over whole, wherever it lies.
       if (
         child.isDirectory() &&
-        isRegenerableEntry(child.name, basename(entry), true)
+        isRegenerableIgnoredEntry(child.name, basename(entry), true)
       ) {
         continue;
       }

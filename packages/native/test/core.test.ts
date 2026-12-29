@@ -6,12 +6,18 @@ import { expect, it } from "vitest";
 import {
   artifactLayout,
   artifactPartPath,
+  classifyComparisonDecision,
+  classifyLocalBranchAncestry,
   eventPayloads,
   cell,
+  filterIgnoredFiles,
+  gitCleanupCounts,
+  isValidBranchRef,
   parseRemoteRefs,
   pathOrder,
   ptyStep,
   gitStatus,
+  rankAtRiskPaths,
   resolveDefaultRemoteCandidate,
   searchLines,
   selectAutomaticComparisonTarget,
@@ -42,6 +48,13 @@ declare const WebAssembly: {
     readonly exports: {
       readonly yuki_task_away?: (...args: number[]) => number;
       readonly yuki_workspace_verdict?: (...args: number[]) => number;
+      readonly yuki_compare_state?: (...args: number[]) => number;
+      readonly yuki_compare_range?: (...args: number[]) => number;
+      readonly yuki_worktree_rule?: (...args: number[]) => number;
+      readonly yuki_local_branch_ancestry?: (...args: number[]) => number;
+      readonly yuki_ignored_filter?: (...args: number[]) => number;
+      readonly yuki_rank_at_risk?: (...args: number[]) => number;
+      readonly yuki_cleanup_counts?: (...args: number[]) => number;
     };
   };
 };
@@ -713,5 +726,71 @@ it("evaluates Blood task lifecycle & workspace cleanup verdicts and fails closed
         10,
       ),
     ).toBe(6);
+  }
+
+  // P4 workspace Blood exports fail closed on invalid enum/mode/OOB inputs and handle large batches cleanly.
+  expect(() => {
+    Reflect.apply(classifyComparisonDecision, undefined, [
+      {
+        freshness: "bogus",
+        branch: "topic",
+        target: "origin/main",
+        base: "111",
+        head: "222",
+        oid: "333",
+      },
+    ]);
+  }).toThrow(RangeError);
+  expect(() => filterIgnoredFiles(".env\0", -1)).toThrow(RangeError);
+  expect(() => rankAtRiskPaths([".env"], -1)).toThrow(RangeError);
+  expect(rankAtRiskPaths(["b", "a"], 2 ** 32)).toEqual(["a", "b"]);
+  expect(rankAtRiskPaths(["b", ".env"], Number.MAX_SAFE_INTEGER)).toEqual([
+    ".env",
+    "b",
+  ]);
+  expect(isValidBranchRef("feature/中文-🌳")).toBe(true);
+  expect(isValidBranchRef("bad:refspec")).toBe(false);
+  expect(
+    classifyLocalBranchAncestry({
+      localOid: "aaa",
+      remoteOid: "bbb",
+      localIsAncestorOfRemote: true,
+      remoteIsAncestorOfLocal: false,
+    }),
+  ).toBe("fast_forwarded");
+  expect(gitCleanupCounts("?? a\nMM b\n!! c\n")).toEqual({
+    staged: 1,
+    unstaged: 1,
+    untracked: 1,
+  });
+
+  if (typeof rawExports.yuki_compare_state === "function") {
+    expect(rawExports.yuki_compare_state(16, 0, 16, 0, 3)).toBe(-1);
+  }
+  if (typeof rawExports.yuki_compare_range === "function") {
+    expect(rawExports.yuki_compare_range(16, 0, 16, 0, 9, 0, 16, 4)).toBe(-1);
+    expect(rawExports.yuki_compare_range(16, 0, 16, 0, 0, 0, 16, 2)).toBe(-1);
+  }
+  if (typeof rawExports.yuki_worktree_rule === "function") {
+    expect(rawExports.yuki_worktree_rule(16, 0, 16, 0, 5, 0, 16, 0)).toBe(-1);
+    expect(rawExports.yuki_worktree_rule(16, 0, 16, 0, 9, 0, 16, 0)).toBe(-1);
+  }
+  if (typeof rawExports.yuki_local_branch_ancestry === "function") {
+    expect(rawExports.yuki_local_branch_ancestry(2, 0, 0)).toBe(-1);
+    expect(rawExports.yuki_local_branch_ancestry(0, 9, 0)).toBe(-1);
+  }
+  if (typeof rawExports.yuki_ignored_filter === "function") {
+    expect(
+      rawExports.yuki_ignored_filter(16, 0, 16, 0, 9, 0, 16, 2, 32, 0),
+    ).toBe(-1);
+    expect(
+      rawExports.yuki_ignored_filter(16, 0, 16, 0, 0, 4, 16, 1, 32, 8),
+    ).toBe(-1);
+  }
+  if (typeof rawExports.yuki_rank_at_risk === "function") {
+    expect(rawExports.yuki_rank_at_risk(16, 0, 16, 0, 2, 2, 32, 1)).toBe(-1);
+  }
+  if (typeof rawExports.yuki_cleanup_counts === "function") {
+    expect(rawExports.yuki_cleanup_counts(16, 0, 16, 2)).toBe(-1);
   }
 });

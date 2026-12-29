@@ -117,7 +117,6 @@ export {
   workspaceFilesFs,
 } from "./project-files";
 export {
-  automaticTarget,
   CHANGES_MAX,
   COUNT_LINES_MAX,
   countFileLinesLocal,

@@ -1,5 +1,6 @@
 import type { WorkspaceComparison } from "@yuki/client-contracts";
 import type { NativeRemoteCandidate } from "@yuki/native";
+import type { AtRiskFiles } from "../../src/ignored-files";
 import type { ComparisonOptions } from "../../src/workspace-types";
 
 export interface ParseRemoteRefsCase {
@@ -510,3 +511,141 @@ export const WORKTREE_DEFAULT_REMOTE_GOLDEN: readonly WorktreeDefaultRemoteCase[
       expected: undefined,
     },
   ];
+
+export interface IgnoredFilterCase {
+  readonly name: string;
+  readonly stdout: string;
+  readonly maxRows: number;
+  readonly expectedRows: readonly string[];
+  readonly expectedTruncated: boolean;
+}
+
+/** Shared golden vectors for batch ignored-file filtering (`filterIgnoredFiles`). */
+export const IGNORED_FILTER_GOLDEN: readonly IgnoredFilterCase[] = [
+  {
+    name: "drops regenerable dirs and disposable files while keeping .env, custom hooks, and file lookalikes",
+    stdout: [
+      "node_modules/",
+      "packages/web/dist/",
+      ".husky/_/",
+      ".husky/pre-commit",
+      "app/front/.umi-production/",
+      ".umi-production",
+      "_/.env",
+      ".env",
+      ".DS_Store",
+      "npm-debug.log",
+      "tsconfig.tsbuildinfo",
+      "apps/web/.env.local",
+      "目录/私有配置.json",
+      "",
+    ].join("\0"),
+    maxRows: 500,
+    expectedRows: [
+      ".husky/pre-commit",
+      ".umi-production",
+      "_/.env",
+      ".env",
+      "apps/web/.env.local",
+      "目录/私有配置.json",
+    ],
+    expectedTruncated: false,
+  },
+  {
+    name: "caps kept rows at maxRows and reports truncated=true when non-regenerable rows remain",
+    stdout: [
+      "node_modules/",
+      ".env",
+      ".env.local",
+      "secret.key",
+      "dist/",
+      "",
+    ].join("\0"),
+    maxRows: 2,
+    expectedRows: [".env", ".env.local"],
+    expectedTruncated: true,
+  },
+  {
+    name: "does not mark truncated when trailing rows past cap are all regenerable",
+    stdout: [".env", ".env.local", "node_modules/", "build.log", ""].join("\0"),
+    maxRows: 2,
+    expectedRows: [".env", ".env.local"],
+    expectedTruncated: false,
+  },
+];
+
+export interface AtRiskRankCase {
+  readonly name: string;
+  readonly paths: readonly string[];
+  readonly sampleLimit: number;
+  readonly expected: readonly string[];
+}
+
+/** Shared golden vectors for at-risk sample priority ranking (`rankAtRiskPaths`). */
+export const AT_RISK_RANK_GOLDEN: readonly AtRiskRankCase[] = [
+  {
+    name: "prioritizes .env basenames, then shallowest path, then case-insensitive byName with raw tie-break",
+    paths: [
+      "a/b/c/secret.txt",
+      "z-file",
+      "A-file",
+      "a-file",
+      "apps/web/.env.local",
+      ".env.production",
+      ".env",
+      ".env/",
+    ],
+    sampleLimit: 5,
+    expected: [
+      ".env",
+      ".env.production",
+      "apps/web/.env.local",
+      "A-file",
+      "a-file",
+    ],
+  },
+  {
+    name: "respects sampleLimit=3 and handles Unicode names deterministically",
+    paths: [
+      "深/层/配置.json",
+      "目录/b.key",
+      "目录/A.key",
+      "sub/.env.staging",
+      "local.secret",
+    ],
+    sampleLimit: 3,
+    expected: ["sub/.env.staging", "local.secret", "目录/A.key"],
+  },
+  {
+    name: "handles sampleLimit >= 2^32 without u32 truncation",
+    paths: ["b", "a"],
+    sampleLimit: 2 ** 32,
+    expected: ["a", "b"],
+  },
+];
+
+export interface IgnoredRetentionCase {
+  readonly name: string;
+  readonly input: AtRiskFiles | null;
+  readonly expected: boolean;
+}
+
+/** Shared golden vectors for ignored-file retention decisions. */
+export const IGNORED_RETENTION_GOLDEN: readonly IgnoredRetentionCase[] = [
+  { name: "null atRisk does not keep", input: null, expected: false },
+  {
+    name: "zero count and complete does not keep",
+    input: { count: 0, samplePaths: [], complete: true },
+    expected: false,
+  },
+  {
+    name: "zero count but incomplete keeps conservatively",
+    input: { count: 0, samplePaths: [], complete: false },
+    expected: true,
+  },
+  {
+    name: "positive count keeps",
+    input: { count: 1, samplePaths: [".env"], complete: true },
+    expected: true,
+  },
+];

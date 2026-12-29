@@ -592,3 +592,576 @@ test "worktree_base resolves longest-match remotes, prefixed defaults, and fallb
     assert worktree_base(t2.slice(0, t2.len()), o2.slice(0, o2.len()), 1, 2, 0, 1, mut out.slice_mut(0, 3)) == 1
     assert span_ascii_eq(t2.slice(0, t2.len()), out[1].to_u64(), out[2].to_u64(), b"trunk")
 }
+
+// Strict `git check-ref-format` + refspec-injection guard.
+priv fn is_valid_branch_ref(s: [u16], a0: u64, a1: u64) -> bool {
+    if a1 <= a0 { return false }
+    if a1 - a0 == 1 && s[a0] == 64 { return false }
+    if s[a0] == 45 || s[a0] == 47 || s[a1 - 1] == 47 || s[a1 - 1] == 46 { return false }
+    let seg_start = a0
+    for i in a0..a1 {
+        let c = s[i]
+        if c < 32 || c == 127 || c == 32 || c == 126 || c == 94 || c == 58 || c == 63 || c == 42 || c == 91 || c == 92 {
+            return false
+        }
+        if i + 1 < a1 && ((c == 46 && s[i + 1] == 46) || (c == 64 && s[i + 1] == 123)) {
+            return false
+        }
+        if c == 47 {
+            if i == seg_start || s[seg_start] == 46 || span_ascii_ends(s, seg_start, i, b".lock") {
+                return false
+            }
+            seg_start = i + 1
+        }
+    }
+    !(a1 == seg_start || s[seg_start] == 46 || span_ascii_ends(s, seg_start, a1, b".lock"))
+}
+
+priv fn has_ascii_ctrl(s: [u16], a0: u64, a1: u64) -> bool {
+    for i in a0..a1 {
+        let c = s[i]
+        if c < 32 || c == 127 { return true }
+    }
+    false
+}
+
+// Matches JS `/^[\w.][\w.-]*$/u` (ASCII word chars `[A-Za-z0-9_]` + `.`, plus `-` after index 0).
+priv fn is_ascii_word(c: u16) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+priv fn is_fetch_remote_name(s: [u16], a0: u64, a1: u64) -> bool {
+    if a1 <= a0 { return false }
+    let first = s[a0]
+    if !is_ascii_word(first) && first != 46 { return false }
+    for i in (a0 + 1)..a1 {
+        let c = s[i]
+        if !is_ascii_word(c) && c != 46 && c != 45 { return false }
+    }
+    true
+}
+
+// Unified comparison state + tree-probe gate (`needsTreeComparison` & `classifyComparisonState`).
+// Items: `[0=branch, 1=target, 2=base, 3=head, 4=oid]`.
+// Flags: bits 0..1 = freshness (0=cached, 1=fetched, 2=failed), bit 2 = has_branch,
+// bit 3 = has_committed_changes, bit 4 = trees_equal.
+// Returns `(needs_tree << 8) | state_code` (0=error, 1=detached, 2=same, 3=merged, 4=ahead,
+// 5=equivalent, 6=diverged), or -1 on invalid/OOB input.
+@export("yuki_compare_state")
+pub fn compare_state(text: [u16], offsets: [u32], flags: u32) -> i32 {
+    let freshness = flags & 3
+    if freshness > 2 || (flags >> 5) != 0 || !valid_offsets(offsets, 5, text.len()) {
+        return -1
+    }
+    let b0 = item_s(offsets, 0)
+    let b1 = item_e(offsets, 0)
+    let t0 = item_s(offsets, 1)
+    let t1 = item_e(offsets, 1)
+    let base0 = item_s(offsets, 2)
+    let base1 = item_e(offsets, 2)
+    let h0 = item_s(offsets, 3)
+    let h1 = item_e(offsets, 3)
+    let o0 = item_s(offsets, 4)
+    let o1 = item_e(offsets, 4)
+
+    if freshness == 2 { return 0 }
+    if (flags & 4) == 0 || b1 == b0 { return 1 }
+    let sl = until_end(text, t0, t1, 47)
+    let tb0 = if sl < t1 { sl + 1 } else { t0 }
+    if span_eq(text, b0, b1, tb0, t1) { return 2 }
+    if span_eq(text, base0, base1, h0, h1) { return 3 }
+    if span_eq(text, base0, base1, o0, o1) { return 4 }
+    let state: u32 = if (flags & 8) != 0 && (flags & 16) != 0 { 5 } else { 6 }
+    ((1 << 8) | state).to_i32()
+}
+
+// Unified comparison range and fetch-remote pure rules:
+// mode 0 = `classifyComparisonHead` (items: `[stdout, said]`, flags: bit 0 = ok) -> 0=ok (out[0..2]=head), 1=unborn, 3=error.
+// mode 1 = `classifyMergeBase` (items: `[stdout, said]`, flags: bit 0 = ok) -> 0=ok (out[0..2]=base), 1=unrelated, 2=crossed, 3=error.
+// mode 2 = `selectFetchRemote` (items: `[remotesStdout, target, remoteName]`, flags: bit 0 = hasTarget, bit 1 = hasRemoteName)
+//          -> 0=ok with safeBranch (out[0..2]=remote, out[2..4]=safeBranch), 5=ok with safeBranch=null (out[0..2]=remote), 4=none.
+// Returns -1 on invalid mode, flags, offsets, or output capacity.
+@export("yuki_compare_range")
+pub fn compare_range(text: [u16], offsets: [u32], mode: u32, flags: u32, mut out: [u32]) -> i32 {
+    if mode > 2 || out.len() < 4 { return -1 }
+    if mode == 0 {
+        if (flags >> 1) != 0 || !valid_offsets(offsets, 2, text.len()) { return -1 }
+        let s0 = item_s(offsets, 0)
+        let s1 = item_e(offsets, 0)
+        let e0 = item_s(offsets, 1)
+        let e1 = item_e(offsets, 1)
+        if (flags & 1) == 0 {
+            return if span_ascii_eq(text, e0, e1, b"reading HEAD (exit 1)") { 1 } else { 3 }
+        }
+        let t0 = trim_start(text, s0, s1)
+        let t1 = trim_end(text, t0, s1)
+        out[0] = t0.to_u32()
+        out[1] = t1.to_u32()
+        return 0
+    }
+    if mode == 1 {
+        if (flags >> 1) != 0 || !valid_offsets(offsets, 2, text.len()) { return -1 }
+        let s0 = item_s(offsets, 0)
+        let s1 = item_e(offsets, 0)
+        let e0 = item_s(offsets, 1)
+        let e1 = item_e(offsets, 1)
+        if (flags & 1) == 0 {
+            return if span_ascii_eq(text, e0, e1, b"finding common ancestor (exit 1)") { 1 } else { 3 }
+        }
+        if s1 <= s0 { return 3 }
+        let eff_end = if text[s1 - 1] == 10 { s1 - 1 } else { s1 }
+        if eff_end <= s0 { return 3 }
+        let nl = until_end(text, s0, eff_end, 10)
+        if nl < eff_end { return 2 }
+        out[0] = s0.to_u32()
+        out[1] = eff_end.to_u32()
+        return 0
+    }
+    if (flags >> 2) != 0 || !valid_offsets(offsets, 3, text.len()) { return -1 }
+    let r0 = item_s(offsets, 0)
+    let r1 = item_e(offsets, 0)
+    let t0 = item_s(offsets, 1)
+    let t1 = item_e(offsets, 1)
+    let n0 = item_s(offsets, 2)
+    let n1 = item_e(offsets, 2)
+    let has_target = (flags & 1) != 0 && t1 > t0
+    let has_remote = (flags & 2) != 0 && n1 > n0
+
+    let eff_end = if r1 > r0 && text[r1 - 1] == 10 { r1 - 1 } else { r1 }
+    let found = false
+    let sel0: u64 = 0
+    let sel1: u64 = 0
+    let has_origin = false
+    let orig0: u64 = 0
+    let orig1: u64 = 0
+    let pos = r0
+    while r1 > r0 && pos <= eff_end {
+        let nl = until_end(text, pos, eff_end, 10)
+        if is_fetch_remote_name(text, pos, nl) {
+            if has_target {
+                if span_starts_with_slash(text, t0, t1, pos, nl) {
+                    sel0 = pos
+                    sel1 = nl
+                    found = true
+                    break
+                }
+            } else if has_remote {
+                if span_eq(text, pos, nl, n0, n1) {
+                    sel0 = pos
+                    sel1 = nl
+                    found = true
+                    break
+                }
+            } else {
+                if !found {
+                    sel0 = pos
+                    sel1 = nl
+                    found = true
+                }
+                if !has_origin && span_ascii_eq(text, pos, nl, b"origin") {
+                    orig0 = pos
+                    orig1 = nl
+                    has_origin = true
+                }
+            }
+        }
+        if nl >= eff_end { break }
+        pos = nl + 1
+    }
+    if !has_target && !has_remote && has_origin {
+        sel0 = orig0
+        sel1 = orig1
+        found = true
+    }
+    if !found { return 4 }
+    out[0] = sel0.to_u32()
+    out[1] = sel1.to_u32()
+    if has_target {
+        let tb0 = t0 + (sel1 - sel0) + 1
+        if is_valid_branch_ref(text, tb0, t1) {
+            out[2] = tb0.to_u32()
+            out[3] = t1.to_u32()
+            return 0
+        }
+    }
+    out[2] = 0
+    out[3] = 0
+    5
+}
+
+// Unified Git ref & worktree-base string rules sharing `is_valid_branch_ref`, `is_task_branch`,
+// and `is_legacy_task_number` with zero duplication:
+// mode 0 = `isValidBranchRef` ([branch]) -> 1/0
+// mode 1 = `isValidRemoteFetchTarget` ([remote, remoteBranch, trackingRef]) -> 1/0
+// mode 2 = `isTaskBranchName` ([name, prefix]) -> 1/0
+// mode 3 = `classifyBaseSyncKind` ([from], flags: bit 0=hasFrom, bit 1=hasBaseTaskNumber) -> 0..5
+// mode 4 = `parseUpstreamTrackingRef` ([stdout, localBranch], out[0..2]) -> 1 (found) / 0 (default)
+// Returns -1 on invalid mode, flags, offsets, or output capacity.
+@export("yuki_worktree_rule")
+pub fn worktree_rule(text: [u16], offsets: [u32], mode: u32, flags: u32, mut out: [u32]) -> i32 {
+    if mode == 0 {
+        if flags != 0 || !valid_offsets(offsets, 1, text.len()) { return -1 }
+        return if is_valid_branch_ref(text, item_s(offsets, 0), item_e(offsets, 0)) { 1 } else { 0 }
+    }
+    if mode == 1 {
+        if flags != 0 || !valid_offsets(offsets, 3, text.len()) { return -1 }
+        let r0 = item_s(offsets, 0)
+        let r1 = item_e(offsets, 0)
+        let b0 = item_s(offsets, 1)
+        let b1 = item_e(offsets, 1)
+        let t0 = item_s(offsets, 2)
+        let t1 = item_e(offsets, 2)
+        let ok = r1 > r0 &&
+            text[r0] != 45 &&
+            !has_ascii_ctrl(text, r0, r1) &&
+            is_valid_branch_ref(text, b0, b1) &&
+            span_ascii_starts(text, t0, t1, b"refs/remotes/") &&
+            is_valid_branch_ref(text, t0 + 13, t1)
+        return if ok { 1 } else { 0 }
+    }
+    if mode == 2 {
+        if flags != 0 || !valid_offsets(offsets, 2, text.len()) { return -1 }
+        return if is_task_branch(text, item_s(offsets, 0), item_e(offsets, 0), item_s(offsets, 1), item_e(offsets, 1)) { 1 } else { 0 }
+    }
+    if mode == 3 {
+        if (flags >> 2) != 0 || !valid_offsets(offsets, 1, text.len()) { return -1 }
+        let f0 = item_s(offsets, 0)
+        let f1 = item_e(offsets, 0)
+        if (flags & 1) == 0 || f1 == f0 { return 0 }
+        if (flags & 2) != 0 || is_legacy_task_number(text, f0, f1) { return 1 }
+        if span_ascii_starts(text, f0, f1, b"refs/tags/") { return 2 }
+        if span_ascii_starts(text, f0, f1, b"refs/heads/") { return 3 }
+        if span_ascii_starts(text, f0, f1, b"refs/remotes/") { return 4 }
+        return 5
+    }
+    if mode == 4 {
+        if flags != 0 || out.len() < 2 || !valid_offsets(offsets, 2, text.len()) { return -1 }
+        let s0 = item_s(offsets, 0)
+        let s1 = item_e(offsets, 0)
+        let b0 = item_s(offsets, 1)
+        let b1 = item_e(offsets, 1)
+        let blen = b1 - b0
+        let pos = s0
+        while pos < s1 {
+            let nl = until_end(text, pos, s1, 10)
+            let t1 = until_end(text, pos, nl, 9)
+            if t1 < nl && t1 - pos == 11 + blen &&
+                span_ascii_starts(text, pos, t1, b"refs/heads/") &&
+                span_eq(text, pos + 11, t1, b0, b1) {
+                let u0 = t1 + 1
+                let u1 = until_end(text, u0, nl, 9)
+                if u1 > u0 && span_ascii_starts(text, u0, u1, b"refs/remotes/") {
+                    out[0] = u0.to_u32()
+                    out[1] = u1.to_u32()
+                    return 1
+                }
+            }
+            pos = nl + 1
+        }
+        return 0
+    }
+    -1
+}
+
+// Classify local vs remote commit ancestry for `pull --ff-only` worktree start semantics.
+// Flags must be 0 or 1; returns 0=up_to_date, 1=fast_forwarded, 2=local_ahead, 3=diverged, or -1 on invalid input.
+@export("yuki_local_branch_ancestry")
+pub fn local_branch_ancestry(same_oid: u32, local_anc_remote: u32, remote_anc_local: u32) -> i32 {
+    if same_oid > 1 || local_anc_remote > 1 || remote_anc_local > 1 { return -1 }
+    if same_oid == 1 { return 0 }
+    if local_anc_remote == 1 { return 1 }
+    if remote_anc_local == 1 { return 2 }
+    3
+}
+
+// Single source of truth for regenerable/disposable ignored files in worktree cleanup (`ignored-files.ts`).
+// `.env` is intentionally never regenerable.
+priv fn is_regenerable_name(s: [u16], n0: u64, n1: u64) -> bool {
+    let len = n1 - n0
+    if len == 3 { return span_ascii_eq(s, n0, n1, b"out") }
+    if len == 4 {
+        return span_ascii_eq(s, n0, n1, b"dist") || span_ascii_eq(s, n0, n1, b"Pods") ||
+            span_ascii_eq(s, n0, n1, b"venv") || span_ascii_eq(s, n0, n1, b".nsh") ||
+            span_ascii_eq(s, n0, n1, b".tox")
+    }
+    if len == 5 {
+        return span_ascii_eq(s, n0, n1, b"build") || span_ascii_eq(s, n0, n1, b".yarn") ||
+            span_ascii_eq(s, n0, n1, b".next") || span_ascii_eq(s, n0, n1, b".nuxt") ||
+            span_ascii_eq(s, n0, n1, b".expo") || span_ascii_eq(s, n0, n1, b".vite") ||
+            span_ascii_eq(s, n0, n1, b".venv")
+    }
+    if len == 6 {
+        return span_ascii_eq(s, n0, n1, b"target") || span_ascii_eq(s, n0, n1, b"vendor") ||
+            span_ascii_eq(s, n0, n1, b"_build") || span_ascii_eq(s, n0, n1, b".turbo") ||
+            span_ascii_eq(s, n0, n1, b".cache") || span_ascii_eq(s, n0, n1, b".tools") ||
+            span_ascii_eq(s, n0, n1, b".build")
+    }
+    if len == 7 {
+        return span_ascii_eq(s, n0, n1, b".output") || span_ascii_eq(s, n0, n1, b".gradle")
+    }
+    if len == 8 {
+        return span_ascii_eq(s, n0, n1, b".angular") || span_ascii_eq(s, n0, n1, b"coverage")
+    }
+    if len == 9 {
+        return span_ascii_eq(s, n0, n1, b".DS_Store") || span_ascii_eq(s, n0, n1, b"Thumbs.db")
+    }
+    if len == 10 {
+        return span_ascii_eq(s, n0, n1, b".dart_tool") || span_ascii_eq(s, n0, n1, b".terraform")
+    }
+    if len == 11 {
+        return span_ascii_eq(s, n0, n1, b".pnpm-store") || span_ascii_eq(s, n0, n1, b".svelte-kit") ||
+            span_ascii_eq(s, n0, n1, b"DerivedData") || span_ascii_eq(s, n0, n1, b"__pycache__") ||
+            span_ascii_eq(s, n0, n1, b".mypy_cache") || span_ascii_eq(s, n0, n1, b".ruff_cache") ||
+            span_ascii_eq(s, n0, n1, b".nyc_output") || span_ascii_eq(s, n0, n1, b"desktop.ini")
+    }
+    if len == 12 {
+        return span_ascii_eq(s, n0, n1, b"node_modules") || span_ascii_eq(s, n0, n1, b".eslintcache")
+    }
+    if len == 13 {
+        return span_ascii_eq(s, n0, n1, b".parcel-cache") || span_ascii_eq(s, n0, n1, b".pytest_cache")
+    }
+    if len == 16 {
+        return span_ascii_eq(s, n0, n1, b"bower_components")
+    }
+    false
+}
+
+priv fn is_regenerable_entry(s: [u16], n0: u64, n1: u64, p0: u64, p1: u64, has_parent: bool, is_dir: bool) -> bool {
+    if is_dir && (span_ascii_eq(s, n0, n1, b".umi-production") ||
+        (has_parent && span_ascii_eq(s, p0, p1, b".husky") && span_ascii_eq(s, n0, n1, b"_"))) {
+        return true
+    }
+    if is_regenerable_name(s, n0, n1) { return true }
+    span_ascii_ends(s, n0, n1, b".pyc") ||
+        span_ascii_ends(s, n0, n1, b".pyo") ||
+        span_ascii_ends(s, n0, n1, b".tsbuildinfo") ||
+        span_ascii_ends(s, n0, n1, b".log")
+}
+
+priv fn is_regenerable_row(s: [u16], r0: u64, r1: u64) -> bool {
+    let pos = r0
+    let prev0: u64 = 0
+    let prev1: u64 = 0
+    let has_prev = false
+    loop {
+        let sl = until_end(s, pos, r1, 47)
+        let is_dir = sl < r1
+        if is_regenerable_entry(s, pos, sl, prev0, prev1, has_prev, is_dir) {
+            return true
+        }
+        if !is_dir { break }
+        prev0 = pos
+        prev1 = sl
+        has_prev = true
+        pos = sl + 1
+    }
+    false
+}
+
+// Batch-filter NUL-delimited `git ls-files -z --others --ignored` stdout (mode 0) or test one
+// directory entry (mode 1) using the single regenerable/disposable rule table.
+// Mode 0: writes up to `max_rows` `[start, end]` pairs in `out`, `meta[0] = emitted`, `meta[1] = truncated (0|1)`.
+// Mode 1: `offsets` holds `[name, parent]`, `max_rows` holds flags (bit 0 = is_dir, bit 1 = has_parent); returns 1/0.
+@export("yuki_ignored_filter")
+pub fn ignored_filter(text: [u16], offsets: [u32], mode: u32, max_rows: u32, mut meta: [u32], mut out: [u32]) -> i32 {
+    if mode == 0 {
+        let cap = max_rows.to_u64()
+        if meta.len() < 2 || out.len() < cap * 2 { return -1 }
+        let emitted: u64 = 0
+        let truncated: u32 = 0
+        let i: u64 = 0
+        while i < text.len() {
+            let end = until_unit(text, i, 0)
+            if end > i && !is_regenerable_row(text, i, end) {
+                if emitted < cap {
+                    out[emitted * 2] = i.to_u32()
+                    out[emitted * 2 + 1] = end.to_u32()
+                    emitted += 1
+                } else {
+                    truncated = 1
+                    break
+                }
+            }
+            i = end + 1
+        }
+        meta[0] = emitted.to_u32()
+        meta[1] = truncated
+        return 0
+    }
+    if mode == 1 {
+        if max_rows > 3 || !valid_offsets(offsets, 2, text.len()) { return -1 }
+        let is_dir = (max_rows & 1) != 0
+        let has_parent = (max_rows & 2) != 0
+        return if is_regenerable_entry(text, item_s(offsets, 0), item_e(offsets, 0), item_s(offsets, 1), item_e(offsets, 1), has_parent, is_dir) {
+            1
+        } else { 0 }
+    }
+    -1
+}
+
+priv fn is_env_basename(s: [u16], a0: u64, a1: u64) -> bool {
+    let base0 = a0
+    for i in a0..a1 {
+        if s[i] == 47 { base0 = i + 1 }
+    }
+    span_ascii_starts(s, base0, a1, b".env")
+}
+
+priv fn slash_count(s: [u16], a0: u64, a1: u64) -> u64 {
+    let n: u64 = 0
+    for i in a0..a1 {
+        if s[i] == 47 { n += 1 }
+    }
+    n
+}
+
+priv fn cmp_span(s: [u16], a0: u64, a1: u64, b0: u64, b1: u64) -> Ordering {
+    let n = a1 - a0
+    let m = b1 - b0
+    let k: u64 = 0
+    while k < n && k < m {
+        if s[a0 + k] != s[b0 + k] { return s[a0 + k].cmp(s[b0 + k]) }
+        k += 1
+    }
+    n.cmp(m)
+}
+
+// Rank `count` at-risk paths by: (1) `.env*` basename first, (2) shallowest path depth,
+// (3) case-insensitive UTF-16 `byName` (lowered spans `[count..2*count)`, tie-break raw `[0..count)`).
+// Writes top `min(count, sample_limit)` indices into `out` and returns count, or -1 on invalid input.
+@export("yuki_rank_at_risk")
+pub fn rank_at_risk(text: [u16], offsets: [u32], count: u32, sample_limit: u32, mut out: [u32]) -> i32 {
+    let c = count.to_u64()
+    let lim = sample_limit.to_u64()
+    let emit = if lim < c { lim } else { c }
+    if out.len() < emit || !valid_offsets(offsets, c * 2, text.len()) { return -1 }
+    if emit == 0 { return 0 }
+    let sorted: Vec<u32> = []
+    for i in 0..c { sorted.push(i.to_u32()) }
+    sorted.sort_by { a, b =>
+        let ai = a.to_u64()
+        let bi = b.to_u64()
+        let a0 = item_s(offsets, ai)
+        let a1 = item_e(offsets, ai)
+        let b0 = item_s(offsets, bi)
+        let b1 = item_e(offsets, bi)
+        let a_env: u32 = if is_env_basename(text, a0, a1) { 0 } else { 1 }
+        let b_env: u32 = if is_env_basename(text, b0, b1) { 0 } else { 1 }
+        if a_env != b_env {
+            a_env.cmp(b_env)
+        } else {
+            let ad = slash_count(text, a0, a1)
+            let bd = slash_count(text, b0, b1)
+            if ad != bd {
+                ad.cmp(bd)
+            } else {
+                let low = cmp_span(text, item_s(offsets, c + ai), item_e(offsets, c + ai), item_s(offsets, c + bi), item_e(offsets, c + bi))
+                if low == .Equal { cmp_span(text, a0, a1, b0, b1) } else { low }
+            }
+        }
+    }
+    for i in 0..emit { out[i] = sorted[i] }
+    emit.to_i32()
+}
+
+test "compare_state unifies needsTree and state classification and fails closed on invalid inputs" {
+    let text: Vec<u16> = []
+    let offsets: Vec<u32> = []
+    push_item(mut text, mut offsets, b"topic")
+    push_item(mut text, mut offsets, b"origin/main")
+    push_item(mut text, mut offsets, b"111")
+    push_item(mut text, mut offsets, b"222")
+    push_item(mut text, mut offsets, b"333")
+    // diverged with treesEqual + committed -> needsTree=1 (256), state=5 (equivalent)
+    assert compare_state(text.slice(0, text.len()), offsets.slice(0, offsets.len()), 1 | 4 | 8 | 16) == 261
+    // diverged without committed changes -> needsTree=1 (256), state=6 (diverged)
+    assert compare_state(text.slice(0, text.len()), offsets.slice(0, offsets.len()), 0 | 4 | 16) == 262
+    // failed freshness -> needsTree=0, state=0 (error)
+    assert compare_state(text.slice(0, text.len()), offsets.slice(0, offsets.len()), 2 | 4 | 8 | 16) == 0
+    // detached -> needsTree=0, state=1 (detached)
+    assert compare_state(text.slice(0, text.len()), offsets.slice(0, offsets.len()), 0 | 8) == 1
+    // invalid freshness=3 -> -1
+    assert compare_state(text.slice(0, text.len()), offsets.slice(0, offsets.len()), 3 | 4) == -1
+    // invalid extra flag bit -> -1
+    assert compare_state(text.slice(0, text.len()), offsets.slice(0, offsets.len()), 32) == -1
+}
+
+test "compare_range handles head, merge-base, fetch remote selection, and fails closed" {
+    let out: Vec<u32> = [0, 0, 0, 0]
+    let t1: Vec<u16> = []
+    let o1: Vec<u32> = []
+    push_item(mut t1, mut o1, b"")
+    push_item(mut t1, mut o1, b"reading HEAD (exit 1)")
+    assert compare_range(t1.slice(0, t1.len()), o1.slice(0, o1.len()), 0, 0, mut out.slice_mut(0, 4)) == 1
+
+    let t2: Vec<u16> = []
+    let o2: Vec<u32> = []
+    push_item(mut t2, mut o2, b"aaa\nbbb\n")
+    push_item(mut t2, mut o2, b"")
+    assert compare_range(t2.slice(0, t2.len()), o2.slice(0, o2.len()), 1, 1, mut out.slice_mut(0, 4)) == 2
+
+    let t3: Vec<u16> = []
+    let o3: Vec<u32> = []
+    push_item(mut t3, mut o3, b"upstream\norigin\n-bad\nfork\n")
+    push_item(mut t3, mut o3, b"fork/release/v1")
+    push_item(mut t3, mut o3, b"upstream")
+    assert compare_range(t3.slice(0, t3.len()), o3.slice(0, o3.len()), 2, 3, mut out.slice_mut(0, 4)) == 0
+    assert span_ascii_eq(t3.slice(0, t3.len()), out[0].to_u64(), out[1].to_u64(), b"fork")
+    assert span_ascii_eq(t3.slice(0, t3.len()), out[2].to_u64(), out[3].to_u64(), b"release/v1")
+    assert compare_range(t3.slice(0, t3.len()), o3.slice(0, o3.len()), 9, 0, mut out.slice_mut(0, 4)) == -1
+}
+
+test "worktree_rule and local_branch_ancestry enforce fail-closed Git ref and ancestry rules" {
+    let out: Vec<u32> = [0, 0]
+    let t1: Vec<u16> = []
+    let o1: Vec<u32> = []
+    push_item(mut t1, mut o1, b"feature/ok-1.2")
+    assert worktree_rule(t1.slice(0, t1.len()), o1.slice(0, o1.len()), 0, 0, mut out.slice_mut(0, 2)) == 1
+    let t2: Vec<u16> = []
+    let o2: Vec<u32> = []
+    push_item(mut t2, mut o2, b"bad:refspec")
+    assert worktree_rule(t2.slice(0, t2.len()), o2.slice(0, o2.len()), 0, 0, mut out.slice_mut(0, 2)) == 0
+    assert worktree_rule(t2.slice(0, t2.len()), o2.slice(0, o2.len()), 5, 0, mut out.slice_mut(0, 2)) == -1
+
+    assert local_branch_ancestry(1, 0, 0) == 0
+    assert local_branch_ancestry(0, 1, 0) == 1
+    assert local_branch_ancestry(0, 0, 1) == 2
+    assert local_branch_ancestry(0, 0, 0) == 3
+    assert local_branch_ancestry(2, 0, 0) == -1
+}
+
+test "ignored_filter and rank_at_risk filter regenerable entries, protect .env/hooks, and prioritize samples" {
+    let raw: Vec<u16> = []
+    for b in b"node_modules/\x00.env\x00.husky/_/\x00.husky/pre-commit\x00.umi-production\x00app/.umi-production/\x00debug.log\x00a/b/.env.local\x00" {
+        raw.push(b.to_u16())
+    }
+    let empty_off: Vec<u32> = []
+    let meta: Vec<u32> = [0, 0]
+    let spans: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0]
+    assert ignored_filter(raw.slice(0, raw.len()), empty_off.slice(0, 0), 0, 4, mut meta.slice_mut(0, 2), mut spans.slice_mut(0, 8)) == 0
+    assert meta[0] == 4 && meta[1] == 0
+    assert span_ascii_eq(raw.slice(0, raw.len()), spans[0].to_u64(), spans[1].to_u64(), b".env")
+    assert span_ascii_eq(raw.slice(0, raw.len()), spans[2].to_u64(), spans[3].to_u64(), b".husky/pre-commit")
+    assert span_ascii_eq(raw.slice(0, raw.len()), spans[4].to_u64(), spans[5].to_u64(), b".umi-production")
+    assert span_ascii_eq(raw.slice(0, raw.len()), spans[6].to_u64(), spans[7].to_u64(), b"a/b/.env.local")
+
+    // Truncation when cap is hit.
+    let small: Vec<u32> = [0, 0, 0, 0]
+    assert ignored_filter(raw.slice(0, raw.len()), empty_off.slice(0, 0), 0, 2, mut meta.slice_mut(0, 2), mut small.slice_mut(0, 4)) == 0
+    assert meta[0] == 2 && meta[1] == 1
+
+    // Ranking: `.env` before `a/b/.env.local` before `.umi-production` before `.husky/pre-commit`.
+    let rtext: Vec<u16> = []
+    let roff: Vec<u32> = []
+    push_item(mut rtext, mut roff, b".husky/pre-commit")
+    push_item(mut rtext, mut roff, b"a/b/.env.local")
+    push_item(mut rtext, mut roff, b".umi-production")
+    push_item(mut rtext, mut roff, b".env")
+    push_item(mut rtext, mut roff, b".husky/pre-commit")
+    push_item(mut rtext, mut roff, b"a/b/.env.local")
+    push_item(mut rtext, mut roff, b".umi-production")
+    push_item(mut rtext, mut roff, b".env")
+    let ranked: Vec<u32> = [0, 0, 0]
+    assert rank_at_risk(rtext.slice(0, rtext.len()), roff.slice(0, roff.len()), 4, 3, mut ranked.slice_mut(0, 3)) == 3
+    assert ranked[0] == 3 && ranked[1] == 1 && ranked[2] == 2
+}

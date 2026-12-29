@@ -41,6 +41,7 @@
  * repository is gone git cannot speak of at all: it is plain files under Yuki's own root, and
  * goes as those when the user insists (`removeDeadWorktree`), by the name of its directory alone.
  */
+import { gitCleanupCounts } from "@yuki/native";
 import { hasLayer, isBrokenMount, takeLayer } from "./layerfs";
 import { runCommand } from "./commands";
 import process from "node:process";
@@ -63,6 +64,7 @@ export {
   AT_RISK_SAMPLE,
   keptForIgnoredFiles,
 } from "./ignored-files";
+export { gitCleanupCounts as countChanges } from "@yuki/native";
 export type { TakingInput, WorktreeTaking } from "./worktree-types";
 
 /** How long `du` may take on one worktree before the scan continues without its size. */
@@ -184,7 +186,7 @@ export async function inspectWorktree(
     state: "present",
     branch: on === null || on.trim() === "" ? null : on.trim(),
     head: head === null ? null : head.trim(),
-    changed: status === null ? null : countChanges(status),
+    changed: status === null ? null : gitCleanupCounts(status),
     ahead,
     atRisk,
     sizeBytes: await sizing,
@@ -417,40 +419,6 @@ async function branchCheckedOutElsewhere(
   }
   const needle = `branch refs/heads/${branch}`;
   return listed.stdout.split("\n").some((line) => line.trim() === needle);
-}
-
-/**
- * What `git status --porcelain` says, counted: a change staged (its first mark), one not (its
- * second), and a file git does not track (`??`). A path with a newline in it is quoted by git, so
- * a line is still one entry.
- */
-export function countChanges(status: string): {
-  staged: number;
-  unstaged: number;
-  untracked: number;
-} {
-  let staged = 0;
-  let unstaged = 0;
-  let untracked = 0;
-  for (const line of status.split("\n")) {
-    if (line === "") {
-      continue;
-    }
-    const first = line.charAt(0);
-    const second = line.charAt(1);
-    if (first === "?") {
-      untracked += 1;
-    } else {
-      // `!` is a file ignored, when git is asked to list them (it is not here).
-      if (first !== "!" && first !== " ") {
-        staged += 1;
-      }
-      if (first !== "!" && second !== " ") {
-        unstaged += 1;
-      }
-    }
-  }
-  return { staged, unstaged, untracked };
 }
 
 /* ------------------------------------------------------------------ taking away */

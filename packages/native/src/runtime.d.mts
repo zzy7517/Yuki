@@ -306,6 +306,118 @@ export function selectFallbackNonTaskRemote(
   taskBranchPrefix?: string,
 ): NativeRemoteCandidate | undefined;
 
+export type NativeComparisonFreshness = "cached" | "fetched" | "failed";
+export type NativeComparisonState =
+  | "error"
+  | "detached"
+  | "same"
+  | "merged"
+  | "ahead"
+  | "equivalent"
+  | "diverged";
+
+export function classifyComparisonDecision(input: {
+  readonly freshness: NativeComparisonFreshness;
+  readonly branch: string | null;
+  readonly target: string;
+  readonly base: string;
+  readonly head: string;
+  readonly oid: string;
+  readonly hasCommittedChanges?: boolean | undefined;
+  readonly treesEqual?: boolean | undefined;
+}): { readonly state: NativeComparisonState; readonly needsTree: boolean };
+
+export function classifyComparisonHead(reply: {
+  readonly ok: boolean;
+  readonly stdout: string;
+  readonly said: string;
+}):
+  | { readonly ok: true; readonly head: string }
+  | { readonly ok: false; readonly state: "unborn" | "error" };
+
+export function classifyMergeBaseOutput(reply: {
+  readonly ok: boolean;
+  readonly stdout: string;
+  readonly said: string;
+}):
+  | { readonly ok: true; readonly base: string }
+  | {
+      readonly ok: false;
+      readonly state: "unrelated" | "error";
+      readonly cause?: "crossed";
+    };
+
+export function selectFetchRemote(
+  remotesStdout: string,
+  target: string | null,
+  remoteName?: string,
+): { readonly remote: string; readonly safeBranch: string | null } | undefined;
+
+export function isValidBranchRef(branch: string): boolean;
+
+export function isValidRemoteFetchTarget(target: {
+  readonly remote: string;
+  readonly remoteBranch: string;
+  readonly trackingRef: string;
+}): boolean;
+
+export function isTaskBranchName(name: string, prefix?: string): boolean;
+
+export type NativeBaseSyncKind =
+  | "default"
+  | "task_branch"
+  | "tag_ref"
+  | "local_ref"
+  | "remote_ref"
+  | "unqualified";
+
+export function classifyBaseSyncKind(
+  from: string | undefined,
+  baseTaskNumber?: number,
+): NativeBaseSyncKind;
+
+export function parseUpstreamTrackingRef(
+  stdout: string,
+  localBranch: string,
+  remote: string,
+  remoteBranch: string,
+): string;
+
+export type NativeLocalBranchAncestry =
+  | "up_to_date"
+  | "fast_forwarded"
+  | "local_ahead"
+  | "diverged";
+
+export function classifyLocalBranchAncestry(input: {
+  readonly localOid: string;
+  readonly remoteOid: string;
+  readonly localIsAncestorOfRemote: boolean;
+  readonly remoteIsAncestorOfLocal: boolean;
+}): NativeLocalBranchAncestry;
+
+export function filterIgnoredFiles(
+  stdout: string,
+  maxRows: number,
+): { readonly rows: string[]; readonly truncated: boolean };
+
+export function isRegenerableIgnoredEntry(
+  name: string,
+  parent: string | undefined,
+  isDirectory: boolean,
+): boolean;
+
+export function rankAtRiskPaths(
+  paths: readonly string[],
+  sampleLimit: number,
+): string[];
+
+export function gitCleanupCounts(status: string): {
+  staged: number;
+  unstaged: number;
+  untracked: number;
+};
+
 export type ArtifactLayoutError =
   | "too_many_companions"
   | "invalid_part_path"

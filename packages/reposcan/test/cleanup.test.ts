@@ -883,3 +883,71 @@ it("does not replace the dependency with HEAD after a lookup timeout", async () 
     }),
   ).rejects.toThrow();
 });
+
+describe("shallow history, hidden untracked files, and missing-ownership retention (P4)", () => {
+  it("retains a squash-merged branch in a shallow clone where full history is missing", async () => {
+    const dir = scratch();
+    const origin = join(dir, "origin");
+    const shallow = join(dir, "shallow");
+    const work = join(dir, "worktrees", "task-shallow");
+    mkdirSync(origin, { recursive: true });
+    git(origin, "init", "--quiet", "-b", "main");
+    writeFileSync(join(origin, "README.md"), "# v1\n");
+    git(origin, "add", ".");
+    git(origin, "commit", "--quiet", "-m", "c1");
+    writeFileSync(join(origin, "README.md"), "# v2\n");
+    git(origin, "commit", "--quiet", "-am", "c2");
+    git(dir, "clone", "--quiet", "--depth=1", `file://${origin}`, shallow);
+    expect(git(shallow, "rev-parse", "--is-shallow-repository")).toBe("true");
+
+    git(shallow, "worktree", "add", "--quiet", "-b", "yuki/task-99", work);
+    writeFileSync(join(work, "feature.ts"), "export const x = 1;\n");
+    git(work, "add", ".");
+    git(work, "commit", "--quiet", "-m", "shallow work");
+    git(shallow, "merge", "--quiet", "--squash", "yuki/task-99");
+    git(shallow, "commit", "--quiet", "-m", "squash shallow work");
+
+    const runner = runnerOf("host");
+    const facts = await inspectWorktree(runner, {
+      path: work,
+      projectPath: shallow,
+    });
+    expect(facts.ahead).toBe(1);
+    const taken = await takeAwayWorktree(runner, {
+      path: work,
+      projectPath: shallow,
+      branch: "yuki/task-99",
+      deleteBranch: true,
+    });
+    expect(taken).toEqual({ result: "removed", branch: "kept" });
+    expect(branchesOf(shallow)).toEqual(["yuki/task-99"]);
+  });
+
+  it("retains hidden untracked dotfiles under status.showUntrackedFiles=no and preserves worktrees without project ownership", async () => {
+    const { project, work } = projectWithWorktree(scratch());
+    git(project, "config", "status.showUntrackedFiles", "no");
+    const hiddenDraft = join(work, ".hidden-draft");
+    writeFileSync(hiddenDraft, "secret draft\n");
+    writeFileSync(join(work, ".env"), "LOCAL_ONLY=1\n");
+    const runner = runnerOf("remote");
+
+    const factsWithoutOwner = await inspectWorktree(runner, { path: work });
+    expect(factsWithoutOwner.changed).toEqual({
+      staged: 0,
+      unstaged: 0,
+      untracked: 1,
+    });
+    expect(factsWithoutOwner.ahead).toBeNull();
+    expect(factsWithoutOwner.atRisk).toEqual({
+      count: 1,
+      samplePaths: [".env"],
+      complete: true,
+    });
+    expect(keptForIgnoredFiles(factsWithoutOwner.atRisk)).toBe(true);
+    expect(await takeAwayWorktree(runner, { path: work })).toEqual({
+      result: "kept",
+      why: "uncommitted",
+    });
+    expect(readFileSync(hiddenDraft, "utf8")).toBe("secret draft\n");
+  });
+});

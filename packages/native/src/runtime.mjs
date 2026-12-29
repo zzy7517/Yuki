@@ -637,7 +637,21 @@ export const {
   splitRemoteShortName,
   resolveDefaultRemoteCandidate,
   selectFallbackNonTaskRemote,
-} = createWorkspace({ withText });
+  classifyComparisonDecision,
+  classifyComparisonHead,
+  classifyMergeBaseOutput,
+  selectFetchRemote,
+  isValidBranchRef,
+  isValidRemoteFetchTarget,
+  isTaskBranchName,
+  classifyBaseSyncKind,
+  parseUpstreamTrackingRef,
+  classifyLocalBranchAncestry,
+  filterIgnoredFiles,
+  isRegenerableIgnoredEntry,
+  rankAtRiskPaths,
+  gitCleanupCounts,
+} = createWorkspace({ shared, withText });
 
 export const { trimIncompleteUtf8Length, artifactPartPath, artifactLayout } =
   createArtifactLayout({ shared, withBuffer, scratch, liveView });
