@@ -1,5 +1,5 @@
 import type { ContextSaved } from "./context";
-import type { ChargedBaseline } from "./fold";
+import type { ChargedBaseline } from "../usage/counters";
 
 /**
  * A member uses a chat session. Naming is a separate short-lived turn. Only

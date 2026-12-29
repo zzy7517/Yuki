@@ -18,7 +18,7 @@ import type {
 } from "@yuki/client-contracts";
 import type { Row, Store } from "@yuki/host-core/store";
 import { addUsage } from "@yuki/native";
-import { emptyUsage } from "../sessions/fold";
+import { emptyUsage } from "./counters";
 import type { PriceCatalog } from "./pricing";
 
 export const RAW_USAGE_COLUMNS = `

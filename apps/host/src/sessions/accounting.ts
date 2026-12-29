@@ -4,7 +4,8 @@ import type { Live, Turn } from "./live";
 import type { SessionRecord } from "./store";
 import type { RemoteRuntimes } from "../ssh/runtimes";
 import type { AgentMessage } from "@yuki/client-contracts";
-import type { Fold, UsageDelta, RunEnd } from "./fold";
+import type { Fold, RunEnd } from "./fold";
+import type { UsageDelta } from "../usage/counters";
 import type { Session } from "@botiverse/oar";
 import { nativeUsage } from "@yuki/runtimes";
 

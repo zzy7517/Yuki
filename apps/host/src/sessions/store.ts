@@ -9,7 +9,11 @@ import type {
   ViewMessageRow,
 } from "@yuki/client-contracts";
 import { bindParticipantSession } from "../conversations/participant-session";
-import { charge, reconcileRequests } from "../usage/requests";
+import {
+  charge,
+  reconcileRequests,
+  type UsageAttribution,
+} from "../usage/requests";
 import { RETENTION_MS } from "../usage";
 import { modelAskedFor } from "./model-id";
 import {
@@ -23,6 +27,11 @@ import {
   sqlNumber,
 } from "@yuki/host-core/store";
 import { aggregateSessionUsage } from "../usage/aggregate";
+import {
+  chargedBaselineUnreadable,
+  parseChargedBaseline,
+  type UsageDelta,
+} from "../usage/counters";
 import type { PriceCatalog } from "../usage/pricing";
 import {
   parseStoredBreakdown,
@@ -33,13 +42,8 @@ import {
 } from "./context-sources";
 import type { ContextSaved } from "./context";
 import type { SessionPurpose, SessionRecord } from "./record";
-import {
-  type UsageDelta,
-  chargedBaselineUnreadable,
-  type Fold,
-  parseChargedBaseline,
-  type RunEnd,
-} from "./fold";
+import type { Fold, RunEnd } from "./fold";
+import { spokeIn } from "./spoke-in";
 import type { NativeUsage } from "@yuki/runtimes";
 
 export type { SessionPurpose, SessionRecord } from "./record";
@@ -154,6 +158,17 @@ function viewRow(row: Row): ViewMessageRow {
     seq: Number(row.seq),
     at: message.timestamp,
     message: viewOf(message),
+  };
+}
+
+function usageAttributionOf(record: SessionRecord): UsageAttribution {
+  return {
+    sessionId: record.id,
+    agentId: record.agentId,
+    conversationId: spokeIn(record),
+    taskId: record.taskId,
+    provider: record.runtime,
+    nativeRoot: record.nativeId,
   };
 }
 
@@ -482,9 +497,13 @@ export class SessionStore {
     taskRunId: string | null,
   ): void {
     const now = this.#now();
-    const usageWritten = this.#store.transaction(() => {
+    const owner = usageAttributionOf(record);
+    const nextBaseline = fold.chargedBaseline ?? null;
+    const lastRequest = requests.at(-1);
+    const committed = this.#store.transaction(() => {
       let charged = false;
       let seq = record.lastSeq;
+      let model = record.model;
       for (const row of rows) {
         this.#store.run(
           "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -495,27 +514,25 @@ export class SessionStore {
           row.timestamp,
         );
         if (row.role === "assistant") {
-          this.#noteModel(record, row);
+          model = this.#noteModel(record.id, model, row);
         }
       }
       for (const [i, delta] of requests.entries()) {
         charged =
-          charge(this.#store, this.#pricing, record, {
+          charge(this.#store, this.#pricing, owner, {
             ...delta,
             source: delta.aggregate === true ? "delta" : "live",
             key: [fold.id, delta.seq, i].join(":"),
             runId: taskRunId,
           }) > 0 || charged;
       }
-      if (requests.length) {
-        record.usageSeq = requests.at(-1)!.seq;
+      if (lastRequest !== undefined) {
         this.#store.run(
           "UPDATE session SET usage_seq=? WHERE id=?",
-          record.usageSeq,
+          lastRequest.seq,
           record.id,
         );
       }
-      const nextBaseline = fold.chargedBaseline ?? null;
       const serializedBaseline =
         nextBaseline === null ? null : JSON.stringify(nextBaseline);
       // On an SSH machine's session, where its stream stands too: a host taking the session up
@@ -528,17 +545,21 @@ export class SessionStore {
         serializedBaseline,
         record.id,
       );
-      record.lastSeq = seq;
-      record.updatedAt = now;
-      if (remoteSeq !== null) {
-        record.remoteSeq = remoteSeq;
-      }
-      if (nextBaseline !== null) {
-        record.chargedUsage = nextBaseline;
-      }
-      return charged;
+      return { charged, seq, model };
     });
-    if (usageWritten) {
+    record.model = committed.model;
+    if (lastRequest !== undefined) {
+      record.usageSeq = lastRequest.seq;
+    }
+    record.lastSeq = committed.seq;
+    record.updatedAt = now;
+    if (remoteSeq !== null) {
+      record.remoteSeq = remoteSeq;
+    }
+    if (nextBaseline !== null) {
+      record.chargedUsage = nextBaseline;
+    }
+    if (committed.charged) {
       this.#onUsage?.(record);
     }
   }
@@ -665,20 +686,22 @@ export class SessionStore {
   }
 
   #noteModel(
-    record: SessionRecord,
+    sessionId: string,
+    currentModel: string | null,
     message: Extract<AgentMessage, { role: "assistant" }>,
-  ): void {
+  ): string | null {
     const reported = modelAskedFor(message.model);
-    if (reported !== null && record.model !== reported) {
+    if (reported !== null && currentModel !== reported) {
       // An id the CLI named, kept for the next launch. A display name is not:
       // passing "Grok 4.7 256K High" back as `--model` is what Cursor refuses.
-      record.model = reported;
       this.#store.run(
         "UPDATE session SET model = ? WHERE id = ?",
         reported,
-        record.id,
+        sessionId,
       );
+      return reported;
     }
+    return currentModel;
   }
 
   restore(): SessionRecord[] {
@@ -1116,10 +1139,10 @@ export class SessionStore {
       reconcileRequests(
         this.#store,
         this.#pricing,
-        record,
+        { ...usageAttributionOf(record), model: record.model },
         requests.filter((r) => r.at >= cutoff),
         runId,
-      )
+      ) > 0
     ) {
       this.#onUsage?.(record);
       return true;
