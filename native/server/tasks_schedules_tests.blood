@@ -1,0 +1,391 @@
+namespace yuki_server
+
+test "tasks engine: 3000-dep high-fan-in O(1) gate, V-51 OR-merge, cycles, and propagation" {
+    let edges: Vec<u32> = []
+    for k in 0..3000 {
+        edges.push((k % 2000).to_u32())
+        edges.push(TASK_STATUS_IN_REVIEW)
+        edges.push(if k == 2500 { 1 } else { 0 })
+        edges.push(if k >= 2000 { 1 } else { 0 })
+    }
+    let out: Vec<u32> = []
+    for _ in 0..(3000 * 3) { out.push(0) }
+    let meta: Vec<u32> = [0, 0]
+    let uniq = task_graph_gate(edges.slice(0, edges.len()), mut out.slice_mut(0, out.len()), mut meta.slice_mut(0, 2))
+    assert uniq == 2000
+    assert meta[0] == 2000
+    assert meta[1] == TASK_GATE_WAITING
+    assert out[500 * 3] == 500 && out[500 * 3 + 1] == 1 && out[500 * 3 + 2] == TASK_EDGE_WAITING
+    assert out[0] == 0 && out[1] == 0 && out[2] == TASK_EDGE_RESOLVED
+
+    // Cancelled dependency dominates waiting.
+    let broken_in: Vec<u32> = [1, TASK_STATUS_TODO, 0, 0, 2, TASK_STATUS_CANCELLED, 0, 0]
+    let broken_out: Vec<u32> = [0, 0, 0, 0, 0, 0]
+    assert task_graph_gate(broken_in.slice(0, 8), mut broken_out.slice_mut(0, 6), mut meta.slice_mut(0, 2)) == 2
+    assert meta[1] == TASK_GATE_BROKEN
+
+    // Check ancestor/descendant/self edge rejections.
+    let parents: Vec<u32> = [TASK_NO_PARENT, 0, 1]
+    let rwc: Vec<u32> = [0, 0, 0]
+    let empty_e: Vec<u32> = []
+    let cyc: Vec<u32> = [0, 0, 0, 0]
+    let clen: Vec<u32> = [0]
+    assert task_graph_check_edge(parents.slice(0, 3), rwc.slice(0, 3), empty_e.slice(0, 0), 1, 1, mut cyc.slice_mut(0, 4), mut clen.slice_mut(0, 1)) == TASK_MUT_SELF
+    assert task_graph_check_edge(parents.slice(0, 3), rwc.slice(0, 3), empty_e.slice(0, 0), 2, 0, mut cyc.slice_mut(0, 4), mut clen.slice_mut(0, 1)) == TASK_MUT_ANCESTOR
+    assert task_graph_check_edge(parents.slice(0, 3), rwc.slice(0, 3), empty_e.slice(0, 0), 0, 2, mut cyc.slice_mut(0, 4), mut clen.slice_mut(0, 1)) == TASK_MUT_DESCENDANT
+
+    // Bottom-up propagation with all-cancelled plan children -> blocked(reason=1).
+    let ac_parents: Vec<u32> = [TASK_NO_PARENT, 0, 0]
+    let ac_statuses: Vec<u32> = [TASK_STATUS_TODO, TASK_STATUS_CANCELLED, TASK_STATUS_CANCELLED]
+    let ac_moves: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert task_graph_propagate(ac_parents.slice(0, 3), ac_statuses.slice(0, 3), rwc.slice(0, 3), mut ac_moves.slice_mut(0, 9)) == 1
+    assert ac_moves[0] == 0 && ac_moves[1] == TASK_STATUS_BLOCKED && ac_moves[2] == 1
+}
+
+test "tasks engine: pre-launch newly added requireDone dependency defers and preserves inputs" {
+    let snap = TaskRunSnapshot {
+        run_id: "r-42",
+        task_id: "t-7",
+        status: TASK_RUN_STARTING,
+        role: TASK_ROLE_EXECUTOR,
+        is_delivery_run: false,
+        is_interrupted_continuation: false,
+    }
+    let action = task_verify_pre_launch(
+        "r-42",
+        "t-7",
+        .Some(snap),
+        TaskPreLaunchCheck {
+            derives_status: false,
+            waits_for_deps: true,
+            dep_gate: TASK_GATE_WAITING,
+            lane_busy: false,
+            review_guarded: false,
+            cleanup_taking: false,
+            machine_known: true,
+            is_remote: false,
+            standing: TASK_STANDING_ONLINE,
+        },
+    )
+    assert action is .Requeue { reason: TASK_QUEUE_WAIT_DEPS }
+    let deferred = task_apply_defer(action, ["queued msg 1", "queued msg 2"], false)
+    assert deferred.finish_as_interrupted
+    assert deferred.create_queued_replacement
+    assert deferred.queue_reason == TASK_QUEUE_WAIT_DEPS
+    assert deferred.preserved_inputs.len() == 2
+
+    // Stale run identity returns Stale and never requeues.
+    let stale_snap = TaskRunSnapshot {
+        run_id: "r-other",
+        task_id: "t-7",
+        status: TASK_RUN_STARTING,
+        role: TASK_ROLE_EXECUTOR,
+        is_delivery_run: false,
+        is_interrupted_continuation: false,
+    }
+    assert task_verify_pre_launch(
+        "r-42",
+        "t-7",
+        .Some(stale_snap),
+        TaskPreLaunchCheck {
+            derives_status: false,
+            waits_for_deps: true,
+            dep_gate: TASK_GATE_RESOLVED,
+            lane_busy: false,
+            review_guarded: false,
+            cleanup_taking: false,
+            machine_known: true,
+            is_remote: false,
+            standing: TASK_STANDING_ONLINE,
+        },
+    ) is .Stale
+
+    // Settlement: remote opened run interrupted during host closing detaches untouched.
+    assert task_settlement_decision(TaskSettlementInput {
+        remote: true,
+        opened: true,
+        closing: true,
+        stopped: TASK_STOP_NONE,
+        ended_status: TASK_RUN_INTERRUPTED,
+        has_ended_error: false,
+        has_review_verify_error: false,
+        reported: false,
+        asked: false,
+        input_started: true,
+        resumed_gone: false,
+        role: TASK_ROLE_EXECUTOR,
+        is_executor_lane: true,
+        run_status: TASK_RUN_RUNNING,
+    }) is .DetachLeaveRunning
+}
+
+test "postmortem 131: non-reentrant cleanup lock, live LayerFS ghost recheck, and keepIgnoredFiles" {
+    let lock = TaskCleanupLock.new()
+    let t1 = match lock.try_acquire("t-clean") {
+        .Some(t) => t,
+        .None => { assert false; return },
+    }
+    // Second concurrent caller fails synchronously and cannot release first caller's lock.
+    assert lock.try_acquire("t-clean") is .None
+    assert !lock.release("t-clean", t1 + 1)
+    assert lock.is_taking("t-clean")
+    assert task_queued_decision(TaskQueuedInput {
+        is_executor: true,
+        derives_status: false,
+        waits_for_deps: false,
+        dep_gate: TASK_GATE_RESOLVED,
+        lane_busy: false,
+        review_guarded: false,
+        cleanup_taking: true,
+        machine_known: true,
+        is_remote: false,
+        standing: TASK_STANDING_ONLINE,
+    }) == TASK_QUEUE_WAIT_BUSY
+
+    // Ghost slot re-claimed by an active task across an async yield must be skipped as running.
+    let slot = TaskLayerSlot {
+        path: "/layer/ghost-1",
+        claimed_path: .None,
+        directory_id: .Some("d-1"),
+        ghost: true,
+        retained: false,
+    }
+    let init_empty: Vec<TaskClaimedWorktree> = []
+    let live_reclaimed: Vec<TaskClaimedWorktree> = [
+        TaskClaimedWorktree { task_id: "t-rebound", directory_id: "d-1", path: "/layer/ghost-1", finished: false, running: false },
+    ]
+    let v1 = task_recheck_layerfs_ghost(slot, init_empty.slice(0, 0), live_reclaimed.slice(0, 1), true, lock)
+    assert match v1 { .Skip { reason } => reason == "running", _ => false }
+
+    // Same ghost slot claimed by a finished task currently holding cleanup lock -> skipped as busy.
+    let live_busy: Vec<TaskClaimedWorktree> = [
+        TaskClaimedWorktree { task_id: "t-clean", directory_id: "d-1", path: "/layer/ghost-1", finished: true, running: false },
+    ]
+    let v2 = task_recheck_layerfs_ghost(slot, init_empty.slice(0, 0), live_busy.slice(0, 1), true, lock)
+    assert match v2 { .Skip { reason } => reason == "busy", _ => false }
+
+    // Release first holder -> now finished ghost slot may be unmounted.
+    assert lock.release("t-clean", t1)
+    assert !lock.is_taking("t-clean")
+    let v3 = task_recheck_layerfs_ghost(slot, init_empty.slice(0, 0), live_busy.slice(0, 1), true, lock)
+    assert v3 is .UnmountClaimed { .. }
+
+    // keepIgnoredFiles blocks both automatic and manual removal unless explicitly overridden.
+    let auto_in = TaskAutoCleanupInput {
+        is_leftover: false,
+        machine_online: true,
+        facts_state: TASK_FACTS_PRESENT,
+        has_task: true,
+        task_status: TASK_STATUS_DONE,
+        archived: false,
+        has_children: false,
+        running: false,
+        finished_on: true,
+        has_merged: false,
+        merged_days: 0.0,
+        has_idle: false,
+        idle_days: 0.0,
+        keep_ignored: true,
+        ahead_zero: true,
+        clean: true,
+        ignored_at_risk: true,
+        quiet_days: 5.0,
+    }
+    assert task_workspace_auto_verdict(auto_in) == 13
+    auto_in.keep_ignored = false
+    assert task_workspace_auto_verdict(auto_in) == 0
+    let man_in = TaskManualCleanupInput {
+        is_leftover: false,
+        claimed_now: false,
+        machine_online: true,
+        identity_known: true,
+        running: false,
+        facts_state: TASK_FACTS_PRESENT,
+        clean: true,
+        keep_ignored: true,
+        ignored_at_risk: true,
+        discard_changes: false,
+        discard_ignored: false,
+    }
+    assert task_workspace_manual_verdict(man_in) == 7
+    man_in.discard_ignored = true
+    assert task_workspace_manual_verdict(man_in) == 0
+}
+
+test "postmortem 132 & 0084: full N4 probe against real temp SQLite and filesystem dev:ino" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-n4")?
+        defer tmp.close_quiet()
+        let report = task_run_n4_probe(tmp.path())?
+        assert report.fanin_edges == 3000
+        assert report.fanin_unique == 2500
+        assert report.prelaunch_deferred_inputs == 2
+        assert report.pm131_lock_rejected
+        assert report.pm131_ghost_protected
+        assert report.pm131_keep_ignored_enforced
+        assert report.pm132_stop_all_suppressed
+        assert report.pm132_tx_rollback_zero
+        assert report.pm132_tx_commit_cursor == 2
+        assert report.pm132_startup_cursor_max == 2
+        assert report.pm132_unbound_rejected
+        assert report.pm132_panel_stale_rejected
+        assert report.pm132_devino_preserved
+        assert report.adr13_offline_refused
+        assert report.adr13_busy_refused
+        assert report.adr13_local_allowed
+        assert report.adr13_two_phase_ok
+    }
+}
+
+test "postmortem 132: swarm symlink rollback rejected and cwd-less worker refuses project root" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-sw")?
+        defer tmp.close_quiet()
+        let real_dir = std.path.join(tmp.path(), "real")
+        let link_path = std.path.join(tmp.path(), "sym-wc")
+        std.sys.Fs.create_dir_mode(real_dir, 448u32)?
+        std.sys.Fs.symlink(real_dir, link_path)?
+        // Symlink MUST return None for directory identity and never be deleted by rollback.
+        assert swarm_read_dir_identity(link_path) is .None
+        let res = swarm_safe_rollback_dir(link_path, SwarmDirIdentity { dev: 1, ino: 1 })?
+        assert res == .PreservedUnverifiable
+        assert std.sys.Fs.exists(real_dir)?
+    }
+
+    // Worker with empty workdir/cwd/task_cwd MUST NOT fall back to project_cwd.
+    let reg = SwarmRegistry.new()
+    let sw = SwarmState {
+        id: "sw_0000000009",
+        task_id: "t-9",
+        title: "No CWD",
+        project_cwd: "/proj/secret-root",
+        task_cwd: "",
+        paused: false,
+        retired: false,
+        done_seq: .None,
+        next_seq: 1,
+        stop_epoch: 0,
+        members: [
+            SwarmMember {
+                name: "w1",
+                role: .Worker,
+                conversation_id: "conv-nocwd",
+                agent_id: "a1",
+                cwd: "",
+                workdir: .None,
+                killed: false,
+                done: false,
+                last_read_seq: 0,
+                woke_at: 0,
+                nudged_at: 0,
+                has_intro: false,
+                intro_through: 0,
+            },
+        ],
+        posts: [],
+    }
+    reg.register(sw)
+    assert swarm_resolve_worker_route(reg, "conv-nocwd", true) is .Rejected { .. }
+    // Ordinary non-swarm chat with conv_has_swarm_id=false routes as OrdinaryChat.
+    assert swarm_resolve_worker_route(reg, "conv-plain", false) is .OrdinaryChat
+}
+
+test "schedules engine & ADR-0013: cron boundaries, overlap prevention, and remote guard refusals" {
+    let bad_cron = try {
+        let _ = sched_parse_cron("* * * *")?
+        false
+    } catch {
+        ServerError.InvalidArg { .. } => true,
+        _ => ?,
+    }
+    assert bad_cron
+
+    // Sunday wrap (7 -> 0) and deterministic UTC next-run calculation.
+    // 2025-01-04 is Saturday; 2025-01-05 is Sunday 00:00:00Z = 1736035200000.
+    let sun_cron = sched_parse_cron("0 0 * * 7")?
+    let sat_ms: i64 = 1_735_948_800_000
+    match sched_next_run_utc(sun_cron, sat_ms, 0) {
+        .Some(t) => assert t == 1_736_035_200_000,
+        .None => assert false,
+    }
+
+    // Overlap prevention: in-flight or guarded plan skips even when due.
+    let busy_plan = SchedPlan {
+        id: "s-overlap",
+        machine_id: "ssh-1",
+        project_id: "p-1",
+        profile_id: .None,
+        cron_expr: "*/5 * * * *",
+        tz_offset_min: 0,
+        status: .Active,
+        next_run_at: .Some(1000),
+        run_count: 0,
+        max_runs: .None,
+        in_flight: true,
+        guarded: false,
+    }
+    assert sched_tick_decision(busy_plan, 2000, 0, 2) == .Skip
+    busy_plan.in_flight = false
+    assert sched_tick_decision(busy_plan, 2000, 2, 2) == .Full
+    busy_plan.max_runs = .Some(3)
+    busy_plan.run_count = 3
+    assert sched_tick_decision(busy_plan, 2000, 0, 2) == .Complete
+
+    // ADR-0013: missing schedules.guard capability, conn_gen drift, and in-flight delete all refuse without queueing.
+    let plans: Vec<SchedPlan> = [busy_plan]
+    let old_daemon: Vec<SchedRemoteMachine> = [
+        SchedRemoteMachine {
+            machine_id: "ssh-1",
+            online: true,
+            conn_gen: 5,
+            has_bind_cap: true,
+            has_guard_cap: false,
+            held_by_other: false,
+            in_flight_schedule_ids: [],
+            in_flight_profile_ids: [],
+        },
+    ]
+    let exp: Vec<SchedConnExpectation> = [
+        SchedConnExpectation { machine_id: "ssh-1", expected_conn_gen: 5 },
+    ]
+    let v_cap = sched_evaluate_guard(.DeleteSchedule, "local", plans.slice(0, 1), .None, .None, old_daemon.slice(0, 1), exp.slice(0, 1))
+    assert match v_cap {
+        .Refused { code, queued_for_later, .. } => code == "remote_upgrade_required" && !queued_for_later,
+        _ => false,
+    }
+    old_daemon[0].has_guard_cap = true
+    old_daemon[0].conn_gen = 6
+    let v_drift = sched_evaluate_guard(.PauseSchedule, "local", plans.slice(0, 1), .None, .None, old_daemon.slice(0, 1), exp.slice(0, 1))
+    assert match v_drift {
+        .Refused { code, queued_for_later, .. } => code == "machine_offline" && !queued_for_later,
+        _ => false,
+    }
+
+    // Daemon-side guard rejects delete when schedule is in-flight, and rejects wrong token on apply.
+    let dg = SchedRemoteGuardState.new()
+    let inflight: Vec<str> = ["s-overlap"]
+    assert dg.prepare(
+        SchedGuardPrepareReq {
+            scope: "h1:ssh-1",
+            client_id: 1,
+            token: "tok-a",
+            is_delete: true,
+            ids: ["s-overlap"],
+            owner_ok: true,
+        },
+        inflight.slice(0, 1),
+    ) == "busy"
+    assert dg.prepare(
+        SchedGuardPrepareReq {
+            scope: "h1:ssh-1",
+            client_id: 1,
+            token: "tok-a",
+            is_delete: false,
+            ids: ["s-overlap"],
+            owner_ok: true,
+        },
+        inflight.slice(0, 1),
+    ) == "ready"
+    assert dg.apply("h1:ssh-1", 1, "wrong-tok") == "unknown"
+    assert dg.release("h1:ssh-1", 1, "tok-a") == "released"
+}
