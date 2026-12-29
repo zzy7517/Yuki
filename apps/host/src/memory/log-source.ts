@@ -22,6 +22,7 @@ const readConversation = rowOf({
   id: sqlText,
   scope: sqlLiteral("task", "project", "free", null),
   task_id: sqlNullableText,
+  swarm_id: sqlNullableText,
   workspace_task_id: sqlNullableText,
   name: sqlText,
   main: sqlNumber,
@@ -83,6 +84,8 @@ export class MemoryLogSource {
   readonly #store: Store;
   readonly #projectName: string;
   readonly #scope: string;
+  readonly #swarmId: string;
+  readonly #swarmFilter: string;
   readonly #messages: string;
   readonly hasHistoryRevision: boolean;
   readonly entries: LogEventRows<ReturnType<typeof readEntry>>;
@@ -96,10 +99,17 @@ export class MemoryLogSource {
       ? "p.name"
       : "NULL";
     const conversations = store.all("PRAGMA table_info(conversation)");
-    // Legacy hosts can lack the scope, project name and both history revisions.
+    // Legacy hosts can lack the scope, swarm_id, project name and both history revisions.
     this.#scope = conversations.some((column) => column.name === "scope")
       ? "c.scope"
       : "NULL";
+    const hasSwarmId = conversations.some(
+      (column) => column.name === "swarm_id",
+    );
+    this.#swarmId = hasSwarmId ? "c.swarm_id" : "NULL";
+    this.#swarmFilter = hasSwarmId
+      ? " WHERE (c.swarm_id IS NULL OR c.swarm_id = '')"
+      : "";
     this.hasHistoryRevision = conversations.some(
       (column) => column.name === "history_revision",
     );
@@ -134,7 +144,8 @@ export class MemoryLogSource {
     return this.#store.readAll(
       readConversation,
       `SELECT
-          c.id, ${this.#scope} AS scope, c.project_id, c.task_id, c.workspace_task_id,
+          c.id, ${this.#scope} AS scope, c.project_id, c.task_id, ${this.#swarmId} AS swarm_id,
+          c.workspace_task_id,
           c.name, c.main, c.archived, c.deleted_at, c.created_at, c.updated_at,
           ${this.hasHistoryRevision ? "c.history_revision" : "0"} AS history_revision,
           ${this.#projectName} AS project_name, p.kind AS project_kind,
@@ -142,7 +153,7 @@ export class MemoryLogSource {
           et.archived_at AS task_archived_at
         FROM conversation c
         JOIN project p ON p.id = c.project_id
-        LEFT JOIN task et ON et.id = c.task_id`,
+        LEFT JOIN task et ON et.id = c.task_id${this.#swarmFilter}`,
     );
   }
 

@@ -13,12 +13,12 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { isRecord, parseJson } from "@yuki/json";
 import {
   systemNoticeOf,
+  type BoardTaskStatus,
   type SwarmGetResult,
   type SwarmMemberState,
   type SwarmSnapshotView,
 } from "@yuki/client-contracts";
 import {
-  activeSwarmNote,
   clampWaitSeconds,
   clipLine,
   computeEdges,
@@ -33,6 +33,7 @@ import {
   sanitizePlan,
   slice16,
   stallTick,
+  stripRuntimeModelPrefix,
   SWARM_COORDINATOR_SKILL,
   SWARM_LIMITS,
   SWARM_TIMINGS,
@@ -43,12 +44,14 @@ import {
   trimJS,
   truncate16,
   validateChannelName,
+  validateLocalCwd,
   validateMemberName,
   validateModelName,
   workerIdentityHeader,
   type SwarmActor,
   type SwarmConversationInspection,
   type SwarmDeliveryPayload,
+  type SwarmDoneEvent,
   type SwarmMemberProbe,
   type SwarmMonitorState,
   type SwarmRuntimeAdapter,
@@ -58,6 +61,10 @@ import {
   type SwarmWorkingCopyInput,
   type SwarmWorkingCopyResult,
 } from "../src/swarms";
+import {
+  isActiveSwarmTask,
+  resolveTaskExecutionCwd,
+} from "../src/swarms/task-policy";
 
 interface RecordedDelivery {
   readonly conversationId: string;
@@ -80,6 +87,8 @@ class FakeSwarmAdapter implements SwarmRuntimeAdapter {
     model: string;
   }[] = [];
   readonly workingCopies: SwarmWorkingCopyInput[] = [];
+  readonly taskStatuses = new Map<string, BoardTaskStatus>();
+  readonly reopenedTasks: string[] = [];
 
   nextChatIndex = 1;
   hostOffline = false;
@@ -93,6 +102,11 @@ class FakeSwarmAdapter implements SwarmRuntimeAdapter {
     | undefined = undefined;
   createChatHook: ((input: SwarmStartChatInput) => Promise<void>) | undefined =
     undefined;
+  prepareWorkingCopyHook:
+    | ((input: SwarmWorkingCopyInput) => Promise<void>)
+    | undefined = undefined;
+  stopChatHook: ((conversationId: string) => Promise<void>) | undefined =
+    undefined;
   createChatFailureNames = new Set<string>();
   cleanupCount = 0;
 
@@ -104,12 +118,22 @@ class FakeSwarmAdapter implements SwarmRuntimeAdapter {
       machineId: "primary",
       cwd: "/repo",
       projectId: "proj-1",
+      taskId: "task-1",
     });
+    this.taskStatuses.set("task-1", "in_progress");
     this.probes.set("coord-conv", idleProbe());
   }
 
   canSwarm(conversationId: string): boolean {
     return this.eligible.has(conversationId);
+  }
+
+  taskStatus(taskId: string): BoardTaskStatus | undefined {
+    return this.taskStatuses.get(taskId);
+  }
+
+  onSwarmReopened(taskId: string): void {
+    this.reopenedTasks.push(taskId);
   }
 
   inspectConversation(
@@ -187,6 +211,9 @@ class FakeSwarmAdapter implements SwarmRuntimeAdapter {
   }
 
   async stopMemberChat(conversationId: string): Promise<void> {
+    if (this.stopChatHook !== undefined) {
+      await this.stopChatHook(conversationId);
+    }
     this.stoppedChats.push(conversationId);
   }
 
@@ -209,6 +236,9 @@ class FakeSwarmAdapter implements SwarmRuntimeAdapter {
     input: SwarmWorkingCopyInput,
   ): Promise<SwarmWorkingCopyResult> {
     this.workingCopies.push(input);
+    if (this.prepareWorkingCopyHook !== undefined) {
+      await this.prepareWorkingCopyHook(input);
+    }
     if (input.workspace === "inherit") {
       return { cwd: input.baseCwd };
     }
@@ -758,9 +788,11 @@ describe("SwarmService core behaviors & Alma parity", () => {
         "This chat has its own independent context.",
       ].join("\n\n"),
     );
-    expect(activeSwarmNote(res.swarm, snap.swarm.title)).toBe(
-      `[Active swarm: "Parser Rewrite" (id: ${res.swarm}); use swarm_status / swarm_read to inspect current state]`,
+    expect(SWARM_COORDINATOR_SKILL).toContain(
+      "This task is running in Swarm mode",
     );
+    expect(SWARM_COORDINATOR_SKILL).not.toContain("/swarm");
+    expect(SWARM_TOOLS_INSTRUCTIONS).not.toContain("/swarm");
   });
 
   test("TestWakesWaitingMemberOnce & TestHoldsPostForWorkingMember", async () => {
@@ -1334,7 +1366,7 @@ describe("SwarmService core behaviors & Alma parity", () => {
     expect("swarm" in refreshed && refreshed.swarm !== null).toBe(true);
 
     // `you` ends the swarm from panel -> list() reflects done and coordinatorConversationId.
-    const ended = h.service.end(youActor, { swarmId: added.swarm });
+    const ended = await h.service.end(youActor, { swarmId: added.swarm });
     expect(ended.done.summary).toBe("Ended from the swarm panel.");
     const listed = h.service.list();
     expect(listed).toHaveLength(1);
@@ -1382,33 +1414,39 @@ describe("SwarmService core behaviors & Alma parity", () => {
     expect(timedRes.timedOut).toBe(true);
   });
 
-  test("TestRetire: only coordinator archive retires swarm, kills workers, prevents revival", async () => {
+  test("TestRetire: retireByTask retires swarm, kills workers, prevents revival", async () => {
     const h = createHarness();
+    const info = h.service.ensureTaskSwarm({
+      taskId: "task-retire",
+      title: "Retire Me",
+      executionConversationId: "coord-conv",
+      projectId: "proj-1",
+      cwd: "/repo",
+      agentId: "agent-coord",
+      runtime: "claude",
+      model: "sonnet",
+    });
     const added = await h.service.add(coordActor, {
       name: "parser",
       brief: "work",
     });
+    expect(added.swarm).toBe(info.id);
     const parserConv = added.added[0]?.conversationId ?? "";
 
-    // Empty, worker, and unknown conversation IDs do nothing.
-    expect(await h.service.retireByCoordinatorConversation("")).toEqual([]);
-    expect(await h.service.retireByCoordinatorConversation(parserConv)).toEqual(
-      [],
-    );
-    expect(await h.service.retireByCoordinatorConversation("unknown")).toEqual(
-      [],
-    );
+    // Empty and unknown task IDs do nothing.
+    expect(await h.service.retireByTask("")).toEqual([]);
+    expect(await h.service.retireByTask("unknown-task")).toEqual([]);
 
-    // Coordinator archive retires swarm and archives live workers.
-    const archived =
-      await h.service.retireByCoordinatorConversation("coord-conv");
+    // Task retire kills & archives live workers and marks swarm retired.
+    const archived = await h.service.retireByTask(
+      "task-retire",
+      "Task was cancelled.",
+    );
     expect(archived).toEqual([parserConv]);
     expect(h.adapter.archivedChats).toEqual([parserConv]);
 
     // Repeat retire returns empty.
-    expect(
-      await h.service.retireByCoordinatorConversation("coord-conv"),
-    ).toEqual([]);
+    expect(await h.service.retireByTask("task-retire")).toEqual([]);
 
     // Future post by `you` naming @coordinator NEVER reopens a retired swarm,
     // and future post + 120s + sweep NEVER revives the killed worker.
@@ -1420,7 +1458,7 @@ describe("SwarmService core behaviors & Alma parity", () => {
     const afterRetiredPost = requireSnapshot(
       h.service.snapshot({ swarmId: added.swarm }),
     );
-    expect(afterRetiredPost.swarm.done).not.toBeNull();
+    expect(afterRetiredPost.swarm.done?.summary).toBe("Task was cancelled.");
     h.advance(130_000);
     await h.service.sweep();
     expect(h.adapter.createdChats).toHaveLength(0);
@@ -1580,7 +1618,7 @@ describe("SwarmService core behaviors & Alma parity", () => {
       "/parser",
     );
 
-    // Model switch succeeds when idle, refuses when working, refuses codex.
+    // Model switch succeeds when idle (including codex — Gap 4a!), refuses when working.
     const switched = await h.service.model(coordActor, {
       name: "parser",
       model: "opus",
@@ -1601,13 +1639,11 @@ describe("SwarmService core behaviors & Alma parity", () => {
       brief: "run codex",
       runtime: "codex",
     });
-    await expectSwarmErrorAsync(
-      async () => {
-        await h.service.model(coordActor, { name: "codexer", model: "gpt-5" });
-      },
-      "unsupported",
-      400,
-    );
+    const switchedCodex = await h.service.model(coordActor, {
+      name: "codexer",
+      model: "gpt-5",
+    });
+    expect(switchedCodex).toEqual({ ok: true, model: "gpt-5" });
 
     // Partial spawn failure cleans up working copy.
     h.adapter.createChatFailureNames.add("broken");
@@ -1665,20 +1701,29 @@ describe("SwarmService core behaviors & Alma parity", () => {
       { from: "coordinator", to: "parser", count: 2, last: 2 },
     ]);
 
-    // read() without `since` returns last 40 visible posts.
+    // read() without `since` returns header + last 40 visible posts.
     const defaultRead = h.service.read(parserActor);
     expect(defaultRead.last).toBe(610);
-    expect(defaultRead.text.split("\n\n")).toHaveLength(
+    expect(
+      defaultRead.text.startsWith('Swarm "Swarm" — you are @parser.\n'),
+    ).toBe(true);
+    const defaultBody = defaultRead.text.slice(
+      'Swarm "Swarm" — you are @parser.\n'.length,
+    );
+    expect(defaultBody.split("\n\n")).toHaveLength(
       SWARM_LIMITS.readDefaultWindow,
     );
 
-    // read({ mentions: true }) with 0 matching posts still advances lastReadSeq to head.
+    // read({ mentions: true }) with 0 matching posts prints `(nothing new)` and still advances lastReadSeq to head.
     h.service.post(coordActor, { text: "unaddressed #611" });
     const emptyMentions = h.service.read(parserActor, {
       since: 610,
       mentions: true,
     });
-    expect(emptyMentions).toEqual({ text: "", last: 611 });
+    expect(emptyMentions).toEqual({
+      text: 'Swarm "Swarm" — you are @parser.\n(nothing new)',
+      last: 611,
+    });
     const afterRead = requireSnapshot(
       h.service.snapshot({ swarmId: added.swarm }),
     );
@@ -1757,7 +1802,7 @@ describe("SwarmService core behaviors & Alma parity", () => {
     });
 
     // `you` directed post reopens an ended swarm; unaddressed `you` post does not.
-    h.service.end(youActor, { swarmId: added.swarm });
+    await h.service.end(youActor, { swarmId: added.swarm });
     h.service.post(youActor, { swarmId: added.swarm, text: "thanks everyone" });
     expect(
       requireSnapshot(h.service.snapshot({ swarmId: added.swarm })).swarm.done,
@@ -1804,7 +1849,7 @@ describe("SwarmService core behaviors & Alma parity", () => {
     expect(events.length).toBeGreaterThan(0);
 
     // Done past 60m cutoff is skipped by sweep().
-    h.service.end(youActor, { swarmId: added.swarm });
+    await h.service.end(youActor, { swarmId: added.swarm });
     h.advance(SWARM_TIMINGS.doneCutoffMs + 1000);
     h.service.post(parserActor, { text: "@coordinator late note" });
     await h.service.sweep();
@@ -1976,7 +2021,10 @@ describe("SwarmService core behaviors & Alma parity", () => {
       const snap = requireSnapshot(h.service.snapshot({ swarmId: ev.swarmId }));
       seenDoneStates.push(snap.swarm.done !== null);
     });
-    h.service.end(youActor, { swarmId: goodRes.swarm, summary: "All done" });
+    await h.service.end(youActor, {
+      swarmId: goodRes.swarm,
+      summary: "All done",
+    });
     offEndWatch();
     expect(seenDoneStates).toEqual([true]);
   });
@@ -2050,7 +2098,13 @@ describe("SwarmService core behaviors & Alma parity", () => {
       "swarm_not_allowed",
       403,
     );
-    expectSwarmError(() => h.service.end(coordActor), "swarm_not_allowed", 403);
+    await expectSwarmErrorAsync(
+      async () => {
+        await h.service.end(coordActor);
+      },
+      "swarm_not_allowed",
+      403,
+    );
 
     // Revoking worker eligibility also blocks worker calls.
     h.adapter.eligible.delete(parserConv);
@@ -2092,6 +2146,7 @@ describe("SwarmService core behaviors & Alma parity", () => {
       machineId: "primary",
       cwd: repoDir,
       projectId: "proj-1",
+      taskId: "task-1",
     });
 
     // Reject NUL, non-existent, file, dataDir, symlink into dataDir, symlink outside, traversal, sibling prefix, outside.
@@ -2175,6 +2230,15 @@ describe("SwarmService core behaviors & Alma parity", () => {
     // (b1) Retire during add() await stops created chats, cleans up working copies, and rejects with 409 swarm_inactive.
     {
       const h = createHarness();
+      h.service.ensureTaskSwarm({
+        taskId: "task-b1",
+        title: "Race Retire",
+        executionConversationId: "coord-conv",
+        projectId: "proj-1",
+        cwd: "/repo",
+        agentId: "agent-coord",
+        runtime: "claude",
+      });
       const seeded = await h.service.add(coordActor, {
         name: "seed",
         brief: "seed",
@@ -2183,9 +2247,11 @@ describe("SwarmService core behaviors & Alma parity", () => {
       h.adapter.stoppedChats.length = 0;
       h.adapter.cleanupCount = 0;
 
+      const chatStarted = Promise.withResolvers<void>();
       const gate = Promise.withResolvers<void>();
       h.adapter.createChatHook = async (input) => {
         if (input.memberName === "late") {
+          chatStarted.resolve();
           await gate.promise;
         }
       };
@@ -2194,7 +2260,8 @@ describe("SwarmService core behaviors & Alma parity", () => {
         brief: "late worker",
         workspace: "share",
       });
-      await h.service.retireByCoordinatorConversation("coord-conv");
+      await chatStarted.promise;
+      await h.service.retireByTask("task-b1", "Task cancelled mid-add.");
       gate.resolve();
 
       await expectSwarmErrorAsync(
@@ -2226,9 +2293,11 @@ describe("SwarmService core behaviors & Alma parity", () => {
       h.adapter.stoppedChats.length = 0;
       h.adapter.cleanupCount = 0;
 
+      const chatStarted = Promise.withResolvers<void>();
       const gate = Promise.withResolvers<void>();
       h.adapter.createChatHook = async (input) => {
         if (input.memberName === "helper") {
+          chatStarted.resolve();
           await gate.promise;
         }
       };
@@ -2237,6 +2306,7 @@ describe("SwarmService core behaviors & Alma parity", () => {
         brief: "help",
         workspace: "branch",
       });
+      await chatStarted.promise;
       await h.service.kill(coordActor, { name: "parent" });
       gate.resolve();
 
@@ -2259,9 +2329,11 @@ describe("SwarmService core behaviors & Alma parity", () => {
     // (b3) dispose() during add() await stops created chat, cleans up working copy, and refuses registration.
     {
       const h = createHarness();
+      const chatStarted = Promise.withResolvers<void>();
       const gate = Promise.withResolvers<void>();
       h.adapter.createChatHook = async (input) => {
         if (input.memberName === "worker") {
+          chatStarted.resolve();
           await gate.promise;
         }
       };
@@ -2270,6 +2342,7 @@ describe("SwarmService core behaviors & Alma parity", () => {
         brief: "work",
         workspace: "share",
       });
+      await chatStarted.promise;
       h.service.dispose();
       gate.resolve();
 
@@ -2288,13 +2361,22 @@ describe("SwarmService core behaviors & Alma parity", () => {
 
   test("Red-team P0 #4: retired swarms disappear from list() immediately and after reload", async () => {
     const h = createHarness();
+    h.service.ensureTaskSwarm({
+      taskId: "task-p0-4",
+      title: "Archive Me",
+      executionConversationId: "coord-conv",
+      projectId: "proj-1",
+      cwd: "/repo",
+      agentId: "agent-coord",
+      runtime: "claude",
+    });
     const added = await h.service.add(coordActor, {
       name: "parser",
       brief: "work",
     });
     expect(h.service.list().map((s) => s.id)).toEqual([added.swarm]);
 
-    await h.service.retireByCoordinatorConversation("coord-conv");
+    await h.service.retireByTask("task-p0-4", "Archived");
     expect(h.service.list()).toEqual([]);
 
     const reloaded = new SwarmService({
@@ -2720,6 +2802,7 @@ describe("SwarmService core behaviors & Alma parity", () => {
       machineId: "primary",
       cwd: "/repo",
       projectId: "proj-1",
+      taskId: "task-1",
     });
 
     // P1 #8: Worker inherits adder.model ("opus") on same runtime when input.model omitted; different runtime does not inherit.
@@ -2800,9 +2883,22 @@ describe("SwarmService core behaviors & Alma parity", () => {
     expect(recoveredModel).toEqual({ ok: true, model: "sonnet" });
     h.adapter.probes.set(sameConv, idleProbe());
 
-    // P1 #11a: retireByCoordinatorConversation cancels coordinator's own pending wait immediately.
-    const coordWait = h.service.wait(coordActor, { since: 100, timeout: 240 });
-    await h.service.retireByCoordinatorConversation("coord-conv");
+    // P1 #11a: retireByTask cancels coordinator's own pending wait immediately.
+    const hRetire = createHarness();
+    hRetire.service.ensureTaskSwarm({
+      taskId: "task-p1-11a",
+      title: "Cancel Wait",
+      executionConversationId: "coord-conv",
+      projectId: "proj-1",
+      cwd: "/repo",
+      agentId: "agent-coord",
+      runtime: "claude",
+    });
+    const coordWait = hRetire.service.wait(coordActor, {
+      since: 100,
+      timeout: 240,
+    });
+    await hRetire.service.retireByTask("task-p1-11a", "Cancelled");
     const waitResult = await coordWait;
     expect(waitResult.timedOut).toBe(true);
 
@@ -2853,5 +2949,752 @@ describe("SwarmService core behaviors & Alma parity", () => {
     expect(tieService.memberByConversation("coord-conv")?.swarmId).toBe(
       "sw_0000000002",
     );
+  });
+
+  test("Task Swarm lifecycle (ADR-0014): eager ensureTaskSwarm, stallTick gating, Full Stop, onSwarmDone sync, inherit worktree cwd, trustedTaskWorkspaceRoots, and UX parity", async () => {
+    const doneEvents: SwarmDoneEvent[] = [];
+    const h = createHarness();
+    h.service.setOnSwarmDone((ev) => {
+      doneEvents.push(ev);
+    });
+
+    const taskWorktree = path.join(h.dir, "worktrees", "task-42");
+    const siblingWorktree = path.join(h.dir, "worktrees", "task-99");
+    const taskSubdir = path.join(taskWorktree, "packages", "api");
+    mkdirSync(taskSubdir, { recursive: true });
+    mkdirSync(siblingWorktree, { recursive: true });
+
+    // 1. Eager ensureTaskSwarm creates 0-worker Swarm with taskId & coordinatorSkillInjected=false.
+    const info = h.service.ensureTaskSwarm({
+      taskId: "task-42",
+      title: "Swarm",
+      executionConversationId: "coord-conv",
+      projectId: "proj-1",
+      cwd: null,
+      agentId: "agent-coord",
+      runtime: "claude",
+      model: "claude:sonnet",
+    });
+    expect(info.taskId).toBe("task-42");
+    expect(info.counts.workers).toBe(0);
+    expect(h.service.needsCoordinatorSkill("task-42")).toBe(true);
+    h.service.markCoordinatorSkillInjected("task-42", true);
+    expect(h.service.needsCoordinatorSkill("task-42")).toBe(false);
+    expect(h.service.taskIdOfConversation("coord-conv")).toBe("task-42");
+
+    // Failed add() on an eager 0-worker Task Swarm does NOT delete the Task Swarm.
+    h.adapter.createChatFailureNames.add("broken");
+    const failedAdd = await h.service.add(coordActor, {
+      name: "broken",
+      brief: "fails",
+    });
+    expect(failedAdd.added).toEqual([]);
+    expect(h.service.list()).toHaveLength(1);
+    expect(h.service.list()[0]?.taskId).toBe("task-42");
+
+    // 2. syncTaskWorkspace & coordinator live cwd refresh:
+    //    (a) relative explicit `cwd` resolves against the live task worktree even when
+    //        `live.state.cwd` was null from eager backlog creation;
+    //    (b) inherit worker persists & resolves task worktree cwd!
+    h.adapter.inspections.set("coord-conv", {
+      agentId: "agent-coord",
+      runtime: "claude",
+      model: "sonnet",
+      machineId: "primary",
+      cwd: taskWorktree,
+      projectId: "proj-1",
+      taskId: "task-42",
+    });
+    const relAdded = await h.service.add(coordActor, {
+      name: "rel",
+      brief: "check relative cwd against live worktree",
+      cwd: "packages/api",
+      workspace: "inherit",
+    });
+    expect(relAdded.errors).toEqual([]);
+    const relConv = relAdded.added[0]?.conversationId ?? "";
+    expect(h.service.locationOfConversation(relConv)?.cwd).toContain(
+      path.join("task-42", "packages", "api"),
+    );
+    await h.service.kill(coordActor, { name: "rel" });
+
+    h.service.syncTaskWorkspace("task-42", taskWorktree);
+    const added = await h.service.add(coordActor, {
+      name: "api",
+      brief: "build api",
+      workspace: "inherit",
+    });
+    const apiConv = added.added[0]?.conversationId ?? "";
+    expect(h.service.locationOfConversation(apiConv)?.cwd).toBe(taskWorktree);
+    expect(h.service.taskIdOfConversation(apiConv)).toBe("task-42");
+    expect(h.service.isSwarmWorkerConversation(apiConv)).toBe(true);
+    expect(h.service.isSwarmWorkerConversation("coord-conv")).toBe(false);
+
+    // 3. trustedTaskWorkspaceRoots containment: own task worktree allowed, sibling & dataDir refused.
+    expect(
+      validateLocalCwd({
+        rawCwd: taskSubdir,
+        dataDir: h.dir,
+        allowedRoots: [],
+        trustedTaskWorkspaceRoots: [taskWorktree],
+        anchorCwd: taskWorktree,
+      }),
+    ).toContain(path.join("task-42", "packages", "api"));
+    expectSwarmError(
+      () =>
+        validateLocalCwd({
+          rawCwd: siblingWorktree,
+          dataDir: h.dir,
+          allowedRoots: [],
+          trustedTaskWorkspaceRoots: [taskWorktree],
+          anchorCwd: taskWorktree,
+        }),
+      "bad_cwd",
+      403,
+    );
+
+    // 4. Gap 4b: plan() auto-promotes default "Swarm" title from goal.title (does not overwrite custom title).
+    h.service.plan(coordActor, {
+      goal: { title: "Ship Billing API", line: "Stripe v2" },
+      tasks: { api: "Implement webhook route" },
+    });
+    const afterPlan = requireSnapshot(h.service.snapshot({ swarmId: info.id }));
+    expect(afterPlan.swarm.title).toBe("Ship Billing API");
+    expect(afterPlan.swarm.taskId).toBe("task-42");
+    h.service.plan(coordActor, {
+      goal: { title: "Should Not Overwrite" },
+      tasks: { api: "Implement webhook route" },
+    });
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: info.id })).swarm.title,
+    ).toBe("Ship Billing API");
+
+    // 5. Gap 1 & 4c: share worker exposes branch on Snapshot & enriched status()/read() formatting.
+    const webRes = await h.service.add(coordActor, {
+      name: "web",
+      brief: "build ui",
+      workspace: "share",
+    });
+    const webConv = webRes.added[0]?.conversationId ?? "";
+    const webSnap = requireSnapshot(h.service.snapshot({ swarmId: info.id }));
+    const webMember = webSnap.members.find((m) => m.name === "web");
+    const expectedWebBranch = `swarm/web-${info.id.slice(3, 9)}`;
+    expect(webMember?.branch).toBe(expectedWebBranch);
+    const statusText = h.service.status(coordActor).text;
+    expect(statusText).toContain("posts (last #");
+    expect(statusText).toContain("Channels: #main");
+    expect(statusText).toContain("@coordinator (you)");
+    expect(statusText).toContain("helper of @coordinator");
+    expect(statusText).toContain(`branch=${expectedWebBranch}`);
+    expect(statusText).toContain(`workdir=/tmp/work/${info.id}/web`);
+    expect(statusText).toContain("task: Implement webhook route");
+
+    // 6. syncMemberModel strips runtime prefix and updates snapshot.
+    h.service.syncMemberModel(apiConv, "claude:opus");
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: info.id })).members.find(
+        (m) => m.name === "api",
+      )?.model,
+    ).toBe("opus");
+
+    // 7. stallTick gating: missing/deleted task (undefined status) & non-in_progress status
+    //    both suppress stall alerts (fail closed); only in_progress fires.
+    h.adapter.taskStatuses.delete("task-42");
+    await h.service.sweep();
+    h.advance(SWARM_TIMINGS.stallSilenceMs + 10_000);
+    await h.service.sweep();
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: info.id })).swarm.stalls,
+    ).toBe(0);
+
+    h.adapter.taskStatuses.set("task-42", "backlog");
+    await h.service.sweep();
+    h.advance(SWARM_TIMINGS.stallSilenceMs + 10_000);
+    await h.service.sweep();
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: info.id })).swarm.stalls,
+    ).toBe(0);
+
+    h.adapter.taskStatuses.set("task-42", "in_progress");
+    await h.service.sweep();
+    h.advance(SWARM_TIMINGS.stallSilenceMs + 10_000);
+    await h.service.sweep();
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: info.id })).swarm.stalls,
+    ).toBe(1);
+
+    // 7b. stripRuntimeModelPrefix shared helper.
+    expect(stripRuntimeModelPrefix("claude", "claude:opus")).toBe("opus");
+    expect(stripRuntimeModelPrefix("codex", "  gpt-5  ")).toBe("gpt-5");
+    expect(stripRuntimeModelPrefix("claude", "   ")).toBeNull();
+    expect(stripRuntimeModelPrefix("claude", null)).toBeNull();
+
+    // 8. Full Stop (stopAllByTask): cancels waits + stops active workers WITHOUT killing them.
+    h.adapter.probes.set(apiConv, workingProbe());
+    h.adapter.probes.set(webConv, idleProbe());
+    expect(h.service.hasActiveWorkers("task-42")).toBe(true);
+    const waitPending = h.service.wait(coordActor, {
+      since: 99,
+      timeout: 240,
+    });
+    const stoppedNames = await h.service.stopAllByTask("task-42");
+    expect(stoppedNames).toEqual(["api"]);
+    const waitPendingResult = await waitPending;
+    expect(waitPendingResult.timedOut).toBe(true);
+    h.adapter.probes.set(apiConv, idleProbe());
+    expect(h.service.hasActiveWorkers("task-42")).toBe(false);
+    // Active workers stay unkilled and swarm stays open.
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: info.id })).members.filter(
+        (m) => (m.name === "api" || m.name === "web") && m.state === "killed",
+      ),
+    ).toHaveLength(0);
+
+    // 9. markDoneByTask does NOT fire onSwarmDone; reopenByTask clears done; Coordinator [done] fires onSwarmDone.
+    expect(
+      h.service.markDoneByTask("task-42", "Finished via finish_task"),
+    ).toBe(true);
+    expect(h.service.markDoneByTask("task-42", "Idempotent")).toBe(false);
+    expect(doneEvents).toEqual([]);
+    expect(h.service.reopenByTask("task-42")).toBe(true);
+    expect(h.service.reopenByTask("task-42")).toBe(false);
+
+    h.service.post(coordActor, { text: "[done] All checks green" });
+    await vi.waitFor(() => {
+      expect(doneEvents).toEqual([
+        {
+          taskId: "task-42",
+          swarmId: info.id,
+          summary: "All checks green",
+          source: "coordinator",
+        },
+      ]);
+    });
+
+    // 10. Panel end() re-opens -> ends -> invokes onSwarmDone with source "panel".
+    expect(h.service.reopenByTask("task-42")).toBe(true);
+    doneEvents.length = 0;
+    await h.service.end(youActor, {
+      swarmId: info.id,
+      summary: "Ended by user",
+    });
+    expect(doneEvents).toEqual([
+      {
+        taskId: "task-42",
+        swarmId: info.id,
+        summary: "Ended by user",
+        source: "panel",
+      },
+    ]);
+
+    // 11. Reload persists taskId and coordinatorSkillInjected.
+    const reloaded = new SwarmService({
+      dataDir: h.dir,
+      adapter: h.adapter,
+      now: h.getNow,
+      timer: false,
+    });
+    services.push(reloaded);
+    reloaded.load();
+    expect(reloaded.needsCoordinatorSkill("task-42")).toBe(false);
+    reloaded.markCoordinatorSkillInjected("task-42", false);
+    expect(reloaded.needsCoordinatorSkill("task-42")).toBe(true);
+  });
+
+  test("Red-team P1 #5: usage_limit/disconnected workers do not keep hasActiveWorkers true or over-report stoppedWorkers", async () => {
+    const h = createHarness();
+    h.service.ensureTaskSwarm({
+      taskId: "task-p1-5",
+      title: "Stopped Probes",
+      executionConversationId: "coord-conv",
+      projectId: "proj-1",
+      cwd: "/repo",
+      agentId: "agent-coord",
+      runtime: "claude",
+    });
+    const w1 = await h.service.add(coordActor, { name: "quota", brief: "a" });
+    const w2 = await h.service.add(coordActor, { name: "offline", brief: "b" });
+    const w3 = await h.service.add(coordActor, { name: "asker", brief: "c" });
+    const quotaConv = w1.added[0]?.conversationId ?? "";
+    const offlineConv = w2.added[0]?.conversationId ?? "";
+    const askerConv = w3.added[0]?.conversationId ?? "";
+
+    // Quota & disconnected workers with laneBusy=false are stopped -> NOT active.
+    h.adapter.probes.set(quotaConv, blockedProbe("usage_limit", false));
+    h.adapter.probes.set(offlineConv, blockedProbe("disconnected", false));
+    h.adapter.probes.set(askerConv, idleProbe());
+    expect(h.service.hasActiveWorkers("task-p1-5")).toBe(false);
+    expect(await h.service.stopAllByTask("task-p1-5")).toEqual([]);
+    expect(await h.service.stopWorkersByTask("task-p1-5")).toBe(0);
+
+    // Genuine waiting-on-user blocked (ask/approve) or laneBusy=true IS active.
+    h.adapter.probes.set(askerConv, blockedProbe("ask", true));
+    expect(h.service.hasActiveWorkers("task-p1-5")).toBe(true);
+    expect(await h.service.stopAllByTask("task-p1-5")).toEqual(["asker"]);
+    expect(await h.service.stopWorkersByTask("task-p1-5")).toBe(1);
+  });
+
+  test("Red-team P1 #6: Coordinator [done] stops active workers BEFORE invoking onSwarmDone without stopping Coordinator or killing workers", async () => {
+    const h = createHarness();
+    const events: string[] = [];
+    const doneEvents: SwarmDoneEvent[] = [];
+    h.service.setOnSwarmDone((ev) => {
+      events.push("onSwarmDone");
+      doneEvents.push(ev);
+    });
+    const info = h.service.ensureTaskSwarm({
+      taskId: "task-p1-6",
+      title: "Done Ordering",
+      executionConversationId: "coord-conv",
+      projectId: "proj-1",
+      cwd: "/repo",
+      agentId: "agent-coord",
+      runtime: "claude",
+    });
+    const added = await h.service.add(coordActor, {
+      name: "editor",
+      brief: "edit shared worktree",
+      workspace: "inherit",
+    });
+    const editorConv = added.added[0]?.conversationId ?? "";
+    h.adapter.probes.set(editorConv, workingProbe());
+    h.adapter.stoppedChats.length = 0;
+
+    const stopGate = Promise.withResolvers<void>();
+    h.adapter.stopChatHook = async (convId) => {
+      events.push(`stop:start:${convId}`);
+      await stopGate.promise;
+      events.push(`stop:end:${convId}`);
+    };
+
+    const coordWait = h.service.wait(coordActor, { since: 100, timeout: 60 });
+    h.service.post(coordActor, { text: "[done] Ready for Bug Review" });
+
+    // Waiter cancelled immediately, worker stop started, onSwarmDone MUST wait for worker stop!
+    const coordWaitResult = await coordWait;
+    expect(coordWaitResult.timedOut).toBe(true);
+    await vi.waitFor(() => {
+      expect(events).toEqual([`stop:start:${editorConv}`]);
+    });
+    expect(doneEvents).toEqual([]);
+
+    stopGate.resolve();
+    await vi.waitFor(() => {
+      expect(doneEvents).toHaveLength(1);
+    });
+    expect(events).toEqual([
+      `stop:start:${editorConv}`,
+      `stop:end:${editorConv}`,
+      "onSwarmDone",
+    ]);
+    // Coordinator chat was NOT stopped and worker was NOT killed.
+    expect(h.adapter.stoppedChats).toEqual([editorConv]);
+    const snap = requireSnapshot(h.service.snapshot({ swarmId: info.id }));
+    expect(snap.members.find((m) => m.name === "editor")?.state).not.toBe(
+      "killed",
+    );
+  });
+
+  test("Red-team P1 #8: syncMemberModel(id, null) restores base model from inspectConversation instead of deleting member.model", async () => {
+    const h = createHarness();
+    const info = h.service.ensureTaskSwarm({
+      taskId: "task-p1-8",
+      title: "Model Sync",
+      executionConversationId: "coord-conv",
+      projectId: "proj-1",
+      cwd: "/repo",
+      agentId: "agent-coord",
+      runtime: "claude",
+      model: "claude:opus",
+    });
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: info.id })).members.find(
+        (m) => m.name === "coordinator",
+      )?.model,
+    ).toBe("opus");
+
+    // Clearing override (null / empty) restores base model ("sonnet") via inspectConversation.
+    h.adapter.inspections.set("coord-conv", {
+      agentId: "agent-coord",
+      runtime: "claude",
+      model: "sonnet",
+      machineId: "primary",
+      cwd: "/repo",
+      projectId: "proj-1",
+      taskId: "task-p1-8",
+    });
+    h.service.syncMemberModel("coord-conv", null);
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: info.id })).members.find(
+        (m) => m.name === "coordinator",
+      )?.model,
+    ).toBe("sonnet");
+
+    h.service.syncMemberModel("coord-conv", "claude:haiku");
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: info.id })).members.find(
+        (m) => m.name === "coordinator",
+      )?.model,
+    ).toBe("haiku");
+
+    h.service.syncMemberModel("coord-conv", "   ");
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: info.id })).members.find(
+        (m) => m.name === "coordinator",
+      )?.model,
+    ).toBe("sonnet");
+
+    // When agent truly has no base model (null), clearing override sets model to null.
+    h.adapter.inspections.set("coord-conv", {
+      agentId: "agent-coord",
+      runtime: "claude",
+      model: null,
+      machineId: "primary",
+      cwd: "/repo",
+      projectId: "proj-1",
+      taskId: "task-p1-8",
+    });
+    h.service.syncMemberModel("coord-conv", null);
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: info.id })).members.find(
+        (m) => m.name === "coordinator",
+      )?.model,
+    ).toBeNull();
+  });
+
+  test("Red-team P2 #9: lazy rebuild links inspection.taskId and rejects missing taskId with 400 swarm_task_required", async () => {
+    // Missing taskId -> refuses with 400 swarm_task_required and leaves zero swarm.
+    const hNoTask = createHarness();
+    hNoTask.adapter.inspections.set("coord-conv", {
+      agentId: "agent-coord",
+      runtime: "claude",
+      model: "sonnet",
+      machineId: "primary",
+      cwd: "/repo",
+      projectId: "proj-1",
+    });
+    await expectSwarmErrorAsync(
+      async () => {
+        await hNoTask.service.add(coordActor, {
+          name: "worker",
+          brief: "should fail without task",
+        });
+      },
+      "swarm_task_required",
+      400,
+    );
+    expect(hNoTask.service.list()).toEqual([]);
+
+    // Present taskId (e.g. missing swarm.json recovery) -> rebuilds linked to taskId & persists it.
+    const hTask = createHarness();
+    hTask.adapter.inspections.set("coord-conv", {
+      agentId: "agent-coord",
+      runtime: "claude",
+      model: "sonnet",
+      machineId: "primary",
+      cwd: "/repo",
+      projectId: "proj-1",
+      taskId: "task-recovered",
+    });
+    hTask.adapter.taskStatuses.set("task-recovered", "in_progress");
+    const rebuilt = await hTask.service.add(coordActor, {
+      name: "worker",
+      brief: "recover missing swarm.json",
+    });
+    expect(rebuilt.added).toHaveLength(1);
+    const snap = requireSnapshot(
+      hTask.service.snapshot({ swarmId: rebuilt.swarm }),
+    );
+    expect(snap.swarm.taskId).toBe("task-recovered");
+    expect(hTask.service.taskIdOfConversation("coord-conv")).toBe(
+      "task-recovered",
+    );
+  });
+
+  test("Red-team P2 #10: stopEpoch aborts in-flight add() and Full Stop prevents late worker posts/nudges from re-waking Coordinator", async () => {
+    // (a) Full Stop during createMemberChat aborts add(), rolls back chat & working copy, leaves zero new member.
+    {
+      const h = createHarness();
+      const info = h.service.ensureTaskSwarm({
+        taskId: "task-p2-10a",
+        title: "Stop During Add",
+        executionConversationId: "coord-conv",
+        projectId: "proj-1",
+        cwd: "/repo",
+        agentId: "agent-coord",
+        runtime: "claude",
+      });
+      const chatStarted = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      h.adapter.createChatHook = async () => {
+        chatStarted.resolve();
+        await gate.promise;
+      };
+
+      const addPromise = h.service.add(coordActor, {
+        name: "spawning",
+        brief: "work",
+        workspace: "share",
+      });
+      await chatStarted.promise;
+      await h.service.stopAllByTask("task-p2-10a");
+      gate.resolve();
+
+      await expectSwarmErrorAsync(
+        async () => {
+          await addPromise;
+        },
+        "swarm_inactive",
+        409,
+      );
+      expect(h.adapter.cleanupCount).toBe(1);
+      expect(h.adapter.stoppedChats).toHaveLength(1);
+      expect(
+        requireSnapshot(h.service.snapshot({ swarmId: info.id })).members.some(
+          (m) => m.name === "spawning",
+        ),
+      ).toBe(false);
+    }
+
+    // (b) stopWorkersByTask during prepareWorkingCopy prevents createMemberChat from even running.
+    {
+      const h = createHarness();
+      h.service.ensureTaskSwarm({
+        taskId: "task-p2-10b",
+        title: "Stop During Worktree",
+        executionConversationId: "coord-conv",
+        projectId: "proj-1",
+        cwd: "/repo",
+        agentId: "agent-coord",
+        runtime: "claude",
+      });
+      const gate = Promise.withResolvers<void>();
+      h.adapter.prepareWorkingCopyHook = async () => {
+        await gate.promise;
+      };
+
+      const addPromise = h.service.add(coordActor, {
+        name: "early",
+        brief: "work",
+        workspace: "branch",
+      });
+      await h.service.stopWorkersByTask("task-p2-10b");
+      gate.resolve();
+
+      await expectSwarmErrorAsync(
+        async () => {
+          await addPromise;
+        },
+        "swarm_inactive",
+        409,
+      );
+      expect(h.adapter.createdChats).toHaveLength(0);
+      expect(h.adapter.cleanupCount).toBe(1);
+    }
+
+    // (c) Late worker post during stopAllByTask + previously-working worker do NOT wake Coordinator or nudge worker on subsequent sweep.
+    {
+      const h = createHarness();
+      h.service.ensureTaskSwarm({
+        taskId: "task-p2-10c",
+        title: "No Post-Stop Wake",
+        executionConversationId: "coord-conv",
+        projectId: "proj-1",
+        cwd: "/repo",
+        agentId: "agent-coord",
+        runtime: "claude",
+      });
+      const added = await h.service.add(coordActor, {
+        name: "runner",
+        brief: "work",
+      });
+      const runnerConv = added.added[0]?.conversationId ?? "";
+      const runnerActor = memberActor(runnerConv, "agent-runner");
+      h.adapter.deliveries.length = 0;
+
+      // Mark runner as working so live.working has "runner".
+      h.adapter.probes.set(runnerConv, workingProbe());
+      await h.service.sweep();
+
+      // Simulate a late worker post landing right before stopMemberChat completes.
+      h.adapter.stopChatHook = async (convId) => {
+        if (convId === runnerConv) {
+          h.service.post(runnerActor, {
+            text: "@coordinator late post mid-stop",
+          });
+        }
+      };
+      await h.service.stopAllByTask("task-p2-10c");
+      h.adapter.stopChatHook = undefined;
+      h.adapter.probes.set(runnerConv, idleProbe());
+
+      // Sweep past settle window: neither Coordinator wake nor silent-end nudge fires!
+      await h.service.sweep();
+      h.advance(SWARM_TIMINGS.settleMs + 1000);
+      await h.service.sweep();
+      expect(h.adapter.deliveries).toHaveLength(0);
+    }
+  });
+
+  test("Red-team P2 #11: suppressStall resets monitor.alerts to 0 when task is parked or all workers are killed", async () => {
+    const h = createHarness();
+    const info = h.service.ensureTaskSwarm({
+      taskId: "task-p2-11",
+      title: "Stall Reset",
+      executionConversationId: "coord-conv",
+      projectId: "proj-1",
+      cwd: "/repo",
+      agentId: "agent-coord",
+      runtime: "claude",
+    });
+    h.adapter.taskStatuses.set("task-p2-11", "in_progress");
+    await h.service.add(coordActor, { name: "w1", brief: "work" });
+
+    // Trigger stallMax consecutive stall alerts while in_progress.
+    for (let i = 0; i < 12; i += 1) {
+      await h.service.sweep();
+      h.advance(SWARM_TIMINGS.stallRepeatMs + 1000);
+      await h.service.sweep();
+    }
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: info.id })).swarm.stalls,
+    ).toBe(SWARM_TIMINGS.stallMax);
+
+    // Parking the task resets alerts to 0 (no ghost stall badge, not stuck at stallMax).
+    h.adapter.taskStatuses.set("task-p2-11", "later");
+    await h.service.sweep();
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: info.id })).swarm.stalls,
+    ).toBe(0);
+
+    // Returning to in_progress can emit a fresh stall alert after repeatMs + silenceMs.
+    h.adapter.taskStatuses.set("task-p2-11", "in_progress");
+    h.advance(SWARM_TIMINGS.stallRepeatMs + 1000);
+    await h.service.sweep();
+    h.advance(SWARM_TIMINGS.stallSilenceMs + 1000);
+    await h.service.sweep();
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: info.id })).swarm.stalls,
+    ).toBe(1);
+
+    // Killing the last worker also resets alerts to 0.
+    await h.service.kill(coordActor, { name: "w1" });
+    await h.service.sweep();
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: info.id })).swarm.stalls,
+    ).toBe(0);
+  });
+
+  test("Red-team P2 #13: direct @worker post on a finished Task Swarm clears done and fires adapter.onSwarmReopened", async () => {
+    const h = createHarness();
+    const info = h.service.ensureTaskSwarm({
+      taskId: "task-p2-13",
+      title: "Direct Reopen",
+      executionConversationId: "coord-conv",
+      projectId: "proj-1",
+      cwd: "/repo",
+      agentId: "agent-coord",
+      runtime: "claude",
+    });
+    await h.service.add(coordActor, { name: "api", brief: "build" });
+
+    // Finish the swarm -> task enters in_review.
+    expect(h.service.markDoneByTask("task-p2-13", "Ready for review")).toBe(
+      true,
+    );
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: info.id })).swarm.done,
+    ).not.toBeNull();
+    expect(h.adapter.reopenedTasks).toEqual([]);
+
+    // User directly posts @api on the finished Swarm -> clears done AND fires onSwarmReopened("task-p2-13").
+    h.service.post(youActor, {
+      swarmId: info.id,
+      text: "@api please fix edge case",
+    });
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: info.id })).swarm.done,
+    ).toBeNull();
+    expect(h.adapter.reopenedTasks).toEqual(["task-p2-13"]);
+
+    // Subsequent reopenByTask is a no-op and does NOT re-invoke onSwarmReopened.
+    expect(h.service.reopenByTask("task-p2-13")).toBe(false);
+    expect(h.adapter.reopenedTasks).toEqual(["task-p2-13"]);
+  });
+
+  test("task-policy shared helpers: isActiveSwarmTask and resolveTaskExecutionCwd", () => {
+    expect(
+      isActiveSwarmTask({
+        executionMode: "swarm",
+        status: "in_progress",
+        archivedAt: null,
+      }),
+    ).toBe(true);
+    expect(
+      isActiveSwarmTask({
+        executionMode: "swarm",
+        status: "backlog",
+      }),
+    ).toBe(true);
+    expect(
+      isActiveSwarmTask({
+        executionMode: "single",
+        status: "in_progress",
+        archivedAt: null,
+      }),
+    ).toBe(false);
+    expect(
+      isActiveSwarmTask({
+        executionMode: "swarm",
+        status: "done",
+        archivedAt: null,
+      }),
+    ).toBe(false);
+    expect(
+      isActiveSwarmTask({
+        executionMode: "swarm",
+        status: "cancelled",
+        archivedAt: null,
+      }),
+    ).toBe(false);
+    expect(
+      isActiveSwarmTask({
+        executionMode: "swarm",
+        status: "in_progress",
+        archivedAt: 1234,
+      }),
+    ).toBe(false);
+
+    expect(
+      resolveTaskExecutionCwd(
+        {
+          id: "t-layer",
+          layerMachineId: "primary",
+          workspaces: [{ path: "/repo/wt" }],
+        },
+        "primary",
+        "/data/yuki",
+      ),
+    ).toBe(path.join("/data/yuki", "layerfs-tasks", "t-layer"));
+    expect(
+      resolveTaskExecutionCwd(
+        {
+          id: "t-wt",
+          workspaces: [{ path: null }, { path: "/repo/wt-2" }],
+        },
+        "primary",
+        "/data/yuki",
+      ),
+    ).toBe("/repo/wt-2");
+    expect(
+      resolveTaskExecutionCwd(
+        {
+          id: "t-empty",
+          workspaces: [{ path: null }, { path: "   " }],
+        },
+        "primary",
+        "/data/yuki",
+      ),
+    ).toBeNull();
   });
 });

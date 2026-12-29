@@ -12,8 +12,112 @@ export class SessionRetirement {
    */
   readonly #owed = new Map<string, () => void>();
 
+  /** Conversations marked for deferred idle release while a run or open is in flight. */
+  readonly #deferredConversations = new Set<string>();
+
+  /** In-flight task/chat run count per conversation (covers the `#open()` -> `prompt()` window). */
+  readonly #activeRuns = new Map<string, number>();
+
+  /** In-flight `open`/`resume` call count per conversation. */
+  readonly #openingConversations = new Map<string, number>();
+
   constructor(state: SessionState) {
     this.#state = state;
+  }
+
+  /** Mark the start of an active run for `conversationId` (paired with `endRun`). */
+  beginRun(conversationId: string): void {
+    this.#activeRuns.set(
+      conversationId,
+      (this.#activeRuns.get(conversationId) ?? 0) + 1,
+    );
+  }
+
+  /** Mark the end of an active run for `conversationId`, honoring any deferred idle release. */
+  endRun(conversationId: string): void {
+    const next = (this.#activeRuns.get(conversationId) ?? 0) - 1;
+    if (next > 0) {
+      this.#activeRuns.set(conversationId, next);
+      return;
+    }
+    this.#activeRuns.delete(conversationId);
+    if (this.#deferredConversations.has(conversationId)) {
+      this.#flushDeferredConversation(conversationId);
+    }
+  }
+
+  /** Mark the start of an in-flight `open`/`resume` for `conversationId` (paired with `endOpen`). */
+  beginOpen(conversationId: string): void {
+    this.#openingConversations.set(
+      conversationId,
+      (this.#openingConversations.get(conversationId) ?? 0) + 1,
+    );
+  }
+
+  /** Mark the end of an in-flight `open`/`resume` for `conversationId`. */
+  endOpen(
+    conversationId: string,
+    options?: { readonly failed?: boolean | undefined },
+  ): void {
+    const next = (this.#openingConversations.get(conversationId) ?? 0) - 1;
+    if (next > 0) {
+      this.#openingConversations.set(conversationId, next);
+      return;
+    }
+    this.#openingConversations.delete(conversationId);
+    if (
+      options?.failed === true &&
+      this.#deferredConversations.has(conversationId)
+    ) {
+      this.#flushDeferredConversation(conversationId);
+    }
+  }
+
+  /** Flush any deferred idle release for `conversationId` if no run, open, or turn is active. */
+  flushDeferredRelease(conversationId: string): void {
+    if (this.#deferredConversations.has(conversationId)) {
+      this.#flushDeferredConversation(conversationId);
+    }
+  }
+
+  #hasPendingOpen(conversationId: string): boolean {
+    for (const id of this.#state.records.conversationIds(conversationId)) {
+      if (this.#state.lifecycle.pending(id)) {
+        return true;
+      }
+    }
+    for (const live of this.#state.live.values()) {
+      if (
+        live.record.conversationId === conversationId &&
+        live.record.purpose === "chat" &&
+        this.#state.lifecycle.pending(live.record.id)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #flushDeferredConversation(conversationId: string): void {
+    if (
+      (this.#activeRuns.get(conversationId) ?? 0) > 0 ||
+      (this.#openingConversations.get(conversationId) ?? 0) > 0 ||
+      this.#hasPendingOpen(conversationId)
+    ) {
+      return;
+    }
+    const matching = [...this.#state.live.values()].filter(
+      (one) =>
+        one.record.conversationId === conversationId &&
+        one.record.purpose === "chat",
+    );
+    if (matching.some((one) => one.running)) {
+      return;
+    }
+    this.#deferredConversations.delete(conversationId);
+    for (const one of matching) {
+      void this.#state.lifecycle.release(one);
+    }
   }
 
   /**
@@ -99,6 +203,50 @@ export class SessionRetirement {
   }
 
   /**
+   * Release idle chat processes for one conversation immediately and defer release of any
+   * currently running, opening, or active-run process until the run settles (`runOver` /
+   * `endRun`), preserving the persisted SQLite session row and `nativeId` (used when switching a
+   * leaf task `single -> swarm`). Never cancels an in-flight `#opening`.
+   */
+  async releaseConversationOnIdle(
+    conversationId: string,
+    options?: { readonly defer?: boolean | undefined },
+  ): Promise<void> {
+    const matching = [...this.#state.live.values()].filter(
+      (one) =>
+        one.record.conversationId === conversationId &&
+        one.record.purpose === "chat",
+    );
+    const hasRunning = matching.some((one) => one.running);
+    const hasOpening =
+      (this.#openingConversations.get(conversationId) ?? 0) > 0 ||
+      this.#hasPendingOpen(conversationId);
+    const hasActiveRun =
+      options?.defer === true ||
+      (this.#activeRuns.get(conversationId) ?? 0) > 0;
+
+    if (hasRunning || hasOpening || hasActiveRun) {
+      this.#deferredConversations.add(conversationId);
+      if (!hasOpening && !hasActiveRun) {
+        const idle = matching.filter((one) => !one.running);
+        await Promise.all(
+          idle.map(async (one) => {
+            await this.#state.lifecycle.release(one);
+          }),
+        );
+      }
+      return;
+    }
+
+    this.#deferredConversations.delete(conversationId);
+    await Promise.all(
+      matching.map(async (one) => {
+        await this.#state.lifecycle.release(one);
+      }),
+    );
+  }
+
+  /**
    * Release any open runtime processes belonging to a soft-deleted project (shared project
    * contexts, project chats, or tasks of the project), keeping persisted session rows intact.
    */
@@ -141,6 +289,7 @@ export class SessionRetirement {
    * stays where it is. Names the sessions that were cleared.
    */
   async clearConversation(conversationId: string): Promise<string[]> {
+    this.#deferredConversations.delete(conversationId);
     this.#state.lifecycle.cancelWhere(
       (record) =>
         record.conversationId === conversationId && record.purpose === "chat",
@@ -172,6 +321,9 @@ export class SessionRetirement {
     conversationId: string,
     sessionIds?: readonly string[],
   ): string[] {
+    if (sessionIds === undefined) {
+      this.#deferredConversations.delete(conversationId);
+    }
     this.#state.lifecycle.cancelWhere(
       (record) =>
         record.conversationId === conversationId &&
@@ -283,11 +435,20 @@ export class SessionRetirement {
    */
   runOver(sessionId: string): void {
     const owed = this.#owed.get(sessionId);
-    if (owed === undefined) {
-      return;
+    if (owed !== undefined) {
+      this.#owed.delete(sessionId);
+      owed();
     }
-    this.#owed.delete(sessionId);
-    owed();
+    const conversationId =
+      this.#state.live.get(sessionId)?.record.conversationId ??
+      this.#state.records.get(sessionId)?.conversationId ??
+      null;
+    if (
+      conversationId !== null &&
+      this.#deferredConversations.has(conversationId)
+    ) {
+      this.#flushDeferredConversation(conversationId);
+    }
   }
 
   /**
@@ -308,6 +469,9 @@ export class SessionRetirement {
   }
 
   async closeAll(): Promise<void> {
+    this.#deferredConversations.clear();
+    this.#activeRuns.clear();
+    this.#openingConversations.clear();
     this.#state.childWrites.flushAll();
     const pending = [...this.#owed];
     for (const [sessionId, owed] of pending) {

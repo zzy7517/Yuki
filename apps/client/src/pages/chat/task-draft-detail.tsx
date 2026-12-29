@@ -311,6 +311,12 @@ export function TaskDraftDetail(props: {
         at === 0 ? uiText(names.length > 1 ? "draftProjects" : "project2") : "",
       value: name,
     }));
+    if (data().executionMode === "swarm") {
+      items.push({
+        label: uiText("taskExecutionMode"),
+        value: uiText("swarmModeBadge"),
+      });
+    }
     const dispatch = data().dispatch;
     if (dispatch) {
       items.push({ label: uiText("executor"), value: dispatchLabel(dispatch) });

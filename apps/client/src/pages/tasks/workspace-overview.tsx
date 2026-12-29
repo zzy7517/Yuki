@@ -22,7 +22,7 @@ import { LinearStatusIcon } from "../../components/status-dot";
 
 import { uiText } from "../../i18n";
 import { justCompleted } from "../../services/completed";
-import { useHost } from "../../services/host";
+import { follow, useHost } from "../../services/host";
 import { clock24 } from "../../services/time-format";
 import {
   Empty,
@@ -65,9 +65,10 @@ import {
   type Stage,
 } from "./overview-model";
 import { TaskPinMark } from "./priority-badge";
-import { statusName, TaskGlyph } from "./status";
+import { statusName, TaskGlyph, TaskSwarmMark } from "./status";
 import { timingStats } from "./timing-model";
 import { TimingBoard, TimingStrip } from "./workspace-timing";
+import { activeSwarmTaskIds } from "../../services/swarms";
 
 const columnWidth = 1120;
 const compactRow = 60;
@@ -393,6 +394,11 @@ function OverviewRow(props: {
           >
             {task().title}
           </Label>
+          <TaskSwarmMark
+            executionMode={task().executionMode}
+            labeled={!props.compact}
+            testID={`overview-swarm-mark-${task().id}`}
+          />
           <TaskPinMark
             pinned={task().pinned}
             testID={`overview-pin-mark-${task().id}`}
@@ -473,6 +479,12 @@ export function TaskWorkspaceOverview(props: {
   onCreate?: (() => void) | undefined;
 }): JSX.Element {
   const host = useHost();
+  follow(() => (host.can("swarms.get") ? "swarms" : undefined));
+  const activeSwarms = computed((): ReadonlySet<string> | undefined =>
+    host.can("swarms.get")
+      ? activeSwarmTaskIds(host.list("swarms"))
+      : undefined,
+  );
   const phone = (): boolean => props.layout === "phone";
   const compact = (): boolean => props.layout !== "desktop";
   const now = signal(Date.now());
@@ -496,7 +508,7 @@ export function TaskWorkspaceOverview(props: {
     ),
   );
   const summary = computed(() =>
-    overviewOf(props.items, props.archived, questions(), day()),
+    overviewOf(props.items, props.archived, questions(), day(), activeSwarms()),
   );
   const filter = props.filter;
   const statistics = props.statistics;

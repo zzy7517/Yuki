@@ -5,9 +5,12 @@ import {
   type GlobalLeaderView,
   type InboxReview,
   type InteractionView,
+  type SwarmSummaryView,
+  type TaskExecutionMode,
 } from "@yuki/client-contracts";
 import type { useHost } from "./host";
 import { isOpenInboxRow } from "./inbox/order";
+import { compareSwarmsNewest, swarmAlertCopy } from "./swarms";
 
 interface Source {
   id: string;
@@ -36,8 +39,18 @@ export type Need = Source &
         body: string;
         backlog: boolean;
         executor: string;
+        executionMode?: TaskExecutionMode | undefined;
         conversationId: string;
         messageId: string;
+      }
+    | {
+        kind: "swarm";
+        swarmId: string;
+        taskId: string;
+        title: string;
+        body: string;
+        asks: number;
+        stalls: number;
       }
   );
 
@@ -122,7 +135,16 @@ export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
       question: q,
     } as const;
     if (task) {
-      actions.push({ ...decision, ...source(task) });
+      actions.push({
+        ...decision,
+        ...source(task),
+        ...(q.conversationId !== null && q.conversationId !== ""
+          ? { conversationId: q.conversationId }
+          : {}),
+        ...(q.replyId !== null && q.replyId !== ""
+          ? { messageId: q.replyId }
+          : {}),
+      });
     } else if (chat) {
       actions.push({
         ...decision,
@@ -228,11 +250,59 @@ export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
       body: draft.description,
       backlog: draftStatus(draft) === "backlog",
       executor: executor.name,
+      ...(draft.executionMode !== undefined
+        ? { executionMode: draft.executionMode }
+        : {}),
       origin: target.name,
       conversationId,
       messageId,
       ...(owner ? { taskId: owner.id } : {}),
     });
+  }
+  if (host.can("swarms.get")) {
+    const byTask = new Map<string, SwarmSummaryView>();
+    for (const swarm of host.list("swarms")) {
+      if (
+        swarm.done !== null ||
+        swarm.taskId === undefined ||
+        swarm.taskId === null ||
+        swarm.taskId === "" ||
+        (swarm.asks.length === 0 && swarm.stalls === 0)
+      ) {
+        continue;
+      }
+      const task = tasks.get(swarm.taskId);
+      if (!task || task.status === "done" || task.status === "later") {
+        continue;
+      }
+      const prev = byTask.get(task.id);
+      if (prev === undefined || compareSwarmsNewest(swarm, prev) < 0) {
+        byTask.set(task.id, swarm);
+      }
+    }
+    for (const [taskId, swarm] of byTask) {
+      const task = tasks.get(taskId);
+      if (!task) {
+        continue;
+      }
+      const copy = swarmAlertCopy(swarm.asks.length, swarm.stalls);
+      const taskSource = source(task);
+      actions.push({
+        kind: "swarm",
+        id: `swarm:${swarm.id}`,
+        at: swarm.updatedAt,
+        origin: taskSource.origin,
+        taskId: task.id,
+        swarmId: swarm.id,
+        title: copy.title,
+        body: copy.body,
+        asks: swarm.asks.length,
+        stalls: swarm.stalls,
+        ...(swarm.coordinatorConversationId !== ""
+          ? { conversationId: swarm.coordinatorConversationId }
+          : {}),
+      });
+    }
   }
   actions.sort(latest);
   results.sort(latest);

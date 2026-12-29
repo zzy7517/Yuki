@@ -305,6 +305,8 @@ export const OPERATION_ACTIONS = {
     "archive",
     "skipBugReview",
     "interrupt",
+    "stop",
+    "enableSwarm",
     "rerun",
     "unarchive",
     "addDependency",

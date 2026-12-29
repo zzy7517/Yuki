@@ -5,6 +5,7 @@ import {
   type MemberView,
   type NativeChildView,
   type ProjectView,
+  type SwarmSummaryMemberView,
   type ViewCore,
   executorOf,
   isExecutingRunStatus,
@@ -46,10 +47,21 @@ import {
   nativeChildStatusTone,
 } from "../services/native-child-status";
 import { taskExecutorRuntime, statusName } from "../services/task-facts";
-import { TaskPinMark, TaskGlyph } from "../components/task-marks";
+import {
+  TaskPinMark,
+  TaskSwarmMark,
+  TaskGlyph,
+} from "../components/task-marks";
 import { runStateText } from "../services/task-run-state";
-import { followSession, useHost } from "../services/host";
+import { follow, followSession, useHost } from "../services/host";
 import { projectsOf } from "../services/bindings";
+import { SwarmMemberDot } from "../components/swarm-dot";
+import {
+  findSwarmForTask,
+  hasActiveSwarmWork,
+  orderedSwarmWorkers,
+  type OrderedSwarmWorker,
+} from "../services/swarms";
 import {
   hint,
   UnreadPill,
@@ -109,7 +121,18 @@ export function ProjectWorkSummary(props: {
   tasks: BoardTaskView[];
 }): JSX.Element {
   const c = colors();
-  const active = computed(() => props.tasks.filter(running).length);
+  const host = useHost();
+  follow(() => (host.can("swarms.get") ? "swarms" : undefined));
+  const active = computed(() => {
+    const swarms = host.can("swarms.get") ? host.list("swarms") : [];
+    return props.tasks.filter(
+      (task) =>
+        running(task) ||
+        (task.status === "in_progress" &&
+          task.executionMode === "swarm" &&
+          hasActiveSwarmWork(findSwarmForTask(swarms, task.id))),
+    ).length;
+  });
   const problems = computed(() => props.tasks.filter(problem).length);
   // A folded project may have a chat replying even with no tasks executing.
   const summary = (): string =>
@@ -253,7 +276,8 @@ function taskChatWeight(unread: number, selected: boolean): 400 | 500 | 600 {
 /**
  * L2 child items nested under an active task row in the left sidebar:
  * 1) Task-workspace free chats (agent/runtime icon + chat name + running/unread)
- * 2) Task native subagents (linear status icon + gitBranch icon + name + non-completed status)
+ * 2) Task Swarm workers (live breathing dot + runtime mark + worker name + blocked tag)
+ * 3) Task native subagents (linear status icon + gitBranch icon + name + non-completed status)
  *
  * Clicking any L2 row jumps straight to the task and focuses its corresponding center tab.
  */
@@ -268,6 +292,7 @@ export function TaskL2Children(props: {
 }): JSX.Element {
   const c = colors();
   const host = useHost();
+  follow(() => (host.can("swarms.get") ? "swarms" : undefined));
   const taskSessionId = (): string | undefined =>
     sessionForTask(host, props.task);
   followSession(() =>
@@ -306,6 +331,13 @@ export function TaskL2Children(props: {
     props.task.runStatus === "failed"
       ? "stopped"
       : "completed";
+  const swarmWorkers = computed<readonly OrderedSwarmWorker[]>(() => {
+    if (!host.can("swarms.get") || props.task.executionMode !== "swarm") {
+      return [];
+    }
+    const swarm = findSwarmForTask(host.list("swarms"), props.task.id);
+    return swarm !== undefined ? orderedSwarmWorkers(swarm) : [];
+  });
   const subagents = computed<NativeChildView[]>(() => {
     const id = taskSessionId();
     if (id === undefined || id === "") {
@@ -316,7 +348,9 @@ export function TaskL2Children(props: {
     );
   });
   const hasAny = (): boolean =>
-    freeChats().length > 0 || subagents().length > 0;
+    freeChats().length > 0 ||
+    swarmWorkers().length > 0 ||
+    subagents().length > 0;
   const leftMargin = (): number => props.indent ?? space[48] + space[4];
   const rowHeight = (): 28 | 44 =>
     props.phone === true ? control.touch : control.md;
@@ -414,6 +448,107 @@ export function TaskL2Children(props: {
                     count={chat().unread}
                     roll
                   />
+                </If>
+              </View>
+            );
+          }}
+        </Each>
+        <Each
+          of={swarmWorkers()}
+          key={(entry) => entry.member.conversationId || entry.member.name}
+        >
+          {(entry, index) => {
+            const member = (): SwarmSummaryMemberView => entry().member;
+            const selected = (): boolean =>
+              props.selectedTask === props.task.id &&
+              props.taskLinks?.active(props.task.id, {
+                kind: "swarmWorker",
+                conversationId: member().conversationId,
+                memberName: member().name,
+              }) === true;
+            const canOpen = (): boolean => member().conversationId !== "";
+            const extraIndent = (): number =>
+              entry().depth >= 2 ? space[8] : 0;
+            return (
+              <View
+                testID={`project-task-swarm-worker-${props.task.id}-${member().conversationId || member().name}`}
+                role="button"
+                accessibilityLabel={member().name}
+                accessibilityState={{
+                  selected: selected(),
+                  disabled: !canOpen(),
+                }}
+                tooltip={
+                  props.phone === true ? undefined : hint(member().name, c)
+                }
+                onPress={() => {
+                  if (!canOpen()) {
+                    return;
+                  }
+                  props.taskLinks?.open(props.task.id, {
+                    kind: "swarmWorker",
+                    conversationId: member().conversationId,
+                    memberName: member().name,
+                  });
+                }}
+                focusVisibleStyle={focusRing(c(), "inset")}
+                hoverStyle={
+                  canOpen()
+                    ? {
+                        backgroundColor: selected()
+                          ? c().selected
+                          : c().selectedSoft,
+                      }
+                    : undefined
+                }
+                style={{
+                  ...row,
+                  ...hoverFade(),
+                  marginLeft: extraIndent(),
+                  paddingHorizontal: space[8],
+                  gap: space[4],
+                  height: rowHeight(),
+                  flexShrink: 0,
+                  cursor: canOpen() ? "pointer" : "default",
+                  borderRadius: radius.md,
+                  backgroundColor: selected() ? c().selected : "transparent",
+                }}
+              >
+                <SwarmMemberDot
+                  state={member().state}
+                  done={member().done}
+                  phaseIndex={index()}
+                  testID={`task-l2-swarm-dot-${member().name}`}
+                />
+                <If
+                  when={
+                    member().runtime !== "" && runtimeHasMark(member().runtime)
+                  }
+                >
+                  <RuntimeMark
+                    runtime={member().runtime}
+                    size={icon.sm}
+                    monochrome
+                  />
+                </If>
+                <Label
+                  variant="caption"
+                  tone={selected() ? "ink" : "mutedInk"}
+                  weight={selected() ? weight.medium : weight.regular}
+                  lines={1}
+                  style={{ flex: 1, minWidth: 0 }}
+                >
+                  {member().name}
+                </Label>
+                <If when={member().state === "blocked"}>
+                  <Label
+                    variant="caption"
+                    tone="warningInk"
+                    lines={1}
+                    style={{ flexShrink: 0 }}
+                  >
+                    {uiText("swarmStateBlocked")}
+                  </Label>
                 </If>
               </View>
             );
@@ -549,6 +684,30 @@ function ProjectTask(props: {
 }): JSX.Element {
   const c = colors();
   const host = useHost();
+  follow(() => (host.can("swarms.get") ? "swarms" : undefined));
+  const taskSwarm = computed(() =>
+    host.can("swarms.get") && props.task.executionMode === "swarm"
+      ? findSwarmForTask(host.list("swarms"), props.task.id)
+      : undefined,
+  );
+  const swarmActive = (): boolean =>
+    props.task.status === "in_progress" && hasActiveSwarmWork(taskSwarm());
+  const swarmNeedsAttention = (): boolean => {
+    if (
+      props.task.status === "done" ||
+      props.task.status === "cancelled" ||
+      props.task.status === "later"
+    ) {
+      return false;
+    }
+    const swarm = taskSwarm();
+    return (
+      swarm !== undefined &&
+      swarm.done === null &&
+      (swarm.asks.length > 0 || swarm.stalls > 0 || swarm.counts.blocked > 0)
+    );
+  };
+  const taskRunning = (): boolean => running(props.task) || swarmActive();
   const selected = (): boolean =>
     props.selectedTask === props.task.id &&
     props.taskLinks?.active(props.task.id, "main") === true;
@@ -558,14 +717,14 @@ function ProjectTask(props: {
   const hovered = signal(false);
   const focused = signal(false);
   const showMutedStatus = (): boolean =>
-    (props.task.status === "later" && !running(props.task)) ||
+    (props.task.status === "later" && !taskRunning()) ||
     props.task.status === "backlog" ||
     props.task.status === "done" ||
     props.task.status === "cancelled";
   // Quiet `later` tasks visually recede in the sidebar without folding or reordering,
   // while restoring full contrast on hover, keyboard focus, active task context, or a live run.
   const quietMark = (): boolean =>
-    !running(props.task) &&
+    !taskRunning() &&
     props.selectedTask !== props.task.id &&
     !hovered() &&
     !focused();
@@ -629,6 +788,7 @@ function ProjectTask(props: {
             count: replies,
           })
         : undefined,
+      swarmNeedsAttention() ? uiText("swarmNeedsYou") : undefined,
       state(),
     ]
       .filter(Boolean)
@@ -735,7 +895,7 @@ function ProjectTask(props: {
                 else={
                   <If
                     when={
-                      running(props.task) ||
+                      taskRunning() ||
                       (props.task.status === "in_progress" &&
                         problem(props.task))
                     }
@@ -752,7 +912,7 @@ function ProjectTask(props: {
                     <StatusDot
                       size={icon.sm}
                       color={problem(props.task) ? c().red : c().activityBlue}
-                      running={running(props.task)}
+                      running={taskRunning()}
                       failed={problem(props.task)}
                       testID={`task-status-dot-${props.task.id}`}
                     />
@@ -790,6 +950,11 @@ function ProjectTask(props: {
                 {props.task.title}
               </Label>
             </View>
+            <TaskSwarmMark
+              executionMode={props.task.executionMode}
+              selected={selected()}
+              testID={`task-swarm-mark-${props.task.id}`}
+            />
             <TaskPinMark
               pinned={props.task.pinned}
               selected={selected()}
@@ -851,6 +1016,22 @@ function ProjectTask(props: {
                   tone={problem(props.task) ? "red" : "warning"}
                 >
                   {state()}
+                </Label>
+              </View>
+            </If>
+            <If
+              when={
+                !problem(props.task) &&
+                props.task.status !== "in_review" &&
+                swarmNeedsAttention()
+              }
+            >
+              <View
+                testID={`task-swarm-attention-${props.task.id}`}
+                style={{ flexShrink: 0 }}
+              >
+                <Label variant="caption" tone="warningInk">
+                  {uiText("swarmNeedsYou")}
                 </Label>
               </View>
             </If>
@@ -992,9 +1173,11 @@ export function WorkingAgents(props: {
 }): JSX.Element {
   const host = useHost();
   const c = colors();
+  follow(() => (host.can("swarms.get") ? "swarms" : undefined));
   const workers = computed(() => {
     const byAgent = new Map<string, WorkingAgent>();
     const agents = new Map(host.agents().map((agent) => [agent.id, agent]));
+    const swarms = host.can("swarms.get") ? host.list("swarms") : [];
     const names = new Map<string, number>();
     for (const project of props.projects.values()) {
       if (!project.archived && project.kind !== "agent_home")
@@ -1036,12 +1219,16 @@ export function WorkingAgents(props: {
 
     if (props.onOpenTask) {
       for (const task of host.tasks()) {
+        const swarmActive =
+          task.status === "in_progress" &&
+          task.executionMode === "swarm" &&
+          hasActiveSwarmWork(findSwarmForTask(swarms, task.id));
         if (
           task.projectId === undefined ||
           task.projectId === null ||
           task.projectId === "" ||
           typeof task.archivedAt === "number" ||
-          !running(task)
+          (!running(task) && !swarmActive)
         ) {
           continue;
         }

@@ -991,7 +991,6 @@ describe("a direct chat", () => {
       expect(direct.commands.map((command) => command.name).sort()).toEqual([
         "compact",
         "ship",
-        "swarm",
       ]);
       const bob = await world.agent("Bob", "codex");
       const worker = await world.conversation(project.project.id, [bob.id]);
@@ -1001,7 +1000,6 @@ describe("a direct chat", () => {
         { conversationId: worker.id },
       );
       expect(response.commands.map((command) => command.name)).toEqual([
-        "swarm",
         "review",
       ]);
       const group = await world.legacyTopic(

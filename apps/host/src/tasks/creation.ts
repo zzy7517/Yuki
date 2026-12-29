@@ -6,6 +6,7 @@ import type { ProjectRecord } from "../projects";
 import type { ReviewAssignment } from "./worker-runtime";
 import type {
   TaskWorkspaceMode,
+  TaskExecutionMode,
   TaskDraftData,
   BoardTaskView,
   TaskBugReviewSpec,
@@ -29,6 +30,7 @@ export interface NewTaskInput {
   assignee: string;
   modelOverride?: string | undefined;
   dispatch?: BoardTaskView["dispatch"];
+  executionMode?: TaskExecutionMode | undefined;
   dependsOn?: readonly DependencyInput[] | undefined;
   /** Earlier tasks of the batch it waits for, by index. */
   after?: readonly number[] | undefined;
@@ -138,6 +140,9 @@ export function taskFromDraft(
     branchSlug: edits?.branchSlug ?? draft.branchSlug,
     description: edits?.description ?? draft.description,
     dispatch: draft.dispatch,
+    ...(draft.executionMode === "swarm"
+      ? { executionMode: draft.executionMode }
+      : {}),
     assignee,
     modelOverride: confirming
       ? confirmedModel(draft, assignee, edits.modelOverride)

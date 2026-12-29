@@ -5,6 +5,7 @@ import {
   sessionInputFromConversation,
   sessionTabId,
   subagentTabId,
+  swarmWorkerTabId,
   taskTabs,
 } from "../pages/chat/center-tabs-state";
 import type { useHost } from "../services/host";
@@ -13,9 +14,13 @@ function tabId(tab: TaskTab): string {
   if (tab === "main") {
     return MAIN_TAB_ID;
   }
-  return tab.kind === "session"
-    ? sessionTabId(tab.chat.id)
-    : subagentTabId(tab.sessionId, tab.child.id);
+  if (tab.kind === "session") {
+    return sessionTabId(tab.chat.id);
+  }
+  if (tab.kind === "swarmWorker") {
+    return swarmWorkerTabId(tab.conversationId);
+  }
+  return subagentTabId(tab.sessionId, tab.child.id);
 }
 
 export function createTaskLinks(
@@ -38,6 +43,12 @@ export function createTaskLinks(
       if (input) {
         tabs.openSession(input);
       }
+    } else if (tab.kind === "swarmWorker") {
+      tabs.openSwarmWorker({
+        taskId,
+        conversationId: tab.conversationId,
+        memberName: tab.memberName,
+      });
     } else {
       const detail = host.section<BoardTaskDetail>(`tasks.${taskId}`, "task");
       tabs.openSubagent({

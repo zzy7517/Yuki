@@ -27,28 +27,16 @@ export interface FreeChatList {
   statusNote: () => string | undefined;
   drag: ReturnType<typeof chatDrag>;
   draggable: () => boolean;
-  swarmChildren: ChatCatalog["swarmChildren"];
 }
 
 export function useFreeChatList(props: ChatSelection): FreeChatList {
   const text = useText();
   const catalog = useChatCatalog(props);
-  const {
-    freeChatChoices,
-    projects,
-    running,
-    recentAt,
-    swarmNestingFor,
-    swarmOf,
-    matchesSwarm,
-  } = catalog;
+  const { freeChatChoices, projects, running, recentAt } = catalog;
   const query = signal("");
   const chats = computed(() =>
     arrangeGroups(freeChatChoices(), groupsSortMode(), groupsOrder(), recentAt),
   );
-  const freeNesting = computed(() => swarmNestingFor(chats()));
-  const swarmChildren: ChatCatalog["swarmChildren"] = (conversationId) =>
-    freeNesting().childrenOf.get(conversationId) ?? [];
   const subtitleOf = (
     chat: ConversationSummary,
   ): { text: string; badge?: string | undefined } | undefined => {
@@ -66,12 +54,6 @@ export function useFreeChatList(props: ChatSelection): FreeChatList {
       if (name !== undefined && name !== "") {
         return { text: name };
       }
-    }
-    const swarm = swarmOf(chat.id);
-    if (swarm !== undefined && swarm.coordinatorConversationId !== chat.id) {
-      const title =
-        swarm.title.trim() !== "" ? swarm.title : uiText("swarmUntitled");
-      return { text: uiText("swarmMemberSubtitle", { title }) };
     }
     return undefined;
   };
@@ -106,18 +88,14 @@ export function useFreeChatList(props: ChatSelection): FreeChatList {
         return true;
       }
     }
-    return matchesSwarm(chat.id, key);
+    return false;
   };
 
   const filtered = computed(() => {
     const key = query().trim().toLowerCase();
-    if (key !== "") {
-      return chats().filter((chat) => searchMatches(chat, key));
-    }
-    const nested = freeNesting().nestedIds;
-    return nested.size === 0
-      ? chats()
-      : chats().filter((chat) => !nested.has(chat.id));
+    return key !== ""
+      ? chats().filter((chat) => searchMatches(chat, key))
+      : chats();
   });
   const unread = (): number => chatUnreadTotal(chats());
   const runningCount = (): number =>
@@ -147,6 +125,5 @@ export function useFreeChatList(props: ChatSelection): FreeChatList {
     statusNote,
     drag,
     draggable,
-    swarmChildren,
   };
 }

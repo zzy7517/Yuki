@@ -62,6 +62,8 @@ export interface SwarmSummaryMemberView {
 export interface SwarmSummaryView {
   id: string;
   title: string;
+  /** Owning task id for Task Swarm mode; null or absent on legacy swarms. */
+  taskId?: string | null;
   coordinatorConversationId: string;
   /** Non-killed members with non-empty conversationId. */
   conversationIds: string[];
@@ -80,6 +82,8 @@ export interface SwarmSummaryView {
 export interface SwarmInfoView {
   id: string;
   title: string;
+  /** Owning task id for Task Swarm mode; null or absent on legacy swarms. */
+  taskId?: string | null;
   coordinatorConversationId: string;
   /** Epoch milliseconds. */
   createdAt: number;
@@ -113,6 +117,8 @@ export interface SwarmMemberView {
   /** Non-archived channels this member is subscribed to. */
   channels: string[];
   workdir: string | null;
+  /** Git branch name for `share`/`branch` working copies; null or absent when inherited. */
+  branch?: string | null;
   /** Epoch milliseconds. */
   joinedAt: number;
 }
@@ -190,6 +196,8 @@ export type SwarmGetResult =
 
 export interface SwarmChangedEvent {
   swarmId: string;
+  /** Owning task id when this swarm belongs to a task. */
+  taskId?: string | null;
   conversationIds: string[];
 }
 

@@ -1,5 +1,6 @@
 import { colors, Label, space } from "../../ui";
 import { hasProjectChats } from "../../services/project-chats";
+import { hasActiveSwarmWork } from "../../services/swarms";
 import { type JSX, View } from "nsh";
 import { uiText } from "../../i18n";
 import { Composer } from "./composer";
@@ -54,8 +55,29 @@ export function ConversationComposer(view: ConversationViewProps): JSX.Element {
   const c = colors();
   const { links, ownCenterTarget } = view.chat.tabs;
   const workspace = links.composer(ownCenterTarget);
+  const isSwarmCoordinator = (): boolean =>
+    props.access?.kind === "task" &&
+    props.taskSession?.executionMode?.() === "swarm";
+  const swarmRunning = (): boolean =>
+    isSwarmCoordinator() &&
+    hasActiveSwarmWork(
+      view.chat.swarm.snapshot()?.swarm ?? view.chat.swarm.summary(),
+    );
+  const canStop = (): boolean => runningReplies() || swarmRunning();
+  const stopTaskSwarm = (): void => {
+    const taskId = props.taskSession?.taskId();
+    void host.action(async () => {
+      await (taskId !== undefined && taskId !== "" && host.can("tasks.stop")
+        ? host.call("tasks", "stop", { taskId })
+        : host.call("conversations", "stop", { conversationId: props.id }));
+    });
+  };
   const subtask = (): SubtaskTarget | undefined => {
-    if (props.access?.kind !== "task" || !host.can("tasks.createSubtask")) {
+    if (
+      props.access?.kind !== "task" ||
+      props.taskSession?.executionMode?.() === "swarm" ||
+      !host.can("tasks.createSubtask")
+    ) {
       return undefined;
     }
     const agentId = taskContext()?.executorId;
@@ -147,6 +169,12 @@ export function ConversationComposer(view: ConversationViewProps): JSX.Element {
           }
           blocked={composerBlock()}
           writing={runningReplies()}
+          stoppable={canStop()}
+          onStop={isSwarmCoordinator() ? stopTaskSwarm : undefined}
+          stopLabel={swarmRunning() ? uiText("swarmStopAll") : undefined}
+          stopTooltip={
+            swarmRunning() ? uiText("swarmStopAllShortcut") : undefined
+          }
           latest={timeline()?.messages.at(-1)}
           layout={props.layout}
           held={timeline()?.held ?? []}

@@ -10,7 +10,8 @@ import type { WorkspaceDraft } from "./center-tabs-state";
 import { activeReply } from "./member-status";
 
 /** An execution chat has its own id. Older notes only have a read-only task timeline.
- * A temporary task session runs independently in a task's working directory. */
+ * A temporary task session runs independently in a task's working directory.
+ * A Swarm worker chat belongs to a Task Swarm and opens inside its owning task's central tabs. */
 export type ConversationAccess =
   | { kind: "task"; writable: boolean }
   | { kind: "snapshot"; target: string }
@@ -18,6 +19,12 @@ export type ConversationAccess =
       kind: "temp";
       machineId?: string | undefined;
       draft?: WorkspaceDraft | undefined;
+    }
+  | {
+      kind: "swarmWorker";
+      taskId: string;
+      memberName: string;
+      writable: boolean;
     };
 
 export function conversationCapabilities(input: {
@@ -39,9 +46,10 @@ export function conversationCapabilities(input: {
   abilities?: ChatAbilities | undefined;
 }) {
   const { access, members, captain, archived, connected } = input;
-  // Abilities are said of an ordinary chat or temp session; an execution chat or read-only note has its own.
+  // Abilities are said of an ordinary chat, temp session, or Swarm worker; an execution chat or read-only note has its own.
   const temp = access?.kind === "temp";
-  const given = access && !temp ? undefined : input.abilities;
+  const swarmWorker = access?.kind === "swarmWorker";
+  const given = access && !temp && !swarmWorker ? undefined : input.abilities;
   // Ordinary single-agent conversations also have wire kind "group". (legacy)
   const legacyGroup = (!access || temp) && input.kind === "group";
   const snapshot = access?.kind === "snapshot";
@@ -49,7 +57,8 @@ export function conversationCapabilities(input: {
     input.readOnly !== true &&
     (!access ||
       (temp && !archived) ||
-      (access.kind === "task" && access.writable && members > 0 && !archived));
+      (access.kind === "task" && access.writable && members > 0 && !archived) ||
+      (swarmWorker && access.writable && members > 0 && !archived));
   const writable = compose && !archived && members > 0;
   const rewrite =
     input.readOnly !== true &&
@@ -61,6 +70,20 @@ export function conversationCapabilities(input: {
   const resetScope: ChatAbilities["reset"] = access
     ? "none"
     : (given?.reset ?? legacyReset);
+  let retry: "turn" | "rewind" | "none" = "none";
+  if (connected && writable) {
+    if (given) {
+      if ((!access || temp || swarmWorker) && given.retry) {
+        retry = "turn";
+      } else if (!swarmWorker && given.edit) {
+        retry = "rewind";
+      }
+    } else if (members === 1 && captain !== true && input.retry) {
+      retry = "turn";
+    } else if (rewrite) {
+      retry = "rewind";
+    }
+  }
   return {
     /** Other agents can be addressed in this chat (and so several may answer). */
     group: given
@@ -81,6 +104,7 @@ export function conversationCapabilities(input: {
     edit: rewrite && connected && !archived,
     reset:
       !temp &&
+      !swarmWorker &&
       input.readOnly !== true &&
       (given
         ? !access && resetScope !== "none" && input.reset
@@ -90,7 +114,7 @@ export function conversationCapabilities(input: {
     commands:
       input.readOnly !== true &&
       (given
-        ? (!access || temp) && !archived && given.slash
+        ? (!access || temp || swarmWorker) && !archived && given.slash
         : // legacy
           input.direct !== true &&
           legacyGroup &&
@@ -98,21 +122,7 @@ export function conversationCapabilities(input: {
           captain !== true &&
           !archived &&
           input.reset),
-    retry:
-      !connected || !writable
-        ? "none"
-        : given
-          ? (!access || temp) && given.retry
-            ? "turn"
-            : given.edit
-              ? "rewind"
-              : "none"
-          : // legacy
-            members === 1 && captain !== true && input.retry
-            ? "turn"
-            : rewrite
-              ? "rewind"
-              : "none",
+    retry,
     task: access?.kind === "task",
   } as const;
 }

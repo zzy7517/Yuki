@@ -1,5 +1,6 @@
 import type {
   TaskDraftStatus,
+  TaskExecutionMode,
   TaskBugReviewSpec,
   TaskWorkspaceMode,
   BoardTaskStatus,
@@ -42,6 +43,11 @@ export interface TaskDraftData {
    * field. New drafts omit it and the host resolves the workspace mode from the target directory.
    */
   workspace?: TaskWorkspaceMode | undefined;
+  /**
+   * Execution mode proposed by the global Leader (`"single"` when absent, or `"swarm"`).
+   * Preserved across draft confirmation and immediate creation; not editable in `TaskDraftEdits`.
+   */
+  executionMode?: TaskExecutionMode | undefined;
   /**
    * Where the task goes on the board once confirmed, as the agent proposed it: `todo` starts its
    * first run at once, `backlog` only puts it on the board, to start when the user moves it to
@@ -102,6 +108,8 @@ export interface TaskDraftData {
  */
 export interface TaskCardData {
   dispatch?: TaskDispatch;
+  /** Execution mode carried onto the chat task card; absent reads as `"single"`. */
+  executionMode?: TaskExecutionMode | undefined;
   taskId: string;
   number: number;
   title: string;
@@ -254,6 +262,8 @@ export interface TaskResults {
   discardDraft: { message: MessageView };
   skipBugReview: { task: BoardTaskDetail };
   interrupt: { task: BoardTaskDetail };
+  stop: { task: BoardTaskDetail; stoppedWorkers: string[] };
+  enableSwarm: { task: BoardTaskDetail };
   rerun: { task: BoardTaskDetail; run: TaskRunView };
   addDependency: { task: BoardTaskDetail };
   removeDependency: { task: BoardTaskDetail };

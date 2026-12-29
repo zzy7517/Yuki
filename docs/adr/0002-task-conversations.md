@@ -7,6 +7,8 @@
 ## 背景
 
 > **2026-12-17 的更新（[ADR-0004](0004-project-leader-shared-context.md)）。** 规则原样有效。任务执行会话照旧是独立的：自己的 Session、工作树、重试、停止和汇报，不参与项目里的共享上下文，也不受「一个智能体只在一条聊天里工作」的约束。这一篇里的「普通单聊」现在读作「自由聊天和项目的聊天」；「只有执行者回复」不变。
+>
+> **2026-12-29 的更新（[ADR-0014](0014-task-swarm-mode.md)）。** 当叶子任务启用 Swarm 模式（`execution_mode = 'swarm'`）时，该任务执行会话即 Swarm Coordinator，额外挂载 `swarm_*` MCP 工具：其普通协调轮次结束（含仅调用 Swarm 工具的轮次）保持 `in_progress`，不再自动转入 `in_review`；仅在发布 `[done] <summary>`、调用 `finish_task` 或由用户在 SwarmPanel 结束时同步转入 `in_review`；停止操作（`tasks.stop` / `conversations.stop`）会同时停止 Coordinator 与全部活跃 Swarm 工作者。普通单执行者任务的既有规则不变。
 
 用户点进任务卡片，想看到智能体做了什么，并在原来的上下文里继续问。过去，任务评论、执行日志和聊天消息分别处理同一段交流。智能体先用 `finish_task` 汇报，再输出一段相似的回答，用户就会看到两遍。在汇报后、运行时退出前发送的追问，还可能被送进已经结束工作的那一轮。
 

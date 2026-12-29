@@ -6,7 +6,8 @@ import type {
 export type TaskTab =
   | "main"
   | { kind: "session"; chat: ConversationSummary }
-  | { kind: "subagent"; sessionId: string; child: NativeChildView };
+  | { kind: "subagent"; sessionId: string; child: NativeChildView }
+  | { kind: "swarmWorker"; conversationId: string; memberName: string };
 
 export interface TaskLinks {
   /** The working-agents list returns to the task without changing its tab. */

@@ -11,6 +11,7 @@ import type {
 import { colorScheme, mount, signal, Storage, Text, View } from "nsh";
 import { NotificationHost } from "../../src/components/notifications";
 import { useComposerSlash } from "../../src/pages/chat/composer-slash";
+import { Conversation } from "../../src/pages/chat/conversation";
 import { ConversationTimeline } from "../../src/pages/chat/conversation-timeline";
 import { SwarmPanel } from "../../src/pages/chat/swarm/swarm-panel";
 import { SwarmStrip } from "../../src/pages/chat/swarm/swarm-strip";
@@ -149,64 +150,253 @@ const conversations: ConversationSummary[] = [
 function makeInitialSnapshot(
   withAsks: boolean,
   titleOverride?: string,
+  options?: {
+    taskId?: string | null;
+    zeroWorkers?: boolean;
+    manyPosts?: boolean;
+    longTailPost?: boolean;
+    shortInitial?: boolean;
+  },
 ): SwarmSnapshotView {
-  const posts: SwarmPostView[] = [
-    {
-      seq: 50,
-      agent: "coordinator",
-      text: "@api audit token verification and report back",
-      time: minutes(15),
-      to: ["api"],
-      kind: "brief",
-      refs: [],
-    },
-    {
-      seq: 51,
-      agent: "coordinator",
-      text: "@shard-1 check rate limiter edge cases too",
-      time: minutes(15) + 30_000,
-      to: ["shard-1"],
-      kind: "brief",
-      refs: [],
-    },
-    {
-      seq: 52,
-      agent: "api",
-      text: withAsks
-        ? "@you should we keep legacy cookie fallback for v1?"
-        : "@coordinator checked token parser, looks clean",
-      time: minutes(10),
-      to: withAsks ? ["you"] : ["coordinator"],
-      refs: [51],
-    },
-    {
-      seq: 53,
-      agent: "shard-1",
-      text: "[done] @coordinator finished rate-limiter checks",
-      time: minutes(6),
-      to: ["coordinator"],
-      kind: "done",
-      refs: [],
-    },
-    {
-      seq: 54,
-      agent: "web",
-      text: "@web-css align login error banner spacing",
-      time: minutes(4),
-      to: ["web-css"],
-      channel: "design",
-      refs: [],
-    },
-    {
-      seq: 55,
-      agent: "web-css",
-      text: "@web checked #51 and earlier note #12 in design thread",
-      time: minutes(2),
-      to: ["web"],
-      channel: "design",
-      refs: [51, 12],
-    },
-  ];
+  const zeroWorkers = options?.zeroWorkers === true;
+  const manyPosts = options?.manyPosts === true;
+  const longTailPost = options?.longTailPost === true;
+  const shortInitial = options?.shortInitial === true;
+  let posts: SwarmPostView[] = [];
+  if (!zeroWorkers && shortInitial) {
+    posts = [
+      {
+        seq: 50,
+        agent: "api",
+        text: "Short initial post #50",
+        time: minutes(10),
+        to: ["coordinator"],
+        refs: [],
+      },
+      {
+        seq: 51,
+        agent: "web",
+        text: "Short initial post #51",
+        time: minutes(8),
+        to: ["coordinator"],
+        refs: [],
+      },
+    ];
+  } else if (!zeroWorkers && manyPosts) {
+    posts = Array.from({ length: 26 }, (_, idx) => {
+      const seq = 50 + idx;
+      const longTailText = Array.from(
+        { length: 14 },
+        (_line, line) =>
+          `Expanded tall post #75 detail line ${String(line + 1)} verifying bottom follow on expand`,
+      ).join("\n");
+      let text = `Board update #${String(seq)} verifying auto-scroll to latest post`;
+      if (seq === 75) {
+        text = longTailPost
+          ? longTailText
+          : "Board update #75 verifying auto-scroll to latest post, see #50";
+      }
+      return {
+        seq,
+        agent: idx % 2 === 0 ? "api" : "web",
+        text,
+        time: minutes(30 - idx),
+        to: ["coordinator"],
+        ...(idx === 20 || idx === 21 ? { channel: "design" } : {}),
+        refs: seq === 75 && !longTailPost ? [50] : [],
+      };
+    });
+  } else if (!zeroWorkers) {
+    posts = [
+      {
+        seq: 50,
+        agent: "coordinator",
+        text: "@api audit token verification and report back",
+        time: minutes(15),
+        to: ["api"],
+        kind: "brief",
+        refs: [],
+      },
+      {
+        seq: 51,
+        agent: "coordinator",
+        text: "@shard-1 check rate limiter edge cases too",
+        time: minutes(15) + 30_000,
+        to: ["shard-1"],
+        kind: "brief",
+        refs: [],
+      },
+      {
+        seq: 52,
+        agent: "api",
+        text: withAsks
+          ? "@you should we keep legacy cookie fallback for v1?"
+          : "@coordinator checked token parser, looks clean",
+        time: minutes(10),
+        to: withAsks ? ["you"] : ["coordinator"],
+        refs: [51],
+      },
+      {
+        seq: 53,
+        agent: "shard-1",
+        text: "[done] @coordinator finished rate-limiter checks",
+        time: minutes(6),
+        to: ["coordinator"],
+        kind: "done",
+        refs: [],
+      },
+      {
+        seq: 54,
+        agent: "web",
+        text: "@web-css align login error banner spacing",
+        time: minutes(4),
+        to: ["web-css"],
+        channel: "design",
+        refs: [],
+      },
+      {
+        seq: 55,
+        agent: "web-css",
+        text: "@web checked #51 and earlier note #12 in design thread",
+        time: minutes(2),
+        to: ["web"],
+        channel: "design",
+        refs: [51, 12],
+      },
+    ];
+  }
+  const coordinatorMember: SwarmSnapshotView["members"][number] = {
+    name: "coordinator",
+    role: "coordinator",
+    conversationId: "conv-coord",
+    agentId: "ada",
+    runtime: "claude",
+    model: "claude:claude-sonnet-4",
+    parent: null,
+    group: null,
+    state: "waiting",
+    done: false,
+    posts: zeroWorkers ? 0 : 1,
+    lastPostAt: zeroWorkers ? null : minutes(15),
+    activity: null,
+    unread: 0,
+    brief: null,
+    channels: [],
+    workdir: null,
+    joinedAt: minutes(20),
+  };
+  const members: SwarmSnapshotView["members"] = zeroWorkers
+    ? [coordinatorMember]
+    : [
+        coordinatorMember,
+        {
+          name: "api",
+          role: "worker",
+          conversationId: "conv-api",
+          agentId: "bo",
+          runtime: "codex",
+          model: "codex:gpt-5",
+          parent: "coordinator",
+          group: null,
+          state: "working",
+          done: false,
+          posts: 3,
+          lastPostAt: minutes(10),
+          activity: "Auditing token verifier",
+          unread: 2,
+          brief: "Audit auth routes",
+          channels: [],
+          workdir: "/workspace/site/.worktrees/api",
+          branch: "swarm/api-auth",
+          joinedAt: minutes(19),
+        },
+        {
+          name: "shard-1",
+          role: "worker",
+          conversationId: "conv-shard-1",
+          agentId: "ada",
+          runtime: "claude",
+          model: "claude:claude-sonnet-4",
+          parent: "coordinator",
+          group: "shard",
+          state: "waiting",
+          done: true,
+          posts: 1,
+          lastPostAt: minutes(6),
+          activity: null,
+          unread: 0,
+          brief: "Audit rate limiter",
+          channels: [],
+          workdir: null,
+          joinedAt: minutes(18),
+        },
+        {
+          name: "web",
+          role: "worker",
+          conversationId: "conv-web",
+          agentId: "ada",
+          runtime: "claude",
+          model: "claude:claude-sonnet-4",
+          parent: "coordinator",
+          group: null,
+          state: withAsks ? "blocked" : "waiting",
+          done: false,
+          posts: 1,
+          lastPostAt: minutes(4),
+          activity: null,
+          unread: 0,
+          brief: "Review login UI",
+          channels: ["design"],
+          workdir: null,
+          joinedAt: minutes(17),
+        },
+        {
+          name: "web-css",
+          role: "worker",
+          conversationId: "conv-web-css",
+          agentId: "ada",
+          runtime: "claude",
+          model: "claude:claude-sonnet-4",
+          parent: "web",
+          group: null,
+          state: "waiting",
+          done: false,
+          posts: 1,
+          lastPostAt: minutes(2),
+          activity: null,
+          unread: 0,
+          brief: "Polish banner spacing",
+          channels: ["design"],
+          workdir: null,
+          joinedAt: minutes(16),
+        },
+        {
+          name: "old-helper",
+          role: "worker",
+          conversationId: "conv-old",
+          agentId: "bo",
+          runtime: "codex",
+          model: "codex:gpt-5",
+          parent: "coordinator",
+          group: null,
+          state: "killed",
+          done: false,
+          posts: 0,
+          lastPostAt: null,
+          activity: null,
+          unread: 0,
+          brief: "Retired helper",
+          channels: [],
+          workdir: null,
+          joinedAt: minutes(15),
+        },
+      ];
+  let total = 650;
+  if (zeroWorkers) {
+    total = 0;
+  } else if (manyPosts || shortInitial) {
+    total = posts.length;
+  }
   return {
     etag: "etag-1",
     me: "coordinator",
@@ -216,174 +406,74 @@ function makeInitialSnapshot(
         titleOverride !== undefined && titleOverride !== ""
           ? titleOverride
           : "Auth hardening",
+      ...(options?.taskId !== undefined ? { taskId: options.taskId } : {}),
       coordinatorConversationId: "conv-coord",
       createdAt: minutes(20),
       updatedAt: minutes(2),
       done: null,
-      counts: {
-        members: 5,
-        working: 1,
-        waiting: withAsks ? 1 : 2,
-        blocked: withAsks ? 1 : 0,
-        starting: 1,
-        stopped: 0,
-        done: 1,
-        workers: 4,
-      },
-      stalls: 1,
-      asks: withAsks ? [52] : [],
+      counts: zeroWorkers
+        ? {
+            members: 1,
+            working: 0,
+            waiting: 1,
+            blocked: 0,
+            starting: 0,
+            stopped: 0,
+            done: 0,
+            workers: 0,
+          }
+        : {
+            members: 5,
+            working: 1,
+            waiting: withAsks ? 1 : 2,
+            blocked: withAsks ? 1 : 0,
+            starting: 1,
+            stopped: 0,
+            done: 1,
+            workers: 4,
+          },
+      stalls: zeroWorkers ? 0 : 1,
+      asks: !zeroWorkers && withAsks ? [52] : [],
     },
-    members: [
-      {
-        name: "coordinator",
-        role: "coordinator",
-        conversationId: "conv-coord",
-        agentId: "ada",
-        runtime: "claude",
-        model: "claude:claude-sonnet-4",
-        parent: null,
-        group: null,
-        state: "waiting",
-        done: false,
-        posts: 1,
-        lastPostAt: minutes(15),
-        activity: null,
-        unread: 0,
-        brief: null,
-        channels: [],
-        workdir: null,
-        joinedAt: minutes(20),
-      },
-      {
-        name: "api",
-        role: "worker",
-        conversationId: "conv-api",
-        agentId: "bo",
-        runtime: "codex",
-        model: "codex:gpt-5",
-        parent: "coordinator",
-        group: null,
-        state: "working",
-        done: false,
-        posts: 3,
-        lastPostAt: minutes(10),
-        activity: "Auditing token verifier",
-        unread: 2,
-        brief: "Audit auth routes",
-        channels: [],
-        workdir: null,
-        joinedAt: minutes(19),
-      },
-      {
-        name: "shard-1",
-        role: "worker",
-        conversationId: "conv-shard-1",
-        agentId: "ada",
-        runtime: "claude",
-        model: "claude:claude-sonnet-4",
-        parent: "coordinator",
-        group: "shard",
-        state: "waiting",
-        done: true,
-        posts: 1,
-        lastPostAt: minutes(6),
-        activity: null,
-        unread: 0,
-        brief: "Audit rate limiter",
-        channels: [],
-        workdir: null,
-        joinedAt: minutes(18),
-      },
-      {
-        name: "web",
-        role: "worker",
-        conversationId: "conv-web",
-        agentId: "ada",
-        runtime: "claude",
-        model: "claude:claude-sonnet-4",
-        parent: "coordinator",
-        group: null,
-        state: withAsks ? "blocked" : "waiting",
-        done: false,
-        posts: 1,
-        lastPostAt: minutes(4),
-        activity: null,
-        unread: 0,
-        brief: "Review login UI",
-        channels: ["design"],
-        workdir: null,
-        joinedAt: minutes(17),
-      },
-      {
-        name: "web-css",
-        role: "worker",
-        conversationId: "conv-web-css",
-        agentId: "ada",
-        runtime: "claude",
-        model: "claude:claude-sonnet-4",
-        parent: "web",
-        group: null,
-        state: "waiting",
-        done: false,
-        posts: 1,
-        lastPostAt: minutes(2),
-        activity: null,
-        unread: 0,
-        brief: "Polish banner spacing",
-        channels: ["design"],
-        workdir: null,
-        joinedAt: minutes(16),
-      },
-      {
-        name: "old-helper",
-        role: "worker",
-        conversationId: "conv-old",
-        agentId: "bo",
-        runtime: "codex",
-        model: "codex:gpt-5",
-        parent: "coordinator",
-        group: null,
-        state: "killed",
-        done: false,
-        posts: 0,
-        lastPostAt: null,
-        activity: null,
-        unread: 0,
-        brief: "Retired helper",
-        channels: [],
-        workdir: null,
-        joinedAt: minutes(15),
-      },
-    ],
+    members,
     posts,
-    total: 650,
-    edges: [
-      { from: "coordinator", to: "api", count: 2, last: 51 },
-      { from: "api", to: withAsks ? "you" : "coordinator", count: 1, last: 52 },
-      { from: "shard-1", to: "coordinator", count: 1, last: 53 },
-      { from: "web", to: "web-css", count: 1, last: 54 },
-      { from: "web-css", to: "web", count: 1, last: 55 },
-    ],
-    channels: [{ name: "design" }],
-    plan: {
-      goal: {
-        title: "Harden authentication flow",
-        line: "Verify JWT validation, rate limits, and error banners.",
-      },
-      tasks: {
-        api: "Audit token verifier routes",
-        shard: "Run shard group rate-limit suite",
-        web: "Check login form error banner",
-      },
-      threads: [
-        {
-          id: "backend",
-          title: "Backend",
-          goal: "API & rate limiting",
-          tasks: ["api", "shard"],
+    total,
+    edges: zeroWorkers
+      ? []
+      : [
+          { from: "coordinator", to: "api", count: 2, last: 51 },
+          {
+            from: "api",
+            to: withAsks ? "you" : "coordinator",
+            count: 1,
+            last: 52,
+          },
+          { from: "shard-1", to: "coordinator", count: 1, last: 53 },
+          { from: "web", to: "web-css", count: 1, last: 54 },
+          { from: "web-css", to: "web", count: 1, last: 55 },
+        ],
+    channels: zeroWorkers ? [] : [{ name: "design" }],
+    plan: zeroWorkers
+      ? null
+      : {
+          goal: {
+            title: "Harden authentication flow",
+            line: "Verify JWT validation, rate limits, and error banners.",
+          },
+          tasks: {
+            api: "Audit token verifier routes",
+            shard: "Run shard group rate-limit suite",
+            web: "Check login form error banner",
+          },
+          threads: [
+            {
+              id: "backend",
+              title: "Backend",
+              goal: "API & rate limiting",
+              tasks: ["api", "shard"],
+            },
+          ],
         },
-      ],
-    },
   };
 }
 
@@ -391,6 +481,9 @@ function summaryFromSnapshot(snapshot: SwarmSnapshotView): SwarmSummaryView {
   return {
     id: snapshot.swarm.id,
     title: snapshot.swarm.title,
+    ...(snapshot.swarm.taskId !== undefined
+      ? { taskId: snapshot.swarm.taskId }
+      : {}),
     coordinatorConversationId: snapshot.swarm.coordinatorConversationId,
     conversationIds: snapshot.members
       .filter((member) => member.state !== "killed")
@@ -576,6 +669,12 @@ function SwarmPanelFixture(props: {
   const legacy = scenario === "legacy";
   const readOnly = scenario === "readonly";
   const noAsks = scenario === "no-asks";
+  const taskEager = scenario === "task-eager";
+  const boardScroll = scenario === "board-scroll";
+  const boardScrollExpand = scenario === "board-scroll-expand";
+  const boardScrollUp = scenario === "board-scroll-up";
+  const boardScrollShort = scenario === "board-scroll-short";
+  const ordinaryChat = scenario === "ordinary-chat";
   const noticesMode = scenario === "notices";
   const slashGuardMode = scenario === "slash-guard";
 
@@ -638,7 +737,14 @@ function SwarmPanelFixture(props: {
   const openedChat = signal("");
   const mounted = signal(true);
   const active = signal(true);
-  let snapshotState = makeInitialSnapshot(!noAsks, title);
+  let snapshotState = makeInitialSnapshot(!noAsks && !taskEager, title, {
+    ...(taskEager ? { taskId: "t-swarm", zeroWorkers: true } : {}),
+    ...(boardScroll || boardScrollExpand || boardScrollUp
+      ? { manyPosts: true }
+      : {}),
+    ...(boardScrollExpand ? { longTailPost: true } : {}),
+    ...(boardScrollShort ? { shortInitial: true } : {}),
+  });
   let socketEvents: SocketEvents | undefined = undefined;
   let unchangedMode = false;
   let failPost = false;
@@ -663,6 +769,35 @@ function SwarmPanelFixture(props: {
               sections: { list: conversations },
               revisions: {},
             },
+            ...(ordinaryChat
+              ? {
+                  "conversations.conv-coord": {
+                    sections: {
+                      info: {
+                        id: "conv-coord",
+                        projectId: "p-site",
+                        kind: "group",
+                        name: "Login audit",
+                        archived: false,
+                        stewardId: "ada",
+                        readSeq: 1,
+                        createdAt: minutes(20),
+                        updatedAt: minutes(1),
+                      },
+                      members: [
+                        {
+                          agentId: "ada",
+                          sessionId: null,
+                          lastSeq: 1,
+                          status: "idle",
+                        },
+                      ],
+                      timeline: { messages: [], held: [], hasMore: false },
+                    },
+                    revisions: {},
+                  },
+                }
+              : {}),
             inbox: { sections: { list: [] }, revisions: {} },
             tasks: { sections: { list: [] }, revisions: {} },
             ...(legacy
@@ -678,8 +813,117 @@ function SwarmPanelFixture(props: {
           },
         }),
       );
+      const liveTimers: ReturnType<typeof setTimeout>[] = [];
+      const emitLivePost = (text: string): void => {
+        version += 1;
+        const nextSeq = (snapshotState.posts.at(-1)?.seq ?? 55) + 1;
+        snapshotState = {
+          ...snapshotState,
+          etag: `etag-${String(version)}`,
+          posts: [
+            ...snapshotState.posts,
+            {
+              seq: nextSeq,
+              agent: "api",
+              text,
+              time: now,
+              to: ["coordinator"],
+              refs: [],
+            },
+          ],
+          total: snapshotState.total + 1,
+          swarm: {
+            ...snapshotState.swarm,
+            title: "Auth hardening v2",
+            updatedAt: now,
+          },
+        };
+        events.message(
+          JSON.stringify({
+            type: "event",
+            target: "swarms",
+            name: "swarm_changed",
+            data: {
+              swarmId: "sw-site",
+              conversationIds: ["conv-coord", "conv-api"],
+            },
+          }),
+        );
+      };
+      if (scenario === "board-scroll") {
+        // Push two live arrivals on deterministic fake-clock timestamps while Board stays open:
+        // #76 is intentionally multi-line (>48px) to prove tall growth does not unpin auto-follow;
+        // #77 arrives after the test jumps to #50 to prove `#ref` jump pauses auto-follow.
+        liveTimers.push(
+          setTimeout(() => {
+            emitLivePost(
+              "@coordinator tall live post #76 line 1\nline 2 verification\nline 3 verification\nline 4 verification",
+            );
+          }, 600),
+          setTimeout(() => {
+            emitLivePost("@coordinator later live post #77 after ref jump");
+          }, 1600),
+        );
+      }
+      if (scenario === "board-scroll-up") {
+        liveTimers.push(
+          setTimeout(() => {
+            emitLivePost("@coordinator live post #76 while scrolled up");
+          }, 600),
+          setTimeout(() => {
+            emitLivePost("@coordinator live post #77 after re-pinning");
+          }, 1600),
+        );
+      }
+      if (scenario === "board-scroll-short") {
+        liveTimers.push(
+          setTimeout(() => {
+            version += 1;
+            const burst: SwarmPostView[] = Array.from(
+              { length: 24 },
+              (_, idx) => {
+                const seq = 52 + idx;
+                return {
+                  seq,
+                  agent: idx % 2 === 0 ? "api" : "web",
+                  text: `Burst post #${String(seq)} growing short board past viewport`,
+                  time: now + idx * 1000,
+                  to: ["coordinator"],
+                  refs: [],
+                };
+              },
+            );
+            snapshotState = {
+              ...snapshotState,
+              etag: `etag-${String(version)}`,
+              posts: [...snapshotState.posts, ...burst],
+              total: snapshotState.total + burst.length,
+              swarm: { ...snapshotState.swarm, updatedAt: now },
+            };
+            events.message(
+              JSON.stringify({
+                type: "event",
+                target: "swarms",
+                name: "swarm_changed",
+                data: {
+                  swarmId: "sw-site",
+                  conversationIds: ["conv-coord", "conv-api"],
+                },
+              }),
+            );
+          }, 500),
+          setTimeout(() => {
+            emitLivePost("@coordinator post #76 after user scrolled up");
+          }, 1400),
+        );
+      }
+
       return {
-        close: noop,
+        close: () => {
+          for (const timer of liveTimers) {
+            clearTimeout(timer);
+          }
+        },
         send: (raw) => {
           const parsed: unknown = JSON.parse(raw);
           if (!isRecord(parsed) || typeof parsed.op !== "string") {
@@ -920,14 +1164,30 @@ function SwarmPanelFixture(props: {
               </View>
 
               <If when={mounted()}>
-                <SwarmShell
-                  host={host}
-                  phone={resolvedLayout === "phone"}
-                  active={active}
-                  onOpenConversation={(id) => {
-                    openedChat.set(id);
-                  }}
-                />
+                <If
+                  when={ordinaryChat}
+                  else={
+                    <SwarmShell
+                      host={host}
+                      phone={resolvedLayout === "phone"}
+                      active={active}
+                      onOpenConversation={(id) => {
+                        openedChat.set(id);
+                      }}
+                    />
+                  }
+                >
+                  <View style={{ flex: 1 }}>
+                    <Conversation
+                      id="conv-coord"
+                      layout={resolvedLayout}
+                      onTask={noop}
+                      onRelatedTask={noop}
+                      onAccessLost={noop}
+                      onCloseTask={noop}
+                    />
+                  </View>
+                </If>
               </If>
             </View>
             <NotificationHost />

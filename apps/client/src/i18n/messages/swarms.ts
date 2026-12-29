@@ -29,8 +29,8 @@ export const swarmsMessages = {
   swarmEnd: ["End swarm", "结束蜂群"],
   swarmEndConfirmTitle: ["End this swarm?", "结束这个蜂群？"],
   swarmEndConfirmBody: [
-    "Marks the swarm finished and stops waiting for updates. Member chats stay open.",
-    "将蜂群标记为已完成并停止继续跟进。成员聊天仍会保留。",
+    "Marks the swarm finished, stops active workers, and moves the task to In review. Member chats stay viewable.",
+    "将蜂群标记为已完成、停止活动成员，并将任务移入审核中。成员聊天仍可查看。",
   ],
   swarmEndedToast: ["Swarm ended", "蜂群已结束"],
   swarmStallAlertOne: [
@@ -101,15 +101,53 @@ export const swarmsMessages = {
     "Open {{name}}'s chat from graph",
     "从关系图打开 {{name}} 的聊天",
   ],
-  swarmExpandMembers: [
-    "Show {{count}} swarm members",
-    "展开 {{count}} 个蜂群成员",
+  swarmModeBadge: ["Swarm", "蜂群"],
+  taskExecutionMode: ["Execution mode", "执行模式"],
+  taskEnableSwarm: ["Switch to Swarm mode", "切换为蜂群模式"],
+  taskEnableSwarmConfirmTitle: [
+    "Switch task to Swarm mode?",
+    "将任务切换为蜂群模式？",
   ],
-  swarmFoldMembers: [
-    "Hide {{count}} swarm members",
-    "收起 {{count}} 个蜂群成员",
+  taskEnableSwarmConfirmBody: [
+    "This task becomes a Swarm coordinator that can spawn workers. Once enabled, it cannot switch back to single mode or add subtasks.",
+    "该任务将成为蜂群协调者并可派出成员协作。开启后无法切回普通模式，也不能再添加子任务。",
   ],
-  swarmMemberSubtitle: ["Swarm · {{title}}", "蜂群 · {{title}}"],
+  taskEnableSwarmConfirm: ["Switch to Swarm mode", "切换为蜂群模式"],
+  taskSwarmEnabledToast: ["Swarm mode enabled", "已切换为蜂群模式"],
+  swarmReadyNoWorkers: ["Ready, no workers yet", "已就绪，暂无成员"],
+  swarmNoWorkersYet: ["No workers spawned yet", "还没有派出成员"],
+  swarmBackToCoordinator: ["Back to coordinator", "回到协调者对话"],
+  swarmWorkerContext: ["Swarm worker", "蜂群成员"],
+  swarmWorkerBranch: ["Branch {{branch}}", "分支 {{branch}}"],
+  swarmStopAll: ["Stop swarm", "停止蜂群"],
+  swarmStopAllShortcut: ["Stop swarm (Esc)", "停止蜂群 (Esc)"],
+  swarmNeedsKind: ["Swarm", "蜂群"],
+  swarmNeedsYouBoardAction: ["Open Swarm board", "打开蜂群看板"],
+  swarmAskAttentionTitle: [
+    "Swarm waiting for your reply",
+    "蜂群正在等待你的回复",
+  ],
+  swarmAskAttentionBody: [
+    "1 open @you mention on the Swarm board.",
+    "蜂群看板有 1 条未回复的 @you 点名。",
+  ],
+  swarmAskAttentionBodyCount: [
+    "{{count}} open @you mentions on the Swarm board.",
+    "蜂群看板有 {{count}} 条未回复的 @you 点名。",
+  ],
+  swarmStallAttentionTitle: ["Swarm stalled", "蜂群可能已停滞"],
+  swarmStallAttentionBody: [
+    "Stall notice sent to coordinator.",
+    "已向协调者发出停滞提醒。",
+  ],
+  swarmStallAttentionBodyCount: [
+    "{{count}} stall notices sent to coordinator.",
+    "已向协调者发出 {{count}} 次停滞提醒。",
+  ],
+  swarmAskAndStallBody: [
+    "{{asks}} open @you mentions and {{stalls}} stall notices on the Swarm board.",
+    "蜂群看板有 {{asks}} 条未回复 @you 点名和 {{stalls}} 次停滞提醒。",
+  ],
   swarmDeliveryIntro: ["Swarm brief", "蜂群简报"],
   swarmDeliveryWake: ["Swarm mention", "蜂群点名"],
   swarmDeliveryWakeFrom: [

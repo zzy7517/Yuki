@@ -101,19 +101,24 @@ export class ConversationHistory {
         address: false,
       };
     }
+    const isSwarmWorker =
+      conversation.swarmId !== undefined && conversation.swarmId !== "";
+    let switchAgent = false;
+    if (!isSwarmWorker && !conversation.archived) {
+      switchAgent =
+        policy.scope === "free" ||
+        (conversation.directAgentId !== undefined &&
+          conversation.directAgentId !== "" &&
+          (directRecipient(conversation) ?? "") !== "");
+    }
     return {
-      edit: !conversation.archived,
-      reset: "chat",
+      edit: policy.canUpdateMeta && !conversation.archived,
+      reset: policy.canUpdateMeta ? "chat" : "none",
       retry: true,
       slash: true,
-      switchAgent:
-        policy.scope === "free"
-          ? !conversation.archived
-          : conversation.directAgentId !== undefined &&
-            conversation.directAgentId !== "" &&
-            (directRecipient(conversation) ?? "") !== "" &&
-            !conversation.archived,
+      switchAgent,
       address:
+        !isSwarmWorker &&
         policy.scope === "project" &&
         (conversation.directAgentId === undefined ||
           conversation.directAgentId === ""),

@@ -6,6 +6,7 @@ import {
   type MessageView,
   type TaskDraftData,
   type TaskDraftStatus,
+  type TaskExecutionMode,
 } from "@yuki/client-contracts";
 import type { Timeline } from "../conversations/store";
 import { STARTING_STATUSES } from "./status";
@@ -21,6 +22,7 @@ interface DraftTask {
   title: string;
   status: string;
   dispatch?: TaskDraftData["dispatch"];
+  executionMode?: TaskExecutionMode | undefined;
 }
 
 /** Both creation paths preserve the turn that requested the work. */
@@ -33,6 +35,9 @@ const cardDataOf = (
   title: task.title,
   status: task.status,
   ...(task.dispatch ? { dispatch: task.dispatch } : {}),
+  ...(task.executionMode === "swarm"
+    ? { executionMode: task.executionMode }
+    : {}),
   ...(turnMessageId === undefined ? {} : { turnMessageId }),
 });
 

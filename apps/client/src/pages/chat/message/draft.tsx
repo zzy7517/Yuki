@@ -4,6 +4,7 @@ import { isTaskDispatch } from "@yuki/client-contracts";
 import { dispatchLabel } from "../../tasks/dispatch";
 import { uiText } from "../../../i18n";
 import {
+  Badge,
   space,
   Label,
   weight,
@@ -106,6 +107,15 @@ export function MessageDraft(
       >
         {draftTitle(item())}
       </Label>
+      <If when={item().data.executionMode === "swarm"}>
+        <Badge
+          testID="draft-swarm-badge"
+          size="caption"
+          tone="neutral"
+          icon="swarm"
+          label={uiText("swarmModeBadge")}
+        />
+      </If>
       <If when={draftProject()}>
         <Label
           variant="caption"

@@ -55,6 +55,8 @@ export function createConversationController(
   const swarm = createConversationSwarm({
     host: session.host,
     conversationId: () => props.id,
+    allow: () =>
+      props.access?.kind === "task" || props.access?.kind === "swarmWorker",
     active: () => props.covered !== true,
   });
   return {

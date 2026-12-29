@@ -310,7 +310,8 @@ export class ProjectDirectories {
           sqlNumber,
           `SELECT COUNT(*) FROM conversation_directory link
              JOIN conversation c ON c.id = link.conversation_id
-            WHERE c.project_id = ? AND link.directory_id = ?`,
+            WHERE c.project_id = ? AND link.directory_id = ?
+              AND (c.swarm_id IS NULL OR c.swarm_id = '')`,
           projectId,
           directoryId,
         ) ?? 0,

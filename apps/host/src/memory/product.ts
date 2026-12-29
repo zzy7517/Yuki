@@ -101,6 +101,7 @@ export function productMemory({
           if (row.deletedAt !== null) {
             return;
           }
+          const swarmId = conversations.get(row.id)?.swarmId;
           const policy = describeConversation(
             {
               id: row.id,
@@ -111,6 +112,7 @@ export function productMemory({
                   ? row.scope
                   : undefined,
               taskId: row.taskId,
+              swarmId,
               workspaceTaskId: row.workspaceTaskId,
               main: row.main === 1,
               archived: row.archived === 1,

@@ -9,7 +9,6 @@ import { projectsOf } from "../services/bindings";
 import { chatFolderId, type ChatFolder } from "./project-tree";
 import { GroupRow } from "./chat-list-rows";
 import { GroupMenu } from "./group-actions";
-import { SwarmNestedMembers } from "./swarm-members";
 
 type ListDrag = ChatListState["sections"]["flatDrag"];
 
@@ -36,7 +35,6 @@ export function createChatRows(state: ChatListState): ChatRows {
     globalLeader,
     running,
     recentAt,
-    swarmChildren,
   } = state.catalog;
   const { menu, archive, resetting, renaming } = state.actions;
   const { contacts } = state.tree;
@@ -104,71 +102,48 @@ export function createChatRows(state: ChatListState): ChatRows {
         )}
       </If>
     );
-    const nestedMembers = (): ReturnType<typeof swarmChildren> =>
-      swarmChildren(group().id);
     return (
-      <>
-        <GroupRow
-          leaderWidth={pinned(group().id) ? leaderWidth() : undefined}
-          group={
-            pinned(group().id)
-              ? { ...group(), name: leaderName(host) }
-              : group()
-          }
-          history={historical(group())}
-          project={context()}
-          layout={props.layout}
-          collapsed={props.collapsed}
-          running={!phone() && running(group())}
-          activityAt={recentAt(group())}
-          linkedProjects={projectsOf(group())
-            .slice(1)
-            .map(
-              (id) => projects().get(id)?.name ?? uiText("chatUnknownFolder"),
-            )
-            .join(" · ")}
-          branch={branch}
-          note={note()}
-          leaderMark={pinned(group().id) ? leaderCaption()?.mark : undefined}
-          leaderText={
-            pinned(group().id) && leaderCaption()?.mark
-              ? leaderCaption()?.text
-              : undefined
-          }
-          selected={props.selected === group().id}
-          onPress={() => {
-            props.onConversation(group().id);
-          }}
-          onMenu={(at) => {
-            menu.set({ id: group().id, at });
-          }}
-          drag={{
-            active: () => drag.active() === group().id,
-            enabled,
-            register: (view) => {
-              drag.register(group().id, view);
-            },
-            gesture: held,
-          }}
-        >
-          {renderGroupMenu(group())}
-        </GroupRow>
-        <If when={!searchingNow() && nestedMembers().length > 0}>
-          <SwarmNestedMembers
-            coordinatorId={group().id}
-            children={nestedMembers()}
-            selected={props.selected}
-            layout={props.layout}
-            collapsed={props.collapsed}
-            branch={branch}
-            onConversation={props.onConversation}
-            onMenu={(chatId, at) => {
-              menu.set({ id: chatId, at });
-            }}
-            renderMenu={renderGroupMenu}
-          />
-        </If>
-      </>
+      <GroupRow
+        leaderWidth={pinned(group().id) ? leaderWidth() : undefined}
+        group={
+          pinned(group().id) ? { ...group(), name: leaderName(host) } : group()
+        }
+        history={historical(group())}
+        project={context()}
+        layout={props.layout}
+        collapsed={props.collapsed}
+        running={!phone() && running(group())}
+        activityAt={recentAt(group())}
+        linkedProjects={projectsOf(group())
+          .slice(1)
+          .map((id) => projects().get(id)?.name ?? uiText("chatUnknownFolder"))
+          .join(" · ")}
+        branch={branch}
+        note={note()}
+        leaderMark={pinned(group().id) ? leaderCaption()?.mark : undefined}
+        leaderText={
+          pinned(group().id) && leaderCaption()?.mark
+            ? leaderCaption()?.text
+            : undefined
+        }
+        selected={props.selected === group().id}
+        onPress={() => {
+          props.onConversation(group().id);
+        }}
+        onMenu={(at) => {
+          menu.set({ id: group().id, at });
+        }}
+        drag={{
+          active: () => drag.active() === group().id,
+          enabled,
+          register: (view) => {
+            drag.register(group().id, view);
+          },
+          gesture: held,
+        }}
+      >
+        {renderGroupMenu(group())}
+      </GroupRow>
     );
   };
   /** Contacts without a chat are just navigation. Only an explicit press asks

@@ -18,6 +18,8 @@ const USER: TaskActor = { kind: "user", agentId: null };
 
 /** Task lane policy. Engine keeps the same message, steer and retry machinery as ordinary chats. */
 export class TaskSchedule {
+  #onFullStop: ((taskId: string) => Promise<void>) | undefined;
+
   constructor(
     private readonly engine: Pick<
       Engine,
@@ -31,6 +33,11 @@ export class TaskSchedule {
       "preemptReview" | "pump" | "interrupt" | "settled" | "rerun"
     >,
   ) {}
+
+  /** Register Full Stop ("全停") handler invoked when stopping a task execution chat. */
+  attachFullStop(handler: (taskId: string) => Promise<void>): void {
+    this.#onFullStop = handler;
+  }
 
   /** The task scheduler owns the worktree and the MCP report. A message must
    * wake that session exactly once, never a second session in the project root. */
@@ -130,7 +137,13 @@ export class TaskSchedule {
       stop: (reply) => {
         const runId = taskMessageMeta(reply.data).taskRunId;
         if (runId !== null) {
-          this.runner.interrupt(taskId, runId);
+          this.runner.interrupt(
+            taskId,
+            runId,
+            !isReviewChat && this.#onFullStop !== undefined
+              ? { skipSwarm: true }
+              : undefined,
+          );
         }
       },
       reported: (reply) => taskMessageMeta(reply.data).taskReport,
@@ -154,9 +167,10 @@ export class TaskSchedule {
         for (const run of open) {
           if (
             run.agentId === null &&
+            run.role !== "bug_review" &&
             (run.status === "queued" || run.status === "starting")
           ) {
-            this.runner.interrupt(taskId, run.id);
+            this.runner.interrupt(taskId, run.id, { skipSwarm: true });
             interruptedIds.push(run.id);
           }
         }
@@ -164,6 +178,9 @@ export class TaskSchedule {
           await Promise.all(
             interruptedIds.map((runId) => this.runner.settled(runId)),
           );
+        }
+        if (!isReviewChat) {
+          await this.#onFullStop?.(taskId);
         }
         return this.engine.timeline
           .after(conversationId, beforeSeq)

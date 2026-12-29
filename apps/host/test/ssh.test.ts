@@ -37,6 +37,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -2276,6 +2277,7 @@ describe("on the host", () => {
         display: "~/srv",
         exists: true,
         directory: true,
+        realPath: realpathSync(join(home, "srv")),
       });
       expect(
         await world.call<PlaceResolved>("places", "resolve", {
@@ -2734,7 +2736,7 @@ describe("on the host", () => {
         [
           `printf '%s\\n' '${FENCE}'`,
           `p=${word(broken)}`,
-          String.raw`if [ -d "$p" ]; then printf "d\n"; elif [ -e "$p" ] || [ -L "$p" ]; then printf "f\n"; else printf "n\n"; fi`,
+          String.raw`if [ -d "$p" ]; then printf "d\n"; (cd -P -- "$p" >/dev/null 2>&1 && pwd -P) || true; elif [ -e "$p" ] || [ -L "$p" ]; then printf "f\n"; else printf "n\n"; fi`,
         ].join("\n"),
       );
       // Adding a project asks the same way.

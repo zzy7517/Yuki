@@ -50,7 +50,7 @@ export interface Features {
   machineResources: () => boolean;
   /** Per-machine isolated account profiles for built-in runtimes (`runtimeProfiles.create`). */
   runtimeProfiles: () => boolean;
-  /** Swarm mode collaboration panels, status strips, and chat-list nesting (`swarms.get`). */
+  /** Task Swarm collaboration panels, status strips, and sidebar worker navigation (`swarms.get`). */
   swarms: () => boolean;
 }
 

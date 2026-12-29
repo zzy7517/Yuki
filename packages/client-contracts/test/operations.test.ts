@@ -5,6 +5,8 @@
  * host does its registration at runtime and a client cannot import it.
  */
 import type { AgentArgs } from "../src/agent-requests";
+import type { NewTaskInput, TaskArgs } from "../src/operations";
+import type { TaskDraftEdits, TaskResults } from "../src/task-requests";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -267,4 +269,29 @@ it("keeps a single MCP transport vocabulary and omits dead plugins/llm contract 
     sse: true,
   };
   expect(Object.keys(transports).sort()).toEqual(["http", "sse", "stdio"]);
+});
+
+it("declares tasks.enableSwarm and tasks.stop while keeping executionMode off NewTaskInput and TaskDraftEdits", () => {
+  expect(OPERATION_ACTIONS.tasks).toContain("enableSwarm");
+  expect(OPERATION_ACTIONS.tasks).toContain("stop");
+
+  const enableArgs: TaskArgs["enableSwarm"] = { taskId: "task-1" };
+  const stopArgs: TaskArgs["stop"] = { taskId: "task-1" };
+  const stopWorkersCheck: TaskResults["stop"]["stoppedWorkers"] = ["api"];
+  const badCreate: NewTaskInput = {
+    title: "Direct swarm",
+    assignee: "agent-1",
+    // @ts-expect-error Clients cannot create Swarm tasks directly via tasks.create.
+    executionMode: "swarm",
+  };
+  const badDraftEdit: TaskDraftEdits = {
+    title: "Edited draft",
+    // @ts-expect-error Draft edits preserve Leader's executionMode and cannot override it.
+    executionMode: "swarm",
+  };
+  expect(enableArgs.taskId).toBe("task-1");
+  expect(stopArgs.taskId).toBe("task-1");
+  expect(stopWorkersCheck).toEqual(["api"]);
+  expect(badCreate.title).toBe("Direct swarm");
+  expect(badDraftEdit.title).toBe("Edited draft");
 });

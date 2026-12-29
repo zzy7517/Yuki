@@ -7,6 +7,7 @@ import { uiText } from "../../i18n";
 import type { OpenArtifactInput } from "../../services/artifacts";
 import { useHost } from "../../services/host";
 import {
+  Badge,
   CopyButton,
   dialogWidth,
   Modal,
@@ -80,6 +81,7 @@ function copyableBody(item: Need): string {
     case "draft":
     case "draftSource":
     case "schedule":
+    case "swarm":
       return item.body;
     default:
       return "";
@@ -323,6 +325,7 @@ export function NeedsYouDrawer(props: NeedsYouDrawerProps): JSX.Element {
             onReturningChange={(open) => {
               props.onReturningChange(entry().id, open);
             }}
+            onOpenSource={props.onOpenSource}
             onOpenArtifact={props.onOpenArtifact}
             onClose={props.onClose}
             onResolved={props.onResolved}
@@ -340,6 +343,7 @@ function DrawerContent(props: {
   returning: () => boolean;
   onFeedbackChange: (value: string) => void;
   onReturningChange: (open: boolean) => void;
+  onOpenSource: (item: Need) => void;
   onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
   onClose: () => void;
   onResolved: (
@@ -495,6 +499,15 @@ function DrawerContent(props: {
                     : "needsDraftStartMeta",
                 )}
               </Label>
+              <If when={item.executionMode === "swarm"}>
+                <Badge
+                  testID="needs-draft-swarm-badge"
+                  size="caption"
+                  tone="neutral"
+                  icon="swarm"
+                  label={uiText("swarmModeBadge")}
+                />
+              </If>
             </View>
             <Markdown value={item.body} />
           </View>
@@ -528,6 +541,23 @@ function DrawerContent(props: {
       case "draftSource":
       case "schedule":
         return <Markdown value={item.body} />;
+      case "swarm":
+        return (
+          <View style={{ gap: space[12] }}>
+            <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
+              <Badge
+                testID="needs-drawer-swarm-badge"
+                size="caption"
+                tone="neutral"
+                icon="swarm"
+                label={uiText("swarmNeedsKind")}
+              />
+            </View>
+            <Label variant="body" tone="ink">
+              {item.body}
+            </Label>
+          </View>
+        );
     }
   };
 
@@ -688,6 +718,23 @@ function DrawerContent(props: {
       }
       case "draftSource":
         return null;
+      case "swarm":
+        return (
+          <DrawerFooter>
+            <View style={{ flex: 1 }} />
+            <Button
+              testID="needs-drawer-swarm-board"
+              icon="swarm"
+              tone="primary"
+              size={control.md}
+              label={uiText("swarmNeedsYouBoardAction")}
+              onPress={() => {
+                props.onClose();
+                props.onOpenSource(item);
+              }}
+            />
+          </DrawerFooter>
+        );
       case "schedule":
         return (
           <DrawerFooter>

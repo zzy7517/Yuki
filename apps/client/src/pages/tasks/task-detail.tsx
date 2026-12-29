@@ -23,6 +23,8 @@ interface TaskDetailProps {
   docked?: boolean;
   /** Optional parent opener used when docked inside another view without its own center strip. */
   onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
+  /** Optional conversation opener used when docked inside another view without center tabs. */
+  onNeedConversation?: ((id: string) => void) | undefined;
 }
 
 /** Use the same page from the board, a notification or a docked task.
@@ -71,6 +73,65 @@ export function TaskDetail(props: TaskDetailProps): JSX.Element {
               onCloseTask={props.onClose}
             />
           ),
+          (tab, active) => {
+            const workerWritable = (): boolean => {
+              const item = state.task();
+              if (
+                !item ||
+                (item.archivedAt !== undefined &&
+                  item.archivedAt !== null &&
+                  item.archivedAt !== 0) ||
+                item.status === "done" ||
+                item.status === "cancelled"
+              ) {
+                return false;
+              }
+              const swarm = state.taskSwarm();
+              if (!swarm) {
+                return false;
+              }
+              const live = swarm.members.find(
+                (m) => m.conversationId === tab.conversationId,
+              );
+              return (
+                live !== undefined && !live.killed && live.state !== "killed"
+              );
+            };
+            return (
+              <Conversation
+                id={tab.conversationId}
+                covered={props.covered === true || !active()}
+                layout={props.layout}
+                embedded={{
+                  directory: state.task()?.workspace.path ?? undefined,
+                  swarmWorker: {
+                    memberName: tab.memberName,
+                    onBackToCoordinator: center.selectMain,
+                  },
+                }}
+                access={{
+                  kind: "swarmWorker",
+                  taskId: props.id,
+                  memberName: tab.memberName,
+                  writable: workerWritable(),
+                }}
+                focusComposer={props.layout === "desktop" && active()}
+                fileOpener={open}
+                fileOpenerInCenter={center.openFileInCenter}
+                onOpenArtifact={center.openArtifact}
+                onNeedConversation={(cid) => {
+                  center.openSwarmMember(cid);
+                }}
+                onTask={props.onTask}
+                onTaskPage={props.onTask}
+                onRelatedTask={props.onTask}
+                onAccessLost={() => {
+                  center.closeTab(tab.id);
+                }}
+                onCloseTask={props.onClose}
+              />
+            );
+          },
           onArtifactDraftPrompt,
         ),
     };
@@ -118,10 +179,18 @@ export function TaskDetail(props: TaskDetailProps): JSX.Element {
                     onTask={props.onTask}
                     onTaskPage={props.onTask}
                     onRelatedTask={props.onTask}
+                    onNeedConversation={(cid) => {
+                      if (center) {
+                        center.openSwarmMember(cid);
+                      } else {
+                        props.onNeedConversation?.(cid);
+                      }
+                    }}
                     onAccessLost={props.onClose}
                     onCloseTask={props.onClose}
                     taskSession={{
                       taskId: () => id().taskId,
+                      executionMode: () => state.task()?.executionMode,
                       header,
                       title: () => `#${state.task()?.number}`,
                       runStarts: state.runStarts,

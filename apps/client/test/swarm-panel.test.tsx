@@ -9,7 +9,18 @@ async function openPanelFixture(options: {
   height?: number;
   locale?: string;
   reducedMotion?: boolean;
-  scenario?: "full" | "no-asks" | "legacy" | "readonly" | "slash-guard";
+  scenario?:
+    | "full"
+    | "no-asks"
+    | "task-eager"
+    | "board-scroll"
+    | "board-scroll-expand"
+    | "board-scroll-up"
+    | "board-scroll-short"
+    | "ordinary-chat"
+    | "legacy"
+    | "readonly"
+    | "slash-guard";
   title?: string;
 }) {
   const app = await open(fixture, {
@@ -228,6 +239,8 @@ test("Members tab renders parent-child tree, runtime/model, unread count, open c
   expect(app.shows("id:swarm-member-row-web")).toBe(true);
   expect(app.shows("id:swarm-member-row-web-css")).toBe(true);
   expect(app.shows("text:codex · gpt-5")).toBe(true);
+  expect(app.shows("id:swarm-member-branch-api")).toBe(true);
+  expect(app.shows("text:swarm/api-auth")).toBe(true);
   expect(app.shows("id:swarm-member-unread-api")).toBe(true);
   // Coordinator and already-killed members never show a Kill button.
   expect(app.shows("id:swarm-kill-coordinator")).toBe(false);
@@ -334,12 +347,198 @@ test("phone layout renders SwarmStrip and bottom-sheet SwarmPanel cleanly", asyn
   app.dispose();
 });
 
-test("composer /swarm slash guard blocks prompt hijack only when host declares swarms.get", async () => {
+test("composer /swarm slash no longer intercepts user prompts on swarm-capable or legacy hosts", async () => {
   const app = await openPanelFixture({ scenario: "slash-guard" });
-  await app.waitFor("text:capable:false");
-  expect(app.shows("text:capable:false")).toBe(true);
+  await app.waitFor("text:capable:true");
+  expect(app.shows("text:capable:true")).toBe(true);
   expect(app.shows("text:legacy:true")).toBe(true);
   app.dispose();
+});
+
+test("ordinary chat renders zero SwarmStrip and sends zero swarms.get RPCs", async () => {
+  const app = await openPanelFixture({ scenario: "ordinary-chat" });
+  await expectPresent(app.clock).runFor(4500);
+  expect(app.shows("id:swarm-strip")).toBe(false);
+  expect(app.texts("id:rpc-calls")[0] ?? "").not.toContain("swarms.get");
+  app.dispose();
+});
+
+test("eager 0-worker Task Swarm renders Ready copy, empty Overview, task-aware End copy, and 6s done backoff", async () => {
+  const app = await openPanelFixture({ scenario: "task-eager" });
+  await app.waitFor("id:swarm-strip");
+  expect(app.shows("text:Ready, no workers yet")).toBe(true);
+  expect(app.shows("id:swarm-strip-progress")).toBe(false);
+
+  await app.press("id:swarm-strip");
+  await app.waitFor("id:swarm-overview-empty");
+  expect(app.shows("text:No workers spawned yet")).toBe(true);
+
+  await app.press("id:swarm-end-btn");
+  await app.waitFor("text:End this swarm?");
+  expect(
+    app.shows(
+      "text:Marks the swarm finished, stops active workers, and moves the task to In review. Member chats stay viewable.",
+    ),
+  ).toBe(true);
+
+  await app.press("label:End swarm >> nth=1");
+  await app.waitFor("id:swarm-finished-card");
+
+  // Close panel to set unchanged mode and confirm 6s polling backoff once done !== null.
+  await app.press("label:Close");
+  await expectPresent(app.clock).runFor(250);
+  await app.press("label:Mode unchanged");
+  const callsAfterEnd = app.texts("id:rpc-calls")[0] ?? "";
+  await expectPresent(app.clock).runFor(3500);
+  expect(app.texts("id:rpc-calls")[0] ?? "").toBe(callsAfterEnd);
+  await expectPresent(app.clock).runFor(3000);
+  expect(app.texts("id:rpc-calls")[0] ?? "").not.toBe(callsAfterEnd);
+
+  app.dispose();
+});
+
+test("Board tab auto-scrolls to bottom on open, auto-follows live arrivals while open, and pauses after #ref jump", async () => {
+  const app = await openPanelFixture({
+    scenario: "board-scroll",
+    width: 1280,
+    height: 640,
+  });
+  await app.waitFor("id:swarm-strip");
+  await app.press("id:swarm-strip");
+  await app.waitFor("id:swarm-tab-board");
+  await expectPresent(app.clock).runFor(100);
+
+  const viewport = expectPresent(app.layout("id:swarm-board-scroll"));
+  const newest = expectPresent(app.layout("id:swarm-post-75"));
+  expect(newest.y + newest.height).toBeLessThanOrEqual(
+    viewport.y + viewport.height + 8,
+  );
+  expect(newest.y).toBeGreaterThanOrEqual(viewport.y - 8);
+  const firstInitial = expectPresent(app.layout("id:swarm-post-50"));
+  expect(firstInitial.y).toBeLessThan(viewport.y);
+
+  // While Board stays open, a tall (>48px) live post #76 arrives via `swarm_changed` and auto-follows to bottom.
+  await expectPresent(app.clock).runFor(550);
+  await app.waitFor("id:swarm-post-76");
+  await expectPresent(app.clock).runFor(150);
+  const post76 = expectPresent(app.layout("id:swarm-post-76"));
+  expect(post76.y + post76.height).toBeLessThanOrEqual(
+    viewport.y + viewport.height + 8,
+  );
+  expect(post76.y).toBeGreaterThanOrEqual(viewport.y - 8);
+
+  // Jump up to #50 via the `#50` ref pill on #75, pausing bottom auto-follow.
+  await app.press("id:swarm-post-75-ref-50");
+  await expectPresent(app.clock).runFor(150);
+  const firstAfterJump = expectPresent(app.layout("id:swarm-post-50"));
+  expect(firstAfterJump.y).toBeGreaterThanOrEqual(viewport.y - 8);
+  expect(firstAfterJump.y).toBeLessThan(viewport.y + viewport.height);
+
+  // While still reading #50, live post #77 arrives: Board must stay anchored on #50 (not jump back to bottom).
+  await expectPresent(app.clock).runFor(900);
+  await app.waitFor("id:swarm-post-77");
+  await expectPresent(app.clock).runFor(150);
+  const firstStillVisible = expectPresent(app.layout("id:swarm-post-50"));
+  expect(firstStillVisible.y).toBeGreaterThanOrEqual(viewport.y - 8);
+  expect(firstStillVisible.y).toBeLessThan(viewport.y + viewport.height);
+  const post77 = expectPresent(app.layout("id:swarm-post-77"));
+  expect(post77.y).toBeGreaterThanOrEqual(viewport.y + viewport.height - 8);
+
+  app.dispose();
+});
+
+test("Board tab follows bottom on tall-post expand without newestSeq change", async () => {
+  const app = await openPanelFixture({
+    scenario: "board-scroll-expand",
+    width: 1280,
+    height: 640,
+  });
+  await app.waitFor("id:swarm-strip");
+  await app.press("id:swarm-strip");
+  await app.waitFor("id:swarm-tab-board");
+  await expectPresent(app.clock).runFor(100);
+
+  const viewport = expectPresent(app.layout("id:swarm-board-scroll"));
+  const beforeExpand = expectPresent(app.layout("id:swarm-post-75"));
+  expect(beforeExpand.y + beforeExpand.height).toBeLessThanOrEqual(
+    viewport.y + viewport.height + 8,
+  );
+
+  // Expanding clamped post #75 grows content height without changing newestSeq; pinned mode must follow bottom.
+  await app.press("id:swarm-post-75 >> label:Show more");
+  await expectPresent(app.clock).runFor(150);
+  const afterExpand = expectPresent(app.layout("id:swarm-post-75"));
+  expect(afterExpand.height).toBeGreaterThan(beforeExpand.height + 40);
+  expect(afterExpand.y + afterExpand.height).toBeLessThanOrEqual(
+    viewport.y + viewport.height + 8,
+  );
+
+  app.dispose();
+});
+
+test("Board tab immediately unpins on upward user scroll (overflowing and initially short boards) and re-pins at bottom", async () => {
+  // 1. Overflowing board: upward scroll unpins before #76 arrives, scrolling back down re-pins for #77.
+  const app = await openPanelFixture({
+    scenario: "board-scroll-up",
+    width: 1280,
+    height: 640,
+  });
+  await app.waitFor("id:swarm-strip");
+  await app.press("id:swarm-strip");
+  await app.waitFor("id:swarm-tab-board");
+  await expectPresent(app.clock).runFor(100);
+
+  const viewport = expectPresent(app.layout("id:swarm-board-scroll"));
+  await app.scroll("id:swarm-board-scroll", -360);
+  await expectPresent(app.clock).runFor(100);
+
+  await expectPresent(app.clock).runFor(500);
+  await app.waitFor("id:swarm-post-76");
+  await expectPresent(app.clock).runFor(150);
+  const post76WhileFree = expectPresent(app.layout("id:swarm-post-76"));
+  expect(post76WhileFree.y).toBeGreaterThanOrEqual(
+    viewport.y + viewport.height - 8,
+  );
+
+  // Scroll back to bottom: mode returns to pinned so #77 auto-follows.
+  await app.scroll("id:swarm-board-scroll", 800);
+  await expectPresent(app.clock).runFor(900);
+  await app.waitFor("id:swarm-post-77");
+  await expectPresent(app.clock).runFor(150);
+  const post77Pinned = expectPresent(app.layout("id:swarm-post-77"));
+  expect(post77Pinned.y + post77Pinned.height).toBeLessThanOrEqual(
+    viewport.y + viewport.height + 8,
+  );
+  app.dispose();
+
+  // 2. Initially short board (fits viewport, no initial onScroll): grows to overflow, user scrolls UP -> must unpin!
+  const shortApp = await openPanelFixture({
+    scenario: "board-scroll-short",
+    width: 1280,
+    height: 640,
+  });
+  await shortApp.waitFor("id:swarm-strip");
+  await shortApp.press("id:swarm-strip");
+  await shortApp.waitFor("id:swarm-tab-board");
+  await expectPresent(shortApp.clock).runFor(650);
+  await shortApp.waitFor("id:swarm-post-75");
+  await expectPresent(shortApp.clock).runFor(150);
+
+  const shortViewport = expectPresent(shortApp.layout("id:swarm-board-scroll"));
+  const post75 = expectPresent(shortApp.layout("id:swarm-post-75"));
+  expect(post75.y + post75.height).toBeLessThanOrEqual(
+    shortViewport.y + shortViewport.height + 8,
+  );
+
+  await shortApp.scroll("id:swarm-board-scroll", -360);
+  await expectPresent(shortApp.clock).runFor(800);
+  await shortApp.waitFor("id:swarm-post-76");
+  await expectPresent(shortApp.clock).runFor(150);
+  const post76Unpinned = expectPresent(shortApp.layout("id:swarm-post-76"));
+  expect(post76Unpinned.y).toBeGreaterThanOrEqual(
+    shortViewport.y + shortViewport.height - 8,
+  );
+  shortApp.dispose();
 });
 
 test("SwarmStrip truncates a long 80-char title without pushing Needs you or progress off-screen", async () => {
