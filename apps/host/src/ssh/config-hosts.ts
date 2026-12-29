@@ -12,14 +12,12 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { type Store, sqlText, rowOf } from "@yuki/host-core/store";
 import { Refusal } from "@yuki/host-core/wire";
+import { configWorld, loadSshConfig, parseSshGOutput } from "./config";
 import {
-  configWorld,
-  loadSshConfig,
   normalizeSshConfigAlias,
-  parseSshGOutput,
-  type SshConfigHost,
   type ConfigWorld,
-} from "./config";
+  type SshConfigHost,
+} from "./config-lexer";
 import { SshRefused } from "./failure";
 import type { SshHostRecord } from "./record";
 import {

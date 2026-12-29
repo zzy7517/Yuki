@@ -1133,4 +1133,76 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
       await close();
     }
   }, 240_000);
+
+  it("times out a silent master after readyMs, retries up the ladder, and pauses readyMs while askpass waits", async () => {
+    const { lab, connect, standing, prompt, submit, ssh, close } = await yard({
+      timings: {
+        readyMs: 180,
+        pollMs: 20,
+        askMs: 5000,
+        ladder: [20, 20],
+      },
+    });
+    try {
+      const { host: silent } = await lab({ host: "silent.example" });
+      ssh.plan({ sleep: 5000 });
+      await connect(silent.id);
+      const exhausted = await standing(silent.id, "reconnection-failed");
+      expect(exhausted).toMatchObject({
+        stage: null,
+        attempts: 2,
+        failure: { kind: "timeout" },
+      });
+      expect(ssh.masters()).toHaveLength(2);
+
+      // Waiting for the user's password longer than readyMs must NOT trigger a silent timeout.
+      const { host: prompted } = await lab({ host: "prompted.example" });
+      ssh.plan({ ask: { question: "lab@prompted.example's password: " } });
+      await connect(prompted.id);
+      const word = await asked(prompt);
+      await sleep(300);
+      await submit(word.id, "secret-word");
+      const up = await standing(prompted.id, "connected");
+      expect(up.failure).toBeNull();
+    } finally {
+      await close();
+    }
+  });
+
+  it("keeps the master up on host rename, and drops it without reconnecting on target swap", async () => {
+    const { world, lab, connect, standing, ssh, close } = await yard({}, usual);
+    try {
+      const { host } = await lab({ name: "Box A" });
+      await connect(host.id);
+      await standing(host.id, "connected");
+      const socket = socketOf(expectPresent(ssh.masters()[0]));
+      expect(ssh.masterUp(socket)).toBe(true);
+
+      // Display rename only: master stays alive on the same socket.
+      const renamed = await world.call<SshHostResults["update"]>(
+        "sshHosts",
+        "update",
+        { hostId: host.id, name: "Box A (renamed)" },
+      );
+      expect(renamed.host.id).toBe(host.id);
+      expect(renamed.host.updatedAt).toBeGreaterThanOrEqual(host.updatedAt);
+      expect(ssh.masterUp(socket)).toBe(true);
+      expect(ssh.masters()).toHaveLength(1);
+      expect(world.sshHosts()[0]?.connection?.status).toBe("connected");
+
+      // Swapping the target host while preserving record ID tears down the old master and never reconnects it.
+      const swapped = await world.call<SshHostResults["update"]>(
+        "sshHosts",
+        "update",
+        { hostId: host.id, host: "box-b.example" },
+      );
+      expect(swapped.host.id).toBe(host.id);
+      expect(world.sshHosts()[0]?.connection?.status).toBe("disconnected");
+      await until(() => !ssh.masterUp(socket), "the swapped master to be gone");
+      await sleep(150);
+      expect(ssh.masters()).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
 });

@@ -102,7 +102,7 @@ import { type Row, type Store, newId, sqlNumber } from "@yuki/host-core/store";
 import { hasControlCharacters } from "./shell-output";
 import { op, publish, Refusal } from "@yuki/host-core/wire";
 import { Askpass, type Channel, type Word } from "./askpass";
-import { type SshConfigHost } from "./config";
+import { type SshConfigHost } from "./config-lexer";
 import {
   aliasIsKnownInConfig,
   importSshConfigHosts,
