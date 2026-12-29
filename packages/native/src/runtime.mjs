@@ -3,12 +3,21 @@ import { core } from "./core.gen.mjs";
 import { createMcpAria } from "./mcp-aria.mjs";
 import { createMemoryPrecheck } from "./memory.mjs";
 import { createSshLexer } from "./ssh-lexer.mjs";
+import { createTaskRules } from "./tasks.mjs";
 import { createUsageAdapters } from "./usage-counters.mjs";
 import { factory } from "./wasm.mjs";
 import { createWorkspace } from "./workspace.mjs";
 
 const instantiate = factory(core);
 const shared = instantiate();
+
+export const {
+  taskQueuedDecision,
+  taskPendingDecision,
+  taskRecoveryDecision,
+  taskAwayDecision,
+  workspaceCleanupVerdict,
+} = createTaskRules(shared);
 
 function allocate(api, length) {
   const ptr = api.blood_alloc(length, 16) >>> 0;

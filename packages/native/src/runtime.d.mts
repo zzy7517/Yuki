@@ -374,3 +374,167 @@ export function memoryRankCandidates(input: {
   readonly ultraDf: number;
   readonly maxClues: number;
 }): MemoryRankedWinner[];
+
+type NativeTaskStatus =
+  | "backlog"
+  | "todo"
+  | "in_progress"
+  | "in_review"
+  | "later"
+  | "done"
+  | "blocked"
+  | "cancelled";
+type NativeRunStatus =
+  | "queued"
+  | "starting"
+  | "running"
+  | "completed"
+  | "failed"
+  | "interrupted";
+type NativeRunRole = "executor" | "reviewer" | "bug_review";
+type NativeDepGate = "resolved" | "waiting" | "broken";
+type NativeStanding = "online" | "trying" | "down";
+
+export interface TaskQueuedInput {
+  readonly isExecutorLane: boolean;
+  readonly derivesStatus: boolean;
+  readonly waitsForDeps: boolean;
+  readonly depGate: NativeDepGate;
+  readonly laneBusy: boolean;
+  readonly reviewGuarded: boolean;
+  readonly cleanupTaking: boolean;
+  readonly machineKnown: boolean;
+  readonly isRemoteMachine: boolean;
+  readonly machineStanding: NativeStanding;
+}
+
+export type TaskQueuedDecision =
+  | { readonly kind: "withdraw_plan" }
+  | { readonly kind: "block_cancelled_dep" }
+  | {
+      readonly kind: "wait";
+      readonly reason: "task_busy" | "waiting_deps" | "machine_offline";
+    }
+  | { readonly kind: "start" };
+
+export interface TaskPendingInput {
+  readonly hasOpenRunInLane: boolean;
+  readonly taskExists: boolean;
+  readonly taskArchived: boolean;
+  readonly isReviewerLane: boolean;
+  readonly derivesStatus: boolean;
+  readonly taskStatus: NativeTaskStatus;
+  readonly waitingForQuestion: boolean;
+  readonly blockedByDependency: boolean;
+  readonly depGate: NativeDepGate;
+  readonly hasContinuationSession: boolean;
+}
+
+export type TaskPendingDecision =
+  | {
+      readonly action: "hold";
+      readonly reason:
+        | "lane_open"
+        | "task_later"
+        | "waiting_question"
+        | "blocked_by_dep"
+        | "broken_dep_without_session";
+    }
+  | {
+      readonly action: "discard";
+      readonly reason:
+        | "task_missing"
+        | "task_archived"
+        | "task_is_plan"
+        | "task_not_workable";
+    }
+  | { readonly action: "start"; readonly waitsForDeps: boolean };
+
+export interface TaskRecoveryInput {
+  readonly runStatus: NativeRunStatus;
+  readonly role: NativeRunRole;
+  readonly isExecutorLane: boolean;
+  readonly survivesRestart: boolean;
+  readonly isRemoteMachine: boolean;
+  readonly localDaemonOnline: boolean;
+  readonly localDaemonStanding: NativeStanding;
+  readonly hasSessionId: boolean;
+  readonly hasNativeSession: boolean;
+  readonly reported: boolean;
+  readonly asked: boolean;
+}
+
+export type TaskRecoveryDecision =
+  | { readonly action: "ignore" }
+  | { readonly action: "track_away" }
+  | { readonly action: "fail_restart"; readonly checkContinuation: boolean };
+
+export interface TaskAwayInput {
+  readonly runStatus: NativeRunStatus;
+  readonly survivesRestart: boolean;
+  readonly isRemoteMachine: boolean;
+  readonly standing: NativeStanding;
+  readonly role: NativeRunRole;
+  readonly isExecutorLane: boolean;
+  readonly hasSessionId: boolean;
+  readonly reported: boolean;
+  readonly asked: boolean;
+}
+
+export type TaskAwayDecision =
+  | { readonly action: "drop" }
+  | { readonly action: "wait" }
+  | { readonly action: "interrupt_away"; readonly checkContinuation: boolean }
+  | { readonly action: "resume" };
+
+export interface WorkspaceVerdictRawInput {
+  readonly isLeftover: boolean;
+  readonly machineOnline: boolean;
+  readonly factsState: "present" | "missing" | "unreadable" | null;
+  readonly hasTask: boolean;
+  readonly taskStatus: NativeTaskStatus | null;
+  readonly archived: boolean;
+  readonly hasChildren: boolean;
+  readonly running: boolean;
+  readonly finishedOn: boolean;
+  readonly mergedDays: number | null;
+  readonly idleDays: number | null;
+  readonly keepIgnoredFiles: boolean;
+  readonly aheadZero: boolean;
+  readonly clean: boolean;
+  readonly ignoredAtRisk: boolean;
+  readonly quietDays: number;
+}
+
+export type WorkspaceVerdictRaw =
+  | { readonly action: "remove"; readonly rule: "finished" | "merged" | "idle" }
+  | {
+      readonly action: "keep";
+      readonly cause:
+        | "machine-offline"
+        | "missing"
+        | "run-going"
+        | "unreadable"
+        | "rules-off"
+        | "waiting"
+        | "no-rule-matched"
+        | "uncommitted"
+        | "ignored-files"
+        | "leftover";
+      readonly rule?: "finished" | "merged" | "idle" | undefined;
+      readonly waiting?:
+        | { readonly elapsedDays: number; readonly afterDays: number }
+        | undefined;
+    };
+
+export function taskQueuedDecision(input: TaskQueuedInput): TaskQueuedDecision;
+export function taskPendingDecision(
+  input: TaskPendingInput,
+): TaskPendingDecision;
+export function taskRecoveryDecision(
+  input: TaskRecoveryInput,
+): TaskRecoveryDecision;
+export function taskAwayDecision(input: TaskAwayInput): TaskAwayDecision;
+export function workspaceCleanupVerdict(
+  input: WorkspaceVerdictRawInput,
+): WorkspaceVerdictRaw;

@@ -27,7 +27,13 @@ import {
   mcpFrameMode,
   diffLineIds,
   splitSshArguments,
+  taskQueuedDecision,
+  taskPendingDecision,
+  taskRecoveryDecision,
+  taskAwayDecision,
+  workspaceCleanupVerdict,
 } from "../src/runtime.mjs";
+import { createTaskRules } from "../src/tasks.mjs";
 
 it("keeps line delivery and usage counters valid across nested memory growth", () => {
   const totals = new Float64Array(23);
@@ -401,4 +407,135 @@ it("splits SSH arguments across scratch, >2048 overflow, memory growth, unicode,
   expect(() => {
     Reflect.apply(splitSshArguments, undefined, ["", "unknown"]);
   }).toThrow(RangeError);
+});
+
+it("evaluates Blood task lifecycle & workspace cleanup verdicts and fails closed on unknown codes", () => {
+  expect(
+    taskQueuedDecision({
+      isExecutorLane: true,
+      derivesStatus: false,
+      waitsForDeps: true,
+      depGate: "resolved",
+      laneBusy: false,
+      reviewGuarded: false,
+      cleanupTaking: false,
+      machineKnown: true,
+      isRemoteMachine: true,
+      machineStanding: "down",
+    }),
+  ).toEqual({ kind: "wait", reason: "machine_offline" });
+
+  expect(
+    taskPendingDecision({
+      hasOpenRunInLane: false,
+      taskExists: true,
+      taskArchived: false,
+      isReviewerLane: false,
+      derivesStatus: false,
+      taskStatus: "blocked",
+      waitingForQuestion: false,
+      blockedByDependency: false,
+      depGate: "broken",
+      hasContinuationSession: false,
+    }),
+  ).toEqual({ action: "hold", reason: "broken_dep_without_session" });
+
+  expect(
+    taskRecoveryDecision({
+      runStatus: "running",
+      role: "executor",
+      isExecutorLane: true,
+      survivesRestart: true,
+      isRemoteMachine: false,
+      localDaemonOnline: false,
+      localDaemonStanding: "down",
+      hasSessionId: true,
+      hasNativeSession: true,
+      reported: false,
+      asked: false,
+    }),
+  ).toEqual({ action: "fail_restart", checkContinuation: true });
+
+  expect(
+    taskAwayDecision({
+      runStatus: "running",
+      survivesRestart: true,
+      isRemoteMachine: true,
+      standing: "online",
+      role: "executor",
+      isExecutorLane: true,
+      hasSessionId: true,
+      reported: false,
+      asked: false,
+    }),
+  ).toEqual({ action: "resume" });
+
+  expect(
+    workspaceCleanupVerdict({
+      isLeftover: false,
+      machineOnline: true,
+      factsState: "present",
+      hasTask: true,
+      taskStatus: "in_review",
+      archived: false,
+      hasChildren: false,
+      running: false,
+      finishedOn: false,
+      mergedDays: 3,
+      idleDays: null,
+      keepIgnoredFiles: true,
+      aheadZero: true,
+      clean: true,
+      ignoredAtRisk: false,
+      quietDays: 1,
+    }),
+  ).toEqual({
+    action: "keep",
+    cause: "waiting",
+    rule: "merged",
+    waiting: { elapsedDays: 1, afterDays: 3 },
+  });
+
+  // Unknown Wasm return codes must fail closed rather than silently allowing execution or removal.
+  const badRules = createTaskRules({
+    yuki_task_queued: () => 99,
+    yuki_task_pending: () => 99,
+    yuki_task_recovery: () => 99,
+    yuki_task_away: () => 99,
+    yuki_workspace_verdict: () => 99,
+  });
+  expect(() =>
+    badRules.taskQueuedDecision({
+      isExecutorLane: true,
+      derivesStatus: false,
+      waitsForDeps: false,
+      depGate: "resolved",
+      laneBusy: false,
+      reviewGuarded: false,
+      cleanupTaking: false,
+      machineKnown: true,
+      isRemoteMachine: false,
+      machineStanding: "online",
+    }),
+  ).toThrow(RangeError);
+  expect(() =>
+    badRules.workspaceCleanupVerdict({
+      isLeftover: false,
+      machineOnline: true,
+      factsState: "present",
+      hasTask: true,
+      taskStatus: "done",
+      archived: false,
+      hasChildren: false,
+      running: false,
+      finishedOn: true,
+      mergedDays: null,
+      idleDays: null,
+      keepIgnoredFiles: true,
+      aheadZero: true,
+      clean: true,
+      ignoredAtRisk: false,
+      quietDays: 0,
+    }),
+  ).toThrow(RangeError);
 });

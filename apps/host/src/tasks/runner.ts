@@ -44,13 +44,13 @@ import {
   type MessageView,
 } from "@yuki/client-contracts";
 import {
-  evaluateAwayStanding,
-  evaluatePendingStart,
-  evaluateQueuedRun,
-  evaluateRecovery,
-  resolveRunSettlement,
-  type RecoveryDecision,
-} from "./lifecycle";
+  taskAwayDecision,
+  taskPendingDecision,
+  taskQueuedDecision,
+  taskRecoveryDecision,
+  type TaskRecoveryDecision,
+} from "@yuki/native";
+import { resolveRunSettlement } from "./lifecycle";
 import type { BugReviews } from "./bug-review";
 import type { TaskChats } from "./chats";
 import { joinedReplyOf } from "../conversations/joined-replies";
@@ -374,7 +374,7 @@ export class TaskRunner implements TaskRuns {
         ? (this.#deps.ssh?.standing(machineId) ?? "down")
         : (this.#deps.localDaemon?.standing() ??
           (this.#deps.sessions.isLocalBrokerOnline() ? "online" : "down"));
-      const decision = evaluateAwayStanding({
+      const decision = taskAwayDecision({
         runStatus: run.status,
         survivesRestart,
         isRemoteMachine,
@@ -460,14 +460,14 @@ export class TaskRunner implements TaskRuns {
    * their machines are linked (`#lookAgain`).
    */
   recover(): void {
-    const recoveryOf = (run: RunRecord): RecoveryDecision => {
+    const recoveryOf = (run: RunRecord): TaskRecoveryDecision => {
       const hasSessionId = run.sessionId !== null;
       const nativeId =
         run.sessionId === null
           ? null
           : (this.#deps.sessions.get(run.sessionId)?.nativeId ?? null);
       const hasNativeSession = nativeId !== null;
-      return evaluateRecovery({
+      return taskRecoveryDecision({
         runStatus: run.status,
         role: run.role,
         isExecutorLane: run.agentId === null,
@@ -1040,7 +1040,7 @@ export class TaskRunner implements TaskRuns {
       task === undefined || lane.fresh !== 0
         ? undefined
         : this.#deps.runs.lastSessionOf(task.id, agentId);
-    const decision = evaluatePendingStart({
+    const decision = taskPendingDecision({
       hasOpenRunInLane,
       taskExists: task !== undefined,
       taskArchived: task !== undefined && task.archivedAt !== null,
@@ -1634,7 +1634,7 @@ export class TaskRunner implements TaskRuns {
       const { ownerId, sharedTaskIds } = this.#deps.reviews.workspaceScope(
         run.taskId,
       );
-      const decision = evaluateQueuedRun({
+      const decision = taskQueuedDecision({
         isExecutorLane: run.agentId === null,
         derivesStatus: graph.derivesStatus(run.taskId),
         waitsForDeps: run.waitsForDeps,

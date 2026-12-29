@@ -20,15 +20,17 @@ import {
   type VerdictInput,
 } from "../src/tasks/cleanup-policy";
 import {
-  evaluateAwayStanding,
-  evaluatePendingStart,
-  evaluateQueuedRun,
-  evaluateRecovery,
+  taskAwayDecision,
+  taskPendingDecision,
+  taskQueuedDecision,
+  taskRecoveryDecision,
+  type TaskAwayInput,
+  type TaskPendingInput,
+  type TaskQueuedInput,
+  type TaskRecoveryInput,
+} from "@yuki/native";
+import {
   resolveRunSettlement,
-  type AwayStandingInput,
-  type PendingStartInput,
-  type QueuedRunInput,
-  type RecoveryInput,
   type RunSettlementInput,
 } from "../src/tasks/lifecycle";
 
@@ -37,7 +39,7 @@ const NOW = 1_800_000_000_000;
 
 const tasksDir = join(import.meta.dirname, "../src/tasks");
 
-const baseQueued = (over: Partial<QueuedRunInput> = {}): QueuedRunInput => ({
+const baseQueued = (over: Partial<TaskQueuedInput> = {}): TaskQueuedInput => ({
   isExecutorLane: true,
   derivesStatus: false,
   waitsForDeps: true,
@@ -52,8 +54,8 @@ const baseQueued = (over: Partial<QueuedRunInput> = {}): QueuedRunInput => ({
 });
 
 const basePending = (
-  over: Partial<PendingStartInput> = {},
-): PendingStartInput => ({
+  over: Partial<TaskPendingInput> = {},
+): TaskPendingInput => ({
   hasOpenRunInLane: false,
   taskExists: true,
   taskArchived: false,
@@ -67,7 +69,9 @@ const basePending = (
   ...over,
 });
 
-const baseRecovery = (over: Partial<RecoveryInput> = {}): RecoveryInput => ({
+const baseRecovery = (
+  over: Partial<TaskRecoveryInput> = {},
+): TaskRecoveryInput => ({
   runStatus: "running",
   role: "executor",
   isExecutorLane: true,
@@ -82,9 +86,7 @@ const baseRecovery = (over: Partial<RecoveryInput> = {}): RecoveryInput => ({
   ...over,
 });
 
-const baseAway = (
-  over: Partial<AwayStandingInput> = {},
-): AwayStandingInput => ({
+const baseAway = (over: Partial<TaskAwayInput> = {}): TaskAwayInput => ({
   runStatus: "running",
   survivesRestart: true,
   isRemoteMachine: true,
@@ -162,30 +164,30 @@ describe("Track T dependency boundaries", () => {
   });
 });
 
-describe("queued run eligibility (evaluateQueuedRun)", () => {
+describe("queued run eligibility (taskQueuedDecision)", () => {
   it("enforces offline wait strictly through machine standing without SSH internals", () => {
-    expect(evaluateQueuedRun(baseQueued())).toEqual({ kind: "start" });
+    expect(taskQueuedDecision(baseQueued())).toEqual({ kind: "start" });
     expect(
-      evaluateQueuedRun(
+      taskQueuedDecision(
         baseQueued({ isRemoteMachine: true, machineStanding: "online" }),
       ),
     ).toEqual({ kind: "start" });
     expect(
-      evaluateQueuedRun(
+      taskQueuedDecision(
         baseQueued({ isRemoteMachine: true, machineStanding: "down" }),
       ),
     ).toEqual({ kind: "wait", reason: "machine_offline" });
     expect(
-      evaluateQueuedRun(
+      taskQueuedDecision(
         baseQueued({ isRemoteMachine: true, machineStanding: "trying" }),
       ),
     ).toEqual({ kind: "wait", reason: "machine_offline" });
-    expect(evaluateQueuedRun(baseQueued({ machineKnown: false }))).toEqual({
+    expect(taskQueuedDecision(baseQueued({ machineKnown: false }))).toEqual({
       kind: "wait",
       reason: "machine_offline",
     });
     expect(
-      evaluateQueuedRun(
+      taskQueuedDecision(
         baseQueued({ isRemoteMachine: false, machineStanding: "down" }),
       ),
     ).toEqual({ kind: "start" });
@@ -193,7 +195,7 @@ describe("queued run eligibility (evaluateQueuedRun)", () => {
 
   it("enforces precedence: plan withdrawal > broken dep > task_busy > waiting_deps > machine_offline", () => {
     expect(
-      evaluateQueuedRun(
+      taskQueuedDecision(
         baseQueued({
           isExecutorLane: true,
           derivesStatus: true,
@@ -205,7 +207,7 @@ describe("queued run eligibility (evaluateQueuedRun)", () => {
     ).toEqual({ kind: "withdraw_plan" });
 
     expect(
-      evaluateQueuedRun(
+      taskQueuedDecision(
         baseQueued({
           isExecutorLane: false,
           derivesStatus: true,
@@ -215,7 +217,7 @@ describe("queued run eligibility (evaluateQueuedRun)", () => {
     ).toEqual({ kind: "start" });
 
     expect(
-      evaluateQueuedRun(
+      taskQueuedDecision(
         baseQueued({
           depGate: "broken",
           laneBusy: true,
@@ -230,7 +232,7 @@ describe("queued run eligibility (evaluateQueuedRun)", () => {
       { cleanupTaking: true },
     ]) {
       expect(
-        evaluateQueuedRun(
+        taskQueuedDecision(
           baseQueued({
             ...busy,
             depGate: "waiting",
@@ -242,7 +244,7 @@ describe("queued run eligibility (evaluateQueuedRun)", () => {
     }
 
     expect(
-      evaluateQueuedRun(
+      taskQueuedDecision(
         baseQueued({
           depGate: "waiting",
           isRemoteMachine: true,
@@ -252,28 +254,30 @@ describe("queued run eligibility (evaluateQueuedRun)", () => {
     ).toEqual({ kind: "wait", reason: "waiting_deps" });
 
     expect(
-      evaluateQueuedRun(baseQueued({ waitsForDeps: false, depGate: "broken" })),
+      taskQueuedDecision(
+        baseQueued({ waitsForDeps: false, depGate: "broken" }),
+      ),
     ).toEqual({ kind: "start" });
   });
 });
 
-describe("pending lane input wake (evaluatePendingStart)", () => {
+describe("pending lane input wake (taskPendingDecision)", () => {
   it("holds inputs when lane is open, parked later, awaiting a question, or blocked by dependency", () => {
     expect(
-      evaluatePendingStart(basePending({ hasOpenRunInLane: true })),
+      taskPendingDecision(basePending({ hasOpenRunInLane: true })),
     ).toEqual({ action: "hold", reason: "lane_open" });
-    expect(evaluatePendingStart(basePending({ taskStatus: "later" }))).toEqual({
+    expect(taskPendingDecision(basePending({ taskStatus: "later" }))).toEqual({
       action: "hold",
       reason: "task_later",
     });
     expect(
-      evaluatePendingStart(basePending({ waitingForQuestion: true })),
+      taskPendingDecision(basePending({ waitingForQuestion: true })),
     ).toEqual({ action: "hold", reason: "waiting_question" });
     expect(
-      evaluatePendingStart(basePending({ blockedByDependency: true })),
+      taskPendingDecision(basePending({ blockedByDependency: true })),
     ).toEqual({ action: "hold", reason: "blocked_by_dep" });
     expect(
-      evaluatePendingStart(
+      taskPendingDecision(
         basePending({
           taskStatus: "blocked",
           depGate: "broken",
@@ -284,33 +288,34 @@ describe("pending lane input wake (evaluatePendingStart)", () => {
   });
 
   it("discards inputs for missing, archived, plan, or non-workable tasks and distinguishes continuations", () => {
-    expect(evaluatePendingStart(basePending({ taskExists: false }))).toEqual({
+    expect(taskPendingDecision(basePending({ taskExists: false }))).toEqual({
       action: "discard",
       reason: "task_missing",
     });
-    expect(evaluatePendingStart(basePending({ taskArchived: true }))).toEqual({
+    expect(taskPendingDecision(basePending({ taskArchived: true }))).toEqual({
       action: "discard",
       reason: "task_archived",
     });
-    expect(evaluatePendingStart(basePending({ derivesStatus: true }))).toEqual({
+    expect(taskPendingDecision(basePending({ derivesStatus: true }))).toEqual({
       action: "discard",
       reason: "task_is_plan",
     });
     for (const status of ["backlog", "done", "cancelled"] as const) {
-      expect(evaluatePendingStart(basePending({ taskStatus: status }))).toEqual(
-        { action: "discard", reason: "task_not_workable" },
-      );
+      expect(taskPendingDecision(basePending({ taskStatus: status }))).toEqual({
+        action: "discard",
+        reason: "task_not_workable",
+      });
     }
     expect(
-      evaluatePendingStart(basePending({ hasContinuationSession: true })),
+      taskPendingDecision(basePending({ hasContinuationSession: true })),
     ).toEqual({ action: "start", waitsForDeps: false });
     expect(
-      evaluatePendingStart(
+      taskPendingDecision(
         basePending({ taskStatus: "todo", hasContinuationSession: false }),
       ),
     ).toEqual({ action: "start", waitsForDeps: true });
     expect(
-      evaluatePendingStart(
+      taskPendingDecision(
         basePending({
           isReviewerLane: true,
           taskStatus: "done",
@@ -321,7 +326,7 @@ describe("pending lane input wake (evaluatePendingStart)", () => {
   });
 });
 
-describe("restart recovery and remote resume (evaluateRecovery & evaluateAwayStanding)", () => {
+describe("restart recovery and remote resume (taskRecoveryDecision & taskAwayDecision)", () => {
   it("tracks surviving daemon/SSH runs, fails non-daemon or unopened starting runs, and gates crash continuation", () => {
     for (const status of [
       "queued",
@@ -329,29 +334,33 @@ describe("restart recovery and remote resume (evaluateRecovery & evaluateAwaySta
       "failed",
       "interrupted",
     ] as const) {
-      expect(evaluateRecovery(baseRecovery({ runStatus: status }))).toEqual({
-        action: "ignore",
-      });
+      expect(taskRecoveryDecision(baseRecovery({ runStatus: status }))).toEqual(
+        {
+          action: "ignore",
+        },
+      );
     }
-    expect(evaluateRecovery(baseRecovery())).toEqual({ action: "track_away" });
+    expect(taskRecoveryDecision(baseRecovery())).toEqual({
+      action: "track_away",
+    });
     expect(
-      evaluateRecovery(
+      taskRecoveryDecision(
         baseRecovery({ runStatus: "starting", hasNativeSession: true }),
       ),
     ).toEqual({ action: "track_away" });
     expect(
-      evaluateRecovery(
+      taskRecoveryDecision(
         baseRecovery({ runStatus: "starting", hasNativeSession: false }),
       ),
     ).toEqual({ action: "fail_restart", checkContinuation: false });
     expect(
-      evaluateRecovery(
+      taskRecoveryDecision(
         baseRecovery({ survivesRestart: false, isRemoteMachine: false }),
       ),
     ).toEqual({ action: "fail_restart", checkContinuation: false });
 
     expect(
-      evaluateRecovery(
+      taskRecoveryDecision(
         baseRecovery({
           isRemoteMachine: false,
           localDaemonOnline: false,
@@ -360,7 +369,7 @@ describe("restart recovery and remote resume (evaluateRecovery & evaluateAwaySta
       ),
     ).toEqual({ action: "fail_restart", checkContinuation: true });
     expect(
-      evaluateRecovery(
+      taskRecoveryDecision(
         baseRecovery({
           isRemoteMachine: false,
           localDaemonOnline: false,
@@ -376,7 +385,7 @@ describe("restart recovery and remote resume (evaluateRecovery & evaluateAwaySta
       { hasSessionId: false },
     ]) {
       expect(
-        evaluateRecovery(
+        taskRecoveryDecision(
           baseRecovery({
             isRemoteMachine: false,
             localDaemonOnline: false,
@@ -389,24 +398,22 @@ describe("restart recovery and remote resume (evaluateRecovery & evaluateAwaySta
   });
 
   it("handles away standing transitions (trying -> wait, online -> resume, down -> interrupt)", () => {
-    expect(evaluateAwayStanding(baseAway({ standing: "trying" }))).toEqual({
+    expect(taskAwayDecision(baseAway({ standing: "trying" }))).toEqual({
       action: "wait",
     });
-    expect(evaluateAwayStanding(baseAway({ standing: "online" }))).toEqual({
+    expect(taskAwayDecision(baseAway({ standing: "online" }))).toEqual({
       action: "resume",
     });
-    expect(evaluateAwayStanding(baseAway({ standing: "down" }))).toEqual({
+    expect(taskAwayDecision(baseAway({ standing: "down" }))).toEqual({
       action: "interrupt_away",
       checkContinuation: false,
     });
     expect(
-      evaluateAwayStanding(
-        baseAway({ isRemoteMachine: false, standing: "down" }),
-      ),
+      taskAwayDecision(baseAway({ isRemoteMachine: false, standing: "down" })),
     ).toEqual({ action: "interrupt_away", checkContinuation: true });
-    expect(
-      evaluateAwayStanding(baseAway({ runStatus: "interrupted" })),
-    ).toEqual({ action: "drop" });
+    expect(taskAwayDecision(baseAway({ runStatus: "interrupted" }))).toEqual({
+      action: "drop",
+    });
   });
 });
 

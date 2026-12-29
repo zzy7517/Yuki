@@ -1,11 +1,11 @@
 /**
  * Pure workspace cleanup eligibility rules.
  *
- * Single source of truth shared by UI previews (`WorkspaceCleanup.list`) and
- * execution passes (`WorkspaceCleanup.run` / `remove`). Preserves the workspace
- * whenever evidence is missing, stale, unreadable, incomplete, or contradicted
- * by an active run. Host `cleanup.ts` retains two-read disk verification,
- * `#taking` mutual exclusion, SQLite run history, and actual git removal.
+ * `verdictOf` delegates single-source rule precedence to Blood (`workspaceCleanupVerdict`
+ * in `native/core/tasks.blood`), shared by UI previews (`WorkspaceCleanup.list`) and
+ * execution passes (`WorkspaceCleanup.run`). Rare user-click manual removal helpers
+ * and branch string ownership checks remain in TypeScript. Host `cleanup.ts` retains
+ * two-read disk verification, `#taking` mutual exclusion, SQLite run history, and git removal.
  */
 import type {
   BoardTaskStatus,
@@ -13,11 +13,10 @@ import type {
   WorkspaceCleanupSettings,
   WorkspaceFactsView,
   WorkspaceKeepCause,
-  WorkspaceRule,
   WorkspaceVerdict,
 } from "@yuki/client-contracts";
+import { workspaceCleanupVerdict } from "@yuki/native";
 import { branchNames, keptForIgnoredFiles } from "@yuki/reposcan";
-import { finished } from "./status";
 
 /** What a rule that counts days needs of a task: when it last moved. */
 const daysSince = (from: number, now: number): number =>
@@ -55,66 +54,6 @@ export const nothingUncommitted = (changes: WorkspaceChanges | null): boolean =>
   changes.unstaged === 0 &&
   changes.untracked === 0;
 
-/**
- * The rules in the order they are looked for, and the first that matches is the one. `finished` is
- * what this host has always done; the other two count quiet days from the task's own last move.
- */
-const matchedRule = (
-  input: VerdictInput,
-  now: number,
-): { rule: WorkspaceRule } | { waiting: WorkspaceVerdict } | null => {
-  const task = input.task;
-  const facts = input.facts;
-  if (task === null || facts === null) {
-    return null;
-  }
-
-  // A parent that is done because its subtasks are has nothing to take away yet: its work is the
-  // thing being reviewed, and only archiving ends that.
-  const finishedForUs =
-    finished(task.status) && !(task.hasChildren && !task.archived);
-  if (input.settings.finished && (finishedForUs || task.archived)) {
-    return { rule: "finished" };
-  }
-
-  const quiet = daysSince(task.updatedAt, now);
-
-  // Its work has landed: every commit of its branch is in the project's checkout, so nothing in the
-  // worktree is the only copy of anything. A branch with no commits of its own counts — git cannot
-  // tell "landed" from "never started", and neither loses anything.
-  const mergedDays = input.settings.merged;
-  if (mergedDays !== null && facts.ahead === 0) {
-    if (quiet >= mergedDays) {
-      return { rule: "merged" };
-    }
-    return {
-      waiting: {
-        action: "keep",
-        cause: "waiting",
-        rule: "merged",
-        waiting: { elapsedDays: quiet, afterDays: mergedDays },
-      },
-    };
-  }
-
-  const idleDays = input.settings.idle;
-  if (idleDays !== null) {
-    if (quiet >= idleDays) {
-      return { rule: "idle" };
-    }
-    return {
-      waiting: {
-        action: "keep",
-        cause: "waiting",
-        rule: "idle",
-        waiting: { elapsedDays: quiet, afterDays: idleDays },
-      },
-    };
-  }
-
-  return null;
-};
-
 /** Whether any rule is switched on at all. */
 export const anyRuleOn = (settings: WorkspaceCleanupSettings): boolean =>
   settings.finished || settings.merged !== null || settings.idle !== null;
@@ -127,61 +66,25 @@ export function verdictOf(
   input: VerdictInput,
   now: number = Date.now(),
 ): WorkspaceVerdict {
-  // 1. Nothing is asked of a machine that is not linked: even its leftovers are its own to list.
-  if (!input.machineOnline) {
-    return { action: "keep", cause: "machine-offline" };
-  }
-
-  // 2. The directory is gone. Not kept — the host drops the path it had for it — and not removed.
-  if (input.facts !== null && input.facts.state === "missing") {
-    return { action: "keep", cause: "missing" };
-  }
-
-  // 3. A run is working in it, on any lane.
-  if (input.task !== null && input.task.running) {
-    return { action: "keep", cause: "run-going" };
-  }
-
-  // 4. Git would not say of it, so nothing is known of what is inside.
-  if (input.facts === null || input.facts.state === "unreadable") {
-    return { action: "keep", cause: "unreadable" };
-  }
-
-  // 5. A directory no task claims: listed, and removed by hand alone.
-  if (input.kind === "leftover") {
-    return { action: "keep", cause: "leftover" };
-  }
-
-  // 6. No rule switched on: nothing is ever taken automatically.
-  if (!anyRuleOn(input.settings)) {
-    return { action: "keep", cause: "rules-off" };
-  }
-
-  // 7. The first rule that matches, one that counts days saying how far it has got.
-  const matched = matchedRule(input, now);
-  if (matched === null) {
-    return { action: "keep", cause: "no-rule-matched" };
-  }
-  if ("waiting" in matched) {
-    return matched.waiting;
-  }
-  const rule = matched.rule;
-
-  // 8. A rule matched: the two protections are what still keeps it.
-  if (!nothingUncommitted(input.facts.changes)) {
-    return { action: "keep", cause: "uncommitted", rule };
-  }
-
-  // The rule of the ignored files is `@yuki/reposcan`'s (`keptForIgnoredFiles`), read here
-  // rather than again: doubt keeps the worktree in one place.
-  if (
-    input.settings.keepIgnoredFiles &&
-    keptForIgnoredFiles(input.facts.atRisk)
-  ) {
-    return { action: "keep", cause: "ignored-files", rule };
-  }
-
-  return { action: "remove", rule };
+  const { task, facts, settings } = input;
+  return workspaceCleanupVerdict({
+    isLeftover: input.kind === "leftover",
+    machineOnline: input.machineOnline,
+    factsState: facts === null ? null : facts.state,
+    hasTask: task !== null,
+    taskStatus: task === null ? null : task.status,
+    archived: task !== null && task.archived,
+    hasChildren: task !== null && task.hasChildren,
+    running: task !== null && task.running,
+    finishedOn: settings.finished,
+    mergedDays: settings.merged,
+    idleDays: settings.idle,
+    keepIgnoredFiles: settings.keepIgnoredFiles,
+    aheadZero: facts !== null && facts.ahead === 0,
+    clean: facts !== null && nothingUncommitted(facts.changes),
+    ignoredAtRisk: facts !== null && keptForIgnoredFiles(facts.atRisk),
+    quietDays: task === null ? 0 : daysSince(task.updatedAt, now),
+  });
 }
 
 export type ManualTaskRemovalDecision =
