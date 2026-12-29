@@ -12,7 +12,7 @@
 
 ## Blood 与 WebAssembly
 
-MCP、仓库扫描、终端和资源监控默认加载随包的 Wasm。只有修改 Blood 源码时需要本地编译器。生成、校验和部署见 [Blood 模块](../native/README.md)。
+服务端默认加载随包分发的 Wasm。修改 Blood 源码时才需要本地编译器。现有模块、生成和部署见 [Blood 模块](../native/README.md)。接手重构前先读[服务端迁移手册](blood-server-migration.md)，按职责选择任务、确认依赖方向并运行示例。
 
 ## 怎么验证一次改动
 

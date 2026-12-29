@@ -30,7 +30,7 @@
 
 ## 修改和验证
 
-1. 将 Blood 0.0.25 放入 PATH，准备 LLVM 21 的 wasm-ld。本次生成使用 Linux x64、LLVM 21.1.8 和 Node 24.22.3。可设置 BLOOD_WASM_LD 指向链接器。
+1. 将 Blood 0.0.25 放入 PATH，准备原生单测用的 Clang 和生成 Wasm 用的 wasm-ld。本次生成使用 Linux x64、LLVM 21.1.8 和 Node 24.22.3。可分别设置 `BLOOD_CC` 和 `BLOOD_WASM_LD`。安装、示例和模块边界见[服务端迁移手册](../docs/blood-server-migration.md)。
 2. 修改 core、frame 或 transport 下的源码。Wasm 签名与适配代码同步修改，公开 API 变动时同步修改[运行时声明](../packages/native/src/runtime.d.mts)。状态数组的字段顺序见各 Blood 文件。
 3. 在仓库根运行 `pnpm build:native`，将源码与生成文件一并提交。构建使用 wasm32、cdylib 和体积优化。
 4. 运行 `pnpm test:native` 做 Blood 静态检查、单测、重新编译比对和集成测试。普通 Vitest 会核对源码摘要，无需本地编译器。
