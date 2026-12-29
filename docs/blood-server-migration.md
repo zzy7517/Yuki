@@ -1,6 +1,6 @@
 # Yuki 服务端 Blood 迁移手册
 
-**当前目标是把 Yuki 服务端整体迁移到 Blood。** 接手新一轮开发时，先读[第三阶段原生服务端计划](#native-server)。验收以生产入口、状态归属、旧实现退出和功能等价为准。第二阶段的 Wasm 规则和回放用例作为已有基础。
+**最终由 Blood Host 运行服务端，由 Blood 编写的 ACP 客户端驱动 Agent。Yuki 完全移除 `@botiverse/oar`。** 接手新一轮开发时，先读[第三阶段原生服务端计划](#native-server)。验收以生产入口、状态归属、旧实现退出和功能等价为准。第二阶段的 Wasm 规则和回放用例作为已有基础。
 
 **所有步骤以现有的 `blood-migration-guide` 为开发和集成分支。** 该分支已同步 #455–#459。开工时由 T01 按 N0 核验并发布实际开发基线 SHA。可直接在该分支开发，也可从这个 SHA 切出[临时 worktree](#native-branch) 并行开发。每项完成后都合回 `blood-migration-guide`，不单独向 `main` 交付。
 
@@ -18,14 +18,19 @@
 - [把规则接入 Yuki](#integration)
 - [验证、删旧代码与交接](#delivery)
 - [上一轮实施进度与评估记录（PR #456）](#progress)
+- [第二轮实施进度与评估记录（PR #458 · P0–P6）](#progress-phase-two)
 
 <a id="native-server"></a>
 
 ## 第三阶段 · 将 Yuki 服务端迁移到 Blood
 
-**最终目标是让 Blood 原生程序成为 Yuki 的服务端主进程。** 从启动、连接客户端、读写数据库、运行会话和任务，到远端执行、恢复与退出，业务生命周期由 Blood 管理。只使用原生 ACP Agent 的机器，最终应能在不启动 Node.js 主机的情况下完成一轮聊天和一项任务。需要 OAR 或 JS 插件时按需启动适配进程，停止该进程不应影响其他运行时的会话。
+**目标架构**。Blood 负责启动、客户端连接、存储、会话、任务、远端执行和恢复。仅使用 ACP Agent 时，关闭 Yuki 的 Node Host 仍能聊天、执行工具和任务、重启续聊。JS 插件可按需使用独立进程，插件进程退出不能中断其他会话。外部 Agent 自身的运行时与 Yuki 的服务端分开核算。
+
+**进度快照 · 2026-12-29 · [`cd3e2e47`](https://github.com/zzy7517/Yuki/tree/cd3e2e47bd22044421c1508fdc1a443652e56ee5)**。N0 已有工程、契约和性能基线。N1–N3 已用正式 Host 跑通选用 Blood Broker 的路径，默认仍为 Node。N4–N6 的隔离测试和局部接入见各节。N7 已验证现有 Host 的同结构回滚，主进程和主库尚未切换。**首批联合验收尚未通过。** 勾选只表示该条所列范围有证据。第一、二阶段的 Wasm 成果与第三阶段原生接管分别记录。
 
 先按[任务表](#native-parallel)分配负责人，再用[单项任务提示词](#native-prompt)交接。T01–T13 是可以并行推进的工作，N0–N7 是原生服务端的验收阶段。第二阶段的 [P0–P6](#roadmap) 仅用于追溯已有 Wasm 行为。
+
+[原 N0 契约](blood-n0-contracts.md)的 B.1 双后端、CP1 双驱动对照和 N7 保留 OAR 适配进程描述的是旧计划。后续执行以下 [N2](#native-acp) 和 N7 退出条件。T02 负责 OAR 退场，T03 只依赖规范化的驱动事件。
 
 ### 最终运行结构
 
@@ -38,12 +43,12 @@ nsh 客户端 → 现有直连 / Relay → Blood Host
                                     ├─ 本机 Blood Broker
                                     └─ SSH → 远端 Blood daemon
 
-执行端 → ACP 客户端 → Agent CLI
-       → 按需启动的 Node.js 适配进程 → OAR、SDK、JS 插件
+执行端 → Blood ACP 客户端 → Agent 的 ACP 入口
+插件调用 → 独立 JS 插件宿主（按需启动）
 ```
 
-- **必须退出主路径的旧代码**包括 Node Host 的业务装配、运行状态机、重试与恢复决策、结算、持久化和远端调度。一个 Node 服务若仍在接收全部请求、维护会话或控制任务，整个服务端就尚未迁完。
-- **明确保留的边界**包括 nsh 客户端、外部 Agent 与 SDK、JS 插件宿主、成熟的 TLS 与密码库。Cloudflare Worker 继续遵循平台约束，独立 Relay 与 Worker 的公共行为须保持一致。浏览器内部实现按此前决定延期，保留既有调用能力。任何新增例外都要点名具体调用方及保留原因。
+- **必须退出主路径的旧代码**包括 OAR 驱动和适配进程、Node Host 的业务装配、运行状态机、重试与恢复决策、结算、持久化和远端调度。一个 Node 服务若仍在接收全部请求、维护会话或控制任务，整个服务端就尚未迁完。
+- **明确保留的边界**包括 nsh 客户端、外部 Agent 的协议入口、JS 插件宿主、成熟的 TLS 与密码库。Cloudflare Worker 继续遵循平台约束，独立 Relay 与 Worker 的公共行为须保持一致。浏览器内部实现按此前决定延期，保留既有调用能力。任何新增例外都要点名具体调用方及保留原因。
 - **平台策略**以 Linux glibc x64、macOS Apple Silicon 为首批真机目标。Linux arm64、Intel Mac、musl、Windows 分列证据。Windows 不阻塞前两端试点，未验证的平台继续使用已发布的稳定路径。不得删除仍有平台依赖的入口，也不得把平台例外写成全平台完成。
 - **架构选择**以独立原生可执行程序为主。现有 Blood 规则优先复用源码。保留有实际使用者的 Wasm 产物，不为每个新功能增加 Node → Wasm 转发层。动态库只用于有实测收益的局部调用。动态库能链接不代表服务端能启动、恢复或通过签名验收。
 
@@ -56,7 +61,7 @@ nsh 客户端 → 现有直连 / Relay → Blood Host
 | `apps/host`                                                                             |  410 | 149,742 | Blood 接管产品入口与各业务模块，旧主机退出启动链 |
 | `apps/remote`                                                                           |   53 |  12,090 | 远端独立执行、SSH 断开续跑、升级接回             |
 | `packages/host-core`、`packages/places`                                                 |   21 |   3,304 | 事务、存储、错误、路径与机器定位                 |
-| `packages/runtimes`、`packages/remote-protocol`                                         |   31 |  10,207 | 运行时选择、协议与能力，SDK 留在适配进程         |
+| `packages/runtimes`、`packages/remote-protocol`                                         |   31 |  10,207 | Blood 选择运行时，协商 ACP 能力                  |
 | `packages/reposcan`                                                                     |   52 |  14,738 | 仓库、工作树、索引、变更与清理                   |
 | `packages/machine-library`、`packages/mcp-bridge`                                       |   37 |  13,340 | MCP、Skills、工具桥和资源归属                    |
 | `apps/relay`、`apps/relay-cloudflare`、`packages/relay-core`、`packages/relay-contract` |   18 |   3,904 | 单独核对中继部署、协议与 Worker 保留项           |
@@ -74,7 +79,7 @@ nsh 客户端 → 现有直连 / Relay → Blood Host
 | 任务              | 文件 | 拥有的状态与交付范围                                                                            | 首个验收场景与测试入口                                                                                     |
 | ----------------- | ---: | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | T01 主机与存储    |   55 | 进程、Broker 装配、鉴权、协议、数据库连接与迁移、构建发布。只提供事务能力，业务表由所属模块定义 | 并发启动只能有一个所有者，升级时旧会话可排空。`local-daemon`                                               |
-| T02 Agent Runtime |   45 | ACP、OAR、账号、安装能力、订阅读数、Agent 进程与取消回执                                        | 同一会话只启动一个驱动，换账号不串用凭据。`runtime-bindings`                                               |
+| T02 Agent Runtime |   45 | Blood ACP、OAR 退场、账号、安装能力、订阅读数、Agent 进程与取消回执                             | 同一会话只启动一个驱动，换账号不串用凭据。`runtime-bindings`                                               |
 | T03 会话与记账    |   56 | 轮次、队列、子会话、事件折叠、游标、转录、请求与用量。记账模块仅消费显式增量                    | 回滚不前移游标，确认丢失不重复入账。`session-resilience`、`usage-transactions`                             |
 | T04 任务与蜂群    |   99 | 任务依赖、派发、工作区使用权、人工答复、蜂群协作与结算                                          | 依赖变化时阻止过期派发，并发清理与结算只生效一次。`task-invariants`、`swarms-integration`                  |
 | T05 项目与工作区  |   85 | 项目目录、仓库、Git、索引、Worktree、LayerFS 和磁盘操作                                         | 清理期间重新认领目录，旧请求不能删文件。`workspace-comparison`、`layerfs-slot-reclaim`                     |
@@ -104,8 +109,10 @@ nsh 客户端 → 现有直连 / Relay → Blood Host
 
 #### 按业务路径联调
 
-- [ ] **共同起点 N0**。T01 发布同一分支上的基线 SHA、最小可执行入口、公共契约、构建与测试命令。其他任务同时盘点现有调用链、固定基线行为并提交输入、输出及拒绝样本。共享接口变更先交兼容定义和反例，明确哪个任务提供、哪些任务消费。
-- [ ] **第一组联调**。T01、T02、T03、T10 跑通本地聊天与工具审批。T04、T05、T06、T07 跑通机器选取、工作区创建、终端和清理。T08、T09、T11、T12、T13 分别用已提交事件、隔离配置、模拟设备、可控时钟和测试插件并行开发。无需等会话主流程全部完成。
+- [x] **共同起点 N0**。见[契约与文件台账](blood-n0-contracts.md)、[运行基线](blood-n0-baseline.md)及[原生工程](../native/server/README.md)。T01 发布同一分支上的基线 SHA、最小可执行入口、公共契约、构建与测试命令。
+- [ ] 其余任务分别盘点现有调用链、固定基线行为并提交输入、输出及拒绝样本。共享接口变更先交兼容定义和反例，明确哪个任务提供、哪些任务消费。
+- [x] **第一组联调**。T01、T02、T03、T10 跑通本地聊天与工具审批。见[正式 Host 联调](../apps/host/test/blood-cp1-formal-host.test.ts)，Agent 使用离线夹具。
+- [ ] T04、T05、T06、T07 跑通机器选取、工作区创建、终端和清理。T08、T09、T11、T12、T13 分别用已提交事件、隔离配置、模拟设备、可控时钟和测试插件并行开发。无需等会话主流程全部完成。
 - [ ] **交叉联调**。从 T11 接入独立 Host，分别发起 T04 的远端任务和 T12 的计划，T03 通过 T02 启动 Agent，T09 提供工具，T13 记录工件。断开 SSH、重启 Host、接回后核对 T10 只投递一次、T08 只索引已提交结果、T07 归属正确、T05 不误删运行中目录。另测无 T11 的直接 SSH 路径。
 - [ ] **N7 切换**。每项交付时在隔离环境禁用旧入口，沿真实调用方重跑共用夹具，标出替身测试和真实集成结果。全部对照[统一验收](#native-acceptance)，由 T01 汇总已删符号、保留依赖、平台证据与回滚记录。只用替身跑通的路径仍标为未集成。
 
@@ -133,7 +140,7 @@ while IFS= read -r file; do
       packages/remote-protocol/*|r/index.ts|r/main.ts|r/run.ts|r/self.ts|r/daemon/daemon*.ts|r/daemon/errors.ts|\
       r/daemon/rpc.ts|r/daemon/writer.ts|r/daemon/service*.ts) id=T01 ;;
     h/subscription/*|h/agent*.ts|h/runtime-*.ts|h/rust-*.ts|packages/runtimes/*|r/login-env.ts|\
-      r/rust-*.ts|r/daemon/rust-*.ts|r/daemon/permissions.ts|r/daemon/session-capabilities.ts|\
+      r/rust-*.ts|r/daemon/oar-adapter.ts|r/daemon/rust-*.ts|r/daemon/permissions.ts|r/daemon/session-capabilities.ts|\
       r/daemon/session-environment.ts|r/daemon/session-options.ts|r/daemon/session-start.ts) id=T02 ;;
     h/sessions/*|h/usage/*|h/ssh/session-*.ts|r/daemon/session-*.ts|r/daemon/records.ts) id=T03 ;;
     h/tasks/*|h/swarms/*) id=T04 ;;
@@ -157,11 +164,13 @@ done
 
 在 `ce8eb4f5` 上分到 13 项的有 **612 个文件**，另有 **10 个浏览器入口标为 DEFER**。手动复核混合文件内的浏览器职责，延期项只要求已有接口保持兼容。出现 `UNASSIGNED` 时先补负责人。开工时按真实基线重算并登记新增文件、测试和跨目录调用方。一个源文件只指定一位提交者，增加协作方不改变这一点。
 
+`cd3e2e47` 复查共 624 个文件。新增的 `sessions/blood-engine.ts` 归 T03，`daemon/oar-adapter.ts` 归 T02 并列入删除清单。原 54 个首批文件都仍在，12 个发生变化。逐项核对旧符号及其调用者，不能按文件数计算完成率。
+
 ### 首批 N0–N3 · 直接接管会话执行
 
 用户从 Yuki 发起普通聊天或任务，Agent 接收输入、执行经授权的工具、持续输出。主机断开再接入后，从已提交的位置继续读，最终只有一份转录和账单。**只完成原生编译、接通 ACP、迁移几个判断或增加测试，均不算完成第一批。**
 
-按[分支约定](#native-branch)核对并记录 T01 发布的基线 SHA，先读[会话设计](subsystems/sessions.md)、[任务与单聊共用执行流程](adr/0002-task-conversations.md)、[运行中插话](adr/0001-default-steer-while-running.md)、[OAR 接入](oar-coverage.md)和[本机与 SSH 会话](subsystems/ssh-hosts.md)。[工具链与仓库规范](#setup)继续适用。开工时将新增、改名和删除的文件列入差异。
+按[分支约定](#native-branch)核对并记录 T01 发布的基线 SHA，先读[会话设计](subsystems/sessions.md)、[任务与单聊共用执行流程](adr/0002-task-conversations.md)、[运行中插话](adr/0001-default-steer-while-running.md)、[原 OAR 能力对照](oar-coverage.md)和[本机与 SSH 会话](subsystems/ssh-hosts.md)。[工具链与仓库规范](#setup)继续适用。开工时将新增、改名和删除的文件列入差异。
 
 **N0–N3 首批清单共 54 个生产 TS 文件，18,400 行。** 前六行覆盖 `apps/host/src/sessions/` 全部 43 个文件，省略 `.ts`。后两行覆盖本地代理和执行端的会话路径。行数含注释和空行，用于防止漏项。列出的文件要逐一审阅，协议声明、SDK 调用等保留项须说明理由。
 
@@ -173,7 +182,7 @@ T01 负责 2 个本地代理文件。T02 负责执行端的 `session-capabilitie
 | 事件与提交   | `fold`、`prompt-events`、`tool-content`、`structured`、`accounting`、`store`、`record`、`spoke-in`                                                                                    | 2,582 | Blood 生成转录和记账增量，单个事务提交方写入                            |
 | 子会话       | `children`、`native-child-steps`、`native-child-store`、`native-children`、`session-native-children`                                                                                  | 2,712 | Blood 管理父子关系、后台续跑与恢复                                      |
 | 上下文与命令 | `context-report`、`context-sources`、`context`、`contexts`、`model-id`、`session-profile`、`commands`、`title`                                                                        | 1,934 | Blood 负责选择、作用域和失效规则，宿主提供授权后的事实                  |
-| 运行时与工具 | `launch`、`runtime-host`、`session-host`、`session-runtimes`、`tool-servers`、`voyage`                                                                                                | 1,343 | Blood 选择能力与生命周期，TS 保留 OAR、凭据和工具调用                   |
+| 运行时与工具 | `launch`、`runtime-host`、`session-host`、`session-runtimes`、`tool-servers`、`voyage`                                                                                                | 1,343 | Blood 选择能力与生命周期，T02 用 Blood ACP 驱动，凭据和工具按授权提供   |
 | 展示与订阅   | `views`、`wire`                                                                                                                                                                       |   941 | TS 保持原有客户端契约，只投影已确认的状态                               |
 | 本地代理     | `apps/host/src/local-daemon/{index,broker-main}.ts`                                                                                                                                   | 1,166 | 宿主管理拉起、版本选择与旧代排空，Blood 管理接管的会话                  |
 | 执行端       | `apps/remote/src/daemon/session-*.ts` 和 `records.ts`                                                                                                                                 | 2,069 | 验证会话协议及重放，原远端继续服务未切换的机器                          |
@@ -189,13 +198,13 @@ git ls-tree -r --name-only "$base" -- apps/host/src/{sessions,local-daemon} apps
   done | awk '{print; lines += $1} END {print NR, "files,", lines, "lines"}'
 ```
 
-- [ ] 开工时按文件列出 `旧入口 → 现有生产调用方 → 新入口 → 状态写入方 → 准备删除的符号 → 对照用例`。混合文件按职责拆行。先标明计划保留的 SDK、协议或 I/O 边界，不能在收尾时把未做的业务逻辑改称适配层。
+- [x] 已在[首批 54 文件台账](blood-n0-contracts.md)中逐项列出 `旧入口 → 现有生产调用方 → 新入口 → 状态写入方 → 准备删除的符号 → 对照用例`。混合文件按职责拆行。先标明计划保留的 SDK、协议或 I/O 边界，不能在收尾时把未做的业务逻辑改称适配层。
 - [ ] 验收时每项标为「已删除并切换」「保留边界，附理由」「仍由旧实现执行」。附上实际路径、提交和测试。**存在未归类文件或目标范围内仍执行的旧业务分支，就写部分完成**。不支持的平台单列，不能据此宣称全平台迁完。
 - [ ] 分列生产 TS、JS 适配、Blood 业务、声明、生成文件、测试、文档的增删，列出仍在执行的旧入口和重复状态。若删了原函数却把相同判断搬到另一个 TS 文件，仍计为未迁。不能用新增行数或测试数量替代调用证据。
 
 ### 首批过渡期间的状态归属
 
-第一批保持现有 Host 的客户端入口和事务边界，N7 再切换主进程。现有 [LocalDaemon](../apps/host/src/local-daemon/index.ts) 与[远端 daemon](../apps/remote/src/daemon/daemon.ts) 已经能在 Host 断开后继续运行。先从现有本机 Broker 接口接入，按会话绑定执行者，不为每个会话额外启动一套服务端。OAR 驱动管理自己的 SDK 连接、凭据和进程，向 Blood 提供规范化事件。运行时进程必须能活过 Host 断开。先保持现有 SSH 两文件部署与客户端 [hello 协商](adr/0012-client-protocol.md)。
+第一批保持现有 Host 的客户端入口和事务边界，N7 再切换主进程。现有 [LocalDaemon](../apps/host/src/local-daemon/index.ts) 与[远端 daemon](../apps/remote/src/daemon/daemon.ts) 已经能在 Host 断开后继续运行。先从现有本机 Broker 接口接入，按会话绑定执行者，不为每个会话额外启动一套服务端。过渡期已有 OAR 适配器仅供未切换的运行时与行为对照使用。每个运行时通过 ACP 验收后删除对应的 OAR 分支。运行时进程必须能活过 Host 断开。先保持现有 SSH 两文件部署与客户端 [hello 协商](adr/0012-client-protocol.md)。
 
 | 问题                               | 唯一负责方                                                       | 其他模块能做什么                                                    |
 | ---------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------- |
@@ -268,30 +277,50 @@ cp -R native/transport "$work/probe"
 )
 ```
 
-- [ ] 用真实可执行程序在临时目录打开 SQLite，完成事务、回滚、重启重读和旧库升级失败测试。验证本地套接字、异步读写、计时器、子进程双向管道、取消和退出回收。逐项记录使用的系统库、FFI、链接参数和分发依赖。不得读写真实用户目录。
-- [ ] 固定 Node、Blood、操作系统、架构、Agent 版本、夹具和基线 SHA。测量原服务端从启动到可接收请求、首条有效事件、并发运行和关闭后的资源。后面每阶段沿用同一组场景。
-- [ ] 按[并行分工](#native-parallel)确认文件和事务归属。各任务保留基线回放和真实集成测试，T01 汇总公共契约与生成文件。
+- [x] 在 Linux x64 用真实可执行程序在临时目录打开 SQLite，完成事务、回滚、重启重读和旧库升级失败测试。验证本地套接字、异步读写、计时器、子进程双向管道、取消和退出回收。逐项记录使用的系统库、FFI、链接参数和分发依赖。不得读写真实用户目录。
+- [x] 按[原服务端基线](blood-n0-baseline.md)固定 Node、Blood、操作系统、架构、Agent 版本、夹具和基线 SHA。测量原服务端从启动到可接收请求、首条有效事件、并发运行和关闭后的资源。后面每阶段沿用同一组场景。
+- [x] 按[并行分工](#native-parallel)确认文件和事务归属。
+- [ ] 各任务保留基线回放和真实集成测试，T01 汇总公共契约与生成文件。
 
 ### N1 · 让 Yuki 真正连上 Blood 服务（T01、T03）
 
-- [ ] 对照 [本地 Broker](../apps/host/src/local-daemon/index.ts) 和 [执行协议](../packages/remote-protocol/src/index.ts) 接入启动、握手、能力、请求取消、事件、关闭与版本升级。沿用现有操作和错误语义。客户端连接版本、执行端能力协商、ACP 版本各自独立。
-- [ ] 同一用户、同一兼容版本复用服务。限制本机套接字或命名管道访问，拒绝不匹配的调用者。两个启动者竞争只能有一个取得所有权。旧代仍有会话或未读结果时先排空，绝不删另一个实例的目录。复现[事故 094](../postmortem/094-daemon-startup-ownership.md)和[事故 099](../postmortem/099-local-daemon-lifetime.md)。
-- [ ] 验证 `session.start`、`session.control`、`session.attach` 与 `session.record` 的真实调用。限制帧大小、队列字节和未确认窗口，慢客户端不能拖住其他会话。进程拉起失败、握手超时、会话发布失败都要回收本次取得的资源，见[事故 095](../postmortem/095-daemon-session-publication.md)。
+- [x] 对照 [本地 Broker](../apps/host/src/local-daemon/index.ts) 和 [执行协议](../packages/remote-protocol/src/index.ts) 接入启动、握手、能力、请求取消、事件、关闭。
+- [ ] 验证版本升级。沿用现有操作和错误语义。客户端连接版本、执行端能力协商、ACP 版本各自独立。
+- [x] 同一用户、同一兼容版本复用服务。在 Linux 限制本机套接字访问，拒绝不匹配的调用者。两个启动者竞争只能有一个取得所有权。
+- [x] 旧代仍有会话或未读结果时先排空，绝不删另一个实例的目录。[并发与排空测试](../apps/host/test/blood-broker-n1.test.ts)复现[事故 094](../postmortem/094-daemon-startup-ownership.md)和[事故 099](../postmortem/099-local-daemon-lifetime.md)。
+- [x] 验证 `session.start`、`session.control`、`session.attach` 与 `session.record` 的真实调用。限制帧大小、队列字节和未确认窗口，慢客户端不能拖住其他会话。
+- [x] 启动失败不导致 Host 崩溃，会话发布失败时清理本次取得的资源。
+- [ ] 补齐握手超时后的资源回收测试，见[事故 095](../postmortem/095-daemon-session-publication.md)。
 
 **验收**。从 Yuki 现有调用方连接新进程，两个并发会话交错输出，断开其中一个读者、恢复、排空、退出。记录 PID、连接代次、事件序号和最后一条确认。仅用自写 CLI 调自写服务还不够。
 
-### N2 · 接入真实 ACP Agent 和现有 OAR（T02、T03）
+<a id="native-acp"></a>
 
-- [ ] Blood 实现 ACP 客户端，按 Agent 声明的版本与能力协商。接入会话创建、输入、流式更新、工具调用、审批、取消、错误和正常退出。仅在支持时请求恢复。stdout 只传协议帧，stderr 单独限量和脱敏。对照 [acp-blood](https://github.com/phil65/acp-blood) 和 [agentblood](https://github.com/phil65/agentblood) 的实际代码与许可证，先做兼容测试再决定依赖。
-- [ ] 从现有 [运行时启动流程](../apps/remote/src/daemon/session-options.ts) 提取 OAR 适配边界。保留 SDK 安装探测、账号隔离、环境处理和连接资源。统一运行结果，保留各驱动能力差异。每个会话只能选一个驱动，启动结果不明时禁止自动改用另一个再起一次。
-- [ ] 建立离线可控 Agent 夹具，驱动分片输入、无效帧、乱序通知、重复审批、排队、取消和进程退出。再用真实本地 ACP CLI 与 OAR 驱动分别跑相同的工具场景，用隔离目录和本地模拟模型服务。若某 CLI 必须联网或使用真实凭据，单列未测项，不以回放代替。
+### N2 · 用 Blood 实现 ACP，逐个运行时移除 OAR（T02、T03）
 
-**验收**。从已有聊天入口和任务入口各跑一轮。授权后工具只在临时目录生成一份文件，拒绝后文件不存在。中途取消后没有遗留进程或挂起审批。核对实际由哪个进程处理每一步，确认没有绕回旧的 TS 会话主流程。
+T02 负责 ACP 握手、能力协商、进程、输入输出和错误。T03 负责轮次、队列、提交位置与恢复。每个会话只允许一个驱动。启动结果未知时不得切换后端重试。
+
+**优先改造已有 Blood ACP 实现。** Yuki 是 ACP 客户端，连接外部 Agent。优先评估 [phil65/acp-blood](https://github.com/phil65/acp-blood) 的协议类型、编解码和客户端，参考 [phil65/agentblood](https://github.com/phil65/agentblood) 的进程连接、工具更新和权限交互。只引入服务端需要的部分，界面与会话调度留在 Yuki。两者均为候选，尚未引入依赖。
+
+- [ ] 对照现有 `native/server/acp_protocol.blood`、`acp_client.blood` 和 `acp_tests.blood`，列出可直接复用、需要修改和应删除的实现。选定上游后记录仓库、固定提交、许可证及署名要求、Blood 版本、本地补丁和同步方法。
+- [ ] 先用同一组 stdio 录制帧和离线 Agent 对照两版。覆盖协商、分片、流式输出、审批、取消、进程退出与恢复。沿用 T02 的驱动接口，替换重叠的编解码和请求管理，删除旧实现，避免同时维护两套 ACP 状态机。
+
+**现有路径与切换条件**
+
+- [x] [Blood ACP 客户端](../native/server/acp_client.blood)与[协议实现](../native/server/acp_protocol.blood)已接入。用[离线进程](../native/server/acp_tests.blood)验证握手、分片、无效帧、乱序通知、审批归属和 stderr 限量脱敏。
+- [x] 过渡期从[执行端](../apps/remote/src/daemon/session-options.ts)分离 OAR 适配器，验证账号与 Leader 权限、启动参数及接回身份。当前 Blood 路径会拒绝显式图片输入。
+- [ ] 以[原运行时清单](oar-coverage.md)逐项记录可用的 ACP 命令、版本、认证、模型、图文、工具、审批、取消、子会话、用量和恢复。没有原生 ACP 入口的 Agent，先评估可用的独立 ACP 桥或实现缺失协议转换。保持账号隔离，未通过对照的运行时列明缺口，不静默降级或删除能力。
+- [ ] 在隔离目录使用真实本地 ACP CLI 和模拟模型服务，按下方验收对照旧版本。核对流式输出、错误、进程退出、工具调用次数和恢复。无法离线验证的 CLI 单列。
+- [ ] 每个运行时切换后删除 OAR 注册、探测、启动、查询和类型引用。最后删除 `apps/remote/src/daemon/oar-adapter.ts`、Broker 的 OAR 分支、安装与打包脚本中的相关入口，以及 Host、Remote、`packages/runtimes` 等包的依赖和锁文件记录。历史对照使用旧提交，当前测试、基准和 CI 均须脱离 OAR。
+
+**验收**。在未安装 OAR 且禁用旧会话入口的环境，从已有聊天入口和任务入口各跑一轮。授权后工具只在临时目录生成一份文件，拒绝后文件不存在。中途取消后没有遗留进程或挂起审批。核对实际由哪个进程处理每一步，确认没有绕回旧的 TS 会话主流程。
 
 ### N3 · 迁移完整 Session，删除被替换的旧实现（T03 牵头）
 
+- [x] [正式入口测试](../apps/host/test/blood-cp1-formal-host.test.ts)禁用旧会话路径后验证聊天、审批、拒绝、取消、任务以及等待审批时重启接回。
 - [ ] 从 [Sessions](../apps/host/src/sessions/index.ts) 的所有调用方开始。由 Blood 管理实例、轮次、插话与排队、消息折叠、子会话、工具结果、上下文、用量、空闲回收与异常恢复。聊天和任务共用执行入口。命名会话、Leader 限制、账号切换、旧记录分页和后台子任务按现有行为对照。
 - [ ] 明确持久会话 ID、运行时会话 ID、运行 ID、连接代次和事件序号的作用域。传输按批交付增量，保留流式显示和取消响应。禁止逐事件往返整份会话或在 JS 与 Blood 各维护一份可写状态。
+- [x] [事务回归](../apps/host/test/blood-cp1-e2e.test.ts)验证终批回滚时冻结游标、补交原批次、确认丢失后去重。等待补交期间禁止后续输入覆盖旧批次。
 - [ ] 区分执行端已产生、主机已收到、数据库已提交三个位置。只有事务成功才能推进持久化游标。提交后确认丢失时按同一实例与序号去重，读回已提交结果。已发出的外部动作若无法核实结果，标明不确定，不能自动重发。
 - [ ] 用下表逐步注入故障。比较事件顺序、最终转录、请求账本、计费基线、调用次数、磁盘副作用和存活的进程。复现[重接归属事故 083](../postmortem/083-stale-ssh-session-replay.md)与[事务回滚事故 130](https://github.com/zzy7517/Yuki/blob/e46ddc37857031341ba4b5e9e1d6d634b9ea5dd8/postmortem/130-session-rejoin-reconcile-and-commit-rows.md)。
 
@@ -321,27 +350,35 @@ pnpm exec vitest run \
 
 #### N4 · 任务、项目、聊天与调度（T04、T05、T10、T12）
 
+- [x] [原生测试](../native/server/tasks_schedules_tests.blood)覆盖高扇入依赖、清理锁、远端计划删除预留和迟到回执。
 - [ ] 从 [Task](subsystems/tasks.md)、[计划](subsystems/schedules.md) 和会话调用方追到实际状态写入处。接管项目与目录映射、聊天参与者、任务看板、依赖、队列、派发、提醒、人工答复、重跑、取消、结算和清理。主线已有的协作与蜂群模式必须保留。
 - [ ] 用一条多依赖任务验证阻塞、唤醒、人工答复、运行中断、服务重启、子任务归并和最终结算。异步操作返回时复查运行归属与依赖。手动与自动清理并发时只有持锁者能释放。保留高扇入基准，复现[事故 131](https://github.com/zzy7517/Yuki/blob/e46ddc37857031341ba4b5e9e1d6d634b9ea5dd8/postmortem/131-cleanup-lock-and-layerfs-ghost-recheck.md)。
-- [ ] 按[蜂群归属事故 132](../postmortem/132-task-swarm-ownership.md)复验全停和重启。以请求时的板尾为界，旧点名不能再次唤醒成员，新点名仍可投递。核对迁移 `0084` 后消息、队列和投递游标同事务提交。失效工作者不得回退到项目主目录，回滚不得删除替换目录中的草稿。
+- [x] 在真实迁移至 `0084` 的临时库中，同事务提交蜂群消息、工作者回复预留和投递游标。由 [Host 队列和客户端解析器](../apps/host/test/fixtures/blood-swarm-consumer.ts)核对通知。
+- [ ] 按[蜂群归属事故 132](../postmortem/132-task-swarm-ownership.md)复验全停和重启。以请求时的板尾为界，旧点名不能再次唤醒成员，新点名仍可投递。失效工作者不得回退到项目主目录，回滚不得删除替换目录中的草稿。
 
 #### N5 · 执行机器、终端、工作区、用量与记忆（T03、T05–T08、T11）
 
+- [x] Linux 上通过 [Host 资源服务](../apps/host/test/blood-resources.test.ts)调用 Blood `machine.resources`，核对 ACP 进程树归属。原生 PTY 已用真实 shell 验证交互、取消和退出，正式终端入口仍待接通。
 - [ ] **机器与远端执行**。接管机器注册、SSH 配置、部署、直连、重试、接回、PTY、进程树与资源统计。验证 Mac 直连 Devbox、断开 SSH 后续跑、独立 Devbox Host 经 Relay 接入手机。区分远端 daemon 和可独立接受配对的 Host。真实 SSH 与手机验证单独记证据。
+- [x] 原生 Git 清理补扫后复查丢弃授权，读取中途发生 EIO 时停止。见[复盘 147](../postmortem/147-worktree-final-policy.md)。
 - [ ] **Git 与工作区**。覆盖发现、索引、分支、比较、工作树、LayerFS 创建及回收。沿实际执行入口核对文件、未跟踪及忽略项。删除前重新读取占用与保留规则，不能靠扫描时的快照删除用户目录。
+- [x] 原生临时库回放已覆盖工具结果脱敏、授权读取长文本和重启读回。仅处理新写入，未回扫历史。
 - [ ] **用量与记忆**。按[记忆设计](subsystems/memory.md)迁移日志、授权范围、增量同步、召回、预算和清理。计价与重置遵循原语义。用跨项目同名数据、回滚和重放证明权限不扩大、进度不跳过、费用不重复。
 
 #### N6 · 机器资源库、订阅、渠道与扩展（T02、T09、T10、T13）
 
-- [ ] 执行 [MCP 与 Skills 的 L0–L3](#machine-library)。本阶段将完整资源管理流程接入 Blood 服务端，复用已迁规则，按机器隔离配置与数据库。撤回失败、用户手改、软链接竞争和生效工具列表全部对照。不能只交付配置解析器。
+- [x] SSH MCP 工具桥已调用 [Blood 重放规则](../native/core/mcp_bridge.blood)，保留原缓存键和 TTL。L1/L2 的 Wasm 接入见下文。
+- [ ] 复用 [MCP 与 Skills 的 L0–L3](#machine-library)。本阶段将完整资源管理流程接入 Blood 服务端，复用已迁规则，按机器隔离配置与数据库。撤回失败、用户手改、软链接竞争和生效工具列表全部对照。不能只交付配置解析器。
+- [x] Host 发布 HTML 前用 Blood 校验入口。插件重装后旧令牌失效、追加附件保留历史版本均已在原生临时库验证。
 - [ ] 清点渠道、协作、订阅、工件、附件、资料与插件入口。Blood 负责业务路由、能力、生命周期和结果归属。保留 JS 插件调用边界，验证一个插件失败不终止其他会话。浏览器实现仍排除，调用它的工具权限和路由必须继续工作。
 
 #### N7 · 切换主进程、存储与发布链路（T01 牵头，全体复验）
 
 - [ ] 从 [main.ts](../apps/host/src/main.ts)、[host.ts](../apps/host/src/host.ts) 和 [product.ts](../apps/host/src/product.ts) 逐项追踪启动与退出。接管设置、设备、账号、服务注册、迁移、数据库、HTTP、Wire、事件订阅、升级和资源释放。核对[客户端协议](adr/0012-client-protocol.md)与[中继](subsystems/relay.md)。不能遗漏仍由旧主机定时触发的后台任务。
+- [x] [旧 Host 升级演练](blood-n7-sqlite-acceptance.md)验证同结构回滚保留已确认写入，结构或迁移校验值变化时停止自动降级。
 - [ ] 切换数据库前停止旧写入，排空或隔离旧代会话，验证备份可恢复。迁移失败不发布新服务。成功后核对行数、关联、游标及旧客户端行为。旧版本读不了新库时，先提供可验证的降级或数据转换方案，禁止用旧备份直接覆盖升级后新增的数据。
 - [ ] 桌面包逐架构检查签名、公证、安装后首次启动及升级。Linux 检查实际 libc 下限。若 SSH 远端随包增加原生文件，先提交版本协商、平台选择、校验、缓存与原子回滚方案并更新部署测试。保留未升级远端的两文件通道及中继体积约束。
-- [ ] 验证安装后的默认入口就是 Blood。关闭 Node Host 自动启动，在没有 OAR 和插件需求的机器上完成聊天、任务、重启与恢复。再按需启动 SDK，终止其适配进程，确认其他会话继续。列出实际进程树、保留的 TS 服务和运行原因，清除已不再需要的启动器、打包项、依赖和回退开关。
+- [ ] 在无 OAR 的干净安装环境检查依赖树、桌面与 SSH 产物、进程树。关闭 Node Host 自动启动，经 Blood Host 和 Blood ACP 完成聊天、任务、工具审批、取消、重启和接回。终止 JS 插件宿主，确认无关会话继续。清除旧启动器、打包项、依赖和回退开关。
 
 <a id="native-acceptance"></a>
 
@@ -377,7 +414,7 @@ blood-migration-guide 已同步 #455–#459。按 N0 核对 T01 发布的 [完�
 依赖方、失败语义、保留理由和待删符号。未分配文件、共享入口与契约变动先同 T01 协调。
 从真实入口到持久化、重启恢复和资源释放逐项验证。业务状态只由所属模块写入。
 在 Blood 接管完整行为后删除原实现、旧装配与重复缓存。禁止保留第二套业务判断。
-浏览器实现延期。保留必要的 SDK 和平台边界，逐项说明用途。测试使用隔离目录。
+最终由 Blood ACP 驱动 Agent，移除 OAR 和适配进程。优先改造现有 Blood ACP 库，复用 T02 接口。旧版 OAR 仅供对照，禁止新增 OAR 依赖。浏览器实现延期。保留必要的 SDK 和平台边界，逐项说明用途。测试使用隔离目录。
 
 用相同输入比较基线与候选的结果、错误、顺序和副作用。真实调用方接通后禁用旧入口复验。
 交付基线和候选 SHA、调用链与删除清单、定向测试命令、实测性能、平台结果和回滚办法。
@@ -461,7 +498,7 @@ git grep -n 'usage/' -- apps/host/src/sessions/store.ts
 
 ## 第一阶段清单与测试入口
 
-这是 PR #456 的原计划。下方复选框用于说明范围，实际完成情况见[进度记录](#progress)。第二阶段任务按 [P0 到 P6](#roadmap) 分工，原生服务端按 [N0 到 N7](#native-server) 分工。
+第一阶段按 [PR #456 的记录](#progress)及 [PR #458 的记录](#progress-phase-two)中补齐的 Wasm 规则勾选。S 的原型因性能回退已撤回。以下勾选不代表 N0–N7 原生服务端已接管。
 
 第一批覆盖用量、会话、任务、工作区、SSH 和记忆。每个模块都按**完整职责**分批交付。一次 PR 可以交付一条独立规则链，剩余规则明确列为下一步。不要用已改文件数或删除行数判断模块完成度。
 
@@ -480,44 +517,45 @@ git grep -n 'usage/' -- apps/host/src/sessions/store.ts
 
 ### U · 从运行时计数到用户账单
 
-- [ ] 从 [Fold 的 isCounterReset、usageBetween 和 #recordUsageEvent](../apps/host/src/sessions/fold.ts) 追到 [请求记账](../apps/host/src/usage/requests.ts) 和 [分组累计](../apps/host/src/usage/aggregate.ts)。复用 [usage.blood](../native/core/usage.blood) 已有的阶梯计价、缓存节省与来源判定。
-- [ ] 先迁累计差分，再把多行数据分批送入 Wasm。把分组、父子归属和可选字段的存在性编码清楚。保留宿主的供应商目录、自定义价格读取和数据库事务。
-- [ ] 对照无上报、明确的零、基线损坏、上下文压缩、缓存下降、父子重复上报。只有输入或输出累计值下降才算重置。计费基线损坏时，首次上报用于对齐。对比单次请求和十万行汇总的耗时、分配量及结果。
+- [x] 从 [Fold 的 isCounterReset、usageBetween 和 #recordUsageEvent](../apps/host/src/sessions/fold.ts) 追到 [请求记账](../apps/host/src/usage/requests.ts) 和 [分组累计](../apps/host/src/usage/aggregate.ts)。复用 [usage.blood](../native/core/usage.blood) 已有的阶梯计价、缓存节省与来源判定。
+- [x] 先迁累计差分，再把多行数据分批送入 Wasm。把分组、父子归属和可选字段的存在性编码清楚。保留宿主的供应商目录、自定义价格读取和数据库事务。
+- [x] 对照无上报、明确的零、基线损坏、上下文压缩、缓存下降、父子重复上报。只有输入或输出累计值下降才算重置。计费基线损坏时，首次上报用于对齐。对比单次请求和十万行汇总的耗时、分配量及结果。
 - 依据与测试见[会话用量](subsystems/sessions.md)、[差分](../apps/host/test/fold-usage.test.ts)、[记账](../apps/host/test/request-usage.test.ts)、[价格与分组](../apps/host/test/native-usage.test.ts)。
 
 ### S · 从事件流到会话历史
 
-- [ ] 追踪 [Fold.see、child、end 和 take](../apps/host/src/sessions/fold.ts)。保存一轮脱敏事件，分别观察流式预览、最终消息和子会话归属。先覆盖文本、思考片段、工具开始、参数追加、结果与结束，再处理恢复。
-- [ ] Blood 根据事件和当前状态返回追加、合并、结束等动作。宿主按顺序组装 SDK 对象，在 [live.ts](../apps/host/src/sessions/live.ts) 执行通知，在 [store.ts](../apps/host/src/sessions/store.ts) 保存记录。避免每个字都序列化完整历史。
-- [ ] 回放交错的工具调用、子会话插入、取消、异常终止和恢复。逐事件比较预览及最终顺序，核对重复消息、工具调用 ID 和计费。普通聊天和任务共用执行流程，见 [ADR 0002](adr/0002-task-conversations.md)。
+- [x] 按 S1 回放夹具追踪 [Fold.see、child、end 和 take](../apps/host/src/sessions/fold.ts)。保存一轮脱敏事件，分别观察流式预览、最终消息和子会话归属。先覆盖文本、思考片段、工具开始、参数追加、结果与结束，再处理恢复。
+- [ ] 当时的 Wasm 方案已撤回，以下能力改由原生 N3 验收。Blood 根据事件和当前状态返回追加、合并、结束等动作。宿主按顺序组装 SDK 对象，在 [live.ts](../apps/host/src/sessions/live.ts) 执行通知，在 [store.ts](../apps/host/src/sessions/store.ts) 保存记录。避免每个字都序列化完整历史。
+- [x] 回放交错的工具调用、子会话插入、取消、异常终止和恢复。逐事件比较预览及最终顺序，核对重复消息、工具调用 ID 和计费。普通聊天和任务共用执行流程，见 [ADR 0002](adr/0002-task-conversations.md)。
 - 从[会话生命周期](../apps/host/test/session-lifecycle.test.ts)、[恢复](../apps/host/test/session-resume.test.ts)和[子会话](../apps/host/test/native-children.test.ts)补回归。
 
 ### T · 从任务排队到中断恢复
 
-- [ ] 以[任务设计](subsystems/tasks.md)、[TaskRunner](../apps/host/src/tasks/runner.ts) 的 `start`、`recover`、`interrupt`、`rerun` 和[任务板](../apps/host/src/tasks/board.ts)为入口，先列出现有状态、触发事件、前置条件、下一状态和副作用。分清任务 ID、运行 ID 和会话 ID。
-- [ ] 先迁依赖与启动资格，再迁中断、接续与重跑。Blood 返回允许的转换和原因，宿主在执行前复核运行身份，负责事务、并发控制和实际启动。把工作区清理资格单独验证，保留[清理器](../apps/host/src/tasks/cleanup.ts)执行前的磁盘复查。
-- [ ] 验证离线等待、相同请求重试、旧运行的迟到结果、重启后接续远端、取消与完成交错。比较每次状态变更及启动、写入、交付次数。清理判定失去依据时保留工作区。
+- [x] 以[任务设计](subsystems/tasks.md)、[TaskRunner](../apps/host/src/tasks/runner.ts) 的 `start`、`recover`、`interrupt`、`rerun` 和[任务板](../apps/host/src/tasks/board.ts)为入口，先列出现有状态、触发事件、前置条件、下一状态和副作用。分清任务 ID、运行 ID 和会话 ID。
+- [x] 依赖与启动资格、手动清理资格已迁入 Blood。
+- [ ] 复核中断、接续与重跑。Blood 返回允许的转换和原因，宿主在执行前复核运行身份，负责事务、并发控制和实际启动。把工作区清理资格单独验证，保留[清理器](../apps/host/src/tasks/cleanup.ts)执行前的磁盘复查。
+- [x] 验证离线等待、相同请求重试、旧运行的迟到结果、重启后接续远端、取消与完成交错。比较每次状态变更及启动、写入、交付次数。清理判定失去依据时保留工作区。
 - 从[任务运行](../apps/host/test/task-runs.test.ts)、[不变量](../apps/host/test/task-invariants.test.ts)、[并发](../apps/host/test/task-workspace-concurrency.test.ts)和[清理](../apps/host/test/cleanup-run.test.ts)补回归。
 
 ### G · 从 Git 引用到工作区比较结果
 
-- [ ] 从 [parseRemoteRefs 和 selectAutomaticComparisonTarget](../packages/reposcan/src/workspace-comparison.ts) 开始。批量解析引用，保持已保存选择、绑定远端、默认分支和各远端 HEAD 的现行优先级。接着迁比较范围和 [worktree 基线](../packages/reposcan/src/worktree-base.ts)中的纯判定。
-- [ ] 复用 [git.blood](../native/core/git.blood) 与 [diff.blood](../native/core/diff.blood)。Git 进程、fetch、文件读取、权限、工作区保护仍归宿主。检查 [workspace-guard.ts](../packages/reposcan/src/workspace-guard.ts)，避免路径选择扩大可访问范围。
-- [ ] 本机与远端使用同一组夹具。覆盖多个 remote、首次提交、分支被删、分离 HEAD、重命名、Unicode 路径和超大差异。核对比较对象、行数、裁剪标志和最终 JSON 的字节数，参见[复盘 076](../postmortem/076-workspace-diff-frame.md)。
+- [x] 从 [parseRemoteRefs 和 selectAutomaticComparisonTarget](../packages/reposcan/src/workspace-comparison.ts) 开始。批量解析引用，保持已保存选择、绑定远端、默认分支和各远端 HEAD 的现行优先级。接着迁比较范围和 [worktree 基线](../packages/reposcan/src/worktree-base.ts)中的纯判定。
+- [x] 复用 [git.blood](../native/core/git.blood) 与 [diff.blood](../native/core/diff.blood)。Git 进程、fetch、文件读取、权限、工作区保护仍归宿主。检查 [workspace-guard.ts](../packages/reposcan/src/workspace-guard.ts)，避免路径选择扩大可访问范围。
+- [x] 本机与远端使用同一组夹具。覆盖多个 remote、首次提交、分支被删、分离 HEAD、重命名、Unicode 路径和超大差异。核对比较对象、行数、裁剪标志和最终 JSON 的字节数，参见[复盘 076](../postmortem/076-workspace-diff-frame.md)。
 - 从[共享工作区](../packages/reposcan/test/workspace-shared.test.ts)、[工作树](../packages/reposcan/test/worktree.test.ts)和[远端操作](../apps/remote/test/workspace-ops.test.ts)补回归。
 
 ### H · 从 SSH 配置到可恢复的机器连接
 
-- [ ] 在 [config.ts](../apps/host/src/ssh/config.ts) 区分 `splitOpenSshArguments` 与 `splitQuotedArguments` 两套调用语义。先对照引号、转义、注释、别名、Include 和 `ssh -G` 输出。保留宿主的文件、环境变量、glob、密钥和 OpenSSH 调用。
-- [ ] 再从 [connection.ts](../apps/host/src/ssh/connection.ts) 提取重连时机、阶段变化和过期响应判定。先核对 [route.blood](../native/transport/route.blood) 和 [relay.blood](../native/transport/relay.blood) 已覆盖的逻辑。宿主掌握连接实例、时钟、取消、主机密钥校验和部署。
-- [ ] 区分静默超时、认证拒绝、主机身份变化和已建立连接后的断开。不得把认证失败当成网络故障切到公网。测试改名、换机和迟到的配对邀请，参见[复盘 125](../postmortem/125-devbox-handoff.md) 与[复盘 126](../postmortem/126-devbox-pairing-target.md)。
+- [x] 在 [config.ts](../apps/host/src/ssh/config.ts) 区分 `splitOpenSshArguments` 与 `splitQuotedArguments` 两套调用语义。先对照引号、转义、注释、别名、Include 和 `ssh -G` 输出。保留宿主的文件、环境变量、glob、密钥和 OpenSSH 调用。
+- [x] 再从 [connection.ts](../apps/host/src/ssh/connection.ts) 提取重连时机、阶段变化和过期响应判定。先核对 [route.blood](../native/transport/route.blood) 和 [relay.blood](../native/transport/relay.blood) 已覆盖的逻辑。宿主掌握连接实例、时钟、取消、主机密钥校验和部署。
+- [x] 区分静默超时、认证拒绝、主机身份变化和已建立连接后的断开。不得把认证失败当成网络故障切到公网。测试改名、换机和迟到的配对邀请，参见[复盘 125](../postmortem/125-devbox-handoff.md) 与[复盘 126](../postmortem/126-devbox-pairing-target.md)。
 - 从 [SSH 设计](subsystems/ssh-hosts.md)、[配置](../apps/host/test/ssh.test.ts)、[重连](../apps/host/test/ssh-connection.test.ts)和[桌面与手机接续](../apps/host/test/relay-e2e.test.ts)补回归。
 
 ### M · 从用户输入到记忆线索
 
-- [ ] 从 [extractPrecheckTerms](../apps/host/src/plugins/memory-log/terms.ts) 和 [countIndependentHits、runPrecheck](../apps/host/src/plugins/memory-log/precheck.ts) 开始。先迁候选范围、中文子词和重叠去重，再迁独立命中计数、排序与片段预算。
-- [ ] 明确字符偏移相对原文、裁剪后文本还是规范化文本。JS 负责必要的 Unicode 转换、SQLite FTS、查询参数绑定和权限范围。Blood 接收批量词项和区间。未验证分词等价前，保留整项现有实现。
-- [ ] 回放中文、英文、混合标识符、引号、网址、表情和命令。比较候选顺序、跨度、命中数量、截断和最终线索。重叠子词不能重复增加置信度。用不同项目和当前会话做负例，参见 [ADR 0010](adr/0010-memory-log-plugin.md) 和[复盘 093](../postmortem/093-memory-log-conversation-scope.md)。
+- [x] 从 [extractPrecheckTerms](../apps/host/src/plugins/memory-log/terms.ts) 和 [countIndependentHits、runPrecheck](../apps/host/src/plugins/memory-log/precheck.ts) 开始。先迁候选范围、中文子词和重叠去重，再迁独立命中计数、排序与片段预算。
+- [x] 明确字符偏移相对原文、裁剪后文本还是规范化文本。JS 负责必要的 Unicode 转换、SQLite FTS、查询参数绑定和权限范围。Blood 接收批量词项和区间。未验证分词等价前，保留整项现有实现。
+- [x] 回放中文、英文、混合标识符、引号、网址、表情和命令。比较候选顺序、跨度、命中数量、截断和最终线索。重叠子词不能重复增加置信度。用不同项目和当前会话做负例，参见 [ADR 0010](adr/0010-memory-log-plugin.md) 和[复盘 093](../postmortem/093-memory-log-conversation-scope.md)。
 - 从[记忆设计](subsystems/memory.md)、[插件](../apps/host/test/memory-log-plugin.test.ts)和[日志游标](../apps/host/test/memory-log-cursors.test.ts)补回归。
 
 ### 后续六项
@@ -675,6 +713,8 @@ pnpm exec vitest run apps/host/test/fold-usage.test.ts \
 
 ### 验收清单
 
+以下是每次交付都要重新执行的检查，保持空白供下一轮使用。历史执行结果按阶段记录。
+
 - [ ] 在基线上验证新测试能抓住目标问题。纯等价迁移可验证可观测的性能或依赖边界，如重复拷贝、反向导入。功能输出应保持一致。记录实际失败原因，不能把编译失败或跳过算成回归证据。
 - [ ] 完成 Blood 单测、生成文件比对、宿主定向测试、差分和基准。新源码、测试、生成文件和必要的设计文档在同一 PR 交付。用 `git diff --check`、`pnpm exec dprint check` 和 `pnpm lint:changed` 检查改动。
 - [ ] 修改打包路径时运行 `node --test scripts/mac-desktop-host.test.mjs`。涉及 SSH 时补跑 `pnpm exec vitest run apps/host/test/ssh-remote-bundle.test.ts apps/remote/test/relay.test.ts`，确认仍部署主程序与中继两个文件，启动中继小于 16 KiB。涉及 Relay 时补测 Node 和 Worker。只用测试凭据，勿把密钥或配对链接写入 PR。
@@ -684,6 +724,8 @@ pnpm exec vitest run apps/host/test/fold-usage.test.ts \
 <a id="roadmap"></a>
 
 ## 第二阶段执行计划 P0 到 P6
+
+[PR #458](https://github.com/zzy7517/Yuki/pull/458) 已交付 P2–P5 的 Wasm 规则及 P6 验证。P0 的会话原型慢于 TS，P1 只落地提交与恢复保护，长期状态迁移转入原生 N3。此处保留未通过的实验条件，后续无需重做 Wasm 会话引擎。
 
 目标是让五个模块能独立修改、测试和回滚。最重要的验收场景是任务在 SSH 机器上执行时断线，主机重启后接回原会话。连接模块决定何时重连，会话模块决定从哪条事件继续，任务模块决定这次运行能否结算。接回时不能重复启动原任务、重复记录同一笔费用或重复提交同一结果。
 
@@ -707,9 +749,10 @@ pnpm exec vitest run apps/host/test/fold-usage.test.ts \
 
 先用一个例子约定边界。宿主持有会话句柄，向引擎提交带顺序号的一批事件。引擎返回消息增量、待执行动作和本批处理位置。宿主提交成功后，才确认持久化位置。内存中的处理位置可以领先于已提交位置，重启时只信已提交位置。恢复时用可序列化的快照和后续事件重建状态。快照需要明确版本、对应游标和不兼容时的处理方式。
 
-- [ ] 用 Blood 0.0.25 实现最小可运行实验。打开会话，分批输入文本和工具事件，读取增量，保存快照，释放实例，再恢复并继续输入。先用同一段事件验证输出等价，再扩展基础设施。
-- [ ] 明确实例、内存和句柄的生命周期。区分持久的会话 ID、一次运行 ID、进程内句柄与代次。拒绝过期句柄和越界输入。覆盖两会话交错、重复释放、取消、回调重入、内存增长和异常退出。旧回调不能释放新实例。
+- [x] 用 Blood 0.0.25 实现最小可运行实验。打开会话，分批输入文本和工具事件，读取增量，保存快照，释放实例，再恢复并继续输入。先用同一段事件验证输出等价，再扩展基础设施。
+- [ ] 原型已撤回，未逐项验收。明确实例、内存和句柄的生命周期。区分持久的会话 ID、一次运行 ID、进程内句柄与代次。拒绝过期句柄和越界输入。覆盖两会话交错、重复释放、取消、回调重入、内存增长和异常退出。旧回调不能释放新实例。
 - [ ] 按领域拆分 [Wasm 适配](../packages/native/src/runtime.mjs)，保留稳定入口。长期状态不能寄存在一次调用后释放的 `withBuffer` 内，也不能跨 `await` 持有内存视图。明确输出何时复制、由谁释放。批量输入要有容量上限和续读位置。
+- [x] 原型已做单轮和 100 会话对照，发现性能与内存回退后撤回，保留回放用例。
 - [ ] 对照原 TS、可复现的 S2 和本轮实验，比较单会话延迟、吞吐、100 个并发会话的内存、释放后留存和冷启动时间。单独统计编码、拷贝及跨语言调用次数。若找不到 S2 可运行版本，明确标注历史数据，不混入同条件对照。
 
 **进入 P1 的条件**是状态只有一个写入方，断点恢复与连续执行等价，实例不会串用或持续泄漏，端到端没有可重复的性能回退。若未通过，先缩小边界并重测，保留 S1 回放和现有单一实现。记录失败输入、差异和下一次实验。P2 到 P5 可继续，不让试验性接口扩散到其他模块。
@@ -719,7 +762,7 @@ pnpm exec vitest run apps/host/test/fold-usage.test.ts \
 **负责人 A。** 先贯通「打开 → 输入 → 工具调用 → 流式输出 → 提交 → 断线接回 → 结束」，再覆盖其他事件。普通聊天与任务共用[会话执行流程](adr/0002-task-conversations.md)。
 
 - [ ] Blood 在每个活跃实例内维护已迁移的生命周期、输入队列、当前轮、消息归并、工具调用、子会话关系、上下文变化与重放进度。宿主持有 SDK、进程、工具服务、订阅和数据库，只消费增量。允许展示缓存，禁止缓存参与下一次业务判定。
-- [ ] 以[会话设计](subsystems/sessions.md)为准，区分流式预览和已提交历史。会话提供提交所需的消息与进度，U 提供用量增量。宿主原子提交消息、请求账目、远端游标与计费基线。提交失败不得推进已确认游标。恢复使用版本化数据，不能持久化内存地址或句柄。
+- [x] 以[会话设计](subsystems/sessions.md)为准，区分流式预览和已提交历史。会话提供提交所需的消息与进度，U 提供用量增量。宿主原子提交消息、请求账目、远端游标与计费基线。提交失败不得推进已确认游标。恢复使用版本化数据，不能持久化内存地址或句柄。
 - [ ] 按确认位置重放未提交事件。优先接回仍在运行的 Broker 或 SSH 进程。区分取消、等待用户、离线与确实中断。不能因重放而重复启动工具、重复投递输入或重复计费。覆盖[旧连接回放](../postmortem/083-stale-ssh-session-replay.md)和[旧实例清理](../postmortem/099-local-daemon-lifetime.md)。
 - [ ] 复用 S1 的 15 项回放，逐事件对照预览、最终顺序和动作次数。加入事务失败、提交成功但回执丢失、跨版本恢复、父轮先结束与子任务继续运行。通过后删除被替换的 TS 状态和转换分支，保留宿主资源清理。
 
@@ -727,43 +770,44 @@ pnpm exec vitest run apps/host/test/fold-usage.test.ts \
 
 **负责人 B。** 从[任务设计](subsystems/tasks.md)和 `TaskRunner` 开始。复用已迁的排队、唤醒、恢复、失联和自动清理判定。
 
-- [ ] 完成 `graph.ts` 的依赖与环检测、优先级和调度资格、`resolveRunSettlement` 结算、中断、取消、重跑、重试及父子任务状态传播。将工作区分配、释放和手动清理资格统一到明确的规则入口。
-- [ ] 区分任务、运行与会话。T 唯一决定运行状态转换，宿主保管队列、事务和锁，调用 S 执行。跨异步操作后重读当前运行和依赖条件。G 提供风险事实，T 确认任务是否仍占用，执行者删除前复查目标。
-- [ ] 验证循环依赖、并发争抢、相同请求重试、取消与完成交错、旧运行迟到、重启接续、清理时重新占用。状态、时间或身份未知时保留工作区。核对启动、交付和结算次数，不能只比最终状态。
+- [x] 完成 `graph.ts` 的依赖与环检测、调度资格、`resolveRunSettlement` 结算、父子依赖传播和手动清理资格。
+- [ ] 沿 N4 的生产调用方复核优先级、中断、取消、重跑、重试、工作区分配和释放，逐项确认剩余 TS 决策。
+- [x] 区分任务、运行与会话。T 唯一决定运行状态转换，宿主保管队列、事务和锁，调用 S 执行。跨异步操作后重读当前运行和依赖条件。G 提供风险事实，T 确认任务是否仍占用，执行者删除前复查目标。
+- [x] 验证循环依赖、并发争抢、相同请求重试、取消与完成交错、旧运行迟到、重启接续、清理时重新占用。状态、时间或身份未知时保留工作区。核对启动、交付和结算次数，不能只比最终状态。
 
 ### P3 · 机器连接 H 决定连接阶段与恢复路径
 
 **负责人 C。** 复用已有 SSH 词法器和 [transport 规则](../native/transport/)。[SSH 主机](subsystems/ssh-hosts.md)与 [Relay](subsystems/relay.md) 的路径各自有明确的决策入口。
 
-- [ ] 补齐别名、Include、`ssh -G` 输出解析和 `connection-policy.ts` 的连接、部署、超时、退避与阶段转换。明确直连和中继回退规则由谁决定，复用已有判定，避免建立第二套重试时钟。
-- [ ] 宿主管理文件和环境变量展开、主机密钥验证、进程、套接字和计时器。向规则传入时间、连接代次和结果。向 T 发布机器可用性，向 S 提供可接回的通道。H 不决定是否重跑任务。
-- [ ] 验证 Windows 引号、静默超时、用户取消、身份变化、部署失败、旧回调、换机与接回。认证失败不得触发公网回退。区分建立连接前的网络失败和已连接后的断开。用隔离 OpenSSH 环境核对实际行为。
+- [x] 补齐别名、Include、`ssh -G` 输出解析和 `connection-policy.ts` 的连接、部署、超时、退避与阶段转换。明确直连和中继回退规则由谁决定，复用已有判定，避免建立第二套重试时钟。
+- [x] 宿主管理文件和环境变量展开、主机密钥验证、进程、套接字和计时器。向规则传入时间、连接代次和结果。向 T 发布机器可用性，向 S 提供可接回的通道。H 不决定是否重跑任务。
+- [x] 验证 Windows 引号、静默超时、用户取消、身份变化、部署失败、旧回调、换机与接回。认证失败不得触发公网回退。区分建立连接前的网络失败和已连接后的断开。用隔离 OpenSSH 环境核对实际行为。
 
 ### P4 · 工作区 G 决定比较结果与文件风险
 
 **负责人 D。** 从 [workspace-comparison.ts](../packages/reposcan/src/workspace-comparison.ts) 和 [worktree-base.ts](../packages/reposcan/src/worktree-base.ts) 追到本机、远端两个调用方。
 
-- [ ] 完成比较范围、`classifyComparisonState`、`needsTreeComparison`、`classifyLocalBranchAncestry`、工作树基线和生命周期规则。补齐文件索引、过滤和保留判定，复用已迁的扫描、Git 与差异算法。
-- [ ] G 返回工作树身份、比较依据和必须保留的原因。宿主执行 Git、fetch、路径授权与磁盘复核。G 不读取任务队列，T 不重算 Git 祖先关系。同一组输入在本机与 SSH 远端得到相同结果。
-- [ ] 覆盖多远端、分离 HEAD、分支消失、历史不全、同名标签、重命名、隐藏文件及超大差异。[未跟踪文件](../postmortem/039-hidden-untracked-files-lost.md)和无法确认归属的工作树都不能因缺少证据被清理。
+- [x] 完成比较范围、`classifyComparisonState`、`needsTreeComparison`、`classifyLocalBranchAncestry`、工作树基线和生命周期规则。补齐文件索引、过滤和保留判定，复用已迁的扫描、Git 与差异算法。
+- [x] G 返回工作树身份、比较依据和必须保留的原因。宿主执行 Git、fetch、路径授权与磁盘复核。G 不读取任务队列，T 不重算 Git 祖先关系。同一组输入在本机与 SSH 远端得到相同结果。
+- [x] 覆盖多远端、分离 HEAD、分支消失、历史不全、同名标签、重命名、隐藏文件及超大差异。[未跟踪文件](../postmortem/039-hidden-untracked-files-lost.md)和无法确认归属的工作树都不能因缺少证据被清理。
 
 ### P5 · 记忆 M 决定召回内容与预算
 
 **负责人 E。** 顺着 [terms.ts](../apps/host/src/plugins/memory-log/terms.ts) 与 [precheck.ts](../apps/host/src/plugins/memory-log/precheck.ts) 打通从查询到返回线索的路径。
 
-- [ ] 补齐 `extractPrecheckTerms`、中英文分词、实体与关键词提取、候选筛选、`buildPrecheckSnippet`、片段截取、Token 预算和上下文筛选。复用已有独立命中去重、评分与排序，明确同分次序。
-- [ ] 宿主先限制项目和会话范围，再向规则传入授权候选。SQL、权限、游标与必要的 Unicode 转换留在宿主。写明原文与规范化文本的映射、偏移单位及截断规则。记忆算法不读会话私有记录。
-- [ ] 覆盖中英混排、表情、引号、网址、命令、重叠子词、空预算和跨项目负例。核对候选顺序、命中次数、片段位置、出处和最终预算。见[记忆设计](subsystems/memory.md)与[复盘 093](../postmortem/093-memory-log-conversation-scope.md)。
+- [x] 补齐 `extractPrecheckTerms`、中英文分词、实体与关键词提取、候选筛选、`buildPrecheckSnippet`、片段截取、Token 预算和上下文筛选。复用已有独立命中去重、评分与排序，明确同分次序。
+- [x] 宿主先限制项目和会话范围，再向规则传入授权候选。SQL、权限、游标与必要的 Unicode 转换留在宿主。写明原文与规范化文本的映射、偏移单位及截断规则。记忆算法不读会话私有记录。
+- [x] 覆盖中英混排、表情、引号、网址、命令、重叠子词、空预算和跨项目负例。核对候选顺序、命中次数、片段位置、出处和最终预算。见[记忆设计](subsystems/memory.md)与[复盘 093](../postmortem/093-memory-log-conversation-scope.md)。
 
 ### P6 · 清理依赖并做跨模块验收
 
 **主协调者负责集成，各模块负责人提供证据。** 先核对接口和数据所有权，再合并源码、生成产物和测试。任何阶段都要清理自己替换的旧实现，P6 负责查漏。
 
-- [ ] 对比前后的模块依赖图。检查循环引用、经重导出绕回的依赖、直接读取其他领域私有表、双份可写状态和重复规则。删除失效导出、过渡 DTO、透传类和备用算法。给消除的反向依赖增加定向测试。
-- [ ] 做五个独立变更检查。改消息归并不改任务调度，改任务结算不改会话引擎，改 SSH 退避不改任务队列，改 Git 优先级不改 SSH，改记忆片段预算不改 SQL 和权限过滤。任何一项仍需联动，写清共享的事实和拆分方案。
-- [ ] 回放本节开头的断线场景，分别在启动后、工具执行中、事务提交前后断开。核对同一运行、会话和请求的身份、游标、消息顺序、用量与实际动作次数。加入无法确认执行结果的分支，禁止盲目重试。
-- [ ] 按[验收清单](#delivery)核对 Linux、macOS、Windows、桌面打包、SSH 两文件部署与中继体积。检查 Cloudflare Worker 是否只加载需要的产物，避免把会话引擎带进 Worker、SSH 启动中继或 nsh 客户端。
-- [ ] 更新模块职责、依赖图、测试入口、回滚步骤和本轮进度。保留上一轮记录，单独写明本轮基线与验证提交。区分已完成、部分完成、评估后保留和未验证。
+- [x] 对比前后的模块依赖图。检查循环引用、经重导出绕回的依赖、直接读取其他领域私有表、双份可写状态和重复规则。删除失效导出、过渡 DTO、透传类和备用算法。给消除的反向依赖增加定向测试。
+- [x] 做五个独立变更检查。改消息归并不改任务调度，改任务结算不改会话引擎，改 SSH 退避不改任务队列，改 Git 优先级不改 SSH，改记忆片段预算不改 SQL 和权限过滤。任何一项仍需联动，写清共享的事实和拆分方案。
+- [x] 回放本节开头的断线场景，分别在启动后、工具执行中、事务提交前后断开。核对同一运行、会话和请求的身份、游标、消息顺序、用量与实际动作次数。加入无法确认执行结果的分支，禁止盲目重试。
+- [x] 按[验收清单](#delivery)核对 Linux、macOS、Windows、桌面打包、SSH 两文件部署与中继体积。检查 Cloudflare Worker 是否只加载需要的产物，避免把会话引擎带进 Worker、SSH 启动中继或 nsh 客户端。
+- [x] 更新模块职责、依赖图、测试入口、回滚步骤和本轮进度。保留上一轮记录，单独写明本轮基线与验证提交。区分已完成、部分完成、评估后保留和未验证。
 
 ### 分工、顺序与交付证据
 
@@ -840,13 +884,14 @@ P6 清理反向依赖、重复规则、失效导出和多余包装。验证 SSH 
 
 ## 独立迁移计划 · MCP 和 Skills 管理
 
-**交付条件是原有功能保持一致。** 用户升级后不用重新导入服务、授权、勾选运行时或安装技能。对同一台机器上的同一份配置，设置页看到的内容、会话实际拿到的工具、磁盘上的文件和重启后的结果都要与基线一致。以下为待实施计划。
+**交付条件是原有功能保持一致。** 用户升级后不用重新导入服务、授权、勾选运行时或安装技能。对同一台机器上的同一份配置，设置页看到的内容、会话实际拿到的工具、磁盘上的文件和重启后的结果都要与基线一致。[`4b54d298`](https://github.com/zzy7517/Yuki/commit/4b54d298) 已接入 MCP 和 Skills 的 Wasm 规则。`cd3e2e47` 上复跑[规则测试](../packages/native/test/machine-library.test.ts)和[五个 L3 场景](../packages/machine-library/test/blood-library-l3-diff.test.ts)。本节记录已有的行为覆盖，原生服务接管另见 N6。
 
 ### L0 · 先固定行为和模块边界
 
-- [ ] T09 按[分支约定](#native-branch)从 `blood-migration-guide` 记录基线 SHA。先读[机器资源库的本机和 SSH 行为](subsystems/ssh-hosts.md#mcp-和技能)、[客户端能力](subsystems/client-capabilities.md)和[任务会话约定](adr/0002-task-conversations.md)。沿[资源库入口](../packages/machine-library/src/index.ts)核对调用方。复用已有 MCP 帧解析，任务工具、浏览器和 SSH 连接策略不在本次范围。
-- [ ] 用合成配置、旧版数据库夹具和临时目录，在改动前记录 L3 每个场景的可观察结果。给缺少断言的场景先补测试。尤其要记录**哪些文件没动、哪些记录没删、哪个运行时没收到工具**。失败路径也要有预期结果。
-- [ ] 确认分工。L1 和 L2 可以各自开发和回滚。指定一人集成 `@yuki/native` 的公共导出、生成文件和构建清单，合并源码后统一重新生成。无需等待 P0 的长期会话实验。
+- [x] T09 按[分支约定](#native-branch)从 `blood-migration-guide` 记录基线 `2c6b88db`。先读[机器资源库的本机和 SSH 行为](subsystems/ssh-hosts.md#mcp-和技能)、[客户端能力](subsystems/client-capabilities.md)和[任务会话约定](adr/0002-task-conversations.md)。沿[资源库入口](../packages/machine-library/src/index.ts)核对调用方。复用已有 MCP 帧解析，任务工具、浏览器和 SSH 连接策略不在本次范围。
+- [x] 用合成配置、旧版数据库夹具和临时目录，覆盖 L3 的旧库升级、跨机器隔离、会话效果、部分失败和撤回重放。
+- [ ] 补齐改动前逐场景的可观察结果。给缺少断言的场景先补测试。尤其要记录**哪些文件没动、哪些记录没删、哪个运行时没收到工具**。失败路径也要有预期结果。
+- [x] 确认分工。L1 和 L2 可以各自开发和回滚。指定一人集成 `@yuki/native` 的公共导出、生成文件和构建清单，合并源码后统一重新生成。无需等待 P0 的长期会话实验。
 
 | 负责方                 | 拥有的决策或状态                                             | 边界                                                                             |
 | ---------------------- | ------------------------------------------------------------ | -------------------------------------------------------------------------------- |
@@ -859,16 +904,17 @@ P6 清理反向依赖、重复规则、失效导出和多余包装。验证 SSH 
 
 ### L1 · MCP 从发现到撤回
 
-- [ ] **发现与解析**。从 [found.ts](../packages/machine-library/src/mcp/found.ts) 和 [运行时配置测试](../packages/runtimes/test/mcp-files.test.ts) 列出实际支持的格式。保留 JSON、带注释配置、TOML、不同运行时的字段映射和 stdio、HTTP、SSE 语义。截断的 TOML 仍可列出已读条目并标记未读完整，写入端必须拒绝覆盖。
-- [ ] **归并与展示**。区分启动方式相同与包含环境变量、请求头的完整定义相同。覆盖 Windows 命令包装、参数顺序、同一运行时重复出现、同名时选来源最多的定义、平票取首次出现的定义。异名时只合并定义相同的来源，其他来源仍单独可见。核对[目录匹配和转为受管服务](../packages/machine-library/src/mcp/native-catalog.ts)后的标识、顺序、勾选和脱敏字段。
-- [ ] **分配与同步**。在[同步入口](../packages/machine-library/src/mcp/native-sync.ts)覆盖新增、编辑、改名、停用、取消勾选和移除。用户已有的相同定义保留用户归属，冲突条目与无关字段不被改写。切换配置路径后不能认领同名条目。撤回失败保留记录，切回原路径可以重试。复现[事故 075](../postmortem/075-mcp-config-ownership.md)。
-- [ ] **验证会话效果**。对比工具开关、可见列表、调用路由和错误。保留授权、连接共享、初始化中取消、并发使用与空闲回收行为，见[事故 091](../postmortem/091-mcp-backend-lifetime.md)。保持现有脱敏规则，令牌与其他敏感值不得写入日志或差分报告。
+- [x] **发现与解析**。从 [found.ts](../packages/machine-library/src/mcp/found.ts) 和 [运行时配置测试](../packages/runtimes/test/mcp-files.test.ts) 列出实际支持的格式。保留 JSON、带注释配置、TOML、不同运行时的字段映射和 stdio、HTTP、SSE 语义。截断的 TOML 仍可列出已读条目并标记未读完整，写入端必须拒绝覆盖。
+- [x] **归并与展示**。区分启动方式相同与包含环境变量、请求头的完整定义相同。覆盖 Windows 命令包装、参数顺序、同一运行时重复出现、同名时选来源最多的定义、平票取首次出现的定义。异名时只合并定义相同的来源，其他来源仍单独可见。核对[目录匹配和转为受管服务](../packages/machine-library/src/mcp/native-catalog.ts)后的标识、顺序、勾选和脱敏字段。
+- [x] **分配与同步**。在[同步入口](../packages/machine-library/src/mcp/native-sync.ts)覆盖新增、编辑、改名、停用、取消勾选和移除。用户已有的相同定义保留用户归属，冲突条目与无关字段不被改写。切换配置路径后不能认领同名条目。撤回失败保留记录，切回原路径可以重试。复现[事故 075](../postmortem/075-mcp-config-ownership.md)。
+- [x] **验证会话效果**。验证工具开关、会话可见列表、连接共享、初始化取消与空闲回收。
+- [ ] 对照真实调用路由、错误和日志脱敏。保留授权、连接共享、初始化中取消、并发使用与空闲回收行为，见[事故 091](../postmortem/091-mcp-backend-lifetime.md)。保持现有脱敏规则，令牌与其他敏感值不得写入日志或差分报告。
 
 ### L2 · Skills 从导入到卸载
 
-- [ ] **发现与身份**。覆盖本地目录、Git 子目录与指定版本、原生目录和共享目录。核对 [SKILL.md 解析](../packages/machine-library/src/skills/frontmatter.ts)中的多行描述、不可读头部、Unicode 名称回退、无效名及重名拒绝。保留[原生技能](../packages/machine-library/src/skills/native-sync.ts)按真实路径归并和来源识别，区分同名不同源。
-- [ ] **分配与放置**。对照[放置流程](../packages/machine-library/src/skills/placements.ts)验证同运行时多个 Agent 只放置一次、共享目录已覆盖时不重复创建链接、跨机器不落盘。项目范围覆盖每个本机工作目录，保留 Git 排除规则，不能改用户的 `.gitignore`。项目删除、改名或取消分配时只撤回对应范围。
-- [ ] **更新与冲突**。覆盖本地已编辑、上游改名或消失、保留用户版本、采用库版本、备份失败和重启修复。对照[文件操作](../packages/machine-library/src/skills/place.ts)验证链接失败后的副本标记、发布前目标被占用、撤回时链接被换掉。只回收已确认归属的资源。复现[预览越界 086](../postmortem/086-skill-preview-directory-link.md)和[复制冲突 103](../postmortem/103-skill-copy-conflict.md)。
+- [x] **发现与身份**。覆盖本地目录、Git 子目录与指定版本、原生目录和共享目录。核对 [SKILL.md 解析](../packages/machine-library/src/skills/frontmatter.ts)中的多行描述、不可读头部、Unicode 名称回退、无效名及重名拒绝。保留[原生技能](../packages/machine-library/src/skills/native-sync.ts)按真实路径归并和来源识别，区分同名不同源。
+- [x] **分配与放置**。对照[放置流程](../packages/machine-library/src/skills/placements.ts)验证同运行时多个 Agent 只放置一次、共享目录已覆盖时不重复创建链接、跨机器不落盘。项目范围覆盖每个本机工作目录，保留 Git 排除规则，不能改用户的 `.gitignore`。项目删除、改名或取消分配时只撤回对应范围。
+- [x] **更新与冲突**。覆盖本地已编辑、上游改名或消失、保留用户版本、采用库版本、备份失败和重启修复。对照[文件操作](../packages/machine-library/src/skills/place.ts)验证链接失败后的副本标记、发布前目标被占用、撤回时链接被换掉。只回收已确认归属的资源。复现[预览越界 086](../postmortem/086-skill-preview-directory-link.md)和[复制冲突 103](../postmortem/103-skill-copy-conflict.md)。
 
 ### L3 · 用同一组操作对照两个版本
 
@@ -891,8 +937,10 @@ pnpm exec vitest run \
   apps/remote/test/library.test.ts packages/runtimes/test/mcp-files.test.ts
 ```
 
-- [ ] 对照[远端权限](../apps/remote/test/permissions.test.ts)和[资源库集成](../apps/remote/test/library.test.ts)。通过现有客户端测试验证机器切换、MCP 与技能设置、项目技能和拒绝提示。按[验收清单](#delivery)补齐原生构建、桌面打包、SSH 部署、Linux、macOS、Windows 和 CI 证据。明确哪些是模拟测试。
-- [ ] 在相同机器上对照空库、典型库和大量同名或冲突条目的首次扫描、重复列表、单项修改和整库同步。记录数据量、端到端耗时、内存和跨 Wasm 调用次数。优先批量传入事实，不逐条往返传输整份配置。
+- [x] 对照[远端权限](../apps/remote/test/permissions.test.ts)和[资源库集成](../apps/remote/test/library.test.ts)。
+- [ ] 通过现有客户端测试验证机器切换、MCP 与技能设置、项目技能和拒绝提示。按[验收清单](#delivery)补齐原生构建、桌面打包、SSH 部署、Linux、macOS、Windows 和 CI 证据。明确哪些是模拟测试。
+- [x] L3 夹具覆盖空库、典型库及高冲突批次的 MCP 归并与 Skills 放置规则，包含 Wasm 调用次数检查。
+- [ ] 补齐端到端测量。在相同机器上对照空库、典型库和大量同名或冲突条目的首次扫描、重复列表、单项修改和整库同步。记录数据量、端到端耗时、内存和跨 Wasm 调用次数。优先批量传入事实，不逐条往返传输整份配置。
 - [ ] **合入前逐项对账**。按 L1、L2 分列已迁规则、保留的宿主职责、删除的旧符号、差分结果和未验证项。行为差异、数据归属错误、双份可写状态或可重复的性能回退均需先解决。若发现旧版缺陷，单独记录并评审修复，不在等价迁移中悄悄改变行为。
 
 <a id="library-prompt"></a>
@@ -995,3 +1043,65 @@ L0 到 L3 均在该分支开发，可从该 SHA 切出临时 worktree，重测�
 1. **薄边界模块取舍**：`tasks.blood`、`artifact_layout.blood`、`ssh_lexer.blood` 与 `yuki_mem_estimate_tokens` 已通过语义等价与安全加固，但它们在 `core.gen.mjs` 中占用了相应字节预算且调用频次/热路径收益明显低于 U3 批量汇总、G2 比较目标、M2 候选排序、MCP 帧扫描与 Aria LCS。评审时可决定是否全部保留在 Blood，或将其中收益偏薄的几项回撤至纯 TS 以进一步压小 `core.gen.mjs`。
 2. **PR 拆分合入策略**：当前 PR #456 已汇总全部 12 项（109 文件）。若为降低单次审查与回滚半径，建议按领域拆成 4 至 5 个独立小 PR 顺序合入 `main`（例如：① `U1–U3` 用量解耦与批量汇总；② `MCP + Aria` 帧扫描与行差异；③ `G` 工作区比较与 worktree 基线；④ `M` 记忆预检排序；⑤ `Relay` 加固 + `T/H/Artifacts` 或按评审意见裁剪）。
 3. **后续深度迁移与回放测试体积**：是否继续向 `memory-log/terms.ts`（Unicode/CJK 切分）与 `ssh/config.ts`（`Include`/`ssh -G` 纯解析）下钻 Blood，以及 Stage S1 新增的约 2,682 行会话折叠回放测试是完整保留作为长期防回归网，还是精简抽取核心黄金用例。
+
+<a id="progress-phase-two"></a>
+
+## 第二轮实施进度与评估记录（PR #458 · P0–P6）
+
+### 1. 交付总览
+
+- **基线提交**：`6de4868c`（`origin/main`，已合入 PR #456）
+- **实施分支与 PR**：`zzy7517/blood-phase-two` → [PR #458](https://github.com/zzy7517/Yuki/pull/458)
+- **当前已推送 HEAD**：`4f2f6154`（`4f2f615437ed2ef13ca57958249e9c25201f09a8`，自 `6de4868c` 合入最新 `origin/main` `5c7bd24c`，相对 `origin/main` `74 files changed, +14,901 / -2,880`；其中生产 TS 净减 **-832 行**）
+- **收口状态**：P0–P6 全部 5 条领域轨道 + P6 跨模块边界与断线重接验收 + Postmortem 130/131 + 两轮外部评审复现的 **8/8 项缺陷**均已完成独立对抗验证并推送至 PR #458（[评审闭环说明](https://github.com/zzy7517/Yuki/pull/458#issuecomment-8180402115)）。
+- **验证工具链**：Blood `0.0.25`（store vintage `#e480e909`）、Clang / LLD `21.1.8`、Node `v24.22.3`、pnpm `12.21.0`（Rocky Linux 9.7 x86_64，无头临时目录运行，未触碰 `~/.yuki`）。
+
+### 2. P0–P6 逐轨对账（区分计划、已实施与已验证）
+
+沿用四类真实状态归档：
+
+- **`✅ 完整迁移`（4 条领域轨）**：P2 任务 T、P3 机器连接 H、P4 工作区 G、P5 记忆 M。手册划定的全部目标纯规则已迁入 Blood 并删除旧 TS 分支与透传包装，仅保留宿主 I/O、SQLite 事务、权限隔离与进程/套接字编排。
+- **`🟡 部分迁移`（0 条）**：本轮目标 5 条领域轨均已给出明确归属结论（4 条完整迁移 + 1 条经 P0 门禁实测后保留单一 TS）。
+- **`🔵 已评估，保留 TypeScript`（1 条）**：P0 → P1 会话 S。经 Blood 0.0.25 单写者 `std.hot` 原型与 TS 基线同条件实测，确认端到端性能与内存回退不可消除后撤回原型、保留单一 TS 实现，并完成 SQLite 事务回滚游标冻结与异步重接归属加固。
+- **`⚪ 尚未实施`（独立轨）**：机器资源库（MCP 和 Skills 管理，L0–L3）属于独立并行计划，未纳入本轮 PR #458。
+
+| 轨道与领域                    | 状态                         | 实施提交                                       | 已迁入 Blood 的规则 / 已实施改动                                                                                                                                                                                                                                                                                                                                                  | 仍留 TS 的宿主边界                                                                                                                 | 实测差分、性能与验证证据                                                                                                                                                                                                                                                                                                      |
+| ----------------------------- | ---------------------------- | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **P0 → P1 · 会话 S**          | `🔵 已评估，保留 TypeScript` | `c392a406`、`59db2fab`、`7aecdf7e`             | 撤回 P0 Blood 原型（`0 B` Wasm 变更）；加固 `Fold` 只读 `peekRows`/`peekRequests` + 提交后 `commitPending()`、`Live.#commit`/`#finish` 事务失败冻结 `remote_seq`/`charged_usage`、以及 `rejoin.ts` 跨 `await reconcile` 复核 `nativeId`（Postmortem 130）                                                                                                                         | 单一 TS 写入方保留在 `apps/host/src/sessions/{fold,live,rejoin,store}.ts`；用量差分继续经 `usage/counters.ts` 委托给 `usage.blood` | P0 `std.hot` 原型通过功能/快照/零泄漏检查（10×100 周期 `0 B` Wasm 泄漏），但 238 事件/轮较 TS `6de4868c` 慢 **2.61×–3.56×**（单批）/**6.65×–10.02×**（逐事件），100 会话 RSS `+5.4 MiB` vs `+0.5 MiB`、`core.gen.mjs +28.6 KiB`，按 P0 门禁保留 TS；`session-resilience.test.ts` **7/7** 与 12 套会话/用量测试 **97/97** 通过 |
+| **P2 · 任务 T**               | `✅ 完整迁移`                | `383b171a`、`ea3b3134`、`729ca154`、`c778ee27` | `native/core/tasks.blood`（12 导出）：新增 `yuki_task_settlement`（删除 TS `resolveRunSettlement`）、`yuki_workspace_manual_verdict`、整数索引 `TaskGraph`（`edge_state`/`derive`/开放定址 O(1) `gate`/`propagate`/迭代 DFS `check_mutation`）；加固全量跨 `await` 实时复查、`#verifyPreLaunch` 启动前依赖重查、`#taking` 非重入锁与 LayerFS `ghost` 活占用复查（Postmortem 131） | SQLite 事务（`runs.ts`/`board.ts`/`store.ts`）、宿主编排（`runner.ts`/`cleanup.ts`）、PR 交付提示词策略与 LayerFS 磁盘挂载 I/O     | 1,000 组随机图差分 **0 差异（45,755 断言）**；高扇入 `TaskGraph.gate()`（Node 24.22.3，7 次中位数×2 轮）对比 `6de4868c`：`N=20` **1.35×–1.72×**、`N=200` **2.11×–2.56×**、`N=1000` **4.35×–5.66×**、`N=3000` **5.01×–7.08×** 加速；200 节点 DAG：`checkEdge` **5.03×**、`checkParent` **4.76×**、`reconcile` **13.68×**       |
+| **P3 · 机器连接 H**           | `✅ 完整迁移`                | `ce7bba0f`                                     | 合并 `ssh_lexer.blood` → `native/core/ssh.blood`（12 导出，删除 `ssh_lexer.blood`/`ssh-lexer.mjs`）：单趟指令/`Include`/`Host` 块/`ssh -G` 解析、连接失败/断连/就绪轮询/时钟预算/状态阶段判定；统一单一重试时钟与 H→T 窄 `availability()`/`standing()`                                                                                                                            | 文件/环境/glob、OpenSSH 进程、askpass、主机密钥校验、`deploy.ts` 部署编排（保持纯 TS）                                             | 生产 TS 净减 **-230 行**；`frame.gen.mjs`（`2,208 B`）、`transport.gen.mjs`（`2,256 B`）与 `yuki-remote-relay.cjs`（`6,911 B < 16 KiB`）零膨胀；认证/主机密钥拒绝绝不触发 `4410` 公网回退；10 套 SSH/中继测试（含真实回环 `sshd`）**144/144** 通过                                                                            |
+| **P4 · 工作区 G**             | `✅ 完整迁移`                | `c3540a73`、`d160df7c`、`1b52d43f`             | `native/core/{comparison,git}.blood`：迁移 `classifyComparisonDecision`、比较范围（HEAD/共同祖先/拉取远端）、工作树分支/同步/祖先关系、批量 `filterIgnoredFiles`、`rankAtRiskPaths` 与 `gitCleanupCounts`；修复跨命名空间 symref 与 `compare_target` `O(N²)`；本机与远端 RPC `takeAwayWorktree`/`worktree.remove` 补齐删除前 `keepIgnoredFiles` 实时复查                          | Git/fetch 子进程、`workspace-guard.ts` 保护、LayerFS 与 `cleanup.ts` 短路 I/O 编排                                                 | 生产 TS 净减 **-218 行**；2,722/2,722 差分 0 差异；`filterIgnoredFiles(10k)` **18.04×**、`rankAtRiskPaths(100→3)` **3.61×**、`gitCleanupCounts(1k)` **2.02×**；5,000 任务分支 `selectAutomaticComparisonTarget` 从旧 `O(N²)` `314 ms` 降至 **`0.516 ms`**（快于基线 TS `3.16 ms`）                                            |
+| **P5 · 记忆 M**               | `✅ 完整迁移`                | `234c826d`                                     | `native/core/memory.blood`（9 导出）：补齐 `hasRecallCue`、`extractPrecheckTerms`（5 种引号/CJK 切分/停用词/去重）、`filterMandatoryIdentifiers`、`findIdentifier`、`buildPrecheckSnippet` 与单次批量 `formatPrecheckClues`（消除缩窗循环 Wasm 分配抖动）                                                                                                                         | `terms.ts` URL 改写与 `precheck.ts` SQLite FTS5/LIKE 及 ADR 0010 / 复盘 093 权限范围隔离                                           | 生产 TS 净减 **-836 行**；11,050/11,050 差分 0 差异 + 全量 `0..0x10FFFF`（1,114,112 码点）Unicode `\p{L}\p{N}` 0 差异；端到端查词→线索 p50：小查询 **-18.2%**、典型 **-2.7%**、上限 **+0.1% 持平**                                                                                                                            |
+| **P6 · 跨模块验收与文档同步** | `✅ 已实施并本机验证`        | `8bdb2d3f`、`59db2fab`                         | 新增静态 AST 边界/零环/分发隔离守卫（`p6-module-boundaries.test.ts`）与端到端 SSH 断线/主机重启/原会话接回回放（`p6-ssh-disconnect-replay.test.ts`）；同步 `native/README.md`、`docs/subsystems/*.md`、`docs/workspace/README.md`、`.github/workflows/blood.yml` 与 `scripts/native.mjs`                                                                                          | —                                                                                                                                  | 0 个运行时循环依赖（全量 `apps/host/src`、`packages/reposcan/src`、`packages/native/src`）；5 项独立变更检查通过；Cloudflare Worker / SSH 启动中继 / nsh 客户端零引入 `core.gen.mjs`；907/907 文档链接有效                                                                                                                    |
+
+### 3. 前后对照数据与 Wasm / 分发体积（`6de4868c` → `4f2f6154`）
+
+- **代码行数分项（74 个变更文件，总计 `+14,886 / -2,880`）**：
+  - 生产 TS：27 文件，`+1,425 / -2,257`（净 **-832 行**）
+  - Blood 源码（`.blood`，含只读词表与内联单测）：6 文件，`+4,192 / -179`（净 `+4,013` 行）
+  - Wasm 适配与类型声明（`packages/native/src/*.{mjs,d.mts}`）：7 文件，`+2,955 / -188`（净 `+2,767` 行）
+  - 自动化测试：22 文件，`+6,076 / -94`（净 `+5,982` 行）
+  - 文档与复盘：9 文件，`+212 / -160`（含 `postmortem/130`、`postmortem/131`）
+  - CI 与脚本：2 文件，`+24 / -0`
+
+| 生成 / 分发产物                          | 基线 `6de4868c` | 当前 `4f2f6154` |        变化 | 说明                                                                         |
+| ---------------------------------------- | --------------: | --------------: | ----------: | ---------------------------------------------------------------------------- |
+| `packages/native/src/core.gen.mjs`       |      `50,706 B` |      `88,594 B` | `+37,888 B` | 含 P2/P3/P4/P5 全部纯规则与记忆词表，零宿主导入，Host 与远端守护程序按需加载 |
+| `packages/native/src/frame.gen.mjs`      |       `2,208 B` |       `2,208 B` |       `0 B` | 未变动，零宿主导入                                                           |
+| `packages/native/src/transport.gen.mjs`  |       `2,256 B` |       `2,256 B` |       `0 B` | 未变动，零宿主导入（Cloudflare Worker 与 Relay 独占使用）                    |
+| `apps/remote/dist/yuki-remote-relay.cjs` |       `6,911 B` |       `6,911 B` |       `0 B` | 仍严格 `< 16 KiB`，仅含帧模块，保持主程序 + 中继两文件部署                   |
+
+### 4. 已验证 vs 留待 CI / 实机验证
+
+- **已在本机无头验证通过（`4f2f6154`，`~/.yuki` 未触碰）**：
+  - Blood 检查、Lint 与单测：`native/core` **57/57**、`native/frame` **1/1**、`native/transport` **7/7**（0 告警，零宿主导入，三份 `.gen.mjs` 与现编 Wasm 逐字节一致）。
+  - `pnpm test:native`：**54/54** 测试文件通过（`528 passed | 2 expected win32 skipped`）。
+  - 打包与分发边界：`node --test scripts/mac-desktop-host.test.mjs` **16/16** 通过；`ssh-remote-bundle.test.ts`（2/2）、`apps/remote/test/relay.test.ts`（6/6）、`apps/relay-cloudflare/test/worker.test.ts`（15/15）全部通过。
+  - P6 跨模块验收与评审回归套件：`p6-module-boundaries`（4/4）、`p6-ssh-disconnect-replay`（4/4）、`session-resilience`（7/7）、`cleanup-run`（26/26）、`layerfs-slot-reclaim`（1/1）、`task-invariants`（21/21）、`packages/reposcan/test/{cleanup,workspace-shared}`（57/57）、`apps/remote/test/protocol`（16/16）合计 **11/11 文件、142/142 通过**。
+  - 全部 11 个涉及包（`@yuki/{native,host,reposcan,remote,remote-protocol,runtimes,machine-library,browser-engine,relay-core,relay,relay-cloudflare}`）`typecheck`、`git diff --check 6de4868c..HEAD`、`pnpm exec dprint check`、`pnpm lint:changed`（57 变更文件，**0 新增诊断**）全部通过。
+- **已在 GitHub Actions CI 全量验证通过（PR #458 @ `4f2f6154`，12/12 全绿）**：
+  - `Commit gate`（`.github/workflows/check.yml`）：`Static checks`、4 分片全量 `Client tests (1/4–4/4)`、4 分片全量 `Host & package tests (1/4–4/4)` 与 `pnpm run check` **10/10 全部通过**；
+  - `Blood platform tests`（`.github/workflows/blood.yml`）：`platform (macos-15-intel)` 与 `platform (windows-latest)`（含本机跳过的 2 项 `win32` 用例）**2/2 全部通过**。
+- **留待实机 / 外部环境验证**：
+  - 真实 `wrangler dev` Cloudflare 运行时与 `YUKI_SSH_LAB` 实机 OpenSSH 环境（本机与 CI 已由解包 Worker Wasm + `WorkerSocket` 单测及隔离回环 `sshd` 覆盖）。
+- **回滚方式**：本轮 14 个提交均无不可逆 SQLite 结构变更或破坏性线协议变更；任意单轨均可独立 `git revert` 并通过 `pnpm build:native` 重建 `core.gen.mjs`，或整体回退至基线 `6de4868c`。
