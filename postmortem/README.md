@@ -193,3 +193,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 140  | 2026-12-29 | [原生蜂群投递偏离真实迁移列、漏检解绑，计划守卫漏检缺失代次与落盘](140-n4-swarm-schema-and-schedule-guard.md)                          | Wave 2/3 N4 审查  |
 | 141  | 2026-12-29 | [PTY 清理和探针在分块边界或等待期后可能向非归属进程发信号](141-n5-pty-signal-target-identity.md)                                       | N5-A 审查         |
 | 142  | 2026-12-29 | [原生 Blood 记忆引擎入库未脱敏、漏查任务单独归档且全局 Leader 与蜂群授权范围漂移](142-n5-memory-redaction-and-auth-scope.md)           | Wave 2/3 审查     |
+| 143  | 2026-12-29 | [清理工作树在 Git 检查期间被替换或重认领时仍会发起删除，非超时管道读错被当成正常 EOF](143-t05-worktree-predelete-recheck.md)           | Wave 3 T05 审查   |

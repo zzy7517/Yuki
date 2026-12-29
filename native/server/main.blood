@@ -179,6 +179,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
         return pty_probe_cli(args)
     } else if cmd == "memory-probe" {
         return mem_dispatch_probe(args)
+    } else if cmd == "workspace-probe" {
+        return ws_run_cli(args)
     }
     if cmd != "probe" {
         std.sys.Stdio.eprintln("yuki-server: unknown subcommand '$cmd'")
