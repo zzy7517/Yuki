@@ -1,0 +1,446 @@
+namespace yuki_server
+
+priv fn ws_test_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn ws_test_git(cwd: str, args: Vec<str>) needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let r = ws_git_run(cwd, args, 15_000)?
+    if !r.ok {
+        fail ServerError.Process { detail: "test git failed (exit=${r.exit_code}): ${r.stderr_retained}" }
+    }
+}
+
+priv fn ws_test_init_repo(repo_dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    try {
+        std.sys.Fs.make_dir_all(repo_dir)?
+    } catch {
+        err => fail io_err("test.mkdir", err),
+    }
+    ws_test_git(repo_dir, ["init", "-q", "-b", "main"])?
+    ws_test_git(repo_dir, ["config", "user.name", "Test"])?
+    ws_test_git(repo_dir, ["config", "user.email", "test@yuki.local"])?
+    try {
+        ws_test_write(std.path.join(repo_dir, ".gitignore"), ".env\n.env.*\nnode_modules/\n*.log\n")?
+        ws_test_write(std.path.join(repo_dir, "README.md"), "base\n")?
+    } catch {
+        err => fail io_err("test.write", err),
+    }
+    ws_test_git(repo_dir, ["add", "."])?
+    ws_test_git(repo_dir, ["commit", "-qm", "init"])?
+    ws_test_git(repo_dir, ["remote", "add", "origin", repo_dir.clone()])?
+    ws_test_git(repo_dir, ["fetch", "-q", "origin"])?
+    ws_test_git(repo_dir, ["remote", "set-head", "origin", "main"])?
+}
+
+test "cross-namespace symref is skipped and 5000 task branches select auto-base in O(N) time" {
+    provide { std.sys.Host } {
+        // Cross-namespace symref targeting refs/heads/main MUST be skipped (not classified as tracking ref).
+        let raw = "refs/remotes/origin/main\t1111\trefs/heads/main\nrefs/remotes/origin/HEAD\t2222\trefs/remotes/origin/release\nrefs/remotes/origin/release\t2222\t\n"
+        let parsed = ws_parse_remote_refs(raw)
+        assert parsed.refs.len() == 1
+        assert parsed.refs[0].name == "origin/release"
+        assert !parsed.ref_oids.contains("origin/main")
+        assert parsed.defaults.len() == 1 && parsed.defaults[0].target == "origin/release"
+
+        // 5,000 task branches + 1 non-task branch exercises O(1) ws_known_ref_branch_start.
+        let refs: Vec<WsRefEntry> = Vec.with_capacity(5001)
+        let oids: Map<str, str> = Map.new()
+        for i in 0..5000u64 {
+            let name = "origin/yuki/task-$i"
+            oids.insert(name.clone(), "deadbeef")
+            refs.push(WsRefEntry { name, oid: "deadbeef" })
+        }
+        oids.insert("origin/trunk", "cafebabe")
+        refs.push(WsRefEntry { name: "origin/trunk", oid: "cafebabe" })
+        let avail = WsRemoteRefs { refs, ref_oids: oids, defaults: [] }
+        let opts = WsCompareOptions {
+            remote_name: .None,
+            default_branch: "",
+            base: "",
+            explicit_base: false,
+            task_branch_prefix: "",
+            saved_comparison: .None,
+        }
+        let start_ns = std.sys.Clock.now()
+        let picked = ws_select_compare_target(avail, opts)
+        let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
+        assert picked == .Some("origin/trunk")
+        // O(N) stays well under 50ms even in unoptimized debug test mode (sub-ms in --release).
+        assert elapsed_ms < 50
+
+        // Branch validation & task prefix namespace suffix stripping.
+        assert ws_is_valid_branch_ref("feature/ok-1.2")
+        assert !ws_is_valid_branch_ref("--upload-pack=evil")
+        assert !ws_is_valid_branch_ref("foo:refs/heads/bar")
+        assert !ws_is_valid_branch_ref("a..b")
+        assert !ws_is_valid_branch_ref("a@{0}")
+        assert !ws_is_valid_branch_ref("branch.lock")
+        assert ws_is_task_branch("yuki/task-1", "")
+        assert ws_is_task_branch("yuki-2/fix", "")
+        assert ws_is_task_branch("team-12/dev/ui", "team/dev")
+        assert !ws_is_task_branch("team-1/dev/ui", "team/dev")
+        assert !ws_is_task_branch("main", "team")
+    }
+}
+
+test "ignored-file filter, at-risk ranking, cleanup counts, and compare state classification" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("node_modules/\u{0}.env\u{0}.husky/_/\u{0}.husky/pre-commit\u{0}debug.log\u{0}a/b/.env.local\u{0}")
+    let filtered = ws_filter_ignored_z(raw.view_of(), 10)
+    assert !filtered.truncated
+    assert filtered.rows.len() == 3
+    let ranked = ws_rank_at_risk(filtered.rows, 3)
+    assert ranked.len() == 3
+    assert ranked[0] == ".env"
+    assert ranked[1] == "a/b/.env.local"
+    assert ranked[2] == ".husky/pre-commit"
+
+    let counts = ws_cleanup_counts("?? a\n M b\nM  c\nMM d\n!! ignored\n")
+    assert counts.staged == 2 && counts.unstaged == 2 && counts.untracked == 1
+
+    let eq = ws_classify_compare_state(WsCompareStateInput {
+        freshness: .Fetched,
+        branch: .Some("topic"),
+        target: "origin/main",
+        base: "111",
+        head: "222",
+        oid: "333",
+        has_committed_changes: true,
+        trees_equal: true,
+    })
+    assert eq.needs_tree && eq.state == .Equivalent
+    let div = ws_classify_compare_state(WsCompareStateInput {
+        freshness: .Cached,
+        branch: .Some("topic"),
+        target: "origin/main",
+        base: "111",
+        head: "222",
+        oid: "333",
+        has_committed_changes: false,
+        trees_equal: true,
+    })
+    assert div.needs_tree && div.state == .Diverged
+    let det = ws_classify_compare_state(WsCompareStateInput {
+        freshness: .Cached,
+        branch: .None,
+        target: "origin/main",
+        base: "111",
+        head: "222",
+        oid: "333",
+        has_committed_changes: false,
+        trees_equal: false,
+    })
+    assert !det.needs_tree && det.state == .Detached
+    let err = ws_classify_compare_state(WsCompareStateInput {
+        freshness: .Failed,
+        branch: .Some("topic"),
+        target: "origin/main",
+        base: "111",
+        head: "222",
+        oid: "333",
+        has_committed_changes: true,
+        trees_equal: true,
+    })
+    assert !err.needs_tree && err.state == .Error
+}
+
+test "real temp git worktree: late .env.local preserved with keepIgnoredFiles, removed without, and re-claim aborts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ws-git")?
+        defer tmp.close_quiet()
+        let repo = std.path.join(tmp.path(), "repo")
+        let wt = std.path.join(tmp.path(), "task-1")
+        ws_test_init_repo(repo)?
+        ws_test_git(repo, ["worktree", "add", "-qb", "yuki/task-1", wt.clone()])?
+
+        // Initial check sees clean worktree and 0 at-risk ignored files.
+        let risk0 = ws_at_risk_ignored_files(wt, .Some(repo.clone()), 15_000)?
+        assert risk0.count == 0 && risk0.complete
+
+        // Create a late `.env.local` (NOT in main checkout) + identical `.env.shared` (in main checkout)
+        // + regenerable `node_modules/a.js` AFTER the initial scan.
+        ws_test_write(std.path.join(repo, ".env.shared"), "SHARED=1\n")?
+        ws_test_write(std.path.join(wt, ".env.shared"), "SHARED=1\n")?
+        ws_test_write(std.path.join(wt, ".env.local"), "SECRET=live\n")?
+        std.sys.Fs.make_dir_all(std.path.join(wt, "node_modules"))?
+        ws_test_write(std.path.join(wt, "node_modules/a.js"), "x\n")?
+
+        let wt_id = match ws_directory_identity(wt) {
+            .Some(id) => id,
+            .None => { assert false; return },
+        }
+        let guard = WsCleanupGuard.new()
+
+        // Non-reentrant cleanup lock (Postmortem 131): second caller skips without releasing first lock.
+        assert ws_try_acquire_cleanup_lock(mut guard, "task-1")
+        assert !ws_try_acquire_cleanup_lock(mut guard, "task-1")
+        let busy_req = WsTakeRequest {
+            task_id: "task-1",
+            directory_id: "dir-1",
+            worktree_path: wt.clone(),
+            project_path: .Some(repo.clone()),
+            expected_dir_identity: .Some(wt_id.clone()),
+            discard_changes: false,
+            keep_ignored_files: true,
+            delete_branch: false,
+            branch: .Some("yuki/task-1"),
+        }
+        assert ws_safe_take_away_worktree(mut guard, busy_req, [], 15_000)? == .SkippedBusy
+        // First holder's lock MUST still be held!
+        assert guard.taking.contains("task-1")
+        ws_release_cleanup_lock(mut guard, "task-1")
+
+        // Path re-claimed mid-cleanup by another task MUST abort deletion.
+        let reclaimed: Vec<WsClaim> = [
+            WsClaim { task_id: "task-2", directory_id: "dir-1", path: wt.clone(), finished: false, running: false },
+        ]
+        assert ws_safe_take_away_worktree(mut guard, busy_req, reclaimed, 15_000)? == .AbortedReclaimed
+        assert std.sys.Fs.exists(wt)?
+
+        // Live re-check with `keep_ignored_files: true` catches late `.env.local` (`.env.shared` is saved, `node_modules` regenerable).
+        let kept = ws_safe_take_away_worktree(mut guard, busy_req, [], 15_000)?
+        match kept {
+            .KeptIgnoredFiles { count, sample_paths, complete } => {
+                assert count == 1 && complete
+                assert sample_paths.len() == 1 && sample_paths[0] == ".env.local"
+            },
+            _ => assert false,
+        }
+        assert std.sys.Fs.exists(std.path.join(wt, ".env.local"))?
+
+        // With `keep_ignored_files: false`, removes worktree cleanly.
+        let rm_req = WsTakeRequest { keep_ignored_files: false, delete_branch: true, ..busy_req }
+        assert ws_safe_take_away_worktree(mut guard, rm_req, [], 15_000)? == .Removed { branch_deleted: true }
+        assert !std.sys.Fs.exists(wt)?
+    }
+}
+
+test "real temp git comparison detects ahead, diverged, equivalent, and merged states" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ws-cmp")?
+        defer tmp.close_quiet()
+        let repo = std.path.join(tmp.path(), "repo")
+        let wt = std.path.join(tmp.path(), "topic")
+        ws_test_init_repo(repo)?
+        ws_test_git(repo, ["worktree", "add", "-qb", "topic", wt.clone()])?
+
+        let opts = WsCompareOptions {
+            remote_name: .None,
+            default_branch: "",
+            base: "",
+            explicit_base: false,
+            task_branch_prefix: "",
+            saved_comparison: .None,
+        }
+        // Initially identical to origin/main -> Merged.
+        let c0 = ws_compare_repo(wt, opts, .Cached, 15_000)?
+        assert c0.target == .Some("origin/main") && c0.state == .Merged
+
+        // Commit on topic -> Ahead.
+        ws_test_write(std.path.join(wt, "README.md"), "step-1\n")?
+        ws_test_git(wt, ["add", "README.md"])?
+        ws_test_git(wt, ["commit", "-qm", "step 1"])?
+        let c1 = ws_compare_repo(wt, opts, .Cached, 15_000)?
+        assert c1.state == .Ahead
+
+        // Squash-merge into main and fetch origin -> Equivalent (same tree, diverged history).
+        ws_test_git(repo, ["merge", "--squash", "topic"])?
+        ws_test_git(repo, ["commit", "-qm", "squash"])?
+        ws_test_git(wt, ["fetch", "-q", "origin"])?
+        let c2 = ws_compare_repo(wt, opts, .Fetched, 15_000)?
+        assert c2.state == .Equivalent
+
+        // Diverge main further -> Diverged.
+        ws_test_write(std.path.join(repo, "other.txt"), "main-only\n")?
+        ws_test_git(repo, ["add", "other.txt"])?
+        ws_test_git(repo, ["commit", "-qm", "main only"])?
+        ws_test_git(wt, ["fetch", "-q", "origin"])?
+        let c3 = ws_compare_repo(wt, opts, .Fetched, 15_000)?
+        assert c3.state == .Diverged
+    }
+}
+
+test "LayerFS ghost re-check protects path re-claimed during async scan and skips foreign/in-flight orphans (Postmortem 131)" {
+    let g1 = "/tmp/wt/task-1"
+    let g2 = "/tmp/wt/task-2"
+    let foreign = "/tmp/wt/task-3"
+    let orphan_inflight = "/tmp/wt/task-4"
+    let orphan_owned = "/tmp/wt/task-5"
+    let fin_old = "/tmp/wt/task-6"
+    let fin_new = "/tmp/wt/task-7"
+
+    let slots: Vec<WsLayerSlot> = [
+        WsLayerSlot { workspace: "g1", path: g1.clone(), directory_id: .Some("d-local"), claimed_path: .None, ghost: true, retained: false },
+        WsLayerSlot { workspace: "g2", path: g2.clone(), directory_id: .Some("d-local"), claimed_path: .None, ghost: true, retained: false },
+        WsLayerSlot { workspace: "gf", path: foreign, directory_id: .Some("d-foreign"), claimed_path: .None, ghost: true, retained: false },
+        WsLayerSlot { workspace: "o1", path: orphan_inflight, directory_id: .Some("d-local"), claimed_path: .None, ghost: false, retained: false },
+        WsLayerSlot { workspace: "o2", path: orphan_owned.clone(), directory_id: .Some("d-local"), claimed_path: .None, ghost: false, retained: false },
+    ]
+    let owned_dirs: Set<str> = Set.new()
+    let _ = owned_dirs.insert("d-local")
+    let mounted: Set<str> = Set.new()
+    let _ = mounted.insert(fin_old.clone())
+    let _ = mounted.insert(fin_new.clone())
+
+    let live = WsLayerLiveState {
+        tasks: [
+            // In-flight open task #4 (path = None) MUST protect orphan_inflight!
+            WsLayerTask { task_id: "t4", number: 4, directory_id: "d-local", path: .None, finished: false, running: false, updated_at: 50 },
+            // Finished tasks: fin_old (updated_at=10) must be tried before fin_new (updated_at=20).
+            WsLayerTask { task_id: "t7", number: 7, directory_id: "d-local", path: .Some(fin_new.clone()), finished: true, running: false, updated_at: 20 },
+            WsLayerTask { task_id: "t6", number: 6, directory_id: "d-local", path: .Some(fin_old.clone()), finished: true, running: false, updated_at: 10 },
+        ],
+        cleanup_guard: WsCleanupGuard.new(),
+    }
+
+    let unmounted_order: Vec<str> = []
+    let rep = ws_reclaim_layer_slots(
+        "m1",
+        slots,
+        [],
+        mounted,
+        owned_dirs,
+        false,
+        mut live,
+        { mut st, path =>
+            // During g1 unmount (async gap), a new task claims g2!
+            if path == g1 {
+                st.tasks.push(WsLayerTask {
+                    task_id: "t-new",
+                    number: 2,
+                    directory_id: "d-local",
+                    path: .Some(g2.clone()),
+                    finished: false,
+                    running: true,
+                    updated_at: 99,
+                })
+            }
+            // Busy failure on fin_old simulates LayerFS Busy -> continues to fin_new!
+            if path == fin_old {
+                return WsLayerUnmountOutcome.SkippedBusy
+            }
+            unmounted_order.push(path.clone())
+            WsLayerUnmountOutcome.Unmounted
+        },
+    )
+
+    // g1 unmounted, g2 skipped (re-claimed running!), foreign untouched, orphan_inflight untouched,
+    // orphan_owned unmounted, fin_old skipped busy, fin_new unmounted.
+    assert rep.unmounted == 3
+    assert rep.skipped_running == 1
+    assert rep.skipped_busy == 1
+    assert unmounted_order.len() == 3
+    assert unmounted_order[0] == g1
+    assert unmounted_order[1] == orphan_owned
+    assert unmounted_order[2] == fin_new
+}
+
+test "project archive and delete enforce injected ADR-0013 remote schedule guard and editable rules" {
+    let store = WsProjectStore.new()
+    ws_project_create(mut store, "p-remote", "m-ssh", "Prod API", .Project)?
+    ws_project_create(mut store, "p-home", "m-local", "Agent Home", .AgentHome)?
+    ws_project_add_directory(
+        mut store,
+        "p-remote",
+        WsDirectory { id: "d1", machine_id: "m-ssh", path: "/srv/api", is_git: true, default_branch: .None },
+    )?
+    store.ssh_schedules_by_project.insert("p-remote", ["sched-nightly"])
+
+    // Offline schedule guard MUST reject archive with zero state mutation.
+    let arch_off = try {
+        ws_project_archive(mut store, "p-remote", { _, _ => WsScheduleGuardVerdict.Offline { reason: "disconnected" } })?
+        false
+    } catch {
+        ServerError.InvalidArg { .. } => true,
+        err => fail err,
+    }
+    assert arch_off
+    let p_after_fail = match store.projects.lookup("p-remote") {
+        .Some(p) => p,
+        .None => { assert false; return },
+    }
+    assert !p_after_fail.archived
+
+    // Unverified schedule guard MUST also reject archive.
+    let arch_unv = try {
+        ws_project_archive(mut store, "p-remote", { _, _ => WsScheduleGuardVerdict.Unverified { reason: "legacy daemon" } })?
+        false
+    } catch {
+        ServerError.InvalidArg { .. } => true,
+        err => fail err,
+    }
+    assert arch_unv
+
+    // Delete refused before archiving.
+    let del_active = try {
+        ws_project_delete(mut store, "p-remote", { _, _ => WsScheduleGuardVerdict.Verified })?
+        false
+    } catch {
+        ServerError.InvalidArg { .. } => true,
+        err => fail err,
+    }
+    assert del_active
+
+    // Verified guard allows archive.
+    ws_project_archive(mut store, "p-remote", { _, _ => WsScheduleGuardVerdict.Verified })?
+
+    // Offline guard STILL rejects delete even after archive.
+    let del_off = try {
+        ws_project_delete(mut store, "p-remote", { _, _ => WsScheduleGuardVerdict.Offline { reason: "disconnected" } })?
+        false
+    } catch {
+        ServerError.InvalidArg { .. } => true,
+        err => fail err,
+    }
+    assert del_off
+
+    // Active work in flight rejects delete even with verified guard.
+    let _ = store.active_work_projects.insert("p-remote")
+    let del_busy = try {
+        ws_project_delete(mut store, "p-remote", { _, _ => WsScheduleGuardVerdict.Verified })?
+        false
+    } catch {
+        ServerError.InvalidArg { .. } => true,
+        err => fail err,
+    }
+    assert del_busy
+    let _ = store.active_work_projects.remove("p-remote")
+
+    // AgentHome cannot be deleted.
+    ws_project_archive(mut store, "p-home", { _, _ => WsScheduleGuardVerdict.Verified })?
+    let del_home = try {
+        ws_project_delete(mut store, "p-home", { _, _ => WsScheduleGuardVerdict.Verified })?
+        false
+    } catch {
+        ServerError.InvalidArg { .. } => true,
+        err => fail err,
+    }
+    assert del_home
+
+    // Verified guard + archived + idle succeeds.
+    ws_project_delete(mut store, "p-remote", { _, _ => WsScheduleGuardVerdict.Verified })?
+    let p_deleted = match store.projects.lookup("p-remote") {
+        .Some(p) => p,
+        .None => { assert false; return },
+    }
+    assert p_deleted.deleted
+}
+
+test "end-to-end workspace probe runs cleanly in isolated temp directory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ws-probe")?
+        defer tmp.close_quiet()
+        let r = ws_run_workspace_probe(tmp.path())?
+        assert r.symref_skipped
+        assert r.bench_branches == 5000
+        assert r.worktrees_discovered == 2
+        assert r.late_env_preserved
+        assert r.late_env_removed_unprotected
+        assert r.reclaimed_aborted
+        assert r.identity_aborted
+        assert r.rollback_guarded
+        assert r.layerfs_ghost_reclaimed_protected
+        assert r.adr0013_offline_rejected
+    }
+}
