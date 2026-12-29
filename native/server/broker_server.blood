@@ -140,8 +140,9 @@ priv fn broker_flush_client(
 /// Returns `false` if a framing/retained-buffer cap violation occurred and the client must drop.
 priv fn broker_process_client_frames(
     mut state: BrokerState,
+    mut drivers: BrokerDrivers,
     mut client: BrokerClient,
-) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
     if client.inbox.len() > WIRE_MAX_RETAINED_BYTES {
         return false
     }
@@ -177,7 +178,7 @@ priv fn broker_process_client_frames(
                     continue
                 }
                 if frame.kind == FRAME_TYPE_REGULAR || frame.kind == FRAME_TYPE_HANDSHAKE {
-                    broker_dispatch_json_frame(mut state, mut client, frame.payload.view_of())
+                    broker_dispatch_json_frame(mut state, mut drivers, mut client, frame.payload.view_of())
                     broker_pump_client(mut state, mut client)
                 }
                 continue
@@ -212,9 +213,10 @@ priv fn broker_flush_all_clients(
                     state.clients.insert(fd, move cli)
                 } else {
                     let disconnected_id = cli.id
+                    let disconnected_gen = cli.conn_gen
                     std.sys.Poll.deregister(mut poll, fd) ?? ()
                     broker_close_fd(fd)
-                    broker_cleanup_disconnected_client(mut state, disconnected_id)
+                    broker_on_client_disconnected(mut state, disconnected_id, disconnected_gen)
                     broker_reset_idle_timers(mut state)
                 }
             } else {
@@ -388,14 +390,20 @@ pub fn broker_run_server(
     timers.set(BROKER_TIMER_MAINT, .Some(std.sys.Clock.now() + 1_000_000_000u64))
 
     let state = BrokerState.new(move config, move paths, own_pid, started_at_ms, started_at_ns)
+    let drivers = BrokerDrivers.new()
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
 
     loop {
         if state.stopping {
             break
         }
+        let poll_timeout_ns = if drivers.has_live() {
+            10_000_000u64
+        } else {
+            100_000_000u64
+        }
         let waited_ok = try {
-            let _ = std.sys.Poll.wait_timers(mut poll, mut timers, mut ready, .Some(100_000_000u64))?
+            let _ = std.sys.Poll.wait_timers(mut poll, mut timers, mut ready, .Some(poll_timeout_ns))?
             true
         } catch {
             err => err.is_interrupted(),
@@ -498,7 +506,7 @@ pub fn broker_run_server(
                 let cfd = (ev.token.raw - 1).to_i32()
                 if ev.error && !ev.readable {
                     if state.clients.remove(cfd) is .Some(dead_cli) {
-                        broker_cleanup_disconnected_client(mut state, dead_cli.id)
+                        broker_on_client_disconnected(mut state, dead_cli.id, dead_cli.conn_gen)
                     }
                     std.sys.Poll.deregister(mut poll, cfd) ?? ()
                     broker_close_fd(cfd)
@@ -510,7 +518,7 @@ pub fn broker_run_server(
                             match broker_read_fd(cfd, mut cli.inbox) {
                                 .Moved { n } => {
                                     cli.bytes_in += n
-                                    if !broker_process_client_frames(mut state, mut cli) {
+                                    if !broker_process_client_frames(mut state, mut drivers, mut cli) {
                                         keep_open = false
                                         break
                                     }
@@ -542,9 +550,10 @@ pub fn broker_run_server(
                         state.clients.insert(cfd, move cli)
                     } else {
                         let disconnected_id = cli.id
+                        let disconnected_gen = cli.conn_gen
                         std.sys.Poll.deregister(mut poll, cfd) ?? ()
                         broker_close_fd(cfd)
-                        broker_cleanup_disconnected_client(mut state, disconnected_id)
+                        broker_on_client_disconnected(mut state, disconnected_id, disconnected_gen)
                         broker_reset_idle_timers(mut state)
                     }
                     // Pump & flush sibling clients if this request produced records or scheduled chunks.
@@ -561,6 +570,10 @@ pub fn broker_run_server(
                     }
                 }
             }
+        }
+        if drivers.has_live() {
+            broker_poll_live_drivers(mut state, mut drivers)
+            broker_flush_all_clients(mut poll, mut state)
         }
         continue
     }
@@ -593,6 +606,7 @@ pub fn broker_run_server(
         }
     }
 
+    drivers.shutdown_all(mut state.driver_registry)
     let sids = state.sessions.keys()
     for i in 0..sids.len() {
         if state.sessions.remove(sids[i]) is .Some(s) {

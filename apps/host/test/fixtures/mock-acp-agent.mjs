@@ -19,7 +19,7 @@ const earlyNotification = hasFlag("--early-notification");
 const refuseOption = flagValue("--refuse-option");
 const emitSecretStderr = hasFlag("--emit-secret-stderr");
 
-let sessionId = "mock-acp-sess-1";
+let sessionId = flagValue("--session-id") ?? "mock-acp-sess-1";
 let sessionCwd = process.cwd();
 let refusedOnce = false;
 let nextReqId = 100;
@@ -228,6 +228,119 @@ async function handlePrompt(id, params) {
       sendUpdate({
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: "ooo-done" },
+      });
+      sendFrame({
+        jsonrpc: "2.0",
+        id,
+        result: { stopReason: "end_turn" },
+      });
+      return;
+    }
+
+    if (text.startsWith("usage-tool:")) {
+      const parts = text.slice("usage-tool:".length).split(":");
+      const filename = (parts[0] ?? "out.txt").trim();
+      const inputTokens = Number(parts[1] ?? "500");
+      const outputTokens = Number(parts[2] ?? "100");
+      const callId = `tc-${nextReqId++}`;
+      sendUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: `running:${filename}` },
+      });
+      sendUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: callId,
+        name: "write_file",
+        title: `write_file ${filename}`,
+        rawInput: { filename },
+        status: "in_progress",
+      });
+      const decision = await requestPermission(
+        callId,
+        `write_file ${filename}`,
+      );
+      if (cancelled) {
+        sendUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: callId,
+          status: "cancelled",
+          rawOutput: "cancelled",
+        });
+        sendFrame({
+          jsonrpc: "2.0",
+          id,
+          result: { stopReason: "cancelled" },
+        });
+        return;
+      }
+      if (decision.outcome === "selected" && decision.optionId === "allow") {
+        writeFileSync(join(sessionCwd, filename), `approved:${filename}\n`);
+        sendUpdate({
+          sessionUpdate: "usage_update",
+          used: inputTokens + outputTokens,
+          size: 10_000,
+          inputTokens,
+          outputTokens,
+        });
+        sendUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: callId,
+          status: "completed",
+          rawOutput: `created ${filename}`,
+        });
+        sendUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `created:${filename}` },
+        });
+      } else {
+        sendUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: callId,
+          status: "cancelled",
+          rawOutput: "denied by user",
+        });
+        sendUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `denied:${filename}` },
+        });
+      }
+      sendFrame({
+        jsonrpc: "2.0",
+        id,
+        result: { stopReason: "end_turn" },
+      });
+      return;
+    }
+
+    if (text.startsWith("delayed-turn:")) {
+      const parts = text.slice("delayed-turn:".length).split(":");
+      const delayMs = Number(parts[0] ?? "200");
+      const inputTokens = Number(parts[1] ?? "300");
+      const outputTokens = Number(parts[2] ?? "80");
+      const replyText = parts.slice(3).join(":") || "delayed-done";
+      sendUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "working:" },
+      });
+      await sleepMs(Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 50);
+      if (cancelled) {
+        sendFrame({
+          jsonrpc: "2.0",
+          id,
+          result: { stopReason: "cancelled" },
+        });
+        return;
+      }
+      sendUpdate({
+        sessionUpdate: "usage_update",
+        used: inputTokens + outputTokens,
+        size: 10_000,
+        inputTokens,
+        outputTokens,
+      });
+      sendUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: replyText },
       });
       sendFrame({
         jsonrpc: "2.0",

@@ -1,0 +1,667 @@
+/*
+ * Wave 2 CP1 End-to-End Acceptance Suite:
+ * Real Yuki Host (`Sessions` + `SessionStore` + `SessionViews` + real SQLite)
+ * <-> `LocalDaemon` (`backend: "blood"`)
+ * <-> Real compiled native Blood `yuki-server broker` (`session.engineV1` + `session.commitBatchV1`)
+ * <-> Real Blood Native ACP (`mock-acp-agent.mjs`) & on-demand Node OAR (`oar-adapter.ts`).
+ *
+ * Headless only; isolated temp dirs; NEVER touches `~/.yuki`.
+ */
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { expectPresent } from "../../../test/expect-present";
+import {
+  BLOOD_COMMIT_BATCH_CAPABILITY,
+  BLOOD_ENGINE_CAPABILITY,
+  Live,
+} from "../src/sessions";
+import { Fold } from "../src/sessions/fold";
+import { SessionStore } from "../src/sessions/store";
+import {
+  bloodServerBin,
+  Cp1Sandbox,
+  insertSessionRow,
+  mockAcpAgentPath,
+  oarAdapterPath,
+  readProp,
+  waitPidGone,
+  writeOfflineOarRuntime,
+} from "./blood-cp1-harness";
+
+const tsxLoader = new URL(
+  `file://${createRequire(import.meta.url).resolve("tsx")}`,
+).href;
+
+function forbidLegacy(): never {
+  throw new Error(
+    "LEGACY TS FOLD / LIVE ENTRY INVOKED DURING BLOOD-ENGINE RUN",
+  );
+}
+
+describe.skipIf(process.platform === "win32")(
+  "Wave 2 CP1: Real Blood yuki-server E2E Session Cutover",
+  () => {
+    const sandbox = new Cp1Sandbox();
+
+    afterEach(async () => {
+      vi.restoreAllMocks();
+      await sandbox.cleanup();
+    });
+
+    it("1 & 2. Chat + Task + Tool approval (1 file) / denial (0 files) + Mid-turn cancel (0 orphans) with legacy TS Fold/Live HARD-DISABLED", async () => {
+      expect(existsSync(bloodServerBin)).toBe(true);
+      const dir = sandbox.makeTempDir("yuki-cp1-chat-task-");
+      const workDir = join(dir, "work");
+      mkdirSync(workDir, { recursive: true });
+      const dbPath = join(dir, "host.sqlite");
+
+      // HARD-DISABLE legacy TS Fold / Live / SessionStore.append BEFORE running anything!
+      // Any invocation of the old TS folding or turn state machine throws immediately.
+      vi.spyOn(Fold.prototype, "see").mockImplementation(forbidLegacy);
+      vi.spyOn(Fold.prototype, "user").mockImplementation(forbidLegacy);
+      vi.spyOn(Fold.prototype, "end").mockImplementation(forbidLegacy);
+      vi.spyOn(Fold.prototype, "peekRows").mockImplementation(forbidLegacy);
+      vi.spyOn(Live.prototype, "prompt").mockImplementation(forbidLegacy);
+      vi.spyOn(SessionStore.prototype, "append").mockImplementation(
+        forbidLegacy,
+      );
+
+      const host = sandbox.openHost(dir, dbPath, "fp-cp1-1");
+      vi.spyOn(host.sessions, "open").mockImplementation(forbidLegacy);
+      const program = await host.daemon.ensureConnected();
+      sandbox.trackPid(program.hello.pid);
+
+      const acpAgent = {
+        id: "agent-acp",
+        name: "Blood ACP Agent",
+        runtime: "acp.mock",
+        model: "mock-model",
+        instructions: "",
+        persona: "",
+        thinkingLevel: null,
+        machineId: null,
+        systemRole: null,
+        avatarSeed: null,
+        avatarSeeds: [],
+        createdAt: 1,
+        updatedAt: 1,
+      };
+
+      // Verify Blood Broker advertises session.engineV1 + session.commitBatchV1.
+      expect(program.hello.name).toBe("yuki-broker-blood");
+      expect(program.hello.capabilities).toContain(BLOOD_ENGINE_CAPABILITY);
+      expect(program.hello.capabilities).toContain(
+        BLOOD_COMMIT_BATCH_CAPABILITY,
+      );
+      expect(host.sessions.blood.ready).toBe(true);
+
+      // Pure ACP run: ZERO Node.js OAR adapter spawned!
+      const statusBefore = await program.request("daemon.status", {});
+      expect(readProp(statusBefore, "oarAdapterPid")).toBeNull();
+
+      // --- Part A: Chat session via REAL production `Sessions.run()` ---
+      // Approved tool writes 1 file; denied tool writes 0 files.
+      const chatRec = insertSessionRow(host.store, {
+        id: "sess-cp1-chat",
+        agentId: "agent-acp",
+        runtime: "acp.mock",
+        cwd: workDir,
+        purpose: "chat",
+        conversationId: "conv-chat-1",
+      });
+      host.sessions.require(chatRec.id);
+
+      let chatDecision: "allow_once" | "reject_once" = "allow_once";
+      const offChatApproval = host.sessions.blood.onApproval(
+        chatRec.id,
+        async (req) => {
+          const cur = expectPresent(host.sessions.get(chatRec.id));
+          await host.sessions.blood.answerApproval(
+            cur,
+            req.requestId,
+            req.turnId,
+            chatDecision,
+          );
+        },
+      );
+      try {
+        // 1a. Approved tool call -> writes exactly 1 file (`approved.txt`).
+        const approvedRes = await host.sessions.run(
+          chatRec,
+          acpAgent,
+          "create-file:approved.txt",
+          "CP1 Chat",
+          { chat: "conv-chat-1" },
+        );
+        expect(approvedRes.end.status).toBe("completed");
+        expect(approvedRes.rows.length).toBeGreaterThanOrEqual(3);
+        expect(existsSync(join(workDir, "approved.txt"))).toBe(true);
+        expect(readFileSync(join(workDir, "approved.txt"), "utf8")).toContain(
+          "approved:approved.txt",
+        );
+
+        // 1b. Denied tool call -> writes 0 files (`denied.txt` MUST NOT exist).
+        chatDecision = "reject_once";
+        const deniedRes = await host.sessions.run(
+          expectPresent(host.sessions.get(chatRec.id)),
+          acpAgent,
+          "create-file:denied.txt",
+          "CP1 Chat",
+          { chat: "conv-chat-1" },
+        );
+        expect(deniedRes.end.status).toBe("completed");
+        expect(existsSync(join(workDir, "denied.txt"))).toBe(false);
+      } finally {
+        offChatApproval();
+      }
+
+      // Verify committed SQLite transcript + read-only SessionViews projection.
+      const persistedChat = expectPresent(host.sessions.get(chatRec.id));
+      expect(persistedChat.remoteSeq).toBeGreaterThan(0);
+      const chatTranscript = host.sessions.transcript(persistedChat);
+      const roles = chatTranscript.messages.map((m) => m.message.role);
+      expect(roles).toContain("user");
+      expect(roles).toContain("assistant");
+      expect(roles).toContain("toolResult");
+      expect(host.pushCount.get(`sessions.${chatRec.id}`) ?? 0).toBeGreaterThan(
+        0,
+      );
+      const viewSnap = host.wire.snapshot(`sessions.${chatRec.id}`);
+      expect(viewSnap).toBeDefined();
+      expect(readProp(viewSnap?.sections.core, "running")).toBe(false);
+
+      // --- Part B: Task session via REAL production `Sessions.run()` with atomic usage_turn + usage + session_entry ---
+      const taskRec = insertSessionRow(host.store, {
+        id: "sess-cp1-task",
+        agentId: "agent-acp",
+        runtime: "acp.mock",
+        cwd: workDir,
+        purpose: "task",
+        taskId: "task-1",
+      });
+      const offTaskApproval = host.sessions.blood.onApproval(
+        taskRec.id,
+        async (req) => {
+          const cur = expectPresent(host.sessions.get(taskRec.id));
+          await host.sessions.blood.answerApproval(
+            cur,
+            req.requestId,
+            req.turnId,
+            "allow_once",
+          );
+        },
+      );
+      try {
+        const taskRes = await host.sessions.run(
+          taskRec,
+          acpAgent,
+          "usage-tool:task-artifact.txt:420:80",
+          "CP1 Task",
+          { taskRunId: "task-run-1" },
+        );
+        expect(taskRes.end.status).toBe("completed");
+      } finally {
+        offTaskApproval();
+      }
+      expect(existsSync(join(workDir, "task-artifact.txt"))).toBe(true);
+      expect(
+        host.store.value(
+          "SELECT COUNT(*) FROM usage WHERE session_id = ? AND task_run_id = ?",
+          taskRec.id,
+          "task-run-1",
+        ),
+      ).toBe(1);
+      expect(
+        host.store.value(
+          "SELECT COUNT(*) FROM usage_turn WHERE session_id = ? AND task_run_id = ?",
+          taskRec.id,
+          "task-run-1",
+        ),
+      ).toBe(1);
+      const taskUsage = host.sessions.usage(
+        expectPresent(host.sessions.get(taskRec.id)),
+      );
+      expect(taskUsage.input).toBe(420);
+      expect(taskUsage.output).toBe(80);
+      expect(taskUsage.totalTokens).toBe(500);
+
+      // --- Part C: Mid-turn cancel with grandchild -> 0 orphans & 0 pending approvals & late approval rejected ---
+      const cancelRec = insertSessionRow(host.store, {
+        id: "sess-cp1-cancel",
+        agentId: "agent-acp",
+        runtime: "acp.mock",
+        cwd: workDir,
+        purpose: "chat",
+        conversationId: "conv-chat-1",
+      });
+      const cancelStart = await host.sessions.blood.startSession(cancelRec, {
+        driverProtocol: "acp",
+        acpCommand: process.execPath,
+        acpArgs: [mockAcpAgentPath, "--session-id", "acp-cp1-cancel-1"],
+      });
+      const agentPid = cancelStart.childPid ?? 0;
+      expect(agentPid).toBeGreaterThan(0);
+      sandbox.trackPid(agentPid);
+
+      const gcPidFile = join(workDir, "grandchild.pid");
+      let capturedReqId = "";
+      let capturedTurnId = "";
+      const approvalArrived = Promise.withResolvers<void>();
+      const cancelPromptPromise = host.sessions.blood.prompt(
+        cancelRec,
+        `slow-subchild:${gcPidFile}`,
+        {
+          turnId: "turn-cancel-1",
+          onApproval: (req) => {
+            capturedReqId = req.requestId;
+            capturedTurnId = req.turnId;
+            approvalArrived.resolve();
+          },
+        },
+      );
+      await approvalArrived.promise;
+      expect(existsSync(gcPidFile)).toBe(true);
+      const gcPid = Number(readFileSync(gcPidFile, "utf8").trim());
+      expect(gcPid).toBeGreaterThan(0);
+      sandbox.trackPid(gcPid);
+
+      // Graceful mid-turn cancel via REAL `Sessions.stop()` clears pending approvals & aborts grandchild!
+      await host.sessions.stop(cancelRec.id);
+      const cancelTurnRes = await cancelPromptPromise;
+      expect(cancelTurnRes.end.status).toBe("aborted");
+      expect(await waitPidGone(gcPid, 2500)).toBe(true);
+      expect(host.sessions.blood.pendingApprovals(cancelRec.id)).toHaveLength(
+        0,
+      );
+      const lateApproval = await host.sessions.blood.answerApproval(
+        cancelRec,
+        capturedReqId,
+        capturedTurnId,
+        "allow_once",
+      );
+      expect(readProp(lateApproval, "kind")).toBe("rejected");
+      expect(readProp(lateApproval, "code")).toBe("stale_approval");
+
+      // Disposing reaps the ACP agent process group completely (0 orphans).
+      await host.sessions.blood.dispose(cancelRec);
+      expect(await waitPidGone(agentPid, 2500)).toBe(true);
+
+      // Verify OAR adapter was STILL never spawned during the entire ACP run!
+      const statusAfter = await program.request("daemon.status", {});
+      expect(readProp(statusAfter, "oarAdapterPid")).toBeNull();
+      expect(capturedReqId).not.toBe("");
+      expect(capturedTurnId).toBe("turn-cancel-1");
+
+      // Clean up chat & task ACP sessions.
+      await host.sessions.blood.dispose(chatRec);
+      await host.sessions.blood.dispose(taskRec);
+    }, 30_000);
+
+    it("3. Real SQLite DB rollback freezes cursor then recovers atomically, lost commitAck deduplicates with zero double billing, and Host-restart reattach replays mid-turn losslessly", async () => {
+      const dir = sandbox.makeTempDir("yuki-cp1-resilience-");
+      const workDir = join(dir, "work");
+      mkdirSync(workDir, { recursive: true });
+      const dbPath = join(dir, "resilience.sqlite");
+
+      // Disable legacy TS Fold/Live throughout resilience tests too!
+      vi.spyOn(Fold.prototype, "see").mockImplementation(forbidLegacy);
+      vi.spyOn(Live.prototype, "prompt").mockImplementation(forbidLegacy);
+
+      const host1 = sandbox.openHost(dir, dbPath, "fp-cp1-resilience");
+      const prog1 = await host1.daemon.ensureConnected();
+      const brokerPid = prog1.hello.pid;
+      sandbox.trackPid(brokerPid);
+
+      // --- 3a. Real SQLite failure mid-turn -> cursor stays frozen -> recovery commits atomically ONCE ---
+      const rbRec = insertSessionRow(host1.store, {
+        id: "sess-cp1-rollback",
+        agentId: "agent-acp",
+        runtime: "acp.mock",
+        cwd: workDir,
+        purpose: "chat",
+        conversationId: "conv-chat-1",
+      });
+      const rbStart = await host1.sessions.blood.startSession(rbRec, {
+        driverProtocol: "acp",
+        acpCommand: process.execPath,
+        acpArgs: [mockAcpAgentPath, "--session-id", "acp-cp1-rb-1"],
+      });
+      sandbox.trackPid(rbStart.childPid);
+
+      const rbPrompt = host1.sessions.blood.prompt(
+        rbRec,
+        "usage-tool:rollback-ok.txt:500:100",
+        {
+          turnId: "turn-rb-1",
+          onApproval: async (req) => {
+            // Wait until initial user prompt batch is committed, THEN inject real SQLite failure!
+            await vi.waitFor(() => {
+              expect(
+                host1.sessions.get(rbRec.id)?.lastSeq,
+              ).toBeGreaterThanOrEqual(1);
+            });
+            host1.db.exec(`
+              CREATE TRIGGER fail_cp1_session_update
+              BEFORE UPDATE ON session
+              WHEN NEW.id = 'sess-cp1-rollback'
+              BEGIN
+                SELECT RAISE(ABORT, 'simulated disk full mid-turn');
+              END;
+            `);
+            await host1.sessions.blood.answerApproval(
+              rbRec,
+              req.requestId,
+              req.turnId,
+              "allow_once",
+            );
+          },
+        },
+      );
+
+      // Wait until Blood emits the post-approval batch and SQLite rolls it back (ok: false ack sent!).
+      await vi.waitFor(
+        () => {
+          const failedAck = host1.sessions.blood.commits.find(
+            (c) => c.batch.sessionId === rbRec.id && !c.ack.ok,
+          );
+          expect(failedAck).toBeDefined();
+        },
+        { timeout: 10_000 },
+      );
+
+      // Cursor MUST stay frozen at pre-failure value; usage count MUST remain 0!
+      const frozenRow = host1.sessions.get(rbRec.id);
+      expect(frozenRow?.remoteSeq).toBe(0);
+      expect(
+        host1.store.value(
+          "SELECT COUNT(*) FROM usage WHERE session_id = ?",
+          rbRec.id,
+        ),
+      ).toBe(0);
+
+      // Recover SQLite -> drop trigger -> tell Blood Broker to retry recovery batch!
+      host1.db.exec("DROP TRIGGER fail_cp1_session_update;");
+      host1.sessions.blood.flushCommit(rbRec);
+
+      const rbDone = await rbPrompt;
+      expect(rbDone.end.status).toBe("completed");
+      const recoveredRow = expectPresent(host1.sessions.get(rbRec.id));
+      expect(recoveredRow.remoteSeq).toBeGreaterThan(0);
+      expect(
+        host1.store.value(
+          "SELECT COUNT(*) FROM usage WHERE session_id = ?",
+          rbRec.id,
+        ),
+      ).toBe(1);
+      const rbUsage = host1.sessions.usage(recoveredRow);
+      expect(rbUsage.input).toBe(500);
+      expect(rbUsage.output).toBe(100);
+      expect(rbUsage.totalTokens).toBe(600);
+      await host1.sessions.blood.dispose(rbRec);
+
+      // --- 3b. Lost commitAck -> reconnect replays batch -> idempotent dedupe, zero double billing ---
+      const lostRec = insertSessionRow(host1.store, {
+        id: "sess-cp1-lost-ack",
+        agentId: "agent-acp",
+        runtime: "acp.mock",
+        cwd: workDir,
+        purpose: "chat",
+        conversationId: "conv-chat-1",
+      });
+      const lostStart = await host1.sessions.blood.startSession(lostRec, {
+        driverProtocol: "acp",
+        acpCommand: process.execPath,
+        acpArgs: [mockAcpAgentPath, "--session-id", "acp-cp1-lost-1"],
+      });
+      sandbox.trackPid(lostStart.childPid);
+
+      // Drop the final `session.commitAck` notification AFTER SQLite has already committed!
+      const origNotify = prog1.notify.bind(prog1);
+      let droppedFinalAck = false;
+      vi.spyOn(prog1, "notify").mockImplementation((method, params) => {
+        if (
+          method === "session.commitAck" &&
+          params !== undefined &&
+          params.sessionId === lostRec.id &&
+          params.ok === true &&
+          !droppedFinalAck &&
+          host1.sessions.blood.commits.some(
+            (c) =>
+              c.batch.sessionId === lostRec.id &&
+              c.batch.final &&
+              c.batch.batchSeq === params.batchSeq,
+          )
+        ) {
+          droppedFinalAck = true;
+          return;
+        }
+        origNotify(method, params);
+      });
+
+      const lostDone = await host1.sessions.blood.prompt(
+        lostRec,
+        "usage-tool:lost-ack.txt:300:75",
+        {
+          turnId: "turn-lost-1",
+          onApproval: async (req) => {
+            await host1.sessions.blood.answerApproval(
+              lostRec,
+              req.requestId,
+              req.turnId,
+              "allow_once",
+            );
+          },
+        },
+      );
+      expect(lostDone.end.status).toBe("completed");
+      expect(droppedFinalAck).toBe(true);
+      const entriesBeforeReplay = host1.store.value(
+        "SELECT COUNT(*) FROM session_entry WHERE session_id = ?",
+        lostRec.id,
+      );
+      expect(
+        host1.store.value(
+          "SELECT COUNT(*) FROM usage WHERE session_id = ?",
+          lostRec.id,
+        ),
+      ).toBe(1);
+
+      // --- 3c. Simultaneously start a delayed turn on a 3rd session, THEN detach/restart Host mid-turn! ---
+      const reattachRec = insertSessionRow(host1.store, {
+        id: "sess-cp1-reattach",
+        agentId: "agent-acp",
+        runtime: "acp.mock",
+        cwd: workDir,
+        purpose: "chat",
+        conversationId: "conv-chat-1",
+      });
+      const reattachStart = await host1.sessions.blood.startSession(
+        reattachRec,
+        {
+          driverProtocol: "acp",
+          acpCommand: process.execPath,
+          acpArgs: [mockAcpAgentPath, "--session-id", "acp-cp1-reattach-1"],
+        },
+      );
+      sandbox.trackPid(reattachStart.childPid);
+
+      // Send prompt directly so we can detach mid-turn while Blood Broker + ACP agent keep running!
+      await prog1.control({
+        sessionId: reattachStart.nativeId,
+        op: "prompt",
+        args: {
+          input: "delayed-turn:300:700:150:finished-while-detached",
+        },
+      });
+      // Detach Host 1 while turn is actively running in mock-acp-agent.mjs!
+      host1.daemon.detach();
+      host1.db.close();
+
+      // Wait while Blood Broker + mock-acp-agent.mjs finish the turn with NO Host connected!
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 500);
+      });
+
+      // Boot Host 2 against the SAME SQLite file & reconnect to the SAME live Blood Broker!
+      const host2 = sandbox.openHost(dir, dbPath, "fp-cp1-resilience", false);
+      const joined = await host2.daemon.tryConnectExisting();
+      expect(joined).toBe(true);
+      const prog2 = host2.daemon.program;
+      expect(prog2).not.toBeNull();
+      // Exact same broker PID (zero respawn) and strictly incremented connGen!
+      expect(prog2?.hello.pid).toBe(brokerPid);
+      expect(host2.sessions.blood.connGen).toBeGreaterThan(1);
+
+      // Reattach lost-ack session -> Blood replays unacked batch -> Host dedupes with 0 dup rows & 0 double billing!
+      const reloadedLost = expectPresent(host2.sessions.get(lostRec.id));
+      await host2.sessions.blood.reattach(reloadedLost);
+      await vi.waitFor(() => {
+        expect(
+          host2.sessions.blood.commits.some(
+            (c) => c.batch.sessionId === lostRec.id && c.ack.ok,
+          ),
+        ).toBe(true);
+      });
+      expect(
+        host2.store.value(
+          "SELECT COUNT(*) FROM session_entry WHERE session_id = ?",
+          lostRec.id,
+        ),
+      ).toBe(entriesBeforeReplay);
+      expect(
+        host2.store.value(
+          "SELECT COUNT(*) FROM usage WHERE session_id = ?",
+          lostRec.id,
+        ),
+      ).toBe(1);
+      const lostUsage = host2.sessions.usage(
+        expectPresent(host2.sessions.get(lostRec.id)),
+      );
+      expect(lostUsage.input).toBe(300);
+      expect(lostUsage.output).toBe(75);
+      expect(lostUsage.totalTokens).toBe(375);
+
+      // Reattach mid-turn detached session -> lossless replay commits full reply + exact usage!
+      const reloadedReattach = expectPresent(
+        host2.sessions.get(reattachRec.id),
+      );
+      const reattached = await host2.sessions.blood.reattach(reloadedReattach, {
+        waitForFinal: true,
+      });
+      const reattachRes = await reattached.finalResult;
+      expect(reattachRes?.end.status).toBe("completed");
+      const finalTranscript = host2.sessions.transcript(
+        expectPresent(host2.sessions.get(reattachRec.id)),
+      );
+      const allText = JSON.stringify(finalTranscript.messages);
+      expect(allText).toContain("finished-while-detached");
+      const reattachUsage = host2.sessions.usage(
+        expectPresent(host2.sessions.get(reattachRec.id)),
+      );
+      expect(reattachUsage.input).toBe(700);
+      expect(reattachUsage.output).toBe(150);
+      expect(reattachUsage.totalTokens).toBe(850);
+
+      await host2.sessions.blood.dispose(reloadedLost);
+      await host2.sessions.blood.dispose(reloadedReattach);
+    }, 30_000);
+
+    it("4. OAR Isolation: lazy-spawns on-demand oar-adapter.ts alongside active ACP session; SIGKILLing OAR adapter leaves active ACP session untouched and completing cleanly", async () => {
+      const dir = sandbox.makeTempDir("yuki-cp1-oar-iso-");
+      const workDir = join(dir, "work");
+      const oarRoot = join(dir, "oar-root");
+      mkdirSync(workDir, { recursive: true });
+      mkdirSync(oarRoot, { recursive: true });
+      const dbPath = join(dir, "oar-iso.sqlite");
+      const oarMod = writeOfflineOarRuntime(dir);
+
+      const host = sandbox.openHost(dir, dbPath, "fp-cp1-oar");
+      const program = await host.daemon.ensureConnected();
+      sandbox.trackPid(program.hello.pid);
+
+      // 1. Start ACP session FIRST -> OAR adapter MUST NOT be spawned yet (`oarAdapterPid === null`).
+      const acpRec = insertSessionRow(host.store, {
+        id: "sess-cp1-iso-acp",
+        agentId: "agent-acp",
+        runtime: "acp.mock",
+        cwd: workDir,
+        purpose: "chat",
+        conversationId: "conv-chat-1",
+      });
+      const acpStart = await host.sessions.blood.startSession(acpRec, {
+        driverProtocol: "acp",
+        acpCommand: process.execPath,
+        acpArgs: [mockAcpAgentPath, "--session-id", "acp-cp1-iso-1"],
+      });
+      sandbox.trackPid(acpStart.childPid);
+      const statusBeforeOar = await program.request("daemon.status", {});
+      expect(readProp(statusBeforeOar, "oarAdapterPid")).toBeNull();
+
+      // 2. Now start OAR session -> Blood Broker lazily spawns `oar-adapter.ts`!
+      const oarRec = insertSessionRow(host.store, {
+        id: "sess-cp1-iso-oar",
+        agentId: "agent-oar",
+        runtime: "oar-mock",
+        cwd: workDir,
+        purpose: "chat",
+        conversationId: "conv-chat-1",
+      });
+      const oarStart = await host.sessions.blood.startSession(oarRec, {
+        driverProtocol: "oar",
+        oarCommand: process.execPath,
+        oarArgs: [
+          "--import",
+          tsxLoader,
+          oarAdapterPath,
+          "--root",
+          oarRoot,
+          "--with-runtimes",
+          oarMod,
+          "--no-login-shell",
+        ],
+      });
+      expect(oarStart.driverKind).toBe("oar");
+      const oarPid = oarStart.oarAdapterPid ?? 0;
+      expect(oarPid).toBeGreaterThan(0);
+      sandbox.trackPid(oarPid);
+
+      // Verify OAR session works end-to-end through Blood SessionEngine -> SQLite.
+      const oarTurn = await host.sessions.blood.prompt(oarRec, "hello-oar", {
+        turnId: "turn-oar-1",
+      });
+      expect(oarTurn.end.status).toBe("completed");
+      const oarSaved = expectPresent(host.sessions.get(oarRec.id));
+      const oarTranscript = host.sessions.transcript(oarSaved);
+      expect(JSON.stringify(oarTranscript.messages)).toContain(
+        "oar-reply:hello-oar",
+      );
+
+      // 3. Start a live turn on the ACP session AND SIGKILL the OAR adapter mid-turn!
+      const acpTurnPromise = host.sessions.blood.prompt(
+        acpRec,
+        "delayed-turn:250:200:50:acp-survived-oar-sigkill",
+        { turnId: "turn-acp-survive" },
+      );
+      process.kill(oarPid, "SIGKILL");
+      expect(await waitPidGone(oarPid, 2500)).toBe(true);
+
+      // Active ACP session MUST finish cleanly, untouched by OAR adapter's death!
+      const acpTurn = await acpTurnPromise;
+      expect(acpTurn.end.status).toBe("completed");
+      const acpSaved = expectPresent(host.sessions.get(acpRec.id));
+      const acpTranscript = host.sessions.transcript(acpSaved);
+      const acpText = JSON.stringify(acpTranscript.messages);
+      expect(acpText).toContain("acp-survived-oar-sigkill");
+
+      // Broker reports OAR adapter gone (`oarAdapterPid === null`) while ACP session is still live!
+      await vi.waitFor(async () => {
+        const st = await program.request("daemon.status", {});
+        expect(readProp(st, "oarAdapterPid")).toBeNull();
+      });
+
+      await host.sessions.blood.dispose(acpRec);
+    }, 30_000);
+  },
+);

@@ -46,7 +46,26 @@ export {
   type SteerAttempt,
 } from "./live";
 export { disallowedToolsFor } from "./launch";
-export type { SessionPurpose, SessionRecord } from "./store";
+export type {
+  BloodCommitAck,
+  BloodCommitBatch,
+  BloodExtraUsage,
+  BloodUsageDelta,
+  SessionPurpose,
+  SessionRecord,
+} from "./store";
+export {
+  BLOOD_COMMIT_BATCH_CAPABILITY,
+  BLOOD_ENGINE_CAPABILITY,
+  BloodSessionClient,
+  parseBloodCommitBatch,
+  supportsBloodSessionEngine,
+  type BloodApprovalRequest,
+  type BloodPromptOptions,
+  type BloodSessionStartOptions,
+  type BloodSessionStartResult,
+  type BloodTurnResult,
+} from "./blood-engine";
 
 export type { TaskToolServer } from "./tool-servers";
 
@@ -139,6 +158,7 @@ export class Sessions {
   readonly letGoTask;
 
   readonly live;
+  readonly blood;
   constructor(store: Store, options: SessionHost) {
     const state = new SessionState(store, options);
     const connections = new SessionConnections(state);
@@ -148,6 +168,7 @@ export class Sessions {
     const controls = new SessionControls(state);
     const retirement = new SessionRetirement(state);
     this.live = state.live.get.bind(state.live);
+    this.blood = state.blood;
     this.useLeaderPolicy = state.useLeaderPolicy.bind(state);
     this.isLeader = state.isLeader.bind(state);
     this.useChatTitles = state.useChatTitles.bind(state);

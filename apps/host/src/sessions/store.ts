@@ -1,4 +1,5 @@
 /** Session records and their durable transcript, runtime cursors, context and usage. */
+import { createHash } from "node:crypto";
 import type { ContextBreakdown } from "@botiverse/oar";
 import type {
   AgentMessage,
@@ -30,6 +31,7 @@ import { aggregateSessionUsage } from "../usage/aggregate";
 import {
   chargedBaselineUnreadable,
   parseChargedBaseline,
+  type ChargedBaseline,
   type UsageDelta,
 } from "../usage/counters";
 import type { PriceCatalog } from "../usage/pricing";
@@ -47,6 +49,76 @@ import { spokeIn } from "./spoke-in";
 import type { NativeUsage } from "@yuki/runtimes";
 
 export type { SessionPurpose, SessionRecord } from "./record";
+
+/** Explicit usage delta inside a Blood `session.commitBatch` envelope (Contract A.5). */
+export interface BloodUsageDelta {
+  readonly idempotencyKey: string;
+  readonly turnId: string;
+  readonly seq: number;
+  readonly index: number;
+  readonly model: string;
+  readonly usage: Usage;
+  readonly cacheReported: boolean;
+  readonly cacheWrite1h: number | null;
+  readonly aggregate: boolean;
+  readonly thread: string;
+  readonly parent: string | null;
+  readonly spanId: string | null;
+  readonly at: number;
+}
+
+/** Trailing usage emitted when no open assistant message existed to carry it. */
+export interface BloodExtraUsage {
+  readonly model: string;
+  readonly usage: Usage;
+  readonly cacheReported: boolean;
+  readonly cacheWrite1h: number | null;
+  readonly status: "ok" | "error" | "aborted";
+  readonly error: string | null;
+  readonly at: number;
+}
+
+/** Contract A.5 `session.commitBatch` payload produced by Blood `SessionEngine` / `Fold`. */
+export interface BloodCommitBatch {
+  readonly connGen: number;
+  readonly sessionId: string;
+  readonly nativeId: string;
+  readonly turnId: string;
+  readonly batchSeq: number;
+  readonly fromRemoteSeq: number;
+  readonly toRemoteSeq: number;
+  readonly commitCursorSeq: number | null;
+  readonly rows: readonly AgentMessage[];
+  readonly usageDeltas: readonly BloodUsageDelta[];
+  readonly extraUsage: readonly BloodExtraUsage[];
+  readonly chargedBaseline: ChargedBaseline | null;
+  readonly final: boolean;
+  readonly end: RunEnd | null;
+}
+
+/** Contract A.5 `session.commitAck` reply sent ONLY after SQLite COMMIT succeeds (or rolls back). */
+export interface BloodCommitAck {
+  readonly connGen: number;
+  readonly sessionId: string;
+  readonly nativeId: string;
+  readonly turnId: string;
+  readonly batchSeq: number;
+  readonly ok: boolean;
+  readonly committedRemoteSeq: number | null;
+  readonly committedEntrySeq: number;
+  readonly error: string | null;
+}
+
+function bloodEntryIdFor(turnId: string, row: AgentMessage): string {
+  if (row.role === "toolResult") {
+    return `blood:${turnId}:toolResult:${row.toolCallId}`;
+  }
+  const digest = createHash("sha256")
+    .update(JSON.stringify(row))
+    .digest("hex")
+    .slice(0, 16);
+  return `blood:${turnId}:${row.role}:${String(row.timestamp)}:${digest}`;
+}
 
 /** Rows of a transcript a client is sent; older ones are paged for with `sessions.history`. */
 const TRANSCRIPT_WINDOW = 200;
@@ -561,6 +633,150 @@ export class SessionStore {
     }
     if (committed.charged) {
       this.#onUsage?.(record);
+    }
+  }
+
+  /**
+   * Atomically applies a Blood `session.commitBatch` inside a single SQLite transaction
+   * (`session_entry` + `usage_turn` + `usage` + `session.remote_seq` + `charged_usage`).
+   * Idempotently deduplicates both rows (by deterministic `entry_id`) and usage deltas
+   * (by `(session_id, native_root, thread_id, request_key)`) so lost `commitAck` replays
+   * never double-write or double-bill. Returns `ok: true` ONLY after SQLite COMMIT succeeds.
+   */
+  applyCommitBatch(
+    batch: BloodCommitBatch,
+    taskRunId: string | null = null,
+  ): BloodCommitAck {
+    const now = this.#now();
+    try {
+      const committed = this.#store.transaction(() => {
+        const current = this.get(batch.sessionId);
+        if (current === undefined) {
+          throw new Error(`Session ${batch.sessionId} not found`);
+        }
+        if (current.nativeId !== batch.nativeId) {
+          throw new Error(
+            `Session nativeId mismatch: persisted=${String(current.nativeId)} batch=${batch.nativeId}`,
+          );
+        }
+        const owner = usageAttributionOf(current);
+        let seq = current.lastSeq;
+        let model = current.model;
+        for (const row of batch.rows) {
+          const entryId = bloodEntryIdFor(batch.turnId, row);
+          const already = this.#store.value(
+            "SELECT 1 FROM session_entry WHERE session_id = ? AND entry_id = ? LIMIT 1",
+            current.id,
+            entryId,
+          );
+          if (already !== undefined) {
+            continue;
+          }
+          this.#store.run(
+            "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?, ?, ?, ?, ?)",
+            current.id,
+            ++seq,
+            entryId,
+            JSON.stringify(row),
+            row.timestamp,
+          );
+          if (row.role === "assistant") {
+            model = this.#noteModel(current.id, model, row);
+          }
+        }
+        let charged = false;
+        for (const delta of batch.usageDeltas) {
+          if (taskRunId !== null && delta.spanId !== null) {
+            this.linkRun(current.id, delta.thread, delta.spanId, taskRunId);
+          }
+          const inserted = charge(this.#store, this.#pricing, owner, {
+            model: delta.model,
+            usage: delta.usage,
+            cacheReported: delta.cacheReported,
+            cacheWrite1h: delta.cacheWrite1h,
+            aggregate: delta.aggregate,
+            thread: delta.thread,
+            parent: delta.parent,
+            turn: delta.spanId,
+            at: delta.at,
+            source: delta.aggregate ? "delta" : "live",
+            key: delta.idempotencyKey,
+            runId: taskRunId,
+          });
+          if (inserted > 0) {
+            charged = true;
+          }
+        }
+        const lastDelta = batch.usageDeltas.at(-1);
+        if (lastDelta !== undefined) {
+          this.#store.run(
+            "UPDATE session SET usage_seq = CASE WHEN usage_seq IS NULL OR ? > usage_seq THEN ? ELSE usage_seq END WHERE id = ?",
+            lastDelta.seq,
+            lastDelta.seq,
+            current.id,
+          );
+        }
+        if (batch.final && batch.end !== null) {
+          this.finishUsage(current.id, batch.turnId, batch.end);
+        }
+        let nextRemoteSeq = current.remoteSeq;
+        if (batch.commitCursorSeq !== null) {
+          nextRemoteSeq =
+            current.remoteSeq === null
+              ? batch.commitCursorSeq
+              : Math.max(current.remoteSeq, batch.commitCursorSeq);
+        }
+        const serializedBaseline =
+          batch.chargedBaseline === null
+            ? null
+            : JSON.stringify(batch.chargedBaseline);
+        this.#store.run(
+          "UPDATE session SET last_seq = ?, updated_at = ?, remote_seq = COALESCE(?, remote_seq), charged_usage = COALESCE(?, charged_usage) WHERE id = ?",
+          seq,
+          now,
+          nextRemoteSeq,
+          serializedBaseline,
+          current.id,
+        );
+        const updated: SessionRecord = {
+          ...current,
+          model,
+          lastSeq: seq,
+          updatedAt: now,
+          remoteSeq: nextRemoteSeq,
+          ...(lastDelta === undefined ? {} : { usageSeq: lastDelta.seq }),
+          ...(batch.chargedBaseline === null
+            ? {}
+            : { chargedUsage: batch.chargedBaseline }),
+        };
+        return { charged, seq, remoteSeq: nextRemoteSeq, updated };
+      });
+      if (committed.charged) {
+        this.#onUsage?.(committed.updated);
+      }
+      return {
+        connGen: batch.connGen,
+        sessionId: batch.sessionId,
+        nativeId: batch.nativeId,
+        turnId: batch.turnId,
+        batchSeq: batch.batchSeq,
+        ok: true,
+        committedRemoteSeq: committed.remoteSeq,
+        committedEntrySeq: committed.seq,
+        error: null,
+      };
+    } catch (error) {
+      return {
+        connGen: batch.connGen,
+        sessionId: batch.sessionId,
+        nativeId: batch.nativeId,
+        turnId: batch.turnId,
+        batchSeq: batch.batchSeq,
+        ok: false,
+        committedRemoteSeq: null,
+        committedEntrySeq: 0,
+        error: error instanceof Error ? error.message : String(error),
+      };
     }
   }
 

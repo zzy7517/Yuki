@@ -1,0 +1,1113 @@
+/**
+ * Blood Session Engine consumer (Contract A.2 / A.5):
+ * Connects Host `SessionStore` and read-only `SessionViews` directly to a `session.engineV1` +
+ * `session.commitBatchV1` Blood Broker without instantiating a second writable TS `Fold` or
+ * turn state machine.
+ */
+import type {
+  AgentMessage,
+  AssistantMessage,
+  TextContent,
+  ThinkingContent,
+  ToolCall,
+  ToolResultMessage,
+  Usage,
+  UserMessage,
+} from "@yuki/client-contracts";
+import type { TokenTotals } from "@botiverse/oar";
+import type { ChargedBaseline } from "../usage/counters";
+import type { RemoteProgram } from "../ssh/remote";
+import type { RunEnd } from "./fold";
+import type {
+  BloodCommitAck,
+  BloodCommitBatch,
+  BloodExtraUsage,
+  BloodUsageDelta,
+  SessionRecord,
+  SessionStore,
+} from "./store";
+
+export const BLOOD_ENGINE_CAPABILITY = "session.engineV1";
+export const BLOOD_COMMIT_BATCH_CAPABILITY = "session.commitBatchV1";
+
+export interface BloodApprovalRequest {
+  readonly connGen: number;
+  readonly sessionId: string;
+  readonly nativeId: string;
+  readonly turnId: string;
+  readonly requestId: string;
+  readonly kind: string;
+  readonly callId: string;
+  readonly title: string;
+}
+
+export interface BloodSessionStartOptions {
+  readonly driverProtocol?: "acp" | "oar" | undefined;
+  readonly acpCommand?: string | undefined;
+  readonly acpArgs?: readonly string[] | undefined;
+  readonly oarCommand?: string | undefined;
+  readonly oarArgs?: readonly string[] | undefined;
+  readonly model?: string | undefined;
+  readonly effort?: string | undefined;
+  readonly resumeNativeId?: string | undefined;
+  readonly restricted?: boolean | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+export interface BloodSessionStartResult {
+  readonly nativeId: string;
+  readonly lastSeq: number;
+  readonly driverKind: string;
+  readonly childPid: number | null;
+  readonly oarAdapterPid: number | null;
+}
+
+export interface BloodTurnResult {
+  readonly turnId: string;
+  readonly end: RunEnd;
+  readonly committedRemoteSeq: number | null;
+  readonly committedEntrySeq: number;
+}
+
+export interface BloodPromptOptions {
+  readonly turnId?: string | undefined;
+  readonly taskRunId?: string | null | undefined;
+  readonly onApproval?:
+    | ((req: BloodApprovalRequest) => void | Promise<void>)
+    | undefined;
+}
+
+export interface BloodSessionClientDeps {
+  readonly records: SessionStore;
+  readonly onCommitted?:
+    | ((sessionId: string, batch: BloodCommitBatch) => void)
+    | undefined;
+  readonly onStateChange?: ((sessionId: string) => void) | undefined;
+  readonly warn?: ((message: string) => void) | undefined;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readNum(obj: Record<string, unknown>, key: string): number | null {
+  const val = obj[key];
+  return typeof val === "number" && Number.isFinite(val) ? val : null;
+}
+
+function readStr(obj: Record<string, unknown>, key: string): string | null {
+  const val = obj[key];
+  return typeof val === "string" ? val : null;
+}
+
+function readBool(obj: Record<string, unknown>, key: string): boolean | null {
+  const val = obj[key];
+  return typeof val === "boolean" ? val : null;
+}
+
+type JsonVal = ToolCall["arguments"][string];
+
+function toJsonValue(value: unknown): JsonVal {
+  if (
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "string"
+  ) {
+    return value;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => toJsonValue(item));
+  }
+  if (isPlainRecord(value)) {
+    return toJsonRecord(value);
+  }
+  return null;
+}
+
+function toJsonRecord(obj: Record<string, unknown>): Record<string, JsonVal> {
+  const out: Record<string, JsonVal> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) {
+      out[key] = toJsonValue(value);
+    }
+  }
+  return out;
+}
+
+function parseUsage(raw: unknown): Usage | null {
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+  const input = readNum(raw, "input") ?? 0;
+  const output = readNum(raw, "output") ?? 0;
+  const cacheRead = readNum(raw, "cacheRead") ?? 0;
+  const cacheWrite = readNum(raw, "cacheWrite") ?? 0;
+  const totalTokens =
+    readNum(raw, "totalTokens") ?? input + output + cacheRead + cacheWrite;
+  const reasoning = readNum(raw, "reasoning");
+  const costRaw = isPlainRecord(raw.cost) ? raw.cost : null;
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    totalTokens,
+    ...(reasoning === null ? {} : { reasoning }),
+    cost: {
+      input: costRaw === null ? 0 : (readNum(costRaw, "input") ?? 0),
+      output: costRaw === null ? 0 : (readNum(costRaw, "output") ?? 0),
+      cacheRead: costRaw === null ? 0 : (readNum(costRaw, "cacheRead") ?? 0),
+      cacheWrite: costRaw === null ? 0 : (readNum(costRaw, "cacheWrite") ?? 0),
+      total: costRaw === null ? 0 : (readNum(costRaw, "total") ?? 0),
+    },
+  };
+}
+
+function parseTokenTotals(raw: unknown): TokenTotals | null {
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+  const input = readNum(raw, "input");
+  const output = readNum(raw, "output");
+  if (input === null || output === null) {
+    return null;
+  }
+  const cacheRead = readNum(raw, "cacheRead");
+  const cacheWrite = readNum(raw, "cacheWrite");
+  const reasoning = readNum(raw, "reasoning");
+  return {
+    input,
+    output,
+    ...(cacheRead === null ? {} : { cacheRead }),
+    ...(cacheWrite === null ? {} : { cacheWrite }),
+    ...(reasoning === null ? {} : { reasoning }),
+  };
+}
+
+function parseChargedBaselineObj(raw: unknown): ChargedBaseline | null {
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+  const root = parseTokenTotals(raw.root);
+  const total = parseTokenTotals(raw.total);
+  let children: Record<string, TokenTotals> | undefined = undefined;
+  if (isPlainRecord(raw.children)) {
+    const parsed: Record<string, TokenTotals> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(raw.children)) {
+      const t = parseTokenTotals(v);
+      if (t !== null) {
+        parsed[k] = t;
+        count += 1;
+      }
+    }
+    if (count > 0) {
+      children = parsed;
+    }
+  }
+  if (root === null && total === null && children === undefined) {
+    return null;
+  }
+  return {
+    ...(root === null ? {} : { root }),
+    ...(total === null ? {} : { total }),
+    ...(children === undefined ? {} : { children }),
+  };
+}
+
+function parseRunEnd(raw: unknown): RunEnd | null {
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+  const status = readStr(raw, "status");
+  if (status === "completed") {
+    return { status: "completed" };
+  }
+  if (status === "aborted") {
+    return { status: "aborted" };
+  }
+  if (status === "failed") {
+    return {
+      status: "failed",
+      error: readStr(raw, "error") ?? "turn failed",
+    };
+  }
+  return null;
+}
+
+function parseAssistantContent(
+  raw: unknown,
+): (TextContent | ThinkingContent | ToolCall)[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: (TextContent | ThinkingContent | ToolCall)[] = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) {
+      continue;
+    }
+    const kind = readStr(item, "type");
+    if (kind === "text") {
+      out.push({ type: "text", text: readStr(item, "text") ?? "" });
+    } else if (kind === "thinking") {
+      const redacted = readBool(item, "redacted") === true;
+      out.push({
+        type: "thinking",
+        thinking: readStr(item, "thinking") ?? "",
+        ...(redacted ? { redacted: true } : {}),
+      });
+    } else if (kind === "toolCall") {
+      const args = isPlainRecord(item.arguments)
+        ? toJsonRecord(item.arguments)
+        : {};
+      out.push({
+        type: "toolCall",
+        id: readStr(item, "id") ?? "",
+        name: readStr(item, "name") ?? "tool",
+        arguments: args,
+      });
+    }
+  }
+  return out;
+}
+
+function parseTextBlocks(raw: unknown): TextContent[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: TextContent[] = [];
+  for (const item of raw) {
+    if (isPlainRecord(item) && readStr(item, "type") === "text") {
+      out.push({ type: "text", text: readStr(item, "text") ?? "" });
+    }
+  }
+  return out;
+}
+
+function parseStopReason(raw: string | null): AssistantMessage["stopReason"] {
+  if (
+    raw === "stop" ||
+    raw === "length" ||
+    raw === "toolUse" ||
+    raw === "error" ||
+    raw === "aborted"
+  ) {
+    return raw;
+  }
+  return "stop";
+}
+
+function parseAgentMessage(raw: unknown): AgentMessage | null {
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+  const role = readStr(raw, "role");
+  const timestamp = readNum(raw, "timestamp") ?? Date.now();
+  if (role === "user") {
+    const msg: UserMessage = {
+      role: "user",
+      content: parseTextBlocks(raw.content),
+      timestamp,
+    };
+    return msg;
+  }
+  if (role === "assistant") {
+    const usage = parseUsage(raw.usage) ?? {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+    const errorMessage = readStr(raw, "errorMessage");
+    const msg: AssistantMessage = {
+      role: "assistant",
+      content: parseAssistantContent(raw.content),
+      api: readStr(raw, "api") ?? "blood-acp",
+      provider: readStr(raw, "provider") ?? "acp",
+      model: readStr(raw, "model") ?? "default",
+      usage,
+      stopReason: parseStopReason(readStr(raw, "stopReason")),
+      ...(errorMessage === null ? {} : { errorMessage }),
+      timestamp,
+    };
+    return msg;
+  }
+  if (role === "toolResult") {
+    const details = isPlainRecord(raw.details)
+      ? toJsonRecord(raw.details)
+      : undefined;
+    const msg: ToolResultMessage = {
+      role: "toolResult",
+      toolCallId: readStr(raw, "toolCallId") ?? "",
+      toolName: readStr(raw, "toolName") ?? "tool",
+      content: parseTextBlocks(raw.content),
+      isError: readBool(raw, "isError") === true,
+      ...(details === undefined ? {} : { details }),
+      timestamp,
+    };
+    return msg;
+  }
+  return null;
+}
+
+function parseUsageDelta(raw: unknown): BloodUsageDelta | null {
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+  const idempotencyKey = readStr(raw, "idempotencyKey");
+  const turnId = readStr(raw, "turnId");
+  const seq = readNum(raw, "seq");
+  const index = readNum(raw, "index");
+  const model = readStr(raw, "model");
+  const usage = parseUsage(raw.usage);
+  const thread = readStr(raw, "thread");
+  const at = readNum(raw, "at");
+  if (
+    idempotencyKey === null ||
+    turnId === null ||
+    seq === null ||
+    index === null ||
+    model === null ||
+    usage === null ||
+    thread === null ||
+    at === null
+  ) {
+    return null;
+  }
+  return {
+    idempotencyKey,
+    turnId,
+    seq,
+    index,
+    model,
+    usage,
+    cacheReported: readBool(raw, "cacheReported") === true,
+    cacheWrite1h: readNum(raw, "cacheWrite1h"),
+    aggregate: readBool(raw, "aggregate") === true,
+    thread,
+    parent: readStr(raw, "parent"),
+    spanId: readStr(raw, "spanId"),
+    at,
+  };
+}
+
+function parseExtraUsage(raw: unknown): BloodExtraUsage | null {
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+  const model = readStr(raw, "model");
+  const usage = parseUsage(raw.usage);
+  const at = readNum(raw, "at");
+  const statusRaw = readStr(raw, "status");
+  if (model === null || usage === null || at === null) {
+    return null;
+  }
+  const status: BloodExtraUsage["status"] =
+    statusRaw === "error" || statusRaw === "aborted" ? statusRaw : "ok";
+  return {
+    model,
+    usage,
+    cacheReported: readBool(raw, "cacheReported") === true,
+    cacheWrite1h: readNum(raw, "cacheWrite1h"),
+    status,
+    error: readStr(raw, "error"),
+    at,
+  };
+}
+
+/** Validates and parses a Contract A.5 `session.commitBatch` notification payload. */
+export function parseBloodCommitBatch(
+  raw: Record<string, unknown>,
+): BloodCommitBatch | null {
+  const connGen = readNum(raw, "connGen");
+  const sessionId = readStr(raw, "sessionId");
+  const nativeId = readStr(raw, "nativeId");
+  const turnId = readStr(raw, "turnId");
+  const batchSeq = readNum(raw, "batchSeq");
+  const fromRemoteSeq = readNum(raw, "fromRemoteSeq");
+  const toRemoteSeq = readNum(raw, "toRemoteSeq");
+  const final = readBool(raw, "final");
+  if (
+    connGen === null ||
+    sessionId === null ||
+    nativeId === null ||
+    turnId === null ||
+    batchSeq === null ||
+    fromRemoteSeq === null ||
+    toRemoteSeq === null ||
+    final === null
+  ) {
+    return null;
+  }
+  const rows: AgentMessage[] = [];
+  if (Array.isArray(raw.rows)) {
+    for (const item of raw.rows) {
+      const msg = parseAgentMessage(item);
+      if (msg !== null) {
+        rows.push(msg);
+      }
+    }
+  }
+  const usageDeltas: BloodUsageDelta[] = [];
+  if (Array.isArray(raw.usageDeltas)) {
+    for (const item of raw.usageDeltas) {
+      const delta = parseUsageDelta(item);
+      if (delta !== null) {
+        usageDeltas.push(delta);
+      }
+    }
+  }
+  const extraUsage: BloodExtraUsage[] = [];
+  if (Array.isArray(raw.extraUsage)) {
+    for (const item of raw.extraUsage) {
+      const eu = parseExtraUsage(item);
+      if (eu !== null) {
+        extraUsage.push(eu);
+      }
+    }
+  }
+  return {
+    connGen,
+    sessionId,
+    nativeId,
+    turnId,
+    batchSeq,
+    fromRemoteSeq,
+    toRemoteSeq,
+    commitCursorSeq: readNum(raw, "commitCursorSeq"),
+    rows,
+    usageDeltas,
+    extraUsage,
+    chargedBaseline: parseChargedBaselineObj(raw.chargedBaseline),
+    final,
+    end: parseRunEnd(raw.end),
+  };
+}
+
+function parseBloodApprovalRequest(
+  raw: Record<string, unknown>,
+): BloodApprovalRequest | null {
+  const connGen = readNum(raw, "connGen");
+  const sessionId = readStr(raw, "sessionId");
+  const nativeId = readStr(raw, "nativeId");
+  const turnId = readStr(raw, "turnId");
+  const requestId = readStr(raw, "requestId");
+  if (
+    connGen === null ||
+    sessionId === null ||
+    nativeId === null ||
+    turnId === null ||
+    requestId === null
+  ) {
+    return null;
+  }
+  return {
+    connGen,
+    sessionId,
+    nativeId,
+    turnId,
+    requestId,
+    kind: readStr(raw, "kind") ?? "approval",
+    callId: readStr(raw, "callId") ?? "",
+    title: readStr(raw, "title") ?? "approval",
+  };
+}
+
+function ackToParams(ack: BloodCommitAck): Record<string, unknown> {
+  return {
+    connGen: ack.connGen,
+    sessionId: ack.sessionId,
+    nativeId: ack.nativeId,
+    turnId: ack.turnId,
+    batchSeq: ack.batchSeq,
+    ok: ack.ok,
+    committedRemoteSeq: ack.committedRemoteSeq,
+    committedEntrySeq: ack.committedEntrySeq,
+    error: ack.error,
+  };
+}
+
+function helloConnGenOf(program: RemoteProgram): number {
+  const raw: unknown = Reflect.get(program.hello, "connGen");
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0
+    ? raw
+    : 0;
+}
+
+/** True iff the connected broker advertises `session.engineV1` and `session.commitBatchV1`. */
+export function supportsBloodSessionEngine(
+  program: RemoteProgram | null | undefined,
+): boolean {
+  if (program === null || program === undefined) {
+    return false;
+  }
+  const caps = program.hello.capabilities;
+  return (
+    caps.includes(BLOOD_ENGINE_CAPABILITY) &&
+    caps.includes(BLOOD_COMMIT_BATCH_CAPABILITY)
+  );
+}
+
+interface TurnWaiter {
+  readonly turnId: string | null;
+  readonly resolve: (result: BloodTurnResult) => void;
+  readonly reject: (error: Error) => void;
+}
+
+/**
+ * Host-side consumer for Blood `yuki-server broker` (`session.engineV1` + `session.commitBatchV1`).
+ * Never runs TS `Fold` or turn-folding state machines; commits Blood `session.commitBatch`
+ * envelopes atomically through `SessionStore.applyCommitBatch` and sends `session.commitAck`
+ * ONLY after SQLite `COMMIT` succeeds.
+ */
+export class BloodSessionClient {
+  readonly #records: SessionStore;
+  readonly #onCommitted:
+    | ((sessionId: string, batch: BloodCommitBatch) => void)
+    | undefined;
+  readonly #onStateChange: ((sessionId: string) => void) | undefined;
+  readonly #warn: ((message: string) => void) | undefined;
+  #program: RemoteProgram | null = null;
+  #connGen = 0;
+  readonly #offs: (() => void)[] = [];
+  readonly #running = new Map<string, boolean>();
+  readonly #managed = new Set<string>();
+  readonly #nativeToHost = new Map<string, string>();
+  readonly #taskRuns = new Map<string, string | null>();
+  readonly #approvalHandlers = new Map<
+    string,
+    (req: BloodApprovalRequest) => void | Promise<void>
+  >();
+  readonly #pendingApprovals = new Map<
+    string,
+    Map<string, BloodApprovalRequest>
+  >();
+  readonly #waiters = new Map<string, TurnWaiter[]>();
+  readonly #commitLog: {
+    readonly batch: BloodCommitBatch;
+    readonly ack: BloodCommitAck;
+  }[] = [];
+
+  constructor(deps: BloodSessionClientDeps) {
+    this.#records = deps.records;
+    this.#onCommitted = deps.onCommitted;
+    this.#onStateChange = deps.onStateChange;
+    this.#warn = deps.warn;
+  }
+
+  get program(): RemoteProgram | null {
+    return this.#program;
+  }
+
+  get connGen(): number {
+    return this.#connGen;
+  }
+
+  get ready(): boolean {
+    return this.#program !== null && supportsBloodSessionEngine(this.#program);
+  }
+
+  /** Read-only history of applied commit batches and their SQLite acks (for diagnostics). */
+  get commits(): readonly {
+    readonly batch: BloodCommitBatch;
+    readonly ack: BloodCommitAck;
+  }[] {
+    return this.#commitLog;
+  }
+
+  /** Read-only projection of whether Blood reports a turn currently running for `sessionId`. */
+  isRunning(sessionId: string): boolean {
+    return this.#running.get(sessionId) === true;
+  }
+
+  /** Whether `sessionId` is actively hosted on the Blood `session.engineV1` broker. */
+  isManaged(sessionId: string): boolean {
+    return this.#managed.has(sessionId);
+  }
+
+  /** Read-only projection of currently pending interactive approvals for `sessionId`. */
+  pendingApprovals(sessionId: string): readonly BloodApprovalRequest[] {
+    const map = this.#pendingApprovals.get(sessionId);
+    return map === undefined ? [] : [...map.values()];
+  }
+
+  /** Attach this consumer to a `session.engineV1` Blood Broker connection. */
+  attachProgram(program: RemoteProgram): void {
+    if (this.#program === program) {
+      return;
+    }
+    this.detachProgram();
+    if (!supportsBloodSessionEngine(program)) {
+      return;
+    }
+    this.#program = program;
+    this.#connGen = helloConnGenOf(program);
+    this.#offs.push(
+      program.on("session.commitBatch", (params) => {
+        if (this.#program !== program) {
+          return;
+        }
+        const batch = parseBloodCommitBatch(params);
+        if (batch === null) {
+          return;
+        }
+        // Strict Postmortem 083 connGen fencing: drop stale-generation batches immediately.
+        if (this.#connGen > 0 && batch.connGen !== this.#connGen) {
+          this.#warn?.(
+            `[blood-engine] dropped stale commitBatch connGen=${String(batch.connGen)} live=${String(this.#connGen)}`,
+          );
+          return;
+        }
+        this.#nativeToHost.set(batch.nativeId, batch.sessionId);
+        const taskRunId = this.#taskRuns.get(batch.sessionId) ?? null;
+        const ack = this.#records.applyCommitBatch(batch, taskRunId);
+        this.#commitLog.push({ batch, ack });
+        // Send commitAck ONLY after SQLite COMMIT returned (or rolled back with ok: false).
+        program.notify("session.commitAck", ackToParams(ack));
+        if (!ack.ok) {
+          this.#warn?.(
+            `[blood-engine] SQLite commit failed for ${batch.sessionId} batch=${String(batch.batchSeq)}: ${ack.error ?? "unknown"}`,
+          );
+          return;
+        }
+        if (batch.final) {
+          this.#running.set(batch.sessionId, false);
+          this.#pendingApprovals.delete(batch.sessionId);
+        }
+        this.#onCommitted?.(batch.sessionId, batch);
+        this.#onStateChange?.(batch.sessionId);
+        if (batch.final) {
+          this.#resolveTurnWaiters(batch.sessionId, {
+            turnId: batch.turnId,
+            end: batch.end ?? { status: "completed" },
+            committedRemoteSeq: ack.committedRemoteSeq,
+            committedEntrySeq: ack.committedEntrySeq,
+          });
+        }
+      }),
+      program.on("session.approvalRequest", (params) => {
+        if (this.#program !== program) {
+          return;
+        }
+        const req = parseBloodApprovalRequest(params);
+        if (req === null) {
+          return;
+        }
+        if (this.#connGen > 0 && req.connGen !== this.#connGen) {
+          return;
+        }
+        let map = this.#pendingApprovals.get(req.sessionId);
+        if (map === undefined) {
+          map = new Map();
+          this.#pendingApprovals.set(req.sessionId, map);
+        }
+        map.set(req.requestId, req);
+        this.#onStateChange?.(req.sessionId);
+        const handler = this.#approvalHandlers.get(req.sessionId);
+        if (handler !== undefined) {
+          void this.#invokeApprovalHandler(handler, req);
+        }
+      }),
+      program.on("session.closed", (params) => {
+        if (this.#program !== program) {
+          return;
+        }
+        const nativeId = readStr(params, "sessionId");
+        if (nativeId === null) {
+          return;
+        }
+        const hostId = this.#nativeToHost.get(nativeId);
+        if (hostId === undefined) {
+          return;
+        }
+        const reason = readStr(params, "reason") ?? "closed";
+        this.#running.set(hostId, false);
+        this.#pendingApprovals.delete(hostId);
+        this.#onStateChange?.(hostId);
+        this.#resolveTurnWaiters(hostId, {
+          turnId: "",
+          end: { status: "failed", error: `session closed: ${reason}` },
+          committedRemoteSeq: this.#records.get(hostId)?.remoteSeq ?? null,
+          committedEntrySeq: this.#records.get(hostId)?.lastSeq ?? 0,
+        });
+      }),
+      program.onEnd(() => {
+        if (this.#program === program) {
+          this.detachProgram();
+        }
+      }),
+    );
+  }
+
+  detachProgram(): void {
+    for (const off of this.#offs.splice(0)) {
+      off();
+    }
+    this.#program = null;
+    this.#connGen = 0;
+  }
+
+  /** Register an interactive approval callback for a session. */
+  onApproval(
+    sessionId: string,
+    handler: (req: BloodApprovalRequest) => void | Promise<void>,
+  ): () => void {
+    this.#approvalHandlers.set(sessionId, handler);
+    return () => {
+      if (this.#approvalHandlers.get(sessionId) === handler) {
+        this.#approvalHandlers.delete(sessionId);
+      }
+    };
+  }
+
+  /** Start a Blood-backed ACP or on-demand OAR session and persist its launch metadata. */
+  async startSession(
+    record: SessionRecord,
+    options: BloodSessionStartOptions,
+  ): Promise<BloodSessionStartResult> {
+    const program = this.#requireProgram();
+    const rawStarted: unknown = await program.request("session.start", {
+      hostId: record.id,
+      runtimeId: record.runtime,
+      installation: null,
+      options: {
+        cwd: record.cwd,
+        ...(options.model === undefined ? {} : { model: options.model }),
+        ...(options.effort === undefined ? {} : { effort: options.effort }),
+      },
+      blood: {
+        purpose: record.purpose,
+        ...(options.driverProtocol === undefined
+          ? {}
+          : { driverProtocol: options.driverProtocol }),
+        ...(options.acpCommand === undefined
+          ? {}
+          : { acpCommand: options.acpCommand }),
+        ...(options.acpArgs === undefined ? {} : { acpArgs: options.acpArgs }),
+        ...(options.oarCommand === undefined
+          ? {}
+          : { oarCommand: options.oarCommand }),
+        ...(options.oarArgs === undefined ? {} : { oarArgs: options.oarArgs }),
+        ...(options.resumeNativeId === undefined
+          ? {}
+          : { resumeNativeId: options.resumeNativeId }),
+        ...(options.restricted === true ? { restricted: true } : {}),
+        ...(record.remoteSeq === null
+          ? {}
+          : { persistedRemoteSeq: record.remoteSeq }),
+        ...(options.timeoutMs === undefined
+          ? {}
+          : { timeoutMs: options.timeoutMs }),
+      },
+    });
+    if (!isPlainRecord(rawStarted)) {
+      throw new Error("Blood broker returned invalid session.start response");
+    }
+    const nativeId = readStr(rawStarted, "sessionId");
+    const lastSeq = readNum(rawStarted, "lastSeq") ?? 0;
+    if (nativeId === null || nativeId === "") {
+      throw new Error("Blood broker session.start missing sessionId");
+    }
+    this.#nativeToHost.set(nativeId, record.id);
+    this.#managed.add(record.id);
+    this.#records.saveLaunch(record, nativeId, lastSeq, {
+      runtime: record.runtime,
+      additionalDirectories: [],
+      disallowedTools: [],
+      ...(options.restricted === true ? { restriction: "leader" } : {}),
+    });
+    return {
+      nativeId,
+      lastSeq,
+      driverKind: readStr(rawStarted, "driverKind") ?? "acp",
+      childPid: readNum(rawStarted, "childPid"),
+      oarAdapterPid: readNum(rawStarted, "oarAdapterPid"),
+    };
+  }
+
+  /**
+   * Production turn entry point for `Sessions.run()` when routed to a `session.engineV1`
+   * Blood Broker: opens the Blood-backed ACP/OAR session if not yet managed, runs the turn
+   * inside Blood `SessionEngine`, and returns the committed SQLite rows without ever touching
+   * legacy TS `Live` or `Fold`.
+   */
+  async runTurn(
+    record: SessionRecord,
+    text: string,
+    launch: BloodSessionStartOptions,
+    hooks?: {
+      readonly turnId?: string | undefined;
+      readonly taskRunId?: string | null | undefined;
+      readonly onStart?:
+        | ((start: { runFrom: number; sessionId: string }) => void)
+        | undefined;
+      readonly onApproval?:
+        | ((req: BloodApprovalRequest) => void | Promise<void>)
+        | undefined;
+    },
+  ): Promise<{
+    readonly end: RunEnd;
+    readonly rows: AgentMessage[];
+    readonly record: SessionRecord;
+  }> {
+    let active = this.#records.get(record.id) ?? record;
+    if (!this.#managed.has(active.id)) {
+      await this.startSession(active, {
+        ...launch,
+        ...(active.nativeId !== null && active.nativeId !== ""
+          ? { resumeNativeId: active.nativeId }
+          : {}),
+      });
+      active = this.#records.get(record.id) ?? active;
+    }
+    const beforeSeq = active.lastSeq;
+    hooks?.onStart?.({ runFrom: beforeSeq, sessionId: active.id });
+    const result = await this.prompt(active, text, {
+      turnId: hooks?.turnId,
+      taskRunId: hooks?.taskRunId,
+      onApproval: hooks?.onApproval,
+    });
+    const updated = this.#records.get(record.id) ?? active;
+    const rows = this.#records
+      .transcript(updated)
+      .messages.filter((entry) => entry.seq > beforeSeq)
+      .map((entry) => entry.message);
+    return {
+      end: result.end,
+      rows,
+      record: updated,
+    };
+  }
+
+  /** Run a prompt turn inside Blood `SessionEngine`, resolving once the final batch commits in SQLite. */
+  async prompt(
+    record: SessionRecord,
+    text: string,
+    options: BloodPromptOptions = {},
+  ): Promise<BloodTurnResult> {
+    const program = this.#requireProgram();
+    const nativeId = this.#nativeIdOf(record);
+    if (nativeId === null) {
+      throw new Error(`Session ${record.id} has no nativeId`);
+    }
+    this.#nativeToHost.set(nativeId, record.id);
+    this.#taskRuns.set(record.id, options.taskRunId ?? null);
+    let offApproval: (() => void) | undefined = undefined;
+    if (options.onApproval !== undefined) {
+      offApproval = this.onApproval(record.id, options.onApproval);
+    }
+    const turnDone = this.#registerTurnWaiter(
+      record.id,
+      options.turnId ?? null,
+    ).promise;
+    this.#running.set(record.id, true);
+    this.#onStateChange?.(record.id);
+    try {
+      const promptOpts: Record<string, unknown> =
+        options.turnId === undefined ? {} : { turnId: options.turnId };
+      await program.control({
+        sessionId: nativeId,
+        op: "prompt",
+        args: { input: text, options: promptOpts },
+      });
+      return await turnDone;
+    } catch (error) {
+      this.#running.set(record.id, false);
+      this.#onStateChange?.(record.id);
+      throw error;
+    } finally {
+      offApproval?.();
+    }
+  }
+
+  /** Answer an interactive tool/permission approval scoped to `(sessionId, turnId, requestId)`. */
+  async answerApproval(
+    record: SessionRecord,
+    requestId: string,
+    turnId: string,
+    decision: "allow_once" | "reject_once" | "cancel",
+  ): Promise<Record<string, unknown>> {
+    const program = this.#requireProgram();
+    const nativeId = this.#nativeIdOf(record);
+    if (nativeId === null) {
+      throw new Error(`Session ${record.id} has no nativeId`);
+    }
+    const reply: unknown = await program.control({
+      sessionId: nativeId,
+      op: "answerQuestion",
+      args: {
+        requestId,
+        answer:
+          decision === "reject_once"
+            ? { kind: "declined" }
+            : {
+                kind: "answered",
+                answers: {
+                  decision: { text: decision },
+                  turnId: { text: turnId },
+                },
+              },
+      },
+    });
+    this.#pendingApprovals.get(record.id)?.delete(requestId);
+    this.#onStateChange?.(record.id);
+    return isPlainRecord(reply) ? reply : { raw: reply };
+  }
+
+  /** Cancel the active turn on Blood Broker (or dispose & reap the child process group). */
+  async cancel(
+    record: SessionRecord,
+    options?: { readonly killProcessGroup?: boolean },
+  ): Promise<Record<string, unknown>> {
+    if (options?.killProcessGroup === true) {
+      return this.dispose(record);
+    }
+    const program = this.#requireProgram();
+    const nativeId = this.#nativeIdOf(record);
+    if (nativeId === null) {
+      throw new Error(`Session ${record.id} has no nativeId`);
+    }
+    const reply: unknown = await program.control({
+      sessionId: nativeId,
+      op: "abort",
+    });
+    this.#pendingApprovals.delete(record.id);
+    this.#onStateChange?.(record.id);
+    return isPlainRecord(reply) ? reply : { raw: reply };
+  }
+
+  /** Dispose the session on Blood Broker (reaping ACP process group / OAR session). */
+  async dispose(record: SessionRecord): Promise<Record<string, unknown>> {
+    const program = this.#requireProgram();
+    const nativeId = this.#nativeIdOf(record);
+    if (nativeId === null) {
+      return { kind: "already_disposed" };
+    }
+    const reply: unknown = await program.control({
+      sessionId: nativeId,
+      op: "dispose",
+    });
+    this.#managed.delete(record.id);
+    this.#running.set(record.id, false);
+    this.#pendingApprovals.delete(record.id);
+    this.#onStateChange?.(record.id);
+    return isPlainRecord(reply) ? reply : { raw: reply };
+  }
+
+  /** Ask Blood Broker to retry emitting any frozen/unacknowledged commit batch after DB recovery. */
+  flushCommit(record: SessionRecord): void {
+    const program = this.#requireProgram();
+    const nativeId = this.#nativeIdOf(record);
+    if (nativeId !== null) {
+      program.notify("session.flushCommit", { sessionId: nativeId });
+    }
+  }
+
+  /**
+   * Reattach to an existing live or completed Blood Broker session after Host restart/disconnect,
+   * starting strictly from the persisted SQLite `session.remote_seq`.
+   */
+  async reattach(
+    record: SessionRecord,
+    options?: {
+      readonly taskRunId?: string | null | undefined;
+      readonly waitForFinal?: boolean | undefined;
+    },
+  ): Promise<{
+    readonly attached: Record<string, unknown>;
+    readonly finalResult: Promise<BloodTurnResult> | null;
+  }> {
+    const program = this.#requireProgram();
+    const persisted = this.#records.get(record.id) ?? record;
+    const nativeId = persisted.nativeId;
+    if (nativeId === null || nativeId === "") {
+      throw new Error(`Session ${record.id} has no persisted nativeId`);
+    }
+    this.#nativeToHost.set(nativeId, persisted.id);
+    this.#managed.add(persisted.id);
+    this.#taskRuns.set(persisted.id, options?.taskRunId ?? null);
+    const finalResult =
+      options?.waitForFinal === true
+        ? this.#registerTurnWaiter(persisted.id, null).promise
+        : null;
+    const rawAttached: unknown = await program.request("session.attach", {
+      sessionId: nativeId,
+      afterSeq: persisted.remoteSeq ?? -1,
+    });
+    const attached = isPlainRecord(rawAttached) ? rawAttached : {};
+    const stillRunning = readBool(attached, "running") === true;
+    this.#running.set(persisted.id, stillRunning);
+    this.#onStateChange?.(persisted.id);
+    return { attached, finalResult };
+  }
+
+  #nativeIdOf(record: SessionRecord): string | null {
+    const id = this.#records.get(record.id)?.nativeId ?? record.nativeId;
+    return id === null || id === "" ? null : id;
+  }
+
+  #requireProgram(): RemoteProgram {
+    const p = this.#program;
+    if (p === null) {
+      throw new Error("Blood session engine broker is not connected");
+    }
+    return p;
+  }
+
+  async #invokeApprovalHandler(
+    handler: (req: BloodApprovalRequest) => void | Promise<void>,
+    req: BloodApprovalRequest,
+  ): Promise<void> {
+    try {
+      await handler(req);
+    } catch (error: unknown) {
+      this.#warn?.(
+        `[blood-engine] approval handler failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  #registerTurnWaiter(
+    sessionId: string,
+    turnId: string | null,
+  ): { readonly promise: Promise<BloodTurnResult> } {
+    const deferred = Promise.withResolvers<BloodTurnResult>();
+    const list = this.#waiters.get(sessionId) ?? [];
+    list.push({
+      turnId,
+      resolve: deferred.resolve,
+      reject: deferred.reject,
+    });
+    this.#waiters.set(sessionId, list);
+    return { promise: deferred.promise };
+  }
+
+  #resolveTurnWaiters(sessionId: string, result: BloodTurnResult): void {
+    const list = this.#waiters.get(sessionId);
+    if (list === undefined || list.length === 0) {
+      return;
+    }
+    const remaining: TurnWaiter[] = [];
+    for (const waiter of list) {
+      if (
+        waiter.turnId === null ||
+        result.turnId === "" ||
+        waiter.turnId === result.turnId
+      ) {
+        waiter.resolve(result);
+      } else {
+        remaining.push(waiter);
+      }
+    }
+    if (remaining.length === 0) {
+      this.#waiters.delete(sessionId);
+    } else {
+      this.#waiters.set(sessionId, remaining);
+    }
+  }
+}

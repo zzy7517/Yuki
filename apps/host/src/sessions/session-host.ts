@@ -1,3 +1,5 @@
+import type { AgentSnapshot } from "../agents";
+import type { BloodSessionStartOptions } from "./blood-engine";
 import type { SessionRecord } from "./store";
 import type { ToolProviders } from "./tool-servers";
 import type { SessionRuntimeHost } from "./runtime-host";
@@ -32,5 +34,17 @@ export interface SessionHost extends SessionRuntimeHost {
   /** Resolve project settings once for both local and SSH sessions. */
   projectSettings?:
     | ((record: SessionRecord) => Promise<ProjectSessionSettings>)
+    | undefined;
+
+  /**
+   * Optional Blood `session.engineV1` launch resolver: when connected to a Blood Broker
+   * advertising `session.engineV1`, `Sessions.run()` routes turns directly through
+   * compiled Blood `yuki-server` instead of legacy TS `Live` / `Fold`.
+   */
+  bloodLaunch?:
+    | ((
+        record: SessionRecord,
+        agent: AgentSnapshot,
+      ) => BloodSessionStartOptions | null)
     | undefined;
 }

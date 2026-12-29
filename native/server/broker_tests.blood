@@ -29,10 +29,12 @@ priv fn test_dispatch_str(
     mut state: BrokerState,
     mut client: BrokerClient,
     json: str,
-) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
     let b = std.bytes.Bytes.with_capacity(json.len())
     b.push_str(json)
-    broker_dispatch_json_frame(mut state, mut client, b.view_of())
+    let drivers = BrokerDrivers.new()
+    broker_dispatch_json_frame(mut state, mut drivers, mut client, b.view_of())
+    drivers.shutdown_all(mut state.driver_registry)
 }
 
 priv fn test_drain_outbox_frames(mut client: BrokerClient) -> Vec<WireFrame> fails { ServerError } {

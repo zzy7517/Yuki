@@ -105,11 +105,13 @@ pub struct BrokerScheduledChunk {
     pub oversized_bytes: u64
 }
 
-/// One broker-hosted session with its independent `BrokerRing` and 256-entry control op LRU.
+/// One broker-hosted session with its independent `BrokerRing`, 256-entry control op LRU,
+/// optional Blood `SessionEngine` (N3), and optional live `AcpClient` (N2).
 pub struct BrokerSession {
     pub session_id: str
     pub host_id: str
     pub runtime_id: str
+    pub driver_kind: BrokerDriverKind
     pub cwd: Option<str>
     pub profile_id: Option<str>
     pub restricted: bool
@@ -129,6 +131,10 @@ pub struct BrokerSession {
     pub reason: Option<str>
     pub quiet_since_ms: Option<i64>
     pub read_to: i64
+    pub acp_child_pid: Option<u32>
+    pub engine: Option<SessionEngine>
+    pub pending_final_end: Option<SessionRunEnd>
+    pub in_flight_final: bool
 }
 
 /// One connected AF_UNIX client with independent non-blocking buffers, cursors, and backpressure.
@@ -196,10 +202,13 @@ pub struct BrokerState {
     pub conn_gen: u64
     pub next_frame_id: u32
     pub next_client_id: u64
+    pub next_instance_id: u64
     pub sessions: Map<str, BrokerSession>
     pub starting_host_ids: Set<str>
     pub clients: Map<i32, BrokerClient>
     pub scheduled: Vec<BrokerScheduledChunk>
+    pub driver_registry: DriverRegistry
+    pub oar_adapter_pid: Option<u32>
     pub starting_or_controlling: u64
     pub idle_since_ms: Option<i64>
     pub stopping: bool
@@ -222,10 +231,13 @@ pub fn BrokerState.new(
         conn_gen: 0,
         next_frame_id: 0,
         next_client_id: 1,
+        next_instance_id: 1,
         sessions: Map.new(),
         starting_host_ids: Set.new(),
         clients: Map.new(),
         scheduled: [],
+        driver_registry: DriverRegistry.new(),
+        oar_adapter_pid: .None,
         starting_or_controlling: 0,
         idle_since_ms: .None,
         stopping: false,
@@ -402,6 +414,29 @@ pub fn broker_cleanup_disconnected_client(mut state: BrokerState, client_id: u64
         let sid = sids[i]
         if state.sessions.remove(sid) is .Some(s) {
             let _ = s.gaps.remove(client_id)
+            state.sessions.insert(sid.clone(), move s)
+        }
+    }
+}
+
+/// Cleans up a disconnected client AND freezes unacknowledged `SessionEngine` commit batches
+/// owned by `client_conn_gen` so host reconnect replays cleanly (Postmortem 130).
+pub fn broker_on_client_disconnected(mut state: BrokerState, client_id: u64, client_conn_gen: u64) {
+    broker_cleanup_disconnected_client(mut state, client_id)
+    if client_conn_gen == 0 {
+        return
+    }
+    let sids = state.sessions.keys()
+    for i in 0..sids.len() {
+        let sid = sids[i]
+        if state.sessions.remove(sid) is .Some(s) {
+            if std.mem.take(mut s.engine) is .Some(eng) {
+                if eng.identity.conn_gen == client_conn_gen {
+                    eng.on_host_disconnect()
+                    s.in_flight_final = false
+                }
+                s.engine = .Some(move eng)
+            }
             state.sessions.insert(sid.clone(), move s)
         }
     }
@@ -991,7 +1026,13 @@ priv fn broker_libc_str() -> Option<str> {
 }
 
 priv fn broker_supported_runtime(runtime_id: str) -> bool {
-    runtime_id == "blood-echo" || runtime_id == "blood-script"
+    runtime_id == "blood-echo"
+        || runtime_id == "blood-script"
+        || runtime_id == "acp"
+        || runtime_id.starts_with("acp.")
+        || runtime_id == "oar"
+        || runtime_id == "oar-mock"
+        || runtime_id.starts_with("oar.")
 }
 
 priv fn broker_capabilities_json(mut w: std.json.Writer) {
@@ -1008,6 +1049,9 @@ priv fn broker_capabilities_json(mut w: std.json.Writer) {
     w.str("session.nativeUsage")
     w.str("session.records")
     w.str("machine.resources")
+    w.str("session.engineV1")
+    w.str("session.commitBatchV1")
+    w.str("session.commitAck")
     w.end_array()
 }
 
@@ -1015,6 +1059,8 @@ priv fn broker_runtimes_json(mut w: std.json.Writer) {
     w.begin_array()
     w.str("blood-echo")
     w.str("blood-script")
+    w.str("acp")
+    w.str("oar")
     w.end_array()
 }
 
@@ -1142,6 +1188,10 @@ priv fn broker_status_result_json(state: BrokerState, active_client: BrokerClien
         .None => w.field_null("idleForMs"),
     }
     w.field_u64("unattendedMs", state.config.unattended_ms)
+    match state.oar_adapter_pid {
+        .Some(pid) => w.field_u64("oarAdapterPid", pid.to_u64()),
+        .None => w.field_null("oarAdapterPid"),
+    }
     w.key("sessions")
     w.begin_array()
     state.sessions.for_each { _, s =>
@@ -1149,6 +1199,15 @@ priv fn broker_status_result_json(state: BrokerState, active_client: BrokerClien
         w.field_str("sessionId", s.session_id)
         w.field_str("hostId", s.host_id)
         w.field_str("runtimeId", s.runtime_id)
+        w.field_str("driverKind", s.driver_kind.as_str())
+        if s.acp_child_pid is .Some(cpid) {
+            w.field_u64("childPid", cpid.to_u64())
+        }
+        if s.engine is .Some(eng) {
+            if eng.cursors.committed_seq is .Some(cs) {
+                w.field_i64("committedSeq", cs)
+            }
+        }
         match s.cwd {
             .Some(c) => w.field_str("cwd", c),
             .None => w.field_null("cwd"),
@@ -1237,13 +1296,57 @@ priv fn broker_already_exists_data_json(
     w.finish()
 }
 
+priv fn broker_parse_str_array_opt(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let field_opt: Option<std.json.Cursor> = try {
+        c.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if field_opt is .Some(arr) {
+        let arr_cur = arr
+        let is_arr = try { arr_cur.kind()? is .Array } catch { std.json.Bad { .. } => false }
+        if is_arr {
+            loop {
+                let next_el: Option<std.json.Cursor> = try { arr_cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+                let .Some(el) = next_el else { break }
+                let s_opt: Option<str> = try { .Some(el.as_str()?) } catch { std.json.Bad { .. } => .None }
+                if s_opt is .Some(s) {
+                    out.push(s)
+                }
+                continue
+            }
+        }
+    }
+    out
+}
+
+priv fn broker_json_answer_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    if acp_json_opt_str(cur, key) is .Some(s) {
+        return .Some(s)
+    }
+    match acp_json_opt_field(cur, key) {
+        .Some(sub) => acp_json_opt_str(sub, "text"),
+        .None => .None,
+    }
+}
+
+priv fn broker_session_purpose_from_str(raw: Option<str>) -> SessionPurpose {
+    match raw {
+        .Some(s) if s == "task" => .Task,
+        .Some(s) if s == "naming" => .Naming,
+        _ => .Chat,
+    }
+}
+
 priv fn broker_handle_session_start(
     mut state: BrokerState,
+    mut drivers: BrokerDrivers,
     mut client: BrokerClient,
     req_id: i64,
     params: std.json.Cursor,
     now_ms: i64,
-) needs { std.sys.Fs, std.sys.Random } {
+) needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
     if state.stopping {
         broker_send_error(
             mut state,
@@ -1365,6 +1468,17 @@ priv fn broker_handle_session_start(
     let leader_preload_fail = false
     let initial_count: u64 = 1
     let add_dirs: Vec<str> = []
+    let driver_protocol: Option<str> = .None
+    let acp_command: Option<str> = .None
+    let acp_args: Vec<str> = []
+    let oar_command: Option<str> = .None
+    let oar_args: Vec<str> = []
+    let model_opt: Option<str> = .None
+    let effort_opt: Option<str> = .None
+    let resume_native_id: Option<str> = .None
+    let purpose_str: Option<str> = .None
+    let persisted_remote_seq: Option<i64> = .None
+    let driver_timeout_ms: u64 = 15_000
 
     try {
         if params.opt_field("options")? is .Some(opts) {
@@ -1387,20 +1501,54 @@ priv fn broker_handle_session_start(
                 if ic > 0 && ic <= 64 {
                     initial_count = ic
                 }
-                if opts.opt_field("additionalDirectories")? is .Some(ad) {
-                    let ad_cur = ad
-                    if ad_cur.kind()? is .Array {
-                        loop {
-                            match ad_cur.next_elem()? {
-                                .None => break,
-                                .Some(el) => {
-                                    let s = el.as_str()?
-                                    add_dirs.push(s)
-                                    continue
-                                },
-                            }
-                        }
-                    }
+                add_dirs = broker_parse_str_array_opt(opts, "additionalDirectories")
+                driver_protocol = opts.opt_str("driverProtocol")?
+                acp_command = opts.opt_str("acpCommand")?
+                acp_args = broker_parse_str_array_opt(opts, "acpArgs")
+                oar_command = opts.opt_str("oarCommand")?
+                oar_args = broker_parse_str_array_opt(opts, "oarArgs")
+                model_opt = opts.opt_str("model")?
+                effort_opt = opts.opt_str("effort")?
+                resume_native_id = opts.opt_str("resumeNativeId")?
+                purpose_str = opts.opt_str("purpose")?
+                persisted_remote_seq = opts.opt_i64("persistedRemoteSeq")?
+                driver_timeout_ms = opts.u64_or("timeoutMs", 15_000)?
+            }
+        }
+        if params.opt_field("blood")? is .Some(bopts) {
+            if bopts.kind()? is .Object {
+                if bopts.opt_str("driverProtocol")? is .Some(v) {
+                    driver_protocol = .Some(v)
+                }
+                if bopts.opt_str("acpCommand")? is .Some(v) {
+                    acp_command = .Some(v)
+                }
+                let b_acp_args = broker_parse_str_array_opt(bopts, "acpArgs")
+                if !b_acp_args.is_empty() {
+                    acp_args = move b_acp_args
+                }
+                if bopts.opt_str("oarCommand")? is .Some(v) {
+                    oar_command = .Some(v)
+                }
+                let b_oar_args = broker_parse_str_array_opt(bopts, "oarArgs")
+                if !b_oar_args.is_empty() {
+                    oar_args = move b_oar_args
+                }
+                if bopts.opt_str("resumeNativeId")? is .Some(v) {
+                    resume_native_id = .Some(v)
+                }
+                if bopts.opt_str("purpose")? is .Some(v) {
+                    purpose_str = .Some(v)
+                }
+                if bopts.bool_or("restricted", false)? {
+                    restricted = true
+                }
+                if bopts.opt_i64("persistedRemoteSeq")? is .Some(v) {
+                    persisted_remote_seq = .Some(v)
+                }
+                let b_timeout = bopts.u64_or("timeoutMs", 0)?
+                if b_timeout > 0 {
+                    driver_timeout_ms = b_timeout
                 }
             }
         }
@@ -1414,6 +1562,425 @@ priv fn broker_handle_session_start(
             )
             return
         },
+    }
+
+    let is_acp = match driver_protocol {
+        .Some(p) => p == "acp",
+        .None => runtime_id == "acp" || runtime_id.starts_with("acp.") || acp_command.is_some(),
+    }
+    let is_oar = !is_acp && match driver_protocol {
+        .Some(p) => p == "oar",
+        .None => runtime_id == "oar" || runtime_id == "oar-mock" || runtime_id.starts_with("oar.") || oar_command.is_some(),
+    }
+
+    // =========================================================================
+    // Real Blood Native ACP Session (zero Node.js spawned by broker!)
+    // =========================================================================
+    if is_acp {
+        let cmd_str = match acp_command {
+            .Some(c) if !c.is_empty() => c,
+            _ => {
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError {
+                        code: BROKER_ERR_BAD_REQUEST,
+                        message: "ACP session.start requires options.acpCommand",
+                        data_json: .None,
+                    },
+                )
+                return
+            },
+        }
+        let cwd_str = cwd.clone() ?? ""
+        let open_req = DriverOpenRequest {
+            host_id: host_id.clone(),
+            runtime_id: runtime_id.clone(),
+            cwd: cwd_str,
+            additional_directories: add_dirs.clone(),
+            model: model_opt.clone(),
+            effort: effort_opt.clone(),
+            resume_native_id: resume_native_id.clone(),
+            append_system_prompt: .None,
+            user_questions: true,
+            goals: false,
+            end_turn_processes_on_abort: true,
+            has_profile_env: false,
+            has_injected_env: false,
+            has_given_env: false,
+            restricted,
+            env_pairs: [],
+        }
+        let spawned: Result<(AcpClient, Vec<DriverEvent>), ServerError> = try {
+            .Ok(AcpClient.spawn(mut state.driver_registry, open_req, cmd_str, acp_args, driver_timeout_ms)?)
+        } catch {
+            err => .Err(err),
+        }
+        let (acp_cli, init_events) = match move spawned {
+            .Ok((c, evs)) => (move c, evs),
+            .Err(err) => {
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError {
+                        code: BROKER_ERR_RUNTIME_ERROR,
+                        message: "ACP spawn failed: ${err.format()}",
+                        data_json: .None,
+                    },
+                )
+                return
+            },
+        }
+        let native_id = acp_cli.machine.native_id.clone()
+        let dup_live_acp = match state.sessions.get_view(native_id) {
+            .Some(prev) => !prev.dead,
+            .None => false,
+        }
+        if dup_live_acp {
+            let _ = acp_cli.cancel_and_reap(mut state.driver_registry, "disposed", 100u64)
+            broker_send_error(
+                mut state,
+                mut client,
+                req_id,
+                BrokerRpcError {
+                    code: BROKER_ERR_ALREADY_EXISTS,
+                    message: "The ACP runtime returned a session id '$native_id' that is still active.",
+                    data_json: .None,
+                },
+            )
+            return
+        }
+        let acp_caps_json = acp_cli.machine.capabilities.to_json()
+        let eng_caps = SessionCapabilities {
+            steer: acp_cli.machine.capabilities.steer,
+            queue: true,
+            withdraw: acp_cli.machine.capabilities.withdraw,
+            stop_task: acp_cli.machine.capabilities.stop_task,
+            resume: acp_cli.machine.capabilities.resume,
+            images: match acp_cli.machine.capabilities.images {
+                .Supported => .Some(true),
+                .Unsupported => .Some(false),
+                .Unknown => .None,
+            },
+            subagent_no_terminal: acp_cli.machine.capabilities.subagent_terminal_semantics == .NoTerminalEvent,
+        }
+        let inst_id = state.next_instance_id
+        state.next_instance_id += 1
+        let eng = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity {
+                session_id: host_id.clone(),
+                native_id: native_id.clone(),
+                runtime: runtime_id.clone(),
+                conn_gen: client.conn_gen,
+                instance_id: inst_id,
+            },
+            purpose: broker_session_purpose_from_str(purpose_str),
+            restricted,
+            capabilities: eng_caps,
+            model: model_opt.clone() ?? "default",
+            scope: .Solo,
+            persisted_committed_seq: persisted_remote_seq,
+            persisted_baseline: .None,
+            charged_unknown: false,
+            now_ms,
+        })
+
+        let jroot: Option<str> = if state.config.journal_bytes > 0 {
+            .Some(state.paths.journal_dir.clone())
+        } else {
+            .None
+        }
+        let ring = BrokerRing.new(
+            state.config.retain_bytes,
+            jroot,
+            state.config.journal_bytes,
+            state.config.segment_bytes,
+        )
+        let rec0 = broker_raw_frame_json(native_id, 0, now_ms, "blood/init", "[{\"kind\":\"session_opened\"}]")
+        let _ = ring.push(0, rec0)
+        let target_seq = ring.last_seq
+
+        if state.sessions.remove(native_id) is .Some(prev) {
+            if drivers.take_acp(native_id) is .Some(old_acp) {
+                let _ = old_acp.cancel_and_reap(mut state.driver_registry, "disposed", 100u64)
+            }
+            prev.ring.forget()
+        }
+        let acp_pid = acp_cli.child_pid
+        match drivers.insert_acp(native_id, move acp_cli) {
+            .Ok(()) => (),
+            .Err(rejected_acp) => {
+                let _ = rejected_acp.cancel_and_reap(mut state.driver_registry, "disposed", 100u64)
+                ring.forget()
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError {
+                        code: BROKER_ERR_BUSY,
+                        message: "maximum concurrent ACP sessions reached",
+                        data_json: .None,
+                    },
+                )
+                return
+            },
+        }
+        let session = BrokerSession {
+            session_id: native_id.clone(),
+            host_id: host_id.clone(),
+            runtime_id: runtime_id.clone(),
+            driver_kind: .Acp,
+            cwd,
+            profile_id,
+            restricted,
+            additional_directories: add_dirs,
+            rust_signature: rust_sig,
+            started_at_ms: now_ms,
+            next_seq: 1,
+            next_req_seq: 1,
+            ring,
+            ops: [],
+            pending_requests: Map.new(),
+            gaps: Map.new(),
+            running: false,
+            goal: .None,
+            dead: false,
+            died_at_ms: .None,
+            reason: .None,
+            quiet_since_ms: .None,
+            read_to: -1,
+            acp_child_pid: .Some(acp_pid),
+            engine: .Some(move eng),
+            pending_final_end: .None,
+            in_flight_final: false,
+        }
+        state.sessions.insert(native_id.clone(), move session)
+        client.attached.insert(native_id.clone(), -1)
+        state.idle_since_ms = .None
+
+        if !init_events.is_empty() {
+            broker_ingest_driver_events(mut state, native_id, init_events)
+        }
+
+        let w = std.json.Writer.with_capacity(512)
+        w.begin_object()
+        w.field_str("sessionId", native_id)
+        w.field_str("hostId", host_id)
+        w.field_str("runtimeId", runtime_id)
+        w.field_str("driverKind", "acp")
+        w.field_u64("childPid", acp_pid.to_u64())
+        w.field_raw("capabilities", acp_caps_json) ?? w.field_null("capabilities")
+        w.field_str("placement", "isolated")
+        w.key("members")
+        broker_session_members_flags_json(mut w)
+        w.field_i64("lastSeq", target_seq)
+        w.end_object()
+        broker_respond_after(mut state, mut client, req_id, w.finish(), native_id, target_seq)
+        return
+    }
+
+    // =========================================================================
+    // On-Demand Node OAR Adapter Session (lazy-spawned ONLY when OAR requested)
+    // =========================================================================
+    if is_oar {
+        let oar_cmd = match oar_command {
+            .Some(c) if !c.is_empty() => c,
+            _ => {
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError {
+                        code: BROKER_ERR_BAD_REQUEST,
+                        message: "OAR session.start requires options.oarCommand",
+                        data_json: .None,
+                    },
+                )
+                return
+            },
+        }
+        let cwd_str = cwd.clone() ?? ""
+        match broker_ensure_oar_adapter(mut state, mut drivers, oar_cmd, oar_args, cwd_str) {
+            .Ok(()) => (),
+            .Err(err) => {
+                broker_send_error(mut state, mut client, req_id, err)
+                return
+            },
+        }
+        match state.driver_registry.reserve(host_id, .Oar) {
+            .Reserved => (),
+            .AlreadyReserved { protocol, .. } => {
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError {
+                        code: BROKER_ERR_ALREADY_EXISTS,
+                        message: "hostId '$host_id' already reserved by ${protocol.as_str()}",
+                        data_json: .None,
+                    },
+                )
+                return
+            },
+        }
+        let ow = std.json.Writer.with_capacity(256)
+        ow.begin_object()
+        ow.field_str("hostId", host_id)
+        ow.field_str("runtimeId", runtime_id)
+        ow.key("options")
+        ow.begin_object()
+        ow.field_str("cwd", cwd_str)
+        if model_opt is .Some(m) {
+            ow.field_str("model", m)
+        }
+        ow.field_str("approvals", "host")
+        ow.end_object()
+        ow.end_object()
+        let open_params = ow.finish()
+
+        let oar_open_res: Result<str, BrokerRpcError> = match std.mem.replace(mut drivers.oar_adapter, .None) {
+            .Some(oa) => {
+                let r = oa.call_rpc("driver.open", open_params, driver_timeout_ms)
+                let old = std.mem.replace(mut drivers.oar_adapter, .Some(move oa))
+                match move old { .Some(x) => x.shutdown(), .None => () }
+                r
+            },
+            .None => .Err(BrokerRpcError {
+                code: BROKER_ERR_RUNTIME_ERROR,
+                message: "OAR adapter unavailable",
+                data_json: .None,
+            }),
+        }
+        let res_raw = match oar_open_res {
+            .Ok(raw) => raw,
+            .Err(err) => {
+                let _ = state.driver_registry.release(host_id)
+                broker_send_error(mut state, mut client, req_id, err)
+                return
+            },
+        }
+        let native_id = {
+            let rb = std.bytes.Bytes.with_capacity(res_raw.len())
+            rb.push_str(res_raw)
+            let rc = std.json.Cursor.new(rb.view_of())
+            match try { rc.next_doc()? } catch { std.json.Bad { .. } => .None } {
+                .Some(doc) => acp_json_opt_str(doc, "nativeId") ?? "",
+                .None => "",
+            }
+        }
+        if native_id.is_empty() {
+            let _ = state.driver_registry.release(host_id)
+            broker_send_error(
+                mut state,
+                mut client,
+                req_id,
+                BrokerRpcError {
+                    code: BROKER_ERR_RUNTIME_ERROR,
+                    message: "OAR driver.open did not return nativeId",
+                    data_json: .None,
+                },
+            )
+            return
+        }
+        let _ = state.driver_registry.activate(host_id, native_id)
+        let inst_id = state.next_instance_id
+        state.next_instance_id += 1
+        let eng = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity {
+                session_id: host_id.clone(),
+                native_id: native_id.clone(),
+                runtime: runtime_id.clone(),
+                conn_gen: client.conn_gen,
+                instance_id: inst_id,
+            },
+            purpose: broker_session_purpose_from_str(purpose_str),
+            restricted,
+            capabilities: SessionCapabilities {
+                steer: false,
+                queue: true,
+                withdraw: false,
+                stop_task: false,
+                resume: false,
+                images: .Some(true),
+                subagent_no_terminal: false,
+            },
+            model: model_opt.clone() ?? "default",
+            scope: .Solo,
+            persisted_committed_seq: persisted_remote_seq,
+            persisted_baseline: .None,
+            charged_unknown: false,
+            now_ms,
+        })
+        let jroot: Option<str> = if state.config.journal_bytes > 0 {
+            .Some(state.paths.journal_dir.clone())
+        } else {
+            .None
+        }
+        let ring = BrokerRing.new(
+            state.config.retain_bytes,
+            jroot,
+            state.config.journal_bytes,
+            state.config.segment_bytes,
+        )
+        let rec0 = broker_raw_frame_json(native_id, 0, now_ms, "blood/init", "[{\"kind\":\"session_opened\"}]")
+        let _ = ring.push(0, rec0)
+        let target_seq = ring.last_seq
+
+        let oar_pid: u64 = match state.oar_adapter_pid {
+            .Some(p) => p.to_u64(),
+            .None => 0u64,
+        }
+        let session = BrokerSession {
+            session_id: native_id.clone(),
+            host_id: host_id.clone(),
+            runtime_id: runtime_id.clone(),
+            driver_kind: .Oar,
+            cwd,
+            profile_id,
+            restricted,
+            additional_directories: add_dirs,
+            rust_signature: rust_sig,
+            started_at_ms: now_ms,
+            next_seq: 1,
+            next_req_seq: 1,
+            ring,
+            ops: [],
+            pending_requests: Map.new(),
+            gaps: Map.new(),
+            running: false,
+            goal: .None,
+            dead: false,
+            died_at_ms: .None,
+            reason: .None,
+            quiet_since_ms: .None,
+            read_to: -1,
+            acp_child_pid: .None,
+            engine: .Some(move eng),
+            pending_final_end: .None,
+            in_flight_final: false,
+        }
+        state.sessions.insert(native_id.clone(), move session)
+        client.attached.insert(native_id.clone(), -1)
+        state.idle_since_ms = .None
+
+        let w = std.json.Writer.with_capacity(384)
+        w.begin_object()
+        w.field_str("sessionId", native_id)
+        w.field_str("hostId", host_id)
+        w.field_str("runtimeId", runtime_id)
+        w.field_str("driverKind", "oar")
+        w.field_u64("oarAdapterPid", oar_pid)
+        w.key("capabilities")
+        broker_session_capabilities_json(mut w)
+        w.field_str("placement", "isolated")
+        w.key("members")
+        broker_session_members_flags_json(mut w)
+        w.field_i64("lastSeq", target_seq)
+        w.end_object()
+        broker_respond_after(mut state, mut client, req_id, w.finish(), native_id, target_seq)
+        return
     }
 
     let session_id = match requested_session_id {
@@ -1511,6 +2078,7 @@ priv fn broker_handle_session_start(
         session_id: session_id.clone(),
         host_id: host_id.clone(),
         runtime_id: runtime_id.clone(),
+        driver_kind: .Synthetic,
         cwd,
         profile_id,
         restricted,
@@ -1530,6 +2098,10 @@ priv fn broker_handle_session_start(
         reason: .None,
         quiet_since_ms: .None,
         read_to: -1,
+        acp_child_pid: .None,
+        engine: .None,
+        pending_final_end: .None,
+        in_flight_final: false,
     }
     state.sessions.insert(session_id.clone(), move session)
     client.attached.insert(session_id.clone(), -1)
@@ -1668,6 +2240,16 @@ priv fn broker_handle_session_attach(
     if after_seq > session.read_to {
         session.read_to = after_seq
     }
+    let committed_seq_opt: Option<i64> = .None
+    let has_engine = false
+    if std.mem.take(mut session.engine) is .Some(eng) {
+        has_engine = true
+        if client.conn_gen > eng.identity.conn_gen {
+            let _ = eng.rebind_connection(client.conn_gen)
+        }
+        committed_seq_opt = eng.cursors.committed_seq
+        session.engine = .Some(move eng)
+    }
     let to_seq = session.ring.last_seq
     let replayed = to_seq - after_seq
 
@@ -1676,6 +2258,10 @@ priv fn broker_handle_session_attach(
     w.field_str("sessionId", session.session_id)
     w.field_str("hostId", session.host_id)
     w.field_str("runtimeId", session.runtime_id)
+    w.field_str("driverKind", session.driver_kind.as_str())
+    if committed_seq_opt is .Some(cs) {
+        w.field_i64("committedSeq", cs)
+    }
     w.key("additionalDirectories")
     w.begin_array()
     for i in 0..session.additional_directories.len() {
@@ -1716,6 +2302,9 @@ priv fn broker_handle_session_attach(
 
     state.sessions.insert(session_id.clone(), move session)
     broker_respond_after(mut state, mut client, req_id, reply_json, session_id, to_seq)
+    if has_engine {
+        broker_emit_commit_batch_to_client(mut state, mut client, session_id, true)
+    }
 }
 
 priv fn broker_told_outcome_json(kind: str, seq: i64, request_id: Option<str>, code: Option<str>, reason: Option<str>) -> str {
@@ -1738,12 +2327,13 @@ priv fn broker_told_outcome_json(kind: str, seq: i64, request_id: Option<str>, c
 
 priv fn broker_handle_session_control(
     mut state: BrokerState,
+    mut drivers: BrokerDrivers,
     mut client: BrokerClient,
     req_id: i64,
     params: std.json.Cursor,
     now_ms: i64,
     now_ns: u64,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if state.stopping {
         broker_send_error(
             mut state,
@@ -1934,6 +2524,469 @@ priv fn broker_handle_session_control(
     let target_seq = session.ring.last_seq
     let disposed_now = false
     let left_out_notifications: Vec<(i64, u64, str)> = []
+
+    // =========================================================================
+    // Real Driver Control Path (Blood ACP + On-Demand OAR + Blood SessionEngine)
+    // =========================================================================
+    if session.driver_kind != .Synthetic {
+        let host_id = session.host_id.clone()
+        let dkind = session.driver_kind
+        let produced_driver_events: Vec<DriverEvent> = []
+        let emit_commit_after = false
+
+        if op == "prompt" || op == "steer" || op == "queue" {
+            let input = match args_opt {
+                .Some(ac) => acp_json_opt_str(ac, "input") ?? "",
+                .None => "",
+            }
+            if input.is_empty() {
+                state.sessions.insert(session_id.clone(), move session)
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: "Expected non-empty text input", data_json: .None },
+                )
+                return
+            }
+            let turn_id_opt: Option<str> = match args_opt {
+                .Some(ac) => match acp_json_opt_field(ac, "options") {
+                    .Some(oc) => acp_json_opt_str(oc, "turnId"),
+                    .None => acp_json_opt_str(ac, "turnId"),
+                },
+                .None => .None,
+            }
+            let turn_id = match std.mem.take(mut session.engine) {
+                .Some(eng) => {
+                    if client.conn_gen > eng.identity.conn_gen {
+                        let _ = eng.rebind_connection(client.conn_gen)
+                    }
+                    let tid = eng.begin_turn(turn_id_opt, .Some(input.clone()), now_ms)
+                    session.engine = .Some(move eng)
+                    tid
+                },
+                .None => turn_id_opt ?? "turn-${session.next_req_seq}",
+            }
+
+            if dkind == .Acp {
+                let start_res: Result<Vec<DriverEvent>, ServerError> = match drivers.take_acp(session_id) {
+                    .Some(acp) => {
+                        let r = try { .Ok(acp.start_prompt(turn_id, input)?) } catch { err => .Err(err) }
+                        match drivers.insert_acp(session_id, move acp) {
+                            .Ok(()) => (),
+                            .Err(c) => { let _ = c.cancel_and_reap(mut state.driver_registry, "disposed", 100u64) },
+                        }
+                        r
+                    },
+                    .None => .Err(ServerError.Process { detail: "ACP client closed" }),
+                }
+                match move start_res {
+                    .Ok(evs) => produced_driver_events = move evs,
+                    .Err(err) => {
+                        state.sessions.insert(session_id.clone(), move session)
+                        broker_send_error(
+                            mut state,
+                            mut client,
+                            req_id,
+                            BrokerRpcError {
+                                code: BROKER_ERR_RUNTIME_ERROR,
+                                message: "ACP prompt failed: ${err.format()}",
+                                data_json: .None,
+                            },
+                        )
+                        return
+                    },
+                }
+            } else {
+                let pw = std.json.Writer.with_capacity(input.len() + 128)
+                pw.begin_object()
+                pw.field_str("sessionId", host_id)
+                pw.field_str("turnId", turn_id)
+                pw.field_str("text", input)
+                pw.end_object()
+                let oar_res: Result<str, BrokerRpcError> = match std.mem.replace(mut drivers.oar_adapter, .None) {
+                    .Some(oa) => {
+                        let r = oa.call_rpc("driver.prompt", pw.finish(), 15_000u64)
+                        let old = std.mem.replace(mut drivers.oar_adapter, .Some(move oa))
+                        match move old { .Some(x) => x.shutdown(), .None => () }
+                        r
+                    },
+                    .None => .Err(BrokerRpcError {
+                        code: BROKER_ERR_RUNTIME_ERROR,
+                        message: "OAR adapter is not running",
+                        data_json: .None,
+                    }),
+                }
+                if oar_res is .Err(err) {
+                    state.sessions.insert(session_id.clone(), move session)
+                    broker_send_error(mut state, mut client, req_id, err)
+                    return
+                }
+            }
+
+            let rseq = session.next_seq
+            session.next_seq += 1
+            let _ = session.ring.push(rseq, broker_raw_request_json(session_id, rseq, now_ms, ctrl_req_id, "toRuntime", op, .Some(input)))
+            let resp_seq = session.next_seq
+            session.next_seq += 1
+            let _ = session.ring.push(resp_seq, broker_raw_response_json(session_id, resp_seq, now_ms, ctrl_req_id, "accepted"))
+            target_seq = resp_seq
+            session.running = true
+            session.pending_final_end = .None
+            session.in_flight_final = false
+            emit_commit_after = true
+            let rw = std.json.Writer.with_capacity(128)
+            rw.begin_object()
+            rw.field_str("kind", "accepted")
+            rw.field_i64("seq", resp_seq)
+            rw.field_str("requestId", ctrl_req_id)
+            rw.field_str("turnId", turn_id)
+            rw.end_object()
+            result_json = rw.finish()
+        } else if op == "answerApproval" || op == "answerQuestion" {
+            let qid = match args_opt {
+                .Some(ac) => acp_json_opt_str(ac, "requestId") ?? "",
+                .None => "",
+            }
+            let turn_id = match args_opt {
+                .Some(ac) => match acp_json_opt_str(ac, "turnId") {
+                    .Some(t) if !t.is_empty() => t,
+                    _ => match acp_json_opt_field(ac, "answer") {
+                        .Some(ans) => match acp_json_opt_field(ans, "answers") {
+                            .Some(ans_map) => broker_json_answer_str(ans_map, "turnId") ?? "",
+                            .None => "",
+                        },
+                        .None => "",
+                    },
+                },
+                .None => "",
+            }
+            if turn_id.is_empty() {
+                if session.engine is .Some(eng) {
+                    turn_id = eng.active_turn_id.clone() ?? ""
+                }
+            }
+            let decision = if op == "answerApproval" {
+                match args_opt {
+                    .Some(ac) => acp_json_opt_str(ac, "decision") ?? "",
+                    .None => "",
+                }
+            } else {
+                match args_opt {
+                    .Some(ac) => match acp_json_opt_field(ac, "answer") {
+                        .Some(ans) => {
+                            let akind = acp_json_opt_str(ans, "kind") ?? ""
+                            if akind == "declined" {
+                                "reject_once"
+                            } else if akind == "answered" {
+                                match acp_json_opt_field(ans, "answers") {
+                                    .Some(amap) => broker_json_answer_str(amap, "decision") ?? "allow_once",
+                                    .None => "allow_once",
+                                }
+                            } else {
+                                ""
+                            }
+                        },
+                        .None => "",
+                    },
+                    .None => "",
+                }
+            }
+            if qid.is_empty() || decision.is_empty() {
+                state.sessions.insert(session_id.clone(), move session)
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: "Invalid approval answer", data_json: .None },
+                )
+                return
+            }
+
+            // Enforce Blood SessionEngine turn-scoped approval gate FIRST (Contract C R4).
+            let verdict: SessionApprovalVerdict = match std.mem.take(mut session.engine) {
+                .Some(eng) => {
+                    let v = eng.resolve_approval(host_id, turn_id, qid)
+                    session.engine = .Some(move eng)
+                    v
+                },
+                .None => .StaleApproval { reason: "no engine" },
+            }
+            match verdict {
+                .StaleApproval { reason } => {
+                    let ew = std.json.Writer.with_capacity(128)
+                    ew.begin_object()
+                    ew.field_str("kind", "rejected")
+                    ew.field_str("code", "stale_approval")
+                    ew.field_str("reason", reason)
+                    ew.end_object()
+                    result_json = ew.finish()
+                },
+                .UnknownRequest { request_id: ur } => {
+                    let ew = std.json.Writer.with_capacity(128)
+                    ew.begin_object()
+                    ew.field_str("kind", "rejected")
+                    ew.field_str("code", "stale_approval")
+                    ew.field_str("reason", "approval '$ur' is not pending")
+                    ew.end_object()
+                    result_json = ew.finish()
+                },
+                .Accepted { .. } => {
+                    let _ = session.pending_requests.remove(qid)
+                    if dkind == .Acp {
+                        let ans_res: Result<(DriverApprovalOutcome, Vec<DriverEvent>), ServerError> = match drivers.take_acp(session_id) {
+                            .Some(acp) => {
+                                let reply = DriverApprovalReply {
+                                    session_id: host_id.clone(),
+                                    turn_id: turn_id.clone(),
+                                    request_id: qid.clone(),
+                                    decision: decision.clone(),
+                                }
+                                let r = try { .Ok(acp.answer_approval(reply)?) } catch { err => .Err(err) }
+                                match drivers.insert_acp(session_id, move acp) {
+                                    .Ok(()) => (),
+                                    .Err(c) => { let _ = c.cancel_and_reap(mut state.driver_registry, "disposed", 100u64) },
+                                }
+                                r
+                            },
+                            .None => .Err(ServerError.Process { detail: "ACP client closed" }),
+                        }
+                        match move ans_res {
+                            .Ok((outcome, evs)) => {
+                                produced_driver_events = move evs
+                                match outcome {
+                                    .Accepted { .. } => {
+                                        let rw = std.json.Writer.with_capacity(128)
+                                        rw.begin_object()
+                                        rw.field_str("kind", "answered")
+                                        rw.field_str("requestId", qid)
+                                        rw.field_str("decision", decision)
+                                        rw.end_object()
+                                        result_json = rw.finish()
+                                    },
+                                    .Rejected { code, reason } => {
+                                        let rw = std.json.Writer.with_capacity(128)
+                                        rw.begin_object()
+                                        rw.field_str("kind", "rejected")
+                                        rw.field_str("code", code)
+                                        rw.field_str("reason", reason)
+                                        rw.end_object()
+                                        result_json = rw.finish()
+                                    },
+                                }
+                            },
+                            .Err(err) => {
+                                state.sessions.insert(session_id.clone(), move session)
+                                broker_send_error(
+                                    mut state,
+                                    mut client,
+                                    req_id,
+                                    BrokerRpcError { code: BROKER_ERR_RUNTIME_ERROR, message: err.format(), data_json: .None },
+                                )
+                                return
+                            },
+                        }
+                    } else {
+                        let aw = std.json.Writer.with_capacity(160)
+                        aw.begin_object()
+                        aw.field_str("sessionId", host_id)
+                        aw.field_str("turnId", turn_id)
+                        aw.field_str("requestId", qid)
+                        aw.field_str("decision", decision)
+                        aw.end_object()
+                        let oar_ans: Result<str, BrokerRpcError> = match std.mem.replace(mut drivers.oar_adapter, .None) {
+                            .Some(oa) => {
+                                let r = oa.call_rpc("driver.answerApproval", aw.finish(), 10_000u64)
+                                let old = std.mem.replace(mut drivers.oar_adapter, .Some(move oa))
+                                match move old { .Some(x) => x.shutdown(), .None => () }
+                                r
+                            },
+                            .None => .Err(BrokerRpcError { code: BROKER_ERR_RUNTIME_ERROR, message: "OAR adapter closed", data_json: .None }),
+                        }
+                        match oar_ans {
+                            .Ok(res_s) => result_json = res_s,
+                            .Err(err) => {
+                                state.sessions.insert(session_id.clone(), move session)
+                                broker_send_error(mut state, mut client, req_id, err)
+                                return
+                            },
+                        }
+                    }
+                },
+            }
+        } else if op == "abort" {
+            let kill_pg = match args_opt {
+                .Some(ac) => acp_json_bool_or(ac, "killProcessGroup", false),
+                .None => false,
+            }
+            let req_turn_id: Option<str> = match args_opt {
+                .Some(ac) => acp_json_opt_str(ac, "turnId"),
+                .None => .None,
+            }
+            // Postmortem 137: verify turn ownership when caller supplies turnId before mutating state.
+            if req_turn_id is .Some(want_tid) && !want_tid.is_empty() {
+                let active_matches = match session.engine {
+                    .Some(eng) => eng.active_turn_id == .Some(want_tid),
+                    .None => false,
+                }
+                if !active_matches {
+                    state.sessions.insert(session_id.clone(), move session)
+                    broker_send_error(
+                        mut state,
+                        mut client,
+                        req_id,
+                        BrokerRpcError {
+                            code: BROKER_ERR_BAD_REQUEST,
+                            message: "cancel does not match the active turn",
+                            data_json: .None,
+                        },
+                    )
+                    return
+                }
+            }
+            if std.mem.take(mut session.engine) is .Some(eng) {
+                let _ = eng.cancel_active_turn()
+                session.engine = .Some(move eng)
+            }
+            session.pending_requests.clear()
+            if dkind == .Acp {
+                if kill_pg {
+                    if drivers.take_acp(session_id) is .Some(acp) {
+                        let (receipt, evs) = acp.cancel_and_reap(mut state.driver_registry, "aborted", 150u64)
+                        produced_driver_events = move evs
+                        session.acp_child_pid = .None
+                        session.dead = true
+                        session.running = false
+                        session.died_at_ms = .Some(now_ms)
+                        session.reason = .Some("aborted")
+                        disposed_now = true
+                        result_json = receipt.to_json()
+                    }
+                } else if drivers.take_acp(session_id) is .Some(acp) {
+                    let (cleared, evs) = acp.send_graceful_cancel()
+                    match drivers.insert_acp(session_id, move acp) {
+                        .Ok(()) => (),
+                        .Err(c) => { let _ = c.cancel_and_reap(mut state.driver_registry, "disposed", 100u64) },
+                    }
+                    produced_driver_events = move evs
+                    let rw = std.json.Writer.with_capacity(128)
+                    rw.begin_object()
+                    rw.field_str("kind", "accepted")
+                    rw.field_u64("pendingApprovalsCleared", cleared)
+                    rw.end_object()
+                    result_json = rw.finish()
+                }
+            } else {
+                let cw = std.json.Writer.with_capacity(96)
+                cw.begin_object()
+                cw.field_str("sessionId", host_id)
+                cw.field_bool("abort", kill_pg)
+                cw.end_object()
+                if std.mem.replace(mut drivers.oar_adapter, .None) is .Some(oa) {
+                    let _ = oa.call_rpc("driver.cancel", cw.finish(), 10_000u64)
+                    let old = std.mem.replace(mut drivers.oar_adapter, .Some(move oa))
+                    match move old { .Some(x) => x.shutdown(), .None => () }
+                }
+                if kill_pg {
+                    let _ = state.driver_registry.release(host_id)
+                    session.dead = true
+                    session.running = false
+                    session.died_at_ms = .Some(now_ms)
+                    session.reason = .Some("aborted")
+                    disposed_now = true
+                }
+                result_json = "{\"kind\":\"accepted\"}"
+            }
+        } else if op == "dispose" {
+            let said_before = session.ring.last_seq
+            if dkind == .Acp {
+                if drivers.take_acp(session_id) is .Some(acp) {
+                    let (receipt, evs) = acp.cancel_and_reap(mut state.driver_registry, "disposed", 150u64)
+                    produced_driver_events = move evs
+                    session.acp_child_pid = .None
+                    result_json = receipt.to_json()
+                } else {
+                    let _ = state.driver_registry.release(host_id)
+                    result_json = "{\"kind\":\"accepted\"}"
+                }
+            } else {
+                let dw = std.json.Writer.with_capacity(96)
+                dw.begin_object()
+                dw.field_str("sessionId", host_id)
+                dw.end_object()
+                if std.mem.replace(mut drivers.oar_adapter, .None) is .Some(oa) {
+                    let _ = oa.call_rpc("driver.dispose", dw.finish(), 10_000u64)
+                    let old = std.mem.replace(mut drivers.oar_adapter, .Some(move oa))
+                    match move old { .Some(x) => x.shutdown(), .None => () }
+                }
+                let _ = state.driver_registry.release(host_id)
+                result_json = "{\"kind\":\"accepted\"}"
+            }
+            let rseq = session.next_seq
+            session.next_seq += 1
+            let _ = session.ring.push(rseq, broker_raw_request_json(session_id, rseq, now_ms, ctrl_req_id, "toRuntime", "dispose", .None))
+            let resp_seq = session.next_seq
+            session.next_seq += 1
+            let _ = session.ring.push(resp_seq, broker_raw_response_json(session_id, resp_seq, now_ms, ctrl_req_id, "disposed"))
+            target_seq = resp_seq
+            session.dead = true
+            session.running = false
+            session.died_at_ms = .Some(now_ms)
+            session.reason = .Some("disposed")
+            session.pending_requests.clear()
+            if session.read_to >= said_before {
+                session.read_to = session.ring.last_seq
+            }
+            disposed_now = true
+        } else {
+            state.sessions.insert(session_id.clone(), move session)
+            broker_send_error(
+                mut state,
+                mut client,
+                req_id,
+                BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: "no control $op", data_json: .None },
+            )
+            return
+        }
+
+        if op_id_opt is .Some(op_id) {
+            broker_op_cache_put(mut session, op_id, fingerprint, result_json.clone())
+        }
+        let last_seq_after = session.ring.last_seq
+        state.sessions.insert(session_id.clone(), move session)
+
+        if !produced_driver_events.is_empty() {
+            broker_ingest_driver_events(mut state, session_id, produced_driver_events)
+        }
+        if disposed_now {
+            if client.attached.contains(session_id) {
+                client.pending_closed.push(BrokerPendingClosed {
+                    session_id: session_id.clone(),
+                    reason: "disposed",
+                    last_seq: last_seq_after,
+                })
+            }
+            let other_fds = state.clients.keys()
+            for j in 0..other_fds.len() {
+                let ofd = other_fds[j]
+                if state.clients.remove(ofd) is .Some(oc) {
+                    if !oc.closed && oc.attached.contains(session_id) {
+                        oc.pending_closed.push(BrokerPendingClosed {
+                            session_id: session_id.clone(),
+                            reason: "disposed",
+                            last_seq: last_seq_after,
+                        })
+                    }
+                    state.clients.insert(ofd, move oc)
+                }
+            }
+        }
+        broker_respond_after(mut state, mut client, req_id, result_json, session_id, target_seq)
+        if emit_commit_after {
+            broker_emit_commit_batch_to_client(mut state, mut client, session_id, false)
+        }
+        return
+    }
 
     if op == "prompt" || op == "steer" || op == "queue" {
         let input_opt: Option<str> = match args_opt {
@@ -2452,9 +3505,10 @@ priv fn broker_handle_daemon_stop(
 /// during dispatch so session and peer client mutations are alias-free).
 pub fn broker_dispatch_json_frame(
     mut state: BrokerState,
+    mut drivers: BrokerDrivers,
     mut client: BrokerClient,
     payload: [u8],
-) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
     let now_ms = broker_now_ms()
     let now_ns = std.sys.Clock.now()
 
@@ -2506,6 +3560,16 @@ pub fn broker_dispatch_json_frame(
                         std.json.Bad { .. } => false,
                     }
                 }
+            } else if method == "session.commitAck" {
+                if params_opt is .Some(p) {
+                    let _ = broker_handle_commit_ack(mut state, mut client, p)
+                }
+            } else if method == "session.flushCommit" {
+                if params_opt is .Some(p) {
+                    if acp_json_opt_str(p, "sessionId") is .Some(sid) {
+                        broker_emit_commit_batch_to_client(mut state, mut client, sid, true)
+                    }
+                }
             }
             return
         },
@@ -2541,11 +3605,24 @@ pub fn broker_dispatch_json_frame(
     } else if method == "daemon.stop" {
         broker_handle_daemon_stop(mut state, mut client, req_id, params)
     } else if method == "session.start" {
-        broker_handle_session_start(mut state, mut client, req_id, params, now_ms)
+        broker_handle_session_start(mut state, mut drivers, mut client, req_id, params, now_ms)
     } else if method == "session.attach" {
         broker_handle_session_attach(mut state, mut client, req_id, params)
     } else if method == "session.control" {
-        broker_handle_session_control(mut state, mut client, req_id, params, now_ms, now_ns)
+        broker_handle_session_control(mut state, mut drivers, mut client, req_id, params, now_ms, now_ns)
+    } else if method == "session.commitAck" {
+        let (ok, outcome) = broker_handle_commit_ack(mut state, mut client, params)
+        let w = std.json.Writer.with_capacity(96)
+        w.begin_object()
+        w.field_bool("ok", ok)
+        w.field_str("outcome", outcome)
+        w.end_object()
+        broker_send_result(mut state, mut client, req_id, w.finish())
+    } else if method == "session.flushCommit" {
+        if acp_json_opt_str(params, "sessionId") is .Some(sid) {
+            broker_emit_commit_batch_to_client(mut state, mut client, sid, true)
+        }
+        broker_send_result(mut state, mut client, req_id, "{\"ok\":true}")
     } else if method == "session.records" {
         broker_handle_session_records(mut state, mut client, req_id, params)
     } else if method == "session.members" {

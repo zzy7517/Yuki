@@ -1184,6 +1184,20 @@ export interface RemoteProfileRef {
   readonly sharedHostAssets?: boolean;
 }
 
+/** Optional Blood `session.engineV1` launch directives for native ACP or on-demand OAR sessions. */
+export interface BloodSessionLaunch {
+  readonly driverProtocol?: "acp" | "oar";
+  readonly acpCommand?: string;
+  readonly acpArgs?: readonly string[];
+  readonly oarCommand?: string;
+  readonly oarArgs?: readonly string[];
+  readonly purpose?: string;
+  readonly resumeNativeId?: string;
+  readonly restricted?: boolean;
+  readonly persistedRemoteSeq?: number;
+  readonly timeoutMs?: number;
+}
+
 /** What `session.start` takes: a session for one of the host's, on one of the machine's runtimes. */
 export type SessionOpening = {
   readonly rustSignature?: string;
@@ -1198,6 +1212,8 @@ export type SessionOpening = {
   /** What the runtime is there, as `runtime.inventory` said of it. */
   readonly installation: unknown;
   readonly options?: SessionOptions;
+  /** Optional Blood `session.engineV1` launch directives. */
+  readonly blood?: BloodSessionLaunch;
   /** The host's tools the session needs, by bridge: each becomes an MCP server the CLI starts there (`mcp-shim.ts`). */
   readonly mcp?: readonly {
     readonly name: string;

@@ -566,6 +566,14 @@ pub fn Fold.pending_delta_count(f: Fold) -> u64 {
     f.pending_deltas.len()
 }
 
+pub fn Fold.has_in_flight(f: Fold) -> bool {
+    f.in_flight is .Some(_)
+}
+
+pub fn Fold.has_pending(f: Fold) -> bool {
+    !f.pending_rows.is_empty() || !f.pending_deltas.is_empty() || !f.pending_extra_usage.is_empty()
+}
+
 /// True iff pre-prompt cursor flushing is permitted (Postmortem 130 R2: blocked when uncommitted_turn or frozen).
 pub fn Fold.can_flush_pre_prompt_cursor(f: Fold) -> bool {
     if f.uncommitted_turn || f.cursor_permanently_frozen {

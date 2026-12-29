@@ -154,6 +154,31 @@ export class SessionTurns {
     }
     // Said before the session is opened too: its tools are served while it opens.
     this.#state.tools.setTurn(record, hooks.chat, hooks.request);
+
+    // Blood `session.engineV1` production cutover: route directly through Blood `SessionEngine`
+    // without instantiating legacy TS `Live` or `Fold`.
+    if (typeof text === "string" && this.#state.blood.ready) {
+      const bloodLaunch =
+        this.#state.options.bloodLaunch?.(record, agent) ?? null;
+      if (bloodLaunch !== null) {
+        if (hooks.go !== undefined && !hooks.go()) {
+          return { end: { status: "aborted" }, rows: [], record };
+        }
+        return this.#state.blood.runTurn(record, text, bloodLaunch, {
+          taskRunId: hooks.taskRunId ?? null,
+          onStart: (start) => {
+            if (hooks.contextSources !== undefined) {
+              this.#state.records.saveTurnContextSources(
+                start.sessionId,
+                hooks.contextSources,
+              );
+            }
+            hooks.onStart?.(start);
+          },
+        });
+      }
+    }
+
     let first = await this.open(record, agent, name, hooks);
     first.chat = hooks.chat ?? null;
     first.record.spokeIn = hooks.chat ?? null;

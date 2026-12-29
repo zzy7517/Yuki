@@ -1075,6 +1075,18 @@ pub fn AcpSessionMachine.handle_update_params(
             }
             events.push(m.emit(.ContextUsage { used: u, size: s }, now_ms))
         }
+        let in_tok = acp_json_opt_i64(update, "inputTokens")
+        let out_tok = acp_json_opt_i64(update, "outputTokens")
+        let cr_tok = acp_json_opt_i64(update, "cacheReadTokens")
+        let cw_tok = acp_json_opt_i64(update, "cacheWriteTokens")
+        if in_tok is .Some(_) || out_tok is .Some(_) {
+            events.push(m.emit(.UsageReported {
+                input: in_tok ?? 0,
+                output: out_tok ?? 0,
+                cache_read: cr_tok,
+                cache_write: cw_tok,
+            }, now_ms))
+        }
     } else if kind == "available_commands_update" {
         let cmds: Vec<str> = Vec.new()
         if acp_json_opt_field(update, "availableCommands") is .Some(arr_c) {

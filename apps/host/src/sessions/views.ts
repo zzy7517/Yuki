@@ -73,6 +73,7 @@ export class SessionViews {
     private readonly active: ReadonlyMap<string, Live>,
     private readonly agentOf: (id: string) => AgentSnapshot | undefined,
     private readonly now: () => number,
+    private readonly isBloodRunning?: (sessionId: string) => boolean,
   ) {}
 
   show(record: SessionRecord): void {
@@ -149,7 +150,7 @@ export class SessionViews {
       this.active.get(record.id)?.core() ?? {
         session: record.id,
         cwd: record.cwd,
-        running: false,
+        running: this.isBloodRunning?.(record.id) === true,
       }
     );
   }

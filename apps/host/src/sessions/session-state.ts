@@ -9,6 +9,7 @@ import { SessionViews } from "./views";
 import { NativeChildWrites } from "./native-child-store";
 import { SessionToolServers } from "./tool-servers";
 import { SessionStore, type SessionRecord } from "./store";
+import { BloodSessionClient } from "./blood-engine";
 import { PriceCatalog } from "../usage/pricing";
 import type { SessionMcp } from "@yuki/machine-library/mcp/session";
 
@@ -27,6 +28,8 @@ export class SessionState {
   readonly tools: SessionToolServers;
 
   readonly records: SessionStore;
+
+  readonly blood: BloodSessionClient;
 
   readonly now: () => number;
 
@@ -74,6 +77,26 @@ export class SessionState {
       options.pricing ?? new PriceCatalog(),
       (record) => this.#services.onUsage?.(record),
     );
+    this.blood = new BloodSessionClient({
+      records: this.records,
+      onCommitted: (sessionId): void => {
+        this.views.push(sessionId);
+      },
+      onStateChange: (sessionId): void => {
+        this.views.push(sessionId);
+      },
+      warn: options.warn,
+    });
+    const syncBloodProgram = (): void => {
+      const program = options.localDaemon?.program;
+      if (program !== null && program !== undefined) {
+        this.blood.attachProgram(program);
+      } else {
+        this.blood.detachProgram();
+      }
+    };
+    syncBloodProgram();
+    options.localDaemon?.onChange(syncBloodProgram);
     this.views = new SessionViews(
       options.wire,
       store,
@@ -81,6 +104,7 @@ export class SessionState {
       this.live,
       options.agentOf,
       this.now,
+      (sessionId) => this.blood.isRunning(sessionId),
     );
     this.childWrites = new NativeChildWrites(
       store,
@@ -183,6 +207,15 @@ export class SessionState {
 
   /** Stop the turn of this session, when one is under way. */
   async stop(recordId: string): Promise<void> {
+    const record = this.records.get(recordId);
+    if (
+      record !== undefined &&
+      this.blood.ready &&
+      this.blood.isManaged(recordId)
+    ) {
+      await this.blood.cancel(record);
+      return;
+    }
     await this.live.get(recordId)?.abort();
   }
 
