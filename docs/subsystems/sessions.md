@@ -10,6 +10,8 @@
 
 不在这一页里的：任务什么时候排队（[任务](tasks.md)）、SSH 机器上进程是谁起的（[SSH 主机](ssh-hosts.md)）、oar 哪些能力有界面（[oar 接入](../oar-coverage.md)）。
 
+在选用 [Blood Broker](../../native/server/broker_driver.blood) 的会话中，优先发送的消息完成后按 ID 出队，驱动拒收一条输入后继续处理下一条。迟到的失败回执不能结束后续轮次。原生 ACP 客户端用同一截止时间等待握手和打开会话，进度通知不会延长等待。见[队列复盘](../../postmortem/163-blood-held-queue.md)和[超时复盘](../../postmortem/168-acp-open-deadline.md)。
+
 ## 事实来源
 
 - [Sessions](../../apps/host/src/sessions/index.ts) 选择聊天或任务的会话实例，协调启动、重接与关闭。[SessionToolServers](../../apps/host/src/sessions/tool-servers.ts) 按本轮身份选择工具，启动取消和会话结束时释放已取得的服务。见[工具释放测试](../../apps/host/test/session-open.test.ts)。

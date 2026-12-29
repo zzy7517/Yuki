@@ -921,10 +921,13 @@ pub fn SessionEngine.finish_active_turn(mut eng: SessionEngine, raw_end: Session
         eng.fold = .Some(move f)
     }
     eng.active_turn_id = .None
-    if !eng.holds.is_empty() && eng.holds[0].started_turn_id is .Some(started) && started == tid {
-        let remaining: Vec<SessionHeldInput> = []
-        for i in 1..eng.holds.len() { remaining.push(eng.holds[i].clone()) }
-        eng.holds = move remaining
+    // sendHeld can select any queued input. Preserve the order of its neighbours.
+    if !eng.holds.is_empty() {
+        let holds = std.mem.replace(mut eng.holds, [])
+        for hold in move holds {
+            if hold.started_turn_id is .Some(started) && started == tid { continue }
+            eng.holds.push(move hold)
+        }
     }
     let _ = eng.context.end_run()
     // Converge ONLY `no_terminal_event` runtimes (Antigravity/Vibe); standard background children stay running!

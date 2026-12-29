@@ -7,7 +7,7 @@
  */
 import { Store } from "@yuki/host-core/store";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -16,6 +16,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -42,7 +43,11 @@ const bloodServerBin =
 const requireBloodBin =
   process.env.YUKI_REQUIRE_BLOOD_BIN === "1" ||
   process.env.YUKI_TEST_SERVER_BIN !== undefined;
-const localSqlite350 = "/tmp/yuki-sqlite-3.50.2/libsqlite3.so.0";
+const testToken = randomBytes(32).toString("hex");
+const probeHeaders = {
+  authorization: `Bearer ${testToken}`,
+  "content-type": "application/json",
+};
 const tempBaseDir = process.env.TMPDIR ?? "/tmp";
 
 function requirePresent<T>(value: T | undefined | null, label: string): T {
@@ -85,9 +90,6 @@ function bloodEnv(
   overrides?: Record<string, string | undefined>,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  if (env.YUKI_SQLITE_LIB === undefined && existsSync(localSqlite350)) {
-    env.YUKI_SQLITE_LIB = localSqlite350;
-  }
   if (overrides !== undefined) {
     for (const [k, v] of Object.entries(overrides)) {
       if (v === undefined) {
@@ -225,7 +227,7 @@ describe.skipIf(process.platform === "win32")(
         ],
         {
           cwd: repoRoot,
-          env: opts.env ?? bloodEnv(),
+          env: opts.env ?? bloodEnv({ YUKI_N7_TEST_TOKEN: testToken }),
           stdio: ["ignore", "pipe", "pipe"],
         },
       );
@@ -355,7 +357,9 @@ describe.skipIf(process.platform === "win32")(
         latestMigrationSha256: expectedMigs.latestSha256,
       });
 
-      const statusBefore = await fetchJsonRecord(`${base}/api/n7/status`);
+      const statusBefore = await fetchJsonRecord(`${base}/api/n7/status`, {
+        headers: probeHeaders,
+      });
       expect(statusBefore.status).toBe(200);
       expect(statusBefore.body).toMatchObject({
         engine: "blood",
@@ -398,7 +402,7 @@ describe.skipIf(process.platform === "win32")(
       };
       const commitRes = await fetchJsonRecord(`${base}/api/n7/commit-turn`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: probeHeaders,
         body: JSON.stringify(commitPayload),
       });
       expect(commitRes.status).toBe(200);
@@ -414,7 +418,7 @@ describe.skipIf(process.platform === "win32")(
       // Replay of the exact same commit must be idempotent (0 duplicate rows).
       const replayRes = await fetchJsonRecord(`${base}/api/n7/commit-turn`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: probeHeaders,
         body: JSON.stringify(commitPayload),
       });
       expect(replayRes.status).toBe(200);
@@ -431,7 +435,7 @@ describe.skipIf(process.platform === "win32")(
         `${base}/api/n7/commit-turn`,
         {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: probeHeaders,
           body: JSON.stringify({
             ...commitPayload,
             entryId: "blood-entry-2",
@@ -452,9 +456,29 @@ describe.skipIf(process.platform === "win32")(
         usageInserted: 0,
       });
 
+      // Reusing an entry ID cannot issue another charge or advance cursors.
+      for (const patch of [
+        { remoteSeq: 99, usageSeq: 99, requestKey: "another-request" },
+        { remoteSeq: 4, usageSeq: 4, entryId: "another-entry" },
+        { remoteSeq: 6, usageSeq: 6, entryId: "duplicate-request" },
+      ]) {
+        const conflict = await fetchJsonRecord(`${base}/api/n7/commit-turn`, {
+          method: "POST",
+          headers: probeHeaders,
+          body: JSON.stringify({ ...commitPayload, ...patch }),
+        });
+        expect.soft(conflict.status).toBe(409);
+      }
+
+      const unauthorized = await fetchJsonRecord(`${base}/api/n7/commit-turn`, {
+        method: "POST",
+        body: JSON.stringify(commitPayload),
+      });
+      expect(unauthorized.status).toBe(403);
+
       const projRes = await fetchJsonRecord(`${base}/api/n7/project`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: probeHeaders,
         body: JSON.stringify({
           projectId: "p-blood",
           projectName: "Blood Project",
@@ -470,7 +494,9 @@ describe.skipIf(process.platform === "win32")(
         conversationId: "c-blood",
       });
 
-      const statusAfter = await fetchJsonRecord(`${base}/api/n7/status`);
+      const statusAfter = await fetchJsonRecord(`${base}/api/n7/status`, {
+        headers: probeHeaders,
+      });
       expect(statusAfter.status).toBe(200);
       expect(statusAfter.body.counts).toEqual({
         agents: 1,
@@ -838,12 +864,13 @@ UPDATE session SET agent_id = 'missing-agent';
       expect(failClosedRun.status).not.toBe(0);
 
       // Bundled sibling <exe-dir>/libsqlite3.so.0 discovery works with YUKI_SQLITE_LIB unset.
-      if (existsSync(localSqlite350)) {
+      const sqliteLib = process.env.YUKI_SQLITE_LIB;
+      if (process.platform === "linux" && sqliteLib !== undefined) {
         const bundleDir = makeTempDir("yuki-n7-bundle-");
         const bundledExe = `${bundleDir}/yuki-server`;
         const bundledLib = `${bundleDir}/libsqlite3.so.0`;
         copyFileSync(bloodServerBin, bundledExe);
-        copyFileSync(localSqlite350, bundledLib);
+        copyFileSync(sqliteLib, bundledLib);
         const siblingRun = spawnSync(
           bundledExe,
           ["db-check", "--db", dbPath, "--migrations-dir", migrationsDir],
@@ -898,7 +925,8 @@ UPDATE session SET agent_id = 'missing-agent';
       expect(snapRes.status).toBe(0);
       expect(parseJsonRecord(snapRes.stdout.trim())).toMatchObject({
         ok: true,
-        downgradeSafe: true,
+        downgradeSafe: false,
+        snapshotMatched: false,
       });
       expect(existsSync(snapPath)).toBe(true);
 
@@ -1099,6 +1127,151 @@ UPDATE session SET agent_id = 'missing-agent';
       );
     });
 
+    test("Fixture endpoints deny all requests without an explicit test token", async () => {
+      const dataDir = makeTempDir("yuki-n7-auth-");
+      const host = await bootBloodHost({
+        dataDir,
+        migsDir: migrationsDir,
+        readyFile: `${dataDir}/ready.json`,
+        env: bloodEnv({ YUKI_N7_TEST_TOKEN: undefined }),
+      });
+      const base = `http://127.0.0.1:${String(host.port)}`;
+      const result = await fetchJsonRecord(`${base}/api/n7/project`, {
+        method: "POST",
+        headers: probeHeaders,
+        body: JSON.stringify({
+          projectId: "unauthorized",
+          projectName: "Unauthorized",
+          conversationId: "chat",
+          conversationName: "Chat",
+        }),
+      });
+      expect(result.status).toBe(403);
+      const status = await fetchJsonRecord(`${base}/api/n7/status`);
+      expect(status.status).toBe(403);
+      host.child.kill("SIGTERM");
+      expect(await host.exited).toEqual({ code: 0, signal: null });
+      const db = new DatabaseSync(`${dataDir}/yuki.sqlite`, { readOnly: true });
+      try {
+        expect(db.prepare("SELECT id FROM project").all()).toEqual([]);
+      } finally {
+        db.close();
+      }
+    });
+
+    test("WAL host.lock still excludes Node readers during handover", async () => {
+      const dataDir = makeTempDir("yuki-n7-lock-");
+      const path = `${dataDir}/host.lock`;
+      const walLock = openDatabase(path);
+      walLock.close();
+      const host = await bootBloodHost({
+        dataDir,
+        migsDir: migrationsDir,
+        readyFile: `${dataDir}/ready.json`,
+      });
+      const nodeLock = new DatabaseSync(path);
+      try {
+        expect(() => {
+          nodeLock.exec("BEGIN; SELECT count(*) FROM sqlite_schema");
+        }).toThrow(/locked/iu);
+      } finally {
+        nodeLock.close();
+      }
+      host.child.kill("SIGTERM");
+      expect(await host.exited).toEqual({ code: 0, signal: null });
+    });
+
+    test("Another data directory cannot bypass host.lock via a database symlink", () => {
+      const owner = makeTempDir("yuki-n7-owner-");
+      const dir = makeTempDir("yuki-n7-link-");
+      const path = `${owner}/yuki.sqlite`;
+      const db = openDatabase(path);
+      db.close();
+      symlinkSync(path, `${dir}/yuki.sqlite`);
+      const result = spawnSync(
+        bloodServerBin,
+        [
+          "host",
+          "--data-dir",
+          dir,
+          "--migrations-dir",
+          migrationsDir,
+          "--port",
+          "0",
+        ],
+        { env: bloodEnv(), encoding: "utf8", timeout: 5000 },
+      );
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("yuki.sqlite");
+      const reopened = new DatabaseSync(path, { readOnly: true });
+      try {
+        expect(
+          reopened.prepare("SELECT name FROM sqlite_schema").all(),
+        ).toEqual([]);
+      } finally {
+        reopened.close();
+      }
+    });
+
+    test("Incomplete migration bundles cannot initialize or publish a Host", () => {
+      const migs = makeTempDir("yuki-n7-incomplete-");
+      const dir = makeTempDir("yuki-n7-incomplete-host-");
+      const ready = `${dir}/ready.json`;
+      copyAllMigrationsTo(migs);
+      rmSync(`${migs}/0084-swarm-delivery.sql`);
+      const result = spawnSync(
+        bloodServerBin,
+        [
+          "host",
+          "--data-dir",
+          dir,
+          "--migrations-dir",
+          migs,
+          "--port",
+          "0",
+          "--ready-file",
+          ready,
+        ],
+        { env: bloodEnv(), encoding: "utf8", timeout: 5000 },
+      );
+      expect(existsSync(ready)).toBe(false);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("incomplete");
+      expect(existsSync(`${dir}/yuki.sqlite`)).toBe(false);
+    });
+
+    test("Writing a snapshot cannot replace the live database", () => {
+      const dir = makeTempDir("yuki-n7-snapshot-");
+      const path = `${dir}/yuki.sqlite`;
+      const db = openDatabase(path);
+      try {
+        applyMigrations(db, loadMigrations(migrationsDir));
+      } finally {
+        db.close();
+      }
+      const before = createHash("sha256")
+        .update(readFileSync(path))
+        .digest("hex");
+      const result = spawnSync(
+        bloodServerBin,
+        [
+          "db-check",
+          "--db",
+          path,
+          "--migrations-dir",
+          migrationsDir,
+          "--write-snapshot",
+          `${dir}/./yuki.sqlite`,
+        ],
+        { env: bloodEnv(), encoding: "utf8" },
+      );
+      expect(result.status).toBe(1);
+      const after = createHash("sha256")
+        .update(readFileSync(path))
+        .digest("hex");
+      expect(after).toBe(before);
+    });
+
     test("4. HTTP server rejects duplicate Content-Length (400), Transfer-Encoding (501), malformed request line (400), and evicts idle slowloris sockets", async () => {
       const dataDir = makeTempDir("yuki-n7-http-");
       const readyFile = `${dataDir}/ready.json`;
@@ -1159,6 +1332,7 @@ s.setTimeout(3000, () => { s.destroy(); });`,
       // Verify zero smuggled projects and healthy server.
       const status = await fetchJsonRecord(
         `http://127.0.0.1:${String(host.port)}/api/n7/status`,
+        { headers: probeHeaders },
       );
       expect(status.status).toBe(200);
       expect(status.body.counts).toMatchObject({ projects: 0 });

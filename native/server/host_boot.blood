@@ -42,6 +42,7 @@ priv struct HostHttpMeta {
     schema_migrations: u64
     latest_migration_id: str
     latest_migration_sha256: str
+    probe_token: str
 }
 
 @derive(Copy)
@@ -164,7 +165,7 @@ priv fn host_eq_ignore_case(a: str, b: str) -> bool {
 }
 
 priv enum HostHeaderParse {
-    Ok { content_len: u64 }
+    Ok { content_len: u64, authorization: str }
     BadRequest { detail: str }
     NotImplemented { detail: str }
 }
@@ -192,6 +193,7 @@ priv fn host_validate_headers(headers_text: str) -> HostHeaderParse {
     if pos < len {
         pos += 1
     }
+    let authorization: Option<str> = .None
     let seen_cl = false
     let content_len: u64 = 0
     while pos < len {
@@ -216,6 +218,12 @@ priv fn host_validate_headers(headers_text: str) -> HostHeaderParse {
             return .BadRequest { detail: "empty HTTP header name" }
         }
         let raw_val = host_sub(headers_text, colon + 1, line_end).trim()
+        if host_eq_ignore_case(name, "authorization") {
+            if authorization is .Some(_) {
+                return .BadRequest { detail: "duplicate Authorization header" }
+            }
+            authorization = .Some(raw_val.clone())
+        }
         if host_eq_ignore_case(name, "transfer-encoding") {
             return .NotImplemented { detail: "Transfer-Encoding is not supported" }
         }
@@ -238,7 +246,7 @@ priv fn host_validate_headers(headers_text: str) -> HostHeaderParse {
         }
         pos = end + 1
     }
-    .Ok { content_len }
+    .Ok { content_len, authorization: authorization ?? "" }
 }
 
 priv fn host_sub(text: str, start: u64, end: u64) -> str {
@@ -599,8 +607,8 @@ priv fn host_try_handle_http(
             return true
         },
     }
-    let content_len = match host_validate_headers(headers_text) {
-        .Ok { content_len } => content_len,
+    let (content_len, authorization) = match host_validate_headers(headers_text) {
+        .Ok { content_len, authorization } => (content_len, authorization),
         .BadRequest { detail } => {
             host_write_http_response(
                 mut conn.outbox,
@@ -623,6 +631,21 @@ priv fn host_try_handle_http(
             conn.handled = true
             return true
         },
+    }
+    // These handover probes bypass normal product routing. Disable them unless explicitly
+    // enabled by the isolated test harness and authenticated on this request.
+    if host_starts_with(path, "/api/n7/")
+        && (meta.probe_token.len() < 32 || authorization != "Bearer ${meta.probe_token}")
+    {
+        host_write_http_response(
+            mut conn.outbox,
+            403u16,
+            "Forbidden",
+            "application/json; charset=utf-8",
+            host_json_error("forbidden"),
+        )
+        conn.handled = true
+        return true
     }
     if content_len > HOST_HTTP_MAX_REQ_BYTES || body_start > HOST_HTTP_MAX_REQ_BYTES - content_len {
         host_write_http_response(
@@ -697,11 +720,7 @@ priv fn host_write_ready_file(
     w.field_str("sqliteVersion", meta.sqlite_version)
     w.end_object()
     let bytes = w.finish_bytes()
-    try {
-        std.sys.Fs.write_atomic(path, bytes.view_of())?
-    } catch {
-        err => fail io_err("host.write_ready_file", err),
-    }
+    host_publish_new(path, bytes.view_of())?
 }
 
 /// Boots the minimal standalone Blood Host:
@@ -722,17 +741,40 @@ pub fn host_boot_server(
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Signals,
+    std.sys.Env,
     std.sys.Stdio,
 } fails { ServerError } {
     let sqlite_ver = host_require_product_sqlite()?
     // Load & validate migrations directory BEFORE touching data_dir or yuki.sqlite on disk!
     let migrations = host_load_migrations(config.migrations_dir)?
     host_ensure_private_dir(config.data_dir)?
+    let st = try {
+        std.sys.Fs.lstat(config.data_dir)?
+    } catch {
+        err => fail io_err("host.data_dir", err),
+    }
+    if st.kind != .Dir || (st.mode & 63u16) != 0 {
+        fail ServerError.InvalidArg { detail: "host data directory must be private (0700)" }
+    }
 
+    // A linked database could be opened under two independent host.lock leases.
     let lock_path = std.path.join(config.data_dir, "host.lock")
+    let db_path = std.path.join(config.data_dir, "yuki.sqlite")
+    let paths = [lock_path.clone(), db_path.clone()]
+    for i in 0..paths.len() {
+        let path = paths[i]
+        match try std.sys.Fs.lstat(path) {
+            .Ok(info) => {
+                if info.kind != .File || info.nlink != 1 {
+                    fail ServerError.InvalidArg { detail: "expected a regular file with one link at $path" }
+                }
+            },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+            .Err(err) => fail io_err("host.stat_db", err),
+        }
+    }
     let lock = host_acquire_exclusive_lock(lock_path)?
 
-    let db_path = std.path.join(config.data_dir, "yuki.sqlite")
     // Pre-validate an existing DB strictly READ-ONLY before opening RW (zero disk mutation on refusal!).
     let db_exists = match try std.sys.Fs.exists(db_path) {
         .Ok(v) => v,
@@ -837,6 +879,7 @@ pub fn host_boot_server(
         schema_migrations: mig_report.total_migrations,
         latest_migration_id: mig_report.latest_id,
         latest_migration_sha256: mig_report.latest_checksum,
+        probe_token: std.sys.Env.var("YUKI_N7_TEST_TOKEN") ?? "",
     }
 
     if config.ready_file is .Some(rf) {
@@ -1053,6 +1096,7 @@ pub fn host_run_cli(
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Signals,
+    std.sys.Env,
     std.sys.Stdio,
 } {
     let data_dir = ""

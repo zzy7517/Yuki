@@ -24,6 +24,8 @@
 
 ## SQLite 日志增量同步
 
+默认由 TypeScript 插件维护日志。显式启用的 [Blood 记忆服务](../../native/server/memory_serve.blood)使用独立的表，当前仅供分阶段验证。预检、提示和按 ID 读取都会先刷新主库可见性，失败时停止本次读取。切换前仍需接通记忆面板和工具、迁移旧日志并验证回滚。见[隔离验证](../../apps/host/test/blood-memory-n5.test.ts)。
+
 [日志写入](../../apps/host/src/plugins/memory-log/journal.ts)在同一数据库更新原始事件与对应的会话索引。[目录查询](../../apps/host/src/plugins/memory-log/directory.ts)负责按范围读取会话、主题和缓存。[SQLite 探测](../../apps/host/src/plugins/memory-log/sqlite-probe.ts)独立判断当前环境的数据库能力。
 
 [主库读取器](../../apps/host/src/memory/log-source.ts)负责主库事件、修订和归档语义，[同步器](../../apps/host/src/plugins/memory-log/host-sync.ts)只编排索引写入和游标。首次同步和历史补扫使用相同的会话范围，恢复旧数据库时也保留已保存的范围。见[补扫回归](../../apps/host/test/memory-log-cursors.test.ts)。

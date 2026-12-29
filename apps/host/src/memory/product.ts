@@ -92,6 +92,10 @@ export function productMemory({
   const memoryLog = new MemoryLogPlugin({
     dataDir,
     source: new MemoryLogSource(store.db),
+    blood: {
+      globalLeaderConvId: (): string | undefined =>
+        globalLeader()?.conversationId,
+    },
     warn,
     resolvers: () => {
       // The leader can change between reads. Resolve it once for this synchronous pass.

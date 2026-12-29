@@ -873,3 +873,33 @@ test "AcpClient handshake timeout reaps entire process group and releases Driver
         }
     }
 }
+
+test "ACP notifications cannot renew the session opening deadline" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-acp-progress")?
+        defer tmp.close_quiet()
+        let script = r#"
+read -r init
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+read -r open
+for i in 1 2 3 4 5 6; do
+    sleep 0.05
+    printf '%s\n' '{"jsonrpc":"2.0","method":"progress","params":{}}'
+done
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"late"}}'
+read -r done
+"#
+        let reg = DriverRegistry.new()
+        let req = acp_test_base_req("host-progress", tmp.path())
+        let timed_out = try {
+            let (c, _) = AcpClient.spawn(mut reg, req, "/bin/sh", ["-c", script], 200)?
+            let (_, _) = AcpClient.cancel_and_reap(move c, mut reg, "disposed", 100)
+            false
+        } catch {
+            ServerError.Timeout { .. } => true,
+            _ => ?,
+        }
+        assert timed_out
+        assert reg.reserved_host_ids().is_empty()
+    }
+}

@@ -34,6 +34,9 @@ Node 24.22.3 上两个测试文件共 12 项通过。将新回归测试放回 `e
 ## C.3 的其他证据与缺口
 
 - [磁盘迁移测试](../apps/host/test/n7-sqlite-migrations.test.ts)通过两例。用 [db.ts](../apps/host/src/db.ts) 加载真实迁移至 0083，再升级至 0084。升级前后各经 [SessionStore.append](../apps/host/src/sessions/store.ts) 提交一轮，重开核对逐条 SHA-256、外键、转录、游标、计费基线和两笔用量。另一例篡改共享迁移 0025 的输入，再给 0084 注入重建外键错误，验证拒绝、失败事务回滚和重开重试。迁移逐条提交，未证明多条迁移整体回滚。
-- 在同样隔离的环境运行 `node scripts/native.mjs server:probe sqlite`，SQLite 3.34.1 返回 `committed=2/2 reopened=2/2 upgrade_rollback_v1=3`。[探针](../native/server/probe.blood)使用示例表。当前 [Blood 入口](../native/server/main.blood)没有接管产品库的 Host 启动路径，无法执行真实跨引擎切换、迁移失败拒绝发布、在途会话排空与提交位置核对。
+- 在同样隔离的环境运行 `node scripts/native.mjs server:probe sqlite`，SQLite 3.34.1 返回 `committed=2/2 reopened=2/2 upgrade_rollback_v1=3`。[探针](../native/server/probe.blood)使用示例表。
+- [独立 Blood Host](../native/server/host_boot.blood) 已能在隔离目录打开产品库，执行 [Node 与 Blood 交接测试](../apps/host/test/blood-n7-host-db.test.ts)。使用 SQLite 3.38 以上版本，旧版 Linux 可显式设置 `YUKI_SQLITE_LIB` 指向受信任的库。启动需要私有数据目录（0700）、完整迁移序列（至少到 0084），已有的锁文件和数据库须为单链接普通文件。
+- `/api/n7/*` 是交接测试接口，默认拒绝访问。只在隔离测试中给 Host 传入随机的 `YUKI_N7_TEST_TOKEN`（至少 32 字节），请求使用同值的 Bearer 凭据。`--ready-file` 与 `--write-snapshot` 只接受新文件路径。`db-check` 必须用 `--snapshot` 对照升级前基准才可能报告可降级。快照只含结构和迁移信息，恢复数据仍需备份。见[复盘 164](../postmortem/164-blood-host-handover.md)。
+- 交接测试未覆盖完整 Host、Wire、在途会话排空与发布升级。
 - [Node Host](../apps/host/src/host.ts) 的普通实例对 `host.lock` 持共享锁，Devbox 才取独占锁。上述 PID 检查仅覆盖本次监督进程交接，无法证明全程互斥或排除独立写者。
 - 未发现不兼容 schema 的显式降级或转换入口，无法验收旧二进制读取转换后数据、核对新增记录与提交位置。未测 macOS、签名包或真实发布升级。补齐后须按[迁移手册](blood-server-migration.md#native-acceptance)复验。

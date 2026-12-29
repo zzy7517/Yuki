@@ -163,16 +163,22 @@ priv fn mem_serve_encode_precheck_result(r: MemPrecheckResult) -> str {
     out.into_str_lossy()
 }
 
-priv fn mem_serve_handle_sync(
+priv fn mem_serve_read(
     host_db: SqliteDb,
     mem_db: SqliteDb,
+    method: str,
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { SqliteFfi } fails { ServerError } {
     let leader_id: Option<str> = match params_opt {
         .Some(p) => mem_serve_opt_nonempty_str(p, "globalLeaderConvId"),
         .None => .None,
     }
+    // Archive and Leader changes need not append an event. Never read a stale
+    // visibility snapshot if the Host refresh failed.
     let r = mem_sync_from_host(host_db, mem_db, leader_id)?
+    if method == "precheck" { return mem_serve_handle_precheck(mem_db, params_opt)? }
+    if method == "promptNote" { return mem_serve_handle_prompt_note(mem_db, params_opt)? }
+    if method == "readEventText" { return mem_serve_handle_read_event_text(mem_db, params_opt)? }
     let repair_str = if r.repair_pending { "true" } else { "false" }
     "{\"syncedEvents\":${r.synced_events},\"skippedDuplicates\":${r.skipped_duplicates},\"touchedSessions\":${r.touched_sessions},\"cursorRowid\":${r.cursor_rowid},\"repairPending\":$repair_str}"
 }
@@ -459,16 +465,10 @@ priv fn mem_serve_dispatch_line(
         }
     }
 
-    let result = if method == "sync" {
-        try mem_serve_handle_sync(host_db, mem_db, params_opt)
-    } else if method == "precheck" {
-        try mem_serve_handle_precheck(mem_db, params_opt)
-    } else if method == "promptNote" {
-        try mem_serve_handle_prompt_note(mem_db, params_opt)
+    let result = if method == "sync" || method == "precheck" || method == "promptNote" || method == "readEventText" {
+        try mem_serve_read(host_db, mem_db, method, params_opt)
     } else if method == "setHotCache" {
         try mem_serve_handle_set_hot_cache(mem_db, params_opt)
-    } else if method == "readEventText" {
-        try mem_serve_handle_read_event_text(mem_db, params_opt)
     } else if method == "status" {
         try mem_serve_handle_status(host_db, mem_db, host_db_path, memory_db_path)
     } else {
@@ -632,13 +632,21 @@ priv fn mem_serve_run_loop(cfg: MemServeConfig) needs {
     std.sys.Fs,
     std.sys.Stdio,
 } fails { ServerError } {
-    let host_exists = try {
-        std.sys.Fs.exists(cfg.host_db_path)?
+    let host = try {
+        std.sys.Fs.stat(cfg.host_db_path)?
     } catch {
         err => fail io_err("memory-serve.stat_host_db", err),
     }
-    if !host_exists {
-        fail ServerError.InvalidArg { detail: "host database does not exist: ${cfg.host_db_path}" }
+    // A second SQLite handle could otherwise write through an alias of the read-only Host.
+    match try std.sys.Fs.stat(cfg.memory_db_path) {
+        .Ok(mem) => {
+            if host.dev == mem.dev && host.inode == mem.inode {
+                fail ServerError.InvalidArg { detail: "Host and memory databases must be separate files" }
+            }
+        },
+        .Err(err) => {
+            if !(err.kind is .NotFound) { fail io_err("memory-serve.stat_memory_db", err) }
+        },
     }
 
     let host_db = SqliteDb.open_readonly(cfg.host_db_path, cfg.busy_timeout_ms)?

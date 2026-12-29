@@ -11,7 +11,6 @@ import type {
   ChatAsk,
   NativeChildStep,
   NativeChildTruncationReason,
-  NativeChildView,
   TextContent,
   ThinkingContent,
   ToolCall,
@@ -697,6 +696,17 @@ function parseBloodContextSaved(raw: unknown): ContextSaved | null {
   };
 }
 
+function childStatus(
+  raw: unknown,
+): "completed" | "failed" | "stopped" | "running" | null {
+  return raw === "completed" ||
+    raw === "failed" ||
+    raw === "stopped" ||
+    raw === "running"
+    ? raw
+    : null;
+}
+
 function parseBloodChildStep(raw: unknown): NativeChildStep | null {
   if (!isPlainRecord(raw)) {
     return null;
@@ -709,25 +719,25 @@ function parseBloodChildStep(raw: unknown): NativeChildStep | null {
     return null;
   }
   if (kind === "text") {
+    const text = readStr(raw, "text");
+    if (text === null) {
+      return null;
+    }
     const truncated = readBool(raw, "truncated") === true;
     return {
       seq,
       round,
       at,
       kind: "text",
-      text: readStr(raw, "text") ?? "",
+      text,
       ...(truncated ? { truncated: true } : {}),
     };
   }
   if (kind === "status") {
-    const stRaw = readStr(raw, "status");
-    const status: NativeChildView["status"] =
-      stRaw === "completed" ||
-      stRaw === "failed" ||
-      stRaw === "stopped" ||
-      stRaw === "running"
-        ? stRaw
-        : "running";
+    const status = childStatus(raw.status);
+    if (status === null) {
+      return null;
+    }
     const summary = readStr(raw, "summary");
     const model = readStr(raw, "model");
     return {
@@ -741,9 +751,17 @@ function parseBloodChildStep(raw: unknown): NativeChildStep | null {
     };
   }
   if (kind === "tool") {
-    const stRaw = readStr(raw, "status");
-    const status: "running" | "completed" | "failed" =
-      stRaw === "completed" || stRaw === "failed" ? stRaw : "running";
+    const status = childStatus(raw.status);
+    const callId = readStr(raw, "callId");
+    const name = readStr(raw, "name");
+    if (
+      status === null ||
+      status === "stopped" ||
+      callId === null ||
+      name === null
+    ) {
+      return null;
+    }
     const input = raw.input;
     const output = readStr(raw, "output");
     const outputTruncated = readBool(raw, "outputTruncated") === true;
@@ -753,8 +771,8 @@ function parseBloodChildStep(raw: unknown): NativeChildStep | null {
       round,
       at,
       kind: "tool",
-      callId: readStr(raw, "callId") ?? "",
-      name: readStr(raw, "name") ?? "tool",
+      callId,
+      name,
       ...(input === undefined ? {} : { input }),
       status,
       ...(output === null ? {} : { output }),
@@ -765,50 +783,48 @@ function parseBloodChildStep(raw: unknown): NativeChildStep | null {
   return null;
 }
 
-function parseBloodNativeChildren(raw: unknown): PersistedNativeChild[] {
+function parseBloodNativeChildren(raw: unknown): PersistedNativeChild[] | null {
   if (!Array.isArray(raw)) {
-    return [];
+    return null;
   }
   const out: PersistedNativeChild[] = [];
   for (const item of raw) {
     if (!isPlainRecord(item)) {
-      continue;
+      return null;
     }
     const childKey = readStr(item, "childKey");
     const name = readStr(item, "name");
-    if (childKey === null || name === null) {
-      continue;
+    const status = childStatus(item.status);
+    if (
+      childKey === null ||
+      name === null ||
+      status === null ||
+      !Array.isArray(item.truncationReasons) ||
+      !Array.isArray(item.steps) ||
+      readNum(item, "stepCount") !== item.steps.length
+    ) {
+      return null;
     }
-    const stRaw = readStr(item, "status");
-    const status: NativeChildView["status"] =
-      stRaw === "completed" ||
-      stRaw === "failed" ||
-      stRaw === "stopped" ||
-      stRaw === "running"
-        ? stRaw
-        : "running";
     const reasons: NativeChildTruncationReason[] = [];
-    if (Array.isArray(item.truncationReasons)) {
-      const rawReasons: unknown[] = item.truncationReasons;
-      for (const r of rawReasons) {
-        if (
-          r === "prefix_evicted" ||
-          r === "session_gap" ||
-          r === "step_limit" ||
-          r === "size_limit"
-        ) {
-          reasons.push(r);
-        }
+    const rawReasons: unknown[] = item.truncationReasons;
+    for (const r of rawReasons) {
+      if (
+        r !== "prefix_evicted" &&
+        r !== "session_gap" &&
+        r !== "step_limit" &&
+        r !== "size_limit"
+      ) {
+        return null;
       }
+      reasons.push(r);
     }
     const steps: NativeChildStep[] = [];
-    if (Array.isArray(item.steps)) {
-      for (const s of item.steps) {
-        const parsed = parseBloodChildStep(s);
-        if (parsed !== null) {
-          steps.push(parsed);
-        }
+    for (const s of item.steps) {
+      const parsed = parseBloodChildStep(s);
+      if (parsed === null) {
+        return null;
       }
+      steps.push(parsed);
     }
     const model = readStr(item, "model");
     const runtime = readStr(item, "runtime");
@@ -832,7 +848,7 @@ function parseBloodNativeChildren(raw: unknown): PersistedNativeChild[] {
       ...(summary === null ? {} : { summary }),
       ...(output === null ? {} : { output }),
       rounds: readNum(item, "rounds") ?? 1,
-      stepCount: readNum(item, "stepCount") ?? steps.length,
+      stepCount: steps.length,
       seq: readNum(item, "seq") ?? 0,
       sourceSeq: readNum(item, "sourceSeq") ?? -1,
       truncated: readBool(item, "truncated") === true || reasons.length > 0,
@@ -1343,10 +1359,7 @@ export class BloodSessionClient {
         if (sessionId === null) {
           return;
         }
-        const children = parseBloodNativeChildren(params.children);
-        if (children.length > 0) {
-          this.#projections.onNativeChildren?.(sessionId, children);
-        }
+        this.#projectNativeChildren(sessionId, params.children);
         this.#onStateChange?.(sessionId);
       }),
       program.on("session.heldFailed", (params) => {
@@ -2549,9 +2562,8 @@ export class BloodSessionClient {
       this.#contexts.set(persisted.id, attachedContext);
       this.#projections.onContext?.(persisted.id, attachedContext);
     }
-    const attachedChildren = parseBloodNativeChildren(attached.nativeChildren);
-    if (attachedChildren.length > 0) {
-      this.#projections.onNativeChildren?.(persisted.id, attachedChildren);
+    if (attached.nativeChildren !== undefined) {
+      this.#projectNativeChildren(persisted.id, attached.nativeChildren);
     }
     const turnId = readStr(attached, "turnId");
     if (turnId !== null && attached.running === true) {
@@ -2579,6 +2591,17 @@ export class BloodSessionClient {
     }
     this.#onStateChange?.(persisted.id);
     return { attached, finalResult };
+  }
+
+  #projectNativeChildren(sessionId: string, raw: unknown): void {
+    const children = parseBloodNativeChildren(raw);
+    if (children === null) {
+      this.#warn?.(
+        `[blood-engine] invalid native child snapshot for ${sessionId}, keeping previous steps`,
+      );
+    } else if (children.length > 0) {
+      this.#projections.onNativeChildren?.(sessionId, children);
+    }
   }
 
   async resumeTask(

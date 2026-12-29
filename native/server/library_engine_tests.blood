@@ -80,8 +80,7 @@ test "T09 MCP PM 075: path switch never claims user entry, preserves user-owned 
         let cfg2 = std.path.join(tmp.path(), "dir2/claude.json")
         std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "dir1"))?
         std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "dir2"))?
-        // Seed dir1 with unrelated user setting + dir2 with user-owned same-named server.
-        std.sys.Fs.write(cfg1, std.bytes.of_str("{\"theme\":\"light\",\"mcpServers\":{\"keep\":{\"command\":\"echo\"}}}\n"))?
+        // Seed dir2 with user-owned same-named server.
         std.sys.Fs.write(cfg2, std.bytes.of_str("{\"mcpServers\":{\"my-srv\":{\"command\":\"user-bin\",\"args\":[\"--mine\"]}}}\n"))?
 
         let def = LibMcpDef {
@@ -113,6 +112,15 @@ test "T09 MCP PM 075: path switch never claims user entry, preserves user-owned 
             LibMcpRuntimeTarget { runtime: "claude", file_path: cfg2.clone(), format: "json", writable: true },
         ]
 
+        // A same-name entry with a launch shape the importer cannot decode is still user-owned.
+        let unknown = "{\"mcpServers\":{\"my-srv\":{\"customTransport\":true}}}"
+        std.sys.Fs.write(cfg1, std.bytes.of_str(unknown))?
+        let blocked = lib_mcp_sync_server(db, "m-local", "srv-1", t1, [], 100)?
+        assert blocked.written_runtimes.len() == 0 && blocked.errors.len() == 1
+        assert std.sys.Fs.read_text(cfg1)? == unknown
+        assert lib_mcp_list_applied(db, "m-local")?.len() == 0
+        std.sys.Fs.write(cfg1, std.bytes.of_str("{\"theme\":\"light\",\"mcpServers\":{\"keep\":{\"command\":\"echo\"}}}\n"))?
+
         // Sync to dir1 -> writes my-srv while preserving theme & keep.
         let res1 = lib_mcp_sync_server(db, "m-local", "srv-1", t1, [], 101)?
         assert res1.written_runtimes.len() == 1
@@ -120,6 +128,15 @@ test "T09 MCP PM 075: path switch never claims user entry, preserves user-owned 
         assert c1_after.contains("\"theme\":\"light\"")
         assert c1_after.contains("\"keep\"")
         assert c1_after.contains("\"my-srv\"")
+
+        // The same guard applies when a managed entry changes to an unknown format.
+        for broken in [unknown, "$c1_after/* truncated"] {
+            std.sys.Fs.write(cfg1, std.bytes.of_str(broken))?
+            let failed = lib_mcp_remove_server(db, "m-local", "srv-1", t1)?
+            assert failed.retained_failed_retracts.len() == 1
+            assert std.sys.Fs.read_text(cfg1)? == broken
+        }
+        std.sys.Fs.write(cfg1, std.bytes.of_str(c1_after))?
 
         // Switch config path to dir2 -> sync MUST reject location_changed and NEVER touch dir2's user-bin!
         let res_sw = lib_mcp_sync_server(db, "m-local", "srv-1", t2, [], 102)?
@@ -326,6 +343,45 @@ test "T09 Skills: frontmatter, Unicode identity, realpath dedup, exclude without
         assert retracted.standing is .ConflictLink
         assert std.sys.Fs.exists(target)?
 
+        // A staging name collision never grants permission to remove another directory.
+        let occupied = std.path.join(tmp.path(), "claude/.yuki-stage-sk-own-103")
+        std.sys.Fs.make_dir_all(occupied)?
+        let keep = std.path.join(occupied, "keep")
+        std.sys.Fs.write(keep, std.bytes.of_str("user"))?
+        std.sys.Fs.remove(target)?
+        let copied = lib_skill_place(
+            db,
+            LibSkillPlaceReq {
+                machine_id: "m1", skill_id: "sk-own", placement_key: "user:claude",
+                scope: "user", runtime: .Some("claude"), library_dir: sk_root.clone(),
+                target_path: target.clone(), backup_dir: .Some(backups.clone()),
+                strategy: .CopyFallback, rewrite: false, now_ms: 103,
+            },
+        )?
+        assert copied.standing is .Copied
+        assert std.sys.Fs.read_text(keep)? == "user"
+        let marker = std.path.join(target, LIB_SKILL_MARKER)
+        std.sys.Fs.write(marker, std.bytes.of_str("{\"id\":\"sk-own\",\"broken\":"))?
+        assert lib_skill_standing_at("sk-own", sk_root, target) is .ConflictFolder
+
+        // An unreadable parent is not proof that the placement was removed.
+        let parent = std.path.join(tmp.path(), "claude")
+        std.sys.Fs.rename(parent, std.path.join(tmp.path(), "saved"))?
+        std.sys.Fs.symlink(parent, parent)?
+        let failed_retract = lib_skill_retract(
+            db,
+            LibSkillRetractReq {
+                machine_id: "m1", skill_id: "sk-own", placement_key: "user:claude",
+                library_dir: sk_root.clone(), target_path: target.clone(),
+                backup_dir: backups.clone(), now_ms: 104,
+            },
+        )?
+        assert failed_retract.standing is .Error { .. }
+        let saved = db.prepare("SELECT target_dir FROM lib_skill_placements WHERE skill_id = 'sk-own';")?
+        defer saved.finalize_quiet()
+        assert saved.step()? is .Row
+        assert saved.column_text(0)? == target
+
         // .git/info/exclude managed block without touching .gitignore
         let repo = std.path.join(tmp.path(), "repo")
         std.sys.Fs.make_dir_all(std.path.join(repo, ".git"))?
@@ -405,6 +461,62 @@ done
         let r2 = ext_serve_invoke(db, mut host, tok, "ping", "second", 103, 5000)?
         assert r1 is .Ok { output: "synced:first" }
         assert r2 is .Ok { output: "synced:second" }
+    }
+}
+
+test "T13 ExtServe acknowledges activation and subscriptions and replays only committed subscriptions" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ext-ack")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "plugins.sqlite"), 5000)?
+        defer db.close_quiet()
+        ext_init_schema(db)?
+        let script = r#"
+subs=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"plugin.activate"'*'"pluginId":"bad"'*|*'"subId":"bad"'*|*'"method":"plugin.uninstall"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"refused"}}\n' "$id"
+      continue ;;
+    *'"method":"plugin.subscribe"'*) subs=$((subs+1)) ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"output":"%s"}}\n' "$id" "$subs"
+done
+"#
+        let host = ext_serve_new("/bin/sh", ["-c", script], tmp.path())
+        defer ext_serve_stop(move host)
+        for id in ["bad", "good"] {
+            ext_serve_register(db, mut host, ExtServePluginSpec {
+                plugin_id: id.clone(), name: id.clone(), version: "1", behavior: "echo",
+                error_message: "", delay_ms: 0,
+            }, 1)?
+        }
+        let rejected = try {
+            let _ = ext_serve_activate(db, mut host, "bad", 2)?
+            false
+        } catch {
+            ServerError.Process { detail: "refused" } => true,
+            err => fail err,
+        }
+        assert rejected
+        assert !ext_verify_token(db, ExtActivationToken { plugin_id: "bad", generation: 1 })?
+        let tok = ext_serve_activate(db, mut host, "good", 3)?
+        ext_serve_subscribe(db, mut host, tok, "one", "wire", "run", 4)?
+        let sub_rejected = try {
+            ext_serve_subscribe(db, mut host, tok, "bad", "wire", "run", 5)?
+            false
+        } catch {
+            ServerError.Process { detail: "refused" } => true,
+            err => fail err,
+        }
+        assert sub_rejected
+        assert ext_subscription_count(db, "good")? == 1
+        assert ext_serve_pid(host) is .None
+        assert ext_serve_invoke(db, mut host, tok, "count", "", 6, 5000)? is .Ok { output: "1" }
+        assert ext_serve_uninstall(db, mut host, "good")? == 1
+        assert ext_serve_pid(host) is .None
+        assert ext_subscription_count(db, "good")? == 0
     }
 }
 

@@ -24,7 +24,8 @@ priv fn acp_now_ms() -> u64 needs { std.sys.Clock } {
 
 priv fn acp_drain_stderr(mut child: std.sys.IoChild, mut stderr_buf: AcpRedactedStderr) {
     let scratch = std.bytes.Bytes.with_capacity(2048)
-    loop {
+    // Yield to stdout and the deadline even when the agent logs continuously.
+    for _ in 0..32 {
         scratch.clear()
         let n = try {
             child.read_stderr_within(mut scratch, 0u64)?
@@ -78,14 +79,16 @@ priv fn acp_reply_unhandled_request(mut child: std.sys.IoChild, id_raw: str, met
     let _ = acp_try_write_line(mut child, reply)
 }
 
-priv fn acp_read_line_timeout(
+priv fn acp_read_line_until(
     mut child: std.sys.IoChild,
     mut stdout_buf: std.bytes.Bytes,
     mut stderr_buf: AcpRedactedStderr,
-    timeout_ms: u64,
+    deadline: u64,
 ) -> str needs { std.sys.Clock } fails { ServerError } {
-    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
     loop {
+        if std.sys.Clock.now() >= deadline {
+            fail ServerError.Timeout { context: "acp.read_stdout_line" }
+        }
         match decode_line_frame(stdout_buf, ACP_MAX_LINE_BYTES)? {
             .Ready { line, consumed } => {
                 stdout_buf.consume(consumed)
@@ -258,13 +261,15 @@ pub fn AcpClient.spawn(
     let stderr_buf = AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES)
     let early_raw: Vec<str> = Vec.new()
 
+    // Notifications and option retries share one budget through session/new or session/load.
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
     // 1. Handshake: `initialize`
     let init_id: u64 = 1
     let init_id_str = "1"
     let init_res: Result<(DriverCapabilities, Option<Vec<str>>), ServerError> = try {
         acp_write_line(mut child, acp_encode_initialize(init_id, ACP_CLIENT_PROTOCOL_VERSION))?
         let got_init = loop {
-            let line = acp_read_line_timeout(mut child, mut stdout_buf, mut stderr_buf, timeout_ms)?
+            let line = acp_read_line_until(mut child, mut stdout_buf, mut stderr_buf, deadline)?
             match acp_parse_frame(line)? {
                 .Response { id_raw, result_raw, error_code, error_message, .. } => {
                     if id_raw == init_id_str {
@@ -338,7 +343,7 @@ pub fn AcpClient.spawn(
             acp_write_line(mut child, open_line)?
 
             let attempt_outcome: Result<(str, Option<Vec<str>>), Option<str>> = loop {
-                let line = acp_read_line_timeout(mut child, mut stdout_buf, mut stderr_buf, timeout_ms)?
+                let line = acp_read_line_until(mut child, mut stdout_buf, mut stderr_buf, deadline)?
                 match acp_parse_frame(line)? {
                     .Response { id_raw, result_raw, error_code, error_message, error_data_raw } => {
                         if id_raw == rpc_id_str {

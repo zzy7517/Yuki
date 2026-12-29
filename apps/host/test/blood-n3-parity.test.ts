@@ -963,7 +963,14 @@ describe.skipIf(process.platform === "win32")(
         expect(hold2Started).toBe(true);
         expect(turn2Outcome.end.status).toBe("completed");
 
-        // Idle `sendHeld` MUST actually dispatch to the live ACP subprocess & resolve HeldWaiter!
+        // Sending the middle hold first must leave both neighbours runnable.
+        const idleRecord = requirePresent(sessions.get(sessionId), "idle ACP");
+        const earlier = await sessions.blood.enqueue(
+          idleRecord,
+          "delayed-turn:30:20:10:earlier-acp",
+          "hold-earlier-acp",
+          { holdOnly: true },
+        );
         let idleHoldStarted = false;
         const heldIdle = await sessions.blood.enqueue(
           requirePresent(sessions.get(sessionId), "rec for idle hold"),
@@ -977,11 +984,32 @@ describe.skipIf(process.platform === "win32")(
           },
         );
         expect(heldIdle).toBeDefined();
+        let laterStarted = false;
+        const later = await sessions.blood.enqueue(
+          idleRecord,
+          "delayed-turn:30:20:10:later-acp",
+          "hold-later-acp",
+          {
+            holdOnly: true,
+            onStart: () => {
+              laterStarted = true;
+            },
+          },
+        );
         const idleLanded = await sessions.sendHeld(sessionId, "hold-idle-acp");
         expect(idleLanded).toBe("prompted");
         const idleOutcome = await requirePresent(heldIdle, "heldIdle").done;
         expect(idleHoldStarted).toBe(true);
         expect(idleOutcome.end.status).toBe("completed");
+        const earlierOutcome = await requirePresent(earlier, "earlier").done;
+        expect(earlierOutcome.end.status).toBe("completed");
+        await until(
+          () => laterStarted,
+          "hold after priority input starts",
+          5000,
+        );
+        const laterOutcome = await requirePresent(later, "later").done;
+        expect(laterOutcome.end.status).toBe("completed");
 
         // Verify ACP agent received Turn 2 and idle sendHeld, and NEVER received the withdrawn input!
         const acpEvents = readJsonLines(acpLog);
@@ -991,9 +1019,11 @@ describe.skipIf(process.platform === "win32")(
         expect(promptTexts.some((t) => t.includes("queued-turn-2-ok"))).toBe(
           true,
         );
-        expect(
-          promptTexts.some((t) => t.includes("idle-sendheld-acp-ok")),
-        ).toBe(true);
+        expect(promptTexts.slice(-3)).toEqual([
+          expect.stringContaining("idle-sendheld-acp-ok"),
+          expect.stringContaining("earlier-acp"),
+          expect.stringContaining("later-acp"),
+        ]);
         expect(
           promptTexts.some((t) => t.includes("withdrawn-input-never-sent")),
         ).toBe(false);
@@ -1203,6 +1233,26 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
           },
         });
 
+        // Queue both inputs before the timed turn so a slow machine cannot bypass auto-dispatch.
+        const heldReject = await sessions.blood.enqueue(
+          steerRec,
+          "reject-hold-prompt",
+          "hold-oar-reject",
+          { holdOnly: true },
+        );
+        let nextStarted = false;
+        const next = await sessions.blood.enqueue(
+          steerRec,
+          "after-rejected-hold",
+          "hold-oar-next",
+          {
+            holdOnly: true,
+            onStart: () => {
+              nextStarted = true;
+            },
+          },
+        );
+
         // 4a. Real mid-turn `steer` + `sendHeld` steered branch + rejected queued hold (`session.heldFailed`)!
         const steerTurn = sessions.blood.prompt(steerRec, "initial-steer-turn");
         await until(
@@ -1228,20 +1278,18 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
           .done;
         expect(heldSteerOut.end.status).toBe("aborted");
 
-        // Enqueue a hold whose driver prompt will be rejected on auto-dispatch -> MUST NOT wedge HeldWaiter!
-        const heldReject = await sessions.enqueue(
-          steerRec.id,
-          "reject-hold-prompt",
-          "hold-oar-reject",
-          { chat: steerChat.id },
-        );
-        expect(heldReject).toBeDefined();
-
         const steerDone = await steerTurn;
         expect(steerDone.end.status).toBe("completed");
         const rejectedOutcome = await requirePresent(heldReject, "heldReject")
           .done;
         expect(rejectedOutcome.end.status).toBe("failed");
+        await until(
+          () => nextStarted,
+          "hold after driver rejection starts",
+          5000,
+        );
+        const nextOutcome = await requirePresent(next, "next").done;
+        expect(nextOutcome.end.status).toBe("completed");
 
         // 4b. Idle `sendHeld` on OAR dispatches real `driver.prompt` & completes cleanly!
         let oarIdleStarted = false;
@@ -1331,6 +1379,14 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
 
         // Verify ALL driver calls ACTUALLY reached the live OAR subprocess (zero fake in-memory success)!
         const oarCalls = readJsonLines(oarCallsLog);
+        expect(
+          oarCalls.filter((c) => c.op === "prompt").map((c) => c.input),
+        ).toEqual([
+          "initial-steer-turn",
+          "reject-hold-prompt",
+          "after-rejected-hold",
+          "idle-oar-sendheld",
+        ]);
         expect(
           oarCalls.some(
             (c) => c.op === "steer" && c.input === "mid-turn-steer-injection",
@@ -2660,6 +2716,48 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
         );
         expect(detail.child.status).toBe("completed");
         expect(detail.steps.length).toBeGreaterThanOrEqual(2);
+
+        // A damaged reattach snapshot must not replace previously persisted child steps.
+        const program = requirePresent(host.localDaemon?.program, "broker");
+        const attached = await program.request("session.attach", {
+          sessionId: requirePresent(rec.nativeId, "native session"),
+          hostId: sessionId,
+          runtimeId: rec.runtime,
+          afterSeq: rec.remoteSeq ?? -1,
+        });
+        const snapshots: unknown = Reflect.get(attached, "nativeChildren");
+        if (!Array.isArray(snapshots)) {
+          throw new TypeError("missing native children on attach");
+        }
+        const children: unknown[] = snapshots;
+        const child = children.find(
+          (item) =>
+            typeof item === "object" &&
+            item !== null &&
+            Reflect.get(item, "childKey") === completedBg.id,
+        );
+        if (typeof child !== "object" || child === null) {
+          throw new TypeError("missing completed child");
+        }
+        Reflect.set(child, "steps", [detail.steps[0], null]);
+        const request = vi
+          .spyOn(program, "request")
+          .mockResolvedValueOnce(attached);
+        try {
+          await host.product.sessions.blood.reattach(rec);
+        } finally {
+          request.mockRestore();
+        }
+        const retained = await client.call<NativeChildDetail>(
+          "sessions",
+          "nativeChildDetail",
+          {
+            session: sessionId,
+            conversationId: chat.id,
+            childKey: completedBg.id,
+          },
+        );
+        expect(retained.steps).toEqual(detail.steps);
 
         // Also verify `sessions.stopTask` fails closed on ACP (`stopTask: false`) without faking child convergence!
         const sentStop = await client.call<ConversationResults["send"]>(

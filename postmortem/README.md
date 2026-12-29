@@ -211,3 +211,9 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 160  | 2026-12-29 | [蜂群唤醒消息被客户端当作普通文本](160-swarm-delivery-notice.md)                                                                       | N4 集成复审       |
 | 161  | 2026-12-29 | [升级验证期间确认的写入在自动回滚后消失](161-upgrade-rollback-lost-writes.md)                                                          | N7 SQLite 验收    |
 | 162  | 2026-12-29 | [等待审批时重启 Host，Blood 任务无法接回并丢弃待答审批](162-blood-task-restart-recovery.md)                                            | Wave 4 N3/N6 联调 |
+| 163  | 2026-12-29 | [优先发送或驱动拒收后，后续排队消息一直等不到执行](163-blood-held-queue.md)                                                            | N3 原生服务审查   |
+| 164  | 2026-12-29 | [原生主机交接时误报就绪并允许未鉴权写入](164-blood-host-handover.md)                                                                   | N7 原生服务审查   |
+| 165  | 2026-12-29 | [N6 误删技能暂存目录、覆盖未知 MCP 条目并保留失效插件令牌](165-n6-library-plugin-ownership.md)                                         | N6 原生服务审查   |
+| 166  | 2026-12-29 | [任务归档后，原生记忆服务仍能读到旧正文](166-memory-read-visibility.md)                                                                | N5 原生服务审查   |
+| 167  | 2026-12-29 | [子会话重接时损坏的步骤覆盖了完整历史](167-blood-child-snapshot.md)                                                                    | N3 原生服务审查   |
+| 168  | 2026-12-29 | [进度通知让 ACP 会话打开一直等下去](168-acp-open-deadline.md)                                                                          | N2 原生服务审查   |

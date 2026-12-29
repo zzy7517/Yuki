@@ -1,10 +1,12 @@
 # `native/server` — Yuki Native Blood Server
 
-The `yuki_server` executable exposes three integration entry points alongside the N0 probes.
+The default Host runs in Node. The [native executable](main.blood) exposes these integration paths alongside its probes.
 
-- `broker --root <private-dir>` serves the local Broker protocol. The Host defaults to Node. The Blood broker currently advertises only `blood-echo` and `blood-script`.
-- `acp-run` handles driver requests over stdio. The OAR adapter runs separately in Node.
-- `session-probe` exercises the session engine against temporary SQLite data. Production chat and task sessions still use the existing Host path.
+- `broker --root <private-dir>` serves the local Broker protocol for opted-in sessions.
+- `acp-run` handles driver requests over stdio. The transitional OAR adapter runs separately in Node.
+- `pty-serve` runs an interactive terminal on Linux x64.
+- `memory-serve` refreshes visibility against a read-only Host database before serving memory queries. Use a separate memory database.
+- `host` and `db-check` exercise [SQLite handover](../../docs/blood-n7-sqlite-acceptance.md) in isolated directories. The N7 HTTP probes are disabled by default.
 
 Run `node scripts/native.mjs server:test` from the repository root to test a freshly built executable on POSIX. Without a binary, ordinary Vitest runs skip the cases that launch it.
 

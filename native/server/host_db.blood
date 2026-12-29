@@ -277,14 +277,6 @@ priv fn host_maybe_load_library_migrations(
         trimmed,
         "../../../../packages/machine-library/src/library-migrations.json",
     )
-    let has_manifest = try {
-        std.sys.Fs.exists(manifest_path)?
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !has_manifest {
-        return
-    }
     let raw = host_read_migration_file(manifest_path)?
     let lib_dir = std.path.join(
         trimmed,
@@ -313,7 +305,7 @@ priv fn host_maybe_load_library_migrations(
         fail err
     }
     for i in 0..names.len() {
-        let name = names[i]
+        let name = host_parse_migration_filename(lib_dir, "${names[i]}.sql")?
         let file_path = std.path.join(lib_dir, "$name.sql")
         let sql = host_read_migration_file(file_path)?
         let checksum = host_sha256_str(sql)
@@ -340,7 +332,12 @@ pub fn host_load_migrations(
         let checksum = host_sha256_str(sql)
         migrations.push(HostMigration { id, sql, checksum })
     }
-    host_maybe_load_library_migrations(migrations_dir, mut migrations)?
+    let dir = try {
+        std.sys.Fs.resolve(migrations_dir)?
+    } catch {
+        err => fail io_err("host_db.resolve_migrations", err),
+    }
+    host_maybe_load_library_migrations(dir, mut migrations)?
     if migrations.len() == 0 {
         fail ServerError.InvalidArg { detail: "$migrations_dir: no migrations found" }
     }
@@ -356,6 +353,16 @@ pub fn host_load_migrations(
         numbers.insert(num, id.clone())
     }
     migrations.sort_by { left, right => left.id.cmp(right.id) }
+    // The Host requires the complete product schema through the swarm delivery migration.
+    if migrations.len() < 84 || migrations[83].id != "0084-swarm-delivery" {
+        fail ServerError.InvalidArg { detail: "$migrations_dir: incomplete product migrations through 0084" }
+    }
+    for i in 0..migrations.len() {
+        let number = host_slice_str(migrations[i].id, 0, 4)
+        if (std.num.parse_u64(number) ?? 0) != i + 1 {
+            fail ServerError.InvalidArg { detail: "$migrations_dir: incomplete migration sequence at $number" }
+        }
+    }
     migrations
 }
 
@@ -425,7 +432,8 @@ pub fn host_acquire_exclusive_lock(
     }
     let raw = out_db[0]
     let _ = SqliteFfi.busy_timeout(raw, 0)
-    let sql = host_str_bytes("BEGIN EXCLUSIVE")
+    // In WAL mode BEGIN EXCLUSIVE still admits Node's shared read lease.
+    let sql = host_str_bytes("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE;")
     let err_buf = std.bytes.Bytes.new()
     err_buf.resize(256, 0)
     let err_len: Vec<u32> = [0]
@@ -484,7 +492,8 @@ priv fn HostRoDb.open(path: str) -> HostRoDb needs { SqliteFfi } fails { ServerE
     let raw = out_db[0]
     let _ = SqliteFfi.busy_timeout(raw, 5000)
     let ro = HostRoDb { raw }
-    let q_sql = host_str_bytes("PRAGMA query_only = ON;")
+    // Pin integrity, FK, ledger and schema checks to a single read snapshot until close.
+    let q_sql = host_str_bytes("PRAGMA query_only = ON; BEGIN;")
     let ebuf = std.bytes.Bytes.new()
     ebuf.resize(256, 0)
     let elen: Vec<u32> = [0]
@@ -1013,6 +1022,23 @@ priv fn host_ro_capture_snapshot(db: HostRoDb) -> (HostSchemaSnapshot, Vec<HostA
     (snap, mig_rows)
 }
 
+/// Publish a new file without ever replacing an existing DB, lock, or earlier rollback baseline.
+pub fn host_publish_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ServerError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let staging = std.path.OsPath.from_str("$path.tmp-$pid-$nonce")
+    try {
+        let fd = std.sys.Fs.open_mode_os(staging, .CreateNew, 384)?
+        defer std.sys.Fs.remove_os(staging) ?? ()
+        {
+            defer std.sys.Fs.close(move fd) ?? ()
+            std.sys.Fs.write_all(fd, bytes)?
+        }
+        std.sys.Fs.link_os(staging, std.path.OsPath.from_str(path))?
+    } catch {
+        err => fail io_err("host.publish_new", err),
+    }
+}
+
 /// Atomically writes a schema + migration snapshot JSON file (used before upgrades to guard rollbacks).
 pub fn host_write_snapshot_file(
     path: str,
@@ -1028,11 +1054,7 @@ pub fn host_write_snapshot_file(
     w.field_u64("definitionCount", snap.definition_count)
     w.end_object()
     let bytes = w.finish_bytes()
-    try {
-        std.sys.Fs.write_atomic(path, bytes.view_of())?
-    } catch {
-        err => fail io_err("host_db.write_snapshot", err),
-    }
+    host_publish_new(path, bytes.view_of())?
 }
 
 /// Reads a pre-upgrade `HostSchemaSnapshot` JSON file.
@@ -1144,7 +1166,7 @@ pub fn host_verify_downgrade_compatibility(
         }
     }
 
-    let snapshot_matched = true
+    let snapshot_matched = snapshot_path is .Some(_)
     if snapshot_path is .Some(sp) {
         let baseline = host_read_snapshot_file(sp)?
         if snap.migrations_digest != baseline.migrations_digest || snap.migration_count != baseline.migration_count {
@@ -1160,10 +1182,10 @@ pub fn host_verify_downgrade_compatibility(
         }
     }
 
-    let ok = integrity_ok && foreign_keys_ok && migrations_valid && snapshot_matched
+    let ok = integrity_ok && foreign_keys_ok && migrations_valid && (snapshot_path is .None || snapshot_matched)
     HostDbCheckReport {
         ok,
-        downgrade_safe: ok,
+        downgrade_safe: ok && snapshot_matched,
         integrity_ok,
         foreign_keys_ok,
         migrations_valid,
@@ -1321,9 +1343,9 @@ pub fn host_commit_session_turn(
     db.with_transaction() {
         // 1. Read authoritative session metadata & current monotonic cursors inside transaction.
         let sel = db.prepare(
-            "SELECT agent_id, conversation_id, task_id, native_id, last_seq, remote_seq, usage_seq, charged_usage FROM session WHERE id = ?1;",
+            "SELECT agent_id, conversation_id, task_id, native_id, last_seq, remote_seq, usage_seq FROM session WHERE id = ?1;",
         )?
-        let (agent_id, conv_id, task_id, native_id, last_seq, cur_remote_seq, cur_usage_seq, cur_charged_usage) = try {
+        let (agent_id, conv_id, task_id, native_id, last_seq, cur_remote_seq, cur_usage_seq) = try {
             sel.bind_text(1, commit.session_id)?
             match sel.step()? {
                 .Done => fail ServerError.InvalidArg { detail: "session '${commit.session_id}' not found" },
@@ -1335,8 +1357,7 @@ pub fn host_commit_session_turn(
                     let s = sel.column_i64(4)
                     let rs = sel.column_i64_opt(5)?
                     let us = sel.column_i64_opt(6)?
-                    let cu = sel.column_text_opt(7)?
-                    (a, c, t, n, s, rs, us, cu)
+                    (a, c, t, n, s, rs, us)
                 },
             }
         } catch {
@@ -1366,31 +1387,46 @@ pub fn host_commit_session_turn(
         }
         dup_stmt.finalize_quiet()
 
-        let next_seq = match existing_seq {
-            .Some(seq) => seq,
-            .None => {
-                let s = last_seq + 1
-                let msg_json = host_build_assistant_message_json(commit)
-                let ins_e = db.prepare(
-                    "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
-                )?
-                let e_err: Option<ServerError> = try {
-                    ins_e.bind_text(1, commit.session_id)?
-                    ins_e.bind_i64(2, s)?
-                    ins_e.bind_text(3, commit.entry_id)?
-                    ins_e.bind_text(4, msg_json)?
-                    ins_e.bind_i64(5, commit.at)?
-                    let _ = ins_e.step()?
-                    .None
-                } catch {
-                    err => .Some(err),
-                }
-                ins_e.finalize_quiet()
-                if e_err is .Some(err) {
-                    fail err
-                }
-                s
-            },
+        if existing_seq is .Some(_) {
+            // Retry after a lost acknowledgement. No other table may change on this path.
+            let remote = cur_remote_seq ?? 0
+            let usage = cur_usage_seq ?? 0
+            if commit.remote_seq > remote || commit.usage_seq > usage {
+                fail ServerError.InvalidArg { detail: "duplicate entry cannot advance session cursors" }
+            }
+            return HostTurnCommitResult {
+                session_id: commit.session_id.clone(),
+                entry_seq: last_seq,
+                remote_seq: remote,
+                usage_seq: usage,
+                usage_inserted: 0,
+            }
+        }
+        if (cur_remote_seq is .Some(cr) && commit.remote_seq <= cr)
+            || (cur_usage_seq is .Some(cu) && commit.usage_seq <= cu)
+        {
+            fail ServerError.InvalidArg { detail: "stale turn cannot append a transcript entry" }
+        }
+
+        let next_seq = last_seq + 1
+        let msg_json = host_build_assistant_message_json(commit)
+        let ins_e = db.prepare(
+            "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+        )?
+        let e_err: Option<ServerError> = try {
+            ins_e.bind_text(1, commit.session_id)?
+            ins_e.bind_i64(2, next_seq)?
+            ins_e.bind_text(3, commit.entry_id)?
+            ins_e.bind_text(4, msg_json)?
+            ins_e.bind_i64(5, commit.at)?
+            let _ = ins_e.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        ins_e.finalize_quiet()
+        if e_err is .Some(err) {
+            fail err
         }
 
         // 3. Insert usage_turn attribution when task_run_id & turn_id are provided.
@@ -1422,11 +1458,10 @@ pub fn host_commit_session_turn(
             }
         }
 
-        // 4. Insert idempotent usage row matching Node `usage/requests.ts`.
-        let before_usage = db.query_i64("SELECT COUNT(*) FROM usage;")?
+        // 4. A new entry requires a new usage request in the same transaction.
         let total = commit.input + commit.output
         let u_stmt = db.prepare(
-            "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost, price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id, request_key, usage_source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, NULL, ?11, 0, 0, 0, NULL, 'ok', NULL, ?12, ?13, NULL, ?14, ?15, 'live') ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
+            "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost, price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id, request_key, usage_source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, NULL, ?11, 0, 0, 0, NULL, 'ok', NULL, ?12, ?13, NULL, ?14, ?15, 'live');",
         )?
         let u_err: Option<ServerError> = try {
             u_stmt.bind_i64(1, commit.at)?
@@ -1470,37 +1505,16 @@ pub fn host_commit_session_turn(
         if u_err is .Some(err) {
             fail err
         }
-        let after_usage = db.query_i64("SELECT COUNT(*) FROM usage;")?
-
-        // 5. Advance session cursors and persisted charged_usage baseline monotonically (never regress on stale replay).
-        let final_last_seq = if next_seq > last_seq { next_seq } else { last_seq }
-        let final_remote_seq = match cur_remote_seq {
-            .Some(cr) => if cr > commit.remote_seq { cr } else { commit.remote_seq },
-            .None => commit.remote_seq,
-        }
-        let final_usage_seq = match cur_usage_seq {
-            .Some(cu) => if cu > commit.usage_seq { cu } else { commit.usage_seq },
-            .None => commit.usage_seq,
-        }
-        let is_stale_replay = existing_seq is .Some(_)
-            || (cur_remote_seq is .Some(cr) && commit.remote_seq < cr)
-            || (cur_usage_seq is .Some(cu) && commit.usage_seq < cu)
-        let final_charged_json = if is_stale_replay {
-            match cur_charged_usage {
-                .Some(existing_cu) => existing_cu.clone(),
-                .None => host_build_charged_usage_json(commit.charged_input, commit.charged_output),
-            }
-        } else {
-            host_build_charged_usage_json(commit.charged_input, commit.charged_output)
-        }
+        // 5. Publish the new cursors and baseline together.
+        let final_charged_json = host_build_charged_usage_json(commit.charged_input, commit.charged_output)
         let upd = db.prepare(
             "UPDATE session SET last_seq = ?1, updated_at = CASE WHEN ?2 > updated_at THEN ?2 ELSE updated_at END, remote_seq = ?3, usage_seq = ?4, charged_usage = ?5 WHERE id = ?6;",
         )?
         let upd_err: Option<ServerError> = try {
-            upd.bind_i64(1, final_last_seq)?
+            upd.bind_i64(1, next_seq)?
             upd.bind_i64(2, commit.at)?
-            upd.bind_i64(3, final_remote_seq)?
-            upd.bind_i64(4, final_usage_seq)?
+            upd.bind_i64(3, commit.remote_seq)?
+            upd.bind_i64(4, commit.usage_seq)?
             upd.bind_text(5, final_charged_json)?
             upd.bind_text(6, commit.session_id)?
             let _ = upd.step()?
@@ -1515,10 +1529,10 @@ pub fn host_commit_session_turn(
 
         HostTurnCommitResult {
             session_id: commit.session_id.clone(),
-            entry_seq: final_last_seq,
-            remote_seq: final_remote_seq,
-            usage_seq: final_usage_seq,
-            usage_inserted: after_usage - before_usage,
+            entry_seq: next_seq,
+            remote_seq: commit.remote_seq,
+            usage_seq: commit.usage_seq,
+            usage_inserted: 1,
         }
     }?
 }

@@ -521,8 +521,11 @@ pub fn lib_mcp_strip_jsonc(src: str) -> str {
                 p += 1
             }
             if !found {
-                at = n
+                // Preserve the malformed suffix so the JSON parser refuses to overwrite.
+                out.push_str(src[at..n])
+                break
             }
+            out.push_byte(32)
         } else if ch == 44 {
             let look = lib_mcp_skip_jsonc_comments(src, at + 1)
             if look >= n || (src.byte(look) != 125 && src.byte(look) != 93) {
@@ -651,8 +654,7 @@ pub fn lib_mcp_discover_json(runtime: str, file_path: str, raw: str) -> LibMcpDi
     let bytes = lib_str_bytes(trimmed)
     let cur = std.json.Cursor.new(bytes.view_of())
     let root_ok: bool = try {
-        let _ = cur.raw()?
-        true
+        std.json.Value.parse(trimmed)?.is_object()
     } catch {
         std.json.Bad { .. } => false,
     }
@@ -664,13 +666,17 @@ pub fn lib_mcp_discover_json(runtime: str, file_path: str, raw: str) -> LibMcpDi
         .None => acp_json_opt_field(cur, "mcp"),
     }
     let entries: Vec<LibMcpDiscoveredEntry> = []
+    let unread = false
     if table_opt is .Some(tbl_init) {
         let tbl = tbl_init
         loop {
             let nf: Option<std.json.Field> = try {
                 tbl.next_field()?
             } catch {
-                std.json.Bad { .. } => .None,
+                std.json.Bad { .. } => {
+                    unread = true
+                    .None
+                },
             }
             match nf {
                 .Some(f) => {
@@ -687,14 +693,17 @@ pub fn lib_mcp_discover_json(runtime: str, file_path: str, raw: str) -> LibMcpDi
                                 name,
                                 def,
                             })
+                            continue
                         }
                     }
+                    // An unknown launch format still occupies its name on disk.
+                    unread = true
                 },
                 .None => break,
             }
         }
     }
-    LibMcpDiscoverResult { entries, unread: false, refuse_overwrite: false }
+    LibMcpDiscoverResult { entries, unread, refuse_overwrite: unread }
 }
 
 priv fn lib_mcp_toml_unquote(raw: str) -> Option<str> {
@@ -1058,6 +1067,8 @@ pub fn lib_mcp_discover_toml(runtime: str, file_path: str, raw: str) -> LibMcpDi
         }
         if valid {
             kept.push(lib_mcp_clone_entry(e))
+        } else {
+            unread = true
         }
     }
     LibMcpDiscoverResult {
@@ -1837,8 +1848,10 @@ priv fn lib_mcp_mutate_json_file(
     let srv_fields: Vec<(str, str)> = []
     let existing_extras: Vec<(str, str)> = []
     let had_mcp_key = false
+    let found_server = false
 
     let parse_ok: bool = try {
+        let _ = std.json.Value.parse(base_text)?
         loop {
             match root.next_field()? {
                 .Some(f) => {
@@ -1851,6 +1864,10 @@ priv fn lib_mcp_mutate_json_file(
                                 .Some(sf) => {
                                     let sk = sf.key_str()?
                                     if sk == server_name {
+                                        if found_server || lib_mcp_parse_json_def(sf.value) is .None {
+                                            fail ServerError.InvalidArg { detail: "unreadable_config: ambiguous server $server_name in $file_path" }
+                                        }
+                                        found_server = true
                                         let sf_val = sf.value
                                         existing_extras = lib_mcp_collect_unmanaged_fields(mut sf_val)
                                     } else {
@@ -1876,6 +1893,7 @@ priv fn lib_mcp_mutate_json_file(
         true
     } catch {
         std.json.Bad { .. } => false,
+        err => fail err,
     }
     if !parse_ok {
         fail ServerError.InvalidArg { detail: "unreadable_config: refusing to overwrite $file_path" }
@@ -1884,6 +1902,8 @@ priv fn lib_mcp_mutate_json_file(
     if new_def is .Some(d) {
         srv_fields.push((server_name.clone(), lib_mcp_encode_json_entry(d, existing_extras)))
         had_mcp_key = true
+    } else if !found_server {
+        return
     }
 
     let out = std.bytes.Bytes.with_capacity(256)
@@ -1956,13 +1976,14 @@ priv fn lib_mcp_mutate_toml_file(
         .Some(t) => t,
         .None => "",
     }
-    if !existing.is_empty() {
-        let probe = lib_mcp_discover_toml(runtime, file_path, existing)
-        if probe.refuse_overwrite {
-            fail ServerError.InvalidArg { detail: "unreadable_toml: refusing to overwrite $file_path" }
-        }
+    let probe = lib_mcp_discover_toml(runtime, file_path, existing)
+    if probe.refuse_overwrite {
+        fail ServerError.InvalidArg { detail: "unreadable_toml: refusing to overwrite $file_path" }
     }
     let stripped = lib_mcp_toml_strip_server(existing, server_name)
+    if new_def is .None && stripped == existing {
+        return
+    }
     let out = std.bytes.Bytes.with_capacity(stripped.len() + 128)
     out.push_str(stripped)
     if new_def is .Some(d) {
@@ -3330,9 +3351,13 @@ pub fn lib_skill_standing_at(
         std.sys.IoError { kind, .. } => return .Error { detail: kind.message() },
         std.Malformed { .. } => return .ConflictFolder,
     }
-    let bytes = lib_str_bytes(marker_text)
-    let cur = std.json.Cursor.new(bytes.view_of())
-    match acp_json_opt_str(cur, "id") {
+    let marker_id = try {
+        std.json.Value.parse(marker_text)?.get("id")?.as_str()
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.NotFound => .None,
+    }
+    match marker_id {
         .Some(id) => if id == skill_id { .Copied } else { .ConflictFolder },
         .None => .ConflictFolder,
     }
@@ -3517,9 +3542,14 @@ pub fn lib_skill_place(
 
     // Staged copy fallback (Postmortem 103): copy + write marker in isolated temp dir,
     // re-check standing right before publish, clean ONLY staging dir on conflict.
-    let stage_dir = std.path.join(parent, ".yuki-stage-${req.skill_id}-${req.now_ms}")
+    let stage = try {
+        std.r#test.TempDir.new_in(parent, ".yuki-stage")?
+    } catch {
+        err => fail io_err("lib_skill.create_stage", err),
+    }
+    defer stage.close_quiet()
+    let stage_dir = std.path.join(stage.path(), "copy")
     let stage_err: Option<ServerError> = try {
-        std.sys.Fs.remove_tree(stage_dir) ?? ()
         lib_skill_copy_dir_recursive(req.library_dir, stage_dir)?
         let marker_json = "{\"id\":${std.json.encode<str>(req.skill_id)}}\n"
         try {
@@ -3532,7 +3562,6 @@ pub fn lib_skill_place(
         err => .Some(err),
     }
     if stage_err is .Some(err) {
-        std.sys.Fs.remove_tree(stage_dir) ?? ()
         return LibSkillPlaceResult {
             standing: .Error { detail: err.format() },
             backed_up_to: backed_up,
@@ -3541,7 +3570,6 @@ pub fn lib_skill_place(
 
     let pre_publish = lib_skill_standing_at(req.skill_id, req.library_dir, req.target_path)
     if !(pre_publish is .Absent) {
-        std.sys.Fs.remove_tree(stage_dir) ?? ()
         return LibSkillPlaceResult { standing: pre_publish, backed_up_to: backed_up }
     }
 
@@ -3551,10 +3579,10 @@ pub fn lib_skill_place(
     } catch {
         err => .Some(io_err("lib_skill.publish_stage", err)),
     }
-    if pub_err is .Some(_) {
-        std.sys.Fs.remove_tree(stage_dir) ?? ()
+    if pub_err is .Some(err) {
+        let current = lib_skill_standing_at(req.skill_id, req.library_dir, req.target_path)
         return LibSkillPlaceResult {
-            standing: lib_skill_standing_at(req.skill_id, req.library_dir, req.target_path),
+            standing: if current is .Absent { .Error { detail: err.format() } } else { current },
             backed_up_to: backed_up,
         }
     }
@@ -3595,6 +3623,7 @@ pub fn lib_skill_retract(
             lib_skill_forget_placement(db, req.machine_id, req.skill_id, req.placement_key)?
             LibSkillPlaceResult { standing: .Absent, backed_up_to: .Some(bdest) }
         },
+        .Error { detail } => LibSkillPlaceResult { standing: .Error { detail }, backed_up_to: .None },
         other => {
             // Absent, ConflictLink (swapped symlink!), ConflictFile, ConflictFolder -> NEVER touch disk!
             lib_skill_forget_placement(db, req.machine_id, req.skill_id, req.placement_key)?

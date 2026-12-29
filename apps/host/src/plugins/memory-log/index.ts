@@ -339,12 +339,6 @@ export class MemoryLogPlugin implements HostPlugin {
     }
   }
 
-  #resolveGlobalLeaderConvId(): string | null {
-    const raw = this.#bloodConfig?.globalLeaderConvId;
-    const val = typeof raw === "function" ? raw() : raw;
-    return typeof val === "string" && val.trim() !== "" ? val.trim() : null;
-  }
-
   /** Sync new host records into L2/L1 and propagate errors to callers tracking sync health. */
   syncStrict(): { syncedEvents: number; touchedSessions: string[] } {
     if (!this.active) {
@@ -677,7 +671,7 @@ export class MemoryLogPlugin implements HostPlugin {
       };
     }
     if (this.#blood !== null) {
-      const report = await this.#blood.sync(this.#resolveGlobalLeaderConvId());
+      const report = await this.#blood.sync();
       return report;
     }
     const res = this.syncStrict();
@@ -760,7 +754,6 @@ export class MemoryLogPlugin implements HostPlugin {
       return "";
     }
     if (this.#blood !== null) {
-      await this.syncAsync();
       const note = await this.#blood.promptNote(scope.scopes, options);
       return note;
     }

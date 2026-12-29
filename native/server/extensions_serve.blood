@@ -225,6 +225,29 @@ priv fn ext_serve_rpc_roundtrip(
     }
 }
 
+priv fn ext_serve_ack(
+    mut host: ExtServeHost,
+    rid: u64,
+    request: str,
+    timeout_ms: u64,
+) needs { std.sys.Clock } fails { ServerError } {
+    let line = ext_serve_rpc_roundtrip(mut host, rid, request, timeout_ms)?
+    let bytes = std.bytes.Bytes.with_capacity(line.len())
+    bytes.push_str(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    if acp_json_opt_field(cur, "error") is .Some(err) {
+        let detail = match acp_json_opt_str(err, "message") {
+            .Some(msg) => msg,
+            .None => "plugin host rejected request",
+        }
+        fail ServerError.Process { detail }
+    }
+    if acp_json_opt_field(cur, "result") is .Some(result) && acp_json_bool_or(result, "ok", false) {
+        return
+    }
+    fail ServerError.Framing { detail: "missing plugin host acknowledgement" }
+}
+
 priv fn ext_serve_sync_spec(
     mut host: ExtServeHost,
     spec: ExtServePluginSpec,
@@ -234,12 +257,12 @@ priv fn ext_serve_sync_spec(
     let rid = host.next_req_id
     host.next_req_id += 1
     let reg_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.register\",\"params\":{\"pluginId\":${std.json.encode<str>(spec.plugin_id)},\"name\":${std.json.encode<str>(spec.name)},\"version\":${std.json.encode<str>(spec.version)},\"behavior\":${std.json.encode<str>(spec.behavior)},\"errorMessage\":${std.json.encode<str>(spec.error_message)},\"delayMs\":${spec.delay_ms}}}"
-    let _ = ext_serve_rpc_roundtrip(mut host, rid, reg_json, 5000)?
+    ext_serve_ack(mut host, rid, reg_json, 5000)?
     if active {
         let aid = host.next_req_id
         host.next_req_id += 1
         let act_json = "{\"jsonrpc\":\"2.0\",\"id\":$aid,\"method\":\"plugin.activate\",\"params\":{\"pluginId\":${std.json.encode<str>(spec.plugin_id)},\"generation\":$generation}}"
-        let _ = ext_serve_rpc_roundtrip(mut host, aid, act_json, 5000)?
+        ext_serve_ack(mut host, aid, act_json, 5000)?
     }
 }
 
@@ -273,6 +296,9 @@ pub fn ext_serve_ensure_started(
     }
     host.stdout_buf.clear()
     host.child.push(move child)
+    errdefer {
+        ext_serve_teardown_dead_child(mut host, "plugin worker sync failed")
+    }
 
     // Resync all currently enabled plugins from authoritative SQLite state to the fresh worker.
     let stmt = db.prepare("SELECT plugin_id, generation FROM ext_plugins WHERE enabled = 1 ORDER BY plugin_id ASC;")?
@@ -288,6 +314,20 @@ pub fn ext_serve_ensure_started(
         let gen = active_gens[i]
         if ext_serve_find_spec(host, pid) is .Some(spec) {
             ext_serve_sync_spec(mut host, spec, gen, true)?
+            let token = ExtActivationToken { plugin_id: pid.clone(), generation: gen }
+            let subs = db.prepare(
+                "SELECT sub_id, kind, target FROM ext_subscriptions WHERE plugin_id = ?1 AND generation = ?2 ORDER BY sub_id;",
+            )?
+            defer subs.finalize_quiet()
+            subs.bind_text(1, pid)?
+            subs.bind_i64(2, gen)?
+            let pending: Vec<(str, str, str)> = []
+            while subs.step()? is .Row {
+                pending.push((subs.column_text(0)?, subs.column_text(1)?, subs.column_text(2)?))
+            }
+            for sub in pending {
+                ext_serve_sync_subscription(mut host, token, sub.0, sub.1, sub.2)?
+            }
         }
     }
     true
@@ -311,17 +351,50 @@ pub fn ext_serve_activate(
     plugin_id: str,
     now_ms: i64,
 ) -> ExtActivationToken needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let spec = match ext_serve_find_spec(host, plugin_id) {
+        .Some(s) => s,
+        .None => fail ServerError.InvalidArg { detail: "missing worker spec: $plugin_id" },
+    }
     let token = ext_activate_plugin(db, plugin_id, now_ms)?
-    let freshly_spawned = ext_serve_ensure_started(db, mut host)?
-    if !freshly_spawned {
-        if ext_serve_find_spec(host, plugin_id) is .Some(spec) {
+    try {
+        if !ext_serve_ensure_started(db, mut host)? {
             ext_serve_sync_spec(mut host, spec, token.generation, true)?
         }
+        if !ext_verify_token(db, token)? {
+            fail ServerError.InvalidArg { detail: "plugin_disabled: activation revoked" }
+        }
+    } catch {
+        err => {
+            if host.child.len() > 0 {
+                ext_serve_teardown_dead_child(mut host, err.format())
+            }
+            // Keep the high-water mark and never disable a newer activation.
+            let undo = db.prepare("UPDATE ext_plugins SET enabled = 0 WHERE plugin_id = ?1 AND generation = ?2;")?
+            defer undo.finalize_quiet()
+            undo.bind_text(1, plugin_id)?
+            undo.bind_i64(2, token.generation)?
+            let _ = undo.step()?
+            fail err
+        },
     }
     token
 }
 
-/// Registers a subscription owned by `token` in SQLite and notifies the worker if running.
+priv fn ext_serve_sync_subscription(
+    mut host: ExtServeHost,
+    token: ExtActivationToken,
+    sub_id: str,
+    kind: str,
+    target: str,
+) needs { std.sys.Clock } fails { ServerError } {
+    let sid = host.next_req_id
+    host.next_req_id += 1
+    let sub_json = "{\"jsonrpc\":\"2.0\",\"id\":$sid,\"method\":\"plugin.subscribe\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"subId\":${std.json.encode<str>(sub_id)},\"kind\":${std.json.encode<str>(kind)},\"target\":${std.json.encode<str>(target)}}}"
+    ext_serve_ack(mut host, sid, sub_json, 5000)?
+}
+
+/// Publish in SQLite only after the worker acknowledges. Rebuild from committed state
+/// after a failed acknowledgement or DB conflict, without holding a transaction over IPC.
 pub fn ext_serve_subscribe(
     db: SqliteDb,
     mut host: ExtServeHost,
@@ -330,14 +403,16 @@ pub fn ext_serve_subscribe(
     kind: str,
     target: str,
     now_ms: i64,
-) needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
-    ext_subscribe(db, token, sub_id, kind, target, now_ms)?
-    if host.child.len() > 0 {
-        let sid = host.next_req_id
-        host.next_req_id += 1
-        let sub_json = "{\"jsonrpc\":\"2.0\",\"id\":$sid,\"method\":\"plugin.subscribe\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"subId\":${std.json.encode<str>(sub_id)},\"kind\":${std.json.encode<str>(kind)},\"target\":${std.json.encode<str>(target)}}}"
-        let _ = ext_serve_rpc_roundtrip(mut host, sid, sub_json, 5000)?
+) needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if !ext_verify_token(db, token)? {
+        fail ServerError.InvalidArg { detail: "plugin_disabled: stale activation token" }
     }
+    let _ = ext_serve_ensure_started(db, mut host)?
+    errdefer {
+        ext_serve_teardown_dead_child(mut host, "plugin subscribe failed")
+    }
+    ext_serve_sync_subscription(mut host, token, sub_id, kind, target)?
+    ext_subscribe(db, token, sub_id, kind, target, now_ms)?
 }
 
 priv fn ext_serve_record_fault(
@@ -387,8 +462,9 @@ pub fn ext_serve_invoke(
     }
     if start_err is .Some(err) {
         let msg = err.format()
-        ext_serve_teardown_dead_child(mut host, msg)
-        let _ = ext_serve_record_fault(db, token, msg, now_ms)?
+        if !ext_serve_record_fault(db, token, msg, now_ms)? {
+            return .RejectedStale
+        }
         return .Faulted { plugin_id: token.plugin_id.clone(), error: msg }
     }
 
@@ -453,16 +529,17 @@ pub fn ext_serve_uninstall(
     db: SqliteDb,
     mut host: ExtServeHost,
     plugin_id: str,
-) -> i64 needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+) -> i64 needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
     let removed = ext_uninstall_plugin(db, plugin_id)?
     ext_serve_remove_spec(mut host, plugin_id)
     if host.child.len() > 0 {
         let rid = host.next_req_id
         host.next_req_id += 1
         let json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.uninstall\",\"params\":{\"pluginId\":${std.json.encode<str>(plugin_id)}}}"
-        let _ = match try ext_serve_rpc_roundtrip(mut host, rid, json, 2000) {
-            .Ok(_) => true,
-            .Err(_) => false,
+        try {
+            ext_serve_ack(mut host, rid, json, 2000)?
+        } catch {
+            err => ext_serve_teardown_dead_child(mut host, err.format()),
         }
     }
     removed

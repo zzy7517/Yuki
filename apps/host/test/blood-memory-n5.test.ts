@@ -12,7 +12,7 @@
  * 4. Poisoning legacy TS `sync`/`precheck`/`formatPromptNote`/`MemoryLogSource` paths proves 100%
  *    execution through compiled Blood with zero dual writable state.
  */
-import { chmodSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -21,6 +21,7 @@ import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { MemoryLogSource } from "../src/memory/log-source";
 import { HostPluginManager } from "../src/plugins";
 import {
+  BloodMemoryClient,
   MemoryLogPlugin,
   MemoryLogStore,
   resolveBloodMemoryBackend,
@@ -59,22 +60,6 @@ const requireBloodBin = process.env.YUKI_REQUIRE_BLOOD_BIN === "1";
 const hasBloodBin = process.platform !== "win32" && existsSync(bloodServerBin);
 const skipBloodSuite =
   process.platform === "win32" || (!requireBloodBin && !hasBloodBin);
-
-// On EL9 Linux hosts where system libsqlite3 is 3.34.1 (< 3.38 needed by 0081 `->>`),
-// use the local SQLite 3.50.2 shared library if present so dlopen loads 3.38+.
-const EL9_SQLITE_DIR = "/tmp/yuki-sqlite-3.50.2";
-const EL9_SQLITE_SO = `${EL9_SQLITE_DIR}/libsqlite3.so.0`;
-const currentLdPath = process.env.LD_LIBRARY_PATH ?? "";
-if (
-  process.platform === "linux" &&
-  existsSync(EL9_SQLITE_SO) &&
-  !currentLdPath.split(":").includes(EL9_SQLITE_DIR)
-) {
-  process.env.LD_LIBRARY_PATH =
-    currentLdPath !== ""
-      ? `${EL9_SQLITE_DIR}:${currentLdPath}`
-      : EL9_SQLITE_DIR;
-}
 
 function poisonLegacyTsPath(): never {
   throw new Error("POISONED_LEGACY_TS_PATH_MUST_NOT_RUN");
@@ -375,7 +360,13 @@ describe.skipIf(skipBloodSuite)(
         fx.hostDb.exec(
           "UPDATE task SET archived_at = 1700000099000 WHERE id = 'task-live';",
         );
-        await plugin.syncStrictAsync();
+        // Callers need not schedule a sync between revocation and a read.
+        expect(
+          await plugin.readEventTextAsync(
+            [projectScope("proj-a")],
+            liveEventId,
+          ),
+        ).toBeNull();
         const liveAfter = await plugin.precheckAsync(
           [projectScope("proj-a")],
           "check LiveTaskToken_A1",
@@ -390,7 +381,6 @@ describe.skipIf(skipBloodSuite)(
 
         // If Global Leader changes away from conv-leader, its free chat is no longer personal.
         leaderConvId = null;
-        await plugin.syncStrictAsync();
         const afterUnbind = await plugin.precheckAsync(
           [PERSONAL],
           "check LeaderPref_Personal99",
@@ -615,9 +605,10 @@ describe.skipIf(skipBloodSuite)(
           key: "deploy-cred",
           value:
             "api_key=PlainHotCacheSecret_G7 密码\u3000：PlainHotCacheZh_H8 safe_note",
-          sourceEventIds: [1],
+          sourceEventIds: [1, -1, 0, 1.5],
           nowMs: 1_700_000_020_000,
         });
+        expect(hc.sourceEventIds).toEqual([1]);
         expect(hc.value).toContain("[REDACTED]");
         expect(hc.value).toContain("safe_note");
 
@@ -990,6 +981,45 @@ describe.skipIf(skipBloodSuite)(
         await fx.cleanup();
       }
     }, 25_000);
+
+    it("rejects a memory database alias before writing any Host tables", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "yuki-n5-alias-"));
+      try {
+        const host = join(dir, "host.db");
+        const alias = join(dir, "memory.db");
+        const db = new DatabaseSync(host);
+        db.exec("CREATE TABLE sentinel(id INTEGER);");
+        db.close();
+        linkSync(host, alias);
+        for (const memory of [host, alias]) {
+          const client = new BloodMemoryClient(
+            {
+              kind: "blood",
+              binPath: bloodServerBin,
+              hostDbPath: host,
+              memoryDbPath: memory,
+              timeoutMs: 5000,
+            },
+            () => {},
+          );
+          try {
+            await expect(client.start()).rejects.toThrow();
+          } finally {
+            await client.shutdown();
+          }
+        }
+        const verify = new DatabaseSync(host, { readOnly: true });
+        try {
+          expect(
+            verify.prepare("SELECT name FROM sqlite_master").all(),
+          ).toEqual([{ name: "sentinel" }]);
+        } finally {
+          verify.close();
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
 
     it("opens DELETE-journal and chmod 0444 read-only Host SQLite DBs without mutating journal mode or failing", async () => {
       expect(

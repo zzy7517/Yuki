@@ -256,7 +256,7 @@ test "host_apply_migrations, tamper/unknown refusal, product writes, and downgra
         // 4. Downgrade compatibility check: capture snapshot -> same-schema passes -> extra DDL hard-blocks!
         let snap_path = std.path.join(tmp.path(), "pre-upgrade.snapshot.json")
         let chk_ok = host_verify_downgrade_compatibility(db_path, mig_dir, .None)?
-        assert chk_ok.ok && chk_ok.downgrade_safe && chk_ok.integrity_ok && chk_ok.foreign_keys_ok
+        assert chk_ok.ok && !chk_ok.snapshot_matched && !chk_ok.downgrade_safe && chk_ok.integrity_ok && chk_ok.foreign_keys_ok
         host_write_snapshot_file(snap_path, chk_ok.snapshot)?
 
         let chk_same = host_verify_downgrade_compatibility(db_path, mig_dir, .Some(snap_path.clone()))?

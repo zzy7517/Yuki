@@ -441,6 +441,50 @@ describe("Wave 4 Track 6 (N6): Native Blood Machine Library & Isolated JS Plugin
     });
   });
 
+  it("publishes tokens after activation and revokes them permanently at shutdown", async () => {
+    const dir = makeTempDir("yuki-n6-stop-");
+    const host = new BloodPluginHost({ cwd: dir });
+    cleanups.push(async () => {
+      await host.stop();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const pluginId = "plug.stop";
+    host.register({ pluginId, name: "Stop", version: "1", behavior: "echo" });
+    const activating = host.activate(pluginId);
+    const beforeAck = host.verifyToken({ pluginId, generation: 1 });
+    const token = await activating;
+    expect(beforeAck).toBe(false);
+    const replacing = host.activate(pluginId);
+    const disabled = host.disable(pluginId);
+    await expect(replacing).rejects.toThrow(/revoked/u);
+    await disabled;
+    expect(host.verifyToken(token)).toBe(false);
+    const fresh = await host.activate(pluginId);
+    await host.subscribe(fresh, { subId: "s", kind: "wire:op", target: "run" });
+    await host.stop();
+    expect(host.subscriptionCount(pluginId)).toBe(0);
+    expect(await host.invoke(fresh, "ping", "")).toMatchObject({
+      status: "rejected_stale",
+    });
+    expect(host.pid).toBeNull();
+  });
+
+  it("never publishes a failed activation", async () => {
+    const dir = makeTempDir("yuki-n6-failed-");
+    const host = new BloodPluginHost({
+      cwd: dir,
+      nodePath: join(dir, "missing"),
+    });
+    cleanups.push(async () => {
+      await host.stop();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const pluginId = "plug.failed";
+    host.register({ pluginId, name: "Fail", version: "1", behavior: "echo" });
+    await expect(host.activate(pluginId)).rejects.toThrow();
+    expect(host.verifyToken({ pluginId, generation: 1 })).toBe(false);
+  });
+
   it("(c-hardening) subscribe rollback on worker SIGKILL leaves 0 residual subscriptions and back-to-back large valid frames avoid false SIGKILL", async () => {
     const dir = makeTempDir("yuki-n6-p1-regressions-");
     cleanups.push(() => {

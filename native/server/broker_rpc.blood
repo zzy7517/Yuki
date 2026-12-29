@@ -3399,7 +3399,7 @@ priv fn broker_handle_session_control(
                                 rw.end_object()
                                 broker_send_result(mut state, mut client, req_id, rw.finish())
                             },
-                            .Err(reason) => {
+                            .Err((reason, _)) => {
                                 let rw = std.json.Writer.with_capacity(reason.len() + 128)
                                 rw.begin_object()
                                 rw.field_str("kind", "rejected")

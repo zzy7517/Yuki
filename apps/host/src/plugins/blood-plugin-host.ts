@@ -259,10 +259,15 @@ export class BloodPluginHost {
     this.#generationLedger.set(pluginId, nextGen);
     rec.subscriptions.clear();
     rec.generation = nextGen;
+    rec.enabled = false;
+
+    await this.#ensureWorkerAndSyncAllActive();
+    await this.#syncSinglePluginToWorker(rec, nextGen);
+    if (!this.#isCurrent(rec, nextGen)) {
+      throw new Error("plugin_disabled: generation revoked during activation");
+    }
     rec.enabled = true;
     rec.lastError = null;
-
-    await this.#ensureWorkerAndSyncPlugin(rec);
     return { pluginId, generation: nextGen };
   }
 
@@ -281,24 +286,20 @@ export class BloodPluginHost {
     if (!rec) {
       throw new Error("plugin_disabled: stale activation token");
     }
-    if (this.#child !== null) {
-      const resp = await this.#sendRpc(
-        "plugin.subscribe",
-        {
-          pluginId: token.pluginId,
-          generation: token.generation,
-          subId: sub.subId,
-          kind: sub.kind,
-          target: sub.target,
-        },
-        token.pluginId,
-      );
-      if ("error" in resp) {
-        throw new Error(resp.error.message);
-      }
-      if (!this.verifyToken(token)) {
-        throw new Error("plugin_disabled: generation revoked during subscribe");
-      }
+    await this.#ensureWorkerAndSyncAllActive();
+    if (!this.verifyToken(token)) {
+      throw new Error("plugin_disabled: generation revoked during subscribe");
+    }
+    const resp = await this.#sendRpc(
+      "plugin.subscribe",
+      { ...sub, pluginId: token.pluginId, generation: token.generation },
+      token.pluginId,
+    );
+    if ("error" in resp) {
+      throw new Error(resp.error.message);
+    }
+    if (!this.verifyToken(token)) {
+      throw new Error("plugin_disabled: generation revoked during subscribe");
     }
     rec.subscriptions.set(sub.subId, { ...sub });
   }
@@ -331,19 +332,12 @@ export class BloodPluginHost {
 
     try {
       await this.#ensureWorkerAndSyncAllActive();
-    } catch (error) {
-      const message = errorText(error);
-      rec.faultCount += 1;
-      rec.lastError = message;
-      return {
-        status: "faulted",
-        pluginId: token.pluginId,
-        error: message,
-        crashed: true,
-      };
-    }
-
-    try {
+      if (!this.verifyToken(token)) {
+        return {
+          status: "rejected_stale",
+          reason: "plugin_disabled: generation revoked during worker startup",
+        };
+      }
       const resp = await this.#sendRpc(
         "plugin.invoke",
         {
@@ -414,6 +408,8 @@ export class BloodPluginHost {
     const removed = rec.subscriptions.size;
     rec.subscriptions.clear();
     rec.enabled = false;
+    // Invalidate pending activation as well. The ledger retains the high-water mark.
+    rec.generation = 0;
     if (this.#child !== null) {
       try {
         await this.#sendRpc("plugin.disable", { pluginId }, pluginId, 2000);
@@ -451,6 +447,7 @@ export class BloodPluginHost {
   /** Cleanly shut down the isolated worker process (if running), reap it, and fail any pending RPCs. */
   async stop(): Promise<void> {
     this.#stopped = true;
+    this.#plugins.clear();
     const child = this.#child;
     if (!child) {
       this.#rejectAllPending(new Error("plugin host stopped"));
@@ -486,16 +483,11 @@ export class BloodPluginHost {
     await exited;
   }
 
-  async #ensureWorkerAndSyncPlugin(rec: SupervisorPluginRecord): Promise<void> {
-    const spawned = this.#ensureWorkerProcess();
-    if (spawned) {
-      await this.#runSharedSync();
-      return;
-    }
-    if (this.#syncing !== null) {
-      await this.#syncing;
-    }
-    await this.#syncSinglePluginToWorker(rec);
+  #isCurrent(rec: SupervisorPluginRecord, generation: number): boolean {
+    return (
+      this.#plugins.get(rec.spec.pluginId) === rec &&
+      rec.generation === generation
+    );
   }
 
   async #ensureWorkerAndSyncAllActive(): Promise<void> {
@@ -668,12 +660,18 @@ export class BloodPluginHost {
   async #syncAllActiveToWorker(): Promise<void> {
     for (const rec of this.#plugins.values()) {
       if (rec.enabled) {
-        await this.#syncSinglePluginToWorker(rec);
+        await this.#syncSinglePluginToWorker(rec, rec.generation);
       }
     }
   }
 
-  async #syncSinglePluginToWorker(rec: SupervisorPluginRecord): Promise<void> {
+  async #syncSinglePluginToWorker(
+    rec: SupervisorPluginRecord,
+    generation: number,
+  ): Promise<void> {
+    if (!this.#isCurrent(rec, generation)) {
+      return;
+    }
     const regResp = await this.#sendRpc(
       "plugin.register",
       {
@@ -693,6 +691,9 @@ export class BloodPluginHost {
       },
       rec.spec.pluginId,
     );
+    if (!this.#isCurrent(rec, generation)) {
+      return;
+    }
     if ("error" in regResp) {
       throw new Error(regResp.error.message);
     }
@@ -700,7 +701,7 @@ export class BloodPluginHost {
       "plugin.activate",
       {
         pluginId: rec.spec.pluginId,
-        generation: rec.generation,
+        generation,
       },
       rec.spec.pluginId,
     );
@@ -708,11 +709,14 @@ export class BloodPluginHost {
       throw new Error(actResp.error.message);
     }
     for (const sub of rec.subscriptions.values()) {
+      if (!this.#isCurrent(rec, generation)) {
+        return;
+      }
       const subResp = await this.#sendRpc(
         "plugin.subscribe",
         {
           pluginId: rec.spec.pluginId,
-          generation: rec.generation,
+          generation,
           subId: sub.subId,
           kind: sub.kind,
           target: sub.target,
