@@ -47,6 +47,8 @@ pub struct BrokerRing {
     pub segment_bytes: u64
     segments: Vec<BrokerDiskSegment>
     pub disk_bytes: u64
+    pub cached_seg_file: str
+    cached_seg_records: Vec<BrokerRecord>
     pub first_seq: i64
     pub last_seq: i64
 }
@@ -94,6 +96,8 @@ pub fn BrokerRing.new(
         segment_bytes: seg_cap,
         segments: [],
         disk_bytes: 0,
+        cached_seg_file: "",
+        cached_seg_records: [],
         first_seq: 0,
         last_seq: -1,
     }
@@ -284,6 +288,9 @@ priv fn broker_append_disk(
         ring.segments[cur_idx].last_seq = seq
         ring.segments[cur_idx].bytes += line_bytes
         ring.disk_bytes += line_bytes
+        if ring.cached_seg_file == seg_file {
+            ring.cached_seg_records.push(BrokerRecord { seq, json: json.clone(), size: json.len() + 16 })
+        }
         true
     } catch {
         ServerError.Io { .. }
@@ -297,7 +304,13 @@ priv fn broker_append_disk(
     }
 
     if !wrote_ok {
-        // Disk write failure falls back gracefully to in-memory retention boundary.
+        // Disk write failure: drop stale disk segment metadata so `first_seq` cannot
+        // falsely advertise unpersisted holes after hot memory evicts.
+        ring.segments = []
+        ring.disk_bytes = 0
+        ring.cached_seg_file = ""
+        ring.cached_seg_records = []
+        ring.journal_ready = false
         ring.first_seq = ring.memory_first_seq
         return false
     }
@@ -320,6 +333,10 @@ priv fn broker_append_disk(
             ring.disk_bytes -= oldest_bytes
         } else {
             ring.disk_bytes = 0
+        }
+        if ring.cached_seg_file == oldest_file {
+            ring.cached_seg_file = ""
+            ring.cached_seg_records = []
         }
         std.sys.Fs.remove(oldest_file) ?? ()
         dropped = true
@@ -411,22 +428,26 @@ pub fn BrokerRing.has(ring: BrokerRing, after_seq: i64) -> bool {
     ring.last_seq < 0 || after_seq + 1 >= ring.first_seq
 }
 
-priv fn broker_find_first_after_in_mem(ring: BrokerRing, after_seq: i64) -> Option<BrokerRecord> {
-    let low = ring.head
-    let high = ring.records.len()
+priv fn broker_find_first_after_in_vec(
+    records: Vec<BrokerRecord>,
+    start: u64,
+    after_seq: i64,
+) -> Option<BrokerRecord> {
+    let low = start
+    let high = records.len()
     while low < high {
         let mid = low + (high - low) / 2
-        if ring.records[mid].seq <= after_seq {
+        if records[mid].seq <= after_seq {
             low = mid + 1
         } else {
             high = mid
         }
     }
-    if low < ring.records.len() {
+    if low < records.len() {
         .Some(BrokerRecord {
-            seq: ring.records[low].seq,
-            json: ring.records[low].json.clone(),
-            size: ring.records[low].size,
+            seq: records[low].seq,
+            json: records[low].json.clone(),
+            size: records[low].size,
         })
     } else {
         .None
@@ -484,32 +505,34 @@ priv fn broker_load_segment(file: str) -> Vec<BrokerRecord> needs { std.sys.Fs }
 }
 
 /// Returns the first retained record with `seq > after_seq`, consulting hot memory first and
-/// falling back to segmented disk WAL when evicted from memory.
-pub fn BrokerRing.next(ring: BrokerRing, after_seq: i64) -> Option<BrokerRecord> needs { std.sys.Fs } {
+/// falling back to a cached binary-searched disk WAL segment when evicted from memory.
+pub fn BrokerRing.next(mut ring: BrokerRing, after_seq: i64) -> Option<BrokerRecord> needs { std.sys.Fs } {
     if ring.last_seq < 0 || after_seq >= ring.last_seq {
         return .None
     }
     if ring.len() > 0 && after_seq + 1 >= ring.memory_first_seq {
-        return broker_find_first_after_in_mem(ring, after_seq)
+        return broker_find_first_after_in_vec(ring.records, ring.head, after_seq)
     }
     if ring.journal_dir is .None || after_seq + 1 < ring.first_seq {
         return .None
     }
+    let seg_file_opt: Option<str> = .None
     for i in 0..ring.segments.len() {
         if ring.segments[i].last_seq > after_seq && ring.segments[i].first_seq <= ring.last_seq {
-            let recs = broker_load_segment(ring.segments[i].file)
-            for j in 0..recs.len() {
-                if recs[j].seq > after_seq {
-                    return .Some(BrokerRecord {
-                        seq: recs[j].seq,
-                        json: recs[j].json.clone(),
-                        size: recs[j].size,
-                    })
-                }
-            }
+            seg_file_opt = .Some(ring.segments[i].file.clone())
+            break
         }
     }
-    broker_find_first_after_in_mem(ring, after_seq)
+    if seg_file_opt is .Some(seg_file) {
+        if ring.cached_seg_file != seg_file {
+            ring.cached_seg_records = broker_load_segment(seg_file)
+            ring.cached_seg_file = seg_file
+        }
+        if broker_find_first_after_in_vec(ring.cached_seg_records, 0, after_seq) is .Some(rec) {
+            return .Some(rec)
+        }
+    }
+    broker_find_first_after_in_vec(ring.records, ring.head, after_seq)
 }
 
 /// Returns every retained record in `seq` order (disk segments preceding hot memory, then hot memory).
@@ -547,6 +570,8 @@ pub fn BrokerRing.forget(mut ring: BrokerRing) needs { std.sys.Fs } {
     ring.mem_bytes = 0
     ring.segments = []
     ring.disk_bytes = 0
+    ring.cached_seg_file = ""
+    ring.cached_seg_records = []
     if ring.journal_dir is .Some(dir) {
         std.sys.Fs.remove_tree(dir) ?? ()
         ring.journal_ready = false

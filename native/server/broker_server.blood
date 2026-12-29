@@ -167,8 +167,8 @@ priv fn broker_process_client_frames(
                 // Host's ack travels on every frame, keepalives included: read it first.
                 let ack_u64 = frame.ack.to_u64()
                 if ack_u64 > client.acked {
-                    client.acked = ack_u64
-                    if state.config.ack_window > 0 {
+                    broker_client_advance_ack(mut client, ack_u64)
+                    if state.config.ack_window > 0 || state.config.ack_window_bytes > 0 {
                         broker_pump_client(mut state, mut client)
                     }
                 }
@@ -211,8 +211,10 @@ priv fn broker_flush_all_clients(
                 if keep {
                     state.clients.insert(fd, move cli)
                 } else {
+                    let disconnected_id = cli.id
                     std.sys.Poll.deregister(mut poll, fd) ?? ()
                     broker_close_fd(fd)
+                    broker_cleanup_disconnected_client(mut state, disconnected_id)
                     broker_reset_idle_timers(mut state)
                 }
             } else {
@@ -487,7 +489,9 @@ pub fn broker_run_server(
             } else {
                 let cfd = (ev.token.raw - 1).to_i32()
                 if ev.error && !ev.readable {
-                    let _ = state.clients.remove(cfd)
+                    if state.clients.remove(cfd) is .Some(dead_cli) {
+                        broker_cleanup_disconnected_client(mut state, dead_cli.id)
+                    }
                     std.sys.Poll.deregister(mut poll, cfd) ?? ()
                     broker_close_fd(cfd)
                     broker_reset_idle_timers(mut state)
@@ -529,8 +533,10 @@ pub fn broker_run_server(
                     if keep_open {
                         state.clients.insert(cfd, move cli)
                     } else {
+                        let disconnected_id = cli.id
                         std.sys.Poll.deregister(mut poll, cfd) ?? ()
                         broker_close_fd(cfd)
+                        broker_cleanup_disconnected_client(mut state, disconnected_id)
                         broker_reset_idle_timers(mut state)
                     }
                     // Pump & flush sibling clients if this request produced records or scheduled chunks.

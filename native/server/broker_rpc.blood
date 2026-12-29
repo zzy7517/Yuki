@@ -4,8 +4,10 @@ namespace yuki_server
 pub const BROKER_NAME: str = "yuki-broker-blood"
 /// Per-client write buffer high-water mark before pausing record pumping (2 MiB, Contract A.6).
 pub const BROKER_CLIENT_WRITE_HIGH_WATER: u64 = 2_097_152
-/// Default per-client unacknowledged record window (Contract A.6).
+/// Default per-client unacknowledged record window (Contract A.6: 128 records or 8 MiB in flight).
 pub const BROKER_DEFAULT_ACK_WINDOW: u64 = 128
+/// Default per-client unacknowledged in-flight byte cap (8 MiB, Contract A.6).
+pub const BROKER_DEFAULT_ACK_WINDOW_BYTES: u64 = 8_388_608
 /// Default idle timeout before exiting with no sessions/clients (15 minutes).
 pub const BROKER_DEFAULT_IDLE_MS: u64 = 900_000
 /// Default unattended open-session timeout with no host connected (10 minutes).
@@ -41,6 +43,7 @@ pub struct BrokerConfig {
     pub journal_bytes: u64
     pub segment_bytes: u64
     pub ack_window: u64
+    pub ack_window_bytes: u64
     pub exec_path: str
     pub home: str
     pub expected_peer_uid: Option<u32>
@@ -56,6 +59,7 @@ pub fn BrokerConfig.default_for(root: str, fingerprint: str) -> BrokerConfig {
         journal_bytes: BROKER_DEFAULT_JOURNAL_BYTES,
         segment_bytes: BROKER_DEFAULT_SEGMENT_BYTES,
         ack_window: BROKER_DEFAULT_ACK_WINDOW,
+        ack_window_bytes: BROKER_DEFAULT_ACK_WINDOW_BYTES,
         exec_path: "yuki-server",
         home: "",
         expected_peer_uid: .None,
@@ -142,6 +146,9 @@ pub struct BrokerClient {
     pub pending_closed: Vec<BrokerPendingClosed>
     pub sent_records: u64
     pub acked: u64
+    unacked_sizes: Vec<u64>
+    unacked_head: u64
+    pub unacked_bytes: u64
     pub closed: bool
     pub peer_eof: bool
     pub connected_at_ms: i64
@@ -166,6 +173,9 @@ pub fn BrokerClient.new(id: u64, fd: i32, now_ms: i64) -> BrokerClient {
         pending_closed: [],
         sent_records: 0,
         acked: 0,
+        unacked_sizes: [],
+        unacked_head: 0,
+        unacked_bytes: 0,
         closed: false,
         peer_eof: false,
         connected_at_ms: now_ms,
@@ -352,8 +362,84 @@ pub fn broker_notify_envelope(method: str, params_json: str) -> str {
     w.finish()
 }
 
+/// Advances `client.acked` to `new_ack` and releases the corresponding in-flight record bytes.
+pub fn broker_client_advance_ack(mut client: BrokerClient, new_ack: u64) {
+    if new_ack <= client.acked {
+        return
+    }
+    let delta = new_ack - client.acked
+    client.acked = new_ack
+    let drained: u64 = 0
+    while drained < delta && client.unacked_head < client.unacked_sizes.len() {
+        let sz = client.unacked_sizes[client.unacked_head]
+        client.unacked_head += 1
+        if client.unacked_bytes >= sz {
+            client.unacked_bytes -= sz
+        } else {
+            client.unacked_bytes = 0
+        }
+        drained += 1
+    }
+    if client.unacked_head == client.unacked_sizes.len() {
+        client.unacked_sizes = []
+        client.unacked_head = 0
+        client.unacked_bytes = 0
+    } else if client.unacked_head >= 64 && client.unacked_head * 2 >= client.unacked_sizes.len() {
+        let live = client.unacked_sizes.len() - client.unacked_head
+        let next: Vec<u64> = Vec.with_capacity(live)
+        for i in client.unacked_head..client.unacked_sizes.len() {
+            next.push(client.unacked_sizes[i])
+        }
+        client.unacked_sizes = next
+        client.unacked_head = 0
+    }
+}
+
+/// Removes a disconnected client's gap entries across all sessions so maps stay bounded.
+pub fn broker_cleanup_disconnected_client(mut state: BrokerState, client_id: u64) {
+    let sids = state.sessions.keys()
+    for i in 0..sids.len() {
+        let sid = sids[i]
+        if state.sessions.remove(sid) is .Some(s) {
+            let _ = s.gaps.remove(client_id)
+            state.sessions.insert(sid.clone(), move s)
+        }
+    }
+}
+
+priv fn broker_cancel_scheduled(mut state: BrokerState, session_id: str) {
+    if state.scheduled.len() == 0 {
+        return
+    }
+    let kept: Vec<BrokerScheduledChunk> = []
+    for i in 0..state.scheduled.len() {
+        if state.scheduled[i].session_id != session_id {
+            kept.push(BrokerScheduledChunk {
+                session_id: state.scheduled[i].session_id.clone(),
+                emit_at_ns: state.scheduled[i].emit_at_ns,
+                text: state.scheduled[i].text.clone(),
+                final_turn: state.scheduled[i].final_turn,
+                oversized_bytes: state.scheduled[i].oversized_bytes,
+            })
+        }
+    }
+    state.scheduled = kept
+}
+
 priv fn broker_send_result(mut state: BrokerState, mut client: BrokerClient, req_id: i64, result_json: str) {
-    let _ = broker_queue_json_frame(mut state, mut client, broker_result_envelope(req_id, result_json))
+    let ok = broker_queue_json_frame(mut state, mut client, broker_result_envelope(req_id, result_json))
+    if !ok {
+        broker_send_error(
+            mut state,
+            mut client,
+            req_id,
+            BrokerRpcError {
+                code: BROKER_ERR_RUNTIME_ERROR,
+                message: "response exceeds max wire frame size",
+                data_json: .None,
+            },
+        )
+    }
 }
 
 priv fn broker_send_error(mut state: BrokerState, mut client: BrokerClient, req_id: i64, err: BrokerRpcError) {
@@ -666,6 +752,7 @@ pub fn broker_pump_client(
         return
     }
     let ack_window = state.config.ack_window
+    let ack_window_bytes = state.config.ack_window_bytes
     loop {
         let progress = false
         let attached_ids = client.attached.keys()
@@ -675,8 +762,10 @@ pub fn broker_pump_client(
                 // High-water mark reached for THIS client only; pause pumping until flushed.
                 break
             }
-            if ack_window > 0 && client.sent_records >= client.acked + ack_window {
-                // Unacknowledged record window full for THIS client only.
+            if (ack_window > 0 && client.sent_records >= client.acked + ack_window)
+                || (ack_window_bytes > 0 && client.unacked_bytes >= ack_window_bytes)
+            {
+                // Unacknowledged record count or 8 MiB in-flight byte window full for THIS client only.
                 break
             }
             let sent = match client.attached.lookup(sid) {
@@ -719,6 +808,7 @@ pub fn broker_pump_client(
                     .Some(rec) => {
                         let params = broker_session_record_params_json(sid, rec.seq, rec.json)
                         let env = broker_notify_envelope("session.record", params)
+                        let before_out = client.outbox.len()
                         let ok = broker_queue_json_frame(mut state, mut client, env)
                         if !ok {
                             // Defensive fallback if an oversized record somehow slipped past push().
@@ -726,6 +816,9 @@ pub fn broker_pump_client(
                             let lo_params = broker_session_record_params_json(sid, rec.seq, lo_json)
                             let _ = broker_queue_json_frame(mut state, mut client, broker_notify_envelope("session.record", lo_params))
                         }
+                        let frame_bytes = client.outbox.len() - before_out
+                        client.unacked_sizes.push(frame_bytes)
+                        client.unacked_bytes += frame_bytes
                         client.attached.insert(sid.clone(), rec.seq)
                         if rec.seq > session.read_to {
                             session.read_to = rec.seq
@@ -1407,10 +1500,12 @@ priv fn broker_handle_session_start(
         }
     }
 
-    // Publication succeeds atomically: forget any dead predecessor, publish entry, attach client.
+    // Publication succeeds atomically: forget any dead predecessor, clear any stale scheduled
+    // chunks for this sessionId, publish entry, and attach client.
     if state.sessions.remove(session_id) is .Some(prev) {
         prev.ring.forget()
     }
+    broker_cancel_scheduled(mut state, session_id)
     let target_seq = ring.last_seq
     let session = BrokerSession {
         session_id: session_id.clone(),
@@ -2005,6 +2100,7 @@ priv fn broker_handle_session_control(
         let _ = session.ring.push(resp_seq, broker_raw_response_json(session_id, resp_seq, now_ms, ctrl_req_id, "accepted"))
         session.running = false
         session.pending_requests.clear()
+        broker_cancel_scheduled(mut state, session_id)
         target_seq = resp_seq
         result_json = broker_told_outcome_json("accepted", resp_seq, .Some(ctrl_req_id), .None, .None)
     } else if op == "compact" {
@@ -2115,6 +2211,7 @@ priv fn broker_handle_session_control(
         session.died_at_ms = .Some(now_ms)
         session.reason = .Some("disposed")
         session.pending_requests.clear()
+        broker_cancel_scheduled(mut state, session_id)
         if session.read_to >= said_before {
             session.read_to = session.ring.last_seq
         }
@@ -2454,7 +2551,29 @@ pub fn broker_dispatch_json_frame(
     } else if method == "session.members" {
         broker_handle_session_members(mut state, mut client, req_id, params)
     } else if method == "session.contextBreakdown" {
-        broker_send_result(mut state, mut client, req_id, "{\"breakdown\":null}")
+        let sid_opt: Option<str> = try {
+            params.opt_str("sessionId")?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let sid = match sid_opt {
+            .Some(s) => s,
+            .None => "",
+        }
+        if !state.sessions.contains(sid) {
+            broker_send_error(
+                mut state,
+                mut client,
+                req_id,
+                BrokerRpcError {
+                    code: BROKER_ERR_UNKNOWN_SESSION,
+                    message: "session $sid is not known here any more",
+                    data_json: .Some("{\"earliestSeq\":null}"),
+                },
+            )
+        } else {
+            broker_send_result(mut state, mut client, req_id, "{\"breakdown\":null}")
+        }
     } else if method == "session.nativeUsage" {
         broker_send_result(mut state, mut client, req_id, "[]")
     } else if method == "machine.resources" {
@@ -2580,6 +2699,7 @@ pub fn broker_maintenance_tick(mut state: BrokerState, now_ms: i64) needs { std.
                                 s.dead = true
                                 s.died_at_ms = .Some(now_ms)
                                 s.reason = .Some("unattended")
+                                broker_cancel_scheduled(mut state, sid)
                             }
                         },
                     }
