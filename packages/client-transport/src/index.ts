@@ -147,6 +147,8 @@ export interface WireOptions<Store extends WireStore = WireStore> {
    * dropped; also how long a new socket may take to say hello before the attempt counts as failed.
    */
   heartbeatTimeoutMs?: number;
+  /** Initial dial and hello only. A long SSH startup must not delay ping failure detection. */
+  handshakeTimeoutMs?: number;
   observer?: WireObserver;
 }
 
@@ -283,6 +285,7 @@ export class Wire<Store extends WireStore = WireStore> {
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly heartbeatMs: number;
   private readonly heartbeatTimeoutMs: number;
+  private readonly handshakeTimeoutMs: number;
   /** Whether the current socket's host answers pings (its hello said so). */
   private heartbeat = false;
   /** The next ping. */
@@ -319,6 +322,8 @@ export class Wire<Store extends WireStore = WireStore> {
     this.heartbeatMs = options.heartbeatMs ?? HEARTBEAT_MS;
     this.heartbeatTimeoutMs =
       options.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS;
+    this.handshakeTimeoutMs =
+      options.handshakeTimeoutMs ?? this.heartbeatTimeoutMs;
     this.observer = options.observer ?? {};
   }
 
@@ -358,7 +363,7 @@ export class Wire<Store extends WireStore = WireStore> {
     });
     binding.socket = socket;
     this.socket = socket;
-    this.expect(socket);
+    this.expect(socket, this.handshakeTimeoutMs);
     for (const event of events) {
       dispatch(event);
     }

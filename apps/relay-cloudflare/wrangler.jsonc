@@ -1,0 +1,12 @@
+{
+  "name": "yuki-relay",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-03-17",
+  "compatibility_flags": ["nodejs_compat"],
+  "alias": { "@yuki/native/transport": "./src/blood.ts" },
+  "build": { "command": "node prepare.mjs" },
+  "durable_objects": {
+    "bindings": [{ "name": "HOSTS", "class_name": "HostRelay" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["HostRelay"] }]
+}

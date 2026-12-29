@@ -1,0 +1,100 @@
+namespace yuki
+
+// No secret, ciphertext or socket crosses this boundary. Callers supply
+// authentication results, generation numbers and absolute millisecond times.
+// Control admission: 0 = new, 1 = resume live data, 2 = replace, 3 = draining.
+@export("yuki_relay_control")
+pub fn relay_control(prior: u32, verified: u32, expires: f64, now: f64, draining: u32) -> u32 {
+    if draining != 0 { return 3 }
+    if prior == 0 { return 0 }
+    if verified != 0 && (expires < 0.0 || now < expires) { return 1 }
+    2
+}
+
+// 0 = accept, 1 = offline, 2 = full, 3 = draining.
+@export("yuki_relay_admit")
+pub fn relay_admit(draining: u32, online: u32, active: u32, waiting: u32, limit: u32) -> u32 {
+    if draining != 0 { return 3 }
+    if online == 0 { return 1 }
+    if active >= limit || waiting >= limit - active { return 2 }
+    0
+}
+
+// A timer can run late. Check the absolute deadline again at consumption.
+// 0 = attach, 1 = timeout, 2 = reject without consuming, 3 = peers gone.
+@export("yuki_relay_attach")
+pub fn relay_attach(now: f64, expires: f64, ticket: u32, supplied: f64, expected: f64, current: f64, open: u32) -> u32 {
+    if now >= expires { return 1 }
+    if ticket == 0 || supplied != expected { return 2 }
+    if current != expected || open == 0 { return 3 }
+    0
+}
+
+// 0 = forward now, 1 = enqueue, 2 = reject. A direct send doesn't consume
+// queue budget, even if another stalled connection has exhausted it.
+@export("yuki_relay_queue")
+pub fn relay_queue(open: u32, buffered: f64, high: f64, frames: f64, bytes: f64, size: f64,
+                    max_frames: f64, max_bytes: f64, remaining: f64) -> u32 {
+    if open != 0 && frames == 0.0 && buffered < high { return 0 }
+    if frames >= max_frames || bytes + size > max_bytes || size > remaining { return 2 }
+    1
+}
+
+// 0 = no change, 1 = pause, 2 = resume, 3 = reset progress window, 4 = wedged.
+@export("yuki_relay_flow")
+pub fn relay_flow(paused: u32, backlog: f64, low: f64, high: f64, elapsed: f64,
+                   drained: f64, window: f64, minimum: f64) -> u32 {
+    if paused == 0 { return if backlog >= high { 1 } else { 0 } }
+    if backlog <= low { return 2 }
+    if elapsed < window { return 0 }
+    if drained * 1000.0 < minimum * elapsed { return 4 }
+    3
+}
+
+// Workers have no pause or drain event. Cap the bytes and frames forwarded
+// per rolling time window, without buffering any payload in application code.
+@export("yuki_relay_credit")
+pub fn relay_credit(left: f64, elapsed: f64, limit: f64, size: f64) -> f64 {
+    let refill = left + elapsed * limit / 1000.0
+    if refill >= limit { limit - size } else { refill - size }
+}
+
+test "expired or replaced controls cannot inherit active data" {
+    assert relay_control(1,1,50.0,49.0,0) == 1
+    assert relay_control(1,1,50.0,50.0,0) == 2
+    assert relay_control(1,0,-1.0,2.0,0) == 2
+    assert relay_control(0,0,-1.0,2.0,1) == 3
+    assert relay_admit(0,1,3,5,8) == 2
+}
+
+test "attach boundaries, stale tickets and socket generation" {
+    assert relay_attach(0.0,1.0,1,8.0,8.0,8.0,1) == 0
+    assert relay_attach(1.0,1.0,1,8.0,8.0,8.0,1) == 1
+    assert relay_attach(0.0,1.0,0,8.0,8.0,8.0,1) == 2
+    assert relay_attach(0.0,1.0,1,8.0,8.0,9.0,1) == 3
+}
+
+test "budgets, hysteresis and slow consumers" {
+    assert relay_queue(1,0.0,4.0,0.0,0.0,5.0,2.0,5.0,0.0) == 0
+    assert relay_queue(1,4.0,4.0,0.0,0.0,5.0,2.0,5.0,5.0) == 1
+    assert relay_queue(1,4.0,4.0,1.0,5.0,1.0,2.0,5.0,5.0) == 2
+    assert relay_flow(0,4.0,2.0,4.0,0.0,0.0,1000.0,1.0) == 1
+    assert relay_flow(1,2.0,2.0,4.0,1000.0,0.0,1000.0,1.0) == 2
+    assert relay_flow(1,3.0,2.0,4.0,1000.0,1.0,1000.0,1.0) == 3
+    assert relay_flow(1,3.0,2.0,4.0,1000.0,0.0,1000.0,1.0) == 4
+    assert relay_credit(1.0,500.0,8.0,6.0) == -1.0
+}
+
+// 0 = still waiting, 1 = send ping, 2 = close. A pong exactly at the silence
+// boundary remains valid, as in the existing wire contract.
+@export("yuki_relay_tick")
+pub fn relay_tick(elapsed: f64, interval: f64, silent: f64) -> u32 {
+    if elapsed > silent { return 2 }
+    if elapsed >= interval { return 1 }
+    0
+}
+
+test "heartbeat expiry is strict" {
+    assert relay_tick(75000.0,15000.0,75000.0) == 1
+    assert relay_tick(75001.0,15000.0,75000.0) == 2
+}

@@ -172,3 +172,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 119  | 2026-12-28 | [读到任务进度后，最终回复被提前标为已读](119-task-progress-skipped-reply.md)                                                         | 任务侧栏          |
 | 120  | 2026-12-28 | [无头 Chromium 冷启动时浏览器 MCP 测试超时](120-chromium-mcp-cold-start.md)                                                          | 主线 Commit gate  |
 | 121  | 2026-12-28 | [Windows 进程采样用例在第一轮查询时失败](121-windows-cim-first-sample.md)                                                            | PR #449           |
+| 122  | 2026-12-29 | [撤销设备后，待接入的连接仍在等待主机](122-relay-pending-revoke.md)                                                                  | 本次修复          |
+| 123  | 2026-12-29 | [Devbox 独占锁挡住了普通 Host 的重启恢复](123-devbox-host-lease.md)                                                                  | PR #453           |
+| 124  | 2026-12-29 | [桌面端重试时切回了本机](124-paired-host-retry.md)                                                                                   | PR #453           |
+| 125  | 2026-12-29 | [SSH 回退许可到达前，客户端已取消连接](125-devbox-handoff.md)                                                                        | PR #453           |

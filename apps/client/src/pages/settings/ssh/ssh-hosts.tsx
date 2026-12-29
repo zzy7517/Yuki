@@ -14,6 +14,7 @@ import { showToast } from "../../../components/toast";
 
 import { uiText, useText } from "../../../i18n";
 import { compareByName } from "../../../services/agent-machine";
+import { openDevbox } from "../../../services/devbox";
 import { useHost } from "../../../services/host";
 import {
   sshAddress,
@@ -216,6 +217,19 @@ function SshHostRow(props: {
   }
   const actions = (): RowAction[] => {
     const out: RowAction[] = [];
+    if (host.address()?.local === true && host.can("relay.devbox")) {
+      for (const fallback of [true, false]) {
+        out.push({
+          label: uiText(fallback ? "devboxConnect" : "devboxSshOnly"),
+          disabled: testing(),
+          run: () => {
+            void host.action(async () => {
+              await openDevbox(host, item().id, fallback);
+            });
+          },
+        });
+      }
+    }
     if (host.can("sshHosts.test")) {
       out.push({
         label: testLabel(),

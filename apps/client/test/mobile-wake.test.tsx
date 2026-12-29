@@ -116,3 +116,86 @@ test("asking for another host goes back to the connection page", async () => {
   await app.press("Switch host");
   expect(app.shows("text:Connection")).toBe(true);
 });
+
+for (const platform of [
+  "android",
+  "ios",
+  "web",
+  "windows",
+  "macos",
+  "linux",
+] as const) {
+  test(`paired ${platform} uses the same foreground retries and pauses offline`, async () => {
+    const app = await open(fixture, {
+      platform,
+      clock: {},
+      width: 900,
+      height: 700,
+      urlScheme: "yuki://fixture/relay",
+    });
+    const clock = manualClock(app);
+    await app.press("Greet");
+    await app.press("Drop");
+    for (const delay of [500, 700, 1000, 1000, 2000, 3000]) {
+      await clock.runFor(delay);
+      await app.press("Drop");
+    }
+    expect(app.shows("text:Attempts 7")).toBe(true);
+    await app.setNetworkState({ kind: "none" });
+    await clock.runFor(30_000);
+    expect(app.shows("text:Attempts 7")).toBe(true);
+    await app.setNetworkState({ kind: "wifi" });
+    expect(app.shows("text:Attempts 8")).toBe(true);
+    expect(app.shows("text:List retained")).toBe(true);
+  });
+}
+
+test("SSH keeps the shared retry schedule even without a public network signal", async () => {
+  const app = await open(fixture, {
+    platform: "macos",
+    clock: {},
+    width: 900,
+    height: 700,
+    urlScheme: "yuki://fixture/ssh",
+  });
+  const clock = manualClock(app);
+  await app.press("Greet");
+  await app.setNetworkState({ kind: "none" });
+  await app.press("Drop");
+  for (const delay of [500, 700, 1000, 1000, 2000, 3000]) {
+    await clock.runFor(delay);
+    await app.press("Drop");
+  }
+  expect(app.shows("text:Attempts 7")).toBe(true);
+  expect(app.shows("text:List retained")).toBe(true);
+});
+
+test("revocation stays paused across network and foreground changes until explicit retry", async () => {
+  const { app, clock } = await pairedPhone();
+  await app.press("Revoke");
+  expect(app.shows("text:Paused yes")).toBe(true);
+  await app.setNetworkState({ kind: "cellular" });
+  await app.setLifecycle("background");
+  await app.setLifecycle("active");
+  await clock.runFor(60_000);
+  expect(app.shows("text:Attempts 1")).toBe(true);
+  await app.press("Retry");
+  expect(app.shows("text:Attempts 2")).toBe(true);
+  expect(app.shows("text:List retained")).toBe(true);
+});
+
+test("SSH has time to fail over and complete relay hello without extending heartbeat", async () => {
+  const app = await open(fixture, {
+    platform: "macos",
+    clock: {},
+    width: 900,
+    height: 700,
+    urlScheme: "yuki://fixture/ssh",
+  });
+  const clock = manualClock(app);
+  await clock.runFor(21_000);
+  expect(app.shows("text:Attempts 1")).toBe(true);
+  await app.press("Greet");
+  await clock.runFor(25_500);
+  expect(app.shows("text:Attempts 2")).toBe(true);
+});

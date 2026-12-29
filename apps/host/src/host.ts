@@ -14,6 +14,7 @@
  * Then the port is opened. Before it is, nothing is reachable: a client never sees a host that is
  * half made.
  */
+import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -21,7 +22,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import type { Runtime } from "@botiverse/oar";
 import type { UpgradeBusy, UpgradeRemoteView } from "@yuki/client-contracts";
-import { createAccess } from "./access";
+import { createAccess, isLoopback } from "./access";
 import { Agents } from "./agents";
 import { applyMigrations, type DB, loadMigrations, openDatabase } from "./db";
 import { createSite } from "./http";
@@ -30,6 +31,8 @@ import { LocalDaemon, type LocalDaemonOptions } from "./local-daemon";
 import { Machines } from "./machines";
 import { createWire } from "@yuki/host-core/pipe/wire-service";
 import { servePipe } from "./pipe/serve";
+import { createDevboxConnector } from "./devbox/connector";
+import { checkDevboxDirectory, listenDevbox } from "./devbox/socket";
 import { Projects } from "./projects";
 import {
   RustAccelerationService,
@@ -174,7 +177,9 @@ export interface HostOptions {
     | undefined;
   /** Optional coalescing/rate-limit overrides for Worker reports delivered to the global Leader. */
   leaderReportBatch?: LeaderReportBatchConfig | undefined;
-  /** Optional Yuki Relay endpoint (same-Wi-Fi LAN or public VPS) to connect outbound to. */
+  /** Accept encrypted SSH clients over the private Linux socket. */
+  devbox?: boolean;
+  /** Optional Yuki Relay endpoint (same-Wi-Fi LAN or public VPS). */
   relay?:
     | {
         url?: string | undefined;
@@ -265,6 +270,26 @@ async function assembleHost(
   // What it keeps. The directory is the user's alone: it holds the token too.
   const dataDir = resolve(options.dataDir);
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  if (options.devbox === true) {
+    checkDevboxDirectory(dataDir);
+  }
+  // The OS releases this separate SQLite lock on crash. Never lock yuki.sqlite
+  // itself: independent readers and short product transactions must still work.
+  const lease = new DatabaseSync(join(dataDir, "host.lock"));
+  resources.lease = lease;
+  try {
+    // Ordinary Hosts can overlap during recovery. A real read takes a shared
+    // lock so neither launch order can overlap a Devbox with any other Host.
+    lease.exec(
+      options.devbox === true
+        ? "BEGIN EXCLUSIVE"
+        : "BEGIN; SELECT count(*) FROM sqlite_schema",
+    );
+  } catch (error) {
+    throw new Error("Another Yuki host is using this data directory", {
+      cause: error,
+    });
+  }
   // Where the worktrees would go, read from the data directory when the host was not told a place
   // of its own. Not made here: a host whose projects are no repositories makes no worktree, and
   // the directory appearing anyway is a thing a test of that reads (`task-runs.test.ts`).
@@ -276,9 +301,9 @@ async function assembleHost(
   const access = createAccess({
     hostname,
     dataDir,
-    ...(options.tokenFile === undefined
-      ? {}
-      : { tokenFile: options.tokenFile }),
+    tokenFile:
+      options.tokenFile ??
+      (options.devbox === true ? join(dataDir, "access-token") : undefined),
     ...(options.allowOrigins === undefined
       ? {}
       : { allowOrigins: options.allowOrigins }),
@@ -706,11 +731,19 @@ async function assembleHost(
     artifacts: product.artifacts,
     allowedOrigin: access.allowedOrigin,
   });
+  const connector =
+    options.devbox !== true && isLoopback(hostname)
+      ? createDevboxConnector(wire, ssh)
+      : undefined;
+  if (connector) {
+    resources.observers.push(connector.stop);
+  }
   const pipe = await servePipe(
     { wire, mounted: () => [], warn },
     {
       port: options.port ?? DEFAULT_PORT,
       hostname,
+      devbox: connector?.upgrade,
       authorize: access.authorize,
       allowOrigin: access.allowedOrigin,
       fetch: site,
@@ -744,6 +777,12 @@ async function assembleHost(
     resources.relay = relay;
   }
 
+  if (options.devbox === true) {
+    if (!relay) {
+      throw new Error("Devbox requires a valid Host identity");
+    }
+    resources.devbox = await listenDevbox(dataDir, relay);
+  }
   // The supervisor that started this host is told it is up, and what it runs: what an update's
   // verification waits for. Not waited for, and not fatal when it cannot be told.
   if (supervisor !== undefined) {

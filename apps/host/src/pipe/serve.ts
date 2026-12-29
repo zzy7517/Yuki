@@ -32,6 +32,9 @@ async function closeServer(server: Server): Promise<void> {
 }
 
 interface ServeOptions {
+  devbox?:
+    | ((req: IncomingMessage, peer: Duplex, head: Buffer) => Promise<void>)
+    | undefined;
   port: number;
   /** The interface to listen on. Defaults to loopback: the pipe runs commands and reads files. */
   hostname?: string | undefined;
@@ -193,6 +196,19 @@ export function servePipe(
         );
         peer.destroy();
       };
+      // Dedicated loopback capability, issued only to a local authenticated Wire.
+      if (pathname.startsWith("/devbox/") && options.devbox) {
+        const upgrade = options.devbox;
+        const tunnel = async (): Promise<void> => {
+          try {
+            await upgrade(incoming, peer, head);
+          } catch {
+            peer.destroy();
+          }
+        };
+        void tunnel();
+        return;
+      }
       if (pathname !== "/ws") {
         refuse(404, "Not Found");
         return;

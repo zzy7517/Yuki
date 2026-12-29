@@ -1,8 +1,14 @@
 import { Storage } from "nsh";
 import { test as asyncTest } from "./async-test";
-import { rememberHost, rememberedHost } from "../src/services/remembered-host";
+import {
+  pairedHosts,
+  forgetPair,
+  rememberHost,
+  rememberedHost,
+} from "../src/services/remembered-host";
 import { expect, test } from "nsh/test";
 import {
+  canUsePairings,
   hostDisplayHost,
   hostDisplayOrigin,
   hostIdentity,
@@ -198,5 +204,76 @@ asyncTest(
       expect(await rememberedHost()).toBeUndefined();
       expect(await Storage.getItem("yuki.host")).toBe(raw);
     }
+  },
+);
+
+asyncTest(
+  "preserves the previous paired host on switch without persisting the desktop tunnel grant",
+  async () => {
+    const first = {
+      origin: "https://one.invalid",
+      relay: makeRelayProfile("office-1"),
+      sshHostId: "lab",
+    };
+    await Storage.setItem("yuki.host", JSON.stringify(first));
+    const second = {
+      origin: "https://two.invalid",
+      relay: makeRelayProfile("office-2"),
+    };
+    await rememberHost({
+      ...second,
+      tunnel: { ticket: "grant", url: "ws://localhost/devbox" },
+    });
+    expect(await rememberedHost()).toEqual(second);
+    const { hosts: items } = await pairedHosts();
+    expect(items.find((one) => one.relay.relayHostId === "office-1")).toEqual(
+      first,
+    );
+    expect(items.find((one) => one.relay.relayHostId === "office-2")).toEqual(
+      second,
+    );
+    await forgetPair("office-1");
+    const { hosts: remaining } = await pairedHosts();
+    expect(
+      remaining.some((item) => item.relay.relayHostId === "office-1"),
+    ).toBe(false);
+    expect(await rememberedHost()).toEqual(second);
+  },
+);
+
+test("web pairing reads and writes require a trusted site", () => {
+  const os = "web";
+  const pageUrl = "https://app.example.com/";
+  expect(canUsePairings({ os, pageUrl })).toBe(true);
+  expect(canUsePairings({ os, pageUrl, secureContext: false })).toBe(false);
+  expect(canUsePairings({ os })).toBe(false);
+  expect(canUsePairings({ os, pageUrl: "http://localhost:8788" })).toBe(true);
+  expect(canUsePairings({ os, pageUrl: "http://app.example.com/" })).toBe(
+    false,
+  );
+  expect(canUsePairings({ os, pageUrl: "yuki://localhost/" })).toBe(false);
+});
+
+asyncTest(
+  "broken pairing records do not hide unrelated hosts or get silently overwritten",
+  async () => {
+    const bad = "yuki.paired.broken";
+    const healthy = {
+      origin: "https://good.invalid",
+      relay: makeRelayProfile("working"),
+    };
+    await Storage.setItem(bad, "{broken");
+    await Storage.setItem("yuki.host", "{legacy");
+    await rememberHost(healthy);
+    const result = await pairedHosts();
+    expect(
+      result.hosts.find((item) => item.relay.relayHostId === "working"),
+    ).toEqual(healthy);
+    expect(result.invalidKeys).toContain(bad);
+    expect(await Storage.getItem(bad)).toBe("{broken");
+    expect(await Storage.getItem("yuki.invalid.yuki.host")).toBe("{legacy");
+    await Storage.removeItem(bad);
+    await Storage.removeItem("yuki.invalid.yuki.host");
+    await forgetPair("working");
   },
 );

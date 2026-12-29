@@ -374,3 +374,15 @@ test("one-click built-in local relay starts and renders pairing QR directly from
   );
   switcher.dispose();
 });
+
+test("Settings uses the connection form's pairing link validation", async () => {
+  const app = await openSettings({
+    mode: "connected",
+    initial: "Remote access",
+  });
+  await app.waitFor("label:Paste pairing link");
+  await app.press("label:Paste pairing link");
+  await app.type("label:Pairing link", "oops");
+  await app.press("label:Connect");
+  await app.waitFor("text:That isn't a Yuki connect code.");
+});

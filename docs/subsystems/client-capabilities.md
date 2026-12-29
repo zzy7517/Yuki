@@ -151,7 +151,7 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 [手机远程连接](../../apps/client/src/pages/settings/remote-access.tsx) 按主机配对码和中转邀请中较早的过期时间撤下二维码和复制入口。扫码、粘贴和从系统链接打开都由 [createRelayProfileFromOffer](../../apps/client/src/services/relay-transport.ts) 检查有效期。新配对码过期，或启动时已没有可用的恢复凭据，手机会提示在电脑上生成新的二维码。
 
-配对中断时，[selectDialCredential](../../apps/client/src/services/relay-transport.ts) 优先尝试已保存的待确认凭据，即使原邀请已过期。已关闭连接的回调不能再修改设备凭据。断网和回到前台时的行为见[手机中转](../state-machines.md#手机中转)。验证见[中转连接](../../apps/client/test/relay-connection.test.tsx)、[凭据恢复](../../apps/client/test/relay-transport.test.ts)和[远程连接设置](../../apps/client/test/remote-access-settings.test.tsx)。
+配对中断时，[selectDialCredential](../../apps/client/src/services/relay-transport.ts) 优先尝试已保存的待确认凭据，即使原邀请已过期。已关闭连接的回调不能再修改设备凭据。断网和回到前台时的行为见[已配对主机](../state-machines.md#已配对主机)。验证见[中转连接](../../apps/client/test/relay-connection.test.tsx)、[凭据恢复](../../apps/client/test/relay-transport.test.ts)和[远程连接设置](../../apps/client/test/remote-access-settings.test.tsx)。
 
 ## 更新与重连
 
@@ -184,3 +184,22 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 - 更新：`apps/host/test/upgrade-check.test.ts`、`apps/client/test/update-settings.test.tsx`、`apps/client/test/upgrade-overlay.test.tsx`。
 - 双端更新走 `apps/client/test/mac-update.test.tsx`、`apps/client/test/task-workspace.test.tsx` 和 `apps/host/test/upgrade-run.test.ts`。发布脚本用 `pnpm exec node --test scripts/mac-release.test.mjs` 验证。
 - 契约：`packages/client-transport/test/wire.test.ts`、`packages/client-contracts/test/operations.test.ts`、`packages/client-contracts/test/state-targets.test.ts`（核对主机 `publish` / `stateOf` 状态目标及 section 名称与 `packages/client-contracts/src/state-targets.ts` 登记表一致）。
+
+## 独立主机与多设备
+
+只有本地桌面 Host 声明 relay.devbox 时，[SSH 行菜单](../../apps/client/src/pages/settings/ssh/ssh-hosts.tsx)才提供独立主机入口。[切换器](../../apps/client/src/pages/settings/paired-hosts.tsx)放在远程访问页。每次只激活一台 Host。切换后重新取得 hello.ops 和订阅快照。桌面端启动时仍优先进入本机。手机按上次配对恢复。详见[安装与连接](ssh-hosts.md#连接独立-devbox)。
+
+[持久化](../../apps/client/src/services/remembered-host.ts)保留 yuki.host，按 relayHostId 保存其他主机的设备身份及轮换凭据，排除桌面隧道票据。逐条校验配对记录，保留可读主机并在设置页提示读取异常。覆盖损坏记录前先在本设备保存原文。[连接适配](../../apps/client/src/services/paired-connection.ts)消费本机 Host 的选路结果，旧连接回调不能影响新连接。SSH 连接不依赖公网在线标记，也不会通过访问中继的 HTTP 状态页来诊断 SSH。见[切换测试](../../apps/client/test/relay-transport.test.ts)与[存储测试](../../apps/client/test/host-storage-key.test.ts)。
+
+桌面、移动和安全来源的 Web 在支持远程访问及 `relay.status` 的设置页共用[配对链接校验](../../apps/client/src/pages/connection/pairing-input.ts)。Web 读写配对记录都要求 HTTPS 或 HTTP 回环地址，浏览器明确标记不安全时禁用。手机和平板还可扫码。配对连接失败时，「重试」保留目标，「返回本机」或「返回当前站点」是独立动作。[失败页](../../apps/client/src/pages/connection/saved-hosts.tsx)还提供其他有可用中继凭据的主机供用户选择。仅 SSH 的目标需要回到本机取得新票据。
+
+### 手机 Blood 能力检查
+
+桌面、手机、平板与 Web 共用 nsh 客户端的连接状态和 Wire。Host 和 Relay 执行 Blood 选路与中继策略，客户端无需加载 Wasm。测试夹具单独加载实际 Blood 传输产物，检查目标应用引擎能否实例化 Wasm、执行选路和计算退避。安装好相应 SDK、模拟器和 nsh 组件后，在 apps/client 执行对应命令。
+
+```sh
+node ../../scripts/nsh.mjs test --verbose --target android --headless test/wasm-capability.test.ts
+node ../../scripts/nsh.mjs test --verbose --target ios --headless test/wasm-capability.test.ts
+```
+
+[探针](../../apps/client/test/fixtures/wasm-probe.tsx)输出 unavailable 表示该引擎缺少 WebAssembly 接口。输出 1,0,7000 才表示实际模块执行成功。无目标参数时测到的是无头引擎。即使模拟器通过，启用前仍需验证真机发行包、启动耗时和内存开销。

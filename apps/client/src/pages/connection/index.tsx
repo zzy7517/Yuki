@@ -1,18 +1,18 @@
 import { type Layout, colors, grow } from "../../ui";
 
-import { type HostAddress, useHost } from "../../services/host";
-import { type ConnectionFailure, diagnose } from "./diagnostics";
-import { parsePairingOffer } from "@yuki/relay-contract";
-import { cleanup, effect, signal, type Signal, View, type JSX } from "nsh";
+import { defaultAddress, type HostAddress, useHost } from "../../services/host";
+import {
+  type ConnectionFailure,
+  diagnose,
+  pairingMessages,
+} from "./diagnostics";
+import { createPairingInput } from "./pairing-input";
+import { cleanup, effect, signal, View, type JSX } from "nsh";
 
 import { uiText } from "../../i18n";
 import { PRODUCT } from "../../product";
 
-import {
-  createRelayProfileFromOffer,
-  ExpiredPairingError,
-  selectDialCredential,
-} from "../../services/relay-transport";
+import { selectDialCredential } from "../../services/relay-transport";
 import { ConnectionDialog, LostPhoneConnection } from "./connection-errors";
 
 import type { LocalHostFailure, ConnectionMode } from "./mode";
@@ -22,6 +22,7 @@ import { WorkspaceSkeleton } from "./workspace-skeleton";
 export { WorkspaceSkeleton } from "./workspace-skeleton";
 
 const failureText = {
+  ...pairingMessages,
   protocol: ["connectIncompatible", "connectUpdateBoth"],
   address: ["connectCannotReach", "connectCheckAddress"],
   "not-yuki": ["connectWrongHost", "connectCheckPort"],
@@ -31,98 +32,6 @@ const failureText = {
   checksum: ["connectChecksumFailure", "connectChecksumDetails"],
   lost: ["connectLostTitle", "connectAgentsContinue"],
 } as const;
-
-function createPairingInput(begin: (address: HostAddress) => void): {
-  pairingLink: Signal<string>;
-  pasteOpen: Signal<boolean>;
-  scanned: Signal<boolean>;
-  scanFailure: Signal<"unavailable" | "invalid" | undefined>;
-  formError: Signal<string>;
-  preparing: Signal<boolean>;
-  code: (text: string) => void;
-  pair: (text: string, fromScanner: boolean) => Promise<void>;
-  editPairingLink: (value: string) => void;
-} {
-  const pairingLink = signal("");
-  const pasteOpen = signal(false);
-  const scanned = signal(false);
-  const scanFailure = signal<"unavailable" | "invalid">();
-  const formError = signal("");
-  const preparing = signal(false);
-  let disposed = false;
-  cleanup(() => {
-    disposed = true;
-  });
-
-  function code(text: string): void {
-    scanned.set(false);
-    void pair(text, true);
-  }
-
-  async function pair(text: string, fromScanner: boolean): Promise<void> {
-    if (preparing()) {
-      return;
-    }
-    const invalid = (): void => {
-      if (fromScanner) {
-        scanFailure.set("invalid");
-      } else {
-        formError.set(uiText("connectInvalidCode"));
-      }
-    };
-    const offer = parsePairingOffer(text);
-    if (!offer) {
-      invalid();
-      return;
-    }
-    formError.set("");
-    scanFailure.set(undefined);
-    preparing.set(true);
-    try {
-      const profiled = await createRelayProfileFromOffer(offer);
-      if (!disposed) {
-        pairingLink.set("");
-        pasteOpen.set(false);
-        begin(profiled);
-      }
-    } catch (error) {
-      if (disposed) {
-        return;
-      }
-      if (error instanceof ExpiredPairingError) {
-        formError.set(uiText("connectPairingExpired"));
-      } else {
-        invalid();
-      }
-    } finally {
-      if (!disposed) {
-        preparing.set(false);
-      }
-    }
-  }
-
-  function editPairingLink(value: string): void {
-    pairingLink.set(value);
-    if (formError() !== "") {
-      formError.set("");
-    }
-    if (scanFailure() !== undefined) {
-      scanFailure.set(undefined);
-    }
-  }
-
-  return {
-    pairingLink,
-    pasteOpen,
-    scanned,
-    scanFailure,
-    formError,
-    preparing,
-    code,
-    pair,
-    editPairingLink,
-  };
-}
 
 const scanLabel = (): string => uiText("connectScanComputerCode");
 
@@ -166,10 +75,20 @@ export function Connection(props: {
       "") ||
     "";
   const remoteFailure = (): boolean =>
-    ["token", "address", "not-yuki", "protocol"].includes(
-      activeProblem() ?? "",
-    );
+    [
+      "token",
+      "address",
+      "not-yuki",
+      "protocol",
+      "denied",
+      "identity",
+      "ssh",
+    ].includes(activeProblem() ?? "");
   const remoteReason = (): string => {
+    const issue = host.pairingIssue();
+    if (issue) {
+      return uiText(pairingMessages[issue][1]);
+    }
     if (activeProblem() === "protocol") {
       return uiText("connectUpdateBoth");
     }
@@ -197,7 +116,11 @@ export function Connection(props: {
     }
     return [
       PRODUCT,
-      uiText(localOnlyDesktop() ? "connectStartingLocalHost" : "connecting"),
+      uiText(
+        localOnlyDesktop() && !host.address()?.relay
+          ? "connectStartingLocalHost"
+          : "connecting",
+      ),
     ];
   };
   let generation = 0;
@@ -219,9 +142,24 @@ export function Connection(props: {
       problem.set("protocol");
       return;
     }
-    // A pending token can still finish an interrupted pairing after the invite expired.
-    if (next.relay && selectDialCredential(next.relay) === null) {
+    const issue = host.pairingIssue();
+    if (issue && issue !== "expired") {
       generation++;
+      attempt.set(next);
+      problem.set(issue);
+      return;
+    }
+    // A pending token can still finish an interrupted pairing after the invite expired.
+    if (
+      issue === "expired" ||
+      (!next.tunnel && next.relay && selectDialCredential(next.relay) === null)
+    ) {
+      generation++;
+      if (!mobilePair()) {
+        attempt.set(next);
+        problem.set("expired");
+        return;
+      }
       host.start(null);
       attempt.set(undefined);
       problem.set(undefined);
@@ -303,17 +241,27 @@ export function Connection(props: {
     void pair(pairingLink(), false);
   }
 
-  function retryConnection(): void {
+  function returnToDefault(): void {
     if (localOnlyDesktop()) {
       generation++;
       diagnosedFor = undefined;
       problem.set(undefined);
       formError.set("");
+      attempt.set(undefined);
       props.onRetryLocal();
       return;
     }
-    const address = attempt() ?? host.address();
-    if (address) {
+    const site = defaultAddress();
+    if (site) {
+      begin(site);
+    }
+  }
+
+  function retryConnection(): void {
+    const address = host.address() ?? attempt();
+    if (localOnlyDesktop() && !address?.relay) {
+      returnToDefault();
+    } else if (address) {
       begin(address);
     }
   }
@@ -344,7 +292,12 @@ export function Connection(props: {
             error={activeError()}
             lastOnline={host.lastOnline()}
             busy={!activeProblem()}
+            onChange={attempt()?.relay ? returnToDefault : undefined}
+            changeLabel={uiText(
+              localOnlyDesktop() ? "devboxLocal" : "devboxSite",
+            )}
             onRetry={retryConnection}
+            onSelect={begin}
           />
         </If>
 
@@ -354,6 +307,7 @@ export function Connection(props: {
               address={attempt()}
               lastOnline={host.lastOnline()}
               onRetry={retryConnection}
+              onSelect={begin}
               onChange={scanAnotherHost}
             />
           </If>
@@ -366,6 +320,7 @@ export function Connection(props: {
               error={activeError()}
               lastOnline={host.lastOnline()}
               onRetry={retryConnection}
+              onSelect={begin}
               onChange={scanAnotherHost}
             />
           </If>
@@ -388,6 +343,7 @@ export function Connection(props: {
                   error={activeError()}
                   onScan={scan}
                   onRetry={retryConnection}
+                  onSelect={begin}
                   onTogglePaste={() => {
                     pasteOpen.set(true);
                   }}
@@ -411,6 +367,7 @@ export function Connection(props: {
                   error={activeError()}
                   onScan={scan}
                   onRetry={retryConnection}
+                  onSelect={begin}
                   onTogglePaste={() => {
                     pasteOpen.set(true);
                   }}

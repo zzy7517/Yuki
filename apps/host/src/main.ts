@@ -20,6 +20,7 @@ interface Flags {
   relayUrl?: string | undefined;
   relayJoinSecret?: string | undefined;
   allowOrigins: string[];
+  devbox: boolean;
   /** `pnpm dev`: the host is started again on every change. */
   dev: boolean;
   help: boolean;
@@ -49,6 +50,7 @@ The host is started by its supervisor ("pnpm start"), which is what lets it upda
   --token-file <file>   the access token's file (default <data-dir>/access-token)
   --relay <url>         outbound Yuki Relay WebSocket URL (same-Wi-Fi LAN or public VPS)
   --relay-join-secret <str> optional shared secret for the relay
+  --devbox              accept encrypted SSH clients over a private Linux socket
   --dev                 under "pnpm dev": the checkout can be checked for updates, not updated
   --version
   --help`;
@@ -57,6 +59,7 @@ The host is started by its supervisor ("pnpm start"), which is what lets it upda
 function parse(argv: readonly string[]): Flags | string {
   const flags: Flags = {
     allowOrigins: [],
+    devbox: false,
     dev: false,
     help: false,
     version: false,
@@ -81,6 +84,10 @@ function parse(argv: readonly string[]): Flags | string {
     }
     if (word === "--version" || word === "-v") {
       flags.version = true;
+      continue;
+    }
+    if (word === "--devbox") {
+      flags.devbox = true;
       continue;
     }
     if (word === "--dev") {
@@ -125,6 +132,7 @@ function parse(argv: readonly string[]): Flags | string {
     relayUrl: words.relayUrl,
     relayJoinSecret: words.relayJoinSecret,
     allowOrigins: flags.allowOrigins,
+    devbox: flags.devbox,
     dev: flags.dev,
     help: flags.help,
     version: flags.version,
@@ -171,6 +179,7 @@ async function main(): Promise<number> {
   }
   const webDir = parsed.webDir ?? builtClient();
   const host = await startHost({
+    devbox: parsed.devbox,
     dataDir: parsed.dataDir ?? defaultDataDir(),
     ...(parsed.worktreesDir === undefined
       ? {}
@@ -230,6 +239,11 @@ async function main(): Promise<number> {
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
   process.on("SIGHUP", stop);
+  if (parsed.devbox) {
+    // Journald must never receive a browser token or a pairing link.
+    console.log(`Yuki Devbox ${VERSION} ready (${host.dataDir})`);
+    return 0;
+  }
   for (const line of startupLines({
     version: VERSION,
     ...(commit === null ? {} : { commit: short(commit) }),

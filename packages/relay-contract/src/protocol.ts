@@ -18,6 +18,8 @@ export const RELAY_LIMITS = {
   silentTimeoutMs: 75_000,
   /** Initial auth/hello and challenge/proof deadlines. */
   firstFrameMs: 5000,
+  /** Desktop connector budget before a possible handoff to Relay. */
+  sshConnectMs: 15_000,
   challengeTimeoutMs: 10_000,
   /** Deadline for the host to open its outbound data leg after conn-open. */
   attachDeadlineMs: 10_000,
@@ -42,6 +44,8 @@ export const RELAY_LIMITS = {
 
 /** Custom WebSocket close codes shared between relay, host, and client. */
 export const RelayCloseCode = {
+  /** Local desktop connector only. SSH failed before reaching the Host. */
+  SshUnreachable: 4410,
   BadCredential: 4401,
   HostOffline: 4404,
   PeerGone: 4408,
@@ -144,7 +148,14 @@ export interface E2eeRotateCredentialResult {
   readonly error?: string;
 }
 
+/** An already authenticated SSH channel can provision relay access without a second pairing. */
+export interface E2eeRelayAvailable {
+  readonly type: "e2ee-relay-available";
+  readonly url: string;
+}
+
 export type E2eeControlPayload =
+  | E2eeRelayAvailable
   | E2eeAuth
   | E2eeAuthenticated
   | E2eeRotateCredentialRequest

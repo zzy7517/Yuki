@@ -4,6 +4,7 @@
  * direct connections and relayed connections.
  */
 import { isOneOf, isRecord, parseJson } from "@yuki/json";
+import type { DevboxOffer } from "@yuki/client-contracts";
 import type { WireSocket, WireSocketEvents } from "@yuki/client-transport";
 import {
   beginRotation,
@@ -80,10 +81,11 @@ export function pairingExpiry(offer: PairingOfferV2): number {
 
 /** Mint a new per-device Ed25519 keypair from a scanned v2 pairing offer. */
 export async function createRelayProfileFromOffer(
-  offer: PairingOfferV2,
+  offer: PairingOfferV2 | DevboxOffer,
   deviceName = platform.os === "web" ? "Web Browser" : `Yuki (${platform.os})`,
 ): Promise<{ origin: string; relay: RelayHostProfile }> {
-  const inviteExpiresAt = pairingExpiry(offer);
+  const inviteExpiresAt =
+    "relay" in offer ? pairingExpiry(offer) : offer.expiresAt;
   if (inviteExpiresAt <= Date.now()) {
     throw new ExpiredPairingError();
   }
@@ -97,26 +99,27 @@ export async function createRelayProfileFromOffer(
   const devSer = await exportKeyPair(devPair);
   const deviceId = randomTokenB64Url(12);
   const resumeBundle: ResumeBundle = {};
+  const directOrigins = "relay" in offer ? offer.directOrigins : [];
   const origin =
-    offer.directOrigins[0] ?? `https://${offer.relayHostId}.relay.yuki.invalid`;
+    directOrigins[0] ?? `https://${offer.relayHostId}.relay.yuki.invalid`;
   return {
     origin,
     relay: {
-      url: offer.relay.url,
+      url: "relay" in offer ? offer.relay.url : offer.url,
       relayHostId: offer.relayHostId,
-      relayEpoch: offer.relay.relayEpoch,
+      relayEpoch: "relay" in offer ? offer.relay.relayEpoch : offer.relayEpoch,
       hostName: offer.hostName,
       hostX25519PubB64: offer.hostX25519PubB64,
       hostEd25519PubB64: offer.hostEd25519PubB64,
-      directOrigins: offer.directOrigins,
+      directOrigins,
       deviceId,
       deviceEd25519PubB64: devSer.publicKeyB64,
       deviceEd25519PrivatePkcs8B64: devSer.privateKeyPkcs8B64,
       resumeBundle,
-      mode: offer.mode ?? "relay-only",
+      mode: ("relay" in offer ? offer.mode : undefined) ?? "relay-only",
       pair: {
         pairNonce: offer.pairNonce,
-        inviteToken: offer.relay.inviteToken,
+        inviteToken: "relay" in offer ? offer.relay.inviteToken : "",
         inviteExpiresAt,
         deviceName,
       },
@@ -281,6 +284,7 @@ async function connectNative(channel: RelayChannel): Promise<void> {
     await writes;
   };
 
+  let gotHello = false;
   channel.bind(send, () => {
     void closeNative(ws);
   });
@@ -290,6 +294,7 @@ async function connectNative(channel: RelayChannel): Promise<void> {
       channel.closed(ws.closeCode, false, ws.closeReason ?? "");
       return;
     }
+    gotHello = true;
     await channel.hello(first, send);
 
     while (!channel.isClosed()) {
@@ -303,7 +308,7 @@ async function connectNative(channel: RelayChannel): Promise<void> {
     }
     channel.closed(ws.closeCode, true, ws.closeReason ?? "");
   } catch {
-    channel.end(ws.closeCode, ws.closeReason ?? "");
+    channel.closed(ws.closeCode, gotHello, ws.closeReason ?? "");
   }
 }
 
@@ -362,7 +367,9 @@ function connectBrowser(channel: RelayChannel): void {
   browserWs.addEventListener("close", (event: unknown) => {
     const code =
       isRecord(event) && typeof event.code === "number" ? event.code : null;
-    channel.closed(code, gotHello, "");
+    const reason =
+      isRecord(event) && typeof event.reason === "string" ? event.reason : "";
+    channel.closed(code, gotHello, reason);
   });
   browserWs.addEventListener("error", () => {
     browserWs.close();
@@ -379,6 +386,7 @@ export function openRelaySocket(
   events: WireSocketEvents,
   options?: {
     onProfileChange?: (next: RelayHostProfile) => void;
+    tunnel?: { url: string; ticket: string };
     onCloseCode?: (code: number | null, reason: string) => void;
   },
 ): WireSocket {
@@ -433,7 +441,8 @@ export function openRelaySocket(
       !authenticated ||
       rotating ||
       profile.pair !== undefined ||
-      !needsRotation(profile.resumeBundle, Date.now())
+      (profile.resumeBundle.current !== undefined &&
+        !needsRotation(profile.resumeBundle, Date.now()))
     ) {
       return;
     }
@@ -476,7 +485,17 @@ export function openRelaySocket(
   };
 
   async function start(): Promise<void> {
-    const dial = selectDialCredential(profile);
+    const tunnel = options?.tunnel;
+    // A lost SSH receipt leaves the same device key and an unconfirmed pair.
+    // Prove ownership before deciding whether the original nonce is still needed.
+    const recovering = tunnel && profile.pair && profile.resumeBundle.pending;
+    const dial = tunnel
+      ? {
+          credential: tunnel.ticket,
+          mode: profile.pair && !recovering ? "pair" : "device",
+          candidateKind: "direct",
+        }
+      : selectDialCredential(profile);
     if (dial === null) {
       end(RelayCloseCode.BadCredential, "no_valid_credential");
       return;
@@ -492,7 +511,9 @@ export function openRelaySocket(
       clientEphemeralPubB64: clientEphSer.publicKeyB64,
       clientNonceB64: randomTokenB64Url(32),
     };
-    const wsUrl = `${profile.url.replace(/\/+$/u, "")}/v1/connect/${encodeURIComponent(profile.relayHostId)}`;
+    const wsUrl =
+      tunnel?.url ??
+      `${profile.url.replace(/\/+$/u, "")}/v1/connect/${encodeURIComponent(profile.relayHostId)}`;
 
     const handleHelloAndAuth = async (
       raw: string,
@@ -638,6 +659,15 @@ export function openRelaySocket(
             const { pair: _done, ...rest } = profile;
             updateProfile({ ...rest, resumeBundle: committed });
           } else if (
+            tunnel &&
+            profile.pair &&
+            (recovering || msg.resumeCommitted === false)
+          ) {
+            // Pairing was committed by Devbox. Install the independent relay
+            // token over the authenticated channel when the relay is available.
+            const { pair: _done, ...paired } = profile;
+            updateProfile(paired);
+          } else if (
             dial.candidateKind === "pending" &&
             pendingResumeExpiresAt !== undefined &&
             profile.resumeBundle.pending?.token === dial.credential
@@ -652,11 +682,26 @@ export function openRelaySocket(
           }
           authenticated = true;
           events.open();
-          void maybeRotateCredential();
+          if (!tunnel) {
+            void maybeRotateCredential();
+          }
           return;
         }
 
         const control = JSON.parse(text) as E2eeControlPayload;
+        if (
+          tunnel &&
+          control.type === "e2ee-relay-available" &&
+          typeof control.url === "string" &&
+          /^wss?:\/\//u.test(control.url)
+        ) {
+          if (control.url !== profile.url) {
+            rotating = false;
+            updateProfile({ ...profile, url: control.url, resumeBundle: {} });
+          }
+          void maybeRotateCredential();
+          return;
+        }
         if (control.type === "e2ee-rotate-credential-result") {
           rotating = false;
           if (
@@ -697,8 +742,7 @@ export function openRelaySocket(
       code: number | null,
       gotHello: boolean,
     ): void => {
-      // An earlier attempt may finish closing after a replacement has begun using this token.
-      if (closed || code !== RelayCloseCode.BadCredential) {
+      if (code !== RelayCloseCode.BadCredential) {
         return;
       }
       if (
@@ -739,7 +783,44 @@ export function openRelaySocket(
       frame: handleEncryptedFrame,
       end,
       closed(code, gotHello, reason): void {
-        handleBadCredentialClose(code, gotHello);
+        if (closed) {
+          return;
+        }
+        if (
+          recovering &&
+          code === RelayCloseCode.BadCredential &&
+          reason === "unknown_direct_device"
+        ) {
+          updateProfile({
+            ...profile,
+            resumeBundle: discardRejectedPending(profile.resumeBundle),
+          });
+          end(code, "retry_credential");
+          return;
+        }
+        const rejected =
+          reason === "unknown_credential" ||
+          reason === "credential_expired" ||
+          reason === "";
+        if (rejected) {
+          handleBadCredentialClose(code, gotHello);
+        }
+        // A rejected pending/current credential may leave an invite or grace
+        // token to try. Keep the same device until the candidates are exhausted.
+        if (
+          !tunnel &&
+          code === RelayCloseCode.BadCredential &&
+          !gotHello &&
+          (dial.candidateKind === "pending" ||
+            dial.candidateKind === "current") &&
+          rejected
+        ) {
+          const next = selectDialCredential(profile);
+          if (next && next.credential !== dial.credential) {
+            end(code, "retry_credential");
+            return;
+          }
+        }
         end(code, reason);
       },
     };

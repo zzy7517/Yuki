@@ -1,3 +1,4 @@
+import { isE2eeReady } from "@yuki/relay-core";
 import { afterEach, describe, expect, test } from "vitest";
 import { WebSocket } from "ws";
 import {
@@ -17,7 +18,6 @@ import {
   signEd25519,
   type E2eeHello,
   type E2eeReady,
-  type RelayClientHelloFrame,
   type RelayToHostControl,
   type SubtleKeyPair,
 } from "@yuki/relay-contract";
@@ -72,7 +72,7 @@ function waitClose(ws: WebSocket): Promise<{ code: number; reason: string }> {
 }
 
 async function connectHostControl(
-  relay: RelayServer,
+  relay: Pick<RelayServer, "wsUrl">,
   opts?: {
     joinSecret?: string;
     controlResumeSecret?: string;
@@ -86,7 +86,9 @@ async function connectHostControl(
   const edSer = await exportKeyPair(ed25519);
   const relayHostId = await deriveRelayHostId(xSer.publicKeyB64);
 
-  const ws = track(new WebSocket(`${relay.wsUrl}/v1/host/control`));
+  const ws = track(
+    new WebSocket(`${relay.wsUrl}/v1/host/control?hostId=${relayHostId}`),
+  );
   await new Promise<void>((resolve, reject) => {
     ws.once("open", () => {
       resolve();
@@ -172,8 +174,25 @@ describe("standalone single-node relay server", () => {
     });
     servers.push(relay);
 
+    await exerciseRelay(relay);
+  });
+
+  // Opt in to replay the same protocol through a local workerd instance.
+  const port = process.env.YUKI_TEST_WORKER_PORT;
+  if (port !== undefined && /^\d{1,5}$/u.test(port)) {
+    test("Workerd relay accepts the Node host and client protocol", async () => {
+      await exerciseRelay({ wsUrl: `ws://127.0.0.1:${port}` });
+    });
+  }
+
+  async function exerciseRelay(
+    relay: Pick<RelayServer, "wsUrl"> &
+      Partial<Pick<RelayServer, "hosts" | "activeSplices">>,
+  ): Promise<void> {
     // Wrong join secret is rejected
-    const badWs = track(new WebSocket(`${relay.wsUrl}/v1/host/control`));
+    const badWs = track(
+      new WebSocket(`${relay.wsUrl}/v1/host/control?hostId=0123456789abcdef`),
+    );
     await new Promise<void>((resolve) => {
       badWs.once("open", () => {
         resolve();
@@ -192,9 +211,41 @@ describe("standalone single-node relay server", () => {
     );
     expect((await waitClose(badWs)).code).toBe(RelayCloseCode.BadCredential);
 
+    // The unauthenticated query hint never grants authority over a different host.
+    const wrong = track(
+      new WebSocket(`${relay.wsUrl}/v1/host/control?hostId=0123456789abcdef`),
+    );
+    const wrongClose = waitClose(wrong);
+    await new Promise<void>((resolve, reject) => {
+      wrong.once("open", () => {
+        resolve();
+      });
+      wrong.once("error", reject);
+    });
+    const { publicKeyB64: otherKey } = await exportKeyPair(
+      await generateX25519KeyPair(),
+    );
+    wrong.send(
+      JSON.stringify({
+        type: "host-hello",
+        v: 1,
+        relayHostId: await deriveRelayHostId(otherKey),
+        relayEpoch: 1,
+        hostX25519PubB64: otherKey,
+        hostEd25519PubB64: "unused",
+        joinSecret: "lan-secret",
+      }),
+    );
+    expect(await wrongClose).toEqual({
+      code: RelayCloseCode.BadCredential,
+      reason: "relay_host_id_mismatch",
+    });
+
     // Connect real host
     const host = await connectHostControl(relay, { joinSecret: "lan-secret" });
-    expect(relay.hosts()).toBe(1);
+    if (relay.hosts) {
+      expect(relay.hosts()).toBe(1);
+    }
 
     // Install resume credential (idempotent by reqId)
     const resumeToken = randomTokenB64Url(32);
@@ -257,6 +308,7 @@ describe("standalone single-node relay server", () => {
       hostEphemeralPubB64: (await exportKeyPair(hostEph)).publicKeyB64,
       hostNonceB64: randomTokenB64Url(32),
     };
+    const helloPending = nextMessage(clientWs);
     const hostDataWs = track(
       new WebSocket(`${relay.wsUrl}/v1/host/data/${connOpen.connId}`, {
         headers: {
@@ -276,12 +328,23 @@ describe("standalone single-node relay server", () => {
     });
 
     // Client receives relay-hello
-    const relayHello = JSON.parse(
-      (await nextMessage(clientWs)).data.toString("utf8"),
-    ) as RelayClientHelloFrame;
+    const helloMessage = await helloPending;
+    const relayHello: unknown = JSON.parse(helloMessage.data.toString("utf8"));
+    if (
+      relayHello === null ||
+      typeof relayHello !== "object" ||
+      !("ok" in relayHello) ||
+      !("acceptedAs" in relayHello) ||
+      !("e2eeReady" in relayHello) ||
+      !isE2eeReady(relayHello.e2eeReady)
+    ) {
+      throw new Error("Invalid relay-hello");
+    }
     expect(relayHello.ok).toBe(true);
     expect(relayHello.acceptedAs).toBe("current");
-    expect(relay.activeSplices()).toBe(1);
+    if (relay.activeSplices) {
+      expect(relay.activeSplices()).toBe(1);
+    }
 
     // Exchange encrypted binary frames through the splice
     const clientCipher = await E2eeSession.forClient({
@@ -304,8 +367,9 @@ describe("standalone single-node relay server", () => {
       E2eePayloadType.WireText,
       "sealed-ping",
     );
+    const receiving = nextMessage(hostDataWs);
     clientWs.send(ct, { binary: true });
-    const received = await nextMessage(hostDataWs);
+    const received = await receiving;
     expect(received.isBinary).toBe(true);
     expect(hostCipher.decodeText(await hostCipher.decrypt(received.data))).toBe(
       "sealed-ping",
@@ -321,6 +385,22 @@ describe("standalone single-node relay server", () => {
     expect(rebound.ack.generation).toBe(host.ack.generation);
     expect(rebound.ack.activeConnIds).toContain(connOpen.connId);
 
+    // A second client can be waiting for the host data leg at revocation.
+    const encodedHello = Buffer.from(JSON.stringify(e2eeHello)).toString(
+      "base64url",
+    );
+    const waiting = track(
+      new WebSocket(`${relay.wsUrl}/v1/connect/${host.relayHostId}`, {
+        headers: {
+          authorization: `Bearer ${resumeToken}`,
+          "x-yuki-e2ee-hello": encodedHello,
+        },
+      }),
+    );
+    const waitingClosed = waitClose(waiting);
+    const waitingOpen = await nextMessage(rebound.ws);
+    expect(waitingOpen.data.toString("utf8")).toContain('"conn-open"');
+
     // Revoking device closes its live splice immediately and rejects reconnect with 4401
     const clientClosed = waitClose(clientWs);
     rebound.ws.send(
@@ -334,8 +414,14 @@ describe("standalone single-node relay server", () => {
       (await nextMessage(rebound.ws)).data.toString("utf8"),
     ) as Extract<RelayToHostControl, { type: "device-revoked" }>;
     expect(revokedAck.ok).toBe(true);
+    expect(await waitingClosed).toEqual({
+      code: RelayCloseCode.BadCredential,
+      reason: "device_revoked",
+    });
     expect((await clientClosed).code).toBe(RelayCloseCode.BadCredential);
-    expect(relay.activeSplices()).toBe(0);
+    if (relay.activeSplices) {
+      expect(relay.activeSplices()).toBe(0);
+    }
 
     // Reconnect attempt with revoked resume token fails 4401
     const retryWs = track(
@@ -355,7 +441,7 @@ describe("standalone single-node relay server", () => {
       }),
     );
     expect((await waitClose(retryWs)).code).toBe(RelayCloseCode.BadCredential);
-  });
+  }
 
   test("drain notifies hosts and rejects new client connections with 4503", async () => {
     const relay = await startRelayServer({ port: 0, dbPath: ":memory:" });

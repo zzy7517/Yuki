@@ -1,7 +1,7 @@
 import { Button } from "../../src/ui";
 import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
 import type { WireSocketEvents } from "@yuki/client-transport";
-import { mount, platform, signal, Text, View } from "nsh";
+import { mount, platform, signal, UrlScheme, Text, View } from "nsh";
 
 import { showsWorkspace } from "../../src/app/workspace-gate";
 import { createHost, type HostAddress } from "../../src/services/host";
@@ -12,7 +12,7 @@ import { createHost, type HostAddress } from "../../src/services/host";
  * returns to the foreground, which reconnects to the same host by itself) and "Switch host" (the
  * user picks another one). "Attempts N" counts the sockets opened.
  */
-function Fixture() {
+function Fixture(props: { route: string | null }) {
   const sockets: WireSocketEvents[] = [];
   const attempts = signal(0);
   const host = createHost({
@@ -24,7 +24,7 @@ function Fixture() {
     },
   });
   const address: HostAddress = { origin: "http://fixture.invalid" };
-  if (platform.os === "android") {
+  if (props.route !== null || platform.os === "android") {
     address.relay = {
       mode: "relay-only",
       url: "ws://fixture.invalid",
@@ -41,6 +41,9 @@ function Fixture() {
         current: { token: "resume", expiresAt: Date.now() + 600_000 },
       },
     };
+  }
+  if (props.route === "ssh") {
+    address.tunnel = { url: "ws://localhost/devbox/desktop", ticket: "local" };
   }
   const greet = () =>
     sockets.at(-1)?.message(
@@ -74,6 +77,14 @@ function Fixture() {
           }}
         />
       </View>
+      <Button
+        label="Revoke"
+        onPress={() => {
+          host.pairingIssue.set("denied");
+          sockets.at(-1)?.close();
+        }}
+      />
+      <Button label="Retry" onPress={host.reconnect} />
       <Text>{`Attempts ${attempts()}`}</Text>
       <Text>{`Paused ${host.paused() ? "yes" : "no"}`}</Text>
       <Text>
@@ -92,4 +103,5 @@ function Fixture() {
   );
 }
 
-mount(() => <Fixture />);
+const route = UrlScheme.url()?.split("/").at(-1) ?? null;
+mount(() => <Fixture route={route} />);

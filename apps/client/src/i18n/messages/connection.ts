@@ -1,4 +1,37 @@
 export const connectionMessages = {
+  devboxConnect: [
+    "Open independent host (SSH first)",
+    "打开独立主机（SSH 优先）",
+  ],
+  devboxSshOnly: ["Open independent host (SSH only)", "打开独立主机（仅 SSH）"],
+  devboxForget: ["Forget pairing", "忘记配对"],
+  devboxForgetHint: [
+    "This removes the saved keys from this device. Pair again to reconnect. Revoke access on the host separately.",
+    "这会从此设备移除保存的密钥。下次连接需要重新配对。如需撤销权限，请在主机上操作。",
+  ],
+  devboxHosts: ["Paired hosts", "已配对主机"],
+  devboxSite: ["Back to this site", "返回当前站点"],
+  devboxAccess: ["Device access was denied", "设备访问被拒绝"],
+  devboxAccessHint: [
+    "Check access on the host and pair again if needed.",
+    "请检查主机上的设备授权，必要时重新配对。",
+  ],
+  devboxIdentity: ["Could not verify the host", "无法验证主机身份"],
+  devboxIdentityHint: [
+    "Verify the host identity before pairing again.",
+    "请核对主机身份后再重新配对。",
+  ],
+  devboxSshError: ["Could not connect over SSH", "SSH 连接失败"],
+  devboxSshHint: [
+    "Check SSH access, the host key and the Devbox service.",
+    "请检查 SSH 登录权限、主机指纹和 Devbox 服务。",
+  ],
+  devboxLocal: ["Back to this computer", "返回本机"],
+  devboxRelay: ["Use relay", "通过中继连接"],
+  devboxConnected: ["Current host", "当前主机"],
+  devboxOpen: ["Switch host", "切换主机"],
+  devboxStorageError: ["Could not read paired hosts", "无法读取已配对主机"],
+
   connectIncompatible: ["Incompatible protocol versions", "通信协议版本不一致"],
   connectUpdateBoth: [
     "Update Yuki and the host, then retry.",

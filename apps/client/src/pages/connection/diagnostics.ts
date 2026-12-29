@@ -1,6 +1,15 @@
+import type { PairingIssue } from "../../services/paired-connection";
 import type { HostAddress } from "../../services/host";
 
+export const pairingMessages = {
+  identity: ["devboxIdentity", "devboxIdentityHint"],
+  denied: ["devboxAccess", "devboxAccessHint"],
+  ssh: ["devboxSshError", "devboxSshHint"],
+  expired: ["connectPairingExpired", "devboxAccessHint"],
+} as const;
+
 export type ConnectionFailure =
+  | PairingIssue
   | "token"
   | "address"
   | "not-yuki"
@@ -13,6 +22,10 @@ export type ConnectionFailure =
 export async function diagnose(
   address: HostAddress,
 ): Promise<ConnectionFailure> {
+  // A private SSH route has no HTTP endpoint. Never probe a relay for SSH-only clients.
+  if (address.tunnel) {
+    return "address";
+  }
   const timeout = AbortSignal.timeout(3500);
   try {
     const url = address.relay

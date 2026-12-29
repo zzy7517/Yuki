@@ -231,7 +231,7 @@ describe("RelayBridge built-in on-demand local relay", () => {
     release();
     const first = await bridge.startLocal();
     const server = await bound;
-    const expectedUrl = `${server.wsUrl}/v1/host/control`;
+    const expectedUrl = `${server.wsUrl}/v1/host/control?hostId=${bridge.identity.relayHostId}`;
     const control = expectPresent(
       sent.mock.contexts.find(
         (socket): socket is WebSocket =>

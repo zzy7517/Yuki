@@ -10,6 +10,8 @@ interface Stoppable {
   stop(): Promise<void>;
 }
 export class HostResources {
+  lease?: { close(): void };
+  devbox?: Stoppable;
   db?: { close(): void };
   wire?: { dispose(): void };
   ssh?: SshHosts;
@@ -84,6 +86,9 @@ export class HostResources {
     await finish(async () => {
       await product?.plugins.stop();
     }, "plugins");
+    await finish(async () => {
+      await this.devbox?.stop();
+    });
     await finish(() => this.relay?.stop(), "relay");
     await finish(() => this.upgrade?.halt());
 
@@ -118,6 +123,7 @@ export class HostResources {
     }
     release(() => this.wire?.dispose());
     release(() => this.db?.close());
+    release(() => this.lease?.close());
     if (failures.length > 0) {
       throw new AggregateError(failures, "Host cleanup failed");
     }

@@ -1,3 +1,4 @@
+import { openPairedSocket } from "../src/services/paired-connection";
 import { delayedCloseSocket } from "./fixtures/delayed-close-socket";
 import { readOverWire } from "../src/services/downloads";
 import { expectPresent } from "../../../test/expect-present";
@@ -32,7 +33,7 @@ import {
   type RelayClientHelloFrame,
 } from "@yuki/relay-contract";
 import { platform } from "nsh";
-import { openAutoRelaySocket, type HostAddress } from "../src/services/host";
+import type { HostAddress } from "../src/services/host";
 import { diagnose } from "../src/pages/connection/diagnostics";
 import {
   createRelayProfileFromOffer,
@@ -222,7 +223,7 @@ test("a cancelled relay cannot discard the next attempt's pending credential", a
   });
 });
 
-test("openAutoRelaySocket suppresses stale direct socket close/message on fallback without leaking relay socket", async () => {
+test("automatic LAN routing suppresses stale direct socket close/message on fallback without leaking relay socket", async () => {
   const offer = await makeValidOffer({ mode: "auto" });
   const built = await createRelayProfileFromOffer(offer, "Auto Test");
 
@@ -235,9 +236,8 @@ test("openAutoRelaySocket suppresses stale direct socket close/message on fallba
   let openedCount = 0;
   let closedCount = 0;
 
-  const wrapper = openAutoRelaySocket(
+  const wrapper = openPairedSocket(
     built,
-    built.relay,
     {
       open: () => {
         openedCount += 1;
@@ -249,29 +249,31 @@ test("openAutoRelaySocket suppresses stale direct socket close/message on fallba
         closedCount += 1;
       },
     },
-    (_addr, events): WireSocket => {
-      directEvents = events;
-      return {
-        send: () => {},
-        close: () => {
-          directClosed += 1;
-          // Simulate a socket that fires close synchronously when closed during fallback.
-          events.close();
-        },
-      };
+    {
+      direct: (_addr, events): WireSocket => {
+        directEvents = events;
+        return {
+          send: () => {},
+          close: () => {
+            directClosed += 1;
+            // Simulate a socket that fires close synchronously when closed during fallback.
+            events.close();
+          },
+        };
+      },
+      dial: (_profile, events): WireSocket => {
+        relayEvents = events;
+        return {
+          send: (text) => {
+            relaySent.push(text);
+          },
+          close: () => {
+            relayClosed += 1;
+          },
+        };
+      },
+      fallbackMs: 25,
     },
-    (_profile, events): WireSocket => {
-      relayEvents = events;
-      return {
-        send: (text) => {
-          relaySent.push(text);
-        },
-        close: () => {
-          relayClosed += 1;
-        },
-      };
-    },
-    25,
   );
 
   // Wait for auto-mode fallback timer to fire.
@@ -432,7 +434,7 @@ test("createUpgradeWatch restarts probe when relay mode or relay URL changes on 
   );
 });
 
-test("openRelaySocket automatically rotates expiring resume credentials over E2EE and commits current + grace", async () => {
+test("openRelaySocket rotates expiring credentials and recovers a lost SSH pairing receipt with the same device key", async () => {
   const hostX = await generateX25519KeyPair();
   const hostEd = await generateEd25519KeyPair();
   const hostXSer = await exportKeyPair(hostX);
@@ -475,7 +477,7 @@ test("openRelaySocket automatically rotates expiring resume credentials over E2E
     readonly #listeners = new Map<string, Array<(ev: unknown) => void>>();
     #hostSession: E2eeSession | undefined;
 
-    constructor(_url: string) {
+    constructor(readonly url: string) {
       queueMicrotask(() => {
         this.#emit("open", {});
       });
@@ -505,7 +507,11 @@ test("openRelaySocket automatically rotates expiring resume credentials over E2E
     async #handleClientSend(data: string | Uint8Array) {
       if (typeof data === "string") {
         const frame = JSON.parse(data) as RelayClientAuthFrame;
-        expect(frame.credential).toBe(oldCurrentToken);
+        expect(frame.credential).toBe(
+          this.url.startsWith("ws://localhost/")
+            ? "local-grant"
+            : oldCurrentToken,
+        );
         const hostEph = await generateX25519KeyPair();
         const e2eeReady: E2eeReady = {
           v: E2EE_VERSION,
@@ -631,6 +637,45 @@ test("openRelaySocket automatically rotates expiring resume credentials over E2E
       await sha256B64Url(expectPresent(committed.resumeBundle.current).token),
     ).toBe(rotatedTokenHash);
     expect(committed.resumeBundle.grace?.token).toBe(oldCurrentToken);
+
+    // Lose the initial SSH receipt after registration. The fake Host above
+    // verifies a device signature and rejects a second pairing attempt.
+    const pending = { reqId: "lost", token: "pending", createdAt: now };
+    const unconfirmed = {
+      ...initialProfile,
+      pair: {
+        pairNonce: "spent",
+        inviteToken: "",
+        inviteExpiresAt: now - 1,
+        deviceName: "desktop",
+      },
+      resumeBundle: { pending },
+    };
+    const recovered: RelayHostProfile[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const ssh = openRelaySocket(
+        unconfirmed,
+        {
+          open() {
+            resolve();
+            ssh.close();
+          },
+          message() {},
+          close() {
+            reject(new Error("SSH recovery failed"));
+          },
+        },
+        {
+          tunnel: { url: "ws://localhost/devbox/one", ticket: "local-grant" },
+          onProfileChange(next) {
+            recovered.push(next);
+          },
+        },
+      );
+    });
+    expect(recovered).toEqual([
+      { ...initialProfile, resumeBundle: { pending } },
+    ]);
   });
 });
 
@@ -781,4 +826,150 @@ test("createUpgradeWatch polls upgrade.status over Wire for relayed hosts and di
       watch.start(null);
     },
   );
+});
+
+test("Devbox redirects once on network refusal and ignores late SSH events, never on authentication or after attach", async () => {
+  const {
+    relay: { pair: _pair, ...profile },
+  } = await createRelayProfileFromOffer(await makeValidOffer());
+  const tunnel = { ticket: "local-only", url: "ws://localhost/devbox/one" };
+  for (const [code, attached, redirect, reason, issue] of [
+    [4410, false, true, "", undefined],
+    [4401, false, false, "ssh_auth", "ssh"],
+    [4401, false, false, "ssh_timeout", undefined],
+    [4401, false, false, "unknown_credential", "denied"],
+    [4401, false, false, "host_key_mismatch", "identity"],
+    [4401, false, false, "invite_cooldown", undefined],
+    [4401, false, false, "credential_expired", "expired"],
+    [4401, true, false, "device_revoked", "denied"],
+    [4410, true, false, "", undefined],
+  ] as const) {
+    const calls: string[] = [];
+    const issues: string[] = [];
+    const attempts: WireSocketEvents[] = [];
+    const codes: ((value: number | null, reason: string) => void)[] = [];
+    const socket = openPairedSocket(
+      { origin: "https://fixture.invalid", relay: profile, tunnel },
+      {
+        open() {
+          calls.push("open");
+        },
+        message(value) {
+          calls.push(value);
+        },
+        close() {
+          calls.push("close");
+        },
+      },
+      {
+        direct() {
+          throw new Error("unexpected LAN attempt");
+        },
+        onIssue(value) {
+          issues.push(value);
+        },
+        dial: (_profile, events, options) => {
+          attempts.push(events);
+          if (options?.onCloseCode) {
+            codes.push(options.onCloseCode);
+          }
+          const target = options?.tunnel ? "ssh" : "relay";
+          calls.push(target);
+          return {
+            send(text) {
+              calls.push(target + text);
+            },
+            close() {},
+          };
+        },
+      },
+    );
+    const ssh = expectPresent(attempts[0]);
+    if (attached) {
+      ssh.open();
+    }
+    expectPresent(codes[0])(code, reason);
+    ssh.close();
+    expectPresent(codes[0])(4401, "device_revoked");
+    expect(issues).toEqual(issue ? [issue] : []);
+    ssh.message("late");
+    ssh.close();
+    if (redirect) {
+      expectPresent(attempts[1]).open();
+      socket.send("write");
+      expect(calls).toEqual(["ssh", "relay", "open", "relaywrite"]);
+    } else {
+      expect(calls).toEqual(
+        attached ? ["ssh", "open", "close"] : ["ssh", "close"],
+      );
+    }
+    socket.close();
+  }
+});
+
+test("a rejected current credential still permits a grace retry", async () => {
+  const {
+    relay: { pair: _pair, ...base },
+  } = await createRelayProfileFromOffer(await makeValidOffer());
+  const expiresAt = Date.now() + 600_000;
+  const profile = {
+    ...base,
+    resumeBundle: {
+      current: { token: "current", expiresAt },
+      grace: { token: "grace", expiresAt },
+    },
+  };
+  const { DelayedSocket, listening } = delayedCloseSocket();
+  await withPatchedWebSocket(DelayedSocket, async () => {
+    const reasons: string[] = [];
+    openRelaySocket(
+      profile,
+      { open() {}, message() {}, close() {} },
+      {
+        onCloseCode: (_code, reason) => {
+          reasons.push(reason);
+        },
+      },
+    );
+    const closed = await listening;
+    closed({ code: 4401, reason: "unknown_credential" });
+    expect(selectDialCredential(profile)?.candidateKind).toBe("grace");
+    expect(reasons).toEqual(["retry_credential"]);
+  });
+});
+
+test("unconfirmed SSH pairing tries the stored identity before spending the nonce again", async () => {
+  const { relay } = await createRelayProfileFromOffer(await makeValidOffer());
+  const profile = {
+    ...relay,
+    resumeBundle: beginRotation(
+      {},
+      { reqId: "req", token: "pending", createdAt: Date.now() },
+    ),
+  };
+  for (const reason of ["device_revoked", "unknown_direct_device"]) {
+    const { DelayedSocket, listening } = delayedCloseSocket();
+    const updates: RelayHostProfile[] = [];
+    await withPatchedWebSocket(DelayedSocket, async () => {
+      openRelaySocket(
+        profile,
+        { open() {}, message() {}, close() {} },
+        {
+          tunnel: { ticket: "ticket", url: "ws://localhost/devbox/one" },
+          onProfileChange: (next) => {
+            updates.push(next);
+          },
+        },
+      );
+      const closed = await listening;
+      closed({ code: 4401, reason });
+    });
+    expect(updates.length).toBe(reason === "device_revoked" ? 0 : 1);
+    if (reason === "unknown_direct_device") {
+      const next = expectPresent(updates[0]);
+      expect(next.deviceId).toBe(profile.deviceId);
+      expect(next.resumeBundle.pending).toBeUndefined();
+      expect(next.pair).toEqual(profile.pair);
+    }
+  }
 });

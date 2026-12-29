@@ -6,6 +6,9 @@ export interface HostAddress {
   local?: boolean;
   /** Present when connecting via Yuki Relay (LAN same-Wi-Fi or public VPS). */
   relay?: RelayHostProfile;
+  /** The saved SSH target is local to this desktop. Never persist its temporary grant. */
+  sshHostId?: string;
+  tunnel?: { url: string; ticket: string };
 }
 
 const RELAY_PLACEHOLDER_ORIGIN =
@@ -99,11 +102,30 @@ export function hostDisplayHost(
   }
 }
 
-function isSecureWebUrl(pageUrl: string): boolean {
+export function canUsePairings(options: {
+  os: string;
+  pageUrl?: string | null;
+  secureContext?: boolean | undefined;
+}): boolean {
+  if (options.os !== "web") {
+    return true;
+  }
+  const { pageUrl, secureContext } = options;
+  if (
+    pageUrl === undefined ||
+    pageUrl === null ||
+    pageUrl === "" ||
+    secureContext === false
+  ) {
+    return false;
+  }
   try {
     const parsed = new URL(pageUrl);
     if (parsed.protocol === "https:") {
       return true;
+    }
+    if (parsed.protocol !== "http:") {
+      return false;
     }
     const host = parsed.hostname.replaceAll(/^\[|\]$/gu, "").toLowerCase();
     return (
@@ -136,18 +158,8 @@ export function shouldPersistHostAddress(
     return false;
   }
   if (address.relay) {
-    if (options.os === "web") {
-      if (options.secureContext === false) {
-        return false;
-      }
-      if (
-        options.pageUrl !== undefined &&
-        options.pageUrl !== null &&
-        options.pageUrl !== "" &&
-        !isSecureWebUrl(options.pageUrl)
-      ) {
-        return false;
-      }
+    if (!canUsePairings(options)) {
+      return false;
     }
     return Boolean(
       options.hasConnected ||

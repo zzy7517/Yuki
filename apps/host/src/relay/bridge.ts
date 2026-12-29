@@ -12,6 +12,8 @@ import {
   type LocalRelay,
 } from "./lan";
 import { WebSocket } from "ws";
+import type { DevboxOffer } from "@yuki/client-contracts";
+import { transport } from "@yuki/native/transport";
 import {
   buildHostProofTranscript,
   encodePairingOffer,
@@ -21,6 +23,7 @@ import {
   RelayCloseCode,
   sha256B64Url,
   signEd25519,
+  type E2eeHello,
   type HostToRelayControl,
   type PairingOfferV2,
   type RelayRouteMode,
@@ -171,6 +174,8 @@ export class RelayBridge {
       push: (): void => {
         this.#push();
       },
+      relayUrl: (): string | undefined =>
+        this.#status === "connected" ? this.#config?.url : undefined,
       connected: (): boolean => this.#controlWs?.readyState === WebSocket.OPEN,
       controlRequest: this.#controlRequest.bind(this),
     });
@@ -228,6 +233,24 @@ export class RelayBridge {
       bridge.#connectControl();
     }
     return bridge;
+  }
+
+  directOffer(): DevboxOffer {
+    const expiresAt = Date.now() + RELAY_LIMITS.inviteTtlMs;
+    return {
+      relayHostId: this.#identity.relayHostId,
+      hostX25519PubB64: this.#identity.hostX25519PubB64,
+      hostEd25519PubB64: this.#identity.hostEd25519PubB64,
+      hostName: pairingHost(this.#hostPort, this.#hostHostname, false).hostName,
+      pairNonce: this.#legs.issuePairNonce(expiresAt, true),
+      expiresAt,
+      relayEpoch: this.#relayEpoch,
+      url: this.#config?.url ?? "",
+    };
+  }
+
+  async acceptDirect(ws: WebSocket, hello: E2eeHello): Promise<void> {
+    await this.#legs.acceptDirect(ws, hello, this.#relayEpoch);
   }
 
   get identity(): HostRelayIdentity {
@@ -652,7 +675,9 @@ export class RelayBridge {
 
     const config = this.#config;
     const dialUrl = config.connectUrl ?? config.url;
-    const ws = new WebSocket(`${dialUrl}/v1/host/control`);
+    const ws = new WebSocket(
+      `${dialUrl}/v1/host/control?hostId=${encodeURIComponent(this.#identity.relayHostId)}`,
+    );
     this.#controlWs = ws;
 
     ws.once("open", () => {
@@ -746,6 +771,7 @@ export class RelayBridge {
         this.#pingIntervalMs = msg.pingIntervalMs;
         this.#silentTimeoutMs = msg.silentTimeoutMs;
         this.#status = "connected";
+        this.#legs.relayAvailable();
         this.#error = null;
         this.#connectedSince = Date.now();
         this.#startLiveness(ws);
@@ -825,7 +851,13 @@ export class RelayBridge {
       if (this.#controlWs !== ws || ws.readyState !== WebSocket.OPEN) {
         return;
       }
-      if (Date.now() - this.#lastControlHeardAt > this.#silentTimeoutMs) {
+      if (
+        transport.yuki_relay_tick(
+          Date.now() - this.#lastControlHeardAt,
+          0,
+          this.#silentTimeoutMs,
+        ) === 2
+      ) {
         ws.close(RelayCloseCode.PeerGone, "relay_silent");
         return;
       }
@@ -865,21 +897,11 @@ export class RelayBridge {
     }
     this.#push();
 
-    // Pacing: exponential backoff capped at 5 min + random spread to avoid thundering herd.
-    const spreadMax =
-      code === RelayCloseCode.Draining
-        ? 10_000
-        : code === RelayCloseCode.BadCredential
-          ? 2_000
-          : 3_000;
-    const base = Math.min(
-      5 * 60_000,
-      1000 * 2 ** Math.min(this.#reconnectAttempts - 1, 9),
+    const delay = transport.yuki_retry(
+      this.#reconnectAttempts,
+      code,
+      Math.random(),
     );
-    const delay =
-      this.#reconnectAttempts === 1
-        ? Math.floor(Math.random() * Math.min(spreadMax, 1500))
-        : Math.min(5 * 60_000, Math.floor(base + Math.random() * spreadMax));
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = undefined;
       this.#connectControl();
