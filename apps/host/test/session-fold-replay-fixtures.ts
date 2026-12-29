@@ -23,7 +23,6 @@ import {
   streamDrawn,
 } from "@yuki/client-contracts";
 import { expect } from "vitest";
-import { expectPresent } from "../../../test/expect-present";
 import { replyOf } from "../src/conversations/reply";
 import { type CommittedUsage, Fold, type RunEnd } from "../src/sessions/fold";
 import { type SessionRecord, SessionStore } from "../src/sessions/store";
@@ -601,5 +600,9 @@ export function insertReplaySession(
     ...overrides,
   };
   sessions.insert(record);
-  return expectPresent(sessions.get(record.id));
+  const stored = sessions.get(record.id);
+  if (stored === undefined) {
+    throw new Error(`Inserted replay session ${record.id} was not found`);
+  }
+  return stored;
 }
