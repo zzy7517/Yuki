@@ -57,7 +57,7 @@ export {
   automaticTarget,
   parseRemoteRefs,
   selectAutomaticComparisonTarget,
-} from "./workspace-comparison";
+} from "./workspace-comparison-rules";
 export {
   COUNT_LINES_MAX,
   countFileLinesLocal,

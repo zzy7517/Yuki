@@ -10,6 +10,7 @@ export {
   gitStatus as readStatusOutput,
   gitNumstat as parseNumstat,
 } from "@yuki/native";
+export { rowsOf } from "./workspace-comparison-rules";
 
 export const CHANGES_MAX = 1000;
 export const UNCOUNTED_MAX = 200;
@@ -24,14 +25,6 @@ export function workspaceStatusArgs(paths?: readonly string[]): string[] {
     "--",
     ...(paths ?? ["."]),
   ];
-}
-
-export function rowsOf(out: string): string[] {
-  const rows = out.split("\n");
-  if (rows.at(-1) === "") {
-    rows.pop();
-  }
-  return rows;
 }
 
 export interface LineCount {

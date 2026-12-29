@@ -1,25 +1,34 @@
 import {
-  formatComparisonSnapshot,
   type WorkspaceComparison,
   type WorkspaceChangeView,
 } from "@yuki/client-contracts";
-import { isTaskBranchName, taskNumberFromBranch } from "./branches";
-import { isValidBranchRef } from "./remote-git";
 
 import type {
   WorkspaceGitResult,
-  ComparisonOptions,
   WorkspaceStatusRequest,
   WorkspaceOpsDeps,
 } from "./workspace-types";
 import {
   CHANGES_MAX,
-  rowsOf,
   parseAheadBehind,
   parseRawAndNumstat,
 } from "./workspace-output";
+import {
+  REMOTE_PREFIX,
+  chooseComparisonTarget,
+  classifyComparisonHead,
+  classifyComparisonState,
+  classifyMergeBase,
+  needsTreeComparison,
+  parseRemoteRefs,
+  resolveComparisonTarget,
+  rowsOf,
+  selectFetchRemote,
+  type ComparisonRange,
+} from "./workspace-comparison-rules";
 
-const REMOTE_PREFIX = "refs/remotes/";
+export type { ComparisonRange } from "./workspace-comparison-rules";
+
 export const COMPARE_DIFF_ARGS = [
   "diff",
   "--no-ext-diff",
@@ -27,138 +36,6 @@ export const COMPARE_DIFF_ARGS = [
   "--no-color",
   "--find-renames",
 ] as const;
-
-export function parseRemoteRefs(out: string): {
-  refs: Map<string, string>;
-  defaults: Map<string, string>;
-} {
-  const refs = new Map<string, string>();
-  const defaults = new Map<string, string>();
-  for (const row of rowsOf(out)) {
-    const [ref, oid, link] = row.split("\t");
-    if (ref === undefined || ref === "") {
-      continue;
-    }
-    const name = ref.slice(REMOTE_PREFIX.length);
-    if (link !== undefined && link !== "") {
-      defaults.set(name, link.slice(REMOTE_PREFIX.length));
-    } else if (oid !== undefined && oid !== "" && !name.endsWith("/HEAD")) {
-      refs.set(name, oid);
-    }
-  }
-  return { refs, defaults };
-}
-
-export function automaticTarget(
-  available: ReturnType<typeof parseRemoteRefs>,
-  base: string | null | undefined,
-): string | null {
-  return selectAutomaticComparisonTarget(available, { base });
-}
-
-/**
- * Shared automatic comparison branch selector used by both host and remote daemon.
- * Aligns with the project's default remote branch (`defaultBranch` / `origin/HEAD` / `<remote>/HEAD`
- * / `origin/main` / `origin/master`) ahead of non-explicit recorded base hints, and never lets a
- * task branch hijack the automatic baseline.
- */
-export function selectAutomaticComparisonTarget(
-  available: {
-    readonly refs: ReadonlyMap<string, string>;
-    readonly defaults: ReadonlyMap<string, string>;
-  },
-  options?: {
-    readonly remoteName?: string | undefined;
-    readonly defaultBranch?: string | null | undefined;
-    readonly base?: string | null | undefined;
-    readonly explicitBase?: boolean | undefined;
-    readonly taskBranchPrefix?: string | undefined;
-  },
-): string | null {
-  const { defaults } = available;
-  const remote = options?.remoteName;
-  const refs =
-    remote !== undefined && remote !== ""
-      ? new Map(
-          [...available.refs].filter(([name]) => name.startsWith(`${remote}/`)),
-        )
-      : available.refs;
-  const branchOfRef = (name: string): string =>
-    available.refs.has(name) ? name.slice(name.indexOf("/") + 1) : name;
-  // An explicit or configured branch may share the task prefix. Legacy task references
-  // still encode a dependency in the branch name.
-  const baseline = (raw: string | null | undefined): string | undefined => {
-    const name = raw?.trim().replace(/^refs\/(heads|remotes)\//u, "") ?? "";
-    return name !== "" && taskNumberFromBranch(branchOfRef(name)) === undefined
-      ? name
-      : undefined;
-  };
-  const expand = (name: string | undefined): string[] => {
-    if (name === undefined || name === "") {
-      return [];
-    }
-    const list = [name];
-    if (refs.has(name)) {
-      return list;
-    }
-    const originCandidate = `origin/${name}`;
-    list.push(originCandidate);
-    for (const ref of refs.keys()) {
-      if (ref === originCandidate) {
-        continue;
-      }
-      const slash = ref.indexOf("/");
-      if (slash > 0 && ref.slice(slash + 1) === name) {
-        list.push(ref);
-      }
-    }
-    return list;
-  };
-  const hint = baseline(options?.base);
-  if (options?.explicitBase === true && hint !== undefined) {
-    const explicit = available.refs.has(hint)
-      ? hint
-      : expand(hint).find((name) => refs.has(name));
-    if (explicit !== undefined && explicit !== "") {
-      return explicit;
-    }
-  }
-  const configured = baseline(options?.defaultBranch);
-  if (configured !== undefined && configured !== "") {
-    return expand(configured).find((name) => refs.has(name)) ?? null;
-  }
-  const isTaskBranchRefName = (name: string): boolean =>
-    isTaskBranchName(branchOfRef(name), options?.taskBranchPrefix);
-  const safeHint =
-    hint !== undefined && !isTaskBranchRefName(hint) ? hint : undefined;
-  const candidates = [
-    defaults.get(`${remote ?? "origin"}/HEAD`),
-    ...defaults.values(),
-    "origin/main",
-    "origin/master",
-    ...[...refs.keys()].filter((name) => /^[^/]+\/(main|master)$/u.test(name)),
-    ...(safeHint !== undefined && safeHint !== "" ? expand(safeHint) : []),
-  ];
-  const chosen = candidates.find(
-    (name): name is string =>
-      name !== undefined &&
-      name !== "" &&
-      refs.has(name) &&
-      !isTaskBranchRefName(name),
-  );
-  if (chosen !== undefined && chosen !== "") {
-    return chosen;
-  }
-  const nonTask = [...refs.keys()].filter((name) => !isTaskBranchRefName(name));
-  return nonTask.length === 1 ? (nonTask[0] ?? null) : null;
-}
-
-function chooseTarget(
-  available: ReturnType<typeof parseRemoteRefs>,
-  req: ComparisonOptions,
-): string | null {
-  return req.savedComparison ?? selectAutomaticComparisonTarget(available, req);
-}
 
 async function readRemoteRefs(
   req: WorkspaceStatusRequest,
@@ -199,6 +76,7 @@ export async function comparisonInputs(
   ]);
   return compared;
 }
+
 const FETCH_LIMIT_MS = 60_000;
 const inFlightFetches = new Map<string, Promise<"fetched" | "failed">>();
 
@@ -216,24 +94,11 @@ async function fetchRemoteLocal(
   if (!remotesReply.ok) {
     throw new Error(`remote: ${remotesReply.said}`);
   }
-  const remotes = rowsOf(remotesReply.stdout).filter((name) =>
-    /^[\w.][\w.-]*$/u.test(name),
-  );
-  let remote = remotes.includes("origin") ? "origin" : remotes[0];
-  if (target !== null && target !== "") {
-    remote = remotes.find((name) => target.startsWith(`${name}/`));
-  } else if (remoteName !== undefined && remoteName !== "") {
-    remote = remotes.find((name) => name === remoteName);
-  }
-  if (remote === undefined || remote === "") {
+  const selected = selectFetchRemote(remotesReply.stdout, target, remoteName);
+  if (selected === undefined) {
     return false;
   }
-  const targetBranch =
-    target !== null && target !== "" ? target.slice(remote.length + 1) : null;
-  const safeBranch =
-    targetBranch !== null && isValidBranchRef(targetBranch)
-      ? targetBranch
-      : null;
+  const { remote, safeBranch } = selected;
   const refspec = (branch: string): string =>
     `+refs/heads/${branch}:${REMOTE_PREFIX}${remote}/${branch}`;
   const fetched = await deps.git(
@@ -289,7 +154,7 @@ export async function refreshRemoteLocal(
         throw new Error(`for-each-ref: ${refsReply.said}`);
       }
       const available = parseRemoteRefs(refsReply.stdout);
-      const target = chooseTarget(available, req);
+      const target = chooseComparisonTarget(available, req);
       const fetched = await fetchRemoteLocal(
         req.root,
         target,
@@ -321,13 +186,6 @@ interface ComparisonInputs {
   headReply: WorkspaceGitResult;
 }
 
-export interface ComparisonRange {
-  readonly head: string;
-  readonly base: string;
-  readonly oid: string;
-  readonly snapshot: string;
-}
-
 function initialComparison(
   req: WorkspaceStatusRequest,
   freshness: WorkspaceComparison["freshness"],
@@ -350,22 +208,19 @@ async function comparisonRange(
     throw new Error(`for-each-ref: ${refsReply.said}`);
   }
   const available = parseRemoteRefs(refsReply.stdout);
-  const target = chooseTarget(available, req);
+  const { branches, target, oid } = resolveComparisonTarget(available, req);
   view.target = target;
-  view.branches = [...available.refs.keys()];
-  const oid =
-    target !== null && target !== "" ? available.refs.get(target) : undefined;
+  view.branches = branches;
   if (oid === undefined || oid === "" || target === null || target === "") {
     view.state = "missing";
     return undefined;
   }
   view.targetOid = oid;
-  if (!headReply.ok) {
-    view.state =
-      headReply.said === "reading HEAD (exit 1)" ? "unborn" : "error";
+  const headResult = classifyComparisonHead(headReply);
+  if (!headResult.ok) {
+    view.state = headResult.state;
     return undefined;
   }
-  const head = headReply.stdout.trim();
   const fork = await deps.git(
     [
       "--literal-pathspecs",
@@ -373,31 +228,20 @@ async function comparisonRange(
       "merge-base",
       "--all",
       oid,
-      head,
+      headResult.head,
     ],
     req.root,
     "finding common ancestor",
   );
-  if (!fork.ok) {
-    view.state =
-      fork.said === "finding common ancestor (exit 1)" ? "unrelated" : "error";
-    return undefined;
-  }
-
-  const bases = rowsOf(fork.stdout);
-  const base = bases[0];
-  if (bases.length !== 1 || base === undefined) {
-    if (bases.length > 1) {
-      view.cause = "crossed";
+  const mergeBase = classifyMergeBase(fork, target, oid, headResult.head);
+  if (!mergeBase.ok) {
+    view.state = mergeBase.state;
+    if (mergeBase.cause !== undefined) {
+      view.cause = mergeBase.cause;
     }
     return undefined;
   }
-  return {
-    base,
-    head,
-    oid,
-    snapshot: formatComparisonSnapshot({ target, oid, base, head }),
-  };
+  return mergeBase.range;
 }
 
 export async function resolveComparisonRange(
@@ -456,16 +300,18 @@ export async function compareWorkspace(
   const view = initialComparison(req, freshness);
   try {
     const range = await comparisonRange(inputs, view);
-    if (!range) {
+    if (!range || view.target === null) {
       return { comparison: view };
     }
     const { head, base, oid, snapshot } = range;
-    const mightBeDiverged =
-      view.freshness !== "failed" &&
-      Boolean(branch) &&
-      branch !== view.target?.slice(view.target.indexOf("/") + 1) &&
-      base !== head &&
-      base !== oid;
+    const mightBeDiverged = needsTreeComparison({
+      freshness: view.freshness,
+      branch,
+      target: view.target,
+      base,
+      head,
+      oid,
+    });
 
     // Wave 3: compute committed changes, ahead/behind counts, and tree comparison in parallel.
     const [committedChanges, treesReply, countsReply] = await Promise.all([
@@ -510,28 +356,24 @@ export async function compareWorkspace(
       changes: committedChanges.slice(0, CHANGES_MAX),
       truncated: committedChanges.length > CHANGES_MAX,
     };
-    if (view.freshness === "failed") {
-      view.state = "error";
-    } else if (branch === null || branch === "") {
-      view.state = "detached";
-    } else if (branch === view.target?.slice(view.target.indexOf("/") + 1)) {
-      view.state = "same";
-    } else if (base === head) {
-      view.state = "merged";
-    } else if (base === oid) {
-      view.state = "ahead";
-    } else {
-      view.state = "diverged";
-      if (committedChanges.length > 0 && treesReply) {
-        if (!treesReply.ok) {
-          throw new Error(`rev-parse: ${treesReply.said}`);
-        }
-        const trees = rowsOf(treesReply.stdout);
-        if (trees.length === 2 && trees[0] === trees[1]) {
-          view.state = "equivalent";
-        }
+    let treesEqual = false;
+    if (committedChanges.length > 0 && treesReply) {
+      if (!treesReply.ok) {
+        throw new Error(`rev-parse: ${treesReply.said}`);
       }
+      const trees = rowsOf(treesReply.stdout);
+      treesEqual = trees.length === 2 && trees[0] === trees[1];
     }
+    view.state = classifyComparisonState({
+      freshness: view.freshness,
+      branch,
+      target: view.target,
+      base,
+      head,
+      oid,
+      hasCommittedChanges: committedChanges.length > 0,
+      treesEqual,
+    });
     if (view.state !== "error") {
       return {
         comparison: view,
