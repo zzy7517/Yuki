@@ -604,6 +604,174 @@ test "main-checkout symlink pointing back into worktree is still at-risk under k
     }
 }
 
+test "pre-delete live re-check aborts on mid-status replacement, mid-status reclaim, and tightened retention policy" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ws-predelete")?
+        defer tmp.close_quiet()
+        let repo = std.path.join(tmp.path(), "repo")
+        let wt1 = std.path.join(tmp.path(), "task-reclaim")
+        let wt2 = std.path.join(tmp.path(), "task-replace")
+        let wt2_moved = std.path.join(tmp.path(), "task-replace-moved")
+        let wt3 = std.path.join(tmp.path(), "task-policy")
+        ws_test_init_repo(repo)?
+        ws_test_git(repo, ["worktree", "add", "-qb", "yuki/task-reclaim", wt1.clone()])?
+        ws_test_git(repo, ["worktree", "add", "-qb", "yuki/task-replace", wt2.clone()])?
+        ws_test_git(repo, ["worktree", "add", "-qb", "yuki/task-policy", wt3.clone()])?
+        ws_test_write(std.path.join(wt3, ".env.local"), "KEEP_ME=1\n")?
+
+        let guard = WsCleanupGuard.new()
+
+        // 1. Re-claimed mid-status (snapshot 1 = unclaimed, snapshot 2 = claimed by task-new):
+        //    MUST abort as AbortedReclaimed BEFORE calling `git worktree remove`!
+        let calls1: u64 = 0
+        let req1 = WsTakeRequest {
+            task_id: "task-reclaim",
+            directory_id: "dir-1",
+            worktree_path: wt1.clone(),
+            project_path: .Some(repo.clone()),
+            expected_dir_identity: ws_directory_identity(wt1),
+            discard_changes: true,
+            keep_ignored_files: false,
+            delete_branch: false,
+            branch: .Some("yuki/task-reclaim"),
+        }
+        let out1 = ws_safe_take_away_worktree_live(
+            mut guard,
+            req1,
+            { =>
+                calls1 += 1
+                if calls1 == 1 {
+                    WsLivePreDeleteSnapshot { claims: [], keep_ignored_files: false, discard_changes: true }
+                } else {
+                    WsLivePreDeleteSnapshot {
+                        claims: [
+                            WsClaim { task_id: "task-new", directory_id: "dir-1", path: wt1.clone(), finished: false, running: true },
+                        ],
+                        keep_ignored_files: false,
+                        discard_changes: true,
+                    }
+                }
+            },
+            15_000,
+        )?
+        assert calls1 == 2 && out1 == .AbortedReclaimed
+        assert std.sys.Fs.exists(wt1)?
+
+        // 2. Directory replaced mid-status (even with expected_dir_identity = .None, pinned dev:ino catches swap!):
+        let calls2: u64 = 0
+        let req2 = WsTakeRequest {
+            task_id: "task-replace",
+            directory_id: "dir-1",
+            worktree_path: wt2.clone(),
+            project_path: .Some(repo.clone()),
+            expected_dir_identity: .None,
+            discard_changes: true,
+            keep_ignored_files: false,
+            delete_branch: false,
+            branch: .Some("yuki/task-replace"),
+        }
+        let out2 = ws_safe_take_away_worktree_live(
+            mut guard,
+            req2,
+            { =>
+                calls2 += 1
+                if calls2 == 2 {
+                    // Simulate directory replacement during `git status`!
+                    std.sys.Fs.rename(wt2, wt2_moved) ?? ()
+                    std.sys.Fs.make_dir_all(wt2) ?? ()
+                    ws_test_write(std.path.join(wt2, "draft.txt"), "new-draft\n") ?? ()
+                }
+                WsLivePreDeleteSnapshot { claims: [], keep_ignored_files: false, discard_changes: true }
+            },
+            15_000,
+        )?
+        assert calls2 == 2 && out2 == .AbortedIdentityChanged
+        assert std.sys.Fs.exists(std.path.join(wt2, "draft.txt"))?
+
+        // 3. Retention policy tightened mid-status (`keep_ignored_files` flips false -> true):
+        let calls3: u64 = 0
+        let req3 = WsTakeRequest {
+            task_id: "task-policy",
+            directory_id: "dir-1",
+            worktree_path: wt3.clone(),
+            project_path: .Some(repo.clone()),
+            expected_dir_identity: ws_directory_identity(wt3),
+            discard_changes: true,
+            keep_ignored_files: false,
+            delete_branch: false,
+            branch: .Some("yuki/task-policy"),
+        }
+        let out3 = ws_safe_take_away_worktree_live(
+            mut guard,
+            req3,
+            { =>
+                calls3 += 1
+                WsLivePreDeleteSnapshot {
+                    claims: [],
+                    keep_ignored_files: calls3 >= 2,
+                    discard_changes: true,
+                }
+            },
+            15_000,
+        )?
+        match out3 {
+            .KeptIgnoredFiles { count, sample_paths, complete } => {
+                assert count == 1 && complete && sample_paths.len() == 1 && sample_paths[0] == ".env.local"
+            },
+            _ => assert false,
+        }
+        assert std.sys.Fs.exists(std.path.join(wt3, ".env.local"))?
+    }
+}
+
+test "non-timeout pipe read failure and incomplete ignored listing fail closed" {
+    // Only TimedOut / WouldBlock may retry; BrokenPipe / Invalid / EIO MUST fail (never clean EOF).
+    let timed_out = std.sys.IoError { kind: .TimedOut, path: "" }
+    let would_block = std.sys.IoError { kind: .WouldBlock, path: "" }
+    let broken_pipe = std.sys.IoError { kind: .BrokenPipe, path: "" }
+    let eio = std.sys.IoError { kind: .Other { code: 5 }, path: "" }
+    let invalid = std.sys.IoError { kind: .Invalid, path: "" }
+    assert ws_pipe_read_action(timed_out) == .Retry
+    assert ws_pipe_read_action(would_block) == .Retry
+    assert ws_pipe_read_action(broken_pipe) == .Fail
+    assert ws_pipe_read_action(eio) == .Fail
+    assert ws_pipe_read_action(invalid) == .Fail
+
+    // Non-empty `ls-files -z` stream without trailing NUL byte MUST mark truncated=true (fail closed).
+    let trunc_raw = std.bytes.Bytes.new()
+    trunc_raw.push_str("node_modules/\u{0}partial-entry-no-nul")
+    let trunc = ws_filter_ignored_z(trunc_raw.view_of(), 500)
+    assert trunc.truncated
+
+    // Non-git directory causes `ls-files` to fail -> `ws_at_risk_ignored_files` returns complete=false
+    // and `ws_safe_take_away_worktree` refuses deletion (`.KeptUnreadable`).
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ws-failclosed")?
+        defer tmp.close_quiet()
+        let plain = std.path.join(tmp.path(), "not-a-repo")
+        std.sys.Fs.make_dir_all(plain)?
+        ws_test_write(std.path.join(plain, "keep.txt"), "safe\n")?
+
+        let risk = ws_at_risk_ignored_files(plain, .None, 15_000)?
+        assert !risk.complete && risk.count == 0
+
+        let guard = WsCleanupGuard.new()
+        let req = WsTakeRequest {
+            task_id: "task-plain",
+            directory_id: "dir-1",
+            worktree_path: plain.clone(),
+            project_path: .None,
+            expected_dir_identity: ws_directory_identity(plain),
+            discard_changes: true,
+            keep_ignored_files: true,
+            delete_branch: false,
+            branch: .None,
+        }
+        assert ws_safe_take_away_worktree(mut guard, req, [], 15_000)? == .KeptUnreadable
+        assert std.sys.Fs.exists(std.path.join(plain, "keep.txt"))?
+    }
+}
+
 test "end-to-end workspace probe runs cleanly in isolated temp directory" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-ws-probe")?

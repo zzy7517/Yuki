@@ -189,3 +189,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 136  | 2026-12-29 | [会话重连后旧释放、审批和用量仍可能生效](136-session-replay.md)                                                                        | 原生服务审查      |
 | 137  | 2026-12-29 | [迟到的驱动控制请求会影响后续轮次和重开的会话](137-driver-turn-ownership.md)                                                           | 原生服务审查      |
 | 138  | 2026-12-29 | [Broker 启动和退出时误删套接字路径上的普通文件](138-broker-socket-owner.md)                                                            | 原生服务审查      |
+| 143  | 2026-12-29 | [清理工作树在 Git 检查期间被替换或重认领时仍会发起删除，非超时管道读错被当成正常 EOF](143-t05-worktree-predelete-recheck.md)           | Wave 3 T05 审查   |
