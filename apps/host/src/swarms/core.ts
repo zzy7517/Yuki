@@ -69,7 +69,6 @@ export const SWARM_TIMINGS = {
   startGraceMs: 90_000,
   ownTurnMs: 30_000,
   reviveCooldownMs: 120_000,
-  doneCutoffMs: 3_600_000,
   stallSilenceMs: 180_000,
   stallRepeatMs: 600_000,
   stallMax: 3,
@@ -196,7 +195,10 @@ export function stripRuntimeModelPrefix(
 }
 
 /** Parse `@name`, `@#channel`, and `@all`/`@everyone` mentions from post text. */
-export function parseMentions(text: string): ParsedMentions {
+export function parseMentions(
+  text: string,
+  state?: SwarmStateRecord,
+): ParsedMentions {
   const names: string[] = [];
   const channels: string[] = [];
   const seenNames = new Set<string>();
@@ -212,7 +214,16 @@ export function parseMentions(text: string): ParsedMentions {
     if (rawWord === undefined) {
       continue;
     }
-    const word = rawWord.toLowerCase().replace(TRAILING_PUNCT_RE, "");
+    const raw = rawWord.toLowerCase();
+    const trimmed = raw.replace(TRAILING_PUNCT_RE, "");
+    const exact =
+      raw !== trimmed &&
+      state !== undefined &&
+      (hash === "#"
+        ? state.channels.some((channel) => channel.name === raw)
+        : state.members.has(raw) ||
+          [...state.members.values()].some((member) => member.group === raw));
+    const word = exact ? raw : trimmed;
     if (word === "") {
       continue;
     }
@@ -331,7 +342,7 @@ export function resolveRecipients(
   from: string,
   text: string,
 ): ResolvedRecipients {
-  const mentions = parseMentions(text);
+  const mentions = parseMentions(text, state);
   const live: SwarmMemberRecord[] = [];
   for (const member of state.members.values()) {
     if (member.killed !== true) {

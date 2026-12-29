@@ -182,3 +182,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 129  | 2026-12-29 | [中继转发高水位为 0 时，零积压快路径绕过队列背压规则](129-relay-splice-zero-highwater-bypass.md)                                       | `aac529bb`        |
 | 130  | 2026-12-29 | [会话重接在 `reconcile` 期间忽略身份变更，且提交失败会丢弃待提交数据并推进持久化游标](130-session-rejoin-reconcile-and-commit-rows.md) | PR #458           |
 | 131  | 2026-12-29 | [并发工作区清理可提前释放他人持有的锁，LayerFS 幽灵槽复用过期归属快照](131-cleanup-lock-and-layerfs-ghost-recheck.md)                  | PR #458           |
+| 132  | 2026-12-29 | [任务蜂群全停后又被唤醒，旧工作者回到项目主目录](132-task-swarm-ownership.md)                                                          | 本次修复          |

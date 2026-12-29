@@ -42,11 +42,13 @@
 | 任务重开、打回修改或用户发追问                                      | 回到可执行状态                                                                   | 非 retired 的 Swarm 清除 `done` 恢复协作；若此前已 retired，则急切创建新 Swarm |
 | 任务 `cancelled` / 手动或自动 `archived` / 删除                     | 任务取消、归档或删除                                                             | 自动调用 `Retire`（取消所有等待、永久 kill 并停止/归档全部工作者，禁止复活）   |
 
-Swarm 留言板唤醒 Coordinator 时，不走普通聊天的 `Engine.deliver`，而是通过单次 SQLite 事务写入 `swarm_delivery` 系统消息、登记 `conversation_input` 队列并与 `swarm.json` 游标原子提交，再由 `TaskRunner.pump()` 以真实任务续跑轮次拉起执行。Swarm 活跃期间，`conversations.switchTaskAgent` 拒绝切换执行者（`swarm_active`）。
+Swarm 留言板唤醒 Coordinator 时，不走普通聊天的 `Engine.deliver`，而是通过单次 SQLite 事务写入 `swarm_delivery` 系统消息、登记 `conversation_input` 队列并写入同库的 `swarm_delivery` 投递记录，再由 `TaskRunner.pump()` 以真实任务续跑轮次拉起执行。Swarm 活跃期间，`conversations.switchTaskAgent` 拒绝切换执行者（`swarm_active`）。
 
 ### 5. 全停（Full Stop）语义
 
 通过 `tasks.stop({ taskId })`、`conversations.stop({ conversationId: executionConversationId })`（省略 `messageId`）或中断执行者运行（`tasks.interrupt`）停止 Swarm 任务时，必须执行**全停**：同时停止 Coordinator 的在途/排队轮次、清空待投递输入、取消全部成员的 `swarm_wait`，并停止所有正在运行或排队中的 Swarm 工作者——即使 Coordinator 当时已处于空闲状态；全停**不** kill 工作者，后续仍可继续唤醒。对单个工作者标签页调用 `conversations.stop({ conversationId: workerConversationId })` 仅停止该工作者自身。
+
+全停以请求到达时的留言板序号为界。主机持久化暂停状态，重启和停滞计时都不能恢复投递。用户在停机期间新发的点名保留到停机完成后处理。任务恢复执行、用户向成员发消息或在留言板点名可以解除暂停。任务已完成时须先重开任务，已退役的蜂群不能再操作任务。
 
 ### 6. 工作者会话隐藏与原生提问路由
 

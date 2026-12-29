@@ -136,6 +136,8 @@ export interface Machine extends ArtifactWorkspace {
   git: AskGit;
   /** Take a path away with everything in it: what a rule that failed made, and nothing else. A path that is not there is nothing to say. */
   discard(path: string): Promise<void>;
+  /** Remote directory identity for rollback. Missing or unverifiable paths have no identity. */
+  directoryIdentity?(path: string): Promise<string | null>;
   /**
    * Physical path of an existing directory on this machine with symlinks resolved, or `null` when
    * the path is invalid, missing, not a directory, or cannot be verified (fail closed).
@@ -365,6 +367,18 @@ function there(
       await ssh
         .run(record, `rm -rf -- ${shellQuote(path)}`)
         .catch(() => undefined);
+    },
+    directoryIdentity: async (path) => {
+      const result = await ssh.run(
+        record,
+        [
+          `p=${shellQuote(path)}`,
+          '[ -d "$p" ] && [ ! -L "$p" ] || exit 1',
+          'stat -c "%d:%i" "$p" 2>/dev/null || stat -f "%d:%i" "$p"',
+        ].join("\n"),
+      );
+      const value = result.stdout.trim();
+      return result.code === 0 && /^\d+:\d+$/u.test(value) ? value : null;
     },
     realpath: async (raw) => {
       if (raw.includes("\0")) {

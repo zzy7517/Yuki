@@ -526,6 +526,7 @@ function assembleProduct(
   const swarms = new SwarmService({
     dataDir: deps.dataDir,
     adapter: swarmAdapter,
+    deliveryStore: store,
     warn: deps.warn,
     onSwarmDone: async (event): Promise<void> => {
       await tasksRef?.handleSwarmDone(event);

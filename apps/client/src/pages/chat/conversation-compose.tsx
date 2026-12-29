@@ -63,13 +63,20 @@ export function ConversationComposer(view: ConversationViewProps): JSX.Element {
     hasActiveSwarmWork(
       view.chat.swarm.snapshot()?.swarm ?? view.chat.swarm.summary(),
     );
-  const canStop = (): boolean => runningReplies() || swarmRunning();
+  const canStop = (): boolean =>
+    (runningReplies() || swarmRunning()) &&
+    (host.can("conversations.stop") ||
+      (isSwarmCoordinator() &&
+        Boolean(props.taskSession?.taskId()) &&
+        host.can("tasks.stop")));
   const stopTaskSwarm = (): void => {
     const taskId = props.taskSession?.taskId();
     void host.action(async () => {
-      await (taskId !== undefined && taskId !== "" && host.can("tasks.stop")
-        ? host.call("tasks", "stop", { taskId })
-        : host.call("conversations", "stop", { conversationId: props.id }));
+      if (taskId !== undefined && taskId !== "" && host.can("tasks.stop")) {
+        await host.call("tasks", "stop", { taskId });
+      } else if (host.can("conversations.stop")) {
+        await host.call("conversations", "stop", { conversationId: props.id });
+      }
     });
   };
   const subtask = (): SubtaskTarget | undefined => {

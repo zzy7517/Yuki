@@ -1088,7 +1088,9 @@ describe("SwarmService core behaviors & Alma parity", () => {
     }
 
     // Worker post does NOT reopen a done swarm; unaddressed coordinator post does NOT reopen.
-    h.service.post(parserActor, { text: "@coordinator one tiny note" });
+    expect(() =>
+      h.service.post(parserActor, { text: "@coordinator one tiny note" }),
+    ).toThrow(/inactive/u);
     h.service.post(coordActor, { text: "just noting this" });
     const stillDone = h.service.snapshot({ swarmId: added.swarm });
     if ("swarm" in stillDone && stillDone.swarm !== null) {
@@ -1451,10 +1453,12 @@ describe("SwarmService core behaviors & Alma parity", () => {
     // Future post by `you` naming @coordinator NEVER reopens a retired swarm,
     // and future post + 120s + sweep NEVER revives the killed worker.
     h.adapter.createdChats.length = 0;
-    h.service.post(youActor, {
-      swarmId: added.swarm,
-      text: "@coordinator @parser wake up",
-    });
+    expect(() =>
+      h.service.post(youActor, {
+        swarmId: added.swarm,
+        text: "@coordinator @parser wake up",
+      }),
+    ).toThrow(/inactive/u);
     const afterRetiredPost = requireSnapshot(
       h.service.snapshot({ swarmId: added.swarm }),
     );
@@ -1462,6 +1466,108 @@ describe("SwarmService core behaviors & Alma parity", () => {
     h.advance(130_000);
     await h.service.sweep();
     expect(h.adapter.createdChats).toHaveLength(0);
+  });
+
+  test("a full stop drops existing work but preserves a later mention during shutdown", async () => {
+    const h = createHarness();
+    const { swarm } = await h.service.add(coordActor, {
+      name: "api",
+      brief: "work",
+    });
+    h.adapter.deliveries.length = 0;
+    h.service.post(youActor, { swarmId: swarm, text: "@api stale" });
+    const release = Promise.withResolvers<void>();
+    h.adapter.stopChatHook = async () => {
+      await release.promise;
+    };
+    const stop = h.service.stopAllByTask("task-1");
+    const next = h.service.post(youActor, {
+      swarmId: swarm,
+      text: "@api next",
+    });
+    await h.service.sweep();
+    h.advance(5000);
+    await h.service.sweep();
+    expect(h.adapter.deliveries).toHaveLength(0);
+    release.resolve();
+    await stop;
+    h.service.load();
+    await h.service.sweep();
+    h.advance(5000);
+    await h.service.sweep();
+    expect(h.adapter.deliveries.map((d) => d.payload.data.postSeqs)).toEqual([
+      [next.post.seq],
+    ]);
+  });
+
+  test("a new human request during panel shutdown supersedes completion", async () => {
+    const h = createHarness();
+    const { swarm } = await h.service.add(coordActor, {
+      name: "api",
+      brief: "work",
+    });
+    const release = Promise.withResolvers<void>();
+    h.adapter.stopChatHook = async () => {
+      await release.promise;
+    };
+    const done = vi.fn();
+    h.service.setOnSwarmDone(done);
+    const ending = h.service.end(youActor, { swarmId: swarm });
+    h.service.post(youActor, { swarmId: swarm, text: "@api one more thing" });
+    release.resolve();
+    await expect(ending).rejects.toMatchObject({ code: "swarm_inactive" });
+    expect(done).not.toHaveBeenCalled();
+    const state = requireSnapshot(h.service.snapshot({ swarmId: swarm }));
+    expect(state.swarm.done).toBeNull();
+    expect(state.members.find((m) => m.name === "api")?.unread).toBe(1);
+  });
+
+  test("the eager index keeps older tasks while explicit list requests remain bounded", () => {
+    const h = createHarness();
+    for (let i = 0; i < 51; i++) {
+      h.service.ensureTaskSwarm({
+        taskId: `task-${i}`,
+        title: "Index",
+        executionConversationId: `c-${i}`,
+        projectId: "proj-1",
+        cwd: "/repo",
+        agentId: "agent-coord",
+        runtime: "claude",
+      });
+      h.advance(1);
+    }
+    expect(h.service.list(51)).toHaveLength(50);
+    expect(h.service.summaries().at(-1)?.taskId).toBe("task-0");
+  });
+
+  test("failed task submission leaves the board open for retry", async () => {
+    const h = createHarness();
+    const { swarm } = await h.service.add(coordActor, {
+      name: "api",
+      brief: "work",
+    });
+    h.service.setOnSwarmDone(() => {
+      throw new Error("submission failed");
+    });
+    await expect(
+      h.service.postAndWait(coordActor, { text: "[done] draft" }),
+    ).rejects.toThrow("submission failed");
+    expect(
+      requireSnapshot(h.service.snapshot({ swarmId: swarm })).swarm.done,
+    ).toBeNull();
+  });
+
+  test("exact member names win over trailing punctuation", async () => {
+    const h = createHarness();
+    await h.service.add(coordActor, { name: "api", brief: "work" });
+    const added = await h.service.add(coordActor, {
+      name: "api_",
+      brief: "work",
+    });
+    expect(
+      h.service.post(youActor, { swarmId: added.swarm, text: "@api_ check" })
+        .post.to,
+    ).toEqual(["api_"]);
   });
 
   test("TestRevivesStoppedWorker: revives vanished worker after 90s grace & enforces 2m cooldown", async () => {
@@ -1848,10 +1954,11 @@ describe("SwarmService core behaviors & Alma parity", () => {
     expect(h.adapter.deliveries).toHaveLength(1);
     expect(events.length).toBeGreaterThan(0);
 
-    // Done past 60m cutoff is skipped by sweep().
+    // Completion takes effect immediately.
     await h.service.end(youActor, { swarmId: added.swarm });
-    h.advance(SWARM_TIMINGS.doneCutoffMs + 1000);
-    h.service.post(parserActor, { text: "@coordinator late note" });
+    expect(() =>
+      h.service.post(parserActor, { text: "@coordinator late note" }),
+    ).toThrow(/inactive/u);
     await h.service.sweep();
     expect(h.adapter.deliveries).toHaveLength(1);
 
@@ -2715,11 +2822,14 @@ describe("SwarmService core behaviors & Alma parity", () => {
     const parserActor = memberActor(parserConv, "agent-parser");
     h.adapter.deliveries.length = 0;
 
+    const statePath = path.join(h.dir, "swarms", added.swarm, "swarm.json");
+    let during = "";
     // 1. Successful wake delivery must NOT emit onChange inside commitDelivery; it fires right after deliverMessage returns true.
     h.service.post(parserActor, { text: "@coordinator ready for check" });
     await h.service.sweep();
     h.advance(4000);
 
+    const before = readFileSync(statePath, "utf8");
     let eventsDuringCommit = 0;
     let totalEvents = 0;
     let insideCommit = false;
@@ -2732,6 +2842,7 @@ describe("SwarmService core behaviors & Alma parity", () => {
     h.adapter.deliverBehavior = (_conv, _agent, _payload, commitDelivery) => {
       insideCommit = true;
       commitDelivery?.();
+      during = readFileSync(statePath, "utf8");
       insideCommit = false;
       expect(eventsDuringCommit).toBe(0);
       return true;
@@ -2739,6 +2850,7 @@ describe("SwarmService core behaviors & Alma parity", () => {
     await h.service.sweep();
     expect(eventsDuringCommit).toBe(0);
     expect(totalEvents).toBe(1);
+    expect(during).toBe(before);
 
     // 2. Rolled-back delivery (commitDelivery runs, then deliverMessage throws) emits ZERO onChange notifications.
     h.adapter.deliverBehavior = undefined;
@@ -2760,8 +2872,7 @@ describe("SwarmService core behaviors & Alma parity", () => {
       ).members.find((m) => m.name === "coordinator")?.unread,
     ).toBe(1);
 
-    // 3. Disk save failure inside onCommit leaves committed=false, restores in-memory cursor, and never crashes sweep().
-    const statePath = path.join(h.dir, "swarms", added.swarm, "swarm.json");
+    // After SQL commit a failed file save cannot roll back the delivery.
     const backup = readFileSync(statePath, "utf8");
     rmSync(statePath);
     mkdirSync(statePath); // renameSync onto a directory reliably fails with EISDIR.
@@ -2771,19 +2882,19 @@ describe("SwarmService core behaviors & Alma parity", () => {
     };
     try {
       await h.service.sweep();
-      expect(totalEvents).toBe(0);
+      expect(totalEvents).toBe(1);
       expect(
         requireSnapshot(
           h.service.snapshot({ swarmId: added.swarm }),
         ).members.find((m) => m.name === "coordinator")?.unread,
-      ).toBe(1);
+      ).toBe(0);
     } finally {
       rmSync(statePath, { recursive: true, force: true });
       writeFileSync(statePath, backup, "utf8");
       offWatch();
     }
 
-    // Once disk is writable again, next sweep delivers cleanly.
+    // No duplicate delivery on the next sweep.
     h.adapter.deliverBehavior = undefined;
     await h.service.sweep();
     expect(
@@ -2906,7 +3017,7 @@ describe("SwarmService core behaviors & Alma parity", () => {
     const tieDir = mkdtempSync(path.join(os.tmpdir(), "setsuna-swarm-tie-"));
     tempDirs.push(tieDir);
     const sameCreatedAt = "2026-12-29T12:00:00.000Z";
-    for (const id of ["sw_0000000001", "sw_0000000002"]) {
+    for (const id of ["sw_0000000001", "sw_0000000002", "sw_0000000003"]) {
       const sDir = path.join(tieDir, "swarms", id);
       mkdirSync(sDir, { recursive: true });
       writeFileSync(
@@ -2914,6 +3025,7 @@ describe("SwarmService core behaviors & Alma parity", () => {
         JSON.stringify({
           id,
           title: id,
+          ...(id === "sw_0000000003" ? {} : { taskId: "task-tie" }),
           createdAt: sameCreatedAt,
           updatedAt: sameCreatedAt,
           projectId: "proj-1",
@@ -2946,6 +3058,8 @@ describe("SwarmService core behaviors & Alma parity", () => {
     });
     services.push(tieService);
     tieService.load();
+    // A pre-task board cannot take over the same conversation.
+    expect(tieService.list().some((s) => s.id === "sw_0000000003")).toBe(false);
     expect(tieService.memberByConversation("coord-conv")?.swarmId).toBe(
       "sw_0000000002",
     );
@@ -3512,25 +3626,35 @@ describe("SwarmService core behaviors & Alma parity", () => {
       const runnerActor = memberActor(runnerConv, "agent-runner");
       h.adapter.deliveries.length = 0;
 
+      h.adapter.taskStatuses.set("task-p2-10c", "in_progress");
       // Mark runner as working so live.working has "runner".
       h.adapter.probes.set(runnerConv, workingProbe());
       await h.service.sweep();
 
-      // Simulate a late worker post landing right before stopMemberChat completes.
+      const stopping = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
       h.adapter.stopChatHook = async (convId) => {
         if (convId === runnerConv) {
-          h.service.post(runnerActor, {
-            text: "@coordinator late post mid-stop",
-          });
+          stopping.resolve();
+          await release.promise;
         }
       };
-      await h.service.stopAllByTask("task-p2-10c");
+      const stop = h.service.stopAllByTask("task-p2-10c");
+      await stopping.promise;
+      expect(() =>
+        h.service.post(runnerActor, {
+          text: "@coordinator late post mid-stop",
+        }),
+      ).toThrow(/inactive/u);
+      release.resolve();
+      await stop;
       h.adapter.stopChatHook = undefined;
       h.adapter.probes.set(runnerConv, idleProbe());
 
-      // Sweep past settle window: neither Coordinator wake nor silent-end nudge fires!
+      h.service.load();
+      // A full stop survives restart and the stall timeout.
       await h.service.sweep();
-      h.advance(SWARM_TIMINGS.settleMs + 1000);
+      h.advance(SWARM_TIMINGS.stallSilenceMs + 1000);
       await h.service.sweep();
       expect(h.adapter.deliveries).toHaveLength(0);
     }

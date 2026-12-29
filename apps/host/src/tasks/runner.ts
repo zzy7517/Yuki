@@ -1602,17 +1602,14 @@ export class TaskRunner implements TaskRuns {
    * is in flight. Submits the active run into `in_review` (including Bug Review & `depends_on`
    * unlocking) while suppressing recursive `markDone` loopback.
    */
-  async submitFromSwarmDone(taskId: string, summary: string): Promise<boolean> {
+  async submitFromSwarmDone(taskId: string, summary: string): Promise<void> {
     const run = this.workingRunOf(taskId, null);
     if (run === undefined) {
-      return false;
+      throw new Error("The coordinator run has already ended.");
     }
     this.#syncingDoneTasks.add(taskId);
     try {
       await this.submit(run.id, { summary, status: "in_review" });
-      return true;
-    } catch {
-      return false;
     } finally {
       this.#syncingDoneTasks.delete(taskId);
     }
