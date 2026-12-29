@@ -298,7 +298,7 @@ priv fn remote_hello_result_json(state: BrokerState, remote: RemoteDaemonExt, co
     w.field_str("bundle", "")
     w.field_str("sha256", state.config.fingerprint)
     w.field_str("platform", remote_platform_str())
-    w.field_str("arch", "x64")
+    w.field_str("arch", broker_arch_str())
     match remote_libc_str() {
         .Some(l) => w.field_str("libc", l),
         .None => w.field_null("libc"),
@@ -1138,7 +1138,7 @@ priv fn remote_dispatch_json_frame(
         return
     }
 
-    if method.starts_with("pty.") {
+    if method.starts_with("pty.") && std.os.target() is .Linux {
         remote_handle_pty_rpc(mut state, mut remote, mut client, req_id, method, params)
         return
     }
@@ -1420,6 +1420,11 @@ priv fn remote_run_server(
     std.sys.Signals,
 } fails { ServerError } {
     std.sys.Process.ignore_sigpipe()
+    if std.os.UNIX_PATH_MAX > 0 && paths.socket_path.len() > std.os.UNIX_PATH_MAX {
+        fail ServerError.InvalidArg {
+            detail: "remote daemon socket path length ${paths.socket_path.len()} exceeds OS sun_path limit (${std.os.UNIX_PATH_MAX} bytes): ${paths.socket_path}",
+        }
+    }
     remote_ensure_socket_parent(paths.socket_path)?
     broker_ensure_dirs(paths)?
 

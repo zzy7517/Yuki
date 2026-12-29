@@ -1057,10 +1057,23 @@ pub fn PtySession.cancel_and_close(
 
     let tracked = if exited { members } else { snapshot_pty_members(leader) }
 
-    // Soft signal round (fresh `/proc` verification inside `execute_verified_signal_round`).
-    let hup_hits = execute_verified_signal_round(leader, wait_done, tracked.slice(0, tracked.len()), PTY_SIG_HUP)
-    let term_hits = execute_verified_signal_round(leader, wait_done, tracked.slice(0, tracked.len()), PTY_SIG_TERM)
-    let members_signaled = if hup_hits > term_hits { hup_hits } else { term_hits }
+    // Soft signal round:
+    // - On Linux, re-verify `/proc` identity before every signal (Postmortem 141/146).
+    // - On non-Linux POSIX (e.g. macOS without `/proc`), signal ONLY our own
+    //   kernel-pinned process group `-child_pid` while `!wait_done` (before `waitpid`
+    //   can release the PID for reuse). `yuki_pty_kill_group` never falls back to
+    //   single-PID `kill(pid, sig)` on ESRCH.
+    let members_signaled: u64 = if std.os.target() is .Linux {
+        let hup_hits = execute_verified_signal_round(leader, wait_done, tracked.slice(0, tracked.len()), PTY_SIG_HUP)
+        let term_hits = execute_verified_signal_round(leader, wait_done, tracked.slice(0, tracked.len()), PTY_SIG_TERM)
+        if hup_hits > term_hits { hup_hits } else { term_hits }
+    } else {
+        if !wait_done && child_pid > 1 {
+            let _ = PtyFfi.kill_group(child_pid, PTY_SIG_HUP)
+            let _ = PtyFfi.kill_group(child_pid, PTY_SIG_TERM)
+        }
+        0u64
+    }
     let _ = PtyFfi.close_fd(master_fd)
 
     // Brief graceful window waiting for leader & tracked members to exit.
@@ -1099,7 +1112,11 @@ pub fn PtySession.cancel_and_close(
     }
 
     // Recheck identities after the grace period.
-    let _ = execute_verified_signal_round(leader, wait_done, tracked.slice(0, tracked.len()), PTY_SIG_KILL)
+    if std.os.target() is .Linux {
+        let _ = execute_verified_signal_round(leader, wait_done, tracked.slice(0, tracked.len()), PTY_SIG_KILL)
+    } else if !wait_done && child_pid > 1 {
+        let _ = PtyFfi.kill_group(child_pid, PTY_SIG_KILL)
+    }
 
     let hard_deadline = std.sys.Clock.now() + 1_200_000_000u64
     while !wait_done {

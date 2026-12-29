@@ -1030,6 +1030,13 @@ priv fn broker_platform_str() -> str {
     }
 }
 
+pub fn broker_arch_str() -> str {
+    match std.os.host_cpu() {
+        .X86_64 => "x64",
+        .Aarch64 => "arm64",
+    }
+}
+
 priv fn broker_libc_str() -> Option<str> {
     if std.os.macos() {
         .Some("darwin")
@@ -1218,7 +1225,7 @@ priv fn broker_hello_result_json(state: BrokerState, conn_gen: u64) -> str {
     w.field_str("bundle", "")
     w.field_str("sha256", state.config.fingerprint)
     w.field_str("platform", broker_platform_str())
-    w.field_str("arch", "x64")
+    w.field_str("arch", broker_arch_str())
     match broker_libc_str() {
         .Some(l) => w.field_str("libc", l),
         .None => w.field_null("libc"),

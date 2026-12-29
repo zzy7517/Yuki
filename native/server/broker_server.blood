@@ -251,7 +251,13 @@ pub fn broker_run_server(
     std.sys.Random,
     std.sys.Signals,
 } fails { ServerError } {
+    std.sys.Process.ignore_sigpipe()
     let paths = BrokerPaths.for_root(config.root)
+    if std.os.UNIX_PATH_MAX > 0 && paths.socket_path.len() > std.os.UNIX_PATH_MAX {
+        fail ServerError.InvalidArg {
+            detail: "broker socket path length ${paths.socket_path.len()} exceeds OS sun_path limit (${std.os.UNIX_PATH_MAX} bytes): ${paths.socket_path}",
+        }
+    }
     broker_ensure_dirs(paths)?
 
     // 1. OS-level exclusive startup ownership lock (postmortem 094).

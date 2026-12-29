@@ -28,7 +28,17 @@ if (!validModes.has(mode)) {
     "Expected build, test, server:check, server:test, server:build, or server:probe",
   );
 }
-const env = { ...process.env, BLOOD_OFFLINE: "1", BLOOD_CPU: "generic" };
+const isServer = mode.startsWith("server:");
+const serverCpu =
+  process.env.BLOOD_CPU ||
+  (process.platform === "darwin" && process.arch === "arm64"
+    ? "apple-m1"
+    : "generic");
+const env = {
+  ...process.env,
+  BLOOD_OFFLINE: "1",
+  BLOOD_CPU: isServer ? serverCpu : "generic",
+};
 const version = execFileSync("blood", ["--version"], { env, encoding: "utf8" });
 if (!version.startsWith("blood 0.0.25 ")) {
   throw new Error("Expected Blood 0.0.25");
@@ -78,6 +88,7 @@ function runServerCommand() {
             env: {
               ...env,
               YUKI_TEST_SERVER_BIN: bin,
+              YUKI_BLOOD_SERVER_BIN: bin,
               YUKI_REQUIRE_BLOOD_BIN: "1",
             },
             stdio: "inherit",

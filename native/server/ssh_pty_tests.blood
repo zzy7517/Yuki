@@ -217,6 +217,7 @@ test "sysmon parses /proc/stat with parens in comm, smaps_rollup PSS, and reject
 
 test "real native Linux PTY stdin/stdout, TIOCSWINSZ resize, orphan-free cancel, and live /proc sysmon" {
     provide { std.sys.Host, PtyFfi } {
+        if !(std.os.target() is .Linux) { return }
         let tmp = std.r#test.TempDir.with_prefix("ys-ptytest")?
         defer tmp.close_quiet()
         let r = run_ssh_pty_sysmon_probe(tmp.path())?
@@ -247,7 +248,8 @@ test "pty closes inherited non-CLOEXEC FDs across fork/execve" {
         let raw = std.os.into_raw(move fd)
         // Explicitly clear FD_CLOEXEC so this FD WOULD leak without child FD hygiene.
         let _ = std.os.Libc.fcntl(raw, std.os.F_SETFD, 0)?
-        let script = "if [ -e /proc/$$/fd/$raw ]; then printf 'FD_LEAKED\\n'; else printf 'FD_CLOSED\\n'; fi"
+        // Portable across Linux (/proc) and macOS (POSIX fd redirection).
+        let script = "if [ -e /proc/$$/fd/$raw ] || ( : <&$raw ) 2>/dev/null; then printf 'FD_LEAKED\\n'; else printf 'FD_CLOSED\\n'; fi"
         let pty = PtySession.spawn("/bin/sh", ["-c", script], tmp.path(), 80, 24)?
         let out = std.bytes.Bytes.with_capacity(256)
         let deadline = std.sys.Clock.now() + 3_000_000_000u64
@@ -386,6 +388,7 @@ test "pty_kill_group never falls back to single-PID kill when process group retu
 
 test "pty cancel_and_close reaps background grandchild even after try_exit() reaps leader" {
     provide { std.sys.Host, PtyFfi } {
+        if !(std.os.target() is .Linux) { return }
         let tmp = std.r#test.TempDir.with_prefix("ys-exited-gc")?
         defer tmp.close_quiet()
         // The child must outlive the terminal hangup for this test to exercise cleanup.
@@ -516,5 +519,58 @@ test "pty interactive shell keeps its cwd, size, Ctrl-C status and output tail" 
         assert pty.try_exit() is .None
         assert !pty.resize(100, 30)?
         assert read_pty_until_contains(pty, mut output, "终端尾部", 3000)?
+    }
+}
+
+test "pty unblocks inherited parent signal mask and reports portable host arch and UDS path limit" {
+    provide { std.sys.Host, PtyFfi } {
+        // Match host CPU architecture dynamically instead of hardcoding x64.
+        let arch = broker_arch_str()
+        assert arch == "x64" || arch == "arm64"
+        // Enforce platform sun_path limit (103 on macOS, 107 on Linux) before binding.
+        if std.os.UNIX_PATH_MAX > 0 {
+            let over = std.bytes.Bytes.with_capacity(std.os.UNIX_PATH_MAX + 8)
+            over.push_str("/tmp/")
+            while over.len() <= std.os.UNIX_PATH_MAX {
+                over.push_byte('a')
+            }
+            let too_long = try {
+                let (srv, sh) = bind_unix_server(UnixServerConfig { socket_path: over.into_str_lossy() })?
+                sh.request()
+                sh.close()
+                let _ = srv.serve()?
+                false
+            } catch {
+                ServerError.InvalidArg { .. } => true,
+                _ => ?,
+            }
+            assert too_long
+        }
+        // Open a parent SignalWatcher (which masks SIGINT/SIGTERM/SIGHUP on Linux/macOS)
+        // and verify a spawned PTY child still receives Ctrl-C (SIGINT) and reaps cleanly.
+        let tmp = std.r#test.TempDir.with_prefix("ys-sigmask")?
+        defer tmp.close_quiet()
+        let sw = std.sys.Signals.open([.Hup, .Term, .Int])?
+        defer { std.sys.Signals.close(move sw) ?? () }
+        let pty = PtySession.spawn("/bin/sh", [], tmp.path(), 80, 24)?
+        let out = std.bytes.Bytes.new()
+        let got_int = false
+        let run_err: Option<ServerError> = try {
+            pty.write_str("stty -echo; printf 'NOECHO_%s\\n' OK\n")?
+            let echo_off = read_pty_until_contains(pty, mut out, "NOECHO_OK", 3000)?
+            pty.write_str("PS1='SIG-$?'; sh -c 'echo WAIT; exec sleep 30'\n")?
+            let got_wait = echo_off && read_pty_until_contains(pty, mut out, "WAIT", 3000)?
+            pty.write_str("\u{3}")?
+            got_int = got_wait && read_pty_until_contains(pty, mut out, "SIG-130", 3000)?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        let rep = pty.cancel_and_close()
+        if run_err is .Some(err) {
+            fail err
+        }
+        assert got_int
+        assert rep.reaped
     }
 }

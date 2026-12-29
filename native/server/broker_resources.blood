@@ -48,6 +48,12 @@ pub fn broker_resources(
     now_ms: i64,
     now_ns: u64,
 ) -> str needs { PtyFfi, std.sys.Fs } fails { ServerError } {
+    if !(std.os.target() is .Linux) {
+        fail ServerError.Io {
+            context: "sysmon.platform",
+            detail: "native machine.resources sampling requires Linux /proc",
+        }
+    }
     let machine = sysmon_sample_machine()?
     let ticks = machine.cpu_ticks
     let cores = match baseline.machine {

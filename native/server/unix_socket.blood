@@ -312,6 +312,11 @@ pub fn unlink_owned_socket(path: str, owner: std.sys.FileId) needs { std.sys.Fs 
 pub fn bind_unix_server(
     move config: UnixServerConfig,
 ) -> (BoundUnixServer, UnixShutdown) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { ServerError } {
+    if std.os.UNIX_PATH_MAX > 0 && config.socket_path.len() > std.os.UNIX_PATH_MAX {
+        fail ServerError.InvalidArg {
+            detail: "unix socket path length ${config.socket_path.len()} exceeds OS sun_path limit (${std.os.UNIX_PATH_MAX} bytes): ${config.socket_path}",
+        }
+    }
     let expected_uid = match config.expected_peer_uid {
         .Some(uid) => uid,
         .None => match std.os.current_euid() {

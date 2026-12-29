@@ -736,6 +736,7 @@ pub fn pty_serve_cli(
     std.sys.Poll,
     std.sys.Stdio,
 } {
+    std.sys.Process.ignore_sigpipe()
     let stdin_buf = std.bytes.Bytes.with_capacity(4096)
     let discard_to_nl = false
     let stdin_eof = false

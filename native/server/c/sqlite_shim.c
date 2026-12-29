@@ -4,7 +4,9 @@
  * Design:
  * - Loads the system SQLite shared library dynamically via POSIX dlopen/dlsym:
  *     * Linux:  libsqlite3.so.0 (fallback: libsqlite3.so)
- *     * macOS:  /usr/lib/libsqlite3.dylib (fallback: libsqlite3.dylib)
+ *     * macOS:  /usr/lib/libsqlite3.dylib (fallbacks: Homebrew sqlite, libsqlite3.dylib)
+ *   after checking YUKI_SQLITE_LIB (fail-closed) and a bundled sibling library
+ *   beside the resolved executable.
  *   If a candidate opens via dlopen() but lacks any required symbol, dlclose()
  *   is called and the loader falls back to the next candidate.
  * - Avoids compile-time dependency on sqlite3.h or unversioned libsqlite3.so
@@ -147,13 +149,33 @@ static int try_load_candidate(const char *path) {
 
 static int build_sibling_lib_path(char *out, size_t out_cap, const char *lib_name) {
     char exe_buf[PATH_MAX];
+    const char *exe_path = exe_buf;
     size_t exe_len = 0;
 #if defined(__APPLE__)
+    char resolved_buf[PATH_MAX];
     uint32_t sz = (uint32_t)sizeof(exe_buf);
     if (_NSGetExecutablePath(exe_buf, &sz) != 0) {
-        return 0;
+        char *dyn = (sz > 0) ? (char *)malloc((size_t)sz) : NULL;
+        if (dyn == NULL) {
+            return 0;
+        }
+        if (_NSGetExecutablePath(dyn, &sz) != 0) {
+            free(dyn);
+            return 0;
+        }
+        char *rp = realpath(dyn, resolved_buf);
+        free(dyn);
+        if (rp == NULL) {
+            return 0;
+        }
+        exe_path = resolved_buf;
+        exe_len = strlen(exe_path);
+    } else {
+        if (realpath(exe_buf, resolved_buf) != NULL) {
+            exe_path = resolved_buf;
+        }
+        exe_len = strlen(exe_path);
     }
-    exe_len = strlen(exe_buf);
 #else
     ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
     if (n <= 0 || (size_t)n >= sizeof(exe_buf)) {
@@ -164,20 +186,20 @@ static int build_sibling_lib_path(char *out, size_t out_cap, const char *lib_nam
 #endif
     const char *slash = NULL;
     for (size_t i = exe_len; i > 0; --i) {
-        if (exe_buf[i - 1] == '/') {
-            slash = &exe_buf[i - 1];
+        if (exe_path[i - 1] == '/') {
+            slash = &exe_path[i - 1];
             break;
         }
     }
     if (slash == NULL) {
         return 0;
     }
-    size_t dir_len = (size_t)(slash - exe_buf) + 1;
+    size_t dir_len = (size_t)(slash - exe_path) + 1;
     size_t name_len = strlen(lib_name);
     if (dir_len + name_len + 1 > out_cap) {
         return 0;
     }
-    memcpy(out, exe_buf, dir_len);
+    memcpy(out, exe_path, dir_len);
     memcpy(out + dir_len, lib_name, name_len);
     out[dir_len + name_len] = '\0';
     return 1;
@@ -202,6 +224,8 @@ static void init_sqlite_api_impl(void) {
     }
     static const char *const candidates[] = {
         "/usr/lib/libsqlite3.dylib",
+        "/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib",
+        "/usr/local/opt/sqlite/lib/libsqlite3.dylib",
         "libsqlite3.dylib",
         NULL
     };

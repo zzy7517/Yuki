@@ -7,7 +7,13 @@
  * with no `libutil`, and the `fork()` child executes ONLY async-signal-safe syscalls.
  */
 
+#if defined(__APPLE__)
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
+#elif !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -19,18 +25,31 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#if defined(__linux__)
 #include <sys/syscall.h>
+#endif
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
+#if defined(__APPLE__)
+#include <crt_externs.h>
+static char **get_environ(void) {
+    char ***ep = _NSGetEnviron();
+    return ep != NULL ? *ep : NULL;
+}
+#else
 extern char **environ;
+static char **get_environ(void) {
+    return environ;
+}
+#endif
 
 #define YUKI_PTY_READ_TIMEOUT (-1)
 #define YUKI_PTY_READ_ERROR (-2)
 
-#ifndef CLOSE_RANGE_CLOEXEC
+#if defined(__linux__) && !defined(CLOSE_RANGE_CLOEXEC)
 #define CLOSE_RANGE_CLOEXEC (1U << 2)
 #endif
 
@@ -129,7 +148,7 @@ static char *resolve_exec_path(const char *file, int *err_out) {
 static char **prepare_child_env(int *owns_out, int *err_out) {
     *owns_out = 0;
     *err_out = 0;
-    char **base = environ;
+    char **base = get_environ();
     size_t count = 0;
     if (base != NULL) {
         for (; base[count] != NULL; ++count) {
@@ -325,7 +344,10 @@ int32_t yuki_pty_spawn(
 
     /* Compute bounded fallback FD upper limit BEFORE `fork()`. */
     long open_max = sysconf(_SC_OPEN_MAX);
-    int max_fd_fallback = (open_max > 0 && open_max <= 65536) ? (int)open_max : 4096;
+    int max_fd_fallback = 4096;
+    if (open_max > 0) {
+        max_fd_fallback = (open_max > 65536) ? 65536 : (int)open_max;
+    }
 
     int master = open_pty_master_cloexec();
     if (master < 0) {
@@ -365,8 +387,9 @@ int32_t yuki_pty_spawn(
         return -err;
     }
 #else
-    if (ptsname_r(master, slave_name, sizeof(slave_name)) != 0) {
-        int err = errno;
+    int pt_rc = ptsname_r(master, slave_name, sizeof(slave_name));
+    if (pt_rc != 0) {
+        int err = pt_rc > 0 ? pt_rc : (errno != 0 ? errno : EIO);
         close(master);
         if (owns_env) free(child_envp);
         free(argv);
@@ -452,6 +475,10 @@ int32_t yuki_pty_spawn(
         }
 
         close_inherited_fds_async_safe(err_wr, max_fd_fallback);
+
+        sigset_t empty_mask;
+        sigemptyset(&empty_mask);
+        (void)sigprocmask(SIG_SETMASK, &empty_mask, NULL);
 
         signal(SIGPIPE, SIG_DFL);
         signal(SIGINT, SIG_DFL);
@@ -627,12 +654,16 @@ int32_t yuki_pty_write(int32_t master_fd, const uint8_t *data, size_t len) {
 
 /* Keep the child's PID pinned until its session members have been recorded. */
 int32_t yuki_pty_exit_ready(int32_t pid) {
-    siginfo_t info = {0};
+    if (pid <= 0) {
+        return 0;
+    }
+    siginfo_t info;
+    memset(&info, 0, sizeof(info));
     int rc;
     do {
         rc = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT);
     } while (rc < 0 && errno == EINTR);
-    return rc == 0 && info.si_pid == pid;
+    return rc == 0 && info.si_pid == (pid_t)pid;
 }
 
 /*
