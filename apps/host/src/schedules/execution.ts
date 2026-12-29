@@ -9,7 +9,7 @@ import type { ScheduleRecord } from "./store";
 
 export type ScheduleLocalDaemon = Pick<
   LocalDaemon,
-  "backendKind" | "bloodLaunchFor" | "ensureConnected" | "supportsBloodRuntime"
+  "ownsBloodSession" | "ensureConnected" | "supportsBloodRuntime"
 >;
 
 export interface LocalScheduleRunRequest {

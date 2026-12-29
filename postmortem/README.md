@@ -237,3 +237,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 186  | 2026-12-30 | [独立主机在依赖未完成或清理时启动任务](186-standalone-task-start.md)                                                                   | Wave 6 验收       |
 | 187  | 2026-12-30 | [独立主机静默丢弃授权与工具列表中的无效项](187-standalone-string-arrays.md)                                                            | Wave 6 验收       |
 | 188  | 2026-12-30 | [独立主机遗漏自动调度且可能串用计划结果](188-standalone-schedule-ownership.md)                                                         | Wave 6 验收       |
+| 189  | 2026-12-30 | [仅设置自定义 ACP 命令时计划与聊天选择了不同驱动](189-schedule-runtime-selection.md)                                                   | Wave 6 验收       |

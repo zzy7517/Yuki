@@ -283,8 +283,14 @@ describe("Wave 5 Track 2 (T12): Blood ACP HostSchedules E2E", () => {
         localDaemon: {
           backend: "blood",
           bloodServerBin,
-          acpCommand: process.execPath,
-          acpArgs: [mockAcpAgentPath, "--unique-session"],
+          runtimeAdapters: {
+            customAcpCommands: {
+              acp: {
+                command: process.execPath,
+                args: [mockAcpAgentPath, "--unique-session"],
+              },
+            },
+          },
           root: brokerRoot,
           fingerprint: "fp-t12-e2e-1",
           idleMs: 60_000,

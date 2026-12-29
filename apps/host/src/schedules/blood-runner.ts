@@ -116,13 +116,10 @@ function createRunState(): BloodRunState {
 }
 
 /**
- * Returns a Blood scheduled prompt runner when this host runs on the Blood broker and
- * Blood owns `request.runtimeId`, or `null` when the legacy OAR path should be used.
+ * Check ownership only. Sessions.oneshot resolves the launch with the selected profile.
  */
 export function bloodPromptRunnerFor(
   deps: BloodScheduleDeps,
-  runtimeId: string,
-  model: string | null,
 ):
   | ((
       control: BloodScheduleRunControl,
@@ -131,60 +128,36 @@ export function bloodPromptRunnerFor(
   const { sessions, localDaemon, primaryMachineId } = deps;
   if (
     sessions === undefined ||
-    localDaemon === undefined ||
-    localDaemon.backendKind !== "blood"
+    localDaemon?.ownsBloodSession({ machineId: primaryMachineId }) !== true
   ) {
     return null;
   }
-  const launch = localDaemon.bloodLaunchFor(
-    { id: "", runtime: runtimeId, model },
-    { machineId: primaryMachineId, model },
-  );
-  if (launch === null) {
-    return null;
-  }
-  return async (
-    control: BloodScheduleRunControl,
-  ): Promise<ScheduledPromptOutcome | null> => {
-    const outcome = await runBloodScheduledPrompt({
-      ...control,
-      agents: deps.agents,
-      db: deps.db,
-      sessions,
-      localDaemon,
-      primaryMachineId,
-      runTimeoutMs: deps.runTimeoutMs,
-    });
-    return outcome;
-  };
+  return runBloodScheduledPrompt.bind(undefined, {
+    ...deps,
+    sessions,
+    localDaemon,
+  });
 }
 
 async function runBloodScheduledPrompt(
-  options: BloodScheduleRunControl & {
-    readonly agents: Agents;
-    readonly db: Pick<Store, "value">;
+  deps: BloodScheduleDeps & {
     readonly sessions: Sessions;
     readonly localDaemon: ScheduleLocalDaemon;
-    readonly primaryMachineId: string;
-    readonly runTimeoutMs: number | undefined;
   },
+  control: BloodScheduleRunControl,
 ): Promise<ScheduledPromptOutcome | null> {
+  const { agents, db, sessions, localDaemon, primaryMachineId, runTimeoutMs } =
+    deps;
   const {
     request,
     snapshotAgent,
     profileId,
-    agents,
-    db,
-    sessions,
-    localDaemon,
-    primaryMachineId,
-    runTimeoutMs,
     activeSessions,
     stopped,
     canStart,
     revokeSignal,
     onDeferredRelease,
-  } = options;
+  } = control;
 
   if (!canStart()) {
     return null;

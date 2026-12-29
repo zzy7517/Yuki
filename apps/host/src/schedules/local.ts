@@ -481,7 +481,7 @@ export class LocalSchedules {
       return { outcome: await this.#deps.localRunner(request) };
     }
     const { schedule, runtimeId } = request;
-    const runBlood = bloodPromptRunnerFor(this.#deps, runtimeId, request.model);
+    const runBlood = bloodPromptRunnerFor(this.#deps);
     if (runBlood !== null) {
       let deferredRelease: Promise<void> | undefined = undefined;
       const outcome = await runBlood({
