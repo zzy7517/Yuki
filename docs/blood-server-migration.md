@@ -2,7 +2,7 @@
 
 **当前目标是把 Yuki 服务端整体迁移到 Blood。** 接手新一轮开发时，先读[第三阶段原生服务端计划](#native-server)。验收以生产入口、状态归属、旧实现退出和功能等价为准。第二阶段的 Wasm 规则和回放用例作为已有基础。
 
-**所有步骤以现有的 `blood-migration-guide` 为开发和集成分支。** 开工前由 T01 确认该分支已同步 [#458](https://github.com/zzy7517/Yuki/pull/458)，并发布基线 SHA。可直接在该分支开发，也可从这个 SHA 切出[临时 worktree](#native-branch) 并行开发。每项完成后都合回 `blood-migration-guide`，不单独向 `main` 交付。
+**所有步骤以现有的 `blood-migration-guide` 为开发和集成分支。** 该分支已同步 #455–#458。开工时由 T01 按 N0 核验并发布实际开发基线 SHA。可直接在该分支开发，也可从这个 SHA 切出[临时 worktree](#native-branch) 并行开发。每项完成后都合回 `blood-migration-guide`，不单独向 `main` 交付。
 
 - [第三阶段 · 将 Yuki 服务端迁移到 Blood（N0–N7）](#native-server)
 - [13 个任务与联合验收](#native-parallel) · [按任务生成文件清单](#native-files)
@@ -161,7 +161,7 @@ done
 
 用户从 Yuki 发起普通聊天或任务，Agent 接收输入、执行经授权的工具、持续输出。主机断开再接入后，从已提交的位置继续读，最终只有一份转录和账单。**只完成原生编译、接通 ACP、迁移几个判断或增加测试，均不算完成第一批。**
 
-按[分支约定](#native-branch)确认 `blood-migration-guide` 已同步 [#458](https://github.com/zzy7517/Yuki/pull/458)。记录实际基线 SHA，先读[会话设计](subsystems/sessions.md)、[任务与单聊共用执行流程](adr/0002-task-conversations.md)、[运行中插话](adr/0001-default-steer-while-running.md)、[OAR 接入](oar-coverage.md)和[本机与 SSH 会话](subsystems/ssh-hosts.md)。[工具链与仓库规范](#setup)继续适用。开工时将新增、改名和删除的文件列入差异。
+按[分支约定](#native-branch)核对并记录 T01 发布的基线 SHA，先读[会话设计](subsystems/sessions.md)、[任务与单聊共用执行流程](adr/0002-task-conversations.md)、[运行中插话](adr/0001-default-steer-while-running.md)、[OAR 接入](oar-coverage.md)和[本机与 SSH 会话](subsystems/ssh-hosts.md)。[工具链与仓库规范](#setup)继续适用。开工时将新增、改名和删除的文件列入差异。
 
 **N0–N3 首批清单共 54 个生产 TS 文件，18,400 行。** 前六行覆盖 `apps/host/src/sessions/` 全部 43 个文件，省略 `.ts`。后两行覆盖本地代理和执行端的会话路径。行数含注释和空行，用于防止漏项。列出的文件要逐一审阅，协议声明、SDK 调用等保留项须说明理由。
 
@@ -215,14 +215,21 @@ git ls-tree -r --name-only "$base" -- apps/host/src/{sessions,local-daemon} apps
 
 **N0–N7、T01–T13、T09 的 L0–L3，以及后续修复、联调和文档更新，都以 `blood-migration-guide` 为唯一集成分支。** 单人可以直接在该分支开发。多人并行时，每项从该分支已确认的提交创建独立临时分支和 worktree，避免多个工作树同时检出同一个分支。
 
-1. **确认基线**。正式开工时，T01 在 `blood-migration-guide` 的工作树检查本地和远端状态。先协调未提交和未推送的改动。下方最后一条命令返回 1 表示当前提交未包含 #458 的合并提交。此时由 T01 先将所需主线改动集成到 `blood-migration-guide` 并验证。记录并发布该分支的基线 SHA，所有人从这一提交开始。`e46ddc37` 仅用于核对 #458 和历史清单。
+**主线已同步。** [合并提交 `290ebbd4`](https://github.com/zzy7517/Yuki/commit/290ebbd4d43f5b60371970362d50138bb1d2335f) 已将 [#455](https://github.com/zzy7517/Yuki/pull/455)、[#456](https://github.com/zzy7517/Yuki/pull/456)、[#457](https://github.com/zzy7517/Yuki/pull/457) 和 [#458](https://github.com/zzy7517/Yuki/pull/458) 纳入手册分支，无需重复合并。`e46ddc37` 是清点文件时的主线提交，`290ebbd4` 标记本次同步。后续任务使用 T01 发布的实际基线。
+
+1. **确认基线**。T01 在 `blood-migration-guide` 工作树核对分支、未提交改动和远端进度。确认本地与远端提交一致、包含上述同步记录后，发布完整 SHA。检查失败时先核对分支与本地历史是否完整。同步完成只满足版本前提，N0 的工具链、原生入口、事务与恢复验证、性能测量仍须执行。
 
 ```bash
-git fetch origin blood-migration-guide main
-git status -sb
-git branch --show-current
-git rev-parse HEAD origin/blood-migration-guide
-git merge-base --is-ancestor e46ddc37 HEAD
+(
+  set -eu
+  git fetch origin blood-migration-guide
+  git status -sb
+  test "$(git branch --show-current)" = blood-migration-guide
+  base=$(git rev-parse origin/blood-migration-guide)
+  test "$(git rev-parse HEAD)" = "$base"
+  git merge-base --is-ancestor 290ebbd4 "$base"
+  echo "开发基线 $base"
+)
 ```
 
 2. **按需建树**。以下示例在已同步的仓库根目录执行。将 `t05` 换成自己的任务编号，核对远端 SHA 与 T01 发布的基线一致。若集成分支已前进，先由 T01 确认新的起点。已有临时工作树先检查状态再复用，不覆盖已有分支或目录。
@@ -234,7 +241,7 @@ git merge-base --is-ancestor e46ddc37 HEAD
   git worktree list
   base=$(git rev-parse origin/blood-migration-guide)
   echo "远端基线 $base"
-  git merge-base --is-ancestor e46ddc37 "$base"
+  git merge-base --is-ancestor 290ebbd4 "$base"
   read -r -p '输入 T01 发布的完整基线 SHA ' expected
   test "$base" = "$expected"
   git worktree add --no-track -b blood-t05 ../yuki-blood-t05 "$base"
@@ -297,7 +304,7 @@ cp -R native/transport "$work/probe"
 | 可重放记录过期，或旧连接迟到             | 返回缺口或按既有规则重新同步。过期回调不能释放或改写新实例               |
 | 父轮结束、子任务仍在后台，或审批答复迟到 | 保留有效子任务。迟到答复不得作用于下一轮                                 |
 
-首批定向用例从包含 #458 的代码树运行。保留旧版作为独立对照进程，新版必须跑同一组断言并能证明走了 Blood。旧 TS 单测自行通过不能代替原生集成测试。
+首批定向用例分别在 N0 基线和候选版本上运行。保留旧版作为独立对照进程，新版必须跑同一组断言并能证明走了 Blood。旧 TS 单测自行通过不能代替原生集成测试。
 
 ```bash
 pnpm exec vitest run \
@@ -360,7 +367,7 @@ pnpm exec vitest run \
 ```text
 你负责 Yuki Blood 原生服务端的 [T 编号与名称]，交付 [用户操作 → 可观察结果]。
 阅读 docs/blood-server-migration.md 的分工、分支约定、[N 阶段] 和统一验收。
-开工前由 T01 确认 blood-migration-guide 已同步 #458（e46ddc37），发布 [完整基线 SHA]。
+blood-migration-guide 已同步 #455–#458。按 N0 核对 T01 发布的 [完整基线 SHA]，无需重复合并。
 所有步骤都在该分支开发，允许从该 SHA 切出独立临时分支和 worktree 并行开发。
 按 N0 核对基线，交付前同步最新 blood-migration-guide 并重测，PR 只合回该分支。
 确认合入且无遗留改动后清理自己的临时 worktree。不得从 main 另起开发线或直接向 main 交付。
@@ -893,7 +900,7 @@ pnpm exec vitest run \
 
 ```text
 请按 docs/blood-server-migration.md「独立迁移计划 · MCP 和 Skills 管理」实施 L0 到 L3。
-你负责 T09。按 N0 确认 blood-migration-guide 已同步 #458，记录 T01 发布的基线 SHA。
+你负责 T09。blood-migration-guide 已同步 #455–#458，按 N0 核对并记录 T01 发布的基线 SHA。
 L0 到 L3 均在该分支开发，可从该 SHA 切出临时 worktree，重测后只合回 blood-migration-guide。
 只负责机器资源库，公共入口由 T01 集成，保持已有业务语义。
 
