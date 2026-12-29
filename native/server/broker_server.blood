@@ -1,0 +1,734 @@
+namespace yuki_server
+
+priv const BROKER_TOKEN_LISTENER: u64 = 9_223_372_036_854_775_810
+priv const BROKER_TOKEN_SIGNAL: u64 = 9_223_372_036_854_775_811
+priv const BROKER_TIMER_MAINT: u64 = 1
+priv const BROKER_TIMER_STREAM: u64 = 2
+priv const BROKER_READ_CHUNK: u64 = 16_384
+
+@derive(Copy)
+priv enum BrokerIoStep {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+priv fn broker_step_of_io(err: std.sys.IoError) -> BrokerIoStep {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other { code } => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+priv fn broker_close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn broker_watch(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    raw_token: u64,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: raw_token }
+    try {
+        std.sys.Poll.modify(mut poll, fd, tok, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, tok, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+}
+
+priv fn broker_watch_client(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    want_write: bool,
+) -> bool needs { std.sys.Poll } {
+    let interest = if want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    broker_watch(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+priv fn broker_read_fd(fd: i32, mut into: std.bytes.Bytes) -> BrokerIoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let step: BrokerIoStep = try {
+        let n = std.sys.Net.recv_upto(f, mut into, BROKER_READ_CHUNK)?
+        if n == 0 { .Ended } else { .Moved { n } }
+    } catch {
+        err => broker_step_of_io(err),
+    }
+    let _ = std.os.into_raw(move f)
+    step
+}
+
+priv fn broker_write_fd(fd: i32, tx: std.bytes.Bytes, from: u64) -> BrokerIoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let step: BrokerIoStep = try {
+        .Moved { n: std.sys.Net.send_from(f, tx, from)? }
+    } catch {
+        err => broker_step_of_io(err),
+    }
+    let _ = std.os.into_raw(move f)
+    step
+}
+
+/// Flushes queued bytes in `client.outbox` non-blockingly and updates Poll interest.
+/// If flushing frees room below `BROKER_CLIENT_WRITE_HIGH_WATER`, pumps more retained records.
+priv fn broker_flush_client(
+    mut poll: std.sys.Poller,
+    mut state: BrokerState,
+    mut client: BrokerClient,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let fd = client.fd
+    let sent: BrokerIoStep = loop (at: u64 = 0) {
+        if at == client.outbox.len() {
+            break .Moved { n: at }
+        }
+        match broker_write_fd(fd, client.outbox, at) {
+            .Moved { n } => continue(at + n),
+            .Blocked => break .Moved { n: at },
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved { n } => {
+            if n > 0 {
+                client.outbox.consume(n)
+                if client.outbox.len() < BROKER_CLIENT_WRITE_HIGH_WATER {
+                    broker_pump_client(mut state, mut client)
+                    // Try one more non-blocking flush of newly pumped records.
+                    let sent2: BrokerIoStep = loop (at2: u64 = 0) {
+                        if at2 == client.outbox.len() {
+                            break .Moved { n: at2 }
+                        }
+                        match broker_write_fd(fd, client.outbox, at2) {
+                            .Moved { n: m } => continue(at2 + m),
+                            .Blocked => break .Moved { n: at2 },
+                            _ => break .Failed,
+                        }
+                    }
+                    match sent2 {
+                        .Moved { n: n2 } => client.outbox.consume(n2),
+                        _ => return false,
+                    }
+                }
+            }
+            if client.peer_eof && client.outbox.len() == 0 {
+                return false
+            }
+            broker_watch_client(mut poll, fd, client.outbox.len() > 0)
+        },
+        _ => false,
+    }
+}
+
+/// Processes all complete 13-byte wire frames currently buffered in `client.inbox`.
+/// Updates `client.acked` on EVERY frame (including KeepAlive) before dispatching.
+/// Returns `false` if a framing/retained-buffer cap violation occurred and the client must drop.
+priv fn broker_process_client_frames(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if client.inbox.len() > WIRE_MAX_RETAINED_BYTES {
+        return false
+    }
+    loop {
+        let decoded: Option<WireDecode> = try {
+            .Some(decode_wire_frame(client.inbox, WIRE_MAX_PAYLOAD_BYTES)?)
+        } catch {
+            ServerError.Framing { .. }
+            | ServerError.Sqlite { .. }
+            | ServerError.Io { .. }
+            | ServerError.Timeout { .. }
+            | ServerError.Cancelled { .. }
+            | ServerError.Process { .. }
+            | ServerError.InvalidArg { .. }
+            | ServerError.Assertion { .. } => .None,
+        }
+        match decoded {
+            .None => return false,
+            .Some(.Incomplete) => return true,
+            .Some(.Ready { frame, consumed }) => {
+                client.inbox.consume(consumed)
+                client.frames_in += 1
+                // Host's ack travels on every frame, keepalives included: read it first.
+                let ack_u64 = frame.ack.to_u64()
+                if ack_u64 > client.acked {
+                    client.acked = ack_u64
+                    if state.config.ack_window > 0 {
+                        broker_pump_client(mut state, mut client)
+                    }
+                }
+                if frame.kind == FRAME_TYPE_KEEPALIVE {
+                    broker_queue_keepalive(mut state, mut client)
+                    continue
+                }
+                if frame.kind == FRAME_TYPE_REGULAR || frame.kind == FRAME_TYPE_HANDSHAKE {
+                    broker_dispatch_json_frame(mut state, mut client, frame.payload.view_of())
+                    broker_pump_client(mut state, mut client)
+                }
+                continue
+            },
+        }
+    }
+}
+
+priv fn broker_reset_idle_timers(mut state: BrokerState) {
+    state.idle_since_ms = .None
+    let sids = state.sessions.keys()
+    for i in 0..sids.len() {
+        let sid = sids[i]
+        if state.sessions.remove(sid) is .Some(s) {
+            s.quiet_since_ms = .None
+            state.sessions.insert(sid.clone(), move s)
+        }
+    }
+}
+
+priv fn broker_flush_all_clients(
+    mut poll: std.sys.Poller,
+    mut state: BrokerState,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let fds = state.clients.keys()
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if state.clients.remove(fd) is .Some(cli) {
+            if cli.outbox.len() > 0 {
+                let keep = broker_flush_client(mut poll, mut state, mut cli)
+                if keep {
+                    state.clients.insert(fd, move cli)
+                } else {
+                    std.sys.Poll.deregister(mut poll, fd) ?? ()
+                    broker_close_fd(fd)
+                    broker_reset_idle_timers(mut state)
+                }
+            } else {
+                state.clients.insert(fd, move cli)
+            }
+        }
+    }
+}
+
+/// Runs a full Blood Local Broker instance for `config`:
+/// 1. Ensures `0700` private dirs (`root`, `run`, `journal`, `logs`).
+/// 2. Acquires exclusive OS lock on `<pidFile>.startup` (`SQLITE_BUSY` -> returns exit code `0`
+///    immediately without touching logs, PID file, socket, or journals — postmortem 094).
+/// 3. Probes live socket (`hello`) and verifies PID identity (`AlreadyListening` -> `0`,
+///    `LivingPidConflict` -> `3`).
+/// 4. Writes PID file (`0600`), binds AF_UNIX socket (`0600` + `stat` mode check + peer UID
+///    enforcement), and ONLY AFTER listen succeeds calls `broker_sweep_journals`.
+/// 5. Releases startup lock and serves concurrent clients on `std.sys.Poll` + `TimerHeap` + `Signals`.
+/// 6. On `daemon.stop` / `SIGTERM` / `SIGINT` / idle exit, notifies clients `daemon.stopping`,
+///    cleans up sessions and rings, and unlinks PID + socket via `broker_take_away`.
+pub fn broker_run_server(
+    move config: BrokerConfig,
+) -> u8 needs {
+    SqliteFfi,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+} fails { ServerError } {
+    let paths = BrokerPaths.for_root(config.root)
+    broker_ensure_dirs(paths)?
+
+    // 1. OS-level exclusive startup ownership lock (postmortem 094).
+    let lock = match broker_try_acquire_startup_lock(paths.startup_lock_file)? {
+        .Some(l) => l,
+        .None => return 0u8,
+    }
+
+    let own_pid = std.os.current_pid()
+    let expected_uid = match config.expected_peer_uid {
+        .Some(u) => u,
+        .None => match std.os.current_euid() {
+            .Some(u) => u,
+            .None => {
+                lock.release()
+                fail ServerError.Io { context: "broker.current_euid", detail: "could not determine current euid" }
+            },
+        },
+    }
+
+    // 2. While holding startup lock: probe live socket & check PID identity.
+    let own_hint = match std.path.OsPath.from_str(config.exec_path).file_name() {
+        .Some(name_bytes) => {
+            let nb = std.bytes.Bytes.with_capacity(name_bytes.len)
+            nb.push_bytes(name_bytes)
+            nb.into_str_lossy()
+        },
+        .None => "yuki-server",
+    }
+    match broker_check_address(paths, own_pid, own_hint) {
+        .Available => (),
+        .AlreadyListening { .. } => {
+            lock.release()
+            return 0u8
+        },
+        .LivingPidConflict { .. } => {
+            lock.release()
+            return 3u8
+        },
+    }
+
+    // 3. Write PID file before listening.
+    let started_at_ms = broker_now_ms()
+    let started_at_ns = std.sys.Clock.now()
+    let pid_text = match try broker_write_pid_file(paths.pid_file, own_pid, started_at_ms, config.fingerprint) {
+        .Ok(t) => t,
+        .Err(err) => {
+            lock.release()
+            fail err
+        },
+    }
+
+    // 4. Bind AF_UNIX listener with atomic `0600` mode and verify via `stat`.
+    let listener = match try std.sys.Unix.listen_with_mode(paths.socket_path, 64, BROKER_FILE_MODE) {
+        .Ok(fd) => fd,
+        .Err(err) => {
+            broker_remove_pid_if_matches(paths.pid_file, pid_text)
+            lock.release()
+            fail io_err("broker.listen_with_mode", err)
+        },
+    }
+    let listener_raw = std.os.into_raw(move listener)
+
+    let nb_err: Option<ServerError> = {
+        let l = std.os.from_raw(listener_raw)
+        let e: Option<ServerError> = try {
+            std.sys.Net.set_nonblocking(l, true)?
+            .None
+        } catch {
+            err => .Some(io_err("broker.set_nonblocking", err)),
+        }
+        let _ = std.os.into_raw(move l)
+        e
+    }
+    if nb_err is .Some(err) {
+        broker_close_fd(listener_raw)
+        broker_take_away(paths, pid_text)
+        lock.release()
+        fail err
+    }
+
+    let mode_ok = try {
+        let st = std.sys.Fs.stat(paths.socket_path)?
+        (st.mode & 511u16) == (BROKER_FILE_MODE & 511u32).to_u16()
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !mode_ok {
+        broker_close_fd(listener_raw)
+        broker_take_away(paths, pid_text)
+        lock.release()
+        fail ServerError.Assertion { detail: "broker socket mode verification failed (expected 0600)" }
+    }
+
+    // 5. Listen succeeded! Now and ONLY NOW sweep orphaned journals from dead generations (094).
+    broker_sweep_journals(paths.journal_dir)
+
+    // 6. Release startup lock now that we own the socket & PID file.
+    lock.release()
+
+    // 7. Set up Poll + TimerHeap + Signals (SIGHUP ignored, SIGTERM/SIGINT graceful stop).
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(err) => {
+            broker_close_fd(listener_raw)
+            broker_take_away(paths, pid_text)
+            fail io_err("broker.poll_open", err)
+        },
+    }
+    if !broker_watch(mut poll, listener_raw, BROKER_TOKEN_LISTENER, std.sys.Interest.of(.Readable)) {
+        std.sys.Poll.close(mut poll) ?? ()
+        broker_close_fd(listener_raw)
+        broker_take_away(paths, pid_text)
+        fail ServerError.Io { context: "broker.poll_register", detail: "failed to watch listener" }
+    }
+
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
+        let sigs: Vec<std.sys.Signal> = [.Hup, .Term, .Int]
+        let sw = std.sys.Signals.open(sigs)?
+        if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+            let _ = broker_watch(mut poll, sfd.raw_fd(), BROKER_TOKEN_SIGNAL, std.sys.Interest.of(.Readable))
+        }
+        .Some(move sw)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+
+    let timers = std.sys.TimerHeap.new()
+    timers.set(BROKER_TIMER_MAINT, .Some(std.sys.Clock.now() + 1_000_000_000u64))
+
+    let state = BrokerState.new(move config, move paths, own_pid, started_at_ms, started_at_ns)
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+
+    loop {
+        if state.stopping {
+            break
+        }
+        let waited_ok = try {
+            let _ = std.sys.Poll.wait_timers(mut poll, mut timers, mut ready, .Some(100_000_000u64))?
+            true
+        } catch {
+            err => err.is_interrupted(),
+        }
+        if !waited_ok {
+            break
+        }
+
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == BROKER_TOKEN_SIGNAL {
+                if sig_watcher_opt is .Some(sw) {
+                    loop {
+                        let got = try {
+                            std.sys.Signals.try_recv(sw)?
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        match got {
+                            .None => break,
+                            .Some(.Hup) => {
+                                // Sessions are owned by the broker, not a terminal: ignore SIGHUP.
+                                continue
+                            },
+                            .Some(.Term) => {
+                                state.stopping = true
+                                state.stop_reason = "signal SIGTERM"
+                                break
+                            },
+                            .Some(.Int) => {
+                                state.stopping = true
+                                state.stop_reason = "signal SIGINT"
+                                break
+                            },
+                            .Some(_) => continue,
+                        }
+                    }
+                }
+            } else if ev.token.timer_slot() is .Some(slot) {
+                if timers.take_fired(slot) {
+                    let now_ns = std.sys.Clock.now()
+                    let now_ms = broker_now_ms()
+                    if slot == BROKER_TIMER_MAINT {
+                        broker_maintenance_tick(mut state, now_ms)
+                        if !state.stopping {
+                            timers.set(BROKER_TIMER_MAINT, .Some(now_ns + 1_000_000_000u64))
+                        }
+                    } else if slot == BROKER_TIMER_STREAM {
+                        let next_due = broker_tick_scheduled(mut state, now_ns, now_ms)
+                        timers.set(BROKER_TIMER_STREAM, next_due)
+                        broker_flush_all_clients(mut poll, mut state)
+                    }
+                }
+            } else if ev.token.raw == BROKER_TOKEN_LISTENER {
+                loop {
+                    if state.stopping {
+                        break
+                    }
+                    let l = std.os.from_raw(listener_raw)
+                    let accepted: Option<std.os.Fd> = try {
+                        .Some(std.sys.Net.accept_nonblocking(l)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    let _ = std.os.into_raw(move l)
+                    match accepted {
+                        .None => break,
+                        .Some(client_fd) => {
+                            let peer_ok = try {
+                                let peer = std.sys.Unix.peer(client_fd)?
+                                peer.uid() == expected_uid
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                            if !peer_ok {
+                                std.sys.Net.close_quiet(move client_fd)
+                                continue
+                            }
+                            let nb_ok = try {
+                                std.sys.Net.set_nonblocking(client_fd, true)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                            let cfd = std.os.into_raw(move client_fd)
+                            if nb_ok && broker_watch_client(mut poll, cfd, false) {
+                                let cid = state.next_client_id
+                                state.next_client_id += 1
+                                let cli = BrokerClient.new(cid, cfd, broker_now_ms())
+                                state.clients.insert(cfd, move cli)
+                                broker_reset_idle_timers(mut state)
+                            } else {
+                                broker_close_fd(cfd)
+                            }
+                            continue
+                        },
+                    }
+                }
+            } else {
+                let cfd = (ev.token.raw - 1).to_i32()
+                if ev.error && !ev.readable {
+                    let _ = state.clients.remove(cfd)
+                    std.sys.Poll.deregister(mut poll, cfd) ?? ()
+                    broker_close_fd(cfd)
+                    broker_reset_idle_timers(mut state)
+                } else if state.clients.remove(cfd) is .Some(cli) {
+                    let keep_open = true
+                    if ev.readable || (ev.hangup && !cli.peer_eof) {
+                        loop {
+                            match broker_read_fd(cfd, mut cli.inbox) {
+                                .Moved { n } => {
+                                    cli.bytes_in += n
+                                    if !broker_process_client_frames(mut state, mut cli) {
+                                        keep_open = false
+                                        break
+                                    }
+                                    continue
+                                },
+                                .Blocked => break,
+                                .Ended => {
+                                    cli.peer_eof = true
+                                    break
+                                },
+                                .Failed => {
+                                    keep_open = false
+                                    break
+                                },
+                            }
+                        }
+                    }
+                    if keep_open && (ev.writable || cli.outbox.len() > 0) {
+                        keep_open = broker_flush_client(mut poll, mut state, mut cli)
+                    } else if keep_open && (cli.peer_eof || ev.hangup || ev.error) {
+                        keep_open = false
+                    } else if keep_open {
+                        keep_open = broker_watch_client(mut poll, cfd, false)
+                    }
+                    if keep_open && ev.error {
+                        keep_open = false
+                    }
+                    if keep_open {
+                        state.clients.insert(cfd, move cli)
+                    } else {
+                        std.sys.Poll.deregister(mut poll, cfd) ?? ()
+                        broker_close_fd(cfd)
+                        broker_reset_idle_timers(mut state)
+                    }
+                    // Pump & flush sibling clients if this request produced records or scheduled chunks.
+                    broker_pump_all(mut state)
+                    broker_flush_all_clients(mut poll, mut state)
+                    if state.scheduled.len() > 0 {
+                        let earliest = state.scheduled[0].emit_at_ns
+                        for k in 1..state.scheduled.len() {
+                            if state.scheduled[k].emit_at_ns < earliest {
+                                earliest = state.scheduled[k].emit_at_ns
+                            }
+                        }
+                        timers.set(BROKER_TIMER_STREAM, .Some(earliest))
+                    }
+                }
+            }
+        }
+        continue
+    }
+
+    // Graceful shutdown: send `daemon.stopping`, flush best-effort, close clients & rings, take away PID+socket.
+    let stop_why = if state.stop_reason.is_empty() { "shutdown" } else { state.stop_reason.clone() }
+    let stop_w = std.json.Writer.with_capacity(64)
+    stop_w.begin_object()
+    stop_w.field_str("why", stop_why)
+    stop_w.end_object()
+    let stop_params = stop_w.finish()
+
+    let fds = state.clients.keys()
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if state.clients.remove(fd) is .Some(cli) {
+            broker_send_notify(mut state, mut cli, "daemon.stopping", stop_params)
+            // Best-effort non-blocking flush of any pending reply (e.g. daemon.stop result) + stopping notice.
+            let _ = loop (at: u64 = 0) {
+                if at == cli.outbox.len() {
+                    break at
+                }
+                match broker_write_fd(fd, cli.outbox, at) {
+                    .Moved { n } => continue(at + n),
+                    _ => break at,
+                }
+            }
+            std.sys.Poll.deregister(mut poll, fd) ?? ()
+            broker_close_fd(fd)
+        }
+    }
+
+    let sids = state.sessions.keys()
+    for i in 0..sids.len() {
+        if state.sessions.remove(sids[i]) is .Some(s) {
+            s.ring.forget()
+        }
+    }
+
+    match move sig_watcher_opt {
+        .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+        .None => (),
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    broker_close_fd(listener_raw)
+    broker_take_away(state.paths, pid_text)
+    0u8
+}
+
+priv fn broker_parse_u64_flag(name: str, raw: str) -> u64 fails { ServerError } {
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        _ => fail ServerError.InvalidArg { detail: "$name expects an unsigned integer, got '$raw'" },
+    }
+}
+
+/// CLI entrypoint for `yuki-server broker --root <dir> [--fingerprint <fp>] [...]`.
+pub fn broker_run_cli(
+    args: Vec<str>,
+) -> u8 needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
+    let root = ""
+    let fingerprint = "blood-local"
+    let idle_ms = BROKER_DEFAULT_IDLE_MS
+    let unattended_ms = BROKER_DEFAULT_UNATTENDED_MS
+    let retain_bytes = BROKER_DEFAULT_RETAIN_BYTES
+    let journal_bytes = BROKER_DEFAULT_JOURNAL_BYTES
+    let segment_bytes = BROKER_DEFAULT_SEGMENT_BYTES
+    let ack_window = BROKER_DEFAULT_ACK_WINDOW
+
+    let parse_err: Option<ServerError> = try {
+        let idx: u64 = 1
+        while idx < args.len() {
+            let a = args[idx]
+            if a == "--root" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--root requires a directory path" }
+                }
+                root = args[idx + 1].clone()
+                idx += 2
+            } else if a == "--fingerprint" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--fingerprint requires a value" }
+                }
+                fingerprint = args[idx + 1].clone()
+                idx += 2
+            } else if a == "--idle-ms" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--idle-ms requires a number" }
+                }
+                idle_ms = broker_parse_u64_flag("--idle-ms", args[idx + 1])?
+                idx += 2
+            } else if a == "--unattended-ms" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--unattended-ms requires a number" }
+                }
+                unattended_ms = broker_parse_u64_flag("--unattended-ms", args[idx + 1])?
+                idx += 2
+            } else if a == "--retain-bytes" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--retain-bytes requires a number" }
+                }
+                retain_bytes = broker_parse_u64_flag("--retain-bytes", args[idx + 1])?
+                idx += 2
+            } else if a == "--journal-bytes" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--journal-bytes requires a number" }
+                }
+                journal_bytes = broker_parse_u64_flag("--journal-bytes", args[idx + 1])?
+                idx += 2
+            } else if a == "--segment-bytes" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--segment-bytes requires a number" }
+                }
+                segment_bytes = broker_parse_u64_flag("--segment-bytes", args[idx + 1])?
+                idx += 2
+            } else if a == "--ack-window" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--ack-window requires a number" }
+                }
+                ack_window = broker_parse_u64_flag("--ack-window", args[idx + 1])?
+                idx += 2
+            } else if a == "--mcp-hold-ms" || a == "--with-runtimes" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "$a requires a value" }
+                }
+                idx += 2
+            } else if a == "--login-shell" {
+                idx += 1
+            } else {
+                fail ServerError.InvalidArg { detail: "unknown broker argument '$a'" }
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+
+    if parse_err is .Some(err) {
+        std.sys.Stdio.eprintln("yuki-server broker: ${err.format()}")
+        return 2u8
+    }
+    if root.is_empty() {
+        std.sys.Stdio.eprintln("yuki-server broker: requires --root <dir>")
+        return 2u8
+    }
+
+    let home = match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => "",
+    }
+    let exec_path = match std.sys.Env.arg(0) {
+        .Some(p) => p,
+        .None => "yuki-server",
+    }
+    let cfg = BrokerConfig.default_for(root, fingerprint)
+    cfg.idle_ms = idle_ms
+    cfg.unattended_ms = unattended_ms
+    cfg.retain_bytes = retain_bytes
+    cfg.journal_bytes = journal_bytes
+    cfg.segment_bytes = segment_bytes
+    cfg.ack_window = ack_window
+    cfg.exec_path = exec_path
+    cfg.home = home
+    try {
+        broker_run_server(move cfg)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("yuki-server broker: ${err.format()}")
+            1u8
+        },
+    }
+}
