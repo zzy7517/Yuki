@@ -1,0 +1,1229 @@
+namespace yuki_server
+
+/// Shared Relay close codes matching `packages/relay-contract/src/protocol.ts`.
+pub const RELAY_CLOSE_BAD_CREDENTIAL: i32 = 4401
+pub const RELAY_CLOSE_HOST_OFFLINE: i32 = 4404
+pub const RELAY_CLOSE_PEER_GONE: i32 = 4408
+pub const RELAY_CLOSE_OVERLOADED_OR_WEDGED: i32 = 4429
+pub const RELAY_CLOSE_DRAINING: i32 = 4503
+
+/// Protocol limits matching `RELAY_LIMITS` in `packages/relay-contract/src/protocol.ts`.
+pub const RELAY_INVITE_MAX_USES: i64 = 5
+pub const RELAY_INVITE_COOLDOWN_MS: i64 = 2000
+pub const RELAY_GRACE_TTL_MS: i64 = 86_400_000
+pub const RELAY_SPLICE_LOW_WATER: u64 = 65_536
+pub const RELAY_SPLICE_HIGH_WATER: u64 = 262_144
+pub const RELAY_SPLICE_MAX_QUEUE_BYTES: u64 = 8_650_752
+pub const RELAY_SPLICE_MAX_QUEUE_FRAMES: u64 = 4096
+
+/// Host topology kind registered against the Relay.
+@derive(Copy, Eq)
+pub enum RelayHostKind {
+    MacHost
+    StandaloneDevbox
+}
+
+/// Transport channel on which a pairing nonce was issued or presented (Postmortem 128).
+@derive(Copy, Eq)
+pub enum RelayTransport {
+    Direct
+    Relay
+}
+
+/// Invite redemption outcome matching `native/transport/pairing.blood` and `RelayLedger`.
+@derive(Copy, Eq)
+pub enum RelayInviteDecision {
+    Accepted
+    HostOffline
+    UnknownCredential
+    Expired
+    Exhausted
+    Cooldown
+}
+
+/// Outcome of authorizing/installing a paired device credential on a host.
+@derive(Copy, Eq)
+pub enum RelayAuthResult {
+    Committed { expires_at: i64 }
+    DeviceRevoked
+    HostNotFound
+}
+
+/// Outcome of verifying a paired device credential for host access.
+pub enum RelayAccessDecision {
+    AllowedCurrent { device_id: str }
+    AllowedGrace { device_id: str }
+    HostOffline
+    DeviceRevoked
+    CredentialExpired
+    UnknownCredential
+}
+
+/// Outcome of pair-nonce validation (pre-verify and post-verify atomic claim, Postmortem 128).
+pub enum RelayNonceDecision {
+    Valid
+    Rejected { close_code: i32, reason: str }
+}
+
+/// Per-frame splice forwarding decision matching `native/transport/relay.blood::relay_queue`
+/// and Postmortem 129 (`high_water == 0` never bypasses backpressure).
+@derive(Copy, Eq)
+pub enum RelaySpliceDecision {
+    ForwardNow
+    Enqueue
+    RejectBackpressure
+}
+
+/// Splice flow-control hysteresis decision matching `native/transport/relay.blood::relay_flow`.
+@derive(Copy, Eq)
+pub enum RelayFlowDecision {
+    NoChange
+    Pause
+    Resume
+    ResetProgress
+    Wedged
+}
+
+/// Normalized close frame propagated across a spliced relay connection.
+pub struct RelayCloseResult {
+    pub code: i32
+    pub reason: str
+}
+
+priv struct RelayPairNonceEntry {
+    nonce: str
+    transport: RelayTransport
+    expires_at: i64
+}
+
+/// In-memory single-use pair-nonce store enforcing strict transport isolation (Postmortem 128).
+pub struct RelayPairNonceStore {
+    priv entries: Vec<RelayPairNonceEntry>
+}
+
+/// Per-direction splice queue & backpressure state (Postmortem 129).
+pub struct RelaySpliceState {
+    pub low_water_bytes: u64
+    pub high_water_bytes: u64
+    pub max_queue_bytes: u64
+    pub max_queue_frames: u64
+    pub budget_max_bytes: u64
+    pub budget_used_bytes: u64
+    pub queued_frames: u64
+    pub queued_bytes: u64
+    pub direct_forwarded: u64
+    pub paused: bool
+    pub closed_code: i32
+}
+
+priv fn relay_host_kind_str(kind: RelayHostKind) -> str {
+    match kind {
+        .MacHost => "mac",
+        .StandaloneDevbox => "standalone_devbox",
+    }
+}
+
+/// Ensures the connection-local, non-persistent live-host table exists on this SQLite handle.
+/// Because `TEMP` tables live strictly in the current DB connection/process and vanish on
+/// close/reopen/restart, reopening SQLite can NEVER mistake a stale disk row for a live host.
+priv fn relay_ensure_live_table(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TEMP TABLE IF NOT EXISTS relay_live_hosts (relay_host_id TEXT PRIMARY KEY, conn_epoch INTEGER NOT NULL, connected_at INTEGER NOT NULL);",
+    )?
+}
+
+/// Initializes SQLite tables for T11 Relay Ledger, Invites, Device Credentials, and live-host state.
+pub fn relay_init_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS relay_hosts (relay_host_id TEXT PRIMARY KEY, host_x25519_pub TEXT NOT NULL, host_ed25519_pub TEXT NOT NULL, host_kind TEXT NOT NULL, relay_epoch INTEGER NOT NULL DEFAULT 1, registered_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS relay_invites (relay_host_id TEXT NOT NULL REFERENCES relay_hosts(relay_host_id) ON DELETE CASCADE, invite_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, uses_left INTEGER NOT NULL, cooldown_until INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, PRIMARY KEY (relay_host_id, invite_hash)); CREATE TABLE IF NOT EXISTS relay_device_credentials (relay_host_id TEXT NOT NULL REFERENCES relay_hosts(relay_host_id) ON DELETE CASCADE, device_id TEXT NOT NULL, device_name TEXT NOT NULL, device_pub_key TEXT NOT NULL, current_hash TEXT NOT NULL, current_expires_at INTEGER NOT NULL, grace_hash TEXT, grace_expires_at INTEGER, last_req_id TEXT, revoked_at INTEGER, updated_at INTEGER NOT NULL, PRIMARY KEY (relay_host_id, device_id));",
+    )?
+    relay_ensure_live_table(db)?
+}
+
+/// Computes effective pairing deadline as `min(nonce_expires_at, invite_expires_at)` if both
+/// are strictly in the future, else `0` (matching `native/transport/pairing.blood::pair_deadline`).
+pub fn relay_pair_deadline(now_ms: i64, nonce_expires_at: i64, invite_expires_at: i64) -> i64 {
+    if !(now_ms < nonce_expires_at && now_ms < invite_expires_at) {
+        return 0
+    }
+    if nonce_expires_at < invite_expires_at { nonce_expires_at } else { invite_expires_at }
+}
+
+/// Registers or refreshes a Relay host (either a Mac Host or a standalone Devbox Host).
+/// Rejects registration if the same `relay_host_id` presents mismatched public keys.
+pub fn relay_register_host(
+    db: SqliteDb,
+    relay_host_id: str,
+    x25519_pub: str,
+    ed25519_pub: str,
+    kind: RelayHostKind,
+    epoch: i64,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if relay_host_id.is_empty() || x25519_pub.is_empty() || ed25519_pub.is_empty() {
+        fail ServerError.InvalidArg { detail: "relay host identity fields must be non-empty" }
+    }
+    let eff_epoch = if epoch < 1 { 1 } else { epoch }
+    relay_ensure_live_table(db)?
+    db.with_transaction() {
+        let sel = db.prepare(
+            "SELECT host_x25519_pub, host_ed25519_pub, relay_epoch FROM relay_hosts WHERE relay_host_id = ?1;",
+        )?
+        let exists = false
+        let old_x = ""
+        let old_ed = ""
+        let old_epoch: i64 = 1
+        let serr: Option<ServerError> = try {
+            sel.bind_text(1, relay_host_id)?
+            if sel.step()? is .Row {
+                exists = true
+                old_x = sel.column_text(0)?
+                old_ed = sel.column_text(1)?
+                old_epoch = sel.column_i64(2)
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        sel.finalize()?
+        if serr is .Some(err) {
+            fail err
+        }
+
+        let live_epoch: i64 = eff_epoch
+        if exists {
+            if old_x != x25519_pub || old_ed != ed25519_pub {
+                fail ServerError.InvalidArg { detail: "host_key_mismatch: $relay_host_id" }
+            }
+            let next_epoch = if eff_epoch > old_epoch { eff_epoch } else { old_epoch }
+            live_epoch = next_epoch
+            let upd = db.prepare(
+                "UPDATE relay_hosts SET relay_epoch = ?1, last_seen_at = ?2 WHERE relay_host_id = ?3;",
+            )?
+            let uerr: Option<ServerError> = try {
+                upd.bind_i64(1, next_epoch)?
+                upd.bind_i64(2, now_ms)?
+                upd.bind_text(3, relay_host_id)?
+                let _ = upd.step()?
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            upd.finalize()?
+            if uerr is .Some(err) {
+                fail err
+            }
+        } else {
+            let ins = db.prepare(
+                "INSERT INTO relay_hosts (relay_host_id, host_x25519_pub, host_ed25519_pub, host_kind, relay_epoch, registered_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+            )?
+            let ierr: Option<ServerError> = try {
+                ins.bind_text(1, relay_host_id)?
+                ins.bind_text(2, x25519_pub)?
+                ins.bind_text(3, ed25519_pub)?
+                ins.bind_text(4, relay_host_kind_str(kind))?
+                ins.bind_i64(5, eff_epoch)?
+                ins.bind_i64(6, now_ms)?
+                ins.bind_i64(7, now_ms)?
+                let _ = ins.step()?
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            ins.finalize()?
+            if ierr is .Some(err) {
+                fail err
+            }
+        }
+
+        let live = db.prepare(
+            "INSERT INTO temp.relay_live_hosts (relay_host_id, conn_epoch, connected_at) VALUES (?1, ?2, ?3) ON CONFLICT(relay_host_id) DO UPDATE SET conn_epoch = excluded.conn_epoch, connected_at = excluded.connected_at;",
+        )?
+        let lerr: Option<ServerError> = try {
+            live.bind_text(1, relay_host_id)?
+            live.bind_i64(2, live_epoch)?
+            live.bind_i64(3, now_ms)?
+            let _ = live.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        live.finalize()?
+        if lerr is .Some(err) {
+            fail err
+        }
+    }?
+}
+
+/// Attaches (`online = true`) or detaches (`online = false`) a host's live connection on this handle.
+/// Liveness is tracked strictly in the connection-local `temp.relay_live_hosts` registry and
+/// NEVER persists across DB reopen/restart.
+pub fn relay_set_host_online(
+    db: SqliteDb,
+    relay_host_id: str,
+    online: bool,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    relay_ensure_live_table(db)?
+    db.with_transaction() {
+        let upd = db.prepare("UPDATE relay_hosts SET last_seen_at = ?1 WHERE relay_host_id = ?2;")?
+        let uerr: Option<ServerError> = try {
+            upd.bind_i64(1, now_ms)?
+            upd.bind_text(2, relay_host_id)?
+            let _ = upd.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        upd.finalize()?
+        if uerr is .Some(err) {
+            fail err
+        }
+
+        if online {
+            if !relay_host_exists(db, relay_host_id)? {
+                fail ServerError.InvalidArg { detail: "host_not_found: $relay_host_id" }
+            }
+            let ins = db.prepare(
+                "INSERT INTO temp.relay_live_hosts (relay_host_id, conn_epoch, connected_at) VALUES (?1, COALESCE((SELECT relay_epoch FROM relay_hosts WHERE relay_host_id = ?1), 1), ?2) ON CONFLICT(relay_host_id) DO UPDATE SET connected_at = excluded.connected_at;",
+            )?
+            let ierr: Option<ServerError> = try {
+                ins.bind_text(1, relay_host_id)?
+                ins.bind_i64(2, now_ms)?
+                let _ = ins.step()?
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            ins.finalize()?
+            if ierr is .Some(err) {
+                fail err
+            }
+        } else {
+            let del = db.prepare("DELETE FROM temp.relay_live_hosts WHERE relay_host_id = ?1;")?
+            let derr: Option<ServerError> = try {
+                del.bind_text(1, relay_host_id)?
+                let _ = del.step()?
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            del.finalize()?
+            if derr is .Some(err) {
+                fail err
+            }
+        }
+    }?
+}
+
+/// Returns whether `relay_host_id` is registered AND has an active live connection on this handle.
+pub fn relay_is_host_online(db: SqliteDb, relay_host_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    relay_ensure_live_table(db)?
+    let stmt = db.prepare(
+        "SELECT 1 FROM relay_hosts h JOIN temp.relay_live_hosts l ON l.relay_host_id = h.relay_host_id WHERE h.relay_host_id = ?1;",
+    )?
+    let is_online = false
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, relay_host_id)?
+        if stmt.step()? is .Row {
+            is_online = true
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if err_opt is .Some(err) {
+        fail err
+    }
+    is_online
+}
+
+priv fn relay_host_exists(db: SqliteDb, relay_host_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT 1 FROM relay_hosts WHERE relay_host_id = ?1;")?
+    let exists = false
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, relay_host_id)?
+        if stmt.step()? is .Row {
+            exists = true
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if err_opt is .Some(err) {
+        fail err
+    }
+    exists
+}
+
+/// Issues a pairing invite for `relay_host_id` (single-use when `max_uses == 1`, capped at `RELAY_INVITE_MAX_USES`).
+pub fn relay_issue_invite(
+    db: SqliteDb,
+    relay_host_id: str,
+    invite_hash: str,
+    expires_at: i64,
+    max_uses: i64,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if invite_hash.is_empty() || expires_at <= now_ms {
+        fail ServerError.InvalidArg { detail: "invalid_invite_parameters" }
+    }
+    let uses = if max_uses < 1 {
+        1
+    } else if max_uses > RELAY_INVITE_MAX_USES {
+        RELAY_INVITE_MAX_USES
+    } else {
+        max_uses
+    }
+    db.with_transaction() {
+        if !relay_host_exists(db, relay_host_id)? {
+            fail ServerError.InvalidArg { detail: "host_not_found: $relay_host_id" }
+        }
+        let del = db.prepare("DELETE FROM relay_invites WHERE relay_host_id = ?1 AND expires_at <= ?2;")?
+        let derr: Option<ServerError> = try {
+            del.bind_text(1, relay_host_id)?
+            del.bind_i64(2, now_ms)?
+            let _ = del.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        del.finalize()?
+        if derr is .Some(err) {
+            fail err
+        }
+
+        let ins = db.prepare(
+            "INSERT OR REPLACE INTO relay_invites (invite_hash, relay_host_id, expires_at, uses_left, cooldown_until, created_at) VALUES (?1, ?2, ?3, ?4, 0, ?5);",
+        )?
+        let ierr: Option<ServerError> = try {
+            ins.bind_text(1, invite_hash)?
+            ins.bind_text(2, relay_host_id)?
+            ins.bind_i64(3, expires_at)?
+            ins.bind_i64(4, uses)?
+            ins.bind_i64(5, now_ms)?
+            let _ = ins.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        ins.finalize()?
+        if ierr is .Some(err) {
+            fail err
+        }
+    }?
+}
+
+/// Redeems an invite hash against `relay_host_id`, enforcing priority order:
+/// online check -> expiry (deletes expired row) -> exhaustion -> cooldown -> atomic decrement.
+pub fn relay_redeem_invite(
+    db: SqliteDb,
+    relay_host_id: str,
+    invite_hash: str,
+    cooldown_ms: i64,
+    now_ms: i64,
+) -> RelayInviteDecision needs { SqliteFfi } fails { ServerError } {
+    if invite_hash.is_empty() {
+        return .UnknownCredential
+    }
+    db.with_transaction() {
+        if !relay_is_host_online(db, relay_host_id)? {
+            return .HostOffline
+        }
+        let sel = db.prepare(
+            "SELECT expires_at, uses_left, cooldown_until FROM relay_invites WHERE relay_host_id = ?1 AND invite_hash = ?2;",
+        )?
+        let found = false
+        let expires_at: i64 = 0
+        let uses_left: i64 = 0
+        let cooldown_until: i64 = 0
+        let serr: Option<ServerError> = try {
+            sel.bind_text(1, relay_host_id)?
+            sel.bind_text(2, invite_hash)?
+            if sel.step()? is .Row {
+                found = true
+                expires_at = sel.column_i64(0)
+                uses_left = sel.column_i64(1)
+                cooldown_until = sel.column_i64(2)
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        sel.finalize()?
+        if serr is .Some(err) {
+            fail err
+        }
+        if !found {
+            return .UnknownCredential
+        }
+        // Exact priority from native/transport/pairing.blood::relay_invite:
+        // 1. Expired (and remove), 2. Exhausted, 3. Cooldown, 0. Consume.
+        if now_ms >= expires_at {
+            let del = db.prepare("DELETE FROM relay_invites WHERE relay_host_id = ?1 AND invite_hash = ?2;")?
+            let derr: Option<ServerError> = try {
+                del.bind_text(1, relay_host_id)?
+                del.bind_text(2, invite_hash)?
+                let _ = del.step()?
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            del.finalize()?
+            if derr is .Some(err) {
+                fail err
+            }
+            return .Expired
+        }
+        if uses_left <= 0 {
+            return .Exhausted
+        }
+        if now_ms < cooldown_until {
+            return .Cooldown
+        }
+        let eff_cooldown = if cooldown_ms < 0 { 0 } else { cooldown_ms }
+        let upd = db.prepare(
+            "UPDATE relay_invites SET uses_left = ?1, cooldown_until = ?2 WHERE relay_host_id = ?3 AND invite_hash = ?4;",
+        )?
+        let uerr: Option<ServerError> = try {
+            upd.bind_i64(1, uses_left - 1)?
+            upd.bind_i64(2, now_ms + eff_cooldown)?
+            upd.bind_text(3, relay_host_id)?
+            upd.bind_text(4, invite_hash)?
+            let _ = upd.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        upd.finalize()?
+        if uerr is .Some(err) {
+            fail err
+        }
+        .Accepted
+    }?
+}
+
+/// Request to authorize or rotate a paired device credential on a Relay host.
+pub struct RelayAuthorizeRequest {
+    pub relay_host_id: str
+    pub device_id: str
+    pub device_name: str
+    pub device_pub_key: str
+    pub req_id: str
+    pub resume_hash: str
+    pub expires_at: i64
+    pub grace_ms: i64
+    pub now_ms: i64
+}
+
+/// Authorizes or rotates a device credential on `req.relay_host_id` with current+grace overlap.
+/// Idempotent on `req.req_id`; refuses to re-authorize any previously revoked device.
+pub fn relay_authorize_device(
+    db: SqliteDb,
+    req: RelayAuthorizeRequest,
+) -> RelayAuthResult needs { SqliteFfi } fails { ServerError } {
+    if req.device_id.is_empty() || req.resume_hash.is_empty() {
+        fail ServerError.InvalidArg { detail: "device_id and resume_hash must be non-empty" }
+    }
+    db.with_transaction() {
+        if !relay_host_exists(db, req.relay_host_id)? {
+            return .HostNotFound
+        }
+        let sel = db.prepare(
+            "SELECT current_hash, current_expires_at, grace_hash, grace_expires_at, last_req_id, revoked_at FROM relay_device_credentials WHERE relay_host_id = ?1 AND device_id = ?2;",
+        )?
+        let exists = false
+        let cur_hash = ""
+        let cur_exp: i64 = 0
+        let old_grace_hash: Option<str> = .None
+        let old_grace_exp: Option<i64> = .None
+        let last_req: Option<str> = .None
+        let revoked_at: Option<i64> = .None
+        let serr: Option<ServerError> = try {
+            sel.bind_text(1, req.relay_host_id)?
+            sel.bind_text(2, req.device_id)?
+            if sel.step()? is .Row {
+                exists = true
+                cur_hash = sel.column_text(0)?
+                cur_exp = sel.column_i64(1)
+                old_grace_hash = sel.column_text_opt(2)?
+                old_grace_exp = sel.column_i64_opt(3)?
+                last_req = sel.column_text_opt(4)?
+                revoked_at = sel.column_i64_opt(5)?
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        sel.finalize()?
+        if serr is .Some(err) {
+            fail err
+        }
+
+        if exists && revoked_at is .Some(_) {
+            return .DeviceRevoked
+        }
+        if exists {
+            if last_req is .Some(prev_req) {
+                if prev_req == req.req_id {
+                    return .Committed { expires_at: cur_exp }
+                }
+            }
+        }
+
+        let next_grace_hash: Option<str> = .None
+        let next_grace_exp: Option<i64> = .None
+        if exists && cur_hash == req.resume_hash {
+            if old_grace_exp is .Some(ge) {
+                if ge > req.now_ms {
+                    next_grace_hash = old_grace_hash
+                    next_grace_exp = .Some(ge)
+                }
+            }
+        } else if exists && !cur_hash.is_empty() && cur_exp > req.now_ms {
+            next_grace_hash = .Some(cur_hash)
+            let cap = req.now_ms + req.grace_ms
+            next_grace_exp = .Some(if cur_exp < cap { cur_exp } else { cap })
+        }
+
+        let up = db.prepare(
+            "INSERT INTO relay_device_credentials (relay_host_id, device_id, device_name, device_pub_key, current_hash, current_expires_at, grace_hash, grace_expires_at, last_req_id, revoked_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10) ON CONFLICT(relay_host_id, device_id) DO UPDATE SET device_name = excluded.device_name, current_hash = excluded.current_hash, current_expires_at = excluded.current_expires_at, grace_hash = excluded.grace_hash, grace_expires_at = excluded.grace_expires_at, last_req_id = excluded.last_req_id, updated_at = excluded.updated_at WHERE relay_device_credentials.revoked_at IS NULL;",
+        )?
+        let uerr: Option<ServerError> = try {
+            up.bind_text(1, req.relay_host_id)?
+            up.bind_text(2, req.device_id)?
+            up.bind_text(3, req.device_name)?
+            up.bind_text(4, req.device_pub_key)?
+            up.bind_text(5, req.resume_hash)?
+            up.bind_i64(6, req.expires_at)?
+            match next_grace_hash {
+                .Some(gh) => up.bind_text(7, gh)?,
+                .None => up.bind_null(7)?,
+            }
+            match next_grace_exp {
+                .Some(ge) => up.bind_i64(8, ge)?,
+                .None => up.bind_null(8)?,
+            }
+            up.bind_text(9, req.req_id)?
+            up.bind_i64(10, req.now_ms)?
+            let _ = up.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        up.finalize()?
+        if uerr is .Some(err) {
+            fail err
+        }
+        .Committed { expires_at: req.expires_at }
+    }?
+}
+
+/// Revokes a device on `relay_host_id`, clearing any grace window and recording a tombstone.
+pub fn relay_revoke_device(
+    db: SqliteDb,
+    relay_host_id: str,
+    device_id: str,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        if !relay_host_exists(db, relay_host_id)? {
+            return false
+        }
+        let check = db.prepare(
+            "SELECT revoked_at FROM relay_device_credentials WHERE relay_host_id = ?1 AND device_id = ?2;",
+        )?
+        let already_revoked = false
+        let cerr: Option<ServerError> = try {
+            check.bind_text(1, relay_host_id)?
+            check.bind_text(2, device_id)?
+            if check.step()? is .Row {
+                if check.column_i64_opt(0)? is .Some(_) {
+                    already_revoked = true
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        check.finalize()?
+        if cerr is .Some(err) {
+            fail err
+        }
+        if already_revoked {
+            return false
+        }
+
+        let stmt = db.prepare(
+            "INSERT INTO relay_device_credentials (relay_host_id, device_id, device_name, device_pub_key, current_hash, current_expires_at, grace_hash, grace_expires_at, last_req_id, revoked_at, updated_at) VALUES (?1, ?2, '', '', '', 0, NULL, NULL, NULL, ?3, ?4) ON CONFLICT(relay_host_id, device_id) DO UPDATE SET grace_hash = NULL, grace_expires_at = NULL, revoked_at = excluded.revoked_at, updated_at = excluded.updated_at WHERE relay_device_credentials.revoked_at IS NULL;",
+        )?
+        let serr: Option<ServerError> = try {
+            stmt.bind_text(1, relay_host_id)?
+            stmt.bind_text(2, device_id)?
+            stmt.bind_i64(3, now_ms)?
+            stmt.bind_i64(4, now_ms)?
+            let _ = stmt.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        stmt.finalize()?
+        if serr is .Some(err) {
+            fail err
+        }
+        true
+    }?
+}
+
+/// Verifies whether a device credential grants access to `relay_host_id`.
+/// Works independently for standalone Devbox Hosts even when the Mac Host is offline.
+pub fn relay_verify_device_access(
+    db: SqliteDb,
+    relay_host_id: str,
+    credential_hash: str,
+    now_ms: i64,
+) -> RelayAccessDecision needs { SqliteFfi } fails { ServerError } {
+    if credential_hash.is_empty() {
+        return .UnknownCredential
+    }
+    if !relay_is_host_online(db, relay_host_id)? {
+        return .HostOffline
+    }
+    let stmt = db.prepare(
+        "SELECT device_id, current_hash, current_expires_at, grace_hash, grace_expires_at, revoked_at FROM relay_device_credentials WHERE relay_host_id = ?1 AND (current_hash = ?2 OR grace_hash = ?2) LIMIT 1;",
+    )?
+    let decision: RelayAccessDecision = .UnknownCredential
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, relay_host_id)?
+        stmt.bind_text(2, credential_hash)?
+        if stmt.step()? is .Row {
+            let dev_id = stmt.column_text(0)?
+            let cur_hash = stmt.column_text(1)?
+            let cur_exp = stmt.column_i64(2)
+            let g_hash = stmt.column_text_opt(3)?
+            let g_exp = stmt.column_i64_opt(4)?
+            let rev = stmt.column_i64_opt(5)?
+            if rev is .Some(_) {
+                decision = .DeviceRevoked
+            } else if cur_hash == credential_hash && cur_exp > now_ms {
+                decision = .AllowedCurrent { device_id: dev_id }
+            } else if g_hash is .Some(gh) {
+                if gh == credential_hash {
+                    match g_exp {
+                        .Some(ge) => {
+                            if ge > now_ms {
+                                decision = .AllowedGrace { device_id: dev_id }
+                            } else {
+                                decision = .CredentialExpired
+                            }
+                        },
+                        .None => {
+                            decision = .CredentialExpired
+                        },
+                    }
+                } else {
+                    decision = .CredentialExpired
+                }
+            } else {
+                decision = .CredentialExpired
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if err_opt is .Some(err) {
+        fail err
+    }
+    decision
+}
+
+// --------------------------------------------------------------------------- Pair-Nonce Transport Isolation (Postmortem 128)
+
+pub fn relay_nonce_store_new() -> RelayPairNonceStore {
+    RelayPairNonceStore { entries: [] }
+}
+
+/// Issues a single-use pair nonce bound strictly to `transport` (`Direct` or `Relay`).
+pub fn relay_nonce_issue(
+    mut store: RelayPairNonceStore,
+    nonce: str,
+    transport: RelayTransport,
+    expires_at: i64,
+    now_ms: i64,
+) fails { ServerError } {
+    if nonce.is_empty() || expires_at <= now_ms {
+        fail ServerError.InvalidArg { detail: "invalid_pair_nonce_parameters" }
+    }
+    // Sweep expired nonces and reject active duplicates before inserting.
+    let i: u64 = 0
+    while i < store.entries.len() {
+        if store.entries[i].expires_at <= now_ms {
+            try {
+                let _ = store.entries.remove(i)?
+            } catch {
+                std.NotFound { .. } => break,
+            }
+        } else {
+            if store.entries[i].nonce == nonce {
+                fail ServerError.InvalidArg { detail: "duplicate_pair_nonce" }
+            }
+            i += 1
+        }
+    }
+    store.entries.push(RelayPairNonceEntry {
+        nonce: nonce.clone(),
+        transport,
+        expires_at,
+    })
+}
+
+/// Single shared predicate enforcing transport isolation (`entry.transport == leg_transport`)
+/// and strict non-expiry (`entry.expires_at > now_ms`).
+/// Used BOTH before signature verification and during post-async atomic claim (Postmortem 128).
+priv fn relay_pair_nonce_entry_valid(
+    entry: RelayPairNonceEntry,
+    leg_transport: RelayTransport,
+    now_ms: i64,
+) -> bool {
+    entry.transport == leg_transport && entry.expires_at > now_ms
+}
+
+/// Phase 1 (pre-verify): checks pair nonce existence, transport match, and expiry without consuming.
+pub fn relay_nonce_precheck(
+    store: RelayPairNonceStore,
+    nonce: str,
+    leg_transport: RelayTransport,
+    now_ms: i64,
+) -> RelayNonceDecision {
+    for entry in store.entries {
+        if entry.nonce == nonce {
+            if relay_pair_nonce_entry_valid(entry, leg_transport, now_ms) {
+                return .Valid
+            }
+            return .Rejected {
+                close_code: RELAY_CLOSE_BAD_CREDENTIAL,
+                reason: "invalid_pair_nonce",
+            }
+        }
+    }
+    .Rejected {
+        close_code: RELAY_CLOSE_BAD_CREDENTIAL,
+        reason: "invalid_pair_nonce",
+    }
+}
+
+/// Phase 2 (post-verify atomic claim): re-evaluates the exact same `relay_pair_nonce_entry_valid`
+/// predicate (including transport isolation!) and consumes the single-use nonce atomically.
+pub fn relay_nonce_claim(
+    mut store: RelayPairNonceStore,
+    nonce: str,
+    leg_transport: RelayTransport,
+    now_ms: i64,
+) -> RelayNonceDecision {
+    let i: u64 = 0
+    while i < store.entries.len() {
+        if store.entries[i].nonce == nonce {
+            if !relay_pair_nonce_entry_valid(store.entries[i], leg_transport, now_ms) {
+                return .Rejected {
+                    close_code: RELAY_CLOSE_BAD_CREDENTIAL,
+                    reason: "invalid_pair_nonce",
+                }
+            }
+            return try {
+                let _ = store.entries.remove(i)?
+                .Valid
+            } catch {
+                std.NotFound { .. } => .Rejected {
+                    close_code: RELAY_CLOSE_BAD_CREDENTIAL,
+                    reason: "invalid_pair_nonce",
+                },
+            }
+        }
+        i += 1
+    }
+    .Rejected {
+        close_code: RELAY_CLOSE_BAD_CREDENTIAL,
+        reason: "invalid_pair_nonce",
+    }
+}
+
+// --------------------------------------------------------------------------- Splice Backpressure (Postmortem 129)
+
+/// Pure splice queue decision matching `native/transport/relay.blood::relay_queue` and
+/// Postmortem 129: direct-send requires `high_water_bytes > 0 && buffered_bytes < high_water_bytes`.
+/// When `high_water_bytes == 0`, direct-send is NEVER permitted.
+pub fn relay_splice_queue_decision(
+    target_open: bool,
+    buffered_bytes: u64,
+    high_water_bytes: u64,
+    queued_frames: u64,
+    queued_bytes: u64,
+    frame_size: u64,
+    max_queue_frames: u64,
+    max_queue_bytes: u64,
+    budget_remaining: u64,
+) -> RelaySpliceDecision {
+    if target_open && queued_frames == 0 && high_water_bytes > 0 && buffered_bytes < high_water_bytes {
+        return .ForwardNow
+    }
+    if queued_frames >= max_queue_frames
+        || frame_size > max_queue_bytes
+        || queued_bytes > max_queue_bytes - frame_size
+        || frame_size > budget_remaining
+    {
+        return .RejectBackpressure
+    }
+    .Enqueue
+}
+
+/// Flow-control hysteresis decision matching `native/transport/relay.blood::relay_flow`.
+pub fn relay_splice_flow_decision(
+    paused: bool,
+    backlog_bytes: u64,
+    low_water_bytes: u64,
+    high_water_bytes: u64,
+    elapsed_ms: u64,
+    drained_bytes: u64,
+    stall_window_ms: u64,
+    min_bytes_per_sec: u64,
+) -> RelayFlowDecision {
+    if !paused {
+        return if backlog_bytes >= high_water_bytes { .Pause } else { .NoChange }
+    }
+    if backlog_bytes <= low_water_bytes {
+        return .Resume
+    }
+    if elapsed_ms < stall_window_ms {
+        return .NoChange
+    }
+    if drained_bytes * 1000 < min_bytes_per_sec * elapsed_ms {
+        return .Wedged
+    }
+    .ResetProgress
+}
+
+pub fn relay_splice_state_new(
+    low_water_bytes: u64,
+    high_water_bytes: u64,
+    max_queue_bytes: u64,
+    max_queue_frames: u64,
+    budget_max_bytes: u64,
+) -> RelaySpliceState {
+    RelaySpliceState {
+        low_water_bytes,
+        high_water_bytes,
+        max_queue_bytes,
+        max_queue_frames,
+        budget_max_bytes,
+        budget_used_bytes: 0,
+        queued_frames: 0,
+        queued_bytes: 0,
+        direct_forwarded: 0,
+        paused: false,
+        closed_code: 0,
+    }
+}
+
+/// Processes one outbound frame through the splice state machine.
+/// Enforces Postmortem 129: zero `high_water_bytes` never bypasses backpressure via fast-path
+/// direct send; overflow closes with `RELAY_CLOSE_OVERLOADED_OR_WEDGED (4429)`.
+pub fn relay_splice_push(
+    mut state: RelaySpliceState,
+    target_open: bool,
+    target_buffered: u64,
+    frame_size: u64,
+) -> RelaySpliceDecision {
+    if state.closed_code != 0 {
+        return .RejectBackpressure
+    }
+    let remaining = if state.budget_used_bytes >= state.budget_max_bytes {
+        0
+    } else {
+        state.budget_max_bytes - state.budget_used_bytes
+    }
+    let decision = relay_splice_queue_decision(
+        target_open,
+        target_buffered,
+        state.high_water_bytes,
+        state.queued_frames,
+        state.queued_bytes,
+        frame_size,
+        state.max_queue_frames,
+        state.max_queue_bytes,
+        remaining,
+    )
+    match decision {
+        .ForwardNow => {
+            state.direct_forwarded += 1
+        },
+        .Enqueue => {
+            state.queued_frames += 1
+            state.queued_bytes += frame_size
+            state.budget_used_bytes += frame_size
+            let flow = relay_splice_flow_decision(
+                state.paused,
+                state.queued_bytes + target_buffered,
+                state.low_water_bytes,
+                state.high_water_bytes,
+                0,
+                0,
+                10_000,
+                65_536,
+            )
+            if flow == .Pause {
+                state.paused = true
+            }
+        },
+        .RejectBackpressure => {
+            state.closed_code = RELAY_CLOSE_OVERLOADED_OR_WEDGED
+        },
+    }
+    decision
+}
+
+/// Maps a peer close code/reason across a splice, matching `packages/relay-core/src/splice.ts::resolveSpliceClose`.
+/// Only forwards the 4 explicit Host 4401 authentication reasons; everything else fails closed to 4408 `peer_closed`.
+pub fn relay_resolve_splice_close(from_host: bool, code: i32, reason: str) -> RelayCloseResult {
+    if from_host
+        && code == RELAY_CLOSE_BAD_CREDENTIAL
+        && (reason == "device_revoked"
+            || reason == "bad_device_signature"
+            || reason == "invalid_pair_nonce"
+            || reason == "transcript_mismatch")
+    {
+        return RelayCloseResult { code, reason: reason.clone() }
+    }
+    RelayCloseResult {
+        code: RELAY_CLOSE_PEER_GONE,
+        reason: "peer_closed",
+    }
+}
+
+// --------------------------------------------------------------------------- T11 Temp-SQLite Probe
+
+/// Runs the T11 Relay & Devbox Pairing proof suite against a temp SQLite database inside `work_dir`.
+pub fn relay_run_probe(work_dir: str) -> (bool, bool, bool) needs { SqliteFfi } fails { ServerError } {
+    let db_path = std.path.join(work_dir, "t11-relay.sqlite")
+    let db = SqliteDb.open(db_path, 5000)?
+    let out: Result<(bool, bool, bool), ServerError> = try {
+        relay_init_schema(db)?
+
+        if relay_pair_deadline(100, 150, 200) != 150 || relay_pair_deadline(150, 150, 200) != 0 {
+            fail ServerError.Assertion { detail: "relay_pair_deadline boundary mismatch" }
+        }
+
+        // Register Mac Host and Standalone Devbox Host; take Mac Host OFFLINE.
+        relay_register_host(db, "host-mac-1", "mac-x25519", "mac-ed25519", .MacHost, 1, 1000)?
+        relay_register_host(db, "host-devbox-1", "dev-x25519", "dev-ed25519", .StandaloneDevbox, 1, 1000)?
+        relay_set_host_online(db, "host-mac-1", false, 1050)?
+        if relay_is_host_online(db, "host-mac-1")? || !relay_is_host_online(db, "host-devbox-1")? {
+            fail ServerError.Assertion { detail: "unexpected host online state" }
+        }
+
+        let key_mismatch = try {
+            relay_register_host(db, "host-devbox-1", "evil-x25519", "dev-ed25519", .StandaloneDevbox, 2, 1060)?
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            err => fail err,
+        }
+        if !key_mismatch {
+            fail ServerError.Assertion { detail: "host key mismatch must be rejected" }
+        }
+
+        relay_issue_invite(db, "host-mac-1", "inv-mac-1", 5000, 1, 1100)?
+        if relay_redeem_invite(db, "host-mac-1", "inv-mac-1", RELAY_INVITE_COOLDOWN_MS, 1200)? != .HostOffline {
+            fail ServerError.Assertion { detail: "offline Mac host must reject invite redemption" }
+        }
+
+        relay_issue_invite(db, "host-devbox-1", "inv-exp", 1500, 1, 1100)?
+        if relay_redeem_invite(db, "host-devbox-1", "inv-exp", RELAY_INVITE_COOLDOWN_MS, 1500)? != .Expired {
+            fail ServerError.Assertion { detail: "expired invite must be rejected" }
+        }
+
+        relay_issue_invite(db, "host-devbox-1", "inv-once", 5000, 1, 1100)?
+        if relay_redeem_invite(db, "host-devbox-1", "inv-once", RELAY_INVITE_COOLDOWN_MS, 1200)? != .Accepted {
+            fail ServerError.Assertion { detail: "first single-use invite redemption should succeed" }
+        }
+        if relay_redeem_invite(db, "host-devbox-1", "inv-once", RELAY_INVITE_COOLDOWN_MS, 4000)? != .Exhausted {
+            fail ServerError.Assertion { detail: "reused single-use invite must be rejected as Exhausted" }
+        }
+
+        relay_issue_invite(db, "host-devbox-1", "inv-multi", 10_000, 2, 1100)?
+        if relay_redeem_invite(db, "host-devbox-1", "inv-multi", RELAY_INVITE_COOLDOWN_MS, 1200)? != .Accepted {
+            fail ServerError.Assertion { detail: "multi-use invite first redeem should succeed" }
+        }
+        if relay_redeem_invite(db, "host-devbox-1", "inv-multi", RELAY_INVITE_COOLDOWN_MS, 2000)? != .Cooldown {
+            fail ServerError.Assertion { detail: "multi-use invite inside cooldown window must return Cooldown" }
+        }
+        if relay_redeem_invite(db, "host-devbox-1", "inv-multi", RELAY_INVITE_COOLDOWN_MS, 3200)? != .Accepted {
+            fail ServerError.Assertion { detail: "multi-use invite after cooldown should succeed" }
+        }
+        if relay_redeem_invite(db, "host-devbox-1", "inv-multi", RELAY_INVITE_COOLDOWN_MS, 6000)? != .Exhausted {
+            fail ServerError.Assertion { detail: "multi-use invite after max uses must return Exhausted" }
+        }
+
+        let auth1 = relay_authorize_device(
+            db,
+            RelayAuthorizeRequest {
+                relay_host_id: "host-devbox-1",
+                device_id: "phone-1",
+                device_name: "Pixel",
+                device_pub_key: "phone-ed25519",
+                req_id: "req-1",
+                resume_hash: "resume-hash-1",
+                expires_at: 100_000,
+                grace_ms: RELAY_GRACE_TTL_MS,
+                now_ms: 1300,
+            },
+        )?
+        let auth1_replay = relay_authorize_device(
+            db,
+            RelayAuthorizeRequest {
+                relay_host_id: "host-devbox-1",
+                device_id: "phone-1",
+                device_name: "Pixel",
+                device_pub_key: "phone-ed25519",
+                req_id: "req-1",
+                resume_hash: "resume-hash-other",
+                expires_at: 999_999,
+                grace_ms: RELAY_GRACE_TTL_MS,
+                now_ms: 1350,
+            },
+        )?
+        if auth1 != (RelayAuthResult.Committed { expires_at: 100_000 })
+            || auth1_replay != (RelayAuthResult.Committed { expires_at: 100_000 })
+        {
+            fail ServerError.Assertion { detail: "standalone devbox device authorization or idempotent replay failed" }
+        }
+        let auth2 = relay_authorize_device(
+            db,
+            RelayAuthorizeRequest {
+                relay_host_id: "host-devbox-1",
+                device_id: "phone-1",
+                device_name: "Pixel",
+                device_pub_key: "phone-ed25519",
+                req_id: "req-2",
+                resume_hash: "resume-hash-2",
+                expires_at: 200_000,
+                grace_ms: RELAY_GRACE_TTL_MS,
+                now_ms: 1400,
+            },
+        )?
+        if auth2 != (RelayAuthResult.Committed { expires_at: 200_000 }) {
+            fail ServerError.Assertion { detail: "credential rotation failed" }
+        }
+        let acc_cur = relay_verify_device_access(db, "host-devbox-1", "resume-hash-2", 1500)?
+        let acc_grace = relay_verify_device_access(db, "host-devbox-1", "resume-hash-1", 1500)?
+        let standalone_ok = match (acc_cur, acc_grace) {
+            (.AllowedCurrent { device_id: d1 }, .AllowedGrace { device_id: d2 }) => d1 == "phone-1" && d2 == "phone-1",
+            _ => false,
+        }
+        if !standalone_ok {
+            fail ServerError.Assertion { detail: "standalone devbox access verification failed while Mac offline" }
+        }
+        if !relay_revoke_device(db, "host-devbox-1", "phone-1", 1600)? {
+            fail ServerError.Assertion { detail: "device revoke failed" }
+        }
+        let rev_access = relay_verify_device_access(db, "host-devbox-1", "resume-hash-2", 1700)?
+        if !(rev_access is .DeviceRevoked) {
+            fail ServerError.Assertion { detail: "revoked device must be denied access" }
+        }
+        let reauth = relay_authorize_device(
+            db,
+            RelayAuthorizeRequest {
+                relay_host_id: "host-devbox-1",
+                device_id: "phone-1",
+                device_name: "Pixel",
+                device_pub_key: "phone-ed25519",
+                req_id: "req-3",
+                resume_hash: "resume-hash-3",
+                expires_at: 300_000,
+                grace_ms: RELAY_GRACE_TTL_MS,
+                now_ms: 1800,
+            },
+        )?
+        if reauth != .DeviceRevoked {
+            fail ServerError.Assertion { detail: "revoked device must not be re-authorized" }
+        }
+
+        // Postmortem 128: pair-nonce transport isolation on BOTH precheck and post-async atomic claim.
+        let nonces = relay_nonce_store_new()
+        relay_nonce_issue(mut nonces, "n-direct", .Direct, 5000, 1000)?
+        relay_nonce_issue(mut nonces, "n-relay", .Relay, 5000, 1000)?
+
+        let pm128_pre_reject = match relay_nonce_precheck(nonces, "n-direct", .Relay, 1100) {
+            .Rejected { close_code, reason } => close_code == RELAY_CLOSE_BAD_CREDENTIAL && reason == "invalid_pair_nonce",
+            .Valid => false,
+        }
+        let pm128_claim_reject = match relay_nonce_claim(mut nonces, "n-direct", .Relay, 1100) {
+            .Rejected { close_code, reason } => close_code == RELAY_CLOSE_BAD_CREDENTIAL && reason == "invalid_pair_nonce",
+            .Valid => false,
+        }
+        let pm128_rev_claim_reject = match relay_nonce_claim(mut nonces, "n-relay", .Direct, 1100) {
+            .Rejected { close_code, reason } => close_code == RELAY_CLOSE_BAD_CREDENTIAL && reason == "invalid_pair_nonce",
+            .Valid => false,
+        }
+        let valid_claim = relay_nonce_claim(mut nonces, "n-direct", .Direct, 1100) is .Valid
+        let replay_reject = relay_nonce_claim(mut nonces, "n-direct", .Direct, 1101) is .Rejected { .. }
+        let pm128_ok = pm128_pre_reject && pm128_claim_reject && pm128_rev_claim_reject && valid_claim && replay_reject
+        if !pm128_ok {
+            fail ServerError.Assertion { detail: "Postmortem 128 transport nonce re-check failed" }
+        }
+
+        // Postmortem 129: zero high-water MUST NOT bypass queue/backpressure via zero-backlog fast path.
+        let zero_hw = relay_splice_state_new(0, 0, 0, 1, 1024)
+        let zero_hw_dec = relay_splice_push(mut zero_hw, true, 0, 64)
+        let pm129_ok = zero_hw_dec == .RejectBackpressure
+            && zero_hw.direct_forwarded == 0
+            && zero_hw.closed_code == RELAY_CLOSE_OVERLOADED_OR_WEDGED
+        if !pm129_ok {
+            fail ServerError.Assertion { detail: "Postmortem 129 zero high-water bypass detected" }
+        }
+        let normal_sp = relay_splice_state_new(
+            RELAY_SPLICE_LOW_WATER,
+            RELAY_SPLICE_HIGH_WATER,
+            RELAY_SPLICE_MAX_QUEUE_BYTES,
+            RELAY_SPLICE_MAX_QUEUE_FRAMES,
+            1_048_576,
+        )
+        if relay_splice_push(mut normal_sp, true, 0, 512) != .ForwardNow || normal_sp.direct_forwarded != 1 {
+            fail ServerError.Assertion { detail: "normal splice direct-send fast path failed" }
+        }
+        if relay_splice_flow_decision(true, 128_000, RELAY_SPLICE_LOW_WATER, RELAY_SPLICE_HIGH_WATER, 10_000, 0, 10_000, 65_536) != .Wedged {
+            fail ServerError.Assertion { detail: "wedged flow detection failed" }
+        }
+        let close_auth = relay_resolve_splice_close(true, RELAY_CLOSE_BAD_CREDENTIAL, "invalid_pair_nonce")
+        let close_other = relay_resolve_splice_close(true, RELAY_CLOSE_DRAINING, "internal_secret")
+        if close_auth.code != RELAY_CLOSE_BAD_CREDENTIAL || close_other.code != RELAY_CLOSE_PEER_GONE || close_other.reason != "peer_closed" {
+            fail ServerError.Assertion { detail: "relay_resolve_splice_close failed closed check" }
+        }
+        let _ = RELAY_CLOSE_HOST_OFFLINE
+        (standalone_ok, pm128_ok, pm129_ok)
+    }
+    db.close()?
+    let result = match out {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+    // Verify DB reopen resets liveness until host explicitly attaches a live connection again.
+    let db2 = SqliteDb.open(db_path, 5000)?
+    let reopen_check: Result<bool, ServerError> = try {
+        relay_init_schema(db2)?
+        if relay_is_host_online(db2, "host-devbox-1")? {
+            fail ServerError.Assertion { detail: "reopened DB must not treat prior host as live" }
+        }
+        relay_set_host_online(db2, "host-devbox-1", true, 2000)?
+        if !relay_is_host_online(db2, "host-devbox-1")? {
+            fail ServerError.Assertion { detail: "host failed to attach live connection after reopen" }
+        }
+        true
+    }
+    db2.close()?
+    let _ = reopen_check?
+    result
+}
