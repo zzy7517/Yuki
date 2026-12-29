@@ -13,6 +13,7 @@ import type {
   ConversationResults,
   MessageView,
   ProjectResults,
+  TaskResults,
   TimelineSection,
 } from "@yuki/client-contracts";
 import {
@@ -248,7 +249,8 @@ describe("resolveBrokerBackend default cutover & platform policy", () => {
     ).toEqual({ kind: "blood", bin });
   });
 
-  it("ignores empty YUKI_BLOOD_SERVER_BIN and resolves default binary cleanly", () => {
+  it("ignores empty YUKI_BLOOD_SERVER_BIN and rejects directory paths in YUKI_BLOOD_SERVER_BIN", () => {
+    const { dir } = makeFakeBin();
     const resolved = resolveBloodBrokerBinary(
       undefined,
       { YUKI_BLOOD_SERVER_BIN: "   " },
@@ -257,6 +259,31 @@ describe("resolveBrokerBackend default cutover & platform policy", () => {
     expect(resolved).toBe(
       existsSync(defaultBloodBin) ? resolvePath(defaultBloodBin) : null,
     );
+
+    expect(resolveBloodBrokerBinary(dir)).toBeNull();
+    expect(
+      resolveBrokerBackend(
+        {},
+        {
+          platform: "linux",
+          arch: "x64",
+          env: { YUKI_BLOOD_SERVER_BIN: dir },
+        },
+      ),
+    ).toEqual({ kind: "node" });
+    expect(() =>
+      resolveBrokerBackend(
+        {},
+        {
+          platform: "linux",
+          arch: "x64",
+          env: {
+            YUKI_BROKER_BACKEND: "blood",
+            YUKI_BLOOD_SERVER_BIN: dir,
+          },
+        },
+      ),
+    ).toThrow(/Blood local broker binary not found/u);
   });
 });
 
@@ -468,5 +495,246 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
       expect(fallbackHost.localDaemon?.backendKind).toBe("node");
     },
     30_000,
+  );
+
+  linuxX64BloodTest(
+    "disposes Blood sessions across clearConversation, remodel (reopening with new model), releaseAgent, clearContext, letGoTask, and cascade-deleted forgetTask",
+    async () => {
+      expect(existsSync(defaultBloodBin)).toBe(true);
+      vi.stubEnv("YUKI_BROKER_BACKEND", "");
+      vi.stubEnv("YUKI_BLOOD_SERVER_BIN", "");
+
+      const dir = mkdtempSync(join(tempRoot, "yuki-n3-retire-blood-"));
+      const dataDir = join(dir, "data");
+      const projectDir = join(dir, "project");
+      mkdirSync(dataDir, { recursive: true });
+      mkdirSync(projectDir, { recursive: true });
+      cleanups.push(() => {
+        rmSync(dir, { recursive: true, force: true });
+      });
+
+      const host = await startHost({
+        dataDir,
+        port: 0,
+        timer: false,
+        taskRuns: true,
+        localDaemon: {
+          acpCommand: process.execPath,
+          acpArgs: [mockAcpAgentPath, "--unique-session"],
+          root: join(dir, "brokers"),
+          idleMs: 60_000,
+          unattendedMs: 60_000,
+          remote: { helloMs: 5000, requestMs: 10_000 },
+        },
+      });
+      cleanups.push(async () => {
+        await host.localDaemon?.stopBroker(true).catch(() => undefined);
+        await host.stop().catch(() => undefined);
+      });
+
+      const client = connect(
+        `ws://127.0.0.1:${String(host.port)}/ws`,
+        host.token === undefined
+          ? {}
+          : { authorization: `Bearer ${host.token}` },
+      );
+      cleanups.push(() => {
+        client.close();
+      });
+      await client.greeted;
+
+      const sessions = host.product.sessions;
+      const expectZeroBloodSessions = async (): Promise<void> => {
+        await vi.waitFor(
+          async () => {
+            const brokerLive = (
+              (await host.localDaemon?.runtimes.sessionsOf()) ?? []
+            ).filter((s) => s.live).length;
+            expect(brokerLive).toBe(0);
+            expect(sessions.blood.managedSessionIds()).toHaveLength(0);
+          },
+          { timeout: 10_000 },
+        );
+      };
+
+      const { project } = await client.call<ProjectResults["add"]>(
+        "projects",
+        "add",
+        { path: projectDir, name: "RetireBloodProject" },
+      );
+      const { agent } = await client.call<AgentResults["create"]>(
+        "agents",
+        "create",
+        { name: "RetireBloodAcp", runtime: "acp" },
+      );
+
+      const sendAndWait = async (
+        conversationId: string,
+        text: string,
+      ): Promise<void> => {
+        client.wire.subscribe(`conversations.${conversationId}`);
+        await until(
+          () =>
+            (client.state().targets[`conversations.${conversationId}`]
+              ?.version ?? 0) > 0,
+          `follow ${conversationId}`,
+        );
+        const sent = await client.call<ConversationResults["send"]>(
+          "conversations",
+          "send",
+          { conversationId, text },
+        );
+        const replyId = sent.replies[0]?.id;
+        expect(replyId).toBeTruthy();
+        await until(
+          () =>
+            (
+              section<TimelineSection>(
+                client,
+                `conversations.${conversationId}`,
+                "timeline",
+              )?.messages ?? []
+            ).some((m: MessageView) => m.id === replyId && m.status === "done"),
+          `reply ${String(replyId)} done`,
+          15_000,
+        );
+      };
+
+      // 1. clearConversation disposes the live Blood session.
+      const { conversation: chat1 } = await client.call<
+        ConversationResults["create"]
+      >("conversations", "create", {
+        projectId: project.id,
+        name: "ClearChat",
+        agentIds: [agent.id],
+      });
+      await sendAndWait(chat1.id, "hello clear");
+      expect(sessions.blood.managedSessionIds()).toHaveLength(1);
+      await sessions.clearConversation(chat1.id);
+      await expectZeroBloodSessions();
+
+      // 2. remodel disposes idle Blood session and forces reopen with new model + new native_id.
+      const { conversation: chat2 } = await client.call<
+        ConversationResults["create"]
+      >("conversations", "create", {
+        projectId: project.id,
+        name: "RemodelChat",
+        agentIds: [agent.id],
+      });
+      await sendAndWait(chat2.id, "before remodel");
+      const sessionId2 = String(
+        host.store.value(
+          "SELECT session_id FROM participant WHERE conversation_id = ? AND agent_id = ?",
+          chat2.id,
+          agent.id,
+        ),
+      );
+      const nativeIdBefore = sessions.get(sessionId2)?.nativeId;
+      expect(nativeIdBefore).toBeTruthy();
+      expect(sessions.blood.managedSessionIds()).toHaveLength(1);
+
+      await sessions.remodel(agent.id, "new-model-v2");
+      await expectZeroBloodSessions();
+
+      await sendAndWait(chat2.id, "after remodel");
+      const afterRemodel = sessions.get(sessionId2);
+      expect(afterRemodel?.nativeId).toBeTruthy();
+      expect(afterRemodel?.nativeId).not.toBe(nativeIdBefore);
+      expect(afterRemodel?.model).toBe("new-model-v2");
+      expect(sessions.blood.managedSessionIds()).toHaveLength(1);
+
+      // 3. releaseAgent disposes Blood sessions for the agent.
+      await sessions.releaseAgent(agent.id);
+      await expectZeroBloodSessions();
+
+      // 4. clearContext disposes shared project-context Blood sessions belonging to (projectId, agentId).
+      const { record: ctxRecord } = sessions.forTurn(agent, project.id, {
+        cwd: projectDir,
+        marks: () => [],
+      });
+      const ctxRun = await sessions.run(
+        ctxRecord,
+        agent,
+        "before clearContext",
+        "ctx",
+      );
+      expect(ctxRun.end.status).toBe("completed");
+      expect(sessions.blood.managedSessionIds()).toHaveLength(1);
+      await sessions.clearContext(project.id, agent.id);
+      await expectZeroBloodSessions();
+
+      // 5. letGoTask and cascade-deleted forgetTask dispose Blood task sessions cleanly.
+      const madeTasks = await client.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "LetGoTask",
+              description: "delayed-turn:20:50:10:letgo-ok",
+              assignee: agent.id,
+            },
+          ],
+        },
+      );
+      const task1 = madeTasks.tasks[0];
+      expect(task1).toBeTruthy();
+      await vi.waitFor(
+        () => {
+          expect(
+            sessions.blood
+              .managedSessions()
+              .some((s) => s.taskId === task1?.id),
+          ).toBe(true);
+          const sid = sessions.blood
+            .managedSessions()
+            .find((s) => s.taskId === task1?.id)?.sessionId;
+          expect(sid !== undefined && !sessions.blood.isRunning(sid)).toBe(
+            true,
+          );
+        },
+        { timeout: 15_000 },
+      );
+      sessions.letGoTask(String(task1?.id));
+      await expectZeroBloodSessions();
+
+      const madeTasks2 = await client.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "ForgetTask",
+              description: "delayed-turn:20:50:10:forget-ok",
+              assignee: agent.id,
+            },
+          ],
+        },
+      );
+      const task2 = madeTasks2.tasks[0];
+      expect(task2).toBeTruthy();
+      let task2SessionId = "";
+      await vi.waitFor(
+        () => {
+          const entry = sessions.blood
+            .managedSessions()
+            .find((s) => s.taskId === task2?.id);
+          expect(entry).toBeTruthy();
+          expect(
+            entry !== undefined && !sessions.blood.isRunning(entry.sessionId),
+          ).toBe(true);
+          task2SessionId = entry?.sessionId ?? "";
+        },
+        { timeout: 15_000 },
+      );
+      // Simulate SQLite ON DELETE CASCADE removing the session row BEFORE forgetTask runs.
+      host.store.run("DELETE FROM task WHERE id = ?", String(task2?.id));
+      expect(sessions.get(task2SessionId)).toBeUndefined();
+      sessions.forgetTask(String(task2?.id));
+      await expectZeroBloodSessions();
+    },
+    45_000,
   );
 });

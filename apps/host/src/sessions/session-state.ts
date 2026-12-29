@@ -178,12 +178,21 @@ export class SessionState {
 
   /** The sessions open now that are instances of an agent's context in a project. */
   openOf(projectId: string, agentId: string): string[] {
-    return [...this.live.values()]
-      .filter(
-        (one) =>
-          one.record.projectId === projectId && one.record.agentId === agentId,
-      )
-      .map((one) => one.record.id);
+    const ids = new Set<string>();
+    for (const one of this.live.values()) {
+      if (
+        one.record.projectId === projectId &&
+        one.record.agentId === agentId
+      ) {
+        ids.add(one.record.id);
+      }
+    }
+    for (const managed of this.blood.managedSessions()) {
+      if (managed.projectId === projectId && managed.agentId === agentId) {
+        ids.add(managed.sessionId);
+      }
+    }
+    return [...ids];
   }
 
   /**
@@ -196,6 +205,13 @@ export class SessionState {
     const live = this.live.get(recordId);
     if (live !== undefined) {
       await this.lifecycle.release(live);
+    }
+    if (this.blood.ready && this.blood.isManaged(recordId)) {
+      try {
+        await this.blood.disposeById(recordId);
+      } catch {
+        // Best-effort cleanup when broker disconnected or session already gone.
+      }
     }
   }
 

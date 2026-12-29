@@ -1071,6 +1071,20 @@ interface HeldWaiter {
   readonly promise: Promise<RunOutcome>;
 }
 
+export interface BloodManagedSession {
+  readonly sessionId: string;
+  readonly nativeId: string;
+  readonly agentId: string;
+  readonly runtime: string;
+  readonly purpose: SessionRecord["purpose"];
+  readonly projectId: string | null;
+  readonly conversationId: string | null;
+  readonly taskId: string | null;
+  readonly profileId: string | null;
+  readonly model: string | null;
+  readonly restricted: boolean;
+}
+
 /**
  * Host-side consumer for Blood `yuki-server broker` (`session.engineV1` + `session.commitBatchV1`).
  * Never runs TS `Fold` or turn-folding state machines; commits Blood `session.commitBatch`
@@ -1095,6 +1109,12 @@ export class BloodSessionClient {
     string,
     {
       nativeId: string;
+      agentId: string;
+      runtime: string;
+      purpose: SessionRecord["purpose"];
+      projectId: string | null;
+      conversationId: string | null;
+      taskId: string | null;
       profileId: string | null;
       model: string | null;
       modelOverride: string | null;
@@ -1103,6 +1123,7 @@ export class BloodSessionClient {
       capabilities: BloodSessionCapabilities;
     }
   >();
+  readonly #disposing = new Map<string, Promise<Record<string, unknown>>>();
   readonly #goals = new Map<string, BloodGoalState | null>();
   readonly #titles = new Map<string, string>();
   readonly #contexts = new Map<string, ContextSaved>();
@@ -1188,6 +1209,27 @@ export class BloodSessionClient {
   /** Session IDs currently hosted on the Blood `session.engineV1` broker. */
   managedSessionIds(): readonly string[] {
     return [...this.#managed.keys()];
+  }
+
+  /** Snapshot of all currently managed Blood sessions and their scope metadata (cascade-safe). */
+  managedSessions(): readonly BloodManagedSession[] {
+    const out: BloodManagedSession[] = [];
+    for (const [sessionId, entry] of this.#managed) {
+      out.push({
+        sessionId,
+        nativeId: entry.nativeId,
+        agentId: entry.agentId,
+        runtime: entry.runtime,
+        purpose: entry.purpose,
+        projectId: entry.projectId,
+        conversationId: entry.conversationId,
+        taskId: entry.taskId,
+        profileId: entry.profileId,
+        model: entry.model,
+        restricted: entry.restricted,
+      });
+    }
+    return out;
   }
 
   /** Whether a managed Blood session was opened in restricted/Leader mode. */
@@ -1311,6 +1353,13 @@ export class BloodSessionClient {
         this.#commitLog.push({ batch, ack });
         // Send commitAck ONLY after SQLite COMMIT returned (or rolled back with ok: false).
         program.notify("session.commitAck", ackToParams(ack));
+        if (ack.ok) {
+          const live = this.#managed.get(batch.sessionId);
+          const committedModel = this.#records.get(batch.sessionId)?.model;
+          if (live !== undefined && committedModel !== undefined) {
+            live.model = committedModel;
+          }
+        }
         if (!ack.ok) {
           const error = new Error(ack.error ?? "SQLite commit failed");
           this.#warn?.(
@@ -1869,6 +1918,12 @@ export class BloodSessionClient {
       this.#nativeToHost.set(nativeId, record.id);
       this.#managed.set(record.id, {
         nativeId,
+        agentId: record.agentId,
+        runtime: record.runtime,
+        purpose: record.purpose,
+        projectId: record.projectId,
+        conversationId: record.conversationId,
+        taskId: record.taskId,
         bridge,
         model: options.model ?? null,
         modelOverride: options.modelOverride ?? null,
@@ -2248,33 +2303,95 @@ export class BloodSessionClient {
   async dispose(
     record: Pick<SessionRecord, "id" | "nativeId">,
   ): Promise<Record<string, unknown>> {
+    const result = await this.disposeById(record.id, record.nativeId);
+    return result;
+  }
+
+  /**
+   * Dispose a Blood-managed session by `sessionId` (deduplicated and cascade-safe even when
+   * the SQLite `session` row has already been deleted by `ON DELETE CASCADE`).
+   */
+  async disposeById(
+    sessionId: string,
+    fallbackNativeId?: string | null,
+  ): Promise<Record<string, unknown>> {
+    const inFlight = this.#disposing.get(sessionId);
+    if (inFlight !== undefined) {
+      const result = await inFlight;
+      return result;
+    }
+    const task = this.#runDisposeById(sessionId, fallbackNativeId);
+    this.#disposing.set(sessionId, task);
+    const result = await task;
+    return result;
+  }
+
+  async #runDisposeById(
+    sessionId: string,
+    fallbackNativeId?: string | null,
+  ): Promise<Record<string, unknown>> {
+    try {
+      return await this.#disposeByIdInner(sessionId, fallbackNativeId);
+    } finally {
+      this.#disposing.delete(sessionId);
+    }
+  }
+
+  async #disposeByIdInner(
+    sessionId: string,
+    fallbackNativeId?: string | null,
+  ): Promise<Record<string, unknown>> {
     const program = this.#requireProgram();
-    const nativeId = this.#nativeIdOf(record);
+    const managed = this.#managed.get(sessionId);
+    const persistedNativeId = this.#records.get(sessionId)?.nativeId ?? null;
+    const rawNativeId =
+      managed?.nativeId ?? persistedNativeId ?? fallbackNativeId ?? null;
+    const nativeId =
+      rawNativeId === null || rawNativeId === "" ? null : rawNativeId;
     if (nativeId === null) {
+      const released = this.#releaseManaged(sessionId);
+      this.#endControls(sessionId);
+      await released;
       return { kind: "already_disposed" };
     }
-    const reply: unknown = await program.control({
-      sessionId: nativeId,
-      op: "dispose",
-    });
+    let reply: unknown = undefined;
+    try {
+      reply = await program.control({
+        sessionId: nativeId,
+        op: "dispose",
+      });
+    } catch (error) {
+      if (
+        error instanceof RemoteRefusal &&
+        error.remoteCode === ErrorCode.unknown_session
+      ) {
+        reply = { kind: "already_disposed" };
+      } else {
+        throw error;
+      }
+    }
     const parsed = isPlainRecord(reply) ? reply : { raw: reply };
+    const currentNative =
+      this.#managed.get(sessionId)?.nativeId ??
+      this.#records.get(sessionId)?.nativeId ??
+      nativeId;
     if (
       readStr(parsed, "kind") !== "rejected" &&
       this.#program === program &&
-      this.#nativeIdOf(record) === nativeId
+      currentNative === nativeId
     ) {
-      const released = this.#releaseManaged(record.id);
-      this.#endControls(record.id);
+      const released = this.#releaseManaged(sessionId);
+      this.#endControls(sessionId);
       this.#nativeToHost.delete(nativeId);
-      this.#finishRecovery(record.id, new Error("Session disposed"));
-      this.#reattachTaskRuns.delete(record.id);
-      this.#running.delete(record.id);
-      this.#pendingApprovals.delete(record.id);
-      this.#settleAllHeldWaiters(record.id, {
+      this.#finishRecovery(sessionId, new Error("Session disposed"));
+      this.#reattachTaskRuns.delete(sessionId);
+      this.#running.delete(sessionId);
+      this.#pendingApprovals.delete(sessionId);
+      this.#settleAllHeldWaiters(sessionId, {
         end: { status: "aborted" },
         rows: [],
       });
-      this.#onStateChange?.(record.id);
+      this.#onStateChange?.(sessionId);
       await released;
     }
     return parsed;
@@ -2947,10 +3064,15 @@ export class BloodSessionClient {
         !isPlainRecord(reply) ||
         reply.hostId !== persisted.id ||
         reply.sessionId !== nativeId ||
-        reply.runtimeId !== persisted.runtime ||
-        reply.dead !== false
+        reply.runtimeId !== persisted.runtime
       ) {
         throw new Error("Session changed or closed during session.attach");
+      }
+      if (reply.dead !== false) {
+        throw new RemoteRefusal(
+          ErrorCode.unknown_session,
+          "Session is dead on broker",
+        );
       }
       attached = reply;
     } catch (error) {
@@ -2970,10 +3092,16 @@ export class BloodSessionClient {
     this.#nativeToHost.set(nativeId, persisted.id);
     this.#managed.set(persisted.id, {
       nativeId,
+      agentId: persisted.agentId,
+      runtime: persisted.runtime,
+      purpose: persisted.purpose,
+      projectId: persisted.projectId,
+      conversationId: persisted.conversationId,
+      taskId: persisted.taskId,
       bridge,
+      profileId: saved.profileId,
       model: persisted.model,
       modelOverride: persisted.modelOverride ?? null,
-      profileId: saved.profileId,
       restricted: saved.restriction === "leader",
       capabilities: parseBloodCapabilities(attached.capabilities),
     });

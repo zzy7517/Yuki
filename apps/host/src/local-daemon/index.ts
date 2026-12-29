@@ -157,7 +157,15 @@ export function bloodBrokerAutoSupported(
   return platform === "linux" && arch === "x64";
 }
 
-/** Resolves the compiled `yuki-server` binary path if present on disk. */
+function isRegularFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Resolves the compiled `yuki-server` binary path if a regular file exists on disk. */
 export function resolveBloodBrokerBinary(
   explicit?: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -172,7 +180,7 @@ export function resolveBloodBrokerBinary(
   );
   const bin =
     nonEmpty(explicit) ?? nonEmpty(env.YUKI_BLOOD_SERVER_BIN) ?? defaultBin;
-  return existsSync(bin) ? resolvePath(bin) : null;
+  return isRegularFile(bin) ? resolvePath(bin) : null;
 }
 
 /**
@@ -237,6 +245,15 @@ export function resolveBrokerBackend(
   const bin = resolveBloodBrokerBinary(options.bloodServerBin, env, platform);
   if (bin !== null) {
     return { kind: "blood", bin };
+  }
+  const explicitBin = nonEmpty(options.bloodServerBin);
+  if (
+    requested === "blood" &&
+    options.backend === "blood" &&
+    explicitBin !== undefined &&
+    existsSync(explicitBin)
+  ) {
+    return { kind: "blood", bin: resolvePath(explicitBin) };
   }
   if (requested === "blood") {
     throw new Error(
