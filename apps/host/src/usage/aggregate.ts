@@ -19,7 +19,7 @@ import type {
   UsageTotals,
 } from "@yuki/client-contracts";
 import type { Row, Store } from "@yuki/host-core/store";
-import { addUsage, aggregateUsageBatch } from "@yuki/native";
+import { aggregateUsageBatch } from "@yuki/native";
 import { emptyUsage } from "./counters";
 import type { PriceCatalog } from "./pricing";
 
@@ -196,10 +196,6 @@ export class UsageAccumulator {
     return new UsageAccumulator(values);
   }
 
-  add(row: RawUsageRow, evaluated: EvaluatedUsage): void {
-    addUsage(this.#values, row, evaluated);
-  }
-
   addBatch(
     rows: readonly RawUsageRow[],
     evaluated: readonly EvaluatedUsage[],
@@ -352,9 +348,7 @@ export class UsageGroupBatch {
   ): (groupIndex: number) => UsageAccumulator {
     const groupCount = this.#groupCount;
     const totals = new Float64Array(groupCount * ACCUMULATOR_WORDS);
-    if (rows.length > 0 && this.#targets.length > 0) {
-      aggregateUsageBatch(totals, rows, evaluated, this.#targets);
-    }
+    aggregateUsageBatch(totals, rows, evaluated, this.#targets);
     return (groupIndex: number): UsageAccumulator => {
       if (groupIndex < 0 || groupIndex >= groupCount) {
         throw new RangeError(

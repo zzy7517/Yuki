@@ -1,11 +1,81 @@
 import { describe, expect, it } from "vitest";
 import {
-  addUsage,
   aggregateUsageBatch,
   counterDiff,
   counterReset,
   gitStatus,
 } from "../src/runtime.mjs";
+
+function referenceAccumulate(
+  totals: Float64Array,
+  base: number,
+  row: {
+    readonly input: number;
+    readonly output: number;
+    readonly cacheRead: number;
+    readonly cacheWrite: number;
+    readonly cacheWrite1h: number | null;
+    readonly reasoning: number | null;
+    readonly total: number;
+    readonly source: string;
+    readonly parent: string | null;
+    readonly status: string;
+    readonly cacheReported: boolean;
+  },
+  priced: {
+    readonly cost: number;
+    readonly providerCost: number;
+    readonly cacheSavings: number;
+    readonly priceKnown: boolean;
+  },
+): void {
+  const add = (offset: number, value: number): void => {
+    totals[base + offset] = (totals[base + offset] ?? 0) + value;
+  };
+  add(0, 1);
+  if (row.status === "error") {
+    add(1, 1);
+  }
+  add(2, row.input);
+  add(3, row.output);
+  add(4, row.cacheRead);
+  add(5, row.cacheWrite);
+  add(6, Math.max(0, row.cacheWrite1h ?? 0));
+  if (row.reasoning !== null) {
+    add(7, row.reasoning);
+    totals[base + 17] = 1;
+  }
+  add(8, row.total);
+  if (priced.priceKnown) {
+    add(9, priced.cost);
+    add(10, priced.providerCost);
+    add(16, priced.cacheSavings);
+  } else {
+    add(11, 1);
+    add(12, row.total);
+  }
+  if (row.cacheReported) {
+    add(13, 1);
+    add(14, row.input + row.cacheRead + row.cacheWrite);
+    add(15, row.cacheRead);
+  }
+  if (
+    row.source === "legacy" ||
+    row.source === "delta" ||
+    row.source === "live"
+  ) {
+    add(18, 1);
+  }
+  if (row.parent !== null && row.parent.length > 0) {
+    add(19, 1);
+    add(20, row.total);
+    if (priced.priceKnown) {
+      add(21, priced.cost);
+    } else {
+      add(22, 1);
+    }
+  }
+}
 
 describe("Blood usage counter diff and reset adapter", () => {
   it("handles unreported, explicit zero, alignment, cache dips, and resets", () => {
@@ -94,7 +164,93 @@ describe("Blood usage counter diff and reset adapter", () => {
     });
   });
 
-  it("matches row-by-row addUsage across single-group, multi-group, multi-chunk, and non-monotonic batches", () => {
+  it("normalizes -0 to +0 and treats runtime null snapshots as absent", () => {
+    const negZero = {
+      input: -0,
+      output: -0,
+      cacheRead: -0,
+      cacheWrite: -0,
+      reasoning: -0,
+    };
+    for (const before of [undefined, { input: 0, output: 0 }]) {
+      const diff = counterDiff(before, negZero);
+      expect(diff.status).toBe("delta");
+      expect(Object.is(diff.usage.input, 0)).toBe(true);
+      expect(Object.is(diff.usage.output, 0)).toBe(true);
+      expect(Object.is(diff.usage.cacheRead, 0)).toBe(true);
+      expect(Object.is(diff.usage.cacheWrite, 0)).toBe(true);
+      expect(Object.is(diff.usage.reasoning, 0)).toBe(true);
+      expect(Object.is(diff.usage.totalTokens, 0)).toBe(true);
+    }
+
+    const totals = new Float64Array(23);
+    aggregateUsageBatch(
+      totals,
+      [
+        {
+          input: 1,
+          output: 1,
+          cacheRead: 0,
+          cacheWrite: 0,
+          cacheWrite1h: -0,
+          reasoning: null,
+          total: 2,
+          source: "response",
+          parent: null,
+          status: "ok",
+          cacheReported: false,
+        },
+      ],
+      [{ cost: 0, providerCost: 0, cacheSavings: 0, priceKnown: true }],
+    );
+    expect(Object.is(totals[6], 0)).toBe(true);
+
+    // Runtime null snapshots must behave identically to undefined (not { input: 0, output: 0 }).
+    expect(
+      Reflect.apply(counterReset, undefined, [null, { input: 10, output: 2 }]),
+    ).toBe(false);
+    expect(
+      Reflect.apply(counterReset, undefined, [{ input: 10, output: 2 }, null]),
+    ).toBe(false);
+    expect(
+      Reflect.apply(counterDiff, undefined, [{ input: 10, output: 2 }, null]),
+    ).toEqual({
+      status: "unreported",
+      reset: false,
+      aligned: false,
+      usage: undefined,
+    });
+    expect(
+      Reflect.apply(counterDiff, undefined, [
+        null,
+        { input: 50, output: 5 },
+        true,
+      ]),
+    ).toMatchObject({
+      status: "aligned",
+      aligned: true,
+      reset: false,
+      usage: { totalTokens: 0 },
+    });
+    const nullReasoning: unknown = Reflect.apply(counterDiff, undefined, [
+      null,
+      { input: 5, output: 2, reasoning: null },
+    ]);
+    expect(nullReasoning).toMatchObject({
+      status: "delta",
+      usage: { input: 5, output: 2, totalTokens: 7 },
+    });
+    expect(
+      typeof nullReasoning === "object" &&
+        nullReasoning !== null &&
+        "usage" in nullReasoning &&
+        typeof nullReasoning.usage === "object" &&
+        nullReasoning.usage !== null &&
+        "reasoning" in nullReasoning.usage,
+    ).toBe(false);
+  });
+
+  it("matches reference accumulation across single-group, multi-group, multi-chunk, and non-monotonic batches", () => {
     const rowCount = 5000; // crosses CHUNK_ROWS (4096) boundary
     const groupCount = 4;
     const sources = ["live", "delta", "legacy", "response"] as const;
@@ -128,13 +284,13 @@ describe("Blood usage counter diff and reset adapter", () => {
       priceKnown: i % 7 !== 0,
     }));
 
-    // 1. Single-group (default targets omitted) vs addUsage
+    // 1. Single-group (default targets omitted) vs reference accumulation
     const expectedSingle = new Float64Array(23);
     for (let i = 0; i < rowCount; i += 1) {
       const row = rows[i];
       const priced = evaluated[i];
       if (row !== undefined && priced !== undefined) {
-        addUsage(expectedSingle, row, priced);
+        referenceAccumulate(expectedSingle, 0, row, priced);
       }
     }
     const batchSingle = new Float64Array(23);
@@ -154,8 +310,8 @@ describe("Blood usage counter diff and reset adapter", () => {
       }
       const g = 1 + (i % (groupCount - 1));
       monoTargets.push(i, 0, i, g);
-      addUsage(expectedMulti.subarray(0, 23), row, priced);
-      addUsage(expectedMulti.subarray(g * 23, (g + 1) * 23), row, priced);
+      referenceAccumulate(expectedMulti, 0, row, priced);
+      referenceAccumulate(expectedMulti, g * 23, row, priced);
     }
     const batchMono = new Float64Array(groupCount * 23);
     aggregateUsageBatch(batchMono, rows, evaluated, monoTargets);
@@ -209,6 +365,27 @@ describe("Blood usage counter diff and reset adapter", () => {
     expect(() => {
       aggregateUsageBatch(new Float64Array(23), [row], [priced], [0]);
     }).toThrow(RangeError);
+    // Validation must run before any early return on empty rows or empty totals.
+    expect(() => {
+      aggregateUsageBatch(new Float64Array(23), [], [], [0, 0]);
+    }).toThrow(RangeError);
+    expect(() => {
+      aggregateUsageBatch(new Float64Array(0), [row], [priced]);
+    }).toThrow(RangeError);
+    expect(() => {
+      aggregateUsageBatch(new Float64Array(0), [row], [priced], [0, 0]);
+    }).toThrow(RangeError);
+    expect(() => {
+      aggregateUsageBatch(new Float64Array(0), [], [], [0, 0]);
+    }).toThrow(RangeError);
+
+    // Valid empty no-op combinations remain allowed.
+    expect(() => {
+      aggregateUsageBatch(new Float64Array(0), [], []);
+      aggregateUsageBatch(new Float64Array(23), [], []);
+      aggregateUsageBatch(new Float64Array(23), [], [], []);
+      aggregateUsageBatch(new Float64Array(0), [row], [priced], []);
+    }).not.toThrow();
 
     const totals = new Float64Array(23);
     for (const badTargets of [

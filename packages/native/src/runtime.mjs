@@ -114,26 +114,7 @@ export function searchLines(lines, query, symbols, visit) {
   });
 }
 
-// Each fixed slot is longer than every known tag. A truncated string
-// therefore cannot match a recognized prefix in Blood.
-function tagSlot() {
-  const ptr = allocate(shared, 16);
-  let previous = null;
-  const slot = liveView(() => Buffer.from(shared.memory.buffer, ptr, 16));
-  return {
-    ptr,
-    write(value) {
-      if (previous !== value) {
-        slot().write(value, "utf16le");
-        previous = value;
-      }
-      return Math.min(value.length, 8);
-    },
-  };
-}
-const usageValues = scratch(Float64Array, 23);
-const sourceTag = tagSlot();
-const statusTag = tagSlot();
+const usageValues = scratch(Float64Array, 3);
 
 export function usageTier(tiers, input, read, write) {
   tiers ??= [];
@@ -173,34 +154,6 @@ export const { counterReset, counterDiff, aggregateUsageBatch } =
     withBuffer,
     scratch,
   });
-
-export function addUsage(totals, row, priced) {
-  const view = usageValues();
-  view.set(totals);
-  shared.yuki_usage(
-    view.byteOffset,
-    view.length,
-    row.input,
-    row.output,
-    row.cacheRead,
-    row.cacheWrite,
-    row.cacheWrite1h ?? 0,
-    row.reasoning ?? 0,
-    row.total,
-    priced.cost,
-    priced.providerCost,
-    priced.cacheSavings,
-    sourceTag.ptr,
-    sourceTag.write(row.source),
-    row.parent?.length ?? 0,
-    statusTag.ptr,
-    statusTag.write(row.status),
-    Number(row.reasoning !== null),
-    Number(priced.priceKnown),
-    Number(row.cacheReported),
-  );
-  totals.set(view);
-}
 
 export function sessionCounters(data, daemon, count) {
   const outLength = count * 4;

@@ -15,7 +15,7 @@ import {
   resolveDefaultRemoteCandidate,
   searchLines,
   selectAutomaticComparisonTarget,
-  addUsage,
+  aggregateUsageBatch,
   quoteUsage,
   rasterFrame,
   gitWorking,
@@ -48,13 +48,13 @@ it("keeps line delivery and usage counters valid across nested memory growth", (
     cacheReported: false,
   };
   const price = { ...quoteUsage(tokens, tokens), providerCost: 0 };
-  addUsage(totals, row, price);
+  aggregateUsageBatch(totals, [row], [price]);
   const lines = Array.from({ length: 129 }, (_, i) => String(i));
   const seen: string[] = [];
   readLines(Buffer.from(lines.join("\n")), new Uint32Array(4), 10, (line) => {
     if (seen.length === 0) {
       gitStatus(`?? ${"雪".repeat(150_000)}\0`);
-      addUsage(totals, { ...row, status: "error" }, price);
+      aggregateUsageBatch(totals, [{ ...row, status: "error" }], [price]);
     }
     seen.push(line.toString());
   });
@@ -240,33 +240,31 @@ it("clips existing line objects at the first oversized hunk and leaves the input
   expect(diff.hunks).toHaveLength(4);
 });
 
-it("matches exact usage tags after a repeat and ignores nonfinite quotes", () => {
+it("matches exact usage tags and ignores nonfinite quotes", () => {
   const totals = new Float64Array(23);
   const counts = { input: 1, output: 0, cacheRead: 0, cacheWrite: 0 };
   const price = quoteUsage(counts, undefined, Number.POSITIVE_INFINITY);
   expect(price.priceKnown).toBe(false);
-  for (const source of [
-    "live",
-    "live",
-    "legacy",
-    "delta",
-    "live-extra",
-    "legacy\0",
-  ]) {
-    addUsage(
-      totals,
-      {
-        ...counts,
-        total: 1,
-        reasoning: null,
-        source,
-        status: source === "live" ? "error" : "error-extra",
-        parent: source === "delta" ? "p" : "",
-        cacheReported: false,
-      },
-      { ...price, providerCost: 0 },
-    );
-  }
+  const sources = ["live", "live", "legacy", "delta", "live-extra", "legacy\0"];
+  const rows = sources.map((source) => ({
+    input: counts.input,
+    output: counts.output,
+    cacheRead: counts.cacheRead,
+    cacheWrite: counts.cacheWrite,
+    total: 1,
+    reasoning: null,
+    source,
+    status: source === "live" ? "error" : "error-extra",
+    parent: source === "delta" ? "p" : "",
+    cacheReported: false,
+  }));
+  const evaluated = sources.map(() => ({
+    cost: price.cost,
+    cacheSavings: price.cacheSavings,
+    priceKnown: price.priceKnown,
+    providerCost: 0,
+  }));
+  aggregateUsageBatch(totals, rows, evaluated);
   expect(totals[1]).toBe(2);
   expect(totals[18]).toBe(4);
   expect(totals[19]).toBe(1);

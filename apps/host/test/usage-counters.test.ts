@@ -79,6 +79,17 @@ describe("pure usage counter rules (no Host or SQLite)", () => {
     });
     expect(zeroReasoning.reasoning).toBe(0);
     expect(zeroReasoning.totalTokens).toBe(0);
+
+    const normalizedNegZero = usageBetween(
+      { input: 0, output: 0 },
+      { input: -0, output: -0, cacheRead: -0, cacheWrite: -0, reasoning: -0 },
+    );
+    expect(Object.is(normalizedNegZero.input, 0)).toBe(true);
+    expect(Object.is(normalizedNegZero.output, 0)).toBe(true);
+    expect(Object.is(normalizedNegZero.cacheRead, 0)).toBe(true);
+    expect(Object.is(normalizedNegZero.cacheWrite, 0)).toBe(true);
+    expect(Object.is(normalizedNegZero.reasoning, 0)).toBe(true);
+    expect(Object.is(normalizedNegZero.totalTokens, 0)).toBe(true);
   });
 
   it("splits cache tokens out of input, handles cache dips, and resets cleanly to zero baseline", () => {

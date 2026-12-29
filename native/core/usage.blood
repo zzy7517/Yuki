@@ -1,6 +1,6 @@
 namespace yuki
 
-priv fn nonnegative(n: f64) -> f64 { if n < 0.0 { 0.0 } else { n } }
+priv fn nonnegative(n: f64) -> f64 { if n <= 0.0 { 0.0 } else { n } }
 
 // A context tier applies to the entire request, strictly above its boundary.
 // Input, cache reads and cache writes all consume prompt context.
@@ -102,46 +102,6 @@ priv fn accumulate_at(
         totals[base + 20] += total
         if priced { totals[base + 21] += cost } else { totals[base + 22] += 1.0 }
     }
-}
-
-// One accumulator per session, task, agent, model or time bucket. The flags
-// distinguish missing counters from actual zeros without sentinel numbers.
-@export("yuki_usage")
-pub fn usage(mut totals: [f64], input: f64, output: f64, read: f64, write: f64,
-             hour: f64, reasoning: f64, total: f64, cost: f64, provider: f64,
-             savings: f64, source: [u16], parent_len: f64, status: [u16],
-             has_reasoning: u32, priced: u32, cache: u32) {
-    let status_tag: u32 = if ascii_equal(status, b"error") { 1 } else { 0 }
-    let source_tag: u32 = if ascii_equal(source, b"legacy") {
-        1
-    } else if ascii_equal(source, b"delta") {
-        2
-    } else if ascii_equal(source, b"live") {
-        3
-    } else {
-        0
-    }
-    let flags: u32 = status_tag
-        | (source_tag << 2)
-        | (if has_reasoning != 0 { 16 } else { 0 })
-        | (if priced != 0 { 32 } else { 0 })
-        | (if cache != 0 { 64 } else { 0 })
-        | (if parent_len > 0.0 { 128 } else { 0 })
-    accumulate_at(
-        mut totals,
-        0,
-        input,
-        output,
-        read,
-        write,
-        hour,
-        reasoning,
-        total,
-        cost,
-        provider,
-        savings,
-        flags,
-    )
 }
 
 // Batch-accumulate rows into one or more 23-word group accumulators in a single call.
@@ -336,6 +296,16 @@ test "usage_between handles unreported, explicit zero, corruption align, cache d
     assert usage_between(mut out.slice_mut(0, 7), 1, 50000.0, 2000.0, 10000.0, 5000.0, 300.0, 1, 50000.0, 2000.0, 10000.0, 5000.0, 300.0, 1, 0) == 1
     assert out[0] == 0.0 && out[1] == 0.0 && out[2] == 0.0 && out[3] == 0.0 && out[4] == 0.0 && out[5] == 0.0 && out[6] == 1.0
 
+    // Negative zero inputs normalize to positive zero (+0.0) across all outputs
+    let neg_zero = -0.0
+    assert usage_between(mut out.slice_mut(0, 7), 1, 0.0, 0.0, 0.0, 0.0, 0.0, 1, neg_zero, neg_zero, neg_zero, neg_zero, neg_zero, 1, 0) == 1
+    assert out[0] == 0.0 && 1.0 / out[0] > 0.0
+    assert out[1] == 0.0 && 1.0 / out[1] > 0.0
+    assert out[2] == 0.0 && 1.0 / out[2] > 0.0
+    assert out[3] == 0.0 && 1.0 / out[3] > 0.0
+    assert out[4] == 0.0 && 1.0 / out[4] > 0.0
+    assert out[5] == 0.0 && 1.0 / out[5] > 0.0
+
     // Undersized output buffer fails closed -> 4 without writing
     let small: Vec<f64> = [9.0, 9.0, 9.0, 9.0, 9.0, 9.0]
     assert usage_between(mut small.slice_mut(0, 6), 0, 0.0, 0.0, 0.0, 0.0, 0.0, 1, 10.0, 2.0, 0.0, 0.0, 0.0, 0, 0) == 4
@@ -388,4 +358,21 @@ test "usage_batch aggregates multi-group rows with optional presence, child attr
         bad_targets.slice(0, 4),
     ) == 2
     assert totals[0] == 2.0
+
+    // Non-empty targets with empty rows or empty totals return 2
+    let empty_f64: Vec<f64> = []
+    let empty_u32: Vec<u32> = []
+    let single_target: Vec<u32> = [0, 0]
+    assert usage_batch(
+        mut totals.slice_mut(0, 46),
+        empty_f64.slice(0, 0),
+        empty_u32.slice(0, 0),
+        single_target.slice(0, 2),
+    ) == 2
+    assert usage_batch(
+        mut empty_f64.slice_mut(0, 0),
+        rows.slice(0, 20),
+        flags.slice(0, 2),
+        single_target.slice(0, 2),
+    ) == 2
 }

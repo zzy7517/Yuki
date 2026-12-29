@@ -28,7 +28,7 @@ it("keeps missing amounts distinct from zero across independently accumulated bu
     cacheSavings: 0,
     priceKnown: false,
   };
-  first.add(child, absent);
+  first.addBatch([child], [absent]);
   expect(first.toTaskTokenTotals()).toMatchObject({
     childRequests: 1,
     childUnpriced: 1,
@@ -38,9 +38,9 @@ it("keeps missing amounts distinct from zero across independently accumulated bu
     cost: null,
     reasoning: null,
   });
-  second.add(
-    { ...child, reasoning: 0, cacheReported: true },
-    { ...absent, priceKnown: true },
+  second.addBatch(
+    [{ ...child, reasoning: 0, cacheReported: true }],
+    [{ ...absent, priceKnown: true }],
   );
   expect(second.toTaskTokenTotals()).toMatchObject({
     childCost: 0,
@@ -51,9 +51,17 @@ it("keeps missing amounts distinct from zero across independently accumulated bu
     cacheReportedRead: 3,
   });
   expect(first.toMemberSpend().cache).toBeNull();
-  first.add(
-    { ...child, parent: null, reasoning: 3, cacheReported: true, status: "ok" },
-    { cost: 0.5, providerCost: 0.5, priceKnown: true, cacheSavings: -0.125 },
+  first.addBatch(
+    [
+      {
+        ...child,
+        parent: null,
+        reasoning: 3,
+        cacheReported: true,
+        status: "ok",
+      },
+    ],
+    [{ cost: 0.5, providerCost: 0.5, priceKnown: true, cacheSavings: -0.125 }],
   );
   expect(first.toHourBucket(0, null, "p", "m")).toMatchObject({
     requests: 2,
@@ -97,7 +105,7 @@ it("applies tiers above the exact prompt threshold and caps one-hour writes", ()
   expect(computeCacheSavings(price, tokens)).toBe(19 / 1e6);
 });
 
-it("matches single-row accumulation across UsageAccumulator.addBatch and UsageGroupBatch", () => {
+it("matches incremental addBatch across UsageAccumulator.addBatch and UsageGroupBatch", () => {
   const rows = [
     parseRawUsageRow({
       input: 5,
@@ -144,12 +152,12 @@ it("matches single-row accumulation across UsageAccumulator.addBatch and UsageGr
     if (priced === undefined) {
       continue;
     }
-    single.add(row, priced);
+    single.addBatch([row], [priced]);
     if (i < 2) {
-      groupA.add(row, priced);
+      groupA.addBatch([row], [priced]);
     }
     if (i >= 1) {
-      groupB.add(row, priced);
+      groupB.addBatch([row], [priced]);
     }
   }
 
@@ -169,4 +177,9 @@ it("matches single-row accumulation across UsageAccumulator.addBatch and UsageGr
   const at = groupBatch.run(rows, evaluated);
   expect(at(idA).toTaskTokenTotals()).toEqual(groupA.toTaskTokenTotals());
   expect(at(idB).toTaskTokenTotals()).toEqual(groupB.toTaskTokenTotals());
+
+  const invalidBatch = new UsageGroupBatch();
+  const invalidGroup = invalidBatch.createGroup();
+  invalidBatch.assign(0, invalidGroup);
+  expect(() => invalidBatch.run([], [])).toThrow(RangeError);
 });

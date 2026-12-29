@@ -45,14 +45,18 @@ function sourceTagOf(source) {
   return 0;
 }
 
+function isPresent(value) {
+  return value !== undefined && value !== null;
+}
+
 function encodeRowFlags(row, priced) {
   return (
     statusTagOf(row.status) |
     (sourceTagOf(row.source) << 2) |
-    (row.reasoning !== null ? 16 : 0) |
+    (isPresent(row.reasoning) ? 16 : 0) |
     (priced.priceKnown ? 32 : 0) |
     (row.cacheReported ? 64 : 0) |
-    (row.parent !== null && row.parent.length > 0 ? 128 : 0)
+    (isPresent(row.parent) && row.parent.length > 0 ? 128 : 0)
   );
 }
 
@@ -124,10 +128,10 @@ export function createUsageAdapters({ shared, withBuffer, scratch }) {
 
   function counterReset(before, after) {
     const code = shared.yuki_counter_reset(
-      Number(before !== undefined),
+      Number(isPresent(before)),
       before?.input ?? 0,
       before?.output ?? 0,
-      Number(after !== undefined),
+      Number(isPresent(after)),
       after?.input ?? 0,
       after?.output ?? 0,
     );
@@ -144,19 +148,19 @@ export function createUsageAdapters({ shared, withBuffer, scratch }) {
     const code = shared.yuki_usage_between(
       out.byteOffset,
       out.length,
-      Number(before !== undefined),
+      Number(isPresent(before)),
       before?.input ?? 0,
       before?.output ?? 0,
       before?.cacheRead ?? 0,
       before?.cacheWrite ?? 0,
       before?.reasoning ?? 0,
-      Number(after !== undefined),
+      Number(isPresent(after)),
       after?.input ?? 0,
       after?.output ?? 0,
       after?.cacheRead ?? 0,
       after?.cacheWrite ?? 0,
       after?.reasoning ?? 0,
-      Number(after?.reasoning !== undefined),
+      Number(isPresent(after?.reasoning)),
       Number(unknownBefore),
     );
     if (code === 0) {
@@ -205,6 +209,18 @@ export function createUsageAdapters({ shared, withBuffer, scratch }) {
     if (targets !== undefined && targets.length % 2 !== 0) {
       throw new RangeError("targets must contain [rowIndex, groupIndex] pairs");
     }
+
+    const groupCount = totals.length / GROUP_WORDS;
+    if (targets === undefined && rows.length > 0 && groupCount === 0) {
+      throw new RangeError(
+        "totals must contain at least one group for non-empty rows",
+      );
+    }
+    const monotonic =
+      targets === undefined
+        ? true
+        : inspectTargets(targets, rows.length, groupCount);
+
     if (
       rows.length === 0 ||
       totals.length === 0 ||
@@ -212,12 +228,6 @@ export function createUsageAdapters({ shared, withBuffer, scratch }) {
     ) {
       return;
     }
-
-    const groupCount = totals.length / GROUP_WORDS;
-    const monotonic =
-      targets === undefined
-        ? true
-        : inspectTargets(targets, rows.length, groupCount);
 
     const rowCap = Math.min(rows.length, CHUNK_ROWS);
     const targetWordsCap =
