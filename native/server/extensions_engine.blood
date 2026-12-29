@@ -1,0 +1,1381 @@
+namespace yuki_server
+
+// ============================================================================
+// Part 1: Extensions / Plugins Lifecycle & Isolated Failure Boundary (ext_*)
+// ============================================================================
+
+/// Generation-scoped activation token bound to one plugin activation instance.
+pub struct ExtActivationToken {
+    pub plugin_id: str
+    pub generation: i64
+}
+
+/// Result of dispatching a plugin hook inside the isolated failure boundary.
+pub enum ExtHookOutcome {
+    Ok { output: str }
+    RejectedStale
+    Faulted { plugin_id: str, error: str }
+}
+
+/// Initializes plugin tables (`ext_plugins`, `ext_subscriptions`), strictly separate from artifact tables.
+pub fn ext_init_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS ext_plugins (plugin_id TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, generation INTEGER NOT NULL DEFAULT 0, fault_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS ext_subscriptions (sub_id TEXT PRIMARY KEY, plugin_id TEXT NOT NULL REFERENCES ext_plugins(plugin_id) ON DELETE CASCADE, generation INTEGER NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, created_at INTEGER NOT NULL);",
+    )?
+}
+
+/// Registers a plugin definition in `ext_plugins`. Rejects duplicate IDs.
+pub fn ext_register_plugin(
+    db: SqliteDb,
+    plugin_id: str,
+    name: str,
+    version: str,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if plugin_id.is_empty() || name.is_empty() {
+        fail ServerError.InvalidArg { detail: "plugin_id and name must be non-empty" }
+    }
+    let stmt = db.prepare(
+        "INSERT INTO ext_plugins (plugin_id, name, version, enabled, generation, fault_count, last_error, updated_at) VALUES (?1, ?2, ?3, 0, 0, 0, NULL, ?4);",
+    )?
+    let res: Option<ServerError> = try {
+        stmt.bind_text(1, plugin_id)?
+        stmt.bind_text(2, name)?
+        stmt.bind_text(3, version)?
+        stmt.bind_i64(4, now_ms)?
+        let _ = stmt.step()?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if res is .Some(err) {
+        fail err
+    }
+}
+
+/// Activates a registered plugin, advancing its monotonic generation token and returning it.
+pub fn ext_activate_plugin(
+    db: SqliteDb,
+    plugin_id: str,
+    now_ms: i64,
+) -> ExtActivationToken needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let sel = db.prepare("SELECT generation FROM ext_plugins WHERE plugin_id = ?1;")?
+        let cur_gen: i64 = -1
+        let serr: Option<ServerError> = try {
+            sel.bind_text(1, plugin_id)?
+            if sel.step()? is .Row {
+                cur_gen = sel.column_i64(0)
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        sel.finalize()?
+        if serr is .Some(err) {
+            fail err
+        }
+        if cur_gen < 0 {
+            fail ServerError.InvalidArg { detail: "plugin_not_found: $plugin_id" }
+        }
+        let next_gen = cur_gen + 1
+
+        // Remove any prior-generation subscriptions before activating the new generation.
+        let del = db.prepare("DELETE FROM ext_subscriptions WHERE plugin_id = ?1;")?
+        let derr: Option<ServerError> = try {
+            del.bind_text(1, plugin_id)?
+            let _ = del.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        del.finalize()?
+        if derr is .Some(err) {
+            fail err
+        }
+
+        let upd = db.prepare(
+            "UPDATE ext_plugins SET enabled = 1, generation = ?1, last_error = NULL, updated_at = ?2 WHERE plugin_id = ?3;",
+        )?
+        let uerr: Option<ServerError> = try {
+            upd.bind_i64(1, next_gen)?
+            upd.bind_i64(2, now_ms)?
+            upd.bind_text(3, plugin_id)?
+            let _ = upd.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        upd.finalize()?
+        if uerr is .Some(err) {
+            fail err
+        }
+        ExtActivationToken {
+            plugin_id: plugin_id.clone(),
+            generation: next_gen,
+        }
+    }?
+}
+
+/// Checks whether `token` matches an active plugin and its current generation.
+pub fn ext_verify_token(db: SqliteDb, token: ExtActivationToken) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT enabled, generation FROM ext_plugins WHERE plugin_id = ?1;")?
+    let active = false
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, token.plugin_id)?
+        if stmt.step()? is .Row {
+            let enabled = stmt.column_i64(0)
+            let gen = stmt.column_i64(1)
+            active = enabled == 1 && gen == token.generation
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if err_opt is .Some(err) {
+        fail err
+    }
+    active
+}
+
+/// Registers a subscription/hook owned by `token`. Rejects inactive or stale-generation tokens.
+pub fn ext_subscribe(
+    db: SqliteDb,
+    token: ExtActivationToken,
+    sub_id: str,
+    kind: str,
+    target: str,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if sub_id.is_empty() || kind.is_empty() {
+        fail ServerError.InvalidArg { detail: "sub_id and kind must be non-empty" }
+    }
+    db.with_transaction() {
+        if !ext_verify_token(db, token)? {
+            fail ServerError.InvalidArg { detail: "plugin_disabled: stale activation token" }
+        }
+        let ins = db.prepare(
+            "INSERT INTO ext_subscriptions (sub_id, plugin_id, generation, kind, target, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+        )?
+        let ierr: Option<ServerError> = try {
+            ins.bind_text(1, sub_id)?
+            ins.bind_text(2, token.plugin_id)?
+            ins.bind_i64(3, token.generation)?
+            ins.bind_text(4, kind)?
+            ins.bind_text(5, target)?
+            ins.bind_i64(6, now_ms)?
+            let _ = ins.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        ins.finalize()?
+        if ierr is .Some(err) {
+            fail err
+        }
+    }?
+}
+
+/// Executes a plugin callback inside an isolated failure boundary.
+/// - Stale-generation or disabled tokens are rejected without running `hook`.
+/// - Errors raised by `hook` are trapped, recorded only on this plugin, and returned as `.Faulted`
+///   so sibling plugins and active sessions are never affected.
+pub fn ext_dispatch_hook(
+    db: SqliteDb,
+    token: ExtActivationToken,
+    now_ms: i64,
+    hook: () -> Result<str, ServerError>,
+) -> ExtHookOutcome needs { SqliteFfi } fails { ServerError } {
+    if !ext_verify_token(db, token)? {
+        return .RejectedStale
+    }
+    match hook() {
+        .Ok(output) => {
+            // Re-verify generation after hook execution so a disabled/reactivated plugin cannot commit stale output.
+            if !ext_verify_token(db, token)? {
+                return .RejectedStale
+            }
+            .Ok { output }
+        },
+        .Err(err) => {
+            let msg = err.format()
+            let upd = db.prepare(
+                "UPDATE ext_plugins SET fault_count = fault_count + 1, last_error = ?1, updated_at = ?2 WHERE plugin_id = ?3;",
+            )?
+            let uerr: Option<ServerError> = try {
+                upd.bind_text(1, msg)?
+                upd.bind_i64(2, now_ms)?
+                upd.bind_text(3, token.plugin_id)?
+                let _ = upd.step()?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            upd.finalize()?
+            if uerr is .Some(e) {
+                fail e
+            }
+            .Faulted {
+                plugin_id: token.plugin_id.clone(),
+                error: msg,
+            }
+        },
+    }
+}
+
+/// Returns the recorded fault count for `plugin_id`.
+pub fn ext_plugin_fault_count(db: SqliteDb, plugin_id: str) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT fault_count FROM ext_plugins WHERE plugin_id = ?1;")?
+    let faults: i64 = 0
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, plugin_id)?
+        if stmt.step()? is .Row {
+            faults = stmt.column_i64(0)
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if err_opt is .Some(err) {
+        fail err
+    }
+    faults
+}
+
+/// Disables a plugin and removes all of its active subscriptions atomically.
+pub fn ext_disable_plugin(
+    db: SqliteDb,
+    plugin_id: str,
+    now_ms: i64,
+) -> i64 needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let removed = ext_subscription_count(db, plugin_id)?
+        let del = db.prepare("DELETE FROM ext_subscriptions WHERE plugin_id = ?1;")?
+        let derr: Option<ServerError> = try {
+            del.bind_text(1, plugin_id)?
+            let _ = del.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        del.finalize()?
+        if derr is .Some(err) {
+            fail err
+        }
+
+        let upd = db.prepare("UPDATE ext_plugins SET enabled = 0, updated_at = ?1 WHERE plugin_id = ?2;")?
+        let uerr: Option<ServerError> = try {
+            upd.bind_i64(1, now_ms)?
+            upd.bind_text(2, plugin_id)?
+            let _ = upd.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        upd.finalize()?
+        if uerr is .Some(err) {
+            fail err
+        }
+        removed
+    }?
+}
+
+/// Uninstalls a plugin completely, tearing down all subscriptions/hooks and removing its record.
+/// Guarantees 0 residual subscriptions remain for `plugin_id`.
+pub fn ext_uninstall_plugin(db: SqliteDb, plugin_id: str) -> i64 needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let removed = ext_subscription_count(db, plugin_id)?
+        let del_subs = db.prepare("DELETE FROM ext_subscriptions WHERE plugin_id = ?1;")?
+        let serr: Option<ServerError> = try {
+            del_subs.bind_text(1, plugin_id)?
+            let _ = del_subs.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        del_subs.finalize()?
+        if serr is .Some(err) {
+            fail err
+        }
+
+        let del_plug = db.prepare("DELETE FROM ext_plugins WHERE plugin_id = ?1;")?
+        let perr: Option<ServerError> = try {
+            del_plug.bind_text(1, plugin_id)?
+            let _ = del_plug.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        del_plug.finalize()?
+        if perr is .Some(err) {
+            fail err
+        }
+        removed
+    }?
+}
+
+/// Returns active subscription count for a single plugin.
+pub fn ext_subscription_count(db: SqliteDb, plugin_id: str) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT COUNT(*) FROM ext_subscriptions WHERE plugin_id = ?1;")?
+    let count: i64 = 0
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, plugin_id)?
+        if stmt.step()? is .Row {
+            count = stmt.column_i64(0)
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if err_opt is .Some(err) {
+        fail err
+    }
+    count
+}
+
+// ============================================================================
+// Part 2: Immutable Artifact Versioning, Layout Reuse & Scoped Access (art_*)
+// ============================================================================
+
+/// Package layout validation result matching `native/core/artifact_layout.blood`.
+@derive(Copy, Eq)
+pub enum ArtLayoutError {
+    Ok
+    TooManyCompanions
+    InvalidPartPath
+    ConflictingPaths
+    FileAsFolder
+}
+
+/// Caller role for artifact scope enforcement matching `apps/host/src/artifacts/tool-context.ts`.
+@derive(Copy, Eq)
+pub enum ArtRole {
+    Worker
+    Reviewer
+    Chat
+    GlobalLeader
+}
+
+/// Caller scope identity used for artifact read/write authorization.
+pub struct ArtScopeCaller {
+    pub role: ArtRole
+    pub agent_id: str
+    pub project_id: Option<str>
+    pub task_id: Option<str>
+    pub conversation_id: Option<str>
+}
+
+/// Artifact metadata header stored in `artifacts`.
+pub struct ArtRecord {
+    pub artifact_id: str
+    pub title: str
+    pub kind: str
+    pub current_version: i64
+    pub project_id: Option<str>
+    pub task_id: Option<str>
+    pub conversation_id: Option<str>
+    pub owner_agent_id: Option<str>
+    pub archived_project: bool
+}
+
+/// Immutable version snapshot stored in `artifact_versions`.
+pub struct ArtVersionRecord {
+    pub artifact_id: str
+    pub version: i64
+    pub filename: str
+    pub content_type: str
+    pub content: str
+    pub size_bytes: i64
+    pub content_sha256: str
+    pub summary: str
+    pub author_agent_id: Option<str>
+    pub created_at: i64
+}
+
+/// Companion/attachment file metadata stored in `artifact_attachments`.
+pub struct ArtAttachmentRecord {
+    pub attachment_id: str
+    pub artifact_id: str
+    pub version: i64
+    pub rel_path: str
+    pub content_type: str
+    pub size_bytes: i64
+    pub content_sha256: str
+}
+
+/// Initializes artifact tables (`artifacts`, `artifact_versions`, `artifact_attachments`),
+/// strictly separated from plugin tables.
+pub fn art_init_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS artifacts (artifact_id TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL, current_version INTEGER NOT NULL, project_id TEXT, task_id TEXT, conversation_id TEXT, owner_agent_id TEXT, archived_project INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS artifact_versions (artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id) ON DELETE CASCADE, version INTEGER NOT NULL, filename TEXT NOT NULL, content_type TEXT NOT NULL, content TEXT NOT NULL, size_bytes INTEGER NOT NULL, content_sha256 TEXT NOT NULL, summary TEXT NOT NULL, author_agent_id TEXT, created_at INTEGER NOT NULL, PRIMARY KEY (artifact_id, version)); CREATE TABLE IF NOT EXISTS artifact_attachments (attachment_id TEXT PRIMARY KEY, artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id) ON DELETE CASCADE, version INTEGER NOT NULL, rel_path TEXT NOT NULL, content_type TEXT NOT NULL, size_bytes INTEGER NOT NULL, content_sha256 TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE (artifact_id, version, rel_path));",
+    )?
+}
+
+// --- Portable path & layout validation (reused verbatim in semantics from `native/core/artifact_layout.blood`) ---
+
+priv fn art_lower_ascii(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn art_is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13
+}
+
+priv fn art_is_forbidden(b: u8) -> bool {
+    b <= 0x1F || b == 0x7F
+        || b == 34 || b == 35 || b == 37 || b == 42 || b == 58
+        || b == 60 || b == 62 || b == 63 || b == 92 || b == 124
+}
+
+priv fn art_ci_prefix(s: str, start: u64, end: u64, word: [u8]) -> Option<u64> {
+    let pos = start
+    for k in 0..word.len() {
+        if pos >= end {
+            return .None
+        }
+        let b = s.byte(pos)
+        // Match ECMAScript /iu Unicode case folding: U+017F (ſ, UTF-8 C5 BF) folds to 's' (115).
+        if b == 0xC5 && pos + 1 < end && s.byte(pos + 1) == 0xBF {
+            if word[k] != 115 {
+                return .None
+            }
+            pos += 2
+        } else {
+            if art_lower_ascii(b) != word[k] {
+                return .None
+            }
+            pos += 1
+        }
+    }
+    .Some(pos)
+}
+
+priv fn art_reserved_seg_prefix(s: str, start: u64, end: u64, word: [u8]) -> bool {
+    match art_ci_prefix(s, start, end, word) {
+        .Some(next_pos) => next_pos == end || s.byte(next_pos) == 47,
+        .None => false,
+    }
+}
+
+priv fn art_is_reserved_prefix(s: str) -> bool {
+    let n = s.len()
+    art_reserved_seg_prefix(s, 0, n, b"_api")
+        || art_reserved_seg_prefix(s, 0, n, b"_blob")
+        || art_reserved_seg_prefix(s, 0, n, b"_libs")
+        || art_reserved_seg_prefix(s, 0, n, b"artifacts/_libs")
+        || art_reserved_seg_prefix(s, 0, n, b"artifacts/_blob")
+        || art_reserved_seg_prefix(s, 0, n, b"a/_libs")
+        || art_reserved_seg_prefix(s, 0, n, b"a/_blob")
+}
+
+priv fn art_is_windows_device(s: str, start: u64, end: u64) -> bool {
+    let len = end - start
+    if len >= 3 && (len == 3 || s.byte(start + 3) == 46) {
+        if art_ci_prefix(s, start, end, b"con") is .Some(_)
+            || art_ci_prefix(s, start, end, b"prn") is .Some(_)
+            || art_ci_prefix(s, start, end, b"aux") is .Some(_)
+            || art_ci_prefix(s, start, end, b"nul") is .Some(_)
+        {
+            return true
+        }
+    }
+    if len >= 4 && (art_ci_prefix(s, start, end, b"com") is .Some(_) || art_ci_prefix(s, start, end, b"lpt") is .Some(_)) {
+        let d = s.byte(start + 3)
+        if d >= 49 && d <= 57 && (len == 4 || s.byte(start + 4) == 46) {
+            return true
+        }
+        // Superscript digits ¹ (U+00B9), ² (U+00B2), ³ (U+00B3) in UTF-8: C2 B9/B2/B3.
+        if d == 0xC2 && len >= 5 {
+            let d2 = s.byte(start + 4)
+            if (d2 == 0xB9 || d2 == 0xB2 || d2 == 0xB3) && (len == 5 || s.byte(start + 5) == 46) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Validates a portable relative artifact path (same rules as `native/core/artifact_layout.blood`).
+pub fn art_validate_part_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0 || n > 512 {
+        return false
+    }
+    if art_is_reserved_prefix(path) {
+        return false
+    }
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || path.byte(i) == 47 {
+            if seg_start == i {
+                return false
+            }
+            let seg_len = i - seg_start
+            if seg_len > 255 {
+                return false
+            }
+            let first = path.byte(seg_start)
+            let last = path.byte(i - 1)
+            if first == 46 || last == 46 || art_is_ws(first) || art_is_ws(last) {
+                return false
+            }
+            if art_is_windows_device(path, seg_start, i) {
+                return false
+            }
+            if i == n {
+                break
+            }
+            seg_start = i + 1
+            i += 1
+            continue
+        }
+        let b = path.byte(i)
+        if art_is_forbidden(b) {
+            return false
+        }
+        // Reject UTF-8 C1 controls (U+0080..U+009F -> C2 80..9F).
+        if b == 0xC2 && i + 1 < n {
+            let next = path.byte(i + 1)
+            if next >= 0x80 && next <= 0x9F {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn art_ci_equal_prefix(a: str, b: str, len: u64) -> bool {
+    for k in 0..len {
+        if art_lower_ascii(a.byte(k)) != art_lower_ascii(b.byte(k)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates an artifact package layout (`entry_path` + companion files), matching
+/// `native/core/artifact_layout.blood::artifact_layout` collision and companion-cap rules.
+pub fn art_validate_layout(entry_path: str, companions: Vec<str>) -> ArtLayoutError {
+    if companions.len() > 255 {
+        return .TooManyCompanions
+    }
+    if !art_validate_part_path(entry_path) {
+        return .InvalidPartPath
+    }
+    for c in companions {
+        if !art_validate_part_path(c) {
+            return .InvalidPartPath
+        }
+    }
+    let all: Vec<str> = [entry_path.clone()]
+    for c in companions {
+        all.push(c.clone())
+    }
+    let total = all.len()
+    let k: u64 = 0
+    while k < total {
+        let ks = all[k]
+        let klen = ks.len()
+        let j: u64 = 0
+        while j < k {
+            let js = all[j]
+            let jlen = js.len()
+            if jlen == klen && art_ci_equal_prefix(js, ks, klen) {
+                return .ConflictingPaths
+            }
+            if jlen > klen && js.byte(klen) == 47 && art_ci_equal_prefix(js, ks, klen) {
+                return .ConflictingPaths
+            }
+            j += 1
+        }
+        j = 0
+        while j < k {
+            let js = all[j]
+            let jlen = js.len()
+            if klen > jlen && ks.byte(jlen) == 47 && art_ci_equal_prefix(js, ks, jlen) {
+                return .FileAsFolder
+            }
+            j += 1
+        }
+        k += 1
+    }
+    .Ok
+}
+
+// --- Scoped Read/Write Access Control (matching `apps/host/src/artifacts/tool-context.ts`) ---
+
+priv fn art_opt_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(av) => {
+            match b {
+                .Some(bv) => av == bv,
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Read authorization mode (distinguishes direct reads with optional citation from listing enumeration).
+@derive(Copy, Eq)
+pub enum ArtReadMode {
+    Direct { cited: bool }
+    Enumerate
+}
+
+/// Request to create a new artifact and its immutable v1 row.
+pub struct ArtCreateRequest {
+    pub artifact_id: str
+    pub title: str
+    pub kind: str
+    pub filename: str
+    pub content_type: str
+    pub content: str
+    pub content_sha256: str
+    pub summary: str
+    pub project_id: Option<str>
+    pub task_id: Option<str>
+    pub conversation_id: Option<str>
+    pub owner_agent_id: Option<str>
+    pub archived_project: bool
+    pub now_ms: i64
+}
+
+/// Request to publish an immutable next version of an existing artifact.
+pub struct ArtPublishRequest {
+    pub artifact_id: str
+    pub expected_version: Option<i64>
+    pub task_is_open: bool
+    pub filename: str
+    pub content_type: str
+    pub content: str
+    pub content_sha256: str
+    pub summary: str
+    pub now_ms: i64
+}
+
+/// Checks whether `caller` is authorized to read or enumerate an artifact,
+/// enforcing archived-project, cross-project, and free-chat isolation boundaries.
+pub fn art_can_read(meta: ArtRecord, caller: ArtScopeCaller, mode: ArtReadMode) -> bool {
+    if meta.archived_project {
+        return false
+    }
+    let allow_cited = match mode {
+        .Direct { cited } => cited,
+        .Enumerate => false,
+    }
+    match caller.role {
+        .GlobalLeader => {
+            match meta.project_id {
+                .None => {
+                    if art_opt_eq(meta.conversation_id, caller.conversation_id) {
+                        return true
+                    }
+                    allow_cited
+                },
+                .Some(_) => true,
+            }
+        },
+        .Worker | .Reviewer => {
+            if art_opt_eq(meta.task_id, caller.task_id) {
+                return true
+            }
+            if art_opt_eq(meta.project_id, caller.project_id) {
+                return true
+            }
+            allow_cited
+        },
+        .Chat => {
+            if art_opt_eq(meta.conversation_id, caller.conversation_id) {
+                return true
+            }
+            if art_opt_eq(meta.project_id, caller.project_id) {
+                return true
+            }
+            allow_cited
+        },
+    }
+}
+
+/// Checks whether `caller` is authorized to publish a new version of an existing artifact.
+pub fn art_can_write(meta: ArtRecord, caller: ArtScopeCaller, task_is_open: bool) -> bool {
+    if meta.archived_project {
+        return false
+    }
+    match caller.role {
+        .Worker => art_opt_eq(meta.task_id, caller.task_id),
+        .Reviewer => {
+            if !art_opt_eq(meta.task_id, caller.task_id) {
+                return false
+            }
+            match meta.owner_agent_id {
+                .Some(owner) => owner == caller.agent_id,
+                .None => false,
+            }
+        },
+        .GlobalLeader => {
+            if meta.task_id is .Some(_) {
+                return false
+            }
+            art_opt_eq(meta.conversation_id, caller.conversation_id)
+        },
+        .Chat => {
+            if art_opt_eq(meta.conversation_id, caller.conversation_id) && meta.task_id is .None {
+                return true
+            }
+            if art_opt_eq(meta.project_id, caller.project_id) {
+                if meta.task_id is .Some(_) && task_is_open {
+                    return false
+                }
+                return true
+            }
+            false
+        },
+    }
+}
+
+priv fn art_load_record(db: SqliteDb, artifact_id: str) -> Option<ArtRecord> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT artifact_id, title, kind, current_version, project_id, task_id, conversation_id, owner_agent_id, archived_project FROM artifacts WHERE artifact_id = ?1;",
+    )?
+    let found: Option<ArtRecord> = .None
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, artifact_id)?
+        if stmt.step()? is .Row {
+            found = .Some(ArtRecord {
+                artifact_id: stmt.column_text(0)?,
+                title: stmt.column_text(1)?,
+                kind: stmt.column_text(2)?,
+                current_version: stmt.column_i64(3),
+                project_id: stmt.column_text_opt(4)?,
+                task_id: stmt.column_text_opt(5)?,
+                conversation_id: stmt.column_text_opt(6)?,
+                owner_agent_id: stmt.column_text_opt(7)?,
+                archived_project: stmt.column_i64(8) != 0,
+            })
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if err_opt is .Some(err) {
+        fail err
+    }
+    found
+}
+
+/// Creates a new artifact and its immutable v1 row in `artifact_versions`.
+pub fn art_create(db: SqliteDb, req: ArtCreateRequest) -> i64 needs { SqliteFfi } fails { ServerError } {
+    if req.artifact_id.is_empty() || req.title.is_empty() {
+        fail ServerError.InvalidArg { detail: "artifact_id and title must be non-empty" }
+    }
+    if !art_validate_part_path(req.filename) {
+        fail ServerError.InvalidArg { detail: "bad_path: ${req.filename}" }
+    }
+    db.with_transaction() {
+        let ins_a = db.prepare(
+            "INSERT INTO artifacts (artifact_id, title, kind, current_version, project_id, task_id, conversation_id, owner_agent_id, archived_project, created_at, updated_at) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
+        )?
+        let aerr: Option<ServerError> = try {
+            ins_a.bind_text(1, req.artifact_id)?
+            ins_a.bind_text(2, req.title)?
+            ins_a.bind_text(3, req.kind)?
+            match req.project_id {
+                .Some(v) => ins_a.bind_text(4, v)?,
+                .None => ins_a.bind_null(4)?,
+            }
+            match req.task_id {
+                .Some(v) => ins_a.bind_text(5, v)?,
+                .None => ins_a.bind_null(5)?,
+            }
+            match req.conversation_id {
+                .Some(v) => ins_a.bind_text(6, v)?,
+                .None => ins_a.bind_null(6)?,
+            }
+            match req.owner_agent_id {
+                .Some(v) => ins_a.bind_text(7, v)?,
+                .None => ins_a.bind_null(7)?,
+            }
+            ins_a.bind_i64(8, if req.archived_project { 1 } else { 0 })?
+            ins_a.bind_i64(9, req.now_ms)?
+            ins_a.bind_i64(10, req.now_ms)?
+            let _ = ins_a.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        ins_a.finalize()?
+        if aerr is .Some(err) {
+            fail err
+        }
+
+        let ins_v = db.prepare(
+            "INSERT INTO artifact_versions (artifact_id, version, filename, content_type, content, size_bytes, content_sha256, summary, author_agent_id, created_at) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+        )?
+        let verr: Option<ServerError> = try {
+            ins_v.bind_text(1, req.artifact_id)?
+            ins_v.bind_text(2, req.filename)?
+            ins_v.bind_text(3, req.content_type)?
+            ins_v.bind_text(4, req.content)?
+            ins_v.bind_i64(5, req.content.len().to_i64())?
+            ins_v.bind_text(6, req.content_sha256)?
+            ins_v.bind_text(7, req.summary)?
+            match req.owner_agent_id {
+                .Some(v) => ins_v.bind_text(8, v)?,
+                .None => ins_v.bind_null(8)?,
+            }
+            ins_v.bind_i64(9, req.now_ms)?
+            let _ = ins_v.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        ins_v.finalize()?
+        if verr is .Some(err) {
+            fail err
+        }
+        1
+    }?
+}
+
+/// Publishes a new immutable version into `artifact_versions` after verifying scope write permission
+/// and optional optimistic lock (`expected_version`). Never mutates or deletes prior versions.
+pub fn art_publish_version(
+    db: SqliteDb,
+    caller: ArtScopeCaller,
+    req: ArtPublishRequest,
+) -> i64 needs { SqliteFfi } fails { ServerError } {
+    if !art_validate_part_path(req.filename) {
+        fail ServerError.InvalidArg { detail: "bad_path: ${req.filename}" }
+    }
+    db.with_transaction() {
+        let meta = match art_load_record(db, req.artifact_id)? {
+            .Some(m) => m,
+            .None => fail ServerError.InvalidArg { detail: "artifact_not_found: ${req.artifact_id}" },
+        }
+        if !art_can_write(meta, caller, req.task_is_open) {
+            fail ServerError.InvalidArg { detail: "permission_denied: write ${req.artifact_id}" }
+        }
+        if req.expected_version is .Some(ev) {
+            if ev != meta.current_version {
+                fail ServerError.InvalidArg { detail: "version_conflict: expected $ev, current ${meta.current_version}" }
+            }
+        }
+        let next_version = meta.current_version + 1
+        let ins_v = db.prepare(
+            "INSERT INTO artifact_versions (artifact_id, version, filename, content_type, content, size_bytes, content_sha256, summary, author_agent_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
+        )?
+        let verr: Option<ServerError> = try {
+            ins_v.bind_text(1, req.artifact_id)?
+            ins_v.bind_i64(2, next_version)?
+            ins_v.bind_text(3, req.filename)?
+            ins_v.bind_text(4, req.content_type)?
+            ins_v.bind_text(5, req.content)?
+            ins_v.bind_i64(6, req.content.len().to_i64())?
+            ins_v.bind_text(7, req.content_sha256)?
+            ins_v.bind_text(8, req.summary)?
+            ins_v.bind_text(9, caller.agent_id)?
+            ins_v.bind_i64(10, req.now_ms)?
+            let _ = ins_v.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        ins_v.finalize()?
+        if verr is .Some(err) {
+            fail err
+        }
+
+        let upd = db.prepare(
+            "UPDATE artifacts SET current_version = ?1, updated_at = ?2 WHERE artifact_id = ?3;",
+        )?
+        let uerr: Option<ServerError> = try {
+            upd.bind_i64(1, next_version)?
+            upd.bind_i64(2, req.now_ms)?
+            upd.bind_text(3, req.artifact_id)?
+            let _ = upd.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        upd.finalize()?
+        if uerr is .Some(err) {
+            fail err
+        }
+        next_version
+    }?
+}
+
+/// Reads a specific immutable version (or current version when `version` is `.None`),
+/// enforcing scoped read permissions. Prior versions (e.g. v1) remain readable after v2/v3 publish.
+pub fn art_read_version(
+    db: SqliteDb,
+    caller: ArtScopeCaller,
+    artifact_id: str,
+    version: Option<i64>,
+    cited: bool,
+) -> ArtVersionRecord needs { SqliteFfi } fails { ServerError } {
+    let meta = match art_load_record(db, artifact_id)? {
+        .Some(m) => m,
+        .None => fail ServerError.InvalidArg { detail: "artifact_not_found: $artifact_id" },
+    }
+    if !art_can_read(meta, caller, .Direct { cited }) {
+        fail ServerError.InvalidArg { detail: "permission_denied: read $artifact_id" }
+    }
+    let target_ver = match version {
+        .Some(v) => v,
+        .None => meta.current_version,
+    }
+    let stmt = db.prepare(
+        "SELECT artifact_id, version, filename, content_type, content, size_bytes, content_sha256, summary, author_agent_id, created_at FROM artifact_versions WHERE artifact_id = ?1 AND version = ?2;",
+    )?
+    let found: Option<ArtVersionRecord> = .None
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, artifact_id)?
+        stmt.bind_i64(2, target_ver)?
+        if stmt.step()? is .Row {
+            found = .Some(ArtVersionRecord {
+                artifact_id: stmt.column_text(0)?,
+                version: stmt.column_i64(1),
+                filename: stmt.column_text(2)?,
+                content_type: stmt.column_text(3)?,
+                content: stmt.column_text(4)?,
+                size_bytes: stmt.column_i64(5),
+                content_sha256: stmt.column_text(6)?,
+                summary: stmt.column_text(7)?,
+                author_agent_id: stmt.column_text_opt(8)?,
+                created_at: stmt.column_i64(9),
+            })
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if err_opt is .Some(err) {
+        fail err
+    }
+    match found {
+        .Some(rec) => rec,
+        .None => fail ServerError.InvalidArg { detail: "version_not_found: $artifact_id v$target_ver" },
+    }
+}
+
+/// Attaches companion/attachment metadata to a specific immutable artifact version.
+pub fn art_add_attachment(
+    db: SqliteDb,
+    artifact_id: str,
+    version: i64,
+    attachment_id: str,
+    rel_path: str,
+    content_type: str,
+    size_bytes: i64,
+    content_sha256: str,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if !art_validate_part_path(rel_path) {
+        fail ServerError.InvalidArg { detail: "bad_path: $rel_path" }
+    }
+    let stmt = db.prepare(
+        "INSERT INTO artifact_attachments (attachment_id, artifact_id, version, rel_path, content_type, size_bytes, content_sha256, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+    )?
+    let res: Option<ServerError> = try {
+        stmt.bind_text(1, attachment_id)?
+        stmt.bind_text(2, artifact_id)?
+        stmt.bind_i64(3, version)?
+        stmt.bind_text(4, rel_path)?
+        stmt.bind_text(5, content_type)?
+        stmt.bind_i64(6, size_bytes)?
+        stmt.bind_text(7, content_sha256)?
+        stmt.bind_i64(8, now_ms)?
+        let _ = stmt.step()?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if res is .Some(err) {
+        fail err
+    }
+}
+
+/// Lists attachment metadata rows for a given `(artifact_id, version)`.
+pub fn art_list_attachments(
+    db: SqliteDb,
+    artifact_id: str,
+    version: i64,
+) -> Vec<ArtAttachmentRecord> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT attachment_id, artifact_id, version, rel_path, content_type, size_bytes, content_sha256 FROM artifact_attachments WHERE artifact_id = ?1 AND version = ?2 ORDER BY rel_path ASC;",
+    )?
+    let out: Vec<ArtAttachmentRecord> = []
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, artifact_id)?
+        stmt.bind_i64(2, version)?
+        while true {
+            match stmt.step()? {
+                .Row => {
+                    out.push(ArtAttachmentRecord {
+                        attachment_id: stmt.column_text(0)?,
+                        artifact_id: stmt.column_text(1)?,
+                        version: stmt.column_i64(2),
+                        rel_path: stmt.column_text(3)?,
+                        content_type: stmt.column_text(4)?,
+                        size_bytes: stmt.column_i64(5),
+                        content_sha256: stmt.column_text(6)?,
+                    })
+                },
+                .Done => break,
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if err_opt is .Some(err) {
+        fail err
+    }
+    out
+}
+
+/// Verifies via `sqlite_master` that plugin tables (`ext_plugins`, `ext_subscriptions`)
+/// and artifact tables (`artifacts`, `artifact_versions`, `artifact_attachments`) exist as
+/// strictly separate tables (Contract C / N6 separation invariant).
+pub fn art_verify_table_separation(db: SqliteDb) -> bool needs { SqliteFfi } fails { ServerError } {
+    let ext_tables = db.query_i64(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('ext_plugins', 'ext_subscriptions');",
+    )?
+    let art_tables = db.query_i64(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('artifacts', 'artifact_versions', 'artifact_attachments');",
+    )?
+    ext_tables == 2 && art_tables == 3
+}
+
+// ============================================================================
+// Part 3: T13 Probe & Unified Wave 3 Surface Probe CLI Entrypoint
+// ============================================================================
+
+/// Summary metrics reported by `yuki-server surface-probe` (Wave 3 T10 + T11 + T13).
+@derive(Copy)
+pub struct ExtSurfaceProbeReport {
+    pub t10_mutex_turns_serialized: u64
+    pub t10_dedup_message_count: i64
+    pub t10_channel_delivered_once: i64
+    pub t11_standalone_devbox_ok: bool
+    pub t11_pm128_mismatch_rejected: bool
+    pub t11_pm129_zero_hw_rejected: bool
+    pub t13_residual_subs_after_uninstall: i64
+    pub t13_fault_isolated_ok: bool
+    pub t13_v1_readable_after_v3: bool
+    pub t13_tables_separated: bool
+}
+
+/// Runs the T13 Extensions & Artifacts proof suite against a temp SQLite database inside `work_dir`.
+pub fn ext_run_probe(work_dir: str) -> (i64, bool, bool, bool) needs { SqliteFfi } fails { ServerError } {
+    let db_path = std.path.join(work_dir, "t13-extensions.sqlite")
+    let db = SqliteDb.open(db_path, 5000)?
+    let out: Result<(i64, bool, bool, bool), ServerError> = try {
+        ext_init_schema(db)?
+        art_init_schema(db)?
+
+        let tables_sep = art_verify_table_separation(db)?
+        if !tables_sep {
+            fail ServerError.Assertion { detail: "plugin and artifact tables must be strictly separated" }
+        }
+
+        ext_register_plugin(db, "plug.bad", "Faulty Plugin", "1.0.0", 1000)?
+        ext_register_plugin(db, "plug.good", "Healthy Sibling", "1.0.0", 1000)?
+        let tok_bad_g1 = ext_activate_plugin(db, "plug.bad", 1010)?
+        let tok_good_g1 = ext_activate_plugin(db, "plug.good", 1010)?
+        ext_subscribe(db, tok_bad_g1, "sub-b1", "wire:op", "bad.op", 1020)?
+        ext_subscribe(db, tok_bad_g1, "sub-b2", "domain:event", "session.end", 1020)?
+        ext_subscribe(db, tok_good_g1, "sub-g1", "wire:op", "good.op", 1020)?
+
+        let bad_res = ext_dispatch_hook(db, tok_bad_g1, 1030) {
+            .Err(ServerError.Process { detail: "plugin panic simulated" })
+        }?
+        let good_res = ext_dispatch_hook(db, tok_good_g1, 1031) {
+            .Ok("sibling-session-alive")
+        }?
+        let fault_isolated = match (bad_res, good_res) {
+            (.Faulted { plugin_id, .. }, .Ok { output }) => {
+                plugin_id == "plug.bad"
+                    && output == "sibling-session-alive"
+                    && ext_plugin_fault_count(db, "plug.bad")? == 1
+                    && ext_plugin_fault_count(db, "plug.good")? == 0
+            },
+            _ => false,
+        }
+        if !fault_isolated {
+            fail ServerError.Assertion { detail: "plugin fault isolation failed" }
+        }
+
+        let _ = ext_disable_plugin(db, "plug.bad", 1040)?
+        let tok_bad_g2 = ext_activate_plugin(db, "plug.bad", 1050)?
+        ext_subscribe(db, tok_bad_g2, "sub-b3", "wire:op", "bad.op2", 1055)?
+        if ext_verify_token(db, tok_bad_g1)? {
+            fail ServerError.Assertion { detail: "old generation token must be rejected after reactivation" }
+        }
+        let stale_outcome = ext_dispatch_hook(db, tok_bad_g1, 1060) { .Ok("should-not-run") }?
+        if !(stale_outcome is .RejectedStale) {
+            fail ServerError.Assertion { detail: "stale-generation callback was not rejected" }
+        }
+
+        let torn_down = ext_uninstall_plugin(db, "plug.bad")?
+        let residual = ext_subscription_count(db, "plug.bad")?
+        if torn_down != 1 || residual != 0 || ext_verify_token(db, tok_bad_g2)? {
+            fail ServerError.Assertion { detail: "uninstall left residual subscriptions=$residual" }
+        }
+        if ext_subscription_count(db, "plug.good")? != 1 {
+            fail ServerError.Assertion { detail: "uninstalling plug.bad affected sibling plug.good" }
+        }
+
+        // Artifact layout validation (reused rules from native/core/artifact_layout.blood, including U+017F & superscripts).
+        let ok_companions: Vec<str> = ["assets/chart.js", "styles/main.css"]
+        let dup_companions: Vec<str> = ["INDEX.HTML"]
+        let faf_companions: Vec<str> = ["app/main.js"]
+        if art_validate_layout("index.html", ok_companions) != .Ok
+            || art_validate_layout("index.html", dup_companions) != .ConflictingPaths
+            || art_validate_layout("app", faf_companions) != .FileAsFolder
+            || art_validate_part_path("_API/secret")
+            || art_validate_part_path("_libſ/a")
+            || art_validate_part_path("dir/CON.txt")
+            || art_validate_part_path("com²")
+        {
+            fail ServerError.Assertion { detail: "artifact layout validation failed" }
+        }
+
+        let v1 = art_create(
+            db,
+            ArtCreateRequest {
+                artifact_id: "art-plan-1",
+                title: "Migration Plan",
+                kind: "markdown",
+                filename: "plan.md",
+                content_type: "text/markdown",
+                content: "# Plan v1\nOriginal content",
+                content_sha256: "sha-v1",
+                summary: "initial draft",
+                project_id: .Some("proj-alpha"),
+                task_id: .Some("task-1"),
+                conversation_id: .Some("conv-1"),
+                owner_agent_id: .Some("agent-worker"),
+                archived_project: false,
+                now_ms: 2000,
+            },
+        )?
+        art_add_attachment(db, "art-plan-1", v1, "att-1", "assets/diagram.svg", "image/svg+xml", 128, "sha-att-1", 2001)?
+        if art_list_attachments(db, "art-plan-1", v1)?.len() != 1 {
+            fail ServerError.Assertion { detail: "expected 1 attachment on v1" }
+        }
+
+        let worker_caller = ArtScopeCaller {
+            role: .Worker,
+            agent_id: "agent-worker",
+            project_id: .Some("proj-alpha"),
+            task_id: .Some("task-1"),
+            conversation_id: .Some("conv-1"),
+        }
+        let v2 = art_publish_version(
+            db,
+            worker_caller,
+            ArtPublishRequest {
+                artifact_id: "art-plan-1",
+                expected_version: .Some(1),
+                task_is_open: true,
+                filename: "plan.md",
+                content_type: "text/markdown",
+                content: "# Plan v2\nUpdated content",
+                content_sha256: "sha-v2",
+                summary: "v2 revision",
+                now_ms: 2100,
+            },
+        )?
+        let v3 = art_publish_version(
+            db,
+            worker_caller,
+            ArtPublishRequest {
+                artifact_id: "art-plan-1",
+                expected_version: .Some(2),
+                task_is_open: true,
+                filename: "plan.md",
+                content_type: "text/markdown",
+                content: "# Plan v3\nFinal content",
+                content_sha256: "sha-v3",
+                summary: "v3 final",
+                now_ms: 2200,
+            },
+        )?
+        if v1 != 1 || v2 != 2 || v3 != 3 {
+            fail ServerError.Assertion { detail: "unexpected version sequence" }
+        }
+
+        let lock_conflict = try {
+            let _ = art_publish_version(
+                db,
+                worker_caller,
+                ArtPublishRequest {
+                    artifact_id: "art-plan-1",
+                    expected_version: .Some(1),
+                    task_is_open: true,
+                    filename: "plan.md",
+                    content_type: "text/markdown",
+                    content: "stale write",
+                    content_sha256: "sha-stale",
+                    summary: "stale",
+                    now_ms: 2300,
+                },
+            )?
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            err => fail err,
+        }
+        if !lock_conflict {
+            fail ServerError.Assertion { detail: "expected optimistic lock version_conflict" }
+        }
+
+        let read_v1 = art_read_version(db, worker_caller, "art-plan-1", .Some(1), false)?
+        let read_cur = art_read_version(db, worker_caller, "art-plan-1", .None, false)?
+        let v1_readable = read_v1.version == 1
+            && read_v1.content == "# Plan v1\nOriginal content"
+            && read_cur.version == 3
+            && read_cur.content == "# Plan v3\nFinal content"
+        if !v1_readable {
+            fail ServerError.Assertion { detail: "immutable v1 content was lost or mutated after v3" }
+        }
+
+        let outsider_chat = ArtScopeCaller {
+            role: .Chat,
+            agent_id: "agent-other",
+            project_id: .Some("proj-beta"),
+            task_id: .None,
+            conversation_id: .Some("conv-beta"),
+        }
+        let outsider_read_denied = try {
+            let _ = art_read_version(db, outsider_chat, "art-plan-1", .Some(1), false)?
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            err => fail err,
+        }
+        let reviewer_caller = ArtScopeCaller {
+            role: .Reviewer,
+            agent_id: "agent-reviewer",
+            project_id: .Some("proj-alpha"),
+            task_id: .Some("task-1"),
+            conversation_id: .Some("conv-1"),
+        }
+        let reviewer_write_denied = try {
+            let _ = art_publish_version(
+                db,
+                reviewer_caller,
+                ArtPublishRequest {
+                    artifact_id: "art-plan-1",
+                    expected_version: .Some(3),
+                    task_is_open: true,
+                    filename: "plan.md",
+                    content_type: "text/markdown",
+                    content: "hijack",
+                    content_sha256: "sha-bad",
+                    summary: "bad",
+                    now_ms: 2400,
+                },
+            )?
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            err => fail err,
+        }
+        if !outsider_read_denied || !reviewer_write_denied {
+            fail ServerError.Assertion { detail: "unauthorized artifact scope was not denied" }
+        }
+
+        let free_meta = ArtRecord {
+            artifact_id: "art-free",
+            title: "Free Note",
+            kind: "markdown",
+            current_version: 1,
+            project_id: .None,
+            task_id: .None,
+            conversation_id: .Some("conv-free"),
+            owner_agent_id: .Some("agent-other"),
+            archived_project: false,
+        }
+        if art_can_read(free_meta, worker_caller, .Enumerate)
+            || art_can_read(free_meta, worker_caller, .Direct { cited: false })
+            || !art_can_read(free_meta, worker_caller, .Direct { cited: true })
+        {
+            fail ServerError.Assertion { detail: "free-chat artifact enumeration/citation scope check failed" }
+        }
+
+        (residual, fault_isolated, v1_readable, tables_sep)
+    }
+    db.close()?
+    match out {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+}
+
+/// Runs the full Wave 3 T10 + T11 + T13 surface probe inside `work_dir` (never touching ~/.yuki).
+pub fn ext_run_surface_probe(work_dir: str) -> ExtSurfaceProbeReport needs {
+    SqliteFfi,
+    std.tasks.Tasks,
+} fails { ServerError } {
+    let (t10_turns, t10_dedup, t10_delivered) = conv_run_probe(work_dir)?
+    let (t11_standalone, t11_pm128, t11_pm129) = relay_run_probe(work_dir)?
+    let (t13_residual, t13_fault_iso, t13_v1_ok, t13_sep) = ext_run_probe(work_dir)?
+    ExtSurfaceProbeReport {
+        t10_mutex_turns_serialized: t10_turns,
+        t10_dedup_message_count: t10_dedup,
+        t10_channel_delivered_once: t10_delivered,
+        t11_standalone_devbox_ok: t11_standalone,
+        t11_pm128_mismatch_rejected: t11_pm128,
+        t11_pm129_zero_hw_rejected: t11_pm129,
+        t13_residual_subs_after_uninstall: t13_residual,
+        t13_fault_isolated_ok: t13_fault_iso,
+        t13_v1_readable_after_v3: t13_v1_ok,
+        t13_tables_separated: t13_sep,
+    }
+}
+
+/// CLI entrypoint invoked by `yuki-server surface-probe` (runs in a fresh temp dir, never ~/.yuki).
+pub fn ext_surface_run_cli() -> u8 needs {
+    SqliteFfi,
+    std.tasks.Tasks,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let tmp = try {
+        std.r#test.TempDir.with_prefix("ys-surf")?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("yuki-server: failed to create temp dir: ${err.kind.message()}")
+            return 1
+        },
+    }
+    let outcome: u8 = try {
+        let r = ext_run_surface_probe(tmp.path())?
+        write_line(
+            "ok surface-probe t10=turns:${r.t10_mutex_turns_serialized},dedup:${r.t10_dedup_message_count},channel_once:${r.t10_channel_delivered_once} t11=standalone:${r.t11_standalone_devbox_ok},pm128:${r.t11_pm128_mismatch_rejected},pm129:${r.t11_pm129_zero_hw_rejected} t13=residual:${r.t13_residual_subs_after_uninstall},fault_iso:${r.t13_fault_isolated_ok},v1_after_v3:${r.t13_v1_readable_after_v3},tables_sep:${r.t13_tables_separated}",
+        )
+        0
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("yuki-server: surface-probe failed: ${err.format()}")
+            1
+        },
+    }
+    tmp.close_quiet()
+    outcome
+}

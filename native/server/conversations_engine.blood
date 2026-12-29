@@ -1,0 +1,1161 @@
+namespace yuki_server
+
+/// Delivery mode for a submitted conversation message (ADR-0001).
+@derive(Copy, Eq)
+pub enum ConvDeliveryMode {
+    Steer
+    Queue
+}
+
+/// Persisted participant in a conversation.
+pub struct ConvParticipant {
+    pub conversation_id: str
+    pub agent_id: str
+    pub role: str
+    pub last_seq: i64
+}
+
+/// Persisted conversation message row.
+pub struct ConvMessage {
+    pub seq: i64
+    pub conversation_id: str
+    pub client_id: str
+    pub author: str
+    pub target_agent_id: str
+    pub text: str
+    pub delivery_mode: ConvDeliveryMode
+    pub created_at: i64
+}
+
+/// Result of submitting a message with `(conversation_id, client_id)` idempotency.
+pub struct ConvSubmitResult {
+    pub seq: i64
+    pub target_agent_id: str
+    pub deduplicated: bool
+}
+
+/// In-memory conversation draft (never persisted to SQLite until first accepted send).
+pub struct ConvDraft {
+    pub conversation_id: str
+    pub project_id: str
+    pub direct_agent_id: str
+    pub created_at: i64
+}
+
+/// Collection of unsaved in-memory conversation drafts.
+pub struct ConvDraftStore {
+    priv items: Vec<ConvDraft>
+}
+
+/// Exclusive lease held by one conversation turn over a single agent.
+pub struct ConvTurnLease {
+    pub agent_id: str
+    pub conversation_id: str
+    pub turn_id: str
+    pub generation: u64
+}
+
+/// Queued turn waiting for an agent held by another conversation or earlier turn.
+pub struct ConvQueuedTurn {
+    pub conversation_id: str
+    pub turn_id: str
+    pub client_id: str
+    pub text: str
+}
+
+/// Result of trying to acquire an agent mutex for a conversation turn.
+pub enum ConvAcquireOutcome {
+    Acquired { lease: ConvTurnLease }
+    Queued { active_conversation_id: str, active_turn_id: str, position: u64 }
+}
+
+/// Next turn promoted atomically when the active turn releases the agent mutex.
+pub struct ConvNextTurn {
+    pub lease: ConvTurnLease
+    pub conversation_id: str
+    pub turn_id: str
+    pub client_id: str
+    pub text: str
+}
+
+/// Request to acquire exclusive access to an agent for a conversation turn.
+pub struct ConvTurnRequest {
+    pub agent_id: str
+    pub conversation_id: str
+    pub turn_id: str
+    pub client_id: str
+    pub text: str
+}
+
+/// Request to promote an in-memory draft into a persisted conversation with its first message.
+pub struct ConvPromoteRequest {
+    pub conversation_id: str
+    pub client_id: str
+    pub author: str
+    pub text: str
+    pub mode: ConvDeliveryMode
+    pub now_ms: i64
+}
+
+priv struct ConvAgentSlot {
+    agent_id: str
+    generation: u64
+    active_conversation_id: Option<str>
+    active_turn_id: Option<str>
+    stopped: bool
+    queue: Vec<ConvQueuedTurn>
+    queue_head: u64
+}
+
+/// Cross-conversation per-agent mutual exclusion table.
+/// Guarantees two conversations contending for the same agent never interleave or clobber inputs.
+pub struct ConvAgentMutex {
+    priv slots: Vec<ConvAgentSlot>
+}
+
+priv fn conv_mode_to_str(mode: ConvDeliveryMode) -> str {
+    match mode {
+        .Steer => "steer",
+        .Queue => "queue",
+    }
+}
+
+priv fn conv_mode_from_str(raw: str) -> ConvDeliveryMode {
+    if raw == "queue" { .Queue } else { .Steer }
+}
+
+/// Initializes SQLite tables owned by T10 Conversations & Channels.
+pub fn conv_init_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS conv_conversations (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, direct_agent_id TEXT, archived INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS conv_participants (conversation_id TEXT NOT NULL REFERENCES conv_conversations(id) ON DELETE CASCADE, agent_id TEXT NOT NULL, role TEXT NOT NULL, last_seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (conversation_id, agent_id)); CREATE TABLE IF NOT EXISTS conv_messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL REFERENCES conv_conversations(id) ON DELETE CASCADE, client_id TEXT NOT NULL, author TEXT NOT NULL, target_agent_id TEXT NOT NULL, text TEXT NOT NULL, delivery_mode TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE (conversation_id, client_id)); CREATE INDEX IF NOT EXISTS idx_conv_messages_client_id ON conv_messages(client_id); CREATE INDEX IF NOT EXISTS idx_conv_messages_conv_seq ON conv_messages(conversation_id, seq); CREATE TABLE IF NOT EXISTS conv_channels (channel_id TEXT PRIMARY KEY, platform TEXT NOT NULL, conversation_id TEXT NOT NULL REFERENCES conv_conversations(id) ON DELETE CASCADE, delivery_cursor INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS conv_channel_deliveries (channel_id TEXT NOT NULL REFERENCES conv_channels(channel_id) ON DELETE CASCADE, message_seq INTEGER NOT NULL, delivered_at INTEGER NOT NULL, PRIMARY KEY (channel_id, message_seq));",
+    )?
+}
+
+/// Creates a persisted conversation record.
+pub fn conv_create_conversation(
+    db: SqliteDb,
+    id: str,
+    project_id: str,
+    direct_agent_id: Option<str>,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if id.is_empty() || project_id.is_empty() {
+        fail ServerError.InvalidArg { detail: "conversation id and project_id must be non-empty" }
+    }
+    let stmt = db.prepare(
+        "INSERT INTO conv_conversations (id, project_id, direct_agent_id, archived, created_at) VALUES (?1, ?2, ?3, 0, ?4);",
+    )?
+    let res: Option<ServerError> = try {
+        stmt.bind_text(1, id)?
+        stmt.bind_text(2, project_id)?
+        match direct_agent_id {
+            .Some(a) => stmt.bind_text(3, a)?,
+            .None => stmt.bind_null(3)?,
+        }
+        stmt.bind_i64(4, now_ms)?
+        let _ = stmt.step()?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if res is .Some(err) {
+        fail err
+    }
+}
+
+/// Marks a conversation archived or active.
+pub fn conv_set_archived(db: SqliteDb, conversation_id: str, archived: bool) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("UPDATE conv_conversations SET archived = ?1 WHERE id = ?2;")?
+    let res: Option<ServerError> = try {
+        stmt.bind_i64(1, if archived { 1 } else { 0 })?
+        stmt.bind_text(2, conversation_id)?
+        let _ = stmt.step()?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if res is .Some(err) {
+        fail err
+    }
+}
+
+/// Adds or updates a participant in a conversation.
+pub fn conv_add_participant(
+    db: SqliteDb,
+    conversation_id: str,
+    agent_id: str,
+    role: str,
+) needs { SqliteFfi } fails { ServerError } {
+    if agent_id.is_empty() {
+        fail ServerError.InvalidArg { detail: "agent_id must be non-empty" }
+    }
+    let stmt = db.prepare(
+        "INSERT INTO conv_participants (conversation_id, agent_id, role, last_seq) VALUES (?1, ?2, ?3, 0) ON CONFLICT(conversation_id, agent_id) DO UPDATE SET role = excluded.role;",
+    )?
+    let res: Option<ServerError> = try {
+        stmt.bind_text(1, conversation_id)?
+        stmt.bind_text(2, agent_id)?
+        stmt.bind_text(3, role)?
+        let _ = stmt.step()?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if res is .Some(err) {
+        fail err
+    }
+}
+
+/// Lists all participants registered on a conversation.
+pub fn conv_list_participants(db: SqliteDb, conversation_id: str) -> Vec<ConvParticipant> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT conversation_id, agent_id, role, last_seq FROM conv_participants WHERE conversation_id = ?1 ORDER BY agent_id ASC;",
+    )?
+    let out: Vec<ConvParticipant> = []
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, conversation_id)?
+        while true {
+            match stmt.step()? {
+                .Row => {
+                    out.push(ConvParticipant {
+                        conversation_id: stmt.column_text(0)?,
+                        agent_id: stmt.column_text(1)?,
+                        role: stmt.column_text(2)?,
+                        last_seq: stmt.column_i64(3),
+                    })
+                },
+                .Done => break,
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if err_opt is .Some(err) {
+        fail err
+    }
+    out
+}
+
+/// Resolves the target agent for a conversation message.
+/// Direct conversations always route to `direct_agent_id`; group conversations require
+/// an explicit mention matching a current participant. Archived conversations are rejected.
+pub fn conv_route_target(
+    db: SqliteDb,
+    conversation_id: str,
+    mentions: Vec<str>,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT direct_agent_id, archived FROM conv_conversations WHERE id = ?1;")?
+    let direct: Option<str> = .None
+    let archived: i64 = 0
+    let found = false
+    let qerr: Option<ServerError> = try {
+        stmt.bind_text(1, conversation_id)?
+        match stmt.step()? {
+            .Row => {
+                found = true
+                direct = stmt.column_text_opt(0)?
+                archived = stmt.column_i64(1)
+            },
+            .Done => (),
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if qerr is .Some(err) {
+        fail err
+    }
+    if !found {
+        fail ServerError.InvalidArg { detail: "conversation_not_found: $conversation_id" }
+    }
+    if archived != 0 {
+        fail ServerError.InvalidArg { detail: "conversation_archived: $conversation_id" }
+    }
+    if direct is .Some(agent_id) {
+        return agent_id
+    }
+
+    let participants = conv_list_participants(db, conversation_id)?
+    for m in mentions {
+        for p in participants {
+            if p.agent_id == m {
+                return m.clone()
+            }
+        }
+    }
+    fail ServerError.InvalidArg { detail: "no_routable_participant in $conversation_id" }
+}
+
+priv fn conv_lookup_by_client_id(
+    db: SqliteDb,
+    client_id: str,
+) -> Option<ConvMessage> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT seq, conversation_id, client_id, author, target_agent_id, text, delivery_mode, created_at FROM conv_messages WHERE client_id = ?1 LIMIT 1;",
+    )?
+    let found: Option<ConvMessage> = .None
+    let qerr: Option<ServerError> = try {
+        stmt.bind_text(1, client_id)?
+        match stmt.step()? {
+            .Row => {
+                found = .Some(ConvMessage {
+                    seq: stmt.column_i64(0),
+                    conversation_id: stmt.column_text(1)?,
+                    client_id: stmt.column_text(2)?,
+                    author: stmt.column_text(3)?,
+                    target_agent_id: stmt.column_text(4)?,
+                    text: stmt.column_text(5)?,
+                    delivery_mode: conv_mode_from_str(stmt.column_text(6)?),
+                    created_at: stmt.column_i64(7),
+                })
+            },
+            .Done => (),
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if qerr is .Some(err) {
+        fail err
+    }
+    found
+}
+
+/// Submits a message with strict `(conversation_id, client_id)` idempotency.
+/// Re-submitting the same `client_id` on the same conversation returns the original `seq`
+/// with `deduplicated = true`; reusing a `client_id` across different conversations is rejected.
+pub fn conv_submit_message(
+    db: SqliteDb,
+    conversation_id: str,
+    client_id: str,
+    author: str,
+    mentions: Vec<str>,
+    text: str,
+    mode: ConvDeliveryMode,
+    now_ms: i64,
+) -> ConvSubmitResult needs { SqliteFfi } fails { ServerError } {
+    if client_id.is_empty() || client_id.len() > 128 {
+        fail ServerError.InvalidArg { detail: "bad_client_id: client_id must be 1..128 bytes" }
+    }
+    if text.is_empty() {
+        fail ServerError.InvalidArg { detail: "empty: message text must be non-empty" }
+    }
+
+    db.with_transaction() {
+        if conv_lookup_by_client_id(db, client_id)? is .Some(prev) {
+            if prev.conversation_id != conversation_id || prev.author != author {
+                fail ServerError.InvalidArg { detail: "client_id_taken: $client_id" }
+            }
+            return ConvSubmitResult {
+                seq: prev.seq,
+                target_agent_id: prev.target_agent_id,
+                deduplicated: true,
+            }
+        }
+
+        let target = conv_route_target(db, conversation_id, mentions)?
+        let ins = db.prepare(
+            "INSERT INTO conv_messages (conversation_id, client_id, author, target_agent_id, text, delivery_mode, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+        )?
+        let ins_err: Option<ServerError> = try {
+            ins.bind_text(1, conversation_id)?
+            ins.bind_text(2, client_id)?
+            ins.bind_text(3, author)?
+            ins.bind_text(4, target)?
+            ins.bind_text(5, text)?
+            ins.bind_text(6, conv_mode_to_str(mode))?
+            ins.bind_i64(7, now_ms)?
+            let _ = ins.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        ins.finalize()?
+        if ins_err is .Some(err) {
+            fail err
+        }
+
+        let seq = db.query_i64("SELECT last_insert_rowid();")?
+        let touch = db.prepare(
+            "UPDATE conv_participants SET last_seq = MAX(last_seq, ?1) WHERE conversation_id = ?2 AND agent_id = ?3;",
+        )?
+        let terr: Option<ServerError> = try {
+            touch.bind_i64(1, seq)?
+            touch.bind_text(2, conversation_id)?
+            touch.bind_text(3, target)?
+            let _ = touch.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        touch.finalize()?
+        if terr is .Some(err) {
+            fail err
+        }
+
+        ConvSubmitResult {
+            seq,
+            target_agent_id: target,
+            deduplicated: false,
+        }
+    }?
+}
+
+/// Counts stored messages for a conversation.
+pub fn conv_message_count(db: SqliteDb, conversation_id: str) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT COUNT(*) FROM conv_messages WHERE conversation_id = ?1;")?
+    let count: i64 = 0
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, conversation_id)?
+        if stmt.step()? is .Row {
+            count = stmt.column_i64(0)
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if err_opt is .Some(err) {
+        fail err
+    }
+    count
+}
+
+// --------------------------------------------------------------------------- Drafts
+
+pub fn conv_draft_store_new() -> ConvDraftStore {
+    ConvDraftStore { items: [] }
+}
+
+pub fn conv_draft_register(
+    mut drafts: ConvDraftStore,
+    conversation_id: str,
+    project_id: str,
+    direct_agent_id: str,
+    now_ms: i64,
+) fails { ServerError } {
+    if conversation_id.is_empty() || project_id.is_empty() || direct_agent_id.is_empty() {
+        fail ServerError.InvalidArg { detail: "draft fields must be non-empty" }
+    }
+    for d in drafts.items {
+        if d.conversation_id == conversation_id {
+            fail ServerError.InvalidArg { detail: "draft_already_exists: $conversation_id" }
+        }
+    }
+    drafts.items.push(ConvDraft {
+        conversation_id: conversation_id.clone(),
+        project_id: project_id.clone(),
+        direct_agent_id: direct_agent_id.clone(),
+        created_at: now_ms,
+    })
+}
+
+pub fn conv_draft_has(drafts: ConvDraftStore, conversation_id: str) -> bool {
+    for d in drafts.items {
+        if d.conversation_id == conversation_id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn conv_draft_discard(mut drafts: ConvDraftStore, conversation_id: str) -> bool {
+    let i: u64 = 0
+    while i < drafts.items.len() {
+        if drafts.items[i].conversation_id == conversation_id {
+            return try {
+                let _ = drafts.items.remove(i)?
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn conv_draft_sweep(mut drafts: ConvDraftStore, cutoff_ms: i64) -> u64 {
+    let removed: u64 = 0
+    let i: u64 = 0
+    while i < drafts.items.len() {
+        if drafts.items[i].created_at < cutoff_ms {
+            try {
+                let _ = drafts.items.remove(i)?
+                removed += 1
+            } catch {
+                std.NotFound { .. } => break,
+            }
+        } else {
+            i += 1
+        }
+    }
+    removed
+}
+
+/// Atomically promotes an in-memory draft into SQLite alongside its first accepted message.
+pub fn conv_draft_promote(
+    mut drafts: ConvDraftStore,
+    db: SqliteDb,
+    req: ConvPromoteRequest,
+) -> ConvSubmitResult needs { SqliteFfi } fails { ServerError } {
+    let found_idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < drafts.items.len() {
+        if drafts.items[i].conversation_id == req.conversation_id {
+            found_idx = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let idx = match found_idx {
+        .Some(k) => k,
+        .None => fail ServerError.InvalidArg { detail: "draft_not_found: ${req.conversation_id}" },
+    }
+    let draft_project = drafts.items[idx].project_id.clone()
+    let draft_agent = drafts.items[idx].direct_agent_id.clone()
+
+    let res = db.with_transaction() {
+        if req.client_id.is_empty() || req.client_id.len() > 128 {
+            fail ServerError.InvalidArg { detail: "bad_client_id" }
+        }
+        if req.text.is_empty() {
+            fail ServerError.InvalidArg { detail: "empty" }
+        }
+        if conv_lookup_by_client_id(db, req.client_id)? is .Some(_) {
+            fail ServerError.InvalidArg { detail: "client_id_taken: ${req.client_id}" }
+        }
+        conv_create_conversation(db, req.conversation_id, draft_project, .Some(draft_agent.clone()), req.now_ms)?
+        conv_add_participant(db, req.conversation_id, draft_agent.clone(), "agent")?
+        let empty_mentions: Vec<str> = []
+        let target = conv_route_target(db, req.conversation_id, empty_mentions)?
+        let ins = db.prepare(
+            "INSERT INTO conv_messages (conversation_id, client_id, author, target_agent_id, text, delivery_mode, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+        )?
+        let ins_err: Option<ServerError> = try {
+            ins.bind_text(1, req.conversation_id)?
+            ins.bind_text(2, req.client_id)?
+            ins.bind_text(3, req.author)?
+            ins.bind_text(4, target)?
+            ins.bind_text(5, req.text)?
+            ins.bind_text(6, conv_mode_to_str(req.mode))?
+            ins.bind_i64(7, req.now_ms)?
+            let _ = ins.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        ins.finalize()?
+        if ins_err is .Some(err) {
+            fail err
+        }
+        let seq = db.query_i64("SELECT last_insert_rowid();")?
+        ConvSubmitResult {
+            seq,
+            target_agent_id: target,
+            deduplicated: false,
+        }
+    }?
+    try {
+        let _ = drafts.items.remove(idx)?
+    } catch {
+        std.NotFound { .. } => fail ServerError.Assertion { detail: "draft vanished concurrently during promotion" },
+    }
+    res
+}
+
+// --------------------------------------------------------------------------- Cross-Conversation Agent Mutex
+
+pub fn conv_mutex_new() -> ConvAgentMutex {
+    ConvAgentMutex { slots: [] }
+}
+
+priv fn conv_mutex_slot_index(mut m: ConvAgentMutex, agent_id: str) -> u64 {
+    let i: u64 = 0
+    while i < m.slots.len() {
+        if m.slots[i].agent_id == agent_id {
+            return i
+        }
+        i += 1
+    }
+    let idx = m.slots.len()
+    m.slots.push(ConvAgentSlot {
+        agent_id: agent_id.clone(),
+        generation: 0,
+        active_conversation_id: .None,
+        active_turn_id: .None,
+        stopped: false,
+        queue: [],
+        queue_head: 0,
+    })
+    idx
+}
+
+/// Acquires exclusive ownership of `req.agent_id` for `(req.conversation_id, req.turn_id)`.
+/// If another conversation (or earlier turn) holds the agent, enqueues the input in FIFO order
+/// so two contending chats NEVER interleave or clobber each other's inputs.
+pub fn conv_mutex_acquire(mut m: ConvAgentMutex, req: ConvTurnRequest) -> ConvAcquireOutcome {
+    let idx = conv_mutex_slot_index(mut m, req.agent_id)
+    match m.slots[idx].active_conversation_id {
+        .None => {
+            m.slots[idx].generation += 1
+            let gen = m.slots[idx].generation
+            m.slots[idx].active_conversation_id = .Some(req.conversation_id.clone())
+            m.slots[idx].active_turn_id = .Some(req.turn_id.clone())
+            m.slots[idx].stopped = false
+            .Acquired {
+                lease: ConvTurnLease {
+                    agent_id: req.agent_id.clone(),
+                    conversation_id: req.conversation_id.clone(),
+                    turn_id: req.turn_id.clone(),
+                    generation: gen,
+                },
+            }
+        },
+        .Some(holder_conv) => {
+            let holder_turn = match m.slots[idx].active_turn_id {
+                .Some(t) => t.clone(),
+                .None => "",
+            }
+            m.slots[idx].queue.push(ConvQueuedTurn {
+                conversation_id: req.conversation_id.clone(),
+                turn_id: req.turn_id.clone(),
+                client_id: req.client_id.clone(),
+                text: req.text.clone(),
+            })
+            let pos = m.slots[idx].queue.len() - m.slots[idx].queue_head
+            .Queued {
+                active_conversation_id: holder_conv.clone(),
+                active_turn_id: holder_turn,
+                position: pos,
+            }
+        },
+    }
+}
+
+/// Validates whether a steer input from `conversation_id` may join the active turn owned by `lease`.
+/// Rejects cross-conversation steers, stale generations, and stopped turns (V-36 invariant).
+pub fn conv_mutex_can_steer(m: ConvAgentMutex, lease: ConvTurnLease, conversation_id: str) -> bool {
+    if lease.conversation_id != conversation_id {
+        return false
+    }
+    for s in m.slots {
+        if s.agent_id == lease.agent_id {
+            if s.stopped || s.generation != lease.generation {
+                return false
+            }
+            return match s.active_conversation_id {
+                .Some(c) => {
+                    if c != conversation_id {
+                        false
+                    } else {
+                        match s.active_turn_id {
+                            .Some(t) => t == lease.turn_id,
+                            .None => false,
+                        }
+                    }
+                },
+                .None => false,
+            }
+        }
+    }
+    false
+}
+
+/// Marks the currently leased turn as stopping so late steers are rejected immediately.
+pub fn conv_mutex_mark_stopping(mut m: ConvAgentMutex, lease: ConvTurnLease) -> bool {
+    let i: u64 = 0
+    while i < m.slots.len() {
+        if m.slots[i].agent_id == lease.agent_id {
+            if m.slots[i].generation != lease.generation {
+                return false
+            }
+            m.slots[i].stopped = true
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Releases `lease` if its generation matches the active holder and promotes the next queued
+/// turn (if any) atomically under a fresh generation token (O(1) head-index dequeue).
+pub fn conv_mutex_release(mut m: ConvAgentMutex, lease: ConvTurnLease) -> Option<ConvNextTurn> {
+    let i: u64 = 0
+    while i < m.slots.len() {
+        if m.slots[i].agent_id == lease.agent_id {
+            if m.slots[i].generation != lease.generation {
+                return .None
+            }
+            let head = m.slots[i].queue_head
+            if head < m.slots[i].queue.len() {
+                let next_conv = m.slots[i].queue[head].conversation_id.clone()
+                let next_turn = m.slots[i].queue[head].turn_id.clone()
+                let next_client = m.slots[i].queue[head].client_id.clone()
+                let next_text = m.slots[i].queue[head].text.clone()
+                m.slots[i].queue_head = head + 1
+                if m.slots[i].queue_head == m.slots[i].queue.len() {
+                    m.slots[i].queue = []
+                    m.slots[i].queue_head = 0
+                }
+                m.slots[i].generation += 1
+                let next_gen = m.slots[i].generation
+                m.slots[i].active_conversation_id = .Some(next_conv.clone())
+                m.slots[i].active_turn_id = .Some(next_turn.clone())
+                m.slots[i].stopped = false
+                return .Some(ConvNextTurn {
+                    lease: ConvTurnLease {
+                        agent_id: lease.agent_id.clone(),
+                        conversation_id: next_conv.clone(),
+                        turn_id: next_turn.clone(),
+                        generation: next_gen,
+                    },
+                    conversation_id: next_conv,
+                    turn_id: next_turn,
+                    client_id: next_client,
+                    text: next_text,
+                })
+            }
+            m.slots[i].generation += 1
+            m.slots[i].active_conversation_id = .None
+            m.slots[i].active_turn_id = .None
+            m.slots[i].stopped = false
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Returns how many queued turns are waiting for `agent_id`.
+pub fn conv_mutex_pending_count(m: ConvAgentMutex, agent_id: str) -> u64 {
+    for s in m.slots {
+        if s.agent_id == agent_id {
+            return s.queue.len() - s.queue_head
+        }
+    }
+    0
+}
+
+// --------------------------------------------------------------------------- Channel Reconnect Delivery Cursor
+
+/// Registers a channel bound to a conversation with an initial delivery cursor of 0.
+pub fn conv_channel_register(
+    db: SqliteDb,
+    channel_id: str,
+    platform: str,
+    conversation_id: str,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if channel_id.is_empty() || platform.is_empty() {
+        fail ServerError.InvalidArg { detail: "channel_id and platform must be non-empty" }
+    }
+    let stmt = db.prepare(
+        "INSERT INTO conv_channels (channel_id, platform, conversation_id, delivery_cursor, enabled, updated_at) VALUES (?1, ?2, ?3, 0, 1, ?4);",
+    )?
+    let res: Option<ServerError> = try {
+        stmt.bind_text(1, channel_id)?
+        stmt.bind_text(2, platform)?
+        stmt.bind_text(3, conversation_id)?
+        stmt.bind_i64(4, now_ms)?
+        let _ = stmt.step()?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if res is .Some(err) {
+        fail err
+    }
+}
+
+/// Returns the persisted delivery cursor for a channel.
+pub fn conv_channel_cursor(db: SqliteDb, channel_id: str) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT delivery_cursor FROM conv_channels WHERE channel_id = ?1;")?
+    let cursor: i64 = -1
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, channel_id)?
+        if stmt.step()? is .Row {
+            cursor = stmt.column_i64(0)
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if err_opt is .Some(err) {
+        fail err
+    }
+    if cursor < 0 {
+        fail ServerError.InvalidArg { detail: "channel_not_found: $channel_id" }
+    }
+    cursor
+}
+
+/// Polls undelivered conversation messages strictly after the channel's persisted delivery cursor
+/// and not present in `conv_channel_deliveries`, preventing duplicate delivery across reconnects.
+pub fn conv_channel_poll_undelivered(
+    db: SqliteDb,
+    channel_id: str,
+) -> Vec<ConvMessage> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT m.seq, m.conversation_id, m.client_id, m.author, m.target_agent_id, m.text, m.delivery_mode, m.created_at FROM conv_messages m JOIN conv_channels c ON c.conversation_id = m.conversation_id WHERE c.channel_id = ?1 AND c.enabled = 1 AND m.seq > c.delivery_cursor AND NOT EXISTS ( SELECT 1 FROM conv_channel_deliveries d WHERE d.channel_id = c.channel_id AND d.message_seq = m.seq ) ORDER BY m.seq ASC;",
+    )?
+    let out: Vec<ConvMessage> = []
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, channel_id)?
+        while true {
+            match stmt.step()? {
+                .Row => {
+                    out.push(ConvMessage {
+                        seq: stmt.column_i64(0),
+                        conversation_id: stmt.column_text(1)?,
+                        client_id: stmt.column_text(2)?,
+                        author: stmt.column_text(3)?,
+                        target_agent_id: stmt.column_text(4)?,
+                        text: stmt.column_text(5)?,
+                        delivery_mode: conv_mode_from_str(stmt.column_text(6)?),
+                        created_at: stmt.column_i64(7),
+                    })
+                },
+                .Done => break,
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if err_opt is .Some(err) {
+        fail err
+    }
+    out
+}
+
+/// Atomically records delivery of `message_seq` and advances `delivery_cursor`.
+/// Returns `true` on first delivery, or `false` if already delivered (duplicate ack / replay).
+pub fn conv_channel_ack_delivery(
+    db: SqliteDb,
+    channel_id: str,
+    message_seq: i64,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let check = db.prepare(
+            "SELECT 1 FROM conv_channel_deliveries WHERE channel_id = ?1 AND message_seq = ?2;",
+        )?
+        let already = false
+        let cerr: Option<ServerError> = try {
+            check.bind_text(1, channel_id)?
+            check.bind_i64(2, message_seq)?
+            if check.step()? is .Row {
+                already = true
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        check.finalize()?
+        if cerr is .Some(err) {
+            fail err
+        }
+        if already {
+            return false
+        }
+
+        let ins = db.prepare(
+            "INSERT INTO conv_channel_deliveries (channel_id, message_seq, delivered_at) VALUES (?1, ?2, ?3);",
+        )?
+        let ierr: Option<ServerError> = try {
+            ins.bind_text(1, channel_id)?
+            ins.bind_i64(2, message_seq)?
+            ins.bind_i64(3, now_ms)?
+            let _ = ins.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        ins.finalize()?
+        if ierr is .Some(err) {
+            fail err
+        }
+
+        let upd = db.prepare(
+            "UPDATE conv_channels SET delivery_cursor = MAX(delivery_cursor, ?1), updated_at = ?2 WHERE channel_id = ?3;",
+        )?
+        let uerr: Option<ServerError> = try {
+            upd.bind_i64(1, message_seq)?
+            upd.bind_i64(2, now_ms)?
+            upd.bind_text(3, channel_id)?
+            let _ = upd.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        upd.finalize()?
+        if uerr is .Some(err) {
+            fail err
+        }
+        true
+    }?
+}
+
+/// Counts total distinct messages delivered by `channel_id`.
+pub fn conv_channel_delivery_count(db: SqliteDb, channel_id: str) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT COUNT(*) FROM conv_channel_deliveries WHERE channel_id = ?1;")?
+    let count: i64 = 0
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, channel_id)?
+        if stmt.step()? is .Row {
+            count = stmt.column_i64(0)
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize()?
+    if err_opt is .Some(err) {
+        fail err
+    }
+    count
+}
+
+// --------------------------------------------------------------------------- T10 Temp-SQLite Probe
+
+priv fn conv_concurrent_submit(
+    db_path: str,
+    client_id: str,
+    text: str,
+    now_ms: i64,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let cdb = SqliteDb.open(db_path, 5000)?
+    let em: Vec<str> = []
+    let r = try conv_submit_message(cdb, "chat-b", client_id, "user", em, text, .Queue, now_ms)
+    cdb.close()?
+    let _ = r?
+    1u64
+}
+
+/// Runs the T10 Conversations & Channels proof suite against a temp SQLite database inside `work_dir`.
+pub fn conv_run_probe(work_dir: str) -> (u64, i64, i64) needs {
+    SqliteFfi,
+    std.tasks.Tasks,
+} fails { ServerError } {
+    let db_path = std.path.join(work_dir, "t10-conversations.sqlite")
+    let db = SqliteDb.open(db_path, 5000)?
+    let out: Result<(u64, i64, i64), ServerError> = try {
+        conv_init_schema(db)?
+
+        // 1. Draft lifecycle: stays in memory until promote; discarded/swept drafts never hit SQLite.
+        let drafts = conv_draft_store_new()
+        conv_draft_register(mut drafts, "draft-old", "p-1", "agent-1", 100)?
+        conv_draft_register(mut drafts, "draft-drop", "p-1", "agent-1", 500)?
+        conv_draft_register(mut drafts, "draft-keep", "p-1", "agent-1", 900)?
+        if !conv_draft_has(drafts, "draft-keep") {
+            fail ServerError.Assertion { detail: "expected draft-keep to exist" }
+        }
+        if conv_draft_sweep(mut drafts, 200) != 1 {
+            fail ServerError.Assertion { detail: "expected 1 swept draft" }
+        }
+        if !conv_draft_discard(mut drafts, "draft-drop") {
+            fail ServerError.Assertion { detail: "expected draft-drop discard to succeed" }
+        }
+        let promoted = conv_draft_promote(
+            mut drafts,
+            db,
+            ConvPromoteRequest {
+                conversation_id: "draft-keep",
+                client_id: "cid-draft-1",
+                author: "user",
+                text: "hello from promoted draft",
+                mode: .Steer,
+                now_ms: 1000,
+            },
+        )?
+        if promoted.deduplicated || promoted.target_agent_id != "agent-1" || conv_draft_has(drafts, "draft-keep") {
+            fail ServerError.Assertion { detail: "draft promotion mismatch" }
+        }
+
+        // 2. Create two conversations contending for the same agent ("agent-shared") + a group chat.
+        conv_create_conversation(db, "chat-a", "p-1", .Some("agent-shared"), 1000)?
+        conv_add_participant(db, "chat-a", "agent-shared", "agent")?
+        conv_create_conversation(db, "chat-b", "p-1", .Some("agent-shared"), 1000)?
+        conv_add_participant(db, "chat-b", "agent-shared", "agent")?
+        conv_create_conversation(db, "chat-grp", "p-1", .None, 1000)?
+        conv_add_participant(db, "chat-grp", "agent-shared", "agent")?
+        conv_add_participant(db, "chat-grp", "agent-2", "reviewer")?
+        if conv_list_participants(db, "chat-grp")?.len() != 2 {
+            fail ServerError.Assertion { detail: "expected 2 group participants" }
+        }
+
+        // Archived conversation rejects routing/sends.
+        conv_create_conversation(db, "chat-arch", "p-1", .Some("agent-shared"), 1000)?
+        conv_set_archived(db, "chat-arch", true)?
+        let arch_rejected = try {
+            let empty_m: Vec<str> = []
+            let _ = conv_route_target(db, "chat-arch", empty_m)?
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            err => fail err,
+        }
+        if !arch_rejected {
+            fail ServerError.Assertion { detail: "archived conversation must reject routing" }
+        }
+
+        // 3. Cross-conversation agent mutex: Chat A and Chat B race for `agent-shared`.
+        let mtx = conv_mutex_new()
+        let acq_a = conv_mutex_acquire(
+            mut mtx,
+            ConvTurnRequest {
+                agent_id: "agent-shared",
+                conversation_id: "chat-a",
+                turn_id: "turn-a1",
+                client_id: "cid-a1",
+                text: "input-from-chat-a",
+            },
+        )
+        let lease_a = match acq_a {
+            .Acquired { lease } => lease,
+            .Queued { .. } => fail ServerError.Assertion { detail: "chat-a should acquire idle agent" },
+        }
+        let acq_b = conv_mutex_acquire(
+            mut mtx,
+            ConvTurnRequest {
+                agent_id: "agent-shared",
+                conversation_id: "chat-b",
+                turn_id: "turn-b1",
+                client_id: "cid-b1",
+                text: "input-from-chat-b",
+            },
+        )
+        let b_queued = match acq_b {
+            .Queued { active_conversation_id, position, .. } => {
+                active_conversation_id == "chat-a" && position == 1
+            },
+            .Acquired { .. } => false,
+        }
+        if !b_queued || conv_mutex_pending_count(mtx, "agent-shared") != 1 {
+            fail ServerError.Assertion { detail: "chat-b must queue behind chat-a without interleaving" }
+        }
+        if !conv_mutex_can_steer(mtx, lease_a, "chat-a") || conv_mutex_can_steer(mtx, lease_a, "chat-b") {
+            fail ServerError.Assertion { detail: "cross-conversation steer isolation failed" }
+        }
+        if !conv_mutex_mark_stopping(mut mtx, lease_a) || conv_mutex_can_steer(mtx, lease_a, "chat-a") {
+            fail ServerError.Assertion { detail: "stopping turn must reject late steers" }
+        }
+        let promoted_b = match conv_mutex_release(mut mtx, lease_a) {
+            .Some(next) => next,
+            .None => fail ServerError.Assertion { detail: "expected chat-b to be promoted on release" },
+        }
+        if promoted_b.conversation_id != "chat-b" || promoted_b.text != "input-from-chat-b" {
+            fail ServerError.Assertion { detail: "promoted chat-b input was clobbered" }
+        }
+        if conv_mutex_can_steer(mtx, lease_a, "chat-a") || conv_mutex_release(mut mtx, lease_a) is .Some(_) {
+            fail ServerError.Assertion { detail: "stale lease interfered with promoted turn" }
+        }
+        if conv_mutex_release(mut mtx, promoted_b.lease) is .Some(_) || conv_mutex_pending_count(mtx, "agent-shared") != 0 {
+            fail ServerError.Assertion { detail: "expected agent mutex to be idle after chat-b release" }
+        }
+
+        // 4. Idempotent `(conversation_id, client_id)` submission + concurrent forked SQLite writers.
+        let empty_mentions: Vec<str> = []
+        let sub1 = conv_submit_message(db, "chat-a", "idem-1", "user", empty_mentions, "first msg", .Steer, 1100)?
+        let sub1_dup = conv_submit_message(db, "chat-a", "idem-1", "user", empty_mentions, "first msg retry", .Steer, 1101)?
+        if sub1.deduplicated || !sub1_dup.deduplicated || sub1.seq != sub1_dup.seq {
+            fail ServerError.Assertion { detail: "duplicate client_id was not deduplicated" }
+        }
+        let cross_taken = try {
+            let _ = conv_submit_message(db, "chat-b", "idem-1", "user", empty_mentions, "hijack", .Queue, 1102)?
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            err => fail err,
+        }
+        if !cross_taken {
+            fail ServerError.Assertion { detail: "cross-conversation client_id reuse must be rejected" }
+        }
+
+        let grp_mentions: Vec<str> = ["agent-2"]
+        let grp_sub = conv_submit_message(db, "chat-grp", "grp-1", "user", grp_mentions, "review this", .Queue, 1105)?
+        if grp_sub.target_agent_id != "agent-2" {
+            fail ServerError.Assertion { detail: "group mention routing failed" }
+        }
+        let sub2 = conv_submit_message(db, "chat-a", "idem-2", "user", empty_mentions, "second msg", .Queue, 1110)?
+        let sub3 = conv_submit_message(db, "chat-a", "idem-3", "user", empty_mentions, "third msg", .Steer, 1120)?
+        let dedup_count = conv_message_count(db, "chat-a")?
+        if dedup_count != 3 {
+            fail ServerError.Assertion { detail: "expected 3 distinct messages in chat-a, got $dedup_count" }
+        }
+
+        let p_a = db_path.clone()
+        let p_b = db_path.clone()
+        let fork_sum = scope {
+            let f1 = fork {
+                try conv_concurrent_submit(p_a, "conc-b1", "concurrent-1", 1130)
+            }
+            let f2 = fork {
+                try conv_concurrent_submit(p_b, "conc-b2", "concurrent-2", 1131)
+            }
+            let r1 = std.tasks.Task.join_ok(move f1)
+            let r2 = std.tasks.Task.join_ok(move f2)
+            let v1 = match r1 {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+            let v2 = match r2 {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+            v1 + v2
+        }
+        if conv_message_count(db, "chat-b")? != 2 {
+            fail ServerError.Assertion { detail: "concurrent forked writes to chat-b lost a row" }
+        }
+
+        // 5. Channel reconnect delivery cursor: deliver msg 1, disconnect, reconnect, deliver remaining 2..3.
+        conv_channel_register(db, "ch-slack-1", "slack", "chat-a", 1200)?
+        let batch1 = conv_channel_poll_undelivered(db, "ch-slack-1")?
+        if batch1.len() != 3 {
+            fail ServerError.Assertion { detail: "expected 3 undelivered messages before first ack" }
+        }
+        if !conv_channel_ack_delivery(db, "ch-slack-1", sub1.seq, 1201)? {
+            fail ServerError.Assertion { detail: "first ack should succeed" }
+        }
+        if conv_channel_ack_delivery(db, "ch-slack-1", sub1.seq, 1202)? {
+            fail ServerError.Assertion { detail: "duplicate ack must return false" }
+        }
+        let batch2 = conv_channel_poll_undelivered(db, "ch-slack-1")?
+        if batch2.len() != 2 || batch2[0].seq != sub2.seq || batch2[1].seq != sub3.seq {
+            fail ServerError.Assertion { detail: "reconnect poll did not resume cleanly after cursor" }
+        }
+        if !conv_channel_ack_delivery(db, "ch-slack-1", sub2.seq, 1203)?
+            || !conv_channel_ack_delivery(db, "ch-slack-1", sub3.seq, 1204)?
+        {
+            fail ServerError.Assertion { detail: "failed to ack remaining messages after reconnect" }
+        }
+        if conv_channel_cursor(db, "ch-slack-1")? != sub3.seq {
+            fail ServerError.Assertion { detail: "channel delivery cursor did not advance to sub3" }
+        }
+        if conv_channel_poll_undelivered(db, "ch-slack-1")?.len() != 0 {
+            fail ServerError.Assertion { detail: "expected 0 undelivered messages after full drain" }
+        }
+        let delivered_once = conv_channel_delivery_count(db, "ch-slack-1")?
+        if delivered_once != 3 {
+            fail ServerError.Assertion { detail: "expected exactly 3 distinct deliveries, got $delivered_once" }
+        }
+        (fork_sum, dedup_count, delivered_once)
+    }
+    db.close()?
+    match out {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+}

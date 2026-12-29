@@ -1,0 +1,309 @@
+namespace yuki_server
+
+// ============================================================================
+// Focused Unit & Temp-SQLite Regression Tests (Wave 3 T10, T11, T13)
+// ============================================================================
+
+test "T10: two chats racing for one agent serialize without mixing inputs and reject stale/cross steers" {
+    let mtx = conv_mutex_new()
+    let r1 = conv_mutex_acquire(
+        mut mtx,
+        ConvTurnRequest {
+            agent_id: "agent-1",
+            conversation_id: "chat-1",
+            turn_id: "t1",
+            client_id: "c1",
+            text: "alpha-only",
+        },
+    )
+    let lease1 = match r1 {
+        .Acquired { lease } => lease,
+        .Queued { .. } => {
+            assert false
+            return
+        },
+    }
+    let r2 = conv_mutex_acquire(
+        mut mtx,
+        ConvTurnRequest {
+            agent_id: "agent-1",
+            conversation_id: "chat-2",
+            turn_id: "t2",
+            client_id: "c2",
+            text: "beta-only",
+        },
+    )
+    let r3 = conv_mutex_acquire(
+        mut mtx,
+        ConvTurnRequest {
+            agent_id: "agent-1",
+            conversation_id: "chat-3",
+            turn_id: "t3",
+            client_id: "c3",
+            text: "gamma-only",
+        },
+    )
+    assert r2 is .Queued { .. }
+    assert r3 is .Queued { .. }
+    assert conv_mutex_pending_count(mtx, "agent-1") == 2
+    assert conv_mutex_can_steer(mtx, lease1, "chat-1")
+    assert !conv_mutex_can_steer(mtx, lease1, "chat-2")
+
+    let n2 = conv_mutex_release(mut mtx, lease1)
+    let .Some(turn2) = n2 else { assert false; return }
+    assert turn2.conversation_id == "chat-2" && turn2.text == "beta-only"
+    assert !conv_mutex_can_steer(mtx, lease1, "chat-1")
+
+    let n3 = conv_mutex_release(mut mtx, turn2.lease)
+    let .Some(turn3) = n3 else { assert false; return }
+    assert turn3.conversation_id == "chat-3" && turn3.text == "gamma-only"
+    assert conv_mutex_release(mut mtx, turn3.lease) is .None
+}
+
+test "T10: idempotent (conversation_id, client_id) submission and channel reconnect exactly-once delivery" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-t10")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "t10.sqlite"), 5000)?
+        let res: Result<bool, ServerError> = try {
+            conv_init_schema(db)?
+            conv_create_conversation(db, "c1", "p1", .Some("a1"), 100)?
+            conv_add_participant(db, "c1", "a1", "agent")?
+            let none_m: Vec<str> = []
+            let s1 = conv_submit_message(db, "c1", "key-1", "user", none_m, "msg 1", .Steer, 101)?
+            let s1_dup = conv_submit_message(db, "c1", "key-1", "user", none_m, "msg 1", .Steer, 102)?
+            let s2 = conv_submit_message(db, "c1", "key-2", "user", none_m, "msg 2", .Queue, 103)?
+            assert !s1.deduplicated && s1_dup.deduplicated && s1.seq == s1_dup.seq
+            assert conv_message_count(db, "c1")? == 2
+
+            conv_channel_register(db, "ch1", "discord", "c1", 104)?
+            let before = conv_channel_poll_undelivered(db, "ch1")?
+            assert before.len() == 2
+            assert conv_channel_ack_delivery(db, "ch1", s1.seq, 105)?
+            assert !conv_channel_ack_delivery(db, "ch1", s1.seq, 106)?
+            let after_reconnect = conv_channel_poll_undelivered(db, "ch1")?
+            assert after_reconnect.len() == 1 && after_reconnect[0].seq == s2.seq
+            assert conv_channel_ack_delivery(db, "ch1", s2.seq, 107)?
+            assert conv_channel_poll_undelivered(db, "ch1")?.len() == 0
+            assert conv_channel_delivery_count(db, "ch1")? == 2
+            true
+        }
+        db.close()?
+        let ok = res?
+        assert ok
+    }
+}
+
+test "T11: postmortem 128 transport nonce re-check and postmortem 129 zero-highwater backpressure" {
+    let nonces = relay_nonce_store_new()
+    relay_nonce_issue(mut nonces, "dir-1", .Direct, 2000, 1000)?
+    relay_nonce_issue(mut nonces, "rel-1", .Relay, 2000, 1000)?
+    assert relay_nonce_precheck(nonces, "dir-1", .Relay, 1500) is .Rejected { .. }
+    assert relay_nonce_claim(mut nonces, "dir-1", .Relay, 1500) is .Rejected { .. }
+    assert relay_nonce_claim(mut nonces, "rel-1", .Direct, 1500) is .Rejected { .. }
+    assert relay_nonce_claim(mut nonces, "dir-1", .Direct, 2000) is .Rejected { .. }
+    assert relay_nonce_claim(mut nonces, "rel-1", .Relay, 1500) is .Valid
+    assert relay_nonce_claim(mut nonces, "rel-1", .Relay, 1501) is .Rejected { .. }
+
+    // Postmortem 129: high_water == 0 must NEVER return ForwardNow even when buffered == 0 and queue empty.
+    assert relay_splice_queue_decision(true, 0, 0, 0, 0, 10, 4, 100, 100) == .Enqueue
+    assert relay_splice_queue_decision(true, 0, 0, 0, 0, 10, 4, 0, 100) == .RejectBackpressure
+    let st = relay_splice_state_new(0, 0, 16, 4, 1024)
+    assert relay_splice_push(mut st, true, 0, 16) == .Enqueue
+    assert st.direct_forwarded == 0 && st.paused
+    assert relay_splice_push(mut st, true, 0, 1) == .RejectBackpressure
+    assert st.closed_code == RELAY_CLOSE_OVERLOADED_OR_WEDGED
+}
+
+test "T11: expired/reused invites rejected and standalone Devbox accepts device while Mac is offline" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-t11")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "t11.sqlite"), 5000)?
+        let res: Result<bool, ServerError> = try {
+            relay_init_schema(db)?
+            relay_register_host(db, "mac-home", "mx", "me", .MacHost, 1, 100)?
+            relay_register_host(db, "devbox-eu", "dx", "de", .StandaloneDevbox, 1, 100)?
+            relay_set_host_online(db, "mac-home", false, 110)?
+
+            relay_issue_invite(db, "devbox-eu", "inv-1", 500, 1, 120)?
+            assert relay_redeem_invite(db, "devbox-eu", "inv-1", 2000, 130)? == .Accepted
+            assert relay_redeem_invite(db, "devbox-eu", "inv-1", 2000, 300)? == .Exhausted
+
+            relay_issue_invite(db, "devbox-eu", "inv-exp", 200, 2, 120)?
+            assert relay_redeem_invite(db, "devbox-eu", "inv-exp", 2000, 200)? == .Expired
+
+            let auth = relay_authorize_device(
+                db,
+                RelayAuthorizeRequest {
+                    relay_host_id: "devbox-eu",
+                    device_id: "dev-1",
+                    device_name: "iPhone",
+                    device_pub_key: "pk",
+                    req_id: "r1",
+                    resume_hash: "tok1",
+                    expires_at: 9000,
+                    grace_ms: 1000,
+                    now_ms: 140,
+                },
+            )?
+            assert auth == (RelayAuthResult.Committed { expires_at: 9000 })
+            assert relay_verify_device_access(db, "devbox-eu", "tok1", 150)? is .AllowedCurrent { .. }
+            assert relay_verify_device_access(db, "mac-home", "tok1", 150)? is .HostOffline
+            assert relay_revoke_device(db, "devbox-eu", "dev-1", 160)?
+            assert relay_verify_device_access(db, "devbox-eu", "tok1", 170)? is .DeviceRevoked
+            true
+        }
+        db.close()?
+        let ok = res?
+        assert ok
+    }
+}
+
+test "T13: plugin uninstall leaves 0 subscriptions, isolates faults, and keeps immutable artifact v1 readable" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-t13")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "t13.sqlite"), 5000)?
+        let res: Result<bool, ServerError> = try {
+            ext_init_schema(db)?
+            art_init_schema(db)?
+            assert art_verify_table_separation(db)?
+
+            ext_register_plugin(db, "p-crash", "Crasher", "0.1", 10)?
+            ext_register_plugin(db, "p-ok", "Sibling", "0.1", 10)?
+            let t_crash = ext_activate_plugin(db, "p-crash", 11)?
+            let t_ok = ext_activate_plugin(db, "p-ok", 11)?
+            ext_subscribe(db, t_crash, "s1", "hook", "turn", 12)?
+            ext_subscribe(db, t_ok, "s2", "hook", "turn", 12)?
+
+            let f = ext_dispatch_hook(db, t_crash, 13) { .Err(ServerError.Process { detail: "boom" }) }?
+            let g = ext_dispatch_hook(db, t_ok, 14) { .Ok("still-ok") }?
+            assert f is .Faulted { .. } && g is .Ok { .. }
+            assert ext_uninstall_plugin(db, "p-crash")? == 1
+            assert ext_subscription_count(db, "p-crash")? == 0
+            assert !ext_verify_token(db, t_crash)?
+            assert ext_dispatch_hook(db, t_crash, 15) { .Ok("never") }? is .RejectedStale
+            assert ext_subscription_count(db, "p-ok")? == 1
+
+            let v1 = art_create(
+                db,
+                ArtCreateRequest {
+                    artifact_id: "a1",
+                    title: "Spec",
+                    kind: "markdown",
+                    filename: "spec.md",
+                    content_type: "text/markdown",
+                    content: "v1-body",
+                    content_sha256: "h1",
+                    summary: "s1",
+                    project_id: .Some("p1"),
+                    task_id: .Some("t1"),
+                    conversation_id: .Some("c1"),
+                    owner_agent_id: .Some("w1"),
+                    archived_project: false,
+                    now_ms: 20,
+                },
+            )?
+            let w = ArtScopeCaller {
+                role: .Worker,
+                agent_id: "w1",
+                project_id: .Some("p1"),
+                task_id: .Some("t1"),
+                conversation_id: .Some("c1"),
+            }
+            let v2 = art_publish_version(
+                db,
+                w,
+                ArtPublishRequest {
+                    artifact_id: "a1",
+                    expected_version: .Some(1),
+                    task_is_open: true,
+                    filename: "spec.md",
+                    content_type: "text/markdown",
+                    content: "v2-body",
+                    content_sha256: "h2",
+                    summary: "s2",
+                    now_ms: 21,
+                },
+            )?
+            let v3 = art_publish_version(
+                db,
+                w,
+                ArtPublishRequest {
+                    artifact_id: "a1",
+                    expected_version: .Some(2),
+                    task_is_open: true,
+                    filename: "spec.md",
+                    content_type: "text/markdown",
+                    content: "v3-body",
+                    content_sha256: "h3",
+                    summary: "s3",
+                    now_ms: 22,
+                },
+            )?
+            assert v1 == 1 && v2 == 2 && v3 == 3
+            assert art_read_version(db, w, "a1", .Some(1), false)?.content == "v1-body"
+            assert art_read_version(db, w, "a1", .Some(2), false)?.content == "v2-body"
+            assert art_read_version(db, w, "a1", .Some(3), false)?.content == "v3-body"
+
+            // Archived project artifact denied to all roles.
+            let _ = art_create(
+                db,
+                ArtCreateRequest {
+                    artifact_id: "a-arch",
+                    title: "Old",
+                    kind: "markdown",
+                    filename: "old.md",
+                    content_type: "text/markdown",
+                    content: "secret",
+                    content_sha256: "ha",
+                    summary: "sa",
+                    project_id: .Some("p-arch"),
+                    task_id: .None,
+                    conversation_id: .Some("c1"),
+                    owner_agent_id: .Some("w1"),
+                    archived_project: true,
+                    now_ms: 23,
+                },
+            )?
+            let leader = ArtScopeCaller {
+                role: .GlobalLeader,
+                agent_id: "leader",
+                project_id: .Some("p-arch"),
+                task_id: .None,
+                conversation_id: .Some("c1"),
+            }
+            let arch_denied = try {
+                let _ = art_read_version(db, leader, "a-arch", .Some(1), true)?
+                false
+            } catch {
+                ServerError.InvalidArg { .. } => true,
+                err => fail err,
+            }
+            assert arch_denied
+            true
+        }
+        db.close()?
+        let ok = res?
+        assert ok
+    }
+}
+
+test "Wave 3 surface-probe runs end-to-end against temp SQLite" {
+    provide { std.sys.Host, SqliteFfi, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-surf")?
+        defer tmp.close_quiet()
+        let r = ext_run_surface_probe(tmp.path())?
+        assert r.t10_mutex_turns_serialized == 2
+        assert r.t10_dedup_message_count == 3
+        assert r.t10_channel_delivered_once == 3
+        assert r.t11_standalone_devbox_ok
+        assert r.t11_pm128_mismatch_rejected
+        assert r.t11_pm129_zero_hw_rejected
+        assert r.t13_residual_subs_after_uninstall == 0
+        assert r.t13_fault_isolated_ok
+        assert r.t13_v1_readable_after_v3
+        assert r.t13_tables_separated
+    }
+}

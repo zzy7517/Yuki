@@ -152,6 +152,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
         return outcome
     } else if cmd == "acp-run" {
         return acp_run_cli(args)
+    } else if cmd == "surface-probe" {
+        return ext_surface_run_cli()
     }
     if cmd != "probe" {
         std.sys.Stdio.eprintln("yuki-server: unknown subcommand '$cmd'")
