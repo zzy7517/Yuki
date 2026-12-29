@@ -1,0 +1,164 @@
+namespace yuki_server
+
+// CPU deltas belong to the broker, not the requesting client. Keep only the
+// previous snapshot and match the full process identity before using a delta.
+pub struct BrokerResourceBaseline {
+    at_ns: u64
+    machine: Option<SysmonCpuTicks>
+    trees: Map<u32, (u64, u64)>
+}
+
+pub fn BrokerResourceBaseline.new() -> BrokerResourceBaseline {
+    BrokerResourceBaseline { at_ns: 0, machine: .None, trees: Map.new() }
+}
+
+pub fn broker_child_identity(pid: u32) -> SysmonProcId needs { PtyFfi, std.sys.Fs } {
+    if std.os.target() is .Linux {
+        let proc = sysmon_read_proc_stat(pid)
+        if proc is .Some(entry) { return entry.id }
+    }
+    SysmonProcId { pid, starttime_ticks: 0 }
+}
+
+priv struct ResourceRow {
+    id: str
+    running: bool
+    started: i64
+    rss: i64
+    cores: f64
+    processes: u64
+}
+
+priv fn write_cpu(mut w: std.json.Writer, cores: f64, logical: u32, machine: bool) {
+    let used = if machine { "usedCores" } else { "cpuCores" }
+    let percent = if machine { "percent" } else { "cpuPercentOfMachine" }
+    if cores < 0.0 {
+        w.field_null(used)
+        w.field_null(percent)
+    } else {
+        let pct = cores / logical.to_f64() * 100.0
+        w.field_f64(used, ((cores * 100.0 + 0.5).to_u64()).to_f64() / 100.0)
+        w.field_u64(percent, if pct >= 100.0 { 100u64 } else { (pct + 0.5).to_u64() })
+    }
+}
+
+pub fn broker_resources(
+    mut baseline: BrokerResourceBaseline,
+    sessions: Map<str, BrokerSession>,
+    now_ms: i64,
+    now_ns: u64,
+) -> str needs { PtyFfi, std.sys.Fs } fails { ServerError } {
+    let machine = sysmon_sample_machine()?
+    let ticks = machine.cpu_ticks
+    let cores = match baseline.machine {
+        .Some(prev) if ticks.total > prev.total && ticks.busy >= prev.busy =>
+            sysmon_cpu_cores((ticks.busy - prev.busy).to_f64(), (ticks.total - prev.total).to_f64(), machine.logical_cores),
+        _ => -1.0,
+    }
+    let table = sysmon_read_proc_table()
+    let next: Map<u32, (u64, u64)> = Map.new()
+    let rows: Vec<ResourceRow> = []
+    sessions.for_each { id, session =>
+        if !session.dead {
+            let rss = -1i64
+            let cpu = -1.0
+            let count = 0u64
+            if session.acp_child is .Some(root) {
+                let sample = sysmon_aggregate_tree(table, root)
+                if sample.root_alive && root.starttime_ticks > 0 {
+                    rss = sample.rss_bytes.to_i64()
+                    count = sample.process_count
+                    let micros = sample.cpu_micros
+                    if baseline.trees.lookup(root.pid) is .Some(prev) {
+                        let (start, old) = prev
+                        if start == root.starttime_ticks && micros >= old && now_ns > baseline.at_ns {
+                            cpu = (micros - old).to_f64() * 1000.0 / (now_ns - baseline.at_ns).to_f64()
+                        }
+                    }
+                    next.insert(root.pid, (root.starttime_ticks, micros))
+                }
+            }
+            rows.push(ResourceRow {
+                id: id.clone(), running: session.running, started: session.started_at_ms,
+                rss, cores: cpu, processes: count,
+            })
+        }
+    }
+    baseline.at_ns = now_ns
+    baseline.machine = .Some(ticks)
+    baseline.trees = next
+    rows.sort_by { a, b =>
+        if a.running != b.running {
+            if a.running { .Less } else { .Greater }
+        } else if a.rss != b.rss {
+            b.rss.cmp(a.rss)
+        } else if a.cores != b.cores {
+            if a.cores > b.cores { .Less } else { .Greater }
+        } else {
+            b.started.cmp(a.started)
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.field_i64("sampledAt", now_ms)
+    w.field_str("platform", "linux")
+    w.key("machine")
+    w.begin_object()
+    w.field_i64("sampledAt", now_ms)
+    w.key("cpu")
+    w.begin_object()
+    w.field_u64("logicalCores", machine.logical_cores.to_u64())
+    write_cpu(mut w, cores, machine.logical_cores, true)
+    w.end_object()
+    w.key("memory")
+    w.begin_object()
+    let used = machine.mem_total_bytes - machine.mem_available_bytes
+    w.field_u64("usedBytes", used)
+    w.field_u64("totalBytes", machine.mem_total_bytes)
+    w.field_u64("availableBytes", machine.mem_available_bytes)
+    w.field_u64("usedPercent", (used * 100 + machine.mem_total_bytes / 2) / machine.mem_total_bytes)
+    w.field_str("pressure", match machine.pressure_level { 2 => "critical", 1 => "warning", _ => "normal" })
+    w.end_object()
+    w.end_object()
+    w.key("sessions")
+    w.begin_array()
+    let n = if rows.len() > 50 { 50u64 } else { rows.len() }
+    for i in 0..n {
+        let row = rows[i]
+        let .Some(s) = sessions.lookup(row.id) else { continue }
+        w.begin_object()
+        w.field_str("sessionId", row.id)
+        w.field_str("hostId", s.host_id)
+        w.field_str("runtimeId", s.runtime_id)
+        match s.cwd {
+            .Some(cwd) => w.field_str("cwd", cwd),
+            .None => w.field_null("cwd"),
+        }
+        w.field_bool("running", row.running)
+        w.field_i64("startedAt", row.started)
+        if row.rss >= 0 {
+            w.field_i64("memoryBytes", row.rss)
+            w.field_u64("processCount", row.processes)
+            w.field_str("memoryKind", "rss-sum")
+            w.field_str("quality", "estimated-tree")
+        } else {
+            w.field_null("memoryBytes")
+            w.field_null("processCount")
+            w.field_str("memoryKind", "unavailable")
+            w.field_str("quality", "unavailable")
+        }
+        if s.driver_kind == .Oar { w.field_bool("shared", true) }
+        write_cpu(mut w, row.cores, machine.logical_cores, false)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("sessionsTruncated", rows.len() > n)
+    w.field_u64("totalLiveSessions", rows.len())
+    w.key("warnings")
+    w.begin_array()
+    if table.len() == 0 { w.str("process_table_unavailable") }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

@@ -510,7 +510,7 @@ test "pty interactive shell keeps its cwd, size, Ctrl-C status and output tail" 
         let status = loop {
             if pty.try_exit() is .Some(code) { break code }
             if std.sys.Clock.now() >= deadline { break -1 }
-            std.sys.Clock.sleep(std.time.millis(10))
+            let _ = pty.read_within(mut output, 20)?
         }
         assert status == 42
         assert pty.try_exit() is .None

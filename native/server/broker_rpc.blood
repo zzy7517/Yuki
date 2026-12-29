@@ -131,7 +131,7 @@ pub struct BrokerSession {
     pub reason: Option<str>
     pub quiet_since_ms: Option<i64>
     pub read_to: i64
-    pub acp_child_pid: Option<u32>
+    pub acp_child: Option<SysmonProcId>
     pub engine: Option<SessionEngine>
     pub pending_final_end: Option<SessionRunEnd>
     pub in_flight_final: bool
@@ -209,6 +209,7 @@ pub struct BrokerState {
     pub scheduled: Vec<BrokerScheduledChunk>
     pub driver_registry: DriverRegistry
     pub oar_adapter_pid: Option<u32>
+    pub resources: BrokerResourceBaseline
     pub starting_or_controlling: u64
     pub idle_since_ms: Option<i64>
     pub stopping: bool
@@ -238,6 +239,7 @@ pub fn BrokerState.new(
         scheduled: [],
         driver_registry: DriverRegistry.new(),
         oar_adapter_pid: .None,
+        resources: BrokerResourceBaseline.new(),
         starting_or_controlling: 0,
         idle_since_ms: .None,
         stopping: false,
@@ -1059,7 +1061,7 @@ priv fn broker_capabilities_json(mut w: std.json.Writer) {
     w.str("session.contextBreakdown")
     w.str("session.nativeUsage")
     w.str("session.records")
-    w.str("machine.resources")
+    if std.os.target() is .Linux { w.str("machine.resources") }
     w.str("session.engineV1")
     w.str("session.commitBatchV1")
     w.str("session.commitAck")
@@ -1231,8 +1233,8 @@ priv fn broker_status_result_json(state: BrokerState, active_client: BrokerClien
         w.field_str("hostId", s.host_id)
         w.field_str("runtimeId", s.runtime_id)
         w.field_str("driverKind", s.driver_kind.as_str())
-        if s.acp_child_pid is .Some(cpid) {
-            w.field_u64("childPid", cpid.to_u64())
+        if s.acp_child is .Some(cpid) {
+            w.field_u64("childPid", cpid.pid.to_u64())
         }
         if s.engine is .Some(eng) {
             if eng.cursors.committed_seq is .Some(cs) {
@@ -1377,7 +1379,7 @@ priv fn broker_handle_session_start(
     req_id: i64,
     params: std.json.Cursor,
     now_ms: i64,
-) needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+) needs { PtyFfi, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
     if state.stopping {
         broker_send_error(
             mut state,
@@ -1765,7 +1767,7 @@ priv fn broker_handle_session_start(
             reason: .None,
             quiet_since_ms: .None,
             read_to: -1,
-            acp_child_pid: .Some(acp_pid),
+            acp_child: .Some(broker_child_identity(acp_pid)),
             engine: .Some(move eng),
             pending_final_end: .None,
             in_flight_final: false,
@@ -2000,7 +2002,7 @@ priv fn broker_handle_session_start(
             reason: .None,
             quiet_since_ms: .None,
             read_to: -1,
-            acp_child_pid: .None,
+            acp_child: .None,
             engine: .Some(move eng),
             pending_final_end: .None,
             in_flight_final: false,
@@ -2145,7 +2147,7 @@ priv fn broker_handle_session_start(
         reason: .None,
         quiet_since_ms: .None,
         read_to: -1,
-        acp_child_pid: .None,
+        acp_child: .None,
         engine: .None,
         pending_final_end: .None,
         in_flight_final: false,
@@ -3006,7 +3008,7 @@ priv fn broker_handle_session_control(
                     if drivers.take_acp(session_id) is .Some(acp) {
                         let (receipt, evs) = acp.cancel_and_reap(mut state.driver_registry, "aborted", 150u64)
                         produced_driver_events = move evs
-                        session.acp_child_pid = .None
+                        session.acp_child = .None
                         session.dead = true
                         session.running = false
                         session.died_at_ms = .Some(now_ms)
@@ -3052,7 +3054,7 @@ priv fn broker_handle_session_control(
                 if drivers.take_acp(session_id) is .Some(acp) {
                     let (receipt, evs) = acp.cancel_and_reap(mut state.driver_registry, "disposed", 150u64)
                     produced_driver_events = move evs
-                    session.acp_child_pid = .None
+                    session.acp_child = .None
                     result_json = receipt.to_json()
                 } else {
                     let _ = state.driver_registry.release(host_id)
@@ -3657,7 +3659,7 @@ pub fn broker_dispatch_json_frame(
     mut drivers: BrokerDrivers,
     mut client: BrokerClient,
     payload: [u8],
-) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
+) needs { PtyFfi, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
     let now_ms = broker_now_ms()
     let now_ns = std.sys.Clock.now()
 
@@ -3802,15 +3804,18 @@ pub fn broker_dispatch_json_frame(
         }
     } else if method == "session.nativeUsage" {
         broker_send_result(mut state, mut client, req_id, "[]")
-    } else if method == "machine.resources" {
-        let w = std.json.Writer.with_capacity(64)
-        w.begin_object()
-        w.field_i64("sampledAt", now_ms)
-        w.key("sessions")
-        w.begin_array()
-        w.end_array()
-        w.end_object()
-        broker_send_result(mut state, mut client, req_id, w.finish())
+    } else if method == "machine.resources" && std.os.target() is .Linux {
+        let snapshot = try {
+            broker_resources(mut state.resources, state.sessions, now_ms, now_ns)?
+        } catch {
+            _ => {
+                broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                    code: BROKER_ERR_RUNTIME_ERROR, message: "cannot sample machine resources", data_json: .None,
+                })
+                return
+            },
+        }
+        broker_send_result(mut state, mut client, req_id, snapshot)
     } else {
         broker_send_error(
             mut state,

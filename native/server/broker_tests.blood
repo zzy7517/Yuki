@@ -29,7 +29,7 @@ priv fn test_dispatch_str(
     mut state: BrokerState,
     mut client: BrokerClient,
     json: str,
-) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
+) needs { PtyFfi, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
     let b = std.bytes.Bytes.with_capacity(json.len())
     b.push_str(json)
     let drivers = BrokerDrivers.new()
@@ -285,7 +285,7 @@ priv fn broker_str_bytes_test(s: str) -> std.bytes.Bytes {
 }
 
 test "broker session.control enforces 256-entry LRU idempotency and rejects mismatched fingerprints" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("yb-id")?
         defer tmp.close_quiet()
         let paths = BrokerPaths.for_root(tmp.path())
@@ -370,7 +370,7 @@ test "broker session.control enforces 256-entry LRU idempotency and rejects mism
 }
 
 test "broker slow-client ackWindow backpressure isolates sibling healthy client" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("yb-bp")?
         defer tmp.close_quiet()
         let paths = BrokerPaths.for_root(tmp.path())
@@ -429,7 +429,7 @@ test "broker slow-client ackWindow backpressure isolates sibling healthy client"
 }
 
 test "broker daemon.stop ifIdle returns -32007 busy when live/unread/pending work exists and succeeds once idle (099)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("yb-dr")?
         defer tmp.close_quiet()
         let paths = BrokerPaths.for_root(tmp.path())
@@ -530,7 +530,7 @@ test "broker ring disk write failure clears stale segments so first_seq has no s
 }
 
 test "broker oversized RPC response (>4 MiB) returns -32005 error instead of hanging caller (P1-2)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("yb-ov")?
         defer tmp.close_quiet()
         let paths = BrokerPaths.for_root(tmp.path())
@@ -595,7 +595,7 @@ test "broker oversized RPC response (>4 MiB) returns -32005 error instead of han
 }
 
 test "broker ackWindow enforces 8 MiB in-flight byte cap below 128 records and resumes on ack (P1-3)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("yb-bw")?
         defer tmp.close_quiet()
         let paths = BrokerPaths.for_root(tmp.path())
@@ -648,7 +648,7 @@ test "broker ackWindow enforces 8 MiB in-flight byte cap below 128 records and r
 }
 
 test "broker abort and dispose cancel pending scheduled chunks and prevent leak into reopened session (P1-4)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("yb-ab")?
         defer tmp.close_quiet()
         let paths = BrokerPaths.for_root(tmp.path())
@@ -758,7 +758,7 @@ test "broker startup preserves a regular file occupying the socket path" {
 }
 
 test "broker daemon.stop ifIdle refuses busy while SessionEngine holds uncommitted commitBatch" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("yb-unack")?
         defer tmp.close_quiet()
         let cfg = BrokerConfig.default_for(tmp.path(), "fp-unack")
@@ -836,7 +836,7 @@ test "broker daemon.stop ifIdle refuses busy while SessionEngine holds uncommitt
             reason: .Some("disposed"),
             quiet_since_ms: .None,
             read_to: 0,
-            acp_child_pid: .None,
+            acp_child: .None,
             engine: .Some(move eng),
             pending_final_end: .Some(SessionRunEnd.completed()),
             in_flight_final: true,
@@ -977,7 +977,7 @@ test "broker_ingest_driver_events broadcasts session.record_left_out for oversiz
             reason: .None,
             quiet_since_ms: .None,
             read_to: 0,
-            acp_child_pid: .None,
+            acp_child: .None,
             engine: .None,
             pending_final_end: .None,
             in_flight_final: false,
@@ -1016,5 +1016,58 @@ test "broker_ingest_driver_events broadcasts session.record_left_out for oversiz
             state.clients.insert(200, move cli)
         }
         assert saw_left_out
+    }
+}
+
+test "broker resources cap at 50 and keep running sessions before idle ones" {
+    provide { std.sys.Host, PtyFfi } {
+        if !(std.os.target() is .Linux) { return }
+        let tmp = std.r#test.TempDir.with_prefix("yb-res")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-res")
+        let state = BrokerState.new(move cfg, move paths, 1234, broker_now_ms(), std.sys.Clock.now())
+        let client = BrokerClient.new(1, 10, broker_now_ms())
+        for i in 0..51 {
+            test_dispatch_str(mut state, mut client,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-$i\",\"runtimeId\":\"blood-echo\",\"options\":{\"sessionId\":\"s-$i\"}}}")
+        }
+        let .Some(active) = state.sessions.remove("s-0") else { assert false; return }
+        active.driver_kind = .Oar
+        active.running = true
+        state.sessions.insert("s-0", move active)
+        let result = broker_resources(mut state.resources, state.sessions, broker_now_ms(), std.sys.Clock.now())?
+        let cursor = std.json.Cursor.new(std.bytes.of_str(result))
+        assert cursor.bool_or("sessionsTruncated", false)?
+        assert cursor.i64_or("totalLiveSessions", 0)? == 51
+        let rows = cursor.field("sessions")?
+        let count: u64 = 0
+        while rows.next_elem()? is .Some(row) {
+            if count == 0 { assert row.str_or("sessionId", "")? == "s-0" }
+            assert row.bool_or("shared", false)? == (count == 0)
+            assert row.str_or("quality", "")? == "unavailable"
+            count += 1
+        }
+        assert count == 50
+    }
+}
+
+test "broker resources respect the tightest cgroup limit, clean cache and PSI" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-cgroup")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/job")?
+        std.sys.Fs.write("$dir/job/memory.max", std.bytes.of_str("2000\n"))?
+        std.sys.Fs.write("$dir/memory.max", std.bytes.of_str("1000\n"))?
+        std.sys.Fs.write("$dir/memory.current", std.bytes.of_str("950\n"))?
+        std.sys.Fs.write("$dir/memory.stat", std.bytes.of_str("inactive_file 150\nfile_dirty 50\nslab_reclaimable 20\n"))?
+        std.sys.Fs.write("$dir/memory.pressure", std.bytes.of_str("some avg10=30.01 avg60=0\n"))?
+        let total = 4000u64
+        let available = 3000u64
+        let psi = sysmon_cgroup_memory(dir, "/job", mut total, mut available)
+        assert total == 1000 && available == 160
+        assert sysmon_memory_pressure(84.0, psi) == 2
     }
 }

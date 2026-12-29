@@ -203,6 +203,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 150  | 2026-12-29 | [记忆日志换行后漏脱敏，长文本仅保存了前缀](150-memory-event-text.md)                                                                   | N5 复审           |
 | 153  | 2026-12-29 | [追加伴生文件改写已发布版本，正文更新又丢失清单](153-artifact-snapshots.md)                                                            | T13 迁移审查      |
 | 154  | 2026-12-29 | [远端计划预留期间仍能被迟到的更新覆盖](154-schedule-write-during-reservation.md)                                                       | 原生服务联调      |
+| 155  | 2026-12-29 | [Blood Broker 声明支持资源查询却只返回空会话](155-broker-resources.md)                                                                 | T07 原生服务接入  |
 | 157  | 2026-12-29 | [记忆日志在全角空格后漏掉密码脱敏](157-memory-unicode-whitespace.md)                                                                   | 原生服务复审      |
 | 159  | 2026-12-29 | [已被接管的连接还能授权设备](159-relay-stale-writes.md)                                                                                | N5 复审           |
 | 160  | 2026-12-29 | [蜂群唤醒消息被客户端当作普通文本](160-swarm-delivery-notice.md)                                                                       | N4 集成复审       |

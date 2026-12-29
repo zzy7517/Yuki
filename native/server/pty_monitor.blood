@@ -469,6 +469,60 @@ pub fn sysmon_memory_pressure(used_percent: f64, psi_some_avg10: f64) -> u32 {
     0
 }
 
+/// Apply the tightest cgroup v2 ancestor limit. Match system-probes.ts for
+/// reclaimable cache: exclude dirty/writeback and count half the slab.
+priv fn sysmon_cgroup_memory(
+    root: str, relative: str, mut total: u64, mut available: u64,
+) -> f64 needs { std.sys.Fs } {
+    if !relative.starts_with("/") || relative.contains("/../") || relative.ends_with("/..") { return 0.0 }
+    let path = relative.clone()
+    let owner = ""
+    let limit = 0u64
+    for _ in 0..20 {
+        let dir = "$root$path"
+        if read_proc_file("$dir/memory.max") is .Some(raw) {
+            let size = parse_u64_clean(raw.trim()) ?? 0
+            if size > 0 && (limit == 0 || size < limit) {
+                limit = size
+                owner = dir.clone()
+            }
+        }
+        if path == "/" { break }
+        let slash = try { std.text.rfind(path, "/")? } catch { std.NotFound { .. } => break }
+        path = if slash == 0 { "/" } else { path[0..slash].clone() }
+    }
+    if limit == 0 { return 0.0 }
+    let .Some(raw) = read_proc_file("$owner/memory.current") else { return 0.0 }
+    let .Some(current) = parse_u64_clean(raw.trim()) else { return 0.0 }
+    let inactive = 0u64
+    let dirty = 0u64
+    let slab = 0u64
+    let stat = read_proc_file("$owner/memory.stat") ?? ""
+    for line in stat.lines() {
+        let fields = split_ws_tokens(line, 0, line.len())
+        if fields.len() != 2 { continue }
+        let value = parse_u64_clean(fields[1]) ?? 0
+        match fields[0] {
+            "inactive_file" => inactive = value,
+            "file_dirty" | "file_writeback" => dirty += value,
+            "slab_reclaimable" => slab = value,
+            _ => (),
+        }
+    }
+    let headroom = if current < limit { limit - current } else { 0u64 }
+    let clean = if inactive > dirty { inactive - dirty } else { 0u64 }
+    let effective = headroom + clean + slab / 2
+    if limit < total { total = limit }
+    if effective < available { available = effective }
+    if available > total { available = total }
+    let pressure = read_proc_file("$owner/memory.pressure") ?? ""
+    let values = split_ws_tokens(pressure, 0, pressure.len())
+    if values.len() >= 2 && values[0] == "some" && values[1].starts_with("avg10=") {
+        return try { std.num.parse_f64(values[1][6..values[1].len()])? } catch { std.Malformed { .. } => 0.0 }
+    }
+    0.0
+}
+
 /// Samples machine CPU ticks, logical core count, and reclaimable memory from `/proc/stat`
 /// and `/proc/meminfo`.
 pub fn sysmon_sample_machine() -> SysmonMachineSnapshot needs { std.sys.Fs } fails { ServerError } {
@@ -536,19 +590,23 @@ pub fn sysmon_sample_machine() -> SysmonMachineSnapshot needs { std.sys.Fs } fai
         }
     }
 
-    let used_pct = if mem_total > 0 {
-        let used = if mem_avail >= mem_total { 0u64 } else { mem_total - mem_avail }
-        (used.to_f64() / mem_total.to_f64()) * 100.0
-    } else {
-        0.0
+    if total == 0 || cores == 0 || mem_total == 0 || mem_avail > mem_total {
+        fail ServerError.Io { context: "sysmon.machine", detail: "invalid CPU or memory counters" }
     }
+    let groups = read_proc_file("/proc/self/cgroup") ?? ""
+    let psi = for line in groups.lines() {
+        if line.starts_with("0::/") {
+            break sysmon_cgroup_memory("/sys/fs/cgroup", line[3..line.len()], mut mem_total, mut mem_avail)
+        }
+    } else { 0.0 }
+    let used_pct = (mem_total - mem_avail).to_f64() * 100.0 / mem_total.to_f64()
 
     SysmonMachineSnapshot {
         cpu_ticks: SysmonCpuTicks { busy, total },
-        logical_cores: if cores == 0 { 1 } else { cores },
+        logical_cores: cores,
         mem_total_bytes: mem_total,
         mem_available_bytes: mem_avail,
-        pressure_level: sysmon_memory_pressure(used_pct, 0.0),
+        pressure_level: sysmon_memory_pressure(used_pct, psi),
     }
 }
 

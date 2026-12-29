@@ -142,7 +142,7 @@ priv fn broker_process_client_frames(
     mut state: BrokerState,
     mut drivers: BrokerDrivers,
     mut client: BrokerClient,
-) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
+) -> bool needs { PtyFfi, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
     if client.inbox.len() > WIRE_MAX_RETAINED_BYTES {
         return false
     }
@@ -241,6 +241,7 @@ pub fn broker_run_server(
     move config: BrokerConfig,
 ) -> u8 needs {
     SqliteFfi,
+    PtyFfi,
     std.sys.Fs,
     std.sys.Unix,
     std.sys.Net,
@@ -637,6 +638,7 @@ pub fn broker_run_cli(
     args: Vec<str>,
 ) -> u8 needs {
     SqliteFfi,
+    PtyFfi,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Unix,

@@ -32,6 +32,7 @@ import type { LocalDaemon } from "./local-daemon";
 import type { Sessions } from "./sessions";
 import { lookupSessionOwner } from "./sessions/owner";
 import type { SshHosts } from "./ssh/hosts";
+import { isValidMachineResources } from "./ssh/machine-resources";
 import type { Store } from "@yuki/host-core/store";
 
 export { isValidMachineResources } from "./ssh/machine-resources";
@@ -146,7 +147,9 @@ export class MachineResourceService {
         ),
       );
       const valid = replies.filter(
-        (reply): reply is RemoteMachineResourceSnapshot => reply !== null,
+        // During upgrades a draining broker may still send only sampledAt and sessions.
+        (reply): reply is RemoteMachineResourceSnapshot =>
+          reply !== null && isValidMachineResources(reply.machine),
       );
       if (valid.length > 0) {
         const primarySnapshot = valid[0]!;
@@ -260,6 +263,9 @@ export class MachineResourceService {
         {},
         REMOTE_RESOURCES_TIMEOUT_MS,
       );
+      if (!isValidMachineResources(snapshot.machine)) {
+        throw new Error("Incomplete machine resource snapshot");
+      }
       this.#ssh.updateResources(machineId, snapshot.machine);
       const enriched = snapshot.sessions
         .map((entry) => this.#enrichSession(entry))

@@ -151,14 +151,16 @@ Antigravity Leader 启动或恢复时，如果 yuki 工具连接在仍有请求�
 
 ## 机器与会话轻量资源监控
 
-本机与 SSH 远端守护程序共用 [资源采集模块](../../apps/remote/src/monitor/index.ts)，提供两层低开销监控：
+TypeScript 本机与 SSH 远端守护程序共用 [资源采集模块](../../apps/remote/src/monitor/index.ts)，提供两层低开销监控：
 
 - **机器级低频快照**：[MachinePresenceResourceSampler](../../apps/remote/src/monitor/machine-resources.ts) 在不阻塞事件循环的前提下，通过 `os.cpus()` 差值计算 CPU 占用，并按防抖缓存（默认内存 30 秒、磁盘 60 秒；失败时保留上次有效读数）异步采集可回收内存（Linux 读取 `/proc/meminfo` 的 `MemAvailable` 并叠加 cgroup v2 `memory.max`/`memory.current`/`memory.stat`/`memory.pressure`；macOS 读取 `vm_stat` 与 `kern.memorystatus_vm_pressure_level`）及数据目录磁盘剩余空间（`fs.statfs`）。远端守护程序随 `hello.resources` 返回初始快照，并在有主机连接时按 15 秒低频推送有变化的 `machine.resources` 通知（不增加额外轮询请求，背压时跳过）；[SshHosts](../../apps/host/src/ssh/hosts.ts) [校验快照](../../apps/host/src/ssh/machine-resources.ts)后将其附带到在线机器的 `SshHostView.resources` / `MachineView.resources`，断连或移除时清除。
 - **按需会话进程树监控**：仅当客户端查看机器详情并发起 `machines.resources` 时，[MachineResourceService](../../apps/host/src/machine-resources.ts) 对本机（优先经 `LocalDaemon` 的 `machine.resources` RPC，并合并直连进程会话）或支持 `machine.resources` 能力的在线 SSH 守护程序发起按需采样。[SessionResourceMonitor](../../apps/remote/src/monitor/session-monitor.ts) 经 MCP shim 溯源各活跃会话的根进程：Linux 优先读取独立 cgroup v2 精确计数（`memory.current`/`cpu.stat`/`pids.current`），否则走进程树聚合（`ps` + macOS `top -l 1` physical footprint，失败降级 RSS），无 PID 时退回 OAR `session.resources()`；按运行态与内存降序排列并截断上限（默认 50 条），主机补齐智能体、任务与会话标题。旧版未声明 `machine.resources` 的远端守护程序与离线机器均静默返回 `sessionsSupported: false`，不发未知 RPC 也不报错。
 
+选择 [Linux Blood Broker](../../native/server/broker_resources.blood) 时，按需查询沿用同一个 `machine.resources` RPC。每次读取一次进程表，以 PID 和启动时间识别 ACP 根进程，返回进程树 RSS 估计值和进程数。首次 CPU 采样为空，后续由 Broker 用相邻计数差计算。机器内存考虑 cgroup v2 上限、可回收缓存和压力。共享 OAR 不向各会话重复归账，标记 `shared` 和 `unavailable`。其他系统上的 Blood Broker 不声明此能力。Host 遇到升级期间缺少机器快照的旧回复时，本机回到直接采样，远端按不支持会话统计处理。
+
 [进程表](../../apps/remote/src/monitor/process-table.ts) 在 Windows 上按需通过限时 PowerShell CIM 探针读取 PID、父 PID、启动时间、CPU 时间和工作集。[Blood](../../native/core/sysmon.blood) 批量解析各会话的根进程，按根 PID、进程组、父链的顺序归属进程。父进程启动时间晚于子进程时停止追溯，同一进程只计一次。独立 cgroup 仍优先。
 
-验证：`apps/remote/test/native-sysmon.test.ts`、`apps/remote/test/monitor.test.ts`、`apps/host/test/machine-resources.test.ts` 与 `apps/client/test/ssh-hosts.test.tsx`。
+验证：`apps/remote/test/native-sysmon.test.ts`、`apps/remote/test/monitor.test.ts`、`apps/host/test/machine-resources.test.ts`、`apps/host/test/blood-resources.test.ts` 与 `apps/client/test/ssh-hosts.test.tsx`。
 
 ## 连接独立 Devbox
 
