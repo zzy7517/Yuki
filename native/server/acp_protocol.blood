@@ -1,0 +1,1095 @@
+namespace yuki_server
+
+/// Maximum retained stderr bytes per ACP session (64 KiB, Contract B.2.3).
+pub const ACP_STDERR_CAP_BYTES: u64 = 65_536
+
+/// Maximum ACP JSON-RPC line frame size (4 MiB).
+pub const ACP_MAX_LINE_BYTES: u64 = 4_194_304
+
+/// Default ACP protocol version advertised by Yuki's native client.
+pub const ACP_CLIENT_PROTOCOL_VERSION: u64 = 1
+
+// ============================================================================
+// Typed JSON cursor helpers (explicit `std.json.Bad` handling, zero silent `_`)
+// ============================================================================
+
+pub fn acp_json_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        c.opt_str(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn acp_json_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try {
+        c.opt_bool(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn acp_json_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    try {
+        c.opt_u64(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn acp_json_opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    try {
+        c.opt_i64(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn acp_json_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        c.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn acp_json_bool_or(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    try {
+        c.bool_or(key, fallback)?
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+pub fn acp_json_u64_or(c: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    try {
+        c.u64_or(key, fallback)?
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+pub fn acp_json_next_elem(mut arr: std.json.Cursor) -> Option<std.json.Cursor> {
+    try {
+        arr.next_elem()?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn acp_json_kind_or_null(c: std.json.Cursor) -> std.json.Kind {
+    try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => .Null,
+    }
+}
+
+priv fn acp_json_as_str_opt(c: std.json.Cursor) -> Option<str> {
+    try {
+        .Some(c.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+// ============================================================================
+// Stderr redaction & 64 KiB cap
+// ============================================================================
+
+priv fn acp_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn acp_is_token_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+        || b == '+'
+        || b == '/'
+        || b == '='
+}
+
+priv fn acp_is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn acp_match_ci_at(src: str, pos: u64, needle: str) -> bool {
+    if pos + needle.len() > src.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if acp_ascii_lower(src.byte(pos + i)) != acp_ascii_lower(needle.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn acp_match_exact_at(src: str, pos: u64, needle: str) -> bool {
+    if pos + needle.len() > src.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if src.byte(pos + i) != needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn acp_find_line_end(src: str, start: u64) -> u64 {
+    let i = start
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '\n' || b == '\r' {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn acp_skip_token(src: str, start: u64) -> u64 {
+    let i = start
+    while i < src.len() && acp_is_token_char(src.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn acp_match_api_key_prefix(src: str, pos: u64) -> u64 {
+    if pos > 0 && acp_is_ident_char(src.byte(pos - 1)) {
+        return 0
+    }
+    let prefixes: Vec<str> = ["sk-ant-", "sk-proj-", "sk-", "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "AIza", "AKIA", "ASIA"]
+    for i in 0..prefixes.len() {
+        let p = prefixes[i]
+        if acp_match_exact_at(src, pos, p) {
+            let end = acp_skip_token(src, pos + p.len())
+            if end >= pos + p.len() + 6 {
+                return end
+            }
+        }
+    }
+    0
+}
+
+priv fn acp_match_kv_secret(src: str, pos: u64) -> Option<u64> {
+    if pos > 0 && acp_is_ident_char(src.byte(pos - 1)) {
+        return .None
+    }
+    let keys: Vec<str> = ["authorization", "api_key", "apikey", "access_token", "refresh_token", "auth_token", "client_secret", "secret", "password", "token"]
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if acp_match_ci_at(src, pos, k) {
+            let after = pos + k.len()
+            if after < src.len() && (src.byte(after) == '"' || src.byte(after) == '\'') {
+                after += 1
+            }
+            while after < src.len() && (src.byte(after) == ' ' || src.byte(after) == '\t') {
+                after += 1
+            }
+            if after < src.len() && (src.byte(after) == '=' || src.byte(after) == ':') {
+                return .Some(after + 1)
+            }
+        }
+    }
+    .None
+}
+
+/// Redacts bearer tokens, Authorization headers, Cookie/Set-Cookie headers, API keys, and
+/// secret key-value assignments from diagnostic text.
+pub fn acp_redact_text(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let n = input.len()
+    let i: u64 = 0
+    while i < n {
+        if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "authorization:") {
+            out.push_str("Authorization: [REDACTED]")
+            i = acp_find_line_end(input, i + 14)
+            continue
+        }
+        if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "set-cookie:") {
+            out.push_str("Set-Cookie: [REDACTED]")
+            i = acp_find_line_end(input, i + 11)
+            continue
+        }
+        if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "cookie:") {
+            out.push_str("Cookie: [REDACTED]")
+            i = acp_find_line_end(input, i + 7)
+            continue
+        }
+        if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "bearer ") {
+            let j = i + 7
+            while j < n && (input.byte(j) == ' ' || input.byte(j) == '\t') {
+                j += 1
+            }
+            let end = acp_skip_token(input, j)
+            if end > j {
+                out.push_str("Bearer [REDACTED]")
+                i = end
+                continue
+            }
+        }
+        let key_end = acp_match_api_key_prefix(input, i)
+        if key_end > i {
+            out.push_str("[REDACTED]")
+            i = key_end
+            continue
+        }
+        if acp_match_kv_secret(input, i) is .Some(sep_end) {
+            for k in i..sep_end {
+                out.push_byte(input.byte(k))
+            }
+            let j = sep_end
+            while j < n && (input.byte(j) == ' ' || input.byte(j) == '\t') {
+                out.push_byte(input.byte(j))
+                j += 1
+            }
+            let quoted = j < n && (input.byte(j) == '"' || input.byte(j) == '\'')
+            let quote_ch: u8 = if quoted { input.byte(j) } else { 0u8 }
+            if quoted {
+                out.push_byte(quote_ch)
+                j += 1
+            }
+            let val_end = if quoted {
+                let q = j
+                while q < n && input.byte(q) != quote_ch && input.byte(q) != '\n' && input.byte(q) != '\r' {
+                    q += 1
+                }
+                q
+            } else {
+                acp_skip_token(input, j)
+            }
+            if val_end > j {
+                out.push_str("[REDACTED]")
+                if quoted && val_end < n && input.byte(val_end) == quote_ch {
+                    out.push_byte(quote_ch)
+                    i = val_end + 1
+                } else {
+                    i = val_end
+                }
+                continue
+            }
+        }
+        out.push_byte(input.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Bounded 64 KiB redacted stderr accumulator for ACP agent processes.
+pub struct AcpRedactedStderr {
+    priv inner: BoundedStderr
+}
+
+pub fn AcpRedactedStderr.new(cap_bytes: u64) -> AcpRedactedStderr {
+    let eff_cap = if cap_bytes == 0 || cap_bytes > ACP_STDERR_CAP_BYTES {
+        ACP_STDERR_CAP_BYTES
+    } else {
+        cap_bytes
+    }
+    AcpRedactedStderr { inner: BoundedStderr.new(eff_cap) }
+}
+
+pub fn AcpRedactedStderr.push(mut s: AcpRedactedStderr, chunk: [u8]) {
+    s.inner.push(chunk)
+}
+
+pub fn AcpRedactedStderr.total_bytes(s: AcpRedactedStderr) -> u64 {
+    s.inner.total_bytes
+}
+
+pub fn AcpRedactedStderr.truncated(s: AcpRedactedStderr) -> bool {
+    s.inner.truncated
+}
+
+pub fn AcpRedactedStderr.redacted_text(s: AcpRedactedStderr) -> str {
+    let copy = std.bytes.Bytes.with_capacity(s.inner.retained.len())
+    copy.push_bytes(s.inner.retained.view_of())
+    let raw = copy.into_str_lossy()
+    let clean = acp_redact_text(raw)
+    if clean.len() <= s.inner.cap_bytes {
+        clean
+    } else {
+        let cut = clean.floor_char_boundary(s.inner.cap_bytes)
+        clean[0..cut].clone()
+    }
+}
+
+// ============================================================================
+// ACP JSON-RPC 2.0 frame codec
+// ============================================================================
+
+/// Parsed incoming JSON-RPC 2.0 frame from ACP agent stdout.
+pub enum AcpIncomingFrame {
+    Response {
+        id_raw: str
+        result_raw: Option<str>
+        error_code: Option<i64>
+        error_message: Option<str>
+        error_data_raw: Option<str>
+    }
+    Request {
+        id_raw: str
+        method: str
+        params_raw: str
+    }
+    Notification {
+        method: str
+        params_raw: str
+    }
+}
+
+priv fn acp_bytes_to_str(slice: [u8]) -> str fails { ServerError } {
+    let b = std.bytes.Bytes.with_capacity(slice.len)
+    b.push_bytes(slice)
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { at } => fail ServerError.Framing { detail: "invalid UTF-8 in ACP JSON at byte $at" },
+    }
+}
+
+priv fn acp_cursor_raw_str(c: std.json.Cursor) -> str fails { ServerError } {
+    let slice = try {
+        c.raw()?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid JSON value: ${err.format()}" },
+    }
+    acp_bytes_to_str(slice)?
+}
+
+/// Strictly parses a single line-delimited ACP JSON-RPC 2.0 frame.
+/// Rejects invalid JSON, trailing garbage, non-objects, and invalid JSON-RPC envelopes.
+pub fn acp_parse_frame(line: str) -> AcpIncomingFrame fails { ServerError } {
+    if line.is_empty() {
+        fail ServerError.Framing { detail: "empty ACP frame on stdout" }
+    }
+    let bytes = std.bytes.Bytes.with_capacity(line.len())
+    bytes.push_str(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid ACP JSON frame: ${err.format()}" },
+    }
+    let .Some(doc) = doc_opt else {
+        fail ServerError.Framing { detail: "empty ACP JSON document" }
+    }
+    let trailing = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.Framing { detail: "trailing invalid JSON on ACP stdout: ${err.format()}" },
+    }
+    if trailing.is_some() {
+        fail ServerError.Framing { detail: "unexpected trailing JSON value on ACP stdout line" }
+    }
+    let kind = try {
+        doc.kind()?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid ACP JSON root: ${err.format()}" },
+    }
+    if kind != .Object {
+        fail ServerError.Framing { detail: "ACP JSON-RPC frame must be an object" }
+    }
+
+    let version = try {
+        doc.opt_str("jsonrpc")?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid jsonrpc field: ${err.format()}" },
+    }
+    match version {
+        .Some(v) => {
+            if v != "2.0" {
+                fail ServerError.Framing { detail: "unsupported jsonrpc version '$v'" }
+            }
+        },
+        .None => fail ServerError.Framing { detail: "missing jsonrpc 2.0 field" },
+    }
+
+    let id_field = try {
+        doc.opt_field("id")?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid id field: ${err.format()}" },
+    }
+    let method_opt = try {
+        doc.opt_str("method")?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid method field: ${err.format()}" },
+    }
+
+    match (id_field, method_opt) {
+        (.Some(id_c), .Some(method)) => {
+            let id_raw = acp_cursor_raw_str(id_c)?
+            let params_raw = match try {
+                doc.opt_field("params")?
+            } catch {
+                err => fail ServerError.Framing { detail: "invalid params field: ${err.format()}" },
+            } {
+                .Some(p) => acp_cursor_raw_str(p)?,
+                .None => "{}",
+            }
+            .Request { id_raw, method, params_raw }
+        },
+        (.None, .Some(method)) => {
+            let params_raw = match try {
+                doc.opt_field("params")?
+            } catch {
+                err => fail ServerError.Framing { detail: "invalid params field: ${err.format()}" },
+            } {
+                .Some(p) => acp_cursor_raw_str(p)?,
+                .None => "{}",
+            }
+            .Notification { method, params_raw }
+        },
+        (.Some(id_c), .None) => {
+            let id_raw = acp_cursor_raw_str(id_c)?
+            let res_field = try {
+                doc.opt_field("result")?
+            } catch {
+                err => fail ServerError.Framing { detail: "invalid result field: ${err.format()}" },
+            }
+            let err_field = try {
+                doc.opt_field("error")?
+            } catch {
+                err => fail ServerError.Framing { detail: "invalid error field: ${err.format()}" },
+            }
+            if res_field.is_none() && err_field.is_none() {
+                fail ServerError.Framing { detail: "JSON-RPC response missing both result and error" }
+            }
+            let result_raw: Option<str> = match res_field {
+                .Some(r) => .Some(acp_cursor_raw_str(r)?),
+                .None => .None,
+            }
+            let error_code: Option<i64> = .None
+            let error_message: Option<str> = .None
+            let error_data_raw: Option<str> = .None
+            if err_field is .Some(ec) {
+                let ekind = try {
+                    ec.kind()?
+                } catch {
+                    err => fail ServerError.Framing { detail: "invalid error object: ${err.format()}" },
+                }
+                if ekind != .Object {
+                    fail ServerError.Framing { detail: "JSON-RPC error must be an object" }
+                }
+                error_code = acp_json_opt_i64(ec, "code")
+                error_message = acp_json_opt_str(ec, "message")
+                if acp_json_opt_field(ec, "data") is .Some(dc) {
+                    error_data_raw = .Some(acp_cursor_raw_str(dc)?)
+                }
+            }
+            .Response { id_raw, result_raw, error_code, error_message, error_data_raw }
+        },
+        (.None, .None) => fail ServerError.Framing { detail: "JSON-RPC frame missing both id and method" },
+    }
+}
+
+/// Encodes ACP `initialize` request.
+pub fn acp_encode_initialize(id: u64, protocol_version: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"initialize\",\"params\":{\"protocolVersion\":")
+    out.push_u64(protocol_version)
+    out.push_str(",\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":true},\"clientInfo\":{\"name\":\"yuki-server\",\"version\":")
+    out.push_str(std.json.encode<str>(SERVER_VERSION))
+    out.push_str("}}}")
+    out.into_str_lossy()
+}
+
+/// Encodes ACP `session/new` request.
+pub fn acp_encode_session_new(id: u64, req: DriverOpenRequest) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"session/new\",\"params\":{\"cwd\":")
+    out.push_str(std.json.encode<str>(req.cwd))
+    out.push_str(",\"mcpServers\":[]")
+    if req.model is .Some(m) {
+        out.push_str(",\"model\":")
+        out.push_str(std.json.encode<str>(m))
+    }
+    if req.effort is .Some(e) {
+        out.push_str(",\"effort\":")
+        out.push_str(std.json.encode<str>(e))
+    }
+    if req.append_system_prompt is .Some(p) {
+        out.push_str(",\"appendSystemPrompt\":")
+        out.push_str(std.json.encode<str>(p))
+    }
+    if !req.additional_directories.is_empty() {
+        out.push_str(",\"additionalDirectories\":[")
+        for i in 0..req.additional_directories.len() {
+            if i > 0 {
+                out.push_byte(',')
+            }
+            out.push_str(std.json.encode<str>(req.additional_directories[i]))
+        }
+        out.push_byte(']')
+    }
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Encodes ACP `session/load` request (callers MUST verify `capabilities.resume` first).
+pub fn acp_encode_session_load(id: u64, native_session_id: str, cwd: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"session/load\",\"params\":{\"sessionId\":")
+    out.push_str(std.json.encode<str>(native_session_id))
+    out.push_str(",\"cwd\":")
+    out.push_str(std.json.encode<str>(cwd))
+    out.push_str(",\"mcpServers\":[]}}")
+    out.into_str_lossy()
+}
+
+/// Encodes ACP `session/prompt` request.
+pub fn acp_encode_session_prompt(id: u64, native_session_id: str, text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + text.len())
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"session/prompt\",\"params\":{\"sessionId\":")
+    out.push_str(std.json.encode<str>(native_session_id))
+    out.push_str(",\"prompt\":[{\"type\":\"text\",\"text\":")
+    out.push_str(std.json.encode<str>(text))
+    out.push_str("}]}}")
+    out.into_str_lossy()
+}
+
+/// Encodes ACP `session/cancel` notification.
+pub fn acp_encode_session_cancel(native_session_id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":")
+    out.push_str(std.json.encode<str>(native_session_id))
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Encodes JSON-RPC response to ACP agent's `session/request_permission`.
+pub fn acp_encode_permission_reply(rpc_id_raw: str, cancelled: bool, selected_option_id: Option<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(rpc_id_raw)
+    out.push_str(",\"result\":{\"outcome\":")
+    if cancelled {
+        out.push_str("{\"outcome\":\"cancelled\"}")
+    } else {
+        match selected_option_id {
+            .Some(opt) => {
+                out.push_str("{\"outcome\":\"selected\",\"optionId\":")
+                out.push_str(std.json.encode<str>(opt))
+                out.push_byte('}')
+            },
+            .None => out.push_str("{\"outcome\":\"cancelled\"}"),
+        }
+    }
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Extracts `DriverCapabilities` from an ACP `initialize` result JSON object.
+pub fn acp_parse_initialize_result(result_raw: str) -> DriverCapabilities fails { ServerError } {
+    let bytes = std.bytes.Bytes.with_capacity(result_raw.len())
+    bytes.push_str(result_raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid initialize result: ${err.format()}" },
+    }
+    let .Some(doc) = doc_opt else {
+        fail ServerError.Framing { detail: "empty initialize result" }
+    }
+    let kind = try {
+        doc.kind()?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid initialize result kind: ${err.format()}" },
+    }
+    if kind != .Object {
+        fail ServerError.Framing { detail: "initialize result must be a JSON object" }
+    }
+
+    let version = match acp_json_opt_field(doc, "protocolVersion") {
+        .Some(vf) => {
+            let vkind = acp_json_kind_or_null(vf)
+            if vkind == .Str {
+                match acp_json_as_str_opt(vf) {
+                    .Some(s) => s,
+                    .None => "1",
+                }
+            } else if vkind == .Number {
+                acp_cursor_raw_str(vf)?
+            } else {
+                fail ServerError.Framing { detail: "initialize protocolVersion must be string or number" }
+            }
+        },
+        .None => "1",
+    }
+
+    let load_session = false
+    let images = DriverImageSupport.Unknown
+    let mcp_transports: Vec<str> = ["stdio"]
+
+    if acp_json_opt_field(doc, "agentCapabilities") is .Some(ac) {
+        if acp_json_kind_or_null(ac) == .Object {
+            if acp_json_opt_bool(ac, "loadSession") is .Some(ls) {
+                load_session = ls
+            }
+            if acp_json_opt_field(ac, "promptCapabilities") is .Some(pc) {
+                if acp_json_opt_bool(pc, "image") is .Some(img_ok) {
+                    images = if img_ok { .Supported } else { .Unsupported }
+                }
+            }
+            if acp_json_opt_field(ac, "mcpCapabilities") is .Some(mc) {
+                if acp_json_opt_bool(mc, "http") is .Some(http_ok) {
+                    if http_ok {
+                        mcp_transports.push("http")
+                    }
+                }
+            }
+        }
+    }
+
+    let subagent_sem = DriverSubagentSemantics.Explicit
+    if acp_json_opt_field(doc, "agentInfo") is .Some(ai) {
+        if acp_json_opt_str(ai, "name") is .Some(agent_name) {
+            if agent_name.contains("antigravity") || agent_name.contains("vibe") {
+                subagent_sem = .NoTerminalEvent
+            }
+        }
+    }
+
+    DriverCapabilities.default_acp(version, load_session, images, move mcp_transports, subagent_sem)
+}
+
+priv fn acp_extract_content_text(c: std.json.Cursor) -> Option<str> {
+    let kind = acp_json_kind_or_null(c)
+    if kind == .Str {
+        return acp_json_as_str_opt(c)
+    }
+    if kind == .Object {
+        if acp_json_opt_str(c, "text") is .Some(t) {
+            return .Some(t)
+        }
+        if acp_json_opt_field(c, "content") is .Some(inner) {
+            return acp_extract_content_text(inner)
+        }
+        return .None
+    }
+    if kind == .Array {
+        let out = std.bytes.Bytes.new()
+        let arr = c
+        let parts: u64 = 0
+        loop {
+            let .Some(el) = acp_json_next_elem(mut arr) else { break }
+            if acp_extract_content_text(el) is .Some(t) {
+                if parts > 0 {
+                    out.push_byte('\n')
+                }
+                out.push_str(t)
+                parts += 1
+            }
+            continue
+        }
+        if parts > 0 {
+            return .Some(out.into_str_lossy())
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// ACP session state machine & event projection
+// ============================================================================
+
+/// Stateful ACP protocol projection & turn/approval machine.
+pub struct AcpSessionMachine {
+    pub session_id: str
+    pub native_id: str
+    pub capabilities: DriverCapabilities
+    pub next_seq: u64
+    pub approval_gate: DriverApprovalGate
+    priv tool_inputs: Map<str, str>
+    priv tool_ended: Set<str>
+    priv early_notifications: Vec<str>
+}
+
+pub fn AcpSessionMachine.new(session_id: str, move capabilities: DriverCapabilities) -> AcpSessionMachine {
+    AcpSessionMachine {
+        session_id: session_id.clone(),
+        native_id: "",
+        capabilities,
+        next_seq: 1,
+        approval_gate: DriverApprovalGate.new(session_id),
+        tool_inputs: Map.new(),
+        tool_ended: Set.new(),
+        early_notifications: Vec.new(),
+    }
+}
+
+/// Plans whether to open with `session/new` or `session/load`.
+/// Strictly refuses `session/load` unless the agent advertised `loadSession: true`.
+pub fn AcpSessionMachine.plan_open_request(
+    m: AcpSessionMachine,
+    rpc_id: u64,
+    req: DriverOpenRequest,
+) -> str fails { ServerError } {
+    match req.resume_native_id {
+        .Some(resume_id) => {
+            if !m.capabilities.resume {
+                fail ServerError.InvalidArg {
+                    detail: "agent did not advertise loadSession capability; refusing session/load for '$resume_id'",
+                }
+            }
+            acp_encode_session_load(rpc_id, resume_id, req.cwd)
+        },
+        .None => acp_encode_session_new(rpc_id, req),
+    }
+}
+
+pub fn AcpSessionMachine.bind_native_id(
+    mut m: AcpSessionMachine,
+    native_id: str,
+    now_ms: u64,
+) -> Vec<DriverEvent> fails { ServerError } {
+    if native_id.is_empty() {
+        fail ServerError.Framing { detail: "ACP session open returned empty sessionId" }
+    }
+    m.native_id = native_id.clone()
+    let flushed: Vec<DriverEvent> = Vec.new()
+    let buffered: Vec<str> = Vec.with_capacity(m.early_notifications.len())
+    for i in 0..m.early_notifications.len() {
+        buffered.push(m.early_notifications[i].clone())
+    }
+    m.early_notifications.clear()
+    for i in 0..buffered.len() {
+        let evs = m.handle_update_params(buffered[i], now_ms)?
+        for ev in move evs {
+            flushed.push(move ev)
+        }
+    }
+    flushed
+}
+
+pub fn AcpSessionMachine.emit(
+    mut m: AcpSessionMachine,
+    move payload: DriverEventPayload,
+    now_ms: u64,
+) -> DriverEvent {
+    let seq = m.next_seq
+    m.next_seq += 1
+    DriverEvent {
+        session_id: m.session_id.clone(),
+        native_id: m.native_id.clone(),
+        seq,
+        received_at_ms: now_ms,
+        payload,
+    }
+}
+
+pub fn AcpSessionMachine.begin_turn(
+    mut m: AcpSessionMachine,
+    turn_id: str,
+    now_ms: u64,
+) -> Vec<DriverEvent> {
+    let events: Vec<DriverEvent> = Vec.new()
+    let cancelled = m.approval_gate.begin_turn(turn_id)
+    for i in 0..cancelled.len() {
+        events.push(m.emit(.AppRequestCancelled { request_id: cancelled[i].clone() }, now_ms))
+    }
+    events.push(m.emit(.TurnStarted { turn_id: turn_id.clone() }, now_ms))
+    events
+}
+
+pub fn AcpSessionMachine.finish_turn(
+    mut m: AcpSessionMachine,
+    turn_id: str,
+    status: str,
+    error: Option<str>,
+    now_ms: u64,
+) -> Vec<DriverEvent> {
+    let events: Vec<DriverEvent> = Vec.new()
+    let cancelled = m.approval_gate.end_turn()
+    for i in 0..cancelled.len() {
+        events.push(m.emit(.AppRequestCancelled { request_id: cancelled[i].clone() }, now_ms))
+    }
+    let err_owned: Option<str> = match error {
+        .Some(e) => .Some(e.clone()),
+        .None => .None,
+    }
+    events.push(m.emit(.TurnEnded { turn_id: turn_id.clone(), status: status.clone(), error: err_owned }, now_ms))
+    events
+}
+
+/// Projects an ACP `session/update` notification into normalized Contract B `DriverEvent`s.
+/// Buffers early notifications arriving before `native_id` is bound, and synthesizes
+/// `ToolCallStarted` if `tool_call_update` arrives out-of-order before `tool_call`.
+pub fn AcpSessionMachine.handle_update_params(
+    mut m: AcpSessionMachine,
+    params_raw: str,
+    now_ms: u64,
+) -> Vec<DriverEvent> fails { ServerError } {
+    if m.native_id.is_empty() {
+        m.early_notifications.push(params_raw.clone())
+        return Vec.new()
+    }
+    let bytes = std.bytes.Bytes.with_capacity(params_raw.len())
+    bytes.push_str(params_raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid session/update params: ${err.format()}" },
+    }
+    let .Some(doc) = doc_opt else { return Vec.new() }
+
+    if acp_json_opt_str(doc, "sessionId") is .Some(sid) {
+        if !sid.is_empty() && sid != m.native_id {
+            return Vec.new()
+        }
+    }
+    let update = match acp_json_opt_field(doc, "update") {
+        .Some(u) => u,
+        .None => doc,
+    }
+    let .Some(kind) = acp_json_opt_str(update, "sessionUpdate") else {
+        return Vec.new()
+    }
+
+    let events: Vec<DriverEvent> = Vec.new()
+    if kind == "agent_message_chunk" {
+        if acp_json_opt_field(update, "content") is .Some(content) {
+            if acp_extract_content_text(content) is .Some(txt) {
+                if !txt.is_empty() {
+                    events.push(m.emit(.TextDelta { text: txt }, now_ms))
+                }
+            }
+        }
+    } else if kind == "agent_thought_chunk" {
+        if acp_json_opt_field(update, "content") is .Some(content) {
+            if acp_extract_content_text(content) is .Some(txt) {
+                if !txt.is_empty() {
+                    events.push(m.emit(.ThinkingDelta { text: txt }, now_ms))
+                }
+            }
+        }
+    } else if kind == "tool_call" || kind == "tool_call_update" {
+        if acp_json_opt_str(update, "toolCallId") is .Some(call_id) {
+            let raw_in = match acp_json_opt_field(update, "rawInput") {
+                .Some(ri) => acp_cursor_raw_str(ri)?,
+                .None => "",
+            }
+            match m.tool_inputs.lookup(call_id) {
+                .None => {
+                    let tname = match acp_json_opt_str(update, "name") {
+                        .Some(n) => n,
+                        .None => match acp_json_opt_str(update, "title") {
+                            .Some(t) => t,
+                            .None => match acp_json_opt_str(update, "kind") {
+                                .Some(k) => k,
+                                .None => "tool",
+                            },
+                        },
+                    }
+                    m.tool_inputs.insert(call_id.clone(), raw_in.clone())
+                    events.push(m.emit(.ToolCallStarted {
+                        call_id: call_id.clone(),
+                        name: tname,
+                        raw_input: raw_in.clone(),
+                    }, now_ms))
+                },
+                .Some(prev) => {
+                    if !m.tool_ended.contains(call_id) && !raw_in.is_empty() && prev != raw_in {
+                        m.tool_inputs.insert(call_id.clone(), raw_in.clone())
+                        events.push(m.emit(.ToolCallInput {
+                            call_id: call_id.clone(),
+                            delta: raw_in.clone(),
+                        }, now_ms))
+                    }
+                },
+            }
+            if acp_json_opt_str(update, "status") is .Some(st) {
+                let terminal = st == "completed" || st == "failed" || st == "cancelled"
+                if terminal && !m.tool_ended.contains(call_id) {
+                    m.tool_ended.insert(call_id.clone())
+                    let res_text = match acp_json_opt_field(update, "content") {
+                        .Some(cf) => match acp_extract_content_text(cf) {
+                            .Some(t) => t,
+                            .None => acp_cursor_raw_str(cf)?,
+                        },
+                        .None => match acp_json_opt_field(update, "rawOutput") {
+                            .Some(ro) => match acp_extract_content_text(ro) {
+                                .Some(t) => t,
+                                .None => acp_cursor_raw_str(ro)?,
+                            },
+                            .None => st.clone(),
+                        },
+                    }
+                    events.push(m.emit(.ToolCallFinished {
+                        call_id: call_id.clone(),
+                        result: res_text,
+                        is_error: st == "failed" || st == "cancelled",
+                    }, now_ms))
+                }
+            }
+        }
+    } else if kind == "usage_update" {
+        let used = acp_json_opt_u64(update, "used")
+        let size = acp_json_opt_u64(update, "size")
+        if used is .Some(u) {
+            let s = match size {
+                .Some(sz) => sz,
+                .None => 0u64,
+            }
+            events.push(m.emit(.ContextUsage { used: u, size: s }, now_ms))
+        }
+    } else if kind == "available_commands_update" {
+        let cmds: Vec<str> = Vec.new()
+        if acp_json_opt_field(update, "availableCommands") is .Some(arr_c) {
+            let arr = arr_c
+            loop {
+                let .Some(item) = acp_json_next_elem(mut arr) else { break }
+                if acp_json_opt_str(item, "name") is .Some(cname) {
+                    cmds.push(cname)
+                }
+                continue
+            }
+        }
+        events.push(m.emit(.CommandsUpdated { commands: cmds }, now_ms))
+    } else if kind == "session_info_update" {
+        if acp_json_opt_str(update, "title") is .Some(title) {
+            if !title.is_empty() {
+                events.push(m.emit(.TitleUpdated { title }, now_ms))
+            }
+        }
+    } else if kind == "config_option_update" {
+        if acp_json_opt_field(update, "configOptions") is .Some(arr_c) {
+            let arr = arr_c
+            loop {
+                let .Some(item) = acp_json_next_elem(mut arr) else { break }
+                if acp_json_opt_str(item, "id") is .Some(id_s) {
+                    if id_s == "model" {
+                        if acp_json_opt_str(item, "currentValue") is .Some(mv) {
+                            events.push(m.emit(.ModelChanged { model: mv }, now_ms))
+                        }
+                    }
+                }
+                continue
+            }
+        }
+    }
+    events
+}
+
+/// Handles an incoming ACP `session/request_permission` agent request, binding it to the
+/// active `(sessionId, turnId, requestId)` approval gate.
+pub fn AcpSessionMachine.handle_permission_request(
+    mut m: AcpSessionMachine,
+    rpc_id_raw: str,
+    params_raw: str,
+    now_ms: u64,
+) -> Option<DriverEvent> fails { ServerError } {
+    let bytes = std.bytes.Bytes.with_capacity(params_raw.len())
+    bytes.push_str(params_raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid permission request params: ${err.format()}" },
+    }
+    let .Some(doc) = doc_opt else {
+        fail ServerError.Framing { detail: "empty permission request params" }
+    }
+    let call_id = ""
+    let title = ""
+    if acp_json_opt_field(doc, "toolCall") is .Some(tc) {
+        if acp_json_opt_str(tc, "toolCallId") is .Some(cid) {
+            call_id = cid
+        }
+        if acp_json_opt_str(tc, "title") is .Some(t) {
+            title = t
+        }
+    }
+
+    let allow_opt: Option<str> = .None
+    let reject_opt: Option<str> = .None
+    let all_opts: Vec<str> = Vec.new()
+    if acp_json_opt_field(doc, "options") is .Some(opts_c) {
+        let arr = opts_c
+        loop {
+            let .Some(item) = acp_json_next_elem(mut arr) else { break }
+            let oid = acp_json_opt_str(item, "optionId")
+            let okind = acp_json_opt_str(item, "kind")
+            if oid is .Some(id_s) {
+                all_opts.push(id_s.clone())
+                if okind is .Some(k_s) {
+                    if k_s == "allow_once" && allow_opt.is_none() {
+                        allow_opt = .Some(id_s.clone())
+                    } else if k_s == "reject_once" && reject_opt.is_none() {
+                        reject_opt = .Some(id_s.clone())
+                    }
+                }
+            }
+            continue
+        }
+    }
+
+    let req_id = if rpc_id_raw.len() >= 2 && rpc_id_raw.byte(0) == '"' && rpc_id_raw.byte(rpc_id_raw.len() - 1) == '"' {
+        rpc_id_raw[1..rpc_id_raw.len() - 1].clone()
+    } else {
+        rpc_id_raw.clone()
+    }
+
+    let turn_id = match m.approval_gate.active_turn_id {
+        .Some(t) => t.clone(),
+        .None => return .None,
+    }
+    let registered = m.approval_gate.register(req_id, rpc_id_raw, call_id, move allow_opt, move reject_opt, move all_opts)
+    if !registered {
+        return .None
+    }
+    .Some(m.emit(.AppRequest {
+        turn_id,
+        request_id: req_id,
+        kind: "approval",
+        call_id,
+        title,
+        raw_payload: params_raw.clone(),
+    }, now_ms))
+}
+
+/// Parses `session/prompt` response stopReason into `(status, optional_error)`.
+pub fn acp_parse_prompt_stop_reason(result_raw: str) -> (str, Option<str>) {
+    let bytes = std.bytes.Bytes.with_capacity(result_raw.len())
+    bytes.push_str(result_raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return ("completed", .None),
+    }
+    let .Some(doc) = doc_opt else { return ("completed", .None) }
+    match acp_json_opt_str(doc, "stopReason") {
+        .Some(r) => {
+            if r == "cancelled" {
+                ("aborted", .None)
+            } else if r == "refusal" {
+                ("failed", .Some("model_refused"))
+            } else {
+                ("completed", .None)
+            }
+        },
+        .None => ("completed", .None),
+    }
+}

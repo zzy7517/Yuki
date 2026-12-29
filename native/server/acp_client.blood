@@ -1,0 +1,1215 @@
+namespace yuki_server
+
+/// Live process-group ACP client wrapping `std.sys.IoChild` bidirectional pipes,
+/// strict stdout-only JSON-RPC framing, bounded redacted 64 KiB stderr, and
+/// Contract B turn/approval/cancellation semantics.
+pub struct AcpClient {
+    pub host_id: str
+    pub child_pid: u32
+    pub machine: AcpSessionMachine
+    pub stderr_buf: AcpRedactedStderr
+    pub exited: bool
+    pub last_exit_code: Option<u8>
+    pub last_signal: Option<i32>
+    priv child: std.sys.IoChild
+    priv stdout_buf: std.bytes.Bytes
+    priv next_rpc_id: u64
+    priv active_prompt_rpc_id: Option<str>
+    priv active_turn_id: Option<str>
+}
+
+priv fn acp_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn acp_drain_stderr(mut child: std.sys.IoChild, mut stderr_buf: AcpRedactedStderr) {
+    let scratch = std.bytes.Bytes.with_capacity(2048)
+    loop {
+        scratch.clear()
+        let n = try {
+            child.read_stderr_within(mut scratch, 0u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0 {
+            break
+        }
+        stderr_buf.push(scratch.view_of())
+        continue
+    }
+}
+
+priv fn acp_write_line(mut child: std.sys.IoChild, line: str) fails { ServerError } {
+    let wire = std.bytes.Bytes.with_capacity(line.len() + 1)
+    encode_line_frame(mut wire, line, ACP_MAX_LINE_BYTES)?
+    try {
+        child.write_all(wire.view_of())?
+    } catch {
+        err => fail io_err("acp.write_stdin", err),
+    }
+}
+
+priv fn acp_try_send_cancel(mut child: std.sys.IoChild, native_id: str) -> bool {
+    let line = acp_encode_session_cancel(native_id)
+    try {
+        acp_write_line(mut child, line)?
+        true
+    } catch {
+        ServerError.Io { .. } => false,
+        ServerError.Framing { .. } => false,
+        ServerError.Process { .. } => false,
+        ServerError.Timeout { .. } => false,
+        ServerError.Cancelled { .. } => false,
+        ServerError.InvalidArg { .. } => false,
+        ServerError.Assertion { .. } => false,
+        ServerError.Sqlite { .. } => false,
+    }
+}
+
+priv fn acp_read_line_timeout(
+    mut child: std.sys.IoChild,
+    mut stdout_buf: std.bytes.Bytes,
+    mut stderr_buf: AcpRedactedStderr,
+    timeout_ms: u64,
+) -> str needs { std.sys.Clock } fails { ServerError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        match decode_line_frame(stdout_buf, ACP_MAX_LINE_BYTES)? {
+            .Ready { line, consumed } => {
+                stdout_buf.consume(consumed)
+                return line
+            },
+            .Incomplete => {
+                acp_drain_stderr(mut child, mut stderr_buf)
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    fail ServerError.Timeout { context: "acp.read_stdout_line" }
+                }
+                let remaining = deadline - now
+                let step = if remaining > 25_000_000u64 { 25_000_000u64 } else { remaining }
+                let got: i64 = try {
+                    child.read_stdout_within(mut stdout_buf, step)?.to_i64()
+                } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => -1,
+                    err => fail io_err("acp.read_stdout", err),
+                }
+                if got == 0 {
+                    acp_drain_stderr(mut child, mut stderr_buf)
+                    fail ServerError.Process { detail: "unexpected EOF on ACP agent stdout" }
+                }
+                continue
+            },
+        }
+    }
+}
+
+priv fn acp_extract_unsupported_option(error_data_raw: Option<str>) -> Option<str> {
+    let .Some(raw) = error_data_raw else { return .None }
+    let bytes = std.bytes.Bytes.with_capacity(raw.len())
+    bytes.push_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(doc) = doc_opt else { return .None }
+    acp_json_opt_str(doc, "unsupportedOption")
+}
+
+priv fn acp_extract_session_id(result_raw: str) -> str fails { ServerError } {
+    let bytes = std.bytes.Bytes.with_capacity(result_raw.len())
+    bytes.push_str(result_raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid session open result: ${err.format()}" },
+    }
+    let .Some(doc) = doc_opt else {
+        fail ServerError.Framing { detail: "empty session open result" }
+    }
+    match try {
+        doc.opt_str("sessionId")?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid sessionId in open result: ${err.format()}" },
+    } {
+        .Some(sid) => {
+            if sid.is_empty() {
+                fail ServerError.Framing { detail: "ACP session open returned empty sessionId" }
+            }
+            sid
+        },
+        .None => fail ServerError.Framing { detail: "ACP session open missing sessionId" },
+    }
+}
+
+/// Spawns an ACP CLI process in its own process group (`own_group: true`), enforces
+/// single-driver reservation on `host_id`, negotiates `initialize` capabilities, and opens
+/// the session (`session/new` or gated `session/load` with deterministic option-refusal retry).
+pub fn AcpClient.spawn(
+    mut registry: DriverRegistry,
+    req: DriverOpenRequest,
+    program: str,
+    args: Vec<str>,
+    timeout_ms: u64,
+) -> (AcpClient, Vec<DriverEvent>) needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
+    match registry.reserve(req.host_id, .Acp) {
+        .Reserved => (),
+        .AlreadyReserved { protocol, .. } => {
+            fail ServerError.InvalidArg {
+                detail: "already_exists: hostId '${req.host_id}' already reserved by ${protocol.as_str()}",
+            }
+        },
+    }
+
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    if !req.cwd.is_empty() {
+        std.sys.in_dir(mut cmd, req.cwd)
+    }
+    if !req.env_pairs.is_empty() {
+        let env_list: Vec<str> = Vec.with_capacity(req.env_pairs.len())
+        for i in 0..req.env_pairs.len() {
+            env_list.push(req.env_pairs[i].clone())
+        }
+        cmd.env = .Some(env_list)
+    }
+
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, spawn_opts)?
+    } catch {
+        err => {
+            let _ = registry.release(req.host_id)
+            fail io_err("acp.spawn", err)
+        },
+    }
+
+    let child_pid = child.pid()
+    let stdout_buf = std.bytes.Bytes.with_capacity(4096)
+    let stderr_buf = AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES)
+    let early_raw: Vec<str> = Vec.new()
+
+    // 1. Handshake: `initialize`
+    let init_id: u64 = 1
+    let init_id_str = "1"
+    let init_res: Result<DriverCapabilities, ServerError> = try {
+        acp_write_line(mut child, acp_encode_initialize(init_id, ACP_CLIENT_PROTOCOL_VERSION))?
+        let got_caps = loop {
+            let line = acp_read_line_timeout(mut child, mut stdout_buf, mut stderr_buf, timeout_ms)?
+            match acp_parse_frame(line)? {
+                .Response { id_raw, result_raw, error_code, error_message, .. } => {
+                    if id_raw == init_id_str {
+                        if error_code.is_some() || error_message.is_some() {
+                            let msg = match error_message {
+                                .Some(m) => m,
+                                .None => "initialize RPC error",
+                            }
+                            fail ServerError.Process { detail: "ACP initialize failed: $msg" }
+                        }
+                        let raw = match result_raw {
+                            .Some(r) => r,
+                            .None => fail ServerError.Framing { detail: "ACP initialize missing result" },
+                        }
+                        break acp_parse_initialize_result(raw)?
+                    }
+                    continue
+                },
+                .Notification { method, params_raw } => {
+                    if method == "session/update" {
+                        early_raw.push(params_raw)
+                    }
+                    continue
+                },
+                .Request { .. } => continue,
+            }
+        }
+        .Ok(move got_caps)
+    } catch {
+        err => .Err(err),
+    }
+
+    let caps = match move init_res {
+        .Ok(c) => c,
+        .Err(err) => {
+            child.abort()
+            let _ = wait_pid_gone(child_pid, 1000)
+            let _ = registry.release(req.host_id)
+            fail err
+        },
+    }
+
+    let machine = AcpSessionMachine.new(req.host_id.clone(), move caps)
+    let now_ms = acp_now_ms()
+    for i in 0..early_raw.len() {
+        let _ = match try machine.handle_update_params(early_raw[i], now_ms) {
+            .Ok(evs) => evs.len(),
+            .Err(_) => 0u64,
+        }
+    }
+
+    // 2. Open session (`session/new` or gated `session/load`) with deterministic option-refusal retry.
+    let cur_req = req.clone_req()
+    let next_rpc_id: u64 = 2
+    let open_res: Result<(str, Vec<DriverEvent>), ServerError> = try {
+        let attempts: u64 = 0
+        loop {
+            if attempts >= 8 {
+                fail ServerError.Process { detail: "ACP session open exceeded refusal retry bound" }
+            }
+            attempts += 1
+            let rpc_id = next_rpc_id
+            next_rpc_id += 1
+            let rpc_id_str = "$rpc_id"
+            let open_line = machine.plan_open_request(rpc_id, cur_req)?
+            acp_write_line(mut child, open_line)?
+
+            let attempt_outcome: Result<str, Option<str>> = loop {
+                let line = acp_read_line_timeout(mut child, mut stdout_buf, mut stderr_buf, timeout_ms)?
+                match acp_parse_frame(line)? {
+                    .Response { id_raw, result_raw, error_code, error_message, error_data_raw } => {
+                        if id_raw == rpc_id_str {
+                            if error_code.is_some() || error_message.is_some() {
+                                if acp_extract_unsupported_option(error_data_raw) is .Some(refused_opt) {
+                                    break .Err(.Some(refused_opt))
+                                }
+                                let msg = match error_message {
+                                    .Some(m) => m,
+                                    .None => "session open RPC error",
+                                }
+                                fail ServerError.Process { detail: "ACP session open failed: $msg" }
+                            }
+                            let raw = match result_raw {
+                                .Some(r) => r,
+                                .None => fail ServerError.Framing { detail: "ACP session open missing result" },
+                            }
+                            let sid = match cur_req.resume_native_id {
+                                .Some(resume_id) => {
+                                    match try acp_extract_session_id(raw) {
+                                        .Ok(s) => s,
+                                        .Err(_) => resume_id.clone(),
+                                    }
+                                },
+                                .None => acp_extract_session_id(raw)?,
+                            }
+                            break .Ok(sid)
+                        }
+                        continue
+                    },
+                    .Notification { method, params_raw } => {
+                        if method == "session/update" {
+                            let _ = machine.handle_update_params(params_raw, acp_now_ms())?
+                        }
+                        continue
+                    },
+                    .Request { .. } => continue,
+                }
+            }
+
+            match attempt_outcome {
+                .Ok(native_id) => {
+                    let flushed = machine.bind_native_id(native_id.clone(), acp_now_ms())?
+                    break .Ok((native_id, flushed))
+                },
+                .Err(.Some(refused_opt)) => {
+                    match cur_req.plan_refusal_retry(refused_opt) {
+                        .Retry { next, .. } => {
+                            cur_req = next
+                            continue
+                        },
+                        .Refuse { reason } => {
+                            fail ServerError.InvalidArg { detail: "refused option '$refused_opt': $reason" }
+                        },
+                    }
+                },
+                .Err(.None) => {
+                    fail ServerError.Process { detail: "ACP session open failed" }
+                },
+            }
+        }
+    } catch {
+        err => .Err(err),
+    }
+
+    let (native_id, initial_events) = match move open_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            child.abort()
+            let _ = wait_pid_gone(child_pid, 1000)
+            let _ = registry.release(req.host_id)
+            fail err
+        },
+    }
+
+    let _ = registry.activate(req.host_id, native_id)
+    let client = AcpClient {
+        host_id: req.host_id.clone(),
+        child_pid,
+        machine,
+        stderr_buf,
+        exited: false,
+        last_exit_code: .None,
+        last_signal: .None,
+        child,
+        stdout_buf,
+        next_rpc_id,
+        active_prompt_rpc_id: .None,
+        active_turn_id: .None,
+    }
+    (move client, initial_events)
+}
+
+/// Dispatches an ACP `session/prompt` turn and returns initial `TurnStarted` event(s).
+pub fn AcpClient.start_prompt(
+    mut client: AcpClient,
+    turn_id: str,
+    text: str,
+) -> Vec<DriverEvent> needs { std.sys.Clock } fails { ServerError } {
+    if client.exited {
+        fail ServerError.Process { detail: "ACP agent has already exited" }
+    }
+    if client.active_turn_id.is_some() {
+        fail ServerError.InvalidArg { detail: "a turn is already active on session '${client.host_id}'" }
+    }
+    let rpc_id = client.next_rpc_id
+    client.next_rpc_id += 1
+    let events = client.machine.begin_turn(turn_id, acp_now_ms())
+    let line = acp_encode_session_prompt(rpc_id, client.machine.native_id, text)
+    acp_write_line(mut client.child, line)?
+    client.active_prompt_rpc_id = .Some("$rpc_id")
+    client.active_turn_id = .Some(turn_id.clone())
+    events
+}
+
+/// Answers a pending permission request scoped strictly to `(sessionId, turnId, requestId)`.
+pub fn AcpClient.answer_approval(
+    mut client: AcpClient,
+    reply: DriverApprovalReply,
+) -> (DriverApprovalOutcome, Vec<DriverEvent>) needs { std.sys.Clock } fails { ServerError } {
+    let events: Vec<DriverEvent> = Vec.new()
+    let outcome = client.machine.approval_gate.resolve(reply)
+    if outcome is .Accepted { request_id: rid, rpc_id_raw, cancelled, selected_option_id } {
+        let reply_line = acp_encode_permission_reply(rpc_id_raw, cancelled, selected_option_id)
+        acp_write_line(mut client.child, reply_line)?
+        let label = if cancelled {
+            "cancelled"
+        } else {
+            match selected_option_id {
+                .Some(opt) => opt.clone(),
+                .None => "cancelled",
+            }
+        }
+        events.push(client.machine.emit(.AppAnswered { request_id: rid.clone(), outcome: label.clone() }, acp_now_ms()))
+    }
+    (outcome, events)
+}
+
+/// Sends a graceful ACP `session/cancel` notification without killing the process group,
+/// immediately invalidating any pending approvals for the turn.
+pub fn AcpClient.send_graceful_cancel(
+    mut client: AcpClient,
+) -> (u64, Vec<DriverEvent>) needs { std.sys.Clock } {
+    let events: Vec<DriverEvent> = Vec.new()
+    let cancelled_reqs = client.machine.approval_gate.end_turn()
+    let cleared = cancelled_reqs.len()
+    let now = acp_now_ms()
+    for i in 0..cancelled_reqs.len() {
+        events.push(client.machine.emit(.AppRequestCancelled { request_id: cancelled_reqs[i].clone() }, now))
+    }
+    if !client.exited && !client.machine.native_id.is_empty() {
+        let _ = acp_try_send_cancel(mut client.child, client.machine.native_id)
+    }
+    (cleared, events)
+}
+
+/// Non-blocking poll of child stdout/stderr for up to `wait_ms` milliseconds.
+/// Handles fragmented chunks, strict stdout-only framing (emitting deterministic `ProtocolError`
+/// on invalid JSON/frames), out-of-order notifications, permission requests, and prompt completion.
+pub fn AcpClient.poll_events(
+    mut client: AcpClient,
+    wait_ms: u64,
+) -> Vec<DriverEvent> needs { std.sys.Clock } {
+    let events: Vec<DriverEvent> = Vec.new()
+    if client.exited {
+        return events
+    }
+
+    acp_drain_stderr(mut client.child, mut client.stderr_buf)
+
+    let wait_ns = wait_ms * 1_000_000u64
+    let got: i64 = try {
+        client.child.read_stdout_within(mut client.stdout_buf, wait_ns)?.to_i64()
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => -1,
+        std.sys.IoError { .. } => 0,
+    }
+
+    acp_drain_stderr(mut client.child, mut client.stderr_buf)
+
+    loop {
+        let decoded = try {
+            decode_line_frame(client.stdout_buf, ACP_MAX_LINE_BYTES)?
+        } catch {
+            err => {
+                client.stdout_buf.clear()
+                events.push(client.machine.emit(.ProtocolError { detail: err.format() }, acp_now_ms()))
+                break
+            },
+        }
+        let .Ready { line, consumed } = decoded else { break }
+        client.stdout_buf.consume(consumed)
+        let now = acp_now_ms()
+        let parsed = try {
+            acp_parse_frame(line)?
+        } catch {
+            err => {
+                events.push(client.machine.emit(.ProtocolError { detail: err.format() }, now))
+                continue
+            },
+        }
+        match parsed {
+            .Notification { method, params_raw } => {
+                if method == "session/update" {
+                    let projected = try {
+                        client.machine.handle_update_params(params_raw, now)?
+                    } catch {
+                        err => {
+                            events.push(client.machine.emit(.ProtocolError { detail: err.format() }, now))
+                            Vec.new()
+                        },
+                    }
+                    for ev in move projected {
+                        events.push(move ev)
+                    }
+                }
+            },
+            .Request { id_raw, method, params_raw } => {
+                if method == "session/request_permission" {
+                    let ev_opt = try {
+                        client.machine.handle_permission_request(id_raw, params_raw, now)?
+                    } catch {
+                        err => {
+                            events.push(client.machine.emit(.ProtocolError { detail: err.format() }, now))
+                            .None
+                        },
+                    }
+                    if move ev_opt is .Some(ev) {
+                        events.push(move ev)
+                    }
+                }
+            },
+            .Response { id_raw, result_raw, error_code, error_message, .. } => {
+                let matches_prompt = match client.active_prompt_rpc_id {
+                    .Some(pid) => pid == id_raw,
+                    .None => false,
+                }
+                if matches_prompt {
+                    let tid = match client.active_turn_id {
+                        .Some(t) => t.clone(),
+                        .None => "turn",
+                    }
+                    client.active_prompt_rpc_id = .None
+                    client.active_turn_id = .None
+                    if error_code.is_some() || error_message.is_some() {
+                        let msg = match error_message {
+                            .Some(m) => m,
+                            .None => "prompt failed",
+                        }
+                        let end_evs = client.machine.finish_turn(tid, "failed", .Some(msg), now)
+                        for ev in move end_evs {
+                            events.push(move ev)
+                        }
+                    } else {
+                        let raw = match result_raw {
+                            .Some(r) => r,
+                            .None => "{}",
+                        }
+                        let (status, err_opt) = acp_parse_prompt_stop_reason(raw)
+                        let end_evs = client.machine.finish_turn(tid, status, err_opt, now)
+                        for ev in move end_evs {
+                            events.push(move ev)
+                        }
+                    }
+                }
+            },
+        }
+        continue
+    }
+
+    if got == 0 {
+        let now = acp_now_ms()
+        if !client.stdout_buf.is_empty() {
+            let tail = client.stdout_buf.into_str_lossy()
+            client.stdout_buf = std.bytes.Bytes.new()
+            events.push(client.machine.emit(.ProtocolError { detail: "unterminated ACP frame before EOF: $tail" }, now))
+        }
+        client.exited = true
+        let exit_opt = try {
+            client.child.try_wait()?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if exit_opt is .Some(ex) {
+            match ex {
+                .Code { code } => client.last_exit_code = .Some(code),
+                .Signal { number } => client.last_signal = .Some(number.to_i32()),
+                .Unknown => (),
+            }
+        }
+        let active_tid: Option<str> = match client.active_turn_id {
+            .Some(t) => .Some(t.clone()),
+            .None => .None,
+        }
+        if active_tid is .Some(tid) {
+            client.active_turn_id = .None
+            client.active_prompt_rpc_id = .None
+            let end_evs = client.machine.finish_turn(tid, "failed", .Some("agent exited before turn completed"), now)
+            for ev in move end_evs {
+                events.push(move ev)
+            }
+        }
+        events.push(client.machine.emit(.Exited {
+            code: client.last_exit_code,
+            signal: client.last_signal,
+            reason: "eof",
+        }, now))
+    }
+
+    events
+}
+
+/// Cancels and reaps the ACP child process group (`session/cancel` -> `SIGTERM` -> grace ->
+/// `IoChild.abort()` killing `-pgid`), clears all pending approvals, releases the `DriverRegistry`
+/// reservation, and returns a verified `DriverCancelReceipt` with 0 orphan processes.
+pub fn AcpClient.cancel_and_reap(
+    move client: AcpClient,
+    mut registry: DriverRegistry,
+    status_label: str,
+    grace_ms: u64,
+) -> (DriverCancelReceipt, Vec<DriverEvent>) needs { std.sys.Process, std.sys.Clock } {
+    let AcpClient {
+        host_id,
+        child_pid,
+        machine,
+        stderr_buf,
+        exited,
+        last_exit_code,
+        last_signal,
+        child,
+        stdout_buf: _,
+        next_rpc_id: _,
+        active_prompt_rpc_id: _,
+        active_turn_id,
+    } = move client
+
+    let events: Vec<DriverEvent> = Vec.new()
+    let now = acp_now_ms()
+    let cancelled_reqs = machine.approval_gate.end_turn()
+    let cleared = cancelled_reqs.len()
+    for i in 0..cancelled_reqs.len() {
+        events.push(machine.emit(.AppRequestCancelled { request_id: cancelled_reqs[i].clone() }, now))
+    }
+
+    let was_exited = exited
+    let exit_code = last_exit_code
+    let signal = last_signal
+
+    if !was_exited {
+        if !machine.native_id.is_empty() {
+            let _ = acp_try_send_cancel(mut child, machine.native_id)
+        }
+        child.close_stdin()
+        if child_pid > 0 {
+            std.sys.Process.kill(child_pid.to_u64(), std.os.SIGTERM) ?? ()
+        }
+        let eff_grace = if grace_ms == 0 { 150u64 } else { grace_ms }
+        let waited = try {
+            child.wait_within(eff_grace * 1_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if waited is .Some(ex) {
+            match ex {
+                .Code { code } => exit_code = .Some(code),
+                .Signal { number } => signal = .Some(number.to_i32()),
+                .Unknown => (),
+            }
+        }
+        acp_drain_stderr(mut child, mut stderr_buf)
+    }
+
+    child.abort()
+    let reaped = wait_pid_gone(child_pid, 1500)
+    let _ = registry.release(host_id)
+
+    if active_turn_id is .Some(tid) {
+        events.push(machine.emit(.TurnEnded { turn_id: tid.clone(), status: "aborted", error: .None }, acp_now_ms()))
+    }
+
+    let receipt = DriverCancelReceipt {
+        session_id: host_id,
+        turn_id: active_turn_id,
+        status: if was_exited { "already_exited" } else { status_label.clone() },
+        exit_code,
+        signal,
+        reaped_pids_count: if reaped && child_pid > 0 { 1u64 } else { 0u64 },
+        orphan_risk: !reaped,
+        pending_approvals_cleared: cleared,
+    }
+    (receipt, events)
+}
+
+// ============================================================================
+// Minimal Contract B NDJSON JSON-RPC 2.0 CLI subcommand (`yuki-server acp-run`)
+// ============================================================================
+
+priv fn acp_cli_write_json(line: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(line.len() + 1)
+    b.push_str(line)
+    b.push_byte('\n')
+    std.sys.Stdio.write_out(b.view_of()) ?? ()
+}
+
+priv fn acp_cli_emit_events(events: Vec<DriverEvent>) needs { std.sys.Stdio } {
+    for i in 0..events.len() {
+        let ev_json = events[i].to_json()
+        acp_cli_write_json("{\"jsonrpc\":\"2.0\",\"method\":\"driver.event\",\"params\":$ev_json}")
+    }
+}
+
+priv fn acp_cli_reply_ok(id_raw: str, result_json: str) needs { std.sys.Stdio } {
+    acp_cli_write_json("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}")
+}
+
+priv fn acp_cli_reply_err(id_raw: str, code: i64, message: str) needs { std.sys.Stdio } {
+    let msg_json = std.json.encode<str>(message)
+    acp_cli_write_json("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":$msg_json}}")
+}
+
+priv fn acp_parse_string_array(c: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let arr = c
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        match try item.as_str() {
+            .Ok(s) => out.push(s),
+            .Err(_) => (),
+        }
+        continue
+    }
+    out
+}
+
+priv fn acp_parse_open_params(params_raw: str) -> (DriverOpenRequest, str, Vec<str>, u64) fails { ServerError } {
+    let bytes = std.bytes.Bytes.with_capacity(params_raw.len())
+    bytes.push_str(params_raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "invalid driver.open params: ${err.format()}" },
+    }
+    let .Some(doc) = doc_opt else {
+        fail ServerError.InvalidArg { detail: "missing driver.open params" }
+    }
+
+    if acp_json_opt_str(doc, "protocol") is .Some(proto) {
+        if proto == DriverProtocol.Oar.as_str() {
+            fail ServerError.InvalidArg { detail: "oar protocol must be served by on-demand oar-adapter" }
+        }
+    }
+
+    let .Some(host_id) = acp_json_opt_str(doc, "hostId") else {
+        fail ServerError.InvalidArg { detail: "driver.open requires hostId" }
+    }
+    let runtime_id = match acp_json_opt_str(doc, "runtimeId") {
+        .Some(v) => v,
+        .None => "acp.native",
+    }
+    let cwd = match acp_json_opt_str(doc, "cwd") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let .Some(command) = acp_json_opt_str(doc, "command") else {
+        fail ServerError.InvalidArg { detail: "driver.open requires command" }
+    }
+    let cmd_args = match acp_json_opt_field(doc, "args") {
+        .Some(ac) => acp_parse_string_array(ac),
+        .None => Vec.new(),
+    }
+    let add_dirs = match acp_json_opt_field(doc, "additionalDirectories") {
+        .Some(dc) => acp_parse_string_array(dc),
+        .None => Vec.new(),
+    }
+    let model = acp_json_opt_str(doc, "model")
+    let effort = acp_json_opt_str(doc, "effort")
+    let resume_native_id = acp_json_opt_str(doc, "resumeNativeId")
+    let append_system_prompt = acp_json_opt_str(doc, "appendSystemPrompt")
+    let user_questions = acp_json_bool_or(doc, "userQuestions", true)
+    let goals = acp_json_bool_or(doc, "goals", false)
+    let end_turn_abort = acp_json_bool_or(doc, "endTurnProcessesOnAbort", true)
+    let has_profile_env = acp_json_bool_or(doc, "hasProfileEnv", false)
+    let has_injected_env = acp_json_bool_or(doc, "hasInjectedEnv", false)
+    let has_given_env = acp_json_bool_or(doc, "hasGivenEnv", false)
+    let restricted = acp_json_bool_or(doc, "restricted", false)
+    let env_pairs = match acp_json_opt_field(doc, "envPairs") {
+        .Some(ec) => acp_parse_string_array(ec),
+        .None => Vec.new(),
+    }
+    let timeout_ms = acp_json_u64_or(doc, "timeoutMs", 15_000u64)
+
+    let req = DriverOpenRequest {
+        host_id,
+        runtime_id,
+        cwd,
+        additional_directories: add_dirs,
+        model,
+        effort,
+        resume_native_id,
+        append_system_prompt,
+        user_questions,
+        goals,
+        end_turn_processes_on_abort: end_turn_abort,
+        has_profile_env,
+        has_injected_env,
+        has_given_env,
+        restricted,
+        env_pairs,
+    }
+    (req, command, cmd_args, timeout_ms)
+}
+
+priv fn acp_parse_control(method: str, params_raw: str) -> DriverControl fails { ServerError } {
+    let bytes = std.bytes.Bytes.with_capacity(params_raw.len())
+    bytes.push_str(params_raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "invalid control params: ${err.format()}" },
+    }
+    let .Some(doc) = doc_opt else {
+        fail ServerError.InvalidArg { detail: "missing control params" }
+    }
+    let .Some(session_id) = acp_json_opt_str(doc, "sessionId") else {
+        fail ServerError.InvalidArg { detail: "$method requires sessionId" }
+    }
+
+    if method == "driver.prompt" {
+        let .Some(turn_id) = acp_json_opt_str(doc, "turnId") else {
+            fail ServerError.InvalidArg { detail: "driver.prompt requires turnId" }
+        }
+        let .Some(text) = acp_json_opt_str(doc, "text") else {
+            fail ServerError.InvalidArg { detail: "driver.prompt requires text" }
+        }
+        return .Prompt { session_id, turn_id, text }
+    }
+    if method == "driver.answerApproval" {
+        let .Some(turn_id) = acp_json_opt_str(doc, "turnId") else {
+            fail ServerError.InvalidArg { detail: "driver.answerApproval requires turnId" }
+        }
+        let .Some(request_id) = acp_json_opt_str(doc, "requestId") else {
+            fail ServerError.InvalidArg { detail: "driver.answerApproval requires requestId" }
+        }
+        let .Some(decision) = acp_json_opt_str(doc, "decision") else {
+            fail ServerError.InvalidArg { detail: "driver.answerApproval requires decision" }
+        }
+        return .AnswerApproval { session_id, turn_id, request_id, decision }
+    }
+    if method == "driver.cancel" {
+        let turn_id = acp_json_opt_str(doc, "turnId")
+        let abort_flag = acp_json_bool_or(doc, "abort", false)
+        let grace_ms = acp_json_u64_or(doc, "graceMs", 150u64)
+        return .Cancel { session_id, turn_id, abort: abort_flag, grace_ms }
+    }
+    if method == "driver.dispose" {
+        let grace_ms = acp_json_u64_or(doc, "graceMs", 150u64)
+        return .Dispose { session_id, grace_ms }
+    }
+    fail ServerError.InvalidArg { detail: "unknown control method '$method'" }
+}
+
+priv fn acp_take_session(mut active: Option<AcpClient>, target_id: str) -> Option<AcpClient> {
+    let cur = move active
+    match move cur {
+        .Some(c) => {
+            if c.host_id == target_id || c.machine.native_id == target_id {
+                active = .None
+                .Some(move c)
+            } else {
+                active = .Some(move c)
+                .None
+            }
+        },
+        .None => {
+            active = .None
+            .None
+        },
+    }
+}
+
+/// Runs the interactive Contract B NDJSON JSON-RPC 2.0 ACP runner (`yuki-server acp-run`).
+/// Zero Node.js host required: drives ACP CLIs directly via Blood process-group pipes.
+pub fn acp_run_cli(
+    _args: Vec<str>,
+) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let registry = DriverRegistry.new()
+    let active_client: Option<AcpClient> = .None
+    let stdin_buf = std.bytes.Bytes.with_capacity(4096)
+    let stdin_eof = false
+    let shutdown_requested = false
+
+    let poll_opt: Option<std.sys.Poller> = try {
+        let p = std.sys.Poll.open()?
+        if watch_token(mut p, 0i32, 1u64, std.sys.Interest.of(.Readable)) {
+            .Some(move p)
+        } else {
+            std.sys.Poll.close(mut p) ?? ()
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+
+    loop {
+        if shutdown_requested {
+            break
+        }
+
+        // 1. Poll active ACP child for streaming events, tool calls, permission requests, or exit.
+        let poll_wait_ms: u64 = if active_client.is_some() { 8u64 } else { 0u64 }
+        match move active_client {
+            .Some(cli) => {
+                let evs = cli.poll_events(poll_wait_ms)
+                active_client = .Some(move cli)
+                acp_cli_emit_events(evs)
+            },
+            .None => {
+                active_client = .None
+            },
+        }
+
+        // 2. Check stdin readiness without blocking active child streaming.
+        if !stdin_eof {
+            let should_read_stdin = match move poll_opt {
+                .Some(p) => {
+                    ready.clear()
+                    let wait_ns: u64 = if active_client.is_some() { 2_000_000u64 } else { 15_000_000u64 }
+                    let n = try {
+                        std.sys.Poll.wait(mut p, mut ready, .Some(wait_ns))?
+                    } catch {
+                        std.sys.IoError { .. } => 0u64,
+                    }
+                    poll_opt = .Some(move p)
+                    n > 0
+                },
+                .None => {
+                    poll_opt = .None
+                    true
+                },
+            }
+            if should_read_stdin {
+                let got = try {
+                    std.sys.Stdio.read_in(mut stdin_buf)?
+                } catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+                if got == 0 {
+                    stdin_eof = true
+                }
+            }
+        }
+
+        // 3. Process all complete NDJSON JSON-RPC 2.0 commands from caller stdin.
+        loop {
+            let dec = try {
+                decode_line_frame(stdin_buf, ACP_MAX_LINE_BYTES)?
+            } catch {
+                err => {
+                    stdin_buf.clear()
+                    acp_cli_reply_err("null", -32700, err.format())
+                    break
+                },
+            }
+            let .Ready { line, consumed } = dec else { break }
+            stdin_buf.consume(consumed)
+            if line.trim().is_empty() {
+                continue
+            }
+            let frame = try {
+                acp_parse_frame(line)?
+            } catch {
+                err => {
+                    acp_cli_reply_err("null", -32700, err.format())
+                    continue
+                },
+            }
+            let .Request { id_raw, method, params_raw } = frame else {
+                continue
+            }
+
+            if method == "driver.open" {
+                let parsed_open = try acp_parse_open_params(params_raw)
+                let (req, cmd_prog, cmd_args, timeout_ms) = match parsed_open {
+                    .Ok(v) => v,
+                    .Err(err) => {
+                        acp_cli_reply_err(id_raw, -32602, err.format())
+                        continue
+                    },
+                }
+                match try AcpClient.spawn(mut registry, req, cmd_prog, cmd_args, timeout_ms) {
+                    .Ok((cli, init_evs)) => {
+                        let caps_json = cli.machine.capabilities.to_json()
+                        let sid_json = std.json.encode<str>(cli.host_id)
+                        let nid_json = std.json.encode<str>(cli.machine.native_id)
+                        let pid_val = cli.child_pid
+                        match move active_client {
+                            .Some(prev) => {
+                                let (_, prev_evs) = AcpClient.cancel_and_reap(move prev, mut registry, "disposed", 100u64)
+                                acp_cli_emit_events(prev_evs)
+                            },
+                            .None => (),
+                        }
+                        active_client = .Some(move cli)
+                        acp_cli_reply_ok(
+                            id_raw,
+                            "{\"sessionId\":$sid_json,\"nativeId\":$nid_json,\"pid\":$pid_val,\"capabilities\":$caps_json}",
+                        )
+                        acp_cli_emit_events(init_evs)
+                    },
+                    .Err(err) => {
+                        let msg = err.format()
+                        let code: i64 = if msg.contains("already_exists") { -32006 } else { -32005 }
+                        acp_cli_reply_err(id_raw, code, msg)
+                    },
+                }
+            } else if method == "driver.prompt" || method == "driver.answerApproval" || method == "driver.cancel" || method == "driver.dispose" {
+                let ctrl = match try acp_parse_control(method, params_raw) {
+                    .Ok(c) => c,
+                    .Err(err) => {
+                        acp_cli_reply_err(id_raw, -32602, err.format())
+                        continue
+                    },
+                }
+                match ctrl {
+                    .Prompt { session_id, turn_id, text } => {
+                        match move active_client {
+                            .Some(cli) => {
+                                if cli.host_id != session_id && cli.machine.native_id != session_id {
+                                    active_client = .Some(move cli)
+                                    acp_cli_reply_err(id_raw, -32002, "unknown session '$session_id'")
+                                } else {
+                                    let res = try cli.start_prompt(turn_id, text)
+                                    active_client = .Some(move cli)
+                                    match res {
+                                        .Ok(evs) => {
+                                            let s_json = std.json.encode<str>(session_id)
+                                            let t_json = std.json.encode<str>(turn_id)
+                                            acp_cli_reply_ok(id_raw, "{\"accepted\":true,\"sessionId\":$s_json,\"turnId\":$t_json}")
+                                            acp_cli_emit_events(evs)
+                                        },
+                                        .Err(err) => acp_cli_reply_err(id_raw, -32005, err.format()),
+                                    }
+                                }
+                            },
+                            .None => {
+                                active_client = .None
+                                acp_cli_reply_err(id_raw, -32002, "unknown session '$session_id'")
+                            },
+                        }
+                    },
+                    .AnswerApproval { session_id, turn_id, request_id, decision } => {
+                        match move active_client {
+                            .Some(cli) => {
+                                let reply = DriverApprovalReply {
+                                    session_id,
+                                    turn_id,
+                                    request_id: request_id.clone(),
+                                    decision,
+                                }
+                                let res = try cli.answer_approval(reply)
+                                active_client = .Some(move cli)
+                                match res {
+                                    .Ok((outcome, evs)) => {
+                                        match outcome {
+                                            .Accepted { request_id: rid, cancelled, selected_option_id, .. } => {
+                                                let rid_j = std.json.encode<str>(rid)
+                                                let opt_j = if cancelled {
+                                                    std.json.encode<str>("cancelled")
+                                                } else {
+                                                    match selected_option_id {
+                                                        .Some(o) => std.json.encode<str>(o),
+                                                        .None => std.json.encode<str>("cancelled"),
+                                                    }
+                                                }
+                                                acp_cli_reply_ok(id_raw, "{\"kind\":\"answered\",\"requestId\":$rid_j,\"outcome\":$opt_j}")
+                                            },
+                                            .Rejected { code, reason } => {
+                                                let rid_j = std.json.encode<str>(request_id)
+                                                let code_j = std.json.encode<str>(code)
+                                                let rsn_j = std.json.encode<str>(reason)
+                                                acp_cli_reply_ok(id_raw, "{\"kind\":\"rejected\",\"requestId\":$rid_j,\"code\":$code_j,\"reason\":$rsn_j}")
+                                            },
+                                        }
+                                        acp_cli_emit_events(evs)
+                                    },
+                                    .Err(err) => acp_cli_reply_err(id_raw, -32005, err.format()),
+                                }
+                            },
+                            .None => {
+                                active_client = .None
+                                let rid_j = std.json.encode<str>(request_id)
+                                acp_cli_reply_ok(
+                                    id_raw,
+                                    "{\"kind\":\"rejected\",\"requestId\":$rid_j,\"code\":\"stale_approval\",\"reason\":\"no active session\"}",
+                                )
+                            },
+                        }
+                    },
+                    .Cancel { session_id, turn_id, abort, grace_ms } => {
+                        if abort {
+                            match acp_take_session(mut active_client, session_id.clone()) {
+                                .Some(cli) => {
+                                    let (receipt, evs) = AcpClient.cancel_and_reap(move cli, mut registry, "aborted", grace_ms)
+                                    acp_cli_reply_ok(id_raw, receipt.to_json())
+                                    acp_cli_emit_events(evs)
+                                },
+                                .None => acp_cli_reply_err(id_raw, -32002, "unknown session '$session_id'"),
+                            }
+                        } else {
+                            match move active_client {
+                                .Some(cli) => {
+                                    if cli.host_id != session_id && cli.machine.native_id != session_id {
+                                        active_client = .Some(move cli)
+                                        acp_cli_reply_err(id_raw, -32002, "unknown session '$session_id'")
+                                    } else {
+                                        let (cleared, evs) = cli.send_graceful_cancel()
+                                        active_client = .Some(move cli)
+                                        let s_json = std.json.encode<str>(session_id)
+                                        let t_json = match turn_id {
+                                            .Some(t) => std.json.encode<str>(t),
+                                            .None => "null",
+                                        }
+                                        acp_cli_reply_ok(
+                                            id_raw,
+                                            "{\"sessionId\":$s_json,\"turnId\":$t_json,\"status\":\"cancelled\",\"pendingApprovalsCleared\":$cleared}",
+                                        )
+                                        acp_cli_emit_events(evs)
+                                    }
+                                },
+                                .None => {
+                                    active_client = .None
+                                    acp_cli_reply_err(id_raw, -32002, "unknown session '$session_id'")
+                                },
+                            }
+                        }
+                    },
+                    .Dispose { session_id, grace_ms } => {
+                        match acp_take_session(mut active_client, session_id.clone()) {
+                            .Some(cli) => {
+                                let (receipt, evs) = AcpClient.cancel_and_reap(move cli, mut registry, "disposed", grace_ms)
+                                acp_cli_reply_ok(id_raw, receipt.to_json())
+                                acp_cli_emit_events(evs)
+                            },
+                            .None => acp_cli_reply_err(id_raw, -32002, "unknown session '$session_id'"),
+                        }
+                    },
+                }
+            } else if method == "driver.stderr" {
+                match move active_client {
+                    .Some(cli) => {
+                        let s_json = std.json.encode<str>(cli.host_id)
+                        let txt_json = std.json.encode<str>(cli.stderr_buf.redacted_text())
+                        let total = cli.stderr_buf.total_bytes()
+                        let trunc = if cli.stderr_buf.truncated() { "true" } else { "false" }
+                        active_client = .Some(move cli)
+                        acp_cli_reply_ok(
+                            id_raw,
+                            "{\"sessionId\":$s_json,\"text\":$txt_json,\"totalBytes\":$total,\"truncated\":$trunc}",
+                        )
+                    },
+                    .None => {
+                        active_client = .None
+                        acp_cli_reply_err(id_raw, -32002, "no active session")
+                    },
+                }
+            } else if method == "driver.status" {
+                let (active_count, pending): (u64, u64) = match move active_client {
+                    .Some(cli) => {
+                        let p = cli.machine.approval_gate.pending_count()
+                        active_client = .Some(move cli)
+                        (1u64, p)
+                    },
+                    .None => {
+                        active_client = .None
+                        (0u64, 0u64)
+                    },
+                }
+                let reserved = registry.reserved_host_ids()
+                let out = std.bytes.Bytes.with_capacity(128)
+                out.push_str("{\"activeSessions\":")
+                out.push_u64(active_count)
+                out.push_str(",\"pendingApprovals\":")
+                out.push_u64(pending)
+                out.push_str(",\"reservedHostIds\":[")
+                for i in 0..reserved.len() {
+                    if i > 0 {
+                        out.push_byte(',')
+                    }
+                    out.push_str(std.json.encode<str>(reserved[i]))
+                }
+                out.push_str("]}")
+                acp_cli_reply_ok(id_raw, out.into_str_lossy())
+            } else if method == "driver.shutdown" {
+                let disposed: u64 = 0
+                match move active_client {
+                    .Some(cli) => {
+                        let (_, evs) = AcpClient.cancel_and_reap(move cli, mut registry, "disposed", 100u64)
+                        acp_cli_emit_events(evs)
+                        disposed = 1
+                    },
+                    .None => (),
+                }
+                active_client = .None
+                acp_cli_reply_ok(id_raw, "{\"ok\":true,\"disposedCount\":$disposed}")
+                shutdown_requested = true
+                break
+            } else {
+                acp_cli_reply_err(id_raw, -32601, "unknown method '$method'")
+            }
+            continue
+        }
+
+        if stdin_eof && stdin_buf.is_empty() {
+            break
+        }
+        continue
+    }
+
+    match move active_client {
+        .Some(cli) => {
+            let (_, _) = AcpClient.cancel_and_reap(move cli, mut registry, "disposed", 100u64)
+        },
+        .None => (),
+    }
+    if move poll_opt is .Some(p) {
+        std.sys.Poll.close(mut p) ?? ()
+    }
+    0
+}
