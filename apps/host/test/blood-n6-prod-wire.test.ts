@@ -969,12 +969,20 @@ describe("Wave 5 Track 5 (N6 Prod Wire): Blood Machine Library & Isolated Plugin
       );
 
       // P1 #4 (BloodLibraryClient): SIGKILL mid-write -> EPIPE before exit -> immediate follow-up RPC
-      // (NO sleep!) MUST cleanly respawn and succeed!
+      // (NO sleep!) MUST cleanly respawn and MUST NOT be rejected by the old child's late `exit` event!
       const libPid1 = requirePresent(symlinkLib.client.pid, "lib pid 1");
       process.kill(libPid1, "SIGKILL");
-      // Fire an immediate write to provoke EPIPE before the exit event arrives.
-      await symlinkLib.client.status().catch(() => null);
-      // Immediately call status() again with ZERO sleep -> MUST respawn cleanly!
+      // Write a large payload right after SIGKILL to reliably provoke EPIPE before `exit` fires.
+      const epipePad = "z".repeat(256_000);
+      await symlinkLib.client
+        .skillsUpsert({
+          machineId: "machine-epipe",
+          skillId: "epipe-probe",
+          description: epipePad,
+          sourcePath: realDataDir,
+        })
+        .catch(() => null);
+      // Immediately call status() with ZERO sleep -> old child's late exit MUST NOT reject new child's RPC!
       const recoveredLibStatus = await symlinkLib.client.status();
       expect(recoveredLibStatus.ok).toBe(true);
       expect(symlinkLib.client.pid).not.toBeNull();

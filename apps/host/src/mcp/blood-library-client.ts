@@ -812,9 +812,9 @@ export class BloodLibraryClient {
           return;
         }
         done = true;
-        this.#rejectAllPending(err);
         if (this.#child === child) {
           this.#child = null;
+          this.#rejectAllPending(err);
         }
         resolve();
       };
@@ -845,6 +845,9 @@ export class BloodLibraryClient {
 
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
+      if (this.#child !== child) {
+        return;
+      }
       this.#stderrTail += chunk;
       if (this.#stderrTail.length > MAX_STDERR_BYTES) {
         this.#stderrTail = this.#stderrTail.slice(-MAX_STDERR_BYTES);

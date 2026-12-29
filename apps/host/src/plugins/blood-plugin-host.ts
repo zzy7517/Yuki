@@ -691,6 +691,9 @@ export class BloodPluginHost {
     let stdoutRemainder = "";
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
+      if (this.#child !== child) {
+        return;
+      }
       stdoutRemainder += chunk;
       let nl = stdoutRemainder.indexOf("\n");
       while (nl !== -1) {
@@ -726,6 +729,9 @@ export class BloodPluginHost {
 
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
+      if (this.#child !== child) {
+        return;
+      }
       if (this.#stderrRetained.length < PLUGIN_HOST_STDERR_CAP_BYTES) {
         const room = PLUGIN_HOST_STDERR_CAP_BYTES - this.#stderrRetained.length;
         this.#stderrRetained += chunk.slice(0, room);
