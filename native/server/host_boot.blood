@@ -6,7 +6,9 @@ priv const HOST_HTTP_MAX_REQ_BYTES: u64 = 65_536
 priv const HOST_HTTP_READ_CHUNK: u64 = 8_192
 priv const HOST_HTTP_MAX_CONNS: u64 = 64
 priv const HOST_HTTP_DEFAULT_TIMEOUT_MS: u64 = 5_000
+priv const HOST_HTTP_MAX_TIMEOUT_MS: u64 = 3_600_000
 priv const HOST_WS_DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000
+priv const HOST_WS_MAX_IDLE_TIMEOUT_MS: u64 = 86_400_000
 
 /// Configuration for the standalone N7 Blood Host (`yuki-server host`).
 pub struct HostBootConfig {
@@ -648,6 +650,7 @@ priv fn host_ws_handle_text(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     meta: HostHttpMeta,
+    conn_fd: i32,
     mut conn: HostHttpConn,
     text: str,
     mut out_events: Vec<HostWireOutboundEvent>,
@@ -715,6 +718,31 @@ priv fn host_ws_handle_text(
             true
         },
         .Call { target, action, args_raw, request_id } => {
+            // Non-blocking async dispatch for `plugins.invoke` so slow plugins never stall HTTP/WS/PTY/ACP!
+            if target == "plugins" && action == "invoke" {
+                match host_api_begin_plugin_invoke_ws(mut rt, args_raw, conn_fd, request_id.clone()) {
+                    .Deferred => return true,
+                    .Immediate { result } => match result {
+                        .Ok { result_json, events } => {
+                            for ev in move events {
+                                out_events.push(move ev)
+                            }
+                            if request_id is .Some(rid) {
+                                let reply = host_wire_encode_reply_ok(rid, result_json)
+                                return host_ws_queue_text(mut conn.outbox, reply, max_out)
+                            }
+                            return true
+                        },
+                        .Err { message, problem_code } => {
+                            if request_id is .Some(rid) {
+                                let reply = host_wire_encode_reply_err(rid, message, problem_code)
+                                return host_ws_queue_text(mut conn.outbox, reply, max_out)
+                            }
+                            return host_ws_queue_text(mut conn.outbox, host_wire_encode_error(message), max_out)
+                        },
+                    },
+                }
+            }
             match host_api_dispatch_call(db, mut rt, target, action, args_raw) {
                 .Ok { result_json, events } => {
                     for ev in move events {
@@ -742,6 +770,7 @@ priv fn host_process_ws_frames(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     meta: HostHttpMeta,
+    conn_fd: i32,
     mut conn: HostHttpConn,
     mut out_events: Vec<HostWireOutboundEvent>,
 ) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -779,7 +808,7 @@ priv fn host_process_ws_frames(
                         return true
                     },
                     .Text { text } => {
-                        if !host_ws_handle_text(db, mut rt, meta, mut conn, text, mut out_events) {
+                        if !host_ws_handle_text(db, mut rt, meta, conn_fd, mut conn, text, mut out_events) {
                             // Slow-client outbox cap exceeded -> drop connection cleanly.
                             return false
                         }
@@ -795,11 +824,12 @@ priv fn host_try_handle_http(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     meta: HostHttpMeta,
+    conn_fd: i32,
     mut conn: HostHttpConn,
     mut out_events: Vec<HostWireOutboundEvent>,
 ) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if conn.mode == .WebSocket {
-        return host_process_ws_frames(db, mut rt, meta, mut conn, mut out_events)
+        return host_process_ws_frames(db, mut rt, meta, conn_fd, mut conn, mut out_events)
     }
     if conn.handled {
         return true
@@ -857,7 +887,7 @@ priv fn host_try_handle_http(
             host_ws_write_upgrade_response(mut conn.outbox, accept_key)
             conn.mode = .WebSocket
             conn.ws_negotiated = false
-            return host_process_ws_frames(db, mut rt, meta, mut conn, mut out_events)
+            return host_process_ws_frames(db, mut rt, meta, conn_fd, mut conn, mut out_events)
         },
         .BadRequest { detail } => {
             host_write_http_response(
@@ -1131,6 +1161,15 @@ pub fn host_boot_server(
         },
     }
 
+    // Sweep any orphaned `'running'` schedule/task runs left behind by a prior SIGKILL/crash
+    // now that we exclusively own `host.lock`, so schedules/tasks never stay permanently wedged.
+    let boot_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    if (try host_db_sweep_orphaned_runs(db, "host_restarted", boot_now_ms)) is .Err(err) {
+        db.close_quiet()
+        lock.release()
+        fail err
+    }
+
     // Bind loopback TCP ONLY AFTER lock, migration, and integrity checks all passed!
     let listener = match try std.sys.Net.listen(
         std.sys.SocketAddr.localhost(config.port),
@@ -1338,7 +1377,7 @@ pub fn host_boot_server(
                                     if n > 0 {
                                         conn.last_activity_ns = now_ns
                                     }
-                                    if !host_try_handle_http(db, mut runtime, meta, mut conn, mut pending_events) {
+                                    if !host_try_handle_http(db, mut runtime, meta, cfd, mut conn, mut pending_events) {
                                         keep = false
                                         break
                                     }
@@ -1384,11 +1423,35 @@ pub fn host_boot_server(
             }
         }
 
-        // Poll all live in-process Blood ACP sessions and collect streaming Wire events.
+        // Poll all live in-process Blood ACP sessions, PTY terminals, and async plugin invokes.
         if !stopping && runtime.has_active_sessions() {
             let acp_evs = host_api_poll_live_sessions(db, mut runtime)
             for ev in move acp_evs {
                 pending_events.push(move ev)
+            }
+            let plugin_replies = host_api_poll_plugin_invokes(mut runtime)
+            for r_idx in 0..plugin_replies.len() {
+                let rep = plugin_replies[r_idx]
+                if conns.remove(rep.conn_fd) is .Some(c) {
+                    let keep_c = true
+                    if c.mode == .WebSocket && !c.ws_closing {
+                        if !host_ws_queue_text(mut c.outbox, rep.frame_text, meta.ws_max_outbox_bytes) {
+                            keep_c = false
+                        } else {
+                            let before_out = c.outbox.len()
+                            keep_c = host_flush_conn(mut poll, rep.conn_fd, mut c)
+                            if c.outbox.len() < before_out {
+                                c.last_activity_ns = now_ns
+                            }
+                        }
+                    }
+                    if keep_c {
+                        conns.insert(rep.conn_fd, move c)
+                    } else {
+                        std.sys.Poll.deregister(mut poll, rep.conn_fd) ?? ()
+                        host_close_fd(rep.conn_fd)
+                    }
+                }
             }
         }
 
@@ -1431,6 +1494,13 @@ pub fn host_boot_server(
         host_close_fd(fd)
     }
     let commit_err = host_api_shutdown_all(db, move runtime)
+
+    // Settle any in-flight schedule/task runs whose ACP children were just reaped on shutdown.
+    let stop_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let _ = match try host_db_sweep_orphaned_runs(db, "host_shutdown", stop_now_ms) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
 
     match move sig_watcher_opt {
         .Some(sw) => std.sys.Signals.close(move sw) ?? (),
@@ -1545,8 +1615,8 @@ pub fn host_run_cli(
                         detail: "invalid --http-timeout-ms '$raw_t'",
                     },
                 }
-                if ms == 0 {
-                    fail ServerError.InvalidArg { detail: "--http-timeout-ms must be > 0" }
+                if ms == 0 || ms > HOST_HTTP_MAX_TIMEOUT_MS {
+                    fail ServerError.InvalidArg { detail: "--http-timeout-ms must be in 1..=$HOST_HTTP_MAX_TIMEOUT_MS" }
                 }
                 http_timeout_ms = ms
                 idx += 2
@@ -1562,8 +1632,8 @@ pub fn host_run_cli(
                         detail: "invalid --ws-idle-timeout-ms '$raw_t'",
                     },
                 }
-                if ms == 0 {
-                    fail ServerError.InvalidArg { detail: "--ws-idle-timeout-ms must be > 0" }
+                if ms == 0 || ms > HOST_WS_MAX_IDLE_TIMEOUT_MS {
+                    fail ServerError.InvalidArg { detail: "--ws-idle-timeout-ms must be in 1..=$HOST_WS_MAX_IDLE_TIMEOUT_MS" }
                 }
                 ws_idle_timeout_ms = ms
                 idx += 2

@@ -1294,5 +1294,278 @@ describe.skipIf(process.platform === "win32")(
         db.close();
       }
     }, 45_000);
+
+    test("Adversarial hardening (#503): timeoutMs overflow, folderName traversal, async non-blocking slow plugin, PTY caps & u64 truncation, schedule cancel/SIGTERM recovery, repeat manual triggers", async () => {
+      expect(existsSync(bloodServerBin)).toBe(true);
+      const dataDir = makeTempDir("yuki-n7-hardening-data-");
+      const workDir = makeTempDir("yuki-n7-hardening-work-");
+      const token = "yuki-hardening-token-503";
+
+      const host1 = await bootFullBloodHost({
+        dataDir,
+        readyFile: `${dataDir}/ready-1.json`,
+        authToken: token,
+      });
+      const httpBase = `http://127.0.0.1:${String(host1.port)}`;
+      const wsUrl = `ws://127.0.0.1:${String(host1.port)}/ws`;
+      const client = await FullHostWireClient.connect(wsUrl, token);
+      const hello = await client.hello();
+      expect(hello.type).toBe("hello");
+      client.subscribe("schedules");
+
+      // 1. [P0] plugins.invoke timeoutMs u64 overflow MUST reject cleanly without crashing host!
+      await client.callOk("plugins", "activate", {
+        pluginId: "plug.slow",
+        name: "Slow Plugin",
+        version: "1.0.0",
+        behavior: "slow",
+        delayMs: 900,
+      });
+      const overflowReply = await client.call("plugins", "invoke", {
+        pluginId: "plug.slow",
+        action: "ping",
+        payload: "x",
+        timeoutMs: 9_007_199_254_740_991,
+      });
+      expect(overflowReply).toMatchObject({
+        ok: false,
+        problem: { code: "invalid_args" },
+      });
+      const zeroTimeoutReply = await client.call("plugins", "invoke", {
+        pluginId: "plug.slow",
+        action: "ping",
+        payload: "x",
+        timeoutMs: 0,
+      });
+      expect(zeroTimeoutReply).toMatchObject({
+        ok: false,
+        problem: { code: "invalid_args" },
+      });
+      const upStillAlive = await fetch(`${httpBase}/up`);
+      expect(upStillAlive.status).toBe(200);
+
+      // 2. [P1] Async non-blocking plugins.invoke: 900ms slow plugin MUST NOT stall GET /up!
+      const slowInvokePromise = client.call("plugins", "invoke", {
+        pluginId: "plug.slow",
+        action: "wait",
+        payload: "async-ok",
+        timeoutMs: 5000,
+      });
+      const t0 = performance.now();
+      const upDuringSlow = await fetch(`${httpBase}/up`);
+      const upLatencyMs = performance.now() - t0;
+      expect(upDuringSlow.status).toBe(200);
+      expect(upLatencyMs).toBeLessThan(250);
+      const slowDone = await slowInvokePromise;
+      expect(slowDone).toMatchObject({
+        ok: true,
+        result: { status: "ok" },
+      });
+
+      // 3. [P1] library.skills.upsert path traversal in folderName MUST be rejected!
+      const travReply = await client.call("library.skills", "upsert", {
+        machineId: "m1",
+        skillId: "safe-id",
+        folderName: "../../../etc/cron.d/pwn",
+      });
+      expect(travReply).toMatchObject({
+        ok: false,
+        problem: { code: "invalid_args" },
+      });
+      const listAfterTrav = await client.callOk("library.skills", "list", {
+        machineId: "m1",
+      });
+      expect(recordField(listAfterTrav, "result")).toMatchObject({ count: 0 });
+
+      // 4. [P1] PTY u64->u32 truncation bypass, write_buf cap, max open PTYs cap, memory u64 cap!
+      const badOpen = await client.call("terminal", "open", {
+        terminalId: "pty-trunc",
+        cols: 4_294_967_376,
+        rows: 4_294_967_320,
+      });
+      expect(badOpen).toMatchObject({
+        ok: false,
+        problem: { code: "invalid_args" },
+      });
+      const badMem = await client.call("memory", "search", {
+        query: "abc",
+        authorizedScopes: ["project:p1"],
+        maxClues: 4_294_967_301,
+      });
+      expect(badMem).toMatchObject({
+        ok: false,
+        problem: { code: "invalid_args" },
+      });
+
+      await client.callOk("terminal", "open", {
+        terminalId: "pty-cap-0",
+        command: "/bin/sh",
+        cwd: workDir,
+        cols: 80,
+        rows: 24,
+      });
+      const badResize = await client.call("terminal", "resize", {
+        terminalId: "pty-cap-0",
+        cols: 4_294_967_396,
+        rows: 4_294_967_326,
+      });
+      expect(badResize).toMatchObject({
+        ok: false,
+        problem: { code: "invalid_args" },
+      });
+      const hugeWrite = await client.call("terminal", "write", {
+        terminalId: "pty-cap-0",
+        data: "A".repeat(300_000),
+      });
+      expect(hugeWrite).toMatchObject({
+        ok: false,
+        problem: { code: "write_buffer_full" },
+      });
+      // Open up to HOST_MAX_OPEN_PTYS (16 total) -> 17th MUST fail cleanly with pty_limit_reached!
+      for (let i = 1; i < 16; i++) {
+        await client.callOk("terminal", "open", {
+          terminalId: `pty-cap-${String(i)}`,
+          command: "/bin/sh",
+          cwd: workDir,
+          cols: 80,
+          rows: 24,
+        });
+      }
+      const overCap = await client.call("terminal", "open", {
+        terminalId: "pty-cap-16",
+        command: "/bin/sh",
+        cwd: workDir,
+        cols: 80,
+        rows: 24,
+      });
+      expect(overCap).toMatchObject({
+        ok: false,
+        problem: { code: "pty_limit_reached" },
+      });
+      for (let i = 0; i < 16; i++) {
+        await client.callOk("terminal", "close", {
+          terminalId: `pty-cap-${String(i)}`,
+        });
+      }
+
+      // 5. [P1 + P2] Schedule recovery after chat.cancel, repeat manual triggers, & SIGTERM mid-run!
+      await client.callOk("schedules", "create", {
+        id: "sched-rec",
+        name: "Recovery Schedule",
+        prompt: "delayed-turn:20:10:5:sched-manual-ok",
+        cron: "0 * * * *",
+        projectId: "proj-rec",
+      });
+
+      // Repeat ad-hoc manual triggers WITHOUT idempotencyKey MUST BOTH execute (not deduplicate!)
+      const m1Mark = client.frames.length;
+      const man1 = await client.callOk("schedules", "trigger", {
+        scheduleId: "sched-rec",
+        cwd: workDir,
+      });
+      const man1Res = recordField(man1, "result");
+      expect(man1Res.deduplicated).toBe(false);
+      const man1RunId = stringField(man1Res, "scheduleRunId");
+      await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "schedules" &&
+          f.name === "schedule:run_completed",
+        8000,
+        m1Mark,
+      );
+
+      const m2Mark = client.frames.length;
+      const man2 = await client.callOk("schedules", "trigger", {
+        scheduleId: "sched-rec",
+        cwd: workDir,
+      });
+      const man2Res = recordField(man2, "result");
+      expect(man2Res.deduplicated).toBe(false);
+      expect(stringField(man2Res, "scheduleRunId")).not.toBe(man1RunId);
+      await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "schedules" &&
+          f.name === "schedule:run_completed",
+        8000,
+        m2Mark,
+      );
+
+      // Repro A: trigger slow schedule -> chat.cancel -> next trigger succeeds (NOT schedule_busy!)
+      const slowTrig = await client.callOk("schedules", "trigger", {
+        scheduleId: "sched-rec",
+        idempotencyKey: "cancel-slot",
+        prompt: "delayed-turn:5000:10:5:will-cancel",
+        cwd: workDir,
+      });
+      const schedSid = stringField(
+        recordField(slowTrig, "result"),
+        "sessionId",
+      );
+      await client.callOk("chat", "cancel", { sessionId: schedSid });
+
+      const afterCancelMark = client.frames.length;
+      const afterCancel = await client.callOk("schedules", "trigger", {
+        scheduleId: "sched-rec",
+        idempotencyKey: "after-cancel-slot",
+        prompt: "delayed-turn:20:10:5:recovered-after-cancel",
+        cwd: workDir,
+      });
+      expect(recordField(afterCancel, "result").deduplicated).toBe(false);
+      await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "schedules" &&
+          f.name === "schedule:run_completed",
+        8000,
+        afterCancelMark,
+      );
+
+      // Repro B: trigger slow schedule -> SIGTERM host mid-run -> restart -> next trigger succeeds!
+      await client.callOk("schedules", "trigger", {
+        scheduleId: "sched-rec",
+        idempotencyKey: "sigterm-slot",
+        prompt: "delayed-turn:5000:10:5:will-sigterm",
+        cwd: workDir,
+      });
+      await client.close();
+      host1.child.kill("SIGTERM");
+      expect(await host1.exited).toEqual({ code: 0, signal: null });
+
+      const host2 = await bootFullBloodHost({
+        dataDir,
+        readyFile: `${dataDir}/ready-2.json`,
+        authToken: token,
+      });
+      const client2 = await FullHostWireClient.connect(
+        `ws://127.0.0.1:${String(host2.port)}/ws`,
+        token,
+      );
+      const hello2 = await client2.hello();
+      expect(hello2.type).toBe("hello");
+      client2.subscribe("schedules");
+
+      const afterRestartMark = client2.frames.length;
+      const afterRestart = await client2.callOk("schedules", "trigger", {
+        scheduleId: "sched-rec",
+        idempotencyKey: "after-restart-slot",
+        prompt: "delayed-turn:20:10:5:recovered-after-sigterm",
+        cwd: workDir,
+      });
+      expect(recordField(afterRestart, "result").deduplicated).toBe(false);
+      await client2.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "schedules" &&
+          f.name === "schedule:run_completed",
+        8000,
+        afterRestartMark,
+      );
+
+      await client2.close();
+      host2.child.kill("SIGTERM");
+      expect(await host2.exited).toEqual({ code: 0, signal: null });
+    }, 45_000);
   },
 );

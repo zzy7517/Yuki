@@ -84,7 +84,10 @@ pub fn HostRuntimeState.new(
 }
 
 pub fn HostRuntimeState.has_active_sessions(rt: HostRuntimeState) -> bool {
-    !rt.sessions.is_empty() || !rt.recovered_events.is_empty() || rt.subs.has_active_ptys()
+    !rt.sessions.is_empty()
+        || !rt.recovered_events.is_empty()
+        || rt.subs.has_active_ptys()
+        || rt.subs.has_pending_plugin_invokes()
 }
 
 priv fn rt_contains_session(rt: HostRuntimeState, session_id: str) -> bool {
@@ -1057,6 +1060,50 @@ pub fn host_api_poll_live_sessions(
     out
 }
 
+/// Non-blocking start for WebSocket `plugins.invoke` so slow plugins never block the event loop.
+pub fn host_api_begin_plugin_invoke_ws(
+    mut rt: HostRuntimeState,
+    args_raw: str,
+    conn_fd: i32,
+    request_id: Option<str>,
+) -> HostAsyncCallOutcome needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let now_ms = api_now_ms()
+    let args_bytes = api_str_bytes(args_raw)
+    let args_cur = std.json.Cursor.new(args_bytes.view_of())
+    let doc_opt = try {
+        args_cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .Immediate {
+            result: .Err { message: "invalid JSON arguments", problem_code: .Some("invalid_args") },
+        },
+    }
+    let .Some(doc) = doc_opt else {
+        return .Immediate {
+            result: .Err { message: "invalid JSON arguments", problem_code: .Some("invalid_args") },
+        }
+    }
+    let doc_kind = try {
+        doc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Immediate {
+            result: .Err { message: "invalid JSON arguments", problem_code: .Some("invalid_args") },
+        },
+    }
+    if doc_kind != .Object {
+        return .Immediate {
+            result: .Err { message: "arguments must be a JSON object", problem_code: .Some("invalid_args") },
+        }
+    }
+    host_subsystems_begin_plugin_invoke_ws(mut rt.subs, doc, conn_fd, request_id, now_ms)
+}
+
+/// Polls completed non-blocking WebSocket `plugins.invoke` calls.
+pub fn host_api_poll_plugin_invokes(
+    mut rt: HostRuntimeState,
+) -> Vec<HostDeferredWsReply> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    host_subsystems_poll_plugin_invokes(mut rt.subs)
+}
+
 /// Gracefully cancels and reaps all live in-process ACP child process groups, PTY process groups,
 /// optional JS plugin worker, and checkpoints/closes all subsystem SQLite DBs on host shutdown.
 pub fn host_api_shutdown_all(
@@ -1631,6 +1678,14 @@ pub fn host_api_dispatch_call(
             .Some(r) => .Some(r.clone()),
             .None => .None,
         }
+        let schedule_id_opt: Option<str> = match sess.schedule_id {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        }
+        let schedule_run_id_opt: Option<str> = match sess.schedule_run_id {
+            .Some(r) => .Some(r.clone()),
+            .None => .None,
+        }
         let HostLiveSession { client, .. } = move sess
         let (receipt, _evs) = client.cancel_and_reap(mut rt.driver_registry, "cancelled", 250u64)
         if task_id_opt is .Some(tid) {
@@ -1638,6 +1693,26 @@ pub fn host_api_dispatch_call(
                 let _ = match try host_db_complete_task(db, tid, "cancelled", task_run_id_opt, now_ms) {
                     .Ok(_) => true,
                     .Err(_) => false,
+                }
+            }
+        }
+        if schedule_id_opt is .Some(sch_id) {
+            if schedule_run_id_opt is .Some(srun_id) {
+                if !sch_id.is_empty() && !srun_id.is_empty() {
+                    let _ = match try host_db_finish_schedule_run(
+                        db,
+                        sch_id,
+                        srun_id,
+                        "failed",
+                        .None,
+                        .Some("cancelled"),
+                        .None,
+                        .None,
+                        now_ms,
+                    ) {
+                        .Ok(_) => true,
+                        .Err(_) => false,
+                    }
                 }
             }
         }
@@ -1665,6 +1740,22 @@ pub fn host_api_dispatch_call(
                 out_events.push(HostWireOutboundEvent {
                     target: "tasks.$tid",
                     name: "chat:cancelled",
+                    data_json: receipt_json.clone(),
+                    at_ms: now_ms,
+                })
+            }
+        }
+        if schedule_id_opt is .Some(sch_id) {
+            if !sch_id.is_empty() {
+                out_events.push(HostWireOutboundEvent {
+                    target: "schedules",
+                    name: "schedule:run_completed",
+                    data_json: receipt_json.clone(),
+                    at_ms: now_ms,
+                })
+                out_events.push(HostWireOutboundEvent {
+                    target: "schedules.$sch_id",
+                    name: "schedule:run_completed",
                     data_json: receipt_json.clone(),
                     at_ms: now_ms,
                 })
@@ -1946,24 +2037,41 @@ pub fn host_api_dispatch_call(
             }
         }
         let trigger_kind = acp_json_opt_str(doc, "trigger") ?? "manual"
-        let scheduled_for = acp_json_opt_i64(doc, "scheduledFor") ?? (srow.next_run_at ?? now_ms)
+        let explicit_scheduled_for = acp_json_opt_i64(doc, "scheduledFor")
+        let scheduled_for = explicit_scheduled_for ?? now_ms
         let idemp_key = acp_json_opt_str(doc, "idempotencyKey")
+        let explicit_run_id = acp_json_opt_str(doc, "runId")
+        let has_explicit_dedup = (idemp_key is .Some(k) && !k.is_empty())
+            || (explicit_run_id is .Some(r) && !r.is_empty())
+            || explicit_scheduled_for.is_some()
         let run_id = match idemp_key {
             .Some(k) if !k.is_empty() => "srun-$sched_id-$k",
-            _ => acp_json_opt_str(doc, "runId") ?? "srun-$sched_id-$scheduled_for",
-        }
-        // Idempotency check by run_id or explicit `(schedule_id, scheduled_for)` slot.
-        let existing_run: Option<HostScheduleRunRow> = match try host_db_get_schedule_run(db, run_id) {
-            .Ok(.Some(r)) => .Some(r),
-            .Ok(.None) => if acp_json_opt_i64(doc, "scheduledFor").is_some() {
-                match try host_db_find_schedule_run_by_slot(db, sched_id, scheduled_for) {
-                    .Ok(r) => r,
-                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-                }
-            } else {
-                .None
+            _ => match explicit_run_id {
+                .Some(r) if !r.is_empty() => r,
+                _ => if explicit_scheduled_for.is_some() {
+                    "srun-$sched_id-$scheduled_for"
+                } else {
+                    api_next_id(mut rt, "srun-$sched_id", now_ms)
+                },
             },
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        // Idempotency check ONLY when caller supplied an idempotencyKey, runId, or scheduledFor slot;
+        // ad-hoc manual triggers without one allocate a fresh runId so repeat manual runs execute.
+        let existing_run: Option<HostScheduleRunRow> = if has_explicit_dedup {
+            match try host_db_get_schedule_run(db, run_id) {
+                .Ok(.Some(r)) => .Some(r),
+                .Ok(.None) => if explicit_scheduled_for.is_some() {
+                    match try host_db_find_schedule_run_by_slot(db, sched_id, scheduled_for) {
+                        .Ok(r) => r,
+                        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+                    }
+                } else {
+                    .None
+                },
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+        } else {
+            .None
         }
         if existing_run is .Some(prev) {
             let w = std.json.Writer.with_capacity(256)
@@ -2002,11 +2110,12 @@ pub fn host_api_dispatch_call(
         if rt_session_is_busy(rt, sid) {
             return .Err { message: "a turn is already active on session '$sid'", problem_code: .Some("session_busy") }
         }
-        let session_row = match try host_db_ensure_session(
+        let session_row = match api_prepare_session(
             db,
+            mut rt,
             HostEnsureSessionInput {
                 session_id: sid.clone(),
-                agent_id: agent_id.clone(),
+                agent_id: .Some(agent_id.clone()),
                 conversation_id: .None,
                 project_id: .None,
                 task_id: .None,
@@ -2016,9 +2125,10 @@ pub fn host_api_dispatch_call(
                 purpose: "chat",
                 at: now_ms,
             },
+            doc,
         ) {
             .Ok(s) => s,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            .Err(err_res) => return err_res,
         }
         if (try host_db_create_schedule_run(
             db,

@@ -18,6 +18,22 @@ namespace yuki_server
 
 pub const EXT_SERVE_MAX_LINE_BYTES: u64 = 1_048_576
 pub const EXT_SERVE_STDERR_CAP_BYTES: u64 = 4_096
+pub const EXT_SERVE_MAX_TIMEOUT_MS: u64 = 30_000
+priv const EXT_SERVE_MAX_POLL_READS: u64 = 16
+
+/// In-flight non-blocking `plugin.invoke` request tracked by an event loop.
+pub struct ExtPendingInvoke {
+    pub req_id: u64
+    pub token: ExtActivationToken
+    pub deadline_ns: u64
+    pub started_ms: i64
+}
+
+/// Completed outcome for one in-flight async `plugin.invoke`.
+pub struct ExtAsyncInvokeResult {
+    pub req_id: u64
+    pub outcome: ExtHookOutcome
+}
 
 /// Registered worker plugin specification synced to the isolated JS host on spawn/respawn.
 pub struct ExtServePluginSpec {
@@ -175,6 +191,21 @@ priv fn ext_serve_line_matches_id(line: str, expected_id: u64) -> bool {
     }
 }
 
+/// Overflow-safe monotonic deadline calculation for plugin RPC timeouts.
+pub fn ext_serve_compute_deadline(timeout_ms: u64) -> u64 needs { std.sys.Clock } fails { ServerError } {
+    if timeout_ms == 0 || timeout_ms > EXT_SERVE_MAX_TIMEOUT_MS {
+        fail ServerError.InvalidArg {
+            detail: "plugin timeoutMs must be within 1..=$EXT_SERVE_MAX_TIMEOUT_MS (got $timeout_ms)",
+        }
+    }
+    let now = std.sys.Clock.now()
+    let delta_ns = timeout_ms * 1_000_000u64
+    if now > 18_446_744_073_709_551_615u64 - delta_ns {
+        return 18_446_744_073_709_551_615u64
+    }
+    now + delta_ns
+}
+
 priv fn ext_serve_rpc_roundtrip(
     mut host: ExtServeHost,
     expected_id: u64,
@@ -184,6 +215,7 @@ priv fn ext_serve_rpc_roundtrip(
     if host.child.len() == 0 {
         fail ServerError.Process { detail: "plugin host process not running" }
     }
+    let deadline = ext_serve_compute_deadline(timeout_ms)?
     let wire = std.bytes.Bytes.with_capacity(req_json.len() + 1)
     encode_line_frame(mut wire, req_json, EXT_SERVE_MAX_LINE_BYTES)?
     try {
@@ -191,7 +223,6 @@ priv fn ext_serve_rpc_roundtrip(
     } catch {
         err => fail io_err("ext_serve.write_stdin", err),
     }
-    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
     loop {
         match decode_line_frame(host.stdout_buf, EXT_SERVE_MAX_LINE_BYTES)? {
             .Ready { line, consumed } => {
@@ -438,6 +469,284 @@ priv fn ext_serve_record_fault(
     }?
 }
 
+priv fn ext_serve_parse_invoke_line(
+    db: SqliteDb,
+    token: ExtActivationToken,
+    line: str,
+    now_ms: i64,
+) -> ExtHookOutcome needs { SqliteFfi } fails { ServerError } {
+    if !ext_verify_token(db, token)? {
+        return .RejectedStale
+    }
+    let bytes = std.bytes.Bytes.with_capacity(line.len())
+    bytes.push_str(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    if acp_json_opt_field(cur, "error") is .Some(err_obj) {
+        let err_msg = match acp_json_opt_str(err_obj, "message") {
+            .Some(m) => m,
+            .None => "plugin host error",
+        }
+        if acp_json_opt_field(err_obj, "data") is .Some(data_obj) {
+            if acp_json_opt_str(data_obj, "code") is .Some(code) && code == "stale_generation" {
+                return .RejectedStale
+            }
+        }
+        if !ext_serve_record_fault(db, token, err_msg, now_ms)? {
+            return .RejectedStale
+        }
+        return .Faulted { plugin_id: token.plugin_id.clone(), error: err_msg }
+    }
+    let output = match acp_json_opt_field(cur, "result") {
+        .Some(res_obj) => {
+            match acp_json_opt_str(res_obj, "output") {
+                .Some(o) => o,
+                .None => "",
+            }
+        },
+        .None => "",
+    }
+    .Ok { output }
+}
+
+/// Non-blocking start of `plugin.invoke`: validates `timeout_ms` & token, ensures worker is started,
+/// writes the framed JSON-RPC request, and returns `.Ok(ExtPendingInvoke)` immediately without
+/// waiting for the plugin to finish (preventing single-threaded host event-loop stalls).
+pub fn ext_serve_begin_invoke(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    token: ExtActivationToken,
+    action: str,
+    payload: str,
+    now_ms: i64,
+    timeout_ms: u64,
+) -> Result<ExtPendingInvoke, ExtHookOutcome> needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let deadline_ns = ext_serve_compute_deadline(timeout_ms)?
+    if !ext_verify_token(db, token)? {
+        return .Err(.RejectedStale)
+    }
+    let start_err: Option<ServerError> = try {
+        let _ = ext_serve_ensure_started(db, mut host)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if start_err is .Some(err) {
+        let msg = err.format()
+        if !ext_serve_record_fault(db, token, msg, now_ms)? {
+            return .Err(.RejectedStale)
+        }
+        return .Err(.Faulted { plugin_id: token.plugin_id.clone(), error: msg })
+    }
+    let rid = host.next_req_id
+    host.next_req_id += 1
+    let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.invoke\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"action\":${std.json.encode<str>(action)},\"payload\":${std.json.encode<str>(payload)}}}"
+    let wire = std.bytes.Bytes.with_capacity(req_json.len() + 1)
+    encode_line_frame(mut wire, req_json, EXT_SERVE_MAX_LINE_BYTES)?
+    let write_err: Option<ServerError> = try {
+        host.child[0].write_all(wire.view_of())?
+        .None
+    } catch {
+        err => .Some(io_err("ext_serve.write_stdin", err)),
+    }
+    if write_err is .Some(err) {
+        let msg = err.format()
+        ext_serve_teardown_dead_child(mut host, msg)
+        if !ext_serve_record_fault(db, token, msg, now_ms)? {
+            return .Err(.RejectedStale)
+        }
+        return .Err(.Faulted { plugin_id: token.plugin_id.clone(), error: msg })
+    }
+    .Ok(ExtPendingInvoke {
+        req_id: rid,
+        token: ExtActivationToken {
+            plugin_id: token.plugin_id.clone(),
+            generation: token.generation,
+        },
+        deadline_ns,
+        started_ms: now_ms,
+    })
+}
+
+priv fn ext_serve_line_extract_id(line: str) -> Option<u64> {
+    let bytes = std.bytes.Bytes.with_capacity(line.len())
+    bytes.push_str(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let valid_obj: bool = try {
+        let _ = cur.raw()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid_obj {
+        return .None
+    }
+    acp_json_opt_u64(cur, "id")
+}
+
+/// Non-blocking poll advancing all in-flight `ExtPendingInvoke` calls against `host`.
+/// Never blocks the host event loop; isolates EOF/SIGKILL/timeouts cleanly per pending call.
+pub fn ext_serve_poll_invokes(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    pending: Vec<ExtPendingInvoke>,
+    now_ms: i64,
+) -> (Vec<ExtPendingInvoke>, Vec<ExtAsyncInvokeResult>) needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let done: Vec<ExtAsyncInvokeResult> = []
+    if pending.is_empty() {
+        return ([], done)
+    }
+    let remaining: Vec<ExtPendingInvoke> = []
+    for i in 0..pending.len() {
+        remaining.push(ExtPendingInvoke {
+            req_id: pending[i].req_id,
+            token: ExtActivationToken {
+                plugin_id: pending[i].token.plugin_id.clone(),
+                generation: pending[i].token.generation,
+            },
+            deadline_ns: pending[i].deadline_ns,
+            started_ms: pending[i].started_ms,
+        })
+    }
+
+    let fatal_reason: Option<str> = if host.child.len() == 0 {
+        .Some("plugin host process not running")
+    } else {
+        .None
+    }
+
+    // 1. Non-blocking stdout read (bounded to EXT_SERVE_MAX_POLL_READS slices per tick).
+    if fatal_reason.is_none() {
+        ext_serve_drain_stderr(mut host)
+        for _ in 0..EXT_SERVE_MAX_POLL_READS {
+            let got: i64 = try {
+                host.child[0].read_stdout_within(mut host.stdout_buf, 0)?.to_i64()
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => -1,
+                std.sys.IoError { kind: .WouldBlock, .. } => -1,
+                err => {
+                    fatal_reason = .Some(io_err("ext_serve.read_stdout", err).format())
+                    -2
+                },
+            }
+            if got == 0 {
+                fatal_reason = .Some("plugin host EOF (process exited or killed)")
+                break
+            }
+            if got < 0 {
+                break
+            }
+        }
+    }
+
+    // 2. Drain complete NDJSON reply lines and match to pending calls by JSON-RPC `id`.
+    if fatal_reason.is_none() {
+        loop {
+            let step = match try decode_line_frame(host.stdout_buf, EXT_SERVE_MAX_LINE_BYTES) {
+                .Ok(s) => s,
+                .Err(err) => {
+                    fatal_reason = .Some(err.format())
+                    break
+                },
+            }
+            match step {
+                .Incomplete => break,
+                .Ready { line, consumed } => {
+                    host.stdout_buf.consume(consumed)
+                    if ext_serve_line_extract_id(line) is .Some(rid) {
+                        let matched_idx: Option<u64> = for i in 0..remaining.len() {
+                            if remaining[i].req_id == rid {
+                                break .Some(i)
+                            }
+                        } else {
+                            .None
+                        }
+                        if matched_idx is .Some(pos) {
+                            let tok = ExtActivationToken {
+                                plugin_id: remaining[pos].token.plugin_id.clone(),
+                                generation: remaining[pos].token.generation,
+                            }
+                            let next_rem: Vec<ExtPendingInvoke> = []
+                            for k in 0..remaining.len() {
+                                if k != pos {
+                                    next_rem.push(ExtPendingInvoke {
+                                        req_id: remaining[k].req_id,
+                                        token: ExtActivationToken {
+                                            plugin_id: remaining[k].token.plugin_id.clone(),
+                                            generation: remaining[k].token.generation,
+                                        },
+                                        deadline_ns: remaining[k].deadline_ns,
+                                        started_ms: remaining[k].started_ms,
+                                    })
+                                }
+                            }
+                            remaining = next_rem
+                            let outcome = ext_serve_parse_invoke_line(db, tok, line, now_ms)?
+                            done.push(ExtAsyncInvokeResult { req_id: rid, outcome })
+                        }
+                    }
+                    continue
+                },
+            }
+        }
+    }
+
+    // 3. Check per-call deadline expirations (a hung plugin worker is torn down cleanly).
+    if fatal_reason.is_none() && !remaining.is_empty() {
+        let now_ns = std.sys.Clock.now()
+        for i in 0..remaining.len() {
+            if now_ns >= remaining[i].deadline_ns {
+                fatal_reason = .Some("timeout: ext_serve.read_stdout")
+                break
+            }
+        }
+    }
+
+    // 4. On EOF / SIGKILL / timeout, tear down the dead/hung worker and fault all remaining pending invokes.
+    if fatal_reason is .Some(reason) {
+        if host.child.len() > 0 {
+            ext_serve_teardown_dead_child(mut host, reason)
+        }
+        for i in 0..remaining.len() {
+            let p = remaining[i]
+            let tok = ExtActivationToken {
+                plugin_id: p.token.plugin_id.clone(),
+                generation: p.token.generation,
+            }
+            let outcome: ExtHookOutcome = if !ext_serve_record_fault(db, tok, reason, now_ms)? {
+                .RejectedStale
+            } else {
+                .Faulted { plugin_id: p.token.plugin_id.clone(), error: reason.clone() }
+            }
+            done.push(ExtAsyncInvokeResult { req_id: p.req_id, outcome })
+        }
+        remaining = []
+    }
+
+    (remaining, done)
+}
+
+/// Disables a plugin in SQLite (0 residual subscriptions) AND notifies the running JS worker
+/// (`plugin.disable`) so in-memory subscriptions are torn down immediately too.
+pub fn ext_serve_disable(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    plugin_id: str,
+    now_ms: i64,
+) -> i64 needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let removed = ext_disable_plugin(db, plugin_id, now_ms)?
+    if host.child.len() > 0 {
+        let rid = host.next_req_id
+        host.next_req_id += 1
+        let json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.disable\",\"params\":{\"pluginId\":${std.json.encode<str>(plugin_id)}}}"
+        try {
+            ext_serve_ack(mut host, rid, json, 2000)?
+        } catch {
+            err => ext_serve_teardown_dead_child(mut host, err.format()),
+        }
+    }
+    removed
+}
+
 /// Dispatches `plugin.invoke` to the isolated JS plugin host process inside a strict fault boundary.
 /// - Rejects stale generation tokens without touching the worker.
 /// - Traps both in-plugin exceptions AND worker process crashes / SIGKILL, recording only this
@@ -487,39 +796,7 @@ pub fn ext_serve_invoke(
             }
             .Faulted { plugin_id: token.plugin_id.clone(), error: msg }
         },
-        .Ok(line) => {
-            if !ext_verify_token(db, token)? {
-                return .RejectedStale
-            }
-            let bytes = std.bytes.Bytes.with_capacity(line.len())
-            bytes.push_str(line)
-            let cur = std.json.Cursor.new(bytes.view_of())
-            if acp_json_opt_field(cur, "error") is .Some(err_obj) {
-                let err_msg = match acp_json_opt_str(err_obj, "message") {
-                    .Some(m) => m,
-                    .None => "plugin host error",
-                }
-                if acp_json_opt_field(err_obj, "data") is .Some(data_obj) {
-                    if acp_json_opt_str(data_obj, "code") is .Some(code) && code == "stale_generation" {
-                        return .RejectedStale
-                    }
-                }
-                if !ext_serve_record_fault(db, token, err_msg, now_ms)? {
-                    return .RejectedStale
-                }
-                return .Faulted { plugin_id: token.plugin_id.clone(), error: err_msg }
-            }
-            let output = match acp_json_opt_field(cur, "result") {
-                .Some(res_obj) => {
-                    match acp_json_opt_str(res_obj, "output") {
-                        .Some(o) => o,
-                        .None => "",
-                    }
-                },
-                .None => "",
-            }
-            .Ok { output }
-        },
+        .Ok(line) => ext_serve_parse_invoke_line(db, token, line, now_ms)?,
     }
 }
 

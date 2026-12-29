@@ -25,6 +25,28 @@ namespace yuki_server
 priv const HOST_PTY_WRITE_SLICE_BYTES: u64 = 1024
 priv const HOST_PTY_MAX_DRAIN_CHUNKS: u64 = 16
 priv const HOST_PTY_EXIT_DRAIN_NS: u64 = 150_000_000
+priv const HOST_MAX_OPEN_PTYS: u64 = 16
+priv const HOST_PTY_MAX_WRITE_BUF_BYTES: u64 = 262_144
+priv const HOST_MAX_PENDING_PLUGIN_INVOKES: u64 = 32
+priv const HOST_PLUGIN_MAX_TIMEOUT_MS: u64 = 30_000
+
+/// Deferred WebSocket Wire reply produced by non-blocking in-process async calls (e.g. `plugins.invoke`).
+pub struct HostDeferredWsReply {
+    pub conn_fd: i32
+    pub frame_text: str
+}
+
+/// Immediate vs deferred dispatch outcome for async-capable WebSocket calls.
+pub enum HostAsyncCallOutcome {
+    Immediate { result: HostApiCallResult }
+    Deferred
+}
+
+priv struct HostPendingPluginWsInvoke {
+    conn_fd: i32
+    request_id: Option<str>
+    pending: ExtPendingInvoke
+}
 
 /// Live in-process PTY terminal tracked by `HostSubsystemsState`.
 priv struct HostLivePty {
@@ -51,6 +73,7 @@ pub struct HostSubsystemsState {
     priv lib_db: Vec<SqliteDb>
     priv ext_db: Vec<SqliteDb>
     priv ext_host: Vec<ExtServeHost>
+    priv pending_plugin_invokes: Vec<HostPendingPluginWsInvoke>
     priv ptys: Vec<HostLivePty>
     pub plugin_cmd: Option<str>
     pub plugin_args: Vec<str>
@@ -76,6 +99,7 @@ pub fn HostSubsystemsState.new(
         lib_db: [],
         ext_db: [],
         ext_host: [],
+        pending_plugin_invokes: [],
         ptys: [],
         plugin_cmd: match plugin_cmd {
             .Some(c) => .Some(c.clone()),
@@ -87,6 +111,34 @@ pub fn HostSubsystemsState.new(
 
 pub fn HostSubsystemsState.has_active_ptys(subs: HostSubsystemsState) -> bool {
     !subs.ptys.is_empty()
+}
+
+pub fn HostSubsystemsState.has_pending_plugin_invokes(subs: HostSubsystemsState) -> bool {
+    !subs.pending_plugin_invokes.is_empty()
+}
+
+priv fn subs_parse_bounded_u64(
+    doc: std.json.Cursor,
+    key: str,
+    default_val: Option<u64>,
+    min_val: u64,
+    max_val: u64,
+) -> Result<u64, str> {
+    let field_opt = acp_json_opt_field(doc, key)
+    let .Some(field) = field_opt else {
+        return match default_val {
+            .Some(d) => .Ok(d),
+            .None => .Err("missing required integer field '$key'"),
+        }
+    }
+    let val = match try field.as_u64() {
+        .Ok(v) => v,
+        .Err(_) => return .Err("field '$key' must be an unsigned integer in $min_val..=$max_val"),
+    }
+    if val < min_val || val > max_val {
+        return .Err("field '$key' ($val) out of allowed range $min_val..=$max_val")
+    }
+    .Ok(val)
 }
 
 priv fn subs_next_id(mut subs: HostSubsystemsState, prefix: str, now_ms: i64) -> str {
@@ -932,9 +984,21 @@ priv fn subs_handle_memory_search(
     if (try subs_ensure_mem_db(mut subs)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("memory_db_error") }
     }
-    let max_clues = (acp_json_opt_u64(doc, "maxClues") ?? 5u64).to_u32()
-    let max_tokens = (acp_json_opt_u64(doc, "maxTokens") ?? 400u64).to_u32()
-    let exclude_recent = (acp_json_opt_u64(doc, "excludeRecent") ?? 0u64).to_u32()
+    let max_clues_u64 = match subs_parse_bounded_u64(doc, "maxClues", .Some(5u64), 1u64, 100u64) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+    let max_tokens_u64 = match subs_parse_bounded_u64(doc, "maxTokens", .Some(400u64), 1u64, 16_384u64) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+    let exclude_recent_u64 = match subs_parse_bounded_u64(doc, "excludeRecent", .Some(0u64), 0u64, 10_000u64) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+    let max_clues = max_clues_u64.to_u32()
+    let max_tokens = max_tokens_u64.to_u32()
+    let exclude_recent = exclude_recent_u64.to_u32()
     let current_sid = acp_json_opt_str(doc, "currentSessionId")
     let exclude_src = acp_json_opt_str(doc, "excludeSourceId")
 
@@ -1437,6 +1501,12 @@ priv fn subs_handle_terminal_open(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { PtyFfi, std.sys.Fs } {
+    if subs.ptys.len() >= HOST_MAX_OPEN_PTYS {
+        return .Err {
+            message: "maximum concurrent PTY terminals reached ($HOST_MAX_OPEN_PTYS)",
+            problem_code: .Some("pty_limit_reached"),
+        }
+    }
     let tid = acp_json_opt_str(doc, "terminalId") ?? subs_next_id(mut subs, "term", now_ms)
     for i in 0..subs.ptys.len() {
         if subs.ptys[i].terminal_id == tid {
@@ -1446,13 +1516,19 @@ priv fn subs_handle_terminal_open(
     let command = acp_json_opt_str(doc, "command") ?? "/bin/sh"
     let args = subs_parse_str_array(doc, "args")
     let cwd = acp_json_opt_str(doc, "cwd") ?? subs.default_cwd.clone()
-    let raw_cols = (acp_json_opt_u64(doc, "cols") ?? 80u64).to_u32()
-    let raw_rows = (acp_json_opt_u64(doc, "rows") ?? 24u64).to_u32()
-    let .Some(cols) = pty_validate_cell(raw_cols, 2u32, 500u32) else {
-        return .Err { message: "invalid cols: $raw_cols", problem_code: .Some("invalid_args") }
+    let cols_u64 = match subs_parse_bounded_u64(doc, "cols", .Some(80u64), 2u64, 500u64) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
     }
-    let .Some(rows) = pty_validate_cell(raw_rows, 1u32, 200u32) else {
-        return .Err { message: "invalid rows: $raw_rows", problem_code: .Some("invalid_args") }
+    let rows_u64 = match subs_parse_bounded_u64(doc, "rows", .Some(24u64), 1u64, 200u64) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+    let .Some(cols) = pty_validate_cell(cols_u64.to_u32(), 2u32, 500u32) else {
+        return .Err { message: "invalid cols: $cols_u64", problem_code: .Some("invalid_args") }
+    }
+    let .Some(rows) = pty_validate_cell(rows_u64.to_u32(), 1u32, 200u32) else {
+        return .Err { message: "invalid rows: $rows_u64", problem_code: .Some("invalid_args") }
     }
 
     let pty = match try PtySession.spawn(command, args, cwd, cols, rows) {
@@ -1511,6 +1587,13 @@ priv fn subs_handle_terminal_write(
         return .Err { message: "terminal '$tid' not found", problem_code: .Some("not_found") }
     }
     let added = payload.len()
+    if added > HOST_PTY_MAX_WRITE_BUF_BYTES || entry.write_buf.len() > HOST_PTY_MAX_WRITE_BUF_BYTES - added {
+        subs.ptys.push(move entry)
+        return .Err {
+            message: "terminal write buffer cap exceeded ($HOST_PTY_MAX_WRITE_BUF_BYTES bytes)",
+            problem_code: .Some("write_buffer_full"),
+        }
+    }
     entry.write_buf.push_bytes(payload.view_of())
     let before = entry.write_buf.len()
     let out_events: Vec<HostWireOutboundEvent> = []
@@ -1537,13 +1620,19 @@ priv fn subs_handle_terminal_resize(
     if tid.is_empty() {
         return .Err { message: "terminal.resize requires terminalId", problem_code: .Some("invalid_args") }
     }
-    let raw_cols = (acp_json_opt_u64(doc, "cols") ?? 0u64).to_u32()
-    let raw_rows = (acp_json_opt_u64(doc, "rows") ?? 0u64).to_u32()
-    let .Some(cols) = pty_validate_cell(raw_cols, 2u32, 500u32) else {
-        return .Err { message: "invalid cols: $raw_cols", problem_code: .Some("invalid_args") }
+    let cols_u64 = match subs_parse_bounded_u64(doc, "cols", .None, 2u64, 500u64) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
     }
-    let .Some(rows) = pty_validate_cell(raw_rows, 1u32, 200u32) else {
-        return .Err { message: "invalid rows: $raw_rows", problem_code: .Some("invalid_args") }
+    let rows_u64 = match subs_parse_bounded_u64(doc, "rows", .None, 1u64, 200u64) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+    let .Some(cols) = pty_validate_cell(cols_u64.to_u32(), 2u32, 500u32) else {
+        return .Err { message: "invalid cols: $cols_u64", problem_code: .Some("invalid_args") }
+    }
+    let .Some(rows) = pty_validate_cell(rows_u64.to_u32(), 1u32, 200u32) else {
+        return .Err { message: "invalid rows: $rows_u64", problem_code: .Some("invalid_args") }
     }
     let .Some(entry) = subs_take_pty(mut subs, tid) else {
         return .Err { message: "terminal '$tid' not found", problem_code: .Some("not_found") }
@@ -1756,58 +1845,23 @@ priv fn subs_handle_plugins_activate(
     .Ok { result_json: w.finish(), events: [] }
 }
 
-priv fn subs_handle_plugins_invoke(
-    mut subs: HostSubsystemsState,
-    doc: std.json.Cursor,
-    now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
-    let plugin_id = acp_json_opt_str(doc, "pluginId") ?? ""
-    if plugin_id.is_empty() {
-        return .Err { message: "plugins.invoke requires pluginId", problem_code: .Some("invalid_args") }
-    }
-    let action = acp_json_opt_str(doc, "action") ?? "ping"
-    let payload = acp_json_opt_str(doc, "payload") ?? ""
-    let timeout_ms = acp_json_opt_u64(doc, "timeoutMs") ?? 5000u64
-
-    if (try subs_ensure_ext_db(mut subs)) is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("plugin_db_error") }
-    }
-    if (try subs_ensure_ext_host(mut subs, doc)) is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("plugin_runtime_unavailable") }
-    }
-    let edb = subs.ext_db[0]
-    if (try subs_load_persisted_plugin_specs(edb, mut subs.ext_host[0])) is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("plugin_db_error") }
-    }
-
-    let gen = match acp_json_opt_i64(doc, "generation") {
-        .Some(g) => g,
-        .None => match try {
-            let s = edb.prepare("SELECT generation FROM ext_plugins WHERE plugin_id = ?1 AND enabled = 1;")?
-            defer s.finalize_quiet()
-            s.bind_text(1, plugin_id)?
-            if s.step()? is .Row { s.column_i64(0) } else { 0 }
-        } {
-            .Ok(g) => g,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("plugin_db_error") },
-        },
-    }
-    let token = ExtActivationToken { plugin_id: plugin_id.clone(), generation: gen }
-
-    let outcome = match try ext_serve_invoke(edb, mut subs.ext_host[0], token, action, payload, now_ms, timeout_ms) {
-        .Ok(o) => o,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("plugin_invoke_error") },
-    }
+priv fn subs_format_plugin_invoke_outcome(
+    subs: HostSubsystemsState,
+    plugin_id: str,
+    gen: i64,
+    outcome: ExtHookOutcome,
+) -> HostApiCallResult {
     match outcome {
         .Ok { output } => {
-            let wpid = ext_serve_pid(subs.ext_host[0])
+            let wpid: Option<u32> = if subs.ext_host.len() > 0 { ext_serve_pid(subs.ext_host[0]) } else { .None }
+            let crashes: u64 = if subs.ext_host.len() > 0 { subs.ext_host[0].crash_count } else { 0u64 }
             let w = std.json.Writer.with_capacity(256 + output.len())
             w.begin_object()
             w.field_str("status", "ok")
             w.field_str("pluginId", plugin_id)
             w.field_i64("generation", gen)
             w.field_str("output", output)
-            w.field_u64("crashCount", subs.ext_host[0].crash_count)
+            w.field_u64("crashCount", crashes)
             match wpid {
                 .Some(p) => w.field_u64("workerPid", p.to_u64()),
                 .None => w.field_null("workerPid"),
@@ -1826,11 +1880,211 @@ priv fn subs_handle_plugins_invoke(
     }
 }
 
+priv fn subs_prepare_plugin_invoke(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+) -> Result<(ExtActivationToken, str, str, u64), (str, str)> needs { SqliteFfi } {
+    let plugin_id = acp_json_opt_str(doc, "pluginId") ?? ""
+    if plugin_id.is_empty() {
+        return .Err(("plugins.invoke requires pluginId", "invalid_args"))
+    }
+    let timeout_ms = match subs_parse_bounded_u64(doc, "timeoutMs", .Some(5000u64), 1u64, HOST_PLUGIN_MAX_TIMEOUT_MS) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err((msg, "invalid_args")),
+    }
+    let action = acp_json_opt_str(doc, "action") ?? "ping"
+    let payload = acp_json_opt_str(doc, "payload") ?? ""
+
+    if (try subs_ensure_ext_db(mut subs)) is .Err(err) {
+        return .Err((err.format(), "plugin_db_error"))
+    }
+    if (try subs_ensure_ext_host(mut subs, doc)) is .Err(err) {
+        return .Err((err.format(), "plugin_runtime_unavailable"))
+    }
+    let edb = subs.ext_db[0]
+    if (try subs_load_persisted_plugin_specs(edb, mut subs.ext_host[0])) is .Err(err) {
+        return .Err((err.format(), "plugin_db_error"))
+    }
+
+    let gen = match acp_json_opt_i64(doc, "generation") {
+        .Some(g) => g,
+        .None => match try {
+            let s = edb.prepare("SELECT generation FROM ext_plugins WHERE plugin_id = ?1 AND enabled = 1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, plugin_id)?
+            if s.step()? is .Row { s.column_i64(0) } else { 0 }
+        } {
+            .Ok(g) => g,
+            .Err(err) => return .Err((err.format(), "plugin_db_error")),
+        },
+    }
+    .Ok((ExtActivationToken { plugin_id, generation: gen }, action, payload, timeout_ms))
+}
+
+/// Non-blocking start of WebSocket `plugins.invoke` so slow plugins NEVER stall the host event loop.
+pub fn host_subsystems_begin_plugin_invoke_ws(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    conn_fd: i32,
+    request_id: Option<str>,
+    now_ms: i64,
+) -> HostAsyncCallOutcome needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    if subs.pending_plugin_invokes.len() >= HOST_MAX_PENDING_PLUGIN_INVOKES {
+        return .Immediate {
+            result: .Err {
+                message: "too many concurrent plugin invocations ($HOST_MAX_PENDING_PLUGIN_INVOKES)",
+                problem_code: .Some("plugin_busy"),
+            },
+        }
+    }
+    let (token, action, payload, timeout_ms) = match subs_prepare_plugin_invoke(mut subs, doc) {
+        .Ok(tuple) => tuple,
+        .Err((msg, code)) => return .Immediate {
+            result: .Err { message: msg, problem_code: .Some(code) },
+        },
+    }
+    let edb = subs.ext_db[0]
+    let begin_res = match try ext_serve_begin_invoke(edb, mut subs.ext_host[0], token, action, payload, now_ms, timeout_ms) {
+        .Ok(r) => r,
+        .Err(err) => return .Immediate {
+            result: .Err { message: err.format(), problem_code: .Some("invalid_args") },
+        },
+    }
+    match begin_res {
+        .Err(immediate_outcome) => .Immediate {
+            result: subs_format_plugin_invoke_outcome(subs, token.plugin_id, token.generation, immediate_outcome),
+        },
+        .Ok(pending) => {
+            subs.pending_plugin_invokes.push(HostPendingPluginWsInvoke {
+                conn_fd,
+                request_id: match request_id {
+                    .Some(r) => .Some(r.clone()),
+                    .None => .None,
+                },
+                pending,
+            })
+            .Deferred
+        },
+    }
+}
+
+/// Non-blocking poll advancing all in-flight WebSocket `plugins.invoke` calls and returning completed Wire frames.
+pub fn host_subsystems_poll_plugin_invokes(
+    mut subs: HostSubsystemsState,
+) -> Vec<HostDeferredWsReply> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let replies: Vec<HostDeferredWsReply> = []
+    if subs.pending_plugin_invokes.is_empty() || subs.ext_db.is_empty() || subs.ext_host.is_empty() {
+        return replies
+    }
+    let now_ms = subs_now_ms()
+    let pending_raw: Vec<ExtPendingInvoke> = Vec.with_capacity(subs.pending_plugin_invokes.len())
+    for i in 0..subs.pending_plugin_invokes.len() {
+        let p = subs.pending_plugin_invokes[i].pending
+        pending_raw.push(ExtPendingInvoke {
+            req_id: p.req_id,
+            token: ExtActivationToken {
+                plugin_id: p.token.plugin_id.clone(),
+                generation: p.token.generation,
+            },
+            deadline_ns: p.deadline_ns,
+            started_ms: p.started_ms,
+        })
+    }
+    let edb = subs.ext_db[0]
+    let poll_res = try ext_serve_poll_invokes(edb, mut subs.ext_host[0], pending_raw, now_ms)
+    let polled = match poll_res {
+        .Ok(pair) => pair,
+        .Err(_) => return replies,
+    }
+    let (still_pending, completed) = polled
+    if completed.is_empty() {
+        return replies
+    }
+
+    let kept_ws: Vec<HostPendingPluginWsInvoke> = []
+    for i in 0..subs.pending_plugin_invokes.len() {
+        let item = subs.pending_plugin_invokes[i]
+        let rid = item.pending.req_id
+        let is_still = for j in 0..still_pending.len() {
+            if still_pending[j].req_id == rid {
+                break true
+            }
+        } else {
+            false
+        }
+        if is_still {
+            kept_ws.push(HostPendingPluginWsInvoke {
+                conn_fd: item.conn_fd,
+                request_id: match item.request_id {
+                    .Some(r) => .Some(r.clone()),
+                    .None => .None,
+                },
+                pending: ExtPendingInvoke {
+                    req_id: item.pending.req_id,
+                    token: ExtActivationToken {
+                        plugin_id: item.pending.token.plugin_id.clone(),
+                        generation: item.pending.token.generation,
+                    },
+                    deadline_ns: item.pending.deadline_ns,
+                    started_ms: item.pending.started_ms,
+                },
+            })
+            continue
+        }
+        for c_idx in 0..completed.len() {
+            if completed[c_idx].req_id == rid {
+                let res = subs_format_plugin_invoke_outcome(
+                    subs,
+                    item.pending.token.plugin_id,
+                    item.pending.token.generation,
+                    completed[c_idx].outcome,
+                )
+                let frame_text = match res {
+                    .Ok { result_json, .. } => match item.request_id {
+                        .Some(req_id_str) => host_wire_encode_reply_ok(req_id_str, result_json),
+                        .None => "",
+                    },
+                    .Err { message, problem_code } => match item.request_id {
+                        .Some(req_id_str) => host_wire_encode_reply_err(req_id_str, message, problem_code),
+                        .None => host_wire_encode_error(message),
+                    },
+                }
+                if !frame_text.is_empty() {
+                    replies.push(HostDeferredWsReply {
+                        conn_fd: item.conn_fd,
+                        frame_text,
+                    })
+                }
+                break
+            }
+        }
+    }
+    subs.pending_plugin_invokes = kept_ws
+    replies
+}
+
+priv fn subs_handle_plugins_invoke(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let (token, action, payload, timeout_ms) = match subs_prepare_plugin_invoke(mut subs, doc) {
+        .Ok(tuple) => tuple,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let edb = subs.ext_db[0]
+    let outcome = match try ext_serve_invoke(edb, mut subs.ext_host[0], token, action, payload, now_ms, timeout_ms) {
+        .Ok(o) => o,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("plugin_invoke_error") },
+    }
+    subs_format_plugin_invoke_outcome(subs, token.plugin_id, token.generation, outcome)
+}
+
 priv fn subs_handle_plugins_disable(
     mut subs: HostSubsystemsState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let plugin_id = acp_json_opt_str(doc, "pluginId") ?? ""
     if plugin_id.is_empty() {
         return .Err { message: "plugins.disable requires pluginId", problem_code: .Some("invalid_args") }
@@ -1838,7 +2092,13 @@ priv fn subs_handle_plugins_disable(
     if (try subs_ensure_ext_db(mut subs)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("plugin_db_error") }
     }
-    let removed = match try ext_disable_plugin(subs.ext_db[0], plugin_id, now_ms) {
+    let edb = subs.ext_db[0]
+    let disable_res = if subs.ext_host.len() > 0 {
+        try ext_serve_disable(edb, mut subs.ext_host[0], plugin_id, now_ms)
+    } else {
+        try ext_disable_plugin(edb, plugin_id, now_ms)
+    }
+    let removed = match disable_res {
         .Ok(n) => n,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("plugin_db_error") },
     }

@@ -3214,6 +3214,9 @@ pub fn lib_skill_upsert(db: SqliteDb, req: LibSkillUpsertReq) needs { SqliteFfi 
     if !lib_skill_id_safe(req.skill_id) {
         fail ServerError.InvalidArg { detail: "invalid_skill_id: ${req.skill_id}" }
     }
+    if !lib_skill_id_safe(req.folder_name) {
+        fail ServerError.InvalidArg { detail: "invalid_folder_name: ${req.folder_name}" }
+    }
     let stmt = db.prepare(
         "INSERT INTO lib_skills (machine_id, skill_id, folder_name, description, source_kind, source_path, edited, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)

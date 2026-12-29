@@ -591,7 +591,7 @@ test "host_api honest hello.ops and standalone 84-migration SQLite CRUD + full-s
         assert host_api_dispatch_call(db, mut rt, "memory", "status", "{}") is .Ok { .. }
         assert host_api_dispatch_call(db, mut rt, "memory", "search", "{\"query\":\"hello\",\"authorizedScopes\":[\"project:p1\"]}") is .Ok { .. }
 
-        // library per-machine isolation (Machine A vs B).
+        // library per-machine isolation (Machine A vs B) + path traversal refusal (#503 P1).
         assert host_api_dispatch_call(db, mut rt, "library.mcp", "upsert", "{\"machineId\":\"mA\",\"serverId\":\"sA\",\"name\":\"alpha\",\"command\":\"echo\"}") is .Ok { .. }
         assert host_api_dispatch_call(db, mut rt, "library.mcp", "upsert", "{\"machineId\":\"mB\",\"serverId\":\"sB\",\"name\":\"beta\",\"command\":\"echo\"}") is .Ok { .. }
         match host_api_dispatch_call(db, mut rt, "library.mcp", "list", "{\"machineId\":\"mA\"}") {
@@ -599,10 +599,17 @@ test "host_api honest hello.ops and standalone 84-migration SQLite CRUD + full-s
             _ => assert false,
         }
         assert host_api_dispatch_call(db, mut rt, "library.skills", "upsert", "{\"machineId\":\"mA\",\"skillId\":\"sk-a\",\"folderName\":\"sk-a\"}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "library.skills", "upsert", "{\"machineId\":\"mA\",\"skillId\":\"safe-id\",\"folderName\":\"../../../etc/cron.d/pwn\"}") is .Err { problem_code: .Some("invalid_args"), .. }
         match host_api_dispatch_call(db, mut rt, "library.skills", "list", "{\"machineId\":\"mB\"}") {
             .Ok { result_json, .. } => assert result_json.contains("\"count\":0"),
             _ => assert false,
         }
+
+        // #503 P0/P1 input bounds: timeoutMs overflow, memory u64->u32 truncation, PTY u64->u32 truncation.
+        assert host_api_dispatch_call(db, mut rt, "plugins", "invoke", "{\"pluginId\":\"p\",\"timeoutMs\":9007199254740991}") is .Err { problem_code: .Some("invalid_args"), .. }
+        assert host_api_dispatch_call(db, mut rt, "plugins", "invoke", "{\"pluginId\":\"p\",\"timeoutMs\":0}") is .Err { problem_code: .Some("invalid_args"), .. }
+        assert host_api_dispatch_call(db, mut rt, "memory", "search", "{\"query\":\"hello\",\"authorizedScopes\":[\"project:p1\"],\"maxClues\":4294967301}") is .Err { problem_code: .Some("invalid_args"), .. }
+        assert host_api_dispatch_call(db, mut rt, "terminal", "open", "{\"terminalId\":\"t-bad\",\"cols\":4294967376,\"rows\":4294967320}") is .Err { problem_code: .Some("invalid_args"), .. }
 
         // settings.set + get + workspaces.status + plugins.status (lazy, not running).
         assert host_api_dispatch_call(db, mut rt, "settings", "set", "{\"key\":\"keepIgnoredFiles\",\"value\":true}") is .Ok { .. }
@@ -616,11 +623,31 @@ test "host_api honest hello.ops and standalone 84-migration SQLite CRUD + full-s
             _ => assert false,
         }
 
-        // live PTY terminal open + resize + write + close (0 zombies).
+        // live PTY terminal open + resize + u64 truncation refusal + write + close (0 zombies).
         assert host_api_dispatch_call(db, mut rt, "terminal", "open", "{\"terminalId\":\"term1\",\"command\":\"/bin/sh\",\"cols\":80,\"rows\":24}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "terminal", "resize", "{\"terminalId\":\"term1\",\"cols\":4294967396,\"rows\":4294967326}") is .Err { problem_code: .Some("invalid_args"), .. }
         assert host_api_dispatch_call(db, mut rt, "terminal", "resize", "{\"terminalId\":\"term1\",\"cols\":100,\"rows\":30}") is .Ok { .. }
         assert host_api_dispatch_call(db, mut rt, "terminal", "write", "{\"terminalId\":\"term1\",\"data\":\"echo hi\\n\"}") is .Ok { .. }
         assert host_api_dispatch_call(db, mut rt, "terminal", "close", "{\"terminalId\":\"term1\"}") is .Ok { .. }
+
+        // #503 P1: orphaned running schedule_run sweep on boot/shutdown clears wedged schedule_busy.
+        assert host_api_dispatch_call(db, mut rt, "schedules", "create", "{\"id\":\"sch-sweep\",\"name\":\"Sweep\",\"prompt\":\"hi\",\"cron\":\"0 * * * *\",\"projectId\":\"p1\"}") is .Ok { .. }
+        let _ = host_db_create_schedule_run(
+            db,
+            HostCreateScheduleRunInput {
+                run_id: "srun-orphan-1",
+                schedule_id: "sch-sweep",
+                trigger: "manual",
+                scheduled_for: 1000,
+                agent_id: .None,
+                runtime_id: .Some("acp"),
+                cwd: .None,
+                at: 1000,
+            },
+        )?
+        assert host_db_has_running_schedule_run(db, "sch-sweep")?
+        host_db_sweep_orphaned_runs(db, "host_restarted", 2000)?
+        assert !host_db_has_running_schedule_run(db, "sch-sweep")?
 
         assert host_api_dispatch_call(db, mut rt, "fake", "op", "{}") is .Err { problem_code: .Some("unknown_op"), .. }
         assert host_api_dispatch_call(db, mut rt, "auth", "status", "123") is .Err { problem_code: .Some("invalid_args"), .. }
