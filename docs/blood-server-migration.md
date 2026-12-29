@@ -3,7 +3,8 @@
 **当前目标是把 Yuki 服务端整体迁移到 Blood。** 接手新一轮开发时，先读[第三阶段原生服务端计划](#native-server)。验收以生产入口、状态归属、旧实现退出和功能等价为准。第二阶段的 Wasm 规则和回放用例作为已有基础。
 
 - [第三阶段 · 将 Yuki 服务端迁移到 Blood（N0–N7）](#native-server)
-- [第三阶段开发提示词](#native-prompt)
+- [两条开发线的分工、接口与集成](#native-parallel)
+- [A 线开发提示词](#native-prompt-a) · [B 线开发提示词](#native-prompt-b)
 - [第二阶段执行计划 P0 到 P6](#roadmap)
 - [第二阶段 P0 到 P6 开发提示词](#phase-two)
 - [MCP 和 Skills 管理计划与兼容性验收](#machine-library)
@@ -22,7 +23,7 @@
 
 **最终目标是让 Blood 原生程序成为 Yuki 的服务端主进程。** 从启动、连接客户端、读写数据库、运行会话和任务，到远端执行、恢复与退出，业务生命周期由 Blood 管理。只使用原生 ACP Agent 的机器，最终应能在不启动 Node.js 主机的情况下完成一轮聊天和一项任务。需要 OAR 或 JS 插件时按需启动适配进程，停止该进程不应影响其他运行时的会话。
 
-本文是开发计划。**开工时才从最新 `origin/main` 创建专用开发分支**，建议名 `blood-native-server`。在该分支集成完整模块，可拆成多个可审查的提交。先读本章和[开发提示词](#native-prompt)，不要把手册分支作为代码基线。下文用 N0–N7 表示第三阶段的 P0–P7，与[第二阶段的 Wasm 计划](#roadmap)区分。
+本文是开发计划。**开工时才从最新 `origin/main` 创建专用开发分支**，建议名 `blood-native-server`。两条开发线向该分支集成完整模块，可拆成多个可审查的提交。先读[并行分工](#native-parallel)和[各自的开发提示词](#native-prompt)，不要把手册分支作为代码基线。下文用 N0–N7 表示第三阶段的 P0–P7，与[第二阶段的 Wasm 计划](#roadmap)区分。
 
 ### 最终运行结构
 
@@ -46,7 +47,7 @@ nsh 客户端 → 现有直连 / Relay → Blood Host
 
 ### 全服务端的范围
 
-按 [#458 合入后的主线 `e46ddc37`](https://github.com/zzy7517/Yuki/tree/e46ddc37857031341ba4b5e9e1d6d634b9ea5dd8) 清点下面 13 个目录的 `src/**/*.ts`（含直属文件，排除 `.d.ts`），共 **622 个文件、207,172 行**。这是要核对的范围，包含保留项，不是承诺删除的行数。首批的 54 个文件已包含其中。另查 `.mjs`、SQL 迁移、生成入口、脚本、安装包、CI 和目录外调用方，不能用这张表代替依赖检查。
+按 [#458 合入后的主线 `e46ddc37`](https://github.com/zzy7517/Yuki/tree/e46ddc37857031341ba4b5e9e1d6d634b9ea5dd8) 清点下面 13 个目录的 `src/**/*.ts`（含直属文件，排除 `.d.ts`），共 **622 个文件、207,172 行**。这是要核对的范围，包含保留项，不是承诺删除的行数。A 线首批的 54 个文件和 B 线首批的 87 个文件已包含其中。另查 `.mjs`、SQL 迁移、生成入口、脚本、安装包、CI 和目录外调用方，不能用这张表代替依赖检查。
 
 | 路径                                                                                    | 文件 | TS 行数 | 最终交付                                         |
 | --------------------------------------------------------------------------------------- | ---: | ------: | ------------------------------------------------ |
@@ -58,13 +59,84 @@ nsh 客户端 → 现有直连 / Relay → Blood Host
 | `packages/machine-library`、`packages/mcp-bridge`                                       |   37 |  13,340 | MCP、Skills、工具桥和资源归属                    |
 | `apps/relay`、`apps/relay-cloudflare`、`packages/relay-core`、`packages/relay-contract` |   18 |   3,904 | 单独核对中继部署、协议与 Worker 保留项           |
 
-### 首批 N0–N3 · 直接接管会话执行
+<a id="native-parallel"></a>
+
+### 两条开发线同时开工
+
+**A 负责服务端核心与 Agent 执行，B 负责机器与基础服务。** N0–N7 用于查找交付要求。双方在 N0 约定接口后，A 开始 N1–N3，B 同时开始 N5、N6。B 可以直接用临时仓库、模拟运行时和隔离配置开发并测试完整业务流程，无需等 A 做完会话引擎。
+
+| 交付节点    | A · `blood-server-core`                                 | B · `blood-machine-services`                                      | 合到 `blood-native-server` 后一起验证                                                              |
+| ----------- | ------------------------------------------------------- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| N0 共同基线 | 提交原生入口、公共类型、事务接口、构建和测试入口        | 提供机器、工作区、资源库的成功与失败样本，验证可独立编译和调用    | 两边使用同一基线 SHA、同一份接口定义和相同的用例                                                   |
+| 首次连通    | N1–N2 从 Yuki 启动服务，发起会话，接收工具结果          | N5 在临时 Git 仓库创建工作区，N6 提供一项已授权的本机工具         | 从聊天启动 Agent，使用 B 创建的目录和工具，校验真实进程、文件和退出结果                            |
+| 完整业务    | N3–N4 接管会话、子会话、聊天、项目、任务、蜂群与调度    | N5 完成 SSH、Git、LayerFS、PTY、监控与记忆，N6 完成 MCP 和 Skills | 远端任务执行中断开连接，重启 Host 后接回。工具不重复执行，用量和任务各结算一次，运行中目录不会被删 |
+| 默认切换    | N5 用量、N6 插件与业务入口、N7 主进程、数据库升级与发布 | N7 机器部署、Relay、兼容旧远端、原生依赖与回滚                    | 用安装包完成原生 ACP、OAR、旧库升级、未升级远端和回滚验收，复核旧入口退出                          |
+
+#### 谁改哪些文件
+
+以下路径约定**文件改动负责人**。业务决策按下表中的接口分开。开工时从 13 个目录生成一份逐文件清单，标注 A 或 B。一个文件只由一方提交。混合文件由该负责人先拆出接口，另一方在自己的目录实现。新增目录、跨目录重命名和未列明的调用方在首次修改前补入清单。
+
+- **A 的范围**。`apps/host/src/` 下的启动、鉴权、数据库、Wire、`sessions/`、`local-daemon/`、`conversations/`、`tasks/`、`swarms/`、`schedules/`、项目、用量与扩展入口。负责 `packages/host-core`、`packages/runtimes`、`packages/remote-protocol`，以及 `apps/remote/src/daemon/` 下的 `session-*.ts`、`records.ts`、计划调度和会话权限。下文 54 个文件的 N0–N3 清单由 A 逐项交付。
+- **B 的范围**。`apps/host/src/` 下的 `machine*.ts`、`places.ts`、`git*.ts`、`layerfs-*.ts`、`devbox/`、`ssh/`、`terminal/`、`relay/`、`memory/` 和 `plugins/memory-log/`。负责 `packages/places`、`packages/reposcan`、`packages/machine-library`、`packages/mcp-bridge`、两个 Relay 应用及其核心和契约包。负责执行端的机器与工作区 RPC、`mcp-bridges.ts`、监控、传输和部署。B 的第一份清单至少覆盖 `reposcan` 和 `machine-library` 全部 87 个生产 TS 文件，再加上上述机器服务与调用方。
+- **共享入口由 A 集成**。包括 `native/server/` 的主入口、包清单与公共类型、Host 和 daemon 的装配、数据库迁移注册、根构建脚本、CI 与生成产物。B 维护机器服务的 Blood 源码、模块测试和迁移内容，提交注册需求和测试样本。涉及公共文件时由 A 在集成分支合入，禁止双方各改一份生成文件。
+- **两个易混目录**。`tasks/cleanup.ts` 和 `tasks/layerfs-reclaim.ts` 由 A 拆出任务资格与锁，B 实现工作区检查和实际回收。`ssh/session-*.ts` 由 B 维护传输适配，A 维护恢复与提交规则。浏览器相关文件沿用延期决定，只核对现有调用兼容性。
+
+#### 生成两条线的文件清单
+
+在仓库根目录用 Bash 运行。将 `base` 换成实际开工基线，按制表符分隔输出负责人和路径。在 `e46ddc37` 上，A 负责核对 419 个文件，B 负责 203 个，合计 622 个。文件数用于查漏，不能推算工期或完成度。默认由 A 归类新增和未匹配文件，开工时复核例外、延期项和目录外调用方。
+
+```bash
+base=e46ddc37
+git ls-tree -r --name-only "$base" -- \
+  apps/{host,remote,relay,relay-cloudflare}/src \
+  packages/{host-core,places,runtimes,remote-protocol,reposcan,machine-library,mcp-bridge,relay-core,relay-contract}/src |
+while IFS= read -r path; do
+  case "$path" in
+    *.d.ts) continue ;;
+    *.ts) ;;
+    *) continue ;;
+  esac
+  case "$path" in
+    apps/host/src/devbox/*|apps/host/src/ssh/*|apps/host/src/terminal/*|apps/host/src/relay/*|\
+    apps/host/src/memory/*|apps/host/src/plugins/memory-log/*|apps/host/src/machine*.ts|\
+    apps/host/src/places.ts|apps/host/src/git*.ts|apps/host/src/layerfs-*.ts) owner=B ;;
+    apps/remote/src/monitor/*|apps/remote/src/relay*.ts|apps/remote/src/mcp-shim.ts|\
+    apps/remote/src/daemon/machine-rpc.ts|apps/remote/src/daemon/work*-rpc.ts|\
+    apps/remote/src/daemon/mcp-bridges.ts|apps/remote/src/daemon/daemon-monitor.ts) owner=B ;;
+    apps/relay*/*|packages/places/*|packages/reposcan/*|packages/machine-library/*|\
+    packages/mcp-bridge/*|packages/relay-*/*) owner=B ;;
+    *) owner=A ;;
+  esac
+  printf '%s\t%s\n' "$owner" "$path"
+done
+```
+
+#### 开工时先约定五个接口
+
+优先复用 [MachineWork](../apps/host/src/machine-work.ts)、[远端协议](../packages/remote-protocol/src/index.ts) 和[资源库](../packages/machine-library/src/index.ts) 已有字段。下表只约定语义。新增字段先在集成分支提交兼容定义和样例，双方同步同一提交后再依赖它。跨模块不共享可写对象、内部表或进程句柄。
+
+| 接口       | A 提供或决定                                           | B 提供或决定                                               | 双方共用的失败用例                                           |
+| ---------- | ------------------------------------------------------ | ---------------------------------------------------------- | ------------------------------------------------------------ |
+| 机器与会话 | 机器、运行与会话标识、已提交游标、是否接回             | 连接代次、可用性、能力、重试原因与有序传输                 | 旧连接迟到不能取代新会话，缺口不能静默跳过                   |
+| 工作区     | 任务及运行归属、创建或清理请求、独占锁与撤销           | 目录身份、实时占用、保留项、执行结果或拒绝原因             | 等待期间目录被重新认领，旧请求不能删除，失败不能释放别人的锁 |
+| 工具与资源 | 身份、授权范围、审批结果、调用 ID 与取消信号           | 按机器解析 MCP 和 Skills，管理服务与链接，返回实际可用资源 | 远端断开不能改写本机，重复应答不能再次执行工具               |
+| 记忆与用量 | 已提交消息标识、授权项目范围与预算，独占转录和计费事务 | 在授权范围内检索与索引，按已提交标识推进记忆进度           | 事务回滚不索引，重放不重复计费，跨项目同名数据不泄露         |
+| 存储与发布 | 产品库连接、事务边界、迁移顺序与版本协商               | 领域表读写逻辑、远端独立资源库及部署产物                   | 升级中断后原库仍能打开，新旧实例不争抢写入权                 |
+
+#### 两人如何持续集成
+
+1. **先交换可执行样例**。A 用可控的机器服务替身跑聊天与任务，B 用可控的调用方跑真实目录、进程和隔离数据库。双方把同一组输入、结果、错误和禁止发生的副作用用于替身与真实实现。替身只进测试。
+2. **每条完整路径就绪后立即集成**。A、B 的变更先合入 `blood-native-server`，再各自同步集成分支。第一次连通必须走真实 Blood 进程和双方代码。接口不兼容时先修接口与样例，不能用第二套业务分支兜底。
+3. **逐项验收并删除旧实现**。每次交付写明基线与候选 SHA、旧入口、新调用路径、删掉的符号、保留项、实测结果及回滚办法。A 验证 B 的服务在真实会话中生效，B 验证 A 的取消、重试和恢复不会重复操作资源。只有替身通过的条目标为未集成。
+4. **统一发布**。双方完成 N7 和[统一验收](#native-acceptance)，从集成分支向 `main` 提交整体验收结果。任何一条线仍依赖旧业务主流程时，列明未完成范围，不宣称服务端已迁完。
+
+### A 线首批 N0–N3 · 直接接管会话执行
 
 用户从 Yuki 发起普通聊天或任务，Agent 接收输入、执行经授权的工具、持续输出。主机断开再接入后，从已提交的位置继续读，最终只有一份转录和账单。**只完成原生编译、接通 ACP、迁移几个判断或增加测试，均不算完成第一批。**
 
 在包含 [#458](https://github.com/zzy7517/Yuki/pull/458) 改动的实施分支上工作。记录实际基线 SHA，先读[会话设计](subsystems/sessions.md)、[任务与单聊共用执行流程](adr/0002-task-conversations.md)、[运行中插话](adr/0001-default-steer-while-running.md)、[OAR 接入](oar-coverage.md)和[本机与 SSH 会话](subsystems/ssh-hosts.md)。[工具链与仓库规范](#setup)继续适用。开工时将新增、改名和删除的文件列入差异。
 
-**N0–N3 首批清单共 54 个生产 TS 文件，18,400 行。** 前六行覆盖 `apps/host/src/sessions/` 全部 43 个文件，省略 `.ts`。后两行覆盖本地代理和执行端的会话路径。行数含注释和空行，用于防止漏项。列出的文件要逐一审阅，协议声明、SDK 调用等保留项须说明理由。
+**A 线 N0–N3 首批清单共 54 个生产 TS 文件，18,400 行。** 前六行覆盖 `apps/host/src/sessions/` 全部 43 个文件，省略 `.ts`。后两行覆盖本地代理和执行端的会话路径。行数含注释和空行，用于防止漏项。列出的文件要逐一审阅，协议声明、SDK 调用等保留项须说明理由。
 
 | 职责         | 文件                                                                                                                                                                                  |  行数 | 交付时谁负责                                                            |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----: | ----------------------------------------------------------------------- |
@@ -108,13 +180,23 @@ git ls-tree -r --name-only "$base" -- apps/host/src/{sessions,local-daemon} apps
 
 ### N0 · 建立原生工程和可重复基线
 
-准备独立工作树时，先在现有仓库根目录执行以下步骤。已有开发分支时沿用该分支，先核对基线和未合入改动。安装工具链见[安装与验证](#setup)，保留主线锁定版本，编译器升级单独评估。
+正式开工时由 A 在仓库根目录创建集成工作树。以下命令假设分支和目录尚不存在。已有分支先核对基线和未合入的改动，沿用现有工作树。安装工具链见[安装与验证](#setup)，保留主线锁定版本，编译器升级单独评估。
 
 ```bash
 git fetch origin main
 git worktree add --no-track -b blood-native-server ../yuki-blood-native origin/main
-cd ../yuki-blood-native
-git rev-parse HEAD
+git -C ../yuki-blood-native rev-parse HEAD
+```
+
+A 在集成工作树提交公共接口、构建入口和双方认可的样例后，记录该提交 SHA。两人各自在 Bash 中输入同一 SHA，再**只执行自己负责的建树命令**。若在不同机器上开发，A 先发布公共基线，B 获取后再建树。双方核对工作树的初始 HEAD 一致。
+
+```bash
+read -r -p "公共基线 SHA " base
+git rev-parse --verify "$base^{commit}"
+# A 在原仓库根目录执行
+git worktree add --no-track -b blood-server-core ../yuki-core "$base"
+# B 在原仓库根目录执行
+git worktree add --no-track -b blood-machine-services ../yuki-machines "$base"
 ```
 
 下面用已有的 transport 包验证本机原生编译链。它的 `main` 只返回 0，通过只说明工具链工作。真正的服务程序建议放在 `native/server/`，用自己的 `package.blood`、主入口和测试，不把服务端 I/O 编进现有零导入 Wasm 包。
@@ -133,7 +215,7 @@ cp -R native/transport "$work/probe"
 
 - [ ] 用真实可执行程序在临时目录打开 SQLite，完成事务、回滚、重启重读和旧库升级失败测试。验证本地套接字、异步读写、计时器、子进程双向管道、取消和退出回收。逐项记录使用的系统库、FFI、链接参数和分发依赖。不得读写真实用户目录。
 - [ ] 固定 Node、Blood、操作系统、架构、Agent 版本、夹具和基线 SHA。测量原服务端从启动到可接收请求、首条有效事件、并发运行和关闭后的资源。后面每阶段沿用同一组场景。
-- [ ] 同步划分源码归属。基础设施负责人维护入口、协议与构建，执行负责人维护 ACP/OAR，Session 负责人维护生命周期、存储与回放，验收负责人保留独立的旧版基线。可以并行开发，生产入口和生成文件只由一人集成。
+- [ ] 按[并行分工](#native-parallel)确认文件和事务归属。A、B 各自保留基线回放和真实集成测试，A 统一维护生产入口、公共协议和生成文件。
 
 ### N1 · 让 Yuki 真正连上 Blood 服务
 
@@ -180,20 +262,20 @@ pnpm exec vitest run \
 
 ### N4–N7 · 从会话扩展到完整服务端
 
-第一批开发期间即可对照主线整理后续模块的基线、依赖和回放。N4、N5、N6 在会话与事务接口稳定后可并行。每项沿用首批的逐文件清单、完整切换和删除要求。N7 负责把已验收的模块装配成默认主机。
+A 推进会话执行与 N4 时，B 从共同基线并行交付 N5 机器服务和 N6 资源库。每项沿用逐文件清单、完整切换和删除要求。N7 由 A 负责主机切换，B 负责部署与兼容验收。
 
-#### N4 · 任务、项目与调度
+#### N4 · A 负责任务、项目与调度
 
 - [ ] 从 [Task](subsystems/tasks.md)、[计划](subsystems/schedules.md) 和会话调用方追到实际状态写入处。接管项目与目录映射、聊天参与者、任务看板、依赖、队列、派发、提醒、人工答复、重跑、取消、结算和清理。主线已有的协作与蜂群模式必须保留。
 - [ ] 用一条多依赖任务验证阻塞、唤醒、人工答复、运行中断、服务重启、子任务归并和最终结算。异步操作返回时复查运行归属与依赖。手动与自动清理并发时只有持锁者能释放。保留高扇入基准，复现[事故 131](https://github.com/zzy7517/Yuki/blob/e46ddc37857031341ba4b5e9e1d6d634b9ea5dd8/postmortem/131-cleanup-lock-and-layerfs-ghost-recheck.md)。
 
-#### N5 · 执行机器、工作区与数据服务
+#### N5 · B 负责执行机器、工作区与记忆，A 负责用量
 
 - [ ] **机器与远端执行**。接管机器注册、SSH 配置、部署、直连、重试、接回、PTY、进程树与资源统计。验证 Mac 直连 Devbox、断开 SSH 后续跑、独立 Devbox Host 经 Relay 接入手机。区分远端 daemon 和可独立接受配对的 Host。真实 SSH 与手机验证单独记证据。
 - [ ] **Git 与工作区**。覆盖发现、索引、分支、比较、工作树、LayerFS 创建及回收。沿实际执行入口核对文件、未跟踪及忽略项。删除前重新读取占用与保留规则，不能靠扫描时的快照删除用户目录。
 - [ ] **用量与记忆**。按[记忆设计](subsystems/memory.md)迁移日志、授权范围、增量同步、召回、预算和清理。计价与重置遵循原语义。用跨项目同名数据、回滚和重放证明权限不扩大、进度不跳过、费用不重复。
 
-#### N6 · 机器资源库、工具与扩展
+#### N6 · B 负责机器资源库，A 负责业务扩展
 
 - [ ] 执行 [MCP 与 Skills 的 L0–L3](#machine-library)。本阶段将完整资源管理流程接入 Blood 服务端，复用已迁规则，按机器隔离配置与数据库。撤回失败、用户手改、软链接竞争和生效工具列表全部对照。不能只交付配置解析器。
 - [ ] 清点渠道、协作、订阅、工件、附件、资料与插件入口。Blood 负责业务路由、能力、生命周期和结果归属。保留 JS 插件调用边界，验证一个插件失败不终止其他会话。浏览器实现仍排除，调用它的工具权限和路由必须继续工作。
@@ -204,6 +286,8 @@ pnpm exec vitest run \
 - [ ] 切换数据库前停止旧写入，排空或隔离旧代会话，验证备份可恢复。迁移失败不发布新服务。成功后核对行数、关联、游标及旧客户端行为。旧版本读不了新库时，先提供可验证的降级或数据转换方案，禁止用旧备份直接覆盖升级后新增的数据。
 - [ ] 桌面包逐架构检查签名、公证、安装后首次启动及升级。Linux 检查实际 libc 下限。若 SSH 远端随包增加原生文件，先提交版本协商、平台选择、校验、缓存与原子回滚方案并更新部署测试。保留未升级远端的两文件通道及中继体积约束。
 - [ ] 验证安装后的默认入口就是 Blood。关闭 Node Host 自动启动，在没有 OAR 和插件需求的机器上完成聊天、任务、重启与恢复。再按需启动 SDK，终止其适配进程，确认其他会话继续。列出实际进程树、保留的 TS 服务和运行原因，清除已不再需要的启动器、打包项、依赖和回退开关。
+
+<a id="native-acceptance"></a>
 
 ### 统一验收与回滚
 
@@ -219,24 +303,49 @@ pnpm exec vitest run \
 
 <a id="native-prompt"></a>
 
-### 给第三阶段开发者的提示词
+### 给两位开发者的独立提示词
+
+<a id="native-prompt-a"></a>
+
+#### A · 服务端核心与 Agent 执行
 
 ```text
-目标是把 Yuki 服务端整体迁到 Blood 原生进程。先读 docs/blood-server-migration.md 的
-「第三阶段 · 将 Yuki 服务端迁移到 Blood」。如果 main 中没有手册，用
-git show origin/blood-migration-guide:docs/blood-server-migration.md 读取。
-到实际开工时，从最新 origin/main 建立专用开发分支。遵守仓库规范，只在独立工作树开发。
+你负责 Yuki Blood 原生服务端的 A 线。先读 docs/blood-server-migration.md 第三阶段的
+「两条开发线同时开工」、N0–N7 和统一验收。若代码树缺少手册，执行
+git show origin/blood-migration-guide:docs/blood-server-migration.md 读取。遵守仓库规范。
+正式开工时从最新 origin/main 建立 blood-native-server，已有分支则沿用。
+负责公共契约、构建与集成。与 B 约定五个接口，提交共享基线和可执行样例。
+从该提交建立自己的 blood-server-core 工作树，把基线 SHA 和样例交给 B。
 
-先记录基线和全量目录清单，按入口、状态归属、调用方、待删符号和对照测试逐项列账。
-首批连续完成 N0–N3。交付原生服务、真实 ACP 和 OAR 两条驱动、聊天和任务共用的完整
-会话流程、持久化和故障恢复。编译成功、原型、单个 Agent 演示都只是中间结果。
-继续完成 N4–N7，直到 Blood 接管主机启动、业务状态、事务、远端执行和发布链路。
-客户端保持 nsh。Node 仅承担确实依赖 JS 的适配职责。浏览器内部实现暂不动。
+按 54 文件清单做完 N1–N3 的真实 ACP 与 OAR、聊天与任务、子会话、事务和断线恢复。
+继续完成 N4 的项目、任务、蜂群与调度，N5 用量、N6 业务扩展和 N7 主机与数据库切换。
+你决定运行、授权、清理资格和结算。通过 B 的接口访问机器、目录、工具和记忆。
+先用替身独立验证，再从实际聊天入口调用 B 的工作区和工具。不要等两线全部做完才联调。
 
-每个模块先以旧版回放锁定行为，再切换生产入口，删除已替换的旧代码和无用依赖。
-给出禁用旧入口后仍能走通的证据。保留 SDK 与不支持平台的理由必须具体到文件和调用方。
-禁止双写、重复执行业务动作、擅改用户配置或用真实数据测试。不要以新增行数报告完成度。
-交付报告列出每项完成状态、未验证项、实测差异、已删符号、进程树、CI 和回滚证据。
+每项沿生产调用链替换并删除旧实现，提供禁用旧入口后的对照证据。只用隔离数据测试。
+将变更集成到 blood-native-server，附上进程树、功能差分、性能、平台、回滚及剩余入口。
+原型、替身或部分规则通过只记为阶段进展。不能直接合入 main。
+```
+
+<a id="native-prompt-b"></a>
+
+#### B · 机器与基础服务
+
+```text
+你负责 Yuki Blood 原生服务端的 B 线。先读 docs/blood-server-migration.md 第三阶段的
+「两条开发线同时开工」、N5–N7、L0–L3 与统一验收。若代码树缺少手册，执行
+git show origin/blood-migration-guide:docs/blood-server-migration.md 读取。遵守仓库规范。
+正式开工时和 A 确认 blood-native-server 的公共基线 SHA、五个接口及样例，
+从同一提交建立独立 blood-machine-services 工作树。不要另建 Host、调度器或产品库写入入口。
+
+立即开始机器与工作区、MCP 与 Skills 两条完整路径。用隔离仓库、临时 HOME 和本地工具，
+交付创建工作区、按机器发现与分配工具、调用、撤回和安全清理。同步推进 SSH、LayerFS、
+PTY、资源统计、记忆、Relay 和部署。运行中禁止清理，远端故障不能回落到本机执行。
+B 维护连接与资源归属，A 维护会话恢复与业务结算。公共接口变更交由 A 统一集成。
+
+首条路径就绪就接上 A 的真实聊天与任务入口。验证 SSH 断开、重接、重复调用和旧代退出。
+每项沿生产调用链替换并删除旧实现，列明已删符号、保留项、旧入口禁用证据、功能差分、
+性能、平台、回滚和未验证项。向 blood-native-server 交付，不直接合入 main。
 ```
 
 <a id="architecture"></a>
