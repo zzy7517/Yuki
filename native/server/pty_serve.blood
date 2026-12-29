@@ -473,6 +473,21 @@ priv fn pty_serve_finalize(
     0
 }
 
+@derive(Copy)
+priv enum PtyServeAfterExit {
+    Finish
+    Drain
+    Wait
+}
+
+priv fn pty_serve_after_exit(eof: bool, drained_bytes: u64, elapsed_ns: u64) -> PtyServeAfterExit {
+    // A background writer can keep every drain batch nonempty after the leader exits.
+    if eof || elapsed_ns >= PTY_SERVE_POST_EXIT_DRAIN_NS {
+        return .Finish
+    }
+    if drained_bytes > 0 { .Drain } else { .Wait }
+}
+
 priv fn pty_serve_run_session(
     move pty: PtySession,
     mut stdin_buf: std.bytes.Bytes,
@@ -634,14 +649,10 @@ priv fn pty_serve_run_session(
 
         // 4. Decide whether all output is drained and exit status is settled.
         if exit_code is .Some(_) {
-            if pty_eof {
-                return pty_serve_finalize(move pty, exit_code, move poll_opt, master_watched)
-            }
-            if drained_bytes > 0 {
-                continue
-            }
-            if std.sys.Clock.now() >= exited_at_ns + PTY_SERVE_POST_EXIT_DRAIN_NS {
-                return pty_serve_finalize(move pty, exit_code, move poll_opt, master_watched)
+            match pty_serve_after_exit(pty_eof, drained_bytes, std.sys.Clock.now() - exited_at_ns) {
+                .Finish => return pty_serve_finalize(move pty, exit_code, move poll_opt, master_watched),
+                .Drain => continue,
+                .Wait => (),
             }
         } else if pty_eof {
             if std.sys.Clock.now() >= eof_at_ns + PTY_SERVE_EOF_EXIT_WAIT_NS {
@@ -845,6 +856,15 @@ pub fn pty_serve_cli(
 }
 
 // ---------------------------------------------------------------- Unit tests
+
+test "pty_serve continuous background output cannot postpone the leader exit deadline" {
+    let deadline = PTY_SERVE_POST_EXIT_DRAIN_NS
+    assert pty_serve_after_exit(false, 4096, deadline - 1) is .Drain
+    assert pty_serve_after_exit(false, 4096, deadline) is .Finish
+    assert pty_serve_after_exit(false, 4096, deadline + 1) is .Finish
+    assert pty_serve_after_exit(false, 0, deadline - 1) is .Wait
+    assert pty_serve_after_exit(true, 4096, 0) is .Finish
+}
 
 test "pty_serve base64 roundtrips empty, padding lengths, control bytes, and UTF-8" {
     let cases: Vec<str> = ["", "a", "ab", "abc", "hello\x03\r\n", "32 119\r\n尾"]

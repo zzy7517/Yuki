@@ -928,7 +928,38 @@ UPDATE session SET agent_id = 'missing-agent';
         downgradeSafe: false,
         snapshotMatched: false,
       });
-      expect(existsSync(snapPath)).toBe(true);
+      const baseline = readFileSync(snapPath, "utf8").trim();
+      const snapshot = parseJsonRecord(baseline);
+      const expected = computeExpectedMigrationsDigest();
+      expect(snapshot).toMatchObject({
+        migrationCount: expected.count,
+        latestMigrationId: expected.latestId,
+        latestMigrationSha256: expected.latestSha256,
+      });
+      const invalidPath = `${workDir}/invalid.snapshot.json`;
+      for (const invalid of [
+        baseline.slice(0, -1),
+        `${baseline}{}`,
+        JSON.stringify({ ...snapshot, latestMigrationId: "other" }),
+        JSON.stringify({ ...snapshot, latestMigrationSha256: "other" }),
+      ]) {
+        writeFileSync(invalidPath, invalid);
+        const rejected = spawnSync(
+          bloodServerBin,
+          [
+            "db-check",
+            "--db",
+            dbPath,
+            "--migrations-dir",
+            migrationsDir,
+            "--snapshot",
+            invalidPath,
+          ],
+          { cwd: repoRoot, env: bloodEnv(), encoding: "utf8" },
+        );
+        expect(rejected.status, rejected.stdout).toBe(1);
+        expect(rejected.stdout).not.toContain('"downgradeSafe":true');
+      }
 
       // Candidate writes "During" with unchanged schema -> db-check MUST pass and preserve [Before, During]!
       {

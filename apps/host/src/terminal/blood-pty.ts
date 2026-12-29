@@ -105,6 +105,7 @@ export function openBloodPty(
   const state = new Uint32Array([0, 0, input.cols, input.rows]);
   const decoder = new TextDecoder("utf-8");
   let spawned = false;
+  let spawnFailed = false;
   let lineBuffer = "";
 
   const deliverExit = (code: number | null): void => {
@@ -167,7 +168,10 @@ export function openBloodPty(
       return;
     }
     if (type === "error") {
-      if (!spawned) {
+      if (!spawned && !spawnFailed) {
+        // The helper waits for a new frame after a framing error. Host only sends one spawn.
+        spawnFailed = true;
+        proc.stdin.end();
         input.onData(`could not start ${input.file}\r\n`);
       }
       return;
@@ -204,7 +208,7 @@ export function openBloodPty(
       lineBuffer = "";
       handleLine(tailLine);
     }
-    deliverExit(null);
+    deliverExit(spawnFailed ? 127 : null);
   });
 
   sendJson({

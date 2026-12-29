@@ -32,14 +32,24 @@ it.each(["claude", "codex"])(
   "keeps new Leader messages across independent restricted %s sessions, and keeps project scope separate",
   async (runtimeId) => {
     const calls: string[] = [];
-    const runtime = runtimeOf(runtimeId, (turn) => {
-      calls.push(turn.input);
+    const observations: string[] = [];
+    const allowObservation = Promise.withResolvers<void>();
+    const runtime = runtimeOf(runtimeId, async (turn) => {
       if (turn.input.startsWith("You are a memory processor.")) {
-        const fact = turn.input.includes("project-marker")
-          ? "A prefers squash"
-          : "user prefers Chinese";
-        turn.say(`<observations>\n* ${fact}\n</observations>`);
-      } else if (turn.input.startsWith("Reply with exactly")) {
+        observations.push(turn.input);
+        await allowObservation.promise;
+        const facts: string[] = [];
+        if (turn.input.includes("project-marker: squash here")) {
+          facts.push("* A prefers squash");
+        }
+        if (turn.input.includes("Always use Chinese")) {
+          facts.push("* user prefers Chinese");
+        }
+        turn.say(`<observations>\n${facts.join("\n")}\n</observations>`);
+        return;
+      }
+      calls.push(turn.input);
+      if (turn.input.startsWith("Reply with exactly")) {
         turn.say("YUKI_OK");
       } else {
         turn.say("done");
@@ -57,6 +67,11 @@ it.each(["claude", "codex"])(
       await world.follow(`conversations.${id}`);
       expect(world.ops()).toContain("conversations.setMemory");
       const memory = world.host.product.memory;
+      const flush = async (): Promise<void> => {
+        await memory.flush();
+        // A scheduled flush may already own the batch when flush() returns.
+        await until(() => memory.view().pending === 0, "memory queue to drain");
+      };
       const ask = async (
         conversationId: string,
         text: string,
@@ -91,11 +106,10 @@ it.each(["claude", "codex"])(
       ).toEqual({ ok: true });
       await ask(id, "Always use Chinese");
       expect(memory.view().pending).toBe(1);
-      await memory.flush();
+      allowObservation.resolve();
+      await flush();
       expect(memory.view()).toMatchObject({ status: "idle", pending: 0 });
-      const observer = calls.find((p) =>
-        p.startsWith("You are a memory processor."),
-      );
+      const [observer] = observations;
       expect(observer).toContain("Always use Chinese");
       expect(observer).not.toContain("before-enabled");
       const { project } = await world.call<ProjectResults["create"]>(
@@ -119,7 +133,7 @@ it.each(["claude", "codex"])(
       assert.isDefined(reply);
       await world.settled(reply.conversationId, reply.id, "done");
       expect(calls.at(-1)).toContain("user prefers Chinese");
-      await memory.flush();
+      await flush();
       expect(memory.view().pending).toBe(0);
       // Local memory (Mastra) injects once on a fresh session; subsequent turns on the same live
       // session do not re-inject the full Past preferences block.
@@ -131,13 +145,18 @@ it.each(["claude", "codex"])(
         conversationId: projectChat,
       });
       await ask(projectChat, "Fresh session project rules?");
+      // Let the observer finish between the reply and the prompt assertion.
+      await flush();
       expect(calls.at(-1)).toContain("A prefers squash");
       expect(calls.at(-1)).toContain("user prefers Chinese");
       await ask(id, "What do I prefer?");
+      await flush();
+      expect(calls.at(-1)).toContain("What do I prefer?");
       expect(calls.at(-1)).not.toContain("A prefers squash");
       const worker = await world.agent("Worker", runtimeId);
       const workerChat = await world.workerChat(project.id, worker.id);
       const beforeRead = calls.length;
+      const observationsBeforeRead = observations.length;
       const personal = await inspect(id);
       const saved = await inspect(projectChat);
       expect(personal.text).toContain("user prefers Chinese");
@@ -145,6 +164,7 @@ it.each(["claude", "codex"])(
       expect(saved.text).toContain("A prefers squash");
       expect(saved.text).not.toContain("user prefers Chinese");
       expect(calls).toHaveLength(beforeRead);
+      expect(observations).toHaveLength(observationsBeforeRead);
       await refused(inspect(workerChat.id), "memory_scope");
       await refused(inspect(id, 0), "invalid_page");
       await ask(workerChat.id, "Which conventions apply?");
@@ -252,6 +272,7 @@ it.each(["claude", "codex"])(
         world.call("conversations", "setMemory", { enabled: true }),
       ).rejects.toThrow();
     } finally {
+      allowObservation.resolve();
       await world.stop();
     }
   },

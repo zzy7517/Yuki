@@ -39,7 +39,8 @@ import {
   type PersistedNativeChild,
 } from "./native-children";
 import { Children } from "./children";
-import { sessionCommands } from "./commands";
+import { executeGoalCommand, sessionCommands } from "./commands";
+import { UnavailableError as Unavailable } from "./failure";
 import { sessionTitle } from "./title";
 import { SessionContext, type ContextSaved } from "./context";
 import type { ChargedBaseline, UsageDelta } from "../usage/counters";
@@ -82,19 +83,7 @@ export interface SessionTools {
   close(): Promise<void>;
 }
 
-/**
- * The runtime could not be opened or could not take the turn: not installed, not signed in, or it failed to start.
- *
- * One with a `cause` wraps what the runtime said after a colon ("… could not open the session: spawn … ENOENT"):
- * those words are for the host's log, not for a timeline. One without is a sentence of the host's own.
- */
-export class Unavailable extends Error {
-  readonly code = "unavailable" as const;
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
-    this.name = "Unavailable";
-  }
-}
+export { UnavailableError as Unavailable } from "./failure";
 
 /** The runtime's process ended between turns: the session must be opened again. */
 export class Gone extends Error {
@@ -902,60 +891,19 @@ export class Live {
         throw new Unavailable(outcome.reason);
       }
     }
-    const command = argument.toLowerCase();
-    if (command === "clear") {
-      check(await goal.clear());
-      return { controlText: "Goal cleared" };
-    }
-    if (!command || command === "pause" || command === "resume") {
-      check(await goal.read());
-      const current = this.nativeGoal();
-      if (!current) {
-        return { controlText: "No goal set" };
-      }
-      let status = current.status;
-      if (command) {
-        status = command === "pause" ? "paused" : "active";
-        check(
-          await goal.set({
-            objective: current.objective,
-            status,
-            ...(current.tokenBudget !== undefined &&
-            current.tokenBudget !== null &&
-            Boolean(current.tokenBudget)
-              ? { tokenBudget: current.tokenBudget }
-              : {}),
-          }),
-        );
-      }
-      const budget =
-        current.tokenBudget !== undefined &&
-        current.tokenBudget !== null &&
-        Boolean(current.tokenBudget)
-          ? ` · ${current.tokenBudget} tokens`
-          : "";
-      return { controlText: `${current.objective} · ${status}${budget}` };
-    }
-    const budget = /^--tokens\s+(\d+)\s+(.+)$/iu.exec(argument);
-    if (
-      /^--tokens(?:\s|$)/iu.test(argument) &&
-      (!budget ||
-        !Number.isSafeInteger(Number(budget[1])) ||
-        Number(budget[1]) < 1)
-    ) {
-      throw new Unavailable(
-        "Use /goal --tokens <positive integer> <objective>",
-      );
-    }
-    const objective = budget?.[2] ?? argument;
-    check(
-      await goal.set({
-        objective,
-        status: "active",
-        ...(budget ? { tokenBudget: Number(budget[1]) } : {}),
-      }),
-    );
-    return { objective };
+    const result = await executeGoalCommand(argument, {
+      read: async () => {
+        check(await goal.read());
+        return this.nativeGoal();
+      },
+      set: async (options) => {
+        check(await goal.set(options));
+      },
+      clear: async () => {
+        check(await goal.clear());
+      },
+    });
+    return result;
   }
 
   /** The runtime's own usage, context and session graph, while this process holds the session. */

@@ -17,6 +17,20 @@ import type { CredentialProblem, FailureClass } from "@botiverse/oar";
 import type { RunEnd } from "./fold";
 
 /**
+ * The runtime could not be opened or could not take the turn: not installed, not signed in, or it failed to start.
+ *
+ * One with a `cause` wraps what the runtime said after a colon ("… could not open the session: spawn … ENOENT"):
+ * those words are for the host's log, not for a timeline. One without is a sentence of the host's own.
+ */
+export class UnavailableError extends Error {
+  readonly code = "unavailable" as const;
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "UnavailableError";
+  }
+}
+
+/**
  * The machine an agent runs on, as a sentence names it when it is not this one (an SSH host's):
  * what the host's list calls it, or "that machine". Null for this machine.
  */

@@ -1126,7 +1126,7 @@ priv fn broker_oar_call_checked(
     method: str,
     params_json: str,
     timeout_ms: u64,
-) -> Result<(), (str, str)> needs { std.sys.Clock, std.sys.Process } {
+) -> Result<str, (str, str)> needs { std.sys.Clock, std.sys.Process } {
     let oar_res: Result<str, BrokerRpcError> = match std.mem.replace(mut drivers.oar_adapter, .None) {
         .Some(oa) => {
             let r = oa.call_rpc(method, params_json, timeout_ms)
@@ -1141,9 +1141,36 @@ priv fn broker_oar_call_checked(
         }),
     }
     match oar_res {
-        .Ok(raw) => broker_oar_reply_accepted(raw),
+        .Ok(raw) => match broker_oar_reply_accepted(raw) {
+            .Ok(()) => .Ok(raw),
+            .Err(err) => .Err(err),
+        },
         .Err(err) => .Err(("runtime_error", err.message)),
     }
+}
+
+priv fn broker_oar_goal_snapshot(
+    reply: Result<str, (str, str)>,
+) -> Result<(Option<str>, Option<str>, Option<i64>), (str, str)> {
+    let raw = match reply {
+        .Ok(r) => r,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let rb = std.bytes.Bytes.with_capacity(raw.len())
+    rb.push_str(raw)
+    let rc = std.json.Cursor.new(rb.view_of())
+    let doc_opt = try { rc.next_doc()? } catch { std.json.Bad { .. } => .None }
+    if doc_opt is .Some(doc) {
+        if acp_json_bool_or(doc, "cleared", false) {
+            return .Ok((.None, .None, .None))
+        }
+        if acp_json_opt_field(doc, "goal") is .Some(goal)
+            && acp_json_opt_str(goal, "objective") is .Some(obj)
+            && acp_json_opt_str(goal, "status") is .Some(status) {
+            return .Ok((.Some(obj), .Some(status), acp_json_opt_i64(goal, "tokenBudget")))
+        }
+    }
+    .Err(("runtime_error", "missing OAR goal snapshot"))
 }
 
 priv fn broker_session_capabilities_json(mut w: std.json.Writer) {
@@ -3039,7 +3066,7 @@ priv fn broker_handle_session_control(
                 sw.field_str("text", input)
                 sw.end_object()
                 match broker_oar_call_checked(mut drivers, "driver.steer", sw.finish(), 15_000u64) {
-                    .Ok(()) => match std.mem.take(mut session.engine) {
+                    .Ok(_) => match std.mem.take(mut session.engine) {
                         .Some(eng) => {
                             let folded: Result<str, (str, str)> = match eng.submit_input(input, .DefaultSteer, ctrl_req_id, false, now_ms) {
                                 .Steered { turn_id } => .Ok(turn_id),
@@ -3346,7 +3373,7 @@ priv fn broker_handle_session_control(
                             sw.field_str("text", htxt)
                             sw.end_object()
                             match broker_oar_call_checked(mut drivers, "driver.steer", sw.finish(), 15_000u64) {
-                                .Ok(()) => match std.mem.take(mut session.engine) {
+                                .Ok(_) => match std.mem.take(mut session.engine) {
                                     .Some(eng) => {
                                         let res: Option<str> = if eng.withdraw_hold(hold_id) {
                                             match eng.submit_input(htxt, .DefaultSteer, ctrl_req_id, false, now_ms) {
@@ -3462,7 +3489,7 @@ priv fn broker_handle_session_control(
                 pw.field_str("sessionId", host_id)
                 pw.end_object()
                 match broker_oar_call_checked(mut drivers, "driver.compact", pw.finish(), 30_000u64) {
-                    .Ok(()) => {
+                    .Ok(_) => {
                         let ctx_json = match std.mem.take(mut session.engine) {
                             .Some(eng) => {
                                 let saved = eng.context.compact_now(now_ms)
@@ -3577,28 +3604,16 @@ priv fn broker_handle_session_control(
                 } else {
                     "driver.goalClear"
                 }
-                match broker_oar_call_checked(mut drivers, driver_method, gpw.finish(), 15_000u64) {
-                    .Ok(()) => {
-                        if op == "goalSet" {
-                            session.goal = .Some(clean_obj.clone())
-                            if std.mem.take(mut session.engine) is .Some(eng) {
-                                eng.goal = .Some(clean_obj.clone())
-                                eng.goal_status = g_status.clone()
-                                eng.goal_token_budget = g_budget
-                                session.engine = .Some(move eng)
-                            }
-                        } else if op == "goalClear" {
-                            session.goal = .None
-                            if std.mem.take(mut session.engine) is .Some(eng) {
-                                eng.goal = .None
-                                eng.goal_status = .None
-                                eng.goal_token_budget = .None
-                                session.engine = .Some(move eng)
-                            }
-                        }
-                        let goal_json = match session.engine {
-                            .Some(eng) => broker_goal_json(eng.goal, eng.goal_status, eng.goal_token_budget),
-                            .None => broker_goal_json(session.goal, .None, .None),
+                let reply = broker_oar_call_checked(mut drivers, driver_method, gpw.finish(), 15_000u64)
+                match broker_oar_goal_snapshot(reply) {
+                    .Ok((objective, status, budget)) => {
+                        let goal_json = broker_goal_json(objective, status, budget)
+                        session.goal = objective.clone()
+                        if std.mem.take(mut session.engine) is .Some(eng) {
+                            eng.goal = objective
+                            eng.goal_status = status
+                            eng.goal_token_budget = budget
+                            session.engine = .Some(move eng)
                         }
                         let rseq = session.next_seq
                         session.next_seq += 1
@@ -3607,16 +3622,14 @@ priv fn broker_handle_session_control(
                         session.next_seq += 1
                         let _ = session.ring.push(resp_seq, broker_raw_response_json(session_id, resp_seq, now_ms, ctrl_req_id, "accepted"))
                         target_seq = resp_seq
-                        if op == "goalSet" || op == "goalClear" {
-                            let gw = std.json.Writer.with_capacity(goal_json.len() + 128)
-                            gw.begin_object()
-                            gw.field_u64("connGen", client.conn_gen)
-                            gw.field_str("sessionId", host_id)
-                            gw.field_str("nativeId", session_id)
-                            gw.field_raw("goal", goal_json) ?? gw.field_null("goal")
-                            gw.end_object()
-                            control_notifies.push(("session.goalUpdated", gw.finish()))
-                        }
+                        let gw = std.json.Writer.with_capacity(goal_json.len() + 128)
+                        gw.begin_object()
+                        gw.field_u64("connGen", client.conn_gen)
+                        gw.field_str("sessionId", host_id)
+                        gw.field_str("nativeId", session_id)
+                        gw.field_raw("goal", goal_json) ?? gw.field_null("goal")
+                        gw.end_object()
+                        control_notifies.push(("session.goalUpdated", gw.finish()))
                         let rw = std.json.Writer.with_capacity(goal_json.len() + 128)
                         rw.begin_object()
                         rw.field_str("kind", "accepted")
@@ -3677,7 +3690,7 @@ priv fn broker_handle_session_control(
                 sw.field_str("taskId", task_id)
                 sw.end_object()
                 match broker_oar_call_checked(mut drivers, "driver.stopTask", sw.finish(), 15_000u64) {
-                    .Ok(()) => {
+                    .Ok(_) => {
                         let (updated, ch_json) = match std.mem.take(mut session.engine) {
                             .Some(eng) => {
                                 let ok = eng.children.stop_task(session_id, task_id, now_ms)
@@ -3908,6 +3921,26 @@ priv fn broker_handle_session_control(
                 )
                 return
             }
+            // A refused cancellation leaves the turn steerable and its approvals pending.
+            if dkind == .Oar {
+                let cw = std.json.Writer.with_capacity(128)
+                cw.begin_object()
+                cw.field_str("sessionId", host_id)
+                cw.field_str("turnId", req_turn_id ?? "")
+                cw.field_bool("abort", kill_pg)
+                cw.end_object()
+                if broker_oar_call_checked(mut drivers, "driver.cancel", cw.finish(), 10_000u64) is .Err((code, reason)) {
+                    state.sessions.insert(session_id.clone(), move session)
+                    let rw = std.json.Writer.with_capacity(160)
+                    rw.begin_object()
+                    rw.field_str("kind", "rejected")
+                    rw.field_str("code", code)
+                    rw.field_str("reason", reason)
+                    rw.end_object()
+                    broker_send_result(mut state, mut client, req_id, rw.finish())
+                    return
+                }
+            }
             if std.mem.take(mut session.engine) is .Some(eng) {
                 let _ = eng.cancel_active_turn()
                 session.engine = .Some(move eng)
@@ -3938,16 +3971,6 @@ priv fn broker_handle_session_control(
                     result_json = rw.finish()
                 }
             } else {
-                let cw = std.json.Writer.with_capacity(96)
-                cw.begin_object()
-                cw.field_str("sessionId", host_id)
-                cw.field_bool("abort", kill_pg)
-                cw.end_object()
-                if std.mem.replace(mut drivers.oar_adapter, .None) is .Some(oa) {
-                    let _ = oa.call_rpc("driver.cancel", cw.finish(), 10_000u64)
-                    let old = std.mem.replace(mut drivers.oar_adapter, .Some(move oa))
-                    match move old { .Some(x) => x.shutdown(), .None => () }
-                }
                 if kill_pg {
                     let _ = state.driver_registry.release(host_id)
                     session.dead = true

@@ -842,6 +842,9 @@ describe.skipIf(process.platform === "win32")(
           host.localDaemon?.program,
           "broker prog",
         );
+        await expect(
+          sessions.blood.goalCommand(record, "unsupported goal"),
+        ).rejects.toThrow("does not support");
         const acpNativeId = requirePresent(record.nativeId, "acp nativeId");
         const membersReply = await rawBrokerRequest(
           brokerProg,
@@ -1067,6 +1070,13 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
       const kernel = createSessionKernel();
       kernel.opened(context ?? { requested: "auto", placement: "isolated" });
       let currentGoal = null;
+      function reportGoal(type) {
+        kernel.frame({
+          type,
+          native: { goal: currentGoal },
+          events: [{ kind: "goal_changed", goal: currentGoal }],
+        });
+      }
       const base = {
         id: kernel.sessionId,
         capabilities: { queue: { durable: false }, attribution: "none", images: false },
@@ -1088,19 +1098,28 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
           }),
         goal: {
           set: async (opts) =>
-            kernel.control({ kind: "goalSet", options: opts }, () => {
-              currentGoal = opts;
+            kernel.control({ kind: "goal_set", options: opts }, () => {
               logCall({ op: "goalSet", options: opts });
+              if (opts.objective === "refused goal") {
+                return { kind: "rejected", code: "runtime_refused", reason: "goal refused" };
+              }
+              currentGoal = { status: "active", ...opts };
+              reportGoal("thread/goal/set");
               return { kind: "accepted" };
             }),
           read: async () =>
-            kernel.control({ kind: "goalRead" }, () => {
+            kernel.control({ kind: "goal_read" }, () => {
+              if (currentGoal?.objective === "Ship N3 Parity" && currentGoal.status === "active") {
+                currentGoal = { ...currentGoal, status: "blocked" };
+              }
+              reportGoal("thread/goal/get");
               logCall({ op: "goalRead", goal: currentGoal });
               return { kind: "accepted" };
             }),
           clear: async () =>
-            kernel.control({ kind: "goalClear" }, () => {
+            kernel.control({ kind: "goal_clear" }, () => {
               currentGoal = null;
+              reportGoal("thread/goal/clear");
               logCall({ op: "goalClear" });
               return { kind: "accepted" };
             }),
@@ -1139,7 +1158,9 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
             reason: "unused",
           })),
         abort: async () =>
-          kernel.control({ kind: "abort" }, () => ({ kind: "accepted" })),
+          kernel.control({ kind: "abort" }, () => ({
+            kind: "rejected", code: "runtime_refused", reason: "cannot stop now",
+          })),
         dispose: async () => {
           await kernel.dispose(async (req) => {
             kernel.respond(req.id, { kind: "accepted" });
@@ -1260,6 +1281,10 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
           "steer-capable turn running",
           5000,
         );
+        expect(await sessions.blood.cancel(steerRec)).toMatchObject({
+          kind: "rejected",
+          reason: "cannot stop now",
+        });
         expect(
           await sessions.steer(steerRec.id, "mid-turn-steer-injection"),
         ).toBe(true);
@@ -1327,12 +1352,34 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
         expect(setRes.set).toBe(true);
         expect(await sessions.blood.readGoal(steerRec)).toEqual({
           objective: "Ship N3 Parity",
-          status: "active",
+          status: "blocked",
+          tokenBudget: 50_000,
+        });
+        await expect(
+          sessions.blood.goalCommand(steerRec, "refused goal"),
+        ).rejects.toThrow("goal refused");
+        await expect(
+          sessions.blood.goalCommand(steerRec, "pause"),
+        ).resolves.toHaveProperty("controlText");
+        expect(await sessions.blood.readGoal(steerRec)).toEqual({
+          objective: "Ship N3 Parity",
+          status: "paused",
           tokenBudget: 50_000,
         });
         expect(sessions.blood.goalOf(steerRec.id)?.objective).toBe(
           "Ship N3 Parity",
         );
+        await expect(
+          sessions.blood.goalCommand(steerRec, "resume"),
+        ).resolves.toHaveProperty("controlText");
+        expect(sessions.blood.goalOf(steerRec.id)).toEqual({
+          objective: "Ship N3 Parity",
+          status: "active",
+          tokenBudget: 50_000,
+        });
+        await expect(
+          sessions.blood.goalCommand(steerRec, "--tokens 0 invalid"),
+        ).rejects.toThrow("positive integer");
         const clearRes = await client.call<{ cleared: boolean }>(
           "sessions",
           "clearGoal",
@@ -1346,13 +1393,14 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
         ).toContain("No active goal");
         const goalSetCmd = await sessions.blood.goalCommand(
           steerRec,
-          "Finish Blood N3",
+          "--tokens 123 Finish Blood N3",
         );
         expect("objective" in goalSetCmd ? goalSetCmd.objective : "").toBe(
           "Finish Blood N3",
         );
         const readAfterCmd = await sessions.blood.readGoal(steerRec);
         expect(readAfterCmd?.objective).toBe("Finish Blood N3");
+        expect(readAfterCmd?.tokenBudget).toBe(123);
 
         // 4d. Real `compact` forwarded to OAR driver -> invalidates Blood context with `compacted`!
         const compactRes = await sessions.blood.compact(

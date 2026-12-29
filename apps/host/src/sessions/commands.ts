@@ -1,4 +1,5 @@
-import type { CommandEntry, RawEvent } from "@botiverse/oar";
+import type { CommandEntry, GoalSetOptions, RawEvent } from "@botiverse/oar";
+import { UnavailableError } from "./failure";
 
 const MAX_SESSION_COMMANDS = 512;
 
@@ -140,4 +141,62 @@ export function parseBloodCommands(
   raw: unknown,
 ): readonly CommandEntry[] | undefined {
   return parseList(raw, parseAcpCommand);
+}
+
+/** Only an accepted new objective can start a prompt. Other goal commands stay local. */
+export async function executeGoalCommand(
+  argument: string,
+  goal: {
+    read(): Promise<{
+      objective: string;
+      status?: string | undefined;
+      tokenBudget?: number | null | undefined;
+    } | null>;
+    set(options: GoalSetOptions): Promise<void>;
+    clear(): Promise<void>;
+  },
+  emptyMessage = "No goal set",
+): Promise<{ objective: string } | { controlText: string }> {
+  const command = argument.toLowerCase();
+  if (command === "clear") {
+    await goal.clear();
+    return { controlText: "Goal cleared" };
+  }
+  if (!command || command === "pause" || command === "resume") {
+    const current = await goal.read();
+    if (!current) {
+      return { controlText: emptyMessage };
+    }
+    const tokenBudget = current.tokenBudget ?? 0;
+    let status = current.status;
+    if (command) {
+      status = command === "pause" ? "paused" : "active";
+      await goal.set({
+        objective: current.objective,
+        status,
+        ...(tokenBudget > 0 ? { tokenBudget } : {}),
+      });
+    }
+    const budget = tokenBudget > 0 ? ` · ${tokenBudget} tokens` : "";
+    const state = status === undefined ? "" : ` · ${status}`;
+    return { controlText: `${current.objective}${state}${budget}` };
+  }
+  const budget = /^--tokens\s+(\d+)\s+(.+)$/iu.exec(argument);
+  if (
+    /^--tokens(?:\s|$)/iu.test(argument) &&
+    (!budget ||
+      !Number.isSafeInteger(Number(budget[1])) ||
+      Number(budget[1]) < 1)
+  ) {
+    throw new UnavailableError(
+      "Use /goal --tokens <positive integer> <objective>",
+    );
+  }
+  const objective = budget?.[2] ?? argument;
+  await goal.set({
+    objective,
+    status: "active",
+    ...(budget ? { tokenBudget: Number(budget[1]) } : {}),
+  });
+  return { objective };
 }

@@ -9,6 +9,7 @@ import type {
 } from "../types";
 import {
   BloodMemoryClient,
+  memoryHostDbPath,
   resolveBloodMemoryBackend,
   type BloodHotCacheRecord,
   type BloodMemoryBackendConfig,
@@ -108,7 +109,7 @@ export class MemoryLogPlugin implements HostPlugin {
   #store: MemoryLogStore | null = null;
   #blood: BloodMemoryClient | null = null;
   #closingBlood: Promise<void> | null = null;
-  #backend: "ts" | "blood" = "ts";
+  #storeBackend: "ts" | "blood" | undefined;
   #repairTimer: ReturnType<typeof setTimeout> | undefined;
   #signal: AbortSignal | undefined;
 
@@ -131,7 +132,7 @@ export class MemoryLogPlugin implements HostPlugin {
   }
 
   get backend(): "ts" | "blood" {
-    return this.#backend;
+    return this.#blood !== null || this.#closingBlood !== null ? "blood" : "ts";
   }
 
   get bloodPid(): number | null {
@@ -162,11 +163,12 @@ export class MemoryLogPlugin implements HostPlugin {
       this.#deps.dataDir,
       this.#bloodConfig,
     );
+    // A stopped or failed worker does not transfer its database to the TS store.
+    this.#storeBackend = resolved.kind;
     if (resolved.kind === "blood") {
       return this.#activateBlood(ctx, resolved);
     }
 
-    this.#backend = "ts";
     this.#signal = ctx.signal;
     ctx.track(() => {
       this.#release();
@@ -243,7 +245,6 @@ export class MemoryLogPlugin implements HostPlugin {
     this.#store?.close();
     this.#store = null;
     this.#signal = ctx.signal;
-    this.#backend = "blood";
     this.#closingBlood = null;
 
     const client = new BloodMemoryClient(resolved, (line) => {
@@ -260,7 +261,6 @@ export class MemoryLogPlugin implements HostPlugin {
       if (this.#blood === client) {
         this.#blood = null;
       }
-      this.#backend = "ts";
       this.#signal = undefined;
       throw error;
     }
@@ -313,8 +313,6 @@ export class MemoryLogPlugin implements HostPlugin {
     if (this.#blood !== null) {
       this.#closingBlood ??= this.#shutdownBloodQuiet();
       void this.#closingBlood;
-    } else {
-      this.#backend = "ts";
     }
   }
 
@@ -335,7 +333,6 @@ export class MemoryLogPlugin implements HostPlugin {
       }
     } finally {
       this.#closingBlood = null;
-      this.#backend = "ts";
     }
   }
 
@@ -840,7 +837,7 @@ export class MemoryLogPlugin implements HostPlugin {
   }
 
   test(): boolean {
-    if (this.#backend === "blood") {
+    if (this.#usesBloodStore()) {
       return this.#blood?.running === true;
     }
     return this.#withReadableStore((store) => store.selfTest());
@@ -851,23 +848,42 @@ export class MemoryLogPlugin implements HostPlugin {
     return this.#ensureStore();
   }
 
+  #usesBloodStore(): boolean {
+    const kind =
+      this.#storeBackend ??
+      resolveBloodMemoryBackend(this.#deps.dataDir, this.#bloodConfig).kind;
+    return kind === "blood";
+  }
+
   #assertTsStoreAllowed(): void {
-    if (
-      this.#backend === "blood" ||
-      this.#blood !== null ||
-      this.#closingBlood !== null
-    ) {
+    if (this.#usesBloodStore()) {
       throw new Error(
-        "Legacy TS MemoryLogStore is disabled while Blood memory backend is active",
+        this.backend === "blood"
+          ? "Legacy TS MemoryLogStore is disabled while Blood memory backend is active"
+          : "Legacy TS MemoryLogStore is disabled for a Blood memory database",
       );
     }
   }
 
+  #openTsStore(): MemoryLogStore {
+    // Even a temporary reader initializes tables and can change journal mode.
+    const options = { bigint: true, throwIfNoEntry: false } as const;
+    const memory = statSync(this.#dbPath, options);
+    if (memory) {
+      const host = statSync(
+        memoryHostDbPath(this.#deps.dataDir, this.#bloodConfig),
+        options,
+      );
+      if (host && host.dev === memory.dev && host.ino === memory.ino) {
+        throw new Error("Memory database must be separate from Host SQLite");
+      }
+    }
+    return new MemoryLogStore(this.#dbPath);
+  }
+
   #ensureStore(): MemoryLogStore {
     this.#assertTsStoreAllowed();
-    if (!this.#store) {
-      this.#store = new MemoryLogStore(this.#dbPath);
-    }
+    this.#store ??= this.#openTsStore();
     return this.#store;
   }
 
@@ -890,7 +906,7 @@ export class MemoryLogPlugin implements HostPlugin {
     if (this.#store) {
       return fn(this.#store);
     }
-    const temp = new MemoryLogStore(this.#dbPath);
+    const temp = this.#openTsStore();
     try {
       return fn(temp);
     } finally {

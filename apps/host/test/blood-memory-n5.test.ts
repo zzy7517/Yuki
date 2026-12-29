@@ -21,6 +21,7 @@ import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { MemoryLogSource } from "../src/memory/log-source";
 import { HostPluginManager } from "../src/plugins";
 import {
+  type BloodMemoryBackendConfig,
   BloodMemoryClient,
   MemoryLogPlugin,
   MemoryLogStore,
@@ -137,6 +138,26 @@ function createMigratedHostFixture(prefix: string): TempFixture {
   };
 }
 
+function registerMemoryPlugin(
+  fx: TempFixture,
+  blood: BloodMemoryBackendConfig,
+): MemoryLogPlugin {
+  const plugin = new MemoryLogPlugin({
+    dataDir: fx.dir,
+    source: new MemoryLogSource(fx.hostDb),
+    warn: (line) => {
+      fx.warnings.push(line);
+    },
+    resolvers: {
+      conversationScope: poisonLegacyTsPath,
+      taskScope: poisonLegacyTsPath,
+    },
+    blood,
+  });
+  fx.manager.register(plugin);
+  return plugin;
+}
+
 function isProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -149,6 +170,30 @@ function isProcessAlive(pid: number): boolean {
 describe("resolveBloodMemoryBackend fallback semantics", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  it("rejects a Host DB alias even when auto falls back to TS", async () => {
+    const fx = createMigratedHostFixture("yuki-n5-auto-alias-");
+    try {
+      fx.hostDb.exec("PRAGMA journal_mode = DELETE");
+      linkSync(fx.hostDbPath, fx.memoryDbPath);
+      const plugin = registerMemoryPlugin(fx, {
+        backend: "auto",
+        binPath: join(fx.dir, "missing-server"),
+      });
+      expect.soft(() => plugin.listCache([PERSONAL])).toThrow(/Host SQLite/u);
+      expect(
+        fx.hostDb
+          .prepare("SELECT name FROM sqlite_master WHERE name = 'hot_cache'")
+          .all(),
+      ).toEqual([]);
+      await expect(fx.manager.enable(plugin.id)).rejects.toThrow(
+        /Host SQLite/u,
+      );
+      expect(plugin.active).toBe(false);
+    } finally {
+      await fx.cleanup();
+    }
   });
 
   it("preserves TS fallback when backend is default/auto with missing binary, and rejects explicit blood without binary", () => {
@@ -981,6 +1026,73 @@ describe.skipIf(skipBloodSuite)(
         await fx.cleanup();
       }
     }, 25_000);
+
+    it("keeps the Blood store isolated before activation, while paused and across re-enable", async () => {
+      const fx = createMigratedHostFixture("yuki-n5-paused-");
+      try {
+        const plugin = registerMemoryPlugin(fx, {
+          backend: "auto",
+          binPath: bloodServerBin,
+        });
+        expect.soft(plugin.test()).toBe(false);
+        expect.soft(existsSync(fx.memoryDbPath)).toBe(false);
+
+        await fx.manager.enable(plugin.id);
+        await plugin.setHotCacheAsync(PERSONAL, {
+          key: "saved",
+          value: "native",
+        });
+        await fx.manager.disable(plugin.id);
+
+        expect.soft(() => plugin.listCache([PERSONAL])).toThrow(/Legacy TS/u);
+        const write = plugin.setHotCacheAsync(PERSONAL, {
+          key: "paused",
+          value: "stale",
+        });
+        await expect.soft(write).rejects.toThrow(/Legacy TS/u);
+        expect(plugin.bloodPid).toBeNull();
+        const db = new DatabaseSync(fx.memoryDbPath, { readOnly: true });
+        try {
+          expect(
+            db
+              .prepare(
+                "SELECT name FROM sqlite_master WHERE name IN ('hot_cache', 'memory_hot_cache')",
+              )
+              .all(),
+          ).toEqual([{ name: "memory_hot_cache" }]);
+        } finally {
+          db.close();
+        }
+
+        await fx.manager.enable(plugin.id);
+        expect(await plugin.statusAsync()).toMatchObject({
+          backend: "blood",
+          counts: { hotCacheActive: 1 },
+        });
+      } finally {
+        await fx.cleanup();
+      }
+    });
+
+    it("does not open the Host DB with the TS store after Blood rejects a path alias", async () => {
+      const fx = createMigratedHostFixture("yuki-n5-failed-");
+      try {
+        const plugin = registerMemoryPlugin(fx, {
+          backend: "blood",
+          binPath: bloodServerBin,
+          memoryDbPath: fx.hostDbPath,
+        });
+        await expect(fx.manager.enable(plugin.id)).rejects.toThrow();
+        expect.soft(() => plugin.listCache([PERSONAL])).toThrow(/Legacy TS/u);
+        expect(
+          fx.hostDb
+            .prepare("SELECT name FROM sqlite_master WHERE name = 'hot_cache'")
+            .all(),
+        ).toEqual([]);
+      } finally {
+        await fx.cleanup();
+      }
+    });
 
     it("rejects a memory database alias before writing any Host tables", async () => {
       const dir = mkdtempSync(join(tmpdir(), "yuki-n5-alias-"));

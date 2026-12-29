@@ -53,6 +53,7 @@ interface ManagedSession {
   closeLocalMcp: (() => Promise<void>) | undefined;
   dead: boolean;
   activeTurnId: string | null;
+  goalEvent?: Extract<Event, { kind: "goal_changed" }>;
   seq: number;
   readonly pendingApprovals: Map<string, PendingApprovalEntry>;
   readonly resolvedApprovals: Set<string>;
@@ -474,6 +475,8 @@ export async function createOarAdapter(
           result: text === "" ? fallback : text,
           isError: ev.result === "failed",
         });
+      } else if (ev.kind === "goal_changed") {
+        record.goalEvent = ev;
       } else if (ev.kind === "turn_ended") {
         const turnId = record.activeTurnId ?? "turn";
         record.activeTurnId = null;
@@ -927,6 +930,7 @@ export async function createOarAdapter(
       }
       try {
         const goal = session.session.goal;
+        const previous = session.goalEvent;
         let outcome =
           method === "driver.goalSet"
             ? await goal.set({
@@ -952,9 +956,20 @@ export async function createOarAdapter(
             reason: redactAdapterSecrets(outcome.reason),
           };
         }
+        const observed = session.goalEvent;
+        if (observed === undefined || observed === previous) {
+          return {
+            kind: "rejected",
+            code: "runtime_error",
+            reason: "runtime did not report a goal snapshot",
+          };
+        }
         return {
           kind: "accepted",
           sessionId: session.hostId,
+          ...(observed.goal === null
+            ? { cleared: true }
+            : { goal: observed.goal }),
         };
       } catch (error) {
         return {
@@ -1047,7 +1062,10 @@ export async function createOarAdapter(
         throw badRequest("cancel does not match the active turn");
       }
       if (abortFlag) {
-        return disposeManaged(session, "aborted");
+        return {
+          kind: "accepted",
+          ...(await disposeManaged(session, "aborted")),
+        };
       }
       const cleared = session.pendingApprovals.size;
       const result = await session.session.abort();
@@ -1061,6 +1079,7 @@ export async function createOarAdapter(
         clearPendingApprovals(session);
       }
       return {
+        kind: "accepted",
         sessionId: session.hostId,
         turnId,
         status: "cancelled",

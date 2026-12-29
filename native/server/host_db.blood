@@ -41,11 +41,14 @@ pub struct HostMigrationReport {
 }
 
 /// Canonical schema + migration snapshot used to guard automatic rollback (Postmortem 161, C.3).
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
 pub struct HostSchemaSnapshot {
     pub schema_digest: str
     pub migrations_digest: str
     pub migration_count: u64
     pub latest_migration_id: str
+    @std.Json(rename: "latestMigrationSha256")
     pub latest_migration_checksum: str
     pub definition_count: u64
 }
@@ -1044,16 +1047,7 @@ pub fn host_write_snapshot_file(
     path: str,
     snap: HostSchemaSnapshot,
 ) needs { std.sys.Fs } fails { ServerError } {
-    let w = std.json.Writer.with_capacity(512)
-    w.begin_object()
-    w.field_str("schemaDigest", snap.schema_digest)
-    w.field_str("migrationsDigest", snap.migrations_digest)
-    w.field_u64("migrationCount", snap.migration_count)
-    w.field_str("latestMigrationId", snap.latest_migration_id)
-    w.field_str("latestMigrationSha256", snap.latest_migration_checksum)
-    w.field_u64("definitionCount", snap.definition_count)
-    w.end_object()
-    let bytes = w.finish_bytes()
+    let bytes = host_str_bytes(std.json.encode(snap))
     host_publish_new(path, bytes.view_of())?
 }
 
@@ -1062,23 +1056,8 @@ pub fn host_read_snapshot_file(
     path: str,
 ) -> HostSchemaSnapshot needs { std.sys.Fs } fails { ServerError } {
     let raw = host_read_migration_file(path)?
-    let raw_bytes = host_str_bytes(raw)
-    let c = std.json.Cursor.new(raw_bytes.view_of())
     try {
-        let schema_digest = c.field("schemaDigest")?.as_str()?
-        let migrations_digest = c.field("migrationsDigest")?.as_str()?
-        let migration_count = c.field("migrationCount")?.as_u64()?
-        let latest_migration_id = c.str_or("latestMigrationId", "")?
-        let latest_migration_checksum = c.str_or("latestMigrationSha256", "")?
-        let definition_count = c.field("definitionCount")?.as_u64()?
-        HostSchemaSnapshot {
-            schema_digest,
-            migrations_digest,
-            migration_count,
-            latest_migration_id,
-            latest_migration_checksum,
-            definition_count,
-        }
+        std.json.decode<HostSchemaSnapshot>(raw)?
     } catch {
         err => fail ServerError.InvalidArg { detail: "invalid snapshot file $path: ${err.format()}" },
     }
@@ -1169,10 +1148,13 @@ pub fn host_verify_downgrade_compatibility(
     let snapshot_matched = snapshot_path is .Some(_)
     if snapshot_path is .Some(sp) {
         let baseline = host_read_snapshot_file(sp)?
-        if snap.migrations_digest != baseline.migrations_digest || snap.migration_count != baseline.migration_count {
+        if snap.migrations_digest != baseline.migrations_digest
+            || snap.migration_count != baseline.migration_count
+            || snap.latest_migration_id != baseline.latest_migration_id
+            || snap.latest_migration_checksum != baseline.latest_migration_checksum {
             snapshot_matched = false
             if reason.is_empty() {
-                reason = "migration digest changed (${baseline.migration_count} -> ${snap.migration_count}); automatic downgrade blocked to protect post-upgrade writes (do NOT overwrite live DB with old backup; use explicit verified schema export/convert)"
+                reason = "migration history does not match the snapshot; automatic downgrade blocked to protect post-upgrade writes"
             }
         } else if snap.schema_digest != baseline.schema_digest || snap.definition_count != baseline.definition_count {
             snapshot_matched = false

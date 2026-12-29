@@ -84,6 +84,43 @@ describe("Wave 4 N5: Production Host Terminal backed by Blood yuki-server pty-se
   });
 
   bloodPtyTest(
+    "reports exit 127 when the initial spawn frame exceeds the line limit",
+    async () => {
+      setEnv("YUKI_PTY_BACKEND", "blood");
+      setEnv("YUKI_BLOOD_SERVER_BIN", bloodServerBin);
+      const cwd = makeTempDir("yuki-blood-pty-spawn-");
+      const exit = Promise.withResolvers<number | null>();
+      let status: number | null | undefined = undefined;
+      let text = "";
+      const terminal = openPty({
+        file: "/bin/sh",
+        args: ["-c", "x".repeat(2_097_152)],
+        cwd,
+        env: { PATH: "/usr/bin:/bin", HOME: cwd },
+        cols: 80,
+        rows: 24,
+        onData: (chunk) => {
+          text += chunk;
+        },
+        onExit: (code) => {
+          status = code;
+          exit.resolve(code);
+        },
+      });
+      try {
+        await expect
+          .poll(() => text, { timeout: 5000 })
+          .toContain("could not start");
+        await expect.poll(() => status, { timeout: 3000 }).toBe(127);
+      } finally {
+        terminal.kill();
+        await exit.promise;
+      }
+    },
+    15_000,
+  );
+
+  bloodPtyTest(
     "matches native-pty.test.ts exactly: drains 131 KiB + multi-byte UTF-8 before SIGTERM exit 143 with legacy node-pty disabled",
     async () => {
       setEnv("YUKI_PTY_BACKEND", "blood");

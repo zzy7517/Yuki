@@ -26,9 +26,14 @@ import type {
   UserQuestionAnswer,
 } from "@botiverse/oar";
 import type { ChargedBaseline } from "../usage/counters";
-import { ErrorCode, type RemoteProfileRef } from "@yuki/remote-protocol";
+import {
+  ErrorCode,
+  type ControlCommand,
+  type RemoteProfileRef,
+} from "@yuki/remote-protocol";
 import { RemoteRefusal, type RemoteProgram } from "../ssh/remote";
-import { parseBloodCommands } from "./commands";
+import { executeGoalCommand, parseBloodCommands } from "./commands";
+import { UnavailableError } from "./failure";
 import type { HeldLanding, HeldTurn, RunOutcome, SteerAttempt } from "./live";
 import type { PersistedNativeChild } from "./native-children";
 import type {
@@ -2261,6 +2266,41 @@ export class BloodSessionClient {
     };
   }
 
+  async #controlGoal(
+    record: SessionRecord,
+    command: ControlCommand<"goalRead" | "goalSet" | "goalClear">,
+  ): Promise<BloodGoalState | null> {
+    const program = this.#program;
+    const nativeId = this.#nativeIdOf(record);
+    if (program === null || nativeId === null || !this.isManaged(record.id)) {
+      throw new UnavailableError("Blood session engine unavailable");
+    }
+    const reply: unknown = await program.control({
+      sessionId: nativeId,
+      ...command,
+    });
+    const parsed = isPlainRecord(reply) ? reply : {};
+    if (readStr(parsed, "kind") !== "accepted") {
+      throw new UnavailableError(
+        readStr(parsed, "reason") ?? "Goal command rejected",
+      );
+    }
+    const goal = parseBloodGoal(parsed.goal);
+    if ((parsed.goal !== null || command.op === "goalSet") && goal === null) {
+      throw new UnavailableError("Missing native goal snapshot");
+    }
+    if (
+      this.#program !== program ||
+      this.#nativeIdOf(record) !== nativeId ||
+      !this.isManaged(record.id)
+    ) {
+      throw new UnavailableError("Session changed during goal command");
+    }
+    this.#goals.set(record.id, goal);
+    this.#onStateChange?.(record.id);
+    return goal;
+  }
+
   /** Set the Blood session's native goal (`goalSet`). */
   async setGoal(
     record: SessionRecord,
@@ -2271,14 +2311,7 @@ export class BloodSessionClient {
     },
   ): Promise<boolean> {
     const objective = options.objective.trim();
-    const program = this.#program;
-    const nativeId = this.#nativeIdOf(record);
-    if (
-      objective === "" ||
-      program === null ||
-      nativeId === null ||
-      !this.isManaged(record.id)
-    ) {
+    if (objective === "") {
       return false;
     }
     const status = (options.status?.trim() ?? "") || undefined;
@@ -2288,8 +2321,7 @@ export class BloodSessionClient {
         ? budget
         : undefined;
     try {
-      const reply: unknown = await program.control({
-        sessionId: nativeId,
+      await this.#controlGoal(record, {
         op: "goalSet",
         args: {
           options: {
@@ -2299,12 +2331,6 @@ export class BloodSessionClient {
           },
         },
       });
-      const parsed = isPlainRecord(reply) ? reply : {};
-      if (readStr(parsed, "kind") !== "accepted") {
-        return false;
-      }
-      this.#goals.set(record.id, parseBloodGoal(parsed.goal) ?? { objective });
-      this.#onStateChange?.(record.id);
       return true;
     } catch {
       return false;
@@ -2313,72 +2339,41 @@ export class BloodSessionClient {
 
   /** Read the Blood session's current native goal (`goalRead`). */
   async readGoal(record: SessionRecord): Promise<BloodGoalState | null> {
-    const program = this.#program;
-    const nativeId = this.#nativeIdOf(record);
-    if (program === null || nativeId === null || !this.isManaged(record.id)) {
-      return null;
-    }
-    try {
-      const reply: unknown = await program.control({
-        sessionId: nativeId,
-        op: "goalRead",
-      });
-      const parsed = isPlainRecord(reply) ? reply : {};
-      const goal = parseBloodGoal(parsed.goal);
-      this.#goals.set(record.id, goal);
-      return goal;
-    } catch {
-      return null;
-    }
+    const goal = await this.#controlGoal(record, { op: "goalRead" });
+    return goal;
   }
 
   /** Clear the Blood session's native goal (`goalClear`). */
   async clearGoal(record: SessionRecord): Promise<boolean> {
-    const program = this.#program;
-    const nativeId = this.#nativeIdOf(record);
-    if (program === null || nativeId === null || !this.isManaged(record.id)) {
-      return false;
-    }
     try {
-      const reply: unknown = await program.control({
-        sessionId: nativeId,
-        op: "goalClear",
-      });
-      const parsed = isPlainRecord(reply) ? reply : {};
-      if (readStr(parsed, "kind") !== "accepted") {
-        return false;
-      }
-      this.#goals.set(record.id, null);
-      this.#onStateChange?.(record.id);
+      await this.#controlGoal(record, { op: "goalClear" });
       return true;
     } catch {
       return false;
     }
   }
 
-  /** Execute `/goal [clear | <objective>]` against Blood `SessionEngine`. */
   async goalCommand(
     record: SessionRecord,
     rest: string,
   ): Promise<{ controlText: string } | { objective: string }> {
-    const trimmed = rest.trim();
-    if (trimmed === "") {
-      const current = await this.readGoal(record);
-      return {
-        controlText:
-          current === null
-            ? "No active goal."
-            : `Goal: ${current.objective}${current.status !== undefined ? ` (${current.status})` : ""}`,
-      };
-    }
-    if (trimmed.toLowerCase() === "clear") {
-      const cleared = await this.clearGoal(record);
-      return {
-        controlText: cleared ? "Goal cleared." : "No active goal to clear.",
-      };
-    }
-    await this.setGoal(record, { objective: trimmed });
-    return { objective: trimmed };
+    const result = await executeGoalCommand(
+      rest.trim(),
+      {
+        read: async () => {
+          const goal = await this.readGoal(record);
+          return goal;
+        },
+        set: async (options) => {
+          await this.#controlGoal(record, { op: "goalSet", args: { options } });
+        },
+        clear: async () => {
+          await this.#controlGoal(record, { op: "goalClear" });
+        },
+      },
+      "No active goal.",
+    );
+    return result;
   }
 
   /** Stop one running native child task on Blood `SessionChildren`. */

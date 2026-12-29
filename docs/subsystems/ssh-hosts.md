@@ -72,7 +72,9 @@ Blood 优先选择 [SQLite](../../apps/host/src/mcp/idempotency.ts) 中 24 小�
 
 ## 交互式终端
 
-[主机 PTY](../../apps/host/src/terminal/pty.ts) 通过 [Blood](../../native/core/pty.blood) 管理输入、尺寸和退出状态。主机安装对应架构的 @lydell/node-pty，加载失败时不声明终端能力。SSH 终端由主机在本机 PTY 内启动 ssh -tt。远端 MCP、扫描和监控共用的 Wasm 随 [yuki-remote.cjs](../../scripts/remote.mjs) 分发，无需另传程序。
+[主机 PTY](../../apps/host/src/terminal/pty.ts) 在 Linux x64 上默认优先用 [`yuki-server pty-serve`](../../native/server/pty_serve.blood)。启动请求被拒绝时，主机关闭控制管道。主进程退出后，后台输出不能延长收尾期限。见[终端回归测试](../../apps/host/test/blood-terminal-n5.test.ts)。
+
+自动选择时找不到原生程序，主机使用对应架构的 `@lydell/node-pty`，由 [Blood Wasm](../../native/core/pty.blood) 管理输入、尺寸和退出状态。没有可用后端时不声明终端能力。SSH 终端由主机在本机 PTY 内启动 ssh -tt。远端 MCP、扫描和监控共用的 Wasm 随 [yuki-remote.cjs](../../scripts/remote.mjs) 分发，无需另传程序。
 
 从[工作区](../workspace/README.md)标题栏的「＋」打开或重连 SSH 终端，终端显示在[中央标签](../../apps/client/src/pages/chat/center-terminal-tab.tsx)。主机在本机 PTY 里运行 `ssh -tt`，远端无需为终端安装守护进程。路由、身份文件、主机密钥校验和可复用的 control socket 来自 [`SshHosts.terminal`](../../apps/host/src/ssh/hosts.ts) 给出的种子，参数由 [`terminalArgs`](../../apps/host/src/ssh/run.ts) 拼（`-tt` 代替 `-T`，不开 BatchMode，口令在终端里直接回答，不经页面的 askpass）；远端命令先 `cd` 到绑定目录再 exec 那边的登录 shell，逐字引号，带空格的路径也对。SSH 一侧起不来就拒绝（`no_terminal`），**绝不退回本机 shell**。这条会话不保证断线后常驻：连接或远端 shell 结束，中央标签显示「已退出」并可重新打开。
 

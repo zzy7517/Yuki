@@ -217,3 +217,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 166  | 2026-12-29 | [任务归档后，原生记忆服务仍能读到旧正文](166-memory-read-visibility.md)                                                                | N5 原生服务审查   |
 | 167  | 2026-12-29 | [子会话重接时损坏的步骤覆盖了完整历史](167-blood-child-snapshot.md)                                                                    | N3 原生服务审查   |
 | 168  | 2026-12-29 | [进度通知让 ACP 会话打开一直等下去](168-acp-open-deadline.md)                                                                          | N2 原生服务审查   |
+| 169  | 2026-12-29 | [Linux 终端启动失败或后台持续输出时迟迟不退出](169-pty-session-exit.md)                                                                | N5 原生服务审查   |
+| 170  | 2026-12-29 | [原生记忆插件停用后，读取缓存会创建旧版日志表](170-memory-backend-after-disable.md)                                                    | N5 原生服务审查   |
+| 171  | 2026-12-29 | [取消被拒后无法插话，目标命令被误发给模型](171-blood-rejected-session-controls.md)                                                     | N3 原生服务审查   |
+| 172  | 2026-12-29 | [升级前快照被截断，检查仍允许降级](172-blood-downgrade-snapshot.md)                                                                    | N7 原生服务审查   |

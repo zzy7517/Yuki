@@ -146,6 +146,16 @@ export function resolveBloodMemoryBinary(explicit?: string): string | null {
     : null;
 }
 
+export function memoryHostDbPath(
+  dataDir: string,
+  config?: BloodMemoryBackendConfig,
+): string {
+  const path = config?.hostDbPath?.trim();
+  return path !== undefined && path !== ""
+    ? path
+    : join(dataDir, "yuki.sqlite");
+}
+
 /** Resolve whether `MemoryLogPlugin` should run on compiled Blood `yuki-server memory-serve` or TS fallback. */
 export function resolveBloodMemoryBackend(
   dataDir: string,
@@ -188,11 +198,7 @@ export function resolveBloodMemoryBackend(
     return { kind: "ts" };
   }
 
-  const rawHostDb = config?.hostDbPath?.trim();
-  const hostDbPath =
-    rawHostDb !== undefined && rawHostDb !== ""
-      ? rawHostDb
-      : join(dataDir, "yuki.sqlite");
+  const hostDbPath = memoryHostDbPath(dataDir, config);
   if (hostDbPath === ":memory:" || !existsSync(hostDbPath)) {
     if (requested === "blood") {
       throw new Error(
