@@ -75,7 +75,9 @@ Blood Broker 收到运行时的取消确认后才清除当前轮和待审批项�
 
 ## 会话级可执行命令采集与工作目录缓存
 
-[sessionCommands](../../apps/host/src/sessions/commands.ts) 与原生标题提取同构，在 [Live](../../apps/host/src/sessions/live.ts) 的 `rawEvents` 帧订阅上从根会话原始帧中提取运行态上报的可执行斜杠命令（ACP `available_commands_update` 与 `session/new|resume|load` 的 `availableCommands`，以及 Claude `system/init` 的 `slash_commands`；Broker/SSH 重连时额外前扫 `skipBefore` 之前的已保留记录；非法格式视为未知，显式空数组 `[]` 表示该会话无命令）。[Sessions](../../apps/host/src/sessions/index.ts) 在内存中按 `(machineId, runtime, cwd)` 维护有界 LRU 缓存（上限 128 项，零数据库迁移、跨项目与跨机器严格隔离）；[Sessions.observedCommands](../../apps/host/src/sessions/index.ts) 优先返回目标活会话的权威上报（含 `[]`），尚未打开或未上报时回退读同目录缓存。`conversations.commands` 通过 [readSlash](../../apps/host/src/conversations/inventory.ts) 将其与 `runtime.commands()`（更完整元数据优先）及 `skills()` 合并，并在独立命令查询不支持时提升状态；`conversations.inventory(kind: "commands")` 在独立查询不可用/不支持时回退返回 `view: "context"`。本机进程、本机 `SessionBroker` 与 SSH 远端共用同一条 `RawEvent` 流。验证见 [session-commands.test.ts](../../apps/host/test/session-commands.test.ts)。
+[sessionCommands](../../apps/host/src/sessions/commands.ts) 与原生标题提取同构，在 [Live](../../apps/host/src/sessions/live.ts) 的 `rawEvents` 帧订阅上从根会话原始帧中提取运行态上报的可执行斜杠命令（ACP `available_commands_update` 与 `session/new|resume|load` 的 `availableCommands`，以及 Claude `system/init` 的 `slash_commands`；Broker/SSH 重连时额外前扫 `skipBefore` 之前的已保留记录；非法格式视为未知，显式空数组 `[]` 表示该会话无命令）。[命令查询](../../apps/host/src/sessions/connections.ts)按机器、运行时和工作目录隔离。优先读取该会话最近的上报，缺失时查同目录缓存。显式空数组覆盖旧值。缓存最多保留 128 项。
+
+本机 Blood 会话的命令和上报时间由 [Broker](../../native/server/session_context.blood) 持有。Host 通过 `session.commands` 查询，断开时不读取旧的 TS 缓存。本机 Live 和 SSH 会话沿用各自的事件流。[两个菜单入口](../../apps/host/src/conversations/wire.ts)都能读取上报的命令，已配置的 Blood ACP 会话无需额外注册 OAR 运行时。具备独立查询能力的运行时仍由 [readSlash](../../apps/host/src/conversations/inventory.ts) 合并命令元数据和技能。验证见 [会话命令](../../apps/host/test/session-commands.test.ts)和 [Blood 正式入口](../../apps/host/test/blood-n3-parity.test.ts)。
 
 ## 主机启动和回收
 
@@ -88,6 +90,13 @@ Blood Broker 收到运行时的取消确认后才清除当前轮和待审批项�
 [Blood ACP 扩展](../acp-extensions.md)按握手逐项开放。插话请求写入后，只有匹配当前会话、轮次及请求 ID 的注入确认才进入转录。新 Host 接管后废弃旧控制回执，保留正在执行的 prompt 和用量水位。输入表单沿用审批归属，选择和备注分别传递。见[接管回归](../../apps/host/test/blood-broker-n1.test.ts)和[正式 Host 测试](../../apps/host/test/blood-cp1-formal-host.test.ts)。
 
 本机启用 Blood Broker 且具备 `session.engineV1` 时，[会话入口](../../apps/host/src/sessions/turns.ts)通过 [BloodSessionClient](../../apps/host/src/sessions/blood-engine.ts) 优先按已持久化的运行时会话与游标接回。仅在会话尚未创建或 Broker 明确报告不存在时启动驱动。运行中的取消须携带轮次标识。终批回滚后，Host 自动请求一次补交，持续失败会结束本次等待并保留待交账目。下次输入前先补账，不能重发工具调用。[Broker](../../native/server/broker_rpc.blood) 在旧轮未结清时拒绝会启动新轮的输入。通过 `node scripts/native.mjs server:test` 验证客户端重启接回、账本恢复和取消归属。
+
+Host 在 [BloodSessionClient](../../apps/host/src/sessions/blood-engine.ts) 统一校验连接代次，组织启动、接回与释放。各模块按状态的存续时间划分。
+
+- [驱动](../../apps/host/src/sessions/blood/drivers.ts)保存启动身份和任务工具的连接。即使数据库级联删除了会话，仍能按原作用域回收驱动。
+- [提交](../../apps/host/src/sessions/blood/turn-commits.ts)负责 SQLite 确认、终批重试和等待结果。提交失败时任务归属随未交批次保留。Host 不留存已提交的批次历史。
+- [排队输入](../../apps/host/src/sessions/blood/holds.ts)按输入 ID 管理等待者。Blood 决定出队顺序，Host 只在收到开始确认后记录对应轮次。
+- [控制](../../apps/host/src/sessions/blood/controls.ts)关联在途请求与回执。目标操作采用 [Blood 协商](../../native/server/acp_extensions.blood)给出的传输方式。[审批](../../apps/host/src/sessions/blood/approvals.ts)负责展示和回复。
 
 以下流程描述使用 Live 的会话。
 

@@ -126,11 +126,11 @@ describe.skipIf(process.platform === "win32")(
         host.sessions.require(chatRec.id);
 
         let chatDecision: "allow_once" | "reject_once" = "allow_once";
-        const offChatApproval = host.sessions.blood.onApproval(
+        const offChatApproval = host.sessions.blood.approvals.onApproval(
           chatRec.id,
           async (req) => {
             const cur = expectPresent(host.sessions.get(chatRec.id));
-            await host.sessions.blood.answerApproval(
+            await host.sessions.blood.approvals.answerApproval(
               cur,
               req.requestId,
               req.turnId,
@@ -193,11 +193,11 @@ describe.skipIf(process.platform === "win32")(
           purpose: "task",
           taskId: "task-1",
         });
-        const offTaskApproval = host.sessions.blood.onApproval(
+        const offTaskApproval = host.sessions.blood.approvals.onApproval(
           taskRec.id,
           async (req) => {
             const cur = expectPresent(host.sessions.get(taskRec.id));
-            await host.sessions.blood.answerApproval(
+            await host.sessions.blood.approvals.answerApproval(
               cur,
               req.requestId,
               req.turnId,
@@ -248,7 +248,7 @@ describe.skipIf(process.platform === "win32")(
           purpose: "chat",
           conversationId: "conv-chat-1",
         });
-        const cancelStart = await host.sessions.blood.startSession(cancelRec, {
+        const cancelStart = await host.sessions.blood.drivers.start(cancelRec, {
           driverProtocol: "acp",
           acpCommand: process.execPath,
           acpArgs: [mockAcpAgentPath, "--session-id", "acp-cp1-cancel-1"],
@@ -284,10 +284,10 @@ describe.skipIf(process.platform === "win32")(
         const cancelTurnRes = await cancelPromptPromise;
         expect(cancelTurnRes.end.status).toBe("aborted");
         expect(await waitPidGone(gcPid, 2500)).toBe(true);
-        expect(host.sessions.blood.pendingApprovals(cancelRec.id)).toHaveLength(
-          0,
-        );
-        const lateApproval = await host.sessions.blood.answerApproval(
+        expect(
+          host.sessions.blood.approvals.pendingApprovals(cancelRec.id),
+        ).toHaveLength(0);
+        const lateApproval = await host.sessions.blood.approvals.answerApproval(
           cancelRec,
           capturedReqId,
           capturedTurnId,
@@ -326,6 +326,7 @@ describe.skipIf(process.platform === "win32")(
         vi.spyOn(Fold.prototype, "see").mockImplementation(forbidLegacy);
         vi.spyOn(Live.prototype, "prompt").mockImplementation(forbidLegacy);
 
+        const commits = vi.spyOn(SessionStore.prototype, "applyCommitBatch");
         const host1 = sandbox.openHost(dir, dbPath, "fp-cp1-resilience");
         const prog1 = await host1.daemon.ensureConnected();
         const brokerPid = prog1.hello.pid;
@@ -340,7 +341,7 @@ describe.skipIf(process.platform === "win32")(
           purpose: "chat",
           conversationId: "conv-chat-1",
         });
-        const rbStart = await host1.sessions.blood.startSession(rbRec, {
+        const rbStart = await host1.sessions.blood.drivers.start(rbRec, {
           driverProtocol: "acp",
           acpCommand: process.execPath,
           acpArgs: [mockAcpAgentPath, "--session-id", "acp-cp1-rb-1"],
@@ -367,7 +368,7 @@ describe.skipIf(process.platform === "win32")(
                 SELECT RAISE(ABORT, 'simulated disk full mid-turn');
               END;
             `);
-              await host1.sessions.blood.answerApproval(
+              await host1.sessions.blood.approvals.answerApproval(
                 rbRec,
                 req.requestId,
                 req.turnId,
@@ -380,10 +381,9 @@ describe.skipIf(process.platform === "win32")(
         // Wait until Blood emits the post-approval batch and SQLite rolls it back (ok: false ack sent!).
         await vi.waitFor(
           () => {
-            const failedAck = host1.sessions.blood.commits.find(
-              (c) => c.batch.sessionId === rbRec.id && !c.ack.ok,
+            expect(commits).toHaveReturnedWith(
+              expect.objectContaining({ sessionId: rbRec.id, ok: false }),
             );
-            expect(failedAck).toBeDefined();
           },
           { timeout: 10_000 },
         );
@@ -426,7 +426,7 @@ describe.skipIf(process.platform === "win32")(
           purpose: "chat",
           conversationId: "conv-chat-1",
         });
-        const lostStart = await host1.sessions.blood.startSession(lostRec, {
+        const lostStart = await host1.sessions.blood.drivers.start(lostRec, {
           driverProtocol: "acp",
           acpCommand: process.execPath,
           acpArgs: [mockAcpAgentPath, "--session-id", "acp-cp1-lost-1"],
@@ -443,11 +443,11 @@ describe.skipIf(process.platform === "win32")(
             params.sessionId === lostRec.id &&
             params.ok === true &&
             !droppedFinalAck &&
-            host1.sessions.blood.commits.some(
-              (c) =>
-                c.batch.sessionId === lostRec.id &&
-                c.batch.final &&
-                c.batch.batchSeq === params.batchSeq,
+            commits.mock.calls.some(
+              ([batch]) =>
+                batch.sessionId === lostRec.id &&
+                batch.final &&
+                batch.batchSeq === params.batchSeq,
             )
           ) {
             droppedFinalAck = true;
@@ -462,7 +462,7 @@ describe.skipIf(process.platform === "win32")(
           {
             turnId: "turn-lost-1",
             onApproval: async (req) => {
-              await host1.sessions.blood.answerApproval(
+              await host1.sessions.blood.approvals.answerApproval(
                 lostRec,
                 req.requestId,
                 req.turnId,
@@ -493,7 +493,7 @@ describe.skipIf(process.platform === "win32")(
           purpose: "chat",
           conversationId: "conv-chat-1",
         });
-        const reattachStart = await host1.sessions.blood.startSession(
+        const reattachStart = await host1.sessions.blood.drivers.start(
           reattachRec,
           {
             driverProtocol: "acp",
@@ -521,6 +521,7 @@ describe.skipIf(process.platform === "win32")(
         });
 
         // Boot Host 2 against the SAME SQLite file & reconnect to the SAME live Blood Broker!
+        commits.mockClear();
         const host2 = sandbox.openHost(dir, dbPath, "fp-cp1-resilience", false);
         const joined = await host2.daemon.tryConnectExisting();
         expect(joined).toBe(true);
@@ -534,11 +535,9 @@ describe.skipIf(process.platform === "win32")(
         const reloadedLost = expectPresent(host2.sessions.get(lostRec.id));
         await host2.sessions.blood.reattach(reloadedLost);
         await vi.waitFor(() => {
-          expect(
-            host2.sessions.blood.commits.some(
-              (c) => c.batch.sessionId === lostRec.id && c.ack.ok,
-            ),
-          ).toBe(true);
+          expect(commits).toHaveReturnedWith(
+            expect.objectContaining({ sessionId: lostRec.id, ok: true }),
+          );
         });
         expect(
           host2.store.value(
@@ -566,7 +565,7 @@ describe.skipIf(process.platform === "win32")(
         const reattached = await host2.sessions.blood.reattach(
           reloadedReattach,
           {
-            waitForFinal: true,
+            waitForFinal: "pending",
           },
         );
         const reattachRes = await reattached.finalResult;
@@ -583,7 +582,7 @@ describe.skipIf(process.platform === "win32")(
         expect(reattachUsage.output).toBe(150);
         expect(reattachUsage.totalTokens).toBe(850);
         const idle = await host2.sessions.blood.reattach(reloadedReattach, {
-          waitForFinal: true,
+          waitForFinal: "pending",
         });
         expect(idle.finalResult).toBeNull();
 
@@ -618,7 +617,7 @@ describe.skipIf(process.platform === "win32")(
           purpose: "chat",
           conversationId: "conv-chat-1",
         });
-        const acpStart = await host.sessions.blood.startSession(acpRec, {
+        const acpStart = await host.sessions.blood.drivers.start(acpRec, {
           driverProtocol: "acp",
           acpCommand: process.execPath,
           acpArgs: [mockAcpAgentPath, "--session-id", "acp-cp1-iso-1"],
@@ -636,7 +635,7 @@ describe.skipIf(process.platform === "win32")(
           purpose: "chat",
           conversationId: "conv-chat-1",
         });
-        const oarStart = await host.sessions.blood.startSession(oarRec, {
+        const oarStart = await host.sessions.blood.drivers.start(oarRec, {
           driverProtocol: "oar",
           oarCommand: process.execPath,
           oarArgs: [
@@ -825,7 +824,7 @@ describe.skipIf(process.platform === "win32")(
           purpose: "chat",
           conversationId: "conv-chat-1",
         });
-        const concStart = await host.sessions.blood.startSession(concRec, {
+        const concStart = await host.sessions.blood.drivers.start(concRec, {
           driverProtocol: "acp",
           acpCommand: process.execPath,
           acpArgs: [mockAcpAgentPath, "--session-id", "acp-cp1-conc-1"],
@@ -834,11 +833,11 @@ describe.skipIf(process.platform === "win32")(
 
         // Register a session-level approval handler; prompt-scoped handler must NOT clobber it!
         let sessionHandlerCalls = 0;
-        const offSessionApproval = host.sessions.blood.onApproval(
+        const offSessionApproval = host.sessions.blood.approvals.onApproval(
           concRec.id,
           async (req) => {
             sessionHandlerCalls += 1;
-            await host.sessions.blood.answerApproval(
+            await host.sessions.blood.approvals.answerApproval(
               concRec,
               req.requestId,
               req.turnId,
@@ -853,7 +852,7 @@ describe.skipIf(process.platform === "win32")(
           {
             onApproval: async (req) => {
               scopedHandlerCalls += 1;
-              await host.sessions.blood.answerApproval(
+              await host.sessions.blood.approvals.answerApproval(
                 concRec,
                 req.requestId,
                 req.turnId,
@@ -932,6 +931,7 @@ describe.skipIf(process.platform === "win32")(
         vi.spyOn(Fold.prototype, "see").mockImplementation(forbidLegacy);
         vi.spyOn(Live.prototype, "prompt").mockImplementation(forbidLegacy);
 
+        const commits = vi.spyOn(SessionStore.prototype, "applyCommitBatch");
         const host = sandbox.openHost(dir, dbPath, "fp-cp1-rb-t2");
         const prog = await host.daemon.ensureConnected();
         sandbox.trackPid(prog.hello.pid);
@@ -944,7 +944,7 @@ describe.skipIf(process.platform === "win32")(
           purpose: "chat",
           conversationId: "conv-chat-1",
         });
-        const started = await host.sessions.blood.startSession(rec, {
+        const started = await host.sessions.blood.drivers.start(rec, {
           driverProtocol: "acp",
           acpCommand: process.execPath,
           acpArgs: [mockAcpAgentPath, "--session-id", "acp-cp1-rb-t2"],
@@ -970,7 +970,7 @@ describe.skipIf(process.platform === "win32")(
                   SELECT RAISE(ABORT, 'simulated disk full');
                 END;
               `);
-              await host.sessions.blood.answerApproval(
+              await host.sessions.blood.approvals.answerApproval(
                 rec,
                 req.requestId,
                 req.turnId,
@@ -988,11 +988,9 @@ describe.skipIf(process.platform === "win32")(
 
         await vi.waitFor(
           () => {
-            expect(
-              host.sessions.blood.commits.some(
-                (c) => c.batch.sessionId === rec.id && !c.ack.ok,
-              ),
-            ).toBe(true);
+            expect(commits).toHaveReturnedWith(
+              expect.objectContaining({ sessionId: rec.id, ok: false }),
+            );
           },
           { timeout: 10_000 },
         );
@@ -1077,7 +1075,7 @@ describe.skipIf(process.platform === "win32")(
           purpose: "chat",
           conversationId: "conv-chat-1",
         });
-        const started = await host1.sessions.blood.startSession(rec, {
+        const started = await host1.sessions.blood.drivers.start(rec, {
           driverProtocol: "acp",
           acpCommand: process.execPath,
           acpArgs: [mockAcpAgentPath, "--session-id", "acp-cp1-stale-1"],
@@ -1090,10 +1088,12 @@ describe.skipIf(process.platform === "win32")(
           args: { input: "create-file:must-not-auto-allow.txt" },
         });
         await vi.waitFor(() => {
-          expect(host1.sessions.blood.pendingApprovals(rec.id)).toHaveLength(1);
+          expect(
+            host1.sessions.blood.approvals.pendingApprovals(rec.id),
+          ).toHaveLength(1);
         });
         const req1 = expectPresent(
-          host1.sessions.blood.pendingApprovals(rec.id)[0],
+          host1.sessions.blood.approvals.pendingApprovals(rec.id)[0],
         );
 
         // Fail-closed approvals (Blocker 4): missing turnId, empty answers, invalid decision MUST all be rejected!
@@ -1121,6 +1121,19 @@ describe.skipIf(process.platform === "win32")(
         });
         expect(readProp(noDecisionReply, "kind")).toBe("rejected");
         expect(readProp(noDecisionReply, "code")).toBe("invalid_approval");
+        // The driver knows this alias, but it is not an explicit one-time decision on the Host wire.
+        const invalid = await host1.sessions.blood.approvals.answerQuestion(
+          rec,
+          req1.requestId,
+          {
+            kind: "answered",
+            answers: { decision: { selected: ["approve"] } },
+          },
+        );
+        expect(invalid).toMatchObject({ kind: "rejected", code: "error" });
+        expect(host1.sessions.blood.approvals.pendingApprovals(rec.id)).toEqual(
+          [req1],
+        );
         expect(existsSync(join(workDir, "must-not-auto-allow.txt"))).toBe(
           false,
         );
@@ -1132,7 +1145,9 @@ describe.skipIf(process.platform === "win32")(
         expect(host2.sessions.blood.connGen).toBeGreaterThan(
           host1.sessions.blood.connGen,
         );
-        expect(host2.sessions.blood.pendingApprovals(rec.id)).toHaveLength(1);
+        expect(
+          host2.sessions.blood.approvals.pendingApprovals(rec.id),
+        ).toHaveLength(1);
         expect(reattached.attached.running).toBe(true);
 
         // Stale Client 1 cancel MUST be rejected (`stale_owner`), leaving Client 2's turn & approval intact!
@@ -1143,7 +1158,9 @@ describe.skipIf(process.platform === "win32")(
         expect(staleCancel.kind).toBe("rejected");
         expect(staleCancel.code).toBe("stale_owner");
         expect(host2.sessions.blood.isRunning(rec.id)).toBe(true);
-        expect(host2.sessions.blood.pendingApprovals(rec.id)).toHaveLength(1);
+        expect(
+          host2.sessions.blood.approvals.pendingApprovals(rec.id),
+        ).toHaveLength(1);
 
         await expect(
           host1.sessions.blood.prompt(rec, "stale input"),
@@ -1155,13 +1172,15 @@ describe.skipIf(process.platform === "win32")(
             args: {},
           }),
         ).rejects.toMatchObject({ remoteCode: -32_008 });
-        expect(host2.sessions.blood.pendingApprovals(rec.id)).toHaveLength(1);
+        expect(
+          host2.sessions.blood.approvals.pendingApprovals(rec.id),
+        ).toHaveLength(1);
 
         // Client 2 explicitly rejects the pending approval -> turn finishes cleanly with 0 files written!
         const req2 = expectPresent(
-          host2.sessions.blood.pendingApprovals(rec.id)[0],
+          host2.sessions.blood.approvals.pendingApprovals(rec.id)[0],
         );
-        const ans2 = await host2.sessions.blood.answerApproval(
+        const ans2 = await host2.sessions.blood.approvals.answerApproval(
           rec,
           req2.requestId,
           req2.turnId,

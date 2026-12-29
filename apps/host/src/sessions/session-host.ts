@@ -1,5 +1,5 @@
 import type { AgentSnapshot } from "../agents";
-import type { BloodSessionStartOptions } from "./blood-engine";
+import type { BloodSessionStartOptions } from "./blood/drivers";
 import type { SessionRecord } from "./store";
 import type { ToolProviders } from "./tool-servers";
 import type { SessionRuntimeHost } from "./runtime-host";

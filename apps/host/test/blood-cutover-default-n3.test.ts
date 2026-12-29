@@ -53,6 +53,7 @@ const mockAcpAgentPath = join(
   repoRoot,
   "apps/host/test/fixtures/mock-acp-agent.mjs",
 );
+const testBin = process.env.YUKI_TEST_SERVER_BIN ?? defaultBloodBin;
 const requireBloodBin =
   process.env.YUKI_REQUIRE_BLOOD_BIN === "1" ||
   process.env.YUKI_TEST_SERVER_BIN !== undefined;
@@ -301,9 +302,12 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
   linuxX64BloodTest(
     "boots Blood yuki-server broker by default on Linux x64 with YUKI_BROKER_BACKEND unset, runs ACP turn without legacy TS Fold/Live, and disposes sessions on releaseProject",
     async () => {
-      expect(existsSync(defaultBloodBin)).toBe(true);
+      expect(existsSync(testBin)).toBe(true);
       vi.stubEnv("YUKI_BROKER_BACKEND", "");
-      vi.stubEnv("YUKI_BLOOD_SERVER_BIN", "");
+      vi.stubEnv(
+        "YUKI_BLOOD_SERVER_BIN",
+        process.env.YUKI_TEST_SERVER_BIN ?? "",
+      );
 
       const dir = mkdtempSync(join(tempRoot, "yuki-n3-default-blood-"));
       const dataDir = join(dir, "data");
@@ -436,7 +440,7 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
 
       // 1. Emergency rollback via YUKI_BROKER_BACKEND=node even though yuki-server exists
       vi.stubEnv("YUKI_BROKER_BACKEND", "node");
-      vi.stubEnv("YUKI_BLOOD_SERVER_BIN", defaultBloodBin);
+      vi.stubEnv("YUKI_BLOOD_SERVER_BIN", testBin);
       const nodeHost = await startHost({
         dataDir: join(dir, "node-data"),
         port: 0,
@@ -500,9 +504,12 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
   linuxX64BloodTest(
     "disposes Blood sessions across clearConversation, remodel (reopening with new model), releaseAgent, clearContext, letGoTask, and cascade-deleted forgetTask",
     async () => {
-      expect(existsSync(defaultBloodBin)).toBe(true);
+      expect(existsSync(testBin)).toBe(true);
       vi.stubEnv("YUKI_BROKER_BACKEND", "");
-      vi.stubEnv("YUKI_BLOOD_SERVER_BIN", "");
+      vi.stubEnv(
+        "YUKI_BLOOD_SERVER_BIN",
+        process.env.YUKI_TEST_SERVER_BIN ?? "",
+      );
 
       const dir = mkdtempSync(join(tempRoot, "yuki-n3-retire-blood-"));
       const dataDir = join(dir, "data");
@@ -551,7 +558,7 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
               (await host.localDaemon?.runtimes.sessionsOf()) ?? []
             ).filter((s) => s.live).length;
             expect(brokerLive).toBe(0);
-            expect(sessions.blood.managedSessionIds()).toHaveLength(0);
+            expect(sessions.blood.drivers.list()).toHaveLength(0);
           },
           { timeout: 10_000 },
         );
@@ -609,7 +616,7 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
         agentIds: [agent.id],
       });
       await sendAndWait(chat1.id, "hello clear");
-      expect(sessions.blood.managedSessionIds()).toHaveLength(1);
+      expect(sessions.blood.drivers.list()).toHaveLength(1);
       await sessions.clearConversation(chat1.id);
       await expectZeroBloodSessions();
 
@@ -631,7 +638,7 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
       );
       const nativeIdBefore = sessions.get(sessionId2)?.nativeId;
       expect(nativeIdBefore).toBeTruthy();
-      expect(sessions.blood.managedSessionIds()).toHaveLength(1);
+      expect(sessions.blood.drivers.list()).toHaveLength(1);
 
       await sessions.remodel(agent.id, "new-model-v2");
       await expectZeroBloodSessions();
@@ -641,7 +648,7 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
       expect(afterRemodel?.nativeId).toBeTruthy();
       expect(afterRemodel?.nativeId).not.toBe(nativeIdBefore);
       expect(afterRemodel?.model).toBe("new-model-v2");
-      expect(sessions.blood.managedSessionIds()).toHaveLength(1);
+      expect(sessions.blood.drivers.list()).toHaveLength(1);
 
       // 3. releaseAgent disposes Blood sessions for the agent.
       await sessions.releaseAgent(agent.id);
@@ -659,7 +666,7 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
         "ctx",
       );
       expect(ctxRun.end.status).toBe("completed");
-      expect(sessions.blood.managedSessionIds()).toHaveLength(1);
+      expect(sessions.blood.drivers.list()).toHaveLength(1);
       await sessions.clearContext(project.id, agent.id);
       await expectZeroBloodSessions();
 
@@ -683,12 +690,10 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
       await vi.waitFor(
         () => {
           expect(
-            sessions.blood
-              .managedSessions()
-              .some((s) => s.taskId === task1?.id),
+            sessions.blood.drivers.list().some((s) => s.taskId === task1?.id),
           ).toBe(true);
-          const sid = sessions.blood
-            .managedSessions()
+          const sid = sessions.blood.drivers
+            .list()
             .find((s) => s.taskId === task1?.id)?.sessionId;
           expect(sid !== undefined && !sessions.blood.isRunning(sid)).toBe(
             true,
@@ -718,8 +723,8 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
       let task2SessionId = "";
       await vi.waitFor(
         () => {
-          const entry = sessions.blood
-            .managedSessions()
+          const entry = sessions.blood.drivers
+            .list()
             .find((s) => s.taskId === task2?.id);
           expect(entry).toBeTruthy();
           expect(
@@ -741,9 +746,12 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
   linuxX64BloodTest(
     "recovers uncommitted partial output when ACP child crashes while Host is down and frees hostId for subsequent turns",
     async () => {
-      expect(existsSync(defaultBloodBin)).toBe(true);
+      expect(existsSync(testBin)).toBe(true);
       vi.stubEnv("YUKI_BROKER_BACKEND", "");
-      vi.stubEnv("YUKI_BLOOD_SERVER_BIN", "");
+      vi.stubEnv(
+        "YUKI_BLOOD_SERVER_BIN",
+        process.env.YUKI_TEST_SERVER_BIN ?? "",
+      );
 
       const dir = mkdtempSync(join(tempRoot, "yuki-n3-crash-restart-"));
       const dataDir = join(dir, "data");

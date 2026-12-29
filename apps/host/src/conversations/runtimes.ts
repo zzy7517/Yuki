@@ -13,7 +13,8 @@ import type { ConversationRecord } from "./store";
 import type { SwarmTurnLocation } from "./turn-resources";
 
 export interface ResolvedConversationRuntime {
-  runtime: Runtime;
+  /** A configured Blood agent can advertise commands without a standalone OAR seat. */
+  runtime: Runtime | { id: string; bloodOnly: true };
   cwd: string;
   machineId: string;
 }
@@ -23,6 +24,7 @@ export function conversationRuntimes({
   agents,
   projects,
   primaryId,
+  supportsBloodRuntime,
   runtimes,
   ssh,
   tasks,
@@ -34,6 +36,7 @@ export function conversationRuntimes({
     "require" | "get" | "directoriesOnMachine" | "requirePrimary"
   >;
   primaryId: string;
+  supportsBloodRuntime?: ((id: string) => boolean) | undefined;
   runtimes: Pick<Offering, "seats">;
   ssh: {
     requireRuntimes(machineId: string): {
@@ -64,6 +67,16 @@ export function conversationRuntimes({
         ? runtimes.seats.get(agent.runtime)?.runtime
         : ssh.requireRuntimes(machineId).get(agent.runtime);
     if (!runtime) {
+      if (
+        machineId === primaryId &&
+        supportsBloodRuntime?.(agent.runtime) === true
+      ) {
+        return {
+          runtime: { id: agent.runtime, bloodOnly: true },
+          cwd,
+          machineId,
+        };
+      }
       throw new Refusal("unknown_runtime", "Unknown runtime");
     }
     return { runtime, cwd, machineId };

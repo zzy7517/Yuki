@@ -578,17 +578,19 @@ describe.skipIf(process.platform === "win32")(
       async () => {
         const { start, sessions, record, send, agent } = await receiptChat();
         const blood = sessions.blood;
-        expect(await blood.goalCommand(record, "pause")).toMatchObject({
-          controlText: "Goal change requested.",
-        });
+        expect(await blood.controls.goalCommand(record, "pause")).toMatchObject(
+          {
+            controlText: "Goal change requested.",
+          },
+        );
         await start();
         const joined = await send("accepted-follow-up");
         expect(joined.joined).toEqual([agent.id]);
-        expect(await blood.readGoal(record)).toMatchObject({
+        expect(await blood.controls.readGoal(record)).toMatchObject({
           objective: "work",
           status: "active",
         });
-        expect(blood.goalOf(record.id)).toMatchObject({
+        expect(blood.controls.goalOf(record.id)).toMatchObject({
           objective: "work",
           status: "active",
         });

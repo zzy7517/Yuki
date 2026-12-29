@@ -1462,6 +1462,29 @@ priv fn broker_json_answer_str(cur: std.json.Cursor, key: str) -> Option<str> {
     }
 }
 
+// A chat answer and a direct driver approval must pass the same explicit
+// decision check before the session engine consumes the pending request.
+priv fn broker_approval_reply(host_id: str, op: str, args: std.json.Cursor) -> Option<DriverApprovalReply> {
+    let request_id = ext_str(args,"requestId")
+    let turn_id = ext_str(args,"turnId")
+    let decision = ext_str(args,"decision")
+    if op == "answerQuestion" {
+        let .Some(answer) = acp_json_opt_field(args,"answer") else { return .None }
+        let answers = acp_json_opt_field(answer,"answers")
+        // Older Hosts sent the turn ID as a named answer.
+        if turn_id.is_empty() && answers is .Some(fields) { turn_id = broker_json_answer_str(fields,"turnId") ?? "" }
+        let kind = ext_str(answer,"kind")
+        if kind == "declined" {
+            decision = "reject_once"
+        } else if kind == "answered" && answers is .Some(fields) {
+            decision = broker_json_answer_str(fields,"decision") ?? ""
+        } else { return .None }
+    }
+    if request_id.is_empty() || turn_id.is_empty() { return .None }
+    if decision != "allow_once" && decision != "reject_once" && decision != "cancel" { return .None }
+    .Some(DriverApprovalReply { session_id: host_id.clone(), turn_id, request_id, decision })
+}
+
 priv fn broker_session_purpose_from_str(raw: Option<str>) -> SessionPurpose {
     match raw {
         .Some(s) if s == "task" => .Task,
@@ -2539,7 +2562,7 @@ priv fn broker_handle_session_attach(
         attach_goal_json = broker_goal_json(eng.goal, eng.goal_status, eng.goal_token_budget)
         attach_title = eng.context.title.clone()
         if eng.context.commands is .Some(cmds) {
-            attach_commands_json = .Some(session_commands_to_json(cmds.view_of()))
+            attach_commands_json = .Some(session_commands_to_json(cmds.entries.view_of()))
         }
         attach_context_json = .Some(eng.context.reading.to_json(session.runtime_id))
         if !eng.children.snapshot_views().is_empty() {
@@ -2547,19 +2570,11 @@ priv fn broker_handle_session_attach(
         }
         let cur_gen = eng.identity.conn_gen
         eng.pending_approvals.for_each { _, pa =>
-            let pw = std.json.Writer.with_capacity(256)
-            pw.begin_object()
-            pw.field_u64("connGen", cur_gen)
-            pw.field_str("sessionId", pa.session_id)
-            pw.field_str("nativeId", session.session_id)
-            pw.field_str("turnId", pa.turn_id)
-            pw.field_str("requestId", pa.request_id)
-            pw.field_str("kind", pa.kind)
-            pw.field_str("callId", pa.request_id)
-            pw.field_str("title", pa.summary)
-            if forms.lookup(pa.request_id) is .Some(form) { pw.field_raw("form",form) ?? () }
-            pw.end_object()
-            pending_approvals_json.push(pw.finish())
+            pending_approvals_json.push(approval_request_notify_json(ApprovalNotifyPayload {
+                conn_gen: cur_gen, host_id: pa.session_id.clone(), native_id: session.session_id.clone(),
+                turn_id: pa.turn_id.clone(), request_id: pa.request_id.clone(), kind: pa.kind.clone(),
+                call_id: pa.request_id.clone(), title: pa.summary.clone(), form: forms.lookup(pa.request_id),
+            }))
         }
         session.engine = .Some(move eng)
     }
@@ -3854,53 +3869,7 @@ priv fn broker_handle_session_control(
                 }
             }
         } else if op == "answerApproval" || op == "answerQuestion" {
-            let qid = match args_opt {
-                .Some(ac) => acp_json_opt_str(ac, "requestId") ?? "",
-                .None => "",
-            }
-            // Fail-closed (Contract C R4): NEVER borrow active_turn_id when turnId is omitted!
-            let turn_id = match args_opt {
-                .Some(ac) => match acp_json_opt_str(ac, "turnId") {
-                    .Some(t) if !t.is_empty() => t,
-                    _ => match acp_json_opt_field(ac, "answer") {
-                        .Some(ans) => match acp_json_opt_field(ans, "answers") {
-                            .Some(ans_map) => broker_json_answer_str(ans_map, "turnId") ?? "",
-                            .None => "",
-                        },
-                        .None => "",
-                    },
-                },
-                .None => "",
-            }
-            // Fail-closed: NEVER default an ambiguous or empty answer to allow_once!
-            let decision = if op == "answerApproval" {
-                match args_opt {
-                    .Some(ac) => acp_json_opt_str(ac, "decision") ?? "",
-                    .None => "",
-                }
-            } else {
-                match args_opt {
-                    .Some(ac) => match acp_json_opt_field(ac, "answer") {
-                        .Some(ans) => {
-                            let akind = acp_json_opt_str(ans, "kind") ?? ""
-                            if akind == "declined" {
-                                "reject_once"
-                            } else if akind == "answered" {
-                                match acp_json_opt_field(ans, "answers") {
-                                    .Some(amap) => broker_json_answer_str(amap, "decision") ?? "",
-                                    .None => "",
-                                }
-                            } else {
-                                ""
-                            }
-                        },
-                        .None => "",
-                    },
-                    .None => "",
-                }
-            }
-            let valid_decision = decision == "allow_once" || decision == "reject_once" || decision == "cancel"
-            if qid.is_empty() || turn_id.is_empty() || !valid_decision {
+            let .Some(reply) = broker_approval_reply(host_id,op,std.json.Cursor.new(args_raw)) else {
                 state.sessions.insert(session_id.clone(), move session)
                 let rw = std.json.Writer.with_capacity(160)
                 rw.begin_object()
@@ -3912,6 +3881,9 @@ priv fn broker_handle_session_control(
                 return
             }
 
+            let qid = reply.request_id
+            let turn_id = reply.turn_id
+            let decision = reply.decision
             // Enforce Blood SessionEngine turn-scoped approval gate FIRST (Contract C R4).
             let verdict: SessionApprovalVerdict = match std.mem.take(mut session.engine) {
                 .Some(eng) => {
@@ -3945,12 +3917,6 @@ priv fn broker_handle_session_control(
                     if dkind == .Acp {
                         let ans_res: Result<(DriverApprovalOutcome, Vec<DriverEvent>), ServerError> = match drivers.take_acp(session_id) {
                             .Some(acp) => {
-                                let reply = DriverApprovalReply {
-                                    session_id: host_id.clone(),
-                                    turn_id: turn_id.clone(),
-                                    request_id: qid.clone(),
-                                    decision: decision.clone(),
-                                }
                                 let r = try { .Ok(acp.answer_approval(reply)?) } catch { err => .Err(err) }
                                 drivers.insert_acp(session_id, move acp)
                                 r
@@ -4912,37 +4878,25 @@ pub fn broker_dispatch_json_frame(
         let machine_id = acp_json_opt_str(params, "machineId") ?? "local"
         let runtime_id = acp_json_opt_str(params, "runtimeId") ?? ""
         let cwd = acp_json_opt_str(params, "cwd") ?? ""
-        let live_cmds: Option<str> = match sid_opt {
-            .Some(sid) if !sid.is_empty() => match state.sessions.get_view(sid) {
-                .Some(s) => match s.engine {
-                    .Some(eng) => match eng.context.commands {
-                        .Some(cmds) => .Some(session_commands_to_json(cmds.view_of())),
-                        .None => .None,
-                    },
+        let live: Option<SessionCommands> = match sid_opt {
+            .Some(sid) if machine_id == "local" => match state.sessions.get_view(sid) {
+                .Some(s) if !s.dead && s.runtime_id == runtime_id && (s.cwd ?? "") == cwd => match s.engine {
+                    .Some(eng) => eng.context.commands.clone(),
                     .None => .None,
                 },
-                .None => .None,
+                _ => .None,
             },
             _ => .None,
         }
         let w = std.json.Writer.with_capacity(256)
         w.begin_object()
-        match live_cmds {
-            .Some(cj) => {
-                w.field_raw("commands", cj) ?? w.field_null("commands")
-                w.field_bool("live", true)
-            },
-            .None => match state.command_cache.get(machine_id, runtime_id, cwd) {
-                .Some(cached) => {
-                    let cj = session_commands_to_json(cached.view_of())
-                    w.field_raw("commands", cj) ?? w.field_null("commands")
-                    w.field_bool("live", false)
-                },
-                .None => {
-                    w.field_null("commands")
-                    w.field_bool("live", false)
-                },
-            },
+        w.field_bool("live",live.is_some())
+        let list = if live.is_some() { move live } else { state.command_cache.get(machine_id,runtime_id,cwd) }
+        if list is .Some(commands) {
+            w.field_raw("commands",session_commands_to_json(commands.entries.view_of())) ?? w.field_null("commands")
+            w.field_i64("observedAt",commands.observed_at_ms)
+        } else {
+            w.field_null("commands")
         }
         w.end_object()
         broker_send_result(mut state, mut client, req_id, w.finish())

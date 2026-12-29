@@ -57,15 +57,19 @@ export type {
 export {
   BLOOD_COMMIT_BATCH_CAPABILITY,
   BLOOD_ENGINE_CAPABILITY,
-  BloodSessionClient,
-  parseBloodCommitBatch,
   supportsBloodSessionEngine,
-  type BloodApprovalRequest,
+} from "./blood/wire";
+export { parseBloodCommitBatch } from "./blood/commit";
+export type { BloodApprovalRequest } from "./blood/approvals";
+export type { BloodTurnResult } from "./blood/turn-commits";
+export {
+  BloodSessionClient,
   type BloodPromptOptions,
-  type BloodSessionStartOptions,
-  type BloodSessionStartResult,
-  type BloodTurnResult,
 } from "./blood-engine";
+export type {
+  BloodSessionStartOptions,
+  BloodSessionStartResult,
+} from "./blood/drivers";
 
 export type { TaskToolServer } from "./tool-servers";
 

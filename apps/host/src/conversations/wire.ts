@@ -50,7 +50,8 @@ import { type Settings } from "../settings";
 import { type Store } from "@yuki/host-core/store";
 import { type Tasks } from "../tasks";
 import { type Wire } from "@yuki/host-core/pipe/wire-service";
-import { type Runtime } from "@botiverse/oar";
+import type { ResolvedConversationRuntime } from "./runtimes";
+import { slashCatalog } from "./slash";
 
 interface ConversationWireDeps {
   drafts: ConversationDrafts;
@@ -77,15 +78,11 @@ interface ConversationWireDeps {
   conversationRuntime: (
     agentId: string,
     conversation: ConversationRecord,
-  ) => Promise<{
-    runtime: Runtime | ThinRuntime;
-    cwd: string;
-    machineId: string;
-  }>;
+  ) => Promise<ResolvedConversationRuntime>;
   workspaceRuntime: (
     agentId: string,
     projectId: string,
-  ) => { runtime: Runtime | ThinRuntime; cwd: string; machineId: string };
+  ) => ResolvedConversationRuntime;
   sessions: Sessions;
   attachments: Attachments;
   membersOn: (
@@ -1232,6 +1229,9 @@ export function registerConversationWire({
           agentId,
           conversation,
         );
+        if ("bloodOnly" in runtime) {
+          throw new Refusal("unknown_runtime", "Unknown runtime");
+        }
         const data = args.optionalString("data");
         let input: DictationInput = { kind: "sources" };
         if (data !== undefined) {
@@ -1282,9 +1282,12 @@ export function registerConversationWire({
           args.string("agentId"),
           args.string("projectId"),
         );
-        const result = await readList(runtime, cwd, kind);
+        const result =
+          "bloodOnly" in runtime
+            ? { kind: "unsupported" as const, code: "no_inventory" }
+            : await readList(runtime, cwd, kind);
         if (kind === "commands" && result.kind !== "ok") {
-          const observed = sessions.observedCommands({
+          const observed = await sessions.observedCommands({
             machineId,
             runtime: runtime.id,
             cwd,
@@ -1326,12 +1329,21 @@ export function registerConversationWire({
           ? null
           : (engine.conversations.participant(conversation.id, leader)
               ?.sessionId ?? null);
-        const observed = sessions.observedCommands({
+        const observed = await sessions.observedCommands({
           sessionId,
           machineId,
           runtime: runtime.id,
           cwd,
         });
+        if ("bloodOnly" in runtime) {
+          return {
+            status:
+              observed === undefined
+                ? ("unavailable" as const)
+                : ("ok" as const),
+            commands: slashCatalog(observed?.commands ?? [], []),
+          };
+        }
         return readSlash(runtime, cwd, [], observed?.commands);
       },
       { unordered: true },

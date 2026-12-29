@@ -503,15 +503,15 @@ priv fn exercise_aux_session_invariants() fails { ServerError } {
     if ctx.reading.reason != .ModelChanged {
         fail ServerError.Assertion { detail: "expected ModelChanged context reason" }
     }
-    ctx.set_commands(["/compact", "/review"])
+    ctx.set_commands(["/compact", "/review"], 1040)
     if ctx.commands is .Some(cmds) {
-        cache.put("local", "claude", "/repo", cmds.view_of())
+        cache.put("local", "claude", "/repo", cmds)
     }
     let cached_cmds = cache.get("local", "claude", "/repo")
     let .Some(found_cmds) = cached_cmds else {
         fail ServerError.Assertion { detail: "command cache lookup failed" }
     }
-    if found_cmds.len() != 2 || found_cmds[0].name != "compact" {
+    if found_cmds.observed_at_ms != 1040 || found_cmds.entries.len() != 2 || found_cmds.entries[0].name != "compact" {
         fail ServerError.Assertion { detail: "unexpected cached commands" }
     }
 

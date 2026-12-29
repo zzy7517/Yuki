@@ -279,7 +279,7 @@ describe("Wave 4 N4/N5 Cross-Module Integration (T04 + T05 + T07)", () => {
         purpose: "task",
         taskId: "task-1",
       });
-      const started = await host.sessions.blood.startSession(sessionRec, {
+      const started = await host.sessions.blood.drivers.start(sessionRec, {
         driverProtocol: "acp",
         acpCommand: process.execPath,
         acpArgs: [mockAcpAgentPath, "--session-id", "acp-n4n5-wt"],

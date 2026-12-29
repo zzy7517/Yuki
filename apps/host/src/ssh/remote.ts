@@ -542,6 +542,16 @@ export class RemoteProgram {
     )) as ControlAnswers[O];
   }
 
+  /** Blood broker extensions are decoded by the session module, outside the daemon RPC schema. */
+  async requestBlood(
+    method: "session.control" | "session.commands" | "session.planRecovery",
+    params: Record<string, unknown>,
+    limitMs?: number,
+  ): Promise<unknown> {
+    const reply = await this.#ask(method, params, limitMs);
+    return reply;
+  }
+
   async #ask(
     method: string,
     params: object,

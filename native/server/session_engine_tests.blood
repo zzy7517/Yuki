@@ -282,8 +282,8 @@ test "SessionContextState handles Codex null-window, inconsistent percent, compa
     assert restored.compacted_at_ms == .Some(140)
 
     // Explicit empty command list `[]` is distinct from unknown `.None`.
-    ctx.set_commands([])
-    assert ctx.commands is .Some(empty_cmds) && empty_cmds.is_empty()
+    ctx.set_commands([], 710)
+    assert ctx.commands is .Some(empty_cmds) && empty_cmds.entries.is_empty() && empty_cmds.observed_at_ms == 710
 }
 
 test "SessionEngine fences stale conn_gen and post-reconcile native_id drift (Postmortem 083 & 130)" {

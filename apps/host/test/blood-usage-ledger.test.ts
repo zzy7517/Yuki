@@ -36,7 +36,7 @@ bloodTest.each([false, true])(
       cwd: dir,
       conversationId: "conv-chat-1",
     });
-    await host.sessions.blood.startSession(record, {
+    await host.sessions.blood.drivers.start(record, {
       driverProtocol: "acp",
       acpCommand: process.execPath,
       acpArgs: [join(import.meta.dirname, "fixtures/acp-extensions/agent.mjs")],

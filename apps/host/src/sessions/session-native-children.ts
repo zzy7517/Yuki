@@ -103,7 +103,7 @@ export class SessionNativeChildren {
       const sessionId = row.session_id;
       if (
         this.#state.live.has(sessionId) ||
-        this.#state.blood.isManaged(sessionId)
+        this.#state.blood.drivers.has(sessionId)
       ) {
         continue;
       }

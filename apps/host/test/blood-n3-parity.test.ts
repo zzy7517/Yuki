@@ -288,7 +288,7 @@ async function handlePrompt(id, params) {
 
   try {
     if (text.startsWith("emit-meta:")) {
-      const title = text.slice("emit-meta:".length).trim() || "Blood Native Title";
+      const title = "Blood Native Title";
       sendUpdate({
         sessionUpdate: "available_commands_update",
         availableCommands: [
@@ -692,7 +692,6 @@ describe.skipIf(process.platform === "win32")(
           ConversationResults["create"]
         >("conversations", "create", {
           projectId: project.id,
-          name: "N3Chat",
           agentIds: [agent.id],
         });
         await followTarget(client, `conversations.${chat.id}`);
@@ -708,7 +707,7 @@ describe.skipIf(process.platform === "win32")(
         const sentMeta = await client.call<ConversationResults["send"]>(
           "conversations",
           "send",
-          { conversationId: chat.id, text: "emit-meta:Blood Native Title" },
+          { conversationId: chat.id, text: "emit-meta:" },
         );
         const metaReplyId = requirePresent(
           sentMeta.replies[0]?.id,
@@ -737,43 +736,66 @@ describe.skipIf(process.platform === "win32")(
           "session record",
         );
 
-        // Verify Commands observed + cached in Blood `SessionCommandCache` & `BloodSessionClient`.
-        await until(
-          () =>
-            sessions.blood.observedCommands({
-              sessionId,
-              runtime: "acp",
-              cwd: projectDir,
-            }) !== undefined,
-          "observed commands propagated",
-          5000,
-        );
-        const observed = requirePresent(
-          sessions.blood.observedCommands({
-            sessionId,
-            runtime: "acp",
-            cwd: projectDir,
-          }),
-          "observed commands",
-        );
-        expect(observed.live).toBe(true);
-        expect(observed.commands.map((c) => c.name)).toEqual([
-          "review",
-          "status",
-        ]);
-        const queried = await sessions.blood.queryCommands({
-          sessionId,
-          runtimeId: "acp",
+        // The configured ACP runtime has no OAR seat. Both menu endpoints must
+        // still see the broker's catalog and its original observation time.
+        const scope = {
+          machineId: requirePresent(host.localDaemon, "broker").machineId,
+          runtime: record.runtime,
           cwd: projectDir,
+        };
+        const commands = async () =>
+          client.call<ConversationResults["commands"]>(
+            "conversations",
+            "commands",
+            {
+              conversationId: chat.id,
+            },
+          );
+        const inventory = async () =>
+          client.call<ConversationResults["inventory"]>(
+            "conversations",
+            "inventory",
+            {
+              agentId: agent.id,
+              projectId: project.id,
+              kind: "commands",
+            },
+          );
+        const observed = requirePresent(
+          await sessions.observedCommands({ ...scope, sessionId }),
+          "live command catalog",
+        );
+        const expected = [{ name: "review" }, { name: "status" }];
+        expect(observed.live).toBe(true);
+        expect(observed.commands).toMatchObject(expected);
+        expect(await sessions.observedCommands(scope)).toEqual({
+          ...observed,
+          live: false,
         });
-        expect(queried.live).toBe(true);
-        expect(queried.commands?.map((c) => c.name)).toEqual([
-          "review",
-          "status",
-        ]);
+        expect(await commands()).toMatchObject({
+          status: "ok",
+          commands: expected,
+        });
+        expect(await inventory()).toMatchObject({
+          kind: "ok",
+          view: "context",
+          observedAt: observed.observedAt,
+          items: expected,
+        });
+        for (const other of [
+          { machineId: "ssh-other" },
+          { runtime: "acp.other" },
+          { cwd: dataDir },
+        ]) {
+          expect(
+            await sessions.observedCommands({ ...scope, ...other, sessionId }),
+          ).toBeUndefined();
+        }
 
         // Verify Native Title propagated from Blood -> Host!
-        expect(sessions.blood.titleOf(sessionId)).toBe("Blood Native Title");
+        expect(host.product.engine.conversations.get(chat.id)?.name).toBe(
+          "Blood Native Title",
+        );
 
         // Verify Context Reading persisted in SQLite (`context_used`, `context_window`, `context_reason = NULL`)!
         await until(
@@ -815,22 +837,14 @@ describe.skipIf(process.platform === "win32")(
           "empty commands reply done",
           15_000,
         );
-        await until(
-          () =>
-            sessions.blood.observedCommands({
-              sessionId,
-              runtime: "acp",
-              cwd: projectDir,
-            })?.commands.length === 0,
-          "explicit empty commands [] propagated",
-          5000,
-        );
+        expect(await commands()).toEqual({ status: "ok", commands: [] });
+        expect(await inventory()).toMatchObject({ kind: "ok", items: [] });
 
         // 2. Honest fail-closed capabilities on ACP across `session.start`, `session.attach`, AND `session.members`:
         //    ACP lacks `steer`, `compact`, `stopTask`, and `goal` -> MUST advertise `false` everywhere and
         //    fail closed with ZERO fake in-memory success and ZERO RPCs sent to the ACP subprocess!
         const acpCaps = requirePresent(
-          sessions.blood.capabilitiesOf(sessionId),
+          sessions.blood.drivers.capabilitiesOf(sessionId),
           "acp caps",
         );
         expect(acpCaps.steer).toBe(false);
@@ -843,10 +857,10 @@ describe.skipIf(process.platform === "win32")(
           "broker prog",
         );
         await expect(
-          sessions.blood.goalCommand(record, "unsupported goal"),
+          sessions.blood.controls.goalCommand(record, "unsupported goal"),
         ).rejects.toThrow("does not support");
         const caps = vi
-          .spyOn(sessions.blood, "capabilitiesOf")
+          .spyOn(sessions.blood.drivers, "capabilitiesOf")
           .mockReturnValue({
             ...acpCaps,
             features: {
@@ -856,13 +870,13 @@ describe.skipIf(process.platform === "win32")(
             },
           });
         await expect(
-          sessions.blood.goalCommand(record, "--tokens 0 work"),
+          sessions.blood.controls.goalCommand(record, "--tokens 0 work"),
         ).rejects.toThrow("positive integer");
         await expect(
-          sessions.blood.goalCommand(record, "--tokens 20 work"),
+          sessions.blood.controls.goalCommand(record, "--tokens 20 work"),
         ).rejects.toThrow("do not support token budgets");
         await expect(
-          sessions.blood.goalCommand(record, "work"),
+          sessions.blood.controls.goalCommand(record, "work"),
         ).resolves.toEqual({ objective: "work", goalAction: "set" });
         caps.mockRestore();
         const acpNativeId = requirePresent(record.nativeId, "acp nativeId");
@@ -912,7 +926,7 @@ describe.skipIf(process.platform === "win32")(
           { session: sessionId, objective: "Must reject on ACP" },
         );
         expect(acpGoalRes.set).toBe(false);
-        expect(sessions.blood.goalOf(sessionId)).toBeNull();
+        expect(sessions.blood.controls.goalOf(sessionId)).toBeNull();
 
         const acpCompactRes = await sessions.compact(
           record,
@@ -988,14 +1002,14 @@ describe.skipIf(process.platform === "win32")(
 
         // Sending the middle hold first must leave both neighbours runnable.
         const idleRecord = requirePresent(sessions.get(sessionId), "idle ACP");
-        const earlier = await sessions.blood.enqueue(
+        const earlier = await sessions.blood.holds.enqueue(
           idleRecord,
           "delayed-turn:30:20:10:earlier-acp",
           "hold-earlier-acp",
           { holdOnly: true },
         );
         let idleHoldStarted = false;
-        const heldIdle = await sessions.blood.enqueue(
+        const heldIdle = await sessions.blood.holds.enqueue(
           requirePresent(sessions.get(sessionId), "rec for idle hold"),
           "delayed-turn:30:20:10:idle-sendheld-acp-ok",
           "hold-idle-acp",
@@ -1008,7 +1022,7 @@ describe.skipIf(process.platform === "win32")(
         );
         expect(heldIdle).toBeDefined();
         let laterStarted = false;
-        const later = await sessions.blood.enqueue(
+        const later = await sessions.blood.holds.enqueue(
           idleRecord,
           "delayed-turn:30:20:10:later-acp",
           "hold-later-acp",
@@ -1229,9 +1243,12 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
             "--no-login-shell",
           ],
         };
-        const oarStart = await sessions.blood.startSession(steerRec, oarLaunch);
+        const oarStart = await sessions.blood.drivers.start(
+          steerRec,
+          oarLaunch,
+        );
         const oarCaps = requirePresent(
-          sessions.blood.capabilitiesOf(steerRec.id),
+          sessions.blood.drivers.capabilitiesOf(steerRec.id),
           "oar caps",
         );
         expect(oarCaps.steer).toBe(true);
@@ -1275,14 +1292,14 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
         });
 
         // Queue both inputs before the timed turn so a slow machine cannot bypass auto-dispatch.
-        const heldReject = await sessions.blood.enqueue(
+        const heldReject = await sessions.blood.holds.enqueue(
           steerRec,
           "reject-hold-prompt",
           "hold-oar-reject",
           { holdOnly: true },
         );
         let nextStarted = false;
-        const next = await sessions.blood.enqueue(
+        const next = await sessions.blood.holds.enqueue(
           steerRec,
           "after-rejected-hold",
           "hold-oar-next",
@@ -1338,7 +1355,7 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
 
         // 4b. Idle `sendHeld` on OAR dispatches real `driver.prompt` & completes cleanly!
         let oarIdleStarted = false;
-        const heldOarIdle = await sessions.blood.enqueue(
+        const heldOarIdle = await sessions.blood.holds.enqueue(
           steerRec,
           "idle-oar-sendheld",
           "hold-oar-idle",
@@ -1370,35 +1387,35 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
           },
         );
         expect(setRes.set).toBe(true);
-        expect(await sessions.blood.readGoal(steerRec)).toEqual({
+        expect(await sessions.blood.controls.readGoal(steerRec)).toEqual({
           objective: "Ship N3 Parity",
           status: "blocked",
           tokenBudget: 50_000,
         });
         await expect(
-          sessions.blood.goalCommand(steerRec, "refused goal"),
+          sessions.blood.controls.goalCommand(steerRec, "refused goal"),
         ).rejects.toThrow("goal refused");
         await expect(
-          sessions.blood.goalCommand(steerRec, "pause"),
+          sessions.blood.controls.goalCommand(steerRec, "pause"),
         ).resolves.toHaveProperty("controlText");
-        expect(await sessions.blood.readGoal(steerRec)).toEqual({
+        expect(await sessions.blood.controls.readGoal(steerRec)).toEqual({
           objective: "Ship N3 Parity",
           status: "paused",
           tokenBudget: 50_000,
         });
-        expect(sessions.blood.goalOf(steerRec.id)?.objective).toBe(
+        expect(sessions.blood.controls.goalOf(steerRec.id)?.objective).toBe(
           "Ship N3 Parity",
         );
         await expect(
-          sessions.blood.goalCommand(steerRec, "resume"),
+          sessions.blood.controls.goalCommand(steerRec, "resume"),
         ).resolves.toHaveProperty("controlText");
-        expect(sessions.blood.goalOf(steerRec.id)).toEqual({
+        expect(sessions.blood.controls.goalOf(steerRec.id)).toEqual({
           objective: "Ship N3 Parity",
           status: "active",
           tokenBudget: 50_000,
         });
         await expect(
-          sessions.blood.goalCommand(steerRec, "--tokens 0 invalid"),
+          sessions.blood.controls.goalCommand(steerRec, "--tokens 0 invalid"),
         ).rejects.toThrow("positive integer");
         const clearRes = await client.call<{ cleared: boolean }>(
           "sessions",
@@ -1406,26 +1423,28 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
           { session: steerRec.id },
         );
         expect(clearRes.cleared).toBe(true);
-        expect(await sessions.blood.readGoal(steerRec)).toBeNull();
-        const goalReadEmpty = await sessions.blood.goalCommand(steerRec, "");
+        expect(await sessions.blood.controls.readGoal(steerRec)).toBeNull();
+        const goalReadEmpty = await sessions.blood.controls.goalCommand(
+          steerRec,
+          "",
+        );
         expect(
           "controlText" in goalReadEmpty ? goalReadEmpty.controlText : "",
         ).toContain("No active goal");
-        const goalSetCmd = await sessions.blood.goalCommand(
+        const goalSetCmd = await sessions.blood.controls.goalCommand(
           steerRec,
           "--tokens 123 Finish Blood N3",
         );
         expect("objective" in goalSetCmd ? goalSetCmd.objective : "").toBe(
           "Finish Blood N3",
         );
-        const readAfterCmd = await sessions.blood.readGoal(steerRec);
+        const readAfterCmd = await sessions.blood.controls.readGoal(steerRec);
         expect(readAfterCmd?.objective).toBe("Finish Blood N3");
         expect(readAfterCmd?.tokenBudget).toBe(123);
 
         // 4d. Real `compact` forwarded to OAR driver -> invalidates Blood context with `compacted`!
         const compactRes = await sessions.blood.compact(
           requirePresent(sessions.get(steerRec.id), "steer saved"),
-          "/compact",
           oarLaunch,
         );
         expect(compactRes.end.status).toBe("completed");
@@ -1540,6 +1559,7 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
           return { host, client };
         }
 
+        const commits = vi.spyOn(SessionStore.prototype, "applyCommitBatch");
         const { host: host1, client: client1 } = await boot();
         const { project } = await client1.call<ProjectResults["add"]>(
           "projects",
@@ -1660,8 +1680,11 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
         // Wait until Blood sends final batch and SQLite rolls it back (ok: false ack sent!).
         await until(
           () =>
-            host1.product.sessions.blood.commits.some(
-              (c) => c.batch.sessionId === sessionId && !c.ack.ok,
+            commits.mock.results.some(
+              (result) =>
+                result.type === "return" &&
+                result.value.sessionId === sessionId &&
+                !result.value.ok,
             ),
           "row1 rollback ack recorded",
           15_000,
@@ -1732,12 +1755,12 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
             params.sessionId === sessionId &&
             params.ok === true &&
             !droppedAck &&
-            host1.product.sessions.blood.commits.some(
-              (c) =>
-                c.batch.sessionId === sessionId &&
-                c.batch.final &&
-                c.batch.batchSeq === params.batchSeq &&
-                c.batch.toRemoteSeq > committedAfterRow1,
+            commits.mock.calls.some(
+              ([batch]) =>
+                batch.sessionId === sessionId &&
+                batch.final &&
+                batch.batchSeq === params.batchSeq &&
+                batch.toRemoteSeq > committedAfterRow1,
             )
           ) {
             droppedAck = true;
@@ -1814,6 +1837,7 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
         client1.close();
         await host1.stop();
 
+        commits.mockClear();
         const { host: host2 } = await boot();
         expect(host2.localDaemon?.program?.hello.pid).toBe(brokerPid);
 
@@ -1825,8 +1849,11 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
         await host2.product.sessions.blood.reattach(rec2);
         await until(
           () =>
-            host2.product.sessions.blood.commits.some(
-              (c) => c.batch.sessionId === sessionId && c.ack.ok,
+            commits.mock.results.some(
+              (result) =>
+                result.type === "return" &&
+                result.value.sessionId === sessionId &&
+                result.value.ok,
             ),
           "host2 replayed batch acked cleanly",
           10_000,
@@ -2058,7 +2085,9 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
         );
         // Blood `session.planRecovery` classifies resumable vs non-resumable vs missing nativeId!
         const planResumable =
-          await host3.product.sessions.blood.planRecovery(recAfterCrash);
+          await host3.product.sessions.blood.drivers.planRecovery(
+            recAfterCrash,
+          );
         expect(planResumable).toEqual({
           kind: "resume_run",
           nativeId: nativeIdBefore,
@@ -2067,19 +2096,21 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
         });
 
         // 4b. When runtime lacks resume capability (`runtimeSupportsResume: false`) -> explicit interrupted!
-        const planNoResume = await host3.product.sessions.blood.planRecovery(
-          recAfterCrash,
-          { runtimeSupportsResume: false },
-        );
+        const planNoResume =
+          await host3.product.sessions.blood.drivers.planRecovery(
+            recAfterCrash,
+            { runtimeSupportsResume: false },
+          );
         expect(planNoResume.kind).toBe("log_recovered_interrupted");
         expect(planNoResume.canRecoverLog).toBe(true);
         expect(planNoResume.canResumeRun).toBe(false);
 
         // 4c. When `nativeId` is absent -> explicit interrupted (cannot resume run)!
-        const planNoNativeId = await host3.product.sessions.blood.planRecovery(
-          { ...recAfterCrash, nativeId: null },
-          { runtimeSupportsResume: true },
-        );
+        const planNoNativeId =
+          await host3.product.sessions.blood.drivers.planRecovery(
+            { ...recAfterCrash, nativeId: null },
+            { runtimeSupportsResume: true },
+          );
         expect(planNoNativeId.kind).toBe("log_recovered_interrupted");
         expect(planNoNativeId.canRecoverLog).toBe(true);
         expect(planNoNativeId.canResumeRun).toBe(false);
@@ -2192,7 +2223,7 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
           JSON.stringify(host5.product.sessions.transcript(noResRec).messages),
         ).toContain("before-crash-nores");
         const noResPlan =
-          await host5.product.sessions.blood.planRecovery(noResRec);
+          await host5.product.sessions.blood.drivers.planRecovery(noResRec);
         expect(noResPlan.kind).toBe("log_recovered_interrupted");
         expect(noResPlan.canRecoverLog).toBe(true);
         expect(noResPlan.canResumeRun).toBe(false);
@@ -2230,7 +2261,7 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
         const killedOutcome = await liveTurnBeforeKill;
         expect(killedOutcome.end.status).toBe("failed");
         const planAfterAgentKill =
-          await host5.product.sessions.blood.planRecovery(
+          await host5.product.sessions.blood.drivers.planRecovery(
             requirePresent(
               host5.product.sessions.get(noResSessionId),
               "rec after agent kill",
@@ -2372,7 +2403,7 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
         ).toBe(GAP_ERROR_CODE);
 
         // Blood `session.planRecovery` ALSO reports explicit `resync_after_gap` for evicted cursor!
-        const gapPlan = await host.product.sessions.blood.planRecovery({
+        const gapPlan = await host.product.sessions.blood.drivers.planRecovery({
           ...rec,
           remoteSeq: 0,
         });
@@ -2634,7 +2665,7 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
           ),
         );
         const turn1Approval = requirePresent(
-          host.product.sessions.blood.pendingApprovals(sessionId)[0],
+          host.product.sessions.blood.approvals.pendingApprovals(sessionId)[0],
           "turn 1 pending approval",
         );
 
@@ -2705,7 +2736,7 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
           15_000,
         );
         const turn2Approval = requirePresent(
-          host.product.sessions.blood.pendingApprovals(sessionId)[0],
+          host.product.sessions.blood.approvals.pendingApprovals(sessionId)[0],
           "turn 2 pending approval",
         );
         expect(turn2Approval.turnId).not.toBe(turn1Approval.turnId);
@@ -2717,22 +2748,24 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
           host.product.sessions.get(sessionId),
           "row6 rec",
         );
-        const late1 = await host.product.sessions.blood.answerApproval(
-          rec,
-          turn1Approval.requestId,
-          turn1Approval.turnId,
-          "allow_once",
-        );
+        const late1 =
+          await host.product.sessions.blood.approvals.answerApproval(
+            rec,
+            turn1Approval.requestId,
+            turn1Approval.turnId,
+            "allow_once",
+          );
         expect(late1).toMatchObject({
           kind: "rejected",
           code: "stale_approval",
         });
-        const late2 = await host.product.sessions.blood.answerApproval(
-          rec,
-          turn1Approval.requestId,
-          turn2Approval.turnId,
-          "allow_once",
-        );
+        const late2 =
+          await host.product.sessions.blood.approvals.answerApproval(
+            rec,
+            turn1Approval.requestId,
+            turn2Approval.turnId,
+            "allow_once",
+          );
         expect(late2).toMatchObject({
           kind: "rejected",
           code: "stale_approval",
@@ -2969,7 +3002,7 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
           { restrictFork: true },
         );
         expect(rRestricted.end.status).toBe("completed");
-        expect(sessions.blood.isRestricted(rec.id)).toBe(true);
+        expect(sessions.blood.drivers.isRestricted(rec.id)).toBe(true);
 
         // Verify distinct isolated HOME directories and Leader read-only sandbox in opens.jsonl!
         const opens = readJsonLines(join(cwd, "opens.jsonl"));
@@ -2990,7 +3023,7 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
           cwd,
         );
         await expect(
-          sessions.blood.startSession(acpRec, {
+          sessions.blood.drivers.start(acpRec, {
             driverProtocol: "acp",
             acpCommand: process.execPath,
             acpArgs: [acpScript, "--unique-session"],
@@ -2998,7 +3031,7 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
           }),
         ).rejects.toThrow(/Leader restrictions|isolated profiles/u);
         await expect(
-          sessions.blood.startSession(acpRec, {
+          sessions.blood.drivers.start(acpRec, {
             driverProtocol: "acp",
             acpCommand: process.execPath,
             acpArgs: [acpScript, "--unique-session"],

@@ -1,6 +1,6 @@
 import type { SessionState } from "./session-state";
 import type { Live } from "./live";
-import type { BloodManagedSession } from "./blood-engine";
+import type { BloodManagedSession } from "./blood/drivers";
 import { rowOf, sqlText } from "@yuki/host-core/store";
 import type { SessionRecord } from "./store";
 
@@ -107,7 +107,7 @@ export class SessionRetirement {
       return;
     }
     try {
-      await this.#state.blood.disposeById(sessionId, nativeId);
+      await this.#state.blood.dispose({ id: sessionId, nativeId });
     } catch {
       // Best-effort cleanup when broker disconnected or session already gone.
     }
@@ -148,8 +148,8 @@ export class SessionRetirement {
         one.record.conversationId === conversationId &&
         one.record.purpose === "chat",
     );
-    const matchingBlood = this.#state.blood
-      .managedSessions()
+    const matchingBlood = this.#state.blood.drivers
+      .list()
       .filter(
         (one) =>
           one.conversationId === conversationId && one.purpose === "chat",
@@ -191,8 +191,8 @@ export class SessionRetirement {
     this.#state.lifecycle.cancelWhere(
       (record) => record.agentId === agentId && !keepIds.has(record.id),
     );
-    const matchingBlood = this.#state.blood
-      .managedSessions()
+    const matchingBlood = this.#state.blood.drivers
+      .list()
       .filter((one) => one.agentId === agentId && !keepIds.has(one.sessionId));
     await Promise.all([
       ...[...this.#state.live.values()]
@@ -216,7 +216,7 @@ export class SessionRetirement {
     runtime: string,
     profileId: string | null,
   ): Promise<void> {
-    const matchingBlood = this.#state.blood.managedSessions().filter((one) => {
+    const matchingBlood = this.#state.blood.drivers.list().filter((one) => {
       if (this.#state.blood.isRunning(one.sessionId)) {
         return false;
       }
@@ -265,8 +265,8 @@ export class SessionRetirement {
         this.#state.live.get(record.id)?.running !== true &&
         !this.#state.blood.isRunning(record.id),
     );
-    const matchingBlood = this.#state.blood
-      .managedSessions()
+    const matchingBlood = this.#state.blood.drivers
+      .list()
       .filter(
         (one) =>
           one.conversationId === conversationId &&
@@ -303,8 +303,8 @@ export class SessionRetirement {
         one.record.conversationId === conversationId &&
         one.record.purpose === "chat",
     );
-    const matchingBlood = this.#state.blood
-      .managedSessions()
+    const matchingBlood = this.#state.blood.drivers
+      .list()
       .filter(
         (one) =>
           one.conversationId === conversationId && one.purpose === "chat",
@@ -377,8 +377,8 @@ export class SessionRetirement {
       (record.conversationId !== null && convIds.has(record.conversationId)) ||
       (record.taskId !== null && taskIds.has(record.taskId));
     this.#state.lifecycle.cancelWhere(belongsScope);
-    const matchingBlood = this.#state.blood
-      .managedSessions()
+    const matchingBlood = this.#state.blood.drivers
+      .list()
       .filter((one) => belongsScope(one));
     await Promise.all([
       ...[...this.#state.live.values()]
@@ -407,8 +407,8 @@ export class SessionRetirement {
         one.record.conversationId === conversationId &&
         one.record.purpose === "chat",
     );
-    const blood = this.#state.blood
-      .managedSessions()
+    const blood = this.#state.blood.drivers
+      .list()
       .filter(
         (one) =>
           one.conversationId === conversationId && one.purpose === "chat",
@@ -458,7 +458,7 @@ export class SessionRetirement {
       if (live) {
         void this.#state.lifecycle.release(live);
       }
-      if (this.#state.blood.ready && this.#state.blood.isManaged(record.id)) {
+      if (this.#state.blood.ready && this.#state.blood.drivers.has(record.id)) {
         void this.#disposeOneBlood(record.id, record.nativeId);
       }
       this.#state.hide(record.id);
@@ -477,8 +477,8 @@ export class SessionRetirement {
     this.#state.lifecycle.cancelWhere(
       (record) => record.projectId === projectId && record.agentId === agentId,
     );
-    const matchingBlood = this.#state.blood
-      .managedSessions()
+    const matchingBlood = this.#state.blood.drivers
+      .list()
       .filter((one) => one.projectId === projectId && one.agentId === agentId);
     await Promise.all([
       ...[...this.#state.live.values()]
@@ -519,8 +519,8 @@ export class SessionRetirement {
       (record) => record.agentId === agentId && !workingIds.has(record.id),
     );
     const records = this.#state.records.retireAgent(agentId, [...workingIds]);
-    const idleBlood = this.#state.blood
-      .managedSessions()
+    const idleBlood = this.#state.blood.drivers
+      .list()
       .filter(
         (one) => one.agentId === agentId && !workingIds.has(one.sessionId),
       );
@@ -623,7 +623,7 @@ export class SessionRetirement {
       owed();
     }
     await this.#state.lifecycle.closeAll();
-    await this.#state.blood.drainTaskBridges();
+    await this.#state.blood.drivers.drainTaskBridges();
     this.#state.childWrites.flushAll();
     this.#state.views.closeChildStreams();
   }
@@ -644,8 +644,8 @@ export class SessionRetirement {
         void this.#state.lifecycle.release(one);
       }
     }
-    const matchingBlood = this.#state.blood
-      .managedSessions()
+    const matchingBlood = this.#state.blood.drivers
+      .list()
       .filter((one) => one.taskId === taskId);
     for (const one of matchingBlood) {
       this.#state.hide(one.sessionId);
@@ -672,8 +672,8 @@ export class SessionRetirement {
         void this.#state.lifecycle.release(one);
       }
     }
-    const matchingBlood = this.#state.blood
-      .managedSessions()
+    const matchingBlood = this.#state.blood.drivers
+      .list()
       .filter((one) => one.taskId === taskId);
     this.#disposeBloodInBackground(matchingBlood);
   }
@@ -693,8 +693,8 @@ export class SessionRetirement {
   }
 
   #workingBloodOf(agentId: string): BloodManagedSession[] {
-    return this.#state.blood
-      .managedSessions()
+    return this.#state.blood.drivers
+      .list()
       .filter(
         (one) =>
           one.agentId === agentId &&

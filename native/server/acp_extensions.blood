@@ -73,15 +73,22 @@ pub fn acp_negotiate(mut caps: DriverCapabilities, ac: std.json.Cursor, client_m
                 caps.features.insert(field.clone(), std.json.encode<str>(ext_str(item, field)))
             }
         } else if key == "goal" {
+            // Retain both permissions for explicit driver calls. For /goal the
+            // host needs just one route per action, negotiated once here.
+            let routes = std.json.Writer.with_capacity(96)
+            routes.begin_object()
             for action in ["set", "pause", "resume", "clear"] {
                 if !ext_in_list(item, "actions", action) { continue }
-                for list in ["controlActions", "promptActions"] {
-                    if ext_in_list(item, list, action) {
-                        caps.features.insert("$list.$action", "true")
-                        caps.goal = true
-                    }
-                }
+                let prompt = ext_in_list(item, "promptActions", action)
+                let control = ext_in_list(item, "controlActions", action)
+                if !prompt && !control { continue }
+                if prompt { caps.features.insert("promptActions.$action", "true") }
+                if control { caps.features.insert("controlActions.$action", "true") }
+                routes.field_str(action, if prompt { "prompt" } else { "control" })
+                caps.goal = true
             }
+            routes.end_object()
+            caps.features.insert("goalRoutes", routes.finish())
             if !caps.goal {
                 caps.features.insert("goalSnapshots","true")
                 continue

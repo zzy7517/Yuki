@@ -41,9 +41,13 @@ export class SessionControls {
     if (
       record !== undefined &&
       this.#state.blood.ready &&
-      this.#state.blood.isManaged(recordId)
+      this.#state.blood.drivers.has(recordId)
     ) {
-      return this.#state.blood.answerQuestion(record, requestId, answer);
+      return this.#state.blood.approvals.answerQuestion(
+        record,
+        requestId,
+        answer,
+      );
     }
     const live = this.#state.live.get(recordId);
     if (live?.session.answerQuestion === undefined) {
@@ -74,10 +78,10 @@ export class SessionControls {
     if (
       record !== undefined &&
       this.#state.blood.ready &&
-      this.#state.blood.isManaged(recordId)
+      this.#state.blood.drivers.has(recordId)
     ) {
       if (
-        this.#state.blood.isRestricted(recordId) !==
+        this.#state.blood.drivers.isRestricted(recordId) !==
         this.#state.isLeader(record)
       ) {
         return undefined;
@@ -86,7 +90,13 @@ export class SessionControls {
         record.spokeIn = hooks.chat;
       }
       this.#state.tools.setTurn(record, hooks.chat ?? undefined, undefined);
-      return this.#state.blood.enqueue(record, text, holdId, hooks, images);
+      return this.#state.blood.holds.enqueue(
+        record,
+        text,
+        holdId,
+        hooks,
+        images,
+      );
     }
     const live = this.#state.live.get(recordId);
     if (!live || live.leader !== this.#state.isLeader(live.record)) {
@@ -112,15 +122,15 @@ export class SessionControls {
     if (
       record !== undefined &&
       this.#state.blood.ready &&
-      this.#state.blood.isManaged(recordId)
+      this.#state.blood.drivers.has(recordId)
     ) {
       if (
-        this.#state.blood.isRestricted(recordId) !==
+        this.#state.blood.drivers.isRestricted(recordId) !==
         this.#state.isLeader(record)
       ) {
         return "rejected";
       }
-      return this.#state.blood.sendHeld(record, holdId);
+      return this.#state.blood.holds.sendHeld(record, holdId);
     }
     const live = this.#state.live.get(recordId);
     if (!live || live.leader !== this.#state.isLeader(live.record)) {
@@ -136,9 +146,9 @@ export class SessionControls {
     if (
       record !== undefined &&
       this.#state.blood.ready &&
-      this.#state.blood.isManaged(recordId)
+      this.#state.blood.drivers.has(recordId)
     ) {
-      return this.#state.blood.withdrawHold(record, holdId);
+      return this.#state.blood.holds.withdrawHold(record, holdId);
     }
     const live = this.#state.live.get(recordId);
     if (live === undefined) {
@@ -154,9 +164,9 @@ export class SessionControls {
     if (
       record !== undefined &&
       this.#state.blood.ready &&
-      this.#state.blood.isManaged(recordId)
+      this.#state.blood.drivers.has(recordId)
     ) {
-      return this.#state.blood.stopTask(record, taskId);
+      return this.#state.blood.controls.stopTask(record, taskId);
     }
     const live = this.#state.live.get(recordId);
     if (live === undefined) {
@@ -205,15 +215,15 @@ export class SessionControls {
     if (
       record !== undefined &&
       this.#state.blood.ready &&
-      this.#state.blood.isManaged(recordId)
+      this.#state.blood.drivers.has(recordId)
     ) {
       if (
-        this.#state.blood.isRestricted(recordId) !==
+        this.#state.blood.drivers.isRestricted(recordId) !==
         this.#state.isLeader(record)
       ) {
         return false;
       }
-      return this.#state.blood.steer(record, text, images, attempt);
+      return this.#state.blood.controls.steer(record, text, images, attempt);
     }
     const live = this.#state.live.get(recordId);
     if (!live || live.leader !== this.#state.isLeader(live.record)) {
@@ -232,17 +242,8 @@ export class SessionControls {
       tokenBudget?: number;
     },
   ): Promise<boolean> {
-    const record = this.#state.records.get(recordId);
-    if (
-      record !== undefined &&
-      this.#state.blood.ready &&
-      this.#state.blood.isManaged(recordId)
-    ) {
-      return this.#state.blood.setGoal(record, options);
-    }
-    const goal = this.#state.live.get(recordId)?.session.goal;
     const objective = options.objective.trim();
-    if (goal === undefined || objective === "") {
+    if (objective === "") {
       return false;
     }
     // Preserve unknown non-empty statuses returned by newer runtimes.
@@ -257,6 +258,18 @@ export class SessionControls {
       ...(status === undefined ? {} : { status }),
       ...(tokenBudget === undefined ? {} : { tokenBudget }),
     };
+    const record = this.#state.records.get(recordId);
+    if (
+      record !== undefined &&
+      this.#state.blood.ready &&
+      this.#state.blood.drivers.has(recordId)
+    ) {
+      return this.#state.blood.controls.setGoal(record, asked);
+    }
+    const goal = this.#state.live.get(recordId)?.session.goal;
+    if (goal === undefined) {
+      return false;
+    }
     try {
       const outcome = await goal.set(asked);
       return outcome.kind === "accepted";
@@ -271,9 +284,9 @@ export class SessionControls {
     if (
       record !== undefined &&
       this.#state.blood.ready &&
-      this.#state.blood.isManaged(recordId)
+      this.#state.blood.drivers.has(recordId)
     ) {
-      return this.#state.blood.clearGoal(record);
+      return this.#state.blood.controls.clearGoal(record);
     }
     const goal = this.#state.live.get(recordId)?.session.goal;
     if (goal === undefined) {

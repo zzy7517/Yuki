@@ -937,6 +937,18 @@ test "ACP Core requires bilateral v1 streams, independently gates queries and pr
     assert (try m.plan_control(6,"steer",steer)) is .Err(_)
 }
 
+test "ACP selects one slash-command route without granting unadvertised goal actions" {
+    let caps = acp_parse_initialize_result(r#"{"agentCapabilities":{"_meta":{"lody":{"goal":{"version":1,"actions":["set","pause","resume"],"promptActions":["set","clear"],"controlActions":["set","pause"]}}}}}"#)?
+    assert caps.features.lookup("goalRoutes") == .Some(r#"{"set":"prompt","pause":"control"}"#)
+    assert caps.features.contains("controlActions.set")
+    assert caps.features.contains("promptActions.set")
+    assert !caps.features.contains("promptActions.clear")
+
+    let snapshots = acp_parse_initialize_result(r#"{"agentCapabilities":{"_meta":{"lody":{"goal":{"version":1,"actions":["set"]}}}}}"#)?
+    assert !snapshots.goal && snapshots.features.contains("goalSnapshots")
+    assert snapshots.features.lookup("goalRoutes") == .Some("{}")
+}
+
 test "ACP Core usage partitions scopes without adding embedded deltas or rebilling replay" {
     let caps = acp_parse_initialize_result("{\"agentCapabilities\":{\"_meta\":{\"lody\":{\"usage\":{\"version\":1}}}}}")?
     let m = AcpSessionMachine.new("h",move caps)

@@ -136,6 +136,10 @@ test("stdio routes controls independently of prompt completion", {
     originProjectPath: "/origin",
   });
   assert.equal(started.capabilities.features.archiveMode, "title-marker");
+  assert.deepEqual(started.capabilities.features.goalRoutes, {
+    set: "prompt",
+    pause: "control",
+  });
   await wait("session_activity");
   await rpc("prompt", {
     turnId: "one",

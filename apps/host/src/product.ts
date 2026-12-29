@@ -820,6 +820,8 @@ function assembleProduct(
     agents,
     projects,
     primaryId: primary.id,
+    supportsBloodRuntime: (id) =>
+      deps.localDaemon?.supportsBloodRuntime(id) === true,
     runtimes,
     ssh,
     tasks,

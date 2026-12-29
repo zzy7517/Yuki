@@ -32,7 +32,7 @@ export class SessionRecovery {
       this.#state.blood.ready &&
       this.#state.options.bloodLaunch?.(record, agent)
     ) {
-      return this.#state.blood.resumeTask(record, runId, onAsk);
+      return this.#state.blood.resume(record, runId, onAsk);
     }
     const result = await this.#attach(record, agent, {
       taskRunId: runId,
@@ -53,7 +53,7 @@ export class SessionRecovery {
       this.#state.blood.ready &&
       this.#state.options.bloodLaunch?.(record, agent)
     ) {
-      return this.#state.blood.resumeChat(record, onAsk);
+      return this.#state.blood.resume(record, null, onAsk);
     }
     const result = await this.#attach(record, agent, {
       taskRunId: null,

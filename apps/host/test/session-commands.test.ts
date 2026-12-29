@@ -355,6 +355,29 @@ describe("live ACP command discovery end-to-end", () => {
         ),
       ).toEqual(expected);
 
+      // A valid live session id cannot override the requested command scope.
+      const { sessions, engine } = one.host.product;
+      const sessionId = expectPresent(
+        engine.conversations.participant(conversation.id, agent.id)?.sessionId,
+      );
+      const scope = {
+        sessionId,
+        machineId: expectPresent(project.project.machineId),
+        runtime: agent.runtime,
+        cwd: expectPresent(sessions.get(sessionId)).cwd,
+      };
+      const report = await sessions.observedCommands(scope);
+      expect(report?.live).toBe(true);
+      for (const other of [
+        { machineId: "ssh-elsewhere" },
+        { runtime: "acp.other" },
+        { cwd: otherDir },
+      ]) {
+        expect(
+          await sessions.observedCommands({ ...scope, ...other }),
+        ).toBeUndefined();
+      }
+
       expect(
         await one.call<RuntimeList>("conversations", "inventory", {
           agentId: agent.id,

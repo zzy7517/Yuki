@@ -272,7 +272,7 @@ export class SessionTurns {
         let finalPrompt = rawPrompt;
         if (goal) {
           await this.#state.blood.ensureSession(record, bloodLaunch);
-          const result = await this.#state.blood.goalCommand(
+          const result = await this.#state.blood.controls.goalCommand(
             record,
             goal[1] ?? "",
           );
@@ -452,7 +452,7 @@ export class SessionTurns {
       if (!this.#state.blood.ready) {
         throw new Unavailable("Blood session engine unavailable");
       }
-      return this.#state.blood.compact(record, text, bloodLaunch, hooks);
+      return this.#state.blood.compact(record, bloodLaunch, hooks);
     }
     const live = await this.open(record, agent, name, hooks);
     if (hooks.go !== undefined && !hooks.go()) {

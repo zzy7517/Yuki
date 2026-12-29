@@ -243,7 +243,7 @@ async function runBloodScheduledPrompt(
     if (
       record === undefined ||
       !sessions.blood.ready ||
-      !sessions.blood.isManaged(state.sessionId)
+      !sessions.blood.drivers.has(state.sessionId)
     ) {
       return;
     }
@@ -351,7 +351,7 @@ async function runBloodScheduledPrompt(
     state.sessionId = findCreatedNamingSessionId(db, afterRowId, agent.id);
     if (state.sessionId !== null) {
       const boundSessionId = state.sessionId;
-      offApproval = sessions.blood.onApproval(
+      offApproval = sessions.blood.approvals.onApproval(
         boundSessionId,
         async (req): Promise<void> => {
           if (state.askedInteractive) {
@@ -361,7 +361,7 @@ async function runBloodScheduledPrompt(
           const record = sessions.get(boundSessionId);
           if (record !== undefined) {
             try {
-              await sessions.blood.answerApproval(
+              await sessions.blood.approvals.answerApproval(
                 record,
                 req.requestId,
                 req.turnId,

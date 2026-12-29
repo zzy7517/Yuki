@@ -928,19 +928,19 @@ priv fn driver_event_to_ring_record_json(session_id: str, seq: i64, now_ms: i64,
     }
 }
 
-priv struct ApprovalNotifyPayload {
-    conn_gen: u64
-    host_id: str
-    native_id: str
-    turn_id: str
-    request_id: str
-    kind: str
-    call_id: str
-    title: str
-    form: Option<str>
+pub struct ApprovalNotifyPayload {
+    pub conn_gen: u64
+    pub host_id: str
+    pub native_id: str
+    pub turn_id: str
+    pub request_id: str
+    pub kind: str
+    pub call_id: str
+    pub title: str
+    pub form: Option<str>
 }
 
-priv fn approval_request_notify_json(p: ApprovalNotifyPayload) -> str {
+pub fn approval_request_notify_json(p: ApprovalNotifyPayload) -> str {
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
     w.field_u64("connGen", p.conn_gen)
@@ -1388,10 +1388,10 @@ pub fn broker_ingest_driver_events(
             },
             .CommandsUpdated { commands } => {
                 if std.mem.take(mut session.engine) is .Some(eng) {
-                    eng.context.set_commands(commands.view_of())
+                    eng.context.set_commands(commands.view_of(),at_ms)
                     if eng.context.commands is .Some(cmds) {
-                        state.command_cache.put("local", runtime_id, cwd_str, cmds.view_of())
-                        let cjson = session_commands_to_json(cmds.view_of())
+                        state.command_cache.put("local", runtime_id, cwd_str, cmds)
+                        let cjson = session_commands_to_json(cmds.entries.view_of())
                         if conn_gen > 0 {
                             extra_notifies.push((
                                 conn_gen,

@@ -122,42 +122,55 @@ export class SessionConnections {
    * has not opened or advertised commands yet. A live session's explicit report
    * (including `[]`) is authoritative over the cache.
    */
-  observedCommands(options: {
+  async observedCommands(options: {
     sessionId?: string | null | undefined;
     machineId: string;
     runtime: string;
     cwd: string;
-  }):
+  }): Promise<
     | {
         readonly commands: readonly CommandEntry[];
         readonly observedAt: string;
         readonly live: boolean;
       }
-    | undefined {
-    const live =
-      options.sessionId !== undefined && options.sessionId !== null
-        ? this.state.live.get(options.sessionId)?.availableCommands
+    | undefined
+  > {
+    const { sessionId, machineId, runtime, cwd } = options;
+    const { primary, localDaemon, agentOf } = this.state.options;
+    // A Blood broker owns both its live reports and its directory cache. A
+    // missing report (or a disconnected broker) must not revive a TS snapshot.
+    if (machineId === primary.id && localDaemon?.backendKind === "blood") {
+      if (!this.state.blood.ready) {
+        return undefined;
+      }
+      try {
+        return await this.state.blood.drivers.queryCommands({
+          sessionId,
+          runtimeId: runtime,
+          cwd,
+        });
+      } catch {
+        return undefined;
+      }
+    }
+    const open =
+      sessionId !== undefined && sessionId !== null
+        ? this.state.live.get(sessionId)
         : undefined;
-    if (live !== undefined) {
-      return {
-        commands: live.commands,
-        observedAt: live.observedAt,
-        live: true,
-      };
+    if (
+      open?.record.runtime === runtime &&
+      open.record.cwd === cwd &&
+      (agentOf(open.record.agentId)?.machineId ?? primary.id) === machineId
+    ) {
+      const reported = open.availableCommands;
+      if (reported !== undefined) {
+        return { ...reported, live: true };
+      }
     }
-    const key = `${options.machineId}\0${options.runtime}\0${options.cwd}`;
-    const cached = this.#knownCommands.get(key);
-    if (cached === undefined) {
-      return undefined;
-    }
-    return {
-      commands: cached.commands,
-      observedAt: cached.observedAt,
-      live: false,
-    };
+    const cached = this.#knownCommands.get(`${machineId}\0${runtime}\0${cwd}`);
+    return cached && { ...cached, live: false };
   }
 
-  // Task runs can share a session. Keep its name on that session, never on the task.
   #rememberCommands(
     machineId: string,
     runtime: string,

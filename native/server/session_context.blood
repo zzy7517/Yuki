@@ -45,6 +45,12 @@ pub struct SessionCommandEntry {
     pub source: Option<str>
 }
 
+/// Observation time belongs to the list, including an explicitly empty list.
+pub struct SessionCommands {
+    pub entries: Vec<SessionCommandEntry>
+    pub observed_at_ms: i64
+}
+
 /// Filters display labels (containing whitespace) so only valid CLI model IDs are passed to `--model`
 /// (`model-id.ts` `modelAskedFor`).
 pub fn session_model_asked_for(value: Option<str>) -> Option<str> {
@@ -266,7 +272,7 @@ pub struct SessionContextState {
     pub latest_report_at_ms: i64
     pub run_model: Option<str>
     pub title: Option<str>
-    pub commands: Option<Vec<SessionCommandEntry>>
+    pub commands: Option<SessionCommands>
     pub dirty_for_save: bool
 }
 
@@ -511,7 +517,7 @@ pub fn session_commands_to_json(cmds: [SessionCommandEntry]) -> str {
 }
 
 /// Updates live session executable commands (distinguishing explicit `[]` from unknown `.None`).
-pub fn SessionContextState.set_commands(mut ctx: SessionContextState, raw_names: [str]) {
+pub fn SessionContextState.set_commands(mut ctx: SessionContextState, raw_names: [str], observed_at_ms: i64) {
     let cleaned: Vec<SessionCommandEntry> = []
     for raw in raw_names {
         if cleaned.len() >= SESSION_MAX_COMMANDS_PER_FRAME {
@@ -530,14 +536,14 @@ pub fn SessionContextState.set_commands(mut ctx: SessionContextState, raw_names:
         // Non-empty array with zero parseable entries is unknown, not explicit empty.
         return
     }
-    ctx.commands = .Some(move cleaned)
+    ctx.commands = .Some(SessionCommands { entries: move cleaned, observed_at_ms })
 }
 
 /// Bounded 128-entry LRU command cache isolated by `(machine_id, runtime, cwd)` (`connections.ts`).
 pub struct SessionCommandCache {
     pub max_entries: u64
     priv order: Vec<str>
-    priv entries: Map<str, Vec<SessionCommandEntry>>
+    priv entries: Map<str, SessionCommands>
 }
 
 pub fn SessionCommandCache.new() -> SessionCommandCache {
@@ -557,13 +563,9 @@ pub fn SessionCommandCache.put(
     machine_id: str,
     runtime: str,
     cwd: str,
-    commands: [SessionCommandEntry],
+    commands: SessionCommands,
 ) {
     let key = command_cache_key(machine_id, runtime, cwd)
-    let copy: Vec<SessionCommandEntry> = []
-    for c in commands {
-        copy.push(c.clone())
-    }
     let next_order: Vec<str> = []
     for k in cache.order {
         if k != key {
@@ -572,7 +574,7 @@ pub fn SessionCommandCache.put(
     }
     next_order.push(key.clone())
     cache.order = move next_order
-    cache.entries.insert(key, move copy)
+    cache.entries.insert(key, commands.clone())
     while cache.order.len() > cache.max_entries {
         let oldest = cache.order[0].clone()
         let trimmed: Vec<str> = []
@@ -589,12 +591,7 @@ pub fn SessionCommandCache.get(
     machine_id: str,
     runtime: str,
     cwd: str,
-) -> Option<Vec<SessionCommandEntry>> {
+) -> Option<SessionCommands> {
     let key = command_cache_key(machine_id, runtime, cwd)
-    let .Some(found) = cache.entries.get_view(key) else { return .None }
-    let copy: Vec<SessionCommandEntry> = []
-    for c in found {
-        copy.push(c.clone())
-    }
-    .Some(move copy)
+    cache.entries.lookup(key)
 }

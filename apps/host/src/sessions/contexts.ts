@@ -383,7 +383,7 @@ export class SessionContexts {
       const needsBloodDispose =
         current !== undefined &&
         this.#state.blood.ready &&
-        this.#state.blood.isManaged(record.id);
+        this.#state.blood.drivers.has(record.id);
       if (live === undefined && !needsBloodDispose) {
         return;
       }

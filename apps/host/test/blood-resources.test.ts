@@ -44,7 +44,7 @@ it.skipIf(
         purpose: "chat",
         conversationId: "conv-chat-1",
       });
-      const started = await host.sessions.blood.startSession(rec, {
+      const started = await host.sessions.blood.drivers.start(rec, {
         driverProtocol: "acp",
         acpCommand: process.execPath,
         acpArgs: [mockAcpAgentPath, "--session-id", "acp-res"],

@@ -934,6 +934,8 @@ export type RemoteBrowserClosedNotification = WirePayload<{
 
 /** What the daemon says of itself, and what the host keeps of it (`RemoteProgram.hello`). */
 export interface Hello {
+  /** Connection generation assigned by a Blood session broker. */
+  readonly connGen?: number;
   readonly name: string;
   readonly version: string;
   readonly protocol: number;

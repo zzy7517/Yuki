@@ -187,7 +187,7 @@ export class SessionState {
         ids.add(one.record.id);
       }
     }
-    for (const managed of this.blood.managedSessions()) {
+    for (const managed of this.blood.drivers.list()) {
       if (managed.projectId === projectId && managed.agentId === agentId) {
         ids.add(managed.sessionId);
       }
@@ -206,9 +206,9 @@ export class SessionState {
     if (live !== undefined) {
       await this.lifecycle.release(live);
     }
-    if (this.blood.ready && this.blood.isManaged(recordId)) {
+    if (this.blood.ready && this.blood.drivers.has(recordId)) {
       try {
-        await this.blood.disposeById(recordId);
+        await this.blood.dispose({ id: recordId });
       } catch {
         // Best-effort cleanup when broker disconnected or session already gone.
       }
@@ -232,7 +232,7 @@ export class SessionState {
     if (
       record !== undefined &&
       this.blood.ready &&
-      this.blood.isManaged(recordId)
+      this.blood.drivers.has(recordId)
     ) {
       await this.blood.cancel(record);
       return;
