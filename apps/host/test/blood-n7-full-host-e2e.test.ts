@@ -905,7 +905,7 @@ describe.skipIf(process.platform === "win32")(
       ).toMatchObject({
         ok: false,
         problem: { code: "invalid_args" },
-        error: expect.stringContaining("authorizedScopes[1]"),
+        error: "authorizedScopes[1] must be a string",
       });
       const memSearchA = await client.call("memory", "search", {
         query: "zephyr-alpha-9142",
