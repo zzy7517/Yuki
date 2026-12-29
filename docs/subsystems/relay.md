@@ -36,3 +36,7 @@ wrangler dev --local --ip 127.0.0.1 --port 8787 --var JOIN_SECRET:lan-secret
 ```
 
 另开终端在仓库根目录运行 `YUKI_TEST_WORKER_PORT=8787 pnpm exec vitest run apps/relay/test/relay.test.ts -t 'Workerd relay'`。测试复用 Node 握手、加密数据和撤销用例，仅连接 127.0.0.1。没有设置测试端口时，常规套件不会启动 Worker。
+
+### 原生中继的在线判定
+
+[Blood 配对引擎](../../native/server/relay_pairing.blood)将主机身份和代次持久化，在线记录只在当前 SQLite 连接内有效。新连接接管必须提高代次。旧连接不能兑换邀请、验证设备或通过迟到的断开通知清掉新连接。重开数据库后须重新注册。见[双连接测试](../../native/server/surface_tests.blood)。本约定只覆盖原生引擎，现行 Node 和 Cloudflare 中继的部署方式不变。

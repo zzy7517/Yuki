@@ -124,7 +124,7 @@ test "T11: expired/reused invites rejected and standalone Devbox accepts device 
             relay_init_schema(db)?
             relay_register_host(db, "mac-home", "mx", "me", .MacHost, 1, 100)?
             relay_register_host(db, "devbox-eu", "dx", "de", .StandaloneDevbox, 1, 100)?
-            relay_set_host_online(db, "mac-home", false, 110)?
+            relay_disconnect_host(db, "mac-home", 1, 110)?
 
             relay_issue_invite(db, "devbox-eu", "inv-1", 500, 1, 120)?
             assert relay_redeem_invite(db, "devbox-eu", "inv-1", 2000, 130)? == .Accepted
@@ -745,5 +745,61 @@ test "spec-review relay restart" {
         relay_register_host(db2, "dev", "dx", "de", .StandaloneDevbox, 2, 135)?
         assert relay_redeem_invite(db2, "dev", "inv", 2000, 140)? == .Accepted
         assert relay_verify_device_access(db2, "dev", "tok-1", 140)? is .AllowedCurrent { .. }
+    }
+}
+
+test "plugin upgrade preserves generations across uninstall before first activation" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-review")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "review.sqlite"), 5000)?
+        defer db.close_quiet()
+        ext_init_schema(db)?
+        ext_register_plugin(db, "p", "Old", "0.1", 1)?
+        let tok = ext_activate_plugin(db, "p", 2)?
+        // The old schema predates the persistent generation ledger.
+        db.exec("DROP TABLE ext_plugin_generations;")?
+        ext_init_schema(db)?
+        let _ = ext_uninstall_plugin(db, "p")?
+        assert !ext_verify_token(db, tok)?
+        ext_register_plugin(db, "p", "New", "0.2", 3)?
+        let tok2 = ext_activate_plugin(db, "p", 4)?
+        assert !ext_verify_token(db, tok)?
+        assert ext_dispatch_hook(db, tok, 5) { .Ok("stale") }? is .RejectedStale
+        assert ext_verify_token(db, tok2)?
+    }
+}
+
+test "relay takeover invalidates older handles without consuming the invite" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-review")?
+        defer tmp.close_quiet()
+        let path = std.path.join(tmp.path(), "review.sqlite")
+        let db = SqliteDb.open(path, 5000)?
+        defer db.close_quiet()
+        relay_init_schema(db)?
+        relay_register_host(db, "dev", "dx", "de", .StandaloneDevbox, 1, 100)?
+        relay_issue_invite(db, "dev", "inv", 500, 1, 120)?
+        let db2 = SqliteDb.open(path, 5000)?
+        defer db2.close_quiet()
+        relay_init_schema(db2)?
+        relay_register_host(db2, "dev", "dx", "de", .StandaloneDevbox, 2, 135)?
+        assert !relay_is_host_online(db, "dev")?
+        for stale_epoch in 1..3 {
+            let rejected = try {
+                relay_register_host(db, "dev", "dx", "de", .StandaloneDevbox, stale_epoch.to_i64(), 136)?
+                false
+            } catch {
+                ServerError.InvalidArg { .. } => true,
+                err => fail err,
+            }
+            assert rejected
+        }
+        assert relay_verify_device_access(db, "dev", "tok", 136)? is .HostOffline
+        relay_disconnect_host(db2, "dev", 2, 136)?
+        assert relay_redeem_invite(db, "dev", "inv", 2000, 140)? == .HostOffline
+        relay_register_host(db2, "dev", "dx", "de", .StandaloneDevbox, 3, 150)?
+        relay_disconnect_host(db2, "dev", 2, 151)?
+        assert relay_redeem_invite(db2, "dev", "inv", 2000, 152)? == .Accepted
     }
 }

@@ -121,3 +121,7 @@ ok subprocess frames=5 stderr_retained=256/590 truncated=true exit=0 child_reape
   - Linux x64 (glibc 2.34): **verified on real host** (build, tests, live release probes, `ldd`/`readelf`).
   - macOS Apple Silicon: **not run on this Linux host** (C shim `#if defined(__APPLE__)` targets `/usr/lib/libsqlite3.dylib`; must be verified on real Apple Silicon macOS runner before claiming macOS parity).
   - **macOS `AF_UNIX` directory permission note (N1):** XNU ignores `fchmod` prior to `bind` on Unix domain sockets; N1 broker startup MUST keep the socket inside a `0700` user-owned parent directory in addition to `listen_with_mode(..., 0o600)` and `Unix.peer` UID enforcement.
+
+### Plugin activation across upgrades
+
+The [native plugin registry](extensions_engine.blood) seeds its generation ledger from installed plugins when opening a pre-ledger database. Uninstall removes subscriptions and the installation, preserving the last generation. Reinstalling the same ID invalidates every earlier activation token. The [upgrade test](surface_tests.blood) covers uninstall immediately after migration.

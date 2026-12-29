@@ -123,21 +123,14 @@ priv fn relay_host_kind_str(kind: RelayHostKind) -> str {
     }
 }
 
-/// Ensures the connection-local, non-persistent live-host table exists on this SQLite handle.
-/// Because `TEMP` tables live strictly in the current DB connection/process and vanish on
-/// close/reopen/restart, reopening SQLite can NEVER mistake a stale disk row for a live host.
-priv fn relay_ensure_live_table(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
-    db.exec(
-        "CREATE TEMP TABLE IF NOT EXISTS relay_live_hosts (relay_host_id TEXT PRIMARY KEY, conn_epoch INTEGER NOT NULL, connected_at INTEGER NOT NULL);",
-    )?
-}
-
 /// Initializes SQLite tables for T11 Relay Ledger, Invites, Device Credentials, and live-host state.
 pub fn relay_init_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
     db.exec(
-        "CREATE TABLE IF NOT EXISTS relay_hosts (relay_host_id TEXT PRIMARY KEY, host_x25519_pub TEXT NOT NULL, host_ed25519_pub TEXT NOT NULL, host_kind TEXT NOT NULL, relay_epoch INTEGER NOT NULL DEFAULT 1, registered_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS relay_invites (relay_host_id TEXT NOT NULL REFERENCES relay_hosts(relay_host_id) ON DELETE CASCADE, invite_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, uses_left INTEGER NOT NULL, cooldown_until INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, PRIMARY KEY (relay_host_id, invite_hash)); CREATE TABLE IF NOT EXISTS relay_device_credentials (relay_host_id TEXT NOT NULL REFERENCES relay_hosts(relay_host_id) ON DELETE CASCADE, device_id TEXT NOT NULL, device_name TEXT NOT NULL, device_pub_key TEXT NOT NULL, current_hash TEXT NOT NULL, current_expires_at INTEGER NOT NULL, grace_hash TEXT, grace_expires_at INTEGER, last_req_id TEXT, revoked_at INTEGER, updated_at INTEGER NOT NULL, PRIMARY KEY (relay_host_id, device_id));",
+        "CREATE TABLE IF NOT EXISTS relay_hosts (relay_host_id TEXT PRIMARY KEY, host_x25519_pub TEXT NOT NULL, host_ed25519_pub TEXT NOT NULL, host_kind TEXT NOT NULL, relay_epoch INTEGER NOT NULL DEFAULT 1, registered_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS relay_invites (relay_host_id TEXT NOT NULL REFERENCES relay_hosts(relay_host_id) ON DELETE CASCADE, invite_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, uses_left INTEGER NOT NULL, cooldown_until INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, PRIMARY KEY (relay_host_id, invite_hash)); CREATE TABLE IF NOT EXISTS relay_device_credentials (relay_host_id TEXT NOT NULL REFERENCES relay_hosts(relay_host_id) ON DELETE CASCADE, device_id TEXT NOT NULL, device_name TEXT NOT NULL, device_pub_key TEXT NOT NULL, current_hash TEXT NOT NULL, current_expires_at INTEGER NOT NULL, grace_hash TEXT, grace_expires_at INTEGER, last_req_id TEXT, revoked_at INTEGER, updated_at INTEGER NOT NULL, PRIMARY KEY (relay_host_id, device_id));
+         CREATE TEMP TABLE IF NOT EXISTS relay_live_hosts (
+             relay_host_id TEXT PRIMARY KEY, conn_epoch INTEGER NOT NULL, connected_at INTEGER NOT NULL
+         );",
     )?
-    relay_ensure_live_table(db)?
 }
 
 /// Computes effective pairing deadline as `min(nonce_expires_at, invite_expires_at)` if both
@@ -160,202 +153,85 @@ pub fn relay_register_host(
     epoch: i64,
     now_ms: i64,
 ) needs { SqliteFfi } fails { ServerError } {
-    if relay_host_id.is_empty() || x25519_pub.is_empty() || ed25519_pub.is_empty() {
-        fail ServerError.InvalidArg { detail: "relay host identity fields must be non-empty" }
+    if epoch < 1 || relay_host_id.is_empty() || x25519_pub.is_empty() || ed25519_pub.is_empty() {
+        fail ServerError.InvalidArg { detail: "invalid relay host identity or epoch" }
     }
-    let eff_epoch = if epoch < 1 { 1 } else { epoch }
-    relay_ensure_live_table(db)?
     db.with_transaction() {
-        let sel = db.prepare(
-            "SELECT host_x25519_pub, host_ed25519_pub, relay_epoch FROM relay_hosts WHERE relay_host_id = ?1;",
-        )?
-        let exists = false
-        let old_x = ""
-        let old_ed = ""
-        let old_epoch: i64 = 1
-        let serr: Option<ServerError> = try {
+        {
+            let sel = db.prepare(
+                "SELECT host_x25519_pub, host_ed25519_pub, relay_epoch FROM relay_hosts WHERE relay_host_id = ?1;",
+            )?
+            defer sel.finalize_quiet()
             sel.bind_text(1, relay_host_id)?
             if sel.step()? is .Row {
-                exists = true
-                old_x = sel.column_text(0)?
-                old_ed = sel.column_text(1)?
-                old_epoch = sel.column_i64(2)
-            }
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        sel.finalize()?
-        if serr is .Some(err) {
-            fail err
-        }
-
-        let live_epoch: i64 = eff_epoch
-        if exists {
-            if old_x != x25519_pub || old_ed != ed25519_pub {
-                fail ServerError.InvalidArg { detail: "host_key_mismatch: $relay_host_id" }
-            }
-            let next_epoch = if eff_epoch > old_epoch { eff_epoch } else { old_epoch }
-            live_epoch = next_epoch
-            let upd = db.prepare(
-                "UPDATE relay_hosts SET relay_epoch = ?1, last_seen_at = ?2 WHERE relay_host_id = ?3;",
-            )?
-            let uerr: Option<ServerError> = try {
-                upd.bind_i64(1, next_epoch)?
-                upd.bind_i64(2, now_ms)?
-                upd.bind_text(3, relay_host_id)?
-                let _ = upd.step()?
-                .None
-            } catch {
-                err => .Some(err),
-            }
-            upd.finalize()?
-            if uerr is .Some(err) {
-                fail err
-            }
-        } else {
-            let ins = db.prepare(
-                "INSERT INTO relay_hosts (relay_host_id, host_x25519_pub, host_ed25519_pub, host_kind, relay_epoch, registered_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
-            )?
-            let ierr: Option<ServerError> = try {
-                ins.bind_text(1, relay_host_id)?
-                ins.bind_text(2, x25519_pub)?
-                ins.bind_text(3, ed25519_pub)?
-                ins.bind_text(4, relay_host_kind_str(kind))?
-                ins.bind_i64(5, eff_epoch)?
-                ins.bind_i64(6, now_ms)?
-                ins.bind_i64(7, now_ms)?
-                let _ = ins.step()?
-                .None
-            } catch {
-                err => .Some(err),
-            }
-            ins.finalize()?
-            if ierr is .Some(err) {
-                fail err
+                if sel.column_text(0)? != x25519_pub || sel.column_text(1)? != ed25519_pub {
+                    fail ServerError.InvalidArg { detail: "host_key_mismatch: $relay_host_id" }
+                }
+                // Only the current handle can refresh an existing generation.
+                let current = sel.column_i64(2)
+                if epoch < current || (epoch == current && !relay_is_host_online(db, relay_host_id)?) {
+                    fail ServerError.InvalidArg { detail: "stale_host_epoch: $relay_host_id" }
+                }
             }
         }
+        let host = db.prepare(
+            "INSERT INTO relay_hosts (relay_host_id, host_x25519_pub, host_ed25519_pub, host_kind, relay_epoch, registered_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(relay_host_id) DO UPDATE SET relay_epoch = excluded.relay_epoch, last_seen_at = excluded.last_seen_at;",
+        )?
+        defer host.finalize_quiet()
+        host.bind_text(1, relay_host_id)?
+        host.bind_text(2, x25519_pub)?
+        host.bind_text(3, ed25519_pub)?
+        host.bind_text(4, relay_host_kind_str(kind))?
+        host.bind_i64(5, epoch)?
+        host.bind_i64(6, now_ms)?
+        let _ = host.step()?
 
         let live = db.prepare(
-            "INSERT INTO temp.relay_live_hosts (relay_host_id, conn_epoch, connected_at) VALUES (?1, ?2, ?3) ON CONFLICT(relay_host_id) DO UPDATE SET conn_epoch = excluded.conn_epoch, connected_at = excluded.connected_at;",
+            "INSERT OR REPLACE INTO temp.relay_live_hosts (relay_host_id, conn_epoch, connected_at) VALUES (?1, ?2, ?3);",
         )?
-        let lerr: Option<ServerError> = try {
-            live.bind_text(1, relay_host_id)?
-            live.bind_i64(2, live_epoch)?
-            live.bind_i64(3, now_ms)?
-            let _ = live.step()?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        live.finalize()?
-        if lerr is .Some(err) {
-            fail err
-        }
+        defer live.finalize_quiet()
+        live.bind_text(1, relay_host_id)?
+        live.bind_i64(2, epoch)?
+        live.bind_i64(3, now_ms)?
+        let _ = live.step()?
     }?
 }
 
-/// Attaches (`online = true`) or detaches (`online = false`) a host's live connection on this handle.
-/// Liveness is tracked strictly in the connection-local `temp.relay_live_hosts` registry and
-/// NEVER persists across DB reopen/restart.
-pub fn relay_set_host_online(
-    db: SqliteDb,
-    relay_host_id: str,
-    online: bool,
-    now_ms: i64,
-) needs { SqliteFfi } fails { ServerError } {
-    relay_ensure_live_table(db)?
+pub fn relay_disconnect_host(db: SqliteDb, relay_host_id: str, epoch: i64, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
     db.with_transaction() {
-        let upd = db.prepare("UPDATE relay_hosts SET last_seen_at = ?1 WHERE relay_host_id = ?2;")?
-        let uerr: Option<ServerError> = try {
+        let del = db.prepare("DELETE FROM temp.relay_live_hosts WHERE relay_host_id = ?1 AND conn_epoch = ?2;")?
+        defer del.finalize_quiet()
+        del.bind_text(1, relay_host_id)?
+        del.bind_i64(2, epoch)?
+        let _ = del.step()?
+        if db.query_i64("SELECT changes()")? == 1 {
+            let upd = db.prepare("UPDATE relay_hosts SET last_seen_at = ?1 WHERE relay_host_id = ?2 AND relay_epoch = ?3;")?
+            defer upd.finalize_quiet()
             upd.bind_i64(1, now_ms)?
             upd.bind_text(2, relay_host_id)?
+            upd.bind_i64(3, epoch)?
             let _ = upd.step()?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        upd.finalize()?
-        if uerr is .Some(err) {
-            fail err
-        }
-
-        if online {
-            if !relay_host_exists(db, relay_host_id)? {
-                fail ServerError.InvalidArg { detail: "host_not_found: $relay_host_id" }
-            }
-            let ins = db.prepare(
-                "INSERT INTO temp.relay_live_hosts (relay_host_id, conn_epoch, connected_at) VALUES (?1, COALESCE((SELECT relay_epoch FROM relay_hosts WHERE relay_host_id = ?1), 1), ?2) ON CONFLICT(relay_host_id) DO UPDATE SET connected_at = excluded.connected_at;",
-            )?
-            let ierr: Option<ServerError> = try {
-                ins.bind_text(1, relay_host_id)?
-                ins.bind_i64(2, now_ms)?
-                let _ = ins.step()?
-                .None
-            } catch {
-                err => .Some(err),
-            }
-            ins.finalize()?
-            if ierr is .Some(err) {
-                fail err
-            }
-        } else {
-            let del = db.prepare("DELETE FROM temp.relay_live_hosts WHERE relay_host_id = ?1;")?
-            let derr: Option<ServerError> = try {
-                del.bind_text(1, relay_host_id)?
-                let _ = del.step()?
-                .None
-            } catch {
-                err => .Some(err),
-            }
-            del.finalize()?
-            if derr is .Some(err) {
-                fail err
-            }
         }
     }?
 }
 
-/// Returns whether `relay_host_id` is registered AND has an active live connection on this handle.
 pub fn relay_is_host_online(db: SqliteDb, relay_host_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
-    relay_ensure_live_table(db)?
     let stmt = db.prepare(
-        "SELECT 1 FROM relay_hosts h JOIN temp.relay_live_hosts l ON l.relay_host_id = h.relay_host_id WHERE h.relay_host_id = ?1;",
+        "SELECT 1 FROM relay_hosts h JOIN temp.relay_live_hosts l
+         ON l.relay_host_id = h.relay_host_id AND l.conn_epoch = h.relay_epoch WHERE h.relay_host_id = ?1;",
     )?
-    let is_online = false
-    let err_opt: Option<ServerError> = try {
-        stmt.bind_text(1, relay_host_id)?
-        if stmt.step()? is .Row {
-            is_online = true
-        }
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    stmt.finalize()?
-    if err_opt is .Some(err) {
-        fail err
-    }
-    is_online
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, relay_host_id)?
+    stmt.step()? is .Row
 }
 
 priv fn relay_host_exists(db: SqliteDb, relay_host_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare("SELECT 1 FROM relay_hosts WHERE relay_host_id = ?1;")?
-    let exists = false
-    let err_opt: Option<ServerError> = try {
-        stmt.bind_text(1, relay_host_id)?
-        if stmt.step()? is .Row {
-            exists = true
-        }
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    stmt.finalize()?
-    if err_opt is .Some(err) {
-        fail err
-    }
-    exists
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, relay_host_id)?
+    stmt.step()? is .Row
 }
 
 /// Issues a pairing invite for `relay_host_id` (single-use when `max_uses == 1`, capped at `RELAY_INVITE_MAX_USES`).
@@ -1019,7 +895,7 @@ pub fn relay_run_probe(work_dir: str) -> (bool, bool, bool) needs { SqliteFfi } 
         // Register Mac Host and Standalone Devbox Host; take Mac Host OFFLINE.
         relay_register_host(db, "host-mac-1", "mac-x25519", "mac-ed25519", .MacHost, 1, 1000)?
         relay_register_host(db, "host-devbox-1", "dev-x25519", "dev-ed25519", .StandaloneDevbox, 1, 1000)?
-        relay_set_host_online(db, "host-mac-1", false, 1050)?
+        relay_disconnect_host(db, "host-mac-1", 1, 1050)?
         if relay_is_host_online(db, "host-mac-1")? || !relay_is_host_online(db, "host-devbox-1")? {
             fail ServerError.Assertion { detail: "unexpected host online state" }
         }
@@ -1217,7 +1093,7 @@ pub fn relay_run_probe(work_dir: str) -> (bool, bool, bool) needs { SqliteFfi } 
         if relay_is_host_online(db2, "host-devbox-1")? {
             fail ServerError.Assertion { detail: "reopened DB must not treat prior host as live" }
         }
-        relay_set_host_online(db2, "host-devbox-1", true, 2000)?
+        relay_register_host(db2, "host-devbox-1", "dev-x25519", "dev-ed25519", .StandaloneDevbox, 2, 2000)?
         if !relay_is_host_online(db2, "host-devbox-1")? {
             fail ServerError.Assertion { detail: "host failed to attach live connection after reopen" }
         }

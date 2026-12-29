@@ -22,7 +22,13 @@ pub enum ExtHookOutcome {
 /// generation per `plugin_id` across uninstall/reinstall so old activation tokens can never resurrect.
 pub fn ext_init_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
     db.exec(
-        "CREATE TABLE IF NOT EXISTS ext_plugins (plugin_id TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, generation INTEGER NOT NULL DEFAULT 0, fault_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS ext_subscriptions (sub_id TEXT PRIMARY KEY, plugin_id TEXT NOT NULL REFERENCES ext_plugins(plugin_id) ON DELETE CASCADE, generation INTEGER NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS ext_plugin_generations (plugin_id TEXT PRIMARY KEY, last_generation INTEGER NOT NULL DEFAULT 0);",
+        "CREATE TABLE IF NOT EXISTS ext_plugins (plugin_id TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, generation INTEGER NOT NULL DEFAULT 0, fault_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS ext_subscriptions (sub_id TEXT PRIMARY KEY, plugin_id TEXT NOT NULL REFERENCES ext_plugins(plugin_id) ON DELETE CASCADE, generation INTEGER NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, created_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS ext_plugin_generations (plugin_id TEXT PRIMARY KEY, last_generation INTEGER NOT NULL DEFAULT 0);
+         INSERT INTO ext_plugin_generations (plugin_id, last_generation)
+         SELECT plugin_id, generation FROM ext_plugins WHERE generation > 0
+         ON CONFLICT(plugin_id) DO UPDATE SET last_generation = excluded.last_generation
+         WHERE excluded.last_generation > last_generation;",
     )?
 }
 
@@ -64,90 +70,37 @@ pub fn ext_activate_plugin(
     now_ms: i64,
 ) -> ExtActivationToken needs { SqliteFfi } fails { ServerError } {
     db.with_transaction() {
-        let sel = db.prepare("SELECT generation FROM ext_plugins WHERE plugin_id = ?1;")?
-        let cur_gen: i64 = -1
-        let serr: Option<ServerError> = try {
-            sel.bind_text(1, plugin_id)?
-            if sel.step()? is .Row {
-                cur_gen = sel.column_i64(0)
-            }
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        sel.finalize()?
-        if serr is .Some(err) {
-            fail err
-        }
-        if cur_gen < 0 {
+        let sel = db.prepare(
+            "SELECT MAX(p.generation, COALESCE(g.last_generation, 0))
+             FROM ext_plugins p LEFT JOIN ext_plugin_generations g USING(plugin_id) WHERE p.plugin_id = ?1;",
+        )?
+        defer sel.finalize_quiet()
+        sel.bind_text(1, plugin_id)?
+        if sel.step()? is .Done {
             fail ServerError.InvalidArg { detail: "plugin_not_found: $plugin_id" }
         }
-
-        // Consult durable generation ledger so uninstall + reinstall NEVER resets generation back to 1.
-        let lq = db.prepare("SELECT last_generation FROM ext_plugin_generations WHERE plugin_id = ?1;")?
-        let ledger_gen: i64 = 0
-        let lerr: Option<ServerError> = try {
-            lq.bind_text(1, plugin_id)?
-            if lq.step()? is .Row {
-                ledger_gen = lq.column_i64(0)
-            }
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        lq.finalize()?
-        if lerr is .Some(err) {
-            fail err
-        }
-        let base_gen = if cur_gen > ledger_gen { cur_gen } else { ledger_gen }
-        let next_gen = base_gen + 1
-
-        let lup = db.prepare(
-            "INSERT INTO ext_plugin_generations (plugin_id, last_generation) VALUES (?1, ?2) ON CONFLICT(plugin_id) DO UPDATE SET last_generation = MAX(last_generation, excluded.last_generation);",
+        let next_gen = sel.column_i64(0) + 1
+        let ledger = db.prepare(
+            "INSERT OR REPLACE INTO ext_plugin_generations (plugin_id, last_generation) VALUES (?1, ?2);",
         )?
-        let luerr: Option<ServerError> = try {
-            lup.bind_text(1, plugin_id)?
-            lup.bind_i64(2, next_gen)?
-            let _ = lup.step()?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        lup.finalize()?
-        if luerr is .Some(err) {
-            fail err
-        }
+        defer ledger.finalize_quiet()
+        ledger.bind_text(1, plugin_id)?
+        ledger.bind_i64(2, next_gen)?
+        let _ = ledger.step()?
 
-        // Remove any prior-generation subscriptions before activating the new generation.
         let del = db.prepare("DELETE FROM ext_subscriptions WHERE plugin_id = ?1;")?
-        let derr: Option<ServerError> = try {
-            del.bind_text(1, plugin_id)?
-            let _ = del.step()?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        del.finalize()?
-        if derr is .Some(err) {
-            fail err
-        }
+        defer del.finalize_quiet()
+        del.bind_text(1, plugin_id)?
+        let _ = del.step()?
 
         let upd = db.prepare(
             "UPDATE ext_plugins SET enabled = 1, generation = ?1, last_error = NULL, updated_at = ?2 WHERE plugin_id = ?3;",
         )?
-        let uerr: Option<ServerError> = try {
-            upd.bind_i64(1, next_gen)?
-            upd.bind_i64(2, now_ms)?
-            upd.bind_text(3, plugin_id)?
-            let _ = upd.step()?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        upd.finalize()?
-        if uerr is .Some(err) {
-            fail err
-        }
+        defer upd.finalize_quiet()
+        upd.bind_i64(1, next_gen)?
+        upd.bind_i64(2, now_ms)?
+        upd.bind_text(3, plugin_id)?
+        let _ = upd.step()?
         ExtActivationToken {
             plugin_id: plugin_id.clone(),
             generation: next_gen,
