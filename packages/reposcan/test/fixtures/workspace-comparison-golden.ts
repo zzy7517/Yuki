@@ -1,6 +1,6 @@
 import type { WorkspaceComparison } from "@yuki/client-contracts";
+import type { NativeRemoteCandidate } from "@yuki/native";
 import type { ComparisonOptions } from "../../src/workspace-types";
-import type { DefaultRemoteCandidate } from "../../src/worktree-base-rules";
 
 export interface ParseRemoteRefsCase {
   readonly name: string;
@@ -41,10 +41,10 @@ export interface WorktreeDefaultRemoteCase {
   readonly defaults: readonly (readonly [string, string])[];
   readonly configuredDefaultBranch?: string | null;
   readonly taskBranchPrefix?: string;
-  readonly expected: DefaultRemoteCandidate | undefined;
+  readonly expected: NativeRemoteCandidate | undefined;
 }
 
-/** Shared golden vectors for `parseRemoteRefs` across local, remote, and future Blood G2 parity. */
+/** Shared golden vectors for `parseRemoteRefs` across local, remote, and Blood `comparison.blood` parity. */
 export const PARSE_REMOTE_REFS_GOLDEN: readonly ParseRemoteRefsCase[] = [
   {
     name: "empty output",

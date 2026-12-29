@@ -2,11 +2,11 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { assert, describe, expect, it } from "vitest";
+import { memoryEstimateTokens } from "@yuki/native";
 import {
   type ExtractedTerm,
   MAX_CANDIDATE_TERMS,
   MAX_QUERY_SCAN_CHARS,
-  estimateTokens,
   extractPrecheckTerms,
   hasRecallCue,
   preparePrecheckQuery,
@@ -102,7 +102,7 @@ describe("memory-log pure precheck boundary & golden replay", () => {
   it("keeps terms.ts and precheck-rules.ts free of SQLite, Host, and Node I/O dependencies", () => {
     expect(
       collectImportSpecifiers("../src/plugins/memory-log/terms.ts"),
-    ).toEqual(["@yuki/native"]);
+    ).toEqual([]);
     expect(
       collectImportSpecifiers(
         "../src/plugins/memory-log/precheck-rules.ts",
@@ -176,7 +176,7 @@ describe("memory-log pure precheck boundary & golden replay", () => {
       }
     });
 
-    it("shifts UTF-16 offsets across ZWJ emoji sequences and counts Unicode code points in estimateTokens", () => {
+    it("shifts UTF-16 offsets across ZWJ emoji sequences and counts Unicode code points in memoryEstimateTokens", () => {
       // "👨‍👩‍👧‍👦" is 7 Unicode code points and 11 UTF-16 code units.
       const zwj = "👨‍👩‍👧‍👦";
       expect(zwj.length).toBe(11);
@@ -195,12 +195,12 @@ describe("memory-log pure precheck boundary & golden replay", () => {
       ]);
       expect(prepared.slice(12, 24)).toBe("ZephyrEngine");
 
-      // estimateTokens iterates code points (for...of), so 4 astral emoji = 4 other chars -> ceil(4/3.5) = 2
+      // memoryEstimateTokens iterates code points (for...of), so 4 astral emoji = 4 other chars -> ceil(4/3.5) = 2
       // (whereas counting 8 UTF-16 code units would produce ceil(8/3.5) = 3).
-      expect(estimateTokens("")).toBe(0);
-      expect(estimateTokens("🚀🚀🚀🚀")).toBe(2);
-      expect(estimateTokens("中文测试")).toBe(5);
-      expect(estimateTokens("中文🚀test")).toBe(4);
+      expect(memoryEstimateTokens("")).toBe(0);
+      expect(memoryEstimateTokens("🚀🚀🚀🚀")).toBe(2);
+      expect(memoryEstimateTokens("中文测试")).toBe(5);
+      expect(memoryEstimateTokens("中文🚀test")).toBe(4);
     });
 
     it("rewrites http(s) URLs only when globalLeader=true and computes spans against post-rewrite text", () => {
@@ -740,7 +740,7 @@ describe("memory-log pure precheck boundary & golden replay", () => {
       const tight = formatPrecheckClues(clues, 110);
       expect(tight.clues.length).toBeGreaterThanOrEqual(1);
       expect(tight.estimatedTokens).toBeLessThanOrEqual(110);
-      expect(estimateTokens(tight.text)).toBeLessThanOrEqual(110);
+      expect(memoryEstimateTokens(tight.text)).toBeLessThanOrEqual(110);
 
       // Budget too small for header or zero returns empty
       expect(formatPrecheckClues(clues, 0)).toEqual({

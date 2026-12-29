@@ -1,7 +1,14 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { formatComparisonSnapshot } from "@yuki/client-contracts";
+import {
+  parseRemoteRefs,
+  resolveDefaultRemoteCandidate,
+  selectAutomaticComparisonTarget,
+  selectFallbackNonTaskRemote,
+  splitRemoteShortName,
+} from "@yuki/native";
 import {
   automaticTarget,
   chooseComparisonTarget,
@@ -9,12 +16,10 @@ import {
   classifyComparisonState,
   classifyMergeBase,
   needsTreeComparison,
-  parseRemoteRefs,
   resolveComparisonTarget,
-  rowsOf,
-  selectAutomaticComparisonTarget,
   selectFetchRemote,
-} from "../src/workspace-comparison-rules";
+} from "../src/workspace-comparison";
+import { rowsOf } from "../src/workspace-output";
 import {
   canFallbackToCachedRemote,
   classifyBaseSyncKind,
@@ -23,10 +28,7 @@ import {
   parseRemoteNames,
   parseRemoteTrackingRefs,
   parseUpstreamTrackingRef,
-  resolveDefaultRemoteCandidate,
-  selectFallbackNonTaskRemote,
-  splitRemoteShortName,
-} from "../src/worktree-base-rules";
+} from "../src/worktree-base";
 import {
   COMPARISON_STATE_GOLDEN,
   PARSE_REMOTE_REFS_GOLDEN,
@@ -35,18 +37,25 @@ import {
 } from "./fixtures/workspace-comparison-golden";
 
 describe("pure rule boundary isolation (G2)", () => {
-  it("delegates pure comparison and worktree-base rules to @yuki/native with zero Node I/O or async code", () => {
-    for (const file of [
+  it("calls @yuki/native directly from workspace-comparison, worktree-base, and workspace-ops with no pass-through *-rules files", () => {
+    for (const removed of [
       "workspace-comparison-rules.ts",
       "worktree-base-rules.ts",
+    ]) {
+      expect(existsSync(join(import.meta.dirname, "..", "src", removed))).toBe(
+        false,
+      );
+    }
+    for (const file of [
+      "workspace-comparison.ts",
+      "worktree-base.ts",
+      "workspace-ops.ts",
     ]) {
       const source = readFileSync(
         join(import.meta.dirname, "..", "src", file),
         "utf8",
       );
-      expect(source).not.toMatch(/from\s+["']node:/u);
       expect(source).toMatch(/from\s+["']@yuki\/native["']/u);
-      expect(source).not.toMatch(/\basync\s+function\b/u);
     }
   });
 });

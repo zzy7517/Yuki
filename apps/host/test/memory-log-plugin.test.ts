@@ -12,10 +12,10 @@ import type {
   TaskResults,
 } from "@yuki/client-contracts";
 import { assert, describe, expect, it, vi } from "vitest";
+import { memoryEstimateTokens } from "@yuki/native";
 import { PERSONAL, projectScope } from "../src/memory";
 import { HostPluginManager } from "../src/plugins";
 import {
-  estimateTokens,
   extractPrecheckTerms,
   hasRecallCue,
   MEMORY_LOG_PLUGIN_ID,
@@ -2125,7 +2125,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(capped.clues.length).toBeLessThanOrEqual(3);
       expect(capped.clues.length).toBe(3);
       expect(capped.estimatedTokens).toBeLessThanOrEqual(400);
-      expect(estimateTokens(capped.text)).toBeLessThanOrEqual(400);
+      expect(memoryEstimateTokens(capped.text)).toBeLessThanOrEqual(400);
 
       const tightBudget = store.directory.precheck(
         ["project-a"],
@@ -2133,7 +2133,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         { maxTokens: 130 },
       );
       expect(tightBudget.clues.length).toBeGreaterThanOrEqual(1);
-      expect(estimateTokens(tightBudget.text)).toBeLessThanOrEqual(130);
+      expect(memoryEstimateTokens(tightBudget.text)).toBeLessThanOrEqual(130);
 
       // J. formatPromptNote appends clues at end on hit, appends nothing on miss, and omits L0/L1 when includeDirectory=false
       store.cache.setHotCache("project-a", {

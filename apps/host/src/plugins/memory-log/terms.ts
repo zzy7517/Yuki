@@ -1,5 +1,3 @@
-import { memoryEstimateTokens } from "@yuki/native";
-
 export const MAX_QUERY_SCAN_CHARS = 2000;
 export const MAX_CANDIDATE_TERMS = 16;
 export const MAX_SHORT_CJK_TERMS = 2;
@@ -522,11 +520,6 @@ export function hasRecallCue(query: string): boolean {
     }
   }
   return RECALL_CUE_EN_PATTERN.test(trimmed);
-}
-
-/** Conservative local token estimator for mixed CJK and ASCII text (0 model calls). */
-export function estimateTokens(text: string): number {
-  return memoryEstimateTokens(text);
 }
 
 function classifyAsciiEntity(

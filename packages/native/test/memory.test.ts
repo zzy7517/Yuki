@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { createMemoryPrecheck, type MemoryWasmApi } from "../src/memory.mjs";
 import {
   memoryCountIndependentHits,
   memoryEstimateTokens,
@@ -63,77 +62,215 @@ describe("native memory precheck rules", () => {
     ]);
   });
 
-  it("refreshes views across Wasm memory growth and rejects out-of-range return counts", () => {
-    const growingApi: MemoryWasmApi = {
-      memory: { buffer: new ArrayBuffer(4096) },
-      yuki_mem_estimate_tokens: () => 0,
-      yuki_mem_count_independent: () => 1,
-      yuki_mem_rank_candidates: (
-        _tp,
-        _tl,
-        _hp,
-        _hl,
-        _cp,
-        _cl,
-        _tsp,
-        _tsl,
-        _rc,
-        _md,
-        _ud,
-        _mc,
-        outPtr,
-      ) => {
-        const grown = new ArrayBuffer(8192);
-        const out = new Uint32Array(grown, outPtr, 3);
-        out[0] = 0;
-        out[1] = 44;
-        out[2] = 1;
-        growingApi.memory = { buffer: grown };
-        return 1;
-      },
-    };
-    const grownWrapped = createMemoryPrecheck({
-      withBuffer: (_len, use) => use(growingApi, 0),
-      withText: (_p, _t, _s, use) => use(growingApi, 0),
+  it("enforces strict total order on NaN and Infinity ts/id without comparator cycles", () => {
+    const trio = memoryRankCandidates({
+      terms: [{ normId: 0, start: 0, end: 5, isEntity: true }],
+      hits: [
+        { termId: 0, df: 1 },
+        { termId: 0, df: 1 },
+        { termId: 0, df: 1 },
+      ],
+      candidates: [
+        { hitOffset: 0, hitCount: 1, kindTag: 2, ts: 1000, id: 10 },
+        { hitOffset: 1, hitCount: 1, kindTag: 2, ts: Number.NaN, id: 5 },
+        { hitOffset: 2, hitCount: 1, kindTag: 2, ts: 2000, id: 1 },
+      ],
+      recallCue: false,
+      maxDf: 5,
+      ultraDf: 2,
+      maxClues: 5,
     });
-    expect(
-      grownWrapped.memoryRankCandidates({
-        terms: [{ normId: 0, start: 0, end: 2, isEntity: true }],
-        hits: [{ termId: 0, df: 1 }],
-        candidates: [{ hitOffset: 0, hitCount: 1, kindTag: 2, ts: 1, id: 1 }],
-        recallCue: false,
-        maxDf: 5,
-        ultraDf: 2,
-        maxClues: 1,
-      }),
-    ).toEqual([{ index: 0, score: 44, independentCount: 1 }]);
+    expect(trio.map((w) => w.index)).toEqual([2, 0, 1]);
 
-    const badApi: MemoryWasmApi = {
-      memory: { buffer: new ArrayBuffer(4096) },
-      yuki_mem_count_independent: () => 99,
-      yuki_mem_rank_candidates: () => 99,
-      yuki_mem_estimate_tokens: () => 0,
-    };
-    const badWrapped = createMemoryPrecheck({
-      withBuffer: (_len, use) => use(badApi, 0),
-      withText: (_p, _t, _s, use) => use(badApi, 0),
+    const tsChoices = [
+      1000,
+      Number.NaN,
+      2000,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ];
+    const idChoices = [10, Number.NaN, 20, Number.POSITIVE_INFINITY];
+    const hits = Array.from({ length: 64 }, () => ({ termId: 0, df: 1 }));
+    const candidates = Array.from({ length: 64 }, (_, i) => ({
+      hitOffset: i,
+      hitCount: 1,
+      kindTag: 2 as const,
+      ts: tsChoices[i % tsChoices.length] ?? 0,
+      id: idChoices[i % idChoices.length] ?? 0,
+    }));
+    const ranked = memoryRankCandidates({
+      terms: [{ normId: 0, start: 0, end: 5, isEntity: true }],
+      hits,
+      candidates,
+      recallCue: false,
+      maxDf: 5,
+      ultraDf: 2,
+      maxClues: 64,
     });
+    expect(ranked).toHaveLength(64);
+    // Every finite ts must precede every non-finite ts, and finite ts must be non-increasing.
+    let seenNonFiniteTs = false;
+    let prevTs = Number.POSITIVE_INFINITY;
+    for (const winner of ranked) {
+      const cand = candidates[winner.index];
+      expect(cand).toBeDefined();
+      const ts = cand?.ts ?? 0;
+      if (Number.isFinite(ts)) {
+        expect(seenNonFiniteTs).toBe(false);
+        expect(ts).toBeLessThanOrEqual(prevTs);
+        prevTs = ts;
+      } else {
+        seenNonFiniteTs = true;
+      }
+    }
+  });
+
+  it("preserves exact f64 scores above i32::MAX without wraparound", () => {
+    const ranked = memoryRankCandidates({
+      terms: [{ normId: 0, start: 0, end: 5, isEntity: true }],
+      hits: [{ termId: 0, df: 1 }],
+      candidates: [{ hitOffset: 0, hitCount: 1, kindTag: 2, ts: 1000, id: 1 }],
+      recallCue: false,
+      maxDf: 600_000_000,
+      ultraDf: 2,
+      maxClues: 5,
+    });
+    expect(ranked).toEqual([
+      { index: 0, score: 2_400_000_024, independentCount: 1 },
+    ]);
+  });
+
+  it("rejects NaN, negative, out-of-range indices, unknown kindTag, and inverted spans with RangeError", () => {
     expect(() =>
-      badWrapped.memoryCountIndependentHits([
-        { normId: 0, start: 0, end: 2, df: 1 },
-        { normId: 1, start: 3, end: 5, df: 1 },
+      memoryCountIndependentHits([
+        { normId: Number.NaN, start: 0, end: 5, df: 1 },
+        { normId: 0, start: 10, end: 15, df: 1 },
       ]),
-    ).toThrow(/Unexpected yuki_mem_count_independent result: 99/u);
+    ).toThrow(RangeError);
     expect(() =>
-      badWrapped.memoryRankCandidates({
-        terms: [{ normId: 0, start: 0, end: 2, isEntity: true }],
-        hits: [{ termId: 0, df: 1 }],
-        candidates: [{ hitOffset: 0, hitCount: 1, kindTag: 2, ts: 1, id: 1 }],
+      memoryCountIndependentHits([{ normId: -1, start: 0, end: 5, df: 1 }]),
+    ).toThrow(RangeError);
+    expect(() =>
+      memoryCountIndependentHits([{ normId: 0, start: 10, end: 2, df: 1 }]),
+    ).toThrow(RangeError);
+
+    expect(() =>
+      memoryRankCandidates({
+        terms: [{ normId: 0, start: 0, end: 5, isEntity: true }],
+        hits: [{ termId: Number.NaN, df: 1 }],
+        candidates: [
+          { hitOffset: 0, hitCount: 1, kindTag: 2, ts: 1000, id: 1 },
+        ],
         recallCue: false,
         maxDf: 5,
         ultraDf: 2,
-        maxClues: 1,
+        maxClues: 5,
       }),
-    ).toThrow(/Unexpected yuki_mem_rank_candidates winner count: 99/u);
+    ).toThrow(RangeError);
+
+    expect(() =>
+      memoryRankCandidates({
+        terms: [{ normId: Number.NaN, start: 0, end: 5, isEntity: true }],
+        hits: [{ termId: 0, df: 1 }],
+        candidates: [
+          { hitOffset: 0, hitCount: 1, kindTag: 2, ts: 1000, id: 1 },
+        ],
+        recallCue: false,
+        maxDf: 5,
+        ultraDf: 2,
+        maxClues: 5,
+      }),
+    ).toThrow(RangeError);
+
+    expect(() =>
+      memoryRankCandidates({
+        terms: [{ normId: 0, start: 10, end: 2, isEntity: true }],
+        hits: [{ termId: 0, df: 1 }],
+        candidates: [
+          { hitOffset: 0, hitCount: 1, kindTag: 2, ts: 1000, id: 1 },
+        ],
+        recallCue: false,
+        maxDf: 5,
+        ultraDf: 2,
+        maxClues: 5,
+      }),
+    ).toThrow(RangeError);
+
+    expect(() =>
+      memoryRankCandidates({
+        terms: [{ normId: 0, start: 0, end: 5, isEntity: true }],
+        hits: [{ termId: 1, df: 1 }],
+        candidates: [
+          { hitOffset: 0, hitCount: 1, kindTag: 2, ts: 1000, id: 1 },
+        ],
+        recallCue: false,
+        maxDf: 5,
+        ultraDf: 2,
+        maxClues: 5,
+      }),
+    ).toThrow(RangeError);
+
+    expect(() =>
+      memoryRankCandidates({
+        terms: [{ normId: 0, start: 0, end: 5, isEntity: true }],
+        hits: [{ termId: 0, df: 1 }],
+        candidates: [
+          { hitOffset: 1, hitCount: 1, kindTag: 2, ts: 1000, id: 1 },
+        ],
+        recallCue: false,
+        maxDf: 5,
+        ultraDf: 2,
+        maxClues: 5,
+      }),
+    ).toThrow(RangeError);
+
+    expect(() => {
+      Reflect.apply(memoryRankCandidates, undefined, [
+        {
+          terms: [{ normId: 0, start: 0, end: 5, isEntity: true }],
+          hits: [{ termId: 0, df: 1 }],
+          candidates: [
+            { hitOffset: 0, hitCount: 1, kindTag: 99, ts: 1000, id: 1 },
+          ],
+          recallCue: false,
+          maxDf: 5,
+          ultraDf: 2,
+          maxClues: 5,
+        },
+      ]);
+    }).toThrow(RangeError);
+  });
+
+  it("refreshes views safely across real Wasm memory growth on large candidate batches", () => {
+    const count = 40_000;
+    const largeHits = Array.from({ length: count }, (_, i) => ({
+      normId: i,
+      start: i * 2,
+      end: i * 2 + 1,
+      df: 1,
+    }));
+    expect(memoryCountIndependentHits(largeHits)).toBe(count);
+
+    const candCount = 10_000;
+    const ranked = memoryRankCandidates({
+      terms: [{ normId: 0, start: 0, end: 5, isEntity: true }],
+      hits: Array.from({ length: candCount }, () => ({ termId: 0, df: 1 })),
+      candidates: Array.from({ length: candCount }, (_, i) => ({
+        hitOffset: i,
+        hitCount: 1,
+        kindTag: 2,
+        ts: i,
+        id: i,
+      })),
+      recallCue: false,
+      maxDf: 5,
+      ultraDf: 2,
+      maxClues: 3,
+    });
+    expect(ranked).toEqual([
+      { index: candCount - 1, score: 44, independentCount: 1 },
+      { index: candCount - 2, score: 44, independentCount: 1 },
+      { index: candCount - 3, score: 44, independentCount: 1 },
+    ]);
   });
 });

@@ -3,9 +3,10 @@ import {
   type MemoryRankHitInput,
   type MemoryRankTermInput,
   memoryCountIndependentHits,
+  memoryEstimateTokens,
   memoryRankCandidates,
 } from "@yuki/native";
-import { type ExtractedTerm, estimateTokens } from "./terms";
+import type { ExtractedTerm } from "./terms";
 
 export const PRECHECK_MAX_TERM_DF = 5;
 export const PRECHECK_ULTRA_RARE_MAX_DF = 2;
@@ -333,7 +334,7 @@ export function materializePrecheckClue(
     PRECHECK_MAX_SNIPPET_CHARS,
     focus,
   );
-  const clue: PrecheckClue = {
+  return {
     eventId: event.id,
     sessionId: event.sessionId,
     scope: event.scope,
@@ -347,11 +348,8 @@ export function materializePrecheckClue(
     truncated,
     matchedTerms,
     score,
+    ...(focus !== undefined && focus !== "" ? { focus } : {}),
   };
-  if (focus !== undefined && focus !== "") {
-    clue.focus = focus;
-  }
-  return clue;
 }
 
 function formatUtcTimestamp(ts: number): string {
@@ -385,7 +383,7 @@ export function formatPrecheckClues(
   if (clues.length === 0 || maxTokens <= 0) {
     return { text: "", clues: [], estimatedTokens: 0 };
   }
-  const headerTokens = estimateTokens(PRECHECK_HEADER);
+  const headerTokens = memoryEstimateTokens(PRECHECK_HEADER);
   if (headerTokens >= maxTokens) {
     return { text: "", clues: [], estimatedTokens: 0 };
   }
@@ -399,12 +397,14 @@ export function formatPrecheckClues(
     let truncated = clue.truncated;
     let line = formatClueLine(clue, snippet, truncated);
     let candidate = `${currentText}\n${line}`;
-    let tokens = estimateTokens(candidate);
+    let tokens = memoryEstimateTokens(candidate);
 
     if (tokens > maxTokens) {
       // Shrink snippet to fit remaining token budget; if it cannot fit a minimal snippet, stop.
       const baseLine = formatClueLine(clue, "", true);
-      const overheadTokens = estimateTokens(`${currentText}\n${baseLine}`);
+      const overheadTokens = memoryEstimateTokens(
+        `${currentText}\n${baseLine}`,
+      );
       const remainingTokens = maxTokens - overheadTokens;
       if (remainingTokens < 16) {
         break;
@@ -432,7 +432,7 @@ export function formatPrecheckClues(
         );
         line = formatClueLine(clue, shortened.snippet, true);
         candidate = `${currentText}\n${line}`;
-        tokens = estimateTokens(candidate);
+        tokens = memoryEstimateTokens(candidate);
         if (tokens <= maxTokens) {
           snippet = shortened.snippet;
           truncated = true;
@@ -462,6 +462,6 @@ export function formatPrecheckClues(
   return {
     text,
     clues: kept,
-    estimatedTokens: estimateTokens(text),
+    estimatedTokens: memoryEstimateTokens(text),
   };
 }
