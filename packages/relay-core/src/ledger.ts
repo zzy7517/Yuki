@@ -4,6 +4,7 @@
  * Stores ONLY host public identity metadata and SHA-256 hashes of invite/resume credentials —
  * never message contents, attachments, or plaintext tokens.
  */
+import { transport } from "@yuki/native/transport";
 import { isRecord } from "@yuki/json";
 import { RELAY_LIMITS } from "@yuki/relay-contract";
 
@@ -458,26 +459,34 @@ export class RelayLedger {
     if (invite === undefined) {
       return { ok: false, reason: "unknown_credential" };
     }
-    if (invite.expires_at <= now) {
-      this.#db
-        .prepare(
-          "DELETE FROM invites WHERE relay_host_id = ? AND invite_hash = ?",
-        )
-        .run(relayHostId, credentialHash);
-      return { ok: false, reason: "invite_expired" };
-    }
-    const usesLeft = invite.uses_left;
-    if (usesLeft <= 0) {
-      return { ok: false, reason: "invite_exhausted" };
-    }
-    if (invite.cooldown_until > now) {
-      return { ok: false, reason: "invite_cooldown" };
+    const decision = transport.yuki_relay_invite(
+      now,
+      invite.expires_at,
+      invite.uses_left,
+      invite.cooldown_until,
+    );
+    switch (decision) {
+      case 1:
+        this.#db
+          .prepare(
+            "DELETE FROM invites WHERE relay_host_id = ? AND invite_hash = ?",
+          )
+          .run(relayHostId, credentialHash);
+        return { ok: false, reason: "invite_expired" };
+      case 2:
+        return { ok: false, reason: "invite_exhausted" };
+      case 3:
+        return { ok: false, reason: "invite_cooldown" };
+      case 0:
+        break;
+      default:
+        throw new Error("Unexpected invite decision");
     }
     this.#db
       .prepare(
         "UPDATE invites SET uses_left = ?, cooldown_until = ? WHERE relay_host_id = ? AND invite_hash = ?",
       )
-      .run(usesLeft - 1, now + cooldownMs, relayHostId, credentialHash);
+      .run(invite.uses_left - 1, now + cooldownMs, relayHostId, credentialHash);
     return { ok: true, kind: "invite" };
   }
 }

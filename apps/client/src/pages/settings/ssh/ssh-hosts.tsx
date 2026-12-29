@@ -52,6 +52,7 @@ import {
 import { emptyStyle } from "../section";
 import { MachineResourceSummary } from "../machines/machine-resources";
 import { ForgetKeyLine } from "./forget-key";
+import { DevboxPairing } from "./devbox-pairing";
 import { SshHostForm } from "./ssh-host-form";
 
 /** Past this many hosts the count gives way to a filter (orca's list). */
@@ -139,7 +140,7 @@ function SshHostRow(props: {
   const host = useHost();
   const c = colors();
   const testing = signal(false);
-  const dialog = signal<"" | "edit" | "remove">("");
+  const dialog = signal<"" | "edit" | "remove" | "pair">("");
   const hovered = signal(false);
   const focused = signal(false);
   const item = (): SshHostView => props.item;
@@ -215,6 +216,8 @@ function SshHostRow(props: {
       });
     }
   }
+  const canPairPhone = (): boolean =>
+    host.address()?.local === true && host.can("relay.devboxPair");
   const actions = (): RowAction[] => {
     const out: RowAction[] = [];
     if (host.address()?.local === true && host.can("relay.devbox")) {
@@ -229,6 +232,15 @@ function SshHostRow(props: {
           },
         });
       }
+    }
+    if (canPairPhone()) {
+      out.push({
+        label: uiText("devboxPairPhone"),
+        disabled: testing(),
+        run: () => {
+          dialog.set("pair");
+        },
+      });
     }
     if (host.can("sshHosts.test")) {
       out.push({
@@ -497,6 +509,15 @@ function SshHostRow(props: {
           </ActionMenu>
         </View>
       </SettingCell>
+      <If when={dialog() === "pair" && canPairPhone()}>
+        <DevboxPairing
+          hostId={item().id}
+          name={item().name}
+          onClose={() => {
+            dialog.set("");
+          }}
+        />
+      </If>
       <If when={dialog() === "edit"}>
         <SshHostForm
           phone={props.phone}

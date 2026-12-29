@@ -521,6 +521,9 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         }
         const desktopTaskId = created.result.tasks[0].id;
         await waitUntil(() => started === 1);
+        await expect(
+          lab.world.call("relay", "devboxPair", { hostId: target.id }),
+        ).rejects.toMatchObject({ problem: { code: "devbox_pair_failed" } });
         const bridge = expectPresent(devbox.relay);
         const relay = await startRelayServer({
           port: 0,
@@ -529,12 +532,20 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         activeRelays.push(relay);
         bridge.configure(relay.wsUrl);
         await waitUntil(() => bridge.status().status === "connected");
-        const pair = await bridge.createPairingCode();
+        const code = await lab.world.call<{ uri: string; expiresAt: number }>(
+          "relay",
+          "devboxPair",
+          { hostId: target.id },
+        );
+        const invite = expectPresent(parsePairingOffer(code.uri));
+        expect(invite.relayHostId).toBe(offer.relayHostId);
+        expect(invite.relay.url).toBe(relay.wsUrl);
+        expect(code.expiresAt).toBe(invite.expiresAt);
         const phone = await dialRelayedHost({
-          offer: pair.offer,
+          offer: invite,
           deviceId: randomTokenB64Url(12),
           deviceKeyPair: await generateEd25519KeyPair(),
-          credential: pair.offer.relay.inviteToken,
+          credential: invite.relay.inviteToken,
           mode: "pair",
           resumeToken: randomTokenB64Url(32),
         });
@@ -574,7 +585,7 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         const taskId = other.result.tasks[0].id;
         await waitUntil(() => finished === 2);
         const viaRelay = await dialRelayedHost({
-          offer: pair.offer,
+          offer: invite,
           deviceId: desktop.deviceId,
           deviceKeyPair: desktop.deviceKeyPair,
           credential: token,

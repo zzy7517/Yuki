@@ -179,7 +179,7 @@ Linger 未开启时，注销后用户服务可能被系统终止。经机器管�
 ### 连接与恢复
 
 1. 在桌面端「设置 → 机器」登记 SSH 主机，核实指纹，确保非交互公钥登录可用。选「打开独立主机（仅 SSH）」即可在没有 Relay 的情况下配对。此路径不需要域名。若命令找不到，先检查登录账号和安装器生成的辅助程序。
-2. 手机访问需要独立可达的 Relay。配置有注册密钥的 WSS 后，在 Devbox 上执行下面两条命令。第一条通过标准输入读取私密文件，等中继上线后第二条才会成功。将一次性配对链接交给手机 Yuki，切勿贴入日志或工单。也可在已连接 Devbox 的「设置 → 远程访问」页面配对。
+2. 手机访问需要 Devbox 已连接到手机可达的中继。首次在 Devbox 上通过标准输入配置 WSS 注册密钥（见下方第一条命令）。此后在 Mac 本机的「设置 → 机器」打开目标 SSH 主机的菜单，选择「配对手机」。桌面通过 SSH 向这台 Devbox 请求二维码和短期链接，无需切换当前主机。手机在连接页或「设置 → 手机远程连接」选择「扫描电脑上的二维码」，也可粘贴链接。已切换到 Devbox 的桌面可直接在「设置 → 手机远程连接」生成二维码。没有桌面时可用下方第二条命令。链接包含临时凭据，切勿贴入日志或工单。
 3. 桌面端选择「打开独立主机（SSH 优先）」时，[连接器](../../apps/host/src/devbox/connector.ts)只在收到远端数据之前、OpenSSH 确认网络故障时，按 [Blood 选路](../../native/transport/route.blood)授权回退。首次配对依赖 SSH。已配对的桌面设备还需要通过在线中继安装自己的恢复凭据。认证失败、指纹变化和撤销不能触发回退。仅中继连接可在本机的「已配对主机」列表选择。链路恢复不会抢占健康连接。
 
    [客户端](../../apps/client/src/services/paired-connection.ts)只在 SSH 建连前收到连接器的 `4410` 时尝试一次中继。SSH 登录或指纹错误会暂停自动重试。手动重试仍连接同一台 Devbox，切回本机需要单独选择。系统报告公网断开时仍可重试内网 SSH。SSH 建连预留 35 秒，覆盖连接器的 15 秒、中继接入的 10 秒和握手的 10 秒。已连接后的心跳时限仍为 10 秒。见[重试与授权测试](../../apps/client/test/mobile-wake.test.tsx)。
@@ -192,6 +192,6 @@ pnpm devbox relay wss://relay.example.org < /path/to/join-secret
 pnpm devbox pair
 ```
 
-[连接器](../../apps/host/src/devbox/connector.ts)只从已存 SSH 条目取目标，远程命令固定为 offer 或 connect。SSH 不分配 PTY。桌面回环票据只在进程内存中保存，最多 64 条，重启本机 Host 后需从本机重新打开。连接器仅转交 WebSocket 握手所需字段，远端辅助程序只转发到[私有套接字](../../apps/host/src/devbox/socket.ts)。两条路径共用[设备认证](../../apps/host/src/relay/data-legs.ts)，SSH 配对与 Relay 邀请分开消费。后者的恢复令牌通过认证后的加密连接安装。跨路径重试创建任务、子任务和重跑任务，限同一台设备、相同请求编号、相同内容和去重有效期。其他写入断线后应先读取主机状态。
+[连接器](../../apps/host/src/devbox/connector.ts)只从已存 SSH 条目取目标。仅本机桌面可调用 `relay.devboxPair`，固定执行 `yuki-devbox pair`。桌面连接仍使用 `offer` 和 `connect`。SSH 不分配 PTY。桌面回环票据只在进程内存中保存，最多 64 条，重启本机 Host 后需从本机重新打开。连接器仅转交 WebSocket 握手所需字段，远端辅助程序只转发到[私有套接字](../../apps/host/src/devbox/socket.ts)。两条路径共用[设备认证](../../apps/host/src/relay/data-legs.ts)，SSH 配对与 Relay 邀请分开消费。后者的恢复令牌通过认证后的加密连接安装。跨路径重试创建任务、子任务和重跑任务，限同一台设备、相同请求编号、相同内容和去重有效期。其他写入断线后应先读取主机状态。
 
 [服务测试](../../apps/host/test/devbox-service.test.ts)隔离 HOME 和 systemctl。[双路径集成测试](../../apps/host/test/relay-e2e.test.ts)用临时数据目录验证离线配对、桌面断开后手机创建任务、中继切换、Host 重启、设备撤销及错误分类。测试使用脚本 Agent，桌面断开后才放行回复，通过手机端读取同一会话的新内容。部署验收仍需核对实际模型、注销后持续运行和重启后的任务状态。

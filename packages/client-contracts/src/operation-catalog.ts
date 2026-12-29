@@ -206,6 +206,7 @@ export const OPERATION_ACTIONS = {
   layerfs: ["status", "guide", "install", "disable", "setLimit", "installChat"],
   relay: [
     "devbox",
+    "devboxPair",
     "status",
     "devices",
     "configure",

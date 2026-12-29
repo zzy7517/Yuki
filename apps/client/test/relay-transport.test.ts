@@ -42,7 +42,7 @@ import {
   type RelayHostProfile,
 } from "../src/services/relay-transport";
 import { createUpgradeWatch } from "../src/services/upgrade-watch";
-import { pairingQrDataUrl } from "../src/pages/settings/remote-access";
+import { pairingQrDataUrl } from "../src/pages/settings/pairing-qr";
 
 async function withPatchedFetch<T>(
   replacement: typeof fetch,

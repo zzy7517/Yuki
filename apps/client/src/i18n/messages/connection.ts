@@ -1,4 +1,10 @@
 export const connectionMessages = {
+  devboxPairPhone: ["Pair phone", "配对手机"],
+  devboxPairFailed: [
+    "Check that Yuki Host is running on this machine and connected to its relay.",
+    "请确认这台机器上的 Yuki Host 已启动并连上中继。",
+  ],
+  devboxPairExpired: ["This code has expired.", "二维码已过期。"],
   devboxConnect: [
     "Open independent host (SSH first)",
     "打开独立主机（SSH 优先）",

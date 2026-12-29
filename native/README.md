@@ -2,20 +2,21 @@
 
 主机、本机 SessionBroker、独立 Relay 和 SSH 守护程序通过 [@yuki/native](../packages/native/src/runtime.mjs) 加载 Blood 编译的 WebAssembly。各程序按需加载编译产物，没有平台开关和备用算法。启动时加载失败会直接报错。运行 Yuki 只需要原有的 Node 环境和随包安装的依赖。
 
-| 模块                            | Blood 负责                                                                        | 宿主负责                                                                                                                   |
-| ------------------------------- | --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| [MCP](core/mcp.blood)           | 按字节分行、跨块 CRLF、长度上限、SSE 字段拼接、去除首尾空白与空事件               | [stdio 与套接字](../packages/mcp-bridge/src/socket-shim.mjs)、JSON 编解码、请求关联、HTTP、凭据和 Broker 连接              |
-| [仓库扫描](core/reposcan.blood) | UTF-16 排序与小写相同项的原名比较、下探与收录决策、深度和数量限制、搜索不完整标记 | [目录访问](../packages/reposcan/src/project-files.ts)、排除表、链接规则和 Git 标记读取                                     |
-| [PTY](core/pty.blood)           | 尺寸校验、重复 resize、关闭后输入、退出状态                                       | [主机](../apps/host/src/terminal/pty.ts) 通过 @lydell/node-pty 调用 forkpty 或 ConPTY，转发字节并向进程发信号              |
-| [资源监控](core/sysmon.blood)   | CPU 差分、内存压力、根进程溯源、进程归属和计数                                    | [按需采样](../apps/remote/src/monitor/session-monitor.ts)、系统探针、独立 cgroup 优先级和快照发布                          |
-| [Git 状态](core/git.blood)      | 批量解析状态与行数、选择探测路径、改名行数归属与完整性                            | [工作区状态](../packages/reposcan/src/workspace-status.ts)执行命令和读取文件                                               |
-| [Git 差异](core/diff.blood)     | 差异分段与归类、行号、编码预算、整行裁剪与重计                                    | [差异适配](../packages/reposcan/src/workspace-diff-output.ts)和 JSON 序列化                                                |
-| [图片和媒体](core/image.blood)  | 媒体类型与签名、尺寸、容器读取范围和 PNG 分块校验                                 | [工作区图片](../packages/reposcan/src/workspace-image.ts)计算 CRC、流式解压与预览输出                                      |
-| [全文搜索](core/search.blood)   | UTF-16 字面量查找、回调后的跳转、每行去重和停止                                   | [服务端搜索](../packages/reposcan/src/workspace-search.ts)筛选候选行，与客户端草稿共享声明识别和预览片段规则               |
-| [帧协议](frame/frame.blood)     | 大端帧头编解码、完整性和长度检查                                                  | [协议适配](../packages/remote-protocol/src/frames.mjs)保留正文、分批交付及暂停恢复                                         |
-| [用量统计](core/usage.blood)    | 阶梯计价、缓存节省、来源与状态判定、按组累计请求和费用                            | [价格目录](../apps/host/src/usage/pricing.ts)解析模型标识，[账本](../apps/host/src/usage/aggregate.ts)关联会话、分组和输出 |
-| [中继](transport/relay.blood)   | 控制连接恢复与替换、心跳、配对期限、排队和背压                                    | [Relay 引擎](../packages/relay-core/src/engine.ts)持有连接、凭据、计时器和数据库句柄                                       |
-| [选路](transport/route.blood)   | 直连失败后的路径选择、重连退避                                                    | [连接器](../apps/host/src/devbox/connector.ts)启动 SSH，[控制桥](../apps/host/src/relay/bridge.ts)管理 WebSocket           |
+| 模块                                | Blood 负责                                                                        | 宿主负责                                                                                                                        |
+| ----------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| [MCP](core/mcp.blood)               | 按字节分行、跨块 CRLF、长度上限、SSE 字段拼接、去除首尾空白与空事件               | [stdio 与套接字](../packages/mcp-bridge/src/socket-shim.mjs)、JSON 编解码、请求关联、HTTP、凭据和 Broker 连接                   |
+| [仓库扫描](core/reposcan.blood)     | UTF-16 排序与小写相同项的原名比较、下探与收录决策、深度和数量限制、搜索不完整标记 | [目录访问](../packages/reposcan/src/project-files.ts)、排除表、链接规则和 Git 标记读取                                          |
+| [PTY](core/pty.blood)               | 尺寸校验、重复 resize、关闭后输入、退出状态                                       | [主机](../apps/host/src/terminal/pty.ts) 通过 @lydell/node-pty 调用 forkpty 或 ConPTY，转发字节并向进程发信号                   |
+| [资源监控](core/sysmon.blood)       | CPU 差分、内存压力、根进程溯源、进程归属和计数                                    | [按需采样](../apps/remote/src/monitor/session-monitor.ts)、系统探针、独立 cgroup 优先级和快照发布                               |
+| [Git 状态](core/git.blood)          | 批量解析状态与行数、选择探测路径、改名行数归属与完整性                            | [工作区状态](../packages/reposcan/src/workspace-status.ts)执行命令和读取文件                                                    |
+| [Git 差异](core/diff.blood)         | 差异分段与归类、行号、编码预算、整行裁剪与重计                                    | [差异适配](../packages/reposcan/src/workspace-diff-output.ts)和 JSON 序列化                                                     |
+| [图片和媒体](core/image.blood)      | 媒体类型与签名、尺寸、容器读取范围和 PNG 分块校验                                 | [工作区图片](../packages/reposcan/src/workspace-image.ts)计算 CRC、流式解压与预览输出                                           |
+| [全文搜索](core/search.blood)       | UTF-16 字面量查找、回调后的跳转、每行去重和停止                                   | [服务端搜索](../packages/reposcan/src/workspace-search.ts)筛选候选行，与客户端草稿共享声明识别和预览片段规则                    |
+| [帧协议](frame/frame.blood)         | 大端帧头编解码、完整性和长度检查                                                  | [协议适配](../packages/remote-protocol/src/frames.mjs)保留正文、分批交付及暂停恢复                                              |
+| [用量统计](core/usage.blood)        | 阶梯计价、缓存节省、来源与状态判定、按组累计请求和费用                            | [价格目录](../apps/host/src/usage/pricing.ts)解析模型标识，[账本](../apps/host/src/usage/aggregate.ts)关联会话、分组和输出      |
+| [中继](transport/relay.blood)       | 控制连接恢复与替换、心跳、连接期限、排队和背压                                    | [Relay 引擎](../packages/relay-core/src/engine.ts)持有连接、凭据、计时器和数据库句柄                                            |
+| [手机配对](transport/pairing.blood) | 确定链接有效期，判断邀请过期、次数耗尽和冷却状态                                  | [连接器](../apps/host/src/devbox/connector.ts) 通过 SSH 获取配对链接，[账本](../packages/relay-core/src/ledger.ts) 读写凭据记录 |
+| [选路](transport/route.blood)       | 直连失败后的路径选择、重连退避                                                    | [连接器](../apps/host/src/devbox/connector.ts)启动 SSH，[控制桥](../apps/host/src/relay/bridge.ts)管理 WebSocket                |
 
 ## 产物与部署
 

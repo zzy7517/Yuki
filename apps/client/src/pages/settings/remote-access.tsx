@@ -4,8 +4,8 @@ import type {
   RelayPairingCodeView,
   RelayStatusView,
 } from "@yuki/client-contracts";
-import qrcode from "qrcode-generator";
-import { cleanup, effect, Image, signal, View, type JSX } from "nsh";
+import { PairingQr } from "./pairing-qr";
+import { cleanup, effect, signal, View, type JSX } from "nsh";
 
 import { EmptyState } from "../../components/empty-state";
 
@@ -31,37 +31,17 @@ import {
   row,
   Selectable,
   SmoothScroll,
-  border,
   control,
-  radius,
   space,
 } from "../../ui";
 import { SettingsPageContainer } from "./layout";
 import { emptyStyle } from "./section";
 import { relayStatusText, relayStatusTone } from "./overview";
 
-/** Rendered QR image dimensions on desktop, tablet, and phone. */
-const qrImageSize = 200;
-
 /** Width of the Relay WebSocket URL field off phones. */
 const relayUrlFieldWidth = 264;
 
 type RelayAction = "configure" | "disconnect" | "local" | "pair" | "revoke";
-
-/** Encode a pairing URI as a high-contrast QR code data URL for `<Image>`, or null if too long. */
-export function pairingQrDataUrl(uri: string): string | null {
-  for (const level of ["M", "L"] as const) {
-    try {
-      const qr = qrcode(0, level);
-      qr.addData(uri);
-      qr.make();
-      return qr.createDataURL(4, 16);
-    } catch {
-      // Retry with lower error correction or fall back to copyable URI text.
-    }
-  }
-  return null;
-}
 
 /**
  * Settings › Remote access: configure the host's single-node Yuki Relay connection, generate
@@ -525,61 +505,24 @@ export function RemoteAccessSettings(props: {
                     />
                   </SettingCell>
                   <If when={pairing()}>
-                    {(code) => {
-                      const qrSrc = (): string | null =>
-                        pairingQrDataUrl(code().uri);
-                      return (
-                        <SettingCell
-                          testID="relay-pairing-code"
-                          style={{
-                            alignItems: "center",
-                            gap: space[8],
-                            paddingHorizontal: space[16],
-                            paddingVertical: space[16],
-                          }}
-                        >
-                          <If
-                            when={qrSrc()}
-                            else={
-                              <Label variant="small" tone="muted">
-                                {uiText("relayQrTooLong")}
-                              </Label>
-                            }
-                          >
-                            {(src) => (
-                              <View
-                                style={{
-                                  padding: space[8],
-                                  borderRadius: radius.md,
-                                  borderWidth: border.hair,
-                                  borderColor: c().border,
-                                  backgroundColor: c().surface,
-                                }}
-                              >
-                                <Image
-                                  testID="relay-pairing-qr"
-                                  src={src()}
-                                  fadeDuration={0}
-                                  style={{
-                                    width: qrImageSize,
-                                    height: qrImageSize,
-                                    borderRadius: radius.sm,
-                                  }}
-                                />
-                              </View>
-                            )}
-                          </If>
-                          <Label variant="small" tone="muted">
-                            {uiText("relayScanHint")}
+                    {(code) => (
+                      <SettingCell
+                        testID="relay-pairing-code"
+                        style={{
+                          alignItems: "center",
+                          gap: space[8],
+                          paddingHorizontal: space[16],
+                          paddingVertical: space[16],
+                        }}
+                      >
+                        <PairingQr uri={code().uri} />
+                        <Selectable style={{ maxWidth: "100%" }}>
+                          <Label variant="small" tone="muted" mono>
+                            {code().uri}
                           </Label>
-                          <Selectable style={{ maxWidth: "100%" }}>
-                            <Label variant="small" tone="muted" mono>
-                              {code().uri}
-                            </Label>
-                          </Selectable>
-                        </SettingCell>
-                      );
-                    }}
+                        </Selectable>
+                      </SettingCell>
+                    )}
                   </If>
                 </If>
               </SettingGroup>

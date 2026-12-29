@@ -44,6 +44,7 @@ export interface DevboxRoute {
 }
 
 export interface RelayArgs {
+  devboxPair: { hostId: string };
   devbox: { hostId: string; pairedHostId?: string; fallback: boolean };
   status: Record<string, never>;
   devices: Record<string, never>;
@@ -56,6 +57,7 @@ export interface RelayArgs {
 }
 
 export interface RelayResults {
+  devboxPair: Pick<RelayPairingCodeView, "uri" | "expiresAt">;
   devbox: DevboxRoute;
   status: RelayStatusView;
   devices: { devices: RelayDeviceView[] };

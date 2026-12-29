@@ -50,6 +50,7 @@ export function Scanner(props: {
     .catch(unavailable);
   return (
     <View
+      testID="pairing-scanner"
       style={{
         ...fill,
         zIndex: layer.sticky,
