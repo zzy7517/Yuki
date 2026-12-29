@@ -1,7 +1,10 @@
 import type { SessionState } from "./session-state";
 import type { SessionRuntimes } from "./session-runtimes";
 import { rowOf, sqlText } from "@yuki/host-core/store";
-import { settlePersistedNativeChildren } from "./native-child-store";
+import {
+  saveNativeChildRecord,
+  settlePersistedNativeChildren,
+} from "./native-child-store";
 
 export class SessionNativeChildren {
   readonly #state: SessionState;
@@ -10,6 +13,33 @@ export class SessionNativeChildren {
   constructor(state: SessionState, runtimes: SessionRuntimes) {
     this.#state = state;
     this.#runtimes = runtimes;
+    state.blood.bindHostProjections({
+      onNativeChildren: (sessionId, children): void => {
+        if (this.#state.records.get(sessionId) === undefined) {
+          return;
+        }
+        for (const child of children) {
+          saveNativeChildRecord(this.#state.store, sessionId, child);
+        }
+        this.#state.views.push(sessionId);
+        this.#state.views.pushChildStreams(sessionId);
+      },
+      onContext: (sessionId, saved): void => {
+        const record = this.#state.records.get(sessionId);
+        if (record === undefined) {
+          return;
+        }
+        this.#state.records.saveContext(record, saved);
+        this.#state.views.push(sessionId);
+      },
+      onTitle: (sessionId, title): void => {
+        const record = this.#state.records.get(sessionId);
+        if (record === undefined) {
+          return;
+        }
+        this.#state.onTitle(record, title);
+      },
+    });
   }
 
   /**
@@ -71,7 +101,10 @@ export class SessionNativeChildren {
     );
     for (const row of rows) {
       const sessionId = row.session_id;
-      if (this.#state.live.has(sessionId)) {
+      if (
+        this.#state.live.has(sessionId) ||
+        this.#state.blood.isManaged(sessionId)
+      ) {
         continue;
       }
       const record = this.#state.get(sessionId);

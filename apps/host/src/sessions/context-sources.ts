@@ -20,6 +20,7 @@ export interface StoredLaunchContextSources {
   readonly observedAt: number;
   readonly runtime: string;
   readonly supportsBreakdown?: boolean | undefined;
+  readonly supportsResume?: boolean | undefined;
   readonly instructions?:
     | {
         readonly chars: number;
@@ -229,6 +230,9 @@ function parseLaunch(raw: unknown): StoredLaunchContextSources | undefined {
       : {}),
     ...(typeof raw.supportsBreakdown === "boolean"
       ? { supportsBreakdown: raw.supportsBreakdown }
+      : {}),
+    ...(typeof raw.supportsResume === "boolean"
+      ? { supportsResume: raw.supportsResume }
       : {}),
     ...(instructions === undefined ? {} : { instructions }),
     ...(rust === undefined ? {} : { rustAcceleration: rust }),

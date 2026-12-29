@@ -210,6 +210,7 @@ pub struct BrokerState {
     pub driver_registry: DriverRegistry
     pub oar_adapter_pid: Option<u32>
     pub resources: BrokerResourceBaseline
+    pub command_cache: SessionCommandCache
     pub starting_or_controlling: u64
     pub idle_since_ms: Option<i64>
     pub stopping: bool
@@ -240,6 +241,7 @@ pub fn BrokerState.new(
         driver_registry: DriverRegistry.new(),
         oar_adapter_pid: .None,
         resources: BrokerResourceBaseline.new(),
+        command_cache: SessionCommandCache.new(),
         starting_or_controlling: 0,
         idle_since_ms: .None,
         stopping: false,
@@ -1066,6 +1068,8 @@ priv fn broker_capabilities_json(mut w: std.json.Writer) {
     w.str("session.driverConfigV1")
     w.str("session.commitBatchV1")
     w.str("session.commitAck")
+    w.str("session.planRecovery")
+    w.str("session.commands")
     w.end_array()
 }
 
@@ -1076,6 +1080,20 @@ priv fn broker_runtimes_json(mut w: std.json.Writer) {
     w.str("acp")
     w.str("oar")
     w.end_array()
+}
+
+priv fn broker_engine_capabilities_json(mut w: std.json.Writer, caps: SessionCapabilities) {
+    w.begin_object()
+    w.field_bool("images", false)
+    w.field_bool("steer", caps.steer)
+    w.field_bool("queue", caps.queue)
+    w.field_bool("withdraw", caps.withdraw)
+    w.field_bool("stopTask", caps.stop_task)
+    w.field_bool("compact", true)
+    w.field_bool("answerQuestion", true)
+    w.field_bool("goal", true)
+    w.field_bool("resume", caps.resume)
+    w.end_object()
 }
 
 priv fn broker_session_capabilities_json(mut w: std.json.Writer) {
@@ -1700,8 +1718,8 @@ priv fn broker_handle_session_start(
         let eng_caps = SessionCapabilities {
             steer: acp_cli.machine.capabilities.steer,
             queue: true,
-            withdraw: acp_cli.machine.capabilities.withdraw,
-            stop_task: acp_cli.machine.capabilities.stop_task,
+            withdraw: true,
+            stop_task: true,
             resume: acp_cli.machine.capabilities.resume,
             images: .Some(false),
             subagent_no_terminal: acp_cli.machine.capabilities.subagent_terminal_semantics == .NoTerminalEvent,
@@ -1905,13 +1923,24 @@ priv fn broker_handle_session_start(
                 return
             },
         }
-        let native_id = {
+        let (native_id, oar_steer, oar_resume, oar_no_term) = {
             let rb = std.bytes.Bytes.with_capacity(res_raw.len())
             rb.push_str(res_raw)
             let rc = std.json.Cursor.new(rb.view_of())
             match try { rc.next_doc()? } catch { std.json.Bad { .. } => .None } {
-                .Some(doc) => acp_json_opt_str(doc, "nativeId") ?? "",
-                .None => "",
+                .Some(doc) => {
+                    let nid = acp_json_opt_str(doc, "nativeId") ?? ""
+                    let (st, res, nt) = match acp_json_opt_field(doc, "capabilities") {
+                        .Some(caps) => (
+                            acp_json_bool_or(caps, "steer", false),
+                            acp_json_bool_or(caps, "resume", false),
+                            (acp_json_opt_str(caps, "subagentTerminalSemantics") ?? "") == "no_terminal_event",
+                        ),
+                        .None => (false, false, false),
+                    }
+                    (nid, st, res, nt)
+                },
+                .None => ("", false, false, false),
             }
         }
         if native_id.is_empty() {
@@ -1958,6 +1987,15 @@ priv fn broker_handle_session_start(
         let _ = state.driver_registry.activate(host_id, native_id)
         let inst_id = state.next_instance_id
         state.next_instance_id += 1
+        let oar_caps = SessionCapabilities {
+            steer: oar_steer,
+            queue: true,
+            withdraw: true,
+            stop_task: true,
+            resume: oar_resume,
+            images: .Some(false),
+            subagent_no_terminal: oar_no_term,
+        }
         let eng = SessionEngine.new(SessionEngineConfig {
             identity: SessionIdentity {
                 session_id: host_id.clone(),
@@ -1968,15 +2006,7 @@ priv fn broker_handle_session_start(
             },
             purpose: broker_session_purpose_from_str(purpose_str),
             restricted,
-            capabilities: SessionCapabilities {
-                steer: false,
-                queue: true,
-                withdraw: false,
-                stop_task: false,
-                resume: false,
-                images: .Some(false),
-                subagent_no_terminal: false,
-            },
+            capabilities: oar_caps,
             model: model_opt.clone() ?? "default",
             scope: .Solo,
             persisted_committed_seq: persisted_remote_seq,
@@ -2047,7 +2077,7 @@ priv fn broker_handle_session_start(
         w.field_str("driverKind", "oar")
         w.field_u64("oarAdapterPid", oar_pid)
         w.key("capabilities")
-        broker_session_capabilities_json(mut w)
+        broker_engine_capabilities_json(mut w, oar_caps)
         w.field_str("placement", "isolated")
         w.key("members")
         broker_session_members_flags_json(mut w)
@@ -2203,6 +2233,7 @@ priv fn broker_handle_session_attach(
     mut client: BrokerClient,
     req_id: i64,
     params: std.json.Cursor,
+    now_ms: i64,
 ) needs { std.sys.Fs } {
     let session_id_opt: Option<str> = try {
         params.opt_str("sessionId")?
@@ -2327,6 +2358,10 @@ priv fn broker_handle_session_attach(
     if !session.ring.has(after_seq) {
         let first = session.ring.first_seq
         let last = session.ring.last_seq
+        if std.mem.take(mut session.engine) is .Some(eng) {
+            let _ = eng.children.mark_truncation_all(.SessionGap, now_ms)
+            session.engine = .Some(move eng)
+        }
         state.sessions.insert(session_id.clone(), move session)
         let data = broker_attach_gap_data_json(session_id, after_seq, first, last)
         broker_send_error(
@@ -2350,6 +2385,12 @@ priv fn broker_handle_session_attach(
     let committed_seq_opt: Option<i64> = .None
     let has_engine = false
     let pending_approvals_json: Vec<str> = []
+    let eng_caps_opt: Option<SessionCapabilities> = .None
+    let attach_goal_json = "null"
+    let attach_title: Option<str> = .None
+    let attach_commands_json: Option<str> = .None
+    let attach_context_json: Option<str> = .None
+    let attach_children_json: Option<str> = .None
     if std.mem.take(mut session.engine) is .Some(eng) {
         has_engine = true
         if client.conn_gen > eng.identity.conn_gen {
@@ -2358,6 +2399,16 @@ priv fn broker_handle_session_attach(
             let _ = eng.rebind_connection(client.conn_gen)
         }
         committed_seq_opt = eng.cursors.committed_seq
+        eng_caps_opt = .Some(eng.capabilities)
+        attach_goal_json = broker_goal_json(eng.goal, eng.goal_status, eng.goal_token_budget)
+        attach_title = eng.context.title.clone()
+        if eng.context.commands is .Some(cmds) {
+            attach_commands_json = .Some(session_commands_to_json(cmds.view_of()))
+        }
+        attach_context_json = .Some(eng.context.reading.to_json(session.runtime_id))
+        if !eng.children.snapshot_views().is_empty() {
+            attach_children_json = .Some(eng.children.to_persisted_json())
+        }
         let cur_gen = eng.identity.conn_gen
         eng.pending_approvals.for_each { _, pa =>
             let pw = std.json.Writer.with_capacity(256)
@@ -2412,7 +2463,23 @@ priv fn broker_handle_session_attach(
         w.field_str("turnId", turn_id)
     }
     w.key("capabilities")
-    broker_session_capabilities_json(mut w)
+    match eng_caps_opt {
+        .Some(ec) => broker_engine_capabilities_json(mut w, ec),
+        .None => broker_session_capabilities_json(mut w),
+    }
+    w.field_raw("goal", attach_goal_json) ?? w.field_null("goal")
+    if attach_title is .Some(t) {
+        w.field_str("title", t)
+    }
+    if attach_commands_json is .Some(cj) {
+        w.field_raw("commands", cj) ?? ()
+    }
+    if attach_context_json is .Some(ctxj) {
+        w.field_raw("context", ctxj) ?? ()
+    }
+    if attach_children_json is .Some(chj) {
+        w.field_raw("nativeChildren", chj) ?? ()
+    }
     w.field_str("placement", "isolated")
     w.key("members")
     broker_session_members_flags_json(mut w)
@@ -2690,8 +2757,9 @@ priv fn broker_handle_session_control(
         let dkind = session.driver_kind
         let produced_driver_events: Vec<DriverEvent> = []
         let emit_commit_after = false
+        let control_notifies: Vec<(str, str)> = []
 
-        if op == "prompt" || op == "steer" || op == "queue" {
+        if op == "prompt" {
             let input = match args_opt {
                 .Some(ac) => acp_json_opt_str(ac, "input") ?? "",
                 .None => "",
@@ -2854,6 +2922,559 @@ priv fn broker_handle_session_control(
             rw.field_str("turnId", turn_id)
             rw.end_object()
             result_json = rw.finish()
+        } else if op == "steer" {
+            let input = match args_opt {
+                .Some(ac) => acp_json_opt_str(ac, "input") ?? "",
+                .None => "",
+            }
+            let has_images = false
+            if args_opt is .Some(ac) && acp_json_opt_field(ac, "options") is .Some(opts)
+                && acp_json_opt_field(opts, "images") is .Some(images) {
+                let cur = images
+                has_images = try { cur.next_elem()?.is_some() } catch { std.json.Bad { .. } => true }
+            }
+            if input.is_empty() || has_images {
+                state.sessions.insert(session_id.clone(), move session)
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: "Expected non-empty text input without images", data_json: .None },
+                )
+                return
+            }
+            let prev_uncommitted = session.pending_final_end.is_some()
+                || match session.engine {
+                    .Some(eng) => eng.uncommitted_turn,
+                    .None => false,
+                }
+            if prev_uncommitted {
+                state.sessions.insert(session_id.clone(), move session)
+                broker_emit_commit_batch_to_client(mut state, mut client, session_id, true)
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError {
+                        code: BROKER_ERR_BUSY,
+                        message: "previous turn has uncommitted rows/usage awaiting commitAck",
+                        data_json: .Some("{\"reason\":\"uncommitted_previous_turn\"}"),
+                    },
+                )
+                return
+            }
+            let steer_out: Option<str> = match std.mem.take(mut session.engine) {
+                .Some(eng) => {
+                    let can = eng.phase == .Running && eng.capabilities.steer && eng.stopping_turn_id is .None
+                    let res_tid: Option<str> = if can {
+                        match eng.submit_input(input, .DefaultSteer, ctrl_req_id, false, now_ms) {
+                            .Steered { turn_id } => .Some(turn_id),
+                            _ => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                    session.engine = .Some(move eng)
+                    res_tid
+                },
+                .None => .None,
+            }
+            match steer_out {
+                .Some(tid) => {
+                    let rseq = session.next_seq
+                    session.next_seq += 1
+                    let _ = session.ring.push(rseq, broker_raw_request_json(session_id, rseq, now_ms, ctrl_req_id, "toRuntime", "steer", .Some(input.clone())))
+                    let resp_seq = session.next_seq
+                    session.next_seq += 1
+                    let _ = session.ring.push(resp_seq, broker_raw_response_json(session_id, resp_seq, now_ms, ctrl_req_id, "accepted"))
+                    target_seq = resp_seq
+                    emit_commit_after = true
+                    let rw = std.json.Writer.with_capacity(160)
+                    rw.begin_object()
+                    rw.field_str("kind", "accepted")
+                    rw.field_i64("seq", resp_seq)
+                    rw.field_str("requestId", ctrl_req_id)
+                    rw.field_str("turnId", tid)
+                    rw.end_object()
+                    result_json = rw.finish()
+                },
+                .None => {
+                    let rej_code = match session.engine {
+                        .Some(eng) => if !eng.capabilities.steer { "unsupported" } else { "not_running" },
+                        .None => "unsupported",
+                    }
+                    let rw = std.json.Writer.with_capacity(160)
+                    rw.begin_object()
+                    rw.field_str("kind", "rejected")
+                    rw.field_str("code", rej_code)
+                    rw.field_str("requestId", ctrl_req_id)
+                    rw.field_str("reason", if rej_code == "unsupported" { "runtime does not support mid-turn steer" } else { "no active steerable turn" })
+                    rw.end_object()
+                    result_json = rw.finish()
+                },
+            }
+        } else if op == "queue" {
+            let input = match args_opt {
+                .Some(ac) => acp_json_opt_str(ac, "input") ?? "",
+                .None => "",
+            }
+            let has_images = false
+            if args_opt is .Some(ac) && acp_json_opt_field(ac, "options") is .Some(opts)
+                && acp_json_opt_field(opts, "images") is .Some(images) {
+                let cur = images
+                has_images = try { cur.next_elem()?.is_some() } catch { std.json.Bad { .. } => true }
+            }
+            if input.is_empty() || has_images {
+                state.sessions.insert(session_id.clone(), move session)
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: "Expected non-empty text input without images", data_json: .None },
+                )
+                return
+            }
+            let hold_id = match args_opt {
+                .Some(ac) => {
+                    let found: Option<str> = match acp_json_opt_field(ac, "options") {
+                        .Some(oc) => match acp_json_opt_str(oc, "inputId") {
+                            .Some(s) => .Some(s),
+                            .None => acp_json_opt_str(ac, "holdId"),
+                        },
+                        .None => acp_json_opt_str(ac, "holdId"),
+                    }
+                    found ?? ctrl_req_id.clone()
+                },
+                .None => ctrl_req_id.clone(),
+            }
+            let eng_running = match session.engine {
+                .Some(eng) => eng.phase == .Running,
+                .None => false,
+            }
+            let queue_blocked = if session.running || eng_running {
+                session.pending_final_end.is_some()
+                    || match session.engine {
+                        .Some(eng) => eng.uncommitted_turn,
+                        .None => false,
+                    }
+            } else {
+                broker_session_has_uncommitted_engine(session)
+            }
+            if queue_blocked {
+                state.sessions.insert(session_id.clone(), move session)
+                broker_emit_commit_batch_to_client(mut state, mut client, session_id, true)
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError {
+                        code: BROKER_ERR_BUSY,
+                        message: "previous turn has uncommitted rows/usage awaiting commitAck",
+                        data_json: .Some("{\"reason\":\"uncommitted_previous_turn\"}"),
+                    },
+                )
+                return
+            }
+            if session.running || eng_running {
+                let queued_ok = match std.mem.take(mut session.engine) {
+                    .Some(eng) => {
+                        let ok = eng.enqueue_hold(hold_id, input, now_ms)
+                        session.engine = .Some(move eng)
+                        ok
+                    },
+                    .None => false,
+                }
+                if !queued_ok {
+                    result_json = "{\"kind\":\"rejected\",\"code\":\"closed\",\"reason\":\"cannot enqueue hold\"}"
+                } else {
+                    let rseq = session.next_seq
+                    session.next_seq += 1
+                    let _ = session.ring.push(rseq, broker_raw_request_json(session_id, rseq, now_ms, ctrl_req_id, "toRuntime", "queue", .Some(input.clone())))
+                    let resp_seq = session.next_seq
+                    session.next_seq += 1
+                    let _ = session.ring.push(resp_seq, broker_raw_response_json(session_id, resp_seq, now_ms, ctrl_req_id, "accepted"))
+                    target_seq = resp_seq
+                    let rw = std.json.Writer.with_capacity(160)
+                    rw.begin_object()
+                    rw.field_str("kind", "accepted")
+                    rw.field_i64("seq", resp_seq)
+                    rw.field_str("requestId", ctrl_req_id)
+                    rw.field_str("holdId", hold_id)
+                    rw.field_bool("queued", true)
+                    rw.end_object()
+                    result_json = rw.finish()
+                }
+            } else {
+                // Idle: dispatch immediately as a started hold turn!
+                let turn_id = match std.mem.take(mut session.engine) {
+                    .Some(eng) => {
+                        let n = eng.next_turn_seq
+                        eng.next_turn_seq += 1
+                        let tid = "turn-${eng.identity.session_id}-${eng.identity.instance_id}-${eng.identity.conn_gen}-$now_ms-$n"
+                        session.engine = .Some(move eng)
+                        tid
+                    },
+                    .None => "turn-${session.next_req_seq}",
+                }
+                if dkind == .Acp {
+                    let start_res: Result<Vec<DriverEvent>, ServerError> = match drivers.take_acp(session_id) {
+                        .Some(acp) => {
+                            let r = try { .Ok(acp.start_prompt(turn_id, input)?) } catch { err => .Err(err) }
+                            drivers.insert_acp(session_id, move acp)
+                            r
+                        },
+                        .None => .Err(ServerError.Process { detail: "ACP client closed" }),
+                    }
+                    match move start_res {
+                        .Ok(evs) => produced_driver_events = move evs,
+                        .Err(err) => {
+                            state.sessions.insert(session_id.clone(), move session)
+                            broker_send_error(
+                                mut state,
+                                mut client,
+                                req_id,
+                                BrokerRpcError { code: BROKER_ERR_RUNTIME_ERROR, message: "ACP queue dispatch failed: ${err.format()}", data_json: .None },
+                            )
+                            return
+                        },
+                    }
+                } else {
+                    let pw = std.json.Writer.with_capacity(input.len() + 128)
+                    pw.begin_object()
+                    pw.field_str("sessionId", host_id)
+                    pw.field_str("turnId", turn_id)
+                    pw.field_str("text", input)
+                    pw.end_object()
+                    let oar_res: Result<str, BrokerRpcError> = match std.mem.replace(mut drivers.oar_adapter, .None) {
+                        .Some(oa) => {
+                            let r = oa.call_rpc("driver.prompt", pw.finish(), 15_000u64)
+                            let old = std.mem.replace(mut drivers.oar_adapter, .Some(move oa))
+                            match move old { .Some(x) => x.shutdown(), .None => () }
+                            r
+                        },
+                        .None => .Err(BrokerRpcError { code: BROKER_ERR_RUNTIME_ERROR, message: "OAR adapter is not running", data_json: .None }),
+                    }
+                    if oar_res is .Err(err) {
+                        state.sessions.insert(session_id.clone(), move session)
+                        broker_send_error(mut state, mut client, req_id, err)
+                        return
+                    }
+                }
+                if std.mem.take(mut session.engine) is .Some(eng) {
+                    let _ = eng.enqueue_hold(hold_id, input, now_ms)
+                    let _ = eng.begin_turn(.Some(turn_id.clone()), .Some(input.clone()), now_ms)
+                    let _ = eng.mark_hold_started(hold_id, turn_id)
+                    session.engine = .Some(move eng)
+                }
+                let rseq = session.next_seq
+                session.next_seq += 1
+                let _ = session.ring.push(rseq, broker_raw_request_json(session_id, rseq, now_ms, ctrl_req_id, "toRuntime", "queue", .Some(input)))
+                let resp_seq = session.next_seq
+                session.next_seq += 1
+                let _ = session.ring.push(resp_seq, broker_raw_response_json(session_id, resp_seq, now_ms, ctrl_req_id, "accepted"))
+                target_seq = resp_seq
+                session.running = true
+                session.pending_final_end = .None
+                session.in_flight_final = false
+                emit_commit_after = true
+                let rw = std.json.Writer.with_capacity(192)
+                rw.begin_object()
+                rw.field_str("kind", "accepted")
+                rw.field_i64("seq", resp_seq)
+                rw.field_str("requestId", ctrl_req_id)
+                rw.field_str("holdId", hold_id)
+                rw.field_str("turnId", turn_id)
+                rw.field_bool("started", true)
+                rw.end_object()
+                result_json = rw.finish()
+            }
+        } else if op == "withdraw" {
+            let hold_id = match args_opt {
+                .Some(ac) => match acp_json_opt_str(ac, "value") {
+                    .Some(v) => v,
+                    .None => acp_json_opt_str(ac, "holdId") ?? "",
+                },
+                .None => "",
+            }
+            if hold_id.is_empty() {
+                state.sessions.insert(session_id.clone(), move session)
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: "Expected value string", data_json: .None },
+                )
+                return
+            }
+            let withdrawn = match std.mem.take(mut session.engine) {
+                .Some(eng) => {
+                    let ok = eng.withdraw_hold(hold_id)
+                    session.engine = .Some(move eng)
+                    ok
+                },
+                .None => false,
+            }
+            if withdrawn {
+                let rseq = session.next_seq
+                session.next_seq += 1
+                let _ = session.ring.push(rseq, broker_raw_request_json(session_id, rseq, now_ms, ctrl_req_id, "toRuntime", "withdraw", .Some(hold_id.clone())))
+                let resp_seq = session.next_seq
+                session.next_seq += 1
+                let _ = session.ring.push(resp_seq, broker_raw_response_json(session_id, resp_seq, now_ms, ctrl_req_id, "accepted"))
+                target_seq = resp_seq
+                let rw = std.json.Writer.with_capacity(128)
+                rw.begin_object()
+                rw.field_str("kind", "accepted")
+                rw.field_i64("seq", resp_seq)
+                rw.field_str("requestId", ctrl_req_id)
+                rw.field_str("holdId", hold_id)
+                rw.end_object()
+                result_json = rw.finish()
+            } else {
+                let rw = std.json.Writer.with_capacity(128)
+                rw.begin_object()
+                rw.field_str("kind", "rejected")
+                rw.field_str("code", "already_started")
+                rw.field_str("reason", "hold '$hold_id' is not waiting")
+                rw.end_object()
+                result_json = rw.finish()
+            }
+        } else if op == "sendHeld" {
+            let hold_id = match args_opt {
+                .Some(ac) => match acp_json_opt_str(ac, "value") {
+                    .Some(v) => v,
+                    .None => acp_json_opt_str(ac, "holdId") ?? "",
+                },
+                .None => "",
+            }
+            let found_text: Option<str> = match session.engine {
+                .Some(eng) => eng.unstarted_hold_text(hold_id),
+                .None => .None,
+            }
+            match found_text {
+                .None => {
+                    result_json = "{\"kind\":\"rejected\",\"landed\":\"rejected\"}"
+                },
+                .Some(htxt) => {
+                    let eng_running = match session.engine {
+                        .Some(eng) => eng.phase == .Running,
+                        .None => false,
+                    }
+                    if session.running || eng_running {
+                        let steered_tid: Option<str> = match std.mem.take(mut session.engine) {
+                            .Some(eng) => {
+                                let res: Option<str> = if eng.capabilities.steer && eng.stopping_turn_id is .None && eng.withdraw_hold(hold_id) {
+                                    match eng.submit_input(htxt, .DefaultSteer, ctrl_req_id, false, now_ms) {
+                                        .Steered { turn_id } => .Some(turn_id),
+                                        _ => .None,
+                                    }
+                                } else {
+                                    .None
+                                }
+                                session.engine = .Some(move eng)
+                                res
+                            },
+                            .None => .None,
+                        }
+                        if steered_tid is .Some(tid) {
+                            emit_commit_after = true
+                            let rw = std.json.Writer.with_capacity(128)
+                            rw.begin_object()
+                            rw.field_str("kind", "accepted")
+                            rw.field_str("landed", "steered")
+                            rw.field_str("turnId", tid)
+                            rw.end_object()
+                            result_json = rw.finish()
+                        } else {
+                            result_json = "{\"kind\":\"accepted\",\"landed\":\"queued\"}"
+                        }
+                    } else if broker_session_has_uncommitted_engine(session) {
+                        result_json = "{\"kind\":\"accepted\",\"landed\":\"queued\"}"
+                    } else {
+                        result_json = "{\"kind\":\"accepted\",\"landed\":\"prompted\"}"
+                    }
+                },
+            }
+        } else if op == "compact" {
+            if broker_session_has_uncommitted_engine(session) {
+                state.sessions.insert(session_id.clone(), move session)
+                broker_emit_commit_batch_to_client(mut state, mut client, session_id, true)
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError {
+                        code: BROKER_ERR_BUSY,
+                        message: "previous turn has uncommitted rows/usage awaiting commitAck",
+                        data_json: .Some("{\"reason\":\"uncommitted_previous_turn\"}"),
+                    },
+                )
+                return
+            }
+            let eng_running = match session.engine {
+                .Some(eng) => eng.phase == .Running,
+                .None => false,
+            }
+            if session.running || eng_running {
+                state.sessions.insert(session_id.clone(), move session)
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError { code: BROKER_ERR_BUSY, message: "a turn is already running on session $session_id", data_json: .None },
+                )
+                return
+            }
+            let ctx_json = match std.mem.take(mut session.engine) {
+                .Some(eng) => {
+                    let saved = eng.context.compact_now(now_ms)
+                    let j = saved.to_json(session.runtime_id)
+                    session.engine = .Some(move eng)
+                    j
+                },
+                .None => "null",
+            }
+            let rseq = session.next_seq
+            session.next_seq += 1
+            let _ = session.ring.push(rseq, broker_raw_request_json(session_id, rseq, now_ms, ctrl_req_id, "toRuntime", "compact", .None))
+            let resp_seq = session.next_seq
+            session.next_seq += 1
+            let _ = session.ring.push(resp_seq, broker_raw_response_json(session_id, resp_seq, now_ms, ctrl_req_id, "compacted"))
+            target_seq = resp_seq
+            control_notifies.push((
+                "session.contextUpdated",
+                broker_context_notify_json(client.conn_gen, host_id, session_id, ctx_json),
+            ))
+            let cw = std.json.Writer.with_capacity(256)
+            cw.begin_object()
+            cw.field_str("kind", "compacted")
+            cw.field_i64("seq", resp_seq)
+            cw.field_str("requestId", ctrl_req_id)
+            cw.field_raw("context", ctx_json) ?? cw.field_null("context")
+            cw.end_object()
+            result_json = cw.finish()
+        } else if op == "goalSet" || op == "goalRead" || op == "goalClear" {
+            if op == "goalSet" {
+                let obj = match args_opt {
+                    .Some(ac) => match acp_json_opt_field(ac, "options") {
+                        .Some(oc) => acp_json_opt_str(oc, "objective") ?? "",
+                        .None => acp_json_opt_str(ac, "objective") ?? "",
+                    },
+                    .None => "",
+                }
+                let clean_obj = obj.trim()
+                if clean_obj.is_empty() {
+                    state.sessions.insert(session_id.clone(), move session)
+                    broker_send_error(
+                        mut state,
+                        mut client,
+                        req_id,
+                        BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: "goalSet requires options.objective", data_json: .None },
+                    )
+                    return
+                }
+                let g_status: Option<str> = match args_opt {
+                    .Some(ac) => match acp_json_opt_field(ac, "options") {
+                        .Some(oc) => acp_json_opt_str(oc, "status"),
+                        .None => acp_json_opt_str(ac, "status"),
+                    },
+                    .None => .None,
+                }
+                let g_budget: Option<i64> = match args_opt {
+                    .Some(ac) => match acp_json_opt_field(ac, "options") {
+                        .Some(oc) => acp_json_opt_i64(oc, "tokenBudget"),
+                        .None => acp_json_opt_i64(ac, "tokenBudget"),
+                    },
+                    .None => .None,
+                }
+                session.goal = .Some(clean_obj.clone())
+                if std.mem.take(mut session.engine) is .Some(eng) {
+                    eng.goal = .Some(clean_obj.clone())
+                    eng.goal_status = g_status.clone()
+                    eng.goal_token_budget = g_budget
+                    session.engine = .Some(move eng)
+                }
+            } else if op == "goalClear" {
+                session.goal = .None
+                if std.mem.take(mut session.engine) is .Some(eng) {
+                    eng.goal = .None
+                    eng.goal_status = .None
+                    eng.goal_token_budget = .None
+                    session.engine = .Some(move eng)
+                }
+            }
+            let goal_json = match session.engine {
+                .Some(eng) => broker_goal_json(eng.goal, eng.goal_status, eng.goal_token_budget),
+                .None => broker_goal_json(session.goal, .None, .None),
+            }
+            let rseq = session.next_seq
+            session.next_seq += 1
+            let _ = session.ring.push(rseq, broker_raw_request_json(session_id, rseq, now_ms, ctrl_req_id, "toRuntime", op, session.goal))
+            let resp_seq = session.next_seq
+            session.next_seq += 1
+            let _ = session.ring.push(resp_seq, broker_raw_response_json(session_id, resp_seq, now_ms, ctrl_req_id, "accepted"))
+            target_seq = resp_seq
+            if op == "goalSet" || op == "goalClear" {
+                let gw = std.json.Writer.with_capacity(goal_json.len() + 128)
+                gw.begin_object()
+                gw.field_u64("connGen", client.conn_gen)
+                gw.field_str("sessionId", host_id)
+                gw.field_str("nativeId", session_id)
+                gw.field_raw("goal", goal_json) ?? gw.field_null("goal")
+                gw.end_object()
+                control_notifies.push(("session.goalUpdated", gw.finish()))
+            }
+            let rw = std.json.Writer.with_capacity(goal_json.len() + 128)
+            rw.begin_object()
+            rw.field_str("kind", "accepted")
+            rw.field_i64("seq", resp_seq)
+            rw.field_str("requestId", ctrl_req_id)
+            rw.field_raw("goal", goal_json) ?? rw.field_null("goal")
+            rw.end_object()
+            result_json = rw.finish()
+        } else if op == "stopTask" {
+            let task_id = match args_opt {
+                .Some(ac) => match acp_json_opt_str(ac, "value") {
+                    .Some(v) => v,
+                    .None => acp_json_opt_str(ac, "taskId") ?? "",
+                },
+                .None => "",
+            }
+            if task_id.is_empty() {
+                state.sessions.insert(session_id.clone(), move session)
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError { code: BROKER_ERR_BAD_REQUEST, message: "Expected value string", data_json: .None },
+                )
+                return
+            }
+            let (stopped, ch_json) = match std.mem.take(mut session.engine) {
+                .Some(eng) => {
+                    let ok = eng.children.stop_task(session_id, task_id, now_ms)
+                    let cj = if ok { eng.children.to_persisted_json() } else { "[]" }
+                    session.engine = .Some(move eng)
+                    (ok, cj)
+                },
+                .None => (false, "[]"),
+            }
+            if stopped {
+                let rseq = session.next_seq
+                session.next_seq += 1
+                let _ = session.ring.push(rseq, broker_raw_request_json(session_id, rseq, now_ms, ctrl_req_id, "toRuntime", "stopTask", .Some(task_id.clone())))
+                let resp_seq = session.next_seq
+                session.next_seq += 1
+                let _ = session.ring.push(resp_seq, broker_raw_response_json(session_id, resp_seq, now_ms, ctrl_req_id, "accepted"))
+                target_seq = resp_seq
+                control_notifies.push((
+                    "session.nativeChildrenUpdated",
+                    broker_children_notify_json(client.conn_gen, host_id, session_id, ch_json),
+                ))
+                result_json = broker_told_outcome_json("accepted", resp_seq, .Some(ctrl_req_id), .None, .None)
+            } else {
+                result_json = "{\"kind\":\"rejected\",\"code\":\"not_found\",\"reason\":\"task is not running\"}"
+            }
         } else if op == "answerApproval" || op == "answerQuestion" {
             let qid = match args_opt {
                 .Some(ac) => acp_json_opt_str(ac, "requestId") ?? "",
@@ -3123,6 +3744,17 @@ priv fn broker_handle_session_control(
                 let _ = state.driver_registry.release(host_id)
                 result_json = "{\"kind\":\"accepted\"}"
             }
+            if std.mem.take(mut session.engine) is .Some(eng) {
+                let settled = eng.children.settle_active(.Stopped, false, now_ms)
+                if settled > 0 {
+                    let ch_json = eng.children.to_persisted_json()
+                    control_notifies.push((
+                        "session.nativeChildrenUpdated",
+                        broker_children_notify_json(client.conn_gen, host_id, session_id, ch_json),
+                    ))
+                }
+                session.engine = .Some(move eng)
+            }
             let rseq = session.next_seq
             session.next_seq += 1
             let _ = session.ring.push(rseq, broker_raw_request_json(session_id, rseq, now_ms, ctrl_req_id, "toRuntime", "dispose", .None))
@@ -3181,6 +3813,10 @@ priv fn broker_handle_session_control(
                     state.clients.insert(ofd, move oc)
                 }
             }
+        }
+        for ni in 0..control_notifies.len() {
+            let (nm, np) = control_notifies[ni]
+            broker_send_notify(mut state, mut client, nm, np)
         }
         broker_respond_after(mut state, mut client, req_id, result_json, session_id, target_seq)
         if emit_commit_after {
@@ -3625,7 +4261,10 @@ priv fn broker_handle_session_members(
     w.field_i64("firstSeq", session.ring.first_seq)
     w.field_i64("lastSeq", session.ring.last_seq)
     w.key("capabilities")
-    broker_session_capabilities_json(mut w)
+    match session.engine {
+        .Some(eng) => broker_engine_capabilities_json(mut w, eng.capabilities),
+        .None => broker_session_capabilities_json(mut w),
+    }
     w.field_str("placement", "isolated")
     w.field_null("model")
     w.field_null("effort")
@@ -3763,7 +4402,11 @@ pub fn broker_dispatch_json_frame(
                 }
             } else if method == "session.commitAck" {
                 if params_opt is .Some(p) {
-                    let _ = broker_handle_commit_ack(mut state, mut client, p)
+                    let ack_sid = acp_json_opt_str(p, "nativeId") ?? ""
+                    let (_, _, cleared_final) = broker_handle_commit_ack(mut state, mut client, p)
+                    if cleared_final && !ack_sid.is_empty() {
+                        broker_dispatch_next_hold(mut state, mut drivers, mut client, ack_sid)
+                    }
                 }
             } else if method == "session.flushCommit" {
                 if params_opt is .Some(p) {
@@ -3808,15 +4451,111 @@ pub fn broker_dispatch_json_frame(
     } else if method == "session.start" {
         broker_handle_session_start(mut state, mut drivers, mut client, req_id, params, now_ms)
     } else if method == "session.attach" {
-        broker_handle_session_attach(mut state, mut client, req_id, params)
+        broker_handle_session_attach(mut state, mut client, req_id, params, now_ms)
     } else if method == "session.control" {
         broker_handle_session_control(mut state, mut drivers, mut client, req_id, params, now_ms, now_ns)
     } else if method == "session.commitAck" {
-        let (ok, outcome) = broker_handle_commit_ack(mut state, mut client, params)
+        let ack_sid = acp_json_opt_str(params, "nativeId") ?? ""
+        let (ok, outcome, cleared_final) = broker_handle_commit_ack(mut state, mut client, params)
         let w = std.json.Writer.with_capacity(96)
         w.begin_object()
         w.field_bool("ok", ok)
         w.field_str("outcome", outcome)
+        w.end_object()
+        broker_send_result(mut state, mut client, req_id, w.finish())
+        if cleared_final && !ack_sid.is_empty() {
+            broker_dispatch_next_hold(mut state, mut drivers, mut client, ack_sid)
+        }
+    } else if method == "session.planRecovery" {
+        let native_id_opt = acp_json_opt_str(params, "nativeId")
+        let persisted_seq = acp_json_opt_i64(params, "persistedRemoteSeq")
+        let supports_resume = acp_json_bool_or(params, "runtimeSupportsResume", false)
+        let (alive, first_seq, last_seq) = match native_id_opt {
+            .Some(nid) if !nid.is_empty() => match state.sessions.get_view(nid) {
+                .Some(s) if !s.dead => (true, s.ring.first_seq, s.ring.last_seq),
+                _ => (false, 0i64, -1i64),
+            },
+            _ => (false, 0i64, -1i64),
+        }
+        let plan = session_plan_recovery(SessionRecoveryInput {
+            daemon_alive: alive,
+            ring_earliest_seq: first_seq,
+            ring_last_seq: last_seq,
+            persisted_remote_seq: persisted_seq,
+            persisted_native_id: native_id_opt,
+            runtime_supports_resume: supports_resume,
+        })
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        match plan {
+            .ReattachLive { from_seq, replay_events, respawn } => {
+                w.field_str("kind", "reattach_live")
+                w.field_i64("fromSeq", from_seq)
+                w.field_u64("replayEvents", replay_events)
+                w.field_bool("respawn", respawn)
+                w.field_bool("canRecoverLog", true)
+                w.field_bool("canResumeRun", true)
+            },
+            .ResyncAfterGap { after_seq, earliest_seq, last_seq: ls } => {
+                w.field_str("kind", "resync_after_gap")
+                w.field_i64("afterSeq", after_seq)
+                w.field_i64("earliestSeq", earliest_seq)
+                w.field_i64("lastSeq", ls)
+                w.field_bool("canRecoverLog", true)
+                w.field_bool("canResumeRun", false)
+            },
+            .ResumeRun { native_id: rnid, can_recover_log, can_resume_run } => {
+                w.field_str("kind", "resume_run")
+                w.field_str("nativeId", rnid)
+                w.field_bool("canRecoverLog", can_recover_log)
+                w.field_bool("canResumeRun", can_resume_run)
+            },
+            .LogRecoveredInterrupted { can_recover_log, can_resume_run, reason } => {
+                w.field_str("kind", "log_recovered_interrupted")
+                w.field_bool("canRecoverLog", can_recover_log)
+                w.field_bool("canResumeRun", can_resume_run)
+                w.field_str("reason", reason)
+            },
+        }
+        w.end_object()
+        broker_send_result(mut state, mut client, req_id, w.finish())
+    } else if method == "session.commands" {
+        let sid_opt = acp_json_opt_str(params, "sessionId")
+        let machine_id = acp_json_opt_str(params, "machineId") ?? "local"
+        let runtime_id = acp_json_opt_str(params, "runtimeId") ?? ""
+        let cwd = acp_json_opt_str(params, "cwd") ?? ""
+        let live_cmds: Option<str> = match sid_opt {
+            .Some(sid) if !sid.is_empty() => match state.sessions.get_view(sid) {
+                .Some(s) => match s.engine {
+                    .Some(eng) => match eng.context.commands {
+                        .Some(cmds) => .Some(session_commands_to_json(cmds.view_of())),
+                        .None => .None,
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            },
+            _ => .None,
+        }
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        match live_cmds {
+            .Some(cj) => {
+                w.field_raw("commands", cj) ?? w.field_null("commands")
+                w.field_bool("live", true)
+            },
+            .None => match state.command_cache.get(machine_id, runtime_id, cwd) {
+                .Some(cached) => {
+                    let cj = session_commands_to_json(cached.view_of())
+                    w.field_raw("commands", cj) ?? w.field_null("commands")
+                    w.field_bool("live", false)
+                },
+                .None => {
+                    w.field_null("commands")
+                    w.field_bool("live", false)
+                },
+            },
+        }
         w.end_object()
         broker_send_result(mut state, mut client, req_id, w.finish())
     } else if method == "session.flushCommit" {
@@ -3838,19 +4577,35 @@ pub fn broker_dispatch_json_frame(
             .Some(s) => s,
             .None => "",
         }
-        if !state.sessions.contains(sid) {
-            broker_send_error(
-                mut state,
-                mut client,
-                req_id,
-                BrokerRpcError {
-                    code: BROKER_ERR_UNKNOWN_SESSION,
-                    message: "session $sid is not known here any more",
-                    data_json: .Some("{\"earliestSeq\":null}"),
-                },
-            )
-        } else {
-            broker_send_result(mut state, mut client, req_id, "{\"breakdown\":null}")
+        match state.sessions.get_view(sid) {
+            .None => {
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError {
+                        code: BROKER_ERR_UNKNOWN_SESSION,
+                        message: "session $sid is not known here any more",
+                        data_json: .Some("{\"earliestSeq\":null}"),
+                    },
+                )
+            },
+            .Some(s) => {
+                let w = std.json.Writer.with_capacity(256)
+                w.begin_object()
+                w.field_null("breakdown")
+                if s.engine is .Some(eng) {
+                    let rj = eng.context.reading.to_json(s.runtime_id)
+                    w.field_raw("reading", rj) ?? w.field_null("reading")
+                    let gj = broker_goal_json(eng.goal, eng.goal_status, eng.goal_token_budget)
+                    w.field_raw("goal", gj) ?? w.field_null("goal")
+                    if eng.context.title is .Some(t) {
+                        w.field_str("title", t)
+                    }
+                }
+                w.end_object()
+                broker_send_result(mut state, mut client, req_id, w.finish())
+            },
         }
     } else if method == "session.nativeUsage" {
         broker_send_result(mut state, mut client, req_id, "[]")

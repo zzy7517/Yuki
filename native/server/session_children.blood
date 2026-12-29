@@ -841,9 +841,11 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
 
     match event.kind {
         .TaskStarted { task_id, task_type, description, child_session_id, model, background, ambient } => {
-            if ambient || task_type != "agent" {
+            if ambient || (task_type != "agent" && task_type != "agent_no_terminal") {
                 return false
             }
+            let entry_no_terminal = is_no_terminal || task_type == "agent_no_terminal"
+            let entry_cap: SessionChildCapability = if entry_no_terminal { .SummaryOnly } else { cap }
             let key = child_key_of(event.session_id, event.agent_path.view_of(), task_id)
             let parent_key = child_parent_key_of(event.session_id, event.agent_path.view_of())
             let depth = event.agent_path.len().to_u32()
@@ -912,8 +914,8 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
                 background,
                 model: model.clone(),
                 runtime: c.runtime.clone(),
-                capability: cap,
-                no_terminal_event: is_no_terminal,
+                capability: entry_cap,
+                no_terminal_event: entry_no_terminal,
                 summary: clean_desc.clone(),
                 output: .None,
                 rounds: 1,
@@ -1345,9 +1347,16 @@ pub fn SessionChildren.settle_active(
     settled
 }
 
-/// Explicitly stops a single native child task by `task_id` (`controls.ts` `stopTask`).
+/// Explicitly stops a single native child task by `task_id` or full `child_key` (`controls.ts` `stopTask`).
 pub fn SessionChildren.stop_task(mut c: SessionChildren, root_session_id: str, task_id: str, at_ms: i64) -> bool {
-    let key = child_key_of(root_session_id, [], task_id)
+    let direct_key = child_key_of(root_session_id, [], task_id)
+    let key = if c.entries.contains(direct_key) {
+        direct_key
+    } else if c.entries.contains(task_id) {
+        task_id.clone()
+    } else {
+        return false
+    }
     let .Some(entry) = c.entries.remove(key) else { return false }
     let changed = entry.status == .Running
     if changed {
@@ -1364,6 +1373,136 @@ pub fn SessionChildren.stop_task(mut c: SessionChildren, root_session_id: str, t
     }
     c.entries.insert(key, move entry)
     changed
+}
+
+priv fn child_status_str(s: SessionChildStatus) -> str {
+    match s {
+        .Running => "running",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Stopped => "stopped",
+    }
+}
+
+priv fn child_cap_str(cap: SessionChildCapability) -> str {
+    match cap {
+        .LiveStream => "live_stream",
+        .SummaryOnly => "summary_only",
+    }
+}
+
+priv fn child_trunc_reason_str(r: SessionChildTruncationReason) -> str {
+    match r {
+        .StepLimit => "step_limit",
+        .SizeLimit => "size_limit",
+        .PrefixEvicted => "prefix_evicted",
+        .SessionGap => "session_gap",
+    }
+}
+
+priv fn write_child_step_json(mut w: std.json.Writer, step: SessionChildStep) {
+    w.begin_object()
+    w.field_u64("seq", step.seq)
+    w.field_i64("round", step.round.to_i64())
+    w.field_i64("at", step.at_ms)
+    match step.kind {
+        .Status { status, summary, model } => {
+            w.field_str("kind", "status")
+            w.field_str("status", child_status_str(status))
+            if summary is .Some(s) {
+                w.field_str("summary", s)
+            }
+            if model is .Some(m) {
+                w.field_str("model", m)
+            }
+        },
+        .Text { text, truncated } => {
+            w.field_str("kind", "text")
+            w.field_str("text", text)
+            if truncated {
+                w.field_bool("truncated", true)
+            }
+        },
+        .Tool { call_id, name, input, status, output, output_truncated, exit_code } => {
+            w.field_str("kind", "tool")
+            w.field_str("callId", call_id)
+            w.field_str("name", name)
+            if input is .Some(inp) {
+                w.field_str("input", inp)
+            }
+            let tool_st = match status {
+                .Running => "running",
+                .Completed => "completed",
+                .Failed | .Stopped => "failed",
+            }
+            w.field_str("status", tool_st)
+            if output is .Some(out) {
+                w.field_str("output", out)
+            }
+            if output_truncated {
+                w.field_bool("outputTruncated", true)
+            }
+            if exit_code is .Some(ec) {
+                w.field_i64("exitCode", ec)
+            }
+        },
+    }
+    w.end_object()
+}
+
+/// Encodes all tracked native children as a JSON array matching Host `PersistedNativeChild`.
+pub fn SessionChildren.to_persisted_json(c: SessionChildren) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_array()
+    for key in c.order {
+        if c.entries.get_view(key) is .Some(e) {
+            w.begin_object()
+            w.field_str("childKey", e.child_key)
+            match e.parent_key {
+                .Some(pk) => w.field_str("parentKey", pk),
+                .None => w.field_null("parentKey"),
+            }
+            w.field_i64("depth", e.depth.to_i64())
+            w.field_str("name", e.name)
+            w.field_str("status", child_status_str(e.status))
+            w.field_bool("background", e.background)
+            if e.model is .Some(m) {
+                w.field_str("model", m)
+            }
+            w.field_str("runtime", e.runtime)
+            w.field_str("capability", child_cap_str(e.capability))
+            w.field_bool("noTerminalEvent", e.no_terminal_event)
+            if e.summary is .Some(s) {
+                w.field_str("summary", s)
+            }
+            if e.output is .Some(o) {
+                w.field_str("output", o)
+            }
+            w.field_i64("rounds", e.rounds.to_i64())
+            w.field_u64("stepCount", e.steps.len())
+            w.field_u64("seq", e.seq)
+            w.field_i64("sourceSeq", e.source_seq)
+            w.field_bool("truncated", !e.truncation_reasons.is_empty())
+            w.key("truncationReasons")
+            w.begin_array()
+            for r in e.truncation_reasons {
+                w.str(child_trunc_reason_str(r))
+            }
+            w.end_array()
+            w.key("steps")
+            w.begin_array()
+            for s in e.steps {
+                write_child_step_json(mut w, s)
+            }
+            w.end_array()
+            w.field_str("address", "")
+            w.field_i64("startedAt", e.started_at_ms)
+            w.field_i64("updatedAt", e.updated_at_ms)
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.finish()
 }
 
 /// Marks every tracked native child with `SessionGap` or `PrefixEvicted` when replay history was evicted.

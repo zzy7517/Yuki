@@ -210,6 +210,22 @@ pub fn oar_parse_driver_event(params_raw: str) -> Option<DriverEvent> {
             status: acp_json_opt_str(payload_c, "status") ?? "completed",
             error: acp_json_opt_str(payload_c, "error"),
         }
+    } else if kind == "commands_updated" {
+        let cmds: Vec<str> = []
+        if acp_json_opt_field(payload_c, "commands") is .Some(arr_c) {
+            let arr = arr_c
+            loop {
+                let .Some(el) = acp_json_next_elem(mut arr) else { break }
+                let s_opt: Option<str> = try { .Some(el.as_str()?) } catch { std.json.Bad { .. } => .None }
+                if s_opt is .Some(s) {
+                    cmds.push(s)
+                }
+                continue
+            }
+        }
+        .CommandsUpdated { commands: cmds }
+    } else if kind == "title_updated" {
+        .TitleUpdated { title: acp_json_opt_str(payload_c, "title") ?? "" }
     } else if kind == "exited" {
         let code_u8: Option<u8> = match acp_json_opt_u64(payload_c, "code") {
             .Some(c) => .Some(c.to_u8()),
@@ -806,18 +822,15 @@ priv fn driver_event_to_session_event(ev: DriverEvent, ring_seq: i64, now_ms: i6
         .TextDelta { text } => .TextDelta { text: text.clone(), message_id: .None },
         .ThinkingDelta { text } => .Reasoning { text: text.clone(), redacted: false, empty: text.is_empty(), message_id: .None },
         .ModelChanged { model } => .ModelChanged { model: model.clone() },
-        .ContextUsage { used, size } => {
-            let pct: Option<i64> = if size > 0 { .Some(((used * 100u64) / size).to_i64()) } else { .None }
-            .Usage {
-                tokens: .None,
-                total: .None,
-                cache_write_1h: .None,
-                context: .Some(SessionContextSample {
-                    tokens: .Some(used.to_i64()),
-                    context_window: if size > 0 { .Some(size.to_i64()) } else { .None },
-                    percent: pct,
-                }),
-            }
+        .ContextUsage { used, size } => .Usage {
+            tokens: .None,
+            total: .None,
+            cache_write_1h: .None,
+            context: .Some(SessionContextSample {
+                tokens: .Some(used.to_i64()),
+                context_window: if size > 0 { .Some(size.to_i64()) } else { .None },
+                percent: .None,
+            }),
         },
         .UsageReported { input, output, cache_read, cache_write } => .Usage {
             tokens: .Some(SessionTokenTotals {
@@ -1088,10 +1101,154 @@ pub fn broker_emit_commit_batch_to_client(
     }
 }
 
+priv fn subagent_meta_parse(raw_json: str, fallback_id: str) -> (str, Option<str>, Option<str>, Option<str>, bool, bool) {
+    let task_id = fallback_id.clone()
+    let desc: Option<str> = .None
+    let child_sid: Option<str> = .None
+    let model: Option<str> = .None
+    let background = true
+    let no_term = false
+    if !raw_json.is_empty() {
+        let bytes = std.bytes.Bytes.with_capacity(raw_json.len())
+        bytes.push_str(raw_json)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+        if doc_opt is .Some(doc) {
+            if acp_json_opt_str(doc, "taskId") is .Some(tid) && !tid.is_empty() {
+                task_id = tid
+            } else if acp_json_opt_str(doc, "childSessionId") is .Some(csid) && !csid.is_empty() {
+                task_id = csid.clone()
+                child_sid = .Some(csid)
+            }
+            if child_sid is .None {
+                if acp_json_opt_str(doc, "childSessionId") is .Some(csid) && !csid.is_empty() {
+                    child_sid = .Some(csid)
+                }
+            }
+            desc = acp_json_opt_str(doc, "description")
+            if desc is .None { desc = acp_json_opt_str(doc, "Role") }
+            if desc is .None { desc = acp_json_opt_str(doc, "TypeName") }
+            if desc is .None { desc = acp_json_opt_str(doc, "name") }
+            if acp_json_opt_str(doc, "model") is .Some(m) && !m.is_empty() && m != "inherit" {
+                model = .Some(m)
+            } else if acp_json_opt_str(doc, "Model") is .Some(m) && !m.is_empty() && m != "inherit" {
+                model = .Some(m)
+            }
+            background = acp_json_bool_or(doc, "background", true)
+            no_term = acp_json_bool_or(doc, "noTerminalEvent", false)
+        }
+    }
+    (task_id, desc, child_sid, model, background, no_term)
+}
+
+priv fn subagent_update_parse(raw_json: str) -> (Option<str>, Option<str>, Option<str>) {
+    if raw_json.is_empty() {
+        return (.None, .None, .None)
+    }
+    let bytes = std.bytes.Bytes.with_capacity(raw_json.len())
+    bytes.push_str(raw_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return (.None, .None, .None) }
+    (
+        acp_json_opt_str(doc, "status"),
+        acp_json_opt_str(doc, "description"),
+        acp_json_opt_str(doc, "summary"),
+    )
+}
+
+pub fn broker_goal_json(goal: Option<str>, status: Option<str>, budget: Option<i64>) -> str {
+    let .Some(obj) = goal else { return "null" }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("objective", obj)
+    if status is .Some(st) {
+        w.field_str("status", st)
+    }
+    if budget is .Some(b) {
+        w.field_i64("tokenBudget", b)
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn broker_context_notify_json(
+    conn_gen: u64,
+    host_id: str,
+    native_id: str,
+    context_json: str,
+) -> str {
+    let w = std.json.Writer.with_capacity(context_json.len() + 128)
+    w.begin_object()
+    w.field_u64("connGen", conn_gen)
+    w.field_str("sessionId", host_id)
+    w.field_str("nativeId", native_id)
+    w.field_raw("context", context_json) ?? w.field_null("context")
+    w.end_object()
+    w.finish()
+}
+
+pub fn broker_children_notify_json(
+    conn_gen: u64,
+    host_id: str,
+    native_id: str,
+    children_json: str,
+) -> str {
+    let w = std.json.Writer.with_capacity(children_json.len() + 128)
+    w.begin_object()
+    w.field_u64("connGen", conn_gen)
+    w.field_str("sessionId", host_id)
+    w.field_str("nativeId", native_id)
+    w.field_raw("children", children_json) ?? w.field_raw("children", "[]") ?? ()
+    w.end_object()
+    w.finish()
+}
+
+priv struct CommandsNotifyPayload {
+    conn_gen: u64
+    host_id: str
+    native_id: str
+    runtime_id: str
+    cwd: str
+    commands_json: str
+    observed_at_ms: i64
+}
+
+priv fn broker_commands_notify_json(p: CommandsNotifyPayload) -> str {
+    let w = std.json.Writer.with_capacity(p.commands_json.len() + 160)
+    w.begin_object()
+    w.field_u64("connGen", p.conn_gen)
+    w.field_str("sessionId", p.host_id)
+    w.field_str("nativeId", p.native_id)
+    w.field_str("runtime", p.runtime_id)
+    w.field_str("cwd", p.cwd)
+    w.field_raw("commands", p.commands_json) ?? w.field_raw("commands", "[]") ?? ()
+    w.field_i64("observedAt", p.observed_at_ms)
+    w.end_object()
+    w.finish()
+}
+
+priv fn broker_title_notify_json(
+    conn_gen: u64,
+    host_id: str,
+    native_id: str,
+    title: str,
+) -> str {
+    let w = std.json.Writer.with_capacity(title.len() + 128)
+    w.begin_object()
+    w.field_u64("connGen", conn_gen)
+    w.field_str("sessionId", host_id)
+    w.field_str("nativeId", native_id)
+    w.field_str("title", title)
+    w.end_object()
+    w.finish()
+}
+
 /// Feeds a batch of real `DriverEvent`s (from Blood ACP or on-demand OAR adapter) into:
 /// 1. `BrokerRing` (monotonic `session.record` WAL + replay ring)
-/// 2. Blood `SessionEngine` (`session_state.blood` + `session_fold.blood` + `session_children.blood`)
-/// 3. Host notifications (`session.approvalRequest`, `session.commitBatch`, `session.closed`)
+/// 2. Blood `SessionEngine` (`session_state.blood` + `session_fold.blood` + `session_children.blood` + `session_context.blood`)
+/// 3. Host notifications (`session.approvalRequest`, `session.commitBatch`, `session.contextUpdated`,
+///    `session.nativeChildrenUpdated`, `session.commandsUpdated`, `session.titleUpdated`, `session.closed`)
 pub fn broker_ingest_driver_events(
     mut state: BrokerState,
     session_id: str,
@@ -1102,12 +1259,17 @@ pub fn broker_ingest_driver_events(
     }
     let now_ms = broker_now_ms()
     let approvals_to_notify: Vec<(u64, str)> = []
+    let extra_notifies: Vec<(u64, str, str)> = []
     let left_outs: Vec<(i64, u64, str)> = []
     let became_dead_reason: Option<(str, i64)> = .None
     let saw_final = false
+    let context_dirty = false
+    let children_dirty = false
 
     let .Some(session) = state.sessions.remove(session_id) else { return }
     let host_id = session.host_id.clone()
+    let runtime_id = session.runtime_id.clone()
+    let cwd_str = session.cwd.clone() ?? ""
     let conn_gen = match session.engine {
         .Some(eng) => eng.identity.conn_gen,
         .None => 0u64,
@@ -1123,7 +1285,166 @@ pub fn broker_ingest_driver_events(
             left_outs.push((rseq, push_res.left_out_bytes, push_res.left_out_kind))
         }
 
+        let skip_fold_for_idle_child = false
+        let at_ms = if ev.received_at_ms > 0 { ev.received_at_ms.to_i64() } else { now_ms }
+
         match ev.payload {
+            .CommandsUpdated { commands } => {
+                if std.mem.take(mut session.engine) is .Some(eng) {
+                    eng.context.set_commands(commands.view_of())
+                    if eng.context.commands is .Some(cmds) {
+                        state.command_cache.put("local", runtime_id, cwd_str, cmds.view_of())
+                        let cjson = session_commands_to_json(cmds.view_of())
+                        if conn_gen > 0 {
+                            extra_notifies.push((
+                                conn_gen,
+                                "session.commandsUpdated",
+                                broker_commands_notify_json(CommandsNotifyPayload {
+                                    conn_gen,
+                                    host_id: host_id.clone(),
+                                    native_id: session_id.clone(),
+                                    runtime_id: runtime_id.clone(),
+                                    cwd: cwd_str.clone(),
+                                    commands_json: cjson,
+                                    observed_at_ms: at_ms,
+                                }),
+                            ))
+                        }
+                    }
+                    session.engine = .Some(move eng)
+                }
+            },
+            .TitleUpdated { title } => {
+                let clean = title.trim()
+                if !clean.is_empty() {
+                    if std.mem.take(mut session.engine) is .Some(eng) {
+                        eng.context.title = .Some(clean.clone())
+                        session.engine = .Some(move eng)
+                    }
+                    if conn_gen > 0 {
+                        extra_notifies.push((
+                            conn_gen,
+                            "session.titleUpdated",
+                            broker_title_notify_json(conn_gen, host_id, session_id, clean),
+                        ))
+                    }
+                }
+            },
+            .ToolCallStarted { call_id, name, raw_input } => {
+                if name == "subagent_task" {
+                    let (tid, desc, csid, mdl, bg, no_term) = subagent_meta_parse(raw_input, call_id)
+                    if std.mem.take(mut session.engine) is .Some(eng) {
+                        eng.subagent_calls.insert(call_id.clone(), tid.clone())
+                        let cev = SessionEvent {
+                            session_id: session_id.clone(),
+                            agent_path: [],
+                            span_id: .None,
+                            seq: rseq,
+                            received_at_ms: at_ms,
+                            kind: .TaskStarted {
+                                task_id: tid,
+                                task_type: if no_term { "agent_no_terminal" } else { "agent" },
+                                description: desc,
+                                child_session_id: csid,
+                                model: mdl,
+                                background: bg,
+                                ambient: false,
+                            },
+                        }
+                        if eng.children.observe_event(cev, session_id) {
+                            children_dirty = true
+                        }
+                        session.engine = .Some(move eng)
+                    }
+                } else if name == "invoke_subagent" || name == "agents.spawn" {
+                    if std.mem.take(mut session.engine) is .Some(eng) {
+                        eng.subagent_pending_spawns.insert(call_id.clone(), raw_input.clone())
+                        session.engine = .Some(move eng)
+                    }
+                }
+            },
+            .ToolCallInput { call_id, delta } => {
+                if std.mem.take(mut session.engine) is .Some(eng) {
+                    if eng.subagent_calls.get_view(call_id) is .Some(tid_view) {
+                        let tid = tid_view.to_owned()
+                        let (st, desc, sum) = subagent_update_parse(delta)
+                        let uev = SessionEvent {
+                            session_id: session_id.clone(),
+                            agent_path: [],
+                            span_id: .None,
+                            seq: rseq,
+                            received_at_ms: at_ms,
+                            kind: .TaskUpdated {
+                                task_id: tid,
+                                status: st,
+                                description: desc,
+                                summary: sum,
+                            },
+                        }
+                        if eng.children.observe_event(uev, session_id) {
+                            children_dirty = true
+                        }
+                        if eng.phase == .Idle {
+                            skip_fold_for_idle_child = true
+                        }
+                    } else if eng.subagent_pending_spawns.contains(call_id) {
+                        eng.subagent_pending_spawns.insert(call_id.clone(), delta.clone())
+                    }
+                    session.engine = .Some(move eng)
+                }
+            },
+            .ToolCallFinished { call_id, result, is_error } => {
+                if std.mem.take(mut session.engine) is .Some(eng) {
+                    if eng.subagent_pending_spawns.remove(call_id) is .Some(raw_meta) {
+                        if !is_error {
+                            let (tid, desc, csid, mdl, bg, _nt) = subagent_meta_parse(raw_meta, call_id)
+                            let cev = SessionEvent {
+                                session_id: session_id.clone(),
+                                agent_path: [],
+                                span_id: .None,
+                                seq: rseq,
+                                received_at_ms: at_ms,
+                                kind: .TaskStarted {
+                                    task_id: tid,
+                                    task_type: "agent_no_terminal",
+                                    description: desc,
+                                    child_session_id: csid,
+                                    model: mdl,
+                                    background: bg,
+                                    ambient: false,
+                                },
+                            }
+                            if eng.children.observe_event(cev, session_id) {
+                                children_dirty = true
+                            }
+                        }
+                    } else if eng.subagent_calls.remove(call_id) is .Some(tid) {
+                        let eev = SessionEvent {
+                            session_id: session_id.clone(),
+                            agent_path: [],
+                            span_id: .None,
+                            seq: rseq,
+                            received_at_ms: at_ms,
+                            kind: .TaskEnded {
+                                task_id: tid,
+                                status: if is_error { "failed" } else { "completed" },
+                                output: if result.is_empty() { .None } else { .Some(result.clone()) },
+                                summary: .None,
+                            },
+                        }
+                        if eng.children.observe_event(eev, session_id) {
+                            children_dirty = true
+                        }
+                        if eng.phase == .Idle {
+                            skip_fold_for_idle_child = true
+                        }
+                    }
+                    session.engine = .Some(move eng)
+                }
+            },
+            .ContextUsage { .. } | .ModelChanged { .. } => {
+                context_dirty = true
+            },
             .AppRequest { turn_id, request_id, kind, call_id, title, .. } => {
                 session.pending_requests.insert(request_id.clone(), rec_json)
                 let note = approval_request_notify_json(ApprovalNotifyPayload {
@@ -1146,6 +1467,8 @@ pub fn broker_ingest_driver_events(
                 session.pending_requests.clear()
                 session.pending_final_end = .Some(run_end_from_status(status, error))
                 saw_final = true
+                context_dirty = true
+                children_dirty = true
             },
             .Exited { reason, .. } => {
                 if !session.dead {
@@ -1160,15 +1483,40 @@ pub fn broker_ingest_driver_events(
                     saw_final = true
                 }
                 session.pending_requests.clear()
+                children_dirty = true
             },
             _ => {},
         }
 
-        if driver_event_to_session_event(ev, rseq, now_ms) is .Some(sev) {
-            if std.mem.take(mut session.engine) is .Some(eng) {
-                let _ = eng.ingest_event(eng.identity.conn_gen, session_id, sev)
-                session.engine = .Some(move eng)
+        if !skip_fold_for_idle_child {
+            if driver_event_to_session_event(ev, rseq, now_ms) is .Some(sev) {
+                if std.mem.take(mut session.engine) is .Some(eng) {
+                    let _ = eng.ingest_event(eng.identity.conn_gen, session_id, sev)
+                    session.engine = .Some(move eng)
+                }
             }
+        }
+    }
+
+    if conn_gen > 0 && (context_dirty || children_dirty) {
+        if std.mem.take(mut session.engine) is .Some(eng) {
+            if context_dirty {
+                let ctx_json = eng.context.reading.to_json(runtime_id)
+                extra_notifies.push((
+                    conn_gen,
+                    "session.contextUpdated",
+                    broker_context_notify_json(conn_gen, host_id, session_id, ctx_json),
+                ))
+            }
+            if children_dirty && !eng.children.snapshot_views().is_empty() {
+                let ch_json = eng.children.to_persisted_json()
+                extra_notifies.push((
+                    conn_gen,
+                    "session.nativeChildrenUpdated",
+                    broker_children_notify_json(conn_gen, host_id, session_id, ch_json),
+                ))
+            }
+            session.engine = .Some(move eng)
         }
     }
 
@@ -1179,6 +1527,13 @@ pub fn broker_ingest_driver_events(
         let (tgen, note) = approvals_to_notify[i]
         if tgen > 0 {
             let _ = broker_notify_conn_gen(mut state, tgen, "session.approvalRequest", note)
+        }
+    }
+
+    for i in 0..extra_notifies.len() {
+        let (tgen, method, payload) = extra_notifies[i]
+        if tgen > 0 {
+            let _ = broker_notify_conn_gen(mut state, tgen, method, payload)
         }
     }
 
@@ -1217,16 +1572,16 @@ pub fn broker_handle_commit_ack(
     mut state: BrokerState,
     mut client: BrokerClient,
     params: std.json.Cursor,
-) -> (bool, str) {
+) -> (bool, str, bool) {
     let .Some(ack) = broker_parse_commit_ack(params) else {
-        return (false, "invalid session.commitAck params")
+        return (false, "invalid session.commitAck params", false)
     }
     if ack.conn_gen != client.conn_gen {
-        return (false, "stale_owner: connGen ${ack.conn_gen} != client connGen ${client.conn_gen}")
+        return (false, "stale_owner: connGen ${ack.conn_gen} != client connGen ${client.conn_gen}", false)
     }
     let sid = ack.native_id.clone()
     let .Some(session) = state.sessions.remove(sid) else {
-        return (false, "unknown session $sid")
+        return (false, "unknown session $sid", false)
     }
     let outcome_label = "stale_owner"
     let accepted = false
@@ -1270,7 +1625,114 @@ pub fn broker_handle_commit_ack(
     if accepted && !cleared_final {
         broker_emit_commit_batch_to_client(mut state, mut client, sid, false)
     }
-    (accepted, outcome_label)
+    (accepted, outcome_label, cleared_final)
+}
+
+/// Automatically starts the next queued hold from `SessionEngine.holds` once the prior turn
+/// has ended and been confirmed by SQLite `commitAck(ok: true)`.
+pub fn broker_dispatch_next_hold(
+    mut state: BrokerState,
+    mut drivers: BrokerDrivers,
+    mut client: BrokerClient,
+    session_id: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(session) = state.sessions.remove(session_id) else { return }
+    if session.dead || session.running || session.driver_kind == .Synthetic || broker_session_has_uncommitted_engine(session) {
+        state.sessions.insert(session_id.clone(), move session)
+        return
+    }
+    let now_ms = broker_now_ms()
+    let next_hold: Option<(str, str, str, u64)> = match std.mem.take(mut session.engine) {
+        .Some(eng) => {
+            let info: Option<(str, str, str, u64)> = match eng.next_unstarted_hold() {
+                .Some((hid, htxt)) => {
+                    let n = eng.next_turn_seq
+                    eng.next_turn_seq += 1
+                    let tid = "turn-${eng.identity.session_id}-${eng.identity.instance_id}-${eng.identity.conn_gen}-$now_ms-$n"
+                    .Some((hid, htxt, tid, eng.identity.conn_gen))
+                },
+                .None => .None,
+            }
+            session.engine = .Some(move eng)
+            info
+        },
+        .None => .None,
+    }
+    let .Some((hold_id, hold_text, turn_id, owner_gen)) = next_hold else {
+        state.sessions.insert(session_id.clone(), move session)
+        return
+    }
+    let host_id = session.host_id.clone()
+    let dkind = session.driver_kind
+    let produced_events: Vec<DriverEvent> = []
+    let dispatched = if dkind == .Acp {
+        let start_res: Result<Vec<DriverEvent>, ServerError> = match drivers.take_acp(session_id) {
+            .Some(acp) => {
+                let r = try { .Ok(acp.start_prompt(turn_id, hold_text)?) } catch { err => .Err(err) }
+                drivers.insert_acp(session_id, move acp)
+                r
+            },
+            .None => .Err(ServerError.Process { detail: "ACP client closed" }),
+        }
+        match move start_res {
+            .Ok(evs) => {
+                produced_events = move evs
+                true
+            },
+            .Err(_) => false,
+        }
+    } else {
+        let pw = std.json.Writer.with_capacity(hold_text.len() + 128)
+        pw.begin_object()
+        pw.field_str("sessionId", host_id)
+        pw.field_str("turnId", turn_id)
+        pw.field_str("text", hold_text)
+        pw.end_object()
+        let oar_res: Result<str, BrokerRpcError> = match std.mem.replace(mut drivers.oar_adapter, .None) {
+            .Some(oa) => {
+                let r = oa.call_rpc("driver.prompt", pw.finish(), 15_000u64)
+                let old = std.mem.replace(mut drivers.oar_adapter, .Some(move oa))
+                match move old { .Some(x) => x.shutdown(), .None => () }
+                r
+            },
+            .None => .Err(BrokerRpcError { code: BROKER_ERR_RUNTIME_ERROR, message: "OAR adapter closed", data_json: .None }),
+        }
+        oar_res is .Ok(_)
+    }
+    if !dispatched {
+        state.sessions.insert(session_id.clone(), move session)
+        return
+    }
+
+    if std.mem.take(mut session.engine) is .Some(eng) {
+        let _ = eng.begin_turn(.Some(turn_id.clone()), .Some(hold_text.clone()), now_ms)
+        let _ = eng.mark_hold_started(hold_id, turn_id)
+        session.engine = .Some(move eng)
+    }
+    session.running = true
+    session.pending_final_end = .None
+    session.in_flight_final = false
+    state.sessions.insert(session_id.clone(), move session)
+
+    let hw = std.json.Writer.with_capacity(192)
+    hw.begin_object()
+    hw.field_u64("connGen", owner_gen)
+    hw.field_str("sessionId", host_id)
+    hw.field_str("nativeId", session_id)
+    hw.field_str("holdId", hold_id)
+    hw.field_str("turnId", turn_id)
+    hw.end_object()
+    let held_note = hw.finish()
+    if !client.closed && client.conn_gen == owner_gen {
+        broker_send_notify(mut state, mut client, "session.heldStarted", held_note)
+        broker_emit_commit_batch_to_client(mut state, mut client, session_id, false)
+    } else if owner_gen > 0 {
+        let _ = broker_notify_conn_gen(mut state, owner_gen, "session.heldStarted", held_note)
+        broker_emit_commit_batch_if_ready(mut state, session_id, false)
+    }
+    if !produced_events.is_empty() {
+        broker_ingest_driver_events(mut state, session_id, produced_events)
+    }
 }
 
 /// Non-blockingly polls all live Blood ACP clients and (if spawned) the on-demand OAR adapter.

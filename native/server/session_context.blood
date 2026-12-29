@@ -427,6 +427,89 @@ pub fn SessionContextState.remodel(mut ctx: SessionContextState, new_model: str,
     ctx.reading.clone()
 }
 
+/// Immediately invalidates context reading on explicit compaction control (`compact`).
+pub fn SessionContextState.compact_now(mut ctx: SessionContextState, at_ms: i64) -> SessionContextSaved {
+    let eff = if at_ms > ctx.latest_report_at_ms { at_ms } else { ctx.latest_report_at_ms + 1 }
+    ctx.latest_report_at_ms = eff
+    ctx.reading = SessionContextSaved {
+        model: ctx.reading.model.clone(),
+        used: .None,
+        window: .None,
+        observed_at_ms: eff,
+        compacted_at_ms: .Some(eff),
+        reason: .Compacted,
+    }
+    ctx.dirty_for_save = false
+    ctx.reading.clone()
+}
+
+/// Maps `SessionContextReason` to Host `ContextSaved["reason"]` JSON value (`null` when valid).
+pub fn SessionContextReason.host_str(r: SessionContextReason) -> Option<str> {
+    match r {
+        .Valid => .None,
+        .Missing => .Some("missing"),
+        .Compacted => .Some("compacted"),
+        .ModelChanged => .Some("model"),
+        .Inconsistent => .Some("inconsistent"),
+        .NativeSession => .Some("unverified"),
+    }
+}
+
+/// Encodes `SessionContextSaved` as Host `ContextSaved` JSON (`apps/host/src/sessions/context.ts`).
+pub fn SessionContextSaved.to_json(s: SessionContextSaved, runtime: str) -> str {
+    let qualified_model = if s.model.contains(":") {
+        s.model.clone()
+    } else if s.model.is_empty() {
+        "$runtime:default"
+    } else {
+        "$runtime:${s.model}"
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("model", qualified_model)
+    match s.used {
+        .Some(u) => w.field_i64("used", u),
+        .None => w.field_null("used"),
+    }
+    match s.window {
+        .Some(win) => w.field_i64("window", win),
+        .None => w.field_null("window"),
+    }
+    w.field_i64("observedAt", s.observed_at_ms)
+    match s.compacted_at_ms {
+        .Some(c) => w.field_i64("compactedAt", c),
+        .None => w.field_null("compactedAt"),
+    }
+    match s.reason.host_str() {
+        .Some(rsn) => w.field_str("reason", rsn),
+        .None => w.field_null("reason"),
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a command slice into JSON array matching Host `CommandEntry[]`.
+pub fn session_commands_to_json(cmds: [SessionCommandEntry]) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_array()
+    for c in cmds {
+        w.begin_object()
+        w.field_str("name", c.name)
+        if c.description is .Some(d) {
+            w.field_str("description", d)
+        }
+        if c.argument_hint is .Some(h) {
+            w.field_str("argumentHint", h)
+        }
+        if c.source is .Some(src) {
+            w.field_str("source", src)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
 /// Updates live session executable commands (distinguishing explicit `[]` from unknown `.None`).
 pub fn SessionContextState.set_commands(mut ctx: SessionContextState, raw_names: [str]) {
     let cleaned: Vec<SessionCommandEntry> = []

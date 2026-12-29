@@ -331,6 +331,11 @@ pub struct SessionEngine {
     pub pending_release: bool
     pub children: SessionChildren
     pub context: SessionContextState
+    pub goal: Option<str>
+    pub goal_status: Option<str>
+    pub goal_token_budget: Option<i64>
+    pub subagent_calls: Map<str, str>
+    pub subagent_pending_spawns: Map<str, str>
     priv dedupe_order: Vec<str>
     priv dedupe_ops: Map<str, str>
     priv next_turn_seq: u64
@@ -372,6 +377,11 @@ pub fn SessionEngine.new(cfg: SessionEngineConfig) -> SessionEngine {
         pending_release: false,
         children: SessionChildren.new(runtime, cfg.capabilities.subagent_no_terminal),
         context: SessionContextState.new(session_id, runtime, cfg.scope, cfg.model, .None, cfg.now_ms),
+        goal: .None,
+        goal_status: .None,
+        goal_token_budget: .None,
+        subagent_calls: Map.new(),
+        subagent_pending_spawns: Map.new(),
         dedupe_order: [],
         dedupe_ops: Map.new(),
         next_turn_seq: 1,
@@ -644,6 +654,39 @@ pub fn SessionEngine.withdraw_hold(mut eng: SessionEngine, hold_id: str) -> bool
     }
     eng.holds = move kept
     removed
+}
+
+/// Returns the next unstarted held input `(hold_id, text)` if the session is idle and ready to run it.
+pub fn SessionEngine.next_unstarted_hold(eng: SessionEngine) -> Option<(str, str)> {
+    if eng.closing || eng.phase != .Idle || eng.uncommitted_turn || eng.holds.is_empty() {
+        return .None
+    }
+    let head = eng.holds[0]
+    if head.started_turn_id is .Some(_) {
+        return .None
+    }
+    .Some((head.hold_id.clone(), head.text.clone()))
+}
+
+/// Marks a held input as started by `turn_id` once the driver accepted the turn.
+pub fn SessionEngine.mark_hold_started(mut eng: SessionEngine, hold_id: str, turn_id: str) -> bool {
+    for i in 0..eng.holds.len() {
+        if eng.holds[i].hold_id == hold_id && eng.holds[i].started_turn_id is .None {
+            eng.holds[i].started_turn_id = .Some(turn_id.clone())
+            return true
+        }
+    }
+    false
+}
+
+/// Finds an unstarted held input's text by `hold_id` (`sendHeld`).
+pub fn SessionEngine.unstarted_hold_text(eng: SessionEngine, hold_id: str) -> Option<str> {
+    for h in eng.holds {
+        if h.hold_id == hold_id && h.started_turn_id is .None {
+            return .Some(h.text.clone())
+        }
+    }
+    .None
 }
 
 /// Marks the active turn as stopping/cancelling and immediately clears pending approvals

@@ -233,23 +233,64 @@ export class SessionTurns {
         if ((hooks.images?.length ?? 0) > 0) {
           throw new Unavailable("Blood sessions do not support image input");
         }
+        const override = agent.modelOverride ?? null;
+        if (
+          override !== null &&
+          override !== "" &&
+          !override.startsWith(`${agent.runtime}:`)
+        ) {
+          throw new Unavailable(
+            "The agent runtime changed. Choose another model.",
+          );
+        }
+        if ((record.modelOverride ?? null) !== override) {
+          record.model = modelIdOf(override ?? agent.model);
+          record.modelOverride = override;
+          this.#state.records.saveModelOverride(record);
+        }
         let preparedContextSources: StoredTurnContextSources | undefined =
           hooks.contextSources;
-        const textOrPrepare =
-          typeof text === "function"
-            ? async (): Promise<{ readonly prompt: string }> => {
-                const built = await text({ takesImages: false });
-                if (built.images.length > 0) {
-                  throw new Unavailable(
-                    "Blood sessions do not support image input",
-                  );
-                }
-                preparedContextSources =
-                  built.contextSources ?? hooks.contextSources;
-                return { prompt: built.prompt };
-              }
-            : text;
-        return this.#state.blood.runTurn(record, textOrPrepare, bloodLaunch, {
+        let preparedPrompt: string | undefined =
+          typeof text === "string" ? text : undefined;
+        if (typeof text === "function") {
+          const built = await text({ takesImages: false });
+          if (built.images.length > 0) {
+            throw new Unavailable("Blood sessions do not support image input");
+          }
+          preparedContextSources = built.contextSources ?? hooks.contextSources;
+          preparedPrompt = built.prompt;
+          if (hooks.go !== undefined && !hooks.go()) {
+            return { end: { status: "aborted" }, rows: [], record };
+          }
+        }
+        const rawPrompt = preparedPrompt ?? "";
+        const goal =
+          hooks.verbatim === true &&
+          hooks.hostQuestions === true &&
+          (record.taskId === null || record.taskId === "")
+            ? /^\/goal(?:\s+(.+))?$/iu.exec(rawPrompt)
+            : null;
+        let finalPrompt = rawPrompt;
+        if (goal) {
+          await this.#state.blood.ensureSession(record, bloodLaunch);
+          const result = await this.#state.blood.goalCommand(
+            record,
+            goal[1] ?? "",
+          );
+          if ("controlText" in result) {
+            return {
+              end: { status: "completed" },
+              rows: [],
+              record: this.#state.records.get(record.id) ?? record,
+              controlText: result.controlText,
+            };
+          }
+          if (hooks.go !== undefined && !hooks.go()) {
+            return { end: { status: "aborted" }, rows: [], record };
+          }
+          finalPrompt = result.objective;
+        }
+        return this.#state.blood.runTurn(record, finalPrompt, bloodLaunch, {
           go: hooks.go,
           taskRunId: hooks.taskRunId ?? null,
           onAsk: hooks.onAsk,
@@ -399,6 +440,19 @@ export class SessionTurns {
       origin?: InputOrigin;
     } = {},
   ): Promise<RunOutcome & { record: SessionRecord }> {
+    const bloodLaunch = this.#bloodLaunch(record, agent, hooks);
+    if (bloodLaunch !== null) {
+      if (
+        !this.#state.blood.ready &&
+        this.#state.options.localDaemon !== undefined
+      ) {
+        await this.#state.options.localDaemon.ensureConnected();
+      }
+      if (!this.#state.blood.ready) {
+        throw new Unavailable("Blood session engine unavailable");
+      }
+      return this.#state.blood.compact(record, text, bloodLaunch, hooks);
+    }
     const live = await this.open(record, agent, name, hooks);
     if (hooks.go !== undefined && !hooks.go()) {
       return { end: { status: "aborted" }, rows: [], record: live.record };

@@ -9,6 +9,9 @@ import type {
   AgentMessage,
   AssistantMessage,
   ChatAsk,
+  NativeChildStep,
+  NativeChildTruncationReason,
+  NativeChildView,
   TextContent,
   ThinkingContent,
   ToolCall,
@@ -18,14 +21,17 @@ import type {
 } from "@yuki/client-contracts";
 import type {
   AnswerQuestionOutcome,
+  CommandEntry,
+  InputImage,
   TokenTotals,
   UserQuestionAnswer,
 } from "@botiverse/oar";
 import type { ChargedBaseline } from "../usage/counters";
 import { ErrorCode, type RemoteProfileRef } from "@yuki/remote-protocol";
 import { RemoteRefusal, type RemoteProgram } from "../ssh/remote";
-import type { RunEnd } from "./fold";
-import type { RunOutcome } from "./live";
+import { parseBloodCommands } from "./commands";
+import type { HeldLanding, HeldTurn, RunOutcome, SteerAttempt } from "./live";
+import type { PersistedNativeChild } from "./native-children";
 import type {
   BloodCommitAck,
   BloodCommitBatch,
@@ -34,6 +40,9 @@ import type {
   SessionRecord,
   SessionStore,
 } from "./store";
+
+type RunEnd = NonNullable<BloodCommitBatch["end"]>;
+type ContextSaved = NonNullable<SessionRecord["context"]>;
 
 export const BLOOD_ENGINE_CAPABILITY = "session.engineV1";
 const BLOOD_DRIVER_CONFIG = "session.driverConfigV1";
@@ -86,6 +95,62 @@ export interface BloodPromptOptions {
   readonly onApproval?:
     | ((req: BloodApprovalRequest) => void | Promise<void>)
     | undefined;
+}
+
+export interface BloodGoalState {
+  readonly objective: string;
+  readonly status?: string | undefined;
+  readonly tokenBudget?: number | undefined;
+}
+
+export interface BloodSessionCapabilities {
+  readonly steer: boolean;
+  readonly queue: boolean;
+  readonly withdraw: boolean;
+  readonly stopTask: boolean;
+  readonly compact: boolean;
+  readonly goal: boolean;
+  readonly resume: boolean;
+}
+
+export type BloodRecoveryPlan =
+  | {
+      readonly kind: "reattach_live";
+      readonly fromSeq: number;
+      readonly replayEvents: number;
+      readonly respawn: boolean;
+      readonly canRecoverLog: true;
+      readonly canResumeRun: true;
+    }
+  | {
+      readonly kind: "resync_after_gap";
+      readonly afterSeq: number;
+      readonly earliestSeq: number;
+      readonly lastSeq: number;
+      readonly canRecoverLog: true;
+      readonly canResumeRun: false;
+    }
+  | {
+      readonly kind: "resume_run";
+      readonly nativeId: string;
+      readonly canRecoverLog: true;
+      readonly canResumeRun: true;
+    }
+  | {
+      readonly kind: "log_recovered_interrupted";
+      readonly canRecoverLog: true;
+      readonly canResumeRun: false;
+      readonly reason: string;
+    };
+
+export interface BloodHostProjections {
+  readonly onNativeChildren?:
+    | ((sessionId: string, children: readonly PersistedNativeChild[]) => void)
+    | undefined;
+  readonly onContext?:
+    | ((sessionId: string, saved: ContextSaved) => void)
+    | undefined;
+  readonly onTitle?: ((sessionId: string, title: string) => void) | undefined;
 }
 
 export interface BloodSessionClientDeps {
@@ -564,6 +629,269 @@ export function supportsBloodSessionEngine(
   );
 }
 
+function parseBloodCapabilities(raw: unknown): BloodSessionCapabilities {
+  if (!isPlainRecord(raw)) {
+    return {
+      steer: false,
+      queue: true,
+      withdraw: true,
+      stopTask: true,
+      compact: true,
+      goal: true,
+      resume: false,
+    };
+  }
+  return {
+    steer: readBool(raw, "steer") === true,
+    queue: readBool(raw, "queue") !== false,
+    withdraw: readBool(raw, "withdraw") !== false,
+    stopTask: readBool(raw, "stopTask") !== false,
+    compact: readBool(raw, "compact") !== false,
+    goal: readBool(raw, "goal") !== false,
+    resume: readBool(raw, "resume") === true,
+  };
+}
+
+function parseBloodGoal(raw: unknown): BloodGoalState | null {
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+  const objective = readStr(raw, "objective");
+  if (objective === null || objective.trim() === "") {
+    return null;
+  }
+  const status = readStr(raw, "status");
+  const tokenBudget = readNum(raw, "tokenBudget");
+  return {
+    objective,
+    ...(status === null ? {} : { status }),
+    ...(tokenBudget === null ? {} : { tokenBudget }),
+  };
+}
+
+function parseBloodContextSaved(raw: unknown): ContextSaved | null {
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+  const model = readStr(raw, "model");
+  const observedAt = readNum(raw, "observedAt");
+  if (model === null || observedAt === null) {
+    return null;
+  }
+  const reasonRaw = readStr(raw, "reason");
+  const reason: ContextSaved["reason"] =
+    reasonRaw === "missing" ||
+    reasonRaw === "compacted" ||
+    reasonRaw === "model" ||
+    reasonRaw === "inconsistent" ||
+    reasonRaw === "unverified"
+      ? reasonRaw
+      : null;
+  return {
+    model,
+    used: readNum(raw, "used"),
+    window: readNum(raw, "window"),
+    observedAt,
+    compactedAt: readNum(raw, "compactedAt"),
+    reason,
+  };
+}
+
+function parseBloodChildStep(raw: unknown): NativeChildStep | null {
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+  const seq = readNum(raw, "seq");
+  const round = readNum(raw, "round");
+  const at = readNum(raw, "at");
+  const kind = readStr(raw, "kind");
+  if (seq === null || round === null || at === null || kind === null) {
+    return null;
+  }
+  if (kind === "text") {
+    const truncated = readBool(raw, "truncated") === true;
+    return {
+      seq,
+      round,
+      at,
+      kind: "text",
+      text: readStr(raw, "text") ?? "",
+      ...(truncated ? { truncated: true } : {}),
+    };
+  }
+  if (kind === "status") {
+    const stRaw = readStr(raw, "status");
+    const status: NativeChildView["status"] =
+      stRaw === "completed" ||
+      stRaw === "failed" ||
+      stRaw === "stopped" ||
+      stRaw === "running"
+        ? stRaw
+        : "running";
+    const summary = readStr(raw, "summary");
+    const model = readStr(raw, "model");
+    return {
+      seq,
+      round,
+      at,
+      kind: "status",
+      status,
+      ...(summary === null ? {} : { summary }),
+      ...(model === null ? {} : { model }),
+    };
+  }
+  if (kind === "tool") {
+    const stRaw = readStr(raw, "status");
+    const status: "running" | "completed" | "failed" =
+      stRaw === "completed" || stRaw === "failed" ? stRaw : "running";
+    const input = raw.input;
+    const output = readStr(raw, "output");
+    const outputTruncated = readBool(raw, "outputTruncated") === true;
+    const exitCode = readNum(raw, "exitCode");
+    return {
+      seq,
+      round,
+      at,
+      kind: "tool",
+      callId: readStr(raw, "callId") ?? "",
+      name: readStr(raw, "name") ?? "tool",
+      ...(input === undefined ? {} : { input }),
+      status,
+      ...(output === null ? {} : { output }),
+      ...(outputTruncated ? { outputTruncated: true } : {}),
+      ...(exitCode === null ? {} : { exitCode }),
+    };
+  }
+  return null;
+}
+
+function parseBloodNativeChildren(raw: unknown): PersistedNativeChild[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: PersistedNativeChild[] = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) {
+      continue;
+    }
+    const childKey = readStr(item, "childKey");
+    const name = readStr(item, "name");
+    if (childKey === null || name === null) {
+      continue;
+    }
+    const stRaw = readStr(item, "status");
+    const status: NativeChildView["status"] =
+      stRaw === "completed" ||
+      stRaw === "failed" ||
+      stRaw === "stopped" ||
+      stRaw === "running"
+        ? stRaw
+        : "running";
+    const reasons: NativeChildTruncationReason[] = [];
+    if (Array.isArray(item.truncationReasons)) {
+      const rawReasons: unknown[] = item.truncationReasons;
+      for (const r of rawReasons) {
+        if (
+          r === "prefix_evicted" ||
+          r === "session_gap" ||
+          r === "step_limit" ||
+          r === "size_limit"
+        ) {
+          reasons.push(r);
+        }
+      }
+    }
+    const steps: NativeChildStep[] = [];
+    if (Array.isArray(item.steps)) {
+      for (const s of item.steps) {
+        const parsed = parseBloodChildStep(s);
+        if (parsed !== null) {
+          steps.push(parsed);
+        }
+      }
+    }
+    const model = readStr(item, "model");
+    const runtime = readStr(item, "runtime");
+    const summary = readStr(item, "summary");
+    const output = readStr(item, "output");
+    const background = readBool(item, "background");
+    out.push({
+      childKey,
+      parentKey: readStr(item, "parentKey"),
+      depth: readNum(item, "depth") ?? 0,
+      name,
+      status,
+      ...(background === null ? {} : { background }),
+      ...(model === null ? {} : { model }),
+      ...(runtime === null ? {} : { runtime }),
+      capability:
+        readStr(item, "capability") === "summary_only"
+          ? "summary_only"
+          : "live_stream",
+      noTerminalEvent: readBool(item, "noTerminalEvent") === true,
+      ...(summary === null ? {} : { summary }),
+      ...(output === null ? {} : { output }),
+      rounds: readNum(item, "rounds") ?? 1,
+      stepCount: readNum(item, "stepCount") ?? steps.length,
+      seq: readNum(item, "seq") ?? 0,
+      sourceSeq: readNum(item, "sourceSeq") ?? -1,
+      truncated: readBool(item, "truncated") === true || reasons.length > 0,
+      truncationReasons: reasons,
+      steps,
+      address: readStr(item, "address") ?? "",
+      startedAt: readNum(item, "startedAt") ?? 0,
+      updatedAt: readNum(item, "updatedAt") ?? 0,
+    });
+  }
+  return out;
+}
+
+function parseBloodRecoveryPlan(raw: unknown): BloodRecoveryPlan {
+  if (!isPlainRecord(raw)) {
+    return {
+      kind: "log_recovered_interrupted",
+      canRecoverLog: true,
+      canResumeRun: false,
+      reason: "invalid recovery plan response from Blood broker",
+    };
+  }
+  const kind = readStr(raw, "kind");
+  if (kind === "reattach_live") {
+    return {
+      kind: "reattach_live",
+      fromSeq: readNum(raw, "fromSeq") ?? -1,
+      replayEvents: readNum(raw, "replayEvents") ?? 0,
+      respawn: readBool(raw, "respawn") === true,
+      canRecoverLog: true,
+      canResumeRun: true,
+    };
+  }
+  if (kind === "resync_after_gap") {
+    return {
+      kind: "resync_after_gap",
+      afterSeq: readNum(raw, "afterSeq") ?? -1,
+      earliestSeq: readNum(raw, "earliestSeq") ?? 0,
+      lastSeq: readNum(raw, "lastSeq") ?? 0,
+      canRecoverLog: true,
+      canResumeRun: false,
+    };
+  }
+  if (kind === "resume_run") {
+    return {
+      kind: "resume_run",
+      nativeId: readStr(raw, "nativeId") ?? "",
+      canRecoverLog: true,
+      canResumeRun: true,
+    };
+  }
+  return {
+    kind: "log_recovered_interrupted",
+    canRecoverLog: true,
+    canResumeRun: false,
+    reason: readStr(raw, "reason") ?? "session interrupted",
+  };
+}
+
 interface TurnWaiter {
   readonly turnId: string | null;
   readonly resolve: (result: BloodTurnResult) => void;
@@ -608,6 +936,35 @@ function parseExplicitApprovalDecision(
   return null;
 }
 
+async function callExtensionRpc(
+  program: RemoteProgram,
+  method: string,
+  params: Record<string, unknown>,
+): Promise<unknown> {
+  const fn: unknown = Reflect.get(program, "request");
+  if (typeof fn !== "function") {
+    throw new TypeError("RemoteProgram missing request method");
+  }
+  const result: unknown = await Promise.resolve(
+    Reflect.apply(fn, program, [method, params]),
+  );
+  return result;
+}
+
+interface HeldWaiter {
+  readonly holdId: string;
+  readonly sessionId: string;
+  turnId: string | null;
+  runFrom: number;
+  readonly onStart?:
+    | ((start: { runFrom: number; sessionId: string }) => void)
+    | undefined;
+  readonly onAsk?: ((ask: ChatAsk | null) => void) | undefined;
+  offAsk?: (() => void) | undefined;
+  readonly resolve: (outcome: RunOutcome) => void;
+  readonly promise: Promise<RunOutcome>;
+}
+
 /**
  * Host-side consumer for Blood `yuki-server broker` (`session.engineV1` + `session.commitBatchV1`).
  * Never runs TS `Fold` or turn-folding state machines; commits Blood `session.commitBatch`
@@ -621,6 +978,7 @@ export class BloodSessionClient {
     | undefined;
   readonly #onStateChange: ((sessionId: string) => void) | undefined;
   readonly #warn: ((message: string) => void) | undefined;
+  #projections: BloodHostProjections = {};
   #program: RemoteProgram | null = null;
   #connGen = 0;
   readonly #offs: (() => void)[] = [];
@@ -631,8 +989,21 @@ export class BloodSessionClient {
       nativeId: string;
       profileId: string | null;
       restricted: boolean;
+      capabilities: BloodSessionCapabilities;
     }
   >();
+  readonly #goals = new Map<string, BloodGoalState | null>();
+  readonly #titles = new Map<string, string>();
+  readonly #contexts = new Map<string, ContextSaved>();
+  readonly #observedCommands = new Map<
+    string,
+    { readonly commands: readonly CommandEntry[]; readonly observedAt: string }
+  >();
+  readonly #commandCache = new Map<
+    string,
+    { readonly commands: readonly CommandEntry[]; readonly observedAt: string }
+  >();
+  readonly #heldWaiters = new Map<string, Map<string, HeldWaiter>>();
   readonly #starting = new Map<string, { stopped: boolean }>();
   readonly #failedSessions = new Map<
     string,
@@ -695,6 +1066,71 @@ export class BloodSessionClient {
   /** Whether `sessionId` is actively hosted on the Blood `session.engineV1` broker. */
   isManaged(sessionId: string): boolean {
     return this.#managed.has(sessionId);
+  }
+
+  /** Whether a managed Blood session was opened in restricted/Leader mode. */
+  isRestricted(sessionId: string): boolean {
+    return this.#managed.get(sessionId)?.restricted === true;
+  }
+
+  /** Read-only projection of negotiated Blood session capabilities. */
+  capabilitiesOf(sessionId: string): BloodSessionCapabilities | undefined {
+    return this.#managed.get(sessionId)?.capabilities;
+  }
+
+  /** Read-only projection of current Blood native goal. */
+  goalOf(sessionId: string): BloodGoalState | null {
+    return this.#goals.get(sessionId) ?? null;
+  }
+
+  /** Read-only projection of Blood-observed native session title. */
+  titleOf(sessionId: string): string | undefined {
+    return this.#titles.get(sessionId);
+  }
+
+  /** Read-only projection of Blood `SessionContextState` reading. */
+  contextOf(sessionId: string): ContextSaved | undefined {
+    return this.#contexts.get(sessionId);
+  }
+
+  /** Bind Host store/view projection callbacks for Blood native children, context, and titles. */
+  bindHostProjections(projections: BloodHostProjections): void {
+    this.#projections = projections;
+  }
+
+  /** Read-only projection of Blood-observed slash commands (authoritative live session or 128-entry LRU cache). */
+  observedCommands(options: {
+    readonly sessionId?: string | null | undefined;
+    readonly machineId?: string | undefined;
+    readonly runtime: string;
+    readonly cwd: string;
+  }):
+    | {
+        readonly commands: readonly CommandEntry[];
+        readonly observedAt: string;
+        readonly live: boolean;
+      }
+    | undefined {
+    if (options.sessionId !== undefined && options.sessionId !== null) {
+      const live = this.#observedCommands.get(options.sessionId);
+      if (live !== undefined) {
+        return {
+          commands: live.commands,
+          observedAt: live.observedAt,
+          live: true,
+        };
+      }
+    }
+    const key = `${options.machineId ?? "local"}\u0000${options.runtime}\u0000${options.cwd}`;
+    const cached = this.#commandCache.get(key);
+    if (cached === undefined) {
+      return undefined;
+    }
+    return {
+      commands: cached.commands,
+      observedAt: cached.observedAt,
+      live: false,
+    };
   }
 
   /** Whether `sessionId` is currently inside async `startSession`. */
@@ -772,6 +1208,10 @@ export class BloodSessionClient {
         this.#onCommitted?.(batch.sessionId, batch);
         this.#onStateChange?.(batch.sessionId);
         if (batch.final) {
+          this.#resolveHeldWaiter(batch.sessionId, batch.turnId, {
+            end: batch.end ?? { status: "completed" },
+            rows: [],
+          });
           this.#resolveTurnWaiters(batch.sessionId, {
             turnId: batch.turnId,
             end: batch.end ?? { status: "completed" },
@@ -779,6 +1219,154 @@ export class BloodSessionClient {
             committedEntrySeq: ack.committedEntrySeq,
           });
         }
+      }),
+      program.on("session.heldStarted", (params) => {
+        if (this.#program !== program) {
+          return;
+        }
+        const connGen = readNum(params, "connGen");
+        if (
+          connGen !== null &&
+          this.#connGen > 0 &&
+          connGen !== this.#connGen
+        ) {
+          return;
+        }
+        const sessionId = readStr(params, "sessionId");
+        const holdId = readStr(params, "holdId");
+        const turnId = readStr(params, "turnId");
+        if (sessionId === null || holdId === null || turnId === null) {
+          return;
+        }
+        this.#running.set(sessionId, turnId);
+        const hold = this.#heldWaiters.get(sessionId)?.get(holdId);
+        if (hold !== undefined) {
+          hold.turnId = turnId;
+          hold.runFrom = this.#records.get(sessionId)?.lastSeq ?? 0;
+          if (hold.onAsk !== undefined && hold.offAsk === undefined) {
+            const onAsk = hold.onAsk;
+            hold.offAsk = this.onApproval(sessionId, (req) => {
+              onAsk(bloodApprovalToChatAsk(req));
+            });
+          }
+          hold.onStart?.({ runFrom: hold.runFrom, sessionId });
+        }
+        this.#onStateChange?.(sessionId);
+      }),
+      program.on("session.commandsUpdated", (params) => {
+        if (this.#program !== program) {
+          return;
+        }
+        const connGen = readNum(params, "connGen");
+        if (
+          connGen !== null &&
+          this.#connGen > 0 &&
+          connGen !== this.#connGen
+        ) {
+          return;
+        }
+        const sessionId = readStr(params, "sessionId");
+        const runtime = readStr(params, "runtime") ?? "";
+        const cwd = readStr(params, "cwd") ?? "";
+        const commands = parseBloodCommands(params.commands);
+        if (sessionId === null || commands === undefined) {
+          return;
+        }
+        const observedAt = new Date(
+          readNum(params, "observedAt") ?? Date.now(),
+        ).toISOString();
+        this.#rememberCommands(
+          sessionId,
+          "local",
+          runtime,
+          cwd,
+          commands,
+          observedAt,
+        );
+        this.#onStateChange?.(sessionId);
+      }),
+      program.on("session.titleUpdated", (params) => {
+        if (this.#program !== program) {
+          return;
+        }
+        const connGen = readNum(params, "connGen");
+        if (
+          connGen !== null &&
+          this.#connGen > 0 &&
+          connGen !== this.#connGen
+        ) {
+          return;
+        }
+        const sessionId = readStr(params, "sessionId");
+        const title = readStr(params, "title");
+        if (sessionId === null || title === null || title.trim() === "") {
+          return;
+        }
+        this.#titles.set(sessionId, title.trim());
+        this.#projections.onTitle?.(sessionId, title.trim());
+        this.#onStateChange?.(sessionId);
+      }),
+      program.on("session.contextUpdated", (params) => {
+        if (this.#program !== program) {
+          return;
+        }
+        const connGen = readNum(params, "connGen");
+        if (
+          connGen !== null &&
+          this.#connGen > 0 &&
+          connGen !== this.#connGen
+        ) {
+          return;
+        }
+        const sessionId = readStr(params, "sessionId");
+        const saved = parseBloodContextSaved(params.context);
+        if (sessionId === null || saved === null) {
+          return;
+        }
+        this.#contexts.set(sessionId, saved);
+        this.#projections.onContext?.(sessionId, saved);
+        this.#onStateChange?.(sessionId);
+      }),
+      program.on("session.nativeChildrenUpdated", (params) => {
+        if (this.#program !== program) {
+          return;
+        }
+        const connGen = readNum(params, "connGen");
+        if (
+          connGen !== null &&
+          this.#connGen > 0 &&
+          connGen !== this.#connGen
+        ) {
+          return;
+        }
+        const sessionId = readStr(params, "sessionId");
+        if (sessionId === null) {
+          return;
+        }
+        const children = parseBloodNativeChildren(params.children);
+        if (children.length > 0) {
+          this.#projections.onNativeChildren?.(sessionId, children);
+        }
+        this.#onStateChange?.(sessionId);
+      }),
+      program.on("session.goalUpdated", (params) => {
+        if (this.#program !== program) {
+          return;
+        }
+        const connGen = readNum(params, "connGen");
+        if (
+          connGen !== null &&
+          this.#connGen > 0 &&
+          connGen !== this.#connGen
+        ) {
+          return;
+        }
+        const sessionId = readStr(params, "sessionId");
+        if (sessionId === null) {
+          return;
+        }
+        this.#goals.set(sessionId, parseBloodGoal(params.goal));
+        this.#onStateChange?.(sessionId);
       }),
       program.on("session.approvalRequest", (params) => {
         if (this.#program !== program) {
@@ -821,6 +1409,10 @@ export class BloodSessionClient {
         this.#managed.delete(hostId);
         this.#finishRecovery(hostId, new Error(reason));
         this.#pendingApprovals.delete(hostId);
+        this.#settleAllHeldWaiters(hostId, {
+          end: { status: "failed", error: `session closed: ${reason}` },
+          rows: [],
+        });
         this.#onStateChange?.(hostId);
         this.#resolveTurnWaiters(hostId, {
           turnId: "",
@@ -866,6 +1458,18 @@ export class BloodSessionClient {
       }
     }
     this.#waiters.clear();
+    for (const [id, map] of this.#heldWaiters) {
+      for (const hold of map.values()) {
+        hold.offAsk?.();
+        hold.onAsk?.(null);
+        hold.resolve({
+          end: { status: "aborted" },
+          detached: options?.hostStopping === true,
+          rows: [],
+        });
+      }
+      this.#heldWaiters.delete(id);
+    }
     for (const id of this.#failedSessions.keys()) {
       this.#finishRecovery(id, disconnectError);
     }
@@ -934,7 +1538,8 @@ export class BloodSessionClient {
           ?.launch;
         if (
           saved?.profileId === (launch.profile?.id ?? null) &&
-          (saved.restriction === "leader") === (launch.restricted === true)
+          (saved.restriction === "leader") === (launch.restricted === true) &&
+          saved.supportsResume === true
         ) {
           resumeNativeId = record.nativeId;
         }
@@ -1013,9 +1618,11 @@ export class BloodSessionClient {
     if (nativeId === null || nativeId === "") {
       throw new Error("Blood broker session.start missing sessionId");
     }
+    const caps = parseBloodCapabilities(rawStarted.capabilities);
     this.#records.saveLaunch(record, nativeId, lastSeq, {
       profileId: options.profile?.id ?? null,
       runtime: record.runtime,
+      supportsResume: caps.resume,
       additionalDirectories: [],
       disallowedTools: [],
       ...(options.restricted === true ? { restriction: "leader" } : {}),
@@ -1025,6 +1632,7 @@ export class BloodSessionClient {
       nativeId,
       profileId: options.profile?.id ?? null,
       restricted: options.restricted === true,
+      capabilities: caps,
     });
     return {
       nativeId,
@@ -1363,9 +1971,448 @@ export class BloodSessionClient {
       this.#reattachTaskRuns.delete(record.id);
       this.#running.delete(record.id);
       this.#pendingApprovals.delete(record.id);
+      this.#settleAllHeldWaiters(record.id, {
+        end: { status: "aborted" },
+        rows: [],
+      });
       this.#onStateChange?.(record.id);
     }
     return parsed;
+  }
+
+  /** Mid-turn steer into Blood `SessionEngine` (ADR-0001). Returns false when unsupported so caller falls back to queue. */
+  async steer(
+    record: SessionRecord,
+    text: string,
+    images: readonly InputImage[] = [],
+    attempt?: SteerAttempt,
+  ): Promise<boolean> {
+    if (images.length > 0 || text === "") {
+      return false;
+    }
+    const program = this.#program;
+    const nativeId = this.#nativeIdOf(record);
+    if (program === null || nativeId === null || !this.isManaged(record.id)) {
+      return false;
+    }
+    const reply: unknown = await program.control({
+      sessionId: nativeId,
+      op: "steer",
+      args: {
+        input: text,
+        ...(attempt === undefined
+          ? {}
+          : { options: { inputId: attempt.inputId } }),
+      },
+    });
+    const parsed = isPlainRecord(reply) ? reply : {};
+    const kind = readStr(parsed, "kind");
+    const reqId = readStr(parsed, "requestId");
+    if (attempt !== undefined && reqId !== null) {
+      attempt.receipt(reqId, kind === "accepted" ? "accepted" : "rejected");
+    }
+    return kind === "accepted";
+  }
+
+  /** Enqueue a held input inside Blood `SessionEngine.holds` (zero writable TS queue state). */
+  async enqueue(
+    record: SessionRecord,
+    text: string,
+    holdId: string,
+    hooks: {
+      readonly onStart?:
+        | ((start: { runFrom: number; sessionId: string }) => void)
+        | undefined;
+      readonly onAsk?: ((ask: ChatAsk | null) => void) | undefined;
+    } = {},
+    images: readonly InputImage[] = [],
+  ): Promise<HeldTurn | undefined> {
+    if (images.length > 0 || text.trim() === "") {
+      return undefined;
+    }
+    const program = this.#program;
+    const nativeId = this.#nativeIdOf(record);
+    if (program === null || nativeId === null || !this.isManaged(record.id)) {
+      return undefined;
+    }
+    let map = this.#heldWaiters.get(record.id);
+    const existing = map?.get(holdId);
+    if (existing !== undefined) {
+      return { done: existing.promise };
+    }
+    const deferred = Promise.withResolvers<RunOutcome>();
+    const waiter: HeldWaiter = {
+      holdId,
+      sessionId: record.id,
+      turnId: null,
+      runFrom: this.#records.get(record.id)?.lastSeq ?? record.lastSeq,
+      onStart: hooks.onStart,
+      onAsk: hooks.onAsk,
+      resolve: deferred.resolve,
+      promise: deferred.promise,
+    };
+    if (map === undefined) {
+      map = new Map();
+      this.#heldWaiters.set(record.id, map);
+    }
+    map.set(holdId, waiter);
+    try {
+      const reply: unknown = await program.control({
+        sessionId: nativeId,
+        op: "queue",
+        args: { input: text, options: { inputId: holdId } },
+      });
+      const parsed = isPlainRecord(reply) ? reply : {};
+      if (readStr(parsed, "kind") !== "accepted") {
+        this.#dropHeldWaiter(record.id, holdId, {
+          end: { status: "aborted" },
+          rows: [],
+        });
+        return undefined;
+      }
+      const startedTurn = readStr(parsed, "turnId");
+      if (readBool(parsed, "started") === true && startedTurn !== null) {
+        waiter.turnId = startedTurn;
+        waiter.runFrom =
+          this.#records.get(record.id)?.lastSeq ?? record.lastSeq;
+        this.#running.set(record.id, startedTurn);
+        if (waiter.onAsk !== undefined && waiter.offAsk === undefined) {
+          const onAsk = waiter.onAsk;
+          waiter.offAsk = this.onApproval(record.id, (req) => {
+            onAsk(bloodApprovalToChatAsk(req));
+          });
+        }
+        waiter.onStart?.({ runFrom: waiter.runFrom, sessionId: record.id });
+      }
+      return { done: waiter.promise };
+    } catch {
+      this.#dropHeldWaiter(record.id, holdId, {
+        end: { status: "aborted" },
+        rows: [],
+      });
+      return undefined;
+    }
+  }
+
+  /** Withdraw an unstarted hold from Blood `SessionEngine.holds`. */
+  async withdrawHold(record: SessionRecord, holdId: string): Promise<boolean> {
+    const program = this.#program;
+    const nativeId = this.#nativeIdOf(record);
+    if (program === null || nativeId === null || !this.isManaged(record.id)) {
+      return false;
+    }
+    try {
+      const reply: unknown = await program.control({
+        sessionId: nativeId,
+        op: "withdraw",
+        args: { value: holdId },
+      });
+      const parsed = isPlainRecord(reply) ? reply : {};
+      if (readStr(parsed, "kind") !== "accepted") {
+        return false;
+      }
+      this.#dropHeldWaiter(record.id, holdId, {
+        end: { status: "aborted" },
+        rows: [],
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Attempt immediate delivery of a held input on Blood `SessionEngine`. */
+  async sendHeld(record: SessionRecord, holdId: string): Promise<HeldLanding> {
+    const program = this.#program;
+    const nativeId = this.#nativeIdOf(record);
+    if (program === null || nativeId === null || !this.isManaged(record.id)) {
+      return "rejected";
+    }
+    try {
+      const reply: unknown = await callExtensionRpc(
+        program,
+        "session.control",
+        {
+          sessionId: nativeId,
+          op: "sendHeld",
+          args: { value: holdId },
+        },
+      );
+      const parsed = isPlainRecord(reply) ? reply : {};
+      const landed = readStr(parsed, "landed");
+      if (landed === "steered") {
+        this.#dropHeldWaiter(record.id, holdId, {
+          end: { status: "aborted" },
+          rows: [],
+        });
+        return "steered";
+      }
+      if (landed === "prompted" || landed === "queued") {
+        return landed;
+      }
+      return "rejected";
+    } catch {
+      return "rejected";
+    }
+  }
+
+  /** Run compaction through Blood `SessionEngine` (`SessionContextState.compact_now`). */
+  async compact(
+    record: SessionRecord,
+    text: string,
+    launch: BloodSessionStartOptions,
+    hooks?: {
+      readonly go?: (() => boolean) | undefined;
+      readonly onStart?:
+        | ((start: { runFrom: number; sessionId: string }) => void)
+        | undefined;
+    },
+  ): Promise<RunOutcome & { record: SessionRecord }> {
+    let active = this.#records.get(record.id) ?? record;
+    if (hooks?.go?.() === false) {
+      return { end: { status: "aborted" }, rows: [], record: active };
+    }
+    if (!this.#canReuse(active, launch)) {
+      await this.ensureSession(active, launch);
+      active = this.#records.get(record.id) ?? active;
+      if (hooks?.go?.() === false) {
+        return { end: { status: "aborted" }, rows: [], record: active };
+      }
+    }
+    const program = this.#requireProgram();
+    const nativeId = this.#nativeIdOf(active);
+    if (nativeId === null) {
+      throw new Error(`Session ${active.id} has no nativeId`);
+    }
+    const runFrom = active.lastSeq;
+    hooks?.onStart?.({ runFrom, sessionId: active.id });
+    const reply: unknown = await program.control({
+      sessionId: nativeId,
+      op: "compact",
+    });
+    void text;
+    const parsed = isPlainRecord(reply) ? reply : {};
+    const kind = readStr(parsed, "kind");
+    const saved = parseBloodContextSaved(parsed.context);
+    if (saved !== null) {
+      this.#contexts.set(active.id, saved);
+      this.#projections.onContext?.(active.id, saved);
+    }
+    this.#onStateChange?.(active.id);
+    const updated = this.#records.get(record.id) ?? active;
+    if (kind === "compacted" || kind === "accepted") {
+      return { end: { status: "completed" }, rows: [], record: updated };
+    }
+    return {
+      end: {
+        status: "failed",
+        error: readStr(parsed, "reason") ?? "compact rejected",
+      },
+      rows: [],
+      record: updated,
+    };
+  }
+
+  /** Set the Blood session's native goal (`goalSet`). */
+  async setGoal(
+    record: SessionRecord,
+    options: {
+      readonly objective: string;
+      readonly status?: string | undefined;
+      readonly tokenBudget?: number | undefined;
+    },
+  ): Promise<boolean> {
+    const objective = options.objective.trim();
+    const program = this.#program;
+    const nativeId = this.#nativeIdOf(record);
+    if (
+      objective === "" ||
+      program === null ||
+      nativeId === null ||
+      !this.isManaged(record.id)
+    ) {
+      return false;
+    }
+    const status = (options.status?.trim() ?? "") || undefined;
+    const budget = options.tokenBudget;
+    const tokenBudget =
+      typeof budget === "number" && Number.isInteger(budget) && budget > 0
+        ? budget
+        : undefined;
+    try {
+      const reply: unknown = await program.control({
+        sessionId: nativeId,
+        op: "goalSet",
+        args: {
+          options: {
+            objective,
+            ...(status === undefined ? {} : { status }),
+            ...(tokenBudget === undefined ? {} : { tokenBudget }),
+          },
+        },
+      });
+      const parsed = isPlainRecord(reply) ? reply : {};
+      if (readStr(parsed, "kind") !== "accepted") {
+        return false;
+      }
+      this.#goals.set(record.id, parseBloodGoal(parsed.goal) ?? { objective });
+      this.#onStateChange?.(record.id);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Read the Blood session's current native goal (`goalRead`). */
+  async readGoal(record: SessionRecord): Promise<BloodGoalState | null> {
+    const program = this.#program;
+    const nativeId = this.#nativeIdOf(record);
+    if (program === null || nativeId === null || !this.isManaged(record.id)) {
+      return null;
+    }
+    try {
+      const reply: unknown = await program.control({
+        sessionId: nativeId,
+        op: "goalRead",
+      });
+      const parsed = isPlainRecord(reply) ? reply : {};
+      const goal = parseBloodGoal(parsed.goal);
+      this.#goals.set(record.id, goal);
+      return goal;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Clear the Blood session's native goal (`goalClear`). */
+  async clearGoal(record: SessionRecord): Promise<boolean> {
+    const program = this.#program;
+    const nativeId = this.#nativeIdOf(record);
+    if (program === null || nativeId === null || !this.isManaged(record.id)) {
+      return false;
+    }
+    try {
+      const reply: unknown = await program.control({
+        sessionId: nativeId,
+        op: "goalClear",
+      });
+      const parsed = isPlainRecord(reply) ? reply : {};
+      if (readStr(parsed, "kind") !== "accepted") {
+        return false;
+      }
+      this.#goals.set(record.id, null);
+      this.#onStateChange?.(record.id);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Execute `/goal [clear | <objective>]` against Blood `SessionEngine`. */
+  async goalCommand(
+    record: SessionRecord,
+    rest: string,
+  ): Promise<{ controlText: string } | { objective: string }> {
+    const trimmed = rest.trim();
+    if (trimmed === "") {
+      const current = await this.readGoal(record);
+      return {
+        controlText:
+          current === null
+            ? "No active goal."
+            : `Goal: ${current.objective}${current.status !== undefined ? ` (${current.status})` : ""}`,
+      };
+    }
+    if (trimmed.toLowerCase() === "clear") {
+      const cleared = await this.clearGoal(record);
+      return {
+        controlText: cleared ? "Goal cleared." : "No active goal to clear.",
+      };
+    }
+    await this.setGoal(record, { objective: trimmed });
+    return { objective: trimmed };
+  }
+
+  /** Stop one running native child task on Blood `SessionChildren`. */
+  async stopTask(record: SessionRecord, taskId: string): Promise<boolean> {
+    const program = this.#program;
+    const nativeId = this.#nativeIdOf(record);
+    if (program === null || nativeId === null || !this.isManaged(record.id)) {
+      return false;
+    }
+    try {
+      const reply: unknown = await program.control({
+        sessionId: nativeId,
+        op: "stopTask",
+        args: { value: taskId },
+      });
+      const parsed = isPlainRecord(reply) ? reply : {};
+      return readStr(parsed, "kind") === "accepted";
+    } catch {
+      return false;
+    }
+  }
+
+  /** Query Blood Broker `session.commands` directly (live session authoritative, else Blood 128-entry LRU cache). */
+  async queryCommands(options: {
+    readonly sessionId?: string | null | undefined;
+    readonly nativeId?: string | null | undefined;
+    readonly machineId?: string | undefined;
+    readonly runtimeId: string;
+    readonly cwd: string;
+  }): Promise<{
+    readonly commands: readonly CommandEntry[] | undefined;
+    readonly live: boolean;
+  }> {
+    const program = this.#requireProgram();
+    const nativeId =
+      options.nativeId ??
+      (options.sessionId !== undefined && options.sessionId !== null
+        ? (this.#records.get(options.sessionId)?.nativeId ?? null)
+        : null);
+    const raw: unknown = await callExtensionRpc(program, "session.commands", {
+      ...(nativeId === null ? {} : { sessionId: nativeId }),
+      machineId: options.machineId ?? "local",
+      runtimeId: options.runtimeId,
+      cwd: options.cwd,
+    });
+    if (!isPlainRecord(raw)) {
+      return { commands: undefined, live: false };
+    }
+    return {
+      commands: parseBloodCommands(raw.commands),
+      live: readBool(raw, "live") === true,
+    };
+  }
+
+  /** Ask Blood `session_plan_recovery` to classify live reattach, replay gap, run resumption, or log-only interrupted state. */
+  async planRecovery(
+    record: SessionRecord,
+    options?: {
+      readonly runtimeSupportsResume?: boolean | undefined;
+      readonly persistedRemoteSeq?: number | null | undefined;
+    },
+  ): Promise<BloodRecoveryPlan> {
+    const program = this.#requireProgram();
+    const persisted = this.#records.get(record.id);
+    const saved = this.#records.readPersistedContext(record.id).sources?.launch;
+    const supportsResume =
+      options?.runtimeSupportsResume ?? saved?.supportsResume === true;
+    const nativeId = record.nativeId;
+    const remoteSeq =
+      options?.persistedRemoteSeq !== undefined
+        ? options.persistedRemoteSeq
+        : (record.remoteSeq ?? persisted?.remoteSeq ?? null);
+    const raw: unknown = await callExtensionRpc(
+      program,
+      "session.planRecovery",
+      {
+        ...(nativeId === null ? {} : { nativeId }),
+        ...(remoteSeq === null ? {} : { persistedRemoteSeq: remoteSeq }),
+        runtimeSupportsResume: supportsResume,
+      },
+    );
+    return parseBloodRecoveryPlan(raw);
   }
 
   /**
@@ -1443,7 +2490,34 @@ export class BloodSessionClient {
       nativeId,
       profileId: saved.profileId,
       restricted: saved.restriction === "leader",
+      capabilities: parseBloodCapabilities(attached.capabilities),
     });
+    this.#goals.set(persisted.id, parseBloodGoal(attached.goal));
+    const attachedTitle = readStr(attached, "title");
+    if (attachedTitle !== null && attachedTitle.trim() !== "") {
+      this.#titles.set(persisted.id, attachedTitle.trim());
+      this.#projections.onTitle?.(persisted.id, attachedTitle.trim());
+    }
+    const attachedCommands = parseBloodCommands(attached.commands);
+    if (attachedCommands !== undefined) {
+      this.#rememberCommands(
+        persisted.id,
+        "local",
+        persisted.runtime,
+        persisted.cwd,
+        attachedCommands,
+        new Date().toISOString(),
+      );
+    }
+    const attachedContext = parseBloodContextSaved(attached.context);
+    if (attachedContext !== null) {
+      this.#contexts.set(persisted.id, attachedContext);
+      this.#projections.onContext?.(persisted.id, attachedContext);
+    }
+    const attachedChildren = parseBloodNativeChildren(attached.nativeChildren);
+    if (attachedChildren.length > 0) {
+      this.#projections.onNativeChildren?.(persisted.id, attachedChildren);
+    }
     const turnId = readStr(attached, "turnId");
     if (turnId !== null && attached.running === true) {
       this.#running.set(persisted.id, turnId);
@@ -1470,6 +2544,36 @@ export class BloodSessionClient {
     }
     this.#onStateChange?.(persisted.id);
     return { attached, finalResult };
+  }
+
+  async resumeTask(
+    record: SessionRecord,
+    taskRunId: string,
+    onAsk?: (ask: ChatAsk | null) => void,
+  ): Promise<
+    { outcome: Promise<RunOutcome> | null } | { gone: true; why: string }
+  > {
+    const attached = await this.reattach(record, {
+      taskRunId,
+      waitForFinal: true,
+    }).catch((error: unknown) => {
+      if (
+        error instanceof RemoteRefusal &&
+        error.remoteCode === ErrorCode.unknown_session
+      ) {
+        return null;
+      }
+      throw error;
+    });
+    if (!attached) {
+      return { gone: true, why: "The broker no longer has this task." };
+    }
+    if (!attached.finalResult) {
+      return { outcome: null };
+    }
+    return {
+      outcome: this.#resumeReply(record.id, attached.finalResult, onAsk),
+    };
   }
 
   async resumeChat(
@@ -1650,6 +2754,90 @@ export class BloodSessionClient {
         }
       },
     };
+  }
+
+  #rememberCommands(
+    sessionId: string,
+    machineId: string,
+    runtime: string,
+    cwd: string,
+    commands: readonly CommandEntry[],
+    observedAt: string,
+  ): void {
+    this.#observedCommands.set(sessionId, { commands, observedAt });
+    const key = `${machineId}\u0000${runtime}\u0000${cwd}`;
+    this.#commandCache.delete(key);
+    this.#commandCache.set(key, { commands, observedAt });
+    while (this.#commandCache.size > 128) {
+      const oldest = this.#commandCache.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      this.#commandCache.delete(oldest);
+    }
+  }
+
+  #dropHeldWaiter(
+    sessionId: string,
+    holdId: string,
+    outcome: RunOutcome,
+  ): void {
+    const map = this.#heldWaiters.get(sessionId);
+    const hold = map?.get(holdId);
+    if (hold === undefined || map === undefined) {
+      return;
+    }
+    map.delete(holdId);
+    if (map.size === 0) {
+      this.#heldWaiters.delete(sessionId);
+    }
+    hold.offAsk?.();
+    hold.onAsk?.(null);
+    hold.resolve(outcome);
+  }
+
+  #resolveHeldWaiter(
+    sessionId: string,
+    turnId: string,
+    base: RunOutcome,
+  ): void {
+    const map = this.#heldWaiters.get(sessionId);
+    if (map === undefined) {
+      return;
+    }
+    for (const [holdId, hold] of map) {
+      if (hold.turnId === turnId) {
+        map.delete(holdId);
+        if (map.size === 0) {
+          this.#heldWaiters.delete(sessionId);
+        }
+        hold.offAsk?.();
+        hold.onAsk?.(null);
+        const updated = this.#records.get(sessionId);
+        const rows =
+          updated === undefined
+            ? base.rows
+            : this.#records
+                .transcript(updated)
+                .messages.filter((entry) => entry.seq > hold.runFrom)
+                .map((entry) => entry.message);
+        hold.resolve({ ...base, rows });
+        return;
+      }
+    }
+  }
+
+  #settleAllHeldWaiters(sessionId: string, outcome: RunOutcome): void {
+    const map = this.#heldWaiters.get(sessionId);
+    if (map === undefined) {
+      return;
+    }
+    this.#heldWaiters.delete(sessionId);
+    for (const hold of map.values()) {
+      hold.offAsk?.();
+      hold.onAsk?.(null);
+      hold.resolve(outcome);
+    }
   }
 
   #resolveTurnWaiters(sessionId: string, result: BloodTurnResult): void {

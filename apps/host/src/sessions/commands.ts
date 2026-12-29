@@ -130,3 +130,14 @@ export function sessionCommands(
 
   return undefined;
 }
+
+/**
+ * Parse executable slash commands emitted by Blood `SessionContextState`
+ * (`session.commandsUpdated` / `session.attach.commands` / `session.commands`).
+ * Preserves explicit `[]` (zero commands) vs `undefined` (unknown / invalid).
+ */
+export function parseBloodCommands(
+  raw: unknown,
+): readonly CommandEntry[] | undefined {
+  return parseList(raw, parseAcpCommand);
+}

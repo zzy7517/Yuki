@@ -26,7 +26,14 @@ export class SessionRecovery {
     record: SessionRecord,
     agent: AgentSnapshot,
     runId: string,
-  ): Promise<Attachment> {
+    onAsk?: (ask: ChatAsk | null) => void,
+  ): Promise<Attachment | { outcome: Promise<RunOutcome> | null }> {
+    if (
+      this.#state.blood.ready &&
+      this.#state.options.bloodLaunch?.(record, agent)
+    ) {
+      return this.#state.blood.resumeTask(record, runId, onAsk);
+    }
     const result = await this.#attach(record, agent, {
       taskRunId: runId,
       observe: false,

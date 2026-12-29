@@ -1,7 +1,9 @@
 import {
   type AgentMessage,
+  type ChatAsk,
   type MessageView,
   reviewerCommentData,
+  taskMessageMeta,
 } from "@yuki/client-contracts";
 import type { Where, TaskBriefing, Said } from "./briefing";
 import type { Execution, TurnStop } from "../conversations/execution";
@@ -362,12 +364,38 @@ export class TaskConversation {
       ) {
         return { gone: "its session was never opened" };
       }
-      const taken = await sessions.resumeTask(session, agent, run.id);
+      const taken = await sessions.resumeTask(
+        session,
+        agent,
+        run.id,
+        (ask: ChatAsk | null) => {
+          const activeReply = this.deps.engine.timeline
+            .active(conversationId)
+            .find(
+              (row) =>
+                row.agentId === agent.id &&
+                taskMessageMeta(row.data).taskRunId === run.id,
+            );
+          if (activeReply !== undefined) {
+            this.deps.engine.questions.observe(
+              conversationId,
+              activeReply.id,
+              ask,
+            );
+          }
+        },
+      );
       if ("gone" in taken) {
         await sessions.recoverUsage(session.id, run.id, agent.machineId);
         return { gone: taken.why };
       }
-      return { agent, name, session, live: taken.live, resumed: taken.outcome };
+      return {
+        agent,
+        name,
+        session,
+        ...("live" in taken ? { live: taken.live } : {}),
+        resumed: taken.outcome,
+      };
     }
     const record = sessions.ensure(
       agent,

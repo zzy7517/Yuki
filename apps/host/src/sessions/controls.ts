@@ -70,6 +70,24 @@ export class SessionControls {
     } = {},
     images: readonly InputImage[] = [],
   ): Promise<HeldTurn | undefined> {
+    const record = this.#state.records.get(recordId);
+    if (
+      record !== undefined &&
+      this.#state.blood.ready &&
+      this.#state.blood.isManaged(recordId)
+    ) {
+      if (
+        this.#state.blood.isRestricted(recordId) !==
+        this.#state.isLeader(record)
+      ) {
+        return undefined;
+      }
+      if (hooks.chat !== undefined) {
+        record.spokeIn = hooks.chat;
+      }
+      this.#state.tools.setTurn(record, hooks.chat ?? undefined, undefined);
+      return this.#state.blood.enqueue(record, text, holdId, hooks, images);
+    }
     const live = this.#state.live.get(recordId);
     if (!live || live.leader !== this.#state.isLeader(live.record)) {
       return undefined;
@@ -90,6 +108,20 @@ export class SessionControls {
 
   /** Deliver a held input now. `rejected` when it is not still waiting. */
   async sendHeld(recordId: string, holdId: string): Promise<HeldLanding> {
+    const record = this.#state.records.get(recordId);
+    if (
+      record !== undefined &&
+      this.#state.blood.ready &&
+      this.#state.blood.isManaged(recordId)
+    ) {
+      if (
+        this.#state.blood.isRestricted(recordId) !==
+        this.#state.isLeader(record)
+      ) {
+        return "rejected";
+      }
+      return this.#state.blood.sendHeld(record, holdId);
+    }
     const live = this.#state.live.get(recordId);
     if (!live || live.leader !== this.#state.isLeader(live.record)) {
       return "rejected";
@@ -100,6 +132,14 @@ export class SessionControls {
 
   /** Take a held input back before its turn starts. */
   async withdrawHold(recordId: string, holdId: string): Promise<boolean> {
+    const record = this.#state.records.get(recordId);
+    if (
+      record !== undefined &&
+      this.#state.blood.ready &&
+      this.#state.blood.isManaged(recordId)
+    ) {
+      return this.#state.blood.withdrawHold(record, holdId);
+    }
     const live = this.#state.live.get(recordId);
     if (live === undefined) {
       return false;
@@ -110,6 +150,14 @@ export class SessionControls {
 
   /** Stop one native task of an open session. */
   async stopTask(recordId: string, taskId: string): Promise<boolean> {
+    const record = this.#state.records.get(recordId);
+    if (
+      record !== undefined &&
+      this.#state.blood.ready &&
+      this.#state.blood.isManaged(recordId)
+    ) {
+      return this.#state.blood.stopTask(record, taskId);
+    }
     const live = this.#state.live.get(recordId);
     if (live === undefined) {
       return false;
@@ -153,6 +201,20 @@ export class SessionControls {
     origin?: InputOrigin,
     attempt?: SteerAttempt,
   ): Promise<boolean> {
+    const record = this.#state.records.get(recordId);
+    if (
+      record !== undefined &&
+      this.#state.blood.ready &&
+      this.#state.blood.isManaged(recordId)
+    ) {
+      if (
+        this.#state.blood.isRestricted(recordId) !==
+        this.#state.isLeader(record)
+      ) {
+        return false;
+      }
+      return this.#state.blood.steer(record, text, images, attempt);
+    }
     const live = this.#state.live.get(recordId);
     if (!live || live.leader !== this.#state.isLeader(live.record)) {
       return false;
@@ -170,6 +232,14 @@ export class SessionControls {
       tokenBudget?: number;
     },
   ): Promise<boolean> {
+    const record = this.#state.records.get(recordId);
+    if (
+      record !== undefined &&
+      this.#state.blood.ready &&
+      this.#state.blood.isManaged(recordId)
+    ) {
+      return this.#state.blood.setGoal(record, options);
+    }
     const goal = this.#state.live.get(recordId)?.session.goal;
     const objective = options.objective.trim();
     if (goal === undefined || objective === "") {
@@ -197,6 +267,14 @@ export class SessionControls {
 
   /** Clear the runtime's native goal. False when this session has none. */
   async clearGoal(recordId: string): Promise<boolean> {
+    const record = this.#state.records.get(recordId);
+    if (
+      record !== undefined &&
+      this.#state.blood.ready &&
+      this.#state.blood.isManaged(recordId)
+    ) {
+      return this.#state.blood.clearGoal(record);
+    }
     const goal = this.#state.live.get(recordId)?.session.goal;
     if (goal === undefined) {
       return false;
