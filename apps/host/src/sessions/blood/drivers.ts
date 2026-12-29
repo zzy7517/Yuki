@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import type { CommandEntry } from "@yuki/runtimes";
 import { parseBloodCommands } from "../commands";
 import { ErrorCode, type RemoteProfileRef } from "@yuki/remote-protocol";
@@ -204,7 +205,6 @@ export class BloodDrivers {
         live.scope.model === (launch.model ?? null)) &&
       live.modelOverride === (launch.modelOverride ?? null) &&
       (record.taskId === null ||
-        launch.driverProtocol !== "oar" ||
         this.acquireTaskBridge === undefined ||
         live.bridge !== undefined) &&
       live.scope.profileId === (launch.profile?.id ?? null) &&
@@ -263,14 +263,16 @@ export class BloodDrivers {
         );
       }
     }
-    const bridge =
-      options.driverProtocol === "oar"
-        ? await this.acquireTaskBridge?.(record, options.restricted === true)
-        : undefined;
+    const bridge = await this.acquireTaskBridge?.(
+      record,
+      options.restricted === true,
+    );
     try {
       if (
         bridge !== undefined &&
-        !program.hello.capabilities.includes("session.taskMcpV1")
+        !program.hello.capabilities.includes(
+          isAcpLaunch ? "session.acpTaskMcpV1" : "session.taskMcpV1",
+        )
       ) {
         throw new Error("Blood broker cannot provide task tools");
       }
@@ -289,6 +291,14 @@ export class BloodDrivers {
         },
         blood: {
           ...(bridge === undefined ? {} : { taskMcpSocket: bridge.endpoint }),
+          ...(isAcpLaunch && bridge !== undefined
+            ? {
+                taskMcpShim: [
+                  process.execPath,
+                  fileURLToPath(new URL("task-shim.mjs", import.meta.url)),
+                ],
+              }
+            : {}),
           purpose: record.purpose,
           ...(options.driverProtocol === undefined
             ? {}

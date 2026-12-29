@@ -693,20 +693,30 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
       );
       const task1 = madeTasks.tasks[0];
       expect(task1).toBeTruthy();
-      await vi.waitFor(
-        () => {
-          expect(
-            sessions.blood.drivers.list().some((s) => s.taskId === task1?.id),
-          ).toBe(true);
-          const sid = sessions.blood.drivers
-            .list()
-            .find((s) => s.taskId === task1?.id)?.sessionId;
-          expect(sid !== undefined && !sessions.blood.isRunning(sid)).toBe(
-            true,
-          );
-        },
-        { timeout: 15_000 },
-      );
+      // Drivers are idle both before the first prompt and after settlement.
+      const settledTaskSession = async (taskId: string) => {
+        const entry = await vi.waitFor(
+          () => {
+            expect(
+              host.store.value(
+                "SELECT status FROM task_run WHERE task_id = ?",
+                taskId,
+              ),
+            ).toBe("completed");
+            const driver = sessions.blood.drivers
+              .list()
+              .find((s) => s.taskId === taskId);
+            if (!driver) {
+              throw new Error("Missing settled task driver");
+            }
+            expect(sessions.blood.isRunning(driver.sessionId)).toBe(false);
+            return driver;
+          },
+          { timeout: 15_000 },
+        );
+        return entry.sessionId;
+      };
+      await settledTaskSession(String(task1?.id));
       sessions.letGoTask(String(task1?.id));
       await expectZeroBloodSessions();
 
@@ -726,20 +736,7 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
       );
       const task2 = madeTasks2.tasks[0];
       expect(task2).toBeTruthy();
-      let task2SessionId = "";
-      await vi.waitFor(
-        () => {
-          const entry = sessions.blood.drivers
-            .list()
-            .find((s) => s.taskId === task2?.id);
-          expect(entry).toBeTruthy();
-          expect(
-            entry !== undefined && !sessions.blood.isRunning(entry.sessionId),
-          ).toBe(true);
-          task2SessionId = entry?.sessionId ?? "";
-        },
-        { timeout: 15_000 },
-      );
+      const task2SessionId = await settledTaskSession(String(task2?.id));
       // Simulate SQLite ON DELETE CASCADE removing the session row BEFORE forgetTask runs.
       host.store.run("DELETE FROM task WHERE id = ?", String(task2?.id));
       expect(sessions.get(task2SessionId)).toBeUndefined();

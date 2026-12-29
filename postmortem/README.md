@@ -238,3 +238,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 187  | 2026-12-30 | [独立主机静默丢弃授权与工具列表中的无效项](187-standalone-string-arrays.md)                                                            | Wave 6 验收       |
 | 188  | 2026-12-30 | [独立主机遗漏自动调度且可能串用计划结果](188-standalone-schedule-ownership.md)                                                         | Wave 6 验收       |
 | 189  | 2026-12-30 | [仅设置自定义 ACP 命令时计划与聊天选择了不同驱动](189-schedule-runtime-selection.md)                                                   | Wave 6 验收       |
+| 190  | 2026-12-30 | [原生 ACP 任务未收到所属会话的 Yuki 工具](190-acp-task-tool-bridge.md)                                                                 | Wave 6 验收       |

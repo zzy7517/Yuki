@@ -580,7 +580,7 @@ priv fn api_open_live_session(
     schedule_id: Option<str>,
     schedule_run_id: Option<str>,
     now_ms: i64,
-) -> HostLiveSession needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> HostLiveSession needs { std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
     if row.last_seq > 0 && row.native_id.is_none() {
         fail ServerError.InvalidArg { detail: "cannot resume session without native id" }
     }
@@ -1139,7 +1139,7 @@ priv fn api_start_acp_turn(
     schedule_id: Option<str>,
     schedule_run_id: Option<str>,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } {
     let sid = session_row.id.clone()
     let live_opt: Option<HostLiveSession> = match move rt_take_session(mut rt, sid) {
         .Some(existing) => {

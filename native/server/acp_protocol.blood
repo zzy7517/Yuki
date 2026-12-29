@@ -1240,7 +1240,11 @@ pub fn AcpSessionMachine.plan_open_request(
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
     w.field_str("cwd",req.cwd)
-    w.field_raw("mcpServers","[]") ?? ()
+    let servers = match acp_json_opt_field(opts,"mcpServers") {
+        .Some(entries) => ext_raw(entries),
+        .None => "[]",
+    }
+    w.field_raw("mcpServers",servers) ?? ()
     if acp_json_opt_str(opts,"forkNativeId") is .Some(source) {
         if !m.capabilities.fork || source.is_empty() || req.resume_native_id.is_some() {
             fail ServerError.InvalidArg { detail: "invalid or unsupported fork" }

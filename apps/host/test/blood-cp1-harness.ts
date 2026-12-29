@@ -160,6 +160,7 @@ export interface HostHarness {
 
 export class Cp1Sandbox {
   readonly #dirs: string[] = [];
+  readonly #sessions: Sessions[] = [];
   readonly #daemons: LocalDaemon[] = [];
   readonly #dbs: ReturnType<typeof openDatabase>[] = [];
   readonly #pids = new Set<number>();
@@ -238,6 +239,11 @@ export class Cp1Sandbox {
         now,
       );
       store.run(
+        "INSERT OR IGNORE INTO conversation (id, kind, name, project_id, task_id, created_at, updated_at) VALUES ('conv-task-1', 'group', 'CP1 Task', 'proj-1', 'task-1', ?, ?)",
+        now,
+        now,
+      );
+      store.run(
         "INSERT OR IGNORE INTO task_run (id, task_id, status, created_at) VALUES (?, ?, ?, ?)",
         "task-run-1",
         "task-1",
@@ -271,6 +277,35 @@ export class Cp1Sandbox {
       origPush(target);
     };
     const sessions = new Sessions(store, {
+      conversationTools: async (_agent, chat) => {
+        const { SessionToolServers } = await import(
+          "../src/tasks/session-tools"
+        );
+        const taskTools = new SessionToolServers(() => ({
+          tiers: [],
+          prompt: "",
+        }));
+        return taskTools.serve({
+          worker: true,
+          artifacts: false,
+          roundBudget: undefined,
+          extra: undefined,
+          tools: [
+            {
+              name: "get_task",
+              description: "Read this execution chat's task title",
+              inputSchema: { type: "object", properties: {} },
+              handler: () =>
+                String(
+                  store.value(
+                    "SELECT title FROM task JOIN conversation ON task.id = conversation.task_id WHERE conversation.id = ?",
+                    chat,
+                  ),
+                ),
+            },
+          ],
+        });
+      },
       wire,
       primary: { id: "primary-blood-cp1" },
       runtimes: offered({
@@ -308,10 +343,14 @@ export class Cp1Sandbox {
         warnings.push(msg);
       },
     });
+    this.#sessions.push(sessions);
     return { db, store, daemon, sessions, wire, warnings, pushCount };
   }
 
   async cleanup(): Promise<void> {
+    for (const sessions of this.#sessions.splice(0)) {
+      await sessions.closeAll();
+    }
     for (const d of this.#daemons.splice(0)) {
       await d.stopBroker(true).catch(() => undefined);
       d.detach();
@@ -352,14 +391,17 @@ export function insertSessionRow(
   },
 ): SessionRecord {
   const now = Date.now();
+  // Migration 0031 moved the task link from session to its execution chat.
+  const chat =
+    opts.purpose === "task" ? "conv-task-1" : (opts.conversationId ?? null);
   store.run(
     "INSERT INTO session (id, agent_id, conversation_id, project_id, task_id, purpose, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0)",
     opts.id,
     opts.agentId,
-    opts.conversationId ?? null,
+    chat,
     "proj-1",
-    opts.taskId ?? null,
-    opts.purpose,
+    null,
+    "chat",
     opts.runtime,
     null,
     opts.cwd,
@@ -370,10 +412,10 @@ export function insertSessionRow(
   return {
     id: opts.id,
     agentId: opts.agentId,
-    conversationId: opts.conversationId ?? null,
+    conversationId: chat,
     projectId: "proj-1",
     taskId: opts.taskId ?? null,
-    purpose: opts.purpose,
+    purpose: "chat",
     runtime: opts.runtime,
     nativeId: null,
     nativeSessionFile: null,

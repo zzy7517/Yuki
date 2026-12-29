@@ -1068,6 +1068,7 @@ priv fn broker_capabilities_json(mut w: std.json.Writer) {
     w.str("session.driverConfigV1")
     w.str("session.acpEnvV1")
     w.str("session.taskMcpV1")
+    w.str("session.acpTaskMcpV1")
     w.str("session.commitBatchV1")
     w.str("session.commitAck")
     w.str("session.planRecovery")
@@ -1842,12 +1843,6 @@ priv fn broker_handle_session_start(
     // Native ACP session. The configured adapter is the only child entry point.
     // =========================================================================
     if is_acp {
-        if task_mcp.is_some() {
-            broker_send_error(mut state, mut client, req_id, BrokerRpcError {
-                code: BROKER_ERR_BAD_REQUEST, message: "Task MCP requires OAR", data_json: .None,
-            })
-            return
-        }
         if env_pairs_err is .Some(emsg) {
             broker_send_error(mut state, mut client, req_id, BrokerRpcError {
                 code: BROKER_ERR_BAD_REQUEST,
@@ -1901,6 +1896,28 @@ priv fn broker_handle_session_start(
             },
         }
         let cwd_str = cwd.clone() ?? ""
+        let shim: Vec<str> = []
+        let link: Option<str> = .None
+        if task_mcp is .Some(endpoint) {
+            let .Some(bopts) = acp_json_opt_field(params,"blood") else { return }
+            let .Ok(.Some(args)) = broker_parse_strict_str_array(bopts,"taskMcpShim") else {
+                broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                    code: BROKER_ERR_BAD_REQUEST, message: "Missing task MCP shim", data_json: .None,
+                })
+                return
+            }
+            let path = std.path.join(state.paths.run_dir, "m${state.pid}-${state.next_instance_id}")
+            state.next_instance_id += 1
+            if args.is_empty() || endpoint.is_empty() || (try std.sys.Fs.symlink(endpoint, path)) is .Err(_) {
+                broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                    code: BROKER_ERR_RUNTIME_ERROR, message: "Could not bind task tools", data_json: .None,
+                })
+                return
+            }
+            shim = move args
+            shim.push(path.clone())
+            link = .Some(path)
+        }
         let open_req = DriverOpenRequest {
             host_id: host_id.clone(),
             runtime_id: runtime_id.clone(),
@@ -1909,7 +1926,7 @@ priv fn broker_handle_session_start(
             model: model_opt.clone(),
             effort: effort_opt.clone(),
             open_options: match acp_json_opt_field(params,"options") {
-                .Some(opts) => acp_open_options(opts), .None => "{}",
+                .Some(opts) => acp_open_options(opts, shim), .None => acp_open_options(std.json.Cursor.new("{}"),shim),
             },
             resume_native_id: resume_native_id.clone(),
             append_system_prompt: .None,
@@ -1930,6 +1947,7 @@ priv fn broker_handle_session_start(
         let opening = match move opening_res {
             .Ok(o) => move o,
             .Err(err) => {
+                if link is .Some(path) { std.sys.Fs.remove(path) ?? () }
                 broker_send_error(
                     mut state,
                     mut client,
@@ -1943,6 +1961,7 @@ priv fn broker_handle_session_start(
                 return
             },
         }
+        opening.task_link = link
         let acp_child = broker_child_identity(opening.child_pid)
         drivers.insert_pending_acp(BrokerPendingAcpOpen {
             meta: BrokerPendingAcpMeta {
@@ -2736,6 +2755,15 @@ priv fn broker_handle_session_attach(
     }
 
     // Rebind only after the launch owner and replay cursor have been checked.
+    if !session.dead && session.driver_kind == .Acp {
+        if acp_json_opt_str(params, "taskMcpSocket") is .Some(endpoint) && !drivers.rebind_task(session_id, endpoint) {
+            state.sessions.insert(session_id.clone(), move session)
+            broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                code: BROKER_ERR_RUNTIME_ERROR, message: "Could not rebind task tools", data_json: .None,
+            })
+            return
+        }
+    }
     if !session.dead && session.driver_kind == .Oar {
         if acp_json_opt_str(params, "taskMcpSocket") is .Some(endpoint) {
             let mw = std.json.Writer.with_capacity(160)

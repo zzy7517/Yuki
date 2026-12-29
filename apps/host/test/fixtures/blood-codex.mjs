@@ -39,9 +39,10 @@ async function reportTask(server, rejoined) {
     );
     const { tools } = await call("tools/list", {});
     if (rejoined) {
-      if (tools.some((tool) => tool.name === "get_task")) {
-        appendFileSync("rejoined.txt", server.args.at(-1));
+      if (!tools.some((tool) => tool.name === "get_task")) {
+        throw new Error("Missing scoped task reader");
       }
+      appendFileSync("rejoined.txt", server.args.at(-1));
       return;
     }
     if (tools.some((tool) => tool.name === "swarm_post")) {
@@ -61,7 +62,48 @@ async function reportTask(server, rejoined) {
 }
 
 const args = process.argv.slice(2);
-if (args.includes("--version")) {
+if (args.includes("--acp")) {
+  const sessionId = crypto.randomUUID();
+  let tools = undefined;
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { method, params, id } = JSON.parse(line);
+    if (method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: { protocolVersion: 1, agentCapabilities: {} },
+      });
+    } else if (method === "session/new") {
+      appendFileSync("opens.jsonl", `${JSON.stringify({ params })}\n`);
+      [tools] = params.mcpServers;
+      if (
+        params.mcpServers.length !== 1 ||
+        tools.name !== "yuki" ||
+        tools.env.length > 0
+      ) {
+        throw new Error("Expected only the credential-free task bridge");
+      }
+      send({ jsonrpc: "2.0", id, result: { sessionId } });
+    } else if (method === "session/prompt") {
+      await reportTask(
+        tools,
+        JSON.stringify(params.prompt).includes("BLOOD_TASK_REBIND"),
+      );
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Done" },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+    }
+  }
+} else if (args.includes("--version")) {
   console.log("codex-cli 0.179.0");
 } else if (args.includes("--help")) {
   console.log("Usage: codex app-server [OPTIONS]");

@@ -201,11 +201,25 @@ pub fn AcpSessionMachine.control_response(
     [m.signal("control_result",w.finish(),now)]
 }
 
-pub fn acp_open_options(c: std.json.Cursor) -> str {
+pub fn acp_open_options(c: std.json.Cursor, task_shim: Vec<str>) -> str {
     let w = std.json.Writer.with_capacity(128)
     w.begin_object()
     for key in ["originProjectPath","forkNativeId","forkTurnId","configOptionValues"] {
         if acp_json_opt_field(c,key) is .Some(value) { w.field_raw(key,ext_raw(value)) ?? () }
+    }
+    if !task_shim.is_empty() {
+        w.key("mcpServers")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("name","yuki")
+        w.field_str("command",task_shim[0])
+        w.key("args")
+        w.begin_array()
+        for i in 1..task_shim.len() { w.str(task_shim[i]) }
+        w.end_array()
+        w.field_raw("env","[]") ?? ()
+        w.end_object()
+        w.end_array()
     }
     w.end_object()
     w.finish()

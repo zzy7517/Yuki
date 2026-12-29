@@ -6,6 +6,7 @@ namespace yuki_server
 pub struct AcpClient {
     pub host_id: str
     pub child_pid: u32
+    pub task_link: Option<str>
     pub machine: AcpSessionMachine
     pub stderr_buf: AcpRedactedStderr
     pub exited: bool
@@ -99,6 +100,7 @@ pub enum AcpOpenStep {
 pub struct AcpOpening {
     pub host_id: str
     pub child_pid: u32
+    pub task_link: Option<str>
     pub deadline_ns: u64
     priv child: std.sys.IoChild
     priv stdout_buf: std.bytes.Bytes
@@ -268,6 +270,7 @@ pub fn AcpOpening.start(
 
     AcpOpening {
         host_id: req.host_id.clone(),
+        task_link: .None,
         child_pid,
         deadline_ns,
         child,
@@ -289,7 +292,8 @@ pub fn AcpOpening.start(
 pub fn AcpOpening.abort(
     move opening: AcpOpening,
     mut registry: DriverRegistry,
-) needs { std.sys.Process, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if opening.task_link is .Some(path) { std.sys.Fs.remove(path) ?? () }
     let AcpOpening {
         host_id,
         child_pid,
@@ -319,7 +323,7 @@ pub fn AcpOpening.poll(
     move opening: AcpOpening,
     mut registry: DriverRegistry,
     wait_ns: u64,
-) -> AcpOpenStep needs { std.sys.Process, std.sys.Clock } {
+) -> AcpOpenStep needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let first_read = true
     let reads_done: u64 = 0
     let frames_done: u64 = 0
@@ -528,6 +532,7 @@ pub fn AcpOpening.poll(
             let AcpOpening {
                 host_id,
                 child_pid,
+                task_link,
                 deadline_ns: _,
                 child,
                 stdout_buf,
@@ -545,10 +550,12 @@ pub fn AcpOpening.poll(
                 child.abort()
                 let _ = wait_pid_gone(child_pid, 1000)
                 let _ = registry.release(host_id)
+                if task_link is .Some(path) { std.sys.Fs.remove(path) ?? () }
                 return .Failed { error: ServerError.Assertion { detail: "missing ACP session machine on ready" } }
             }
             let _ = registry.activate(host_id, native_id)
             let client = AcpClient {
+                task_link,
                 host_id,
                 child_pid,
                 machine,
@@ -578,7 +585,7 @@ pub fn AcpClient.spawn(
     program: str,
     args: Vec<str>,
     timeout_ms: u64,
-) -> (AcpClient, Vec<DriverEvent>) needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> (AcpClient, Vec<DriverEvent>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
     let opening = AcpOpening.start(mut registry, req, program, args, timeout_ms)?
     loop {
         let now = std.sys.Clock.now()
@@ -935,7 +942,8 @@ pub fn AcpClient.cancel_and_reap(
     mut registry: DriverRegistry,
     status_label: str,
     grace_ms: u64,
-) -> (DriverCancelReceipt, Vec<DriverEvent>) needs { std.sys.Process, std.sys.Clock } {
+) -> (DriverCancelReceipt, Vec<DriverEvent>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if client.task_link is .Some(path) { std.sys.Fs.remove(path) ?? () }
     let AcpClient {
         host_id,
         child_pid,
@@ -1115,7 +1123,7 @@ priv fn acp_parse_open_params(params_raw: str) -> (DriverOpenRequest, str, Vec<s
         additional_directories: add_dirs,
         model,
         effort,
-        open_options: acp_open_options(doc),
+        open_options: acp_open_options(doc, []),
         resume_native_id,
         append_system_prompt,
         user_questions,
@@ -1246,6 +1254,7 @@ pub fn acp_run_cli(
 ) -> u8 needs {
     std.sys.Clock,
     std.sys.Poll,
+    std.sys.Fs,
     std.sys.Process,
     std.sys.Stdio,
 } {

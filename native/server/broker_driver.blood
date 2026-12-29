@@ -107,10 +107,25 @@ pub fn BrokerDrivers.take_acp(mut d: BrokerDrivers, session_id: str) -> Option<A
     move found
 }
 
+/// ACP keeps its stdio server across Host replacement. Redirect future calls
+/// only after the ordinary session.attach identity and cursor checks pass.
+pub fn BrokerDrivers.rebind_task(d: BrokerDrivers, session_id: str, endpoint: str) -> bool needs { std.sys.Fs } {
+    for i in 0..d.acp.len() {
+        if d.acp[i].session_id != session_id { continue }
+        let .Some(link) = d.acp[i].client.task_link else { return false }
+        let stage = "$link.next"
+        if (try std.sys.Fs.symlink(endpoint, stage)) is .Err(_) { return false }
+        if (try std.sys.Fs.rename(stage, link)) is .Ok(_) { return true }
+        std.sys.Fs.remove(stage) ?? ()
+        return false
+    }
+    false
+}
+
 pub fn BrokerDrivers.shutdown_all(
     move d: BrokerDrivers,
     mut registry: DriverRegistry,
-) needs { std.sys.Process, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let BrokerDrivers { acp, pending_acp, oar_adapter } = move d
     for entry in move acp {
         let cli = unwrap_live_acp(move entry)

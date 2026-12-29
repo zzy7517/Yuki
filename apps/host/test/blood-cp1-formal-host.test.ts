@@ -116,9 +116,9 @@ describe.skipIf(process.platform === "win32")(
       }
     }, 60_000);
 
-    bloodTest(
-      "Blood OAR task opens with its model override, posts to Swarm and reports through its private MCP bridge",
-      async () => {
+    bloodTest.each(["oar", "acp"] as const)(
+      "Blood %s task opens with its model override, posts to Swarm and reports through its private MCP bridge",
+      async (mode) => {
         const dir = mkdtempSync(join(tmpdir(), "yuki-oar-task-"));
         const cwd = join(dir, "project");
         mkdirSync(cwd);
@@ -145,6 +145,12 @@ describe.skipIf(process.platform === "win32")(
             backend: "blood",
             bloodServerBin,
             loginShell: false,
+            runtimeAdapters: {
+              mode,
+              overrides: {
+                codex: { command: process.execPath, args: [cli, "--acp"] },
+              },
+            },
             root: join(dir, "broker"),
           },
         });
@@ -197,7 +203,7 @@ describe.skipIf(process.platform === "win32")(
             ["completed", "failed", "interrupted"].includes(
               String(run()?.status),
             ),
-          "OAR task settled",
+          "Blood task settled",
         );
         const sessions = host.product.sessions;
         const sessionId = String(run()?.session_id);
@@ -238,6 +244,11 @@ describe.skipIf(process.platform === "win32")(
         const endpoint = readFileSync(join(record.cwd, "rejoined.txt"), "utf8");
         expect(existsSync(endpoint)).toBe(true);
         expect(opens()).toHaveLength(1);
+        if (mode === "acp") {
+          await sessions.blood.dispose(record);
+          expect(existsSync(endpoint)).toBe(false);
+          return;
+        }
         const switched = requirePresent(
           await sessions.ensureBloodSession(record, {
             ...agent,
