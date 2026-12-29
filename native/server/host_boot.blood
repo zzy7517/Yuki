@@ -4,6 +4,8 @@ priv const HOST_TOKEN_LISTENER: u64 = 9_223_372_036_854_775_820
 priv const HOST_TOKEN_SIGNAL: u64 = 9_223_372_036_854_775_821
 priv const HOST_HTTP_MAX_REQ_BYTES: u64 = 65_536
 priv const HOST_HTTP_READ_CHUNK: u64 = 8_192
+priv const HOST_HTTP_MAX_CONNS: u64 = 64
+priv const HOST_HTTP_DEFAULT_TIMEOUT_MS: u64 = 5_000
 
 /// Configuration for the minimal standalone N7 Blood Host (`yuki-server host`).
 pub struct HostBootConfig {
@@ -11,6 +13,7 @@ pub struct HostBootConfig {
     pub migrations_dir: str
     pub port: u16
     pub ready_file: Option<str>
+    pub http_timeout_ms: u64 = HOST_HTTP_DEFAULT_TIMEOUT_MS
 }
 
 priv struct HostHttpConn {
@@ -18,14 +21,16 @@ priv struct HostHttpConn {
     outbox: std.bytes.Bytes
     handled: bool
     peer_eof: bool
+    last_activity_ns: u64
 }
 
-priv fn HostHttpConn.new() -> HostHttpConn {
+priv fn HostHttpConn.new(now_ns: u64) -> HostHttpConn {
     HostHttpConn {
         inbox: std.bytes.Bytes.with_capacity(2048),
         outbox: std.bytes.Bytes.with_capacity(2048),
         handled: false,
         peer_eof: false,
+        last_activity_ns: now_ns,
     }
 }
 
@@ -158,35 +163,82 @@ priv fn host_eq_ignore_case(a: str, b: str) -> bool {
     true
 }
 
-priv fn host_extract_content_length(headers_text: str) -> Result<u64, ServerError> {
+priv enum HostHeaderParse {
+    Ok { content_len: u64 }
+    BadRequest { detail: str }
+    NotImplemented { detail: str }
+}
+
+priv fn host_is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn host_validate_headers(headers_text: str) -> HostHeaderParse {
     let len = headers_text.len()
+    // Skip request line (validated separately).
     let pos: u64 = 0
+    while pos < len && headers_text.byte(pos) != '\n' {
+        pos += 1
+    }
+    if pos < len {
+        pos += 1
+    }
+    let seen_cl = false
+    let content_len: u64 = 0
     while pos < len {
         let end = pos
         while end < len && headers_text.byte(end) != '\n' {
             end += 1
         }
         let line_end = if end > pos && headers_text.byte(end - 1) == '\r' { end - 1 } else { end }
+        if line_end == pos {
+            pos = end + 1
+            continue
+        }
         let colon = pos
         while colon < line_end && headers_text.byte(colon) != ':' {
             colon += 1
         }
-        if colon < line_end {
-            let name = host_sub(headers_text, pos, colon).trim()
-            if host_eq_ignore_case(name, "content-length") {
-                let raw_val = host_sub(headers_text, colon + 1, line_end).trim()
-                return try {
-                    .Ok(std.num.parse_u64(raw_val)?)
-                } catch {
-                    std.Malformed { .. } | std.Overflow { .. } => .Err(ServerError.Framing {
-                        detail: "invalid Content-Length header",
-                    }),
-                }
+        if colon == pos || colon >= line_end {
+            return .BadRequest { detail: "malformed HTTP header line" }
+        }
+        let name = host_sub(headers_text, pos, colon).trim()
+        if name.is_empty() {
+            return .BadRequest { detail: "empty HTTP header name" }
+        }
+        let raw_val = host_sub(headers_text, colon + 1, line_end).trim()
+        if host_eq_ignore_case(name, "transfer-encoding") {
+            return .NotImplemented { detail: "Transfer-Encoding is not supported" }
+        }
+        if host_eq_ignore_case(name, "content-length") {
+            if seen_cl {
+                return .BadRequest { detail: "duplicate Content-Length header" }
             }
+            if !host_is_ascii_digits(raw_val) {
+                return .BadRequest { detail: "invalid Content-Length header" }
+            }
+            let parsed = try {
+                std.num.parse_u64(raw_val)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .BadRequest {
+                    detail: "Content-Length out of range",
+                },
+            }
+            seen_cl = true
+            content_len = parsed
         }
         pos = end + 1
     }
-    .Ok(0u64)
+    .Ok { content_len }
 }
 
 priv fn host_sub(text: str, start: u64, end: u64) -> str {
@@ -210,7 +262,20 @@ priv fn host_strip_query(target: str) -> str {
     target.clone()
 }
 
-priv fn host_parse_request_line(headers_text: str) -> (str, str) {
+priv fn host_is_method_token(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 'A' || c > 'Z' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn host_parse_request_line(headers_text: str) -> Option<(str, str)> {
     let first_end: u64 = 0
     while first_end < headers_text.len()
         && headers_text.byte(first_end) != '\r'
@@ -223,16 +288,29 @@ priv fn host_parse_request_line(headers_text: str) -> (str, str) {
     while sp1 < line.len() && line.byte(sp1) != ' ' {
         sp1 += 1
     }
-    if sp1 >= line.len() {
-        return ("", "")
+    if sp1 == 0 || sp1 >= line.len() {
+        return .None
     }
     let method = host_sub(line, 0, sp1)
+    if !host_is_method_token(method) {
+        return .None
+    }
     let sp2 = sp1 + 1
     while sp2 < line.len() && line.byte(sp2) != ' ' {
         sp2 += 1
     }
+    if sp2 == sp1 + 1 || sp2 >= line.len() {
+        return .None
+    }
     let raw_target = host_sub(line, sp1 + 1, sp2)
-    (method, host_strip_query(raw_target))
+    if raw_target.is_empty() || raw_target.byte(0) != '/' {
+        return .None
+    }
+    let version = host_sub(line, sp2 + 1, line.len())
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return .None
+    }
+    .Some((method, host_strip_query(raw_target)))
 }
 
 priv fn host_write_http_response(
@@ -507,15 +585,40 @@ priv fn host_try_handle_http(
     let hdr_bytes = std.bytes.Bytes.with_capacity(hdr_end)
     hdr_bytes.push_bytes(conn.inbox.view_range(0, hdr_end))
     let headers_text = hdr_bytes.into_str_lossy()
-    let content_len = match host_extract_content_length(headers_text) {
-        .Ok(n) => n,
-        .Err(err) => {
+    let (method, path) = match host_parse_request_line(headers_text) {
+        .Some(pair) => pair,
+        .None => {
             host_write_http_response(
                 mut conn.outbox,
                 400u16,
                 "Bad Request",
                 "application/json; charset=utf-8",
-                host_json_error(err.format()),
+                host_json_error("malformed HTTP request line"),
+            )
+            conn.handled = true
+            return true
+        },
+    }
+    let content_len = match host_validate_headers(headers_text) {
+        .Ok { content_len } => content_len,
+        .BadRequest { detail } => {
+            host_write_http_response(
+                mut conn.outbox,
+                400u16,
+                "Bad Request",
+                "application/json; charset=utf-8",
+                host_json_error(detail),
+            )
+            conn.handled = true
+            return true
+        },
+        .NotImplemented { detail } => {
+            host_write_http_response(
+                mut conn.outbox,
+                501u16,
+                "Not Implemented",
+                "application/json; charset=utf-8",
+                host_json_error(detail),
             )
             conn.handled = true
             return true
@@ -540,7 +643,6 @@ priv fn host_try_handle_http(
         body_bytes.push_bytes(conn.inbox.view_range(body_start, body_start + content_len))
     }
     let body_text = body_bytes.into_str_lossy()
-    let (method, path) = host_parse_request_line(headers_text)
     host_dispatch_http(db, meta, method, path, body_text, mut conn.outbox)
     conn.handled = true
     true
@@ -623,24 +725,32 @@ pub fn host_boot_server(
     std.sys.Stdio,
 } fails { ServerError } {
     let sqlite_ver = host_require_product_sqlite()?
+    // Load & validate migrations directory BEFORE touching data_dir or yuki.sqlite on disk!
+    let migrations = host_load_migrations(config.migrations_dir)?
     host_ensure_private_dir(config.data_dir)?
 
     let lock_path = std.path.join(config.data_dir, "host.lock")
     let lock = host_acquire_exclusive_lock(lock_path)?
 
     let db_path = std.path.join(config.data_dir, "yuki.sqlite")
+    // Pre-validate an existing DB strictly READ-ONLY before opening RW (zero disk mutation on refusal!).
+    let db_exists = match try std.sys.Fs.exists(db_path) {
+        .Ok(v) => v,
+        .Err(err) => {
+            lock.release()
+            fail io_err("host.exists_db", err)
+        },
+    }
+    if db_exists {
+        if (try host_prevalidate_existing_db_ro(db_path, migrations)) is .Err(err) {
+            lock.release()
+            fail err
+        }
+    }
+
     let db = match try SqliteDb.open(db_path, 5000) {
         .Ok(d) => d,
         .Err(err) => {
-            lock.release()
-            fail err
-        },
-    }
-
-    let migrations = match try host_load_migrations(config.migrations_dir) {
-        .Ok(m) => m,
-        .Err(err) => {
-            db.close_quiet()
             lock.release()
             fail err
         },
@@ -756,6 +866,7 @@ pub fn host_boot_server(
     let conns: Map<i32, HostHttpConn> = Map.new()
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let stopping = false
+    let timeout_ns = config.http_timeout_ms * 1_000_000u64
 
     loop {
         if stopping {
@@ -770,6 +881,7 @@ pub fn host_boot_server(
         if !waited {
             break
         }
+        let now_ns = std.sys.Clock.now()
         for i in 0..ready.len() {
             let ev = ready[i]
             if ev.token.raw == HOST_TOKEN_SIGNAL {
@@ -805,6 +917,10 @@ pub fn host_boot_server(
                     match accepted {
                         .None => break,
                         .Some(client_fd) => {
+                            if conns.len() >= HOST_HTTP_MAX_CONNS {
+                                std.sys.Net.close_quiet(move client_fd)
+                                continue
+                            }
                             let nb_ok = try {
                                 std.sys.Net.set_nonblocking(client_fd, true)?
                                 true
@@ -813,7 +929,7 @@ pub fn host_boot_server(
                             }
                             let cfd = std.os.into_raw(move client_fd)
                             if nb_ok && host_watch_client(mut poll, cfd, false) {
-                                conns.insert(cfd, HostHttpConn.new())
+                                conns.insert(cfd, HostHttpConn.new(now_ns))
                             } else {
                                 host_close_fd(cfd)
                             }
@@ -828,7 +944,10 @@ pub fn host_boot_server(
                     if keep && !conn.handled && (ev.readable || (ev.hangup && !conn.peer_eof)) {
                         loop {
                             match host_read_fd(cfd, mut conn.inbox) {
-                                .Moved { .. } => {
+                                .Moved { n } => {
+                                    if n > 0 {
+                                        conn.last_activity_ns = now_ns
+                                    }
                                     let _ = host_try_handle_http(db, meta, mut conn)
                                     if conn.handled {
                                         break
@@ -848,7 +967,11 @@ pub fn host_boot_server(
                         }
                     }
                     if keep && conn.outbox.len() > 0 {
+                        let before_out = conn.outbox.len()
                         keep = host_flush_http(mut poll, cfd, mut conn)
+                        if conn.outbox.len() < before_out {
+                            conn.last_activity_ns = now_ns
+                        }
                     } else if keep && (conn.peer_eof || ev.hangup || ev.error) {
                         keep = false
                     } else if keep {
@@ -859,6 +982,22 @@ pub fn host_boot_server(
                     } else {
                         std.sys.Poll.deregister(mut poll, cfd) ?? ()
                         host_close_fd(cfd)
+                    }
+                }
+            }
+        }
+        // Evict idle / slowloris connections that exceed `http_timeout_ms`.
+        if !stopping && timeout_ns > 0 && conns.len() > 0 {
+            let sweep_now = std.sys.Clock.now()
+            let cur_fds = conns.keys()
+            for k in 0..cur_fds.len() {
+                let fd = cur_fds[k]
+                if conns.remove(fd) is .Some(c) {
+                    if sweep_now >= c.last_activity_ns && (sweep_now - c.last_activity_ns) >= timeout_ns {
+                        std.sys.Poll.deregister(mut poll, fd) ?? ()
+                        host_close_fd(fd)
+                    } else {
+                        conns.insert(fd, move c)
                     }
                 }
             }
@@ -921,6 +1060,7 @@ pub fn host_run_cli(
     let port: u16 = 0u16
     let has_port = false
     let ready_file: Option<str> = .None
+    let http_timeout_ms: u64 = HOST_HTTP_DEFAULT_TIMEOUT_MS
 
     let parse_err: Option<ServerError> = try {
         let idx: u64 = 1
@@ -962,6 +1102,23 @@ pub fn host_run_cli(
                 }
                 ready_file = .Some(args[idx + 1].clone())
                 idx += 2
+            } else if a == "--http-timeout-ms" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--http-timeout-ms requires milliseconds" }
+                }
+                let raw_t = args[idx + 1]
+                let ms = try {
+                    std.num.parse_u64(raw_t)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
+                        detail: "invalid --http-timeout-ms '$raw_t'",
+                    },
+                }
+                if ms == 0 {
+                    fail ServerError.InvalidArg { detail: "--http-timeout-ms must be > 0" }
+                }
+                http_timeout_ms = ms
+                idx += 2
             } else {
                 fail ServerError.InvalidArg { detail: "unknown host argument '$a'" }
             }
@@ -990,6 +1147,7 @@ pub fn host_run_cli(
         migrations_dir,
         port,
         ready_file,
+        http_timeout_ms,
     }
     try {
         host_boot_server(cfg)?

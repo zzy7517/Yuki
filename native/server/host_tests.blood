@@ -206,15 +206,49 @@ test "host_apply_migrations, tamper/unknown refusal, product writes, and downgra
             assert cr2.entry_seq == 1
             assert cr2.usage_inserted == 0
 
+            // Advance to turn 2, then replay stale turn 1 -> cursors & charged_usage MUST stay monotonic (never regress!).
+            let commit2 = HostTurnCommit {
+                session_id: "s1",
+                entry_id: "entry-2",
+                text: "turn 2 from blood",
+                turn_id: "turn-2",
+                thread_id: "nat-1",
+                task_run_id: "run-2",
+                request_key: "req-2",
+                provider: "claude",
+                model: "model",
+                input: 18,
+                output: 4,
+                remote_seq: 6,
+                usage_seq: 6,
+                charged_input: 30,
+                charged_output: 7,
+                at: 300,
+            }
+            let cr3 = host_commit_session_turn(db, commit2)?
+            assert cr3.entry_seq == 2
+            assert cr3.remote_seq == 6
+            assert cr3.usage_seq == 6
+            assert cr3.usage_inserted == 1
+
+            let cr_stale = host_commit_session_turn(db, commit)?
+            assert cr_stale.entry_seq == 2
+            assert cr_stale.remote_seq == 6
+            assert cr_stale.usage_seq == 6
+            assert cr_stale.usage_inserted == 0
+            assert db.query_i64("SELECT remote_seq FROM session WHERE id = 's1';")? == 6
+            assert db.query_i64("SELECT usage_seq FROM session WHERE id = 's1';")? == 6
+            assert db.query_text("SELECT charged_usage FROM session WHERE id = 's1';")? == "{\"root\":{\"input\":30,\"output\":7}}"
+
             let counts = host_read_product_counts(db)?
             assert counts.schema_migrations >= 84
             assert counts.agents == 1
             assert counts.projects == 1
             assert counts.conversations == 1
             assert counts.sessions == 1
-            assert counts.session_entries == 1
-            assert counts.usage_rows == 1
-            assert counts.usage_turns == 1
+            assert counts.session_entries == 2
+            assert counts.usage_rows == 2
+            assert counts.usage_turns == 2
 
             host_checkpoint_wal(db)?
         }

@@ -201,6 +201,7 @@ describe.skipIf(process.platform === "win32")(
       migsDir: string;
       readyFile: string;
       env?: NodeJS.ProcessEnv;
+      extraArgs?: readonly string[];
     }): Promise<{
       child: ChildProcess;
       ready: Record<string, unknown>;
@@ -220,6 +221,7 @@ describe.skipIf(process.platform === "win32")(
           "0",
           "--ready-file",
           opts.readyFile,
+          ...(opts.extraArgs ?? []),
         ],
         {
           cwd: repoRoot,
@@ -419,6 +421,34 @@ describe.skipIf(process.platform === "win32")(
       expect(replayRes.body).toMatchObject({
         ok: true,
         entrySeq: 2,
+        remoteSeq: 4,
+        usageSeq: 4,
+        usageInserted: 0,
+      });
+
+      // Stale replay of an earlier turn MUST NOT rewind remote_seq, usage_seq, or charged_usage!
+      const staleReplayRes = await fetchJsonRecord(
+        `${base}/api/n7/commit-turn`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ...commitPayload,
+            entryId: "blood-entry-2",
+            remoteSeq: 2,
+            usageSeq: 2,
+            chargedInput: 10,
+            chargedOutput: 1,
+            at: 120,
+          }),
+        },
+      );
+      expect(staleReplayRes.status).toBe(200);
+      expect(staleReplayRes.body).toMatchObject({
+        ok: true,
+        entrySeq: 2,
+        remoteSeq: 4,
+        usageSeq: 4,
         usageInserted: 0,
       });
 
@@ -730,12 +760,14 @@ UPDATE session SET agent_id = 'missing-agent';
         }
       }
 
-      // Failure refusal C: unknown migration already present in DB refuses startup without mutating DB.
+      // Failure refusal C: unknown migration on a DELETE-journal DB refuses startup with ZERO disk mutation (bytes 18-19 stay 0101)!
       const unknownDir = makeTempDir("yuki-n7-unknown-");
-      copyFileSync(dbPath, `${unknownDir}/yuki.sqlite`);
+      const unknownDbPath = `${unknownDir}/yuki.sqlite`;
+      copyFileSync(dbPath, unknownDbPath);
       {
-        const db = openDatabase(`${unknownDir}/yuki.sqlite`);
+        const db = new DatabaseSync(unknownDbPath);
         try {
+          db.exec("PRAGMA journal_mode = DELETE;");
           db.exec(
             "INSERT INTO schema_migration (id, checksum, applied_at) VALUES ('0099-future-only', 'deadbeef', 999);",
           );
@@ -743,6 +775,10 @@ UPDATE session SET agent_id = 'missing-agent';
           db.close();
         }
       }
+      const beforeBytes = readFileSync(unknownDbPath);
+      expect(beforeBytes[18]).toBe(1);
+      expect(beforeBytes[19]).toBe(1);
+      const beforeSha = createHash("sha256").update(beforeBytes).digest("hex");
       const badReadyC = `${unknownDir}/bad-ready-c.json`;
       const unknownRun = spawnSync(
         bloodServerBin,
@@ -764,6 +800,30 @@ UPDATE session SET agent_id = 'missing-agent';
       expect(unknownRun.stderr).toContain(
         "unknown migration '0099-future-only'",
       );
+      const afterBytes = readFileSync(unknownDbPath);
+      expect(afterBytes[18]).toBe(1);
+      expect(afterBytes[19]).toBe(1);
+      expect(createHash("sha256").update(afterBytes).digest("hex")).toBe(
+        beforeSha,
+      );
+
+      // Failure refusal C2: missing --migrations-dir on fresh dataDir must NOT create yuki.sqlite!
+      const missingMigsDataDir = makeTempDir("yuki-n7-missing-migs-");
+      const missingMigsRun = spawnSync(
+        bloodServerBin,
+        [
+          "host",
+          "--data-dir",
+          missingMigsDataDir,
+          "--migrations-dir",
+          `${missingMigsDataDir}/does-not-exist`,
+          "--port",
+          "0",
+        ],
+        { cwd: repoRoot, env: bloodEnv(), encoding: "utf8" },
+      );
+      expect(missingMigsRun.status).not.toBe(0);
+      expect(existsSync(`${missingMigsDataDir}/yuki.sqlite`)).toBe(false);
 
       // Failure refusal D: invalid explicit YUKI_SQLITE_LIB must fail closed (never fall back).
       const failClosedRun = spawnSync(
@@ -1037,6 +1097,74 @@ UPDATE session SET agent_id = 'missing-agent';
       expect(String(upJson.reason)).toContain(
         "unknown migration '0085-candidate'",
       );
+    });
+
+    test("4. HTTP server rejects duplicate Content-Length (400), Transfer-Encoding (501), malformed request line (400), and evicts idle slowloris sockets", async () => {
+      const dataDir = makeTempDir("yuki-n7-http-");
+      const readyFile = `${dataDir}/ready.json`;
+      const host = await bootBloodHost({
+        dataDir,
+        migsDir: migrationsDir,
+        readyFile,
+        extraArgs: ["--http-timeout-ms", "250"],
+      });
+
+      const sendRaw = (raw: string): string => {
+        const res = spawnSync(
+          process.execPath,
+          [
+            "-e",
+            `const net = require("node:net");
+const s = net.createConnection({ host: "127.0.0.1", port: ${String(host.port)} }, () => { s.write(${JSON.stringify(raw)}); });
+let out = "";
+s.on("data", (d) => { out += d.toString("utf8"); });
+s.on("close", () => { process.stdout.write(out); });
+s.setTimeout(3000, () => { s.destroy(); });`,
+          ],
+          { encoding: "utf8" },
+        );
+        return res.stdout;
+      };
+
+      // A. Duplicate conflicting Content-Length -> 400 Bad Request, zero DB mutation!
+      const body = JSON.stringify({
+        projectId: "p-smug",
+        projectName: "Smuggled",
+        conversationId: "c-smug",
+        conversationName: "Smuggled",
+        at: 100,
+      });
+      const dupResp = sendRaw(
+        `POST /api/n7/project HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${String(body.length)}\r\nContent-Length: 999999\r\n\r\n${body}`,
+      );
+      expect(dupResp.startsWith("HTTP/1.1 400 ")).toBe(true);
+
+      // B. Transfer-Encoding: chunked -> 501 Not Implemented!
+      const teResp = sendRaw(
+        `POST /api/n7/project HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n`,
+      );
+      expect(teResp.startsWith("HTTP/1.1 501 ")).toBe(true);
+
+      // C. Malformed request line -> 400 Bad Request (not 405)!
+      const badLineResp = sendRaw("NOT_HTTP\r\n\r\n");
+      expect(badLineResp.startsWith("HTTP/1.1 400 ")).toBe(true);
+
+      // D. Partial-header slowloris socket is evicted within timeout (250ms) and Host stays healthy!
+      const started = Date.now();
+      const slowResp = sendRaw("GET /health HTTP/1.1\r\n");
+      const elapsed = Date.now() - started;
+      expect(slowResp).toBe("");
+      expect(elapsed).toBeLessThan(2000);
+
+      // Verify zero smuggled projects and healthy server.
+      const status = await fetchJsonRecord(
+        `http://127.0.0.1:${String(host.port)}/api/n7/status`,
+      );
+      expect(status.status).toBe(200);
+      expect(status.body.counts).toMatchObject({ projects: 0 });
+
+      host.child.kill("SIGTERM");
+      expect(await host.exited).toEqual({ code: 0, signal: null });
     });
   },
 );
