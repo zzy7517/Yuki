@@ -1,0 +1,196 @@
+namespace yuki
+
+// Ordered LCS edit script over pre-interned u32 line IDs
+// (prev IDs >= 1; unmatched curr IDs == 0).
+//
+// Writes tagged u32 ops into `out_ops` (length >= prev.len() + curr.len()):
+//   even (i * 2)     => delete prev[i]
+//   odd  (j * 2 + 1) => insert curr[j]
+//
+// When m * n > cell_limit, emits all deletes followed by all inserts.
+// Tie-breaking: down >= right prefers delete before insert.
+// Caller supplies `dp` scratch slice with length >= (m + 1) * (n + 1) when
+// m * n <= cell_limit (length 0 is valid when falling back).
+// Returns count of ops written, or 4294967295 (u32::MAX) if out_ops or dp is undersized.
+priv fn line_diff_core(
+    prev: [u32],
+    curr: [u32],
+    mut out_ops: [u32],
+    mut dp: [u32],
+    cell_limit: u32,
+) -> u32 {
+    let m = prev.len()
+    let n = curr.len()
+    if out_ops.len() < m + n { return 4294967295 }
+
+    let cells = m * n
+    if cells > cell_limit.to_u64() {
+        let count: u64 = 0
+        for i in 0..m {
+            out_ops[count] = (i * 2).to_u32()
+            count += 1
+        }
+        for j in 0..n {
+            out_ops[count] = (j * 2 + 1).to_u32()
+            count += 1
+        }
+        return count.to_u32()
+    }
+
+    let stride = n + 1
+    let needed = (m + 1) * stride
+    if dp.len() < needed { return 4294967295 }
+
+    // Only zero the bottom row and rightmost column; interior cells are written unconditionally.
+    let last_row = m * stride
+    for j in 0..stride { dp[last_row + j] = 0 }
+    for i in 0..m { dp[i * stride + n] = 0 }
+
+    let i = m
+    while i > 0 {
+        i -= 1
+        let prev_id = prev[i]
+        let row = i * stride
+        let next_row = row + stride
+        let j = n
+        while j > 0 {
+            j -= 1
+            if prev_id == curr[j] {
+                dp[row + j] = dp[next_row + j + 1] + 1
+            } else {
+                let down = dp[next_row + j]
+                let right = dp[row + j + 1]
+                dp[row + j] = if down >= right { down } else { right }
+            }
+        }
+    }
+
+    let count: u64 = 0
+    let pi: u64 = 0
+    let pj: u64 = 0
+    while pi < m && pj < n {
+        if prev[pi] == curr[pj] {
+            pi += 1
+            pj += 1
+        } else if dp[(pi + 1) * stride + pj] >= dp[pi * stride + pj + 1] {
+            out_ops[count] = (pi * 2).to_u32()
+            count += 1
+            pi += 1
+        } else {
+            out_ops[count] = (pj * 2 + 1).to_u32()
+            count += 1
+            pj += 1
+        }
+    }
+    while pi < m {
+        out_ops[count] = (pi * 2).to_u32()
+        count += 1
+        pi += 1
+    }
+    while pj < n {
+        out_ops[count] = (pj * 2 + 1).to_u32()
+        count += 1
+        pj += 1
+    }
+
+    count.to_u32()
+}
+
+@export("yuki_line_diff")
+pub fn line_diff(
+    prev: [u32],
+    curr: [u32],
+    mut out_ops: [u32],
+    mut dp: [u32],
+    cell_limit: u32,
+) -> u32 {
+    line_diff_core(prev, curr, mut out_ops, mut dp, cell_limit)
+}
+
+priv fn run_line_diff(prev: [u32], curr: [u32], limit: u32) -> Vec<u32> {
+    let m = prev.len()
+    let n = curr.len()
+    let out: Vec<u32> = []
+    for _ in 0..(m + n) { out.push(0) }
+    let dp: Vec<u32> = []
+    let dp_len = if m * n <= limit.to_u64() { (m + 1) * (n + 1) } else { 0 }
+    for _ in 0..dp_len { dp.push(0) }
+    let count = line_diff_core(prev, curr, mut out.slice_mut(0, m + n), mut dp.slice_mut(0, dp_len), limit)
+    let res: Vec<u32> = []
+    for k in 0..count.to_u64() { res.push(out[k]) }
+    res
+}
+
+test "line_diff tie-breaking prefers delete before insert" {
+    // ["a", "b"] -> ["b", "a"] => ["- a" (0), "+ a" (3)]
+    let p1: Vec<u32> = [1, 2]
+    let c1: Vec<u32> = [2, 1]
+    let r1 = run_line_diff(p1.slice(0, 2), c1.slice(0, 2), 250000)
+    assert r1.len() == 2 && r1[0] == 0 && r1[1] == 3
+
+    // ["a", "b", "c", "d"] -> ["c", "d", "a", "b"] => ["- a"(0), "- b"(2), "+ a"(5), "+ b"(7)]
+    let p2: Vec<u32> = [1, 2, 3, 4]
+    let c2: Vec<u32> = [3, 4, 1, 2]
+    let r2 = run_line_diff(p2.slice(0, 4), c2.slice(0, 4), 250000)
+    assert r2.len() == 4 && r2[0] == 0 && r2[1] == 2 && r2[2] == 5 && r2[3] == 7
+}
+
+test "line_diff handles moves and duplicate lines" {
+    // Move up: ["a", "b", "c"] -> ["c", "a", "b"] => ["+ c"(1), "- c"(4)]
+    let p1: Vec<u32> = [1, 2, 3]
+    let c1: Vec<u32> = [3, 1, 2]
+    let r1 = run_line_diff(p1.slice(0, 3), c1.slice(0, 3), 250000)
+    assert r1.len() == 2 && r1[0] == 1 && r1[1] == 4
+
+    // Duplicates with unmatched curr ID 0: [1, 2, 1] -> [2, 0, 1] => ["- prev[0]"(0), "+ curr[1]"(3)]
+    let p2: Vec<u32> = [1, 2, 1]
+    let c2: Vec<u32> = [2, 0, 1]
+    let r2 = run_line_diff(p2.slice(0, 3), c2.slice(0, 3), 250000)
+    assert r2.len() == 2 && r2[0] == 0 && r2[1] == 3
+}
+
+test "line_diff runs LCS at exact cell_limit and falls back strictly above" {
+    // Exact limit: 4 * 4 = 16 <= 16 -> matches interior 2, 3 -> only 4 ops
+    let p: Vec<u32> = [10, 2, 3, 11]
+    let c: Vec<u32> = [0, 2, 3, 0]
+    let exact = run_line_diff(p.slice(0, 4), c.slice(0, 4), 16)
+    assert exact.len() == 4 && exact[0] == 0 && exact[1] == 1 && exact[2] == 6 && exact[3] == 7
+
+    // Strictly above limit: 4 * 4 = 16 > 15 -> all 4 deletes then all 4 inserts (8 ops)
+    let over = run_line_diff(p.slice(0, 4), c.slice(0, 4), 15)
+    assert over.len() == 8
+    assert over[0] == 0 && over[1] == 2 && over[2] == 4 && over[3] == 6
+    assert over[4] == 1 && over[5] == 3 && over[6] == 5 && over[7] == 7
+
+    // Undersized out_ops returns sentinel 4294967295
+    let tiny: Vec<u32> = [0]
+    let dp: Vec<u32> = []
+    assert line_diff(p.slice(0, 4), c.slice(0, 4), mut tiny.slice_mut(0, 1), mut dp.slice_mut(0, 0), 15) == 4294967295
+}
+
+test "line_diff enforces exact 250000 boundary on 500x500 vs 501x500" {
+    let p500: Vec<u32> = []
+    let c500: Vec<u32> = []
+    for i in 0..500 {
+        if i == 0 {
+            p500.push(1000)
+            c500.push(0)
+        } else if i == 499 {
+            p500.push(1001)
+            c500.push(0)
+        } else {
+            p500.push((i + 1).to_u32())
+            c500.push((i + 1).to_u32())
+        }
+    }
+    let exact = run_line_diff(p500.slice(0, 500), c500.slice(0, 500), 250000)
+    assert exact.len() == 4
+    assert exact[0] == 0 && exact[1] == 1 && exact[2] == 998 && exact[3] == 999
+
+    let p501: Vec<u32> = []
+    for i in 0..500 { p501.push(p500[i]) }
+    p501.push(1002)
+    let over = run_line_diff(p501.slice(0, 501), c500.slice(0, 500), 250000)
+    assert over.len() == 1001
+    assert over[0] == 0 && over[500] == 1000 && over[501] == 1 && over[1000] == 999
+}

@@ -4,6 +4,7 @@
  * budgets, and ordered LCS incremental delta computation.
  */
 
+import { diffLineIds } from "@yuki/native";
 import {
   isRecord,
   readArray,
@@ -281,87 +282,6 @@ export function internLineSlices(
 }
 
 /**
- * Pure numeric LCS edit-script kernel over pre-interned integer line IDs.
- *
- * Writes tagged `u32` edit operations into `outOps` (length `>= prevIds.length + currIds.length`):
- * - `(i << 1) | 0`: delete `prev[i]`
- * - `(j << 1) | 1`: insert `curr[j]`
- *
- * When `m * n > cellLimit`, emits all deletes followed by all inserts to bound memory.
- * On equal-length LCS ties (`dp[i + 1][j] >= dp[i][j + 1]`), deletion precedes insertion.
- */
-export function computeLineDiffOps(
-  prevIds: Uint32Array,
-  currIds: Uint32Array,
-  outOps: Uint32Array,
-  cellLimit: number = LINE_DELTA_LCS_CELL_LIMIT,
-): number {
-  const m = prevIds.length;
-  const n = currIds.length;
-  let count = 0;
-
-  if (m * n > cellLimit) {
-    for (let i = 0; i < m; i += 1) {
-      outOps[count] = i * 2;
-      count += 1;
-    }
-    for (let j = 0; j < n; j += 1) {
-      outOps[count] = j * 2 + 1;
-      count += 1;
-    }
-    return count;
-  }
-
-  const stride = n + 1;
-  const dp = new Uint32Array((m + 1) * stride);
-  for (let i = m - 1; i >= 0; i -= 1) {
-    const prevId = prevIds[i];
-    const row = i * stride;
-    const nextRow = (i + 1) * stride;
-    for (let j = n - 1; j >= 0; j -= 1) {
-      if (prevId === currIds[j]) {
-        dp[row + j] = (dp[nextRow + j + 1] ?? 0) + 1;
-      } else {
-        const down = dp[nextRow + j] ?? 0;
-        const right = dp[row + j + 1] ?? 0;
-        dp[row + j] = down >= right ? down : right;
-      }
-    }
-  }
-
-  let i = 0;
-  let j = 0;
-  while (i < m && j < n) {
-    if (prevIds[i] === currIds[j]) {
-      i += 1;
-      j += 1;
-    } else if (
-      (dp[(i + 1) * stride + j] ?? 0) >= (dp[i * stride + (j + 1)] ?? 0)
-    ) {
-      outOps[count] = i * 2;
-      count += 1;
-      i += 1;
-    } else {
-      outOps[count] = j * 2 + 1;
-      count += 1;
-      j += 1;
-    }
-  }
-  while (i < m) {
-    outOps[count] = i * 2;
-    count += 1;
-    i += 1;
-  }
-  while (j < n) {
-    outOps[count] = j * 2 + 1;
-    count += 1;
-    j += 1;
-  }
-
-  return count;
-}
-
-/**
  * Computes an ordered line diff using trimmed-prefix/suffix LCS so both
  * insertions/deletions AND reorders are accurately represented.
  */
@@ -419,7 +339,12 @@ export function computeLineDelta(
     currEnd,
   );
   const outOps = new Uint32Array(m + n);
-  const opCount = computeLineDiffOps(prevIds, currIds, outOps);
+  const opCount = diffLineIds(
+    prevIds,
+    currIds,
+    outOps,
+    LINE_DELTA_LCS_CELL_LIMIT,
+  );
   const diffLines: string[] = [];
 
   for (let k = 0; k < opCount; k += 1) {

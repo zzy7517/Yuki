@@ -1,9 +1,9 @@
 import { performance } from "node:perf_hooks";
 import { describe, expect, it } from "vitest";
+import { diffLineIds } from "@yuki/native";
 import {
   LINE_DELTA_LCS_CELL_LIMIT,
   computeLineDelta,
-  computeLineDiffOps,
   internLineSlices,
 } from "../src/aria-snapshot";
 
@@ -313,10 +313,11 @@ describe("computeLineDelta golden replay, tie-breaking, and 250,000 threshold", 
     const outOps = new Uint32Array(
       interned.prevIds.length + interned.currIds.length,
     );
-    const count = computeLineDiffOps(
+    const count = diffLineIds(
       interned.prevIds,
       interned.currIds,
       outOps,
+      LINE_DELTA_LCS_CELL_LIMIT,
     );
     // Delete prev[0] ("a"), keep "b", insert curr[1] ("c"), keep "a".
     expect([...outOps.subarray(0, count)]).toEqual([0, 3]);
@@ -351,7 +352,12 @@ describe("computeLineDelta golden replay, tie-breaking, and 250,000 threshold", 
 
     const outOps = new Uint32Array(prevIds.length + currIds.length);
     const tLcsStart = performance.now();
-    const opCount = computeLineDiffOps(prevIds, currIds, outOps);
+    const opCount = diffLineIds(
+      prevIds,
+      currIds,
+      outOps,
+      LINE_DELTA_LCS_CELL_LIMIT,
+    );
     const lcsElapsedMs = performance.now() - tLcsStart;
 
     // Flat u32 ABI footprint at the 500x500 ceiling: 4 KiB input + <= 4 KiB output.

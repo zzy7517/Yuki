@@ -17,6 +17,9 @@ import {
   limitDiff,
   unifiedDiff,
   readLines,
+  scanMcpFrame,
+  mcpFrameMode,
+  diffLineIds,
 } from "../src/runtime.mjs";
 
 it("keeps line delivery and usage counters valid across nested memory growth", () => {
@@ -272,4 +275,53 @@ it("resumes GIF data blocks across a window and requires a nonempty first block"
   });
   const empty = Buffer.concat([gif.subarray(0, 36), Buffer.of(0, 59)]);
   expect(rasterFrame(empty, "image/gif", crc32)).toBeUndefined();
+});
+
+it("keeps MCP frame batches valid across nested Wasm memory growth and rejects unknown modes", () => {
+  const frames = Array.from(
+    { length: 140 },
+    (_, i) => `{"id":${String(i)}}\r\n`,
+  );
+  const chunk = Buffer.from(frames.join(""), "utf8");
+  const su = new Uint32Array(8);
+  const sf = new Float64Array(6);
+  const parts: Buffer[] = [];
+  const decoded: string[] = [];
+  let grew = false;
+  scanMcpFrame(chunk, su, sf, (event) => {
+    if (event.kind === "payload-slice") {
+      parts.push(chunk.subarray(event.start, event.end));
+      return;
+    }
+    if (event.kind === "frame-complete") {
+      if (!grew) {
+        grew = true;
+        gitStatus(`?? ${"雪".repeat(150_000)}\0`);
+      }
+      const data =
+        parts.length === 1 ? parts[0] : Buffer.concat(parts, event.byteLength);
+      parts.length = 0;
+      decoded.push(data?.toString("utf8", 0, event.byteLength) ?? "");
+    }
+  });
+  expect(decoded).toHaveLength(140);
+  expect(decoded[0]).toBe('{"id":0}');
+  expect(decoded[139]).toBe('{"id":139}');
+  expect(mcpFrameMode(su)).toBe("idle");
+
+  const badState = new Uint32Array(8);
+  badState[1] = 99;
+  expect(() => mcpFrameMode(badState)).toThrow(RangeError);
+});
+
+it("validates diffLineIds bounds and produces identical ops in scratch and heap paths", () => {
+  const prev = new Uint32Array([1, 2, 3, 4]);
+  const curr = new Uint32Array([3, 4, 1, 2]);
+  const out = new Uint32Array(8);
+  const count = diffLineIds(prev, curr, out, 250_000);
+  expect([...out.subarray(0, count)]).toEqual([0, 2, 5, 7]);
+  expect(() => diffLineIds(prev, curr, new Uint32Array(2), 250_000)).toThrow(
+    RangeError,
+  );
+  expect(() => diffLineIds(prev, curr, out, -1)).toThrow(RangeError);
 });

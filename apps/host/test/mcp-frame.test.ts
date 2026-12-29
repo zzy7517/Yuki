@@ -1,11 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  FrameReader,
-  createFrameScanState,
-  encodeFrame,
-  scanFrameChunk,
-  type FrameScanEvent,
-} from "@yuki/machine-library/mcp/frame";
+import { FrameReader, encodeFrame } from "@yuki/machine-library/mcp/frame";
+import { mcpFrameMode, scanMcpFrame, type McpFrameEvent } from "@yuki/native";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -76,14 +71,15 @@ describe("MCP FrameReader pure framing & postmortem 092 boundaries", () => {
 
   it("strips only a single trailing CR before LF across chunks and preserves embedded CR in line payloads", () => {
     // Split right between CR and LF on a line-delimited message.
-    const state = createFrameScanState();
-    const events: FrameScanEvent[] = [];
+    const u32 = new Uint32Array(8);
+    const f64 = new Float64Array(6);
+    const events: McpFrameEvent[] = [];
     const partA = Buffer.from('{"id":1}\r', "utf8");
     const partB = Buffer.from("\n", "utf8");
-    scanFrameChunk(partA, state, (event) => {
+    scanMcpFrame(partA, u32, f64, (event) => {
       events.push(event);
     });
-    scanFrameChunk(partB, state, (event) => {
+    scanMcpFrame(partB, u32, f64, (event) => {
       events.push(event);
     });
     expect(events).toEqual([
@@ -92,14 +88,25 @@ describe("MCP FrameReader pure framing & postmortem 092 boundaries", () => {
     ]);
 
     // Embedded CR followed by another byte before LF is NOT stripped (postmortem 092).
-    const embeddedState = createFrameScanState();
-    const embeddedEvents: FrameScanEvent[] = [];
-    scanFrameChunk(Buffer.from('{"a":"x\r', "utf8"), embeddedState, (event) => {
-      embeddedEvents.push(event);
-    });
-    scanFrameChunk(Buffer.from('y"}\r\n', "utf8"), embeddedState, (event) => {
-      embeddedEvents.push(event);
-    });
+    const embeddedU32 = new Uint32Array(8);
+    const embeddedF64 = new Float64Array(6);
+    const embeddedEvents: McpFrameEvent[] = [];
+    scanMcpFrame(
+      Buffer.from('{"a":"x\r', "utf8"),
+      embeddedU32,
+      embeddedF64,
+      (event) => {
+        embeddedEvents.push(event);
+      },
+    );
+    scanMcpFrame(
+      Buffer.from('y"}\r\n', "utf8"),
+      embeddedU32,
+      embeddedF64,
+      (event) => {
+        embeddedEvents.push(event);
+      },
+    );
     expect(embeddedEvents).toEqual([
       { kind: "payload-slice", start: 0, end: 8 },
       { kind: "payload-slice", start: 0, end: 4 },
@@ -107,18 +114,25 @@ describe("MCP FrameReader pure framing & postmortem 092 boundaries", () => {
     ]);
 
     // Double trailing CR (\r\r\n) strips only the final CR.
-    const doubleCrState = createFrameScanState();
-    const doubleCrEvents: FrameScanEvent[] = [];
-    scanFrameChunk(
+    const doubleCrU32 = new Uint32Array(8);
+    const doubleCrF64 = new Float64Array(6);
+    const doubleCrEvents: McpFrameEvent[] = [];
+    scanMcpFrame(
       Buffer.from('{"id":1}\r\r', "utf8"),
-      doubleCrState,
+      doubleCrU32,
+      doubleCrF64,
       (event) => {
         doubleCrEvents.push(event);
       },
     );
-    scanFrameChunk(Buffer.from("\n", "utf8"), doubleCrState, (event) => {
-      doubleCrEvents.push(event);
-    });
+    scanMcpFrame(
+      Buffer.from("\n", "utf8"),
+      doubleCrU32,
+      doubleCrF64,
+      (event) => {
+        doubleCrEvents.push(event);
+      },
+    );
     expect(doubleCrEvents).toEqual([
       { kind: "payload-slice", start: 0, end: 10 },
       { kind: "frame-complete", byteLength: 9 },
@@ -166,13 +180,14 @@ describe("MCP FrameReader pure framing & postmortem 092 boundaries", () => {
 
     for (const badHeader of malformedHeaders) {
       // Pure scanner explicitly signals malformed-header reset.
-      const state = createFrameScanState();
-      const events: FrameScanEvent[] = [];
-      scanFrameChunk(Buffer.from(badHeader, "utf8"), state, (event) => {
+      const u32 = new Uint32Array(8);
+      const f64 = new Float64Array(6);
+      const events: McpFrameEvent[] = [];
+      scanMcpFrame(Buffer.from(badHeader, "utf8"), u32, f64, (event) => {
         events.push(event);
       });
       expect(events).toEqual([{ kind: "malformed-header" }]);
-      expect(state.mode).toBe("idle");
+      expect(mcpFrameMode(u32)).toBe("idle");
 
       // Same-chunk recovery: bad header followed immediately by valid frame.
       const sameChunkReader = new FrameReader();

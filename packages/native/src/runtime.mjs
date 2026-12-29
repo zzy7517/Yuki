@@ -1,4 +1,5 @@
 import { core } from "./core.gen.mjs";
+import { createMcpAria } from "./mcp-aria.mjs";
 import { factory } from "./wasm.mjs";
 
 const instantiate = factory(core);
@@ -220,6 +221,15 @@ export function ptyStep(state, event, a = 0, b = 0) {
 export function cell(value, low, high) {
   return typeof value === "number" ? shared.yuki_cell(value, low, high) : 0;
 }
+
+export { mcpFrameMode } from "./mcp-aria.mjs";
+export const { scanMcpFrame, diffLineIds } = createMcpAria({
+  shared,
+  withBuffer,
+  withChunk,
+  liveView,
+  scratch,
+});
 
 export function readLines(chunk, state, limit, consume) {
   const words = batchSize * 6;

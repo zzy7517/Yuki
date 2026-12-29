@@ -12,6 +12,38 @@ export function readLines(
   limit: number,
   consume: (bytes: Buffer, status: number, payload: number) => void,
 ): void;
+
+export type McpFrameMode = "idle" | "line" | "header" | "body";
+
+export type McpFrameEvent =
+  | {
+      readonly kind: "payload-slice";
+      readonly start: number;
+      readonly end: number;
+    }
+  | {
+      readonly kind: "frame-complete";
+      readonly byteLength: number;
+    }
+  | {
+      readonly kind: "malformed-header";
+    };
+
+export function mcpFrameMode(stateU32: Uint32Array): McpFrameMode;
+
+export function scanMcpFrame(
+  chunk: Uint8Array,
+  stateU32: Uint32Array,
+  stateF64: Float64Array,
+  onEvent: (event: McpFrameEvent) => void,
+): void;
+
+export function diffLineIds(
+  prevIds: Uint32Array,
+  currIds: Uint32Array,
+  outOps: Uint32Array,
+  cellLimit?: number,
+): number;
 interface Counts {
   readonly input: number;
   readonly output: number;
