@@ -1,5 +1,24 @@
 namespace yuki_server
 
+// Static policy is reserved for fixtures. Service callers must supply a fresh snapshot.
+priv fn ws_safe_take_away_worktree(
+    mut guard: WsCleanupGuard,
+    req: WsTakeRequest,
+    live_claims: Vec<WsClaim>,
+    timeout_ms: u64,
+) -> WsTakeOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    ws_safe_take_away_worktree_live(
+        mut guard,
+        req,
+        { => WsLivePreDeleteSnapshot {
+            claims: live_claims.clone(),
+            keep_ignored_files: req.keep_ignored_files,
+            discard_changes: req.discard_changes,
+        } },
+        timeout_ms,
+    )?
+}
+
 priv fn ws_test_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write(path, std.bytes.of_str(text))?
 }
@@ -787,5 +806,69 @@ test "end-to-end workspace probe runs cleanly in isolated temp directory" {
         assert r.rollback_guarded
         assert r.layerfs_ghost_reclaimed_protected
         assert r.adr0013_offline_rejected
+    }
+}
+
+test "worktree cleanup keeps dirty files after discard consent is revoked during the ignored scan" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-revoke")?
+        defer tmp.close_quiet()
+        let repo = std.path.join(tmp.path(), "main")
+        let wt = std.path.join(tmp.path(), "candidate")
+        ws_test_init_repo(repo)?
+        ws_test_git(repo, ["worktree", "add", "-qb", "yuki/revoke", wt.clone()])?
+        let draft = std.path.join(wt, "README.md")
+        ws_test_write(draft, "do not discard\n")?
+        let req = WsTakeRequest {
+            task_id: "task", directory_id: "dir", worktree_path: wt.clone(),
+            project_path: .Some(repo.clone()), expected_dir_identity: ws_directory_identity(wt),
+            discard_changes: true, keep_ignored_files: false, delete_branch: false, branch: .None,
+        }
+        let guard = WsCleanupGuard.new()
+        let calls: u64 = 0
+        let out = ws_safe_take_away_worktree_live(mut guard, req, { =>
+            calls += 1
+            WsLivePreDeleteSnapshot { claims: [], keep_ignored_files: calls >= 2, discard_changes: calls < 3 }
+        }, 15_000)?
+        assert out == .KeptUncommitted
+        assert std.sys.Fs.exists(draft)?
+        assert ws_try_acquire_cleanup_lock(mut guard, req.task_id)
+    }
+}
+
+test "git capture fails on EIO after partial stdout rather than accepting a truncated listing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-pipe-eio")?
+        defer tmp.close_quiet()
+        let cmd = std.sys.command("git")
+        std.sys.arg(mut cmd, "--version")
+        std.sys.in_dir(mut cmd, tmp.path())
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Capture,
+            own_group: true, reset_sigpipe: true, detached: false,
+        })?
+        let stdout = std.bytes.Bytes.new()
+        let stderr = BoundedStderr.new(1024)
+        let saw_data = false
+        let failed = try {
+            let _ = ws_capture_git(mut stdout, mut stderr, 3000, { is_err, mut into, timeout =>
+                if is_err {
+                    .Ok(0)
+                } else if saw_data {
+                    .Err(std.sys.IoError { kind: .Other { code: 5 }, path: "" })
+                } else {
+                    try {
+                        let n = child.read_stdout_within(mut into, timeout)?
+                        saw_data = n > 0
+                        .Ok(n)
+                    } catch { err => .Err(err) }
+                }
+            })?
+            false
+        } catch {
+            err => err is ServerError.Io { .. },
+        }
+        child.abort()
+        assert saw_data && failed
     }
 }
