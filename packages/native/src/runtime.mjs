@@ -189,6 +189,52 @@ export function cell(value, low, high) {
   return typeof value === "number" ? shared.yuki_cell(value, low, high) : 0;
 }
 
+export function mcpToolPrefix(bridgeId, shimEpoch, method, id) {
+  let kind = 0;
+  if (typeof id === "number") {
+    kind = 1;
+  } else if (typeof id === "string") {
+    kind = 2;
+  }
+  const epoch = String(shimEpoch);
+  const fields = bridgeId + epoch + (kind ? String(id) : "");
+  const size = (fields.length + 5) * 2;
+  return withText(size, method, fields, (api, ptr, data) => {
+    const length = api.yuki_mcp_tool_prefix(
+      data.byteOffset,
+      method.length,
+      kind,
+      data.byteOffset + method.length * 2,
+      fields.length,
+      bridgeId.length,
+      epoch.length,
+      ptr,
+      size / 2,
+    );
+    return length
+      ? Buffer.from(api.memory.buffer, ptr, length * 2).toString("utf16le")
+      : null;
+  });
+}
+
+export function mcpToolReplay(cached, reply) {
+  const source = shared.yuki_mcp_tool_replay(
+    cached !== undefined,
+    reply instanceof Promise,
+    Array.isArray(reply) ? reply.length : 0,
+  );
+  if (source === 1) {
+    return [cached];
+  }
+  return source === 2 ? reply : undefined;
+}
+
+export function mcpToolCacheLine(ok, lines) {
+  return shared.yuki_mcp_tool_cacheable(ok, lines.length)
+    ? lines[0]
+    : undefined;
+}
+
 export const { scanMcpFrame, diffLineIds } = createMcpAria({
   shared,
   withBuffer,

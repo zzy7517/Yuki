@@ -13,6 +13,20 @@ export function readLines(
   consume: (bytes: Buffer, status: number, payload: number) => void,
 ): void;
 
+export function mcpToolPrefix(
+  bridgeId: string,
+  shimEpoch: number,
+  method: string,
+  id: unknown,
+): string | null;
+export function mcpToolReplay<
+  T extends readonly string[] | Promise<readonly string[]> | undefined,
+>(cached: string | undefined, reply: T): readonly string[] | T | undefined;
+export function mcpToolCacheLine(
+  ok: boolean | undefined,
+  lines: readonly string[],
+): string | undefined;
+
 export type McpFrameEvent =
   | {
       readonly kind: "payload-slice";

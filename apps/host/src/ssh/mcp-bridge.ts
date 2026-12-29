@@ -4,6 +4,7 @@ import {
   jsonRpcErrorLines,
   jsonRpcIdsOf,
 } from "@yuki/mcp-bridge/jsonrpc";
+import { mcpToolCacheLine, mcpToolPrefix, mcpToolReplay } from "@yuki/native";
 import type { McpServer } from "@botiverse/oar";
 import { createHash } from "node:crypto";
 import { ErrorCode } from "@yuki/remote-protocol";
@@ -89,57 +90,26 @@ export class McpBridge {
   /** The CLI's MCP client wrote a line (through the daemon): post it to the host's tools; answer with a line. */
   async fromRemote(bridgeId: string, data: string): Promise<void> {
     const entry = this.#served.get(bridgeId);
-    const ids = jsonRpcIdsOf(data);
     if (entry === undefined) {
       this.#answerError(
         bridgeId,
-        ids,
+        data,
         `no bridge ${bridgeId} on the host`,
         ErrorCode.unknown_bridge,
       );
       return;
     }
     const callKey = toolCallIdempotencyKey(bridgeId, entry.shimEpoch, data);
-    if (callKey !== null) {
-      const cached = this.#idempotency?.get(callKey);
-      if (cached !== undefined) {
-        this.#toRemote(bridgeId, cached);
-        return;
-      }
-      const running = this.#inFlight.get(callKey);
-      if (running !== undefined) {
-        let lines: readonly string[] = [];
-        try {
-          lines = await running;
-        } catch (error) {
-          this.#answerError(
-            bridgeId,
-            ids,
-            error instanceof Error ? error.message : String(error),
-            ErrorCode.bridge_disconnected,
-          );
-          return;
-        }
-        const after = this.#idempotency?.get(callKey);
-        if (after !== undefined) {
-          this.#toRemote(bridgeId, after);
-        } else if (lines.length > 0) {
-          for (const line of lines) {
-            this.#toRemote(bridgeId, line);
-          }
-        } else {
-          this.#answerError(
-            bridgeId,
-            ids,
-            "in-flight tool call produced no response",
-            ErrorCode.bridge_disconnected,
-          );
-        }
-        return;
-      }
+    if (callKey === null) {
+      await this.#forward(bridgeId, entry, data, null);
+      return;
     }
-    const work = this.#forward(bridgeId, entry, data, callKey);
-    if (callKey !== null) {
+    let lines = mcpToolReplay(
+      this.#idempotency?.get(callKey),
+      this.#inFlight.get(callKey),
+    );
+    if (lines === undefined) {
+      const work = this.#forward(bridgeId, entry, data, callKey);
       this.#inFlight.set(callKey, work);
       try {
         await work;
@@ -148,8 +118,33 @@ export class McpBridge {
           this.#inFlight.delete(callKey);
         }
       }
-    } else {
-      await work;
+      return;
+    }
+    if (lines instanceof Promise) {
+      try {
+        lines = await lines;
+      } catch (error) {
+        this.#answerError(
+          bridgeId,
+          data,
+          error instanceof Error ? error.message : String(error),
+          ErrorCode.bridge_disconnected,
+        );
+        return;
+      }
+      lines = mcpToolReplay(this.#idempotency?.get(callKey), lines);
+    }
+    if (lines === undefined) {
+      this.#answerError(
+        bridgeId,
+        data,
+        "in-flight tool call produced no response",
+        ErrorCode.bridge_disconnected,
+      );
+      return;
+    }
+    for (const line of lines) {
+      this.#toRemote(bridgeId, line);
     }
   }
 
@@ -178,14 +173,11 @@ export class McpBridge {
       this.#warn(`[ssh] bridge ${bridgeId.slice(0, 8)}: ${forwarded.warning}`);
     }
     const outLines = forwarded.lines.map((line) => `${line}\n`);
-    const [singleLine] = outLines;
-    if (
-      callKey !== null &&
-      forwarded.ok === true &&
-      outLines.length === 1 &&
-      singleLine !== undefined
-    ) {
-      this.#idempotency?.set(callKey, singleLine);
+    if (callKey !== null) {
+      const singleLine = mcpToolCacheLine(forwarded.ok, outLines);
+      if (singleLine !== undefined) {
+        this.#idempotency?.set(callKey, singleLine);
+      }
     }
     for (const line of outLines) {
       this.#toRemote(bridgeId, line);
@@ -200,12 +192,12 @@ export class McpBridge {
   /** A failure the CLI's client must hear as a JSON-RPC error for every request id, never as silence. */
   #answerError(
     bridgeId: string,
-    ids: readonly (number | string)[],
+    data: string,
     message: string,
     code: number,
   ): void {
     this.#warn(`[ssh] bridge ${bridgeId.slice(0, 8)}: ${message}`);
-    for (const line of jsonRpcErrorLines(ids, code, message)) {
+    for (const line of jsonRpcErrorLines(jsonRpcIdsOf(data), code, message)) {
       this.#toRemote(bridgeId, `${line}\n`);
     }
   }
@@ -244,13 +236,11 @@ function toolCallIdempotencyKey(
   } catch {
     return null;
   }
-  if (!isRecord(record)) {
+  if (!isRecord(record) || typeof record.method !== "string") {
     return null;
   }
-  if (record.method !== "tools/call") {
-    return null;
-  }
-  if (typeof record.id !== "number" && typeof record.id !== "string") {
+  const prefix = mcpToolPrefix(bridgeId, shimEpoch, record.method, record.id);
+  if (prefix === null) {
     return null;
   }
   const params = isRecord(record.params) ? record.params : undefined;
@@ -262,6 +252,5 @@ function toolCallIdempotencyKey(
     .update(canonicalJson(payload))
     .digest("hex")
     .slice(0, 32);
-  const idTag = `${typeof record.id === "number" ? "n" : "s"}:${String(record.id)}`;
-  return `${bridgeId}:${shimEpoch}:${idTag}:${digest}`;
+  return prefix + digest;
 }

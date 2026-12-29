@@ -38,6 +38,9 @@ const SERVER = {
 const line = (id: number, method: string): string =>
   JSON.stringify({ jsonrpc: "2.0", id, method });
 
+const reply = (id: number | string, result: number): string =>
+  `${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`;
+
 describe("McpBridge", () => {
   it("serves a session's tools again after the CLI's MCP server ended, and only the host's forgetting takes the bridge away", async () => {
     const sent: { method: string; params: Record<string, unknown> }[] = [];
@@ -215,6 +218,112 @@ describe("McpBridge", () => {
         call: 4,
         tool: "toolA",
       });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("replays pre-upgrade SQLite keys and keeps ID types and missing params distinct (N0 R3)", async () => {
+    const { db, idempotency } = makeIdempotencyStore(() => 1000);
+    try {
+      let calls = 0;
+      const bridge = new McpBridge(
+        () => undefined,
+        async () => {
+          calls += 1;
+          return Response.json({ jsonrpc: "2.0", id: "7", result: calls });
+        },
+        idempotency,
+      );
+      const sent: string[] = [];
+      bridge.out = (_, params) => {
+        sent.push(String(params.data));
+      };
+      bridge.register("b", expectPresent(bridge.served(SERVER)));
+      const call = async (
+        id: number | string,
+        params: unknown,
+      ): Promise<void> =>
+        bridge.fromRemote(
+          "b",
+          JSON.stringify({ jsonrpc: "2.0", method: "tools/call", id, params }),
+        );
+
+      // Frozen keys from the Node bridge, including lexicographic integer-like keys.
+      idempotency.set("b:0:n:7:f783d5034550befc64bb5eea19cdeb77", reply(7, 10));
+      idempotency.set("b:0:n:7:74234e98afe7498fb5daf1f36ac2d78a", reply(7, 20));
+      idempotency.set("b:0:n:7:abfc0f46ccf8cd6f4c13aeef53e1f7eb", reply(7, 30));
+      const params = {
+        name: "写入",
+        arguments: { nested: [{ z: 2, a: 1 }], "2": 2, "10": 1 },
+        _meta: { progressToken: 1 },
+      };
+      await call(7, params);
+      await call(7, []);
+      await call(7, {});
+      await Promise.all([call("7", params), call("7", params)]);
+      await call("7", params);
+      expect(calls).toBe(1);
+      expect(sent).toEqual([
+        reply(7, 10),
+        reply(7, 20),
+        reply(7, 30),
+        reply("7", 1),
+        reply("7", 1),
+        reply("7", 1),
+      ]);
+      expect(idempotency.get("b:0:s:7:f783d5034550befc64bb5eea19cdeb77")).toBe(
+        reply("7", 1),
+      );
+      bridge.shimGone("b");
+      await call("7", params);
+      expect(sent.at(-1)).toBe(reply("7", 2));
+    } finally {
+      db.close();
+    }
+  });
+
+  it("shares a multi-line reply only with current waiters and bypasses non-calls", async () => {
+    const { db, idempotency } = makeIdempotencyStore(() => 1000);
+    try {
+      let calls = 0;
+      const messages = [
+        { jsonrpc: "2.0", method: "notifications/progress" },
+        { jsonrpc: "2.0", id: 0, result: {} },
+      ];
+      const bridge = new McpBridge(
+        () => undefined,
+        async () => {
+          calls += 1;
+          return Response.json(messages);
+        },
+        idempotency,
+      );
+      const sent: string[] = [];
+      bridge.out = (_, params) => {
+        sent.push(String(params.data));
+      };
+      bridge.register("b", expectPresent(bridge.served(SERVER)));
+      const call = line(0, "tools/call");
+      await Promise.all([
+        bridge.fromRemote("b", call),
+        bridge.fromRemote("b", call),
+      ]);
+      const lines = messages.map((message) => `${JSON.stringify(message)}\n`);
+      expect(sent).toEqual([...lines, ...lines]);
+      await bridge.fromRemote("b", call);
+      expect(calls).toBe(2);
+      for (const data of [
+        line(0, "tools/list"),
+        `[${call}]`,
+        '{"method":"tools/call"}',
+      ]) {
+        await Promise.all([
+          bridge.fromRemote("b", data),
+          bridge.fromRemote("b", data),
+        ]);
+      }
+      expect(calls).toBe(8);
     } finally {
       db.close();
     }

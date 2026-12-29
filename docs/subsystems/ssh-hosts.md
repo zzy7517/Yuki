@@ -64,7 +64,11 @@ Git 项目的 `worktree.create`、`workspace.status`、`workspace.diff` 和 `wor
 
 [McpBridges](../../apps/remote/src/daemon/mcp-bridges.ts) 按会话管理每条 MCP 桥接的主机连接、CLI 侧的 stdio 进程和待答调用。守护进程在启动 CLI 前注册桥接，启动失败或会话结束时释放。主机断线后，未收到答复的调用和新到的调用共享从断线时刻算起的等待窗口（默认 25 秒，上限为 `unattendedMs`），超时返回 `ErrorCode.bridge_disconnected`（`-32009`）。
 
-[会话处理器](../../apps/remote/src/daemon/session-rpc.ts) 在 `session.attach` 时转移桥接归属，并通过 `pendingRequests` 返回尚未应答的 `toApp` 交互请求。声明 `claimBridges: true` 的主机注册好本地工具后发送 `mcp.claim`，桥接先转发积压通知，再重放挂起调用。旧主机省略该字段，守护进程安排好接管回复后即开始转发。主机侧 [SqliteMcpIdempotency](../../apps/host/src/mcp/idempotency.ts)（[迁移 0060](../../apps/host/src/migrations/0060-mcp-tool-idempotency.sql)）按 `(bridgeId, jsonRpcId)` 对 `tools/call` 去重，防止重放导致重复写入。验证见 [daemon.test.ts](../../apps/remote/test/daemon.test.ts)、[resilience.test.ts](../../apps/remote/test/resilience.test.ts) 与 [ssh-agents-restart.test.ts](../../apps/host/test/ssh-agents-restart.test.ts)。
+[会话处理器](../../apps/remote/src/daemon/session-rpc.ts) 在 `session.attach` 时转移桥接归属，并通过 `pendingRequests` 返回尚未应答的 `toApp` 交互请求。声明 `claimBridges: true` 的主机注册好本地工具后发送 `mcp.claim`，桥接先转发积压通知，再重放挂起调用。旧主机省略该字段，守护进程安排好接管回复后即开始转发。
+
+[主机工具桥](../../apps/host/src/ssh/mcp-bridge.ts)调用 [Blood](../../native/core/mcp_bridge.blood) 识别带数字或字符串 ID 的 `tools/call`，生成包含桥接 ID、shim 代次和带类型请求 ID 的键前缀。主机按 [N0 契约](../blood-n0-contracts.md)对工具名和参数做规范化 JSON 编码，追加摘要。shim 退出后代次递增，参数或 ID 类型变化时也不会重用旧结果。
+
+Blood 优先选择 [SQLite](../../apps/host/src/mcp/idempotency.ts) 中 24 小时内的答复，其次复用同键的在途调用。只有 HTTP 转发成功的单行答复写入[原表](../../apps/host/src/migrations/0060-mcp-tool-idempotency.sql)。并发等待者在调用完成后再查一次缓存，未命中就转发本次返回的所有行，没有答复则返回 `bridge_disconnected`。验证见 [ssh-bridge.test.ts](../../apps/host/test/ssh-bridge.test.ts)、[daemon.test.ts](../../apps/remote/test/daemon.test.ts)、[resilience.test.ts](../../apps/remote/test/resilience.test.ts) 与 [ssh-agents-restart.test.ts](../../apps/host/test/ssh-agents-restart.test.ts)。
 
 ## 交互式终端
 
