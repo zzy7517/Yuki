@@ -15,6 +15,7 @@ import type {
   SkillView,
 } from "@yuki/client-contracts";
 import { type Args, Refusal } from "@yuki/host-core/wire";
+import { skillUpdateDecision } from "@yuki/native";
 import { type NewSkill, type SkillRow } from "./catalog";
 import {
   requireFolder,
@@ -515,14 +516,22 @@ export class Library {
           update = { state: "gone", note: this.noRef(address).message };
         } else if (head !== row.commit) {
           update = await this.fetched(address, (got): SkillUpdate => {
-            if (skillFile(got.dir) === undefined) {
+            const hasSkillFile = skillFile(got.dir) !== undefined;
+            const hash = hasSkillFile
+              ? this.storage.hashes.of(got.dir)
+              : undefined;
+            if (hasSkillFile) {
+              this.storage.hashes.forget(got.dir);
+            }
+            const decision = skillUpdateDecision({
+              mode: "look",
+              hasSkillFile,
+              hashMatches: hash === row.hash,
+            });
+            if (decision === "gone") {
               return { state: "gone" as const, note: null };
             }
-            const hash = this.storage.hashes.of(got.dir);
-            this.storage.hashes.forget(got.dir);
-            // The head moved and the skill's files with it, or not. When they did not, the skill
-            // is where the head is now, and said to be.
-            if (hash === row.hash) {
+            if (decision === "current_advance_commit") {
               this.storage.catalog.atCommit(id, got.commit);
               return { state: "current" as const, note: null };
             }
@@ -566,7 +575,15 @@ export class Library {
       const folder = this.storage.folderOf(id);
       const missing = !this.storage.here(folder);
       const edited = !missing && this.storage.hashes.of(folder) !== row.hash;
-      if (edited && !replaceEdited) {
+      const preEditDecision = skillUpdateDecision({
+        mode: "bring",
+        isGit: row.sourceKind === "git",
+        edited,
+        replaceEdited,
+        hasHead: true,
+        headMatchesCommit: false,
+      });
+      if (preEditDecision === "refuse_edited") {
         throw new Refusal(
           "edited",
           `${row.name} was changed in the library since it was fetched; ask again with replaceEdited to keep what was changed in the backups and update`,
@@ -575,14 +592,22 @@ export class Library {
       }
       const address = this.addressOf(row);
       const head = await this.headOf(address);
-      if (head === undefined) {
+      const bringDecision = skillUpdateDecision({
+        mode: "bring",
+        isGit: true,
+        edited,
+        replaceEdited,
+        hasHead: head !== undefined,
+        headMatchesCommit: head === row.commit,
+      });
+      if (bringDecision === "refuse_no_ref") {
         throw this.noRef(address);
       }
       this.placements.allowRetry(id);
       // Whether the library's folder was replaced: a copy is written again only then.
       let replaced = false;
       let after = row;
-      if (head === row.commit) {
+      if (bringDecision === "current_noop") {
         // The repository is where the skill is: nothing to bring in.
         this.storage.catalog.setUpdate(id, { state: "current", note: null });
         after = this.storage.catalog.require(id);

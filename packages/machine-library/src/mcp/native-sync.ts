@@ -29,6 +29,14 @@ import {
   type RuntimeEnv,
 } from "@yuki/runtimes";
 import {
+  mcpDiskWriteDecision,
+  mcpIsManagedKey,
+  mcpOwnsFile,
+  mcpPlanRemove,
+  mcpPlanSync,
+  mcpTomlStripServer,
+} from "@yuki/native";
+import {
   messageOf,
   type Store,
   sqlText,
@@ -78,10 +86,11 @@ export function ownsFile(
   record: AppliedMcpRecord,
   file: NativeMcpFile | undefined,
 ): file is NativeMcpFile {
-  return (
-    file?.writable === true &&
-    file.runtime === record.runtime &&
-    file.path === record.filePath
+  return mcpOwnsFile(
+    file !== undefined,
+    file?.writable === true,
+    file?.runtime === record.runtime,
+    file?.path === record.filePath,
   );
 }
 
@@ -188,45 +197,6 @@ function atomicWrite(filePath: string, content: string): void {
 
 /* ---------------------------------------------------------------- format encoding */
 
-/** Keys managed by Yuki for a given server & format; unknown keys in an existing entry are kept. */
-function managedKeys(format: NativeMcpFormat, row: McpRow): Set<string> {
-  const keys = new Set<string>([
-    "type",
-    "transport",
-    "command",
-    "args",
-    "env",
-    "environment",
-    "url",
-    "httpUrl",
-    "serverUrl",
-    "headers",
-    "http_headers",
-  ]);
-  if (format === "codex") {
-    // Codex rejects keys belonging to the opposite transport (`codexRefused` in Magpie).
-    if (row.transport === "stdio") {
-      for (const k of [
-        "url",
-        "bearer_token_env_var",
-        "http_headers",
-        "env_http_headers",
-        "http_headers_helper",
-        "oauth",
-        "oauth_resource",
-        "auth",
-      ]) {
-        keys.add(k);
-      }
-    } else {
-      for (const k of ["args", "env", "env_vars", "cwd"]) {
-        keys.add(k);
-      }
-    }
-  }
-  return keys;
-}
-
 function encodeLaunch(
   format: NativeMcpFormat,
   row: McpRow,
@@ -307,9 +277,8 @@ export function encodeEntry(
 
   // Merge back any unknown user-authored keys from the previous entry.
   if (old !== undefined) {
-    const owned = managedKeys(format, row);
     for (const [k, v] of Object.entries(old)) {
-      if (owned.has(k) || k in out) {
+      if (mcpIsManagedKey(k, format, row.transport) || k in out) {
         continue;
       }
       out[k] = v;
@@ -439,82 +408,6 @@ function tomlScalar(value: unknown): string {
   return JSON.stringify(String(value));
 }
 
-/** Parse a TOML section header line `[a.b."c"]` into its path segments, or undefined if not a header. */
-function parseTomlHeader(line: string): string[] | undefined {
-  const trimmed = line.trim();
-  if (!trimmed.startsWith("[")) {
-    return undefined;
-  }
-  const many = trimmed.startsWith("[[");
-  const close = many ? "]]" : "]";
-  // Strip trailing inline comment outside quotes before checking the closing bracket.
-  let end = -1;
-  let quote: string | undefined;
-  for (let i = many ? 2 : 1; i < trimmed.length; i += 1) {
-    const ch = trimmed[i]!;
-    if (quote !== undefined) {
-      if (ch === "\\" && quote === '"') {
-        i += 1;
-      } else if (ch === quote) {
-        quote = undefined;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === "#") {
-      break;
-    } else if (trimmed.startsWith(close, i)) {
-      end = i;
-      break;
-    }
-  }
-  if (end === -1) {
-    return undefined;
-  }
-  const inner = trimmed.slice(many ? 2 : 1, end).trim();
-  const parts: string[] = [];
-  let at = 0;
-  while (at < inner.length) {
-    while (at < inner.length && (inner[at] === " " || inner[at] === "\t")) {
-      at += 1;
-    }
-    if (at >= inner.length) {
-      break;
-    }
-    const ch = inner[at]!;
-    if (ch === '"' || ch === "'") {
-      at += 1;
-      let val = "";
-      while (at < inner.length && inner[at] !== ch) {
-        if (ch === '"' && inner[at] === "\\" && at + 1 < inner.length) {
-          at += 1;
-          val += inner[at]!;
-        } else {
-          val += inner[at]!;
-        }
-        at += 1;
-      }
-      at += 1;
-      parts.push(val);
-    } else {
-      const match = /^[A-Za-z0-9_-]+/u.exec(inner.slice(at));
-      if (!match) {
-        return undefined;
-      }
-      parts.push(match[0]);
-      at += match[0].length;
-    }
-    while (at < inner.length && (inner[at] === " " || inner[at] === "\t")) {
-      at += 1;
-    }
-    if (inner[at] === ".") {
-      at += 1;
-    }
-  }
-  return parts.length > 0 ? parts : undefined;
-}
-
 function serializeTomlSection(
   serverName: string,
   entry: Record<string, unknown>,
@@ -545,7 +438,7 @@ function serializeTomlSection(
 
 /**
  * Remove `[mcp_servers.<name>]` and any `[mcp_servers.<name>.*]` sub-tables from raw TOML
- * while preserving every other line, comment, and formatting byte-for-byte.
+ * while preserving every other line, comment, and formatting byte-for-byte (Blood `yuki_mcp_toml_strip_server`).
  */
 function stripTomlServer(
   raw: string,
@@ -553,50 +446,8 @@ function stripTomlServer(
 ): {
   text: string;
   removed: boolean;
-  insertAt: number | undefined;
 } {
-  const lines = raw.split(/\r?\n/u);
-  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
-  const kept: string[] = [];
-  let skipping = false;
-  let removed = false;
-  let insertAt: number | undefined;
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    const header = parseTomlHeader(line);
-    if (header !== undefined) {
-      if (
-        header.length >= 2 &&
-        header[0] === "mcp_servers" &&
-        header[1] === serverName
-      ) {
-        insertAt ??= kept.length;
-        skipping = true;
-        removed = true;
-        continue;
-      }
-      skipping = false;
-    }
-    if (!skipping) {
-      kept.push(line);
-    }
-  }
-  // Collapse redundant trailing blank lines left behind when a section is deleted.
-  while (
-    kept.length > 1 &&
-    kept[kept.length - 1] === "" &&
-    kept[kept.length - 2] === ""
-  ) {
-    kept.pop();
-  }
-  const joined = kept.join(eol);
-  return {
-    text:
-      joined === "" ? "" : joined.endsWith(eol) ? joined : `${joined}${eol}`,
-    removed,
-    insertAt,
-  };
+  return mcpTomlStripServer(raw, serverName);
 }
 
 function readTomlStrict(filePath: string):
@@ -663,30 +514,28 @@ function delTomlEntry(file: NativeMcpFile, serverName: string): void {
 
 /* ---------------------------------------------------------------- high-level sync */
 
-function existingEntryMatches(
+function inspectDiskForWrite(
   file: NativeMcpFile,
   row: McpRow,
-): "absent" | "same" | "conflict" {
+): "write" | "preserve_user_owned" | "conflict" | "unreadable" {
   let raw: string;
   try {
     raw = readFileSync(file.path, "utf8");
   } catch (error) {
     if (noFile(error)) {
-      return "absent";
+      return mcpDiskWriteDecision(false, false, false);
     }
     throw error;
   }
   const parsed = parseServers(raw, file.format);
-  if (parsed.unread) {
-    throw new Error(
-      `${file.path} could not be parsed cleanly; leaving untouched`,
-    );
-  }
-  const match = parsed.servers.find((one) => one.name === row.name);
-  if (match === undefined) {
-    return "absent";
-  }
-  return sameDefinition(match, row) ? "same" : "conflict";
+  const match = parsed.unread
+    ? undefined
+    : parsed.servers.find((one) => one.name === row.name);
+  return mcpDiskWriteDecision(
+    parsed.unread,
+    match !== undefined,
+    match !== undefined && sameDefinition(match, row),
+  );
 }
 
 function writeNative(file: NativeMcpFile, row: McpRow): void {
@@ -720,14 +569,25 @@ const LOCATION_CHANGED =
   "The runtime's configuration path changed. Restore the previous location before syncing this server.";
 
 /** Retain the ownership record on failure so cleanup can retry at the original location. */
-function withdraw(
+function executeWithdrawPlan(
   options: NativeLocation,
   records: readonly AppliedMcpRecord[],
+  files: readonly (NativeMcpFile | undefined)[],
+  actions: readonly ("keep" | "delete_and_forget" | "error_location_changed")[],
 ): Record<string, string> {
   const errors: Record<string, string> = {};
-  for (const rec of records) {
-    const file = primaryMcpFile(rec.runtime, options.home, options.env);
-    if (!ownsFile(rec, file)) {
+  for (let i = 0; i < records.length; i += 1) {
+    const action = actions[i];
+    const rec = records[i];
+    if (action === undefined || action === "keep" || rec === undefined) {
+      continue;
+    }
+    if (action === "error_location_changed") {
+      errors[rec.runtime] = LOCATION_CHANGED;
+      continue;
+    }
+    const file = files[i];
+    if (file === undefined) {
       errors[rec.runtime] = LOCATION_CHANGED;
       continue;
     }
@@ -743,9 +603,8 @@ function withdraw(
 
 /**
  * Synchronize one catalog server across the requested runtimes' native configuration files.
- * - Removes Yuki-applied entries for runtimes no longer ticked (or when renamed / disabled).
- * - Leaves user-owned native entries untouched (never overwrites conflicts, never deletes originals).
- * - Writes/updates native entries for ticked runtimes and records ownership in `mcp_applied`.
+ * All withdraw/apply ownership & path-identity planning executes in one batched Blood call
+ * (`yuki_mcp_plan_sync`), while host I/O performs pre-write disk verification and atomic writes.
  */
 export function syncServerNative(
   options: NativeLocation & {
@@ -758,42 +617,91 @@ export function syncServerNative(
 ): SyncOutcome {
   const { row, wantedRuntimes, nativeOwnedRuntimes, home, env, applied } =
     options;
-  const effectiveWanted = row.enabled ? wantedRuntimes : new Set<string>();
-  const errors = withdraw(
-    options,
-    applied
-      .forServer(row.id)
-      .filter(
-        (rec) =>
-          !effectiveWanted.has(rec.runtime) || rec.serverName !== row.name,
-      ),
+  const existingRecords = applied.forServer(row.id);
+  const existingFiles = existingRecords.map((rec) =>
+    primaryMcpFile(rec.runtime, home, env),
+  );
+  const wantedList = [...wantedRuntimes];
+  const wantedFiles = wantedList.map((runtime) =>
+    primaryMcpFile(runtime, home, env),
+  );
+  const wantedOwners = wantedList.map((runtime) =>
+    applied.ownership(runtime, row.name),
   );
 
-  for (const runtime of effectiveWanted) {
-    const record = applied.ownership(runtime, row.name);
-    if (nativeOwnedRuntimes.has(runtime) && record === undefined) {
+  const plan = mcpPlanSync({
+    rowEnabled: row.enabled,
+    existing: existingRecords.map((rec, i) => {
+      const file = existingFiles[i];
+      return {
+        runtime: rec.runtime,
+        nameMatchesRow: rec.serverName === row.name,
+        primaryExists: file !== undefined,
+        primaryWritable: file?.writable === true,
+        fileMatchesPrimary:
+          file !== undefined &&
+          file.runtime === rec.runtime &&
+          file.path === rec.filePath,
+      };
+    }),
+    wanted: wantedList.map((runtime, j) => {
+      const file = wantedFiles[j];
+      const rec = wantedOwners[j];
+      return {
+        runtime,
+        nativeOwned: nativeOwnedRuntimes.has(runtime),
+        hasOwnershipRecord: rec !== undefined,
+        ownerSameServer: rec?.serverId === row.id,
+        ownerFileMatchesPrimary:
+          rec !== undefined &&
+          file !== undefined &&
+          file.runtime === rec.runtime &&
+          file.path === rec.filePath,
+        primaryExists: file !== undefined,
+        primaryWritable: file?.writable === true,
+      };
+    }),
+  });
+
+  const errors = executeWithdrawPlan(
+    options,
+    existingRecords,
+    existingFiles,
+    plan.withdraw,
+  );
+
+  for (let j = 0; j < wantedList.length; j += 1) {
+    const runtime = wantedList[j];
+    const action = plan.apply[j];
+    if (
+      runtime === undefined ||
+      action === undefined ||
+      action === "skip_disabled" ||
+      action === "skip_native_owned" ||
+      action === "skip_readonly"
+    ) {
       continue;
     }
-    const file = primaryMcpFile(runtime, home, env);
-    if (
-      record !== undefined &&
-      (record.serverId !== row.id || !ownsFile(record, file))
-    ) {
+    if (action === "error_location_changed") {
       errors[runtime] = LOCATION_CHANGED;
       continue;
     }
-    // Discovery-only formats (e.g. Vibe) still receive servers via the session.
-    if (file === undefined || !file.writable) {
+    const file = wantedFiles[j];
+    if (file === undefined) {
       continue;
     }
     try {
-      if (record === undefined) {
-        const standing = existingEntryMatches(file, row);
-        if (standing === "same") {
-          // User already configured the exact same server natively: keep it user-owned.
+      if (action === "check_disk_then_write") {
+        const decision = inspectDiskForWrite(file, row);
+        if (decision === "preserve_user_owned") {
           continue;
         }
-        if (standing === "conflict") {
+        if (decision === "unreadable") {
+          errors[runtime] =
+            `${file.path} could not be parsed cleanly; leaving untouched`;
+          continue;
+        }
+        if (decision === "conflict") {
           errors[runtime] =
             `A different server named "${row.name}" already exists in ${file.path}`;
           continue;
@@ -818,7 +726,24 @@ export function removeServerNative(
     serverId: string;
   },
 ): SyncOutcome {
+  const records = options.applied.forServer(options.serverId);
+  const files = records.map((rec) =>
+    primaryMcpFile(rec.runtime, options.home, options.env),
+  );
+  const actions = mcpPlanRemove(
+    records.map((rec, i) => {
+      const file = files[i];
+      return {
+        primaryExists: file !== undefined,
+        primaryWritable: file?.writable === true,
+        fileMatchesPrimary:
+          file !== undefined &&
+          file.runtime === rec.runtime &&
+          file.path === rec.filePath,
+      };
+    }),
+  );
   return {
-    errors: withdraw(options, options.applied.forServer(options.serverId)),
+    errors: executeWithdrawPlan(options, records, files, actions),
   };
 }

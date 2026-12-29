@@ -8,6 +8,7 @@ import type {
   SkillView,
 } from "@yuki/client-contracts";
 import { effectiveDirectoriesOf } from "@yuki/host-core/directories";
+import { skillKeptSurvivors, skillPlanPlacements } from "@yuki/native";
 import type { AgentRecord, DirectoryRecord, ProjectRecord } from "../targets";
 import { type Args, Refusal } from "@yuki/host-core/wire";
 import { type SkillRow } from "./catalog";
@@ -135,86 +136,107 @@ export class SkillPlacements {
 
   /* ---------------------------------------------------------------- what is wanted, and how it stands */
 
-  /**
-   * The skills folders of the runtimes that the ticked agents of a skill run on: one a runtime,
-   * with those agents. An agent on another machine is placed there, not here, and this host
-   * places on its own; a runtime with no skills folder is never placed.
-   */
-  userWanted(
+  /** Plan live agents, user placements, and project placements in one batched Blood call. */
+  #planFor(
     row: SkillRow,
     agents: ReadonlyMap<string, AgentRecord>,
-  ): Wanted[] {
-    const ticked = new Map<string, string[]>();
-    for (const agentId of row.agents) {
-      if (agentId.startsWith("runtime:")) {
-        const runtime = agentId.slice(8);
-        ticked.set(runtime, [...(ticked.get(runtime) ?? []), agentId]);
-        continue;
-      }
-      const agent = agents.get(agentId);
-      if (agent === undefined) {
-        continue;
-      }
-      if ((agent.machineId ?? this.deps.primary) !== this.deps.primary) {
-        continue;
-      }
-      const ids = ticked.get(agent.runtime) ?? [];
-      ids.push(agentId);
-      ticked.set(agent.runtime, ids);
-    }
+    projects: readonly string[],
+  ): {
+    liveAgents: string[];
+    user: Wanted[];
+    project: Wanted[];
+  } {
+    const roots = this.roots();
     const inShared = isPresentInSharedDir(this.deps.home, row.name);
-    const out: Wanted[] = [];
-    for (const root of this.roots()) {
-      const ids = ticked.get(root.runtime);
-      if (ids === undefined) {
+    const resolvedProjects = projects.map((projectId) => {
+      const project = this.deps.projects?.get(projectId);
+      const localDirs =
+        project === undefined ? [] : this.localDirectoriesOf(project);
+      return { projectId, project, localDirs };
+    });
+    const plan = skillPlanPlacements({
+      agents: row.agents.map((agentId) => {
+        if (agentId.startsWith("runtime:")) {
+          return {
+            isRuntimePrefix: true,
+            exists: true,
+            onPrimaryMachine: true,
+            runtime: agentId.slice(8),
+          };
+        }
+        const agent = agents.get(agentId);
+        return {
+          isRuntimePrefix: false,
+          exists: agent !== undefined,
+          onPrimaryMachine:
+            agent !== undefined &&
+            (agent.machineId ?? this.deps.primary) === this.deps.primary,
+          runtime: agent?.runtime,
+        };
+      }),
+      roots,
+      inShared,
+      projects: resolvedProjects.map((item) => ({
+        exists: item.project !== undefined,
+        localDirCount: item.localDirs.length,
+      })),
+    });
+
+    const liveAgents = row.agents.filter(
+      (_, idx) => plan.liveAgentMask[idx] === true,
+    );
+    const user: Wanted[] = [];
+    for (const placed of plan.userPlacements) {
+      const root = roots[placed.rootIndex];
+      if (root === undefined) {
         continue;
       }
-      // Avoid creating duplicate symlinks for runtimes that already read `~/.agents/skills`
-      // when this skill is already present there.
-      if (inShared && root.readsShared) {
-        continue;
+      const groupedAgents: string[] = [];
+      for (const idx of placed.agentIndices) {
+        const agentId = row.agents[idx];
+        if (agentId !== undefined) {
+          groupedAgents.push(agentId);
+        }
       }
-      out.push({
+      user.push({
         where: userWhere(root.runtime),
         scope: "user",
         runtime: root.runtime,
         directory: join(root.directory, row.name),
-        agents: ids,
+        agents: groupedAgents,
       });
     }
-    return out;
-  }
-
-  /**
-   * The two folders inside each project a skill is given to. A project that is gone, or on
-   * another machine, has no folder here to place in.
-   */
-  projectWanted(row: SkillRow, projects: readonly string[]): Wanted[] {
-    const out: Wanted[] = [];
-    for (const projectId of projects) {
-      const project = this.deps.projects?.get(projectId);
-      if (project === undefined) {
+    const project: Wanted[] = [];
+    for (let p = 0; p < resolvedProjects.length; p += 1) {
+      const item = resolvedProjects[p];
+      if (plan.projectMask[p] !== true || item === undefined) {
         continue;
       }
-      const localDirs = this.localDirectoriesOf(project);
-      if (localDirs.length === 0) {
-        continue;
-      }
-      // Every local directory the project works in: a skill is placed where the work is done.
-      for (const directory of localDirs) {
+      for (const directory of item.localDirs) {
         for (const { dir, runtime } of PROJECT_DIRS) {
-          out.push({
-            where: projectWhere(projectId, dir),
+          project.push({
+            where: projectWhere(item.projectId, dir),
             scope: "project",
             runtime,
             directory: join(directory.path, dir, row.name),
             agents: [],
-            project,
+            project: item.project,
           });
         }
       }
     }
-    return out;
+    return { liveAgents, user, project };
+  }
+
+  userWanted(
+    row: SkillRow,
+    agents: ReadonlyMap<string, AgentRecord>,
+  ): Wanted[] {
+    return this.#planFor(row, agents, []).user;
+  }
+
+  projectWanted(row: SkillRow, projects: readonly string[]): Wanted[] {
+    return this.#planFor(row, new Map(), projects).project;
   }
 
   /** A placement as the page sees it. */
@@ -265,10 +287,8 @@ export class SkillPlacements {
     const folder = this.storage.folderOf(row.id);
     const missing = !this.storage.here(folder);
     const kept = this.storage.catalog.keptOf(row.id);
-    const wanted = [
-      ...this.userWanted(row, agents),
-      ...this.projectWanted(row, projects),
-    ];
+    const planned = this.#planFor(row, agents, projects);
+    const wanted = [...planned.user, ...planned.project];
     const placements = missing
       ? wanted.map((one) =>
           this.shown(one, { state: "error", detail: GONE }, kept),
@@ -563,21 +583,15 @@ export class SkillPlacements {
    */
   async reconcile(row: SkillRow, rewrite: boolean): Promise<Reconciled> {
     const id = row.id;
-    // An agent that is no more is ticked for nothing.
-    const live = row.agents.filter(
-      (agentId) =>
-        agentId.startsWith("runtime:") ||
-        this.deps.agents?.get(agentId) !== undefined,
-    );
+    const agents = this.agentsById();
+    const projectIds = this.storage.catalog.givenTo(id);
+    const planned = this.#planFor(row, agents, projectIds);
     const current =
-      live.length === row.agents.length
+      planned.liveAgents.length === row.agents.length
         ? row
-        : this.storage.catalog.setAgents(id, live);
+        : this.storage.catalog.setAgents(id, planned.liveAgents);
     const folder = this.storage.folderOf(id);
-    const wanted = [
-      ...this.userWanted(current, this.agentsById()),
-      ...this.projectWanted(current, this.storage.catalog.givenTo(id)),
-    ];
+    const wanted = [...planned.user, ...planned.project];
     const wheres = new Set(wanted.map((one) => one.where));
     // Every project the skill is given to has its block in the exclude file written again, not
     // only where this write changed something: whether what stands in a folder is this host's
@@ -590,7 +604,8 @@ export class SkillPlacements {
     // What the last tries said is said again by the views until this try has had its own word.
     this.forgetWhy(id);
     let absent = false;
-    if (this.storage.here(folder)) {
+    const libPresent = this.storage.here(folder);
+    if (libPresent) {
       for (const one of wanted) {
         const after = await ensurePlaced({
           id,
@@ -616,22 +631,14 @@ export class SkillPlacements {
     await this.takeAwayEverywhere(id, folder, current.name, (where) =>
       wheres.has(where),
     );
-    // A choice to leave what stands is about something in the way of a placement, or one that
-    // could not be looked into. It is kept only where that is still so.
-    const inTheWay = (one: Wanted): string | undefined => {
-      if (!this.storage.here(folder)) {
-        return one.where;
-      }
-      const standing = standingAt(id, folder, one.directory);
-      return standing.state === "conflict" || standing.state === "error"
-        ? one.where
-        : undefined;
-    };
+    // A choice to leave what stands is kept only where a conflict/error remains (Blood `yuki_skill_kept_survivors`).
+    const standings = libPresent
+      ? wanted.map((one) => standingAt(id, folder, one.directory))
+      : wanted.map(() => ({ state: "absent" as const }));
+    const keepMask = skillKeptSurvivors(libPresent, standings);
     this.storage.catalog.unkeepExcept(
       id,
-      wanted
-        .map((one) => inTheWay(one))
-        .filter((where): where is string => where !== undefined),
+      wanted.filter((_, idx) => keepMask[idx] === true).map((one) => one.where),
     );
     return { projects, absent };
   }
@@ -871,21 +878,36 @@ export class SkillPlacements {
           throw new Refusal("notFound", `no skill is ${id}`, { id });
         }
         const asked = [...new Set(args.strings("agents"))];
-        const wantedRuntimes = new Set<string>();
-        for (const target of asked) {
-          if (target.startsWith("runtime:")) {
-            const rt = target.slice(8);
-            if (rt !== "") {
-              wantedRuntimes.add(rt);
+        const roots = this.roots();
+        const planned = skillPlanPlacements({
+          agents: asked.map((target) => {
+            if (target.startsWith("runtime:")) {
+              return {
+                isRuntimePrefix: true,
+                exists: true,
+                onPrimaryMachine: true,
+                runtime: target.slice(8),
+              };
             }
-            continue;
-          }
-          const agent = this.deps.agents?.get(target);
-          if (
-            agent !== undefined &&
-            (agent.machineId ?? this.deps.primary) === this.deps.primary
-          ) {
-            wantedRuntimes.add(agent.runtime);
+            const agent = this.deps.agents?.get(target);
+            return {
+              isRuntimePrefix: false,
+              exists: agent !== undefined,
+              onPrimaryMachine:
+                agent !== undefined &&
+                (agent.machineId ?? this.deps.primary) === this.deps.primary,
+              runtime: agent?.runtime,
+            };
+          }),
+          roots,
+          inShared: false,
+          projects: [],
+        });
+        const wantedRuntimes = new Set<string>();
+        for (const placed of planned.userPlacements) {
+          const root = roots[placed.rootIndex];
+          if (root !== undefined) {
+            wantedRuntimes.add(root.runtime);
           }
         }
         const { errors } = await syncNativeSkill({

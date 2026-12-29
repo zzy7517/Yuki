@@ -1,0 +1,1435 @@
+namespace yuki
+
+// Pure cross-platform MCP machine-library rules (L1):
+// - JSONC comment & trailing-comma stripping (`loose`)
+// - Windows stdio wrapper canonicalization (`cmd /c`, `.exe/.cmd/.bat/.ps1`)
+// - Launch-equivalence vs full-definition-equivalence (env & headers)
+// - Same-runtime dedup, same-name majority clustering (tie-break first-seen)
+// - Catalog matching (different-name merges ONLY identical definitions)
+// - Truncated TOML incomplete-read filtering & writer refusal
+// - TOML `[mcp_servers.<name>]` header parser & section stripping
+// - Managed-service ownership, sync, rename, disable, uncheck & retract planning (postmortem 075)
+//
+// Zero host imports and zero mutable global state; unknown codes or undersized buffers fail closed.
+
+priv const ML_MCP_ERR: u32 = 4294967295
+priv const ML_MCP_NONE: u32 = 4294967295
+priv const ML_MCP_DEF_WORDS: u64 = 10
+
+priv fn ml_mcp_lower_ascii(c: u16) -> u16 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+priv fn ml_mcp_eq_slice(s: [u16], a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    if a_len != b_len { return false }
+    let i: u64 = 0
+    while i < a_len {
+        if s[a_start + i] != s[b_start + i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn ml_mcp_eq_ascii_ci(s: [u16], start: u64, len: u64, word: [u8]) -> bool {
+    if len != word.len() { return false }
+    let i: u64 = 0
+    while i < len {
+        if ml_mcp_lower_ascii(s[start + i]) != word[i].to_u16() { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn ml_mcp_ends_with_ci(s: [u16], start: u64, len: u64, suffix: [u8]) -> bool {
+    if len < suffix.len() { return false }
+    ml_mcp_eq_ascii_ci(s, start + len - suffix.len(), suffix.len(), suffix)
+}
+
+priv fn ml_mcp_trim_start(s: [u16], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && whitespace(s[i]) { i += 1 }
+    i
+}
+
+priv fn ml_mcp_trim_end(s: [u16], start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start && whitespace(s[e - 1]) { e -= 1 }
+    e
+}
+
+priv fn ml_mcp_span_valid(str_len: u64, spans: [u32], idx: u32) -> bool {
+    let pos = idx.to_u64() * 2
+    if pos + 2 > spans.len() { return false }
+    let start = spans[pos].to_u64()
+    let len = spans[pos + 1].to_u64()
+    start <= str_len && len <= str_len - start
+}
+
+// -----------------------------------------------------------------------------
+// 1. JSONC comment and trailing-comma stripping (`loose`)
+// -----------------------------------------------------------------------------
+
+priv fn ml_mcp_skip_jsonc_comments(src: [u16], offset: u64) -> u64 {
+    let look = offset
+    let len = src.len()
+    while look < len {
+        while look < len && whitespace(src[look]) { look += 1 }
+        if look + 1 < len && src[look] == 47 && src[look + 1] == 47 {
+            while look < len && src[look] != 10 { look += 1 }
+        } else if look + 1 < len && src[look] == 47 && src[look + 1] == 42 {
+            let p = look + 2
+            let found = false
+            while p + 1 < len {
+                if src[p] == 42 && src[p + 1] == 47 {
+                    look = p + 2
+                    found = true
+                    break
+                }
+                p += 1
+            }
+            if !found { return len }
+        } else {
+            break
+        }
+    }
+    look
+}
+
+// Strip `//`, `/* */` comments and trailing commas before `}` / `]` outside quotes.
+// Caller must allocate `dst.len() >= src.len() + 1`. Returns output length or ML_MCP_ERR.
+@export("yuki_mcp_strip_jsonc")
+pub fn mcp_strip_jsonc(src: [u16], mut dst: [u16]) -> u32 {
+    let len = src.len()
+    if dst.len() < len + 1 { return ML_MCP_ERR }
+    let out: u64 = 0
+    let quote: u16 = 0
+    let at: u64 = 0
+    while at < len {
+        let ch = src[at]
+        let has_next = at + 1 < len
+        let next: u16 = if has_next { src[at + 1] } else { 0 }
+        if quote != 0 {
+            dst[out] = ch
+            out += 1
+            if ch == 92 {
+                if has_next {
+                    dst[out] = next
+                    out += 1
+                }
+                at += 2
+            } else {
+                if ch == quote { quote = 0 }
+                at += 1
+            }
+            continue
+        }
+        if ch == 34 || ch == 39 {
+            quote = ch
+            dst[out] = ch
+            out += 1
+            at += 1
+        } else if ch == 47 && has_next && next == 47 {
+            while at < len && src[at] != 10 { at += 1 }
+            dst[out] = 10
+            out += 1
+            at += 1
+        } else if ch == 47 && has_next && next == 42 {
+            let p = at + 2
+            let found = false
+            while p + 1 < len {
+                if src[p] == 42 && src[p + 1] == 47 {
+                    at = p + 2
+                    found = true
+                    break
+                }
+                p += 1
+            }
+            if !found { at = len }
+        } else if ch == 44 {
+            let look = ml_mcp_skip_jsonc_comments(src, at + 1)
+            if look >= len || (src[look] != 125 && src[look] != 93) {
+                dst[out] = ch
+                out += 1
+            }
+            at += 1
+        } else {
+            dst[out] = ch
+            out += 1
+            at += 1
+        }
+    }
+    out.to_u32()
+}
+
+// -----------------------------------------------------------------------------
+// 2. Canonical stdio launch & full-definition equivalence
+// -----------------------------------------------------------------------------
+
+// Canonicalize `(cmd, args)`: unwrap `cmd[.exe] /c <real_cmd> ...` and strip
+// `.exe`/`.cmd`/`.bat`/`.ps1` when the command has no path separator.
+// Writes `[has_cmd, canon_start, canon_len, first_arg_idx]` into `out[0..4]`.
+priv fn ml_mcp_canon_stdio(
+    str_buf: [u16],
+    spans: [u32],
+    cmd_span: u32,
+    args_off: u32,
+    args_len: u32,
+    mut out: [u32],
+) -> bool {
+    if out.len() < 4 { return false }
+    if cmd_span == ML_MCP_NONE {
+        out[0] = 0
+        out[1] = 0
+        out[2] = 0
+        out[3] = 0
+        return true
+    }
+    if !ml_mcp_span_valid(str_buf.len(), spans, cmd_span) { return false }
+    let raw_s = spans[cmd_span.to_u64() * 2].to_u64()
+    let raw_l = spans[cmd_span.to_u64() * 2 + 1].to_u64()
+    let c_start = ml_mcp_trim_start(str_buf, raw_s, raw_s + raw_l)
+    let c_end = ml_mcp_trim_end(str_buf, c_start, raw_s + raw_l)
+    let c_len = c_end - c_start
+    let first_arg: u32 = 0
+
+    if args_len >= 2 && (ml_mcp_eq_ascii_ci(str_buf, c_start, c_len, b"cmd") ||
+        ml_mcp_eq_ascii_ci(str_buf, c_start, c_len, b"cmd.exe")) {
+        if !ml_mcp_span_valid(str_buf.len(), spans, args_off) ||
+           !ml_mcp_span_valid(str_buf.len(), spans, args_off + 1) {
+            return false
+        }
+        let a0_s = spans[args_off.to_u64() * 2].to_u64()
+        let a0_l = spans[args_off.to_u64() * 2 + 1].to_u64()
+        if ml_mcp_eq_ascii_ci(str_buf, a0_s, a0_l, b"/c") {
+            let a1_s = spans[(args_off + 1).to_u64() * 2].to_u64()
+            let a1_l = spans[(args_off + 1).to_u64() * 2 + 1].to_u64()
+            c_start = ml_mcp_trim_start(str_buf, a1_s, a1_s + a1_l)
+            c_end = ml_mcp_trim_end(str_buf, c_start, a1_s + a1_l)
+            c_len = c_end - c_start
+            first_arg = 2
+        }
+    }
+
+    let has_sep = false
+    let i = c_start
+    while i < c_end {
+        let ch = str_buf[i]
+        if ch == 47 || ch == 92 {
+            has_sep = true
+            break
+        }
+        i += 1
+    }
+    if !has_sep && c_len >= 4 {
+        if ml_mcp_ends_with_ci(str_buf, c_start, c_len, b".exe") ||
+           ml_mcp_ends_with_ci(str_buf, c_start, c_len, b".cmd") ||
+           ml_mcp_ends_with_ci(str_buf, c_start, c_len, b".bat") ||
+           ml_mcp_ends_with_ci(str_buf, c_start, c_len, b".ps1") {
+            c_len -= 4
+        }
+    }
+
+    out[0] = 1
+    out[1] = c_start.to_u32()
+    out[2] = c_len.to_u32()
+    out[3] = first_arg
+    true
+}
+
+@export("yuki_mcp_canonical_stdio")
+pub fn mcp_canonical_stdio(
+    str_buf: [u16],
+    spans: [u32],
+    cmd_span: u32,
+    args_off: u32,
+    args_len: u32,
+    mut out: [u32],
+) -> u32 {
+    if ml_mcp_canon_stdio(str_buf, spans, cmd_span, args_off, args_len, mut out) { 1 } else { 0 }
+}
+
+priv fn ml_mcp_kv_equal(
+    str_buf: [u16],
+    spans: [u32],
+    a_off: u32,
+    a_len: u32,
+    b_off: u32,
+    b_len: u32,
+) -> i32 {
+    if a_len != b_len { return 0 }
+    let n = a_len.to_u64()
+    let slen = str_buf.len()
+    let i: u64 = 0
+    while i < n {
+        let ak = a_off + (i * 2).to_u32()
+        let av = ak + 1
+        if !ml_mcp_span_valid(slen, spans, ak) || !ml_mcp_span_valid(slen, spans, av) {
+            return -1
+        }
+        let ak_s = spans[ak.to_u64() * 2].to_u64()
+        let ak_l = spans[ak.to_u64() * 2 + 1].to_u64()
+        let av_s = spans[av.to_u64() * 2].to_u64()
+        let av_l = spans[av.to_u64() * 2 + 1].to_u64()
+        let matched = false
+        let j: u64 = 0
+        while j < n {
+            let bk = b_off + (j * 2).to_u32()
+            let bv = bk + 1
+            if !ml_mcp_span_valid(slen, spans, bk) || !ml_mcp_span_valid(slen, spans, bv) {
+                return -1
+            }
+            let bk_s = spans[bk.to_u64() * 2].to_u64()
+            let bk_l = spans[bk.to_u64() * 2 + 1].to_u64()
+            if ml_mcp_eq_slice(str_buf, ak_s, ak_l, bk_s, bk_l) {
+                let bv_s = spans[bv.to_u64() * 2].to_u64()
+                let bv_l = spans[bv.to_u64() * 2 + 1].to_u64()
+                if ml_mcp_eq_slice(str_buf, av_s, av_l, bv_s, bv_l) {
+                    matched = true
+                }
+                break
+            }
+            j += 1
+        }
+        if !matched { return 0 }
+        i += 1
+    }
+    1
+}
+
+// Compare two definitions `a` and `b` in `defs` (10 u32 words each):
+// [0]=transport(0=stdio,1=http,2=sse), [1]=cmd_span, [2]=args_off, [3]=args_len,
+// [4]=url_span, [5]=env_off, [6]=env_len, [7]=hdr_off, [8]=hdr_len, [9]=reserved.
+// Returns bitmask: bit 0 = same_launch, bit 1 = same_definition, or -1 on invalid input.
+priv fn ml_mcp_compare_two(str_buf: [u16], spans: [u32], defs: [u32], a: u32, b: u32) -> i32 {
+    let ao = a.to_u64() * ML_MCP_DEF_WORDS
+    let bo = b.to_u64() * ML_MCP_DEF_WORDS
+    if ao + ML_MCP_DEF_WORDS > defs.len() || bo + ML_MCP_DEF_WORDS > defs.len() {
+        return -1
+    }
+    let ta = defs[ao]
+    let tb = defs[bo]
+    if ta > 2 || tb > 2 { return -1 }
+    if ta != tb { return 0 }
+
+    let same_launch = false
+    let slen = str_buf.len()
+    if ta == 0 {
+        let ca: Vec<u32> = [0, 0, 0, 0]
+        let cb: Vec<u32> = [0, 0, 0, 0]
+        if !ml_mcp_canon_stdio(str_buf, spans, defs[ao + 1], defs[ao + 2], defs[ao + 3], mut ca.slice_mut(0, 4)) {
+            return -1
+        }
+        if !ml_mcp_canon_stdio(str_buf, spans, defs[bo + 1], defs[bo + 2], defs[bo + 3], mut cb.slice_mut(0, 4)) {
+            return -1
+        }
+        if ca[0] == cb[0] {
+            let cmd_eq = if ca[0] == 0 {
+                true
+            } else {
+                ml_mcp_eq_slice(str_buf, ca[1].to_u64(), ca[2].to_u64(), cb[1].to_u64(), cb[2].to_u64())
+            }
+            if cmd_eq {
+                let rem_a = defs[ao + 3] - ca[3]
+                let rem_b = defs[bo + 3] - cb[3]
+                if rem_a == rem_b {
+                    same_launch = true
+                    let k: u32 = 0
+                    while k < rem_a {
+                        let sa = defs[ao + 2] + ca[3] + k
+                        let sb = defs[bo + 2] + cb[3] + k
+                        if !ml_mcp_span_valid(slen, spans, sa) || !ml_mcp_span_valid(slen, spans, sb) {
+                            return -1
+                        }
+                        if !ml_mcp_eq_slice(
+                            str_buf,
+                            spans[sa.to_u64() * 2].to_u64(),
+                            spans[sa.to_u64() * 2 + 1].to_u64(),
+                            spans[sb.to_u64() * 2].to_u64(),
+                            spans[sb.to_u64() * 2 + 1].to_u64(),
+                        ) {
+                            same_launch = false
+                            break
+                        }
+                        k += 1
+                    }
+                }
+            }
+        }
+    } else {
+        let ua = defs[ao + 4]
+        let ub = defs[bo + 4]
+        if ua == ML_MCP_NONE && ub == ML_MCP_NONE {
+            same_launch = true
+        } else if ua != ML_MCP_NONE && ub != ML_MCP_NONE {
+            if !ml_mcp_span_valid(slen, spans, ua) || !ml_mcp_span_valid(slen, spans, ub) {
+                return -1
+            }
+            let as0 = spans[ua.to_u64() * 2].to_u64()
+            let al0 = spans[ua.to_u64() * 2 + 1].to_u64()
+            let bs0 = spans[ub.to_u64() * 2].to_u64()
+            let bl0 = spans[ub.to_u64() * 2 + 1].to_u64()
+            let at0 = ml_mcp_trim_start(str_buf, as0, as0 + al0)
+            let at1 = ml_mcp_trim_end(str_buf, at0, as0 + al0)
+            let bt0 = ml_mcp_trim_start(str_buf, bs0, bs0 + bl0)
+            let bt1 = ml_mcp_trim_end(str_buf, bt0, bs0 + bl0)
+            same_launch = ml_mcp_eq_slice(str_buf, at0, at1 - at0, bt0, bt1 - bt0)
+        }
+    }
+
+    if !same_launch { return 0 }
+    let env_eq = ml_mcp_kv_equal(str_buf, spans, defs[ao + 5], defs[ao + 6], defs[bo + 5], defs[bo + 6])
+    if env_eq < 0 { return -1 }
+    if env_eq == 0 { return 1 }
+    let hdr_eq = ml_mcp_kv_equal(str_buf, spans, defs[ao + 7], defs[ao + 8], defs[bo + 7], defs[bo + 8])
+    if hdr_eq < 0 { return -1 }
+    if hdr_eq == 0 { 1 } else { 3 }
+}
+
+@export("yuki_mcp_compare_defs")
+pub fn mcp_compare_defs(
+    str_buf: [u16],
+    spans: [u32],
+    defs: [u32],
+    pairs: [u32],
+    pair_count: u32,
+    mut out: [u32],
+) -> u32 {
+    let n = pair_count.to_u64()
+    if pairs.len() < n * 2 || out.len() < n { return ML_MCP_ERR }
+    let i: u64 = 0
+    while i < n {
+        let res = ml_mcp_compare_two(str_buf, spans, defs, pairs[i * 2], pairs[i * 2 + 1])
+        if res < 0 { return ML_MCP_ERR }
+        out[i] = res.to_u32()
+        i += 1
+    }
+    pair_count
+}
+
+// -----------------------------------------------------------------------------
+// 3. Same-runtime dedup + same-name majority clustering (tie-break first-seen)
+// -----------------------------------------------------------------------------
+
+// `entries`: 4 u32 words per entry: [name_id, runtime_id, def_idx, skip_flag].
+// Writes `group_count` records into `out_groups` (6 words each):
+//   [name_id, primary_entry_idx, from_off, from_len, others_off, others_len]
+// and entry indices into `out_indices`.
+@export("yuki_mcp_cluster_found")
+pub fn mcp_cluster_found(
+    str_buf: [u16],
+    spans: [u32],
+    defs: [u32],
+    entries: [u32],
+    entry_count: u32,
+    mut out_groups: [u32],
+    mut out_indices: [u32],
+) -> u32 {
+    let n = entry_count.to_u64()
+    if entries.len() < n * 4 { return ML_MCP_ERR }
+    let group_names: Vec<u32> = []
+    let group_heads: Vec<u32> = []
+    let next_in_group: Vec<u32> = []
+    let kept: Vec<u32> = []
+    let i: u64 = 0
+    while i < n {
+        next_in_group.push(ML_MCP_NONE)
+        kept.push(0)
+        i += 1
+    }
+
+    // Group by name_id (first-seen order) and dedup same runtime within each name_id.
+    let group_tails: Vec<u32> = []
+    i = 0
+    while i < n {
+        let skip = entries[i * 4 + 3]
+        if skip != 0 {
+            i += 1
+            continue
+        }
+        let nid = entries[i * 4]
+        let rid = entries[i * 4 + 1]
+        let g: u64 = 0
+        let found_g = false
+        while g < group_names.len() {
+            if group_names[g] == nid {
+                found_g = true
+                break
+            }
+            g += 1
+        }
+        if !found_g {
+            group_names.push(nid)
+            group_heads.push(i.to_u32())
+            group_tails.push(i.to_u32())
+            kept[i] = 1
+        } else {
+            // Check if runtime_id already seen in this name group.
+            let dup = false
+            let cur = group_heads[g]
+            while cur != ML_MCP_NONE {
+                if entries[cur.to_u64() * 4 + 1] == rid {
+                    dup = true
+                    break
+                }
+                cur = next_in_group[cur.to_u64()]
+            }
+            if !dup {
+                let tail = group_tails[g]
+                next_in_group[tail.to_u64()] = i.to_u32()
+                group_tails[g] = i.to_u32()
+                kept[i] = 1
+            }
+        }
+        i += 1
+    }
+
+    let gcount = group_names.len()
+    if out_groups.len() < gcount * 6 { return ML_MCP_ERR }
+    let out_pos: u64 = 0
+    let g: u64 = 0
+    while g < gcount {
+        let members: Vec<u32> = []
+        let cur = group_heads[g]
+        while cur != ML_MCP_NONE {
+            members.push(cur)
+            cur = next_in_group[cur.to_u64()]
+        }
+        // Cluster members by full definition equivalence (`sameDefinition`).
+        let cluster_rep_def: Vec<u32> = []
+        let cluster_size: Vec<u32> = []
+        let member_cluster: Vec<u32> = []
+        let m: u64 = 0
+        while m < members.len() {
+            let eidx = members[m]
+            let def_idx = entries[eidx.to_u64() * 4 + 2]
+            let c: u64 = 0
+            let matched = false
+            while c < cluster_rep_def.len() {
+                let cmp = ml_mcp_compare_two(str_buf, spans, defs, cluster_rep_def[c], def_idx)
+                if cmp < 0 { return ML_MCP_ERR }
+                if (cmp & 2) != 0 {
+                    cluster_size[c] = cluster_size[c] + 1
+                    member_cluster.push(c.to_u32())
+                    matched = true
+                    break
+                }
+                c += 1
+            }
+            if !matched {
+                member_cluster.push(cluster_rep_def.len().to_u32())
+                cluster_rep_def.push(def_idx)
+                cluster_size.push(1)
+            }
+            m += 1
+        }
+
+        // Largest cluster wins; tie-break by first-seen cluster order (`>` not `>=`).
+        let best_c: u64 = 0
+        let c: u64 = 1
+        while c < cluster_size.len() {
+            if cluster_size[c] > cluster_size[best_c] {
+                best_c = c
+            }
+            c += 1
+        }
+
+        let from_off = out_pos
+        let primary_entry: u32 = ML_MCP_NONE
+        m = 0
+        while m < members.len() {
+            if member_cluster[m].to_u64() == best_c {
+                if primary_entry == ML_MCP_NONE { primary_entry = members[m] }
+                if out_pos >= out_indices.len() { return ML_MCP_ERR }
+                out_indices[out_pos] = members[m]
+                out_pos += 1
+            }
+            m += 1
+        }
+        let from_len = out_pos - from_off
+
+        // Emit differing clusters in cluster order, then member order.
+        let others_off = out_pos
+        c = 0
+        while c < cluster_size.len() {
+            if c != best_c {
+                m = 0
+                while m < members.len() {
+                    if member_cluster[m].to_u64() == c {
+                        if out_pos >= out_indices.len() { return ML_MCP_ERR }
+                        out_indices[out_pos] = members[m]
+                        out_pos += 1
+                    }
+                    m += 1
+                }
+            }
+            c += 1
+        }
+        let others_len = out_pos - others_off
+
+        out_groups[g * 6] = group_names[g]
+        out_groups[g * 6 + 1] = primary_entry
+        out_groups[g * 6 + 2] = from_off.to_u32()
+        out_groups[g * 6 + 3] = from_len.to_u32()
+        out_groups[g * 6 + 4] = others_off.to_u32()
+        out_groups[g * 6 + 5] = others_len.to_u32()
+        g += 1
+    }
+    gcount.to_u32()
+}
+
+// -----------------------------------------------------------------------------
+// 4. Batched catalog-to-native matching (`matchNativeForRow` + consumed tracking)
+// -----------------------------------------------------------------------------
+
+// `rows`: 2 words per catalog row: [name_id, def_idx]
+// `found_meta`: 6 words per Found: [name_id, primary_def_idx, from_off, from_len, others_off, others_len]
+// `found_places`: 1 word per from-place: [runtime_id]
+// `found_others`: 2 words per other-item: [runtime_id, def_idx]
+// Outputs:
+//   `out_row_summary`: 4 words per row: [native_off, native_len, diff_off, diff_len]
+//   `out_matches`: 3 words per emitted origin/diff: [found_idx, is_other(0/1), local_idx]
+//   `out_consumed_from`: 1 word per from-place (0=remaining, 1=consumed)
+//   `out_consumed_others`: 1 word per other-item (0=remaining, 1=consumed)
+// Returns total emitted matches in `out_matches` (count of 3-word records) or ML_MCP_ERR.
+@export("yuki_mcp_match_catalog")
+pub fn mcp_match_catalog(
+    str_buf: [u16],
+    spans: [u32],
+    defs: [u32],
+    rows: [u32],
+    row_count: u32,
+    found_meta: [u32],
+    found_count: u32,
+    found_places: [u32],
+    found_others: [u32],
+    mut out_row_summary: [u32],
+    mut out_matches: [u32],
+    mut out_consumed_from: [u32],
+    mut out_consumed_others: [u32],
+) -> u32 {
+    let rc = row_count.to_u64()
+    let fc = found_count.to_u64()
+    if rows.len() < rc * 2 || found_meta.len() < fc * 6 || out_row_summary.len() < rc * 4 {
+        return ML_MCP_ERR
+    }
+    let ci: u64 = 0
+    while ci < out_consumed_from.len() { out_consumed_from[ci] = 0; ci += 1 }
+    ci = 0
+    while ci < out_consumed_others.len() { out_consumed_others[ci] = 0; ci += 1 }
+
+    let match_pos: u64 = 0
+    let r: u64 = 0
+    while r < rc {
+        let row_name = rows[r * 2]
+        let row_def = rows[r * 2 + 1]
+        let seen_native: Vec<u32> = []
+        let seen_diff: Vec<u32> = []
+        let row_nat_f: Vec<u32> = []
+        let row_nat_o: Vec<u32> = []
+        let row_nat_i: Vec<u32> = []
+        let row_dif_f: Vec<u32> = []
+        let row_dif_o: Vec<u32> = []
+        let row_dif_i: Vec<u32> = []
+
+        let f: u64 = 0
+        while f < fc {
+            let f_name = found_meta[f * 6]
+            let f_def = found_meta[f * 6 + 1]
+            let f_from_off = found_meta[f * 6 + 2].to_u64()
+            let f_from_len = found_meta[f * 6 + 3].to_u64()
+            let f_oth_off = found_meta[f * 6 + 4].to_u64()
+            let f_oth_len = found_meta[f * 6 + 5].to_u64()
+            if f_from_off + f_from_len > found_places.len() ||
+               f_from_off + f_from_len > out_consumed_from.len() ||
+               (f_oth_off + f_oth_len) * 2 > found_others.len() ||
+               f_oth_off + f_oth_len > out_consumed_others.len() {
+                return ML_MCP_ERR
+            }
+
+            let primary_cmp = ml_mcp_compare_two(str_buf, spans, defs, row_def, f_def)
+            if primary_cmp < 0 { return ML_MCP_ERR }
+            let primary_same = (primary_cmp & 2) != 0
+
+            if f_name == row_name {
+                let p: u64 = 0
+                while p < f_from_len {
+                    let rt = found_places[f_from_off + p]
+                    out_consumed_from[f_from_off + p] = 1
+                    if primary_same {
+                        let has = false
+                        let k: u64 = 0
+                        while k < seen_native.len() {
+                            if seen_native[k] == rt { has = true; break }
+                            k += 1
+                        }
+                        if !has {
+                            seen_native.push(rt)
+                            row_nat_f.push(f.to_u32())
+                            row_nat_o.push(0)
+                            row_nat_i.push(p.to_u32())
+                        }
+                    } else {
+                        let has = false
+                        let k: u64 = 0
+                        while k < seen_native.len() {
+                            if seen_native[k] == rt { has = true; break }
+                            k += 1
+                        }
+                        k = 0
+                        while !has && k < seen_diff.len() {
+                            if seen_diff[k] == rt { has = true; break }
+                            k += 1
+                        }
+                        if !has {
+                            seen_diff.push(rt)
+                            row_dif_f.push(f.to_u32())
+                            row_dif_o.push(0)
+                            row_dif_i.push(p.to_u32())
+                        }
+                    }
+                    p += 1
+                }
+
+                let o: u64 = 0
+                while o < f_oth_len {
+                    let rt = found_others[(f_oth_off + o) * 2]
+                    let o_def = found_others[(f_oth_off + o) * 2 + 1]
+                    out_consumed_others[f_oth_off + o] = 1
+                    let o_cmp = ml_mcp_compare_two(str_buf, spans, defs, row_def, o_def)
+                    if o_cmp < 0 { return ML_MCP_ERR }
+                    if (o_cmp & 2) != 0 {
+                        let has = false
+                        let k: u64 = 0
+                        while k < seen_native.len() {
+                            if seen_native[k] == rt { has = true; break }
+                            k += 1
+                        }
+                        if !has {
+                            seen_native.push(rt)
+                            row_nat_f.push(f.to_u32())
+                            row_nat_o.push(1)
+                            row_nat_i.push(o.to_u32())
+                        }
+                    } else {
+                        let has = false
+                        let k: u64 = 0
+                        while k < seen_native.len() {
+                            if seen_native[k] == rt { has = true; break }
+                            k += 1
+                        }
+                        k = 0
+                        while !has && k < seen_diff.len() {
+                            if seen_diff[k] == rt { has = true; break }
+                            k += 1
+                        }
+                        if !has {
+                            seen_diff.push(rt)
+                            row_dif_f.push(f.to_u32())
+                            row_dif_o.push(1)
+                            row_dif_i.push(o.to_u32())
+                        }
+                    }
+                    o += 1
+                }
+            } else {
+                // Different name: merge ONLY identical full definitions (`sameDefinition`).
+                if primary_same {
+                    let p: u64 = 0
+                    while p < f_from_len {
+                        let rt = found_places[f_from_off + p]
+                        out_consumed_from[f_from_off + p] = 1
+                        let has = false
+                        let k: u64 = 0
+                        while k < seen_native.len() {
+                            if seen_native[k] == rt { has = true; break }
+                            k += 1
+                        }
+                        if !has {
+                            seen_native.push(rt)
+                            row_nat_f.push(f.to_u32())
+                            row_nat_o.push(0)
+                            row_nat_i.push(p.to_u32())
+                        }
+                        p += 1
+                    }
+                }
+                let o: u64 = 0
+                while o < f_oth_len {
+                    let rt = found_others[(f_oth_off + o) * 2]
+                    let o_def = found_others[(f_oth_off + o) * 2 + 1]
+                    let o_cmp = ml_mcp_compare_two(str_buf, spans, defs, row_def, o_def)
+                    if o_cmp < 0 { return ML_MCP_ERR }
+                    if (o_cmp & 2) != 0 {
+                        out_consumed_others[f_oth_off + o] = 1
+                        let has = false
+                        let k: u64 = 0
+                        while k < seen_native.len() {
+                            if seen_native[k] == rt { has = true; break }
+                            k += 1
+                        }
+                        if !has {
+                            seen_native.push(rt)
+                            row_nat_f.push(f.to_u32())
+                            row_nat_o.push(1)
+                            row_nat_i.push(o.to_u32())
+                        }
+                    }
+                    o += 1
+                }
+            }
+            f += 1
+        }
+
+        let nat_off = match_pos
+        let k: u64 = 0
+        while k < row_nat_f.len() {
+            if (match_pos + 1) * 3 > out_matches.len() { return ML_MCP_ERR }
+            out_matches[match_pos * 3] = row_nat_f[k]
+            out_matches[match_pos * 3 + 1] = row_nat_o[k]
+            out_matches[match_pos * 3 + 2] = row_nat_i[k]
+            match_pos += 1
+            k += 1
+        }
+        let dif_off = match_pos
+        k = 0
+        while k < row_dif_f.len() {
+            if (match_pos + 1) * 3 > out_matches.len() { return ML_MCP_ERR }
+            out_matches[match_pos * 3] = row_dif_f[k]
+            out_matches[match_pos * 3 + 1] = row_dif_o[k]
+            out_matches[match_pos * 3 + 2] = row_dif_i[k]
+            match_pos += 1
+            k += 1
+        }
+        out_row_summary[r * 4] = nat_off.to_u32()
+        out_row_summary[r * 4 + 1] = row_nat_f.len().to_u32()
+        out_row_summary[r * 4 + 2] = dif_off.to_u32()
+        out_row_summary[r * 4 + 3] = row_dif_f.len().to_u32()
+        r += 1
+    }
+    match_pos.to_u32()
+}
+
+// -----------------------------------------------------------------------------
+// 5. Truncated TOML incomplete-read filtering & section stripping
+// -----------------------------------------------------------------------------
+
+// Filter parsed TOML `mcp_servers` entries when a syntax error truncated the file.
+// Returns bitmask: bit 0 = unread, bit 1 = refuse_overwrite.
+@export("yuki_mcp_toml_incomplete_filter")
+pub fn mcp_toml_incomplete_filter(
+    is_array: u32,
+    has_open: u32,
+    open_depth: u32,
+    open_is_mcp_servers: u32,
+    open_name_matches: [u32],
+    row_count: u32,
+    mut out_keep: [u32],
+) -> u32 {
+    let n = row_count.to_u64()
+    if out_keep.len() < n { return ML_MCP_ERR }
+    if is_array == 0 && open_name_matches.len() < n { return ML_MCP_ERR }
+    let i: u64 = 0
+    while i < n {
+        out_keep[i] = 1
+        i += 1
+    }
+    if has_open == 0 {
+        return 0
+    }
+    if is_array != 0 {
+        if open_depth == 1 && n > 0 {
+            out_keep[n - 1] = 0
+        }
+    } else if open_is_mcp_servers != 0 {
+        i = 0
+        while i < n {
+            if open_name_matches[i] != 0 {
+                out_keep[i] = 0
+            }
+            i += 1
+        }
+    }
+    3
+}
+
+priv fn ml_mcp_is_toml_bare(c: u16) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) || c == 95 || c == 45
+}
+
+// Check whether a TOML line `raw[start..end]` is a `[...]` or `[[...]]` header.
+// Returns: 0 = not a header, 1 = other header, 2 = `[mcp_servers.<server_name>]` or sub-table.
+priv fn ml_mcp_classify_toml_header(raw: [u16], start: u64, end: u64, server_name: [u16]) -> u32 {
+    let s = ml_mcp_trim_start(raw, start, end)
+    let e = ml_mcp_trim_end(raw, s, end)
+    if s >= e || raw[s] != 91 { return 0 }
+    let many = s + 1 < e && raw[s + 1] == 91
+    let open_len: u64 = if many { 2 } else { 1 }
+
+    // Find closing `]` or `]]` outside quotes and before `#`.
+    let close_at: u64 = e
+    let quote: u16 = 0
+    let i = s + open_len
+    while i < e {
+        let ch = raw[i]
+        if quote != 0 {
+            if ch == 92 && quote == 34 {
+                i += 2
+            } else {
+                if ch == quote { quote = 0 }
+                i += 1
+            }
+            continue
+        }
+        if ch == 34 || ch == 39 {
+            quote = ch
+            i += 1
+        } else if ch == 35 {
+            break
+        } else if ch == 93 {
+            if !many {
+                close_at = i
+                break
+            } else if i + 1 < e && raw[i + 1] == 93 {
+                close_at = i
+                break
+            }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if close_at >= e { return 0 }
+
+    let inner_s = ml_mcp_trim_start(raw, s + open_len, close_at)
+    let inner_e = ml_mcp_trim_end(raw, inner_s, close_at)
+    let at = inner_s
+    let part_count: u32 = 0
+    let first_is_mcp_servers = false
+    let second_matches_name = false
+
+    while at < inner_e {
+        while at < inner_e && (raw[at] == 32 || raw[at] == 9) { at += 1 }
+        if at >= inner_e { break }
+        let ch = raw[at]
+        let decoded: Vec<u16> = []
+        if ch == 34 || ch == 39 {
+            at += 1
+            while at < inner_e && raw[at] != ch {
+                if ch == 34 && raw[at] == 92 && at + 1 < inner_e {
+                    at += 1
+                    decoded.push(raw[at])
+                } else {
+                    decoded.push(raw[at])
+                }
+                at += 1
+            }
+            if at < inner_e { at += 1 }
+        } else {
+            let b_start = at
+            while at < inner_e && ml_mcp_is_toml_bare(raw[at]) { at += 1 }
+            if at == b_start { return 0 }
+            let k = b_start
+            while k < at { decoded.push(raw[k]); k += 1 }
+        }
+
+        if part_count == 0 {
+            let target = b"mcp_servers"
+            if decoded.len() == target.len() {
+                first_is_mcp_servers = true
+                let k: u64 = 0
+                while k < target.len() {
+                    if decoded[k] != target[k].to_u16() {
+                        first_is_mcp_servers = false
+                        break
+                    }
+                    k += 1
+                }
+            }
+        } else if part_count == 1 {
+            if decoded.len() == server_name.len() {
+                second_matches_name = true
+                let k: u64 = 0
+                while k < server_name.len() {
+                    if decoded[k] != server_name[k] {
+                        second_matches_name = false
+                        break
+                    }
+                    k += 1
+                }
+            }
+        }
+        part_count += 1
+        while at < inner_e && (raw[at] == 32 || raw[at] == 9) { at += 1 }
+        if at < inner_e && raw[at] == 46 { at += 1 }
+    }
+
+    if part_count == 0 { return 0 }
+    if part_count >= 2 && first_is_mcp_servers && second_matches_name { 2 } else { 1 }
+}
+
+// Strip `[mcp_servers.<server_name>]` and its `[mcp_servers.<server_name>.*]` sub-tables.
+// Writes kept line spans `[start, end]` into `out_ranges` (2 words per kept line) and
+// `[removed_flag, has_crlf]` into `out_meta[0..2]`. Returns kept line count or ML_MCP_ERR.
+@export("yuki_mcp_toml_strip_server")
+pub fn mcp_toml_strip_server(
+    raw: [u16],
+    server_name: [u16],
+    mut out_ranges: [u32],
+    mut out_meta: [u32],
+) -> u32 {
+    if out_meta.len() < 2 { return ML_MCP_ERR }
+    let len = raw.len()
+    let has_crlf: u32 = 0
+    let p: u64 = 0
+    while p + 1 < len {
+        if raw[p] == 13 && raw[p + 1] == 10 {
+            has_crlf = 1
+            break
+        }
+        p += 1
+    }
+
+    let kept_s: Vec<u32> = []
+    let kept_e: Vec<u32> = []
+    let skipping = false
+    let removed: u32 = 0
+
+    // Match JS `raw.split(/\r?\n/u)` line segmentation exactly (including empty string -> 1 empty line).
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while true {
+        let is_end = i >= len
+        let is_lf = !is_end && raw[i] == 10
+        let is_crlf = !is_end && raw[i] == 13 && i + 1 < len && raw[i + 1] == 10
+        if is_end || is_lf || is_crlf {
+            let line_end = i
+            let cls = ml_mcp_classify_toml_header(raw, line_start, line_end, server_name)
+            if cls == 2 {
+                skipping = true
+                removed = 1
+            } else {
+                if cls == 1 { skipping = false }
+                if !skipping {
+                    kept_s.push(line_start.to_u32())
+                    kept_e.push(line_end.to_u32())
+                }
+            }
+            if is_end { break }
+            i += if is_crlf { 2 } else { 1 }
+            line_start = i
+        } else {
+            i += 1
+        }
+    }
+
+    // Collapse redundant trailing empty lines (`kept[n-1] == "" && kept[n-2] == ""`).
+    let count = kept_s.len()
+    while count > 1 &&
+          kept_s[count - 1] == kept_e[count - 1] &&
+          kept_s[count - 2] == kept_e[count - 2] {
+        count -= 1
+    }
+
+    if out_ranges.len() < count * 2 { return ML_MCP_ERR }
+    let k: u64 = 0
+    while k < count {
+        out_ranges[k * 2] = kept_s[k]
+        out_ranges[k * 2 + 1] = kept_e[k]
+        k += 1
+    }
+    out_meta[0] = removed
+    out_meta[1] = has_crlf
+    count.to_u32()
+}
+
+// -----------------------------------------------------------------------------
+// 6. Managed-service ownership, target resolution, sync & retract planning
+//    (postmortem 075: path identity, retain failed retract, never claim on switch)
+// -----------------------------------------------------------------------------
+
+@export("yuki_mcp_owns_file")
+pub fn mcp_owns_file(file_exists: u32, file_writable: u32, runtime_eq: u32, path_eq: u32) -> u32 {
+    if file_exists != 0 && file_writable != 0 && runtime_eq != 0 && path_eq != 0 { 1 } else { 0 }
+}
+
+// Resolve `runtime:<id>` and legacy `agentId` targets to deduplicated primary-machine runtimes.
+// `targets`: 3 words per target: [is_runtime_prefix, on_primary_machine, runtime_id].
+@export("yuki_mcp_resolve_targets")
+pub fn mcp_resolve_targets(
+    targets: [u32],
+    target_count: u32,
+    mut out_runtimes: [u32],
+) -> u32 {
+    let n = target_count.to_u64()
+    if targets.len() < n * 3 || out_runtimes.len() < n { return ML_MCP_ERR }
+    let out_len: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let is_rt = targets[i * 3]
+        let on_primary = targets[i * 3 + 1]
+        let rt_id = targets[i * 3 + 2]
+        if rt_id != ML_MCP_NONE && (is_rt != 0 || on_primary != 0) {
+            let dup = false
+            let k: u64 = 0
+            while k < out_len {
+                if out_runtimes[k] == rt_id { dup = true; break }
+                k += 1
+            }
+            if !dup {
+                out_runtimes[out_len] = rt_id
+                out_len += 1
+            }
+        }
+        i += 1
+    }
+    out_len.to_u32()
+}
+
+// Plan withdraw + apply actions for `syncServerNative` in one batched call.
+// `existing_recs` (5 words each):
+//   [runtime_id, rec_name_matches_row, primary_exists, primary_writable, file_matches_primary]
+// `wanted_reqs` (7 words each):
+//   [runtime_id, native_owned, has_ownership_rec, owner_same_server, owner_file_matches_primary, primary_exists, primary_writable]
+// Outputs:
+//   `out_withdraw[i]`: 0=keep, 1=delete_and_forget, 2=error_location_changed (RETAIN record!)
+//   `out_apply[j]`:    0=skip_disabled, 1=skip_native_owned, 2=skip_readonly,
+//                      3=write_and_record, 4=error_location_changed, 5=check_disk_then_write
+@export("yuki_mcp_plan_sync")
+pub fn mcp_plan_sync(
+    row_enabled: u32,
+    existing_recs: [u32],
+    existing_count: u32,
+    wanted_reqs: [u32],
+    wanted_count: u32,
+    mut out_withdraw: [u32],
+    mut out_apply: [u32],
+) -> u32 {
+    let ec = existing_count.to_u64()
+    let wc = wanted_count.to_u64()
+    if existing_recs.len() < ec * 5 || wanted_reqs.len() < wc * 7 ||
+       out_withdraw.len() < ec || out_apply.len() < wc {
+        return ML_MCP_ERR
+    }
+
+    // Withdraw phase: remove Yuki-applied records for runtimes no longer wanted, disabled, or renamed.
+    let i: u64 = 0
+    while i < ec {
+        let rec_rt = existing_recs[i * 5]
+        let name_matches = existing_recs[i * 5 + 1]
+        let owns = mcp_owns_file(
+            existing_recs[i * 5 + 2],
+            existing_recs[i * 5 + 3],
+            1,
+            existing_recs[i * 5 + 4],
+        )
+        let still_wanted = false
+        if row_enabled != 0 && name_matches != 0 {
+            let j: u64 = 0
+            while j < wc {
+                if wanted_reqs[j * 7] == rec_rt {
+                    still_wanted = true
+                    break
+                }
+                j += 1
+            }
+        }
+        if still_wanted {
+            out_withdraw[i] = 0
+        } else if owns != 0 {
+            out_withdraw[i] = 1
+        } else {
+            out_withdraw[i] = 2
+        }
+        i += 1
+    }
+
+    // Apply phase: check native ownership, location change (postmortem 075), writability, or disk guard.
+    let j: u64 = 0
+    while j < wc {
+        if row_enabled == 0 {
+            out_apply[j] = 0
+            j += 1
+            continue
+        }
+        let native_owned = wanted_reqs[j * 7 + 1]
+        let has_rec = wanted_reqs[j * 7 + 2]
+        let owner_same_srv = wanted_reqs[j * 7 + 3]
+        let owner_path_ok = wanted_reqs[j * 7 + 4]
+        let primary_exists = wanted_reqs[j * 7 + 5]
+        let primary_writable = wanted_reqs[j * 7 + 6]
+
+        if native_owned != 0 && has_rec == 0 {
+            out_apply[j] = 1
+        } else if has_rec != 0 && (owner_same_srv == 0 ||
+            mcp_owns_file(primary_exists, primary_writable, 1, owner_path_ok) == 0) {
+            out_apply[j] = 4
+        } else if primary_exists == 0 || primary_writable == 0 {
+            out_apply[j] = 2
+        } else if has_rec != 0 {
+            out_apply[j] = 3
+        } else {
+            out_apply[j] = 5
+        }
+        j += 1
+    }
+    1
+}
+
+// Plan withdraw actions for `removeServerNative`.
+// `existing_recs` (3 words each): [primary_exists, primary_writable, file_matches_primary]
+// Outputs: 1=delete_and_forget, 2=error_location_changed (RETAIN record for retry on switchback!)
+@export("yuki_mcp_plan_remove")
+pub fn mcp_plan_remove(
+    existing_recs: [u32],
+    existing_count: u32,
+    mut out_withdraw: [u32],
+) -> u32 {
+    let ec = existing_count.to_u64()
+    if existing_recs.len() < ec * 3 || out_withdraw.len() < ec { return ML_MCP_ERR }
+    let i: u64 = 0
+    while i < ec {
+        let owns = mcp_owns_file(existing_recs[i * 3], existing_recs[i * 3 + 1], 1, existing_recs[i * 3 + 2])
+        out_withdraw[i] = if owns != 0 { 1 } else { 2 }
+        i += 1
+    }
+    1
+}
+
+// Decision after reading an unowned native file before writing.
+// Returns: 0=write_and_record, 1=skip_preserve_user_owned, 2=error_conflict, 3=error_unreadable.
+@export("yuki_mcp_disk_write_decision")
+pub fn mcp_disk_write_decision(unread: u32, has_match: u32, same_def: u32) -> u32 {
+    if unread != 0 { return 3 }
+    if has_match == 0 { return 0 }
+    if same_def != 0 { 1 } else { 2 }
+}
+
+// Managed keys preserved-vs-overwritten rule for `encodeEntry` (never overwrite unrelated user fields).
+// `is_codex`: 1 for codex format, 0 otherwise. `is_stdio`: 1 for stdio transport, 0 for http/sse.
+// Returns 1 if key is managed by Yuki (dropped from `old`), 0 if user-authored (preserved!).
+@export("yuki_mcp_is_managed_key")
+pub fn mcp_is_managed_key(key: [u16], is_codex: u32, is_stdio: u32) -> u32 {
+    let n = key.len()
+    if ml_mcp_eq_exact(key, n, b"type") ||
+       ml_mcp_eq_exact(key, n, b"transport") ||
+       ml_mcp_eq_exact(key, n, b"command") ||
+       ml_mcp_eq_exact(key, n, b"args") ||
+       ml_mcp_eq_exact(key, n, b"env") ||
+       ml_mcp_eq_exact(key, n, b"environment") ||
+       ml_mcp_eq_exact(key, n, b"url") ||
+       ml_mcp_eq_exact(key, n, b"httpUrl") ||
+       ml_mcp_eq_exact(key, n, b"serverUrl") ||
+       ml_mcp_eq_exact(key, n, b"headers") ||
+       ml_mcp_eq_exact(key, n, b"http_headers") {
+        return 1
+    }
+    if is_codex != 0 {
+        if is_stdio != 0 {
+            if ml_mcp_eq_exact(key, n, b"bearer_token_env_var") ||
+               ml_mcp_eq_exact(key, n, b"env_http_headers") ||
+               ml_mcp_eq_exact(key, n, b"http_headers_helper") ||
+               ml_mcp_eq_exact(key, n, b"oauth") ||
+               ml_mcp_eq_exact(key, n, b"oauth_resource") ||
+               ml_mcp_eq_exact(key, n, b"auth") {
+                return 1
+            }
+        } else {
+            if ml_mcp_eq_exact(key, n, b"env_vars") ||
+               ml_mcp_eq_exact(key, n, b"cwd") {
+                return 1
+            }
+        }
+    }
+    0
+}
+
+priv fn ml_mcp_eq_exact(s: [u16], len: u64, word: [u8]) -> bool {
+    if len != word.len() { return false }
+    let i: u64 = 0
+    while i < len {
+        if s[i] != word[i].to_u16() { return false }
+        i += 1
+    }
+    true
+}
+
+// -----------------------------------------------------------------------------
+// Unit tests (Blood native)
+// -----------------------------------------------------------------------------
+
+priv fn ml_mcp_u16(b: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in b { out.push(c.to_u16()) }
+    out
+}
+
+priv fn ml_mcp_push_str(mut buf: Vec<u16>, mut spans: Vec<u32>, s: [u8]) -> u32 {
+    let id = (spans.len() / 2).to_u32()
+    spans.push(buf.len().to_u32())
+    spans.push(s.len().to_u32())
+    for c in s { buf.push(c.to_u16()) }
+    id
+}
+
+test "mcp_strip_jsonc strips comments and trailing commas while preserving strings" {
+    let src = ml_mcp_u16(b"{\"url\":\"http://a/*b*/\", /* drop */ \"a\": [1, 2, ], // cmt\n}")
+    let dst: Vec<u16> = []
+    let i: u64 = 0
+    while i <= src.len() { dst.push(0); i += 1 }
+    let n = mcp_strip_jsonc(src.slice(0, src.len()), mut dst.slice_mut(0, dst.len()))
+    assert n != ML_MCP_ERR
+    let expected = ml_mcp_u16(b"{\"url\":\"http://a/*b*/\",  \"a\": [1, 2 ] \n}")
+    assert n.to_u64() == expected.len()
+    let k: u64 = 0
+    while k < expected.len() {
+        assert dst[k] == expected[k]
+        k += 1
+    }
+}
+
+test "mcp_compare_defs distinguishes launch vs full definition and unwraps Windows cmd wrappers" {
+    let buf: Vec<u16> = []
+    let spans: Vec<u32> = []
+    // Def 0: npx -y pkg (env A=1, B=2)
+    let c0 = ml_mcp_push_str(mut buf, mut spans, b"npx")
+    let a0 = ml_mcp_push_str(mut buf, mut spans, b"-y")
+    let _a1 = ml_mcp_push_str(mut buf, mut spans, b"pkg")
+    let e0 = ml_mcp_push_str(mut buf, mut spans, b"A")
+    let _ev0 = ml_mcp_push_str(mut buf, mut spans, b"1")
+    let _ek1 = ml_mcp_push_str(mut buf, mut spans, b"B")
+    let _ev1 = ml_mcp_push_str(mut buf, mut spans, b"2")
+
+    // Def 1: cmd.exe /c npx.cmd -y pkg (env B=2, A=1 - reversed order)
+    let c1 = ml_mcp_push_str(mut buf, mut spans, b"cmd.exe")
+    let b0 = ml_mcp_push_str(mut buf, mut spans, b"/C")
+    let _b1 = ml_mcp_push_str(mut buf, mut spans, b"npx.cmd")
+    let _b2 = ml_mcp_push_str(mut buf, mut spans, b"-y")
+    let _b3 = ml_mcp_push_str(mut buf, mut spans, b"pkg")
+    let e1 = ml_mcp_push_str(mut buf, mut spans, b"B")
+    let _ev2 = ml_mcp_push_str(mut buf, mut spans, b"2")
+    let _ek3 = ml_mcp_push_str(mut buf, mut spans, b"A")
+    let _ev3 = ml_mcp_push_str(mut buf, mut spans, b"1")
+
+    // Def 2: npx -y pkg (env A=9) -> same launch, different definition!
+    let e2 = ml_mcp_push_str(mut buf, mut spans, b"A")
+    let _ev4 = ml_mcp_push_str(mut buf, mut spans, b"9")
+
+    // Def 3: npx pkg -y -> different arg order!
+    let d3_a0 = ml_mcp_push_str(mut buf, mut spans, b"pkg")
+    let _d3_a1 = ml_mcp_push_str(mut buf, mut spans, b"-y")
+
+    let defs: Vec<u32> = [
+        0, c0, a0, 2, ML_MCP_NONE, e0, 2, 0, 0, 0,
+        0, c1, b0, 4, ML_MCP_NONE, e1, 2, 0, 0, 0,
+        0, c0, a0, 2, ML_MCP_NONE, e2, 1, 0, 0, 0,
+        0, c0, d3_a0, 2, ML_MCP_NONE, e0, 2, 0, 0, 0,
+    ]
+    let pairs: Vec<u32> = [0, 1, 0, 2, 0, 3]
+    let out: Vec<u32> = [0, 0, 0]
+    assert mcp_compare_defs(
+        buf.slice(0, buf.len()),
+        spans.slice(0, spans.len()),
+        defs.slice(0, defs.len()),
+        pairs.slice(0, pairs.len()),
+        3,
+        mut out.slice_mut(0, 3),
+    ) == 3
+    assert out[0] == 3 // same launch + same def
+    assert out[1] == 1 // same launch only
+    assert out[2] == 0 // different arg order
+}
+
+test "mcp_cluster_found deduplicates same runtime and selects majority cluster with first-seen tie-break" {
+    let buf: Vec<u16> = []
+    let spans: Vec<u32> = []
+    let c0 = ml_mcp_push_str(mut buf, mut spans, b"cmd-a")
+    let c1 = ml_mcp_push_str(mut buf, mut spans, b"cmd-b")
+    let defs: Vec<u32> = [
+        0, c0, 0, 0, ML_MCP_NONE, 0, 0, 0, 0, 0,
+        0, c1, 0, 0, ML_MCP_NONE, 0, 0, 0, 0, 0,
+    ]
+    // Entry 0: name 0, rt 1, def 0
+    // Entry 1: name 0, rt 1, def 1 (same runtime dup -> dropped!)
+    // Entry 2: name 0, rt 2, def 1
+    // Entry 3: name 0, rt 3, def 1 (cluster def 1 now has size 2 > size 1 -> wins!)
+    let entries: Vec<u32> = [
+        0, 1, 0, 0,
+        0, 1, 1, 0,
+        0, 2, 1, 0,
+        0, 3, 1, 0,
+    ]
+    let out_groups: Vec<u32> = [0, 0, 0, 0, 0, 0]
+    let out_idx: Vec<u32> = [0, 0, 0, 0]
+    let g = mcp_cluster_found(
+        buf.slice(0, buf.len()),
+        spans.slice(0, spans.len()),
+        defs.slice(0, defs.len()),
+        entries.slice(0, entries.len()),
+        4,
+        mut out_groups.slice_mut(0, 6),
+        mut out_idx.slice_mut(0, 4),
+    )
+    assert g == 1
+    assert out_groups[0] == 0
+    assert out_groups[1] == 2 // primary is entry 2
+    assert out_groups[2] == 0 && out_groups[3] == 2 // from: [2, 3]
+    assert out_groups[4] == 2 && out_groups[5] == 1 // others: [0]
+    assert out_idx[0] == 2 && out_idx[1] == 3 && out_idx[2] == 0
+}
+
+test "mcp_toml_incomplete_filter drops only open section and refuses writer overwrite" {
+    let matches: Vec<u32> = [0, 1]
+    let keep: Vec<u32> = [0, 0]
+    let flags = mcp_toml_incomplete_filter(0, 1, 2, 1, matches.slice(0, 2), 2, mut keep.slice_mut(0, 2))
+    assert flags == 3
+    assert keep[0] == 1 && keep[1] == 0
+
+    let keep_arr: Vec<u32> = [0, 0]
+    let empty: Vec<u32> = []
+    let f2 = mcp_toml_incomplete_filter(1, 1, 1, 1, empty.slice(0, 0), 2, mut keep_arr.slice_mut(0, 2))
+    assert f2 == 3
+    assert keep_arr[0] == 1 && keep_arr[1] == 0
+}
+
+test "mcp_plan_sync enforces postmortem 075 path identity and retains failed retract records" {
+    // Existing rec 0: rt 1 (wanted, name matches, owns) -> keep (0)
+    // Existing rec 1: rt 2 (not wanted, path changed!) -> error_location_changed (2), retain record!
+    // Existing rec 2: rt 3 (not wanted, owns) -> delete_and_forget (1)
+    let existing: Vec<u32> = [
+        1, 1, 1, 1, 1,
+        2, 1, 1, 1, 0,
+        3, 1, 1, 1, 1,
+    ]
+    // Wanted 0: rt 1, not native, has rec, same srv, path ok, exists, writable -> write_and_record (3)
+    // Wanted 1: rt 4, not native, has rec, same srv, path CHANGED -> error_location_changed (4)
+    // Wanted 2: rt 5, native owned, no rec -> skip_native_owned (1)
+    // Wanted 3: rt 6, not native, no rec, exists, writable -> check_disk_then_write (5)
+    let wanted: Vec<u32> = [
+        1, 0, 1, 1, 1, 1, 1,
+        4, 0, 1, 1, 0, 1, 1,
+        5, 1, 0, 0, 0, 1, 1,
+        6, 0, 0, 0, 0, 1, 1,
+    ]
+    let out_w: Vec<u32> = [0, 0, 0]
+    let out_a: Vec<u32> = [0, 0, 0, 0]
+    assert mcp_plan_sync(1, existing.slice(0, 15), 3, wanted.slice(0, 28), 4, mut out_w.slice_mut(0, 3), mut out_a.slice_mut(0, 4)) == 1
+    assert out_w[0] == 0 && out_w[1] == 2 && out_w[2] == 1
+    assert out_a[0] == 3 && out_a[1] == 4 && out_a[2] == 1 && out_a[3] == 5
+
+    // Disk decision preserves user-owned identical entry and refuses conflict/unreadable.
+    assert mcp_disk_write_decision(0, 0, 0) == 0 // write
+    assert mcp_disk_write_decision(0, 1, 1) == 1 // preserve user-owned
+    assert mcp_disk_write_decision(0, 1, 0) == 2 // conflict
+    assert mcp_disk_write_decision(1, 0, 0) == 3 // unreadable
+}
+
+test "mcp_toml_strip_server removes target section and subtables while preserving comments" {
+    let raw = ml_mcp_u16(b"# keep\n[mcp_servers.a]\ncommand = \"x\"\n[mcp_servers.a.env]\nK = \"1\"\n[mcp_servers.b]\ncommand = \"y\"\n")
+    let name = ml_mcp_u16(b"a")
+    let ranges: Vec<u32> = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let meta: Vec<u32> = [0, 0]
+    let kept = mcp_toml_strip_server(raw.slice(0, raw.len()), name.slice(0, name.len()), mut ranges.slice_mut(0, 16), mut meta.slice_mut(0, 2))
+    assert kept == 4 // "# keep", "[mcp_servers.b]", "command = \"y\"", ""
+    assert meta[0] == 1 && meta[1] == 0
+}
