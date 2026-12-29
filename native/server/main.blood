@@ -3,7 +3,7 @@ namespace yuki_server
 pub const SERVER_VERSION: str = "0.1.0-n0"
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    let text = "yuki-server $SERVER_VERSION\nUsage:\n  yuki-server version\n  yuki-server probe [all|sqlite|unix|async|subprocess] [--dir <temp-dir>]\n  yuki-server broker --root <dir> [--fingerprint <fp>]\n  yuki-server help\n"
+    let text = "yuki-server $SERVER_VERSION\nUsage:\n  yuki-server version\n  yuki-server probe [all|sqlite|unix|async|subprocess] [--dir <temp-dir>]\n  yuki-server broker --root <dir> [--fingerprint <fp>]\n  yuki-server session-probe [--dir <temp-dir>]\n  yuki-server help\n"
     std.sys.Stdio.write_out(str_to_bytes_out(text).view_of()) ?? ()
 }
 
@@ -96,6 +96,60 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
         return 0
     } else if cmd == "broker" {
         return broker_run_cli(args)
+    }
+    if cmd == "session-probe" {
+        let dir_override: Option<str> = .None
+        let idx: u64 = 1
+        while idx < args.len() {
+            let a = args[idx]
+            if a == "--dir" {
+                if idx + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("yuki-server: --dir requires a path")
+                    return 2
+                }
+                dir_override = .Some(args[idx + 1].clone())
+                idx += 2
+            } else {
+                idx += 1
+            }
+        }
+        let tmp = match dir_override {
+            .Some(base) => {
+                try {
+                    std.r#test.TempDir.new_in(base, "ys-n3")?
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("yuki-server: failed to create temp dir in $base: ${err.kind.message()}")
+                        return 1
+                    },
+                }
+            },
+            .None => {
+                try {
+                    std.r#test.TempDir.with_prefix("ys-n3")?
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("yuki-server: failed to create temp dir: ${err.kind.message()}")
+                        return 1
+                    },
+                }
+            },
+        }
+        let work_dir = tmp.path()
+        let outcome: u8 = try {
+            let r = run_session_probe(work_dir)?
+            write_line(
+                "ok session-probe s1=rb:${r.s1_rollback_cursor}->rec:${r.s1_recovered_cursor}(u=${r.s1_recovered_usage_rows},tok=${r.s1_recovered_total_tokens}) s2=tools:${r.s2_tool_result_rows},u:${r.s2_usage_rows},tok:${r.s2_total_tokens} s3=replay:${r.s3_reattach_replay_events},respawn:${r.s3_respawned} s4=resume:${r.s4_resume_when_capable},nocap:${r.s4_interrupted_when_no_resume},noid:${r.s4_interrupted_when_no_native_id} s5=gap:${r.s5_gap_detected},stale_rej:${r.s5_stale_callbacks_rejected} s6=bg:${r.s6_bg_child_preserved},noterm:${r.s6_no_terminal_converged},late_rej:${r.s6_late_approval_rejected}",
+            )
+            0
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("yuki-server: session-probe failed: ${err.format()}")
+                1
+            },
+        }
+        tmp.close_quiet()
+        return outcome
     }
     if cmd != "probe" {
         std.sys.Stdio.eprintln("yuki-server: unknown subcommand '$cmd'")
