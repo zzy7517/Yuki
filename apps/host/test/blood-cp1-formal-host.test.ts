@@ -117,6 +117,164 @@ describe.skipIf(process.platform === "win32")(
     }, 60_000);
 
     bloodTest(
+      "Blood OAR task opens with its model override, posts to Swarm and reports through its private MCP bridge",
+      async () => {
+        const dir = mkdtempSync(join(tmpdir(), "yuki-oar-task-"));
+        const cwd = join(dir, "project");
+        mkdirSync(cwd);
+        cleanups.push(() => {
+          vi.unstubAllEnvs();
+          rmSync(dir, { recursive: true, force: true });
+        });
+        const cli = join(import.meta.dirname, "fixtures/blood-codex.mjs");
+        const bin = join(dir, "codex");
+        writeFileSync(
+          bin,
+          `#!/bin/sh\nexec "${process.execPath}" "${cli}" "$@"\n`,
+          { mode: 0o755 },
+        );
+        vi.stubEnv("HOME", dir);
+        vi.stubEnv("PATH", `${dir}:${process.env.PATH ?? ""}`);
+        vi.stubEnv("CODEX_PATH", bin);
+        const host = await startHost({
+          dataDir: join(dir, "data"),
+          port: 0,
+          timer: false,
+          taskRuns: true,
+          localDaemon: {
+            backend: "blood",
+            bloodServerBin,
+            loginShell: false,
+            root: join(dir, "broker"),
+          },
+        });
+        cleanups.push(async () => {
+          await host.localDaemon?.stopBroker(true);
+          await host.stop();
+        });
+        const client = await openPipeClient(host.port, host.token);
+        cleanups.push(() => {
+          client.close();
+        });
+        const { agent } = await client.call<AgentResults["create"]>(
+          "agents",
+          "create",
+          { name: "Executor", runtime: "codex", model: "codex:base" },
+        );
+        const { project } = await client.call<ProjectResults["add"]>(
+          "projects",
+          "add",
+          { path: cwd, name: "OAR" },
+        );
+        const { tasks } = await client.call<TaskResults["create"]>(
+          "tasks",
+          "create",
+          {
+            projectId: project.id,
+            status: "backlog",
+            tasks: [
+              {
+                title: "BLOOD_TASK_MCP",
+                assignee: agent.id,
+                modelOverride: "codex:first",
+              },
+            ],
+          },
+        );
+        const task = requirePresent(tasks[0], "task");
+        await client.call("tasks", "enableSwarm", { taskId: task.id });
+        await client.call("tasks", "update", {
+          taskId: task.id,
+          status: "todo",
+        });
+        const run = () =>
+          host.store.get(
+            "SELECT status, error, session_id, reported FROM task_run WHERE task_id = ?",
+            task.id,
+          );
+        await until(
+          () =>
+            ["completed", "failed", "interrupted"].includes(
+              String(run()?.status),
+            ),
+          "OAR task settled",
+        );
+        const sessions = host.product.sessions;
+        const sessionId = String(run()?.session_id);
+        const record = requirePresent(sessions.get(sessionId), "task session");
+        const opens = (): unknown[] =>
+          readFileSync(join(record.cwd, "opens.jsonl"), "utf8")
+            .trim()
+            .split("\n")
+            .map((line): unknown => JSON.parse(line));
+        expect.soft(opens()).toMatchObject([{ params: { model: "first" } }]);
+        expect
+          .soft(record)
+          .toMatchObject({ model: "first", modelOverride: "codex:first" });
+        expect(run()).toMatchObject({ status: "completed", reported: 1 });
+        const conversationId = requirePresent(
+          task.executionConversationId,
+          "task conversation",
+        );
+        const snapshot = host.product.swarms.snapshot({ conversationId });
+        expect(
+          "posts" in snapshot &&
+            snapshot.posts.some((post) => post.text === "Verified task bridge"),
+        ).toBe(true);
+        expect(host.product.tasks.board.detail(task.id)?.status).toBe(
+          "in_review",
+        );
+        const program = requirePresent(sessions.blood.program, "broker");
+        sessions.blood.detachProgram();
+        sessions.blood.attachProgram(program);
+        await sessions.blood.reattach(record);
+        const rejoined = await sessions.run(
+          record,
+          { ...agent, modelOverride: "codex:first" },
+          "BLOOD_TASK_REBIND",
+          "verify tools",
+        );
+        expect(rejoined.end.status).toBe("completed");
+        const endpoint = readFileSync(join(record.cwd, "rejoined.txt"), "utf8");
+        expect(existsSync(endpoint)).toBe(true);
+        expect(opens()).toHaveLength(1);
+        const switched = requirePresent(
+          await sessions.ensureBloodSession(record, {
+            ...agent,
+            modelOverride: "codex:second",
+          }),
+          "switched",
+        );
+        expect(existsSync(endpoint)).toBe(false);
+        expect(switched).toMatchObject({
+          model: "second",
+          modelOverride: "codex:second",
+          nativeId: record.nativeId,
+        });
+        const secondTurn = await sessions.run(
+          switched,
+          { ...agent, modelOverride: "codex:second" },
+          "continue",
+          "continue",
+        );
+        expect(secondTurn.end.status).toBe("completed");
+        const cleared = requirePresent(
+          await sessions.ensureBloodSession(switched, agent),
+          "cleared",
+        );
+        expect(cleared.model).toBe("base");
+        expect(cleared.modelOverride ?? null).toBeNull();
+        expect(opens()).toMatchObject([
+          { params: { model: "first" } },
+          { params: { model: "second" } },
+          { params: { model: "base" } },
+        ]);
+        await sessions.blood.dispose(cleared);
+      },
+      40_000,
+    );
+
+    bloodTest(
       "Blood starts real OAR Codex in the selected profile and enforces Leader and restrictFork",
       async () => {
         const dir = mkdtempSync(join(tmpdir(), "yuki-f6-"));
@@ -296,6 +454,167 @@ describe.skipIf(process.platform === "win32")(
       40_000,
     );
 
+    async function receiptChat() {
+      const dir = mkdtempSync(join(tmpdir(), "acp-receipts-"));
+      const cwd = join(dir, "project");
+      mkdirSync(cwd);
+      cleanups.push(() => {
+        rmSync(dir, { recursive: true, force: true });
+      });
+      const host = await startHost({
+        dataDir: join(dir, "data"),
+        port: 0,
+        timer: false,
+        localDaemon: {
+          backend: "blood",
+          bloodServerBin,
+          loginShell: false,
+          root: join(dir, "broker"),
+          acpCommand: process.execPath,
+          acpArgs: [
+            join(import.meta.dirname, "fixtures/acp-extensions/agent.mjs"),
+            "--receipts",
+          ],
+        },
+      });
+      cleanups.push(async () => {
+        await host.localDaemon?.stopBroker(true);
+        await host.stop();
+      });
+      const client = await openPipeClient(host.port, host.token);
+      cleanups.push(() => {
+        client.close();
+      });
+      const { project } = await client.call<ProjectResults["add"]>(
+        "projects",
+        "add",
+        { path: cwd, name: "Receipts" },
+      );
+      const { agent } = await client.call<AgentResults["create"]>(
+        "agents",
+        "create",
+        { name: "Peer", runtime: "acp" },
+      );
+      const { conversation } = await client.call<ConversationResults["create"]>(
+        "conversations",
+        "create",
+        {
+          projectId: project.id,
+          name: "Chat",
+          agentIds: [agent.id],
+        },
+      );
+      const conversationId = conversation.id;
+      const target = `conversations.${conversationId}`;
+      await followTarget(client, target);
+      const sessions = host.product.sessions;
+      const record = sessions.ensure(agent, conversationId, cwd);
+      await sessions.ensureBloodSession(record, agent);
+      const timeline = (): MessageView[] =>
+        section<TimelineSection>(client, target, "timeline")?.messages ?? [];
+      const send = async (text: string) =>
+        client.call<ConversationResults["send"]>("conversations", "send", {
+          conversationId,
+          text,
+        });
+      const start = async (): Promise<void> => {
+        const first = await send("wait");
+        const id = requirePresent(first.replies[0]?.id, "reply");
+        await until(
+          () =>
+            sessions.blood.isRunning(record.id) &&
+            timeline().some((row) => row.id === id && row.status === "working"),
+          "agent ready for steering",
+        );
+      };
+      const stop = async (taskId: string) =>
+        client.call<{ stopped: boolean }>("sessions", "stopTask", {
+          session: record.id,
+          taskId,
+        });
+      return { sessions, record, agent, timeline, send, start, stop };
+    }
+
+    bloodTest(
+      "ACP refuses a steer and chat delivers it once in a new turn",
+      async () => {
+        const { start, send, timeline } = await receiptChat();
+        await start();
+        const follow = await send("rejected-follow-up");
+        expect(follow.joined).toEqual([]);
+        expect(follow.message.data.joinedReplies).toBeUndefined();
+        await until(
+          () =>
+            timeline().some(
+              (row) => row.text === "retried" && row.status === "done",
+            ),
+          "queued reply",
+        );
+        expect(
+          timeline().filter((row) => row.replyToId === follow.message.id),
+        ).toHaveLength(1);
+      },
+    );
+
+    bloodTest(
+      "ACP never retries a steer injected without confirmation",
+      async () => {
+        const { start, send, timeline } = await receiptChat();
+        await start();
+        const unknown = await send("uncertain-follow-up");
+        expect(unknown.joined).toEqual([]);
+        await until(
+          () => timeline().some((row) => row.data.code === "delivery_unknown"),
+          "delivery unknown",
+        );
+        expect(
+          timeline().filter((row) => row.replyToId === unknown.message.id),
+        ).toHaveLength(1);
+      },
+    );
+
+    bloodTest(
+      "ACP ignores an idle pause reply after a newer goal snapshot",
+      async () => {
+        const { start, sessions, record, send, agent } = await receiptChat();
+        const blood = sessions.blood;
+        expect(await blood.goalCommand(record, "pause")).toMatchObject({
+          controlText: "Goal change requested.",
+        });
+        await start();
+        const joined = await send("accepted-follow-up");
+        expect(joined.joined).toEqual([agent.id]);
+        expect(await blood.readGoal(record)).toMatchObject({
+          objective: "work",
+          status: "active",
+        });
+        expect(blood.goalOf(record.id)).toMatchObject({
+          objective: "work",
+          status: "active",
+        });
+      },
+    );
+
+    bloodTest(
+      "ACP stopTask confirms cancellation by request and fails on disconnect",
+      async () => {
+        const { start, stop } = await receiptChat();
+        await start();
+        const results = await Promise.all([stop("refused"), stop("ok")]);
+        expect(results).toEqual([{ stopped: false }, { stopped: true }]);
+        expect(await stop("disconnect")).toEqual({ stopped: false });
+      },
+    );
+
+    bloodTest(
+      "ACP stopTask fails on an unanswered cancellation",
+      async () => {
+        const { stop } = await receiptChat();
+        expect(await stop("silent")).toEqual({ stopped: false });
+      },
+      25_000,
+    );
+
     bloodTest(
       "formal startHost drives Chat (lazy prepare, approval, denial, cancel) + Task + Host restart reconnect through Blood yuki-server with legacy TS Fold/Live/open hard-disabled",
       async () => {
@@ -424,12 +743,12 @@ describe.skipIf(process.platform === "win32")(
         const originalPid = originalHost.localDaemon?.program?.hello.pid;
         originalClient.close();
         await originalHost.stop();
-        const { host: host1, client: client1 } = await boot();
-        expect(host1.localDaemon?.program?.hello.pid).toBe(originalPid);
-        await followTarget(client1, `conversations.${chat.id}`);
+        const { host: approvalHost, client: approvalClient } = await boot();
+        expect(approvalHost.localDaemon?.program?.hello.pid).toBe(originalPid);
+        await followTarget(approvalClient, `conversations.${chat.id}`);
         await until(
           () =>
-            timelineOf(client1).some(
+            timelineOf(approvalClient).some(
               (row) =>
                 row.id === approveReplyId &&
                 row.status === "waiting_for_input" &&
@@ -438,7 +757,7 @@ describe.skipIf(process.platform === "win32")(
           "original approval restored on Host restart",
         );
         // Answer via real user-reachable `conversations.answerAsk` RPC!
-        const ansApprove = await client1.call<{ answered: boolean }>(
+        const ansApprove = await approvalClient.call<{ answered: boolean }>(
           "conversations",
           "answerAsk",
           {
@@ -454,7 +773,7 @@ describe.skipIf(process.platform === "win32")(
         expect(ansApprove.answered).toBe(true);
         await until(
           () =>
-            timelineOf(client1).some(
+            timelineOf(approvalClient).some(
               (m) => m.id === approveReplyId && m.status === "done",
             ),
           "chat approve reply done",
@@ -467,15 +786,15 @@ describe.skipIf(process.platform === "win32")(
 
         // Record actual Blood Broker PID and connGen from formal Host!
         const brokerPid = requirePresent(
-          host1.localDaemon?.program?.hello.pid,
+          approvalHost.localDaemon?.program?.hello.pid,
           "blood broker pid",
         );
-        const connGen1 = host1.product.sessions.blood.connGen;
+        const connGen1 = approvalHost.product.sessions.blood.connGen;
         expect(brokerPid).toBeGreaterThan(0);
         expect(connGen1).toBeGreaterThanOrEqual(1);
 
         // 3. Formal Chat Denial: `conversations.answerAsk` with declined -> writes 0 files!
-        const sentDeny = await client1.call<ConversationResults["send"]>(
+        const sentDeny = await approvalClient.call<ConversationResults["send"]>(
           "conversations",
           "send",
           { conversationId: chat.id, text: "create-file:formal-denied.txt" },
@@ -486,7 +805,7 @@ describe.skipIf(process.platform === "win32")(
         );
         await until(
           () =>
-            timelineOf(client1).some(
+            timelineOf(approvalClient).some(
               (m) =>
                 m.id === denyReplyId &&
                 m.status === "waiting_for_input" &&
@@ -496,14 +815,14 @@ describe.skipIf(process.platform === "win32")(
           15_000,
         );
         const waitingDenyRow = requirePresent(
-          timelineOf(client1).find((m) => m.id === denyReplyId),
+          timelineOf(approvalClient).find((m) => m.id === denyReplyId),
           "waiting deny row",
         );
         const denyReqId = requirePresent(
           readAskRequestId(waitingDenyRow),
           "deny request id",
         );
-        const ansDeny = await client1.call<{ answered: boolean }>(
+        const ansDeny = await approvalClient.call<{ answered: boolean }>(
           "conversations",
           "answerAsk",
           {
@@ -516,7 +835,7 @@ describe.skipIf(process.platform === "win32")(
         expect(ansDeny.answered).toBe(true);
         await until(
           () =>
-            timelineOf(client1).some(
+            timelineOf(approvalClient).some(
               (m) => m.id === denyReplyId && m.status === "done",
             ),
           "chat deny reply done",
@@ -524,31 +843,55 @@ describe.skipIf(process.platform === "win32")(
         );
         expect(existsSync(join(projectDir, "formal-denied.txt"))).toBe(false);
 
-        const form = await client1.call<ConversationResults["send"]>(
+        const form = await approvalClient.call<ConversationResults["send"]>(
           "conversations",
           "send",
           { conversationId: chat.id, text: "ask-for-selection" },
         );
         const formId = requirePresent(form.replies[0]?.id, "form reply");
-        const formRow = () =>
-          timelineOf(client1).find((row) => row.id === formId);
+        const formRow = (client: typeof approvalClient) =>
+          timelineOf(client).find((row) => row.id === formId);
         await until(
-          () => formRow()?.status === "waiting_for_input",
+          () => formRow(approvalClient)?.status === "waiting_for_input",
           "form visible",
         );
-        const row = requirePresent(formRow(), "form");
-        expect(JSON.stringify(row)).toContain("Note");
+        const pendingForm = requirePresent(formRow(approvalClient), "form");
+        const requestId = requirePresent(
+          readAskRequestId(pendingForm),
+          "form request id",
+        );
+        approvalClient.close();
+        await approvalHost.stop();
+        const { host: host1, client: client1 } = await boot();
+        expect(host1.localDaemon?.program?.hello.pid).toBe(originalPid);
+        await followTarget(client1, `conversations.${chat.id}`);
+        await until(
+          () => formRow(client1)?.status === "waiting_for_input",
+          "form restored",
+        );
+        const row = requirePresent(formRow(client1), "restored form");
+        expect(readAskRequestId(row)).toBe(requestId);
+        expect(row.data.ask).toMatchObject({
+          questions: [
+            {
+              id: "choice",
+              multiSelect: true,
+              options: [{ label: "a" }, { label: "b" }],
+            },
+            { id: "note", header: "Note", optional: true },
+          ],
+        });
         await client1.call("conversations", "answerAsk", {
           conversationId: chat.id,
           messageId: formId,
-          requestId: readAskRequestId(row),
+          requestId,
           answer: {
             kind: "answered",
-            answers: { choice: { selected: ["b"] }, note: { text: "extra" } },
+            answers: { choice: { selected: ["b", "a"] } },
           },
         });
-        await until(() => formRow()?.status === "done", "form answered");
-        expect(JSON.stringify(formRow())).toContain("input-received");
+        await until(() => formRow(client1)?.status === "done", "form answered");
+        expect(JSON.stringify(formRow(client1))).toContain("input-received");
 
         // 4. Formal Chat Mid-Turn Cancel via user-reachable `conversations.stop`!
         const sentCancel = await client1.call<ConversationResults["send"]>(

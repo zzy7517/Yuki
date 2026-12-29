@@ -17,6 +17,7 @@ export interface ChatAskQuestion {
   header?: string;
   options?: ChatAskOption[];
   multiSelect: boolean;
+  optional?: boolean;
   /** Free text is an answer too, beside the options when there are some. */
   allowOther: boolean;
   /** The answer is sensitive: OAR sends it and records it redacted. */
@@ -83,6 +84,7 @@ function questionOf(value: unknown): ChatAskQuestion | undefined {
     ...(header === undefined ? {} : { header }),
     ...(options === undefined ? {} : { options }),
     multiSelect: value.multiSelect,
+    ...(value.optional === true ? { optional: true } : {}),
     allowOther: value.allowOther,
     secret: value.secret,
   };

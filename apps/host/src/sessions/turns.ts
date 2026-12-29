@@ -122,16 +122,28 @@ export class SessionTurns {
     turn?: TurnOpen,
   ): ReturnType<NonNullable<SessionState["options"]["bloodLaunch"]>> {
     const { options } = this.#state;
-    const launch = options.bloodLaunch?.(record, agent);
+    const modelOverride =
+      agent.modelOverride === "" ? null : (agent.modelOverride ?? null);
+    const model =
+      modelOverride !== null || (record.modelOverride ?? null) !== null
+        ? modelIdOf(modelOverride ?? agent.model)
+        : record.model;
+    const launch = options.bloodLaunch?.({ ...record, model }, agent);
     if (launch === null || launch === undefined) {
       return null;
+    }
+    if (
+      modelOverride !== null &&
+      !modelOverride.startsWith(`${agent.runtime}:`)
+    ) {
+      throw new Unavailable("The agent runtime changed. Choose another model.");
     }
     const restricted =
       launch.restricted === true ||
       this.#state.isLeader(record) ||
       turn?.restrictFork === true;
     if (agent.profileId === undefined || agent.profileId === null) {
-      return { ...launch, restricted };
+      return { ...launch, restricted, modelOverride };
     }
     const profile = options.runtimeProfiles?.requireFor(
       agent.profileId,
@@ -146,6 +158,7 @@ export class SessionTurns {
     return {
       ...launch,
       restricted,
+      modelOverride,
       profile: { id: profile.id, sharedHostAssets: profile.sharedHostAssets },
     };
   }
@@ -232,21 +245,6 @@ export class SessionTurns {
         }
         if ((hooks.images?.length ?? 0) > 0) {
           throw new Unavailable("Blood sessions do not support image input");
-        }
-        const override = agent.modelOverride ?? null;
-        if (
-          override !== null &&
-          override !== "" &&
-          !override.startsWith(`${agent.runtime}:`)
-        ) {
-          throw new Unavailable(
-            "The agent runtime changed. Choose another model.",
-          );
-        }
-        if ((record.modelOverride ?? null) !== override) {
-          record.model = modelIdOf(override ?? agent.model);
-          record.modelOverride = override;
-          this.#state.records.saveModelOverride(record);
         }
         let preparedContextSources: StoredTurnContextSources | undefined =
           hooks.contextSources;

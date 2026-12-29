@@ -698,6 +698,7 @@ pub fn broker_commit_batch_to_json(batch: SessionCommitBatch) -> str {
         w.field_i64("seq", d.seq)
         w.field_u64("index", d.index)
         w.field_str("model", d.model)
+        if d.provider_cost is .Some(cost) { w.field_f64("providerCost", cost) }
         w.key("usage")
         write_usage_counts_json(mut w, d.usage)
         w.field_bool("cacheReported", d.cache_reported)
@@ -833,9 +834,7 @@ priv fn driver_event_to_session_event(ev: DriverEvent, ring_seq: i64, now_ms: i6
             }),
         },
         .Signal { .. } | .SteerApplied { .. } => return .None,
-        .Metered { totals, .. } => .Usage {
-            tokens: .Some(totals), total: .None, cache_write_1h: .None, context: .None,
-        },
+        .Metered { totals, meter, .. } => .Metered { totals, meter: meter.clone() },
         .UsageReported { input, output, cache_read, cache_write } => .Usage {
             tokens: .Some(SessionTokenTotals {
                 input,
@@ -1250,6 +1249,30 @@ priv fn broker_title_notify_json(
     w.finish()
 }
 
+priv struct BrokerControlReceipt {
+    turn: str
+    op: str
+    id: str
+    outcome: str
+}
+
+/// Send only the terminal decision to the current owner, before its final commit batch.
+priv fn broker_control_receipt(
+    conn_gen: u64, host_id: str, native_id: str, receipt: BrokerControlReceipt,
+) -> (u64,str,str) {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_u64("connGen",conn_gen)
+    w.field_str("sessionId",host_id)
+    w.field_str("nativeId",native_id)
+    if !receipt.turn.is_empty() { w.field_str("turnId",receipt.turn) }
+    w.field_str("operation",receipt.op)
+    w.field_str("requestId",receipt.id)
+    w.field_str("outcome",receipt.outcome)
+    w.end_object()
+    (conn_gen,"session.controlResult",w.finish())
+}
+
 /// Feeds a batch of real `DriverEvent`s (from Blood ACP or on-demand OAR adapter) into:
 /// 1. `BrokerRing` (monotonic `session.record` WAL + replay ring)
 /// 2. Blood `SessionEngine` (`session_state.blood` + `session_fold.blood` + `session_children.blood` + `session_context.blood`)
@@ -1283,6 +1306,11 @@ pub fn broker_ingest_driver_events(
 
     for i in 0..events.len() {
         let ev = events[i]
+        // ACP timestamps measure elapsed time. Use the broker's epoch clock for all
+        // durable copies (ring, transcript and usage), preserving OAR's wall time.
+        if session.driver_kind == .Acp {
+            ev.received_at_ms = now_ms.to_u64()
+        }
         // The adapter can buffer a rejected prompt's end until the next hold is running.
         let event_turn: Option<str> = match ev.payload {
             .TurnStarted { turn_id } => .Some(turn_id.clone()),
@@ -1309,6 +1337,19 @@ pub fn broker_ingest_driver_events(
         match ev.payload {
             .Signal { name, data } => {
                 let src = std.json.Cursor.new(data)
+                if name == "steer_receipt" {
+                    let outcome = ext_str(src,"outcome")
+                    if outcome == "failed" || outcome == "unknown" {
+                        extra_notifies.push(broker_control_receipt(conn_gen,host_id,session_id,BrokerControlReceipt {
+                            turn: ext_str(src,"turnId"),op: "steer",id: ext_str(src,"steerId"),outcome,
+                        }))
+                    }
+                } else if name == "control_result" && ext_str(src,"operation") == "cancelSubagent" {
+                    let outcome = if acp_json_bool_or(src,"ok",false) { "applied" } else { "failed" }
+                    extra_notifies.push(broker_control_receipt(conn_gen,host_id,session_id,BrokerControlReceipt {
+                        turn: ext_str(src,"turnId"),op: "cancelSubagent",id: ext_str(src,"requestId"),outcome,
+                    }))
+                }
                 let snapshot: Option<std.json.Cursor> = if name == "session_metadata" {
                     ext_field(src,"goal")
                 } else if name == "control_result" && ext_str(src,"operation") == "goal" && acp_json_bool_or(src,"ok",false) {
@@ -1334,6 +1375,9 @@ pub fn broker_ingest_driver_events(
                 }
             },
             .SteerApplied { turn_id, steer_id, text } => {
+                extra_notifies.push(broker_control_receipt(conn_gen,host_id,session_id,BrokerControlReceipt {
+                    turn: turn_id.clone(),op: "steer",id: steer_id.clone(),outcome: "applied",
+                }))
                 if std.mem.take(mut session.engine) is .Some(eng) {
                     if eng.phase == .Running && eng.stopping_turn_id.is_none()
                         && eng.active_turn_id == .Some(turn_id.clone()) {

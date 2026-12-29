@@ -15,8 +15,8 @@ pub fn tier(above: [f64], input: f64, read: f64, write: f64) -> u32 {
 }
 
 // All rates are USD per million. Reasoning is part of output. One-hour
-// writes are a subset of writes. A positive provider amount wins even
-// when the model has no catalog entry.
+// writes are a subset of writes. A reported zero is authoritative.
+// The JS bridge sends -1 when no amount was supplied.
 @export("yuki_price")
 pub fn price(mut out: [f64], raw_in: f64, raw_out: f64, raw_read: f64,
              raw_write: f64, raw_hour: f64, rate_in: f64, rate_out: f64,
@@ -33,7 +33,7 @@ pub fn price(mut out: [f64], raw_in: f64, raw_out: f64, raw_read: f64,
                  short*rate_write + hour*hourly
     let premium = short*nonnegative(rate_write-rate_in) + hour*nonnegative(hourly-rate_in)
     let saved = read*nonnegative(rate_in-rate_read)-premium
-    let override = reported > 0.0 && reported.is_finite()
+    let override = reported >= 0.0 && reported.is_finite()
     out[0] = if override { reported } else if known != 0 { quoted/1000000.0 } else { 0.0 }
     out[1] = if known == 0 || (read == 0.0 && write == 0.0) { 0.0 } else { saved/1000000.0 }
     out[2] = if known != 0 || override { 1.0 } else { 0.0 }
@@ -247,8 +247,10 @@ test "price tiers, cache premiums and provider override" {
     assert tier(above, 10.0,80.0,10.0) == 0
     assert tier(above, 10.0,80.0,11.0) == 1
     let out: Vec<f64> = [0.0,0.0,0.0]
-    price(mut out.slice_mut(0,3), 5.0, 2.0, 9.0, 2.0, 3.0, 4.0, 5.0, 1.0, 6.0, 8.0, 0.0, 1)
+    price(mut out.slice_mut(0,3), 5.0, 2.0, 9.0, 2.0, 3.0, 4.0, 5.0, 1.0, 6.0, 8.0, -1.0, 1)
     assert out[0] == 55.0/1000000.0 && out[1] == 19.0/1000000.0
+    price(mut out.slice_mut(0,3), 5.0, 2.0, 9.0, 2.0, 3.0, 4.0, 5.0, 1.0, 6.0, 8.0, 0.0, 1)
+    assert out[0] == 0.0 && out[1] == 19.0/1000000.0 && out[2] == 1.0
     price(mut out.slice_mut(0,3), 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0)
     assert out[0] == 0.25 && out[1] == 0.0 && out[2] == 1.0
 }

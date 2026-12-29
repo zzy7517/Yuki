@@ -15,9 +15,11 @@
 
 [控制编码](../native/server/acp_controls.blood)复用 stdio 连接的 RPC ID 与待处理表。`driver.control` 接收 `sessionId`、`op` 和参数，Broker 用 `session.control` 的 `args`。控制返回的 `accepted` 仅表示请求已写入。异步结果按 `requestId` 投递至 `control_result`，含操作名、成功标志和成功时的结果。插话单独投递回执。生产 [Broker](../native/server/broker_driver.blood) 通过 `session.record` 保留驱动帧，T03 承担转录、提交和账本。
 
+待处理控制请求上限为 256，15 秒到期。表单答复不占发起请求的名额。控制结果先按解码后的字段名脱敏，表单只投影问题和受支持的注解。插话与停止子代理通过 `session.controlResult` 通知 Host，按连接代次、会话、轮次、操作和请求号匹配。插话只有明确拒绝才转入队列，结果不明时不自动重发。旧目标回执不能覆盖较新的请求或快照。Core 0.4.0 的目标动作无法表达预算，`/goal --tokens` 在这个通道会明确报错。
+
 | 声明或载体                                      | 调用、结果与归属                                                                                                                                                                                                                            | 验证                 |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
-| 双向 subagentEvents                             | [事件校验](../native/server/acp_subagents.blood)接收 snapshot、progress、output，按 sessionId + runId 区分执行。文本、思考、工具和计划只进入 subagent。断流发 subagent_lost，状态 unknown、输出不完整。过长载荷标记 subagent_truncated      | Blood、差分          |
+| 双向 subagentEvents                             | [事件校验](../native/server/acp_subagents.blood)接收 snapshot、progress、output，按 sessionId + runId 区分执行。断流发 subagent_lost，状态 unknown。过长快照保留状态与能力并标记 outputIncomplete，其他过长载荷标记 subagent_truncated      | Blood、差分          |
 | subagents.lifecycle 与独立 list、cancel、output | listSubagents 返回 tasks，cancelSubagent 按 taskId 取消，subagentOutput 按 tail 取 output。运行中的取消还校验 turnId。tasks.background 和 scheduled 独立投影任务状态                                                                        | Blood、stdio         |
 | steering                                        | request 发送 steerId 和内容块，prompt 发送 steer.id。保留 upstreamTurn、configPolicy。steer_receipt 区分 accepted、injected、failed 和 applied。仅匹配会话、活动轮和 ID 的 applied 进入 Fold。换轮、取消、接管清除旧关联                    | Blood、stdio、Broker |
 | 标准 fork、forkAtTurn、worktreeProject          | open 的 forkNativeId 选择 session/fork，forkTurnId 和 originProjectPath 分别检查扩展，不能同时恢复。loadSession 优先，其次标准 session/resume                                                                                               | Blood、stdio         |

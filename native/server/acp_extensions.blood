@@ -186,18 +186,37 @@ pub fn AcpSessionMachine.on_notification(
                 let _ = m.runs.remove(id)
             }
         }
-        let safe = acp_redact_text(raw)
-        if safe.len() > ACP_TOOL_PAYLOAD_CAP_BYTES {
-            let w = std.json.Writer.with_capacity(128)
+        let safe = acp_public_json(c)
+        if safe.len() <= ACP_TOOL_PAYLOAD_CAP_BYTES { return [m.signal("subagent",safe,now)] }
+
+        // Keep a Core snapshot consumable by the same lifecycle handler even
+        // when its free-form summary is too large for the event stream.
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_u64("version",1)
+        w.field_str("sessionId",m.native_id)
+        w.field_str("runId",id)
+        w.field_str("type",ext_str(c,"type"))
+        if ext_str(c,"type") == "snapshot" && acp_json_opt_field(c,"snapshot") is .Some(s)
+            && acp_json_opt_field(s,"support") is .Some(support) {
+            w.key("snapshot")
             w.begin_object()
-            w.field_str("runId",id)
-            w.field_str("type",ext_str(c,"type"))
+            w.field_str("state",ext_str(s,"state"))
             w.field_bool("outputIncomplete",true)
-            w.field_str("reason","payload_limit")
+            w.key("support")
+            w.begin_object()
+            for key in ["stream","progress","outputRead","cancel"] {
+                if ext_field(support,key) is .Some(field) { w.field_raw(key,ext_raw(field)) ?? () }
+            }
             w.end_object()
-            return [m.signal("subagent_truncated",w.finish(),now)]
+            w.end_object()
+            w.end_object()
+            return [m.signal("subagent",w.finish(),now)]
         }
-        return [m.signal("subagent",safe,now)]
+        w.field_bool("outputIncomplete",true)
+        w.field_str("reason","payload_limit")
+        w.end_object()
+        return [m.signal("subagent_truncated",w.finish(),now)]
     }
     if method == "_lody/session/steer_applied" && caps.contains("steering") {
         let id = ext_str(c,"steerId")

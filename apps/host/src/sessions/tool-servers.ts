@@ -39,9 +39,11 @@ interface Launch {
   leader: boolean;
   agentId: string;
   bridge: boolean;
+  hostOnly?: boolean;
 }
 
 interface AcquiredTools {
+  endpoint: string | undefined;
   tools: SessionTools | undefined;
   browserServer: McpServer | undefined;
   catalogServers: readonly McpServer[];
@@ -125,6 +127,50 @@ export class SessionToolServers {
     return names;
   }
 
+  /** The Blood adapter needs only the task's own credential-free Yuki bridge. */
+  async acquireTaskBridge(
+    record: SessionRecord,
+    leader: boolean,
+  ): Promise<
+    | {
+        endpoint: string;
+        close: () => Promise<void>;
+      }
+    | undefined
+  > {
+    if (
+      record.taskId === null &&
+      (record.conversationId === null ||
+        this.store.value(
+          "SELECT 1 FROM conversation WHERE id = ? AND swarm_id IS NOT NULL",
+          record.conversationId,
+        ) !== 1)
+    ) {
+      return undefined;
+    }
+    const { tools, endpoint, detach } = await this.acquire(
+      record,
+      new AbortController().signal,
+      {
+        agentId: record.agentId,
+        leader,
+        bridge: true,
+        hostOnly: true,
+      },
+    );
+    detach();
+    if (tools === undefined || endpoint === undefined) {
+      await tools?.close();
+      throw new Unavailable("Task sessions require the host tools.");
+    }
+    return {
+      endpoint,
+      close: async () => {
+        await tools.close();
+      },
+    };
+  }
+
   /** Bind only host tools when rejoining. The daemon resolves its own catalog. */
   async acquire(
     record: SessionRecord,
@@ -147,7 +193,8 @@ export class SessionToolServers {
         : undefined;
     let yuki: TaskToolServer | undefined;
     let browser: TaskToolServer | undefined;
-    let bridge: SessionTools | undefined;
+    let bridge: Awaited<ReturnType<typeof bridgeLocalTools>> | undefined =
+      undefined;
     let catalog: { close(): Promise<void> } | undefined;
     const closeHost = async (): Promise<void> => {
       const server = yuki;
@@ -178,7 +225,12 @@ export class SessionToolServers {
       if (launch && leader && record.purpose === "chat" && !yuki) {
         throw new Unavailable("Leader sessions require the host tools.");
       }
-      if (scope && !leader && !this.bugReview(record)) {
+      if (
+        scope &&
+        !leader &&
+        launch?.hostOnly !== true &&
+        !this.bugReview(record)
+      ) {
         try {
           browser = await this.providers().browserTools?.(
             agentId,
@@ -197,7 +249,7 @@ export class SessionToolServers {
       }
       signal.throwIfAborted();
       let catalogServers: readonly McpServer[] =
-        !launch || leader || this.bugReview(record)
+        !launch || leader || launch.hostOnly === true || this.bugReview(record)
           ? []
           : [
               ...(browser ? [browser.server] : []),
@@ -227,6 +279,7 @@ export class SessionToolServers {
       }
       signal.throwIfAborted();
       return {
+        endpoint: bridge?.endpoint,
         tools:
           yuki || browser || bridge || catalog
             ? { server: bridge?.server ?? yuki?.server, close }

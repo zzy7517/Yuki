@@ -392,6 +392,7 @@ export interface Methods extends BrowserMethods {
       readonly afterSeq: number;
       readonly hostId?: string;
       readonly runtimeId?: string;
+      readonly taskMcpSocket?: string;
       /** Blood checks the persisted launch before transferring ownership or replaying records. */
       readonly expectedLaunch?: {
         readonly profileId?: string;
@@ -1195,6 +1196,8 @@ export interface RemoteProfileRef {
 
 /** Optional Blood `session.engineV1` launch directives for native ACP or on-demand OAR sessions. */
 export interface BloodSessionLaunch {
+  /** Local, private, credential-free socket for the task's yuki server. */
+  readonly taskMcpSocket?: string;
   readonly driverProtocol?: "acp" | "oar";
   readonly acpCommand?: string;
   readonly acpArgs?: readonly string[];

@@ -15,6 +15,8 @@ pub struct AcpClient {
     priv stdout_buf: std.bytes.Bytes
     priv next_rpc_id: u64
     priv pending: Map<str,AcpPending>
+    priv next_expiry_ms: u64
+    priv latest_goal_request: str
     priv active_turn_id: Option<str>
 }
 
@@ -433,6 +435,8 @@ pub fn AcpClient.spawn(
         stdout_buf,
         next_rpc_id,
         pending: Map.new(),
+        next_expiry_ms: 0,
+        latest_goal_request: "",
         active_turn_id: .None,
     }
     (move client, initial_events)
@@ -462,7 +466,8 @@ pub fn AcpClient.start_prompt_with_images(
     acp_write_line(mut client.child, line)?
     client.next_rpc_id += 1
     let events = client.machine.begin_turn(turn_id, acp_now_ms())
-    client.pending.insert("$rpc_id",AcpPending { op: "prompt",turn: turn_id.clone(),token: "" })
+    if !meta.is_empty() { client.latest_goal_request = "" }
+    client.pending.insert("$rpc_id",AcpPending { op: "prompt",turn: turn_id.clone(),token: "",deadline_ms: 0 })
     client.active_turn_id = .Some(turn_id.clone())
     events
 }
@@ -488,11 +493,28 @@ pub fn AcpClient.invalidate_controls(mut client: AcpClient, takeover: bool) {
     }
 }
 
+/// Prompts have their own lifetime. Keep injected steers bounded until applied as well.
+priv fn AcpClient.expire_controls(mut client: AcpClient, now: u64) {
+    if client.next_expiry_ms == 0 || now < client.next_expiry_ms { return }
+    client.next_expiry_ms = 0
+    let keys = client.pending.keys()
+    for i in 0..keys.len() {
+        let .Some(p) = client.pending.lookup(keys[i]) else { continue }
+        if p.deadline_ms == 0 { continue }
+        if now >= p.deadline_ms {
+            if p.op == "steer" { let _ = client.machine.steers.remove(p.token) }
+            let _ = client.pending.remove(keys[i])
+        } else if client.next_expiry_ms == 0 || p.deadline_ms < client.next_expiry_ms {
+            client.next_expiry_ms = p.deadline_ms
+        }
+    }
+}
+
 pub fn AcpClient.control(
     mut client: AcpClient, op: str, args: std.json.Cursor,
 ) -> (str,Vec<DriverEvent>) needs { std.sys.Clock } fails { ServerError } {
-    if client.exited || client.pending.len() >= 256 {
-        fail ServerError.Process { detail: "ACP client closed or busy" }
+    if client.exited {
+        fail ServerError.Process { detail: "ACP client closed" }
     }
     let id = client.next_rpc_id
     if op == "answerInput" {
@@ -500,9 +522,17 @@ pub fn AcpClient.control(
         acp_write_line(mut client.child,reply)?
         return ("{\"kind\":\"answered\"}",[event])
     }
+    let now = acp_now_ms()
+    client.expire_controls(now)
+    if client.pending.len() >= 256 {
+        fail ServerError.InvalidArg { detail: "ACP control limit reached" }
+    }
     let (line,pending) = client.machine.plan_control(id,op,args)?
     client.next_rpc_id += 1
     acp_write_line(mut client.child,line)?
+    pending.deadline_ms = now + 15_000
+    if client.next_expiry_ms == 0 { client.next_expiry_ms = pending.deadline_ms }
+    if op == "goal" { client.latest_goal_request = pending.token.clone() }
     let token = std.json.encode<str>(pending.token)
     if op == "steer" {
         client.machine.steers.insert(pending.token.clone(),(pending.turn.clone(),ext_str(args,"input")))
@@ -581,6 +611,7 @@ pub fn AcpClient.poll_events(
 
     acp_drain_stderr(mut client.child, mut client.stderr_buf)
 
+    client.expire_controls(acp_now_ms())
     loop {
         let decoded = try {
             decode_line_frame(client.stdout_buf, ACP_MAX_LINE_BYTES)?
@@ -594,6 +625,7 @@ pub fn AcpClient.poll_events(
         let .Ready { line, consumed } = decoded else { break }
         client.stdout_buf.consume(consumed)
         let now = acp_now_ms()
+        client.expire_controls(now)
         let parsed = try {
             acp_parse_frame(line)?
         } catch {
@@ -614,6 +646,13 @@ pub fn AcpClient.poll_events(
                         },
                     }
                     for ev in move projected {
+                        if ev.payload is .Signal { name, data } && name == "session_metadata"
+                            && ext_field(std.json.Cursor.new(data),"goal").is_some() {
+                            client.latest_goal_request = ""
+                        }
+                        if ev.payload is .SteerApplied { steer_id, .. } {
+                            let _ = client.pending.remove(steer_id)
+                        }
                         events.push(move ev)
                     }
                 }
@@ -648,8 +687,13 @@ pub fn AcpClient.poll_events(
             .Response { id_raw, result_raw, error_code, error_message, .. } => {
                 let .Some(pending) = client.pending.remove(id_raw) else { continue }
                 if pending.op != "prompt" {
-                    let result: Option<str> = if error_code.is_some() || error_message.is_some() { .None } else { result_raw }
+                    // A newer goal request, prompt goal, or observed snapshot owns the projection.
+                    let stale = pending.op == "goal" && pending.token != client.latest_goal_request
+                    let result: Option<str> = if stale || error_code.is_some() || error_message.is_some() { .None } else { result_raw }
                     let replies = client.machine.control_response(pending,result,now)
+                    if pending.op == "steer" && client.machine.steers.contains(pending.token) {
+                        client.pending.insert(pending.token.clone(),pending)
+                    }
                     for ev in move replies { events.push(move ev) }
                 } else if client.active_turn_id == .Some(pending.turn.clone()) {
                     let tid = pending.turn.clone()

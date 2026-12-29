@@ -132,7 +132,7 @@ export function parseRawUsageRow(row: Row): RawUsageRow {
     providerCost:
       typeof row.provider_cost === "number" &&
       Number.isFinite(row.provider_cost) &&
-      row.provider_cost > 0
+      row.provider_cost >= 0
         ? row.provider_cost
         : null,
     status,
@@ -152,7 +152,7 @@ export function evaluateUsageRow(
   const authoritative =
     row.providerCost !== null &&
     Number.isFinite(row.providerCost) &&
-    row.providerCost > 0
+    row.providerCost >= 0
       ? row.providerCost
       : undefined;
   const priced = pricing.price(

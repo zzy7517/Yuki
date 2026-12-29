@@ -83,6 +83,49 @@ function driver(t, agent = peer) {
   return { rpc, open, control, events, wait, cwd };
 }
 
+test("large subagent summaries retain the terminal state", {
+  timeout: 10_000,
+}, async (t) => {
+  const { cwd, rpc, open, wait, events } = driver(t);
+  const support = {
+    stream: [],
+    progress: false,
+    outputRead: "none",
+    cancel: false,
+  };
+  const frames = ["running", "completed"].map((state) => ({
+    method: "_lody/subagents/event",
+    params: {
+      version: 1,
+      sessionId: "native",
+      runId: "child",
+      type: "snapshot",
+      snapshot: {
+        state,
+        support,
+        summary: state === "completed" ? "x".repeat(5000) : "",
+      },
+    },
+  }));
+  writeFileSync(join(cwd, "frames.json"), JSON.stringify(frames));
+  await open();
+  await rpc("prompt", { turnId: "long", text: "replay" });
+  await wait("turn_ended");
+  await rpc("dispose");
+  const updates = events.filter((e) => e.data?.runId === "child");
+  assert.deepEqual(
+    updates.map((e) => e.data.snapshot?.state),
+    ["running", "completed"],
+  );
+  assert.equal(updates[1].kind, "subagent");
+  assert.deepEqual(updates[1].data.snapshot, {
+    state: "completed",
+    outputIncomplete: true,
+    support,
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify(updates[1].data)) <= 4000);
+});
+
 test("stdio routes controls independently of prompt completion", {
   timeout: 12_000,
 }, async (t) => {
@@ -120,6 +163,10 @@ test("stdio routes controls independently of prompt completion", {
     assert.equal(data.requestId, sent.requestId);
     assert.equal(data.operation, op);
     assert.ok(data.ok, op);
+    if (op === "loadApp") {
+      assert.doesNotMatch(JSON.stringify(data), /hidden-/u);
+      assert.equal(data.result.toolInput.args[0].keep, "visible");
+    }
     if (op === "rateLimits") {
       assert.equal(data.result.rateLimits[0].windows.length, 2);
     }
@@ -139,8 +186,9 @@ test("stdio routes controls independently of prompt completion", {
   await rpc("prompt", { turnId: "two", text: "late" });
   await wait("turn_ended");
   assert.equal(events.filter((e) => e.kind === "steer_receipt").length, 2);
-  await rpc("prompt", { turnId: "three", text: "input" });
+  await rpc("prompt", { turnId: "three", text: "repeat-input" });
   const ask = await wait("app_request");
+  assert.doesNotMatch(ask.rawPayload, /hidden-form-value/u);
   assert.equal(
     JSON.parse(ask.rawPayload).requestedSchema.properties.note.elicitation
       .noteFor,
@@ -154,6 +202,23 @@ test("stdio routes controls independently of prompt completion", {
   };
   await control("answerInput", { ...answer, turnId: "two" }, true);
   await control("answerInput", answer);
+  const next = await wait("app_request");
+  assert.notEqual(next.requestId, ask.requestId);
+  const valid = {
+    ...answer,
+    requestId: next.requestId,
+    content: { choices: ["b", "a"] },
+  };
+  await control("answerInput", { ...valid, requestId: ask.requestId }, true);
+  for (const content of [
+    { note: "alone" },
+    { choices: [] },
+    { choices: ["other"] },
+    { choices: "b" },
+  ]) {
+    await control("answerInput", { ...valid, content }, true);
+  }
+  await control("answerInput", valid);
   const second = await wait("turn_ended");
   assert.equal(second.status, "completed");
   await control("answerInput", answer, true);
@@ -292,4 +357,32 @@ const row = (inputTokens) => ({
   inputTokens,
   outputTokens: 1,
   cacheReadInputTokens: 2,
+});
+
+test("unanswered queries expire and never block a form reply", {
+  timeout: 30_000,
+}, async (t) => {
+  const { rpc, open, control, wait } = driver(t);
+  await open();
+  await wait("session_activity");
+  for (let i = 0; i < 256; i += 1) {
+    await control("rateLimits", { accountId: "no-response" });
+  }
+  await control("rateLimits", {}, true);
+  await rpc("prompt", { turnId: "one", text: "input" });
+  const { requestId } = await wait("app_request");
+  await control("answerInput", {
+    requestId,
+    turnId: "one",
+    action: "accept",
+    content: { choice: "b", note: "extra" },
+  });
+  const end = await wait("turn_ended");
+  assert.equal(end.status, "completed");
+  await new Promise((resolve) => {
+    setTimeout(resolve, 15_100);
+  });
+  const request = await control("rateLimits");
+  const { data } = await wait("control_result");
+  assert.equal(data.requestId, request.requestId);
 });

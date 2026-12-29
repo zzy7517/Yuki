@@ -10,7 +10,7 @@
  *   qualifiers, `-latest`, dot/dash equivalence (`4.6` ↔ `4-6`), and snapshot dates (`-20250929`, `-1017`),
  *   while NEVER performing unbounded prefix guessing: unknown models stay `cost = 0, priceKnown = false`.
  * - User custom price overrides take precedence over the models.dev catalog.
- * - Provider-reported cost takes precedence when positive and finite.
+ * - Provider-reported cost takes precedence when non-negative and finite.
  */
 import { usageTier, quoteUsage } from "@yuki/native";
 import type { CustomModelPrice } from "@yuki/client-contracts";
@@ -944,7 +944,7 @@ export class PriceCatalog {
     return undefined;
   }
 
-  /** Price one usage row. Provider-reported cost wins when positive and finite. */
+  /** Price one usage row. Provider-reported cost wins when non-negative and finite. */
   price(
     provider: string,
     model: string,

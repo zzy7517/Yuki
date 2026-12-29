@@ -479,6 +479,7 @@ export class SessionRetirement {
       owed();
     }
     await this.#state.lifecycle.closeAll();
+    await this.#state.blood.drainTaskBridges();
     this.#state.childWrites.flushAll();
     this.#state.views.closeChildStreams();
   }
@@ -508,6 +509,12 @@ export class SessionRetirement {
    */
   letGoTask(taskId: string): void {
     this.#state.lifecycle.cancelWhere((record) => record.taskId === taskId);
+    for (const id of this.#state.views.sessionsForTask(taskId)) {
+      void this.#state.monitor(
+        this.#state.blood.releaseTaskSession(id),
+        "[sessions] task bridge release failed",
+      );
+    }
     const sessions = [...this.#state.live.values()];
     for (const one of sessions) {
       if (one.record.taskId === taskId) {

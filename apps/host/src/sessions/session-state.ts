@@ -79,6 +79,7 @@ export class SessionState {
     );
     this.blood = new BloodSessionClient({
       records: this.records,
+      acquireTaskBridge: this.tools.acquireTaskBridge.bind(this.tools),
       onCommitted: (sessionId): void => {
         this.views.push(sessionId);
       },
@@ -191,6 +192,7 @@ export class SessionState {
    */
   async letGo(recordId: string): Promise<void> {
     this.lifecycle.cancelWhere((record) => record.id === recordId);
+    await this.blood.releaseTaskSession(recordId);
     const live = this.live.get(recordId);
     if (live !== undefined) {
       await this.lifecycle.release(live);
@@ -234,6 +236,10 @@ export class SessionState {
   }
 
   hide(sessionId: string): void {
+    void this.monitor(
+      this.blood.releaseTaskSession(sessionId),
+      "[sessions] task bridge release failed",
+    );
     this.childWrites.forget(sessionId);
     this.views.hide(sessionId);
   }

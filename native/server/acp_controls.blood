@@ -4,6 +4,7 @@ pub struct AcpPending {
     pub op: str
     pub turn: str
     pub token: str
+    pub deadline_ms: u64
 }
 
 pub fn acp_rpc(id: u64, method: str, params: str) -> str {
@@ -94,7 +95,7 @@ pub fn AcpSessionMachine.plan_control(
         let encoded = std.json.encode<str>(token)
         if caps.features.lookup("transport") == .Some("\"prompt\"") {
             let params = acp_prompt_params(sid,text,"{\"steer\":{\"id\":$encoded}}")
-            return (acp_rpc(id,"session/prompt",params),AcpPending { op: op.clone(),turn,token })
+            return (acp_rpc(id,"session/prompt",params),AcpPending { op: op.clone(),turn,token,deadline_ms: 0 })
         }
         w.field_str("steerId",token)
         let body = std.json.encode<str>(text)
@@ -104,7 +105,7 @@ pub fn AcpSessionMachine.plan_control(
         let goal = ext_goal(caps,args,false)?
         let fields = goal[1..goal.len() - 1]
         let native = std.json.encode<str>(sid)
-        return (acp_rpc(id,"_lody/session/goal","{\"sessionId\":$native,$fields}"),AcpPending { op: op.clone(),turn,token })
+        return (acp_rpc(id,"_lody/session/goal","{\"sessionId\":$native,$fields}"),AcpPending { op: op.clone(),turn,token,deadline_ms: 0 })
     } else if op == "history" {
         ext_require(caps,"sessionHistory")?
         method = "_lody/session/history/read"
@@ -146,7 +147,7 @@ pub fn AcpSessionMachine.plan_control(
     }
     if method.is_empty() { fail ServerError.InvalidArg { detail: "unknown driver operation" } }
     w.end_object()
-    (acp_rpc(id,method,w.finish()),AcpPending { op: op.clone(),turn,token })
+    (acp_rpc(id,method,w.finish()),AcpPending { op: op.clone(),turn,token,deadline_ms: 0 })
 }
 
 pub fn AcpSessionMachine.config_options(mut m: AcpSessionMachine, c: std.json.Cursor) {
@@ -174,7 +175,8 @@ pub fn AcpSessionMachine.control_response(
         let outcome = if prompt && acp_json_kind_or_null(c) == .Object { "accepted" } else { ext_str(c,"outcome") }
         if outcome != "injected" && !(prompt && outcome == "accepted") {
             let _ = m.steers.remove(id)
-            return [m.steer_event(pending.turn,id,"failed",now)]
+            let status = if result.is_none() || outcome == "failed" { "failed" } else { "unknown" }
+            return [m.steer_event(pending.turn,id,status,now)]
         }
         return [m.steer_event(pending.turn,id,outcome,now)]
     }
@@ -194,7 +196,7 @@ pub fn AcpSessionMachine.control_response(
     w.field_str("requestId",id)
     if !pending.turn.is_empty() { w.field_str("turnId",pending.turn) }
     w.field_bool("ok",valid)
-    if valid { w.field_raw("result",raw) ?? () }
+    if valid { w.field_raw("result",acp_public_json(c)) ?? () }
     w.end_object()
     [m.signal("control_result",w.finish(),now)]
 }

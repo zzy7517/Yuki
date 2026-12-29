@@ -181,6 +181,15 @@ export async function executeGoalCommand(
     const state = status === undefined ? "" : ` · ${status}`;
     return { controlText: `${current.objective}${state}${budget}` };
   }
+  const options = parseGoalObjective(argument);
+  await goal.set({ ...options, status: "active" });
+  return { objective: options.objective };
+}
+
+export function parseGoalObjective(argument: string): {
+  objective: string;
+  tokenBudget?: number;
+} {
   const budget = /^--tokens\s+(\d+)\s+(.+)$/iu.exec(argument);
   if (
     /^--tokens(?:\s|$)/iu.test(argument) &&
@@ -193,10 +202,5 @@ export async function executeGoalCommand(
     );
   }
   const objective = budget?.[2] ?? argument;
-  await goal.set({
-    objective,
-    status: "active",
-    ...(budget ? { tokenBudget: Number(budget[1]) } : {}),
-  });
-  return { objective };
+  return budget ? { objective, tokenBudget: Number(budget[1]) } : { objective };
 }

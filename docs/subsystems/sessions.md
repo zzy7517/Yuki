@@ -102,6 +102,10 @@ Blood Broker 收到运行时的取消确认后才清除当前轮和待审批项�
 
 [会话引擎](../../apps/host/src/conversations/engine.ts)的 `pendingAsks` 将运行时的原问题、请求 ID 和所属任务一同交给收件箱。原会话和[待我处理](../task-reports.md#全局-leader-右栏的待我处理)共用 `answerAsk`。同一请求在等待运行时确认期间只转发一次，过期的答复不能用于同一回复里的下一次提问。
 
+[ACP 表单](../../native/server/acp_input.blood)按轮次和事件序号标识每次提问。接管保留待答 ID，重复使用的 RPC 编号只用于回包。驱动在消费卡片前检查必答项和枚举。客户端允许可选备注留空，旧卡片没有可选标志时仍按必答处理。插话、子代理停止和目标变更的确认规则见 [ACP 控制协议](../acp-extensions.md)。
+
+[Blood Fold](../../native/server/session_fold.blood) 按分项写入用量账本。无助手文字也只计一次。ACP 计时用单调时钟，Broker 接收事件时写入 Unix 毫秒。分项保留模型和可选报价，明确零价优先于目录价格。见[账本回归](../../apps/host/test/blood-usage-ledger.test.ts)。
+
 ## 全局回复风格
 
 [设置 › 聊天 › 回复风格](../../apps/client/src/pages/settings/chats.tsx)中的「ADHD 模式」默认关闭。主机通过 [conversations.settings](../../apps/host/src/product-targets.ts) 下发 `adhdMode`。客户端仅在主机提供 `conversations.setSettings` 且下发该字段时显示开关。[saveChatSettings](../../apps/host/src/conversations/title.ts) 把开关单独存在 `setting` 表的 `reply.adhdMode` 键下。只改开关时保留取名设置，只改取名时保留开关。

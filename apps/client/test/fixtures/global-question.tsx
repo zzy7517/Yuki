@@ -51,6 +51,7 @@ function Fixture(props: { context?: string }) {
             {
               id: literalIds ? "__proto__" : "replica",
               question: "Use a replica?",
+              optional: scenario === "native-optional-panel",
               multiSelect: false,
               allowOther: false,
               secret: false,

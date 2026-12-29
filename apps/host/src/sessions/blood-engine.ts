@@ -32,7 +32,11 @@ import {
   type RemoteProfileRef,
 } from "@yuki/remote-protocol";
 import { RemoteRefusal, type RemoteProgram } from "../ssh/remote";
-import { executeGoalCommand, parseBloodCommands } from "./commands";
+import {
+  executeGoalCommand,
+  parseBloodCommands,
+  parseGoalObjective,
+} from "./commands";
 import {
   Unavailable as UnavailableError,
   type HeldLanding,
@@ -54,6 +58,7 @@ type RunEnd = NonNullable<BloodCommitBatch["end"]>;
 type ContextSaved = NonNullable<SessionRecord["context"]>;
 
 export const BLOOD_ENGINE_CAPABILITY = "session.engineV1";
+const ACP_CONTROL_TIMEOUT_MS = 15_000;
 const BLOOD_DRIVER_CONFIG = "session.driverConfigV1";
 export const BLOOD_COMMIT_BATCH_CAPABILITY = "session.commitBatchV1";
 
@@ -76,6 +81,7 @@ export interface BloodSessionStartOptions {
   readonly oarCommand?: string | undefined;
   readonly oarArgs?: readonly string[] | undefined;
   readonly model?: string | undefined;
+  readonly modelOverride?: string | null;
   readonly effort?: string | undefined;
   readonly resumeNativeId?: string | undefined;
   readonly restricted?: boolean | undefined;
@@ -165,7 +171,16 @@ export interface BloodHostProjections {
   readonly onTitle?: ((sessionId: string, title: string) => void) | undefined;
 }
 
+interface TaskBridge {
+  readonly endpoint: string;
+  close(): Promise<void>;
+}
+
 export interface BloodSessionClientDeps {
+  readonly acquireTaskBridge?: (
+    record: SessionRecord,
+    restricted: boolean,
+  ) => Promise<TaskBridge | undefined>;
   readonly records: SessionStore;
   readonly onCommitted?:
     | ((sessionId: string, batch: BloodCommitBatch) => void)
@@ -473,6 +488,7 @@ function parseUsageDelta(raw: unknown): BloodUsageDelta | null {
     seq,
     index,
     model,
+    providerCost: readNum(raw, "providerCost"),
     usage,
     cacheReported: readBool(raw, "cacheReported") === true,
     cacheWrite1h: readNum(raw, "cacheWrite1h"),
@@ -934,7 +950,7 @@ function inputForm(requestId: string, value: unknown): ChatAsk | undefined {
   if (!isPlainRecord(value) || !isPlainRecord(value.requestedSchema)) {
     return undefined;
   }
-  const fields = value.requestedSchema.properties;
+  const { properties: fields, required } = value.requestedSchema;
   if (!isPlainRecord(fields)) {
     return undefined;
   }
@@ -946,7 +962,7 @@ function inputForm(requestId: string, value: unknown): ChatAsk | undefined {
     const multiSelect = field.type === "array";
     const choices =
       multiSelect && isPlainRecord(field.items)
-        ? field.items.anyOf
+        ? (field.items.anyOf ?? field.items.oneOf ?? field.items.enum)
         : (field.oneOf ?? field.enum);
     const options = [];
     if (Array.isArray(choices)) {
@@ -962,8 +978,13 @@ function inputForm(requestId: string, value: unknown): ChatAsk | undefined {
         }
       }
     }
+    const optional = Array.isArray(required)
+      ? !required.includes(id)
+      : isPlainRecord(field.elicitation) &&
+        typeof field.elicitation.noteFor === "string";
     questions.push({
       id,
+      ...(optional ? { optional: true } : {}),
       header: readStr(field, "title") ?? id,
       question:
         readStr(field, "description") ?? readStr(value, "message") ?? id,
@@ -1024,13 +1045,14 @@ async function callExtensionRpc(
   program: RemoteProgram,
   method: string,
   params: Record<string, unknown>,
+  timeoutMs?: number,
 ): Promise<unknown> {
   const fn: unknown = Reflect.get(program, "request");
   if (typeof fn !== "function") {
     throw new TypeError("RemoteProgram missing request method");
   }
   const result: unknown = await Promise.resolve(
-    Reflect.apply(fn, program, [method, params]),
+    Reflect.apply(fn, program, [method, params, timeoutMs]),
   );
   return result;
 }
@@ -1067,11 +1089,16 @@ export class BloodSessionClient {
   #connGen = 0;
   readonly #offs: (() => void)[] = [];
   readonly #running = new Map<string, string>();
+  readonly #acquireTaskBridge: BloodSessionClientDeps["acquireTaskBridge"];
+  readonly #closingBridges = new Set<Promise<void>>();
   readonly #managed = new Map<
     string,
     {
       nativeId: string;
       profileId: string | null;
+      model: string | null;
+      modelOverride: string | null;
+      bridge: TaskBridge | undefined;
       restricted: boolean;
       capabilities: BloodSessionCapabilities;
     }
@@ -1110,12 +1137,18 @@ export class BloodSessionClient {
     Map<string, BloodApprovalRequest>
   >();
   readonly #waiters = new Map<string, TurnWaiter[]>();
+  readonly #controls = new Set<{
+    readonly sessionId: string;
+    readonly turnId: string | undefined;
+    readonly end: () => void;
+  }>();
   readonly #commitLog: {
     readonly batch: BloodCommitBatch;
     readonly ack: BloodCommitAck;
   }[] = [];
 
   constructor(deps: BloodSessionClientDeps) {
+    this.#acquireTaskBridge = deps.acquireTaskBridge;
     this.#records = deps.records;
     this.#onCommitted = deps.onCommitted;
     this.#onStateChange = deps.onStateChange;
@@ -1284,6 +1317,7 @@ export class BloodSessionClient {
           return;
         }
         if (batch.final) {
+          this.#endControls(batch.sessionId, batch.turnId);
           this.#finishRecovery(batch.sessionId);
           this.#turnTaskRuns.delete(turnKey);
           this.#running.delete(batch.sessionId);
@@ -1510,8 +1544,10 @@ export class BloodSessionClient {
           return;
         }
         const reason = readStr(params, "reason") ?? "closed";
+        this.#endControls(hostId);
         this.#running.delete(hostId);
-        this.#managed.delete(hostId);
+        this.#nativeToHost.delete(nativeId);
+        void this.#releaseManaged(hostId);
         this.#finishRecovery(hostId, new Error(reason));
         this.#pendingApprovals.delete(hostId);
         this.#settleAllHeldWaiters(hostId, {
@@ -1539,9 +1575,12 @@ export class BloodSessionClient {
       off();
     }
     this.#program = null;
+    this.#endControls();
     this.#connGen = 0;
     const disconnectError = new Error("Blood broker disconnected");
-    this.#managed.clear();
+    for (const id of this.#managed.keys()) {
+      void this.#releaseManaged(id);
+    }
     this.#running.clear();
     this.#pendingApprovals.clear();
     this.#nativeToHost.clear();
@@ -1603,11 +1642,57 @@ export class BloodSessionClient {
     };
   }
 
+  async #releaseManaged(id: string): Promise<void> {
+    const session = this.#managed.get(id);
+    this.#managed.delete(id);
+    if (session?.bridge !== undefined) {
+      const closing = session.bridge.close();
+      this.#closingBridges.add(closing);
+      try {
+        await closing;
+      } finally {
+        this.#closingBridges.delete(closing);
+      }
+    }
+  }
+
+  async drainTaskBridges(): Promise<void> {
+    await Promise.allSettled(this.#closingBridges);
+  }
+
+  /** The task may already have been deleted from SQLite. */
+  async releaseTaskSession(id: string): Promise<void> {
+    const live = this.#managed.get(id);
+    if (live?.bridge === undefined) {
+      return;
+    }
+    const { bridge } = live;
+    live.bridge = undefined;
+    try {
+      if (
+        (this.#records.get(id)?.nativeId ?? live.nativeId) === live.nativeId
+      ) {
+        await this.dispose({ id, nativeId: live.nativeId });
+      }
+    } finally {
+      await bridge.close();
+    }
+  }
+
   #canReuse(record: SessionRecord, launch: BloodSessionStartOptions): boolean {
     const live = this.#managed.get(record.id);
     return (
       live !== undefined &&
       live.nativeId === record.nativeId &&
+      // Production supplies the override snapshot, including null for a cleared
+      // choice. A model reported by the runtime is not a configuration change.
+      (launch.modelOverride !== undefined ||
+        live.model === (launch.model ?? null)) &&
+      live.modelOverride === (launch.modelOverride ?? null) &&
+      (record.taskId === null ||
+        launch.driverProtocol !== "oar" ||
+        this.#acquireTaskBridge === undefined ||
+        live.bridge !== undefined) &&
       live.profileId === (launch.profile?.id ?? null) &&
       live.restricted === (launch.restricted === true)
     );
@@ -1655,11 +1740,21 @@ export class BloodSessionClient {
     }
     if (this.isManaged(record.id)) {
       if (this.isRunning(record.id) || this.#failedSessions.has(record.id)) {
-        throw new Error("Cannot change account or role during a pending turn");
+        throw new Error(
+          "Cannot change account, role or model during a pending turn",
+        );
+      }
+      const live = this.#managed.get(record.id);
+      if (
+        live?.profileId === (launch.profile?.id ?? null) &&
+        live.restricted === (launch.restricted === true) &&
+        live.capabilities.resume
+      ) {
+        resumeNativeId = live.nativeId;
       }
       await this.dispose(record);
       if (this.isManaged(record.id)) {
-        throw new Error("Previous account or role is still active");
+        throw new Error("Previous session configuration is still active");
       }
     }
     await this.startSession(record, { ...launch, resumeNativeId });
@@ -1677,75 +1772,116 @@ export class BloodSessionClient {
     ) {
       throw new Error("Blood broker cannot enforce account or Leader options");
     }
-    const rawStarted: unknown = await program.request("session.start", {
-      ...(options.profile === undefined ? {} : { profile: options.profile }),
-      hostId: record.id,
-      runtimeId: record.runtime,
-      installation: null,
-      options: {
-        cwd: record.cwd,
-        ...(options.model === undefined ? {} : { model: options.model }),
-        ...(options.effort === undefined ? {} : { effort: options.effort }),
-      },
-      blood: {
-        purpose: record.purpose,
-        ...(options.driverProtocol === undefined
-          ? {}
-          : { driverProtocol: options.driverProtocol }),
-        ...(options.acpCommand === undefined
-          ? {}
-          : { acpCommand: options.acpCommand }),
-        ...(options.acpArgs === undefined ? {} : { acpArgs: options.acpArgs }),
-        ...(options.oarCommand === undefined
-          ? {}
-          : { oarCommand: options.oarCommand }),
-        ...(options.oarArgs === undefined ? {} : { oarArgs: options.oarArgs }),
-        ...(options.resumeNativeId === undefined
-          ? {}
-          : { resumeNativeId: options.resumeNativeId }),
-        ...(options.restricted === true ? { restricted: true } : {}),
-        ...(record.remoteSeq === null || options.resumeNativeId === undefined
-          ? {}
-          : { persistedRemoteSeq: record.remoteSeq }),
-        ...(options.timeoutMs === undefined
-          ? {}
-          : { timeoutMs: options.timeoutMs }),
-      },
-    });
-    if (program !== this.#program) {
-      throw new Error("Connection changed during session.start");
+    const bridge =
+      options.driverProtocol === "oar"
+        ? await this.#acquireTaskBridge?.(record, options.restricted === true)
+        : undefined;
+    try {
+      if (
+        bridge !== undefined &&
+        !program.hello.capabilities.includes("session.taskMcpV1")
+      ) {
+        throw new Error("Blood broker cannot provide task tools");
+      }
+      if (program !== this.#program) {
+        throw new Error("Connection changed while preparing task tools");
+      }
+      const rawStarted: unknown = await program.request("session.start", {
+        ...(options.profile === undefined ? {} : { profile: options.profile }),
+        hostId: record.id,
+        runtimeId: record.runtime,
+        installation: null,
+        options: {
+          cwd: record.cwd,
+          ...(options.model === undefined ? {} : { model: options.model }),
+          ...(options.effort === undefined ? {} : { effort: options.effort }),
+        },
+        blood: {
+          ...(bridge === undefined ? {} : { taskMcpSocket: bridge.endpoint }),
+          purpose: record.purpose,
+          ...(options.driverProtocol === undefined
+            ? {}
+            : { driverProtocol: options.driverProtocol }),
+          ...(options.acpCommand === undefined
+            ? {}
+            : { acpCommand: options.acpCommand }),
+          ...(options.acpArgs === undefined
+            ? {}
+            : { acpArgs: options.acpArgs }),
+          ...(options.oarCommand === undefined
+            ? {}
+            : { oarCommand: options.oarCommand }),
+          ...(options.oarArgs === undefined
+            ? {}
+            : { oarArgs: options.oarArgs }),
+          ...(options.resumeNativeId === undefined
+            ? {}
+            : { resumeNativeId: options.resumeNativeId }),
+          ...(options.restricted === true ? { restricted: true } : {}),
+          // Resuming OAR opens a new stream whose ring starts at zero.
+          ...(options.driverProtocol === "oar" ||
+          record.remoteSeq === null ||
+          options.resumeNativeId === undefined
+            ? {}
+            : { persistedRemoteSeq: record.remoteSeq }),
+          ...(options.timeoutMs === undefined
+            ? {}
+            : { timeoutMs: options.timeoutMs }),
+        },
+      });
+      if (program !== this.#program) {
+        throw new Error("Connection changed during session.start");
+      }
+      if (!isPlainRecord(rawStarted)) {
+        throw new Error("Blood broker returned invalid session.start response");
+      }
+      const nativeId = readStr(rawStarted, "sessionId");
+      const lastSeq = readNum(rawStarted, "lastSeq") ?? 0;
+      if (nativeId === null || nativeId === "") {
+        throw new Error("Blood broker session.start missing sessionId");
+      }
+      const caps = parseBloodCapabilities(rawStarted.capabilities);
+      this.#records.saveLaunch(
+        record,
+        nativeId,
+        lastSeq,
+        {
+          profileId: options.profile?.id ?? null,
+          runtime: record.runtime,
+          supportsResume: caps.resume,
+          ...(bridge === undefined ? {} : { mcpServers: ["yuki"] }),
+          additionalDirectories: [],
+          disallowedTools: [],
+          ...(options.restricted === true ? { restriction: "leader" } : {}),
+        },
+        options.modelOverride === undefined
+          ? undefined
+          : {
+              model: options.model ?? null,
+              modelOverride: options.modelOverride,
+            },
+      );
+      this.#nativeToHost.set(nativeId, record.id);
+      this.#managed.set(record.id, {
+        nativeId,
+        bridge,
+        model: options.model ?? null,
+        modelOverride: options.modelOverride ?? null,
+        profileId: options.profile?.id ?? null,
+        restricted: options.restricted === true,
+        capabilities: caps,
+      });
+      return {
+        nativeId,
+        lastSeq,
+        driverKind: readStr(rawStarted, "driverKind") ?? "acp",
+        childPid: readNum(rawStarted, "childPid"),
+        oarAdapterPid: readNum(rawStarted, "oarAdapterPid"),
+      };
+    } catch (error) {
+      await bridge?.close();
+      throw error;
     }
-    if (!isPlainRecord(rawStarted)) {
-      throw new Error("Blood broker returned invalid session.start response");
-    }
-    const nativeId = readStr(rawStarted, "sessionId");
-    const lastSeq = readNum(rawStarted, "lastSeq") ?? 0;
-    if (nativeId === null || nativeId === "") {
-      throw new Error("Blood broker session.start missing sessionId");
-    }
-    const caps = parseBloodCapabilities(rawStarted.capabilities);
-    this.#records.saveLaunch(record, nativeId, lastSeq, {
-      profileId: options.profile?.id ?? null,
-      runtime: record.runtime,
-      supportsResume: caps.resume,
-      additionalDirectories: [],
-      disallowedTools: [],
-      ...(options.restricted === true ? { restriction: "leader" } : {}),
-    });
-    this.#nativeToHost.set(nativeId, record.id);
-    this.#managed.set(record.id, {
-      nativeId,
-      profileId: options.profile?.id ?? null,
-      restricted: options.restricted === true,
-      capabilities: caps,
-    });
-    return {
-      nativeId,
-      lastSeq,
-      driverKind: readStr(rawStarted, "driverKind") ?? "acp",
-      childPid: readNum(rawStarted, "childPid"),
-      oarAdapterPid: readNum(rawStarted, "oarAdapterPid"),
-    };
   }
 
   /**
@@ -2104,7 +2240,9 @@ export class BloodSessionClient {
   }
 
   /** Dispose the session on Blood Broker (reaping ACP process group / OAR session). */
-  async dispose(record: SessionRecord): Promise<Record<string, unknown>> {
+  async dispose(
+    record: Pick<SessionRecord, "id" | "nativeId">,
+  ): Promise<Record<string, unknown>> {
     const program = this.#requireProgram();
     const nativeId = this.#nativeIdOf(record);
     if (nativeId === null) {
@@ -2120,7 +2258,8 @@ export class BloodSessionClient {
       this.#program === program &&
       this.#nativeIdOf(record) === nativeId
     ) {
-      this.#managed.delete(record.id);
+      const released = this.#releaseManaged(record.id);
+      this.#endControls(record.id);
       this.#nativeToHost.delete(nativeId);
       this.#finishRecovery(record.id, new Error("Session disposed"));
       this.#reattachTaskRuns.delete(record.id);
@@ -2131,8 +2270,114 @@ export class BloodSessionClient {
         rows: [],
       });
       this.#onStateChange?.(record.id);
+      await released;
     }
     return parsed;
+  }
+
+  #endControls(sessionId?: string, turnId?: string): void {
+    for (const control of this.#controls) {
+      if (
+        (sessionId === undefined || sessionId === control.sessionId) &&
+        (turnId === undefined || turnId === control.turnId)
+      ) {
+        control.end();
+      }
+    }
+  }
+
+  /** ACP accepts a pipe write first. Only the matching adapter decision confirms delivery. */
+  async #acpControl(
+    program: RemoteProgram,
+    sessionId: string,
+    nativeId: string,
+    op: "steer" | "cancelSubagent",
+    args: Record<string, unknown> & { turnId: string | undefined },
+    attempt?: SteerAttempt,
+  ): Promise<boolean> {
+    const connGen = this.#connGen;
+    const receipt = Promise.withResolvers<string>();
+    let ended = false;
+    const end = (): void => {
+      ended = true;
+      receipt.resolve("unknown");
+    };
+    const pending = { sessionId, turnId: args.turnId, end };
+    this.#controls.add(pending);
+    const timer = setTimeout(end, ACP_CONTROL_TIMEOUT_MS);
+    // The RPC response and notification can arrive in the same socket read.
+    const early = new Map<string, string>();
+    let requestId: string | null = null;
+    const off = program.on("session.controlResult", (params) => {
+      if (
+        ended ||
+        this.#program !== program ||
+        readNum(params, "connGen") !== connGen ||
+        readStr(params, "sessionId") !== sessionId ||
+        readStr(params, "nativeId") !== nativeId ||
+        readStr(params, "operation") !== op ||
+        params.turnId !== args.turnId
+      ) {
+        return;
+      }
+      const id = readStr(params, "requestId");
+      const outcome = readStr(params, "outcome");
+      if (id === null || outcome === null) {
+        return;
+      }
+      if (requestId === null) {
+        early.set(id, outcome);
+      } else if (id === requestId) {
+        receipt.resolve(outcome);
+      }
+    });
+    try {
+      const reply = await callExtensionRpc(
+        program,
+        "session.control",
+        {
+          sessionId: nativeId,
+          op,
+          args,
+        },
+        ACP_CONTROL_TIMEOUT_MS,
+      );
+      if (!isPlainRecord(reply)) {
+        throw new Error("Invalid ACP control acknowledgement");
+      }
+      requestId = readStr(reply, "requestId");
+      if (reply.kind === "rejected") {
+        if (requestId !== null) {
+          attempt?.receipt(requestId, "rejected");
+        }
+        return false;
+      }
+      if (reply.kind !== "accepted" || requestId === null) {
+        throw new Error("Missing ACP control acknowledgement");
+      }
+      const outcome = early.get(requestId) ?? (await receipt.promise);
+      if (outcome !== "applied" && outcome !== "failed") {
+        // ReplySteering reconciles an in-flight attempt without a receipt as delivery_unknown.
+        throw new Error("ACP control delivery is uncertain");
+      }
+      const applied = outcome === "applied";
+      attempt?.receipt(requestId, applied ? "accepted" : "rejected");
+      return applied;
+    } catch (error) {
+      if (
+        error instanceof RemoteRefusal &&
+        (error.remoteCode === ErrorCode.bad_request ||
+          error.remoteCode === ErrorCode.busy ||
+          error.remoteCode === ErrorCode.unknown_session)
+      ) {
+        return false;
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      off();
+      this.#controls.delete(pending);
+    }
   }
 
   /** Mid-turn steer into Blood `SessionEngine` (ADR-0001). Returns false when unsupported so caller falls back to queue. */
@@ -2157,6 +2402,16 @@ export class BloodSessionClient {
         ? {}
         : { options: { inputId: attempt.inputId } }),
     };
+    if (this.capabilitiesOf(record.id)?.features?.steering === true) {
+      return this.#acpControl(
+        program,
+        record.id,
+        nativeId,
+        "steer",
+        args,
+        attempt,
+      );
+    }
     const reply: unknown = await program.control({
       sessionId: nativeId,
       op: "steer",
@@ -2482,6 +2737,14 @@ export class BloodSessionClient {
     ) {
       const word = trimmed.toLowerCase();
       const action = ["pause", "resume", "clear"].includes(word) ? word : "set";
+      if (
+        action === "set" &&
+        parseGoalObjective(trimmed).tokenBudget !== undefined
+      ) {
+        throw new UnavailableError(
+          "ACP goal actions do not support token budgets",
+        );
+      }
       if (features[`promptActions.${action}`] === true) {
         return { objective: trimmed, goalAction: action };
       }
@@ -2528,18 +2791,25 @@ export class BloodSessionClient {
       return false;
     }
     try {
-      const reply: unknown =
+      if (
         this.capabilitiesOf(record.id)?.features?.["subagents.cancel"] === true
-          ? await callExtensionRpc(program, "session.control", {
-              sessionId: nativeId,
-              op: "cancelSubagent",
-              args: { taskId, turnId: this.#running.get(record.id) },
-            })
-          : await program.control({
-              sessionId: nativeId,
-              op: "stopTask",
-              args: { value: taskId },
-            });
+      ) {
+        return await this.#acpControl(
+          program,
+          record.id,
+          nativeId,
+          "cancelSubagent",
+          {
+            taskId,
+            turnId: this.#running.get(record.id),
+          },
+        );
+      }
+      const reply: unknown = await program.control({
+        sessionId: nativeId,
+        op: "stopTask",
+        args: { value: taskId },
+      });
       const parsed = isPlainRecord(reply) ? reply : {};
       return readStr(parsed, "kind") === "accepted";
     } catch {
@@ -2637,6 +2907,15 @@ export class BloodSessionClient {
     ) {
       throw new Error("Cannot verify Blood session launch identity");
     }
+    const previous = this.#managed.get(persisted.id);
+    const bridge =
+      saved.mcpServers?.includes("yuki") === true
+        ? (previous?.bridge ??
+          (await this.#acquireTaskBridge?.(
+            persisted,
+            saved.restriction === "leader",
+          )))
+        : undefined;
     const waiter =
       options?.waitForFinal === true
         ? this.#registerTurnWaiter(persisted.id, null)
@@ -2647,6 +2926,7 @@ export class BloodSessionClient {
     let attached: Record<string, unknown> = {};
     try {
       const reply: unknown = await program.request("session.attach", {
+        ...(bridge === undefined ? {} : { taskMcpSocket: bridge.endpoint }),
         sessionId: nativeId,
         hostId: persisted.id,
         runtimeId: persisted.runtime,
@@ -2670,6 +2950,9 @@ export class BloodSessionClient {
       attached = reply;
     } catch (error) {
       waiter?.cancel();
+      if (previous?.bridge !== bridge) {
+        await bridge?.close();
+      }
       throw error;
     }
     // A completed turn can still owe a final commit. A fully settled session
@@ -2682,6 +2965,9 @@ export class BloodSessionClient {
     this.#nativeToHost.set(nativeId, persisted.id);
     this.#managed.set(persisted.id, {
       nativeId,
+      bridge,
+      model: persisted.model,
+      modelOverride: persisted.modelOverride ?? null,
       profileId: saved.profileId,
       restricted: saved.restriction === "leader",
       capabilities: parseBloodCapabilities(attached.capabilities),
@@ -2900,7 +3186,7 @@ export class BloodSessionClient {
     }
   }
 
-  #nativeIdOf(record: SessionRecord): string | null {
+  #nativeIdOf(record: Pick<SessionRecord, "id" | "nativeId">): string | null {
     const id = this.#records.get(record.id)?.nativeId ?? record.nativeId;
     return id === null || id === "" ? null : id;
   }

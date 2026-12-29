@@ -4,7 +4,7 @@ namespace yuki_server
 // versioned Core elicitation annotations into the driver schema.
 priv fn acp_form_value(c: std.json.Cursor, properties: bool) -> str {
     let kind = acp_json_kind_or_null(c)
-    if kind != .Object && kind != .Array { return ext_raw(c) }
+    if kind != .Object && kind != .Array { return acp_public_json(c) }
     let items = c
     let w = std.json.Writer.with_capacity(128)
     if kind == .Array {
@@ -21,9 +21,16 @@ priv fn acp_form_value(c: std.json.Cursor, properties: bool) -> str {
             let key = field.key_str() ?? ""
             if !properties && key == "_meta" {
                 if ext_meta(c) is .Some(meta) && acp_json_opt_field(meta,"elicitation") is .Some(form) && ext_v1(form) {
-                    w.field_raw("elicitation",ext_raw(form)) ?? ()
+                    w.key("elicitation")
+                    w.begin_object()
+                    for name in ["version","autoResolveAfterSeconds","autoResolveAtEpochSeconds","customAnswerFor","noteFor","secret","preview","questions"] {
+                        if ext_field(form,name) is .Some(v) { w.field_raw(name,acp_public_json(v)) ?? () }
+                    }
+                    w.end_object()
                 }
-            } else {
+            } else if properties || key == "message" || key == "requestedSchema" || key == "properties"
+                || key == "type" || key == "title" || key == "description" || key == "format" || key == "required"
+                || key == "items" || key == "enum" || key == "oneOf" || key == "anyOf" || key == "const" {
                 w.field_raw(key,acp_form_value(field.value,!properties && key == "properties")) ?? ()
             }
         }
@@ -40,14 +47,44 @@ pub fn AcpSessionMachine.input_request(mut m: AcpSessionMachine, rpc: str, raw: 
     let .Some(props) = acp_json_opt_field(schema,"properties") else { return .None }
     if acp_json_kind_or_null(props) != .Object { return .None }
     let call = ext_str(c,"toolCallId")
-    let request = "input/$rpc"
+    // JSON-RPC ids may be reused as soon as the previous response was sent.
+    let request = "input/$turn/${m.next_seq}"
     if !m.approval_gate.register(request,rpc,call,.None,.None,[]) { return .None }
     let data = acp_form_value(c,false)
     m.forms.insert(request.clone(),data.clone())
     .Some(m.emit(.AppRequest {
         turn_id: turn.clone(),request_id: request,kind: "input",call_id: call,
-        title: ext_str(c,"message"),raw_payload: data,
+        title: acp_redact_text(ext_str(c,"message")),raw_payload: data,
     },now))
+}
+
+priv fn input_choice(prop: std.json.Cursor, value: std.json.Cursor) -> bool {
+    if ext_field(prop,"enum").is_some() {
+        let .Some(text) = acp_json_as_str_opt(value) else { return false }
+        return ext_in_list(prop,"enum",text)
+    }
+    for key in ["oneOf","anyOf"] {
+        let .Some(options) = acp_json_opt_field(prop,key) else { continue }
+        let .Some(text) = acp_json_as_str_opt(value) else { return false }
+        loop {
+            let .Some(option) = acp_json_next_elem(mut options) else { return false }
+            if acp_json_opt_str(option,"const") == .Some(text.clone()) { return true }
+        }
+    }
+    ext_str(prop,"type") != "string" || acp_json_kind_or_null(value) == .Str
+}
+
+priv fn input_value(prop: std.json.Cursor, value: std.json.Cursor, required: bool) -> bool {
+    if ext_str(prop,"type") != "array" { return input_choice(prop,value) }
+    if acp_json_kind_or_null(value) != .Array { return false }
+    let .Some(items) = acp_json_opt_field(prop,"items") else { return false }
+    let choices = value
+    let selected = false
+    loop {
+        let .Some(choice) = acp_json_next_elem(mut choices) else { return selected || !required }
+        if !input_choice(items,choice) { return false }
+        selected = true
+    }
 }
 
 pub fn AcpSessionMachine.input_reply(mut m: AcpSessionMachine, args: std.json.Cursor, now: u64) -> (str,DriverEvent) fails { ServerError } {
@@ -63,6 +100,14 @@ pub fn AcpSessionMachine.input_reply(mut m: AcpSessionMachine, args: std.json.Cu
         if acp_json_kind_or_null(content) != .Object { fail ServerError.InvalidArg { detail: "invalid form content" } }
         let .Some(schema) = acp_json_opt_field(std.json.Cursor.new(form),"requestedSchema") else { fail ServerError.InvalidArg { detail: "missing input schema" } }
         let .Some(props) = acp_json_opt_field(schema,"properties") else { fail ServerError.InvalidArg { detail: "missing input fields" } }
+        if acp_json_opt_field(schema,"required") is .Some(keys) {
+            let required = keys
+            loop {
+                let .Some(item) = acp_json_next_elem(mut required) else { break }
+                let key = acp_json_as_str_opt(item) ?? ""
+                if acp_json_opt_field(content,key).is_none() { fail ServerError.InvalidArg { detail: "missing required input" } }
+            }
+        }
         let answers = content
         w.key("content")
         w.begin_object()
@@ -70,6 +115,9 @@ pub fn AcpSessionMachine.input_reply(mut m: AcpSessionMachine, args: std.json.Cu
             let .Some(field) = (answers.next_field() ?? .None) else { break }
             let key = field.key_str() ?? ""
             let .Some(prop) = acp_json_opt_field(props,key) else { fail ServerError.InvalidArg { detail: "unknown input field" } }
+            if !input_value(prop,field.value,ext_in_list(schema,"required",key)) {
+                fail ServerError.InvalidArg { detail: "invalid input selection" }
+            }
             if acp_json_opt_field(prop,"elicitation") is .Some(e) && ext_field(e,"noteFor").is_some() {
                 let target = ext_str(e,"noteFor")
                 let .Some(question) = acp_json_opt_field(props,target) else { fail ServerError.InvalidArg { detail: "missing note target" } }

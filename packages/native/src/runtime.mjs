@@ -135,7 +135,7 @@ export function quoteUsage(tokens, rates, reported) {
     rates?.cacheRead ?? 0,
     rates?.cacheWrite ?? 0,
     rates?.cacheWrite1h ?? 0,
-    typeof reported === "number" ? reported : 0,
+    typeof reported === "number" ? reported : -1,
     Number(rates !== undefined),
   );
   return { cost: out[0], cacheSavings: out[1], priceKnown: out[2] === 1 };

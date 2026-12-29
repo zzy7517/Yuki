@@ -23,7 +23,7 @@ pub fn acp_meter(c: std.json.Cursor) -> Option<AcpMeter> {
     let cost: Option<f64> = .None
     if ext_field(c,"costUSD") is .Some(v) {
         let n = v.as_f64() ?? -1.0
-        if n < 0.0 { return .None }
+        if n < 0.0 || !n.is_finite() { return .None }
         cost = .Some(n)
     }
     .Some(AcpMeter {
@@ -96,8 +96,10 @@ pub fn AcpSessionMachine.meter_usage(mut m: AcpSessionMachine, c: std.json.Curso
         if after.cache_write.is_some() { w.field_i64("cacheWrite",write) }
         if after.reasoning.is_some() { w.field_i64("reasoning",reasoning) }
         w.field_i64("webSearchRequests",searches)
-        if prev.cost.is_some() && row.cost.is_some() { w.field_f64("costUSD",cost) }
+        let provider_cost: Option<f64> = if prev.cost.is_some() && row.cost.is_some() { .Some(cost) } else { .None }
+        if provider_cost is .Some(amount) { w.field_f64("costUSD",amount) }
         w.end_object()
-        events.push(m.emit(.Metered { totals, delta: w.finish() }, now))
+        let meter = SessionMeter { model: model.clone(), provider_cost }
+        events.push(m.emit(.Metered { totals, meter, delta: w.finish() }, now))
     }
 }

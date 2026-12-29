@@ -88,7 +88,9 @@ function AnswerCard(props: AskCardProps): JSX.Element {
     );
   };
   const ready = (): boolean =>
-    props.ask.questions.every((question) => answered(question));
+    props.ask.questions.every(
+      (question) => question.optional === true || answered(question),
+    );
   function selected(id: string): string[] {
     return picked().get(id) ?? [];
   }

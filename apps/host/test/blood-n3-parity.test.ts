@@ -845,6 +845,26 @@ describe.skipIf(process.platform === "win32")(
         await expect(
           sessions.blood.goalCommand(record, "unsupported goal"),
         ).rejects.toThrow("does not support");
+        const caps = vi
+          .spyOn(sessions.blood, "capabilitiesOf")
+          .mockReturnValue({
+            ...acpCaps,
+            features: {
+              goal: true,
+              "promptActions.set": true,
+              "controlActions.set": true,
+            },
+          });
+        await expect(
+          sessions.blood.goalCommand(record, "--tokens 0 work"),
+        ).rejects.toThrow("positive integer");
+        await expect(
+          sessions.blood.goalCommand(record, "--tokens 20 work"),
+        ).rejects.toThrow("do not support token budgets");
+        await expect(
+          sessions.blood.goalCommand(record, "work"),
+        ).resolves.toEqual({ objective: "work", goalAction: "set" });
+        caps.mockRestore();
         const acpNativeId = requirePresent(record.nativeId, "acp nativeId");
         const membersReply = await rawBrokerRequest(
           brokerProg,

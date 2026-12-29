@@ -720,6 +720,18 @@ pub fn Fold.user(mut f: Fold, text: str, at_ms: i64) -> SessionMessage {
     msg
 }
 
+priv fn Fold.keep_usage(mut f: Fold, move delta: SessionUsageDelta) {
+    // The transcript may still need a sum after some of these rows have been acknowledged.
+    f.message_usage.push(delta.clone())
+    if delta.usage.total_tokens > 0 || (delta.usage.reasoning ?? 0) > 0 || delta.provider_cost.is_some() {
+        f.had_usage_in_turn = true
+        if f.first_pending_seq is .None {
+            f.first_pending_seq = .Some(delta.seq)
+        }
+        f.pending_deltas.push(move delta)
+    }
+}
+
 priv fn Fold.record_usage(
     mut f: Fold,
     session_id: str,
@@ -731,6 +743,7 @@ priv fn Fold.record_usage(
     total_opt: Option<SessionTokenTotals>,
     cache_write_1h_opt: Option<i64>,
     parent_override: Option<str>,
+    meter: Option<SessionMeter>,
 ) {
     let effective_path: Vec<str> = []
     match parent_override {
@@ -797,7 +810,8 @@ priv fn Fold.record_usage(
             turn_id: f.turn_id.clone(),
             seq,
             index: idx,
-            model: delta_model.clone(),
+            model: match meter { .Some(m) => m.model.clone(), .None => delta_model.clone() },
+            provider_cost: match meter { .Some(m) if !step.aligned => m.provider_cost, _ => .None },
             usage: step.usage,
             cache_reported: toks.cache_read is .Some(_) || toks.cache_write is .Some(_),
             cache_write_1h: w1h,
@@ -807,13 +821,7 @@ priv fn Fold.record_usage(
             span_id: span_id.clone(),
             at_ms,
         }
-        f.message_usage.push(delta.clone())
-        if step.usage.total_tokens > 0 {
-            if f.first_pending_seq is .None {
-                f.first_pending_seq = .Some(seq)
-            }
-            f.pending_deltas.push(move delta)
-        }
+        f.keep_usage(move delta)
     }
 
     if total_opt is .Some(tot) {
@@ -852,6 +860,7 @@ priv fn Fold.record_usage(
             seq,
             index: idx,
             model: delta_model,
+            provider_cost: .None,
             usage: adj,
             cache_reported: tot.cache_read is .Some(_) || tot.cache_write is .Some(_),
             cache_write_1h: w1h,
@@ -861,13 +870,7 @@ priv fn Fold.record_usage(
             span_id: span_id.clone(),
             at_ms,
         }
-        f.message_usage.push(delta.clone())
-        if adj.total_tokens > 0 {
-            if f.first_pending_seq is .None {
-                f.first_pending_seq = .Some(seq)
-            }
-            f.pending_deltas.push(move delta)
-        }
+        f.keep_usage(move delta)
     }
 }
 
@@ -1161,6 +1164,7 @@ pub fn Fold.see(mut f: Fold, event: SessionEvent) -> FoldSeeResult {
                     total,
                     cache_write_1h,
                     .None,
+                    .None,
                 )
             },
             _ => f.see_child_step(event),
@@ -1197,6 +1201,20 @@ pub fn Fold.see(mut f: Fold, event: SessionEvent) -> FoldSeeResult {
                 f.emit_tool_result(call_id, move call, move content, failed, exit_code, event.received_at_ms)
             }
         },
+        .Metered { totals, meter } => {
+            f.record_usage(
+                event.session_id,
+                event.agent_path.view_of(),
+                event.span_id,
+                event.seq,
+                event.received_at_ms,
+                .Some(totals),
+                .None,
+                .None,
+                .None,
+                .Some(meter.clone()),
+            )
+        },
         .Usage { tokens, total, cache_write_1h, .. } => {
             f.record_usage(
                 event.session_id,
@@ -1207,6 +1225,7 @@ pub fn Fold.see(mut f: Fold, event: SessionEvent) -> FoldSeeResult {
                 tokens,
                 total,
                 cache_write_1h,
+                .None,
                 .None,
             )
         },
@@ -1247,6 +1266,7 @@ pub fn Fold.see_derived_child(mut f: Fold, event: SessionEvent, parent_session_i
                 total,
                 cache_write_1h,
                 .Some(parent_session_id.clone()),
+                .None,
             )
         },
         _ => {},
@@ -1265,8 +1285,9 @@ pub fn Fold.end(mut f: Fold, end: SessionRunEnd, at_ms: i64) {
     f.close_open(stop_reason, err_msg)
 
     if f.take_message_usage() is .Some((u, cache, w1h)) {
-        let has_nonzero = u.total_tokens > 0 || (u.reasoning ?? 0) > 0
-        if has_nonzero || !f.had_usage_in_turn {
+        // All billable increments already have stable request keys, even after a
+        // mid-turn commit. Only retain an otherwise unrepresented zero report.
+        if !f.had_usage_in_turn {
             f.had_usage_in_turn = true
             let status_str = match end.status {
                 .Failed => "error",

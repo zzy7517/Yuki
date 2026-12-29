@@ -61,6 +61,14 @@ test("runtime question IDs are literal keys even when named like object properti
   );
 });
 
+test("native optional fields can be left unanswered", async () => {
+  const app = await questionWindow("native-optional-panel");
+  await app.waitFor("text:Which database should we use?");
+  expect(app.enabled("label:Send")).toBe(false);
+  await app.press("label:SQLite. Single file");
+  expect(app.enabled("label:Send")).toBe(true);
+});
+
 for (const scenario of ["native-panel", "native-sheet"]) {
   test(`${scenario} keeps all native questions and submits one structured answer`, async () => {
     const app = await open("./fixtures/global-question.tsx", {

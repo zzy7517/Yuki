@@ -45,6 +45,9 @@ const features = {
 };
 let prompt = undefined;
 let applied = undefined;
+let paused = undefined;
+const receipts = process.argv.includes("--receipts");
+let repeatForm = false;
 for await (const line of createInterface({ input: process.stdin })) {
   const { method, id, params: p, result: answer } = JSON.parse(line);
   const reply = (result) => send({ id, result });
@@ -77,7 +80,29 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (method === "session/prompt") {
     prompt = id;
     const text = p.prompt[0].text;
-    if (text === "replay") {
+    if (receipts) {
+      if (paused !== undefined) {
+        sendUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "current",
+          title: "work",
+          _meta: { lody: { goal: { objective: "work", status: "active" } } },
+        });
+        send({
+          id: paused,
+          result: { goal: { objective: "previous", status: "paused" } },
+        });
+        paused = undefined;
+      }
+      const fallback = text.endsWith("rejected-follow-up");
+      sendUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: fallback ? "retried" : "ready" },
+      });
+      if (fallback) {
+        reply({ stopReason: "end_turn" });
+      }
+    } else if (text === "replay") {
       for (const frame of JSON.parse(readFileSync("frames.json", "utf8"))) {
         send(frame);
       }
@@ -85,7 +110,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     } else if (text === "late") {
       notify("_lody/session/steer_applied", { steerId: applied });
       reply({ stopReason: "end_turn" });
-    } else if (text === "input") {
+    } else if (text === "input" || text === "repeat-input") {
+      repeatForm = text === "repeat-input";
       send({
         id: "ask",
         method: "elicitation/create",
@@ -93,6 +119,7 @@ for await (const line of createInterface({ input: process.stdin })) {
           sessionId,
           mode: "form",
           message: "choose",
+          context: { Authorization: "hidden-form-value" },
           requestedSchema: {
             type: "object",
             properties: {
@@ -133,14 +160,54 @@ for await (const line of createInterface({ input: process.stdin })) {
         },
       });
     }
-  } else if (id === "ask") {
+  } else if (id === "ask" && repeatForm) {
     assert.deepEqual(answer, {
       action: "accept",
       content: { choice: "b", note: "extra" },
     });
+    repeatForm = false;
+    send({
+      id,
+      method: "elicitation/create",
+      params: {
+        sessionId,
+        message: "pick again",
+        requestedSchema: {
+          type: "object",
+          required: ["choices"],
+          properties: {
+            choices: {
+              type: "array",
+              items: { type: "string", enum: ["a", "b"] },
+            },
+            note: { type: "string" },
+          },
+        },
+      },
+    });
+  } else if (id === "ask") {
+    assert.deepEqual(answer, {
+      action: "accept",
+      content: answer.content?.choices
+        ? { choices: ["b", "a"] }
+        : { choice: "b", note: "extra" },
+    });
     send({ id: prompt, result: { stopReason: "end_turn" } });
   } else if (method === "_lody/session/steer") {
     assert.equal(p.sessionId, sessionId);
+    if (receipts) {
+      const text = p.prompt[0].text;
+      if (text.endsWith("rejected-follow-up")) {
+        send({ id, error: { code: -32_001, message: "steer rejected" } });
+      } else {
+        reply({ outcome: "injected" });
+      }
+      if (text.endsWith("accepted-follow-up")) {
+        notify("_lody/session/steer_applied", { steerId: p.steerId });
+      }
+      send({ id: prompt, result: { stopReason: "end_turn" } });
+      continue;
+    }
     if (applied) {
       notify("_lody/session/steer_applied", { steerId: applied });
     }
@@ -161,8 +228,15 @@ for await (const line of createInterface({ input: process.stdin })) {
     send({ id: prompt, result: { stopReason: "cancelled" } });
   } else if (method === "_lody/session/goal") {
     assert.equal(p.action, "pause");
+    if (receipts) {
+      paused = id;
+      continue;
+    }
     reply({ goal: { objective: "work", status: "paused" } });
   } else if (method === "_lody/rate_limits/get") {
+    if (p.accountId === "no-response") {
+      continue;
+    }
     const window = {
       usedPercent: 3,
       windowDurationSeconds: 10,
@@ -173,6 +247,15 @@ for await (const line of createInterface({ input: process.stdin })) {
         { scope: { providerId: "p" }, limitId: "q", windows: [window, window] },
       ],
     });
+  } else if (method === "_lody/subagents/cancel" && receipts) {
+    if (p.taskId === "disconnect") {
+      process.stdin.destroy();
+      break;
+    } else if (p.taskId === "refused") {
+      send({ id, error: { code: -32_001, message: "cancel rejected" } });
+    } else if (p.taskId !== "silent") {
+      reply({});
+    }
   } else if (method === "_lody/subagents/list") {
     reply({ tasks: [] });
   } else if (method === "_lody/subagents/output") {
@@ -185,7 +268,15 @@ for await (const line of createInterface({ input: process.stdin })) {
         tool: "show",
         resourceUri: "ui://view",
       },
-      toolInput: {},
+      toolInput: {
+        args: [
+          {
+            api_key: "hidden-tool-value",
+            Authorization: "hidden-header value",
+            keep: "visible",
+          },
+        ],
+      },
       toolResult: null,
     });
   } else if (method === "_lody/mcp_apps/resource/read") {

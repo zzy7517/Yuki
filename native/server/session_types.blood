@@ -147,6 +147,13 @@ pub fn SessionChargedBaseline.is_empty(b: SessionChargedBaseline) -> bool {
     b.root is .None && b.total is .None && b.children.len() == 0
 }
 
+/// Identity and price of a single model increment, independent of the chat's selected model.
+@derive(Eq)
+pub struct SessionMeter {
+    pub model: str
+    pub provider_cost: Option<f64>
+}
+
 /// Idempotent usage delta row emitted for SQLite accounting (`(turn_id, seq, index)`).
 @derive(Eq)
 pub struct SessionUsageDelta {
@@ -155,6 +162,7 @@ pub struct SessionUsageDelta {
     pub seq: i64
     pub index: u64
     pub model: str
+    pub provider_cost: Option<f64>
     pub usage: SessionUsageCounts
     pub cache_reported: bool
     pub cache_write_1h: Option<i64>
@@ -248,6 +256,7 @@ pub enum SessionEventKind {
     ToolCallInput { call_id: str, input: str }
     ToolCallInputDelta { call_id: str, delta: str }
     ToolCallEnded { call_id: str, parts: Vec<SessionToolOutputPart>, failed: bool, exit_code: Option<i64> }
+    Metered { totals: SessionTokenTotals, meter: SessionMeter }
     Usage {
         tokens: Option<SessionTokenTotals>
         total: Option<SessionTokenTotals>

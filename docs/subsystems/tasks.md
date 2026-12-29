@@ -81,6 +81,8 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [执行器](../../apps/host/src/tasks/runner.ts)逐个准备目录。中途停止时，保留正在准备的目录完成后的记录，下次运行可以复用，不再开始后续目录。
 
+本机 Blood Broker 的 OAR 任务在[启动前](../../apps/host/src/sessions/turns.ts)解析模型覆盖，切换或清除覆盖后按新配置打开，启动成功再保存。任务和蜂群通过[会话工具](../../apps/host/src/sessions/tool-servers.ts)取得专属的 Yuki 工具桥，凭据留在 Host。接回时更新本机套接字，未确认的工具调用不会自动重放。见[正式主机测试](../../apps/host/test/blood-cp1-formal-host.test.ts)。
+
 ### 任务分支
 
 任务编号用于看板、依赖和工作树目录。Git 分支描述工作内容，例如 `yuki/fix-pr-status`。`local` 模式直接使用项目目录。

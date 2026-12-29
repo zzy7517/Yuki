@@ -576,7 +576,7 @@ pub fn DriverApprovalGate.resolve(
 pub enum DriverEventPayload {
     SteerApplied { turn_id: str, steer_id: str, text: str }
     Signal { name: str, data: str }
-    Metered { totals: SessionTokenTotals, delta: str }
+    Metered { totals: SessionTokenTotals, meter: SessionMeter, delta: str }
     TurnStarted { turn_id: str }
     TextDelta { text: str }
     ThinkingDelta { text: str }

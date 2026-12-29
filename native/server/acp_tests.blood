@@ -1035,3 +1035,9 @@ test "ACP streamed quota is a replacement snapshot independent of query support"
     let bad = "{\"rateLimits\":[{\"scope\":{\"providerId\":\"p\"},\"limitId\":\"q\",\"windows\":[{\"usedPercent\":101,\"windowDurationSeconds\":null,\"resetsAtEpochSeconds\":null}]}]}"
     assert m.on_notification(method,bad,2)?.is_empty()
 }
+
+test "ACP public results redact decoded keys and preserve non-secret JSON types" {
+    let raw = "{\"nested\":[{\"api\\u005fkey\":\"private value\",\"accessToken\":{\"raw\":\"hidden\"}}],\"inputTokens\":3,\"ok\":true,\"costUSD\":null}"
+    let safe = acp_public_json(std.json.Cursor.new(raw))
+    assert safe == "{\"nested\":[{\"api_key\":\"[REDACTED]\",\"accessToken\":\"[REDACTED]\"}],\"inputTokens\":3,\"ok\":true,\"costUSD\":null}"
+}

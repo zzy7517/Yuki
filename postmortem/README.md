@@ -221,3 +221,9 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 170  | 2026-12-29 | [原生记忆插件停用后，读取缓存会创建旧版日志表](170-memory-backend-after-disable.md)                                                    | N5 原生服务审查   |
 | 171  | 2026-12-29 | [取消被拒后无法插话，目标命令被误发给模型](171-blood-rejected-session-controls.md)                                                     | N3 原生服务审查   |
 | 172  | 2026-12-29 | [升级前快照被截断，检查仍允许降级](172-blood-downgrade-snapshot.md)                                                                    | N7 原生服务审查   |
+| 173  | 2026-12-30 | [ACP 无文字轮重复入账，近期用量漏查并丢失模型报价](173-acp-usage-ledger.md)                                                            | Blood 会话审查    |
+| 174  | 2026-12-30 | [插话被拒后消息丢失，停止子代理也误报成功](174-acp-control-receipts.md)                                                                | Blood 会话审查    |
+| 175  | 2026-12-30 | [Blood 本机 OAR 任务用错模型，运行完成却没有汇报](175-blood-task-launch.md)                                                            | Blood 会话审查    |
+| 176  | 2026-12-30 | [ACP 复用请求号时旧答案关闭新表单，多选项可能漏交](176-acp-form-identity.md)                                                           | Blood 会话审查    |
+| 177  | 2026-12-30 | [ACP 事件带出表单上下文和工具凭据，超长摘要丢失子代理终态](177-acp-public-events.md)                                                   | Blood 会话审查    |
+| 178  | 2026-12-30 | [ACP 把目标预算参数当成正文](178-acp-goal-budget.md)                                                                                   | Blood 会话审查    |

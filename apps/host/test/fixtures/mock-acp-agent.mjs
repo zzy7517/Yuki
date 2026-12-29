@@ -443,8 +443,8 @@ rl.on("line", (line) => {
     if (msg.id === "question" && formPrompt !== undefined) {
       const ok =
         msg.result?.action === "accept" &&
-        msg.result.content?.choice === "b" &&
-        msg.result.content?.note === "extra";
+        JSON.stringify(msg.result.content?.choice) === '["b","a"]' &&
+        msg.result.content?.note === undefined;
       sendUpdate({
         sessionUpdate: "agent_message_chunk",
         content: {
@@ -572,10 +572,11 @@ rl.on("line", (line) => {
           message: "Select",
           requestedSchema: {
             type: "object",
+            required: ["choice"],
             properties: {
               choice: {
-                type: "string",
-                oneOf: [{ const: "a" }, { const: "b" }],
+                type: "array",
+                items: { type: "string", enum: ["a", "b"] },
               },
               note: {
                 type: "string",

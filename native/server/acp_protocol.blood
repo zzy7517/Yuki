@@ -177,11 +177,8 @@ priv fn acp_match_api_key_prefix(src: str, pos: u64) -> u64 {
     0
 }
 
-priv fn acp_match_kv_secret(src: str, pos: u64) -> Option<u64> {
-    if pos > 0 && acp_is_ident_char(src.byte(pos - 1)) {
-        return .None
-    }
-    let keys: Vec<str> = [
+priv fn acp_secret_keys() -> Vec<str> {
+    [
         "proxy-authorization",
         "authorization",
         "x-api-key",
@@ -206,7 +203,53 @@ priv fn acp_match_kv_secret(src: str, pos: u64) -> Option<u64> {
         "password",
         "passwd",
         "token",
+        "accesstoken",
+        "refreshtoken",
+        "authtoken",
+        "idtoken",
+        "clientsecret",
+        "privatekey",
+        "accesskey",
     ]
+}
+
+// Decode JSON keys before matching. A secret can be escaped, contain spaces,
+// or be a whole object. Text replacement on serialized JSON loses those boundaries.
+pub fn acp_public_json(c: std.json.Cursor) -> str {
+    let kind = acp_json_kind_or_null(c)
+    if kind == .Str { return std.json.encode<str>(acp_redact_text(acp_json_as_str_opt(c) ?? "")) }
+    if kind != .Object && kind != .Array { return ext_raw(c) }
+    let items = c
+    let w = std.json.Writer.with_capacity(128)
+    if kind == .Array {
+        w.begin_array()
+        loop {
+            let .Some(item) = acp_json_next_elem(mut items) else { break }
+            w.raw(acp_public_json(item)) ?? ()
+        }
+        w.end_array()
+    } else {
+        w.begin_object()
+        let keys = acp_secret_keys()
+        loop {
+            let .Some(field) = (items.next_field() ?? .None) else { break }
+            let key = field.key_str() ?? ""
+            let sensitive = for k in keys {
+                if key.len() == k.len() && acp_match_ci_at(key,0,k) { break true }
+            } else { false }
+            if sensitive { w.field_str(key,"[REDACTED]") }
+            else { w.field_raw(key,acp_public_json(field.value)) ?? () }
+        }
+        w.end_object()
+    }
+    w.finish()
+}
+
+priv fn acp_match_kv_secret(src: str, pos: u64) -> Option<u64> {
+    if pos > 0 && acp_is_ident_char(src.byte(pos - 1)) {
+        return .None
+    }
+    let keys = acp_secret_keys()
     for i in 0..keys.len() {
         let k = keys[i]
         if acp_match_ci_at(src, pos, k) {

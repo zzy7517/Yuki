@@ -51,6 +51,7 @@ interface ManagedSession {
   readonly runtimeId: string;
   readonly session: Session;
   closeLocalMcp: (() => Promise<void>) | undefined;
+  rebindTaskMcp?: (endpoint: string) => void;
   dead: boolean;
   activeTurnId: string | null;
   goalEvent?: Extract<Event, { kind: "goal_changed" }>;
@@ -439,6 +440,7 @@ export async function createOarAdapter(
         (raw.body.kind === "exited" || raw.body.kind === "released")
       ) {
         record.dead = true;
+        void Promise.allSettled([record.closeLocalMcp?.()]);
         clearPendingApprovals(record);
         emitEvent(record, {
           kind: "exited",
@@ -612,6 +614,15 @@ export async function createOarAdapter(
       ) {
         throw badRequest("Invalid Leader restriction");
       }
+      const endpoint = params.taskMcpSocket;
+      if (
+        endpoint !== undefined &&
+        (typeof endpoint !== "string" ||
+          endpoint === "" ||
+          params.mcp !== undefined)
+      ) {
+        throw badRequest("Invalid local task bridge");
+      }
       const mcp = parseMcpParam(params.mcp);
       const rustAcceleration = parseRustParam(params.rustAcceleration);
       const opening: SessionOpening = {
@@ -636,7 +647,7 @@ export async function createOarAdapter(
         machine: machineView,
         params: opening,
       };
-      const plan = await prepareSession(prepInput);
+      const plan = await prepareSession(prepInput, endpoint);
       let openedSession: Session | undefined = undefined;
       try {
         if (isStopping()) {
@@ -653,6 +664,9 @@ export async function createOarAdapter(
           openedSession,
           plan.closeLocalMcp,
         );
+        if (plan.rebindTaskMcp !== undefined) {
+          m.rebindTaskMcp = plan.rebindTaskMcp;
+        }
         managed.set(hostId, m);
         return {
           sessionId: hostId,
@@ -698,6 +712,23 @@ export async function createOarAdapter(
   ): Promise<Record<string, unknown>> => {
     if (method === "driver.open") {
       return handleOpen(params);
+    }
+    if (method === "driver.rebindTaskMcp") {
+      const session =
+        typeof params.sessionId === "string"
+          ? managed.get(params.sessionId)
+          : undefined;
+      if (
+        session?.rebindTaskMcp === undefined ||
+        session.dead ||
+        session.session.id !== params.nativeId ||
+        typeof params.taskMcpSocket !== "string" ||
+        params.taskMcpSocket === ""
+      ) {
+        throw badRequest("Task bridge does not belong to this session");
+      }
+      session.rebindTaskMcp(params.taskMcpSocket);
+      return { accepted: true };
     }
 
     if (method === "driver.prompt") {

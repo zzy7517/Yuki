@@ -1066,6 +1066,7 @@ priv fn broker_capabilities_json(mut w: std.json.Writer) {
     if std.os.target() is .Linux { w.str("machine.resources") }
     w.str("session.engineV1")
     w.str("session.driverConfigV1")
+    w.str("session.taskMcpV1")
     w.str("session.commitBatchV1")
     w.str("session.commitAck")
     w.str("session.planRecovery")
@@ -1578,6 +1579,7 @@ priv fn broker_handle_session_start(
     let oar_command: Option<str> = .None
     let oar_args: Vec<str> = []
     let model_opt: Option<str> = .None
+    let task_mcp: Option<str> = .None
     let effort_opt: Option<str> = .None
     let resume_native_id: Option<str> = .None
     let purpose_str: Option<str> = .None
@@ -1633,6 +1635,7 @@ priv fn broker_handle_session_start(
         }
         if params.opt_field("blood")? is .Some(bopts) {
             if bopts.kind()? is .Object {
+                task_mcp = bopts.opt_str("taskMcpSocket")?
                 if bopts.opt_str("driverProtocol")? is .Some(v) {
                     driver_protocol = .Some(v)
                 }
@@ -1706,6 +1709,12 @@ priv fn broker_handle_session_start(
     // Native ACP session. The configured adapter is the only child entry point.
     // =========================================================================
     if is_acp {
+        if task_mcp.is_some() {
+            broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                code: BROKER_ERR_BAD_REQUEST, message: "Task MCP requires OAR", data_json: .None,
+            })
+            return
+        }
         if restricted || profile_id.is_some() {
             broker_send_error(mut state, mut client, req_id, BrokerRpcError {
                 code: BROKER_ERR_BAD_REQUEST,
@@ -1958,6 +1967,9 @@ priv fn broker_handle_session_start(
         ow.field_str("hostId", host_id)
         ow.field_str("runtimeId", runtime_id)
         ow.field_bool("restricted", restricted)
+        if task_mcp is .Some(endpoint) {
+            ow.field_str("taskMcpSocket", endpoint)
+        }
         if profile_id is .Some(pid) {
             ow.key("profile")
             ow.begin_object()
@@ -2324,7 +2336,7 @@ priv fn broker_handle_session_attach(
     req_id: i64,
     params: std.json.Cursor,
     now_ms: i64,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let session_id_opt: Option<str> = try {
         params.opt_str("sessionId")?
     } catch {
@@ -2467,6 +2479,24 @@ priv fn broker_handle_session_attach(
         return
     }
 
+    // Rebind only after the launch owner and replay cursor have been checked.
+    if !session.dead && session.driver_kind == .Oar {
+        if acp_json_opt_str(params, "taskMcpSocket") is .Some(endpoint) {
+            let mw = std.json.Writer.with_capacity(160)
+            mw.begin_object()
+            mw.field_str("sessionId", session.host_id)
+            mw.field_str("nativeId", session.session_id)
+            mw.field_str("taskMcpSocket", endpoint)
+            mw.end_object()
+            if broker_oar_call_checked(mut drivers, "driver.rebindTaskMcp", mw.finish(), 5_000u64) is .Err(_) {
+                state.sessions.insert(session_id.clone(), move session)
+                broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                    code: BROKER_ERR_RUNTIME_ERROR, message: "Could not rebind task tools", data_json: .None,
+                })
+                return
+            }
+        }
+    }
     let _ = session.gaps.remove(client.id)
     client.attached.insert(session_id.clone(), after_seq)
     if after_seq > session.read_to {
@@ -2894,8 +2924,10 @@ priv fn broker_handle_session_control(
                 },
                 .Err(err) => {
                     state.sessions.insert(session_id.clone(),move session)
+                    // A write failure cannot prove that a steer never reached the adapter.
+                    let code = if live_steer && err is .Io { .. } { BROKER_ERR_RUNTIME_ERROR } else { BROKER_ERR_BAD_REQUEST }
                     broker_send_error(mut state,mut client,req_id,BrokerRpcError {
-                        code: BROKER_ERR_BAD_REQUEST, message: err.format(), data_json: .None,
+                        code, message: err.format(), data_json: .None,
                     })
                     return
                 },

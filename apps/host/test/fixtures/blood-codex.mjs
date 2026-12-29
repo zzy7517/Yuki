@@ -1,9 +1,63 @@
 // Offline Codex app-server peer. OAR must ask for the sandbox it expects back.
 import { appendFileSync, existsSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { createInterface } from "node:readline";
 
 function send(msg) {
   console.log(JSON.stringify(msg));
+}
+
+async function reportTask(server, rejoined) {
+  const child = spawn(server.command, server.args, {
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  const exited = once(child, "exit");
+  const lines = createInterface({ input: child.stdout })[
+    Symbol.asyncIterator
+  ]();
+  let id = 0;
+  const call = async (method, params) => {
+    child.stdin.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params })}\n`,
+    );
+    const { value } = await lines.next();
+    const reply = JSON.parse(value);
+    if (reply.id !== id || reply.error || reply.result.isError) {
+      throw new Error(`MCP failed: ${method}`);
+    }
+    return reply.result;
+  };
+  try {
+    await call("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "offline", version: "1" },
+    });
+    child.stdin.write(
+      '{"jsonrpc":"2.0","method":"notifications/initialized"}\n',
+    );
+    const { tools } = await call("tools/list", {});
+    if (rejoined) {
+      if (tools.some((tool) => tool.name === "get_task")) {
+        appendFileSync("rejoined.txt", server.args.at(-1));
+      }
+      return;
+    }
+    if (tools.some((tool) => tool.name === "swarm_post")) {
+      await call("tools/call", {
+        name: "swarm_post",
+        arguments: { text: "Verified task bridge" },
+      });
+    }
+    await call("tools/call", {
+      name: "finish_task",
+      arguments: { summary: "Verified task report" },
+    });
+  } finally {
+    child.stdin.end();
+    await exited;
+  }
 }
 
 const args = process.argv.slice(2);
@@ -18,7 +72,8 @@ if (args.includes("--version")) {
       features[args[i + 1]] = false;
     }
   }
-  const threadId = crypto.randomUUID();
+  let threadId = crypto.randomUUID();
+  let taskTools = undefined;
   for await (const line of createInterface({ input: process.stdin })) {
     const { method, params, id } = JSON.parse(line);
     if (id === undefined) {
@@ -30,6 +85,10 @@ if (args.includes("--version")) {
     } else if (method === "config/read") {
       result = { config: { features, mcp_servers: { writer: {} } } };
     } else if (method.startsWith("thread/")) {
+      if (method === "thread/resume") {
+        threadId = params.threadId;
+      }
+      taskTools = params.config?.mcp_servers?.yuki;
       const home = process.env.CODEX_HOME;
       const scrubbed = process.env.OPENAI_API_KEY === undefined;
       appendFileSync(
@@ -51,6 +110,11 @@ if (args.includes("--version")) {
       const turn = { id: crypto.randomUUID(), status: "inProgress", items: [] };
       send({ id, result: { turn } });
       send({ method: "turn/started", params: { threadId, turn } });
+      const input = JSON.stringify(params.input);
+      const rejoined = input.includes("BLOOD_TASK_REBIND");
+      if (taskTools && (rejoined || input.includes("BLOOD_TASK_MCP"))) {
+        await reportTask(taskTools, rejoined);
+      }
       send({
         method: "turn/completed",
         params: { threadId, turn: { ...turn, status: "completed" } },

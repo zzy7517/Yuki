@@ -57,6 +57,7 @@ export interface BloodUsageDelta {
   readonly seq: number;
   readonly index: number;
   readonly model: string;
+  readonly providerCost?: number | null;
   readonly usage: Usage;
   readonly cacheReported: boolean;
   readonly cacheWrite1h: number | null;
@@ -701,6 +702,7 @@ export class SessionStore {
           }
           const inserted = charge(this.#store, this.#pricing, owner, {
             model: delta.model,
+            providerCost: delta.providerCost ?? null,
             usage: delta.usage,
             cacheReported: delta.cacheReported,
             cacheWrite1h: delta.cacheWrite1h,
@@ -1264,13 +1266,17 @@ export class SessionStore {
     nativeId: string,
     remoteSeq: number | null,
     launch: Omit<StoredLaunchContextSources, "observedAt">,
+    selection?: { model: string | null; modelOverride: string | null },
   ): void {
-    const next = { ...record, usageSeq: null };
+    const next = { ...record, ...selection, usageSeq: null };
     if (next.runtime === "codex") {
       next.chargedUsage = null;
     }
     this.#store.transaction(() => {
       this.#saveStream(next, nativeId, remoteSeq);
+      if (selection !== undefined) {
+        this.saveModelOverride(next);
+      }
       this.#saveLaunchContextSources(next.id, {
         ...launch,
         observedAt: next.updatedAt,
