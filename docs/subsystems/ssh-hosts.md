@@ -10,7 +10,7 @@
 
 ## 事实来源
 
-- 登记、连接状态、重连和「这台机器有什么」：`SshHosts`（`apps/host/src/ssh/hosts.ts`，`~/.ssh/config` 解析与无守护进程 shell 目录回退位于同目录 `config-hosts.ts`、`shell-places.ts`）。
+- 登记、连接状态、重连和「这台机器有什么」：`SshHosts`（`apps/host/src/ssh/hosts.ts`，`~/.ssh/config` 解析与无守护进程 shell 目录回退位于同目录 `config-hosts.ts`、`shell-places.ts`；OpenSSH 选项与 `Include` 参数词法切分位于 `config-lexer.ts` 并由 [Blood](../../native/core/ssh_lexer.blood) 实现；重连退避与失败策略位于 `connection-policy.ts`）。
 - 留着的主连接和一次 `ssh` 子进程：`apps/host/src/ssh/run.ts`。
 - [部署器](../../apps/host/src/ssh/deploy.ts)选择版本并接入守护进程。[上传脚本](../../apps/host/src/ssh/transfer.ts)负责暂存、核验和发布文件。
 - [ThinRuntime](../../apps/host/src/ssh/thin-runtime.ts)向会话提供运行时接口。[RemoteRuntimes](../../apps/host/src/ssh/runtimes.ts)管理机器当前连接和运行时清单，[McpBridge](../../apps/host/src/ssh/mcp-bridge.ts)转发本机工具调用。
