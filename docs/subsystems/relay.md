@@ -2,6 +2,12 @@
 
 [Node 中继](../../apps/relay/src/server.ts)适合局域网或放在 TLS 反向代理后。可选的 [Workers 中继](../../apps/relay-cloudflare/src/worker.ts)将同一主机的连接分配给一个 Durable Object。两者共用[协议](../../packages/relay-contract/src/protocol.ts)、[连接引擎](../../packages/relay-core/src/engine.ts)和 [Blood 传输策略](../../native/transport/relay.blood)。主机负责执行任务。中继校验注册和连接凭据，转发端到端加密的数据帧。主机和手机都能访问中继时，手机连接无需经过 Mac。
 
+## 手机配对
+
+[SSH 主机菜单](../../apps/client/src/pages/settings/ssh/ssh-hosts.tsx)只在本机主机声明 `relay.devboxPair` 时显示「配对手机」。[连接器](../../apps/host/src/devbox/connector.ts)经已验证的 SSH 主机获取配对链接，使用 [Blood 配对规则](../../native/transport/pairing.blood)核对主机和中继的有效期。二维码和复制入口随较早到期的凭据一起失效。手机的[已配对主机](../../apps/client/src/pages/settings/paired-hosts.tsx)与首次连接共用扫码和粘贴逻辑。手机使用链接中的目标身份直接配对 Devbox，Mac 不参与后续流量。
+
+Node 和 Workers 中继用同一 Blood 模块判断邀请是否过期、已耗尽或仍在冷却期。[账本](../../packages/relay-core/src/ledger.ts)只在允许使用时扣减次数，过期时删除记录。注册密钥不会进入二维码。
+
 ## 一次连接
 
 1. 主机向 /v1/host/control 发起 WebSocket 请求。[控制握手](../../packages/relay-core/src/control.ts)校验注册密钥、从公钥推导的主机 ID 和签名挑战。Worker 要求查询参数 hostId，Node 同时兼容省略该参数的旧主机。提供的 ID 必须与认证结果一致。

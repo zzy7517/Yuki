@@ -2,6 +2,8 @@ import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocketServer } from "ws";
 import {
+  encodePairingOffer,
+  parsePairingOffer,
   randomTokenB64Url,
   RELAY_LIMITS,
   RelayCloseCode,
@@ -59,6 +61,65 @@ export function createDevboxConnector(
     return { program: target.program, args };
   }
 
+  async function requestOffer(
+    { program, args }: Awaited<ReturnType<typeof command>>,
+    verb: "pair" | "offer",
+  ): Promise<string> {
+    const result = await runSsh(
+      program,
+      [...args, remoteCommand(helper + verb)],
+      RELAY_LIMITS.sshConnectMs,
+    );
+    if (result.code !== 0) {
+      if (result.code === 127) {
+        throw new Refusal(
+          "ssh_failed",
+          "Install yuki-devbox on the SSH host first.",
+        );
+      }
+      if (verb === "pair" && result.code === 1) {
+        throw new Refusal(
+          "devbox_pair_failed",
+          "Check that the Devbox Host is running and connected to its relay.",
+        );
+      }
+      throw new Refusal("ssh_failed", failureOfRun(result).text);
+    }
+    return result.stdout;
+  }
+
+  const offPair = op(wire, "relay", "devboxPair", async (args, context) => {
+    if (context.deviceId !== undefined) {
+      throw new Refusal("local_only", "Pair a phone from the local desktop");
+    }
+    const hostId = args.string("hostId");
+    const updatedAt = args.integer("updatedAt");
+    function checkTarget(): void {
+      if (ssh.require(hostId).updatedAt !== updatedAt) {
+        throw new Refusal(
+          "ssh_host_changed",
+          "SSH host changed. Open pairing again.",
+        );
+      }
+    }
+    checkTarget();
+    const target = await command(hostId);
+    const offer = parsePairingOffer(await requestOffer(target, "pair"));
+    checkTarget();
+    if (!offer) {
+      throw new Refusal("invalid_pairing", "Invalid Devbox pairing link");
+    }
+    const expiresAt = transport.yuki_pair_deadline(
+      Date.now(),
+      offer.expiresAt,
+      offer.relay.inviteExpiresAt,
+    );
+    if (!Number.isSafeInteger(expiresAt) || expiresAt === 0) {
+      throw new Refusal("expired_pairing", "Devbox pairing link expired");
+    }
+    return { uri: encodePairingOffer(offer), expiresAt };
+  });
+
   const off = op(wire, "relay", "devbox", async (args, context) => {
     if (context.deviceId !== undefined) {
       throw new Refusal("local_only", "Open Devbox from the local desktop");
@@ -66,25 +127,11 @@ export function createDevboxConnector(
     const hostId = args.string("hostId");
     const known = args.optionalString("pairedHostId");
     const fallback = args.optionalBoolean("fallback") === true;
-    const { program, args: route } = await command(hostId);
-    let offer: ReturnType<typeof readOffer> | null = null;
-    if (known === undefined) {
-      const result = await runSsh(
-        program,
-        [...route, remoteCommand(`${helper}offer`)],
-        RELAY_LIMITS.sshConnectMs,
-      );
-      if (result.code !== 0) {
-        const failure = failureOfRun(result);
-        throw new Refusal(
-          "ssh_failed",
-          result.code === 127
-            ? "Install yuki-devbox on the SSH host first."
-            : failure.text,
-        );
-      }
-      offer = readOffer(result.stdout);
-    }
+    const target = await command(hostId);
+    const offer =
+      known === undefined
+        ? readOffer(await requestOffer(target, "offer"))
+        : null;
     const pairedHostId = known ?? offer?.relayHostId;
     if (
       stopped ||
@@ -219,6 +266,7 @@ export function createDevboxConnector(
     stop(): void {
       stopped = true;
       off();
+      offPair();
       tickets.clear();
       for (const peer of peers) {
         peer.destroy();

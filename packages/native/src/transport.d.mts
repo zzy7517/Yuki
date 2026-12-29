@@ -1,4 +1,11 @@
 export declare const transport: {
+  yuki_pair_deadline(now: number, nonce: number, invite: number): number;
+  yuki_relay_invite(
+    now: number,
+    expires: number,
+    uses: number,
+    cooldown: number,
+  ): number;
   yuki_route(fallback: number, attached: number, network: number): number;
   yuki_retry(attempt: number, code: number, jitter: number): number;
   yuki_relay_tick(elapsed: number, interval: number, silent: number): number;

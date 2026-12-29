@@ -52,6 +52,9 @@ export function Connection(props: {
     pairingLink,
     pasteOpen,
     scanned,
+    scan,
+    scanNotice,
+    unavailable,
     scanFailure,
     formError,
     preparing,
@@ -99,10 +102,6 @@ export function Connection(props: {
       ? uiText("connectAddressNotYuki")
       : uiText("connectNetworkFailed");
   };
-  const scanNotice = (): string =>
-    scanFailure() === "invalid"
-      ? uiText("connectInvalidCode")
-      : uiText("connectScannerUnavailableLink");
   const connecting = (): boolean =>
     preparing() || (host.address() !== null && host.failures() === 0);
   const busy = (): boolean => connecting() || props.resuming;
@@ -388,19 +387,9 @@ export function Connection(props: {
           onClose={() => {
             scanned.set(false);
           }}
-          onUnavailable={() => {
-            scanned.set(false);
-            scanFailure.set("unavailable");
-            pasteOpen.set(true);
-          }}
+          onUnavailable={unavailable}
         />
       </If>
     </View>
   );
-
-  function scan(): void {
-    formError.set("");
-    scanFailure.set(undefined);
-    scanned.set(true);
-  }
 }

@@ -926,6 +926,37 @@ describe("standalone single-node relay server", () => {
     );
   });
 
+  test("an invite in cooldown keeps its remaining use and expires even when exhausted", () => {
+    let now = 1000;
+    const store = new RelayStore(":memory:", () => now);
+    const relayHostId = "host_alpha_12345";
+    const verify = () => store.verifyCredential(relayHostId, "invite-hash", 50);
+    try {
+      store.upsertHost({
+        relayHostId,
+        hostX25519PubB64: "x",
+        hostEd25519PubB64: "ed",
+        relayEpoch: 1,
+      });
+      store.createInvite({
+        relayHostId,
+        inviteTokenHash: "invite-hash",
+        expiresAt: 1075,
+        maxUses: 2,
+      });
+      expect(verify()).toEqual({ ok: true, kind: "invite" });
+      expect(verify()).toEqual({ ok: false, reason: "invite_cooldown" });
+      now = 1050;
+      expect(verify()).toEqual({ ok: true, kind: "invite" });
+      expect(verify()).toEqual({ ok: false, reason: "invite_exhausted" });
+      now = 1075;
+      expect(verify()).toEqual({ ok: false, reason: "invite_expired" });
+      expect(verify()).toEqual({ ok: false, reason: "unknown_credential" });
+    } finally {
+      store.close();
+    }
+  });
+
   test("preserves 24h grace credential across same-hash replay, writes revoke tombstones, and sweeps expired rows", async () => {
     let now = 1_000_000;
     const store = new RelayStore(":memory:", () => now);

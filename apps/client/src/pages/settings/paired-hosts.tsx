@@ -9,11 +9,13 @@ import {
   settingFieldStyle,
   Callout,
   ConfirmDialog,
+  Modal,
   SettingGroup,
   SettingRow,
 } from "../../ui";
 import { createSavedHosts } from "../connection/saved-hosts";
 import { createPairingInput } from "../connection/pairing-input";
+import { Scanner } from "../connection/scanner";
 import { connectionMode } from "../connection/mode";
 import { startLocalHost } from "../connection/local-host";
 
@@ -27,6 +29,9 @@ export function PairedHosts(props: { phone: boolean }): JSX.Element {
   const pairing = createPairingInput((target) => {
     host.start(target);
   });
+  const closeScanner = (): void => {
+    pairing.scanned.set(false);
+  };
   const add = (): boolean => host.can("relay.status") && canPairHere();
   const submit = (): void => {
     if (add() && pairing.pairingLink().trim()) {
@@ -133,7 +138,36 @@ export function PairedHosts(props: { phone: boolean }): JSX.Element {
           )}
         </Each>
         <If when={add()}>
+          <If when={mode === "mobile-pair"}>
+            <If when={pairing.scanned()}>
+              <Modal
+                title={uiText("connectScanComputerCode")}
+                hideHeader
+                phone
+                phonePage
+                overPhoneNavigation
+                height="100%"
+                onClose={closeScanner}
+              >
+                <Scanner
+                  onCode={pairing.code}
+                  onClose={closeScanner}
+                  onUnavailable={pairing.unavailable}
+                />
+              </Modal>
+            </If>
+            <If when={pairing.scanFailure()}>
+              <Callout tone="danger" title={pairing.scanNotice()} />
+            </If>
+          </If>
           <SettingRow wide name={uiText("connectPairingLink")}>
+            <If when={mode === "mobile-pair"}>
+              <Button
+                label={uiText("connectScanComputerCode")}
+                disabled={pairing.preparing()}
+                onPress={pairing.scan}
+              />
+            </If>
             <If
               when={pairing.pasteOpen()}
               else={

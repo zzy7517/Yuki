@@ -386,3 +386,20 @@ test("Settings uses the connection form's pairing link validation", async () => 
   await app.press("label:Connect");
   await app.waitFor("text:That isn't a Yuki connect code.");
 });
+
+test("a connected phone can scan another host from Remote access without disconnecting", async () => {
+  const app = await open(fixture, {
+    platform: "android",
+    width: 390,
+    height: 850,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/connected?initial=Remote%20access",
+  });
+  await app.waitFor("label:Scan the code on your computer");
+  await app.press("label:Scan the code on your computer");
+  await app.waitFor("id:pairing-scanner");
+  expect(
+    calls(app).some((line) => line.includes("relay.createPairingCode")),
+  ).toBe(false);
+  app.dispose();
+});

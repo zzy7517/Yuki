@@ -1,4 +1,5 @@
 import { expectPresent } from "../../../../test/expect-present";
+import { scriptedCall } from "./scripted-call";
 import { layerMachine, layerOps } from "./layerfs-machine";
 import type {
   MachineResourcesResult,
@@ -477,6 +478,7 @@ export function sshFakeHost(variant: string): {
       status: "open",
       ops: [
         ...opsOf(variant),
+        ...(variant.includes("pair-phone") ? ["relay.devboxPair"] : []),
         ...extra.ops,
         ...(variant.includes("layer-")
           ? layerOps
@@ -534,7 +536,10 @@ export function sshFakeHost(variant: string): {
   // A host the client was shown to already: what Settings lists follows what the host has, not
   // the hope that it has everything.
   host.everConnected.set(true);
-  host.address.set({ origin: "http://example.invalid" });
+  host.address.set({
+    origin: "http://example.invalid",
+    local: variant.includes("local-desktop"),
+  });
   // With "self-reconnect" in the URL, `lab`'s connection drops by itself two seconds in and is
   // brought back by the host a second later, as a connection that dropped is: a row that is on
   // screen meanwhile sees it come and go. The drop is logged (`self.drop`), for a test to wait by.
@@ -634,13 +639,44 @@ export function sshFakeHost(variant: string): {
   /** How many times each host's details/log were requested in this fixture run. */
   const detailsCount = new Map<string, number>();
 
-  host.call = async <T>(target: string, action: string, args?: unknown) => {
+  host.call = scriptedCall(async (target, action, args) => {
     log(target, action, args);
+    if (target === "relay" && action === "devboxPair") {
+      if (variant.includes("pair-moved")) {
+        setTimeout(() => {
+          hosts = hosts.map((item) =>
+            item.id === build.id
+              ? {
+                  ...item,
+                  name: "new-build",
+                  host: "other.internal",
+                  updatedAt: item.updatedAt + 1,
+                }
+              : item,
+          );
+          publish();
+        }, 1000);
+        if (variant.includes("late")) {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 2000);
+          });
+        }
+      }
+      if (variant.includes("relay-offline")) {
+        throw new WireError("server", "Relay offline", {
+          code: "devbox_pair_failed",
+        });
+      }
+      return {
+        uri: "yuki://pair?v=2&code=sample",
+        expiresAt: Date.now() + 5000,
+      };
+    }
     const input = (args ?? {}) as Record<string, string>;
     if (target === "layerfs") {
       return variant.includes("layer-")
-        ? ((await layer(action, String(input.machineId))) as T)
-        : ("available" as T);
+        ? layer(action, input.machineId)
+        : "available";
     }
     if (target === "machines" && action === "resources") {
       const machineId = String(input.machineId ?? "");
@@ -656,7 +692,7 @@ export function sshFakeHost(variant: string): {
           totalLiveSessions: 0,
           warnings: ["remote_unsupported"],
         };
-        return legacy as T;
+        return legacy;
       }
       const isLab = machineId === "m-lab";
       const result: MachineResourcesResult = {
@@ -707,7 +743,7 @@ export function sshFakeHost(variant: string): {
         totalLiveSessions: 1,
         warnings: [],
       };
-      return result as T;
+      return result;
     }
     if (target === "sshHosts" && action === "configHosts") {
       const source = variant.includes("in-sync")
@@ -731,7 +767,7 @@ export function sshFakeHost(variant: string): {
           };
         }),
         configPath: "/home/dev/.ssh/config",
-      } as T;
+      };
     }
     if (target === "sshHosts" && action === "resolveConfigHost") {
       const entry =
@@ -753,7 +789,7 @@ export function sshFakeHost(variant: string): {
             : configuredFiles,
         proxyCommand: entry.proxyCommand ?? "",
         jumpHost: entry.jumpHost ?? "",
-      } satisfies SshConfigHostResolved as T;
+      } satisfies SshConfigHostResolved;
     }
     if (target === "sshHosts" && action === "connect") {
       // As on the wire, the first connection update follows the selection
@@ -767,7 +803,7 @@ export function sshFakeHost(variant: string): {
         current !== "disconnected" &&
         !["auth-failed", "error", "reconnection-failed"].includes(current)
       ) {
-        return { host: hosts.find((one) => one.id === input.hostId) } as T;
+        return { host: hosts.find((one) => one.id === input.hostId) };
       }
       hosts = hosts.map((one) =>
         one.id === input.hostId
@@ -791,7 +827,7 @@ export function sshFakeHost(variant: string): {
       } else {
         comeUp(input.hostId);
       }
-      return { host: hosts.find((one) => one.id === input.hostId) } as T;
+      return { host: hosts.find((one) => one.id === input.hostId) };
     }
     if (target === "sshHosts" && action === "disconnect") {
       hosts = hosts.map((one) =>
@@ -803,7 +839,7 @@ export function sshFakeHost(variant: string): {
           : one,
       );
       publish();
-      return { host: hosts.find((one) => one.id === input.hostId) } as T;
+      return { host: hosts.find((one) => one.id === input.hostId) };
     }
     if (target === "sshHosts" && action === "submit") {
       // The word itself; null, or nothing, declines it (which ends the attempt as a refused
@@ -824,7 +860,7 @@ export function sshFakeHost(variant: string): {
         );
       }
       publish();
-      return {} as T;
+      return {};
     }
     if (target === "sshHosts" && action === "details") {
       const id = expectPresent(input.hostId);
@@ -875,13 +911,13 @@ export function sshFakeHost(variant: string): {
       return {
         host: current,
         log: lines.join("\n"),
-      } as T;
+      };
     }
     if (target === "sshHosts" && action === "sessions") {
-      return { sessions: [] } as T;
+      return { sessions: [] };
     }
     if (target === "sshHosts" && action === "stopSession") {
-      return {} as T;
+      return {};
     }
     if (target === "sshHosts" && action === "test") {
       // A connection takes a moment, as a real one does: the row says it is being tested (with
@@ -906,7 +942,7 @@ export function sshFakeHost(variant: string): {
           : entry,
       );
       publish();
-      return { host: hosts.find((entry) => entry.id === input.hostId) } as T;
+      return { host: hosts.find((entry) => entry.id === input.hostId) };
     }
     if (target === "sshHosts" && action === "remove") {
       const gone = expectPresent(hosts.find((one) => one.id === input.hostId));
@@ -919,7 +955,7 @@ export function sshFakeHost(variant: string): {
         hostId: gone.id,
         machineId: gone.machineId,
         projects: gone.id === "s-lab" ? 2 : gone.id === "s-nas" ? 1 : 0,
-      } as T;
+      };
     }
     if (target === "sshHosts" && action === "add") {
       // A key file that is not there on this machine is refused.
@@ -950,7 +986,7 @@ export function sshFakeHost(variant: string): {
       };
       hosts = [...hosts, added];
       publish();
-      return { host: added, existed: false } as T;
+      return { host: added, existed: false };
     }
     if (target === "sshHosts" && action === "importConfig") {
       const kept = (input.aliases as unknown as string[]).filter(
@@ -971,9 +1007,9 @@ export function sshFakeHost(variant: string): {
       }));
       hosts = [...hosts, ...added];
       publish();
-      return { hosts: added, added: added.length, existed: 0 } as T;
+      return { hosts: added, added: added.length, existed: 0 };
     }
-    return {} as T;
-  };
+    return {};
+  });
   return { host, calls, extra };
 }

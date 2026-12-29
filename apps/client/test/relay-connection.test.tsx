@@ -9,6 +9,8 @@ import {
   generateX25519KeyPair,
   type PairingOfferV2,
 } from "@yuki/relay-contract";
+import { createPairingInput } from "../src/pages/connection/pairing-input";
+import type { HostAddress } from "../src/services/host";
 import { createRelayProfileFromOffer } from "../src/services/relay-transport";
 
 const fixture = "./fixtures/connection-convergence.tsx";
@@ -37,6 +39,22 @@ async function makeOffer(
     ...overrides,
   };
 }
+
+test("after an invalid scan, the next code connects to the Devbox in the invitation", async () => {
+  const offer = await makeOffer({ hostName: "devbox", directOrigins: [] });
+  const address = await new Promise<HostAddress>((resolve) => {
+    const input = createPairingInput(resolve);
+    input.scan();
+    input.code("unrelated QR");
+    expect(input.scanned()).toBe(false);
+    expect(input.scanFailure()).toBe("invalid");
+    input.scan();
+    expect(input.scanFailure()).toBe(undefined);
+    input.code(encodePairingOffer(offer));
+  });
+  expect(address.relay?.relayHostId).toBe(offer.relayHostId);
+  expect(address.relay?.url).toBe(offer.relay.url);
+});
 
 test("an expired saved relay profile asks for a fresh code instead of retrying a dead address", async () => {
   const built = await createRelayProfileFromOffer(await makeOffer());

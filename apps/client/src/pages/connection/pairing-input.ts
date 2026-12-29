@@ -14,6 +14,9 @@ export function createPairingInput(begin: (address: HostAddress) => void): {
   scanFailure: Signal<"unavailable" | "invalid" | undefined>;
   formError: Signal<string>;
   preparing: Signal<boolean>;
+  scan: () => void;
+  scanNotice: () => string;
+  unavailable: () => void;
   code: (text: string) => void;
   pair: (text: string, fromScanner: boolean) => Promise<void>;
   editPairingLink: (value: string) => void;
@@ -93,6 +96,20 @@ export function createPairingInput(begin: (address: HostAddress) => void): {
     scanFailure,
     formError,
     preparing,
+    scan() {
+      formError.set("");
+      scanFailure.set(undefined);
+      scanned.set(true);
+    },
+    scanNotice: () =>
+      scanFailure() === "invalid"
+        ? uiText("connectInvalidCode")
+        : uiText("connectScannerUnavailableLink"),
+    unavailable() {
+      scanned.set(false);
+      scanFailure.set("unavailable");
+      pasteOpen.set(true);
+    },
     code,
     pair,
     editPairingLink,

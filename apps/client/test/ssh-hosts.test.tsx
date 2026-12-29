@@ -1311,3 +1311,72 @@ test("Legacy hosts and legacy remote daemons omit resource telemetry quietly wit
   expect(legacyRemote.shows("id:machine-resources-m-lab")).toBe(false);
   legacyRemote.dispose();
 });
+
+test("a local desktop pairs a phone to the selected SSH host and removes an expired link", async () => {
+  const app = await pane({
+    urlScheme: "yuki://fixture/local-desktop-pair-phone",
+    clock: { time: FIXED_SSH_NOW },
+  });
+  await menu(app, "build");
+  await settled(app, "label:Pair phone");
+  await app.press("label:Pair phone");
+  await app.waitFor("id:relay-pairing-qr");
+  expect(args(app, "relay.devboxPair")).toEqual({
+    hostId: "s-build",
+    updatedAt: FIXED_SSH_NOW,
+  });
+  await app.press("label:Copy link");
+  await app.waitFor("label:Copied");
+  await expectPresent(app.clock).runFor(6000);
+  expect(app.shows("id:relay-pairing-qr")).toBe(false);
+  expect(app.shows("label:Copy link")).toBe(false);
+  await app.press("label:New pairing QR");
+  await app.waitFor("id:relay-pairing-qr");
+  expect(count(app, "relay.devboxPair")).toBe(2);
+  app.dispose();
+});
+
+for (const move of ["pair-moved", "pair-moved-late"]) {
+  test(`changing the selected SSH target discards its phone invitation (${move})`, async () => {
+    const app = await pane({
+      urlScheme: `yuki://fixture/local-desktop-pair-phone-${move}`,
+      clock: {},
+    });
+    await menu(app, "build");
+    await settled(app, "label:Pair phone");
+    await app.press("label:Pair phone");
+    if (move === "pair-moved") {
+      await app.waitFor("id:relay-pairing-qr");
+    }
+    await expectPresent(app.clock).runFor(2500);
+    expect(app.shows("text:new-build")).toBe(true);
+    expect(app.shows("id:relay-pairing-qr")).toBe(false);
+    expect(app.shows("label:Copy link")).toBe(false);
+    app.dispose();
+  });
+}
+
+test("phone pairing requires both a local desktop and the SSH pairing operation", async () => {
+  for (const mode of ["local-desktop", "pair-phone"]) {
+    const app = await pane({ urlScheme: `yuki://fixture/${mode}` });
+    await menu(app, "build");
+    expect(app.shows("label:Pair phone")).toBe(false);
+    app.dispose();
+  }
+});
+
+test("an offline Devbox shows recovery instructions without a pairing link", async () => {
+  const app = await pane({
+    urlScheme: "yuki://fixture/local-desktop-pair-phone-relay-offline",
+  });
+  await menu(app, "build");
+  await settled(app, "label:Pair phone");
+  await app.press("label:Pair phone");
+  await app.waitFor(
+    "text:Check that Yuki Host is running on this machine and connected to its relay.",
+  );
+  expect(app.shows("id:relay-pairing-qr")).toBe(false);
+  expect(app.shows("label:Copy link")).toBe(false);
+  expect(app.enabled("label:New pairing QR")).toBe(true);
+  app.dispose();
+});

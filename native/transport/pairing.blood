@@ -1,0 +1,31 @@
+namespace yuki
+
+// Both the Host nonce and the Relay invitation must still be live.
+@export("yuki_pair_deadline")
+pub fn pair_deadline(now: f64, nonce: f64, invite: f64) -> f64 {
+    if !(now < nonce && now < invite) { return 0.0 }
+    if nonce < invite { nonce } else { invite }
+}
+
+// 0 = consume, 1 = expire and remove, 2 = exhausted, 3 = cooling down.
+@export("yuki_relay_invite")
+pub fn relay_invite(now: f64, expires: f64, uses: f64, cooldown: f64) -> u32 {
+    if now >= expires { return 1 }
+    if uses <= 0.0 { return 2 }
+    if now < cooldown { return 3 }
+    0
+}
+
+test "pairing ends at the first deadline" {
+    assert pair_deadline(10.0, 15.0, 20.0) == 15.0
+    assert pair_deadline(10.0, 20.0, 15.0) == 15.0
+    assert pair_deadline(15.0, 15.0, 20.0) == 0.0
+    assert pair_deadline(21.0, 30.0, 20.0) == 0.0
+}
+
+test "expired and exhausted invites take priority over cooldown" {
+    assert relay_invite(20.0, 20.0, 0.0, 25.0) == 1
+    assert relay_invite(10.0, 20.0, 0.0, 15.0) == 2
+    assert relay_invite(10.0, 20.0, 1.0, 15.0) == 3
+    assert relay_invite(15.0, 20.0, 1.0, 15.0) == 0
+}
