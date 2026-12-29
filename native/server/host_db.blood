@@ -1576,6 +1576,7 @@ pub struct HostMessageRow {
 /// Persisted `session` row.
 pub struct HostSessionRow {
     pub id: str
+    pub retired: bool
     pub agent_id: str
     pub conversation_id: Option<str>
     pub project_id: Option<str>
@@ -2120,7 +2121,7 @@ pub fn host_db_get_session(
     session_id: str,
 ) -> Option<HostSessionRow> needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
-        "SELECT id, agent_id, conversation_id, project_id, task_id, runtime, native_id, cwd, model, purpose, last_seq, remote_seq, usage_seq, charged_usage, created_at, updated_at FROM session WHERE id = ?1 LIMIT 1;",
+        "SELECT id, agent_id, conversation_id, project_id, task_id, runtime, native_id, cwd, model, purpose, last_seq, remote_seq, usage_seq, charged_usage, created_at, updated_at, retired FROM session WHERE id = ?1 LIMIT 1;",
     )?
     let res: Option<HostSessionRow> = try {
         stmt.bind_text(1, session_id)?
@@ -2143,6 +2144,7 @@ pub fn host_db_get_session(
                 charged_usage: stmt.column_text_opt(13)?,
                 created_at: stmt.column_i64(14),
                 updated_at: stmt.column_i64(15),
+                retired: stmt.column_i64(16) != 0,
             }),
         }
     } catch {
@@ -2160,32 +2162,32 @@ pub fn host_db_find_session_for_conversation(
     db: SqliteDb,
     conversation_id: str,
 ) -> Option<HostSessionRow> needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare(
-        "SELECT id FROM session WHERE conversation_id = ?1 AND retired = 0 ORDER BY updated_at DESC, created_at DESC LIMIT 1;",
-    )?
-    let sid_opt: Option<str> = try {
-        stmt.bind_text(1, conversation_id)?
-        match stmt.step()? {
-            .Row => .Some(stmt.column_text(0)?),
-            .Done => .None,
-        }
-    } catch {
-        err => {
-            stmt.finalize_quiet()
-            fail err
-        },
-    }
-    stmt.finalize_quiet()
+    let sid_opt = host_db_conversation_session_id(db, conversation_id)?
     match sid_opt {
         .Some(sid) => host_db_get_session(db, sid)?,
         .None => .None,
     }
 }
 
+pub fn host_db_conversation_session_id(
+    db: SqliteDb,
+    conversation_id: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id FROM session WHERE conversation_id = ?1 AND retired = 0 ORDER BY updated_at DESC, created_at DESC LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, conversation_id)?
+    match stmt.step()? {
+        .Row => .Some(stmt.column_text(0)?),
+        .Done => .None,
+    }
+}
+
 /// Named input parameters for `host_db_ensure_session`.
 pub struct HostEnsureSessionInput {
     pub session_id: str
-    pub agent_id: str
+    pub agent_id: Option<str>
     pub conversation_id: Option<str>
     pub project_id: Option<str>
     pub task_id: Option<str>
@@ -2201,15 +2203,27 @@ pub fn host_db_ensure_session(
     db: SqliteDb,
     input: HostEnsureSessionInput,
 ) -> HostSessionRow needs { SqliteFfi } fails { ServerError } {
+    if input.session_id.is_empty() {
+        fail ServerError.InvalidArg { detail: "empty session id" }
+    }
     if host_db_get_session(db, input.session_id)? is .Some(existing) {
+        if existing.retired || existing.purpose != input.purpose
+            || (existing.project_id ?? "") != (input.project_id ?? "")
+            || (existing.conversation_id ?? "") != (input.conversation_id ?? "")
+            || (existing.task_id ?? "") != (input.task_id ?? "")
+            || (input.agent_id is .Some(agent) && agent != existing.agent_id) {
+            fail ServerError.InvalidArg { detail: "session '${input.session_id}' owner mismatch" }
+        }
         return existing
     }
+    let agent_id = input.agent_id ?? "agent-blood-default"
+    let _ = host_db_ensure_default_agent(db, agent_id, "Blood ACP Agent", input.runtime, input.at)?
     let stmt = db.prepare(
         "INSERT INTO session (id, agent_id, conversation_id, project_id, task_id, runtime, native_id, cwd, model, purpose, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11);",
     )?
     let err_opt: Option<ServerError> = try {
         stmt.bind_text(1, input.session_id)?
-        stmt.bind_text(2, input.agent_id)?
+        stmt.bind_text(2, agent_id)?
         match input.conversation_id {
             .Some(cid) if !cid.is_empty() => stmt.bind_text(3, cid)?,
             _ => stmt.bind_null(3)?,
@@ -2276,7 +2290,7 @@ pub fn host_db_update_session_native_id(
 pub fn host_db_list_sessions(db: SqliteDb) -> Vec<HostSessionRow> needs { SqliteFfi } fails { ServerError } {
     let out: Vec<HostSessionRow> = []
     let stmt = db.prepare(
-        "SELECT id, agent_id, conversation_id, project_id, task_id, runtime, native_id, cwd, model, purpose, last_seq, remote_seq, usage_seq, charged_usage, created_at, updated_at FROM session ORDER BY created_at ASC, id ASC;",
+        "SELECT id, agent_id, conversation_id, project_id, task_id, runtime, native_id, cwd, model, purpose, last_seq, remote_seq, usage_seq, charged_usage, created_at, updated_at, retired FROM session ORDER BY created_at ASC, id ASC;",
     )?
     let err_opt: Option<ServerError> = try {
         loop {
@@ -2300,6 +2314,7 @@ pub fn host_db_list_sessions(db: SqliteDb) -> Vec<HostSessionRow> needs { Sqlite
                         charged_usage: stmt.column_text_opt(13)?,
                         created_at: stmt.column_i64(14),
                         updated_at: stmt.column_i64(15),
+                        retired: stmt.column_i64(16) != 0,
                     })
                     continue
                 },
@@ -2443,6 +2458,14 @@ priv fn host_build_live_assistant_json(c: HostLiveTurnCommit) -> str {
     w.finish()
 }
 
+pub fn host_db_has_entry(db: SqliteDb, sid: str, entry_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT 1 FROM session_entry WHERE session_id = ?1 AND entry_id = ?2 LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, sid)?
+    stmt.bind_text(2, entry_id)?
+    stmt.step()? is .Row
+}
+
 /// Atomically commits a live ACP turn (user entry + assistant entry + conversation `message` rows +
 /// `usage_turn` + `usage` + monotonic `session` cursors + optional `task_run`/`task` completion)
 /// inside a single SQLite `BEGIN IMMEDIATE` transaction.
@@ -2477,18 +2500,7 @@ pub fn host_db_commit_live_turn(
 
         // 1. User session_entry (idempotent on entry_id).
         if !c.user_entry_id.is_empty() {
-            let chk_u = db.prepare("SELECT seq FROM session_entry WHERE session_id = ?1 AND entry_id = ?2 LIMIT 1;")?
-            let has_u = try {
-                chk_u.bind_text(1, c.session_id)?
-                chk_u.bind_text(2, c.user_entry_id)?
-                chk_u.step()? is .Row
-            } catch {
-                err => {
-                    chk_u.finalize_quiet()
-                    fail err
-                },
-            }
-            chk_u.finalize_quiet()
+            let has_u = host_db_has_entry(db, c.session_id, c.user_entry_id)?
             if !has_u {
                 seq_cursor += 1
                 let u_json = host_build_user_message_json(c.user_text, c.at)
@@ -2514,18 +2526,7 @@ pub fn host_db_commit_live_turn(
         }
 
         // 2. Assistant session_entry (idempotent on entry_id).
-        let chk_a = db.prepare("SELECT seq FROM session_entry WHERE session_id = ?1 AND entry_id = ?2 LIMIT 1;")?
-        let has_a = try {
-            chk_a.bind_text(1, c.session_id)?
-            chk_a.bind_text(2, c.assistant_entry_id)?
-            chk_a.step()? is .Row
-        } catch {
-            err => {
-                chk_a.finalize_quiet()
-                fail err
-            },
-        }
-        chk_a.finalize_quiet()
+        let has_a = host_db_has_entry(db, c.session_id, c.assistant_entry_id)?
         if !has_a {
             seq_cursor += 1
             let a_json = host_build_live_assistant_json(c)

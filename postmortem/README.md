@@ -229,3 +229,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 178  | 2026-12-30 | [ACP 把目标预算参数当成正文](178-acp-goal-budget.md)                                                                                   | Blood 会话审查    |
 | 179  | 2026-12-29 | [Blood 模式下定时任务绕过 Sessions/Blood 直调 OAR，导致所有 ACP 计划失败](179-host-schedules-blood-acp-routing.md)                     | Wave 5 T12 联调   |
 | 180  | 2026-12-30 | [错用工具审批答复 ACP 表单，导致接回时丢失待答请求](180-acp-form-approval-mismatch.md)                                                 | Blood 会话拆分    |
+| 181  | 2026-12-30 | [独立主机串用会话、回滚后漏账且重启丢失上下文](181-standalone-session-continuity.md)                                                   | Wave 5 复审       |

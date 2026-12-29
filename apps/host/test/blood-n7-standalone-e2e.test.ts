@@ -415,6 +415,264 @@ describe.skipIf(process.platform === "win32")(
 
     const test = it.skipIf(!requireBloodBin && !existsSync(bloodServerBin));
 
+    async function openChat(
+      dataDir: string,
+      boot = 1,
+    ): Promise<{
+      client: WireTestClient;
+      stop: () => Promise<void>;
+    }> {
+      const authToken = "n7-private-loopback-fixture-token";
+      const host = await bootStandaloneBloodHost({
+        dataDir,
+        readyFile: `${dataDir}/ready-${String(boot)}.json`,
+        authToken,
+        acpArgs: [
+          mockAcpAgentPath,
+          "--unique-session",
+          "--load-session",
+          "--context-file",
+          `${dataDir}/context.json`,
+        ],
+      });
+      const client = await WireTestClient.connect(
+        `ws://127.0.0.1:${String(host.port)}/ws`,
+        authToken,
+      );
+      expect(await client.hello()).toMatchObject({ type: "hello" });
+      client.subscribe("conversations.a");
+      client.subscribe("tasks");
+      if (boot === 1) {
+        expect(
+          await client.call("projects", "create", {
+            id: "p",
+            name: "project",
+          }),
+        ).toMatchObject({ ok: true });
+        for (const id of ["a", "b"]) {
+          expect(
+            await client.call("conversations", "create", {
+              id,
+              projectId: "p",
+              name: id,
+            }),
+          ).toMatchObject({ ok: true });
+        }
+      }
+      return {
+        client,
+        stop: async () => {
+          await client.close();
+          host.child.kill("SIGTERM");
+          expect(await host.exited).toEqual({ code: 0, signal: null });
+        },
+      };
+    }
+
+    async function turnEnded(
+      client: WireTestClient,
+      turnId: string,
+    ): Promise<Record<string, unknown>> {
+      const event = await client.waitForFrame(
+        (f) =>
+          f.name === "chat:turn_ended" &&
+          isRecord(f.data) &&
+          f.data.turnId === turnId,
+      );
+      return recordField(event, "data");
+    }
+
+    test("session ownership conflicts leave chats, tasks and agents untouched", async () => {
+      const dir = makeTempDir("n7-owner-");
+      const { client, stop } = await openChat(dir);
+      const send = { conversationId: "a", text: "first", cwd: dir };
+      const first = recordField(
+        await client.call("chat", "send", send),
+        "result",
+      );
+      const sessionId = stringField(first, "sessionId");
+      await turnEnded(client, stringField(first, "turnId"));
+      expect(
+        await client.call("tasks", "create", {
+          id: "t",
+          projectId: "p",
+          title: "task",
+        }),
+      ).toMatchObject({ ok: true });
+      const db = openDatabase(`${dir}/yuki.sqlite`);
+      try {
+        const snapshot = (): unknown[] =>
+          [
+            "agent",
+            "session",
+            "session_entry",
+            "message",
+            "usage",
+            "task",
+            "task_run",
+          ].map((table) => db.prepare(`SELECT * FROM ${table}`).all());
+        const before = snapshot();
+        const conflict = { ok: false, problem: { code: "session_conflict" } };
+        expect(
+          await client.call("chat", "send", {
+            ...send,
+            conversationId: "b",
+            sessionId,
+          }),
+        ).toMatchObject(conflict);
+        expect(
+          await client.call("chat", "send", { ...send, sessionId: "other" }),
+        ).toMatchObject(conflict);
+        expect(
+          await client.call("chat", "send", { ...send, agentId: "other" }),
+        ).toMatchObject(conflict);
+        expect(
+          await client.call("tasks", "run", { taskId: "t", sessionId }),
+        ).toMatchObject(conflict);
+        expect(snapshot()).toEqual(before);
+      } finally {
+        db.close();
+      }
+      await stop();
+    });
+
+    test("a rolled-back tool turn retries only SQLite before accepting more input", async () => {
+      const dir = makeTempDir("n7-commit-");
+      const { client, stop } = await openChat(dir);
+      const db = openDatabase(`${dir}/yuki.sqlite`);
+      try {
+        const send = {
+          conversationId: "a",
+          cwd: dir,
+          text: "delayed-turn:10:100:20:next",
+        };
+        const first = recordField(
+          await client.call("chat", "send", send),
+          "result",
+        );
+        const sessionId = stringField(first, "sessionId");
+        await turnEnded(client, stringField(first, "turnId"));
+        db.exec(
+          "CREATE TRIGGER fail_commit BEFORE INSERT ON usage BEGIN SELECT RAISE(ABORT,'rollback fixture'); END",
+        );
+        const tool = {
+          ...send,
+          text: "usage-tool:once.txt:200:40",
+          turnId: "write-once",
+        };
+        expect(await client.call("chat", "send", tool)).toMatchObject({
+          ok: true,
+        });
+        const permission = recordField(
+          await client.waitForFrame((f) => f.name === "permission:request"),
+          "data",
+        );
+        expect(
+          await client.call("chat", "approve", {
+            sessionId,
+            turnId: tool.turnId,
+            requestId: permission.requestId,
+            decision: "allow_once",
+          }),
+        ).toMatchObject({ ok: true });
+        const failed = await turnEnded(client, tool.turnId);
+        expect(failed).toMatchObject({
+          committed: false,
+          chargedInput: 100,
+          chargedOutput: 20,
+        });
+        expect(readFileSync(`${dir}/once.txt`, "utf8")).toBe(
+          "approved:once.txt\n",
+        );
+        expect(await client.call("chat", "send", send)).toMatchObject({
+          ok: false,
+          problem: { code: "commit_pending" },
+        });
+        expect(
+          await client.call("chat", "cancel", { sessionId }),
+        ).toMatchObject({ ok: false, problem: { code: "commit_pending" } });
+        const state = db.prepare(
+          "SELECT remote_seq,usage_seq,last_seq,charged_usage FROM session",
+        );
+        expect(state.get()).toMatchObject({
+          remote_seq: 1,
+          usage_seq: 1,
+          last_seq: 2,
+        });
+        db.exec("DROP TRIGGER fail_commit");
+        const next = recordField(
+          await client.call("chat", "send", send),
+          "result",
+        );
+        expect(
+          await turnEnded(client, stringField(next, "turnId")),
+        ).toMatchObject({ committed: true, remoteSeq: 3 });
+        expect(await client.call("chat", "send", tool)).toMatchObject({
+          ok: false,
+          problem: { code: "turn_already_committed" },
+        });
+        expect(
+          client.frames.filter((f) => f.name === "tool:started"),
+        ).toHaveLength(1);
+        expect(state.get()).toEqual({
+          remote_seq: 3,
+          usage_seq: 3,
+          last_seq: 6,
+          charged_usage: JSON.stringify({ root: { input: 400, output: 80 } }),
+        });
+        expect(
+          db
+            .prepare(
+              "SELECT COUNT(*) AS n,SUM(input) AS i,SUM(output) AS o FROM usage",
+            )
+            .get(),
+        ).toEqual({ n: 3, i: 400, o: 80 });
+        expect(
+          db.prepare("SELECT text FROM message WHERE seq=4").get(),
+        ).toEqual({ text: failed.text });
+      } finally {
+        db.close();
+      }
+      await stop();
+    });
+
+    test("restart loads the original ACP context and refuses a runtime without load", async () => {
+      const dir = makeTempDir("n7-resume-");
+      const first = await openChat(dir);
+      const send = { conversationId: "a", cwd: dir, text: "violet" };
+      const original = recordField(
+        await first.client.call("chat", "send", send),
+        "result",
+      );
+      await turnEnded(first.client, stringField(original, "turnId"));
+      await first.stop();
+      const { client, stop } = await openChat(dir, 2);
+      expect(
+        await client.call("chat", "send", {
+          ...send,
+          text: "must fail",
+          acpCmd: process.execPath,
+          acpArgs: [mockAcpAgentPath, "--unique-session"],
+        }),
+      ).toMatchObject({ ok: false, problem: { code: "resume_failed" } });
+      const resumed = recordField(
+        await client.call("chat", "send", { ...send, text: "recall" }),
+        "result",
+      );
+      expect(resumed).toMatchObject({
+        sessionId: original.sessionId,
+        nativeId: original.nativeId,
+      });
+      expect(
+        await turnEnded(client, stringField(resumed, "turnId")),
+      ).toMatchObject({
+        text: "echo:recall loaded:violet",
+        committed: true,
+        remoteSeq: 2,
+      });
+      await stop();
+    });
+
     test("1. Full standalone Blood Host lifecycle: auth, ADR-0012 Wire, honest hello.ops, chat approve/deny/cancel, task run, 1009 cap, SIGTERM restart recovery, and Node db.ts readability", async () => {
       expect(existsSync(bloodServerBin)).toBe(true);
       const dataDir = makeTempDir("yuki-n7-standalone-data-");

@@ -34,6 +34,7 @@ priv struct HostLiveSession {
     cumulative_output_tokens: i64
     remote_seq: i64
     usage_seq: i64
+    pending_commit: Option<HostLiveTurnCommit>
     turn_seq: u64
 }
 
@@ -42,6 +43,7 @@ priv struct HostLiveSession {
 pub struct HostRuntimeState {
     pub driver_registry: DriverRegistry
     priv sessions: Vec<HostLiveSession>
+    priv recovered_events: Vec<HostWireOutboundEvent>
     priv next_id: u64
     pub auth_required: bool
     pub default_acp_cmd: Option<str>
@@ -62,6 +64,7 @@ pub fn HostRuntimeState.new(
     HostRuntimeState {
         driver_registry: DriverRegistry.new(),
         sessions: [],
+        recovered_events: [],
         next_id: 1,
         auth_required,
         default_acp_cmd: match default_acp_cmd {
@@ -74,7 +77,7 @@ pub fn HostRuntimeState.new(
 }
 
 pub fn HostRuntimeState.has_active_sessions(rt: HostRuntimeState) -> bool {
-    !rt.sessions.is_empty()
+    !rt.sessions.is_empty() || !rt.recovered_events.is_empty()
 }
 
 priv fn rt_contains_session(rt: HostRuntimeState, session_id: str) -> bool {
@@ -537,6 +540,9 @@ priv fn api_open_live_session(
     task_run_id: Option<str>,
     now_ms: i64,
 ) -> HostLiveSession needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if row.last_seq > 0 && row.native_id.is_none() {
+        fail ServerError.InvalidArg { detail: "cannot resume session without native id" }
+    }
     let open_req = DriverOpenRequest {
         host_id: row.id.clone(),
         runtime_id: row.runtime.clone(),
@@ -548,7 +554,7 @@ priv fn api_open_live_session(
         },
         effort: .None,
         open_options: "",
-        resume_native_id: .None,
+        resume_native_id: match row.native_id { .Some(id) => .Some(id.clone()), .None => .None },
         append_system_prompt: .None,
         user_questions: true,
         goals: false,
@@ -649,8 +655,65 @@ priv fn api_open_live_session(
         cumulative_output_tokens: base_out,
         remote_seq: init_rseq,
         usage_seq: init_useq,
+        pending_commit: .None,
         turn_seq: (row.last_seq.to_u64() + 1u64),
     }
+}
+
+// Only the SQLite transaction is retried. Never resubmit the prompt or replay a tool.
+priv fn api_flush_commit(
+    db: SqliteDb,
+    mut sess: HostLiveSession,
+    at: i64,
+    retry: bool,
+    mut out: Vec<HostWireOutboundEvent>,
+) -> Option<str> needs { SqliteFfi } {
+    let .Some(c) = sess.pending_commit else { return .None }
+    let outcome = try host_db_commit_live_turn(db, c)
+    if retry && outcome is .Err(err) { return .Some(err.format()) }
+    let w = std.json.Writer.with_capacity(256 + c.assistant_text.len())
+    w.begin_object()
+    w.field_str("sessionId", c.session_id)
+    w.field_str("turnId", c.turn_id)
+    w.field_str("status", c.status)
+    w.field_str("text", c.assistant_text)
+    w.field_i64("input", c.input)
+    w.field_i64("output", c.output)
+    if c.task_id is .Some(tid) { w.field_str("taskId", tid) }
+    if c.task_run_id is .Some(rid) { w.field_str("taskRunId", rid) }
+    match outcome {
+        .Ok(cr) => {
+            sess.remote_seq = cr.remote_seq
+            sess.usage_seq = cr.usage_seq
+            sess.engine.cursors.committed_seq = .Some(cr.remote_seq)
+            sess.cumulative_input_tokens = c.charged_input
+            sess.cumulative_output_tokens = c.charged_output
+            w.field_bool("committed", true)
+            w.field_i64("entrySeq", cr.entry_seq)
+            w.field_i64("remoteSeq", cr.remote_seq)
+            w.field_i64("usageSeq", cr.usage_seq)
+        },
+        .Err(err) => {
+            w.field_bool("committed", false)
+            w.field_str("commitError", err.format())
+        },
+    }
+    w.field_i64("chargedInput", sess.cumulative_input_tokens)
+    w.field_i64("chargedOutput", sess.cumulative_output_tokens)
+    w.end_object()
+    let done_json = w.finish()
+    api_emit_for_session(sess, "chat:turn_ended", done_json, at, mut out)
+    if outcome is .Err(err) { return .Some(err.format()) }
+    if c.task_id.is_some() {
+        out.push(HostWireOutboundEvent {
+            target: "tasks",
+            name: "task:completed",
+            data_json: done_json,
+            at_ms: at,
+        })
+    }
+    sess.pending_commit = .None
+    .None
 }
 
 priv fn api_process_driver_events(
@@ -763,17 +826,12 @@ priv fn api_process_driver_events(
                 api_emit_for_session(sess, "permission:answered", w.finish(), at, mut out)
             },
             .TurnEnded { turn_id, status, error } => {
+                if !(sess.active_turn_id is .Some(active) && active == turn_id) { continue }
                 let assistant_text = sess.active_assistant_text.into_str_lossy()
                 sess.active_assistant_text = std.bytes.Bytes.new()
-                sess.remote_seq += 1
-                sess.usage_seq = sess.remote_seq
+                let next_seq = sess.remote_seq + 1
                 let turn_in = sess.turn_input_tokens
                 let turn_out = sess.turn_output_tokens
-                sess.cumulative_input_tokens += turn_in
-                sess.cumulative_output_tokens += turn_out
-                let charged_in = sess.cumulative_input_tokens
-                let charged_out = sess.cumulative_output_tokens
-
                 let commit = HostLiveTurnCommit {
                     session_id: sess.session_id.clone(),
                     conversation_id: match sess.conversation_id {
@@ -800,74 +858,25 @@ priv fn api_process_driver_events(
                         .Some(e) => .Some(e.clone()),
                         .None => .None,
                     },
-                    request_key: "$turn_id:${sess.remote_seq}:0",
+                    request_key: "$turn_id:$next_seq:0",
                     provider: sess.provider.clone(),
                     model: sess.model.clone(),
                     input: turn_in,
                     output: turn_out,
-                    remote_seq: sess.remote_seq,
-                    usage_seq: sess.usage_seq,
-                    charged_input: charged_in,
-                    charged_output: charged_out,
+                    remote_seq: next_seq,
+                    usage_seq: next_seq,
+                    charged_input: sess.cumulative_input_tokens + turn_in,
+                    charged_output: sess.cumulative_output_tokens + turn_out,
                     at: now_ms,
                 }
-                let commit_outcome: Result<HostTurnCommitResult, ServerError> = try {
-                    .Ok(host_db_commit_live_turn(db, commit)?)
-                } catch {
-                    err => .Err(err),
-                }
-
+                sess.pending_commit = .Some(move commit)
                 sess.engine.phase = .Idle
                 sess.engine.active_turn_id = .None
                 sess.engine.stopping_turn_id = .None
                 sess.engine.pending_approvals.clear()
-                if commit_outcome is .Ok(cr) {
-                    sess.engine.cursors.committed_seq = .Some(cr.remote_seq)
-                }
                 sess.active_turn_id = .None
-                sess.turn_input_tokens = 0
-                sess.turn_output_tokens = 0
-
-                let w = std.json.Writer.with_capacity(256 + assistant_text.len())
-                w.begin_object()
-                w.field_str("sessionId", sess.session_id)
-                w.field_str("turnId", turn_id)
-                w.field_str("status", status)
-                w.field_str("text", assistant_text)
-                w.field_i64("input", turn_in)
-                w.field_i64("output", turn_out)
-                w.field_i64("chargedInput", charged_in)
-                w.field_i64("chargedOutput", charged_out)
-                match commit_outcome {
-                    .Ok(cr) => {
-                        w.field_bool("committed", true)
-                        w.field_i64("entrySeq", cr.entry_seq)
-                        w.field_i64("remoteSeq", cr.remote_seq)
-                        w.field_i64("usageSeq", cr.usage_seq)
-                    },
-                    .Err(cerr) => {
-                        w.field_bool("committed", false)
-                        w.field_str("commitError", cerr.format())
-                    },
-                }
-                if sess.task_id is .Some(tid) {
-                    w.field_str("taskId", tid)
-                }
-                if sess.task_run_id is .Some(rid) {
-                    w.field_str("taskRunId", rid)
-                }
-                w.end_object()
-                let done_json = w.finish()
-                api_emit_for_session(sess, "chat:turn_ended", done_json, at, mut out)
-                if sess.task_id is .Some(_) {
-                    out.push(HostWireOutboundEvent {
-                        target: "tasks",
-                        name: "task:completed",
-                        data_json: done_json,
-                        at_ms: at,
-                    })
-                    sess.task_run_id = .None
-                }
+                sess.task_run_id = .None
+                let _ = api_flush_commit(db, mut sess, at, false, mut out)
             },
             .Exited { code, signal, reason } => {
                 let w = std.json.Writer.with_capacity(128)
@@ -904,7 +913,7 @@ pub fn host_api_poll_live_sessions(
     db: SqliteDb,
     mut rt: HostRuntimeState,
 ) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
-    let out: Vec<HostWireOutboundEvent> = []
+    let out = std.mem.replace(mut rt.recovered_events, [])
     if rt.sessions.is_empty() {
         return out
     }
@@ -915,7 +924,7 @@ pub fn host_api_poll_live_sessions(
         if evs.len() > 0 {
             api_process_driver_events(db, mut sess, move evs, now_ms, mut out)
         }
-        if sess.client.exited {
+        if sess.client.exited && sess.pending_commit.is_none() {
             let sid = sess.session_id.clone()
             let HostLiveSession { client, .. } = move sess
             let _ = client.cancel_and_reap(mut rt.driver_registry, "exited", 10u64)
@@ -929,18 +938,59 @@ pub fn host_api_poll_live_sessions(
 
 /// Gracefully cancels and reaps all live in-process ACP child process groups on host shutdown.
 pub fn host_api_shutdown_all(
+    db: SqliteDb,
     move rt: HostRuntimeState,
-) needs { std.sys.Process, std.sys.Clock } {
+) -> Option<ServerError> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let HostRuntimeState { driver_registry, sessions, .. } = move rt
+    let failure: Option<ServerError> = .None
     for sess in move sessions {
+        if sess.pending_commit is .Some(c) {
+            if (try host_db_commit_live_turn(db, c)) is .Err(err) { failure = .Some(err) }
+        }
         let HostLiveSession { client, .. } = move sess
         let _ = client.cancel_and_reap(mut driver_registry, "host_shutdown", 200u64)
     }
+    failure
 }
 
 // ============================================================================
 // Wire Call Dispatcher (every op in `host_api_ops()`)
 // ============================================================================
+
+// Validate ownership before retrying any write, and flush before allocating a task run.
+priv fn api_prepare_session(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    input: HostEnsureSessionInput,
+    doc: std.json.Cursor,
+) -> Result<HostSessionRow, HostApiCallResult> needs { SqliteFfi } {
+    let row = match try host_db_ensure_session(db, input) {
+        .Ok(s) => s,
+        .Err(.InvalidArg { detail }) => return .Err(.Err { message: detail, problem_code: .Some("session_conflict") }),
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let sid = row.id.clone()
+    for i in 0..rt.sessions.len() {
+        if rt.sessions[i].session_id != sid || rt.sessions[i].pending_commit.is_none() { continue }
+        if api_flush_commit(db, mut rt.sessions[i], input.at, true, mut rt.recovered_events) is .Some(message) {
+            return .Err(.Err { message, problem_code: .Some("commit_pending") })
+        }
+        // A dead ACP child may have to reopen with the just-committed baseline.
+        row = match try host_db_get_session(db, sid) {
+            .Ok(.Some(s)) => s,
+            _ => return .Err(.Err { message: "cannot reload session '$sid'", problem_code: .Some("db_error") }),
+        }
+        break
+    }
+    if acp_json_opt_str(doc, "turnId") is .Some(turn_id) {
+        match try host_db_has_entry(db, sid, "a-$turn_id") {
+            .Ok(true) => return .Err(.Err { message: "turn '$turn_id' already committed", problem_code: .Some("turn_already_committed") }),
+            .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+            _ => (),
+        }
+    }
+    .Ok(row)
+}
 
 priv fn api_start_acp_turn(
     db: SqliteDb,
@@ -953,35 +1003,26 @@ priv fn api_start_acp_turn(
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let sid = session_row.id.clone()
-    let live_opt = rt_take_session(mut rt, sid)
-    let sess = match move live_opt {
+    let live_opt: Option<HostLiveSession> = match move rt_take_session(mut rt, sid) {
         .Some(existing) => {
-            if !existing.client.exited && existing.active_turn_id.is_some() {
-                // Reject busy BEFORE mutating `existing.task_run_id`!
-                rt_put_session(mut rt, move existing)
-                return .Err { message: "a turn is already active on session '$sid'", problem_code: .Some("session_busy") }
-            }
             if existing.client.exited {
                 let HostLiveSession { client, .. } = move existing
                 let _ = client.cancel_and_reap(mut rt.driver_registry, "reopen", 10u64)
-                let Some((program, args)) = api_resolve_acp_command(rt, doc) else {
-                    return .Err {
-                        message: "no ACP runtime configured (pass --acp-cmd or args.acpCmd)",
-                        problem_code: .Some("runtime_unavailable"),
-                    }
-                }
-                let cwd = acp_json_opt_str(doc, "cwd") ?? session_row.cwd.clone()
-                match try api_open_live_session(db, mut rt, session_row, program, args, cwd, purpose, task_run_id, now_ms) {
-                    .Ok(s) => move s,
-                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("spawn_failed") },
-                }
+                .None
             } else {
-                existing.task_run_id = match task_run_id {
-                    .Some(r) => .Some(r.clone()),
-                    .None => .None,
-                }
-                move existing
+                .Some(move existing)
             }
+        },
+        .None => .None,
+    }
+    let sess = match move live_opt {
+        .Some(existing) => {
+            if existing.active_turn_id.is_some() {
+                rt_put_session(mut rt, move existing)
+                return .Err { message: "a turn is already active on session '$sid'", problem_code: .Some("session_busy") }
+            }
+            existing.task_run_id = match task_run_id { .Some(id) => .Some(id.clone()), .None => .None }
+            move existing
         },
         .None => {
             let Some((program, args)) = api_resolve_acp_command(rt, doc) else {
@@ -993,7 +1034,10 @@ priv fn api_start_acp_turn(
             let cwd = acp_json_opt_str(doc, "cwd") ?? session_row.cwd.clone()
             match try api_open_live_session(db, mut rt, session_row, program, args, cwd, purpose, task_run_id, now_ms) {
                 .Ok(s) => move s,
-                .Err(err) => return .Err { message: err.format(), problem_code: .Some("spawn_failed") },
+                .Err(err) => {
+                    let code = if session_row.native_id.is_some() || session_row.last_seq > 0 { "resume_failed" } else { "spawn_failed" }
+                    return .Err { message: err.format(), problem_code: .Some(code) }
+                },
             }
         },
     }
@@ -1021,7 +1065,7 @@ priv fn api_start_acp_turn(
         },
     }
 
-    let out_events: Vec<HostWireOutboundEvent> = []
+    let out_events = std.mem.replace(mut rt.recovered_events, [])
     api_process_driver_events(db, mut sess, move start_evs, now_ms, mut out_events)
 
     let native_id = sess.client.machine.native_id.clone()
@@ -1291,40 +1335,31 @@ pub fn host_api_dispatch_call(
         let .Some(project_id) = pid_opt else {
             return .Err { message: "conversation '$cid' not found", problem_code: .Some("not_found") }
         }
-        let agent_id = acp_json_opt_str(doc, "agentId") ?? "agent-blood-default"
-        let runtime_name = acp_json_opt_str(doc, "runtime") ?? "acp"
-        let model_name = acp_json_opt_str(doc, "model") ?? "acp-default"
-        let cwd = acp_json_opt_str(doc, "cwd") ?? rt.default_cwd.clone()
-        if (try host_db_ensure_default_agent(db, agent_id, "Blood ACP Agent", runtime_name, now_ms)) is .Err(err) {
-            return .Err { message: err.format(), problem_code: .Some("db_error") }
-        }
-        let existing_sess = match try host_db_find_session_for_conversation(db, cid) {
-            .Ok(s) => s,
+        let requested = acp_json_opt_str(doc, "sessionId")
+        let sid = match try host_db_conversation_session_id(db, cid) {
+            .Ok(.Some(existing)) => {
+                if requested is .Some(id) && id != existing {
+                    return .Err { message: "conversation '$cid' has a different session", problem_code: .Some("session_conflict") }
+                }
+                existing
+            },
+            .Ok(.None) => requested ?? "sess-$cid",
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
         }
-        let session_row = match existing_sess {
-            .Some(s) => s,
-            .None => {
-                let sid = acp_json_opt_str(doc, "sessionId") ?? "sess-$cid"
-                match try host_db_ensure_session(
-                    db,
-                    HostEnsureSessionInput {
-                        session_id: sid,
-                        agent_id,
-                        conversation_id: .Some(cid.clone()),
-                        project_id: .Some(project_id),
-                        task_id: .None,
-                        runtime: runtime_name,
-                        cwd,
-                        model: model_name,
-                        purpose: "chat",
-                        at: now_ms,
-                    },
-                ) {
-                    .Ok(s) => s,
-                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-                }
-            },
+        let session_row = match api_prepare_session(db, mut rt, HostEnsureSessionInput {
+            session_id: sid,
+            agent_id: acp_json_opt_str(doc, "agentId"),
+            conversation_id: .Some(cid.clone()),
+            project_id: .Some(project_id),
+            task_id: .None,
+            runtime: acp_json_opt_str(doc, "runtime") ?? "acp",
+            cwd: acp_json_opt_str(doc, "cwd") ?? rt.default_cwd.clone(),
+            model: acp_json_opt_str(doc, "model") ?? "acp-default",
+            purpose: "chat",
+            at: now_ms,
+        }, doc) {
+            .Ok(s) => s,
+            .Err(reply) => return reply,
         }
         return api_start_acp_turn(db, mut rt, session_row, doc, text, .Chat, .None, now_ms)
     }
@@ -1416,6 +1451,10 @@ pub fn host_api_dispatch_call(
         let sess_opt = rt_take_session(mut rt, sid)
         let .Some(sess) = move sess_opt else {
             return .Err { message: "session '$sid' is not active", problem_code: .Some("not_found") }
+        }
+        if sess.pending_commit.is_some() {
+            rt_put_session(mut rt, move sess)
+            return .Err { message: "session '$sid' is awaiting commit", problem_code: .Some("commit_pending") }
         }
         let _ = sess.engine.cancel_active_turn()
         let conv_id_opt: Option<str> = match sess.conversation_id {
@@ -1575,24 +1614,34 @@ pub fn host_api_dispatch_call(
         let .Some(task_row) = task_opt else {
             return .Err { message: "task '$tid' not found", problem_code: .Some("not_found") }
         }
-        let agent_id = acp_json_opt_str(doc, "agentId") ?? (task_row.assignee_agent ?? "agent-blood-default")
+        let agent_id: Option<str> = match task_row.assignee_agent {
+            .Some(owner) => {
+                if acp_json_opt_str(doc, "agentId") is .Some(id) && id != owner {
+                    return .Err { message: "task '$tid' has a different assignee", problem_code: .Some("session_conflict") }
+                }
+                .Some(owner)
+            },
+            .None => acp_json_opt_str(doc, "agentId"),
+        }
         let runtime_name = acp_json_opt_str(doc, "runtime") ?? "acp"
         let model_name = acp_json_opt_str(doc, "model") ?? "acp-default"
         let cwd = acp_json_opt_str(doc, "cwd") ?? rt.default_cwd.clone()
         let prompt_text = acp_json_opt_str(doc, "prompt") ?? (if !task_row.description.is_empty() { task_row.description.clone() } else { task_row.title.clone() })
-        if (try host_db_ensure_default_agent(db, agent_id, "Blood ACP Agent", runtime_name, now_ms)) is .Err(err) {
-            return .Err { message: err.format(), problem_code: .Some("db_error") }
-        }
         let sid = acp_json_opt_str(doc, "sessionId") ?? "sess-task-$tid"
-        // Guard busy session BEFORE inserting a new `task_run` row into SQLite!
+        // A different session id cannot bypass an unsettled run of this task.
+        for sess in rt.sessions {
+            if sess.task_id is .Some(id) && id == tid && sess.session_id != sid && sess.pending_commit.is_some() {
+                return .Err { message: "task '$tid' is awaiting commit on '${sess.session_id}'", problem_code: .Some("commit_pending") }
+            }
+        }
         if rt_session_is_busy(rt, sid) {
             return .Err { message: "a turn is already active on session '$sid'", problem_code: .Some("session_busy") }
         }
-        let session_row = match try host_db_ensure_session(
-            db,
+        let session_row = match api_prepare_session(
+            db, mut rt,
             HostEnsureSessionInput {
                 session_id: sid.clone(),
-                agent_id: agent_id.clone(),
+                agent_id,
                 conversation_id: .None,
                 project_id: task_row.project_id,
                 task_id: .Some(tid.clone()),
@@ -1601,10 +1650,10 @@ pub fn host_api_dispatch_call(
                 model: model_name,
                 purpose: "task",
                 at: now_ms,
-            },
+            }, doc,
         ) {
             .Ok(s) => s,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            .Err(reply) => return reply,
         }
         let run_id = api_next_id(mut rt, "run", now_ms)
         if (try host_db_create_task_run(
@@ -1612,7 +1661,7 @@ pub fn host_api_dispatch_call(
             HostCreateTaskRunInput {
                 run_id: run_id.clone(),
                 task_id: tid.clone(),
-                agent_id,
+                agent_id: session_row.agent_id.clone(),
                 session_id: sid,
                 workspace: cwd,
                 at: now_ms,

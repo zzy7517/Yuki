@@ -1418,7 +1418,7 @@ pub fn host_boot_server(
         std.sys.Poll.deregister(mut poll, fd) ?? ()
         host_close_fd(fd)
     }
-    host_api_shutdown_all(move runtime)
+    let commit_err = host_api_shutdown_all(db, move runtime)
 
     match move sig_watcher_opt {
         .Some(sw) => std.sys.Signals.close(move sw) ?? (),
@@ -1441,6 +1441,7 @@ pub fn host_boot_server(
     }
     lock.release()
 
+    if commit_err is .Some(err) { fail err }
     if ck_err is .Some(err) {
         fail err
     }

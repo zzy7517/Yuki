@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -11,6 +11,8 @@ const flagValue = (name) => {
   return idx !== -1 && idx + 1 < argv.length ? argv[idx + 1] : undefined;
 };
 
+const contextFile = flagValue("--context-file");
+let loadedContext = "";
 const advertiseLoadSession = hasFlag("--load-session");
 const imageMode = flagValue("--images") ?? "unknown";
 const agentName = flagValue("--agent-name") ?? "mock-acp-agent";
@@ -146,6 +148,9 @@ function extractDirective(raw) {
 
 async function handlePrompt(id, params) {
   const text = extractDirective(extractPromptText(params));
+  if (contextFile !== undefined) {
+    writeFileSync(contextFile, JSON.stringify({ sessionId, text }));
+  }
   let cancelled = false;
   const entry = {
     id,
@@ -407,7 +412,7 @@ async function handlePrompt(id, params) {
     });
     sendUpdate({
       sessionUpdate: "agent_message_chunk",
-      content: { type: "text", text: `echo:${text}` },
+      content: { type: "text", text: `echo:${text}${loadedContext}` },
     });
     sendUpdate({
       sessionUpdate: "usage_update",
@@ -550,6 +555,12 @@ rl.on("line", (line) => {
     }
     if (typeof msg.params?.cwd === "string" && msg.params.cwd !== "") {
       sessionCwd = msg.params.cwd;
+    }
+    if (contextFile !== undefined) {
+      const previous = JSON.parse(readFileSync(contextFile, "utf8"));
+      if (previous.sessionId === sessionId) {
+        loadedContext = ` loaded:${previous.text}`;
+      }
     }
     sendFrame({
       jsonrpc: "2.0",

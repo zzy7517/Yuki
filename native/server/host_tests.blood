@@ -532,7 +532,7 @@ test "host_api honest hello.ops and standalone 84-migration SQLite CRUD" {
         let _ = host_apply_migrations(db, migs)?
 
         let rt = HostRuntimeState.new(true, .None, [], tmp.path())
-        defer host_api_shutdown_all(move rt)
+        defer { let _ = host_api_shutdown_all(db, move rt) }
 
         assert host_api_dispatch_call(db, mut rt, "auth", "status", "{}") is .Ok { .. }
         assert host_api_dispatch_call(db, mut rt, "devices", "register", "{\"id\":\"d1\",\"name\":\"Phone\",\"pubKey\":\"pk-1\"}") is .Ok { .. }
