@@ -37,6 +37,8 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -107,6 +109,19 @@ const EXPECTED_HONEST_OPS: readonly string[] = [
   "settings.get",
   "settings.set",
   "workspaces.status",
+  "artifacts.publish",
+  "artifacts.list",
+  "artifacts.read",
+  "attachments.put",
+  "attachments.get",
+  "channels.create",
+  "channels.list",
+  "channels.send",
+  "collab.mention",
+  "pairing.createInvite",
+  "pairing.redeem",
+  "pairing.revoke",
+  "pairing.status",
 ];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -207,6 +222,7 @@ function isPidAlive(pid: number): boolean {
 class FullHostWireClient {
   readonly ws: WebSocket;
   readonly frames: Record<string, unknown>[] = [];
+  readonly okOps = new Set<string>();
   readonly #waiters: {
     pred: (f: Record<string, unknown>) => boolean;
     resolve: (f: Record<string, unknown>) => void;
@@ -311,9 +327,13 @@ class FullHostWireClient {
       ...(args === undefined ? {} : { args }),
       requestId,
     });
-    return this.waitForFrame(
+    const reply = await this.waitForFrame(
       (f) => f.type === "reply" && f.requestId === requestId,
     );
+    if (reply.ok === true) {
+      this.okOps.add(`${target}.${action}`);
+    }
+    return reply;
   }
 
   async callOk(
@@ -515,8 +535,29 @@ describe.skipIf(process.platform === "win32")(
       expect(advertisedOps).not.toContain("ssh.connect");
 
       // ------------------------------------------------------------------
-      // 2. Projects, Conversations, Chat + Tool Approval + Mid-Turn Cancel
+      // 2. Auth, Devices, Agents, Projects, Conversations, Sessions, Chat + Tool Approval + Mid-Turn Cancel
       // ------------------------------------------------------------------
+      await client.callOk("auth", "status", {});
+      await client.callOk("devices", "register", {
+        id: "dev-manual-1",
+        name: "Manual Device",
+        pubKey: "ed25519:manual-1",
+      });
+      const devList1 = await client.callOk("devices", "list", {});
+      expect(
+        arrayField(recordField(devList1, "result"), "devices").length,
+      ).toBeGreaterThanOrEqual(1);
+      await client.callOk("devices", "revoke", { id: "dev-manual-1" });
+      await client.callOk("agents", "create", {
+        id: "agent-e2e-1",
+        name: "E2E Agent",
+        runtime: "acp",
+      });
+      const agentList1 = await client.callOk("agents", "list", {});
+      expect(
+        arrayField(recordField(agentList1, "result"), "agents").length,
+      ).toBeGreaterThanOrEqual(1);
+
       await client.callOk("projects", "create", {
         id: "proj-a",
         name: "Project Alpha",
@@ -525,6 +566,10 @@ describe.skipIf(process.platform === "win32")(
         id: "proj-b",
         name: "Project Beta",
       });
+      const projList1 = await client.callOk("projects", "list", {});
+      expect(
+        arrayField(recordField(projList1, "result"), "projects"),
+      ).toHaveLength(2);
       await client.callOk("conversations", "create", {
         id: "conv-a",
         projectId: "proj-a",
@@ -535,6 +580,12 @@ describe.skipIf(process.platform === "win32")(
         projectId: "proj-b",
         name: "Beta Chat",
       });
+      const convList1 = await client.callOk("conversations", "list", {
+        projectId: "proj-a",
+      });
+      expect(
+        arrayField(recordField(convList1, "result"), "conversations"),
+      ).toHaveLength(1);
 
       client.subscribe("conversations.conv-a");
       client.subscribe("conversations.conv-b");
@@ -580,6 +631,14 @@ describe.skipIf(process.platform === "win32")(
         committed: true,
       });
       expect(existsSync(`${workDir}/full-approved.txt`)).toBe(true);
+      await client.callOk("conversations", "history", {
+        conversationId: "conv-a",
+      });
+      const sessList1 = await client.callOk("sessions", "list", {});
+      expect(
+        arrayField(recordField(sessList1, "result"), "sessions").length,
+      ).toBeGreaterThanOrEqual(1);
+      await client.callOk("sessions", "history", { sessionId: sessA });
 
       // Chat turns with distinctive searchable markers & secret for Memory sync/redaction test
       const secretValue = "sk-proj-abc1234567890SECRETTOKEN9876543210";
@@ -667,6 +726,10 @@ describe.skipIf(process.platform === "win32")(
         projectId: "proj-a",
         title: "Dependent Task",
       });
+      const taskList1 = await client.callOk("tasks", "list", {});
+      expect(
+        arrayField(recordField(taskList1, "result"), "tasks"),
+      ).toHaveLength(2);
 
       const gateWaiting = await client.call("tasks", "gate", {
         taskId: "task-dep",
@@ -718,6 +781,24 @@ describe.skipIf(process.platform === "win32")(
         ok: true,
         result: { gate: "resolved", waitingOn: [] },
       });
+      // Run task-dep now that its dependency gate is resolved and wait for completion!
+      client.subscribe("tasks");
+      const taskRunMark = client.frames.length;
+      await client.callOk("tasks", "run", {
+        taskId: "task-dep",
+        prompt: "delayed-turn:15:10:5:task-dep-ran-ok",
+        cwd: workDir,
+      });
+      await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "tasks" &&
+          f.name === "task:completed" &&
+          isRecord(f.data) &&
+          f.data.taskId === "task-dep",
+        8000,
+        taskRunMark,
+      );
 
       // Non-reentrant cleanup lock (PM 131)
       const lockAcq = await client.call("tasks", "cleanupLock", {
@@ -1225,6 +1306,10 @@ describe.skipIf(process.platform === "win32")(
         key: "keepIgnoredFiles",
         value: true,
       });
+      await client.callOk("settings", "get", {
+        key: "keepIgnoredFiles",
+      });
+      await client.callOk("schedules", "list", {});
       const wsKept = await client.call("workspaces", "status", {
         path: gitRepoDir,
       });
@@ -1260,6 +1345,515 @@ describe.skipIf(process.platform === "win32")(
           canRemove: true,
         },
       });
+
+      // ------------------------------------------------------------------
+      // 9b. Wave 8 Client Wire Ops: Artifacts (PM 153), Attachments, Channels/Collab, & Pairing Tokens
+      // ------------------------------------------------------------------
+      // A. Artifacts: PM 153 reserved name / traversal / Unicode case collision without burning version
+      expect(
+        await client.call("artifacts", "publish", {
+          artifactId: "art-bad-con",
+          title: "Reserved",
+          kind: "html",
+          filename: "con.html",
+          content: "<h1>nope</h1>",
+        }),
+      ).toMatchObject({ ok: false, problem: { code: "bad_path" } });
+      expect(
+        await client.call("artifacts", "publish", {
+          artifactId: "art-bad-trav",
+          title: "Traversal",
+          kind: "html",
+          filename: "../escape.html",
+          content: "<h1>nope</h1>",
+        }),
+      ).toMatchObject({ ok: false, problem: { code: "bad_path" } });
+
+      const artV1 = await client.callOk("artifacts", "publish", {
+        artifactId: "art-dash",
+        title: "Release Dashboard",
+        kind: "html",
+        filename: "index.html",
+        content: "<h1>v1-original</h1>",
+        projectId: "proj-a",
+        companions: [
+          {
+            path: "Café.js",
+            content: "export const ver = 1;",
+            contentType: "text/javascript",
+          },
+        ],
+      });
+      expect(recordField(artV1, "result")).toMatchObject({
+        artifactId: "art-dash",
+        version: 1,
+        currentVersion: 1,
+      });
+
+      // Rejected v2 attempts (reserved name, traversal, Unicode case collision, bad removePaths array per PM 187)
+      // MUST NOT burn version 2!
+      expect(
+        await client.call("artifacts", "publish", {
+          artifactId: "art-dash",
+          filename: "con.html",
+          content: "<h1>bad</h1>",
+        }),
+      ).toMatchObject({ ok: false, problem: { code: "bad_path" } });
+      expect(
+        await client.call("artifacts", "publish", {
+          artifactId: "art-dash",
+          filename: "CAFÉ.js",
+          content: "<h1>collide</h1>",
+        }),
+      ).toMatchObject({
+        ok: false,
+        problem: { code: "invalid_artifact_layout" },
+      });
+      expect(
+        await client.call("artifacts", "publish", {
+          artifactId: "art-dash",
+          content: "<h1>bad-remove</h1>",
+          removePaths: ["ok.js", 42],
+        }),
+      ).toMatchObject({ ok: false, problem: { code: "invalid_args" } });
+
+      // Next valid publish gets version 2 (no version burned!) and carries forward Café.js cleanly.
+      const artV2 = await client.callOk("artifacts", "publish", {
+        artifactId: "art-dash",
+        expectedVersion: 1,
+        content: "<h1>v2-updated</h1>",
+        summary: "v2 refresh",
+      });
+      expect(recordField(artV2, "result")).toMatchObject({
+        version: 2,
+        currentVersion: 2,
+      });
+
+      // Publish v3 adding a second companion; Café.js stays carried forward.
+      const artV3 = await client.callOk("artifacts", "publish", {
+        artifactId: "art-dash",
+        expectedVersion: 2,
+        content: "<h1>v3-final</h1>",
+        companions: [
+          {
+            path: "styles/main.css",
+            content: "body { color: #111; }",
+            contentType: "text/css",
+          },
+        ],
+      });
+      expect(recordField(artV3, "result")).toMatchObject({
+        version: 3,
+        currentVersion: 3,
+      });
+
+      // Immutable history: v1 stays readable verbatim after publishing v2 & v3!
+      const readArtV1 = await client.callOk("artifacts", "read", {
+        artifactId: "art-dash",
+        version: 1,
+      });
+      expect(recordField(readArtV1, "result")).toMatchObject({
+        version: 1,
+        content: "<h1>v1-original</h1>",
+      });
+      expect(
+        arrayField(recordField(readArtV1, "result"), "files"),
+      ).toHaveLength(1);
+      const readArtV3Comp = await client.callOk("artifacts", "read", {
+        artifactId: "art-dash",
+        version: 3,
+        path: "Café.js",
+      });
+      expect(recordField(readArtV3Comp, "result")).toMatchObject({
+        version: 3,
+        path: "Café.js",
+        content: "export const ver = 1;",
+      });
+      const artList = await client.callOk("artifacts", "list", {
+        projectId: "proj-a",
+      });
+      expect(recordField(artList, "result")).toMatchObject({ count: 1 });
+
+      // B. Attachments: valid text & PNG, size cap, media magic check, invalid UTF-8, traversal, symlink escape
+      expect(
+        await client.call("attachments", "put", {
+          conversationId: "conv-a",
+          name: "../escape.txt",
+          contentType: "text/plain",
+          text: "nope",
+        }),
+      ).toMatchObject({ ok: false, problem: { code: "bad_path" } });
+      expect(
+        await client.call("attachments", "put", {
+          conversationId: "conv-a",
+          name: "fake.png",
+          contentType: "image/png",
+          dataBase64: Buffer.from("not-a-png").toString("base64"),
+        }),
+      ).toMatchObject({ ok: false, problem: { code: "invalid_media" } });
+      expect(
+        await client.call("attachments", "put", {
+          conversationId: "conv-a",
+          name: "bad-utf8.txt",
+          contentType: "text/plain",
+          dataBase64: "//8=",
+        }),
+      ).toMatchObject({ ok: false, problem: { code: "invalid_media" } });
+      expect(
+        await client.call("attachments", "put", {
+          conversationId: "conv-a",
+          name: "too-big.bin",
+          contentType: "application/octet-stream",
+          dataBase64: Buffer.alloc(600_000, 0x41).toString("base64"),
+        }),
+      ).toMatchObject({ ok: false, problem: { code: "attachment_too_large" } });
+
+      const tinyPng = Buffer.from(
+        "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de",
+        "hex",
+      );
+      await client.callOk("attachments", "put", {
+        id: "att-png-1",
+        conversationId: "conv-a",
+        name: "pixel.png",
+        contentType: "image/png",
+        dataBase64: tinyPng.toString("base64"),
+      });
+      const gotPng = await client.callOk("attachments", "get", {
+        id: "att-png-1",
+      });
+      expect(recordField(gotPng, "result")).toMatchObject({
+        id: "att-png-1",
+        name: "pixel.png",
+        contentType: "image/png",
+        dataBase64: tinyPng.toString("base64"),
+      });
+      await client.callOk("attachments", "put", {
+        id: "att-sym-check",
+        conversationId: "conv-a",
+        name: "swap.txt",
+        contentType: "text/plain",
+        text: "original-safe",
+      });
+      const outsideSecret = `${workDir}/outside-secret.txt`;
+      writeFileSync(outsideSecret, "DO_NOT_LEAK");
+      const attDiskPath = `${dataDir}/attachments/conv-a/att-sym-check-swap.txt`;
+      unlinkSync(attDiskPath);
+      symlinkSync(outsideSecret, attDiskPath);
+      expect(
+        await client.call("attachments", "get", { id: "att-sym-check" }),
+      ).toMatchObject({ ok: false, problem: { code: "symlink_blocked" } });
+
+      // C. Channels & Collaboration: PM 187 validation, T10 clientMutationId dedup, single channel:message broadcast
+      expect(
+        await client.call("channels", "create", {
+          id: "ch-bad",
+          platform: "slack",
+          name: "Bad",
+          conversationId: "conv-a",
+          allowedSenders: ["alice", 123],
+        }),
+      ).toMatchObject({ ok: false, problem: { code: "invalid_args" } });
+
+      const chCreated = await client.callOk("channels", "create", {
+        id: "ch-ops",
+        platform: "slack",
+        name: "Ops Channel",
+        conversationId: "conv-a",
+        allowedSenders: ["alice"],
+        token: "xoxb-never-leak-me",
+      });
+      expect(JSON.stringify(chCreated)).not.toContain("xoxb-never-leak-me");
+      const chList = await client.callOk("channels", "list", {});
+      expect(recordField(chList, "result")).toMatchObject({ count: 1 });
+      expect(JSON.stringify(chList)).not.toContain("xoxb-never-leak-me");
+
+      client.subscribe("channels.ch-ops");
+      const chMark = client.frames.length;
+      const chSend1 = await client.callOk("channels", "send", {
+        channelId: "ch-ops",
+        clientMutationId: "mut-ch-1",
+        sender: "alice",
+        text: "ship release wave 8",
+      });
+      expect(recordField(chSend1, "result")).toMatchObject({
+        channelId: "ch-ops",
+        deduplicated: false,
+      });
+      const chEv1 = await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "channels.ch-ops" &&
+          f.name === "channel:message",
+        5000,
+        chMark,
+      );
+      expect(recordField(chEv1, "data")).toMatchObject({
+        channelId: "ch-ops",
+        clientMutationId: "mut-ch-1",
+        text: "ship release wave 8",
+      });
+
+      // Exact retry with same clientMutationId -> deduplicated: true and ZERO duplicate channel:message broadcast!
+      const chRetryMark = client.frames.length;
+      const chSend2 = await client.callOk("channels", "send", {
+        channelId: "ch-ops",
+        clientMutationId: "mut-ch-1",
+        sender: "alice",
+        text: "ship release wave 8",
+      });
+      expect(recordField(chSend2, "result")).toMatchObject({
+        deduplicated: true,
+      });
+      expect(
+        client.frames
+          .slice(chRetryMark)
+          .some((f) => f.type === "event" && f.name === "channel:message"),
+      ).toBe(false);
+      // Same clientMutationId with mutated payload -> mutation_conflict!
+      expect(
+        await client.call("channels", "send", {
+          channelId: "ch-ops",
+          clientMutationId: "mut-ch-1",
+          sender: "alice",
+          text: "mutated payload",
+        }),
+      ).toMatchObject({ ok: false, problem: { code: "mutation_conflict" } });
+
+      // Collab mention: PM 187 validation, idempotent dedup, live channel:message broadcast
+      expect(
+        await client.call("collab", "mention", {
+          conversationId: "conv-a",
+          clientMutationId: "mut-cm-bad",
+          mentions: ["agent-e2e-1", 7],
+          text: "bad mentions",
+        }),
+      ).toMatchObject({ ok: false, problem: { code: "invalid_args" } });
+
+      const cmMark = client.frames.length;
+      const cm1 = await client.callOk("collab", "mention", {
+        conversationId: "conv-a",
+        channelId: "ch-ops",
+        clientMutationId: "mut-cm-1",
+        mentions: ["agent-e2e-1"],
+        text: "@agent-e2e-1 verify wave 8",
+      });
+      expect(recordField(cm1, "result")).toMatchObject({ deduplicated: false });
+      const cmEv = await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "channels.ch-ops" &&
+          f.name === "channel:message" &&
+          isRecord(f.data) &&
+          f.data.clientMutationId === "mut-cm-1",
+        5000,
+        cmMark,
+      );
+      expect(recordField(cmEv, "data")).toMatchObject({
+        kind: "mention",
+        mentions: ["agent-e2e-1"],
+      });
+      const cm2 = await client.callOk("collab", "mention", {
+        conversationId: "conv-a",
+        channelId: "ch-ops",
+        clientMutationId: "mut-cm-1",
+        mentions: ["agent-e2e-1"],
+        text: "@agent-e2e-1 verify wave 8",
+      });
+      expect(recordField(cm2, "result")).toMatchObject({ deduplicated: true });
+
+      // D. Devbox & Pairing Tokens: random invites, expiry, public POST /api/v1/pairing/redeem,
+      //    constant-time scoped device token auth, live revoke, and rate limit!
+      expect(
+        await client.call("pairing", "createInvite", {
+          label: "Bad Scopes",
+          scopes: ["read", 99],
+        }),
+      ).toMatchObject({ ok: false, problem: { code: "invalid_args" } });
+
+      // 1) Short-lived invite that expires -> redeem fails closed (403 invite_expired)
+      const expInv = await client.callOk("pairing", "createInvite", {
+        label: "Expiring Invite",
+        ttlMs: 80,
+        maxUses: 1,
+        scopes: ["read"],
+      });
+      const expInvToken = stringField(
+        recordField(expInv, "result"),
+        "inviteToken",
+      );
+      await delayMs(130);
+      const expRedeemRes = await fetch(`${httpBase}/api/v1/pairing/redeem`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          inviteToken: expInvToken,
+          deviceName: "Late Phone",
+          pubKey: "ed25519:late",
+        }),
+      });
+      expect(expRedeemRes.status).toBe(403);
+      expect(parseJsonRecord(await expRedeemRes.text())).toMatchObject({
+        code: "invite_expired",
+      });
+
+      // 2) Revoked invite -> redeem fails closed (403 invite_revoked)
+      const revInv = await client.callOk("pairing", "createInvite", {
+        label: "Revoked Invite",
+        ttlMs: 60_000,
+        maxUses: 1,
+        scopes: ["read"],
+      });
+      const revInvId = stringField(recordField(revInv, "result"), "inviteId");
+      const revInvToken = stringField(
+        recordField(revInv, "result"),
+        "inviteToken",
+      );
+      await client.callOk("pairing", "revoke", { inviteId: revInvId });
+      const revRedeemRes = await fetch(`${httpBase}/api/v1/pairing/redeem`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          inviteToken: revInvToken,
+          deviceName: "Revoked Phone",
+          pubKey: "ed25519:revoked",
+        }),
+      });
+      expect(revRedeemRes.status).toBe(403);
+      expect(parseJsonRecord(await revRedeemRes.text())).toMatchObject({
+        code: "invite_revoked",
+      });
+
+      // 3) Valid invite redeemed PUBLICLY over POST /api/v1/pairing/redeem WITHOUT --auth-token!
+      const goodInv = await client.callOk("pairing", "createInvite", {
+        label: "Read-Only Tablet",
+        ttlMs: 60_000,
+        maxUses: 1,
+        scopes: ["read", "artifacts.read"],
+      });
+      const goodInvToken = stringField(
+        recordField(goodInv, "result"),
+        "inviteToken",
+      );
+      const publicRedeem = await fetch(`${httpBase}/api/v1/pairing/redeem`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          inviteToken: goodInvToken,
+          deviceId: "dev-paired-tablet",
+          deviceName: "iPad Pro",
+          pubKey: "ed25519:ipad-1",
+        }),
+      });
+      expect(publicRedeem.status).toBe(200);
+      const publicRedeemBody = parseJsonRecord(await publicRedeem.text());
+      const pairedDeviceToken = stringField(publicRedeemBody, "deviceToken");
+      expect(pairedDeviceToken.startsWith("ydt_")).toBe(true);
+
+      // Replaying the single-use invite MUST fail closed (403 invite_exhausted)!
+      const replayRedeem = await fetch(`${httpBase}/api/v1/pairing/redeem`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          inviteToken: goodInvToken,
+          deviceId: "dev-paired-clone",
+          deviceName: "Clone",
+          pubKey: "ed25519:clone",
+        }),
+      });
+      expect(replayRedeem.status).toBe(403);
+      expect(parseJsonRecord(await replayRedeem.text())).toMatchObject({
+        code: "invite_exhausted",
+      });
+
+      // Also exercise WS `pairing.redeem` directly on a second invite for persistent restart check!
+      const wsInv = await client.callOk("pairing", "createInvite", {
+        label: "Persistent Devbox",
+        ttlMs: 60_000,
+        maxUses: 1,
+        scopes: ["client"],
+      });
+      const wsInvToken = stringField(
+        recordField(wsInv, "result"),
+        "inviteToken",
+      );
+      const wsRedeem = await client.callOk("pairing", "redeem", {
+        inviteToken: wsInvToken,
+        deviceId: "dev-paired-persist",
+        deviceName: "Mac Studio",
+        pubKey: "ed25519:studio-1",
+      });
+      const persistDeviceToken = stringField(
+        recordField(wsRedeem, "result"),
+        "deviceToken",
+      );
+
+      // Connect to `/ws` using the scoped paired `deviceToken` (NOT --auth-token!)
+      const pairedClient = await FullHostWireClient.connect(
+        wsUrl,
+        pairedDeviceToken,
+      );
+      const pairedHello = await pairedClient.hello();
+      expect(pairedHello.type).toBe("hello");
+      // Allowed by `["read", "artifacts.read"]`:
+      await pairedClient.callOk("artifacts", "read", {
+        artifactId: "art-dash",
+        version: 1,
+      });
+      // Disallowed by read-only scope -> insufficient_scope!
+      expect(
+        await pairedClient.call("artifacts", "publish", {
+          artifactId: "art-unauth",
+          title: "No",
+          kind: "html",
+          filename: "index.html",
+          content: "no",
+        }),
+      ).toMatchObject({ ok: false, problem: { code: "insufficient_scope" } });
+
+      // Revoke paired device -> immediately blocks open WS & rejects new connections with 401!
+      await client.callOk("pairing", "revoke", {
+        deviceId: "dev-paired-tablet",
+      });
+      expect(await pairedClient.call("auth", "status", {})).toMatchObject({
+        ok: false,
+        problem: { code: "device_revoked" },
+      });
+      await pairedClient.close();
+      await expect(
+        FullHostWireClient.connect(wsUrl, pairedDeviceToken),
+      ).rejects.toThrow(/401/u);
+
+      const pairStatus = await client.callOk("pairing", "status", {});
+      expect(
+        numberField(recordField(pairStatus, "result"), "activeDeviceCount"),
+      ).toBeGreaterThanOrEqual(1);
+
+      // Brute-force invalid invite tokens on public POST /api/v1/pairing/redeem -> 429 rate_limited!
+      let got429 = false;
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const bf = await fetch(`${httpBase}/api/v1/pairing/redeem`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            inviteToken: `ypi_bad_${String(attempt)}`,
+            deviceName: "Attacker",
+            pubKey: "ed25519:bad",
+          }),
+        });
+        if (bf.status === 429) {
+          expect(parseJsonRecord(await bf.text())).toMatchObject({
+            code: "rate_limited",
+          });
+          got429 = true;
+          break;
+        }
+      }
+      expect(got429).toBe(true);
+
+      // Verify EVERY SINGLE ONE of the 60 advertised `hello.ops` was live-tested with ok: true!
+      const missingOps = advertisedOps.filter((op) => !client.okOps.has(op));
+      expect(missingOps).toEqual([]);
 
       // Open a live PTY right before SIGTERM to verify SIGTERM reaps BOTH PTY AND JS plugin worker (0 orphans!)
       const ptyBeforeStop = await client.call("terminal", "open", {
@@ -1329,6 +1923,54 @@ describe.skipIf(process.platform === "win32")(
       expect(
         arrayField(persistedMemRes, "clues").length,
       ).toBeGreaterThanOrEqual(1);
+
+      // Wave 8 restart persistence: artifacts (v1 & v3), attachments, channels, & paired device token!
+      const persistedArtV1 = await client2.callOk("artifacts", "read", {
+        artifactId: "art-dash",
+        version: 1,
+      });
+      expect(recordField(persistedArtV1, "result")).toMatchObject({
+        version: 1,
+        content: "<h1>v1-original</h1>",
+      });
+      const persistedArtV3 = await client2.callOk("artifacts", "read", {
+        artifactId: "art-dash",
+        version: 3,
+      });
+      expect(recordField(persistedArtV3, "result")).toMatchObject({
+        version: 3,
+        content: "<h1>v3-final</h1>",
+      });
+      const persistedAtt = await client2.callOk("attachments", "get", {
+        id: "att-png-1",
+      });
+      expect(recordField(persistedAtt, "result")).toMatchObject({
+        id: "att-png-1",
+        name: "pixel.png",
+      });
+      const persistedChannels = await client2.callOk("channels", "list", {});
+      expect(recordField(persistedChannels, "result")).toMatchObject({
+        count: 1,
+      });
+      // Replaying pre-restart clientMutationId STILL deduplicates cleanly after restart!
+      const dedupAfterRestart = await client2.callOk("channels", "send", {
+        channelId: "ch-ops",
+        clientMutationId: "mut-ch-1",
+        sender: "alice",
+        text: "ship release wave 8",
+      });
+      expect(recordField(dedupAfterRestart, "result")).toMatchObject({
+        deduplicated: true,
+      });
+      // Paired device token survives host restart & authenticates over `/ws`!
+      const persistedPairedClient = await FullHostWireClient.connect(
+        `ws://127.0.0.1:${String(host2.port)}/ws`,
+        persistDeviceToken,
+      );
+      const persistedPairedHello = await persistedPairedClient.hello();
+      expect(persistedPairedHello.type).toBe("hello");
+      await persistedPairedClient.callOk("pairing", "status", {});
+      await persistedPairedClient.close();
 
       await client2.close();
       host2.child.kill("SIGTERM");

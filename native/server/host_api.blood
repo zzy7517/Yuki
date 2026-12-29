@@ -144,7 +144,7 @@ priv fn api_now_ms() -> i64 needs { std.sys.Clock } {
 /// Returns the EXACT, HONEST list of Wire ops implemented by standalone `yuki-server host` (ADR-0012).
 /// Every op published here is implemented in `host_api_dispatch_call`; zero unimplemented ops are advertised.
 pub fn host_api_ops() -> Vec<HostWireOpDesc> {
-    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(47)
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(60)
     ops.push(HostWireOpDesc { name: "auth.status", target: "auth", action: "status", description: "Return authentication and protocol status" })
     ops.push(HostWireOpDesc { name: "devices.list", target: "devices", action: "list", description: "List paired devices" })
     ops.push(HostWireOpDesc { name: "devices.register", target: "devices", action: "register", description: "Register a paired device" })
@@ -192,6 +192,19 @@ pub fn host_api_ops() -> Vec<HostWireOpDesc> {
     ops.push(HostWireOpDesc { name: "settings.get", target: "settings", action: "get", description: "Read one or all host settings from yuki.sqlite" })
     ops.push(HostWireOpDesc { name: "settings.set", target: "settings", action: "set", description: "Persist a host setting in yuki.sqlite" })
     ops.push(HostWireOpDesc { name: "workspaces.status", target: "workspaces", action: "status", description: "Evaluate live pre-delete workspace status and keepIgnoredFiles recheck" })
+    ops.push(HostWireOpDesc { name: "artifacts.publish", target: "artifacts", action: "publish", description: "Publish an immutable artifact version with PM 153 entry and layout validation" })
+    ops.push(HostWireOpDesc { name: "artifacts.list", target: "artifacts", action: "list", description: "List persisted artifacts and current version metadata" })
+    ops.push(HostWireOpDesc { name: "artifacts.read", target: "artifacts", action: "read", description: "Read an immutable artifact version entry or companion file" })
+    ops.push(HostWireOpDesc { name: "attachments.put", target: "attachments", action: "put", description: "Store a bounded, media- and path-validated attachment under dataDir/attachments" })
+    ops.push(HostWireOpDesc { name: "attachments.get", target: "attachments", action: "get", description: "Retrieve a persisted attachment metadata record and payload" })
+    ops.push(HostWireOpDesc { name: "channels.create", target: "channels", action: "create", description: "Create a persisted messaging channel bound to a conversation" })
+    ops.push(HostWireOpDesc { name: "channels.list", target: "channels", action: "list", description: "List persisted messaging channels" })
+    ops.push(HostWireOpDesc { name: "channels.send", target: "channels", action: "send", description: "Send a channel message with idempotent clientMutationId dedup and live Wire broadcast" })
+    ops.push(HostWireOpDesc { name: "collab.mention", target: "collab", action: "mention", description: "Record an idempotent collaboration mention and route live channel:message events" })
+    ops.push(HostWireOpDesc { name: "pairing.createInvite", target: "pairing", action: "createInvite", description: "Issue a short-lived cryptographically random pairing invite" })
+    ops.push(HostWireOpDesc { name: "pairing.redeem", target: "pairing", action: "redeem", description: "Redeem a valid pairing invite to register a paired device and issue a scoped device token" })
+    ops.push(HostWireOpDesc { name: "pairing.revoke", target: "pairing", action: "revoke", description: "Revoke a pairing invite or paired device token immediately" })
+    ops.push(HostWireOpDesc { name: "pairing.status", target: "pairing", action: "status", description: "Return active pairing invites, paired devices, and relay/devbox pairing status" })
     ops
 }
 
@@ -1279,7 +1292,7 @@ pub fn host_api_dispatch_call(
     target: str,
     action: str,
     args_raw: str,
-) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let now_ms = api_now_ms()
     let args_bytes = api_str_bytes(args_raw)
     let args_cur = std.json.Cursor.new(args_bytes.view_of())
@@ -1345,6 +1358,9 @@ pub fn host_api_dispatch_call(
         let revoked = match try host_db_revoke_device(db, id, now_ms) {
             .Ok(v) => v,
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if (try host_subsystems_revoke_device_token(mut rt.subs, id, now_ms)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
         }
         let w = std.json.Writer.with_capacity(96)
         w.begin_object()
@@ -2177,8 +2193,9 @@ pub fn host_api_try_http(
     method: str,
     path: str,
     body: str,
+    auth_scopes: Option<Vec<str>>,
     mut out_events: Vec<HostWireOutboundEvent>,
-) -> Option<(u16, str, str)> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Option<(u16, str, str)> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if method == "GET" && path == "/api/v1/ops" {
         let ops = host_api_ops()
         let out = std.bytes.Bytes.with_capacity(1024)
@@ -2218,10 +2235,29 @@ pub fn host_api_try_http(
         .Some(("devices", "list"))
     } else if method == "POST" && path == "/api/v1/devices" {
         .Some(("devices", "register"))
+    } else if method == "GET" && path == "/api/v1/artifacts" {
+        .Some(("artifacts", "list"))
+    } else if method == "GET" && path == "/api/v1/channels" {
+        .Some(("channels", "list"))
+    } else if method == "GET" && path == "/api/v1/pairing/status" {
+        .Some(("pairing", "status"))
+    } else if method == "POST" && path == "/api/v1/pairing/redeem" {
+        .Some(("pairing", "redeem"))
     } else {
         .None
     }
     let .Some((target, action)) = route else { return .None }
+    if auth_scopes is .Some(scopes) {
+        if !(target == "pairing" && action == "redeem") && !host_subsystems_check_scope(scopes, target, action) {
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_bool("ok", false)
+            w.field_str("error", "device token scope does not permit $target.$action")
+            w.field_str("code", "insufficient_scope")
+            w.end_object()
+            return .Some((403u16, "Forbidden", w.finish()))
+        }
+    }
     let args = if method == "GET" { "{}" } else { body }
     match host_api_dispatch_call(db, mut rt, target, action, args) {
         .Ok { result_json, events } => {
@@ -2230,13 +2266,22 @@ pub fn host_api_try_http(
             }
             .Some((200u16, "OK", result_json))
         },
-        .Err { message, .. } => {
-            let w = std.json.Writer.with_capacity(128)
+        .Err { message, problem_code } => {
+            let (status, reason) = match problem_code {
+                .Some("rate_limited") => (429u16, "Too Many Requests"),
+                .Some("invalid_invite") => (401u16, "Unauthorized"),
+                .Some("invite_expired") | .Some("invite_revoked") | .Some("invite_exhausted") => (403u16, "Forbidden"),
+                _ => (400u16, "Bad Request"),
+            }
+            let w = std.json.Writer.with_capacity(160)
             w.begin_object()
             w.field_bool("ok", false)
             w.field_str("error", message)
+            if problem_code is .Some(code) {
+                w.field_str("code", code)
+            }
             w.end_object()
-            .Some((400u16, "Bad Request", w.finish()))
+            .Some((status, reason, w.finish()))
         },
     }
 }
@@ -2260,7 +2305,7 @@ priv fn api_fail_schedule(
 
 pub fn host_api_tick_schedules(
     db: SqliteDb, mut rt: HostRuntimeState, now_ms: i64, startup: bool,
-) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ServerError } {
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ServerError } {
     let failed = std.mem.replace(mut rt.failed_runs, [])
     for run in move failed {
         if api_fail_schedule(db, mut rt, run.id, run.reason, run.at) is .Some(err) {

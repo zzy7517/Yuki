@@ -44,6 +44,8 @@ priv struct HostHttpConn {
     ws_closing: bool
     ws_frag: HostWsFragmenter
     ws_subs: Map<str, str>
+    auth_device_id: Option<str>
+    auth_scopes: Option<Vec<str>>
     last_activity_ns: u64
 }
 
@@ -59,6 +61,8 @@ priv fn HostHttpConn.new(conn_id: u64, now_ns: u64) -> HostHttpConn {
         ws_closing: false,
         ws_frag: HostWsFragmenter.new(),
         ws_subs: Map.new(),
+        auth_device_id: .None,
+        auth_scopes: .None,
         last_activity_ns: now_ns,
     }
 }
@@ -497,9 +501,10 @@ priv fn host_dispatch_http(
     method: str,
     path: str,
     body: str,
+    auth_scopes: Option<Vec<str>>,
     mut out: std.bytes.Bytes,
     mut out_events: Vec<HostWireOutboundEvent>,
-) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if method == "GET" && path == "/up" {
         host_write_http_response(mut out, 200u16, "OK", "text/plain; charset=utf-8", "ok\n")
         return
@@ -595,7 +600,7 @@ priv fn host_dispatch_http(
         host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload)
         return
     }
-    if host_api_try_http(db, mut rt, method, path, body, mut out_events) is .Some((code, reason, payload)) {
+    if host_api_try_http(db, mut rt, method, path, body, auth_scopes, mut out_events) is .Some((code, reason, payload)) {
         host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload)
         return
     }
@@ -667,7 +672,7 @@ priv fn host_ws_handle_text(
     mut conn: HostHttpConn,
     text: str,
     mut out_events: Vec<HostWireOutboundEvent>,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let max_out = meta.ws_max_outbox_bytes
     let parsed = match try host_wire_decode_client_frame(text) {
         .Ok(f) => f,
@@ -731,6 +736,35 @@ priv fn host_ws_handle_text(
             true
         },
         .Call { target, action, args_raw, request_id } => {
+            // Enforce live device revocation & scope authorization for paired device tokens.
+            if conn.auth_device_id is .Some(dev_id) {
+                let check_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                if !host_subsystems_is_device_still_active(db, mut rt.subs, dev_id, check_now_ms) {
+                    if request_id is .Some(rid) {
+                        let reply = host_wire_encode_reply_err(
+                            rid,
+                            "paired device '$dev_id' has been revoked",
+                            .Some("device_revoked"),
+                        )
+                        let _ = host_ws_queue_text(mut conn.outbox, reply, max_out)
+                    } else {
+                        let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_error("device_revoked"), max_out)
+                    }
+                    host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "device_revoked")
+                    conn.ws_closing = true
+                    return true
+                }
+            }
+            if conn.auth_scopes is .Some(scopes) {
+                if !host_subsystems_check_scope(scopes, target, action) {
+                    let msg = "device token scope does not permit $target.$action"
+                    if request_id is .Some(rid) {
+                        let reply = host_wire_encode_reply_err(rid, msg, .Some("insufficient_scope"))
+                        return host_ws_queue_text(mut conn.outbox, reply, max_out)
+                    }
+                    return host_ws_queue_text(mut conn.outbox, host_wire_encode_error(msg), max_out)
+                }
+            }
             // Non-blocking async dispatch for `plugins.invoke` so slow plugins never stall HTTP/WS/PTY/ACP!
             if target == "plugins" && action == "invoke" {
                 match host_api_begin_plugin_invoke_ws(mut rt, args_raw, conn_fd, conn.conn_id, request_id.clone()) {
@@ -786,7 +820,7 @@ priv fn host_process_ws_frames(
     conn_fd: i32,
     mut conn: HostHttpConn,
     mut out_events: Vec<HostWireOutboundEvent>,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     loop {
         if conn.ws_closing {
             return true
@@ -840,7 +874,7 @@ priv fn host_try_handle_http(
     conn_fd: i32,
     mut conn: HostHttpConn,
     mut out_events: Vec<HostWireOutboundEvent>,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if conn.mode == .WebSocket {
         return host_process_ws_frames(db, mut rt, meta, conn_fd, mut conn, mut out_events)
     }
@@ -880,17 +914,37 @@ priv fn host_try_handle_http(
             return true
         },
     }
-    // Fail-closed Bearer token gate BEFORE routing or WebSocket upgrade (matches access.ts).
-    if !host_auth_check(headers_text, meta.auth_token, path) {
-        host_write_http_response(
-            mut conn.outbox,
-            401u16,
-            "Unauthorized",
-            "application/json; charset=utf-8",
-            host_json_error("unauthorized"),
-        )
-        conn.handled = true
-        return true
+    // Fail-closed Bearer token gate BEFORE routing or WebSocket upgrade (matches access.ts):
+    // - `host_auth_check` admits `/up` and valid master `--auth-token` (or loopback dev mode when `.None`).
+    // - `POST /api/v1/pairing/redeem` is explicitly public (rate-limited, single-use invite check inside handler).
+    // - Otherwise, fall back to constant-time verification of active scoped device tokens from `<data-dir>/pairing.sqlite`.
+    let is_public_redeem = method == "POST" && path == "/api/v1/pairing/redeem"
+    if !host_auth_check(headers_text, meta.auth_token, path) && !is_public_redeem {
+        let auth_ok = match host_extract_request_token(headers_text) {
+            .Some(cand) => {
+                let auth_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                match host_subsystems_verify_device_token(db, mut rt.subs, cand, auth_now_ms) {
+                    .Some((dev_id, scopes)) => {
+                        conn.auth_device_id = .Some(dev_id)
+                        conn.auth_scopes = .Some(scopes)
+                        true
+                    },
+                    .None => false,
+                }
+            },
+            .None => false,
+        }
+        if !auth_ok {
+            host_write_http_response(
+                mut conn.outbox,
+                401u16,
+                "Unauthorized",
+                "application/json; charset=utf-8",
+                host_json_error("unauthorized"),
+            )
+            conn.handled = true
+            return true
+        }
     }
 
     // Check RFC 6455 WebSocket upgrade on `/ws` or `/wire`.
@@ -973,9 +1027,28 @@ priv fn host_try_handle_http(
     let body_bytes = std.bytes.Bytes.with_capacity(content_len)
     if content_len > 0 {
         body_bytes.push_bytes(conn.inbox.view_range(body_start, body_start + content_len))
+        if !host_is_valid_utf8(body_bytes.view_of()) {
+            host_write_http_response(
+                mut conn.outbox,
+                400u16,
+                "Bad Request",
+                "application/json; charset=utf-8",
+                host_json_error("invalid UTF-8 in HTTP request body"),
+            )
+            conn.handled = true
+            return true
+        }
     }
     let body_text = body_bytes.into_str_lossy()
-    host_dispatch_http(db, mut rt, meta, method, path, body_text, mut conn.outbox, mut out_events)
+    let req_scopes: Option<Vec<str>> = match conn.auth_scopes {
+        .Some(s) => {
+            let copy: Vec<str> = Vec.with_capacity(s.len())
+            for i in 0..s.len() { copy.push(s[i].clone()) }
+            .Some(copy)
+        },
+        .None => .None,
+    }
+    host_dispatch_http(db, mut rt, meta, method, path, body_text, req_scopes, mut conn.outbox, mut out_events)
     conn.handled = true
     true
 }
@@ -1109,6 +1182,7 @@ pub fn host_boot_server(
     std.sys.Signals,
     std.sys.Env,
     std.sys.Process,
+    std.sys.Random,
     std.sys.Stdio,
 } fails { ServerError } {
     let sqlite_ver = host_require_product_sqlite()?
@@ -1569,6 +1643,7 @@ pub fn host_run_cli(
     std.sys.Signals,
     std.sys.Env,
     std.sys.Process,
+    std.sys.Random,
     std.sys.Stdio,
 } {
     let data_dir = ""

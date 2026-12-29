@@ -3791,3 +3791,719 @@ pub fn host_db_claim_schedule_run(
         }
     }?
 }
+
+// ============================================================================
+// Wave 8 N7 Client Wire Ops SQLite Helpers (Artifacts, Attachments, Channels/Collab, Pairing)
+// Uses ONLY real 84-migration `yuki.sqlite` tables (`artifact`, `artifact_version`,
+// `attachment`, `channel`, `message`, `mutation_dedup`, `paired_device`) — ZERO extra DDL!
+// ============================================================================
+
+/// Returns `true` if `project_id` exists and is not deleted in `project`.
+pub fn host_db_project_exists(db: SqliteDb, project_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT 1 FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, project_id)?
+    stmt.step()? is .Row
+}
+
+/// Returns `true` if `task_id` exists in `task`.
+pub fn host_db_task_exists(db: SqliteDb, task_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT 1 FROM task WHERE id = ?1 LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    stmt.step()? is .Row
+}
+
+/// Returns `true` if `conversation_id` exists and is not deleted in `conversation`.
+pub fn host_db_conversation_exists(db: SqliteDb, conversation_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT 1 FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, conversation_id)?
+    stmt.step()? is .Row
+}
+
+/// Returns `true` if `device_id` exists in `paired_device` and has NOT been revoked.
+pub fn host_db_is_device_active(db: SqliteDb, device_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT 1 FROM paired_device WHERE id = ?1 AND revoked_at IS NULL LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, device_id)?
+    stmt.step()? is .Row
+}
+
+/// Persisted header row from `artifact` (migration 0063).
+pub struct HostArtifactRow {
+    pub id: str
+    pub title: str
+    pub kind: str
+    pub current_version: i64
+    pub project_id: Option<str>
+    pub task_id: Option<str>
+    pub conversation_id: Option<str>
+    pub created_by_kind: str
+    pub created_by_agent: Option<str>
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Persisted immutable snapshot row from `artifact_version` (migrations 0063 + 0074).
+pub struct HostArtifactVersionRow {
+    pub artifact_id: str
+    pub version: i64
+    pub filename: str
+    pub content_type: str
+    pub size: i64
+    pub sha256: str
+    pub summary: str
+    pub created_by_kind: str
+    pub created_by_agent: Option<str>
+    pub files_json: str
+    pub created_at: i64
+}
+
+/// Named parameters for creating a new `artifact` + immutable `v1` row atomically.
+pub struct HostCreateArtifactV1Input {
+    pub id: str
+    pub title: str
+    pub kind: str
+    pub project_id: Option<str>
+    pub task_id: Option<str>
+    pub conversation_id: Option<str>
+    pub created_by_kind: str
+    pub created_by_agent: Option<str>
+    pub filename: str
+    pub content_type: str
+    pub size: i64
+    pub sha256: str
+    pub summary: str
+    pub files_json: str
+    pub at: i64
+}
+
+/// Named parameters for appending immutable `version = current_version + 1` to an existing `artifact`.
+pub struct HostPublishArtifactVersionInput {
+    pub artifact_id: str
+    pub expected_version: i64
+    pub title: Option<str>
+    pub filename: str
+    pub content_type: str
+    pub size: i64
+    pub sha256: str
+    pub summary: str
+    pub created_by_kind: str
+    pub created_by_agent: Option<str>
+    pub files_json: str
+    pub at: i64
+}
+
+priv fn host_db_read_artifact_row(stmt: SqliteStmt) -> HostArtifactRow needs { SqliteFfi } fails { ServerError } {
+    HostArtifactRow {
+        id: stmt.column_text(0)?,
+        title: stmt.column_text(1)?,
+        kind: stmt.column_text(2)?,
+        current_version: stmt.column_i64(3),
+        project_id: stmt.column_text_opt(4)?,
+        task_id: stmt.column_text_opt(5)?,
+        conversation_id: stmt.column_text_opt(6)?,
+        created_by_kind: stmt.column_text(7)?,
+        created_by_agent: stmt.column_text_opt(8)?,
+        created_at: stmt.column_i64(9),
+        updated_at: stmt.column_i64(10),
+    }
+}
+
+priv fn host_db_read_artifact_version_row(stmt: SqliteStmt) -> HostArtifactVersionRow needs { SqliteFfi } fails { ServerError } {
+    HostArtifactVersionRow {
+        artifact_id: stmt.column_text(0)?,
+        version: stmt.column_i64(1),
+        filename: stmt.column_text(2)?,
+        content_type: stmt.column_text(3)?,
+        size: stmt.column_i64(4),
+        sha256: stmt.column_text(5)?,
+        summary: stmt.column_text(6)?,
+        created_by_kind: stmt.column_text(7)?,
+        created_by_agent: stmt.column_text_opt(8)?,
+        files_json: stmt.column_text(9)?,
+        created_at: stmt.column_i64(10),
+    }
+}
+
+/// Reads a single non-deleted `artifact` row by `id`.
+pub fn host_db_get_artifact(
+    db: SqliteDb,
+    artifact_id: str,
+) -> Option<HostArtifactRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, title, kind, current_version, project_id, task_id, conversation_id,
+                created_by_kind, created_by_agent, created_at, updated_at
+         FROM artifact WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, artifact_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(host_db_read_artifact_row(stmt)?),
+    }
+}
+
+/// Reads a single immutable `artifact_version` row for `(artifact_id, version)`.
+pub fn host_db_get_artifact_version(
+    db: SqliteDb,
+    artifact_id: str,
+    version: i64,
+) -> Option<HostArtifactVersionRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT artifact_id, version, filename, content_type, size, sha256, summary,
+                created_by_kind, created_by_agent, files, created_at
+         FROM artifact_version WHERE artifact_id = ?1 AND version = ?2 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, artifact_id)?
+    stmt.bind_i64(2, version)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(host_db_read_artifact_version_row(stmt)?),
+    }
+}
+
+/// Lists non-deleted `artifact` rows matching optional scope filters.
+pub fn host_db_list_artifacts(
+    db: SqliteDb,
+    project_id: Option<str>,
+    task_id: Option<str>,
+    conversation_id: Option<str>,
+    kind: Option<str>,
+) -> Vec<HostArtifactRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, title, kind, current_version, project_id, task_id, conversation_id,
+                created_by_kind, created_by_agent, created_at, updated_at
+         FROM artifact
+         WHERE deleted_at IS NULL
+           AND (?1 IS NULL OR project_id = ?1)
+           AND (?2 IS NULL OR task_id = ?2)
+           AND (?3 IS NULL OR conversation_id = ?3)
+           AND (?4 IS NULL OR kind = ?4)
+         ORDER BY updated_at DESC, id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    match project_id {
+        .Some(v) if !v.is_empty() => stmt.bind_text(1, v)?,
+        _ => stmt.bind_null(1)?,
+    }
+    match task_id {
+        .Some(v) if !v.is_empty() => stmt.bind_text(2, v)?,
+        _ => stmt.bind_null(2)?,
+    }
+    match conversation_id {
+        .Some(v) if !v.is_empty() => stmt.bind_text(3, v)?,
+        _ => stmt.bind_null(3)?,
+    }
+    match kind {
+        .Some(v) if !v.is_empty() => stmt.bind_text(4, v)?,
+        _ => stmt.bind_null(4)?,
+    }
+    let out: Vec<HostArtifactRow> = []
+    while stmt.step()? is .Row {
+        out.push(host_db_read_artifact_row(stmt)?)
+    }
+    out
+}
+
+/// Atomically creates `artifact` + immutable `artifact_version` v1.
+pub fn host_db_create_artifact_v1(
+    db: SqliteDb,
+    inp: HostCreateArtifactV1Input,
+) -> (HostArtifactRow, HostArtifactVersionRow) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let ins_a = db.prepare(
+            "INSERT INTO artifact (
+               id, title, kind, current_version, project_id, task_id, conversation_id,
+               created_by_kind, created_by_agent, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?9);",
+        )?
+        defer ins_a.finalize_quiet()
+        ins_a.bind_text(1, inp.id)?
+        ins_a.bind_text(2, inp.title)?
+        ins_a.bind_text(3, inp.kind)?
+        match inp.project_id {
+            .Some(v) if !v.is_empty() => ins_a.bind_text(4, v)?,
+            _ => ins_a.bind_null(4)?,
+        }
+        match inp.task_id {
+            .Some(v) if !v.is_empty() => ins_a.bind_text(5, v)?,
+            _ => ins_a.bind_null(5)?,
+        }
+        match inp.conversation_id {
+            .Some(v) if !v.is_empty() => ins_a.bind_text(6, v)?,
+            _ => ins_a.bind_null(6)?,
+        }
+        ins_a.bind_text(7, inp.created_by_kind)?
+        match inp.created_by_agent {
+            .Some(v) if !v.is_empty() => ins_a.bind_text(8, v)?,
+            _ => ins_a.bind_null(8)?,
+        }
+        ins_a.bind_i64(9, inp.at)?
+        let _ = ins_a.step()?
+
+        let ins_v = db.prepare(
+            "INSERT INTO artifact_version (
+               artifact_id, version, filename, content_type, size, sha256, summary,
+               created_by_kind, created_by_agent, conversation_id, files, capabilities, created_at
+             ) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '[]', ?11);",
+        )?
+        defer ins_v.finalize_quiet()
+        ins_v.bind_text(1, inp.id)?
+        ins_v.bind_text(2, inp.filename)?
+        ins_v.bind_text(3, inp.content_type)?
+        ins_v.bind_i64(4, inp.size)?
+        ins_v.bind_text(5, inp.sha256)?
+        ins_v.bind_text(6, inp.summary)?
+        ins_v.bind_text(7, inp.created_by_kind)?
+        match inp.created_by_agent {
+            .Some(v) if !v.is_empty() => ins_v.bind_text(8, v)?,
+            _ => ins_v.bind_null(8)?,
+        }
+        match inp.conversation_id {
+            .Some(v) if !v.is_empty() => ins_v.bind_text(9, v)?,
+            _ => ins_v.bind_null(9)?,
+        }
+        ins_v.bind_text(10, inp.files_json)?
+        ins_v.bind_i64(11, inp.at)?
+        let _ = ins_v.step()?
+    }?
+    let a = match host_db_get_artifact(db, inp.id)? {
+        .Some(r) => r,
+        .None => fail ServerError.Assertion { detail: "artifact '${inp.id}' missing after insert" },
+    }
+    let v = match host_db_get_artifact_version(db, inp.id, 1)? {
+        .Some(r) => r,
+        .None => fail ServerError.Assertion { detail: "artifact '${inp.id}' v1 missing after insert" },
+    }
+    (a, v)
+}
+
+/// Atomically publishes immutable version `expected_version + 1` of an existing artifact.
+/// Fails with `version_conflict` if `current_version != expected_version` inside the transaction.
+pub fn host_db_publish_artifact_version(
+    db: SqliteDb,
+    inp: HostPublishArtifactVersionInput,
+) -> (HostArtifactRow, HostArtifactVersionRow) needs { SqliteFfi } fails { ServerError } {
+    let next_ver = inp.expected_version + 1
+    db.with_transaction() {
+        let cur_row = match host_db_get_artifact(db, inp.artifact_id)? {
+            .Some(r) => r,
+            .None => fail ServerError.InvalidArg { detail: "artifact_not_found: ${inp.artifact_id}" },
+        }
+        if cur_row.current_version != inp.expected_version {
+            fail ServerError.InvalidArg {
+                detail: "version_conflict: expected ${inp.expected_version}, current ${cur_row.current_version}",
+            }
+        }
+        let ins_v = db.prepare(
+            "INSERT INTO artifact_version (
+               artifact_id, version, filename, content_type, size, sha256, summary,
+               created_by_kind, created_by_agent, conversation_id, files, capabilities, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '[]', ?12);",
+        )?
+        defer ins_v.finalize_quiet()
+        ins_v.bind_text(1, inp.artifact_id)?
+        ins_v.bind_i64(2, next_ver)?
+        ins_v.bind_text(3, inp.filename)?
+        ins_v.bind_text(4, inp.content_type)?
+        ins_v.bind_i64(5, inp.size)?
+        ins_v.bind_text(6, inp.sha256)?
+        ins_v.bind_text(7, inp.summary)?
+        ins_v.bind_text(8, inp.created_by_kind)?
+        match inp.created_by_agent {
+            .Some(v) if !v.is_empty() => ins_v.bind_text(9, v)?,
+            _ => ins_v.bind_null(9)?,
+        }
+        match cur_row.conversation_id {
+            .Some(v) if !v.is_empty() => ins_v.bind_text(10, v)?,
+            _ => ins_v.bind_null(10)?,
+        }
+        ins_v.bind_text(11, inp.files_json)?
+        ins_v.bind_i64(12, inp.at)?
+        let _ = ins_v.step()?
+
+        let next_title = match inp.title {
+            .Some(t) if !t.is_empty() => t,
+            _ => cur_row.title,
+        }
+        let upd = db.prepare(
+            "UPDATE artifact SET title = ?1, current_version = ?2, updated_at = ?3 WHERE id = ?4;",
+        )?
+        defer upd.finalize_quiet()
+        upd.bind_text(1, next_title)?
+        upd.bind_i64(2, next_ver)?
+        upd.bind_i64(3, inp.at)?
+        upd.bind_text(4, inp.artifact_id)?
+        let _ = upd.step()?
+    }?
+    let a = match host_db_get_artifact(db, inp.artifact_id)? {
+        .Some(r) => r,
+        .None => fail ServerError.Assertion { detail: "artifact '${inp.artifact_id}' missing after publish" },
+    }
+    let v = match host_db_get_artifact_version(db, inp.artifact_id, next_ver)? {
+        .Some(r) => r,
+        .None => fail ServerError.Assertion { detail: "artifact '${inp.artifact_id}' v$next_ver missing after publish" },
+    }
+    (a, v)
+}
+
+/// Persisted metadata row from `attachment` (migration 0014).
+pub struct HostAttachmentRow {
+    pub id: str
+    pub conversation_id: Option<str>
+    pub task_id: Option<str>
+    pub name: str
+    pub content_type: str
+    pub size: i64
+    pub sha256: str
+    pub sent: bool
+    pub created_at: i64
+}
+
+/// Named parameters for inserting a row into `attachment`.
+pub struct HostPutAttachmentInput {
+    pub id: str
+    pub conversation_id: Option<str>
+    pub task_id: Option<str>
+    pub name: str
+    pub content_type: str
+    pub size: i64
+    pub sha256: str
+    pub sent: bool
+    pub at: i64
+}
+
+/// Inserts a new `attachment` metadata row in `yuki.sqlite`.
+pub fn host_db_put_attachment(
+    db: SqliteDb,
+    inp: HostPutAttachmentInput,
+) -> HostAttachmentRow needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "INSERT INTO attachment (id, conversation_id, task_id, name, content_type, size, sha256, sent, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, inp.id)?
+    match inp.conversation_id {
+        .Some(v) if !v.is_empty() => stmt.bind_text(2, v)?,
+        _ => stmt.bind_null(2)?,
+    }
+    match inp.task_id {
+        .Some(v) if !v.is_empty() => stmt.bind_text(3, v)?,
+        _ => stmt.bind_null(3)?,
+    }
+    stmt.bind_text(4, inp.name)?
+    stmt.bind_text(5, inp.content_type)?
+    stmt.bind_i64(6, inp.size)?
+    stmt.bind_text(7, inp.sha256)?
+    stmt.bind_i64(8, if inp.sent { 1 } else { 0 })?
+    stmt.bind_i64(9, inp.at)?
+    let _ = stmt.step()?
+    HostAttachmentRow {
+        id: inp.id.clone(),
+        conversation_id: match inp.conversation_id { .Some(v) => .Some(v.clone()), .None => .None },
+        task_id: match inp.task_id { .Some(v) => .Some(v.clone()), .None => .None },
+        name: inp.name.clone(),
+        content_type: inp.content_type.clone(),
+        size: inp.size,
+        sha256: inp.sha256.clone(),
+        sent: inp.sent,
+        created_at: inp.at,
+    }
+}
+
+/// Reads a single `attachment` metadata row by `id`.
+pub fn host_db_get_attachment(
+    db: SqliteDb,
+    id: str,
+) -> Option<HostAttachmentRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, conversation_id, task_id, name, content_type, size, sha256, sent, created_at
+         FROM attachment WHERE id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(HostAttachmentRow {
+            id: stmt.column_text(0)?,
+            conversation_id: stmt.column_text_opt(1)?,
+            task_id: stmt.column_text_opt(2)?,
+            name: stmt.column_text(3)?,
+            content_type: stmt.column_text(4)?,
+            size: stmt.column_i64(5),
+            sha256: stmt.column_text(6)?,
+            sent: stmt.column_i64(7) != 0,
+            created_at: stmt.column_i64(8),
+        }),
+    }
+}
+
+/// Persisted `channel` row (migrations 0018 + 0035). Never exposes secret `token` or `app_key`.
+pub struct HostChannelRow {
+    pub id: str
+    pub platform: str
+    pub name: str
+    pub conversation_id: str
+    pub allowed_senders_json: str
+    pub enabled: bool
+    pub mirror: bool
+    pub status: str
+    pub last_message_at: Option<i64>
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Named parameters for inserting a `channel` row.
+pub struct HostCreateChannelInput {
+    pub id: str
+    pub platform: str
+    pub name: str
+    pub conversation_id: str
+    pub allowed_senders_json: str
+    pub enabled: bool
+    pub mirror: bool
+    pub token: str
+    pub app_key: Option<str>
+    pub at: i64
+}
+
+priv fn host_db_read_channel_row(stmt: SqliteStmt) -> HostChannelRow needs { SqliteFfi } fails { ServerError } {
+    HostChannelRow {
+        id: stmt.column_text(0)?,
+        platform: stmt.column_text(1)?,
+        name: stmt.column_text(2)?,
+        conversation_id: stmt.column_text(3)?,
+        allowed_senders_json: stmt.column_text(4)?,
+        enabled: stmt.column_i64(5) != 0,
+        mirror: stmt.column_i64(6) != 0,
+        status: stmt.column_text(7)?,
+        last_message_at: stmt.column_i64_opt(8)?,
+        created_at: stmt.column_i64(9),
+        updated_at: stmt.column_i64(10),
+    }
+}
+
+/// Inserts a new `channel` row into `yuki.sqlite`.
+pub fn host_db_create_channel(
+    db: SqliteDb,
+    inp: HostCreateChannelInput,
+) -> HostChannelRow needs { SqliteFfi } fails { ServerError } {
+    let status = if inp.enabled { "active" } else { "disabled" }
+    let stmt = db.prepare(
+        "INSERT INTO channel (
+           id, platform, name, conversation_id, allowed_senders, enabled, token, app_key,
+           mirror, status, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11);",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, inp.id)?
+    stmt.bind_text(2, inp.platform)?
+    stmt.bind_text(3, inp.name)?
+    stmt.bind_text(4, inp.conversation_id)?
+    stmt.bind_text(5, inp.allowed_senders_json)?
+    stmt.bind_i64(6, if inp.enabled { 1 } else { 0 })?
+    stmt.bind_text(7, inp.token)?
+    match inp.app_key {
+        .Some(k) if !k.is_empty() => stmt.bind_text(8, k)?,
+        _ => stmt.bind_null(8)?,
+    }
+    stmt.bind_i64(9, if inp.mirror { 1 } else { 0 })?
+    stmt.bind_text(10, status)?
+    stmt.bind_i64(11, inp.at)?
+    let _ = stmt.step()?
+    HostChannelRow {
+        id: inp.id.clone(),
+        platform: inp.platform.clone(),
+        name: inp.name.clone(),
+        conversation_id: inp.conversation_id.clone(),
+        allowed_senders_json: inp.allowed_senders_json.clone(),
+        enabled: inp.enabled,
+        mirror: inp.mirror,
+        status,
+        last_message_at: .None,
+        created_at: inp.at,
+        updated_at: inp.at,
+    }
+}
+
+/// Reads a single `channel` row by `id`.
+pub fn host_db_get_channel(
+    db: SqliteDb,
+    channel_id: str,
+) -> Option<HostChannelRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, platform, name, conversation_id, allowed_senders, enabled, mirror,
+                status, last_message_at, created_at, updated_at
+         FROM channel WHERE id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, channel_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(host_db_read_channel_row(stmt)?),
+    }
+}
+
+/// Lists `channel` rows filtered by optional `conversation_id` and `platform`.
+pub fn host_db_list_channels(
+    db: SqliteDb,
+    conversation_id: Option<str>,
+    platform: Option<str>,
+) -> Vec<HostChannelRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, platform, name, conversation_id, allowed_senders, enabled, mirror,
+                status, last_message_at, created_at, updated_at
+         FROM channel
+         WHERE (?1 IS NULL OR conversation_id = ?1)
+           AND (?2 IS NULL OR platform = ?2)
+         ORDER BY created_at ASC, id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    match conversation_id {
+        .Some(v) if !v.is_empty() => stmt.bind_text(1, v)?,
+        _ => stmt.bind_null(1)?,
+    }
+    match platform {
+        .Some(v) if !v.is_empty() => stmt.bind_text(2, v)?,
+        _ => stmt.bind_null(2)?,
+    }
+    let out: Vec<HostChannelRow> = []
+    while stmt.step()? is .Row {
+        out.push(host_db_read_channel_row(stmt)?)
+    }
+    out
+}
+
+/// Outcome of an idempotent `channels.send` or `collab.mention` transaction.
+pub enum HostIdempotentMessageResult {
+    Inserted { message_id: str, seq: i64 }
+    Deduplicated { response_json: str }
+    Conflict
+}
+
+/// Named parameters for inserting a channel message or collab mention with `mutation_dedup` idempotency.
+pub struct HostIdempotentMessageInput {
+    pub dedup_id: str
+    pub op: str
+    pub payload_hash: str
+    pub conversation_id: str
+    pub channel_id: Option<str>
+    pub message_id: str
+    pub kind: str
+    pub author: str
+    pub agent_id: Option<str>
+    pub text: str
+    pub mentions_json: str
+    pub data_json: str
+    pub at: i64
+}
+
+/// Atomically deduplicates via `mutation_dedup` (T10 invariant) and appends one `message` row
+/// + increments `conversation.last_seq` + updates `channel.last_message_at` (when bound to a channel).
+pub fn host_db_insert_idempotent_message(
+    db: SqliteDb,
+    inp: HostIdempotentMessageInput,
+) -> HostIdempotentMessageResult needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let existing_hash: Option<str> = .None
+        let existing_resp: Option<str> = .None
+        {
+            let sel = db.prepare("SELECT payload_hash, response_json FROM mutation_dedup WHERE id = ?1 LIMIT 1;")?
+            defer sel.finalize_quiet()
+            sel.bind_text(1, inp.dedup_id)?
+            if sel.step()? is .Row {
+                existing_hash = .Some(sel.column_text(0)?)
+                existing_resp = .Some(sel.column_text(1)?)
+            }
+        }
+        if existing_hash is .Some(prev_hash) {
+            if prev_hash != inp.payload_hash {
+                return .Conflict
+            }
+            return .Deduplicated { response_json: existing_resp ?? "{}" }
+        }
+
+        let next_seq: i64 = {
+            let csel = db.prepare("SELECT last_seq FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
+            defer csel.finalize_quiet()
+            csel.bind_text(1, inp.conversation_id)?
+            match csel.step()? {
+                .Row => csel.column_i64(0) + 1,
+                .Done => fail ServerError.InvalidArg { detail: "conversation '${inp.conversation_id}' not found" },
+            }
+        }
+
+        let ins_m = db.prepare(
+            "INSERT INTO message (
+               id, conversation_id, seq, kind, author, agent_id, text, status, mentions, data, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'done', ?8, ?9, ?10, ?10);",
+        )?
+        defer ins_m.finalize_quiet()
+        ins_m.bind_text(1, inp.message_id)?
+        ins_m.bind_text(2, inp.conversation_id)?
+        ins_m.bind_i64(3, next_seq)?
+        ins_m.bind_text(4, inp.kind)?
+        ins_m.bind_text(5, inp.author)?
+        match inp.agent_id {
+            .Some(v) if !v.is_empty() => ins_m.bind_text(6, v)?,
+            _ => ins_m.bind_null(6)?,
+        }
+        ins_m.bind_text(7, inp.text)?
+        ins_m.bind_text(8, inp.mentions_json)?
+        ins_m.bind_text(9, inp.data_json)?
+        ins_m.bind_i64(10, inp.at)?
+        let _ = ins_m.step()?
+
+        let upd_c = db.prepare("UPDATE conversation SET last_seq = ?1, updated_at = ?2 WHERE id = ?3;")?
+        defer upd_c.finalize_quiet()
+        upd_c.bind_i64(1, next_seq)?
+        upd_c.bind_i64(2, inp.at)?
+        upd_c.bind_text(3, inp.conversation_id)?
+        let _ = upd_c.step()?
+
+        if inp.channel_id is .Some(cid) {
+            if !cid.is_empty() {
+                let upd_ch = db.prepare("UPDATE channel SET last_message_at = ?1, updated_at = ?1 WHERE id = ?2;")?
+                defer upd_ch.finalize_quiet()
+                upd_ch.bind_i64(1, inp.at)?
+                upd_ch.bind_text(2, cid)?
+                let _ = upd_ch.step()?
+            }
+        }
+
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("messageId", inp.message_id)
+        w.field_str("conversationId", inp.conversation_id)
+        if inp.channel_id is .Some(cid) {
+            if !cid.is_empty() {
+                w.field_str("channelId", cid)
+            }
+        }
+        w.field_i64("seq", next_seq)
+        w.field_str("kind", inp.kind)
+        w.field_str("author", inp.author)
+        w.field_i64("createdAt", inp.at)
+        w.end_object()
+        let resp_json = w.finish()
+
+        let ins_d = db.prepare(
+            "INSERT INTO mutation_dedup (id, op, payload_hash, response_json, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+        )?
+        defer ins_d.finalize_quiet()
+        ins_d.bind_text(1, inp.dedup_id)?
+        ins_d.bind_text(2, inp.op)?
+        ins_d.bind_text(3, inp.payload_hash)?
+        ins_d.bind_text(4, resp_json)?
+        ins_d.bind_i64(5, inp.at)?
+        ins_d.bind_i64(6, inp.at + 86_400_000)?
+        let _ = ins_d.step()?
+
+        .Inserted { message_id: inp.message_id.clone(), seq: next_seq }
+    }?
+}

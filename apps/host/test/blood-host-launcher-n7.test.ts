@@ -95,6 +95,19 @@ const EXPECTED_HONEST_OPS: readonly string[] = [
   "settings.get",
   "settings.set",
   "workspaces.status",
+  "artifacts.publish",
+  "artifacts.list",
+  "artifacts.read",
+  "attachments.put",
+  "attachments.get",
+  "channels.create",
+  "channels.list",
+  "channels.send",
+  "collab.mention",
+  "pairing.createInvite",
+  "pairing.redeem",
+  "pairing.revoke",
+  "pairing.status",
 ];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -419,7 +432,7 @@ const liveDescribe = hasBloodBin || requireBloodBin ? describe : describe.skip;
 liveDescribe(
   "N7 Standalone Blood Host Launcher — Live E2E (yuki-server host)",
   () => {
-    it("boots standalone yuki-server host, serves /up + 47 honest WS hello.ops, and shuts down cleanly with 0 orphans", async () => {
+    it("boots standalone yuki-server host, serves /up + 60 honest WS hello.ops, and shuts down cleanly with 0 orphans", async () => {
       if (!hasBloodBin) {
         throw new Error(
           `YUKI_REQUIRE_BLOOD_BIN=1 but binary missing at ${bloodServerBin}`,
@@ -473,7 +486,7 @@ liveDescribe(
         }),
       ).rejects.toThrow(/401/u);
 
-      // 3. Authenticated `/ws` `hello` advertises exact 47 honest ops.
+      // 3. Authenticated `/ws` `hello` advertises exact 60 honest ops.
       const helloFrame = await new Promise<Record<string, unknown>>(
         (resolve, reject) => {
           const ws = new WebSocket(host.wsUrl, {
@@ -520,7 +533,7 @@ liveDescribe(
         isRecord(entry) && typeof entry.name === "string" ? entry.name : "",
       );
       expect(opNames).toEqual(EXPECTED_HONEST_OPS);
-      expect(opNames.length).toBe(47);
+      expect(opNames.length).toBe(60);
 
       // 4. Clean `SIGTERM` shutdown with 0 orphans & listener cleanup.
       const exit = await host.stop();

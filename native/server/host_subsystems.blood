@@ -29,6 +29,15 @@ priv const HOST_MAX_OPEN_PTYS: u64 = 16
 priv const HOST_PTY_MAX_WRITE_BUF_BYTES: u64 = 262_144
 priv const HOST_MAX_PENDING_PLUGIN_INVOKES: u64 = 32
 priv const HOST_PLUGIN_MAX_TIMEOUT_MS: u64 = 30_000
+priv const HOST_ARTIFACT_MAX_ENTRY_BYTES: u64 = 524_288
+priv const HOST_ARTIFACT_MAX_PACKAGE_BYTES: u64 = 67_108_864
+priv const HOST_ATTACHMENT_MAX_BYTES: u64 = 524_288
+priv const HOST_CHANNEL_MAX_TEXT_BYTES: u64 = 65_536
+priv const HOST_PAIRING_MIN_TTL_MS: u64 = 50
+priv const HOST_PAIRING_MAX_TTL_MS: u64 = 3_600_000
+priv const HOST_PAIRING_DEFAULT_TTL_MS: u64 = 300_000
+priv const HOST_PAIRING_RATE_WINDOW_MS: i64 = 60_000
+priv const HOST_PAIRING_MAX_FAILS_PER_WINDOW: u64 = 8
 
 /// Deferred WebSocket Wire reply produced by non-blocking in-process async calls (e.g. `plugins.invoke`).
 pub struct HostDeferredWsReply {
@@ -74,6 +83,8 @@ pub struct HostSubsystemsState {
     priv mem_db: Vec<SqliteDb>
     priv lib_db: Vec<SqliteDb>
     priv ext_db: Vec<SqliteDb>
+    priv pairing_db: Vec<SqliteDb>
+    priv pairing_fail_times: Vec<i64>
     priv ext_host: Vec<ExtServeHost>
     priv pending_plugin_invokes: Vec<HostPendingPluginWsInvoke>
     priv ptys: Vec<HostLivePty>
@@ -100,6 +111,8 @@ pub fn HostSubsystemsState.new(
         mem_db: [],
         lib_db: [],
         ext_db: [],
+        pairing_db: [],
+        pairing_fail_times: [],
         ext_host: [],
         pending_plugin_invokes: [],
         ptys: [],
@@ -2519,6 +2532,2649 @@ priv fn subs_handle_workspaces_status(
 }
 
 // ============================================================================
+// Wave 8: Artifacts (PM 153), Attachments, Channels/Collab, & Pairing Tokens
+// ============================================================================
+
+priv fn subs_is_safe_id(s: str, max_len: u64) -> bool {
+    if s.is_empty() || s.len() > max_len {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn subs_is_valid_mime(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 {
+        return false
+    }
+    let slash_pos: Option<u64> = .None
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '/' {
+            if slash_pos.is_some() {
+                return false
+            }
+            slash_pos = .Some(i)
+            continue
+        }
+        if c == ';' {
+            // Allow parameters like `; charset=utf-8` after type/subtype, rejecting controls.
+            if slash_pos.is_none() {
+                return false
+            }
+            for j in i..s.len() {
+                let p = s.byte(j)
+                if p < 0x20u8 || p == 0x7Fu8 {
+                    return false
+                }
+            }
+            break
+        }
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '+'
+            || c == '.'
+            || c == '_'
+        if !ok {
+            return false
+        }
+    }
+    match slash_pos {
+        .Some(pos) => pos > 0 && pos + 1 < s.len(),
+        .None => false,
+    }
+}
+
+priv fn subs_mime_essence(ct: str) -> str {
+    let end = ct.len()
+    for i in 0..ct.len() {
+        if ct.byte(i) == ';' {
+            end = i
+            break
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        let c = ct.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    out.into_str_lossy().trim()
+}
+
+priv fn subs_bytes_magic(b: [u8], off: u64, tag: [u8]) -> bool {
+    if off + tag.len() > b.len() {
+        return false
+    }
+    for i in 0..tag.len() {
+        if b[off + i] != tag[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn subs_bytes_has_nul(b: [u8]) -> bool {
+    for i in 0..b.len() {
+        if b[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates binary media magic headers (matching `native/core/image.blood::signature`)
+/// and strict UTF-8 / NUL-free checks for text & JSON payloads.
+priv fn subs_validate_media_payload(content_type: str, data: [u8]) -> Result<(), str> {
+    let ess = subs_mime_essence(content_type)
+    if ess == "image/png" {
+        if !subs_bytes_magic(data, 0, b"\x89PNG\r\n\x1a\n") {
+            return .Err("invalid image/png magic header")
+        }
+        return .Ok(())
+    }
+    if ess == "image/jpeg" {
+        if !subs_bytes_magic(data, 0, b"\xff\xd8\xff") {
+            return .Err("invalid image/jpeg magic header")
+        }
+        return .Ok(())
+    }
+    if ess == "image/gif" {
+        if !(subs_bytes_magic(data, 0, b"GIF87a") || subs_bytes_magic(data, 0, b"GIF89a")) {
+            return .Err("invalid image/gif magic header")
+        }
+        return .Ok(())
+    }
+    if ess == "image/webp" {
+        if !(subs_bytes_magic(data, 0, b"RIFF") && subs_bytes_magic(data, 8, b"WEBP")) {
+            return .Err("invalid image/webp magic header")
+        }
+        return .Ok(())
+    }
+    if ess == "application/pdf" {
+        if !subs_bytes_magic(data, 0, b"%PDF-") {
+            return .Err("invalid application/pdf magic header")
+        }
+        return .Ok(())
+    }
+    if ess == "audio/wav" {
+        if !(subs_bytes_magic(data, 0, b"RIFF") && subs_bytes_magic(data, 8, b"WAVE")) {
+            return .Err("invalid audio/wav magic header")
+        }
+        return .Ok(())
+    }
+    if ess == "audio/ogg" {
+        if !subs_bytes_magic(data, 0, b"OggS") {
+            return .Err("invalid audio/ogg magic header")
+        }
+        return .Ok(())
+    }
+    if ess == "audio/flac" {
+        if !subs_bytes_magic(data, 0, b"fLaC") {
+            return .Err("invalid audio/flac magic header")
+        }
+        return .Ok(())
+    }
+    if ess.starts_with("text/") || ess == "application/json" || ess == "image/svg+xml" {
+        if !host_is_valid_utf8(data) {
+            return .Err("invalid UTF-8 in $ess payload")
+        }
+        if subs_bytes_has_nul(data) {
+            return .Err("unexpected NUL byte in $ess payload")
+        }
+    }
+    .Ok(())
+}
+
+priv fn subs_split_rel_segments(rel_path: str) -> Result<Vec<str>, str> {
+    if rel_path.is_empty() {
+        return .Err("empty relative path")
+    }
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..(rel_path.len() + 1) {
+        if i == rel_path.len() || rel_path.byte(i) == '/' {
+            if i == start {
+                return .Err("empty path segment")
+            }
+            let seg_b = std.bytes.Bytes.with_capacity(i - start)
+            for j in start..i {
+                let c = rel_path.byte(j)
+                if c == '\\' || c == 0u8 {
+                    return .Err("forbidden path character")
+                }
+                seg_b.push_byte(c)
+            }
+            let seg = seg_b.into_str_lossy()
+            if seg == "." || seg == ".." {
+                return .Err("path traversal segment forbidden")
+            }
+            out.push(seg)
+            start = i + 1
+        }
+    }
+    if out.is_empty() {
+        return .Err("empty relative path")
+    }
+    .Ok(out)
+}
+
+/// Walks every directory component from `root_dir` down to the parent of `rel_path` via `lstat`,
+/// refusing symlinks and non-directories (`symlink_blocked`). Creates missing directories with `0700`
+/// when `create_missing == true`, and returns the full verified leaf file path.
+priv fn subs_resolve_safe_path(
+    root_dir: str,
+    rel_path: str,
+    create_missing: bool,
+) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    let segs = match subs_split_rel_segments(rel_path) {
+        .Ok(s) => s,
+        .Err(detail) => return .Err((detail, "bad_path")),
+    }
+    match try std.sys.Fs.lstat(root_dir) {
+        .Ok(st) => {
+            if st.kind != .Dir {
+                return .Err(("root data directory is not a regular directory", "symlink_blocked"))
+            }
+        },
+        .Err(err) => return .Err(("cannot lstat data directory: ${err.kind.message()}", "io_error")),
+    }
+    let cur = root_dir.clone()
+    let dir_count = segs.len() - 1
+    for i in 0..dir_count {
+        cur = std.path.join(cur, segs[i])
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind != .Dir {
+                    return .Err(("refusing symlink or non-directory component '${segs[i]}'", "symlink_blocked"))
+                }
+            },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                if !create_missing {
+                    return .Err(("file not found", "not_found"))
+                }
+                match try std.sys.Fs.create_dir_mode(cur, HOST_DIR_MODE) {
+                    .Ok(_) => (),
+                    .Err(std.sys.IoError { kind: .Exists, .. }) => {
+                        match try std.sys.Fs.lstat(cur) {
+                            .Ok(st2) if st2.kind == .Dir => (),
+                            _ => return .Err(("refusing symlink component '${segs[i]}'", "symlink_blocked")),
+                        }
+                    },
+                    .Err(err) => return .Err(("mkdir failed: ${err.kind.message()}", "io_error")),
+                }
+            },
+            .Err(err) => return .Err(("lstat failed: ${err.kind.message()}", "io_error")),
+        }
+    }
+    let full = std.path.join(cur, segs[dir_count])
+    .Ok(full)
+}
+
+priv fn subs_write_safe_new_file(
+    root_dir: str,
+    rel_path: str,
+    bytes: [u8],
+) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    let full = match subs_resolve_safe_path(root_dir, rel_path, true) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    match try std.sys.Fs.lstat(full) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                return .Err(("refusing symlink target at $rel_path", "symlink_blocked"))
+            }
+            return .Err(("file already exists at $rel_path", "already_exists"))
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+        .Err(err) => return .Err(("lstat target failed: ${err.kind.message()}", "io_error")),
+    }
+    match try host_publish_new(full, bytes) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err((err.format(), "io_error")),
+    }
+}
+
+priv fn subs_read_safe_file(
+    root_dir: str,
+    rel_path: str,
+    max_bytes: u64,
+    expected_sha256: str,
+) -> Result<std.bytes.Bytes, (str, str)> needs { std.sys.Fs } {
+    let full = match subs_resolve_safe_path(root_dir, rel_path, false) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let st = match try std.sys.Fs.lstat(full) {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Err(("file not found", "not_found")),
+        .Err(err) => return .Err(("lstat failed: ${err.kind.message()}", "io_error")),
+    }
+    if st.kind != .File || st.nlink != 1 {
+        return .Err(("refusing symlink or hard-linked file at $rel_path", "symlink_blocked"))
+    }
+    if st.len > max_bytes {
+        return .Err(("file exceeds allowed size limit ($max_bytes bytes)", "file_too_large"))
+    }
+    let buf = std.bytes.Bytes.with_capacity(st.len)
+    if (try std.sys.Fs.read_into(full, mut buf)) is .Err(err) {
+        return .Err(("read failed: ${err.kind.message()}", "io_error"))
+    }
+    if buf.len() > max_bytes {
+        return .Err(("file exceeds allowed size limit ($max_bytes bytes)", "file_too_large"))
+    }
+    if !expected_sha256.is_empty() && host_sha256_hex(buf.view_of()) != expected_sha256 {
+        return .Err(("stored file checksum mismatch for $rel_path", "integrity_error"))
+    }
+    .Ok(move buf)
+}
+
+// ============================================================================
+// Artifacts (`artifacts.publish`, `artifacts.list`, `artifacts.read`)
+// ============================================================================
+
+priv struct SubsArtifactCompanionMeta {
+    path: str
+    content_type: str
+    size: i64
+    sha256: str
+}
+
+priv struct SubsArtifactCompanionWrite {
+    path: str
+    content_type: str
+    size: i64
+    sha256: str
+    from_prev_version: Option<i64>
+    bytes: std.bytes.Bytes
+}
+
+priv fn subs_parse_artifact_manifest(files_json: str) -> Vec<SubsArtifactCompanionMeta> {
+    let out: Vec<SubsArtifactCompanionMeta> = []
+    if files_json.is_empty() || files_json == "[]" {
+        return out
+    }
+    let raw = std.bytes.Bytes.with_capacity(files_json.len())
+    raw.push_str(files_json)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return out,
+    }
+    let .Some(arr) = doc_opt else { return out }
+    if acp_json_kind_or_null(arr) != .Array {
+        return out
+    }
+    loop {
+        let item = match try arr.next_elem() {
+            .Ok(.Some(v)) => v,
+            _ => break,
+        }
+        let path = acp_json_opt_str(item, "path") ?? ""
+        let ct = acp_json_opt_str(item, "contentType") ?? "application/octet-stream"
+        let sz = acp_json_opt_i64(item, "size") ?? 0
+        let sha = acp_json_opt_str(item, "sha256") ?? ""
+        if !path.is_empty() {
+            out.push(SubsArtifactCompanionMeta {
+                path,
+                content_type: ct,
+                size: sz,
+                sha256: sha,
+            })
+        }
+        continue
+    }
+    out
+}
+
+priv fn subs_encode_artifact_manifest(items: Vec<SubsArtifactCompanionMeta>) -> str {
+    let w = std.json.Writer.with_capacity(64 + items.len() * 128)
+    w.begin_array()
+    for i in 0..items.len() {
+        let item = items[i]
+        w.begin_object()
+        w.field_str("path", item.path)
+        w.field_str("contentType", item.content_type)
+        w.field_i64("size", item.size)
+        w.field_str("sha256", item.sha256)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn subs_is_valid_artifact_kind(kind: str) -> bool {
+    kind == "markdown"
+        || kind == "html"
+        || kind == "mermaid"
+        || kind == "svg"
+        || kind == "image"
+        || kind == "file"
+}
+
+priv fn subs_default_artifact_ct(kind: str) -> str {
+    if kind == "html" { return "text/html; charset=utf-8" }
+    if kind == "markdown" { return "text/markdown; charset=utf-8" }
+    if kind == "mermaid" { return "text/plain; charset=utf-8" }
+    if kind == "svg" { return "image/svg+xml" }
+    if kind == "image" { return "image/png" }
+    "application/octet-stream"
+}
+
+priv fn subs_is_text_artifact_kind(kind: str) -> bool {
+    kind == "markdown" || kind == "html" || kind == "mermaid" || kind == "svg"
+}
+
+priv fn subs_decode_payload_field(
+    obj: std.json.Cursor,
+    text_key: str,
+    b64_key: str,
+    max_bytes: u64,
+    require_utf8: bool,
+) -> Result<std.bytes.Bytes, (str, str)> {
+    let b64_opt = acp_json_opt_field(obj, b64_key)
+    let text_opt = acp_json_opt_field(obj, text_key)
+    if b64_opt is .Some(bf) {
+        let b64_str = match try bf.as_str() {
+            .Ok(s) => s,
+            .Err(_) => return .Err(("$b64_key must be a base64 string", "invalid_args")),
+        }
+        let max_b64 = ((max_bytes + 2) / 3) * 4
+        if b64_str.len() > max_b64 {
+            return .Err(("payload exceeds maximum allowed size ($max_bytes bytes)", "artifact_too_large"))
+        }
+        let decoded = match try host_base64_decode(b64_str) {
+            .Ok(b) => move b,
+            .Err(err) => return .Err((err.format(), "invalid_args")),
+        }
+        if decoded.len() > max_bytes {
+            return .Err(("payload exceeds maximum allowed size ($max_bytes bytes)", "artifact_too_large"))
+        }
+        if require_utf8 && !host_is_valid_utf8(decoded.view_of()) {
+            return .Err(("invalid UTF-8 bytes in $b64_key", "invalid_utf8"))
+        }
+        return .Ok(move decoded)
+    }
+    if text_opt is .Some(tf) {
+        let text_str = match try tf.as_str() {
+            .Ok(s) => s,
+            .Err(_) => return .Err(("$text_key must be a string", "invalid_args")),
+        }
+        if text_str.len() > max_bytes {
+            return .Err(("payload exceeds maximum allowed size ($max_bytes bytes)", "artifact_too_large"))
+        }
+        let buf = std.bytes.Bytes.with_capacity(text_str.len())
+        buf.push_str(text_str)
+        if require_utf8 && !host_is_valid_utf8(buf.view_of()) {
+            return .Err(("invalid UTF-8 in $text_key", "invalid_utf8"))
+        }
+        return .Ok(move buf)
+    }
+    .Err(("missing required payload ($text_key or $b64_key)", "invalid_args"))
+}
+
+priv fn subs_encode_artifact_view(a: HostArtifactRow, v: HostArtifactVersionRow) -> str {
+    let out = std.bytes.Bytes.with_capacity(384 + v.files_json.len())
+    out.push_str("{\"id\":")
+    out.push_str(std.json.encode<str>(a.id))
+    out.push_str(",\"artifactId\":")
+    out.push_str(std.json.encode<str>(a.id))
+    out.push_str(",\"title\":")
+    out.push_str(std.json.encode<str>(a.title))
+    out.push_str(",\"kind\":")
+    out.push_str(std.json.encode<str>(a.kind))
+    out.push_str(",\"version\":")
+    out.push_i64(v.version)
+    out.push_str(",\"currentVersion\":")
+    out.push_i64(a.current_version)
+    out.push_str(",\"filename\":")
+    out.push_str(std.json.encode<str>(v.filename))
+    out.push_str(",\"contentType\":")
+    out.push_str(std.json.encode<str>(v.content_type))
+    out.push_str(",\"size\":")
+    out.push_i64(v.size)
+    out.push_str(",\"sha256\":")
+    out.push_str(std.json.encode<str>(v.sha256))
+    out.push_str(",\"summary\":")
+    out.push_str(std.json.encode<str>(v.summary))
+    out.push_str(",\"projectId\":")
+    match a.project_id {
+        .Some(p) => out.push_str(std.json.encode<str>(p)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"taskId\":")
+    match a.task_id {
+        .Some(t) => out.push_str(std.json.encode<str>(t)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"conversationId\":")
+    match a.conversation_id {
+        .Some(c) => out.push_str(std.json.encode<str>(c)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"files\":")
+    out.push_str(v.files_json)
+    out.push_str(",\"createdAt\":")
+    out.push_i64(v.created_at)
+    out.push_str(",\"updatedAt\":")
+    out.push_i64(a.updated_at)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn subs_handle_artifacts_publish(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let raw_id: Option<str> = match acp_json_opt_str(doc, "artifactId") {
+        .Some(v) => .Some(v),
+        .None => acp_json_opt_str(doc, "id"),
+    }
+    let artifact_id = match raw_id {
+        .Some(id) if !id.is_empty() => {
+            if !subs_is_safe_id(id, 64) {
+                return .Err {
+                    message: "artifactId must match [A-Za-z0-9_-]{1,64}",
+                    problem_code: .Some("invalid_args"),
+                }
+            }
+            id
+        },
+        _ => subs_next_id(mut subs, "art", now_ms),
+    }
+
+    let existing_opt = match try host_db_get_artifact(db, artifact_id) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let prev_ver_opt: Option<HostArtifactVersionRow> = match existing_opt {
+        .Some(a) => match try host_db_get_artifact_version(db, a.id, a.current_version) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        },
+        .None => .None,
+    }
+
+    if existing_opt is .Some(a) {
+        if acp_json_opt_i64(doc, "expectedVersion") is .Some(ev) {
+            if ev != a.current_version {
+                return .Err {
+                    message: "version_conflict: expected $ev, current ${a.current_version}",
+                    problem_code: .Some("version_conflict"),
+                }
+            }
+        }
+    }
+
+    let filename = match acp_json_opt_str(doc, "filename") {
+        .Some(f) if !f.is_empty() => f,
+        _ => match prev_ver_opt {
+            .Some(pv) => pv.filename.clone(),
+            .None => return .Err { message: "artifacts.publish requires filename", problem_code: .Some("invalid_args") },
+        },
+    }
+    // PM 153: validate entry filename BEFORE any version mutation or disk write!
+    if !art_validate_part_path(filename) {
+        return .Err {
+            message: "bad_path: invalid artifact entry filename '$filename'",
+            problem_code: .Some("bad_path"),
+        }
+    }
+
+    let kind = match existing_opt {
+        .Some(a) => a.kind.clone(),
+        .None => match acp_json_opt_str(doc, "kind") {
+            .Some(k) if !k.is_empty() => k,
+            _ => if filename.ends_with(".html") || filename.ends_with(".htm") {
+                "html"
+            } else {
+                "markdown"
+            },
+        },
+    }
+    if !subs_is_valid_artifact_kind(kind) {
+        return .Err {
+            message: "invalid artifact kind '$kind'",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+
+    let title = match acp_json_opt_str(doc, "title") {
+        .Some(t) if !t.is_empty() => t,
+        _ => match existing_opt {
+            .Some(a) => a.title.clone(),
+            .None => return .Err { message: "artifacts.publish requires title on v1", problem_code: .Some("invalid_args") },
+        },
+    }
+    let content_type = acp_json_opt_str(doc, "contentType") ?? match prev_ver_opt {
+        .Some(pv) => pv.content_type.clone(),
+        .None => subs_default_artifact_ct(kind),
+    }
+    if !subs_is_valid_mime(content_type) {
+        return .Err { message: "invalid contentType '$content_type'", problem_code: .Some("invalid_args") }
+    }
+    let summary = acp_json_opt_str(doc, "summary") ?? ""
+
+    // Strictly parse removePaths (PM 187).
+    let remove_paths = match subs_parse_str_array(doc, "removePaths") {
+        .Ok(v) => v,
+        .Err(detail) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+    }
+
+    // Decode entry bytes (or inherit from previous version if only companions are being updated).
+    let has_entry_payload = acp_json_opt_field(doc, "content").is_some()
+        || acp_json_opt_field(doc, "contentBase64").is_some()
+    let entry_bytes: std.bytes.Bytes = if has_entry_payload {
+        match subs_decode_payload_field(
+            doc,
+            "content",
+            "contentBase64",
+            HOST_ARTIFACT_MAX_ENTRY_BYTES,
+            subs_is_text_artifact_kind(kind),
+        ) {
+            .Ok(b) => move b,
+            .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+        }
+    } else {
+        match prev_ver_opt {
+            .Some(pv) => {
+                let prev_rel = "artifacts/$artifact_id/v${pv.version}/${pv.filename}"
+                match subs_read_safe_file(subs.data_dir, prev_rel, HOST_ARTIFACT_MAX_ENTRY_BYTES, pv.sha256) {
+                    .Ok(b) => move b,
+                    .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+                }
+            },
+            .None => return .Err {
+                message: "artifacts.publish requires content or contentBase64 on v1",
+                problem_code: .Some("invalid_args"),
+            },
+        }
+    }
+    let entry_sha = host_sha256_hex(entry_bytes.view_of())
+
+    // Strictly parse companion updates (`companions` or `files` array).
+    let incoming_companions: Vec<SubsArtifactCompanionWrite> = []
+    let comp_field_opt: Option<std.json.Cursor> = match acp_json_opt_field(doc, "companions") {
+        .Some(c) => .Some(c),
+        .None => acp_json_opt_field(doc, "files"),
+    }
+    if comp_field_opt is .Some(arr_c) {
+        let arr = arr_c
+        if acp_json_kind_or_null(arr) != .Array {
+            return .Err {
+                message: "companions/files must be an array of objects",
+                problem_code: .Some("invalid_args"),
+            }
+        }
+        loop {
+            let item = match try arr.next_elem() {
+                .Ok(.Some(v)) => v,
+                .Ok(.None) => break,
+                .Err(_) => return .Err { message: "invalid companions array", problem_code: .Some("invalid_args") },
+            }
+            if acp_json_kind_or_null(item) != .Object {
+                return .Err {
+                    message: "each companion entry must be an object",
+                    problem_code: .Some("invalid_args"),
+                }
+            }
+            let cpath = acp_json_opt_str(item, "path") ?? ""
+            if cpath.is_empty() || !art_validate_part_path(cpath) {
+                return .Err {
+                    message: "bad_path: invalid companion path '$cpath'",
+                    problem_code: .Some("bad_path"),
+                }
+            }
+            let is_remove = subs_opt_bool(item, "remove") ?? false
+            if is_remove {
+                remove_paths.push(cpath)
+                continue
+            }
+            let cct = acp_json_opt_str(item, "contentType") ?? "application/octet-stream"
+            if !subs_is_valid_mime(cct) {
+                return .Err {
+                    message: "invalid companion contentType '$cct'",
+                    problem_code: .Some("invalid_args"),
+                }
+            }
+            let cbytes = match subs_decode_payload_field(item, "content", "contentBase64", HOST_ARTIFACT_MAX_ENTRY_BYTES, false) {
+                .Ok(b) => move b,
+                .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+            }
+            let csize = cbytes.len().to_i64()
+            let csha = host_sha256_hex(cbytes.view_of())
+            incoming_companions.push(SubsArtifactCompanionWrite {
+                path: cpath,
+                content_type: cct,
+                size: csize,
+                sha256: csha,
+                from_prev_version: .None,
+                bytes: move cbytes,
+            })
+            continue
+        }
+    }
+
+    // Build complete next-version companion plan (carried forward from prev + new/updated - removed).
+    let final_writes: Vec<SubsArtifactCompanionWrite> = []
+    if prev_ver_opt is .Some(pv) {
+        let prev_files = subs_parse_artifact_manifest(pv.files_json)
+        for i in 0..prev_files.len() {
+            let pf = prev_files[i]
+            let is_removed = for r in 0..remove_paths.len() {
+                if remove_paths[r] == pf.path {
+                    break true
+                }
+            } else {
+                false
+            }
+            let is_replaced = for k in 0..incoming_companions.len() {
+                if incoming_companions[k].path == pf.path {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !is_removed && !is_replaced {
+                final_writes.push(SubsArtifactCompanionWrite {
+                    path: pf.path.clone(),
+                    content_type: pf.content_type.clone(),
+                    size: pf.size,
+                    sha256: pf.sha256.clone(),
+                    from_prev_version: .Some(pv.version),
+                    bytes: std.bytes.Bytes.new(),
+                })
+            }
+        }
+    }
+    for item in move incoming_companions {
+        final_writes.push(move item)
+    }
+
+    // PM 153: validate complete snapshot layout (entry + ALL carried-forward & new companions)
+    // and total byte budget BEFORE writing any files or advancing version!
+    let companion_paths: Vec<str> = Vec.with_capacity(final_writes.len())
+    let total_bytes: u64 = entry_bytes.len()
+    for i in 0..final_writes.len() {
+        let fw = final_writes[i]
+        companion_paths.push(fw.path.clone())
+        let sz = if fw.size < 0 { 0u64 } else { fw.size.to_u64() }
+        if sz > HOST_ARTIFACT_MAX_PACKAGE_BYTES || total_bytes > HOST_ARTIFACT_MAX_PACKAGE_BYTES - sz {
+            return .Err {
+                message: "artifact_too_large: total version exceeds 64 MiB",
+                problem_code: .Some("artifact_too_large"),
+            }
+        }
+        total_bytes += sz
+    }
+    match art_validate_layout(filename, companion_paths) {
+        .Ok => (),
+        .InvalidPartPath => return .Err {
+            message: "bad_path: invalid artifact path in layout",
+            problem_code: .Some("bad_path"),
+        },
+        .TooManyCompanions => return .Err {
+            message: "artifact_too_large: at most 255 companion files",
+            problem_code: .Some("artifact_too_large"),
+        },
+        .ConflictingPaths => return .Err {
+            message: "invalid_artifact_layout: conflicting or Unicode case-colliding paths",
+            problem_code: .Some("invalid_artifact_layout"),
+        },
+        .FileAsFolder => return .Err {
+            message: "invalid_artifact_layout: path collides with folder",
+            problem_code: .Some("invalid_artifact_layout"),
+        },
+    }
+
+    // Validate optional FK scope refs on v1 before disk write.
+    let project_id = acp_json_opt_str(doc, "projectId")
+    let task_id = acp_json_opt_str(doc, "taskId")
+    let conversation_id = acp_json_opt_str(doc, "conversationId")
+    if existing_opt.is_none() {
+        if project_id is .Some(pid) {
+            if !pid.is_empty() {
+                match try host_db_project_exists(db, pid) {
+                    .Ok(true) => (),
+                    .Ok(false) => return .Err { message: "project '$pid' not found", problem_code: .Some("not_found") },
+                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+                }
+            }
+        }
+        if task_id is .Some(tid) {
+            if !tid.is_empty() {
+                match try host_db_task_exists(db, tid) {
+                    .Ok(true) => (),
+                    .Ok(false) => return .Err { message: "task '$tid' not found", problem_code: .Some("not_found") },
+                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+                }
+            }
+        }
+        if conversation_id is .Some(cid) {
+            if !cid.is_empty() {
+                match try host_db_conversation_exists(db, cid) {
+                    .Ok(true) => (),
+                    .Ok(false) => return .Err { message: "conversation '$cid' not found", problem_code: .Some("not_found") },
+                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+                }
+            }
+        }
+    }
+
+    let next_ver: i64 = match existing_opt {
+        .Some(a) => a.current_version + 1,
+        .None => 1,
+    }
+    let ver_dir_rel = "artifacts/$artifact_id/v$next_ver"
+
+    // Write immutable snapshot directory `v<next_ver>` on disk (leaving prior versions untouched!).
+    let entry_rel = "$ver_dir_rel/$filename"
+    if subs_write_safe_new_file(subs.data_dir, entry_rel, entry_bytes.view_of()) is .Err((msg, code)) {
+        return .Err { message: msg, problem_code: .Some(code) }
+    }
+
+    let manifest_items: Vec<SubsArtifactCompanionMeta> = Vec.with_capacity(final_writes.len())
+    for i in 0..final_writes.len() {
+        let fw = final_writes[i]
+        let dst_rel = "$ver_dir_rel/${fw.path}"
+        let write_res: Result<(), (str, str)> = match fw.from_prev_version {
+            .Some(prev_v) => {
+                let src_rel = "artifacts/$artifact_id/v$prev_v/${fw.path}"
+                match subs_read_safe_file(subs.data_dir, src_rel, HOST_ARTIFACT_MAX_ENTRY_BYTES, fw.sha256) {
+                    .Ok(copied) => subs_write_safe_new_file(subs.data_dir, dst_rel, copied.view_of()),
+                    .Err(e) => .Err(e),
+                }
+            },
+            .None => subs_write_safe_new_file(subs.data_dir, dst_rel, fw.bytes.view_of()),
+        }
+        if write_res is .Err((msg, code)) {
+            let ver_full = std.path.join(subs.data_dir, ver_dir_rel)
+            std.sys.Fs.remove_tree(ver_full) ?? ()
+            return .Err { message: msg, problem_code: .Some(code) }
+        }
+        manifest_items.push(SubsArtifactCompanionMeta {
+            path: fw.path.clone(),
+            content_type: fw.content_type.clone(),
+            size: fw.size,
+            sha256: fw.sha256.clone(),
+        })
+    }
+    manifest_items.sort_by { left, right => left.path.cmp(right.path) }
+    let files_json = subs_encode_artifact_manifest(manifest_items)
+
+    let created_by_kind = acp_json_opt_str(doc, "createdByKind") ?? "user"
+    if created_by_kind != "user" && created_by_kind != "agent" && created_by_kind != "system" {
+        let ver_full = std.path.join(subs.data_dir, ver_dir_rel)
+        std.sys.Fs.remove_tree(ver_full) ?? ()
+        return .Err { message: "createdByKind must be user, agent, or system", problem_code: .Some("invalid_args") }
+    }
+    let created_by_agent = acp_json_opt_str(doc, "agentId")
+
+    let db_res = match existing_opt {
+        .None => try host_db_create_artifact_v1(
+            db,
+            HostCreateArtifactV1Input {
+                id: artifact_id.clone(),
+                title,
+                kind,
+                project_id,
+                task_id,
+                conversation_id,
+                created_by_kind,
+                created_by_agent,
+                filename,
+                content_type,
+                size: entry_bytes.len().to_i64(),
+                sha256: entry_sha,
+                summary,
+                files_json,
+                at: now_ms,
+            },
+        ),
+        .Some(a) => try host_db_publish_artifact_version(
+            db,
+            HostPublishArtifactVersionInput {
+                artifact_id: artifact_id.clone(),
+                expected_version: a.current_version,
+                title: acp_json_opt_str(doc, "title"),
+                filename,
+                content_type,
+                size: entry_bytes.len().to_i64(),
+                sha256: entry_sha,
+                summary,
+                created_by_kind,
+                created_by_agent,
+                files_json,
+                at: now_ms,
+            },
+        ),
+    }
+    let (a_row, v_row) = match db_res {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            let ver_full = std.path.join(subs.data_dir, ver_dir_rel)
+            std.sys.Fs.remove_tree(ver_full) ?? ()
+            let detail = err.format()
+            let code = if detail.contains("version_conflict") { "version_conflict" } else { "db_error" }
+            return .Err { message: detail, problem_code: .Some(code) }
+        },
+    }
+
+    let json = subs_encode_artifact_view(a_row, v_row)
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "artifacts", name: "artifact:published", data_json: json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "artifacts.${a_row.id}", name: "artifact:published", data_json: json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: json, events: move evs }
+}
+
+priv fn subs_handle_artifacts_list(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let pid = acp_json_opt_str(doc, "projectId")
+    let tid = acp_json_opt_str(doc, "taskId")
+    let cid = acp_json_opt_str(doc, "conversationId")
+    let kind = acp_json_opt_str(doc, "kind")
+    if kind is .Some(k) {
+        if !k.is_empty() && !subs_is_valid_artifact_kind(k) {
+            return .Err { message: "invalid artifact kind '$k'", problem_code: .Some("invalid_args") }
+        }
+    }
+    let rows = match try host_db_list_artifacts(db, pid, tid, cid, kind) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let out = std.bytes.Bytes.with_capacity(256 + rows.len() * 256)
+    out.push_str("{\"artifacts\":[")
+    let count: u64 = 0
+    for i in 0..rows.len() {
+        let a = rows[i]
+        let v_opt = match try host_db_get_artifact_version(db, a.id, a.current_version) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if v_opt is .Some(v) {
+            if count > 0 { out.push_byte(',') }
+            out.push_str(subs_encode_artifact_view(a, v))
+            count += 1
+        }
+    }
+    out.push_str("],\"count\":")
+    out.push_u64(count)
+    out.push_byte('}')
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn subs_handle_artifacts_read(
+    db: SqliteDb,
+    subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let artifact_id = acp_json_opt_str(doc, "artifactId") ?? acp_json_opt_str(doc, "id") ?? ""
+    if artifact_id.is_empty() || !subs_is_safe_id(artifact_id, 64) {
+        return .Err { message: "artifacts.read requires valid artifactId", problem_code: .Some("invalid_args") }
+    }
+    let a_opt = match try host_db_get_artifact(db, artifact_id) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(a_row) = a_opt else {
+        return .Err { message: "artifact '$artifact_id' not found", problem_code: .Some("not_found") }
+    }
+    let version = match acp_json_opt_i64(doc, "version") {
+        .Some(v) => {
+            if v < 1 {
+                return .Err { message: "version must be >= 1", problem_code: .Some("invalid_args") }
+            }
+            v
+        },
+        .None => a_row.current_version,
+    }
+    let v_opt = match try host_db_get_artifact_version(db, artifact_id, version) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(v_row) = v_opt else {
+        return .Err { message: "artifact '$artifact_id' version $version not found", problem_code: .Some("not_found") }
+    }
+
+    let req_path = acp_json_opt_str(doc, "path")
+    let (target_path, target_ct, target_sha) = match req_path {
+        .Some(p) if !p.is_empty() && p != v_row.filename => {
+            if !art_validate_part_path(p) {
+                return .Err { message: "bad_path: invalid companion path '$p'", problem_code: .Some("bad_path") }
+            }
+            let comps = subs_parse_artifact_manifest(v_row.files_json)
+            let found: Option<SubsArtifactCompanionMeta> = .None
+            for i in 0..comps.len() {
+                if comps[i].path == p {
+                    found = .Some(SubsArtifactCompanionMeta {
+                        path: comps[i].path.clone(),
+                        content_type: comps[i].content_type.clone(),
+                        size: comps[i].size,
+                        sha256: comps[i].sha256.clone(),
+                    })
+                    break
+                }
+            }
+            let .Some(c) = found else {
+                return .Err { message: "companion '$p' not found in artifact '$artifact_id' v$version", problem_code: .Some("not_found") }
+            }
+            (c.path, c.content_type, c.sha256)
+        },
+        _ => (v_row.filename.clone(), v_row.content_type.clone(), v_row.sha256.clone()),
+    }
+
+    let rel = "artifacts/$artifact_id/v$version/$target_path"
+    let data = match subs_read_safe_file(subs.data_dir, rel, HOST_ARTIFACT_MAX_ENTRY_BYTES, target_sha) {
+        .Ok(b) => move b,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let b64 = host_base64_encode(data.view_of())
+    let is_utf8 = host_is_valid_utf8(data.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(512 + data.len() + b64.len())
+    out.push_str("{\"id\":")
+    out.push_str(std.json.encode<str>(a_row.id))
+    out.push_str(",\"artifactId\":")
+    out.push_str(std.json.encode<str>(a_row.id))
+    out.push_str(",\"title\":")
+    out.push_str(std.json.encode<str>(a_row.title))
+    out.push_str(",\"kind\":")
+    out.push_str(std.json.encode<str>(a_row.kind))
+    out.push_str(",\"version\":")
+    out.push_i64(v_row.version)
+    out.push_str(",\"currentVersion\":")
+    out.push_i64(a_row.current_version)
+    out.push_str(",\"filename\":")
+    out.push_str(std.json.encode<str>(v_row.filename))
+    out.push_str(",\"path\":")
+    out.push_str(std.json.encode<str>(target_path))
+    out.push_str(",\"contentType\":")
+    out.push_str(std.json.encode<str>(target_ct))
+    out.push_str(",\"size\":")
+    out.push_u64(data.len())
+    out.push_str(",\"sha256\":")
+    out.push_str(std.json.encode<str>(target_sha))
+    out.push_str(",\"summary\":")
+    out.push_str(std.json.encode<str>(v_row.summary))
+    out.push_str(",\"files\":")
+    out.push_str(v_row.files_json)
+    out.push_str(",\"content\":")
+    if is_utf8 {
+        out.push_str(std.json.encode<str>(data.into_str_lossy()))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"contentBase64\":")
+    out.push_str(std.json.encode<str>(b64))
+    out.push_str(",\"createdAt\":")
+    out.push_i64(v_row.created_at)
+    out.push_byte('}')
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+// ============================================================================
+// Attachments (`attachments.put`, `attachments.get`)
+// ============================================================================
+
+priv fn subs_is_safe_attachment_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 120 {
+        return false
+    }
+    for i in 0..name.len() {
+        if name.byte(i) == '/' || name.byte(i) == '\\' {
+            return false
+        }
+    }
+    art_validate_part_path(name)
+}
+
+priv fn subs_attachment_rel_path(row: HostAttachmentRow) -> Result<str, (str, str)> {
+    if !subs_is_safe_id(row.id, 128) || !subs_is_safe_attachment_name(row.name) {
+        return .Err(("invalid attachment storage metadata", "bad_path"))
+    }
+    let owner_dir = match (row.conversation_id, row.task_id) {
+        (.Some(cid), .None) => {
+            if !subs_is_safe_id(cid, 128) {
+                return .Err(("invalid attachment conversation owner", "bad_path"))
+            }
+            cid
+        },
+        (.None, .Some(tid)) => {
+            if !subs_is_safe_id(tid, 128) {
+                return .Err(("invalid attachment task owner", "bad_path"))
+            }
+            "task-$tid"
+        },
+        _ => return .Err(("attachment must have exactly one owner", "invalid_args")),
+    }
+    .Ok("attachments/$owner_dir/${row.id}-${row.name}")
+}
+
+priv fn subs_handle_attachments_put(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let raw_id: Option<str> = match acp_json_opt_str(doc, "id") {
+        .Some(v) => .Some(v),
+        .None => acp_json_opt_str(doc, "uploadId"),
+    }
+    let att_id = match raw_id {
+        .Some(id) if !id.is_empty() => {
+            if !subs_is_safe_id(id, 128) {
+                return .Err {
+                    message: "attachment id must match [A-Za-z0-9_-]{1,128}",
+                    problem_code: .Some("invalid_args"),
+                }
+            }
+            id
+        },
+        _ => subs_next_id(mut subs, "att", now_ms),
+    }
+
+    let conv_id: Option<str> = match acp_json_opt_str(doc, "conversationId") {
+        .Some(c) if !c.is_empty() => .Some(c),
+        _ => .None,
+    }
+    let task_id: Option<str> = match acp_json_opt_str(doc, "taskId") {
+        .Some(t) if !t.is_empty() => .Some(t),
+        _ => .None,
+    }
+    match (conv_id, task_id) {
+        (.Some(cid), .None) => {
+            if !subs_is_safe_id(cid, 128) {
+                return .Err { message: "invalid conversationId", problem_code: .Some("invalid_args") }
+            }
+            match try host_db_conversation_exists(db, cid) {
+                .Ok(true) => (),
+                .Ok(false) => return .Err { message: "conversation '$cid' not found", problem_code: .Some("not_found") },
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+        },
+        (.None, .Some(tid)) => {
+            if !subs_is_safe_id(tid, 128) {
+                return .Err { message: "invalid taskId", problem_code: .Some("invalid_args") }
+            }
+            match try host_db_task_exists(db, tid) {
+                .Ok(true) => (),
+                .Ok(false) => return .Err { message: "task '$tid' not found", problem_code: .Some("not_found") },
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+        },
+        _ => return .Err {
+            message: "attachments.put requires exactly one of conversationId or taskId",
+            problem_code: .Some("invalid_args"),
+        },
+    }
+
+    let name = acp_json_opt_str(doc, "name") ?? ""
+    if !subs_is_safe_attachment_name(name) {
+        return .Err {
+            message: "bad_path: invalid attachment filename '$name'",
+            problem_code: .Some("bad_path"),
+        }
+    }
+    let content_type = acp_json_opt_str(doc, "contentType") ?? "application/octet-stream"
+    if !subs_is_valid_mime(content_type) {
+        return .Err {
+            message: "invalid attachment contentType '$content_type'",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+
+    let payload = match subs_decode_payload_field(doc, "text", "dataBase64", HOST_ATTACHMENT_MAX_BYTES, false) {
+        .Ok(b) => move b,
+        .Err((_, "artifact_too_large")) => return .Err {
+            message: "attachment exceeds maximum allowed size ($HOST_ATTACHMENT_MAX_BYTES bytes)",
+            problem_code: .Some("attachment_too_large"),
+        },
+        .Err((msg, code)) => {
+            // Also accept `data` as base64 alias matching client-contracts AttachmentChunk.
+            if acp_json_opt_field(doc, "data").is_some() {
+                match subs_decode_payload_field(doc, "text", "data", HOST_ATTACHMENT_MAX_BYTES, false) {
+                    .Ok(b2) => move b2,
+                    .Err((_, "artifact_too_large")) => return .Err {
+                        message: "attachment exceeds maximum allowed size ($HOST_ATTACHMENT_MAX_BYTES bytes)",
+                        problem_code: .Some("attachment_too_large"),
+                    },
+                    .Err((m2, c2)) => return .Err { message: m2, problem_code: .Some(c2) },
+                }
+            } else {
+                return .Err { message: msg, problem_code: .Some(code) }
+            }
+        },
+    }
+    if payload.len() == 0 {
+        return .Err { message: "attachment payload must be non-empty", problem_code: .Some("invalid_args") }
+    }
+    if subs_validate_media_payload(content_type, payload.view_of()) is .Err(reason) {
+        return .Err { message: reason, problem_code: .Some("invalid_media") }
+    }
+
+    let sha = host_sha256_hex(payload.view_of())
+    let sent = subs_opt_bool(doc, "sent") ?? false
+    let preview_row = HostAttachmentRow {
+        id: att_id.clone(),
+        conversation_id: match conv_id { .Some(c) => .Some(c.clone()), .None => .None },
+        task_id: match task_id { .Some(t) => .Some(t.clone()), .None => .None },
+        name: name.clone(),
+        content_type: content_type.clone(),
+        size: payload.len().to_i64(),
+        sha256: sha.clone(),
+        sent,
+        created_at: now_ms,
+    }
+    let rel_path = match subs_attachment_rel_path(preview_row) {
+        .Ok(r) => r,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    if subs_write_safe_new_file(subs.data_dir, rel_path, payload.view_of()) is .Err((msg, code)) {
+        return .Err { message: msg, problem_code: .Some(code) }
+    }
+
+    let row = match try host_db_put_attachment(
+        db,
+        HostPutAttachmentInput {
+            id: att_id,
+            conversation_id: conv_id,
+            task_id,
+            name,
+            content_type,
+            size: payload.len().to_i64(),
+            sha256: sha,
+            sent,
+            at: now_ms,
+        },
+    ) {
+        .Ok(r) => r,
+        .Err(err) => {
+            std.sys.Fs.remove(std.path.join(subs.data_dir, rel_path)) ?? ()
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        },
+    }
+
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("id", row.id)
+    match row.conversation_id {
+        .Some(c) => w.field_str("conversationId", c),
+        .None => w.field_null("conversationId"),
+    }
+    match row.task_id {
+        .Some(t) => w.field_str("taskId", t),
+        .None => w.field_null("taskId"),
+    }
+    w.field_str("name", row.name)
+    w.field_str("contentType", row.content_type)
+    w.field_i64("size", row.size)
+    w.field_str("sha256", row.sha256)
+    w.field_bool("sent", row.sent)
+    w.field_i64("createdAt", row.created_at)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn subs_handle_attachments_get(
+    db: SqliteDb,
+    subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let att_id = acp_json_opt_str(doc, "id") ?? acp_json_opt_str(doc, "attachmentId") ?? ""
+    if att_id.is_empty() || !subs_is_safe_id(att_id, 128) {
+        return .Err { message: "attachments.get requires valid id", problem_code: .Some("invalid_args") }
+    }
+    let row_opt = match try host_db_get_attachment(db, att_id) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(row) = row_opt else {
+        return .Err { message: "attachment '$att_id' not found", problem_code: .Some("not_found") }
+    }
+    let rel_path = match subs_attachment_rel_path(row) {
+        .Ok(r) => r,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let data = match subs_read_safe_file(subs.data_dir, rel_path, HOST_ATTACHMENT_MAX_BYTES, row.sha256) {
+        .Ok(b) => move b,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let b64 = host_base64_encode(data.view_of())
+    let ess = subs_mime_essence(row.content_type)
+    let is_text = (ess.starts_with("text/") || ess == "application/json" || ess == "image/svg+xml")
+        && host_is_valid_utf8(data.view_of())
+
+    let w = std.json.Writer.with_capacity(256 + b64.len())
+    w.begin_object()
+    w.field_str("id", row.id)
+    match row.conversation_id {
+        .Some(c) => w.field_str("conversationId", c),
+        .None => w.field_null("conversationId"),
+    }
+    match row.task_id {
+        .Some(t) => w.field_str("taskId", t),
+        .None => w.field_null("taskId"),
+    }
+    w.field_str("name", row.name)
+    w.field_str("contentType", row.content_type)
+    w.field_i64("size", row.size)
+    w.field_str("sha256", row.sha256)
+    w.field_bool("sent", row.sent)
+    w.field_i64("createdAt", row.created_at)
+    w.field_str("dataBase64", b64)
+    if is_text {
+        w.field_str("text", data.into_str_lossy())
+    } else {
+        w.field_null("text")
+    }
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+// ============================================================================
+// Channels & Collaboration (`channels.create`, `channels.list`, `channels.send`, `collab.mention`)
+// ============================================================================
+
+priv fn subs_is_valid_channel_platform(p: str) -> bool {
+    p == "telegram" || p == "discord" || p == "dingtalk" || p == "slack"
+}
+
+priv fn subs_is_valid_msg_author(a: str) -> bool {
+    a == "user" || a == "agent" || a == "system" || a == "captain"
+}
+
+priv fn subs_encode_str_array(items: Vec<str>) -> str {
+    let w = std.json.Writer.with_capacity(32 + items.len() * 24)
+    w.begin_array()
+    for i in 0..items.len() {
+        w.str(items[i])
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn subs_decode_json_str_array(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.is_empty() || raw == "[]" {
+        return out
+    }
+    let bytes = std.bytes.Bytes.with_capacity(raw.len())
+    bytes.push_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return out }
+    let .Some(arr) = doc_opt else { return out }
+    if acp_json_kind_or_null(arr) != .Array {
+        return out
+    }
+    loop {
+        let item = match try arr.next_elem() {
+            .Ok(.Some(v)) => v,
+            _ => break,
+        }
+        if (try item.as_str()) is .Ok(s) {
+            out.push(s)
+        }
+        continue
+    }
+    out
+}
+
+priv fn subs_encode_channel_row(c: HostChannelRow) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + c.allowed_senders_json.len())
+    out.push_str("{\"id\":")
+    out.push_str(std.json.encode<str>(c.id))
+    out.push_str(",\"platform\":")
+    out.push_str(std.json.encode<str>(c.platform))
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode<str>(c.name))
+    out.push_str(",\"conversationId\":")
+    out.push_str(std.json.encode<str>(c.conversation_id))
+    out.push_str(",\"allowedSenders\":")
+    out.push_str(c.allowed_senders_json)
+    out.push_str(",\"enabled\":")
+    out.push_str(if c.enabled { "true" } else { "false" })
+    out.push_str(",\"mirror\":")
+    out.push_str(if c.mirror { "true" } else { "false" })
+    out.push_str(",\"status\":")
+    out.push_str(std.json.encode<str>(c.status))
+    out.push_str(",\"lastMessageAt\":")
+    match c.last_message_at {
+        .Some(v) => out.push_i64(v),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"createdAt\":")
+    out.push_i64(c.created_at)
+    out.push_str(",\"updatedAt\":")
+    out.push_i64(c.updated_at)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn subs_inject_dedup_true(cached_json: str) -> str {
+    if cached_json.len() >= 2 && cached_json.byte(cached_json.len() - 1) == '}' {
+        let out = std.bytes.Bytes.with_capacity(cached_json.len() + 24)
+        for i in 0..(cached_json.len() - 1) {
+            out.push_byte(cached_json.byte(i))
+        }
+        if cached_json.len() > 2 {
+            out.push_byte(',')
+        }
+        out.push_str("\"deduplicated\":true}")
+        return out.into_str_lossy()
+    }
+    "{\"deduplicated\":true}"
+}
+
+priv fn subs_handle_channels_create(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let id = match acp_json_opt_str(doc, "id") {
+        .Some(v) if !v.is_empty() => {
+            if !subs_is_safe_id(v, 128) {
+                return .Err { message: "channel id must match [A-Za-z0-9_-]{1,128}", problem_code: .Some("invalid_args") }
+            }
+            v
+        },
+        _ => subs_next_id(mut subs, "chan", now_ms),
+    }
+    let platform = acp_json_opt_str(doc, "platform") ?? ""
+    if !subs_is_valid_channel_platform(platform) {
+        return .Err {
+            message: "platform must be one of telegram, discord, dingtalk, slack",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    let name = acp_json_opt_str(doc, "name") ?? ""
+    if name.is_empty() || name.len() > 128 {
+        return .Err { message: "channels.create requires non-empty name (<= 128 bytes)", problem_code: .Some("invalid_args") }
+    }
+    let conversation_id = acp_json_opt_str(doc, "conversationId") ?? ""
+    if conversation_id.is_empty() {
+        return .Err { message: "channels.create requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    match try host_db_conversation_exists(db, conversation_id) {
+        .Ok(true) => (),
+        .Ok(false) => return .Err { message: "conversation '$conversation_id' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    // PM 187: strict string-array validation on allowedSenders!
+    let allowed_senders = match subs_parse_str_array(doc, "allowedSenders") {
+        .Ok(v) => v,
+        .Err(detail) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+    }
+    let enabled = subs_opt_bool(doc, "enabled") ?? true
+    let mirror = subs_opt_bool(doc, "mirror") ?? true
+    let token = acp_json_opt_str(doc, "token") ?? ""
+    let app_key = acp_json_opt_str(doc, "appKey")
+
+    let row = match try host_db_create_channel(
+        db,
+        HostCreateChannelInput {
+            id,
+            platform,
+            name,
+            conversation_id,
+            allowed_senders_json: subs_encode_str_array(allowed_senders),
+            enabled,
+            mirror,
+            token,
+            app_key,
+            at: now_ms,
+        },
+    ) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let json = subs_encode_channel_row(row)
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "channels", name: "channel:created", data_json: json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: json, events: move evs }
+}
+
+priv fn subs_handle_channels_list(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId")
+    let platform = acp_json_opt_str(doc, "platform")
+    if platform is .Some(p) {
+        if !p.is_empty() && !subs_is_valid_channel_platform(p) {
+            return .Err { message: "invalid channel platform '$p'", problem_code: .Some("invalid_args") }
+        }
+    }
+    let rows = match try host_db_list_channels(db, cid, platform) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let out = std.bytes.Bytes.with_capacity(256 + rows.len() * 192)
+    out.push_str("{\"channels\":[")
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(subs_encode_channel_row(rows[i]))
+    }
+    out.push_str("],\"count\":")
+    out.push_u64(rows.len())
+    out.push_byte('}')
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn subs_handle_channels_send(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let channel_id = acp_json_opt_str(doc, "channelId") ?? ""
+    if channel_id.is_empty() {
+        return .Err { message: "channels.send requires channelId", problem_code: .Some("invalid_args") }
+    }
+    let client_mutation_id = acp_json_opt_str(doc, "clientMutationId") ?? ""
+    if client_mutation_id.is_empty() || client_mutation_id.len() > 128 {
+        return .Err {
+            message: "channels.send requires clientMutationId (1..128 bytes)",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    let text = acp_json_opt_str(doc, "text") ?? ""
+    if text.is_empty() || text.len() > HOST_CHANNEL_MAX_TEXT_BYTES {
+        return .Err {
+            message: "channels.send requires non-empty text (<= $HOST_CHANNEL_MAX_TEXT_BYTES bytes)",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    let author = acp_json_opt_str(doc, "author") ?? "user"
+    if !subs_is_valid_msg_author(author) {
+        return .Err { message: "invalid author '$author'", problem_code: .Some("invalid_args") }
+    }
+    let sender = acp_json_opt_str(doc, "sender") ?? author.clone()
+    let agent_id = acp_json_opt_str(doc, "agentId")
+    let mentions = match subs_parse_str_array(doc, "mentions") {
+        .Ok(v) => v,
+        .Err(detail) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+    }
+
+    let ch_opt = match try host_db_get_channel(db, channel_id) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(ch) = ch_opt else {
+        return .Err { message: "channel '$channel_id' not found", problem_code: .Some("not_found") }
+    }
+    if !ch.enabled {
+        return .Err { message: "channel '$channel_id' is disabled", problem_code: .Some("channel_disabled") }
+    }
+    let allowed = subs_decode_json_str_array(ch.allowed_senders_json)
+    if !allowed.is_empty() {
+        let sender_ok = for i in 0..allowed.len() {
+            if allowed[i] == sender {
+                break true
+            }
+        } else {
+            false
+        }
+        if !sender_ok {
+            return .Err {
+                message: "sender '$sender' is not allowed on channel '$channel_id'",
+                problem_code: .Some("sender_not_allowed"),
+            }
+        }
+    }
+
+    let mentions_json = subs_encode_str_array(mentions)
+    let payload_hash = host_sha256_str("$channel_id\0$sender\0$author\0$mentions_json\0$text")
+    let dw = std.json.Writer.with_capacity(192)
+    dw.begin_object()
+    dw.field_str("channelId", channel_id)
+    dw.field_str("platform", ch.platform)
+    dw.field_str("sender", sender)
+    dw.field_str("clientMutationId", client_mutation_id)
+    dw.end_object()
+    let data_json = dw.finish()
+
+    let msg_id = subs_next_id(mut subs, "chmsg", now_ms)
+    let ins_res = match try host_db_insert_idempotent_message(
+        db,
+        HostIdempotentMessageInput {
+            dedup_id: "channels.send:$client_mutation_id",
+            op: "channels.send",
+            payload_hash,
+            conversation_id: ch.conversation_id.clone(),
+            channel_id: .Some(channel_id.clone()),
+            message_id: msg_id,
+            kind: "message",
+            author: author.clone(),
+            agent_id,
+            text: text.clone(),
+            mentions_json: mentions_json.clone(),
+            data_json,
+            at: now_ms,
+        },
+    ) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    match ins_res {
+        .Conflict => .Err {
+            message: "clientMutationId '$client_mutation_id' already used with a different payload",
+            problem_code: .Some("mutation_conflict"),
+        },
+        .Deduplicated { response_json } => {
+            // T10 single-delivery invariant: zero duplicate broadcast on retry/reconnect!
+            .Ok { result_json: subs_inject_dedup_true(response_json), events: [] }
+        },
+        .Inserted { message_id, seq } => {
+            let out = std.bytes.Bytes.with_capacity(384 + text.len())
+            out.push_str("{\"messageId\":")
+            out.push_str(std.json.encode<str>(message_id))
+            out.push_str(",\"channelId\":")
+            out.push_str(std.json.encode<str>(channel_id))
+            out.push_str(",\"platform\":")
+            out.push_str(std.json.encode<str>(ch.platform))
+            out.push_str(",\"conversationId\":")
+            out.push_str(std.json.encode<str>(ch.conversation_id))
+            out.push_str(",\"seq\":")
+            out.push_i64(seq)
+            out.push_str(",\"kind\":\"message\",\"author\":")
+            out.push_str(std.json.encode<str>(author))
+            out.push_str(",\"sender\":")
+            out.push_str(std.json.encode<str>(sender))
+            out.push_str(",\"text\":")
+            out.push_str(std.json.encode<str>(text))
+            out.push_str(",\"mentions\":")
+            out.push_str(mentions_json)
+            out.push_str(",\"clientMutationId\":")
+            out.push_str(std.json.encode<str>(client_mutation_id))
+            out.push_str(",\"deduplicated\":false,\"createdAt\":")
+            out.push_i64(now_ms)
+            out.push_byte('}')
+            let json = out.into_str_lossy()
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent { target: "channels.$channel_id", name: "channel:message", data_json: json.clone(), at_ms: now_ms },
+                HostWireOutboundEvent { target: "channels", name: "channel:message", data_json: json.clone(), at_ms: now_ms },
+                HostWireOutboundEvent { target: "conversations.${ch.conversation_id}", name: "channel:message", data_json: json.clone(), at_ms: now_ms },
+            ]
+            .Ok { result_json: json, events: move evs }
+        },
+    }
+}
+
+priv fn subs_handle_collab_mention(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let conversation_id = acp_json_opt_str(doc, "conversationId") ?? ""
+    if conversation_id.is_empty() {
+        return .Err { message: "collab.mention requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let client_mutation_id = acp_json_opt_str(doc, "clientMutationId") ?? ""
+    if client_mutation_id.is_empty() || client_mutation_id.len() > 128 {
+        return .Err {
+            message: "collab.mention requires clientMutationId (1..128 bytes)",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    // PM 187: strict string-array validation on mentions!
+    let mentions = match subs_parse_str_array(doc, "mentions") {
+        .Ok(v) => v,
+        .Err(detail) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+    }
+    if mentions.is_empty() {
+        return .Err { message: "collab.mention requires non-empty mentions array", problem_code: .Some("invalid_args") }
+    }
+    for i in 0..mentions.len() {
+        if mentions[i].is_empty() || mentions[i].len() > 128 {
+            return .Err { message: "mentions[$i] must be a non-empty string (<= 128 bytes)", problem_code: .Some("invalid_args") }
+        }
+    }
+    let text = acp_json_opt_str(doc, "text") ?? ""
+    if text.is_empty() || text.len() > HOST_CHANNEL_MAX_TEXT_BYTES {
+        return .Err {
+            message: "collab.mention requires non-empty text (<= $HOST_CHANNEL_MAX_TEXT_BYTES bytes)",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    let author = acp_json_opt_str(doc, "author") ?? "user"
+    if !subs_is_valid_msg_author(author) {
+        return .Err { message: "invalid author '$author'", problem_code: .Some("invalid_args") }
+    }
+    let from_agent_id = acp_json_opt_str(doc, "fromAgentId")
+    let channel_id_opt: Option<str> = match acp_json_opt_str(doc, "channelId") {
+        .Some(c) if !c.is_empty() => .Some(c),
+        _ => .None,
+    }
+
+    match try host_db_conversation_exists(db, conversation_id) {
+        .Ok(true) => (),
+        .Ok(false) => return .Err { message: "conversation '$conversation_id' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if channel_id_opt is .Some(cid) {
+        let ch_opt = match try host_db_get_channel(db, cid) {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let .Some(ch) = ch_opt else {
+            return .Err { message: "channel '$cid' not found", problem_code: .Some("not_found") }
+        }
+        if ch.conversation_id != conversation_id {
+            return .Err {
+                message: "channel '$cid' does not belong to conversation '$conversation_id'",
+                problem_code: .Some("invalid_args"),
+            }
+        }
+    }
+
+    let mentions_json = subs_encode_str_array(mentions)
+    let chan_key = channel_id_opt ?? ""
+    let payload_hash = host_sha256_str("$conversation_id\0$chan_key\0$author\0$mentions_json\0$text")
+    let dw = std.json.Writer.with_capacity(256)
+    dw.begin_object()
+    if channel_id_opt is .Some(cid) {
+        dw.field_str("channelId", cid)
+    }
+    dw.field_str("clientMutationId", client_mutation_id)
+    dw.key("routedTargets")
+    dw.begin_array()
+    for i in 0..mentions.len() { dw.str(mentions[i]) }
+    dw.end_array()
+    dw.end_object()
+    let data_json = dw.finish()
+
+    let msg_id = subs_next_id(mut subs, "mention", now_ms)
+    let ins_res = match try host_db_insert_idempotent_message(
+        db,
+        HostIdempotentMessageInput {
+            dedup_id: "collab.mention:$client_mutation_id",
+            op: "collab.mention",
+            payload_hash,
+            conversation_id: conversation_id.clone(),
+            channel_id: match channel_id_opt { .Some(c) => .Some(c.clone()), .None => .None },
+            message_id: msg_id,
+            kind: "mention",
+            author: author.clone(),
+            agent_id: from_agent_id,
+            text: text.clone(),
+            mentions_json: mentions_json.clone(),
+            data_json,
+            at: now_ms,
+        },
+    ) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    match ins_res {
+        .Conflict => .Err {
+            message: "clientMutationId '$client_mutation_id' already used with a different payload",
+            problem_code: .Some("mutation_conflict"),
+        },
+        .Deduplicated { response_json } => {
+            .Ok { result_json: subs_inject_dedup_true(response_json), events: [] }
+        },
+        .Inserted { message_id, seq } => {
+            let out = std.bytes.Bytes.with_capacity(384 + text.len())
+            out.push_str("{\"messageId\":")
+            out.push_str(std.json.encode<str>(message_id))
+            out.push_str(",\"conversationId\":")
+            out.push_str(std.json.encode<str>(conversation_id))
+            out.push_str(",\"channelId\":")
+            match channel_id_opt {
+                .Some(cid) => out.push_str(std.json.encode<str>(cid)),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"seq\":")
+            out.push_i64(seq)
+            out.push_str(",\"kind\":\"mention\",\"author\":")
+            out.push_str(std.json.encode<str>(author))
+            out.push_str(",\"mentions\":")
+            out.push_str(mentions_json)
+            out.push_str(",\"text\":")
+            out.push_str(std.json.encode<str>(text))
+            out.push_str(",\"clientMutationId\":")
+            out.push_str(std.json.encode<str>(client_mutation_id))
+            out.push_str(",\"deduplicated\":false,\"createdAt\":")
+            out.push_i64(now_ms)
+            out.push_byte('}')
+            let json = out.into_str_lossy()
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent { target: "conversations.$conversation_id", name: "channel:message", data_json: json.clone(), at_ms: now_ms },
+                HostWireOutboundEvent { target: "collab", name: "channel:message", data_json: json.clone(), at_ms: now_ms },
+            ]
+            if channel_id_opt is .Some(cid) {
+                evs.push(HostWireOutboundEvent { target: "channels.$cid", name: "channel:message", data_json: json.clone(), at_ms: now_ms })
+                evs.push(HostWireOutboundEvent { target: "channels", name: "channel:message", data_json: json.clone(), at_ms: now_ms })
+            }
+            .Ok { result_json: json, events: move evs }
+        },
+    }
+}
+
+// ============================================================================
+// Devbox & Pairing Tokens (`pairing.createInvite`, `pairing.redeem`, `pairing.revoke`, `pairing.status`)
+// Single-writer `<data-dir>/pairing.sqlite` (keeps `yuki.sqlite` 84-migration pure)
+// + registers paired devices in `yuki.sqlite` `paired_device` table + constant-time verification!
+// ============================================================================
+
+priv fn subs_ensure_pairing_db(mut subs: HostSubsystemsState) needs { SqliteFfi } fails { ServerError } {
+    if subs.pairing_db.len() > 0 {
+        return
+    }
+    let path = std.path.join(subs.data_dir, "pairing.sqlite")
+    let db = SqliteDb.open(path, 5000)?
+    let init_err: Option<ServerError> = try {
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS pairing_invites (
+               invite_id TEXT PRIMARY KEY,
+               invite_hash TEXT NOT NULL UNIQUE,
+               label TEXT NOT NULL,
+               scopes TEXT NOT NULL,
+               max_uses INTEGER NOT NULL DEFAULT 1,
+               uses_left INTEGER NOT NULL DEFAULT 1,
+               expires_at INTEGER NOT NULL,
+               revoked_at INTEGER,
+               redeemed_at INTEGER,
+               redeemed_device_id TEXT,
+               created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS pairing_device_tokens (
+               device_id TEXT PRIMARY KEY,
+               token_hash TEXT NOT NULL UNIQUE,
+               scopes TEXT NOT NULL,
+               invite_id TEXT,
+               expires_at INTEGER,
+               revoked_at INTEGER,
+               last_used_at INTEGER,
+               created_at INTEGER NOT NULL
+             );",
+        )?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if init_err is .Some(err) {
+        db.close_quiet()
+        fail err
+    }
+    subs.pairing_db.push(move db)
+}
+
+priv fn subs_random_hex_token(prefix: str) -> str needs { std.sys.Random } fails { ServerError } {
+    let raw = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        err => fail ServerError.Io { context: "pairing.random", detail: "getentropy failed: ${err.code}" },
+    }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + 64)
+    out.push_str(prefix)
+    for i in 0..raw.len() {
+        let v = raw[i]
+        out.push_byte(hex.byte(((v >> 4) & 15u8).to_u64()))
+        out.push_byte(hex.byte((v & 15u8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+priv fn subs_is_valid_scope_token(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '*'
+            || c == ':'
+            || c == '.'
+            || c == '-'
+            || c == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn subs_pairing_is_rate_limited(mut subs: HostSubsystemsState, now_ms: i64) -> bool {
+    let kept: Vec<i64> = []
+    let cutoff = now_ms - HOST_PAIRING_RATE_WINDOW_MS
+    for i in 0..subs.pairing_fail_times.len() {
+        if subs.pairing_fail_times[i] > cutoff {
+            kept.push(subs.pairing_fail_times[i])
+        }
+    }
+    subs.pairing_fail_times = kept
+    subs.pairing_fail_times.len() >= HOST_PAIRING_MAX_FAILS_PER_WINDOW
+}
+
+priv fn subs_pairing_record_failure(mut subs: HostSubsystemsState, now_ms: i64) {
+    subs.pairing_fail_times.push(now_ms)
+}
+
+/// Verifies a Bearer device token against `<data-dir>/pairing.sqlite` using constant-time
+/// SHA-256 comparison across ALL rows (never short-circuiting) and confirms the device is active
+/// (non-revoked) in BOTH `pairing.sqlite` AND `yuki.sqlite` `paired_device`.
+pub fn host_subsystems_verify_device_token(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    candidate_token: str,
+    now_ms: i64,
+) -> Option<(str, Vec<str>)> needs { SqliteFfi, std.sys.Fs } {
+    if candidate_token.is_empty() {
+        return .None
+    }
+    let ppath = std.path.join(subs.data_dir, "pairing.sqlite")
+    let has_db = subs.pairing_db.len() > 0
+        || (try { std.sys.Fs.exists(ppath)? } catch { std.sys.IoError { .. } => false })
+    if !has_db {
+        return .None
+    }
+    if (try subs_ensure_pairing_db(mut subs)) is .Err(_) {
+        return .None
+    }
+    let pdb = subs.pairing_db[0]
+    let cand_hash = host_sha256_str(candidate_token)
+    let stmt = match try pdb.prepare(
+        "SELECT device_id, token_hash, scopes, expires_at, revoked_at FROM pairing_device_tokens;",
+    ) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    defer stmt.finalize_quiet()
+
+    let matched_id: Option<str> = .None
+    let matched_scopes_json = ""
+    let matched_ok = false
+    loop {
+        match try stmt.step() {
+            .Ok(.Row) => {
+                let row_id = match try stmt.column_text(0) { .Ok(v) => v, .Err(_) => continue }
+                let row_hash = match try stmt.column_text(1) { .Ok(v) => v, .Err(_) => continue }
+                let row_scopes = match try stmt.column_text(2) { .Ok(v) => v, .Err(_) => continue }
+                let exp_opt: Option<i64> = match try stmt.column_i64_opt(3) { .Ok(v) => v, .Err(_) => .None }
+                let rev_opt: Option<i64> = match try stmt.column_i64_opt(4) { .Ok(v) => v, .Err(_) => .None }
+                // Constant-time comparison without early break so timing reveals neither bytes nor row order.
+                if host_token_matches(cand_hash, row_hash) {
+                    let not_revoked = rev_opt.is_none()
+                    let not_expired = match exp_opt {
+                        .Some(exp) => now_ms < exp,
+                        .None => true,
+                    }
+                    if not_revoked && not_expired {
+                        matched_id = .Some(row_id)
+                        matched_scopes_json = row_scopes
+                        matched_ok = true
+                    }
+                }
+                continue
+            },
+            _ => break,
+        }
+    }
+    if !matched_ok {
+        return .None
+    }
+    let .Some(device_id) = matched_id else { return .None }
+    let active_in_yuki = match try host_db_is_device_active(db, device_id) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !active_in_yuki {
+        return .None
+    }
+    let upd = match try pdb.prepare("UPDATE pairing_device_tokens SET last_used_at = ?1 WHERE device_id = ?2;") {
+        .Ok(s) => s,
+        .Err(_) => return .Some((device_id, subs_decode_json_str_array(matched_scopes_json))),
+    }
+    defer upd.finalize_quiet()
+    if (try {
+        upd.bind_i64(1, now_ms)?
+        upd.bind_text(2, device_id)?
+        let _ = upd.step()?
+    }) is .Err(_) {
+        ()
+    }
+    .Some((device_id, subs_decode_json_str_array(matched_scopes_json)))
+}
+
+/// Re-verifies that an already-authenticated paired device has NOT been revoked mid-session.
+pub fn host_subsystems_is_device_still_active(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    device_id: str,
+    now_ms: i64,
+) -> bool needs { SqliteFfi, std.sys.Fs } {
+    let active_yuki = match try host_db_is_device_active(db, device_id) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !active_yuki {
+        return false
+    }
+    let ppath = std.path.join(subs.data_dir, "pairing.sqlite")
+    let has_db = subs.pairing_db.len() > 0
+        || (try { std.sys.Fs.exists(ppath)? } catch { std.sys.IoError { .. } => false })
+    if !has_db {
+        return false
+    }
+    if (try subs_ensure_pairing_db(mut subs)) is .Err(_) {
+        return false
+    }
+    let pdb = subs.pairing_db[0]
+    let stmt = match try pdb.prepare(
+        "SELECT expires_at, revoked_at FROM pairing_device_tokens WHERE device_id = ?1 LIMIT 1;",
+    ) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    defer stmt.finalize_quiet()
+    if (try stmt.bind_text(1, device_id)) is .Err(_) {
+        return false
+    }
+    match try stmt.step() {
+        .Ok(.Row) => {
+            let exp_opt: Option<i64> = match try stmt.column_i64_opt(0) { .Ok(v) => v, .Err(_) => .None }
+            let rev_opt: Option<i64> = match try stmt.column_i64_opt(1) { .Ok(v) => v, .Err(_) => .None }
+            if rev_opt.is_some() {
+                return false
+            }
+            match exp_opt {
+                .Some(exp) => now_ms < exp,
+                .None => true,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Revokes a device token inside `<data-dir>/pairing.sqlite` (if present). Called by BOTH
+/// `pairing.revoke` and `devices.revoke` so either path immediately invalidates the device token.
+pub fn host_subsystems_revoke_device_token(
+    mut subs: HostSubsystemsState,
+    device_id: str,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    let ppath = std.path.join(subs.data_dir, "pairing.sqlite")
+    let has_db = subs.pairing_db.len() > 0
+        || (try { std.sys.Fs.exists(ppath)? } catch { std.sys.IoError { .. } => false })
+    if !has_db {
+        return
+    }
+    subs_ensure_pairing_db(mut subs)?
+    let pdb = subs.pairing_db[0]
+    let stmt = pdb.prepare(
+        "UPDATE pairing_device_tokens SET revoked_at = COALESCE(revoked_at, ?1) WHERE device_id = ?2;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_i64(1, now_ms)?
+    stmt.bind_text(2, device_id)?
+    let _ = stmt.step()?
+}
+
+/// Checks whether a scoped device token's `scopes` permit invoking `(target, action)`.
+pub fn host_subsystems_check_scope(scopes: Vec<str>, target: str, action: str) -> bool {
+    let full = "$target.$action"
+    let is_read_action = action == "status"
+        || action == "list"
+        || action == "get"
+        || action == "read"
+        || action == "history"
+        || action == "search"
+    let is_admin_only = target == "plugins"
+        || (target == "pairing" && (action == "createInvite" || action == "revoke"))
+        || (target == "devices" && (action == "register" || action == "revoke"))
+    for i in 0..scopes.len() {
+        let sc = scopes[i]
+        if sc == "*" || sc == "admin" {
+            return true
+        }
+        if sc == full || sc == target || sc == "$target.*" || sc == "$target:$action" {
+            return true
+        }
+        if sc == "read" && is_read_action && !is_admin_only {
+            return true
+        }
+        if sc == "client" && !is_admin_only {
+            return true
+        }
+    }
+    false
+}
+
+priv fn subs_handle_pairing_create_invite(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+    let label = acp_json_opt_str(doc, "label") ?? "Paired Device"
+    if label.is_empty() || label.len() > 128 {
+        return .Err { message: "label must be 1..128 bytes", problem_code: .Some("invalid_args") }
+    }
+    let ttl_ms = match subs_parse_bounded_u64(
+        doc,
+        "ttlMs",
+        .Some(HOST_PAIRING_DEFAULT_TTL_MS),
+        HOST_PAIRING_MIN_TTL_MS,
+        HOST_PAIRING_MAX_TTL_MS,
+    ) {
+        .Ok(v) => v,
+        .Err(detail) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+    }
+    let max_uses = match subs_parse_bounded_u64(
+        doc,
+        "maxUses",
+        .Some(1u64),
+        1u64,
+        RELAY_INVITE_MAX_USES.to_u64(),
+    ) {
+        .Ok(v) => v,
+        .Err(detail) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+    }
+    // PM 187: strict string-array validation on scopes!
+    let scopes: Vec<str> = if acp_json_opt_field(doc, "scopes").is_some() {
+        match subs_parse_str_array(doc, "scopes") {
+            .Ok(v) => v,
+            .Err(detail) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+        }
+    } else {
+        ["client"]
+    }
+    if scopes.is_empty() {
+        return .Err { message: "scopes must be non-empty", problem_code: .Some("invalid_args") }
+    }
+    for i in 0..scopes.len() {
+        if !subs_is_valid_scope_token(scopes[i]) {
+            return .Err { message: "invalid scope token '${scopes[i]}'", problem_code: .Some("invalid_args") }
+        }
+    }
+
+    if (try subs_ensure_pairing_db(mut subs)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let invite_token = match try subs_random_hex_token("ypi_") {
+        .Ok(t) => t,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("crypto_error") },
+    }
+    let invite_hash = host_sha256_str(invite_token)
+    let invite_id = subs_next_id(mut subs, "inv", now_ms)
+    let expires_at = now_ms + ttl_ms.to_i64()
+    let scopes_json = subs_encode_str_array(scopes)
+
+    let pdb = subs.pairing_db[0]
+    let ins_err: Option<ServerError> = try {
+        let stmt = pdb.prepare(
+            "INSERT INTO pairing_invites (
+               invite_id, invite_hash, label, scopes, max_uses, uses_left, expires_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7);",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, invite_id)?
+        stmt.bind_text(2, invite_hash)?
+        stmt.bind_text(3, label)?
+        stmt.bind_text(4, scopes_json)?
+        stmt.bind_i64(5, max_uses.to_i64())?
+        stmt.bind_i64(6, expires_at)?
+        stmt.bind_i64(7, now_ms)?
+        let _ = stmt.step()?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if ins_err is .Some(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let ev_w = std.json.Writer.with_capacity(192)
+    ev_w.begin_object()
+    ev_w.field_str("inviteId", invite_id)
+    ev_w.field_str("label", label)
+    ev_w.field_i64("maxUses", max_uses.to_i64())
+    ev_w.field_i64("expiresAt", expires_at)
+    ev_w.field_i64("createdAt", now_ms)
+    ev_w.end_object()
+    let ev_json = ev_w.finish()
+
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_str("{\"inviteId\":")
+    out.push_str(std.json.encode<str>(invite_id))
+    out.push_str(",\"inviteToken\":")
+    out.push_str(std.json.encode<str>(invite_token))
+    out.push_str(",\"label\":")
+    out.push_str(std.json.encode<str>(label))
+    out.push_str(",\"scopes\":")
+    out.push_str(scopes_json)
+    out.push_str(",\"maxUses\":")
+    out.push_u64(max_uses)
+    out.push_str(",\"usesLeft\":")
+    out.push_u64(max_uses)
+    out.push_str(",\"expiresAt\":")
+    out.push_i64(expires_at)
+    out.push_str(",\"createdAt\":")
+    out.push_i64(now_ms)
+    out.push_byte('}')
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "pairing", name: "pairing:invite_created", data_json: ev_json, at_ms: now_ms },
+    ]
+    .Ok { result_json: out.into_str_lossy(), events: move evs }
+}
+
+priv fn subs_handle_pairing_redeem(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+    if subs_pairing_is_rate_limited(mut subs, now_ms) {
+        return .Err {
+            message: "too many failed pairing redemption attempts; try again later",
+            problem_code: .Some("rate_limited"),
+        }
+    }
+    let invite_token = acp_json_opt_str(doc, "inviteToken") ?? ""
+    if invite_token.is_empty() || invite_token.len() > 256 {
+        subs_pairing_record_failure(mut subs, now_ms)
+        return .Err { message: "pairing.redeem requires inviteToken", problem_code: .Some("invalid_invite") }
+    }
+    let device_name = acp_json_opt_str(doc, "deviceName") ?? acp_json_opt_str(doc, "name") ?? ""
+    if device_name.is_empty() || device_name.len() > 128 {
+        return .Err { message: "pairing.redeem requires deviceName (1..128 bytes)", problem_code: .Some("invalid_args") }
+    }
+    let pub_key = acp_json_opt_str(doc, "pubKey") ?? ""
+    if pub_key.is_empty() || pub_key.len() > 256 {
+        return .Err { message: "pairing.redeem requires pubKey (1..256 bytes)", problem_code: .Some("invalid_args") }
+    }
+    let device_id = match acp_json_opt_str(doc, "deviceId") {
+        .Some(id) if !id.is_empty() => {
+            if !subs_is_safe_id(id, 128) {
+                return .Err { message: "deviceId must match [A-Za-z0-9_-]{1,128}", problem_code: .Some("invalid_args") }
+            }
+            id
+        },
+        _ => subs_next_id(mut subs, "dev", now_ms),
+    }
+
+    if (try subs_ensure_pairing_db(mut subs)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let device_token = match try subs_random_hex_token("ydt_") {
+        .Ok(t) => t,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("crypto_error") },
+    }
+    let token_hash = host_sha256_str(device_token)
+    let cand_hash = host_sha256_str(invite_token)
+    let pdb = subs.pairing_db[0]
+
+    let found_invite_id: Option<str> = .None
+    let found_scopes_json = "[\"client\"]"
+    let found_uses_left: i64 = 0
+    let found_expires_at: i64 = 0
+    let found_revoked = false
+
+    let scan_err: Option<ServerError> = try {
+        let sel = pdb.prepare(
+            "SELECT invite_id, invite_hash, scopes, uses_left, expires_at, revoked_at FROM pairing_invites;",
+        )?
+        defer sel.finalize_quiet()
+        while sel.step()? is .Row {
+            let iid = sel.column_text(0)?
+            let ihash = sel.column_text(1)?
+            let iscopes = sel.column_text(2)?
+            let uses_left = sel.column_i64(3)
+            let exp = sel.column_i64(4)
+            let rev = sel.column_i64_opt(5)?
+            // Constant-time comparison across all invites without early break.
+            if host_token_matches(cand_hash, ihash) {
+                found_invite_id = .Some(iid)
+                found_scopes_json = iscopes
+                found_uses_left = uses_left
+                found_expires_at = exp
+                found_revoked = rev.is_some()
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if scan_err is .Some(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let .Some(invite_id) = found_invite_id else {
+        subs_pairing_record_failure(mut subs, now_ms)
+        return .Err { message: "invalid pairing invite token", problem_code: .Some("invalid_invite") }
+    }
+    if found_revoked {
+        subs_pairing_record_failure(mut subs, now_ms)
+        return .Err { message: "pairing invite has been revoked", problem_code: .Some("invite_revoked") }
+    }
+    if now_ms >= found_expires_at {
+        subs_pairing_record_failure(mut subs, now_ms)
+        return .Err { message: "pairing invite has expired", problem_code: .Some("invite_expired") }
+    }
+    if found_uses_left <= 0 {
+        subs_pairing_record_failure(mut subs, now_ms)
+        return .Err { message: "pairing invite has already been redeemed", problem_code: .Some("invite_exhausted") }
+    }
+
+    // Register paired device in `yuki.sqlite` FIRST so duplicate deviceId fails without burning the invite.
+    if (try host_db_register_device(db, device_id, device_name, pub_key, now_ms)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("device_register_failed") }
+    }
+
+    let commit_err: Option<ServerError> = try {
+        pdb.with_transaction() {
+            let upd = pdb.prepare(
+                "UPDATE pairing_invites
+                 SET uses_left = uses_left - 1, redeemed_at = ?1, redeemed_device_id = ?2
+                 WHERE invite_id = ?3 AND revoked_at IS NULL AND expires_at > ?1 AND uses_left > 0;",
+            )?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, now_ms)?
+            upd.bind_text(2, device_id)?
+            upd.bind_text(3, invite_id)?
+            let _ = upd.step()?
+            if pdb.query_i64("SELECT changes();")? != 1 {
+                fail ServerError.InvalidArg { detail: "invite_exhausted" }
+            }
+
+            let ins = pdb.prepare(
+                "INSERT INTO pairing_device_tokens (
+                   device_id, token_hash, scopes, invite_id, expires_at, revoked_at, last_used_at, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?5);",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, device_id)?
+            ins.bind_text(2, token_hash)?
+            ins.bind_text(3, found_scopes_json)?
+            ins.bind_text(4, invite_id)?
+            ins.bind_i64(5, now_ms)?
+            let _ = ins.step()?
+        }?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if commit_err is .Some(err) {
+        // Compensate `paired_device` row if invite claim raced or failed.
+        let comp_note = match try host_db_revoke_device(db, device_id, now_ms) {
+            .Ok(_) => "",
+            .Err(cerr) => " (device revoke compensation failed: ${cerr.format()})",
+        }
+        subs_pairing_record_failure(mut subs, now_ms)
+        let msg = "${err.format()}$comp_note"
+        let code = if msg.contains("invite_exhausted") { "invite_exhausted" } else { "db_error" }
+        return .Err { message: msg, problem_code: .Some(code) }
+    }
+
+    let ev_out = std.bytes.Bytes.with_capacity(256)
+    ev_out.push_str("{\"deviceId\":")
+    ev_out.push_str(std.json.encode<str>(device_id))
+    ev_out.push_str(",\"deviceName\":")
+    ev_out.push_str(std.json.encode<str>(device_name))
+    ev_out.push_str(",\"inviteId\":")
+    ev_out.push_str(std.json.encode<str>(invite_id))
+    ev_out.push_str(",\"scopes\":")
+    ev_out.push_str(found_scopes_json)
+    ev_out.push_str(",\"createdAt\":")
+    ev_out.push_i64(now_ms)
+    ev_out.push_byte('}')
+    let ev_json = ev_out.into_str_lossy()
+
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"deviceId\":")
+    out.push_str(std.json.encode<str>(device_id))
+    out.push_str(",\"deviceName\":")
+    out.push_str(std.json.encode<str>(device_name))
+    out.push_str(",\"pubKey\":")
+    out.push_str(std.json.encode<str>(pub_key))
+    out.push_str(",\"deviceToken\":")
+    out.push_str(std.json.encode<str>(device_token))
+    out.push_str(",\"scopes\":")
+    out.push_str(found_scopes_json)
+    out.push_str(",\"inviteId\":")
+    out.push_str(std.json.encode<str>(invite_id))
+    out.push_str(",\"createdAt\":")
+    out.push_i64(now_ms)
+    out.push_byte('}')
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "pairing", name: "pairing:device_paired", data_json: ev_json, at_ms: now_ms },
+    ]
+    .Ok { result_json: out.into_str_lossy(), events: move evs }
+}
+
+priv fn subs_handle_pairing_revoke(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let invite_id_opt: Option<str> = match acp_json_opt_str(doc, "inviteId") {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => .None,
+    }
+    let device_id_opt: Option<str> = match acp_json_opt_str(doc, "deviceId") {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => .None,
+    }
+    if invite_id_opt.is_none() && device_id_opt.is_none() {
+        return .Err {
+            message: "pairing.revoke requires inviteId or deviceId",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    if (try subs_ensure_pairing_db(mut subs)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let pdb = subs.pairing_db[0]
+
+    let invite_revoked = false
+    if invite_id_opt is .Some(iid) {
+        let rev_res = try {
+            let upd = pdb.prepare(
+                "UPDATE pairing_invites SET revoked_at = COALESCE(revoked_at, ?1), uses_left = 0 WHERE invite_id = ?2;",
+            )?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, now_ms)?
+            upd.bind_text(2, iid)?
+            let _ = upd.step()?
+            pdb.query_i64("SELECT changes();")? > 0
+        }
+        match rev_res {
+            .Ok(changed) => { invite_revoked = changed },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+    }
+
+    let device_revoked = false
+    if device_id_opt is .Some(did) {
+        let yuki_rev = match try host_db_revoke_device(db, did, now_ms) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let tok_rev = match try {
+            let upd = pdb.prepare(
+                "UPDATE pairing_device_tokens SET revoked_at = COALESCE(revoked_at, ?1) WHERE device_id = ?2;",
+            )?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, now_ms)?
+            upd.bind_text(2, did)?
+            let _ = upd.step()?
+            pdb.query_i64("SELECT changes();")? > 0
+        } {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        device_revoked = yuki_rev || tok_rev
+    }
+
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    match invite_id_opt {
+        .Some(iid) => w.field_str("inviteId", iid),
+        .None => w.field_null("inviteId"),
+    }
+    w.field_bool("inviteRevoked", invite_revoked)
+    match device_id_opt {
+        .Some(did) => w.field_str("deviceId", did),
+        .None => w.field_null("deviceId"),
+    }
+    w.field_bool("deviceRevoked", device_revoked)
+    w.field_i64("revokedAt", now_ms)
+    w.end_object()
+    let json = w.finish()
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "pairing", name: "pairing:revoked", data_json: json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: json, events: move evs }
+}
+
+priv fn subs_handle_pairing_status(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let include_revoked = subs_opt_bool(doc, "includeRevoked") ?? false
+    let include_expired = subs_opt_bool(doc, "includeExpired") ?? false
+
+    let devices = match try host_db_list_devices(db) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let ppath = std.path.join(subs.data_dir, "pairing.sqlite")
+    let has_pdb = subs.pairing_db.len() > 0
+        || (try { std.sys.Fs.exists(ppath)? } catch { std.sys.IoError { .. } => false })
+
+    let scopes_by_dev: Map<str, str> = Map.new()
+    let invites_buf = std.bytes.Bytes.with_capacity(256)
+    invites_buf.push_byte('[')
+    let inv_count: u64 = 0
+    let active_invite_count: u64 = 0
+
+    if has_pdb {
+        if (try subs_ensure_pairing_db(mut subs)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let pdb = subs.pairing_db[0]
+        let q_err: Option<ServerError> = try {
+            let tstmt = pdb.prepare("SELECT device_id, scopes FROM pairing_device_tokens;")?
+            defer tstmt.finalize_quiet()
+            while tstmt.step()? is .Row {
+                scopes_by_dev.insert(tstmt.column_text(0)?, tstmt.column_text(1)?)
+            }
+
+            let istmt = pdb.prepare(
+                "SELECT invite_id, label, scopes, max_uses, uses_left, expires_at, revoked_at, redeemed_at, redeemed_device_id, created_at
+                 FROM pairing_invites ORDER BY created_at DESC, invite_id ASC;",
+            )?
+            defer istmt.finalize_quiet()
+            while istmt.step()? is .Row {
+                let iid = istmt.column_text(0)?
+                let label = istmt.column_text(1)?
+                let scopes_json = istmt.column_text(2)?
+                let max_uses = istmt.column_i64(3)
+                let uses_left = istmt.column_i64(4)
+                let exp = istmt.column_i64(5)
+                let rev = istmt.column_i64_opt(6)?
+                let red_at = istmt.column_i64_opt(7)?
+                let red_dev = istmt.column_text_opt(8)?
+                let created = istmt.column_i64(9)
+
+                let is_revoked = rev.is_some()
+                let is_expired = now_ms >= exp
+                let is_active = !is_revoked && !is_expired && uses_left > 0
+                if is_active {
+                    active_invite_count += 1
+                }
+                if (is_revoked && !include_revoked) || (is_expired && !include_expired) {
+                    continue
+                }
+                if inv_count > 0 { invites_buf.push_byte(',') }
+                inv_count += 1
+                invites_buf.push_str("{\"inviteId\":")
+                invites_buf.push_str(std.json.encode<str>(iid))
+                invites_buf.push_str(",\"label\":")
+                invites_buf.push_str(std.json.encode<str>(label))
+                invites_buf.push_str(",\"scopes\":")
+                invites_buf.push_str(scopes_json)
+                invites_buf.push_str(",\"maxUses\":")
+                invites_buf.push_i64(max_uses)
+                invites_buf.push_str(",\"usesLeft\":")
+                invites_buf.push_i64(uses_left)
+                invites_buf.push_str(",\"active\":")
+                invites_buf.push_str(if is_active { "true" } else { "false" })
+                invites_buf.push_str(",\"expiresAt\":")
+                invites_buf.push_i64(exp)
+                invites_buf.push_str(",\"revokedAt\":")
+                match rev {
+                    .Some(v) => invites_buf.push_i64(v),
+                    .None => invites_buf.push_str("null"),
+                }
+                invites_buf.push_str(",\"redeemedAt\":")
+                match red_at {
+                    .Some(v) => invites_buf.push_i64(v),
+                    .None => invites_buf.push_str("null"),
+                }
+                invites_buf.push_str(",\"redeemedDeviceId\":")
+                match red_dev {
+                    .Some(v) => invites_buf.push_str(std.json.encode<str>(v)),
+                    .None => invites_buf.push_str("null"),
+                }
+                invites_buf.push_str(",\"createdAt\":")
+                invites_buf.push_i64(created)
+                invites_buf.push_byte('}')
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if q_err is .Some(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+    }
+    invites_buf.push_byte(']')
+
+    let devs_buf = std.bytes.Bytes.with_capacity(256)
+    devs_buf.push_byte('[')
+    let active_device_count: u64 = 0
+    let listed_devs: u64 = 0
+    for i in 0..devices.len() {
+        let d = devices[i]
+        let is_active = d.revoked_at.is_none()
+        if is_active {
+            active_device_count += 1
+        }
+        if !is_active && !include_revoked {
+            continue
+        }
+        if listed_devs > 0 { devs_buf.push_byte(',') }
+        listed_devs += 1
+        let dev_scopes = match scopes_by_dev.lookup(d.id) {
+            .Some(s) => s.clone(),
+            .None => "[]",
+        }
+        devs_buf.push_str("{\"id\":")
+        devs_buf.push_str(std.json.encode<str>(d.id))
+        devs_buf.push_str(",\"name\":")
+        devs_buf.push_str(std.json.encode<str>(d.name))
+        devs_buf.push_str(",\"pubKey\":")
+        devs_buf.push_str(std.json.encode<str>(d.pub_key))
+        devs_buf.push_str(",\"scopes\":")
+        devs_buf.push_str(dev_scopes)
+        devs_buf.push_str(",\"active\":")
+        devs_buf.push_str(if is_active { "true" } else { "false" })
+        devs_buf.push_str(",\"createdAt\":")
+        devs_buf.push_i64(d.created_at)
+        devs_buf.push_str(",\"revokedAt\":")
+        match d.revoked_at {
+            .Some(r) => devs_buf.push_i64(r),
+            .None => devs_buf.push_str("null"),
+        }
+        devs_buf.push_byte('}')
+    }
+    devs_buf.push_byte(']')
+
+    let out = std.bytes.Bytes.with_capacity(256 + invites_buf.len() + devs_buf.len())
+    out.push_str("{\"mode\":\"standalone_devbox\",\"activeInviteCount\":")
+    out.push_u64(active_invite_count)
+    out.push_str(",\"activeDeviceCount\":")
+    out.push_u64(active_device_count)
+    out.push_str(",\"invites\":")
+    out.push_bytes(invites_buf.view_of())
+    out.push_str(",\"devices\":")
+    out.push_bytes(devs_buf.view_of())
+    out.push_byte('}')
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+// ============================================================================
 // Unified Subsystem Dispatcher & Graceful Shutdown
 // ============================================================================
 
@@ -2537,7 +5193,47 @@ pub fn host_subsystems_try_dispatch(
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
+    std.sys.Random,
 } {
+    if target == "artifacts" && action == "publish" {
+        return .Some(subs_handle_artifacts_publish(db, mut subs, doc, now_ms))
+    }
+    if target == "artifacts" && action == "list" {
+        return .Some(subs_handle_artifacts_list(db, doc))
+    }
+    if target == "artifacts" && action == "read" {
+        return .Some(subs_handle_artifacts_read(db, subs, doc))
+    }
+    if target == "attachments" && action == "put" {
+        return .Some(subs_handle_attachments_put(db, mut subs, doc, now_ms))
+    }
+    if target == "attachments" && action == "get" {
+        return .Some(subs_handle_attachments_get(db, subs, doc))
+    }
+    if target == "channels" && action == "create" {
+        return .Some(subs_handle_channels_create(db, mut subs, doc, now_ms))
+    }
+    if target == "channels" && action == "list" {
+        return .Some(subs_handle_channels_list(db, doc))
+    }
+    if target == "channels" && action == "send" {
+        return .Some(subs_handle_channels_send(db, mut subs, doc, now_ms))
+    }
+    if target == "collab" && action == "mention" {
+        return .Some(subs_handle_collab_mention(db, mut subs, doc, now_ms))
+    }
+    if target == "pairing" && action == "createInvite" {
+        return .Some(subs_handle_pairing_create_invite(mut subs, doc, now_ms))
+    }
+    if target == "pairing" && action == "redeem" {
+        return .Some(subs_handle_pairing_redeem(db, mut subs, doc, now_ms))
+    }
+    if target == "pairing" && action == "revoke" {
+        return .Some(subs_handle_pairing_revoke(db, mut subs, doc, now_ms))
+    }
+    if target == "pairing" && action == "status" {
+        return .Some(subs_handle_pairing_status(db, mut subs, doc, now_ms))
+    }
     if target == "tasks" && action == "gate" {
         return .Some(subs_handle_tasks_gate(db, doc, now_ms))
     }
@@ -2625,6 +5321,7 @@ pub fn host_subsystems_shutdown_all(
         mem_db,
         lib_db,
         ext_db,
+        pairing_db,
         ext_host,
         ptys,
         ..
@@ -2652,6 +5349,13 @@ pub fn host_subsystems_shutdown_all(
         db.close_quiet()
     }
     for db in move ext_db {
+        let _ = match try host_checkpoint_wal(db) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        db.close_quiet()
+    }
+    for db in move pairing_db {
         let _ = match try host_checkpoint_wal(db) {
             .Ok(_) => true,
             .Err(_) => false,

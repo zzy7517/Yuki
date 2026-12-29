@@ -524,7 +524,7 @@ test "host_api honest hello.ops and standalone 84-migration SQLite CRUD + full-s
         assert b64_dec2.into_str_lossy() == "Hello!"
 
         let ops = host_api_ops()
-        assert ops.len() == 47
+        assert ops.len() == 60
         for i in 0..ops.len() {
             assert ops[i].name == "${ops[i].target}.${ops[i].action}"
         }
@@ -666,6 +666,241 @@ test "host_api honest hello.ops and standalone 84-migration SQLite CRUD + full-s
 
         let state_json = host_api_initial_state_json(db)?
         assert state_json.len() > 50
+        host_verify_integrity(db)?
+    }
+}
+
+test "wave 8 N7 wire ops: artifacts PM 153, attachments safety/symlink, channels/collab T10 dedup, pairing tokens" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w8ops")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let migs = host_load_migrations(host_test_migrations_dir())?
+        let db = SqliteDb.open(db_path, 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, migs)?
+
+        let rt = HostRuntimeState.new(true, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        assert host_api_dispatch_call(db, mut rt, "projects", "create", "{\"id\":\"p1\",\"name\":\"W8\"}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "conversations", "create", "{\"id\":\"c1\",\"projectId\":\"p1\",\"name\":\"Main\"}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "tasks", "create", "{\"id\":\"t1\",\"projectId\":\"p1\",\"title\":\"Task\"}") is .Ok { .. }
+
+        // 1. Artifacts: PM 153 entry/layout checks without burning versions + immutable v1 after v2/v3 + companion carry-forward.
+        assert host_api_dispatch_call(
+            db, mut rt, "artifacts", "publish",
+            "{\"artifactId\":\"a-bad-con\",\"title\":\"Bad\",\"kind\":\"html\",\"filename\":\"con.html\",\"content\":\"<h1>no</h1>\"}",
+        ) is .Err { problem_code: .Some("bad_path"), .. }
+        assert host_api_dispatch_call(
+            db, mut rt, "artifacts", "publish",
+            "{\"artifactId\":\"a-bad-trav\",\"title\":\"Bad\",\"kind\":\"html\",\"filename\":\"../escape.html\",\"content\":\"<h1>no</h1>\"}",
+        ) is .Err { problem_code: .Some("bad_path"), .. }
+
+        match host_api_dispatch_call(
+            db, mut rt, "artifacts", "publish",
+            "{\"artifactId\":\"art1\",\"title\":\"Dashboard\",\"kind\":\"html\",\"filename\":\"index.html\",\"content\":\"<h1>v1</h1>\",\"projectId\":\"p1\",\"companions\":[{\"path\":\"Café.js\",\"content\":\"export const v = 1;\",\"contentType\":\"text/javascript\"}]}",
+        ) {
+            .Ok { result_json, .. } => assert result_json.contains("\"version\":1") && result_json.contains("Café.js"),
+            _ => assert false,
+        }
+        // Unicode case collision against carried-forward companion MUST fail WITHOUT burning v2!
+        assert host_api_dispatch_call(
+            db, mut rt, "artifacts", "publish",
+            "{\"artifactId\":\"art1\",\"filename\":\"CAFÉ.js\",\"content\":\"<h1>collide</h1>\"}",
+        ) is .Err { problem_code: .Some("invalid_artifact_layout"), .. }
+        assert host_api_dispatch_call(
+            db, mut rt, "artifacts", "publish",
+            "{\"artifactId\":\"art1\",\"filename\":\"con.html\",\"content\":\"<h1>reserved</h1>\"}",
+        ) is .Err { problem_code: .Some("bad_path"), .. }
+        // Next valid publish MUST get version 2 (no version burned!).
+        match host_api_dispatch_call(
+            db, mut rt, "artifacts", "publish",
+            "{\"artifactId\":\"art1\",\"expectedVersion\":1,\"content\":\"<h1>v2</h1>\",\"summary\":\"update\"}",
+        ) {
+            .Ok { result_json, .. } => assert result_json.contains("\"version\":2") && result_json.contains("Café.js"),
+            _ => assert false,
+        }
+        // Publish v3 adding another companion while carrying forward Café.js.
+        match host_api_dispatch_call(
+            db, mut rt, "artifacts", "publish",
+            "{\"artifactId\":\"art1\",\"expectedVersion\":2,\"content\":\"<h1>v3</h1>\",\"companions\":[{\"path\":\"styles/app.css\",\"content\":\"body{}\",\"contentType\":\"text/css\"}]}",
+        ) {
+            .Ok { result_json, .. } => assert result_json.contains("\"version\":3") && result_json.contains("Café.js") && result_json.contains("styles/app.css"),
+            _ => assert false,
+        }
+        // v1 stays readable verbatim after v2/v3!
+        match host_api_dispatch_call(db, mut rt, "artifacts", "read", "{\"artifactId\":\"art1\",\"version\":1}") {
+            .Ok { result_json, .. } => assert result_json.contains("\"version\":1") && result_json.contains("<h1>v1</h1>") && !result_json.contains("styles/app.css"),
+            _ => assert false,
+        }
+        match host_api_dispatch_call(db, mut rt, "artifacts", "read", "{\"artifactId\":\"art1\",\"version\":3,\"path\":\"Café.js\"}") {
+            .Ok { result_json, .. } => assert result_json.contains("export const v = 1;"),
+            _ => assert false,
+        }
+        match host_api_dispatch_call(db, mut rt, "artifacts", "list", "{\"projectId\":\"p1\"}") {
+            .Ok { result_json, .. } => assert result_json.contains("\"count\":1") && result_json.contains("\"currentVersion\":3"),
+            _ => assert false,
+        }
+
+        // 2. Attachments: path traversal, media header check, invalid UTF-8, symlink escape, and put/get roundtrip.
+        assert host_api_dispatch_call(
+            db, mut rt, "attachments", "put",
+            "{\"conversationId\":\"c1\",\"name\":\"../evil.txt\",\"contentType\":\"text/plain\",\"text\":\"nope\"}",
+        ) is .Err { problem_code: .Some("bad_path"), .. }
+        assert host_api_dispatch_call(
+            db, mut rt, "attachments", "put",
+            "{\"conversationId\":\"c1\",\"name\":\"fake.png\",\"contentType\":\"image/png\",\"dataBase64\":\"bm90LXBuZw==\"}",
+        ) is .Err { problem_code: .Some("invalid_media"), .. }
+        assert host_api_dispatch_call(
+            db, mut rt, "attachments", "put",
+            "{\"conversationId\":\"c1\",\"name\":\"bad.txt\",\"contentType\":\"text/plain\",\"dataBase64\":\"//8=\"}",
+        ) is .Err { problem_code: .Some("invalid_media"), .. }
+
+        assert host_api_dispatch_call(
+            db, mut rt, "attachments", "put",
+            "{\"id\":\"att-ok-1\",\"conversationId\":\"c1\",\"name\":\"note.txt\",\"contentType\":\"text/plain\",\"text\":\"hello attachment\"}",
+        ) is .Ok { .. }
+        match host_api_dispatch_call(db, mut rt, "attachments", "get", "{\"id\":\"att-ok-1\"}") {
+            .Ok { result_json, .. } => assert result_json.contains("hello attachment"),
+            _ => assert false,
+        }
+        // Symlink swap on disk MUST be blocked on attachments.get!
+        let outside = std.path.join(tmp.path(), "outside.txt")
+        let out_b = std.bytes.Bytes.new()
+        out_b.push_str("secret-outside")
+        std.sys.Fs.write_atomic(outside, out_b.view_of())?
+        let att_file = std.path.join(tmp.path(), "attachments/c1/att-ok-1-note.txt")
+        std.sys.Fs.remove(att_file)?
+        std.sys.Fs.symlink(outside, att_file)?
+        assert host_api_dispatch_call(
+            db, mut rt, "attachments", "get", "{\"id\":\"att-ok-1\"}",
+        ) is .Err { problem_code: .Some("symlink_blocked"), .. }
+
+        // 3. Channels & Collab: PM 187 array validation, T10 clientMutationId dedup, conflict, & channel:message broadcast.
+        assert host_api_dispatch_call(
+            db, mut rt, "channels", "create",
+            "{\"id\":\"ch1\",\"platform\":\"slack\",\"name\":\"Ops\",\"conversationId\":\"c1\",\"allowedSenders\":[\"alice\",123]}",
+        ) is .Err { problem_code: .Some("invalid_args"), .. }
+        match host_api_dispatch_call(
+            db, mut rt, "channels", "create",
+            "{\"id\":\"ch1\",\"platform\":\"slack\",\"name\":\"Ops\",\"conversationId\":\"c1\",\"allowedSenders\":[\"alice\"],\"token\":\"xoxb-top-secret\"}",
+        ) {
+            .Ok { result_json, .. } => assert result_json.contains("\"id\":\"ch1\"") && !result_json.contains("xoxb-top-secret"),
+            _ => assert false,
+        }
+        match host_api_dispatch_call(db, mut rt, "channels", "list", "{}") {
+            .Ok { result_json, .. } => assert result_json.contains("\"count\":1") && !result_json.contains("xoxb-top-secret"),
+            _ => assert false,
+        }
+        assert host_api_dispatch_call(
+            db, mut rt, "channels", "send",
+            "{\"channelId\":\"ch1\",\"clientMutationId\":\"m-unauth\",\"sender\":\"mallory\",\"text\":\"hi\"}",
+        ) is .Err { problem_code: .Some("sender_not_allowed"), .. }
+        match host_api_dispatch_call(
+            db, mut rt, "channels", "send",
+            "{\"channelId\":\"ch1\",\"clientMutationId\":\"m-1\",\"sender\":\"alice\",\"text\":\"deploy now\"}",
+        ) {
+            .Ok { result_json, events } => assert result_json.contains("\"deduplicated\":false") && events.len() == 3 && events[0].name == "channel:message",
+            _ => assert false,
+        }
+        // Retry with same clientMutationId -> deduplicated: true & 0 duplicate Wire broadcasts!
+        match host_api_dispatch_call(
+            db, mut rt, "channels", "send",
+            "{\"channelId\":\"ch1\",\"clientMutationId\":\"m-1\",\"sender\":\"alice\",\"text\":\"deploy now\"}",
+        ) {
+            .Ok { result_json, events } => assert result_json.contains("\"deduplicated\":true") && events.is_empty(),
+            _ => assert false,
+        }
+        // Reuse same clientMutationId with different text -> mutation_conflict!
+        assert host_api_dispatch_call(
+            db, mut rt, "channels", "send",
+            "{\"channelId\":\"ch1\",\"clientMutationId\":\"m-1\",\"sender\":\"alice\",\"text\":\"tampered\"}",
+        ) is .Err { problem_code: .Some("mutation_conflict"), .. }
+
+        assert host_api_dispatch_call(
+            db, mut rt, "collab", "mention",
+            "{\"conversationId\":\"c1\",\"clientMutationId\":\"cm-bad\",\"mentions\":[\"a\",42],\"text\":\"hi\"}",
+        ) is .Err { problem_code: .Some("invalid_args"), .. }
+        match host_api_dispatch_call(
+            db, mut rt, "collab", "mention",
+            "{\"conversationId\":\"c1\",\"channelId\":\"ch1\",\"clientMutationId\":\"cm-1\",\"mentions\":[\"agent-1\"],\"text\":\"@agent-1 check build\"}",
+        ) {
+            .Ok { result_json, events } => assert result_json.contains("\"deduplicated\":false") && events.len() == 4 && events[0].name == "channel:message",
+            _ => assert false,
+        }
+        match host_api_dispatch_call(
+            db, mut rt, "collab", "mention",
+            "{\"conversationId\":\"c1\",\"channelId\":\"ch1\",\"clientMutationId\":\"cm-1\",\"mentions\":[\"agent-1\"],\"text\":\"@agent-1 check build\"}",
+        ) {
+            .Ok { result_json, events } => assert result_json.contains("\"deduplicated\":true") && events.is_empty(),
+            _ => assert false,
+        }
+
+        // 4. Pairing tokens: random invite -> single-use redeem -> constant-time verify -> scope check -> revoke fail closed!
+        assert host_api_dispatch_call(
+            db, mut rt, "pairing", "createInvite",
+            "{\"label\":\"Bad\",\"scopes\":[\"client\",99]}",
+        ) is .Err { problem_code: .Some("invalid_args"), .. }
+        let inv_json = match host_api_dispatch_call(
+            db, mut rt, "pairing", "createInvite",
+            "{\"label\":\"Laptop\",\"ttlMs\":60000,\"maxUses\":1,\"scopes\":[\"read\",\"artifacts.read\"]}",
+        ) {
+            .Ok { result_json, .. } => result_json,
+            _ => {
+                assert false
+                ""
+            },
+        }
+        assert inv_json.contains("\"inviteToken\":\"ypi_")
+        let inv_bytes = std.bytes.Bytes.with_capacity(inv_json.len())
+        inv_bytes.push_str(inv_json)
+        let inv_cur = std.json.Cursor.new(inv_bytes.view_of())
+        let inv_doc = inv_cur.next_doc()?.get()?
+        let inv_tok = acp_json_opt_str(inv_doc, "inviteToken").get()?
+
+        let red_json = match host_api_dispatch_call(
+            db, mut rt, "pairing", "redeem",
+            "{\"inviteToken\":${std.json.encode<str>(inv_tok)},\"deviceId\":\"dev-lap-1\",\"deviceName\":\"MacBook\",\"pubKey\":\"ed25519:lap1\"}",
+        ) {
+            .Ok { result_json, .. } => result_json,
+            _ => {
+                assert false
+                ""
+            },
+        }
+        assert red_json.contains("\"deviceToken\":\"ydt_")
+        // Replay single-use invite -> invite_exhausted!
+        assert host_api_dispatch_call(
+            db, mut rt, "pairing", "redeem",
+            "{\"inviteToken\":${std.json.encode<str>(inv_tok)},\"deviceId\":\"dev-lap-2\",\"deviceName\":\"Clone\",\"pubKey\":\"ed25519:lap2\"}",
+        ) is .Err { problem_code: .Some("invite_exhausted"), .. }
+
+        let red_bytes = std.bytes.Bytes.with_capacity(red_json.len())
+        red_bytes.push_str(red_json)
+        let red_cur = std.json.Cursor.new(red_bytes.view_of())
+        let red_doc = red_cur.next_doc()?.get()?
+        let dev_tok = acp_json_opt_str(red_doc, "deviceToken").get()?
+
+        let now = std.sys.Clock.wall().ns / 1_000_000i64
+        match host_subsystems_verify_device_token(db, mut rt.subs, dev_tok, now) {
+            .Some((did, sc)) => {
+                assert did == "dev-lap-1"
+                assert host_subsystems_check_scope(sc, "artifacts", "read")
+                assert !host_subsystems_check_scope(sc, "artifacts", "publish")
+            },
+            .None => assert false,
+        }
+        assert host_subsystems_verify_device_token(db, mut rt.subs, "ydt_wrong", now).is_none()
+
+        assert host_api_dispatch_call(db, mut rt, "pairing", "status", "{}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "pairing", "revoke", "{\"deviceId\":\"dev-lap-1\"}") is .Ok { .. }
+        assert host_subsystems_verify_device_token(db, mut rt.subs, dev_tok, now).is_none()
+
         host_verify_integrity(db)?
     }
 }

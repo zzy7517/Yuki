@@ -344,7 +344,7 @@ pub fn host_token_matches(candidate: str, expected: str) -> bool {
 }
 
 /// Extracts Bearer token from `Authorization: Bearer <token>` or `X-Yuki-Token: <token>`.
-priv fn host_extract_request_token(headers_text: str) -> Option<str> {
+pub fn host_extract_request_token(headers_text: str) -> Option<str> {
     if host_header_get(headers_text, "authorization") is .Some(auth) {
         if auth.len() > 7 {
             let prefix = wire_sub(auth, 0, 7)
