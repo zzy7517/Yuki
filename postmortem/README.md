@@ -233,3 +233,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 182  | 2026-12-30 | [工作区清理误用过期归属，超时后残留锁](182-workspace-cleanup-stale-ownership.md)                                                       | Wave 5 复审       |
 | 183  | 2026-12-30 | [两个进程可同时写入同一个机器资源库](183-library-writer-lifecycle.md)                                                                  | Wave 5 复审       |
 | 184  | 2026-12-30 | [定时任务超时后会话尚未释放就允许再次运行](184-schedule-timeout-release.md)                                                            | Wave 5 复审       |
+| 185  | 2026-12-30 | [SSH 并发部署失败后覆盖已生效的新版本](185-ssh-deployment-ownership.md)                                                                | Wave 6 验收       |

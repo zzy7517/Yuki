@@ -9,9 +9,8 @@
  *   remote deployment channel without touching remote native state.
  * - Verifies SHA-256 digest of the staged binary BEFORE atomic `mv` into a
  *   versioned cache directory (`<remoteRoot>/versions/blood-<sha256>/yuki-server`).
- * - Runs remote `--version` (and optional `status`) smoke check after promotion;
- *   if health check fails, atomically rolls back to the previous known-good
- *   binary without deleting any draining generation's directory (Postmortem 094/099).
+ * - Check the private candidate before publishing. A failed attempt can discard its
+ *   staging directory but never rewinds another deployment's active symlink.
  */
 import { createHash, randomUUID } from "node:crypto";
 import { shellQuote } from "./run";
@@ -96,6 +95,7 @@ export type BloodRemoteDeployPhase =
   | "fallback_two_file_js"
   | "inspecting_state"
   | "already_current"
+  | "deferred"
   | "staging"
   | "verifying_sha256"
   | "rejected_sha256"
@@ -121,17 +121,14 @@ export interface BloodRemoteDeployExecutor {
     readonly versionDir: string;
     readonly targetBinaryPath: string;
     readonly sha256: string;
+    readonly previous: KnownGoodGeneration | null;
   }): Promise<void>;
   healthCheck(
     binaryPath: string,
     socketPath: string | null,
   ): Promise<HealthCheckResult>;
-  rollbackActive(params: {
-    readonly remoteRoot: string;
-    readonly previous: KnownGoodGeneration | null;
-    readonly failedVersionDir: string;
-  }): Promise<void>;
   pruneInactiveGenerations?(params: {
+    readonly activePath: string;
     readonly remoteRoot: string;
     readonly prunableDirs: readonly string[];
     readonly keepDirs: ReadonlySet<string>;
@@ -151,6 +148,11 @@ export interface BloodRemoteDeployOptions {
   readonly expectedSha256: string;
   readonly socketPath?: string | null | undefined;
   readonly executor: BloodRemoteDeployExecutor;
+  /** On update an older daemon may still own live work. Keep that connection and its binary. */
+  readonly handshake?: (
+    binaryPath: string,
+    active: KnownGoodGeneration | null,
+  ) => Promise<"ready" | "defer">;
 }
 
 export type BloodRemoteDeployResult =
@@ -167,7 +169,7 @@ export type BloodRemoteDeployResult =
       readonly transitions: readonly BloodRemoteDeployPhase[];
     }
   | {
-      readonly outcome: "already_current";
+      readonly outcome: "already_current" | "deferred";
       readonly negotiation: Extract<
         PlatformNegotiation,
         { readonly channel: "blood-native" }
@@ -375,13 +377,7 @@ export function bloodVersionDirOf(remoteRoot: string, sha256: string): string {
 }
 
 /**
- * Pure deployment state machine orchestrating:
- *   probe -> negotiate (fallback to two-file JS if unverified)
- *   -> inspect existing active/draining generations
- *   -> stage binary privately -> verify remote SHA-256 BEFORE atomic promote
- *   -> atomic promote -> remote `--version` / `status` health check
- *   -> atomic rollback to previous known-good binary on health-check failure
- *   -> safe prune (never deleting draining generations, Postmortem 094/099).
+ * Publish only verified candidates. Rollback never modifies the active pointer.
  */
 export async function deployBloodRemoteBinary(
   options: BloodRemoteDeployOptions,
@@ -415,7 +411,7 @@ export async function deployBloodRemoteBinary(
         ? await executor.fallbackTwoFileJs(negotiation)
         : {
             channel: "two-file-js",
-            delegated: true,
+            delegated: false,
             note: negotiation.detail,
           };
     return {
@@ -439,6 +435,7 @@ export async function deployBloodRemoteBinary(
       socketPath,
     );
     if (existingHealth.ok) {
+      await options.handshake?.(state.active.binaryPath, state.active);
       transitions.push("already_current");
       return {
         outcome: "already_current",
@@ -480,21 +477,26 @@ export async function deployBloodRemoteBinary(
     };
   }
 
-  // 5. Atomically promote verified staged binary into versioned cache path + active pointer.
-  transitions.push("promoting");
-  await executor.promoteAtomic({
-    remoteRoot,
-    stagedPath: staged.stagedPath,
-    versionDir,
-    targetBinaryPath,
-    sha256: expectedSha256,
-  });
-
-  // 6. Run remote `--version` / `status` smoke check; roll back atomically on failure or throw.
   transitions.push("health_checking");
   let health: HealthCheckResult = { ok: false, version: "", detail: "" };
   try {
-    health = await executor.healthCheck(targetBinaryPath, socketPath);
+    health = await executor.healthCheck(staged.stagedPath, socketPath);
+    if (
+      health.ok &&
+      (await options.handshake?.(staged.stagedPath, state.active)) ===
+        "defer" &&
+      state.active
+    ) {
+      await executor.cleanupStaging(staged.stagedPath);
+      transitions.push("deferred");
+      return {
+        outcome: "deferred",
+        negotiation,
+        active: state.active,
+        preservedDrainingDirs,
+        transitions,
+      };
+    }
   } catch (error) {
     health = {
       ok: false,
@@ -504,24 +506,35 @@ export async function deployBloodRemoteBinary(
   }
   if (!health.ok) {
     transitions.push("rolling_back");
-    await executor.rollbackActive({
-      remoteRoot,
-      previous: state.active,
-      failedVersionDir: versionDir,
-    });
+    await executor.cleanupStaging(staged.stagedPath);
     transitions.push("rolled_back");
+    const current = await executor.readState(remoteRoot);
     return {
       outcome: "rolled_back",
       negotiation,
       reason: health.detail,
       failedSha256: expectedSha256,
-      rolledBackTo: state.active,
+      rolledBackTo: current.active,
       preservedDrainingDirs,
       transitions,
     };
   }
 
-  // 7. Prune ONLY obsolete, non-active, non-draining generations (Postmortem 094/099).
+  transitions.push("promoting");
+  try {
+    await executor.promoteAtomic({
+      remoteRoot,
+      stagedPath: staged.stagedPath,
+      versionDir,
+      targetBinaryPath,
+      sha256: expectedSha256,
+      previous: state.active,
+    });
+  } catch (error) {
+    await executor.cleanupStaging(staged.stagedPath);
+    throw error;
+  }
+
   let prunedDirs: readonly string[] = [];
   if (executor.pruneInactiveGenerations !== undefined) {
     transitions.push("pruning");
@@ -538,6 +551,7 @@ export async function deployBloodRemoteBinary(
       prunedDirs = await executor.pruneInactiveGenerations({
         remoteRoot,
         prunableDirs,
+        activePath: targetBinaryPath,
         keepDirs,
         drainingDirs: state.drainingDirs,
       });
@@ -585,6 +599,14 @@ export function parseBloodPlatformProbeOutput(
   };
 }
 
+// Each SSH command releases its kernel lock on exit, including lost connections.
+function lockVersions(root: string): string[] {
+  return [
+    `exec 9>${shellQuote(`${root}/versions/.lock`)}`,
+    "flock -x 9 || exit 1",
+  ];
+}
+
 /**
  * Create a POSIX `LinkAccess`-backed executor that stages binaries privately (`umask 077`),
  * verifies `sha256sum` BEFORE atomic `mv`, updates the active pointer via atomic symlink swap,
@@ -627,13 +649,21 @@ export function createLinkBloodRemoteExecutor(
         "done",
       ].join("\n");
       const res = await link.command(script);
-      const lines = afterFence(res.stdout) ?? [];
+      const lines = afterFence(res.stdout);
+      if (res.code !== 0 || lines === null) {
+        throw new Error("Cannot inspect Blood remote generations");
+      }
       const activeRaw = lines
         .find((l) => l.startsWith("active="))
         ?.slice("active=".length);
       const existingVersionDirs = lines
         .filter((l) => l.startsWith("dir="))
-        .map((l) => normalizeRemotePath(l.slice("dir=".length)));
+        .map((l) => normalizeRemotePath(l.slice("dir=".length)))
+        .filter(
+          (dir) =>
+            dir.startsWith(`${cleanRoot}/versions/blood-`) &&
+            HASH.test(dir.slice(`${cleanRoot}/versions/blood-`.length)),
+        );
       const drainingDirs = new Set(
         lines
           .filter((l) => l.startsWith("draining="))
@@ -646,6 +676,14 @@ export function createLinkBloodRemoteExecutor(
           normActive,
         );
         if (match?.[1] !== undefined) {
+          if (
+            normActive !==
+            `${bloodVersionDirOf(cleanRoot, match[1])}/yuki-server`
+          ) {
+            throw new Error(
+              "Blood remote active generation outside deployment directory",
+            );
+          }
           active = {
             sha256: match[1],
             versionDir: normActive.slice(0, -"/yuki-server".length),
@@ -670,6 +708,7 @@ export function createLinkBloodRemoteExecutor(
         "umask 077",
         `mkdir -p ${shellQuote(`${cleanRoot}/versions`)} && chmod 700 ${shellQuote(`${cleanRoot}/versions`)} || exit 1`,
         `mkdir -m 700 ${shellQuote(stageDir)} || exit 1`,
+        `trap ${shellQuote(`rm -rf ${shellQuote(stageDir)}`)} HUP TERM INT`,
         `cat > ${shellQuote(stagedPath)} || { rm -rf ${shellQuote(stageDir)}; exit 1; }`,
         `chmod 700 ${shellQuote(stagedPath)} || { rm -rf ${shellQuote(stageDir)}; exit 1; }`,
         // Redirect via stdin (`< file`) so GNU `sha256sum` never emits a leading `\` escape on paths containing `\`.
@@ -679,7 +718,18 @@ export function createLinkBloodRemoteExecutor(
       const stream = await link.stream(script);
       stream.stdin.on("error", () => {});
       stream.stdin.end(bytes);
-      const run = await stream.done;
+      const timer = setTimeout(
+        () => {
+          stream.kill();
+        },
+        link.transferMs ?? 15 * 60_000,
+      );
+      const run = await stream.done.finally(() => {
+        clearTimeout(timer);
+      });
+      if (run.code !== 0) {
+        throw new Error(`Blood SSH upload failed (${run.code})`);
+      }
       const lines = afterFence(run.stdout) ?? [];
       const remoteSha256 =
         lines
@@ -702,14 +752,18 @@ export function createLinkBloodRemoteExecutor(
       stagedPath,
       versionDir,
       targetBinaryPath,
+      previous,
     }): Promise<void> {
       const stageDir = stagedPath.replace(/\/yuki-server$/u, "");
       const currentLink = `${remoteRoot.replace(/\/+$/u, "")}/versions/current`;
       const tmpLink = `${remoteRoot.replace(/\/+$/u, "")}/versions/.current-${randomUUID()}`;
       const script = [
         "umask 077",
+        ...lockVersions(remoteRoot),
+        `if [ -L ${shellQuote(currentLink)} ]; then active="$(readlink ${shellQuote(currentLink)})" || exit 1; else active=''; fi`,
+        `[ "$active" = ${shellQuote(previous?.binaryPath ?? "")} ] || [ "$active" = ${shellQuote(targetBinaryPath)} ] || exit 1`,
         `mkdir -p ${shellQuote(versionDir)} && chmod 700 ${shellQuote(versionDir)} || exit 1`,
-        `mv -f ${shellQuote(stagedPath)} ${shellQuote(targetBinaryPath)} || exit 1`,
+        `mv -Tf ${shellQuote(stagedPath)} ${shellQuote(targetBinaryPath)} || exit 1`,
         `rm -rf ${shellQuote(stageDir)}`,
         `ln -s ${shellQuote(targetBinaryPath)} ${shellQuote(tmpLink)} || exit 1`,
         `mv -Tf ${shellQuote(tmpLink)} ${shellQuote(currentLink)} || { rm -f ${shellQuote(tmpLink)}; exit 1; }`,
@@ -726,8 +780,16 @@ export function createLinkBloodRemoteExecutor(
       binaryPath: string,
       socketPath: string | null,
     ): Promise<HealthCheckResult> {
+      const digest = /\/blood-([0-9a-f]{64})\/yuki-server$/u.exec(
+        binaryPath,
+      )?.[1];
       const script = [
         `printf '%s\\n' ${shellQuote(FENCE)}`,
+        ...(digest !== undefined
+          ? [
+              `[ "$(sha256sum < ${shellQuote(binaryPath)} | cut -d' ' -f1)" = ${digest} ] || exit 1`,
+            ]
+          : []),
         `out="$(${shellQuote(binaryPath)} --version 2>&1)" || { printf 'fail=%s\\n' "$out"; exit 1; }`,
         `printf 'version=%s\\n' "$out"`,
         ...(socketPath !== null
@@ -749,29 +811,15 @@ export function createLinkBloodRemoteExecutor(
           (run.stderr.trim() || `exit ${run.code}`);
         return { ok: false, version, detail };
       }
+      if (socketPath !== null && !lines.includes("socket=present")) {
+        return { ok: false, version, detail: "Remote daemon socket missing" };
+      }
       return { ok: true, version, detail: "ok" };
     },
 
-    async rollbackActive({ remoteRoot, previous }): Promise<void> {
-      const currentLink = `${remoteRoot.replace(/\/+$/u, "")}/versions/current`;
-      if (previous === null) {
-        await link.command(`rm -f ${shellQuote(currentLink)}`);
-        return;
-      }
-      const tmpLink = `${remoteRoot.replace(/\/+$/u, "")}/versions/.current-rb-${randomUUID()}`;
-      const script = [
-        `ln -s ${shellQuote(previous.binaryPath)} ${shellQuote(tmpLink)} || exit 1`,
-        `mv -Tf ${shellQuote(tmpLink)} ${shellQuote(currentLink)} || { rm -f ${shellQuote(tmpLink)}; exit 1; }`,
-      ].join("\n");
-      const run = await link.command(script);
-      if (run.code !== 0) {
-        throw new Error(
-          `Atomic rollback failed (${run.code}): ${run.stderr.trim()}`,
-        );
-      }
-    },
-
     async pruneInactiveGenerations({
+      remoteRoot,
+      activePath,
       prunableDirs,
       drainingDirs,
     }): Promise<readonly string[]> {
@@ -780,9 +828,12 @@ export function createLinkBloodRemoteExecutor(
         if (drainingDirs.has(dir)) {
           continue;
         }
-        // Re-check `.draining` marker atomically on the remote before removing (Postmortem 094/099).
         const run = await link.command(
-          `if [ -d ${shellQuote(dir)} ] && [ ! -f ${shellQuote(`${dir}/.draining`)} ]; then rm -rf ${shellQuote(dir)} && printf 'pruned\\n'; fi`,
+          [
+            ...lockVersions(remoteRoot),
+            `[ "$(readlink ${shellQuote(`${remoteRoot}/versions/current`)})" = ${shellQuote(activePath)} ] || exit 0`,
+            `if [ -d ${shellQuote(dir)} ] && [ ! -f ${shellQuote(`${dir}/.draining`)} ]; then rm -rf ${shellQuote(dir)} && printf 'pruned\n'; fi`,
+          ].join("\n"),
         );
         if (run.code === 0 && run.stdout.includes("pruned")) {
           pruned.push(dir);

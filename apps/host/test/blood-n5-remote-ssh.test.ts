@@ -427,6 +427,9 @@ function spawnBridgeAsSshStream(
   };
 }
 
+const versionScript = (version: string) =>
+  Buffer.from(`#!/bin/sh\necho yuki-server ${version}\n`);
+
 describe("Wave 6 N5: SSH Blood Binary Deployment, Rollback & Two-File Fallback", () => {
   const dirs: string[] = [];
 
@@ -624,9 +627,6 @@ describe("Wave 6 N5: SSH Blood Binary Deployment, Rollback & Two-File Fallback",
         calls.push("healthCheck");
         throw new Error("healthCheck MUST NOT run after SHA-256 mismatch");
       },
-      async rollbackActive() {
-        calls.push("rollbackActive");
-      },
     };
 
     const result = await deployBloodRemoteBinary({
@@ -711,9 +711,6 @@ describe("Wave 6 N5: SSH Blood Binary Deployment, Rollback & Two-File Fallback",
           detail: "SIGILL on remote --version smoke check",
         };
       },
-      async rollbackActive({ previous }) {
-        currentActive = previous;
-      },
       async pruneInactiveGenerations({ prunableDirs }) {
         deletedDirs.push(...prunableDirs);
         return prunableDirs;
@@ -740,7 +737,6 @@ describe("Wave 6 N5: SSH Blood Binary Deployment, Rollback & Two-File Fallback",
       "inspecting_state",
       "staging",
       "verifying_sha256",
-      "promoting",
       "health_checking",
       "rolling_back",
       "rolled_back",
@@ -772,7 +768,7 @@ describe("Wave 6 N5: SSH Blood Binary Deployment, Rollback & Two-File Fallback",
       binaryPath: `${bloodVersionDirOf(remoteRoot, prevSha)}/yuki-server`,
     };
     let currentActive: KnownGoodGeneration | null = activeGen;
-    let rollbackCalls = 0;
+    let cleanupCalls = 0;
 
     const executor: BloodRemoteDeployExecutor = {
       async probePlatform() {
@@ -795,7 +791,9 @@ describe("Wave 6 N5: SSH Blood Binary Deployment, Rollback & Two-File Fallback",
           remoteSha256: expectedSha,
         };
       },
-      async cleanupStaging() {},
+      async cleanupStaging() {
+        cleanupCalls++;
+      },
       async promoteAtomic(params) {
         currentActive = {
           sha256: params.sha256,
@@ -806,10 +804,6 @@ describe("Wave 6 N5: SSH Blood Binary Deployment, Rollback & Two-File Fallback",
       async healthCheck() {
         throw new Error("SSH channel dropped mid health-check");
       },
-      async rollbackActive({ previous }) {
-        rollbackCalls += 1;
-        currentActive = previous;
-      },
     };
 
     const res = await deployBloodRemoteBinary({
@@ -819,7 +813,7 @@ describe("Wave 6 N5: SSH Blood Binary Deployment, Rollback & Two-File Fallback",
       executor,
     });
     expect(res.outcome).toBe("rolled_back");
-    expect(rollbackCalls).toBe(1);
+    expect(cleanupCalls).toBe(1);
     expect(currentActive).toEqual(activeGen);
   });
 
@@ -849,7 +843,6 @@ describe("Wave 6 N5: SSH Blood Binary Deployment, Rollback & Two-File Fallback",
       async healthCheck() {
         return { ok: true, version: "", detail: "" };
       },
-      async rollbackActive() {},
       async fallbackTwoFileJs(neg) {
         fallbackCalledWith = neg.reason;
         return {
@@ -872,6 +865,58 @@ describe("Wave 6 N5: SSH Blood Binary Deployment, Rollback & Two-File Fallback",
     expect(fallbackCalledWith).toBe("musl_libc");
     expect(result.transitions).toEqual(["probing", "fallback_two_file_js"]);
   });
+
+  bloodBinTest(
+    "a slow failed check cannot undo a newer activation, and a missing socket is unhealthy",
+    async () => {
+      const remoteRoot = makeTempDir("n5-");
+      const executor = createLinkBloodRemoteExecutor(createLocalShellLink());
+      const deploy = async (bytes: Buffer, extra = executor) =>
+        deployBloodRemoteBinary({
+          remoteRoot,
+          executor: extra,
+          binaryBytes: bytes,
+          expectedSha256: sha256Hex(bytes),
+        });
+      const waiting = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      await deploy(versionScript("original"));
+      const first = deploy(versionScript("A"), {
+        ...executor,
+        async healthCheck() {
+          waiting.resolve();
+          await release.promise;
+          throw new Error("late failure");
+        },
+      });
+      await waiting.promise;
+      const second = await deploy(versionScript("B")).finally(() => {
+        release.resolve();
+      });
+      const failed = await first;
+      expect(failed.outcome).toBe("rolled_back");
+      if (second.outcome !== "deployed") {
+        throw new Error(second.outcome);
+      }
+      expect(readlinkSync(join(remoteRoot, "versions", "current"))).toBe(
+        second.active.binaryPath,
+      );
+      const health = await executor.healthCheck(
+        second.active.binaryPath,
+        join(remoteRoot, "missing.sock"),
+      );
+      expect(health.ok).toBe(false);
+      const stale = await executor.pruneInactiveGenerations?.({
+        remoteRoot,
+        activePath: "old",
+        prunableDirs: [second.active.versionDir],
+        keepDirs: new Set(),
+        drainingDirs: new Set(),
+      });
+      expect(stale).toEqual([]);
+      expect(existsSync(second.active.binaryPath)).toBe(true);
+    },
+  );
 
   bloodBinTest(
     "POSIX shell executor deploys real yuki-server, preserves draining gen, and rolls back atomically on failed health check",

@@ -31,9 +31,13 @@
  * of it says it is that; and what arrives is checked before it is given the name, so that a
  * transfer cut short leaves nothing under it.
  */
+import {
+  resolveBloodRemote,
+  openBloodRemote,
+  type BloodRemoteTarget,
+} from "./blood-remote";
 import { readFileSync, statSync } from "node:fs";
 import type { RemoteBundle } from "./remote-bundle";
-import type { SshFailure } from "@yuki/client-contracts";
 import { DeployFailure } from "./deploy-failure";
 import {
   AGENT_PID_NAME,
@@ -79,6 +83,7 @@ export {
 
 /** The machine as the probe found it. */
 export interface Machine {
+  readonly home?: string;
   /** `uname -s`, lower-cased: `linux`, `darwin`, ... */
   os: string;
   /** `uname -m`: `x86_64`, `aarch64`, `arm64`, ... */
@@ -126,7 +131,7 @@ export interface Deployed {
   /** The client of the daemon, when one runs; null when the machine cannot run it. */
   program: RemoteProgram | null;
   /** Why none runs, when none does: a sentence and a step for the page. */
-  failure: SshFailure | null;
+  failure: DeployFailure["failure"] | null;
   /** A newer build is on the machine, kept from replacing a daemon with work under way. */
   update: boolean;
 }
@@ -214,7 +219,7 @@ export class Deployer {
     "fi",
     `printf 'libc=%s\\n' "$libc"`,
     `if n="$(command -v node 2>/dev/null)"; then printf 'node=%s\\n' "$n"; printf 'nodeversion=%s\\n' "$(node --version 2>/dev/null)"; else printf 'node=none\\n'; fi`,
-    `for t in xz sha256sum setsid tar; do if command -v "$t" >/dev/null 2>&1; then printf 'have=%s\\n' "$t"; fi; done`,
+    `for t in xz sha256sum setsid tar flock; do if command -v "$t" >/dev/null 2>&1; then printf 'have=%s\\n' "$t"; fi; done`,
     `printf 'room=%s\\n' "$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2 {print $4}')"`,
     `r="$HOME/${REMOTE_ROOT_NAME}"`,
     `if [ -r "$r/run/${AGENT_PID_NAME}" ]; then read -r p s h < "$r/run/${AGENT_PID_NAME}"; if kill -0 "$p" 2>/dev/null; then printf 'daemon=%s %s\\n' "$p" "$h"; else printf 'daemon=stale\\n'; fi; else printf 'daemon=none\\n'; fi`,
@@ -241,6 +246,7 @@ export class Deployer {
   static machine(lines: readonly string[]): Machine {
     const of = (key: string): string | undefined =>
       lines.find((line) => line.startsWith(`${key}=`))?.slice(key.length + 1);
+    const home = of("home");
     const nodePath = of("node");
     const [pid, sha256] = (of("daemon") ?? "").split(" ");
     const libc = of("libc");
@@ -254,6 +260,7 @@ export class Deployer {
       }
     }
     return {
+      ...(home !== undefined && isReportedPath(home) ? { home } : {}),
       os: (of("os") ?? "").toLowerCase(),
       arch: of("arch") ?? "",
       libc: libc === "glibc" || libc === "musl" ? libc : "unknown",
@@ -302,6 +309,24 @@ export class Deployer {
     };
     try {
       link.deploying("probing");
+      // Only the standalone ACP/PTY profile speaks directly to the native daemon.
+      // The full Host still needs the Node daemon for Git, inventory and schedules.
+      const native = process.env.YUKI_SSH_BACKEND === "blood";
+      const blood = resolveBloodRemote(machine);
+      if (native && blood !== null && !machine.daemon && !machine.socket) {
+        link.deploying("uploading");
+        const nativeHost = await openBloodRemote(
+          link,
+          blood,
+          this.sessions(hostId),
+          this.#options.remote,
+          null,
+        );
+        if (nativeHost) {
+          await this.#joinedAndAttach(hostId, nativeHost.program);
+          return { ...nativeHost, failure: null };
+        }
+      }
       const node = await this.#node(machine, link, note);
       const bundle = await this.#options.bundle();
       link.deploying("uploading");
@@ -315,7 +340,7 @@ export class Deployer {
       // A daemon there already is asked of itself before anything is put in its place.
       const existing =
         found !== null && machine.socket
-          ? await this.#join(hostId, link, runner, found.sha256).catch(
+          ? await this.#join(hostId, link, runner, found.sha256, blood).catch(
               (error: unknown) => {
                 // A pid file names a daemon and its socket is there, but nothing listens on it:
                 // both were left behind, by a daemon that died or by a restart of the machine
@@ -410,7 +435,13 @@ export class Deployer {
         machine,
       );
       await this.#up(link);
-      const program = await this.#join(hostId, link, runner, bundle.sha256);
+      const program = await this.#join(
+        hostId,
+        link,
+        runner,
+        bundle.sha256,
+        blood,
+      );
       note(
         `the remote program is up (${bundle.sha256.slice(0, 12)}) on Node ${program.hello.node}; it keeps ${program.hello.runtimes.join(", ")}`,
       );
@@ -778,11 +809,31 @@ export class Deployer {
     link: LinkAccess,
     node: Node & { kind: "machine" },
     sha256: string,
+    blood: BloodRemoteTarget | null,
   ): Promise<RemoteProgram> {
+    if (blood !== null) {
+      try {
+        const bridge = await openBloodRemote(
+          link,
+          blood,
+          this.sessions(hostId),
+          this.#options.remote,
+          sha256,
+        );
+        if (bridge) {
+          return bridge.program;
+        }
+      } catch (error) {
+        // Only the relay changes. The JS relay will independently verify the same daemon.
+        link.note(
+          `Blood bridge unavailable, using Node relay: ${String(error)}`,
+        );
+      }
+    }
     const script = `exec ${node.word} ${remotePath("versions", `${sha256}.relay.cjs`)} connect --root ${remotePath()}`;
     return RemoteProgram.open(
       await link.stream(script),
-      { sha256, ...(this.#options.remote ?? {}) },
+      { sha256, ...this.#options.remote },
       this.sessions(hostId),
     );
   }
