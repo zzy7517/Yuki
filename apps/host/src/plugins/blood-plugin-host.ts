@@ -168,7 +168,11 @@ export class BloodPluginHost {
   readonly #pending = new Map<number, PendingRpc>();
 
   #child: ChildProcessWithoutNullStreams | null = null;
+  #exitPromise: Promise<void> | null = null;
   #syncing: Promise<void> | null = null;
+  #stoppingWorker: Promise<void> | null = null;
+  #stopping: Promise<void> | null = null;
+  #activatingCount = 0;
   #stderrRetained = "";
   #nextId = 1;
   #crashCount = 0;
@@ -230,6 +234,41 @@ export class BloodPluginHost {
     );
   }
 
+  /** Whether `pluginId` is currently registered in this host. */
+  isRegistered(pluginId: string): boolean {
+    return this.#plugins.has(pluginId);
+  }
+
+  /** Whether `pluginId` is currently enabled in this host. */
+  isEnabled(pluginId: string): boolean {
+    return this.#plugins.get(pluginId)?.enabled === true;
+  }
+
+  /** Count of currently enabled plugins managed by this host. */
+  activeCount(): number {
+    let count = 0;
+    for (const rec of this.#plugins.values()) {
+      if (rec.enabled) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  /** Monotonic generation high-water mark for `pluginId` (0 if never activated). */
+  generationOf(pluginId: string): number {
+    return this.#generationLedger.get(pluginId) ?? 0;
+  }
+
+  /** Active generation token for `pluginId`, or `null` when not enabled. */
+  currentToken(pluginId: string): BloodPluginToken | null {
+    const rec = this.#plugins.get(pluginId);
+    if (!rec || !rec.enabled) {
+      return null;
+    }
+    return { pluginId, generation: rec.generation };
+  }
+
   /** Active subscription count for `pluginId` (guaranteed 0 after disable or uninstall). */
   subscriptionCount(pluginId: string): number {
     return this.#plugins.get(pluginId)?.subscriptions.size ?? 0;
@@ -239,12 +278,16 @@ export class BloodPluginHost {
     return this.#plugins.get(pluginId)?.faultCount ?? 0;
   }
 
+  #isStopped(): boolean {
+    return this.#stopped;
+  }
+
   /**
    * Activate a registered plugin, advancing its monotonic generation token (PM 144/149)
    * and lazily starting the isolated JS worker on demand.
    */
   async activate(pluginId: string): Promise<BloodPluginToken> {
-    if (this.#stopped) {
+    if (this.#isStopped()) {
       throw new Error("BloodPluginHost is stopped");
     }
     const rec = this.#plugins.get(pluginId);
@@ -261,14 +304,31 @@ export class BloodPluginHost {
     rec.generation = nextGen;
     rec.enabled = false;
 
-    await this.#ensureWorkerAndSyncAllActive();
-    await this.#syncSinglePluginToWorker(rec, nextGen);
-    if (!this.#isCurrent(rec, nextGen)) {
-      throw new Error("plugin_disabled: generation revoked during activation");
+    this.#activatingCount += 1;
+    try {
+      if (this.#stoppingWorker !== null) {
+        await this.#stoppingWorker;
+      }
+      if (this.#isStopped()) {
+        throw new Error("BloodPluginHost is stopped");
+      }
+      if (!this.#isCurrent(rec, nextGen)) {
+        throw new Error("plugin_disabled: activation superseded or disabled");
+      }
+      await this.#ensureWorkerAndSyncAllActive();
+      await this.#syncSinglePluginToWorker(rec, nextGen);
+      if (this.#isStopped()) {
+        throw new Error("BloodPluginHost is stopped");
+      }
+      if (!this.#isCurrent(rec, nextGen)) {
+        throw new Error("plugin_disabled: generation revoked during activation");
+      }
+      rec.enabled = true;
+      rec.lastError = null;
+      return { pluginId, generation: nextGen };
+    } finally {
+      this.#activatingCount -= 1;
     }
-    rec.enabled = true;
-    rec.lastError = null;
-    return { pluginId, generation: nextGen };
   }
 
   /** Register a subscription bound to an active generation token. Rejects stale tokens. */
@@ -285,6 +345,12 @@ export class BloodPluginHost {
     const rec = this.#plugins.get(token.pluginId);
     if (!rec) {
       throw new Error("plugin_disabled: stale activation token");
+    }
+    if (this.#stoppingWorker !== null) {
+      await this.#stoppingWorker;
+    }
+    if (!this.verifyToken(token)) {
+      throw new Error("plugin_disabled: generation revoked during subscribe");
     }
     await this.#ensureWorkerAndSyncAllActive();
     if (!this.verifyToken(token)) {
@@ -331,6 +397,15 @@ export class BloodPluginHost {
     }
 
     try {
+      if (this.#stoppingWorker !== null) {
+        await this.#stoppingWorker;
+      }
+      if (!this.verifyToken(token)) {
+        return {
+          status: "rejected_stale",
+          reason: "plugin_disabled: stale activation token",
+        };
+      }
       await this.#ensureWorkerAndSyncAllActive();
       if (!this.verifyToken(token)) {
         return {
@@ -444,43 +519,116 @@ export class BloodPluginHost {
     return removed;
   }
 
+  /**
+   * Shut down and fully reap the idle worker process when 0 plugins remain enabled,
+   * while keeping this host reusable for future on-demand activations.
+   */
+  async stopWorkerIfIdle(): Promise<void> {
+    if (
+      this.activeCount() > 0 ||
+      this.#activatingCount > 0 ||
+      this.#child === null
+    ) {
+      return;
+    }
+    if (this.#stoppingWorker !== null) {
+      await this.#stoppingWorker;
+      return;
+    }
+    const task = this.#shutdownWorkerProcess(
+      "plugin host idle shutdown",
+      false,
+    );
+    this.#stoppingWorker = task;
+    try {
+      await task;
+    } finally {
+      if (this.#stoppingWorker === task) {
+        this.#stoppingWorker = null;
+      }
+    }
+  }
+
   /** Cleanly shut down the isolated worker process (if running), reap it, and fail any pending RPCs. */
   async stop(): Promise<void> {
     this.#stopped = true;
     this.#plugins.clear();
-    const child = this.#child;
-    if (!child) {
-      this.#rejectAllPending(new Error("plugin host stopped"));
+    if (this.#stopping !== null) {
+      await this.#stopping;
       return;
     }
-    const exited =
-      child.exitCode !== null || child.signalCode !== null
-        ? Promise.resolve()
-        : new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, 1000);
-            child.once("exit", () => {
-              clearTimeout(timer);
-              resolve();
-            });
-          });
-    try {
-      await this.#sendRpc("host.shutdown", {}, null, 1000);
-    } catch {
-      // Fall through to termination below.
+    const task = (async (): Promise<void> => {
+      if (this.#stoppingWorker !== null) {
+        await this.#stoppingWorker;
+      }
+      await this.#shutdownWorkerProcess("plugin host stopped", true);
+    })();
+    this.#stopping = task;
+    await task;
+  }
+
+  async #shutdownWorkerProcess(
+    reason: string,
+    permanent: boolean,
+  ): Promise<void> {
+    const child = this.#child;
+    if (!child) {
+      this.#rejectAllPending(new Error(reason));
+      return;
     }
-    if (this.#child === child) {
-      this.#child = null;
-      this.#syncing = null;
-      this.#rejectAllPending(new Error("plugin host stopped"));
-      if (child.exitCode === null && child.signalCode === null) {
+    const exitPromise = this.#exitPromise ?? Promise.resolve();
+    const isAlive = (): boolean =>
+      child.exitCode === null && child.signalCode === null;
+    try {
+      if (isAlive()) {
+        await this.#sendRpc("host.shutdown", {}, null, 1000);
+      }
+    } catch {
+      // Fall through to EOF / termination below.
+    }
+    try {
+      child.stdin.end();
+    } catch {
+      // Already closed.
+    }
+    const waitWithin = async (ms: number): Promise<boolean> => {
+      const done = async (): Promise<boolean> => {
+        await exitPromise;
+        return true;
+      };
+      const timed = new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => {
+          resolve(false);
+        }, ms);
+        timer.unref();
+      });
+      const raced = await Promise.race([done(), timed]);
+      return raced;
+    };
+    const exitedCleanly = await waitWithin(1000);
+    if (!exitedCleanly && isAlive()) {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      const exitedAfterTerm = await waitWithin(500);
+      if (!exitedAfterTerm && isAlive()) {
         try {
           child.kill("SIGKILL");
         } catch {
           // ignore
         }
+        await exitPromise;
       }
     }
-    await exited;
+    if (this.#child === child) {
+      this.#child = null;
+      this.#syncing = null;
+    }
+    if (permanent) {
+      this.#rejectAllPending(new Error(reason));
+    }
   }
 
   #isCurrent(rec: SupervisorPluginRecord, generation: number): boolean {
@@ -575,17 +723,33 @@ export class BloodPluginHost {
     child.stdin.on("error", () => {
       // Handled cleanly via child exit / pending RPC rejection.
     });
-
-    child.on("error", (err) => {
-      this.#handleWorkerExit(child, `spawn_error:${err.message}`);
+    child.stdout.on("error", () => {
+      // Handled cleanly via child exit / pending RPC rejection.
+    });
+    child.stderr.on("error", () => {
+      // Handled cleanly via child exit / pending RPC rejection.
     });
 
-    child.on("exit", (code, signal) => {
-      const detail =
-        signal !== null
-          ? `signal=${signal}`
-          : `code=${code === null ? "unknown" : String(code)}`;
-      this.#handleWorkerExit(child, detail);
+    this.#exitPromise = new Promise<void>((resolve) => {
+      let resolved = false;
+      const done = (detail: string): void => {
+        if (resolved) {
+          return;
+        }
+        resolved = true;
+        this.#handleWorkerExit(child, detail);
+        resolve();
+      };
+      child.once("error", (err) => {
+        done(`spawn_error:${err.message}`);
+      });
+      child.once("exit", (code, signal) => {
+        const detail =
+          signal !== null
+            ? `signal=${signal}`
+            : `code=${code === null ? "unknown" : String(code)}`;
+        done(detail);
+      });
     });
 
     return true;
@@ -642,7 +806,7 @@ export class BloodPluginHost {
     this.#child = null;
     this.#syncing = null;
     this.#lastExitSummary = detail;
-    if (!this.#stopped) {
+    if (!this.#stopped && this.#stoppingWorker === null) {
       this.#crashCount += 1;
       this.#onWarn(`isolated plugin host exited unexpectedly (${detail})`);
     }
