@@ -2,7 +2,7 @@
 
 接手一个模块时，先选一条能从输入验证到最终结果的业务路径。以用量为例，宿主读取计费基线，Blood 根据累计 Token 数计算增量，宿主把计费结果和消息一起提交。交付时说明删除了哪些依赖和旧实现、谁负责提交、哪些结果经过了对照验证。
 
-本页是开发计划。当前仓库中的模块、加载方式和宿主职责见 [native/README.md](../native/README.md)。第一批建议从 **U 用量** 开始。另一位 Agent 可同时分析 **G 工作区** 或 **M 记忆**。如果只负责一项，直接把下方任务编号和末尾的交接模板交给执行者。
+下一轮从[四个模块的开发提示词](#phase-two)开始，先核对 [PR #456 的进度记录](#progress)。U1 已在该 PR 中完成，保留为解耦实例。原计划中的复选框用于说明范围，进度以对应提交的验证记录为准。已接入的模块、加载方式和宿主职责见 [native/README.md](../native/README.md)。
 
 - [划清模块职责和依赖方向](#architecture)
 - [选择任务和分工](#plan)
@@ -10,6 +10,7 @@
 - [从 Blood 源码到 Node 调用](#example)
 - [把规则接入 Yuki](#integration)
 - [验证、删旧代码与交接](#delivery)
+- [当前实施进度与评估记录（PR #456）](#progress)
 
 <a id="architecture"></a>
 
@@ -50,9 +51,9 @@ Host / Remote / Relay 装配入口
 | 连接 H   | 连接阶段、重试资格、哪些响应已过期 | 连接管理器持有进程、套接字、计时器和身份          | 机器可用性、代次和失败类别        |
 | 记忆 M   | 词项范围、独立命中、候选次序       | 记忆插件按权限范围查询、写入和推进游标            | 可展示的线索、出处和截断信息      |
 
-### 第一项可独立交付的重构 U1
+### 解耦实例 U1 · 解除用量对会话的反向依赖
 
-当前 [requests.ts](../apps/host/src/usage/requests.ts) 从 [sessions/fold.ts](../apps/host/src/sessions/fold.ts) 导入 `usageBetween` 和 `UsageDelta`，[aggregate.ts](../apps/host/src/usage/aggregate.ts) 也从那里导入 `emptyUsage`。用量代码因此需要知道消息归并器把函数放在哪里。建议 U 和 S 共用下面的拆分顺序。
+在基线 `f285f231` 上，[requests.ts](../apps/host/src/usage/requests.ts) 从 [sessions/fold.ts](../apps/host/src/sessions/fold.ts) 导入 `usageBetween` 和 `UsageDelta`，[aggregate.ts](../apps/host/src/usage/aggregate.ts) 也从那里导入 `emptyUsage`。用量代码因此需要知道消息归并器把函数放在哪里。以下是当时的拆分方案。
 
 1. 先保持行为不变。将计数快照、增量类型、零值和差分接口收回用量目录，例如 `usage/counters.ts`。让 `Fold`、请求记账和统计共同使用这个入口。更新全部导入，不在 `fold.ts` 留旧入口。此步可独立验证。
 2. 在[会话存储](../apps/host/src/sessions/store.ts)调用 `charge` 和 `reconcileRequests` 时，只传入它们用到的归属字段。在会话侧按 [spokeIn](../apps/host/src/sessions/spoke-in.ts) 解析聊天归属。用量模块不再接收整个 `SessionRecord`，也不导入会话内部类型。沿 [SessionAccounting.hooks](../apps/host/src/sessions/accounting.ts) 检查提交路径。
@@ -304,13 +305,67 @@ pnpm exec vitest run apps/host/test/fold-usage.test.ts \
 - [ ] 按[仓库验收规则](code-standards.md)核对最新提交的 [Commit gate](../.github/workflows/check.yml) 和适用的平台任务。客户端文案或设计改动跑 `pnpm lint:client`。区分模拟、真实 OpenSSH、打包检查和实机测试，未验证项单列。
 - [ ] 更新对应的[子系统设计](subsystems/README.md)和[已迁模块清单](../native/README.md)。修复跨模块竞态、严重或复发问题时，同提交补[复盘与索引](../postmortem/README.md)。提交正文写入验证结果和基线证据，按当前工作区规则核对署名。合入前核对审查过的 SHA。
 
-### 发给下一个 Agent 的任务模板
+<a id="phase-two"></a>
 
-首个任务可以直接发下面这段。
+## 第二阶段开发提示词 · 完成 G、M、T、H 的迁移与解耦
 
-> 按 `docs/blood-server-migration.md` 做 U1。先核对用量模块反向依赖会话模块的四处导入。保持消息和记账事务、聊天归属与现有计费结果，解除这些依赖。补上依赖方向、重复请求和事务回滚测试。交付一份能独立审查的改动，注明 U2 可以直接接入的接口。先不改 Wasm 或数据库结构。
+把下面整段发给负责本轮重构的开发者或 Agent。
 
-后续任务按需填写。
+```text
+请继续完成 Yuki 服务端工作区 G、记忆 M、任务 T、机器连接 H 四个模块的 Blood 迁移。
+首要目标是划清职责、解除反向依赖，让每条业务规则只有一个实现、每次状态变化只有一个提交方。
+请实际完成拆分、迁移、删除旧实现和验证，按模块交付可独立审查、可单独回滚的改动。
+
+先读 docs/blood-server-migration.md 的架构、验收和 PR #456 进度记录，以及对应的设计、ADR 和复盘。
+文档记录的实施提交是 2031539d。若 #456 尚未合并，从包含其最新改动的分支开始。
+若已合并，从含合并结果的最新 main 开始。写下实际基线 SHA，核对哪些规则已经迁完。
+本轮不重做 U1，不扩大到其余八项。按实际代码补齐下列清单遗漏的同类规则。
+只在自己的工作树内操作。以下符号用于定位，沿实际调用链检查所有入口，包括本机和远端。
+
+每个模块先列出当前和目标依赖方向，标明输入事实、决策归属、状态所有者、提交方和失败处理。
+先用行为测试锁定现状，再拆掉跨模块读取私有状态的依赖，最后替换规则实现。
+Blood 根据显式输入给出结果、下一状态或待执行动作。宿主负责 I/O、授权、事务和动作执行。
+适配层只做编码、内存管理与结果转换。避免全局可变状态、通用分发器、透传类和 TS/Wasm 双份状态。
+
+G 工作区
+完成比较范围、比较状态、是否需要比较目录树、分支祖先关系及 worktree 基线的剩余判定。
+核对 classifyComparisonState、needsTreeComparison、classifyLocalBranchAncestry 和 worktree-base.ts。
+Git 进程、fetch、磁盘访问和路径权限留在宿主。本机与 SSH 远端共用规则。
+用同一组输入验证多远端、分离 HEAD、分支消失和历史不完整。未知状态不能推断为可清理。
+
+M 记忆
+完成 extractPrecheckTerms、中文子词提取、重叠去重、buildPrecheckSnippet 截取与预算判定。
+明确原文和规范化文本的偏移单位。宿主负责权限过滤、SQLite 查询和必要的 Unicode 转换。
+计算模块只接收授权范围内的候选。验证中英混排、表情、引号、重叠词、截断和跨项目隔离。
+
+T 任务
+完成 graph.ts 的依赖判定、resolveRunSettlement 的结算规则、中断与重跑资格及手动清理条件。
+任务只消费机器可用性和工作区事实。调度器持有运行记录，执行前复核运行 ID 与当前状态。
+验证循环依赖、重复请求、重启恢复、取消与完成交错、旧运行迟到和清理前工作区被重新占用。
+状态无法确认时保留工作区。不要将磁盘删除、并发锁或实际启动移进 Blood。
+
+H 机器连接
+完成别名、Include、ssh -G 的解析规则和 connection-policy.ts 的重连时机与阶段转换。
+宿主管理文件展开、环境变量、密钥、进程、套接字和计时器。规则只接收事件、时间和连接代次。
+验证 Windows 引号、超时、主动取消、旧回调、换机和身份校验失败。认证失败不得触发公网回退。
+
+用三个改动检验解耦。调整 SSH 退避不应修改任务队列，调整 Git 比较优先级不应修改 SSH，
+调整记忆片段预算不应修改 SQL 或权限过滤。为已消除的反向依赖补定向测试，防止经重导出绕回。
+每个模块的纯规则须能脱离 Host、数据库和网络独立测试。用宿主集成测试核对动作顺序与执行次数。
+
+迁移后删除旧 TS 算法、失效导出、透传包装和备用分支。保留原有协议、权限、事务和平台行为。
+不要为减少 TS 行数制造更多适配代码。若某条规则在现有平台不兼容、需要双份状态或持续性能回退，
+先调整边界并复测。仍不合适时只保留原有单一实现，列明证据和未完成项，不得把该模块标成完整迁移。
+
+运行 pnpm build:native、pnpm test:native、各模块定向测试、基线差分和端到端基准。
+记录含编码和复制在内的耗时、峰值内存、调用次数及包体变化。同步生成文件和适用的 CI 测试清单。
+覆盖 Linux、macOS、Windows 及适用的 SSH 远端。测试使用隔离数据，禁止操作生产服务。
+按模块列出已删除的依赖与旧符号、保留在 TS 的职责和理由、测试结果、未验证平台及回滚方式。
+分别统计生产 TS、Blood、适配层、测试、生成文件和文档的增删行数，避免重复统计。
+更新手册进度，区分完整迁移、部分迁移和有证据支持的保留项。只在最新提交通过相应检查后报告完成。
+```
+
+### 单项任务交接模板
 
 ```text
 接手 docs/blood-server-migration.md 中的 [编号]，从 [基线 SHA] 开始。
@@ -322,3 +377,82 @@ pnpm exec vitest run apps/host/test/fold-usage.test.ts \
 交接时给出提交 SHA、涉及的调用方、删除的旧符号与依赖、差分结果、基准对照、
 实际执行的检查、未通过或未验证的项目，以及下一项可独立交付的行为。
 ```
+
+<a id="progress"></a>
+
+## 当前实施进度与评估记录（PR #456）
+
+### 1. 交付总览
+
+- **基线提交**：`f285f231`（`main`）
+- **实施分支与 PR**：`zzy7517/blood-server-migration` → [PR #456](https://github.com/zzy7517/Yuki/pull/456)
+- **当前本地 HEAD（已推送）**：`2031539d`（`2031539d2276d92e78a53d77b113e4bfc61c9178`，自 `f285f231` 共 26 个提交，`109 files changed, 21,968 insertions(+), 2,707 deletions(-)`）
+- **收口状态**：在完成 12 项迁移与审计并推上 PR #456（`fdf9a56f`）后，针对红队审查与老代码清理启动的 6 路收口提交及最终文档/CI 路径同步已 **6/6 全部验证落盘并推送更新至 PR #456**（`9d822dc9`、`691ce9bb`、`e890e978`、`a5aaac89`、`16f01d48`、`95d4011b`、`2031539d`）。
+- **验证工具链**：Blood `0.0.25`（store vintage `#e480e909`）、Clang / LLD `21.1.8`、Node `v24.22.3`、pnpm `12.21.0`（Rocky Linux 9.7 x86_64，无头临时目录运行，未触碰 `~/.yuki`）。
+
+### 2. 12 项逐项对账（按四类真实状态分类）
+
+为避免后续接手者把“局部规则入 Blood”误判为“整模块已迁完”，全部 12 项按以下四类状态如实归档：
+
+- **`✅ 完整迁移`（4 项）**：U 用量、MCP（`FrameReader`）、浏览器（`computeLineDelta`）、产物（`trimIncompleteUtf8` / `validateLayout`）。本手册划定的全部目标纯规则已迁入 Blood 并删除旧 TS 算法，仅保留宿主 I/O、定价目录、预算求和或事务边界。
+- **`🟡 部分迁移`（4 项）**：G 工作区、M 记忆、T 任务、H 机器连接。核心子规则已迁入 Blood 并删除对应的旧 TS 分支与透传包装，但**该领域仍有纯规则留在 TS 尚未迁移**（见下表「未迁 / 仍留 TS」列，供后续继续深迁或决定保持原状）。
+- **`🔵 已评估，保留 TypeScript`（4 项）**：S 会话、Relay、定时任务（`schedule-progress`）、Agent 运行时（`SessionWork`）。已完成逐条规则审计或原型实测，按手册第一性原理与回退准则明确留在 TS（其中 Relay 的 11 条核心传输规则原已在 `native/transport/*.blood`，本次原地加固并补齐双端测试向量）。
+- **`⚪ 尚未实施`（0 项）**：第一批 6 项与后续 6 项均已完成评估或实施；后续若继续深迁，入口见下方 4 项 `🟡 部分迁移` 的未迁清单。
+
+| 领域                                                | 状态                         | Blood 文件                                          | 已迁入 Blood 的规则                                                                                                                                                                                                                                          | 未迁 / 仍留 TS 的边界                                                                                                                                                                                               | 实测性能 / 复制量与验证摘要                                                                                                                                                                                |
+| --------------------------------------------------- | ---------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **U 用量**                                          | `✅ 完整迁移`                | `native/core/usage.blood`                           | U1 解耦 + U2 `yuki_counter_reset`/`yuki_usage_between` + U3 `yuki_usage_batch`（4,096 行分块多分组累计）；旧单行 `yuki_usage`/`addUsage`/`UsageAccumulator.add()` 已删除                                                                                     | 仅宿主边界：供应商价格目录、自定义定价、聊天归属解析与 SQLite 单事务提交                                                                                                                                            | `apps/host/src/usage/` 对 `sessions/` 的 4 处反向依赖归零（`git grep` 为 0）；批量汇总 `totals` 仅拷贝进出各一次                                                                                           |
+| **MCP（`FrameReader`）**                            | `✅ 完整迁移`                | `native/core/mcp.blood`                             | 增量按行与 `Content-Length` 双模式帧头状态机（`yuki_mcp_frame`）及精确逐事件消费游标                                                                                                                                                                         | 仅宿主边界：`frame.ts`（94 行）保留正文片段、同块 `SyntaxError` 后尾帧队列、单次 `Buffer.concat` 与 JSON 编解码                                                                                                     | 1 MiB / 257×4 KiB 分块实测：从基线 256 次拼接 / **135,786,523 B** 拷贝（129.50×，54.672 ms）降至 **1 次拼接 / 1,048,576 B** 拷贝（1.00×，4.660 ms）                                                        |
+| **浏览器（`computeLineDelta`）**                    | `✅ 完整迁移`                | `native/core/aria.blood`                            | 基于整数行 ID 的有序行差异 LCS 内核（`yuki_diff_line_ids`）与 250,000 单元格上限回退，旧 TS DP/回溯已删除                                                                                                                                                    | 仅宿主边界：`aria-snapshot.ts` 的精确行驻留编号、快照截断与 DOM/CDP 交互                                                                                                                                            | 25 轮中位数：200×200 `0.313→0.172 ms`（**1.82×**），500×500 `2.511→0.798 ms`（**3.15×**）；超预算 501×500 自动跳过 Wasm 回退                                                                               |
+| **产物（`trimIncompleteUtf8` / `validateLayout`）** | `✅ 完整迁移`                | `native/core/artifact_layout.blood`                 | `yuki_trim_incomplete_utf8`、`yuki_artifact_part_path`、`yuki_artifact_layout`（≤255 路径合法性、大小写/NFC 查重与文件/目录前缀冲突）；中间文件 `artifacts/layout.ts` 已删除并回并 `index.ts`                                                                | 仅宿主边界：5 行版本字节预算求和、文件权限、暂存与 SQLite 版本事务                                                                                                                                                  | 对比 Stage 1（n=25）：`checkPartPath` **1.39×**，`layout+budget` 5 文件/255 文件 **1.37× / 1.19×**；2 MiB UTF-8 裁剪仅 O(1) 复制 4 字节                                                                    |
+| **G 工作区**                                        | `🟡 部分迁移`                | `native/core/comparison.blood`                      | `yuki_remote_refs`（`parseRemoteRefs`）、`yuki_compare_target`（10 级 `selectAutomaticComparisonTarget`）与 `yuki_worktree_base`（最长匹配 remote 拆分及默认/回退候选选择）；已删 `workspace-comparison-rules.ts`/`worktree-base-rules.ts` 透传层            | **未迁纯规则**：比较范围与状态分类（`classifyComparisonState`、`needsTreeComparison`、`classifyLocalBranchAncestry`）、部分 `worktree-base.ts` 辅助判定仍在 TS；**宿主边界**：Git/fetch I/O 与 `workspace-guard.ts` | 本机与远端共走同一实现；对比 G1（n=300）：`parseRemoteRefs(200/2000)` **1.77× / 1.31×**，`selectAutomaticComparisonTarget` **2.90× / 6.38×**，`resolveDefaultRemoteCandidate` **1.95× / 4.58×**            |
+| **M 记忆**                                          | `🟡 部分迁移`                | `native/core/memory.blood`                          | `yuki_mem_estimate_tokens`、重叠去重独立命中 `yuki_mem_count_independent`、批量候选打分与严格全序排序 `yuki_mem_rank_candidates`；已删 `memory.d.mts` 与透传包装                                                                                             | **未迁纯规则**：`terms.ts` 的 `extractPrecheckTerms`（词项与中文子词提取）、`buildPrecheckSnippet` 片段截取与预算格式化仍在 TS；**宿主边界**：SQLite FTS5/LIKE 与 ADR 0010 / 复盘 093 权限隔离                      | 对比 M1（n=1000，0 差异）：small（5 候选）p50 `88.7→42.1 µs`（**-52.5%**），typical（25 候选）`159.0→97.5 µs`（**-38.7%**），max-cap（80 候选）`377.5→265.7 µs`（**-29.6%**），排序每批仅 1 次跨 Wasm 调用 |
+| **T 任务**                                          | `🟡 部分迁移`                | `native/core/tasks.blood`                           | `yuki_task_queued`（排队资格）、`yuki_task_pending`（pending 唤醒）、`yuki_task_recovery`（重启恢复）、`yuki_task_away`（远端失联反应）、`yuki_workspace_verdict`（自动工作区清理判定）；已删 `tasks.d.mts`、`tasks/lifecycle.ts`、`tasks/cleanup-policy.ts` | **未迁纯规则**：`resolveRunSettlement`（6 字段结算）、依赖图 `graph.ts`、中断/重跑外围编排与手动清理规则仍在 TS；**宿主边界**：SQLite 事务、并发锁与两阶段磁盘复核                                                  | 5 项零堆分配标量导出（100k 次调用中位数 `83–94 ns/call`）；已加固 `f64` 天数 `.is_finite()` fail-closed 与 `runner.ts` 跨 `await` 状态重读                                                                 |
+| **H 机器连接**                                      | `🟡 部分迁移`                | `native/core/ssh_lexer.blood`                       | 双模式 OpenSSH / Windows `Include` 引号与转义参数词法器（`yuki_ssh_split_args`）；已删 `ssh/config-lexer.ts` 与透传包装                                                                                                                                      | **未迁纯规则**：`config.ts` 的别名/Include/`ssh -G` 解析及 `connection-policy.ts` 的重连时机与阶段转换仍在 TS；**宿主边界**：进程、套接字、glob、环境变量与主机密钥校验                                             | 对比 H1（0 差异）：500-alias `Host` 行 p50 `151.80→97.43 µs`（**1.56×**）、p95 `230.59→117.42 µs`（**1.96×**）；200-host `parseSshConfig` 持平（`1444.86→1434.13 µs`）                                     |
+| **S 会话**                                          | `🔵 已评估，保留 TypeScript` | 无新增（计费计数经 U1/U2 进 `usage.blood`）         | 仅保留 Stage S1 的 15 项黄金回放测试套件（`session-fold-replay.test.ts` 等）；Stage S2 原型已整体撤回                                                                                                                                                        | 完整保留在 `apps/host/src/sessions/fold.ts`、`live.ts`、`store.ts`                                                                                                                                                  | S2 Blood 原型实测热路径 `Fold.see` 较 TS **慢 5.0×** 且净增 **+1,270 行双影状态**，按手册回退准则撤回保留 TS                                                                                               |
+| **Relay**                                           | `🔵 已评估，保留 TypeScript` | 既有 `native/transport/{relay,pairing,route}.blood` | 逐条核对确认全部 11 条核心传输策略原已在 Blood，无需新增 `.blood`；原地修复 3 处安全/背压边界缺陷并补齐 Node/Worker 共享黄金测试向量                                                                                                                         | 剩余 DB 行恢复/宽限检查、`data-legs.ts` 配对 nonce 校验与 4-string `splice` 关闭白名单留 TS                                                                                                                         | `native/transport` 7/7 Blood 单测与 79/79 关联 Vitest（含解包 Cloudflare Worker Wasm 与 `WorkerSocket`）通过                                                                                               |
+| **定时任务（`schedule-progress`）**                 | `🔵 已评估，保留 TypeScript` | 无新增                                              | 无（清除 Stage 1 多余拆分层，保留精简 TS）                                                                                                                                                                                                                   | `packages/runtimes/src/schedule-progress.ts` 仅 ~40 行纯标量分支紧贴 `@yuki/client-contracts` IANA/DST cron                                                                                                         | 强迁需引入 6 组标签编组胶水与 `@yuki/runtimes → @yuki/native` 新依赖，得不偿失；保留精简 TS + 42 项回归                                                                                                    |
+| **Agent 运行时（`SessionWork`）**                   | `🔵 已评估，保留 TypeScript` | 无新增                                              | 无（清除 Stage 1 多余 DTO/switch，保留确定性 `busy(session, now)` 边界）                                                                                                                                                                                     | `packages/runtimes/src/session-work.ts` 仅 19 行纯判断，核心 `Map`/`Set`/事件状态驻留 JS                                                                                                                            | 标量判断过薄不值跨语言 FFI；保留精简 TS + 12 项回归                                                                                                                                                        |
+
+### 3. 对抗性审查与老 TS 清理闭环
+
+在推送初版 PR #456 后，组织了 4 路对抗性审查（覆盖 499,081 次基线差分 Fuzz、直调 Wasm ABI 边界探测与 161/161 关联测试全扫），暴露出一批真实 P0/P1 缺陷以及 Stage 1 遗留的透传包装文件，随后拆分 6 路逐一闭环并已全部推送（**6/6 完成** + 最终文档/CI 同步）：
+
+- **已全部落盘并推送（6/6 + 文档/CI 同步）**：
+  1. **Docs / CI / Postmortem（`9d822dc9`）**：新增 `postmortem/127`（SSH 就绪时钟误停）、`postmortem/128`（Relay 配对 nonce 验签后未复查传输隔离）、`postmortem/129`（Relay `splice` 零水位快路径绕过）并索引；补齐 `.github/workflows/blood.yml` 与 `scripts/native.mjs` 的触发路径及测试清单；清理测试文件中的 `if (...) throw` 守卫改用 Vitest 断言。
+  2. **U 用量（`691ce9bb`）**：删除死代码 `yuki_usage`、`addUsage`、`tagSlot`/`sourceTag`/`statusTag` 及 `UsageAccumulator.add()`；修复 P1 `aggregateUsageBatch` 早退绕过目标与空 `totals` 校验；修复 P2 `nonnegative` 将 `-0.0` 归零为 `+0.0` 及运行时 `null` 快照防护。
+  3. **MCP / 浏览器（`e890e978`）**：修复 P0 `yuki_mcp_frame` 在非法 `remaining`（`NaN`/`±Infinity`/负数/非整数）下的死循环与正文截断；修复 P1 `diffLineIds` 当 `cellLimit > 0xFFFF_FFFF` 发生 u32 回绕；修复 P2 `FrameReader.push()` 同块触发 `SyntaxError` 后丢失后续完整/跨块帧；彻底删除 `mcpFrameMode`/`MCP_MODES`/`McpFrameMode` 并取消导出内部 `internLineSlices`。
+  4. **SSH / 产物（`a5aaac89`）**：删除多余的 Stage 1 中间文件 `apps/host/src/artifacts/layout.ts`（-107 行）与 `apps/host/src/ssh/config-lexer.ts`（-562 行），删除 `ssh/connection.ts` 透传重导出与 SSH 单行包装；加固 `yuki_artifact_layout` 直接 Wasm 调用的 span 边界检查（fail-closed 返回 `0xFFFF_FFFF` 而非 `unreachable` trap）；补齐 `U+017F`（`ſ`）折叠至 `'s'` 以对齐基线 `/iu` 正则；将 `ssh-lexer.mjs` 与 `artifact-layout.mjs` 改为惰性 scratch 分配并移除 `fileCount > 255` 空转 Wasm 调用。
+  5. **Memory / Reposcan（`16f01d48`）**：修复 P1 `yuki_mem_rank_candidates` 对 `NaN`/`Infinity` 的比较器偏序破坏（改严格全序 `cmp_f64_desc`）；修复 P1 `i64 → i32` 分数截断回绕（新增 `out_scores: [f64]` 输出槽）；移除 `memory.mjs` 静默 `>>> 0` 强转改严格 `RangeError` 与 Wasm `0xFFFF_FFFF` 哨兵；删除 `packages/native/src/memory.d.mts`、`packages/reposcan/src/workspace-comparison-rules.ts`、`packages/reposcan/src/worktree-base-rules.ts`、全部 6 处单行透传包装及 `workspace-output.ts` 透传重导出。
+  6. **T 任务（`95d4011b`）**：修复 P0 `tasks.blood`/`tasks.mjs` 用 `i32` 传递天数导致非有限/越界值误触发自动清理（改显式 `has_merged`/`has_idle` 标志 + `f64` `.is_finite()` fail-closed，消除 `-1` 哨兵冲突，并加固 `yuki_task_away`/`yuki_workspace_verdict` 未知枚举直调 Wasm 返回 fail-closed）；修复 P1 `apps/host/src/tasks/runner.ts` 跨 `await this.#verify(reviewParentId)` 后未重读实时状态并补 3 场景并发回归测试；删除 `packages/native/src/tasks.d.mts`、`apps/host/src/tasks/lifecycle.ts` 与 `apps/host/src/tasks/cleanup-policy.ts`。
+  7. **最终文档与 CI 路径同步（`2031539d`）**：同步更新 `native/README.md`、`docs/subsystems/ssh-hosts.md` 与 `.github/workflows/blood.yml`，清除上述已删除中间文件路径并核验 0 条失效链接。
+
+### 4. 产物体积与验证证据（已验证 vs 未验证）
+
+#### Wasm 生成产物体积（`2031539d` 对比基线 `f285f231`）
+
+| 生成文件                                | 基线 `f285f231` | 当前 `2031539d` |        变化 | 说明                                                     |
+| --------------------------------------- | --------------: | --------------: | ----------: | -------------------------------------------------------- |
+| `packages/native/src/core.gen.mjs`      |      `34,362 B` |      `50,706 B` | `+16,344 B` | 含 U/G/M/T/H/MCP/Aria/Artifacts 全部新增规则，零宿主导入 |
+| `packages/native/src/frame.gen.mjs`     |       `2,208 B` |       `2,208 B` |       `0 B` | 未变动，零宿主导入                                       |
+| `packages/native/src/transport.gen.mjs` |       `2,256 B` |       `2,256 B` |       `0 B` | 未变动，零宿主导入                                       |
+
+#### 已在本机无头验证通过的项（`2031539d`）
+
+- **Blood 编译与单测**：`native/core`（42/42）、`native/frame`（1/1）、`native/transport`（7/7）全部 `blood check` / `blood lint`（0 告警）/ `blood test` 通过，3 份 `.gen.mjs` 与现编 Wasm 逐字节一致。
+- **`pnpm test:native`**：49/49 测试文件通过（461 passed | 2 预期 `win32` 平台跳过：Windows CIM 与 Windows ConPTY）。
+- **反向依赖与打包边界**：`git grep -n 'sessions/' -- apps/host/src/usage` 为 0 匹配；`node --test scripts/mac-desktop-host.test.mjs`（16/16 通过）与 `ssh-remote-bundle.test.ts` 通过，确认远端仍仅部署主程序与中继两文件且 `yuki-remote-relay.cjs = 6,911 B < 16 KiB`。
+- **类型、格式与红队检查**：全部 10 个涉及包（`@yuki/{native,host,reposcan,remote,runtimes,machine-library,browser-engine,relay-core,relay,relay-cloudflare}`）`typecheck`、`git diff --check f285f231..HEAD`、`pnpm exec dprint check`、`pnpm lint:changed`（85 变更文件，0 新增诊断）以及 499,081 次基线差分 Fuzz 与全部 5 项 P0/P1 复现冒烟检查全部通过。
+
+#### 留待 CI / 平台环境验证的项
+
+- GitHub Actions `Commit gate`（`.github/workflows/check.yml`）4 分片全量 `pnpm test` 与 `pnpm test:client`；
+- `.github/workflows/blood.yml` 在 macOS Intel 与 Windows 运行器上的平台测试（含 2 项本机跳过的 `win32` 用例）；
+- 真实 Cloudflare `wrangler dev` 联调环境（本机已通过解包 Worker Wasm + `WorkerSocket` 单元测试覆盖）；
+- 真实 OpenSSH 实验环境（`YUKI_SSH_LAB` 实机/容器回归）。
+
+### 5. 供评审人讨论的下一步开放议题
+
+1. **薄边界模块取舍**：`tasks.blood`、`artifact_layout.blood`、`ssh_lexer.blood` 与 `yuki_mem_estimate_tokens` 已通过语义等价与安全加固，但它们在 `core.gen.mjs` 中占用了相应字节预算且调用频次/热路径收益明显低于 U3 批量汇总、G2 比较目标、M2 候选排序、MCP 帧扫描与 Aria LCS。评审时可决定是否全部保留在 Blood，或将其中收益偏薄的几项回撤至纯 TS 以进一步压小 `core.gen.mjs`。
+2. **PR 拆分合入策略**：当前 PR #456 已汇总全部 12 项（109 文件）。若为降低单次审查与回滚半径，建议按领域拆成 4 至 5 个独立小 PR 顺序合入 `main`（例如：① `U1–U3` 用量解耦与批量汇总；② `MCP + Aria` 帧扫描与行差异；③ `G` 工作区比较与 worktree 基线；④ `M` 记忆预检排序；⑤ `Relay` 加固 + `T/H/Artifacts` 或按评审意见裁剪）。
+3. **后续深度迁移与回放测试体积**：是否继续向 `memory-log/terms.ts`（Unicode/CJK 切分）与 `ssh/config.ts`（`Include`/`ssh -G` 纯解析）下钻 Blood，以及 Stage S1 新增的约 2,682 行会话折叠回放测试是完整保留作为长期防回归网，还是精简抽取核心黄金用例。
