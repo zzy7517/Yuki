@@ -3,35 +3,9 @@
  * when the user asks (`sshHosts.connect`), kept up while they do not say else, made again when
  * it goes, and how that stands told on the host's `connection` (`SshConnection`).
  *
- * After orca's connection model (stablyai/orca, MIT, at the commit in `scripts/vendor/ORCA_COMMIT`;
- * its notice is kept whole in `scripts/vendor/orca-LICENSE`): `connection/reconnect/
- * ssh-reconnect-ladder.ts` (the ladder of waits `1, 2, 5, 5, 10, 10, 10, 30, 30` seconds, nine
- * tries in a row and then giving up; a connection that held a minute is stable, and the next
- * drop counts from the start), `ssh-reconnect-error-classification.ts` (a sign-in refused and a
- * host's key changed are never tried again; the rest are), and `ssh-connection-timing.ts`
- * (`STABLE_CONNECTION_MS`, `SSH_CREDENTIAL_TIMEOUT_MS`). Changed: orca keeps its connection in
- * its own handshake (ssh2); here it is the system `ssh`'s, a master process the host holds, asked
- * whether it is up (`-O check`, which says so only once signed in) and lost when that process
- * ends; and the master is bounded in the time it has to come up, which orca's handshake is by
- * its own.
- *
- * How it stands (`SshConnectionStatus`): `disconnected`, nothing kept; `connecting`, the first
- * try under way; `deploying`, the master is up and Yuki's remote program is being put on the
- * machine and joined (`ssh/deploy.ts`, stage by stage); `connected`, up (the master is up, the
- * host answered of itself over it, and the program is joined when the machine can run one);
- * `reconnecting`, it went and a try is under way or waiting; `reconnection-failed`, nine tries
- * in a row failed and nothing is tried until the user asks; `auth-failed`, the sign-in was
- * refused (or its word declined), and nothing is tried until the user asks; `error`, any other
- * end that trying again would not mend (the host's key changed, the host is not one ssh can
- * run on). The program's end is the connection's: when its client is over, the connection is
- * made again, and the program is joined once more, with the sessions attached where they were.
- * How the program stands once the connection is up is on the connection too (`program`):
- * running; kept from replacing an older build whose sessions have not ended; or failed, said in
- * a sentence while the machine's folders can still be walked (`ssh/deploy.ts`).
- *
- * A command for a host goes over the master when it is up, and waits while one is being made;
- * when nothing is kept the command is one `ssh` of its own, as in the second phase (`hosts.ts`,
- * `run`).
+ * Pure recovery rules (bounded ladder, failure/drop decisions, readiness poll priority, and
+ * pauseable readiness clock) live in `./connection-policy.ts`. This module owns OpenSSH
+ * processes, control sockets, askpass wiring, timers, and SQLite persistence.
  */
 import type {
   SshConnection,
@@ -44,6 +18,17 @@ import type {
 import { rmSync } from "node:fs";
 import { messageOf, type Row, type Store } from "@yuki/host-core/store";
 import type { Channel } from "./askpass";
+import {
+  decideAttemptFailure,
+  decideConnectionDrop,
+  decideReadyPostCheck,
+  isKeptStatus,
+  isRetryableFailureKind,
+  isSshConnectionStatus,
+  isSshFailureKind,
+  PauseableClock,
+  type Timings,
+} from "./connection-policy";
 import {
   classify,
   DECLINED,
@@ -78,48 +63,11 @@ import {
   type SshStream,
 } from "./run";
 
-/**
- * How long to wait before each try after one that failed, in order, the last kept for all that
- * follow (orca's `RECONNECT_BACKOFF_MS`); there are nine, and nine in a row is giving up.
- */
-export const LADDER = [
-  1000, 2000, 5000, 5000, 10_000, 10_000, 10_000, 30_000, 30_000,
-] as const;
-
-export interface Timings {
-  ladder: readonly number[];
-  /** A connection that holds this long is stable: the next drop counts from the start. */
-  stableMs: number;
-  /** How long a word of the user is waited for. */
-  askMs: number;
-  /** How often the master is asked whether it is up. */
-  pollMs: number;
-  /** How long a master has to come up, a word waited for aside. */
-  readyMs: number;
-  /** How long a file being put over the connection has before it is stopped (`ssh/deploy.ts`); left out, the fifteen minutes. */
-  transferMs?: number | undefined;
-}
-
-export const TIMINGS: Timings = {
-  ladder: LADDER,
-  stableMs: 60_000,
-  askMs: 120_000,
-  pollMs: 250,
-  readyMs: 60_000,
-};
-
 /** The statuses in which a connection is being made, and a command waits for it. */
 const BEING_MADE: ReadonlySet<SshConnectionStatus> = new Set([
   "connecting",
   "deploying",
   "reconnecting",
-]);
-
-/** The statuses that say how the last asking ended, kept as they are when the host starts again. */
-const KEPT: ReadonlySet<SshConnectionStatus> = new Set([
-  "auth-failed",
-  "reconnection-failed",
-  "error",
 ]);
 
 /**
@@ -169,40 +117,12 @@ interface LinkDeps {
   warn(message: string): void;
 }
 
-/** A clock that can be stopped and started again, for a time that is not spent while a word is waited for. */
-class Clock {
-  #left: number;
-  #since = 0;
-  #running = false;
-  constructor(ms: number) {
-    this.#left = ms;
-  }
-  stop(): void {
-    if (!this.#running) {
-      return;
-    }
-    this.#running = false;
-    this.#left -= Date.now() - this.#since;
-  }
-  start(): void {
-    if (this.#running) {
-      return;
-    }
-    this.#running = true;
-    this.#since = Date.now();
-  }
-  /** Whether its time is spent, looked at now. */
-  expired(): boolean {
-    this.stop();
-    return this.#left <= 0;
-  }
-}
-
-const sleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => {
+const sleep = async (ms: number): Promise<void> => {
+  await new Promise<void>((resolve) => {
     const timer = setTimeout(resolve, ms);
-    timer.unref?.();
+    timer.unref();
   });
+};
 
 /** The last few lines of what ssh said, for the Details: never more than a screen's worth. */
 function lastLines(text: string): string {
@@ -234,26 +154,29 @@ const COLUMNS =
   "status, failure_kind, failure_text, failure_next, attempts, at, remote_version, remote_node_version, remote_platform, remote_arch, remote_libc, kept";
 
 function savedOf(row: Row): Saved {
-  const failure =
-    row.failure_kind === null || row.failure_kind === undefined
-      ? null
-      : {
-          kind: row.failure_kind as SshFailure["kind"],
-          text: String(row.failure_text ?? ""),
-          next: String(row.failure_next ?? ""),
-        };
+  const failure = isSshFailureKind(row.failure_kind)
+    ? {
+        kind: row.failure_kind,
+        text: typeof row.failure_text === "string" ? row.failure_text : "",
+        next: typeof row.failure_next === "string" ? row.failure_next : "",
+      }
+    : null;
   const remote =
-    row.remote_version === null || row.remote_version === undefined
-      ? null
-      : {
-          version: String(row.remote_version),
-          nodeVersion: String(row.remote_node_version ?? ""),
-          platform: String(row.remote_platform ?? ""),
-          arch: String(row.remote_arch ?? ""),
-          libc: (row.remote_libc as string | null) ?? null,
-        };
+    typeof row.remote_version === "string"
+      ? {
+          version: row.remote_version,
+          nodeVersion:
+            typeof row.remote_node_version === "string"
+              ? row.remote_node_version
+              : "",
+          platform:
+            typeof row.remote_platform === "string" ? row.remote_platform : "",
+          arch: typeof row.remote_arch === "string" ? row.remote_arch : "",
+          libc: typeof row.remote_libc === "string" ? row.remote_libc : null,
+        }
+      : null;
   return {
-    status: row.status as SshConnectionStatus,
+    status: isSshConnectionStatus(row.status) ? row.status : "disconnected",
     failure,
     attempts: Number(row.attempts),
     at: Number(row.at),
@@ -301,7 +224,7 @@ export class Link {
   constructor(
     private readonly deps: LinkDeps,
     record: SshHostRecord,
-    saved?: Saved | undefined,
+    saved?: Saved,
   ) {
     this.#record = record;
     this.transferMs = deps.timings.transferMs;
@@ -357,12 +280,13 @@ export class Link {
   }
 
   view(): SshConnection {
+    const program = this.#standing();
     return {
       status: this.status,
       stage: this.stage,
       failure: this.failure === null ? null : { ...this.failure },
       remote: this.remote === null ? null : { ...this.remote },
-      ...this.#standing(),
+      ...(program === undefined ? {} : { program }),
       attempts: this.attempts,
       at: this.at,
     };
@@ -373,29 +297,26 @@ export class Link {
    * where the host puts no program anywhere. `failed` while the machine's folders can still be
    * walked; `update-pending` while a program of an older build is kept for the sessions it has.
    */
-  #standing(): { program: SshProgram } | Record<string, never> {
+  #standing(): SshProgram | undefined {
     if (this.status !== "connected") {
-      return {};
+      return undefined;
     }
     const deployed = this.deployed;
     if (deployed === null) {
-      return {};
+      return undefined;
     }
     if (deployed.program !== null) {
       return {
-        program: {
-          status: deployed.update ? "update-pending" : "running",
-          failure: null,
-        },
+        status: deployed.update ? "update-pending" : "running",
+        failure: null,
       };
     }
-    // No program runs: said why, in a sentence of the host's own when none was kept.
-    const failure = deployed.failure ?? {
-      kind: "other" as const,
+    const failure: SshFailure = deployed.failure ?? {
+      kind: "other",
       text: "Yuki's remote program could not be put on that SSH host.",
       next: "Connect again; Settings › Logs says what went wrong.",
     };
-    return { program: { status: "failed", failure: { ...failure } } };
+    return { status: "failed", failure: { ...failure } };
   }
 
   /** Bring it up and keep it up, through the host's own stops. One asked for already is left as it is. */
@@ -580,7 +501,7 @@ export class Link {
   /** The host is stopping: the connection is taken down (`halt`), and what is kept of it says how it stood. */
   resting(): void {
     this.halt();
-    if (KEPT.has(this.status)) {
+    if (isKeptStatus(this.status)) {
       this.#save();
       return;
     }
@@ -616,7 +537,7 @@ export class Link {
     let channel: Channel | undefined;
     /** The word was declined and ssh stopped for it (only a ssh still running is: one that went on its own keeps its own words). */
     let declined = false;
-    const clock = new Clock(deps.timings.readyMs);
+    const clock = new PauseableClock(deps.timings.readyMs);
     const started = Date.now();
     try {
       if (socket === null) {
@@ -678,9 +599,10 @@ export class Link {
       // The machine is asked what it has, and the program is put on it and joined, as the stages say.
       this.stage = "probing";
       this.#set("deploying");
-      const machine = await deps.probe(record, (script) =>
-        this.command(script),
-      );
+      const machine = await deps.probe(record, async (script) => {
+        const result = await this.command(script);
+        return result;
+      });
       if (generation !== this.#generation) {
         return;
       }
@@ -700,7 +622,7 @@ export class Link {
       );
       this.#set("connected");
       void this.#watchMaster(generation, master);
-      if (deployed.program) {
+      if (deployed.program !== null) {
         void this.#watchProgram(generation, deployed.program);
       }
       // Held this long, the next drop counts from the start of the ladder.
@@ -713,15 +635,16 @@ export class Link {
         this.#save();
         deps.moved(record);
       }, deps.timings.stableMs);
-      this.#stable.unref?.();
+      this.#stable.unref();
     } catch (error) {
       master?.kill();
       channel?.close();
       // Still the master of this connection (not one put here since by a later asking).
       if (master !== undefined && this.#master?.child === master) {
+        const staleSocket = this.#master.socket;
         this.#master = null;
         // Stopped, it could not take its socket away: gone with it, so that the next try's is its own.
-        rmSync(socket!, { force: true });
+        rmSync(staleSocket, { force: true });
       }
       if (generation !== this.#generation) {
         return;
@@ -755,7 +678,7 @@ export class Link {
   /** Until the master is up, by its socket answering; ended, by what it said; or out of time. A word waited for is no time, and a word declined is ssh's end, said as that. */
   async #ready(
     master: SshChild,
-    clock: Clock,
+    clock: PauseableClock,
     socket: string,
     declined: () => boolean,
     generation: number,
@@ -779,22 +702,31 @@ export class Link {
         }
         return undefined;
       });
-      if (generation !== this.#generation) {
-        return;
+      const step = decideReadyPostCheck({
+        eventGeneration: generation,
+        currentGeneration: this.#generation,
+        checkOk: check?.code === 0,
+        declined: declined(),
+        masterEnded: master.ended(),
+        clockExpired: clock.expired(),
+      });
+      switch (step) {
+        case "stale":
+        case "ready":
+          return;
+        case "declined":
+          throw new SshRefused(DECLINED, false);
+        case "master-ended":
+          throw await this.#trouble(await master.done);
+        case "timeout":
+          throw new SshRefused(TOO_SLOW);
+        case "sleep": {
+          const remaining = clock.remainingMs();
+          const sleepMs = Math.max(1, Math.min(deps.timings.pollMs, remaining));
+          await sleep(sleepMs);
+          break;
+        }
       }
-      if (check?.code === 0) {
-        return;
-      }
-      if (declined()) {
-        throw new SshRefused(DECLINED, false);
-      }
-      if (master.ended()) {
-        throw await this.#trouble(await master.done);
-      }
-      if (clock.expired()) {
-        throw new SshRefused(TOO_SLOW);
-      }
-      await sleep(deps.timings.pollMs);
     }
   }
 
@@ -805,10 +737,7 @@ export class Link {
       await this.#noteKey(run.stderr);
     }
     this.#note(`ssh ended (${failure.kind})${lastLines(run.stderr)}`);
-    return new SshRefused(
-      failure,
-      failure.kind !== "auth" && failure.kind !== "host-key",
-    );
+    return new SshRefused(failure, isRetryableFailureKind(failure.kind));
   }
 
   /** The commands that forget the old key of the host, for the Details, as OpenSSH names the files that have it. */
@@ -841,69 +770,75 @@ export class Link {
     if (refusal === undefined) {
       deps.warn(`[ssh] bringing up ${this.#record.host}: ${messageOf(error)}`);
     }
-    this.attempts += 1;
+    const decision = decideAttemptFailure({
+      attempts: this.attempts,
+      delayIndex: this.#delay,
+      retryable: refusal?.retry ?? false,
+      kind: failure.kind,
+      ladder: deps.timings.ladder,
+    });
+    this.attempts = decision.attempts;
     this.failure = failure;
     this.stage = null;
-    const mendable =
-      (refusal?.retry ?? false) &&
-      failure.kind !== "auth" &&
-      failure.kind !== "host-key";
-    if (!mendable) {
-      this.#want = false;
-      this.#note(
-        failure.kind === "auth"
-          ? "the sign-in was refused: nothing is tried until the user asks"
-          : "not to be tried again",
-      );
-      this.#set(failure.kind === "auth" ? "auth-failed" : "error");
-      return;
+    switch (decision.action) {
+      case "stop":
+        this.#want = false;
+        this.#note(
+          failure.kind === "auth"
+            ? "the sign-in was refused: nothing is tried until the user asks"
+            : "not to be tried again",
+        );
+        this.#set(decision.nextStatus);
+        break;
+      case "exhausted":
+        this.#want = false;
+        this.#note("given up: the tries in a row are spent");
+        this.#set(decision.nextStatus);
+        break;
+      case "retry":
+        this.#delay = decision.nextDelayIndex;
+        this.#set(decision.nextStatus);
+        this.#scheduleRetry(decision.waitMs);
+        break;
     }
-    if (this.attempts >= deps.timings.ladder.length) {
-      this.#want = false;
-      this.#note("given up: the tries in a row are spent");
-      this.#set("reconnection-failed");
-      return;
-    }
-    this.#set("reconnecting");
-    this.#again();
   }
 
   /** The master ended while it was kept: the connection is gone, and is made again. */
   #dropped(generation: number, run: SshRun): void {
-    if (generation !== this.#generation) {
+    const decision = decideConnectionDrop({
+      eventGeneration: generation,
+      currentGeneration: this.#generation,
+      want: this.#want,
+      delayIndex: this.#delay,
+      ladder: this.deps.timings.ladder,
+    });
+    if (decision.action === "ignore") {
       return;
     }
-    // The try that was under way is over with it, whatever it was doing.
-    this.#generation += 1;
+    this.#generation = decision.nextGeneration;
     this.#takeDown();
     this.stage = null;
     this.failure = failureOfDrop(run.stderr);
     this.#note(`the connection went${lastLines(run.stderr)}`);
-    if (!this.#want) {
-      return;
+    if (decision.action === "retry") {
+      this.#delay = decision.nextDelayIndex;
+      this.#set("reconnecting");
+      this.#scheduleRetry(decision.waitMs);
     }
-    this.#set("reconnecting");
-    this.#again();
   }
 
   /** Wait as the ladder says, then make the connection again, if it is still wanted. */
-  #again(): void {
-    const { deps } = this;
+  #scheduleRetry(waitMs: number): void {
     const generation = this.#generation;
-    const wait =
-      deps.timings.ladder[
-        Math.min(this.#delay, deps.timings.ladder.length - 1)
-      ]!;
-    this.#delay += 1;
-    this.#note(`trying again in ${wait / 1000} s`);
+    this.#note(`trying again in ${waitMs / 1000} s`);
     this.#timer = setTimeout(() => {
       this.#timer = null;
       if (generation !== this.#generation || !this.#want) {
         return;
       }
       this.#begin("reconnecting");
-    }, wait);
-    this.#timer.unref?.();
+    }, waitMs);
+    this.#timer.unref();
   }
 
   /* ---------------------------------------------------------------- standing */
@@ -1029,7 +964,9 @@ export class Links {
       link = new Link(
         this.deps,
         record,
-        row !== undefined && KEPT.has(row.status as SshConnectionStatus)
+        row !== undefined &&
+          isSshConnectionStatus(row.status) &&
+          isKeptStatus(row.status)
           ? savedOf(row)
           : undefined,
       );

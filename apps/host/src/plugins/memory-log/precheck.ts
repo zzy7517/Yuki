@@ -1,21 +1,21 @@
 import {
   type ExtractedTerm,
-  estimateTokens,
   hasRecallCue,
   extractPrecheckTerms,
 } from "./terms";
+import {
+  type PrecheckCandidateEvent,
+  type PrecheckResult,
+  type PrecheckTermHit,
+  PRECHECK_DEFAULT_EXCLUDE_RECENT,
+  PRECHECK_DEFAULT_MAX_CLUES,
+  PRECHECK_DEFAULT_MAX_TOKENS,
+  PRECHECK_MAX_TERM_DF,
+  formatPrecheckClues,
+  materializePrecheckClue,
+  rankPrecheckCandidates,
+} from "./precheck-rules";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-
-export const PRECHECK_MAX_TERM_DF = 5;
-export const PRECHECK_ULTRA_RARE_MAX_DF = 2;
-export const PRECHECK_DEFAULT_EXCLUDE_RECENT = 10;
-export const PRECHECK_DEFAULT_MAX_CLUES = 3;
-export const PRECHECK_DEFAULT_MAX_TOKENS = 400;
-const MAX_SNIPPET_CHARS = 180;
-const MIN_SNIPPET_CHARS = 24;
-
-const PRECHECK_HEADER =
-  "Historical clues (call memory_read with session_id + around_seq to read full original text if relevant):";
 
 export interface PrecheckOptions {
   /** Authorized scopes already resolved and enforced by the host. */
@@ -34,54 +34,12 @@ export interface PrecheckOptions {
   maxTokens?: number;
 }
 
-export interface PrecheckClue {
-  eventId: number;
-  sessionId: string;
-  scope: string;
-  seq: number;
-  ts: number;
-  role: string;
-  kind: string;
-  sessionTitle: string;
-  snippet: string;
-  originalLength: number;
-  truncated: boolean;
-  matchedTerms: readonly string[];
-  focus?: string;
-  score: number;
-}
-
-export interface PrecheckResult {
-  clues: readonly PrecheckClue[];
-  text: string;
-  estimatedTokens: number;
-  recallCueDetected: boolean;
-}
-
 const EMPTY_RESULT: PrecheckResult = {
   clues: [],
   text: "",
   estimatedTokens: 0,
   recallCueDetected: false,
 };
-
-interface RawCandidateRow {
-  id: number;
-  session_id: string;
-  scope: string;
-  seq: number;
-  ts: number;
-  role: string;
-  kind: string;
-  content: string;
-  has_full_text: number;
-  session_title: string;
-}
-
-interface TermHit {
-  term: ExtractedTerm;
-  df: number;
-}
 
 function readNumberColumn(row: unknown, key: string): number | undefined {
   if (typeof row !== "object" || row === null || !(key in row)) {
@@ -93,7 +51,7 @@ function readNumberColumn(row: unknown, key: string): number | undefined {
     : undefined;
 }
 
-function parseCandidateRow(row: unknown): RawCandidateRow | null {
+function parseCandidateRow(row: unknown): PrecheckCandidateEvent | null {
   if (typeof row !== "object" || row === null) {
     return null;
   }
@@ -123,20 +81,22 @@ function parseCandidateRow(row: unknown): RawCandidateRow | null {
   }
   return {
     id,
-    session_id: sessionId,
+    sessionId,
     scope,
     seq,
     ts,
     role,
     kind,
     content,
-    has_full_text: hasFullText,
-    session_title: sessionTitle,
+    hasFullText: hasFullText === 1,
+    sessionTitle,
   };
 }
 
-function parseCandidateRows(rows: readonly unknown[]): RawCandidateRow[] {
-  const parsed: RawCandidateRow[] = [];
+function parseCandidateRows(
+  rows: readonly unknown[],
+): PrecheckCandidateEvent[] {
+  const parsed: PrecheckCandidateEvent[] = [];
   for (const row of rows) {
     const item = parseCandidateRow(row);
     if (item !== null) {
@@ -226,7 +186,7 @@ function lookupTermRows(
   scopePlaceholders: string,
   exclusion: ReturnType<typeof resolveSessionExclusion>,
   limit: number,
-): RawCandidateRow[] {
+): PrecheckCandidateEvent[] {
   // Intentionally omit ORDER BY so SQLite short-circuits immediately at LIMIT (df > 5);
   // terms passing the df <= 5 gate return all matching rows and are ranked in memory.
   if (term.mode === "like") {
@@ -290,211 +250,10 @@ function lookupTermRows(
   }
 }
 
-/** Count maximum number of non-overlapping query spans among matched rare terms. */
-function countIndependentHits(hits: readonly TermHit[]): number {
-  if (hits.length <= 1) {
-    return hits.length;
-  }
-  const uniqueByNorm = new Map<string, TermHit>();
-  for (const hit of hits) {
-    const prev = uniqueByNorm.get(hit.term.normalized);
-    if (!prev || hit.df < prev.df) {
-      uniqueByNorm.set(hit.term.normalized, hit);
-    }
-  }
-  const sorted = [...uniqueByNorm.values()].toSorted(
-    (a, b) => a.term.end - b.term.end || a.term.start - b.term.start,
-  );
-  let count = 0;
-  let lastEnd = -1;
-  for (const hit of sorted) {
-    if (hit.term.start >= lastEnd) {
-      count += 1;
-      lastEnd = hit.term.end;
-    }
-  }
-  return count;
-}
-
-function formatUtcTimestamp(ts: number): string {
-  const date = new Date(Number.isFinite(ts) ? ts : 0);
-  const year = String(date.getUTCFullYear()).padStart(4, "0");
-  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(date.getUTCDate()).padStart(2, "0");
-  const hour = String(date.getUTCHours()).padStart(2, "0");
-  const minute = String(date.getUTCMinutes()).padStart(2, "0");
-  return `${year}-${month}-${day} ${hour}:${minute}Z`;
-}
-
-// Keep punctuation literal and allow adjacent CJK prose, but do not match
-// "p1.cn2" or "#4500" for a query about "p1.cn" or "#450".
-function identifierIndex(lower: string, term: string): number {
-  let index = lower.indexOf(term);
-  while (index !== -1) {
-    if (
-      (term.startsWith("#") || !/[a-z0-9_.-]/u.test(lower.charAt(index - 1))) &&
-      !/^(?:[a-z0-9_-]|\.[a-z0-9-])/u.test(
-        lower.slice(index + term.length, index + term.length + 2),
-      )
-    ) {
-      return index;
-    }
-    index = lower.indexOf(term, index + 1);
-  }
-  return -1;
-}
-
-function buildSnippet(
-  content: string,
-  originalLength: number,
-  hasFullText: boolean,
-  matchedTerms: readonly string[],
-  maxChars: number,
-  focus?: string,
-): { snippet: string; truncated: boolean } {
-  const clean = content.replaceAll(/\s+/gu, " ").trim();
-  const cappedMax = Math.max(MIN_SNIPPET_CHARS, maxChars);
-  if (clean.length <= cappedMax && !hasFullText) {
-    return { snippet: clean, truncated: false };
-  }
-  const lower = clean.toLowerCase();
-  let hitIdx =
-    focus !== undefined && focus !== "" ? identifierIndex(lower, focus) : -1;
-  if (hitIdx === -1) {
-    for (const term of matchedTerms) {
-      const idx = lower.indexOf(term.toLowerCase());
-      if (idx !== -1 && (hitIdx === -1 || idx < hitIdx)) {
-        hitIdx = idx;
-      }
-    }
-  }
-  const lead = Math.min(
-    Math.floor(cappedMax / 3),
-    Math.max(0, cappedMax - (focus?.length ?? 0)),
-  );
-  const start =
-    hitIdx === -1
-      ? 0
-      : Math.max(
-          0,
-          Math.min(hitIdx - lead, Math.max(0, clean.length - cappedMax)),
-        );
-  const end = Math.min(clean.length, start + cappedMax);
-  const prefix = start > 0 ? "…" : "";
-  const suffix = end < clean.length || hasFullText ? "…" : "";
-  const snippet = `${prefix}${clean.slice(start, end).trim()}${suffix}`;
-  const truncated =
-    hasFullText ||
-    start > 0 ||
-    end < clean.length ||
-    originalLength > clean.length;
-  return { snippet, truncated };
-}
-
-function formatClueLine(
-  clue: PrecheckClue,
-  snippet: string,
-  truncated: boolean,
-): string {
-  const time = formatUtcTimestamp(clue.ts);
-  const tail = truncated ? `（原文 ${clue.originalLength} 字）` : "";
-  return `- ${clue.sessionId} (${time}, seq ${clue.seq}): ${snippet}${tail}`;
-}
-
-/**
- * Format ranked precheck clues within the strict approximate token budget (`maxTokens`).
- * Appends `（原文 N 字）` whenever a clue snippet is truncated relative to its full text.
- */
-export function formatPrecheckClues(
-  clues: readonly PrecheckClue[],
-  maxTokens = PRECHECK_DEFAULT_MAX_TOKENS,
-): { text: string; clues: PrecheckClue[]; estimatedTokens: number } {
-  if (clues.length === 0 || maxTokens <= 0) {
-    return { text: "", clues: [], estimatedTokens: 0 };
-  }
-  const headerTokens = estimateTokens(PRECHECK_HEADER);
-  if (headerTokens >= maxTokens) {
-    return { text: "", clues: [], estimatedTokens: 0 };
-  }
-
-  const lines: string[] = [PRECHECK_HEADER];
-  const kept: PrecheckClue[] = [];
-  let currentText = PRECHECK_HEADER;
-
-  for (const clue of clues) {
-    let snippet = clue.snippet;
-    let truncated = clue.truncated;
-    let line = formatClueLine(clue, snippet, truncated);
-    let candidate = `${currentText}\n${line}`;
-    let tokens = estimateTokens(candidate);
-
-    if (tokens > maxTokens) {
-      // Shrink snippet to fit remaining token budget; if it cannot fit a minimal snippet, stop.
-      const baseLine = formatClueLine(clue, "", true);
-      const overheadTokens = estimateTokens(`${currentText}\n${baseLine}`);
-      const remainingTokens = maxTokens - overheadTokens;
-      if (remainingTokens < 16) {
-        break;
-      }
-      let targetChars = Math.min(
-        snippet.length,
-        Math.max(MIN_SNIPPET_CHARS, Math.floor(remainingTokens * 1.4)),
-      );
-      let fitted = false;
-      while (targetChars >= MIN_SNIPPET_CHARS) {
-        if (
-          clue.focus !== undefined &&
-          clue.focus !== "" &&
-          targetChars < clue.focus.length
-        ) {
-          break;
-        }
-        const shortened = buildSnippet(
-          clue.snippet.replaceAll(/^…|…$/gu, ""),
-          clue.originalLength,
-          true,
-          clue.matchedTerms,
-          targetChars,
-          clue.focus,
-        );
-        line = formatClueLine(clue, shortened.snippet, true);
-        candidate = `${currentText}\n${line}`;
-        tokens = estimateTokens(candidate);
-        if (tokens <= maxTokens) {
-          snippet = shortened.snippet;
-          truncated = true;
-          fitted = true;
-          break;
-        }
-        targetChars = Math.floor(targetChars * 0.75);
-      }
-      if (!fitted) {
-        break;
-      }
-    }
-
-    lines.push(line);
-    currentText = candidate;
-    kept.push(
-      snippet === clue.snippet && truncated === clue.truncated
-        ? clue
-        : { ...clue, snippet, truncated },
-    );
-  }
-
-  if (kept.length === 0) {
-    return { text: "", clues: [], estimatedTokens: 0 };
-  }
-  const text = lines.join("\n");
-  return {
-    text,
-    clues: kept,
-    estimatedTokens: estimateTokens(text),
-  };
-}
-
 /**
  * Local 0-token rare-word historical precheck over `memory-log.db` FTS5 indexes.
+ * SQLite enforces authorized scopes, archive/delete visibility, and session exclusion;
+ * pure ranking, independent-hit deduplication, and token-budget formatting live in `precheck-rules.ts`.
  * Silently returns an empty result on any error or when no candidate passes the high-confidence gate.
  */
 export function runPrecheck(
@@ -507,7 +266,7 @@ export function runPrecheck(
       return EMPTY_RESULT;
     }
     const query = options.query.trim();
-    if (!query || query.length < 2 || query.startsWith("/")) {
+    if (query === "" || query.length < 2 || query.startsWith("/")) {
       return EMPTY_RESULT;
     }
 
@@ -548,11 +307,11 @@ export function runPrecheck(
 
     const candidates = new Map<
       number,
-      { row: RawCandidateRow; hits: TermHit[] }
+      { event: PrecheckCandidateEvent; hits: PrecheckTermHit[] }
     >();
 
     const recordTerm = (term: ExtractedTerm): boolean => {
-      const rows = lookupTermRows(
+      const events = lookupTermRows(
         db,
         term,
         scopes,
@@ -560,20 +319,20 @@ export function runPrecheck(
         exclusion,
         probeLimit,
       );
-      if (rows.length === 0) {
+      if (events.length === 0) {
         return false;
       }
       // High-frequency filter: discard terms occurring in more than 5 eligible historical events.
-      if (rows.length > PRECHECK_MAX_TERM_DF) {
+      if (events.length > PRECHECK_MAX_TERM_DF) {
         return true;
       }
-      const df = rows.length;
-      for (const row of rows) {
-        const existing = candidates.get(row.id);
-        if (existing) {
+      const df = events.length;
+      for (const event of events) {
+        const existing = candidates.get(event.id);
+        if (existing !== undefined) {
           existing.hits.push({ term, df });
         } else {
-          candidates.set(row.id, { row, hits: [{ term, df }] });
+          candidates.set(event.id, { event, hits: [{ term, df }] });
         }
       }
       return true;
@@ -581,7 +340,11 @@ export function runPrecheck(
 
     for (const term of extracted) {
       const matchedAny = recordTerm(term);
-      if (!matchedAny && term.subTerms && term.subTerms.length > 0) {
+      if (
+        !matchedAny &&
+        term.subTerms !== undefined &&
+        term.subTerms.length > 0
+      ) {
         for (const sub of term.subTerms) {
           recordTerm(sub);
         }
@@ -592,125 +355,33 @@ export function runPrecheck(
       return { ...EMPTY_RESULT, recallCueDetected };
     }
 
-    // A phrase like “以前的 p1.cn” describes a concrete target. Even a recall
-    // cue should not surface a row matching only a generic word such as “bot”.
-    // Accept explicit task references, dotted names and file paths. Times,
-    // version numbers and arbitrary punctuation are not mandatory matches.
-    const identifiers = globalLeader
-      ? extracted.filter(({ normalized }) =>
-          /^(?:#\d+|task-\d+|[a-z0-9_./-]+\.[a-z][a-z0-9]*)$/u.test(normalized),
-        )
-      : [];
-    const qualified: {
-      row: RawCandidateRow;
-      matchedTerms: string[];
-      focus?: string;
-      score: number;
-    }[] = [];
-    for (const { row, hits } of candidates.values()) {
-      const hasUltraRareEntity = hits.some(
-        (h) => h.term.isEntity && h.df <= PRECHECK_ULTRA_RARE_MAX_DF,
-      );
-      const independentCount = countIndependentHits(hits);
-      const passes =
-        hasUltraRareEntity ||
-        independentCount >= 2 ||
-        (recallCueDetected && independentCount >= 1);
-      if (!passes) {
-        continue;
-      }
-
-      // A frequent identifier cannot retrieve or score a row on its own,
-      // but it can still confirm a candidate found by another, rarer term.
-      const lower = identifiers.length > 0 ? row.content.toLowerCase() : "";
-      const focus = identifiers.find(
-        (term) => identifierIndex(lower, term.normalized) !== -1,
-      );
-      if (identifiers.length > 0 && !focus) {
-        continue;
-      }
-      const matchedTerms = [
-        ...new Set(
-          hits
-            .toSorted(
-              (a, b) => a.df - b.df || b.term.term.length - a.term.term.length,
-            )
-            .map((h) => h.term.term),
-        ),
-      ];
-      let score = independentCount * 10;
-      for (const hit of hits) {
-        score +=
-          (PRECHECK_MAX_TERM_DF + 1 - hit.df) * (hit.term.isEntity ? 4 : 2);
-      }
-      if (hasUltraRareEntity) {
-        score += 12;
-      }
-      if (row.kind === "user_msg" || row.kind === "assistant_msg") {
-        score += 2;
-      } else if (row.kind === "task_activity") {
-        score += 1;
-      }
-
-      qualified.push({
-        row,
-        matchedTerms,
-        score,
-        ...(focus ? { focus: focus.normalized } : {}),
-      });
-    }
-
-    if (qualified.length === 0) {
+    const topRanked = rankPrecheckCandidates([...candidates.values()], {
+      extracted,
+      globalLeader,
+      recallCueDetected,
+      maxClues,
+    });
+    if (topRanked.length === 0) {
       return { ...EMPTY_RESULT, recallCueDetected };
     }
 
-    const sortedQualified = qualified.toSorted(
-      (a, b) => b.score - a.score || b.row.ts - a.row.ts || b.row.id - a.row.id,
-    );
     const blobLenStmt = db.prepare(
       "SELECT char_length FROM event_blobs WHERE event_id = ?",
     );
-    const top: PrecheckClue[] = sortedQualified
-      .slice(0, maxClues)
-      .map(({ row, matchedTerms, score, focus }) => {
-        let originalLength = row.content.length;
-        if (row.has_full_text === 1) {
-          const blobLen = readNumberColumn(
-            blobLenStmt.get(row.id),
-            "char_length",
-          );
-          if (blobLen !== undefined) {
-            originalLength = blobLen;
-          }
-        }
-        const { snippet, truncated } = buildSnippet(
-          row.content,
-          originalLength,
-          row.has_full_text === 1,
-          matchedTerms,
-          MAX_SNIPPET_CHARS,
-          focus,
+    const top = topRanked.map((ranked) => {
+      let originalLength = ranked.event.content.length;
+      if (ranked.event.hasFullText) {
+        const blobLen = readNumberColumn(
+          blobLenStmt.get(ranked.event.id),
+          "char_length",
         );
-        const clue: PrecheckClue = {
-          eventId: row.id,
-          sessionId: row.session_id,
-          scope: row.scope,
-          seq: row.seq,
-          ts: row.ts,
-          role: row.role,
-          kind: row.kind,
-          sessionTitle: row.session_title,
-          snippet,
-          originalLength,
-          truncated,
-          matchedTerms,
-          score,
-        };
-        if (focus !== undefined && focus !== "") {
-          clue.focus = focus;
+        if (blobLen !== undefined) {
+          originalLength = blobLen;
         }
-        return clue;
-      });
+      }
+      return materializePrecheckClue(ranked, originalLength);
+    });
+
     const formatted = formatPrecheckClues(top, maxTokens);
     return {
       clues: formatted.clues,

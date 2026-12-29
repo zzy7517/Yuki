@@ -42,12 +42,8 @@ import { Children } from "./children";
 import { sessionCommands } from "./commands";
 import { sessionTitle } from "./title";
 import { SessionContext, type ContextSaved } from "./context";
-import {
-  type ChargedBaseline,
-  type UsageDelta,
-  Fold,
-  type RunEnd,
-} from "./fold";
+import type { ChargedBaseline, UsageDelta } from "../usage/counters";
+import { Fold, type RunEnd } from "./fold";
 import type { SessionTaskOutputSignal } from "../tasks/output";
 import { type SessionRecord, viewOf } from "./store";
 

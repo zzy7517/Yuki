@@ -27,7 +27,8 @@ import {
   evaluateUsageRow,
   parseRawUsageRow,
   RAW_USAGE_COLUMNS,
-  UsageAccumulator,
+  UsageGroupBatch,
+  type EvaluatedUsage,
   type RawUsageRow,
 } from "../usage/aggregate";
 import { PriceCatalog } from "../usage/pricing";
@@ -229,33 +230,41 @@ export function computeTaskUsage(
   const { runs, usageRows } = loadRunsAndUsage(store, taskIds);
   const byRun = usageForRuns(runs, usageRows);
 
-  const totalsAcc = new UsageAccumulator();
-  let runsWithoutData = 0;
+  const batch = new UsageGroupBatch();
+  const totalsGroup = batch.createGroup();
+  const batchRows: RawUsageRow[] = [];
+  const batchEvaluated: EvaluatedUsage[] = [];
 
   const modelMap = new Map<
     string,
     {
       provider: string;
       model: string;
-      acc: UsageAccumulator;
+      group: number;
       runIds: Set<string>;
     }
   >();
 
-  const runViews: TaskRunUsage[] = [];
+  const runPlans: {
+    run: RunRow;
+    group: number;
+    models: Map<string, { provider: string; model: string; group: number }>;
+  }[] = [];
 
   for (const run of runs) {
     const rows = byRun.get(run.id) ?? [];
-    const runAcc = new UsageAccumulator();
+    const runGroup = batch.createGroup();
     const runModels = new Map<
       string,
-      { provider: string; model: string; acc: UsageAccumulator }
+      { provider: string; model: string; group: number }
     >();
 
     for (const row of rows) {
-      const evaluated = evaluateUsageRow(row, pricing);
-      runAcc.add(row, evaluated);
-      totalsAcc.add(row, evaluated);
+      const rowIndex = batchRows.length;
+      batchRows.push(row);
+      batchEvaluated.push(evaluateUsageRow(row, pricing));
+      batch.assign(rowIndex, runGroup);
+      batch.assign(rowIndex, totalsGroup);
 
       const mk = `${row.provider}\u0000${row.model}`;
       let rm = runModels.get(mk);
@@ -263,46 +272,54 @@ export function computeTaskUsage(
         rm = {
           provider: row.provider,
           model: row.model,
-          acc: new UsageAccumulator(),
+          group: batch.createGroup(),
         };
         runModels.set(mk, rm);
       }
-      rm.acc.add(row, evaluated);
+      batch.assign(rowIndex, rm.group);
 
       let gm = modelMap.get(mk);
       if (gm === undefined) {
         gm = {
           provider: row.provider,
           model: row.model,
-          acc: new UsageAccumulator(),
+          group: batch.createGroup(),
           runIds: new Set<string>(),
         };
         modelMap.set(mk, gm);
       }
-      gm.acc.add(row, evaluated);
+      batch.assign(rowIndex, gm.group);
       gm.runIds.add(run.id);
     }
 
-    const runTokens = runAcc.toTaskTokenTotals();
+    runPlans.push({ run, group: runGroup, models: runModels });
+  }
+
+  const at = batch.run(batchRows, batchEvaluated);
+  let runsWithoutData = 0;
+  const runViews: TaskRunUsage[] = [];
+
+  for (const plan of runPlans) {
+    const runTokens = at(plan.group).toTaskTokenTotals();
     if (runTokens === null) {
       runsWithoutData += 1;
     }
 
-    const mentioned = run.agent_id !== null;
+    const mentioned = plan.run.agent_id !== null;
     runViews.push({
-      runId: run.id,
-      taskId: run.task_id,
-      agentId: mentioned ? run.agent_id : run.executor_id,
+      runId: plan.run.id,
+      taskId: plan.run.task_id,
+      agentId: mentioned ? plan.run.agent_id : plan.run.executor_id,
       mentioned,
-      status: run.status,
-      startedAt: run.started_at,
-      finishedAt: run.finished_at,
+      status: plan.run.status,
+      startedAt: plan.run.started_at,
+      finishedAt: plan.run.finished_at,
       tokens: runTokens,
-      models: [...runModels.values()]
+      models: [...plan.models.values()]
         .map((m) => ({
           provider: m.provider,
           model: m.model,
-          tokens: m.acc.toTaskTokenTotals(),
+          tokens: at(m.group).toTaskTokenTotals(),
         }))
         .sort((a, b) => (b.tokens?.total ?? 0) - (a.tokens?.total ?? 0)),
     });
@@ -312,7 +329,7 @@ export function computeTaskUsage(
     .map((m) => ({
       provider: m.provider,
       model: m.model,
-      tokens: m.acc.toTaskTokenTotals(),
+      tokens: at(m.group).toTaskTokenTotals(),
       runs: m.runIds.size,
       runsWithoutData: 0,
     }))
@@ -323,7 +340,7 @@ export function computeTaskUsage(
     includesSubtasks: includeSubtasks,
     taskIds,
     totals: {
-      tokens: totalsAcc.toTaskTokenTotals(),
+      tokens: at(totalsGroup).toTaskTokenTotals(),
       runs: runs.length,
       runsWithoutData,
     },

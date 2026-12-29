@@ -15,6 +15,14 @@ import type {
   ToolResultMessage,
 } from "@yuki/client-contracts";
 import {
+  type ChargedBaseline,
+  emptyUsage,
+  isTokenTotals,
+  stepUsageCounter,
+  type UsageDelta,
+  usageBetween,
+} from "../usage/counters";
+import {
   normalizeToolCall,
   argumentsOf,
   resultContent,
@@ -63,17 +71,6 @@ export type RunEnd =
     };
 
 /**
- * Persisted cumulative usage baseline for a session across turns, idle releases, and restarts.
- * Keeps root-agent `tokens` and session-wide `total` baselines separately so reconciling
- * `UsageReport.total` neither drops nor double-counts subagents/compaction.
- */
-export interface ChargedBaseline {
-  readonly root?: TokenTotals | undefined;
-  readonly total?: TokenTotals | undefined;
-  readonly children?: Record<string, TokenTotals>;
-}
-
-/**
  * Usage committed when no open assistant message existed to carry it (for example a Claude `result`
  * frame arriving after the final tool-calling message already closed, or a turn with only usage).
  */
@@ -85,19 +82,6 @@ export interface CommittedUsage {
   readonly status: "ok" | "error" | "aborted";
   readonly error?: string | undefined;
   readonly at: number;
-}
-
-export interface UsageDelta {
-  aggregate?: boolean;
-  model: string;
-  usage: Usage;
-  cacheReported: boolean;
-  cacheWrite1h: number | null;
-  thread: string;
-  parent: string | null;
-  turn: string | null;
-  seq: number;
-  at: number;
 }
 
 interface BilledAccumulator {
@@ -118,130 +102,6 @@ function addBilled(acc: BilledAccumulator, usage: Usage): void {
   acc.cacheRead += usage.cacheRead;
   acc.cacheWrite += usage.cacheWrite;
   acc.reasoning += usage.reasoning ?? 0;
-}
-
-function isTokenTotals(value: unknown): value is TokenTotals {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof (value as TokenTotals).input === "number" &&
-    typeof (value as TokenTotals).output === "number"
-  );
-}
-
-/** Parse a persisted `session.charged_usage` JSON column back into a `ChargedBaseline`. */
-export function parseChargedBaseline(raw: unknown): ChargedBaseline | null {
-  if (typeof raw !== "string" || raw.trim() === "") {
-    return null;
-  }
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (isTokenTotals(parsed)) {
-      return { root: parsed };
-    }
-    if (typeof parsed !== "object" || parsed === null) {
-      return null;
-    }
-    const rec = parsed as Record<string, unknown>;
-    const root = isTokenTotals(rec.root) ? rec.root : undefined;
-    const total = isTokenTotals(rec.total) ? rec.total : undefined;
-    const children = Object.fromEntries(
-      Object.entries(rec.children ?? {}).filter(([, v]) => isTokenTotals(v)),
-    ) as Record<string, TokenTotals>;
-    if (
-      root === undefined &&
-      total === undefined &&
-      !Object.keys(children).length
-    ) {
-      return null;
-    }
-    return {
-      ...(root === undefined ? {} : { root }),
-      ...(Object.keys(children).length ? { children } : {}),
-      ...(total === undefined ? {} : { total }),
-    };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Whether a session's kept `charged_usage` is there and says nothing: it cannot be read as a
- * baseline. Nothing kept is not that: a session's first turn, or a runtime whose count starts
- * over at each opening. One that cannot be read leaves unknown what was counted before, which is
- * not the same as nothing having been.
- */
-export function chargedBaselineUnreadable(raw: unknown): boolean {
-  if (typeof raw !== "string") {
-    return raw !== null && raw !== undefined;
-  }
-  return raw.trim() !== "" && parseChargedBaseline(raw) === null;
-}
-
-export function emptyUsage(): Usage {
-  return {
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    totalTokens: 0,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-  };
-}
-
-/**
- * Whether a cumulative token report has reset below the previous baseline (for example after
- * context compaction or switching to a fresh native session).
- *
- * Only input and output decide it. Cache read and write fall when a prefix expires, while the
- * running total keeps growing; treating that dip as a reset would count the whole context again.
- */
-export function isCounterReset(
-  before: TokenTotals | undefined,
-  after: TokenTotals | undefined,
-): boolean {
-  if (before === undefined || after === undefined) {
-    return false;
-  }
-  return (
-    (after.input ?? 0) < (before.input ?? 0) ||
-    (after.output ?? 0) < (before.output ?? 0)
-  );
-}
-
-/**
- * What the running total grew by: the usage of whatever happened in between. A runtime that has
- * not reported a total yet has said nothing (`undefined`), which is told apart from zero.
- *
- * When a runtime's cumulative counter resets (e.g. after compaction or a fresh native session),
- * `after` is treated as a fresh delta from zero rather than clamped to 0, so tokens spent after
- * compaction are never lost.
- */
-export function usageBetween(
-  before: TokenTotals | undefined,
-  after: TokenTotals | undefined,
-): Usage | undefined {
-  if (after === undefined) {
-    return undefined;
-  }
-  const base = isCounterReset(before, after) ? undefined : before;
-  const grew = (
-    key: "input" | "output" | "reasoning" | "cacheRead" | "cacheWrite",
-  ): number => Math.max(0, (after[key] ?? 0) - (base?.[key] ?? 0));
-  const cacheRead = grew("cacheRead");
-  const cacheWrite = grew("cacheWrite");
-  // oar counts cache reads and writes as part of input; the clients count them beside it.
-  const input = Math.max(0, grew("input") - cacheRead - cacheWrite);
-  const output = grew("output");
-  return {
-    ...emptyUsage(),
-    input,
-    output,
-    cacheRead,
-    cacheWrite,
-    ...(after.reasoning === undefined ? {} : { reasoning: grew("reasoning") }),
-    totalTokens: input + output + cacheRead + cacheWrite,
-  };
 }
 
 interface OpenMessage {
@@ -336,7 +196,7 @@ export class Fold {
     // root tokens were already billed so a later `total` frame only adds the unattributed excess.
     if (this.#chargedTotal === undefined) {
       for (const child of this.#chargedChildren.values()) {
-        addBilled(this.#billedSinceTotal, usageBetween(undefined, child)!);
+        addBilled(this.#billedSinceTotal, usageBetween(undefined, child));
       }
       const prior = usageBetween(undefined, this.#chargedRoot);
       if (prior !== undefined) {
@@ -607,35 +467,32 @@ export class Fold {
       const previous = child
         ? this.#chargedChildren.get(childKey)
         : this.#chargedRoot;
-      // Not known where this counter stood: what it says now is where it stood.
-      const unknownBefore = this.#unknownBefore && previous === undefined;
-      const reset = !unknownBefore && isCounterReset(previous, tokens);
-      if (reset && !child && !this.#chargedTotal) {
+      const step = stepUsageCounter(previous, tokens, this.#unknownBefore);
+      if (step.reset && !child && !this.#chargedTotal) {
         this.#billedSinceTotal = zeroBilled();
       }
-      const next = unknownBefore || reset ? tokens : { ...previous, ...tokens };
+      const next =
+        step.aligned || step.reset ? tokens : { ...previous, ...tokens };
       if (child) {
         this.#chargedChildren.set(childKey, next);
       } else {
         this.#chargedRoot = next;
       }
-      const usage = unknownBefore
-        ? emptyUsage()
-        : usageBetween(previous, tokens)!;
-      addBilled(this.#billedSinceTotal, usage);
-      record(usage, tokens);
+      addBilled(this.#billedSinceTotal, step.usage);
+      record(step.usage, tokens);
     }
     // A session total can include earlier requests on other paths. Only
     // the unaccounted portion is extra, and it cannot establish a price tier.
     if (report.total) {
       const total = report.total;
-      const unknownBefore =
-        this.#unknownBefore && this.#chargedTotal === undefined;
-      const usage = unknownBefore
-        ? emptyUsage()
-        : usageBetween(this.#chargedTotal, total)!;
+      const step = stepUsageCounter(
+        this.#chargedTotal,
+        total,
+        this.#unknownBefore,
+      );
+      const usage = step.usage;
       this.#chargedTotal =
-        unknownBefore || isCounterReset(this.#chargedTotal, total)
+        step.aligned || step.reset
           ? total
           : { ...this.#chargedTotal, ...total };
       for (const key of [

@@ -136,4 +136,92 @@ describe("MCP backend lifetime", () => {
     vi.advanceTimersByTime(201);
     expect(kill).toHaveBeenCalledTimes(1);
   });
+
+  it("handles line-delimited, cross-chunk CRLF, non-ASCII, and malformed-header-prefixed stdio replies", async () => {
+    const db = openDatabase(":memory:");
+    applyMigrations(db, loadMigrations(migrations));
+    const catalog = new Catalog(new Store(db));
+    const entry = catalog.add({
+      name: "framed",
+      transport: "stdio",
+      command: "fake",
+      agents: ["alpha"],
+    });
+    const row = catalog.require(entry.id);
+    const kill = vi.fn<() => void>();
+    const spawn = vi.fn((): McpChild => {
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const reader = new FrameReader();
+      stdin.on("data", (chunk: Buffer) => {
+        for (const req of reader.push(chunk)) {
+          if (!isRecord(req) || typeof req.id !== "number") {
+            continue;
+          }
+          if (req.method === "initialize") {
+            // Line-delimited JSON split right across CRLF.
+            const initLine = JSON.stringify({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                protocolVersion: "2025-03-26",
+                capabilities: {},
+                serverInfo: { name: "中文服务", version: "1.0" },
+              },
+            });
+            stdout.write(Buffer.from(`${initLine}\r`, "utf8"));
+            stdout.write(Buffer.from("\n", "utf8"));
+            continue;
+          }
+          if (req.method === "tools/list") {
+            // Malformed header followed in the same chunk by a valid non-ASCII Content-Length frame.
+            const wire = Buffer.from(
+              `X-Ignored: yes\r\n\r\n${encodeFrame({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  tools: [
+                    {
+                      name: "echo",
+                      description: "回显工具 🚀",
+                      inputSchema: { type: "object" },
+                    },
+                  ],
+                },
+              })}`,
+              "utf8",
+            );
+            // Split across header/body and inside multi-byte UTF-8.
+            const cut = wire.indexOf("回") + 1;
+            stdout.write(wire.subarray(0, cut));
+            stdout.write(wire.subarray(cut));
+          }
+        }
+      });
+      return { stdin, stdout, kill, onExit: () => {} };
+    });
+    const pool = new BackendPool({
+      catalog,
+      oauth: new OAuth(() => {
+        throw new Error("Unexpected HTTP request");
+      }),
+      spawn,
+      fetch: () => {
+        throw new Error("Unexpected HTTP request");
+      },
+      clock: systemClock,
+      idleMs: 200,
+      cwd: "",
+    });
+    dispose.push(() => {
+      pool.stopAll();
+      db.close();
+    });
+
+    const tools = await pool.use(row, async (backend) => backend.list());
+    expect(tools).toHaveLength(1);
+    expect(tools[0]?.description).toBe("回显工具 🚀");
+    const hello = await pool.use(row, async (backend) => backend.hello());
+    expect(hello.name).toBe("中文服务");
+  });
 });

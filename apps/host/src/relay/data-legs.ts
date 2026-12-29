@@ -38,6 +38,19 @@ interface PendingPairNonce {
   readonly expiresAt: number;
 }
 
+/** A pair nonce is valid only on its issuing transport (direct vs relay) and strictly before expiry. */
+function isPairNonceValid(
+  pending: PendingPairNonce | undefined,
+  legDirect: boolean,
+  now: number,
+): pending is PendingPairNonce {
+  return (
+    pending !== undefined &&
+    pending.direct === legDirect &&
+    pending.expiresAt > now
+  );
+}
+
 interface ActiveDataLeg {
   readonly direct: boolean;
   notifyRelay?: () => void;
@@ -608,11 +621,12 @@ export class RelayDataLegs {
 
     if (auth.mode === "pair") {
       this.#sweepExpiredNonces();
-      const pending = this.#pairNonces.get(auth.pairNonce);
       if (
-        pending === undefined ||
-        pending.direct !== leg.direct ||
-        pending.expiresAt <= Date.now()
+        !isPairNonceValid(
+          this.#pairNonces.get(auth.pairNonce),
+          leg.direct,
+          Date.now(),
+        )
       ) {
         return { ok: false, reason: "invalid_pair_nonce" };
       }
@@ -638,7 +652,7 @@ export class RelayDataLegs {
       // Atomically claim the pairNonce before issuing credential-install to Relay so
       // two concurrent pairing attempts on the same nonce can never both install credentials.
       const claimed = this.#pairNonces.get(auth.pairNonce);
-      if (claimed === undefined || claimed.expiresAt <= Date.now()) {
+      if (!isPairNonceValid(claimed, leg.direct, Date.now())) {
         return { ok: false, reason: "invalid_pair_nonce" };
       }
       if (this.#context.devices.get(auth.deviceId) !== undefined) {

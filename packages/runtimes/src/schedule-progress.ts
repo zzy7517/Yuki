@@ -7,7 +7,14 @@ import {
 
 type Cadence = Pick<ScheduleView, "cron" | "timezone">;
 type Progress = Pick<ScheduleView, "status" | "nextRunAt">;
-type Plan = Cadence & Progress & { maxRuns: number | null };
+type ProgressState = Progress & { maxRuns: number | null };
+type Plan = Cadence & ProgressState;
+
+export type ScheduleTickDecision =
+  | { action: "skip" }
+  | { action: "complete" }
+  | { action: "full" }
+  | { action: "run"; scheduledFor: number };
 
 export function scheduleConcurrency(limit?: number): number {
   return limit !== undefined && Number.isFinite(limit) && limit >= 1
@@ -15,13 +22,13 @@ export function scheduleConcurrency(limit?: number): number {
     : 2;
 }
 
-function reachedLimit(plan: Plan, completed: number): boolean {
+function reachedLimit(plan: Pick<Plan, "maxRuns">, completed: number): boolean {
   return plan.maxRuns !== null && completed >= plan.maxRuns;
 }
 
 /** Decide one candidate after checking it is still current and has no open run. */
 export function scheduleTick(
-  plan: Plan,
+  plan: ProgressState,
   {
     completed,
     now,
@@ -33,11 +40,7 @@ export function scheduleTick(
     running: number;
     limit: number;
   },
-):
-  | { action: "skip" }
-  | { action: "complete" }
-  | { action: "full" }
-  | { action: "run"; scheduledFor: number } {
+): ScheduleTickDecision {
   if (plan.status !== "active") {
     return { action: "skip" };
   }

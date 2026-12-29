@@ -1123,4 +1123,91 @@ describe("the rules at work against a machine", () => {
     await cleanup.scan();
     expect(cleanup.report().layerfsMachines?.[0]?.mountedCount).toBe(3);
   });
+
+  it("preserves the worktree when the second pre-delete read loses backing evidence (dirty, incomplete ignored scan, or missing base)", async () => {
+    // 1. Read 1 clean -> Read 2 discovers uncommitted file: kept, never removed.
+    let reads = 0;
+    const becameDirty = machine("here", async () => {
+      reads += 1;
+      return reads === 1
+        ? clean
+        : { ...clean, changed: { staged: 0, unstaged: 0, untracked: 1 } };
+    });
+    const dirtyRun = await yard({ machines: [becameDirty] }).run();
+    expect(dirtyRun).toMatchObject({
+      counts: { removed: 0, kept: 1, failed: 0 },
+      rows: [
+        { key: KEY, outcome: "kept", cause: "uncommitted", rule: "finished" },
+      ],
+    });
+    expect(becameDirty.taken).toEqual([]);
+
+    // 2. Read 1 clean -> Read 2 has incomplete ignored-file scan: kept, never removed.
+    reads = 0;
+    const incompleteIgnored = machine("here", async () => {
+      reads += 1;
+      return reads === 1
+        ? clean
+        : {
+            ...clean,
+            atRisk: { count: 0, samplePaths: [], complete: false },
+          };
+    });
+    const ignoredRun = await yard({ machines: [incompleteIgnored] }).run();
+    expect(ignoredRun).toMatchObject({
+      counts: { removed: 0, kept: 1, failed: 0 },
+      rows: [
+        {
+          key: KEY,
+          outcome: "kept",
+          cause: "ignored-files",
+          rule: "finished",
+        },
+      ],
+    });
+    expect(incompleteIgnored.taken).toEqual([]);
+
+    // 3. Read 1 ahead=0 -> Read 2 loses base comparison (ahead=null) under merged rule: kept.
+    reads = 0;
+    const lostBase = machine("here", async () => {
+      reads += 1;
+      return reads === 1 ? clean : { ...clean, ahead: null };
+    });
+    const mergedRun = await yard({
+      machines: [lostBase],
+      tasks: [doneTask({ status: "in_review" })],
+      settings: { finished: false, merged: 1, idle: null },
+    }).run();
+    expect(mergedRun).toMatchObject({
+      counts: { removed: 0, kept: 1, failed: 0 },
+      rows: [{ key: KEY, outcome: "kept", cause: "no-rule-matched" }],
+    });
+    expect(lostBase.taken).toEqual([]);
+  });
+
+  it("refuses to delete a branch when fresh disk inspection shows the branch was switched", async () => {
+    const here = machine("here", async () => ({
+      ...clean,
+      branch: "user/switched-branch",
+    }));
+    const setup = yard({
+      machines: [here],
+      tasks: [
+        doneTask({
+          workspaces: [
+            {
+              directoryId: "p1",
+              path: PATH,
+              branch: "yuki/fix-login",
+              allocatedBranch: "yuki/fix-login",
+            },
+          ],
+        }),
+      ],
+    });
+    const { rows } = await setup.remove({ deleteBranches: true });
+    expect(rows).toMatchObject([{ outcome: "removed" }]);
+    expect(here.taken).toHaveLength(1);
+    expect(here.taken[0]).not.toHaveProperty("deleteBranch");
+  });
 });

@@ -621,24 +621,169 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         await expect(
           dialRelayedHost({ ...desktop, mode: "device" }),
         ).rejects.toThrow(/device_revoked/u);
-        const failure = async (stderr: string): Promise<number> => {
+        const failure = async (
+          stderr: string,
+          ticket = route.ticket,
+        ): Promise<{ code: number; reason: string }> => {
           lab.ssh.plan({ fail: { stderr, code: 255, times: 1 } });
           const ws = new WebSocket(tunnel, {
             headers: {
-              Authorization: `Bearer ${route.ticket}`,
+              Authorization: `Bearer ${ticket}`,
               "x-yuki-e2ee-hello": "abc",
             },
           });
           activeSockets.push(ws);
           return new Promise((resolve, reject) => {
             ws.once("error", reject);
-            ws.once("close", resolve);
+            ws.once("close", (closeCode, closeReason) => {
+              resolve({
+                code: closeCode,
+                reason: closeReason.toString("utf8"),
+              });
+            });
           });
         };
+        // Network failures before first byte authorize public relay fallback (4410) only when fallback is enabled.
         expect(
           await failure("ssh: connect to host lab port 22: Connection refused"),
-        ).toBe(4410);
-        expect(await failure("Host key verification failed.")).toBe(4401);
+        ).toEqual({
+          code: RelayCloseCode.SshUnreachable,
+          reason: "ssh_unreachable",
+        });
+        expect(
+          await failure(
+            "ssh: connect to host lab port 22: Connection timed out",
+          ),
+        ).toEqual({
+          code: RelayCloseCode.SshUnreachable,
+          reason: "ssh_unreachable",
+        });
+        const sshOnlyRoute = await lab.world.call<DevboxRoute>(
+          "relay",
+          "devbox",
+          {
+            hostId: target.id,
+            pairedHostId: offer.relayHostId,
+            fallback: false,
+          },
+        );
+        expect(
+          await failure(
+            "ssh: connect to host lab port 22: Connection timed out",
+            sshOnlyRoute.ticket,
+          ),
+        ).toEqual({
+          code: RelayCloseCode.BadCredential,
+          reason: "ssh_timeout",
+        });
+
+        // Auth rejection and host identity change must NEVER fall back to public relay (4410).
+        expect(await failure("Permission denied (publickey).\n")).toEqual({
+          code: RelayCloseCode.BadCredential,
+          reason: "ssh_auth",
+        });
+        expect(
+          await failure("All configured authentication methods failed\n"),
+        ).toEqual({
+          code: RelayCloseCode.BadCredential,
+          reason: "ssh_auth",
+        });
+        expect(
+          await failure(
+            [
+              "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@",
+              "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @",
+              "Offending ED25519 key in /home/lab/.ssh/known_hosts:1",
+              "Host key verification failed.",
+            ].join("\n"),
+          ),
+        ).toEqual({
+          code: RelayCloseCode.BadCredential,
+          reason: "ssh_host-key",
+        });
+
+        // Post-established disconnect: once the target has sent bytes (attached === true),
+        // stopping the target Devbox closes the tunnel cleanly WITHOUT emitting 4410.
+        lab.ssh.plan({});
+        const freshRoute = await lab.world.call<DevboxRoute>(
+          "relay",
+          "devbox",
+          {
+            hostId: target.id,
+            fallback: true,
+          },
+        );
+        const freshOffer = expectPresent(freshRoute.offer);
+        const freshPhone = await dialRelayedHost({
+          offer: freshOffer,
+          tunnel: `ws://127.0.0.1:${lab.world.host.port}/devbox/${freshOffer.relayHostId}`,
+          deviceId: randomTokenB64Url(12),
+          deviceKeyPair: await generateEd25519KeyPair(),
+          credential: freshRoute.ticket,
+          mode: "pair",
+          resumeToken: randomTokenB64Url(32),
+        });
+        const postEstablishedClose = freshPhone.waitClose();
+        await restored.stop();
+        activeHosts.pop();
+        const postClose = await postEstablishedClose;
+        expect(postClose.code).not.toBe(RelayCloseCode.SshUnreachable);
+
+        // Postmortem 126: late pairing invite rejected when the SSH record is renamed or swapped
+        // while `relay.devboxPair` is in flight over SSH.
+        const restartedForPair = await startHost(options);
+        activeHosts.push(restartedForPair);
+        const pairRelay = await startRelayServer({
+          port: 0,
+          dbPath: join(tempDir("devbox-pair-late-"), "db"),
+        });
+        activeRelays.push(pairRelay);
+        expectPresent(restartedForPair.relay).configure(pairRelay.wsUrl);
+        await waitUntil(
+          () => restartedForPair.relay?.status().status === "connected",
+        );
+
+        const beforeRename = lab.world.host.ssh.require(target.id);
+        const callsBeforeRename = lab.ssh.calls().length;
+        lab.ssh.plan({ sleep: 250 });
+        const lateRenamePair = lab.world.call("relay", "devboxPair", {
+          hostId: target.id,
+          updatedAt: beforeRename.updatedAt,
+        });
+        await waitUntil(() => lab.ssh.calls().length > callsBeforeRename);
+        await new Promise((resolve) => {
+          setTimeout(resolve, 10);
+        });
+        const renamedInFlight = lab.world.host.ssh.update(target.id, {
+          label: "Renamed In Flight",
+        });
+        expect(renamedInFlight.updatedAt).toBeGreaterThan(
+          beforeRename.updatedAt,
+        );
+        await expect(lateRenamePair).rejects.toMatchObject({
+          problem: { code: "ssh_host_changed" },
+        });
+
+        const beforeSwap = lab.world.host.ssh.require(target.id);
+        const callsBeforeSwap = lab.ssh.calls().length;
+        lab.ssh.plan({ sleep: 250 });
+        const lateSwapPair = lab.world.call("relay", "devboxPair", {
+          hostId: target.id,
+          updatedAt: beforeSwap.updatedAt,
+        });
+        await waitUntil(() => lab.ssh.calls().length > callsBeforeSwap);
+        await new Promise((resolve) => {
+          setTimeout(resolve, 10);
+        });
+        const swappedInFlight = lab.world.host.ssh.update(target.id, {
+          host: "swapped-box.example",
+        });
+        expect(swappedInFlight.id).toBe(target.id);
+        expect(swappedInFlight.updatedAt).toBeGreaterThan(beforeSwap.updatedAt);
+        await expect(lateSwapPair).rejects.toMatchObject({
+          problem: { code: "ssh_host_changed" },
+        });
+        lab.ssh.plan({});
       } finally {
         running.release();
         for (const active of activeHosts.splice(0)) {

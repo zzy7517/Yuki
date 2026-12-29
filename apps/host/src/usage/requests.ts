@@ -1,9 +1,7 @@
 import type { NativeUsage } from "@yuki/runtimes";
 import type { Usage } from "@yuki/client-contracts";
-import type { SessionRecord } from "../sessions/record";
-import { spokeIn } from "../sessions/spoke-in";
-import { usageBetween, type UsageDelta } from "../sessions/fold";
 import type { Store } from "@yuki/host-core/store";
+import { usageBetween, type UsageDelta } from "./counters";
 import type { PriceCatalog } from "./pricing";
 import {
   parseRawUsageRow,
@@ -11,7 +9,25 @@ import {
   type RawUsageRow,
 } from "./aggregate";
 
-type Charge = Omit<UsageDelta, "seq"> & {
+/**
+ * Ownership and attribution fields needed to record a usage row.
+ * Chat attribution (`conversationId`) is resolved on the session side before calling into usage.
+ */
+export interface UsageAttribution {
+  readonly sessionId: string;
+  readonly agentId: string;
+  readonly conversationId: string | null;
+  readonly taskId: string | null;
+  readonly provider: string;
+  readonly nativeRoot: string | null;
+}
+
+/** Attribution fields needed to reconcile native per-request logs against live/legacy rows. */
+export interface ReconcileAttribution extends UsageAttribution {
+  readonly model: string | null;
+}
+
+export type UsageCharge = Omit<UsageDelta, "seq"> & {
   key: string;
   source: NativeUsage["source"] | "live";
   runId: string | null;
@@ -25,21 +41,21 @@ type Charge = Omit<UsageDelta, "seq"> & {
  * trigger long-context pricing tiers. Cumulative `"delta"` gaps and `"legacy"` remainders split
  * from an aggregate fallback row cannot prove a single long-context call.
  */
-function isRequestBoundary(source: Charge["source"] | "legacy"): boolean {
+function isRequestBoundary(source: UsageCharge["source"] | "legacy"): boolean {
   return source !== "delta" && source !== "legacy";
 }
 
 export function charge(
   store: Store,
   pricing: PriceCatalog,
-  record: SessionRecord,
-  entry: Charge,
+  owner: UsageAttribution,
+  entry: UsageCharge,
 ): number {
   const u = entry.usage;
   const providerCost =
     entry.providerCost ?? (u.cost.total > 0 ? u.cost.total : null);
   const priced = pricing.price(
-    record.runtime,
+    owner.provider,
     entry.model,
     { ...u, cacheWrite1h: entry.cacheWrite1h ?? undefined },
     providerCost ?? undefined,
@@ -52,12 +68,12 @@ export function charge(
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(session_id,native_root,thread_id,request_key) DO NOTHING`,
     entry.at,
-    record.id,
-    record.agentId,
-    spokeIn(record),
-    record.taskId,
+    owner.sessionId,
+    owner.agentId,
+    owner.conversationId,
+    owner.taskId,
     entry.runId,
-    record.runtime,
+    owner.provider,
     entry.model,
     u.input,
     u.output,
@@ -72,7 +88,7 @@ export function charge(
     providerCost,
     entry.status ?? "ok",
     entry.error ?? null,
-    record.nativeId,
+    owner.nativeRoot,
     entry.thread,
     entry.parent,
     entry.turn,
@@ -99,14 +115,14 @@ const identity = (thread: string, key: string): string =>
 export function reconcileRequests(
   store: Store,
   pricing: PriceCatalog,
-  record: SessionRecord,
+  owner: ReconcileAttribution,
   batch: readonly NativeUsage[],
   runId: string | null,
 ): number {
   if (
     batch.length === 0 ||
-    record.nativeId === null ||
-    record.nativeId === ""
+    owner.nativeRoot === null ||
+    owner.nativeRoot === ""
   ) {
     return 0;
   }
@@ -115,8 +131,8 @@ export function reconcileRequests(
       .all(
         `SELECT ${RAW_USAGE_COLUMNS} FROM usage WHERE session_id = ?
       AND (native_root = ? OR native_root IS NULL) ORDER BY id`,
-        record.id,
-        record.nativeId,
+        owner.sessionId,
+        owner.nativeRoot,
       )
       .map(parseRawUsageRow);
     const known = new Map(
@@ -132,7 +148,7 @@ export function reconcileRequests(
       store
         .all(
           "SELECT thread_id,turn_id,task_run_id FROM usage_turn WHERE session_id=?",
-          record.id,
+          owner.sessionId,
         )
         .map((r) => [
           identity(String(r.thread_id), String(r.turn_id)),
@@ -141,7 +157,7 @@ export function reconcileRequests(
     );
     const runs = store.all(
       "SELECT id,COALESCE(started_at,created_at) AS start,finished_at FROM task_run WHERE session_id = ? ORDER BY created_at",
-      record.id,
+      owner.sessionId,
     );
     let added = 0;
     // Reserve exact matches first so a missing response can never eat a
@@ -149,7 +165,7 @@ export function reconcileRequests(
     const eligible = (request: NativeUsage): RawUsageRow[] =>
       fallback.filter(
         (r) =>
-          (r.thread ?? record.nativeId) === request.thread &&
+          (r.thread ?? owner.nativeRoot) === request.thread &&
           (request.turn === null ||
             request.turn === "" ||
             r.turn === null ||
@@ -163,7 +179,7 @@ export function reconcileRequests(
       const checkpoint =
         request.checkpoint &&
         known.get(identity(request.thread, request.checkpoint));
-      const usage = usageBetween(undefined, request.tokens)!;
+      const usage = usageBetween(undefined, request.tokens);
       const exact =
         checkpoint ||
         eligible(request).find(
@@ -176,7 +192,7 @@ export function reconcileRequests(
     }
     for (const request of fresh) {
       const { key, thread, turn, parent, tokens, at, source } = request;
-      const usage = usageBetween(undefined, tokens)!;
+      const usage = usageBetween(undefined, tokens);
       const candidates = eligible(request).filter((r) => !reserved.has(r.id));
       const match =
         exactMatches.get(request) ??
@@ -200,7 +216,7 @@ export function reconcileRequests(
       ) {
         continue;
       }
-      const owner =
+      const ownerRunId =
         (turn && owners.get(identity(thread, turn))) ??
         match?.taskRunId ??
         runs.find(
@@ -212,7 +228,7 @@ export function reconcileRequests(
       const providerCost = match?.providerCost;
       const status = match?.status;
       const error = match?.error;
-      const inserted = charge(store, pricing, record, {
+      const inserted = charge(store, pricing, owner, {
         key,
         thread,
         parent,
@@ -223,8 +239,8 @@ export function reconcileRequests(
         model:
           request.model ??
           match?.model ??
-          (parent !== null && parent !== "" ? "" : (record.model ?? "")),
-        runId: typeof owner === "string" ? owner : null,
+          (parent !== null && parent !== "" ? "" : (owner.model ?? "")),
+        runId: typeof ownerRunId === "string" ? ownerRunId : null,
         cacheReported:
           tokens.cacheRead !== undefined || tokens.cacheWrite !== undefined,
         cacheWrite1h: match?.cacheWrite1h ?? null,

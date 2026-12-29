@@ -1,12 +1,19 @@
+import {
+  parseRemoteRefs,
+  resolveDefaultRemoteCandidate,
+  selectFallbackNonTaskRemote,
+  splitRemoteShortName,
+  type NativeRemoteCandidate,
+} from "@yuki/native";
 import { isTaskBranchName, taskNumberFromBranch } from "./branches";
 import {
   classifyRemoteGitFailure,
   classifyRemoteGitOutput,
-  isValidBranchRef,
   hasAsciiControl,
+  isValidBranchRef,
   nonInteractiveRemoteGitArgs,
 } from "./remote-git";
-
+import { REMOTE_PREFIX, type RemoteRefs } from "./workspace-comparison";
 import {
   WORDS,
   GIT_MISSING,
@@ -19,6 +26,145 @@ import type {
   WorktreeInput,
   WorktreeBaseSync,
 } from "./worktree-types";
+
+export type BaseSyncInputKind =
+  | "default"
+  | "task_branch"
+  | "tag_ref"
+  | "local_ref"
+  | "remote_ref"
+  | "unqualified";
+
+export type LocalBranchAncestry =
+  | "up_to_date"
+  | "fast_forwarded"
+  | "local_ahead"
+  | "diverged";
+
+/** Parse `git remote` stdout into trimmed, non-empty remote names. */
+export function parseRemoteNames(stdout: string): string[] {
+  return stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+}
+
+/** Parse `git remote` and `git for-each-ref refs/remotes/` stdout into remotes, tracking refs, and defaults. */
+export function parseRemoteTrackingRefs(
+  remotesStdout: string,
+  refsStdout: string,
+): RemoteRefs & { readonly remotes: string[] } {
+  const remotes = parseRemoteNames(remotesStdout);
+  if (remotes.length === 0) {
+    return { remotes, refs: new Map(), defaults: new Map() };
+  }
+  return { remotes, ...parseRemoteRefs(refsStdout) };
+}
+
+/** Validate a remote fetch target before interpolating it into a Git refspec. */
+export function isValidRemoteFetchTarget(target: {
+  readonly remote: string;
+  readonly remoteBranch: string;
+  readonly trackingRef: string;
+}): boolean {
+  const { remote, remoteBranch, trackingRef } = target;
+  return (
+    remote !== "" &&
+    !remote.startsWith("-") &&
+    !hasAsciiControl(remote) &&
+    isValidBranchRef(remoteBranch) &&
+    trackingRef.startsWith(REMOTE_PREFIX) &&
+    isValidBranchRef(trackingRef.slice(REMOTE_PREFIX.length))
+  );
+}
+
+/** Parse `git for-each-ref --format=%(refname)\t%(upstream) refs/heads/<branch>` or fall back to default tracking ref. */
+export function parseUpstreamTrackingRef(
+  stdout: string,
+  localBranch: string,
+  remote: string,
+  remoteBranch: string,
+): string {
+  const fullHead = `refs/heads/${localBranch}`;
+  for (const line of stdout.split("\n")) {
+    const [name, upstream] = line.split("\t");
+    if (
+      name === fullHead &&
+      upstream !== undefined &&
+      upstream !== "" &&
+      upstream.startsWith(REMOTE_PREFIX)
+    ) {
+      return upstream;
+    }
+  }
+  return `${REMOTE_PREFIX}${remote}/${remoteBranch}`;
+}
+
+/** Route an explicit or omitted `from` base specification into its resolution strategy. */
+export function classifyBaseSyncKind(
+  from: string | undefined,
+  baseTaskNumber?: number,
+): BaseSyncInputKind {
+  if (from === undefined || from === "") {
+    return "default";
+  }
+  if (
+    baseTaskNumber !== undefined ||
+    taskNumberFromBranch(from) !== undefined
+  ) {
+    return "task_branch";
+  }
+  if (from.startsWith("refs/tags/")) {
+    return "tag_ref";
+  }
+  if (from.startsWith("refs/heads/")) {
+    return "local_ref";
+  }
+  if (from.startsWith(REMOTE_PREFIX)) {
+    return "remote_ref";
+  }
+  return "unqualified";
+}
+
+/** Classify local vs remote commit ancestry for `pull --ff-only` worktree start semantics. */
+export function classifyLocalBranchAncestry(input: {
+  readonly localOid: string;
+  readonly remoteOid: string;
+  readonly localIsAncestorOfRemote: boolean;
+  readonly remoteIsAncestorOfLocal: boolean;
+}): LocalBranchAncestry {
+  if (input.localOid === input.remoteOid) {
+    return "up_to_date";
+  }
+  if (input.localIsAncestorOfRemote) {
+    return "fast_forwarded";
+  }
+  if (input.remoteIsAncestorOfLocal) {
+    return "local_ahead";
+  }
+  return "diverged";
+}
+
+/**
+ * Whether a failed default-remote fetch may safely fall back to the cached local tracking ref.
+ * Never falls back on missing git, authentication failures, or authoritative missing remote ref errors.
+ */
+export function canFallbackToCachedRemote(input: {
+  readonly isWorktreeFailure: boolean;
+  readonly isGitMissing: boolean;
+  readonly failureSaid: string;
+  readonly hasCachedOid: boolean;
+}): boolean {
+  if (
+    !input.isWorktreeFailure ||
+    input.isGitMissing ||
+    classifyRemoteGitOutput(input.failureSaid) === "auth" ||
+    /couldn't find remote ref/iu.test(input.failureSaid)
+  ) {
+    return false;
+  }
+  return input.hasCachedOid;
+}
 
 interface ResolvedBase {
   readonly start: string;
@@ -116,14 +262,7 @@ async function fetchRemoteBranch(
 ): Promise<void> {
   const { remote, remoteBranch, trackingRef } = target;
   const words = WORDS[runner.build];
-  if (
-    remote === "" ||
-    remote.startsWith("-") ||
-    hasAsciiControl(remote) ||
-    !isValidBranchRef(remoteBranch) ||
-    !trackingRef.startsWith("refs/remotes/") ||
-    !isValidBranchRef(trackingRef.slice("refs/remotes/".length))
-  ) {
+  if (!isValidRemoteFetchTarget(target)) {
     throw new WorktreeFailure(
       `Could not sync ${branchLabel} from ${upstreamLabel} before making the worktree. Check the remote and retry. ${words}`,
       `invalid remote refspec: remote=${remote} branch=${remoteBranch} tracking=${trackingRef}`,
@@ -187,19 +326,14 @@ async function trackingRefOf(
     `could not read upstream ref for ${localBranch}`,
   );
   if (answer.ok) {
-    for (const line of answer.stdout.split("\n")) {
-      const [name, upstream] = line.split("\t");
-      if (
-        name === fullHead &&
-        upstream !== undefined &&
-        upstream !== "" &&
-        upstream.startsWith("refs/remotes/")
-      ) {
-        return upstream;
-      }
-    }
+    return parseUpstreamTrackingRef(
+      answer.stdout,
+      localBranch,
+      remote,
+      remoteBranch,
+    );
   }
-  return `refs/remotes/${remote}/${remoteBranch}`;
+  return `${REMOTE_PREFIX}${remote}/${remoteBranch}`;
 }
 
 /**
@@ -246,7 +380,7 @@ async function syncLocalBranch(
     remote,
     remoteBranch,
   );
-  const upstreamLabel = trackingRef.slice("refs/remotes/".length);
+  const upstreamLabel = trackingRef.slice(REMOTE_PREFIX.length);
   await fetchRemoteBranch(
     runner,
     cwd,
@@ -261,50 +395,65 @@ async function syncLocalBranch(
       `tracking ref ${trackingRef} did not resolve to a commit after fetch`,
     );
   }
-  if (localOid === remoteOid) {
-    return {
-      start: localOid,
-      sync: {
-        status: "up_to_date",
-        baseRef: upstreamLabel,
-        localBranch,
-        upstream: upstreamLabel,
-        startCommit: localOid,
-        note: `Base branch ${localBranch} is already up to date with ${upstreamLabel}.`,
-      },
-    };
+  const localIsAncestorOfRemote =
+    localOid === remoteOid
+      ? true
+      : await isAncestor(runner, cwd, localOid, remoteOid);
+  const remoteIsAncestorOfLocal =
+    localOid === remoteOid || localIsAncestorOfRemote
+      ? false
+      : await isAncestor(runner, cwd, remoteOid, localOid);
+  switch (
+    classifyLocalBranchAncestry({
+      localOid,
+      remoteOid,
+      localIsAncestorOfRemote,
+      remoteIsAncestorOfLocal,
+    })
+  ) {
+    case "up_to_date":
+      return {
+        start: localOid,
+        sync: {
+          status: "up_to_date",
+          baseRef: upstreamLabel,
+          localBranch,
+          upstream: upstreamLabel,
+          startCommit: localOid,
+          note: `Base branch ${localBranch} is already up to date with ${upstreamLabel}.`,
+        },
+      };
+    case "fast_forwarded":
+      return {
+        start: remoteOid,
+        sync: {
+          status: "fast_forwarded",
+          baseRef: upstreamLabel,
+          localBranch,
+          upstream: upstreamLabel,
+          startCommit: remoteOid,
+          previousCommit: localOid,
+          note: `Fast-forwarded worktree start from ${localBranch} to ${upstreamLabel}.`,
+        },
+      };
+    case "local_ahead":
+      return {
+        start: localOid,
+        sync: {
+          status: "local_ahead",
+          baseRef: localBranch,
+          localBranch,
+          upstream: upstreamLabel,
+          startCommit: localOid,
+          note: `Local branch ${localBranch} is ahead of ${upstreamLabel}; kept local commit.`,
+        },
+      };
+    case "diverged":
+      throw new WorktreeFailure(
+        `Cannot fast-forward ${localBranch} from ${upstreamLabel} because local and remote commits diverged. Reconcile the branch or pick an explicit base, then retry.`,
+        `local branch ${localBranch} (${localOid}) and ${upstreamLabel} (${remoteOid}) have diverged`,
+      );
   }
-  if (await isAncestor(runner, cwd, localOid, remoteOid)) {
-    return {
-      start: remoteOid,
-      sync: {
-        status: "fast_forwarded",
-        baseRef: upstreamLabel,
-        localBranch,
-        upstream: upstreamLabel,
-        startCommit: remoteOid,
-        previousCommit: localOid,
-        note: `Fast-forwarded worktree start from ${localBranch} to ${upstreamLabel}.`,
-      },
-    };
-  }
-  if (await isAncestor(runner, cwd, remoteOid, localOid)) {
-    return {
-      start: localOid,
-      sync: {
-        status: "local_ahead",
-        baseRef: localBranch,
-        localBranch,
-        upstream: upstreamLabel,
-        startCommit: localOid,
-        note: `Local branch ${localBranch} is ahead of ${upstreamLabel}; kept local commit.`,
-      },
-    };
-  }
-  throw new WorktreeFailure(
-    `Cannot fast-forward ${localBranch} from ${upstreamLabel} because local and remote commits diverged. Reconcile the branch or pick an explicit base, then retry.`,
-    `local branch ${localBranch} (${localOid}) and ${upstreamLabel} (${remoteOid}) have diverged`,
-  );
 }
 
 /** Sync an explicit remote-tracking base ref (`refs/remotes/<remote>/<branch>`). */
@@ -319,10 +468,10 @@ async function syncRemoteRef(
     cwd,
     `could not read symbolic ref ${trackingRef}`,
   );
-  if (sym.ok && sym.stdout.trim().startsWith("refs/remotes/")) {
+  if (sym.ok && sym.stdout.trim().startsWith(REMOTE_PREFIX)) {
     trackingRef = sym.stdout.trim();
   }
-  const shortName = trackingRef.slice("refs/remotes/".length);
+  const shortName = trackingRef.slice(REMOTE_PREFIX.length);
   const remotesResult = await runner.ask(
     ["remote"],
     cwd,
@@ -331,15 +480,11 @@ async function syncRemoteRef(
   if (!remotesResult.ok) {
     throw failed(runner, remotesResult);
   }
-  const remotes = remotesResult.stdout
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line !== "")
-    .toSorted((left, right) => right.length - left.length);
-  const remote = remotes.find((name) => shortName.startsWith(`${name}/`));
-  const remoteBranch =
-    remote === undefined ? "" : shortName.slice(remote.length + 1);
-  if (remote === undefined || remoteBranch === "" || remoteBranch === "HEAD") {
+  const parsed = splitRemoteShortName(
+    parseRemoteNames(remotesResult.stdout),
+    shortName,
+  );
+  if (parsed === undefined) {
     const oid = await resolveCommit(runner, cwd, trackingRef);
     if (oid === undefined) {
       return undefined;
@@ -354,6 +499,7 @@ async function syncRemoteRef(
       },
     };
   }
+  const { remote, remoteBranch } = parsed;
   const beforeOid = await resolveCommit(runner, cwd, trackingRef);
   await fetchRemoteBranch(
     runner,
@@ -394,13 +540,6 @@ async function syncRemoteRef(
   };
 }
 
-interface DefaultRemoteCandidate {
-  readonly remote: string;
-  readonly remoteBranch: string;
-  readonly trackingRef: string;
-  readonly shortName: string;
-}
-
 /** Read configured git remotes and `refs/remotes/*` tracking refs + symbolic HEADs. */
 async function readRemoteTrackingRefs(
   runner: GitRunner,
@@ -418,20 +557,14 @@ async function readRemoteTrackingRefs(
   if (!remotesResult.ok) {
     throw failed(runner, remotesResult);
   }
-  const remotes = remotesResult.stdout
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line !== "");
-  const refs = new Map<string, string>();
-  const defaults = new Map<string, string>();
-  if (remotes.length === 0) {
-    return { remotes, refs, defaults };
+  if (parseRemoteNames(remotesResult.stdout).length === 0) {
+    return { remotes: [], refs: new Map(), defaults: new Map() };
   }
   const refsResult = await runner.ask(
     [
       "for-each-ref",
       "--format=%(refname)\t%(objectname)\t%(symref)",
-      "refs/remotes/",
+      REMOTE_PREFIX,
     ],
     cwd,
     "could not read remote tracking refs",
@@ -439,102 +572,7 @@ async function readRemoteTrackingRefs(
   if (!refsResult.ok) {
     throw failed(runner, refsResult);
   }
-  const remotePrefix = "refs/remotes/";
-  for (const row of refsResult.stdout.split("\n")) {
-    if (row === "") {
-      continue;
-    }
-    const [ref, oid, symref] = row.split("\t");
-    if (ref === undefined || ref === "" || !ref.startsWith(remotePrefix)) {
-      continue;
-    }
-    const shortName = ref.slice(remotePrefix.length);
-    if (
-      symref !== undefined &&
-      symref !== "" &&
-      symref.startsWith(remotePrefix)
-    ) {
-      defaults.set(shortName, symref.slice(remotePrefix.length));
-    } else if (
-      oid !== undefined &&
-      oid !== "" &&
-      !shortName.endsWith("/HEAD")
-    ) {
-      refs.set(shortName, oid);
-    }
-  }
-  return { remotes, refs, defaults };
-}
-
-/** Split `<remote>/<branch>` against known remote names (longest match first for remotes with `/`). */
-function splitRemoteShortName(
-  remotes: readonly string[],
-  shortName: string,
-): DefaultRemoteCandidate | undefined {
-  const sorted = [...remotes].toSorted(
-    (left, right) => right.length - left.length,
-  );
-  const remote = sorted.find((name) => shortName.startsWith(`${name}/`));
-  if (remote === undefined) {
-    return undefined;
-  }
-  const remoteBranch = shortName.slice(remote.length + 1);
-  if (remoteBranch === "" || remoteBranch === "HEAD") {
-    return undefined;
-  }
-  return {
-    remote,
-    remoteBranch,
-    trackingRef: `refs/remotes/${remote}/${remoteBranch}`,
-    shortName: `${remote}/${remoteBranch}`,
-  };
-}
-
-/**
- * Select one remote branch before fetching when `base` is omitted:
- * 1. Project-configured `defaultBranch` (ignoring legacy task references)
- * 2. `origin/HEAD`, then any `<remote>/HEAD` symbolic ref
- * 3. `origin/main`, `origin/master`, then any `<remote>/(main|master)` tracking ref
- */
-function resolveDefaultRemoteCandidate(
-  remotes: readonly string[],
-  refs: ReadonlyMap<string, string>,
-  defaults: ReadonlyMap<string, string>,
-  configuredDefaultBranch?: string | null,
-  taskBranchPrefix?: string,
-): DefaultRemoteCandidate | undefined {
-  const preferred = remotes.includes("origin") ? "origin" : remotes[0];
-  if (preferred === undefined) {
-    return preferred;
-  }
-  const configured = configuredDefaultBranch
-    ?.trim()
-    .replace(/^refs\/(heads|remotes)\//u, "");
-  if (configured !== undefined && configured !== "" && configured !== "HEAD") {
-    const target =
-      splitRemoteShortName(remotes, configured) ??
-      splitRemoteShortName(remotes, `${preferred}/${configured}`);
-    // A user-selected baseline may share the task namespace, e.g. release/stable.
-    if (target && taskNumberFromBranch(target.remoteBranch) === undefined) {
-      return target;
-    }
-  }
-  for (const name of [
-    defaults.get("origin/HEAD"),
-    ...defaults.values(),
-    refs.has("origin/main") ? "origin/main" : undefined,
-    refs.has("origin/master") ? "origin/master" : undefined,
-    ...[...refs.keys()].filter((ref) => /^[^/]+\/(main|master)$/u.test(ref)),
-  ]) {
-    if (name === undefined || name === "") {
-      continue;
-    }
-    const target = splitRemoteShortName(remotes, name);
-    if (target && !isTaskBranchName(target.remoteBranch, taskBranchPrefix)) {
-      return target;
-    }
-  }
-  return undefined;
+  return parseRemoteTrackingRefs(remotesResult.stdout, refsResult.stdout);
 }
 
 /**
@@ -546,7 +584,7 @@ function resolveDefaultRemoteCandidate(
 async function syncDefaultRemoteTarget(
   runner: GitRunner,
   cwd: string,
-  candidate: DefaultRemoteCandidate,
+  candidate: NativeRemoteCandidate,
 ): Promise<ResolvedBase> {
   const { remote, remoteBranch, trackingRef, shortName } = candidate;
   const beforeOid = await resolveCommit(runner, cwd, trackingRef);
@@ -560,27 +598,28 @@ async function syncDefaultRemoteTarget(
     );
   } catch (error) {
     // An authoritative rejection cannot be repaired by reusing a stale tracking ref.
+    const isFailure = error instanceof WorktreeFailure;
     if (
-      !(error instanceof WorktreeFailure) ||
-      error.message === GIT_MISSING ||
-      classifyRemoteGitOutput(error.said) === "auth" ||
-      /couldn't find remote ref/iu.test(error.said)
+      !canFallbackToCachedRemote({
+        isWorktreeFailure: isFailure,
+        isGitMissing: isFailure && error.message === GIT_MISSING,
+        failureSaid: isFailure ? error.said : "",
+        hasCachedOid: beforeOid !== undefined,
+      }) ||
+      beforeOid === undefined
     ) {
       throw error;
     }
-    if (beforeOid !== undefined) {
-      return {
-        start: beforeOid,
-        sync: {
-          status: "cached_remote",
-          baseRef: shortName,
-          upstream: shortName,
-          startCommit: beforeOid,
-          note: `Could not reach ${shortName}; started from cached remote-tracking ref.`,
-        },
-      };
-    }
-    throw error;
+    return {
+      start: beforeOid,
+      sync: {
+        status: "cached_remote",
+        baseRef: shortName,
+        upstream: shortName,
+        startCommit: beforeOid,
+        note: `Could not reach ${shortName}; started from cached remote-tracking ref.`,
+      },
+    };
   }
   const afterOid = await resolveCommit(runner, cwd, trackingRef);
   if (afterOid === undefined) {
@@ -644,182 +683,182 @@ export async function resolveBaseSync(
 ): Promise<ResolvedBase | undefined> {
   const { defaultBranch, remoteName, branchName } = input;
   const taskBranchPrefix = branchName?.slice(0, branchName.lastIndexOf("/"));
-  if (from === undefined || from === "") {
-    const { remotes, refs, defaults } = await readRemoteTrackingRefs(
-      runner,
-      cwd,
-    );
-    if (
-      remoteName !== undefined &&
-      remoteName !== "" &&
-      !remotes.includes(remoteName)
-    ) {
-      throw new WorktreeFailure(
-        "The project's Git remote is missing. Check the checkout settings.",
-        remoteName,
+  const kind = classifyBaseSyncKind(from, input.baseTaskNumber);
+  switch (kind) {
+    case "default": {
+      const { remotes, refs, defaults } = await readRemoteTrackingRefs(
+        runner,
+        cwd,
       );
-    }
-    // A project can select a branch before the repository has a remote.
-    if (
-      remotes.length === 0 &&
-      defaultBranch !== undefined &&
-      defaultBranch !== null &&
-      defaultBranch !== ""
-    ) {
-      const local = defaultBranch.replace(/^refs\/heads\//u, "");
       if (
-        isValidBranchRef(local) &&
-        taskNumberFromBranch(local) === undefined
+        remoteName !== undefined &&
+        remoteName !== "" &&
+        !remotes.includes(remoteName)
       ) {
-        const selected = await syncLocalBranch(runner, cwd, local);
-        if (selected) {
-          return selected;
-        }
         throw new WorktreeFailure(
-          "The project's default branch is missing. Check the project settings.",
-          local,
+          "The project's Git remote is missing. Check the checkout settings.",
+          remoteName,
         );
       }
-    }
-    // A failed fetch must never change the branch selected for this task.
-    const target = resolveDefaultRemoteCandidate(
-      remoteName !== undefined && remoteName !== "" ? [remoteName] : remotes,
-      refs,
-      defaults,
-      defaultBranch,
-      taskBranchPrefix,
-    );
-    if (target) {
-      return syncDefaultRemoteTarget(runner, cwd, target);
-    }
-    if (remoteName !== undefined && remoteName !== "" && remotes.length > 1) {
-      throw new WorktreeFailure(
-        "Set a default branch for this repository in project settings.",
-        remoteName,
-      );
-    }
-    const head = await runner.ask(
-      ["symbolic-ref", "--quiet", "HEAD"],
-      cwd,
-      "could not read project HEAD (symbolic-ref --quiet HEAD)",
-    );
-    if (head.ok) {
-      const ref = head.stdout.trim();
-      if (ref.startsWith("refs/heads/")) {
-        const localBranch = ref.slice("refs/heads/".length);
-        if (!isTaskBranchName(localBranch, taskBranchPrefix)) {
-          return syncLocalBranch(runner, cwd, localBranch);
-        }
-        // Main checkout is sitting on a task branch (e.g. `yuki/task-245`): avoid cutting new
-        // tasks from it when a unique non-task remote-tracking branch is available.
-        const nonTaskRemotes = [...refs.keys()].filter((name) => {
-          const parsed = splitRemoteShortName(remotes, name);
-          return (
-            parsed !== undefined &&
-            !isTaskBranchName(parsed.remoteBranch, taskBranchPrefix)
+      // A project can select a branch before the repository has a remote.
+      if (
+        remotes.length === 0 &&
+        defaultBranch !== undefined &&
+        defaultBranch !== null &&
+        defaultBranch !== ""
+      ) {
+        const local = defaultBranch.replace(/^refs\/heads\//u, "");
+        if (
+          isValidBranchRef(local) &&
+          taskNumberFromBranch(local) === undefined
+        ) {
+          const selected = await syncLocalBranch(runner, cwd, local);
+          if (selected) {
+            return selected;
+          }
+          throw new WorktreeFailure(
+            "The project's default branch is missing. Check the project settings.",
+            local,
           );
-        });
-        const [only] = nonTaskRemotes;
-        const fallback =
-          nonTaskRemotes.length === 1 && only !== undefined
-            ? splitRemoteShortName(remotes, only)
-            : undefined;
-        if (fallback !== undefined) {
-          return syncDefaultRemoteTarget(runner, cwd, fallback);
         }
-        // Preserve the project checkout as a last resort in repositories with no conventional default.
-        return (
-          (await syncLocalBranch(runner, cwd, "main")) ??
-          (await syncLocalBranch(runner, cwd, "master")) ??
-          (await syncLocalBranch(runner, cwd, localBranch))
+      }
+      // A failed fetch must never change the branch selected for this task.
+      const target = resolveDefaultRemoteCandidate(
+        remoteName !== undefined && remoteName !== "" ? [remoteName] : remotes,
+        refs,
+        defaults,
+        defaultBranch,
+        taskBranchPrefix,
+      );
+      if (target) {
+        return syncDefaultRemoteTarget(runner, cwd, target);
+      }
+      if (remoteName !== undefined && remoteName !== "" && remotes.length > 1) {
+        throw new WorktreeFailure(
+          "Set a default branch for this repository in project settings.",
+          remoteName,
         );
       }
-    } else if (!(head.why === "refused" && head.exitCode === 1)) {
-      throw failed(runner, head);
-    }
-    const headOid = await resolveCommit(runner, cwd, "HEAD");
-    if (headOid === undefined) {
-      return undefined;
-    }
-    return {
-      start: headOid,
-      sync: {
-        status: "no_upstream",
-        baseRef: null,
-        startCommit: headOid,
-        note: "Project checkout is on a detached HEAD with no upstream; started from local commit.",
-      },
-    };
-  }
-  if (
-    input.baseTaskNumber !== undefined ||
-    taskNumberFromBranch(from) !== undefined
-  ) {
-    // A short ref can resolve to a tag even when a branch exists.
-    const oid = await resolveCommit(runner, cwd, `refs/heads/${from}`);
-    if (oid === undefined) {
-      throw new WorktreeFailure(
-        "The upstream task branch could not be read.",
-        from,
+      const head = await runner.ask(
+        ["symbolic-ref", "--quiet", "HEAD"],
+        cwd,
+        "could not read project HEAD (symbolic-ref --quiet HEAD)",
       );
+      if (head.ok) {
+        const ref = head.stdout.trim();
+        if (ref.startsWith("refs/heads/")) {
+          const localBranch = ref.slice("refs/heads/".length);
+          if (!isTaskBranchName(localBranch, taskBranchPrefix)) {
+            return syncLocalBranch(runner, cwd, localBranch);
+          }
+          // Main checkout is sitting on a task branch (e.g. `yuki/task-245`): avoid cutting new
+          // tasks from it when a unique non-task remote-tracking branch is available.
+          const fallback = selectFallbackNonTaskRemote(
+            remotes,
+            refs,
+            taskBranchPrefix,
+          );
+          if (fallback !== undefined) {
+            return syncDefaultRemoteTarget(runner, cwd, fallback);
+          }
+          // Preserve the project checkout as a last resort in repositories with no conventional default.
+          return (
+            (await syncLocalBranch(runner, cwd, "main")) ??
+            (await syncLocalBranch(runner, cwd, "master")) ??
+            (await syncLocalBranch(runner, cwd, localBranch))
+          );
+        }
+      } else if (!(head.why === "refused" && head.exitCode === 1)) {
+        throw failed(runner, head);
+      }
+      const headOid = await resolveCommit(runner, cwd, "HEAD");
+      if (headOid === undefined) {
+        return undefined;
+      }
+      return {
+        start: headOid,
+        sync: {
+          status: "no_upstream",
+          baseRef: null,
+          startCommit: headOid,
+          note: "Project checkout is on a detached HEAD with no upstream; started from local commit.",
+        },
+      };
     }
-    return {
-      start: oid,
-      sync: {
-        status: "fixed",
-        baseRef: from,
-        startCommit: oid,
-        note: `Using fixed task base ${from} without remote sync.`,
-      },
-    };
-  }
-  if (from.startsWith("refs/tags/")) {
-    const oid = await resolveCommit(runner, cwd, from);
-    if (oid === undefined) {
+    case "task_branch": {
+      const target = from ?? "";
+      // A short ref can resolve to a tag even when a branch exists.
+      const oid = await resolveCommit(runner, cwd, `refs/heads/${target}`);
+      if (oid === undefined) {
+        throw new WorktreeFailure(
+          "The upstream task branch could not be read.",
+          target,
+        );
+      }
+      return {
+        start: oid,
+        sync: {
+          status: "fixed",
+          baseRef: target,
+          startCommit: oid,
+          note: `Using fixed task base ${target} without remote sync.`,
+        },
+      };
+    }
+    case "tag_ref": {
+      const target = from ?? "";
+      const oid = await resolveCommit(runner, cwd, target);
+      if (oid === undefined) {
+        return undefined;
+      }
+      return {
+        start: target,
+        sync: {
+          status: "fixed",
+          baseRef: target,
+          startCommit: oid,
+          note: `Using fixed base ${target} without remote sync.`,
+        },
+      };
+    }
+    case "local_ref": {
+      const target = from ?? "";
+      if (await refExists(runner, cwd, target)) {
+        return syncLocalBranch(runner, cwd, target.slice("refs/heads/".length));
+      }
       return undefined;
     }
-    return {
-      start: from,
-      sync: {
-        status: "fixed",
-        baseRef: from,
-        startCommit: oid,
-        note: `Using fixed base ${from} without remote sync.`,
-      },
-    };
-  }
-  if (from.startsWith("refs/heads/")) {
-    if (await refExists(runner, cwd, from)) {
-      return syncLocalBranch(runner, cwd, from.slice("refs/heads/".length));
+    case "remote_ref": {
+      const target = from ?? "";
+      if (await refExists(runner, cwd, target)) {
+        return syncRemoteRef(runner, cwd, target);
+      }
+      return undefined;
     }
-    return undefined;
-  }
-  if (from.startsWith("refs/remotes/")) {
-    if (await refExists(runner, cwd, from)) {
-      return syncRemoteRef(runner, cwd, from);
+    case "unqualified": {
+      const target = from ?? "";
+      if (await refExists(runner, cwd, `refs/heads/${target}`)) {
+        return syncLocalBranch(runner, cwd, target);
+      }
+      if (
+        target.includes("/") &&
+        (await refExists(runner, cwd, `${REMOTE_PREFIX}${target}`))
+      ) {
+        return syncRemoteRef(runner, cwd, `${REMOTE_PREFIX}${target}`);
+      }
+      const oid = await resolveCommit(runner, cwd, target);
+      if (oid === undefined) {
+        return undefined;
+      }
+      return {
+        start: target,
+        sync: {
+          status: "fixed",
+          baseRef: target,
+          startCommit: oid,
+          note: `Using fixed base ${target} without remote sync.`,
+        },
+      };
     }
-    return undefined;
   }
-  if (await refExists(runner, cwd, `refs/heads/${from}`)) {
-    return syncLocalBranch(runner, cwd, from);
-  }
-  if (
-    from.includes("/") &&
-    (await refExists(runner, cwd, `refs/remotes/${from}`))
-  ) {
-    return syncRemoteRef(runner, cwd, `refs/remotes/${from}`);
-  }
-  const oid = await resolveCommit(runner, cwd, from);
-  if (oid === undefined) {
-    return undefined;
-  }
-  return {
-    start: from,
-    sync: {
-      status: "fixed",
-      baseRef: from,
-      startCommit: oid,
-      note: `Using fixed base ${from} without remote sync.`,
-    },
-  };
 }

@@ -16,11 +16,8 @@ import type {
 import { randomUUID } from "node:crypto";
 import { parseJsonStringArray, formatIsoDate } from "./values";
 import type { MemoryCacheEntry } from "@yuki/client-contracts";
-import {
-  type PrecheckOptions,
-  type PrecheckResult,
-  runPrecheck,
-} from "./precheck";
+import { type PrecheckOptions, runPrecheck } from "./precheck";
+import type { PrecheckResult } from "./precheck-rules";
 
 const readSessionId = rowOf({ id: sqlText });
 const readTopic = rowOf({

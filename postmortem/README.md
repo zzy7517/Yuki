@@ -177,3 +177,6 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 124  | 2026-12-29 | [桌面端重试时切回了本机](124-paired-host-retry.md)                                                                                   | PR #453           |
 | 125  | 2026-12-29 | [SSH 回退许可到达前，客户端已取消连接](125-devbox-handoff.md)                                                                        | PR #453           |
 | 126  | 2026-12-29 | [同一条 SSH 记录换了机器，配对弹窗仍显示旧二维码](126-devbox-pairing-target.md)                                                      | PR #454           |
+| 127  | 2026-12-29 | [SSH 控制主进程静默卡死时，建连超时不会触发](127-ssh-ready-clock-stopped-on-poll.md)                                                 | `ccd6d854`        |
+| 128  | 2026-12-29 | [配对签名异步校验后，认领 pairNonce 漏查直连与中继通道一致](128-relay-pair-nonce-transport-recheck.md)                               | `aac529bb`        |
+| 129  | 2026-12-29 | [中继转发高水位为 0 时，零积压快路径绕过队列背压规则](129-relay-splice-zero-highwater-bypass.md)                                     | `aac529bb`        |

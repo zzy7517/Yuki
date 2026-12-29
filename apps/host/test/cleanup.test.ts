@@ -403,4 +403,32 @@ describe("the order the rules are looked for", () => {
       ),
     ).toEqual({ action: "remove", rule: "merged" });
   });
+
+  it("never falsely removes when task timestamps produce non-finite quiet days", () => {
+    const only = settings({ finished: false, merged: 1, idle: null });
+    const at = input({ settings: only });
+    for (const updatedAt of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      const verdict = verdictOf(
+        {
+          ...at,
+          task: {
+            ...expectPresent(at.task),
+            status: "in_review",
+            updatedAt,
+          },
+        },
+        NOW,
+      );
+      expect(verdict.action).toBe("keep");
+      expect(verdict).toMatchObject({
+        action: "keep",
+        cause: "waiting",
+        rule: "merged",
+      });
+    }
+  });
 });

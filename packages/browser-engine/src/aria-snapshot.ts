@@ -4,6 +4,7 @@
  * budgets, and ordered LCS incremental delta computation.
  */
 
+import { diffLineIds } from "@yuki/native";
 import {
   isRecord,
   readArray,
@@ -224,21 +225,65 @@ function shouldEmitNode(node: RawAxNode, interactiveOnly: boolean): boolean {
   return true;
 }
 
+export const LINE_DELTA_LCS_CELL_LIMIT = 250_000;
+
+export interface LineDeltaResult {
+  readonly lines: string[];
+  readonly changed: boolean;
+}
+
+interface InternedLinePair {
+  readonly prevIds: Uint32Array;
+  readonly currIds: Uint32Array;
+}
+
+/**
+ * Maps exact-equal lines in `prevLines[prevStart..prevEnd)` to positive `u32` IDs (`1..U`),
+ * and resolves `currLines[currStart..currEnd)` against the same map (`0` for lines absent from
+ * `prev`, which can never match any `prevIds[i] >= 1`).
+ */
+function internLineSlices(
+  prevLines: readonly string[],
+  prevStart: number,
+  prevEnd: number,
+  currLines: readonly string[],
+  currStart: number,
+  currEnd: number,
+): InternedLinePair {
+  const prevLen = prevEnd - prevStart;
+  const currLen = currEnd - currStart;
+  const prevIds = new Uint32Array(prevLen);
+  const currIds = new Uint32Array(currLen);
+  const byText = new Map<string, number>();
+  let nextId = 1;
+
+  for (let i = 0; i < prevLen; i += 1) {
+    const text = prevLines[prevStart + i] ?? "";
+    let id = byText.get(text);
+    if (id === undefined) {
+      id = nextId;
+      nextId += 1;
+      byText.set(text, id);
+    }
+    prevIds[i] = id;
+  }
+
+  for (let j = 0; j < currLen; j += 1) {
+    const text = currLines[currStart + j] ?? "";
+    currIds[j] = byText.get(text) ?? 0;
+  }
+
+  return { prevIds, currIds };
+}
+
 /**
  * Computes an ordered line diff using trimmed-prefix/suffix LCS so both
  * insertions/deletions AND reorders are accurately represented.
  */
-function computeLineDelta(
+export function computeLineDelta(
   previousLines: readonly string[],
   currentLines: readonly string[],
-): { readonly lines: string[]; readonly changed: boolean } {
-  if (
-    previousLines.length === currentLines.length &&
-    previousLines.every((line, idx) => line === currentLines[idx])
-  ) {
-    return { lines: ["(no changes)"], changed: false };
-  }
-
+): LineDeltaResult {
   // Trim identical prefix & suffix for fast O(diff^2) LCS.
   let prefix = 0;
   const minLen = Math.min(previousLines.length, currentLines.length);
@@ -256,73 +301,64 @@ function computeLineDelta(
     currEnd -= 1;
   }
 
-  const prevSlice = previousLines.slice(prefix, prevEnd);
-  const currSlice = currentLines.slice(prefix, currEnd);
-  const m = prevSlice.length;
-  const n = currSlice.length;
+  const m = prevEnd - prefix;
+  const n = currEnd - prefix;
+  if (m === 0 && n === 0) {
+    return { lines: ["(no changes)"], changed: false };
+  }
 
-  // For very large changed regions, fall back to direct -/+ emission to bound memory.
-  if (m * n > 250_000) {
+  // For pure insertions/deletions or very large changed regions, emit directly without DP.
+  if (m === 0 || n === 0 || m * n > LINE_DELTA_LCS_CELL_LIMIT) {
     const out: string[] = [];
-    for (const line of prevSlice) {
-      out.push(`- ${line}`);
+    for (let i = prefix; i < prevEnd; i += 1) {
+      const removed = previousLines[i];
+      if (removed !== undefined) {
+        out.push(`- ${removed}`);
+      }
     }
-    for (const line of currSlice) {
-      out.push(`+ ${line}`);
+    for (let j = prefix; j < currEnd; j += 1) {
+      const added = currentLines[j];
+      if (added !== undefined) {
+        out.push(`+ ${added}`);
+      }
     }
     return { lines: out, changed: true };
   }
 
-  const stride = n + 1;
-  const dp = new Uint32Array((m + 1) * stride);
-  for (let i = m - 1; i >= 0; i -= 1) {
-    for (let j = n - 1; j >= 0; j -= 1) {
-      if (prevSlice[i] === currSlice[j]) {
-        dp[i * stride + j] = (dp[(i + 1) * stride + (j + 1)] ?? 0) + 1;
-      } else {
-        const down = dp[(i + 1) * stride + j] ?? 0;
-        const right = dp[i * stride + (j + 1)] ?? 0;
-        dp[i * stride + j] = down >= right ? down : right;
-      }
-    }
-  }
-
+  const { prevIds, currIds } = internLineSlices(
+    previousLines,
+    prefix,
+    prevEnd,
+    currentLines,
+    prefix,
+    currEnd,
+  );
+  const outOps = new Uint32Array(m + n);
+  const opCount = diffLineIds(
+    prevIds,
+    currIds,
+    outOps,
+    LINE_DELTA_LCS_CELL_LIMIT,
+  );
   const diffLines: string[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < m && j < n) {
-    if (prevSlice[i] === currSlice[j]) {
-      i += 1;
-      j += 1;
-    } else if (
-      (dp[(i + 1) * stride + j] ?? 0) >= (dp[i * stride + (j + 1)] ?? 0)
-    ) {
-      const removed = prevSlice[i];
+
+  for (let k = 0; k < opCount; k += 1) {
+    const op = outOps[k];
+    if (op === undefined) {
+      continue;
+    }
+    const index = Math.floor(op / 2);
+    if (op % 2 === 0) {
+      const removed = previousLines[prefix + index];
       if (removed !== undefined) {
         diffLines.push(`- ${removed}`);
       }
-      i += 1;
     } else {
-      const added = currSlice[j];
+      const added = currentLines[prefix + index];
       if (added !== undefined) {
         diffLines.push(`+ ${added}`);
       }
-      j += 1;
     }
-  }
-  while (i < m) {
-    const removed = prevSlice[i];
-    if (removed !== undefined) {
-      diffLines.push(`- ${removed}`);
-    }
-    i += 1;
-  }
-  while (j < n) {
-    const added = currSlice[j];
-    if (added !== undefined) {
-      diffLines.push(`+ ${added}`);
-    }
-    j += 1;
   }
 
   return { lines: diffLines, changed: true };

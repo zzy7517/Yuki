@@ -1,23 +1,50 @@
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { crc32 } from "node:zlib";
+import { crc32, inflateRawSync } from "node:zlib";
 import { expect, it } from "vitest";
 import {
+  artifactLayout,
+  artifactPartPath,
   eventPayloads,
   cell,
+  parseRemoteRefs,
   pathOrder,
   ptyStep,
   gitStatus,
+  resolveDefaultRemoteCandidate,
   searchLines,
-  addUsage,
+  selectAutomaticComparisonTarget,
+  aggregateUsageBatch,
   quoteUsage,
   rasterFrame,
   gitWorking,
   limitDiff,
+  trimIncompleteUtf8Length,
   unifiedDiff,
   readLines,
+  scanMcpFrame,
+  diffLineIds,
+  splitSshArguments,
+  taskQueuedDecision,
+  taskPendingDecision,
+  taskRecoveryDecision,
+  taskAwayDecision,
+  workspaceCleanupVerdict,
+  type WorkspaceVerdictRawInput,
 } from "../src/runtime.mjs";
+
+declare const WebAssembly: {
+  readonly Module: new (bytes: Uint8Array) => object;
+  readonly Instance: new (
+    mod: object,
+  ) => {
+    readonly exports: {
+      readonly yuki_task_away?: (...args: number[]) => number;
+      readonly yuki_workspace_verdict?: (...args: number[]) => number;
+    };
+  };
+};
 
 it("keeps line delivery and usage counters valid across nested memory growth", () => {
   const totals = new Float64Array(23);
@@ -32,13 +59,13 @@ it("keeps line delivery and usage counters valid across nested memory growth", (
     cacheReported: false,
   };
   const price = { ...quoteUsage(tokens, tokens), providerCost: 0 };
-  addUsage(totals, row, price);
+  aggregateUsageBatch(totals, [row], [price]);
   const lines = Array.from({ length: 129 }, (_, i) => String(i));
   const seen: string[] = [];
   readLines(Buffer.from(lines.join("\n")), new Uint32Array(4), 10, (line) => {
     if (seen.length === 0) {
       gitStatus(`?? ${"雪".repeat(150_000)}\0`);
-      addUsage(totals, { ...row, status: "error" }, price);
+      aggregateUsageBatch(totals, [{ ...row, status: "error" }], [price]);
     }
     seen.push(line.toString());
   });
@@ -224,33 +251,31 @@ it("clips existing line objects at the first oversized hunk and leaves the input
   expect(diff.hunks).toHaveLength(4);
 });
 
-it("matches exact usage tags after a repeat and ignores nonfinite quotes", () => {
+it("matches exact usage tags and ignores nonfinite quotes", () => {
   const totals = new Float64Array(23);
   const counts = { input: 1, output: 0, cacheRead: 0, cacheWrite: 0 };
   const price = quoteUsage(counts, undefined, Number.POSITIVE_INFINITY);
   expect(price.priceKnown).toBe(false);
-  for (const source of [
-    "live",
-    "live",
-    "legacy",
-    "delta",
-    "live-extra",
-    "legacy\0",
-  ]) {
-    addUsage(
-      totals,
-      {
-        ...counts,
-        total: 1,
-        reasoning: null,
-        source,
-        status: source === "live" ? "error" : "error-extra",
-        parent: source === "delta" ? "p" : "",
-        cacheReported: false,
-      },
-      { ...price, providerCost: 0 },
-    );
-  }
+  const sources = ["live", "live", "legacy", "delta", "live-extra", "legacy\0"];
+  const rows = sources.map((source) => ({
+    input: counts.input,
+    output: counts.output,
+    cacheRead: counts.cacheRead,
+    cacheWrite: counts.cacheWrite,
+    total: 1,
+    reasoning: null,
+    source,
+    status: source === "live" ? "error" : "error-extra",
+    parent: source === "delta" ? "p" : "",
+    cacheReported: false,
+  }));
+  const evaluated = sources.map(() => ({
+    cost: price.cost,
+    cacheSavings: price.cacheSavings,
+    priceKnown: price.priceKnown,
+    providerCost: 0,
+  }));
+  aggregateUsageBatch(totals, rows, evaluated);
   expect(totals[1]).toBe(2);
   expect(totals[18]).toBe(4);
   expect(totals[19]).toBe(1);
@@ -272,4 +297,421 @@ it("resumes GIF data blocks across a window and requires a nonempty first block"
   });
   const empty = Buffer.concat([gif.subarray(0, 36), Buffer.of(0, 59)]);
   expect(rasterFrame(empty, "image/gif", crc32)).toBeUndefined();
+});
+
+it("keeps MCP frame batches valid across nested Wasm memory growth and rejects corrupted body remaining", () => {
+  const frames = Array.from(
+    { length: 140 },
+    (_, i) => `{"id":${String(i)}}\r\n`,
+  );
+  const chunk = Buffer.from(frames.join(""), "utf8");
+  const su = new Uint32Array(8);
+  const sf = new Float64Array(6);
+  const parts: Buffer[] = [];
+  const decoded: string[] = [];
+  let grew = false;
+  scanMcpFrame(chunk, su, sf, (event) => {
+    if (event.kind === "payload-slice") {
+      parts.push(chunk.subarray(event.start, event.end));
+      return;
+    }
+    if (event.kind === "frame-complete") {
+      if (!grew) {
+        grew = true;
+        gitStatus(`?? ${"雪".repeat(150_000)}\0`);
+      }
+      const data =
+        parts.length === 1 ? parts[0] : Buffer.concat(parts, event.byteLength);
+      parts.length = 0;
+      decoded.push(data?.toString("utf8", 0, event.byteLength) ?? "");
+    }
+  });
+  expect(decoded).toHaveLength(140);
+  expect(decoded[0]).toBe('{"id":0}');
+  expect(decoded[139]).toBe('{"id":139}');
+  expect(su[1]).toBe(0);
+
+  for (const remaining of [
+    Number.NaN,
+    Number.NEGATIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+    -5,
+    0.5,
+  ]) {
+    const badU32 = new Uint32Array([0, 3, 0, 0, 0, 0, 0, 0]);
+    const badF64 = new Float64Array([0, 0, 0, 0, 5, remaining]);
+    expect(() => {
+      scanMcpFrame(Buffer.from("hello"), badU32, badF64, () => {});
+    }).toThrow(RangeError);
+  }
+});
+
+it("validates diffLineIds bounds and produces identical ops in scratch and heap paths", () => {
+  const prev = new Uint32Array([1, 2, 3, 4]);
+  const curr = new Uint32Array([3, 4, 1, 2]);
+  const out = new Uint32Array(8);
+  const count = diffLineIds(prev, curr, out, 250_000);
+  expect([...out.subarray(0, count)]).toEqual([0, 2, 5, 7]);
+  expect(() => diffLineIds(prev, curr, new Uint32Array(2), 250_000)).toThrow(
+    RangeError,
+  );
+  expect(() => diffLineIds(prev, curr, out, -1)).toThrow(RangeError);
+  expect(() => diffLineIds(prev, curr, out, 2 ** 32)).toThrow(RangeError);
+});
+
+it("parses large multi-batch remote ref sets and resolves workspace comparison & worktree-base rules in Blood", () => {
+  const lines = [
+    "refs/remotes/origin/HEAD\t0001\trefs/remotes/origin/main",
+    "refs/remotes/origin/main\t0001\t",
+    "refs/remotes/upstream/HEAD\t0002\trefs/remotes/upstream/develop",
+    "refs/remotes/upstream/develop\t0002\t",
+  ];
+  for (let i = 0; i < 600; i++) {
+    lines.push(`refs/remotes/origin/feat/中文-${String(i)}\t${String(i)}\t`);
+  }
+  const parsed = parseRemoteRefs(`${lines.join("\n")}\n`);
+  expect(parsed.refs.size).toBe(602);
+  expect(parsed.defaults.get("upstream/HEAD")).toBe("upstream/develop");
+  expect(
+    selectAutomaticComparisonTarget(parsed, { remoteName: "upstream" }),
+  ).toBe("upstream/develop");
+  expect(
+    resolveDefaultRemoteCandidate(
+      ["origin", "upstream"],
+      parsed.refs,
+      parsed.defaults,
+    ),
+  ).toMatchObject({ remote: "origin", remoteBranch: "main" });
+});
+
+it("keeps artifact UTF-8 tail and path scratch views valid across Wasm memory growth", () => {
+  const cut = Buffer.from("a中", "utf8").subarray(0, 3);
+  expect(trimIncompleteUtf8Length(cut)).toBe(1);
+  expect(artifactPartPath("src/app.tsx")).toBe(true);
+  // Trigger shared Wasm memory growth, then verify scratch views refresh cleanly.
+  gitStatus(`?? ${"雪".repeat(400_000)}\0`);
+  expect(trimIncompleteUtf8Length(cut)).toBe(1);
+  expect(artifactPartPath("src/app.tsx")).toBe(true);
+  expect(artifactPartPath("dir/CON.txt")).toBe(false);
+  expect(artifactLayout("index.html", ["caf\u00E9.js", "cafe\u0301.js"])).toBe(
+    "conflicting_paths",
+  );
+  expect(artifactLayout("app", ["app/main.js"])).toBe("file_as_folder");
+});
+
+it("splits SSH arguments across scratch, >2048 overflow, memory growth, unicode, and rejects unknown modes", () => {
+  expect(
+    splitSshArguments(
+      String.raw`"C:\Users\a\*" "x\"y" # tail`,
+      "quoted-include",
+    ),
+  ).toEqual([String.raw`C:\Users\a\*`, 'x"y']);
+  expect(
+    splitSshArguments(String.raw`"C:\Users\a\*" "x\"y" # tail`, "open-ssh"),
+  ).toEqual(["C:Usersa*", 'x"y']);
+  // Non-ASCII whitespace (NBSP, ideographic space) and astral emoji after escape inside quotes.
+  expect(splitSshArguments('a\u00A0"\\🚀"\u3000b', "open-ssh")).toEqual([
+    "a",
+    "🚀",
+    "b",
+  ]);
+  // Exercise >2048-unit `withText` path AND confirm scratch views stay valid after Wasm memory growth.
+  const many = Array.from({ length: 600 }, (_, i) => `host-${i}`);
+  expect(splitSshArguments(many.join(" "), "open-ssh")).toEqual(many);
+  gitStatus(`?? ${"雪".repeat(400_000)}\0`);
+  expect(splitSshArguments("after growth", "open-ssh")).toEqual([
+    "after",
+    "growth",
+  ]);
+  // Fail closed on unknown mode even for empty input.
+  expect(() => {
+    Reflect.apply(splitSshArguments, undefined, ["", "unknown"]);
+  }).toThrow(RangeError);
+});
+
+it("evaluates Blood task lifecycle & workspace cleanup verdicts and fails closed on unknown codes", () => {
+  expect(
+    taskQueuedDecision({
+      isExecutorLane: true,
+      derivesStatus: false,
+      waitsForDeps: true,
+      depGate: "resolved",
+      laneBusy: false,
+      reviewGuarded: false,
+      cleanupTaking: false,
+      machineKnown: true,
+      isRemoteMachine: true,
+      machineStanding: "down",
+    }),
+  ).toEqual({ kind: "wait", reason: "machine_offline" });
+
+  expect(
+    taskPendingDecision({
+      hasOpenRunInLane: false,
+      taskExists: true,
+      taskArchived: false,
+      isReviewerLane: false,
+      derivesStatus: false,
+      taskStatus: "blocked",
+      waitingForQuestion: false,
+      blockedByDependency: false,
+      depGate: "broken",
+      hasContinuationSession: false,
+    }),
+  ).toEqual({ action: "hold", reason: "broken_dep_without_session" });
+
+  expect(
+    taskRecoveryDecision({
+      runStatus: "running",
+      role: "executor",
+      isExecutorLane: true,
+      survivesRestart: true,
+      isRemoteMachine: false,
+      localDaemonOnline: false,
+      localDaemonStanding: "down",
+      hasSessionId: true,
+      hasNativeSession: true,
+      reported: false,
+      asked: false,
+    }),
+  ).toEqual({ action: "fail_restart", checkContinuation: true });
+
+  expect(
+    taskAwayDecision({
+      runStatus: "running",
+      survivesRestart: true,
+      isRemoteMachine: true,
+      standing: "online",
+      role: "executor",
+      isExecutorLane: true,
+      hasSessionId: true,
+      reported: false,
+      asked: false,
+    }),
+  ).toEqual({ action: "resume" });
+
+  const baseVerdict: WorkspaceVerdictRawInput = {
+    isLeftover: false,
+    machineOnline: true,
+    factsState: "present",
+    hasTask: true,
+    taskStatus: "in_review",
+    archived: false,
+    hasChildren: false,
+    running: false,
+    finishedOn: false,
+    mergedDays: 3,
+    idleDays: null,
+    keepIgnoredFiles: true,
+    aheadZero: true,
+    clean: true,
+    ignoredAtRisk: false,
+    quietDays: 1,
+  };
+
+  expect(workspaceCleanupVerdict(baseVerdict)).toEqual({
+    action: "keep",
+    cause: "waiting",
+    rule: "merged",
+    waiting: { elapsedDays: 1, afterDays: 3 },
+  });
+
+  // Non-finite, fractional, negative non-null, and out-of-i32 day counts never coerce into false remove.
+  for (const quietDays of [
+    Number.NaN,
+    Number.NEGATIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+  ]) {
+    expect(
+      workspaceCleanupVerdict({ ...baseVerdict, mergedDays: 0, quietDays }),
+    ).toEqual({
+      action: "keep",
+      cause: "waiting",
+      rule: "merged",
+      waiting: { elapsedDays: quietDays, afterDays: 0 },
+    });
+    expect(
+      workspaceCleanupVerdict({
+        ...baseVerdict,
+        mergedDays: null,
+        idleDays: 0,
+        quietDays,
+      }),
+    ).toEqual({
+      action: "keep",
+      cause: "waiting",
+      rule: "idle",
+      waiting: { elapsedDays: quietDays, afterDays: 0 },
+    });
+  }
+  for (const mergedDays of [
+    Number.NaN,
+    Number.NEGATIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+  ]) {
+    expect(
+      workspaceCleanupVerdict({ ...baseVerdict, mergedDays, quietDays: 0 }),
+    ).toEqual({
+      action: "keep",
+      cause: "waiting",
+      rule: "merged",
+      waiting: { elapsedDays: 0, afterDays: mergedDays },
+    });
+  }
+  expect(
+    workspaceCleanupVerdict({ ...baseVerdict, mergedDays: 3.5, quietDays: 3 }),
+  ).toEqual({
+    action: "keep",
+    cause: "waiting",
+    rule: "merged",
+    waiting: { elapsedDays: 3, afterDays: 3.5 },
+  });
+  expect(
+    workspaceCleanupVerdict({ ...baseVerdict, mergedDays: 3.5, quietDays: 4 }),
+  ).toEqual({ action: "remove", rule: "merged" });
+  expect(
+    workspaceCleanupVerdict({ ...baseVerdict, mergedDays: -1, quietDays: -2 }),
+  ).toEqual({
+    action: "keep",
+    cause: "waiting",
+    rule: "merged",
+    waiting: { elapsedDays: -2, afterDays: -1 },
+  });
+  expect(
+    workspaceCleanupVerdict({ ...baseVerdict, mergedDays: -1, quietDays: 0 }),
+  ).toEqual({ action: "remove", rule: "merged" });
+  expect(
+    workspaceCleanupVerdict({
+      ...baseVerdict,
+      mergedDays: 2_147_483_648,
+      quietDays: 7,
+    }),
+  ).toEqual({
+    action: "keep",
+    cause: "waiting",
+    rule: "merged",
+    waiting: { elapsedDays: 7, afterDays: 2_147_483_648 },
+  });
+  expect(
+    workspaceCleanupVerdict({
+      ...baseVerdict,
+      mergedDays: 3,
+      quietDays: -2_147_483_649,
+    }),
+  ).toEqual({
+    action: "keep",
+    cause: "waiting",
+    rule: "merged",
+    waiting: { elapsedDays: -2_147_483_649, afterDays: 3 },
+  });
+  expect(
+    workspaceCleanupVerdict({
+      ...baseVerdict,
+      mergedDays: 3,
+      quietDays: 2_147_483_648,
+    }),
+  ).toEqual({ action: "remove", rule: "merged" });
+
+  // Unknown input enums fail closed with RangeError.
+  expect(() => {
+    Reflect.apply(taskQueuedDecision, undefined, [
+      {
+        isExecutorLane: true,
+        derivesStatus: false,
+        waitsForDeps: false,
+        depGate: "bogus",
+        laneBusy: false,
+        reviewGuarded: false,
+        cleanupTaking: false,
+        machineKnown: true,
+        isRemoteMachine: false,
+        machineStanding: "online",
+      },
+    ]);
+  }).toThrow(RangeError);
+  expect(() => {
+    Reflect.apply(taskAwayDecision, undefined, [
+      {
+        runStatus: "running",
+        survivesRestart: true,
+        isRemoteMachine: true,
+        standing: "bogus",
+        role: "executor",
+        isExecutorLane: true,
+        hasSessionId: true,
+        reported: false,
+        asked: false,
+      },
+    ]);
+  }).toThrow(RangeError);
+  expect(() => {
+    Reflect.apply(workspaceCleanupVerdict, undefined, [
+      { ...baseVerdict, factsState: "bogus" },
+    ]);
+  }).toThrow(RangeError);
+
+  // Raw Wasm exports fail closed on unknown enum codes (standing >= 3 -> wait=1; facts_state >= 4 -> unreadable=6).
+  const coreSource = readFileSync(
+    join(import.meta.dirname, "../src/core.gen.mjs"),
+    "utf8",
+  );
+  const payloadMatch = /export const core =\s*"([^"]+)";/u.exec(coreSource);
+  expect(payloadMatch?.[1]).toBeDefined();
+  const wasmBytes = inflateRawSync(
+    Buffer.from(payloadMatch?.[1] ?? "", "base64"),
+  );
+  const rawExports = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes))
+    .exports;
+  expect(typeof rawExports.yuki_task_away).toBe("function");
+  expect(typeof rawExports.yuki_workspace_verdict).toBe("function");
+  if (typeof rawExports.yuki_task_away === "function") {
+    expect(rawExports.yuki_task_away(2, 1, 1, 3, 0, 1, 1, 0, 0)).toBe(1);
+    expect(rawExports.yuki_task_away(2, 1, 1, 99, 0, 1, 1, 0, 0)).toBe(1);
+  }
+  if (typeof rawExports.yuki_workspace_verdict === "function") {
+    expect(
+      rawExports.yuki_workspace_verdict(
+        0,
+        1,
+        4,
+        1,
+        5,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        0,
+        10,
+      ),
+    ).toBe(6);
+    expect(
+      rawExports.yuki_workspace_verdict(
+        0,
+        1,
+        99,
+        1,
+        5,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        0,
+        10,
+      ),
+    ).toBe(6);
+  }
 });

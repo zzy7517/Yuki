@@ -491,3 +491,135 @@ it("retains single-file TypeScript as source and loads it as an external script"
   expect(page.text).toContain('<script src="Main.ts">');
   expect((await art.readSource(id, 1, "Main.ts")).text).toBe(bytes.toString());
 });
+
+it("rejects illegal entrypoints, duplicate NFC/NFD paths, and deleting wrapped component entries", async () => {
+  // Entry supplied twice (bytes + files entry)
+  await expect(
+    art.write({
+      ...entry,
+      filename: "index.html",
+      files: [{ path: "index.html", content: "<p>dup</p>" }],
+    }),
+  ).rejects.toMatchObject({ problem: { code: "bad_args" } });
+
+  // Wrapped script entry collides with explicit index.html in files
+  await expect(
+    art.write({
+      ...entry,
+      filename: "App.tsx",
+      bytes: Buffer.from("export default function App(){return <p>hi</p>}"),
+      files: [{ path: "index.html", content: "<p>explicit</p>" }],
+    }),
+  ).rejects.toMatchObject({ problem: { code: "bad_args" } });
+
+  // Script entry with illegal part path (Windows reserved name / forbidden char)
+  for (const illegalScript of ["con.tsx", "bad#name.tsx", "bad%20name.ts"]) {
+    await expect(
+      art.write({
+        ...entry,
+        filename: illegalScript,
+        bytes: Buffer.from("export default function App(){return null}"),
+      }),
+    ).rejects.toMatchObject({ problem: { code: "bad_path" } });
+  }
+
+  const {
+    artifact: { id: htmlId },
+  } = await art.write({ ...entry, filename: "index.html" });
+
+  // Duplicate path in single write (exact & NFC/NFD) and case collision with entry
+  await expect(
+    art.write({
+      actor,
+      artifactId: htmlId,
+      files: [
+        { path: "a.js", content: "1" },
+        { path: "a.js", content: "2" },
+      ],
+    }),
+  ).rejects.toMatchObject({ problem: { code: "bad_args" } });
+  await expect(
+    art.write({
+      actor,
+      artifactId: htmlId,
+      files: [
+        { path: "caf\u00E9.js", content: "1" },
+        { path: "cafe\u0301.js", content: "2" },
+      ],
+    }),
+  ).rejects.toMatchObject({ problem: { code: "bad_path" } });
+  await expect(
+    art.write({
+      actor,
+      artifactId: htmlId,
+      files: [{ path: "INDEX.HTML", content: "<p>collision</p>" }],
+    }),
+  ).rejects.toMatchObject({ problem: { code: "bad_path" } });
+
+  // Deleting wrapped JSX/TSX component entry on update is refused
+  const wrapped = await art.write({
+    ...entry,
+    filename: "Widget.tsx",
+    bytes: Buffer.from("export default function Widget(){return <p>ok</p>}"),
+  });
+  await expect(
+    art.write({
+      actor,
+      artifactId: wrapped.artifact.id,
+      files: [{ path: "Widget.tsx", delete: true }],
+    }),
+  ).rejects.toMatchObject({ problem: { code: "bad_args" } });
+});
+
+it("trims incomplete multibyte UTF-8 when readText truncates an oversized text file", async () => {
+  // MAX_TEXT_ARTIFACT_BYTES - 1 ASCII bytes + 3-byte CJK char ("中") straddles the 2 MiB boundary.
+  const payload = Buffer.concat([
+    Buffer.alloc(MAX_TEXT_ARTIFACT_BYTES - 1, 0x61),
+    Buffer.from("中", "utf8"),
+  ]);
+  const {
+    artifact: { id },
+  } = await art.write({
+    actor,
+    title: "Large Log",
+    kind: "file",
+    filename: "large.txt",
+    bytes: payload,
+  });
+  const read = await art.readText(id);
+  expect(read.binary).toBe(false);
+  expect(read.truncated).toBe(true);
+  expect(read.text.includes("\uFFFD")).toBe(false);
+  expect(read.text.length).toBe(MAX_TEXT_ARTIFACT_BYTES - 1);
+});
+
+it("rejects package total budget overflow (> 64 MiB) without committing partial state", async () => {
+  const chunk18MiB = Buffer.alloc(18 * 1024 * 1024, 0x42).toString("base64");
+  const {
+    artifact: { id },
+  } = await art.write({
+    ...entry,
+    filename: "index.html",
+    files: [
+      { path: "part1.bin", contentBase64: chunk18MiB },
+      { path: "part2.bin", contentBase64: chunk18MiB },
+      { path: "part3.bin", contentBase64: chunk18MiB },
+    ],
+  });
+  expect(art.get(id)?.currentVersion).toBe(1);
+
+  // Adding an 11 MiB companion pushes total version size to 65 MiB (> 64 MiB),
+  // exercising the carried-forward total manifest budget guard.
+  const chunk11MiB = Buffer.alloc(11 * 1024 * 1024, 0x43).toString("base64");
+  await expect(
+    art.write({
+      actor,
+      artifactId: id,
+      files: [{ path: "part4.bin", contentBase64: chunk11MiB }],
+    }),
+  ).rejects.toMatchObject({ problem: { code: "artifact_too_large" } });
+
+  expect(art.get(id)?.currentVersion).toBe(1);
+  expect(readdirSync(art.artifactDir(id))).toEqual(["meta.json", "v1"]);
+  expect(readdirSync(join(root, "artifacts", ".staging"))).toEqual([]);
+});

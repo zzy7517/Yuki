@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -9,7 +10,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { captureSnapshot, verifyAndRestoreIfMutated } from "../src";
+import {
+  captureSnapshot,
+  isWorkspaceSnapshot,
+  verifyAndRestoreIfMutated,
+} from "../src";
 
 it("restores HEAD, staged and raw worktree bytes, retaining untracked files and ignoring caches", async () => {
   const repo = mkdtempSync(join(tmpdir(), "bug-review-"));
@@ -79,7 +84,55 @@ it("restores HEAD, staged and raw worktree bytes, retaining untracked files and 
     expect(existsSync(join(path, "trash"))).toBe(false);
     expect(existsSync(join(path, "hidden"))).toBe(false);
     expect(existsSync(join(path, "cache"))).toBe(true);
+
+    // Refuses subdirectories inside a worktree root so snapshots never operate on partial trees.
+    const sub = join(path, "nested");
+    mkdirSync(sub, { recursive: true });
+    await expect(captureSnapshot(sub)).rejects.toThrow(
+      /Expected a worktree root/u,
+    );
   } finally {
     rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+it("enforces strict workspace snapshot invariants on OIDs, refs, and required fields", () => {
+  const sha1 = "a".repeat(40);
+  const sha256 = "0123456789abcdef".repeat(4);
+  const valid = {
+    headSha: sha1,
+    ref: "refs/heads/worker",
+    treeOid: sha1,
+    indexPath: "/tmp/repo/.git/worktrees/worker/index",
+    indexOid: sha1,
+    capturedAt: 1_700_000_000_000,
+    layer: false,
+  };
+  expect(isWorkspaceSnapshot(valid)).toBe(true);
+  expect(
+    isWorkspaceSnapshot({
+      ...valid,
+      headSha: sha256,
+      treeOid: sha256,
+      indexOid: sha256,
+      ref: null,
+      layer: true,
+    }),
+  ).toBe(true);
+  for (const bad of [
+    null,
+    undefined,
+    "snapshot",
+    { ...valid, headSha: "A".repeat(40) },
+    { ...valid, treeOid: "a".repeat(39) },
+    { ...valid, indexOid: "not-a-sha" },
+    { ...valid, ref: "HEAD" },
+    { ...valid, ref: "refs/remotes/origin/main" },
+    { ...valid, ref: "refs/tags/v1" },
+    { ...valid, indexPath: "" },
+    { ...valid, capturedAt: "1700000000000" },
+    { ...valid, layer: "false" },
+  ]) {
+    expect(isWorkspaceSnapshot(bad)).toBe(false);
   }
 });

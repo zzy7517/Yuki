@@ -1,0 +1,322 @@
+namespace yuki
+
+priv fn is_cjk(c: u16) -> bool {
+    (c >= 0x4E00 && c <= 0x9FFF) ||
+    (c >= 0x3040 && c <= 0x30FF) ||
+    (c >= 0xAC00 && c <= 0xD7AF)
+}
+
+// Local token estimator matching JS `for (const ch of text)` code points:
+// valid UTF-16 surrogate pairs count as one non-CJK character.
+@export("yuki_mem_estimate_tokens")
+pub fn mem_estimate_tokens(text: [u16]) -> u32 {
+    if text.len() == 0 { return 0 }
+    let cjk: u64 = 0
+    let other: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        if c >= 0xD800 && c <= 0xDBFF && i + 1 < text.len() {
+            let next = text[i + 1]
+            if next >= 0xDC00 && next <= 0xDFFF {
+                other += 1
+                i += 2
+                continue
+            }
+        }
+        if is_cjk(c) { cjk += 1 } else { other += 1 }
+        i += 1
+    }
+    let raw = cjk.to_f64() * 1.2 + other.to_f64() / 3.5
+    let base = raw.to_u64()
+    if raw > base.to_f64() { (base + 1).to_u32() } else { base.to_u32() }
+}
+
+// Maximum non-overlapping half-open UTF-16 spans in a flat 4-u32 hit table:
+// [norm_id, start_u16, end_u16, df]. Deduplicates by norm_id (lowest df,
+// earliest on tie) then runs earliest-end greedy interval scheduling.
+priv fn count_independent_hits_raw(hits: [u32]) -> u32 {
+    let n = hits.len() / 4
+    if n <= 1 { return n.to_u32() }
+
+    let order: Vec<u32> = []
+    for i in 0..n { order.push(i.to_u32()) }
+    order.sort_by { a, b =>
+        let ai = a.to_u64() * 4
+        let bi = b.to_u64() * 4
+        let by_norm = hits[ai].cmp(hits[bi])
+        if by_norm != .Equal { return by_norm }
+        let by_df = hits[ai + 3].cmp(hits[bi + 3])
+        if by_df != .Equal { return by_df }
+        a.cmp(b)
+    }
+
+    let unique: Vec<u32> = []
+    let has_prev = false
+    let prev_norm: u32 = 0
+    for k in 0..order.len() {
+        let idx = order[k]
+        let norm = hits[idx.to_u64() * 4]
+        if !has_prev || norm != prev_norm {
+            unique.push(idx)
+            prev_norm = norm
+            has_prev = true
+        }
+    }
+
+    unique.sort_by { a, b =>
+        let ai = a.to_u64() * 4
+        let bi = b.to_u64() * 4
+        let by_end = hits[ai + 2].cmp(hits[bi + 2])
+        if by_end != .Equal { return by_end }
+        hits[ai + 1].cmp(hits[bi + 1])
+    }
+
+    let count: u32 = 0
+    let has_last = false
+    let last_end: u32 = 0
+    for k in 0..unique.len() {
+        let off = unique[k].to_u64() * 4
+        let start = hits[off + 1]
+        let end = hits[off + 2]
+        if !has_last || start >= last_end {
+            count += 1
+            last_end = end
+            has_last = true
+        }
+    }
+    count
+}
+
+priv fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
+    let af = a.is_finite()
+    let bf = b.is_finite()
+    if af && bf {
+        if a > b { return .Less }
+        if a < b { return .Greater }
+        return .Equal
+    }
+    if af != bf {
+        return if af { .Less } else { .Greater }
+    }
+    .Equal
+}
+
+@export("yuki_mem_count_independent")
+pub fn mem_count_independent(hits: [u32]) -> u32 {
+    if hits.len() % 4 != 0 { return 4294967295 }
+    let n = hits.len() / 4
+    for i in 0..n {
+        let off = i * 4
+        if hits[off + 1] > hits[off + 2] { return 4294967295 }
+    }
+    count_independent_hits_raw(hits)
+}
+
+// Batch-qualify, score, and rank candidate events in one call.
+//   terms:      4 u32 / term   [norm_id, start_u16, end_u16, flags(bit0=isEntity)]
+//   hits:       2 u32 / hit    [term_id, df]
+//   cands:      3 u32 / cand   [hit_offset, hit_count, kind_tag(0=other,1=task,2=chat)]
+//   ts_id:      2 f64 / cand   [ts_ms, event_id]
+//   out:        2 u32 / winner [cand_idx, independent_count]
+//   out_scores: 1 f64 / winner [score]
+// Returns winner count, or 4294967295 (0xFFFF_FFFF) on malformed slices or out-of-range fields.
+@export("yuki_mem_rank_candidates")
+pub fn mem_rank_candidates(
+    terms: [u32],
+    hits: [u32],
+    cands: [u32],
+    ts_id: [f64],
+    recall_cue: u32,
+    max_df: u32,
+    ultra_df: u32,
+    max_clues: u32,
+    mut out: [u32],
+    mut out_scores: [f64],
+) -> u32 {
+    if terms.len() % 4 != 0 || hits.len() % 2 != 0 || cands.len() % 3 != 0 || out.len() % 2 != 0 {
+        return 4294967295
+    }
+    let num_terms = terms.len() / 4
+    let num_hits = hits.len() / 2
+    let num_cands = cands.len() / 3
+    if ts_id.len() != num_cands * 2 { return 4294967295 }
+
+    for ti in 0..num_terms {
+        let t_base = ti * 4
+        if terms[t_base + 1] > terms[t_base + 2] { return 4294967295 }
+    }
+    for hi in 0..num_hits {
+        if hits[hi * 2].to_u64() >= num_terms { return 4294967295 }
+    }
+    for ci in 0..num_cands {
+        let base = ci * 3
+        let hit_off = cands[base].to_u64()
+        let hit_cnt = cands[base + 1].to_u64()
+        let kind_tag = cands[base + 2]
+        if kind_tag > 2 || hit_off > num_hits || hit_cnt > num_hits - hit_off {
+            return 4294967295
+        }
+    }
+
+    if num_cands == 0 || max_clues == 0 { return 0 }
+    let cap_out = out.len() / 2
+    if cap_out == 0 || out_scores.len() == 0 { return 4294967295 }
+
+    let q_cand: Vec<u32> = []
+    let q_score: Vec<i64> = []
+    let q_indep: Vec<u32> = []
+    let q_order: Vec<u32> = []
+
+    for ci in 0..num_cands {
+        let base = ci * 3
+        let hit_off = cands[base].to_u64()
+        let hit_cnt = cands[base + 1].to_u64()
+        let kind_tag = cands[base + 2]
+        if hit_cnt == 0 { continue }
+
+        let cand_hits: Vec<u32> = []
+        let has_ultra = false
+        let hit_score: i64 = 0
+        for h in 0..hit_cnt {
+            let h_base = (hit_off + h) * 2
+            let term_id = hits[h_base].to_u64()
+            let df = hits[h_base + 1]
+            let t_base = term_id * 4
+            let is_entity = (terms[t_base + 3] & 1) != 0
+            if is_entity && df <= ultra_df { has_ultra = true }
+            let weight: i64 = if is_entity { 4 } else { 2 }
+            hit_score += (max_df.to_i64() + 1 - df.to_i64()) * weight
+            cand_hits.push(terms[t_base])
+            cand_hits.push(terms[t_base + 1])
+            cand_hits.push(terms[t_base + 2])
+            cand_hits.push(df)
+        }
+
+        let indep = count_independent_hits_raw(cand_hits.slice(0, cand_hits.len()))
+        let passes = has_ultra || indep >= 2 || (recall_cue != 0 && indep >= 1)
+        if !passes { continue }
+
+        let score = indep.to_i64() * 10 + hit_score
+        if has_ultra { score += 12 }
+        if kind_tag == 2 { score += 2 } else if kind_tag == 1 { score += 1 }
+
+        let qi = q_cand.len().to_u32()
+        q_cand.push(ci.to_u32())
+        q_score.push(score)
+        q_indep.push(indep)
+        q_order.push(qi)
+    }
+
+    if q_order.len() == 0 { return 0 }
+
+    q_order.sort_by { a, b =>
+        let ai = a.to_u64()
+        let bi = b.to_u64()
+        let sa = q_score[ai]
+        let sb = q_score[bi]
+        if sa != sb { return sb.cmp(sa) }
+
+        let ca = q_cand[ai].to_u64() * 2
+        let cb = q_cand[bi].to_u64() * 2
+        let by_ts = cmp_f64_desc(ts_id[ca], ts_id[cb])
+        if by_ts != .Equal { return by_ts }
+        let by_id = cmp_f64_desc(ts_id[ca + 1], ts_id[cb + 1])
+        if by_id != .Equal { return by_id }
+        a.cmp(b)
+    }
+
+    let limit = q_order.len()
+    let cap_clues = max_clues.to_u64()
+    if cap_clues < limit { limit = cap_clues }
+    if cap_out < limit { limit = cap_out }
+    if out_scores.len() < limit { limit = out_scores.len() }
+
+    for k in 0..limit {
+        let qi = q_order[k].to_u64()
+        out[k * 2] = q_cand[qi]
+        out[k * 2 + 1] = q_indep[qi]
+        out_scores[k] = q_score[qi].to_f64()
+    }
+    limit.to_u32()
+}
+
+test "estimate tokens matches CJK, ASCII, surrogate pairs, and lone surrogates" {
+    let empty: Vec<u16> = []
+    assert mem_estimate_tokens(empty) == 0
+    let emoji4: Vec<u16> = [0xD83D, 0xDE80, 0xD83D, 0xDE80, 0xD83D, 0xDE80, 0xD83D, 0xDE80]
+    assert mem_estimate_tokens(emoji4) == 2
+    let zh4: Vec<u16> = [0x4E2D, 0x6587, 0x6D4B, 0x8BD5]
+    assert mem_estimate_tokens(zh4) == 5
+    let mixed: Vec<u16> = [0x4E2D, 0x6587, 0xD83D, 0xDE80, 116, 101, 115, 116]
+    assert mem_estimate_tokens(mixed) == 4
+    let lone: Vec<u16> = [0xD83D, 97, 98, 99]
+    assert mem_estimate_tokens(lone) == 2
+}
+
+test "independent hits dedup overlapping subterms and fail closed on malformed input" {
+    let overlap: Vec<u32> = [1,0,4,3, 2,1,5,3, 3,0,3,3, 4,2,5,3]
+    assert mem_count_independent(overlap) == 1
+    let adjacent: Vec<u32> = [1,0,3,3, 2,3,6,3]
+    assert mem_count_independent(adjacent) == 2
+    let optimal: Vec<u32> = [1,0,10,1, 2,1,4,3, 3,5,9,3]
+    assert mem_count_independent(optimal) == 2
+    let dup: Vec<u32> = [7,0,6,4, 7,10,16,2]
+    assert mem_count_independent(dup) == 1
+    let bad_len: Vec<u32> = [1,0,4]
+    assert mem_count_independent(bad_len) == 4294967295
+    let inverted: Vec<u32> = [1,10,2,1]
+    assert mem_count_independent(inverted) == 4294967295
+}
+
+test "batch rank candidates enforces gates, f64 scores, total order on NaN, and sentinels" {
+    let terms: Vec<u32> = [0,0,9,1, 1,10,18,1]
+    let hits: Vec<u32> = [0,1, 0,1, 0,1, 0,2, 1,3, 1,3]
+    let cands: Vec<u32> = [
+        0,1,2, // e1: score 44, ts 1000, id 1
+        1,1,2, // e2: score 44, ts 6000, id 2
+        2,1,2, // e3: score 44, ts 6000, id 9
+        3,2,1, // e4: score 61, ts 0, id 4
+        5,1,0, // e5: df=3 single entity, no recall cue -> rejected
+    ]
+    let ts_id: Vec<f64> = [1000.0,1.0, 6000.0,2.0, 6000.0,9.0, 0.0,4.0, 9000.0,5.0]
+    let out: Vec<u32> = [0,0, 0,0, 0,0]
+    let scores: Vec<f64> = [0.0, 0.0, 0.0]
+    let n = mem_rank_candidates(terms, hits, cands, ts_id, 0, 5, 2, 3, mut out.slice_mut(0, 6), mut scores.slice_mut(0, 3))
+    assert n == 3
+    assert out[0] == 3 && scores[0] == 61.0 && out[1] == 2
+    assert out[2] == 2 && scores[1] == 44.0 && out[3] == 1
+    assert out[4] == 1 && scores[2] == 44.0 && out[5] == 1
+
+    // Recall cue relaxes single df=3 non-ultra-rare hit
+    let recall_out: Vec<u32> = [0,0]
+    let recall_scores: Vec<f64> = [0.0]
+    assert mem_rank_candidates(terms, hits, cands.slice(12, 15), ts_id.slice(8, 10), 1, 5, 2, 1, mut recall_out.slice_mut(0, 2), mut recall_scores.slice_mut(0, 1)) == 1
+    assert recall_out[0] == 0 && recall_scores[0] == 22.0 && recall_out[1] == 1
+
+    // Strict total order: finite ts/id always precede NaN/Infinity without cycles
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let nan_terms: Vec<u32> = [0,0,5,1]
+    let nan_hits: Vec<u32> = [0,1, 0,1, 0,1, 0,1]
+    let nan_cands: Vec<u32> = [0,1,2, 1,1,2, 2,1,2, 3,1,2]
+    let nan_ts_id: Vec<f64> = [1000.0,10.0, nan,5.0, 2000.0,1.0, inf,99.0]
+    let nan_out: Vec<u32> = [0,0, 0,0, 0,0, 0,0]
+    let nan_scores: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    let nn = mem_rank_candidates(nan_terms, nan_hits, nan_cands, nan_ts_id, 0, 5, 2, 4, mut nan_out.slice_mut(0, 8), mut nan_scores.slice_mut(0, 4))
+    assert nn == 4
+    assert nan_out[0] == 2 && nan_out[2] == 0 && nan_out[4] == 3 && nan_out[6] == 1
+
+    // Large max_df preserves exact f64 score without i32 wraparound
+    let big_out: Vec<u32> = [0,0]
+    let big_scores: Vec<f64> = [0.0]
+    assert mem_rank_candidates(nan_terms, nan_hits.slice(0, 2), nan_cands.slice(0, 3), nan_ts_id.slice(0, 2), 0, 600000000, 2, 1, mut big_out.slice_mut(0, 2), mut big_scores.slice_mut(0, 1)) == 1
+    assert big_scores[0] == 2400000024.0
+
+    // Malformed slice lengths, out-of-range term_id/hit slice, unknown kind_tag, inverted span -> 0xFFFF_FFFF
+    assert mem_rank_candidates(nan_terms.slice(0, 3), nan_hits, nan_cands, nan_ts_id, 0, 5, 2, 4, mut nan_out.slice_mut(0, 8), mut nan_scores.slice_mut(0, 4)) == 4294967295
+    let bad_kind: Vec<u32> = [0,1,9]
+    assert mem_rank_candidates(nan_terms, nan_hits.slice(0, 2), bad_kind, nan_ts_id.slice(0, 2), 0, 5, 2, 1, mut big_out.slice_mut(0, 2), mut big_scores.slice_mut(0, 1)) == 4294967295
+    let bad_hit: Vec<u32> = [5,1]
+    assert mem_rank_candidates(nan_terms, bad_hit, nan_cands.slice(0, 3), nan_ts_id.slice(0, 2), 0, 5, 2, 1, mut big_out.slice_mut(0, 2), mut big_scores.slice_mut(0, 1)) == 4294967295
+}

@@ -12,6 +12,34 @@ export function readLines(
   limit: number,
   consume: (bytes: Buffer, status: number, payload: number) => void,
 ): void;
+
+export type McpFrameEvent =
+  | {
+      readonly kind: "payload-slice";
+      readonly start: number;
+      readonly end: number;
+    }
+  | {
+      readonly kind: "frame-complete";
+      readonly byteLength: number;
+    }
+  | {
+      readonly kind: "malformed-header";
+    };
+
+export function scanMcpFrame(
+  chunk: Uint8Array,
+  stateU32: Uint32Array,
+  stateF64: Float64Array,
+  onEvent: (event: McpFrameEvent) => void,
+): void;
+
+export function diffLineIds(
+  prevIds: Uint32Array,
+  currIds: Uint32Array,
+  outOps: Uint32Array,
+  cellLimit?: number,
+): number;
 interface Counts {
   readonly input: number;
   readonly output: number;
@@ -35,17 +63,79 @@ export function quoteUsage(
   rates: Counts | undefined,
   reported?: number,
 ): Priced;
-export function addUsage(
+interface CounterSnapshot {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead?: number | undefined;
+  readonly cacheWrite?: number | undefined;
+  readonly reasoning?: number | undefined;
+}
+interface UsageDeltaValue {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  reasoning?: number;
+  totalTokens: number;
+  cost: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    total: number;
+  };
+}
+export type CounterDiffResult =
+  | {
+      readonly status: "unreported";
+      readonly reset: false;
+      readonly aligned: false;
+      readonly usage: undefined;
+    }
+  | {
+      readonly status: "delta";
+      readonly reset: false;
+      readonly aligned: false;
+      readonly usage: UsageDeltaValue;
+    }
+  | {
+      readonly status: "reset";
+      readonly reset: true;
+      readonly aligned: false;
+      readonly usage: UsageDeltaValue;
+    }
+  | {
+      readonly status: "aligned";
+      readonly reset: false;
+      readonly aligned: true;
+      readonly usage: UsageDeltaValue;
+    };
+export function counterReset(
+  before: CounterSnapshot | undefined,
+  after: CounterSnapshot | undefined,
+): boolean;
+export function counterDiff(
+  before: CounterSnapshot | undefined,
+  after: CounterSnapshot,
+  unknownBefore?: boolean,
+): Exclude<CounterDiffResult, { readonly status: "unreported" }>;
+export function counterDiff(
+  before: CounterSnapshot | undefined,
+  after: CounterSnapshot | undefined,
+  unknownBefore?: boolean,
+): CounterDiffResult;
+export function aggregateUsageBatch(
   totals: Float64Array,
-  row: Counts & {
+  rows: readonly (Counts & {
     readonly reasoning: number | null;
     readonly total: number;
     readonly source: string;
     readonly parent: string | null;
     readonly status: string;
     readonly cacheReported: boolean;
-  },
-  priced: Priced & { readonly providerCost: number },
+  })[],
+  evaluated: readonly (Priced & { readonly providerCost: number })[],
+  targets?: readonly number[],
 ): void;
 export function sessionCounters(
   data: BigUint64Array,
@@ -155,6 +245,10 @@ export function diffRemaining(
 export function limitDiff(diff: GitDiff): GitDiff;
 
 export function validMediaHeader(bytes: Buffer, contentType: string): boolean;
+export function splitSshArguments(
+  input: string,
+  mode: "open-ssh" | "quoted-include",
+): string[];
 export function rasterFrame(
   bytes: Buffer,
   mime: string,
@@ -166,3 +260,265 @@ export function rasterFrame(
       scanlines?: { data: Buffer; min: number; max: number } | undefined;
     }
   | undefined;
+
+export interface NativeRemoteCandidate {
+  readonly remote: string;
+  readonly remoteBranch: string;
+  readonly trackingRef: string;
+  readonly shortName: string;
+}
+
+export function parseRemoteRefs(text: string): {
+  refs: Map<string, string>;
+  defaults: Map<string, string>;
+};
+
+export function selectAutomaticComparisonTarget(
+  available: {
+    readonly refs: ReadonlyMap<string, string>;
+    readonly defaults: ReadonlyMap<string, string>;
+  },
+  options?: {
+    readonly remoteName?: string | undefined;
+    readonly defaultBranch?: string | null | undefined;
+    readonly base?: string | null | undefined;
+    readonly explicitBase?: boolean | undefined;
+    readonly taskBranchPrefix?: string | undefined;
+  },
+): string | null;
+
+export function splitRemoteShortName(
+  remotes: readonly string[],
+  shortName: string,
+): NativeRemoteCandidate | undefined;
+
+export function resolveDefaultRemoteCandidate(
+  remotes: readonly string[],
+  refs: ReadonlyMap<string, string>,
+  defaults: ReadonlyMap<string, string>,
+  configuredDefaultBranch?: string | null,
+  taskBranchPrefix?: string,
+): NativeRemoteCandidate | undefined;
+
+export function selectFallbackNonTaskRemote(
+  remotes: readonly string[],
+  refs: ReadonlyMap<string, string>,
+  taskBranchPrefix?: string,
+): NativeRemoteCandidate | undefined;
+
+export type ArtifactLayoutError =
+  | "too_many_companions"
+  | "invalid_part_path"
+  | "conflicting_paths"
+  | "file_as_folder";
+export function trimIncompleteUtf8Length(bytes: Uint8Array): number;
+export function artifactPartPath(path: unknown): boolean;
+export function artifactLayout(
+  entry: string,
+  paths: readonly string[],
+): ArtifactLayoutError | null;
+
+export interface MemoryRankTermInput {
+  readonly normId: number;
+  readonly start: number;
+  readonly end: number;
+  readonly isEntity: boolean;
+}
+export interface MemoryRankHitInput {
+  readonly termId: number;
+  readonly df: number;
+}
+export interface MemoryRankCandidateInput {
+  readonly hitOffset: number;
+  readonly hitCount: number;
+  readonly kindTag: 0 | 1 | 2;
+  readonly ts: number;
+  readonly id: number;
+}
+export interface MemoryRankedWinner {
+  readonly index: number;
+  readonly score: number;
+  readonly independentCount: number;
+}
+export function memoryEstimateTokens(text: string): number;
+export function memoryCountIndependentHits(
+  hits: readonly {
+    readonly normId: number;
+    readonly start: number;
+    readonly end: number;
+    readonly df: number;
+  }[],
+): number;
+export function memoryRankCandidates(input: {
+  readonly terms: readonly MemoryRankTermInput[];
+  readonly hits: readonly MemoryRankHitInput[];
+  readonly candidates: readonly MemoryRankCandidateInput[];
+  readonly recallCue: boolean;
+  readonly maxDf: number;
+  readonly ultraDf: number;
+  readonly maxClues: number;
+}): MemoryRankedWinner[];
+
+type NativeTaskStatus =
+  | "backlog"
+  | "todo"
+  | "in_progress"
+  | "in_review"
+  | "later"
+  | "done"
+  | "blocked"
+  | "cancelled";
+type NativeRunStatus =
+  | "queued"
+  | "starting"
+  | "running"
+  | "completed"
+  | "failed"
+  | "interrupted";
+type NativeRunRole = "executor" | "reviewer" | "bug_review";
+type NativeDepGate = "resolved" | "waiting" | "broken";
+type NativeStanding = "online" | "trying" | "down";
+
+export interface TaskQueuedInput {
+  readonly isExecutorLane: boolean;
+  readonly derivesStatus: boolean;
+  readonly waitsForDeps: boolean;
+  readonly depGate: NativeDepGate;
+  readonly laneBusy: boolean;
+  readonly reviewGuarded: boolean;
+  readonly cleanupTaking: boolean;
+  readonly machineKnown: boolean;
+  readonly isRemoteMachine: boolean;
+  readonly machineStanding: NativeStanding;
+}
+
+export type TaskQueuedDecision =
+  | { readonly kind: "withdraw_plan" }
+  | { readonly kind: "block_cancelled_dep" }
+  | {
+      readonly kind: "wait";
+      readonly reason: "task_busy" | "waiting_deps" | "machine_offline";
+    }
+  | { readonly kind: "start" };
+
+export interface TaskPendingInput {
+  readonly hasOpenRunInLane: boolean;
+  readonly taskExists: boolean;
+  readonly taskArchived: boolean;
+  readonly isReviewerLane: boolean;
+  readonly derivesStatus: boolean;
+  readonly taskStatus: NativeTaskStatus;
+  readonly waitingForQuestion: boolean;
+  readonly blockedByDependency: boolean;
+  readonly depGate: NativeDepGate;
+  readonly hasContinuationSession: boolean;
+}
+
+export type TaskPendingDecision =
+  | {
+      readonly action: "hold";
+      readonly reason:
+        | "lane_open"
+        | "task_later"
+        | "waiting_question"
+        | "blocked_by_dep"
+        | "broken_dep_without_session";
+    }
+  | {
+      readonly action: "discard";
+      readonly reason:
+        | "task_missing"
+        | "task_archived"
+        | "task_is_plan"
+        | "task_not_workable";
+    }
+  | { readonly action: "start"; readonly waitsForDeps: boolean };
+
+export interface TaskRecoveryInput {
+  readonly runStatus: NativeRunStatus;
+  readonly role: NativeRunRole;
+  readonly isExecutorLane: boolean;
+  readonly survivesRestart: boolean;
+  readonly isRemoteMachine: boolean;
+  readonly localDaemonOnline: boolean;
+  readonly localDaemonStanding: NativeStanding;
+  readonly hasSessionId: boolean;
+  readonly hasNativeSession: boolean;
+  readonly reported: boolean;
+  readonly asked: boolean;
+}
+
+export type TaskRecoveryDecision =
+  | { readonly action: "ignore" }
+  | { readonly action: "track_away" }
+  | { readonly action: "fail_restart"; readonly checkContinuation: boolean };
+
+export interface TaskAwayInput {
+  readonly runStatus: NativeRunStatus;
+  readonly survivesRestart: boolean;
+  readonly isRemoteMachine: boolean;
+  readonly standing: NativeStanding;
+  readonly role: NativeRunRole;
+  readonly isExecutorLane: boolean;
+  readonly hasSessionId: boolean;
+  readonly reported: boolean;
+  readonly asked: boolean;
+}
+
+export type TaskAwayDecision =
+  | { readonly action: "drop" }
+  | { readonly action: "wait" }
+  | { readonly action: "interrupt_away"; readonly checkContinuation: boolean }
+  | { readonly action: "resume" };
+
+export interface WorkspaceVerdictRawInput {
+  readonly isLeftover: boolean;
+  readonly machineOnline: boolean;
+  readonly factsState: "present" | "missing" | "unreadable" | null;
+  readonly hasTask: boolean;
+  readonly taskStatus: NativeTaskStatus | null;
+  readonly archived: boolean;
+  readonly hasChildren: boolean;
+  readonly running: boolean;
+  readonly finishedOn: boolean;
+  readonly mergedDays: number | null;
+  readonly idleDays: number | null;
+  readonly keepIgnoredFiles: boolean;
+  readonly aheadZero: boolean;
+  readonly clean: boolean;
+  readonly ignoredAtRisk: boolean;
+  readonly quietDays: number;
+}
+
+export type WorkspaceVerdictRaw =
+  | { readonly action: "remove"; readonly rule: "finished" | "merged" | "idle" }
+  | {
+      readonly action: "keep";
+      readonly cause:
+        | "machine-offline"
+        | "missing"
+        | "run-going"
+        | "unreadable"
+        | "rules-off"
+        | "waiting"
+        | "no-rule-matched"
+        | "uncommitted"
+        | "ignored-files"
+        | "leftover";
+      readonly rule?: "finished" | "merged" | "idle" | undefined;
+      readonly waiting?:
+        | { readonly elapsedDays: number; readonly afterDays: number }
+        | undefined;
+    };
+
+export function taskQueuedDecision(input: TaskQueuedInput): TaskQueuedDecision;
+export function taskPendingDecision(
+  input: TaskPendingInput,
+): TaskPendingDecision;
+export function taskRecoveryDecision(
+  input: TaskRecoveryInput,
+): TaskRecoveryDecision;
+export function taskAwayDecision(input: TaskAwayInput): TaskAwayDecision;
+export function workspaceCleanupVerdict(
+  input: WorkspaceVerdictRawInput,
+): WorkspaceVerdictRaw;

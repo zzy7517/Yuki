@@ -16,7 +16,8 @@
   },
   "dependencies": {
     "@yuki/client-contracts": "*",
-    "@yuki/json": "*"
+    "@yuki/json": "*",
+    "@yuki/native": "*"
   },
   "devDependencies": {
     "@types/node": "^24.10.0",

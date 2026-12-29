@@ -1,0 +1,335 @@
+namespace yuki
+
+// BoardTaskStatus codes: 0=backlog, 1=todo, 2=in_progress, 3=in_review,
+// 4=later, 5=done, 6=blocked, 7=cancelled.
+priv const TASK_BACKLOG: u32 = 0
+priv const TASK_TODO: u32 = 1
+priv const TASK_IN_PROGRESS: u32 = 2
+priv const TASK_IN_REVIEW: u32 = 3
+priv const TASK_LATER: u32 = 4
+priv const TASK_DONE: u32 = 5
+priv const TASK_BLOCKED: u32 = 6
+priv const TASK_CANCELLED: u32 = 7
+
+// TaskRunStatus codes: 0=queued, 1=starting, 2=running, 3=completed, 4=failed, 5=interrupted.
+priv const RUN_STARTING: u32 = 1
+priv const RUN_RUNNING: u32 = 2
+
+// TaskRunRole codes: 0=executor, 1=reviewer, 2=bug_review.
+priv const ROLE_EXECUTOR: u32 = 0
+
+// DependencyGateState codes: 0=resolved, 1=waiting, 2=broken.
+priv const GATE_WAITING: u32 = 1
+priv const GATE_BROKEN: u32 = 2
+
+// MachineStanding codes: 0=online, 1=trying, 2=down.
+priv const STANDING_ONLINE: u32 = 0
+priv const STANDING_TRYING: u32 = 1
+priv const STANDING_DOWN: u32 = 2
+
+// WorkspaceFactsState codes: 0=none, 1=present, 2=missing, 3=unreadable.
+priv const FACTS_PRESENT: u32 = 1
+priv const FACTS_MISSING: u32 = 2
+
+priv fn is_workable(status: u32) -> bool {
+    status == TASK_TODO ||
+    status == TASK_IN_PROGRESS ||
+    status == TASK_IN_REVIEW ||
+    status == TASK_BLOCKED
+}
+
+priv fn is_finished(status: u32) -> bool {
+    status == TASK_DONE || status == TASK_CANCELLED
+}
+
+priv fn is_executing(status: u32) -> bool {
+    status == RUN_STARTING || status == RUN_RUNNING
+}
+
+// Queued run eligibility precedence:
+// plan withdrawal > broken dependency > task_busy > waiting_deps > machine_offline > start.
+// Returns: 0=start, 1=wait(task_busy), 2=wait(waiting_deps), 3=wait(machine_offline),
+// 4=block_cancelled_dep, 5=withdraw_plan.
+@export("yuki_task_queued")
+pub fn task_queued(
+    is_executor: u32,
+    derives_status: u32,
+    waits_for_deps: u32,
+    dep_gate: u32,
+    lane_busy: u32,
+    review_guarded: u32,
+    cleanup_taking: u32,
+    machine_known: u32,
+    is_remote: u32,
+    standing: u32,
+) -> u32 {
+    if is_executor != 0 && derives_status != 0 { return 5 }
+    if waits_for_deps != 0 && dep_gate == GATE_BROKEN { return 4 }
+    if lane_busy != 0 || review_guarded != 0 || cleanup_taking != 0 { return 1 }
+    if waits_for_deps != 0 && dep_gate == GATE_WAITING { return 2 }
+    if machine_known == 0 || (is_remote != 0 && standing != STANDING_ONLINE) { return 3 }
+    0
+}
+
+// Pending lane input wake policy (postmortem 010: only a real continuation session
+// bypasses first-start dependencies).
+// Returns: 0=start(waits=false), 1=start(waits=true),
+// 2=hold(lane_open), 3=hold(task_later), 4=hold(waiting_question),
+// 5=hold(blocked_by_dep), 6=hold(broken_dep_without_session),
+// 7=discard(task_missing), 8=discard(task_archived),
+// 9=discard(task_is_plan), 10=discard(task_not_workable).
+@export("yuki_task_pending")
+pub fn task_pending(
+    has_open: u32,
+    exists: u32,
+    archived: u32,
+    is_reviewer: u32,
+    derives_status: u32,
+    task_status: u32,
+    waiting_question: u32,
+    blocked_by_dep: u32,
+    dep_gate: u32,
+    has_continuation: u32,
+) -> u32 {
+    if has_open != 0 { return 2 }
+    if exists == 0 { return 7 }
+    if archived != 0 { return 8 }
+    if is_reviewer != 0 { return 0 }
+    if derives_status != 0 { return 9 }
+    if task_status == TASK_LATER { return 3 }
+    if !is_workable(task_status) { return 10 }
+    if waiting_question != 0 { return 4 }
+    if blocked_by_dep != 0 { return 5 }
+    if has_continuation == 0 && task_status == TASK_BLOCKED && dep_gate == GATE_BROKEN {
+        return 6
+    }
+    if has_continuation == 0 { 1 } else { 0 }
+}
+
+// Host startup recovery for an executing run left open across a restart.
+// Returns: 0=ignore, 1=track_away, 2=fail_restart(continue=false), 3=fail_restart(continue=true).
+@export("yuki_task_recovery")
+pub fn task_recovery(
+    run_status: u32,
+    role: u32,
+    is_executor: u32,
+    survives: u32,
+    is_remote: u32,
+    daemon_online: u32,
+    daemon_standing: u32,
+    has_session: u32,
+    has_native: u32,
+    reported: u32,
+    asked: u32,
+) -> u32 {
+    if !is_executing(run_status) { return 0 }
+    let goes_on = survives != 0 &&
+        (is_remote != 0 || daemon_online != 0 || daemon_standing == STANDING_TRYING) &&
+        (run_status == RUN_RUNNING ||
+            (run_status == RUN_STARTING && has_session != 0 && has_native != 0))
+    if goes_on { return 1 }
+    let check_cont = survives != 0 &&
+        run_status == RUN_RUNNING &&
+        role == ROLE_EXECUTOR &&
+        is_executor != 0 &&
+        has_session != 0 &&
+        reported == 0 &&
+        asked == 0
+    if check_cont { 3 } else { 2 }
+}
+
+// Reaction of a tracked daemon/SSH run to its machine's standing.
+// Unknown standing codes (>= 3) fail closed to 1=wait instead of resuming.
+// Returns: 0=drop, 1=wait, 2=resume, 3=interrupt_away(continue=false), 4=interrupt_away(continue=true).
+@export("yuki_task_away")
+pub fn task_away(
+    run_status: u32,
+    survives: u32,
+    is_remote: u32,
+    standing: u32,
+    role: u32,
+    is_executor: u32,
+    has_session: u32,
+    reported: u32,
+    asked: u32,
+) -> u32 {
+    if !is_executing(run_status) || survives == 0 { return 0 }
+    if standing == STANDING_ONLINE { return 2 }
+    if standing == STANDING_DOWN {
+        let check_cont = is_remote == 0 &&
+            run_status == RUN_RUNNING &&
+            role == ROLE_EXECUTOR &&
+            is_executor != 0 &&
+            has_session != 0 &&
+            reported == 0 &&
+            asked == 0
+        return if check_cont { 4 } else { 3 }
+    }
+    1
+}
+
+// Single-source workspace cleanup verdict shared by preview and execution passes.
+// Unknown facts_state codes (>= 4) fail closed to 6=unreadable.
+// Non-finite quiet_days or enabled day thresholds fail closed to waiting (16/17), never remove.
+// Returns:
+//   0..2  = remove (0=finished, 1=merged, 2=idle)
+//   3..9  = keep without rule (3=machine-offline, 4=missing, 5=run-going,
+//           6=unreadable, 7=leftover, 8=rules-off, 9=no-rule-matched)
+//   10..12 = keep uncommitted (10=finished, 11=merged, 12=idle)
+//   13..15 = keep ignored-files (13=finished, 14=merged, 15=idle)
+//   16..17 = keep waiting (16=merged, 17=idle)
+@export("yuki_workspace_verdict")
+pub fn workspace_verdict(
+    is_leftover: u32,
+    machine_online: u32,
+    facts_state: u32,
+    has_task: u32,
+    task_status: u32,
+    archived: u32,
+    has_children: u32,
+    running: u32,
+    finished_on: u32,
+    has_merged: u32,
+    merged_days: f64,
+    has_idle: u32,
+    idle_days: f64,
+    keep_ignored: u32,
+    ahead_zero: u32,
+    clean: u32,
+    ignored_at_risk: u32,
+    quiet_days: f64,
+) -> u32 {
+    if machine_online == 0 { return 3 }
+    if facts_state == FACTS_MISSING { return 4 }
+    if has_task != 0 && running != 0 { return 5 }
+    if facts_state != FACTS_PRESENT { return 6 }
+    if is_leftover != 0 { return 7 }
+    if finished_on == 0 && has_merged == 0 && has_idle == 0 { return 8 }
+    if has_task == 0 { return 9 }
+
+    let finished_for_us = is_finished(task_status) && !(has_children != 0 && archived == 0)
+    let rule: u32 = 99
+    if finished_on != 0 && (finished_for_us || archived != 0) {
+        rule = 0
+    } else if has_merged != 0 && ahead_zero != 0 {
+        if quiet_days.is_finite() && merged_days.is_finite() && quiet_days >= merged_days {
+            rule = 1
+        } else {
+            return 16
+        }
+    } else if has_idle != 0 {
+        if quiet_days.is_finite() && idle_days.is_finite() && quiet_days >= idle_days {
+            rule = 2
+        } else {
+            return 17
+        }
+    } else {
+        return 9
+    }
+
+    if clean == 0 { return 10 + rule }
+    if keep_ignored != 0 && ignored_at_risk != 0 { return 13 + rule }
+    rule
+}
+
+test "queued run precedence and offline wait" {
+    // Plan withdrawal beats broken dep, busy, and offline.
+    assert task_queued(1, 1, 1, 2, 1, 1, 1, 0, 1, 2) == 5
+    // Reviewer is never withdrawn as a plan.
+    assert task_queued(0, 1, 0, 0, 0, 0, 0, 1, 0, 0) == 0
+    // Broken dep beats busy and offline when waiting for deps.
+    assert task_queued(1, 0, 1, 2, 1, 0, 0, 0, 1, 2) == 4
+    // Busy beats waiting_deps and offline.
+    assert task_queued(1, 0, 1, 1, 0, 1, 0, 1, 1, 2) == 1
+    // Waiting deps beats offline.
+    assert task_queued(1, 0, 1, 1, 0, 0, 0, 1, 1, 2) == 2
+    // Remote trying/down and unknown machine wait as machine_offline.
+    assert task_queued(1, 0, 1, 0, 0, 0, 0, 1, 1, 1) == 3
+    assert task_queued(1, 0, 1, 0, 0, 0, 0, 1, 1, 2) == 3
+    assert task_queued(1, 0, 1, 0, 0, 0, 0, 0, 0, 0) == 3
+    // Online remote and local start.
+    assert task_queued(1, 0, 1, 0, 0, 0, 0, 1, 1, 0) == 0
+    assert task_queued(1, 0, 0, 2, 0, 0, 0, 1, 0, 2) == 0
+}
+
+test "pending input hold discard and continuation rules" {
+    assert task_pending(1, 1, 0, 0, 0, TASK_TODO, 0, 0, 0, 0) == 2
+    assert task_pending(0, 0, 0, 0, 0, TASK_BACKLOG, 0, 0, 0, 0) == 7
+    assert task_pending(0, 1, 1, 0, 0, TASK_TODO, 0, 0, 0, 0) == 8
+    assert task_pending(0, 1, 0, 1, 1, TASK_DONE, 0, 0, 0, 0) == 0
+    assert task_pending(0, 1, 0, 0, 1, TASK_TODO, 0, 0, 0, 0) == 9
+    assert task_pending(0, 1, 0, 0, 0, TASK_LATER, 0, 0, 0, 0) == 3
+    assert task_pending(0, 1, 0, 0, 0, TASK_DONE, 0, 0, 0, 0) == 10
+    assert task_pending(0, 1, 0, 0, 0, TASK_TODO, 1, 0, 0, 0) == 4
+    assert task_pending(0, 1, 0, 0, 0, TASK_BLOCKED, 0, 1, 0, 1) == 5
+    assert task_pending(0, 1, 0, 0, 0, TASK_BLOCKED, 0, 0, 2, 0) == 6
+    assert task_pending(0, 1, 0, 0, 0, TASK_TODO, 0, 0, 0, 0) == 1
+    assert task_pending(0, 1, 0, 0, 0, TASK_IN_REVIEW, 0, 0, 0, 1) == 0
+}
+
+test "recovery and away standing rules" {
+    // Non-executing runs are ignored by recovery.
+    assert task_recovery(0, 0, 1, 1, 1, 0, 2, 1, 1, 0, 0) == 0
+    assert task_recovery(3, 0, 1, 1, 1, 0, 2, 1, 1, 0, 0) == 0
+    // Remote running and starting-with-native survive.
+    assert task_recovery(RUN_RUNNING, 0, 1, 1, 1, 0, 2, 1, 1, 0, 0) == 1
+    assert task_recovery(RUN_STARTING, 0, 1, 1, 1, 0, 2, 1, 1, 0, 0) == 1
+    assert task_recovery(RUN_STARTING, 0, 1, 1, 1, 0, 2, 1, 0, 0, 0) == 2
+    // Local daemon down triggers one-shot continuation only for unreported unasked executor.
+    assert task_recovery(RUN_RUNNING, 0, 1, 1, 0, 0, 2, 1, 1, 0, 0) == 3
+    assert task_recovery(RUN_RUNNING, 0, 1, 1, 0, 0, 2, 1, 1, 1, 0) == 2
+    assert task_recovery(RUN_RUNNING, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0) == 1
+    // Away standing transitions, including fail-closed on unknown standing codes (>= 3).
+    assert task_away(RUN_RUNNING, 1, 1, STANDING_TRYING, 0, 1, 1, 0, 0) == 1
+    assert task_away(RUN_RUNNING, 1, 1, STANDING_ONLINE, 0, 1, 1, 0, 0) == 2
+    assert task_away(RUN_RUNNING, 1, 1, STANDING_DOWN, 0, 1, 1, 0, 0) == 3
+    assert task_away(RUN_RUNNING, 1, 0, STANDING_DOWN, 0, 1, 1, 0, 0) == 4
+    assert task_away(RUN_RUNNING, 1, 1, 3, 0, 1, 1, 0, 0) == 1
+    assert task_away(RUN_RUNNING, 1, 1, 99, 0, 1, 1, 0, 0) == 1
+    assert task_away(5, 1, 1, STANDING_ONLINE, 0, 1, 1, 0, 0) == 0
+}
+
+test "workspace cleanup verdict preserves on missing or unsafe evidence" {
+    // Offline, missing, running, unreadable (including unknown facts_state >= 4), leftover, rules-off.
+    assert workspace_verdict(0, 0, 1, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 3
+    assert workspace_verdict(0, 1, 2, 1, TASK_DONE, 0, 0, 1, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 4
+    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 1, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 5
+    assert workspace_verdict(0, 1, 0, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 6
+    assert workspace_verdict(0, 1, 3, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 6
+    assert workspace_verdict(0, 1, 4, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 6
+    assert workspace_verdict(0, 1, 99, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 6
+    assert workspace_verdict(1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 7
+    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 0, 0, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 8
+    // Finished clean removes; uncommitted / ignored keep.
+    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 0, 10.0) == 0
+    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 0, 0, 10.0) == 10
+    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 1, 1, 1, 1, 10.0) == 13
+    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 0, 0, 1, 0, 0.0, 0, 0.0, 0, 1, 1, 1, 10.0) == 0
+    // Parent done with children waits for archive.
+    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 0, 1, 0, 1, 0, 0.0, 0, 0.0, 1, 0, 1, 0, 10.0) == 9
+    assert workspace_verdict(0, 1, 1, 1, TASK_DONE, 1, 1, 0, 1, 0, 0.0, 0, 0.0, 1, 0, 1, 0, 10.0) == 0
+    // Merged waiting vs due, and idle waiting vs due.
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 3.0, 0, 0.0, 1, 1, 1, 0, 1.0) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 3.0, 0, 0.0, 1, 1, 1, 0, 3.0) == 1
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 0, 0.0, 1, 7.0, 1, 0, 1, 0, 2.0) == 17
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 0, 0.0, 1, 7.0, 1, 0, 1, 0, 7.0) == 2
+    // Non-finite, fractional, negative non-null, and out-of-i32 day counts never falsely remove.
+    let nan = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 0.0, 0, 0.0, 1, 1, 1, 0, nan) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 0.0, 0, 0.0, 1, 1, 1, 0, neg_inf) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 3.0, 0, 0.0, 1, 1, 1, 0, pos_inf) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, nan, 0, 0.0, 1, 1, 1, 0, 0.0) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, pos_inf, 0, 0.0, 1, 1, 1, 0, 0.0) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, neg_inf, 0, 0.0, 1, 1, 1, 0, 0.0) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 0, 0.0, 1, 0.0, 1, 0, 1, 0, nan) == 17
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 0, 0.0, 1, nan, 1, 0, 1, 0, 0.0) == 17
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 3.5, 0, 0.0, 1, 1, 1, 0, 3.0) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 3.5, 0, 0.0, 1, 1, 1, 0, 4.0) == 1
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, -1.0, 0, 0.0, 1, 1, 1, 0, -2.0) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, -1.0, 0, 0.0, 1, 1, 1, 0, 0.0) == 1
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 2147483648.0, 0, 0.0, 1, 1, 1, 0, 7.0) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 3.0, 0, 0.0, 1, 1, 1, 0, -2147483649.0) == 16
+    assert workspace_verdict(0, 1, 1, 1, TASK_IN_REVIEW, 0, 0, 0, 0, 1, 3.0, 0, 0.0, 1, 1, 1, 0, 2147483648.0) == 1
+}

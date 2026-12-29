@@ -6,16 +6,17 @@
  */
 import { execFile, execFileSync } from "node:child_process";
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, normalize } from "node:path";
+import process from "node:process";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -39,6 +40,16 @@ import {
 
 const run = promisify(execFile);
 const WHO = ["-c", "user.name=Tests", "-c", "user.email=tests@example.invalid"];
+/** Keep test repos immune to system `core.autocrlf=true` on Windows without relying on OS config files. */
+const GIT_ENV: NodeJS.ProcessEnv = {
+  ...process.env,
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "core.autocrlf",
+  GIT_CONFIG_VALUE_0: "false",
+};
+const gitSync = (args: readonly string[]): string =>
+  execFileSync("git", args, { encoding: "utf8", env: GIT_ENV });
 const dirs: string[] = [];
 
 afterEach(() => {
@@ -47,35 +58,42 @@ afterEach(() => {
   }
 });
 
-/** A scratch directory, gone after the test. */
+/** A scratch directory, gone after the test. Canonicalized so macOS `/var` symlinks and Windows 8.3 temp paths match `git worktree list`. */
 function scratch(): string {
-  const dir = mkdtempSync(join(tmpdir(), "reposcan-worktree-"));
+  const raw = mkdtempSync(join(tmpdir(), "reposcan-worktree-"));
+  const dir = realpathSync.native(raw);
   dirs.push(dir);
   return dir;
 }
 
 /** A repository with one commit, as a project is. */
 function repository(path: string): string {
-  execFileSync("git", ["init", "--quiet", "-b", "main", path]);
+  gitSync(["init", "--quiet", "-b", "main", path]);
   writeFileSync(join(path, "README.md"), "Repo\n");
-  execFileSync("git", ["-C", path, ...WHO, "add", "."]);
-  execFileSync("git", ["-C", path, ...WHO, "commit", "--quiet", "-m", "First"]);
+  gitSync(["-C", path, ...WHO, "add", "."]);
+  gitSync(["-C", path, ...WHO, "commit", "--quiet", "-m", "First"]);
   return path;
 }
 
 /** Git asked with `execFile`; a program that is not there, and a time, are the test's to give. */
 function runnerOf(
   build: Build,
-  options: { program?: string; limitMs?: number } = {},
+  options: {
+    program?: string;
+    argsPrefix?: readonly string[];
+    limitMs?: number;
+  } = {},
 ): GitRunner {
   const program = options.program ?? "git";
+  const argsPrefix = options.argsPrefix ?? [];
   const limitMs = options.limitMs ?? 60_000;
   return {
     build,
     async ask(args, cwd, what): Promise<GitReply> {
       try {
-        const out = await run(program, ["-C", cwd, ...args], {
+        const out = await run(program, [...argsPrefix, "-C", cwd, ...args], {
           timeout: limitMs,
+          env: GIT_ENV,
         });
         return { ok: true, stdout: out.stdout };
       } catch (error) {
@@ -106,6 +124,17 @@ function runnerOf(
   };
 }
 
+/** A cross-platform child process that stalls so `execFile`'s timeout kills it on POSIX and Windows alike. */
+function slowGitRunner(build: Build, dir: string, limitMs = 300): GitRunner {
+  const script = join(dir, "slow-git.mjs");
+  writeFileSync(script, "setTimeout(() => {}, 30_000);\n");
+  return runnerOf(build, {
+    program: process.execPath,
+    argsPrefix: [script],
+    limitMs,
+  });
+}
+
 /** What the call failed with, as a `WorktreeFailure`; the call's answer is not one. */
 async function failureOf(call: Promise<unknown>): Promise<WorktreeFailure> {
   return call.then(
@@ -121,12 +150,10 @@ const sentenceOf = async (call: Promise<unknown>): Promise<string> =>
 
 /** What a repository's worktrees are, by `listWorktrees`. */
 const worktreesOf = (project: string): string[] =>
-  execFileSync("git", ["-C", project, "worktree", "list", "--porcelain"], {
-    encoding: "utf8",
-  })
-    .split("\n")
+  gitSync(["-C", project, "worktree", "list", "--porcelain"])
+    .split(/\r?\n/u)
     .filter((line) => line.startsWith("worktree "))
-    .map((line) => line.slice("worktree ".length));
+    .map((line) => normalize(line.slice("worktree ".length)));
 
 describe("a task's branch", () => {
   it("keeps generated names separate from legacy task IDs and from ordinary branches", () => {
@@ -232,13 +259,7 @@ describe("a task's worktree", () => {
       branch: second.branch,
       created: false,
     });
-    execFileSync("git", [
-      "-C",
-      shared.projectPath,
-      "worktree",
-      "remove",
-      second.path,
-    ]);
+    gitSync(["-C", shared.projectPath, "worktree", "remove", second.path]);
     expect(
       await prepareWorktree(runner, { ...input, known: second.branch }),
     ).toMatchObject({
@@ -255,7 +276,7 @@ describe("a task's worktree", () => {
     const dir = scratch();
     const projectPath = repository(join(dir, "project"));
     for (const ref of ["yuki", "yuki-2/add-cache"]) {
-      execFileSync("git", ["-C", projectPath, "branch", ref]);
+      gitSync(["-C", projectPath, "branch", ref]);
     }
     const made = await prepareWorktree(runnerOf("host"), {
       projectPath,
@@ -278,7 +299,7 @@ describe("a task's worktree", () => {
     const ask = runner.ask.bind(runner);
     runner.ask = async (args, cwd, what) => {
       if (args[0] === "worktree" && args.includes(branchName)) {
-        execFileSync("git", ["-C", projectPath, "branch", branchName]);
+        gitSync(["-C", projectPath, "branch", branchName]);
       }
       return ask(args, cwd, what);
     };
@@ -297,9 +318,7 @@ describe("a task's worktree", () => {
     const projectPath = repository(join(dir, "project"));
     const branchName = "yuki/fix-pr-status";
     const git = (...args: string[]): string =>
-      execFileSync("git", ["-C", projectPath, ...args], {
-        encoding: "utf8",
-      }).trim();
+      gitSync(["-C", projectPath, ...args]).trim();
     git("branch", branchName);
     git("update-ref", "refs/remotes/origin/yuki/fix-pr-status-2", "HEAD");
     git("branch", "yuki/fix-pr-status-3/child");
@@ -403,9 +422,7 @@ describe("a task's worktree", () => {
       projectId: "p1",
       number: 7,
     });
-    const head = execFileSync("git", ["-C", project, "rev-parse", "HEAD"], {
-      encoding: "utf8",
-    }).trim();
+    const head = gitSync(["-C", project, "rev-parse", "HEAD"]).trim();
     const noUpstream = {
       status: "no_upstream" as const,
       baseRef: "main",
@@ -444,16 +461,8 @@ describe("a task's worktree", () => {
     // A project that is a directory of the repository: the worktree has the same one.
     mkdirSync(join(project, "sub"));
     writeFileSync(join(project, "sub", "main.ts"), "export {};\n");
-    execFileSync("git", ["-C", project, ...WHO, "add", "."]);
-    execFileSync("git", [
-      "-C",
-      project,
-      ...WHO,
-      "commit",
-      "--quiet",
-      "-m",
-      "Sub",
-    ]);
+    gitSync(["-C", project, ...WHO, "add", "."]);
+    gitSync(["-C", project, ...WHO, "commit", "--quiet", "-m", "Sub"]);
     const within = await prepareWorktree(runner, {
       projectPath: join(project, "sub"),
       root: join(dir, "worktrees"),
@@ -480,7 +489,7 @@ describe("a task's worktree", () => {
     writeFileSync(join(made.path, "scratch.txt"), "x");
     expect(await removeWorktree(runner, input)).toBe("kept");
     expect(existsSync(made.path)).toBe(true);
-    execFileSync("git", ["-C", made.path, "clean", "-fdq"]);
+    gitSync(["-C", made.path, "clean", "-fdq"]);
     expect(await removeWorktree(runner, input)).toBe("removed");
     expect(existsSync(made.path)).toBe(false);
     // The branch stays: the worktree is made again on it when asked for with `known`.
@@ -541,7 +550,7 @@ describe("a task's worktree", () => {
     expect(noBase.said).toMatch(/invalid reference: no-such/u);
     // Every name the branch could take is another's: the first of them is named.
     for (const name of branchNames(9, "p1")) {
-      execFileSync("git", ["-C", project, "branch", name]);
+      gitSync(["-C", project, "branch", name]);
     }
     expect(
       await sentenceOf(
@@ -591,12 +600,10 @@ describe("a task's worktree", () => {
     ).toBe(
       "Git is not installed on this machine, so the worktree could not be made: install git, or let the task work in the project's directory.",
     );
-    const slow = join(dir, "slow-git");
-    writeFileSync(slow, "#!/bin/sh\nsleep 30\n");
-    chmodSync(slow, 0o755);
+    const slow = slowGitRunner("remote", dir, 300);
     expect(
       await sentenceOf(
-        prepareWorktree(runnerOf("remote", { program: slow, limitMs: 300 }), {
+        prepareWorktree(slow, {
           ...input,
           projectId: "p1",
           number: 1,
@@ -615,16 +622,8 @@ describe("a task's worktree", () => {
     const dir = scratch();
     const project = repository(join(dir, "project"));
     writeFileSync(join(project, "later.txt"), "later\n");
-    execFileSync("git", ["-C", project, ...WHO, "add", "."]);
-    execFileSync("git", [
-      "-C",
-      project,
-      ...WHO,
-      "commit",
-      "--quiet",
-      "-m",
-      "Later",
-    ]);
+    gitSync(["-C", project, ...WHO, "add", "."]);
+    gitSync(["-C", project, ...WHO, "commit", "--quiet", "-m", "Later"]);
     const runner = runnerOf("host");
     const input = {
       projectPath: project,
@@ -636,9 +635,7 @@ describe("a task's worktree", () => {
       number: 3,
       base: "yuki/task-2",
     });
-    const head = execFileSync("git", ["-C", project, "rev-parse", "HEAD"], {
-      encoding: "utf8",
-    }).trim();
+    const head = gitSync(["-C", project, "rev-parse", "HEAD"]).trim();
     expect(made).toEqual({
       path: join(dir, "worktrees", "task-3"),
       cwd: join(dir, "worktrees", "task-3"),
@@ -655,11 +652,7 @@ describe("a task's worktree", () => {
     });
     // At the checkout's HEAD, which is the later commit.
     expect(existsSync(join(made.path, "later.txt"))).toBe(true);
-    expect(
-      execFileSync("git", ["-C", made.path, "rev-parse", "HEAD"], {
-        encoding: "utf8",
-      }).trim(),
-    ).toBe(head);
+    expect(gitSync(["-C", made.path, "rev-parse", "HEAD"]).trim()).toBe(head);
     // A base that names no task and is not there is refused, naming it, as it always was.
     expect(
       await sentenceOf(
@@ -741,12 +734,10 @@ describe("a task's worktree", () => {
     );
     // One that does not answer in time is told apart from any other refusal, as the remote
     // program's tells it.
-    const slow = join(dir, "slow-git");
-    writeFileSync(slow, "#!/bin/sh\nsleep 30\n");
-    chmodSync(slow, 0o755);
+    const slow = slowGitRunner("host", dir, 300);
     expect(
       await sentenceOf(
-        prepareWorktree(runnerOf("host", { program: slow, limitMs: 300 }), {
+        prepareWorktree(slow, {
           ...input,
           projectId: "p1",
           number: 1,
@@ -755,7 +746,7 @@ describe("a task's worktree", () => {
     ).toBe("Git did not answer in time.");
     // Every name taken: the first of them is named.
     for (const name of branchNames(9, "p1")) {
-      execFileSync("git", ["-C", project, "branch", name]);
+      gitSync(["-C", project, "branch", name]);
     }
     expect(
       await sentenceOf(
@@ -790,13 +781,28 @@ describe("a task's worktree", () => {
     expect(parseWorktreeDir("task-12-0a1b2c3d")).toEqual({ number: 12 });
     expect(parseWorktreeDir("not-a-task")).toBeUndefined();
   });
+
+  it("normalizes CRLF and path separators in git worktree list --porcelain output", async () => {
+    const fakeRunner: GitRunner = {
+      build: "host",
+      async ask() {
+        return {
+          ok: true,
+          stdout:
+            "worktree C:/Users/runneradmin/repo\r\nHEAD abcdef\r\nbranch refs/heads/main\r\n\r\nworktree /tmp//worktrees/task-1\r\nHEAD 123456\r\n",
+        };
+      },
+    };
+    expect(await listWorktrees(fakeRunner, "ignored")).toEqual([
+      normalize("C:/Users/runneradmin/repo"),
+      normalize("/tmp//worktrees/task-1"),
+    ]);
+  });
 });
 
 describe("base branch upstream sync on first-time worktree creation", () => {
   const gitOut = (cwd: string, ...args: string[]): string =>
-    execFileSync("git", ["-C", cwd, ...WHO, ...args], {
-      encoding: "utf8",
-    }).trim();
+    gitSync(["-C", cwd, ...WHO, ...args]).trim();
 
   function commitFile(
     cwd: string,
@@ -955,12 +961,12 @@ describe("base branch upstream sync on first-time worktree creation", () => {
     const project = join(dir, "project");
     const peer = join(dir, "peer");
     const root = join(dir, "worktrees");
-    execFileSync("git", ["init", "--bare", "--quiet", "-b", branch, bare]);
-    execFileSync("git", ["init", "--quiet", "-b", branch, project]);
+    gitSync(["init", "--bare", "--quiet", "-b", branch, bare]);
+    gitSync(["init", "--quiet", "-b", branch, project]);
     const initial = commitFile(project, "app.txt", "v1\n", "Initial");
     gitOut(project, "remote", "add", remoteName, bare);
     gitOut(project, "push", "--quiet", "-u", remoteName, branch);
-    execFileSync("git", ["clone", "--quiet", "--branch", branch, bare, peer]);
+    gitSync(["clone", "--quiet", "--branch", branch, bare, peer]);
     return { dir, bare, project, peer, root, initial };
   }
 
@@ -1277,26 +1283,35 @@ describe("base branch upstream sync on first-time worktree creation", () => {
 
   it("reports clear recoverable errors on authentication failure and timeout for both host and remote builds", async () => {
     const { dir, project, root } = trackedPair("develop", "upstream");
-    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
-    // Scripted git that simulates a non-interactive auth failure on fetch.
-    const authGit = join(dir, "auth-git");
+    // Scripted Node helpers simulate fetch auth failure and fetch timeout identically on POSIX and Windows.
+    const authScript = join(dir, "auth-fetch.mjs");
     writeFileSync(
-      authGit,
-      `#!/bin/sh
-for arg in "$@"; do
-  if [ "$arg" = "fetch" ]; then
-    echo "fatal: could not read Username for 'https://example.invalid': terminal prompts disabled" >&2
-    exit 128
-  fi
-done
-exec "${realGit}" "$@"
-`,
+      authScript,
+      "process.stderr.write(\"fatal: could not read Username for 'https://example.invalid': terminal prompts disabled\\n\");\nprocess.exit(128);\n",
     );
-    chmodSync(authGit, 0o755);
+    const fetchInterceptingRunner = (
+      build: Build,
+      onFetch: GitRunner,
+    ): GitRunner => {
+      const real = runnerOf(build);
+      return {
+        build,
+        async ask(args, cwd, what) {
+          return args.includes("fetch")
+            ? onFetch.ask(args, cwd, what)
+            : real.ask(args, cwd, what);
+        },
+      };
+    };
 
     for (const build of ["host", "remote"] as const) {
+      const authFetch = runnerOf(build, {
+        program: process.execPath,
+        argsPrefix: [authScript],
+      });
+      const authRunner = fetchInterceptingRunner(build, authFetch);
       const authErr = await failureOf(
-        prepareWorktree(runnerOf(build, { program: authGit }), {
+        prepareWorktree(authRunner, {
           projectPath: project,
           projectId: "p1",
           number: 1,
@@ -1309,32 +1324,16 @@ exec "${realGit}" "$@"
       expect(authErr.said).toContain("terminal prompts disabled");
     }
 
-    // Scripted git that stalls on fetch so timeout handling fires without waiting for a real network.
-    const slowFetchGit = join(dir, "slow-fetch-git");
-    writeFileSync(
-      slowFetchGit,
-      `#!/bin/sh
-for arg in "$@"; do
-  if [ "$arg" = "fetch" ]; then
-    sleep 30
-  fi
-done
-exec "${realGit}" "$@"
-`,
-    );
-    chmodSync(slowFetchGit, 0o755);
-
     for (const build of ["host", "remote"] as const) {
+      const slowFetch = slowGitRunner(build, dir, 400);
+      const timeoutRunner = fetchInterceptingRunner(build, slowFetch);
       const timeoutErr = await failureOf(
-        prepareWorktree(
-          runnerOf(build, { program: slowFetchGit, limitMs: 400 }),
-          {
-            projectPath: project,
-            projectId: "p1",
-            number: 2,
-            root,
-          },
-        ),
+        prepareWorktree(timeoutRunner, {
+          projectPath: project,
+          projectId: "p1",
+          number: 2,
+          root,
+        }),
       );
       expect(timeoutErr.message).toBe(
         `Syncing develop from upstream/develop did not finish in time. Check remote access and retry. Git's own words are in the ${build === "host" ? "host's log" : "SSH host's Details"}.`,

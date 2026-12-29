@@ -36,7 +36,7 @@ import {
   prepareLayer,
 } from "./layerfs";
 import { mkdir, readdir, rmdir, stat } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, normalize } from "node:path";
 import {
   branchNames,
   branchOf,
@@ -493,9 +493,9 @@ export async function listWorktrees(
     throw failed(runner, answer);
   }
   const paths = answer.stdout
-    .split("\n")
+    .split(/\r?\n/u)
     .filter((line) => line.startsWith("worktree "))
-    .map((line) => line.slice("worktree ".length));
+    .map((line) => normalize(line.slice("worktree ".length)));
   return root !== undefined && root !== ""
     ? [...paths, ...(await layerPaths(root, projectPath))]
     : paths;

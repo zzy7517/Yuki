@@ -1,15 +1,21 @@
-const MAX_QUERY_SCAN_CHARS = 2000;
-const MAX_CANDIDATE_TERMS = 16;
-const MAX_SHORT_CJK_TERMS = 2;
+export const MAX_QUERY_SCAN_CHARS = 2000;
+export const MAX_CANDIDATE_TERMS = 16;
+export const MAX_SHORT_CJK_TERMS = 2;
 
 export interface ExtractedTerm {
   /** Term text used for FTS5/LIKE lookup. */
   term: string;
   /** Lowercased normalized key used for deduplication. */
   normalized: string;
-  /** Start offset in the scanned query string (inclusive). */
+  /**
+   * Start offset in the prepared scan text returned by `preparePrecheckQuery`
+   * (inclusive, in UTF-16 code units — NOT raw `query` offsets and NOT UTF-8 bytes).
+   */
   start: number;
-  /** End offset in the scanned query string (exclusive). */
+  /**
+   * End offset in the prepared scan text returned by `preparePrecheckQuery`
+   * (exclusive, in UTF-16 code units).
+   */
   end: number;
   /** High-distinctiveness entity eligible for the ultra-rare (<= 2 events) threshold. */
   isEntity: boolean;
@@ -516,23 +522,6 @@ export function hasRecallCue(query: string): boolean {
   return RECALL_CUE_EN_PATTERN.test(trimmed);
 }
 
-/** Conservative local token estimator for mixed CJK and ASCII text (0 model calls). */
-export function estimateTokens(text: string): number {
-  if (!text) {
-    return 0;
-  }
-  let cjk = 0;
-  let other = 0;
-  for (const ch of text) {
-    if (CJK_CHAR_PATTERN.test(ch)) {
-      cjk += 1;
-    } else {
-      other += 1;
-    }
-  }
-  return Math.ceil(cjk * 1.2 + other / 3.5);
-}
-
 function classifyAsciiEntity(
   raw: string,
   start: number,
@@ -617,23 +606,42 @@ function buildCjkSubTerms(chunk: string, chunkStart: number): ExtractedTerm[] {
 }
 
 /**
+ * Prepare the exact UTF-16 scan string that all `ExtractedTerm.start` / `end`
+ * spans index into:
+ * 1. Trim leading/trailing whitespace; reject strings < 2 UTF-16 code units or `/` commands.
+ * 2. Cap to `MAX_QUERY_SCAN_CHARS` (2000) UTF-16 code units.
+ * 3. When `globalLeader` is true, rewrite `http(s)://<host>[:port][/]` to `<host> `
+ *    so links match historical mentions of bare hostnames.
+ */
+export function preparePrecheckQuery(
+  query: string,
+  globalLeader = false,
+): string {
+  const trimmed = query.trim();
+  if (trimmed === "" || trimmed.length < 2 || trimmed.startsWith("/")) {
+    return "";
+  }
+  const scanned = trimmed.slice(0, MAX_QUERY_SCAN_CHARS);
+  // Match a link against a historical mention of its bare hostname.
+  return globalLeader
+    ? scanned.replaceAll(/https?:\/\/([a-z0-9.-]+)(?::\d+)?\/?/giu, "$1 ")
+    : scanned;
+}
+
+/**
  * Extract high-distinctiveness entities and candidate rare terms from a user turn.
- * Filters stopwords, slash commands, and noisy tokens while preserving character spans
- * so overlapping substrings never double-count toward the multi-term confidence gate.
+ * Filters stopwords, slash commands, and noisy tokens while preserving UTF-16 character spans
+ * relative to `preparePrecheckQuery(query, globalLeader)` so overlapping substrings never
+ * double-count toward the multi-term confidence gate.
  */
 export function extractPrecheckTerms(
   query: string,
   globalLeader = false,
 ): ExtractedTerm[] {
-  const trimmed = query.trim();
-  if (!trimmed || trimmed.length < 2 || trimmed.startsWith("/")) {
+  const text = preparePrecheckQuery(query, globalLeader);
+  if (text === "") {
     return [];
   }
-  const scanned = trimmed.slice(0, MAX_QUERY_SCAN_CHARS);
-  // Match a link against a historical mention of its bare hostname.
-  const text = globalLeader
-    ? scanned.replaceAll(/https?:\/\/([a-z0-9.-]+)(?::\d+)?\/?/giu, "$1 ")
-    : scanned;
   const queryHasCjk = CJK_CHAR_PATTERN.test(text);
   const terms: ExtractedTerm[] = [];
   const seen = new Set<string>();

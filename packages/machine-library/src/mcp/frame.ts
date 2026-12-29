@@ -2,85 +2,93 @@
  * MCP stdio framing. Current servers send `Content-Length` (the SDK's framing); a few send one
  * JSON object a line. Both are read. What this process writes is `Content-Length`, which both
  * accept.
+ *
+ * Framing state transitions run in Blood (`native/core/mcp.blood` via `@yuki/native`); this
+ * host class holds zero-copy `Buffer.subarray` slices, concatenates once per multi-chunk frame,
+ * decodes UTF-8, and parses JSON.
  */
+import { parseJson } from "@yuki/json";
+import { scanMcpFrame } from "@yuki/native";
 
 export function encodeFrame(message: unknown): string {
   const json = JSON.stringify(message);
-  return `Content-Length: ${Buffer.byteLength(json)}\r\n\r\n${json}`;
+  return `Content-Length: ${String(Buffer.byteLength(json))}\r\n\r\n${json}`;
 }
 
 /** Bytes in, JSON-RPC messages out, in the order they arrived. */
 export class FrameReader {
-  #buf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+  readonly #stateU32 = new Uint32Array(8);
+  readonly #stateF64 = new Float64Array(6);
+  #parts: Buffer[] = [];
+  readonly #pending: Buffer[] = [];
 
   push(chunk: Buffer | string): unknown[] {
-    const next = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-    this.#buf =
-      this.#buf.length === 0 ? next : Buffer.concat([this.#buf, next]);
+    const next = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
     const out: unknown[] = [];
-    for (;;) {
-      const message = this.#take();
-      if (message === undefined) {
+
+    if (this.#pending.length === 0) {
+      if (next.length === 0) {
         return out;
       }
-      out.push(message);
+      this.#scan(next, out, false);
+      return out;
+    }
+
+    if (next.length > 0) {
+      this.#pending.push(next);
+    }
+    while (this.#pending.length > 0) {
+      const head = this.#pending.shift();
+      if (head !== undefined && head.length > 0) {
+        this.#scan(head, out, true);
+      }
+    }
+    return out;
+  }
+
+  #scan(buf: Buffer, out: unknown[], prependOnThrow: boolean): void {
+    try {
+      scanMcpFrame(buf, this.#stateU32, this.#stateF64, (event) => {
+        switch (event.kind) {
+          case "payload-slice": {
+            this.#parts.push(buf.subarray(event.start, event.end));
+            break;
+          }
+          case "frame-complete": {
+            const parts = this.#parts;
+            this.#parts = [];
+            const body = this.#decodeParts(parts, event.byteLength);
+            out.push(parseJson(body));
+            break;
+          }
+          case "malformed-header": {
+            this.#parts = [];
+            break;
+          }
+        }
+      });
+    } catch (error) {
+      const offset = this.#stateU32[0] ?? buf.length;
+      if (offset < buf.length) {
+        const tail = buf.subarray(offset);
+        if (prependOnThrow) {
+          this.#pending.unshift(tail);
+        } else {
+          this.#pending.push(tail);
+        }
+      }
+      throw error;
     }
   }
 
-  #take(): unknown | undefined {
-    let start = 0;
-    while (
-      start < this.#buf.length &&
-      (this.#buf[start] === 0x0a ||
-        this.#buf[start] === 0x0d ||
-        this.#buf[start] === 0x20 ||
-        this.#buf[start] === 0x09)
-    ) {
-      start += 1;
+  #decodeParts(parts: readonly Buffer[], byteLength: number): string {
+    if (byteLength === 0 || parts.length === 0) {
+      return "";
     }
-    if (start > 0) {
-      this.#buf = this.#buf.subarray(start);
+    if (parts.length === 1) {
+      const only = parts[0];
+      return only === undefined ? "" : only.toString("utf8", 0, byteLength);
     }
-    if (this.#buf.length === 0) {
-      return undefined;
-    }
-    if (this.#buf[0] === "{".codePointAt(0)) {
-      return this.#line();
-    }
-    return this.#headed();
-  }
-
-  #line(): unknown | undefined {
-    const nl = this.#buf.indexOf(0x0a);
-    if (nl === -1) {
-      return undefined;
-    }
-    const line = this.#buf.subarray(0, nl).toString("utf8").replace(/\r$/u, "");
-    this.#buf = this.#buf.subarray(nl + 1);
-    return JSON.parse(line) as unknown;
-  }
-
-  #headed(): unknown | undefined {
-    const crlf = this.#buf.indexOf("\r\n\r\n");
-    const lf = this.#buf.indexOf("\n\n");
-    const at = crlf >= 0 && (lf < 0 || crlf < lf) ? crlf : lf;
-    if (at < 0) {
-      return undefined;
-    }
-    const sep = at === crlf ? 4 : 2;
-    const header = this.#buf.subarray(0, at).toString("utf8");
-    const match = /content-length:\s*(\d+)/iu.exec(header);
-    if (match === null) {
-      this.#buf = this.#buf.subarray(at + sep);
-      return undefined;
-    }
-    const length = Number(match[1]);
-    const bodyAt = at + sep;
-    if (this.#buf.length < bodyAt + length) {
-      return undefined;
-    }
-    const body = this.#buf.subarray(bodyAt, bodyAt + length).toString("utf8");
-    this.#buf = this.#buf.subarray(bodyAt + length);
-    return JSON.parse(body) as unknown;
+    return Buffer.concat(parts, byteLength).toString("utf8");
   }
 }

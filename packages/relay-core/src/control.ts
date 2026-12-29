@@ -211,6 +211,9 @@ async function establishSession(
     closeWith(socket, RelayCloseCode.Draining, "draining");
     return undefined;
   }
+  if (decision !== 0 && decision !== 1 && decision !== 2) {
+    throw new Error("Unexpected relay control decision");
+  }
   const resumed = decision === 1 && prior !== undefined;
   if (detached !== undefined) {
     clearTimeout(detached.timer);
