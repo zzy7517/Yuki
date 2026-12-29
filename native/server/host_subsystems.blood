@@ -33,6 +33,7 @@ priv const HOST_PLUGIN_MAX_TIMEOUT_MS: u64 = 30_000
 /// Deferred WebSocket Wire reply produced by non-blocking in-process async calls (e.g. `plugins.invoke`).
 pub struct HostDeferredWsReply {
     pub conn_fd: i32
+    pub conn_id: u64
     pub frame_text: str
 }
 
@@ -44,6 +45,7 @@ pub enum HostAsyncCallOutcome {
 
 priv struct HostPendingPluginWsInvoke {
     conn_fd: i32
+    conn_id: u64
     request_id: Option<str>
     pending: ExtPendingInvoke
 }
@@ -1926,6 +1928,7 @@ pub fn host_subsystems_begin_plugin_invoke_ws(
     mut subs: HostSubsystemsState,
     doc: std.json.Cursor,
     conn_fd: i32,
+    conn_id: u64,
     request_id: Option<str>,
     now_ms: i64,
 ) -> HostAsyncCallOutcome needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
@@ -1957,6 +1960,7 @@ pub fn host_subsystems_begin_plugin_invoke_ws(
         .Ok(pending) => {
             subs.pending_plugin_invokes.push(HostPendingPluginWsInvoke {
                 conn_fd,
+                conn_id,
                 request_id: match request_id {
                     .Some(r) => .Some(r.clone()),
                     .None => .None,
@@ -1966,6 +1970,45 @@ pub fn host_subsystems_begin_plugin_invoke_ws(
             .Deferred
         },
     }
+}
+
+/// Prunes any in-flight deferred WS plugin invokes owned by a closing/closed connection (`conn_id`)
+/// so FD reuse can NEVER leak a disconnected client's reply to a new client.
+pub fn host_subsystems_drop_conn_invokes(
+    mut subs: HostSubsystemsState,
+    conn_id: u64,
+) {
+    if subs.pending_plugin_invokes.is_empty() {
+        return
+    }
+    let kept: Vec<HostPendingPluginWsInvoke> = []
+    for i in 0..subs.pending_plugin_invokes.len() {
+        let item = subs.pending_plugin_invokes[i]
+        if item.conn_id == conn_id {
+            if subs.ext_host.len() > 0 {
+                ext_serve_cancel_invoke(mut subs.ext_host[0], item.pending.req_id)
+            }
+            continue
+        }
+        kept.push(HostPendingPluginWsInvoke {
+            conn_fd: item.conn_fd,
+            conn_id: item.conn_id,
+            request_id: match item.request_id {
+                .Some(r) => .Some(r.clone()),
+                .None => .None,
+            },
+            pending: ExtPendingInvoke {
+                req_id: item.pending.req_id,
+                token: ExtActivationToken {
+                    plugin_id: item.pending.token.plugin_id.clone(),
+                    generation: item.pending.token.generation,
+                },
+                deadline_ns: item.pending.deadline_ns,
+                started_ms: item.pending.started_ms,
+            },
+        })
+    }
+    subs.pending_plugin_invokes = kept
 }
 
 /// Non-blocking poll advancing all in-flight WebSocket `plugins.invoke` calls and returning completed Wire frames.
@@ -2015,6 +2058,7 @@ pub fn host_subsystems_poll_plugin_invokes(
         if is_still {
             kept_ws.push(HostPendingPluginWsInvoke {
                 conn_fd: item.conn_fd,
+                conn_id: item.conn_id,
                 request_id: match item.request_id {
                     .Some(r) => .Some(r.clone()),
                     .None => .None,
@@ -2052,6 +2096,7 @@ pub fn host_subsystems_poll_plugin_invokes(
                 if !frame_text.is_empty() {
                     replies.push(HostDeferredWsReply {
                         conn_fd: item.conn_fd,
+                        conn_id: item.conn_id,
                         frame_text,
                     })
                 }

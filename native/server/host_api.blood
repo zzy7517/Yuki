@@ -1065,6 +1065,7 @@ pub fn host_api_begin_plugin_invoke_ws(
     mut rt: HostRuntimeState,
     args_raw: str,
     conn_fd: i32,
+    conn_id: u64,
     request_id: Option<str>,
 ) -> HostAsyncCallOutcome needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let now_ms = api_now_ms()
@@ -1094,7 +1095,12 @@ pub fn host_api_begin_plugin_invoke_ws(
             result: .Err { message: "arguments must be a JSON object", problem_code: .Some("invalid_args") },
         }
     }
-    host_subsystems_begin_plugin_invoke_ws(mut rt.subs, doc, conn_fd, request_id, now_ms)
+    host_subsystems_begin_plugin_invoke_ws(mut rt.subs, doc, conn_fd, conn_id, request_id, now_ms)
+}
+
+/// Prunes any pending async plugin invokes owned by a closed WebSocket connection.
+pub fn host_api_drop_conn_invokes(mut rt: HostRuntimeState, conn_id: u64) {
+    host_subsystems_drop_conn_invokes(mut rt.subs, conn_id)
 }
 
 /// Polls completed non-blocking WebSocket `plugins.invoke` calls.

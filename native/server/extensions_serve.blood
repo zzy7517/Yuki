@@ -57,6 +57,8 @@ pub struct ExtServeHost {
     pub child: Vec<std.sys.IoChild>
     pub stdout_buf: std.bytes.Bytes
     pub stderr_buf: BoundedStderr
+    pub buffered_lines: Vec<str>
+    pub active_invoke_ids: Vec<u64>
 }
 
 /// Summary reported by `ext_serve_probe`.
@@ -90,6 +92,8 @@ pub fn ext_serve_new(command: str, base_args: Vec<str>, cwd: str) -> ExtServeHos
         child: [],
         stdout_buf: std.bytes.Bytes.with_capacity(4096),
         stderr_buf: BoundedStderr.new(EXT_SERVE_STDERR_CAP_BYTES),
+        buffered_lines: [],
+        active_invoke_ids: [],
     }
 }
 
@@ -168,11 +172,13 @@ priv fn ext_serve_teardown_dead_child(mut host: ExtServeHost, reason: str) needs
         }
     }
     host.stdout_buf.clear()
+    host.buffered_lines = []
+    host.active_invoke_ids = []
     host.crash_count += 1
     host.last_crash = .Some(reason.clone())
 }
 
-priv fn ext_serve_line_matches_id(line: str, expected_id: u64) -> bool {
+priv fn ext_serve_line_extract_id(line: str) -> Option<u64> {
     let bytes = std.bytes.Bytes.with_capacity(line.len())
     bytes.push_str(line)
     let cur = std.json.Cursor.new(bytes.view_of())
@@ -183,12 +189,49 @@ priv fn ext_serve_line_matches_id(line: str, expected_id: u64) -> bool {
         std.json.Bad { .. } => false,
     }
     if !valid_obj {
-        return false
+        return .None
     }
-    match acp_json_opt_u64(cur, "id") {
-        .Some(got_id) => got_id == expected_id,
-        .None => false,
+    acp_json_opt_u64(cur, "id")
+}
+
+priv fn ext_serve_is_active_invoke(host: ExtServeHost, req_id: u64) -> bool {
+    for i in 0..host.active_invoke_ids.len() {
+        if host.active_invoke_ids[i] == req_id {
+            return true
+        }
     }
+    false
+}
+
+priv fn ext_serve_remove_active_invoke(mut host: ExtServeHost, req_id: u64) {
+    let kept: Vec<u64> = []
+    for i in 0..host.active_invoke_ids.len() {
+        if host.active_invoke_ids[i] != req_id {
+            kept.push(host.active_invoke_ids[i])
+        }
+    }
+    host.active_invoke_ids = kept
+}
+
+/// Cancels tracking of an in-flight async invoke (e.g. when its WS client disconnects),
+/// removing its ID from `active_invoke_ids` and discarding any already-buffered reply line.
+pub fn ext_serve_cancel_invoke(mut host: ExtServeHost, req_id: u64) {
+    ext_serve_remove_active_invoke(mut host, req_id)
+    if host.buffered_lines.is_empty() {
+        return
+    }
+    let kept: Vec<str> = []
+    for i in 0..host.buffered_lines.len() {
+        let line = host.buffered_lines[i]
+        let is_cancelled = match ext_serve_line_extract_id(line) {
+            .Some(got_id) => got_id == req_id,
+            .None => false,
+        }
+        if !is_cancelled {
+            kept.push(line.clone())
+        }
+    }
+    host.buffered_lines = kept
 }
 
 /// Overflow-safe monotonic deadline calculation for plugin RPC timeouts.
@@ -227,9 +270,15 @@ priv fn ext_serve_rpc_roundtrip(
         match decode_line_frame(host.stdout_buf, EXT_SERVE_MAX_LINE_BYTES)? {
             .Ready { line, consumed } => {
                 host.stdout_buf.consume(consumed)
-                // Skip stray non-JSON stdout (e.g. console.log) or mismatched JSON-RPC ids.
-                if ext_serve_line_matches_id(line, expected_id) {
-                    return line
+                if ext_serve_line_extract_id(line) is .Some(got_id) {
+                    if got_id == expected_id {
+                        return line
+                    }
+                    // Preserve replies for concurrently in-flight async `plugin.invoke` calls
+                    // instead of silently dropping them during synchronous activate/disable RPCs.
+                    if ext_serve_is_active_invoke(host, got_id) {
+                        host.buffered_lines.push(line)
+                    }
                 }
                 continue
             },
@@ -556,6 +605,7 @@ pub fn ext_serve_begin_invoke(
         }
         return .Err(.Faulted { plugin_id: token.plugin_id.clone(), error: msg })
     }
+    host.active_invoke_ids.push(rid)
     .Ok(ExtPendingInvoke {
         req_id: rid,
         token: ExtActivationToken {
@@ -567,20 +617,47 @@ pub fn ext_serve_begin_invoke(
     })
 }
 
-priv fn ext_serve_line_extract_id(line: str) -> Option<u64> {
-    let bytes = std.bytes.Bytes.with_capacity(line.len())
-    bytes.push_str(line)
-    let cur = std.json.Cursor.new(bytes.view_of())
-    let valid_obj: bool = try {
-        let _ = cur.raw()?
-        true
-    } catch {
-        std.json.Bad { .. } => false,
+priv fn ext_serve_match_reply_line(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    line: str,
+    mut remaining: Vec<ExtPendingInvoke>,
+    mut done: Vec<ExtAsyncInvokeResult>,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if ext_serve_line_extract_id(line) is .Some(rid) {
+        let matched_idx: Option<u64> = for i in 0..remaining.len() {
+            if remaining[i].req_id == rid {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        if matched_idx is .Some(pos) {
+            let tok = ExtActivationToken {
+                plugin_id: remaining[pos].token.plugin_id.clone(),
+                generation: remaining[pos].token.generation,
+            }
+            let next_rem: Vec<ExtPendingInvoke> = []
+            for k in 0..remaining.len() {
+                if k != pos {
+                    next_rem.push(ExtPendingInvoke {
+                        req_id: remaining[k].req_id,
+                        token: ExtActivationToken {
+                            plugin_id: remaining[k].token.plugin_id.clone(),
+                            generation: remaining[k].token.generation,
+                        },
+                        deadline_ns: remaining[k].deadline_ns,
+                        started_ms: remaining[k].started_ms,
+                    })
+                }
+            }
+            remaining = next_rem
+            ext_serve_remove_active_invoke(mut host, rid)
+            let outcome = ext_serve_parse_invoke_line(db, tok, line, now_ms)?
+            done.push(ExtAsyncInvokeResult { req_id: rid, outcome })
+        }
     }
-    if !valid_obj {
-        return .None
-    }
-    acp_json_opt_u64(cur, "id")
 }
 
 /// Non-blocking poll advancing all in-flight `ExtPendingInvoke` calls against `host`.
@@ -606,6 +683,17 @@ pub fn ext_serve_poll_invokes(
             deadline_ns: pending[i].deadline_ns,
             started_ms: pending[i].started_ms,
         })
+    }
+
+    // 0. Drain any out-of-order replies buffered while a synchronous RPC (`activate`/`disable`) ran.
+    if !host.buffered_lines.is_empty() {
+        let buffered = std.mem.replace(mut host.buffered_lines, [])
+        for b_idx in 0..buffered.len() {
+            ext_serve_match_reply_line(db, mut host, buffered[b_idx], mut remaining, mut done, now_ms)?
+        }
+    }
+    if remaining.is_empty() {
+        return (remaining, done)
     }
 
     let fatal_reason: Option<str> = if host.child.len() == 0 {
@@ -652,38 +740,7 @@ pub fn ext_serve_poll_invokes(
                 .Incomplete => break,
                 .Ready { line, consumed } => {
                     host.stdout_buf.consume(consumed)
-                    if ext_serve_line_extract_id(line) is .Some(rid) {
-                        let matched_idx: Option<u64> = for i in 0..remaining.len() {
-                            if remaining[i].req_id == rid {
-                                break .Some(i)
-                            }
-                        } else {
-                            .None
-                        }
-                        if matched_idx is .Some(pos) {
-                            let tok = ExtActivationToken {
-                                plugin_id: remaining[pos].token.plugin_id.clone(),
-                                generation: remaining[pos].token.generation,
-                            }
-                            let next_rem: Vec<ExtPendingInvoke> = []
-                            for k in 0..remaining.len() {
-                                if k != pos {
-                                    next_rem.push(ExtPendingInvoke {
-                                        req_id: remaining[k].req_id,
-                                        token: ExtActivationToken {
-                                            plugin_id: remaining[k].token.plugin_id.clone(),
-                                            generation: remaining[k].token.generation,
-                                        },
-                                        deadline_ns: remaining[k].deadline_ns,
-                                        started_ms: remaining[k].started_ms,
-                                    })
-                                }
-                            }
-                            remaining = next_rem
-                            let outcome = ext_serve_parse_invoke_line(db, tok, line, now_ms)?
-                            done.push(ExtAsyncInvokeResult { req_id: rid, outcome })
-                        }
-                    }
+                    ext_serve_match_reply_line(db, mut host, line, mut remaining, mut done, now_ms)?
                     continue
                 },
             }
@@ -835,6 +892,8 @@ pub fn ext_serve_stop(move host: ExtServeHost) needs { std.sys.Process } {
         child,
         stdout_buf: _,
         stderr_buf: _,
+        buffered_lines: _,
+        active_invoke_ids: _,
     } = move host
     for c in move child {
         c.abort()

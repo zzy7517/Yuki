@@ -34,6 +34,7 @@ priv enum HostConnMode {
 }
 
 priv struct HostHttpConn {
+    conn_id: u64
     mode: HostConnMode
     inbox: std.bytes.Bytes
     outbox: std.bytes.Bytes
@@ -46,8 +47,9 @@ priv struct HostHttpConn {
     last_activity_ns: u64
 }
 
-priv fn HostHttpConn.new(now_ns: u64) -> HostHttpConn {
+priv fn HostHttpConn.new(conn_id: u64, now_ns: u64) -> HostHttpConn {
     HostHttpConn {
+        conn_id,
         mode: .Http,
         inbox: std.bytes.Bytes.with_capacity(2048),
         outbox: std.bytes.Bytes.with_capacity(2048),
@@ -94,6 +96,17 @@ priv fn host_step_of_io(err: std.sys.IoError) -> HostIoStep {
 priv fn host_close_fd(fd: i32) needs { std.sys.Net } {
     let f = std.os.from_raw(fd)
     std.sys.Net.close_quiet(move f)
+}
+
+priv fn host_close_conn(
+    mut poll: std.sys.Poller,
+    mut rt: HostRuntimeState,
+    fd: i32,
+    conn_id: u64,
+) needs { std.sys.Poll, std.sys.Net } {
+    host_api_drop_conn_invokes(mut rt, conn_id)
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    host_close_fd(fd)
 }
 
 priv fn host_watch_token(
@@ -720,7 +733,7 @@ priv fn host_ws_handle_text(
         .Call { target, action, args_raw, request_id } => {
             // Non-blocking async dispatch for `plugins.invoke` so slow plugins never stall HTTP/WS/PTY/ACP!
             if target == "plugins" && action == "invoke" {
-                match host_api_begin_plugin_invoke_ws(mut rt, args_raw, conn_fd, request_id.clone()) {
+                match host_api_begin_plugin_invoke_ws(mut rt, args_raw, conn_fd, conn.conn_id, request_id.clone()) {
                     .Deferred => return true,
                     .Immediate { result } => match result {
                         .Ok { result_json, events } => {
@@ -1003,6 +1016,7 @@ priv fn host_flush_conn(
 
 priv fn host_fanout_events(
     mut poll: std.sys.Poller,
+    mut rt: HostRuntimeState,
     mut conns: Map<i32, HostHttpConn>,
     events: Vec<HostWireOutboundEvent>,
     max_outbox: u64,
@@ -1040,8 +1054,7 @@ priv fn host_fanout_events(
             if keep {
                 conns.insert(fd, move conn)
             } else {
-                std.sys.Poll.deregister(mut poll, fd) ?? ()
-                host_close_fd(fd)
+                host_close_conn(mut poll, mut rt, fd, conn.conn_id)
             }
         }
     }
@@ -1284,6 +1297,7 @@ pub fn host_boot_server(
         config.plugin_args,
     )
     let conns: Map<i32, HostHttpConn> = Map.new()
+    let next_conn_id: u64 = 1
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let stopping = false
     let http_timeout_ns = config.http_timeout_ms * 1_000_000u64
@@ -1357,7 +1371,9 @@ pub fn host_boot_server(
                             }
                             let cfd = std.os.into_raw(move client_fd)
                             if nb_ok && host_watch_client(mut poll, cfd, false, true) {
-                                conns.insert(cfd, HostHttpConn.new(now_ns))
+                                let cid = next_conn_id
+                                next_conn_id += 1
+                                conns.insert(cfd, HostHttpConn.new(cid, now_ns))
                             } else {
                                 host_close_fd(cfd)
                             }
@@ -1416,8 +1432,7 @@ pub fn host_boot_server(
                     if keep {
                         conns.insert(cfd, move conn)
                     } else {
-                        std.sys.Poll.deregister(mut poll, cfd) ?? ()
-                        host_close_fd(cfd)
+                        host_close_conn(mut poll, mut runtime, cfd, conn.conn_id)
                     }
                 }
             }
@@ -1434,7 +1449,7 @@ pub fn host_boot_server(
                 let rep = plugin_replies[r_idx]
                 if conns.remove(rep.conn_fd) is .Some(c) {
                     let keep_c = true
-                    if c.mode == .WebSocket && !c.ws_closing {
+                    if c.conn_id == rep.conn_id && c.mode == .WebSocket && c.ws_negotiated && !c.ws_closing {
                         if !host_ws_queue_text(mut c.outbox, rep.frame_text, meta.ws_max_outbox_bytes) {
                             keep_c = false
                         } else {
@@ -1448,8 +1463,7 @@ pub fn host_boot_server(
                     if keep_c {
                         conns.insert(rep.conn_fd, move c)
                     } else {
-                        std.sys.Poll.deregister(mut poll, rep.conn_fd) ?? ()
-                        host_close_fd(rep.conn_fd)
+                        host_close_conn(mut poll, mut runtime, rep.conn_fd, c.conn_id)
                     }
                 }
             }
@@ -1457,7 +1471,7 @@ pub fn host_boot_server(
 
         // Fan out all outbound Wire events to subscribed WebSocket connections.
         if !stopping && pending_events.len() > 0 {
-            host_fanout_events(mut poll, mut conns, pending_events, meta.ws_max_outbox_bytes, now_ns)
+            host_fanout_events(mut poll, mut runtime, mut conns, pending_events, meta.ws_max_outbox_bytes, now_ns)
         }
 
         // Evict idle / slowloris connections that exceed their mode timeout.
@@ -1469,8 +1483,7 @@ pub fn host_boot_server(
                 if conns.remove(fd) is .Some(c) {
                     let limit_ns = if c.mode == .WebSocket { ws_timeout_ns } else { http_timeout_ns }
                     if limit_ns > 0 && sweep_now >= c.last_activity_ns && (sweep_now - c.last_activity_ns) >= limit_ns {
-                        std.sys.Poll.deregister(mut poll, fd) ?? ()
-                        host_close_fd(fd)
+                        host_close_conn(mut poll, mut runtime, fd, c.conn_id)
                     } else {
                         conns.insert(fd, move c)
                     }

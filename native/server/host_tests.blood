@@ -653,6 +653,17 @@ test "host_api honest hello.ops and standalone 84-migration SQLite CRUD + full-s
         assert host_api_dispatch_call(db, mut rt, "auth", "status", "123") is .Err { problem_code: .Some("invalid_args"), .. }
         assert (try host_wire_decode_client_frame("{\"op\":\"ping\"} {\"extra\":1}")) is .Err(_)
 
+        // #517 P1: ext_serve_cancel_invoke removes both active_invoke_ids and any buffered reply line.
+        let stub_ext = ext_serve_new("true", [], tmp.path())
+        stub_ext.active_invoke_ids.push(41u64)
+        stub_ext.active_invoke_ids.push(42u64)
+        stub_ext.buffered_lines.push("{\"jsonrpc\":\"2.0\",\"id\":41,\"result\":{\"ok\":true}}")
+        stub_ext.buffered_lines.push("{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"ok\":true}}")
+        ext_serve_cancel_invoke(mut stub_ext, 41u64)
+        assert stub_ext.active_invoke_ids.len() == 1 && stub_ext.active_invoke_ids[0] == 42u64
+        assert stub_ext.buffered_lines.len() == 1 && stub_ext.buffered_lines[0].contains("\"id\":42")
+        ext_serve_stop(move stub_ext)
+
         let state_json = host_api_initial_state_json(db)?
         assert state_json.len() > 50
         host_verify_integrity(db)?

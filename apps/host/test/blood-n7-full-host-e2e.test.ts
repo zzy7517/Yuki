@@ -186,6 +186,12 @@ function bloodEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
+async function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
 function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) {
     return false;
@@ -316,7 +322,7 @@ class FullHostWireClient {
     args?: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     const reply = await this.call(target, action, args);
-    expect(reply.ok).toBe(true);
+    expect(reply).toMatchObject({ ok: true });
     return reply;
   }
 
@@ -1362,6 +1368,92 @@ describe.skipIf(process.platform === "win32")(
         result: { status: "ok" },
       });
 
+      // 2b. [P1 Security] FD-reuse cross-connection leak: Client A sends slow plugins.invoke
+      // and disconnects; Client B connects immediately (reusing lowest FD) and MUST NEVER
+      // receive Client A's deferred reply!
+      const leakClientA = await FullHostWireClient.connect(wsUrl, token);
+      await leakClientA.hello();
+      leakClientA.send({
+        op: "call",
+        target: "plugins",
+        action: "invoke",
+        requestId: "client-a-secret-req",
+        args: {
+          pluginId: "plug.slow",
+          action: "secret",
+          payload: "SECRET_FROM_CLIENT_A",
+          timeoutMs: 5000,
+        },
+      });
+      await delayMs(30);
+      await leakClientA.close();
+      await delayMs(30);
+
+      const leakClientB = await FullHostWireClient.connect(wsUrl, token);
+      const leakHelloB = await leakClientB.hello();
+      expect(leakHelloB.type).toBe("hello");
+      // Wait well past plug.slow's 900ms completion window and ensure zero frames leak to Client B.
+      await delayMs(1100);
+      const bStatus = await leakClientB.callOk("plugins", "status", {});
+      expect(bStatus.ok).toBe(true);
+      const leakedFrames = leakClientB.frames.filter((f) => {
+        const serialized = JSON.stringify(f);
+        return (
+          f.requestId === "client-a-secret-req" ||
+          serialized.includes("SECRET_FROM_CLIENT_A")
+        );
+      });
+      expect(leakedFrames).toEqual([]);
+      await leakClientB.close();
+
+      // 2c. [P1 Correctness] Pipelining plugins.activate + plugins.disable concurrently with an
+      // in-flight async plugins.invoke MUST preserve the invoke's reply and NOT kill the worker!
+      await client.callOk("plugins", "activate", {
+        pluginId: "plug.echo-race",
+        behavior: "echo",
+      });
+      const statusBeforeRace = await client.callOk("plugins", "status", {});
+      const statusBeforeRaceRes = recordField(statusBeforeRace, "result");
+      const workerPidBeforeRace = numberField(statusBeforeRaceRes, "workerPid");
+      const crashCountBeforeRace = numberField(
+        statusBeforeRaceRes,
+        "crashCount",
+      );
+
+      const raceInvokePromise = client.call("plugins", "invoke", {
+        pluginId: "plug.echo-race",
+        action: "ping",
+        payload: "pipelined-ok",
+        timeoutMs: 2000,
+      });
+      const raceActivatePromise = client.call("plugins", "activate", {
+        pluginId: "plug.sib-race",
+        behavior: "echo",
+      });
+      const raceDisablePromise = client.call("plugins", "disable", {
+        pluginId: "plug.sib-race",
+      });
+      const [raceInvokeReply, raceActivateReply, raceDisableReply] =
+        await Promise.all([
+          raceInvokePromise,
+          raceActivatePromise,
+          raceDisablePromise,
+        ]);
+      expect(raceInvokeReply).toMatchObject({
+        ok: true,
+        result: {
+          status: "ok",
+          output: "ok:plug.echo-race:ping:pipelined-ok",
+        },
+      });
+      expect(raceActivateReply).toMatchObject({ ok: true });
+      expect(raceDisableReply).toMatchObject({ ok: true });
+
+      const statusAfterRace = await client.callOk("plugins", "status", {});
+      const statusAfterRaceRes = recordField(statusAfterRace, "result");
+      expect(statusAfterRaceRes.workerPid).toBe(workerPidBeforeRace);
+      expect(statusAfterRaceRes.crashCount).toBe(crashCountBeforeRace);
+
       // 3. [P1] library.skills.upsert path traversal in folderName MUST be rejected!
       const travReply = await client.call("library.skills", "upsert", {
         machineId: "m1",
@@ -1466,11 +1558,14 @@ describe.skipIf(process.platform === "win32")(
       const man1Res = recordField(man1, "result");
       expect(man1Res.deduplicated).toBe(false);
       const man1RunId = stringField(man1Res, "scheduleRunId");
+      const man1TurnId = stringField(man1Res, "turnId");
       await client.waitForFrame(
         (f) =>
           f.type === "event" &&
           f.target === "schedules" &&
-          f.name === "schedule:run_completed",
+          f.name === "schedule:run_completed" &&
+          isRecord(f.data) &&
+          f.data.turnId === man1TurnId,
         8000,
         m1Mark,
       );
@@ -1483,11 +1578,14 @@ describe.skipIf(process.platform === "win32")(
       const man2Res = recordField(man2, "result");
       expect(man2Res.deduplicated).toBe(false);
       expect(stringField(man2Res, "scheduleRunId")).not.toBe(man1RunId);
+      const man2TurnId = stringField(man2Res, "turnId");
       await client.waitForFrame(
         (f) =>
           f.type === "event" &&
           f.target === "schedules" &&
-          f.name === "schedule:run_completed",
+          f.name === "schedule:run_completed" &&
+          isRecord(f.data) &&
+          f.data.turnId === man2TurnId,
         8000,
         m2Mark,
       );
@@ -1512,12 +1610,16 @@ describe.skipIf(process.platform === "win32")(
         prompt: "delayed-turn:20:10:5:recovered-after-cancel",
         cwd: workDir,
       });
-      expect(recordField(afterCancel, "result").deduplicated).toBe(false);
+      const afterCancelRes = recordField(afterCancel, "result");
+      expect(afterCancelRes.deduplicated).toBe(false);
+      const afterCancelTurnId = stringField(afterCancelRes, "turnId");
       await client.waitForFrame(
         (f) =>
           f.type === "event" &&
           f.target === "schedules" &&
-          f.name === "schedule:run_completed",
+          f.name === "schedule:run_completed" &&
+          isRecord(f.data) &&
+          f.data.turnId === afterCancelTurnId,
         8000,
         afterCancelMark,
       );
@@ -1553,12 +1655,16 @@ describe.skipIf(process.platform === "win32")(
         prompt: "delayed-turn:20:10:5:recovered-after-sigterm",
         cwd: workDir,
       });
-      expect(recordField(afterRestart, "result").deduplicated).toBe(false);
+      const afterRestartRes = recordField(afterRestart, "result");
+      expect(afterRestartRes.deduplicated).toBe(false);
+      const afterRestartTurnId = stringField(afterRestartRes, "turnId");
       await client2.waitForFrame(
         (f) =>
           f.type === "event" &&
           f.target === "schedules" &&
-          f.name === "schedule:run_completed",
+          f.name === "schedule:run_completed" &&
+          isRecord(f.data) &&
+          f.data.turnId === afterRestartTurnId,
         8000,
         afterRestartMark,
       );
