@@ -1,3 +1,4 @@
+import type { Runtime } from "@botiverse/oar";
 import type { Offering } from "@yuki/runtimes";
 import type { Agents, AgentSnapshot } from "../agents";
 import {
@@ -5,11 +6,17 @@ import {
   machineCheckoutMissing,
   type Projects,
 } from "../projects";
-import type { SshHosts } from "../ssh/hosts";
 import type { Tasks } from "../tasks";
 import { Refusal } from "@yuki/host-core/wire";
 import { describeConversation } from "./scope";
 import type { ConversationRecord } from "./store";
+import type { SwarmTurnLocation } from "./turn-resources";
+
+export interface ResolvedConversationRuntime {
+  runtime: Runtime;
+  cwd: string;
+  machineId: string;
+}
 
 /** Resolve runtime commands on the machine and in the checkout used by the chat. */
 export function conversationRuntimes({
@@ -19,6 +26,7 @@ export function conversationRuntimes({
   runtimes,
   ssh,
   tasks,
+  swarmLocation,
 }: {
   agents: Pick<Agents, "get">;
   projects: Pick<
@@ -27,10 +35,30 @@ export function conversationRuntimes({
   >;
   primaryId: string;
   runtimes: Pick<Offering, "seats">;
-  ssh: Pick<SshHosts, "requireRuntimes">;
+  ssh: {
+    requireRuntimes(machineId: string): {
+      get(runtimeId: string): Runtime | undefined;
+    };
+  };
   tasks: Pick<Tasks, "workspaceLocation">;
-}) {
-  function at(agent: AgentSnapshot, machineId: string, cwd: string) {
+  swarmLocation?:
+    | ((conversationId: string) => Pick<SwarmTurnLocation, "cwd"> | undefined)
+    | undefined;
+}): {
+  workspaceRuntime: (
+    agentId: string,
+    projectId: string,
+  ) => ResolvedConversationRuntime;
+  conversationRuntime: (
+    agentId: string,
+    conversation: ConversationRecord,
+  ) => Promise<ResolvedConversationRuntime>;
+} {
+  function at(
+    agent: AgentSnapshot,
+    machineId: string,
+    cwd: string,
+  ): ResolvedConversationRuntime {
     const runtime =
       machineId === primaryId
         ? runtimes.seats.get(agent.runtime)?.runtime
@@ -41,24 +69,27 @@ export function conversationRuntimes({
     return { runtime, cwd, machineId };
   }
 
-  function workspaceRuntime(agentId: string, projectId: string) {
+  function workspaceRuntime(
+    agentId: string,
+    projectId: string,
+  ): ResolvedConversationRuntime {
     const agent = agents.get(agentId);
     if (!agent) {
       throw new Refusal("unknown_agent", "Unknown agent");
     }
     const project = projects.require(projectId);
     const machineId = agent.machineId ?? primaryId;
-    let cwd: string;
+    let cwd = "";
     if (project.mode === "git") {
-      const dirs = projects.directoriesOnMachine(project.id, machineId);
-      if (dirs.length === 0) {
+      const firstDir = projects.directoriesOnMachine(project.id, machineId)[0];
+      if (firstDir === undefined) {
         throw machineCheckoutMissing(
           project,
           machineId,
           project.repos.map((one) => one.id),
         );
       }
-      cwd = dirs[0]!.path;
+      cwd = firstDir.path;
     } else {
       if (project.machineId !== machineId) {
         throw agentOtherMachine(agent, project.machineId);
@@ -71,7 +102,15 @@ export function conversationRuntimes({
   async function conversationRuntime(
     agentId: string,
     conversation: ConversationRecord,
-  ) {
+  ): Promise<ResolvedConversationRuntime> {
+    const custom = swarmLocation?.(conversation.id);
+    if (custom !== undefined) {
+      const agent = agents.get(agentId);
+      if (agent === undefined) {
+        throw new Refusal("unknown_agent", "Unknown agent");
+      }
+      return at(agent, agent.machineId ?? primaryId, custom.cwd);
+    }
     const policy = describeConversation(
       conversation,
       projects.get(conversation.projectId),

@@ -7,6 +7,7 @@ import { MemberInspect } from "./run/member-inspect";
 import { RunPanel } from "./run/run-panel";
 import type { ConversationViewProps } from "./conversation-controller";
 import { QuestionResponse } from "./conversation-question-views";
+import { SwarmPanel } from "./swarm/swarm-panel";
 
 export function ConversationDialogs(view: ConversationViewProps): JSX.Element {
   const {
@@ -27,6 +28,13 @@ export function ConversationDialogs(view: ConversationViewProps): JSX.Element {
   } = view.chat;
   return (
     <>
+      <SwarmPanel
+        swarm={view.chat.swarm}
+        phone={phone()}
+        onOpenConversation={(id) => {
+          props.onNeedConversation?.(id);
+        }}
+      />
       <QuestionResponse chat={view.chat} />
       <If when={resetAsk()}>
         {(ask) => (

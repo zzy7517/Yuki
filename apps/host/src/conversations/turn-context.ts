@@ -12,6 +12,7 @@ import type { AgentSnapshot } from "../agents";
 import { basename } from "node:path";
 import { messageOf } from "@yuki/host-core/store";
 import type { LeaderFactsDigest } from "../tasks/leader-facts-delta";
+import { workerIdentityHeader } from "../swarms";
 import { describeConversation } from "./scope";
 
 /** Standing role guidance given to the global Leader in its home door chat. */
@@ -271,6 +272,19 @@ export class TurnContext {
       return {
         ...agent,
         instructions: [header.join("\n"), agent.instructions.trim()]
+          .filter((part) => part !== "")
+          .join("\n\n"),
+      };
+    }
+    const swarmMember = this.#state.deps.swarmMemberContext?.(conversation.id);
+    if (swarmMember?.role === "worker") {
+      const header = workerIdentityHeader(
+        swarmMember.memberName,
+        swarmMember.swarmTitle,
+      );
+      return {
+        ...agent,
+        instructions: [header, agent.instructions.trim()]
           .filter((part) => part !== "")
           .join("\n\n"),
       };

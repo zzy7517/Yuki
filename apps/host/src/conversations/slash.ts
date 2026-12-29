@@ -14,7 +14,7 @@
  * otherwise. Anything after the name stays text: `compact` takes no instructions.
  */
 
-const HOST_COMMANDS = new Set(["clear", "new"]);
+const HOST_COMMANDS = new Set(["clear", "new", "swarm"]);
 const SLASH_NAME = /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]*$/u;
 
 function usableSlashName(
@@ -32,7 +32,7 @@ function usableSlashName(
 /**
  * The prompt to give the runtime, when `text` is one slash command and nothing
  * else. Undefined when it is ordinary talk, more than one line, `/clear` /
- * `/new`, or an active host-intercepted plugin slash command.
+ * `/new` / `/swarm`, or an active host-intercepted plugin slash command.
  */
 export function runtimeSlash(
   text: string,
@@ -69,11 +69,27 @@ export function pluginSlash(
   if (match === null) {
     return undefined;
   }
-  const name = match[1]!.toLowerCase();
+  const rawName = match[1];
+  if (rawName === undefined) {
+    return undefined;
+  }
+  const name = rawName.toLowerCase();
   if (!pluginSlashes.has(name)) {
     return undefined;
   }
   return { name, args: match[2]?.trim() ?? "" };
+}
+
+/**
+ * Match a host-handled `/swarm [goal]` invocation (case-insensitive, supports single-line and
+ * multi-line goals). Returns `undefined` for non-matching text or prefixes like `/swarmx`.
+ */
+export function swarmSlash(text: string): { goal: string } | undefined {
+  const match = /^\/swarm(?:\s+([\s\S]*))?$/iu.exec(text.trim());
+  if (match === null) {
+    return undefined;
+  }
+  return { goal: (match[1] ?? "").trim() };
 }
 
 /** `/compact` with no argument: `Session.compact`, not a prompt that happens to start that way. */
@@ -89,11 +105,23 @@ export interface SlashEntry {
   uncertain?: boolean;
 }
 
+/** Built-in host slash entry advertised in eligible single-agent chats. */
+export const SWARM_SLASH_ENTRY: Readonly<SlashEntry> = {
+  name: "swarm",
+  description: "Start or coordinate a multi-agent swarm on a shared board",
+  argumentHint: "<goal>",
+};
+
+export interface SlashCatalogOptions {
+  /** Include the host built-in `/swarm` entry ahead of runtime commands. */
+  canSwarm?: boolean | undefined;
+}
+
 /**
- * Slash names a person can type: host plugin commands (highest precedence), then the
- * runtime's commands, then skills a person may invoke. A skill the runtime marked
- * `userInvocable: false` stays out. A name already offered is not listed twice.
- * Names are stored without a leading slash.
+ * Slash names a person can type: host built-ins (when enabled) and host plugin commands
+ * (highest precedence), then the runtime's commands, then skills a person may invoke. A skill
+ * the runtime marked `userInvocable: false` stays out. A name already offered is not listed
+ * twice. Names are stored without a leading slash.
  */
 export function slashCatalog(
   commands: readonly {
@@ -109,13 +137,17 @@ export function slashCatalog(
     enabled?: boolean;
   }[],
   pluginCommands: readonly SlashEntry[] = [],
+  options?: SlashCatalogOptions,
 ): SlashEntry[] {
   const listed: SlashEntry[] = [];
   const names = new Set<string>();
-  const add = (entry: SlashEntry): void => {
+  const add = (entry: SlashEntry, allowHostBuiltin = false): void => {
     const name = entry.name.trim().replace(/^\/+/u, "");
     const key = name.toLowerCase();
-    if (!usableSlashName(name) || names.has(key)) {
+    const valid = allowHostBuiltin
+      ? SLASH_NAME.test(name)
+      : usableSlashName(name);
+    if (!valid || names.has(key)) {
       return;
     }
     names.add(key);
@@ -130,6 +162,9 @@ export function slashCatalog(
         : { argumentHint: entry.argumentHint }),
     });
   };
+  if (options?.canSwarm === true) {
+    add(SWARM_SLASH_ENTRY, true);
+  }
   for (const pluginCommand of pluginCommands) {
     add(pluginCommand);
   }
@@ -137,7 +172,9 @@ export function slashCatalog(
     add(command);
   }
   for (const command of commands) {
-    for (const alias of command.aliases ?? []) add({ ...command, name: alias });
+    for (const alias of command.aliases ?? []) {
+      add({ ...command, name: alias });
+    }
   }
   for (const skill of skills) {
     if (skill.enabled === false || skill.userInvocable === false) {

@@ -18,6 +18,7 @@
 | 任务的排队、执行、汇报和 worktree          | [任务](tasks.md)                      |
 | 产物：持久化交付物、版本、批注与产物库     | [产物](artifacts.md)                  |
 | 定时任务：独立会话、收件箱与远端独立触发   | [定时任务](schedules.md)              |
+| 蜂群模式：独立会话、共享看板协作与工作副本 | [蜂群模式](swarms.md)                 |
 | 设备经 Relay 与主机配对、连接和撤销凭据    | [Relay](relay.md)                     |
 | SSH 主机：连接、远端程序、在那台机器上跑   | [SSH 主机](ssh-hosts.md)              |
 | 会话引擎：一轮对话怎么跑在 oar 上          | [会话引擎](sessions.md)               |

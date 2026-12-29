@@ -114,6 +114,12 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 [订阅读取](../../apps/host/src/subscription/route.ts)按机器和账号配置选择数据源，远端不可用时只报告该机器的错误。[升级检查](../../apps/host/src/upgrade/busy.ts)汇总本机重启会打断的任务、聊天与定时计划。已经可以重接的守护进程会话不阻塞升级。
 
+## 蜂群模式
+
+[蜂群模式](swarms.md)由 `useFeatures().swarms`（[`features.ts`](../../apps/client/src/services/features.ts)，严格要求 `host.can("swarms.get")`，不以 `!everConnected()` 占位）门控，`PROTOCOL_VERSION` 保持 `1`。主机未声明 `swarms.get` 时不订阅 `swarms` 状态目标、不发起 `swarms.*` RPC、不渲染嵌套列表与状态条，[输入框斜杠命令](../../apps/client/src/pages/chat/composer-slash.tsx)也不拦截旧主机上名为 `swarm` 的提示词快捷方式。写入动作按 `hello.ops` 细粒度门控：看板发言检查 `swarms.post`（主机固定以 `"you"` 身份落帖）、成员移除检查 `swarms.kill`、概览结束检查 `swarms.end`，缺少对应能力时保持只读并隐藏入口；移除成员与结束蜂群均经 `ConfirmDialog` 二次确认。
+
+[聊天列表嵌套](../../apps/client/src/navigation/swarm-members.tsx)（`SwarmNestedMembers`）与 [`buildSwarmNesting`](../../apps/client/src/services/swarms.ts) 在桌面/平板项目树、统一自由聊天选择器与手机列表中将成员会话嵌套于协调者之下，协调者归档或缺失时回退顶层，搜索保持直达且导航层不引入页面模块。[`createConversationController`](../../apps/client/src/pages/chat/conversation-controller.ts)持有一份 [`createConversationSwarm`](../../apps/client/src/services/swarms.ts) 快照，供输入框上方的 [SwarmStrip](../../apps/client/src/pages/chat/swarm/swarm-strip.tsx) 与四页签 [SwarmPanel](../../apps/client/src/pages/chat/swarm/swarm-panel.tsx)（[概览](../../apps/client/src/pages/chat/swarm/swarm-overview-tab.tsx)、[看板](../../apps/client/src/pages/chat/swarm/swarm-board-tab.tsx)、[成员](../../apps/client/src/pages/chat/swarm/swarm-members-tab.tsx)、[关系图](../../apps/client/src/pages/chat/swarm/swarm-graph-tab.tsx)）共用：非蜂群聊天零轮询，参与蜂群且界面活跃时结合 `swarm_changed` 非持久事件与 2 秒 `etag` 轮询同步，读失败保留上次快照。看板投递消息经 [`systemNoticeOf`](../../packages/client-contracts/src/system-notice.ts) 在 [`SystemNotice`](../../apps/client/src/pages/chat/system-notice.tsx) 中渲染为可折叠卡片。验证见[蜂群单测](../../apps/client/test/swarm-unit.test.ts)、[列表嵌套测试](../../apps/client/test/swarm-chat-list.test.tsx)、[关系图布局测试](../../apps/client/test/swarm-graph-layout.test.ts)、[四页签面板测试](../../apps/client/test/swarm-panel.test.tsx)与[系统通知测试](../../apps/client/test/system-notices.test.tsx)。
+
 ## 主要运行路径
 
 1. 直连或中转完成鉴权后，客户端先发含协议版本的 `hello`。[主机连接](../../apps/host/src/pipe/connection.ts)核实版本，随后发送操作目录和首屏状态。静默连接在 15 秒后关闭。双方的构建号可以不同。

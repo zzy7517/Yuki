@@ -5,6 +5,7 @@ import { uiText } from "../../i18n";
 import { Composer } from "./composer";
 import { ComposerGitBar } from "./composer-git-bar";
 import { ReadOnlySubagentsBar } from "./composer-session-details";
+import { SwarmStrip } from "./swarm/swarm-strip";
 import type { SubtaskTarget } from "./quick-subtask";
 import type { ConversationViewProps } from "./conversation-controller";
 
@@ -96,6 +97,7 @@ export function ConversationComposer(view: ConversationViewProps): JSX.Element {
           </Label>
         </View>
       </If>
+      <SwarmStrip swarm={view.chat.swarm} phone={phone()} />
       <If when={capabilities().compose && !host.missing(target())}>
         <Composer
           topRightSlot={

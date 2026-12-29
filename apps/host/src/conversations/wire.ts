@@ -39,11 +39,14 @@ import {
 } from "../projects";
 import { type Sessions } from "../sessions";
 import {
+  canSwarmConversation,
   describeConversation,
   directRecipient,
   isSoloChat,
   leaderOf,
 } from "../conversations/scope";
+import { SWARM_SLASH_ENTRY } from "../conversations/slash";
+import type { SwarmService } from "../swarms";
 import { type ConversationDrafts } from "../conversations/drafts";
 import { type Settings } from "../settings";
 import { type Store } from "@yuki/host-core/store";
@@ -94,6 +97,7 @@ interface ConversationWireDeps {
   showConversation: (id: string) => void;
   hideConversation: (id: string) => void;
   draftSummary: (chat: ConversationRecord) => ReturnType<Views["summary"]>;
+  swarms?: SwarmService | undefined;
 }
 
 export function registerConversationWire({
@@ -126,6 +130,7 @@ export function registerConversationWire({
   showConversation,
   hideConversation,
   draftSummary,
+  swarms,
 }: ConversationWireDeps) {
   // Membership, title and history of an execution chat belong to its task.
   const editableChat = (id: string): string => {
@@ -672,7 +677,7 @@ export function registerConversationWire({
     ),
   );
   offs.push(
-    op(wire, "conversations", "update", (args) => {
+    op(wire, "conversations", "update", async (args) => {
       const id = editableChat(args.string("conversationId"));
       const archived = args.optionalBoolean("archived");
       if (archived === true && globalLeader()?.conversationId === id) {
@@ -682,6 +687,7 @@ export function registerConversationWire({
           { conversationId: id },
         );
       }
+      const wasArchived = engine.conversations.get(id)?.archived === true;
       // The directories a legacy multi-agent topic works in, in order (`ADR-0003`).
       if (args.raw("directoryIds") !== undefined) {
         const current = engine.conversations.require(id);
@@ -726,7 +732,11 @@ export function registerConversationWire({
         ...(decided !== undefined ? { decided } : {}),
         ...(archived !== undefined ? { archived } : {}),
       });
-      moved([id]);
+      const archivedWorkerIds =
+        archived === true && !wasArchived && swarms !== undefined
+          ? await swarms.retireByCoordinatorConversation(id)
+          : [];
+      moved([...new Set([id, ...archivedWorkerIds])]);
       wire.pushNow("channels");
       if (archived !== undefined) {
         wire.pushNow("inbox");
@@ -1301,7 +1311,29 @@ export function registerConversationWire({
           runtime: runtime.id,
           cwd,
         });
-        return readSlash(runtime, cwd, [], observed?.commands);
+        const canSwarm =
+          swarms !== undefined &&
+          canSwarmConversation({
+            conversation,
+            project,
+            globalLeaderId: globalLeader()?.conversationId ?? null,
+            agentId: leader,
+            agentOf,
+            store,
+          });
+        const base = await readSlash(runtime, cwd, [], observed?.commands);
+        const commands = canSwarm
+          ? [SWARM_SLASH_ENTRY, ...base.commands]
+          : base.commands;
+        const status =
+          canSwarm &&
+          (base.status === "unavailable" || base.status === "unsupported")
+            ? "partial"
+            : base.status;
+        return {
+          ...(status === undefined ? {} : { status }),
+          commands,
+        };
       },
       { unordered: true },
     ),

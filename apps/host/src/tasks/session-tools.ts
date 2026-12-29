@@ -2,6 +2,7 @@ import { serveMcpTools, type HostTool } from "@botiverse/oar/mcp";
 import type { TaskDispatchTier } from "@yuki/client-contracts";
 import { ARTIFACT_TOOLS_INSTRUCTIONS } from "../artifacts/tools";
 import { SCHEDULE_TOOLS_INSTRUCTIONS } from "../schedules/tools";
+import { SWARM_TOOLS_INSTRUCTIONS } from "../swarms";
 import type { TaskToolServer } from "../sessions";
 import { DISPATCH_INSTRUCTIONS } from "./conversation-tools";
 import type { LeaderRoundBudget } from "./leader-round-budget";
@@ -37,6 +38,9 @@ function instructionsFor(
     parts.push(DISPATCH_INSTRUCTIONS);
     if (names.has("manage_schedule")) {
       parts.push(SCHEDULE_TOOLS_INSTRUCTIONS);
+    }
+    if (names.has("swarm_add")) {
+      parts.push(SWARM_TOOLS_INSTRUCTIONS);
     }
   }
   if (tiers.length > 0 && names.has("draft_task")) {
